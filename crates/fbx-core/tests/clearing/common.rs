@@ -107,6 +107,24 @@ pub fn winners(outcome: &Outcome) -> BTreeSet<AccountId> {
 
 pub fn check_invariants(orders: &[Order], outcome: &Outcome) {
     let Outcome::Clear(c) = outcome else {
+        if matches!(outcome, Outcome::NoTrade) {
+            let best_buy = orders
+                .iter()
+                .filter(|o| o.side == Side::Buy)
+                .map(|o| o.price)
+                .max();
+            let best_sell = orders
+                .iter()
+                .filter(|o| o.side == Side::Sell)
+                .map(|o| o.price)
+                .min();
+            if let (Some(buy), Some(sell)) = (best_buy, best_sell) {
+                assert!(
+                    buy < sell,
+                    "no-trade although a buy at {buy:?} crosses a sell at {sell:?}"
+                );
+            }
+        }
         return;
     };
     let p = c.price.ticks();
