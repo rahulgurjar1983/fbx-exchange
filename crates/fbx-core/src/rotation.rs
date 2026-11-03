@@ -27,7 +27,7 @@ impl Rotation {
         self.numbers.insert(account, batch);
     }
 
-    /// Returns an account's number, or `None` if it was never opened.
+    /// Returns an account's number, or `None` if none is stored for it.
     #[must_use]
     pub fn get(&self, account: AccountId) -> Option<BatchId> {
         self.numbers.get(&account).copied()
