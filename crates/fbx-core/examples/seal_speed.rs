@@ -190,8 +190,12 @@ fn main() -> ExitCode {
         }
         market.book = kept;
     }
+    report(times, &shares, &sizes)
+}
+
+fn report(mut times: Vec<Duration>, shares: &[usize], sizes: &[usize]) -> ExitCode {
     times.sort();
-    let mut sorted_shares = shares.clone();
+    let mut sorted_shares = shares.to_vec();
     sorted_shares.sort_unstable();
     println!(
         "fill share per mille: min {} p1 {} median {} max {}",
