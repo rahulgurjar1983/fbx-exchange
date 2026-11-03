@@ -120,6 +120,64 @@ fn validate(orders: &[Order]) -> Result<(), ClearError> {
 /// Xetra auction steps (rule 9). Fills go by price, then batch, then pro-rata by account
 /// (rules 8 and 10).
 ///
+/// # Examples
+///
+/// The rule 9 example, reference 100. A new buy and a new sell clear at the reference. Add one
+/// resting sell lot from the same seller and the batch clears at the buyer's limit: the
+/// seller gets the higher price on its new lots too, and its resting lot keeps 3 ticks of
+/// improvement.
+///
+/// ```
+/// use fbx_core::{
+///     AccountId, Batch, BatchId, Collar, Lots, Order, OrderId, Outcome, Price, Rotation, Seq,
+///     Side, clear,
+/// };
+///
+/// let (buyer, seller) = (AccountId::new(1), AccountId::new(2));
+/// let order = |id: u128, account, side, price, lots, batch| Order {
+///     id: OrderId::new(id),
+///     account,
+///     side,
+///     price: Price::new(price),
+///     lots: Lots::new(lots),
+///     batch: BatchId::new(batch),
+///     seq: Seq::new(u64::try_from(id).unwrap()),
+/// };
+/// let mut rotation = Rotation::new();
+/// rotation.open(buyer, BatchId::new(0));
+/// rotation.open(seller, BatchId::new(0));
+/// let run = |orders: &[Order]| {
+///     let batch = Batch {
+///         orders,
+///         current: BatchId::new(2),
+///         reference: Some(Price::new(100)),
+///         rotation: &rotation,
+///         collar: Collar::TEN_PERCENT,
+///     };
+///     match clear(&batch) {
+///         Ok(Outcome::Clear(c)) => c,
+///         other => panic!("expected a clear, got {other:?}"),
+///     }
+/// };
+///
+/// let buy = order(1, buyer, Side::Buy, 101, 5, 2);
+/// let new_sell = order(2, seller, Side::Sell, 99, 5, 2);
+/// let resting_sell = order(3, seller, Side::Sell, 98, 1, 1);
+///
+/// let without = run(&[buy, new_sell]);
+/// assert_eq!(without.price, Price::new(100));
+/// assert_eq!(without.fill(new_sell.id), Lots::new(5));
+/// assert_eq!(without.resting_improvement, 0);
+///
+/// let with = run(&[buy, new_sell, resting_sell]);
+/// assert_eq!(with.price, Price::new(101));
+/// assert_eq!(with.volume, Lots::new(5));
+/// assert_eq!(with.fill(buy.id), Lots::new(5));
+/// assert_eq!(with.fill(resting_sell.id), Lots::new(1));
+/// assert_eq!(with.fill(new_sell.id), Lots::new(4));
+/// assert_eq!(with.resting_improvement, 3);
+/// ```
+///
 /// # Errors
 ///
 /// Returns a [`ClearError`] if the batch breaks an input limit, if a group shared pro-rata
