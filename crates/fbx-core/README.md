@@ -13,6 +13,6 @@ replay that rebuilds that state exactly from the journal gets the same result.
 
 Start at [`clear`]. The rules it follows are in `specs/001-crypto-batch-demo.md`. The Python
 script `check/clearing_cases.py`, written apart from this crate, holds the worked books and tie
-cases, and generates the 2,500 random books in `check/vectors.json`; the Rust tests check all
-of them. Collar holds, missing references, input limits and the property tests are in Rust
+cases. `check/gen_vectors.py` makes 2,500 random books and uses it to work out their outcomes,
+saved in `check/vectors.json`. The Rust tests check all of them. Collar holds, missing references, input limits and the property tests are in Rust
 only.
