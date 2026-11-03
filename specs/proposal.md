@@ -19,7 +19,8 @@ stopped.
 
 ## Who owns what
 
-- **Rahul** owns decisions: he approves each spec, picks the outsiders, and merges PRs.
+- **Rahul** owns decisions: he approves each spec and merges PRs. He also tests each demo
+  himself, in every role it serves, with a tester kit the spec provides (Rahul, 2026-11-04).
 - **Claude** owns delivery: it builds, keeps the milestones, and reports a slip the day it
   shows.
 - **Codex** is the adversary: it reviews every spec and every PR, trying to break them.
@@ -73,7 +74,7 @@ Stop:
 - CI or envs on home boxes.
 
 Start:
-- Each spec names its demo, its outsiders and its dated milestones.
+- Each spec names its demo, the seats Rahul tests it in, and its dated milestones.
 - A slip of more than 3 days on a milestone means cutting scope, not adding process.
 - One hosted CI workflow per repo, under 15 minutes.
 - A weekly show-and-tell of something a non-engineer can click.
@@ -100,5 +101,6 @@ a new repo, and only the parts a spec names.
 1. Rahul approves this proposal and spec 1.
 2. Create the two repos, each with one CI workflow and branch protection.
 3. Build spec 1 to its milestones, in small PRs, each reviewed by Codex and Rahul.
-4. Show the demo to the outsiders spec 1 names and write down what they said. Their notes
-   decide spec 2.
+4. Rahul tests the demo in four seats with the tester kit (`specs/001-tester-kit.md`) and
+   writes notes. His notes decide spec 2. Before real money, outside makers and retail
+   traders test it too (`prod-requirements.md`, spec 5).
