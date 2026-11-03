@@ -11,5 +11,8 @@ The core does no I/O and reads no clock. The same sealed state (the open orders,
 batch, the reference, the rotation numbers and the collar) always gives the same outcome. So a
 replay that rebuilds that state exactly from the journal gets the same result.
 
-Start at [`clear`]. The rules it follows are in `specs/001-crypto-batch-demo.md`, and the
-Python script `check/clearing_cases.py` holds the same cases as the Rust tests.
+Start at [`clear`]. The rules it follows are in `specs/001-crypto-batch-demo.md`. The Python
+script `check/clearing_cases.py`, written apart from this crate, holds the worked books and tie
+cases, and generates the 2,500 random books in `check/vectors.json`; the Rust tests check all
+of them. Collar holds, missing references, input limits and the property tests are in Rust
+only.
