@@ -1,0 +1,45 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.96.0
+          components: rustfmt, clippy
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-08-04
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit,cargo-hack,cargo-udeps
+      - name: rustfmt
+        run: cargo +1.96.0 fmt --all --check
+      - name: clippy
+        run: cargo +1.96.0 clippy --workspace --all-targets --locked -- -D warnings
+      - name: test
+        run: cargo +1.96.0 test --workspace --locked
+      - name: cargo-hack
+        run: cargo +1.96.0 hack check --workspace --each-feature --locked
+      - name: cargo-udeps
+        run: cargo +nightly-2026-08-04 udeps --workspace --all-targets --locked
+      - name: cargo-audit
+        run: cargo audit --deny warnings
+      - name: spec checks
+        run: |
+          python3 check/clearing_cases.py
+          python3 check/fuzz_tie_price.py
+          python3 check/fuzz_unfilled.py
