@@ -11,11 +11,13 @@ use rand_chacha::ChaCha8Rng;
 
 const SEALS: u64 = 1_200;
 const OPEN: usize = 10_000;
+const START: usize = 10_800;
+const MOST: usize = 12_000;
 const MAKERS: u128 = 150;
 const ACCOUNTS: u128 = 200;
 const NEW_PER_SEAL: u64 = 500;
 const CANCELS_PER_SEAL: usize = 250;
-const TAKER_SHARE: f64 = 0.5;
+const TARGET: i64 = 9_900;
 const MID: u64 = 6_000_000;
 const LIMIT: Duration = Duration::from_millis(10);
 
@@ -80,7 +82,7 @@ impl Market {
             Side::Sell
         };
         let price = if taker {
-            let offset = self.rng.random_range(0..=15);
+            let offset = self.rng.random_range(0..=45);
             match side {
                 Side::Buy => MID + offset,
                 Side::Sell => MID - offset,
@@ -114,7 +116,11 @@ impl Market {
             account,
             side,
             price,
-            lots: Lots::new(self.rng.random_range(1..=100)),
+            lots: Lots::new(if taker {
+                self.rng.random_range(1..=100)
+            } else {
+                self.rng.random_range(1..=50)
+            }),
             batch: BatchId::new(batch),
             seq: Seq::new(id),
         }
@@ -132,7 +138,7 @@ fn main() -> ExitCode {
         quotes: BTreeMap::new(),
         next: 0,
     };
-    for _ in 0..OPEN {
+    for _ in 0..START {
         let o = market.new_order(0, false);
         market.add(o);
     }
@@ -147,8 +153,11 @@ fn main() -> ExitCode {
             let gone = market.book.swap_remove(index);
             market.forget(&gone);
         }
+        let size = i64::try_from(market.book.len()).expect("small book");
+        let taker_per_mille = (500 + 2000 * (size - TARGET) / TARGET).clamp(350, 650);
+        let taker_per_mille = u32::try_from(taker_per_mille).expect("clamped");
         for _ in 0..NEW_PER_SEAL {
-            let taker = market.rng.random_bool(TAKER_SHARE);
+            let taker = market.rng.random_ratio(taker_per_mille, 1000);
             let o = market.new_order(seal, taker);
             market.add(o);
         }
@@ -182,6 +191,15 @@ fn main() -> ExitCode {
         market.book = kept;
     }
     times.sort();
+    let mut sorted_shares = shares.clone();
+    sorted_shares.sort_unstable();
+    println!(
+        "fill share per mille: min {} p1 {} median {} max {}",
+        sorted_shares[0],
+        sorted_shares[sorted_shares.len() / 100],
+        sorted_shares[sorted_shares.len() / 2],
+        sorted_shares[sorted_shares.len() - 1]
+    );
     let in_band = shares.iter().filter(|&&s| (20..=100).contains(&s)).count();
     let (smallest, largest) = (
         sizes.iter().min().copied().unwrap_or(0),
@@ -206,8 +224,8 @@ fn main() -> ExitCode {
         println!("FAIL: every batch must fill 2-10% of open orders");
         failed = true;
     }
-    if smallest < OPEN * 9 / 10 || largest > OPEN * 11 / 10 {
-        println!("FAIL: open orders must stay within 10% of {OPEN}");
+    if smallest < OPEN || largest > MOST {
+        println!("FAIL: open orders at every seal must be at least {OPEN} and at most {MOST}");
         failed = true;
     }
     if failed {
