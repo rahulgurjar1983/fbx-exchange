@@ -30,6 +30,10 @@ jobs:
         run: cargo +1.96.0 fmt --all --check
       - name: clippy
         run: cargo +1.96.0 clippy --workspace --all-targets --locked -- -D warnings
+      - name: docs
+        run: cargo +1.96.0 doc --workspace --no-deps --locked
+        env:
+          RUSTDOCFLAGS: -D warnings
       - name: test
         run: cargo +1.96.0 test --workspace --locked
       - name: seal speed (Done when 10, core alone)
