@@ -1,6 +1,6 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use crate::allocate::{allocate, to_lots, total_lots};
+use crate::allocate::{allocate, to_lots};
 use crate::error::ClearError;
 use crate::rotation::Rotation;
 use crate::types::{BatchId, Lots, Order, Price, Side};
@@ -15,24 +15,47 @@ fn signed(n: u128) -> Result<i128, ClearError> {
     i128::try_from(n).ok().ok_or(ClearError::overflow())
 }
 
-fn row(orders: &[Order], price: Price) -> Result<Row, ClearError> {
-    let demand = total_lots(
-        orders
-            .iter()
-            .filter(|o| o.side == Side::Buy && o.price >= price),
-    )?;
-    let supply = total_lots(
-        orders
-            .iter()
-            .filter(|o| o.side == Side::Sell && o.price <= price),
-    )?;
-    Ok(Row {
-        price,
-        volume: demand.min(supply),
-        surplus: signed(demand)?
-            .checked_sub(signed(supply)?)
-            .ok_or(ClearError::overflow())?,
-    })
+fn level_totals(orders: &[Order], side: Side) -> Result<BTreeMap<Price, u128>, ClearError> {
+    let mut levels: BTreeMap<Price, u128> = BTreeMap::new();
+    for o in orders.iter().filter(|o| o.side == side) {
+        let level = levels.entry(o.price).or_insert(0);
+        *level = level
+            .checked_add(u128::from(o.lots.get()))
+            .ok_or(ClearError::overflow())?;
+    }
+    Ok(levels)
+}
+
+fn rows(orders: &[Order]) -> Result<Vec<Row>, ClearError> {
+    let buys = level_totals(orders, Side::Buy)?;
+    let sells = level_totals(orders, Side::Sell)?;
+    let candidates: BTreeSet<Price> = buys.keys().chain(sells.keys()).copied().collect();
+    let mut demand = Vec::with_capacity(candidates.len());
+    let mut sum = 0_u128;
+    let mut levels = buys.iter().rev().peekable();
+    for price in candidates.iter().rev() {
+        while let Some((_, lots)) = levels.next_if(|(p, _)| *p >= price) {
+            sum = sum.checked_add(*lots).ok_or(ClearError::overflow())?;
+        }
+        demand.push(sum);
+    }
+    demand.reverse();
+    let mut rows = Vec::with_capacity(candidates.len());
+    let mut supply = 0_u128;
+    let mut levels = sells.iter().peekable();
+    for (price, demand) in candidates.iter().zip(demand) {
+        while let Some((_, lots)) = levels.next_if(|(p, _)| *p <= price) {
+            supply = supply.checked_add(*lots).ok_or(ClearError::overflow())?;
+        }
+        rows.push(Row {
+            price: *price,
+            volume: demand.min(supply),
+            surplus: signed(demand)?
+                .checked_sub(signed(supply)?)
+                .ok_or(ClearError::overflow())?,
+        });
+    }
+    Ok(rows)
 }
 
 pub(crate) fn resting_improvement(
@@ -68,11 +91,7 @@ pub(crate) fn clearing_price(
     reference: Price,
     rotation: &Rotation,
 ) -> Result<Option<(Price, Lots)>, ClearError> {
-    let candidates: BTreeSet<Price> = orders.iter().map(|o| o.price).collect();
-    let rows = candidates
-        .into_iter()
-        .map(|p| row(orders, p))
-        .collect::<Result<Vec<Row>, ClearError>>()?;
+    let rows = rows(orders)?;
     let vmax = rows.iter().map(|r| r.volume).max().unwrap_or(0);
     if vmax == 0 {
         return Ok(None);
