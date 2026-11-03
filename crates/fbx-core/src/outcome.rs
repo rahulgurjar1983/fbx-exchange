@@ -6,14 +6,17 @@ use crate::price::{clearing_price, resting_improvement};
 use crate::rotation::Rotation;
 use crate::types::{AccountId, BatchId, Lots, Order, OrderId, Price, Side};
 
+/// The price collar: a clearing price further than this from the reference holds the batch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Collar {
     basis_points: u64,
 }
 
 impl Collar {
+    /// The spec 1 collar, 10% either side of the reference.
     pub const TEN_PERCENT: Self = Self { basis_points: 1000 };
 
+    /// A collar of `basis_points` hundredths of a percent either side of the reference.
     #[must_use]
     pub const fn from_basis_points(basis_points: u64) -> Self {
         Self { basis_points }
@@ -30,47 +33,71 @@ impl Collar {
     }
 }
 
+/// The sealed state the core clears.
 #[derive(Debug, Clone, Copy)]
 pub struct Batch<'a> {
+    /// Every open order at the seal, in any order.
     pub orders: &'a [Order],
+    /// The batch being cleared. Orders from earlier batches are resting (passive).
     pub current: BatchId,
+    /// The reference price frozen at the seal, or `None` if there was none.
     pub reference: Option<Price>,
+    /// The rotation state at the seal.
     pub rotation: &'a Rotation,
+    /// The collar around the reference.
     pub collar: Collar,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Why a batch ended in a hold instead of a clear.
 pub enum HoldReason {
+    /// The clearing price was outside the collar.
     Collar,
+    /// There was no reference price at the seal.
     NoReference,
 }
 
+/// A batch that traded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Clear {
+    /// The one price every fill in the batch trades at.
     pub price: Price,
+    /// The lots traded on each side.
     pub volume: Lots,
+    /// The lots filled per order; an order that did not fill is absent.
     pub fills: BTreeMap<OrderId, Lots>,
+    /// Accounts that won a tied lot in this clear (rule 11).
+    ///
+    /// An account is here if, in the final allocation of either side, it got a left-over lot
+    /// while another account in the same price-and-batch group, with exactly the same
+    /// remainder, did not. Allocations tried while choosing the price add nobody.
     pub tie_winners: BTreeSet<AccountId>,
+    /// Ticks times lots of improvement that resting orders received (rule 9 step 2).
     pub resting_improvement: u128,
 }
 
 impl Clear {
+    /// The lots filled for an order, zero if it did not fill.
     #[must_use]
     pub fn fill(&self, id: OrderId) -> Lots {
         self.fills.get(&id).copied().unwrap_or(Lots::new(0))
     }
 }
 
+/// The outcome of one batch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
+    /// The batch traded.
     Clear(Clear),
+    /// No buy and sell crossed, so nothing traded.
     NoTrade,
+    /// The batch was held and nothing traded.
     Hold(HoldReason),
 }
 
 fn validate(orders: &[Order]) -> Result<(), ClearError> {
     if u32::try_from(orders.len()).is_err() {
-        return Err(ClearError::invalid_batch("more than 2^32 orders"));
+        return Err(ClearError::invalid_batch("2^32 or more orders"));
     }
     let mut ids = BTreeSet::new();
     for o in orders {
@@ -87,6 +114,23 @@ fn validate(orders: &[Order]) -> Result<(), ClearError> {
     Ok(())
 }
 
+/// Clears one batch: sets the price, then fills orders on both sides.
+///
+/// The price takes the largest volume, then the most improvement for resting orders, then the
+/// Xetra auction steps (rule 9). Fills go by price, then batch, then pro-rata by account
+/// (rules 8 and 10).
+///
+/// # Errors
+///
+/// Returns a [`ClearError`] if the batch breaks an input limit, if a group shared pro-rata
+/// (while choosing the price or allocating) holds an account with no rotation number, or if a
+/// checked sum, product or conversion overflows. Input limits are checked first; the other
+/// two can come before a collar hold is found.
+///
+/// # Panics
+///
+/// Panics only if the rule 9 step 5 range is empty, which cannot happen because `D − S`
+/// never rises as the price rises.
 pub fn clear(batch: &Batch<'_>) -> Result<Outcome, ClearError> {
     validate(batch.orders)?;
     let Some(reference) = batch.reference else {
