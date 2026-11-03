@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::allocate::allocate;
 use crate::error::ClearError;
-use crate::price::clearing_price;
+use crate::price::{clearing_price, resting_improvement};
 use crate::rotation::Rotation;
 use crate::types::{AccountId, BatchId, Lots, Order, OrderId, Price, Side};
 
@@ -51,6 +51,7 @@ pub struct Clear {
     pub volume: Lots,
     pub fills: BTreeMap<OrderId, Lots>,
     pub tie_winners: BTreeSet<AccountId>,
+    pub resting_improvement: u128,
 }
 
 impl Clear {
@@ -67,7 +68,27 @@ pub enum Outcome {
     Hold(HoldReason),
 }
 
+fn validate(orders: &[Order]) -> Result<(), ClearError> {
+    if u32::try_from(orders.len()).is_err() {
+        return Err(ClearError::invalid_batch("more than 2^32 orders"));
+    }
+    let mut ids = BTreeSet::new();
+    for o in orders {
+        if o.lots.get() == 0 {
+            return Err(ClearError::invalid_batch("an order has zero lots"));
+        }
+        if o.lots > Order::MAX_LOTS {
+            return Err(ClearError::invalid_batch("an order is above 1,000 BTC"));
+        }
+        if !ids.insert(o.id) {
+            return Err(ClearError::invalid_batch("two orders share an id"));
+        }
+    }
+    Ok(())
+}
+
 pub fn clear(batch: &Batch<'_>) -> Result<Outcome, ClearError> {
+    validate(batch.orders)?;
     let Some(reference) = batch.reference else {
         return Ok(Outcome::Hold(HoldReason::NoReference));
     };
@@ -79,6 +100,8 @@ pub fn clear(batch: &Batch<'_>) -> Result<Outcome, ClearError> {
     if batch.collar.exceeded(price, reference)? {
         return Ok(Outcome::Hold(HoldReason::Collar));
     }
+    let improvement =
+        resting_improvement(batch.orders, batch.current, price, volume, batch.rotation)?;
     let mut buys = allocate(batch.orders, Side::Buy, price, volume, batch.rotation)?;
     let sells = allocate(batch.orders, Side::Sell, price, volume, batch.rotation)?;
     buys.fills.extend(sells.fills);
@@ -88,5 +111,6 @@ pub fn clear(batch: &Batch<'_>) -> Result<Outcome, ClearError> {
         volume,
         fills: buys.fills,
         tie_winners: buys.tie_winners,
+        resting_improvement: improvement,
     }))
 }

@@ -42,6 +42,8 @@ pub struct Order {
 }
 
 impl Order {
+    pub const MAX_LOTS: Lots = Lots::new(10_000_000);
+
     pub(crate) fn eligible(&self, price: Price) -> bool {
         match self.side {
             Side::Buy => self.price >= price,

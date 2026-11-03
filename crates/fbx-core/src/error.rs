@@ -10,6 +10,7 @@ pub struct ClearError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     MissingRotation(AccountId),
+    InvalidBatch(&'static str),
     Overflow,
 }
 
@@ -17,6 +18,12 @@ impl ClearError {
     pub(crate) const fn missing_rotation(account: AccountId) -> Self {
         Self {
             kind: Kind::MissingRotation(account),
+        }
+    }
+
+    pub(crate) const fn invalid_batch(reason: &'static str) -> Self {
+        Self {
+            kind: Kind::InvalidBatch(reason),
         }
     }
 
@@ -32,6 +39,11 @@ impl ClearError {
     }
 
     #[must_use]
+    pub const fn is_invalid_batch(&self) -> bool {
+        matches!(self.kind, Kind::InvalidBatch(_))
+    }
+
+    #[must_use]
     pub const fn is_overflow(&self) -> bool {
         matches!(self.kind, Kind::Overflow)
     }
@@ -40,7 +52,7 @@ impl ClearError {
     pub const fn account(&self) -> Option<AccountId> {
         match self.kind {
             Kind::MissingRotation(account) => Some(account),
-            Kind::Overflow => None,
+            Kind::InvalidBatch(_) | Kind::Overflow => None,
         }
     }
 }
@@ -51,6 +63,7 @@ impl fmt::Display for ClearError {
             Kind::MissingRotation(account) => {
                 write!(f, "account {} has no rotation number", account.get())
             }
+            Kind::InvalidBatch(reason) => write!(f, "invalid batch: {reason}"),
             Kind::Overflow => f.write_str("arithmetic overflow while clearing a batch"),
         }
     }

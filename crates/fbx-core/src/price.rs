@@ -35,7 +35,7 @@ fn row(orders: &[Order], price: Price) -> Result<Row, ClearError> {
     })
 }
 
-fn resting_improvement(
+pub(crate) fn resting_improvement(
     orders: &[Order],
     current: BatchId,
     price: Price,
