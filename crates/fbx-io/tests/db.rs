@@ -16,6 +16,7 @@ const PAST_SHORT: Duration = Duration::from_millis(2500);
 struct Db {
     admin_url: String,
     writer_url: String,
+    role: String,
 }
 
 fn admin_base() -> String {
@@ -80,6 +81,7 @@ async fn fresh_named(name: &str, role: &str, password: &str) -> Db {
     Db {
         writer_url: with_user(&admin_url, &encode(role), &encode(password)),
         admin_url,
+        role: role.to_owned(),
     }
 }
 
@@ -474,13 +476,32 @@ async fn a_temporary_lease_table_does_not_fool_the_lease_check() {
     a.append(&r[..10]).await.expect("append");
     tokio::time::sleep(PAST_SHORT).await;
     let _b = writer(&db, "b", Duration::from_secs(30)).await;
-    let raw = connect(&db.writer_url).await;
-    let _ = raw
-        .batch_execute(
-            "CREATE TEMP TABLE lease (id smallint, epoch bigint, holder text, expires_at timestamptz); \
-             INSERT INTO lease VALUES (1, 1, 'a', now() + interval '1 hour')",
+    let admin = connect(&db.admin_url).await;
+    let grant: String = admin
+        .query_one(
+            "SELECT format('GRANT TEMPORARY ON DATABASE %I TO %I', current_database(), $1::text)",
+            &[&db.role],
         )
-        .await;
+        .await
+        .expect("format")
+        .get(0);
+    admin
+        .batch_execute(&grant)
+        .await
+        .expect("let this writer make temporary tables");
+    let raw = connect(&db.writer_url).await;
+    raw.batch_execute(
+        "CREATE TEMP TABLE lease (id smallint, epoch bigint, holder text, expires_at timestamptz); \
+         INSERT INTO lease VALUES (1, 1, 'a', now() + interval '1 hour')",
+    )
+    .await
+    .expect("a temporary lease table that would pass an unqualified check");
+    let shadow: i64 = raw
+        .query_one("SELECT epoch FROM lease WHERE id = 1", &[])
+        .await
+        .expect("the session sees its temporary lease first")
+        .get(0);
+    assert_eq!(shadow, a.epoch());
     let lines: Vec<String> = r[10..].iter().map(|x| x.to_line().expect("line")).collect();
     let err = raw
         .execute("SELECT fbx_append($1, $2)", &[&a.epoch(), &lines])
