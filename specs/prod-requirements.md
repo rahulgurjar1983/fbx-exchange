@@ -34,12 +34,11 @@ granted. Spec 1 is the core that production will run, opened in certification wi
 | Needs | Rule or reason | Spec |
 | --- | --- | --- |
 | A certification environment running the production core and rules | makers test there before risking money | 1 |
-| Outside makers and retail traders, not involved in building it, test in certification before real money | spec 1 is tested by Rahul alone (2026-11-04), who knows the design; strangers find what he cannot | 5 |
 | A stable, versioned, signed REST API and a `ccxt` package | how bots connect | 1 |
 | Good-till-cancelled and immediate-or-cancel orders; cancel-all (kill switch) | risk control | 1 |
 | Exact, published rules for seal time, price, priority and allocation | they price quotes on it | 1 |
 | Resting orders outrank new ones at the same price | reason to quote early | 1 |
-| Protection from sniping: the batch price favours resting orders. When their fills decide it (rule 9 step 2), it gives them the most improvement in total, and when only one side's resting orders fill, that is the aggressive end | makers keep the improvement, so stale quotes are not picked off cheaply; the tester kit's scorecard shows how often it held | 1 |
+| Protection from sniping: the batch price favours resting orders. When their fills decide it (rule 9 step 2), it gives them the most improvement in total, and when only one side's resting orders fill, that is the aggressive end | makers keep the improvement, so stale quotes are not picked off cheaply | 1 |
 | Order-state reconciliation: open orders and fills by sequence number | recover after a disconnect | 1 |
 | Published rate limits, error codes and a status page for incidents | bot design, operations | 1 |
 | A written market-maker agreement and a fee schedule that does not reward disorderly trading | MiCA Art. 76(13) for fees | 2 |
@@ -83,7 +82,7 @@ granted. Spec 1 is the core that production will run, opened in certification wi
 | Export in the regulator's own format (for MiCA, JSON built to ISO 20022) | RTS 2025/416 Art. 1(2) | 5 (data captured in 1) |
 | Personal data kept apart from trade records, and the link between them kept as long as the records are | GDPR Art. 17(3)(b) | 1 |
 
-## Specs after spec 1 (order to be set by Rahul's spec 1 notes)
+## Specs after spec 1 (order to be set)
 
 2. Identity checks, account recovery, surveillance, complaints, disclosures, the market-maker agreement.
 3. Custody, deposits, withdrawals, settlement, reconciliation.

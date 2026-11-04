@@ -1,10 +1,10 @@
 # fbx-exchange
 
-A frequent batch auction exchange: the matching engine, REST API, records, web page and AWS
-deploy. Spec 1 (`specs/001-crypto-batch-demo.md`) is a BTC/USDT demo for market makers and
-retail traders, run in a certification environment with test assets.
+A generic frequent batch auction exchange: the matching engine, REST API, records, web page and
+AWS deploy. Spec 1 (`specs/001-crypto-batch-demo.md`) opens it with one market, BTC/USDT, for
+market makers and retail traders, in a certification environment with test assets.
 
-- `specs/` holds the approved spec, the proposal and the production needs it builds toward.
+- `specs/` holds the product specs and the production needs they build toward.
 - `check/` holds the Python ground truth for the clearing rules (rules 9 to 11).
 - `crates/` holds the Rust workspace.
 
