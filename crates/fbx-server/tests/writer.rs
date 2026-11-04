@@ -691,11 +691,15 @@ async fn every_final_answer_since_a_point_is_rebuilt_from_the_journal_after_a_re
     assert_eq!(written.len(), 1);
     drop(first);
     tokio::time::sleep(PAST_LEASE).await;
-    let second = w.start("b").await;
-    let finals = second
-        .finals_since(from.expect("a seal"))
-        .await
-        .expect("finals");
+    let mut second = w.start("b").await;
+    let from = from.expect("a seal");
+    assert_eq!(
+        second.finals_since(from).await.expect("finals"),
+        vec![],
+        "nothing is in the bucket yet, so nothing may be sent"
+    );
+    second.archive().await.expect("archive").expect("records");
+    let finals = second.finals_since(from).await.expect("finals");
     assert_eq!(
         finals.len(),
         2,
@@ -704,4 +708,16 @@ async fn every_final_answer_since_a_point_is_rebuilt_from_the_journal_after_a_re
     assert_eq!(finals[0], written[0]);
     assert_eq!(finals[1].account, A);
     assert!(matches!(finals[1].reply, Reply::Cancelled { .. }));
+}
+
+#[tokio::test]
+async fn a_writer_that_lost_its_lease_sends_no_recovered_answer() {
+    let w = world().await;
+    let mut old = w.start("a").await;
+    handle(&mut old, Request::OpenAccount(A)).await;
+    old.archive().await.expect("archive").expect("records");
+    tokio::time::sleep(PAST_LEASE).await;
+    let _new = w.start("b").await;
+    let e = old.finals_since(1).await.expect_err("fenced");
+    assert!(e.is_fenced() || e.is_stopped(), "{e}");
 }
