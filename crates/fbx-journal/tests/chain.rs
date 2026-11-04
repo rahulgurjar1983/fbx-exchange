@@ -807,6 +807,7 @@ fn engine_bodies(published: &[Record]) -> Vec<Body> {
             order: buy,
             price: p(10_400_000),
             lots: Lots::new(5),
+            reference: Some(p(10_200_000)),
         },
         Body::OrderCancelled {
             order: replacement,

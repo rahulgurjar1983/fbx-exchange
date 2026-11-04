@@ -72,23 +72,23 @@
     "hash": "2a54b08a83fd3b637eadb041944c16f6d9122c4f77b23d650a8725daa8b31a7a"
   },
   {
-    "line": "{\"account\":\"00000000000000000000000000000001\",\"body\":{\"lots\":5,\"order\":8,\"price\":10400000},\"gen\":\"c0ffee00112233445566778899aabbcc\",\"kind\":\"order_replaced\",\"prev\":\"2a54b08a83fd3b637eadb041944c16f6d9122c4f77b23d650a8725daa8b31a7a\",\"seq\":18,\"time\":\"2026-11-05T01:00:01.000000Z\"}",
-    "hash": "ad42f33b5abab37a47b247f1bfd94c8d4e8d1956d7d5680d14fe94b2522c13a8"
+    "line": "{\"account\":\"00000000000000000000000000000001\",\"body\":{\"lots\":5,\"order\":8,\"price\":10400000,\"reference\":10200000},\"gen\":\"c0ffee00112233445566778899aabbcc\",\"kind\":\"order_replaced\",\"prev\":\"2a54b08a83fd3b637eadb041944c16f6d9122c4f77b23d650a8725daa8b31a7a\",\"seq\":18,\"time\":\"2026-11-05T01:00:01.000000Z\"}",
+    "hash": "bfa7c4926090a360f5da0e816af067de712eca7dbbf3cfc94cdb657c87fb8e46"
   },
   {
-    "line": "{\"account\":\"00000000000000000000000000000001\",\"body\":{\"by\":\"cancel_all\",\"order\":18},\"gen\":\"c0ffee00112233445566778899aabbcc\",\"kind\":\"order_cancelled\",\"prev\":\"ad42f33b5abab37a47b247f1bfd94c8d4e8d1956d7d5680d14fe94b2522c13a8\",\"seq\":19,\"time\":\"2026-11-05T01:00:01.000000Z\"}",
-    "hash": "1b50a73903a34ef34cb5bf69778ac54a90d211d7464c782d59ff28b397f7788c"
+    "line": "{\"account\":\"00000000000000000000000000000001\",\"body\":{\"by\":\"cancel_all\",\"order\":18},\"gen\":\"c0ffee00112233445566778899aabbcc\",\"kind\":\"order_cancelled\",\"prev\":\"bfa7c4926090a360f5da0e816af067de712eca7dbbf3cfc94cdb657c87fb8e46\",\"seq\":19,\"time\":\"2026-11-05T01:00:01.000000Z\"}",
+    "hash": "8193ced66294e74d82a6914c05c73b9e2cdebd3642cc5b7086ff5ffd46dc7ebd"
   },
   {
-    "line": "{\"account\":\"00000000000000000000000000000002\",\"body\":{\"order\":10},\"gen\":\"c0ffee00112233445566778899aabbcc\",\"kind\":\"order_expired\",\"prev\":\"1b50a73903a34ef34cb5bf69778ac54a90d211d7464c782d59ff28b397f7788c\",\"seq\":20,\"time\":\"2026-11-05T01:00:01.000000Z\"}",
-    "hash": "f8547e6b239c7daeec1d979f7ab2c6ba1cdc7abcbeab0d962aca73e40707532c"
+    "line": "{\"account\":\"00000000000000000000000000000002\",\"body\":{\"order\":10},\"gen\":\"c0ffee00112233445566778899aabbcc\",\"kind\":\"order_expired\",\"prev\":\"8193ced66294e74d82a6914c05c73b9e2cdebd3642cc5b7086ff5ffd46dc7ebd\",\"seq\":20,\"time\":\"2026-11-05T01:00:01.000000Z\"}",
+    "hash": "03b17c23fd62ba048c7a2f33fd7211cb6f6001df5063bc4548bb3b1da256e7b4"
   },
   {
-    "line": "{\"account\":null,\"body\":{\"batch\":31,\"curves\":[],\"price\":null,\"reason\":\"collar\",\"result\":\"hold\",\"volume\":null},\"gen\":\"c0ffee00112233445566778899aabbcc\",\"kind\":\"outcome\",\"prev\":\"f8547e6b239c7daeec1d979f7ab2c6ba1cdc7abcbeab0d962aca73e40707532c\",\"seq\":21,\"time\":\"2026-11-05T01:00:01.000000Z\"}",
-    "hash": "e19e5fa36e99a44911bae1184d592a2406433eb1582eae250c8de5dbb0480fe1"
+    "line": "{\"account\":null,\"body\":{\"batch\":31,\"curves\":[],\"price\":null,\"reason\":\"collar\",\"result\":\"hold\",\"volume\":null},\"gen\":\"c0ffee00112233445566778899aabbcc\",\"kind\":\"outcome\",\"prev\":\"03b17c23fd62ba048c7a2f33fd7211cb6f6001df5063bc4548bb3b1da256e7b4\",\"seq\":21,\"time\":\"2026-11-05T01:00:01.000000Z\"}",
+    "hash": "b117d7454b55cc622f714ec079912af5eecd36d962503ed717146164a0588793"
   },
   {
-    "line": "{\"account\":null,\"body\":{\"batch\":51,\"curves\":[[9900000,0,3]],\"price\":null,\"reason\":null,\"result\":\"no_trade\",\"volume\":null},\"gen\":\"c0ffee00112233445566778899aabbcc\",\"kind\":\"outcome\",\"prev\":\"e19e5fa36e99a44911bae1184d592a2406433eb1582eae250c8de5dbb0480fe1\",\"seq\":22,\"time\":\"2026-11-05T01:00:01.000000Z\"}",
-    "hash": "ffaa387cd20f2267546c27ec1fcc38942661279cf02fd3a06e31d9f18f2019ad"
+    "line": "{\"account\":null,\"body\":{\"batch\":51,\"curves\":[[9900000,0,3]],\"price\":null,\"reason\":null,\"result\":\"no_trade\",\"volume\":null},\"gen\":\"c0ffee00112233445566778899aabbcc\",\"kind\":\"outcome\",\"prev\":\"b117d7454b55cc622f714ec079912af5eecd36d962503ed717146164a0588793\",\"seq\":22,\"time\":\"2026-11-05T01:00:01.000000Z\"}",
+    "hash": "8c1c8446820b54950579190d6567536ee0bb2f143ff57f84324595e7e24fef99"
   }
 ]
