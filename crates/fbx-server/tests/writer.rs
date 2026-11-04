@@ -721,3 +721,53 @@ async fn a_writer_that_lost_its_lease_sends_no_recovered_answer() {
     let e = old.finals_since(1).await.expect_err("fenced");
     assert!(e.is_fenced() || e.is_stopped(), "{e}");
 }
+
+#[tokio::test]
+async fn each_fill_record_carries_the_fee_charged_and_a_restart_rebuilds_the_fee_account() {
+    let w = world().await;
+    let mut first = w.start("a").await;
+    for account in [A, B] {
+        handle(&mut first, Request::OpenAccount(account)).await;
+        handle(&mut first, Request::Faucet(account, 0)).await;
+    }
+    accepted(&mut first, place(A, 1, Side::Buy, 10_000_000, 5)).await;
+    accepted(&mut first, place(B, 1, Side::Sell, 10_000_000, 5)).await;
+    first
+        .seal(
+            UtcMicros::new(T0 + 60_000_000),
+            UtcMicros::new(T0 + 60_000_100),
+            REF,
+        )
+        .await
+        .expect("seal");
+    first
+        .outcome(UtcMicros::new(T0 + 60_000_200))
+        .await
+        .expect("outcome");
+    let fees: Vec<u64> = first
+        .records()
+        .await
+        .expect("records")
+        .iter()
+        .filter_map(|r| match r.body {
+            Body::Fill { fee, .. } => Some(fee),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        fees,
+        vec![4_000, 4_000],
+        "both orders were new, so both pay"
+    );
+    assert_eq!(first.engine().fee_account(), 8_000);
+    assert_eq!(
+        first.engine().funds(A).usdt_available,
+        USDT_FAUCET_MICROS - 5 * 10_000_000 - 4_000
+    );
+    let before = first.engine().clone();
+    drop(first);
+    tokio::time::sleep(PAST_LEASE).await;
+    let second = w.start("b").await;
+    assert_eq!(second.engine(), &before);
+    assert_eq!(second.engine().fee_account(), 8_000);
+}

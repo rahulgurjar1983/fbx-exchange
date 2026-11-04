@@ -9,6 +9,7 @@ use fbx_core::{AccountId, BatchId, Lots, OrderId, Outcome, Price, Seq, Side};
 const A: AccountId = AccountId::new(1);
 const B: AccountId = AccountId::new(2);
 const REF: Option<Price> = Some(Price::new(10_000_000));
+const FEE: u128 = 4_000;
 
 struct Writer {
     engine: Engine,
@@ -341,7 +342,7 @@ fn a_fill_moves_both_assets_and_returns_the_unused_reserve() {
     assert_eq!(
         w.engine.funds(A),
         Funds {
-            usdt_available: USDT_FAUCET_MICROS - u128::from(p) * 10,
+            usdt_available: USDT_FAUCET_MICROS - u128::from(p) * 10 - FEE,
             usdt_reserved: 0,
             btc_available_lots: 1_000 + 10,
             btc_reserved_lots: 0,
@@ -350,11 +351,16 @@ fn a_fill_moves_both_assets_and_returns_the_unused_reserve() {
     assert_eq!(
         w.engine.funds(B),
         Funds {
-            usdt_available: USDT_FAUCET_MICROS + u128::from(p) * 10,
+            usdt_available: USDT_FAUCET_MICROS + u128::from(p) * 10 - FEE,
             usdt_reserved: 0,
             btc_available_lots: 1_000 - 10,
             btc_reserved_lots: 0,
         }
+    );
+    assert_eq!(
+        w.engine.fee_account(),
+        2 * FEE,
+        "both orders were new, so both pay"
     );
 }
 
@@ -642,12 +648,13 @@ fn applying_a_recorded_clear_leaves_the_engine_as_computing_it_does() {
         lots: clear.fills.clone(),
         tie_winners: clear.tie_winners.clone(),
     };
-    let expired = replayed
+    let effects = replayed
         .engine
         .apply_outcome(Some(&recorded))
         .expect("apply");
-    assert_eq!(expired, applied.expired);
-    assert_eq!(expired.len(), 1);
+    assert_eq!(effects.expired, applied.expired);
+    assert_eq!(effects.fees, applied.fees);
+    assert_eq!(effects.expired.len(), 1);
     assert_eq!(replayed.engine, computed.engine);
     assert_eq!(replayed.drain(), computed.drain());
     assert_eq!(replayed.engine, computed.engine);
@@ -662,7 +669,7 @@ fn applying_a_recorded_hold_changes_only_what_a_computed_hold_does() {
     let applied = computed.engine.outcome().expect("outcome");
     assert!(matches!(applied.outcome, Outcome::Hold(_)));
     assert_eq!(
-        replayed.engine.apply_outcome(None).expect("apply"),
+        replayed.engine.apply_outcome(None).expect("apply").expired,
         applied.expired
     );
     assert_eq!(replayed.engine, computed.engine);
@@ -794,7 +801,7 @@ fn check(engine: &Engine, accounts: &[AccountId]) {
         let held_usdt: u128 = open
             .iter()
             .filter(|o| o.side == Side::Buy)
-            .map(|o| u128::from(o.price.ticks()) * u128::from(o.lots.get()))
+            .map(|o| u128::from(o.price.ticks()) * u128::from(o.lots.get()) + o.fee_reserved)
             .sum();
         let held_btc: u64 = open
             .iter()
@@ -803,7 +810,19 @@ fn check(engine: &Engine, accounts: &[AccountId]) {
             .sum();
         assert_eq!(
             f.usdt_reserved, held_usdt,
-            "{a:?}'s USDT reserve is its open buys"
+            "{a:?}'s USDT reserve is its open buys and their fee reserves"
+        );
+        assert!(
+            open.iter()
+                .all(|o| o.fee_reserved == 0
+                    || (o.side == Side::Buy && (o.batch.is_none() || o.sealed))),
+            "only a buy in the batch it joined holds a fee reserve"
+        );
+        assert!(
+            open.iter()
+                .filter(|o| o.side == Side::Buy && o.batch.is_none())
+                .all(|o| o.fee_reserved == EngineConfig::spec1().taker_fee),
+            "every buy in the open batch holds the whole fee"
         );
         assert_eq!(
             f.btc_reserved_lots, held_btc,
@@ -811,7 +830,11 @@ fn check(engine: &Engine, accounts: &[AccountId]) {
         );
     }
     let n = u128::try_from(accounts.len()).expect("small");
-    assert_eq!(usdt, USDT_FAUCET_MICROS * n, "USDT is conserved");
+    assert_eq!(
+        usdt + engine.fee_account(),
+        USDT_FAUCET_MICROS * n,
+        "USDT is conserved, counting the fee account"
+    );
     assert_eq!(
         btc,
         1_000 * u64::try_from(accounts.len()).expect("small"),
@@ -917,4 +940,293 @@ fn a_placement_refused_during_the_drain_is_remembered_for_its_client_id() {
         "a repeat returns the first answer"
     );
     assert!(w.engine.open_orders(B).is_empty());
+}
+
+fn usdt(w: &Writer, account: AccountId) -> (u128, u128) {
+    let f = w.engine.funds(account);
+    (f.usdt_available, f.usdt_reserved)
+}
+
+#[test]
+fn spec1_sets_the_taker_fee_at_four_thousand_micro_usdt() {
+    assert_eq!(EngineConfig::spec1().taker_fee, FEE);
+}
+
+#[test]
+fn a_buy_reserves_the_fee_with_its_funds_and_is_refused_if_it_cannot_cover_both() {
+    let mut w = Writer::new();
+    let all_in = USDT_FAUCET_MICROS / 10_000_000;
+    assert_eq!(
+        w.place(
+            A,
+            1,
+            Side::Buy,
+            10_000_000,
+            u64::try_from(all_in).expect("small")
+        )
+        .reply,
+        Reply::Rejected(Reject::Funds),
+        "1,000 lots take every micro-USDT, leaving none for the fee"
+    );
+    let buy = accepted(&w.place(A, 2, Side::Buy, 10_000_000, 999));
+    assert_eq!(
+        usdt(&w, A),
+        (
+            USDT_FAUCET_MICROS - 9_990_000_000 - FEE,
+            9_990_000_000 + FEE
+        )
+    );
+    let open = w.engine.open_orders(A);
+    assert_eq!(open[0].id, buy);
+    assert_eq!(open[0].fee_reserved, FEE);
+    accepted(&w.place(B, 1, Side::Sell, 10_000_000, 1));
+    assert_eq!(
+        w.engine.open_orders(B)[0].fee_reserved,
+        0,
+        "a sell pays from its proceeds, so it reserves no fee"
+    );
+}
+
+#[test]
+fn a_passive_fill_pays_nothing_and_a_maker_split_into_many_orders_gains_nothing() {
+    let mut w = Writer::new();
+    for i in 0..100 {
+        accepted(&w.place(B, 1 + i, Side::Sell, 10_000_000, 1));
+    }
+    w.seal();
+    w.clear();
+    assert_eq!(w.engine.fee_account(), 0, "no buyer, no fill, no fee");
+    let buy = accepted(&w.place(A, 1, Side::Buy, 10_000_000, 100));
+    w.seal();
+    let (applied, _) = w.clear();
+    assert_eq!(
+        w.engine.fee_account(),
+        FEE,
+        "the one aggressive order pays once"
+    );
+    assert_eq!(applied.fees.get(&buy), Some(&FEE));
+    assert_eq!(applied.fees.values().filter(|f| **f > 0).count(), 1);
+    assert_eq!(
+        applied.fees.len(),
+        101,
+        "every fill has a fee, 0 for the passive ones"
+    );
+    assert_eq!(
+        usdt(&w, B).0,
+        USDT_FAUCET_MICROS + 100 * 10_000_000,
+        "the maker keeps all its proceeds"
+    );
+    assert_eq!(
+        usdt(&w, A),
+        (USDT_FAUCET_MICROS - 100 * 10_000_000 - FEE, 0)
+    );
+}
+
+#[test]
+fn an_unfilled_buy_gets_its_fee_reserve_back_after_a_clear_a_no_trade_a_hold_or_an_expiry() {
+    let mut w = Writer::new();
+    accepted(&w.place(B, 1, Side::Sell, 10_000_000, 1));
+    accepted(&w.place(A, 1, Side::Buy, 10_000_000, 1));
+    let rests = accepted(&w.place(A, 2, Side::Buy, 9_900_000, 1));
+    w.seal();
+    w.clear();
+    let open = w.engine.open_orders(A);
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].id, rests);
+    assert_eq!(
+        open[0].fee_reserved, 0,
+        "a clear that leaves it unfilled releases the fee"
+    );
+    assert_eq!(
+        usdt(&w, A).1,
+        9_900_000,
+        "only the principal stays reserved"
+    );
+
+    let mut w = Writer::new();
+    accepted(&w.place(A, 1, Side::Buy, 9_900_000, 1));
+    w.seal();
+    assert_eq!(
+        usdt(&w, A).1,
+        9_900_000 + FEE,
+        "sealed, it still holds the fee"
+    );
+    let (applied, _) = w.clear();
+    assert!(matches!(applied.outcome, Outcome::NoTrade));
+    assert_eq!(usdt(&w, A).1, 9_900_000, "a no-trade releases it");
+
+    let mut w = Writer::new();
+    accepted(&w.place(A, 1, Side::Buy, 10_000_000, 1));
+    let at = w.at();
+    w.engine.seal(BatchId::new(at.get()), None).expect("seal");
+    assert_eq!(usdt(&w, A).1, 10_000_000 + FEE);
+    let (applied, _) = w.clear();
+    assert!(matches!(applied.outcome, Outcome::Hold(_)));
+    assert_eq!(usdt(&w, A).1, 10_000_000, "a hold releases it");
+
+    let mut w = Writer::new();
+    accepted(&w.place_tif(
+        A,
+        1,
+        Side::Buy,
+        9_900_000,
+        1,
+        TimeInForce::ImmediateOrCancel,
+    ));
+    w.seal();
+    assert_eq!(usdt(&w, A).1, 9_900_000 + FEE);
+    w.clear();
+    assert_eq!(
+        usdt(&w, A),
+        (USDT_FAUCET_MICROS, 0),
+        "an IOC expiry releases all of it"
+    );
+    assert_eq!(w.engine.fee_account(), 0);
+}
+
+#[test]
+fn a_cancel_at_once_releases_the_fee_and_a_queued_cancel_keeps_it_until_the_outcome() {
+    let mut w = Writer::new();
+    let buy = accepted(&w.place(A, 1, Side::Buy, 10_000_000, 1));
+    assert_eq!(usdt(&w, A).1, 10_000_000 + FEE);
+    w.cancel(A, buy);
+    assert_eq!(usdt(&w, A), (USDT_FAUCET_MICROS, 0));
+
+    let mut w = Writer::new();
+    accepted(&w.place(A, 1, Side::Buy, 10_000_000, 1));
+    accepted(&w.place(A, 2, Side::Buy, 9_900_000, 1));
+    assert_eq!(usdt(&w, A).1, 19_900_000 + 2 * FEE);
+    let at = w.at();
+    w.engine.cancel_all(A, at);
+    assert_eq!(
+        usdt(&w, A),
+        (USDT_FAUCET_MICROS, 0),
+        "cancel-all releases both fees"
+    );
+
+    let mut w = Writer::new();
+    let buy = accepted(&w.place(A, 1, Side::Buy, 9_900_000, 1));
+    w.seal();
+    w.cancel(A, buy);
+    assert_eq!(
+        usdt(&w, A).1,
+        9_900_000 + FEE,
+        "queued: the fee stays reserved"
+    );
+    let (_, queued) = w.clear();
+    assert!(matches!(queued[0].1, Reply::Cancelled { .. }));
+    assert_eq!(
+        usdt(&w, A),
+        (USDT_FAUCET_MICROS, 0),
+        "the unfilled order's cancel releases all"
+    );
+
+    let mut w = Writer::new();
+    let buy = accepted(&w.place(A, 1, Side::Buy, 10_000_000, 1));
+    accepted(&w.place(B, 1, Side::Sell, 10_000_000, 1));
+    w.seal();
+    let (_, answer) = w.cancel(A, buy);
+    assert_eq!(answer.reply, Reply::Queued { order: buy });
+    assert_eq!(
+        usdt(&w, A).1,
+        10_000_000 + FEE,
+        "a sealed buy keeps its fee reserve"
+    );
+    w.clear();
+    assert_eq!(w.engine.fee_account(), 2 * FEE, "it filled, so it paid");
+    assert_eq!(usdt(&w, A), (USDT_FAUCET_MICROS - 10_000_000 - FEE, 0));
+}
+
+#[test]
+fn lowering_a_buy_keeps_its_fee_reserve_and_a_refused_replacement_leaves_every_reserve() {
+    let mut w = Writer::new();
+    let buy = accepted(&w.place(A, 1, Side::Buy, 10_000_000, 10));
+    let (_, a) = w.modify(A, buy, 10_000_000, 4, 10);
+    assert_eq!(a.reply, Reply::Modified { order: buy });
+    assert_eq!(usdt(&w, A).1, 4 * 10_000_000 + FEE);
+    let before = w.engine.funds(A);
+    let (_, a) = w.modify(A, buy, 10_000_000, 1_000, 4);
+    assert_eq!(a.reply, Reply::Rejected(Reject::Funds));
+    assert_eq!(w.engine.funds(A), before);
+    assert_eq!(w.engine.open_orders(A)[0].fee_reserved, FEE);
+    let (_, a) = w.modify(A, buy, 10_100_000, 4, 4);
+    let Reply::Replaced { new, .. } = a.reply else {
+        panic!("replaced")
+    };
+    assert_eq!(
+        usdt(&w, A).1,
+        4 * 10_100_000 + FEE,
+        "the replacement reserves its own fee"
+    );
+    assert_eq!(w.engine.open_orders(A)[0].id, new);
+}
+
+#[test]
+fn a_sell_whose_proceeds_are_under_the_fee_pays_only_its_proceeds() {
+    let reference = Some(Price::new(3_000));
+    let mut engine = Engine::new(EngineConfig::spec1());
+    for (account, at) in [(A, 1), (B, 2)] {
+        engine.open_account(account, Seq::new(at)).expect("open");
+        engine.faucet(account, 0).expect("faucet");
+    }
+    let place = |account, side| Place {
+        account,
+        client_id: 1,
+        side,
+        price: Price::new(3_000),
+        lots: Lots::new(1),
+        tif: TimeInForce::GoodTillCancelled,
+    };
+    accepted(&engine.place(place(B, Side::Sell), Seq::new(3), reference));
+    accepted(&engine.place(place(A, Side::Buy), Seq::new(4), reference));
+    engine.seal(BatchId::new(5), reference).expect("seal");
+    let applied = engine.outcome().expect("outcome");
+    assert_eq!(applied.fees.get(&OrderId::new(3)), Some(&3_000));
+    assert_eq!(applied.fees.get(&OrderId::new(4)), Some(&FEE));
+    assert_eq!(engine.funds(B).usdt_available, USDT_FAUCET_MICROS);
+    assert_eq!(engine.fee_account(), 3_000 + FEE);
+}
+
+#[test]
+fn a_fee_set_in_the_config_is_reserved_and_charged_at_that_amount() {
+    let config = EngineConfig {
+        taker_fee: 6_000,
+        ..EngineConfig::spec1()
+    };
+    let mut engine = Engine::new(config);
+    for (account, at) in [(A, 1), (B, 2)] {
+        engine.open_account(account, Seq::new(at)).expect("open");
+        engine.faucet(account, 0).expect("faucet");
+    }
+    let place = |account, side| Place {
+        account,
+        client_id: 1,
+        side,
+        price: Price::new(10_000_000),
+        lots: Lots::new(1),
+        tif: TimeInForce::GoodTillCancelled,
+    };
+    accepted(&engine.place(place(A, Side::Buy), Seq::new(3), REF));
+    assert_eq!(engine.open_orders(A)[0].fee_reserved, 6_000);
+    accepted(&engine.place(place(B, Side::Sell), Seq::new(4), REF));
+    engine.seal(BatchId::new(5), REF).expect("seal");
+    engine.outcome().expect("outcome");
+    assert_eq!(engine.fee_account(), 12_000);
+}
+
+#[test]
+fn a_queued_replacement_is_a_new_aggressive_buy_that_reserves_its_own_fee() {
+    let mut w = Writer::new();
+    let buy = accepted(&w.place(A, 1, Side::Buy, 9_900_000, 1));
+    w.seal();
+    let (_, a) = w.modify(A, buy, 9_950_000, 1, 1);
+    assert_eq!(a.reply, Reply::Queued { order: buy });
+    let (_, queued) = w.clear();
+    let Reply::Replaced { new, .. } = queued[0].1 else {
+        panic!("replaced")
+    };
+    let open = w.engine.open_orders(A);
+    assert_eq!(open[0].id, new);
+    assert_eq!(open[0].fee_reserved, FEE);
+    assert_eq!(usdt(&w, A).1, 9_950_000 + FEE);
 }

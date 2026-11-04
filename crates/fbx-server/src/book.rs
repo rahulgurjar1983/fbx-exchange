@@ -503,7 +503,7 @@ impl Book {
             }
         }
         let before = self.funds(sealed.values().map(|(account, _)| *account));
-        let expired = self.engine.apply_outcome(fills)?;
+        let effects = self.engine.apply_outcome(fills)?;
         let outcome = tx.push(
             None,
             Body::Outcome {
@@ -514,12 +514,18 @@ impl Book {
         )?;
         if let Some(f) = fills {
             for (id, lots) in &f.lots {
+                let fee = effects
+                    .fees
+                    .get(id)
+                    .copied()
+                    .ok_or_else(|| WriterError::unexpected("a fill with no fee"))?;
                 tx.push(
                     Some(owner(id)?),
                     Body::Fill {
                         order: number(*id)?,
                         lots: *lots,
                         price: f.price,
+                        fee: u64::try_from(fee).map_err(WriterError::unexpected)?,
                     },
                 )?;
             }
@@ -532,7 +538,7 @@ impl Book {
                 )?;
             }
         }
-        for id in &expired {
+        for id in &effects.expired {
             tx.push(
                 Some(owner(id)?),
                 Body::OrderExpired {

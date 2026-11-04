@@ -145,8 +145,13 @@ pub(crate) fn to_value(body: &Body) -> Option<Value> {
                 "curves": curves,
             })
         }
-        Body::Fill { order, lots, price } => {
-            json!({"order": order, "lots": lots.get(), "price": price.ticks()})
+        Body::Fill {
+            order,
+            lots,
+            price,
+            fee,
+        } => {
+            json!({"order": order, "lots": lots.get(), "price": price.ticks(), "fee": fee})
         }
         _ => return None,
     })
@@ -261,11 +266,12 @@ pub(crate) fn from_value(kind: &str, value: &Value) -> Option<Result<Body, Journ
             })
         }),
         "outcome" => outcome(value),
-        "fill" => fields(value, &["lots", "order", "price"]).and_then(|f| {
+        "fill" => fields(value, &["fee", "lots", "order", "price"]).and_then(|f| {
             Ok(Body::Fill {
                 order: number(f, "order")?,
                 lots: Lots::new(number(f, "lots")?),
                 price: Price::new(number(f, "price")?),
+                fee: number(f, "fee")?,
             })
         }),
         _ => return None,
