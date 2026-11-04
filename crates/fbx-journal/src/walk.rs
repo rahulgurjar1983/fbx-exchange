@@ -198,8 +198,8 @@ impl Store<'_> {
         let first = self
             .segments
             .get(&key)
-            .and_then(|bytes| std::str::from_utf8(bytes).ok())
-            .and_then(|text| text.split('\n').next())
+            .and_then(|bytes| bytes.split(|b| *b == b'\n').next())
+            .and_then(|line| std::str::from_utf8(line).ok())
             .and_then(|line| Record::parse_line(line).ok());
         (first, false)
     }
@@ -257,17 +257,18 @@ pub fn walk(segments: &BTreeMap<SegmentKey, Vec<u8>>, from: Checkpoint) -> Walk 
     }
     'chain: while start.is_none() {
         if let Some(candidates) = branches.get(&walk.end) {
-            let sound: Vec<&Branch> = candidates.iter().filter(|c| c.sound.is_ok()).collect();
-            if sound.is_empty() {
-                walk.stop = candidates
-                    .iter()
-                    .find_map(|c| c.sound.clone().err())
-                    .unwrap_or(Stop::End);
+            let all: Vec<&Branch> = candidates.iter().collect();
+            let (chosen, clear) = choose(&all);
+            walk.ambiguous |= !clear;
+            if let Some(Err(stop)) = candidates
+                .iter()
+                .find(|c| c.generation == chosen)
+                .map(|c| c.sound.clone())
+            {
+                walk.stop = stop;
                 break;
             }
-            let (chosen, clear) = choose(&sound);
             generation = chosen;
-            walk.ambiguous |= !clear;
         }
         let Some(next) = walk.end.position.seq().checked_add(1) else {
             break;
