@@ -25,7 +25,7 @@ overlapping segment. It follows a recovery only from the last record of a whole,
 since a recovery point always ends one, so no segment is ever partly on the chain. It reports
 the segments it read (from before launch, the manifest of active-chain objects) and those it
 never reached; only a walk from before launch makes those the orphans. A recovery that names
-the walk's own starting checkpoint is followed even if its parent's object is missing, since
+the walk's own starting checkpoint is followed when no stored segment covers that checkpoint, since
 the caller vouches for that checkpoint. Only `Chain::launch` and `Chain::recover` write a generation's first
 record, and no reader accepts one that breaks a generation rule.
 

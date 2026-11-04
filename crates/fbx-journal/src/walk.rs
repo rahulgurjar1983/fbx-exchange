@@ -128,7 +128,7 @@ impl<'a> Store<'a> {
                 let follows = parent.position.seq().checked_add(1) == Some(first.position.seq());
                 if follows
                     && first.prev == parent.hash
-                    && (*parent == trusted || self.ends_sound_segment(*parent, overlaps))
+                    && self.may_branch_at(*parent, trusted, overlaps)
                 {
                     branches.entry(*parent).or_default().push(Branch {
                         generation: first.position.generation(),
@@ -143,6 +143,34 @@ impl<'a> Store<'a> {
 }
 
 impl Store<'_> {
+    fn may_branch_at(
+        &mut self,
+        point: Checkpoint,
+        trusted: Checkpoint,
+        overlaps: &HashMap<SegmentKey, (SegmentKey, SegmentKey)>,
+    ) -> bool {
+        let covered = self
+            .by_generation
+            .get(&point.position.generation())
+            .map(|f| {
+                f.range(..=point.position.seq())
+                    .map(|(_, k)| *k)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+            .into_iter()
+            .any(|k| {
+                self.read(k)
+                    .and_then(|r| r.last().map(|l| l.position.seq()))
+                    .is_some_and(|last| last >= point.position.seq())
+            });
+        if covered {
+            self.ends_sound_segment(point, overlaps)
+        } else {
+            point == trusted
+        }
+    }
+
     fn ends_sound_segment(
         &mut self,
         point: Checkpoint,
