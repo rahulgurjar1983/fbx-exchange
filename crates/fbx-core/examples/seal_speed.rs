@@ -1,4 +1,4 @@
-//! Seal speed of the core alone (Done when 10): 1,200 seals of a 10,000-order book, p99 under 10 ms.
+//! Seal speed of the core alone (Done when 9): 1,200 seals of a 10,000-order book, p99 under 10 ms.
 
 use std::collections::BTreeMap;
 use std::process::ExitCode;
