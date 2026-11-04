@@ -27,7 +27,7 @@ fn lines() -> Vec<Line> {
 #[test]
 fn every_published_line_parses_re_encodes_and_hashes_as_published() {
     let lines = lines();
-    assert!(lines.len() >= 6);
+    assert!(lines.len() >= 23);
     for l in &lines {
         let record = Record::parse_line(&l.line).expect("a canonical line parses");
         assert_eq!(record.to_line().expect("encodes"), l.line);
@@ -726,4 +726,119 @@ fn an_unreadable_earlier_object_is_not_hidden_by_a_later_segment() {
     let w = walk(&s, from);
     assert!(w.records.is_empty());
     assert_eq!(w.stop, Stop::Mismatch(key(G1, 1)));
+}
+
+#[test]
+fn the_engine_record_kinds_encode_as_published() {
+    use fbx_core::engine::{QueuedRequest, Reject, TimeInForce};
+    use fbx_core::{HoldReason, Lots, Side};
+    use fbx_journal::{CancelledBy, RecordedOutcome, RequestKind};
+    let lines = lines();
+    let published: Vec<Record> = lines[6..]
+        .iter()
+        .map(|l| Record::parse_line(&l.line).expect("parses"))
+        .collect();
+    let buy = published[2].position.seq();
+    let sell = published[4].position.seq();
+    let batch = published[5].position.seq();
+    let replacement = published[12].position.seq();
+    let p = Price::new;
+    let bodies = vec![
+        Body::AccountOpened,
+        Body::FaucetCredit {
+            day: 20_397,
+            usdt_micros: 10_000_000_000,
+            btc_lots: Lots::new(1_000),
+        },
+        Body::OrderAccepted {
+            client_id: 7,
+            side: Side::Buy,
+            price: p(10_500_000),
+            lots: Lots::new(10),
+            tif: TimeInForce::GoodTillCancelled,
+            reference: Some(p(10_200_000)),
+        },
+        Body::OrderRejected {
+            client_id: 8,
+            reason: Reject::Collar,
+        },
+        Body::OrderAccepted {
+            client_id: 1,
+            side: Side::Sell,
+            price: p(10_000_000),
+            lots: Lots::new(4),
+            tif: TimeInForce::ImmediateOrCancel,
+            reference: Some(p(10_200_000)),
+        },
+        published[5].body.clone(),
+        Body::RequestQueued {
+            order: buy,
+            request: QueuedRequest::Modify {
+                price: p(10_500_000),
+                lots: Lots::new(6),
+                expected: Lots::new(10),
+            },
+        },
+        Body::Outcome {
+            batch,
+            outcome: RecordedOutcome::Clear {
+                price: p(10_500_000),
+                volume: Lots::new(4),
+            },
+            curves: vec![
+                (p(10_000_000), Lots::new(10), Lots::new(4)),
+                (p(10_500_000), Lots::new(10), Lots::new(4)),
+            ],
+        },
+        Body::Fill {
+            order: buy,
+            lots: Lots::new(4),
+            price: p(10_500_000),
+        },
+        Body::Fill {
+            order: sell,
+            lots: Lots::new(4),
+            price: p(10_500_000),
+        },
+        Body::RequestRefused {
+            order: buy,
+            request: RequestKind::Modify,
+            reason: Reject::ChangedByFill,
+        },
+        Body::OrderModified {
+            order: buy,
+            lots: Lots::new(5),
+        },
+        Body::OrderReplaced {
+            order: buy,
+            price: p(10_400_000),
+            lots: Lots::new(5),
+        },
+        Body::OrderCancelled {
+            order: replacement,
+            by: CancelledBy::CancelAll,
+        },
+        Body::OrderExpired { order: sell },
+        Body::Outcome {
+            batch: batch + 20,
+            outcome: RecordedOutcome::Hold(HoldReason::Collar),
+            curves: vec![],
+        },
+        Body::Outcome {
+            batch: batch + 40,
+            outcome: RecordedOutcome::NoTrade,
+            curves: vec![(p(9_900_000), Lots::new(0), Lots::new(3))],
+        },
+    ];
+    assert_eq!(bodies.len(), published.len());
+    for (body, record) in bodies.into_iter().zip(&published) {
+        let built = Record {
+            body,
+            ..record.clone()
+        };
+        assert_eq!(
+            built.to_line().expect("encodes"),
+            record.to_line().expect("encodes")
+        );
+    }
 }
