@@ -130,7 +130,7 @@ impl Tx {
 /// The engine and what the writer keeps beside it. Every change goes through here and writes
 /// its records into a [`Tx`]; the live writer and the replay share this code, so a replay
 /// writes again exactly what the journal holds or refuses it.
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Book {
     pub(crate) engine: Engine,
     batches: BTreeMap<u64, Position>,

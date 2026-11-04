@@ -13,7 +13,7 @@ pub const USDT_FAUCET_MICROS: u128 = 10_000_000_000;
 pub const BTC_FAUCET_LOTS: u64 = 1_000;
 
 /// The engine's settings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct EngineConfig {
     /// The price collar, at acceptance and at the clear.
     pub collar: Collar,
@@ -37,7 +37,7 @@ impl EngineConfig {
 }
 
 /// How long an order lives.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum TimeInForce {
     /// Rests until filled or cancelled.
     GoodTillCancelled,
@@ -63,7 +63,7 @@ pub struct Place {
 }
 
 /// Why a request was refused.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Reject {
     /// There is no reference price (rule 3).
     NoReference,
@@ -124,7 +124,7 @@ impl fmt::Display for Reject {
 }
 
 /// The answer to a request.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Reply {
     /// The order is open in the current batch.
     Accepted {
@@ -169,7 +169,7 @@ pub enum Reply {
 
 /// A reply and the batch of the order it is about (rule 4): `None` for the open batch, whose
 /// id is set when it seals, and for requests that name no single order.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Answer {
     /// The reply.
     pub reply: Reply,
@@ -178,7 +178,7 @@ pub struct Answer {
 }
 
 /// The funds an open order holds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Held {
     /// A buy holds its price times its remaining size, in micro-USDT.
     Usdt(u128),
@@ -187,7 +187,7 @@ pub enum Held {
 }
 
 /// A request waiting for a sealed order's outcome.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum QueuedRequest {
     /// A cancel.
     Cancel,
@@ -203,7 +203,7 @@ pub enum QueuedRequest {
 }
 
 /// An account's balances, in micro-USDT and lots.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct Funds {
     /// Free USDT.
     pub usdt_available: u128,
@@ -216,7 +216,7 @@ pub struct Funds {
 }
 
 /// An open order as its account sees it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct OpenOrder {
     /// Its id.
     pub id: OrderId,
@@ -326,27 +326,27 @@ impl fmt::Display for EngineError {
 
 impl std::error::Error for EngineError {}
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct Account {
     funds: Funds,
     faucet_day: Option<u32>,
     answers: BTreeMap<u64, Answer>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum Gone {
     Filled,
     Cancelled,
     Expired,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct Live {
     account: AccountId,
     open: OpenOrder,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct Sealed {
     batch: BatchId,
     reference: Option<Price>,
@@ -357,7 +357,7 @@ struct Sealed {
 ///
 /// Two engines are equal when every balance, order, queued request, rotation number and
 /// remembered answer is equal, which is what a replay must reproduce.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Engine {
     config: EngineConfig,
     accounts: BTreeMap<AccountId, Account>,

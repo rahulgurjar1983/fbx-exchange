@@ -9,6 +9,7 @@ use fbx_journal::{Chain, Checkpoint, Generation, MAX_JSON_INT, Position, Record,
 use crate::book::{Book, Final, Settled, Tx};
 use crate::error::WriterError;
 use crate::replay::replay;
+use crate::snapshot;
 
 /// The version of the market rules this writer seals and clears under.
 pub const RULE_VERSION: u32 = 1;
@@ -73,6 +74,7 @@ pub struct Writer {
     chain: Chain,
     book: Book,
     renewed: Instant,
+    restored_from: Option<Position>,
     stopped: bool,
 }
 
@@ -101,14 +103,20 @@ impl Writer {
     ) -> Result<Self, WriterError> {
         db.renew().await?;
         let renewed = Instant::now();
-        let records = db.records(1).await?;
-        let (chain, book) = if records.is_empty() {
-            let (chain, launch) = Chain::launch(generation, now, RULE_VERSION)?;
-            db.append(std::slice::from_ref(&launch)).await?;
-            (chain, Book::new())
-        } else {
-            replay(&records)?
-        };
+        let (restored_from, chain, book) =
+            if let Some((at, chain, book)) = snapshot::restore(&db, &store).await? {
+                (Some(at), chain, book)
+            } else {
+                let records = db.records(1).await?;
+                if records.is_empty() {
+                    let (chain, launch) = Chain::launch(generation, now, RULE_VERSION)?;
+                    db.append(std::slice::from_ref(&launch)).await?;
+                    (None, chain, Book::new())
+                } else {
+                    let (chain, book) = replay(&records)?;
+                    (None, chain, book)
+                }
+            };
         let archiver = Archiver::reconcile(&db, &store).await?;
         let mut writer = Self {
             db,
@@ -117,6 +125,7 @@ impl Writer {
             chain,
             book,
             renewed,
+            restored_from,
             stopped: false,
         };
         writer.renew_now().await?;
@@ -269,6 +278,35 @@ impl Writer {
         self.renew_now().await?;
         self.stopped = false;
         Ok(finals)
+    }
+
+    /// Writes a snapshot of the whole state at the last record to the bucket, create-only, and
+    /// returns its position (spec 1 Records 6). The same state always gives the same bytes, so
+    /// taking it again is harmless.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a storage error; other bytes already at that position are an integrity
+    /// breach and stop the writer.
+    pub async fn snapshot(&mut self) -> Result<Position, WriterError> {
+        self.running()?;
+        let head = self.chain.head();
+        let bytes = snapshot::encode(head, &self.book)?;
+        match self.store.put_snapshot(head.position, &bytes).await {
+            Ok(_) => Ok(head.position),
+            Err(e) => {
+                if e.is_integrity_breach() {
+                    self.stopped = true;
+                }
+                Err(e.into())
+            }
+        }
+    }
+
+    /// The snapshot this writer started from, or `None` if it replayed from the launch.
+    #[must_use]
+    pub const fn restored_from(&self) -> Option<Position> {
+        self.restored_from
     }
 
     /// The engine.

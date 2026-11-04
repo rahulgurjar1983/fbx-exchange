@@ -13,6 +13,8 @@ workspace = true
 fbx-core = { path = "../fbx-core" }
 fbx-io = { path = "../fbx-io" }
 fbx-journal = { path = "../fbx-journal" }
+ciborium = "0.2"
+serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
 aws-sdk-s3 = { version = "1.157.0", default-features = false, features = ["rt-tokio", "default-https-client", "http-1x", "behavior-version-latest"] }

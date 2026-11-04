@@ -31,10 +31,19 @@ pub(crate) fn replay(records: &[Record]) -> Result<(Chain, Book), WriterError> {
             format!("rule version {rule_version}"),
         ));
     }
-    let (mut chain, launch) = Chain::launch(first.position.generation(), first.time, rule_version)?;
+    let (chain, launch) = Chain::launch(first.position.generation(), first.time, rule_version)?;
     same(records, 0, &[launch])?;
-    let mut book = Book::new();
-    let mut i = 1_usize;
+    replay_after(chain, Book::new(), records.get(1..).unwrap_or_default())
+}
+
+/// Writes `records` again after the state `chain` and `book` hold, as [`replay`] does after
+/// the launch; a restart from a snapshot (spec 1 Records 6) starts here.
+pub(crate) fn replay_after(
+    mut chain: Chain,
+    mut book: Book,
+    records: &[Record],
+) -> Result<(Chain, Book), WriterError> {
+    let mut i = 0_usize;
     while let Some(r) = records.get(i) {
         let rest = records.get(i.saturating_add(1)..).unwrap_or_default();
         let tx = again(&mut book, &chain, r, rest).map_err(|e| {

@@ -1,7 +1,8 @@
 macro_rules! newtype {
     ($(#[$doc:meta])* $name:ident, $inner:ty, $get:ident) => {
         $(#[$doc])*
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+        #[serde(transparent)]
         pub struct $name($inner);
 
         impl $name {
@@ -63,7 +64,9 @@ newtype!(
     get
 );
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 /// The side of an order.
 pub enum Side {
     /// Buys BTC with USDT.
@@ -73,7 +76,7 @@ pub enum Side {
 }
 
 /// An open limit order as the core sees it at the seal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Order {
     /// The order's id.
     pub id: OrderId,

@@ -3,7 +3,9 @@ use std::fmt;
 /// The random 128-bit id of a journal generation (spec 1 Records 2).
 ///
 /// A generation starts at launch or at a primary-region recovery and is never reused.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct Generation(u128);
 
 impl Generation {
@@ -24,7 +26,7 @@ impl Generation {
 ///
 /// Batch ids and transaction ids are positions. Along the active chain the sequence number
 /// alone orders positions, because a new generation continues its parent's numbers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Position {
     generation: Generation,
     seq: u64,
