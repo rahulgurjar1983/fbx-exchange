@@ -1,6 +1,7 @@
 use std::fmt::Write as _;
 
-use fbx_core::{AccountId, Price};
+use fbx_core::engine::{QueuedRequest, Reject, TimeInForce};
+use fbx_core::{AccountId, Lots, Price, Side};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -8,6 +9,7 @@ use sha2::{Digest, Sha256};
 use crate::commitment::Commitment;
 use crate::error::JournalError;
 use crate::hash::{Checkpoint, RecordHash, parse_hex32};
+use crate::kinds::{self, CancelledBy, RecordedOutcome, RequestKind};
 use crate::position::{Generation, Position, UtcMicros};
 use crate::segment::SegmentKey;
 
@@ -84,6 +86,101 @@ pub enum Body {
         /// Segments left off the active chain by this recovery.
         orphaned: Vec<SegmentKey>,
     },
+    /// An account was opened; the record's account is the new one.
+    AccountOpened,
+    /// The day's test assets were credited (spec 1, Who uses it).
+    FaucetCredit {
+        /// The day, counted from 1970-01-01 in UTC.
+        day: u32,
+        /// USDT credited, in micro-USDT.
+        usdt_micros: u64,
+        /// BTC credited, in lots.
+        btc_lots: Lots,
+    },
+    /// An order was accepted into the open batch; its id is this record's sequence number.
+    OrderAccepted {
+        /// The account's own id for it.
+        client_id: u64,
+        /// Buy or sell.
+        side: Side,
+        /// Its limit.
+        price: Price,
+        /// Its size.
+        lots: Lots,
+        /// How long it lives.
+        tif: TimeInForce,
+        /// The reference it was checked against.
+        reference: Option<Price>,
+    },
+    /// An order was refused.
+    OrderRejected {
+        /// The account's own id for it.
+        client_id: u64,
+        /// Why.
+        reason: Reject,
+    },
+    /// An order was cancelled.
+    OrderCancelled {
+        /// The order's id.
+        order: u64,
+        /// Who cancelled it.
+        by: CancelledBy,
+    },
+    /// An order's size was lowered in place; it keeps its priority.
+    OrderModified {
+        /// The order's id.
+        order: u64,
+        /// Its new size.
+        lots: Lots,
+    },
+    /// An order was replaced by a new one whose id is this record's sequence number.
+    OrderReplaced {
+        /// The replaced order's id.
+        order: u64,
+        /// The new limit.
+        price: Price,
+        /// The new size.
+        lots: Lots,
+    },
+    /// An immediate-or-cancel order expired after its batch's outcome.
+    OrderExpired {
+        /// The order's id.
+        order: u64,
+    },
+    /// A request against a sealed order was queued until the outcome.
+    RequestQueued {
+        /// The order's id.
+        order: u64,
+        /// The request.
+        request: QueuedRequest,
+    },
+    /// A cancel or modify was refused.
+    RequestRefused {
+        /// The order's id.
+        order: u64,
+        /// Which request.
+        request: RequestKind,
+        /// Why.
+        reason: Reject,
+    },
+    /// A batch's outcome, with the two public curves (spec 1 rule 13).
+    Outcome {
+        /// The batch's id: its seal's sequence number.
+        batch: u64,
+        /// What happened.
+        outcome: RecordedOutcome,
+        /// `D(p)` and `S(p)` at every candidate price.
+        curves: Vec<(Price, Lots, Lots)>,
+    },
+    /// An order filled; this record's position is the transaction id.
+    Fill {
+        /// The order's id.
+        order: u64,
+        /// The lots filled.
+        lots: Lots,
+        /// The batch's price.
+        price: Price,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -139,16 +236,23 @@ struct RecordWire {
 
 impl Body {
     const fn kind(&self) -> &'static str {
+        if let Some(kind) = kinds::kind(self) {
+            return kind;
+        }
         match self {
             Self::Launch { .. } => "launch",
             Self::ClockSample { .. } => "clock_sample",
             Self::Seal { .. } => "seal",
             Self::SealSkipped { .. } => "seal_skipped",
             Self::RegionLossRecovery { .. } => "region_loss_recovery",
+            _ => "unknown",
         }
     }
 
     fn to_value(&self) -> Result<Value, JournalError> {
+        if let Some(value) = kinds::to_value(self) {
+            return Ok(value);
+        }
         match self {
             Self::Launch { rule_version } => to_value(&LaunchWire {
                 rule_version: *rule_version,
@@ -181,10 +285,14 @@ impl Body {
                 parent_hash: parent.hash.to_string(),
                 parent_seq: parent.position.seq(),
             }),
+            _ => Err(JournalError::new("a kind with no encoding", self.kind())),
         }
     }
 
     fn from_value(kind: &str, value: Value) -> Result<Self, JournalError> {
+        if let Some(body) = kinds::from_value(kind, &value) {
+            return body;
+        }
         Ok(match kind {
             "launch" => {
                 let w: LaunchWire = from_value(value)?;

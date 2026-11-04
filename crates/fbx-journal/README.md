@@ -14,6 +14,14 @@ a launch record names 64 zeros. A reader refuses any line that is not exactly th
 line of the record it holds. Anyone can check the chain with a JSON parser and SHA-256:
 `check/journal_lines.py` does, apart from this crate, on `tests/record_lines.json`.
 
+Kinds so far: `launch`, `clock_sample`, `seal`, `seal_skipped` and `region_loss_recovery`
+(Records 2 and 3), and the engine's: `account_opened`, `faucet_credit`, `order_accepted`,
+`order_rejected`, `order_cancelled`, `order_modified`, `order_replaced`, `order_expired`,
+`request_queued`, `request_refused`, `outcome` (with the two curves) and `fill`. An order's id
+is the sequence number of the record that accepted it, and a fill's transaction id is its own
+position. The journal database accepts only kinds listed in its `record_kind` table, which each
+migration that adds a kind extends.
+
 A segment is consecutive records of one generation, one line each, then a trailer line
 `{"segment":{"end_hash":…,"first":…,"gen":…,"last":…}}`, each ending in a line break. Its key
 is `<generation as 32 hex digits>/<first sequence number as 20 digits>`. Its bytes depend only
