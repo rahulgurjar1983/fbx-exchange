@@ -1,6 +1,6 @@
 # Spec 1: the batch exchange core, built for production, opened in certification
 
-Status: draft for Rahul, rewritten after his review of 2026-11-03 and Codex review 4.
+Status: approved by Rahul 2026-11-04. The testing plan (Done when 9, milestones, `001-tester-kit.md`) was approved by Rahul 2026-11-04.
 Date: 2026-11-03.
 
 ## What this is
@@ -193,7 +193,7 @@ outside prices; the page says so.
           5 @ 99 clear at 100; add a resting sell 1 @ 98 and they clear at 101. The seller who
           rested that lot gains on its new lots too. No buyer pays more than its own limit, and
           the resting lot had to sit through a whole batch where anyone could hit it. That is the
-          liquidity the rule exists to reward. If outsider sessions show this being used to
+          liquidity the rule exists to reward. If Rahul's sessions (the tester kit's cliff scenario) show this being used to
           shift prices, the fix is a minimum share: step 2 applies only when resting fills are
           at least a set share of `V`. That would be Rahul's decision, and it is listed as an
           open question.
@@ -396,9 +396,9 @@ outside prices; the page says so.
           and AMND).
     - **Never:** no endpoint, including admin, lists other accounts' open orders.
 14. **No trading by us.** The operator never trades on the platform (MiCA Art. 76(5)). In
-    certification only, the sample ccxt bot runs on a labelled "certification liquidity"
-    account so testers see fills. Production refuses to start if that account or the faucet is
-    enabled.
+    certification only, the sample ccxt bot and the tester kit's crowd run on accounts labelled
+    "certification liquidity" so testers have someone to trade with. Production refuses to
+    start if any such account or the faucet is enabled.
 15. **API.** REST over HTTPS, each request signed with HMAC-SHA256. A key is scoped to read or
     trade and can be limited to a list of IP addresses. Every reply carries a **watermark**: the journal
     position (generation and sequence number, Records 2) of the latest record it reflects. For
@@ -415,6 +415,11 @@ outside prices; the page says so.
       minute, and recheck the replies they still hold. A reply whose watermark is off the chain
       is dropped and the affected orders and fills are read again. So a delayed old-region
       reply that arrives before any new-region reply is caught within a minute.
+    - An account's own orders, in every reply that shows them, carry their priority batch
+      (rule 8) and sequence number. An order-history endpoint lists every accept, modify,
+      cancel, fill and expiry of the account's orders, each with its journal position, in
+      journal order, for any range of positions, paged with no gaps between pages. With these
+      an account can check its own fills (tester kit K4).
     - `fbx-ccxt` subclasses `ccxt.Exchange` for one pinned ccxt version, with ccxt's standard
       error classes.
     - It supports `fetchMarkets`, `fetchBalance`, `createOrder` (good-till-cancelled and IOC),
@@ -425,7 +430,7 @@ outside prices; the page says so.
     limits, collar and record settings are shared; hostnames, secrets and integrations (such as
     the faucet now, or custody later) are per environment.
     - A test fails if a shared key differs between the two config files.
-    - Production refuses to start with the faucet or the certification liquidity account
+    - Production refuses to start with the faucet or any certification liquidity account
       enabled.
 
 ## Records, sessions and snapshots
@@ -706,6 +711,7 @@ counsel reviews it before any licence application.
 ## Engineering rules for this spec
 
 - The Microsoft Pragmatic Rust Guidelines, as set out in the proposal's "Engineering standard".
+  Rahul allowed `///` doc comments on 2026-11-04; other code comments stay out.
 - The matching core is one crate that does no I/O and reads no clock. Time, the seal schedule
   and the reference price come in as inputs, which is what makes replay exact.
 - Identity uses an existing identity server, Ory Kratos or Keycloak, chosen in the first PR.
@@ -828,7 +834,7 @@ the clock as an input.
     - a clock error above 1 ms rejects new orders and modifies, stops seals, still takes
       cancels, and lets an already sealed batch get its outcome;
     - the RTS 2025/416 field file is complete;
-    - the production config rejects the faucet and the certification liquidity account.
+    - the production config rejects the faucet and every certification liquidity account.
 5. **Transparency and confidentiality tests** pass:
     - each fill's trade report carries the Annex II fields with the outcome record's timestamp
       as its time; a no-trade and a hold publish none; no report is public before the outcome segment
@@ -836,8 +842,8 @@ the clock as an input.
       exactly once (timing is item 10);
     - with fills in the batches just before it, the primary bucket kept unwritable for 60 seconds stops
       seals and rejects requests once the oldest unarchived record is 5 seconds old; nothing
-      about those batches is public before the bucket returns; the on-call is paged at 30
-      seconds; after the bucket returns each report is published once with its transaction id
+      about those batches is public before the bucket returns; the on-call is paged when the
+      outage starts (Records 3) and again by the 30-second unconfirmed-batch alarm (rule 13); after the bucket returns each report is published once with its transaction id
       unchanged and gets one "trade report late" record with both times, also when the writer
       is killed during the outage (the check is then recorded as uncertain, "spans a
       restart", and the reports carry "time uncertain") or just after the confirmation commits (the result already recorded stands); trading resumes at
@@ -865,9 +871,10 @@ the clock as an input.
 8. **Live:** the certification environment runs at a public HTTPS URL on AWS (CloudFront in
    front of one EC2 instance, RDS Multi-AZ, S3 in two regions). The sample bot, installed from a clean virtualenv on a laptop, trades
    against it.
-9. **Outsiders:** at least one market maker and two retail traders each complete a task alone.
-   We write down where they got stuck, what they objected to, and what they would need before
-   trading real money.
+9. **Rahul tests in four seats** (Rahul, 2026-11-04: "I'm going to be the testers"): two
+   retail traders, a market maker and an auditor, each worked clean with the tester kit in
+   `specs/001-tester-kit.md`. Done when the kit's own "Done when" list holds, as that file
+   stands after any agreed cuts.
 10. **Seal speed** is measured, not assumed.
     - **Workload:** a generator with a pinned seed keeps 10,000 open orders from 200 accounts
       and sends 1,000 new orders and 500 cancels a second, priced so that each batch fills
@@ -901,13 +908,15 @@ each ported in reviewed PRs, cut to this scope, and fixed for the defects in
 
 ## Milestones (a hypothesis; re-estimated after milestone 1)
 
-0. **2026-11-07:** Rahul names the outsiders; sessions are booked for the week of 2026-12-14.
 1. **2026-11-14:** the matching core passes every clearing and property test. Time taken is
    measured, and milestones 2 to 4 are re-estimated from it.
 2. **2026-11-28:** journal, write-once records, snapshots and restore; API and accounts run
    locally; PR CI green and timed.
 3. **2026-12-05:** web page and ccxt bot trade together; certification environment live.
-4. **2026-12-18:** outsider notes written.
+4. **2026-12-18:** Rahul's four seat sessions (week of 2026-12-14) and notes written.
+
+The tester kit adds milestones 1b (2026-11-21, task cards for Rahul to approve) and 3b
+(2026-12-11, the kit's harnesses pass); see `specs/001-tester-kit.md`.
 
 If a milestone slips by more than 3 days, Rahul and Claude cut scope and edit this Done list in
 the same change. Cut first: `editOrder`, IP allowlists on keys, then the curves chart on the
@@ -917,14 +926,11 @@ The records rules are never cut.
 ## Open questions for Rahul
 
 - Is BTC/USDT the right pair, and Coinbase the right reference price?
-- Who are the outsiders: one market maker and two retail traders, named by 2026-11-07?
-- Your global rules forbid code comments, but the Rust guidelines require doc comments on
-  public items and magic values. Allow `///` and `//!` doc comments only?
-- Certification seal interval: 1 minute (recommended for the first outsider sessions, where
-  retail traders click by hand), or shorter from the start? Any value from 500 ms to 1 hour is
+- Certification seal interval: 1 minute (recommended for Rahul's sessions, where the retail
+  seats click by hand), or shorter from the start? Any value from 500 ms to 1 hour is
   config and tested (rule 1).
 - Exact ties: rotation (recommended; instant and predictable, rule 11), or a public random
   beacon (unpredictable, but every outcome or the tied lots wait seconds for it)?
 - Rule 9 step 2 has a cliff: one resting lot that fills moves the whole batch to the aggressive
-  end. Keep it as written for spec 1 and watch the outsider sessions (recommended), or add a
+  end. Keep it as written for spec 1 and watch Rahul's sessions (recommended), or add a
   minimum resting share now?
