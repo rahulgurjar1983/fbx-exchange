@@ -8,6 +8,7 @@ Before you start:
 
 - Start `fbx-verify watch` on your machine and leave it running for the whole session.
 - Use this seat's own email address and authenticator entry, kept for this seat only.
+- The crowd runs at its `normal` preset, so there is someone to trade with.
 
 How to work:
 
@@ -42,8 +43,8 @@ the price you paid was set.
 
 **Done when**
 
-- You hold 0.01 BTC more than before, or the page shows your order still resting with the
-  part that is left.
+- You hold 0.01 BTC more than before. If your order is still resting when the time box ends,
+  the card is not done: write down what you saw and why you think it did not fill.
 - You found the price you paid, and it is no higher than your limit.
 - You found that batch's volume and its two curves.
 - Your notes say, in your own words, why the batch cleared at that price, and whether the
@@ -108,7 +109,7 @@ newer order at the same price. Follow the steps the scenario prints.
 
 **Done when**
 
-- Your buy of 5 lots, placed in the batch before, filled 3 lots, and the crowd's newer buy at
-  the same price filled none.
-- You can explain from what the page shows why your order came first.
-- `fbx-cert scenario check <run id>` says pass.
+- Your buy of 5 lots, placed in the batch before, filled 3 lots and still rests with 2.
+- You can explain from what the page shows why your order was filled first.
+- `fbx-cert scenario check <run id>` says pass. The check, not the seat, shows that the
+  crowd's newer buy at the same price filled none: other accounts' fills are never public.

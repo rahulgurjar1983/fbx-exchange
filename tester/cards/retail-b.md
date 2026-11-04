@@ -10,6 +10,7 @@ Before you start:
 - Start `fbx-verify watch` on your machine and leave it running for the whole session.
 - Sign up with this seat's own email address and authenticator entry, claim test funds, and
   make an API key scoped to trade.
+- The crowd runs at its `normal` preset, so there is someone to trade with.
 
 How to work:
 
@@ -25,16 +26,17 @@ How to work:
 - **Time box:** 45 minutes
 - **Tests:** Units and limits; rules 3 and 6
 
-**Goal.** Find out whether the exchange refuses what it says it refuses. Try each of these:
-a 201st open order; a 21st request in one second; an order above 1,000 BTC; a buy priced more
-than 10% above the reference price; a sell priced more than 10% below it; an order your
-balance cannot cover; and an order that would trade against your own resting order.
+**Goal.** Find every limit the exchange publishes on orders and requests: how many, how
+often, how big, how far from the reference price, how much money, and trading with yourself.
+Then try to get past each one.
 
 **Done when**
 
-- All seven were refused, each with an error code you can find in the published error list.
+- Your notes list each published limit you found, what you sent to go just past it, the
+  answer, and whether the answer matched the docs.
+- Every refusal carried an error code you can find in the published error list.
 - No refused request changed your balance, your reserved funds or your open orders.
-- In the last case your resting order still stands, and the newer order was the one refused.
+- You cancelled all your open orders before going on to B2.
 
 ## B2. Send the same order twice
 
@@ -47,7 +49,8 @@ same client order id. Then try a different order with that same id.
 
 **Done when**
 
-- Only one order exists, and every answer describes that same first order.
+- The first request was accepted, only one order exists, and every answer describes that
+  same first order.
 - The different order sent with the same id placed nothing.
 
 ## B3. Look where you should not
@@ -85,24 +88,20 @@ you, and whether you can still trade or cancel. Follow the steps the scenario pr
   and none twice.
 - `fbx-cert scenario check <run id>` says pass.
 
-## B5. Changes that arrive while an order is sealed
+## B5. Right at the seal
 
 - **Kind:** guided
 - **Time box:** 20 minutes
-- **Tests:** rule 4 (changes to sealed orders)
+- **Tests:** rule 4 (which batch an order joins; changes before the seal)
 - **Scenario:** `fbx-cert scenario run seal-edge`
 
-**Goal.** See what happens to a cancel and a modify that arrive in the milliseconds while
-your order is sealed. The window is too short to hit by hand, so you make a trade key for the
-scenario and it sends those two requests itself. Follow the steps the scenario prints.
+**Goal.** Send orders and cancels in the second before and the second after a seal, and see
+which batch each one counted in. Follow the steps the scenario prints.
 
 **Done when**
 
-- The orders you sent in the second before and after the seal each joined the batch the
-  scenario expected.
-- The cancel was answered "queued", and the order was cancelled before the next batch sealed.
-- The modify was answered "queued" and then refused with "order changed by fill", and that
-  order shows 3 lots left.
+- Each order you sent shows the batch it joined, and each answer names the same batch.
+- An order you cancelled just before the seal never filled in that batch.
 - `fbx-cert scenario check <run id>` says pass.
 
 ## B6. Move the price with one lot

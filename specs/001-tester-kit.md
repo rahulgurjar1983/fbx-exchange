@@ -1,7 +1,7 @@
 # Spec 1, part 2: the tester kit
 
-Status: approved by Rahul 2026-11-04, after Codex reviews 55 to 60. The seat list, the seal-edge
-scenario and the K1 columns were revised with the task cards (milestone 1b), for Rahul to approve
+Status: approved by Rahul 2026-11-04, after Codex reviews 55 to 60. The seat list, K3's "not in the
+kit" list and the K1 columns were revised with the task cards (milestone 1b), for Rahul to approve
 with them.
 
 ## Why
@@ -47,11 +47,13 @@ before the order of specs 2 to 5 is set (2026-11-04).
 
 ## The seats
 
-Rahul tests in four seats. Each has its own certification account, email address, second
-factor and task cards. A **task card** gives a goal and how he knows he reached it, not the
+Rahul tests in four seats, each with its own task cards. Each trading seat (both retail
+seats and the maker) has its own certification account, email address and second factor,
+and claims test funds from the faucet first; the crowd runs at `normal` throughout its
+session. The auditor seat has no trading account: it has the read-only role of K7. A **task card** gives a goal and how he knows he reached it, not the
 steps. He works a seat **clean**: a new browser profile or virtualenv, and only the public
 docs (the page's help and the `fbx-ccxt` README). He does not read the spec, the code or this
-kit while in a seat. Each seat claims test funds from the faucet first.
+kit while in a seat.
 
 Cards are of two kinds, and the notes keep them apart. **Clean tasks** (no mark) test whether
 a stranger could do it from the docs. **Guided experiments** (marked *guided*) follow a
@@ -81,9 +83,9 @@ scenario (Done when 4) has a guided card.
     - B3. Try to see another account's open orders, or anything about the open batch.
     - B4. *Guided:* during the records-outage scenario, find what the page and the API tell
       you.
-    - B5. *Guided:* the seal-edge scenario. A cancel sent after the seal is queued and applies
-      before the next seal; a modify sent after the seal, in a batch where the order then
-      fills in part, is refused with "order changed by fill" (rule 4).
+    - B5. *Guided:* the seal-edge scenario. Orders and cancels sent in the second before and
+      after a seal: see which batch each joined, and that a cancel taken before the seal
+      kept its order out of that batch (rule 4).
     - B6. *Guided:* the cliff scenario. Try to move a batch's price with one resting lot
       (rule 9 step 2).
 3. **Market maker.** `pip install fbx-ccxt` in a new virtualenv, then his own code.
@@ -92,8 +94,9 @@ scenario (Done when 4) has a guided card.
     - M3. Use the kill switch (`cancelAllOrders`) in the middle of a batch. Kill the bot,
       restart it, and rebuild its open orders and fills from the API using reply watermarks
       (rule 15).
-    - M4. *Guided:* run the snipe scenario, then quote both sides for an hour with the
-      crowd's sniper on, and read the scorecard (K5).
+    - M4. *Guided:* run the snipe scenario, then quote both sides for 45 minutes with the
+      crowd's sniper on, and read the scorecard (K5) once 30 more batches have passed, so
+      every markout horizon has data.
     - M5. *Guided:* run the tie scenario for three batches. From the seat, see your own
       rotation number and that you win the tied lot in some batches and not others. The
       scenario's check shows both accounts' numbers (rule 11 shows each account only its
@@ -109,8 +112,9 @@ scenario (Done when 4) has a guided card.
 
 The cards live in `tester/cards/`, one file per seat, with the notes template in
 `tester/notes-template.md`. Rahul approves them at milestone 1b. `python3 check/cards.py`
-fails if the card files and this list differ in any card id or kind, if a card lacks a goal,
-a "done when" list or a time box, if a clean card contains a scenario command, if a seat's
+checks their form, not their wording: it fails if the card files and this list differ in any
+card id or kind, if a card lacks a goal, a "done when" list or a time box, if a clean card
+contains a scenario command, if a seat's
 time boxes add up to more than three hours, if a mandatory scenario has no guided card, or
 if the template lacks a K1 column.
 
@@ -185,15 +189,8 @@ if the template lacks a K1 column.
       account with the lower rotation number (then lower account id), whose number becomes
       that batch. With equal starting numbers the winner alternates.
     - **seal edge:** orders and cancels from the seat in the second before and after a seal:
-      each lands in the batch its acceptance record names. An order is sealed only from the
-      seal to its outcome record, a few milliseconds, which no one can hit by hand. So the
-      seat makes a trade key for the run, and the switchboard sends two timed requests with
-      it from inside the AWS region, 1 ms after a seal by the switchboard's chrony-synced
-      clock: a cancel of a seat order, and a modify of a seat buy 5 at R resting from N−1
-      that a crowd sell 2 at R, new in N, fills in part. Expected: both answered "queued";
-      the cancel applies before N+1 seals; the modify is refused with "order changed by
-      fill" and the order keeps 3 lots. A request that lands outside the sealed window is
-      a miss: the run tries the next batch, up to 10 batches, then is inconclusive.
+      each lands in the batch its acceptance record names, and an order cancelled before
+      the seal is not in that seal's sealed state.
 - **Fault scenarios.** Real faults in the certification AWS account. Each runs as an AWS
   Fault Injection Service (FIS) experiment, so FIS's time limit and its CloudWatch stop
   condition apply. Faults that need a command on the host use FIS's own
@@ -243,6 +240,13 @@ if the template lacks a K1 column.
   restore drill (Records 6) restores from the backup alone. Doing it in certification would
   end the sessions' continuity; it can be an operator drill later. A collar hold also cannot
   be made on cue without faking the reference, so it stays in the tests (Done when 3).
+  Nor are queued changes to a sealed order (rule 4). An order is sealed only from the seal
+  to its outcome record, normally a few milliseconds, with no minimum, so no request from
+  outside, by hand or by script, can be timed into that window reliably, and the same build
+  in certification has no switch to widen it. Spec 1's Rust tests cover queued cancels and
+  modifies, including "order changed by fill", with time as an input (Done when 1 to 3).
+  The original card B2 asked for both by hand; it was dropped from the cards for this
+  reason.
 - **Lives in:** `fbx-exchange`, `tools/fbx-cert`; FIS templates and SSM documents in the
   Terraform.
 - **Verify:** each built scenario runs once in certification before the sessions and its

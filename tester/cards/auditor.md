@@ -22,23 +22,25 @@ How to work:
 ## R1. Export a day
 
 - **Kind:** clean
-- **Time box:** 30 minutes
+- **Time box:** 70 minutes
 - **Tests:** Records 9 (export, field file)
 
 **Goal.** Export one full day of records, and check that every field RTS 2025/416 asks for is
-either filled or marked not applicable.
+either supplied or marked not applicable. The export may take up to an hour; read the field
+file while it runs.
 
 **Done when**
 
 - The day exported as JSON lines in under an hour.
-- Every field number in the field file is filled in each record that should carry it, or is
-  marked not applicable with a reason.
+- The field file lists every field number of the RTS, each naming the record field that
+  supplies it or marked not applicable with a reason.
+- Every supplied field is filled in the export's records.
 - Your notes list every "not applicable" reason you would not accept from a venue.
 
 ## R2. Run the audit
 
 - **Kind:** clean
-- **Time box:** 30 minutes
+- **Time box:** 25 minutes
 - **Tests:** K7 (`fbx-audit`)
 
 **Goal.** Run `fbx-audit` over that day and read its report.
@@ -52,11 +54,12 @@ either filled or marked not applicable.
 ## R3. Trace one fill
 
 - **Kind:** clean
-- **Time box:** 30 minutes
+- **Time box:** 25 minutes
 - **Tests:** Records 1, 2 and 5 (records, positions, hash chain); rule 13 (trade reports)
 
-**Goal.** Take one of Retail A's fills and trace it from the order through the batch outcome
-and the public trade report to the archived record in the bucket.
+**Goal.** Take one of Retail A's fills (or, if Retail A has none, any seat's) and trace it
+from the order through the batch outcome and the public trade report to the archived record
+in the bucket.
 
 **Done when**
 
@@ -69,7 +72,7 @@ and the public trade report to the archived record in the bucket.
 ## R4. After two faults
 
 - **Kind:** guided
-- **Time box:** 45 minutes
+- **Time box:** 60 minutes
 - **Tests:** Records 3 (records outage, backup); rule 13 (late reports, incident records)
 - **Scenario:** `fbx-cert scenario run records-outage`, then `fbx-cert scenario run backup-block`
 
@@ -82,6 +85,7 @@ scenario prints.
 - You found the incident records for both runs.
 - Each trade report from the outage that came out late has one "trade report late" record
   with both its times, and `fbx-audit` agrees with every report's timing class.
-- After the backup block, the records show every object in the primary bucket also in the
-  backup.
+- After the backup block, the first hourly check after the undo finds every object of the
+  primary bucket in the backup. If it has not run when the time box ends, note the run id
+  and read the result the next day; the card is done only then.
 - `fbx-cert scenario check <run id>` says pass for both runs.

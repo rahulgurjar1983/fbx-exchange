@@ -68,19 +68,20 @@ again, and rebuild its open orders and fills from the API alone.
 ## M4. Does a stale quote get picked off?
 
 - **Kind:** guided
-- **Time box:** 75 minutes
+- **Time box:** 70 minutes
 - **Tests:** rule 9 step 2 (the batch price favours resting orders); K5 scorecard
 - **Scenario:** `fbx-cert scenario run snipe`
 
 **Goal.** See what a sniper earns from your quote when the Coinbase price moves, first on a
-planned book and then in an hour of your own quoting. Follow the steps the scenario prints,
-then quote both sides for an hour with the crowd's sniper on.
+planned book and then in 45 minutes of your own quoting. Follow the steps the scenario
+prints, then quote both sides for 45 minutes with the crowd's sniper on.
 
 **Done when**
 
 - In the scenario, your sell of 2 lots at R+1 filled at R+3, the sniper's own limit.
-- After the hour, you read `fbx-verify maker` for the hour: markouts, improvement kept and
-  stale fills.
+- Once 30 more batches have passed after you stop quoting (work M5 meanwhile), you read
+  `fbx-verify maker` for those 45 minutes: markouts, improvement kept and stale fills, with
+  no "no data" at any horizon except where `watch` had a gap.
 - Your notes say whether stale quotes cost you, and how much, from those numbers.
 - `fbx-cert scenario check <run id>` says pass.
 
