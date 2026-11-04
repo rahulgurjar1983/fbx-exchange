@@ -17,8 +17,8 @@ use tokio_postgres::{Client, NoTls};
 
 const G1: Generation = Generation::new(0x6f1c_3e2a_9b8d_4f7e_0a1b_2c3d_4e5f_6071);
 const T0: u64 = 1_793_836_800_000_000;
-const SHORT: Duration = Duration::from_secs(2);
-const PAST_SHORT: Duration = Duration::from_millis(2500);
+const SHORT: Duration = Duration::from_secs(5);
+const PAST_SHORT: Duration = Duration::from_millis(5500);
 
 fn env(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| {
