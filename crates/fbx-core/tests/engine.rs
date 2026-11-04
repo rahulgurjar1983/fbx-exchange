@@ -825,3 +825,22 @@ fn nothing_runs_between_an_outcome_and_its_queued_requests() {
         "after the queue, as usual"
     );
 }
+
+#[test]
+fn a_placement_refused_during_the_drain_is_remembered_for_its_client_id() {
+    let mut w = Writer::new();
+    let buy = accepted(&w.place(A, 1, Side::Buy, 10_000_000, 4));
+    w.seal();
+    w.cancel(A, buy);
+    w.engine.outcome().expect("outcome");
+    let refused = w.place(B, 5, Side::Buy, 10_000_000, 1);
+    assert_eq!(refused.reply, Reply::Rejected(Reject::OutcomePending));
+    let at = w.at();
+    w.engine.apply_queued(at, REF).expect("the queued cancel");
+    assert_eq!(
+        w.place(B, 5, Side::Buy, 10_000_000, 1),
+        refused,
+        "a repeat returns the first answer"
+    );
+    assert!(w.engine.open_orders(B).is_empty());
+}
