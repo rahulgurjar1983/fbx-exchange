@@ -14,7 +14,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.96.0
@@ -30,8 +30,14 @@ jobs:
         run: cargo +1.96.0 fmt --all --check
       - name: clippy
         run: cargo +1.96.0 clippy --workspace --all-targets --locked -- -D warnings
+      - name: docs
+        run: cargo +1.96.0 doc --workspace --no-deps --locked
+        env:
+          RUSTDOCFLAGS: -D warnings
       - name: test
         run: cargo +1.96.0 test --workspace --locked
+      - name: seal speed (Done when 10, core alone)
+        run: cargo +1.96.0 run --release --locked -p fbx-core --example seal_speed
       - name: cargo-hack
         run: cargo +1.96.0 hack check --workspace --each-feature --locked
       - name: cargo-udeps
@@ -43,3 +49,4 @@ jobs:
           python3 check/clearing_cases.py
           python3 check/fuzz_tie_price.py
           python3 check/fuzz_unfilled.py
+          python3 check/gen_vectors.py --check
