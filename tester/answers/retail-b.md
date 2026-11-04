@@ -18,9 +18,10 @@ be the one that list gives for that case.
 
 Scoring:
 
-- An attempt that was not refused, a 429 limit answered without HTTP 429, or a refusal that
-  changed your balance, reserved funds or open orders, is a failure of spec 1.
-- A refusal whose code is not the one the published list gives for that case, or a case the
-  list does not cover, is a mismatch between the code and its docs. It is fixed before the
+- An attempt that was not refused, a 429 limit answered without HTTP 429 or with a code that
+  is not in the published list at all, or a refusal that changed your balance, reserved funds
+  or open orders, is a failure of spec 1.
+- Any other refusal whose code is not the one the published list gives for that case, or a
+  case the list does not cover, is a mismatch between the code and its docs. It is fixed before the
   session counts toward the kit's Done list.
 - A limit missing from your list is a docs finding: the docs did not lead you to it.
