@@ -157,6 +157,41 @@ pub enum Reply {
     },
 }
 
+/// A reply and the batch of the order it is about (rule 4): `None` for the open batch, whose
+/// id is set when it seals, and for requests that name no single order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Answer {
+    /// The reply.
+    pub reply: Reply,
+    /// The target order's priority batch.
+    pub batch: Option<BatchId>,
+}
+
+/// The funds an open order holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Held {
+    /// A buy holds its price times its remaining size, in micro-USDT.
+    Usdt(u128),
+    /// A sell holds its remaining size.
+    Btc(Lots),
+}
+
+/// A request waiting for a sealed order's outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueuedRequest {
+    /// A cancel.
+    Cancel,
+    /// A modify to this price and size, if the order still has the expected size.
+    Modify {
+        /// The new limit.
+        price: Price,
+        /// The new size.
+        lots: Lots,
+        /// The size the request expects the order to have.
+        expected: Lots,
+    },
+}
+
 /// An account's balances, in micro-USDT and lots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Funds {
@@ -189,6 +224,10 @@ pub struct OpenOrder {
     pub tif: TimeInForce,
     /// Whether it is sealed into a batch awaiting its outcome.
     pub sealed: bool,
+    /// The funds it holds.
+    pub held: Held,
+    /// The requests queued against it, by the position they were made at.
+    pub queued: Vec<(Seq, QueuedRequest)>,
 }
 
 /// What applying an outcome did.
@@ -200,8 +239,6 @@ pub struct Applied {
     pub outcome: Outcome,
     /// The immediate-or-cancel orders that expired.
     pub expired: Vec<OrderId>,
-    /// The queued requests, applied in writer order, each with its final reply.
-    pub queued: Vec<(Seq, Reply)>,
 }
 
 /// Why the engine could not seal or apply an outcome.
@@ -213,6 +250,7 @@ pub struct EngineError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Kind {
     SealPending,
+    QueuePending,
     NothingSealed,
     Clear(ClearError),
     Overflow,
@@ -223,6 +261,12 @@ impl EngineError {
     #[must_use]
     pub const fn is_seal_pending(&self) -> bool {
         matches!(self.kind, Kind::SealPending)
+    }
+
+    /// Requests queued against the last batch have not all been applied (rule 4, next seal).
+    #[must_use]
+    pub const fn is_queue_pending(&self) -> bool {
+        matches!(self.kind, Kind::QueuePending)
     }
 
     /// No batch is sealed, so there is no outcome to apply.
@@ -236,6 +280,7 @@ impl fmt::Display for EngineError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.kind {
             Kind::SealPending => f.write_str("the last sealed batch has no outcome yet"),
+            Kind::QueuePending => f.write_str("queued requests have not all been applied"),
             Kind::NothingSealed => f.write_str("no batch is sealed"),
             Kind::Clear(e) => write!(f, "clearing failed: {e}"),
             Kind::Overflow => f.write_str("arithmetic overflow while applying an outcome"),
@@ -245,11 +290,11 @@ impl fmt::Display for EngineError {
 
 impl std::error::Error for EngineError {}
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Account {
     funds: Funds,
     faucet_day: Option<u32>,
-    answers: BTreeMap<u64, Reply>,
+    answers: BTreeMap<u64, Answer>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -259,24 +304,13 @@ enum Gone {
     Expired,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Live {
     account: AccountId,
     open: OpenOrder,
 }
 
-#[derive(Debug, Clone, Copy)]
-enum Pending {
-    Cancel(OrderId),
-    Modify {
-        order: OrderId,
-        price: Price,
-        lots: Lots,
-        expected: Lots,
-    },
-}
-
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Sealed {
     batch: BatchId,
     reference: Option<Price>,
@@ -284,17 +318,19 @@ struct Sealed {
 }
 
 /// The writer's state and its rules (spec 1 rules 2 to 8 and 11).
-#[derive(Debug, Clone)]
+///
+/// Two engines are equal when every balance, order, queued request, rotation number and
+/// remembered answer is equal, which is what a replay must reproduce.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Engine {
     config: EngineConfig,
     accounts: BTreeMap<AccountId, Account>,
     live: BTreeMap<OrderId, Live>,
-    gone: BTreeMap<OrderId, (AccountId, Gone)>,
+    gone: BTreeMap<OrderId, (AccountId, Gone, Option<BatchId>)>,
     rotation: Rotation,
     opened_this_batch: BTreeSet<AccountId>,
     sealed: Option<Sealed>,
-    queued: Vec<(Seq, AccountId, Pending)>,
-    reference: Option<Price>,
+    queued: Vec<(Seq, AccountId, OrderId, QueuedRequest)>,
 }
 
 impl Engine {
@@ -310,7 +346,6 @@ impl Engine {
             opened_this_batch: BTreeSet::new(),
             sealed: None,
             queued: Vec::new(),
-            reference: None,
         }
     }
 
@@ -366,40 +401,51 @@ impl Engine {
     }
 
     /// Places a new order in the open batch, at journal position `at`, checked against
-    /// `reference` (rules 2, 3 and 6). A repeated client id returns the first answer.
-    pub fn place(&mut self, place: Place, at: Seq, reference: Option<Price>) -> Reply {
-        self.reference = reference;
+    /// `reference` (rules 2, 3 and 6). A repeated client id returns the first answer and
+    /// changes nothing.
+    pub fn place(&mut self, place: Place, at: Seq, reference: Option<Price>) -> Answer {
         let Some(account) = self.accounts.get(&place.account) else {
-            return Reply::Rejected(Reject::UnknownAccount);
+            return answer(Reply::Rejected(Reject::UnknownAccount), None);
         };
         if let Some(first) = account.answers.get(&place.client_id) {
             return first.clone();
         }
-        let reply = match self.check_and_open(&place, at, None) {
+        let reply = match self.check_and_open(&place, at, reference) {
             Ok(order) => Reply::Accepted { order },
             Err(reject) => Reply::Rejected(reject),
         };
-        if let Some(a) = self.accounts.get_mut(&place.account) {
-            a.answers.insert(place.client_id, reply.clone());
+        let a = answer(reply, None);
+        if let Some(acc) = self.accounts.get_mut(&place.account) {
+            acc.answers.insert(place.client_id, a.clone());
         }
-        reply
+        a
     }
 
     /// Cancels an order: at once if it is not sealed, else queued until the outcome (rule 5).
-    pub fn cancel(&mut self, account: AccountId, order: OrderId, at: Seq) -> Reply {
+    pub fn cancel(&mut self, account: AccountId, order: OrderId, at: Seq) -> Answer {
         match self.live.get(&order) {
             Some(l) if l.account == account && l.open.sealed => {
-                self.queued.push((at, account, Pending::Cancel(order)));
-                Reply::Queued { order }
+                let batch = l.open.batch;
+                self.queued
+                    .push((at, account, order, QueuedRequest::Cancel));
+                answer(Reply::Queued { order }, batch)
             }
-            Some(l) if l.account == account => self.cancel_now(order),
-            _ => Reply::Rejected(self.why_not_live(account, order)),
+            Some(l) if l.account == account => {
+                let batch = l.open.batch;
+                answer(self.cancel_now(order), batch)
+            }
+            _ => self.not_live(account, order),
         }
     }
 
-    /// Modifies an order to `price` and `lots`, if its remaining size is `expected`: lowering
-    /// the size keeps its priority; any other change replaces it with a new order in the open
-    /// batch. A sealed order's modify is queued until the outcome (rules 4 and 5).
+    /// Modifies an order to `price` and `lots`, if its remaining size is `expected`, checked
+    /// against `reference`: lowering the size keeps its priority; any other change replaces it
+    /// with a new order at position `at` in the open batch. A sealed order's modify is queued
+    /// until the outcome (rules 4 and 5).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a modify names all its fields and its position"
+    )]
     pub fn modify(
         &mut self,
         account: AccountId,
@@ -408,29 +454,37 @@ impl Engine {
         lots: Lots,
         expected: Lots,
         at: Seq,
-    ) -> Reply {
+        reference: Option<Price>,
+    ) -> Answer {
         match self.live.get(&order) {
             Some(l) if l.account == account && l.open.sealed => {
+                let batch = l.open.batch;
                 self.queued.push((
                     at,
                     account,
-                    Pending::Modify {
-                        order,
+                    order,
+                    QueuedRequest::Modify {
                         price,
                         lots,
                         expected,
                     },
                 ));
-                Reply::Queued { order }
+                answer(Reply::Queued { order }, batch)
             }
-            Some(l) if l.account == account => self.modify_now(order, price, lots, expected, at),
-            _ => Reply::Rejected(self.why_not_live(account, order)),
+            Some(l) if l.account == account => {
+                let batch = l.open.batch;
+                answer(
+                    self.modify_now(order, price, lots, expected, at, reference),
+                    batch,
+                )
+            }
+            _ => self.not_live(account, order),
         }
     }
 
     /// Cancels every unsealed order of the account at once and queues cancels for its sealed
     /// ones (the maker's kill switch).
-    pub fn cancel_all(&mut self, account: AccountId, at: Seq) -> Reply {
+    pub fn cancel_all(&mut self, account: AccountId, at: Seq) -> Answer {
         let mine: Vec<(OrderId, bool)> = self
             .live
             .iter()
@@ -441,28 +495,33 @@ impl Engine {
         let mut queued = Vec::new();
         for (id, sealed) in mine {
             if sealed {
-                self.queued.push((at, account, Pending::Cancel(id)));
+                self.queued.push((at, account, id, QueuedRequest::Cancel));
                 queued.push(id);
             } else {
                 self.cancel_now(id);
                 cancelled.push(id);
             }
         }
-        Reply::CancelAll { cancelled, queued }
+        answer(Reply::CancelAll { cancelled, queued }, None)
     }
 
     /// Seals the open batch as `batch`, with the frozen `reference` (rules 4 and 11).
     ///
     /// # Errors
     ///
-    /// Fails if the last sealed batch has no outcome yet.
+    /// Fails if the last sealed batch has no outcome yet, or its queued requests have not all
+    /// been applied.
     pub fn seal(&mut self, batch: BatchId, reference: Option<Price>) -> Result<(), EngineError> {
         if self.sealed.is_some() {
             return Err(EngineError {
                 kind: Kind::SealPending,
             });
         }
-        self.reference = reference;
+        if !self.queued.is_empty() {
+            return Err(EngineError {
+                kind: Kind::QueuePending,
+            });
+        }
         for account in std::mem::take(&mut self.opened_this_batch) {
             self.rotation.open(account, batch);
         }
@@ -488,6 +547,12 @@ impl Engine {
         Ok(())
     }
 
+    /// Whether a batch is sealed and awaiting its outcome.
+    #[must_use]
+    pub const fn is_sealed(&self) -> bool {
+        self.sealed.is_some()
+    }
+
     /// The orders sealed into the batch awaiting its outcome, as the core clears them.
     #[must_use]
     pub fn sealed_orders(&self) -> Vec<Order> {
@@ -498,8 +563,8 @@ impl Engine {
     }
 
     /// Clears the sealed batch and applies its outcome: fills, released and refunded
-    /// reserves, the rotation, IOC expiry, and then the queued requests in writer order
-    /// (rule 4, Records 4).
+    /// reserves, the rotation and IOC expiry (rule 4, Records 4). The requests queued against
+    /// the batch are applied after, one at a time, by [`Engine::apply_queued`].
     ///
     /// # Errors
     ///
@@ -541,25 +606,37 @@ impl Engine {
         for l in self.live.values_mut() {
             l.open.sealed = false;
         }
-        let mut queued = Vec::new();
-        for (at, account, pending) in std::mem::take(&mut self.queued) {
-            let reply = match pending {
-                Pending::Cancel(order) => self.cancel(account, order, at),
-                Pending::Modify {
-                    order,
-                    price,
-                    lots,
-                    expected,
-                } => self.modify(account, order, price, lots, expected, at),
-            };
-            queued.push((at, reply));
-        }
         Ok(Applied {
             batch: sealed.batch,
             outcome,
             expired,
-            queued,
         })
+    }
+
+    /// The number of requests queued against the last sealed batch and not yet applied.
+    #[must_use]
+    pub fn queued_len(&self) -> usize {
+        self.queued.len()
+    }
+
+    /// Applies the oldest queued request, after its batch's outcome, at journal position `at`
+    /// and against `reference`; a replacement order gets `at` as its position (rule 4). Returns
+    /// the position the request was made at and its final answer, or `None` if nothing is
+    /// queued or the batch has no outcome yet.
+    pub fn apply_queued(&mut self, at: Seq, reference: Option<Price>) -> Option<(Seq, Answer)> {
+        if self.sealed.is_some() || self.queued.is_empty() {
+            return None;
+        }
+        let (made, account, order, request) = self.queued.remove(0);
+        let reply = match request {
+            QueuedRequest::Cancel => self.cancel(account, order, at),
+            QueuedRequest::Modify {
+                price,
+                lots,
+                expected,
+            } => self.modify(account, order, price, lots, expected, at, reference),
+        };
+        Some((made, reply))
     }
 
     /// An account's balances; zero for an unknown account.
@@ -571,14 +648,24 @@ impl Engine {
             .unwrap_or_default()
     }
 
-    /// An account's open orders, by the position they were accepted at.
+    /// An account's open orders, by the position they were accepted at, with the funds each
+    /// holds and the requests queued against it.
     #[must_use]
     pub fn open_orders(&self, account: AccountId) -> Vec<OpenOrder> {
         let mut out: Vec<OpenOrder> = self
             .live
-            .values()
-            .filter(|l| l.account == account)
-            .map(|l| l.open.clone())
+            .iter()
+            .filter(|(_, l)| l.account == account)
+            .map(|(id, l)| {
+                let mut open = l.open.clone();
+                open.queued = self
+                    .queued
+                    .iter()
+                    .filter(|(_, _, o, _)| o == id)
+                    .map(|(at, _, _, r)| (*at, *r))
+                    .collect();
+                open
+            })
             .collect();
         out.sort_by_key(|o| o.seq);
         out
@@ -590,12 +677,17 @@ impl Engine {
         &self.rotation
     }
 
-    fn why_not_live(&self, account: AccountId, order: OrderId) -> Reject {
+    fn not_live(&self, account: AccountId, order: OrderId) -> Answer {
         match self.gone.get(&order) {
-            Some((owner, Gone::Filled)) if *owner == account => Reject::AlreadyFilled,
-            Some((owner, Gone::Cancelled)) if *owner == account => Reject::AlreadyCancelled,
-            Some((owner, Gone::Expired)) if *owner == account => Reject::AlreadyExpired,
-            _ => Reject::UnknownOrder,
+            Some((owner, why, batch)) if *owner == account => answer(
+                Reply::Rejected(match why {
+                    Gone::Filled => Reject::AlreadyFilled,
+                    Gone::Cancelled => Reject::AlreadyCancelled,
+                    Gone::Expired => Reject::AlreadyExpired,
+                }),
+                *batch,
+            ),
+            _ => answer(Reply::Rejected(Reject::UnknownOrder), None),
         }
     }
 
@@ -603,7 +695,7 @@ impl Engine {
         &mut self,
         place: &Place,
         at: Seq,
-        replacing: Option<OrderId>,
+        reference: Option<Price>,
     ) -> Result<OrderId, Reject> {
         if place.lots.get() == 0 {
             return Err(Reject::ZeroSize);
@@ -611,16 +703,12 @@ impl Engine {
         if place.lots > Order::MAX_LOTS {
             return Err(Reject::TooLarge);
         }
-        let reference = self.reference.ok_or(Reject::NoReference)?;
+        let reference = reference.ok_or(Reject::NoReference)?;
         if outside_collar(place.side, place.price, reference, self.config.collar)? {
             return Err(Reject::Collar);
         }
-        let mine = self
-            .live
-            .iter()
-            .filter(|(id, l)| l.account == place.account && Some(**id) != replacing);
         let mut open = 0usize;
-        for (_, l) in mine {
+        for l in self.live.values().filter(|l| l.account == place.account) {
             open = open.saturating_add(1);
             let crosses = match place.side {
                 Side::Buy => l.open.side == Side::Sell && place.price >= l.open.price,
@@ -638,30 +726,29 @@ impl Engine {
             .get_mut(&place.account)
             .ok_or(Reject::UnknownAccount)?
             .funds;
-        match place.side {
+        let held = match place.side {
             Side::Buy => {
-                let cost = cost(place.price, place.lots).ok_or(Reject::Funds)?;
-                let left = funds
-                    .usdt_available
-                    .checked_sub(cost)
-                    .ok_or(Reject::Funds)?;
-                let held = funds.usdt_reserved.checked_add(cost).ok_or(Reject::Funds)?;
+                let c = cost(place.price, place.lots).ok_or(Reject::Funds)?;
+                let left = funds.usdt_available.checked_sub(c).ok_or(Reject::Funds)?;
+                let reserved = funds.usdt_reserved.checked_add(c).ok_or(Reject::Funds)?;
                 funds.usdt_available = left;
-                funds.usdt_reserved = held;
+                funds.usdt_reserved = reserved;
+                Held::Usdt(c)
             }
             Side::Sell => {
                 let left = funds
                     .btc_available_lots
                     .checked_sub(place.lots.get())
                     .ok_or(Reject::Funds)?;
-                let held = funds
+                let reserved = funds
                     .btc_reserved_lots
                     .checked_add(place.lots.get())
                     .ok_or(Reject::Funds)?;
                 funds.btc_available_lots = left;
-                funds.btc_reserved_lots = held;
+                funds.btc_reserved_lots = reserved;
+                Held::Btc(place.lots)
             }
-        }
+        };
         let id = OrderId::new(u128::from(at.get()));
         self.live.insert(
             id,
@@ -676,6 +763,8 @@ impl Engine {
                     seq: at,
                     tif: place.tif,
                     sealed: false,
+                    held,
+                    queued: Vec::new(),
                 },
             },
         );
@@ -695,6 +784,7 @@ impl Engine {
         lots: Lots,
         expected: Lots,
         at: Seq,
+        reference: Option<Price>,
     ) -> Reply {
         let Some(l) = self.live.get(&order).cloned() else {
             return Reply::Rejected(Reject::UnknownOrder);
@@ -712,6 +802,7 @@ impl Engine {
             self.release_lots(order, Lots::new(less));
             if let Some(live) = self.live.get_mut(&order) {
                 live.open.lots = lots;
+                live.open.held = held(live.open.side, live.open.price, lots);
             }
             return Reply::Modified { order };
         }
@@ -726,9 +817,10 @@ impl Engine {
             lots,
             tif: l.open.tif,
         };
-        match self.check_and_open(&place, at, Some(order)) {
+        match self.check_and_open(&place, at, reference) {
             Ok(new) => {
-                self.gone.insert(order, (l.account, Gone::Cancelled));
+                self.gone
+                    .insert(order, (l.account, Gone::Cancelled, l.open.batch));
                 Reply::Replaced { old: order, new }
             }
             Err(reject) => {
@@ -746,10 +838,12 @@ impl Engine {
         let funds = &mut self.accounts.get_mut(&l.account)?.funds;
         match l.open.side {
             Side::Buy => {
-                let held = cost(l.open.price, filled)?;
+                let reserved = cost(l.open.price, filled)?;
                 let paid = cost(price, filled)?;
-                funds.usdt_reserved = funds.usdt_reserved.checked_sub(held)?;
-                funds.usdt_available = funds.usdt_available.checked_add(held.checked_sub(paid)?)?;
+                funds.usdt_reserved = funds.usdt_reserved.checked_sub(reserved)?;
+                funds.usdt_available = funds
+                    .usdt_available
+                    .checked_add(reserved.checked_sub(paid)?)?;
                 funds.btc_available_lots = funds.btc_available_lots.checked_add(filled.get())?;
             }
             Side::Sell => {
@@ -762,6 +856,7 @@ impl Engine {
             self.remove(order, Gone::Filled);
         } else if let Some(live) = self.live.get_mut(&order) {
             live.open.lots = Lots::new(left);
+            live.open.held = held(live.open.side, live.open.price, live.open.lots);
         }
         Some(())
     }
@@ -783,21 +878,21 @@ impl Engine {
         match side {
             Side::Buy => {
                 if let Some(c) = cost(price, lots)
-                    && let (Some(held), Some(free)) = (
+                    && let (Some(reserved), Some(free)) = (
                         a.funds.usdt_reserved.checked_sub(c),
                         a.funds.usdt_available.checked_add(c),
                     )
                 {
-                    a.funds.usdt_reserved = held;
+                    a.funds.usdt_reserved = reserved;
                     a.funds.usdt_available = free;
                 }
             }
             Side::Sell => {
-                if let (Some(held), Some(free)) = (
+                if let (Some(reserved), Some(free)) = (
                     a.funds.btc_reserved_lots.checked_sub(lots.get()),
                     a.funds.btc_available_lots.checked_add(lots.get()),
                 ) {
-                    a.funds.btc_reserved_lots = held;
+                    a.funds.btc_reserved_lots = reserved;
                     a.funds.btc_available_lots = free;
                 }
             }
@@ -806,8 +901,19 @@ impl Engine {
 
     fn remove(&mut self, order: OrderId, why: Gone) {
         if let Some(l) = self.live.remove(&order) {
-            self.gone.insert(order, (l.account, why));
+            self.gone.insert(order, (l.account, why, l.open.batch));
         }
+    }
+}
+
+const fn answer(reply: Reply, batch: Option<BatchId>) -> Answer {
+    Answer { reply, batch }
+}
+
+fn held(side: Side, price: Price, lots: Lots) -> Held {
+    match side {
+        Side::Buy => Held::Usdt(cost(price, lots).unwrap_or(u128::MAX)),
+        Side::Sell => Held::Btc(lots),
     }
 }
 
