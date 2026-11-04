@@ -771,3 +771,114 @@ async fn each_fill_record_carries_the_fee_charged_and_a_restart_rebuilds_the_fee
     assert_eq!(second.engine(), &before);
     assert_eq!(second.engine().fee_account(), 8_000);
 }
+
+async fn snapshot_after_a_session(w: &World) -> (Writer, fbx_journal::Position) {
+    let mut writer = w.start("a").await;
+    session(&mut writer).await;
+    let at = writer.snapshot().await.expect("snapshot");
+    (writer, at)
+}
+
+#[tokio::test]
+async fn a_restart_loads_the_newest_snapshot_on_the_chain_and_replays_after_it() {
+    let w = world().await;
+    let (mut first, at) = snapshot_after_a_session(&w).await;
+    assert_eq!(
+        at,
+        first
+            .records()
+            .await
+            .expect("records")
+            .last()
+            .expect("records")
+            .position
+    );
+    assert_eq!(w.store.snapshots().await.expect("list"), vec![at]);
+    accepted(&mut first, place(A, 9, Side::Buy, 10_000_000, 2)).await;
+    let before = first.engine().clone();
+    drop(first);
+    tokio::time::sleep(PAST_LEASE).await;
+    let second = w.start("b").await;
+    assert_eq!(second.restored_from(), Some(at));
+    assert_eq!(second.engine(), &before);
+}
+
+#[tokio::test]
+async fn a_snapshot_is_the_same_bytes_whenever_it_is_taken_of_the_same_state() {
+    let w = world().await;
+    let (mut first, at) = snapshot_after_a_session(&w).await;
+    assert_eq!(first.snapshot().await.expect("again"), at);
+    let bytes = w.store.snapshot(at).await.expect("get").expect("there");
+    drop(first);
+    tokio::time::sleep(PAST_LEASE).await;
+    let mut second = w.start("b").await;
+    assert_eq!(second.restored_from(), Some(at));
+    assert_eq!(
+        second
+            .snapshot()
+            .await
+            .expect("a restored writer snapshots the same state"),
+        at
+    );
+    assert_eq!(
+        w.store.snapshot(at).await.expect("get").expect("there"),
+        bytes
+    );
+}
+
+#[tokio::test]
+async fn a_snapshot_whose_hash_is_not_on_the_chain_is_passed_over() {
+    let w = world().await;
+    let other = world().await;
+    let mut theirs = other.start("a").await;
+    handle(&mut theirs, Request::OpenAccount(AccountId::new(4))).await;
+    session(&mut theirs).await;
+    let at = theirs.snapshot().await.expect("snapshot");
+    drop(theirs);
+    let mut mine = w.start("a").await;
+    handle(&mut mine, Request::OpenAccount(AccountId::new(3))).await;
+    session(&mut mine).await;
+    let records = mine.records().await.expect("records");
+    let same = records
+        .iter()
+        .find(|r| r.position == at)
+        .expect("the same position in both journals");
+    assert_eq!(same.position, at);
+    let foreign = other.store.snapshot(at).await.expect("get").expect("there");
+    w.store.put_snapshot(at, &foreign).await.expect("put");
+    let before = mine.engine().clone();
+    drop(mine);
+    tokio::time::sleep(PAST_LEASE).await;
+    let restarted = w.start("b").await;
+    assert_eq!(
+        restarted.restored_from(),
+        None,
+        "another journal's snapshot at the same position has another hash"
+    );
+    assert_eq!(restarted.engine(), &before);
+}
+
+#[tokio::test]
+async fn records_after_a_snapshot_are_still_checked_on_replay() {
+    let w = world().await;
+    let (first, _) = snapshot_after_a_session(&w).await;
+    drop(first);
+    tokio::time::sleep(PAST_LEASE).await;
+    w.forge(vec![(
+        Some(A),
+        Body::Balance {
+            asset: Asset::Usdt,
+            available: 1,
+            reserved: 0,
+        },
+    )])
+    .await;
+    tokio::time::sleep(PAST_LEASE).await;
+    let db = JournalDb::connect(&w.writer_url, "b", LEASE)
+        .await
+        .expect("the lease is free");
+    let e = Writer::start(db, w.store.clone(), G1, UtcMicros::new(T0))
+        .await
+        .expect_err("a record the writer would not write, after the snapshot");
+    assert!(e.is_replay(), "{e}");
+}
