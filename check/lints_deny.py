@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import shutil
@@ -15,6 +16,7 @@ EXPECTED = {
     "clippy": "allow_attributes_without_reason as_conversions as_pointer_underscore assertions_on_result_states cargo clone_on_ref_ptr complexity correctness deref_by_slicing disallowed_script_idents empty_drop empty_enum_variants_with_brackets empty_structs_with_brackets float_arithmetic fn_to_numeric_cast_any if_then_some_else_none map_err_ignore pedantic perf redundant_type_annotations renamed_function_params semicolon_outside_block style suspicious too_long_first_doc_paragraph undocumented_unsafe_blocks unnecessary_safety_comment unnecessary_safety_doc unneeded_field_pattern unused_result_ok",
 }
 ALLOWED = {"clippy::literal_string_with_formatting_args"}
+FORBIDDEN = {"rust::unsafe_code"}
 
 
 def level(cfg):
@@ -26,7 +28,12 @@ found = {f"{tool}::{name}": level(cfg) for tool, table in lints.items() for name
 fails = [f"{lint} missing" for tool, names in EXPECTED.items() for lint in (f"{tool}::{n}" for n in names.split()) if lint not in found]
 fails += [f"{lint} = {lvl}" for lint, lvl in found.items() if lvl not in {"deny", "forbid"} and not (lvl == "allow" and lint in ALLOWED)]
 fails += [f"{lint} = {found[lint]}, expected allow" for lint in ALLOWED if found.get(lint) != "allow"]
-for manifest in sorted(ROOT.glob("crates/*/Cargo.toml")):
+fails += [f"{lint} = {found[lint]}, expected forbid" for lint in FORBIDDEN if found.get(lint) != "forbid"]
+meta = json.loads(subprocess.run([*CARGO, "metadata", "--no-deps", "--format-version", "1", "--locked"], cwd=ROOT, capture_output=True, text=True, check=True).stdout)
+members = [Path(p["manifest_path"]) for p in meta["packages"] if p["id"] in meta["workspace_members"]]
+if not members:
+    fails.append("cargo metadata lists no workspace members")
+for manifest in sorted(members):
     if tomllib.loads(manifest.read_text()).get("lints", {}).get("workspace") is not True:
         fails.append(f"{manifest.relative_to(ROOT)} does not set [lints] workspace = true")
 if fails:
