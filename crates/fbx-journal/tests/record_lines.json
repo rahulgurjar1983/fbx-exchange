@@ -32,63 +32,79 @@
     "hash": "0bafca6c8c8efc44433425bc1ffa450032d4833ed9a33c7808a37d990595f80a"
   },
   {
-    "line": "{\"account\":\"00000000000000000000000000000001\",\"body\":{\"client_id\":7,\"lots\":10,\"price\":10500000,\"reference\":10200000,\"side\":\"buy\",\"tif\":\"gtc\"},\"gen\":\"c0ffee00112233445566778899aabbcc\",\"kind\":\"order_accepted\",\"prev\":\"0bafca6c8c8efc44433425bc1ffa450032d4833ed9a33c7808a37d990595f80a\",\"seq\":8,\"time\":\"2026-11-05T01:00:01.000000Z\"}",
-    "hash": "8e18b839f042b49832c600899b3a710cc071611af26c6900107fc15b058175e7"
+    "line": "{\"account\":\"00000000000000000000000000000001\",\"body\":{\"asset\":\"usdt\",\"available\":10000000000,\"reserved\":0},\"gen\":\"c0ffee00112233445566778899aabbcc\",\"kind\":\"balance\",\"prev\":\"0bafca6c8c8efc44433425bc1ffa450032d4833ed9a33c7808a37d990595f80a\",\"seq\":8,\"time\":\"2026-11-05T01:00:01.000000Z\"}",
+    "hash": "f8830d5a0c9eb076a8b791c2fdf612951d9f90f8558525649ce855b29fc8ffb3"
   },
   {
-    "line": "{\"account\":\"00000000000000000000000000000001\",\"body\":{\"client_id\":8,\"reason\":\"collar\"},\"gen\":\"c0ffee00112233445566778899aabbcc\",\"kind\":\"order_rejected\",\"prev\":\"8e18b839f042b49832c600899b3a710cc071611af26c6900107fc15b058175e7\",\"seq\":9,\"time\":\"2026-11-05T01:00:01.000000Z\"}",
-    "hash": "666a3547a5309852dee6213b71493c16a2edcff6e0b9b7fde43ace0b34eb88dc"
+    "line": "{\"account\":\"00000000000000000000000000000001\",\"body\":{\"asset\":\"btc\",\"available\":1000,\"reserved\":0},\"gen\":\"c0ffee00112233445566778899aabbcc\",\"kind\":\"balance\",\"prev\":\"f8830d5a0c9eb076a8b791c2fdf612951d9f90f8558525649ce855b29fc8ffb3\",\"seq\":9,\"time\":\"2026-11-05T01:00:01.000000Z\"}",
+    "hash": "48bd75223ee1d11abcab833dbe050399bd69b8da46e358be571aa9a8ecb0c0d2"
   },
   {
-    "line": "{\"account\":\"00000000000000000000000000000002\",\"body\":{\"client_id\":1,\"lots\":4,\"price\":10000000,\"reference\":10200000,\"side\":\"sell\",\"tif\":\"ioc\"},\"gen\":\"c0ffee00112233445566778899aabbcc\",\"kind\":\"order_accepted\",\"prev\":\"666a3547a5309852dee6213b71493c16a2edcff6e0b9b7fde43ace0b34eb88dc\",\"seq\":10,\"time\":\"2026-11-05T01:00:01.000000Z\"}",
-    "hash": "482976f925b096df0b63c0ff456a4ed86049710800fb85bb00d20d28dcb952a8"
+    "line": "{\"account\":\"00000000000000000000000000000001\",\"body\":{\"client_id\":7,\"lots\":10,\"price\":10500000,\"reference\":10200000,\"side\":\"buy\",\"tif\":\"gtc\"},\"gen\":\"c0ffee00112233445566778899aabbcc\",\"kind\":\"order_accepted\",\"prev\":\"48bd75223ee1d11abcab833dbe050399bd69b8da46e358be571aa9a8ecb0c0d2\",\"seq\":10,\"time\":\"2026-11-05T01:00:01.000000Z\"}",
+    "hash": "a88f3cdda5a4dc9352907d38726453439d1c7e9fa1c5a93e1e8159cd3680c3d9"
   },
   {
-    "line": "{\"account\":null,\"body\":{\"commitment\":\"1c10b5730be4ffcaea47a630d1775fae56ad961ff8140d801238f0492bfcc209\",\"reference\":10200000,\"rule_version\":1,\"scheduled\":\"2026-11-05T01:01:00.000000Z\"},\"gen\":\"c0ffee00112233445566778899aabbcc\",\"kind\":\"seal\",\"prev\":\"482976f925b096df0b63c0ff456a4ed86049710800fb85bb00d20d28dcb952a8\",\"seq\":11,\"time\":\"2026-11-05T01:00:01.000000Z\"}",
-    "hash": "51eaf2f5c565f463eb96f8d4520223dc04804acd44cf4d92d0b10bc2b9737550"
+    "line": "{\"account\":\"00000000000000000000000000000001\",\"body\":{\"asset\":\"usdt\",\"available\":9895000000,\"reserved\":105000000},\"gen\":\"c0ffee00112233445566778899aabbcc\",\"kind\":\"balance\",\"prev\":\"a88f3cdda5a4dc9352907d38726453439d1c7e9fa1c5a93e1e8159cd3680c3d9\",\"seq\":11,\"time\":\"2026-11-05T01:00:01.000000Z\"}",
+    "hash": "316fd89ca79b7b8af13f2e4ae920903404b25a160b02856f83420d61b330fa79"
   },
   {
-    "line": "{\"account\":\"00000000000000000000000000000001\",\"body\":{\"expected\":10,\"lots\":6,\"order\":8,\"price\":10500000,\"request\":\"modify\"},\"gen\":\"c0ffee00112233445566778899aabbcc\",\"kind\":\"request_queued\",\"prev\":\"51eaf2f5c565f463eb96f8d4520223dc04804acd44cf4d92d0b10bc2b9737550\",\"seq\":12,\"time\":\"2026-11-05T01:00:01.000000Z\"}",
-    "hash": "7fa010c9fcd9ebd47896a9773fe04aa12d2ec7ac4c9162518a85da8c0041916a"
+    "line": "{\"account\":\"00000000000000000000000000000001\",\"body\":{\"client_id\":8,\"lots\":1,\"price\":12000000,\"reason\":\"collar\",\"reference\":10200000,\"side\":\"buy\",\"tif\":\"gtc\"},\"gen\":\"c0ffee00112233445566778899aabbcc\",\"kind\":\"order_rejected\",\"prev\":\"316fd89ca79b7b8af13f2e4ae920903404b25a160b02856f83420d61b330fa79\",\"seq\":12,\"time\":\"2026-11-05T01:00:01.000000Z\"}",
+    "hash": "a01ca56392339128398e3703c7fd1a66c9149dce35fc5a6be6b65573e0d75b49"
   },
   {
-    "line": "{\"account\":null,\"body\":{\"batch\":11,\"curves\":[[10000000,10,4],[10500000,10,4]],\"price\":10500000,\"reason\":null,\"result\":\"clear\",\"volume\":4},\"gen\":\"c0ffee00112233445566778899aabbcc\",\"kind\":\"outcome\",\"prev\":\"7fa010c9fcd9ebd47896a9773fe04aa12d2ec7ac4c9162518a85da8c0041916a\",\"seq\":13,\"time\":\"2026-11-05T01:00:01.000000Z\"}",
-    "hash": "1f06424a6b147ccd6c8ed30d910e5276c5cf78ba35effbf3da18698fddf965e0"
+    "line": "{\"account\":\"00000000000000000000000000000002\",\"body\":{\"client_id\":1,\"lots\":4,\"price\":10000000,\"reference\":10200000,\"side\":\"sell\",\"tif\":\"ioc\"},\"gen\":\"c0ffee00112233445566778899aabbcc\",\"kind\":\"order_accepted\",\"prev\":\"a01ca56392339128398e3703c7fd1a66c9149dce35fc5a6be6b65573e0d75b49\",\"seq\":13,\"time\":\"2026-11-05T01:00:01.000000Z\"}",
+    "hash": "98a8a64f4081a235707fc51b71805a493625975469eedbb4d36cbde21d54a466"
   },
   {
-    "line": "{\"account\":\"00000000000000000000000000000001\",\"body\":{\"lots\":4,\"order\":8,\"price\":10500000},\"gen\":\"c0ffee00112233445566778899aabbcc\",\"kind\":\"fill\",\"prev\":\"1f06424a6b147ccd6c8ed30d910e5276c5cf78ba35effbf3da18698fddf965e0\",\"seq\":14,\"time\":\"2026-11-05T01:00:01.000000Z\"}",
-    "hash": "1c9b6359bf852760c898863764d7e1d4d9626d7d6e084fc45f2a1a3c75a0ab96"
+    "line": "{\"account\":null,\"body\":{\"commitment\":\"1c10b5730be4ffcaea47a630d1775fae56ad961ff8140d801238f0492bfcc209\",\"reference\":10200000,\"rule_version\":1,\"scheduled\":\"2026-11-05T01:01:00.000000Z\"},\"gen\":\"c0ffee00112233445566778899aabbcc\",\"kind\":\"seal\",\"prev\":\"98a8a64f4081a235707fc51b71805a493625975469eedbb4d36cbde21d54a466\",\"seq\":14,\"time\":\"2026-11-05T01:00:01.000000Z\"}",
+    "hash": "4a21f7cf050d4557c6ae55aec3156746a1469febd06909865a2da044f64f4487"
   },
   {
-    "line": "{\"account\":\"00000000000000000000000000000002\",\"body\":{\"lots\":4,\"order\":10,\"price\":10500000},\"gen\":\"c0ffee00112233445566778899aabbcc\",\"kind\":\"fill\",\"prev\":\"1c9b6359bf852760c898863764d7e1d4d9626d7d6e084fc45f2a1a3c75a0ab96\",\"seq\":15,\"time\":\"2026-11-05T01:00:01.000000Z\"}",
-    "hash": "6fdebcc29184d88f09ef15328c800b54d6a0e17397eb3a2448d460514319c0fe"
+    "line": "{\"account\":\"00000000000000000000000000000001\",\"body\":{\"expected\":10,\"lots\":6,\"order\":10,\"price\":10500000,\"request\":\"modify\"},\"gen\":\"c0ffee00112233445566778899aabbcc\",\"kind\":\"request_queued\",\"prev\":\"4a21f7cf050d4557c6ae55aec3156746a1469febd06909865a2da044f64f4487\",\"seq\":15,\"time\":\"2026-11-05T01:00:01.000000Z\"}",
+    "hash": "82684f1e557e726cd22d6b38d63141523280db3f3171c3fe3543ceb3b09106bc"
   },
   {
-    "line": "{\"account\":\"00000000000000000000000000000001\",\"body\":{\"order\":8,\"reason\":\"changed_by_fill\",\"request\":\"modify\"},\"gen\":\"c0ffee00112233445566778899aabbcc\",\"kind\":\"request_refused\",\"prev\":\"6fdebcc29184d88f09ef15328c800b54d6a0e17397eb3a2448d460514319c0fe\",\"seq\":16,\"time\":\"2026-11-05T01:00:01.000000Z\"}",
-    "hash": "24497eacdd59ba498e36317679fe577dfee629d65800beab96deffd44a35ea31"
+    "line": "{\"account\":null,\"body\":{\"batch_gen\":\"c0ffee00112233445566778899aabbcc\",\"batch_seq\":14,\"curves\":[[10000000,10,4],[10500000,10,4]],\"price\":10500000,\"reason\":null,\"result\":\"clear\",\"volume\":4},\"gen\":\"c0ffee00112233445566778899aabbcc\",\"kind\":\"outcome\",\"prev\":\"82684f1e557e726cd22d6b38d63141523280db3f3171c3fe3543ceb3b09106bc\",\"seq\":16,\"time\":\"2026-11-05T01:00:01.000000Z\"}",
+    "hash": "8f982ed90d5e930da48f5392aa36eaa88ed2361aec7e6745c43b02b3b1aeaf18"
   },
   {
-    "line": "{\"account\":\"00000000000000000000000000000001\",\"body\":{\"lots\":5,\"order\":8},\"gen\":\"c0ffee00112233445566778899aabbcc\",\"kind\":\"order_modified\",\"prev\":\"24497eacdd59ba498e36317679fe577dfee629d65800beab96deffd44a35ea31\",\"seq\":17,\"time\":\"2026-11-05T01:00:01.000000Z\"}",
-    "hash": "2a54b08a83fd3b637eadb041944c16f6d9122c4f77b23d650a8725daa8b31a7a"
+    "line": "{\"account\":\"00000000000000000000000000000001\",\"body\":{\"lots\":4,\"order\":10,\"price\":10500000},\"gen\":\"c0ffee00112233445566778899aabbcc\",\"kind\":\"fill\",\"prev\":\"8f982ed90d5e930da48f5392aa36eaa88ed2361aec7e6745c43b02b3b1aeaf18\",\"seq\":17,\"time\":\"2026-11-05T01:00:01.000000Z\"}",
+    "hash": "d1d4c26ff6e02f16258934a936735da816f061489760109dcb1a78941e9d1c17"
   },
   {
-    "line": "{\"account\":\"00000000000000000000000000000001\",\"body\":{\"lots\":5,\"order\":8,\"price\":10400000,\"reference\":10200000},\"gen\":\"c0ffee00112233445566778899aabbcc\",\"kind\":\"order_replaced\",\"prev\":\"2a54b08a83fd3b637eadb041944c16f6d9122c4f77b23d650a8725daa8b31a7a\",\"seq\":18,\"time\":\"2026-11-05T01:00:01.000000Z\"}",
-    "hash": "bfa7c4926090a360f5da0e816af067de712eca7dbbf3cfc94cdb657c87fb8e46"
+    "line": "{\"account\":\"00000000000000000000000000000002\",\"body\":{\"lots\":4,\"order\":13,\"price\":10500000},\"gen\":\"c0ffee00112233445566778899aabbcc\",\"kind\":\"fill\",\"prev\":\"d1d4c26ff6e02f16258934a936735da816f061489760109dcb1a78941e9d1c17\",\"seq\":18,\"time\":\"2026-11-05T01:00:01.000000Z\"}",
+    "hash": "322d59c03f1f2d2a28656cd9416230f79da290079678831205ed6e8d4bcf9d15"
   },
   {
-    "line": "{\"account\":\"00000000000000000000000000000001\",\"body\":{\"by\":\"cancel_all\",\"order\":18},\"gen\":\"c0ffee00112233445566778899aabbcc\",\"kind\":\"order_cancelled\",\"prev\":\"bfa7c4926090a360f5da0e816af067de712eca7dbbf3cfc94cdb657c87fb8e46\",\"seq\":19,\"time\":\"2026-11-05T01:00:01.000000Z\"}",
-    "hash": "8193ced66294e74d82a6914c05c73b9e2cdebd3642cc5b7086ff5ffd46dc7ebd"
+    "line": "{\"account\":\"00000000000000000000000000000001\",\"body\":{\"order\":10,\"queued_at\":15,\"reason\":\"changed_by_fill\",\"reference\":10200000,\"request\":\"modify\"},\"gen\":\"c0ffee00112233445566778899aabbcc\",\"kind\":\"request_refused\",\"prev\":\"322d59c03f1f2d2a28656cd9416230f79da290079678831205ed6e8d4bcf9d15\",\"seq\":19,\"time\":\"2026-11-05T01:00:01.000000Z\"}",
+    "hash": "a38c1aafdad5cc7d4830085369ed92b59eb76ae69867374e9f6c44456299c5fd"
   },
   {
-    "line": "{\"account\":\"00000000000000000000000000000002\",\"body\":{\"order\":10},\"gen\":\"c0ffee00112233445566778899aabbcc\",\"kind\":\"order_expired\",\"prev\":\"8193ced66294e74d82a6914c05c73b9e2cdebd3642cc5b7086ff5ffd46dc7ebd\",\"seq\":20,\"time\":\"2026-11-05T01:00:01.000000Z\"}",
-    "hash": "03b17c23fd62ba048c7a2f33fd7211cb6f6001df5063bc4548bb3b1da256e7b4"
+    "line": "{\"account\":\"00000000000000000000000000000001\",\"body\":{\"lots\":5,\"order\":10,\"queued_at\":null},\"gen\":\"c0ffee00112233445566778899aabbcc\",\"kind\":\"order_modified\",\"prev\":\"a38c1aafdad5cc7d4830085369ed92b59eb76ae69867374e9f6c44456299c5fd\",\"seq\":20,\"time\":\"2026-11-05T01:00:01.000000Z\"}",
+    "hash": "7c2132c403e37ca40958f04657a022baa82867ef9ab0c822d44293555755f6b5"
   },
   {
-    "line": "{\"account\":null,\"body\":{\"batch\":31,\"curves\":[],\"price\":null,\"reason\":\"collar\",\"result\":\"hold\",\"volume\":null},\"gen\":\"c0ffee00112233445566778899aabbcc\",\"kind\":\"outcome\",\"prev\":\"03b17c23fd62ba048c7a2f33fd7211cb6f6001df5063bc4548bb3b1da256e7b4\",\"seq\":21,\"time\":\"2026-11-05T01:00:01.000000Z\"}",
-    "hash": "b117d7454b55cc622f714ec079912af5eecd36d962503ed717146164a0588793"
+    "line": "{\"account\":\"00000000000000000000000000000001\",\"body\":{\"lots\":5,\"order\":10,\"price\":10400000,\"queued_at\":null,\"reference\":10200000},\"gen\":\"c0ffee00112233445566778899aabbcc\",\"kind\":\"order_replaced\",\"prev\":\"7c2132c403e37ca40958f04657a022baa82867ef9ab0c822d44293555755f6b5\",\"seq\":21,\"time\":\"2026-11-05T01:00:01.000000Z\"}",
+    "hash": "448696c9c4252e67e09b3f5231421f8bd5fdcc25cfcaee7c540983d16db46d5b"
   },
   {
-    "line": "{\"account\":null,\"body\":{\"batch\":51,\"curves\":[[9900000,0,3]],\"price\":null,\"reason\":null,\"result\":\"no_trade\",\"volume\":null},\"gen\":\"c0ffee00112233445566778899aabbcc\",\"kind\":\"outcome\",\"prev\":\"b117d7454b55cc622f714ec079912af5eecd36d962503ed717146164a0588793\",\"seq\":22,\"time\":\"2026-11-05T01:00:01.000000Z\"}",
-    "hash": "8c1c8446820b54950579190d6567536ee0bb2f143ff57f84324595e7e24fef99"
+    "line": "{\"account\":\"00000000000000000000000000000001\",\"body\":{\"cancelled\":[21],\"queued\":[]},\"gen\":\"c0ffee00112233445566778899aabbcc\",\"kind\":\"cancel_all\",\"prev\":\"448696c9c4252e67e09b3f5231421f8bd5fdcc25cfcaee7c540983d16db46d5b\",\"seq\":22,\"time\":\"2026-11-05T01:00:01.000000Z\"}",
+    "hash": "56e1009e8d967b2ddd3442ac27af6282b80d661d97cce1bad6522eb854ecc867"
+  },
+  {
+    "line": "{\"account\":\"00000000000000000000000000000002\",\"body\":{\"order\":13,\"queued_at\":null},\"gen\":\"c0ffee00112233445566778899aabbcc\",\"kind\":\"order_cancelled\",\"prev\":\"56e1009e8d967b2ddd3442ac27af6282b80d661d97cce1bad6522eb854ecc867\",\"seq\":23,\"time\":\"2026-11-05T01:00:01.000000Z\"}",
+    "hash": "79fd1fbe4191be58becc4e0e178693dbbabd241b6124250bd0cfad3205c18fc3"
+  },
+  {
+    "line": "{\"account\":\"00000000000000000000000000000002\",\"body\":{\"order\":13},\"gen\":\"c0ffee00112233445566778899aabbcc\",\"kind\":\"order_expired\",\"prev\":\"79fd1fbe4191be58becc4e0e178693dbbabd241b6124250bd0cfad3205c18fc3\",\"seq\":24,\"time\":\"2026-11-05T01:00:01.000000Z\"}",
+    "hash": "eb6082559cc78adf0812e56a7434cd909d025b3a0e0fe8f9a4be6713667abb16"
+  },
+  {
+    "line": "{\"account\":null,\"body\":{\"batch_gen\":\"c0ffee00112233445566778899aabbcc\",\"batch_seq\":34,\"curves\":[],\"price\":null,\"reason\":\"collar\",\"result\":\"hold\",\"volume\":null},\"gen\":\"c0ffee00112233445566778899aabbcc\",\"kind\":\"outcome\",\"prev\":\"eb6082559cc78adf0812e56a7434cd909d025b3a0e0fe8f9a4be6713667abb16\",\"seq\":25,\"time\":\"2026-11-05T01:00:01.000000Z\"}",
+    "hash": "20feee40e16e8c777c1026f6818152b6228fb661af59a85da0b8c93f9abe3ed1"
+  },
+  {
+    "line": "{\"account\":null,\"body\":{\"batch_gen\":\"c0ffee00112233445566778899aabbcc\",\"batch_seq\":54,\"curves\":[[9900000,0,3]],\"price\":null,\"reason\":null,\"result\":\"no_trade\",\"volume\":null},\"gen\":\"c0ffee00112233445566778899aabbcc\",\"kind\":\"outcome\",\"prev\":\"20feee40e16e8c777c1026f6818152b6228fb661af59a85da0b8c93f9abe3ed1\",\"seq\":26,\"time\":\"2026-11-05T01:00:01.000000Z\"}",
+    "hash": "5b4ea8e05ea8d2c0d84cccec5e1ff21be01dc903f68102ea49016216929000b8"
   }
 ]

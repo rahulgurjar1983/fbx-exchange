@@ -27,7 +27,7 @@ fn lines() -> Vec<Line> {
 #[test]
 fn every_published_line_parses_re_encodes_and_hashes_as_published() {
     let lines = lines();
-    assert!(lines.len() >= 23);
+    assert!(lines.len() >= 27);
     for l in &lines {
         let record = Record::parse_line(&l.line).expect("a canonical line parses");
         assert_eq!(record.to_line().expect("encodes"), l.line);
@@ -730,20 +730,26 @@ fn an_unreadable_earlier_object_is_not_hidden_by_a_later_segment() {
 
 fn engine_bodies(published: &[Record]) -> Vec<Body> {
     use fbx_core::engine::{QueuedRequest, Reject, TimeInForce};
-    use fbx_core::{HoldReason, Lots, Side};
-    use fbx_journal::{CancelledBy, RecordedOutcome, RequestKind};
-    let buy = published[2].position.seq();
-    let sell = published[4].position.seq();
-    let batch = published[5].position.seq();
-    let replacement = published[12].position.seq();
+    use fbx_core::{Lots, Side};
+    use fbx_journal::Asset;
+    let seq = |i: usize| published[i].position.seq();
+    let (buy, sell, batch, queued, replacement) =
+        (seq(4), seq(7), published[8].position, seq(9), seq(15));
     let p = Price::new;
-    vec![
+    let balance = |asset, available, reserved| Body::Balance {
+        asset,
+        available,
+        reserved,
+    };
+    let mut bodies = vec![
         Body::AccountOpened,
         Body::FaucetCredit {
             day: 20_397,
             usdt_micros: 10_000_000_000,
             btc_lots: Lots::new(1_000),
         },
+        balance(Asset::Usdt, 10_000_000_000, 0),
+        balance(Asset::Btc, 1_000, 0),
         Body::OrderAccepted {
             client_id: 7,
             side: Side::Buy,
@@ -752,8 +758,14 @@ fn engine_bodies(published: &[Record]) -> Vec<Body> {
             tif: TimeInForce::GoodTillCancelled,
             reference: Some(p(10_200_000)),
         },
+        balance(Asset::Usdt, 9_895_000_000, 105_000_000),
         Body::OrderRejected {
             client_id: 8,
+            side: Side::Buy,
+            price: p(12_000_000),
+            lots: Lots::new(1),
+            tif: TimeInForce::GoodTillCancelled,
+            reference: Some(p(10_200_000)),
             reason: Reject::Collar,
         },
         Body::OrderAccepted {
@@ -764,7 +776,7 @@ fn engine_bodies(published: &[Record]) -> Vec<Body> {
             tif: TimeInForce::ImmediateOrCancel,
             reference: Some(p(10_200_000)),
         },
-        published[5].body.clone(),
+        published[8].body.clone(),
         Body::RequestQueued {
             order: buy,
             request: QueuedRequest::Modify {
@@ -773,6 +785,24 @@ fn engine_bodies(published: &[Record]) -> Vec<Body> {
                 expected: Lots::new(10),
             },
         },
+    ];
+    bodies.extend(after_the_seal(buy, sell, batch, queued, replacement));
+    bodies
+}
+
+fn after_the_seal(
+    buy: u64,
+    sell: u64,
+    batch: Position,
+    queued: u64,
+    replacement: u64,
+) -> Vec<Body> {
+    use fbx_core::engine::Reject;
+    use fbx_core::{HoldReason, Lots};
+    use fbx_journal::{RecordedOutcome, RequestKind};
+    let p = Price::new;
+    let later = |n: u64| Position::new(batch.generation(), batch.seq() + n);
+    vec![
         Body::Outcome {
             batch,
             outcome: RecordedOutcome::Clear {
@@ -798,29 +828,37 @@ fn engine_bodies(published: &[Record]) -> Vec<Body> {
             order: buy,
             request: RequestKind::Modify,
             reason: Reject::ChangedByFill,
+            queued_at: Some(queued),
+            reference: Some(p(10_200_000)),
         },
         Body::OrderModified {
             order: buy,
             lots: Lots::new(5),
+            queued_at: None,
         },
         Body::OrderReplaced {
             order: buy,
             price: p(10_400_000),
             lots: Lots::new(5),
             reference: Some(p(10_200_000)),
+            queued_at: None,
+        },
+        Body::CancelAll {
+            cancelled: vec![replacement],
+            queued: vec![],
         },
         Body::OrderCancelled {
-            order: replacement,
-            by: CancelledBy::CancelAll,
+            order: sell,
+            queued_at: None,
         },
         Body::OrderExpired { order: sell },
         Body::Outcome {
-            batch: batch + 20,
+            batch: later(20),
             outcome: RecordedOutcome::Hold(HoldReason::Collar),
             curves: vec![],
         },
         Body::Outcome {
-            batch: batch + 40,
+            batch: later(40),
             outcome: RecordedOutcome::NoTrade,
             curves: vec![(p(9_900_000), Lots::new(0), Lots::new(3))],
         },
