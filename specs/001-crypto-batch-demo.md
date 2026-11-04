@@ -77,7 +77,8 @@ outside prices; the page says so.
         - a **hold**, with a reason: collar or no reference (rule 3).
 
       After a no-trade or a hold, good-till-cancelled orders stay in the book unchanged,
-      keeping their batch for priority, and take part in the next seal. Immediate-or-cancel
+      keeping their batch for priority, and take part in the next seal; only an unfilled
+      buy's fee reserve is released, since the order is passive from then on (rule 7). Immediate-or-cancel
       orders expire after any outcome.
     - **While N awaits its outcome** (normally a few milliseconds; longer only during a records
       outage or a recovery), batch N+1
@@ -143,13 +144,48 @@ outside prices; the page says so.
    priority is lost (as on Xetra, T7 Market Model §5). **Cancel-all** removes all of an
    account's unsealed orders in one call and queues cancels for its sealed ones (the maker's
    kill switch). It does not block new orders.
-6. **Funds and self-trade.** On acceptance, a buy reserves `price × size` and a sell reserves its
-   size; an order the balance cannot cover is rejected. A fill releases the reserve for the
+6. **Funds and self-trade.** On acceptance, a buy reserves `price × size` plus the trading fee
+   (rule 7) and a sell reserves its size; an order the balance cannot cover is rejected. A fill releases the reserve for the
    filled part, and a buy filled below its limit gets back the difference. An account cannot
    have a buy and a sell that cross; the later one is rejected.
 7. **Passive and aggressive.** An order that was resting when this batch opened is **passive**.
    An order accepted during this batch is **aggressive**. The unfilled part of an aggressive
    good-till-cancelled order rests and is passive from the next batch on, keeping its batch.
+    - **Trading fee** (Rahul, 2026-11-05). An aggressive order that fills in its batch pays the
+      fee of that batch's rule version once, however many lots it fills and however many
+      orders it fills against; rule version 1 sets it at **0.004 USDT** (4,000 micro-USDT).
+      A sell's fee is capped as below. A passive fill pays nothing, and no one is paid a rebate. An
+      order is aggressive only in the batch it joined, so it pays at most once; a replacement
+      (rule 5) is a new order and pays again if it fills in its own batch.
+    - The exchange is the counterparty to every fill, so a fill is one order's result in one
+      outcome: its lots and the clearing price. It has one fill record, which carries the fee
+      actually charged: the fee of its batch's rule version for an aggressive buy, the capped
+      amount below for an aggressive sell, and 0 for a passive fill.
+    - **A buy** reserves the fee with its funds on acceptance (rule 6). The batch it joined
+      ends its chance to pay, whatever the outcome: a fill takes the fee from the reserve; a
+      clear that leaves it unfilled, a no-trade or a hold releases the reserve in the
+      outcome transaction, before the queued requests (rule 4); an IOC buy's expiry releases
+      it with the rest of its reserve. A passive order holds no fee reserve.
+    - **A sell** pays its fee from the USDT its fill brings: `min(fee, price × lots)` for that
+      order in that outcome, so a seller needs no USDT and is never charged more than it
+      received.
+    - **Changing an order.** Lowering a buy's size keeps its priority and its whole fee
+      reserve until its batch's outcome. A replacement is checked as if the original order's
+      reserve, fee reserve included, were already released; if it passes, the original is
+      released and the new order reserves in full, fee included; if it fails, the original and
+      all its reserves stay exactly as they were (rule 4). A cancel applied at once, alone or
+      in a cancel-all, releases the order's whole reserve, fee included; a queued cancel
+      leaves every reserve in place through the outcome, then releases what the order still
+      holds. A cancel of an order already gone releases nothing.
+    - The fee goes to the exchange's **fee account**, which holds the house's income and does
+      not trade. The fee account rises by exactly the fees debited. The fee is part of the
+      market rules, and a batch's rule version is fixed when it opens, before it takes an
+      order. Changing the fee is a new rule version, made by a journaled operator event; it
+      applies from the next batch to open, never to the open batch or a sealed one, so an
+      order reserves and pays the fee of the batch it joined. Every snapshot holds the open
+      batch's rule version and any version waiting for the next batch, and a restore between
+      the operator event and that batch opening keeps both. It is in whole micro-USDT, so nothing is rounded.
+    - Dark orders, with their own fee of 0.0015 USDT a fill, are a later spec.
 8. **Priority: price, then batch, then pro-rata.** At the clear, orders on each side rank by:
     1. price, best first;
     2. the batch they were accepted in (or last lost priority in, under rule 5), earliest first.
@@ -322,11 +358,13 @@ outside prices; the page says so.
       good-till-cancelled orders on them usually rest into the next batch, where they are
       passive and fill before any newer order at the same price (rules 7 and 8). Rahul
       (2026-11-04) wants that: resting orders earn time priority.
-    - **Trade reports.** Each fill gets a public trade report with the fields of RTS 2025/417
+    - **Trade reports.** Each filled buy order gets one public trade report (the exchange is the
+      counterparty, and the sells mirror the buys, so the reports' quantities sum to the batch
+      volume `V`), with the fields of RTS 2025/417
       Annex II Table 2: time, asset, price, currency, quantity, venue, publication time and
       transaction id, plus the journal position (generation and sequence number, Records 2)
-      of its outcome. A no-trade or a hold
-      has none.
+      of its outcome; its transaction id is the position of that buy's fill record. A no-trade or
+      a hold has none.
         - **Execution time** is the timestamp of the outcome record (Records 2 and 4), stamped by
           the writer as it writes the outcome transaction, and it is the report's time field.
           Every time below is likewise a record's own timestamp. A transaction commits within 2
@@ -446,7 +484,7 @@ counsel reviews it before any licence application.
       cancelled (by the user, cancel-all, IOC expiry or the operator).
     - Batch events: seal (batch id, the commitment `C`, the frozen reference, the rule version),
       clear (price, volume, curves), hold (collar or no reference).
-    - Money events: each fill with its transaction id, each balance or reserve change, each
+    - Money events: each fill with its transaction id and fee, each balance or reserve change, each
       faucet credit.
     - Operator events: config change, operator action, clock sample.
 
@@ -648,7 +686,12 @@ counsel reviews it before any licence application.
           participants whole is settlement, spec 3.
 4. **An outcome is atomic.** The outcome record and everything it causes (every fill, balance
    and reserve change, IOC expiry and queued request) are written in one database transaction,
-   with the outcome record first and the queued requests last, in writer order.
+   with the outcome record first and the queued requests last, in writer order. Between
+   them, in this fixed order: the fill records by order id (an order's id is its acceptance
+   position, so this is acceptance order), then rotation changes by account id, then IOC
+   expiries and fee reserves released by order id, then balance changes by account id, USDT
+   before BTC. So each record's position, and each trade report's transaction id, depends
+   only on the sealed state, never on the order of anything in memory.
    Segments are cut only between transactions, so one transaction is never split across two
    segments. On restart, a sealed batch with no outcome record gets its outcome computed again
    from journaled records only: the sealed state and the decision records of rule 11. The result
@@ -666,8 +709,10 @@ counsel reviews it before any licence application.
     - Segments stay in a storage class that reads back in seconds for all 7 years. Legal holds
       use Object Lock legal hold.
 6. **Snapshots and restore.**
-    - **Snapshots:** every hour and at 00:00 UTC, the full state (balances, reserves, open
-      orders and their priority, and every account's rotation number) is written to the bucket. Each snapshot is tagged with the last
+    - **Snapshots:** every hour and at 00:00 UTC, the full state (balances, reserves with
+      each open order's fee reserve, open orders and their priority, every account's rotation
+      number, the fee account, and each client order id's first answer, rejections included)
+      is written to the bucket. Each snapshot is tagged with the last
       journal position and chain hash it covers.
     - **Restart:** the server finds the active chain (Records 3, "The active chain"), loads
       the newest snapshot whose position and hash lie on it, then replays the chain after it.
@@ -745,8 +790,8 @@ counsel reviews it before any licence application.
 
 Real money, identity checks, account recovery, custody, deposits and withdrawals, surveillance
 (specs 2 and 3); FIX, streaming data, drop copy, hot standby, load tests, DORA controls
-(spec 4); regulator report formats and the licence (spec 5); phone apps, fees, more pairs,
-market orders.
+(spec 4); regulator report formats and the licence (spec 5); phone apps, dark orders, more
+pairs, market orders.
 
 **Later: several intervals on one book.** Rahul wants, later, seals every 500 ms, every
 minute and every hour on the same book. That is a change to the market model, not a setting, and its spec must
@@ -779,7 +824,20 @@ the clock as an input.
     - every filled buy has limit ≥ `p*`, and every filled sell has limit ≤ `p*`;
     - bought equals sold equals `V`;
     - no order fills while a higher-priority order on its side is left unfilled;
-    - no balance goes negative, and each asset's total is conserved;
+    - no balance goes negative, and each asset's total is conserved: every account's available
+      plus reserved funds, each reserve counted once, plus the fee account, which rises by
+      exactly the fees debited;
+    - an aggressive order pays the fee once per batch it fills in, a passive fill pays
+      nothing, a maker that splits its size into many orders gains nothing, two aggressive
+      orders that match each other both pay, a buy that does not fill in its batch gets its
+      fee reserve back (after a clear, a no-trade, a hold, an IOC expiry or a cancel), a
+      queued cancel keeps the fee reserve until the outcome, a refused replacement leaves the
+      original's reserves as they were, a sell whose proceeds are under the fee pays only its
+      proceeds, and all of it replays and restores from a snapshot to the same balances and
+      first answers; a fee changed by a new rule version is reserved, charged, recorded and
+      replayed at the new amount from the batch it names on; after a region-loss recovery, a retry of a client order id whose
+      rejection for funds is on the restored chain gets that rejection even after a deposit,
+      and one whose answer was lost with the orphaned tail is treated as new;
     - with the sealed state and `C` fixed, the result does not depend on the order
       in which orders are listed in memory;
     - inside a batch, arrival order gives no priority between accounts: two batches that differ
@@ -854,8 +912,11 @@ the clock as an input.
     - the RTS 2025/416 field file is complete;
     - the production config rejects the faucet and every certification liquidity account.
 5. **Transparency and confidentiality tests** pass:
-    - each fill's trade report carries the Annex II fields with the outcome record's timestamp
-      as its time; a no-trade and a hold publish none; no report is public before the outcome segment
+    - each filled buy order gets exactly one trade report and a sell fill none, the reports'
+      quantities sum to `V`, and their transaction ids are the same when the batch's orders
+      are listed in another order and when the outcome is computed again; each report carries
+      the Annex II fields with the outcome record's timestamp as its time; a no-trade and a
+      hold publish none; no report is public before the outcome segment
       is in the primary bucket, and a crash between confirmation and replies publishes each report
       exactly once (timing is item 9);
     - with fills in the batches just before it, the primary bucket kept unwritable for 60 seconds stops
