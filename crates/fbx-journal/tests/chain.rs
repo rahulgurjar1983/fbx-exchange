@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 
 use fbx_core::{AccountId, Price};
 use fbx_journal::{
-    Body, Chain, Checkpoint, Generation, Position, Record, Segment, SegmentKey, SkipReason, Stop,
-    UtcMicros, walk,
+    Body, Chain, Checkpoint, Generation, Position, Record, RecordHash, Segment, SegmentKey,
+    SkipReason, Stop, UtcMicros, walk,
 };
 use serde::Deserialize;
 
@@ -411,4 +411,111 @@ fn a_segment_from_another_chain_is_not_followed() {
     let w = walk(&s, Checkpoint::before_launch(G1));
     assert_eq!(w.end.position, Position::new(G1, 10));
     assert_eq!(w.stop, Stop::Mismatch(middle));
+}
+
+fn key(generation: Generation, first: u64) -> SegmentKey {
+    format!("{:032x}/{first:020}", generation.get())
+        .parse()
+        .expect("a key")
+}
+
+#[test]
+fn a_recovery_mid_segment_reports_the_orphaned_tail_of_that_segment() {
+    let (_, g1) = build(30);
+    let g2 = recovered(&g1[14], G2, vec![], 9_000_000, 5);
+    let mut s = store(&g1, 10);
+    s.extend(store(&g2, 10));
+    let w = walk(&s, Checkpoint::before_launch(G1));
+    assert_eq!(w.partial, vec![(key(G1, 11), 15)]);
+    assert_eq!(w.unreached, vec![key(G1, 21)]);
+}
+
+#[test]
+fn only_their_constructors_make_launch_and_recovery_records() {
+    let (mut chain, _) = Chain::launch(G1, UtcMicros::new(T0), 1).expect("launch");
+    chain
+        .append(
+            UtcMicros::new(T0 + 1),
+            None,
+            Body::Launch { rule_version: 1 },
+        )
+        .expect_err("a second launch");
+    let head = chain.head();
+    chain
+        .append(
+            UtcMicros::new(T0 + 1),
+            None,
+            Body::RegionLossRecovery {
+                parent: head,
+                orphaned: vec![],
+            },
+        )
+        .expect_err("a recovery appended to a running chain");
+    Chain::recover(G1, head, vec![], UtcMicros::new(T0 + 2))
+        .expect_err("a recovery must start a new generation");
+}
+
+#[test]
+fn a_record_breaking_a_generation_rule_cannot_be_encoded_or_read() {
+    let (_, g1) = build(10);
+    let parent = Checkpoint::new(g1[9].position, g1[9].hash().expect("hash"));
+    let good = recovered(&g1[9], G2, vec![], 9_000_000, 1).remove(0);
+    let line = good.to_line().expect("a valid recovery encodes");
+    let bad = [
+        Record {
+            position: Position::new(G1, 5),
+            body: Body::Launch { rule_version: 1 },
+            ..g1[4].clone()
+        },
+        Record {
+            position: Position::new(G1, 1),
+            prev: g1[0].prev,
+            body: Body::Launch { rule_version: 1 },
+            time: g1[0].time,
+            account: Some(AccountId::new(1)),
+        },
+        Record {
+            position: Position::new(G2, 12),
+            ..good.clone()
+        },
+        Record {
+            prev: RecordHash::ZERO,
+            ..good.clone()
+        },
+        Record {
+            position: Position::new(G1, 11),
+            body: Body::RegionLossRecovery {
+                parent,
+                orphaned: vec![],
+            },
+            ..good.clone()
+        },
+    ];
+    for record in &bad {
+        record
+            .to_line()
+            .expect_err("a broken launch or recovery record");
+    }
+    let swapped = line.replacen(
+        &format!("{:032x}\",\"kind", G2.get()),
+        &format!("{:032x}\",\"kind", G1.get()),
+        1,
+    );
+    assert_ne!(swapped, line);
+    Record::parse_line(&swapped).expect_err("a recovery in its parent's generation");
+}
+
+#[test]
+fn overlapping_segments_stop_the_walk() {
+    let (_, records) = build(20);
+    let mut s = store(&records, 10);
+    let inner = Segment::cut(&records[4..6]).expect("cut");
+    s.insert(inner.key(), inner.bytes().to_vec());
+    let w = walk(&s, Checkpoint::before_launch(G1));
+    assert_eq!(w.stop, Stop::Overlap(key(G1, 1), key(G1, 5)));
+    assert!(w.records.is_empty());
+    let from = Checkpoint::new(records[6].position, records[6].hash().expect("hash"));
+    let w = walk(&s, from);
+    assert_eq!(w.stop, Stop::Overlap(key(G1, 1), key(G1, 5)));
+    assert_eq!(w.end, from);
 }
