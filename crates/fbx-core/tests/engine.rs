@@ -494,3 +494,132 @@ fn a_tied_lot_moves_its_winner_to_the_back_of_the_rotation() {
     let winner = *clear.tie_winners.iter().next().expect("a winner");
     assert_eq!(w.engine.rotation().get(winner), Some(batch));
 }
+
+fn random_run(seed: u64, steps: usize) -> (Engine, Vec<AccountId>) {
+    use rand::{Rng, SeedableRng};
+    let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
+    let mut engine = Engine::new(EngineConfig::spec1());
+    let accounts: Vec<AccountId> = (1..=4).map(AccountId::new).collect();
+    let mut next = 1u64;
+    let mut at = || {
+        let s = Seq::new(next);
+        next += 1;
+        s
+    };
+    for a in &accounts {
+        engine.open_account(*a, at()).expect("open");
+        engine.faucet(*a, 0).expect("faucet");
+    }
+    let mut sealed = false;
+    for step in 0..steps {
+        let account = accounts[rng.random_range(0..accounts.len())];
+        let mine: Vec<OrderId> = engine.open_orders(account).iter().map(|o| o.id).collect();
+        match rng.random_range(0..10) {
+            0..=4 => {
+                let side = if rng.random_bool(0.5) {
+                    Side::Buy
+                } else {
+                    Side::Sell
+                };
+                let tif = if rng.random_bool(0.2) {
+                    TimeInForce::ImmediateOrCancel
+                } else {
+                    TimeInForce::GoodTillCancelled
+                };
+                engine.place(
+                    Place {
+                        account,
+                        client_id: u64::try_from(step).expect("small"),
+                        side,
+                        price: Price::new(rng.random_range(9_500_000..=10_500_000)),
+                        lots: Lots::new(rng.random_range(1..=40)),
+                        tif,
+                    },
+                    at(),
+                    REF,
+                );
+            }
+            5 if !mine.is_empty() => {
+                engine.cancel(account, mine[rng.random_range(0..mine.len())], at());
+            }
+            6 if !mine.is_empty() => {
+                let o = engine.open_orders(account)[rng.random_range(0..mine.len())].clone();
+                let lots = Lots::new(rng.random_range(1..=o.lots.get().max(1)));
+                let price = if rng.random_bool(0.5) {
+                    o.price
+                } else {
+                    Price::new(rng.random_range(9_500_000..=10_500_000))
+                };
+                engine.modify(account, o.id, price, lots, o.lots, at());
+            }
+            7 => {
+                engine.cancel_all(account, at());
+            }
+            _ => {
+                if sealed {
+                    engine.outcome().expect("outcome");
+                } else {
+                    let s = at();
+                    engine.seal(BatchId::new(s.get()), REF).expect("seal");
+                }
+                sealed = !sealed;
+            }
+        }
+        check(&engine, &accounts);
+    }
+    (engine, accounts)
+}
+
+fn check(engine: &Engine, accounts: &[AccountId]) {
+    let mut usdt = 0u128;
+    let mut btc = 0u64;
+    for a in accounts {
+        let f = engine.funds(*a);
+        usdt += f.usdt_available + f.usdt_reserved;
+        btc += f.btc_available_lots + f.btc_reserved_lots;
+        let open = engine.open_orders(*a);
+        let held_usdt: u128 = open
+            .iter()
+            .filter(|o| o.side == Side::Buy)
+            .map(|o| u128::from(o.price.ticks()) * u128::from(o.lots.get()))
+            .sum();
+        let held_btc: u64 = open
+            .iter()
+            .filter(|o| o.side == Side::Sell)
+            .map(|o| o.lots.get())
+            .sum();
+        assert_eq!(
+            f.usdt_reserved, held_usdt,
+            "{a:?}'s USDT reserve is its open buys"
+        );
+        assert_eq!(
+            f.btc_reserved_lots, held_btc,
+            "{a:?}'s BTC reserve is its open sells"
+        );
+    }
+    let n = u128::try_from(accounts.len()).expect("small");
+    assert_eq!(usdt, USDT_FAUCET_MICROS * n, "USDT is conserved");
+    assert_eq!(
+        btc,
+        1_000 * u64::try_from(accounts.len()).expect("small"),
+        "BTC is conserved"
+    );
+}
+
+#[test]
+fn random_sequences_conserve_assets_and_keep_reserves_equal_to_open_orders() {
+    for seed in [1, 2, 3, 42, 4242] {
+        random_run(seed, 3_000);
+    }
+}
+
+#[test]
+fn the_same_inputs_give_the_same_state() {
+    let (a, accounts) = random_run(7, 3_000);
+    let (b, _) = random_run(7, 3_000);
+    for account in accounts {
+        assert_eq!(a.funds(account), b.funds(account));
+        assert_eq!(a.open_orders(account), b.open_orders(account));
+        assert_eq!(a.rotation().get(account), b.rotation().get(account));
+    }
+}
