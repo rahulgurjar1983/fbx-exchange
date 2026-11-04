@@ -219,10 +219,10 @@ async fn a_takeover_waits_for_an_in_flight_writer_transaction() {
     let db = fresh().await;
     let _a = writer(&db, "a", SHORT).await;
     let mut held = connect(&db.writer_url).await;
-    let txn = held.transaction().await.expect("begin");
-    txn.batch_execute("SET LOCAL transaction_timeout = '20s'")
+    held.batch_execute("SET transaction_timeout = '20s'")
         .await
-        .expect("a longer bound for this test transaction");
+        .expect("a longer bound for this stand-in for a slow writer, set before it begins");
+    let txn = held.transaction().await.expect("begin");
     txn.execute("SELECT fbx_append($1, ARRAY[]::text[])", &[&_a.epoch()])
         .await
         .expect("the writer's lease check");
@@ -304,10 +304,10 @@ async fn a_writer_session_that_overrides_the_timeout_cannot_block_a_takeover() {
     let db = fresh().await;
     let a = writer(&db, "a", SHORT).await;
     let mut held = connect(&db.writer_url).await;
-    let txn = held.transaction().await.expect("begin");
-    txn.batch_execute("SET LOCAL transaction_timeout = 0")
+    held.batch_execute("SET transaction_timeout = 0")
         .await
-        .expect("a session may change its own default");
+        .expect("a session may lift its own default before it begins");
+    let txn = held.transaction().await.expect("begin");
     txn.execute("SELECT fbx_append($1, ARRAY[]::text[])", &[&a.epoch()])
         .await
         .expect("holds the lease row");
@@ -330,6 +330,9 @@ async fn a_renewal_that_waits_past_expiry_is_fenced() {
     let db = fresh().await;
     let mut a = writer(&db, "a", SHORT).await;
     let mut held = connect(&db.writer_url).await;
+    held.batch_execute("SET transaction_timeout = '20s'")
+        .await
+        .expect("a longer bound for this stand-in for a slow writer, set before it begins");
     let txn = held.transaction().await.expect("begin");
     txn.execute("SELECT fbx_append($1, ARRAY[]::text[])", &[&a.epoch()])
         .await
