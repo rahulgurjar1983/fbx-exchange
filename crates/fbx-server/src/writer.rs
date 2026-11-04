@@ -119,6 +119,7 @@ impl Writer {
             renewed,
             stopped: false,
         };
+        writer.renew_now().await?;
         if writer.book.is_sealed() {
             writer.outcome(now).await?;
         }
@@ -242,6 +243,14 @@ impl Writer {
     /// Fails on a database error.
     pub async fn records(&self) -> Result<Vec<Record>, WriterError> {
         Ok(self.db.records(1).await?)
+    }
+
+    /// The last outcome transaction, written or replayed. After a restart the API sends its
+    /// final answers again, since a crash may have cut them off; a client tells a repeat by the
+    /// request's position (at least once, spec 1 rule 4).
+    #[must_use]
+    pub const fn last_outcome(&self) -> Option<&Settled> {
+        self.book.last.as_ref()
     }
 
     /// The engine.

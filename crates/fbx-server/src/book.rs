@@ -89,6 +89,7 @@ pub(crate) struct Book {
     sealed: Option<Position>,
     reference: Option<Price>,
     placed: BTreeMap<(AccountId, u64), Position>,
+    pub(crate) last: Option<Settled>,
 }
 
 impl Book {
@@ -99,6 +100,7 @@ impl Book {
             sealed: None,
             reference: None,
             placed: BTreeMap::new(),
+            last: None,
         }
     }
 
@@ -495,7 +497,9 @@ impl Book {
         self.balances(&before, tx)?;
         self.sealed = None;
         let answers = self.drain(tx)?;
-        Ok(Settled { outcome, answers })
+        let settled = Settled { outcome, answers };
+        self.last = Some(settled.clone());
+        Ok(settled)
     }
 
     fn drain(&mut self, tx: &mut Tx) -> Result<Vec<Final>, WriterError> {
