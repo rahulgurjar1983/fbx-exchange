@@ -221,9 +221,9 @@ async fn a_takeover_waits_for_an_in_flight_writer_transaction() {
     held.batch_execute("SET transaction_timeout = '20s'")
         .await
         .expect("a longer bound for this stand-in for a slow writer, set before it begins");
-    let _a = writer(&db, "a", SHORT).await;
+    let a = writer(&db, "a", SHORT).await;
     let txn = held.transaction().await.expect("begin");
-    txn.execute("SELECT fbx_append($1, ARRAY[]::text[])", &[&_a.epoch()])
+    txn.execute("SELECT fbx_append($1, ARRAY[]::text[])", &[&a.epoch()])
         .await
         .expect("the writer's lease check");
     tokio::time::sleep(PAST_SHORT).await;
@@ -344,7 +344,7 @@ async fn a_renewal_that_waits_past_expiry_is_fenced() {
         txn.commit().await.expect("commit");
     };
     let renew = async {
-        tokio::time::sleep(Duration::from_millis(1000).saturating_sub(leased.elapsed())).await;
+        tokio::time::sleep(Duration::from_secs(1).saturating_sub(leased.elapsed())).await;
         a.renew().await
     };
     let (renewed, ()) = tokio::join!(renew, release);
