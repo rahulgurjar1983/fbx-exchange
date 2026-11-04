@@ -34,6 +34,7 @@ granted. Spec 1 is the core that production will run, opened in certification wi
 | Needs | Rule or reason | Spec |
 | --- | --- | --- |
 | A certification environment running the production core and rules | makers test there before risking money | 1 |
+| Outside makers and retail traders, not involved in building it, test in certification before real money | strangers find what the builders cannot | 5 |
 | A stable, versioned, signed REST API and a `ccxt` package | how bots connect | 1 |
 | Good-till-cancelled and immediate-or-cancel orders; cancel-all (kill switch) | risk control | 1 |
 | Exact, published rules for seal time, price, priority and allocation | they price quotes on it | 1 |
