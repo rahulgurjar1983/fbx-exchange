@@ -157,6 +157,31 @@ fn a_balance_beyond_json_numbers_round_trips_as_a_decimal_string() {
     }
 }
 
+#[test]
+fn an_outcome_whose_totals_pass_json_numbers_round_trips_as_decimal_strings() {
+    use fbx_core::Lots;
+    let (mut chain, launch) = Chain::launch(G1, UtcMicros::new(T0), 1).expect("launch");
+    let big = Lots::new((1 << 53) + 7);
+    let r = chain
+        .append(
+            UtcMicros::new(T0 + 1),
+            None,
+            Body::Outcome {
+                batch: launch.position,
+                outcome: fbx_journal::RecordedOutcome::Clear {
+                    price: Price::new(10_000_000),
+                    volume: big,
+                },
+                curves: vec![(Price::new(10_000_000), big, Lots::new(u64::MAX))],
+            },
+        )
+        .expect("any total the engine can reach can be written");
+    let line = r.to_line().expect("encodes");
+    assert!(line.contains("\"volume\":\"9007199254740999\""));
+    assert!(line.contains("[10000000,\"9007199254740999\",\"18446744073709551615\"]"));
+    assert_eq!(Record::parse_line(&line).expect("parses"), r);
+}
+
 fn build(n: u64) -> (Chain, Vec<Record>) {
     let (mut chain, launch) = Chain::launch(G1, UtcMicros::new(T0), 1).expect("launch");
     let mut records = vec![launch];
