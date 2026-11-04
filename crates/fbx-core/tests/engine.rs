@@ -616,8 +616,11 @@ fn apply(engine: &mut Engine, input: &Input) -> String {
     match input {
         Input::Place(p, at) => format!("{:?}", engine.place(*p, *at, REF)),
         Input::Cancel(a, o, at) => format!("{:?}", engine.cancel(*a, *o, *at)),
-        Input::Modify(a, o, p, l, e, at) => {
-            format!("{:?}", engine.modify(*a, *o, *p, *l, *e, *at, REF))
+        Input::Modify(account, order, price, lots, expected, at) => {
+            format!(
+                "{:?}",
+                engine.modify(*account, *order, *price, *lots, *expected, *at, REF)
+            )
         }
         Input::CancelAll(a, at) => format!("{:?}", engine.cancel_all(*a, *at)),
         Input::Seal(b) => format!("{:?}", engine.seal(*b, REF)),
