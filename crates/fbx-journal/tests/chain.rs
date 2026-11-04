@@ -1,0 +1,414 @@
+//! Records, the hash chain, segments and the active-chain walk (spec 1 Records 2, 3 and 5).
+
+use std::collections::BTreeMap;
+
+use fbx_core::{AccountId, Price};
+use fbx_journal::{
+    Body, Chain, Checkpoint, Generation, Position, Record, Segment, SegmentKey, SkipReason, Stop,
+    UtcMicros, walk,
+};
+use serde::Deserialize;
+
+const G1: Generation = Generation::new(0x6f1c_3e2a_9b8d_4f7e_0a1b_2c3d_4e5f_6071);
+const G2: Generation = Generation::new(0xc0ff_ee00_1122_3344_5566_7788_99aa_bbcc);
+const G3: Generation = Generation::new(0x0bad_cafe_0000_0000_0000_0000_0000_0003);
+const T0: u64 = 1_793_836_800_000_000;
+
+#[derive(Deserialize)]
+struct Line {
+    line: String,
+    hash: String,
+}
+
+fn lines() -> Vec<Line> {
+    serde_json::from_str(include_str!("record_lines.json")).expect("the record lines parse")
+}
+
+#[test]
+fn every_published_line_parses_re_encodes_and_hashes_as_published() {
+    let lines = lines();
+    assert!(lines.len() >= 6);
+    for l in &lines {
+        let record = Record::parse_line(&l.line).expect("a canonical line parses");
+        assert_eq!(record.to_line().expect("encodes"), l.line);
+        assert_eq!(record.hash().expect("hashes").to_string(), l.hash);
+    }
+}
+
+#[test]
+fn the_writer_builds_the_published_lines() {
+    let lines = lines();
+    let (mut chain, launch) = Chain::launch(G1, UtcMicros::new(T0), 1).expect("launch");
+    let seal = |chain: &mut Chain, t: u64, scheduled: u64, reference: Option<u64>, line: &str| {
+        let published = Record::parse_line(line).expect("parses");
+        let Body::Seal { commitment, .. } = published.body else {
+            panic!("a seal line")
+        };
+        chain
+            .append(
+                UtcMicros::new(t),
+                None,
+                Body::Seal {
+                    scheduled: UtcMicros::new(scheduled),
+                    rule_version: 1,
+                    reference: reference.map(Price::new),
+                    commitment,
+                },
+            )
+            .expect("append")
+    };
+    let mut built = vec![launch];
+    built.push(
+        chain
+            .append(
+                UtcMicros::new(T0 + 250_113),
+                None,
+                Body::ClockSample {
+                    offset_ns: -3500,
+                    error_ns: 120_000,
+                },
+            )
+            .expect("append"),
+    );
+    built.push(seal(
+        &mut chain,
+        T0 + 60_000_412,
+        T0 + 60_000_000,
+        Some(10_200_000),
+        &lines[2].line,
+    ));
+    built.push(
+        chain
+            .append(
+                UtcMicros::new(T0 + 120_000_097),
+                None,
+                Body::SealSkipped {
+                    scheduled: UtcMicros::new(T0 + 120_000_000),
+                    reason: SkipReason::Clock,
+                },
+            )
+            .expect("append"),
+    );
+    let parent = chain.head();
+    built.push(seal(
+        &mut chain,
+        T0 + 150_000_000,
+        T0 + 180_000_000,
+        None,
+        &lines[4].line,
+    ));
+    let orphan: SegmentKey = format!("{:032x}/00000000000000000005", G1.get())
+        .parse()
+        .expect("a key");
+    let (_, recovery) =
+        Chain::recover(G2, parent, vec![orphan], UtcMicros::new(T0 + 3_600_000_000))
+            .expect("recover");
+    built.push(recovery);
+    for (record, l) in built.iter().zip(&lines) {
+        assert_eq!(record.to_line().expect("encodes"), l.line);
+    }
+}
+
+#[test]
+fn a_line_that_is_not_canonical_is_refused() {
+    let l = &lines()[1].line;
+    let spaced = l.replacen(':', ": ", 1);
+    Record::parse_line(&spaced).expect_err("extra whitespace");
+    let reordered = l
+        .replacen("{\"account\":null,", "{", 1)
+        .replacen('}', ",\"account\":null}", 1);
+    Record::parse_line(&reordered).expect_err("keys out of order");
+    let big = l.replace("120000", "9007199254740992");
+    Record::parse_line(&big).expect_err("an integer above 2^53 - 1");
+}
+
+#[test]
+fn a_record_too_large_for_json_numbers_is_refused_when_written() {
+    let (mut chain, _) = Chain::launch(G1, UtcMicros::new(T0), 1).expect("launch");
+    let r = chain.append(
+        UtcMicros::new(T0 + 1),
+        None,
+        Body::ClockSample {
+            offset_ns: 0,
+            error_ns: 1 << 53,
+        },
+    );
+    r.expect_err("a number above 2^53 - 1 cannot be written");
+}
+
+fn build(n: u64) -> (Chain, Vec<Record>) {
+    let (mut chain, launch) = Chain::launch(G1, UtcMicros::new(T0), 1).expect("launch");
+    let mut records = vec![launch];
+    for i in 1..n {
+        records.push(sample(&mut chain, i));
+    }
+    (chain, records)
+}
+
+fn sample(chain: &mut Chain, i: u64) -> Record {
+    chain
+        .append(
+            UtcMicros::new(T0 + i * 1000),
+            Some(AccountId::new(u128::from(i % 3))),
+            Body::ClockSample {
+                offset_ns: i64::try_from(i).expect("small"),
+                error_ns: 100,
+            },
+        )
+        .expect("append")
+}
+
+fn store(records: &[Record], size: usize) -> BTreeMap<SegmentKey, Vec<u8>> {
+    records
+        .chunks(size)
+        .map(|c| {
+            let s = Segment::cut(c).expect("cut");
+            (s.key(), s.bytes().to_vec())
+        })
+        .collect()
+}
+
+fn seqs(records: &[Record]) -> Vec<(Generation, u64)> {
+    records
+        .iter()
+        .map(|r| (r.position.generation(), r.position.seq()))
+        .collect()
+}
+
+#[test]
+fn records_chain_and_number_without_gaps() {
+    let (_, records) = build(25);
+    for (i, pair) in records.windows(2).enumerate() {
+        assert_eq!(
+            pair[1].prev,
+            pair[0].hash().expect("hash"),
+            "record {} chains",
+            i + 2
+        );
+        assert_eq!(pair[1].position.seq(), pair[0].position.seq() + 1);
+    }
+}
+
+#[test]
+fn a_segment_round_trips_and_checks_itself() {
+    let (_, records) = build(10);
+    let s = Segment::cut(&records).expect("cut");
+    assert_eq!(
+        s.key().to_string(),
+        format!("{:032x}/00000000000000000001", G1.get())
+    );
+    assert_eq!(s.first(), 1);
+    assert_eq!(s.last(), 10);
+    assert_eq!(s.end_hash(), records[9].hash().expect("hash"));
+    assert_eq!(
+        Segment::parse(&s.key(), s.bytes()).expect("parses"),
+        records
+    );
+    let wrong_key: SegmentKey = format!("{:032x}/00000000000000000002", G1.get())
+        .parse()
+        .expect("key");
+    Segment::parse(&wrong_key, s.bytes()).expect_err("key must match the first record");
+    Segment::cut(&[records[0].clone(), records[2].clone()])
+        .expect_err("records must be consecutive");
+}
+
+#[test]
+fn a_walk_from_before_launch_reads_the_whole_chain() {
+    let (_, records) = build(25);
+    let w = walk(&store(&records, 10), Checkpoint::before_launch(G1));
+    assert_eq!(seqs(&w.records), seqs(&records));
+    assert_eq!(
+        w.end,
+        Checkpoint::new(records[24].position, records[24].hash().expect("hash"))
+    );
+    assert_eq!(w.stop, Stop::End);
+    assert!(w.unreached.is_empty());
+    assert!(!w.ambiguous);
+}
+
+#[test]
+fn a_walk_from_a_checkpoint_reads_only_what_follows() {
+    let (_, records) = build(25);
+    let from = Checkpoint::new(records[9].position, records[9].hash().expect("hash"));
+    let w = walk(&store(&records, 10), from);
+    assert_eq!(seqs(&w.records), seqs(&records[10..]));
+}
+
+#[test]
+fn a_walk_stops_at_a_missing_segment() {
+    let (_, records) = build(30);
+    let mut s = store(&records, 10);
+    let middle: SegmentKey = format!("{:032x}/00000000000000000011", G1.get())
+        .parse()
+        .expect("key");
+    s.remove(&middle).expect("present");
+    let w = walk(&s, Checkpoint::before_launch(G1));
+    assert_eq!(w.end.position, Position::new(G1, 10));
+    assert_eq!(w.stop, Stop::Gap(Position::new(G1, 11)));
+    assert_eq!(
+        w.unreached,
+        vec![
+            format!("{:032x}/00000000000000000021", G1.get())
+                .parse()
+                .expect("key")
+        ]
+    );
+}
+
+#[test]
+fn a_changed_byte_stops_the_walk_before_its_segment_and_names_it() {
+    let (_, records) = build(30);
+    let mut s = store(&records, 10);
+    let middle: SegmentKey = format!("{:032x}/00000000000000000011", G1.get())
+        .parse()
+        .expect("key");
+    let bytes = s.get_mut(&middle).expect("present");
+    let needle = b"\"error_ns\":100";
+    let at = bytes
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .expect("a value to change");
+    bytes[at + needle.len() - 3] = b'9';
+    let w = walk(&s, Checkpoint::before_launch(G1));
+    assert_eq!(w.end.position, Position::new(G1, 10));
+    assert_eq!(w.stop, Stop::Mismatch(middle));
+}
+
+fn recovered(
+    parent: &Record,
+    generation: Generation,
+    orphaned: Vec<SegmentKey>,
+    at: u64,
+    n: u64,
+) -> Vec<Record> {
+    let cp = Checkpoint::new(parent.position, parent.hash().expect("hash"));
+    let (mut chain, first) =
+        Chain::recover(generation, cp, orphaned, UtcMicros::new(T0 + at)).expect("recover");
+    let mut out = vec![first];
+    for i in 1..n {
+        out.push(sample(&mut chain, 1000 + i));
+    }
+    out
+}
+
+#[test]
+fn a_recovery_continues_numbering_and_the_walk_follows_it() {
+    let (_, g1) = build(30);
+    let orphan: SegmentKey = format!("{:032x}/00000000000000000021", G1.get())
+        .parse()
+        .expect("key");
+    let g2 = recovered(&g1[9], G2, vec![orphan], 9_000_000, 15);
+    assert_eq!(g2[0].position, Position::new(G2, 11));
+    assert_eq!(g2[0].prev, g1[9].hash().expect("hash"));
+    let mut s = store(&g1[..10], 10);
+    s.extend(store(&g1[20..], 10));
+    s.extend(store(&g2, 10));
+    let w = walk(&s, Checkpoint::before_launch(G1));
+    let mut want = seqs(&g1[..10]);
+    want.extend(seqs(&g2));
+    assert_eq!(seqs(&w.records), want);
+    assert_eq!(w.unreached, vec![orphan]);
+}
+
+#[test]
+fn a_recovery_mid_segment_leaves_the_rest_of_that_segment() {
+    let (_, g1) = build(30);
+    let g2 = recovered(&g1[14], G2, vec![], 9_000_000, 5);
+    let mut s = store(&g1, 10);
+    s.extend(store(&g2, 10));
+    let w = walk(&s, Checkpoint::before_launch(G1));
+    let mut want = seqs(&g1[..15]);
+    want.extend(seqs(&g2));
+    assert_eq!(seqs(&w.records), want);
+}
+
+#[test]
+fn a_recovery_with_the_wrong_parent_hash_or_no_first_record_is_off_the_chain() {
+    let (_, g1) = build(20);
+    let mut bad = recovered(&g1[9], G2, vec![], 9_000_000, 5);
+    let forged = Checkpoint::new(g1[9].position, g1[8].hash().expect("hash"));
+    let (_, first) =
+        Chain::recover(G2, forged, vec![], UtcMicros::new(T0 + 9_000_000)).expect("recover");
+    bad[0] = first;
+    let mut s = store(&g1, 10);
+    s.extend(store(&bad[..1], 1));
+    let w = walk(&s, Checkpoint::before_launch(G1));
+    assert_eq!(seqs(&w.records), seqs(&g1));
+
+    let headless = recovered(&g1[9], G3, vec![], 9_000_000, 12);
+    let mut s = store(&g1, 10);
+    s.extend(store(&headless[10..], 10));
+    let w = walk(&s, Checkpoint::before_launch(G1));
+    assert_eq!(seqs(&w.records), seqs(&g1));
+}
+
+#[test]
+fn of_two_recoveries_at_one_point_the_one_naming_the_other_wins() {
+    let (_, g1) = build(10);
+    let g2 = recovered(&g1[9], G2, vec![], 9_000_000, 5);
+    let g2_key: SegmentKey = format!("{:032x}/00000000000000000011", G2.get())
+        .parse()
+        .expect("key");
+    let g3 = recovered(&g1[9], G3, vec![g2_key], 10_000_000, 5);
+    let mut s = store(&g1, 10);
+    s.extend(store(&g2, 10));
+    s.extend(store(&g3, 10));
+    let w = walk(&s, Checkpoint::before_launch(G1));
+    let mut want = seqs(&g1);
+    want.extend(seqs(&g3));
+    assert_eq!(seqs(&w.records), want);
+    assert_eq!(w.unreached, vec![g2_key]);
+    assert!(!w.ambiguous);
+}
+
+#[test]
+fn of_two_recoveries_naming_neither_the_later_wins_and_the_walk_says_so() {
+    let (_, g1) = build(10);
+    let g2 = recovered(&g1[9], G2, vec![], 10_000_000, 5);
+    let g3 = recovered(&g1[9], G3, vec![], 9_000_000, 5);
+    let mut s = store(&g1, 10);
+    s.extend(store(&g2, 10));
+    s.extend(store(&g3, 10));
+    let w = walk(&s, Checkpoint::before_launch(G1));
+    let mut want = seqs(&g1);
+    want.extend(seqs(&g2));
+    assert_eq!(seqs(&w.records), want);
+    assert!(w.ambiguous);
+}
+
+#[test]
+fn a_second_recovery_after_the_first_was_lost_starts_from_the_first_point() {
+    let (_, g1) = build(10);
+    let g2 = recovered(&g1[9], G2, vec![], 9_000_000, 15);
+    let g3 = recovered(&g1[9], G3, vec![], 20_000_000, 5);
+    let mut s = store(&g1, 10);
+    s.extend(store(&g2[10..], 10));
+    s.extend(store(&g3, 10));
+    let w = walk(&s, Checkpoint::before_launch(G1));
+    let mut want = seqs(&g1);
+    want.extend(seqs(&g3));
+    assert_eq!(seqs(&w.records), want);
+    assert!(
+        !w.ambiguous,
+        "a recovery whose first record is missing is not a candidate"
+    );
+}
+
+#[test]
+fn a_segment_from_another_chain_is_not_followed() {
+    let (_, records) = build(30);
+    let (mut other, launch) = Chain::launch(G1, UtcMicros::new(T0 + 1), 1).expect("launch");
+    let mut forged = vec![launch];
+    for i in 1..30 {
+        forged.push(sample(&mut other, i + 7));
+    }
+    let mut s = store(&records, 10);
+    let middle: SegmentKey = format!("{:032x}/00000000000000000011", G1.get())
+        .parse()
+        .expect("key");
+    let replacement = store(&forged, 10).remove(&middle).expect("present");
+    s.insert(middle, replacement);
+    let w = walk(&s, Checkpoint::before_launch(G1));
+    assert_eq!(w.end.position, Position::new(G1, 10));
+    assert_eq!(w.stop, Stop::Mismatch(middle));
+}
