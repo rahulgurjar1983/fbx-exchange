@@ -683,3 +683,33 @@ fn a_damaged_recovery_segment_stops_the_walk_instead_of_the_old_tail_running_on(
     assert_eq!(seqs(&w.records), seqs(&g1[..10]));
     assert_eq!(w.stop, Stop::Mismatch(key(G2, 11)));
 }
+
+#[test]
+fn a_recovery_segment_with_bad_utf8_after_its_first_record_stops_the_walk() {
+    let (_, g1) = build(20);
+    let g2 = recovered(&g1[9], G2, vec![key(G1, 11)], 9_000_000, 5);
+    let mut s = store(&g1, 10);
+    let mut bad = Segment::cut(&g2).expect("cut").bytes().to_vec();
+    let at = bad.len() - 3;
+    bad[at] = 0xff;
+    s.insert(key(G2, 11), bad);
+    let w = walk(&s, Checkpoint::before_launch(G1));
+    assert_eq!(seqs(&w.records), seqs(&g1[..10]));
+    assert_eq!(w.stop, Stop::Mismatch(key(G2, 11)));
+}
+
+#[test]
+fn a_damaged_newer_recovery_is_not_passed_over_for_an_older_one() {
+    let (_, g1) = build(10);
+    let g2 = recovered(&g1[9], G2, vec![], 9_000_000, 5);
+    let g3 = recovered(&g1[9], G3, vec![key(G2, 11)], 10_000_000, 5);
+    let mut s = store(&g1, 10);
+    s.extend(store(&g2, 10));
+    let mut bad = Segment::cut(&g3).expect("cut").bytes().to_vec();
+    let at = bad.len() - 3;
+    bad[at] = b'x';
+    s.insert(key(G3, 11), bad);
+    let w = walk(&s, Checkpoint::before_launch(G1));
+    assert_eq!(seqs(&w.records), seqs(&g1));
+    assert_eq!(w.stop, Stop::Mismatch(key(G3, 11)));
+}
