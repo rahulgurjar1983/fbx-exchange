@@ -691,14 +691,17 @@ impl Engine {
         let mut fees = BTreeMap::new();
         if let Some(f) = fills {
             for (id, filled) in &f.lots {
-                let aggressive = sealed
-                    .orders
-                    .iter()
-                    .any(|o| o.id == *id && o.batch == sealed.batch);
-                let (account, side, reserved) = self
+                let (account, side, reserved, aggressive) = self
                     .live
                     .get(id)
-                    .map(|l| (l.account, l.open.side, l.open.fee_reserved))
+                    .map(|l| {
+                        (
+                            l.account,
+                            l.open.side,
+                            l.open.fee_reserved,
+                            l.open.batch == Some(sealed.batch),
+                        )
+                    })
                     .ok_or_else(overflow)?;
                 self.fill(*id, *filled, f.price).ok_or_else(overflow)?;
                 let fee = if aggressive {
