@@ -565,3 +565,58 @@ fn a_recovery_naming_another_parent_is_refused_even_as_the_first_record_read() {
     assert_eq!(w.stop, Stop::Mismatch(key(G1, 6)));
     assert!(w.records.is_empty());
 }
+
+#[test]
+fn the_active_segments_alone_hold_the_whole_chain() {
+    let (_, g1) = build(30);
+    let g1_tail = key(G1, 21);
+    let g2 = recovered(&g1[19], G2, vec![g1_tail], 9_000_000, 25);
+    let mut s = store(&g1, 10);
+    s.extend(store(&g2, 10));
+    let full = walk(&s, Checkpoint::before_launch(G1));
+    assert_eq!(full.unreached, vec![g1_tail]);
+    let active: BTreeMap<SegmentKey, Vec<u8>> =
+        full.active.iter().map(|k| (*k, s[k].clone())).collect();
+    assert!(!active.contains_key(&g1_tail));
+    let again = walk(&active, Checkpoint::before_launch(G1));
+    assert_eq!(seqs(&again.records), seqs(&full.records));
+    let g3 = recovered(
+        full.records.last().expect("a record"),
+        G3,
+        vec![],
+        20_000_000,
+        5,
+    );
+    let mut later = active.clone();
+    later.extend(store(&g3, 10));
+    let after = walk(&later, Checkpoint::before_launch(G1));
+    let mut want = seqs(&full.records);
+    want.extend(seqs(&g3));
+    assert_eq!(seqs(&after.records), want);
+}
+
+#[test]
+fn a_recovery_naming_the_starting_checkpoint_is_followed_without_its_parent_object() {
+    let (_, g1) = build(20);
+    let g2 = recovered(&g1[9], G2, vec![], 9_000_000, 5);
+    let mut s = store(&g1[10..], 10);
+    s.extend(store(&g2, 10));
+    let from = Checkpoint::new(g1[9].position, g1[9].hash().expect("hash"));
+    let w = walk(&s, from);
+    assert_eq!(seqs(&w.records), seqs(&g2));
+}
+
+#[test]
+fn an_overlap_before_the_starting_checkpoint_does_not_stop_the_walk() {
+    let (_, g1) = build(30);
+    let mut s = store(&g1, 10);
+    let inner = Segment::cut(&g1[4..6]).expect("cut");
+    s.insert(inner.key(), inner.bytes().to_vec());
+    let from = Checkpoint::new(g1[19].position, g1[19].hash().expect("hash"));
+    let w = walk(&s, from);
+    assert_eq!(seqs(&w.records), seqs(&g1[20..]));
+    let at = Checkpoint::new(g1[5].position, g1[5].hash().expect("hash"));
+    let w = walk(&s, at);
+    assert_eq!(w.stop, Stop::Overlap(key(G1, 1), key(G1, 5)));
+    assert_eq!(w.unreached, s.keys().copied().collect::<Vec<_>>());
+}
