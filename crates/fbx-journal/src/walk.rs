@@ -17,6 +17,10 @@ pub enum Stop {
     /// The segment holding the next position overlaps another segment of its generation,
     /// which a correct writer never makes: an integrity breach.
     Overlap(SegmentKey, SegmentKey),
+    /// A recovery of this generation names the walk's position as its parent, but no whole,
+    /// sound segment ends there, so the branch cannot be the recovery point it claims: an
+    /// integrity breach.
+    BadBranch(Generation),
 }
 
 /// What a walk of the active chain found (spec 1 Records 3, "The active chain").
@@ -44,6 +48,7 @@ struct Branch {
     generation: Generation,
     time: UtcMicros,
     orphaned: BTreeSet<Generation>,
+    sound: Result<(), Stop>,
 }
 
 struct Store<'a> {
@@ -126,14 +131,14 @@ impl<'a> Store<'a> {
             };
             if let Body::RegionLossRecovery { parent, orphaned } = &first.body {
                 let follows = parent.position.seq().checked_add(1) == Some(first.position.seq());
-                if follows
-                    && first.prev == parent.hash
-                    && self.may_branch_at(*parent, trusted, overlaps)
-                {
+                if follows && first.prev == parent.hash {
+                    let generation = first.position.generation();
+                    let sound = self.may_branch_at(*parent, generation, trusted, overlaps);
                     branches.entry(*parent).or_default().push(Branch {
-                        generation: first.position.generation(),
+                        generation,
                         time: first.time,
                         orphaned: orphaned.iter().map(|k| k.generation()).collect(),
+                        sound,
                     });
                 }
             }
@@ -146,51 +151,38 @@ impl Store<'_> {
     fn may_branch_at(
         &mut self,
         point: Checkpoint,
+        child: Generation,
         trusted: Checkpoint,
         overlaps: &HashMap<SegmentKey, (SegmentKey, SegmentKey)>,
-    ) -> bool {
-        let covered = self
-            .by_generation
-            .get(&point.position.generation())
-            .map(|f| {
-                f.range(..=point.position.seq())
-                    .map(|(_, k)| *k)
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default()
-            .into_iter()
-            .any(|k| {
-                self.read(k)
-                    .and_then(|r| r.last().map(|l| l.position.seq()))
-                    .is_some_and(|last| last >= point.position.seq())
-            });
-        if covered {
-            self.ends_sound_segment(point, overlaps)
-        } else {
-            point == trusted
-        }
-    }
-
-    fn ends_sound_segment(
-        &mut self,
-        point: Checkpoint,
-        overlaps: &HashMap<SegmentKey, (SegmentKey, SegmentKey)>,
-    ) -> bool {
-        let Some(key) = self
+    ) -> Result<(), Stop> {
+        let holder = self
             .by_generation
             .get(&point.position.generation())
             .and_then(|f| f.range(..=point.position.seq()).next_back())
-            .map(|(_, k)| *k)
-        else {
-            return false;
+            .map(|(_, k)| *k);
+        let Some(key) = holder else {
+            return if point == trusted {
+                Ok(())
+            } else {
+                Err(Stop::BadBranch(child))
+            };
         };
-        !overlaps.contains_key(&key)
-            && self
-                .read(key)
-                .and_then(|r| r.last().cloned())
-                .is_some_and(|last| {
-                    last.position == point.position && last.hash().ok() == Some(point.hash)
-                })
+        let Some(last) = self.read(key).and_then(|r| r.last().cloned()) else {
+            return Err(Stop::Mismatch(key));
+        };
+        if last.position.seq() < point.position.seq() {
+            return if point == trusted {
+                Ok(())
+            } else {
+                Err(Stop::BadBranch(child))
+            };
+        }
+        let ends_here = last.position == point.position && last.hash().ok() == Some(point.hash);
+        if ends_here && !overlaps.contains_key(&key) {
+            Ok(())
+        } else {
+            Err(Stop::BadBranch(child))
+        }
     }
 }
 
@@ -246,7 +238,15 @@ pub fn walk(segments: &BTreeMap<SegmentKey, Vec<u8>>, from: Checkpoint) -> Walk 
     }
     'chain: while start.is_none() {
         if let Some(candidates) = branches.get(&walk.end) {
-            let (chosen, clear) = choose(candidates);
+            let sound: Vec<&Branch> = candidates.iter().filter(|c| c.sound.is_ok()).collect();
+            if sound.is_empty() {
+                walk.stop = candidates
+                    .iter()
+                    .find_map(|c| c.sound.clone().err())
+                    .unwrap_or(Stop::End);
+                break;
+            }
+            let (chosen, clear) = choose(&sound);
             generation = chosen;
             walk.ambiguous |= !clear;
         }
@@ -310,13 +310,15 @@ fn gap_or_end(
     }
 }
 
-fn choose(candidates: &[Branch]) -> (Generation, bool) {
-    let naming_all = candidates.iter().filter(|c| {
-        candidates
-            .iter()
-            .all(|o| o.generation == c.generation || c.orphaned.contains(&o.generation))
-    });
-    let named: Vec<&Branch> = naming_all.collect();
+fn choose(candidates: &[&Branch]) -> (Generation, bool) {
+    let named: Vec<&&Branch> = candidates
+        .iter()
+        .filter(|c| {
+            candidates
+                .iter()
+                .all(|o| o.generation == c.generation || c.orphaned.contains(&o.generation))
+        })
+        .collect();
     if let [only] = named.as_slice() {
         return (only.generation, true);
     }

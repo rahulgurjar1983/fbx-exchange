@@ -22,12 +22,13 @@ on its records.
 [`walk`] follows the active chain through stored segments from a checkpoint, moving to a
 recovery's generation at its parent position, and ends at the first missing, failing or
 overlapping segment. It follows a recovery only from the last record of a whole, sound segment,
-since a recovery point always ends one, so no segment is ever partly on the chain. It reports
-the segments it read (from before launch, the manifest of active-chain objects) and those it
-never reached; only a walk from before launch makes those the orphans. A recovery that names
-the walk's own starting checkpoint is followed when no stored segment covers that checkpoint, since
-the caller vouches for that checkpoint. Only `Chain::launch` and `Chain::recover` write a generation's first
-record, and no reader accepts one that breaks a generation rule.
+since a recovery point always ends one, so no segment is ever partly on the chain; a recovery
+that names the walk's position but cannot branch there stops the walk as an integrity breach
+rather than letting it run on into the old tail. It reports the segments it read (from before
+launch, the manifest of active-chain objects) and those it never reached; only a walk from
+before launch makes those the orphans. A recovery that names the walk's own starting
+checkpoint is followed when no stored segment holds that checkpoint, since the caller vouches
+for it; a stored object there that cannot be read stops the walk.
 
 ## The seal commitment
 
