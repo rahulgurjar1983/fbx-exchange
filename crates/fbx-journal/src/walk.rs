@@ -133,15 +133,13 @@ impl<'a> Store<'a> {
     }
 }
 
-fn starts_wrongly(record: &Record, walk: &Walk) -> bool {
-    let entered = walk
-        .records
-        .last()
-        .is_none_or(|r| r.position.generation() != record.position.generation());
-    let launch_due = walk.end.position.seq() == 0;
-    match record.body {
+fn starts_wrongly(record: &Record, end: Checkpoint) -> bool {
+    let launch_due = end.position.seq() == 0;
+    match &record.body {
         Body::Launch { .. } => !launch_due,
-        Body::RegionLossRecovery { .. } => !entered || launch_due,
+        Body::RegionLossRecovery { parent, .. } => {
+            *parent != end || record.position.generation() == end.position.generation()
+        }
         _ => launch_due,
     }
 }
@@ -167,6 +165,18 @@ pub fn walk(segments: &BTreeMap<SegmentKey, Vec<u8>>, from: Checkpoint) -> Walk 
     };
     let mut reached: BTreeMap<SegmentKey, (u64, u64)> = BTreeMap::new();
     let mut generation = from.position.generation();
+    if let Some(key) = store
+        .by_generation
+        .get(&generation)
+        .and_then(|f| f.range(..=from.position.seq()).next_back())
+        .map(|(_, k)| *k)
+        && let Some(last) = store
+            .read(key)
+            .and_then(|r| r.last().map(|l| l.position.seq()))
+        && last >= from.position.seq()
+    {
+        reached.insert(key, (from.position.seq(), last));
+    }
     'chain: loop {
         if let Some(candidates) = branches.get(&walk.end) {
             let (chosen, clear) = choose(candidates);
@@ -200,7 +210,7 @@ pub fn walk(segments: &BTreeMap<SegmentKey, Vec<u8>>, from: Checkpoint) -> Walk 
         for record in &records[start..] {
             let hash = record.hash().ok();
             let Some(hash) =
-                hash.filter(|_| record.prev == walk.end.hash && !starts_wrongly(record, &walk))
+                hash.filter(|_| record.prev == walk.end.hash && !starts_wrongly(record, walk.end))
             else {
                 walk.stop = Stop::Mismatch(key);
                 break 'chain;
@@ -213,9 +223,20 @@ pub fn walk(segments: &BTreeMap<SegmentKey, Vec<u8>>, from: Checkpoint) -> Walk 
             }
         }
     }
+    let behind: BTreeSet<SegmentKey> = segments
+        .keys()
+        .filter(|k| k.generation() == from.position.generation())
+        .filter(|k| {
+            store
+                .read(**k)
+                .and_then(|r| r.last().map(|l| l.position.seq()))
+                .is_some_and(|last| last <= from.position.seq())
+        })
+        .copied()
+        .collect();
     walk.unreached = segments
         .keys()
-        .filter(|k| !reached.contains_key(k))
+        .filter(|k| !reached.contains_key(k) && !behind.contains(k))
         .copied()
         .collect();
     walk.partial = reached
