@@ -534,7 +534,7 @@ async fn a_queued_request_gets_its_final_answer_from_the_outcome() {
     assert_eq!(last.request.get(), queued.position.seq());
     assert_eq!(last.account, A);
     assert_eq!(last.order, buy);
-    assert_eq!(last.answer.reply, Reply::Rejected(Reject::ChangedByFill));
+    assert_eq!(last.reply, Reply::Rejected(Reject::ChangedByFill));
     assert!(matches!(
         at(last.position),
         Body::RequestRefused {
@@ -649,50 +649,59 @@ async fn a_writer_that_lost_its_lease_reports_no_archive_acknowledgement() {
 }
 
 #[tokio::test]
-async fn final_answers_survive_a_restart_for_delivery() {
+async fn every_final_answer_since_a_point_is_rebuilt_from_the_journal_after_a_restart() {
     let w = world().await;
     let mut first = w.start("a").await;
     for account in [A, B] {
         handle(&mut first, Request::OpenAccount(account)).await;
         handle(&mut first, Request::Faucet(account, 0)).await;
     }
-    let buy = accepted(&mut first, place(A, 1, Side::Buy, 10_000_000, 10)).await;
-    accepted(&mut first, place(B, 1, Side::Sell, 10_000_000, 4)).await;
-    first
-        .seal(
-            UtcMicros::new(T0 + 60_000_000),
-            UtcMicros::new(T0 + 60_000_100),
-            REF,
+    let mut written = Vec::new();
+    let mut from = None;
+    for (n, minute) in [(1_u64, 1_u64), (2, 2)] {
+        let buy = accepted(&mut first, place(A, n, Side::Buy, 10_000_000, 10)).await;
+        accepted(&mut first, place(B, n, Side::Sell, 10_000_000, 4)).await;
+        let seal = first
+            .seal(
+                UtcMicros::new(T0 + minute * 60_000_000),
+                UtcMicros::new(T0 + minute * 60_000_000 + 100),
+                REF,
+            )
+            .await
+            .expect("seal");
+        from.get_or_insert(seal.seq());
+        handle(
+            &mut first,
+            Request::Cancel {
+                account: A,
+                order: buy,
+            },
         )
-        .await
-        .expect("seal");
-    handle(
-        &mut first,
-        Request::Cancel {
-            account: A,
-            order: buy,
-        },
-    )
-    .await;
+        .await;
+        if minute == 1 {
+            written.extend(
+                first
+                    .outcome(UtcMicros::new(T0 + minute * 60_000_000 + 200))
+                    .await
+                    .expect("outcome")
+                    .answers,
+            );
+        }
+    }
+    assert_eq!(written.len(), 1);
     drop(first);
     tokio::time::sleep(PAST_LEASE).await;
     let second = w.start("b").await;
-    let settled = second
-        .last_outcome()
-        .expect("the outcome computed at the restart")
-        .clone();
-    assert_eq!(settled.answers.len(), 1);
-    assert_eq!(settled.answers[0].order, buy);
+    let finals = second
+        .finals_since(from.expect("a seal"))
+        .await
+        .expect("finals");
     assert_eq!(
-        settled.answers[0].answer.reply,
-        Reply::Cancelled { order: buy }
+        finals.len(),
+        2,
+        "one from before the crash, one from the restart"
     );
-    drop(second);
-    tokio::time::sleep(PAST_LEASE).await;
-    let third = w.start("c").await;
-    assert_eq!(
-        third.last_outcome(),
-        Some(&settled),
-        "a committed outcome's answers are rebuilt by the replay"
-    );
+    assert_eq!(finals[0], written[0]);
+    assert_eq!(finals[1].account, A);
+    assert!(matches!(finals[1].reply, Reply::Cancelled { .. }));
 }
