@@ -21,8 +21,9 @@ on its records.
 
 [`walk`] follows the active chain through stored segments from a checkpoint, moving to a
 recovery's generation at its parent position, and ends at the first missing, failing or
-overlapping segment. It reports the segments it never reached and those it left part way, whose
-tails are off the chain. Only `Chain::launch` and `Chain::recover` write a generation's first
+overlapping segment. It follows a recovery only from the last record of a whole, sound segment,
+since a recovery point always ends one, so no segment is ever partly on the chain. It reports
+the segments it never reached; a walk from a later checkpoint lists the ones before it too. Only `Chain::launch` and `Chain::recover` write a generation's first
 record, and no reader accepts one that breaks a generation rule.
 
 ## The seal commitment
