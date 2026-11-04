@@ -766,3 +766,57 @@ fn replaying_the_recorded_inputs_rebuilds_the_same_engine_at_every_point() {
         assert_eq!(replayed, original);
     }
 }
+
+#[test]
+fn a_queued_cancel_after_a_queued_replacement_cancels_the_replacement() {
+    let mut w = Writer::new();
+    let buy = accepted(&w.place(A, 1, Side::Buy, 10_000_000, 4));
+    w.seal();
+    let (first, _) = w.modify(A, buy, 10_100_000, 4, 4);
+    let (second, answer) = w.cancel(A, buy);
+    assert_eq!(answer.reply, Reply::Queued { order: buy });
+    let (_, queued) = w.clear();
+    let [
+        (f, Reply::Replaced { new, .. }),
+        (s, Reply::Cancelled { order }),
+    ] = queued.as_slice()
+    else {
+        panic!("a replacement then its cancel, got {queued:?}")
+    };
+    assert_eq!((*f, *s), (first, second));
+    assert_eq!(
+        order, new,
+        "the cancel follows the order to its replacement"
+    );
+    assert!(w.engine.open_orders(A).is_empty());
+}
+
+#[test]
+fn a_new_request_waits_behind_the_queue_after_the_outcome() {
+    let mut w = Writer::new();
+    let buy = accepted(&w.place(A, 1, Side::Buy, 10_000_000, 4));
+    w.seal();
+    let (first, _) = w.modify(A, buy, 10_000_000, 2, 4);
+    w.engine.outcome().expect("outcome");
+    let (second, answer) = w.cancel(A, buy);
+    assert_eq!(
+        answer.reply,
+        Reply::Queued { order: buy },
+        "it does not overtake the queued modify"
+    );
+    let mut queued = Vec::new();
+    loop {
+        let at = w.at();
+        let Some((request, answer)) = w.engine.apply_queued(at, REF) else {
+            break;
+        };
+        queued.push((request, answer.reply));
+    }
+    assert_eq!(
+        queued,
+        vec![
+            (first, Reply::Modified { order: buy }),
+            (second, Reply::Cancelled { order: buy }),
+        ]
+    );
+}
