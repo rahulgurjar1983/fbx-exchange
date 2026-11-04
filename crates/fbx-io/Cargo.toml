@@ -1,0 +1,19 @@
+[package]
+name = "fbx-io"
+description = "The I/O side of the FBX batch exchange journal: Postgres, the writer lease and segment storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+fbx-journal = { path = "../fbx-journal" }
+
+[dev-dependencies]
+fbx-core = { path = "../fbx-core" }
+rand = "0.9"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+tokio-postgres = "0.7"
