@@ -245,21 +245,30 @@ impl Writer {
         Ok(self.db.records(1).await?)
     }
 
-    /// The final answers to queued requests recorded from sequence number `first` on. After a
-    /// restart the API sends again those it may not have delivered; a client tells a repeat by
-    /// the request's sequence number (at least once, spec 1 rule 4).
+    /// The final answers to queued requests recorded from sequence number `first` on that the
+    /// bucket has acknowledged, after checking the lease. After a restart the API sends again
+    /// those it may not have delivered; a client tells a repeat by the request's sequence
+    /// number (at least once, spec 1 rule 4). Answers not yet in the bucket come back from a
+    /// later call, after [`Writer::archive`].
     ///
     /// # Errors
     ///
-    /// Fails on a database error.
-    pub async fn finals_since(&self, first: u64) -> Result<Vec<Final>, WriterError> {
-        Ok(self
+    /// Fails on a database error; losing the lease stops the writer.
+    pub async fn finals_since(&mut self, first: u64) -> Result<Vec<Final>, WriterError> {
+        self.running()?;
+        let acknowledged = self.archiver.acknowledged().map_or(0, |c| c.position.seq());
+        let finals = self
             .db
             .records(first)
             .await?
             .iter()
+            .filter(|r| r.position.seq() <= acknowledged)
             .filter_map(Final::from_record)
-            .collect())
+            .collect();
+        self.stopped = true;
+        self.renew_now().await?;
+        self.stopped = false;
+        Ok(finals)
     }
 
     /// The engine.
