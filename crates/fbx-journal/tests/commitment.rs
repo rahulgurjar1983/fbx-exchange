@@ -1,4 +1,4 @@
-//! The sealed-state commitment `C` against the published vectors (spec 1 rule 11).
+#![doc = "The sealed-state commitment `C` against the published vectors (spec 1 rule 11)."]
 
 use fbx_core::{AccountId, BatchId, Lots, Order, OrderId, Price, Rotation, Seq, Side};
 use fbx_journal::{CommitError, Generation, Position, SealedOrder, SealedState, UtcMicros};
