@@ -119,9 +119,12 @@ pub(crate) fn to_value(body: &Body) -> Option<Value> {
             curves,
         } => {
             let (result, price, volume, reason) = match outcome {
-                RecordedOutcome::Clear { price, volume } => {
-                    ("clear", Some(price.ticks()), Some(volume.get()), None)
-                }
+                RecordedOutcome::Clear { price, volume } => (
+                    "clear",
+                    Some(price.ticks()),
+                    Some(volume.get().to_string()),
+                    None,
+                ),
                 RecordedOutcome::NoTrade => ("no_trade", None, None, None),
                 RecordedOutcome::Hold(HoldReason::Collar) => ("hold", None, None, Some("collar")),
                 RecordedOutcome::Hold(HoldReason::NoReference) => {
@@ -130,7 +133,7 @@ pub(crate) fn to_value(body: &Body) -> Option<Value> {
             };
             let curves: Vec<Value> = curves
                 .iter()
-                .map(|(p, d, s)| json!([p.ticks(), d.get(), s.get()]))
+                .map(|(p, d, s)| json!([p.ticks(), d.get().to_string(), s.get().to_string()]))
                 .collect();
             json!({
                 "batch_gen": format!("{:032x}", batch.generation().get()),
@@ -410,7 +413,11 @@ fn outcome(value: &Value) -> Result<Body, JournalError> {
         ],
     )?;
     let price = optional_number(f, "price")?;
-    let volume = optional_number(f, "volume")?;
+    let volume = match f.get("volume") {
+        Some(Value::Null) => None,
+        Some(v) => Some(lots(v)?),
+        None => return Err(JournalError::new("missing field", "volume")),
+    };
     let reason = match f.get("reason") {
         Some(Value::Null) => None,
         Some(Value::String(s)) => Some(s.as_str()),
@@ -419,7 +426,7 @@ fn outcome(value: &Value) -> Result<Body, JournalError> {
     let outcome = match (text(f, "result")?, price, volume, reason) {
         ("clear", Some(p), Some(v), None) => RecordedOutcome::Clear {
             price: Price::new(p),
-            volume: Lots::new(v),
+            volume: v,
         },
         ("no_trade", None, None, None) => RecordedOutcome::NoTrade,
         ("hold", None, None, Some("collar")) => RecordedOutcome::Hold(HoldReason::Collar),
@@ -433,22 +440,20 @@ fn outcome(value: &Value) -> Result<Body, JournalError> {
         .and_then(Value::as_array)
         .ok_or(JournalError::new("wrong field", "curves"))?
         .iter()
-        .map(|point| {
-            let p: Vec<u64> = point
-                .as_array()
-                .ok_or(JournalError::new("a curve point is not an array", point))?
-                .iter()
-                .map(|n| n.as_u64().ok_or(JournalError::new("not a number", n)))
-                .collect::<Result<_, _>>()?;
-            match p.as_slice() {
-                [price, demand, supply] => {
-                    Ok((Price::new(*price), Lots::new(*demand), Lots::new(*supply)))
-                }
-                _ => Err(JournalError::new(
-                    "a curve point is not [price, D, S]",
-                    point,
-                )),
-            }
+        .map(|point| match point.as_array().map(Vec::as_slice) {
+            Some([price, demand, supply]) => Ok((
+                Price::new(
+                    price
+                        .as_u64()
+                        .ok_or(JournalError::new("not a number", price))?,
+                ),
+                lots(demand)?,
+                lots(supply)?,
+            )),
+            _ => Err(JournalError::new(
+                "a curve point is not [price, D, S]",
+                point,
+            )),
         })
         .collect::<Result<_, _>>()?;
     Ok(Body::Outcome {
@@ -480,12 +485,27 @@ fn number(f: &Map<String, Value>, name: &'static str) -> Result<u64, JournalErro
 }
 
 fn amount(f: &Map<String, Value>, name: &'static str) -> Result<u128, JournalError> {
-    let s = text(f, name)?;
+    decimal(
+        f.get(name)
+            .ok_or(JournalError::new("missing field", name))?,
+    )
+}
+
+fn lots(value: &Value) -> Result<Lots, JournalError> {
+    u64::try_from(decimal(value)?)
+        .map(Lots::new)
+        .map_err(|e| JournalError::new("lots out of range", e))
+}
+
+fn decimal(value: &Value) -> Result<u128, JournalError> {
+    let s = value
+        .as_str()
+        .ok_or(JournalError::new("not a decimal string", value))?;
     let n: u128 = s
         .parse()
         .map_err(|e| JournalError::new("not a decimal amount", e))?;
     if n.to_string() != s {
-        return Err(JournalError::new("not a canonical decimal amount", name));
+        return Err(JournalError::new("not a canonical decimal amount", s));
     }
     Ok(n)
 }
