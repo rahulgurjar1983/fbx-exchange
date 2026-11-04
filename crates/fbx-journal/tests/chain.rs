@@ -728,22 +728,16 @@ fn an_unreadable_earlier_object_is_not_hidden_by_a_later_segment() {
     assert_eq!(w.stop, Stop::Mismatch(key(G1, 1)));
 }
 
-#[test]
-fn the_engine_record_kinds_encode_as_published() {
+fn engine_bodies(published: &[Record]) -> Vec<Body> {
     use fbx_core::engine::{QueuedRequest, Reject, TimeInForce};
     use fbx_core::{HoldReason, Lots, Side};
     use fbx_journal::{CancelledBy, RecordedOutcome, RequestKind};
-    let lines = lines();
-    let published: Vec<Record> = lines[6..]
-        .iter()
-        .map(|l| Record::parse_line(&l.line).expect("parses"))
-        .collect();
     let buy = published[2].position.seq();
     let sell = published[4].position.seq();
     let batch = published[5].position.seq();
     let replacement = published[12].position.seq();
     let p = Price::new;
-    let bodies = vec![
+    vec![
         Body::AccountOpened,
         Body::FaucetCredit {
             day: 20_397,
@@ -829,7 +823,17 @@ fn the_engine_record_kinds_encode_as_published() {
             outcome: RecordedOutcome::NoTrade,
             curves: vec![(p(9_900_000), Lots::new(0), Lots::new(3))],
         },
-    ];
+    ]
+}
+
+#[test]
+fn the_engine_record_kinds_encode_as_published() {
+    let lines = lines();
+    let published: Vec<Record> = lines[6..]
+        .iter()
+        .map(|l| Record::parse_line(&l.line).expect("parses"))
+        .collect();
+    let bodies = engine_bodies(&published);
     assert_eq!(bodies.len(), published.len());
     for (body, record) in bodies.into_iter().zip(&published) {
         let built = Record {
