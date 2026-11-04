@@ -20,8 +20,10 @@ is `<generation as 32 hex digits>/<first sequence number as 20 digits>`. Its byt
 on its records.
 
 [`walk`] follows the active chain through stored segments from a checkpoint, moving to a
-recovery's generation at its parent position, and ends at the first missing or failing
-segment.
+recovery's generation at its parent position, and ends at the first missing, failing or
+overlapping segment. It reports the segments it never reached and those it left part way, whose
+tails are off the chain. Only `Chain::launch` and `Chain::recover` write a generation's first
+record, and no reader accepts one that breaks a generation rule.
 
 ## The seal commitment
 

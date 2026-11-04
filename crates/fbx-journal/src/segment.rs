@@ -105,7 +105,13 @@ impl Segment {
         let mut bytes = Vec::new();
         let mut end_hash = first.prev;
         let mut expected = first.position;
-        for record in records {
+        for (i, record) in records.iter().enumerate() {
+            if i > 0 && record.starts_generation() {
+                return Err(JournalError::new(
+                    "a launch or recovery record is not first in its segment",
+                    record.position,
+                ));
+            }
             if record.position != expected {
                 return Err(JournalError::new(
                     "records not consecutive",

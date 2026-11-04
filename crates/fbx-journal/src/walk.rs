@@ -14,6 +14,9 @@ pub enum Stop {
     Gap(Position),
     /// The segment holding the next position fails its checks or does not chain on.
     Mismatch(SegmentKey),
+    /// The segment holding the next position overlaps another segment of its generation,
+    /// which a correct writer never makes: an integrity breach.
+    Overlap(SegmentKey, SegmentKey),
 }
 
 /// What a walk of the active chain found (spec 1 Records 3, "The active chain").
@@ -27,6 +30,9 @@ pub struct Walk {
     pub stop: Stop,
     /// Segments no record of the walk came from, in key order.
     pub unreached: Vec<SegmentKey>,
+    /// Segments the walk left part way, because a recovery branched inside them: each with the
+    /// last sequence number on the chain. The records after it are off the chain.
+    pub partial: Vec<(SegmentKey, u64)>,
     /// Several recoveries branched at one point and none named all the others as orphaned, so
     /// the latest by its record's time was taken. An integrity breach to page on.
     pub ambiguous: bool,
@@ -38,17 +44,31 @@ struct Branch {
     orphaned: BTreeSet<Generation>,
 }
 
-/// Walks the active chain from `from` through `segments`, keyed as stored.
-///
-/// It reads records in sequence order. At a position where a later generation's recovery
-/// record names it as parent with the matching hash, the walk moves to that generation; when
-/// several do, it takes the one whose recovery record names every other's generation as
-/// orphaned. It ends at the first missing or failing segment.
-#[must_use]
-pub fn walk(segments: &BTreeMap<SegmentKey, Vec<u8>>, from: Checkpoint) -> Walk {
-    let mut parsed: HashMap<SegmentKey, Option<Vec<Record>>> = HashMap::new();
-    let mut read = |key: SegmentKey| -> Option<Vec<Record>> {
-        parsed
+struct Store<'a> {
+    segments: &'a BTreeMap<SegmentKey, Vec<u8>>,
+    parsed: HashMap<SegmentKey, Option<Vec<Record>>>,
+    by_generation: BTreeMap<Generation, BTreeMap<u64, SegmentKey>>,
+}
+
+impl<'a> Store<'a> {
+    fn new(segments: &'a BTreeMap<SegmentKey, Vec<u8>>) -> Self {
+        let mut by_generation: BTreeMap<Generation, BTreeMap<u64, SegmentKey>> = BTreeMap::new();
+        for key in segments.keys() {
+            by_generation
+                .entry(key.generation())
+                .or_default()
+                .insert(key.first(), *key);
+        }
+        Self {
+            segments,
+            parsed: HashMap::new(),
+            by_generation,
+        }
+    }
+
+    fn read(&mut self, key: SegmentKey) -> Option<Vec<Record>> {
+        let segments = self.segments;
+        self.parsed
             .entry(key)
             .or_insert_with(|| {
                 segments
@@ -56,42 +76,96 @@ pub fn walk(segments: &BTreeMap<SegmentKey, Vec<u8>>, from: Checkpoint) -> Walk 
                     .and_then(|bytes| Segment::parse(&key, bytes).ok())
             })
             .clone()
-    };
-    let mut by_generation: BTreeMap<Generation, BTreeMap<u64, SegmentKey>> = BTreeMap::new();
-    for key in segments.keys() {
-        by_generation
-            .entry(key.generation())
-            .or_default()
-            .insert(key.first(), *key);
-    }
-    let mut branches: HashMap<Checkpoint, Vec<Branch>> = HashMap::new();
-    for firsts in by_generation.values() {
-        let Some((_, key)) = firsts.first_key_value() else {
-            continue;
-        };
-        let Some(first) = read(*key).and_then(|records| records.into_iter().next()) else {
-            continue;
-        };
-        if let Body::RegionLossRecovery { parent, orphaned } = &first.body {
-            let follows = parent.position.seq().checked_add(1) == Some(first.position.seq());
-            if follows && first.prev == parent.hash {
-                branches.entry(*parent).or_default().push(Branch {
-                    generation: first.position.generation(),
-                    time: first.time,
-                    orphaned: orphaned.iter().map(|k| k.generation()).collect(),
-                });
-            }
-        }
     }
 
+    fn keys_by_generation(&self) -> Vec<Vec<SegmentKey>> {
+        self.by_generation
+            .values()
+            .map(|f| f.values().copied().collect())
+            .collect()
+    }
+
+    fn overlaps(&mut self) -> HashMap<SegmentKey, (SegmentKey, SegmentKey)> {
+        let mut overlaps = HashMap::new();
+        for keys in self.keys_by_generation() {
+            let mut before: Option<(SegmentKey, u64)> = None;
+            for key in keys {
+                if let Some((earlier, last)) = before
+                    && key.first() <= last
+                {
+                    overlaps.insert(earlier, (earlier, key));
+                    overlaps.insert(key, (earlier, key));
+                }
+                let end = self
+                    .read(key)
+                    .and_then(|r| r.last().map(|l| l.position.seq()));
+                if let Some(end) = end
+                    && before.is_none_or(|(_, last)| end > last)
+                {
+                    before = Some((key, end));
+                }
+            }
+        }
+        overlaps
+    }
+
+    fn branches(&mut self) -> HashMap<Checkpoint, Vec<Branch>> {
+        let mut branches: HashMap<Checkpoint, Vec<Branch>> = HashMap::new();
+        for keys in self.keys_by_generation() {
+            let Some(key) = keys.first() else {
+                continue;
+            };
+            let Some(first) = self.read(*key).and_then(|r| r.into_iter().next()) else {
+                continue;
+            };
+            if let Body::RegionLossRecovery { parent, orphaned } = &first.body {
+                let follows = parent.position.seq().checked_add(1) == Some(first.position.seq());
+                if follows && first.prev == parent.hash {
+                    branches.entry(*parent).or_default().push(Branch {
+                        generation: first.position.generation(),
+                        time: first.time,
+                        orphaned: orphaned.iter().map(|k| k.generation()).collect(),
+                    });
+                }
+            }
+        }
+        branches
+    }
+}
+
+fn starts_wrongly(record: &Record, walk: &Walk) -> bool {
+    let entered = walk
+        .records
+        .last()
+        .is_none_or(|r| r.position.generation() != record.position.generation());
+    let launch_due = walk.end.position.seq() == 0;
+    match record.body {
+        Body::Launch { .. } => !launch_due,
+        Body::RegionLossRecovery { .. } => !entered || launch_due,
+        _ => launch_due,
+    }
+}
+
+/// Walks the active chain from `from` through `segments`, keyed as stored.
+///
+/// It reads records in sequence order. At a position where a later generation's recovery
+/// record names it as parent with the matching hash, the walk moves to that generation; when
+/// several do, it takes the one whose recovery record names every other's generation as
+/// orphaned. It ends at the first missing, failing or overlapping segment.
+#[must_use]
+pub fn walk(segments: &BTreeMap<SegmentKey, Vec<u8>>, from: Checkpoint) -> Walk {
+    let mut store = Store::new(segments);
+    let overlaps = store.overlaps();
+    let branches = store.branches();
     let mut walk = Walk {
         records: Vec::new(),
         end: from,
         stop: Stop::End,
         unreached: Vec::new(),
+        partial: Vec::new(),
         ambiguous: false,
     };
-    let mut reached: BTreeSet<SegmentKey> = BTreeSet::new();
+    let mut reached: BTreeMap<SegmentKey, (u64, u64)> = BTreeMap::new();
     let mut generation = from.position.generation();
     'chain: loop {
         if let Some(candidates) = branches.get(&walk.end) {
@@ -102,7 +176,7 @@ pub fn walk(segments: &BTreeMap<SegmentKey, Vec<u8>>, from: Checkpoint) -> Walk 
         let Some(next) = walk.end.position.seq().checked_add(1) else {
             break;
         };
-        let firsts = by_generation.get(&generation);
+        let firsts = store.by_generation.get(&generation);
         let Some(key) = firsts
             .and_then(|f| f.range(..=next).next_back())
             .map(|(_, k)| *k)
@@ -110,25 +184,28 @@ pub fn walk(segments: &BTreeMap<SegmentKey, Vec<u8>>, from: Checkpoint) -> Walk 
             walk.stop = gap_or_end(firsts, generation, next);
             break;
         };
-        let Some(records) = read(key) else {
+        if let Some((a, b)) = overlaps.get(&key) {
+            walk.stop = Stop::Overlap(*a, *b);
+            break;
+        }
+        let Some(records) = store.read(key) else {
             walk.stop = Stop::Mismatch(key);
             break;
         };
-        let start = records.iter().position(|r| r.position.seq() == next);
-        let Some(start) = start else {
-            walk.stop = gap_or_end(firsts, generation, next);
+        let last_in_segment = records.last().map_or(0, |r| r.position.seq());
+        let Some(start) = records.iter().position(|r| r.position.seq() == next) else {
+            walk.stop = gap_or_end(store.by_generation.get(&generation), generation, next);
             break;
         };
         for record in &records[start..] {
-            let Ok(hash) = record.hash() else {
+            let hash = record.hash().ok();
+            let Some(hash) =
+                hash.filter(|_| record.prev == walk.end.hash && !starts_wrongly(record, &walk))
+            else {
                 walk.stop = Stop::Mismatch(key);
                 break 'chain;
             };
-            if record.prev != walk.end.hash {
-                walk.stop = Stop::Mismatch(key);
-                break 'chain;
-            }
-            reached.insert(key);
+            reached.insert(key, (record.position.seq(), last_in_segment));
             walk.end = Checkpoint::new(record.position, hash);
             walk.records.push(record.clone());
             if branches.contains_key(&walk.end) {
@@ -138,8 +215,13 @@ pub fn walk(segments: &BTreeMap<SegmentKey, Vec<u8>>, from: Checkpoint) -> Walk 
     }
     walk.unreached = segments
         .keys()
-        .filter(|k| !reached.contains(k))
+        .filter(|k| !reached.contains_key(k))
         .copied()
+        .collect();
+    walk.partial = reached
+        .into_iter()
+        .filter(|(_, (at, last))| at < last)
+        .map(|(key, (at, _))| (key, at))
         .collect();
     walk
 }

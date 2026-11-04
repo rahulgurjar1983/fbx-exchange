@@ -260,6 +260,7 @@ impl Record {
     ///
     /// Fails if a number is above [`MAX_JSON_INT`] or a time is out of range.
     pub fn to_line(&self) -> Result<String, JournalError> {
+        self.check_generation_rules()?;
         let wire = RecordWire {
             account: self.account.map(|a| format!("{:032x}", a.get())),
             body: self.body.to_value()?,
@@ -273,6 +274,45 @@ impl Record {
         let mut out = String::new();
         canonical(&value, &mut out)?;
         Ok(out)
+    }
+
+    fn check_generation_rules(&self) -> Result<(), JournalError> {
+        let starts = matches!(
+            self.body,
+            Body::Launch { .. } | Body::RegionLossRecovery { .. }
+        );
+        if starts && self.account.is_some() {
+            return Err(JournalError::new(
+                "a generation's first record concerns no account",
+                self.position,
+            ));
+        }
+        match &self.body {
+            Body::Launch { .. } if self.position.seq() != 1 || self.prev != RecordHash::ZERO => {
+                Err(JournalError::new(
+                    "a launch record is number 1 and follows the zero hash",
+                    self.position,
+                ))
+            }
+            Body::RegionLossRecovery { parent, .. }
+                if parent.position.generation() == self.position.generation()
+                    || parent.position.seq().checked_add(1) != Some(self.position.seq())
+                    || self.prev != parent.hash =>
+            {
+                Err(JournalError::new(
+                    "a recovery record starts a new generation right after its parent and chains from it",
+                    self.position,
+                ))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    pub(crate) const fn starts_generation(&self) -> bool {
+        matches!(
+            self.body,
+            Body::Launch { .. } | Body::RegionLossRecovery { .. }
+        )
     }
 
     /// The SHA-256 of [`Record::to_line`].

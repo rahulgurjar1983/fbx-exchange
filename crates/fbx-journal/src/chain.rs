@@ -28,7 +28,7 @@ impl Chain {
         let mut chain = Self {
             head: Checkpoint::before_launch(generation),
         };
-        let record = chain.append(time, None, Body::Launch { rule_version })?;
+        let record = chain.push(time, None, Body::Launch { rule_version })?;
         Ok((chain, record))
     }
 
@@ -46,13 +46,19 @@ impl Chain {
         orphaned: Vec<SegmentKey>,
         time: UtcMicros,
     ) -> Result<(Self, Record), JournalError> {
+        if generation == parent.position.generation() {
+            return Err(JournalError::new(
+                "a recovery must start a new generation",
+                parent.position,
+            ));
+        }
         let mut chain = Self {
             head: Checkpoint::new(
                 Position::new(generation, parent.position.seq()),
                 parent.hash,
             ),
         };
-        let record = chain.append(time, None, Body::RegionLossRecovery { parent, orphaned })?;
+        let record = chain.push(time, None, Body::RegionLossRecovery { parent, orphaned })?;
         Ok((chain, record))
     }
 
@@ -60,9 +66,25 @@ impl Chain {
     ///
     /// # Errors
     ///
-    /// Fails if the record cannot be encoded or the sequence number would overflow; the head
-    /// does not move.
+    /// Fails if `body` is a launch or recovery, which only [`Chain::launch`] and
+    /// [`Chain::recover`] write, if the record cannot be encoded, or if the sequence number
+    /// would overflow; the head does not move.
     pub fn append(
+        &mut self,
+        time: UtcMicros,
+        account: Option<AccountId>,
+        body: Body,
+    ) -> Result<Record, JournalError> {
+        if matches!(body, Body::Launch { .. } | Body::RegionLossRecovery { .. }) {
+            return Err(JournalError::new(
+                "launch and recovery records come only from their constructors",
+                self.head.position,
+            ));
+        }
+        self.push(time, account, body)
+    }
+
+    fn push(
         &mut self,
         time: UtcMicros,
         account: Option<AccountId>,
