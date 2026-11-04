@@ -111,7 +111,9 @@ scenario (Done when 4) has a guided card.
       records and the late trade reports, and check each is classified as rule 13 requires.
 
 The cards live in `tester/cards/`, one file per seat, with the notes template in
-`tester/notes-template.md`. Rahul approves them at milestone 1b. `python3 check/cards.py`
+`tester/notes-template.md`. A card whose result needs an answer the seat must find for
+itself, such as B1's list of limits, is scored from an answer key in `tester/answers/`,
+which Rahul opens only after the seat's last clean card. Rahul approves them at milestone 1b. `python3 check/cards.py`
 checks their form, not their wording: it fails if the card files and this list differ in any
 card id or kind, if a card lacks a goal, a "done when" list or a time box, if a clean card
 contains a scenario command, if a seat's

@@ -34,11 +34,10 @@ Then try to get past each one.
 
 - Your notes list each published limit you found, what you sent to go just past it, the
   answer, and whether the answer matched the docs.
-- Every refusal carried an error code you can find in the published error list.
+- Every refusal carried the error code the published error list gives for that limit.
 - No refused request changed your balance, your reserved funds or your open orders.
-- Once the time box ends, and only then, you compared your list with card B1 in the tester
-  kit: each of its seven attempts must appear in your list and must have been refused. A
-  limit you did not find is a docs finding; one that was not refused is a failure.
+- After you finish B3, the last clean card, you compared your list with
+  `tester/answers/retail-b.md`, which you open only then, and scored this card from it.
 - You cancelled all your open orders before going on to B2.
 
 ## B2. Send the same order twice
