@@ -3,17 +3,16 @@ use fbx_core::{HoldReason, Lots, Price, Side};
 use serde_json::{Map, Value, json};
 
 use crate::error::JournalError;
-use crate::record::Body;
+use crate::position::{Generation, Position};
+use crate::record::{Body, parse_hex128};
 
-/// Who cancelled an order.
+/// An asset an account holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CancelledBy {
-    /// The account, by a cancel.
-    Account,
-    /// The account, by cancel-all.
-    CancelAll,
-    /// An operator.
-    Operator,
+pub enum Asset {
+    /// Paper USDT, counted in micro-USDT.
+    Usdt,
+    /// Paper BTC, counted in lots.
+    Btc,
 }
 
 /// Which kind of request against an order was refused.
@@ -66,6 +65,8 @@ pub(crate) const fn kind(body: &Body) -> Option<&'static str> {
         Body::FaucetCredit { .. } => "faucet_credit",
         Body::OrderAccepted { .. } => "order_accepted",
         Body::OrderRejected { .. } => "order_rejected",
+        Body::CancelAll { .. } => "cancel_all",
+        Body::Balance { .. } => "balance",
         Body::OrderCancelled { .. } => "order_cancelled",
         Body::OrderModified { .. } => "order_modified",
         Body::OrderReplaced { .. } => "order_replaced",
@@ -86,38 +87,25 @@ pub(crate) fn to_value(body: &Body) -> Option<Value> {
             usdt_micros,
             btc_lots,
         } => json!({"day": day, "usdt_micros": usdt_micros, "btc_lots": btc_lots.get()}),
-        Body::OrderAccepted {
-            client_id,
-            side,
-            price,
-            lots,
-            tif,
-            reference,
+        Body::OrderAccepted { .. }
+        | Body::OrderRejected { .. }
+        | Body::OrderCancelled { .. }
+        | Body::OrderModified { .. }
+        | Body::OrderReplaced { .. }
+        | Body::OrderExpired { .. }
+        | Body::CancelAll { .. } => order_value(body)?,
+        Body::Balance {
+            asset,
+            available,
+            reserved,
         } => json!({
-            "client_id": client_id,
-            "side": side_name(*side),
-            "price": price.ticks(),
-            "lots": lots.get(),
-            "tif": tif_name(*tif),
-            "reference": reference.map(Price::ticks),
+            "asset": match asset {
+                Asset::Usdt => "usdt",
+                Asset::Btc => "btc",
+            },
+            "available": available,
+            "reserved": reserved,
         }),
-        Body::OrderRejected { client_id, reason } => {
-            json!({"client_id": client_id, "reason": reject_name(*reason)})
-        }
-        Body::OrderCancelled { order, by } => json!({"order": order, "by": by_name(*by)}),
-        Body::OrderModified { order, lots } => json!({"order": order, "lots": lots.get()}),
-        Body::OrderReplaced {
-            order,
-            price,
-            lots,
-            reference,
-        } => json!({
-            "order": order,
-            "price": price.ticks(),
-            "lots": lots.get(),
-            "reference": reference.map(Price::ticks),
-        }),
-        Body::OrderExpired { order } => json!({"order": order}),
         Body::RequestQueued { order, request } => match request {
             QueuedRequest::Cancel => json!({"order": order, "request": "cancel"}),
             QueuedRequest::Modify {
@@ -136,6 +124,8 @@ pub(crate) fn to_value(body: &Body) -> Option<Value> {
             order,
             request,
             reason,
+            queued_at,
+            reference,
         } => json!({
             "order": order,
             "request": match request {
@@ -143,6 +133,8 @@ pub(crate) fn to_value(body: &Body) -> Option<Value> {
                 RequestKind::Modify => "modify",
             },
             "reason": reject_name(*reason),
+            "queued_at": queued_at,
+            "reference": reference.map(Price::ticks),
         }),
         Body::Outcome {
             batch,
@@ -164,7 +156,8 @@ pub(crate) fn to_value(body: &Body) -> Option<Value> {
                 .map(|(p, d, s)| json!([p.ticks(), d.get(), s.get()]))
                 .collect();
             json!({
-                "batch": batch,
+                "batch_gen": format!("{:032x}", batch.generation().get()),
+                "batch_seq": batch.seq(),
                 "result": result,
                 "price": price,
                 "volume": volume,
@@ -175,6 +168,69 @@ pub(crate) fn to_value(body: &Body) -> Option<Value> {
         Body::Fill { order, lots, price } => {
             json!({"order": order, "lots": lots.get(), "price": price.ticks()})
         }
+        _ => return None,
+    })
+}
+
+fn order_value(body: &Body) -> Option<Value> {
+    Some(match body {
+        Body::OrderAccepted {
+            client_id,
+            side,
+            price,
+            lots,
+            tif,
+            reference,
+        } => json!({
+            "client_id": client_id,
+            "side": side_name(*side),
+            "price": price.ticks(),
+            "lots": lots.get(),
+            "tif": tif_name(*tif),
+            "reference": reference.map(Price::ticks),
+        }),
+        Body::OrderRejected {
+            client_id,
+            side,
+            price,
+            lots,
+            tif,
+            reference,
+            reason,
+        } => json!({
+            "client_id": client_id,
+            "side": side_name(*side),
+            "price": price.ticks(),
+            "lots": lots.get(),
+            "tif": tif_name(*tif),
+            "reference": reference.map(Price::ticks),
+            "reason": reject_name(*reason),
+        }),
+        Body::OrderCancelled { order, queued_at } => {
+            json!({"order": order, "queued_at": queued_at})
+        }
+        Body::OrderModified {
+            order,
+            lots,
+            queued_at,
+        } => json!({"order": order, "lots": lots.get(), "queued_at": queued_at}),
+        Body::OrderReplaced {
+            order,
+            price,
+            lots,
+            reference,
+            queued_at,
+        } => json!({
+            "order": order,
+            "price": price.ticks(),
+            "lots": lots.get(),
+            "reference": reference.map(Price::ticks),
+            "queued_at": queued_at,
+        }),
+        Body::CancelAll { cancelled, queued } => {
+            json!({"cancelled": cancelled, "queued": queued})
+        }
+        Body::OrderExpired { order } => json!({"order": order}),
         _ => return None,
     })
 }
@@ -190,6 +246,54 @@ pub(crate) fn from_value(kind: &str, value: &Value) -> Option<Result<Body, Journ
                 btc_lots: Lots::new(number(f, "btc_lots")?),
             })
         }),
+        "order_accepted" | "order_rejected" | "order_cancelled" | "order_modified"
+        | "order_replaced" | "order_expired" | "cancel_all" => {
+            return order_from_value(kind, value);
+        }
+        "balance" => fields(value, &["asset", "available", "reserved"]).and_then(|f| {
+            Ok(Body::Balance {
+                asset: match text(f, "asset")? {
+                    "usdt" => Asset::Usdt,
+                    "btc" => Asset::Btc,
+                    other => return Err(JournalError::new("unknown asset", other)),
+                },
+                available: number(f, "available")?,
+                reserved: number(f, "reserved")?,
+            })
+        }),
+        "request_queued" => queued(value),
+        "request_refused" => fields(
+            value,
+            &["order", "queued_at", "reason", "reference", "request"],
+        )
+        .and_then(|f| {
+            Ok(Body::RequestRefused {
+                order: number(f, "order")?,
+                request: match text(f, "request")? {
+                    "cancel" => RequestKind::Cancel,
+                    "modify" => RequestKind::Modify,
+                    other => return Err(JournalError::new("unknown request", other)),
+                },
+                reason: reject(text(f, "reason")?)?,
+                queued_at: optional_number(f, "queued_at")?,
+                reference: optional_number(f, "reference")?.map(Price::new),
+            })
+        }),
+        "outcome" => outcome(value),
+        "fill" => fields(value, &["lots", "order", "price"]).and_then(|f| {
+            Ok(Body::Fill {
+                order: number(f, "order")?,
+                lots: Lots::new(number(f, "lots")?),
+                price: Price::new(number(f, "price")?),
+            })
+        }),
+        _ => return None,
+    };
+    Some(body)
+}
+
+fn order_from_value(kind: &str, value: &Value) -> Option<Result<Body, JournalError>> {
+    let body = match kind {
         "order_accepted" => fields(
             value,
             &["client_id", "lots", "price", "reference", "side", "tif"],
@@ -204,55 +308,61 @@ pub(crate) fn from_value(kind: &str, value: &Value) -> Option<Result<Body, Journ
                 reference: optional_number(f, "reference")?.map(Price::new),
             })
         }),
-        "order_rejected" => fields(value, &["client_id", "reason"]).and_then(|f| {
+        "order_rejected" => fields(
+            value,
+            &[
+                "client_id",
+                "lots",
+                "price",
+                "reason",
+                "reference",
+                "side",
+                "tif",
+            ],
+        )
+        .and_then(|f| {
             Ok(Body::OrderRejected {
                 client_id: number(f, "client_id")?,
+                side: side(text(f, "side")?)?,
+                price: Price::new(number(f, "price")?),
+                lots: Lots::new(number(f, "lots")?),
+                tif: tif(text(f, "tif")?)?,
+                reference: optional_number(f, "reference")?.map(Price::new),
                 reason: reject(text(f, "reason")?)?,
             })
         }),
-        "order_cancelled" => fields(value, &["by", "order"]).and_then(|f| {
+        "order_cancelled" => fields(value, &["order", "queued_at"]).and_then(|f| {
             Ok(Body::OrderCancelled {
                 order: number(f, "order")?,
-                by: by(text(f, "by")?)?,
+                queued_at: optional_number(f, "queued_at")?,
             })
         }),
-        "order_modified" => fields(value, &["lots", "order"]).and_then(|f| {
+        "order_modified" => fields(value, &["lots", "order", "queued_at"]).and_then(|f| {
             Ok(Body::OrderModified {
                 order: number(f, "order")?,
                 lots: Lots::new(number(f, "lots")?),
+                queued_at: optional_number(f, "queued_at")?,
             })
         }),
-        "order_replaced" => fields(value, &["lots", "order", "price", "reference"]).and_then(|f| {
-            Ok(Body::OrderReplaced {
-                order: number(f, "order")?,
-                price: Price::new(number(f, "price")?),
-                lots: Lots::new(number(f, "lots")?),
-                reference: optional_number(f, "reference")?.map(Price::new),
+        "order_replaced" => fields(value, &["lots", "order", "price", "queued_at", "reference"])
+            .and_then(|f| {
+                Ok(Body::OrderReplaced {
+                    order: number(f, "order")?,
+                    price: Price::new(number(f, "price")?),
+                    lots: Lots::new(number(f, "lots")?),
+                    reference: optional_number(f, "reference")?.map(Price::new),
+                    queued_at: optional_number(f, "queued_at")?,
+                })
+            }),
+        "cancel_all" => fields(value, &["cancelled", "queued"]).and_then(|f| {
+            Ok(Body::CancelAll {
+                cancelled: numbers(f, "cancelled")?,
+                queued: numbers(f, "queued")?,
             })
         }),
         "order_expired" => fields(value, &["order"]).and_then(|f| {
             Ok(Body::OrderExpired {
                 order: number(f, "order")?,
-            })
-        }),
-        "request_queued" => queued(value),
-        "request_refused" => fields(value, &["order", "reason", "request"]).and_then(|f| {
-            Ok(Body::RequestRefused {
-                order: number(f, "order")?,
-                request: match text(f, "request")? {
-                    "cancel" => RequestKind::Cancel,
-                    "modify" => RequestKind::Modify,
-                    other => return Err(JournalError::new("unknown request", other)),
-                },
-                reason: reject(text(f, "reason")?)?,
-            })
-        }),
-        "outcome" => outcome(value),
-        "fill" => fields(value, &["lots", "order", "price"]).and_then(|f| {
-            Ok(Body::Fill {
-                order: number(f, "order")?,
-                lots: Lots::new(number(f, "lots")?),
-                price: Price::new(number(f, "price")?),
             })
         }),
         _ => return None,
@@ -291,7 +401,15 @@ fn queued(value: &Value) -> Result<Body, JournalError> {
 fn outcome(value: &Value) -> Result<Body, JournalError> {
     let f = fields(
         value,
-        &["batch", "curves", "price", "reason", "result", "volume"],
+        &[
+            "batch_gen",
+            "batch_seq",
+            "curves",
+            "price",
+            "reason",
+            "result",
+            "volume",
+        ],
     )?;
     let price = optional_number(f, "price")?;
     let volume = optional_number(f, "volume")?;
@@ -336,7 +454,10 @@ fn outcome(value: &Value) -> Result<Body, JournalError> {
         })
         .collect::<Result<_, _>>()?;
     Ok(Body::Outcome {
-        batch: number(f, "batch")?,
+        batch: Position::new(
+            Generation::new(parse_hex128(text(f, "batch_gen")?)?),
+            number(f, "batch_seq")?,
+        ),
         outcome,
         curves,
     })
@@ -358,6 +479,18 @@ fn number(f: &Map<String, Value>, name: &'static str) -> Result<u64, JournalErro
     f.get(name)
         .and_then(Value::as_u64)
         .ok_or(JournalError::new("not a whole number", name))
+}
+
+fn numbers(f: &Map<String, Value>, name: &'static str) -> Result<Vec<u64>, JournalError> {
+    f.get(name)
+        .and_then(Value::as_array)
+        .ok_or(JournalError::new("not a list", name))?
+        .iter()
+        .map(|n| {
+            n.as_u64()
+                .ok_or(JournalError::new("not a whole number", name))
+        })
+        .collect()
 }
 
 fn optional_number(
@@ -407,23 +540,6 @@ fn tif(s: &str) -> Result<TimeInForce, JournalError> {
         "gtc" => Ok(TimeInForce::GoodTillCancelled),
         "ioc" => Ok(TimeInForce::ImmediateOrCancel),
         other => Err(JournalError::new("unknown time in force", other)),
-    }
-}
-
-const fn by_name(by: CancelledBy) -> &'static str {
-    match by {
-        CancelledBy::Account => "account",
-        CancelledBy::CancelAll => "cancel_all",
-        CancelledBy::Operator => "operator",
-    }
-}
-
-fn by(s: &str) -> Result<CancelledBy, JournalError> {
-    match s {
-        "account" => Ok(CancelledBy::Account),
-        "cancel_all" => Ok(CancelledBy::CancelAll),
-        "operator" => Ok(CancelledBy::Operator),
-        other => Err(JournalError::new("unknown canceller", other)),
     }
 }
 

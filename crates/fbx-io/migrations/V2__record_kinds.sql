@@ -6,7 +6,7 @@ INSERT INTO public.record_kind (kind) VALUES
     ('launch'), ('clock_sample'), ('seal'), ('seal_skipped'), ('region_loss_recovery'),
     ('account_opened'), ('faucet_credit'), ('order_accepted'), ('order_rejected'),
     ('order_cancelled'), ('order_modified'), ('order_replaced'), ('order_expired'),
-    ('request_queued'), ('request_refused'), ('outcome'), ('fill');
+    ('request_queued'), ('request_refused'), ('outcome'), ('fill'), ('balance'), ('cancel_all');
 
 REVOKE ALL ON public.record_kind FROM PUBLIC;
 

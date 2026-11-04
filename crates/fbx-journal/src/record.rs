@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use crate::commitment::Commitment;
 use crate::error::JournalError;
 use crate::hash::{Checkpoint, RecordHash, parse_hex32};
-use crate::kinds::{self, CancelledBy, RecordedOutcome, RequestKind};
+use crate::kinds::{self, Asset, RecordedOutcome, RequestKind};
 use crate::position::{Generation, Position, UtcMicros};
 use crate::segment::SegmentKey;
 
@@ -112,19 +112,30 @@ pub enum Body {
         /// The reference it was checked against.
         reference: Option<Price>,
     },
-    /// An order was refused.
+    /// An order was refused; the record holds the request, so a replay can repeat it.
     OrderRejected {
         /// The account's own id for it.
         client_id: u64,
+        /// Buy or sell.
+        side: Side,
+        /// Its limit.
+        price: Price,
+        /// Its size.
+        lots: Lots,
+        /// How long it would have lived.
+        tif: TimeInForce,
+        /// The reference it was checked against.
+        reference: Option<Price>,
         /// Why.
         reason: Reject,
     },
-    /// An order was cancelled.
+    /// An order was cancelled by its account.
     OrderCancelled {
         /// The order's id.
         order: u64,
-        /// Who cancelled it.
-        by: CancelledBy,
+        /// The position of the queued request this applies, or `None` for a request applied
+        /// when it was made.
+        queued_at: Option<u64>,
     },
     /// An order's size was lowered in place; it keeps its priority.
     OrderModified {
@@ -132,6 +143,8 @@ pub enum Body {
         order: u64,
         /// Its new size.
         lots: Lots,
+        /// The position of the queued request this applies, if it was queued.
+        queued_at: Option<u64>,
     },
     /// An order was replaced by a new one whose id is this record's sequence number.
     OrderReplaced {
@@ -143,6 +156,25 @@ pub enum Body {
         lots: Lots,
         /// The reference the new order was checked against.
         reference: Option<Price>,
+        /// The position of the queued request this applies, if it was queued.
+        queued_at: Option<u64>,
+    },
+    /// Cancel-all: the account's unsealed orders cancelled now, and cancels queued for its
+    /// sealed ones, all at this record's position.
+    CancelAll {
+        /// Cancelled at once.
+        cancelled: Vec<u64>,
+        /// Queued until the outcome.
+        queued: Vec<u64>,
+    },
+    /// An account's available and reserved amount of one asset after a change.
+    Balance {
+        /// Which asset.
+        asset: Asset,
+        /// Free: in micro-USDT, or in lots of BTC.
+        available: u64,
+        /// Held by open orders, in the same unit.
+        reserved: u64,
     },
     /// An immediate-or-cancel order expired after its batch's outcome.
     OrderExpired {
@@ -164,11 +196,15 @@ pub enum Body {
         request: RequestKind,
         /// Why.
         reason: Reject,
+        /// The position of the queued request this answers, if it was queued.
+        queued_at: Option<u64>,
+        /// The reference it was checked against.
+        reference: Option<Price>,
     },
     /// A batch's outcome, with the two public curves (spec 1 rule 13).
     Outcome {
-        /// The batch's id: its seal's sequence number.
-        batch: u64,
+        /// The batch's id: its seal record's position.
+        batch: Position,
         /// What happened.
         outcome: RecordedOutcome,
         /// `D(p)` and `S(p)` at every candidate price.
