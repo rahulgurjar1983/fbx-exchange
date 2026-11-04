@@ -26,6 +26,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "fbx-journal"
+version = "0.1.0"
+dependencies = [
+ "fbx-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "getrandom"
 version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"

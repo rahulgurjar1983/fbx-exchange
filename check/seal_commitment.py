@@ -1,0 +1,90 @@
+import copy
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+VECTORS = Path(__file__).resolve().parent.parent / "crates" / "fbx-journal" / "tests" / "seal_commitment.json"
+TAG = b"fbx-seal-v2"
+SIDES = {"buy": b"\x00", "sell": b"\x01"}
+
+
+def position(p):
+    generation = bytes.fromhex(p["generation"])
+    assert len(generation) == 16, p
+    return generation + p["seq"].to_bytes(8, "big")
+
+
+def encode(state):
+    out = bytearray(TAG)
+    out += position(state["batch"])
+    out += state["scheduled_us"].to_bytes(8, "big")
+    out += state["rule_version"].to_bytes(4, "big")
+    ref = state["reference"]
+    out += b"\x00" + bytes(8) if ref is None else b"\x01" + ref.to_bytes(8, "big")
+    orders = sorted(state["orders"], key=lambda o: (o["seq"], int(o["id"], 16)))
+    holders = sorted({int(o["account"], 16) for o in orders})
+    rotation = {int(a, 16): n for a, n in state["rotation"].items()}
+    out += len(holders).to_bytes(4, "big")
+    for account in holders:
+        out += account.to_bytes(16, "big") + rotation[account].to_bytes(8, "big")
+    out += len(orders).to_bytes(4, "big")
+    for o in orders:
+        out += int(o["id"], 16).to_bytes(16, "big")
+        out += int(o["account"], 16).to_bytes(16, "big")
+        out += SIDES[o["side"]]
+        out += o["price"].to_bytes(8, "big")
+        out += o["lots"].to_bytes(8, "big")
+        out += position(o["batch"])
+    return bytes(out)
+
+
+def commitment(state):
+    return hashlib.sha256(encode(state)).hexdigest()
+
+
+def main():
+    vectors = json.loads(VECTORS.read_text())
+    fails = 0
+    generations = set()
+    for v in vectors:
+        enc = encode(v["state"]).hex()
+        c = commitment(v["state"])
+        ok = enc == v["encoding"] and c == v["commitment"]
+        fails += not ok
+        generations.add(len({o["batch"]["generation"] for o in v["state"]["orders"]} | {v["state"]["batch"]["generation"]}))
+        print(f"{'PASS' if ok else 'FAIL'} {v['name']}: C = {c}")
+    if max(generations) < 2:
+        print("FAIL no vector spans two generations")
+        fails += 1
+    base = next(v["state"] for v in vectors if len(v["state"]["orders"]) >= 2 and v["state"]["reference"] is not None)
+    mutations = {
+        "batch seq": lambda s: s["batch"].update(seq=s["batch"]["seq"] + 1),
+        "scheduled time": lambda s: s.update(scheduled_us=s["scheduled_us"] + 1),
+        "rule version": lambda s: s.update(rule_version=s["rule_version"] + 1),
+        "reference absent": lambda s: s.update(reference=None),
+        "rotation number": lambda s: s["rotation"].update({k: n + 1 for k, n in s["rotation"].items()}),
+        "order price": lambda s: s["orders"][0].update(price=s["orders"][0]["price"] + 1),
+        "order lots": lambda s: s["orders"][0].update(lots=s["orders"][0]["lots"] + 1),
+        "order side": lambda s: s["orders"][0].update(side="sell" if s["orders"][0]["side"] == "buy" else "buy"),
+        "order batch generation": lambda s: s["orders"][0]["batch"].update(generation="ff" * 16),
+        "order dropped": lambda s: s["orders"].pop(),
+        "seq order swapped": lambda s: (s["orders"][0].update(seq=s["orders"][1]["seq"]), s["orders"][1].update(seq=s["orders"][0]["seq"] - 1)),
+    }
+    for name, change in mutations.items():
+        state = copy.deepcopy(base)
+        change(state)
+        same = commitment(state) == commitment(base)
+        fails += same
+        print(f"{'FAIL' if same else 'PASS'} changing {name} changes C")
+    shuffled = copy.deepcopy(base)
+    shuffled["orders"].reverse()
+    same = commitment(shuffled) == commitment(base)
+    fails += not same
+    print(f"{'PASS' if same else 'FAIL'} listing the orders in another order leaves C unchanged")
+    if fails:
+        sys.exit(f"{fails} failed")
+
+
+if __name__ == "__main__":
+    main()
