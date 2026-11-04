@@ -533,6 +533,7 @@ async fn a_queued_request_gets_its_final_answer_from_the_outcome() {
     let last = &settled.answers[0];
     assert_eq!(last.request.get(), queued.position.seq());
     assert_eq!(last.account, A);
+    assert_eq!(last.order, buy);
     assert_eq!(last.answer.reply, Reply::Rejected(Reject::ChangedByFill));
     assert!(matches!(
         at(last.position),
@@ -630,4 +631,19 @@ async fn a_journal_with_a_balance_record_the_writer_did_not_write_is_refused_at_
             "a second balance record that agrees with the engine but was never written by it",
         );
     assert!(e.is_replay(), "{e}");
+}
+
+#[tokio::test]
+async fn a_writer_that_lost_its_lease_reports_no_archive_acknowledgement() {
+    let w = world().await;
+    let mut old = w.start("a").await;
+    handle(&mut old, Request::OpenAccount(A)).await;
+    old.archive().await.expect("archive").expect("records");
+    tokio::time::sleep(PAST_LEASE).await;
+    let _new = w.start("b").await;
+    let e = old
+        .archive()
+        .await
+        .expect_err("an acknowledgement could release a reply");
+    assert!(e.is_fenced() || e.is_stopped(), "{e}");
 }
