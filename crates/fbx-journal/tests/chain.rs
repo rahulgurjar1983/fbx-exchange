@@ -651,3 +651,35 @@ fn a_corrupt_object_at_the_starting_checkpoint_is_not_trusted_away() {
     assert!(w.records.is_empty());
     assert_eq!(w.stop, Stop::Mismatch(first));
 }
+
+#[test]
+fn a_corrupt_earlier_object_is_not_trusted_away() {
+    let (_, g1) = build(20);
+    let g2 = recovered(&g1[9], G2, vec![], 9_000_000, 5);
+    let mut s = store(&g1[10..], 10);
+    s.extend(store(&g2, 10));
+    let mut bad = Segment::cut(&g1[..10]).expect("cut").bytes().to_vec();
+    let at = bad.len() - 3;
+    bad[at] = b'x';
+    s.insert(key(G1, 1), bad);
+    let inner = Segment::cut(&g1[4..6]).expect("cut");
+    s.insert(inner.key(), inner.bytes().to_vec());
+    let from = Checkpoint::new(g1[9].position, g1[9].hash().expect("hash"));
+    let w = walk(&s, from);
+    assert!(w.records.is_empty());
+    assert_eq!(w.stop, Stop::Mismatch(key(G1, 1)));
+}
+
+#[test]
+fn a_damaged_recovery_segment_stops_the_walk_instead_of_the_old_tail_running_on() {
+    let (_, g1) = build(20);
+    let g2 = recovered(&g1[9], G2, vec![key(G1, 11)], 9_000_000, 5);
+    let mut s = store(&g1, 10);
+    let mut bad = Segment::cut(&g2).expect("cut").bytes().to_vec();
+    let at = bad.len() - 3;
+    bad[at] = b'x';
+    s.insert(key(G2, 11), bad);
+    let w = walk(&s, Checkpoint::before_launch(G1));
+    assert_eq!(seqs(&w.records), seqs(&g1[..10]));
+    assert_eq!(w.stop, Stop::Mismatch(key(G2, 11)));
+}
