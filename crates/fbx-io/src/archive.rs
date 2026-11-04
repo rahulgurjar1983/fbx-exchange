@@ -49,8 +49,9 @@ impl Archiver {
         self.acknowledged
     }
 
-    /// Puts every defined segment not yet in the bucket, then defines and puts one segment of
-    /// the records after the last defined one, and returns the new acknowledged point. A put
+    /// Puts every defined segment not yet in the bucket, then defines and puts the records
+    /// after the last defined one, one segment per generation, and returns the new acknowledged
+    /// point. A put
     /// that fails is retried with the same bytes on the next step; no later segment is put
     /// before it.
     ///
@@ -74,17 +75,14 @@ impl Archiver {
                 self.acknowledged = Some(end(&segment));
             }
         }
-        if let Some(tail) = db.tail().await?
-            && tail.position.seq() > last_defined
-        {
-            let first = if last_defined == 0 {
-                1
-            } else {
-                last_defined.saturating_add(1)
-            };
-            let segment = db.define_segment(first, tail.position.seq()).await?;
+        let tail = db.tail().await?.map_or(0, |t| t.position.seq());
+        while tail > last_defined {
+            let first = last_defined.saturating_add(1);
+            let last = db.generation_end(first).await?;
+            let segment = db.define_segment(first, last).await?;
             store.put(&segment).await?;
             self.acknowledged = Some(end(&segment));
+            last_defined = last;
         }
         Ok(self.acknowledged)
     }

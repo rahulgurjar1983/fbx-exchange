@@ -59,9 +59,10 @@ impl SegmentStore {
             Err(e) if e.raw_response().map(|r| r.status().as_u16()) == Some(412) => {
                 match self.get(segment.key()).await? {
                     Some(bytes) if bytes == segment.bytes() => Ok(Put::AlreadyThere),
-                    _ => Err(IoError::integrity_breach(format!(
+                    Some(_) => Err(IoError::integrity_breach(format!(
                         "another object is at segment key {key}"
                     ))),
+                    None => Err(IoError::storage(e)),
                 }
             }
             Err(e) => Err(IoError::storage(e)),

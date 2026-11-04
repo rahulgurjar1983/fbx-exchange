@@ -227,6 +227,24 @@ impl JournalDb {
         Ok(Some(segment))
     }
 
+    /// The last record, from `first` on, of the generation that record `first` belongs to.
+    ///
+    /// # Errors
+    ///
+    /// Fails if there is no record `first`, or on a database error.
+    pub async fn generation_end(&self, first: u64) -> Result<u64, IoError> {
+        let last: Option<i64> = self
+            .client
+            .query_one(
+                "SELECT max(seq) FROM journal
+                 WHERE seq >= $1 AND generation = (SELECT generation FROM journal WHERE seq = $1)",
+                &[&seq_param(first)?],
+            )
+            .await?
+            .get(0);
+        seq_value(last.ok_or_else(|| IoError::chain_break(format!("no record {first}")))?)
+    }
+
     /// The keys of every defined segment, in order.
     ///
     /// # Errors
