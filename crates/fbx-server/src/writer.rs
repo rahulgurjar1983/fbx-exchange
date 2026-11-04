@@ -4,7 +4,7 @@ use std::time::Instant;
 use fbx_core::engine::{Answer, Engine, Place};
 use fbx_core::{AccountId, Lots, OrderId, Price};
 use fbx_io::{Archiver, JournalDb, SegmentStore};
-use fbx_journal::{Chain, Checkpoint, Generation, MAX_JSON_INT, Position, Record, UtcMicros};
+use fbx_journal::{Body, Chain, Checkpoint, Generation, MAX_JSON_INT, Position, Record, UtcMicros};
 
 use crate::book::{Book, Final, Settled, Tx};
 use crate::error::WriterError;
@@ -75,6 +75,7 @@ pub struct Writer {
     book: Book,
     renewed: Instant,
     restored_from: Option<Position>,
+    passed_over: Vec<(Position, String)>,
     stopped: bool,
 }
 
@@ -103,20 +104,21 @@ impl Writer {
     ) -> Result<Self, WriterError> {
         db.renew().await?;
         let renewed = Instant::now();
-        let (restored_from, chain, book) =
-            if let Some((at, chain, book)) = snapshot::restore(&db, &store).await? {
-                (Some(at), chain, book)
+        let restored = snapshot::restore(&db, &store).await?;
+        let passed_over = restored.passed_over;
+        let (restored_from, chain, book) = if let Some((at, chain, book)) = restored.from {
+            (Some(at), chain, book)
+        } else {
+            let records = db.records(1).await?;
+            if records.is_empty() {
+                let (chain, launch) = Chain::launch(generation, now, RULE_VERSION)?;
+                db.append(std::slice::from_ref(&launch)).await?;
+                (None, chain, Book::new())
             } else {
-                let records = db.records(1).await?;
-                if records.is_empty() {
-                    let (chain, launch) = Chain::launch(generation, now, RULE_VERSION)?;
-                    db.append(std::slice::from_ref(&launch)).await?;
-                    (None, chain, Book::new())
-                } else {
-                    let (chain, book) = replay(&records)?;
-                    (None, chain, book)
-                }
-            };
+                let (chain, book) = replay(&records)?;
+                (None, chain, book)
+            }
+        };
         let archiver = Archiver::reconcile(&db, &store).await?;
         let mut writer = Self {
             db,
@@ -126,6 +128,7 @@ impl Writer {
             book,
             renewed,
             restored_from,
+            passed_over,
             stopped: false,
         };
         writer.renew_now().await?;
@@ -280,27 +283,43 @@ impl Writer {
         Ok(finals)
     }
 
-    /// Writes a snapshot of the whole state at the last record to the bucket, create-only, and
-    /// returns its position (spec 1 Records 6). The same state always gives the same bytes, so
-    /// taking it again is harmless.
+    /// Writes a snapshot of the whole state at the last record to the bucket, create-only, then
+    /// journals a snapshot record naming it by digest, at `now`, and returns the position it
+    /// covers (spec 1 Records 6). The same state always gives the same bytes.
     ///
     /// # Errors
     ///
-    /// Fails on a storage error; other bytes already at that position are an integrity
-    /// breach and stop the writer.
-    pub async fn snapshot(&mut self) -> Result<Position, WriterError> {
+    /// Fails on a storage error, changing nothing; other bytes already at that position are an
+    /// integrity breach, and any failure after the put, stop the writer.
+    pub async fn snapshot(&mut self, now: UtcMicros) -> Result<Position, WriterError> {
         self.running()?;
         let head = self.chain.head();
         let bytes = snapshot::encode(head, &self.book)?;
-        match self.store.put_snapshot(head.position, &bytes).await {
-            Ok(_) => Ok(head.position),
-            Err(e) => {
-                if e.is_integrity_breach() {
-                    self.stopped = true;
-                }
-                Err(e.into())
+        if let Err(e) = self.store.put_snapshot(head.position, &bytes).await {
+            if e.is_integrity_breach() {
+                self.stopped = true;
             }
+            return Err(e.into());
         }
+        self.stopped = true;
+        let mut tx = Tx::new(self.chain.clone(), now);
+        tx.push(
+            None,
+            Body::Snapshot {
+                covers: head.position,
+                digest: snapshot::digest(&bytes),
+            },
+        )?;
+        self.commit(tx).await?;
+        self.stopped = false;
+        Ok(head.position)
+    }
+
+    /// The journal-named snapshots this writer's start passed over, newest first, with the
+    /// reason; each is a page for the on-call.
+    #[must_use]
+    pub fn passed_over(&self) -> &[(Position, String)] {
+        &self.passed_over
     }
 
     /// The snapshot this writer started from, or `None` if it replayed from the launch.

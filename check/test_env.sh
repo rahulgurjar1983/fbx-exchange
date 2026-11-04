@@ -3,8 +3,11 @@ set -euo pipefail
 
 minio_bin="${MINIO_BIN:-$HOME/.local/bin/minio}"
 minio_data=/dev/shm/fbx-minio
+minio_pid=/dev/shm/fbx-minio.pid
+minio_port=9100
 
 command -v docker >/dev/null || { echo "docker is required" >&2; exit 1; }
+command -v curl >/dev/null || { echo "curl is required" >&2; exit 1; }
 [ -x "$minio_bin" ] || { echo "MinIO is required at $minio_bin (crates/fbx-io/README.md)" >&2; exit 1; }
 
 if [ -n "$(docker ps -aq --filter name='^fbx-pg17$')" ]; then
@@ -13,19 +16,29 @@ fi
 docker run -d --name fbx-pg17 --tmpfs /var/lib/postgresql/data:rw,size=4g \
   -e POSTGRES_PASSWORD=fbxtest -p 127.0.0.1:55432:5432 postgres:17.6 >/dev/null
 
-if pgrep -x minio >/dev/null; then
-  pkill -x minio
-  for _ in $(seq 1 20); do pgrep -x minio >/dev/null || break; sleep 0.5; done
+if [ -f "$minio_pid" ]; then
+  old=$(cat "$minio_pid")
+  if [ "$(ps -o comm= -p "$old" 2>/dev/null)" = minio ]; then
+    kill "$old"
+    for _ in $(seq 1 40); do kill -0 "$old" 2>/dev/null || break; sleep 0.25; done
+  fi
+  rm -f "$minio_pid"
+fi
+if (exec 3<>"/dev/tcp/127.0.0.1/$minio_port") 2>/dev/null; then
+  echo "port $minio_port is in use by a process this script did not start" >&2
+  exit 1
 fi
 rm -rf "$minio_data"
 mkdir -p "$minio_data"
 MINIO_ROOT_USER=fbxtest MINIO_ROOT_PASSWORD=fbxtest-secret \
-  nohup "$minio_bin" server "$minio_data" --address 127.0.0.1:9100 >/dev/shm/fbx-minio.log 2>&1 &
+  nohup "$minio_bin" server "$minio_data" --address "127.0.0.1:$minio_port" >/dev/shm/fbx-minio.log 2>&1 &
+echo $! >"$minio_pid"
 
 ready=0
 for _ in $(seq 1 60); do
+  kill -0 "$(cat "$minio_pid")" 2>/dev/null || { echo "MinIO exited; see /dev/shm/fbx-minio.log" >&2; exit 1; }
   if docker exec fbx-pg17 pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1 \
-    && curl -sf -o /dev/null http://127.0.0.1:9100/minio/health/live; then
+    && curl -sf -o /dev/null "http://127.0.0.1:$minio_port/minio/health/live"; then
     ready=1
     break
   fi
@@ -34,4 +47,4 @@ done
 [ "$ready" = 1 ] || { echo "PostgreSQL or MinIO did not start in 60 seconds" >&2; exit 1; }
 
 echo "export FBX_TEST_DATABASE_URL=postgres://postgres:fbxtest@127.0.0.1:55432/postgres"
-echo "export FBX_TEST_S3_ENDPOINT=http://127.0.0.1:9100 FBX_TEST_S3_ACCESS_KEY=fbxtest FBX_TEST_S3_SECRET_KEY=fbxtest-secret"
+echo "export FBX_TEST_S3_ENDPOINT=http://127.0.0.1:$minio_port FBX_TEST_S3_ACCESS_KEY=fbxtest FBX_TEST_S3_SECRET_KEY=fbxtest-secret"

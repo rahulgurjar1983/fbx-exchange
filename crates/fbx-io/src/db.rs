@@ -268,6 +268,24 @@ impl JournalDb {
             .collect()
     }
 
+    /// Every snapshot record in the journal, newest first (spec 1 Records 6).
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error or a line that is not a record.
+    pub async fn snapshot_records(&self) -> Result<Vec<Record>, IoError> {
+        self.client
+            .query(
+                "SELECT line FROM journal WHERE (line::jsonb ->> 'kind') = 'snapshot' \
+                 ORDER BY seq DESC",
+                &[],
+            )
+            .await?
+            .iter()
+            .map(|r| Ok(Record::parse_line(r.get(0))?))
+            .collect()
+    }
+
     /// The keys of every defined segment, in order.
     ///
     /// # Errors

@@ -3,8 +3,9 @@ use fbx_core::{HoldReason, Lots, Price, Side};
 use serde_json::{Map, Value, json};
 
 use crate::error::JournalError;
+use crate::hash::parse_hex32;
 use crate::position::{Generation, Position};
-use crate::record::{Body, parse_hex128};
+use crate::record::{Body, hex, parse_hex128};
 
 /// An asset an account holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +68,7 @@ pub(crate) const fn kind(body: &Body) -> Option<&'static str> {
         Body::Outcome { .. } => "outcome",
         Body::Fill { .. } => "fill",
         Body::Rotation { .. } => "rotation",
+        Body::Snapshot { .. } => "snapshot",
         _ => return None,
     })
 }
@@ -113,6 +115,11 @@ pub(crate) fn to_value(body: &Body) -> Option<Value> {
             Value::Object(map)
         }
         Body::Rotation { number } => json!({"number": number}),
+        Body::Snapshot { covers, digest } => json!({
+            "covers_gen": format!("{:032x}", covers.generation().get()),
+            "covers_seq": covers.seq(),
+            "digest": hex(digest),
+        }),
         Body::Outcome {
             batch,
             outcome,
@@ -260,6 +267,15 @@ pub(crate) fn from_value(kind: &str, value: &Value) -> Option<Result<Body, Journ
                 })
             })
         }
+        "snapshot" => fields(value, &["covers_gen", "covers_seq", "digest"]).and_then(|f| {
+            Ok(Body::Snapshot {
+                covers: Position::new(
+                    Generation::new(parse_hex128(text(f, "covers_gen")?)?),
+                    number(f, "covers_seq")?,
+                ),
+                digest: parse_hex32(text(f, "digest")?)?,
+            })
+        }),
         "rotation" => fields(value, &["number"]).and_then(|f| {
             Ok(Body::Rotation {
                 number: number(f, "number")?,

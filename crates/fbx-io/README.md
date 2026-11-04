@@ -29,7 +29,7 @@ lease, and segment storage in a write-once S3 bucket.
   segments present with their exact bytes is what is acknowledged), then on each step puts any
   defined segment not yet in the bucket, in order, and defines and puts the next one.
 
-The tests need `PostgreSQL` 17 and `MinIO` and fail without them. Each test leaves its database and bucket behind, so start both fresh before every full run: `eval "$(check/test_env.sh)"` starts them in memory and sets the four `FBX_TEST_*` variables. The commands below are what it runs. `MinIO` stopped publishing
+The tests need `PostgreSQL` 17 and `MinIO` and fail without them. Each test leaves its database and bucket behind, so start both fresh before every full run: `env=$(check/test_env.sh) && eval "$env"` (it fails hard if a tool is missing or a service does not start) starts them in memory and sets the four `FBX_TEST_*` variables. The commands below are what it runs. `MinIO` stopped publishing
 images in October 2025 and is archived, so build its last release from source (Go 1.24):
 
 ```sh
@@ -40,7 +40,7 @@ MINIO_ROOT_USER=fbxtest MINIO_ROOT_PASSWORD=fbxtest-secret ~/.local/bin/minio se
 export FBX_TEST_S3_ENDPOINT=http://127.0.0.1:9100 FBX_TEST_S3_ACCESS_KEY=fbxtest FBX_TEST_S3_SECRET_KEY=fbxtest-secret
 ```
 
-MinIO keeps its data in memory (`/dev/shm`) for the reason given for `PostgreSQL` below. Then `PostgreSQL` 17, with its data in memory. The tests create many databases at once, and on a
+`MinIO` keeps its data in memory (`/dev/shm`) for the reason given for `PostgreSQL` below. Then `PostgreSQL` 17, with its data in memory. The tests create many databases at once, and on a
 spinning disk the flushes that causes stall every session for seconds, past the tests' 2-second
 lease and transaction bounds. The settings are unchanged; only where the files live differs:
 

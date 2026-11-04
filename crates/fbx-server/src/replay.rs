@@ -107,7 +107,7 @@ fn again(book: &mut Book, chain: &Chain, r: &Record, rest: &[Record]) -> Result<
             tx = Tx::new(recovered, r.time);
             tx.records.push(record);
         }
-        Body::ClockSample { .. } | Body::SealSkipped { .. } => {
+        Body::ClockSample { .. } | Body::SealSkipped { .. } | Body::Snapshot { .. } => {
             tx.push(r.account, r.body.clone())?;
         }
         Body::Seal {
