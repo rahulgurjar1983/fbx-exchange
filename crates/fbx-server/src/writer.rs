@@ -6,7 +6,7 @@ use fbx_core::{AccountId, Lots, OrderId, Price};
 use fbx_io::{Archiver, JournalDb, SegmentStore};
 use fbx_journal::{Chain, Checkpoint, Generation, MAX_JSON_INT, Position, Record, UtcMicros};
 
-use crate::book::{Book, Settled, Tx};
+use crate::book::{Book, Final, Settled, Tx};
 use crate::error::WriterError;
 use crate::replay::replay;
 
@@ -245,12 +245,21 @@ impl Writer {
         Ok(self.db.records(1).await?)
     }
 
-    /// The last outcome transaction, written or replayed. After a restart the API sends its
-    /// final answers again, since a crash may have cut them off; a client tells a repeat by the
-    /// request's position (at least once, spec 1 rule 4).
-    #[must_use]
-    pub const fn last_outcome(&self) -> Option<&Settled> {
-        self.book.last.as_ref()
+    /// The final answers to queued requests recorded from sequence number `first` on. After a
+    /// restart the API sends again those it may not have delivered; a client tells a repeat by
+    /// the request's sequence number (at least once, spec 1 rule 4).
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error.
+    pub async fn finals_since(&self, first: u64) -> Result<Vec<Final>, WriterError> {
+        Ok(self
+            .db
+            .records(first)
+            .await?
+            .iter()
+            .filter_map(Final::from_record)
+            .collect())
     }
 
     /// The engine.

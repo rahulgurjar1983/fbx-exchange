@@ -23,10 +23,58 @@ pub struct Final {
     /// The order it was about, after any replacement; a cancel-all queues one request per
     /// sealed order, all at one position.
     pub order: OrderId,
-    /// Its final answer.
-    pub answer: Answer,
-    /// The record of that answer.
+    /// Its final reply.
+    pub reply: Reply,
+    /// The record of that reply.
     pub position: Position,
+}
+
+impl Final {
+    /// The final answer a record holds, if it is one: the record of a queued request applied
+    /// after its outcome. Every field comes from the record, so the answers to any stretch of
+    /// the journal can be rebuilt, for instance after a restart cut off their delivery.
+    #[must_use]
+    pub fn from_record(record: &Record) -> Option<Self> {
+        let account = record.account?;
+        let id = |order: u64| OrderId::new(u128::from(order));
+        let (order, queued_at, reply) = match &record.body {
+            Body::OrderCancelled {
+                order,
+                queued_at: Some(q),
+            } => (*order, *q, Reply::Cancelled { order: id(*order) }),
+            Body::OrderModified {
+                order,
+                queued_at: Some(q),
+                ..
+            } => (*order, *q, Reply::Modified { order: id(*order) }),
+            Body::OrderReplaced {
+                order,
+                queued_at: Some(q),
+                ..
+            } => (
+                *order,
+                *q,
+                Reply::Replaced {
+                    old: id(*order),
+                    new: id(record.position.seq()),
+                },
+            ),
+            Body::RequestRefused {
+                order,
+                reason,
+                queued_at: Some(q),
+                ..
+            } => (*order, *q, Reply::Rejected(*reason)),
+            _ => return None,
+        };
+        Some(Self {
+            request: Seq::new(queued_at),
+            account,
+            order: id(order),
+            reply,
+            position: record.position,
+        })
+    }
 }
 
 /// An outcome transaction as written.
@@ -89,7 +137,6 @@ pub(crate) struct Book {
     sealed: Option<Position>,
     reference: Option<Price>,
     placed: BTreeMap<(AccountId, u64), Position>,
-    pub(crate) last: Option<Settled>,
 }
 
 impl Book {
@@ -100,7 +147,6 @@ impl Book {
             sealed: None,
             reference: None,
             placed: BTreeMap::new(),
-            last: None,
         }
     }
 
@@ -497,9 +543,7 @@ impl Book {
         self.balances(&before, tx)?;
         self.sealed = None;
         let answers = self.drain(tx)?;
-        let settled = Settled { outcome, answers };
-        self.last = Some(settled.clone());
-        Ok(settled)
+        Ok(Settled { outcome, answers })
     }
 
     fn drain(&mut self, tx: &mut Tx) -> Result<Vec<Final>, WriterError> {
@@ -542,15 +586,19 @@ impl Book {
                 }
                 (other, _) => return Err(WriterError::unexpected(format!("{other:?}"))),
             };
-            let position = tx.push(Some(account), body)?;
+            tx.push(Some(account), body)?;
+            let written = tx
+                .records
+                .last()
+                .and_then(Final::from_record)
+                .ok_or_else(|| WriterError::unexpected("a final answer that is not one"))?;
+            if written.reply != answer.reply || written.request != made || written.order != order {
+                return Err(WriterError::unexpected(
+                    "a final answer its record does not hold",
+                ));
+            }
             self.balances(&before, tx)?;
-            answers.push(Final {
-                request: made,
-                account,
-                order,
-                answer,
-                position,
-            });
+            answers.push(written);
         }
         Ok(answers)
     }
