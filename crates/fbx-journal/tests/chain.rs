@@ -620,3 +620,16 @@ fn an_overlap_before_the_starting_checkpoint_does_not_stop_the_walk() {
     assert_eq!(w.stop, Stop::Overlap(key(G1, 1), key(G1, 5)));
     assert_eq!(w.unreached, s.keys().copied().collect::<Vec<_>>());
 }
+
+#[test]
+fn a_trusted_checkpoint_inside_a_present_segment_does_not_make_a_branch_there() {
+    let (_, g1) = build(20);
+    let g2 = recovered(&g1[4], G2, vec![], 9_000_000, 5);
+    let mut s = store(&g1, 10);
+    s.extend(store(&g2, 10));
+    let from = Checkpoint::new(g1[4].position, g1[4].hash().expect("hash"));
+    let from_inside = walk(&s, from);
+    let full = walk(&s, Checkpoint::before_launch(G1));
+    assert_eq!(seqs(&full.records), seqs(&g1));
+    assert_eq!(seqs(&from_inside.records), seqs(&g1[5..]));
+}
