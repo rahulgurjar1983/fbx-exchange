@@ -134,6 +134,12 @@ impl JournalDb {
         self.epoch
     }
 
+    /// The lease's length.
+    #[must_use]
+    pub fn ttl(&self) -> Duration {
+        Duration::from_millis(u64::try_from(self.ttl_ms).unwrap_or(0))
+    }
+
     /// Extends the lease by its length from now.
     ///
     /// # Errors
@@ -243,6 +249,23 @@ impl JournalDb {
             .await?
             .get(0);
         seq_value(last.ok_or_else(|| IoError::chain_break(format!("no record {first}")))?)
+    }
+
+    /// Every record from sequence number `first` on, in order.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error or a line that is not a record.
+    pub async fn records(&self, first: u64) -> Result<Vec<Record>, IoError> {
+        self.client
+            .query(
+                "SELECT line FROM journal WHERE seq >= $1 ORDER BY seq",
+                &[&seq_param(first)?],
+            )
+            .await?
+            .iter()
+            .map(|r| Ok(Record::parse_line(r.get(0))?))
+            .collect()
     }
 
     /// The keys of every defined segment, in order.

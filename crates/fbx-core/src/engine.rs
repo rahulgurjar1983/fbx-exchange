@@ -146,6 +146,8 @@ pub enum Reply {
         /// The new order.
         new: OrderId,
     },
+    /// An account request (open, faucet) was carried out.
+    Done,
     /// The order is sealed; the request applies right after the outcome and gets its own
     /// final reply then.
     Queued {
@@ -232,6 +234,18 @@ pub struct OpenOrder {
     pub held: Held,
     /// The requests queued against it, by the position they were made at.
     pub queued: Vec<(Seq, QueuedRequest)>,
+}
+
+/// A clear as the journal records it: the price, each order's fill and the accounts that won a
+/// tied lot (spec 1 Records 4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fills {
+    /// The batch's price.
+    pub price: Price,
+    /// The lots filled per order.
+    pub lots: BTreeMap<OrderId, Lots>,
+    /// The accounts whose rotation number becomes the batch's id.
+    pub tie_winners: BTreeSet<AccountId>,
 }
 
 /// What applying an outcome did.
@@ -432,6 +446,12 @@ impl Engine {
         a
     }
 
+    /// The answer already given to an account's client order id, if any.
+    #[must_use]
+    pub fn remembered(&self, account: AccountId, client_id: u64) -> Option<&Answer> {
+        self.accounts.get(&account)?.answers.get(&client_id)
+    }
+
     /// Cancels an order: at once if it is not sealed, else queued until the outcome (rule 5).
     pub fn cancel(&mut self, account: AccountId, order: OrderId, at: Seq) -> Answer {
         if self.draining() {
@@ -592,7 +612,30 @@ impl Engine {
     ///
     /// Fails if no batch is sealed, or if clearing fails.
     pub fn outcome(&mut self) -> Result<Applied, EngineError> {
-        let sealed = self.sealed.take().ok_or(EngineError {
+        let (batch, outcome) = self.compute_outcome()?;
+        let fills = match &outcome {
+            Outcome::Clear(c) => Some(Fills {
+                price: c.price,
+                lots: c.fills.clone(),
+                tie_winners: c.tie_winners.clone(),
+            }),
+            Outcome::NoTrade | Outcome::Hold(_) => None,
+        };
+        let expired = self.apply_outcome(fills.as_ref())?;
+        Ok(Applied {
+            batch,
+            outcome,
+            expired,
+        })
+    }
+
+    /// Clears the sealed batch without applying the result: its id and the core's outcome.
+    ///
+    /// # Errors
+    ///
+    /// Fails if no batch is sealed, or if clearing fails.
+    pub fn compute_outcome(&self) -> Result<(BatchId, Outcome), EngineError> {
+        let sealed = self.sealed.as_ref().ok_or(EngineError {
             kind: Kind::NothingSealed,
         })?;
         let outcome = clear(&Batch {
@@ -605,13 +648,28 @@ impl Engine {
         .map_err(|e| EngineError {
             kind: Kind::Clear(e),
         })?;
-        if let Outcome::Clear(c) = &outcome {
-            for (id, filled) in &c.fills {
-                self.fill(*id, *filled, c.price).ok_or(EngineError {
+        Ok((sealed.batch, outcome))
+    }
+
+    /// Applies the sealed batch's outcome as recorded, without clearing it again: the fills of
+    /// a clear (`None` for a no-trade or a hold), the rotation, released reserves and IOC
+    /// expiry. A restart replays an outcome this way, since a batch with an outcome record is
+    /// never computed again (spec 1 Records 4). Returns the expired orders.
+    ///
+    /// # Errors
+    ///
+    /// Fails if no batch is sealed, or if a fill names no open order or overflows.
+    pub fn apply_outcome(&mut self, fills: Option<&Fills>) -> Result<Vec<OrderId>, EngineError> {
+        let sealed = self.sealed.take().ok_or(EngineError {
+            kind: Kind::NothingSealed,
+        })?;
+        if let Some(f) = fills {
+            for (id, filled) in &f.lots {
+                self.fill(*id, *filled, f.price).ok_or(EngineError {
                     kind: Kind::Overflow,
                 })?;
             }
-            self.rotation.record_winners(&c.tie_winners, sealed.batch);
+            self.rotation.record_winners(&f.tie_winners, sealed.batch);
         }
         let mut expired = Vec::new();
         for o in &sealed.orders {
@@ -628,11 +686,14 @@ impl Engine {
         for l in self.live.values_mut() {
             l.open.sealed = false;
         }
-        Ok(Applied {
-            batch: sealed.batch,
-            outcome,
-            expired,
-        })
+        Ok(expired)
+    }
+
+    /// The oldest queued request not yet applied: the position it was made at, its account,
+    /// its order (after any replacement) and the request.
+    #[must_use]
+    pub fn next_queued(&self) -> Option<(Seq, AccountId, OrderId, QueuedRequest)> {
+        self.queued.first().copied()
     }
 
     /// The number of requests queued against the last sealed batch and not yet applied.

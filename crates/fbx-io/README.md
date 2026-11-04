@@ -39,10 +39,12 @@ MINIO_ROOT_USER=fbxtest MINIO_ROOT_PASSWORD=fbxtest-secret ~/.local/bin/minio se
 export FBX_TEST_S3_ENDPOINT=http://127.0.0.1:9100 FBX_TEST_S3_ACCESS_KEY=fbxtest FBX_TEST_S3_SECRET_KEY=fbxtest-secret
 ```
 
-and `PostgreSQL` 17:
+and `PostgreSQL` 17, with its data in memory. The tests create many databases at once, and on a
+spinning disk the flushes that causes stall every session for seconds, past the tests' 2-second
+lease and transaction bounds. The settings are unchanged; only where the files live differs:
 
 ```sh
-docker run -d --name fbx-pg17 -e POSTGRES_PASSWORD=fbxtest -p 127.0.0.1:55432:5432 postgres:17.6
+docker run -d --name fbx-pg17 --tmpfs /var/lib/postgresql/data:rw,size=4g -e POSTGRES_PASSWORD=fbxtest -p 127.0.0.1:55432:5432 postgres:17.6
 export FBX_TEST_DATABASE_URL=postgres://postgres:fbxtest@127.0.0.1:55432/postgres
 cargo test -p fbx-io
 ```

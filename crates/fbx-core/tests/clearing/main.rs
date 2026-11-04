@@ -2,6 +2,7 @@
 //! books match the Python ground truth in `check/`.
 
 mod common;
+mod curves;
 mod holds;
 mod limits;
 mod properties;

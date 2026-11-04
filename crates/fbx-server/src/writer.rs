@@ -1,0 +1,348 @@
+use std::fmt;
+use std::time::Instant;
+
+use fbx_core::engine::{Answer, Engine, Place};
+use fbx_core::{AccountId, Lots, OrderId, Price};
+use fbx_io::{Archiver, JournalDb, SegmentStore};
+use fbx_journal::{Chain, Checkpoint, Generation, MAX_JSON_INT, Position, Record, UtcMicros};
+
+use crate::book::{Book, Final, Settled, Tx};
+use crate::error::WriterError;
+use crate::replay::replay;
+
+/// The version of the market rules this writer seals and clears under.
+pub const RULE_VERSION: u32 = 1;
+
+/// A request from an account, as the API hands it to the writer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Request {
+    /// Open an account.
+    OpenAccount(AccountId),
+    /// Claim the day's test assets.
+    Faucet(AccountId, u32),
+    /// Place an order.
+    Place(Place),
+    /// Cancel an order.
+    Cancel {
+        /// The account.
+        account: AccountId,
+        /// The order.
+        order: OrderId,
+    },
+    /// Modify an order.
+    Modify {
+        /// The account.
+        account: AccountId,
+        /// The order.
+        order: OrderId,
+        /// The new limit.
+        price: Price,
+        /// The new size.
+        lots: Lots,
+        /// The size the request expects the order to have.
+        expected: Lots,
+    },
+    /// Cancel every order of the account.
+    CancelAll(AccountId),
+}
+
+/// A handled request: its answer and its watermark (spec 1 rule 15).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Handled {
+    /// The record the request created; for a repeated client order id, the first request's
+    /// record; for a request that wrote nothing, the last record when it was answered. The
+    /// API replies once the archive has acknowledged it (Records 3); a transaction is never
+    /// split across segments, so that covers the whole transaction.
+    pub position: Position,
+    /// The answer.
+    pub answer: Answer,
+}
+
+/// The one writer: the engine, the journal database and the bucket in one sequence (spec 1
+/// rule 4 and Records 3 and 4).
+///
+/// Every request, seal and outcome changes the engine and writes its records in one database
+/// transaction. A restart replays the journal through the same code and refuses any record it
+/// would not write. The writer counts as stopped from the moment it starts changing the engine
+/// until the transaction commits, so a failure, or a caller that drops the call, leaves it
+/// stopped for good.
+pub struct Writer {
+    db: JournalDb,
+    store: SegmentStore,
+    archiver: Archiver,
+    chain: Chain,
+    book: Book,
+    renewed: Instant,
+    stopped: bool,
+}
+
+impl fmt::Debug for Writer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Writer")
+            .field("head", &self.chain.head())
+            .field("stopped", &self.stopped)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Writer {
+    /// Starts under the lease `db` holds: launches the journal as `generation` if it is empty,
+    /// else replays it. A sealed batch with no outcome record gets its outcome now.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`WriterError::is_replay`] if the journal holds anything the writer would not
+    /// write, and on a database or storage error.
+    pub async fn start(
+        mut db: JournalDb,
+        store: SegmentStore,
+        generation: Generation,
+        now: UtcMicros,
+    ) -> Result<Self, WriterError> {
+        db.renew().await?;
+        let renewed = Instant::now();
+        let records = db.records(1).await?;
+        let (chain, book) = if records.is_empty() {
+            let (chain, launch) = Chain::launch(generation, now, RULE_VERSION)?;
+            db.append(std::slice::from_ref(&launch)).await?;
+            (chain, Book::new())
+        } else {
+            replay(&records)?
+        };
+        let archiver = Archiver::reconcile(&db, &store).await?;
+        let mut writer = Self {
+            db,
+            store,
+            archiver,
+            chain,
+            book,
+            renewed,
+            stopped: false,
+        };
+        writer.renew_now().await?;
+        if writer.book.is_sealed() {
+            writer.outcome(now).await?;
+        }
+        Ok(writer)
+    }
+
+    /// Handles one request at `now`, checked against `reference`.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`WriterError::is_input`], changing nothing, if a number in the request is
+    /// above 2^53 - 1. Any other failure stops the writer.
+    pub async fn handle(
+        &mut self,
+        request: Request,
+        now: UtcMicros,
+        reference: Option<Price>,
+    ) -> Result<Handled, WriterError> {
+        self.running()?;
+        in_range(&request, reference)?;
+        self.stopped = true;
+        let mut tx = Tx::new(self.chain.clone(), now);
+        let answer = self.book.request(&mut tx, request, reference)?;
+        let cached = match request {
+            Request::Place(p) => self.book.cached(p.account, p.client_id).map(|(_, at)| at),
+            _ => None,
+        };
+        let position = tx.first().or(cached).unwrap_or(self.chain.head().position);
+        self.commit(tx).await?;
+        self.stopped = false;
+        Ok(Handled { position, answer })
+    }
+
+    /// Seals the open batch for the `scheduled` time at `now`, with the frozen `reference`,
+    /// and journals the commitment `C`. Returns the batch id.
+    ///
+    /// # Errors
+    ///
+    /// Fails, changing nothing, if a batch is already sealed or the reference is above
+    /// 2^53 - 1. Any other failure stops the writer.
+    pub async fn seal(
+        &mut self,
+        scheduled: UtcMicros,
+        now: UtcMicros,
+        reference: Option<Price>,
+    ) -> Result<Position, WriterError> {
+        self.running()?;
+        price_in_range(reference, "the reference")?;
+        if self.book.is_sealed() {
+            return Err(WriterError::unexpected("a batch is already sealed"));
+        }
+        self.stopped = true;
+        let mut tx = Tx::new(self.chain.clone(), now);
+        let batch = self.book.seal(&mut tx, scheduled, reference)?;
+        self.commit(tx).await?;
+        self.stopped = false;
+        Ok(batch)
+    }
+
+    /// Clears the sealed batch and journals the outcome transaction (Records 4). Returns the
+    /// outcome record and the final answers to the queued requests; like any reply, they go
+    /// out once the archive has acknowledged their records.
+    ///
+    /// # Errors
+    ///
+    /// Fails, changing nothing, if no batch is sealed. Any other failure stops the writer.
+    pub async fn outcome(&mut self, now: UtcMicros) -> Result<Settled, WriterError> {
+        self.running()?;
+        if !self.book.is_sealed() {
+            return Err(WriterError::unexpected("no batch is sealed"));
+        }
+        self.stopped = true;
+        let (recorded, fills) = self.book.compute()?;
+        let mut tx = Tx::new(self.chain.clone(), now);
+        let settled = self.book.settle(&mut tx, recorded, fills.as_ref())?;
+        self.commit(tx).await?;
+        self.stopped = false;
+        Ok(settled)
+    }
+
+    /// Puts the records not yet in the bucket there and returns the last acknowledged one. A
+    /// put that fails is retried with the same bytes on the next call.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database or storage error; losing the lease or an integrity breach also
+    /// stops the writer. The lease is checked after the upload, so a writer that lost it
+    /// reports no acknowledgement.
+    pub async fn archive(&mut self) -> Result<Option<Checkpoint>, WriterError> {
+        self.running()?;
+        let result = self.archiver.step(&mut self.db, &self.store).await;
+        if let Err(e) = &result
+            && (e.is_fenced() || e.is_integrity_breach())
+        {
+            self.stopped = true;
+        }
+        let acknowledged = result?;
+        self.stopped = true;
+        self.renew_now().await?;
+        self.stopped = false;
+        Ok(acknowledged)
+    }
+
+    /// Extends the lease.
+    ///
+    /// # Errors
+    ///
+    /// A failure stops the writer.
+    pub async fn renew(&mut self) -> Result<(), WriterError> {
+        self.running()?;
+        self.stopped = true;
+        self.renew_now().await?;
+        self.stopped = false;
+        Ok(())
+    }
+
+    /// Every record in the journal, in order.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error.
+    pub async fn records(&self) -> Result<Vec<Record>, WriterError> {
+        Ok(self.db.records(1).await?)
+    }
+
+    /// The final answers to queued requests recorded from sequence number `first` on that the
+    /// bucket has acknowledged, after checking the lease. After a restart the API sends again
+    /// those it may not have delivered; a client tells a repeat by the request's sequence
+    /// number (at least once, spec 1 rule 4). Answers not yet in the bucket come back from a
+    /// later call, after [`Writer::archive`].
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error; losing the lease stops the writer.
+    pub async fn finals_since(&mut self, first: u64) -> Result<Vec<Final>, WriterError> {
+        self.running()?;
+        let acknowledged = self.archiver.acknowledged().map_or(0, |c| c.position.seq());
+        let finals = self
+            .db
+            .records(first)
+            .await?
+            .iter()
+            .filter(|r| r.position.seq() <= acknowledged)
+            .filter_map(Final::from_record)
+            .collect();
+        self.stopped = true;
+        self.renew_now().await?;
+        self.stopped = false;
+        Ok(finals)
+    }
+
+    /// The engine.
+    #[must_use]
+    pub const fn engine(&self) -> &Engine {
+        &self.book.engine
+    }
+
+    fn running(&self) -> Result<(), WriterError> {
+        if self.stopped {
+            Err(WriterError::stopped())
+        } else {
+            Ok(())
+        }
+    }
+
+    async fn renew_now(&mut self) -> Result<(), WriterError> {
+        let started = Instant::now();
+        self.db.renew().await?;
+        self.renewed = started;
+        Ok(())
+    }
+
+    async fn commit(&mut self, tx: Tx) -> Result<(), WriterError> {
+        if tx.records.is_empty() {
+            return self.renew_now().await;
+        }
+        if self.renewed.elapsed() >= self.db.ttl().checked_div(3).unwrap_or_default() {
+            self.renew_now().await?;
+        }
+        self.db.append(&tx.records).await?;
+        self.chain = tx.chain;
+        Ok(())
+    }
+}
+
+fn check(n: u64, what: &'static str) -> Result<(), WriterError> {
+    if n > MAX_JSON_INT {
+        Err(WriterError::input(what))
+    } else {
+        Ok(())
+    }
+}
+
+fn price_in_range(price: Option<Price>, what: &'static str) -> Result<(), WriterError> {
+    price.map_or(Ok(()), |p| check(p.ticks(), what))
+}
+
+fn in_range(request: &Request, reference: Option<Price>) -> Result<(), WriterError> {
+    price_in_range(reference, "the reference")?;
+    let order_in_range = |order: OrderId| {
+        u64::try_from(order.get())
+            .map_err(|_e| WriterError::input("the order id"))
+            .and_then(|n| check(n, "the order id"))
+    };
+    match request {
+        Request::OpenAccount(_) | Request::Faucet(..) | Request::CancelAll(_) => Ok(()),
+        Request::Place(p) => {
+            check(p.client_id, "the client order id")?;
+            check(p.price.ticks(), "the price")?;
+            check(p.lots.get(), "the size")
+        }
+        Request::Cancel { order, .. } => order_in_range(*order),
+        Request::Modify {
+            order,
+            price,
+            lots,
+            expected,
+            ..
+        } => {
+            order_in_range(*order)?;
+            check(price.ticks(), "the price")?;
+            check(lots.get(), "the size")?;
+            check(expected.get(), "the expected size")
+        }
+    }
+}

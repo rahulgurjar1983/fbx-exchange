@@ -675,6 +675,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "fbx-server"
+version = "0.1.0"
+dependencies = [
+ "aws-sdk-s3",
+ "fbx-core",
+ "fbx-io",
+ "fbx-journal",
+ "rand 0.9.5",
+ "tokio",
+ "tokio-postgres",
+]
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -17,5 +17,6 @@ mod types;
 
 pub use error::ClearError;
 pub use outcome::{Batch, Clear, Collar, HoldReason, Outcome, clear};
+pub use price::curves;
 pub use rotation::Rotation;
 pub use types::{AccountId, BatchId, Lots, Order, OrderId, Price, Seq, Side};
