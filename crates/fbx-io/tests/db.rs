@@ -217,11 +217,11 @@ async fn records_must_continue_the_chain_at_the_tail() {
 #[tokio::test]
 async fn a_takeover_waits_for_an_in_flight_writer_transaction() {
     let db = fresh().await;
-    let _a = writer(&db, "a", SHORT).await;
     let mut held = connect(&db.writer_url).await;
     held.batch_execute("SET transaction_timeout = '20s'")
         .await
         .expect("a longer bound for this stand-in for a slow writer, set before it begins");
+    let _a = writer(&db, "a", SHORT).await;
     let txn = held.transaction().await.expect("begin");
     txn.execute("SELECT fbx_append($1, ARRAY[]::text[])", &[&_a.epoch()])
         .await
@@ -302,11 +302,11 @@ async fn a_segment_is_defined_once_and_its_bytes_come_only_from_its_rows() {
 #[tokio::test]
 async fn a_writer_session_that_overrides_the_timeout_cannot_block_a_takeover() {
     let db = fresh().await;
-    let a = writer(&db, "a", SHORT).await;
     let mut held = connect(&db.writer_url).await;
     held.batch_execute("SET transaction_timeout = 0")
         .await
         .expect("a session may lift its own default before it begins");
+    let a = writer(&db, "a", SHORT).await;
     let txn = held.transaction().await.expect("begin");
     txn.execute("SELECT fbx_append($1, ARRAY[]::text[])", &[&a.epoch()])
         .await
