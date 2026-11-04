@@ -205,7 +205,8 @@ impl Writer {
     /// # Errors
     ///
     /// Fails on a database or storage error; losing the lease or an integrity breach also
-    /// stops the writer.
+    /// stops the writer. The lease is checked after the upload, so a writer that lost it
+    /// reports no acknowledgement.
     pub async fn archive(&mut self) -> Result<Option<Checkpoint>, WriterError> {
         self.running()?;
         let result = self.archiver.step(&mut self.db, &self.store).await;
@@ -214,7 +215,11 @@ impl Writer {
         {
             self.stopped = true;
         }
-        Ok(result?)
+        let acknowledged = result?;
+        self.stopped = true;
+        self.renew_now().await?;
+        self.stopped = false;
+        Ok(acknowledged)
     }
 
     /// Extends the lease.

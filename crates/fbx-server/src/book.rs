@@ -20,6 +20,9 @@ pub struct Final {
     pub request: Seq,
     /// The account that made it.
     pub account: AccountId,
+    /// The order it was about, after any replacement; a cancel-all queues one request per
+    /// sealed order, all at one position.
+    pub order: OrderId,
     /// Its final answer.
     pub answer: Answer,
     /// The record of that answer.
@@ -540,6 +543,7 @@ impl Book {
             answers.push(Final {
                 request: made,
                 account,
+                order,
                 answer,
                 position,
             });
