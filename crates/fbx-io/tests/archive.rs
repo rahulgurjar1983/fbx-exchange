@@ -11,7 +11,9 @@ use aws_sdk_s3::types::{
 };
 use fbx_core::AccountId;
 use fbx_io::{Archiver, JournalDb, Put, SegmentStore, install};
-use fbx_journal::{Body, Chain, Checkpoint, Generation, Record, Segment, UtcMicros, walk};
+use fbx_journal::{
+    Body, Chain, Checkpoint, Generation, Record, Segment, SegmentKey, UtcMicros, walk,
+};
 use rand::Rng;
 use tokio_postgres::{Client, NoTls};
 
@@ -268,6 +270,9 @@ async fn a_crash_between_defining_and_uploading_loses_nothing_and_forks_nothing(
         .await
         .expect("first segment archived");
     a.append(&r[10..]).await.expect("append");
+    a.renew()
+        .await
+        .expect("the lease runs a full term from here");
     let defined = a
         .define_segment(11, 20)
         .await
@@ -315,4 +320,53 @@ async fn reconcile_refuses_a_bucket_whose_object_differs_from_its_defined_segmen
         .await
         .expect_err("the bucket's object is not the defined segment");
     assert!(err.is_integrity_breach(), "{err}");
+}
+
+#[tokio::test]
+async fn a_backlog_across_a_recovery_is_archived_one_generation_per_segment() {
+    let w = world().await;
+    let g1 = records(10);
+    let g2_id = Generation::new(0xc0ff_ee00_1122_3344_5566_7788_99aa_bbcc);
+    let (mut chain, recovery) =
+        Chain::recover(g2_id, head(&g1), vec![], UtcMicros::new(T0 + 9_000_000)).expect("recover");
+    let mut g2 = vec![recovery];
+    for i in 1..5 {
+        g2.push(
+            chain
+                .append(
+                    UtcMicros::new(T0 + 9_000_000 + i),
+                    None,
+                    Body::ClockSample {
+                        offset_ns: 0,
+                        error_ns: i,
+                    },
+                )
+                .expect("append"),
+        );
+    }
+    let store = w.store();
+    let mut db = w.writer("a", Duration::from_secs(30)).await;
+    let mut archiver = Archiver::reconcile(&db, &store).await.expect("reconcile");
+    db.append(&g1).await.expect("append");
+    db.append(&g2)
+        .await
+        .expect("a recovery continues the journal");
+    assert_eq!(
+        archiver.step(&mut db, &store).await.expect("step"),
+        Some(head(&g2))
+    );
+    assert_eq!(
+        db.segments().await.expect("segments"),
+        vec![SegmentKey::new(G1, 1), SegmentKey::new(g2_id, 11)]
+    );
+    let mut all = g1.clone();
+    all.extend(g2);
+    assert_eq!(
+        walk(
+            &store.list().await.expect("list"),
+            Checkpoint::before_launch(G1)
+        )
+        .records,
+        all
+    );
 }
