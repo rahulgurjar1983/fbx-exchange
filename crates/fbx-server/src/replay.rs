@@ -6,6 +6,7 @@ use fbx_journal::{Body, Chain, Record, RecordedOutcome};
 
 use crate::book::{Book, Tx};
 use crate::error::WriterError;
+use crate::snapshot;
 use crate::writer::{RULE_VERSION, Request};
 
 /// Rebuilds the writer from the journal by writing it again.
@@ -31,10 +32,19 @@ pub(crate) fn replay(records: &[Record]) -> Result<(Chain, Book), WriterError> {
             format!("rule version {rule_version}"),
         ));
     }
-    let (mut chain, launch) = Chain::launch(first.position.generation(), first.time, rule_version)?;
+    let (chain, launch) = Chain::launch(first.position.generation(), first.time, rule_version)?;
     same(records, 0, &[launch])?;
-    let mut book = Book::new();
-    let mut i = 1_usize;
+    replay_after(chain, Book::new(), records.get(1..).unwrap_or_default())
+}
+
+/// Writes `records` again after the state `chain` and `book` hold, as [`replay`] does after
+/// the launch; a restart from a snapshot (spec 1 Records 6) starts here.
+pub(crate) fn replay_after(
+    mut chain: Chain,
+    mut book: Book,
+    records: &[Record],
+) -> Result<(Chain, Book), WriterError> {
+    let mut i = 0_usize;
     while let Some(r) = records.get(i) {
         let rest = records.get(i.saturating_add(1)..).unwrap_or_default();
         let tx = again(&mut book, &chain, r, rest).map_err(|e| {
@@ -97,6 +107,24 @@ fn again(book: &mut Book, chain: &Chain, r: &Record, rest: &[Record]) -> Result<
                 Chain::recover(r.position.generation(), *parent, orphaned.clone(), r.time)?;
             tx = Tx::new(recovered, r.time);
             tx.records.push(record);
+        }
+        Body::Snapshot { format, .. } => {
+            if *format != snapshot::FORMAT {
+                return Err(WriterError::replay(
+                    r.position,
+                    format!("no encoder for snapshot format {format}"),
+                ));
+            }
+            let head = chain.head();
+            let digest = snapshot::digest(&snapshot::encode(head, book)?);
+            tx.push(
+                None,
+                Body::Snapshot {
+                    covers: head.position,
+                    digest,
+                    format: snapshot::FORMAT,
+                },
+            )?;
         }
         Body::ClockSample { .. } | Body::SealSkipped { .. } => {
             tx.push(r.account, r.body.clone())?;

@@ -66,9 +66,9 @@ jobs:
           CGO_ENABLED=0 GOTOOLCHAIN=local go build -trimpath -o ~/.local/bin/minio .
       - name: start MinIO
         run: |
-          mkdir -p "$RUNNER_TEMP/minio-data"
+          mkdir -p /dev/shm/minio-data
           MINIO_ROOT_USER=fbxtest MINIO_ROOT_PASSWORD=fbxtest-secret \
-            nohup ~/.local/bin/minio server "$RUNNER_TEMP/minio-data" --address 127.0.0.1:9100 \
+            nohup ~/.local/bin/minio server /dev/shm/minio-data --address 127.0.0.1:9100 \
             > "$RUNNER_TEMP/minio.log" 2>&1 &
           for i in $(seq 1 60); do
             curl -sf http://127.0.0.1:9100/minio/health/live && exit 0

@@ -4,11 +4,12 @@ use std::time::Instant;
 use fbx_core::engine::{Answer, Engine, Place};
 use fbx_core::{AccountId, Lots, OrderId, Price};
 use fbx_io::{Archiver, JournalDb, SegmentStore};
-use fbx_journal::{Chain, Checkpoint, Generation, MAX_JSON_INT, Position, Record, UtcMicros};
+use fbx_journal::{Body, Chain, Checkpoint, Generation, MAX_JSON_INT, Position, Record, UtcMicros};
 
 use crate::book::{Book, Final, Settled, Tx};
 use crate::error::WriterError;
 use crate::replay::replay;
+use crate::snapshot;
 
 /// The version of the market rules this writer seals and clears under.
 pub const RULE_VERSION: u32 = 1;
@@ -73,6 +74,8 @@ pub struct Writer {
     chain: Chain,
     book: Book,
     renewed: Instant,
+    restored_from: Option<Position>,
+    passed_over: Vec<(Position, String)>,
     stopped: bool,
 }
 
@@ -94,20 +97,61 @@ impl Writer {
     /// Fails with [`WriterError::is_replay`] if the journal holds anything the writer would not
     /// write, and on a database or storage error.
     pub async fn start(
-        mut db: JournalDb,
+        db: JournalDb,
         store: SegmentStore,
         generation: Generation,
         now: UtcMicros,
     ) -> Result<Self, WriterError> {
+        Self::begin(db, store, generation, now, true).await
+    }
+
+    /// Starts as [`Writer::start`] does but replays the whole journal from the launch, using no
+    /// snapshot, so every snapshot record is checked against the state it covers. The weekly
+    /// restore drill runs this (spec 1 Records 6).
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`WriterError::is_replay`] if the journal, or a snapshot it names, is not
+    /// what the writer would write, and on a database or storage error.
+    pub async fn start_from_launch(
+        db: JournalDb,
+        store: SegmentStore,
+        generation: Generation,
+        now: UtcMicros,
+    ) -> Result<Self, WriterError> {
+        Self::begin(db, store, generation, now, false).await
+    }
+
+    async fn begin(
+        mut db: JournalDb,
+        store: SegmentStore,
+        generation: Generation,
+        now: UtcMicros,
+        use_snapshots: bool,
+    ) -> Result<Self, WriterError> {
         db.renew().await?;
         let renewed = Instant::now();
-        let records = db.records(1).await?;
-        let (chain, book) = if records.is_empty() {
-            let (chain, launch) = Chain::launch(generation, now, RULE_VERSION)?;
-            db.append(std::slice::from_ref(&launch)).await?;
-            (chain, Book::new())
+        let restored = if use_snapshots {
+            snapshot::restore(&db, &store).await?
         } else {
-            replay(&records)?
+            snapshot::Restored {
+                from: None,
+                passed_over: Vec::new(),
+            }
+        };
+        let passed_over = restored.passed_over;
+        let (restored_from, chain, book) = if let Some((at, chain, book)) = restored.from {
+            (Some(at), chain, book)
+        } else {
+            let records = db.records(1).await?;
+            if records.is_empty() {
+                let (chain, launch) = Chain::launch(generation, now, RULE_VERSION)?;
+                db.append(std::slice::from_ref(&launch)).await?;
+                (None, chain, Book::new())
+            } else {
+                let (chain, book) = replay(&records)?;
+                (None, chain, book)
+            }
         };
         let archiver = Archiver::reconcile(&db, &store).await?;
         let mut writer = Self {
@@ -117,6 +161,8 @@ impl Writer {
             chain,
             book,
             renewed,
+            restored_from,
+            passed_over,
             stopped: false,
         };
         writer.renew_now().await?;
@@ -269,6 +315,64 @@ impl Writer {
         self.renew_now().await?;
         self.stopped = false;
         Ok(finals)
+    }
+
+    /// Writes a snapshot of the whole state at the last record to the bucket, create-only, then
+    /// journals a snapshot record naming it by digest, at `now`, and returns the position it
+    /// covers (spec 1 Records 6). The same state always gives the same bytes.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a storage error, changing nothing; other bytes already at that position are an
+    /// integrity breach, and any failure after the put, stop the writer.
+    pub async fn snapshot(&mut self, now: UtcMicros) -> Result<Position, WriterError> {
+        self.running()?;
+        let head = self.chain.head();
+        let bytes = snapshot::encode(head, &self.book)?;
+        if let Err(e) = self.store.put_snapshot(head.position, &bytes).await {
+            if e.is_integrity_breach() {
+                self.stopped = true;
+            }
+            return Err(e.into());
+        }
+        self.stopped = true;
+        let mut tx = Tx::new(self.chain.clone(), now);
+        tx.push(
+            None,
+            Body::Snapshot {
+                covers: head.position,
+                digest: snapshot::digest(&bytes),
+                format: snapshot::FORMAT,
+            },
+        )?;
+        self.commit(tx).await?;
+        self.stopped = false;
+        Ok(head.position)
+    }
+
+    /// Reads every snapshot the journal names and returns those whose object is missing,
+    /// unreadable, or not the bytes the journal names, with the reason (spec 1 Records 6,
+    /// "Drill"). Whether each named digest is the state it covers is checked by replay, so a
+    /// drill runs this after [`Writer::start_from_launch`].
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database or storage error.
+    pub async fn check_snapshots(&self) -> Result<Vec<(Position, String)>, WriterError> {
+        snapshot::check(&self.db, &self.store).await
+    }
+
+    /// The journal-named snapshots this writer's start passed over, newest first, with the
+    /// reason; each is a page for the on-call.
+    #[must_use]
+    pub fn passed_over(&self) -> &[(Position, String)] {
+        &self.passed_over
+    }
+
+    /// The snapshot this writer started from, or `None` if it replayed from the launch.
+    #[must_use]
+    pub const fn restored_from(&self) -> Option<Position> {
+        self.restored_from
     }
 
     /// The engine.

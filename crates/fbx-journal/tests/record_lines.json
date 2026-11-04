@@ -110,5 +110,9 @@
   {
     "line": "{\"account\":null,\"body\":{\"batch_gen\":\"c0ffee00112233445566778899aabbcc\",\"batch_seq\":54,\"curves\":[[9900000,\"0\",\"3\"]],\"price\":null,\"reason\":null,\"result\":\"no_trade\",\"volume\":null},\"gen\":\"c0ffee00112233445566778899aabbcc\",\"kind\":\"outcome\",\"prev\":\"4d11900a8ab9d57c06f85dcd607361a55f6fe49571789a54530baaf53a28cafc\",\"seq\":27,\"time\":\"2026-11-05T01:00:01.000000Z\"}",
     "hash": "e8a3417a37bf624721f06197e81fbbfc9fc63a0e02257821bdd0754f8406780a"
+  },
+  {
+    "line": "{\"account\":null,\"body\":{\"covers_gen\":\"c0ffee00112233445566778899aabbcc\",\"covers_seq\":27,\"digest\":\"abababababababababababababababababababababababababababababababab\",\"format\":1},\"gen\":\"c0ffee00112233445566778899aabbcc\",\"kind\":\"snapshot\",\"prev\":\"e8a3417a37bf624721f06197e81fbbfc9fc63a0e02257821bdd0754f8406780a\",\"seq\":28,\"time\":\"2026-11-05T02:00:00.000000Z\"}",
+    "hash": "b8afe03a6c3558156388d33c4fc56daaca4677c72fb2bf5c7d056158a88d00c9"
   }
 ]

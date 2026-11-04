@@ -4,6 +4,7 @@
 mod book;
 mod error;
 mod replay;
+mod snapshot;
 mod writer;
 
 pub use book::{Final, Settled};

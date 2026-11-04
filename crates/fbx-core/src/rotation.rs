@@ -8,7 +8,7 @@ use crate::types::{AccountId, BatchId};
 /// The number is the batch in which the account last won a tied lot, or the batch in which it
 /// opened if it never has. The lowest number goes first. The caller keeps it that way: this
 /// type stores what it is given and checks nothing.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Rotation {
     numbers: BTreeMap<AccountId, BatchId>,
 }

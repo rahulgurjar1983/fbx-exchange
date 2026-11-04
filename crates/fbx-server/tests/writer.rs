@@ -771,3 +771,272 @@ async fn each_fill_record_carries_the_fee_charged_and_a_restart_rebuilds_the_fee
     assert_eq!(second.engine(), &before);
     assert_eq!(second.engine().fee_account(), 8_000);
 }
+
+const SNAP: UtcMicros = UtcMicros::new(T0 + 3_600_000_000);
+
+async fn snapshot_after_a_session(w: &World) -> (Writer, fbx_journal::Position) {
+    let mut writer = w.start("a").await;
+    session(&mut writer).await;
+    let at = writer.snapshot(SNAP).await.expect("snapshot");
+    (writer, at)
+}
+
+fn digest(bytes: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes).into()
+}
+
+#[tokio::test]
+async fn a_snapshot_is_named_in_the_journal_by_its_digest_right_after_the_state_it_covers() {
+    let w = world().await;
+    let (writer, at) = snapshot_after_a_session(&w).await;
+    let records = writer.records().await.expect("records");
+    let last = records.last().expect("records");
+    let bytes = w.store.snapshot(at).await.expect("get").expect("there");
+    assert_eq!(last.position.seq(), at.seq() + 1);
+    assert_eq!(
+        last.body,
+        Body::Snapshot {
+            covers: at,
+            digest: digest(&bytes),
+            format: 1,
+        }
+    );
+    assert_eq!(w.store.snapshots().await.expect("list"), vec![at]);
+}
+
+#[tokio::test]
+async fn a_restart_loads_the_newest_snapshot_the_journal_names_and_replays_after_it() {
+    let w = world().await;
+    let (mut first, at) = snapshot_after_a_session(&w).await;
+    accepted(&mut first, place(A, 9, Side::Buy, 10_000_000, 2)).await;
+    let before = first.engine().clone();
+    drop(first);
+    tokio::time::sleep(PAST_LEASE).await;
+    let second = w.start("b").await;
+    assert_eq!(second.restored_from(), Some(at));
+    assert!(second.passed_over().is_empty());
+    assert_eq!(second.engine(), &before);
+}
+
+#[tokio::test]
+async fn the_same_state_gives_the_same_snapshot_bytes_including_after_a_restore() {
+    let restored = world().await;
+    let (first, at) = snapshot_after_a_session(&restored).await;
+    drop(first);
+    tokio::time::sleep(PAST_LEASE).await;
+    let mut second = restored.start("b").await;
+    assert_eq!(second.restored_from(), Some(at));
+    let next = second
+        .snapshot(UtcMicros::new(SNAP.get() + 1))
+        .await
+        .expect("snapshot");
+    let straight = world().await;
+    let (mut never, at_too) = snapshot_after_a_session(&straight).await;
+    assert_eq!(at_too, at);
+    let next_too = never
+        .snapshot(UtcMicros::new(SNAP.get() + 1))
+        .await
+        .expect("snapshot");
+    assert_eq!(next_too, next);
+    assert_eq!(
+        restored.store.snapshot(next).await.expect("get"),
+        straight.store.snapshot(next).await.expect("get"),
+        "a restored writer's state encodes to the bytes of one that never restarted"
+    );
+}
+
+#[tokio::test]
+async fn a_snapshot_object_the_journal_does_not_name_is_never_used() {
+    let w = world().await;
+    let other = world().await;
+    let mut theirs = other.start("a").await;
+    handle(&mut theirs, Request::OpenAccount(AccountId::new(4))).await;
+    session(&mut theirs).await;
+    let at = theirs.snapshot(SNAP).await.expect("snapshot");
+    drop(theirs);
+    let mut mine = w.start("a").await;
+    handle(&mut mine, Request::OpenAccount(AccountId::new(3))).await;
+    session(&mut mine).await;
+    let foreign = other.store.snapshot(at).await.expect("get").expect("there");
+    w.store.put_snapshot(at, &foreign).await.expect("put");
+    let before = mine.engine().clone();
+    drop(mine);
+    tokio::time::sleep(PAST_LEASE).await;
+    let restarted = w.start("b").await;
+    assert_eq!(restarted.restored_from(), None);
+    assert_eq!(restarted.engine(), &before);
+}
+
+#[tokio::test]
+async fn a_named_snapshot_that_is_missing_is_passed_over_reported_and_an_older_one_used() {
+    let w = world().await;
+    let twin = world().await;
+    let (mut first, at) = snapshot_after_a_session(&w).await;
+    let (mut same, at_too) = snapshot_after_a_session(&twin).await;
+    assert_eq!(at_too, at);
+    accepted(&mut first, place(A, 9, Side::Buy, 10_000_000, 2)).await;
+    accepted(&mut same, place(A, 9, Side::Buy, 10_000_000, 2)).await;
+    let later = UtcMicros::new(SNAP.get() + 5);
+    let tail = same.snapshot(later).await.expect("the twin's snapshot");
+    let named = same
+        .records()
+        .await
+        .expect("records")
+        .last()
+        .expect("records")
+        .body
+        .clone();
+    let before = first.engine().clone();
+    drop(first);
+    drop(same);
+    tokio::time::sleep(PAST_LEASE).await;
+    w.forge(vec![(None, named)]).await;
+    tokio::time::sleep(PAST_LEASE).await;
+    let second = w.start("b").await;
+    assert_eq!(
+        second.restored_from(),
+        Some(at),
+        "the newest named snapshot's object is not in this bucket"
+    );
+    assert_eq!(second.passed_over().len(), 1);
+    assert_eq!(second.passed_over()[0].0, tail);
+    assert_eq!(second.engine(), &before);
+}
+
+#[tokio::test]
+async fn records_after_a_snapshot_are_still_checked_on_replay() {
+    let w = world().await;
+    let (first, _) = snapshot_after_a_session(&w).await;
+    drop(first);
+    tokio::time::sleep(PAST_LEASE).await;
+    w.forge(vec![(
+        Some(A),
+        Body::Balance {
+            asset: Asset::Usdt,
+            available: 1,
+            reserved: 0,
+        },
+    )])
+    .await;
+    tokio::time::sleep(PAST_LEASE).await;
+    let db = JournalDb::connect(&w.writer_url, "b", LEASE)
+        .await
+        .expect("the lease is free");
+    let e = Writer::start(db, w.store.clone(), G1, UtcMicros::new(T0))
+        .await
+        .expect_err("a record the writer would not write, after the snapshot");
+    assert!(e.is_replay(), "{e}");
+}
+
+#[tokio::test]
+async fn a_replay_from_the_launch_checks_every_named_snapshot_against_the_state_it_covers() {
+    let w = world().await;
+    let (first, at) = snapshot_after_a_session(&w).await;
+    let real = w.store.snapshot(at).await.expect("get").expect("there");
+    drop(first);
+    tokio::time::sleep(PAST_LEASE).await;
+    let mut db = JournalDb::connect(&w.writer_url, "forger", LEASE)
+        .await
+        .expect("the lease is free");
+    let tail = db.tail().await.expect("tail").expect("a journal");
+    let mut chain = Chain::resume(tail);
+    let crafted = {
+        let mut b = real.clone();
+        let last = b.len() - 1;
+        b[last] ^= 1;
+        b
+    };
+    w.store
+        .put_snapshot(tail.position, &crafted)
+        .await
+        .expect("put");
+    let named = chain
+        .append(
+            UtcMicros::new(SNAP.get() + 1),
+            None,
+            Body::Snapshot {
+                covers: tail.position,
+                digest: digest(&crafted),
+                format: 1,
+            },
+        )
+        .expect("a chained record");
+    db.append(&[named]).await.expect("append");
+    drop(db);
+    tokio::time::sleep(PAST_LEASE).await;
+    let db = JournalDb::connect(&w.writer_url, "auditor", LEASE)
+        .await
+        .expect("the lease is free");
+    let e = Writer::start_from_launch(db, w.store.clone(), G1, UtcMicros::new(T0))
+        .await
+        .expect_err("the named snapshot is not the state it covers");
+    assert!(e.is_replay(), "{e}");
+}
+
+#[tokio::test]
+async fn a_snapshot_record_must_follow_the_record_it_covers() {
+    let w = world().await;
+    let (mut first, at) = snapshot_after_a_session(&w).await;
+    accepted(&mut first, place(A, 9, Side::Buy, 10_000_000, 2)).await;
+    let real = w.store.snapshot(at).await.expect("get").expect("there");
+    drop(first);
+    tokio::time::sleep(PAST_LEASE).await;
+    w.forge(vec![(
+        None,
+        Body::Snapshot {
+            covers: at,
+            digest: digest(&real),
+            format: 1,
+        },
+    )])
+    .await;
+    tokio::time::sleep(PAST_LEASE).await;
+    let db = JournalDb::connect(&w.writer_url, "b", LEASE)
+        .await
+        .expect("the lease is free");
+    let e = Writer::start(db, w.store.clone(), G1, UtcMicros::new(T0))
+        .await
+        .expect_err("a snapshot record far from what it covers is not one the writer writes");
+    assert!(e.is_replay(), "{e}");
+}
+
+#[tokio::test]
+async fn the_drill_reads_every_named_snapshot_and_reports_one_that_is_missing() {
+    let w = world().await;
+    let twin = world().await;
+    let (mut first, _) = snapshot_after_a_session(&w).await;
+    let (mut same, _) = snapshot_after_a_session(&twin).await;
+    let later = UtcMicros::new(SNAP.get() + 5);
+    first.snapshot(later).await.expect("snapshot");
+    same.snapshot(later).await.expect("snapshot");
+    assert_eq!(first.check_snapshots().await.expect("check"), vec![]);
+    accepted(&mut first, place(A, 9, Side::Buy, 10_000_000, 2)).await;
+    accepted(&mut same, place(A, 9, Side::Buy, 10_000_000, 2)).await;
+    let tail = same
+        .snapshot(UtcMicros::new(SNAP.get() + 9))
+        .await
+        .expect("the twin's snapshot");
+    let named = same
+        .records()
+        .await
+        .expect("records")
+        .last()
+        .expect("records")
+        .body
+        .clone();
+    drop(first);
+    drop(same);
+    tokio::time::sleep(PAST_LEASE).await;
+    w.forge(vec![(None, named)]).await;
+    tokio::time::sleep(PAST_LEASE).await;
+    let db = JournalDb::connect(&w.writer_url, "drill", LEASE)
+        .await
+        .expect("the lease is free");
+    let drill = Writer::start_from_launch(db, w.store.clone(), G1, UtcMicros::new(T0))
+        .await
+        .expect("the journal replays");
+    let found = drill.check_snapshots().await.expect("check");
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].0, tail);
+}

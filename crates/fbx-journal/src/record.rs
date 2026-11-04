@@ -228,6 +228,16 @@ pub enum Body {
         /// The account's new rotation number: the batch's sequence number.
         number: u64,
     },
+    /// A snapshot of the writer's whole state was written to the bucket (spec 1 Records 6);
+    /// this record, its own transaction, names it by digest so the chain vouches for its bytes.
+    Snapshot {
+        /// The last record the snapshot covers: the one just before this record.
+        covers: Position,
+        /// The SHA-256 of the snapshot's bytes.
+        digest: [u8; 32],
+        /// The snapshot encoding's version, so a replay knows which encoder made it.
+        format: u32,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -571,7 +581,7 @@ fn object(map: &Map<String, Value>, out: &mut String) -> Result<(), JournalError
     Ok(())
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().fold(String::with_capacity(64), |mut s, b| {
         let _ = write!(s, "{b:02x}");
         s

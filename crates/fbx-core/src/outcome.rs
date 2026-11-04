@@ -7,7 +7,7 @@ use crate::rotation::Rotation;
 use crate::types::{AccountId, BatchId, Lots, Order, OrderId, Price, Side};
 
 /// The price collar: a clearing price further than this from the reference holds the batch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Collar {
     basis_points: u64,
 }
@@ -54,7 +54,7 @@ pub struct Batch<'a> {
     pub collar: Collar,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 /// Why a batch ended in a hold instead of a clear.
 pub enum HoldReason {
     /// The clearing price was outside the collar.

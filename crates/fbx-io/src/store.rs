@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use aws_sdk_s3::Client;
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::ChecksumAlgorithm;
-use fbx_journal::{Segment, SegmentKey};
+use fbx_journal::{Generation, Position, Segment, SegmentKey};
 
 use crate::error::IoError;
 
@@ -43,24 +43,73 @@ impl SegmentStore {
     /// Fails with [`IoError::is_integrity_breach`] if the key holds other bytes, and on any
     /// storage error.
     pub async fn put(&self, segment: &Segment) -> Result<Put, IoError> {
-        let key = segment.key().to_string();
+        self.put_once(&segment.key().to_string(), segment.bytes())
+            .await
+    }
+
+    /// Creates a snapshot's object at the key its position gives (spec 1 Records 6), or
+    /// confirms identical bytes are already there.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`IoError::is_integrity_breach`] if the key holds other bytes, and on any
+    /// storage error.
+    pub async fn put_snapshot(&self, position: Position, bytes: &[u8]) -> Result<Put, IoError> {
+        self.put_once(&snapshot_key(position), bytes).await
+    }
+
+    /// The snapshot at a position, or `None` if there is none.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a storage error.
+    pub async fn snapshot(&self, position: Position) -> Result<Option<Vec<u8>>, IoError> {
+        self.get_key(&snapshot_key(position)).await
+    }
+
+    /// The positions of every snapshot in the bucket, in order.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a storage error.
+    pub async fn snapshots(&self) -> Result<Vec<Position>, IoError> {
+        let mut out = Vec::new();
+        let mut pages = self
+            .client
+            .list_objects_v2()
+            .bucket(&self.bucket)
+            .prefix(SNAPSHOTS)
+            .into_paginator()
+            .send();
+        while let Some(page) = pages.next().await {
+            for object in page.map_err(IoError::storage)?.contents() {
+                if let Some(position) = object.key().and_then(parse_snapshot_key) {
+                    out.push(position);
+                }
+            }
+        }
+        out.sort_by_key(|p| (p.seq(), p.generation()));
+        Ok(out)
+    }
+
+    async fn put_once(&self, key: &str, bytes: &[u8]) -> Result<Put, IoError> {
         let sent = self
             .client
             .put_object()
             .bucket(&self.bucket)
-            .key(&key)
+            .key(key)
             .if_none_match("*")
             .checksum_algorithm(ChecksumAlgorithm::Sha256)
-            .body(ByteStream::from(segment.bytes().to_vec()))
+            .body(ByteStream::from(bytes.to_vec()))
             .send()
             .await;
         match sent {
             Ok(_) => Ok(Put::Created),
             Err(e) if e.raw_response().map(|r| r.status().as_u16()) == Some(412) => {
-                match self.get(segment.key()).await? {
-                    Some(bytes) if bytes == segment.bytes() => Ok(Put::AlreadyThere),
+                match self.get_key(key).await? {
+                    Some(held) if held == bytes => Ok(Put::AlreadyThere),
                     Some(_) => Err(IoError::integrity_breach(format!(
-                        "another object is at segment key {key}"
+                        "another object is at key {key}"
                     ))),
                     None => Err(IoError::storage(e)),
                 }
@@ -75,11 +124,15 @@ impl SegmentStore {
     ///
     /// Fails on a storage error.
     pub async fn get(&self, key: SegmentKey) -> Result<Option<Vec<u8>>, IoError> {
+        self.get_key(&key.to_string()).await
+    }
+
+    async fn get_key(&self, key: &str) -> Result<Option<Vec<u8>>, IoError> {
         let got = self
             .client
             .get_object()
             .bucket(&self.bucket)
-            .key(key.to_string())
+            .key(key)
             .send()
             .await;
         match got {
@@ -123,4 +176,26 @@ impl SegmentStore {
         }
         Ok(out)
     }
+}
+
+const SNAPSHOTS: &str = "snapshots/";
+
+fn snapshot_key(position: Position) -> String {
+    format!(
+        "{SNAPSHOTS}{:032x}/{:020}",
+        position.generation().get(),
+        position.seq()
+    )
+}
+
+fn parse_snapshot_key(key: &str) -> Option<Position> {
+    let (generation, seq) = key.strip_prefix(SNAPSHOTS)?.split_once('/')?;
+    if generation.len() != 32 || seq.len() != 20 {
+        return None;
+    }
+    let position = Position::new(
+        Generation::new(u128::from_str_radix(generation, 16).ok()?),
+        seq.parse().ok()?,
+    );
+    (snapshot_key(position) == key).then_some(position)
 }
