@@ -16,6 +16,7 @@ market makers and retail traders, in a certification environment with test asset
 | Tie-break never moves the price | `python3 check/fuzz_tie_price.py` | `price changed by the tie-break: 0` |
 | Unfilled resting orders never move the price | `python3 check/fuzz_unfilled.py` | `moved the price through step 2: 0` |
 | Format, lints, tests | `cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked` | exit 0 |
+| A lint stops a plain local build, not only CI | `python3 check/lints_deny.py` | exit 0, last line starts `PASS` |
 
 CI (`.github/workflows/ci.yml`) runs all of these plus cargo-hack, cargo-udeps and cargo-audit
 on every pull request.
