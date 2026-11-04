@@ -20,8 +20,8 @@ milestones 0 and 4).
 | Luck: hitting a rare case | the switchboard makes rare cases happen on cue (K3) | cases nobody thought of are not on it |
 
 The gaps are real. `prod-requirements.md` gains a row: outside makers and retail traders test
-in certification before real money (spec 5). Rahul decided against an earlier outside
-session (2026-11-04).
+in certification before real money (spec 5). Rahul decided against an outside session
+before the order of specs 2 to 5 is set (2026-11-04).
 
 ## Rules every harness follows
 
@@ -433,4 +433,4 @@ K6, K7 and the mandatory scenarios are not cut.
 - Four seats (two retail, one maker, one auditor): Rahul, 2026-11-04: "Yes". An operator seat,
   running the region-loss runbook, could come later.
 - An early outside session before the order of specs 2 to 5 is set: Rahul, 2026-11-04: "No".
-  Outsiders first test in certification before real money (spec 5).
+  Outsiders still test in certification before real money (spec 5).

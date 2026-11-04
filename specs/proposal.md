@@ -1,6 +1,6 @@
 # Proposal: restart FBatchEx in fresh repos
 
-Status: approved by Rahul 2026-11-04, after his review of 2026-11-03 and Codex review 4.
+Status: approved by Rahul 2026-11-04 ("I approve spec and proposal"), after his review of 2026-11-03 and Codex review 4.
 
 ## Why
 
