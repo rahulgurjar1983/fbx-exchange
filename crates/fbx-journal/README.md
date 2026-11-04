@@ -18,5 +18,6 @@ encoding, all integers big-endian:
 | number of open orders | 4 |
 | per order, by sequence number then order id: order id, account id, side (`00` buy, `01` sell), price in ticks, remaining lots, batch position | 16 + 16 + 1 + 8 + 8 + 24 |
 
-`tests/seal_commitment.json` publishes four vectors with their encodings and `C`, one with
-orders from two generations. `check/seal_commitment.py` recomputes them apart from this crate.
+`tests/seal_commitment.json` publishes five vectors with their encodings and `C`: one with
+orders from two generations, and one whose order ids run against their sequence numbers and
+use the full 128 bits. `check/seal_commitment.py` recomputes them apart from this crate.
