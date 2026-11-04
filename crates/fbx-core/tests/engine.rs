@@ -1,7 +1,7 @@
 #![doc = "The writer's single sequence of requests, seals and outcomes (spec 1 rules 2 to 8, 11 and Records 4)."]
 
 use fbx_core::engine::{
-    Answer, Applied, Engine, EngineConfig, Funds, Held, Place, QueuedRequest, Reject, Reply,
+    Answer, Applied, Engine, EngineConfig, Fills, Funds, Held, Place, QueuedRequest, Reject, Reply,
     TimeInForce, USDT_FAUCET_MICROS,
 };
 use fbx_core::{AccountId, BatchId, Lots, OrderId, Outcome, Price, Seq, Side};
@@ -112,6 +112,10 @@ impl Writer {
 
     fn clear(&mut self) -> (Applied, Vec<(Seq, Reply)>) {
         let applied = self.engine.outcome().expect("outcome");
+        (applied, self.drain())
+    }
+
+    fn drain(&mut self) -> Vec<(Seq, Reply)> {
         let mut queued = Vec::new();
         loop {
             let at = self.at();
@@ -120,7 +124,7 @@ impl Writer {
             };
             queued.push((request, answer.reply));
         }
-        (applied, queued)
+        queued
     }
 }
 
@@ -599,6 +603,76 @@ fn a_tied_lot_moves_its_winner_to_the_back_of_the_rotation() {
     assert_eq!(clear.tie_winners.len(), 1);
     let winner = *clear.tie_winners.iter().next().expect("a winner");
     assert_eq!(w.engine.rotation().get(winner), Some(batch));
+}
+
+fn a_session_up_to_its_seal() -> Writer {
+    let mut w = Writer::new();
+    let c = AccountId::new(3);
+    let at = w.at();
+    w.engine.open_account(c, at).expect("open");
+    w.engine.faucet(c, 0).expect("faucet");
+    accepted(&w.place(A, 1, Side::Sell, 10_000_000, 1));
+    accepted(&w.place(B, 1, Side::Sell, 10_000_000, 1));
+    let buy = accepted(&w.place(c, 1, Side::Buy, 10_000_000, 1));
+    accepted(&w.place_tif(
+        c,
+        2,
+        Side::Buy,
+        9_000_000,
+        2,
+        TimeInForce::ImmediateOrCancel,
+    ));
+    accepted(&w.place(c, 3, Side::Buy, 9_500_000, 2));
+    w.seal();
+    w.cancel(c, buy);
+    w
+}
+
+#[test]
+fn applying_a_recorded_clear_leaves_the_engine_as_computing_it_does() {
+    let mut computed = a_session_up_to_its_seal();
+    let mut replayed = a_session_up_to_its_seal();
+    let applied = computed.engine.outcome().expect("outcome");
+    let Outcome::Clear(clear) = &applied.outcome else {
+        panic!("a clear")
+    };
+    assert_eq!(clear.tie_winners.len(), 1);
+    let recorded = Fills {
+        price: clear.price,
+        lots: clear.fills.clone(),
+        tie_winners: clear.tie_winners.clone(),
+    };
+    let expired = replayed
+        .engine
+        .apply_outcome(Some(&recorded))
+        .expect("apply");
+    assert_eq!(expired, applied.expired);
+    assert_eq!(expired.len(), 1);
+    assert_eq!(replayed.engine, computed.engine);
+    assert_eq!(replayed.drain(), computed.drain());
+    assert_eq!(replayed.engine, computed.engine);
+}
+
+#[test]
+fn applying_a_recorded_hold_changes_only_what_a_computed_hold_does() {
+    let mut computed = Writer::new();
+    computed.engine.seal(BatchId::new(9), None).expect("seal");
+    let mut replayed = Writer::new();
+    replayed.engine.seal(BatchId::new(9), None).expect("seal");
+    let applied = computed.engine.outcome().expect("outcome");
+    assert!(matches!(applied.outcome, Outcome::Hold(_)));
+    assert_eq!(
+        replayed.engine.apply_outcome(None).expect("apply"),
+        applied.expired
+    );
+    assert_eq!(replayed.engine, computed.engine);
+}
+
+#[test]
+fn a_recorded_outcome_needs_a_sealed_batch() {
+    let mut w = Writer::new();
+    let e = w.engine.apply_outcome(None).expect_err("nothing sealed");
+    assert!(e.is_nothing_sealed());
 }
 
 #[derive(Debug, Clone)]

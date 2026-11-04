@@ -293,3 +293,137 @@ async fn the_archived_records_walk_back_to_the_journal() {
     );
     assert_eq!(walked.records, records);
 }
+
+#[tokio::test]
+async fn a_tie_won_before_a_restart_passes_the_next_tie_to_the_other_account() {
+    let w = world().await;
+    let c = AccountId::new(3);
+    let ioc_sell = |account, client_id| {
+        Request::Place(Place {
+            account,
+            client_id,
+            side: Side::Sell,
+            price: Price::new(10_000_000),
+            lots: Lots::new(1),
+            tif: TimeInForce::ImmediateOrCancel,
+        })
+    };
+    let mut first = w.start("a").await;
+    for account in [A, B, c] {
+        handle(&mut first, Request::OpenAccount(account)).await;
+        handle(&mut first, Request::Faucet(account, 0)).await;
+    }
+    first
+        .seal(
+            UtcMicros::new(T0 + 30_000_000),
+            UtcMicros::new(T0 + 30_000_100),
+            REF,
+        )
+        .await
+        .expect("the batch the accounts opened in");
+    first
+        .outcome(UtcMicros::new(T0 + 30_000_200))
+        .await
+        .expect("outcome");
+    accepted(&mut first, ioc_sell(A, 1)).await;
+    accepted(&mut first, ioc_sell(B, 1)).await;
+    accepted(&mut first, place(c, 1, Side::Buy, 10_000_000, 1)).await;
+    first
+        .seal(
+            UtcMicros::new(T0 + 60_000_000),
+            UtcMicros::new(T0 + 60_000_100),
+            REF,
+        )
+        .await
+        .expect("seal");
+    first
+        .outcome(UtcMicros::new(T0 + 60_000_200))
+        .await
+        .expect("outcome");
+    assert_eq!(
+        first.engine().funds(A).btc_available_lots,
+        999,
+        "A wins the first tie"
+    );
+    assert_eq!(first.engine().funds(B).btc_available_lots, 1_000);
+    drop(first);
+    tokio::time::sleep(PAST_LEASE).await;
+    let mut second = w.start("b").await;
+    accepted(&mut second, ioc_sell(A, 2)).await;
+    accepted(&mut second, ioc_sell(B, 2)).await;
+    accepted(&mut second, place(c, 2, Side::Buy, 10_000_000, 1)).await;
+    second
+        .seal(
+            UtcMicros::new(T0 + 120_000_000),
+            UtcMicros::new(T0 + 120_000_100),
+            REF,
+        )
+        .await
+        .expect("seal");
+    second
+        .outcome(UtcMicros::new(T0 + 120_000_200))
+        .await
+        .expect("outcome");
+    assert_eq!(
+        second.engine().funds(B).btc_available_lots,
+        999,
+        "the replayed rotation gives B the second tie"
+    );
+    assert_eq!(second.engine().funds(A).btc_available_lots, 999);
+}
+
+#[tokio::test]
+async fn a_number_the_journal_cannot_hold_is_refused_before_the_engine_with_no_record() {
+    let w = world().await;
+    let mut writer = w.start("a").await;
+    handle(&mut writer, Request::OpenAccount(A)).await;
+    handle(&mut writer, Request::Faucet(A, 0)).await;
+    let before = writer.records().await.expect("records");
+    let big = 1_u64 << 53;
+    for request in [
+        place(A, big, Side::Buy, 10_000_000, 1),
+        place(A, 1, Side::Buy, big, 1),
+        place(A, 1, Side::Buy, 10_000_000, big),
+        Request::Cancel {
+            account: A,
+            order: OrderId::new(u128::from(big)),
+        },
+        Request::Modify {
+            account: A,
+            order: OrderId::new(7),
+            price: Price::new(10_000_000),
+            lots: Lots::new(1),
+            expected: Lots::new(big),
+        },
+    ] {
+        let e = writer
+            .handle(request, UtcMicros::new(T0 + 1_000), REF)
+            .await
+            .expect_err("refused at the edge");
+        assert!(e.is_input(), "{e}");
+    }
+    assert_eq!(writer.records().await.expect("records"), before);
+    assert_eq!(
+        handle(&mut writer, place(A, 1, Side::Buy, 10_000_000, 1)).await,
+        Reply::Accepted {
+            order: OrderId::new(u128::from(
+                before.last().expect("records").position.seq() + 1
+            ))
+        },
+        "the refused client id was never cached"
+    );
+}
+
+#[tokio::test]
+async fn a_writer_busy_for_longer_than_its_lease_keeps_it() {
+    let w = world().await;
+    let mut writer = w.start("a").await;
+    handle(&mut writer, Request::OpenAccount(A)).await;
+    for day in 0..4 {
+        tokio::time::sleep(LEASE / 2).await;
+        assert_eq!(
+            handle(&mut writer, Request::Faucet(A, day)).await,
+            Reply::Done
+        );
+    }
+}
