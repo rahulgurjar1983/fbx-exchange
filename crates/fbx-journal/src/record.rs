@@ -219,6 +219,8 @@ pub enum Body {
         lots: Lots,
         /// The batch's price.
         price: Price,
+        /// The fee the order paid, in micro-USDT: 0 for a passive fill (spec 1 rule 7).
+        fee: u64,
     },
     /// An account won a tied lot over an account with exactly the same remainder; written in
     /// the outcome transaction (spec 1 rule 11).

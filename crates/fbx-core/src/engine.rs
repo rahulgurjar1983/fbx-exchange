@@ -19,15 +19,19 @@ pub struct EngineConfig {
     pub collar: Collar,
     /// The most open orders an account may have.
     pub max_open_per_account: usize,
+    /// The fee an aggressive fill pays, in micro-USDT; passive fills pay nothing (rule 7).
+    pub taker_fee: u128,
 }
 
 impl EngineConfig {
-    /// Spec 1's settings: a 10% collar and 200 open orders per account.
+    /// Spec 1's settings: a 10% collar, 200 open orders per account and a 0.004 USDT taker
+    /// fee (rule version 1).
     #[must_use]
     pub const fn spec1() -> Self {
         Self {
             collar: Collar::TEN_PERCENT,
             max_open_per_account: 200,
+            taker_fee: 4_000,
         }
     }
 }
@@ -230,8 +234,11 @@ pub struct OpenOrder {
     pub tif: TimeInForce,
     /// Whether it is sealed into a batch awaiting its outcome.
     pub sealed: bool,
-    /// The funds it holds.
+    /// The funds it holds for its size.
     pub held: Held,
+    /// The fee a buy holds until the outcome of the batch it joined, in micro-USDT; 0 for a
+    /// sell and for a passive order.
+    pub fee_reserved: u128,
     /// The requests queued against it, by the position they were made at.
     pub queued: Vec<(Seq, QueuedRequest)>,
 }
@@ -257,6 +264,17 @@ pub struct Applied {
     pub outcome: Outcome,
     /// The immediate-or-cancel orders that expired.
     pub expired: Vec<OrderId>,
+    /// The fee each filled order paid, in micro-USDT: 0 for a passive fill.
+    pub fees: BTreeMap<OrderId, u128>,
+}
+
+/// What applying an outcome did to the orders.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Effects {
+    /// The immediate-or-cancel orders that expired.
+    pub expired: Vec<OrderId>,
+    /// The fee each filled order paid, in micro-USDT: 0 for a passive fill.
+    pub fees: BTreeMap<OrderId, u128>,
 }
 
 /// Why the engine could not seal or apply an outcome.
@@ -349,6 +367,7 @@ pub struct Engine {
     opened_this_batch: BTreeSet<AccountId>,
     sealed: Option<Sealed>,
     queued: Vec<(Seq, AccountId, OrderId, QueuedRequest)>,
+    fee_account: u128,
 }
 
 impl Engine {
@@ -364,6 +383,7 @@ impl Engine {
             opened_this_batch: BTreeSet::new(),
             sealed: None,
             queued: Vec::new(),
+            fee_account: 0,
         }
     }
 
@@ -621,11 +641,12 @@ impl Engine {
             }),
             Outcome::NoTrade | Outcome::Hold(_) => None,
         };
-        let expired = self.apply_outcome(fills.as_ref())?;
+        let effects = self.apply_outcome(fills.as_ref())?;
         Ok(Applied {
             batch,
             outcome,
-            expired,
+            expired: effects.expired,
+            fees: effects.fees,
         })
     }
 
@@ -653,23 +674,55 @@ impl Engine {
 
     /// Applies the sealed batch's outcome as recorded, without clearing it again: the fills of
     /// a clear (`None` for a no-trade or a hold), the rotation, released reserves and IOC
-    /// expiry. A restart replays an outcome this way, since a batch with an outcome record is
-    /// never computed again (spec 1 Records 4). Returns the expired orders.
+    /// expiry, and the trading fee (rule 7). A restart replays an outcome this way, since a
+    /// batch with an outcome record is never computed again (spec 1 Records 4). Returns the
+    /// expired orders and each filled order's fee.
     ///
     /// # Errors
     ///
     /// Fails if no batch is sealed, or if a fill names no open order or overflows.
-    pub fn apply_outcome(&mut self, fills: Option<&Fills>) -> Result<Vec<OrderId>, EngineError> {
+    pub fn apply_outcome(&mut self, fills: Option<&Fills>) -> Result<Effects, EngineError> {
         let sealed = self.sealed.take().ok_or(EngineError {
             kind: Kind::NothingSealed,
         })?;
+        let overflow = || EngineError {
+            kind: Kind::Overflow,
+        };
+        let mut fees = BTreeMap::new();
         if let Some(f) = fills {
             for (id, filled) in &f.lots {
-                self.fill(*id, *filled, f.price).ok_or(EngineError {
-                    kind: Kind::Overflow,
-                })?;
+                let aggressive = sealed
+                    .orders
+                    .iter()
+                    .any(|o| o.id == *id && o.batch == sealed.batch);
+                let (account, side, reserved) = self
+                    .live
+                    .get(id)
+                    .map(|l| (l.account, l.open.side, l.open.fee_reserved))
+                    .ok_or_else(overflow)?;
+                self.fill(*id, *filled, f.price).ok_or_else(overflow)?;
+                let fee = if aggressive {
+                    let fee = match side {
+                        Side::Buy => reserved,
+                        Side::Sell => self
+                            .config
+                            .taker_fee
+                            .min(cost(f.price, *filled).ok_or_else(overflow)?),
+                    };
+                    self.pay_fee(account, side, fee).ok_or_else(overflow)?;
+                    if let Some(l) = self.live.get_mut(id) {
+                        l.open.fee_reserved = 0;
+                    }
+                    fee
+                } else {
+                    0
+                };
+                fees.insert(*id, fee);
             }
             self.rotation.record_winners(&f.tie_winners, sealed.batch);
+        }
+        for o in &sealed.orders {
+            self.release_fee(o.id);
         }
         let mut expired = Vec::new();
         for o in &sealed.orders {
@@ -686,7 +739,43 @@ impl Engine {
         for l in self.live.values_mut() {
             l.open.sealed = false;
         }
-        Ok(expired)
+        Ok(Effects { expired, fees })
+    }
+
+    /// The exchange's fee account: every fee paid, in micro-USDT (rule 7).
+    #[must_use]
+    pub const fn fee_account(&self) -> u128 {
+        self.fee_account
+    }
+
+    fn pay_fee(&mut self, account: AccountId, side: Side, fee: u128) -> Option<()> {
+        let funds = &mut self.accounts.get_mut(&account)?.funds;
+        match side {
+            Side::Buy => funds.usdt_reserved = funds.usdt_reserved.checked_sub(fee)?,
+            Side::Sell => funds.usdt_available = funds.usdt_available.checked_sub(fee)?,
+        }
+        self.fee_account = self.fee_account.checked_add(fee)?;
+        Some(())
+    }
+
+    fn release_fee(&mut self, order: OrderId) {
+        let Some(l) = self.live.get_mut(&order) else {
+            return;
+        };
+        let fee = std::mem::take(&mut l.open.fee_reserved);
+        if fee == 0 {
+            return;
+        }
+        let account = l.account;
+        if let Some(a) = self.accounts.get_mut(&account)
+            && let (Some(reserved), Some(free)) = (
+                a.funds.usdt_reserved.checked_sub(fee),
+                a.funds.usdt_available.checked_add(fee),
+            )
+        {
+            a.funds.usdt_reserved = reserved;
+            a.funds.usdt_available = free;
+        }
     }
 
     /// The oldest queued request not yet applied: the position it was made at, its account,
@@ -829,6 +918,10 @@ impl Engine {
         if open >= self.config.max_open_per_account {
             return Err(Reject::TooManyOpen);
         }
+        let fee = match place.side {
+            Side::Buy => self.config.taker_fee,
+            Side::Sell => 0,
+        };
         let funds = &mut self
             .accounts
             .get_mut(&place.account)
@@ -837,8 +930,15 @@ impl Engine {
         let held = match place.side {
             Side::Buy => {
                 let c = cost(place.price, place.lots).ok_or(Reject::Funds)?;
-                let left = funds.usdt_available.checked_sub(c).ok_or(Reject::Funds)?;
-                let reserved = funds.usdt_reserved.checked_add(c).ok_or(Reject::Funds)?;
+                let total = c.checked_add(fee).ok_or(Reject::Funds)?;
+                let left = funds
+                    .usdt_available
+                    .checked_sub(total)
+                    .ok_or(Reject::Funds)?;
+                let reserved = funds
+                    .usdt_reserved
+                    .checked_add(total)
+                    .ok_or(Reject::Funds)?;
                 funds.usdt_available = left;
                 funds.usdt_reserved = reserved;
                 Held::Usdt(c)
@@ -872,6 +972,7 @@ impl Engine {
                     tif: place.tif,
                     sealed: false,
                     held,
+                    fee_reserved: fee,
                     queued: Vec::new(),
                 },
             },
@@ -973,6 +1074,7 @@ impl Engine {
         if let Some(lots) = self.live.get(&order).map(|l| l.open.lots) {
             self.release_lots(order, lots);
         }
+        self.release_fee(order);
     }
 
     fn release_lots(&mut self, order: OrderId, lots: Lots) {
