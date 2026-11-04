@@ -657,6 +657,8 @@ dependencies = [
  "fbx-journal",
  "rand 0.9.5",
  "refinery",
+ "serde",
+ "serde_json",
  "tokio",
  "tokio-postgres",
 ]

@@ -605,3 +605,43 @@ async fn a_contender_facing_a_live_lease_is_refused_at_once_and_ends_nothing() {
         .await
         .expect("the live writer's transaction was not ended");
 }
+
+#[tokio::test]
+async fn the_database_accepts_every_published_record_kind() {
+    #[derive(serde::Deserialize)]
+    struct Line {
+        line: String,
+    }
+    let published: Vec<Line> =
+        serde_json::from_str(include_str!("../../fbx-journal/tests/record_lines.json"))
+            .expect("the published lines");
+    let records: Vec<Record> = published
+        .iter()
+        .map(|l| Record::parse_line(&l.line).expect("parses"))
+        .collect();
+    let recovery = records
+        .iter()
+        .position(|r| matches!(r.body, Body::RegionLossRecovery { .. }))
+        .expect("a recovery");
+    let Body::RegionLossRecovery { parent, .. } = &records[recovery].body else {
+        unreachable!()
+    };
+    let kept: Vec<Record> = records
+        .iter()
+        .filter(|r| r.position.generation() != G1 || r.position.seq() <= parent.position.seq())
+        .cloned()
+        .collect();
+    let db = fresh().await;
+    let mut w = writer(&db, "a", Duration::from_secs(30)).await;
+    w.append(&kept).await.expect("every kind is accepted");
+    let first_gen_end = parent.position.seq();
+    w.define_segment(1, first_gen_end)
+        .await
+        .expect("the first generation");
+    let last = kept.last().expect("records").position.seq();
+    let second = w
+        .define_segment(first_gen_end + 1, last)
+        .await
+        .expect("the second generation, every new kind in it");
+    assert_eq!(second.last(), last);
+}
