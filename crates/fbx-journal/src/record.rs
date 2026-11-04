@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use crate::commitment::Commitment;
 use crate::error::JournalError;
 use crate::hash::{Checkpoint, RecordHash, parse_hex32};
-use crate::kinds::{self, Asset, RecordedOutcome, RequestKind};
+use crate::kinds::{self, Asset, RecordedOutcome};
 use crate::position::{Generation, Position, UtcMicros};
 use crate::segment::SegmentKey;
 
@@ -171,10 +171,11 @@ pub enum Body {
     Balance {
         /// Which asset.
         asset: Asset,
-        /// Free: in micro-USDT, or in lots of BTC.
-        available: u64,
-        /// Held by open orders, in the same unit.
-        reserved: u64,
+        /// Free: in micro-USDT, or in lots of BTC; written as a decimal string, since it can
+        /// pass 2^53.
+        available: u128,
+        /// Held by open orders, in the same unit and form.
+        reserved: u128,
     },
     /// An immediate-or-cancel order expired after its batch's outcome.
     OrderExpired {
@@ -192,8 +193,8 @@ pub enum Body {
     RequestRefused {
         /// The order's id.
         order: u64,
-        /// Which request.
-        request: RequestKind,
+        /// The request, with its inputs.
+        request: QueuedRequest,
         /// Why.
         reason: Reject,
         /// The position of the queued request this answers, if it was queued.
@@ -218,6 +219,12 @@ pub enum Body {
         lots: Lots,
         /// The batch's price.
         price: Price,
+    },
+    /// An account won a tied lot over an account with exactly the same remainder; written in
+    /// the outcome transaction (spec 1 rule 11).
+    Rotation {
+        /// The account's new rotation number: the batch's sequence number.
+        number: u64,
     },
 }
 

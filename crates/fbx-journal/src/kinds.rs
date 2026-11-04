@@ -15,15 +15,6 @@ pub enum Asset {
     Btc,
 }
 
-/// Which kind of request against an order was refused.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RequestKind {
-    /// A cancel.
-    Cancel,
-    /// A modify.
-    Modify,
-}
-
 /// A batch's outcome as the journal records it (spec 1 Records 1, batch events).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecordedOutcome {
@@ -75,6 +66,7 @@ pub(crate) const fn kind(body: &Body) -> Option<&'static str> {
         Body::RequestRefused { .. } => "request_refused",
         Body::Outcome { .. } => "outcome",
         Body::Fill { .. } => "fill",
+        Body::Rotation { .. } => "rotation",
         _ => return None,
     })
 }
@@ -103,39 +95,24 @@ pub(crate) fn to_value(body: &Body) -> Option<Value> {
                 Asset::Usdt => "usdt",
                 Asset::Btc => "btc",
             },
-            "available": available,
-            "reserved": reserved,
+            "available": available.to_string(),
+            "reserved": reserved.to_string(),
         }),
-        Body::RequestQueued { order, request } => match request {
-            QueuedRequest::Cancel => json!({"order": order, "request": "cancel"}),
-            QueuedRequest::Modify {
-                price,
-                lots,
-                expected,
-            } => json!({
-                "order": order,
-                "request": "modify",
-                "price": price.ticks(),
-                "lots": lots.get(),
-                "expected": expected.get(),
-            }),
-        },
+        Body::RequestQueued { order, request } => Value::Object(request_map(*order, *request)),
         Body::RequestRefused {
             order,
             request,
             reason,
             queued_at,
             reference,
-        } => json!({
-            "order": order,
-            "request": match request {
-                RequestKind::Cancel => "cancel",
-                RequestKind::Modify => "modify",
-            },
-            "reason": reject_name(*reason),
-            "queued_at": queued_at,
-            "reference": reference.map(Price::ticks),
-        }),
+        } => {
+            let mut map = request_map(*order, *request);
+            map.insert("reason".into(), json!(reject_name(*reason)));
+            map.insert("queued_at".into(), json!(queued_at));
+            map.insert("reference".into(), json!(reference.map(Price::ticks)));
+            Value::Object(map)
+        }
+        Body::Rotation { number } => json!({"number": number}),
         Body::Outcome {
             batch,
             outcome,
@@ -257,26 +234,27 @@ pub(crate) fn from_value(kind: &str, value: &Value) -> Option<Result<Body, Journ
                     "btc" => Asset::Btc,
                     other => return Err(JournalError::new("unknown asset", other)),
                 },
-                available: number(f, "available")?,
-                reserved: number(f, "reserved")?,
+                available: amount(f, "available")?,
+                reserved: amount(f, "reserved")?,
             })
         }),
-        "request_queued" => queued(value),
-        "request_refused" => fields(
-            value,
-            &["order", "queued_at", "reason", "reference", "request"],
-        )
-        .and_then(|f| {
-            Ok(Body::RequestRefused {
-                order: number(f, "order")?,
-                request: match text(f, "request")? {
-                    "cancel" => RequestKind::Cancel,
-                    "modify" => RequestKind::Modify,
-                    other => return Err(JournalError::new("unknown request", other)),
-                },
-                reason: reject(text(f, "reason")?)?,
-                queued_at: optional_number(f, "queued_at")?,
-                reference: optional_number(f, "reference")?.map(Price::new),
+        "request_queued" => {
+            request(value, &[]).map(|(order, request, _)| Body::RequestQueued { order, request })
+        }
+        "request_refused" => {
+            request(value, &["queued_at", "reason", "reference"]).and_then(|(order, request, f)| {
+                Ok(Body::RequestRefused {
+                    order,
+                    request,
+                    reason: reject(text(f, "reason")?)?,
+                    queued_at: optional_number(f, "queued_at")?,
+                    reference: optional_number(f, "reference")?.map(Price::new),
+                })
+            })
+        }
+        "rotation" => fields(value, &["number"]).and_then(|f| {
+            Ok(Body::Rotation {
+                number: number(f, "number")?,
             })
         }),
         "outcome" => outcome(value),
@@ -370,32 +348,52 @@ fn order_from_value(kind: &str, value: &Value) -> Option<Result<Body, JournalErr
     Some(body)
 }
 
-fn queued(value: &Value) -> Result<Body, JournalError> {
-    let request = value
+fn request_map(order: u64, request: QueuedRequest) -> Map<String, Value> {
+    let mut map = Map::new();
+    map.insert("order".into(), json!(order));
+    match request {
+        QueuedRequest::Cancel => {
+            map.insert("request".into(), json!("cancel"));
+        }
+        QueuedRequest::Modify {
+            price,
+            lots,
+            expected,
+        } => {
+            map.insert("request".into(), json!("modify"));
+            map.insert("price".into(), json!(price.ticks()));
+            map.insert("lots".into(), json!(lots.get()));
+            map.insert("expected".into(), json!(expected.get()));
+        }
+    }
+    map
+}
+
+fn request<'a>(
+    value: &'a Value,
+    extra: &[&str],
+) -> Result<(u64, QueuedRequest, &'a Map<String, Value>), JournalError> {
+    let kind = value
         .get("request")
         .and_then(Value::as_str)
         .ok_or(JournalError::new("missing field", "request"))?;
-    match request {
-        "cancel" => {
-            let f = fields(value, &["order", "request"])?;
-            Ok(Body::RequestQueued {
-                order: number(f, "order")?,
-                request: QueuedRequest::Cancel,
-            })
-        }
-        "modify" => {
-            let f = fields(value, &["expected", "lots", "order", "price", "request"])?;
-            Ok(Body::RequestQueued {
-                order: number(f, "order")?,
-                request: QueuedRequest::Modify {
-                    price: Price::new(number(f, "price")?),
-                    lots: Lots::new(number(f, "lots")?),
-                    expected: Lots::new(number(f, "expected")?),
-                },
-            })
-        }
-        other => Err(JournalError::new("unknown request", other)),
-    }
+    let own: &[&str] = match kind {
+        "cancel" => &["order", "request"],
+        "modify" => &["expected", "lots", "order", "price", "request"],
+        other => return Err(JournalError::new("unknown request", other)),
+    };
+    let mut names: Vec<&str> = own.iter().chain(extra).copied().collect();
+    names.sort_unstable();
+    let f = fields(value, &names)?;
+    let request = match kind {
+        "cancel" => QueuedRequest::Cancel,
+        _ => QueuedRequest::Modify {
+            price: Price::new(number(f, "price")?),
+            lots: Lots::new(number(f, "lots")?),
+            expected: Lots::new(number(f, "expected")?),
+        },
+    };
+    Ok((number(f, "order")?, request, f))
 }
 
 fn outcome(value: &Value) -> Result<Body, JournalError> {
@@ -479,6 +477,17 @@ fn number(f: &Map<String, Value>, name: &'static str) -> Result<u64, JournalErro
     f.get(name)
         .and_then(Value::as_u64)
         .ok_or(JournalError::new("not a whole number", name))
+}
+
+fn amount(f: &Map<String, Value>, name: &'static str) -> Result<u128, JournalError> {
+    let s = text(f, name)?;
+    let n: u128 = s
+        .parse()
+        .map_err(|e| JournalError::new("not a decimal amount", e))?;
+    if n.to_string() != s {
+        return Err(JournalError::new("not a canonical decimal amount", name));
+    }
+    Ok(n)
 }
 
 fn numbers(f: &Map<String, Value>, name: &'static str) -> Result<Vec<u64>, JournalError> {

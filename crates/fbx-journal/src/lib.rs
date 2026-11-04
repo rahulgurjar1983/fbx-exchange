@@ -15,7 +15,7 @@ pub use chain::Chain;
 pub use commitment::{Commitment, SEAL_TAG, SealedOrder, SealedState};
 pub use error::{CommitError, JournalError};
 pub use hash::{Checkpoint, RecordHash};
-pub use kinds::{Asset, RecordedOutcome, RequestKind};
+pub use kinds::{Asset, RecordedOutcome};
 pub use position::{Generation, Position, UtcMicros};
 pub use record::{Body, MAX_JSON_INT, Record, SkipReason};
 pub use segment::{Segment, SegmentKey};
