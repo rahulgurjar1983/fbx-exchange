@@ -50,3 +50,4 @@ jobs:
           python3 check/fuzz_tie_price.py
           python3 check/fuzz_unfilled.py
           python3 check/gen_vectors.py --check
+          python3 check/cards.py
