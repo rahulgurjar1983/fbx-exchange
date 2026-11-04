@@ -21,8 +21,8 @@ const T0: u64 = 1_793_836_800_000_000;
 const REF: Option<Price> = Some(Price::new(10_000_000));
 const A: AccountId = AccountId::new(1);
 const B: AccountId = AccountId::new(2);
-const LEASE: Duration = Duration::from_secs(3);
-const PAST_LEASE: Duration = Duration::from_millis(3500);
+const LEASE: Duration = Duration::from_secs(5);
+const PAST_LEASE: Duration = Duration::from_millis(5500);
 
 fn env(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| {
@@ -646,4 +646,53 @@ async fn a_writer_that_lost_its_lease_reports_no_archive_acknowledgement() {
         .await
         .expect_err("an acknowledgement could release a reply");
     assert!(e.is_fenced() || e.is_stopped(), "{e}");
+}
+
+#[tokio::test]
+async fn final_answers_survive_a_restart_for_delivery() {
+    let w = world().await;
+    let mut first = w.start("a").await;
+    for account in [A, B] {
+        handle(&mut first, Request::OpenAccount(account)).await;
+        handle(&mut first, Request::Faucet(account, 0)).await;
+    }
+    let buy = accepted(&mut first, place(A, 1, Side::Buy, 10_000_000, 10)).await;
+    accepted(&mut first, place(B, 1, Side::Sell, 10_000_000, 4)).await;
+    first
+        .seal(
+            UtcMicros::new(T0 + 60_000_000),
+            UtcMicros::new(T0 + 60_000_100),
+            REF,
+        )
+        .await
+        .expect("seal");
+    handle(
+        &mut first,
+        Request::Cancel {
+            account: A,
+            order: buy,
+        },
+    )
+    .await;
+    drop(first);
+    tokio::time::sleep(PAST_LEASE).await;
+    let second = w.start("b").await;
+    let settled = second
+        .last_outcome()
+        .expect("the outcome computed at the restart")
+        .clone();
+    assert_eq!(settled.answers.len(), 1);
+    assert_eq!(settled.answers[0].order, buy);
+    assert_eq!(
+        settled.answers[0].answer.reply,
+        Reply::Cancelled { order: buy }
+    );
+    drop(second);
+    tokio::time::sleep(PAST_LEASE).await;
+    let third = w.start("c").await;
+    assert_eq!(
+        third.last_outcome(),
+        Some(&settled),
+        "a committed outcome's answers are rebuilt by the replay"
+    );
 }
