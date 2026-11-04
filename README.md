@@ -18,7 +18,7 @@ market makers and retail traders, in a certification environment with test asset
 | Unfilled resting orders never move the price | `python3 check/fuzz_unfilled.py` | `moved the price through step 2: 0` |
 | Format, lints, tests | `cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked` | exit 0 |
 | Rust gives the Python model's outcome on 2,500 seeded books, and the books are the same under `PYTHONHASHSEED` 0, 1 and 4242 | `cargo test --locked -p fbx-core --test clearing vectors` | `2 passed`, exit 0 |
-| The sealed-state commitment `C` matches its five published vectors, and every field changes it, in Python and in Rust | `python3 check/seal_commitment.py && cargo test --locked -p fbx-journal --test commitment` | every line `PASS`; `8 passed`, exit 0 |
+| The sealed-state commitment `C` matches its five published vectors, and every field changes it, in Python and in Rust | `python3 check/seal_commitment.py && cargo test --locked -p fbx-journal --test commitment` | every line `PASS`; `9 passed`, exit 0 |
 | A lint stops a plain local build, not only CI | `python3 check/lints_deny.py` | exit 0, last line starts `PASS` |
 
 CI (`.github/workflows/ci.yml`) runs all of these plus cargo-hack, cargo-udeps and cargo-audit
