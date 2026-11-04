@@ -63,6 +63,13 @@ pub(crate) async fn restore(db: &JournalDb, store: &SegmentStore) -> Result<Rest
         else {
             continue;
         };
+        if covers.seq().checked_add(1) != Some(named.position.seq()) {
+            passed_over.push((
+                covers,
+                "its record does not follow the record it covers".to_owned(),
+            ));
+            continue;
+        }
         match load(db, store, covers, named_digest).await? {
             Ok(from) => {
                 return Ok(Restored {

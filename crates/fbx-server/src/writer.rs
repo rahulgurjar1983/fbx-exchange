@@ -97,14 +97,48 @@ impl Writer {
     /// Fails with [`WriterError::is_replay`] if the journal holds anything the writer would not
     /// write, and on a database or storage error.
     pub async fn start(
-        mut db: JournalDb,
+        db: JournalDb,
         store: SegmentStore,
         generation: Generation,
         now: UtcMicros,
     ) -> Result<Self, WriterError> {
+        Self::begin(db, store, generation, now, true).await
+    }
+
+    /// Starts as [`Writer::start`] does but replays the whole journal from the launch, using no
+    /// snapshot, so every snapshot record is checked against the state it covers. The weekly
+    /// restore drill runs this (spec 1 Records 6).
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`WriterError::is_replay`] if the journal, or a snapshot it names, is not
+    /// what the writer would write, and on a database or storage error.
+    pub async fn start_from_launch(
+        db: JournalDb,
+        store: SegmentStore,
+        generation: Generation,
+        now: UtcMicros,
+    ) -> Result<Self, WriterError> {
+        Self::begin(db, store, generation, now, false).await
+    }
+
+    async fn begin(
+        mut db: JournalDb,
+        store: SegmentStore,
+        generation: Generation,
+        now: UtcMicros,
+        use_snapshots: bool,
+    ) -> Result<Self, WriterError> {
         db.renew().await?;
         let renewed = Instant::now();
-        let restored = snapshot::restore(&db, &store).await?;
+        let restored = if use_snapshots {
+            snapshot::restore(&db, &store).await?
+        } else {
+            snapshot::Restored {
+                from: None,
+                passed_over: Vec::new(),
+            }
+        };
         let passed_over = restored.passed_over;
         let (restored_from, chain, book) = if let Some((at, chain, book)) = restored.from {
             (Some(at), chain, book)

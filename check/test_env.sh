@@ -17,8 +17,10 @@ docker run -d --name fbx-pg17 --tmpfs /var/lib/postgresql/data:rw,size=4g \
   -e POSTGRES_PASSWORD=fbxtest -p 127.0.0.1:55432:5432 postgres:17.6 >/dev/null
 
 if [ -f "$minio_pid" ]; then
-  old=$(cat "$minio_pid")
-  if [ "$(ps -o comm= -p "$old" 2>/dev/null)" = minio ]; then
+  old=$(head -n 1 "$minio_pid")
+  started=$(tail -n +2 "$minio_pid")
+  if [ "$(ps -o comm= -p "$old" 2>/dev/null)" = minio ] \
+    && [ "$(ps -o lstart= -p "$old" 2>/dev/null)" = "$started" ]; then
     kill "$old"
     for _ in $(seq 1 40); do kill -0 "$old" 2>/dev/null || break; sleep 0.25; done
   fi
@@ -32,11 +34,12 @@ rm -rf "$minio_data"
 mkdir -p "$minio_data"
 MINIO_ROOT_USER=fbxtest MINIO_ROOT_PASSWORD=fbxtest-secret \
   nohup "$minio_bin" server "$minio_data" --address "127.0.0.1:$minio_port" >/dev/shm/fbx-minio.log 2>&1 &
-echo $! >"$minio_pid"
+started_pid=$!
+printf '%s\n%s\n' "$started_pid" "$(ps -o lstart= -p "$started_pid")" >"$minio_pid"
 
 ready=0
 for _ in $(seq 1 60); do
-  kill -0 "$(cat "$minio_pid")" 2>/dev/null || { echo "MinIO exited; see /dev/shm/fbx-minio.log" >&2; exit 1; }
+  kill -0 "$started_pid" 2>/dev/null || { echo "MinIO exited; see /dev/shm/fbx-minio.log" >&2; exit 1; }
   if docker exec fbx-pg17 pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1 \
     && curl -sf -o /dev/null "http://127.0.0.1:$minio_port/minio/health/live"; then
     ready=1

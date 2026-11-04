@@ -6,6 +6,7 @@ use fbx_journal::{Body, Chain, Record, RecordedOutcome};
 
 use crate::book::{Book, Tx};
 use crate::error::WriterError;
+use crate::snapshot;
 use crate::writer::{RULE_VERSION, Request};
 
 /// Rebuilds the writer from the journal by writing it again.
@@ -107,7 +108,18 @@ fn again(book: &mut Book, chain: &Chain, r: &Record, rest: &[Record]) -> Result<
             tx = Tx::new(recovered, r.time);
             tx.records.push(record);
         }
-        Body::ClockSample { .. } | Body::SealSkipped { .. } | Body::Snapshot { .. } => {
+        Body::Snapshot { .. } => {
+            let head = chain.head();
+            let digest = snapshot::digest(&snapshot::encode(head, book)?);
+            tx.push(
+                None,
+                Body::Snapshot {
+                    covers: head.position,
+                    digest,
+                },
+            )?;
+        }
+        Body::ClockSample { .. } | Body::SealSkipped { .. } => {
             tx.push(r.account, r.body.clone())?;
         }
         Body::Seal {
