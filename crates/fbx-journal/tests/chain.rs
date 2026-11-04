@@ -311,14 +311,14 @@ fn a_recovery_continues_numbering_and_the_walk_follows_it() {
 }
 
 #[test]
-fn a_recovery_branching_inside_a_segment_is_not_followed() {
+fn a_recovery_branching_inside_a_segment_stops_the_walk_there() {
     let (_, g1) = build(30);
     let g2 = recovered(&g1[14], G2, vec![], 9_000_000, 5);
     let mut s = store(&g1, 10);
     s.extend(store(&g2, 10));
     let w = walk(&s, Checkpoint::before_launch(G1));
-    assert_eq!(seqs(&w.records), seqs(&g1));
-    assert_eq!(w.unreached, vec![key(G2, 16)]);
+    assert_eq!(seqs(&w.records), seqs(&g1[..15]));
+    assert_eq!(w.stop, Stop::BadBranch(G2));
 }
 
 #[test]
@@ -630,6 +630,24 @@ fn a_trusted_checkpoint_inside_a_present_segment_does_not_make_a_branch_there() 
     let from = Checkpoint::new(g1[4].position, g1[4].hash().expect("hash"));
     let from_inside = walk(&s, from);
     let full = walk(&s, Checkpoint::before_launch(G1));
-    assert_eq!(seqs(&full.records), seqs(&g1));
-    assert_eq!(seqs(&from_inside.records), seqs(&g1[5..]));
+    assert_eq!(seqs(&full.records), seqs(&g1[..5]));
+    assert_eq!(full.stop, Stop::BadBranch(G2));
+    assert!(from_inside.records.is_empty());
+    assert_eq!(from_inside.stop, Stop::BadBranch(G2));
+}
+
+#[test]
+fn a_corrupt_object_at_the_starting_checkpoint_is_not_trusted_away() {
+    let (_, g1) = build(20);
+    let g2 = recovered(&g1[9], G2, vec![], 9_000_000, 5);
+    let mut s = store(&g1, 10);
+    s.extend(store(&g2, 10));
+    let first = key(G1, 1);
+    let bytes = s.get_mut(&first).expect("present");
+    let at = bytes.len() - 3;
+    bytes[at] = b'x';
+    let from = Checkpoint::new(g1[9].position, g1[9].hash().expect("hash"));
+    let w = walk(&s, from);
+    assert!(w.records.is_empty());
+    assert_eq!(w.stop, Stop::Mismatch(first));
 }
