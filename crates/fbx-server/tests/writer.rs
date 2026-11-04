@@ -8,10 +8,10 @@ use aws_sdk_s3::types::{
     DefaultRetention, ObjectLockConfiguration, ObjectLockEnabled, ObjectLockRetentionMode,
     ObjectLockRule,
 };
-use fbx_core::engine::{Place, Reject, Reply, TimeInForce};
+use fbx_core::engine::{Place, Reject, Reply, TimeInForce, USDT_FAUCET_MICROS};
 use fbx_core::{AccountId, Lots, OrderId, Price, Side};
 use fbx_io::{JournalDb, SegmentStore, install};
-use fbx_journal::{Body, Checkpoint, Generation, UtcMicros, walk};
+use fbx_journal::{Asset, Body, Chain, Checkpoint, Generation, UtcMicros, walk};
 use fbx_server::{Request, Writer};
 use rand::Rng;
 use tokio_postgres::{Client, NoTls};
@@ -114,6 +114,24 @@ async fn world() -> World {
 }
 
 impl World {
+    async fn forge(&self, bodies: Vec<(Option<AccountId>, Body)>) {
+        let mut db = JournalDb::connect(&self.writer_url, "forger", LEASE)
+            .await
+            .expect("the lease is free");
+        let mut chain = Chain::resume(db.tail().await.expect("tail").expect("a journal"));
+        let records: Vec<_> = bodies
+            .into_iter()
+            .map(|(account, body)| {
+                chain
+                    .append(UtcMicros::new(T0 + 9_000_000), account, body)
+                    .expect("a chained record")
+            })
+            .collect();
+        db.append(&records)
+            .await
+            .expect("the database takes any chained record");
+    }
+
     async fn start(&self, holder: &str) -> Writer {
         let db = JournalDb::connect(&self.writer_url, holder, LEASE)
             .await
@@ -426,4 +444,190 @@ async fn a_writer_busy_for_longer_than_its_lease_keeps_it() {
             Reply::Done
         );
     }
+}
+
+#[tokio::test]
+async fn a_dropped_request_stops_the_writer() {
+    let w = world().await;
+    let mut writer = w.start("a").await;
+    handle(&mut writer, Request::OpenAccount(A)).await;
+    let dropped = tokio::time::timeout(
+        Duration::ZERO,
+        writer.handle(Request::Faucet(A, 0), UtcMicros::new(T0 + 1_000), REF),
+    )
+    .await;
+    assert!(dropped.is_err(), "dropped while it waited on the database");
+    let e = writer
+        .handle(Request::Faucet(A, 1), UtcMicros::new(T0 + 2_000), REF)
+        .await
+        .expect_err("a writer whose engine may be ahead of its journal takes no more requests");
+    assert!(e.is_stopped(), "{e}");
+}
+
+#[tokio::test]
+async fn a_writer_that_lost_its_lease_gives_no_reply_even_from_memory() {
+    let w = world().await;
+    let mut old = w.start("a").await;
+    handle(&mut old, Request::OpenAccount(A)).await;
+    handle(&mut old, Request::Faucet(A, 0)).await;
+    accepted(&mut old, place(A, 1, Side::Buy, 10_000_000, 1)).await;
+    tokio::time::sleep(PAST_LEASE).await;
+    let _new = w.start("b").await;
+    for request in [place(A, 1, Side::Buy, 10_000_000, 1), Request::Faucet(A, 0)] {
+        let e = old
+            .handle(request, UtcMicros::new(T0 + 5_000_000), REF)
+            .await
+            .expect_err("fenced");
+        assert!(e.is_fenced() || e.is_stopped(), "{e}");
+    }
+}
+
+#[tokio::test]
+async fn a_queued_request_gets_its_final_answer_from_the_outcome() {
+    let w = world().await;
+    let mut writer = w.start("a").await;
+    for account in [A, B] {
+        handle(&mut writer, Request::OpenAccount(account)).await;
+        handle(&mut writer, Request::Faucet(account, 0)).await;
+    }
+    let buy = accepted(&mut writer, place(A, 1, Side::Buy, 10_000_000, 10)).await;
+    accepted(&mut writer, place(B, 1, Side::Sell, 10_000_000, 4)).await;
+    writer
+        .seal(
+            UtcMicros::new(T0 + 60_000_000),
+            UtcMicros::new(T0 + 60_000_100),
+            REF,
+        )
+        .await
+        .expect("seal");
+    let queued = writer
+        .handle(
+            Request::Modify {
+                account: A,
+                order: buy,
+                price: Price::new(10_000_000),
+                lots: Lots::new(5),
+                expected: Lots::new(10),
+            },
+            UtcMicros::new(T0 + 60_000_150),
+            REF,
+        )
+        .await
+        .expect("queued");
+    assert_eq!(queued.answer.reply, Reply::Queued { order: buy });
+    let settled = writer
+        .outcome(UtcMicros::new(T0 + 60_000_200))
+        .await
+        .expect("outcome");
+    let records = writer.records().await.expect("records");
+    let at = |p: fbx_journal::Position| {
+        records
+            .iter()
+            .find(|r| r.position == p)
+            .expect("a record")
+            .body
+            .clone()
+    };
+    assert!(matches!(at(settled.outcome), Body::Outcome { .. }));
+    assert_eq!(settled.answers.len(), 1);
+    let last = &settled.answers[0];
+    assert_eq!(last.request.get(), queued.position.seq());
+    assert_eq!(last.account, A);
+    assert_eq!(last.answer.reply, Reply::Rejected(Reject::ChangedByFill));
+    assert!(matches!(
+        at(last.position),
+        Body::RequestRefused {
+            queued_at: Some(_),
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn a_write_reports_the_record_it_created_and_a_retry_the_same_one() {
+    let w = world().await;
+    let mut first = w.start("a").await;
+    handle(&mut first, Request::OpenAccount(A)).await;
+    handle(&mut first, Request::Faucet(A, 0)).await;
+    let request = place(A, 1, Side::Buy, 10_000_000, 1);
+    let placed = first
+        .handle(request, UtcMicros::new(T0 + 1_000), REF)
+        .await
+        .expect("placed");
+    let Reply::Accepted { order } = placed.answer.reply else {
+        panic!("accepted")
+    };
+    assert_eq!(u128::from(placed.position.seq()), order.get());
+    let retry = first
+        .handle(request, UtcMicros::new(T0 + 2_000), REF)
+        .await
+        .expect("retry");
+    assert_eq!(retry.position, placed.position);
+    drop(first);
+    tokio::time::sleep(PAST_LEASE).await;
+    let mut second = w.start("b").await;
+    let after = second
+        .handle(request, UtcMicros::new(T0 + 3_000), REF)
+        .await
+        .expect("retry after a restart");
+    assert_eq!(after, placed);
+}
+
+#[tokio::test]
+async fn a_journal_missing_a_balance_record_is_refused_at_restart() {
+    let w = world().await;
+    let mut writer = w.start("a").await;
+    handle(&mut writer, Request::OpenAccount(A)).await;
+    handle(&mut writer, Request::Faucet(A, 0)).await;
+    drop(writer);
+    tokio::time::sleep(PAST_LEASE).await;
+    w.forge(vec![(
+        Some(A),
+        Body::OrderAccepted {
+            client_id: 1,
+            side: Side::Buy,
+            price: Price::new(10_000_000),
+            lots: Lots::new(1),
+            tif: TimeInForce::GoodTillCancelled,
+            reference: REF,
+        },
+    )])
+    .await;
+    tokio::time::sleep(PAST_LEASE).await;
+    let db = JournalDb::connect(&w.writer_url, "b", LEASE)
+        .await
+        .expect("the lease is free");
+    let e = Writer::start(db, w.store.clone(), G1, UtcMicros::new(T0))
+        .await
+        .expect_err("an order with no balance record is not what the writer writes");
+    assert!(e.is_replay(), "{e}");
+}
+
+#[tokio::test]
+async fn a_journal_with_a_balance_record_the_writer_did_not_write_is_refused_at_restart() {
+    let w = world().await;
+    let mut writer = w.start("a").await;
+    handle(&mut writer, Request::OpenAccount(A)).await;
+    handle(&mut writer, Request::Faucet(A, 0)).await;
+    drop(writer);
+    tokio::time::sleep(PAST_LEASE).await;
+    w.forge(vec![(
+        Some(A),
+        Body::Balance {
+            asset: Asset::Usdt,
+            available: USDT_FAUCET_MICROS,
+            reserved: 0,
+        },
+    )])
+    .await;
+    tokio::time::sleep(PAST_LEASE).await;
+    let db = JournalDb::connect(&w.writer_url, "b", LEASE)
+        .await
+        .expect("the lease is free");
+    let e = Writer::start(db, w.store.clone(), G1, UtcMicros::new(T0))
+        .await
+        .expect_err(
+            "a second balance record that agrees with the engine but was never written by it",
+        );
+    assert!(e.is_replay(), "{e}");
 }
