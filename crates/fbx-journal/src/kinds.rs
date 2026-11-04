@@ -115,10 +115,15 @@ pub(crate) fn to_value(body: &Body) -> Option<Value> {
             Value::Object(map)
         }
         Body::Rotation { number } => json!({"number": number}),
-        Body::Snapshot { covers, digest } => json!({
+        Body::Snapshot {
+            covers,
+            digest,
+            format,
+        } => json!({
             "covers_gen": format!("{:032x}", covers.generation().get()),
             "covers_seq": covers.seq(),
             "digest": hex(digest),
+            "format": format,
         }),
         Body::Outcome {
             batch,
@@ -228,70 +233,73 @@ fn order_value(body: &Body) -> Option<Value> {
 }
 
 pub(crate) fn from_value(kind: &str, value: &Value) -> Option<Result<Body, JournalError>> {
-    let body = match kind {
-        "account_opened" => fields(value, &[]).map(|_| Body::AccountOpened),
-        "faucet_credit" => fields(value, &["btc_lots", "day", "usdt_micros"]).and_then(|f| {
-            Ok(Body::FaucetCredit {
-                day: u32::try_from(number(f, "day")?)
-                    .map_err(|e| JournalError::new("day out of range", e))?,
-                usdt_micros: number(f, "usdt_micros")?,
-                btc_lots: Lots::new(number(f, "btc_lots")?),
-            })
-        }),
-        "order_accepted" | "order_rejected" | "order_cancelled" | "order_modified"
-        | "order_replaced" | "order_expired" | "cancel_all" => {
-            return order_from_value(kind, value);
-        }
-        "balance" => fields(value, &["asset", "available", "reserved"]).and_then(|f| {
-            Ok(Body::Balance {
-                asset: match text(f, "asset")? {
-                    "usdt" => Asset::Usdt,
-                    "btc" => Asset::Btc,
-                    other => return Err(JournalError::new("unknown asset", other)),
-                },
-                available: amount(f, "available")?,
-                reserved: amount(f, "reserved")?,
-            })
-        }),
-        "request_queued" => {
-            request(value, &[]).map(|(order, request, _)| Body::RequestQueued { order, request })
-        }
-        "request_refused" => {
-            request(value, &["queued_at", "reason", "reference"]).and_then(|(order, request, f)| {
-                Ok(Body::RequestRefused {
-                    order,
-                    request,
-                    reason: reject(text(f, "reason")?)?,
-                    queued_at: optional_number(f, "queued_at")?,
-                    reference: optional_number(f, "reference")?.map(Price::new),
+    let body =
+        match kind {
+            "account_opened" => fields(value, &[]).map(|_| Body::AccountOpened),
+            "faucet_credit" => fields(value, &["btc_lots", "day", "usdt_micros"]).and_then(|f| {
+                Ok(Body::FaucetCredit {
+                    day: u32::try_from(number(f, "day")?)
+                        .map_err(|e| JournalError::new("day out of range", e))?,
+                    usdt_micros: number(f, "usdt_micros")?,
+                    btc_lots: Lots::new(number(f, "btc_lots")?),
                 })
-            })
-        }
-        "snapshot" => fields(value, &["covers_gen", "covers_seq", "digest"]).and_then(|f| {
-            Ok(Body::Snapshot {
-                covers: Position::new(
-                    Generation::new(parse_hex128(text(f, "covers_gen")?)?),
-                    number(f, "covers_seq")?,
-                ),
-                digest: parse_hex32(text(f, "digest")?)?,
-            })
-        }),
-        "rotation" => fields(value, &["number"]).and_then(|f| {
-            Ok(Body::Rotation {
-                number: number(f, "number")?,
-            })
-        }),
-        "outcome" => outcome(value),
-        "fill" => fields(value, &["fee", "lots", "order", "price"]).and_then(|f| {
-            Ok(Body::Fill {
-                order: number(f, "order")?,
-                lots: Lots::new(number(f, "lots")?),
-                price: Price::new(number(f, "price")?),
-                fee: number(f, "fee")?,
-            })
-        }),
-        _ => return None,
-    };
+            }),
+            "order_accepted" | "order_rejected" | "order_cancelled" | "order_modified"
+            | "order_replaced" | "order_expired" | "cancel_all" => {
+                return order_from_value(kind, value);
+            }
+            "balance" => fields(value, &["asset", "available", "reserved"]).and_then(|f| {
+                Ok(Body::Balance {
+                    asset: match text(f, "asset")? {
+                        "usdt" => Asset::Usdt,
+                        "btc" => Asset::Btc,
+                        other => return Err(JournalError::new("unknown asset", other)),
+                    },
+                    available: amount(f, "available")?,
+                    reserved: amount(f, "reserved")?,
+                })
+            }),
+            "request_queued" => request(value, &[])
+                .map(|(order, request, _)| Body::RequestQueued { order, request }),
+            "request_refused" => request(value, &["queued_at", "reason", "reference"]).and_then(
+                |(order, request, f)| {
+                    Ok(Body::RequestRefused {
+                        order,
+                        request,
+                        reason: reject(text(f, "reason")?)?,
+                        queued_at: optional_number(f, "queued_at")?,
+                        reference: optional_number(f, "reference")?.map(Price::new),
+                    })
+                },
+            ),
+            "snapshot" => fields(value, &["covers_gen", "covers_seq", "digest", "format"])
+                .and_then(|f| {
+                    Ok(Body::Snapshot {
+                        covers: Position::new(
+                            Generation::new(parse_hex128(text(f, "covers_gen")?)?),
+                            number(f, "covers_seq")?,
+                        ),
+                        digest: parse_hex32(text(f, "digest")?)?,
+                        format: u32::try_from(number(f, "format")?)
+                            .map_err(|e| JournalError::new("format out of range", e))?,
+                    })
+                }),
+            "rotation" => fields(value, &["number"]).and_then(|f| {
+                Ok(Body::Rotation {
+                    number: number(f, "number")?,
+                })
+            }),
+            "outcome" => outcome(value),
+            "fill" => fields(value, &["fee", "lots", "order", "price"]).and_then(|f| {
+                Ok(Body::Fill {
+                    order: number(f, "order")?,
+                    lots: Lots::new(number(f, "lots")?),
+                    price: Price::new(number(f, "price")?),
+                    fee: number(f, "fee")?,
+                })
+            }),
+            _ => return None,
+        };
     Some(body)
 }
 

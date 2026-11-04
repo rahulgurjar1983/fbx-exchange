@@ -342,11 +342,24 @@ impl Writer {
             Body::Snapshot {
                 covers: head.position,
                 digest: snapshot::digest(&bytes),
+                format: snapshot::FORMAT,
             },
         )?;
         self.commit(tx).await?;
         self.stopped = false;
         Ok(head.position)
+    }
+
+    /// Reads every snapshot the journal names and returns those whose object is missing,
+    /// unreadable, or not the bytes the journal names, with the reason (spec 1 Records 6,
+    /// "Drill"). Whether each named digest is the state it covers is checked by replay, so a
+    /// drill runs this after [`Writer::start_from_launch`].
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database or storage error.
+    pub async fn check_snapshots(&self) -> Result<Vec<(Position, String)>, WriterError> {
+        snapshot::check(&self.db, &self.store).await
     }
 
     /// The journal-named snapshots this writer's start passed over, newest first, with the

@@ -108,7 +108,13 @@ fn again(book: &mut Book, chain: &Chain, r: &Record, rest: &[Record]) -> Result<
             tx = Tx::new(recovered, r.time);
             tx.records.push(record);
         }
-        Body::Snapshot { .. } => {
+        Body::Snapshot { format, .. } => {
+            if *format != snapshot::FORMAT {
+                return Err(WriterError::replay(
+                    r.position,
+                    format!("no encoder for snapshot format {format}"),
+                ));
+            }
             let head = chain.head();
             let digest = snapshot::digest(&snapshot::encode(head, book)?);
             tx.push(
@@ -116,6 +122,7 @@ fn again(book: &mut Book, chain: &Chain, r: &Record, rest: &[Record]) -> Result<
                 Body::Snapshot {
                     covers: head.position,
                     digest,
+                    format: snapshot::FORMAT,
                 },
             )?;
         }

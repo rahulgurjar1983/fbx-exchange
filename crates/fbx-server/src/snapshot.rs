@@ -8,7 +8,8 @@ use crate::error::WriterError;
 use crate::replay::replay_after;
 use crate::writer::RULE_VERSION;
 
-const FORMAT: u32 = 1;
+/// The snapshot encoding this writer makes and can check.
+pub(crate) const FORMAT: u32 = 1;
 
 /// The writer's whole state at one journal position (spec 1 Records 6), encoded as CBOR (RFC
 /// 8949). Maps are ordered, so the same state always gives the same bytes.
@@ -59,10 +60,15 @@ pub(crate) async fn restore(db: &JournalDb, store: &SegmentStore) -> Result<Rest
         let Body::Snapshot {
             covers,
             digest: named_digest,
+            format,
         } = named.body
         else {
             continue;
         };
+        if format != FORMAT {
+            passed_over.push((covers, format!("format {format} has no decoder here")));
+            continue;
+        }
         if covers.seq().checked_add(1) != Some(named.position.seq()) {
             passed_over.push((
                 covers,
@@ -123,4 +129,37 @@ async fn load(
         after,
     )?;
     Ok(Ok((covers, chain, book)))
+}
+
+/// Every journal-named snapshot whose object is missing, unreadable or not the named bytes.
+pub(crate) async fn check(
+    db: &JournalDb,
+    store: &SegmentStore,
+) -> Result<Vec<(Position, String)>, WriterError> {
+    let mut found = Vec::new();
+    for named in db.snapshot_records().await?.into_iter().rev() {
+        let Body::Snapshot {
+            covers,
+            digest: named_digest,
+            ..
+        } = named.body
+        else {
+            continue;
+        };
+        match store.snapshot(covers).await? {
+            None => found.push((covers, "the object is missing".to_owned())),
+            Some(bytes) if digest(&bytes) != named_digest => {
+                found.push((
+                    covers,
+                    "the object's digest is not the one named".to_owned(),
+                ));
+            }
+            Some(bytes) => {
+                if let Err(e) = ciborium::from_reader::<Snapshot<Book>, _>(bytes.as_slice()) {
+                    found.push((covers, format!("unreadable: {e}")));
+                }
+            }
+        }
+    }
+    Ok(found)
 }

@@ -235,6 +235,8 @@ pub enum Body {
         covers: Position,
         /// The SHA-256 of the snapshot's bytes.
         digest: [u8; 32],
+        /// The snapshot encoding's version, so a replay knows which encoder made it.
+        format: u32,
     },
 }
 
