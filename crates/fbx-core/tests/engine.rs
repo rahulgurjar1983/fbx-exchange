@@ -656,7 +656,9 @@ fn random_run(seed: u64, steps: usize) -> (Engine, Vec<AccountId>, Vec<Input>, V
     for step in 0..steps {
         let account = accounts[rng.random_range(0..accounts.len())];
         let mine = engine.open_orders(account);
+        let draining = engine.queued_len() > 0 && !engine.is_sealed();
         let input = match rng.random_range(0..10) {
+            _ if draining && rng.random_bool(0.9) => Input::ApplyQueued(at()),
             0..=4 => Input::Place(
                 Place {
                     account,
@@ -792,31 +794,34 @@ fn a_queued_cancel_after_a_queued_replacement_cancels_the_replacement() {
 }
 
 #[test]
-fn a_new_request_waits_behind_the_queue_after_the_outcome() {
+fn nothing_runs_between_an_outcome_and_its_queued_requests() {
     let mut w = Writer::new();
     let buy = accepted(&w.place(A, 1, Side::Buy, 10_000_000, 4));
     w.seal();
     let (first, _) = w.modify(A, buy, 10_000_000, 2, 4);
     w.engine.outcome().expect("outcome");
-    let (second, answer) = w.cancel(A, buy);
     assert_eq!(
-        answer.reply,
-        Reply::Queued { order: buy },
-        "it does not overtake the queued modify"
+        w.cancel(A, buy).1.reply,
+        Reply::Rejected(Reject::OutcomePending)
     );
-    let mut queued = Vec::new();
-    loop {
-        let at = w.at();
-        let Some((request, answer)) = w.engine.apply_queued(at, REF) else {
-            break;
-        };
-        queued.push((request, answer.reply));
-    }
+    let at = w.at();
     assert_eq!(
-        queued,
-        vec![
-            (first, Reply::Modified { order: buy }),
-            (second, Reply::Cancelled { order: buy }),
-        ]
+        w.engine.cancel_all(A, at).reply,
+        Reply::Rejected(Reject::OutcomePending)
+    );
+    assert_eq!(
+        w.place(B, 9, Side::Buy, 10_000_000, 1).reply,
+        Reply::Rejected(Reject::OutcomePending),
+        "not even a request on another order"
+    );
+    let at = w.at();
+    assert_eq!(
+        w.engine.apply_queued(at, REF).map(|(s, a)| (s, a.reply)),
+        Some((first, Reply::Modified { order: buy }))
+    );
+    assert_eq!(
+        w.cancel(A, buy).1.reply,
+        Reply::Cancelled { order: buy },
+        "after the queue, as usual"
     );
 }
