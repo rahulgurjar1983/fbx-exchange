@@ -772,90 +772,130 @@ async fn each_fill_record_carries_the_fee_charged_and_a_restart_rebuilds_the_fee
     assert_eq!(second.engine().fee_account(), 8_000);
 }
 
+const SNAP: UtcMicros = UtcMicros::new(T0 + 3_600_000_000);
+
 async fn snapshot_after_a_session(w: &World) -> (Writer, fbx_journal::Position) {
     let mut writer = w.start("a").await;
     session(&mut writer).await;
-    let at = writer.snapshot().await.expect("snapshot");
+    let at = writer.snapshot(SNAP).await.expect("snapshot");
     (writer, at)
 }
 
+fn digest(bytes: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes).into()
+}
+
 #[tokio::test]
-async fn a_restart_loads_the_newest_snapshot_on_the_chain_and_replays_after_it() {
+async fn a_snapshot_is_named_in_the_journal_by_its_digest_right_after_the_state_it_covers() {
     let w = world().await;
-    let (mut first, at) = snapshot_after_a_session(&w).await;
+    let (writer, at) = snapshot_after_a_session(&w).await;
+    let records = writer.records().await.expect("records");
+    let last = records.last().expect("records");
+    let bytes = w.store.snapshot(at).await.expect("get").expect("there");
+    assert_eq!(last.position.seq(), at.seq() + 1);
     assert_eq!(
-        at,
-        first
-            .records()
-            .await
-            .expect("records")
-            .last()
-            .expect("records")
-            .position
+        last.body,
+        Body::Snapshot {
+            covers: at,
+            digest: digest(&bytes)
+        }
     );
     assert_eq!(w.store.snapshots().await.expect("list"), vec![at]);
+}
+
+#[tokio::test]
+async fn a_restart_loads_the_newest_snapshot_the_journal_names_and_replays_after_it() {
+    let w = world().await;
+    let (mut first, at) = snapshot_after_a_session(&w).await;
     accepted(&mut first, place(A, 9, Side::Buy, 10_000_000, 2)).await;
     let before = first.engine().clone();
     drop(first);
     tokio::time::sleep(PAST_LEASE).await;
     let second = w.start("b").await;
     assert_eq!(second.restored_from(), Some(at));
+    assert!(second.passed_over().is_empty());
     assert_eq!(second.engine(), &before);
 }
 
 #[tokio::test]
-async fn a_snapshot_is_the_same_bytes_whenever_it_is_taken_of_the_same_state() {
-    let w = world().await;
-    let (mut first, at) = snapshot_after_a_session(&w).await;
-    assert_eq!(first.snapshot().await.expect("again"), at);
-    let bytes = w.store.snapshot(at).await.expect("get").expect("there");
+async fn the_same_state_gives_the_same_snapshot_bytes_including_after_a_restore() {
+    let restored = world().await;
+    let (first, at) = snapshot_after_a_session(&restored).await;
     drop(first);
     tokio::time::sleep(PAST_LEASE).await;
-    let mut second = w.start("b").await;
+    let mut second = restored.start("b").await;
     assert_eq!(second.restored_from(), Some(at));
+    let next = second
+        .snapshot(UtcMicros::new(SNAP.get() + 1))
+        .await
+        .expect("snapshot");
+    let straight = world().await;
+    let (mut never, at_too) = snapshot_after_a_session(&straight).await;
+    assert_eq!(at_too, at);
+    let next_too = never
+        .snapshot(UtcMicros::new(SNAP.get() + 1))
+        .await
+        .expect("snapshot");
+    assert_eq!(next_too, next);
     assert_eq!(
-        second
-            .snapshot()
-            .await
-            .expect("a restored writer snapshots the same state"),
-        at
-    );
-    assert_eq!(
-        w.store.snapshot(at).await.expect("get").expect("there"),
-        bytes
+        restored.store.snapshot(next).await.expect("get"),
+        straight.store.snapshot(next).await.expect("get"),
+        "a restored writer's state encodes to the bytes of one that never restarted"
     );
 }
 
 #[tokio::test]
-async fn a_snapshot_whose_hash_is_not_on_the_chain_is_passed_over() {
+async fn a_snapshot_object_the_journal_does_not_name_is_never_used() {
     let w = world().await;
     let other = world().await;
     let mut theirs = other.start("a").await;
     handle(&mut theirs, Request::OpenAccount(AccountId::new(4))).await;
     session(&mut theirs).await;
-    let at = theirs.snapshot().await.expect("snapshot");
+    let at = theirs.snapshot(SNAP).await.expect("snapshot");
     drop(theirs);
     let mut mine = w.start("a").await;
     handle(&mut mine, Request::OpenAccount(AccountId::new(3))).await;
     session(&mut mine).await;
-    let records = mine.records().await.expect("records");
-    let same = records
-        .iter()
-        .find(|r| r.position == at)
-        .expect("the same position in both journals");
-    assert_eq!(same.position, at);
     let foreign = other.store.snapshot(at).await.expect("get").expect("there");
     w.store.put_snapshot(at, &foreign).await.expect("put");
     let before = mine.engine().clone();
     drop(mine);
     tokio::time::sleep(PAST_LEASE).await;
     let restarted = w.start("b").await;
-    assert_eq!(
-        restarted.restored_from(),
-        None,
-        "another journal's snapshot at the same position has another hash"
-    );
+    assert_eq!(restarted.restored_from(), None);
     assert_eq!(restarted.engine(), &before);
+}
+
+#[tokio::test]
+async fn a_named_snapshot_that_is_missing_is_passed_over_reported_and_an_older_one_used() {
+    let w = world().await;
+    let (mut first, at) = snapshot_after_a_session(&w).await;
+    accepted(&mut first, place(A, 9, Side::Buy, 10_000_000, 2)).await;
+    let tail = first
+        .records()
+        .await
+        .expect("records")
+        .last()
+        .expect("records")
+        .position;
+    let before = first.engine().clone();
+    drop(first);
+    tokio::time::sleep(PAST_LEASE).await;
+    w.forge(vec![(
+        None,
+        Body::Snapshot {
+            covers: tail,
+            digest: [7; 32],
+        },
+    )])
+    .await;
+    tokio::time::sleep(PAST_LEASE).await;
+    let second = w.start("b").await;
+    assert_eq!(second.restored_from(), Some(at));
+    assert_eq!(second.passed_over().len(), 1);
+    assert_eq!(second.passed_over()[0].0, tail);
+    assert_eq!(second.engine(), &before);
 }
 
 #[tokio::test]

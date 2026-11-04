@@ -833,6 +833,10 @@ fn engine_bodies(published: &[Record]) -> Vec<Body> {
         },
     ];
     bodies.extend(after_the_seal(buy, sell, batch, queued, replacement));
+    bodies.push(Body::Snapshot {
+        covers: published[published.len() - 2].position,
+        digest: [0xab; 32],
+    });
     bodies
 }
 
