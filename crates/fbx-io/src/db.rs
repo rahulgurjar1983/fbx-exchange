@@ -1,0 +1,313 @@
+use std::time::Duration;
+
+use fbx_journal::{Checkpoint, Generation, Position, Record, RecordHash, Segment, SegmentKey};
+use tokio_postgres::{Client, GenericClient, NoTls};
+
+use crate::error::IoError;
+
+mod embedded {
+    refinery::embed_migrations!("migrations");
+}
+
+/// The default bound on every writer transaction (spec 1 Records 3).
+///
+/// It keeps a stalled old writer from holding up a takeover for long. A session can lower or
+/// lift its own default, so a takeover also ends any writer session that holds the lease row
+/// for more than 5 seconds.
+pub const TRANSACTION_TIMEOUT: &str = "2s";
+
+/// The bound on the one transaction that takes the lease.
+///
+/// It may wait for in-flight writer transactions; after [`BLOCKER_GRACE`] it ends the writer
+/// sessions that block it and are older than [`TRANSACTION_TIMEOUT`].
+pub const ACQUIRE_TIMEOUT: &str = "8s";
+
+/// How long a takeover waits for blocking writer transactions before ending them.
+pub const BLOCKER_GRACE: Duration = Duration::from_secs(5);
+
+/// Creates the schema and the writer role in the database `admin` is connected to.
+///
+/// The role may only read journal and segment rows and call the journal's functions, which
+/// check the lease and the chain inside the database; it cannot write any table itself.
+/// Names are quoted, so any database or role name works.
+///
+/// # Errors
+///
+/// Fails if a statement or migration fails.
+pub async fn install(admin: &mut Client, role: &str, password: &str) -> Result<(), IoError> {
+    embedded::migrations::runner()
+        .run_async(admin)
+        .await
+        .map_err(IoError::migration)?;
+    let exists = admin
+        .query_opt("SELECT 1 FROM pg_roles WHERE rolname = $1", &[&role])
+        .await?
+        .is_some();
+    if exists {
+        return Err(IoError::invalid(
+            "the writer role already exists; install makes its own, so it holds nothing else",
+        ));
+    }
+    let row = admin
+        .query_one(
+            "SELECT format('CREATE ROLE %I LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT \
+                            NOREPLICATION NOBYPASSRLS PASSWORD %L', $1::text, $2::text),
+                    format('ALTER ROLE %I SET transaction_timeout = %L', $1::text, $3::text),
+                    format('GRANT CONNECT ON DATABASE %I TO %I', current_database(), $1::text),
+                    format('GRANT SELECT ON public.journal, public.segment TO %I', $1::text),
+                    format('GRANT EXECUTE ON FUNCTION public.fbx_acquire(text, bigint), \
+                            public.fbx_renew(bigint, bigint), public.fbx_append(bigint, text[]), \
+                            public.fbx_define_segment(bigint, bigint, bigint) TO %I', $1::text)",
+            &[&role, &password, &TRANSACTION_TIMEOUT],
+        )
+        .await?;
+    for i in 0..row.len() {
+        let sql: String = row.get(i);
+        admin.batch_execute(&sql).await?;
+    }
+    Ok(())
+}
+
+/// The journal's database, held by one writer under a lease with an epoch (spec 1 Records 3).
+///
+/// Every write goes through a database function that first reads the lease row `FOR SHARE`
+/// and checks, by the database's clock after any wait, that it shows this writer's epoch and is
+/// unexpired; a takeover's update of that row therefore waits for every such transaction to
+/// end. The same functions check, from the lines themselves, that records continue the chain.
+/// A call that finds the lease lost fails with [`IoError::is_fenced`], and the writer must
+/// stop.
+#[derive(Debug)]
+pub struct JournalDb {
+    client: Client,
+    epoch: i64,
+    ttl_ms: i64,
+}
+
+impl JournalDb {
+    /// Connects and takes the lease for `ttl`, at the next epoch, if the current lease has
+    /// expired.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`IoError::is_held`] if another writer's lease is live, or on a database
+    /// error.
+    pub async fn connect(url: &str, holder: &str, ttl: Duration) -> Result<Self, IoError> {
+        let (client, connection) = tokio_postgres::connect(url, NoTls).await?;
+        tokio::spawn(connection);
+        let ttl_ms =
+            i64::try_from(ttl.as_millis()).map_err(|_e| IoError::invalid("lease too long"))?;
+        let (watch, watch_connection) = tokio_postgres::connect(url, NoTls).await?;
+        tokio::spawn(watch_connection);
+        client
+            .batch_execute(&format!("SET transaction_timeout = '{ACQUIRE_TIMEOUT}'"))
+            .await?;
+        let pid: i32 = client
+            .query_one("SELECT pg_backend_pid()", &[])
+            .await?
+            .get(0);
+        let params: [&(dyn tokio_postgres::types::ToSql + Sync); 2] = [&holder, &ttl_ms];
+        let acquire = client.query_one("SELECT fbx_acquire($1, $2)", &params);
+        let end_blockers = async {
+            tokio::time::sleep(BLOCKER_GRACE).await;
+            loop {
+                if let Err(e) = end_stale_blockers(&watch, pid).await {
+                    return e;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        };
+        let epoch: i64 = tokio::select! {
+            row = acquire => row.map_err(IoError::from_database)?.get(0),
+            failed = end_blockers => return Err(failed),
+        };
+        client.batch_execute("RESET transaction_timeout").await?;
+        Ok(Self {
+            client,
+            epoch,
+            ttl_ms,
+        })
+    }
+
+    /// This writer's epoch.
+    #[must_use]
+    pub const fn epoch(&self) -> i64 {
+        self.epoch
+    }
+
+    /// Extends the lease by its length from now.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`IoError::is_fenced`] if the lease has expired or been taken over.
+    pub async fn renew(&mut self) -> Result<(), IoError> {
+        self.client
+            .execute("SELECT fbx_renew($1, $2)", &[&self.epoch, &self.ttl_ms])
+            .await
+            .map_err(IoError::from_database)?;
+        Ok(())
+    }
+
+    /// Writes records at the end of the journal in one transaction, under the lease.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`IoError::is_fenced`] if the lease is lost, and with
+    /// [`IoError::is_chain_break`] unless each record follows the one before by number and
+    /// hash, keeps its generation (a recovery starts a new one from the tail), and an empty
+    /// journal starts with the launch record.
+    pub async fn append(&mut self, records: &[Record]) -> Result<(), IoError> {
+        let lines = records
+            .iter()
+            .map(Record::to_line)
+            .collect::<Result<Vec<_>, _>>()?;
+        self.client
+            .execute("SELECT fbx_append($1, $2)", &[&self.epoch, &lines])
+            .await
+            .map_err(IoError::from_database)?;
+        Ok(())
+    }
+
+    /// The journal's last record, or `None` if it is empty.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error or a malformed row.
+    pub async fn tail(&self) -> Result<Option<Checkpoint>, IoError> {
+        tail(&self.client).await
+    }
+
+    /// Defines the segment of records `first` to `last` under the lease, before any upload
+    /// (spec 1 Records 3, archive protocol): its row is committed, and its bytes come only
+    /// from the journal rows, so any writer makes the same object.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`IoError::is_fenced`] if the lease is lost, with
+    /// [`IoError::is_chain_break`] unless the segment starts right after the last defined one
+    /// (or at the journal's first record) and holds every record in it in one generation, and
+    /// on a database error, including when the segment is already defined.
+    pub async fn define_segment(&mut self, first: u64, last: u64) -> Result<Segment, IoError> {
+        let txn = self.client.transaction().await?;
+        txn.execute(
+            "SELECT fbx_define_segment($1, $2, $3)",
+            &[&self.epoch, &seq_param(first)?, &seq_param(last)?],
+        )
+        .await
+        .map_err(IoError::from_database)?;
+        let segment = build(&txn, first, last).await?;
+        txn.commit().await?;
+        Ok(segment)
+    }
+
+    /// Rebuilds the defined segment starting at `first` from its rows.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error, or if the rows no longer give the defined last number and
+    /// end hash.
+    pub async fn segment(&self, first: u64) -> Result<Option<Segment>, IoError> {
+        let Some(row) = self
+            .client
+            .query_opt(
+                "SELECT last, end_hash FROM segment WHERE first = $1",
+                &[&seq_param(first)?],
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        let last = seq_value(row.get(0))?;
+        let segment = build(&self.client, first, last).await?;
+        let end_hash: &[u8] = row.get(1);
+        if segment.last() != last || segment.end_hash().as_bytes().as_slice() != end_hash {
+            return Err(IoError::chain_break(format!(
+                "segment {first} no longer matches its rows"
+            )));
+        }
+        Ok(Some(segment))
+    }
+
+    /// The keys of every defined segment, in order.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error or a malformed row.
+    pub async fn segments(&self) -> Result<Vec<SegmentKey>, IoError> {
+        self.client
+            .query("SELECT generation, first FROM segment ORDER BY first", &[])
+            .await?
+            .iter()
+            .map(|r| Ok(SegmentKey::new(generation(r.get(0))?, seq_value(r.get(1))?)))
+            .collect()
+    }
+}
+
+async fn end_stale_blockers(watch: &Client, waiter: i32) -> Result<(), IoError> {
+    watch
+        .execute(
+            "SELECT pg_terminate_backend(a.pid)
+             FROM unnest(pg_blocking_pids($1)) AS b(pid)
+             JOIN pg_stat_activity a ON a.pid = b.pid
+             WHERE a.usename = current_user
+               AND a.xact_start < clock_timestamp() - $2::text::interval",
+            &[&waiter, &TRANSACTION_TIMEOUT],
+        )
+        .await?;
+    Ok(())
+}
+
+async fn tail(client: &impl GenericClient) -> Result<Option<Checkpoint>, IoError> {
+    client
+        .query_opt(
+            "SELECT seq, generation, hash FROM journal ORDER BY seq DESC LIMIT 1",
+            &[],
+        )
+        .await?
+        .map(|r| {
+            let hash: &[u8] = r.get(2);
+            Ok(Checkpoint::new(
+                Position::new(generation(r.get(1))?, seq_value(r.get(0))?),
+                RecordHash::from_bytes(
+                    hash.try_into()
+                        .map_err(|_e| IoError::invalid("a hash is not 32 bytes"))?,
+                ),
+            ))
+        })
+        .transpose()
+}
+
+async fn build(client: &impl GenericClient, first: u64, last: u64) -> Result<Segment, IoError> {
+    let rows = client
+        .query(
+            "SELECT line FROM journal WHERE seq BETWEEN $1 AND $2 ORDER BY seq",
+            &[&seq_param(first)?, &seq_param(last)?],
+        )
+        .await?;
+    let records = rows
+        .iter()
+        .map(|r| Record::parse_line(r.get(0)))
+        .collect::<Result<Vec<_>, _>>()?;
+    let complete = records.first().map(|r| r.position.seq()) == Some(first)
+        && records.last().map(|r| r.position.seq()) == Some(last);
+    if !complete {
+        return Err(IoError::chain_break(format!(
+            "records {first} to {last} are not all present"
+        )));
+    }
+    Ok(Segment::cut(&records)?)
+}
+
+fn seq_param(seq: u64) -> Result<i64, IoError> {
+    i64::try_from(seq).map_err(|_e| IoError::invalid("a sequence number above i64::MAX"))
+}
+
+fn seq_value(seq: i64) -> Result<u64, IoError> {
+    u64::try_from(seq).map_err(|_e| IoError::invalid("a negative sequence number"))
+}
+
+fn generation(bytes: &[u8]) -> Result<Generation, IoError> {
+    let raw: [u8; 16] = bytes
+        .try_into()
+        .map_err(|_e| IoError::invalid("a generation is not 16 bytes"))?;
+    Ok(Generation::new(u128::from_be_bytes(raw)))
+}

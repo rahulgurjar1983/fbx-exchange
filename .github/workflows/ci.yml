@@ -13,6 +13,20 @@ jobs:
   check:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:17.6
+        env:
+          POSTGRES_PASSWORD: fbxtest
+        ports:
+          - 55432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      FBX_TEST_DATABASE_URL: postgres://postgres:fbxtest@127.0.0.1:55432/postgres
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@master
@@ -28,7 +42,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@v2
         with:
-          tool: cargo-audit,cargo-hack,cargo-udeps
+          tool: cargo-audit,cargo-deny,cargo-hack,cargo-udeps
       - name: rustfmt
         run: cargo +1.96.0 fmt --all --check
       - name: clippy
@@ -49,6 +63,8 @@ jobs:
         run: cargo +nightly-2026-08-04 udeps --workspace --all-targets --locked
       - name: cargo-audit
         run: cargo audit --deny warnings
+      - name: cargo-deny (one version of each crate, licences, sources)
+        run: cargo deny check
       - name: spec checks
         run: |
           python3 check/clearing_cases.py

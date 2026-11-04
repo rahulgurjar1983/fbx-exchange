@@ -1,0 +1,20 @@
+[graph]
+targets = ["x86_64-unknown-linux-gnu"]
+all-features = true
+
+[bans]
+multiple-versions = "deny"
+wildcards = "deny"
+allow-wildcard-paths = true
+skip = [
+    { crate = "syn@2.0.119", reason = "serde_derive 1.0.229 builds with syn 3; tokio-macros, postgres-derive and refinery-macros still build with syn 2. Both are compile-time only." },
+]
+
+[advisories]
+yanked = "deny"
+
+[licenses]
+allow = ["Apache-2.0", "MIT", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.0"]
+
+[licenses.private]
+ignore = true
