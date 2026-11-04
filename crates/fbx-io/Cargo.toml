@@ -11,6 +11,9 @@ workspace = true
 
 [dependencies]
 fbx-journal = { path = "../fbx-journal" }
+refinery = { version = "0.8", features = ["tokio-postgres"] }
+tokio = { version = "1", features = ["rt"] }
+tokio-postgres = "0.7"
 
 [dev-dependencies]
 fbx-core = { path = "../fbx-core" }

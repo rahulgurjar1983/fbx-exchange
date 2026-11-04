@@ -714,7 +714,10 @@ counsel reviews it before any licence application.
   guideline's `warn`, so a lint stops a plain local `cargo build`, `cargo clippy` or
   `cargo doc`, not only CI. CI's clippy run over all targets and its doc run also fail on
   any other warning, and CI runs rustfmt, cargo-audit, cargo-udeps and cargo-hack. `unsafe`
-  is forbidden.
+  is forbidden. One lint is moved, not dropped (2026-11-05, for Rahul's review at milestone 2):
+  `clippy::multiple_crate_versions` is allowed because no async stack builds with one version
+  of every crate, and `cargo deny check` (bans at `deny`, for the Linux target) enforces the
+  same rule instead, with each exception named in `deny.toml` with its reason.
 - Edition 2024; mimalloc in binaries.
 - Errors are structs per crate (M-ERRORS-CANONICAL-STRUCTS); binaries may use anyhow.
 - Logs go through `tracing` with message templates and `component.operation.state` event names.
@@ -725,7 +728,9 @@ counsel reviews it before any licence application.
   and the reference price come in as inputs, which is what makes replay exact.
 - Identity uses an existing identity server, Ory Kratos or Keycloak, chosen in the first PR.
 - Tests run in two places:
-    - Every PR: local Postgres, and MinIO with Object Lock in place of S3. Target under 15
+    - Every PR: local Postgres 17, and MinIO with Object Lock in place of S3. MinIO stopped
+      publishing images in October 2025 and is archived, so its last release,
+      `RELEASE.2025-10-15T17-29-55Z`, is built from source. Target under 15
       minutes on GitHub-hosted runners, measured from the first PR.
     - Nightly: the real AWS services, reached with short-lived GitHub OIDC credentials, using a
       test bucket with 1-day retention so test objects expire.
