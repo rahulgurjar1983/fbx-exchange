@@ -34,6 +34,8 @@ jobs:
         run: cargo +1.96.0 doc --workspace --no-deps --locked
         env:
           RUSTDOCFLAGS: -D warnings
+      - name: lints stop a plain local build
+        run: python3 check/lints_deny.py
       - name: test
         run: cargo +1.96.0 test --workspace --locked
       - name: seal speed (Done when 9, core alone)
