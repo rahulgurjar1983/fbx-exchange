@@ -463,9 +463,13 @@ fn a_batch_cannot_seal_before_the_last_outcome() {
     let mut w = Writer::new();
     w.seal();
     let at = w.at();
-    assert!(w.engine.seal(BatchId::new(at.get()), REF).is_err());
-    assert!(w.engine.outcome().is_ok());
-    assert!(w.engine.outcome().is_err(), "one outcome per sealed batch");
+    w.engine
+        .seal(BatchId::new(at.get()), REF)
+        .expect_err("the last batch has no outcome yet");
+    w.engine.outcome().expect("the outcome");
+    w.engine
+        .outcome()
+        .expect_err("one outcome per sealed batch");
 }
 
 #[test]
