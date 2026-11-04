@@ -1,4 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::process::Command;
 
 use fbx_core::{AccountId, BatchId, Lots, Order, OrderId, Outcome, Price, Rotation, Seq};
 use serde::Deserialize;
@@ -16,10 +18,47 @@ struct Vector {
     winners: Vec<u128>,
 }
 
+const HASH_SEEDS: [&str; 3] = ["0", "1", "4242"];
+
+fn generate(user: &str, hash_seed: &str) -> String {
+    let out = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "vectors-{}-{user}-{hash_seed}.json",
+        std::process::id()
+    ));
+    if out.exists() {
+        std::fs::remove_file(&out).expect("an old vectors file can be removed");
+    }
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../check/gen_vectors.py");
+    let status = Command::new("python3")
+        .arg(script)
+        .arg("--out")
+        .arg(&out)
+        .env("PYTHONHASHSEED", hash_seed)
+        .status()
+        .expect("python3 runs");
+    assert!(
+        status.success(),
+        "{script} --out {} failed: {status}",
+        out.display()
+    );
+    let text = std::fs::read_to_string(&out).expect("the generator wrote its vectors");
+    std::fs::remove_file(&out).expect("the vectors file can be removed after reading");
+    text
+}
+
 fn load() -> Vec<Vector> {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../check/vectors.json");
-    let text = std::fs::read_to_string(path).expect("check/vectors.json is readable");
-    serde_json::from_str(&text).expect("check/vectors.json parses")
+    serde_json::from_str(&generate("rust", HASH_SEEDS[0])).expect("the vectors parse")
+}
+
+#[test]
+fn the_python_vectors_do_not_depend_on_the_process() {
+    let first = generate("process", HASH_SEEDS[0]);
+    for hash_seed in &HASH_SEEDS[1..] {
+        assert!(
+            generate("process", hash_seed) == first,
+            "PYTHONHASHSEED={hash_seed} changed the vectors"
+        );
+    }
 }
 
 #[test]

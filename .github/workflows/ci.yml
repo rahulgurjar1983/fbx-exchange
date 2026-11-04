@@ -22,6 +22,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: nightly-2026-08-04
+      - uses: actions/setup-python@v6
+        with:
+          python-version: 3.14.10
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@v2
         with:
@@ -51,4 +54,3 @@ jobs:
           python3 check/clearing_cases.py
           python3 check/fuzz_tie_price.py
           python3 check/fuzz_unfilled.py
-          python3 check/gen_vectors.py --check
