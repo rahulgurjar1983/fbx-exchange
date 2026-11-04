@@ -1,4 +1,4 @@
-//! Records, the hash chain, segments and the active-chain walk (spec 1 Records 2, 3 and 5).
+#![doc = "Records, the hash chain, segments and the active-chain walk (spec 1 Records 2, 3 and 5)."]
 
 use std::collections::BTreeMap;
 
@@ -518,4 +518,33 @@ fn overlapping_segments_stop_the_walk() {
     let w = walk(&s, from);
     assert_eq!(w.stop, Stop::Overlap(key(G1, 1), key(G1, 5)));
     assert_eq!(w.end, from);
+}
+
+#[test]
+fn a_branch_at_the_starting_checkpoint_reports_its_segment_as_partial() {
+    let (_, g1) = build(30);
+    let g2 = recovered(&g1[14], G2, vec![], 9_000_000, 5);
+    let mut s = store(&g1, 10);
+    s.extend(store(&g2, 10));
+    let from = Checkpoint::new(g1[14].position, g1[14].hash().expect("hash"));
+    let w = walk(&s, from);
+    assert_eq!(seqs(&w.records), seqs(&g2));
+    assert_eq!(w.partial, vec![(key(G1, 11), 15)]);
+    assert_eq!(w.unreached, vec![key(G1, 21)]);
+}
+
+#[test]
+fn a_recovery_naming_another_parent_is_refused_even_as_the_first_record_read() {
+    let (_, g1) = build(10);
+    let h5 = g1[4].hash().expect("hash");
+    let impostor = Checkpoint::new(Position::new(G2, 5), h5);
+    let (_, recovery) =
+        Chain::recover(G1, impostor, vec![], UtcMicros::new(T0 + 9_000_000)).expect("recover");
+    assert_eq!(recovery.position, Position::new(G1, 6));
+    let mut s = store(&g1[..5], 5);
+    s.extend(store(&[recovery], 1));
+    let from = Checkpoint::new(g1[4].position, h5);
+    let w = walk(&s, from);
+    assert_eq!(w.stop, Stop::Mismatch(key(G1, 6)));
+    assert!(w.records.is_empty());
 }
