@@ -43,6 +43,23 @@ def commitment(state):
     return hashlib.sha256(encode(state)).hexdigest()
 
 
+def move_to_another_holder(state):
+    orders = state["orders"]
+    o = next(o for o in orders if sum(x["account"] == o["account"] for x in orders) > 1)
+    o["account"] = next(x["account"] for x in orders if x["account"] != o["account"])
+
+
+def shift_batch_seq(state):
+    state["orders"][0]["batch"]["seq"] += 1
+
+
+def order_ids_in_encoding(state):
+    enc = encode(state)
+    n = int.from_bytes(enc[-4 - 73 * len(state["orders"]):][:4], "big")
+    blocks = enc[len(enc) - 73 * n:]
+    return [blocks[i * 73:i * 73 + 16].hex() for i in range(n)]
+
+
 def swap_seqs(state):
     a, b = state["orders"][0], state["orders"][1]
     a["seq"], b["seq"] = b["seq"], a["seq"]
@@ -73,10 +90,15 @@ def main():
     base = next(v["state"] for v in vectors if len(v["state"]["orders"]) >= 2 and v["state"]["reference"] is not None)
     mutations = {
         "batch seq": lambda s: s["batch"].update(seq=s["batch"]["seq"] + 1),
+        "batch generation": lambda s: s["batch"].update(generation="ee" * 16),
         "scheduled time": lambda s: s.update(scheduled_us=s["scheduled_us"] + 1),
         "rule version": lambda s: s.update(rule_version=s["rule_version"] + 1),
         "reference absent": lambda s: s.update(reference=None),
+        "reference price": lambda s: s.update(reference=s["reference"] + 1),
         "rotation number": lambda s: s["rotation"].update({k: n + 1 for k, n in s["rotation"].items()}),
+        "order id upper half": lambda s: s["orders"][0].update(id=f"{int(s['orders'][0]['id'], 16) ^ (1 << 100):032x}"),
+        "order account, same holders": move_to_another_holder,
+        "order batch sequence": shift_batch_seq,
         "order price": lambda s: s["orders"][0].update(price=s["orders"][0]["price"] + 1),
         "order lots": lambda s: s["orders"][0].update(lots=s["orders"][0]["lots"] + 1),
         "order side": lambda s: s["orders"][0].update(side="sell" if s["orders"][0]["side"] == "buy" else "buy"),
@@ -90,6 +112,13 @@ def main():
         same = commitment(state) == commitment(base)
         fails += same
         print(f"{'FAIL' if same else 'PASS'} changing {name} changes C")
+    swapped = copy.deepcopy(base)
+    swap_seqs(swapped)
+    before, after = order_ids_in_encoding(base), order_ids_in_encoding(swapped)
+    a, b = base["orders"][0]["id"], base["orders"][1]["id"]
+    ok = before.index(a) > before.index(b) and after.index(a) < after.index(b) or before.index(a) < before.index(b) and after.index(a) > after.index(b)
+    fails += not ok
+    print(f"{'PASS' if ok else 'FAIL'} swapping two sequence numbers swaps those orders' places in the encoding")
     shuffled = copy.deepcopy(base)
     shuffled["orders"].reverse()
     same = commitment(shuffled) == commitment(base)

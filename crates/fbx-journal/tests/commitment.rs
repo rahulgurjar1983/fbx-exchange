@@ -203,13 +203,61 @@ fn flip_batch_generation(o: &mut SealedOrder) {
     );
 }
 
+fn move_to_another_holder(orders: &[SealedOrder]) -> Vec<SealedOrder> {
+    let mut moved = orders.to_vec();
+    let i = (0..moved.len())
+        .find(|&i| {
+            moved
+                .iter()
+                .filter(|o| o.order.account == moved[i].order.account)
+                .count()
+                > 1
+        })
+        .expect("an account with two orders");
+    let other = moved
+        .iter()
+        .map(|o| o.order.account)
+        .find(|a| *a != moved[i].order.account)
+        .expect("a second holder");
+    moved[i].order.account = other;
+    moved
+}
+
+fn shift_batch_seq(o: &mut SealedOrder) {
+    let seq = o.batch.seq() + 1;
+    o.batch = Position::new(o.batch.generation(), seq);
+    o.order.batch = BatchId::new(seq);
+}
+
+#[test]
+fn moving_an_order_between_existing_holders_changes_c() {
+    let v = base_vector();
+    let rot = rotation(&v.state);
+    let orders: Vec<SealedOrder> = v.state.orders.iter().map(sealed).collect();
+    let moved = move_to_another_holder(&orders);
+    let holders = |os: &[SealedOrder]| {
+        os.iter()
+            .map(|o| o.order.account)
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    assert_eq!(
+        holders(&orders),
+        holders(&moved),
+        "the holder set is unchanged"
+    );
+    assert_ne!(
+        state(&v.state, &rot, &orders).commitment().expect("hashes"),
+        state(&v.state, &rot, &moved).commitment().expect("hashes"),
+    );
+}
+
 #[test]
 fn every_order_field_changes_c() {
     let v = base_vector();
     let rot = rotation(&v.state);
     let orders: Vec<SealedOrder> = v.state.orders.iter().map(sealed).collect();
     let base = state(&v.state, &rot, &orders).commitment().expect("hashes");
-    let changes: [OrderChange; 5] = [
+    let changes: [OrderChange; 6] = [
         ("id upper half", |o| {
             o.order.id = OrderId::new(o.order.id.get() ^ (1 << 100));
         }),
@@ -221,6 +269,7 @@ fn every_order_field_changes_c() {
             o.order.lots = Lots::new(o.order.lots.get() + 1);
         }),
         ("batch generation", flip_batch_generation),
+        ("batch sequence", shift_batch_seq),
     ];
     for (name, change) in changes {
         let mut edited = orders.clone();
@@ -250,11 +299,6 @@ fn every_state_field_changes_c() {
     let number = rot.get(holder).expect("a holder's number");
     let mut other_rot = rot.clone();
     other_rot.open(holder, BatchId::new(number.get() + 1));
-    let new_account = AccountId::new(holder.get() ^ (1 << 90));
-    let mut moved = rot.clone();
-    moved.open(new_account, number);
-    let mut reowned = orders.clone();
-    reowned[0].order.account = new_account;
     let seq_swapped = swap_first_two_seqs(&orders);
 
     let changes = [
@@ -307,14 +351,6 @@ fn every_state_field_changes_c() {
             "rotation number",
             SealedState {
                 rotation: &other_rot,
-                ..s
-            },
-        ),
-        (
-            "order account",
-            SealedState {
-                rotation: &moved,
-                orders: &reowned,
                 ..s
             },
         ),
