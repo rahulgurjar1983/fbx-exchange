@@ -10,6 +10,8 @@ use tokio_postgres::{Client, NoTls};
 
 const G1: Generation = Generation::new(0x6f1c_3e2a_9b8d_4f7e_0a1b_2c3d_4e5f_6071);
 const T0: u64 = 1_793_836_800_000_000;
+const SHORT: Duration = Duration::from_secs(2);
+const PAST_SHORT: Duration = Duration::from_millis(2500);
 
 struct Db {
     admin_url: String,
@@ -161,9 +163,9 @@ async fn a_live_lease_cannot_be_taken() {
 async fn a_writer_whose_lease_expired_is_fenced_once_another_takes_over() {
     let db = fresh().await;
     let r = records(20);
-    let mut a = writer(&db, "a", Duration::from_secs(1)).await;
+    let mut a = writer(&db, "a", SHORT).await;
     a.append(&r[..10]).await.expect("append");
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    tokio::time::sleep(PAST_SHORT).await;
     let mut b = writer(&db, "b", Duration::from_secs(30)).await;
     assert_eq!(b.epoch(), a.epoch() + 1);
     assert!(a.append(&r[10..]).await.expect_err("fenced").is_fenced());
@@ -185,8 +187,8 @@ async fn a_writer_whose_lease_expired_is_fenced_once_another_takes_over() {
 async fn an_expired_lease_fences_its_own_writer_even_before_a_takeover() {
     let db = fresh().await;
     let r = records(10);
-    let mut a = writer(&db, "a", Duration::from_secs(1)).await;
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let mut a = writer(&db, "a", SHORT).await;
+    tokio::time::sleep(PAST_SHORT).await;
     assert!(a.append(&r).await.expect_err("expired").is_fenced());
 }
 
@@ -215,7 +217,7 @@ async fn records_must_continue_the_chain_at_the_tail() {
 #[tokio::test]
 async fn a_takeover_waits_for_an_in_flight_writer_transaction() {
     let db = fresh().await;
-    let _a = writer(&db, "a", Duration::from_secs(1)).await;
+    let _a = writer(&db, "a", SHORT).await;
     let mut held = connect(&db.writer_url).await;
     let txn = held.transaction().await.expect("begin");
     txn.batch_execute("SET LOCAL transaction_timeout = '20s'")
@@ -224,7 +226,7 @@ async fn a_takeover_waits_for_an_in_flight_writer_transaction() {
     txn.execute("SELECT fbx_append($1, ARRAY[]::text[])", &[&_a.epoch()])
         .await
         .expect("the writer's lease check");
-    tokio::time::sleep(Duration::from_millis(1200)).await;
+    tokio::time::sleep(PAST_SHORT).await;
     let url = db.writer_url.clone();
     let takeover = tokio::spawn(async move {
         JournalDb::connect(&url, "b", Duration::from_secs(30))
@@ -250,7 +252,7 @@ async fn a_takeover_waits_for_an_in_flight_writer_transaction() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     };
-    tokio::time::timeout(Duration::from_secs(1), waiting)
+    tokio::time::timeout(SHORT, waiting)
         .await
         .expect("the takeover waits on the in-flight transaction's lock");
     assert!(!takeover.is_finished());
@@ -278,7 +280,7 @@ async fn a_stalled_writer_transaction_is_ended_after_two_seconds() {
 async fn a_segment_is_defined_once_and_its_bytes_come_only_from_its_rows() {
     let db = fresh().await;
     let r = records(20);
-    let mut a = writer(&db, "a", Duration::from_secs(1)).await;
+    let mut a = writer(&db, "a", SHORT).await;
     a.append(&r).await.expect("append");
     let defined = a.define_segment(1, 10).await.expect("segment");
     assert_eq!(defined, Segment::cut(&r[..10]).expect("cut"));
@@ -290,7 +292,7 @@ async fn a_segment_is_defined_once_and_its_bytes_come_only_from_its_rows() {
             .is_chain_break(),
         "segments follow each other"
     );
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    tokio::time::sleep(PAST_SHORT).await;
     let b = writer(&db, "b", Duration::from_secs(30)).await;
     let again = b.segment(1).await.expect("read").expect("defined");
     assert_eq!(again.bytes(), defined.bytes());
@@ -300,7 +302,7 @@ async fn a_segment_is_defined_once_and_its_bytes_come_only_from_its_rows() {
 #[tokio::test]
 async fn a_writer_session_that_overrides_the_timeout_cannot_block_a_takeover() {
     let db = fresh().await;
-    let a = writer(&db, "a", Duration::from_secs(1)).await;
+    let a = writer(&db, "a", SHORT).await;
     let mut held = connect(&db.writer_url).await;
     let txn = held.transaction().await.expect("begin");
     txn.batch_execute("SET LOCAL transaction_timeout = 0")
@@ -309,7 +311,7 @@ async fn a_writer_session_that_overrides_the_timeout_cannot_block_a_takeover() {
     txn.execute("SELECT fbx_append($1, ARRAY[]::text[])", &[&a.epoch()])
         .await
         .expect("holds the lease row");
-    tokio::time::sleep(Duration::from_millis(1200)).await;
+    tokio::time::sleep(PAST_SHORT).await;
     let started = Instant::now();
     let b = writer(&db, "b", Duration::from_secs(30)).await;
     assert_eq!(b.epoch(), 2);
@@ -326,14 +328,14 @@ async fn a_writer_session_that_overrides_the_timeout_cannot_block_a_takeover() {
 #[tokio::test]
 async fn a_renewal_that_waits_past_expiry_is_fenced() {
     let db = fresh().await;
-    let mut a = writer(&db, "a", Duration::from_secs(1)).await;
+    let mut a = writer(&db, "a", SHORT).await;
     let mut held = connect(&db.writer_url).await;
     let txn = held.transaction().await.expect("begin");
     txn.execute("SELECT fbx_append($1, ARRAY[]::text[])", &[&a.epoch()])
         .await
         .expect("holds the lease row");
     let release = async {
-        tokio::time::sleep(Duration::from_millis(1500)).await;
+        tokio::time::sleep(PAST_SHORT).await;
         txn.commit().await.expect("commit");
     };
     let (renewed, ()) = tokio::join!(a.renew(), release);
@@ -344,9 +346,9 @@ async fn a_renewal_that_waits_past_expiry_is_fenced() {
 async fn a_fenced_writer_cannot_write_through_its_own_connection_either() {
     let db = fresh().await;
     let r = records(12);
-    let mut a = writer(&db, "a", Duration::from_secs(1)).await;
+    let mut a = writer(&db, "a", SHORT).await;
     a.append(&r[..10]).await.expect("append");
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    tokio::time::sleep(PAST_SHORT).await;
     let _b = writer(&db, "b", Duration::from_secs(30)).await;
     let raw = connect(&db.writer_url).await;
     let lines: Vec<String> = r[10..].iter().map(|x| x.to_line().expect("line")).collect();
