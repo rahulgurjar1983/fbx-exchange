@@ -16,6 +16,7 @@ tokio = { version = "1", features = ["macros", "rt", "time"] }
 tokio-postgres = "0.7"
 
 [dev-dependencies]
+aws-sdk-s3 = { version = "1.157.0", default-features = false, features = ["rt-tokio", "default-https-client", "http-1x", "behavior-version-latest"] }
 fbx-core = { path = "../fbx-core" }
 rand = "0.9"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
