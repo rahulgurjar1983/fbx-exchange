@@ -22,6 +22,12 @@ impl Collar {
         Self { basis_points }
     }
 
+    /// The collar's width either side of the reference, in hundredths of a percent.
+    #[must_use]
+    pub const fn basis_points(self) -> u64 {
+        self.basis_points
+    }
+
     fn exceeded(self, price: Price, reference: Price) -> Result<bool, ClearError> {
         let distance = u128::from(price.ticks().abs_diff(reference.ticks()))
             .checked_mul(10_000)

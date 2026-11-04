@@ -2,6 +2,13 @@
 #![deny(clippy::arithmetic_side_effects)]
 
 mod allocate;
+/// The writer's single sequence (spec 1 rule 4).
+///
+/// Every order, cancel, modify, seal and outcome goes in one order that decides everything.
+/// It holds balances, reserves, open orders and
+/// the rotation state, does no I/O and reads no clock: journal positions, days and reference
+/// prices come in as inputs, so a replay of the same inputs gives the same state.
+pub mod engine;
 mod error;
 mod outcome;
 mod price;
