@@ -16,13 +16,14 @@ market makers and retail traders, in a certification environment with test asset
 | Clearing rules ground truth | `python3 check/clearing_cases.py` | every line `PASS`, exit 0 |
 | Tie-break never moves the price | `python3 check/fuzz_tie_price.py` | `price changed by the tie-break: 0` |
 | Unfilled resting orders never move the price | `python3 check/fuzz_unfilled.py` | `moved the price through step 2: 0` |
-| Format, lints, tests (start PostgreSQL 17 first, as in `crates/fbx-io/README.md`) | `cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings && FBX_TEST_DATABASE_URL=postgres://postgres:fbxtest@127.0.0.1:55432/postgres cargo test --workspace --locked` | exit 0 |
+| Format, lints, tests (start PostgreSQL 17 and MinIO first and set the four `FBX_TEST_*` variables, as in `crates/fbx-io/README.md`) | `cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked` | exit 0 |
 | Rust gives the Python model's outcome on 2,500 seeded books, and the books are the same under `PYTHONHASHSEED` 0, 1 and 4242 | `cargo test --locked -p fbx-core --test clearing vectors` | `2 passed`, exit 0 |
 | The sealed-state commitment `C` matches its five published vectors, and changing any encoded field or the order of two orders changes it, in Python and in Rust | `python3 check/seal_commitment.py && cargo test --locked -p fbx-journal --test commitment` | every line `PASS`; `9 passed`, exit 0 |
 | Journal records are canonical JSON lines chained by SHA-256; segments check themselves; the active-chain walk follows recoveries and stops at gaps (spec 1 Records 2, 3, 5) | `python3 check/journal_lines.py && cargo test --locked -p fbx-journal --test chain` | every line `PASS`; `34 passed`, exit 0 |
 | The journal database enforces the lease and the chain itself: the writer role writes only through its functions, an old writer is fenced even on its own connection, a takeover waits for in-flight writers and ends any that hold the lease too long, segments are defined once from their rows (spec 1 Records 3) | start PostgreSQL 17 as in `crates/fbx-io/README.md`, then `FBX_TEST_DATABASE_URL=postgres://postgres:fbxtest@127.0.0.1:55432/postgres cargo test --locked -p fbx-io --test db` | `18 passed`, exit 0 |
+| Segments go to a write-once bucket once, with S3 checking their SHA-256; other bytes under a taken key are an integrity breach; a locked segment cannot be deleted; the acknowledged records are the unbroken run in the bucket, and a crash between defining and uploading loses and forks nothing (spec 1 Records 3) | start PostgreSQL 17 and MinIO as in `crates/fbx-io/README.md`, then `cargo test --locked -p fbx-io --test archive` with the four `FBX_TEST_*` variables set | `6 passed`, exit 0 |
 | One version of each crate (except the named `syn` skip), allowed licences, known sources | `cargo deny check` | `advisories ok, bans ok, licenses ok, sources ok` |
 | A lint stops a plain local build, not only CI | `python3 check/lints_deny.py` | exit 0, last line starts `PASS` |
 
-CI (`.github/workflows/ci.yml`) runs all of these, with PostgreSQL 17 as a service, plus
+CI (`.github/workflows/ci.yml`) runs all of these, with PostgreSQL 17 as a service and MinIO built from its last release, plus
 cargo-hack, cargo-udeps and cargo-audit on every pull request.

@@ -17,6 +17,8 @@ enum Kind {
     Database(tokio_postgres::Error),
     Migration(String),
     Invalid(&'static str),
+    IntegrityBreach(String),
+    Storage(String),
 }
 
 impl IoError {
@@ -24,6 +26,32 @@ impl IoError {
         Self {
             kind: Kind::ChainBreak(detail.to_string()),
         }
+    }
+
+    pub(crate) fn integrity_breach(detail: impl fmt::Display) -> Self {
+        Self {
+            kind: Kind::IntegrityBreach(detail.to_string()),
+        }
+    }
+
+    pub(crate) fn storage(e: impl std::error::Error) -> Self {
+        let mut detail = e.to_string();
+        let mut source = e.source();
+        while let Some(s) = source {
+            detail = format!("{detail}: {s}");
+            source = s.source();
+        }
+        Self {
+            kind: Kind::Storage(detail),
+        }
+    }
+
+    /// Stored data contradicts the journal: two different objects under one key, or a defined
+    /// segment's object with other bytes (spec 1 Records 3). Trading stops and the on-call is
+    /// paged.
+    #[must_use]
+    pub const fn is_integrity_breach(&self) -> bool {
+        matches!(self.kind, Kind::IntegrityBreach(_))
     }
 
     pub(crate) const fn invalid(reason: &'static str) -> Self {
@@ -81,6 +109,8 @@ impl fmt::Display for IoError {
             Kind::Database(e) => write!(f, "database: {e}"),
             Kind::Migration(e) => write!(f, "migration: {e}"),
             Kind::Invalid(reason) => write!(f, "invalid: {reason}"),
+            Kind::IntegrityBreach(detail) => write!(f, "integrity breach: {detail}"),
+            Kind::Storage(detail) => write!(f, "storage: {detail}"),
         }
     }
 }

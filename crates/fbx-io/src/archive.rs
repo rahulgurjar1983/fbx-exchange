@@ -1,0 +1,104 @@
+use fbx_journal::{Checkpoint, Position, Segment};
+
+use crate::db::JournalDb;
+use crate::error::IoError;
+use crate::store::SegmentStore;
+
+/// The writer's archive loop (spec 1 Records 3).
+///
+/// It defines segments under the lease and puts them in the primary bucket, in order, so the
+/// acknowledged records are exactly the unbroken run of segments in the bucket.
+#[derive(Debug, Clone)]
+pub struct Archiver {
+    acknowledged: Option<Checkpoint>,
+}
+
+impl Archiver {
+    /// Starts from what the bucket already holds: the unbroken run of defined segments whose
+    /// objects are present with the bytes their rows give.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`IoError::is_integrity_breach`] if a defined segment's key holds other
+    /// bytes, and on a database or storage error.
+    pub async fn reconcile(db: &JournalDb, store: &SegmentStore) -> Result<Self, IoError> {
+        let mut acknowledged = None;
+        let mut gap = false;
+        for key in db.segments().await? {
+            let segment = defined(db, key.first()).await?;
+            match store.get(key).await? {
+                Some(bytes) if bytes == segment.bytes() => {
+                    if !gap {
+                        acknowledged = Some(end(&segment));
+                    }
+                }
+                Some(_) => {
+                    return Err(IoError::integrity_breach(format!(
+                        "the object at {key} is not its defined segment"
+                    )));
+                }
+                None => gap = true,
+            }
+        }
+        Ok(Self { acknowledged })
+    }
+
+    /// The last acknowledged record: the end of the unbroken run in the bucket.
+    #[must_use]
+    pub const fn acknowledged(&self) -> Option<Checkpoint> {
+        self.acknowledged
+    }
+
+    /// Puts every defined segment not yet in the bucket, then defines and puts one segment of
+    /// the records after the last defined one, and returns the new acknowledged point. A put
+    /// that fails is retried with the same bytes on the next step; no later segment is put
+    /// before it.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`IoError::is_fenced`] if the lease is lost, with
+    /// [`IoError::is_integrity_breach`] if a key holds other bytes, and on a database or
+    /// storage error.
+    pub async fn step(
+        &mut self,
+        db: &mut JournalDb,
+        store: &SegmentStore,
+    ) -> Result<Option<Checkpoint>, IoError> {
+        let done = self.acknowledged.map_or(0, |c| c.position.seq());
+        let mut last_defined = 0;
+        for key in db.segments().await? {
+            let segment = defined(db, key.first()).await?;
+            last_defined = segment.last();
+            if segment.first() > done {
+                store.put(&segment).await?;
+                self.acknowledged = Some(end(&segment));
+            }
+        }
+        if let Some(tail) = db.tail().await?
+            && tail.position.seq() > last_defined
+        {
+            let first = if last_defined == 0 {
+                1
+            } else {
+                last_defined.saturating_add(1)
+            };
+            let segment = db.define_segment(first, tail.position.seq()).await?;
+            store.put(&segment).await?;
+            self.acknowledged = Some(end(&segment));
+        }
+        Ok(self.acknowledged)
+    }
+}
+
+async fn defined(db: &JournalDb, first: u64) -> Result<Segment, IoError> {
+    db.segment(first)
+        .await?
+        .ok_or_else(|| IoError::chain_break(format!("segment {first} is listed but not defined")))
+}
+
+fn end(segment: &Segment) -> Checkpoint {
+    Checkpoint::new(
+        Position::new(segment.key().generation(), segment.last()),
+        segment.end_hash(),
+    )
+}
