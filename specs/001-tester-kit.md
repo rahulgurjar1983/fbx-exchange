@@ -1,6 +1,6 @@
 # Spec 1, part 2: the tester kit
 
-Status: draft for Rahul, revised after Codex reviews 55 to 60. Date: 2026-11-04.
+Status: approved by Rahul 2026-11-04, after Codex reviews 55 to 60.
 
 ## Why
 
@@ -20,8 +20,8 @@ milestones 0 and 4).
 | Luck: hitting a rare case | the switchboard makes rare cases happen on cue (K3) | cases nobody thought of are not on it |
 
 The gaps are real. `prod-requirements.md` gains a row: outside makers and retail traders test
-in certification before real money (spec 5). Whether to add an earlier outside session is
-Rahul's call (open questions).
+in certification before real money (spec 5). Rahul decided against an earlier outside
+session (2026-11-04).
 
 ## Rules every harness follows
 
@@ -428,9 +428,9 @@ cards and this Done list in the same commit. Cut first: the optional fault scena
 K1 (Rahul writes notes by hand), then K5 (and card M3 with it). The seats, the crowd, K4,
 K6, K7 and the mandatory scenarios are not cut.
 
-## Open questions for Rahul
+## Decisions
 
-- Four seats (two retail, one maker, one auditor): right? An operator seat, running the
-  region-loss runbook, could come later.
-- Do you want one early outside session anyway, say one maker you know, before the order of
-  specs 2 to 5 is set? The kit cannot replace what a stranger notices.
+- Four seats (two retail, one maker, one auditor): Rahul, 2026-11-04: "Yes". An operator seat,
+  running the region-loss runbook, could come later.
+- An early outside session before the order of specs 2 to 5 is set: Rahul, 2026-11-04: "No".
+  Outsiders first test in certification before real money (spec 5).

@@ -1,6 +1,6 @@
 # Spec 1: the batch exchange core, built for production, opened in certification
 
-Status: approved by Rahul 2026-11-04. The testing plan (Done when 9, milestones, `001-tester-kit.md`) is a draft for Rahul, 2026-11-04.
+Status: approved by Rahul 2026-11-04. The testing plan (Done when 9, milestones, `001-tester-kit.md`) was approved by Rahul 2026-11-04.
 Date: 2026-11-03.
 
 ## What this is
