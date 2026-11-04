@@ -178,3 +178,184 @@ fn one_vector_spans_two_generations() {
             .any(|o| o.batch.generation != v.state.batch.generation)
     }));
 }
+
+type OrderChange = (&'static str, fn(&mut SealedOrder));
+
+fn base_vector() -> Vector {
+    vectors()
+        .into_iter()
+        .find(|v| v.state.orders.len() >= 2 && v.state.reference.is_some())
+        .expect("a vector with two orders and a reference")
+}
+
+fn flip_side(o: &mut SealedOrder) {
+    o.order.side = if o.order.side == Side::Buy {
+        Side::Sell
+    } else {
+        Side::Buy
+    };
+}
+
+fn flip_batch_generation(o: &mut SealedOrder) {
+    o.batch = Position::new(
+        Generation::new(o.batch.generation().get() ^ (1 << 127)),
+        o.batch.seq(),
+    );
+}
+
+#[test]
+fn every_order_field_changes_c() {
+    let v = base_vector();
+    let rot = rotation(&v.state);
+    let orders: Vec<SealedOrder> = v.state.orders.iter().map(sealed).collect();
+    let base = state(&v.state, &rot, &orders).commitment().expect("hashes");
+    let changes: [OrderChange; 5] = [
+        ("id upper half", |o| {
+            o.order.id = OrderId::new(o.order.id.get() ^ (1 << 100));
+        }),
+        ("side", flip_side),
+        ("price", |o| {
+            o.order.price = Price::new(o.order.price.ticks() + 1);
+        }),
+        ("lots", |o| {
+            o.order.lots = Lots::new(o.order.lots.get() + 1);
+        }),
+        ("batch generation", flip_batch_generation),
+    ];
+    for (name, change) in changes {
+        let mut edited = orders.clone();
+        change(&mut edited[0]);
+        let c = state(&v.state, &rot, &edited).commitment().expect("hashes");
+        assert_ne!(c, base, "changing the order's {name} changes C");
+    }
+}
+
+fn swap_first_two_seqs(orders: &[SealedOrder]) -> Vec<SealedOrder> {
+    let mut swapped = orders.to_vec();
+    let first = swapped[0].order.seq;
+    swapped[0].order.seq = swapped[1].order.seq;
+    swapped[1].order.seq = first;
+    swapped
+}
+
+#[test]
+fn every_state_field_changes_c() {
+    let v = base_vector();
+    let rot = rotation(&v.state);
+    let orders: Vec<SealedOrder> = v.state.orders.iter().map(sealed).collect();
+    let s = state(&v.state, &rot, &orders);
+    let base = s.commitment().expect("hashes");
+
+    let holder = orders[0].order.account;
+    let number = rot.get(holder).expect("a holder's number");
+    let mut other_rot = rot.clone();
+    other_rot.open(holder, BatchId::new(number.get() + 1));
+    let new_account = AccountId::new(holder.get() ^ (1 << 90));
+    let mut moved = rot.clone();
+    moved.open(new_account, number);
+    let mut reowned = orders.clone();
+    reowned[0].order.account = new_account;
+    let seq_swapped = swap_first_two_seqs(&orders);
+
+    let changes = [
+        (
+            "batch seq",
+            SealedState {
+                batch: Position::new(s.batch.generation(), s.batch.seq() + 1),
+                ..s
+            },
+        ),
+        (
+            "batch generation",
+            SealedState {
+                batch: Position::new(
+                    Generation::new(s.batch.generation().get() ^ 1),
+                    s.batch.seq(),
+                ),
+                ..s
+            },
+        ),
+        (
+            "scheduled time",
+            SealedState {
+                scheduled: UtcMicros::new(s.scheduled.get() + 1),
+                ..s
+            },
+        ),
+        (
+            "rule version",
+            SealedState {
+                rule_version: s.rule_version + 1,
+                ..s
+            },
+        ),
+        (
+            "reference absent",
+            SealedState {
+                reference: None,
+                ..s
+            },
+        ),
+        (
+            "reference price",
+            SealedState {
+                reference: s.reference.map(|p| Price::new(p.ticks() + 1)),
+                ..s
+            },
+        ),
+        (
+            "rotation number",
+            SealedState {
+                rotation: &other_rot,
+                ..s
+            },
+        ),
+        (
+            "order account",
+            SealedState {
+                rotation: &moved,
+                orders: &reowned,
+                ..s
+            },
+        ),
+        (
+            "order dropped",
+            SealedState {
+                orders: &orders[1..],
+                ..s
+            },
+        ),
+        (
+            "sequence order",
+            SealedState {
+                orders: &seq_swapped,
+                ..s
+            },
+        ),
+    ];
+    for (name, changed) in changes {
+        assert_ne!(
+            changed.commitment().expect("hashes"),
+            base,
+            "changing the {name} changes C"
+        );
+    }
+}
+
+#[test]
+fn the_vectors_pin_sequence_order_and_full_width_ids() {
+    let vectors = vectors();
+    assert!(vectors.iter().any(|v| {
+        let mut by_seq = v.state.orders.clone();
+        by_seq.sort_by_key(|o| o.seq);
+        let mut by_id = v.state.orders.clone();
+        by_id.sort_by_key(|o| o.id);
+        by_seq.iter().map(|o| o.id).ne(by_id.iter().map(|o| o.id))
+    }));
+    assert!(vectors.iter().any(|v| {
+        v.state
+            .orders
+            .iter()
+            .any(|o| o.id >> 64 != 0 && o.account >> 64 != 0)
+    }));
+}

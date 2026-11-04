@@ -43,6 +43,11 @@ def commitment(state):
     return hashlib.sha256(encode(state)).hexdigest()
 
 
+def swap_seqs(state):
+    a, b = state["orders"][0], state["orders"][1]
+    a["seq"], b["seq"] = b["seq"], a["seq"]
+
+
 def main():
     vectors = json.loads(VECTORS.read_text())
     fails = 0
@@ -57,6 +62,14 @@ def main():
     if max(generations) < 2:
         print("FAIL no vector spans two generations")
         fails += 1
+    opposed = any(
+        sorted(v["state"]["orders"], key=lambda o: o["seq"]) != sorted(v["state"]["orders"], key=lambda o: int(o["id"], 16))
+        for v in vectors
+    )
+    wide = any(int(o[k], 16) >> 64 for v in vectors for o in v["state"]["orders"] for k in ("id", "account"))
+    for ok, what in [(opposed, "order ids in an order opposed to their sequence numbers"), (wide, "ids with a nonzero upper half")]:
+        fails += not ok
+        print(f"{'PASS' if ok else 'FAIL'} a vector has {what}")
     base = next(v["state"] for v in vectors if len(v["state"]["orders"]) >= 2 and v["state"]["reference"] is not None)
     mutations = {
         "batch seq": lambda s: s["batch"].update(seq=s["batch"]["seq"] + 1),
@@ -69,7 +82,7 @@ def main():
         "order side": lambda s: s["orders"][0].update(side="sell" if s["orders"][0]["side"] == "buy" else "buy"),
         "order batch generation": lambda s: s["orders"][0]["batch"].update(generation="ff" * 16),
         "order dropped": lambda s: s["orders"].pop(),
-        "seq order swapped": lambda s: (s["orders"][0].update(seq=s["orders"][1]["seq"]), s["orders"][1].update(seq=s["orders"][0]["seq"] - 1)),
+        "seq order swapped": swap_seqs,
     }
     for name, change in mutations.items():
         state = copy.deepcopy(base)
