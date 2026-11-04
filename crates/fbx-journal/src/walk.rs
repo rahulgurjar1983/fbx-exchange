@@ -126,14 +126,19 @@ impl<'a> Store<'a> {
             let Some(key) = keys.first() else {
                 continue;
             };
-            let Some(first) = self.read(*key).and_then(|r| r.into_iter().next()) else {
+            let (first, intact) = self.first_record(*key);
+            let Some(first) = first else {
                 continue;
             };
             if let Body::RegionLossRecovery { parent, orphaned } = &first.body {
                 let follows = parent.position.seq().checked_add(1) == Some(first.position.seq());
                 if follows && first.prev == parent.hash {
                     let generation = first.position.generation();
-                    let sound = self.may_branch_at(*parent, generation, trusted, overlaps);
+                    let sound = if intact {
+                        self.may_branch_at(*parent, generation, trusted, overlaps)
+                    } else {
+                        Err(Stop::Mismatch(*key))
+                    };
                     branches.entry(*parent).or_default().push(Branch {
                         generation,
                         time: first.time,
@@ -155,34 +160,48 @@ impl Store<'_> {
         trusted: Checkpoint,
         overlaps: &HashMap<SegmentKey, (SegmentKey, SegmentKey)>,
     ) -> Result<(), Stop> {
-        let holder = self
+        let earlier: Vec<SegmentKey> = self
             .by_generation
             .get(&point.position.generation())
-            .and_then(|f| f.range(..=point.position.seq()).next_back())
-            .map(|(_, k)| *k);
-        let Some(key) = holder else {
-            return if point == trusted {
-                Ok(())
-            } else {
-                Err(Stop::BadBranch(child))
+            .map(|f| {
+                f.range(..=point.position.seq())
+                    .rev()
+                    .map(|(_, k)| *k)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut covered = false;
+        for key in earlier {
+            let Some(last) = self.read(key).and_then(|r| r.last().cloned()) else {
+                return Err(Stop::Mismatch(key));
             };
-        };
-        let Some(last) = self.read(key).and_then(|r| r.last().cloned()) else {
-            return Err(Stop::Mismatch(key));
-        };
-        if last.position.seq() < point.position.seq() {
-            return if point == trusted {
-                Ok(())
-            } else {
-                Err(Stop::BadBranch(child))
-            };
+            if last.position.seq() >= point.position.seq() {
+                covered = true;
+                let ends_here =
+                    last.position == point.position && last.hash().ok() == Some(point.hash);
+                if !ends_here || overlaps.contains_key(&key) {
+                    return Err(Stop::BadBranch(child));
+                }
+            }
         }
-        let ends_here = last.position == point.position && last.hash().ok() == Some(point.hash);
-        if ends_here && !overlaps.contains_key(&key) {
+        if covered || point == trusted {
             Ok(())
         } else {
             Err(Stop::BadBranch(child))
         }
+    }
+
+    fn first_record(&mut self, key: SegmentKey) -> (Option<Record>, bool) {
+        if let Some(records) = self.read(key) {
+            return (records.into_iter().next(), true);
+        }
+        let first = self
+            .segments
+            .get(&key)
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .and_then(|text| text.split('\n').next())
+            .and_then(|line| Record::parse_line(line).ok());
+        (first, false)
     }
 }
 
