@@ -713,3 +713,17 @@ fn a_damaged_newer_recovery_is_not_passed_over_for_an_older_one() {
     assert_eq!(seqs(&w.records), seqs(&g1));
     assert_eq!(w.stop, Stop::Mismatch(key(G3, 11)));
 }
+
+#[test]
+fn an_unreadable_earlier_object_is_not_hidden_by_a_later_segment() {
+    let (_, g1) = build(20);
+    let mut s = store(&g1[10..], 10);
+    let mut bad = Segment::cut(&g1).expect("cut").bytes().to_vec();
+    let at = bad.len() - 3;
+    bad[at] = b'x';
+    s.insert(key(G1, 1), bad);
+    let from = Checkpoint::new(g1[9].position, g1[9].hash().expect("hash"));
+    let w = walk(&s, from);
+    assert!(w.records.is_empty());
+    assert_eq!(w.stop, Stop::Mismatch(key(G1, 1)));
+}
