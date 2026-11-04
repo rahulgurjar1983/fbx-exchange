@@ -328,21 +328,31 @@ async fn a_writer_session_that_overrides_the_timeout_cannot_block_a_takeover() {
 #[tokio::test]
 async fn a_renewal_that_waits_past_expiry_is_fenced() {
     let db = fresh().await;
-    let mut a = writer(&db, "a", SHORT).await;
     let mut held = connect(&db.writer_url).await;
     held.batch_execute("SET transaction_timeout = '20s'")
         .await
         .expect("a longer bound for this stand-in for a slow writer, set before it begins");
+    let mut a = writer(&db, "a", SHORT).await;
+    let leased = Instant::now();
+    tokio::time::sleep(Duration::from_millis(900)).await;
     let txn = held.transaction().await.expect("begin");
     txn.execute("SELECT fbx_append($1, ARRAY[]::text[])", &[&a.epoch()])
         .await
         .expect("holds the lease row");
     let release = async {
-        tokio::time::sleep(PAST_SHORT).await;
+        tokio::time::sleep(Duration::from_millis(2400).saturating_sub(leased.elapsed())).await;
         txn.commit().await.expect("commit");
     };
-    let (renewed, ()) = tokio::join!(a.renew(), release);
-    assert!(renewed.expect_err("expired while waiting").is_fenced());
+    let renew = async {
+        tokio::time::sleep(Duration::from_millis(1000).saturating_sub(leased.elapsed())).await;
+        a.renew().await
+    };
+    let (renewed, ()) = tokio::join!(renew, release);
+    assert!(
+        renewed
+            .expect_err("the lease expired while the renewal waited")
+            .is_fenced()
+    );
 }
 
 #[tokio::test]
