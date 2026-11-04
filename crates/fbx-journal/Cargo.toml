@@ -1,0 +1,18 @@
+[package]
+name = "fbx-journal"
+description = "The journal of the FBX batch exchange: positions, records and the sealed-state commitment"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+fbx-core = { path = "../fbx-core" }
+sha2 = "0.10"
+
+[dev-dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

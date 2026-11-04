@@ -54,3 +54,4 @@ jobs:
           python3 check/clearing_cases.py
           python3 check/fuzz_tie_price.py
           python3 check/fuzz_unfilled.py
+          python3 check/seal_commitment.py
