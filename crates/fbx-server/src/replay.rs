@@ -1,464 +1,266 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use fbx_core::engine::{
-    BTC_FAUCET_LOTS, Engine, EngineConfig, Fills, OpenOrder, Place, QueuedRequest, Reply,
-    USDT_FAUCET_MICROS,
-};
-use fbx_core::{AccountId, BatchId, Lots, OrderId, Price, Seq, Side, curves};
-use fbx_journal::{Asset, Body, Position, Record, RecordedOutcome};
+use fbx_core::engine::{Fills, Place, QueuedRequest};
+use fbx_core::{AccountId, OrderId, Price};
+use fbx_journal::{Body, Chain, Record, RecordedOutcome};
 
+use crate::book::{Book, Tx};
 use crate::error::WriterError;
-use crate::writer::{RULE_VERSION, State, commitment};
+use crate::writer::{RULE_VERSION, Request};
 
-/// Rebuilds the engine from the journal, checking every record against what the engine does:
-/// requests are made again at their recorded positions, and outcomes are applied as recorded
-/// (spec 1 Records 4).
-pub(crate) fn replay(records: &[Record]) -> Result<(Engine, State), WriterError> {
-    let mut r = Replay {
-        engine: Engine::new(EngineConfig::spec1()),
-        state: State::default(),
-        expired: BTreeSet::new(),
+/// Rebuilds the writer from the journal by writing it again.
+///
+/// Each record that starts a transaction gives the request, seal or outcome that made it; the
+/// writer's own code makes it again on a copy of the chain, and the records it writes must equal
+/// the journal's, field for field and hash for hash. So the chain is checked from launch, no
+/// record can be missing, extra or changed, and a recorded outcome is applied as recorded,
+/// never cleared again (spec 1 Records 4).
+pub(crate) fn replay(records: &[Record]) -> Result<(Chain, Book), WriterError> {
+    let first = records
+        .first()
+        .ok_or_else(|| WriterError::unexpected("an empty journal has nothing to replay"))?;
+    let Body::Launch { rule_version } = first.body else {
+        return Err(WriterError::replay(
+            first.position,
+            "the journal does not start with its launch",
+        ));
     };
-    let mut i = 0_usize;
-    while let Some(record) = records.get(i) {
+    if rule_version != RULE_VERSION {
+        return Err(WriterError::replay(
+            first.position,
+            format!("rule version {rule_version}"),
+        ));
+    }
+    let (mut chain, launch) = Chain::launch(first.position.generation(), first.time, rule_version)?;
+    same(records, 0, &[launch])?;
+    let mut book = Book::new();
+    let mut i = 1_usize;
+    while let Some(r) = records.get(i) {
         let rest = records.get(i.saturating_add(1)..).unwrap_or_default();
-        let used = if let Body::Outcome {
-            batch,
-            outcome,
-            curves,
-        } = &record.body
-        {
-            r.outcome(record.position, *batch, *outcome, curves, rest)?
-        } else {
-            r.record(record)?;
-            0
-        };
-        i = i.saturating_add(used).saturating_add(1);
+        let tx = again(&mut book, &chain, r, rest).map_err(|e| {
+            if e.is_replay() {
+                e
+            } else {
+                WriterError::replay(r.position, e)
+            }
+        })?;
+        same(records, i, &tx.records)?;
+        i = i.saturating_add(tx.records.len());
+        chain = tx.chain;
     }
-    let end = records.last().map(|l| l.position);
-    if let Some(order) = r.expired.first() {
-        return Err(WriterError::replay(
-            end.unwrap_or(Position::new(fbx_journal::Generation::new(0), 0)),
-            format!("order {} expired with no record", order.get()),
-        ));
-    }
-    if r.engine.queued_len() > 0 && !r.engine.is_sealed() {
-        return Err(WriterError::replay(
-            end.unwrap_or(Position::new(fbx_journal::Generation::new(0), 0)),
-            "an outcome transaction ends with requests still queued",
-        ));
-    }
-    Ok((r.engine, r.state))
+    Ok((chain, book))
 }
 
-struct Replay {
-    engine: Engine,
-    state: State,
-    expired: BTreeSet<OrderId>,
+fn same(journal: &[Record], at: usize, written: &[Record]) -> Result<(), WriterError> {
+    let end = at.saturating_add(written.len());
+    match journal.get(at..end) {
+        Some(held) if !written.is_empty() && held == written => Ok(()),
+        _ => {
+            let first = journal.get(at).map(|r| r.position);
+            let differ = written
+                .iter()
+                .zip(journal.get(at..).unwrap_or_default())
+                .find(|(w, j)| w != j);
+            let detail = match differ {
+                Some((w, j)) => format!(
+                    "at {} the journal holds {:?} but the writer writes {:?}",
+                    j.position, j.body, w.body
+                ),
+                None if written.is_empty() => "the writer writes no record here".to_owned(),
+                None => format!(
+                    "the journal ends before the writer's {} records",
+                    written.len()
+                ),
+            };
+            Err(WriterError::replay(
+                first.unwrap_or(fbx_journal::Position::new(
+                    fbx_journal::Generation::new(0),
+                    0,
+                )),
+                detail,
+            ))
+        }
+    }
+}
+
+fn again(book: &mut Book, chain: &Chain, r: &Record, rest: &[Record]) -> Result<Tx, WriterError> {
+    let mut tx = Tx::new(chain.clone(), r.time);
+    match &r.body {
+        Body::RegionLossRecovery { parent, orphaned } => {
+            if *parent != chain.head() {
+                return Err(WriterError::replay(
+                    r.position,
+                    "a recovery not from the head",
+                ));
+            }
+            let (recovered, record) =
+                Chain::recover(r.position.generation(), *parent, orphaned.clone(), r.time)?;
+            tx = Tx::new(recovered, r.time);
+            tx.records.push(record);
+        }
+        Body::ClockSample { .. } | Body::SealSkipped { .. } => {
+            tx.push(r.account, r.body.clone())?;
+        }
+        Body::Seal {
+            scheduled,
+            reference,
+            ..
+        } => {
+            book.seal(&mut tx, *scheduled, *reference)?;
+        }
+        Body::Outcome { outcome, .. } => {
+            book.settle(&mut tx, *outcome, recorded_fills(*outcome, rest).as_ref())?;
+        }
+        _ => {
+            let (request, reference) = request_of(book, r)?;
+            book.request(&mut tx, request, reference)?;
+        }
+    }
+    Ok(tx)
+}
+
+fn recorded_fills(outcome: RecordedOutcome, rest: &[Record]) -> Option<Fills> {
+    let RecordedOutcome::Clear { price, .. } = outcome else {
+        return None;
+    };
+    let mut lots = BTreeMap::new();
+    let mut tie_winners = BTreeSet::new();
+    for r in rest {
+        match (&r.body, r.account) {
+            (Body::Fill { order, lots: l, .. }, _) => {
+                lots.insert(id(*order), *l);
+            }
+            (Body::Rotation { .. }, Some(account)) => {
+                tie_winners.insert(account);
+            }
+            _ => break,
+        }
+    }
+    Some(Fills {
+        price,
+        lots,
+        tie_winners,
+    })
 }
 
 fn id(order: u64) -> OrderId {
     OrderId::new(u128::from(order))
 }
 
-fn expect(at: Position, got: &Reply, want: &Reply) -> Result<(), WriterError> {
-    if got == want {
-        Ok(())
-    } else {
-        Err(WriterError::replay(
-            at,
-            format!("the engine answers {got:?}, the record says {want:?}"),
-        ))
+fn from_queued(account: AccountId, order: u64, request: QueuedRequest) -> Request {
+    match request {
+        QueuedRequest::Cancel => Request::Cancel {
+            account,
+            order: id(order),
+        },
+        QueuedRequest::Modify {
+            price,
+            lots,
+            expected,
+        } => Request::Modify {
+            account,
+            order: id(order),
+            price,
+            lots,
+            expected,
+        },
     }
 }
 
-impl Replay {
-    fn record(&mut self, r: &Record) -> Result<(), WriterError> {
-        let at = r.position;
-        let seq = Seq::new(at.seq());
-        let fail = |detail: String| WriterError::replay(at, detail);
-        let account = || r.account.ok_or_else(|| fail("no account".into()));
-        match &r.body {
-            Body::Launch { .. }
-            | Body::ClockSample { .. }
-            | Body::SealSkipped { .. }
-            | Body::RegionLossRecovery { .. } => {}
-            Body::AccountOpened => self
-                .engine
-                .open_account(account()?, seq)
-                .map_err(|e| fail(e.to_string()))?,
-            Body::FaucetCredit {
-                day,
-                usdt_micros,
-                btc_lots,
-            } => {
-                if u128::from(*usdt_micros) != USDT_FAUCET_MICROS
-                    || btc_lots.get() != BTC_FAUCET_LOTS
-                {
-                    return Err(fail("a faucet credit of other amounts".into()));
-                }
-                self.engine
-                    .faucet(account()?, *day)
-                    .map_err(|e| fail(e.to_string()))?;
-            }
-            Body::Balance {
-                asset,
-                available,
-                reserved,
-            } => {
-                let f = self.engine.funds(account()?);
-                let held = match asset {
-                    Asset::Usdt => (f.usdt_available, f.usdt_reserved),
-                    Asset::Btc => (
-                        u128::from(f.btc_available_lots),
-                        u128::from(f.btc_reserved_lots),
-                    ),
-                };
-                if held != (*available, *reserved) {
-                    return Err(fail(format!(
-                        "the engine holds {held:?}, the record {:?}",
-                        (available, reserved)
-                    )));
-                }
-            }
-            Body::OrderAccepted { .. }
-            | Body::OrderRejected { .. }
-            | Body::OrderCancelled { .. }
-            | Body::OrderModified { .. }
-            | Body::OrderReplaced { .. }
-            | Body::CancelAll { .. }
-            | Body::RequestQueued { .. }
-            | Body::RequestRefused { .. } => self.order(r)?,
-            Body::Seal {
-                scheduled,
-                rule_version,
-                reference,
-                commitment: recorded,
-            } => {
-                if *rule_version != RULE_VERSION {
-                    return Err(fail(format!("rule version {rule_version}")));
-                }
-                self.engine
-                    .seal(BatchId::new(at.seq()), *reference)
-                    .map_err(|e| fail(e.to_string()))?;
-                self.state.batches.insert(at.seq(), at);
-                let c = commitment(&self.engine, &self.state, at, *scheduled, *reference)?;
-                if c != *recorded {
-                    return Err(fail(format!("the sealed state gives C = {c}")));
-                }
-                self.state.sealed = Some(at);
-                self.state.reference = *reference;
-            }
-            Body::OrderExpired { order } => {
-                if !self.expired.remove(&id(*order)) {
-                    return Err(fail(format!("order {order} did not expire")));
-                }
-            }
-            Body::Fill { .. } | Body::Rotation { .. } | Body::Outcome { .. } => {
-                return Err(fail("outside an outcome transaction".into()));
-            }
+/// The request that wrote `r` first in its transaction, and the reference it was checked
+/// against.
+fn request_of(book: &Book, r: &Record) -> Result<(Request, Option<Price>), WriterError> {
+    let fail = |detail: &str| WriterError::replay(r.position, detail);
+    let account = r
+        .account
+        .ok_or_else(|| fail("a request record with no account"))?;
+    let open = |order: u64| {
+        book.open(account, id(order))
+            .ok_or_else(|| fail("a change to an order that is not open"))
+    };
+    Ok(match &r.body {
+        Body::AccountOpened => (Request::OpenAccount(account), None),
+        Body::FaucetCredit { day, .. } => (Request::Faucet(account, *day), None),
+        Body::OrderAccepted {
+            client_id,
+            side,
+            price,
+            lots,
+            tif,
+            reference,
         }
-        Ok(())
-    }
-
-    fn placed(&mut self, r: &Record) -> Result<(), WriterError> {
-        let at = r.position;
-        let (client_id, side, price, lots, tif, reference, want) = match &r.body {
-            Body::OrderAccepted {
-                client_id,
-                side,
-                price,
-                lots,
-                tif,
-                reference,
-            } => (
-                client_id,
-                side,
-                price,
-                lots,
-                tif,
-                reference,
-                Reply::Accepted {
-                    order: id(at.seq()),
-                },
-            ),
-            Body::OrderRejected {
-                client_id,
-                side,
-                price,
-                lots,
-                tif,
-                reference,
-                reason,
-            } => (
-                client_id,
-                side,
-                price,
-                lots,
-                tif,
-                reference,
-                Reply::Rejected(*reason),
-            ),
-            _ => return Err(WriterError::replay(at, "not a placement")),
-        };
-        let place = Place {
-            account: r
-                .account
-                .ok_or_else(|| WriterError::replay(at, "no account"))?,
-            client_id: *client_id,
-            side: *side,
-            price: *price,
-            lots: *lots,
-            tif: *tif,
-        };
-        let got = self
-            .engine
-            .place(place, Seq::new(at.seq()), *reference)
-            .reply;
-        expect(at, &got, &want)
-    }
-
-    fn order(&mut self, r: &Record) -> Result<(), WriterError> {
-        let at = r.position;
-        let seq = Seq::new(at.seq());
-        let fail = |detail: String| WriterError::replay(at, detail);
-        let account = || r.account.ok_or_else(|| fail("no account".into()));
-        match &r.body {
-            Body::OrderAccepted { .. } | Body::OrderRejected { .. } => self.placed(r)?,
-            Body::OrderCancelled { order, queued_at } => {
-                let want = Reply::Cancelled { order: id(*order) };
-                if let Some(q) = queued_at {
-                    self.queued(r, *q, &want)?;
-                } else {
-                    let got = self.engine.cancel(account()?, id(*order), seq).reply;
-                    expect(at, &got, &want)?;
-                }
-            }
-            Body::OrderModified {
-                order,
-                lots,
-                queued_at,
-            } => {
-                let want = Reply::Modified { order: id(*order) };
-                if let Some(q) = queued_at {
-                    self.queued(r, *q, &want)?;
-                } else {
-                    let acc = account()?;
-                    let open = self.open(at, acc, id(*order))?;
-                    let got = self
-                        .engine
-                        .modify(acc, id(*order), open.price, *lots, open.lots, seq, None)
-                        .reply;
-                    expect(at, &got, &want)?;
-                }
-            }
-            Body::OrderReplaced {
-                order,
-                price,
-                lots,
-                reference,
-                queued_at,
-            } => {
-                let want = Reply::Replaced {
-                    old: id(*order),
-                    new: id(at.seq()),
-                };
-                if let Some(q) = queued_at {
-                    self.queued(r, *q, &want)?;
-                } else {
-                    let acc = account()?;
-                    let open = self.open(at, acc, id(*order))?;
-                    let got = self
-                        .engine
-                        .modify(acc, id(*order), *price, *lots, open.lots, seq, *reference)
-                        .reply;
-                    expect(at, &got, &want)?;
-                }
-            }
-            Body::CancelAll { cancelled, queued } => {
-                let got = self.engine.cancel_all(account()?, seq).reply;
-                let want = Reply::CancelAll {
-                    cancelled: cancelled.iter().map(|o| id(*o)).collect(),
-                    queued: queued.iter().map(|o| id(*o)).collect(),
-                };
-                expect(at, &got, &want)?;
-            }
-            Body::RequestQueued { order, request } => {
-                let got = self.request(account()?, id(*order), *request, seq, None);
-                expect(at, &got, &Reply::Queued { order: id(*order) })?;
-            }
-            Body::RequestRefused {
-                order,
-                request,
-                reason,
-                queued_at,
-                reference,
-            } => {
-                let want = Reply::Rejected(*reason);
-                if let Some(q) = queued_at {
-                    self.queued(r, *q, &want)?;
-                } else {
-                    let got = self.request(account()?, id(*order), *request, seq, *reference);
-                    expect(at, &got, &want)?;
-                }
-            }
-            _ => return Err(fail("not a request on an order".into())),
+        | Body::OrderRejected {
+            client_id,
+            side,
+            price,
+            lots,
+            tif,
+            reference,
+            ..
+        } => (
+            Request::Place(Place {
+                account,
+                client_id: *client_id,
+                side: *side,
+                price: *price,
+                lots: *lots,
+                tif: *tif,
+            }),
+            *reference,
+        ),
+        Body::OrderCancelled {
+            order,
+            queued_at: None,
+        } => (from_queued(account, *order, QueuedRequest::Cancel), None),
+        Body::OrderModified {
+            order,
+            lots,
+            queued_at: None,
+        } => {
+            let o = open(*order)?;
+            (
+                from_queued(
+                    account,
+                    *order,
+                    QueuedRequest::Modify {
+                        price: o.price,
+                        lots: *lots,
+                        expected: o.lots,
+                    },
+                ),
+                None,
+            )
         }
-        Ok(())
-    }
-
-    fn open(
-        &self,
-        at: Position,
-        account: AccountId,
-        order: OrderId,
-    ) -> Result<OpenOrder, WriterError> {
-        self.engine
-            .open_orders(account)
-            .into_iter()
-            .find(|o| o.id == order)
-            .ok_or_else(|| WriterError::replay(at, format!("order {} is not open", order.get())))
-    }
-
-    fn request(
-        &mut self,
-        account: AccountId,
-        order: OrderId,
-        request: QueuedRequest,
-        seq: Seq,
-        reference: Option<Price>,
-    ) -> Reply {
-        match request {
-            QueuedRequest::Cancel => self.engine.cancel(account, order, seq).reply,
-            QueuedRequest::Modify {
-                price,
-                lots,
-                expected,
-            } => {
-                self.engine
-                    .modify(account, order, price, lots, expected, seq, reference)
-                    .reply
-            }
+        Body::OrderReplaced {
+            order,
+            price,
+            lots,
+            reference,
+            queued_at: None,
+        } => {
+            let o = open(*order)?;
+            (
+                from_queued(
+                    account,
+                    *order,
+                    QueuedRequest::Modify {
+                        price: *price,
+                        lots: *lots,
+                        expected: o.lots,
+                    },
+                ),
+                *reference,
+            )
         }
-    }
-
-    fn queued(&mut self, r: &Record, queued_at: u64, want: &Reply) -> Result<(), WriterError> {
-        let at = r.position;
-        let next = self
-            .engine
-            .next_queued()
-            .map(|(made, account, ..)| (made.get(), account));
-        if next != r.account.map(|a| (queued_at, a)) {
-            return Err(WriterError::replay(
-                at,
-                format!("the next queued request is {next:?}"),
-            ));
-        }
-        let (_, answer) = self
-            .engine
-            .apply_queued(Seq::new(at.seq()), self.state.reference)
-            .ok_or_else(|| WriterError::replay(at, "nothing to apply"))?;
-        expect(at, &answer.reply, want)
-    }
-
-    fn outcome(
-        &mut self,
-        at: Position,
-        batch: Position,
-        outcome: RecordedOutcome,
-        recorded: &[(Price, Lots, Lots)],
-        rest: &[Record],
-    ) -> Result<usize, WriterError> {
-        let fail = |detail: String| WriterError::replay(at, detail);
-        if let Some(order) = self.expired.first() {
-            return Err(fail(format!(
-                "order {} expired with no record",
-                order.get()
-            )));
-        }
-        if self.state.sealed != Some(batch) {
-            return Err(fail(format!("batch {batch} is not the sealed batch")));
-        }
-        let orders = self.engine.sealed_orders();
-        let depth = match outcome {
-            RecordedOutcome::Hold(_) => Vec::new(),
-            RecordedOutcome::Clear { .. } | RecordedOutcome::NoTrade => curves(&orders)?,
-        };
-        if depth != recorded {
-            return Err(fail("the curves are not the sealed book's".into()));
-        }
-        let sealed: BTreeMap<OrderId, (AccountId, Side)> =
-            orders.iter().map(|o| (o.id, (o.account, o.side))).collect();
-        let mut lots = BTreeMap::new();
-        let mut winners = BTreeSet::new();
-        let mut used = 0_usize;
-        let (mut bought, mut sold) = (0_u64, 0_u64);
-        for r in rest {
-            match &r.body {
-                Body::Fill {
-                    order,
-                    lots: filled,
-                    price,
-                } => {
-                    let RecordedOutcome::Clear { price: p, .. } = outcome else {
-                        return Err(fail("a fill without a clear".into()));
-                    };
-                    let (owner, side) = sealed
-                        .get(&id(*order))
-                        .copied()
-                        .ok_or_else(|| fail(format!("order {order} was not sealed")))?;
-                    if *price != p || r.account != Some(owner) {
-                        return Err(fail(format!("the fill of order {order} does not fit")));
-                    }
-                    if lots.insert(id(*order), *filled).is_some() {
-                        return Err(fail(format!("order {order} filled twice")));
-                    }
-                    let total = if side == Side::Buy {
-                        &mut bought
-                    } else {
-                        &mut sold
-                    };
-                    *total = total
-                        .checked_add(filled.get())
-                        .ok_or_else(|| fail("fills overflow".into()))?;
-                }
-                Body::Rotation { number } => {
-                    let account = r
-                        .account
-                        .ok_or_else(|| fail("a rotation with no account".into()))?;
-                    if *number != batch.seq() || !winners.insert(account) {
-                        return Err(fail("a rotation that does not fit".into()));
-                    }
-                }
-                _ => break,
-            }
-            used = used.saturating_add(1);
-        }
-        let fills = match outcome {
-            RecordedOutcome::Clear { price, volume } => {
-                if bought != volume.get() || sold != volume.get() {
-                    return Err(fail("the fills do not add up to the volume".into()));
-                }
-                Some(Fills {
-                    price,
-                    lots,
-                    tie_winners: winners,
-                })
-            }
-            RecordedOutcome::NoTrade | RecordedOutcome::Hold(_) => {
-                if used > 0 {
-                    return Err(fail("fills or rotation without a clear".into()));
-                }
-                None
-            }
-        };
-        self.expired = self
-            .engine
-            .apply_outcome(fills.as_ref())
-            .map_err(|e| fail(e.to_string()))?
-            .into_iter()
-            .collect();
-        self.state.sealed = None;
-        Ok(used)
-    }
+        Body::CancelAll { .. } => (Request::CancelAll(account), None),
+        Body::RequestQueued { order, request } => (from_queued(account, *order, *request), None),
+        Body::RequestRefused {
+            order,
+            request,
+            queued_at: None,
+            reference,
+            ..
+        } => (from_queued(account, *order, *request), *reference),
+        _ => return Err(fail("a record the writer writes only inside a transaction")),
+    })
 }

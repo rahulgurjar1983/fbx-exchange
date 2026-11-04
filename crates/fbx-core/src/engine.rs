@@ -612,20 +612,7 @@ impl Engine {
     ///
     /// Fails if no batch is sealed, or if clearing fails.
     pub fn outcome(&mut self) -> Result<Applied, EngineError> {
-        let sealed = self.sealed.as_ref().ok_or(EngineError {
-            kind: Kind::NothingSealed,
-        })?;
-        let batch = sealed.batch;
-        let outcome = clear(&Batch {
-            orders: &sealed.orders,
-            current: batch,
-            reference: sealed.reference,
-            rotation: &self.rotation,
-            collar: self.config.collar,
-        })
-        .map_err(|e| EngineError {
-            kind: Kind::Clear(e),
-        })?;
+        let (batch, outcome) = self.compute_outcome()?;
         let fills = match &outcome {
             Outcome::Clear(c) => Some(Fills {
                 price: c.price,
@@ -640,6 +627,28 @@ impl Engine {
             outcome,
             expired,
         })
+    }
+
+    /// Clears the sealed batch without applying the result: its id and the core's outcome.
+    ///
+    /// # Errors
+    ///
+    /// Fails if no batch is sealed, or if clearing fails.
+    pub fn compute_outcome(&self) -> Result<(BatchId, Outcome), EngineError> {
+        let sealed = self.sealed.as_ref().ok_or(EngineError {
+            kind: Kind::NothingSealed,
+        })?;
+        let outcome = clear(&Batch {
+            orders: &sealed.orders,
+            current: sealed.batch,
+            reference: sealed.reference,
+            rotation: &self.rotation,
+            collar: self.config.collar,
+        })
+        .map_err(|e| EngineError {
+            kind: Kind::Clear(e),
+        })?;
+        Ok((sealed.batch, outcome))
     }
 
     /// Applies the sealed batch's outcome as recorded, without clearing it again: the fills of

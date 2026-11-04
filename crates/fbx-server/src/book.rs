@@ -1,0 +1,577 @@
+use std::collections::BTreeMap;
+
+use fbx_core::engine::{
+    Answer, BTC_FAUCET_LOTS, Engine, EngineConfig, Fills, Funds, OpenOrder, Place, QueuedRequest,
+    Reject, Reply, USDT_FAUCET_MICROS,
+};
+use fbx_core::{AccountId, BatchId, Lots, OrderId, Outcome, Price, Seq, Side, curves};
+use fbx_journal::{
+    Asset, Body, Chain, Commitment, Position, Record, RecordedOutcome, SealedOrder, SealedState,
+    UtcMicros,
+};
+
+use crate::error::WriterError;
+use crate::writer::{RULE_VERSION, Request};
+
+/// The final answer to a request that waited for an outcome (spec 1 rule 4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Final {
+    /// The sequence number of the record that queued the request.
+    pub request: Seq,
+    /// The account that made it.
+    pub account: AccountId,
+    /// Its final answer.
+    pub answer: Answer,
+    /// The record of that answer.
+    pub position: Position,
+}
+
+/// An outcome transaction as written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Settled {
+    /// The outcome record.
+    pub outcome: Position,
+    /// The final answers to the queued requests, in writer order.
+    pub answers: Vec<Final>,
+}
+
+/// One database transaction's records, built on a copy of the chain.
+pub(crate) struct Tx {
+    pub(crate) chain: Chain,
+    pub(crate) time: UtcMicros,
+    pub(crate) records: Vec<Record>,
+}
+
+impl Tx {
+    pub(crate) const fn new(chain: Chain, time: UtcMicros) -> Self {
+        Self {
+            chain,
+            time,
+            records: Vec::new(),
+        }
+    }
+
+    fn next(&self) -> Result<u64, WriterError> {
+        self.chain
+            .head()
+            .position
+            .seq()
+            .checked_add(1)
+            .ok_or_else(|| WriterError::unexpected("sequence numbers ran out"))
+    }
+
+    pub(crate) fn push(
+        &mut self,
+        account: Option<AccountId>,
+        body: Body,
+    ) -> Result<Position, WriterError> {
+        let record = self.chain.append(self.time, account, body)?;
+        let position = record.position;
+        self.records.push(record);
+        Ok(position)
+    }
+
+    pub(crate) fn first(&self) -> Option<Position> {
+        self.records.first().map(|r| r.position)
+    }
+}
+
+/// The engine and what the writer keeps beside it. Every change goes through here and writes
+/// its records into a [`Tx`]; the live writer and the replay share this code, so a replay
+/// writes again exactly what the journal holds or refuses it.
+#[derive(Debug)]
+pub(crate) struct Book {
+    pub(crate) engine: Engine,
+    batches: BTreeMap<u64, Position>,
+    sealed: Option<Position>,
+    reference: Option<Price>,
+    placed: BTreeMap<(AccountId, u64), Position>,
+}
+
+impl Book {
+    pub(crate) fn new() -> Self {
+        Self {
+            engine: Engine::new(EngineConfig::spec1()),
+            batches: BTreeMap::new(),
+            sealed: None,
+            reference: None,
+            placed: BTreeMap::new(),
+        }
+    }
+
+    /// The answer and record of a client order id already used.
+    pub(crate) fn cached(&self, account: AccountId, client_id: u64) -> Option<(Answer, Position)> {
+        let answer = self.engine.remembered(account, client_id)?.clone();
+        let position = *self.placed.get(&(account, client_id))?;
+        Some((answer, position))
+    }
+
+    pub(crate) fn open(&self, account: AccountId, order: OrderId) -> Option<OpenOrder> {
+        self.engine
+            .open_orders(account)
+            .into_iter()
+            .find(|o| o.id == order)
+    }
+
+    pub(crate) const fn is_sealed(&self) -> bool {
+        self.engine.is_sealed()
+    }
+
+    fn funds(&self, accounts: impl IntoIterator<Item = AccountId>) -> BTreeMap<AccountId, Funds> {
+        accounts
+            .into_iter()
+            .map(|a| (a, self.engine.funds(a)))
+            .collect()
+    }
+
+    fn balances(
+        &self,
+        before: &BTreeMap<AccountId, Funds>,
+        tx: &mut Tx,
+    ) -> Result<(), WriterError> {
+        for (account, old) in before {
+            let new = self.engine.funds(*account);
+            if (new.usdt_available, new.usdt_reserved) != (old.usdt_available, old.usdt_reserved) {
+                tx.push(
+                    Some(*account),
+                    Body::Balance {
+                        asset: Asset::Usdt,
+                        available: new.usdt_available,
+                        reserved: new.usdt_reserved,
+                    },
+                )?;
+            }
+            if (new.btc_available_lots, new.btc_reserved_lots)
+                != (old.btc_available_lots, old.btc_reserved_lots)
+            {
+                tx.push(
+                    Some(*account),
+                    Body::Balance {
+                        asset: Asset::Btc,
+                        available: u128::from(new.btc_available_lots),
+                        reserved: u128::from(new.btc_reserved_lots),
+                    },
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Makes one request and writes its records, with the account's resulting balances.
+    pub(crate) fn request(
+        &mut self,
+        tx: &mut Tx,
+        request: Request,
+        reference: Option<Price>,
+    ) -> Result<Answer, WriterError> {
+        let seq = Seq::new(tx.next()?);
+        match request {
+            Request::OpenAccount(account) => Ok(match self.engine.open_account(account, seq) {
+                Ok(()) => {
+                    tx.push(Some(account), Body::AccountOpened)?;
+                    done(Reply::Done)
+                }
+                Err(reason) => done(Reply::Rejected(reason)),
+            }),
+            Request::Faucet(account, day) => self.faucet(tx, account, day),
+            Request::Place(place) => self.place(tx, place, seq, reference),
+            Request::Cancel { account, order } => self.cancel(tx, account, order, seq),
+            Request::Modify {
+                account,
+                order,
+                price,
+                lots,
+                expected,
+            } => {
+                let before = self.funds([account]);
+                let request = QueuedRequest::Modify {
+                    price,
+                    lots,
+                    expected,
+                };
+                let answer = self
+                    .engine
+                    .modify(account, order, price, lots, expected, seq, reference);
+                let id = number(order)?;
+                let body = match answer.reply {
+                    Reply::Modified { .. } => Body::OrderModified {
+                        order: id,
+                        lots,
+                        queued_at: None,
+                    },
+                    Reply::Replaced { .. } => Body::OrderReplaced {
+                        order: id,
+                        price,
+                        lots,
+                        reference,
+                        queued_at: None,
+                    },
+                    Reply::Queued { .. } => Body::RequestQueued { order: id, request },
+                    Reply::Rejected(reason) => refused(id, request, reason, None, reference),
+                    ref other => return Err(WriterError::unexpected(format!("{other:?}"))),
+                };
+                tx.push(Some(account), body)?;
+                self.balances(&before, tx)?;
+                Ok(answer)
+            }
+            Request::CancelAll(account) => {
+                let before = self.funds([account]);
+                let answer = self.engine.cancel_all(account, seq);
+                let Reply::CancelAll { cancelled, queued } = &answer.reply else {
+                    return Err(WriterError::unexpected(format!("{:?}", answer.reply)));
+                };
+                tx.push(
+                    Some(account),
+                    Body::CancelAll {
+                        cancelled: numbers(cancelled)?,
+                        queued: numbers(queued)?,
+                    },
+                )?;
+                self.balances(&before, tx)?;
+                Ok(answer)
+            }
+        }
+    }
+
+    fn faucet(&mut self, tx: &mut Tx, account: AccountId, day: u32) -> Result<Answer, WriterError> {
+        let before = self.funds([account]);
+        if let Err(reason) = self.engine.faucet(account, day) {
+            return Ok(done(Reply::Rejected(reason)));
+        }
+        tx.push(
+            Some(account),
+            Body::FaucetCredit {
+                day,
+                usdt_micros: u64::try_from(USDT_FAUCET_MICROS).map_err(WriterError::unexpected)?,
+                btc_lots: Lots::new(BTC_FAUCET_LOTS),
+            },
+        )?;
+        self.balances(&before, tx)?;
+        Ok(done(Reply::Done))
+    }
+
+    fn place(
+        &mut self,
+        tx: &mut Tx,
+        place: Place,
+        seq: Seq,
+        reference: Option<Price>,
+    ) -> Result<Answer, WriterError> {
+        if let Some(first) = self.engine.remembered(place.account, place.client_id) {
+            return Ok(first.clone());
+        }
+        let before = self.funds([place.account]);
+        let answer = self.engine.place(place, seq, reference);
+        let body = match answer.reply {
+            Reply::Accepted { .. } => Body::OrderAccepted {
+                client_id: place.client_id,
+                side: place.side,
+                price: place.price,
+                lots: place.lots,
+                tif: place.tif,
+                reference,
+            },
+            Reply::Rejected(reason) => Body::OrderRejected {
+                client_id: place.client_id,
+                side: place.side,
+                price: place.price,
+                lots: place.lots,
+                tif: place.tif,
+                reference,
+                reason,
+            },
+            ref other => return Err(WriterError::unexpected(format!("{other:?}"))),
+        };
+        let position = tx.push(Some(place.account), body)?;
+        if self
+            .engine
+            .remembered(place.account, place.client_id)
+            .is_some()
+        {
+            self.placed
+                .insert((place.account, place.client_id), position);
+        }
+        self.balances(&before, tx)?;
+        Ok(answer)
+    }
+
+    fn cancel(
+        &mut self,
+        tx: &mut Tx,
+        account: AccountId,
+        order: OrderId,
+        seq: Seq,
+    ) -> Result<Answer, WriterError> {
+        let before = self.funds([account]);
+        let answer = self.engine.cancel(account, order, seq);
+        let id = number(order)?;
+        let body = match answer.reply {
+            Reply::Cancelled { .. } => Body::OrderCancelled {
+                order: id,
+                queued_at: None,
+            },
+            Reply::Queued { .. } => Body::RequestQueued {
+                order: id,
+                request: QueuedRequest::Cancel,
+            },
+            Reply::Rejected(reason) => refused(id, QueuedRequest::Cancel, reason, None, None),
+            ref other => return Err(WriterError::unexpected(format!("{other:?}"))),
+        };
+        tx.push(Some(account), body)?;
+        self.balances(&before, tx)?;
+        Ok(answer)
+    }
+
+    /// Seals the open batch and writes the seal record with `C`.
+    pub(crate) fn seal(
+        &mut self,
+        tx: &mut Tx,
+        scheduled: UtcMicros,
+        reference: Option<Price>,
+    ) -> Result<Position, WriterError> {
+        let batch = Position::new(tx.chain.head().position.generation(), tx.next()?);
+        self.engine.seal(BatchId::new(batch.seq()), reference)?;
+        self.batches.insert(batch.seq(), batch);
+        let commitment = self.commitment(batch, scheduled, reference)?;
+        tx.push(
+            None,
+            Body::Seal {
+                scheduled,
+                rule_version: RULE_VERSION,
+                reference,
+                commitment,
+            },
+        )?;
+        self.sealed = Some(batch);
+        self.reference = reference;
+        Ok(batch)
+    }
+
+    fn commitment(
+        &self,
+        batch: Position,
+        scheduled: UtcMicros,
+        reference: Option<Price>,
+    ) -> Result<Commitment, WriterError> {
+        let orders = self
+            .engine
+            .sealed_orders()
+            .into_iter()
+            .map(|order| {
+                let at = self
+                    .batches
+                    .get(&order.batch.get())
+                    .copied()
+                    .ok_or_else(|| {
+                        WriterError::unexpected(format!("no seal for batch {}", order.batch.get()))
+                    })?;
+                Ok(SealedOrder { order, batch: at })
+            })
+            .collect::<Result<Vec<_>, WriterError>>()?;
+        Ok(SealedState {
+            batch,
+            scheduled,
+            rule_version: RULE_VERSION,
+            reference,
+            rotation: self.engine.rotation(),
+            orders: &orders,
+        }
+        .commitment()?)
+    }
+
+    /// Clears the sealed batch, as the live writer does: the outcome to record and its fills.
+    pub(crate) fn compute(&self) -> Result<(RecordedOutcome, Option<Fills>), WriterError> {
+        let (_, outcome) = self.engine.compute_outcome()?;
+        Ok(match outcome {
+            Outcome::Clear(c) => (
+                RecordedOutcome::Clear {
+                    price: c.price,
+                    volume: c.volume,
+                },
+                Some(Fills {
+                    price: c.price,
+                    lots: c.fills,
+                    tie_winners: c.tie_winners,
+                }),
+            ),
+            Outcome::NoTrade => (RecordedOutcome::NoTrade, None),
+            Outcome::Hold(reason) => (RecordedOutcome::Hold(reason), None),
+        })
+    }
+
+    /// Applies an outcome and writes its transaction: the outcome with its curves, fills,
+    /// rotation changes, expiries and balances, then the queued requests in writer order
+    /// (Records 4).
+    pub(crate) fn settle(
+        &mut self,
+        tx: &mut Tx,
+        recorded: RecordedOutcome,
+        fills: Option<&Fills>,
+    ) -> Result<Settled, WriterError> {
+        let batch = self
+            .sealed
+            .ok_or_else(|| WriterError::unexpected("no batch is sealed"))?;
+        let orders = self.engine.sealed_orders();
+        let sealed: BTreeMap<OrderId, (AccountId, Side)> =
+            orders.iter().map(|o| (o.id, (o.account, o.side))).collect();
+        let owner = |id: &OrderId| {
+            sealed.get(id).map(|(account, _)| *account).ok_or_else(|| {
+                WriterError::unexpected(format!("order {} was not sealed", id.get()))
+            })
+        };
+        let depth = match recorded {
+            RecordedOutcome::Hold(_) => Vec::new(),
+            RecordedOutcome::Clear { .. } | RecordedOutcome::NoTrade => curves(&orders)?,
+        };
+        match (recorded, fills) {
+            (RecordedOutcome::Clear { price, volume }, Some(f)) => {
+                let mut sides = (0_u64, 0_u64);
+                for (id, lots) in &f.lots {
+                    let total = match sealed.get(id) {
+                        Some((_, Side::Buy)) => &mut sides.0,
+                        Some((_, Side::Sell)) => &mut sides.1,
+                        None => {
+                            return Err(WriterError::unexpected("a fill of an order not sealed"));
+                        }
+                    };
+                    *total = total
+                        .checked_add(lots.get())
+                        .ok_or_else(|| WriterError::unexpected("fills overflow"))?;
+                }
+                if f.price != price || sides != (volume.get(), volume.get()) {
+                    return Err(WriterError::unexpected(
+                        "the fills do not match the price and volume",
+                    ));
+                }
+            }
+            (RecordedOutcome::NoTrade | RecordedOutcome::Hold(_), None) => {}
+            _ => {
+                return Err(WriterError::unexpected(
+                    "fills without a clear, or a clear without fills",
+                ));
+            }
+        }
+        let before = self.funds(sealed.values().map(|(account, _)| *account));
+        let expired = self.engine.apply_outcome(fills)?;
+        let outcome = tx.push(
+            None,
+            Body::Outcome {
+                batch,
+                outcome: recorded,
+                curves: depth,
+            },
+        )?;
+        if let Some(f) = fills {
+            for (id, lots) in &f.lots {
+                tx.push(
+                    Some(owner(id)?),
+                    Body::Fill {
+                        order: number(*id)?,
+                        lots: *lots,
+                        price: f.price,
+                    },
+                )?;
+            }
+            for account in &f.tie_winners {
+                tx.push(
+                    Some(*account),
+                    Body::Rotation {
+                        number: batch.seq(),
+                    },
+                )?;
+            }
+        }
+        for id in &expired {
+            tx.push(
+                Some(owner(id)?),
+                Body::OrderExpired {
+                    order: number(*id)?,
+                },
+            )?;
+        }
+        self.balances(&before, tx)?;
+        self.sealed = None;
+        let answers = self.drain(tx)?;
+        Ok(Settled { outcome, answers })
+    }
+
+    fn drain(&mut self, tx: &mut Tx) -> Result<Vec<Final>, WriterError> {
+        let reference = self.reference;
+        let mut answers = Vec::new();
+        while let Some((made, account, order, request)) = self.engine.next_queued() {
+            let before = self.funds([account]);
+            let (_, answer) = self
+                .engine
+                .apply_queued(Seq::new(tx.next()?), reference)
+                .ok_or_else(|| WriterError::unexpected("a queued request did not apply"))?;
+            let id = number(order)?;
+            let queued_at = Some(made.get());
+            let body = match (&answer.reply, request) {
+                (Reply::Cancelled { .. }, _) => Body::OrderCancelled {
+                    order: id,
+                    queued_at,
+                },
+                (Reply::Modified { .. }, QueuedRequest::Modify { lots, .. }) => {
+                    Body::OrderModified {
+                        order: id,
+                        lots,
+                        queued_at,
+                    }
+                }
+                (Reply::Replaced { .. }, QueuedRequest::Modify { price, lots, .. }) => {
+                    Body::OrderReplaced {
+                        order: id,
+                        price,
+                        lots,
+                        reference,
+                        queued_at,
+                    }
+                }
+                (Reply::Rejected(reason), QueuedRequest::Cancel) => {
+                    refused(id, request, *reason, queued_at, None)
+                }
+                (Reply::Rejected(reason), QueuedRequest::Modify { .. }) => {
+                    refused(id, request, *reason, queued_at, reference)
+                }
+                (other, _) => return Err(WriterError::unexpected(format!("{other:?}"))),
+            };
+            let position = tx.push(Some(account), body)?;
+            self.balances(&before, tx)?;
+            answers.push(Final {
+                request: made,
+                account,
+                answer,
+                position,
+            });
+        }
+        Ok(answers)
+    }
+}
+
+const fn done(reply: Reply) -> Answer {
+    Answer { reply, batch: None }
+}
+
+const fn refused(
+    order: u64,
+    request: QueuedRequest,
+    reason: Reject,
+    queued_at: Option<u64>,
+    reference: Option<Price>,
+) -> Body {
+    Body::RequestRefused {
+        order,
+        request,
+        reason,
+        queued_at,
+        reference,
+    }
+}
+
+fn number(order: OrderId) -> Result<u64, WriterError> {
+    u64::try_from(order.get()).map_err(WriterError::unexpected)
+}
+
+fn numbers(orders: &[OrderId]) -> Result<Vec<u64>, WriterError> {
+    orders.iter().map(|o| number(*o)).collect()
+}
