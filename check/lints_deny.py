@@ -49,7 +49,7 @@ with tempfile.TemporaryDirectory() as tmp:
     warn = re.sub(r'"(deny|forbid)"', '"warn"', deny)
 
     def run(cmd):
-        return subprocess.run([*CARGO, cmd, "-p", "fbx-core", "--locked"], cwd=work, env=env, capture_output=True, text=True)
+        return subprocess.run([*CARGO, cmd, "-p", "fbx-core", "--locked", "--color", "never"], cwd=work, env=env, capture_output=True, text=True)
 
     for cmd, _, _ in PROBES:
         r = run(cmd)
