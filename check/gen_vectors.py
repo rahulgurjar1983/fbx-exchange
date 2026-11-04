@@ -1,11 +1,11 @@
+import argparse
 import json
 import random
-import sys
 from pathlib import Path
 
 import clearing_cases as cc
 
-OUT = Path(__file__).with_name("vectors.json")
+OUT = Path(__file__).resolve().parent.parent / "target" / "fbx-check" / "vectors.json"
 
 
 def book(rng):
@@ -53,10 +53,10 @@ def render():
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Write the seeded clearing vectors as JSON.")
+    parser.add_argument("--out", type=Path, default=OUT)
+    out = parser.parse_args().out
     text = render()
-    if sys.argv[1:] == ["--check"]:
-        same = OUT.read_text() == text
-        print("vectors.json matches clearing_cases.py" if same else "vectors.json is stale: run python3 check/gen_vectors.py")
-        sys.exit(0 if same else 1)
-    OUT.write_text(text)
-    print(f"wrote {len(json.loads(text))} vectors to {OUT}")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(text)
+    print(f"wrote {len(json.loads(text))} vectors to {out}")
