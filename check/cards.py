@@ -57,7 +57,7 @@ def parse_card_file(text):
             "scenario": field("Scenario"),
             "goal": goal.group(1) if goal else None,
             "done": done.group(1) if done else None,
-            "body": body,
+            "body": " ".join((head + " " + body).split()),
         })
     return cards
 
@@ -129,6 +129,8 @@ def mutations(kit, files, template):
     yield "a card removed", kit, {**files, "retail-a.md": re.sub(r"^## A5\..*?(?=^## )", "", a, flags=re.M | re.S)}, template
     yield "a guided card marked clean", kit, {**files, "retail-b.md": b[: first_guided.start()] + "- **Kind:** clean" + b[first_guided.end():]}, template
     yield "a clean card with a scenario command", kit, {**files, "retail-a.md": a.replace("**Done when**", f"Run `{SCENARIO_COMMAND} run tie`.\n\n**Done when**", 1)}, template
+    yield "a scenario command split over two lines", kit, {**files, "retail-a.md": a.replace("**Done when**", f"Run `fbx-cert\nscenario run tie`.\n\n**Done when**", 1)}, template
+    yield "a scenario command in a clean card's heading", kit, {**files, "retail-a.md": a.replace("## A2. Buy", f"## A2. Run {SCENARIO_COMMAND} run tie, then buy", 1)}, template
     yield "a time box over the seat's three hours", kit, {**files, "retail-a.md": re.sub(r"\*\*Time box:\*\* \d+ minutes", "**Time box:** 181 minutes", a, count=1)}, template
     yield "a card with no goal", kit, {**files, "retail-a.md": a.replace("**Goal.**", "Goal:", 1)}, template
     yield "a card with no done-when list", kit, {**files, "retail-a.md": a.replace("**Done when**", "Done when:", 1)}, template
@@ -146,7 +148,7 @@ def main():
         print(f"FAIL {e}")
     ok = not errors
     if ok:
-        print("PASS the cards and the notes template match the tester kit")
+        print("PASS the cards' ids, kinds and required parts, and the notes template's columns, match the tester kit")
         for name, k, f, t in mutations(kit, files, template):
             caught = bool(check(k, f, t))
             print(("PASS" if caught else "FAIL") + f" the check catches {name}")
