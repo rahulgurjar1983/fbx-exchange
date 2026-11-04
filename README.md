@@ -19,7 +19,7 @@ market makers and retail traders, in a certification environment with test asset
 | Format, lints, tests | `cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked` | exit 0 |
 | Rust gives the Python model's outcome on 2,500 seeded books, and the books are the same under `PYTHONHASHSEED` 0, 1 and 4242 | `cargo test --locked -p fbx-core --test clearing vectors` | `2 passed`, exit 0 |
 | The sealed-state commitment `C` matches its five published vectors, and changing any encoded field or the order of two orders changes it, in Python and in Rust | `python3 check/seal_commitment.py && cargo test --locked -p fbx-journal --test commitment` | every line `PASS`; `9 passed`, exit 0 |
-| Journal records are canonical JSON lines chained by SHA-256; segments check themselves; the active-chain walk follows recoveries and stops at gaps (spec 1 Records 2, 3, 5) | `python3 check/journal_lines.py && cargo test --locked -p fbx-journal --test chain` | every line `PASS`; `33 passed`, exit 0 |
+| Journal records are canonical JSON lines chained by SHA-256; segments check themselves; the active-chain walk follows recoveries and stops at gaps (spec 1 Records 2, 3, 5) | `python3 check/journal_lines.py && cargo test --locked -p fbx-journal --test chain` | every line `PASS`; `34 passed`, exit 0 |
 | A lint stops a plain local build, not only CI | `python3 check/lints_deny.py` | exit 0, last line starts `PASS` |
 
 CI (`.github/workflows/ci.yml`) runs all of these plus cargo-hack, cargo-udeps and cargo-audit

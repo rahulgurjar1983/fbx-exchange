@@ -28,7 +28,8 @@ rather than letting it run on into the old tail. It reports the segments it read
 launch, the manifest of active-chain objects) and those it never reached; only a walk from
 before launch makes those the orphans. A recovery that names the walk's own starting
 checkpoint is followed when no stored segment holds that checkpoint, since the caller vouches
-for it; any stored object of that generation before it that cannot be read stops the walk, and so
+for it. Any stored object of the generation at or before the next position that cannot be read
+stops the walk, since its extent is unknown, and so
 does a recovery whose own segment is damaged.
 
 ## The seal commitment

@@ -191,6 +191,15 @@ impl Store<'_> {
         }
     }
 
+    fn unreadable_at_or_before(&mut self, generation: Generation, seq: u64) -> Option<SegmentKey> {
+        let keys: Vec<SegmentKey> = self
+            .by_generation
+            .get(&generation)
+            .map(|f| f.range(..=seq).map(|(_, k)| *k).collect())
+            .unwrap_or_default();
+        keys.into_iter().find(|k| self.read(*k).is_none())
+    }
+
     fn first_record(&mut self, key: SegmentKey) -> (Option<Record>, bool) {
         if let Some(records) = self.read(key) {
             return (records.into_iter().next(), true);
@@ -283,6 +292,10 @@ pub fn walk(segments: &BTreeMap<SegmentKey, Vec<u8>>, from: Checkpoint) -> Walk 
         };
         if let Some((a, b)) = overlaps.get(&key) {
             walk.stop = Stop::Overlap(*a, *b);
+            break;
+        }
+        if let Some(unreadable) = store.unreadable_at_or_before(generation, next) {
+            walk.stop = Stop::Mismatch(unreadable);
             break;
         }
         let Some(records) = store.read(key) else {
