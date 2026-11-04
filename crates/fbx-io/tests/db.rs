@@ -43,11 +43,17 @@ fn with_user(url: &str, user: &str, password: &str) -> String {
 }
 
 async fn fresh() -> Db {
-    let base = admin_base();
     let tag: u64 = rand::rng().random();
-    let name = format!("fbx_test_{tag:016x}");
-    let role = format!("fbx_writer_{tag:016x}");
-    let password = format!("pw{tag:016x}");
+    fresh_named(
+        &format!("fbx_test_{tag:016x}"),
+        &format!("fbx_writer_{tag:016x}"),
+        &format!("pw{tag:016x}"),
+    )
+    .await
+}
+
+async fn fresh_named(name: &str, role: &str, password: &str) -> Db {
+    let base = admin_base();
     let root = connect(&base).await;
     let version: String = root
         .query_one("SHOW server_version_num", &[])
@@ -58,18 +64,33 @@ async fn fresh() -> Db {
         version.parse::<u32>().expect("a number") >= 170_000,
         "the tests need PostgreSQL 17 or later for transaction_timeout, got {version}"
     );
-    root.batch_execute(&format!("CREATE DATABASE {name}"))
+    let quoted: String = root
+        .query_one("SELECT quote_ident($1)", &[&name])
+        .await
+        .expect("quote")
+        .get(0);
+    root.batch_execute(&format!("CREATE DATABASE {quoted}"))
         .await
         .expect("a test database");
-    let admin_url = with_database(&base, &name);
+    let admin_url = with_database(&base, &encode(name));
     let mut admin = connect(&admin_url).await;
-    install(&mut admin, &role, &password)
-        .await
-        .expect("install");
+    install(&mut admin, role, password).await.expect("install");
     Db {
-        writer_url: with_user(&admin_url, &role, &password),
+        writer_url: with_user(&admin_url, &encode(role), &encode(password)),
         admin_url,
     }
+}
+
+fn encode(s: &str) -> String {
+    s.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b == b'_' {
+                char::from(b).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
 }
 
 fn records(n: u64) -> Vec<Record> {
@@ -112,6 +133,10 @@ async fn the_writer_role_cannot_change_or_delete_journal_or_segment_rows() {
         "UPDATE segment SET last = last",
         "DELETE FROM segment",
         "TRUNCATE journal",
+        "INSERT INTO journal SELECT seq + 100, generation, line, sha256(hash), epoch FROM journal",
+        "INSERT INTO segment VALUES (11, 12, decode(repeat('00', 16), 'hex'), decode(repeat('00', 32), 'hex'), 1)",
+        "UPDATE lease SET epoch = epoch + 1",
+        "SELECT * FROM lease FOR SHARE",
     ] {
         let err = raw.batch_execute(sql).await.expect_err(sql);
         assert_eq!(
@@ -193,7 +218,10 @@ async fn a_takeover_waits_for_an_in_flight_writer_transaction() {
     let _a = writer(&db, "a", Duration::from_secs(1)).await;
     let mut held = connect(&db.writer_url).await;
     let txn = held.transaction().await.expect("begin");
-    txn.query_one("SELECT epoch FROM lease WHERE id = 1 FOR SHARE", &[])
+    txn.batch_execute("SET LOCAL transaction_timeout = '20s'")
+        .await
+        .expect("a longer bound for this test transaction");
+    txn.execute("SELECT fbx_append($1, ARRAY[]::text[])", &[&_a.epoch()])
         .await
         .expect("the writer's lease check");
     tokio::time::sleep(Duration::from_millis(1200)).await;
@@ -267,4 +295,155 @@ async fn a_segment_is_defined_once_and_its_bytes_come_only_from_its_rows() {
     let again = b.segment(1).await.expect("read").expect("defined");
     assert_eq!(again.bytes(), defined.bytes());
     assert_eq!(b.segments().await.expect("list"), vec![defined.key()]);
+}
+
+#[tokio::test]
+async fn a_writer_session_that_overrides_the_timeout_cannot_block_a_takeover() {
+    let db = fresh().await;
+    let a = writer(&db, "a", Duration::from_secs(1)).await;
+    let mut held = connect(&db.writer_url).await;
+    let txn = held.transaction().await.expect("begin");
+    txn.batch_execute("SET LOCAL transaction_timeout = 0")
+        .await
+        .expect("a session may change its own default");
+    txn.execute("SELECT fbx_append($1, ARRAY[]::text[])", &[&a.epoch()])
+        .await
+        .expect("holds the lease row");
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let started = Instant::now();
+    let b = writer(&db, "b", Duration::from_secs(30)).await;
+    assert_eq!(b.epoch(), 2);
+    assert!(
+        started.elapsed() < Duration::from_secs(12),
+        "{:?}",
+        started.elapsed()
+    );
+    txn.commit()
+        .await
+        .expect_err("the blocking session was ended");
+}
+
+#[tokio::test]
+async fn a_renewal_that_waits_past_expiry_is_fenced() {
+    let db = fresh().await;
+    let mut a = writer(&db, "a", Duration::from_secs(1)).await;
+    let mut held = connect(&db.writer_url).await;
+    let txn = held.transaction().await.expect("begin");
+    txn.execute("SELECT fbx_append($1, ARRAY[]::text[])", &[&a.epoch()])
+        .await
+        .expect("holds the lease row");
+    let release = async {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        txn.commit().await.expect("commit");
+    };
+    let (renewed, ()) = tokio::join!(a.renew(), release);
+    assert!(renewed.expect_err("expired while waiting").is_fenced());
+}
+
+#[tokio::test]
+async fn a_fenced_writer_cannot_write_through_its_own_connection_either() {
+    let db = fresh().await;
+    let r = records(12);
+    let mut a = writer(&db, "a", Duration::from_secs(1)).await;
+    a.append(&r[..10]).await.expect("append");
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let _b = writer(&db, "b", Duration::from_secs(30)).await;
+    let raw = connect(&db.writer_url).await;
+    let lines: Vec<String> = r[10..].iter().map(|x| x.to_line().expect("line")).collect();
+    let err = raw
+        .execute("SELECT fbx_append($1, $2)", &[&a.epoch(), &lines])
+        .await
+        .expect_err("fenced");
+    assert_eq!(
+        err.code().map(tokio_postgres::error::SqlState::code),
+        Some("FB002")
+    );
+    let err = raw
+        .execute("SELECT fbx_define_segment($1, 1, 10)", &[&a.epoch()])
+        .await
+        .expect_err("fenced");
+    assert_eq!(
+        err.code().map(tokio_postgres::error::SqlState::code),
+        Some("FB002")
+    );
+}
+
+#[tokio::test]
+async fn the_database_refuses_generation_rule_breaks() {
+    let db = fresh().await;
+    let r = records(10);
+    let mut w = writer(&db, "a", Duration::from_secs(30)).await;
+    let raw = connect(&db.writer_url).await;
+    let late_launch = r[0]
+        .to_line()
+        .expect("line")
+        .replace("\"seq\":1,", "\"seq\":100,");
+    let err = raw
+        .execute(
+            "SELECT fbx_append($1, $2)",
+            &[&w.epoch(), &vec![late_launch]],
+        )
+        .await
+        .expect_err("an empty journal starts at a launch numbered 1");
+    assert_eq!(
+        err.code().map(tokio_postgres::error::SqlState::code),
+        Some("FB003")
+    );
+    w.append(&r).await.expect("append");
+    let tail = w.tail().await.expect("tail").expect("a tail");
+    let other_generation = Record {
+        position: fbx_journal::Position::new(Generation::new(7), 11),
+        prev: tail.hash,
+        ..r[9].clone()
+    };
+    assert!(
+        w.append(&[other_generation])
+            .await
+            .expect_err("only a recovery changes generation")
+            .is_chain_break()
+    );
+    let second_launch = format!(
+        "{{\"account\":null,\"body\":{{\"rule_version\":1}},\"gen\":\"{:032x}\",\"kind\":\"launch\",\"prev\":\"{}\",\"seq\":11,\"time\":\"2026-11-05T00:00:01.000000Z\"}}",
+        G1.get(),
+        tail.hash
+    );
+    let err = raw
+        .execute(
+            "SELECT fbx_append($1, $2)",
+            &[&w.epoch(), &vec![second_launch]],
+        )
+        .await
+        .expect_err("a launch after the first record");
+    assert_eq!(
+        err.code().map(tokio_postgres::error::SqlState::code),
+        Some("FB003")
+    );
+}
+
+#[tokio::test]
+async fn install_quotes_unusual_database_and_role_names() {
+    let tag: u64 = rand::rng().random();
+    let db = fresh_named(
+        &format!("fbx-Test {tag:016x}\"x"),
+        &format!("Fbx-Writer {tag:016x}"),
+        &format!("p'w {tag:016x}"),
+    )
+    .await;
+    let mut w = writer(&db, "a", Duration::from_secs(30)).await;
+    w.append(&records(3)).await.expect("the quoted role works");
+}
+
+#[tokio::test]
+async fn two_first_writers_at_once_get_one_lease_and_one_held() {
+    let db = fresh().await;
+    let (x, y) = tokio::join!(
+        JournalDb::connect(&db.writer_url, "x", Duration::from_secs(30)),
+        JournalDb::connect(&db.writer_url, "y", Duration::from_secs(30)),
+    );
+    let held = [&x, &y]
+        .iter()
+        .filter(|r| r.as_ref().is_err_and(fbx_io::IoError::is_held))
+        .count();
+    let won = [&x, &y].iter().filter(|r| r.is_ok()).count();
+    assert_eq!((won, held), (1, 1));
 }
