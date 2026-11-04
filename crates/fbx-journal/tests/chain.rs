@@ -27,7 +27,7 @@ fn lines() -> Vec<Line> {
 #[test]
 fn every_published_line_parses_re_encodes_and_hashes_as_published() {
     let lines = lines();
-    assert!(lines.len() >= 6);
+    assert!(lines.len() >= 27);
     for l in &lines {
         let record = Record::parse_line(&l.line).expect("a canonical line parses");
         assert_eq!(record.to_line().expect("encodes"), l.line);
@@ -134,6 +134,52 @@ fn a_record_too_large_for_json_numbers_is_refused_when_written() {
         },
     );
     r.expect_err("a number above 2^53 - 1 cannot be written");
+}
+
+#[test]
+fn a_balance_beyond_json_numbers_round_trips_as_a_decimal_string() {
+    let (mut chain, _) = Chain::launch(G1, UtcMicros::new(T0), 1).expect("launch");
+    for amount in [1u128 << 53, u128::from(u64::MAX) + 1, u128::MAX] {
+        let r = chain
+            .append(
+                UtcMicros::new(T0 + 1),
+                Some(AccountId::new(1)),
+                Body::Balance {
+                    asset: fbx_journal::Asset::Usdt,
+                    available: amount,
+                    reserved: amount - 1,
+                },
+            )
+            .expect("any balance the engine holds can be written");
+        let line = r.to_line().expect("encodes");
+        assert!(line.contains(&format!("\"available\":\"{amount}\"")));
+        assert_eq!(Record::parse_line(&line).expect("parses"), r);
+    }
+}
+
+#[test]
+fn an_outcome_whose_totals_pass_json_numbers_round_trips_as_decimal_strings() {
+    use fbx_core::Lots;
+    let (mut chain, launch) = Chain::launch(G1, UtcMicros::new(T0), 1).expect("launch");
+    let big = Lots::new((1 << 53) + 7);
+    let r = chain
+        .append(
+            UtcMicros::new(T0 + 1),
+            None,
+            Body::Outcome {
+                batch: launch.position,
+                outcome: fbx_journal::RecordedOutcome::Clear {
+                    price: Price::new(10_000_000),
+                    volume: big,
+                },
+                curves: vec![(Price::new(10_000_000), big, Lots::new(u64::MAX))],
+            },
+        )
+        .expect("any total the engine can reach can be written");
+    let line = r.to_line().expect("encodes");
+    assert!(line.contains("\"volume\":\"9007199254740999\""));
+    assert!(line.contains("[10000000,\"9007199254740999\",\"18446744073709551615\"]"));
+    assert_eq!(Record::parse_line(&line).expect("parses"), r);
 }
 
 fn build(n: u64) -> (Chain, Vec<Record>) {
@@ -726,4 +772,170 @@ fn an_unreadable_earlier_object_is_not_hidden_by_a_later_segment() {
     let w = walk(&s, from);
     assert!(w.records.is_empty());
     assert_eq!(w.stop, Stop::Mismatch(key(G1, 1)));
+}
+
+fn engine_bodies(published: &[Record]) -> Vec<Body> {
+    use fbx_core::engine::{QueuedRequest, Reject, TimeInForce};
+    use fbx_core::{Lots, Side};
+    use fbx_journal::Asset;
+    let seq = |i: usize| published[i].position.seq();
+    let (buy, sell, batch, queued, replacement) =
+        (seq(4), seq(7), published[8].position, seq(9), seq(16));
+    let p = Price::new;
+    let balance = |asset, available, reserved| Body::Balance {
+        asset,
+        available,
+        reserved,
+    };
+    let mut bodies = vec![
+        Body::AccountOpened,
+        Body::FaucetCredit {
+            day: 20_397,
+            usdt_micros: 10_000_000_000,
+            btc_lots: Lots::new(1_000),
+        },
+        balance(Asset::Usdt, 10_000_000_000, 0),
+        balance(Asset::Btc, 1_000, 0),
+        Body::OrderAccepted {
+            client_id: 7,
+            side: Side::Buy,
+            price: p(10_500_000),
+            lots: Lots::new(10),
+            tif: TimeInForce::GoodTillCancelled,
+            reference: Some(p(10_200_000)),
+        },
+        balance(Asset::Usdt, 9_895_000_000, 105_000_000),
+        Body::OrderRejected {
+            client_id: 8,
+            side: Side::Buy,
+            price: p(12_000_000),
+            lots: Lots::new(1),
+            tif: TimeInForce::GoodTillCancelled,
+            reference: Some(p(10_200_000)),
+            reason: Reject::Collar,
+        },
+        Body::OrderAccepted {
+            client_id: 1,
+            side: Side::Sell,
+            price: p(10_000_000),
+            lots: Lots::new(4),
+            tif: TimeInForce::ImmediateOrCancel,
+            reference: Some(p(10_200_000)),
+        },
+        published[8].body.clone(),
+        Body::RequestQueued {
+            order: buy,
+            request: QueuedRequest::Modify {
+                price: p(10_500_000),
+                lots: Lots::new(6),
+                expected: Lots::new(10),
+            },
+        },
+    ];
+    bodies.extend(after_the_seal(buy, sell, batch, queued, replacement));
+    bodies
+}
+
+fn after_the_seal(
+    buy: u64,
+    sell: u64,
+    batch: Position,
+    queued: u64,
+    replacement: u64,
+) -> Vec<Body> {
+    use fbx_core::engine::QueuedRequest;
+    use fbx_core::engine::Reject;
+    use fbx_core::{HoldReason, Lots};
+    use fbx_journal::RecordedOutcome;
+    let p = Price::new;
+    let later = |n: u64| Position::new(batch.generation(), batch.seq() + n);
+    vec![
+        Body::Outcome {
+            batch,
+            outcome: RecordedOutcome::Clear {
+                price: p(10_500_000),
+                volume: Lots::new(4),
+            },
+            curves: vec![
+                (p(10_000_000), Lots::new(10), Lots::new(4)),
+                (p(10_500_000), Lots::new(10), Lots::new(4)),
+            ],
+        },
+        Body::Fill {
+            order: buy,
+            lots: Lots::new(4),
+            price: p(10_500_000),
+        },
+        Body::Fill {
+            order: sell,
+            lots: Lots::new(4),
+            price: p(10_500_000),
+        },
+        Body::Rotation {
+            number: batch.seq(),
+        },
+        Body::RequestRefused {
+            order: buy,
+            request: QueuedRequest::Modify {
+                price: p(10_500_000),
+                lots: Lots::new(6),
+                expected: Lots::new(10),
+            },
+            reason: Reject::ChangedByFill,
+            queued_at: Some(queued),
+            reference: Some(p(10_200_000)),
+        },
+        Body::OrderModified {
+            order: buy,
+            lots: Lots::new(5),
+            queued_at: None,
+        },
+        Body::OrderReplaced {
+            order: buy,
+            price: p(10_400_000),
+            lots: Lots::new(5),
+            reference: Some(p(10_200_000)),
+            queued_at: None,
+        },
+        Body::CancelAll {
+            cancelled: vec![replacement],
+            queued: vec![],
+        },
+        Body::OrderCancelled {
+            order: sell,
+            queued_at: None,
+        },
+        Body::OrderExpired { order: sell },
+        Body::Outcome {
+            batch: later(20),
+            outcome: RecordedOutcome::Hold(HoldReason::Collar),
+            curves: vec![],
+        },
+        Body::Outcome {
+            batch: later(40),
+            outcome: RecordedOutcome::NoTrade,
+            curves: vec![(p(9_900_000), Lots::new(0), Lots::new(3))],
+        },
+    ]
+}
+
+#[test]
+fn the_engine_record_kinds_encode_as_published() {
+    let lines = lines();
+    let published: Vec<Record> = lines[6..]
+        .iter()
+        .map(|l| Record::parse_line(&l.line).expect("parses"))
+        .collect();
+    let bodies = engine_bodies(&published);
+    assert_eq!(bodies.len(), published.len());
+    for (body, record) in bodies.into_iter().zip(&published) {
+        let built = Record {
+            body,
+            ..record.clone()
+        };
+        assert_eq!(
+            built.to_line().expect("encodes"),
+            record.to_line().expect("encodes")
+        );
+    }
 }

@@ -1,6 +1,7 @@
 use std::fmt::Write as _;
 
-use fbx_core::{AccountId, Price};
+use fbx_core::engine::{QueuedRequest, Reject, TimeInForce};
+use fbx_core::{AccountId, Lots, Price, Side};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -8,6 +9,7 @@ use sha2::{Digest, Sha256};
 use crate::commitment::Commitment;
 use crate::error::JournalError;
 use crate::hash::{Checkpoint, RecordHash, parse_hex32};
+use crate::kinds::{self, Asset, RecordedOutcome};
 use crate::position::{Generation, Position, UtcMicros};
 use crate::segment::SegmentKey;
 
@@ -84,6 +86,146 @@ pub enum Body {
         /// Segments left off the active chain by this recovery.
         orphaned: Vec<SegmentKey>,
     },
+    /// An account was opened; the record's account is the new one.
+    AccountOpened,
+    /// The day's test assets were credited (spec 1, Who uses it).
+    FaucetCredit {
+        /// The day, counted from 1970-01-01 in UTC.
+        day: u32,
+        /// USDT credited, in micro-USDT.
+        usdt_micros: u64,
+        /// BTC credited, in lots.
+        btc_lots: Lots,
+    },
+    /// An order was accepted into the open batch; its id is this record's sequence number.
+    OrderAccepted {
+        /// The account's own id for it.
+        client_id: u64,
+        /// Buy or sell.
+        side: Side,
+        /// Its limit.
+        price: Price,
+        /// Its size.
+        lots: Lots,
+        /// How long it lives.
+        tif: TimeInForce,
+        /// The reference it was checked against.
+        reference: Option<Price>,
+    },
+    /// An order was refused; the record holds the request, so a replay can repeat it.
+    OrderRejected {
+        /// The account's own id for it.
+        client_id: u64,
+        /// Buy or sell.
+        side: Side,
+        /// Its limit.
+        price: Price,
+        /// Its size.
+        lots: Lots,
+        /// How long it would have lived.
+        tif: TimeInForce,
+        /// The reference it was checked against.
+        reference: Option<Price>,
+        /// Why.
+        reason: Reject,
+    },
+    /// An order was cancelled by its account.
+    OrderCancelled {
+        /// The order's id.
+        order: u64,
+        /// The position of the queued request this applies, or `None` for a request applied
+        /// when it was made.
+        queued_at: Option<u64>,
+    },
+    /// An order's size was lowered in place; it keeps its priority.
+    OrderModified {
+        /// The order's id.
+        order: u64,
+        /// Its new size.
+        lots: Lots,
+        /// The position of the queued request this applies, if it was queued.
+        queued_at: Option<u64>,
+    },
+    /// An order was replaced by a new one whose id is this record's sequence number.
+    OrderReplaced {
+        /// The replaced order's id.
+        order: u64,
+        /// The new limit.
+        price: Price,
+        /// The new size.
+        lots: Lots,
+        /// The reference the new order was checked against.
+        reference: Option<Price>,
+        /// The position of the queued request this applies, if it was queued.
+        queued_at: Option<u64>,
+    },
+    /// Cancel-all: the account's unsealed orders cancelled now, and cancels queued for its
+    /// sealed ones, all at this record's position.
+    CancelAll {
+        /// Cancelled at once.
+        cancelled: Vec<u64>,
+        /// Queued until the outcome.
+        queued: Vec<u64>,
+    },
+    /// An account's available and reserved amount of one asset after a change.
+    Balance {
+        /// Which asset.
+        asset: Asset,
+        /// Free: in micro-USDT, or in lots of BTC; written as a decimal string, since it can
+        /// pass 2^53.
+        available: u128,
+        /// Held by open orders, in the same unit and form.
+        reserved: u128,
+    },
+    /// An immediate-or-cancel order expired after its batch's outcome.
+    OrderExpired {
+        /// The order's id.
+        order: u64,
+    },
+    /// A request against a sealed order was queued until the outcome.
+    RequestQueued {
+        /// The order's id.
+        order: u64,
+        /// The request.
+        request: QueuedRequest,
+    },
+    /// A cancel or modify was refused.
+    RequestRefused {
+        /// The order's id.
+        order: u64,
+        /// The request, with its inputs.
+        request: QueuedRequest,
+        /// Why.
+        reason: Reject,
+        /// The position of the queued request this answers, if it was queued.
+        queued_at: Option<u64>,
+        /// The reference it was checked against.
+        reference: Option<Price>,
+    },
+    /// A batch's outcome, with the two public curves (spec 1 rule 13).
+    Outcome {
+        /// The batch's id: its seal record's position.
+        batch: Position,
+        /// What happened.
+        outcome: RecordedOutcome,
+        /// `D(p)` and `S(p)` at every candidate price.
+        curves: Vec<(Price, Lots, Lots)>,
+    },
+    /// An order filled; this record's position is the transaction id.
+    Fill {
+        /// The order's id.
+        order: u64,
+        /// The lots filled.
+        lots: Lots,
+        /// The batch's price.
+        price: Price,
+    },
+    /// An account won a tied lot over an account with exactly the same remainder; written in
+    /// the outcome transaction (spec 1 rule 11).
+    Rotation {
+        /// The account's new rotation number: the batch's sequence number.
+        number: u64,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -139,16 +281,23 @@ struct RecordWire {
 
 impl Body {
     const fn kind(&self) -> &'static str {
+        if let Some(kind) = kinds::kind(self) {
+            return kind;
+        }
         match self {
             Self::Launch { .. } => "launch",
             Self::ClockSample { .. } => "clock_sample",
             Self::Seal { .. } => "seal",
             Self::SealSkipped { .. } => "seal_skipped",
             Self::RegionLossRecovery { .. } => "region_loss_recovery",
+            _ => "unknown",
         }
     }
 
     fn to_value(&self) -> Result<Value, JournalError> {
+        if let Some(value) = kinds::to_value(self) {
+            return Ok(value);
+        }
         match self {
             Self::Launch { rule_version } => to_value(&LaunchWire {
                 rule_version: *rule_version,
@@ -181,10 +330,14 @@ impl Body {
                 parent_hash: parent.hash.to_string(),
                 parent_seq: parent.position.seq(),
             }),
+            _ => Err(JournalError::new("a kind with no encoding", self.kind())),
         }
     }
 
     fn from_value(kind: &str, value: Value) -> Result<Self, JournalError> {
+        if let Some(body) = kinds::from_value(kind, &value) {
+            return body;
+        }
         Ok(match kind {
             "launch" => {
                 let w: LaunchWire = from_value(value)?;

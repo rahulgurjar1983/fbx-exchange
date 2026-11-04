@@ -20,5 +20,7 @@ tokio-postgres = "0.7"
 aws-sdk-s3 = { version = "1.157.0", default-features = false, features = ["rt-tokio", "default-https-client", "http-1x", "behavior-version-latest"] }
 fbx-core = { path = "../fbx-core" }
 rand = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
 tokio-postgres = "0.7"
