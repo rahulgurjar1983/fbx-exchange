@@ -1,7 +1,7 @@
 # fbx-io
 
 The I/O side of the FBX batch exchange journal (spec 1, Records 3): `PostgreSQL`, the writer
-lease and, in a later change, segment storage in S3.
+lease, and segment storage in a write-once S3 bucket.
 
 - [`install`] creates the schema (migrations in `migrations/`, run by refinery) and the writer
   role, quoting every name. The role can read journal and segment rows and call four
@@ -22,9 +22,27 @@ lease and, in a later change, segment storage in S3.
 - [`JournalDb`] is the writer's side: it takes the lease, renews it, appends and defines
   segments, and reads segments back from their rows.
 
-The tests need `PostgreSQL` 17 and fail without it:
+- [`SegmentStore`] puts each segment create-only (`If-None-Match: *`) with a SHA-256 checksum
+  that S3 checks. If the key is taken, it compares the bytes: the same bytes are fine (a second
+  writer uploading the same segment), other bytes are an integrity breach.
+- [`Archiver`] reconciles with the bucket when a writer starts (the unbroken run of defined
+  segments present with their exact bytes is what is acknowledged), then on each step puts any
+  defined segment not yet in the bucket, in order, and defines and puts the next one.
+
+The tests need `PostgreSQL` 17 and `MinIO` and fail without them. `MinIO` stopped publishing
+images in October 2025 and is archived, so build its last release from source (Go 1.24):
+
+```sh
+git clone --depth 1 --branch RELEASE.2025-10-15T17-29-55Z https://github.com/minio/minio.git
+cd minio && CGO_ENABLED=0 go build -trimpath -o ~/.local/bin/minio .
+MINIO_ROOT_USER=fbxtest MINIO_ROOT_PASSWORD=fbxtest-secret ~/.local/bin/minio server /tmp/minio --address 127.0.0.1:9100 &
+export FBX_TEST_S3_ENDPOINT=http://127.0.0.1:9100 FBX_TEST_S3_ACCESS_KEY=fbxtest FBX_TEST_S3_SECRET_KEY=fbxtest-secret
+```
+
+and `PostgreSQL` 17:
 
 ```sh
 docker run -d --name fbx-pg17 -e POSTGRES_PASSWORD=fbxtest -p 127.0.0.1:55432:5432 postgres:17.6
-FBX_TEST_DATABASE_URL=postgres://postgres:fbxtest@127.0.0.1:55432/postgres cargo test -p fbx-io
+export FBX_TEST_DATABASE_URL=postgres://postgres:fbxtest@127.0.0.1:55432/postgres
+cargo test -p fbx-io
 ```

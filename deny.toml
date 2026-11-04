@@ -8,13 +8,16 @@ wildcards = "deny"
 allow-wildcard-paths = true
 skip = [
     { crate = "syn@2.0.119", reason = "serde_derive 1.0.229 builds with syn 3; tokio-macros, postgres-derive and refinery-macros still build with syn 2. Both are compile-time only." },
+    { crate = "base64@0.22.1", reason = "postgres-protocol 0.6.12 uses base64 0.22; hyper-util 0.1.21 (under aws-sdk-s3) uses 0.23." },
+    { crate = "digest@0.10.7", reason = "crc-fast 1.10 under aws-smithy-checksums 0.65 uses digest 0.10; sha2 0.11 uses 0.11." },
+    { crate = "crypto-common@0.1.7", reason = "comes with digest 0.10 above." },
 ]
 
 [advisories]
 yanked = "deny"
 
 [licenses]
-allow = ["Apache-2.0", "MIT", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.0"]
+allow = ["Apache-2.0", "MIT", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.0", "Zlib"]
 
 [licenses.private]
 ignore = true

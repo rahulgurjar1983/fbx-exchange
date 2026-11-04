@@ -1,0 +1,372 @@
+#![doc = "Segments in a write-once bucket (spec 1 Records 3, archive protocol), against `PostgreSQL` 17 and `MinIO` with Object Lock."]
+
+use std::time::Duration;
+
+use aws_sdk_s3::Client as S3;
+use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region};
+use aws_sdk_s3::primitives::ByteStream;
+use aws_sdk_s3::types::{
+    ChecksumMode, DefaultRetention, ObjectLockConfiguration, ObjectLockEnabled,
+    ObjectLockRetentionMode, ObjectLockRule,
+};
+use fbx_core::AccountId;
+use fbx_io::{Archiver, JournalDb, Put, SegmentStore, install};
+use fbx_journal::{
+    Body, Chain, Checkpoint, Generation, Record, Segment, SegmentKey, UtcMicros, walk,
+};
+use rand::Rng;
+use tokio_postgres::{Client, NoTls};
+
+const G1: Generation = Generation::new(0x6f1c_3e2a_9b8d_4f7e_0a1b_2c3d_4e5f_6071);
+const T0: u64 = 1_793_836_800_000_000;
+const SHORT: Duration = Duration::from_secs(5);
+const PAST_SHORT: Duration = Duration::from_millis(5500);
+
+fn env(name: &str) -> String {
+    std::env::var(name).unwrap_or_else(|_| {
+        panic!(
+            "{name} must be set: FBX_TEST_DATABASE_URL to a PostgreSQL 17 superuser URL, and \
+             FBX_TEST_S3_ENDPOINT, FBX_TEST_S3_ACCESS_KEY and FBX_TEST_S3_SECRET_KEY to a MinIO \
+             server (see crates/fbx-io/README.md)"
+        )
+    })
+}
+
+async fn connect(url: &str) -> Client {
+    let (client, connection) = tokio_postgres::connect(url, NoTls)
+        .await
+        .expect("PostgreSQL accepts the connection");
+    tokio::spawn(connection);
+    client
+}
+
+struct World {
+    writer_url: String,
+    s3: S3,
+    bucket: String,
+}
+
+async fn world() -> World {
+    let tag: u64 = rand::rng().random();
+    let base = env("FBX_TEST_DATABASE_URL");
+    let root = connect(&base).await;
+    let name = format!("fbx_test_{tag:016x}");
+    root.batch_execute(&format!("CREATE DATABASE {name}"))
+        .await
+        .expect("a test database");
+    let (prefix, _) = base.rsplit_once('/').expect("a URL with a database");
+    let admin_url = format!("{prefix}/{name}");
+    let mut admin = connect(&admin_url).await;
+    let role = format!("fbx_writer_{tag:016x}");
+    let password = format!("pw{tag:016x}");
+    install(&mut admin, &role, &password)
+        .await
+        .expect("install");
+    let (scheme, rest) = admin_url.split_once("://").expect("a URL");
+    let (_, host) = rest.split_once('@').expect("credentials");
+    let s3 = S3::from_conf(
+        aws_sdk_s3::Config::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .endpoint_url(env("FBX_TEST_S3_ENDPOINT"))
+            .region(Region::new("us-east-1"))
+            .credentials_provider(Credentials::new(
+                env("FBX_TEST_S3_ACCESS_KEY"),
+                env("FBX_TEST_S3_SECRET_KEY"),
+                None,
+                None,
+                "test",
+            ))
+            .force_path_style(true)
+            .build(),
+    );
+    let bucket = format!("fbx-test-{tag:016x}");
+    s3.create_bucket()
+        .bucket(&bucket)
+        .object_lock_enabled_for_bucket(true)
+        .send()
+        .await
+        .expect("a bucket with Object Lock");
+    s3.put_object_lock_configuration()
+        .bucket(&bucket)
+        .object_lock_configuration(
+            ObjectLockConfiguration::builder()
+                .object_lock_enabled(ObjectLockEnabled::Enabled)
+                .rule(
+                    ObjectLockRule::builder()
+                        .default_retention(
+                            DefaultRetention::builder()
+                                .mode(ObjectLockRetentionMode::Compliance)
+                                .days(1)
+                                .build(),
+                        )
+                        .build(),
+                )
+                .build(),
+        )
+        .send()
+        .await
+        .expect("compliance-mode retention");
+    World {
+        writer_url: format!("{scheme}://{role}:{password}@{host}"),
+        s3,
+        bucket,
+    }
+}
+
+impl World {
+    fn store(&self) -> SegmentStore {
+        SegmentStore::new(self.s3.clone(), &self.bucket)
+    }
+
+    async fn writer(&self, holder: &str, ttl: Duration) -> JournalDb {
+        JournalDb::connect(&self.writer_url, holder, ttl)
+            .await
+            .expect("the lease is free")
+    }
+}
+
+fn records(n: u64) -> Vec<Record> {
+    let (mut chain, launch) = Chain::launch(G1, UtcMicros::new(T0), 1).expect("launch");
+    let mut out = vec![launch];
+    for i in 1..n {
+        out.push(
+            chain
+                .append(
+                    UtcMicros::new(T0 + i * 1000),
+                    Some(AccountId::new(u128::from(i % 3))),
+                    Body::ClockSample {
+                        offset_ns: 0,
+                        error_ns: i,
+                    },
+                )
+                .expect("append"),
+        );
+    }
+    out
+}
+
+fn head(records: &[Record]) -> Checkpoint {
+    let last = records.last().expect("a record");
+    Checkpoint::new(last.position, last.hash().expect("hash"))
+}
+
+#[tokio::test]
+async fn a_segment_is_created_once_with_its_sha256_checksum() {
+    let w = world().await;
+    let store = w.store();
+    let segment = Segment::cut(&records(10)).expect("cut");
+    assert_eq!(store.put(&segment).await.expect("put"), Put::Created);
+    let object =
+        w.s3.head_object()
+            .bucket(&w.bucket)
+            .key(segment.key().to_string())
+            .checksum_mode(ChecksumMode::Enabled)
+            .send()
+            .await
+            .expect("head");
+    assert!(
+        object.checksum_sha256().is_some(),
+        "S3 checked the upload's SHA-256"
+    );
+    assert_eq!(store.put(&segment).await.expect("again"), Put::AlreadyThere);
+    assert_eq!(
+        store.get(segment.key()).await.expect("get").as_deref(),
+        Some(segment.bytes())
+    );
+}
+
+#[tokio::test]
+async fn different_bytes_under_a_taken_key_are_an_integrity_breach() {
+    let w = world().await;
+    let store = w.store();
+    let ours = Segment::cut(&records(10)).expect("cut");
+    let (mut other, launch) = Chain::launch(G1, UtcMicros::new(T0 + 1), 1).expect("launch");
+    let mut forged = vec![launch];
+    for i in 1..10 {
+        forged.push(
+            other
+                .append(
+                    UtcMicros::new(T0 + i),
+                    None,
+                    Body::ClockSample {
+                        offset_ns: 1,
+                        error_ns: i,
+                    },
+                )
+                .expect("append"),
+        );
+    }
+    let theirs = Segment::cut(&forged).expect("cut");
+    assert_eq!(ours.key(), theirs.key());
+    store.put(&theirs).await.expect("first object");
+    let err = store.put(&ours).await.expect_err("a fork");
+    assert!(err.is_integrity_breach(), "{err}");
+}
+
+#[tokio::test]
+async fn a_locked_segment_cannot_be_deleted() {
+    let w = world().await;
+    let segment = Segment::cut(&records(10)).expect("cut");
+    w.store().put(&segment).await.expect("put");
+    let versions =
+        w.s3.list_object_versions()
+            .bucket(&w.bucket)
+            .send()
+            .await
+            .expect("versions");
+    let version = versions.versions()[0]
+        .version_id()
+        .expect("a version id")
+        .to_owned();
+    w.s3.delete_object()
+        .bucket(&w.bucket)
+        .key(segment.key().to_string())
+        .version_id(version)
+        .send()
+        .await
+        .expect_err("compliance mode refuses the delete");
+}
+
+#[tokio::test]
+async fn the_acknowledged_records_are_the_unbroken_run_in_the_bucket() {
+    let w = world().await;
+    let r = records(25);
+    let mut db = w.writer("a", Duration::from_secs(30)).await;
+    let store = w.store();
+    let mut archiver = Archiver::reconcile(&db, &store).await.expect("reconcile");
+    assert_eq!(archiver.acknowledged(), None);
+    db.append(&r[..10]).await.expect("append");
+    assert_eq!(
+        archiver.step(&mut db, &store).await.expect("step"),
+        Some(head(&r[..10]))
+    );
+    db.append(&r[10..]).await.expect("append");
+    assert_eq!(
+        archiver.step(&mut db, &store).await.expect("step"),
+        Some(head(&r))
+    );
+    assert_eq!(
+        archiver.step(&mut db, &store).await.expect("idle step"),
+        Some(head(&r)),
+        "nothing new, nothing defined"
+    );
+    let bucket = store.list().await.expect("list");
+    let walked = walk(&bucket, Checkpoint::before_launch(G1));
+    assert_eq!(walked.records, r);
+    assert_eq!(walked.end, head(&r));
+    assert_eq!(db.segments().await.expect("segments").len(), 2);
+}
+
+#[tokio::test]
+async fn a_crash_between_defining_and_uploading_loses_nothing_and_forks_nothing() {
+    let w = world().await;
+    let r = records(20);
+    let store = w.store();
+    let mut a = w.writer("a", SHORT).await;
+    let mut archiver = Archiver::reconcile(&a, &store).await.expect("reconcile");
+    a.append(&r[..10]).await.expect("append");
+    archiver
+        .step(&mut a, &store)
+        .await
+        .expect("first segment archived");
+    a.append(&r[10..]).await.expect("append");
+    a.renew()
+        .await
+        .expect("the lease runs a full term from here");
+    let defined = a
+        .define_segment(11, 20)
+        .await
+        .expect("defined, then the writer dies");
+    tokio::time::sleep(PAST_SHORT).await;
+    let mut b = w.writer("b", Duration::from_secs(30)).await;
+    let mut taken = Archiver::reconcile(&b, &store).await.expect("reconcile");
+    assert_eq!(taken.acknowledged(), Some(head(&r[..10])));
+    assert_eq!(
+        taken.step(&mut b, &store).await.expect("step"),
+        Some(head(&r))
+    );
+    assert_eq!(
+        store.get(defined.key()).await.expect("get").as_deref(),
+        Some(defined.bytes()),
+        "the new writer uploads exactly the old writer's segment"
+    );
+    assert_eq!(store.put(&defined).await.expect("again"), Put::AlreadyThere);
+    assert_eq!(
+        walk(
+            &store.list().await.expect("list"),
+            Checkpoint::before_launch(G1)
+        )
+        .records,
+        r
+    );
+}
+
+#[tokio::test]
+async fn reconcile_refuses_a_bucket_whose_object_differs_from_its_defined_segment() {
+    let w = world().await;
+    let r = records(10);
+    let store = w.store();
+    let mut a = w.writer("a", Duration::from_secs(30)).await;
+    a.append(&r).await.expect("append");
+    let defined = a.define_segment(1, 10).await.expect("defined");
+    w.s3.put_object()
+        .bucket(&w.bucket)
+        .key(defined.key().to_string())
+        .body(ByteStream::from_static(b"not the segment\n"))
+        .send()
+        .await
+        .expect("a stray object at the segment's key");
+    let err = Archiver::reconcile(&a, &store)
+        .await
+        .expect_err("the bucket's object is not the defined segment");
+    assert!(err.is_integrity_breach(), "{err}");
+}
+
+#[tokio::test]
+async fn a_backlog_across_a_recovery_is_archived_one_generation_per_segment() {
+    let w = world().await;
+    let g1 = records(10);
+    let g2_id = Generation::new(0xc0ff_ee00_1122_3344_5566_7788_99aa_bbcc);
+    let (mut chain, recovery) =
+        Chain::recover(g2_id, head(&g1), vec![], UtcMicros::new(T0 + 9_000_000)).expect("recover");
+    let mut g2 = vec![recovery];
+    for i in 1..5 {
+        g2.push(
+            chain
+                .append(
+                    UtcMicros::new(T0 + 9_000_000 + i),
+                    None,
+                    Body::ClockSample {
+                        offset_ns: 0,
+                        error_ns: i,
+                    },
+                )
+                .expect("append"),
+        );
+    }
+    let store = w.store();
+    let mut db = w.writer("a", Duration::from_secs(30)).await;
+    let mut archiver = Archiver::reconcile(&db, &store).await.expect("reconcile");
+    db.append(&g1).await.expect("append");
+    db.append(&g2)
+        .await
+        .expect("a recovery continues the journal");
+    assert_eq!(
+        archiver.step(&mut db, &store).await.expect("step"),
+        Some(head(&g2))
+    );
+    assert_eq!(
+        db.segments().await.expect("segments"),
+        vec![SegmentKey::new(G1, 1), SegmentKey::new(g2_id, 11)]
+    );
+    let mut all = g1.clone();
+    all.extend(g2);
+    assert_eq!(
+        walk(
+            &store.list().await.expect("list"),
+            Checkpoint::before_launch(G1)
+        )
+        .records,
+        all
+    );
+}
