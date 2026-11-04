@@ -16,3 +16,11 @@ script `check/clearing_cases.py`, written apart from this crate, holds the worke
 cases. `check/gen_vectors.py` makes 2,500 random books and uses it to work out their outcomes. The
 Rust tests run it afresh on every test run and check all of them. Collar holds, missing references, input limits and the property tests are in Rust
 only.
+
+The [`engine`] module is the writer's single sequence around the core (rules 2 to 8): it takes
+orders, cancels, modifies and cancel-alls, checks size, collar, funds, self-trade and open
+orders, seals the open batch, applies the core's outcome to balances and reserves, expires IOC
+orders, and then applies the requests queued against sealed orders one at a time in writer
+order, each at the position the writer gives it. Every answer names the target order's batch.
+It reads no clock: journal positions, days and reference prices (for orders and modifies alike)
+are inputs, so the same inputs replay to the same state.
