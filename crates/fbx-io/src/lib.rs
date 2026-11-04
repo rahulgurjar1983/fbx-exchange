@@ -4,5 +4,5 @@
 mod db;
 mod error;
 
-pub use db::{JournalDb, TRANSACTION_TIMEOUT, install};
+pub use db::{ACQUIRE_TIMEOUT, JournalDb, TRANSACTION_TIMEOUT, install};
 pub use error::IoError;

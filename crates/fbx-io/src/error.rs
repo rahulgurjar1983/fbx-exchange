@@ -20,16 +20,6 @@ enum Kind {
 }
 
 impl IoError {
-    pub(crate) const fn held(holder: String) -> Self {
-        Self {
-            kind: Kind::Held(holder),
-        }
-    }
-
-    pub(crate) const fn fenced() -> Self {
-        Self { kind: Kind::Fenced }
-    }
-
     pub(crate) fn chain_break(detail: impl fmt::Display) -> Self {
         Self {
             kind: Kind::ChainBreak(detail.to_string()),
@@ -40,6 +30,20 @@ impl IoError {
         Self {
             kind: Kind::Invalid(reason),
         }
+    }
+
+    pub(crate) fn from_database(e: tokio_postgres::Error) -> Self {
+        let message = || {
+            e.as_db_error()
+                .map_or_else(String::new, |d| d.message().to_owned())
+        };
+        let kind = match e.code().map(tokio_postgres::error::SqlState::code) {
+            Some("FB001") => Kind::Held(message()),
+            Some("FB002" | "25P04") => Kind::Fenced,
+            Some("FB003") => Kind::ChainBreak(message()),
+            _ => Kind::Database(e),
+        };
+        Self { kind }
     }
 
     pub(crate) fn migration(detail: impl fmt::Display) -> Self {
@@ -70,7 +74,7 @@ impl IoError {
 impl fmt::Display for IoError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.kind {
-            Kind::Held(holder) => write!(f, "the writer lease is held by {holder}"),
+            Kind::Held(detail) => write!(f, "the writer lease is {detail}"),
             Kind::Fenced => f.write_str("this writer's lease has expired or been taken over"),
             Kind::ChainBreak(detail) => write!(f, "does not continue the journal: {detail}"),
             Kind::Journal(e) => write!(f, "journal: {e}"),
