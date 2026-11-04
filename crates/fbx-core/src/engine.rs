@@ -411,18 +411,19 @@ impl Engine {
     /// `reference` (rules 2, 3 and 6). A repeated client id returns the first answer and
     /// changes nothing.
     pub fn place(&mut self, place: Place, at: Seq, reference: Option<Price>) -> Answer {
-        if self.draining() {
-            return answer(Reply::Rejected(Reject::OutcomePending), None);
-        }
         let Some(account) = self.accounts.get(&place.account) else {
             return answer(Reply::Rejected(Reject::UnknownAccount), None);
         };
         if let Some(first) = account.answers.get(&place.client_id) {
             return first.clone();
         }
-        let reply = match self.check_and_open(&place, at, reference) {
-            Ok(order) => Reply::Accepted { order },
-            Err(reject) => Reply::Rejected(reject),
+        let reply = if self.draining() {
+            Reply::Rejected(Reject::OutcomePending)
+        } else {
+            match self.check_and_open(&place, at, reference) {
+                Ok(order) => Reply::Accepted { order },
+                Err(reject) => Reply::Rejected(reject),
+            }
         };
         let a = answer(reply, None);
         if let Some(acc) = self.accounts.get_mut(&place.account) {
