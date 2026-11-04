@@ -549,8 +549,12 @@ counsel reviews it before any licence application.
           so it waits until every in-flight journal transaction has committed or aborted. No
           old-epoch transaction can commit after a takeover. The new writer reads the journal
           tail only after its takeover commits.
-        - Writer transactions have a 2-second `transaction_timeout` (PostgreSQL 17), so a stalled
-          old writer cannot block a takeover for long.
+        - Writer transactions have a 2-second `transaction_timeout` (PostgreSQL 17) by default,
+          so a stalled old writer cannot block a takeover for long. A session can change its own
+          timeout, so a takeover that has waited 5 seconds also ends the writer sessions that
+          block it and whose transactions are older than 2 seconds; a takeover is therefore
+          blocked for at most about 5 seconds. Writers write only through database functions that
+          check the lease and the chain themselves (2026-11-05, for Rahul's review at milestone 2).
         - Segments are defined in the database: each is a row (first and last sequence number,
           end hash), committed under a valid epoch before any upload. A segment's bytes come
           only from its rows. So any writer uploading a given segment produces identical bytes

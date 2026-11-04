@@ -16,9 +16,14 @@ mod embedded {
 /// for more than 5 seconds.
 pub const TRANSACTION_TIMEOUT: &str = "2s";
 
-/// The bound on the one transaction that takes the lease, which may wait up to 5 seconds for
-/// in-flight writer transactions and then end any writer session still holding the lease row.
+/// The bound on the one transaction that takes the lease.
+///
+/// It may wait for in-flight writer transactions; after [`BLOCKER_GRACE`] it ends the writer
+/// sessions that block it and are older than [`TRANSACTION_TIMEOUT`].
 pub const ACQUIRE_TIMEOUT: &str = "8s";
+
+/// How long a takeover waits for blocking writer transactions before ending them.
+pub const BLOCKER_GRACE: Duration = Duration::from_secs(5);
 
 /// Creates the schema and the writer role in the database `admin` is connected to.
 ///
@@ -38,20 +43,25 @@ pub async fn install(admin: &mut Client, role: &str, password: &str) -> Result<(
         .query_opt("SELECT 1 FROM pg_roles WHERE rolname = $1", &[&role])
         .await?
         .is_some();
+    if exists {
+        return Err(IoError::invalid(
+            "the writer role already exists; install makes its own, so it holds nothing else",
+        ));
+    }
     let row = admin
         .query_one(
-            "SELECT format('CREATE ROLE %I LOGIN PASSWORD %L', $1::text, $2::text),
+            "SELECT format('CREATE ROLE %I LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT \
+                            NOREPLICATION NOBYPASSRLS PASSWORD %L', $1::text, $2::text),
                     format('ALTER ROLE %I SET transaction_timeout = %L', $1::text, $3::text),
                     format('GRANT CONNECT ON DATABASE %I TO %I', current_database(), $1::text),
-                    format('GRANT SELECT ON journal, segment TO %I', $1::text),
-                    format('GRANT EXECUTE ON FUNCTION fbx_acquire(text, bigint), \
-                            fbx_renew(bigint, bigint), fbx_append(bigint, text[]), \
-                            fbx_define_segment(bigint, bigint, bigint) TO %I', $1::text)",
+                    format('GRANT SELECT ON public.journal, public.segment TO %I', $1::text),
+                    format('GRANT EXECUTE ON FUNCTION public.fbx_acquire(text, bigint), \
+                            public.fbx_renew(bigint, bigint), public.fbx_append(bigint, text[]), \
+                            public.fbx_define_segment(bigint, bigint, bigint) TO %I', $1::text)",
             &[&role, &password, &TRANSACTION_TIMEOUT],
         )
         .await?;
-    let skip = usize::from(exists);
-    for i in skip..row.len() {
+    for i in 0..row.len() {
         let sql: String = row.get(i);
         admin.batch_execute(&sql).await?;
     }
@@ -86,14 +96,30 @@ impl JournalDb {
         tokio::spawn(connection);
         let ttl_ms =
             i64::try_from(ttl.as_millis()).map_err(|_e| IoError::invalid("lease too long"))?;
+        let (watch, watch_connection) = tokio_postgres::connect(url, NoTls).await?;
+        tokio::spawn(watch_connection);
         client
             .batch_execute(&format!("SET transaction_timeout = '{ACQUIRE_TIMEOUT}'"))
             .await?;
-        let epoch: i64 = client
-            .query_one("SELECT fbx_acquire($1, $2)", &[&holder, &ttl_ms])
-            .await
-            .map_err(IoError::from_database)?
+        let pid: i32 = client
+            .query_one("SELECT pg_backend_pid()", &[])
+            .await?
             .get(0);
+        let params: [&(dyn tokio_postgres::types::ToSql + Sync); 2] = [&holder, &ttl_ms];
+        let acquire = client.query_one("SELECT fbx_acquire($1, $2)", &params);
+        let end_blockers = async {
+            tokio::time::sleep(BLOCKER_GRACE).await;
+            loop {
+                if let Err(e) = end_stale_blockers(&watch, pid).await {
+                    return e;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        };
+        let epoch: i64 = tokio::select! {
+            row = acquire => row.map_err(IoError::from_database)?.get(0),
+            failed = end_blockers => return Err(failed),
+        };
         client.batch_execute("RESET transaction_timeout").await?;
         Ok(Self {
             client,
@@ -214,6 +240,20 @@ impl JournalDb {
             .map(|r| Ok(SegmentKey::new(generation(r.get(0))?, seq_value(r.get(1))?)))
             .collect()
     }
+}
+
+async fn end_stale_blockers(watch: &Client, waiter: i32) -> Result<(), IoError> {
+    watch
+        .execute(
+            "SELECT pg_terminate_backend(a.pid)
+             FROM unnest(pg_blocking_pids($1)) AS b(pid)
+             JOIN pg_stat_activity a ON a.pid = b.pid
+             WHERE a.usename = current_user
+               AND a.xact_start < clock_timestamp() - $2::text::interval",
+            &[&waiter, &TRANSACTION_TIMEOUT],
+        )
+        .await?;
+    Ok(())
 }
 
 async fn tail(client: &impl GenericClient) -> Result<Option<Checkpoint>, IoError> {
