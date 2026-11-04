@@ -15,7 +15,7 @@ EXPECTED = {
     "rustdoc": "bare_urls broken_intra_doc_links missing_crate_level_docs private_intra_doc_links",
     "clippy": "allow_attributes_without_reason as_conversions as_pointer_underscore assertions_on_result_states cargo clone_on_ref_ptr complexity correctness deref_by_slicing disallowed_script_idents empty_drop empty_enum_variants_with_brackets empty_structs_with_brackets float_arithmetic fn_to_numeric_cast_any if_then_some_else_none map_err_ignore pedantic perf redundant_type_annotations renamed_function_params semicolon_outside_block style suspicious too_long_first_doc_paragraph undocumented_unsafe_blocks unnecessary_safety_comment unnecessary_safety_doc unneeded_field_pattern unused_result_ok",
 }
-ALLOWED = {"clippy::literal_string_with_formatting_args"}
+ALLOWED = {"clippy::literal_string_with_formatting_args", "clippy::multiple_crate_versions"}
 FORBIDDEN = {"rust::unsafe_code"}
 
 
@@ -36,6 +36,11 @@ if not members:
 for manifest in sorted(members):
     if tomllib.loads(manifest.read_text()).get("lints", {}).get("workspace") is not True:
         fails.append(f"{manifest.relative_to(ROOT)} does not set [lints] workspace = true")
+deny = tomllib.loads((ROOT / "deny.toml").read_text())
+if deny.get("bans", {}).get("multiple-versions") != "deny":
+    fails.append('deny.toml [bans] multiple-versions is not "deny", so allowing clippy::multiple_crate_versions leaves duplicates unchecked')
+if any(not s.get("reason") for s in deny.get("bans", {}).get("skip", [])):
+    fails.append("a deny.toml [bans] skip has no reason")
 if fails:
     sys.exit("FAIL lint table: " + ", ".join(fails))
 
