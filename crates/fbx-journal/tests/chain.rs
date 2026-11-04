@@ -865,11 +865,13 @@ fn after_the_seal(
             order: buy,
             lots: Lots::new(4),
             price: p(10_500_000),
+            fee: 4_000,
         },
         Body::Fill {
             order: sell,
             lots: Lots::new(4),
             price: p(10_500_000),
+            fee: 4_000,
         },
         Body::Rotation {
             number: batch.seq(),
