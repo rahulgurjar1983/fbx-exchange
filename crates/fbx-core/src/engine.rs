@@ -423,8 +423,9 @@ impl Engine {
 
     /// Cancels an order: at once if it is not sealed, else queued until the outcome (rule 5).
     pub fn cancel(&mut self, account: AccountId, order: OrderId, at: Seq) -> Answer {
+        let waits = self.waits(order);
         match self.live.get(&order) {
-            Some(l) if l.account == account && l.open.sealed => {
+            Some(l) if l.account == account && waits => {
                 let batch = l.open.batch;
                 self.queued
                     .push((at, account, order, QueuedRequest::Cancel));
@@ -456,8 +457,9 @@ impl Engine {
         at: Seq,
         reference: Option<Price>,
     ) -> Answer {
+        let waits = self.waits(order);
         match self.live.get(&order) {
-            Some(l) if l.account == account && l.open.sealed => {
+            Some(l) if l.account == account && waits => {
                 let batch = l.open.batch;
                 self.queued.push((
                     at,
@@ -628,15 +630,30 @@ impl Engine {
             return None;
         }
         let (made, account, order, request) = self.queued.remove(0);
+        let target = self
+            .live
+            .get(&order)
+            .filter(|l| l.account == account)
+            .map(|l| l.open.batch);
+        let Some(batch) = target else {
+            return Some((made, self.not_live(account, order)));
+        };
         let reply = match request {
-            QueuedRequest::Cancel => self.cancel(account, order, at),
+            QueuedRequest::Cancel => self.cancel_now(order),
             QueuedRequest::Modify {
                 price,
                 lots,
                 expected,
-            } => self.modify(account, order, price, lots, expected, at, reference),
+            } => self.modify_now(order, price, lots, expected, at, reference),
         };
-        Some((made, reply))
+        if let Reply::Replaced { old, new } = reply {
+            for q in &mut self.queued {
+                if q.2 == old {
+                    q.2 = new;
+                }
+            }
+        }
+        Some((made, answer(reply, batch)))
     }
 
     /// An account's balances; zero for an unknown account.
@@ -669,6 +686,13 @@ impl Engine {
             .collect();
         out.sort_by_key(|o| o.seq);
         out
+    }
+
+    /// Whether a new request on this order must queue: it is sealed, or requests queued
+    /// against it still wait to be applied (rule 4: queued requests apply in writer order).
+    fn waits(&self, order: OrderId) -> bool {
+        self.live.get(&order).is_some_and(|l| l.open.sealed)
+            || self.queued.iter().any(|q| q.2 == order)
     }
 
     /// The rotation state (rule 11).
