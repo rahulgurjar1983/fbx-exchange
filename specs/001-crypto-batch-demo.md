@@ -710,9 +710,10 @@ counsel reviews it before any licence application.
 ## Engineering rules for this spec
 
 - Follow the [Microsoft Pragmatic Rust Guidelines](https://microsoft.github.io/rust-guidelines/):
-  its M-STATIC-VERIFICATION lint set is in the workspace `Cargo.toml`, and CI fails on any
-  warning. CI also runs rustfmt, cargo-audit, cargo-udeps and cargo-hack. `unsafe` is
-  forbidden.
+  its M-STATIC-VERIFICATION lint set is in the workspace `Cargo.toml` at `deny`, not the
+  guideline's `warn`, so a lint stops a plain local `cargo build`, `cargo clippy` or
+  `cargo doc`, not only CI. CI also fails on any other warning, and runs rustfmt,
+  cargo-audit, cargo-udeps and cargo-hack. `unsafe` is forbidden.
 - Edition 2024; mimalloc in binaries.
 - Errors are structs per crate (M-ERRORS-CANONICAL-STRUCTS); binaries may use anyhow.
 - Logs go through `tracing` with message templates and `component.operation.state` event names.
@@ -873,8 +874,9 @@ the clock as an input.
 6. **End-to-end test** in CI: a Playwright browser signs up, places and cancels an order, then
    places one that fills against the sample ccxt bot. Both fill at the printed price, and the
    balances add up.
-7. **Static checks** pass in CI: the guideline lint set with warnings as errors, rustfmt,
-   cargo-audit, cargo-udeps and cargo-hack.
+7. **Static checks** pass in CI: the guideline lint set at `deny`, with any other warning as
+   an error, rustfmt, cargo-audit, cargo-udeps and cargo-hack. `check/lints_deny.py` proves a
+   planted lint fails a plain build, clippy and doc run with no flags.
 8. **Live:** the certification environment runs at a public HTTPS URL on AWS (CloudFront in
    front of one EC2 instance, RDS Multi-AZ, S3 in two regions). The sample bot, installed from a clean virtualenv on a laptop, trades
    against it.
