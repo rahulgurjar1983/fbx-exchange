@@ -1,0 +1,90 @@
+use std::fmt;
+
+use fbx_core::{AccountId, OrderId};
+
+/// Why a sealed state could not be encoded.
+///
+/// Each means the writer built a sealed state the exchange should never build.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitError {
+    kind: Kind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    MissingRotation(AccountId),
+    BatchMismatch(OrderId),
+    TooMany,
+}
+
+impl CommitError {
+    /// An account with an open order has no rotation number.
+    #[must_use]
+    pub const fn missing_rotation(account: AccountId) -> Self {
+        Self {
+            kind: Kind::MissingRotation(account),
+        }
+    }
+
+    /// An order's batch number is not the sequence number of its batch position.
+    #[must_use]
+    pub const fn batch_mismatch(order: OrderId) -> Self {
+        Self {
+            kind: Kind::BatchMismatch(order),
+        }
+    }
+
+    pub(crate) const fn too_many() -> Self {
+        Self {
+            kind: Kind::TooMany,
+        }
+    }
+
+    /// The account with no rotation number, for that error only.
+    #[must_use]
+    pub const fn account(&self) -> Option<AccountId> {
+        match self.kind {
+            Kind::MissingRotation(account) => Some(account),
+            Kind::BatchMismatch(_) | Kind::TooMany => None,
+        }
+    }
+
+    /// The order whose batch did not match, for that error only.
+    #[must_use]
+    pub const fn order(&self) -> Option<OrderId> {
+        match self.kind {
+            Kind::BatchMismatch(order) => Some(order),
+            Kind::MissingRotation(_) | Kind::TooMany => None,
+        }
+    }
+
+    /// The sealed state had 2^32 or more orders or rotation entries.
+    #[must_use]
+    pub const fn is_too_many(&self) -> bool {
+        matches!(self.kind, Kind::TooMany)
+    }
+}
+
+impl fmt::Display for CommitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.kind {
+            Kind::MissingRotation(account) => {
+                write!(
+                    f,
+                    "account {} has an open order and no rotation number",
+                    account.get()
+                )
+            }
+            Kind::BatchMismatch(order) => {
+                write!(
+                    f,
+                    "order {} has a batch that is not its batch position",
+                    order.get()
+                )
+            }
+            Kind::TooMany => f.write_str("a sealed state has 2^32 or more orders or accounts"),
+        }
+    }
+}
+
+impl std::error::Error for CommitError {}

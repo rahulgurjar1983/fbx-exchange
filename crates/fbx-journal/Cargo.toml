@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 fbx-core = { path = "../fbx-core" }
+sha2 = "0.10"
 
 [dev-dependencies]
 serde = { version = "1", features = ["derive"] }
