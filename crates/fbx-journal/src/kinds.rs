@@ -106,9 +106,17 @@ pub(crate) fn to_value(body: &Body) -> Option<Value> {
         }
         Body::OrderCancelled { order, by } => json!({"order": order, "by": by_name(*by)}),
         Body::OrderModified { order, lots } => json!({"order": order, "lots": lots.get()}),
-        Body::OrderReplaced { order, price, lots } => {
-            json!({"order": order, "price": price.ticks(), "lots": lots.get()})
-        }
+        Body::OrderReplaced {
+            order,
+            price,
+            lots,
+            reference,
+        } => json!({
+            "order": order,
+            "price": price.ticks(),
+            "lots": lots.get(),
+            "reference": reference.map(Price::ticks),
+        }),
         Body::OrderExpired { order } => json!({"order": order}),
         Body::RequestQueued { order, request } => match request {
             QueuedRequest::Cancel => json!({"order": order, "request": "cancel"}),
@@ -214,11 +222,12 @@ pub(crate) fn from_value(kind: &str, value: &Value) -> Option<Result<Body, Journ
                 lots: Lots::new(number(f, "lots")?),
             })
         }),
-        "order_replaced" => fields(value, &["lots", "order", "price"]).and_then(|f| {
+        "order_replaced" => fields(value, &["lots", "order", "price", "reference"]).and_then(|f| {
             Ok(Body::OrderReplaced {
                 order: number(f, "order")?,
                 price: Price::new(number(f, "price")?),
                 lots: Lots::new(number(f, "lots")?),
+                reference: optional_number(f, "reference")?.map(Price::new),
             })
         }),
         "order_expired" => fields(value, &["order"]).and_then(|f| {

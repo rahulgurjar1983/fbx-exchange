@@ -141,6 +141,8 @@ pub enum Body {
         price: Price,
         /// The new size.
         lots: Lots,
+        /// The reference the new order was checked against.
+        reference: Option<Price>,
     },
     /// An immediate-or-cancel order expired after its batch's outcome.
     OrderExpired {
