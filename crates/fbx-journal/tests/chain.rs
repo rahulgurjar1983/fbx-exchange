@@ -836,6 +836,7 @@ fn engine_bodies(published: &[Record]) -> Vec<Body> {
     bodies.push(Body::Snapshot {
         covers: published[published.len() - 2].position,
         digest: [0xab; 32],
+        format: 1,
     });
     bodies
 }
