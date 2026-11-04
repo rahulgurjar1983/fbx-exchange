@@ -21,8 +21,10 @@ struct Vector {
 const HASH_SEEDS: [&str; 3] = ["0", "1", "4242"];
 
 fn generate(user: &str, hash_seed: &str) -> String {
-    let out =
-        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("vectors-{user}-{hash_seed}.json"));
+    let out = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "vectors-{}-{user}-{hash_seed}.json",
+        std::process::id()
+    ));
     if out.exists() {
         std::fs::remove_file(&out).expect("an old vectors file can be removed");
     }
@@ -39,7 +41,9 @@ fn generate(user: &str, hash_seed: &str) -> String {
         "{script} --out {} failed: {status}",
         out.display()
     );
-    std::fs::read_to_string(&out).expect("the generator wrote its vectors")
+    let text = std::fs::read_to_string(&out).expect("the generator wrote its vectors");
+    std::fs::remove_file(&out).expect("the vectors file can be removed after reading");
+    text
 }
 
 fn load() -> Vec<Vector> {
