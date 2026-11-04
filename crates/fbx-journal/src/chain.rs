@@ -111,6 +111,12 @@ impl Chain {
         Ok(record)
     }
 
+    /// Continues a journal whose last record is `head`, as a restarted writer does.
+    #[must_use]
+    pub const fn resume(head: Checkpoint) -> Self {
+        Self { head }
+    }
+
     /// The last record written: its position and hash.
     #[must_use]
     pub const fn head(&self) -> Checkpoint {

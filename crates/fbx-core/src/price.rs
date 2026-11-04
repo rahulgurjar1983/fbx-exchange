@@ -26,7 +26,7 @@ fn level_totals(orders: &[Order], side: Side) -> Result<BTreeMap<Price, u128>, C
     Ok(levels)
 }
 
-fn rows(orders: &[Order]) -> Result<Vec<Row>, ClearError> {
+fn depth(orders: &[Order]) -> Result<Vec<(Price, u128, u128)>, ClearError> {
     let buys = level_totals(orders, Side::Buy)?;
     let sells = level_totals(orders, Side::Sell)?;
     let candidates: BTreeSet<Price> = buys.keys().chain(sells.keys()).copied().collect();
@@ -40,22 +40,46 @@ fn rows(orders: &[Order]) -> Result<Vec<Row>, ClearError> {
         demand.push(sum);
     }
     demand.reverse();
-    let mut rows = Vec::with_capacity(candidates.len());
+    let mut points = Vec::with_capacity(candidates.len());
     let mut supply = 0_u128;
     let mut levels = sells.iter().peekable();
     for (price, demand) in candidates.iter().zip(demand) {
         while let Some((_, lots)) = levels.next_if(|(p, _)| *p <= price) {
             supply = supply.checked_add(*lots).ok_or(ClearError::overflow())?;
         }
-        rows.push(Row {
-            price: *price,
-            volume: demand.min(supply),
-            surplus: signed(demand)?
-                .checked_sub(signed(supply)?)
-                .ok_or(ClearError::overflow())?,
-        });
+        points.push((*price, demand, supply));
     }
-    Ok(rows)
+    Ok(points)
+}
+
+fn rows(orders: &[Order]) -> Result<Vec<Row>, ClearError> {
+    depth(orders)?
+        .into_iter()
+        .map(|(price, demand, supply)| {
+            Ok(Row {
+                price,
+                volume: demand.min(supply),
+                surplus: signed(demand)?
+                    .checked_sub(signed(supply)?)
+                    .ok_or(ClearError::overflow())?,
+            })
+        })
+        .collect()
+}
+
+/// The two public curves of a batch (rules 9 and 13).
+///
+/// At every limit price in the batch, in rising order: `D(p)`, the total size of buys with
+/// limit at or above `p`, and `S(p)`, the total size of sells with limit at or below `p`.
+///
+/// # Errors
+///
+/// Fails if a total overflows.
+pub fn curves(orders: &[Order]) -> Result<Vec<(Price, Lots, Lots)>, ClearError> {
+    depth(orders)?
+        .into_iter()
+        .map(|(price, demand, supply)| Ok((price, to_lots(demand)?, to_lots(supply)?)))
+        .collect()
 }
 
 pub(crate) fn resting_improvement(
