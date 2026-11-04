@@ -311,15 +311,14 @@ fn a_recovery_continues_numbering_and_the_walk_follows_it() {
 }
 
 #[test]
-fn a_recovery_mid_segment_leaves_the_rest_of_that_segment() {
+fn a_recovery_branching_inside_a_segment_is_not_followed() {
     let (_, g1) = build(30);
     let g2 = recovered(&g1[14], G2, vec![], 9_000_000, 5);
     let mut s = store(&g1, 10);
     s.extend(store(&g2, 10));
     let w = walk(&s, Checkpoint::before_launch(G1));
-    let mut want = seqs(&g1[..15]);
-    want.extend(seqs(&g2));
-    assert_eq!(seqs(&w.records), want);
+    assert_eq!(seqs(&w.records), seqs(&g1));
+    assert_eq!(w.unreached, vec![key(G2, 16)]);
 }
 
 #[test]
@@ -420,14 +419,17 @@ fn key(generation: Generation, first: u64) -> SegmentKey {
 }
 
 #[test]
-fn a_recovery_mid_segment_reports_the_orphaned_tail_of_that_segment() {
-    let (_, g1) = build(30);
-    let g2 = recovered(&g1[14], G2, vec![], 9_000_000, 5);
+fn a_recovery_whose_parent_segment_overlaps_another_is_not_followed() {
+    let (_, g1) = build(20);
+    let g2 = recovered(&g1[9], G2, vec![], 9_000_000, 5);
     let mut s = store(&g1, 10);
+    let inner = Segment::cut(&g1[4..6]).expect("cut");
+    s.insert(inner.key(), inner.bytes().to_vec());
     s.extend(store(&g2, 10));
-    let w = walk(&s, Checkpoint::before_launch(G1));
-    assert_eq!(w.partial, vec![(key(G1, 11), 15)]);
-    assert_eq!(w.unreached, vec![key(G1, 21)]);
+    let from = Checkpoint::new(g1[9].position, g1[9].hash().expect("hash"));
+    let w = walk(&s, from);
+    assert_eq!(w.stop, Stop::Overlap(key(G1, 1), key(G1, 5)));
+    assert!(w.records.is_empty());
 }
 
 #[test]
@@ -521,16 +523,31 @@ fn overlapping_segments_stop_the_walk() {
 }
 
 #[test]
-fn a_branch_at_the_starting_checkpoint_reports_its_segment_as_partial() {
+fn a_branch_at_the_starting_checkpoint_is_followed_and_earlier_segments_are_listed() {
     let (_, g1) = build(30);
-    let g2 = recovered(&g1[14], G2, vec![], 9_000_000, 5);
+    let g2 = recovered(&g1[19], G2, vec![], 9_000_000, 5);
     let mut s = store(&g1, 10);
     s.extend(store(&g2, 10));
-    let from = Checkpoint::new(g1[14].position, g1[14].hash().expect("hash"));
+    let from = Checkpoint::new(g1[19].position, g1[19].hash().expect("hash"));
     let w = walk(&s, from);
     assert_eq!(seqs(&w.records), seqs(&g2));
-    assert_eq!(w.partial, vec![(key(G1, 11), 15)]);
-    assert_eq!(w.unreached, vec![key(G1, 21)]);
+    assert_eq!(w.stop, Stop::End);
+    assert_eq!(w.unreached, vec![key(G1, 1), key(G1, 11), key(G1, 21)]);
+}
+
+#[test]
+fn a_branch_from_a_segment_of_another_history_is_not_followed() {
+    let (_, g1) = build(20);
+    let (mut other, launch) = Chain::launch(G1, UtcMicros::new(T0 + 1), 1).expect("launch");
+    let mut forged = vec![launch];
+    for i in 1..20 {
+        forged.push(sample(&mut other, i + 7));
+    }
+    let g2 = recovered(&forged[19], G2, vec![], 9_000_000, 5);
+    let mut s = store(&g1, 10);
+    s.extend(store(&g2, 10));
+    let w = walk(&s, Checkpoint::before_launch(G1));
+    assert_eq!(seqs(&w.records), seqs(&g1));
 }
 
 #[test]
