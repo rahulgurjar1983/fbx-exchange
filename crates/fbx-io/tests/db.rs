@@ -115,6 +115,29 @@ fn records(n: u64) -> Vec<Record> {
     out
 }
 
+async fn wait_on_lock(admin: &Client, application: &str) {
+    let waiting = async {
+        loop {
+            let n: i64 = admin
+                .query_one(
+                    "SELECT count(*) FROM pg_stat_activity \
+                     WHERE application_name = $1 AND wait_event_type = 'Lock'",
+                    &[&application],
+                )
+                .await
+                .expect("activity")
+                .get(0);
+            if n > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), waiting)
+        .await
+        .expect("the session waits on the lease row's lock");
+}
+
 async fn writer(db: &Db, holder: &str, ttl: Duration) -> JournalDb {
     JournalDb::connect(&db.writer_url, holder, ttl)
         .await
@@ -227,7 +250,7 @@ async fn a_takeover_waits_for_an_in_flight_writer_transaction() {
         .await
         .expect("the writer's lease check");
     tokio::time::sleep(PAST_SHORT).await;
-    let url = db.writer_url.clone();
+    let url = format!("{}?application_name=takeover_b", db.writer_url);
     let takeover = tokio::spawn(async move {
         JournalDb::connect(&url, "b", Duration::from_secs(30))
             .await
@@ -235,26 +258,7 @@ async fn a_takeover_waits_for_an_in_flight_writer_transaction() {
             .epoch()
     });
     let admin = connect(&db.admin_url).await;
-    let waiting = async {
-        loop {
-            let n: i64 = admin
-                .query_one(
-                    "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' \
-                     AND datname = current_database()",
-                    &[],
-                )
-                .await
-                .expect("activity")
-                .get(0);
-            if n > 0 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    };
-    tokio::time::timeout(SHORT, waiting)
-        .await
-        .expect("the takeover waits on the in-flight transaction's lock");
+    wait_on_lock(&admin, "takeover_b").await;
     assert!(!takeover.is_finished());
     txn.commit().await.expect("commit");
     assert_eq!(takeover.await.expect("joined"), 2);
@@ -332,22 +336,21 @@ async fn a_renewal_that_waits_past_expiry_is_fenced() {
     held.batch_execute("SET transaction_timeout = '20s'")
         .await
         .expect("a longer bound for this stand-in for a slow writer, set before it begins");
-    let mut a = writer(&db, "a", SHORT).await;
+    let admin = connect(&db.admin_url).await;
+    let url = format!("{}?application_name=renewer", db.writer_url);
+    let mut a = JournalDb::connect(&url, "a", SHORT).await.expect("lease");
     let leased = Instant::now();
-    tokio::time::sleep(Duration::from_millis(900)).await;
+    tokio::time::sleep(Duration::from_millis(1300).saturating_sub(leased.elapsed())).await;
     let txn = held.transaction().await.expect("begin");
     txn.execute("SELECT fbx_append($1, ARRAY[]::text[])", &[&a.epoch()])
         .await
         .expect("holds the lease row");
     let release = async {
+        wait_on_lock(&admin, "renewer").await;
         tokio::time::sleep(Duration::from_millis(2400).saturating_sub(leased.elapsed())).await;
         txn.commit().await.expect("commit");
     };
-    let renew = async {
-        tokio::time::sleep(Duration::from_secs(1).saturating_sub(leased.elapsed())).await;
-        a.renew().await
-    };
-    let (renewed, ()) = tokio::join!(renew, release);
+    let (renewed, ()) = tokio::join!(a.renew(), release);
     assert!(
         renewed
             .expect_err("the lease expired while the renewal waited")
@@ -461,4 +464,123 @@ async fn two_first_writers_at_once_get_one_lease_and_one_held() {
         .count();
     let won = [&x, &y].iter().filter(|r| r.is_ok()).count();
     assert_eq!((won, held), (1, 1));
+}
+
+#[tokio::test]
+async fn a_temporary_lease_table_does_not_fool_the_lease_check() {
+    let db = fresh().await;
+    let r = records(12);
+    let mut a = writer(&db, "a", SHORT).await;
+    a.append(&r[..10]).await.expect("append");
+    tokio::time::sleep(PAST_SHORT).await;
+    let _b = writer(&db, "b", Duration::from_secs(30)).await;
+    let raw = connect(&db.writer_url).await;
+    let _ = raw
+        .batch_execute(
+            "CREATE TEMP TABLE lease (id smallint, epoch bigint, holder text, expires_at timestamptz); \
+             INSERT INTO lease VALUES (1, 1, 'a', now() + interval '1 hour')",
+        )
+        .await;
+    let lines: Vec<String> = r[10..].iter().map(|x| x.to_line().expect("line")).collect();
+    let err = raw
+        .execute("SELECT fbx_append($1, $2)", &[&a.epoch(), &lines])
+        .await
+        .expect_err("fenced");
+    assert_eq!(
+        err.code().map(tokio_postgres::error::SqlState::code),
+        Some("FB002")
+    );
+}
+
+#[tokio::test]
+async fn malformed_lines_are_refused_and_every_accepted_line_segments() {
+    let db = fresh().await;
+    let r = records(10);
+    let mut w = writer(&db, "a", Duration::from_secs(30)).await;
+    w.append(&r[..5]).await.expect("append");
+    let tail = w.tail().await.expect("tail").expect("a tail");
+    let generation = format!("{:032x}", G1.get());
+    let prev = tail.hash.to_string();
+    let raw = connect(&db.writer_url).await;
+    let bad = [
+        format!(
+            "{{\"account\":null,\"body\":{{}},\"gen\":\"{generation}\",\"kind\":\"mystery\",\"prev\":\"{prev}\",\"seq\":6,\"time\":\"2026-11-05T00:00:01.000000Z\"}}"
+        ),
+        format!(
+            "{{\"account\":null,\"body\":{{}},\"gen\":\"{:032x}\",\"kind\":\"region_loss_recovery\",\"prev\":\"{prev}\",\"seq\":6,\"time\":\"2026-11-05T00:00:01.000000Z\"}}",
+            9
+        ),
+        format!(
+            "{{\"account\":null,\"body\":{{\"error_ns\":1,\"offset_ns\":0}},\"gen\":\"{generation}\",\"kind\":\"clock_sample\",\"prev\":\"{prev}\",\"seq\":null,\"time\":\"2026-11-05T00:00:01.000000Z\"}}"
+        ),
+        format!(
+            "{{\"account\":null,\"body\":{{\"error_ns\":1,\"offset_ns\":0}},\"gen\":\"{generation}\",\"kind\":\"clock_sample\",\"seq\":6,\"time\":\"2026-11-05T00:00:01.000000Z\"}}"
+        ),
+        "not json".to_owned(),
+    ];
+    for line in bad {
+        let err = raw
+            .execute(
+                "SELECT fbx_append($1, $2)",
+                &[&w.epoch(), &vec![line.clone()]],
+            )
+            .await
+            .expect_err(&line);
+        assert_eq!(
+            err.code().map(tokio_postgres::error::SqlState::code),
+            Some("FB003"),
+            "{line}: {err}"
+        );
+    }
+    w.append(&r[5..]).await.expect("append");
+    w.define_segment(1, 10)
+        .await
+        .expect("every accepted line segments");
+}
+
+#[tokio::test]
+async fn install_refuses_a_role_that_already_exists() {
+    let tag: u64 = rand::rng().random();
+    let base = admin_base();
+    let root = connect(&base).await;
+    let role = format!("fbx_existing_{tag:016x}");
+    root.batch_execute(&format!("CREATE ROLE {role} LOGIN SUPERUSER PASSWORD 'x'"))
+        .await
+        .expect("a pre-existing privileged role");
+    let name = format!("fbx_test_{tag:016x}");
+    root.batch_execute(&format!("CREATE DATABASE {name}"))
+        .await
+        .expect("a test database");
+    let mut admin = connect(&with_database(&base, &name)).await;
+    let err = install(&mut admin, &role, "pw")
+        .await
+        .expect_err("an existing role");
+    assert!(err.to_string().contains("already exists"), "{err}");
+}
+
+#[tokio::test]
+async fn a_contender_facing_a_live_lease_is_refused_at_once_and_ends_nothing() {
+    let db = fresh().await;
+    let mut held = connect(&db.writer_url).await;
+    held.batch_execute("SET transaction_timeout = '20s'")
+        .await
+        .expect("a longer bound");
+    let a = writer(&db, "a", Duration::from_secs(30)).await;
+    let txn = held.transaction().await.expect("begin");
+    txn.execute("SELECT fbx_append($1, ARRAY[]::text[])", &[&a.epoch()])
+        .await
+        .expect("a live writer's transaction");
+    let started = Instant::now();
+    let err = JournalDb::connect(&db.writer_url, "b", Duration::from_secs(30))
+        .await
+        .expect_err("held");
+    assert!(err.is_held(), "{err}");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    txn.commit()
+        .await
+        .expect("the live writer's transaction was not ended");
 }
