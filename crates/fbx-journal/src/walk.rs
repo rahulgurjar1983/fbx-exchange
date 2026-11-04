@@ -28,7 +28,12 @@ pub struct Walk {
     pub end: Checkpoint,
     /// Why the walk ended.
     pub stop: Stop,
-    /// Segments no record of the walk came from, in key order.
+    /// The segments the walk read records from, in key order. From a walk that starts before
+    /// launch, this is the manifest of active-chain objects.
+    pub active: Vec<SegmentKey>,
+    /// Segments no record of the walk came from, in key order. Only a walk that starts before
+    /// launch makes these the orphans; a walk from a later checkpoint lists the segments before
+    /// it too.
     pub unreached: Vec<SegmentKey>,
     /// Several recoveries branched at one point and none named all the others as orphaned, so
     /// the latest by its record's time was taken. An integrity breach to page on.
@@ -109,6 +114,7 @@ impl<'a> Store<'a> {
     fn branches(
         &mut self,
         overlaps: &HashMap<SegmentKey, (SegmentKey, SegmentKey)>,
+        trusted: Checkpoint,
     ) -> HashMap<Checkpoint, Vec<Branch>> {
         let mut branches: HashMap<Checkpoint, Vec<Branch>> = HashMap::new();
         for keys in self.keys_by_generation() {
@@ -122,7 +128,7 @@ impl<'a> Store<'a> {
                 let follows = parent.position.seq().checked_add(1) == Some(first.position.seq());
                 if follows
                     && first.prev == parent.hash
-                    && self.ends_sound_segment(*parent, overlaps)
+                    && (*parent == trusted || self.ends_sound_segment(*parent, overlaps))
                 {
                     branches.entry(*parent).or_default().push(Branch {
                         generation: first.position.generation(),
@@ -181,27 +187,36 @@ fn starts_wrongly(record: &Record, end: Checkpoint) -> bool {
 pub fn walk(segments: &BTreeMap<SegmentKey, Vec<u8>>, from: Checkpoint) -> Walk {
     let mut store = Store::new(segments);
     let overlaps = store.overlaps();
-    let branches = store.branches(&overlaps);
+    let branches = store.branches(&overlaps, from);
     let mut walk = Walk {
         records: Vec::new(),
         end: from,
         stop: Stop::End,
+        active: Vec::new(),
         unreached: Vec::new(),
         ambiguous: false,
     };
     let mut reached: BTreeSet<SegmentKey> = BTreeSet::new();
     let mut generation = from.position.generation();
-    let start = store
+    let before: Vec<SegmentKey> = store
         .by_generation
         .get(&generation)
         .filter(|_| from.position.seq() > 0)
-        .and_then(|f| f.range(..=from.position.seq()).next_back())
-        .and_then(|(_, k)| overlaps.get(k));
+        .map(|f| f.range(..=from.position.seq()).map(|(_, k)| *k).collect())
+        .unwrap_or_default();
+    let start = before
+        .into_iter()
+        .filter(|k| {
+            store
+                .read(*k)
+                .and_then(|r| r.last().map(|l| l.position.seq()))
+                .is_some_and(|last| last >= from.position.seq())
+        })
+        .find_map(|k| overlaps.get(&k).copied());
     if let Some((a, b)) = start {
-        walk.stop = Stop::Overlap(*a, *b);
-        return walk;
+        walk.stop = Stop::Overlap(a, b);
     }
-    'chain: loop {
+    'chain: while start.is_none() {
         if let Some(candidates) = branches.get(&walk.end) {
             let (chosen, clear) = choose(candidates);
             generation = chosen;
@@ -251,6 +266,7 @@ pub fn walk(segments: &BTreeMap<SegmentKey, Vec<u8>>, from: Checkpoint) -> Walk 
         .filter(|k| !reached.contains(k))
         .copied()
         .collect();
+    walk.active = reached.into_iter().collect();
     walk
 }
 

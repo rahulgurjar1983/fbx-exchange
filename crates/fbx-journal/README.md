@@ -23,7 +23,10 @@ on its records.
 recovery's generation at its parent position, and ends at the first missing, failing or
 overlapping segment. It follows a recovery only from the last record of a whole, sound segment,
 since a recovery point always ends one, so no segment is ever partly on the chain. It reports
-the segments it never reached; a walk from a later checkpoint lists the ones before it too. Only `Chain::launch` and `Chain::recover` write a generation's first
+the segments it read (from before launch, the manifest of active-chain objects) and those it
+never reached; only a walk from before launch makes those the orphans. A recovery that names
+the walk's own starting checkpoint is followed even if its parent's object is missing, since
+the caller vouches for that checkpoint. Only `Chain::launch` and `Chain::recover` write a generation's first
 record, and no reader accepts one that breaks a generation rule.
 
 ## The seal commitment
