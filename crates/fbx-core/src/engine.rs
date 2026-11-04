@@ -91,6 +91,9 @@ pub enum Reject {
     ChangedByFill,
     /// The account has claimed the faucet today.
     FaucetUsed,
+    /// The last batch's queued requests are still being applied; nothing else may run between
+    /// an outcome and its queued requests (rule 4).
+    OutcomePending,
 }
 
 impl fmt::Display for Reject {
@@ -111,6 +114,7 @@ impl fmt::Display for Reject {
             Self::AlreadyExpired => "already expired",
             Self::ChangedByFill => "order changed by fill",
             Self::FaucetUsed => "faucet already claimed today",
+            Self::OutcomePending => "the last batch's queued requests are still being applied",
         })
     }
 }
@@ -377,6 +381,9 @@ impl Engine {
     ///
     /// Fails if the account is unknown or has claimed on `day` or a later day.
     pub fn faucet(&mut self, account: AccountId, day: u32) -> Result<(), Reject> {
+        if self.draining() {
+            return Err(Reject::OutcomePending);
+        }
         let a = self
             .accounts
             .get_mut(&account)
@@ -404,6 +411,9 @@ impl Engine {
     /// `reference` (rules 2, 3 and 6). A repeated client id returns the first answer and
     /// changes nothing.
     pub fn place(&mut self, place: Place, at: Seq, reference: Option<Price>) -> Answer {
+        if self.draining() {
+            return answer(Reply::Rejected(Reject::OutcomePending), None);
+        }
         let Some(account) = self.accounts.get(&place.account) else {
             return answer(Reply::Rejected(Reject::UnknownAccount), None);
         };
@@ -423,6 +433,9 @@ impl Engine {
 
     /// Cancels an order: at once if it is not sealed, else queued until the outcome (rule 5).
     pub fn cancel(&mut self, account: AccountId, order: OrderId, at: Seq) -> Answer {
+        if self.draining() {
+            return answer(Reply::Rejected(Reject::OutcomePending), None);
+        }
         let waits = self.waits(order);
         match self.live.get(&order) {
             Some(l) if l.account == account && waits => {
@@ -457,6 +470,9 @@ impl Engine {
         at: Seq,
         reference: Option<Price>,
     ) -> Answer {
+        if self.draining() {
+            return answer(Reply::Rejected(Reject::OutcomePending), None);
+        }
         let waits = self.waits(order);
         match self.live.get(&order) {
             Some(l) if l.account == account && waits => {
@@ -487,6 +503,9 @@ impl Engine {
     /// Cancels every unsealed order of the account at once and queues cancels for its sealed
     /// ones (the maker's kill switch).
     pub fn cancel_all(&mut self, account: AccountId, at: Seq) -> Answer {
+        if self.draining() {
+            return answer(Reply::Rejected(Reject::OutcomePending), None);
+        }
         let mine: Vec<(OrderId, bool)> = self
             .live
             .iter()
@@ -688,11 +707,14 @@ impl Engine {
         out
     }
 
-    /// Whether a new request on this order must queue: it is sealed, or requests queued
-    /// against it still wait to be applied (rule 4: queued requests apply in writer order).
+    /// Whether a new request on this order must queue: it is sealed.
     fn waits(&self, order: OrderId) -> bool {
         self.live.get(&order).is_some_and(|l| l.open.sealed)
-            || self.queued.iter().any(|q| q.2 == order)
+    }
+
+    /// Whether the last outcome's queued requests are still being applied.
+    fn draining(&self) -> bool {
+        self.sealed.is_none() && !self.queued.is_empty()
     }
 
     /// The rotation state (rule 11).
