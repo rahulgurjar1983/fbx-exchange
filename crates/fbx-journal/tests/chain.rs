@@ -136,6 +136,27 @@ fn a_record_too_large_for_json_numbers_is_refused_when_written() {
     r.expect_err("a number above 2^53 - 1 cannot be written");
 }
 
+#[test]
+fn a_balance_beyond_json_numbers_round_trips_as_a_decimal_string() {
+    let (mut chain, _) = Chain::launch(G1, UtcMicros::new(T0), 1).expect("launch");
+    for amount in [1u128 << 53, u128::from(u64::MAX) + 1, u128::MAX] {
+        let r = chain
+            .append(
+                UtcMicros::new(T0 + 1),
+                Some(AccountId::new(1)),
+                Body::Balance {
+                    asset: fbx_journal::Asset::Usdt,
+                    available: amount,
+                    reserved: amount - 1,
+                },
+            )
+            .expect("any balance the engine holds can be written");
+        let line = r.to_line().expect("encodes");
+        assert!(line.contains(&format!("\"available\":\"{amount}\"")));
+        assert_eq!(Record::parse_line(&line).expect("parses"), r);
+    }
+}
+
 fn build(n: u64) -> (Chain, Vec<Record>) {
     let (mut chain, launch) = Chain::launch(G1, UtcMicros::new(T0), 1).expect("launch");
     let mut records = vec![launch];
@@ -734,7 +755,7 @@ fn engine_bodies(published: &[Record]) -> Vec<Body> {
     use fbx_journal::Asset;
     let seq = |i: usize| published[i].position.seq();
     let (buy, sell, batch, queued, replacement) =
-        (seq(4), seq(7), published[8].position, seq(9), seq(15));
+        (seq(4), seq(7), published[8].position, seq(9), seq(16));
     let p = Price::new;
     let balance = |asset, available, reserved| Body::Balance {
         asset,
@@ -797,9 +818,10 @@ fn after_the_seal(
     queued: u64,
     replacement: u64,
 ) -> Vec<Body> {
+    use fbx_core::engine::QueuedRequest;
     use fbx_core::engine::Reject;
     use fbx_core::{HoldReason, Lots};
-    use fbx_journal::{RecordedOutcome, RequestKind};
+    use fbx_journal::RecordedOutcome;
     let p = Price::new;
     let later = |n: u64| Position::new(batch.generation(), batch.seq() + n);
     vec![
@@ -824,9 +846,16 @@ fn after_the_seal(
             lots: Lots::new(4),
             price: p(10_500_000),
         },
+        Body::Rotation {
+            number: batch.seq(),
+        },
         Body::RequestRefused {
             order: buy,
-            request: RequestKind::Modify,
+            request: QueuedRequest::Modify {
+                price: p(10_500_000),
+                lots: Lots::new(6),
+                expected: Lots::new(10),
+            },
             reason: Reject::ChangedByFill,
             queued_at: Some(queued),
             reference: Some(p(10_200_000)),
