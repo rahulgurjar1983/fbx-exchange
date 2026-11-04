@@ -88,3 +88,36 @@ impl fmt::Display for CommitError {
 }
 
 impl std::error::Error for CommitError {}
+
+/// Why a record, a segment or a chain step was refused.
+///
+/// A refusal on reading means stored bytes are not what this crate writes; on writing, it
+/// means the writer asked for something the journal cannot hold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JournalError {
+    reason: &'static str,
+    detail: String,
+}
+
+impl JournalError {
+    pub(crate) fn new(reason: &'static str, detail: impl fmt::Display) -> Self {
+        Self {
+            reason,
+            detail: detail.to_string(),
+        }
+    }
+
+    /// A short, fixed description of the refusal.
+    #[must_use]
+    pub const fn reason(&self) -> &'static str {
+        self.reason
+    }
+}
+
+impl fmt::Display for JournalError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.reason, self.detail)
+    }
+}
+
+impl std::error::Error for JournalError {}

@@ -41,6 +41,12 @@ pub struct SealedState<'a> {
 pub struct Commitment([u8; 32]);
 
 impl Commitment {
+    /// Wraps 32 bytes, as read back from a seal record.
+    #[must_use]
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
     /// The 32 bytes of the hash.
     #[must_use]
     pub const fn as_bytes(&self) -> &[u8; 32] {

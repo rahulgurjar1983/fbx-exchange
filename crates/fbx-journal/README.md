@@ -1,7 +1,29 @@
 # fbx-journal
 
-The journal of the FBX batch exchange: journal positions and the sealed-state commitment `C`
-(spec 1, Records 2 and rule 11). It does no I/O.
+The journal of the FBX batch exchange: journal positions, records, the hash chain, segments,
+the active-chain walk and the sealed-state commitment `C` (spec 1, Records 2, 3 and 5, and
+rule 11). It does no I/O.
+
+## Records
+
+A record is one line of canonical JSON: keys sorted, no spaces, integers only and none above
+2^53 − 1 (so every JSON reader reads them exactly), ids and hashes as lowercase hex, times as
+`YYYY-MM-DDThh:mm:ss.ffffffZ`. Its fields are `account`, `body`, `gen`, `kind`, `prev`, `seq`
+and `time`. A record's hash is the SHA-256 of its line, and the next record names it as `prev`;
+a launch record names 64 zeros. A reader refuses any line that is not exactly the canonical
+line of the record it holds. Anyone can check the chain with a JSON parser and SHA-256:
+`check/journal_lines.py` does, apart from this crate, on `tests/record_lines.json`.
+
+A segment is consecutive records of one generation, one line each, then a trailer line
+`{"segment":{"end_hash":…,"first":…,"gen":…,"last":…}}`, each ending in a line break. Its key
+is `<generation as 32 hex digits>/<first sequence number as 20 digits>`. Its bytes depend only
+on its records.
+
+[`walk`] follows the active chain through stored segments from a checkpoint, moving to a
+recovery's generation at its parent position, and ends at the first missing or failing
+segment.
+
+## The seal commitment
 
 At the seal the writer computes `C = SHA-256(encoding)` and puts it in the seal record. The
 encoding, all integers big-endian:

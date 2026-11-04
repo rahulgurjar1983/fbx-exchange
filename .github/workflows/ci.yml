@@ -55,3 +55,4 @@ jobs:
           python3 check/fuzz_tie_price.py
           python3 check/fuzz_unfilled.py
           python3 check/seal_commitment.py
+          python3 check/journal_lines.py

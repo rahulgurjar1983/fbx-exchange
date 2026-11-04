@@ -1,0 +1,421 @@
+use std::fmt::Write as _;
+
+use fbx_core::{AccountId, Price};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
+
+use crate::commitment::Commitment;
+use crate::error::JournalError;
+use crate::hash::{Checkpoint, RecordHash, parse_hex32};
+use crate::position::{Generation, Position, UtcMicros};
+use crate::segment::SegmentKey;
+
+/// The largest integer a record may hold, so every JSON reader reads it exactly.
+pub const MAX_JSON_INT: u64 = (1 << 53) - 1;
+
+/// Why a scheduled seal did not happen (spec 1 rule 4, Records 3 and 7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkipReason {
+    /// The clock could not be trusted.
+    Clock,
+    /// Records could not be archived.
+    Records,
+    /// The previous batch had no outcome yet.
+    Outcome,
+}
+
+impl SkipReason {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Clock => "clock",
+            Self::Records => "records",
+            Self::Outcome => "outcome",
+        }
+    }
+
+    fn parse(s: &str) -> Result<Self, JournalError> {
+        match s {
+            "clock" => Ok(Self::Clock),
+            "records" => Ok(Self::Records),
+            "outcome" => Ok(Self::Outcome),
+            other => Err(JournalError::new("unknown seal skip reason", other)),
+        }
+    }
+}
+
+/// What a record says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Body {
+    /// The first record of the first generation.
+    Launch {
+        /// The market rules' version at launch.
+        rule_version: u32,
+    },
+    /// A sample of the clock's offset and error (spec 1 Records 7).
+    ClockSample {
+        /// The offset from UTC in nanoseconds.
+        offset_ns: i64,
+        /// The clock's own error estimate in nanoseconds.
+        error_ns: u64,
+    },
+    /// A seal; the batch id is this record's position (spec 1 rule 11).
+    Seal {
+        /// The scheduled seal time.
+        scheduled: UtcMicros,
+        /// The market rules' version.
+        rule_version: u32,
+        /// The frozen reference price, or `None` if there was none.
+        reference: Option<Price>,
+        /// The commitment `C` to the sealed state.
+        commitment: Commitment,
+    },
+    /// A scheduled seal time that passed without a seal.
+    SealSkipped {
+        /// The scheduled seal time.
+        scheduled: UtcMicros,
+        /// Why it was skipped.
+        reason: SkipReason,
+    },
+    /// The first record of a generation started by a primary-region recovery.
+    RegionLossRecovery {
+        /// The recovery point this generation continues from.
+        parent: Checkpoint,
+        /// Segments left off the active chain by this recovery.
+        orphaned: Vec<SegmentKey>,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LaunchWire {
+    rule_version: u32,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClockWire {
+    error_ns: u64,
+    offset_ns: i64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SealWire {
+    commitment: String,
+    reference: Option<u64>,
+    rule_version: u32,
+    scheduled: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SkipWire {
+    reason: String,
+    scheduled: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecoveryWire {
+    orphaned: Vec<String>,
+    parent_gen: String,
+    parent_hash: String,
+    parent_seq: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecordWire {
+    account: Option<String>,
+    body: Value,
+    #[serde(rename = "gen")]
+    generation: String,
+    kind: String,
+    prev: String,
+    seq: u64,
+    time: String,
+}
+
+impl Body {
+    const fn kind(&self) -> &'static str {
+        match self {
+            Self::Launch { .. } => "launch",
+            Self::ClockSample { .. } => "clock_sample",
+            Self::Seal { .. } => "seal",
+            Self::SealSkipped { .. } => "seal_skipped",
+            Self::RegionLossRecovery { .. } => "region_loss_recovery",
+        }
+    }
+
+    fn to_value(&self) -> Result<Value, JournalError> {
+        match self {
+            Self::Launch { rule_version } => to_value(&LaunchWire {
+                rule_version: *rule_version,
+            }),
+            Self::ClockSample {
+                offset_ns,
+                error_ns,
+            } => to_value(&ClockWire {
+                error_ns: *error_ns,
+                offset_ns: *offset_ns,
+            }),
+            Self::Seal {
+                scheduled,
+                rule_version,
+                reference,
+                commitment,
+            } => to_value(&SealWire {
+                commitment: hex(commitment.as_bytes()),
+                reference: reference.map(Price::ticks),
+                rule_version: *rule_version,
+                scheduled: format_time(*scheduled)?,
+            }),
+            Self::SealSkipped { scheduled, reason } => to_value(&SkipWire {
+                reason: reason.name().to_owned(),
+                scheduled: format_time(*scheduled)?,
+            }),
+            Self::RegionLossRecovery { parent, orphaned } => to_value(&RecoveryWire {
+                orphaned: orphaned.iter().map(ToString::to_string).collect(),
+                parent_gen: format!("{:032x}", parent.position.generation().get()),
+                parent_hash: parent.hash.to_string(),
+                parent_seq: parent.position.seq(),
+            }),
+        }
+    }
+
+    fn from_value(kind: &str, value: Value) -> Result<Self, JournalError> {
+        Ok(match kind {
+            "launch" => {
+                let w: LaunchWire = from_value(value)?;
+                Self::Launch {
+                    rule_version: w.rule_version,
+                }
+            }
+            "clock_sample" => {
+                let w: ClockWire = from_value(value)?;
+                Self::ClockSample {
+                    offset_ns: w.offset_ns,
+                    error_ns: w.error_ns,
+                }
+            }
+            "seal" => {
+                let w: SealWire = from_value(value)?;
+                Self::Seal {
+                    scheduled: parse_time(&w.scheduled)?,
+                    rule_version: w.rule_version,
+                    reference: w.reference.map(Price::new),
+                    commitment: Commitment::from_bytes(parse_hex32(&w.commitment)?),
+                }
+            }
+            "seal_skipped" => {
+                let w: SkipWire = from_value(value)?;
+                Self::SealSkipped {
+                    scheduled: parse_time(&w.scheduled)?,
+                    reason: SkipReason::parse(&w.reason)?,
+                }
+            }
+            "region_loss_recovery" => {
+                let w: RecoveryWire = from_value(value)?;
+                Self::RegionLossRecovery {
+                    parent: Checkpoint::new(
+                        Position::new(Generation::new(parse_hex128(&w.parent_gen)?), w.parent_seq),
+                        w.parent_hash.parse()?,
+                    ),
+                    orphaned: w
+                        .orphaned
+                        .iter()
+                        .map(|k| k.parse())
+                        .collect::<Result<_, _>>()?,
+                }
+            }
+            other => return Err(JournalError::new("unknown record kind", other)),
+        })
+    }
+}
+
+/// One journal record (spec 1 Records 2).
+///
+/// On disk and in segments a record is one line of canonical JSON: keys sorted, no spaces,
+/// integers only and none above [`MAX_JSON_INT`], ids and hashes as lowercase hex. Its hash
+/// is the SHA-256 of that line, and the next record names it as `prev`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Record {
+    /// Where the record sits in the journal.
+    pub position: Position,
+    /// When the writer made it.
+    pub time: UtcMicros,
+    /// The account's pseudonymous id, if the record concerns one account.
+    pub account: Option<AccountId>,
+    /// The hash of the record before it.
+    pub prev: RecordHash,
+    /// What it says.
+    pub body: Body,
+}
+
+impl Record {
+    /// The record's canonical line, without a line break.
+    ///
+    /// # Errors
+    ///
+    /// Fails if a number is above [`MAX_JSON_INT`] or a time is out of range.
+    pub fn to_line(&self) -> Result<String, JournalError> {
+        let wire = RecordWire {
+            account: self.account.map(|a| format!("{:032x}", a.get())),
+            body: self.body.to_value()?,
+            generation: format!("{:032x}", self.position.generation().get()),
+            kind: self.body.kind().to_owned(),
+            prev: self.prev.to_string(),
+            seq: self.position.seq(),
+            time: format_time(self.time)?,
+        };
+        let value = to_value(&wire)?;
+        let mut out = String::new();
+        canonical(&value, &mut out)?;
+        Ok(out)
+    }
+
+    /// The SHA-256 of [`Record::to_line`].
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`Record::to_line`] does.
+    pub fn hash(&self) -> Result<RecordHash, JournalError> {
+        Ok(RecordHash::from_bytes(
+            Sha256::digest(self.to_line()?.as_bytes()).into(),
+        ))
+    }
+
+    /// Reads a line, refusing any that is not exactly the canonical line of its record.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the line is not valid, not canonical, or holds an unknown kind or field.
+    pub fn parse_line(line: &str) -> Result<Self, JournalError> {
+        let value: Value =
+            serde_json::from_str(line).map_err(|e| JournalError::new("not JSON", e))?;
+        let mut again = String::new();
+        canonical(&value, &mut again)?;
+        if again != line {
+            return Err(JournalError::new("not canonical", line));
+        }
+        let wire: RecordWire = from_value(value)?;
+        let record = Self {
+            position: Position::new(Generation::new(parse_hex128(&wire.generation)?), wire.seq),
+            time: parse_time(&wire.time)?,
+            account: wire
+                .account
+                .as_deref()
+                .map(parse_hex128)
+                .transpose()?
+                .map(AccountId::new),
+            prev: wire.prev.parse()?,
+            body: Body::from_value(&wire.kind, wire.body)?,
+        };
+        if record.to_line()? != line {
+            return Err(JournalError::new("does not re-encode to itself", line));
+        }
+        Ok(record)
+    }
+}
+
+fn to_value<T: Serialize>(t: &T) -> Result<Value, JournalError> {
+    serde_json::to_value(t).map_err(|e| JournalError::new("cannot encode", e))
+}
+
+fn from_value<T: for<'de> Deserialize<'de>>(v: Value) -> Result<T, JournalError> {
+    serde_json::from_value(v).map_err(|e| JournalError::new("wrong fields", e))
+}
+
+fn canonical(value: &Value, out: &mut String) -> Result<(), JournalError> {
+    match value {
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Number(n) => {
+            let fits = n
+                .as_u64()
+                .map(|u| u <= MAX_JSON_INT)
+                .or_else(|| n.as_i64().map(|i| i.unsigned_abs() <= MAX_JSON_INT));
+            if fits != Some(true) {
+                return Err(JournalError::new(
+                    "a number a JSON reader may not read exactly",
+                    n,
+                ));
+            }
+            out.push_str(&n.to_string());
+        }
+        Value::String(s) => out.push_str(&Value::String(s.clone()).to_string()),
+        Value::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                canonical(item, out)?;
+            }
+            out.push(']');
+        }
+        Value::Object(map) => object(map, out)?,
+    }
+    Ok(())
+}
+
+fn object(map: &Map<String, Value>, out: &mut String) -> Result<(), JournalError> {
+    let mut keys: Vec<&String> = map.keys().collect();
+    keys.sort();
+    out.push('{');
+    for (i, key) in keys.into_iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&Value::String(key.clone()).to_string());
+        out.push(':');
+        canonical(&map[key], out)?;
+    }
+    out.push('}');
+    Ok(())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().fold(String::with_capacity(64), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+
+pub(crate) fn parse_hex128(s: &str) -> Result<u128, JournalError> {
+    if s.len() != 32 || !s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(JournalError::new("not 32 lowercase hex digits", s));
+    }
+    u128::from_str_radix(s, 16).map_err(|e| JournalError::new("not hex", e))
+}
+
+const TIME_FORMAT: &[time::format_description::BorrowedFormatItem<'_>] = time::macros::format_description!(
+    "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:6]Z"
+);
+
+fn format_time(t: UtcMicros) -> Result<String, JournalError> {
+    let nanos = i128::from(t.get())
+        .checked_mul(1000)
+        .ok_or(JournalError::new("time out of range", t.get()))?;
+    time::OffsetDateTime::from_unix_timestamp_nanos(nanos)
+        .map_err(|e| JournalError::new("time out of range", e))?
+        .format(TIME_FORMAT)
+        .map_err(|e| JournalError::new("time out of range", e))
+}
+
+fn parse_time(s: &str) -> Result<UtcMicros, JournalError> {
+    let dt = time::PrimitiveDateTime::parse(s, TIME_FORMAT)
+        .map_err(|e| JournalError::new("time not as YYYY-MM-DDThh:mm:ss.ffffffZ", e))?
+        .assume_utc();
+    let micros = u64::try_from(dt.unix_timestamp_nanos() / 1000)
+        .map_err(|e| JournalError::new("time before 1970", e))?;
+    let t = UtcMicros::new(micros);
+    if format_time(t)? != s {
+        return Err(JournalError::new(
+            "time not as YYYY-MM-DDThh:mm:ss.ffffffZ",
+            s,
+        ));
+    }
+    Ok(t)
+}
