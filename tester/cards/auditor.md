@@ -34,7 +34,7 @@ file while it runs.
 - The day exported as JSON lines in under an hour.
 - The field file lists every field number of the RTS, each naming the record field that
   supplies it or marked not applicable with a reason.
-- Every supplied field is filled in the export's records.
+- Every supplied field is filled in each exported record of a type that carries it.
 - Your notes list every "not applicable" reason you would not accept from a venue.
 
 ## R2. Run the audit

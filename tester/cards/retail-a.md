@@ -73,7 +73,8 @@ second before a batch closes, and find out which batch it joined.
 - **Tests:** rule 13 (trade reports); rule 15 (order history)
 
 **Goal.** Find everything that has happened to your orders so far, and the public report of
-one of your trades.
+one of your trades. If none of your orders has filled yet, get one filled first; that time
+counts in this card's minutes.
 
 **Done when**
 

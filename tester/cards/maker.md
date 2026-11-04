@@ -79,9 +79,10 @@ prints, then quote both sides for 45 minutes with the crowd's sniper on.
 **Done when**
 
 - In the scenario, your sell of 2 lots at R+1 filled at R+3, the sniper's own limit.
-- Once 30 more batches have passed after you stop quoting (work M5 meanwhile), you read
-  `fbx-verify maker` for those 45 minutes: markouts, improvement kept and stale fills, with
-  no "no data" at any horizon except where `watch` had a gap.
+- Once 30 more batches have passed after you stop quoting, you read `fbx-verify maker` for
+  those 45 minutes: markouts, improvement kept and stale fills. Work M5 during the wait; the
+  wait is not part of this card's time box. A markout may show "no data" only where `watch`
+  had a gap or Coinbase sent no tick in the 5 seconds before that time.
 - Your notes say whether stale quotes cost you, and how much, from those numbers.
 - `fbx-cert scenario check <run id>` says pass.
 
