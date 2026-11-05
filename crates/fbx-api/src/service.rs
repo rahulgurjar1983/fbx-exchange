@@ -14,12 +14,23 @@ const OUTAGE_AFTER: Duration = Duration::from_secs(5);
 const SAMPLE_EVERY: Duration = Duration::from_mins(1);
 const SNAPSHOT_RETRY: Duration = Duration::from_mins(1);
 const HOUR_MICROS: u64 = 3_600_000_000;
+const SKIPS_PER_TRANSACTION: usize = 1_000;
 
 /// The service's settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ServiceConfig {
     /// The seal interval (spec 1 rule 1): seals fall on its multiples of UTC time.
     pub seal_interval: Duration,
+}
+
+/// What the on-call needs to see: the last archive and snapshot failures, each cleared by the
+/// next success (spec 1 Records 3).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Status {
+    /// Why the last archive step failed, if it did.
+    pub archive_error: Option<String>,
+    /// Why the last snapshot failed, if it did.
+    pub snapshot_error: Option<String>,
 }
 
 /// Why the service refused a request.
@@ -39,7 +50,10 @@ pub enum Refusal {
 ///
 /// It seals on the UTC schedule with the outcome right after, puts records in the bucket every
 /// 250 ms, journals a clock sample every minute and on every change, refuses work in a clock
-/// fault or a records outage, and snapshots every hour.
+/// fault or a records outage, and snapshots every hour. Every scheduled time is sealed or
+/// journaled as skipped, with the reason: during a clock fault the schedule moves on the
+/// monotonic clock from the last trusted time, so a clock that jumps cannot skip times that
+/// did not pass, and a restart first journals the times missed while it was down.
 #[derive(Debug)]
 pub struct Service<C, F> {
     writer: Writer,
@@ -47,6 +61,9 @@ pub struct Service<C, F> {
     feed: F,
     config: ServiceConfig,
     next_seal: u64,
+    trusted: (u64, Duration),
+    trouble: Option<SkipReason>,
+    status: Status,
     next_snapshot: u64,
     snapshot_retry: Option<Duration>,
     next_sample: Option<Duration>,
@@ -56,7 +73,9 @@ pub struct Service<C, F> {
 }
 
 impl<C: Clock, F: Feed> Service<C, F> {
-    /// Takes over a started writer. The first seal is the first scheduled time at or after now.
+    /// Takes over a started writer. The first seal is the scheduled time after the last one the
+    /// journal shows; on a new journal, or with the clock in a fault, it is the first at or
+    /// after now.
     ///
     /// # Panics
     ///
@@ -69,8 +88,17 @@ impl<C: Clock, F: Feed> Service<C, F> {
         if !acknowledges(&writer, writer.head()) {
             unarchived.push_back((writer.head().seq(), clock.monotonic()));
         }
+        let resumed = writer
+            .last_scheduled()
+            .filter(|_| !clock.health().is_fault());
         Self {
-            next_seal: ceil_multiple(now, interval),
+            next_seal: resumed.map_or_else(
+                || ceil_multiple(now, interval),
+                |last| last.get().saturating_add(interval),
+            ),
+            trusted: (now, clock.monotonic()),
+            trouble: resumed.map(|_| SkipReason::Restart),
+            status: Status::default(),
             next_snapshot: next_multiple(now, HOUR_MICROS),
             snapshot_retry: None,
             writer,
@@ -92,20 +120,16 @@ impl<C: Clock, F: Feed> Service<C, F> {
     /// Fails if the writer fails and stops; a bucket that cannot be reached is not an error
     /// here, it becomes a records outage.
     pub async fn step(&mut self) -> Result<(), WriterError> {
-        let mut archive_now = false;
         self.check_clock().await?;
-        if self.clock.now().get() >= self.next_seal {
-            self.seal().await?;
-            archive_now = true;
-        }
+        let sealed = self.seal().await?;
         self.snapshot().await?;
         let due = self
             .last_archive
             .is_none_or(|at| self.clock.monotonic().saturating_sub(at) >= ARCHIVE_EVERY);
-        if archive_now || due {
+        if (sealed || due) && !acknowledges(&self.writer, self.writer.head()) {
             self.archive().await?;
         }
-        Ok(())
+        self.writer.keep_lease().await
     }
 
     /// Makes one request at the current time against the current reference.
@@ -114,7 +138,8 @@ impl<C: Clock, F: Feed> Service<C, F> {
     ///
     /// Refuses every request in a records outage, new orders and modifies while the clock is in
     /// a fault (read now, not at the last step), numbers the journal cannot hold, and anything
-    /// once the writer has stopped.
+    /// once the writer has stopped. A scheduled time already passed is sealed first, so a
+    /// request never joins a batch whose time has gone.
     pub async fn handle(&mut self, request: Request) -> Result<Handled, Refusal> {
         if self.outage() {
             return Err(Refusal::RecordsUnavailable);
@@ -122,6 +147,9 @@ impl<C: Clock, F: Feed> Service<C, F> {
         if self.clock_fault() && matches!(request, Request::Place(_) | Request::Modify { .. }) {
             return Err(Refusal::Clock);
         }
+        self.seal()
+            .await
+            .map_err(|e| Refusal::Failed(e.to_string()))?;
         let reference = self.reference();
         match self
             .writer
@@ -169,6 +197,12 @@ impl<C: Clock, F: Feed> Service<C, F> {
         )
     }
 
+    /// The last archive and snapshot failures.
+    #[must_use]
+    pub fn status(&self) -> Status {
+        self.status.clone()
+    }
+
     /// The writer.
     #[must_use]
     pub const fn writer(&self) -> &Writer {
@@ -189,6 +223,7 @@ impl<C: Clock, F: Feed> Service<C, F> {
             .next_sample
             .is_none_or(|at| self.clock.monotonic() >= at);
         self.fault = Some(fault);
+        self.note_trouble();
         if changed || due {
             self.writer
                 .clock_sample(self.clock.now(), health.offset_ns, health.error_ns)
@@ -199,17 +234,45 @@ impl<C: Clock, F: Feed> Service<C, F> {
         Ok(())
     }
 
-    async fn seal(&mut self) -> Result<(), WriterError> {
+    fn note_trouble(&mut self) {
+        if self.clock_fault() {
+            self.trouble = Some(SkipReason::Clock);
+        } else if self.outage() && self.trouble.is_none() {
+            self.trouble = Some(SkipReason::Records);
+        }
+    }
+
+    fn schedule_now(&mut self) -> u64 {
+        let mono = self.clock.monotonic();
+        if self.clock_fault() {
+            let (wall, at) = self.trusted;
+            let passed = u64::try_from(mono.saturating_sub(at).as_micros()).unwrap_or(u64::MAX);
+            wall.saturating_add(passed)
+        } else {
+            let now = self.clock.now().get();
+            self.trusted = (now, mono);
+            now
+        }
+    }
+
+    async fn seal(&mut self) -> Result<bool, WriterError> {
         let interval = interval_micros(self.config);
+        let due = self.schedule_now();
+        if due < self.next_seal {
+            return Ok(false);
+        }
+        self.note_trouble();
         let now = self.clock.now();
-        let latest = last_multiple(now.get(), interval);
-        let mut missed = self.next_seal;
-        while missed < latest {
-            self.writer
-                .seal_skipped(now, UtcMicros::new(missed), SkipReason::Late)
-                .await?;
+        let latest = last_multiple(due, interval);
+        let reason = self.trouble.take().unwrap_or(SkipReason::Late);
+        let step = usize::try_from(interval).unwrap_or(usize::MAX);
+        let missed: Vec<UtcMicros> = (self.next_seal..latest)
+            .step_by(step)
+            .map(UtcMicros::new)
+            .collect();
+        for chunk in missed.chunks(SKIPS_PER_TRANSACTION) {
+            self.writer.seals_skipped(now, chunk, reason).await?;
             self.wrote();
-            missed = missed.saturating_add(interval);
         }
         self.next_seal = latest.saturating_add(interval);
         let scheduled = UtcMicros::new(latest);
@@ -223,13 +286,13 @@ impl<C: Clock, F: Feed> Service<C, F> {
         if let Some(reason) = skip {
             self.writer.seal_skipped(now, scheduled, reason).await?;
             self.wrote();
-            return Ok(());
+            return Ok(true);
         }
-        let frozen = self.reference();
+        let frozen = reference(self.writer.last_clear(), self.feed.latest(), now);
         self.writer.seal(scheduled, now, frozen).await?;
         self.writer.outcome(self.clock.now()).await?;
         self.wrote();
-        Ok(())
+        Ok(true)
     }
 
     async fn snapshot(&mut self) -> Result<(), WriterError> {
@@ -241,12 +304,14 @@ impl<C: Clock, F: Feed> Service<C, F> {
         match self.writer.snapshot(self.clock.now()).await {
             Ok(_) => {
                 self.wrote();
+                self.status.snapshot_error = None;
                 self.snapshot_retry = None;
                 self.next_snapshot = next_multiple(self.clock.now().get(), HOUR_MICROS);
                 Ok(())
             }
             Err(e) if self.writer.is_stopped() => Err(e),
-            Err(_) => {
+            Err(e) => {
+                self.status.snapshot_error = Some(e.to_string());
                 self.snapshot_retry = mono.checked_add(SNAPSHOT_RETRY);
                 Ok(())
             }
@@ -262,7 +327,14 @@ impl<C: Clock, F: Feed> Service<C, F> {
         }
         match result {
             Err(e) if self.writer.is_stopped() => Err(e),
-            Ok(_) | Err(_) => Ok(()),
+            Err(e) => {
+                self.status.archive_error = Some(e.to_string());
+                Ok(())
+            }
+            Ok(_) => {
+                self.status.archive_error = None;
+                Ok(())
+            }
         }
     }
 

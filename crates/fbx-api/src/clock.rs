@@ -76,6 +76,11 @@ impl ManualClock {
         s.1 = s.1.checked_add(by).expect("in range");
     }
 
+    /// Sets the wall clock alone, as a clock step does; the monotonic clock does not move.
+    pub fn set_now(&self, now: UtcMicros) {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).0 = now;
+    }
+
     /// Sets what the clock reports about itself.
     pub fn set_health(&self, health: ClockHealth) {
         self.state.lock().unwrap_or_else(PoisonError::into_inner).2 = health;

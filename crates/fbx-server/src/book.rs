@@ -7,7 +7,7 @@ use fbx_core::engine::{
 use fbx_core::{AccountId, BatchId, Lots, OrderId, Outcome, Price, Seq, Side, curves};
 use fbx_journal::{
     Asset, Body, Chain, Commitment, Position, Record, RecordedOutcome, SealedOrder, SealedState,
-    UtcMicros,
+    SkipReason, UtcMicros,
 };
 
 use crate::error::WriterError;
@@ -138,6 +138,7 @@ pub(crate) struct Book {
     reference: Option<Price>,
     placed: BTreeMap<(AccountId, u64), Position>,
     last_clear: Option<(Price, UtcMicros)>,
+    last_scheduled: Option<UtcMicros>,
 }
 
 impl Book {
@@ -149,6 +150,7 @@ impl Book {
             reference: None,
             placed: BTreeMap::new(),
             last_clear: None,
+            last_scheduled: None,
         }
     }
 
@@ -168,6 +170,21 @@ impl Book {
 
     pub(crate) const fn last_clear(&self) -> Option<(Price, UtcMicros)> {
         self.last_clear
+    }
+
+    pub(crate) const fn last_scheduled(&self) -> Option<UtcMicros> {
+        self.last_scheduled
+    }
+
+    pub(crate) fn skipped(
+        &mut self,
+        tx: &mut Tx,
+        scheduled: UtcMicros,
+        reason: SkipReason,
+    ) -> Result<(), WriterError> {
+        tx.push(None, Body::SealSkipped { scheduled, reason })?;
+        self.last_scheduled = Some(scheduled);
+        Ok(())
     }
 
     pub(crate) const fn is_sealed(&self) -> bool {
@@ -401,6 +418,7 @@ impl Book {
         )?;
         self.sealed = Some(batch);
         self.reference = reference;
+        self.last_scheduled = Some(scheduled);
         Ok(batch)
     }
 

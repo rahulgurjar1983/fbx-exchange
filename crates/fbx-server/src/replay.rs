@@ -108,6 +108,15 @@ fn again(book: &mut Book, chain: &Chain, r: &Record, rest: &[Record]) -> Result<
             tx = Tx::new(recovered, r.time);
             tx.records.push(record);
         }
+        Body::Snapshot { covers, format, .. } if *format < snapshot::FORMAT => {
+            if *covers != chain.head().position {
+                return Err(WriterError::replay(
+                    r.position,
+                    "a snapshot record that does not follow the record it covers",
+                ));
+            }
+            tx.push(None, r.body.clone())?;
+        }
         Body::Snapshot { format, .. } => {
             if *format != snapshot::FORMAT {
                 return Err(WriterError::replay(
@@ -126,8 +135,11 @@ fn again(book: &mut Book, chain: &Chain, r: &Record, rest: &[Record]) -> Result<
                 },
             )?;
         }
-        Body::ClockSample { .. } | Body::SealSkipped { .. } => {
+        Body::ClockSample { .. } => {
             tx.push(r.account, r.body.clone())?;
+        }
+        Body::SealSkipped { scheduled, reason } => {
+            book.skipped(&mut tx, *scheduled, *reason)?;
         }
         Body::Seal {
             scheduled,

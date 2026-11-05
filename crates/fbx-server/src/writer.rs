@@ -411,8 +411,53 @@ impl Writer {
         scheduled: UtcMicros,
         reason: SkipReason,
     ) -> Result<Position, WriterError> {
-        self.journal(now, Body::SealSkipped { scheduled, reason })
-            .await
+        self.seals_skipped(now, &[scheduled], reason).await
+    }
+
+    /// Journals in one transaction that the seals `scheduled` for each time did not happen, all
+    /// for one reason. Returns the last record.
+    ///
+    /// # Errors
+    ///
+    /// Fails, changing nothing, if `scheduled` is empty. Any other failure stops the writer.
+    pub async fn seals_skipped(
+        &mut self,
+        now: UtcMicros,
+        scheduled: &[UtcMicros],
+        reason: SkipReason,
+    ) -> Result<Position, WriterError> {
+        self.running()?;
+        if scheduled.is_empty() {
+            return Err(WriterError::unexpected("no scheduled time to skip"));
+        }
+        self.stopped = true;
+        let mut tx = Tx::new(self.chain.clone(), now);
+        for time in scheduled {
+            self.book.skipped(&mut tx, *time, reason)?;
+        }
+        let position = tx.chain.head().position;
+        self.commit(tx).await?;
+        self.stopped = false;
+        Ok(position)
+    }
+
+    /// The last scheduled time the journal shows sealed or skipped.
+    #[must_use]
+    pub const fn last_scheduled(&self) -> Option<UtcMicros> {
+        self.book.last_scheduled()
+    }
+
+    /// Extends the lease once a third of it has passed since it was last extended, so a writer
+    /// that writes nothing for a while, as in a records outage, keeps it.
+    ///
+    /// # Errors
+    ///
+    /// A failure stops the writer.
+    pub async fn keep_lease(&mut self) -> Result<(), WriterError> {
+        if self.renewed.elapsed() < self.db.ttl().checked_div(3).unwrap_or_default() {
+            return self.running();
+        }
+        self.renew().await
     }
 
     async fn journal(&mut self, now: UtcMicros, body: Body) -> Result<Position, WriterError> {
