@@ -296,7 +296,7 @@ Account and key ids are 32 lowercase hex. A **position** is `{"gen": "<32 hex>",
    answers to queued requests (rule 4) name `queued_at`, their order and their `op`; there is no
    push in spec 1.
 5. **Errors** are `{"code", "message", "watermark", "generation"}`. `code` is an engine reason
-   above (409) or one of the API's own: `target`, `framing`, `range` (400); `header`,
+   above (409) or one of the API's own: `target`, `framing`, `body` (a JSON body that is not the operation's shape), `range` (400); `header`,
    `generation`, `timestamp`, `key`, `signature`, `nonce` (401); `scope`, `address`, `aal`, `csrf` (403);
    `not_found` (404); `off_chain` (409); `rate` (429); `records_unavailable`,
    `records_unavailable_pending`, `opening`, `clock`, `stopped`, `unavailable` (503).
