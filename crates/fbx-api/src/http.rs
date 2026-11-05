@@ -351,6 +351,11 @@ impl From<Refusal> for ApiError {
                 "records_unavailable",
                 "trading paused: records unavailable",
             ),
+            Refusal::Opening => Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "resuming",
+                "journaling the scheduled times missed while down",
+            ),
             Refusal::Invalid => {
                 Self::new(StatusCode::BAD_REQUEST, "range", "a number above 2^53 - 1")
             }

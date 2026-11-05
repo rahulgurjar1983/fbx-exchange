@@ -7,7 +7,7 @@ use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use fbx_core::AccountId;
 use ipnet::IpNet;
-use rand::RngCore;
+use rand::Rng;
 use tokio_postgres::Client;
 
 mod embedded {
