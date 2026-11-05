@@ -136,6 +136,10 @@ const HEALTHY: ClockHealth = ClockHealth {
 };
 
 async fn run(w: &World, start: u64) -> Run {
+    run_with(w, start, Duration::from_mins(1)).await
+}
+
+async fn run_with(w: &World, start: u64, seal_interval: Duration) -> Run {
     let db = JournalDb::connect(&w.writer_url, "service", LEASE)
         .await
         .expect("the lease is free");
@@ -152,9 +156,7 @@ async fn run(w: &World, start: u64) -> Run {
         writer,
         Arc::clone(&clock),
         Arc::clone(&feed),
-        ServiceConfig {
-            seal_interval: Duration::from_mins(1),
-        },
+        ServiceConfig { seal_interval },
     );
     Run {
         service,
@@ -580,4 +582,214 @@ async fn the_status_names_a_failing_archive_and_snapshot_until_they_work() {
     let status = r.service.status();
     assert_eq!(status.archive_error, None);
     assert_eq!(status.snapshot_error, None);
+}
+
+const UNSYNCED: ClockHealth = ClockHealth {
+    offset_ns: 0,
+    error_ns: 0,
+    synced: false,
+};
+
+fn skips(bodies: &[Body]) -> Vec<(u64, SkipReason)> {
+    bodies
+        .iter()
+        .filter_map(|b| match b {
+            Body::SealSkipped { scheduled, reason } => Some((scheduled.get(), *reason)),
+            _ => None,
+        })
+        .collect()
+}
+
+async fn restart(w: &World, r: Run, at: u64, seal_interval: Duration, health: ClockHealth) -> Run {
+    drop(r);
+    tokio::time::sleep(Duration::from_millis(5_500)).await;
+    let db = JournalDb::connect(&w.writer_url, "service", LEASE)
+        .await
+        .expect("the lease is free");
+    let store = SegmentStore::new(w.s3.clone(), &w.bucket);
+    let writer = Writer::start(db, store, G1, UtcMicros::new(at))
+        .await
+        .expect("start");
+    let clock = Arc::new(ManualClock::new(UtcMicros::new(at), health));
+    let feed = Arc::new(FixedFeed::new(Some(Quote {
+        mid: Price::new(10_000_000),
+        time: UtcMicros::new(at),
+    })));
+    let service = Service::new(
+        writer,
+        Arc::clone(&clock),
+        Arc::clone(&feed),
+        ServiceConfig { seal_interval },
+    );
+    Run {
+        service,
+        clock,
+        feed,
+    }
+}
+
+#[tokio::test]
+async fn a_start_during_a_clock_fault_waits_for_a_good_clock_then_journals_what_it_missed() {
+    let w = world(true).await;
+    let mut r = run(&w, T0 + SECOND).await;
+    r.advance(Duration::from_secs(70)).await;
+    let mut r = restart(
+        &w,
+        r,
+        T0 + 24 * 60 * MINUTE,
+        Duration::from_mins(1),
+        UNSYNCED,
+    )
+    .await;
+    r.advance(Duration::from_mins(1)).await;
+    assert_eq!(
+        skips(&r.bodies().await),
+        vec![],
+        "nothing is journaled on a bad clock"
+    );
+    r.clock
+        .set_now(UtcMicros::new(T0 + 5 * MINUTE + 30 * SECOND));
+    r.clock.set_health(HEALTHY);
+    r.service.step().await.expect("step");
+    assert_eq!(
+        skips(&r.bodies().await),
+        vec![
+            (T0 + 2 * MINUTE, SkipReason::Restart),
+            (T0 + 3 * MINUTE, SkipReason::Restart),
+            (T0 + 4 * MINUTE, SkipReason::Restart),
+            (T0 + 5 * MINUTE, SkipReason::Clock),
+        ]
+    );
+    r.advance(Duration::from_secs(31)).await;
+    assert_eq!(seals(&r.bodies().await), vec![T0 + MINUTE, T0 + 6 * MINUTE]);
+}
+
+#[tokio::test]
+async fn no_snapshot_is_taken_on_a_bad_clock_and_the_hour_is_kept_after_it() {
+    let w = world(true).await;
+    let mut r = run(&w, T0 + 59 * MINUTE).await;
+    r.service.step().await.expect("step");
+    r.clock.set_health(UNSYNCED);
+    r.clock.set_now(UtcMicros::new(T0 + 24 * 60 * MINUTE));
+    r.advance(Duration::from_mins(2)).await;
+    let count = |bodies: &[Body]| {
+        bodies
+            .iter()
+            .filter(|b| matches!(b, Body::Snapshot { .. }))
+            .count()
+    };
+    assert_eq!(count(&r.bodies().await), 0);
+    r.clock.set_now(UtcMicros::new(T0 + 61 * MINUTE));
+    r.clock.set_health(HEALTHY);
+    r.advance(Duration::from_secs(1)).await;
+    assert_eq!(count(&r.bodies().await), 1);
+    r.advance(Duration::from_mins(2)).await;
+    assert_eq!(count(&r.bodies().await), 1, "the next is on the next hour");
+}
+
+#[tokio::test]
+async fn a_short_fault_long_before_a_stall_does_not_name_the_stall() {
+    let w = world(true).await;
+    let mut r = run(&w, T0 + SECOND).await;
+    r.service.step().await.expect("step");
+    r.clock.set_health(UNSYNCED);
+    r.advance(Duration::from_secs(2)).await;
+    r.clock.set_health(HEALTHY);
+    r.advance(Duration::from_secs(40)).await;
+    r.clock.advance(Duration::from_secs(80));
+    r.service.step().await.expect("step");
+    assert_eq!(
+        skips(&r.bodies().await),
+        vec![(T0 + MINUTE, SkipReason::Late)]
+    );
+}
+
+#[tokio::test]
+async fn a_restart_with_a_new_interval_journals_only_times_on_the_new_schedule() {
+    let w = world(true).await;
+    let mut r = run(&w, T0 + SECOND).await;
+    r.advance(Duration::from_secs(70)).await;
+    let mut r = restart(
+        &w,
+        r,
+        T0 + 11 * MINUTE + SECOND,
+        Duration::from_mins(5),
+        HEALTHY,
+    )
+    .await;
+    r.service.step().await.expect("step");
+    let bodies = r.bodies().await;
+    assert_eq!(skips(&bodies), vec![(T0 + 5 * MINUTE, SkipReason::Restart)]);
+    assert_eq!(seals(&bodies), vec![T0 + MINUTE, T0 + 10 * MINUTE]);
+    r.advance(Duration::from_mins(4)).await;
+    assert_eq!(
+        seals(&r.bodies().await),
+        vec![T0 + MINUTE, T0 + 10 * MINUTE, T0 + 15 * MINUTE]
+    );
+}
+
+#[tokio::test]
+async fn a_long_catch_up_goes_a_transaction_per_step_and_refuses_requests_until_done() {
+    let w = world(true).await;
+    let mut r = run_with(&w, T0 + SECOND, Duration::from_secs(1)).await;
+    two_accounts(&mut r).await;
+    r.advance(Duration::from_secs(2)).await;
+    let mut r = restart(
+        &w,
+        r,
+        T0 + 2_504 * SECOND + 500_000,
+        Duration::from_secs(1),
+        HEALTHY,
+    )
+    .await;
+    r.service.step().await.expect("step");
+    assert_eq!(skips(&r.bodies().await).len(), 1_000);
+    assert_eq!(
+        r.handle(place(A, 1, Side::Buy, 10_000_000, 1)).await,
+        Err(Refusal::Opening)
+    );
+    r.service.step().await.expect("step");
+    r.service.step().await.expect("step");
+    let bodies = r.bodies().await;
+    assert_eq!(skips(&bodies).len(), 2_500);
+    assert!(
+        skips(&bodies)
+            .iter()
+            .all(|(_, reason)| *reason == SkipReason::Restart)
+    );
+    assert!(matches!(
+        r.handle(place(A, 1, Side::Buy, 10_000_000, 1)).await,
+        Ok(Reply::Accepted { .. })
+    ));
+}
+
+#[tokio::test]
+async fn a_fault_seen_by_a_request_is_journaled_before_the_seal_it_skips() {
+    let w = world(true).await;
+    let mut r = run(&w, T0 + SECOND).await;
+    two_accounts(&mut r).await;
+    let Ok(Reply::Accepted { order }) = r.handle(place(A, 1, Side::Buy, 9_900_000, 1)).await else {
+        panic!("accepted")
+    };
+    r.service.step().await.expect("step");
+    r.clock.advance(Duration::from_mins(1));
+    r.clock.set_health(UNSYNCED);
+    r.handle(Request::Cancel { account: A, order })
+        .await
+        .expect("a cancel is taken in a fault");
+    let bodies = r.bodies().await;
+    let sample = bodies
+        .iter()
+        .position(|b| {
+            *b == Body::ClockSample {
+                offset_ns: 0,
+                error_ns: 0,
+            }
+        })
+        .expect("the fault is journaled");
+    let skip = bodies
+        .iter()
+        .position(|b| matches!(b, Body::SealSkipped { .. }))
+        .expect("the seal is skipped");
+    assert!(sample < skip);
 }

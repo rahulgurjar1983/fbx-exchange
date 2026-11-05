@@ -11,7 +11,7 @@ use aws_sdk_s3::types::{
 use fbx_core::engine::{Place, Reject, Reply, TimeInForce, USDT_FAUCET_MICROS};
 use fbx_core::{AccountId, Lots, OrderId, Price, Side};
 use fbx_io::{JournalDb, SegmentStore, install};
-use fbx_journal::{Asset, Body, Chain, Checkpoint, Generation, UtcMicros, walk};
+use fbx_journal::{Asset, Body, Chain, Checkpoint, Generation, SkipReason, UtcMicros, walk};
 use fbx_server::{Request, Writer};
 use rand::Rng;
 use tokio_postgres::{Client, NoTls};
@@ -1151,4 +1151,65 @@ async fn a_snapshot_record_of_an_older_format_is_kept_unchecked_and_passed_over(
     Writer::start_from_launch(db, w.store.clone(), G1, UtcMicros::new(T0))
         .await
         .expect("an older snapshot record does not stop the drill's replay");
+}
+
+#[tokio::test]
+async fn a_scheduled_time_never_goes_back() {
+    let w = world().await;
+    let mut first = w.start("a").await;
+    session(&mut first).await;
+    let e = first
+        .seal_skipped(
+            UtcMicros::new(T0 + 70_000_000),
+            UtcMicros::new(T0 + 30_000_000),
+            SkipReason::Late,
+        )
+        .await
+        .expect_err("a time before the last scheduled one");
+    assert!(e.is_input(), "{e}");
+    let e = first
+        .seal(
+            UtcMicros::new(T0 + 60_000_000),
+            UtcMicros::new(T0 + 70_000_000),
+            REF,
+        )
+        .await
+        .expect_err("the same time again");
+    assert!(e.is_input(), "{e}");
+    assert!(!first.is_stopped());
+    assert_eq!(
+        first.last_scheduled(),
+        Some(UtcMicros::new(T0 + 60_000_000))
+    );
+}
+
+#[tokio::test]
+async fn a_region_loss_recovery_forgets_the_last_scheduled_time() {
+    let w = world().await;
+    let mut first = w.start("a").await;
+    session(&mut first).await;
+    let parent = Checkpoint::new(
+        first.head(),
+        first
+            .records()
+            .await
+            .expect("records")
+            .last()
+            .expect("a record")
+            .hash()
+            .expect("a hash"),
+    );
+    drop(first);
+    tokio::time::sleep(PAST_LEASE).await;
+    let mut db = JournalDb::connect(&w.writer_url, "recovery", LEASE)
+        .await
+        .expect("the lease is free");
+    let g2 = Generation::new(0x7a2c_4f3b_0c9e_5a8f_1b2c_3d4e_5f60_7182);
+    let (_, record) = Chain::recover(g2, parent, Vec::new(), UtcMicros::new(T0 + 90_000_000))
+        .expect("a recovery record");
+    db.append(&[record]).await.expect("append");
+    drop(db);
+    tokio::time::sleep(PAST_LEASE).await;
+    let second = w.start("b").await;
+    assert_eq!(second.last_scheduled(), None);
 }
