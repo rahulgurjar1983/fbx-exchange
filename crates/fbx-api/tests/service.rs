@@ -13,7 +13,7 @@ use fbx_api::{ClockHealth, FixedFeed, ManualClock, Quote, Refusal, Service, Serv
 use fbx_core::engine::{Place, Reply, TimeInForce};
 use fbx_core::{AccountId, Lots, Price, Side};
 use fbx_io::{JournalDb, SegmentStore, install};
-use fbx_journal::{Body, Generation, MAX_JSON_INT, SkipReason, UtcMicros};
+use fbx_journal::{Body, Chain, Checkpoint, Generation, MAX_JSON_INT, SkipReason, UtcMicros};
 use fbx_server::{Request, Writer};
 use rand::Rng;
 use tokio_postgres::{Client, NoTls};
@@ -607,6 +607,10 @@ fn skips(bodies: &[Body]) -> Vec<(u64, SkipReason)> {
 async fn restart(w: &World, r: Run, at: u64, seal_interval: Duration, health: ClockHealth) -> Run {
     drop(r);
     tokio::time::sleep(Duration::from_millis(5_500)).await;
+    start_at(w, at, seal_interval, health).await
+}
+
+async fn start_at(w: &World, at: u64, seal_interval: Duration, health: ClockHealth) -> Run {
     let db = JournalDb::connect(&w.writer_url, "service", LEASE)
         .await
         .expect("the lease is free");
@@ -842,10 +846,63 @@ fn only_an_interval_rule_1_allows_is_taken() {
         Duration::from_mins(7),
         Duration::from_hours(2),
         Duration::from_nanos(500_000_001),
+        Duration::from_nanos(878_906_250),
+        Duration::from_nanos(585_937_500),
     ] {
         assert!(
             ServiceConfig { seal_interval: bad }.check().is_err(),
             "{bad:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_recovery_stamped_before_the_last_scheduled_time_resumes_after_it() {
+    let w = world(true).await;
+    let mut r = run(&w, T0 + SECOND).await;
+    r.advance(Duration::from_secs(70)).await;
+    let writer = r.service.writer();
+    let head = writer.head();
+    let hash = writer
+        .records()
+        .await
+        .expect("records")
+        .last()
+        .expect("a record")
+        .hash()
+        .expect("a hash");
+    drop(r);
+    tokio::time::sleep(Duration::from_millis(5_500)).await;
+    let mut db = JournalDb::connect(&w.writer_url, "recovery", LEASE)
+        .await
+        .expect("the lease is free");
+    let g2 = Generation::new(0x7a2c_4f3b_0c9e_5a8f_1b2c_3d4e_5f60_7182);
+    let (_, record) = Chain::recover(
+        g2,
+        Checkpoint::new(head, hash),
+        Vec::new(),
+        UtcMicros::new(T0 + 30 * SECOND),
+    )
+    .expect("a recovery record");
+    db.append(&[record]).await.expect("append");
+    drop(db);
+    tokio::time::sleep(Duration::from_millis(5_500)).await;
+    let mut r = start_at(
+        &w,
+        T0 + 3 * MINUTE + SECOND,
+        Duration::from_mins(1),
+        HEALTHY,
+    )
+    .await;
+    r.service
+        .step()
+        .await
+        .expect("no time at or before the last scheduled one is tried");
+    assert_eq!(
+        skips(&r.bodies().await),
+        vec![
+            (T0 + 2 * MINUTE, SkipReason::Restart),
+            (T0 + 3 * MINUTE, SkipReason::Restart),
+        ]
+    );
 }
