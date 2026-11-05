@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use fbx_core::Price;
 use fbx_journal::{MAX_JSON_INT, Position, SkipReason, UtcMicros};
-use fbx_server::{Handled, Request, Writer, WriterError};
+use fbx_server::{Handled, Request, Resume, Writer, WriterError};
 
 use crate::clock::{Clock, ClockHealth};
 use crate::feed::Feed;
@@ -30,14 +30,15 @@ impl ServiceConfig {
     ///
     /// Says why an interval is not allowed.
     pub fn check(&self) -> Result<(), String> {
-        let micros = self.seal_interval.as_micros();
-        if !(500_000..=u128::from(HOUR_MICROS)).contains(&micros) {
+        let nanos = self.seal_interval.as_nanos();
+        let hour = u128::from(HOUR_MICROS).saturating_mul(1_000);
+        if !(500_000_000..=hour).contains(&nanos) {
             return Err(format!(
                 "{:?} is outside 500 ms to 1 hour",
                 self.seal_interval
             ));
         }
-        if u128::from(HOUR_MICROS).checked_rem(micros) != Some(0) {
+        if hour.checked_rem(nanos) != Some(0) {
             return Err(format!("{:?} does not divide an hour", self.seal_interval));
         }
         Ok(())
@@ -97,7 +98,8 @@ impl Span {
 }
 
 enum Progress {
-    Done { sealed: bool },
+    Idle,
+    Done(Reading),
     Behind,
 }
 
@@ -149,9 +151,11 @@ impl<C: Clock, F: Feed> Service<C, F> {
         if !acknowledges(&writer, writer.head()) {
             unarchived.push_back((writer.head().seq(), mono));
         }
-        let next_seal = writer
-            .resume_after()
-            .map(|last| ceil_multiple(last.get().saturating_add(1), interval));
+        let next_seal = match writer.resume() {
+            Resume::Fresh => None,
+            Resume::After(last) => Some(ceil_multiple(last.get().saturating_add(1), interval)),
+            Resume::From(at) => Some(ceil_multiple(at.get(), interval)),
+        };
         Self {
             writer,
             clock,
@@ -183,7 +187,7 @@ impl<C: Clock, F: Feed> Service<C, F> {
         let r = self.read();
         self.observe(&r);
         self.sample(&r, true).await?;
-        let sealed = matches!(self.seal(&r, true).await?, Progress::Done { sealed: true });
+        let sealed = matches!(self.seal(&r, true).await?, Progress::Done(_));
         self.snapshot(&r).await?;
         let due = self
             .last_archive
@@ -214,11 +218,13 @@ impl<C: Clock, F: Feed> Service<C, F> {
         if r.fault() && matches!(request, Request::Place(_) | Request::Modify { .. }) {
             return Err(Refusal::Clock);
         }
-        if matches!(
-            self.seal(&r, false).await.map_err(failed)?,
-            Progress::Behind
-        ) {
-            return Err(Refusal::Opening);
+        let r = match self.seal(&r, false).await.map_err(failed)? {
+            Progress::Behind => return Err(Refusal::Opening),
+            Progress::Done(now) => now,
+            Progress::Idle => r,
+        };
+        if r.fault() && matches!(request, Request::Place(_) | Request::Modify { .. }) {
+            return Err(Refusal::Clock);
         }
         let reference = reference(self.writer.last_clear(), self.feed.latest(), r.wall);
         match self.writer.handle(request, r.wall, reference).await {
@@ -386,10 +392,10 @@ impl<C: Clock, F: Feed> Service<C, F> {
     async fn seal(&mut self, r: &Reading, catch_up: bool) -> Result<Progress, WriterError> {
         let interval = interval_micros(self.config);
         let (Some(due), Some(mut next)) = (self.wall_now(r.mono), self.next_seal) else {
-            return Ok(Progress::Done { sealed: false });
+            return Ok(Progress::Idle);
         };
         if due < next {
-            return Ok(Progress::Done { sealed: false });
+            return Ok(Progress::Idle);
         }
         let latest = last_multiple(due, interval);
         if next < latest {
@@ -422,6 +428,7 @@ impl<C: Clock, F: Feed> Service<C, F> {
         let fell = self.reason(latest);
         let now = self.read();
         self.observe(&now);
+        self.sample(&now, false).await?;
         self.next_seal = Some(latest.saturating_add(interval));
         let skip = if now.fault() {
             Some(SkipReason::Clock)
@@ -442,7 +449,7 @@ impl<C: Clock, F: Feed> Service<C, F> {
             self.wrote();
         }
         self.prune();
-        Ok(Progress::Done { sealed: true })
+        Ok(Progress::Done(now))
     }
 
     async fn skip(

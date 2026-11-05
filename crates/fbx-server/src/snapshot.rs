@@ -141,7 +141,7 @@ pub(crate) async fn check(
         let Body::Snapshot {
             covers,
             digest: named_digest,
-            ..
+            format,
         } = named.body
         else {
             continue;
@@ -154,11 +154,12 @@ pub(crate) async fn check(
                     "the object's digest is not the one named".to_owned(),
                 ));
             }
-            Some(bytes) => {
+            Some(bytes) if format == FORMAT => {
                 if let Err(e) = ciborium::from_reader::<Snapshot<Book>, _>(bytes.as_slice()) {
                     found.push((covers, format!("unreadable: {e}")));
                 }
             }
+            Some(_) => {}
         }
     }
     Ok(found)

@@ -107,7 +107,7 @@ fn again(book: &mut Book, chain: &Chain, r: &Record, rest: &[Record]) -> Result<
                 Chain::recover(r.position.generation(), *parent, orphaned.clone(), r.time)?;
             tx = Tx::new(recovered, r.time);
             tx.records.push(record);
-            book.recovered();
+            book.recovered(r.time);
         }
         Body::Snapshot { covers, format, .. } if (1..snapshot::FORMAT).contains(format) => {
             if *covers != chain.head().position {

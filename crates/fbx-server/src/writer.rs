@@ -8,7 +8,7 @@ use fbx_journal::{
     Body, Chain, Checkpoint, Generation, MAX_JSON_INT, Position, Record, SkipReason, UtcMicros,
 };
 
-use crate::book::{Book, Final, Settled, Tx};
+use crate::book::{Book, Final, Resume, Settled, Tx};
 use crate::error::WriterError;
 use crate::replay::replay;
 use crate::snapshot;
@@ -451,12 +451,11 @@ impl Writer {
         Ok(position)
     }
 
-    /// The scheduled time to resume after: the last one the journal shows sealed or skipped,
-    /// unless a region-loss recovery came after it, when what happened since is unknown and no
-    /// seal is claimed skipped (spec 1 Records 3).
+    /// Where the schedule picks up: after the last scheduled time the journal shows, or, once a
+    /// region-loss recovery came after it, from the recovery's time.
     #[must_use]
-    pub const fn resume_after(&self) -> Option<UtcMicros> {
-        self.book.resume_after()
+    pub const fn resume(&self) -> Resume {
+        self.book.resume()
     }
 
     /// The last scheduled time the journal shows sealed or skipped.

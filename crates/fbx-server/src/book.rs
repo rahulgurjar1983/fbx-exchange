@@ -127,6 +127,18 @@ impl Tx {
     }
 }
 
+/// Where the schedule picks up after a start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Resume {
+    /// A new journal: the first scheduled time at or after the start.
+    Fresh,
+    /// The first scheduled time after this one, the last the journal shows sealed or skipped.
+    After(UtcMicros),
+    /// The first scheduled time at or after this one, a region-loss recovery's: what happened
+    /// before it is unknown and no seal is claimed skipped (spec 1 Records 3).
+    From(UtcMicros),
+}
+
 /// The engine and what the writer keeps beside it. Every change goes through here and writes
 /// its records into a [`Tx`]; the live writer and the replay share this code, so a replay
 /// writes again exactly what the journal holds or refuses it.
@@ -139,7 +151,8 @@ pub(crate) struct Book {
     placed: BTreeMap<(AccountId, u64), Position>,
     last_clear: Option<(Price, UtcMicros)>,
     last_scheduled: Option<UtcMicros>,
-    recovered_since: bool,
+    #[serde(default)]
+    recovered_at: Option<UtcMicros>,
 }
 
 impl Book {
@@ -152,7 +165,7 @@ impl Book {
             placed: BTreeMap::new(),
             last_clear: None,
             last_scheduled: None,
-            recovered_since: false,
+            recovered_at: None,
         }
     }
 
@@ -187,16 +200,16 @@ impl Book {
         Ok(())
     }
 
-    pub(crate) const fn resume_after(&self) -> Option<UtcMicros> {
-        if self.recovered_since {
-            None
-        } else {
-            self.last_scheduled
+    pub(crate) const fn resume(&self) -> Resume {
+        match (self.recovered_at, self.last_scheduled) {
+            (Some(at), _) => Resume::From(at),
+            (None, Some(last)) => Resume::After(last),
+            (None, None) => Resume::Fresh,
         }
     }
 
-    pub(crate) const fn recovered(&mut self) {
-        self.recovered_since = true;
+    pub(crate) const fn recovered(&mut self, at: UtcMicros) {
+        self.recovered_at = Some(at);
     }
 
     pub(crate) fn skipped(
@@ -207,7 +220,7 @@ impl Book {
     ) -> Result<(), WriterError> {
         tx.push(None, Body::SealSkipped { scheduled, reason })?;
         self.last_scheduled = Some(scheduled);
-        self.recovered_since = false;
+        self.recovered_at = None;
         Ok(())
     }
 
@@ -443,7 +456,7 @@ impl Book {
         self.sealed = Some(batch);
         self.reference = reference;
         self.last_scheduled = Some(scheduled);
-        self.recovered_since = false;
+        self.recovered_at = None;
         Ok(batch)
     }
 
