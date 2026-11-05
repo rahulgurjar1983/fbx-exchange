@@ -13,12 +13,18 @@ workspace = true
 fbx-core = { path = "../fbx-core" }
 fbx-journal = { path = "../fbx-journal" }
 fbx-server = { path = "../fbx-server" }
+hmac = "0.13"
 serde = { version = "1", features = ["derive"] }
+sha2 = "0.11"
 serde_json = "1"
 time = { version = "0.3", default-features = false, features = ["std", "parsing"] }
 
 [dev-dependencies]
 fbx-io = { path = "../fbx-io" }
+axum = "0.8"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 aws-sdk-s3 = { version = "1.157.0", default-features = false, features = ["rt-tokio", "default-https-client", "http-1x", "behavior-version-latest"] }
 rand = "0.9"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
