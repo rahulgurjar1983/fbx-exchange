@@ -12,6 +12,6 @@ pub mod signing;
 
 pub use chrony::{TrackingError, parse_tracking};
 pub use clock::{Clock, ClockHealth, ManualClock, SystemClock};
-pub use feed::{Feed, FeedError, FixedFeed, Quote, parse_ticker};
+pub use feed::{COINBASE_TICKER, Coinbase, Feed, FeedError, FixedFeed, Quote, parse_ticker};
 pub use reference::reference;
 pub use service::{Refusal, Service, ServiceConfig, Status};
