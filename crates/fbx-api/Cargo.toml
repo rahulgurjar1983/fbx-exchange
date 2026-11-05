@@ -1,0 +1,22 @@
+[package]
+name = "fbx-api"
+description = "The FBX batch exchange's server: the writer driven on a clock, the reference price feed, and the API"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+fbx-core = { path = "../fbx-core" }
+fbx-io = { path = "../fbx-io" }
+fbx-journal = { path = "../fbx-journal" }
+fbx-server = { path = "../fbx-server" }
+
+[dev-dependencies]
+aws-sdk-s3 = { version = "1.157.0", default-features = false, features = ["rt-tokio", "default-https-client", "http-1x", "behavior-version-latest"] }
+rand = "0.9"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+tokio-postgres = "0.7"

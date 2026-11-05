@@ -1040,3 +1040,84 @@ async fn the_drill_reads_every_named_snapshot_and_reports_one_that_is_missing() 
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].0, tail);
 }
+
+#[tokio::test]
+async fn clock_samples_and_skipped_seals_are_journaled_and_replay() {
+    let w = world().await;
+    let mut first = w.start("a").await;
+    let sample = first
+        .clock_sample(UtcMicros::new(T0 + 1_000), -3_500, 120_000)
+        .await
+        .expect("sample");
+    let skipped = first
+        .seal_skipped(
+            UtcMicros::new(T0 + 60_000_100),
+            UtcMicros::new(T0 + 60_000_000),
+            fbx_journal::SkipReason::Clock,
+        )
+        .await
+        .expect("skipped");
+    assert_eq!(skipped.seq(), sample.seq() + 1);
+    let records = first.records().await.expect("records");
+    assert_eq!(
+        records[records.len() - 2].body,
+        Body::ClockSample {
+            offset_ns: -3_500,
+            error_ns: 120_000
+        }
+    );
+    assert_eq!(
+        records[records.len() - 1].body,
+        Body::SealSkipped {
+            scheduled: UtcMicros::new(T0 + 60_000_000),
+            reason: fbx_journal::SkipReason::Clock
+        }
+    );
+    assert_eq!(first.head(), skipped);
+    drop(first);
+    tokio::time::sleep(PAST_LEASE).await;
+    let second = w.start("b").await;
+    assert_eq!(second.head(), skipped);
+}
+
+#[tokio::test]
+async fn the_last_clearing_price_and_its_time_survive_a_restart() {
+    let w = world().await;
+    let mut first = w.start("a").await;
+    assert_eq!(first.last_clear(), None);
+    for account in [A, B] {
+        handle(&mut first, Request::OpenAccount(account)).await;
+        handle(&mut first, Request::Faucet(account, 0)).await;
+    }
+    accepted(&mut first, place(A, 1, Side::Buy, 10_000_000, 2)).await;
+    accepted(&mut first, place(B, 1, Side::Sell, 10_000_000, 2)).await;
+    first
+        .seal(
+            UtcMicros::new(T0 + 60_000_000),
+            UtcMicros::new(T0 + 60_000_100),
+            REF,
+        )
+        .await
+        .expect("seal");
+    first
+        .outcome(UtcMicros::new(T0 + 60_000_200))
+        .await
+        .expect("outcome");
+    let clear = Some((Price::new(10_000_000), UtcMicros::new(T0 + 60_000_200)));
+    assert_eq!(first.last_clear(), clear);
+    let snapshot_at = UtcMicros::new(T0 + 60_000_300);
+    first.snapshot(snapshot_at).await.expect("snapshot");
+    drop(first);
+    tokio::time::sleep(PAST_LEASE).await;
+    let from_snapshot = w.start("b").await;
+    assert_eq!(from_snapshot.last_clear(), clear);
+    drop(from_snapshot);
+    tokio::time::sleep(PAST_LEASE).await;
+    let db = JournalDb::connect(&w.writer_url, "c", LEASE)
+        .await
+        .expect("the lease is free");
+    let from_launch = Writer::start_from_launch(db, w.store.clone(), G1, UtcMicros::new(T0))
+        .await
+        .expect("start");
+    assert_eq!(from_launch.last_clear(), clear);
+}

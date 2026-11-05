@@ -1,0 +1,382 @@
+#![doc = "The service drives the writer on a clock: seals on schedule, archiving, clock faults, records outages and hourly snapshots (spec 1 rules 1, 3 and 4, Records 3, 6 and 7)."]
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use aws_sdk_s3::Client as S3;
+use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region};
+use aws_sdk_s3::types::{
+    DefaultRetention, ObjectLockConfiguration, ObjectLockEnabled, ObjectLockRetentionMode,
+    ObjectLockRule,
+};
+use fbx_api::{ClockHealth, FixedFeed, ManualClock, Quote, Refusal, Service, ServiceConfig};
+use fbx_core::engine::{Place, Reply, TimeInForce};
+use fbx_core::{AccountId, Lots, Price, Side};
+use fbx_io::{JournalDb, SegmentStore, install};
+use fbx_journal::{Body, Generation, SkipReason, UtcMicros};
+use fbx_server::{Request, Writer};
+use rand::Rng;
+use tokio_postgres::{Client, NoTls};
+
+const G1: Generation = Generation::new(0x6f1c_3e2a_9b8d_4f7e_0a1b_2c3d_4e5f_6071);
+const T0: u64 = 1_793_836_800_000_000;
+const SECOND: u64 = 1_000_000;
+const MINUTE: u64 = 60 * SECOND;
+const A: AccountId = AccountId::new(1);
+const B: AccountId = AccountId::new(2);
+const LEASE: Duration = Duration::from_secs(5);
+
+fn env(name: &str) -> String {
+    std::env::var(name).unwrap_or_else(|_| {
+        panic!("{name} must be set: run `env=$(check/test_env.sh) && eval \"$env\"` first")
+    })
+}
+
+async fn connect(url: &str) -> Client {
+    let (client, connection) = tokio_postgres::connect(url, NoTls)
+        .await
+        .expect("PostgreSQL accepts the connection");
+    tokio::spawn(connection);
+    client
+}
+
+fn s3() -> S3 {
+    S3::from_conf(
+        aws_sdk_s3::Config::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .endpoint_url(env("FBX_TEST_S3_ENDPOINT"))
+            .region(Region::new("us-east-1"))
+            .credentials_provider(Credentials::new(
+                env("FBX_TEST_S3_ACCESS_KEY"),
+                env("FBX_TEST_S3_SECRET_KEY"),
+                None,
+                None,
+                "test",
+            ))
+            .force_path_style(true)
+            .build(),
+    )
+}
+
+async fn make_bucket(s3: &S3, bucket: &str) {
+    s3.create_bucket()
+        .bucket(bucket)
+        .object_lock_enabled_for_bucket(true)
+        .send()
+        .await
+        .expect("a bucket with Object Lock");
+    s3.put_object_lock_configuration()
+        .bucket(bucket)
+        .object_lock_configuration(
+            ObjectLockConfiguration::builder()
+                .object_lock_enabled(ObjectLockEnabled::Enabled)
+                .rule(
+                    ObjectLockRule::builder()
+                        .default_retention(
+                            DefaultRetention::builder()
+                                .mode(ObjectLockRetentionMode::Compliance)
+                                .days(1)
+                                .build(),
+                        )
+                        .build(),
+                )
+                .build(),
+        )
+        .send()
+        .await
+        .expect("compliance-mode retention");
+}
+
+struct World {
+    writer_url: String,
+    s3: S3,
+    bucket: String,
+}
+
+async fn world(with_bucket: bool) -> World {
+    let tag: u64 = rand::rng().random();
+    let base = env("FBX_TEST_DATABASE_URL");
+    let root = connect(&base).await;
+    let name = format!("fbx_test_{tag:016x}");
+    root.batch_execute(&format!("CREATE DATABASE {name}"))
+        .await
+        .expect("a test database");
+    let (prefix, _) = base.rsplit_once('/').expect("a URL with a database");
+    let admin_url = format!("{prefix}/{name}");
+    let mut admin = connect(&admin_url).await;
+    let role = format!("fbx_writer_{tag:016x}");
+    let password = format!("pw{tag:016x}");
+    install(&mut admin, &role, &password)
+        .await
+        .expect("install");
+    let (scheme, rest) = admin_url.split_once("://").expect("a URL");
+    let (_, host) = rest.split_once('@').expect("credentials");
+    let s3 = s3();
+    let bucket = format!("fbx-test-{tag:016x}");
+    if with_bucket {
+        make_bucket(&s3, &bucket).await;
+    }
+    World {
+        writer_url: format!("{scheme}://{role}:{password}@{host}"),
+        s3,
+        bucket,
+    }
+}
+
+struct Run {
+    service: Service<Arc<ManualClock>, Arc<FixedFeed>>,
+    clock: Arc<ManualClock>,
+    feed: Arc<FixedFeed>,
+}
+
+const HEALTHY: ClockHealth = ClockHealth {
+    offset_ns: -3_500,
+    error_ns: 120_000,
+    synced: true,
+};
+
+async fn run(w: &World, start: u64) -> Run {
+    let db = JournalDb::connect(&w.writer_url, "service", LEASE)
+        .await
+        .expect("the lease is free");
+    let store = SegmentStore::new(w.s3.clone(), &w.bucket);
+    let writer = Writer::start(db, store, G1, UtcMicros::new(start))
+        .await
+        .expect("start");
+    let clock = Arc::new(ManualClock::new(UtcMicros::new(start), HEALTHY));
+    let feed = Arc::new(FixedFeed::new(Some(Quote {
+        mid: Price::new(10_000_000),
+        time: UtcMicros::new(start),
+    })));
+    let service = Service::new(
+        writer,
+        Arc::clone(&clock),
+        Arc::clone(&feed),
+        ServiceConfig {
+            seal_interval: Duration::from_mins(1),
+        },
+    );
+    Run {
+        service,
+        clock,
+        feed,
+    }
+}
+
+impl Run {
+    async fn advance(&mut self, by: Duration) {
+        let step = Duration::from_millis(100);
+        let mut left = by;
+        while !left.is_zero() {
+            let d = left.min(step);
+            self.clock.advance(d);
+            self.feed.set(Some(Quote {
+                mid: Price::new(10_000_000),
+                time: self.clock.now_utc(),
+            }));
+            self.service.step().await.expect("step");
+            left -= d;
+        }
+    }
+
+    async fn handle(&mut self, request: Request) -> Result<Reply, Refusal> {
+        self.service
+            .handle(request)
+            .await
+            .map(|handled| handled.answer.reply)
+    }
+
+    async fn bodies(&self) -> Vec<Body> {
+        self.service
+            .writer()
+            .records()
+            .await
+            .expect("records")
+            .into_iter()
+            .map(|r| r.body)
+            .collect()
+    }
+}
+
+fn place(account: AccountId, client_id: u64, side: Side, price: u64, lots: u64) -> Request {
+    Request::Place(Place {
+        account,
+        client_id,
+        side,
+        price: Price::new(price),
+        lots: Lots::new(lots),
+        tif: TimeInForce::GoodTillCancelled,
+    })
+}
+
+async fn two_accounts(r: &mut Run) {
+    for account in [A, B] {
+        r.handle(Request::OpenAccount(account)).await.expect("open");
+        r.handle(Request::Faucet(account, 0)).await.expect("faucet");
+    }
+}
+
+fn seals(bodies: &[Body]) -> Vec<u64> {
+    bodies
+        .iter()
+        .filter_map(|b| match b {
+            Body::Seal { scheduled, .. } => Some(scheduled.get()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn seals_follow_the_utc_schedule_and_each_outcome_comes_right_after() {
+    let w = world(true).await;
+    let mut r = run(&w, T0 + SECOND).await;
+    two_accounts(&mut r).await;
+    r.handle(place(A, 1, Side::Buy, 10_000_000, 2))
+        .await
+        .expect("buy");
+    r.handle(place(B, 1, Side::Sell, 10_000_000, 2))
+        .await
+        .expect("sell");
+    r.advance(Duration::from_mins(2)).await;
+    let bodies = r.bodies().await;
+    assert_eq!(seals(&bodies), vec![T0 + MINUTE, T0 + 2 * MINUTE]);
+    for (i, b) in bodies.iter().enumerate() {
+        if matches!(b, Body::Seal { .. }) {
+            assert!(
+                matches!(bodies[i + 1], Body::Outcome { .. }),
+                "the outcome follows its seal"
+            );
+        }
+    }
+    assert_eq!(
+        r.service.writer().last_clear().map(|(p, _)| p),
+        Some(Price::new(10_000_000))
+    );
+}
+
+#[tokio::test]
+async fn a_write_is_acknowledged_only_once_the_archive_has_it() {
+    let w = world(true).await;
+    let mut r = run(&w, T0 + SECOND).await;
+    let handled = r
+        .service
+        .handle(Request::OpenAccount(A))
+        .await
+        .expect("open");
+    assert!(!r.service.is_acknowledged(handled.position));
+    r.advance(Duration::from_millis(300)).await;
+    assert!(r.service.is_acknowledged(handled.position));
+}
+
+#[tokio::test]
+async fn a_clock_fault_refuses_orders_takes_cancels_and_skips_seals() {
+    let w = world(true).await;
+    let mut r = run(&w, T0 + SECOND).await;
+    two_accounts(&mut r).await;
+    let Ok(Reply::Accepted { order }) = r.handle(place(A, 1, Side::Buy, 9_900_000, 1)).await else {
+        panic!("accepted")
+    };
+    r.clock.set_health(ClockHealth {
+        offset_ns: 0,
+        error_ns: 2_000_000,
+        synced: true,
+    });
+    r.advance(Duration::from_millis(100)).await;
+    assert!(r.service.clock_fault());
+    assert_eq!(
+        r.handle(place(A, 2, Side::Buy, 9_900_000, 1)).await,
+        Err(Refusal::Clock)
+    );
+    assert_eq!(
+        r.handle(Request::Cancel { account: A, order }).await,
+        Ok(Reply::Cancelled { order })
+    );
+    r.advance(Duration::from_mins(1)).await;
+    let bodies = r.bodies().await;
+    assert!(seals(&bodies).is_empty());
+    assert!(bodies.contains(&Body::SealSkipped {
+        scheduled: UtcMicros::new(T0 + MINUTE),
+        reason: SkipReason::Clock
+    }));
+    assert!(bodies.contains(&Body::ClockSample {
+        offset_ns: 0,
+        error_ns: 2_000_000
+    }));
+    r.clock.set_health(HEALTHY);
+    r.advance(Duration::from_mins(1)).await;
+    assert!(!r.service.clock_fault());
+    assert_eq!(seals(&r.bodies().await), vec![T0 + 2 * MINUTE]);
+}
+
+#[tokio::test]
+async fn a_clock_sample_is_journaled_every_minute() {
+    let w = world(true).await;
+    let mut r = run(&w, T0 + SECOND).await;
+    r.advance(Duration::from_secs(181)).await;
+    let samples = r
+        .bodies()
+        .await
+        .iter()
+        .filter(|b| matches!(b, Body::ClockSample { .. }))
+        .count();
+    assert_eq!(samples, 4, "at the start and once a minute after");
+}
+
+#[tokio::test]
+async fn records_go_out_after_five_seconds_unarchived_and_come_back_with_the_bucket() {
+    let w = world(false).await;
+    let mut r = run(&w, T0 + SECOND).await;
+    r.advance(Duration::from_millis(4_900)).await;
+    assert!(
+        !r.service.outage(),
+        "the launch record has waited under 5 seconds"
+    );
+    r.advance(Duration::from_millis(200)).await;
+    assert!(r.service.outage());
+    assert_eq!(
+        r.handle(Request::OpenAccount(A)).await,
+        Err(Refusal::RecordsUnavailable)
+    );
+    r.advance(Duration::from_mins(1)).await;
+    assert!(r.bodies().await.contains(&Body::SealSkipped {
+        scheduled: UtcMicros::new(T0 + MINUTE),
+        reason: SkipReason::Records
+    }));
+    make_bucket(&w.s3, &w.bucket).await;
+    r.advance(Duration::from_millis(300)).await;
+    assert!(!r.service.outage());
+    assert_eq!(r.handle(Request::OpenAccount(A)).await, Ok(Reply::Done));
+}
+
+#[tokio::test]
+async fn a_snapshot_is_taken_on_the_hour() {
+    let w = world(true).await;
+    let mut r = run(&w, T0 + 59 * MINUTE).await;
+    r.advance(Duration::from_secs(61)).await;
+    let snapshots = r
+        .bodies()
+        .await
+        .iter()
+        .filter(|b| matches!(b, Body::Snapshot { .. }))
+        .count();
+    assert_eq!(snapshots, 1);
+}
+
+#[tokio::test]
+async fn the_reference_is_the_last_clear_for_ten_minutes_then_the_feed() {
+    let w = world(true).await;
+    let mut r = run(&w, T0 + SECOND).await;
+    two_accounts(&mut r).await;
+    r.handle(place(A, 1, Side::Buy, 10_200_000, 2))
+        .await
+        .expect("buy");
+    r.handle(place(B, 1, Side::Sell, 10_200_000, 2))
+        .await
+        .expect("sell");
+    r.advance(Duration::from_mins(1)).await;
+    assert_eq!(r.service.reference(), Some(Price::new(10_200_000)));
+    r.advance(Duration::from_mins(10)).await;
+    assert_eq!(r.service.reference(), Some(Price::new(10_000_000)));
+    r.feed.set(None);
+    assert_eq!(r.service.reference(), None);
+}
