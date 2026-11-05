@@ -137,6 +137,7 @@ pub(crate) struct Book {
     sealed: Option<Position>,
     reference: Option<Price>,
     placed: BTreeMap<(AccountId, u64), Position>,
+    last_clear: Option<(Price, UtcMicros)>,
 }
 
 impl Book {
@@ -147,6 +148,7 @@ impl Book {
             sealed: None,
             reference: None,
             placed: BTreeMap::new(),
+            last_clear: None,
         }
     }
 
@@ -162,6 +164,10 @@ impl Book {
             .open_orders(account)
             .into_iter()
             .find(|o| o.id == order)
+    }
+
+    pub(crate) const fn last_clear(&self) -> Option<(Price, UtcMicros)> {
+        self.last_clear
     }
 
     pub(crate) const fn is_sealed(&self) -> bool {
@@ -548,6 +554,9 @@ impl Book {
         }
         self.balances(&before, tx)?;
         self.sealed = None;
+        if let RecordedOutcome::Clear { price, .. } = recorded {
+            self.last_clear = Some((price, tx.time));
+        }
         let answers = self.drain(tx)?;
         Ok(Settled { outcome, answers })
     }

@@ -1,0 +1,124 @@
+use std::fmt;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use fbx_core::Price;
+use fbx_journal::UtcMicros;
+use serde::Deserialize;
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+
+/// A price from the outside feed: the mid, rounded down to the tick, and the feed's own time
+/// for it (spec 1 rule 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Quote {
+    /// The mid between bid and ask, in ticks, rounded down.
+    pub mid: Price,
+    /// The feed's timestamp for it.
+    pub time: UtcMicros,
+}
+
+/// The latest quote a feed holds.
+pub trait Feed {
+    /// The latest quote, or `None` if there is none.
+    fn latest(&self) -> Option<Quote>;
+}
+
+impl<T: Feed + ?Sized> Feed for Arc<T> {
+    fn latest(&self) -> Option<Quote> {
+        (**self).latest()
+    }
+}
+
+/// A feed set by hand, for tests.
+#[derive(Debug, Default)]
+pub struct FixedFeed {
+    quote: Mutex<Option<Quote>>,
+}
+
+impl FixedFeed {
+    /// Starts with `quote`.
+    #[must_use]
+    pub const fn new(quote: Option<Quote>) -> Self {
+        Self {
+            quote: Mutex::new(quote),
+        }
+    }
+
+    /// Replaces the quote.
+    pub fn set(&self, quote: Option<Quote>) {
+        *self.quote.lock().unwrap_or_else(PoisonError::into_inner) = quote;
+    }
+}
+
+impl Feed for FixedFeed {
+    fn latest(&self) -> Option<Quote> {
+        *self.quote.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Why a ticker could not be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeedError(String);
+
+impl fmt::Display for FeedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ticker: {}", self.0)
+    }
+}
+
+impl std::error::Error for FeedError {}
+
+#[derive(Deserialize)]
+struct Ticker {
+    bid: String,
+    ask: String,
+    time: String,
+}
+
+const UNITS_PER_TICK: u128 = 1_000_000;
+const DECIMALS: usize = 8;
+
+/// Reads Coinbase's REST ticker (`GET /products/BTC-USDT/ticker`): the mid of `bid` and `ask`
+/// in ticks of 0.01 USDT, rounded down, and `time` to the microsecond, rounded down.
+///
+/// # Errors
+///
+/// Fails if a field is missing, a price is not a plain positive decimal with at most 8
+/// places, the mid rounds to zero, or the time is not RFC 3339.
+pub fn parse_ticker(json: &[u8]) -> Result<Quote, FeedError> {
+    let t: Ticker = serde_json::from_slice(json).map_err(|e| FeedError(e.to_string()))?;
+    let total = units(&t.bid)?
+        .checked_add(units(&t.ask)?)
+        .ok_or_else(|| FeedError("prices overflow".into()))?;
+    let ticks = total
+        .checked_div(UNITS_PER_TICK.saturating_mul(2))
+        .unwrap_or(0);
+    let mid = u64::try_from(ticks).map_err(|e| FeedError(e.to_string()))?;
+    if mid == 0 {
+        return Err(FeedError("a mid of zero".into()));
+    }
+    let time = OffsetDateTime::parse(&t.time, &Rfc3339).map_err(|e| FeedError(e.to_string()))?;
+    let micros = time
+        .unix_timestamp_nanos()
+        .checked_div(1_000)
+        .and_then(|m| u64::try_from(m).ok())
+        .ok_or_else(|| FeedError("a time before 1970".into()))?;
+    Ok(Quote {
+        mid: Price::new(mid),
+        time: UtcMicros::new(micros),
+    })
+}
+
+fn units(s: &str) -> Result<u128, FeedError> {
+    let bad = || FeedError(format!("not a plain decimal: {s}"));
+    let (whole, frac) = s.split_once('.').unwrap_or((s, ""));
+    if whole.is_empty()
+        || frac.len() > DECIMALS
+        || !whole.bytes().all(|b| b.is_ascii_digit())
+        || !frac.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(bad());
+    }
+    let digits = format!("{whole}{frac:0<DECIMALS$}");
+    digits.parse().map_err(|_e| bad())
+}

@@ -4,7 +4,9 @@ use std::time::Instant;
 use fbx_core::engine::{Answer, Engine, Place};
 use fbx_core::{AccountId, Lots, OrderId, Price};
 use fbx_io::{Archiver, JournalDb, SegmentStore};
-use fbx_journal::{Body, Chain, Checkpoint, Generation, MAX_JSON_INT, Position, Record, UtcMicros};
+use fbx_journal::{
+    Body, Chain, Checkpoint, Generation, MAX_JSON_INT, Position, Record, SkipReason, UtcMicros,
+};
 
 use crate::book::{Book, Final, Settled, Tx};
 use crate::error::WriterError;
@@ -373,6 +375,79 @@ impl Writer {
     #[must_use]
     pub const fn restored_from(&self) -> Option<Position> {
         self.restored_from
+    }
+
+    /// Journals a clock sample (spec 1 Records 7): the clock's offset from UTC and its own
+    /// error estimate, in nanoseconds.
+    ///
+    /// # Errors
+    ///
+    /// A failure stops the writer.
+    pub async fn clock_sample(
+        &mut self,
+        now: UtcMicros,
+        offset_ns: i64,
+        error_ns: u64,
+    ) -> Result<Position, WriterError> {
+        self.journal(
+            now,
+            Body::ClockSample {
+                offset_ns,
+                error_ns,
+            },
+        )
+        .await
+    }
+
+    /// Journals that the seal `scheduled` for a time did not happen, and why (spec 1 Records 3
+    /// and 7).
+    ///
+    /// # Errors
+    ///
+    /// A failure stops the writer.
+    pub async fn seal_skipped(
+        &mut self,
+        now: UtcMicros,
+        scheduled: UtcMicros,
+        reason: SkipReason,
+    ) -> Result<Position, WriterError> {
+        self.journal(now, Body::SealSkipped { scheduled, reason })
+            .await
+    }
+
+    async fn journal(&mut self, now: UtcMicros, body: Body) -> Result<Position, WriterError> {
+        self.running()?;
+        self.stopped = true;
+        let mut tx = Tx::new(self.chain.clone(), now);
+        let position = tx.push(None, body)?;
+        self.commit(tx).await?;
+        self.stopped = false;
+        Ok(position)
+    }
+
+    /// Whether the writer has stopped after a failure and takes no more requests.
+    #[must_use]
+    pub const fn is_stopped(&self) -> bool {
+        self.stopped
+    }
+
+    /// The last record written.
+    #[must_use]
+    pub const fn head(&self) -> Position {
+        self.chain.head().position
+    }
+
+    /// The last record the bucket has acknowledged, as of the last archive step.
+    #[must_use]
+    pub const fn acknowledged(&self) -> Option<Checkpoint> {
+        self.archiver.acknowledged()
+    }
+
+    /// The last clearing price and the time of its outcome, which the reference uses for 10
+    /// minutes (spec 1 rule 3).
+    #[must_use]
+    pub const fn last_clear(&self) -> Option<(Price, UtcMicros)> {
+        self.book.last_clear()
     }
 
     /// The engine.

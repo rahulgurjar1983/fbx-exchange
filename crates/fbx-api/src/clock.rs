@@ -1,0 +1,103 @@
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use fbx_journal::UtcMicros;
+
+/// What the clock reports about itself (spec 1 Records 7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClockHealth {
+    /// The offset from UTC, in nanoseconds.
+    pub offset_ns: i64,
+    /// The clock's own error estimate, in nanoseconds.
+    pub error_ns: u64,
+    /// Whether it is synchronised at all.
+    pub synced: bool,
+}
+
+impl ClockHealth {
+    /// The largest error the writer trusts: 1 ms.
+    pub const MAX_ERROR_NS: u64 = 1_000_000;
+
+    /// Whether the clock cannot be trusted: out of sync, or an error above 1 ms.
+    #[must_use]
+    pub const fn is_fault(&self) -> bool {
+        !self.synced || self.error_ns > Self::MAX_ERROR_NS
+    }
+}
+
+/// The service's two clocks: the synchronised one for times, a monotonic one for durations.
+pub trait Clock {
+    /// The time now, from the synchronised clock.
+    fn now(&self) -> UtcMicros;
+    /// Time since an arbitrary start, never going back.
+    fn monotonic(&self) -> Duration;
+    /// The synchronised clock's report on itself.
+    fn health(&self) -> ClockHealth;
+}
+
+impl<T: Clock + ?Sized> Clock for Arc<T> {
+    fn now(&self) -> UtcMicros {
+        (**self).now()
+    }
+
+    fn monotonic(&self) -> Duration {
+        (**self).monotonic()
+    }
+
+    fn health(&self) -> ClockHealth {
+        (**self).health()
+    }
+}
+
+/// A clock moved by hand, for tests.
+#[derive(Debug)]
+pub struct ManualClock {
+    state: Mutex<(UtcMicros, Duration, ClockHealth)>,
+}
+
+impl ManualClock {
+    /// Starts at `now`, healthy as `health` says.
+    #[must_use]
+    pub const fn new(now: UtcMicros, health: ClockHealth) -> Self {
+        Self {
+            state: Mutex::new((now, Duration::ZERO, health)),
+        }
+    }
+
+    /// Moves both clocks forward by `by`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the time would pass the end of `u64` microseconds.
+    pub fn advance(&self, by: Duration) {
+        let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let micros = u64::try_from(by.as_micros()).expect("a short step");
+        s.0 = UtcMicros::new(s.0.get().checked_add(micros).expect("in range"));
+        s.1 = s.1.checked_add(by).expect("in range");
+    }
+
+    /// Sets what the clock reports about itself.
+    pub fn set_health(&self, health: ClockHealth) {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).2 = health;
+    }
+
+    /// The time now.
+    #[must_use]
+    pub fn now_utc(&self) -> UtcMicros {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).0
+    }
+}
+
+impl Clock for ManualClock {
+    fn now(&self) -> UtcMicros {
+        self.now_utc()
+    }
+
+    fn monotonic(&self) -> Duration {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).1
+    }
+
+    fn health(&self) -> ClockHealth {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).2
+    }
+}

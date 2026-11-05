@@ -72,7 +72,9 @@ impl fmt::Display for Position {
 }
 
 /// A UTC time in microseconds since 1970-01-01T00:00:00Z.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct UtcMicros(u64);
 
 impl UtcMicros {
