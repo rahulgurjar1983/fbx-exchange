@@ -176,12 +176,26 @@ impl Book {
         self.last_scheduled
     }
 
+    pub(crate) fn check_scheduled(&self, scheduled: UtcMicros) -> Result<(), WriterError> {
+        if self.last_scheduled.is_some_and(|last| scheduled <= last) {
+            return Err(WriterError::input(
+                "a scheduled time not after the last one",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) const fn forget_schedule(&mut self) {
+        self.last_scheduled = None;
+    }
+
     pub(crate) fn skipped(
         &mut self,
         tx: &mut Tx,
         scheduled: UtcMicros,
         reason: SkipReason,
     ) -> Result<(), WriterError> {
+        self.check_scheduled(scheduled)?;
         tx.push(None, Body::SealSkipped { scheduled, reason })?;
         self.last_scheduled = Some(scheduled);
         Ok(())
@@ -403,6 +417,7 @@ impl Book {
         scheduled: UtcMicros,
         reference: Option<Price>,
     ) -> Result<Position, WriterError> {
+        self.check_scheduled(scheduled)?;
         let batch = Position::new(tx.chain.head().position.generation(), tx.next()?);
         self.engine.seal(BatchId::new(batch.seq()), reference)?;
         self.batches.insert(batch.seq(), batch);

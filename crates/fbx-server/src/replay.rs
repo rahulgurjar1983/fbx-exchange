@@ -107,6 +107,7 @@ fn again(book: &mut Book, chain: &Chain, r: &Record, rest: &[Record]) -> Result<
                 Chain::recover(r.position.generation(), *parent, orphaned.clone(), r.time)?;
             tx = Tx::new(recovered, r.time);
             tx.records.push(record);
+            book.forget_schedule();
         }
         Body::Snapshot { covers, format, .. } if *format < snapshot::FORMAT => {
             if *covers != chain.head().position {
@@ -139,6 +140,8 @@ fn again(book: &mut Book, chain: &Chain, r: &Record, rest: &[Record]) -> Result<
             tx.push(r.account, r.body.clone())?;
         }
         Body::SealSkipped { scheduled, reason } => {
+            book.check_scheduled(*scheduled)
+                .map_err(|_e| WriterError::replay(r.position, "a scheduled time that goes back"))?;
             book.skipped(&mut tx, *scheduled, *reason)?;
         }
         Body::Seal {
@@ -146,6 +149,8 @@ fn again(book: &mut Book, chain: &Chain, r: &Record, rest: &[Record]) -> Result<
             reference,
             ..
         } => {
+            book.check_scheduled(*scheduled)
+                .map_err(|_e| WriterError::replay(r.position, "a scheduled time that goes back"))?;
             book.seal(&mut tx, *scheduled, *reference)?;
         }
         Body::Outcome { outcome, .. } => {

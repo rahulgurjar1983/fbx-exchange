@@ -219,6 +219,7 @@ impl Writer {
         if self.book.is_sealed() {
             return Err(WriterError::unexpected("a batch is already sealed"));
         }
+        self.book.check_scheduled(scheduled)?;
         self.stopped = true;
         let mut tx = Tx::new(self.chain.clone(), now);
         let batch = self.book.seal(&mut tx, scheduled, reference)?;
@@ -429,6 +430,12 @@ impl Writer {
         self.running()?;
         if scheduled.is_empty() {
             return Err(WriterError::unexpected("no scheduled time to skip"));
+        }
+        if scheduled.windows(2).any(|w| w[1] <= w[0]) {
+            return Err(WriterError::input("scheduled times out of order"));
+        }
+        if let Some(first) = scheduled.first() {
+            self.book.check_scheduled(*first)?;
         }
         self.stopped = true;
         let mut tx = Tx::new(self.chain.clone(), now);
