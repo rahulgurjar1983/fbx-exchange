@@ -16,7 +16,7 @@ use fbx_core::{AccountId, Lots, Price, Side};
 use fbx_io::{JournalDb, SegmentStore, install};
 use fbx_journal::{Body, Chain, Checkpoint, Generation, MAX_JSON_INT, SkipReason, UtcMicros};
 use fbx_server::{Request, Writer};
-use rand::Rng;
+use rand::RngExt;
 use tokio_postgres::{Client, NoTls};
 
 const G1: Generation = Generation::new(0x6f1c_3e2a_9b8d_4f7e_0a1b_2c3d_4e5f_6071);

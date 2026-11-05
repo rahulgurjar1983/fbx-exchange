@@ -17,7 +17,7 @@ use fbx_core::{AccountId, Price};
 use fbx_io::{JournalDb, SegmentStore, install};
 use fbx_journal::{Generation, UtcMicros};
 use fbx_server::Writer;
-use rand::Rng;
+use rand::RngExt;
 use serde_json::{Value, json};
 use tokio_postgres::{Client, NoTls};
 
