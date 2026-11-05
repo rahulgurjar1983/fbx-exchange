@@ -799,7 +799,7 @@ async fn a_snapshot_is_named_in_the_journal_by_its_digest_right_after_the_state_
         Body::Snapshot {
             covers: at,
             digest: digest(&bytes),
-            format: 1,
+            format: 2,
         }
     );
     assert_eq!(w.store.snapshots().await.expect("list"), vec![at]);
@@ -958,7 +958,7 @@ async fn a_replay_from_the_launch_checks_every_named_snapshot_against_the_state_
             Body::Snapshot {
                 covers: tail.position,
                 digest: digest(&crafted),
-                format: 1,
+                format: 2,
             },
         )
         .expect("a chained record");
@@ -987,7 +987,7 @@ async fn a_snapshot_record_must_follow_the_record_it_covers() {
         Body::Snapshot {
             covers: at,
             digest: digest(&real),
-            format: 1,
+            format: 2,
         },
     )])
     .await;
