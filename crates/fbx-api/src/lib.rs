@@ -3,10 +3,13 @@
 
 mod clock;
 mod feed;
+pub mod http;
+pub mod keys;
 mod reference;
 mod service;
+pub mod signing;
 
-pub use clock::{Clock, ClockHealth, ManualClock};
+pub use clock::{Clock, ClockHealth, ManualClock, SystemClock};
 pub use feed::{Feed, FeedError, FixedFeed, Quote, parse_ticker};
 pub use reference::reference;
 pub use service::{Refusal, Service, ServiceConfig, Status};

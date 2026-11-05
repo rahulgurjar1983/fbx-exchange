@@ -1,0 +1,308 @@
+//! API keys in the identity database (spec 1 part 2, "API keys").
+
+use std::fmt;
+use std::str::FromStr;
+
+use aes_gcm::aead::{Aead, Payload};
+use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
+use fbx_core::AccountId;
+use ipnet::IpNet;
+use rand::RngCore;
+use tokio_postgres::Client;
+
+mod embedded {
+    refinery::embed_migrations!("migrations");
+}
+
+/// What a key may do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    /// Read the account.
+    Read,
+    /// Read and trade.
+    Trade,
+}
+
+impl Scope {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Trade => "trade",
+        }
+    }
+}
+
+/// A key's state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyState {
+    /// Made, waiting for its creation record.
+    Creating,
+    /// Signs requests.
+    Active,
+    /// Stopped by a region-loss recovery until its account confirms it.
+    Suspended,
+    /// Ended for good.
+    Revoked,
+}
+
+impl FromStr for KeyState {
+    type Err = KeyError;
+
+    fn from_str(s: &str) -> Result<Self, KeyError> {
+        Ok(match s {
+            "creating" => Self::Creating,
+            "active" => Self::Active,
+            "suspended" => Self::Suspended,
+            "revoked" => Self::Revoked,
+            other => return Err(KeyError(format!("unknown key state {other}"))),
+        })
+    }
+}
+
+/// A key as the API checks it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Key {
+    /// Its id.
+    pub id: [u8; 16],
+    /// Its account.
+    pub account: AccountId,
+    /// What it may do.
+    pub scope: Scope,
+    /// The addresses it works from; empty means any.
+    pub ranges: Vec<IpNet>,
+    /// Its state.
+    pub state: KeyState,
+    /// The decrypted secret.
+    pub secret: [u8; 32],
+}
+
+/// The key that wraps every key's own data key: AWS KMS from milestone 3; on one machine, 32
+/// bytes from a file named in the config.
+#[derive(Clone)]
+pub struct MasterKey([u8; 32]);
+
+impl fmt::Debug for MasterKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("MasterKey(..)")
+    }
+}
+
+impl MasterKey {
+    /// Takes the 32 bytes.
+    #[must_use]
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+}
+
+/// Why a key operation failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyError(String);
+
+impl fmt::Display for KeyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "keys: {}", self.0)
+    }
+}
+
+impl std::error::Error for KeyError {}
+
+impl From<tokio_postgres::Error> for KeyError {
+    fn from(e: tokio_postgres::Error) -> Self {
+        Self(e.to_string())
+    }
+}
+
+/// The identity database's key table.
+pub struct Keys {
+    client: Client,
+    master: MasterKey,
+}
+
+impl fmt::Debug for Keys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Keys").finish_non_exhaustive()
+    }
+}
+
+fn seal(key: &[u8; 32], aad: &[u8], plain: &[u8]) -> Result<([u8; 12], Vec<u8>), KeyError> {
+    let mut nonce = [0u8; 12];
+    rand::rng().fill_bytes(&mut nonce);
+    let cipher = Aes256Gcm::new_from_slice(key).map_err(|e| KeyError(e.to_string()))?;
+    let sealed = cipher
+        .encrypt(&Nonce::from(nonce), Payload { msg: plain, aad })
+        .map_err(|e| KeyError(e.to_string()))?;
+    Ok((nonce, sealed))
+}
+
+fn open(key: &[u8], nonce: &[u8], aad: &[u8], sealed: &[u8]) -> Result<Vec<u8>, KeyError> {
+    let cipher = Aes256Gcm::new_from_slice(key).map_err(|e| KeyError(e.to_string()))?;
+    let nonce: [u8; 12] = nonce
+        .try_into()
+        .map_err(|_e| KeyError("a nonce of the wrong length".into()))?;
+    cipher
+        .decrypt(&Nonce::from(nonce), Payload { msg: sealed, aad })
+        .map_err(|_e| KeyError("a ciphertext that does not open".into()))
+}
+
+impl Keys {
+    /// Creates the key table in an identity database.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error.
+    pub async fn install(admin: &mut Client) -> Result<(), KeyError> {
+        embedded::migrations::runner()
+            .run_async(admin)
+            .await
+            .map_err(|e| KeyError(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Uses `client` with `master` to wrap and unwrap data keys.
+    #[must_use]
+    pub const fn new(client: Client, master: MasterKey) -> Self {
+        Self { client, master }
+    }
+
+    /// Makes a key in state `creating` and returns its id and secret; the secret is never
+    /// shown again.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error.
+    pub async fn create(
+        &self,
+        account: AccountId,
+        scope: Scope,
+        ranges: &[IpNet],
+    ) -> Result<([u8; 16], [u8; 32]), KeyError> {
+        let mut id = [0u8; 16];
+        let mut secret = [0u8; 32];
+        let mut data_key = [0u8; 32];
+        rand::rng().fill_bytes(&mut id);
+        rand::rng().fill_bytes(&mut secret);
+        rand::rng().fill_bytes(&mut data_key);
+        let (wrap_nonce, wrapped) = seal(&self.master.0, &id, &data_key)?;
+        let (secret_nonce, sealed) = seal(&data_key, &id, &secret)?;
+        let ranges: Vec<String> = ranges.iter().map(ToString::to_string).collect();
+        self.client
+            .execute(
+                "INSERT INTO api_key (id, account, scope, ranges, wrap_nonce, wrapped_key, \
+                 secret_nonce, secret, state) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'creating')",
+                &[
+                    &id.as_slice(),
+                    &account.get().to_be_bytes().as_slice(),
+                    &scope.name(),
+                    &ranges,
+                    &wrap_nonce.as_slice(),
+                    &wrapped,
+                    &secret_nonce.as_slice(),
+                    &sealed,
+                ],
+            )
+            .await?;
+        Ok((id, secret))
+    }
+
+    /// Makes a `creating` key `active`; the capture worker calls it once the key's creation
+    /// record is in the bucket.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error or a key that is not `creating`.
+    pub async fn activate(&self, id: [u8; 16]) -> Result<(), KeyError> {
+        let n = self
+            .client
+            .execute(
+                "UPDATE api_key SET state = 'active' WHERE id = $1 AND state = 'creating'",
+                &[&id.as_slice()],
+            )
+            .await?;
+        if n == 1 {
+            Ok(())
+        } else {
+            Err(KeyError("not a key being created".into()))
+        }
+    }
+
+    /// Ends a key for good.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error.
+    pub async fn revoke(&self, id: [u8; 16]) -> Result<(), KeyError> {
+        self.client
+            .execute(
+                "UPDATE api_key SET state = 'revoked' WHERE id = $1",
+                &[&id.as_slice()],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// The key with this id, its secret decrypted, or `None`.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error or a row that does not decrypt.
+    pub async fn find(&self, id: [u8; 16]) -> Result<Option<Key>, KeyError> {
+        let Some(row) = self
+            .client
+            .query_opt(
+                "SELECT account, scope, ranges, wrap_nonce, wrapped_key, secret_nonce, secret, \
+                 state FROM api_key WHERE id = $1",
+                &[&id.as_slice()],
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        let account: Vec<u8> = row.get(0);
+        let account: [u8; 16] = account
+            .try_into()
+            .map_err(|_e| KeyError("an account of the wrong length".into()))?;
+        let scope: String = row.get(1);
+        let ranges: Vec<String> = row.get(2);
+        let data_key = open(&self.master.0, row.get(3), &id, row.get(4))?;
+        let secret = open(&data_key, row.get(5), &id, row.get(6))?;
+        let state: String = row.get(7);
+        Ok(Some(Key {
+            id,
+            account: AccountId::new(u128::from_be_bytes(account)),
+            scope: if scope == "trade" {
+                Scope::Trade
+            } else {
+                Scope::Read
+            },
+            ranges: ranges
+                .iter()
+                .map(|r| r.parse().map_err(|_e| KeyError(format!("a bad range {r}"))))
+                .collect::<Result<_, _>>()?,
+            state: state.parse()?,
+            secret: secret
+                .try_into()
+                .map_err(|_e| KeyError("a secret of the wrong length".into()))?,
+        }))
+    }
+
+    /// Admits a request: in one statement, sets the key's last nonce to `nonce` if the key is
+    /// active and `nonce` is above its last one. `false` means a replay, a stale nonce, or a key
+    /// that is not active.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error.
+    pub async fn admit(&self, id: [u8; 16], nonce: u64) -> Result<bool, KeyError> {
+        let nonce = i64::try_from(nonce).map_err(|e| KeyError(e.to_string()))?;
+        let n = self
+            .client
+            .execute(
+                "UPDATE api_key SET last_nonce = $2 WHERE id = $1 AND state = 'active' \
+                 AND last_nonce < $2",
+                &[&id.as_slice(), &nonce],
+            )
+            .await?;
+        Ok(n == 1)
+    }
+}
