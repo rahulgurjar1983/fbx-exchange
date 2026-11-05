@@ -38,7 +38,13 @@ impl ServiceConfig {
                 self.seal_interval
             ));
         }
-        if hour.checked_rem(nanos) != Some(0) || nanos.checked_rem(1_000) != Some(0) {
+        if nanos.checked_rem(1_000) != Some(0) {
+            return Err(format!(
+                "{:?} is not a whole number of microseconds",
+                self.seal_interval
+            ));
+        }
+        if hour.checked_rem(nanos) != Some(0) {
             return Err(format!("{:?} does not divide an hour", self.seal_interval));
         }
         Ok(())
@@ -138,7 +144,7 @@ impl<C: Clock, F: Feed> Service<C, F> {
     /// after the last one the journal shows; after a region-loss recovery it is the first at or
     /// after the recovery's time, and never at or before that last one; on a new journal it is
     /// the first at or after the start, which is placed once the clock is trusted. Every record
-    /// the service writes is stamped no earlier than the one before.
+    /// the service writes in one step or request is stamped no earlier than the one before it.
     ///
     /// # Panics
     ///
@@ -193,6 +199,7 @@ impl<C: Clock, F: Feed> Service<C, F> {
     /// Fails if the writer fails and stops; a bucket that cannot be reached is not an error
     /// here, it becomes a records outage.
     pub async fn step(&mut self) -> Result<(), WriterError> {
+        self.last_stamp = UtcMicros::new(0);
         let r = self.read();
         self.observe(&r);
         self.sample(&r, true).await?;
@@ -221,6 +228,7 @@ impl<C: Clock, F: Feed> Service<C, F> {
     /// batch whose time has gone.
     pub async fn handle(&mut self, request: Request) -> Result<Handled, Refusal> {
         let failed = |e: WriterError| Refusal::Failed(e.to_string());
+        self.last_stamp = UtcMicros::new(0);
         let r = self.read();
         self.observe(&r);
         self.sample(&r, false).await.map_err(failed)?;
