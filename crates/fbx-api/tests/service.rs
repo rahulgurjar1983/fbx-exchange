@@ -906,3 +906,38 @@ async fn a_recovery_stamped_before_the_last_scheduled_time_resumes_after_it() {
         ]
     );
 }
+
+#[tokio::test]
+async fn a_bad_reading_in_a_fault_does_not_date_the_records_after_it() {
+    let w = world(true).await;
+    let mut r = run(&w, T0 + SECOND).await;
+    r.service.step().await.expect("step");
+    r.clock.set_health(UNSYNCED);
+    r.clock.set_now(UtcMicros::new(T0 + SECOND + 120 * MINUTE));
+    r.advance(Duration::from_secs(30)).await;
+    r.clock.set_now(UtcMicros::new(T0 + 31 * SECOND));
+    r.clock.set_health(HEALTHY);
+    r.advance(Duration::from_secs(40)).await;
+    let records = r.service.writer().records().await.expect("records");
+    let seal = records
+        .iter()
+        .find(|rec| matches!(rec.body, Body::Seal { .. }))
+        .expect("the T0 + 1 min seal");
+    assert!(
+        seal.time.get() < T0 + 2 * MINUTE,
+        "sealed at {} by a good clock",
+        seal.time.get()
+    );
+    let clear = r.service.writer().last_clear().map(|(_, at)| at.get());
+    assert!(clear.is_none_or(|at| at < T0 + 2 * MINUTE), "{clear:?}");
+}
+
+#[test]
+fn an_interval_that_is_not_whole_microseconds_is_named_as_such() {
+    let e = ServiceConfig {
+        seal_interval: Duration::from_nanos(1_757_812_500),
+    }
+    .check()
+    .expect_err("not whole microseconds");
+    assert!(e.contains("microsecond"), "{e}");
+}
