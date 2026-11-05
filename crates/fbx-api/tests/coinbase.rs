@@ -1,0 +1,81 @@
+#![doc = "Fetching Coinbase's ticker over verified TLS (spec 1 rule 3): a server the client trusts is read; one it does not trust, a plain-HTTP address, an error status and a body that is not a ticker are refused."]
+
+use std::net::SocketAddr;
+
+use axum::Router;
+use axum::http::StatusCode;
+use axum::routing::get;
+use axum_server::tls_rustls::RustlsConfig;
+use fbx_api::{Coinbase, parse_ticker};
+
+const TICKER: &[u8] = include_bytes!("coinbase_ticker.json");
+
+struct Server {
+    addr: SocketAddr,
+    ca: String,
+}
+
+async fn serve(status: StatusCode, body: &'static [u8]) -> Server {
+    let ca =
+        rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).expect("a certificate");
+    let cert = ca.cert.pem();
+    let key = ca.signing_key.serialize_pem();
+    let config = RustlsConfig::from_pem(cert.clone().into_bytes(), key.into_bytes())
+        .await
+        .expect("a TLS config");
+    let app = Router::new().route(
+        "/products/BTC-USDT/ticker",
+        get(move || async move { (status, body) }),
+    );
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+    listener
+        .set_nonblocking(true)
+        .expect("tokio takes a non-blocking listener");
+    let addr = listener.local_addr().expect("an address");
+    let server = axum_server::from_tcp_rustls(listener, config).expect("a server");
+    tokio::spawn(async move { server.serve(app.into_make_service()).await });
+    Server { addr, ca: cert }
+}
+
+fn url(s: &Server) -> String {
+    format!(
+        "https://localhost:{}/products/BTC-USDT/ticker",
+        s.addr.port()
+    )
+}
+
+#[tokio::test]
+async fn a_trusted_server_is_read() {
+    let s = serve(StatusCode::OK, TICKER).await;
+    let coinbase = Coinbase::with_roots(&url(&s), s.ca.as_bytes()).expect("a client");
+    assert_eq!(
+        coinbase.fetch().await.expect("a quote"),
+        parse_ticker(TICKER).expect("the fixture parses")
+    );
+}
+
+#[tokio::test]
+async fn a_server_the_client_does_not_trust_is_refused() {
+    let s = serve(StatusCode::OK, TICKER).await;
+    let coinbase = Coinbase::new(&url(&s)).expect("a client");
+    coinbase
+        .fetch()
+        .await
+        .expect_err("a certificate no system authority signed");
+}
+
+#[tokio::test]
+async fn a_plain_http_address_is_refused() {
+    Coinbase::new("http://api.exchange.coinbase.com/products/BTC-USDT/ticker")
+        .expect_err("plain HTTP");
+}
+
+#[tokio::test]
+async fn an_error_status_or_a_body_that_is_not_a_ticker_is_refused() {
+    let s = serve(StatusCode::TOO_MANY_REQUESTS, TICKER).await;
+    let coinbase = Coinbase::with_roots(&url(&s), s.ca.as_bytes()).expect("a client");
+    coinbase.fetch().await.expect_err("status 429");
+    let s = serve(StatusCode::OK, b"{\"message\":\"NotFound\"}").await;
+    let coinbase = Coinbase::with_roots(&url(&s), s.ca.as_bytes()).expect("a client");
+    coinbase.fetch().await.expect_err("not a ticker");
+}

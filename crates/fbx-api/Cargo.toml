@@ -27,9 +27,11 @@ tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 tokio-postgres = "0.7"
 
 [dev-dependencies]
+axum-server = { version = "0.8", features = ["tls-rustls"] }
 aws-sdk-s3 = { version = "1.157.0", default-features = false, features = ["rt-tokio", "default-https-client", "http-1x", "behavior-version-latest"] }
 fbx-io = { path = "../fbx-io" }
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
+rcgen = "0.14"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
