@@ -469,7 +469,7 @@ async fn after_a_fault_the_schedule_follows_real_time_not_the_bad_clock() {
     r.advance(Duration::from_secs(30)).await;
     r.clock.set_now(UtcMicros::new(T0 + 31 * SECOND));
     r.clock.set_health(HEALTHY);
-    r.advance(Duration::from_secs(60)).await;
+    r.advance(Duration::from_mins(1)).await;
     let bodies = r.bodies().await;
     assert_eq!(seals(&bodies), vec![T0 + MINUTE]);
     assert!(
