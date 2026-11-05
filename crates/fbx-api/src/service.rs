@@ -38,7 +38,7 @@ impl ServiceConfig {
                 self.seal_interval
             ));
         }
-        if hour.checked_rem(nanos) != Some(0) {
+        if hour.checked_rem(nanos) != Some(0) || nanos.checked_rem(1_000) != Some(0) {
             return Err(format!("{:?} does not divide an hour", self.seal_interval));
         }
         Ok(())
@@ -130,12 +130,15 @@ pub struct Service<C, F> {
     fault: Option<bool>,
     last_archive: Option<Duration>,
     unarchived: VecDeque<(u64, Duration)>,
+    last_stamp: UtcMicros,
 }
 
 impl<C: Clock, F: Feed> Service<C, F> {
     /// Takes over a started writer. The first time to seal or skip is the next on the schedule
-    /// after the last one the journal shows; on a new journal, or after a region-loss recovery,
-    /// it is the first at or after the start, which is placed once the clock is trusted.
+    /// after the last one the journal shows; after a region-loss recovery it is the first at or
+    /// after the recovery's time, and never at or before that last one; on a new journal it is
+    /// the first at or after the start, which is placed once the clock is trusted. Every record
+    /// the service writes is stamped no earlier than the one before.
     ///
     /// # Panics
     ///
@@ -151,10 +154,15 @@ impl<C: Clock, F: Feed> Service<C, F> {
         if !acknowledges(&writer, writer.head()) {
             unarchived.push_back((writer.head().seq(), mono));
         }
+        let after_last = writer
+            .last_scheduled()
+            .map(|last| ceil_multiple(last.get().saturating_add(1), interval));
         let next_seal = match writer.resume() {
             Resume::Fresh => None,
-            Resume::After(last) => Some(ceil_multiple(last.get().saturating_add(1), interval)),
-            Resume::From(at) => Some(ceil_multiple(at.get(), interval)),
+            Resume::After(_) => after_last,
+            Resume::From(at) => {
+                Some(ceil_multiple(at.get(), interval).max(after_last.unwrap_or_default()))
+            }
         };
         Self {
             writer,
@@ -173,6 +181,7 @@ impl<C: Clock, F: Feed> Service<C, F> {
             fault: None,
             last_archive: None,
             unarchived,
+            last_stamp: UtcMicros::new(0),
         }
     }
 
@@ -187,7 +196,10 @@ impl<C: Clock, F: Feed> Service<C, F> {
         let r = self.read();
         self.observe(&r);
         self.sample(&r, true).await?;
-        let sealed = matches!(self.seal(&r, true).await?, Progress::Done(_));
+        let (sealed, r) = match self.seal(&r, true).await? {
+            Progress::Done(now) => (true, now),
+            Progress::Idle | Progress::Behind => (false, r),
+        };
         self.snapshot(&r).await?;
         let due = self
             .last_archive
@@ -218,16 +230,15 @@ impl<C: Clock, F: Feed> Service<C, F> {
         if r.fault() && matches!(request, Request::Place(_) | Request::Modify { .. }) {
             return Err(Refusal::Clock);
         }
-        let r = match self.seal(&r, false).await.map_err(failed)? {
-            Progress::Behind => return Err(Refusal::Opening),
-            Progress::Done(now) => now,
-            Progress::Idle => r,
-        };
-        if r.fault() && matches!(request, Request::Place(_) | Request::Modify { .. }) {
-            return Err(Refusal::Clock);
+        if matches!(
+            self.seal(&r, false).await.map_err(failed)?,
+            Progress::Behind
+        ) {
+            return Err(Refusal::Opening);
         }
         let reference = reference(self.writer.last_clear(), self.feed.latest(), r.wall);
-        match self.writer.handle(request, r.wall, reference).await {
+        let at = self.stamp(r.wall);
+        match self.writer.handle(request, at, reference).await {
             Ok(handled) => {
                 self.wrote();
                 Ok(handled)
@@ -283,6 +294,11 @@ impl<C: Clock, F: Feed> Service<C, F> {
     #[must_use]
     pub const fn config(&self) -> ServiceConfig {
         self.config
+    }
+
+    fn stamp(&mut self, at: UtcMicros) -> UtcMicros {
+        self.last_stamp = self.last_stamp.max(at);
+        self.last_stamp
     }
 
     fn read(&self) -> Reading {
@@ -376,9 +392,10 @@ impl<C: Clock, F: Feed> Service<C, F> {
         self.fault = Some(fault);
         if changed || due {
             let limit = i64::try_from(MAX_JSON_INT).unwrap_or(i64::MAX);
+            let at = self.stamp(r.wall);
             self.writer
                 .clock_sample(
-                    r.wall,
+                    at,
                     r.health.offset_ns.clamp(limit.saturating_neg(), limit),
                     r.health.error_ns.min(MAX_JSON_INT),
                 )
@@ -398,10 +415,12 @@ impl<C: Clock, F: Feed> Service<C, F> {
             return Ok(Progress::Idle);
         }
         let latest = last_multiple(due, interval);
+        let mut wrote = false;
         if next < latest {
             if !catch_up {
                 return Ok(Progress::Behind);
             }
+            wrote = true;
             let mut batch: Vec<UtcMicros> = Vec::new();
             let mut reason = self.reason(next);
             let mut done = 0;
@@ -426,10 +445,14 @@ impl<C: Clock, F: Feed> Service<C, F> {
         }
         let scheduled = UtcMicros::new(latest);
         let fell = self.reason(latest);
-        let now = self.read();
-        self.observe(&now);
-        self.sample(&now, false).await?;
-        self.next_seal = Some(latest.saturating_add(interval));
+        let now = if wrote {
+            let fresh = self.read();
+            self.observe(&fresh);
+            self.sample(&fresh, false).await?;
+            fresh
+        } else {
+            *r
+        };
         let skip = if now.fault() {
             Some(SkipReason::Clock)
         } else if self.outage_at(now.mono) {
@@ -443,11 +466,13 @@ impl<C: Clock, F: Feed> Service<C, F> {
             self.skip(now.wall, &[scheduled], reason).await?;
         } else {
             let frozen = reference(self.writer.last_clear(), self.feed.latest(), now.wall);
-            self.writer.seal(scheduled, now.wall, frozen).await?;
-            let executed = self.clock.now().max(now.wall);
+            let sealed_at = self.stamp(now.wall);
+            self.writer.seal(scheduled, sealed_at, frozen).await?;
+            let executed = self.stamp(self.clock.now());
             self.writer.outcome(executed).await?;
             self.wrote();
         }
+        self.next_seal = Some(latest.saturating_add(interval));
         self.prune();
         Ok(Progress::Done(now))
     }
@@ -458,7 +483,8 @@ impl<C: Clock, F: Feed> Service<C, F> {
         scheduled: &[UtcMicros],
         reason: SkipReason,
     ) -> Result<(), WriterError> {
-        self.writer.seals_skipped(now, scheduled, reason).await?;
+        let at = self.stamp(now);
+        self.writer.seals_skipped(at, scheduled, reason).await?;
         self.wrote();
         Ok(())
     }
@@ -479,7 +505,8 @@ impl<C: Clock, F: Feed> Service<C, F> {
         if now < next || r.fault() || self.outage_at(r.mono) || waiting {
             return Ok(());
         }
-        match self.writer.snapshot(r.wall).await {
+        let at = self.stamp(r.wall);
+        match self.writer.snapshot(at).await {
             Ok(_) => {
                 self.wrote();
                 self.status.snapshot_error = None;

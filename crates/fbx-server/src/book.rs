@@ -151,7 +151,6 @@ pub(crate) struct Book {
     placed: BTreeMap<(AccountId, u64), Position>,
     last_clear: Option<(Price, UtcMicros)>,
     last_scheduled: Option<UtcMicros>,
-    #[serde(default)]
     recovered_at: Option<UtcMicros>,
 }
 
