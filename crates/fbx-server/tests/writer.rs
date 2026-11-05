@@ -1121,3 +1121,34 @@ async fn the_last_clearing_price_and_its_time_survive_a_restart() {
         .expect("start");
     assert_eq!(from_launch.last_clear(), clear);
 }
+
+#[tokio::test]
+async fn a_snapshot_record_of_an_older_format_is_kept_unchecked_and_passed_over() {
+    let w = world().await;
+    let mut first = w.start("a").await;
+    session(&mut first).await;
+    let head = first.head();
+    drop(first);
+    tokio::time::sleep(PAST_LEASE).await;
+    w.forge(vec![(
+        None,
+        Body::Snapshot {
+            covers: head,
+            digest: [7; 32],
+            format: 1,
+        },
+    )])
+    .await;
+    tokio::time::sleep(PAST_LEASE).await;
+    let second = w.start("b").await;
+    assert_eq!(second.passed_over().len(), 1);
+    assert_eq!(second.passed_over()[0].0, head);
+    drop(second);
+    tokio::time::sleep(PAST_LEASE).await;
+    let db = JournalDb::connect(&w.writer_url, "c", LEASE)
+        .await
+        .expect("the lease is free");
+    Writer::start_from_launch(db, w.store.clone(), G1, UtcMicros::new(T0))
+        .await
+        .expect("an older snapshot record does not stop the drill's replay");
+}

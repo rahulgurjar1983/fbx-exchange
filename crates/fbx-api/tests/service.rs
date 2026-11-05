@@ -419,3 +419,165 @@ async fn a_clock_fault_refuses_an_order_even_before_the_next_step() {
         Err(Refusal::Clock)
     );
 }
+
+#[tokio::test]
+async fn a_clock_that_jumps_ahead_in_a_fault_journals_only_the_seals_real_time_passed() {
+    let w = world(true).await;
+    let mut r = run(&w, T0 + SECOND).await;
+    r.service.step().await.expect("step");
+    r.clock.set_health(ClockHealth {
+        offset_ns: 0,
+        error_ns: 0,
+        synced: false,
+    });
+    r.clock
+        .set_now(UtcMicros::new(T0 + SECOND + 24 * 60 * MINUTE));
+    r.clock.advance(Duration::from_secs(150));
+    r.service.step().await.expect("step");
+    let skipped: Vec<_> = r
+        .bodies()
+        .await
+        .into_iter()
+        .filter(|b| matches!(b, Body::SealSkipped { .. }))
+        .collect();
+    assert_eq!(
+        skipped,
+        vec![
+            Body::SealSkipped {
+                scheduled: UtcMicros::new(T0 + MINUTE),
+                reason: SkipReason::Clock
+            },
+            Body::SealSkipped {
+                scheduled: UtcMicros::new(T0 + 2 * MINUTE),
+                reason: SkipReason::Clock
+            },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn after_a_fault_the_schedule_follows_real_time_not_the_bad_clock() {
+    let w = world(true).await;
+    let mut r = run(&w, T0 + SECOND).await;
+    r.service.step().await.expect("step");
+    r.clock.set_health(ClockHealth {
+        offset_ns: 0,
+        error_ns: 0,
+        synced: false,
+    });
+    r.clock.set_now(UtcMicros::new(T0 + SECOND + 120 * MINUTE));
+    r.advance(Duration::from_secs(30)).await;
+    r.clock.set_now(UtcMicros::new(T0 + 31 * SECOND));
+    r.clock.set_health(HEALTHY);
+    r.advance(Duration::from_secs(60)).await;
+    let bodies = r.bodies().await;
+    assert_eq!(seals(&bodies), vec![T0 + MINUTE]);
+    assert!(
+        !bodies.iter().any(|b| matches!(b, Body::SealSkipped { .. })),
+        "no scheduled time passed during the fault"
+    );
+}
+
+#[tokio::test]
+async fn seals_missed_in_a_records_outage_are_journaled_as_records() {
+    let w = world(false).await;
+    let mut r = run(&w, T0 + SECOND).await;
+    r.advance(Duration::from_millis(5_100)).await;
+    assert!(r.service.outage());
+    r.clock.advance(Duration::from_secs(150));
+    r.service.step().await.expect("step");
+    let skipped: Vec<_> = r
+        .bodies()
+        .await
+        .into_iter()
+        .filter(|b| matches!(b, Body::SealSkipped { .. }))
+        .collect();
+    assert_eq!(
+        skipped,
+        vec![
+            Body::SealSkipped {
+                scheduled: UtcMicros::new(T0 + MINUTE),
+                reason: SkipReason::Records
+            },
+            Body::SealSkipped {
+                scheduled: UtcMicros::new(T0 + 2 * MINUTE),
+                reason: SkipReason::Records
+            },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn an_order_after_a_scheduled_time_goes_into_the_next_batch_even_before_a_step() {
+    let w = world(true).await;
+    let mut r = run(&w, T0 + SECOND).await;
+    two_accounts(&mut r).await;
+    r.service.step().await.expect("step");
+    r.clock.advance(Duration::from_secs(90));
+    r.handle(place(A, 1, Side::Buy, 10_000_000, 1))
+        .await
+        .expect("buy");
+    let bodies = r.bodies().await;
+    let seal = bodies
+        .iter()
+        .position(|b| matches!(b, Body::Seal { scheduled, .. } if scheduled.get() == T0 + MINUTE))
+        .expect("the batch due at T0 + 1 min is sealed before the order is taken");
+    assert!(seal < bodies.len() - 1, "the order comes after the seal");
+}
+
+#[tokio::test]
+async fn a_restart_journals_the_seals_missed_while_down() {
+    let w = world(true).await;
+    let mut r = run(&w, T0 + SECOND).await;
+    r.advance(Duration::from_secs(70)).await;
+    assert_eq!(seals(&r.bodies().await), vec![T0 + MINUTE]);
+    drop(r);
+    tokio::time::sleep(Duration::from_millis(5_500)).await;
+    let mut r = run(&w, T0 + 5 * MINUTE + SECOND).await;
+    r.service.step().await.expect("step");
+    let bodies = r.bodies().await;
+    for m in 2..=4 {
+        assert!(
+            bodies.contains(&Body::SealSkipped {
+                scheduled: UtcMicros::new(T0 + m * MINUTE),
+                reason: SkipReason::Restart
+            }),
+            "minute {m} was missed while the writer was down"
+        );
+    }
+    assert_eq!(seals(&bodies), vec![T0 + MINUTE, T0 + 5 * MINUTE]);
+}
+
+#[tokio::test]
+async fn a_bucket_outage_does_not_lose_the_lease() {
+    let w = world(false).await;
+    let mut r = run(&w, T0 + SECOND).await;
+    for _ in 0..35 {
+        r.clock.advance(Duration::from_millis(200));
+        r.service.step().await.expect("step");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(r.service.outage());
+    make_bucket(&w.s3, &w.bucket).await;
+    r.clock.advance(Duration::from_millis(300));
+    r.service
+        .step()
+        .await
+        .expect("the writer kept its lease through the outage");
+    assert!(!r.service.outage());
+}
+
+#[tokio::test]
+async fn the_status_names_a_failing_archive_and_snapshot_until_they_work() {
+    let w = world(false).await;
+    let mut r = run(&w, T0 + 60 * MINUTE - SECOND).await;
+    r.advance(Duration::from_millis(1_500)).await;
+    let status = r.service.status();
+    assert!(status.archive_error.is_some(), "{status:?}");
+    assert!(status.snapshot_error.is_some(), "{status:?}");
+    make_bucket(&w.s3, &w.bucket).await;
+    r.advance(Duration::from_secs(61)).await;
+    let status = r.service.status();
+    assert_eq!(status.archive_error, None);
+    assert_eq!(status.snapshot_error, None);
+}
