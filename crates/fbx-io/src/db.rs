@@ -292,12 +292,38 @@ impl JournalDb {
     ///
     /// Fails on a database error or a malformed row.
     pub async fn segments(&self) -> Result<Vec<SegmentKey>, IoError> {
+        self.segments_from(1).await
+    }
+
+    /// The keys of every defined segment that starts at `first` or later, in order.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error or a malformed row.
+    pub async fn segments_from(&self, first: u64) -> Result<Vec<SegmentKey>, IoError> {
         self.client
-            .query("SELECT generation, first FROM segment ORDER BY first", &[])
+            .query(
+                "SELECT generation, first FROM segment WHERE first >= $1 ORDER BY first",
+                &[&seq_param(first)?],
+            )
             .await?
             .iter()
             .map(|r| Ok(SegmentKey::new(generation(r.get(0))?, seq_value(r.get(1))?)))
             .collect()
+    }
+
+    /// The last sequence number any defined segment covers, or 0 if none is defined.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error or a malformed row.
+    pub async fn last_defined(&self) -> Result<u64, IoError> {
+        let last: Option<i64> = self
+            .client
+            .query_one("SELECT max(last) FROM segment", &[])
+            .await?
+            .get(0);
+        last.map_or(Ok(0), seq_value)
     }
 }
 

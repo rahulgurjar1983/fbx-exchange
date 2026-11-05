@@ -66,15 +66,12 @@ impl Archiver {
         store: &SegmentStore,
     ) -> Result<Option<Checkpoint>, IoError> {
         let done = self.acknowledged.map_or(0, |c| c.position.seq());
-        let mut last_defined = 0;
-        for key in db.segments().await? {
+        for key in db.segments_from(done.saturating_add(1)).await? {
             let segment = defined(db, key.first()).await?;
-            last_defined = segment.last();
-            if segment.first() > done {
-                store.put(&segment).await?;
-                self.acknowledged = Some(end(&segment));
-            }
+            store.put(&segment).await?;
+            self.acknowledged = Some(end(&segment));
         }
+        let mut last_defined = db.last_defined().await?;
         let tail = db.tail().await?.map_or(0, |t| t.position.seq());
         while tail > last_defined {
             let first = last_defined.saturating_add(1);

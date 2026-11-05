@@ -25,6 +25,8 @@ pub enum SkipReason {
     Records,
     /// The previous batch had no outcome yet.
     Outcome,
+    /// The writer's loop reached the time only after a later scheduled time had passed.
+    Late,
 }
 
 impl SkipReason {
@@ -33,6 +35,7 @@ impl SkipReason {
             Self::Clock => "clock",
             Self::Records => "records",
             Self::Outcome => "outcome",
+            Self::Late => "late",
         }
     }
 
@@ -41,6 +44,7 @@ impl SkipReason {
             "clock" => Ok(Self::Clock),
             "records" => Ok(Self::Records),
             "outcome" => Ok(Self::Outcome),
+            "late" => Ok(Self::Late),
             other => Err(JournalError::new("unknown seal skip reason", other)),
         }
     }

@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::time::Duration;
 
 use fbx_core::Price;
@@ -11,6 +12,7 @@ use crate::reference::reference;
 const ARCHIVE_EVERY: Duration = Duration::from_millis(250);
 const OUTAGE_AFTER: Duration = Duration::from_secs(5);
 const SAMPLE_EVERY: Duration = Duration::from_mins(1);
+const SNAPSHOT_RETRY: Duration = Duration::from_mins(1);
 const HOUR_MICROS: u64 = 3_600_000_000;
 
 /// The service's settings.
@@ -46,14 +48,15 @@ pub struct Service<C, F> {
     config: ServiceConfig,
     next_seal: u64,
     next_snapshot: u64,
+    snapshot_retry: Option<Duration>,
     next_sample: Option<Duration>,
     fault: Option<bool>,
     last_archive: Option<Duration>,
-    unarchived_since: Option<Duration>,
+    unarchived: VecDeque<(u64, Duration)>,
 }
 
 impl<C: Clock, F: Feed> Service<C, F> {
-    /// Takes over a started writer.
+    /// Takes over a started writer. The first seal is the first scheduled time at or after now.
     ///
     /// # Panics
     ///
@@ -62,10 +65,14 @@ impl<C: Clock, F: Feed> Service<C, F> {
     pub fn new(writer: Writer, clock: C, feed: F, config: ServiceConfig) -> Self {
         let interval = interval_micros(config);
         let now = clock.now().get();
-        let unarchived_since = (!acknowledges(&writer, writer.head())).then(|| clock.monotonic());
+        let mut unarchived = VecDeque::new();
+        if !acknowledges(&writer, writer.head()) {
+            unarchived.push_back((writer.head().seq(), clock.monotonic()));
+        }
         Self {
-            next_seal: next_multiple(now, interval),
+            next_seal: ceil_multiple(now, interval),
             next_snapshot: next_multiple(now, HOUR_MICROS),
+            snapshot_retry: None,
             writer,
             clock,
             feed,
@@ -73,12 +80,12 @@ impl<C: Clock, F: Feed> Service<C, F> {
             next_sample: None,
             fault: None,
             last_archive: None,
-            unarchived_since,
+            unarchived,
         }
     }
 
-    /// Does whatever is due now: the clock check, a seal and its outcome, a snapshot, and the
-    /// archive step.
+    /// Does whatever is due now: the clock check, the seals due (each missed one journaled as
+    /// skipped), a snapshot, and the archive step.
     ///
     /// # Errors
     ///
@@ -91,16 +98,7 @@ impl<C: Clock, F: Feed> Service<C, F> {
             self.seal().await?;
             archive_now = true;
         }
-        if self.clock.now().get() >= self.next_snapshot && !self.outage() {
-            match self.writer.snapshot(self.clock.now()).await {
-                Ok(_) => {
-                    self.wrote();
-                    self.next_snapshot = next_multiple(self.clock.now().get(), HOUR_MICROS);
-                }
-                Err(e) if self.writer_stopped() => return Err(e),
-                Err(_) => {}
-            }
-        }
+        self.snapshot().await?;
         let due = self
             .last_archive
             .is_none_or(|at| self.clock.monotonic().saturating_sub(at) >= ARCHIVE_EVERY);
@@ -114,8 +112,9 @@ impl<C: Clock, F: Feed> Service<C, F> {
     ///
     /// # Errors
     ///
-    /// Refuses every request in a records outage, new orders and modifies in a clock fault,
-    /// numbers the journal cannot hold, and anything once the writer has stopped.
+    /// Refuses every request in a records outage, new orders and modifies while the clock is in
+    /// a fault (read now, not at the last step), numbers the journal cannot hold, and anything
+    /// once the writer has stopped.
     pub async fn handle(&mut self, request: Request) -> Result<Handled, Refusal> {
         if self.outage() {
             return Err(Refusal::RecordsUnavailable);
@@ -149,14 +148,15 @@ impl<C: Clock, F: Feed> Service<C, F> {
     /// by the monotonic clock.
     #[must_use]
     pub fn outage(&self) -> bool {
-        self.unarchived_since
-            .is_some_and(|since| self.clock.monotonic().saturating_sub(since) > OUTAGE_AFTER)
+        self.unarchived
+            .front()
+            .is_some_and(|(_, since)| self.clock.monotonic().saturating_sub(*since) > OUTAGE_AFTER)
     }
 
-    /// Whether the clock is in a fault, as of the last check.
+    /// Whether the clock is in a fault now.
     #[must_use]
     pub fn clock_fault(&self) -> bool {
-        self.fault.unwrap_or(false)
+        self.clock.health().is_fault()
     }
 
     /// The reference price now (spec 1 rule 3).
@@ -202,8 +202,17 @@ impl<C: Clock, F: Feed> Service<C, F> {
     async fn seal(&mut self) -> Result<(), WriterError> {
         let interval = interval_micros(self.config);
         let now = self.clock.now();
-        let scheduled = UtcMicros::new(last_multiple(now.get(), interval));
-        self.next_seal = next_multiple(now.get(), interval);
+        let latest = last_multiple(now.get(), interval);
+        let mut missed = self.next_seal;
+        while missed < latest {
+            self.writer
+                .seal_skipped(now, UtcMicros::new(missed), SkipReason::Late)
+                .await?;
+            self.wrote();
+            missed = missed.saturating_add(interval);
+        }
+        self.next_seal = latest.saturating_add(interval);
+        let scheduled = UtcMicros::new(latest);
         let skip = if self.clock_fault() {
             Some(SkipReason::Clock)
         } else if self.outage() {
@@ -223,28 +232,47 @@ impl<C: Clock, F: Feed> Service<C, F> {
         Ok(())
     }
 
-    async fn archive(&mut self) -> Result<(), WriterError> {
-        self.last_archive = Some(self.clock.monotonic());
-        match self.writer.archive().await {
+    async fn snapshot(&mut self) -> Result<(), WriterError> {
+        let mono = self.clock.monotonic();
+        let waiting = self.snapshot_retry.is_some_and(|at| mono < at);
+        if self.clock.now().get() < self.next_snapshot || self.outage() || waiting {
+            return Ok(());
+        }
+        match self.writer.snapshot(self.clock.now()).await {
             Ok(_) => {
-                if acknowledges(&self.writer, self.writer.head()) {
-                    self.unarchived_since = None;
-                }
+                self.wrote();
+                self.snapshot_retry = None;
+                self.next_snapshot = next_multiple(self.clock.now().get(), HOUR_MICROS);
                 Ok(())
             }
-            Err(e) if self.writer_stopped() => Err(e),
-            Err(_) => Ok(()),
+            Err(e) if self.writer.is_stopped() => Err(e),
+            Err(_) => {
+                self.snapshot_retry = mono.checked_add(SNAPSHOT_RETRY);
+                Ok(())
+            }
+        }
+    }
+
+    async fn archive(&mut self) -> Result<(), WriterError> {
+        self.last_archive = Some(self.clock.monotonic());
+        let result = self.writer.archive().await;
+        let done = self.writer.acknowledged().map_or(0, |c| c.position.seq());
+        while self.unarchived.front().is_some_and(|(seq, _)| *seq <= done) {
+            self.unarchived.pop_front();
+        }
+        match result {
+            Err(e) if self.writer.is_stopped() => Err(e),
+            Ok(_) | Err(_) => Ok(()),
         }
     }
 
     fn wrote(&mut self) {
-        if self.unarchived_since.is_none() && !acknowledges(&self.writer, self.writer.head()) {
-            self.unarchived_since = Some(self.clock.monotonic());
+        let head = self.writer.head().seq();
+        if !acknowledges(&self.writer, self.writer.head())
+            && self.unarchived.back().is_none_or(|(seq, _)| *seq < head)
+        {
+            self.unarchived.push_back((head, self.clock.monotonic()));
         }
-    }
-
-    fn writer_stopped(&self) -> bool {
-        self.writer.is_stopped()
     }
 }
 
@@ -268,4 +296,13 @@ fn last_multiple(now: u64, every: u64) -> u64 {
 
 fn next_multiple(now: u64, every: u64) -> u64 {
     last_multiple(now, every).saturating_add(every)
+}
+
+fn ceil_multiple(now: u64, every: u64) -> u64 {
+    let last = last_multiple(now, every);
+    if last == now {
+        now
+    } else {
+        last.saturating_add(every)
+    }
 }

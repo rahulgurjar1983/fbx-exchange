@@ -11,7 +11,6 @@ workspace = true
 
 [dependencies]
 fbx-core = { path = "../fbx-core" }
-fbx-io = { path = "../fbx-io" }
 fbx-journal = { path = "../fbx-journal" }
 fbx-server = { path = "../fbx-server" }
 serde = { version = "1", features = ["derive"] }
@@ -19,6 +18,7 @@ serde_json = "1"
 time = { version = "0.3", default-features = false, features = ["std", "parsing"] }
 
 [dev-dependencies]
+fbx-io = { path = "../fbx-io" }
 aws-sdk-s3 = { version = "1.157.0", default-features = false, features = ["rt-tokio", "default-https-client", "http-1x", "behavior-version-latest"] }
 rand = "0.9"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }

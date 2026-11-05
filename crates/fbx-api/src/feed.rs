@@ -83,12 +83,20 @@ const DECIMALS: usize = 8;
 ///
 /// # Errors
 ///
-/// Fails if a field is missing, a price is not a plain positive decimal with at most 8
-/// places, the mid rounds to zero, or the time is not RFC 3339.
+/// Fails if a field is missing, a price is not a plain decimal with at most 8 places, the bid
+/// or ask is zero, the bid is above the ask, the mid rounds to zero, or the time is not RFC
+/// 3339.
 pub fn parse_ticker(json: &[u8]) -> Result<Quote, FeedError> {
     let t: Ticker = serde_json::from_slice(json).map_err(|e| FeedError(e.to_string()))?;
-    let total = units(&t.bid)?
-        .checked_add(units(&t.ask)?)
+    let (bid, ask) = (units(&t.bid)?, units(&t.ask)?);
+    if bid == 0 || ask == 0 || bid > ask {
+        return Err(FeedError(format!(
+            "not a sane quote: bid {} ask {}",
+            t.bid, t.ask
+        )));
+    }
+    let total = bid
+        .checked_add(ask)
         .ok_or_else(|| FeedError("prices overflow".into()))?;
     let ticks = total
         .checked_div(UNITS_PER_TICK.saturating_mul(2))

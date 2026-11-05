@@ -9,7 +9,7 @@ use crate::replay::replay_after;
 use crate::writer::RULE_VERSION;
 
 /// The snapshot encoding this writer makes and can check.
-pub(crate) const FORMAT: u32 = 1;
+pub(crate) const FORMAT: u32 = 2;
 
 /// The writer's whole state at one journal position (spec 1 Records 6), encoded as CBOR (RFC
 /// 8949). Maps are ordered, so the same state always gives the same bytes.
