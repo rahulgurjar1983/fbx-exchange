@@ -299,7 +299,7 @@ Account and key ids are 32 lowercase hex. A **position** is `{"gen": "<32 hex>",
    above (409) or one of the API's own: `target`, `framing`, `body` (a JSON body that is not the operation's shape), `range` (400); `header`,
    `generation`, `timestamp`, `key`, `signature`, `nonce` (401); `scope`, `address`, `aal`, `csrf` (403);
    `not_found` (404); `off_chain` (409); `rate` (429); `records_unavailable`,
-   `records_unavailable_pending`, `opening`, `clock`, `stopped`, `unavailable` (503).
+   `records_unavailable_pending`, `opening`, `resuming` (the writer is still journaling the scheduled times it missed), `clock`, `stopped`, `unavailable` (503).
 
 ## The writer's new operations
 
