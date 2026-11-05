@@ -35,4 +35,6 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 rcgen = "0.14"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+tempfile = "3"
+time = { version = "0.3", default-features = false, features = ["std", "formatting"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "time"] }
