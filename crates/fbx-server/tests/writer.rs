@@ -1184,7 +1184,7 @@ async fn a_scheduled_time_never_goes_back() {
 }
 
 #[tokio::test]
-async fn a_region_loss_recovery_forgets_the_last_scheduled_time() {
+async fn after_a_region_loss_recovery_no_seal_is_claimed_skipped_and_times_still_go_forward() {
     let w = world().await;
     let mut first = w.start("a").await;
     session(&mut first).await;
@@ -1210,6 +1210,67 @@ async fn a_region_loss_recovery_forgets_the_last_scheduled_time() {
     db.append(&[record]).await.expect("append");
     drop(db);
     tokio::time::sleep(PAST_LEASE).await;
-    let second = w.start("b").await;
-    assert_eq!(second.last_scheduled(), None);
+    let mut second = w.start("b").await;
+    assert_eq!(
+        second.resume_after(),
+        None,
+        "what happened after the recovery point is unknown"
+    );
+    assert_eq!(
+        second.last_scheduled(),
+        Some(UtcMicros::new(T0 + 60_000_000))
+    );
+    let e = second
+        .seal_skipped(
+            UtcMicros::new(T0 + 100_000_000),
+            UtcMicros::new(T0 + 30_000_000),
+            SkipReason::Late,
+        )
+        .await
+        .expect_err("still not before the last scheduled time");
+    assert!(e.is_input(), "{e}");
+}
+
+#[tokio::test]
+async fn a_clock_sample_beyond_what_the_journal_holds_is_refused_without_stopping() {
+    let w = world().await;
+    let mut first = w.start("a").await;
+    let e = first
+        .clock_sample(UtcMicros::new(T0 + 1_000), 0, 1 << 53)
+        .await
+        .expect_err("2^53 is beyond the journal");
+    assert!(e.is_input(), "{e}");
+    let e = first
+        .clock_sample(UtcMicros::new(T0 + 1_000), -(1 << 53), 0)
+        .await
+        .expect_err("-2^53 is beyond the journal");
+    assert!(e.is_input(), "{e}");
+    assert!(!first.is_stopped());
+}
+
+#[tokio::test]
+async fn a_snapshot_record_of_a_format_that_never_was_is_refused() {
+    let w = world().await;
+    let mut first = w.start("a").await;
+    session(&mut first).await;
+    let head = first.head();
+    drop(first);
+    tokio::time::sleep(PAST_LEASE).await;
+    w.forge(vec![(
+        None,
+        Body::Snapshot {
+            covers: head,
+            digest: [7; 32],
+            format: 0,
+        },
+    )])
+    .await;
+    tokio::time::sleep(PAST_LEASE).await;
+    let db = JournalDb::connect(&w.writer_url, "b", LEASE)
+        .await
+        .expect("the lease is free");
+    let e = Writer::start(db, w.store.clone(), G1, UtcMicros::new(T0))
+        .await
+        .expect_err("format 0 was never written");
+    assert!(e.is_replay(), "{e}");
 }

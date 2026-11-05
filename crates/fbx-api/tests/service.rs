@@ -13,7 +13,7 @@ use fbx_api::{ClockHealth, FixedFeed, ManualClock, Quote, Refusal, Service, Serv
 use fbx_core::engine::{Place, Reply, TimeInForce};
 use fbx_core::{AccountId, Lots, Price, Side};
 use fbx_io::{JournalDb, SegmentStore, install};
-use fbx_journal::{Body, Generation, SkipReason, UtcMicros};
+use fbx_journal::{Body, Generation, MAX_JSON_INT, SkipReason, UtcMicros};
 use fbx_server::{Request, Writer};
 use rand::Rng;
 use tokio_postgres::{Client, NoTls};
@@ -538,7 +538,7 @@ async fn a_restart_journals_the_seals_missed_while_down() {
     let mut r = run(&w, T0 + 5 * MINUTE + SECOND).await;
     r.service.step().await.expect("step");
     let bodies = r.bodies().await;
-    for m in 2..=4 {
+    for m in 2..=5 {
         assert!(
             bodies.contains(&Body::SealSkipped {
                 scheduled: UtcMicros::new(T0 + m * MINUTE),
@@ -547,7 +547,11 @@ async fn a_restart_journals_the_seals_missed_while_down() {
             "minute {m} was missed while the writer was down"
         );
     }
-    assert_eq!(seals(&bodies), vec![T0 + MINUTE, T0 + 5 * MINUTE]);
+    assert_eq!(
+        seals(&bodies),
+        vec![T0 + MINUTE],
+        "minute 5 fell while the writer was down"
+    );
 }
 
 #[tokio::test]
@@ -719,12 +723,18 @@ async fn a_restart_with_a_new_interval_journals_only_times_on_the_new_schedule()
     .await;
     r.service.step().await.expect("step");
     let bodies = r.bodies().await;
-    assert_eq!(skips(&bodies), vec![(T0 + 5 * MINUTE, SkipReason::Restart)]);
-    assert_eq!(seals(&bodies), vec![T0 + MINUTE, T0 + 10 * MINUTE]);
+    assert_eq!(
+        skips(&bodies),
+        vec![
+            (T0 + 5 * MINUTE, SkipReason::Restart),
+            (T0 + 10 * MINUTE, SkipReason::Restart),
+        ]
+    );
+    assert_eq!(seals(&bodies), vec![T0 + MINUTE]);
     r.advance(Duration::from_mins(4)).await;
     assert_eq!(
         seals(&r.bodies().await),
-        vec![T0 + MINUTE, T0 + 10 * MINUTE, T0 + 15 * MINUTE]
+        vec![T0 + MINUTE, T0 + 15 * MINUTE]
     );
 }
 
@@ -737,7 +747,7 @@ async fn a_long_catch_up_goes_a_transaction_per_step_and_refuses_requests_until_
     let mut r = restart(
         &w,
         r,
-        T0 + 2_504 * SECOND + 500_000,
+        T0 + 2_503 * SECOND + 500_000,
         Duration::from_secs(1),
         HEALTHY,
     )
@@ -792,4 +802,49 @@ async fn a_fault_seen_by_a_request_is_journaled_before_the_seal_it_skips() {
         .position(|b| matches!(b, Body::SealSkipped { .. }))
         .expect("the seal is skipped");
     assert!(sample < skip);
+}
+
+#[tokio::test]
+async fn a_clock_sample_beyond_what_the_journal_holds_is_journaled_at_its_limit() {
+    let w = world(true).await;
+    let mut r = run(&w, T0 + SECOND).await;
+    r.clock.set_health(ClockHealth {
+        offset_ns: i64::MIN,
+        error_ns: u64::MAX,
+        synced: false,
+    });
+    r.service.step().await.expect("step");
+    let limit = i64::try_from(MAX_JSON_INT).expect("2^53 - 1 fits");
+    assert!(r.bodies().await.contains(&Body::ClockSample {
+        offset_ns: -limit,
+        error_ns: MAX_JSON_INT,
+    }));
+}
+
+#[test]
+fn only_an_interval_rule_1_allows_is_taken() {
+    for ok in [
+        Duration::from_millis(500),
+        Duration::from_secs(1),
+        Duration::from_mins(1),
+        Duration::from_mins(5),
+        Duration::from_hours(1),
+    ] {
+        assert!(
+            ServiceConfig { seal_interval: ok }.check().is_ok(),
+            "{ok:?}"
+        );
+    }
+    for bad in [
+        Duration::ZERO,
+        Duration::from_millis(100),
+        Duration::from_millis(700),
+        Duration::from_mins(7),
+        Duration::from_hours(2),
+    ] {
+        assert!(
+            ServiceConfig { seal_interval: bad }.check().is_err(),
+            "{bad:?}"
+        );
+    }
 }
