@@ -1,6 +1,7 @@
 #![doc = include_str!("../README.md")]
 #![deny(clippy::arithmetic_side_effects)]
 
+mod chrony;
 mod clock;
 mod feed;
 pub mod http;
@@ -9,6 +10,7 @@ mod reference;
 mod service;
 pub mod signing;
 
+pub use chrony::{TrackingError, parse_tracking};
 pub use clock::{Clock, ClockHealth, ManualClock, SystemClock};
 pub use feed::{Feed, FeedError, FixedFeed, Quote, parse_ticker};
 pub use reference::reference;

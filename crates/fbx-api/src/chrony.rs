@@ -1,0 +1,88 @@
+//! chrony's tracking report (`chronyc -c tracking`) read into the clock's health (spec 1
+//! Records 7).
+
+use std::fmt;
+
+use crate::clock::ClockHealth;
+
+const FIELDS: usize = 14;
+
+/// A tracking line chrony would not write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrackingError(String);
+
+impl fmt::Display for TrackingError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "chrony tracking: {}", self.0)
+    }
+}
+
+impl std::error::Error for TrackingError {}
+
+/// Reads one line of `chronyc -c tracking`.
+///
+/// The offset is the clock minus UTC: chrony's "system time" field is the correction still to
+/// apply, positive when the clock is slow. The error bound is chrony's own: the absolute offset
+/// plus the root dispersion plus half the root delay, rounded up to the nanosecond. The clock is
+/// synchronised unless the leap status says it is not.
+///
+/// # Errors
+///
+/// Refuses a line without 14 fields, a number that is not chrony's decimal seconds with at most
+/// nine places, and an unknown leap status.
+pub fn parse_tracking(line: &str) -> Result<ClockHealth, TrackingError> {
+    let line = line.strip_suffix('\n').unwrap_or(line);
+    let fields: Vec<&str> = line.split(',').collect();
+    if fields.len() != FIELDS {
+        return Err(TrackingError(format!(
+            "{} fields, not {FIELDS}",
+            fields.len()
+        )));
+    }
+    let field = |i: usize| fields.get(i).copied().unwrap_or_default();
+    let correction = nanos(field(4))?;
+    let root_delay = nanos(field(10))?;
+    let root_dispersion = nanos(field(11))?;
+    let synced = match field(13) {
+        "Normal" | "Insert second" | "Delete second" => true,
+        "Not synchronised" => false,
+        other => return Err(TrackingError(format!("leap status {other:?}"))),
+    };
+    let offset = correction.checked_neg().ok_or_else(|| range(field(4)))?;
+    let error = correction
+        .unsigned_abs()
+        .checked_add(root_dispersion.unsigned_abs())
+        .and_then(|e| e.checked_add(root_delay.unsigned_abs().div_ceil(2)))
+        .ok_or_else(|| range(field(11)))?;
+    Ok(ClockHealth {
+        offset_ns: i64::try_from(offset).map_err(|_e| range(field(4)))?,
+        error_ns: u64::try_from(error).map_err(|_e| range(field(11)))?,
+        synced,
+    })
+}
+
+fn range(s: &str) -> TrackingError {
+    TrackingError(format!("{s:?} is out of range"))
+}
+
+fn nanos(s: &str) -> Result<i128, TrackingError> {
+    let bad = || TrackingError(format!("{s:?} is not decimal seconds"));
+    let (negative, digits) = s.strip_prefix('-').map_or((false, s), |rest| (true, rest));
+    let (whole, frac) = digits.split_once('.').unwrap_or((digits, ""));
+    let decimal = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    if !decimal(whole) || (!frac.is_empty() && !decimal(frac)) || frac.len() > 9 {
+        return Err(bad());
+    }
+    let seconds: i128 = whole.parse().map_err(|_e| bad())?;
+    let padded = format!("{frac:0<9}");
+    let fraction: i128 = padded.parse().map_err(|_e| bad())?;
+    let total = seconds
+        .checked_mul(1_000_000_000)
+        .and_then(|n| n.checked_add(fraction))
+        .ok_or_else(bad)?;
+    if negative {
+        total.checked_neg().ok_or_else(bad)
+    } else {
+        Ok(total)
+    }
+}

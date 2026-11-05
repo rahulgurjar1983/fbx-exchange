@@ -108,27 +108,48 @@ impl Clock for ManualClock {
     }
 }
 
-/// The machine's clock, with its health given by a source that stands in for chrony until the
-/// chrony reader is wired (spec 1 Records 7).
+/// The machine's clock, with its health fed by the chrony reader (spec 1 Records 7). A fed
+/// clock whose last reading is older than its limit, or that has none, reports a fault.
 #[derive(Debug)]
 pub struct SystemClock {
     started: std::time::Instant,
-    health: Mutex<ClockHealth>,
+    health: Mutex<(ClockHealth, Option<std::time::Instant>)>,
+    max_age: Option<Duration>,
 }
 
 impl SystemClock {
-    /// The system clock, reporting `health`.
+    /// The system clock, always reporting `health`.
     #[must_use]
     pub fn with_health(health: ClockHealth) -> Self {
         Self {
             started: std::time::Instant::now(),
-            health: Mutex::new(health),
+            health: Mutex::new((health, None)),
+            max_age: None,
         }
     }
 
-    /// Sets what the clock reports about itself.
+    /// The system clock, in a fault until a reading comes and again once the last one is older
+    /// than `max_age`.
+    #[must_use]
+    pub fn fed(max_age: Duration) -> Self {
+        Self {
+            started: std::time::Instant::now(),
+            health: Mutex::new((
+                ClockHealth {
+                    offset_ns: 0,
+                    error_ns: 0,
+                    synced: false,
+                },
+                None,
+            )),
+            max_age: Some(max_age),
+        }
+    }
+
+    /// Sets what the clock reports about itself, as read now.
     pub fn set_health(&self, health: ClockHealth) {
-        *self.health.lock().unwrap_or_else(PoisonError::into_inner) = health;
+        *self.health.lock().unwrap_or_else(PoisonError::into_inner) =
+            (health, Some(std::time::Instant::now()));
     }
 }
 
@@ -145,6 +166,17 @@ impl Clock for SystemClock {
     }
 
     fn health(&self) -> ClockHealth {
-        *self.health.lock().unwrap_or_else(PoisonError::into_inner)
+        let (health, read) = *self.health.lock().unwrap_or_else(PoisonError::into_inner);
+        let fresh = self
+            .max_age
+            .is_none_or(|max| read.is_some_and(|at| at.elapsed() <= max));
+        if fresh {
+            health
+        } else {
+            ClockHealth {
+                synced: false,
+                ..health
+            }
+        }
     }
 }
