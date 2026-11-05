@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use fbx_core::Price;
-use fbx_journal::{Position, SkipReason, UtcMicros};
+use fbx_journal::{MAX_JSON_INT, Position, SkipReason, UtcMicros};
 use fbx_server::{Handled, Request, Writer, WriterError};
 
 use crate::clock::{Clock, ClockHealth};
@@ -21,6 +21,27 @@ const SKIPS_PER_STEP: usize = 1_000;
 pub struct ServiceConfig {
     /// The seal interval (spec 1 rule 1): seals fall on its multiples of UTC time.
     pub seal_interval: Duration,
+}
+
+impl ServiceConfig {
+    /// Checks the interval against spec 1 rule 1: from 500 ms to an hour, dividing an hour.
+    ///
+    /// # Errors
+    ///
+    /// Says why an interval is not allowed.
+    pub fn check(&self) -> Result<(), String> {
+        let micros = self.seal_interval.as_micros();
+        if !(500_000..=u128::from(HOUR_MICROS)).contains(&micros) {
+            return Err(format!(
+                "{:?} is outside 500 ms to 1 hour",
+                self.seal_interval
+            ));
+        }
+        if u128::from(HOUR_MICROS).checked_rem(micros) != Some(0) {
+            return Err(format!("{:?} does not divide an hour", self.seal_interval));
+        }
+        Ok(())
+    }
 }
 
 /// What the on-call needs to see: the last archive and snapshot failures, each cleared by the
@@ -111,14 +132,17 @@ pub struct Service<C, F> {
 
 impl<C: Clock, F: Feed> Service<C, F> {
     /// Takes over a started writer. The first time to seal or skip is the next on the schedule
-    /// after the last one the journal shows; on a new journal it is the first at or after the
-    /// start, which is placed once the clock is trusted.
+    /// after the last one the journal shows; on a new journal, or after a region-loss recovery,
+    /// it is the first at or after the start, which is placed once the clock is trusted.
     ///
     /// # Panics
     ///
-    /// Panics if the seal interval is zero or longer than `u64` microseconds.
+    /// Panics if the seal interval is not one spec 1 rule 1 allows ([`ServiceConfig::check`]).
     #[must_use]
     pub fn new(writer: Writer, clock: C, feed: F, config: ServiceConfig) -> Self {
+        if let Err(why) = config.check() {
+            panic!("seal interval: {why}");
+        }
         let interval = interval_micros(config);
         let mono = clock.monotonic();
         let mut unarchived = VecDeque::new();
@@ -126,7 +150,7 @@ impl<C: Clock, F: Feed> Service<C, F> {
             unarchived.push_back((writer.head().seq(), mono));
         }
         let next_seal = writer
-            .last_scheduled()
+            .resume_after()
             .map(|last| ceil_multiple(last.get().saturating_add(1), interval));
         Self {
             writer,
@@ -279,6 +303,7 @@ impl<C: Clock, F: Feed> Service<C, F> {
         });
         let outage = self.outage_at(r.mono);
         self.track(SkipReason::Records, outage, outage_from, now);
+        self.prune();
         if !fault {
             if self.trusted.is_none() {
                 let running = micros_u(r.mono.saturating_sub(self.started));
@@ -344,8 +369,13 @@ impl<C: Clock, F: Feed> Service<C, F> {
         let due = on_schedule && self.next_sample.is_none_or(|at| r.mono >= at);
         self.fault = Some(fault);
         if changed || due {
+            let limit = i64::try_from(MAX_JSON_INT).unwrap_or(i64::MAX);
             self.writer
-                .clock_sample(r.wall, r.health.offset_ns, r.health.error_ns)
+                .clock_sample(
+                    r.wall,
+                    r.health.offset_ns.clamp(limit.saturating_neg(), limit),
+                    r.health.error_ns.min(MAX_JSON_INT),
+                )
                 .await?;
             self.wrote();
             self.next_sample = r.mono.checked_add(SAMPLE_EVERY);
@@ -388,24 +418,27 @@ impl<C: Clock, F: Feed> Service<C, F> {
                 return Ok(Progress::Behind);
             }
         }
-        self.next_seal = Some(latest.saturating_add(interval));
         let scheduled = UtcMicros::new(latest);
         let fell = self.reason(latest);
-        let skip = if r.fault() {
+        let now = self.read();
+        self.observe(&now);
+        self.next_seal = Some(latest.saturating_add(interval));
+        let skip = if now.fault() {
             Some(SkipReason::Clock)
-        } else if self.outage_at(r.mono) {
+        } else if self.outage_at(now.mono) {
             Some(SkipReason::Records)
-        } else if matches!(fell, SkipReason::Clock | SkipReason::Records) {
-            Some(fell)
-        } else {
+        } else if fell == SkipReason::Late {
             None
+        } else {
+            Some(fell)
         };
         if let Some(reason) = skip {
-            self.skip(r.wall, &[scheduled], reason).await?;
+            self.skip(now.wall, &[scheduled], reason).await?;
         } else {
-            let frozen = reference(self.writer.last_clear(), self.feed.latest(), r.wall);
-            self.writer.seal(scheduled, r.wall, frozen).await?;
-            self.writer.outcome(self.clock.now()).await?;
+            let frozen = reference(self.writer.last_clear(), self.feed.latest(), now.wall);
+            self.writer.seal(scheduled, now.wall, frozen).await?;
+            let executed = self.clock.now().max(now.wall);
+            self.writer.outcome(executed).await?;
             self.wrote();
         }
         self.prune();
@@ -458,11 +491,13 @@ impl<C: Clock, F: Feed> Service<C, F> {
 
     async fn archive(&mut self) -> Result<(), WriterError> {
         self.last_archive = Some(self.clock.monotonic());
+        let oldest = self.unarchived.front().map(|(_, since)| *since);
         let result = self.writer.archive().await;
         let done = self.writer.acknowledged().map_or(0, |c| c.position.seq());
         while self.unarchived.front().is_some_and(|(seq, _)| *seq <= done) {
             self.unarchived.pop_front();
         }
+        self.outage_during_archive(oldest);
         match result {
             Err(e) if self.writer.is_stopped() => Err(e),
             Err(e) => {
@@ -473,6 +508,31 @@ impl<C: Clock, F: Feed> Service<C, F> {
                 self.status.archive_error = None;
                 Ok(())
             }
+        }
+    }
+
+    fn outage_during_archive(&mut self, oldest: Option<Duration>) {
+        let mono = self.clock.monotonic();
+        let Some(since) = oldest.filter(|since| mono.saturating_sub(*since) > OUTAGE_AFTER) else {
+            return;
+        };
+        let from = micros_i(since).saturating_add(micros_i(OUTAGE_AFTER));
+        let to = (!self.outage_at(mono)).then(|| micros_i(mono));
+        let open = self
+            .spans
+            .iter_mut()
+            .rev()
+            .find(|s| s.reason == SkipReason::Records && s.to.is_none());
+        match open {
+            Some(span) => {
+                span.from = span.from.min(from);
+                span.to = to;
+            }
+            None => self.spans.push(Span {
+                reason: SkipReason::Records,
+                from,
+                to,
+            }),
         }
     }
 
@@ -507,9 +567,7 @@ fn micros_i(d: Duration) -> i128 {
 }
 
 fn last_multiple(now: u64, every: u64) -> u64 {
-    now.checked_div(every)
-        .and_then(|n| n.checked_mul(every))
-        .unwrap_or(now)
+    now.saturating_sub(now.checked_rem(every).unwrap_or(0))
 }
 
 fn next_multiple(now: u64, every: u64) -> u64 {
@@ -517,10 +575,5 @@ fn next_multiple(now: u64, every: u64) -> u64 {
 }
 
 fn ceil_multiple(now: u64, every: u64) -> u64 {
-    let last = last_multiple(now, every);
-    if last == now {
-        now
-    } else {
-        last.saturating_add(every)
-    }
+    now.checked_next_multiple_of(every).unwrap_or(u64::MAX)
 }

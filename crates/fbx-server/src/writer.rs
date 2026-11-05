@@ -383,13 +383,16 @@ impl Writer {
     ///
     /// # Errors
     ///
-    /// A failure stops the writer.
+    /// Fails, changing nothing, if either number is beyond 2^53 - 1. Any other failure stops
+    /// the writer.
     pub async fn clock_sample(
         &mut self,
         now: UtcMicros,
         offset_ns: i64,
         error_ns: u64,
     ) -> Result<Position, WriterError> {
+        check(offset_ns.unsigned_abs(), "the clock offset")?;
+        check(error_ns, "the clock error")?;
         self.journal(
             now,
             Body::ClockSample {
@@ -446,6 +449,14 @@ impl Writer {
         self.commit(tx).await?;
         self.stopped = false;
         Ok(position)
+    }
+
+    /// The scheduled time to resume after: the last one the journal shows sealed or skipped,
+    /// unless a region-loss recovery came after it, when what happened since is unknown and no
+    /// seal is claimed skipped (spec 1 Records 3).
+    #[must_use]
+    pub const fn resume_after(&self) -> Option<UtcMicros> {
+        self.book.resume_after()
     }
 
     /// The last scheduled time the journal shows sealed or skipped.

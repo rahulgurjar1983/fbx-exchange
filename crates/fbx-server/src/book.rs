@@ -139,6 +139,7 @@ pub(crate) struct Book {
     placed: BTreeMap<(AccountId, u64), Position>,
     last_clear: Option<(Price, UtcMicros)>,
     last_scheduled: Option<UtcMicros>,
+    recovered_since: bool,
 }
 
 impl Book {
@@ -151,6 +152,7 @@ impl Book {
             placed: BTreeMap::new(),
             last_clear: None,
             last_scheduled: None,
+            recovered_since: false,
         }
     }
 
@@ -185,8 +187,16 @@ impl Book {
         Ok(())
     }
 
-    pub(crate) const fn forget_schedule(&mut self) {
-        self.last_scheduled = None;
+    pub(crate) const fn resume_after(&self) -> Option<UtcMicros> {
+        if self.recovered_since {
+            None
+        } else {
+            self.last_scheduled
+        }
+    }
+
+    pub(crate) const fn recovered(&mut self) {
+        self.recovered_since = true;
     }
 
     pub(crate) fn skipped(
@@ -195,9 +205,9 @@ impl Book {
         scheduled: UtcMicros,
         reason: SkipReason,
     ) -> Result<(), WriterError> {
-        self.check_scheduled(scheduled)?;
         tx.push(None, Body::SealSkipped { scheduled, reason })?;
         self.last_scheduled = Some(scheduled);
+        self.recovered_since = false;
         Ok(())
     }
 
@@ -417,7 +427,6 @@ impl Book {
         scheduled: UtcMicros,
         reference: Option<Price>,
     ) -> Result<Position, WriterError> {
-        self.check_scheduled(scheduled)?;
         let batch = Position::new(tx.chain.head().position.generation(), tx.next()?);
         self.engine.seal(BatchId::new(batch.seq()), reference)?;
         self.batches.insert(batch.seq(), batch);
@@ -434,6 +443,7 @@ impl Book {
         self.sealed = Some(batch);
         self.reference = reference;
         self.last_scheduled = Some(scheduled);
+        self.recovered_since = false;
         Ok(batch)
     }
 
