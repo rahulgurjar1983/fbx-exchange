@@ -380,3 +380,42 @@ async fn the_reference_is_the_last_clear_for_ten_minutes_then_the_feed() {
     r.feed.set(None);
     assert_eq!(r.service.reference(), None);
 }
+
+#[tokio::test]
+async fn a_late_step_journals_every_seal_it_missed_as_skipped() {
+    let w = world(true).await;
+    let mut r = run(&w, T0 + SECOND).await;
+    r.service.step().await.expect("step");
+    r.clock.advance(Duration::from_secs(150));
+    r.service.step().await.expect("step");
+    let bodies = r.bodies().await;
+    assert_eq!(seals(&bodies), vec![T0 + 2 * MINUTE]);
+    assert!(bodies.contains(&Body::SealSkipped {
+        scheduled: UtcMicros::new(T0 + MINUTE),
+        reason: SkipReason::Late
+    }));
+}
+
+#[tokio::test]
+async fn a_service_started_exactly_on_a_scheduled_time_seals_it() {
+    let w = world(true).await;
+    let mut r = run(&w, T0 + MINUTE).await;
+    r.service.step().await.expect("step");
+    assert_eq!(seals(&r.bodies().await), vec![T0 + MINUTE]);
+}
+
+#[tokio::test]
+async fn a_clock_fault_refuses_an_order_even_before_the_next_step() {
+    let w = world(true).await;
+    let mut r = run(&w, T0 + SECOND).await;
+    two_accounts(&mut r).await;
+    r.clock.set_health(ClockHealth {
+        offset_ns: 0,
+        error_ns: 0,
+        synced: false,
+    });
+    assert_eq!(
+        r.handle(place(A, 1, Side::Buy, 10_000_000, 1)).await,
+        Err(Refusal::Clock)
+    );
+}

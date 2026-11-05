@@ -41,6 +41,8 @@ fn a_ticker_without_a_bid_ask_or_time_or_with_a_bad_number_is_refused() {
         br#"{"bid":"-1.00","ask":"1.00","time":"2026-11-05T00:00:00Z"}"#,
         br#"{"bid":"1e3","ask":"1.00","time":"2026-11-05T00:00:00Z"}"#,
         br#"{"bid":"0","ask":"0","time":"2026-11-05T00:00:00Z"}"#,
+        br#"{"bid":"0","ask":"200000.00","time":"2026-11-05T00:00:00Z"}"#,
+        br#"{"bid":"100.02","ask":"100.01","time":"2026-11-05T00:00:00Z"}"#,
         br#"{"bid":"1.00","ask":"1.00","time":"yesterday"}"#,
         b"not json",
     ] {
@@ -81,4 +83,15 @@ fn a_coinbase_mid_counts_only_under_ten_seconds_old_and_at_most_one_second_ahead
         None
     );
     assert_eq!(reference(None, None, at(NOW)), None);
+}
+
+#[test]
+fn a_price_the_journal_cannot_hold_is_no_reference() {
+    let huge = Some(Quote {
+        mid: Price::new(1 << 53),
+        time: at(NOW),
+    });
+    assert_eq!(reference(None, huge, at(NOW)), None);
+    let clear = Some((Price::new(1 << 53), at(NOW)));
+    assert_eq!(reference(clear, None, at(NOW)), None);
 }
