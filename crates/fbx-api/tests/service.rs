@@ -841,6 +841,7 @@ fn only_an_interval_rule_1_allows_is_taken() {
         Duration::from_millis(700),
         Duration::from_mins(7),
         Duration::from_hours(2),
+        Duration::from_nanos(500_000_001),
     ] {
         assert!(
             ServiceConfig { seal_interval: bad }.check().is_err(),

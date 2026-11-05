@@ -12,7 +12,7 @@ use fbx_core::engine::{Place, Reject, Reply, TimeInForce, USDT_FAUCET_MICROS};
 use fbx_core::{AccountId, Lots, OrderId, Price, Side};
 use fbx_io::{JournalDb, SegmentStore, install};
 use fbx_journal::{Asset, Body, Chain, Checkpoint, Generation, SkipReason, UtcMicros, walk};
-use fbx_server::{Request, Writer};
+use fbx_server::{Request, Resume, Writer};
 use rand::Rng;
 use tokio_postgres::{Client, NoTls};
 
@@ -1212,9 +1212,9 @@ async fn after_a_region_loss_recovery_no_seal_is_claimed_skipped_and_times_still
     tokio::time::sleep(PAST_LEASE).await;
     let mut second = w.start("b").await;
     assert_eq!(
-        second.resume_after(),
-        None,
-        "what happened after the recovery point is unknown"
+        second.resume(),
+        Resume::From(UtcMicros::new(T0 + 90_000_000)),
+        "nothing before the recovery is claimed; times after it are the new writer's"
     );
     assert_eq!(
         second.last_scheduled(),
@@ -1273,4 +1273,32 @@ async fn a_snapshot_record_of_a_format_that_never_was_is_refused() {
         .await
         .expect_err("format 0 was never written");
     assert!(e.is_replay(), "{e}");
+}
+
+#[tokio::test]
+async fn the_drill_check_does_not_decode_a_snapshot_of_an_older_format() {
+    let w = world().await;
+    let mut first = w.start("a").await;
+    session(&mut first).await;
+    let head = first.head();
+    drop(first);
+    let old = b"a format 1 object".to_vec();
+    w.store.put_snapshot(head, &old).await.expect("put");
+    tokio::time::sleep(PAST_LEASE).await;
+    w.forge(vec![(
+        None,
+        Body::Snapshot {
+            covers: head,
+            digest: digest(&old),
+            format: 1,
+        },
+    )])
+    .await;
+    tokio::time::sleep(PAST_LEASE).await;
+    let second = w.start("b").await;
+    assert_eq!(
+        second.check_snapshots().await.expect("check"),
+        vec![],
+        "its bytes are the ones named; its encoding is not this writer's to read"
+    );
 }
