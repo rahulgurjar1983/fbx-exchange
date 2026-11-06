@@ -34,7 +34,7 @@ impl Archiver {
     }
 
     /// Reconciles as [`Archiver::reconcile`] does, renewing the lease `db` holds whenever a
-    /// third of its length has passed, so a check of many segments does not lose it.
+    /// tenth of its length has passed, so a check of many segments does not lose it.
     ///
     /// # Errors
     ///
@@ -43,7 +43,7 @@ impl Archiver {
         db: &mut JournalDb,
         store: &SegmentStore,
     ) -> Result<Self, IoError> {
-        let every = db.ttl().checked_div(3).unwrap_or_default();
+        let every = db.ttl().checked_div(10).unwrap_or_default();
         let mut renewed = Instant::now();
         let mut walk = Walk::default();
         for key in db.segments().await? {

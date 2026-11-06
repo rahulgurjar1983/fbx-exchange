@@ -1,5 +1,3 @@
-use std::time::Instant;
-
 use fbx_io::{JournalDb, SegmentStore};
 use fbx_journal::{Body, Chain, Checkpoint, Position, Record};
 use serde::{Deserialize, Serialize};
@@ -60,14 +58,8 @@ pub(crate) async fn restore(
     db: &mut JournalDb,
     store: &SegmentStore,
 ) -> Result<Restored, WriterError> {
-    let every = db.ttl().checked_div(3).unwrap_or_default();
-    let mut renewed = Instant::now();
     let mut passed_over = Vec::new();
     for named in db.snapshot_records().await? {
-        if renewed.elapsed() >= every {
-            renewed = Instant::now();
-            db.renew().await?;
-        }
         let Body::Snapshot {
             covers,
             digest: named_digest,
@@ -87,6 +79,7 @@ pub(crate) async fn restore(
             ));
             continue;
         }
+        db.renew().await?;
         match load(&*db, store, covers, named_digest).await? {
             Ok(from) => {
                 return Ok(Restored {

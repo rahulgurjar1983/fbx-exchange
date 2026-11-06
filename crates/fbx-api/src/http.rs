@@ -96,6 +96,7 @@ enum Fail {
 type Mono = Arc<dyn Fn() -> Duration + Send + Sync>;
 
 struct AppState {
+    cause: Arc<Mutex<Option<String>>>,
     commands: mpsc::Sender<Command>,
     acknowledged: watch::Receiver<Option<Position>>,
     gate: watch::Receiver<Gate>,
@@ -169,15 +170,18 @@ impl App {
             mono(),
             mono().saturating_add(service.writer().lease_remaining()),
         ));
+        let cause = Arc::new(Mutex::new(None));
         tokio::spawn(run(
             service,
             rx,
             ack_tx,
             gate_tx,
             (beat_tx, Arc::clone(&mono)),
+            Arc::clone(&cause),
         ));
         Self {
             state: Arc::new(AppState {
+                cause,
                 commands,
                 acknowledged,
                 gate,
@@ -213,10 +217,16 @@ impl App {
     }
 
     /// Waits until the service task has ended: the writer stopped after a failure and answers
-    /// nothing more, so the process should exit and be started again.
-    pub async fn stopped(&self) {
+    /// nothing more, so the process should exit and be started again. Gives the cause.
+    pub async fn stopped(&self) -> String {
         let mut gate = self.state.gate.clone();
         let _ = gate.wait_for(|g| *g == Gate::Stopped).await;
+        self.state
+            .cause
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .unwrap_or_else(|| "its lease lapsed or the service task ended".to_owned())
     }
 
     /// Serves the routes on `listener` until it fails. The routes read each client's address
@@ -287,6 +297,7 @@ async fn run<C: Clock, F: Feed>(
     acked: watch::Sender<Option<Position>>,
     gate: watch::Sender<Gate>,
     (beat, mono): (watch::Sender<(Duration, Duration)>, Mono),
+    cause: Arc<Mutex<Option<String>>>,
 ) {
     let mut tick = tokio::time::interval(TICK);
     let mut pending: Vec<(Replier, Answer, bool)> = Vec::new();
@@ -312,7 +323,8 @@ async fn run<C: Clock, F: Feed>(
                 }
             }
             _ = tick.tick(), if !stopped => {
-                if service.step().await.is_err() {
+                if let Err(e) = service.step().await {
+                    *cause.lock().unwrap_or_else(PoisonError::into_inner) = Some(e.to_string());
                     stopped = true;
                 }
             }

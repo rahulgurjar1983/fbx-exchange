@@ -7,7 +7,8 @@ use std::time::Duration;
 use crate::clock::ClockHealth;
 
 const FIELDS: usize = 14;
-const READ_TIMEOUT: Duration = Duration::from_millis(300);
+/// How long one `chronyc` read may take.
+pub const CHRONY_READ_TIMEOUT: Duration = Duration::from_millis(300);
 
 /// Why `chronyc` gave no reading.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,7 +41,7 @@ pub async fn read_chronyc(chronyc: &str) -> Result<ClockHealth, ChronyError> {
         .args(["-n", "-c", "tracking"])
         .kill_on_drop(true)
         .output();
-    let out = tokio::time::timeout(READ_TIMEOUT, run)
+    let out = tokio::time::timeout(CHRONY_READ_TIMEOUT, run)
         .await
         .map_err(|_e| ChronyError::Unavailable("chronyc took over 300 ms".to_owned()))?
         .map_err(|e| ChronyError::Broken(format!("chronyc did not run: {e}")))?;

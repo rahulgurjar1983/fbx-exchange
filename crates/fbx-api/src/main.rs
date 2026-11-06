@@ -13,7 +13,7 @@
 //! - `FBX_LISTEN`: the address to serve on. It must be a loopback address: the API is plain
 //!   HTTP and a front on the same machine terminates TLS (spec 1 part 2, Transport).
 //! - `FBX_SEAL_INTERVAL_MS`: the seal interval (spec 1 rule 1).
-//! - Optional: `FBX_HOLDER` (lease holder name), `FBX_LEASE_MS` (default 15000),
+//! - Optional: `FBX_HOLDER` (lease holder name), `FBX_LEASE_MS` (default 15000, at least 6000),
 //!   `FBX_RATE` (requests a second per account, default 20), `FBX_PEER_RATE` (signed requests
 //!   a second per client address before the key lookup, default 100), `FBX_FEED_URL` (default
 //!   Coinbase's ticker), `FBX_FEED_CA` (a PEM file to trust instead of the system's
@@ -59,6 +59,7 @@ use rand::RngExt;
 use tokio_postgres::NoTls;
 
 const READING_MAX_AGE: Duration = Duration::from_secs(1);
+const MIN_LEASE_MS: u64 = 6_000;
 const DATABASE_LIMITS: &str = "SET statement_timeout = '5s'; SET lock_timeout = '5s'";
 const CHRONY_EVERY: Duration = Duration::from_millis(200);
 const CHRONY_PROBE_FOR: Duration = Duration::from_secs(10);
@@ -127,6 +128,17 @@ fn positive(name: &str, value: &str) -> Result<u64, String> {
     Ok(n)
 }
 
+fn lease_ms(value: &str) -> Result<u64, String> {
+    let ms = positive("FBX_LEASE_MS", value)?;
+    if ms < MIN_LEASE_MS {
+        return Err(format!(
+            "FBX_LEASE_MS must be at least {MIN_LEASE_MS}: one bucket call (half the lease) and one \
+             database statement (2 s) must fit between two renewals"
+        ));
+    }
+    Ok(ms)
+}
+
 fn flag(name: &str) -> Result<bool, String> {
     match optional(name, "0")?.as_str() {
         "0" => Ok(false),
@@ -192,10 +204,7 @@ impl Settings {
                 .map_err(|_e| format!("FBX_LISTEN is not an address: {listen:?}"))?,
             seal_interval: Duration::from_millis(number("FBX_SEAL_INTERVAL_MS", &interval)?),
             holder: optional("FBX_HOLDER", "fbx-exchange")?,
-            lease: Duration::from_millis(positive(
-                "FBX_LEASE_MS",
-                &optional("FBX_LEASE_MS", "15000")?,
-            )?),
+            lease: Duration::from_millis(lease_ms(&optional("FBX_LEASE_MS", "15000")?)?),
             rate: u32::try_from(positive("FBX_RATE", &optional("FBX_RATE", "20")?)?)
                 .map_err(|_e| "FBX_RATE is too large".to_owned())?,
             peer_rate: u32::try_from(positive(
@@ -386,7 +395,7 @@ async fn run() -> Result<(), String> {
     );
     tokio::select! {
         served = serving => served.map_err(|e| format!("serving: {e}")),
-        () = app.stopped() => Err("the writer stopped".to_owned()),
+        cause = app.stopped() => Err(format!("the writer stopped: {cause}")),
         _ = followers.join_next() => Err("the chrony or feed follower stopped".to_owned()),
     }
 }
