@@ -1674,3 +1674,29 @@ async fn an_api_journal_that_stops_answering_is_unavailable_within_the_bound() {
         started.elapsed()
     );
 }
+
+#[tokio::test]
+async fn an_order_id_that_is_a_number_out_of_range_is_refused_as_range() {
+    let s = server().await;
+    let a = trader(&s, A).await;
+    for id in ["-1", "18446744073709551616", "9007199254740992"] {
+        let (status, v) = s
+            .call(&a, "DELETE", &format!("/v1/orders/{id}"), Value::Null)
+            .await;
+        assert_eq!(
+            (status, v["code"].clone()),
+            (400, json!("range")),
+            "{id}: {v}"
+        );
+    }
+    for id in ["abc", "1-2", "-"] {
+        let (status, v) = s
+            .call(&a, "DELETE", &format!("/v1/orders/{id}"), Value::Null)
+            .await;
+        assert_eq!(
+            (status, v["code"].clone()),
+            (404, json!("not_found")),
+            "{id}: {v}"
+        );
+    }
+}
