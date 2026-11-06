@@ -1619,7 +1619,7 @@ async fn a_request_whose_seal_archive_outlasts_the_interval_waits_for_the_next_b
     let endpoint = proxy(
         &env("FBX_TEST_S3_ENDPOINT"),
         Arc::clone(&armed),
-        Some(Duration::from_millis(2500)),
+        Some(Duration::from_secs(1)),
     )
     .await;
     let s3 = S3::from_conf(
@@ -1656,7 +1656,7 @@ async fn a_request_whose_seal_archive_outlasts_the_interval_waits_for_the_next_b
         },
         Arc::clone(&feed),
         ServiceConfig {
-            seal_interval: Duration::from_secs(2),
+            seal_interval: Duration::from_millis(500),
         },
     );
     service.step().await.expect("step");
@@ -1677,7 +1677,7 @@ async fn a_request_whose_seal_archive_outlasts_the_interval_waits_for_the_next_b
     assert_eq!(
         answer.map(|handled| handled.answer.reply),
         Err(Refusal::Opening),
-        "the archive took 2.5 s, past the next scheduled time"
+        "the archive took 1 s, past the next scheduled time and 4 s short of an outage"
     );
     let bodies: Vec<Body> = service
         .writer()
@@ -1753,5 +1753,155 @@ async fn the_reference_is_judged_on_the_trusted_time_while_the_clock_is_in_a_fau
         r.service.reference(),
         None,
         "the quote is four minutes old by the trusted time, though the stopped wall clock says it is fresh"
+    );
+}
+
+async fn put_proxy(
+    to: &str,
+    clock: Arc<ManualClock>,
+    armed: Arc<std::sync::atomic::AtomicBool>,
+    later: Duration,
+) -> String {
+    let target = to
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .to_owned();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port");
+    let addr = listener.local_addr().expect("an address");
+    let puts = Arc::new(AtomicUsize::new(0));
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let target = target.clone();
+            let (clock, armed, puts) = (Arc::clone(&clock), Arc::clone(&armed), Arc::clone(&puts));
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let Ok(server) = tokio::net::TcpStream::connect(&target).await else {
+                    return;
+                };
+                let (mut client_read, mut client_write) = client.into_split();
+                let (mut server_read, mut server_write) = server.into_split();
+                tokio::spawn(async move {
+                    tokio::io::copy(&mut server_read, &mut client_write)
+                        .await
+                        .unwrap_or_default();
+                });
+                let mut buf = vec![0; 64 * 1024];
+                while let Ok(n) = client_read.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let Some(chunk) = buf.get(..n) else { break };
+                    if armed.load(Ordering::SeqCst)
+                        && chunk.starts_with(b"PUT /")
+                        && puts.fetch_add(1, Ordering::SeqCst) >= 1
+                    {
+                        clock.advance(later);
+                    }
+                    if server_write.write_all(chunk).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn a_records_outage_ends_when_its_oldest_record_is_put_not_when_the_archive_returns() {
+    let w = world(false).await;
+    let start = T0 + SECOND;
+    let clock = Arc::new(ManualClock::new(UtcMicros::new(start), HEALTHY));
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let endpoint = put_proxy(
+        &env("FBX_TEST_S3_ENDPOINT"),
+        Arc::clone(&clock),
+        Arc::clone(&armed),
+        Duration::from_secs(2),
+    )
+    .await;
+    let s3 = S3::from_conf(
+        aws_sdk_s3::Config::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .endpoint_url(endpoint)
+            .region(Region::new("us-east-1"))
+            .credentials_provider(Credentials::new(
+                env("FBX_TEST_S3_ACCESS_KEY"),
+                env("FBX_TEST_S3_SECRET_KEY"),
+                None,
+                None,
+                "test",
+            ))
+            .retry_config(aws_sdk_s3::config::retry::RetryConfig::standard().with_max_attempts(1))
+            .force_path_style(true)
+            .build(),
+    );
+    let db = JournalDb::connect(&w.writer_url, "service", LEASE)
+        .await
+        .expect("the lease is free");
+    let writer = Writer::start(
+        db,
+        SegmentStore::new(s3, &w.bucket),
+        G1,
+        UtcMicros::new(start),
+    )
+    .await
+    .expect("start");
+    let feed = Arc::new(FixedFeed::new(Some(Quote {
+        mid: Price::new(10_000_000),
+        time: UtcMicros::new(start),
+    })));
+    let mut service = Service::new(
+        writer,
+        Arc::clone(&clock),
+        Arc::clone(&feed),
+        ServiceConfig {
+            seal_interval: Duration::from_secs(1),
+        },
+    );
+    let fresh = |feed: &FixedFeed, clock: &ManualClock| {
+        feed.set(Some(Quote {
+            mid: Price::new(10_000_000),
+            time: clock.now_utc(),
+        }));
+    };
+    service
+        .step()
+        .await
+        .expect("the launch is defined but not put");
+    clock.advance(Duration::from_millis(6_500));
+    fresh(&feed, &clock);
+    service
+        .step()
+        .await
+        .expect("the missed times are journaled, still not put");
+    make_bucket(&w.s3, &w.bucket).await;
+    armed.store(true, Ordering::SeqCst);
+    clock.advance(Duration::from_millis(500));
+    fresh(&feed, &clock);
+    service
+        .step()
+        .await
+        .expect("the launch's segment is put at once, the rest 2 s later");
+    fresh(&feed, &clock);
+    service.step().await.expect("the missed time is journaled");
+    let bodies: Vec<Body> = service
+        .writer()
+        .records()
+        .await
+        .expect("records")
+        .into_iter()
+        .map(|rec| rec.body)
+        .collect();
+    let found = skips(&bodies);
+    assert!(
+        found.contains(&(T0 + 8 * SECOND, SkipReason::Records)),
+        "the launch was still out then: {found:?}"
+    );
+    assert!(
+        found.contains(&(T0 + 9 * SECOND, SkipReason::Late)),
+        "the launch was put at T0 + 8 s and the next record was 1.5 s old, so records were not out: {found:?}"
     );
 }
