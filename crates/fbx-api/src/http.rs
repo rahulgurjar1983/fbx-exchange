@@ -979,17 +979,22 @@ fn word<'a>(v: &'a Value, name: &str) -> Result<&'a str, ApiError> {
 }
 
 fn order_id(raw: &str) -> Result<OrderId, ApiError> {
-    let n: u64 = raw
-        .parse()
-        .map_err(|_e| ApiError::new(StatusCode::NOT_FOUND, "not_found", "no such order"))?;
-    if n > MAX_JSON_INT {
+    let digits = raw.strip_prefix('-').unwrap_or(raw);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "range",
-            "an order id above 2^53 - 1",
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "no such order",
         ));
     }
-    Ok(OrderId::new(u128::from(n)))
+    match raw.parse::<u64>() {
+        Ok(n) if n <= MAX_JSON_INT => Ok(OrderId::new(u128::from(n))),
+        _ => Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "range",
+            "an order id is from 0 to 2^53 - 1",
+        )),
+    }
 }
 
 async fn place(
