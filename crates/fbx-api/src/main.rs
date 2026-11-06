@@ -8,8 +8,8 @@
 //! - `FBX_KEYS_URL`: the API key database, as a role that may create its tables.
 //! - `FBX_MASTER_KEY_FILE`: a file holding the 32-byte key-wrapping key as 64 hex digits.
 //! - `FBX_BUCKET`: the write-once bucket; the AWS SDK's own settings say where it is.
-//! - `FBX_ENVIRONMENT`: `certification` or `production`. Only certification has the faucet
-//!   (spec 1 rule 16).
+//! - `FBX_ENVIRONMENT`: `local` (a developer's or a PR's stack), `certification` or
+//!   `production`. Only production lacks the faucet (spec 1 rule 16).
 //! - `FBX_LISTEN`: the address to serve on. It must be a loopback address: the API is plain
 //!   HTTP and a front on the same machine terminates TLS (spec 1 part 2, Transport).
 //! - `FBX_SEAL_INTERVAL_MS`: the seal interval (spec 1 rule 1).
@@ -22,17 +22,22 @@
 //!
 //! A setting that is set but empty, or not Unicode, is refused. `FBX_GENERATION` is refused:
 //! a launch draws its own random generation (spec 1 Records 2). A database that does not answer
-//! in 5 seconds (15 for the lease, which may wait out a takeover) is refused with its setting
-//! named.
+//! in 5 seconds (15 for the lease, which may wait out a takeover), or holds a statement or a
+//! lock for 5 seconds, is refused with its setting named. Each bucket call is bounded too: an
+//! attempt by the lower of 3 seconds and a quarter of the lease, the call by half the lease, so
+//! a silent bucket is a records outage and never stops the loop.
 //!
 //! chronyc must give a tracking line within 10 seconds of the start, synchronised or not, or the
 //! process stops with `FBX_CHRONYC` named. chrony is then read every 200 ms, each read bounded
-//! by 300 ms, and again before every seal. A failed read is a clock fault at once, and a reading
-//! older than 450 ms from the start of its read is one too. Nothing is journaled, and the lease
+//! by 300 ms, and again before every seal, which decides on that read. A failed read is a clock
+//! fault at once, and a reading older than 1 second from the start of its read is one too: a
+//! slow chronyc leaves at most 400 ms between reads plus 300 ms for each. A reading never
+//! replaces one from a read that began later. Nothing is journaled, and the lease
 //! is not taken, until the clock is trusted, at a launch or a restart; if trust is lost while the
 //! lease is being taken, the process stops so that it starts again. A fetched quote replaces the
 //! held one only if it passes the reference's checks. When the writer stops after a failure, the
-//! process exits with an error so that its supervisor starts it again.
+//! process exits with an error so that its supervisor starts it again, and so does it when the
+//! chrony or feed follower stops.
 
 use std::net::SocketAddr;
 use std::process::ExitCode;
@@ -52,7 +57,8 @@ use fbx_server::Writer;
 use rand::RngExt;
 use tokio_postgres::NoTls;
 
-const READING_MAX_AGE: Duration = Duration::from_millis(450);
+const READING_MAX_AGE: Duration = Duration::from_secs(1);
+const DATABASE_LIMITS: &str = "SET statement_timeout = '5s'; SET lock_timeout = '5s'";
 const CHRONY_EVERY: Duration = Duration::from_millis(200);
 const CHRONY_PROBE_FOR: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -158,11 +164,11 @@ impl Settings {
             );
         }
         let faucet = match required("FBX_ENVIRONMENT")?.as_str() {
-            "certification" => true,
+            "local" | "certification" => true,
             "production" => false,
             other => {
                 return Err(format!(
-                    "FBX_ENVIRONMENT must be certification or production, not {other:?}"
+                    "FBX_ENVIRONMENT must be local, certification or production, not {other:?}"
                 ));
             }
         };
@@ -296,6 +302,10 @@ async fn connect(url: &str, what: &str) -> Result<tokio_postgres::Client, String
             .map_err(|_e| format!("{what}: no answer in 5 s"))?
             .map_err(|e| format!("{what}: {e}"))?;
     tokio::spawn(connection);
+    client
+        .batch_execute(DATABASE_LIMITS)
+        .await
+        .map_err(|e| format!("{what}: {e}"))?;
     Ok(client)
 }
 
@@ -324,20 +334,16 @@ async fn run() -> Result<(), String> {
         s.chronyc.clone(),
         READING_MAX_AGE,
     ));
-    tokio::spawn(follow_chrony(Arc::clone(&clock)));
+    let mut followers = tokio::task::JoinSet::new();
+    followers.spawn(follow_chrony(Arc::clone(&clock)));
     let feed = Arc::new(FixedFeed::new(None));
-    tokio::spawn(follow_feed(coinbase, Arc::clone(&feed), Arc::clone(&clock)));
+    followers.spawn(follow_feed(coinbase, Arc::clone(&feed), Arc::clone(&clock)));
     let mut keys_db = connect(&s.keys_url, "FBX_KEYS_URL").await?;
     Keys::install(&mut keys_db)
         .await
         .map_err(|e| format!("FBX_KEYS_URL: {e}"))?;
     let api_journal = connect(&s.journal_url, "FBX_JOURNAL_URL").await?;
-    let sdk = aws_config::defaults(BehaviorVersion::latest()).load().await;
-    let s3 = aws_sdk_s3::Client::from_conf(
-        aws_sdk_s3::config::Builder::from(&sdk)
-            .force_path_style(s.path_style)
-            .build(),
-    );
+    let s3 = s3_client(s.path_style, s.lease).await;
     let store = SegmentStore::new(s3, &s.bucket);
     wait_for_trusted_clock(&clock).await;
     let db = tokio::time::timeout(
@@ -380,5 +386,26 @@ async fn run() -> Result<(), String> {
     tokio::select! {
         served = serving => served.map_err(|e| format!("serving: {e}")),
         () = app.stopped() => Err("the writer stopped".to_owned()),
+        _ = followers.join_next() => Err("the chrony or feed follower stopped".to_owned()),
     }
+}
+
+async fn s3_client(path_style: bool, lease: Duration) -> aws_sdk_s3::Client {
+    let attempt = lease
+        .checked_div(4)
+        .unwrap_or_default()
+        .min(Duration::from_secs(3));
+    let call = lease.checked_div(2).unwrap_or_default();
+    let sdk = aws_config::defaults(BehaviorVersion::latest()).load().await;
+    aws_sdk_s3::Client::from_conf(
+        aws_sdk_s3::config::Builder::from(&sdk)
+            .force_path_style(path_style)
+            .timeout_config(
+                aws_sdk_s3::config::timeout::TimeoutConfig::builder()
+                    .operation_attempt_timeout(attempt)
+                    .operation_timeout(call)
+                    .build(),
+            )
+            .build(),
+    )
 }

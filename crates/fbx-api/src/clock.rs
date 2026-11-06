@@ -197,7 +197,7 @@ impl SystemClock {
                 Ok(())
             }
             Err(e) => {
-                self.set_failed();
+                self.set_failed_as_of(began);
                 Err(e)
             }
         }
@@ -209,19 +209,33 @@ impl SystemClock {
     }
 
     /// Sets what the clock reports about itself, from a read that began at `began`: the
-    /// reading is as old as its read, however late the read finished.
+    /// reading is as old as its read, however late the read finished. A read that began before
+    /// the one held now is older news and changes nothing.
     pub fn set_health_as_of(&self, health: ClockHealth, began: std::time::Instant) {
         let mut fed = self.fed.lock().unwrap_or_else(PoisonError::into_inner);
-        fed.health = health;
-        fed.read = Some(began);
+        if fed.read.is_none_or(|held| began >= held) {
+            fed.health = health;
+            fed.read = Some(began);
+        }
     }
 
-    /// Records a read that failed: the clock is in a fault at once, without waiting for the
-    /// last good reading to go stale.
+    /// Records a read that failed, begun now: the clock is in a fault at once, without waiting
+    /// for the last good reading to go stale.
     pub fn set_failed(&self) {
+        self.set_failed_as_of(std::time::Instant::now());
+    }
+
+    /// Records a read begun at `began` that failed. The clock is in a fault at once, claiming
+    /// no error bound but keeping the last measured offset, unless a later read is held.
+    pub fn set_failed_as_of(&self, began: std::time::Instant) {
         let mut fed = self.fed.lock().unwrap_or_else(PoisonError::into_inner);
-        fed.health = NO_BOUND;
-        fed.read = Some(std::time::Instant::now());
+        if fed.read.is_none_or(|held| began >= held) {
+            fed.health = ClockHealth {
+                offset_ns: fed.health.offset_ns,
+                ..NO_BOUND
+            };
+            fed.read = Some(began);
+        }
     }
 }
 
