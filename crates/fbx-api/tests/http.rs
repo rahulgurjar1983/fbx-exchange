@@ -111,11 +111,13 @@ async fn make_bucket(s3: &S3, name: &str) {
         .expect("retention");
 }
 
-/// A TCP proxy in front of `MinIO`, so a test can cut the bucket off and bring it back.
+/// A TCP proxy in front of `MinIO` or `PostgreSQL`, so a test can cut it off, bring it back, or
+/// leave its open connections silent.
 struct Cut {
     addr: SocketAddr,
     blocked: Arc<AtomicBool>,
     stalled: Arc<AtomicBool>,
+    quiet: tokio::sync::watch::Sender<bool>,
     links: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
 }
 
@@ -128,10 +130,12 @@ impl Cut {
         let blocked = Arc::new(AtomicBool::new(false));
         let stalled = Arc::new(AtomicBool::new(false));
         let links: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>> = Arc::default();
-        let (c, s, l) = (
+        let quiet = tokio::sync::watch::Sender::new(false);
+        let (c, s, l, q) = (
             Arc::clone(&blocked),
             Arc::clone(&stalled),
             Arc::clone(&links),
+            quiet.clone(),
         );
         tokio::spawn(async move {
             let mut held = Vec::new();
@@ -144,9 +148,17 @@ impl Cut {
                     continue;
                 }
                 let upstream = upstream.clone();
+                let mut hushed = q.subscribe();
                 let link = tokio::spawn(async move {
                     if let Ok(mut out) = tokio::net::TcpStream::connect(upstream).await {
-                        let _ = tokio::io::copy_bidirectional(&mut inbound, &mut out).await;
+                        tokio::select! {
+                            _ = tokio::io::copy_bidirectional(&mut inbound, &mut out) => {}
+                            _ = hushed.wait_for(|q| *q) => {}
+                        }
+                        let silent = *hushed.borrow();
+                        if silent {
+                            std::future::pending::<()>().await;
+                        }
                     }
                 });
                 l.lock().expect("links").push(link);
@@ -156,8 +168,13 @@ impl Cut {
             addr,
             blocked,
             stalled,
+            quiet,
             links,
         }
+    }
+
+    fn silence(&self) {
+        self.quiet.send_replace(true);
     }
 
     fn stall(&self) {
@@ -182,6 +199,7 @@ impl Cut {
 struct Parts {
     journal_admin: String,
     journal_url: String,
+    api_journal_url: String,
     role: String,
     identity_admin: String,
     store: SegmentStore,
@@ -212,6 +230,7 @@ async fn parts() -> Parts {
         .expect("the identity schema");
     Parts {
         journal_admin,
+        api_journal_url: journal_url.clone(),
         journal_url,
         role,
         identity_admin,
@@ -341,7 +360,7 @@ async fn serve_with<C: Clock + Send + Sync + 'static>(
             connect(&p.identity_admin).await,
             MasterKey::from_bytes([9; 32]),
         ),
-        connect(&p.journal_url).await,
+        connect(&p.api_journal_url).await,
         config,
     );
     let router = app.router();
@@ -1584,4 +1603,74 @@ async fn a_generation_no_recovery_explains_is_refused_as_range_not_off_chain() {
         );
         assert!(v.get("recovery").is_none(), "{v}");
     }
+}
+
+fn through(url: &str, proxy: SocketAddr) -> String {
+    let (head, rest) = url.rsplit_once('@').expect("credentials");
+    let (_, database) = rest.split_once('/').expect("a database");
+    format!("{head}@{proxy}/{database}")
+}
+
+fn host_port(url: &str) -> String {
+    let (_, rest) = url.rsplit_once('@').expect("credentials");
+    rest.split_once('/').expect("a database").0.to_owned()
+}
+
+#[tokio::test]
+async fn a_key_store_that_stops_answering_is_unavailable_within_the_bound() {
+    let mut p = parts().await;
+    let pg = Cut::new(host_port(&p.identity_admin)).await;
+    p.identity_admin = through(&p.identity_admin, pg.addr);
+    let s = serve_on(p, Arc::new(SystemClock::with_health(HEALTHY))).await;
+    let key = trader(&s, A).await;
+    pg.silence();
+    let started = std::time::Instant::now();
+    let (status, v) = tokio::time::timeout(
+        Duration::from_secs(10),
+        s.call(&key, "GET", "/v1/balance", Value::Null),
+    )
+    .await
+    .expect("answered, not hung on the silent connection");
+    assert_eq!(
+        (status, v["code"].clone()),
+        (503, json!("unavailable")),
+        "{v}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn an_api_journal_that_stops_answering_is_unavailable_within_the_bound() {
+    let mut p = parts().await;
+    let pg = Cut::new(host_port(&p.journal_url)).await;
+    p.api_journal_url = through(&p.journal_url, pg.addr);
+    let s = serve_on(p, Arc::new(SystemClock::with_health(HEALTHY))).await;
+    let key = trader(&s, A).await;
+    pg.silence();
+    let started = std::time::Instant::now();
+    let (status, v) = tokio::time::timeout(
+        Duration::from_secs(10),
+        s.call(
+            &key,
+            "GET",
+            &format!("/v1/history?from_gen={}&from_seq=1&limit=5", s.generation),
+            Value::Null,
+        ),
+    )
+    .await
+    .expect("answered, not hung on the silent connection");
+    assert_eq!(
+        (status, v["code"].clone()),
+        (503, json!("unavailable")),
+        "{v}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
 }
