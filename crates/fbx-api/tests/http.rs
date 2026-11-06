@@ -1,6 +1,8 @@
 #![doc = "The HTTP API with signed keys (spec 1 part 2, \"Signing a request\", \"Endpoints\", \"Limits\")."]
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use aws_sdk_s3::Client as S3;
@@ -12,10 +14,10 @@ use aws_sdk_s3::types::{
 use fbx_api::http::{App, AppConfig};
 use fbx_api::keys::{Keys, MasterKey, Scope};
 use fbx_api::signing::{hex, sign};
-use fbx_api::{ClockHealth, FixedFeed, Quote, ServiceConfig, SystemClock};
+use fbx_api::{Clock, ClockHealth, FixedFeed, ManualClock, Quote, ServiceConfig, SystemClock};
 use fbx_core::{AccountId, Price};
 use fbx_io::{JournalDb, SegmentStore, install};
-use fbx_journal::{Generation, UtcMicros};
+use fbx_journal::{Chain, Checkpoint, Generation, Record, UtcMicros};
 use fbx_server::Writer;
 use rand::RngExt;
 use serde_json::{Value, json};
@@ -62,11 +64,11 @@ fn with_role(url: &str, role: &str, password: &str) -> String {
     format!("{scheme}://{role}:{password}@{host}")
 }
 
-async fn bucket(tag: u64) -> SegmentStore {
-    let s3 = S3::from_conf(
+fn s3_at(endpoint: &str) -> S3 {
+    S3::from_conf(
         aws_sdk_s3::Config::builder()
             .behavior_version(BehaviorVersion::latest())
-            .endpoint_url(env("FBX_TEST_S3_ENDPOINT"))
+            .endpoint_url(endpoint)
             .region(Region::new("us-east-1"))
             .credentials_provider(Credentials::new(
                 env("FBX_TEST_S3_ACCESS_KEY"),
@@ -77,16 +79,18 @@ async fn bucket(tag: u64) -> SegmentStore {
             ))
             .force_path_style(true)
             .build(),
-    );
-    let name = format!("fbx-http-{tag:016x}");
+    )
+}
+
+async fn make_bucket(s3: &S3, name: &str) {
     s3.create_bucket()
-        .bucket(&name)
+        .bucket(name)
         .object_lock_enabled_for_bucket(true)
         .send()
         .await
         .expect("a bucket");
     s3.put_object_lock_configuration()
-        .bucket(&name)
+        .bucket(name)
         .object_lock_configuration(
             ObjectLockConfiguration::builder()
                 .object_lock_enabled(ObjectLockEnabled::Enabled)
@@ -105,7 +109,108 @@ async fn bucket(tag: u64) -> SegmentStore {
         .send()
         .await
         .expect("retention");
-    SegmentStore::new(s3, &name)
+}
+
+/// A TCP proxy in front of `MinIO`, so a test can cut the bucket off and bring it back.
+struct Cut {
+    addr: SocketAddr,
+    blocked: Arc<AtomicBool>,
+    links: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+}
+
+impl Cut {
+    async fn new(upstream: String) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a port");
+        let addr = listener.local_addr().expect("an address");
+        let blocked = Arc::new(AtomicBool::new(false));
+        let links: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>> = Arc::default();
+        let (c, l) = (Arc::clone(&blocked), Arc::clone(&links));
+        tokio::spawn(async move {
+            while let Ok((mut inbound, _)) = listener.accept().await {
+                if c.load(Ordering::SeqCst) {
+                    continue;
+                }
+                let upstream = upstream.clone();
+                let link = tokio::spawn(async move {
+                    if let Ok(mut out) = tokio::net::TcpStream::connect(upstream).await {
+                        let _ = tokio::io::copy_bidirectional(&mut inbound, &mut out).await;
+                    }
+                });
+                l.lock().expect("links").push(link);
+            }
+        });
+        Self {
+            addr,
+            blocked,
+            links,
+        }
+    }
+
+    fn cut(&self) {
+        self.blocked.store(true, Ordering::SeqCst);
+        for link in self.links.lock().expect("links").drain(..) {
+            link.abort();
+        }
+    }
+
+    fn mend(&self) {
+        self.blocked.store(false, Ordering::SeqCst);
+    }
+}
+
+struct Parts {
+    journal_admin: String,
+    journal_url: String,
+    role: String,
+    identity_admin: String,
+    store: SegmentStore,
+    cut: Cut,
+}
+
+async fn parts() -> Parts {
+    let tag: u64 = rand::rng().random();
+    let (journal_admin, _) = database(tag, "journal").await;
+    let mut admin = connect(&journal_admin).await;
+    let role = format!("fbx_writer_{tag:016x}");
+    let password = format!("pw{tag:016x}");
+    install(&mut admin, &role, &password)
+        .await
+        .expect("install");
+    let journal_url = with_role(&journal_admin, &role, &password);
+    let name = format!("fbx-http-{tag:016x}");
+    make_bucket(&s3_at(&env("FBX_TEST_S3_ENDPOINT")), &name).await;
+    let upstream = env("FBX_TEST_S3_ENDPOINT")
+        .trim_start_matches("http://")
+        .to_owned();
+    let cut = Cut::new(upstream).await;
+    let store = SegmentStore::new(s3_at(&format!("http://{}", cut.addr)), &name);
+    let (identity_admin, _) = database(tag, "identity").await;
+    let mut identity = connect(&identity_admin).await;
+    Keys::install(&mut identity)
+        .await
+        .expect("the identity schema");
+    Parts {
+        journal_admin,
+        journal_url,
+        role,
+        identity_admin,
+        store,
+        cut,
+    }
+}
+
+fn now_micros() -> UtcMicros {
+    UtcMicros::new(
+        u64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("after 1970")
+                .as_micros(),
+        )
+        .expect("in range"),
+    )
 }
 
 struct Key {
@@ -120,6 +225,7 @@ struct Server {
     generation: String,
     nonce: std::sync::atomic::AtomicU64,
     http: reqwest_lite::Client,
+    parts: Parts,
 }
 
 mod reqwest_lite {
@@ -168,36 +274,23 @@ mod reqwest_lite {
 }
 
 async fn server() -> Server {
-    let tag: u64 = rand::rng().random();
-    let (journal_admin, _) = database(tag, "journal").await;
-    let mut admin = connect(&journal_admin).await;
-    let role = format!("fbx_writer_{tag:016x}");
-    let password = format!("pw{tag:016x}");
-    install(&mut admin, &role, &password)
-        .await
-        .expect("install");
-    let journal_url = with_role(&journal_admin, &role, &password);
-    let store = bucket(tag).await;
-    let db = JournalDb::connect(&journal_url, "http", LEASE)
+    let p = parts().await;
+    serve_on(p, Arc::new(SystemClock::with_health(HEALTHY))).await
+}
+
+async fn serve_on<C: Clock + Send + Sync + 'static>(p: Parts, clock: Arc<C>) -> Server {
+    let db = JournalDb::connect(&p.journal_url, "http", LEASE)
         .await
         .expect("the lease is free");
-    let start = UtcMicros::new(
-        u64::try_from(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("after 1970")
-                .as_micros(),
-        )
-        .expect("in range"),
-    );
-    let writer = Writer::start(db, store, G1, start).await.expect("start");
-    let (identity_admin, _) = database(tag, "identity").await;
-    let mut identity = connect(&identity_admin).await;
-    Keys::install(&mut identity)
+    let start = now_micros();
+    let writer = Writer::start(db, p.store.clone(), G1, start)
         .await
-        .expect("the identity schema");
-    let keys = Keys::new(identity, MasterKey::from_bytes([9; 32]));
-    let clock = SystemClock::with_health(HEALTHY);
+        .expect("start");
+    let generation = format!("{:032x}", writer.head().generation().get());
+    let keys = Keys::new(
+        connect(&p.identity_admin).await,
+        MasterKey::from_bytes([9; 32]),
+    );
     let feed = FixedFeed::new(Some(Quote {
         mid: Price::new(10_000_000),
         time: start,
@@ -205,20 +298,20 @@ async fn server() -> Server {
     let app = App::start(
         writer,
         clock,
-        std::sync::Arc::new(feed),
+        Arc::new(feed),
         ServiceConfig {
             seal_interval: Duration::from_hours(1),
         },
         Keys::new(
-            connect(&identity_admin).await,
+            connect(&p.identity_admin).await,
             MasterKey::from_bytes([9; 32]),
         ),
-        connect(&journal_url).await,
+        connect(&p.journal_url).await,
         AppConfig {
             requests_per_second: 20,
+            peer_requests_per_second: 100,
         },
     );
-    let generation = format!("{:032x}", G1.get());
     let router = app.router();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -239,6 +332,7 @@ async fn server() -> Server {
         generation,
         nonce: std::sync::atomic::AtomicU64::new(1),
         http: reqwest_lite::Client::new(),
+        parts: p,
     }
 }
 
@@ -578,4 +672,313 @@ async fn one_account_gets_twenty_requests_a_second_over_all_its_keys() {
         f64::from(ok) <= 20.0 + 20.0 * secs + 1.0,
         "{ok} accepted in {secs:.2} s over two keys of one account"
     );
+}
+
+async fn until<F, Fut>(what: &str, mut f: F) -> (u16, Value)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Option<(u16, Value)>>,
+{
+    for _ in 0..200 {
+        if let Some(found) = f().await {
+            return found;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("not within 20 s: {what}");
+}
+
+#[tokio::test]
+async fn a_waiting_answer_gets_records_unavailable_pending_and_new_requests_are_refused_until_the_bucket_is_back()
+ {
+    let s = server().await;
+    let a = trader(&s, A).await;
+    let (_, before) = s.call(&a, "GET", "/v1/balance", Value::Null).await;
+    let acked = before["watermark"].clone();
+    s.parts.cut.cut();
+    let started = std::time::Instant::now();
+    let (status, v) = s
+        .call(&a, "POST", "/v1/orders", order(1, "buy", 9_900_000, 1))
+        .await;
+    assert_eq!(status, 503, "{v}");
+    assert_eq!(v["code"], "records_unavailable_pending", "{v}");
+    assert!(v.get("reply").is_none(), "no result is given: {v}");
+    assert!(
+        started.elapsed() >= Duration::from_secs(5),
+        "the answer waited for the bucket"
+    );
+    assert_eq!(v["watermark"], acked, "the last acknowledged position");
+    let (status, v) = s.call(&a, "GET", "/v1/balance", Value::Null).await;
+    assert_eq!(
+        (status, v["code"].clone()),
+        (503, json!("records_unavailable")),
+        "{v}"
+    );
+    s.parts.cut.mend();
+    until("the balance again", || async {
+        let (status, v) = s.call(&a, "GET", "/v1/balance", Value::Null).await;
+        (status == 200).then_some((status, v))
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn once_the_writer_stops_every_request_is_refused_as_stopped() {
+    let s = server().await;
+    let a = trader(&s, A).await;
+    connect(&env("FBX_TEST_DATABASE_URL"))
+        .await
+        .execute(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1",
+            &[&s.parts.role],
+        )
+        .await
+        .expect("the writer's sessions end");
+    s.call(&a, "POST", "/v1/orders", order(1, "buy", 9_900_000, 1))
+        .await;
+    let (_, v) = until("a stopped answer", || async {
+        let (status, v) = s.call(&a, "GET", "/v1/balance", Value::Null).await;
+        (status == 503 && v["code"] == "stopped").then_some((status, v))
+    })
+    .await;
+    assert_eq!(
+        v["message"], "the writer has stopped",
+        "no internal detail: {v}"
+    );
+}
+
+#[tokio::test]
+async fn history_pages_across_a_region_loss_recovery_and_an_orphaned_position_names_the_recovery_point()
+ {
+    let p = parts().await;
+    let db = JournalDb::connect(&p.journal_url, "first", LEASE)
+        .await
+        .expect("the lease is free");
+    let mut first = Writer::start(db, p.store.clone(), G1, now_micros())
+        .await
+        .expect("start");
+    first
+        .handle(fbx_server::Request::OpenAccount(A), now_micros(), None)
+        .await
+        .expect("open");
+    first
+        .handle(fbx_server::Request::Faucet(A, 0), now_micros(), None)
+        .await
+        .expect("faucet");
+    while first.acknowledged().map(|c| c.position) != Some(first.head()) {
+        first.archive().await.expect("archive");
+    }
+    let records: Vec<Record> = first.records().await.expect("records");
+    let last = records.last().expect("a record");
+    let parent = Checkpoint::new(last.position, last.hash().expect("a hash"));
+    let in_g1 = records.iter().filter(|r| r.account == Some(A)).count();
+    drop(first);
+    tokio::time::sleep(LEASE + Duration::from_millis(500)).await;
+    let mut db = JournalDb::connect(&p.journal_url, "recovery", LEASE)
+        .await
+        .expect("the lease is free");
+    let g2 = Generation::new(0x7a2c_4f3b_0c9e_5a8f_1b2c_3d4e_5f60_7182);
+    let (_, recovery) =
+        Chain::recover(g2, parent, Vec::new(), now_micros()).expect("a recovery record");
+    let recovery_seq = recovery.position.seq();
+    db.append(&[recovery]).await.expect("append");
+    drop(db);
+    tokio::time::sleep(LEASE + Duration::from_millis(500)).await;
+    let s = serve_on(p, Arc::new(SystemClock::with_health(HEALTHY))).await;
+    assert_eq!(s.generation, format!("{:032x}", g2.get()));
+    let a = s.key(A, Scope::Trade, &[]).await;
+    until("a placed order in the new generation", || async {
+        let (status, v) = s
+            .call(&a, "POST", "/v1/orders", order(1, "buy", 9_900_000, 1))
+            .await;
+        (status == 200).then_some((status, v))
+    })
+    .await;
+    let g1 = format!("{:032x}", G1.get());
+    let (status, page) = s
+        .call(
+            &a,
+            "GET",
+            &format!("/v1/history?from_gen={g1}&from_seq=1&limit={in_g1}"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(status, 200, "{page}");
+    assert_eq!(page["entries"].as_array().expect("entries").len(), in_g1);
+    assert_eq!(
+        page["next"],
+        json!({"gen": s.generation, "seq": recovery_seq}),
+        "the next position is the recovery's, in its generation"
+    );
+    let (status, page) = s
+        .call(
+            &a,
+            "GET",
+            &format!(
+                "/v1/history?from_gen={}&from_seq={recovery_seq}&limit=10",
+                s.generation
+            ),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(status, 200, "{page}");
+    assert!(
+        page["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .any(|e| e["kind"] == "order_accepted"),
+        "{page}"
+    );
+    let (status, v) = s
+        .call(
+            &a,
+            "GET",
+            &format!("/v1/history?from_gen={g1}&from_seq={recovery_seq}&limit=10"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(
+        (status, v["code"].clone()),
+        (409, json!("off_chain")),
+        "{v}"
+    );
+    assert_eq!(
+        v["recovery"],
+        json!({"gen": s.generation, "seq": recovery_seq}),
+        "{v}"
+    );
+}
+
+#[tokio::test]
+async fn a_request_carrying_an_op_is_refused_until_ops_are_journaled() {
+    let s = server().await;
+    let a = trader(&s, A).await;
+    let (_, placed) = s
+        .call(&a, "POST", "/v1/orders", order(1, "buy", 9_900_000, 2))
+        .await;
+    let id = placed["order"].as_u64().expect("an order id");
+    let (status, v) = s
+        .call(
+            &a,
+            "PATCH",
+            &format!("/v1/orders/{id}"),
+            json!({"price": 9_900_000, "lots": 1, "expected": 2, "op": 7}),
+        )
+        .await;
+    assert_eq!((status, v["code"].clone()), (400, json!("body")), "{v}");
+    let (status, v) = s
+        .call(&a, "DELETE", &format!("/v1/orders/{id}"), json!({"op": 8}))
+        .await;
+    assert_eq!((status, v["code"].clone()), (400, json!("body")), "{v}");
+}
+
+#[tokio::test]
+async fn the_peer_limit_stops_unknown_keys_before_the_key_database() {
+    let p = parts().await;
+    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+    let s = serve_on(p, clock).await;
+    let mut codes = Vec::new();
+    for i in 0..120_u64 {
+        let stranger = Key {
+            id: rand::rng().random(),
+            secret: [7; 32],
+        };
+        let (_, v) = s
+            .signed(&stranger, i + 1, "GET", "/v1/balance", &Value::Null)
+            .await;
+        codes.push(v["code"].as_str().unwrap_or_default().to_owned());
+    }
+    let keys = codes.iter().filter(|c| *c == "key").count();
+    let rate = codes.iter().filter(|c| *c == "rate").count();
+    assert_eq!(
+        (keys, rate),
+        (100, 20),
+        "100 a second from one address, on a still clock"
+    );
+}
+
+#[tokio::test]
+async fn a_key_never_shows_its_secret_when_printed() {
+    let s = server().await;
+    let key = s.key(A, Scope::Trade, &[]).await;
+    let found = s.keys.find(key.id).await.expect("find").expect("the key");
+    let printed = format!("{found:?}");
+    assert!(!printed.contains(&hex(&key.secret)), "{printed}");
+    assert!(!printed.contains(&format!("{:?}", key.secret)), "{printed}");
+}
+
+#[tokio::test]
+async fn history_at_its_end_has_no_next_and_numbers_outside_the_range_are_refused() {
+    let s = server().await;
+    let a = trader(&s, A).await;
+    let (status, page) = s
+        .call(
+            &a,
+            "GET",
+            &format!(
+                "/v1/history?from_gen={}&from_seq=100000&limit=5",
+                s.generation
+            ),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(status, 200, "{page}");
+    assert_eq!(page["entries"], json!([]));
+    assert!(page["next"].is_null(), "{page}");
+    for query in [
+        "from_seq=-1&limit=5",
+        "from_seq=1&limit=-5",
+        "from_seq=9007199254740992&limit=5",
+        "from_seq=1&limit=9007199254740992",
+    ] {
+        let (status, v) = s
+            .call(
+                &a,
+                "GET",
+                &format!("/v1/history?from_gen={}&{query}", s.generation),
+                Value::Null,
+            )
+            .await;
+        assert_eq!(
+            (status, v["code"].clone()),
+            (400, json!("range")),
+            "{query}: {v}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_journal_has_an_index_for_an_accounts_history() {
+    let s = server().await;
+    let defs: Vec<String> = connect(&s.parts.journal_admin)
+        .await
+        .query(
+            "SELECT indexdef FROM pg_indexes WHERE tablename = 'journal'",
+            &[],
+        )
+        .await
+        .expect("indexes")
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert!(defs.iter().any(|d| d.contains("account")), "{defs:?}");
+}
+
+#[tokio::test]
+async fn a_key_store_failure_is_answered_without_its_details() {
+    let s = server().await;
+    let a = trader(&s, A).await;
+    connect(&s.parts.identity_admin)
+        .await
+        .batch_execute("ALTER TABLE api_key RENAME TO api_key_gone")
+        .await
+        .expect("the key table goes");
+    let (status, v) = s.call(&a, "GET", "/v1/balance", Value::Null).await;
+    assert_eq!(
+        (status, v["code"].clone()),
+        (503, json!("unavailable")),
+        "{v}"
+    );
+    assert_eq!(v["message"], "the key store is unavailable", "{v}");
 }
