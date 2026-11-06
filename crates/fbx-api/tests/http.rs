@@ -1836,3 +1836,25 @@ async fn an_api_without_the_faucet_has_no_faucet_route() {
     let (status, _) = raw(&without, request).await;
     assert_eq!(status, 404, "without it, the route does not exist");
 }
+
+#[tokio::test]
+async fn a_write_the_journal_refuses_stops_the_api_naming_the_cause() {
+    let s = server().await;
+    let a = trader(&s, A).await;
+    connect(&s.parts.journal_admin)
+        .await
+        .batch_execute(&format!(
+            "REVOKE EXECUTE ON FUNCTION public.fbx_append(bigint, text[]) FROM {}",
+            s.parts.role
+        ))
+        .await
+        .expect("the writer may no longer append");
+    let (status, v) = s
+        .call(&a, "POST", "/v1/orders", order(1, "buy", 9_900_000, 1))
+        .await;
+    assert_eq!(status, 503, "{v}");
+    let cause = tokio::time::timeout(Duration::from_secs(10), s.app.stopped())
+        .await
+        .expect("the API stops");
+    assert!(cause.contains("fbx_append"), "{cause}");
+}

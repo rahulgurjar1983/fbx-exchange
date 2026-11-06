@@ -904,3 +904,98 @@ async fn a_lost_key_store_connection_stops_the_process_naming_it() {
     let stderr = x.exit().await;
     assert!(stderr.contains("FBX_KEYS_URL"), "{stderr}");
 }
+
+async fn falls_silent_after(upstream: String, answers: usize) -> SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port");
+    let addr = listener.local_addr().expect("an address");
+    tokio::spawn(async move {
+        while let Ok((inbound, _)) = listener.accept().await {
+            let upstream = upstream.clone();
+            tokio::spawn(async move {
+                let Ok(out) = tokio::net::TcpStream::connect(upstream).await else {
+                    return;
+                };
+                let (mut from_client, mut to_client) = inbound.into_split();
+                let (mut from_server, mut to_server) = out.into_split();
+                let silent = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let hushed = std::sync::Arc::clone(&silent);
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 8192];
+                    while let Ok(n) = from_client.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        if !hushed.load(std::sync::atomic::Ordering::SeqCst)
+                            && to_server.write_all(&buf[..n]).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                    std::future::pending::<()>().await;
+                });
+                let (mut frames, mut ready, mut buf) = (Vec::new(), 0, [0_u8; 8192]);
+                while let Ok(n) = from_server.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    frames.extend_from_slice(&buf[..n]);
+                    while frames.len() >= 5 {
+                        let len = u32::from_be_bytes([frames[1], frames[2], frames[3], frames[4]]);
+                        let whole = usize::try_from(len).expect("a length") + 1;
+                        if frames.len() < whole {
+                            break;
+                        }
+                        if frames[0] == b'Z' {
+                            ready += 1;
+                            if ready >= answers {
+                                silent.store(true, std::sync::atomic::Ordering::SeqCst);
+                            }
+                        }
+                        frames.drain(..whole);
+                    }
+                    if to_client.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+                std::future::pending::<()>().await;
+            });
+        }
+    });
+    addr
+}
+
+fn through(url: &str, proxy: SocketAddr) -> String {
+    let (head, rest) = url.rsplit_once('@').expect("credentials");
+    let (_, database) = rest.split_once('/').expect("a database");
+    format!("{head}@{proxy}/{database}")
+}
+
+fn host_port(url: &str) -> String {
+    let (_, rest) = url.rsplit_once('@').expect("credentials");
+    rest.split_once('/').expect("a database").0.to_owned()
+}
+
+#[tokio::test]
+async fn a_database_that_falls_silent_after_its_handshake_stops_the_start_naming_it() {
+    for (name, answers) in [
+        ("FBX_KEYS_URL", 1),
+        ("FBX_KEYS_URL", 2),
+        ("FBX_JOURNAL_URL", 1),
+    ] {
+        let tag: u64 = rand::rng().random();
+        let real = database(tag, "silent").await;
+        let proxy = falls_silent_after(host_port(&real), answers).await;
+        let url = through(&real, proxy);
+        let started = std::time::Instant::now();
+        let mut x = exchange_with(SYNCED, &[(name, url.as_str())]).await;
+        let stderr = x.exit().await;
+        assert!(stderr.contains(name), "{name} after {answers}: {stderr}");
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "{name} after {answers}: {:?}",
+            started.elapsed()
+        );
+    }
+}
