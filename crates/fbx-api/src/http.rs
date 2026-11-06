@@ -579,13 +579,13 @@ impl AppState {
         if self.commands.is_closed() {
             return Err(ApiError::stopped());
         }
-        if (self.mono)().saturating_sub(*self.beat.borrow()) > WEDGED {
-            return Err(Refusal::RecordsUnavailable.into());
-        }
         match *self.gate.borrow() {
-            Gate::Open => Ok(()),
-            Gate::Outage => Err(Refusal::RecordsUnavailable.into()),
             Gate::Stopped => Err(ApiError::stopped()),
+            Gate::Outage => Err(Refusal::RecordsUnavailable.into()),
+            Gate::Open if (self.mono)().saturating_sub(*self.beat.borrow()) > WEDGED => {
+                Err(Refusal::RecordsUnavailable.into())
+            }
+            Gate::Open => Ok(()),
         }
     }
 
