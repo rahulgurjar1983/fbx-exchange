@@ -67,6 +67,7 @@ const CHRONY_EVERY: Duration = Duration::from_millis(200);
 const CHRONY_PROBE_FOR: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const LEASE_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const INSTALL_TIMEOUT: Duration = Duration::from_secs(15);
 const FEED_EVERY: Duration = Duration::from_secs(1);
 const LAUNCH_WAIT_LOG: Duration = Duration::from_secs(10);
 
@@ -324,9 +325,9 @@ async fn connect(
             Err(e) => format!("{what}: the connection failed: {e}"),
         }
     });
-    client
-        .batch_execute(DATABASE_LIMITS)
+    tokio::time::timeout(CONNECT_TIMEOUT, client.batch_execute(DATABASE_LIMITS))
         .await
+        .map_err(|_e| format!("{what}: no answer in 5 s"))?
         .map_err(|e| format!("{what}: {e}"))?;
     Ok(client)
 }
@@ -372,8 +373,9 @@ async fn run() -> Result<(), String> {
     let store = SegmentStore::new(s3, &s.bucket).with_body_limit(bucket_attempt(s.lease));
     wait_for_trusted_clock(&clock).await;
     let mut keys_db = connect(&s.keys_url, "FBX_KEYS_URL", &mut watched).await?;
-    Keys::install(&mut keys_db)
+    tokio::time::timeout(INSTALL_TIMEOUT, Keys::install(&mut keys_db))
         .await
+        .map_err(|_e| "FBX_KEYS_URL: the key store's schema was not installed in 15 s".to_owned())?
         .map_err(|e| format!("FBX_KEYS_URL: {e}"))?;
     let api_journal = connect(&s.journal_url, "FBX_JOURNAL_URL", &mut watched).await?;
     let db = tokio::time::timeout(
