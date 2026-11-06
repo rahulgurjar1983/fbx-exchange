@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use axum::body::Bytes;
+use axum::extract::rejection::{PathRejection, QueryRejection};
 use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
@@ -36,6 +37,7 @@ pub const RECOVERY_SQL: &str = "SELECT seq, generation FROM journal \
     WHERE (line::jsonb ->> 'kind') = 'region_loss_recovery' \
     AND ((line::jsonb -> 'body' ->> 'parent_seq')::bigint) < $1 ORDER BY seq DESC LIMIT 1";
 const WEDGED: Duration = Duration::from_secs(5);
+const ANSWER_WAIT: Duration = Duration::from_secs(6);
 const SWEEP_EVERY: Duration = Duration::from_secs(1);
 const DAY_MICROS: u64 = 86_400_000_000;
 
@@ -239,7 +241,7 @@ async fn run<C: Clock, F: Feed>(
     (beat, mono): (watch::Sender<Duration>, Mono),
 ) {
     let mut tick = tokio::time::interval(TICK);
-    let mut pending: Vec<(Replier, Answer)> = Vec::new();
+    let mut pending: Vec<(Replier, Answer, bool)> = Vec::new();
     let mut stopped = false;
     loop {
         tokio::select! {
@@ -248,7 +250,7 @@ async fn run<C: Clock, F: Feed>(
                 match command {
                     _ if stopped => command.reply(Err(Fail::Stopped)),
                     Command::Write { request, reply } => match service.handle(request).await {
-                        Ok(handled) => pending.push((reply, write_answer(&handled))),
+                        Ok(handled) => pending.push((reply, write_answer(&handled), true)),
                         Err(refusal) => {
                             let _ = reply.send(Err(Fail::Refused(refusal)));
                         }
@@ -257,7 +259,7 @@ async fn run<C: Clock, F: Feed>(
                         let _ = reply.send(Err(Fail::Refused(Refusal::RecordsUnavailable)));
                     }
                     Command::Read { account, read, reply } => {
-                        pending.push((reply, read_answer(service.writer(), account, &read)));
+                        pending.push((reply, read_answer(service.writer(), account, &read), false));
                     }
                 }
             }
@@ -270,7 +272,7 @@ async fn run<C: Clock, F: Feed>(
         beat.send_replace(mono());
         stopped = stopped || service.writer().is_stopped();
         if stopped {
-            for (reply, _) in pending.drain(..) {
+            for (reply, _, _) in pending.drain(..) {
                 let _ = reply.send(Err(Fail::Stopped));
             }
             gate.send_replace(Gate::Stopped);
@@ -279,8 +281,12 @@ async fn run<C: Clock, F: Feed>(
         let acknowledged = service.writer().acknowledged().map(|c| c.position);
         acked.send_replace(acknowledged);
         if service.outage() {
-            for (reply, _) in pending.drain(..) {
-                let _ = reply.send(Err(Fail::Pending));
+            for (reply, _, wrote) in pending.drain(..) {
+                let _ = reply.send(Err(if wrote {
+                    Fail::Pending
+                } else {
+                    Fail::Refused(Refusal::RecordsUnavailable)
+                }));
             }
             gate.send_replace(Gate::Outage);
             continue;
@@ -292,9 +298,9 @@ async fn run<C: Clock, F: Feed>(
         gate.send_replace(Gate::Open);
         let (ready, waiting): (Vec<_>, Vec<_>) = pending
             .into_iter()
-            .partition(|(_, a)| service.is_acknowledged(a.watermark));
+            .partition(|(_, a, _)| service.is_acknowledged(a.watermark));
         pending = waiting;
-        for (reply, answer) in ready {
+        for (reply, answer, _) in ready {
             let _ = reply.send(Ok(answer));
         }
     }
@@ -551,13 +557,22 @@ impl AppState {
         (a.status, Json(body)).into_response()
     }
 
-    async fn send(&self, command: impl FnOnce(Replier) -> Command) -> Result<Answer, Fail> {
+    async fn send(
+        &self,
+        command: impl FnOnce(Replier) -> Command,
+        late: Fail,
+    ) -> Result<Answer, Fail> {
         let (tx, rx) = oneshot::channel();
-        self.commands
-            .send(command(tx))
+        let asked = async {
+            self.commands
+                .send(command(tx))
+                .await
+                .map_err(|_e| Fail::Stopped)?;
+            rx.await.map_err(|_e| Fail::Stopped)?
+        };
+        tokio::time::timeout(ANSWER_WAIT, asked)
             .await
-            .map_err(|_e| Fail::Stopped)?;
-        rx.await.map_err(|_e| Fail::Stopped)?
+            .unwrap_or(Err(late))
     }
 
     fn gate(&self) -> Result<(), ApiError> {
@@ -575,7 +590,8 @@ impl AppState {
     }
 
     async fn write(&self, request: Request) -> Result<Answer, Fail> {
-        self.send(|reply| Command::Write { request, reply }).await
+        self.send(|reply| Command::Write { request, reply }, Fail::Pending)
+            .await
     }
 
     fn take_token(&self, account: AccountId) -> bool {
@@ -770,8 +786,8 @@ type Shared = State<Arc<AppState>>;
 type Peer = ConnectInfo<SocketAddr>;
 
 async fn markets(State(st): Shared) -> Response {
-    if st.commands.is_closed() || matches!(*st.gate.borrow(), Gate::Stopped) {
-        return st.error(ApiError::stopped());
+    if let Err(e) = st.gate() {
+        return st.error(e);
     }
     let body = json!({
         "market": "BTC/USDT",
@@ -787,12 +803,18 @@ async fn markets(State(st): Shared) -> Response {
 }
 
 async fn read(st: &AppState, account: AccountId, read: Read) -> Response {
+    if let Err(e) = st.gate() {
+        return st.error(e);
+    }
     match st
-        .send(|reply| Command::Read {
-            account,
-            read,
-            reply,
-        })
+        .send(
+            |reply| Command::Read {
+                account,
+                read,
+                reply,
+            },
+            Fail::Refused(Refusal::RecordsUnavailable),
+        )
         .await
     {
         Ok(a) => st.answer(a),
@@ -839,6 +861,9 @@ async fn write(st: &AppState, request: Result<Request, ApiError>) -> Response {
         Ok(r) => r,
         Err(e) => return st.error(e),
     };
+    if let Err(e) = st.gate() {
+        return st.error(e);
+    }
     match st.write(request).await {
         Ok(a) => st.answer(a),
         Err(r) => st.error(r.into()),
@@ -960,7 +985,7 @@ async fn place(
 async fn modify(
     State(st): Shared,
     ConnectInfo(peer): Peer,
-    Path(id): Path<String>,
+    id: Result<Path<String>, PathRejection>,
     method: Method,
     uri: Uri,
     headers: HeaderMap,
@@ -972,6 +997,9 @@ async fn modify(
     {
         Ok(a) => a,
         Err(e) => return st.error(e),
+    };
+    let Ok(Path(id)) = id else {
+        return st.error(SignError::Target.into());
     };
     let request = (|| {
         let v = parse_json(&body)?;
@@ -990,7 +1018,7 @@ async fn modify(
 async fn cancel(
     State(st): Shared,
     ConnectInfo(peer): Peer,
-    Path(id): Path<String>,
+    id: Result<Path<String>, PathRejection>,
     method: Method,
     uri: Uri,
     headers: HeaderMap,
@@ -1002,6 +1030,9 @@ async fn cancel(
     {
         Ok(a) => a,
         Err(e) => return st.error(e),
+    };
+    let Ok(Path(id)) = id else {
+        return st.error(SignError::Target.into());
     };
     let request = optional_json(&body)
         .and_then(|v| no_op(&v))
@@ -1055,7 +1086,7 @@ async fn faucet(
 async fn history(
     State(st): Shared,
     ConnectInfo(peer): Peer,
-    Query(q): Query<HashMap<String, String>>,
+    query: Result<Query<HashMap<String, String>>, QueryRejection>,
     method: Method,
     uri: Uri,
     headers: HeaderMap,
@@ -1067,6 +1098,9 @@ async fn history(
     {
         Ok(a) => a,
         Err(e) => return st.error(e),
+    };
+    let Ok(Query(q)) = query else {
+        return st.error(SignError::Target.into());
     };
     match history_page(&st, account, &q).await {
         Ok(v) => (StatusCode::OK, Json(v)).into_response(),
