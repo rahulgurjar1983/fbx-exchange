@@ -323,14 +323,17 @@ impl<C: Clock, F: Feed> Service<C, F> {
         self.clock.health().is_fault()
     }
 
-    /// The reference price now (spec 1 rule 3).
+    /// The reference price now (spec 1 rule 3). While the clock is in a fault, "now" is the
+    /// time the service places from its last trusted reading, not the faulty clock's; with no
+    /// trusted reading there is none.
     #[must_use]
     pub fn reference(&self) -> Option<Price> {
-        reference(
-            self.writer.last_clear(),
-            self.feed.latest(),
-            self.clock.now(),
-        )
+        let now = if self.clock_fault() {
+            UtcMicros::new(self.wall_now(self.clock.monotonic())?)
+        } else {
+            self.clock.now()
+        };
+        reference(self.writer.last_clear(), self.feed.latest(), now)
     }
 
     /// The last archive and snapshot failures.
