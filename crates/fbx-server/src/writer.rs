@@ -506,9 +506,9 @@ impl Writer {
 
     async fn journal(&mut self, now: UtcMicros, body: Body) -> Result<Position, WriterError> {
         self.running()?;
-        self.stopped = true;
         let mut tx = Tx::new(self.chain.clone(), now);
         let position = tx.push(None, body)?;
+        self.stopped = true;
         self.commit(tx).await?;
         self.stopped = false;
         Ok(position)

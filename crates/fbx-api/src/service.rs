@@ -360,10 +360,23 @@ impl<C: Clock, F: Feed> Service<C, F> {
     }
 
     fn read(&self) -> Reading {
+        let wall = self.clock.now();
+        let mono = self.clock.monotonic();
+        let health = self.clock.health();
+        if wall.get() <= MAX_JSON_INT {
+            return Reading { wall, mono, health };
+        }
+        let placed = self
+            .wall_now(mono)
+            .unwrap_or(MAX_JSON_INT)
+            .min(MAX_JSON_INT);
         Reading {
-            wall: self.clock.now(),
-            mono: self.clock.monotonic(),
-            health: self.clock.health(),
+            wall: UtcMicros::new(placed),
+            mono,
+            health: ClockHealth {
+                synced: false,
+                ..health
+            },
         }
     }
 
@@ -540,8 +553,8 @@ impl<C: Clock, F: Feed> Service<C, F> {
         if let Some(reason) = skip {
             self.skip(now.wall, &[scheduled], reason).await?;
         } else {
-            let frozen = reference(self.writer.last_clear(), self.feed.latest(), now.wall);
             let sealed_at = self.stamp(now.wall);
+            let frozen = reference(self.writer.last_clear(), self.feed.latest(), sealed_at);
             self.writer.seal(scheduled, sealed_at, frozen).await?;
             let after = self.read();
             self.observe(&after);
