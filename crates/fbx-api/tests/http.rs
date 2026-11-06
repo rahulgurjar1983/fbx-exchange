@@ -118,8 +118,8 @@ struct Cut {
     blocked: Arc<AtomicBool>,
     stalled: Arc<AtomicBool>,
     quiet: tokio::sync::watch::Sender<bool>,
-    delay: tokio::sync::watch::Sender<Duration>,
-    forwarded: Arc<std::sync::atomic::AtomicUsize>,
+    arrived: Arc<std::sync::atomic::AtomicUsize>,
+    hold: tokio::sync::watch::Sender<bool>,
     links: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
 }
 
@@ -133,10 +133,10 @@ impl Cut {
         let stalled = Arc::new(AtomicBool::new(false));
         let links: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>> = Arc::default();
         let quiet = tokio::sync::watch::Sender::new(false);
-        let delay = tokio::sync::watch::Sender::new(Duration::ZERO);
-        let lagging = delay.clone();
-        let forwarded: Arc<std::sync::atomic::AtomicUsize> = Arc::default();
-        let counted = Arc::clone(&forwarded);
+        let arrived: Arc<std::sync::atomic::AtomicUsize> = Arc::default();
+        let seen = Arc::clone(&arrived);
+        let pause = tokio::sync::watch::Sender::new(false);
+        let holding = pause.clone();
         let (c, s, l, q) = (
             Arc::clone(&blocked),
             Arc::clone(&stalled),
@@ -155,12 +155,11 @@ impl Cut {
                 }
                 let upstream = upstream.clone();
                 let mut hushed = q.subscribe();
-                let lag = lagging.subscribe();
-                let count = Arc::clone(&counted);
+                let gate = (Arc::clone(&seen), holding.subscribe());
                 let link = tokio::spawn(async move {
                     if let Ok(mut out) = tokio::net::TcpStream::connect(upstream).await {
                         tokio::select! {
-                            () = forward(&mut inbound, &mut out, lag, count) => {}
+                            () = forward(&mut inbound, &mut out, gate) => {}
                             _ = hushed.wait_for(|q| *q) => {}
                         }
                         let silent = *hushed.borrow();
@@ -177,18 +176,18 @@ impl Cut {
             blocked,
             stalled,
             quiet,
-            delay,
-            forwarded,
+            arrived,
+            hold: pause,
             links,
         }
     }
 
-    fn forwarded(&self) -> usize {
-        self.forwarded.load(Ordering::SeqCst)
+    fn arrived(&self) -> usize {
+        self.arrived.load(Ordering::SeqCst)
     }
 
-    fn slow(&self, by: Duration) {
-        self.delay.send_replace(by);
+    fn hold(&self, held: bool) {
+        self.hold.send_replace(held);
     }
 
     fn silence(&self) {
@@ -217,8 +216,10 @@ impl Cut {
 async fn forward(
     inbound: &mut tokio::net::TcpStream,
     out: &mut tokio::net::TcpStream,
-    lag: tokio::sync::watch::Receiver<Duration>,
-    count: Arc<std::sync::atomic::AtomicUsize>,
+    (seen, mut paused): (
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::sync::watch::Receiver<bool>,
+    ),
 ) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let (mut from_client, mut to_client) = inbound.split();
@@ -229,13 +230,12 @@ async fn forward(
             if n == 0 {
                 break;
             }
-            let wait = *lag.borrow();
-            tokio::time::sleep(wait).await;
+            seen.fetch_add(1, Ordering::SeqCst);
+            let _ = paused.wait_for(|h| !*h).await;
             let Some(chunk) = buf.get(..n) else { break };
             if to_server.write_all(chunk).await.is_err() {
                 break;
             }
-            count.fetch_add(1, Ordering::SeqCst);
         }
     };
     let down = tokio::io::copy(&mut from_server, &mut to_client);
@@ -1757,13 +1757,13 @@ async fn lapse_while_reading(target: impl FnOnce(&Server) -> String) -> (u16, Va
     let s = Arc::new(serve_on(p, Arc::new(SystemClock::with_health(HEALTHY))).await);
     let key = trader(&s, A).await;
     let target = target(&s);
-    pg.slow(Duration::from_millis(700));
-    let before = pg.forwarded();
+    pg.hold(true);
+    let before = pg.arrived();
     let asking = Arc::clone(&s);
     let page = tokio::spawn(async move { asking.call(&key, "GET", &target, Value::Null).await });
     until(
-        "the page is past its first gate, reading the journal",
-        || async { (pg.forwarded() > before).then_some((0, Value::Null)) },
+        "the page is past its first gate, its journal query held",
+        || async { (pg.arrived() > before).then_some((0, Value::Null)) },
     )
     .await;
     connect(&s.parts.journal_admin)
@@ -1783,6 +1783,7 @@ async fn lapse_while_reading(target: impl FnOnce(&Server) -> String) -> (u16, Va
         (status == 503 && v["code"] == "stopped").then_some((status, v))
     })
     .await;
+    pg.hold(false);
     page.await.expect("the page task")
 }
 
