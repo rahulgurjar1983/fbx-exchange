@@ -231,7 +231,9 @@ impl<C: Clock, F: Feed> Service<C, F> {
     /// a fault (read now, not at the last step), every request but a cancel or cancel-all while
     /// missed times are still being journaled, numbers the journal cannot hold, and anything once the writer has
     /// stopped. A scheduled time already passed is sealed first, so a request never joins a
-    /// batch whose time has gone.
+    /// batch whose time has gone; the reading taken after that seal then decides the request, so
+    /// a fault or outage that began during it refuses the request and the price it cleared at is
+    /// the reference.
     pub async fn handle(&mut self, request: Request) -> Result<Handled, Refusal> {
         let failed = |e: WriterError| Refusal::Failed(e.to_string());
         self.last_stamp = UtcMicros::new(0);
@@ -245,15 +247,19 @@ impl<C: Clock, F: Feed> Service<C, F> {
             return Err(Refusal::Clock);
         }
         let cancel = matches!(request, Request::Cancel { .. } | Request::CancelAll(_));
-        if matches!(
-            self.seal(&r, false).await.map_err(failed)?,
-            Progress::Behind
-        ) && !cancel
-        {
-            return Err(Refusal::Opening);
+        let now = match self.seal(&r, false).await.map_err(failed)? {
+            Progress::Done(now) => now,
+            Progress::Behind if !cancel => return Err(Refusal::Opening),
+            Progress::Behind | Progress::Idle => r,
+        };
+        if self.outage_at(now.mono) {
+            return Err(Refusal::RecordsUnavailable);
         }
-        let reference = reference(self.writer.last_clear(), self.feed.latest(), r.wall);
-        let at = self.stamp(r.wall);
+        if now.fault() && matches!(request, Request::Place(_) | Request::Modify { .. }) {
+            return Err(Refusal::Clock);
+        }
+        let at = self.stamp(now.wall);
+        let reference = reference(self.writer.last_clear(), self.feed.latest(), at);
         match self.writer.handle(request, at, reference).await {
             Ok(handled) => {
                 self.wrote();
@@ -490,6 +496,7 @@ impl<C: Clock, F: Feed> Service<C, F> {
         } else {
             None
         };
+        let mut newest = now;
         if let Some(reason) = skip {
             self.skip(now.wall, &[scheduled], reason).await?;
         } else {
@@ -502,10 +509,11 @@ impl<C: Clock, F: Feed> Service<C, F> {
             let executed = self.stamp(after.wall);
             self.writer.outcome(executed).await?;
             self.wrote();
+            newest = after;
         }
         self.next_seal = Some(latest.saturating_add(interval));
         self.prune();
-        Ok(Progress::Done(now))
+        Ok(Progress::Done(newest))
     }
 
     async fn skip(
