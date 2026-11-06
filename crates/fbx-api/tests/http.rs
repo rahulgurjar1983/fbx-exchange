@@ -784,6 +784,34 @@ async fn once_the_writer_stops_every_request_is_refused_as_stopped() {
     );
 }
 
+#[tokio::test]
+async fn a_stopped_writer_still_answers_stopped_long_after() {
+    let s = server().await;
+    let a = trader(&s, A).await;
+    connect(&env("FBX_TEST_DATABASE_URL"))
+        .await
+        .execute(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1",
+            &[&s.parts.role],
+        )
+        .await
+        .expect("the writer's sessions end");
+    s.call(&a, "POST", "/v1/orders", order(1, "buy", 9_900_000, 1))
+        .await;
+    until("a stopped answer", || async {
+        let (status, v) = s.call(&a, "GET", "/v1/balance", Value::Null).await;
+        (status == 503 && v["code"] == "stopped").then_some((status, v))
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(5_500)).await;
+    let (status, v) = s.call(&a, "GET", "/v1/balance", Value::Null).await;
+    assert_eq!(
+        (status, v["code"].clone()),
+        (503, json!("stopped")),
+        "a stop is not a records outage, however long ago: {v}"
+    );
+}
+
 struct Recovered {
     s: Server,
     a: Key,
