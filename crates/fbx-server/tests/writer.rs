@@ -1425,3 +1425,19 @@ async fn a_snapshot_at_a_time_no_record_can_hold_is_refused_and_the_writer_runs_
         Reply::Done
     );
 }
+
+#[tokio::test]
+async fn a_writer_knows_when_its_lease_may_have_lapsed() {
+    let w = world().await;
+    let mut first = w.start("a").await;
+    assert!(first.lease_valid(), "just renewed");
+    tokio::time::sleep(PAST_LEASE).await;
+    assert!(
+        !first.lease_valid(),
+        "not renewed for longer than the lease"
+    );
+    first
+        .renew()
+        .await
+        .expect_err("another may hold it now; this writer stops");
+}

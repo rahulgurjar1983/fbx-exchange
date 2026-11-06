@@ -747,9 +747,14 @@ async fn once_the_writer_stops_every_request_is_refused_as_stopped() {
     );
 }
 
-#[tokio::test]
-async fn history_pages_across_a_region_loss_recovery_and_an_orphaned_position_names_the_recovery_point()
- {
+struct Recovered {
+    s: Server,
+    a: Key,
+    in_g1: usize,
+    recovery_seq: u64,
+}
+
+async fn recovered() -> Recovered {
     let p = parts().await;
     let db = JournalDb::connect(&p.journal_url, "first", LEASE)
         .await
@@ -794,6 +799,23 @@ async fn history_pages_across_a_region_loss_recovery_and_an_orphaned_position_na
         (status == 200).then_some((status, v))
     })
     .await;
+    Recovered {
+        s,
+        a,
+        in_g1,
+        recovery_seq,
+    }
+}
+
+#[tokio::test]
+async fn history_pages_across_a_region_loss_recovery_and_an_orphaned_position_names_the_recovery_point()
+ {
+    let Recovered {
+        s,
+        a,
+        in_g1,
+        recovery_seq,
+    } = recovered().await;
     let g1 = format!("{:032x}", G1.get());
     let (status, page) = s
         .call(
@@ -847,6 +869,23 @@ async fn history_pages_across_a_region_loss_recovery_and_an_orphaned_position_na
         v["recovery"],
         json!({"gen": s.generation, "seq": recovery_seq}),
         "{v}"
+    );
+    let (status, v) = s
+        .call(
+            &a,
+            "GET",
+            &format!("/v1/history?from_gen={g1}&from_seq=999999&limit=10"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(
+        (status, v["code"].clone()),
+        (409, json!("off_chain")),
+        "a position of the old generation past the recovered tail is orphaned too: {v}"
+    );
+    assert_eq!(
+        v["recovery"],
+        json!({"gen": s.generation, "seq": recovery_seq})
     );
 }
 
@@ -981,4 +1020,142 @@ async fn a_key_store_failure_is_answered_without_its_details() {
         "{v}"
     );
     assert_eq!(v["message"], "the key store is unavailable", "{v}");
+}
+
+async fn raw(s: &Server, request: &str) -> (u16, Value) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(s.addr)
+        .await
+        .expect("connects");
+    stream.write_all(request.as_bytes()).await.expect("writes");
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).await.expect("reads");
+    let text = String::from_utf8_lossy(&answer).into_owned();
+    let status = text
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0);
+    let body = text
+        .split_once("\r\n\r\n")
+        .and_then(|(_, b)| serde_json::from_str(b).ok())
+        .unwrap_or(Value::Null);
+    (status, body)
+}
+
+fn signed_headers(s: &Server, key: &Key, nonce: u64, method: &str, target: &str) -> String {
+    let ts = now_millis();
+    let sig = sign(&key.secret, &s.generation, ts, nonce, method, target, b"");
+    format!(
+        "fbx-key: {}\r\nfbx-generation: {}\r\nfbx-timestamp: {ts}\r\nfbx-nonce: {nonce}\r\nfbx-signature: {sig}\r\n",
+        hex(&key.id),
+        s.generation
+    )
+}
+
+#[tokio::test]
+async fn ambiguous_framing_and_a_repeated_header_are_refused() {
+    let s = server().await;
+    let a = trader(&s, A).await;
+    let h = signed_headers(&s, &a, 2_000_001, "GET", "/v1/balance");
+    let (status, v) = raw(
+        &s,
+        &format!("GET /v1/balance HTTP/1.1\r\nHost: x\r\n{h}Content-Length: 0\r\nContent-Length: 5\r\nConnection: close\r\n\r\n"),
+    )
+    .await;
+    assert!(
+        status == 400 && (v.is_null() || v["code"] == "framing"),
+        "two Content-Length headers that differ: {status} {v}"
+    );
+    let h = signed_headers(&s, &a, 2_000_002, "GET", "/v1/balance");
+    let (status, v) = raw(
+        &s,
+        &format!(
+            "GET /v1/balance HTTP/1.1\r\nHost: x\r\n{h}fbx-key: {}\r\nConnection: close\r\n\r\n",
+            hex(&a.id)
+        ),
+    )
+    .await;
+    assert_eq!(
+        (status, v["code"].clone()),
+        (401, json!("header")),
+        "a repeated key header: {v}"
+    );
+    let (status, v) = s.call(&a, "DELETE", "/v1/orders", json!({"op": 9})).await;
+    assert_eq!(
+        (status, v["code"].clone()),
+        (400, json!("body")),
+        "cancel-all with an op: {v}"
+    );
+}
+
+#[tokio::test]
+async fn a_body_that_is_not_an_object_or_a_number_out_of_range_is_refused() {
+    let s = server().await;
+    let a = trader(&s, A).await;
+    let (_, placed) = s
+        .call(&a, "POST", "/v1/orders", order(1, "buy", 9_900_000, 1))
+        .await;
+    let id = placed["order"].as_u64().expect("an order id");
+    for body in [json!([]), json!("x"), json!(5)] {
+        let (status, v) = s
+            .call(&a, "DELETE", &format!("/v1/orders/{id}"), body.clone())
+            .await;
+        assert_eq!(
+            (status, v["code"].clone()),
+            (400, json!("body")),
+            "{body}: {v}"
+        );
+        let (status, v) = s.call(&a, "DELETE", "/v1/orders", body.clone()).await;
+        assert_eq!(
+            (status, v["code"].clone()),
+            (400, json!("body")),
+            "{body}: {v}"
+        );
+    }
+    for price in [json!(-1), json!(1.5)] {
+        let (status, v) = s
+            .call(
+                &a,
+                "POST",
+                "/v1/orders",
+                json!({"client_id": 2, "side": "buy", "price": price, "lots": 1, "tif": "gtc"}),
+            )
+            .await;
+        assert_eq!(
+            (status, v["code"].clone()),
+            (400, json!("range")),
+            "{price}: {v}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn history_refuses_a_generation_that_is_not_32_hex_and_the_recovery_lookup_is_indexed() {
+    let s = server().await;
+    let a = trader(&s, A).await;
+    let (status, v) = s
+        .call(
+            &a,
+            "GET",
+            "/v1/history?from_gen=zz&from_seq=1&limit=5",
+            Value::Null,
+        )
+        .await;
+    assert_eq!((status, v["code"].clone()), (400, json!("range")), "{v}");
+    let defs: Vec<String> = connect(&s.parts.journal_admin)
+        .await
+        .query(
+            "SELECT indexdef FROM pg_indexes WHERE tablename = 'journal'",
+            &[],
+        )
+        .await
+        .expect("indexes")
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert!(
+        defs.iter().any(|d| d.contains("region_loss_recovery")),
+        "{defs:?}"
+    );
 }
