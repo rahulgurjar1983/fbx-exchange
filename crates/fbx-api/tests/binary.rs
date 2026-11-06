@@ -1260,3 +1260,36 @@ async fn install_refuses_a_writer_role_it_did_not_make() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[tokio::test]
+async fn check_feed_prints_one_quote_from_a_trusted_feed_and_fails_on_an_untrusted_one() {
+    let (feed_url, ca) = feed().await;
+    let dir = tempfile::tempdir().expect("a directory");
+    let ca = write(dir.path(), "feed-ca.pem", &ca);
+    let ok = Command::new(env!("CARGO_BIN_EXE_fbx-exchange"))
+        .arg("check-feed")
+        .env_clear()
+        .env("FBX_FEED_URL", &feed_url)
+        .env("FBX_FEED_CA", &ca)
+        .output()
+        .await
+        .expect("the binary runs");
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let mid = parse_ticker(ticker_now().as_bytes())
+        .expect("the served ticker parses")
+        .mid;
+    let out = String::from_utf8_lossy(&ok.stdout);
+    assert!(out.starts_with(&format!("mid {} ", mid.ticks())), "{out}");
+    let untrusted = Command::new(env!("CARGO_BIN_EXE_fbx-exchange"))
+        .arg("check-feed")
+        .env_clear()
+        .env("FBX_FEED_URL", &feed_url)
+        .output()
+        .await
+        .expect("the binary runs");
+    assert!(!untrusted.status.success());
+}
