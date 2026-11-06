@@ -26,15 +26,6 @@ trap cleanup EXIT
 "$root/deploy/make-secrets.sh" "$FBX_SECRETS" >/dev/null
 "${compose[@]}" up -d --build --quiet-pull
 
-status=""
-for _ in $(seq 1 120); do
-  status="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port/v1/markets" || true)"
-  [ "$status" = 200 ] && break
-  sleep 1
-done
-[ "$status" = 200 ] || { echo "FAIL: /v1/markets answered '$status' after 120 s" >&2; exit 1; }
-echo "PASS: /v1/markets answers 200"
-
 journal() {
   "${compose[@]}" exec -T postgres psql -U postgres -d journal -tAc "$1"
 }
@@ -44,21 +35,50 @@ feed="$("${compose[@]}" run --rm --no-deps -T exchange check-feed)" \
 echo "PASS: the image reads the live Coinbase ticker over verified TLS: $feed"
 
 error_ns=""
-for _ in $(seq 1 60); do
-  error_ns="$(journal "SELECT line::json->'body'->>'error_ns' FROM journal WHERE line LIKE '%\"kind\":\"clock_sample\"%' ORDER BY seq DESC LIMIT 1")"
+for _ in $(seq 1 120); do
+  line="$("${compose[@]}" exec -T chrony chronyc -n -c tracking 2>/dev/null || true)"
+  error_ns="$(python3 - "$line" <<'PY'
+import sys
+f = sys.argv[1].strip().split(",")
+if len(f) != 14 or f[13] == "Not synchronised":
+    sys.exit(0)
+ns = lambda s: round(abs(float(s)) * 1e9)
+print(ns(f[4]) + ns(f[11]) + (ns(f[10]) + 1) // 2)
+PY
+)"
   [ -n "$error_ns" ] && break
   sleep 1
 done
-[ -n "$error_ns" ] || { echo "FAIL: no clock sample in 60 s; the server could not read chrony" >&2; exit 1; }
-echo "PASS: the server journals chrony's own error bound: ${error_ns} ns"
+[ -n "$error_ns" ] || { echo "FAIL: chrony did not synchronise in 120 s" >&2; exit 1; }
+echo "PASS: chrony synchronised; its error bound is ${error_ns} ns"
 
-sleep 30
-error_ns="$(journal "SELECT line::json->'body'->>'error_ns' FROM journal WHERE line LIKE '%\"kind\":\"clock_sample\"%' ORDER BY seq DESC LIMIT 1")"
-seals="$(journal "SELECT count(*) FROM journal WHERE line LIKE '%\"kind\":\"seal\"%'")"
+status=""
 if [ "$error_ns" -le 1000000 ]; then
-  [ "$seals" -ge 1 ] || { echo "FAIL: chrony's error is ${error_ns} ns, within 1 ms, but nothing sealed" >&2; exit 1; }
-  echo "PASS: the clock is trusted (${error_ns} ns) and the server sealed $seals batches"
+  for _ in $(seq 1 120); do
+    status="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port/v1/markets" || true)"
+    [ "$status" = 200 ] && break
+    sleep 1
+  done
+  [ "$status" = 200 ] || { echo "FAIL: the clock is trusted but /v1/markets answered '$status'" >&2; exit 1; }
+  seals=0
+  for _ in $(seq 1 60); do
+    seals="$(journal "SELECT count(*) FROM journal WHERE line LIKE '%\"kind\":\"seal\"%'")"
+    [ "$seals" -ge 1 ] && break
+    sleep 1
+  done
+  [ "$seals" -ge 1 ] || { echo "FAIL: the clock is trusted but nothing sealed in 60 s" >&2; exit 1; }
+  echo "PASS: on a trusted clock the front answers and the server seals ($seals batches)"
 else
-  [ "$seals" -eq 0 ] || { echo "FAIL: chrony's error is ${error_ns} ns, over 1 ms, yet $seals batches sealed" >&2; exit 1; }
-  echo "PASS: the clock is over 1 ms (${error_ns} ns), so the server sealed nothing (spec 1 Records 7)"
+  waited=""
+  for _ in $(seq 1 60); do
+    waited="$("${compose[@]}" logs --no-color exchange 2>&1 | grep -c launch_waits_for_trusted_clock || true)"
+    [ "$waited" -ge 1 ] && break
+    sleep 1
+  done
+  [ "$waited" -ge 1 ] || { echo "FAIL: the clock is over 1 ms but the server did not say it waits" >&2; exit 1; }
+  records="$(journal "SELECT count(*) FROM journal")"
+  [ "$records" -eq 0 ] || { echo "FAIL: the clock is over 1 ms yet the journal holds $records records" >&2; exit 1; }
+  status="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port/v1/markets" || true)"
+  [ "$status" = 502 ] || { echo "FAIL: the front should have nothing behind it yet, but answered '$status'" >&2; exit 1; }
+  echo "PASS: on a clock over 1 ms the server waits to launch, writes nothing, and the front answers 502 (spec 1 Records 7)"
 fi
