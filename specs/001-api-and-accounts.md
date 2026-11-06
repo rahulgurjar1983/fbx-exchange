@@ -56,8 +56,11 @@ milestone 3.
 5. **Transport.** Everything is TLS except on one machine, where `fbx-api` listens only on the
    loopback interface and the cookie may drop `Secure`; it refuses to start with plain HTTP on
    any other interface.
-6. **The client's address.** On one machine it is the socket peer, and `X-Forwarded-For` is
-   ignored. On AWS the only trusted hop is the load balancer, which appends the peer it saw to
+6. **The client's address.** On one machine the only trusted hop is the front on that machine,
+   which reaches `fbx-api` over loopback and appends the peer it saw to `X-Forwarded-For`: a
+   request from loopback takes the last entry of that header, and one without it is local, with
+   the loopback address; a malformed entry is refused 401 `header`. A request from anywhere else
+   cannot arrive, because `fbx-api` listens only on loopback. On AWS the only trusted hop is the load balancer, which appends the peer it saw to
    `X-Forwarded-For`; `fbx-api` takes the last entry of a request from the load balancer's
    ranges, refuses (400) one from those ranges with a missing or malformed header, and ignores
    the header from any other peer. An address is kept in canonical form: IPv4 dotted decimal,
