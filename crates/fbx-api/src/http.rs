@@ -28,6 +28,15 @@ use crate::signing::{self, Headers, SignError};
 const TICK: Duration = Duration::from_millis(50);
 const PAGE_MAX: u64 = 1_000;
 const BUCKETS_BEFORE_SWEEP: usize = 10_000;
+/// The query behind an account's history page: its records in a range of positions.
+pub const HISTORY_SQL: &str = "SELECT seq, line FROM journal WHERE seq >= $1 AND seq <= $2 \
+    AND (line::jsonb ->> 'account') = $3 ORDER BY seq LIMIT $4";
+/// The query that finds the last region-loss recovery whose parent is before a position.
+pub const RECOVERY_SQL: &str = "SELECT seq, generation FROM journal \
+    WHERE (line::jsonb ->> 'kind') = 'region_loss_recovery' \
+    AND ((line::jsonb -> 'body' ->> 'parent_seq')::bigint) < $1 ORDER BY seq DESC LIMIT 1";
+const WEDGED: Duration = Duration::from_secs(5);
+const SWEEP_EVERY: Duration = Duration::from_secs(1);
 const DAY_MICROS: u64 = 86_400_000_000;
 
 /// The API's settings.
@@ -70,13 +79,14 @@ struct AppState {
     commands: mpsc::Sender<Command>,
     acknowledged: watch::Receiver<Option<Position>>,
     gate: watch::Receiver<Gate>,
+    beat: watch::Receiver<Duration>,
     mono: Mono,
-    peers: Mutex<HashMap<IpAddr, Bucket>>,
+    peers: Mutex<Buckets<IpAddr>>,
     keys: Keys,
     journal: Client,
     generation: String,
     seal_interval_ms: u64,
-    rate: Mutex<HashMap<AccountId, Bucket>>,
+    rate: Mutex<Buckets<AccountId>>,
     config: AppConfig,
 }
 
@@ -127,26 +137,35 @@ impl App {
     {
         let generation = format!("{:032x}", writer.head().generation().get());
         let (commands, rx) = mpsc::channel(1_024);
-        let (ack_tx, acknowledged) = watch::channel(None);
-        let (gate_tx, gate) = watch::channel(Gate::Open);
         let ticks = Arc::clone(&clock);
         let mono: Mono = Arc::new(move || ticks.monotonic());
         let seal_interval_ms =
             u64::try_from(service.seal_interval.as_millis()).expect("a seal interval in range");
         let service = Service::new(writer, clock, feed, service);
-        tokio::spawn(run(service, rx, ack_tx, gate_tx));
+        let (ack_tx, acknowledged) =
+            watch::channel(service.writer().acknowledged().map(|c| c.position));
+        let (gate_tx, gate) = watch::channel(gate_of(&service));
+        let (beat_tx, beat) = watch::channel(mono());
+        tokio::spawn(run(
+            service,
+            rx,
+            ack_tx,
+            gate_tx,
+            (beat_tx, Arc::clone(&mono)),
+        ));
         Self {
             state: Arc::new(AppState {
                 commands,
                 acknowledged,
                 gate,
+                beat,
                 mono,
-                peers: Mutex::new(HashMap::new()),
+                peers: Mutex::new(Buckets::default()),
                 keys,
                 journal,
                 generation,
                 seal_interval_ms,
-                rate: Mutex::new(HashMap::new()),
+                rate: Mutex::new(Buckets::default()),
                 config,
             }),
         }
@@ -170,7 +189,22 @@ impl App {
             })
     }
 
-    /// The routes.
+    /// Serves the routes on `listener` until it fails. The routes read each client's address
+    /// from the connection, so they must be served this way, with connect info.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the listener does.
+    pub async fn serve(&self, listener: tokio::net::TcpListener) -> std::io::Result<()> {
+        axum::serve(
+            listener,
+            self.router()
+                .into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+    }
+
+    /// The routes, to be served with connect info as [`App::serve`] does.
     pub fn router(&self) -> Router {
         Router::new()
             .route("/v1/markets", get(markets))
@@ -187,11 +221,22 @@ impl App {
     }
 }
 
+fn gate_of<C: Clock, F: Feed>(service: &Service<C, F>) -> Gate {
+    if service.writer().is_stopped() || !service.writer().lease_valid() {
+        Gate::Stopped
+    } else if service.outage() {
+        Gate::Outage
+    } else {
+        Gate::Open
+    }
+}
+
 async fn run<C: Clock, F: Feed>(
     mut service: Service<C, F>,
     mut rx: mpsc::Receiver<Command>,
     acked: watch::Sender<Option<Position>>,
     gate: watch::Sender<Gate>,
+    (beat, mono): (watch::Sender<Duration>, Mono),
 ) {
     let mut tick = tokio::time::interval(TICK);
     let mut pending: Vec<(Replier, Answer)> = Vec::new();
@@ -222,6 +267,7 @@ async fn run<C: Clock, F: Feed>(
                 }
             }
         }
+        beat.send_replace(mono());
         stopped = stopped || service.writer().is_stopped();
         if stopped {
             for (reply, _) in pending.drain(..) {
@@ -515,6 +561,12 @@ impl AppState {
     }
 
     fn gate(&self) -> Result<(), ApiError> {
+        if self.commands.is_closed() {
+            return Err(ApiError::stopped());
+        }
+        if (self.mono)().saturating_sub(*self.beat.borrow()) > WEDGED {
+            return Err(Refusal::RecordsUnavailable.into());
+        }
         match *self.gate.borrow() {
             Gate::Open => Ok(()),
             Gate::Outage => Err(Refusal::RecordsUnavailable.into()),
@@ -653,19 +705,37 @@ struct Bucket {
     at: Duration,
 }
 
+struct Buckets<K> {
+    map: HashMap<K, Bucket>,
+    swept: Duration,
+}
+
+impl<K> Default for Buckets<K> {
+    fn default() -> Self {
+        Self {
+            map: HashMap::new(),
+            swept: Duration::ZERO,
+        }
+    }
+}
+
 fn take<K: std::hash::Hash + Eq>(
-    map: &Mutex<HashMap<K, Bucket>>,
+    buckets: &Mutex<Buckets<K>>,
     key: K,
     per_second: u32,
     now: Duration,
 ) -> bool {
     let per_second = u64::from(per_second);
     let cap = per_second.saturating_mul(1_000);
-    let mut map = map.lock().unwrap_or_else(PoisonError::into_inner);
-    if map.len() >= BUCKETS_BEFORE_SWEEP {
-        map.retain(|_, b| now.saturating_sub(b.at) < Duration::from_secs(1));
+    let mut buckets = buckets.lock().unwrap_or_else(PoisonError::into_inner);
+    if buckets.map.len() >= BUCKETS_BEFORE_SWEEP && now.saturating_sub(buckets.swept) >= SWEEP_EVERY
+    {
+        buckets.swept = now;
+        buckets
+            .map
+            .retain(|_, b| now.saturating_sub(b.at) < Duration::from_secs(1));
     }
-    let bucket = map.entry(key).or_insert(Bucket {
+    let bucket = buckets.map.entry(key).or_insert(Bucket {
         milli_tokens: cap,
         at: now,
     });
@@ -700,6 +770,9 @@ type Shared = State<Arc<AppState>>;
 type Peer = ConnectInfo<SocketAddr>;
 
 async fn markets(State(st): Shared) -> Response {
+    if st.commands.is_closed() || matches!(*st.gate.borrow(), Gate::Stopped) {
+        return st.error(ApiError::stopped());
+    }
     let body = json!({
         "market": "BTC/USDT",
         "tick": "0.01",
@@ -1034,13 +1107,7 @@ async fn generation_at(st: &AppState, seq: i64) -> Result<Option<String>, ApiErr
 async fn recovery_point(st: &AppState, seq: i64) -> Result<Value, ApiError> {
     let row = st
         .journal
-        .query_opt(
-            "SELECT seq, generation FROM journal \
-             WHERE (line::jsonb ->> 'kind') = 'region_loss_recovery' \
-             AND ((line::jsonb -> 'body' ->> 'parent_seq')::bigint) < $1 \
-             ORDER BY seq DESC LIMIT 1",
-            &[&seq],
-        )
+        .query_opt(RECOVERY_SQL, &[&seq])
         .await
         .map_err(|_e| ApiError::unavailable("the journal is unavailable"))?;
     Ok(row.map_or(
@@ -1094,9 +1161,7 @@ async fn history_page(
     let rows = st
         .journal
         .query(
-            "SELECT seq, line FROM journal WHERE seq >= $1 AND seq <= $2 \
-             AND (line::jsonb ->> 'account') = $3 \
-             AND (line::jsonb ->> 'kind') <> 'identity_change' ORDER BY seq LIMIT $4",
+            HISTORY_SQL,
             &[&from_seq, &last, &format!("{:032x}", account.get()), &limit],
         )
         .await
