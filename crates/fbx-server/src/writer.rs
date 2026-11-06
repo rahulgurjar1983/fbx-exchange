@@ -93,7 +93,9 @@ impl fmt::Debug for Writer {
 
 impl Writer {
     /// Starts under the lease `db` holds: launches the journal as `generation` if it is empty,
-    /// else replays it. A sealed batch with no outcome record gets its outcome now.
+    /// else replays it. A sealed batch with no outcome record gets its outcome now, so `now`
+    /// must come from a trusted clock (spec 1 Records 7); the server waits for one before it
+    /// starts the writer.
     ///
     /// # Errors
     ///

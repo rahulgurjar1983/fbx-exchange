@@ -169,6 +169,7 @@ impl<C: Clock, F: Feed> Service<C, F> {
             .last_scheduled()
             .map(|last| ceil_multiple(last.get().saturating_add(1), interval));
         let next_seal = match writer.resume() {
+            _ if writer.launched() => None,
             Resume::Fresh => None,
             Resume::After(_) => after_last,
             Resume::From(at) => {
