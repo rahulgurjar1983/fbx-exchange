@@ -1219,24 +1219,92 @@ async fn a_chunked_body_is_refused_as_ambiguous_framing() {
 }
 
 #[tokio::test]
-async fn history_is_refused_while_the_service_loop_is_wedged_in_the_bucket() {
+async fn every_request_is_answered_while_the_service_loop_is_wedged_in_the_bucket() {
     let p = parts().await;
     let s = serve_on(p, Arc::new(SystemClock::with_health(HEALTHY))).await;
     let a = trader(&s, A).await;
     s.parts.cut.stall();
     let target = format!("/v1/history?from_gen={}&from_seq=1&limit=5", s.generation);
-    let wedging = s.call(&a, "POST", "/v1/orders", order(1, "buy", 9_900_000, 1));
-    let probe = async {
-        tokio::time::sleep(Duration::from_secs(6)).await;
-        s.call(&a, "GET", &target, Value::Null).await
+    let wedging = async {
+        tokio::time::timeout(
+            Duration::from_secs(8),
+            s.call(&a, "POST", "/v1/orders", order(1, "buy", 9_900_000, 1)),
+        )
+        .await
+        .expect("the write is answered within 8 s")
     };
-    tokio::select! {
-        (status, v) = wedging => panic!("the write returned through a stalled bucket: {status} {v}"),
-        (status, v) = probe => assert_eq!(
-            (status, v["code"].clone()),
+    let probes = async {
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        let history = s.call(&a, "GET", &target, Value::Null).await;
+        let balance = tokio::time::timeout(
+            Duration::from_secs(3),
+            s.call(&a, "GET", "/v1/balance", Value::Null),
+        )
+        .await
+        .expect("the read is answered at once");
+        let (markets, body) = reqwest_lite::Client::new()
+            .send(s.addr, "GET", "/v1/markets", &[], Vec::new())
+            .await;
+        let markets_code = serde_json::from_slice::<Value>(&body).expect("json")["code"].clone();
+        (history, balance, (markets, markets_code))
+    };
+    let ((status, v), ((hs, hv), (bs, bv), (ms, mc))) = tokio::join!(wedging, probes);
+    assert_eq!(
+        (status, v["code"].clone()),
+        (503, json!("records_unavailable_pending")),
+        "the write was taken and may be recorded: {v}"
+    );
+    for (what, got) in [
+        ("history", (hs, hv["code"].clone())),
+        ("balance", (bs, bv["code"].clone())),
+        ("markets", (ms, mc)),
+    ] {
+        assert_eq!(
+            got,
             (503, json!("records_unavailable")),
-            "the loop has not finished a step in 6 s: {v}"
-        ),
+            "{what}: the loop has not finished a step in 6 s"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_read_waiting_when_records_go_out_is_refused_as_unavailable_not_pending() {
+    let s = server().await;
+    let a = trader(&s, A).await;
+    s.parts.cut.cut();
+    let write = s.call(&a, "POST", "/v1/orders", order(1, "buy", 9_900_000, 1));
+    let read = async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        s.call(&a, "GET", "/v1/balance", Value::Null).await
+    };
+    let ((ws, wv), (rs, rv)) = tokio::join!(write, read);
+    assert_eq!(
+        (ws, wv["code"].clone()),
+        (503, json!("records_unavailable_pending")),
+        "{wv}"
+    );
+    assert_eq!(
+        (rs, rv["code"].clone()),
+        (503, json!("records_unavailable")),
+        "a read records nothing: {rv}"
+    );
+}
+
+#[tokio::test]
+async fn a_target_the_grammar_refuses_is_answered_in_the_api_error_shape() {
+    let s = server().await;
+    let a = trader(&s, A).await;
+    for (method, target) in [
+        ("DELETE", "/v1/orders/%ff"),
+        ("GET", "/v1/history?from_gen=%zz&from_seq=1&limit=5"),
+    ] {
+        let (status, v) = s.call(&a, method, target, Value::Null).await;
+        assert_eq!(
+            (status, v["code"].clone()),
+            (400, json!("target")),
+            "{target}: {v}"
+        );
+        assert!(v.get("generation").is_some(), "{v}");
     }
 }
 
@@ -1303,8 +1371,12 @@ async fn markets_states_the_acknowledged_position_before_the_first_step() {
     let (status, body) = reqwest_lite::Client::new()
         .send(addr, "GET", "/v1/markets", &[], Vec::new())
         .await;
-    assert_eq!(status, 200);
     let v: Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(
+        (status, v["code"].clone()),
+        (503, json!("records_unavailable")),
+        "the start inherited an unarchived record: {v}"
+    );
     assert_eq!(
         v["watermark"]["seq"],
         json!(acknowledged),
