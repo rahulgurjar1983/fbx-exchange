@@ -16,6 +16,10 @@ struct Server {
 }
 
 async fn serve(status: StatusCode, body: &'static [u8]) -> Server {
+    serve_owned(status, body.to_vec()).await
+}
+
+async fn serve_owned(status: StatusCode, body: Vec<u8>) -> Server {
     let ca =
         rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).expect("a certificate");
     let cert = ca.cert.pem();
@@ -25,7 +29,10 @@ async fn serve(status: StatusCode, body: &'static [u8]) -> Server {
         .expect("a TLS config");
     let app = Router::new().route(
         "/products/BTC-USDT/ticker",
-        get(move || async move { (status, body) }),
+        get(move || {
+            let body = body.clone();
+            async move { (status, body) }
+        }),
     );
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
     listener
@@ -78,4 +85,12 @@ async fn an_error_status_or_a_body_that_is_not_a_ticker_is_refused() {
     let s = serve(StatusCode::OK, b"{\"message\":\"NotFound\"}").await;
     let coinbase = Coinbase::with_roots(&url(&s), s.ca.as_bytes()).expect("a client");
     coinbase.fetch().await.expect_err("not a ticker");
+}
+
+#[tokio::test]
+async fn a_body_over_64_kib_is_refused() {
+    let s = serve_owned(StatusCode::OK, vec![b' '; 64 * 1024 + 1]).await;
+    let coinbase = Coinbase::with_roots(&url(&s), s.ca.as_bytes()).expect("a client");
+    let e = coinbase.fetch().await.expect_err("too large for a ticker");
+    assert!(e.to_string().contains("64 KiB"), "{e}");
 }

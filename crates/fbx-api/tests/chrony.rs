@@ -68,3 +68,14 @@ fn a_fed_clock_whose_last_reading_is_stale_is_in_a_fault() {
     std::thread::sleep(Duration::from_millis(300));
     assert!(clock.health().is_fault());
 }
+
+#[test]
+fn a_fed_clock_with_no_fresh_reading_claims_no_error_bound() {
+    let clock = SystemClock::fed(Duration::from_millis(200));
+    assert_eq!(clock.health().error_ns, u64::MAX, "no reading yet");
+    clock.set_health(parse_tracking(HEALTHY).expect("a tracking line"));
+    std::thread::sleep(Duration::from_millis(300));
+    let stale = clock.health();
+    assert!(!stale.synced);
+    assert_eq!(stale.error_ns, u64::MAX, "a stale reading is not a bound");
+}

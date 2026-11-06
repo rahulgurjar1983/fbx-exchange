@@ -17,7 +17,7 @@ use axum::routing::get;
 use axum_server::tls_rustls::RustlsConfig;
 use fbx_api::parse_ticker;
 use fbx_io::install;
-use fbx_journal::{Body, Record};
+use fbx_journal::{Body, MAX_JSON_INT, Record};
 use rand::RngExt;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -144,7 +144,13 @@ fn write(dir: &Path, name: &str, contents: &str) -> PathBuf {
 }
 
 fn chronyc(dir: &Path, line: &str) -> PathBuf {
-    let path = write(dir, "chronyc", &format!("#!/bin/sh\necho '{line}'\n"));
+    write(dir, "tracking", &format!("{line}\n"));
+    write(dir, "mode", "answer\n");
+    let script = format!(
+        "#!/bin/sh\nif grep -q hang '{d}/mode'; then sleep 30; fi\ncat '{d}/tracking'\n",
+        d = dir.display()
+    );
+    let path = write(dir, "chronyc", &script);
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("executable");
     path
 }
@@ -160,10 +166,15 @@ struct Exchange {
     child: Child,
     addr: SocketAddr,
     journal_url: String,
-    _dir: tempfile::TempDir,
+    role: String,
+    dir: tempfile::TempDir,
 }
 
 async fn exchange(tracking: &str) -> Exchange {
+    exchange_with(tracking, &[]).await
+}
+
+async fn exchange_with(tracking: &str, overrides: &[(&str, &str)]) -> Exchange {
     let tag: u64 = rand::rng().random();
     let journal_admin = database(tag, "journal").await;
     let mut admin = connect(&journal_admin).await;
@@ -198,8 +209,9 @@ async fn exchange(tracking: &str) -> Exchange {
         .env("AWS_ACCESS_KEY_ID", env("FBX_TEST_S3_ACCESS_KEY"))
         .env("AWS_SECRET_ACCESS_KEY", env("FBX_TEST_S3_SECRET_KEY"))
         .env("AWS_REGION", "us-east-1")
+        .envs(overrides.iter().copied())
         .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .expect("the binary starts");
@@ -207,7 +219,8 @@ async fn exchange(tracking: &str) -> Exchange {
         child,
         addr,
         journal_url,
-        _dir: dir,
+        role,
+        dir,
     }
 }
 
@@ -236,6 +249,26 @@ impl Exchange {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         panic!("the binary never served");
+    }
+
+    fn set_tracking(&self, line: &str) {
+        write(self.dir.path(), "tracking", &format!("{line}\n"));
+        write(self.dir.path(), "mode", "answer\n");
+    }
+
+    fn hang_chrony(&self) {
+        write(self.dir.path(), "mode", "hang\n");
+    }
+
+    async fn wait_for<F: Fn(&[Record]) -> bool>(&self, what: &str, ok: F) -> Vec<Record> {
+        for _ in 0..100 {
+            let records = self.records().await;
+            if ok(&records) {
+                return records;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("not within 10 s: {what}");
     }
 
     async fn records(&self) -> Vec<Record> {
@@ -281,25 +314,121 @@ async fn the_binary_seals_on_its_clock_with_coinbase_as_the_reference() {
 }
 
 #[tokio::test]
-async fn the_binary_skips_seals_while_chrony_is_not_synchronised() {
+async fn a_new_journal_is_launched_only_once_chrony_is_trusted() {
     let mut x = exchange(UNSYNCED).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(
+        x.records().await.is_empty(),
+        "no launch on an untrusted clock"
+    );
+    assert_eq!(get_markets(x.addr).await, None, "not serving yet");
+    assert!(
+        x.child.try_wait().expect("the child").is_none(),
+        "it waits, it does not exit"
+    );
+    x.set_tracking(SYNCED);
     x.serving().await;
-    tokio::time::sleep(Duration::from_secs(4)).await;
-    let records = x.records().await;
-    assert!(
-        !records.iter().any(|r| matches!(r.body, Body::Seal { .. })),
-        "no seal on an untrusted clock"
-    );
-    assert!(
-        records.iter().any(|r| matches!(
-            r.body,
-            Body::ClockSample {
-                error_ns: 1_500_000_000,
-                ..
-            }
-        )),
-        "chrony's own error bound is journaled"
-    );
+    let records = x
+        .wait_for("a seal", |r| {
+            r.iter().any(|rec| matches!(rec.body, Body::Seal { .. }))
+        })
+        .await;
+    assert!(matches!(records[0].body, Body::Launch { .. }));
+}
+
+#[tokio::test]
+async fn a_hung_chrony_is_a_fault_the_journal_shows_and_sealing_resumes_after_it() {
+    let mut x = exchange(SYNCED).await;
+    x.serving().await;
+    x.wait_for("a seal", |r| {
+        r.iter().any(|rec| matches!(rec.body, Body::Seal { .. }))
+    })
+    .await;
+    x.hang_chrony();
+    let records = x
+        .wait_for("a fault sample with no error bound", |r| {
+            r.iter().any(|rec| {
+                matches!(rec.body, Body::ClockSample { error_ns, .. } if error_ns == MAX_JSON_INT)
+            })
+        })
+        .await;
+    let fault_at = records
+        .iter()
+        .find(|rec| matches!(rec.body, Body::ClockSample { error_ns, .. } if error_ns == MAX_JSON_INT))
+        .map(|rec| rec.position.seq())
+        .expect("the fault sample");
+    x.set_tracking(SYNCED);
+    x.wait_for("a seal after the fault", |r| {
+        r.iter()
+            .any(|rec| matches!(rec.body, Body::Seal { .. }) && rec.position.seq() > fault_at)
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_writer_that_loses_its_database_stops_the_process() {
+    let mut x = exchange(SYNCED).await;
+    x.serving().await;
+    let base = env("FBX_TEST_DATABASE_URL");
+    connect(&base)
+        .await
+        .execute(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1",
+            &[&x.role],
+        )
+        .await
+        .expect("the writer's sessions end");
+    let exit = tokio::time::timeout(Duration::from_secs(20), x.child.wait())
+        .await
+        .expect("the process exits within 20 s")
+        .expect("an exit status");
+    assert!(!exit.success(), "a stopped writer is a failed process");
+}
+
+#[tokio::test]
+async fn plain_http_on_a_public_interface_is_refused() {
+    let port = free_port().port();
+    let listen = format!("0.0.0.0:{port}");
+    let mut x = exchange_with(SYNCED, &[("FBX_LISTEN", &listen)]).await;
+    let exit = tokio::time::timeout(Duration::from_secs(10), x.child.wait())
+        .await
+        .expect("it exits")
+        .expect("an exit status");
+    assert!(!exit.success());
+    let mut stderr = String::new();
+    x.child
+        .stderr
+        .take()
+        .expect("stderr")
+        .read_to_string(&mut stderr)
+        .await
+        .expect("stderr reads");
+    assert!(stderr.contains("loopback"), "{stderr}");
+}
+
+#[tokio::test]
+async fn a_setting_that_cannot_work_is_refused_at_start() {
+    for (name, value) in [
+        ("FBX_RATE", "0"),
+        ("FBX_LEASE_MS", "0"),
+        ("FBX_S3_PATH_STYLE", "true"),
+    ] {
+        let mut x = exchange_with(SYNCED, &[(name, value)]).await;
+        let exit = tokio::time::timeout(Duration::from_secs(10), x.child.wait())
+            .await
+            .expect("it exits")
+            .expect("an exit status");
+        assert!(!exit.success(), "{name}={value}");
+        let mut stderr = String::new();
+        x.child
+            .stderr
+            .take()
+            .expect("stderr")
+            .read_to_string(&mut stderr)
+            .await
+            .expect("stderr reads");
+        assert!(stderr.contains(name), "{name}: {stderr}");
+    }
 }
 
 #[tokio::test]
