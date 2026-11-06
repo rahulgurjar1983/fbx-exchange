@@ -24,6 +24,7 @@ pub enum Put {
 pub struct SegmentStore {
     client: Client,
     bucket: String,
+    body_limit: Option<std::time::Duration>,
 }
 
 impl SegmentStore {
@@ -33,7 +34,17 @@ impl SegmentStore {
         Self {
             client,
             bucket: bucket.to_owned(),
+            body_limit: None,
         }
+    }
+
+    /// The same store, with every object's body read within `limit` or refused as a storage
+    /// error. The client's own timeouts end when the headers arrive; this bounds a body that
+    /// trickles in after them.
+    #[must_use]
+    pub const fn with_body_limit(mut self, limit: std::time::Duration) -> Self {
+        self.body_limit = Some(limit);
+        self
     }
 
     /// Creates the segment's object, or confirms an identical one is already there.
@@ -136,15 +147,21 @@ impl SegmentStore {
             .send()
             .await;
         match got {
-            Ok(object) => Ok(Some(
-                object
-                    .body
-                    .collect()
-                    .await
-                    .map_err(IoError::storage)?
-                    .into_bytes()
-                    .to_vec(),
-            )),
+            Ok(object) => {
+                let body = object.body.collect();
+                let collected = match self.body_limit {
+                    Some(limit) => tokio::time::timeout(limit, body).await.map_err(|_e| {
+                        IoError::storage(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            format!("the body of {key} took over {} ms", limit.as_millis()),
+                        ))
+                    })?,
+                    None => body.await,
+                };
+                Ok(Some(
+                    collected.map_err(IoError::storage)?.into_bytes().to_vec(),
+                ))
+            }
             Err(e) if e.raw_response().map(|r| r.status().as_u16()) == Some(404) => Ok(None),
             Err(e) => Err(IoError::storage(e)),
         }

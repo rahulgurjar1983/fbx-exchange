@@ -24,7 +24,8 @@
 //! a launch draws its own random generation (spec 1 Records 2). A database that does not answer
 //! in 5 seconds (15 for the lease, which may wait out a takeover), or holds a statement or a
 //! lock for 5 seconds, is refused with its setting named. Each bucket call is bounded too: an
-//! attempt by the lower of 3 seconds and a quarter of the lease, the call by half the lease, so
+//! attempt, each read and each object's body by the lower of 3 seconds and a quarter of the
+//! lease, the call by half the lease, so
 //! a silent bucket is a records outage and never stops the loop.
 //!
 //! chronyc must give a tracking line within 10 seconds of the start, synchronised or not, or the
@@ -344,7 +345,7 @@ async fn run() -> Result<(), String> {
         .map_err(|e| format!("FBX_KEYS_URL: {e}"))?;
     let api_journal = connect(&s.journal_url, "FBX_JOURNAL_URL").await?;
     let s3 = s3_client(s.path_style, s.lease).await;
-    let store = SegmentStore::new(s3, &s.bucket);
+    let store = SegmentStore::new(s3, &s.bucket).with_body_limit(bucket_attempt(s.lease));
     wait_for_trusted_clock(&clock).await;
     let db = tokio::time::timeout(
         LEASE_CONNECT_TIMEOUT,
@@ -390,11 +391,15 @@ async fn run() -> Result<(), String> {
     }
 }
 
-async fn s3_client(path_style: bool, lease: Duration) -> aws_sdk_s3::Client {
-    let attempt = lease
+fn bucket_attempt(lease: Duration) -> Duration {
+    lease
         .checked_div(4)
         .unwrap_or_default()
-        .min(Duration::from_secs(3));
+        .min(Duration::from_secs(3))
+}
+
+async fn s3_client(path_style: bool, lease: Duration) -> aws_sdk_s3::Client {
+    let attempt = bucket_attempt(lease);
     let call = lease.checked_div(2).unwrap_or_default();
     let sdk = aws_config::defaults(BehaviorVersion::latest()).load().await;
     aws_sdk_s3::Client::from_conf(
@@ -403,6 +408,7 @@ async fn s3_client(path_style: bool, lease: Duration) -> aws_sdk_s3::Client {
             .timeout_config(
                 aws_sdk_s3::config::timeout::TimeoutConfig::builder()
                     .operation_attempt_timeout(attempt)
+                    .read_timeout(attempt)
                     .operation_timeout(call)
                     .build(),
             )
