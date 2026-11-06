@@ -136,6 +136,7 @@ fn units(s: &str) -> Result<u128, FeedError> {
 pub const COINBASE_TICKER: &str = "https://api.exchange.coinbase.com/products/BTC-USDT/ticker";
 
 const FETCH_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_BODY: usize = 64 * 1024;
 
 /// Fetches Coinbase's ticker over verified TLS (spec 1 rule 3).
 #[derive(Debug, Clone)]
@@ -186,8 +187,8 @@ impl Coinbase {
     ///
     /// # Errors
     ///
-    /// Fails on a network or TLS error, a status other than 200, or a body [`parse_ticker`]
-    /// refuses.
+    /// Fails on a network or TLS error, a status other than 200, a body over 64 KiB, or a body
+    /// [`parse_ticker`] refuses.
     pub async fn fetch(&self) -> Result<Quote, FeedError> {
         let response = self
             .client
@@ -198,7 +199,14 @@ impl Coinbase {
         if response.status() != reqwest::StatusCode::OK {
             return Err(FeedError(format!("status {}", response.status())));
         }
-        let body = response.bytes().await.map_err(fail)?;
+        let mut response = response;
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(fail)? {
+            body.extend_from_slice(&chunk);
+            if body.len() > MAX_BODY {
+                return Err(FeedError("a ticker body over 64 KiB".to_owned()));
+            }
+        }
         parse_ticker(&body)
     }
 }

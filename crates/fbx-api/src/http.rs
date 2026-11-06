@@ -210,6 +210,13 @@ impl App {
             })
     }
 
+    /// Waits until the service task has ended: the writer stopped after a failure and answers
+    /// nothing more, so the process should exit and be started again.
+    pub async fn stopped(&self) {
+        let mut gate = self.state.gate.clone();
+        let _ = gate.wait_for(|g| *g == Gate::Stopped).await;
+    }
+
     /// Serves the routes on `listener` until it fails. The routes read each client's address
     /// from the connection, so they must be served this way, with connect info.
     ///

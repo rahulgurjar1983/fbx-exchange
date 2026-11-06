@@ -129,7 +129,8 @@ impl SystemClock {
     }
 
     /// The system clock, in a fault until a reading comes and again once the last one is older
-    /// than `max_age`.
+    /// than `max_age`. A clock in a fault for want of a fresh reading claims no error bound: it
+    /// reports `u64::MAX`, so the journal shows the fault for what it is.
     #[must_use]
     pub fn fed(max_age: Duration) -> Self {
         Self {
@@ -137,7 +138,7 @@ impl SystemClock {
             health: Mutex::new((
                 ClockHealth {
                     offset_ns: 0,
-                    error_ns: 0,
+                    error_ns: u64::MAX,
                     synced: false,
                 },
                 None,
@@ -174,8 +175,9 @@ impl Clock for SystemClock {
             health
         } else {
             ClockHealth {
+                offset_ns: health.offset_ns,
+                error_ns: u64::MAX,
                 synced: false,
-                ..health
             }
         }
     }
