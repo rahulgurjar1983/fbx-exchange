@@ -41,6 +41,12 @@
 //! held one only if it passes the reference's checks. When the writer stops after a failure, the
 //! process exits with an error so that its supervisor starts it again, and so does it when the
 //! chrony or feed follower stops or the key store's or API journal's connection is lost, naming it.
+//!
+//! `fbx-exchange install` sets up a new shard once, and changes nothing if it is set up already:
+//! it runs the journal migrations, makes the writer role, and makes the bucket with S3 Object Lock
+//! in compliance mode. It reads `FBX_ADMIN_URL` (the journal database as its owner),
+//! `FBX_WRITER_ROLE`, `FBX_WRITER_PASSWORD_FILE`, `FBX_BUCKET` and `FBX_RETENTION_DAYS`, with
+//! `FBX_S3_PATH_STYLE` and the AWS SDK's own settings as above.
 
 use std::net::SocketAddr;
 use std::process::ExitCode;
@@ -62,6 +68,7 @@ use tokio_postgres::NoTls;
 
 const READING_MAX_AGE: Duration = Duration::from_millis(1_500);
 const MIN_LEASE_MS: u64 = 10_000;
+const INSTALL_LEASE: Duration = Duration::from_secs(15);
 const DATABASE_LIMITS: &str =
     "SET statement_timeout = '5s'; SET lock_timeout = '5s'; SET transaction_timeout = '5s'";
 const CHRONY_EVERY: Duration = Duration::from_millis(200);
@@ -74,7 +81,13 @@ const LAUNCH_WAIT_LOG: Duration = Duration::from_secs(10);
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    match run().await {
+    let mut args = std::env::args().skip(1);
+    let result = match (args.next().as_deref(), args.next()) {
+        (None, _) => run().await,
+        (Some("install"), None) => install().await,
+        _ => Err("usage: fbx-exchange [install]".to_owned()),
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("fbx-exchange: {e}");
@@ -223,6 +236,96 @@ impl Settings {
             path_style: flag("FBX_S3_PATH_STYLE")?,
         })
     }
+}
+
+async fn install() -> Result<(), String> {
+    let admin_url = required("FBX_ADMIN_URL")?;
+    let role = required("FBX_WRITER_ROLE")?;
+    let password_file = required("FBX_WRITER_PASSWORD_FILE")?;
+    let password = std::fs::read_to_string(&password_file)
+        .map_err(|e| format!("FBX_WRITER_PASSWORD_FILE {password_file}: {e}"))?
+        .trim()
+        .to_owned();
+    if password.is_empty() {
+        return Err("FBX_WRITER_PASSWORD_FILE is empty".to_owned());
+    }
+    let bucket = required("FBX_BUCKET")?;
+    let days: i32 = number("FBX_RETENTION_DAYS", &required("FBX_RETENTION_DAYS")?)?;
+    if days < 1 {
+        return Err("FBX_RETENTION_DAYS must be at least 1".to_owned());
+    }
+    let mut watched = tokio::task::JoinSet::new();
+    let mut admin = connect(&admin_url, "FBX_ADMIN_URL", &mut watched).await?;
+    let installed = admin
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1), \
+                    to_regclass('public.journal') IS NOT NULL",
+            &[&role],
+        )
+        .await
+        .map_err(|e| format!("the journal database: {e}"))?;
+    if installed.get::<_, bool>(0) && installed.get::<_, bool>(1) {
+        println!("journal: already installed");
+    } else {
+        fbx_io::install(&mut admin, &role, &password)
+            .await
+            .map_err(|e| format!("the journal database: {e}"))?;
+        println!("journal: installed, writer role {role}");
+    }
+    let s3 = s3_client(optional("FBX_S3_PATH_STYLE", "0")? == "1", INSTALL_LEASE).await;
+    make_bucket(&s3, &bucket, days).await
+}
+
+async fn make_bucket(s3: &aws_sdk_s3::Client, bucket: &str, days: i32) -> Result<(), String> {
+    use aws_sdk_s3::types::{
+        DefaultRetention, ObjectLockConfiguration, ObjectLockEnabled, ObjectLockRetentionMode,
+        ObjectLockRule,
+    };
+    if s3.head_bucket().bucket(bucket).send().await.is_ok() {
+        let lock = s3
+            .get_object_lock_configuration()
+            .bucket(bucket)
+            .send()
+            .await
+            .map_err(|e| format!("bucket {bucket}: {e}"))?;
+        let enabled = lock
+            .object_lock_configuration()
+            .and_then(ObjectLockConfiguration::object_lock_enabled)
+            == Some(&ObjectLockEnabled::Enabled);
+        if !enabled {
+            return Err(format!("bucket {bucket} exists without Object Lock"));
+        }
+        println!("bucket: already installed");
+        return Ok(());
+    }
+    s3.create_bucket()
+        .bucket(bucket)
+        .object_lock_enabled_for_bucket(true)
+        .send()
+        .await
+        .map_err(|e| format!("bucket {bucket}: {e}"))?;
+    s3.put_object_lock_configuration()
+        .bucket(bucket)
+        .object_lock_configuration(
+            ObjectLockConfiguration::builder()
+                .object_lock_enabled(ObjectLockEnabled::Enabled)
+                .rule(
+                    ObjectLockRule::builder()
+                        .default_retention(
+                            DefaultRetention::builder()
+                                .mode(ObjectLockRetentionMode::Compliance)
+                                .days(days)
+                                .build(),
+                        )
+                        .build(),
+                )
+                .build(),
+        )
+        .send()
+        .await
+        .map_err(|e| format!("bucket {bucket} retention: {e}"))?;
+    println!("bucket: installed, compliance retention {days} days");
+    Ok(())
 }
 
 async fn probe_chronyc(chronyc: &str) -> Result<(), String> {
