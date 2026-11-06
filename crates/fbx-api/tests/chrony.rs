@@ -1,6 +1,5 @@
 #![doc = "Reading chrony's tracking report into the clock's health (spec 1 Records 7): the offset, an error bound of |offset| + root dispersion + half the root delay, and sync; a reading that goes stale, a failed read and an unsynchronised reading are faults that claim no error bound; a reading is as old as the read that took it; a clock fed by chronyc reads it on demand."]
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -118,16 +117,14 @@ fn an_unsynchronised_reading_claims_no_error_bound() {
 }
 
 fn chronyc(dir: &Path, line: &str, exit: u8) -> PathBuf {
-    let tracking = dir.join("tracking");
-    std::fs::write(&tracking, format!("{line}\n")).expect("a file");
-    let path = dir.join("chronyc");
-    std::fs::write(
-        &path,
-        format!("#!/bin/sh\ncat '{}'\nexit {exit}\n", tracking.display()),
-    )
-    .expect("a script");
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("executable");
-    path
+    std::fs::write(dir.join("tracking"), format!("{line}\n")).expect("a file");
+    std::fs::write(dir.join("exit"), format!("{exit}\n")).expect("a file");
+    let program = dir.join("chronyc");
+    if !program.exists() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/chronyc");
+        std::os::unix::fs::symlink(fixture, &program).expect("a link to the fixture");
+    }
+    program
 }
 
 #[tokio::test]

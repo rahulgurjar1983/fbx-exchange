@@ -1,7 +1,6 @@
 #![doc = "The `fbx-exchange` binary run as deployed: it reads its settings from the environment and fails without them, serves the API, reads chrony for its clock, takes Coinbase's ticker over verified TLS as the reference, and seals on its schedule (spec 1 part 2, \"The server loop\"). It writes nothing until its clock is trusted, at a launch or a restart, draws its own generation at a launch, refuses a chronyc that gives no line, a database that never answers and a setting that is empty or not Unicode, and serves the faucet only in certification (rule 16)."]
 
 use std::net::SocketAddr;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -146,13 +145,11 @@ fn write(dir: &Path, name: &str, contents: &str) -> PathBuf {
 fn chronyc(dir: &Path, line: &str) -> PathBuf {
     write(dir, "tracking", &format!("{line}\n"));
     write(dir, "mode", "answer\n");
-    let script = format!(
-        "#!/bin/sh\nif grep -q hang '{d}/mode'; then sleep 30; fi\ncat '{d}/tracking'\n",
-        d = dir.display()
-    );
-    let path = write(dir, "chronyc", &script);
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("executable");
-    path
+    write(dir, "exit", "0\n");
+    let program = dir.join("chronyc");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/chronyc");
+    std::os::unix::fs::symlink(fixture, &program).expect("a link to the fixture");
+    program
 }
 
 fn free_port() -> SocketAddr {
@@ -681,11 +678,7 @@ async fn a_database_that_never_answers_is_named_and_refused() {
 async fn a_chronyc_that_never_answers_with_a_line_is_refused_at_start() {
     let mut x = exchange(SYNCED).await;
     x.child.kill().await.expect("the first process stops");
-    let failing = write(x.dir.path(), "failing-chronyc", "#!/bin/sh\nexit 1\n");
-    std::fs::set_permissions(&failing, std::fs::Permissions::from_mode(0o755)).expect("executable");
-    x.settings.retain(|(k, _)| k != "FBX_CHRONYC");
-    x.settings
-        .push(("FBX_CHRONYC".to_owned(), failing.display().to_string()));
+    write(x.dir.path(), "exit", "1\n");
     x.child = spawn(&x.settings);
     let stderr = x.exit().await;
     assert!(stderr.contains("FBX_CHRONYC"), "{stderr}");
