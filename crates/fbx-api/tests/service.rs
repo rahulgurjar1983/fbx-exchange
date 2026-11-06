@@ -1072,3 +1072,91 @@ async fn a_fault_that_starts_during_a_catch_up_skips_the_latest_time() {
     );
     assert!(seals(&bodies).is_empty());
 }
+
+#[tokio::test]
+async fn a_restart_before_the_first_seal_journals_the_times_since_the_launch() {
+    let w = world(true).await;
+    let mut r = run(&w, T0 + 5 * SECOND).await;
+    r.handle(Request::OpenAccount(A)).await.expect("open");
+    r.advance(Duration::from_secs(30)).await;
+    assert!(seals(&r.bodies().await).is_empty(), "no seal yet");
+    let mut r = restart(&w, r, T0 + 10 * MINUTE, Duration::from_mins(1), HEALTHY).await;
+    r.service.step().await.expect("step");
+    let found = skips(&r.bodies().await);
+    for m in 1..=9 {
+        assert!(
+            found.contains(&(T0 + m * MINUTE, SkipReason::Restart)),
+            "minute {m} fell while the writer was down: {found:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_fault_that_starts_between_the_seal_and_the_outcome_is_journaled_before_the_outcome() {
+    let w = world(true).await;
+    let db = JournalDb::connect(&w.writer_url, "service", LEASE)
+        .await
+        .expect("the lease is free");
+    let store = SegmentStore::new(w.s3.clone(), &w.bucket);
+    let writer = Writer::start(db, store, G1, UtcMicros::new(T0 + SECOND))
+        .await
+        .expect("start");
+    let inner = Arc::new(ManualClock::new(UtcMicros::new(T0 + SECOND), HEALTHY));
+    let clock = FlipClock {
+        inner: Arc::clone(&inner),
+        healthy_reads: AtomicUsize::new(2),
+    };
+    let feed = FixedFeed::new(Some(Quote {
+        mid: Price::new(10_000_000),
+        time: UtcMicros::new(T0 + SECOND),
+    }));
+    let mut service = Service::new(
+        writer,
+        clock,
+        feed,
+        ServiceConfig {
+            seal_interval: Duration::from_mins(1),
+        },
+    );
+    service.step().await.expect("step");
+    inner.advance(Duration::from_mins(1));
+    service.step().await.expect("step");
+    let bodies: Vec<Body> = service
+        .writer()
+        .records()
+        .await
+        .expect("records")
+        .into_iter()
+        .map(|rec| rec.body)
+        .collect();
+    let seal = bodies
+        .iter()
+        .position(|b| matches!(b, Body::Seal { .. }))
+        .expect("the seal, on a trusted clock");
+    let outcome = bodies
+        .iter()
+        .position(|b| matches!(b, Body::Outcome { .. }))
+        .expect("its outcome");
+    assert!(
+        bodies[seal..outcome].contains(&Body::ClockSample {
+            offset_ns: 0,
+            error_ns: 0
+        }),
+        "the fault read for the outcome's time is journaled before it: {:?}",
+        &bodies[seal..=outcome]
+    );
+}
+
+#[tokio::test]
+async fn a_service_first_trusted_exactly_on_the_hour_takes_that_hours_snapshot() {
+    let w = world(true).await;
+    let mut r = run(&w, T0 + 60 * MINUTE).await;
+    r.advance(Duration::from_millis(500)).await;
+    let snapshots = r
+        .bodies()
+        .await
+        .iter()
+        .filter(|b| matches!(b, Body::Snapshot { .. }))
+        .count();
+    assert_eq!(snapshots, 1, "the 01:00 snapshot is taken at 01:00");
+}

@@ -95,3 +95,20 @@ fn a_price_the_journal_cannot_hold_is_no_reference() {
     let clear = Some((Price::new(1 << 53), at(NOW)));
     assert_eq!(reference(clear, None, at(NOW)), None);
 }
+
+#[test]
+fn a_clear_stamped_ahead_of_now_is_not_the_reference() {
+    let clear = Some((Price::new(8_000_000), at(NOW + MINUTE)));
+    assert_eq!(
+        reference(clear, Some(quote(NOW)), at(NOW)),
+        Some(Price::new(8_064_140)),
+        "a clear from the future is not fresh; the feed is used"
+    );
+    assert_eq!(reference(clear, None, at(NOW)), None);
+}
+
+#[test]
+fn a_ticker_time_before_1970_is_refused_even_by_a_nanosecond() {
+    let just_before = br#"{"bid":"100.00","ask":"100.02","time":"1969-12-31T23:59:59.999999999Z"}"#;
+    parse_ticker(just_before).expect_err("a time before 1970");
+}
