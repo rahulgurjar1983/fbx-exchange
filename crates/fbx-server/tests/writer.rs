@@ -45,6 +45,7 @@ async fn connect(url: &str) -> Client {
 struct World {
     writer_url: String,
     store: SegmentStore,
+    bucket: String,
 }
 
 async fn world() -> World {
@@ -110,6 +111,7 @@ async fn world() -> World {
     World {
         writer_url: format!("{scheme}://{role}:{password}@{host}"),
         store: SegmentStore::new(s3, &bucket),
+        bucket,
     }
 }
 
@@ -1446,4 +1448,97 @@ async fn a_writer_knows_when_its_lease_may_have_lapsed() {
         .renew()
         .await
         .expect_err("another may hold it now; this writer stops");
+}
+
+async fn slow_proxy(to: &str, delay: Duration) -> String {
+    let target = to
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .to_owned();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port");
+    let addr = listener.local_addr().expect("an address");
+    tokio::spawn(async move {
+        loop {
+            let Ok((client, _)) = listener.accept().await else {
+                return;
+            };
+            let target = target.clone();
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let Ok(server) = tokio::net::TcpStream::connect(&target).await else {
+                    return;
+                };
+                let (mut client_read, mut client_write) = client.into_split();
+                let (mut server_read, mut server_write) = server.into_split();
+                tokio::spawn(async move {
+                    let mut buf = vec![0; 64 * 1024];
+                    while let Ok(n) = client_read.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        tokio::time::sleep(delay).await;
+                        let Some(chunk) = buf.get(..n) else { break };
+                        if server_write.write_all(chunk).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+                tokio::io::copy(&mut server_read, &mut client_write)
+                    .await
+                    .unwrap_or_default();
+            });
+        }
+    });
+    format!("http://{addr}")
+}
+
+fn store_at(endpoint: &str, bucket: &str) -> SegmentStore {
+    let s3 = S3::from_conf(
+        aws_sdk_s3::Config::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .endpoint_url(endpoint)
+            .region(Region::new("us-east-1"))
+            .credentials_provider(Credentials::new(
+                env("FBX_TEST_S3_ACCESS_KEY"),
+                env("FBX_TEST_S3_SECRET_KEY"),
+                None,
+                None,
+                "test",
+            ))
+            .force_path_style(true)
+            .build(),
+    );
+    SegmentStore::new(s3, bucket)
+}
+
+#[tokio::test]
+async fn a_restart_whose_archive_check_outlasts_the_lease_keeps_the_lease() {
+    let w = world().await;
+    let short = Duration::from_secs(1);
+    let db = JournalDb::connect(&w.writer_url, "a", short)
+        .await
+        .expect("the lease is free");
+    let mut writer = Writer::start(db, w.store.clone(), G1, UtcMicros::new(T0))
+        .await
+        .expect("start");
+    handle(&mut writer, Request::OpenAccount(A)).await;
+    for day in 0..30 {
+        handle(&mut writer, Request::Faucet(A, day)).await;
+        writer.archive().await.expect("a segment each time");
+    }
+    drop(writer);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let slow = slow_proxy(&env("FBX_TEST_S3_ENDPOINT"), Duration::from_millis(100)).await;
+    let db = JournalDb::connect(&w.writer_url, "b", short)
+        .await
+        .expect("the lease has run out");
+    let mut writer = Writer::start(db, store_at(&slow, &w.bucket), G1, UtcMicros::new(T0))
+        .await
+        .expect("a start that checks 30 segments at 100 ms each keeps its 1 s lease");
+    assert_eq!(
+        handle(&mut writer, Request::Faucet(A, 30)).await,
+        Reply::Done
+    );
 }

@@ -1,7 +1,7 @@
 #![doc = "The service drives the writer on a clock: seals on schedule, archiving, clock faults, records outages and hourly snapshots (spec 1 rules 1, 3 and 4, Records 3, 6 and 7)."]
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use aws_sdk_s3::Client as S3;
@@ -2053,12 +2053,11 @@ async fn a_clock_past_any_record_time_is_a_fault_everywhere_and_prices_on_the_tr
     );
 }
 
-struct CountingClock {
+struct CheckedClock {
     inner: Arc<ManualClock>,
-    readings: Arc<AtomicU64>,
 }
 
-impl Clock for CountingClock {
+impl Clock for CheckedClock {
     fn now(&self) -> UtcMicros {
         self.inner.now()
     }
@@ -2071,13 +2070,14 @@ impl Clock for CountingClock {
         self.inner.health()
     }
 
-    fn readings(&self) -> Option<u64> {
-        Some(self.readings.load(Ordering::SeqCst))
+    fn check(&self) -> impl Future<Output = bool> + Send {
+        self.inner.set_health(UNSYNCED);
+        std::future::ready(true)
     }
 }
 
 #[tokio::test]
-async fn a_time_with_no_new_clock_reading_since_the_last_seal_is_skipped_as_a_clock_fault() {
+async fn a_seal_decides_on_a_clock_reading_taken_for_it() {
     let w = world(true).await;
     let db = JournalDb::connect(&w.writer_url, "service", LEASE)
         .await
@@ -2087,30 +2087,21 @@ async fn a_time_with_no_new_clock_reading_since_the_last_seal_is_skipped_as_a_cl
         .await
         .expect("start");
     let inner = Arc::new(ManualClock::new(UtcMicros::new(T0 + SECOND), HEALTHY));
-    let readings = Arc::new(AtomicU64::new(1));
-    let clock = CountingClock {
-        inner: Arc::clone(&inner),
-        readings: Arc::clone(&readings),
-    };
     let feed = FixedFeed::new(Some(Quote {
         mid: Price::new(10_000_000),
         time: UtcMicros::new(T0 + SECOND),
     }));
     let mut service = Service::new(
         writer,
-        clock,
+        CheckedClock {
+            inner: Arc::clone(&inner),
+        },
         feed,
         ServiceConfig {
             seal_interval: Duration::from_mins(1),
         },
     );
     service.step().await.expect("step");
-    readings.store(2, Ordering::SeqCst);
-    inner.advance(Duration::from_mins(1));
-    service.step().await.expect("step");
-    inner.advance(Duration::from_mins(1));
-    service.step().await.expect("step");
-    readings.store(3, Ordering::SeqCst);
     inner.advance(Duration::from_mins(1));
     service.step().await.expect("step");
     let bodies: Vec<Body> = service
@@ -2121,14 +2112,10 @@ async fn a_time_with_no_new_clock_reading_since_the_last_seal_is_skipped_as_a_cl
         .into_iter()
         .map(|rec| rec.body)
         .collect();
-    assert_eq!(
-        seals(&bodies),
-        vec![T0 + MINUTE, T0 + 3 * MINUTE],
-        "{bodies:?}"
-    );
+    assert!(seals(&bodies).is_empty(), "{bodies:?}");
     assert_eq!(
         skips(&bodies),
-        vec![(T0 + 2 * MINUTE, SkipReason::Clock)],
-        "the clock was not read between the first seal and the second time"
+        vec![(T0 + MINUTE, SkipReason::Clock)],
+        "the reading the seal took found the clock unsynchronised"
     );
 }

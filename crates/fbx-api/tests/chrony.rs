@@ -1,5 +1,7 @@
-#![doc = "Reading chrony's tracking report into the clock's health (spec 1 Records 7): the offset, an error bound of |offset| + root dispersion + half the root delay, and sync; a reading that goes stale, a failed read and an unsynchronised reading are faults that claim no error bound; a reading is as old as the read that took it."]
+#![doc = "Reading chrony's tracking report into the clock's health (spec 1 Records 7): the offset, an error bound of |offset| + root dispersion + half the root delay, and sync; a reading that goes stale, a failed read and an unsynchronised reading are faults that claim no error bound; a reading is as old as the read that took it; a clock fed by chronyc reads it on demand."]
 
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use fbx_api::{Clock, ClockHealth, SystemClock, parse_tracking};
@@ -115,17 +117,54 @@ fn an_unsynchronised_reading_claims_no_error_bound() {
     assert_eq!(clock.health().error_ns, u64::MAX);
 }
 
-#[test]
-fn a_fed_clock_counts_its_good_readings() {
-    let clock = SystemClock::fed(Duration::from_mins(1));
-    assert_eq!(clock.readings(), Some(0));
-    clock.set_health(parse_tracking(HEALTHY).expect("a tracking line"));
-    assert_eq!(clock.readings(), Some(1));
-    clock.set_failed();
-    assert_eq!(clock.readings(), Some(1), "a failed read is not a reading");
+fn chronyc(dir: &Path, line: &str, exit: u8) -> PathBuf {
+    let tracking = dir.join("tracking");
+    std::fs::write(&tracking, format!("{line}\n")).expect("a file");
+    let path = dir.join("chronyc");
+    std::fs::write(
+        &path,
+        format!("#!/bin/sh\ncat '{}'\nexit {exit}\n", tracking.display()),
+    )
+    .expect("a script");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("executable");
+    path
+}
+
+#[tokio::test]
+async fn a_clock_fed_by_chronyc_takes_a_reading_when_checked() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let path = chronyc(dir.path(), HEALTHY, 0);
+    let clock = SystemClock::from_chronyc(path.display().to_string(), Duration::from_mins(1));
+    assert!(clock.health().is_fault(), "no reading yet");
+    assert!(clock.check().await, "a reading was taken");
     assert_eq!(
-        SystemClock::with_health(parse_tracking(HEALTHY).expect("a tracking line")).readings(),
-        None,
-        "a clock with fixed health does not count"
+        clock.health(),
+        parse_tracking(HEALTHY).expect("a tracking line")
     );
+    chronyc(dir.path(), UNSYNCED, 0);
+    assert!(clock.check().await);
+    assert!(
+        clock.health().is_fault(),
+        "the check read chrony now, not a minute-old reading"
+    );
+}
+
+#[tokio::test]
+async fn a_chronyc_that_fails_when_checked_is_a_fault_at_once() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let path = chronyc(dir.path(), HEALTHY, 0);
+    let clock = SystemClock::from_chronyc(path.display().to_string(), Duration::from_mins(1));
+    assert!(clock.check().await);
+    assert!(!clock.health().is_fault());
+    chronyc(dir.path(), HEALTHY, 1);
+    assert!(clock.check().await);
+    let failed = clock.health();
+    assert!(failed.is_fault(), "a failed read, well inside the minute");
+    assert_eq!(failed.error_ns, u64::MAX);
+}
+
+#[tokio::test]
+async fn a_clock_with_fixed_health_takes_no_reading_when_checked() {
+    let clock = SystemClock::with_health(parse_tracking(HEALTHY).expect("a tracking line"));
+    assert!(!clock.check().await);
 }

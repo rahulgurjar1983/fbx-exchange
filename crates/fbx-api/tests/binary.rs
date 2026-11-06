@@ -1,4 +1,4 @@
-#![doc = "The `fbx-exchange` binary run as deployed: it reads its settings from the environment and fails without them, serves the API, reads chrony for its clock, takes Coinbase's ticker over verified TLS as the reference, and seals on its schedule (spec 1 part 2, \"The server loop\"). It writes nothing until its clock is trusted, at a launch or a restart, draws a new generation when none is given, refuses a chronyc it cannot run, and serves the faucet only in certification (rule 16)."]
+#![doc = "The `fbx-exchange` binary run as deployed: it reads its settings from the environment and fails without them, serves the API, reads chrony for its clock, takes Coinbase's ticker over verified TLS as the reference, and seals on its schedule (spec 1 part 2, \"The server loop\"). It writes nothing until its clock is trusted, at a launch or a restart, draws its own generation at a launch, refuses a chronyc that gives no line, a database that never answers and a setting that is empty or not Unicode, and serves the faucet only in certification (rule 16)."]
 
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
@@ -218,7 +218,6 @@ async fn exchange_without(
         ("FBX_KEYS_URL", keys_url),
         ("FBX_MASTER_KEY_FILE", path(&master)),
         ("FBX_BUCKET", bucket),
-        ("FBX_GENERATION", GENERATION.to_owned()),
         ("FBX_ENVIRONMENT", "certification".to_owned()),
         ("FBX_LISTEN", addr.to_string()),
         ("FBX_SEAL_INTERVAL_MS", "1000".to_owned()),
@@ -269,9 +268,9 @@ impl Exchange {
     }
 
     async fn exit(&mut self) -> String {
-        let exit = tokio::time::timeout(Duration::from_secs(10), self.child.wait())
+        let exit = tokio::time::timeout(Duration::from_secs(30), self.child.wait())
             .await
-            .expect("it exits within 10 s")
+            .expect("it exits within 30 s")
             .expect("an exit status");
         assert!(!exit.success());
         let mut stderr = String::new();
@@ -500,17 +499,24 @@ async fn plain_http_on_a_public_interface_is_refused() {
 
 #[tokio::test]
 async fn a_setting_that_cannot_work_is_refused_at_start() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let not_pem = write(dir.path(), "not.pem", "not a certificate\n");
+    let not_pem = not_pem.display().to_string();
     for (name, value) in [
         ("FBX_RATE", "0"),
         ("FBX_LEASE_MS", "0"),
         ("FBX_S3_PATH_STYLE", "true"),
+        ("FBX_BUCKET", ""),
+        ("FBX_HOLDER", " "),
+        ("FBX_FEED_CA", not_pem.as_str()),
+        ("FBX_GENERATION", GENERATION),
     ] {
         let mut x = exchange_with(SYNCED, &[(name, value)]).await;
         let exit = tokio::time::timeout(Duration::from_secs(10), x.child.wait())
             .await
             .expect("it exits")
             .expect("an exit status");
-        assert!(!exit.success(), "{name}={value}");
+        assert!(!exit.success(), "{name}={value:?}");
         let mut stderr = String::new();
         x.child
             .stderr
@@ -573,7 +579,7 @@ async fn a_restart_on_an_untrusted_clock_writes_nothing_until_the_clock_is_trust
 async fn a_launch_with_no_generation_given_draws_a_new_one() {
     let mut generations = Vec::new();
     for _ in 0..2 {
-        let mut x = exchange_without(SYNCED, &[], &["FBX_GENERATION"]).await;
+        let mut x = exchange(SYNCED).await;
         x.serving().await;
         let first = x
             .wait_for("the launch", |r| !r.is_empty())
@@ -614,4 +620,73 @@ async fn the_environment_must_be_named_and_production_has_no_faucet() {
         Some(404),
         "no faucet in production"
     );
+}
+
+#[tokio::test]
+async fn a_setting_that_is_not_unicode_is_refused_not_defaulted() {
+    use std::os::unix::ffi::OsStrExt;
+    let mut x = exchange(SYNCED).await;
+    x.child.kill().await.expect("the first process stops");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_fbx-exchange"))
+        .env_clear()
+        .envs(x.settings.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .env("FBX_LEASE_MS", std::ffi::OsStr::from_bytes(b"\xff"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("the binary starts");
+    let exit = tokio::time::timeout(Duration::from_secs(10), child.wait())
+        .await
+        .expect("it exits")
+        .expect("an exit status");
+    assert!(!exit.success());
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .expect("stderr")
+        .read_to_string(&mut stderr)
+        .await
+        .expect("stderr reads");
+    assert!(stderr.contains("FBX_LEASE_MS"), "{stderr}");
+}
+
+async fn silent_server() -> SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port");
+    let addr = listener.local_addr().expect("an address");
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            held.push(stream);
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn a_database_that_never_answers_is_named_and_refused() {
+    for name in ["FBX_KEYS_URL", "FBX_JOURNAL_URL"] {
+        let addr = silent_server().await;
+        let url = format!("postgres://u:p@{addr}/db");
+        let mut x = exchange_with(SYNCED, &[(name, url.as_str())]).await;
+        let stderr = x.exit().await;
+        assert!(stderr.contains(name), "{name}: {stderr}");
+    }
+}
+
+#[tokio::test]
+async fn a_chronyc_that_never_answers_with_a_line_is_refused_at_start() {
+    let mut x = exchange(SYNCED).await;
+    x.child.kill().await.expect("the first process stops");
+    let failing = write(x.dir.path(), "failing-chronyc", "#!/bin/sh\nexit 1\n");
+    std::fs::set_permissions(&failing, std::fs::Permissions::from_mode(0o755)).expect("executable");
+    x.settings.retain(|(k, _)| k != "FBX_CHRONYC");
+    x.settings
+        .push(("FBX_CHRONYC".to_owned(), failing.display().to_string()));
+    x.child = spawn(&x.settings);
+    let stderr = x.exit().await;
+    assert!(stderr.contains("FBX_CHRONYC"), "{stderr}");
 }
