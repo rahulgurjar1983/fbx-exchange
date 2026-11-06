@@ -885,3 +885,21 @@ async fn a_bucket_whose_answer_trickles_after_its_headers_stops_the_start() {
     let stderr = x.exit().await;
     assert!(stderr.contains("the writer"), "{stderr}");
 }
+
+#[tokio::test]
+async fn a_lost_key_store_connection_stops_the_process_naming_it() {
+    let mut x = exchange(SYNCED).await;
+    x.serving().await;
+    let keys = setting(&x, "FBX_KEYS_URL");
+    let (_, database) = keys.rsplit_once('/').expect("a database");
+    connect(&env("FBX_TEST_DATABASE_URL"))
+        .await
+        .execute(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1",
+            &[&database],
+        )
+        .await
+        .expect("the key store's sessions end");
+    let stderr = x.exit().await;
+    assert!(stderr.contains("FBX_KEYS_URL"), "{stderr}");
+}

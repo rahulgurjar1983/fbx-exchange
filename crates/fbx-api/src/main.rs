@@ -434,7 +434,7 @@ mod tests {
 
     #[test]
     fn a_reading_outlives_the_longest_gap_between_two_reads() {
-        let longest = CHRONY_EVERY * 2 + fbx_api::CHRONY_READ_TIMEOUT;
+        let longest = fbx_api::CHRONY_READ_TIMEOUT * 2 + CHRONY_EVERY;
         assert!(
             READING_MAX_AGE > longest,
             "a slow chronyc must not look stale: {READING_MAX_AGE:?} against {longest:?}"
