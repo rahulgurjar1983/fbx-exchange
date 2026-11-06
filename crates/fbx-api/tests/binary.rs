@@ -213,10 +213,29 @@ async fn exchange_without(
         .await
         .expect("install");
     let journal_url = with_role(&journal_admin, &role, &password);
-    let keys_url = database(tag, "identity").await;
     let bucket = bucket(tag).await;
-    let (feed_url, ca) = feed().await;
     let dir = tempfile::tempdir().expect("a directory");
+    exchange_on(
+        tracking,
+        (journal_url, role),
+        bucket,
+        tag,
+        dir,
+        (overrides, removed),
+    )
+    .await
+}
+
+async fn exchange_on(
+    tracking: &str,
+    (journal_url, role): (String, String),
+    bucket: String,
+    tag: u64,
+    dir: tempfile::TempDir,
+    (overrides, removed): (&[(&str, &str)], &[&str]),
+) -> Exchange {
+    let (feed_url, ca) = feed().await;
+    let keys_url = database(tag, "identity").await;
     let master = write(dir.path(), "master.key", &"ab".repeat(32));
     let ca = write(dir.path(), "feed-ca.pem", &ca);
     let chronyc = chronyc(dir.path(), tracking);
@@ -1147,4 +1166,97 @@ async fn a_server_that_cannot_listen_takes_no_lease_and_writes_nothing() {
         .get(0);
     assert_eq!(records, 0, "nor writes a launch");
     drop(taken);
+}
+
+async fn install_command(
+    admin_url: &str,
+    role: &str,
+    password_file: &Path,
+    bucket: &str,
+) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_fbx-exchange"))
+        .arg("install")
+        .env_clear()
+        .env("FBX_ADMIN_URL", admin_url)
+        .env("FBX_WRITER_ROLE", role)
+        .env("FBX_WRITER_PASSWORD_FILE", password_file)
+        .env("FBX_BUCKET", bucket)
+        .env("FBX_RETENTION_DAYS", "1")
+        .env("FBX_S3_PATH_STYLE", "1")
+        .env("AWS_ENDPOINT_URL", env("FBX_TEST_S3_ENDPOINT"))
+        .env("AWS_ACCESS_KEY_ID", env("FBX_TEST_S3_ACCESS_KEY"))
+        .env("AWS_SECRET_ACCESS_KEY", env("FBX_TEST_S3_SECRET_KEY"))
+        .env("AWS_REGION", "us-east-1")
+        .output()
+        .await
+        .expect("the binary runs")
+}
+
+#[tokio::test]
+async fn install_makes_the_journal_and_bucket_the_server_runs_on_and_a_second_install_changes_nothing()
+ {
+    let tag: u64 = rand::rng().random();
+    let admin_url = database(tag, "journal").await;
+    let role = format!("fbx_writer_{tag:016x}");
+    let bucket = format!("fbx-inst-{tag:016x}");
+    let dir = tempfile::tempdir().expect("a directory");
+    let password = write(dir.path(), "writer.password", &format!("pw{tag:016x}\n"));
+    let first = install_command(&admin_url, &role, &password, &bucket).await;
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let again = install_command(&admin_url, &role, &password, &bucket).await;
+    assert!(
+        again.status.success(),
+        "{}",
+        String::from_utf8_lossy(&again.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&again.stdout).contains("already installed"),
+        "{}",
+        String::from_utf8_lossy(&again.stdout)
+    );
+    let journal_url = with_role(&admin_url, &role, &format!("pw{tag:016x}"));
+    let mut x = exchange_on(
+        SYNCED,
+        (journal_url, role.clone()),
+        bucket,
+        tag,
+        dir,
+        (&[], &[]),
+    )
+    .await;
+    x.serving().await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        x.records()
+            .await
+            .iter()
+            .any(|r| matches!(r.body, Body::Seal { .. })),
+        "the server seals on what install made"
+    );
+}
+
+#[tokio::test]
+async fn install_refuses_a_writer_role_it_did_not_make() {
+    let tag: u64 = rand::rng().random();
+    let admin_url = database(tag, "journal").await;
+    let role = format!("fbx_writer_{tag:016x}");
+    connect(&admin_url)
+        .await
+        .batch_execute(&format!("CREATE ROLE {role} LOGIN"))
+        .await
+        .expect("a role install did not make");
+    let bucket = format!("fbx-inst-{tag:016x}");
+    let dir = tempfile::tempdir().expect("a directory");
+    let password = write(dir.path(), "writer.password", "pw");
+    let out = install_command(&admin_url, &role, &password, &bucket).await;
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("writer role"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
