@@ -11,7 +11,7 @@ use aws_sdk_s3::types::{
     DefaultRetention, ObjectLockConfiguration, ObjectLockEnabled, ObjectLockRetentionMode,
     ObjectLockRule,
 };
-use fbx_api::http::{App, AppConfig};
+use fbx_api::http::{App, AppConfig, TrustedHop};
 use fbx_api::keys::{Keys, MasterKey, Scope};
 use fbx_api::signing::{hex, sign};
 use fbx_api::{Clock, ClockHealth, FixedFeed, ManualClock, Quote, ServiceConfig, SystemClock};
@@ -297,7 +297,23 @@ async fn server() -> Server {
     serve_on(p, Arc::new(SystemClock::with_health(HEALTHY))).await
 }
 
+fn config() -> AppConfig {
+    AppConfig {
+        requests_per_second: 20,
+        peer_requests_per_second: 100,
+        trusted_hop: TrustedHop::Loopback,
+    }
+}
+
 async fn serve_on<C: Clock + Send + Sync + 'static>(p: Parts, clock: Arc<C>) -> Server {
+    serve_with(p, clock, config()).await
+}
+
+async fn serve_with<C: Clock + Send + Sync + 'static>(
+    p: Parts,
+    clock: Arc<C>,
+    config: AppConfig,
+) -> Server {
     let db = JournalDb::connect(&p.journal_url, "http", LEASE)
         .await
         .expect("the lease is free");
@@ -326,10 +342,7 @@ async fn serve_on<C: Clock + Send + Sync + 'static>(p: Parts, clock: Arc<C>) -> 
             MasterKey::from_bytes([9; 32]),
         ),
         connect(&p.journal_url).await,
-        AppConfig {
-            requests_per_second: 20,
-            peer_requests_per_second: 100,
-        },
+        config,
     );
     let router = app.router();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -385,6 +398,19 @@ impl Server {
         target: &str,
         body: &Value,
     ) -> (u16, Value) {
+        self.signed_with(key, nonce, method, target, body, &[])
+            .await
+    }
+
+    async fn signed_with(
+        &self,
+        key: &Key,
+        nonce: u64,
+        method: &str,
+        target: &str,
+        body: &Value,
+        extra: &[(&str, String)],
+    ) -> (u16, Value) {
         let body = if body.is_null() {
             Vec::new()
         } else {
@@ -400,7 +426,7 @@ impl Server {
             target,
             &body,
         );
-        let headers = [
+        let mut headers = vec![
             ("fbx-key", hex(&key.id)),
             ("fbx-generation", self.generation.clone()),
             ("fbx-timestamp", ts.to_string()),
@@ -408,6 +434,7 @@ impl Server {
             ("fbx-signature", sig),
             ("content-type", "application/json".to_owned()),
         ];
+        headers.extend(extra.iter().cloned());
         let (status, bytes) = self
             .http
             .send(self.addr, method, target, &headers, body)
@@ -423,6 +450,16 @@ impl Server {
     async fn call(&self, key: &Key, method: &str, target: &str, body: Value) -> (u16, Value) {
         let n = self.nonce.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.signed(key, n, method, target, &body).await
+    }
+
+    async fn call_from(&self, key: &Key, target: &str, forwarded: &[&str]) -> (u16, Value) {
+        let n = self.nonce.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let extra: Vec<_> = forwarded
+            .iter()
+            .map(|v| ("x-forwarded-for", (*v).to_owned()))
+            .collect();
+        self.signed_with(key, n, "GET", target, &Value::Null, &extra)
+            .await
     }
 }
 
@@ -1378,10 +1415,7 @@ async fn markets_states_the_acknowledged_position_before_the_first_step() {
             MasterKey::from_bytes([9; 32]),
         ),
         connect(&p.journal_url).await,
-        AppConfig {
-            requests_per_second: 20,
-            peer_requests_per_second: 100,
-        },
+        config(),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -1409,4 +1443,145 @@ async fn markets_states_the_acknowledged_position_before_the_first_step() {
         json!(acknowledged),
         "the first step is stuck archiving, but the start already knew this: {v}"
     );
+}
+
+#[tokio::test]
+async fn behind_the_front_a_key_works_only_from_the_last_forwarded_address() {
+    let s = server().await;
+    trader(&s, A).await;
+    let key = s.key(A, Scope::Read, &["203.0.113.0/24"]).await;
+    let (status, v) = s.call_from(&key, "/v1/balance", &[]).await;
+    assert_eq!(
+        (status, v["code"].clone()),
+        (403, json!("address")),
+        "with no header the request is local: {v}"
+    );
+    let (status, v) = s
+        .call_from(&key, "/v1/balance", &["198.51.100.7, 203.0.113.9"])
+        .await;
+    assert_eq!(status, 200, "{v}");
+    let (status, v) = s
+        .call_from(&key, "/v1/balance", &["203.0.113.9", "198.51.100.7"])
+        .await;
+    assert_eq!(
+        (status, v["code"].clone()),
+        (403, json!("address")),
+        "the last entry over every header line is the client: {v}"
+    );
+    let (status, v) = s
+        .call_from(&key, "/v1/balance", &["::ffff:203.0.113.9"])
+        .await;
+    assert_eq!(
+        status, 200,
+        "an IPv4-mapped address is its IPv4 address: {v}"
+    );
+    for malformed in [
+        "203.0.113.9, not-an-address",
+        "203.0.113.9,",
+        "203.0.113.9:443",
+    ] {
+        let (status, v) = s.call_from(&key, "/v1/balance", &[malformed]).await;
+        assert_eq!(
+            (status, v["code"].clone()),
+            (401, json!("header")),
+            "{malformed}: {v}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn behind_the_front_each_forwarded_address_gets_its_own_hundred_a_second() {
+    let p = parts().await;
+    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+    let s = serve_on(p, Arc::clone(&clock)).await;
+    let unknown = Key {
+        id: [7; 16],
+        secret: [1; 32],
+    };
+    for i in 0..100 {
+        let (status, v) = s
+            .call_from(&unknown, "/v1/balance", &["198.51.100.7"])
+            .await;
+        assert_eq!((status, v["code"].clone()), (401, json!("key")), "{i}: {v}");
+    }
+    let (status, v) = s
+        .call_from(&unknown, "/v1/balance", &["198.51.100.7"])
+        .await;
+    assert_eq!((status, v["code"].clone()), (429, json!("rate")), "{v}");
+    let (status, v) = s
+        .call_from(&unknown, "/v1/balance", &["198.51.100.8"])
+        .await;
+    assert_eq!(
+        (status, v["code"].clone()),
+        (401, json!("key")),
+        "another client behind the same front has its own bucket: {v}"
+    );
+}
+
+#[tokio::test]
+async fn behind_a_load_balancer_its_header_is_required_and_from_any_other_peer_ignored() {
+    let lb = AppConfig {
+        trusted_hop: TrustedHop::Ranges(vec!["127.0.0.0/8".parse().expect("a range")]),
+        ..config()
+    };
+    let s = serve_with(
+        parts().await,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        lb,
+    )
+    .await;
+    s.app.open_account(A).await.expect("provisioned");
+    let key = s.key(A, Scope::Read, &["203.0.113.0/24"]).await;
+    let (status, v) = s.call_from(&key, "/v1/balance", &["203.0.113.9"]).await;
+    assert_eq!(status, 200, "{v}");
+    for header in [&[][..], &["not-an-address"][..]] {
+        let (status, v) = s.call_from(&key, "/v1/balance", header).await;
+        assert_eq!(
+            (status, v["code"].clone()),
+            (400, json!("framing")),
+            "{header:?}: {v}"
+        );
+    }
+    let elsewhere = AppConfig {
+        trusted_hop: TrustedHop::Ranges(vec!["10.0.0.0/8".parse().expect("a range")]),
+        ..config()
+    };
+    let s = serve_with(
+        parts().await,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        elsewhere,
+    )
+    .await;
+    s.app.open_account(A).await.expect("provisioned");
+    let key = s.key(A, Scope::Read, &["127.0.0.0/8"]).await;
+    let (status, v) = s.call_from(&key, "/v1/balance", &["203.0.113.9"]).await;
+    assert_eq!(
+        status, 200,
+        "a peer outside the load balancer's ranges is its own address: {v}"
+    );
+    let (status, v) = s.call_from(&key, "/v1/balance", &["not-an-address"]).await;
+    assert_eq!(status, 200, "and its header is not read at all: {v}");
+}
+
+#[tokio::test]
+async fn a_generation_no_recovery_explains_is_refused_as_range_not_off_chain() {
+    let s = server().await;
+    let a = trader(&s, A).await;
+    let other = "0123456789abcdef0123456789abcdef";
+    for from_seq in [0, 1, 999_999] {
+        let (status, v) = s
+            .call(
+                &a,
+                "GET",
+                &format!("/v1/history?from_gen={other}&from_seq={from_seq}&limit=5"),
+                Value::Null,
+            )
+            .await;
+        assert_eq!(
+            (status, v["code"].clone()),
+            (400, json!("range")),
+            "{from_seq}: {v}"
+        );
+        assert!(v.get("recovery").is_none(), "{v}");
+    }
 }

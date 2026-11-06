@@ -1231,3 +1231,32 @@ async fn history_page(
         "generation": st.generation,
     }))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use super::{Buckets, take};
+
+    #[test]
+    fn the_address_buckets_never_hold_more_than_a_hundred_thousand() {
+        let buckets = Mutex::new(Buckets::default());
+        let now = Duration::from_secs(10);
+        for key in 0..100_000_u32 {
+            assert!(take(&buckets, key, 100, now), "{key}");
+        }
+        assert!(
+            !take(&buckets, 100_000, 100, now),
+            "a new address over the bound is refused"
+        );
+        assert!(take(&buckets, 7, 100, now), "a known one is still served");
+        assert_eq!(buckets.lock().expect("a lock").map.len(), 100_000);
+        let later = now + Duration::from_secs(1);
+        assert!(
+            take(&buckets, 100_000, 100, later),
+            "a second on, the idle buckets are full and dropped"
+        );
+        assert_eq!(buckets.lock().expect("a lock").map.len(), 1);
+    }
+}
