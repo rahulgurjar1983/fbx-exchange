@@ -1160,3 +1160,161 @@ async fn a_service_first_trusted_exactly_on_the_hour_takes_that_hours_snapshot()
         .count();
     assert_eq!(snapshots, 1, "the 01:00 snapshot is taken at 01:00");
 }
+
+struct TickClock {
+    inner: Arc<ManualClock>,
+    synced_until: UtcMicros,
+}
+
+impl Clock for TickClock {
+    fn now(&self) -> UtcMicros {
+        self.inner.advance(Duration::from_micros(1));
+        self.inner.now()
+    }
+
+    fn monotonic(&self) -> Duration {
+        self.inner.monotonic()
+    }
+
+    fn health(&self) -> ClockHealth {
+        if self.inner.now_utc() > self.synced_until {
+            return UNSYNCED;
+        }
+        self.inner.health()
+    }
+}
+
+async fn ticking(
+    w: &World,
+    synced_until: UtcMicros,
+) -> (
+    Service<TickClock, Arc<FixedFeed>>,
+    Arc<ManualClock>,
+    Arc<FixedFeed>,
+) {
+    let db = JournalDb::connect(&w.writer_url, "service", LEASE)
+        .await
+        .expect("the lease is free");
+    let store = SegmentStore::new(w.s3.clone(), &w.bucket);
+    let writer = Writer::start(db, store, G1, UtcMicros::new(T0 + SECOND))
+        .await
+        .expect("start");
+    let inner = Arc::new(ManualClock::new(UtcMicros::new(T0 + SECOND), HEALTHY));
+    let feed = Arc::new(FixedFeed::new(Some(Quote {
+        mid: Price::new(10_000_000),
+        time: UtcMicros::new(T0 + SECOND),
+    })));
+    let service = Service::new(
+        writer,
+        TickClock {
+            inner: Arc::clone(&inner),
+            synced_until,
+        },
+        Arc::clone(&feed),
+        ServiceConfig {
+            seal_interval: Duration::from_mins(1),
+        },
+    );
+    (service, inner, feed)
+}
+
+#[tokio::test]
+async fn a_request_that_arrives_at_a_seal_takes_the_price_that_batch_just_cleared_as_its_reference()
+{
+    let w = world(true).await;
+    let (mut service, inner, feed) = ticking(&w, UtcMicros::new(u64::MAX)).await;
+    service.step().await.expect("step");
+    for account in [A, B] {
+        service
+            .handle(Request::OpenAccount(account))
+            .await
+            .expect("open");
+        service
+            .handle(Request::Faucet(account, 0))
+            .await
+            .expect("faucet");
+    }
+    service
+        .handle(place(A, 1, Side::Buy, 9_100_000, 1))
+        .await
+        .expect("a buy");
+    service
+        .handle(place(B, 2, Side::Sell, 9_100_000, 1))
+        .await
+        .expect("a sell");
+    inner.set_now(UtcMicros::new(T0 + MINUTE));
+    feed.set(Some(Quote {
+        mid: Price::new(10_000_000),
+        time: UtcMicros::new(T0 + MINUTE),
+    }));
+    service
+        .handle(place(A, 3, Side::Buy, 9_000_000, 1))
+        .await
+        .expect("a request at the seal");
+    let bodies: Vec<Body> = service
+        .writer()
+        .records()
+        .await
+        .expect("records")
+        .into_iter()
+        .map(|rec| rec.body)
+        .collect();
+    assert!(
+        bodies.iter().any(|b| matches!(b, Body::Outcome { .. })),
+        "the batch cleared: {bodies:?}"
+    );
+    let reference = bodies.iter().find_map(|b| match b {
+        Body::OrderAccepted {
+            client_id: 3,
+            reference,
+            ..
+        }
+        | Body::OrderRejected {
+            client_id: 3,
+            reference,
+            ..
+        } => Some(*reference),
+        _ => None,
+    });
+    assert_eq!(
+        reference,
+        Some(Some(Price::new(9_100_000))),
+        "the clear the seal just made is the reference, not the feed's mid"
+    );
+}
+
+#[tokio::test]
+async fn a_fault_that_starts_during_the_seal_a_request_makes_refuses_that_request() {
+    let w = world(true).await;
+    let (mut service, inner, feed) = ticking(&w, UtcMicros::new(T0 + MINUTE)).await;
+    service.step().await.expect("step");
+    service.handle(Request::OpenAccount(A)).await.expect("open");
+    service.handle(Request::Faucet(A, 0)).await.expect("faucet");
+    while inner.now_utc().get() < T0 + MINUTE - SECOND {
+        inner.advance(Duration::from_millis(100));
+        service.step().await.expect("step");
+    }
+    inner.set_now(UtcMicros::new(T0 + MINUTE - 1));
+    feed.set(Some(Quote {
+        mid: Price::new(10_000_000),
+        time: UtcMicros::new(T0 + MINUTE - 1),
+    }));
+    let answer = service.handle(place(A, 1, Side::Buy, 9_900_000, 1)).await;
+    let bodies: Vec<Body> = service
+        .writer()
+        .records()
+        .await
+        .expect("records")
+        .into_iter()
+        .map(|rec| rec.body)
+        .collect();
+    assert_eq!(
+        seals(&bodies),
+        vec![T0 + MINUTE],
+        "the request's own reading was trusted, so the seal went ahead: {answer:?} {bodies:?}"
+    );
+    assert!(
+        matches!(answer, Err(Refusal::Clock)),
+        "the fault read during the seal refuses the new order: {answer:?}"
+    );
+}
