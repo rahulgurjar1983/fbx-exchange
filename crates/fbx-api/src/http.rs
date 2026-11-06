@@ -16,6 +16,7 @@ use fbx_core::engine::{EngineConfig, Place, QueuedRequest, Reply, TimeInForce};
 use fbx_core::{AccountId, Lots, OrderId, Price, Side};
 use fbx_journal::{MAX_JSON_INT, Position, reject_name};
 use fbx_server::{Handled, Request, Writer};
+use ipnet::IpNet;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_postgres::Client;
@@ -29,6 +30,7 @@ use crate::signing::{self, Headers, SignError};
 const TICK: Duration = Duration::from_millis(50);
 const PAGE_MAX: u64 = 1_000;
 const BUCKETS_BEFORE_SWEEP: usize = 10_000;
+const BUCKETS_MAX: usize = 100_000;
 /// The query behind an account's history page: its records in a range of positions.
 pub const HISTORY_SQL: &str = "SELECT seq, line FROM journal WHERE seq >= $1 AND seq <= $2 \
     AND (line::jsonb ->> 'account') = $3 ORDER BY seq LIMIT $4";
@@ -42,12 +44,25 @@ const SWEEP_EVERY: Duration = Duration::from_secs(1);
 const DAY_MICROS: u64 = 86_400_000_000;
 
 /// The API's settings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppConfig {
     /// Requests a second allowed per account over all its keys and sessions.
     pub requests_per_second: u32,
     /// Requests a second allowed from one address before its key is looked up.
     pub peer_requests_per_second: u32,
+    /// The one hop whose `X-Forwarded-For` names the client.
+    pub trusted_hop: TrustedHop,
+}
+
+/// The hop that appends the client's address to `X-Forwarded-For` (spec 1 part 2, "The client's
+/// address").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrustedHop {
+    /// One machine: the front reaches the API over loopback; a request from loopback without the
+    /// header is local.
+    Loopback,
+    /// AWS: the load balancer, from these ranges, always sends the header.
+    Ranges(Vec<IpNet>),
 }
 
 /// The running API: the service task and the state its handlers share.
@@ -612,6 +627,39 @@ impl AppState {
         )
     }
 
+    fn client(&self, headers: &HeaderMap, peer: IpAddr) -> Result<IpAddr, ApiError> {
+        let from_hop = match &self.config.trusted_hop {
+            TrustedHop::Loopback => peer.is_loopback(),
+            TrustedHop::Ranges(ranges) => ranges.iter().any(|r| r.contains(&peer)),
+        };
+        if !from_hop {
+            return Ok(peer);
+        }
+        let refused = || match self.config.trusted_hop {
+            TrustedHop::Loopback => ApiError::from(SignError::Header),
+            TrustedHop::Ranges(_) => ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "framing",
+                "the load balancer's X-Forwarded-For is missing or malformed",
+            ),
+        };
+        let mut lines = headers.get_all("x-forwarded-for").iter().peekable();
+        if lines.peek().is_none() {
+            return match self.config.trusted_hop {
+                TrustedHop::Loopback => Ok(peer),
+                TrustedHop::Ranges(_) => Err(refused()),
+            };
+        }
+        let mut last = None;
+        for line in lines {
+            let line = line.to_str().map_err(|_e| refused())?;
+            last = line.rsplit(',').next().map(str::trim);
+        }
+        last.and_then(|entry| entry.parse::<IpAddr>().ok())
+            .map(canonical)
+            .ok_or_else(refused)
+    }
+
     async fn auth(
         &self,
         method: &Method,
@@ -651,9 +699,10 @@ impl AppState {
             nonce: one("fbx-nonce")?,
             signature: one("fbx-signature")?,
         };
+        let ip = self.client(headers, canonical(peer.ip()))?;
         let now = now_millis();
         let id = signing::precheck(&h, &self.generation, now)?;
-        if !self.take_peer(canonical(peer.ip())) {
+        if !self.take_peer(ip) {
             return Err(ApiError::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 "rate",
@@ -704,7 +753,6 @@ impl AppState {
                 "a read key cannot trade",
             ));
         }
-        let ip = canonical(peer.ip());
         if !key.ranges.is_empty() && !key.ranges.iter().any(|r| r.contains(&ip)) {
             return Err(ApiError::new(
                 StatusCode::FORBIDDEN,
@@ -750,6 +798,9 @@ fn take<K: std::hash::Hash + Eq>(
         buckets
             .map
             .retain(|_, b| now.saturating_sub(b.at) < Duration::from_secs(1));
+    }
+    if buckets.map.len() >= BUCKETS_MAX && !buckets.map.contains_key(&key) {
+        return false;
     }
     let bucket = buckets.map.entry(key).or_insert(Bucket {
         milli_tokens: cap,
@@ -1138,16 +1189,14 @@ async fn generation_at(st: &AppState, seq: i64) -> Result<Option<String>, ApiErr
         .map(|row| signing::hex(&row.get::<_, Vec<u8>>(0))))
 }
 
-async fn recovery_point(st: &AppState, seq: i64) -> Result<Value, ApiError> {
+async fn recovery_point(st: &AppState, seq: i64) -> Result<Option<Value>, ApiError> {
     let row = st
         .journal
         .query_opt(RECOVERY_SQL, &[&seq])
         .await
         .map_err(|_e| ApiError::unavailable("the journal is unavailable"))?;
-    Ok(row.map_or(
-        Value::Null,
-        |r| json!({"gen": signing::hex(&r.get::<_, Vec<u8>>(1)), "seq": r.get::<_, i64>(0)}),
-    ))
+    Ok(row
+        .map(|r| json!({"gen": signing::hex(&r.get::<_, Vec<u8>>(1)), "seq": r.get::<_, i64>(0)})))
 }
 
 async fn history_page(
@@ -1185,12 +1234,19 @@ async fn history_page(
         None => from_gen != st.generation,
     };
     if orphaned {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "off_chain",
-            "that position is not on the active chain",
-        )
-        .with("recovery", recovery_point(st, from_seq).await?));
+        return Err(match recovery_point(st, from_seq).await? {
+            Some(recovery) => ApiError::new(
+                StatusCode::CONFLICT,
+                "off_chain",
+                "that position is not on the active chain",
+            )
+            .with("recovery", recovery),
+            None => ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "range",
+                "from_gen is not the generation at that position",
+            ),
+        });
     }
     let rows = st
         .journal
