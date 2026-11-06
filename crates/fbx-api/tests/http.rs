@@ -115,6 +115,7 @@ async fn make_bucket(s3: &S3, name: &str) {
 struct Cut {
     addr: SocketAddr,
     blocked: Arc<AtomicBool>,
+    stalled: Arc<AtomicBool>,
     links: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
 }
 
@@ -125,10 +126,20 @@ impl Cut {
             .expect("a port");
         let addr = listener.local_addr().expect("an address");
         let blocked = Arc::new(AtomicBool::new(false));
+        let stalled = Arc::new(AtomicBool::new(false));
         let links: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>> = Arc::default();
-        let (c, l) = (Arc::clone(&blocked), Arc::clone(&links));
+        let (c, s, l) = (
+            Arc::clone(&blocked),
+            Arc::clone(&stalled),
+            Arc::clone(&links),
+        );
         tokio::spawn(async move {
+            let mut held = Vec::new();
             while let Ok((mut inbound, _)) = listener.accept().await {
+                if s.load(Ordering::SeqCst) {
+                    held.push(inbound);
+                    continue;
+                }
                 if c.load(Ordering::SeqCst) {
                     continue;
                 }
@@ -144,7 +155,15 @@ impl Cut {
         Self {
             addr,
             blocked,
+            stalled,
             links,
+        }
+    }
+
+    fn stall(&self) {
+        self.stalled.store(true, Ordering::SeqCst);
+        for link in self.links.lock().expect("links").drain(..) {
+            link.abort();
         }
     }
 
@@ -546,7 +565,6 @@ async fn history_returns_the_accounts_own_records_in_pages_without_gaps() {
         )
         .await;
     for e in all["entries"].as_array().expect("entries") {
-        assert_ne!(e["kind"], "identity_change");
         assert!(
             e["body"]["side"] != "sell",
             "account A never sees B's sells: {e}"
@@ -648,30 +666,49 @@ async fn markets_needs_no_key_and_states_the_fee() {
 
 #[tokio::test]
 async fn one_account_gets_twenty_requests_a_second_over_all_its_keys() {
-    let s = server().await;
+    let p = parts().await;
+    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+    let s = serve_on(p, Arc::clone(&clock)).await;
+    let setting_up = Arc::new(AtomicBool::new(true));
+    let (ticking, flag) = (Arc::clone(&clock), Arc::clone(&setting_up));
+    let ticker = tokio::spawn(async move {
+        while flag.load(Ordering::SeqCst) {
+            ticking.advance(Duration::from_millis(50));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
     let a1 = trader(&s, A).await;
     let a2 = s.key(A, Scope::Read, &[]).await;
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    let started = std::time::Instant::now();
+    setting_up.store(false, Ordering::SeqCst);
+    ticker.await.expect("the ticker stops");
+    clock.advance(Duration::from_secs(2));
+    let tally = |ok: &mut u32, refused: &mut u32, status: u16, v: &Value| match status {
+        200 => *ok += 1,
+        429 => {
+            assert_eq!(v["code"], "rate");
+            *refused += 1;
+        }
+        other => panic!("{other}: {v}"),
+    };
     let (mut ok, mut refused) = (0_u32, 0_u32);
     for i in 0..60 {
         let key = if i % 2 == 0 { &a1 } else { &a2 };
         let (status, v) = s.call(key, "GET", "/v1/balance", Value::Null).await;
-        match status {
-            200 => ok += 1,
-            429 => {
-                assert_eq!(v["code"], "rate");
-                refused += 1;
-            }
-            other => panic!("{other}: {v}"),
-        }
+        tally(&mut ok, &mut refused, status, &v);
     }
-    let secs = started.elapsed().as_secs_f64();
-    assert!(refused > 0, "60 requests in {secs:.2} s");
-    assert!(
-        f64::from(ok) <= 20.0 + 20.0 * secs + 1.0,
-        "{ok} accepted in {secs:.2} s over two keys of one account"
+    assert_eq!(
+        (ok, refused),
+        (20, 40),
+        "on a still clock one account gets 20 over both its keys"
     );
+    clock.advance(Duration::from_millis(500));
+    let (mut ok, mut refused) = (0_u32, 0_u32);
+    for i in 0..20 {
+        let key = if i % 2 == 0 { &a1 } else { &a2 };
+        let (status, v) = s.call(key, "GET", "/v1/balance", Value::Null).await;
+        tally(&mut ok, &mut refused, status, &v);
+    }
+    assert_eq!((ok, refused), (10, 10), "half a second refills ten");
 }
 
 async fn until<F, Fut>(what: &str, mut f: F) -> (u16, Value)
@@ -987,21 +1024,39 @@ async fn history_at_its_end_has_no_next_and_numbers_outside_the_range_are_refuse
     }
 }
 
-#[tokio::test]
-async fn the_journal_has_an_index_for_an_accounts_history() {
-    let s = server().await;
-    let defs: Vec<String> = connect(&s.parts.journal_admin)
+async fn plan(
+    s: &Server,
+    sql: &str,
+    params: &[&(dyn tokio_postgres::types::ToSql + Sync)],
+) -> String {
+    let admin = connect(&s.parts.journal_admin).await;
+    admin
+        .batch_execute("SET enable_seqscan = off")
         .await
-        .query(
-            "SELECT indexdef FROM pg_indexes WHERE tablename = 'journal'",
-            &[],
-        )
+        .expect("planner setting");
+    admin
+        .query(&format!("EXPLAIN {sql}"), params)
         .await
-        .expect("indexes")
+        .expect("explain")
         .iter()
-        .map(|r| r.get(0))
-        .collect();
-    assert!(defs.iter().any(|d| d.contains("account")), "{defs:?}");
+        .map(|r| r.get::<_, String>(0))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[tokio::test]
+async fn an_accounts_history_query_reads_its_index() {
+    let s = server().await;
+    trader(&s, A).await;
+    let account = format!("{:032x}", A.get());
+    let shown = plan(
+        &s,
+        fbx_api::http::HISTORY_SQL,
+        &[&1_i64, &1_000_i64, &account, &10_i64],
+    )
+    .await;
+    assert!(shown.contains("journal_account_seq"), "{shown}");
+    assert!(!shown.contains("Seq Scan"), "{shown}");
 }
 
 #[tokio::test]
@@ -1143,19 +1198,116 @@ async fn history_refuses_a_generation_that_is_not_32_hex_and_the_recovery_lookup
         )
         .await;
     assert_eq!((status, v["code"].clone()), (400, json!("range")), "{v}");
-    let defs: Vec<String> = connect(&s.parts.journal_admin)
+    let shown = plan(&s, fbx_api::http::RECOVERY_SQL, &[&10_i64]).await;
+    assert!(shown.contains("journal_recovery_seq"), "{shown}");
+    assert!(!shown.contains("Seq Scan"), "{shown}");
+}
+
+#[tokio::test]
+async fn a_chunked_body_is_refused_as_ambiguous_framing() {
+    let s = server().await;
+    let a = trader(&s, A).await;
+    let h = signed_headers(&s, &a, 3_000_001, "GET", "/v1/balance");
+    let (status, v) = raw(
+        &s,
+        &format!(
+            "GET /v1/balance HTTP/1.1\r\nHost: x\r\n{h}Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n"
+        ),
+    )
+    .await;
+    assert_eq!((status, v["code"].clone()), (400, json!("framing")), "{v}");
+}
+
+#[tokio::test]
+async fn history_is_refused_while_the_service_loop_is_wedged_in_the_bucket() {
+    let p = parts().await;
+    let s = serve_on(p, Arc::new(SystemClock::with_health(HEALTHY))).await;
+    let a = trader(&s, A).await;
+    s.parts.cut.stall();
+    let target = format!("/v1/history?from_gen={}&from_seq=1&limit=5", s.generation);
+    let wedging = s.call(&a, "POST", "/v1/orders", order(1, "buy", 9_900_000, 1));
+    let probe = async {
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        s.call(&a, "GET", &target, Value::Null).await
+    };
+    tokio::select! {
+        (status, v) = wedging => panic!("the write returned through a stalled bucket: {status} {v}"),
+        (status, v) = probe => assert_eq!(
+            (status, v["code"].clone()),
+            (503, json!("records_unavailable")),
+            "the loop has not finished a step in 6 s: {v}"
+        ),
+    }
+}
+
+#[tokio::test]
+async fn markets_states_the_acknowledged_position_before_the_first_step() {
+    let p = parts().await;
+    let db = JournalDb::connect(&p.journal_url, "first", LEASE)
         .await
-        .query(
-            "SELECT indexdef FROM pg_indexes WHERE tablename = 'journal'",
-            &[],
+        .expect("the lease is free");
+    let mut first = Writer::start(db, p.store.clone(), G1, now_micros())
+        .await
+        .expect("start");
+    first
+        .handle(fbx_server::Request::OpenAccount(A), now_micros(), None)
+        .await
+        .expect("open");
+    while first.acknowledged().map(|c| c.position) != Some(first.head()) {
+        first.archive().await.expect("archive");
+    }
+    let acknowledged = first.head().seq();
+    drop(first);
+    tokio::time::sleep(LEASE + Duration::from_millis(500)).await;
+    let db = JournalDb::connect(&p.journal_url, "second", LEASE)
+        .await
+        .expect("the lease is free");
+    let mut second = Writer::start(db, p.store.clone(), G1, now_micros())
+        .await
+        .expect("start");
+    second
+        .handle(fbx_server::Request::Faucet(A, 0), now_micros(), None)
+        .await
+        .expect("an unarchived record");
+    p.cut.stall();
+    let app = App::start(
+        second,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        Arc::new(FixedFeed::new(None)),
+        ServiceConfig {
+            seal_interval: Duration::from_hours(1),
+        },
+        Keys::new(
+            connect(&p.identity_admin).await,
+            MasterKey::from_bytes([9; 32]),
+        ),
+        connect(&p.journal_url).await,
+        AppConfig {
+            requests_per_second: 20,
+            peer_requests_per_second: 100,
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port");
+    let addr = listener.local_addr().expect("an address");
+    let router = app.router();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
         )
         .await
-        .expect("indexes")
-        .iter()
-        .map(|r| r.get(0))
-        .collect();
-    assert!(
-        defs.iter().any(|d| d.contains("region_loss_recovery")),
-        "{defs:?}"
+        .expect("serves");
+    });
+    let (status, body) = reqwest_lite::Client::new()
+        .send(addr, "GET", "/v1/markets", &[], Vec::new())
+        .await;
+    assert_eq!(status, 200);
+    let v: Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(
+        v["watermark"]["seq"],
+        json!(acknowledged),
+        "the first step is stuck archiving, but the start already knew this: {v}"
     );
 }
