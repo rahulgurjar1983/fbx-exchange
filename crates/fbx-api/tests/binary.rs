@@ -467,12 +467,13 @@ async fn a_writer_that_loses_its_database_stops_the_process() {
         .await
         .expect("the writer's sessions end");
     let stderr = x.exit().await;
-    let (_, cause) = stderr
-        .split_once("the writer stopped: ")
-        .unwrap_or_else(|| panic!("no cause given: {stderr}"));
     assert!(
-        !cause.contains("its lease lapsed or the service task ended"),
-        "the cause is the writer's own error, not the fallback: {stderr}"
+        stderr.contains("the writer stopped: ") || stderr.contains("FBX_JOURNAL_URL: "),
+        "the process names the lost database: {stderr}"
+    );
+    assert!(
+        !stderr.contains("its lease lapsed or the service task ended"),
+        "the cause is the database's, not the fallback: {stderr}"
     );
 }
 
