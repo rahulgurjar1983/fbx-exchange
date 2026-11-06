@@ -200,8 +200,9 @@ milestone 3.
 2. **A request target** must match `^/v1/[a-z0-9/_-]*(\?[a-z0-9_]+=[A-Za-z0-9_-]*(&[a-z0-9_]+=[A-Za-z0-9_-]*)*)?$`,
    with no query key twice. Nothing is percent-encoded, so there is nothing to decode and the
    router sees exactly the signed target. HTTP/1.1 and HTTP/2 are served; a request with both
-   `Content-Length` and `Transfer-Encoding`, more than one `Content-Length`, or any
-   `Transfer-Encoding` on a signed request is refused (400) before routing.
+   `Content-Length` and `Transfer-Encoding`, `Content-Length` values that disagree, or any
+   `Transfer-Encoding` on a signed request is refused (400) before routing. Identical repeated
+   `Content-Length` values are one value, as RFC 9112 section 6.3 allows.
 3. **Refusals, in this order:** 400 for a bad target or framing; 401 for a missing or repeated
    header, a generation that is not the newest, a timestamp more than 5 seconds from the
    server's clock, an unknown key, or a
