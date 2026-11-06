@@ -361,7 +361,7 @@ impl<C: Clock, F: Feed> Service<C, F> {
                 let interval = interval_micros(self.config);
                 self.next_seal
                     .get_or_insert_with(|| ceil_multiple(started_at, interval));
-                self.next_snapshot = Some(next_multiple(r.wall.get(), HOUR_MICROS));
+                self.next_snapshot = Some(ceil_multiple(started_at, HOUR_MICROS));
             }
             self.trusted = Some((r.wall.get(), r.mono));
         }
@@ -496,7 +496,10 @@ impl<C: Clock, F: Feed> Service<C, F> {
             let frozen = reference(self.writer.last_clear(), self.feed.latest(), now.wall);
             let sealed_at = self.stamp(now.wall);
             self.writer.seal(scheduled, sealed_at, frozen).await?;
-            let executed = self.stamp(self.clock.now());
+            let after = self.read();
+            self.observe(&after);
+            self.sample(&after, false).await?;
+            let executed = self.stamp(after.wall);
             self.writer.outcome(executed).await?;
             self.wrote();
         }

@@ -106,9 +106,9 @@ pub fn parse_ticker(json: &[u8]) -> Result<Quote, FeedError> {
         return Err(FeedError("a mid of zero".into()));
     }
     let time = OffsetDateTime::parse(&t.time, &Rfc3339).map_err(|e| FeedError(e.to_string()))?;
-    let micros = time
-        .unix_timestamp_nanos()
-        .checked_div(1_000)
+    let micros = u128::try_from(time.unix_timestamp_nanos())
+        .ok()
+        .and_then(|n| n.checked_div(1_000))
         .and_then(|m| u64::try_from(m).ok())
         .ok_or_else(|| FeedError("a time before 1970".into()))?;
     Ok(Quote {

@@ -152,7 +152,9 @@ impl Writer {
                 let (chain, launch) = Chain::launch(generation, now, RULE_VERSION)?;
                 db.append(std::slice::from_ref(&launch)).await?;
                 launched = true;
-                (None, chain, Book::new())
+                let mut book = Book::new();
+                book.launched(launch.time);
+                (None, chain, book)
             } else {
                 let (chain, book) = replay(&records)?;
                 (None, chain, book)

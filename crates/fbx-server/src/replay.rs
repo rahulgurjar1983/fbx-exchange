@@ -34,7 +34,9 @@ pub(crate) fn replay(records: &[Record]) -> Result<(Chain, Book), WriterError> {
     }
     let (chain, launch) = Chain::launch(first.position.generation(), first.time, rule_version)?;
     same(records, 0, &[launch])?;
-    replay_after(chain, Book::new(), records.get(1..).unwrap_or_default())
+    let mut book = Book::new();
+    book.launched(first.time);
+    replay_after(chain, book, records.get(1..).unwrap_or_default())
 }
 
 /// Writes `records` again after the state `chain` and `book` hold, as [`replay`] does after

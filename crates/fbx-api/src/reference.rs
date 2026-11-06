@@ -20,7 +20,10 @@ pub fn reference(
 ) -> Option<Price> {
     let holdable = |p: Price| p.ticks() <= MAX_JSON_INT;
     if let Some((price, at)) = last_clear
-        && now.get().saturating_sub(at.get()) < CLEAR_FOR_MICROS
+        && now
+            .get()
+            .checked_sub(at.get())
+            .is_some_and(|age| age < CLEAR_FOR_MICROS)
     {
         return holdable(price).then_some(price);
     }

@@ -134,8 +134,9 @@ pub enum Resume {
     Fresh,
     /// The first scheduled time after this one, the last the journal shows sealed or skipped.
     After(UtcMicros),
-    /// The first scheduled time at or after this one, a region-loss recovery's: what happened
-    /// before it is unknown and no seal is claimed skipped (spec 1 Records 3).
+    /// The first scheduled time at or after this one: a region-loss recovery's, when what
+    /// happened before it is unknown and no seal is claimed skipped (spec 1 Records 3); or the
+    /// launch's, when nothing has been scheduled yet.
     From(UtcMicros),
 }
 
@@ -152,6 +153,7 @@ pub(crate) struct Book {
     last_clear: Option<(Price, UtcMicros)>,
     last_scheduled: Option<UtcMicros>,
     recovered_at: Option<UtcMicros>,
+    launched_at: Option<UtcMicros>,
 }
 
 impl Book {
@@ -165,6 +167,7 @@ impl Book {
             last_clear: None,
             last_scheduled: None,
             recovered_at: None,
+            launched_at: None,
         }
     }
 
@@ -205,11 +208,15 @@ impl Book {
     }
 
     pub(crate) const fn resume(&self) -> Resume {
-        match (self.recovered_at, self.last_scheduled) {
-            (Some(at), _) => Resume::From(at),
-            (None, Some(last)) => Resume::After(last),
-            (None, None) => Resume::Fresh,
+        match (self.recovered_at, self.last_scheduled, self.launched_at) {
+            (Some(at), _, _) | (None, None, Some(at)) => Resume::From(at),
+            (None, Some(last), _) => Resume::After(last),
+            (None, None, None) => Resume::Fresh,
         }
+    }
+
+    pub(crate) const fn launched(&mut self, at: UtcMicros) {
+        self.launched_at = Some(at);
     }
 
     pub(crate) const fn recovered(&mut self, at: UtcMicros) {
