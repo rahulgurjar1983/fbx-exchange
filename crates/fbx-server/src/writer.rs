@@ -80,6 +80,7 @@ pub struct Writer {
     passed_over: Vec<(Position, String)>,
     stopped: bool,
     launched: bool,
+    found: Position,
 }
 
 impl fmt::Debug for Writer {
@@ -174,8 +175,10 @@ impl Writer {
             passed_over,
             stopped: false,
             launched,
+            found: Position::new(generation, 0),
         };
         writer.renew_now().await?;
+        writer.found = writer.head();
         if writer.book.is_sealed() {
             writer.outcome(now).await?;
         }
@@ -502,10 +505,17 @@ impl Writer {
     }
 
     /// Whether this writer launched the journal: it found it empty and wrote the launch record.
-    /// If not, any record not yet in the bucket was left there by an earlier writer.
     #[must_use]
     pub const fn launched(&self) -> bool {
         self.launched
+    }
+
+    /// The last record the journal held when this writer started, before any record of its
+    /// own (the launch, or a recovered batch's outcome). A record at or before it not yet in the
+    /// bucket was left there by an earlier writer.
+    #[must_use]
+    pub const fn found(&self) -> Position {
+        self.found
     }
 
     /// The last record written.

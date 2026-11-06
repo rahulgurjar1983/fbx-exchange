@@ -164,8 +164,8 @@ impl<C: Clock, F: Feed> Service<C, F> {
         let mut inherited = None;
         if !acknowledges(&writer, writer.head()) {
             unarchived.push_back((writer.head().seq(), mono));
-            if !writer.launched() {
-                inherited = Some(writer.head().seq());
+            if !writer.launched() && !acknowledges(&writer, writer.found()) {
+                inherited = Some(writer.found().seq());
             }
         }
         let after_last = writer
@@ -295,6 +295,12 @@ impl<C: Clock, F: Feed> Service<C, F> {
             Err(e) if e.is_input() => Err(Refusal::Invalid),
             Err(e) => Err(failed(e)),
         }
+    }
+
+    /// The next scheduled time to seal or skip, once the clock has placed the schedule.
+    #[must_use]
+    pub fn next_seal(&self) -> Option<UtcMicros> {
+        self.next_seal.map(UtcMicros::new)
     }
 
     /// Whether the bucket has acknowledged `position`, so an answer that reflects it may go out
