@@ -1364,3 +1364,56 @@ async fn a_journal_launched_on_an_untrusted_clock_is_scheduled_from_the_first_tr
         "the schedule starts at the first trusted reading, not the launch's untrusted time"
     );
 }
+
+#[tokio::test]
+async fn a_restart_after_a_launch_on_a_clock_running_ahead_is_scheduled_from_the_first_trusted_reading()
+ {
+    let w = world(true).await;
+    let r = start_at(
+        &w,
+        T0 + 20 * MINUTE + SECOND,
+        Duration::from_mins(1),
+        UNSYNCED,
+    )
+    .await;
+    let mut r = restart(&w, r, T0 + 5 * SECOND, Duration::from_mins(1), HEALTHY).await;
+    r.advance(Duration::from_mins(1)).await;
+    assert_eq!(
+        seals(&r.bodies().await),
+        vec![T0 + MINUTE],
+        "a launch time ahead of the first trusted reading does not hold the schedule back"
+    );
+}
+
+#[tokio::test]
+async fn an_outcome_a_request_seals_is_archived_before_the_request_returns() {
+    let w = world(true).await;
+    let mut r = run(&w, T0 + SECOND).await;
+    two_accounts(&mut r).await;
+    r.handle(place(A, 1, Side::Buy, 9_900_000, 1))
+        .await
+        .expect("a buy");
+    r.advance(Duration::from_secs(58)).await;
+    r.clock.advance(Duration::from_secs(1));
+    r.feed.set(Some(Quote {
+        mid: Price::new(10_000_000),
+        time: r.clock.now_utc(),
+    }));
+    r.handle(place(B, 2, Side::Buy, 9_900_000, 1))
+        .await
+        .expect("a request at the seal");
+    let outcome = r
+        .service
+        .writer()
+        .records()
+        .await
+        .expect("records")
+        .into_iter()
+        .find(|rec| matches!(rec.body, Body::Outcome { .. }))
+        .map(|rec| rec.position)
+        .expect("the seal the request made has its outcome");
+    assert!(
+        r.service.is_acknowledged(outcome),
+        "the outcome is in the bucket right after it, not at the next step"
+    );
+}
