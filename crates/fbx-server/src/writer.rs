@@ -164,7 +164,7 @@ impl Writer {
             }
         };
         db.renew().await?;
-        let archiver = Archiver::reconcile_renewing(&mut db, &store).await?;
+        let archiver = Archiver::reconcile(&mut db, &store).await?;
         let mut writer = Self {
             db,
             store,

@@ -311,6 +311,13 @@ async fn run<C: Clock, F: Feed>(
                     Command::Write { request, reply } => match service.handle(request).await {
                         Ok(handled) => pending.push((reply, write_answer(&handled), true)),
                         Err(refusal) => {
+                            if service.writer().is_stopped() {
+                                *cause.lock().unwrap_or_else(PoisonError::into_inner) =
+                                    Some(match &refusal {
+                                        Refusal::Failed(why) => why.clone(),
+                                        other => format!("{other:?}"),
+                                    });
+                            }
                             let _ = reply.send(Err(Fail::Refused(refusal)));
                         }
                     },

@@ -17,41 +17,21 @@ pub struct Archiver {
 
 impl Archiver {
     /// Starts from what the bucket already holds: the unbroken run of defined segments whose
-    /// objects are present with the bytes their rows give.
+    /// objects are present with the bytes their rows give. Before each segment's check, once a
+    /// tenth of the lease has passed, it renews the lease `db` holds, so a long check keeps it;
+    /// renewing before the work, not after, keeps every gap between renewals to one check.
     ///
     /// # Errors
     ///
     /// Fails with [`IoError::is_integrity_breach`] if a defined segment's key holds other
-    /// bytes, and on a database or storage error.
-    pub async fn reconcile(db: &JournalDb, store: &SegmentStore) -> Result<Self, IoError> {
+    /// bytes, with [`IoError::is_fenced`] if the lease is lost, and on a database or storage
+    /// error.
+    pub async fn reconcile(db: &mut JournalDb, store: &SegmentStore) -> Result<Self, IoError> {
+        let mut lease = Renewal::new(db);
         let mut walk = Walk::default();
         for key in db.segments().await? {
+            lease.due(db).await?;
             walk.check(db, store, key).await?;
-        }
-        Ok(Self {
-            acknowledged: walk.acknowledged,
-        })
-    }
-
-    /// Reconciles as [`Archiver::reconcile`] does, renewing the lease `db` holds whenever a
-    /// tenth of its length has passed, so a check of many segments does not lose it.
-    ///
-    /// # Errors
-    ///
-    /// As [`Archiver::reconcile`], and with [`IoError::is_fenced`] if the lease is lost.
-    pub async fn reconcile_renewing(
-        db: &mut JournalDb,
-        store: &SegmentStore,
-    ) -> Result<Self, IoError> {
-        let every = db.ttl().checked_div(10).unwrap_or_default();
-        let mut renewed = Instant::now();
-        let mut walk = Walk::default();
-        for key in db.segments().await? {
-            walk.check(db, store, key).await?;
-            if renewed.elapsed() >= every {
-                renewed = Instant::now();
-                db.renew().await?;
-            }
         }
         Ok(Self {
             acknowledged: walk.acknowledged,
@@ -95,8 +75,10 @@ impl Archiver {
         store: &SegmentStore,
         acked: &mut (dyn FnMut(u64) + Send),
     ) -> Result<Option<Checkpoint>, IoError> {
+        let mut lease = Renewal::new(db);
         let done = self.acknowledged.map_or(0, |c| c.position.seq());
         for key in db.segments_from(done.saturating_add(1)).await? {
+            lease.due(db).await?;
             let segment = defined(db, key.first()).await?;
             store.put(&segment).await?;
             self.acknowledged = Some(end(&segment));
@@ -105,6 +87,7 @@ impl Archiver {
         let mut last_defined = db.last_defined().await?;
         let tail = db.tail().await?.map_or(0, |t| t.position.seq());
         while tail > last_defined {
+            lease.due(db).await?;
             let first = last_defined.saturating_add(1);
             let last = db.generation_end(first).await?;
             let segment = db.define_segment(first, last).await?;
@@ -114,6 +97,28 @@ impl Archiver {
             last_defined = last;
         }
         Ok(self.acknowledged)
+    }
+}
+
+struct Renewal {
+    every: std::time::Duration,
+    renewed: Instant,
+}
+
+impl Renewal {
+    fn new(db: &JournalDb) -> Self {
+        Self {
+            every: db.ttl().checked_div(10).unwrap_or_default(),
+            renewed: Instant::now(),
+        }
+    }
+
+    async fn due(&mut self, db: &mut JournalDb) -> Result<(), IoError> {
+        if self.renewed.elapsed() >= self.every {
+            self.renewed = Instant::now();
+            db.renew().await?;
+        }
+        Ok(())
     }
 }
 

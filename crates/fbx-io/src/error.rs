@@ -54,6 +54,15 @@ impl IoError {
         matches!(self.kind, Kind::IntegrityBreach(_))
     }
 
+    pub(crate) fn unanswered() -> Self {
+        Self {
+            kind: Kind::Storage(format!(
+                "the journal database gave no answer in {} ms",
+                crate::db::STATEMENT_BOUND.as_millis()
+            )),
+        }
+    }
+
     pub(crate) const fn invalid(reason: &'static str) -> Self {
         Self {
             kind: Kind::Invalid(reason),

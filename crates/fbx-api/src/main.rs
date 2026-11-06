@@ -23,10 +23,12 @@
 //! A setting that is set but empty, or not Unicode, is refused. `FBX_GENERATION` is refused:
 //! a launch draws its own random generation (spec 1 Records 2). A database that does not answer
 //! in 5 seconds (15 for the lease, which may wait out a takeover), or holds a statement or a
-//! lock for 5 seconds, is refused with its setting named. Each bucket call is bounded too: an
-//! attempt, each read and each object's body by the lower of 3 seconds and a quarter of the
-//! lease, the call by half the lease, so
-//! a silent bucket is a records outage and never stops the loop.
+//! lock for 5 seconds, is refused with its setting named. Each journal statement gives up after
+//! 2.5 seconds. Each bucket call is bounded too: an attempt, each read and each object's body by
+//! the lower of 3 seconds and an eighth of the lease, the call by a quarter of it, so a silent
+//! bucket is a records outage and never stops the loop. The lease is renewed before each unit of
+//! long work once a tenth of it has passed, so the floor of 10 seconds holds: a tenth, one bucket
+//! read with its body and two statements stay under it.
 //!
 //! chronyc must give a tracking line within 10 seconds of the start, synchronised or not, or the
 //! process stops with `FBX_CHRONYC` named. chrony is then read every 200 ms, each read bounded
@@ -59,7 +61,7 @@ use rand::RngExt;
 use tokio_postgres::NoTls;
 
 const READING_MAX_AGE: Duration = Duration::from_secs(1);
-const MIN_LEASE_MS: u64 = 6_000;
+const MIN_LEASE_MS: u64 = 10_000;
 const DATABASE_LIMITS: &str = "SET statement_timeout = '5s'; SET lock_timeout = '5s'";
 const CHRONY_EVERY: Duration = Duration::from_millis(200);
 const CHRONY_PROBE_FOR: Duration = Duration::from_secs(10);
@@ -132,8 +134,9 @@ fn lease_ms(value: &str) -> Result<u64, String> {
     let ms = positive("FBX_LEASE_MS", value)?;
     if ms < MIN_LEASE_MS {
         return Err(format!(
-            "FBX_LEASE_MS must be at least {MIN_LEASE_MS}: one bucket call (half the lease) and one \
-             database statement (2 s) must fit between two renewals"
+            "FBX_LEASE_MS must be at least {MIN_LEASE_MS}: a tenth of the lease, one bucket read \
+             (three eighths of it) and two journal statements (2.5 s each) must fit between two \
+             renewals"
         ));
     }
     Ok(ms)
@@ -402,14 +405,14 @@ async fn run() -> Result<(), String> {
 
 fn bucket_attempt(lease: Duration) -> Duration {
     lease
-        .checked_div(4)
+        .checked_div(8)
         .unwrap_or_default()
         .min(Duration::from_secs(3))
 }
 
 async fn s3_client(path_style: bool, lease: Duration) -> aws_sdk_s3::Client {
     let attempt = bucket_attempt(lease);
-    let call = lease.checked_div(2).unwrap_or_default();
+    let call = lease.checked_div(4).unwrap_or_default();
     let sdk = aws_config::defaults(BehaviorVersion::latest()).load().await;
     aws_sdk_s3::Client::from_conf(
         aws_sdk_s3::config::Builder::from(&sdk)
