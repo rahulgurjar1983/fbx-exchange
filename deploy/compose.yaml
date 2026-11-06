@@ -73,7 +73,7 @@ services:
       chrony: { condition: service_started }
     environment:
       <<: *store
-      FBX_GENERATION: ${FBX_GENERATION:?FBX_GENERATION must be set}
+      FBX_ENVIRONMENT: ${FBX_ENVIRONMENT:?FBX_ENVIRONMENT must be certification or production}
       FBX_LISTEN: 127.0.0.1:8080
       FBX_SEAL_INTERVAL_MS: ${FBX_SEAL_INTERVAL_MS:-1000}
       FBX_MASTER_KEY_FILE: /run/fbx-secrets/master_key
