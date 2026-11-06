@@ -1,4 +1,4 @@
-#![doc = "Fetching Coinbase's ticker over verified TLS (spec 1 rule 3): a server the client trusts is read; one it does not trust, a plain-HTTP address, an error status and a body that is not a ticker are refused."]
+#![doc = "Fetching Coinbase's ticker over verified TLS (spec 1 rule 3): a server the client trusts is read; one it does not trust (by the system roots or by the roots it was given), one whose certificate names another host, a plain-HTTP address, an error status and a body that is not a ticker are refused."]
 
 use std::net::SocketAddr;
 
@@ -20,8 +20,11 @@ async fn serve(status: StatusCode, body: &'static [u8]) -> Server {
 }
 
 async fn serve_owned(status: StatusCode, body: Vec<u8>) -> Server {
-    let ca =
-        rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).expect("a certificate");
+    serve_as("localhost", status, body).await
+}
+
+async fn serve_as(host: &str, status: StatusCode, body: Vec<u8>) -> Server {
+    let ca = rcgen::generate_simple_self_signed(vec![host.to_owned()]).expect("a certificate");
     let cert = ca.cert.pem();
     let key = ca.signing_key.serialize_pem();
     let config = RustlsConfig::from_pem(cert.clone().into_bytes(), key.into_bytes())
@@ -93,4 +96,25 @@ async fn a_body_over_64_kib_is_refused() {
     let coinbase = Coinbase::with_roots(&url(&s), s.ca.as_bytes()).expect("a client");
     let e = coinbase.fetch().await.expect_err("too large for a ticker");
     assert!(e.to_string().contains("64 KiB"), "{e}");
+}
+
+#[tokio::test]
+async fn a_server_signed_by_a_root_outside_the_given_bundle_is_refused() {
+    let s = serve(StatusCode::OK, TICKER).await;
+    let other = serve(StatusCode::OK, TICKER).await;
+    let coinbase = Coinbase::with_roots(&url(&s), other.ca.as_bytes()).expect("a client");
+    coinbase
+        .fetch()
+        .await
+        .expect_err("the bundle holds another server's certificate, not this one's");
+}
+
+#[tokio::test]
+async fn a_certificate_for_another_host_is_refused() {
+    let s = serve_as("example.com", StatusCode::OK, TICKER.to_vec()).await;
+    let coinbase = Coinbase::with_roots(&url(&s), s.ca.as_bytes()).expect("a client");
+    coinbase
+        .fetch()
+        .await
+        .expect_err("a trusted certificate that names example.com, not localhost");
 }

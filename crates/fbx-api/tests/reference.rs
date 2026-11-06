@@ -1,6 +1,6 @@
-#![doc = "Spec 1 rule 3: the reference price is the last clearing price under 10 minutes old, else a fresh Coinbase mid, else none."]
+#![doc = "Spec 1 rule 3: the reference price is the last clearing price under 10 minutes old, else a fresh Coinbase mid, else none; a fetched quote replaces the held one only if it would pass those checks."]
 
-use fbx_api::{Quote, parse_ticker, reference};
+use fbx_api::{Feed, FixedFeed, Quote, parse_ticker, reference};
 use fbx_core::Price;
 use fbx_journal::UtcMicros;
 
@@ -111,4 +111,24 @@ fn a_clear_stamped_ahead_of_now_is_not_the_reference() {
 fn a_ticker_time_before_1970_is_refused_even_by_a_nanosecond() {
     let just_before = br#"{"bid":"100.00","ask":"100.02","time":"1969-12-31T23:59:59.999999999Z"}"#;
     parse_ticker(just_before).expect_err("a time before 1970");
+}
+
+#[test]
+fn a_fetched_quote_that_would_fail_the_checks_does_not_replace_a_good_one() {
+    let feed = FixedFeed::new(None);
+    let good = quote(NOW - SECOND);
+    assert!(feed.offer(good, at(NOW)), "a fresh quote is held");
+    for bad in [quote(NOW - 11 * SECOND), quote(NOW + 2 * SECOND)] {
+        assert!(!feed.offer(bad, at(NOW)), "{bad:?}");
+        assert_eq!(feed.latest(), Some(good), "the good quote is kept");
+    }
+    let unholdable = Quote {
+        mid: Price::new(1 << 53),
+        time: at(NOW),
+    };
+    assert!(!feed.offer(unholdable, at(NOW)));
+    assert_eq!(feed.latest(), Some(good));
+    let newer = quote(NOW);
+    assert!(feed.offer(newer, at(NOW)));
+    assert_eq!(feed.latest(), Some(newer));
 }

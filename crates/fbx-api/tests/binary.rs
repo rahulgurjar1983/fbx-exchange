@@ -1,4 +1,4 @@
-#![doc = "The `fbx-exchange` binary run as deployed: it reads its settings from the environment and fails without them, serves the API, reads chrony for its clock, takes Coinbase's ticker over verified TLS as the reference, and seals on its schedule (spec 1 part 2, \"The server loop\")."]
+#![doc = "The `fbx-exchange` binary run as deployed: it reads its settings from the environment and fails without them, serves the API, reads chrony for its clock, takes Coinbase's ticker over verified TLS as the reference, and seals on its schedule (spec 1 part 2, \"The server loop\"). It writes nothing until its clock is trusted, at a launch or a restart, draws a new generation when none is given, refuses a chronyc it cannot run, and serves the faucet only in certification (rule 16)."]
 
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
@@ -17,7 +17,7 @@ use axum::routing::get;
 use axum_server::tls_rustls::RustlsConfig;
 use fbx_api::parse_ticker;
 use fbx_io::install;
-use fbx_journal::{Body, MAX_JSON_INT, Record};
+use fbx_journal::{Body, MAX_JSON_INT, Record, SkipReason};
 use rand::RngExt;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -168,6 +168,7 @@ struct Exchange {
     journal_url: String,
     role: String,
     dir: tempfile::TempDir,
+    settings: Vec<(String, String)>,
 }
 
 async fn exchange(tracking: &str) -> Exchange {
@@ -175,6 +176,25 @@ async fn exchange(tracking: &str) -> Exchange {
 }
 
 async fn exchange_with(tracking: &str, overrides: &[(&str, &str)]) -> Exchange {
+    exchange_without(tracking, overrides, &[]).await
+}
+
+fn spawn(settings: &[(String, String)]) -> Child {
+    Command::new(env!("CARGO_BIN_EXE_fbx-exchange"))
+        .env_clear()
+        .envs(settings.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("the binary starts")
+}
+
+async fn exchange_without(
+    tracking: &str,
+    overrides: &[(&str, &str)],
+    removed: &[&str],
+) -> Exchange {
     let tag: u64 = rand::rng().random();
     let journal_admin = database(tag, "journal").await;
     let mut admin = connect(&journal_admin).await;
@@ -192,35 +212,40 @@ async fn exchange_with(tracking: &str, overrides: &[(&str, &str)]) -> Exchange {
     let ca = write(dir.path(), "feed-ca.pem", &ca);
     let chronyc = chronyc(dir.path(), tracking);
     let addr = free_port();
-    let child = Command::new(env!("CARGO_BIN_EXE_fbx-exchange"))
-        .env_clear()
-        .env("FBX_JOURNAL_URL", &journal_url)
-        .env("FBX_KEYS_URL", &keys_url)
-        .env("FBX_MASTER_KEY_FILE", &master)
-        .env("FBX_BUCKET", &bucket)
-        .env("FBX_GENERATION", GENERATION)
-        .env("FBX_LISTEN", addr.to_string())
-        .env("FBX_SEAL_INTERVAL_MS", "1000")
-        .env("FBX_FEED_URL", &feed_url)
-        .env("FBX_FEED_CA", &ca)
-        .env("FBX_CHRONYC", &chronyc)
-        .env("FBX_S3_PATH_STYLE", "1")
-        .env("AWS_ENDPOINT_URL", env("FBX_TEST_S3_ENDPOINT"))
-        .env("AWS_ACCESS_KEY_ID", env("FBX_TEST_S3_ACCESS_KEY"))
-        .env("AWS_SECRET_ACCESS_KEY", env("FBX_TEST_S3_SECRET_KEY"))
-        .env("AWS_REGION", "us-east-1")
-        .envs(overrides.iter().copied())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .expect("the binary starts");
+    let path = |p: &Path| p.display().to_string();
+    let mut settings: Vec<(String, String)> = [
+        ("FBX_JOURNAL_URL", journal_url.clone()),
+        ("FBX_KEYS_URL", keys_url),
+        ("FBX_MASTER_KEY_FILE", path(&master)),
+        ("FBX_BUCKET", bucket),
+        ("FBX_GENERATION", GENERATION.to_owned()),
+        ("FBX_ENVIRONMENT", "certification".to_owned()),
+        ("FBX_LISTEN", addr.to_string()),
+        ("FBX_SEAL_INTERVAL_MS", "1000".to_owned()),
+        ("FBX_FEED_URL", feed_url),
+        ("FBX_FEED_CA", path(&ca)),
+        ("FBX_CHRONYC", path(&chronyc)),
+        ("FBX_S3_PATH_STYLE", "1".to_owned()),
+        ("AWS_ENDPOINT_URL", env("FBX_TEST_S3_ENDPOINT")),
+        ("AWS_ACCESS_KEY_ID", env("FBX_TEST_S3_ACCESS_KEY")),
+        ("AWS_SECRET_ACCESS_KEY", env("FBX_TEST_S3_SECRET_KEY")),
+        ("AWS_REGION", "us-east-1".to_owned()),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_owned(), v))
+    .collect();
+    for (name, value) in overrides {
+        settings.retain(|(k, _)| k != name);
+        settings.push(((*name).to_owned(), (*value).to_owned()));
+    }
+    settings.retain(|(k, _)| !removed.contains(&k.as_str()));
     Exchange {
-        child,
+        child: spawn(&settings),
         addr,
         journal_url,
         role,
         dir,
+        settings,
     }
 }
 
@@ -237,6 +262,43 @@ async fn get_markets(addr: SocketAddr) -> Option<u16> {
 }
 
 impl Exchange {
+    async fn start_again(&mut self, tracking: &str) {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        self.set_tracking(tracking);
+        self.child = spawn(&self.settings);
+    }
+
+    async fn exit(&mut self) -> String {
+        let exit = tokio::time::timeout(Duration::from_secs(10), self.child.wait())
+            .await
+            .expect("it exits within 10 s")
+            .expect("an exit status");
+        assert!(!exit.success());
+        let mut stderr = String::new();
+        self.child
+            .stderr
+            .take()
+            .expect("stderr")
+            .read_to_string(&mut stderr)
+            .await
+            .expect("stderr reads");
+        stderr
+    }
+
+    async fn post_faucet(&self) -> Option<u16> {
+        let mut stream = tokio::net::TcpStream::connect(self.addr).await.ok()?;
+        stream
+            .write_all(
+                b"POST /v1/faucet HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .ok()?;
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer).await.ok()?;
+        let text = String::from_utf8_lossy(&answer);
+        text.split_whitespace().nth(1)?.parse().ok()
+    }
+
     async fn serving(&mut self) {
         for _ in 0..300 {
             if let Some(status) = get_markets(self.addr).await {
@@ -306,10 +368,11 @@ async fn the_binary_seals_on_its_clock_with_coinbase_as_the_reference() {
     );
     assert!(references.iter().all(|r| *r == Some(mid)), "{references:?}");
     assert!(
-        !records
-            .iter()
-            .any(|r| matches!(r.body, Body::SealSkipped { .. })),
-        "nothing skipped on a synced clock"
+        !records.iter().any(|r| matches!(
+            r.body,
+            Body::SealSkipped { reason, .. } if reason != SkipReason::Late
+        )),
+        "nothing skipped for the clock or records on a synced clock"
     );
 }
 
@@ -344,23 +407,52 @@ async fn a_hung_chrony_is_a_fault_the_journal_shows_and_sealing_resumes_after_it
         r.iter().any(|rec| matches!(rec.body, Body::Seal { .. }))
     })
     .await;
+    let hung_at = x
+        .records()
+        .await
+        .last()
+        .map(|rec| rec.position.seq())
+        .expect("records");
     x.hang_chrony();
     let records = x
-        .wait_for("a fault sample with no error bound", |r| {
+        .wait_for("a fault sample with no error bound after the hang", |r| {
             r.iter().any(|rec| {
-                matches!(rec.body, Body::ClockSample { error_ns, .. } if error_ns == MAX_JSON_INT)
+                rec.position.seq() > hung_at
+                    && matches!(rec.body, Body::ClockSample { error_ns, .. } if error_ns == MAX_JSON_INT)
             })
         })
         .await;
     let fault_at = records
         .iter()
-        .find(|rec| matches!(rec.body, Body::ClockSample { error_ns, .. } if error_ns == MAX_JSON_INT))
+        .find(|rec| {
+            rec.position.seq() > hung_at
+                && matches!(rec.body, Body::ClockSample { error_ns, .. } if error_ns == MAX_JSON_INT)
+        })
         .map(|rec| rec.position.seq())
         .expect("the fault sample");
+    x.wait_for("a time skipped for the clock during the hang", |r| {
+        r.iter().any(|rec| {
+            rec.position.seq() > fault_at
+                && matches!(
+                    rec.body,
+                    Body::SealSkipped {
+                        reason: SkipReason::Clock,
+                        ..
+                    }
+                )
+        })
+    })
+    .await;
+    let skipped_at = x
+        .records()
+        .await
+        .last()
+        .map(|rec| rec.position.seq())
+        .expect("records");
     x.set_tracking(SYNCED);
     x.wait_for("a seal after the fault", |r| {
         r.iter()
-            .any(|rec| matches!(rec.body, Body::Seal { .. }) && rec.position.seq() > fault_at)
+            .any(|rec| matches!(rec.body, Body::Seal { .. }) && rec.position.seq() > skipped_at)
     })
     .await;
 }
@@ -441,4 +533,85 @@ async fn the_binary_fails_without_its_settings() {
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("FBX_JOURNAL_URL"), "{stderr}");
+}
+
+#[tokio::test]
+async fn a_launch_that_waits_longer_than_its_lease_for_a_trusted_clock_still_starts() {
+    let mut x = exchange_with(UNSYNCED, &[("FBX_LEASE_MS", "1000")]).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    x.set_tracking(SYNCED);
+    x.serving().await;
+    x.wait_for("a seal", |r| {
+        r.iter().any(|rec| matches!(rec.body, Body::Seal { .. }))
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_restart_on_an_untrusted_clock_writes_nothing_until_the_clock_is_trusted() {
+    let mut x = exchange_with(SYNCED, &[("FBX_LEASE_MS", "1000")]).await;
+    x.serving().await;
+    x.wait_for("a seal", |r| {
+        r.iter().any(|rec| matches!(rec.body, Body::Seal { .. }))
+    })
+    .await;
+    x.child.kill().await.expect("the first process stops");
+    let before = x.records().await.len();
+    x.start_again(UNSYNCED).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        x.records().await.len(),
+        before,
+        "nothing journaled on an untrusted clock"
+    );
+    assert_eq!(get_markets(x.addr).await, None, "not serving yet");
+    x.set_tracking(SYNCED);
+    x.serving().await;
+}
+
+#[tokio::test]
+async fn a_launch_with_no_generation_given_draws_a_new_one() {
+    let mut generations = Vec::new();
+    for _ in 0..2 {
+        let mut x = exchange_without(SYNCED, &[], &["FBX_GENERATION"]).await;
+        x.serving().await;
+        let first = x
+            .wait_for("the launch", |r| !r.is_empty())
+            .await
+            .first()
+            .map(|rec| rec.position.generation())
+            .expect("a record");
+        generations.push(first);
+    }
+    assert_ne!(generations[0], generations[1], "{generations:?}");
+}
+
+#[tokio::test]
+async fn a_chronyc_that_cannot_run_is_refused_at_start() {
+    let mut x = exchange_with(SYNCED, &[("FBX_CHRONYC", "/nonexistent/chronyc")]).await;
+    let stderr = x.exit().await;
+    assert!(stderr.contains("FBX_CHRONYC"), "{stderr}");
+}
+
+#[tokio::test]
+async fn the_environment_must_be_named_and_production_has_no_faucet() {
+    for (removed, value) in [(true, ""), (false, "staging")] {
+        let mut x = if removed {
+            exchange_without(SYNCED, &[], &["FBX_ENVIRONMENT"]).await
+        } else {
+            exchange_with(SYNCED, &[("FBX_ENVIRONMENT", value)]).await
+        };
+        let stderr = x.exit().await;
+        assert!(stderr.contains("FBX_ENVIRONMENT"), "{value:?}: {stderr}");
+    }
+    let mut certification = exchange(SYNCED).await;
+    certification.serving().await;
+    assert_eq!(certification.post_faucet().await, Some(401));
+    let mut production = exchange_with(SYNCED, &[("FBX_ENVIRONMENT", "production")]).await;
+    production.serving().await;
+    assert_eq!(
+        production.post_faucet().await,
+        Some(404),
+        "no faucet in production"
+    );
 }

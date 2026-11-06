@@ -372,6 +372,7 @@ fn config() -> AppConfig {
         requests_per_second: 20,
         peer_requests_per_second: 100,
         trusted_hop: TrustedHop::Loopback,
+        faucet: true,
     }
 }
 
@@ -1814,4 +1815,24 @@ async fn a_history_refusal_is_not_released_once_the_lease_is_gone() {
         (503, json!("stopped")),
         "the refusal was decided while the lease held but must not leave after it lapsed: {v}"
     );
+}
+
+#[tokio::test]
+async fn an_api_without_the_faucet_has_no_faucet_route() {
+    let request =
+        "POST /v1/faucet HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    let with = server().await;
+    let (status, _) = raw(&with, request).await;
+    assert_eq!(status, 401, "with the faucet, an unsigned claim is refused");
+    let without = serve_with(
+        parts().await,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        AppConfig {
+            faucet: false,
+            ..config()
+        },
+    )
+    .await;
+    let (status, _) = raw(&without, request).await;
+    assert_eq!(status, 404, "without it, the route does not exist");
 }

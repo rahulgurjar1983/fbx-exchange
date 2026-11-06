@@ -1,6 +1,6 @@
-#![doc = "Reading chrony's tracking report into the clock's health (spec 1 Records 7): the offset, an error bound of |offset| + root dispersion + half the root delay, and sync; a reading that goes stale is a fault."]
+#![doc = "Reading chrony's tracking report into the clock's health (spec 1 Records 7): the offset, an error bound of |offset| + root dispersion + half the root delay, and sync; a reading that goes stale, a failed read and an unsynchronised reading are faults that claim no error bound; a reading is as old as the read that took it."]
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use fbx_api::{Clock, ClockHealth, SystemClock, parse_tracking};
 
@@ -78,4 +78,54 @@ fn a_fed_clock_with_no_fresh_reading_claims_no_error_bound() {
     let stale = clock.health();
     assert!(!stale.synced);
     assert_eq!(stale.error_ns, u64::MAX, "a stale reading is not a bound");
+}
+
+#[test]
+fn a_failed_read_is_a_fault_at_once() {
+    let clock = SystemClock::fed(Duration::from_mins(1));
+    clock.set_health(parse_tracking(HEALTHY).expect("a tracking line"));
+    assert!(!clock.health().is_fault());
+    clock.set_failed();
+    let failed = clock.health();
+    assert!(failed.is_fault(), "a failed read does not wait to go stale");
+    assert_eq!(failed.error_ns, u64::MAX);
+}
+
+#[test]
+fn a_reading_is_as_old_as_the_read_that_took_it() {
+    let clock = SystemClock::fed(Duration::from_millis(200));
+    let began = Instant::now()
+        .checked_sub(Duration::from_millis(250))
+        .expect("the machine has been up 250 ms");
+    clock.set_health_as_of(parse_tracking(HEALTHY).expect("a tracking line"), began);
+    assert!(
+        clock.health().is_fault(),
+        "a read that began 250 ms ago is older than 200 ms, however late it finished"
+    );
+}
+
+#[test]
+fn an_unsynchronised_reading_claims_no_error_bound() {
+    let clock = SystemClock::fed(Duration::from_mins(1));
+    clock.set_health(ClockHealth {
+        offset_ns: 0,
+        error_ns: 0,
+        synced: false,
+    });
+    assert_eq!(clock.health().error_ns, u64::MAX);
+}
+
+#[test]
+fn a_fed_clock_counts_its_good_readings() {
+    let clock = SystemClock::fed(Duration::from_mins(1));
+    assert_eq!(clock.readings(), Some(0));
+    clock.set_health(parse_tracking(HEALTHY).expect("a tracking line"));
+    assert_eq!(clock.readings(), Some(1));
+    clock.set_failed();
+    assert_eq!(clock.readings(), Some(1), "a failed read is not a reading");
+    assert_eq!(
+        SystemClock::with_health(parse_tracking(HEALTHY).expect("a tracking line")).readings(),
+        None,
+        "a clock with fixed health does not count"
+    );
 }
