@@ -359,13 +359,6 @@ impl Writer {
         self.running()?;
         let head = self.chain.head();
         let bytes = snapshot::encode(head, &self.book)?;
-        if let Err(e) = self.store.put_snapshot(head.position, &bytes).await {
-            if e.is_integrity_breach() {
-                self.stopped = true;
-            }
-            return Err(e.into());
-        }
-        self.stopped = true;
         let mut tx = Tx::new(self.chain.clone(), now);
         tx.push(
             None,
@@ -375,6 +368,13 @@ impl Writer {
                 format: snapshot::FORMAT,
             },
         )?;
+        if let Err(e) = self.store.put_snapshot(head.position, &bytes).await {
+            if e.is_integrity_breach() {
+                self.stopped = true;
+            }
+            return Err(e.into());
+        }
+        self.stopped = true;
         self.commit(tx).await?;
         self.stopped = false;
         Ok(head.position)

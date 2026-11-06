@@ -317,10 +317,11 @@ impl<C: Clock, F: Feed> Service<C, F> {
         self.outage_at(self.clock.monotonic())
     }
 
-    /// Whether the clock is in a fault now.
+    /// Whether the clock is in a fault now, as the service's own readings judge it: a clock
+    /// that reports a time no record can hold is in a fault, whatever its health says.
     #[must_use]
     pub fn clock_fault(&self) -> bool {
-        self.clock.health().is_fault()
+        self.read().fault()
     }
 
     /// The reference price now (spec 1 rule 3). While the clock is in a fault, "now" is the
@@ -328,10 +329,11 @@ impl<C: Clock, F: Feed> Service<C, F> {
     /// trusted reading there is none.
     #[must_use]
     pub fn reference(&self) -> Option<Price> {
-        let now = if self.clock_fault() {
-            UtcMicros::new(self.wall_now(self.clock.monotonic())?)
+        let r = self.read();
+        let now = if r.fault() {
+            UtcMicros::new(self.wall_now(r.mono)?)
         } else {
-            self.clock.now()
+            r.wall
         };
         reference(self.writer.last_clear(), self.feed.latest(), now)
     }

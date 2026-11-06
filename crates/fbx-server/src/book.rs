@@ -628,12 +628,15 @@ impl Book {
         if let RecordedOutcome::Clear { price, .. } = recorded {
             self.last_clear = Some((price, tx.time));
         }
-        let answers = self.drain(tx)?;
+        let reference = match recorded {
+            RecordedOutcome::Clear { price, .. } => Some(price),
+            _ => self.reference,
+        };
+        let answers = self.drain(tx, reference)?;
         Ok(Settled { outcome, answers })
     }
 
-    fn drain(&mut self, tx: &mut Tx) -> Result<Vec<Final>, WriterError> {
-        let reference = self.reference;
+    fn drain(&mut self, tx: &mut Tx, reference: Option<Price>) -> Result<Vec<Final>, WriterError> {
         let mut answers = Vec::new();
         while let Some((made, account, order, request)) = self.engine.next_queued() {
             let before = self.funds([account]);
