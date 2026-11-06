@@ -119,6 +119,7 @@ struct Cut {
     stalled: Arc<AtomicBool>,
     quiet: tokio::sync::watch::Sender<bool>,
     delay: tokio::sync::watch::Sender<Duration>,
+    forwarded: Arc<std::sync::atomic::AtomicUsize>,
     links: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
 }
 
@@ -134,6 +135,8 @@ impl Cut {
         let quiet = tokio::sync::watch::Sender::new(false);
         let delay = tokio::sync::watch::Sender::new(Duration::ZERO);
         let lagging = delay.clone();
+        let forwarded: Arc<std::sync::atomic::AtomicUsize> = Arc::default();
+        let counted = Arc::clone(&forwarded);
         let (c, s, l, q) = (
             Arc::clone(&blocked),
             Arc::clone(&stalled),
@@ -153,10 +156,11 @@ impl Cut {
                 let upstream = upstream.clone();
                 let mut hushed = q.subscribe();
                 let lag = lagging.subscribe();
+                let count = Arc::clone(&counted);
                 let link = tokio::spawn(async move {
                     if let Ok(mut out) = tokio::net::TcpStream::connect(upstream).await {
                         tokio::select! {
-                            () = forward(&mut inbound, &mut out, lag) => {}
+                            () = forward(&mut inbound, &mut out, lag, count) => {}
                             _ = hushed.wait_for(|q| *q) => {}
                         }
                         let silent = *hushed.borrow();
@@ -174,8 +178,13 @@ impl Cut {
             stalled,
             quiet,
             delay,
+            forwarded,
             links,
         }
+    }
+
+    fn forwarded(&self) -> usize {
+        self.forwarded.load(Ordering::SeqCst)
     }
 
     fn slow(&self, by: Duration) {
@@ -209,6 +218,7 @@ async fn forward(
     inbound: &mut tokio::net::TcpStream,
     out: &mut tokio::net::TcpStream,
     lag: tokio::sync::watch::Receiver<Duration>,
+    count: Arc<std::sync::atomic::AtomicUsize>,
 ) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let (mut from_client, mut to_client) = inbound.split();
@@ -225,6 +235,7 @@ async fn forward(
             if to_server.write_all(chunk).await.is_err() {
                 break;
             }
+            count.fetch_add(1, Ordering::SeqCst);
         }
     };
     let down = tokio::io::copy(&mut from_server, &mut to_client);
@@ -1739,28 +1750,22 @@ async fn an_order_id_that_is_a_number_out_of_range_is_refused_as_range() {
     }
 }
 
-#[tokio::test]
-async fn a_history_page_is_not_released_once_the_lease_is_gone() {
+async fn lapse_while_reading(target: impl FnOnce(&Server) -> String) -> (u16, Value) {
     let mut p = parts().await;
     let pg = Cut::new(host_port(&p.journal_url)).await;
     p.api_journal_url = through(&p.journal_url, pg.addr);
     let s = Arc::new(serve_on(p, Arc::new(SystemClock::with_health(HEALTHY))).await);
     let key = trader(&s, A).await;
+    let target = target(&s);
     pg.slow(Duration::from_millis(700));
+    let before = pg.forwarded();
     let asking = Arc::clone(&s);
-    let page = tokio::spawn(async move {
-        asking
-            .call(
-                &key,
-                "GET",
-                &format!(
-                    "/v1/history?from_gen={}&from_seq=1&limit=5",
-                    asking.generation
-                ),
-                Value::Null,
-            )
-            .await
-    });
+    let page = tokio::spawn(async move { asking.call(&key, "GET", &target, Value::Null).await });
+    until(
+        "the page is past its first gate, reading the journal",
+        || async { (pg.forwarded() > before).then_some((0, Value::Null)) },
+    )
+    .await;
     connect(&s.parts.journal_admin)
         .await
         .batch_execute(&format!(
@@ -1778,10 +1783,31 @@ async fn a_history_page_is_not_released_once_the_lease_is_gone() {
         (status == 503 && v["code"] == "stopped").then_some((status, v))
     })
     .await;
-    let (status, v) = page.await.expect("the page task");
+    page.await.expect("the page task")
+}
+
+#[tokio::test]
+async fn a_history_page_is_not_released_once_the_lease_is_gone() {
+    let (status, v) = lapse_while_reading(|s| {
+        format!("/v1/history?from_gen={}&from_seq=1&limit=5", s.generation)
+    })
+    .await;
     assert_eq!(
         (status, v["code"].clone()),
         (503, json!("stopped")),
         "the page was read while the lease held but must not leave after it lapsed: {v}"
+    );
+}
+
+#[tokio::test]
+async fn a_history_refusal_is_not_released_once_the_lease_is_gone() {
+    let (status, v) = lapse_while_reading(|_| {
+        "/v1/history?from_gen=0123456789abcdef0123456789abcdef&from_seq=1&limit=5".to_owned()
+    })
+    .await;
+    assert_eq!(
+        (status, v["code"].clone()),
+        (503, json!("stopped")),
+        "the refusal was decided while the lease held but must not leave after it lapsed: {v}"
     );
 }
