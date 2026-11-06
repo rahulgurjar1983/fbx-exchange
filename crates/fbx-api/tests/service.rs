@@ -1493,13 +1493,17 @@ async fn proxy(
                         .unwrap_or_default();
                 });
                 let mut buf = vec![0; 64 * 1024];
+                let mut delayed = false;
                 while let Ok(n) = client_read.read(&mut buf).await {
                     if n == 0 {
                         break;
                     }
                     if armed.load(Ordering::SeqCst) {
                         if let Some(delay) = delay {
-                            tokio::time::sleep(delay).await;
+                            if !delayed {
+                                delayed = true;
+                                tokio::time::sleep(delay).await;
+                            }
                         } else {
                             tokio::time::sleep(Duration::from_secs(6)).await;
                             return;
@@ -1583,15 +1587,18 @@ async fn a_request_whose_seal_archive_stalls_past_5_seconds_is_refused_as_record
         },
         Arc::clone(&feed),
         ServiceConfig {
-            seal_interval: Duration::from_secs(1),
+            seal_interval: Duration::from_secs(2),
         },
     );
     service.step().await.expect("step");
     service.handle(Request::OpenAccount(A)).await.expect("open");
     service.handle(Request::Faucet(A, 0)).await.expect("faucet");
     service.step().await.expect("step");
-    let to_next = SECOND - now_micros() % SECOND;
-    tokio::time::sleep(Duration::from_micros(to_next + 50_000)).await;
+    let next = service.next_seal().expect("a scheduled time").get();
+    tokio::time::sleep(Duration::from_micros(
+        next.saturating_sub(now_micros()) + 50_000,
+    ))
+    .await;
     feed.set(Some(Quote {
         mid: Price::new(10_000_000),
         time: UtcMicros::new(now_micros()),
@@ -1612,7 +1619,7 @@ async fn a_request_whose_seal_archive_outlasts_the_interval_waits_for_the_next_b
     let endpoint = proxy(
         &env("FBX_TEST_S3_ENDPOINT"),
         Arc::clone(&armed),
-        Some(Duration::from_millis(1500)),
+        Some(Duration::from_millis(2500)),
     )
     .await;
     let s3 = S3::from_conf(
@@ -1649,17 +1656,18 @@ async fn a_request_whose_seal_archive_outlasts_the_interval_waits_for_the_next_b
         },
         Arc::clone(&feed),
         ServiceConfig {
-            seal_interval: Duration::from_secs(1),
+            seal_interval: Duration::from_secs(2),
         },
     );
     service.step().await.expect("step");
     service.handle(Request::OpenAccount(A)).await.expect("open");
     service.handle(Request::Faucet(A, 0)).await.expect("faucet");
     service.step().await.expect("step");
-    let to_next = SECOND - now_micros() % SECOND;
-    let crossed = now_micros() + to_next;
-    let crossed = crossed - crossed % SECOND;
-    tokio::time::sleep(Duration::from_micros(to_next + 50_000)).await;
+    let crossed = service.next_seal().expect("a scheduled time").get();
+    tokio::time::sleep(Duration::from_micros(
+        crossed.saturating_sub(now_micros()) + 50_000,
+    ))
+    .await;
     feed.set(Some(Quote {
         mid: Price::new(10_000_000),
         time: UtcMicros::new(now_micros()),
@@ -1669,7 +1677,7 @@ async fn a_request_whose_seal_archive_outlasts_the_interval_waits_for_the_next_b
     assert_eq!(
         answer.map(|handled| handled.answer.reply),
         Err(Refusal::Opening),
-        "the archive took 1.5 s, past the next scheduled time"
+        "the archive took 2.5 s, past the next scheduled time"
     );
     let bodies: Vec<Body> = service
         .writer()
@@ -1690,4 +1698,41 @@ async fn a_request_whose_seal_archive_outlasts_the_interval_waits_for_the_next_b
             .any(|b| matches!(b, Body::OrderAccepted { client_id: 1, .. })),
         "the order was not taken"
     );
+}
+
+#[tokio::test]
+async fn a_restart_that_settles_a_sealed_batch_is_not_a_records_outage() {
+    let w = world(true).await;
+    let db = JournalDb::connect(&w.writer_url, "first", LEASE)
+        .await
+        .expect("the lease is free");
+    let store = SegmentStore::new(w.s3.clone(), &w.bucket);
+    let mut first = Writer::start(db, store, G1, UtcMicros::new(T0 + SECOND))
+        .await
+        .expect("start");
+    first
+        .handle(Request::OpenAccount(A), UtcMicros::new(T0 + SECOND), None)
+        .await
+        .expect("open");
+    first
+        .seal(
+            UtcMicros::new(T0 + MINUTE),
+            UtcMicros::new(T0 + MINUTE + 100),
+            None,
+        )
+        .await
+        .expect("seal, then the writer dies before the outcome");
+    while first.acknowledged().map(|c| c.position) != Some(first.head()) {
+        first.archive().await.expect("archive");
+    }
+    drop(first);
+    tokio::time::sleep(Duration::from_millis(5_500)).await;
+    let mut r = start_at(&w, T0 + MINUTE + SECOND, Duration::from_mins(1), HEALTHY).await;
+    assert!(
+        !r.service.outage(),
+        "the outcome the start just wrote is not an earlier writer's backlog"
+    );
+    r.handle(Request::OpenAccount(B))
+        .await
+        .expect("a request at once is taken");
 }
