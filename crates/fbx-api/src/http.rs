@@ -674,9 +674,7 @@ impl AppState {
         if !signing::target_ok(target) {
             return Err(SignError::Target.into());
         }
-        if headers.contains_key(header::TRANSFER_ENCODING)
-            || headers.get_all(header::CONTENT_LENGTH).iter().count() > 1
-        {
+        if headers.contains_key(header::TRANSFER_ENCODING) {
             return Err(ApiError::new(
                 StatusCode::BAD_REQUEST,
                 "framing",
@@ -1295,6 +1293,7 @@ async fn history_page(
             json!({"gen": generation, "seq": seq})
         }
     };
+    st.gate()?;
     Ok(json!({
         "entries": entries,
         "next": next,
