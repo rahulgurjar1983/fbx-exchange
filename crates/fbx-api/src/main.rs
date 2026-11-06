@@ -42,6 +42,9 @@
 //! process exits with an error so that its supervisor starts it again, and so does it when the
 //! chrony or feed follower stops or the key store's or API journal's connection is lost, naming it.
 //!
+//! `fbx-exchange check-feed` fetches the reference feed once, from `FBX_FEED_URL` and
+//! `FBX_FEED_CA` as above, and prints the mid in ticks and the feed's time, or fails.
+//!
 //! `fbx-exchange install` sets up a new shard once, and changes nothing if it is set up already:
 //! it runs the journal migrations, makes the writer role, and makes the bucket with S3 Object Lock
 //! in compliance mode. It reads `FBX_ADMIN_URL` (the journal database as its owner),
@@ -85,7 +88,8 @@ async fn main() -> ExitCode {
     let result = match (args.next().as_deref(), args.next()) {
         (None, _) => run().await,
         (Some("install"), None) => install().await,
-        _ => Err("usage: fbx-exchange [install]".to_owned()),
+        (Some("check-feed"), None) => check_feed().await,
+        _ => Err("usage: fbx-exchange [install | check-feed]".to_owned()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -236,6 +240,22 @@ impl Settings {
             path_style: flag("FBX_S3_PATH_STYLE")?,
         })
     }
+}
+
+fn coinbase() -> Result<Coinbase, String> {
+    let url = optional("FBX_FEED_URL", COINBASE_TICKER)?;
+    let mut coinbase = Coinbase::new(&url).map_err(|e| format!("FBX_FEED_URL: {e}"))?;
+    if let Some(path) = setting("FBX_FEED_CA")? {
+        let pem = std::fs::read(&path).map_err(|e| format!("FBX_FEED_CA {path}: {e}"))?;
+        coinbase = Coinbase::with_roots(&url, &pem).map_err(|e| format!("FBX_FEED_CA: {e}"))?;
+    }
+    Ok(coinbase)
+}
+
+async fn check_feed() -> Result<(), String> {
+    let quote = coinbase()?.fetch().await.map_err(|e| e.to_string())?;
+    println!("mid {} at {}", quote.mid.ticks(), quote.time.get());
+    Ok(())
 }
 
 async fn install() -> Result<(), String> {
