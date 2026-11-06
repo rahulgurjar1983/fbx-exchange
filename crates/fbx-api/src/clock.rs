@@ -34,6 +34,12 @@ pub trait Clock: Send + Sync {
     fn monotonic(&self) -> Duration;
     /// The synchronised clock's report on itself.
     fn health(&self) -> ClockHealth;
+    /// How many good readings of its health the clock has taken, if it counts them. A seal
+    /// needs one taken since the previous seal (spec 1 Records 7: the error is read before every
+    /// seal); a clock that does not count, such as a test clock, is read on every call.
+    fn readings(&self) -> Option<u64> {
+        None
+    }
 }
 
 impl<T: Clock + ?Sized> Clock for Arc<T> {
@@ -47,6 +53,10 @@ impl<T: Clock + ?Sized> Clock for Arc<T> {
 
     fn health(&self) -> ClockHealth {
         (**self).health()
+    }
+
+    fn readings(&self) -> Option<u64> {
+        (**self).readings()
     }
 }
 
@@ -108,12 +118,27 @@ impl Clock for ManualClock {
     }
 }
 
-/// The machine's clock, with its health fed by the chrony reader (spec 1 Records 7). A fed
-/// clock whose last reading is older than its limit, or that has none, reports a fault.
+const NO_BOUND: ClockHealth = ClockHealth {
+    offset_ns: 0,
+    error_ns: u64::MAX,
+    synced: false,
+};
+
+#[derive(Debug)]
+struct Fed {
+    health: ClockHealth,
+    read: Option<std::time::Instant>,
+    readings: u64,
+}
+
+/// The machine's clock, with its health fed by the chrony reader (spec 1 Records 7).
+///
+/// A fed clock whose last reading is older than its limit, that has none, whose last read
+/// failed, or whose last reading is unsynchronised reports a fault and claims no error bound.
 #[derive(Debug)]
 pub struct SystemClock {
     started: std::time::Instant,
-    health: Mutex<(ClockHealth, Option<std::time::Instant>)>,
+    fed: Mutex<Fed>,
     max_age: Option<Duration>,
 }
 
@@ -123,7 +148,11 @@ impl SystemClock {
     pub fn with_health(health: ClockHealth) -> Self {
         Self {
             started: std::time::Instant::now(),
-            health: Mutex::new((health, None)),
+            fed: Mutex::new(Fed {
+                health,
+                read: None,
+                readings: 0,
+            }),
             max_age: None,
         }
     }
@@ -135,22 +164,35 @@ impl SystemClock {
     pub fn fed(max_age: Duration) -> Self {
         Self {
             started: std::time::Instant::now(),
-            health: Mutex::new((
-                ClockHealth {
-                    offset_ns: 0,
-                    error_ns: u64::MAX,
-                    synced: false,
-                },
-                None,
-            )),
+            fed: Mutex::new(Fed {
+                health: NO_BOUND,
+                read: None,
+                readings: 0,
+            }),
             max_age: Some(max_age),
         }
     }
 
     /// Sets what the clock reports about itself, as read now.
     pub fn set_health(&self, health: ClockHealth) {
-        *self.health.lock().unwrap_or_else(PoisonError::into_inner) =
-            (health, Some(std::time::Instant::now()));
+        self.set_health_as_of(health, std::time::Instant::now());
+    }
+
+    /// Sets what the clock reports about itself, from a read that began at `began`: the
+    /// reading is as old as its read, however late the read finished.
+    pub fn set_health_as_of(&self, health: ClockHealth, began: std::time::Instant) {
+        let mut fed = self.fed.lock().unwrap_or_else(PoisonError::into_inner);
+        fed.health = health;
+        fed.read = Some(began);
+        fed.readings = fed.readings.saturating_add(1);
+    }
+
+    /// Records a read that failed: the clock is in a fault at once, without waiting for the
+    /// last good reading to go stale.
+    pub fn set_failed(&self) {
+        let mut fed = self.fed.lock().unwrap_or_else(PoisonError::into_inner);
+        fed.health = NO_BOUND;
+        fed.read = Some(std::time::Instant::now());
     }
 }
 
@@ -167,18 +209,27 @@ impl Clock for SystemClock {
     }
 
     fn health(&self) -> ClockHealth {
-        let (health, read) = *self.health.lock().unwrap_or_else(PoisonError::into_inner);
-        let fresh = self
-            .max_age
-            .is_none_or(|max| read.is_some_and(|at| at.elapsed() <= max));
-        if fresh {
-            health
+        let fed = self.fed.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(max) = self.max_age else {
+            return fed.health;
+        };
+        let fresh = fed.read.is_some_and(|at| at.elapsed() <= max);
+        if fresh && fed.health.synced {
+            fed.health
         } else {
             ClockHealth {
-                offset_ns: health.offset_ns,
-                error_ns: u64::MAX,
-                synced: false,
+                offset_ns: fed.health.offset_ns,
+                ..NO_BOUND
             }
         }
+    }
+
+    fn readings(&self) -> Option<u64> {
+        self.max_age.map(|_| {
+            self.fed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .readings
+        })
     }
 }

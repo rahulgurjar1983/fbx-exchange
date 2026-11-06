@@ -53,6 +53,8 @@ pub struct AppConfig {
     pub peer_requests_per_second: u32,
     /// The one hop whose `X-Forwarded-For` names the client.
     pub trusted_hop: TrustedHop,
+    /// Whether `POST /v1/faucet` exists: in certification only (spec 1 rule 16).
+    pub faucet: bool,
 }
 
 /// The hop that appends the client's address to `X-Forwarded-For` (spec 1 part 2, "The client's
@@ -232,9 +234,10 @@ impl App {
         .await
     }
 
-    /// The routes, to be served with connect info as [`App::serve`] does.
+    /// The routes, to be served with connect info as [`App::serve`] does. The faucet is one only
+    /// when the config allows it.
     pub fn router(&self) -> Router {
-        Router::new()
+        let routes = Router::new()
             .route("/v1/markets", get(markets))
             .route("/v1/balance", get(balance))
             .route("/v1/orders/open", get(open_orders))
@@ -243,9 +246,13 @@ impl App {
                 "/v1/orders/{id}",
                 axum::routing::patch(modify).delete(cancel),
             )
-            .route("/v1/faucet", post(faucet))
-            .route("/v1/history", get(history))
-            .with_state(Arc::clone(&self.state))
+            .route("/v1/history", get(history));
+        let routes = if self.state.config.faucet {
+            routes.route("/v1/faucet", post(faucet))
+        } else {
+            routes
+        };
+        routes.with_state(Arc::clone(&self.state))
     }
 }
 

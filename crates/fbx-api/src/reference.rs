@@ -28,7 +28,11 @@ pub fn reference(
         return holdable(price).then_some(price);
     }
     let q = quote?;
+    usable(&q, now).then_some(q.mid)
+}
+
+pub(crate) fn usable(q: &Quote, now: UtcMicros) -> bool {
     let fresh = now.get().saturating_sub(q.time.get()) < QUOTE_FOR_MICROS;
     let not_ahead = q.time.get().saturating_sub(now.get()) <= QUOTE_AHEAD_MICROS;
-    (fresh && not_ahead && holdable(q.mid)).then_some(q.mid)
+    fresh && not_ahead && q.mid.ticks() <= MAX_JSON_INT
 }

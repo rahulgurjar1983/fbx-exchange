@@ -30,7 +30,7 @@ impl<T: Feed + ?Sized> Feed for Arc<T> {
     }
 }
 
-/// A feed set by hand, for tests.
+/// A feed holding one quote, set by hand or offered by a fetcher.
 #[derive(Debug, Default)]
 pub struct FixedFeed {
     quote: Mutex<Option<Quote>>,
@@ -48,6 +48,17 @@ impl FixedFeed {
     /// Replaces the quote.
     pub fn set(&self, quote: Option<Quote>) {
         *self.quote.lock().unwrap_or_else(PoisonError::into_inner) = quote;
+    }
+
+    /// Holds `quote` in place of the current one only if it would pass the reference's checks
+    /// at `now` (spec 1 rule 3), so a stale, early or unholdable fetch never displaces a good
+    /// quote. Answers whether it was held.
+    pub fn offer(&self, quote: Quote, now: UtcMicros) -> bool {
+        let usable = crate::reference::usable(&quote, now);
+        if usable {
+            self.set(Some(quote));
+        }
+        usable
     }
 }
 
