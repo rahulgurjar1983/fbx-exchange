@@ -1401,9 +1401,8 @@ async fn markets_states_the_acknowledged_position_before_the_first_step() {
         .await;
     let v: Value = serde_json::from_slice(&body).expect("json");
     assert_eq!(
-        (status, v["code"].clone()),
-        (503, json!("records_unavailable")),
-        "the start inherited an unarchived record: {v}"
+        status, 200,
+        "a record this writer wrote moments ago is not an inherited backlog, so no outage yet: {v}"
     );
     assert_eq!(
         v["watermark"]["seq"],
