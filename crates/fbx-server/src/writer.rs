@@ -79,6 +79,7 @@ pub struct Writer {
     restored_from: Option<Position>,
     passed_over: Vec<(Position, String)>,
     stopped: bool,
+    launched: bool,
 }
 
 impl fmt::Debug for Writer {
@@ -142,6 +143,7 @@ impl Writer {
             }
         };
         let passed_over = restored.passed_over;
+        let mut launched = false;
         let (restored_from, chain, book) = if let Some((at, chain, book)) = restored.from {
             (Some(at), chain, book)
         } else {
@@ -149,6 +151,7 @@ impl Writer {
             if records.is_empty() {
                 let (chain, launch) = Chain::launch(generation, now, RULE_VERSION)?;
                 db.append(std::slice::from_ref(&launch)).await?;
+                launched = true;
                 (None, chain, Book::new())
             } else {
                 let (chain, book) = replay(&records)?;
@@ -166,6 +169,7 @@ impl Writer {
             restored_from,
             passed_over,
             stopped: false,
+            launched,
         };
         writer.renew_now().await?;
         if writer.book.is_sealed() {
@@ -435,7 +439,7 @@ impl Writer {
             return Err(WriterError::unexpected("no scheduled time to skip"));
         }
         if scheduled.windows(2).any(|w| w[1] <= w[0]) {
-            return Err(WriterError::input("scheduled times out of order"));
+            return Err(WriterError::out_of_order("scheduled times out of order"));
         }
         if let Some(first) = scheduled.first() {
             self.book.check_scheduled(*first)?;
@@ -491,6 +495,13 @@ impl Writer {
     #[must_use]
     pub const fn is_stopped(&self) -> bool {
         self.stopped
+    }
+
+    /// Whether this writer launched the journal: it found it empty and wrote the launch record.
+    /// If not, any record not yet in the bucket was left there by an earlier writer.
+    #[must_use]
+    pub const fn launched(&self) -> bool {
+        self.launched
     }
 
     /// The last record written.

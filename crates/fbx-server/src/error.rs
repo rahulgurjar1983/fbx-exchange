@@ -14,6 +14,7 @@ pub struct WriterError {
 #[derive(Debug)]
 enum Kind {
     Input(&'static str),
+    OutOfOrder(&'static str),
     Stopped,
     Replay(Position, String),
     Io(IoError),
@@ -37,6 +38,12 @@ impl WriterError {
         }
     }
 
+    pub(crate) const fn out_of_order(what: &'static str) -> Self {
+        Self {
+            kind: Kind::OutOfOrder(what),
+        }
+    }
+
     pub(crate) fn replay(at: Position, detail: impl fmt::Display) -> Self {
         Self {
             kind: Kind::Replay(at, detail.to_string()),
@@ -54,6 +61,13 @@ impl WriterError {
     #[must_use]
     pub const fn is_input(&self) -> bool {
         matches!(self.kind, Kind::Input(_))
+    }
+
+    /// A scheduled time was refused because it does not come after the schedule so far: the
+    /// last scheduled time, or a region-loss recovery. Nothing changed.
+    #[must_use]
+    pub const fn is_out_of_order(&self) -> bool {
+        matches!(self.kind, Kind::OutOfOrder(_))
     }
 
     /// The writer has stopped after an earlier failure and takes no more requests.
@@ -79,6 +93,7 @@ impl fmt::Display for WriterError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.kind {
             Kind::Input(what) => write!(f, "{what} is above 2^53 - 1"),
+            Kind::OutOfOrder(what) => write!(f, "out of order: {what}"),
             Kind::Stopped => f.write_str("the writer has stopped"),
             Kind::Replay(at, detail) => write!(f, "replay at {at}: {detail}"),
             Kind::Io(e) => write!(f, "{e}"),

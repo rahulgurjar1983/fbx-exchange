@@ -136,6 +136,7 @@ pub struct Service<C, F> {
     fault: Option<bool>,
     last_archive: Option<Duration>,
     unarchived: VecDeque<(u64, Duration)>,
+    inherited: Option<u64>,
     last_stamp: UtcMicros,
 }
 
@@ -157,8 +158,12 @@ impl<C: Clock, F: Feed> Service<C, F> {
         let interval = interval_micros(config);
         let mono = clock.monotonic();
         let mut unarchived = VecDeque::new();
+        let mut inherited = None;
         if !acknowledges(&writer, writer.head()) {
             unarchived.push_back((writer.head().seq(), mono));
+            if !writer.launched() {
+                inherited = Some(writer.head().seq());
+            }
         }
         let after_last = writer
             .last_scheduled()
@@ -187,6 +192,7 @@ impl<C: Clock, F: Feed> Service<C, F> {
             fault: None,
             last_archive: None,
             unarchived,
+            inherited,
             last_stamp: UtcMicros::new(0),
         }
     }
@@ -222,8 +228,8 @@ impl<C: Clock, F: Feed> Service<C, F> {
     /// # Errors
     ///
     /// Refuses every request in a records outage, new orders and modifies while the clock is in
-    /// a fault (read now, not at the last step), every request while missed times are still
-    /// being journaled, numbers the journal cannot hold, and anything once the writer has
+    /// a fault (read now, not at the last step), every request but a cancel or cancel-all while
+    /// missed times are still being journaled, numbers the journal cannot hold, and anything once the writer has
     /// stopped. A scheduled time already passed is sealed first, so a request never joins a
     /// batch whose time has gone.
     pub async fn handle(&mut self, request: Request) -> Result<Handled, Refusal> {
@@ -238,10 +244,12 @@ impl<C: Clock, F: Feed> Service<C, F> {
         if r.fault() && matches!(request, Request::Place(_) | Request::Modify { .. }) {
             return Err(Refusal::Clock);
         }
+        let cancel = matches!(request, Request::Cancel { .. } | Request::CancelAll(_));
         if matches!(
             self.seal(&r, false).await.map_err(failed)?,
             Progress::Behind
-        ) {
+        ) && !cancel
+        {
             return Err(Refusal::Opening);
         }
         let reference = reference(self.writer.last_clear(), self.feed.latest(), r.wall);
@@ -318,9 +326,20 @@ impl<C: Clock, F: Feed> Service<C, F> {
     }
 
     fn outage_at(&self, mono: Duration) -> bool {
-        self.unarchived
-            .front()
-            .is_some_and(|(_, since)| mono.saturating_sub(*since) > OUTAGE_AFTER)
+        self.inherited.is_some()
+            || self
+                .unarchived
+                .front()
+                .is_some_and(|(_, since)| mono.saturating_sub(*since) > OUTAGE_AFTER)
+    }
+
+    fn outage_start(&self, since: Duration) -> i128 {
+        if self.inherited.is_some() {
+            return micros_i(self.started);
+        }
+        micros_i(since)
+            .saturating_add(micros_i(OUTAGE_AFTER))
+            .saturating_add(1)
     }
 
     fn observe(&mut self, r: &Reading) {
@@ -328,9 +347,10 @@ impl<C: Clock, F: Feed> Service<C, F> {
         let since = micros_i(self.observed);
         let now = micros_i(r.mono);
         self.track(SkipReason::Clock, fault, since, now);
-        let outage_from = self.unarchived.front().map_or(since, |(_, at)| {
-            micros_i(*at).saturating_add(micros_i(OUTAGE_AFTER))
-        });
+        let outage_from = self
+            .unarchived
+            .front()
+            .map_or(since, |(_, at)| self.outage_start(*at));
         let outage = self.outage_at(r.mono);
         self.track(SkipReason::Records, outage, outage_from, now);
         self.prune();
@@ -461,14 +481,14 @@ impl<C: Clock, F: Feed> Service<C, F> {
         } else {
             *r
         };
-        let skip = if now.fault() {
+        let skip = if fell != SkipReason::Late {
+            Some(fell)
+        } else if now.fault() {
             Some(SkipReason::Clock)
         } else if self.outage_at(now.mono) {
             Some(SkipReason::Records)
-        } else if fell == SkipReason::Late {
-            None
         } else {
-            Some(fell)
+            None
         };
         if let Some(reason) = skip {
             self.skip(now.wall, &[scheduled], reason).await?;
@@ -539,7 +559,11 @@ impl<C: Clock, F: Feed> Service<C, F> {
         while self.unarchived.front().is_some_and(|(seq, _)| *seq <= done) {
             self.unarchived.pop_front();
         }
-        self.outage_during_archive(oldest);
+        let from = oldest.map(|since| self.outage_start(since));
+        if self.inherited.is_some_and(|seq| seq <= done) {
+            self.inherited = None;
+        }
+        self.outage_during_archive(oldest, from);
         match result {
             Err(e) if self.writer.is_stopped() => Err(e),
             Err(e) => {
@@ -553,12 +577,14 @@ impl<C: Clock, F: Feed> Service<C, F> {
         }
     }
 
-    fn outage_during_archive(&mut self, oldest: Option<Duration>) {
+    fn outage_during_archive(&mut self, oldest: Option<Duration>, from: Option<i128>) {
         let mono = self.clock.monotonic();
-        let Some(since) = oldest.filter(|since| mono.saturating_sub(*since) > OUTAGE_AFTER) else {
+        let (Some(_), Some(from)) = (oldest, from) else {
             return;
         };
-        let from = micros_i(since).saturating_add(micros_i(OUTAGE_AFTER));
+        if from > micros_i(mono) {
+            return;
+        }
         let to = (!self.outage_at(mono)).then(|| micros_i(mono));
         let open = self
             .spans

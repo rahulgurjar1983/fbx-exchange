@@ -192,8 +192,13 @@ impl Book {
 
     pub(crate) fn check_scheduled(&self, scheduled: UtcMicros) -> Result<(), WriterError> {
         if self.last_scheduled.is_some_and(|last| scheduled <= last) {
-            return Err(WriterError::input(
+            return Err(WriterError::out_of_order(
                 "a scheduled time not after the last one",
+            ));
+        }
+        if self.recovered_at.is_some_and(|at| scheduled < at) {
+            return Err(WriterError::out_of_order(
+                "a scheduled time before the region-loss recovery",
             ));
         }
         Ok(())
