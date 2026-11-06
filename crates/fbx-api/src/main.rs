@@ -415,3 +415,17 @@ async fn s3_client(path_style: bool, lease: Duration) -> aws_sdk_s3::Client {
             .build(),
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{CHRONY_EVERY, READING_MAX_AGE};
+
+    #[test]
+    fn a_reading_outlives_the_longest_gap_between_two_reads() {
+        let longest = CHRONY_EVERY * 2 + fbx_api::CHRONY_READ_TIMEOUT;
+        assert!(
+            READING_MAX_AGE > longest,
+            "a slow chronyc must not look stale: {READING_MAX_AGE:?} against {longest:?}"
+        );
+    }
+}
