@@ -11,7 +11,7 @@ work="$(mktemp -d)"
 project="fbx-smoke-$(openssl rand -hex 4)"
 port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')"
 compose=(docker compose -p "$project" -f "$root/deploy/compose.yaml")
-export FBX_SECRETS="$work/secrets" FBX_ENVIRONMENT=certification FBX_PORT="$port" FBX_TAG="$project"
+export FBX_SECRETS="$work/secrets" FBX_ENVIRONMENT=local FBX_PORT="$port" FBX_TAG="$project"
 
 cleanup() {
   code=$?
@@ -68,8 +68,8 @@ if [ "$error_ns" -le 1000000 ]; then
   done
   [ "$seals" -ge 1 ] || { echo "FAIL: the clock is trusted but nothing sealed in 60 s" >&2; exit 1; }
   faucet="$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$port/v1/faucet" || true)"
-  [ "$faucet" = 401 ] || { echo "FAIL: certification should have the faucet, but an unsigned claim answered '$faucet'" >&2; exit 1; }
-  echo "PASS: on a trusted clock the front answers, the server seals ($seals batches), and certification has the faucet"
+  [ "$faucet" = 401 ] || { echo "FAIL: a local stack should have the faucet, but an unsigned claim answered '$faucet'" >&2; exit 1; }
+  echo "PASS: on a trusted clock the front answers, the server seals ($seals batches), and the local stack has the faucet"
 else
   waited=""
   for _ in $(seq 1 60); do
