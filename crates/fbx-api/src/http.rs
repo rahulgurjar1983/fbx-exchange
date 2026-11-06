@@ -1154,7 +1154,11 @@ async fn history(
     let Ok(Query(q)) = query else {
         return st.error(SignError::Target.into());
     };
-    match history_page(&st, account, &q).await {
+    let page = history_page(&st, account, &q).await;
+    if let Err(e) = st.gate() {
+        return st.error(e);
+    }
+    match page {
         Ok(v) => (StatusCode::OK, Json(v)).into_response(),
         Err(e) => st.error(e),
     }
@@ -1293,7 +1297,6 @@ async fn history_page(
             json!({"gen": generation, "seq": seq})
         }
     };
-    st.gate()?;
     Ok(json!({
         "entries": entries,
         "next": next,
