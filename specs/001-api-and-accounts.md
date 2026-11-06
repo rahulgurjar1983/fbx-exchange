@@ -224,7 +224,12 @@ milestone 3.
 ## Limits
 
 - **Per account:** 20 requests a second over all its keys and sessions together, as a token
-  bucket in `fbx-api`; over it, 429 `rate`. A restart refills the bucket.
+  bucket in `fbx-api`; over it, 429 `rate`. A restart refills the bucket. It is taken after the
+  signature checks and before the nonce is admitted, so a client over its limit costs no
+  database write.
+- **Per address, before the key is looked up:** 100 signed requests a second from one client
+  address, as a token bucket; over it, 429 `rate`. Requests with an unknown key or a bad
+  signature cannot reach the key store faster than this.
 - **Before sign-in:** login submissions through the proxy are limited to 10 a minute per client
   address and 5 a minute per identifier (keyed by an HMAC of the lower-cased identifier); over
   either, 429 `rate` without forwarding, the same for an email that exists and one that does not.
@@ -274,7 +279,8 @@ Account and key ids are 32 lowercase hex. A **position** is `{"gen": "<32 hex>",
    `records_unavailable_pending`, with the last acknowledged position as its watermark and no
    result, so it discloses nothing unacknowledged.
 3. **Operations and lost answers.** A place has its client order id (rule 2). A modify, cancel
-   or cancel-all may carry `op`, a number the client chooses, unique per account; the writer
+   or cancel-all may carry `op` (until the writer journals ops, a request carrying `op` is
+   refused 400 `body`, so no repeat can act twice), a number the client chooses, unique per account; the writer
    journals it in the request's records and keeps the first answer for each `(account, op)`, so
    sending it again returns the first answer and changes nothing, as a repeated client order id
    does. `GET /v1/ops/{op}` answers `unknown` (not yet written), or the first answer with its
@@ -290,9 +296,11 @@ Account and key ids are 32 lowercase hex. A **position** is `{"gen": "<32 hex>",
    own orders and amounts, so it is returned whole: `kind` and `body` exactly as the journal's
    published lines have them. Records with no account (seals, outcomes, clock samples) are public
    through `batches` and never in history, and `identity_change` records are never returned.
-   Entries are oldest first, whole records only, and `next` is the position after the last one. A
-   position off the active chain (a region-loss recovery orphaned it) is answered 409 `off_chain`
-   with the recovery point, from which the client reads again (rule 15, "Reconciling"). Final
+   Entries are oldest first, whole records only, and `next` is the position after the last one, in
+   the generation of the record there (a recovery's, at a generation's end); a page with no
+   entries has `next` `null`. A position off the active chain (a region-loss recovery orphaned it)
+   is answered 409 `off_chain` with `recovery`, the recovery record's position, from which the
+   client reads again (rule 15, "Reconciling"). Final
    answers to queued requests (rule 4) name `queued_at`, their order and their `op`; there is no
    push in spec 1.
 5. **Errors** are `{"code", "message", "watermark", "generation"}`. `code` is an engine reason
