@@ -1460,6 +1460,14 @@ async fn a_recovery_stamped_ahead_of_the_restart_is_still_where_the_schedule_res
 }
 
 async fn switch_proxy(to: &str, armed: Arc<std::sync::atomic::AtomicBool>) -> String {
+    proxy(to, armed, None).await
+}
+
+async fn proxy(
+    to: &str,
+    armed: Arc<std::sync::atomic::AtomicBool>,
+    delay: Option<Duration>,
+) -> String {
     let target = to
         .trim_start_matches("http://")
         .trim_end_matches('/')
@@ -1490,8 +1498,12 @@ async fn switch_proxy(to: &str, armed: Arc<std::sync::atomic::AtomicBool>) -> St
                         break;
                     }
                     if armed.load(Ordering::SeqCst) {
-                        tokio::time::sleep(Duration::from_secs(6)).await;
-                        return;
+                        if let Some(delay) = delay {
+                            tokio::time::sleep(delay).await;
+                        } else {
+                            tokio::time::sleep(Duration::from_secs(6)).await;
+                            return;
+                        }
                     }
                     let Some(chunk) = buf.get(..n) else { break };
                     if server_write.write_all(chunk).await.is_err() {
@@ -1590,5 +1602,71 @@ async fn a_request_whose_seal_archive_stalls_past_5_seconds_is_refused_as_record
         answer.map(|handled| handled.answer.reply),
         Err(Refusal::RecordsUnavailable),
         "the outcome went unarchived for 6 s while the request waited"
+    );
+}
+
+#[tokio::test]
+async fn a_request_whose_seal_archive_outlasts_the_interval_waits_for_the_next_batch() {
+    let w = world(true).await;
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let endpoint = proxy(
+        &env("FBX_TEST_S3_ENDPOINT"),
+        Arc::clone(&armed),
+        Some(Duration::from_millis(1500)),
+    )
+    .await;
+    let s3 = S3::from_conf(
+        aws_sdk_s3::Config::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .endpoint_url(endpoint)
+            .region(Region::new("us-east-1"))
+            .credentials_provider(Credentials::new(
+                env("FBX_TEST_S3_ACCESS_KEY"),
+                env("FBX_TEST_S3_SECRET_KEY"),
+                None,
+                None,
+                "test",
+            ))
+            .retry_config(aws_sdk_s3::config::retry::RetryConfig::standard().with_max_attempts(1))
+            .force_path_style(true)
+            .build(),
+    );
+    let db = JournalDb::connect(&w.writer_url, "service", Duration::from_secs(30))
+        .await
+        .expect("the lease is free");
+    let start = UtcMicros::new(now_micros());
+    let writer = Writer::start(db, SegmentStore::new(s3, &w.bucket), G1, start)
+        .await
+        .expect("start");
+    let feed = Arc::new(FixedFeed::new(Some(Quote {
+        mid: Price::new(10_000_000),
+        time: start,
+    })));
+    let mut service = Service::new(
+        writer,
+        RealClock {
+            started: std::time::Instant::now(),
+        },
+        Arc::clone(&feed),
+        ServiceConfig {
+            seal_interval: Duration::from_secs(1),
+        },
+    );
+    service.step().await.expect("step");
+    service.handle(Request::OpenAccount(A)).await.expect("open");
+    service.handle(Request::Faucet(A, 0)).await.expect("faucet");
+    service.step().await.expect("step");
+    let to_next = SECOND - now_micros() % SECOND;
+    tokio::time::sleep(Duration::from_micros(to_next + 50_000)).await;
+    feed.set(Some(Quote {
+        mid: Price::new(10_000_000),
+        time: UtcMicros::new(now_micros()),
+    }));
+    armed.store(true, Ordering::SeqCst);
+    let answer = service.handle(place(A, 1, Side::Buy, 9_900_000, 1)).await;
+    assert_eq!(
+        answer.map(|handled| handled.answer.reply),
+        Err(Refusal::Opening),
+        "the archive took 1.5 s, past the next scheduled time"
     );
 }
