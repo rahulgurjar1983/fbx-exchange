@@ -1905,3 +1905,128 @@ async fn a_records_outage_ends_when_its_oldest_record_is_put_not_when_the_archiv
         "the launch was put at T0 + 8 s and the next record was 1.5 s old, so records were not out: {found:?}"
     );
 }
+
+#[tokio::test]
+async fn a_clock_that_reports_a_time_no_record_can_hold_keeps_the_service_running() {
+    let w = world(true).await;
+    let db = JournalDb::connect(&w.writer_url, "service", LEASE)
+        .await
+        .expect("the lease is free");
+    let store = SegmentStore::new(w.s3.clone(), &w.bucket);
+    let writer = Writer::start(db, store, G1, UtcMicros::new(T0 + SECOND))
+        .await
+        .expect("start");
+    let clock = Arc::new(ManualClock::new(UtcMicros::new(u64::MAX), UNSYNCED));
+    let mut service = Service::new(
+        writer,
+        clock,
+        Arc::new(FixedFeed::new(None)),
+        ServiceConfig {
+            seal_interval: Duration::from_mins(1),
+        },
+    );
+    service
+        .step()
+        .await
+        .expect("the fault is journaled at a time a record can hold");
+    assert!(!service.writer().is_stopped());
+    let samples: Vec<Body> = service
+        .writer()
+        .records()
+        .await
+        .expect("records")
+        .into_iter()
+        .filter(|rec| rec.time.get() <= MAX_JSON_INT)
+        .map(|rec| rec.body)
+        .filter(|b| matches!(b, Body::ClockSample { .. }))
+        .collect();
+    assert_eq!(samples.len(), 1, "{samples:?}");
+}
+
+struct BackClock {
+    inner: Arc<ManualClock>,
+    reads_before_back: AtomicUsize,
+    back: Duration,
+}
+
+impl Clock for BackClock {
+    fn now(&self) -> UtcMicros {
+        let left = self.reads_before_back.load(Ordering::SeqCst);
+        if left == 0 {
+            let back = u64::try_from(self.back.as_micros()).expect("micros");
+            return UtcMicros::new(self.inner.now().get() - back);
+        }
+        self.reads_before_back.store(left - 1, Ordering::SeqCst);
+        self.inner.now()
+    }
+
+    fn monotonic(&self) -> Duration {
+        self.inner.monotonic()
+    }
+
+    fn health(&self) -> ClockHealth {
+        self.inner.health()
+    }
+}
+
+#[tokio::test]
+async fn a_seal_takes_only_a_reference_good_at_the_time_it_is_recorded() {
+    let w = world(true).await;
+    let db = JournalDb::connect(&w.writer_url, "service", LEASE)
+        .await
+        .expect("the lease is free");
+    let store = SegmentStore::new(w.s3.clone(), &w.bucket);
+    let writer = Writer::start(db, store, G1, UtcMicros::new(T0 + SECOND))
+        .await
+        .expect("start");
+    let inner = Arc::new(ManualClock::new(UtcMicros::new(T0 + SECOND), HEALTHY));
+    let clock = Arc::new(BackClock {
+        inner: Arc::clone(&inner),
+        reads_before_back: AtomicUsize::new(usize::MAX),
+        back: Duration::from_secs(2),
+    });
+    let feed = Arc::new(FixedFeed::new(Some(Quote {
+        mid: Price::new(10_000_000),
+        time: UtcMicros::new(T0 - 7 * SECOND),
+    })));
+    let mut service = Service::new(
+        writer,
+        Arc::clone(&clock),
+        feed,
+        ServiceConfig {
+            seal_interval: Duration::from_secs(1),
+        },
+    );
+    service.step().await.expect("step");
+    inner.advance(Duration::from_secs(3));
+    clock.reads_before_back.store(1, Ordering::SeqCst);
+    service
+        .step()
+        .await
+        .expect("a catch-up, then a reading 2 s earlier");
+    let bodies: Vec<Body> = service
+        .writer()
+        .records()
+        .await
+        .expect("records")
+        .into_iter()
+        .map(|rec| rec.body)
+        .collect();
+    let latest = bodies
+        .iter()
+        .rev()
+        .find_map(|b| match b {
+            Body::Seal {
+                scheduled,
+                reference,
+                ..
+            } => Some((scheduled.get(), *reference)),
+            _ => None,
+        })
+        .expect("the latest time is sealed");
+    assert_eq!(
+        latest,
+        (T0 + 4 * SECOND, None),
+        "the seal is recorded at T0 + 4 s, where the quote is 11 s old: {bodies:?}"
+    );
+}

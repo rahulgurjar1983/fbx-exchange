@@ -1320,3 +1320,23 @@ async fn the_drill_check_does_not_decode_a_snapshot_of_an_older_format() {
         "its bytes are the ones named; its encoding is not this writer's to read"
     );
 }
+
+#[tokio::test]
+async fn a_record_time_the_journal_cannot_write_is_refused_and_the_writer_runs_on() {
+    let w = world().await;
+    let db = JournalDb::connect(&w.writer_url, "a", LEASE)
+        .await
+        .expect("the lease is free");
+    let mut writer = Writer::start(db, w.store.clone(), G1, UtcMicros::new(T0))
+        .await
+        .expect("start");
+    writer
+        .clock_sample(UtcMicros::new(u64::MAX), 0, 0)
+        .await
+        .expect_err("a time no record can hold");
+    assert!(!writer.is_stopped(), "nothing was sent, so nothing failed");
+    assert_eq!(
+        handle(&mut writer, Request::OpenAccount(A)).await,
+        Reply::Done
+    );
+}
