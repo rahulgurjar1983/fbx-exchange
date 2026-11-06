@@ -1340,3 +1340,88 @@ async fn a_record_time_the_journal_cannot_write_is_refused_and_the_writer_runs_o
         Reply::Done
     );
 }
+
+#[tokio::test]
+async fn a_queued_modify_is_checked_against_the_price_its_batch_just_cleared_at() {
+    let w = world().await;
+    let mut writer = w.start("a").await;
+    for account in [A, B] {
+        handle(&mut writer, Request::OpenAccount(account)).await;
+        handle(&mut writer, Request::Faucet(account, 0)).await;
+    }
+    accepted(&mut writer, place(A, 1, Side::Buy, 11_000_000, 1)).await;
+    accepted(&mut writer, place(B, 1, Side::Sell, 11_000_000, 1)).await;
+    let resting = accepted(&mut writer, place(B, 2, Side::Sell, 12_000_000, 1)).await;
+    writer
+        .seal(
+            UtcMicros::new(T0 + 60_000_000),
+            UtcMicros::new(T0 + 60_000_100),
+            REF,
+        )
+        .await
+        .expect("seal");
+    let queued = writer
+        .handle(
+            Request::Modify {
+                account: B,
+                order: resting,
+                price: Price::new(9_600_000),
+                lots: Lots::new(1),
+                expected: Lots::new(1),
+            },
+            UtcMicros::new(T0 + 60_000_150),
+            REF,
+        )
+        .await
+        .expect("queued");
+    assert_eq!(queued.answer.reply, Reply::Queued { order: resting });
+    let settled = writer
+        .outcome(UtcMicros::new(T0 + 60_000_200))
+        .await
+        .expect("outcome");
+    assert_eq!(
+        writer.last_clear().map(|(price, _)| price),
+        Some(Price::new(11_000_000)),
+        "the batch cleared at 110"
+    );
+    assert_eq!(settled.answers.len(), 1);
+    assert_eq!(
+        settled.answers[0].reply,
+        Reply::Rejected(Reject::Collar),
+        "a sell at 96 is 4% under the frozen 100 but 12.7% under the 110 in force once the batch cleared"
+    );
+    let records = writer.records().await.expect("records");
+    let refused = records
+        .iter()
+        .find(|r| r.position == settled.answers[0].position)
+        .expect("the refusal")
+        .body
+        .clone();
+    assert!(
+        matches!(
+            refused,
+            Body::RequestRefused {
+                reason: Reject::Collar,
+                reference: Some(p),
+                ..
+            } if p == Price::new(11_000_000)
+        ),
+        "{refused:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_snapshot_at_a_time_no_record_can_hold_is_refused_and_the_writer_runs_on() {
+    let w = world().await;
+    let mut writer = w.start("a").await;
+    handle(&mut writer, Request::OpenAccount(A)).await;
+    writer
+        .snapshot(UtcMicros::new(u64::MAX))
+        .await
+        .expect_err("a time no record can hold");
+    assert!(!writer.is_stopped(), "the record was never sent");
+    assert_eq!(
+        handle(&mut writer, Request::Faucet(A, 0)).await,
+        Reply::Done
+    );
+}

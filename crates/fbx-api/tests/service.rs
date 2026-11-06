@@ -2030,3 +2030,25 @@ async fn a_seal_takes_only_a_reference_good_at_the_time_it_is_recorded() {
         "the seal is recorded at T0 + 4 s, where the quote is 11 s old: {bodies:?}"
     );
 }
+
+#[tokio::test]
+async fn a_clock_past_any_record_time_is_a_fault_everywhere_and_prices_on_the_trusted_time() {
+    let w = world(true).await;
+    let mut r = run(&w, T0 + SECOND).await;
+    r.advance(Duration::from_secs(2)).await;
+    assert!(!r.service.clock_fault());
+    r.clock.set_now(UtcMicros::new(u64::MAX));
+    r.feed.set(Some(Quote {
+        mid: Price::new(10_000_000),
+        time: UtcMicros::new(T0 + 3 * SECOND),
+    }));
+    assert!(
+        r.service.clock_fault(),
+        "a wall no record can hold is a fault, as the service's own readings say"
+    );
+    assert_eq!(
+        r.service.reference(),
+        Some(Price::new(10_000_000)),
+        "the quote is fresh by the trusted time, whatever the raw wall says"
+    );
+}
