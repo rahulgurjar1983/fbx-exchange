@@ -774,7 +774,7 @@ async fn a_chronyc_that_answers_slowly_is_no_clock_fault() {
                 ..
             }
         )),
-        "a 250 ms read is not a fault: {after:?}"
+        "a 100 ms read, a third of the read bound, is not a fault: {after:?}"
     );
 }
 
@@ -822,4 +822,62 @@ async fn a_clock_that_loses_trust_while_the_lease_is_taken_stops_the_start() {
         .expect("the lock is released");
     let stderr = x.exit().await;
     assert!(stderr.contains("lost its trust"), "{stderr}");
+}
+
+async fn trickling_bucket() -> SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port");
+    let addr = listener.local_addr().expect("an address");
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut request = Vec::new();
+            let mut buf = [0; 4096];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => request.extend_from_slice(buf.get(..n).unwrap_or_default()),
+                }
+            }
+            tokio::spawn(async move {
+                if stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 100000\r\n\r\n",
+                    )
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                loop {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    if stream.write_all(b"x").await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn a_bucket_whose_answer_trickles_after_its_headers_stops_the_start() {
+    let mut x = exchange_with(SYNCED, &[("FBX_LEASE_MS", "2000")]).await;
+    x.serving().await;
+    x.wait_for("an archived seal", |r| {
+        r.iter()
+            .filter(|rec| matches!(rec.body, Body::Seal { .. }))
+            .count()
+            >= 2
+    })
+    .await;
+    x.child.kill().await.expect("the first process stops");
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let trickling = format!("http://{}", trickling_bucket().await);
+    x.settings.retain(|(k, _)| k != "AWS_ENDPOINT_URL");
+    x.settings.push(("AWS_ENDPOINT_URL".to_owned(), trickling));
+    x.child = spawn(&x.settings);
+    let stderr = x.exit().await;
+    assert!(stderr.contains("the writer"), "{stderr}");
 }

@@ -1542,3 +1542,38 @@ async fn a_restart_whose_archive_check_outlasts_the_lease_keeps_the_lease() {
         Reply::Done
     );
 }
+
+#[tokio::test]
+async fn a_restart_whose_snapshot_search_outlasts_the_lease_keeps_the_lease() {
+    let w = world().await;
+    let empty = world().await;
+    let short = Duration::from_secs(1);
+    let db = JournalDb::connect(&w.writer_url, "a", short)
+        .await
+        .expect("the lease is free");
+    let mut writer = Writer::start(db, w.store.clone(), G1, UtcMicros::new(T0))
+        .await
+        .expect("start");
+    handle(&mut writer, Request::OpenAccount(A)).await;
+    for day in 0..15 {
+        handle(&mut writer, Request::Faucet(A, day)).await;
+        writer
+            .snapshot(UtcMicros::new(T0 + 1 + u64::from(day)))
+            .await
+            .expect("a snapshot");
+    }
+    drop(writer);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let slow = slow_proxy(&env("FBX_TEST_S3_ENDPOINT"), Duration::from_millis(100)).await;
+    let db = JournalDb::connect(&w.writer_url, "b", short)
+        .await
+        .expect("the lease has run out");
+    let mut writer = Writer::start(db, store_at(&slow, &empty.bucket), G1, UtcMicros::new(T0))
+        .await
+        .expect("a start that looks for 15 snapshots at 100 ms each keeps its 1 s lease");
+    assert_eq!(writer.passed_over().len(), 15, "none is in this bucket");
+    assert_eq!(
+        handle(&mut writer, Request::Faucet(A, 15)).await,
+        Reply::Done
+    );
+}

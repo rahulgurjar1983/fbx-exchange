@@ -1,6 +1,6 @@
 #!/bin/sh
 d=$(dirname "$0")
 if grep -q hang "$d/mode" 2>/dev/null; then sleep 30; fi
-if grep -q slow "$d/mode" 2>/dev/null; then sleep 0.25; fi
+if grep -q slow "$d/mode" 2>/dev/null; then sleep 0.1; fi
 cat "$d/tracking"
 exit "$(cat "$d/exit" 2>/dev/null || echo 0)"
