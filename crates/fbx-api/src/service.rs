@@ -144,7 +144,9 @@ impl<C: Clock, F: Feed> Service<C, F> {
     /// Takes over a started writer. The first time to seal or skip is the next on the schedule
     /// after the last one the journal shows; after a region-loss recovery it is the first at or
     /// after the recovery's time, and never at or before that last one; on a new journal it is
-    /// the first at or after the start, which is placed once the clock is trusted. Every record
+    /// the first at or after the start, which is placed once the clock is trusted. Before any
+    /// time is scheduled, a starting point later than the first trusted reading (a launch stamped
+    /// on a clock running ahead) gives way to that reading. Every record
     /// the service writes in one step or request is stamped no earlier than the one before it.
     ///
     /// # Panics
@@ -219,6 +221,9 @@ impl<C: Clock, F: Feed> Service<C, F> {
             .last_archive
             .is_none_or(|at| r.mono.saturating_sub(at) >= ARCHIVE_EVERY);
         if (sealed || due) && !acknowledges(&self.writer, self.writer.head()) {
+            if due {
+                self.last_archive = Some(self.clock.monotonic());
+            }
             self.archive().await?;
         }
         self.writer.keep_lease().await
@@ -232,7 +237,8 @@ impl<C: Clock, F: Feed> Service<C, F> {
     /// a fault (read now, not at the last step), every request but a cancel or cancel-all while
     /// missed times are still being journaled, numbers the journal cannot hold, and anything once the writer has
     /// stopped. A scheduled time already passed is sealed first, so a request never joins a
-    /// batch whose time has gone; the reading taken after that seal then decides the request, so
+    /// batch whose time has gone, and its outcome is put in the bucket at once; the reading taken
+    /// after that seal then decides the request, so
     /// a fault or outage that began during it refuses the request and the price it cleared at is
     /// the reference.
     pub async fn handle(&mut self, request: Request) -> Result<Handled, Refusal> {
@@ -249,7 +255,12 @@ impl<C: Clock, F: Feed> Service<C, F> {
         }
         let cancel = matches!(request, Request::Cancel { .. } | Request::CancelAll(_));
         let now = match self.seal(&r, false).await.map_err(failed)? {
-            Progress::Done(now) => now,
+            Progress::Done(now) => {
+                if !acknowledges(&self.writer, self.writer.head()) {
+                    self.archive().await.map_err(failed)?;
+                }
+                now
+            }
             Progress::Behind if !cancel => return Err(Refusal::Opening),
             Progress::Behind | Progress::Idle => r,
         };
@@ -366,8 +377,12 @@ impl<C: Clock, F: Feed> Service<C, F> {
                 let running = micros_u(r.mono.saturating_sub(self.started));
                 let started_at = r.wall.get().saturating_sub(running);
                 let interval = interval_micros(self.config);
-                self.next_seal
-                    .get_or_insert_with(|| ceil_multiple(started_at, interval));
+                let first = ceil_multiple(started_at, interval);
+                let ahead = self.next_seal.is_some_and(|next| next > first)
+                    && self.writer.last_scheduled().is_none();
+                if self.next_seal.is_none() || ahead {
+                    self.next_seal = Some(first);
+                }
                 self.next_snapshot = Some(ceil_multiple(started_at, HOUR_MICROS));
             }
             self.trusted = Some((r.wall.get(), r.mono));
@@ -564,7 +579,6 @@ impl<C: Clock, F: Feed> Service<C, F> {
     }
 
     async fn archive(&mut self) -> Result<(), WriterError> {
-        self.last_archive = Some(self.clock.monotonic());
         let oldest = self.unarchived.front().map(|(_, since)| *since);
         let result = self.writer.archive().await;
         let done = self.writer.acknowledged().map_or(0, |c| c.position.seq());
