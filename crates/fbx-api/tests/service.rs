@@ -1318,3 +1318,49 @@ async fn a_fault_that_starts_during_the_seal_a_request_makes_refuses_that_reques
         "the fault read during the seal refuses the new order: {answer:?}"
     );
 }
+
+#[tokio::test]
+async fn a_journal_launched_on_an_untrusted_clock_is_scheduled_from_the_first_trusted_reading() {
+    let w = world(true).await;
+    let db = JournalDb::connect(&w.writer_url, "service", LEASE)
+        .await
+        .expect("the lease is free");
+    let store = SegmentStore::new(w.s3.clone(), &w.bucket);
+    let fast = T0 + 20 * MINUTE + SECOND;
+    let writer = Writer::start(db, store, G1, UtcMicros::new(fast))
+        .await
+        .expect("start");
+    let clock = Arc::new(ManualClock::new(UtcMicros::new(fast), UNSYNCED));
+    let feed = FixedFeed::new(Some(Quote {
+        mid: Price::new(10_000_000),
+        time: UtcMicros::new(T0 + SECOND),
+    }));
+    let mut service = Service::new(
+        writer,
+        Arc::clone(&clock),
+        feed,
+        ServiceConfig {
+            seal_interval: Duration::from_mins(1),
+        },
+    );
+    service.step().await.expect("step");
+    clock.set_now(UtcMicros::new(T0 + SECOND));
+    clock.set_health(HEALTHY);
+    for _ in 0..600 {
+        clock.advance(Duration::from_millis(100));
+        service.step().await.expect("step");
+    }
+    let bodies: Vec<Body> = service
+        .writer()
+        .records()
+        .await
+        .expect("records")
+        .into_iter()
+        .map(|rec| rec.body)
+        .collect();
+    assert_eq!(
+        seals(&bodies),
+        vec![T0 + MINUTE],
+        "the schedule starts at the first trusted reading, not the launch's untrusted time"
+    );
+}
