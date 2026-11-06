@@ -1657,6 +1657,8 @@ async fn a_request_whose_seal_archive_outlasts_the_interval_waits_for_the_next_b
     service.handle(Request::Faucet(A, 0)).await.expect("faucet");
     service.step().await.expect("step");
     let to_next = SECOND - now_micros() % SECOND;
+    let crossed = now_micros() + to_next;
+    let crossed = crossed - crossed % SECOND;
     tokio::time::sleep(Duration::from_micros(to_next + 50_000)).await;
     feed.set(Some(Quote {
         mid: Price::new(10_000_000),
@@ -1668,5 +1670,24 @@ async fn a_request_whose_seal_archive_outlasts_the_interval_waits_for_the_next_b
         answer.map(|handled| handled.answer.reply),
         Err(Refusal::Opening),
         "the archive took 1.5 s, past the next scheduled time"
+    );
+    let bodies: Vec<Body> = service
+        .writer()
+        .records()
+        .await
+        .expect("records")
+        .into_iter()
+        .map(|rec| rec.body)
+        .collect();
+    assert!(
+        seals(&bodies).contains(&crossed),
+        "the request's own seal sealed the time it crossed, so the refusal is not the catch-up one: {:?}",
+        seals(&bodies)
+    );
+    assert!(
+        !bodies
+            .iter()
+            .any(|b| matches!(b, Body::OrderAccepted { client_id: 1, .. })),
+        "the order was not taken"
     );
 }
