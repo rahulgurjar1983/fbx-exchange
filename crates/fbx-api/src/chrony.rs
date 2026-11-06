@@ -8,7 +8,7 @@ use crate::clock::ClockHealth;
 
 const FIELDS: usize = 14;
 /// How long one `chronyc` read may take.
-pub const CHRONY_READ_TIMEOUT: Duration = Duration::from_millis(300);
+pub const CHRONY_READ_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Why `chronyc` gave no reading.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,11 +29,11 @@ impl fmt::Display for ChronyError {
 
 impl std::error::Error for ChronyError {}
 
-/// Runs `chronyc -n -c tracking` once, bounded by 300 ms, and reads its line.
+/// Runs `chronyc -n -c tracking` once, bounded by 500 ms, and reads its line.
 ///
 /// # Errors
 ///
-/// [`ChronyError::Unavailable`] if it takes over 300 ms or exits with an error (with what it
+/// [`ChronyError::Unavailable`] if it takes over 500 ms or exits with an error (with what it
 /// wrote to stderr, cut to 200 characters); [`ChronyError::Broken`] if it cannot be run or its
 /// output is not a tracking line.
 pub async fn read_chronyc(chronyc: &str) -> Result<ClockHealth, ChronyError> {
@@ -43,7 +43,7 @@ pub async fn read_chronyc(chronyc: &str) -> Result<ClockHealth, ChronyError> {
         .output();
     let out = tokio::time::timeout(CHRONY_READ_TIMEOUT, run)
         .await
-        .map_err(|_e| ChronyError::Unavailable("chronyc took over 300 ms".to_owned()))?
+        .map_err(|_e| ChronyError::Unavailable("chronyc took over 500 ms".to_owned()))?
         .map_err(|e| ChronyError::Broken(format!("chronyc did not run: {e}")))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);

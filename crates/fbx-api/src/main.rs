@@ -32,9 +32,9 @@
 //!
 //! chronyc must give a tracking line within 10 seconds of the start, synchronised or not, or the
 //! process stops with `FBX_CHRONYC` named. chrony is then read every 200 ms, each read bounded
-//! by 300 ms, and again before every seal, which decides on that read. A failed read is a clock
+//! by 500 ms, and again before every seal, which decides on that read. A failed read is a clock
 //! fault at once, and a reading older than 1 second from the start of its read is one too: a
-//! slow chronyc leaves at most 400 ms between reads plus 300 ms for each. A reading never
+//! slow chronyc leaves at most 400 ms between reads plus 500 ms for each. A reading never
 //! replaces one from a read that began later. Nothing is journaled, and the lease
 //! is not taken, until the clock is trusted, at a launch or a restart; if trust is lost while the
 //! lease is being taken, the process stops so that it starts again. A fetched quote replaces the
