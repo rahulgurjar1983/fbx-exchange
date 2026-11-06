@@ -165,3 +165,39 @@ async fn a_clock_with_fixed_health_takes_no_reading_when_checked() {
     let clock = SystemClock::with_health(parse_tracking(HEALTHY).expect("a tracking line"));
     assert!(!clock.check().await);
 }
+
+#[test]
+fn a_reading_from_an_older_read_does_not_replace_a_newer_one() {
+    let clock = SystemClock::fed(Duration::from_mins(1));
+    let now = Instant::now();
+    let earlier = now
+        .checked_sub(Duration::from_millis(200))
+        .expect("the machine has been up 200 ms");
+    clock.set_health_as_of(parse_tracking(UNSYNCED).expect("chrony's own line"), now);
+    clock.set_health_as_of(parse_tracking(HEALTHY).expect("a tracking line"), earlier);
+    assert!(
+        clock.health().is_fault(),
+        "a read that began earlier and finished later is older news"
+    );
+    clock.set_failed_as_of(earlier);
+    clock.set_health_as_of(parse_tracking(HEALTHY).expect("a tracking line"), now);
+    assert!(!clock.health().is_fault());
+    clock.set_failed_as_of(earlier);
+    assert!(
+        !clock.health().is_fault(),
+        "an older failed read does not undo a newer good one"
+    );
+}
+
+#[test]
+fn a_failed_read_keeps_the_last_measured_offset() {
+    let clock = SystemClock::fed(Duration::from_mins(1));
+    let good = parse_tracking(HEALTHY).expect("a tracking line");
+    clock.set_health(good);
+    clock.set_failed();
+    let failed = clock.health();
+    assert_eq!(
+        (failed.offset_ns, failed.error_ns, failed.synced),
+        (good.offset_ns, u64::MAX, false)
+    );
+}

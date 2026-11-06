@@ -610,6 +610,9 @@ async fn the_environment_must_be_named_and_production_has_no_faucet() {
     let mut certification = exchange(SYNCED).await;
     certification.serving().await;
     assert_eq!(certification.post_faucet().await, Some(401));
+    let mut local = exchange_with(SYNCED, &[("FBX_ENVIRONMENT", "local")]).await;
+    local.serving().await;
+    assert_eq!(local.post_faucet().await, Some(401), "local has the faucet");
     let mut production = exchange_with(SYNCED, &[("FBX_ENVIRONMENT", "production")]).await;
     production.serving().await;
     assert_eq!(
@@ -682,4 +685,141 @@ async fn a_chronyc_that_never_answers_with_a_line_is_refused_at_start() {
     x.child = spawn(&x.settings);
     let stderr = x.exit().await;
     assert!(stderr.contains("FBX_CHRONYC"), "{stderr}");
+}
+
+fn setting(x: &Exchange, name: &str) -> String {
+    x.settings
+        .iter()
+        .find(|(k, _)| k == name)
+        .map(|(_, v)| v.clone())
+        .expect("the setting")
+}
+
+#[tokio::test]
+async fn a_bucket_that_never_answers_is_a_records_outage_the_loop_journals() {
+    let silent = silent_server().await;
+    let endpoint = format!("http://{silent}");
+    let mut x = exchange_with(SYNCED, &[("AWS_ENDPOINT_URL", endpoint.as_str())]).await;
+    x.serving().await;
+    for _ in 0..300 {
+        if x.records().await.iter().any(|rec| {
+            matches!(
+                rec.body,
+                Body::SealSkipped {
+                    reason: SkipReason::Records,
+                    ..
+                }
+            )
+        }) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("no records outage journaled in 30 s: a stalled bucket call wedged the loop");
+}
+
+#[tokio::test]
+async fn a_keys_database_that_holds_a_lock_is_named_and_refused() {
+    let mut x = exchange(SYNCED).await;
+    x.serving().await;
+    x.child.kill().await.expect("the first process stops");
+    let holder = connect(&setting(&x, "FBX_KEYS_URL")).await;
+    holder
+        .batch_execute("BEGIN; LOCK TABLE refinery_schema_history IN ACCESS EXCLUSIVE MODE")
+        .await
+        .expect("the lock is held");
+    x.child = spawn(&x.settings);
+    let stderr = x.exit().await;
+    assert!(stderr.contains("FBX_KEYS_URL"), "{stderr}");
+    drop(holder);
+}
+
+#[tokio::test]
+async fn a_chronyc_that_answers_slowly_is_no_clock_fault() {
+    let mut x = exchange(SYNCED).await;
+    x.serving().await;
+    let from = x
+        .wait_for("a seal", |r| {
+            r.iter().any(|rec| matches!(rec.body, Body::Seal { .. }))
+        })
+        .await
+        .last()
+        .map(|rec| rec.position.seq())
+        .expect("records");
+    write(x.dir.path(), "mode", "slow\n");
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let after: Vec<Body> = x
+        .records()
+        .await
+        .into_iter()
+        .filter(|rec| rec.position.seq() > from)
+        .map(|rec| rec.body)
+        .collect();
+    assert!(
+        after
+            .iter()
+            .filter(|b| matches!(b, Body::Seal { .. }))
+            .count()
+            >= 3,
+        "it keeps sealing: {after:?}"
+    );
+    assert!(
+        !after.iter().any(|b| matches!(
+            b,
+            Body::SealSkipped {
+                reason: SkipReason::Clock,
+                ..
+            } | Body::ClockSample {
+                error_ns: MAX_JSON_INT,
+                ..
+            }
+        )),
+        "a 250 ms read is not a fault: {after:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_clock_that_loses_trust_while_the_lease_is_taken_stops_the_start() {
+    let mut x = exchange_with(SYNCED, &[("FBX_LEASE_MS", "1000")]).await;
+    x.serving().await;
+    x.child.kill().await.expect("the first process stops");
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let base = env("FBX_TEST_DATABASE_URL");
+    let (prefix, _) = base.rsplit_once('/').expect("a URL with a database");
+    let (_, name) = x
+        .journal_url
+        .rsplit_once('/')
+        .expect("a URL with a database");
+    let holder = connect(&format!("{prefix}/{name}")).await;
+    holder
+        .batch_execute("BEGIN; SELECT * FROM public.lease WHERE id = 1 FOR UPDATE")
+        .await
+        .expect("the lease row is locked, as an in-flight writer would");
+    x.child = spawn(&x.settings);
+    let watch = connect(&base).await;
+    let mut waiting = false;
+    for _ in 0..500 {
+        let n: i64 = watch
+            .query_one(
+                "SELECT count(*) FROM pg_stat_activity WHERE usename = $1 AND query LIKE '%fbx_acquire%'",
+                &[&x.role],
+            )
+            .await
+            .expect("pg_stat_activity")
+            .get(0);
+        if n > 0 {
+            waiting = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(waiting, "the second process waits for the lease");
+    x.set_tracking(UNSYNCED);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    holder
+        .batch_execute("COMMIT")
+        .await
+        .expect("the lock is released");
+    let stderr = x.exit().await;
+    assert!(stderr.contains("lost its trust"), "{stderr}");
 }
