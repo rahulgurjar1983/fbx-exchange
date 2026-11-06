@@ -1736,3 +1736,22 @@ async fn a_restart_that_settles_a_sealed_batch_is_not_a_records_outage() {
         .await
         .expect("a request at once is taken");
 }
+
+#[tokio::test]
+async fn the_reference_is_judged_on_the_trusted_time_while_the_clock_is_in_a_fault() {
+    let w = world(true).await;
+    let mut r = run(&w, T0 + SECOND).await;
+    r.service.step().await.expect("step");
+    r.clock.set_health(UNSYNCED);
+    r.clock.advance(Duration::from_mins(4));
+    r.clock.set_now(UtcMicros::new(T0 + SECOND));
+    r.feed.set(Some(Quote {
+        mid: Price::new(10_000_000),
+        time: UtcMicros::new(T0 + SECOND),
+    }));
+    assert_eq!(
+        r.service.reference(),
+        None,
+        "the quote is four minutes old by the trusted time, though the stopped wall clock says it is fresh"
+    );
+}
