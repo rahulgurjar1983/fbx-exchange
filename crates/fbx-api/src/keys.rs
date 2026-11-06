@@ -59,8 +59,8 @@ impl FromStr for KeyState {
     }
 }
 
-/// A key as the API checks it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A key as the API checks it. Printing it never shows the secret.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Key {
     /// Its id.
     pub id: [u8; 16],
@@ -74,6 +74,18 @@ pub struct Key {
     pub state: KeyState,
     /// The decrypted secret.
     pub secret: [u8; 32],
+}
+
+impl fmt::Debug for Key {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Key")
+            .field("id", &self.id)
+            .field("account", &self.account)
+            .field("scope", &self.scope)
+            .field("ranges", &self.ranges)
+            .field("state", &self.state)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The key that wraps every key's own data key: AWS KMS from milestone 3; on one machine, 32

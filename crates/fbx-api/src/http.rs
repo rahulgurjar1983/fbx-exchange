@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, Path, Query, State};
@@ -26,7 +26,7 @@ use crate::service::{Refusal, Service, ServiceConfig};
 use crate::signing::{self, Headers, SignError};
 
 const TICK: Duration = Duration::from_millis(50);
-const PAGE_MAX: i64 = 1_000;
+const PAGE_MAX: u64 = 1_000;
 const DAY_MICROS: u64 = 86_400_000_000;
 
 /// The API's settings.
@@ -34,6 +34,8 @@ const DAY_MICROS: u64 = 86_400_000_000;
 pub struct AppConfig {
     /// Requests a second allowed per account over all its keys and sessions.
     pub requests_per_second: u32,
+    /// Requests a second allowed from one address before its key is looked up.
+    pub peer_requests_per_second: u32,
 }
 
 /// The running API: the service task and the state its handlers share.
@@ -48,9 +50,27 @@ impl std::fmt::Debug for App {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Gate {
+    Open,
+    Outage,
+    Stopped,
+}
+
+enum Fail {
+    Refused(Refusal),
+    Pending,
+    Stopped,
+}
+
+type Mono = Arc<dyn Fn() -> Duration + Send + Sync>;
+
 struct AppState {
     commands: mpsc::Sender<Command>,
     acknowledged: watch::Receiver<Option<Position>>,
+    gate: watch::Receiver<Gate>,
+    mono: Mono,
+    peers: Mutex<HashMap<IpAddr, Bucket>>,
     keys: Keys,
     journal: Client,
     generation: String,
@@ -65,7 +85,7 @@ struct Answer {
     watermark: Position,
 }
 
-type Replier = oneshot::Sender<Result<Answer, Refusal>>;
+type Replier = oneshot::Sender<Result<Answer, Fail>>;
 
 enum Read {
     Balance,
@@ -93,7 +113,7 @@ impl App {
     /// Panics if the seal interval does not fit in `u64` milliseconds.
     pub fn start<C, F>(
         writer: Writer,
-        clock: C,
+        clock: Arc<C>,
         feed: F,
         service: ServiceConfig,
         keys: Keys,
@@ -101,20 +121,26 @@ impl App {
         config: AppConfig,
     ) -> Self
     where
-        C: Clock + Send + 'static,
+        C: Clock + Send + Sync + 'static,
         F: Feed + Send + 'static,
     {
         let generation = format!("{:032x}", writer.head().generation().get());
         let (commands, rx) = mpsc::channel(1_024);
         let (ack_tx, acknowledged) = watch::channel(None);
+        let (gate_tx, gate) = watch::channel(Gate::Open);
+        let ticks = Arc::clone(&clock);
+        let mono: Mono = Arc::new(move || ticks.monotonic());
         let seal_interval_ms =
             u64::try_from(service.seal_interval.as_millis()).expect("a seal interval in range");
         let service = Service::new(writer, clock, feed, service);
-        tokio::spawn(run(service, rx, ack_tx));
+        tokio::spawn(run(service, rx, ack_tx, gate_tx));
         Self {
             state: Arc::new(AppState {
                 commands,
                 acknowledged,
+                gate,
+                mono,
+                peers: Mutex::new(HashMap::new()),
                 keys,
                 journal,
                 generation,
@@ -136,6 +162,11 @@ impl App {
             .write(Request::OpenAccount(account))
             .await
             .map(|_| ())
+            .map_err(|f| match f {
+                Fail::Refused(r) => r,
+                Fail::Pending => Refusal::RecordsUnavailable,
+                Fail::Stopped => Refusal::Failed("the writer has stopped".to_owned()),
+            })
     }
 
     /// The routes.
@@ -159,35 +190,55 @@ async fn run<C: Clock, F: Feed>(
     mut service: Service<C, F>,
     mut rx: mpsc::Receiver<Command>,
     acked: watch::Sender<Option<Position>>,
+    gate: watch::Sender<Gate>,
 ) {
     let mut tick = tokio::time::interval(TICK);
     let mut pending: Vec<(Replier, Answer)> = Vec::new();
+    let mut stopped = false;
     loop {
         tokio::select! {
             command = rx.recv() => {
                 let Some(command) = command else { break };
                 match command {
+                    _ if stopped => command.reply(Err(Fail::Stopped)),
                     Command::Write { request, reply } => match service.handle(request).await {
                         Ok(handled) => pending.push((reply, write_answer(&handled))),
                         Err(refusal) => {
-                            let _ = reply.send(Err(refusal));
+                            let _ = reply.send(Err(Fail::Refused(refusal)));
                         }
                     },
+                    Command::Read { reply, .. } if service.outage() => {
+                        let _ = reply.send(Err(Fail::Refused(Refusal::RecordsUnavailable)));
+                    }
                     Command::Read { account, read, reply } => {
                         pending.push((reply, read_answer(service.writer(), account, &read)));
                     }
                 }
             }
-            _ = tick.tick() => {
-                if service.step().await.is_err() || service.writer().is_stopped() {
-                    for (reply, _) in pending.drain(..) {
-                        let _ = reply.send(Err(Refusal::Failed("the writer stopped".into())));
-                    }
+            _ = tick.tick(), if !stopped => {
+                if service.step().await.is_err() {
+                    stopped = true;
                 }
             }
         }
+        stopped = stopped || service.writer().is_stopped();
+        if stopped {
+            for (reply, _) in pending.drain(..) {
+                let _ = reply.send(Err(Fail::Stopped));
+            }
+            gate.send_replace(Gate::Stopped);
+            continue;
+        }
         let acknowledged = service.writer().acknowledged().map(|c| c.position);
         acked.send_replace(acknowledged);
+        if service.outage() {
+            for (reply, _) in pending.drain(..) {
+                let _ = reply.send(Err(Fail::Pending));
+            }
+            gate.send_replace(Gate::Outage);
+            continue;
+        }
+        gate.send_replace(Gate::Open);
         let (ready, waiting): (Vec<_>, Vec<_>) = pending
             .into_iter()
             .partition(|(_, a)| service.is_acknowledged(a.watermark));
@@ -195,6 +246,15 @@ async fn run<C: Clock, F: Feed>(
         for (reply, answer) in ready {
             let _ = reply.send(Ok(answer));
         }
+    }
+}
+
+impl Command {
+    fn reply(self, outcome: Result<Answer, Fail>) {
+        let reply = match self {
+            Self::Write { reply, .. } | Self::Read { reply, .. } => reply,
+        };
+        let _ = reply.send(outcome);
     }
 }
 
@@ -315,6 +375,7 @@ struct ApiError {
     status: StatusCode,
     code: &'static str,
     message: String,
+    extra: Option<(&'static str, Value)>,
 }
 
 impl ApiError {
@@ -323,6 +384,38 @@ impl ApiError {
             status,
             code,
             message: message.into(),
+            extra: None,
+        }
+    }
+
+    fn with(mut self, name: &'static str, value: Value) -> Self {
+        self.extra = Some((name, value));
+        self
+    }
+
+    fn stopped() -> Self {
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "stopped",
+            "the writer has stopped",
+        )
+    }
+
+    fn unavailable(what: &'static str) -> Self {
+        Self::new(StatusCode::SERVICE_UNAVAILABLE, "unavailable", what)
+    }
+}
+
+impl From<Fail> for ApiError {
+    fn from(f: Fail) -> Self {
+        match f {
+            Fail::Refused(r) => r.into(),
+            Fail::Pending => Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "records_unavailable_pending",
+                "the request may have been recorded; read again once records are back",
+            ),
+            Fail::Stopped => Self::stopped(),
         }
     }
 }
@@ -359,7 +452,7 @@ impl From<Refusal> for ApiError {
             Refusal::Invalid => {
                 Self::new(StatusCode::BAD_REQUEST, "range", "a number above 2^53 - 1")
             }
-            Refusal::Failed(m) => Self::new(StatusCode::SERVICE_UNAVAILABLE, "stopped", m),
+            Refusal::Failed(_) => Self::stopped(),
         }
     }
 }
@@ -381,13 +474,17 @@ impl AppState {
             status,
             code,
             message,
+            extra,
         } = e;
-        let body = json!({
+        let mut body = json!({
             "code": code,
             "message": message,
             "watermark": position_json(self.acknowledged(), &self.generation),
             "generation": self.generation,
         });
+        if let (Some((name, value)), Value::Object(map)) = (extra, &mut body) {
+            map.insert(name.into(), value);
+        }
         (status, Json(body)).into_response()
     }
 
@@ -403,41 +500,43 @@ impl AppState {
         (a.status, Json(body)).into_response()
     }
 
-    async fn send(&self, command: impl FnOnce(Replier) -> Command) -> Result<Answer, Refusal> {
+    async fn send(&self, command: impl FnOnce(Replier) -> Command) -> Result<Answer, Fail> {
         let (tx, rx) = oneshot::channel();
         self.commands
             .send(command(tx))
             .await
-            .map_err(|_e| Refusal::Failed("the service has ended".into()))?;
-        rx.await
-            .map_err(|_e| Refusal::Failed("the service has ended".into()))?
+            .map_err(|_e| Fail::Stopped)?;
+        rx.await.map_err(|_e| Fail::Stopped)?
     }
 
-    async fn write(&self, request: Request) -> Result<Answer, Refusal> {
+    fn gate(&self) -> Result<(), ApiError> {
+        match *self.gate.borrow() {
+            Gate::Open => Ok(()),
+            Gate::Outage => Err(Refusal::RecordsUnavailable.into()),
+            Gate::Stopped => Err(ApiError::stopped()),
+        }
+    }
+
+    async fn write(&self, request: Request) -> Result<Answer, Fail> {
         self.send(|reply| Command::Write { request, reply }).await
     }
 
     fn take_token(&self, account: AccountId) -> bool {
-        let per_second = u64::from(self.config.requests_per_second);
-        let cap = per_second.saturating_mul(1_000);
-        let mut rate = self.rate.lock().unwrap_or_else(PoisonError::into_inner);
-        let now = Instant::now();
-        let bucket = rate.entry(account).or_insert(Bucket {
-            milli_tokens: cap,
-            at: now,
-        });
-        let elapsed = u64::try_from(now.duration_since(bucket.at).as_millis()).unwrap_or(u64::MAX);
-        bucket.milli_tokens = bucket
-            .milli_tokens
-            .saturating_add(elapsed.saturating_mul(per_second))
-            .min(cap);
-        bucket.at = now;
-        if bucket.milli_tokens >= 1_000 {
-            bucket.milli_tokens = bucket.milli_tokens.saturating_sub(1_000);
-            true
-        } else {
-            false
-        }
+        take(
+            &self.rate,
+            account,
+            self.config.requests_per_second,
+            (self.mono)(),
+        )
+    }
+
+    fn take_peer(&self, ip: IpAddr) -> bool {
+        take(
+            &self.peers,
+            ip,
+            self.config.peer_requests_per_second,
+            (self.mono)(),
+        )
     }
 
     async fn auth(
@@ -481,17 +580,21 @@ impl AppState {
         };
         let now = now_millis();
         let id = signing::precheck(&h, &self.generation, now)?;
+        if !self.take_peer(canonical(peer.ip())) {
+            return Err(ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate",
+                format!(
+                    "over {} requests a second from one address",
+                    self.config.peer_requests_per_second
+                ),
+            ));
+        }
         let key = self
             .keys
             .find(id)
             .await
-            .map_err(|e| {
-                ApiError::new(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "unavailable",
-                    e.to_string(),
-                )
-            })?
+            .map_err(|_e| ApiError::unavailable("the key store is unavailable"))?
             .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "key", "unknown key"))?;
         let signed = signing::verify(
             &h,
@@ -502,17 +605,18 @@ impl AppState {
             body,
             now,
         )?;
+        if !self.take_token(key.account) {
+            return Err(ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate",
+                format!("over {} requests a second", self.config.requests_per_second),
+            ));
+        }
         let admitted = self
             .keys
             .admit(signed.key, signed.nonce)
             .await
-            .map_err(|e| {
-                ApiError::new(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "unavailable",
-                    e.to_string(),
-                )
-            })?;
+            .map_err(|_e| ApiError::unavailable("the key store is unavailable"))?;
         if !admitted {
             return Err(ApiError::new(
                 StatusCode::UNAUTHORIZED,
@@ -535,20 +639,40 @@ impl AppState {
                 "this key does not work from here",
             ));
         }
-        if !self.take_token(key.account) {
-            return Err(ApiError::new(
-                StatusCode::TOO_MANY_REQUESTS,
-                "rate",
-                "over 20 requests a second",
-            ));
-        }
         Ok(key.account)
     }
 }
 
 struct Bucket {
     milli_tokens: u64,
-    at: Instant,
+    at: Duration,
+}
+
+fn take<K: std::hash::Hash + Eq>(
+    map: &Mutex<HashMap<K, Bucket>>,
+    key: K,
+    per_second: u32,
+    now: Duration,
+) -> bool {
+    let per_second = u64::from(per_second);
+    let cap = per_second.saturating_mul(1_000);
+    let mut map = map.lock().unwrap_or_else(PoisonError::into_inner);
+    let bucket = map.entry(key).or_insert(Bucket {
+        milli_tokens: cap,
+        at: now,
+    });
+    let elapsed = u64::try_from(now.saturating_sub(bucket.at).as_millis()).unwrap_or(u64::MAX);
+    bucket.milli_tokens = bucket
+        .milli_tokens
+        .saturating_add(elapsed.saturating_mul(per_second))
+        .min(cap);
+    bucket.at = now;
+    if bucket.milli_tokens >= 1_000 {
+        bucket.milli_tokens = bucket.milli_tokens.saturating_sub(1_000);
+        true
+    } else {
+        false
+    }
 }
 
 fn canonical(ip: IpAddr) -> IpAddr {
@@ -642,6 +766,23 @@ async fn write(st: &AppState, request: Result<Request, ApiError>) -> Response {
 
 fn bad_body(message: &str) -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, "body", message)
+}
+
+fn no_op(v: &Value) -> Result<(), ApiError> {
+    if v.get("op").is_some() {
+        return Err(bad_body(
+            "op is not taken yet: a repeat with one op is not recorded as one",
+        ));
+    }
+    Ok(())
+}
+
+fn optional_json(body: &[u8]) -> Result<Value, ApiError> {
+    if body.is_empty() {
+        Ok(Value::Null)
+    } else {
+        parse_json(body)
+    }
 }
 
 fn parse_json(body: &[u8]) -> Result<Value, ApiError> {
@@ -742,6 +883,7 @@ async fn modify(
     };
     let request = (|| {
         let v = parse_json(&body)?;
+        no_op(&v)?;
         Ok(Request::Modify {
             account,
             order: order_id(&id)?,
@@ -769,7 +911,10 @@ async fn cancel(
         Ok(a) => a,
         Err(e) => return st.error(e),
     };
-    let request = order_id(&id).map(|order| Request::Cancel { account, order });
+    let request = optional_json(&body)
+        .and_then(|v| no_op(&v))
+        .and_then(|()| order_id(&id))
+        .map(|order| Request::Cancel { account, order });
     write(&st, request).await
 }
 
@@ -785,7 +930,12 @@ async fn cancel_all(
         .auth(&method, &uri, &headers, &body, peer, Scope::Trade)
         .await
     {
-        Ok(account) => write(&st, Ok(Request::CancelAll(account))).await,
+        Ok(account) => {
+            let request = optional_json(&body)
+                .and_then(|v| no_op(&v))
+                .map(|()| Request::CancelAll(account));
+            write(&st, request).await
+        }
         Err(e) => st.error(e),
     }
 }
@@ -832,51 +982,82 @@ async fn history(
     }
 }
 
+fn query_number(q: &HashMap<String, String>, name: &str) -> Result<Option<u64>, ApiError> {
+    let Some(raw) = q.get(name) else {
+        return Ok(None);
+    };
+    let n: u64 = raw.parse().map_err(|_e| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "range",
+            format!("{name} is a whole number from 0 to 2^53 - 1"),
+        )
+    })?;
+    if n > MAX_JSON_INT {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "range",
+            format!("{name} is above 2^53 - 1"),
+        ));
+    }
+    Ok(Some(n))
+}
+
+async fn generation_at(st: &AppState, seq: i64) -> Result<Option<String>, ApiError> {
+    Ok(st
+        .journal
+        .query_opt("SELECT generation FROM journal WHERE seq = $1", &[&seq])
+        .await
+        .map_err(|_e| ApiError::unavailable("the journal is unavailable"))?
+        .map(|row| signing::hex(&row.get::<_, Vec<u8>>(0))))
+}
+
+async fn recovery_point(st: &AppState, seq: i64) -> Result<Value, ApiError> {
+    let row = st
+        .journal
+        .query_opt(
+            "SELECT seq, generation FROM journal \
+             WHERE (line::jsonb ->> 'kind') = 'region_loss_recovery' \
+             AND ((line::jsonb -> 'body' ->> 'parent_seq')::bigint) < $1 \
+             ORDER BY seq DESC LIMIT 1",
+            &[&seq],
+        )
+        .await
+        .map_err(|_e| ApiError::unavailable("the journal is unavailable"))?;
+    Ok(row.map_or(
+        Value::Null,
+        |r| json!({"gen": signing::hex(&r.get::<_, Vec<u8>>(1)), "seq": r.get::<_, i64>(0)}),
+    ))
+}
+
 async fn history_page(
     st: &AppState,
     account: AccountId,
     q: &HashMap<String, String>,
 ) -> Result<Value, ApiError> {
-    let get = |name: &str| {
-        q.get(name)
-            .ok_or_else(|| bad_body(&format!("{name} is missing")))
-    };
-    let from_gen = get("from_gen")?.clone();
-    let from_seq: i64 = get("from_seq")?
-        .parse()
-        .map_err(|_e| bad_body("from_seq is a whole number"))?;
-    let limit: i64 = q
-        .get("limit")
-        .map_or(Ok(PAGE_MAX), |l| l.parse())
-        .map_err(|_e| bad_body("limit is a whole number"))?
+    st.gate()?;
+    let from_gen = q
+        .get("from_gen")
+        .ok_or_else(|| bad_body("from_gen is missing"))?
+        .clone();
+    let from_seq = query_number(q, "from_seq")?.ok_or_else(|| bad_body("from_seq is missing"))?;
+    let limit = query_number(q, "limit")?
+        .unwrap_or(PAGE_MAX)
         .clamp(1, PAGE_MAX);
+    let from_seq = i64::try_from(from_seq).unwrap_or(i64::MAX);
+    let limit = i64::try_from(limit).unwrap_or(1);
     let acknowledged = st.acknowledged();
     let watermark = position_json(acknowledged, &st.generation);
     let last = acknowledged.map_or(0, |p| i64::try_from(p.seq()).unwrap_or(i64::MAX));
-    let unavailable = |e: tokio_postgres::Error| {
-        ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "unavailable",
-            e.to_string(),
-        )
-    };
-    if let Some(row) = st
-        .journal
-        .query_opt(
-            "SELECT generation FROM journal WHERE seq = $1",
-            &[&from_seq],
-        )
-        .await
-        .map_err(unavailable)?
+    if let Some(generation) = generation_at(st, from_seq).await?
+        && generation != from_gen
     {
-        let generation: Vec<u8> = row.get(0);
-        if signing::hex(&generation) != from_gen {
-            return Err(ApiError::new(
-                StatusCode::CONFLICT,
-                "off_chain",
-                "that position is not on the active chain",
-            ));
-        }
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "off_chain",
+            "that position is not on the active chain",
+        )
+        .with("recovery", recovery_point(st, from_seq).await?));
     }
     let rows = st
         .journal
@@ -887,28 +1068,31 @@ async fn history_page(
             &[&from_seq, &last, &format!("{:032x}", account.get()), &limit],
         )
         .await
-        .map_err(unavailable)?;
+        .map_err(|_e| ApiError::unavailable("the journal is unavailable"))?;
     let mut entries = Vec::with_capacity(rows.len());
-    let mut next = json!({"gen": from_gen, "seq": from_seq});
+    let mut after = None;
     for row in rows {
         let seq: i64 = row.get(0);
         let line: String = row.get(1);
-        let record: Value = serde_json::from_str(&line).map_err(|e| {
-            ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "unavailable",
-                e.to_string(),
-            )
-        })?;
-        let generation = record.get("gen").cloned().unwrap_or(Value::Null);
+        let record: Value = serde_json::from_str(&line)
+            .map_err(|_e| ApiError::unavailable("the journal is unavailable"))?;
         entries.push(json!({
-            "position": {"gen": generation, "seq": seq},
+            "position": {"gen": record.get("gen"), "seq": seq},
             "time": record.get("time"),
             "kind": record.get("kind"),
             "body": record.get("body"),
         }));
-        next = json!({"gen": generation, "seq": seq.saturating_add(1)});
+        after = Some(seq.saturating_add(1));
     }
+    let next = match after {
+        None => Value::Null,
+        Some(seq) => {
+            let generation = generation_at(st, seq)
+                .await?
+                .unwrap_or_else(|| st.generation.clone());
+            json!({"gen": generation, "seq": seq})
+        }
+    };
     Ok(json!({
         "entries": entries,
         "next": next,
