@@ -1417,3 +1417,178 @@ async fn an_outcome_a_request_seals_is_archived_before_the_request_returns() {
         "the outcome is in the bucket right after it, not at the next step"
     );
 }
+
+#[tokio::test]
+async fn a_recovery_stamped_ahead_of_the_restart_is_still_where_the_schedule_resumes() {
+    let w = world(true).await;
+    let mut r = run(&w, T0 + SECOND).await;
+    r.handle(Request::OpenAccount(A)).await.expect("open");
+    r.service.step().await.expect("step");
+    let writer = r.service.writer();
+    let head = writer.head();
+    let hash = writer
+        .records()
+        .await
+        .expect("records")
+        .last()
+        .expect("a record")
+        .hash()
+        .expect("a hash");
+    drop(r);
+    tokio::time::sleep(Duration::from_millis(5_500)).await;
+    let mut db = JournalDb::connect(&w.writer_url, "recovery", LEASE)
+        .await
+        .expect("the lease is free");
+    let g2 = Generation::new(0x7a2c_4f3b_0c9e_5a8f_1b2c_3d4e_5f60_7182);
+    let (_, record) = Chain::recover(
+        g2,
+        Checkpoint::new(head, hash),
+        Vec::new(),
+        UtcMicros::new(T0 + 150 * SECOND),
+    )
+    .expect("a recovery record");
+    db.append(&[record]).await.expect("append");
+    drop(db);
+    tokio::time::sleep(Duration::from_millis(5_500)).await;
+    let mut r = start_at(&w, T0 + MINUTE + SECOND, Duration::from_mins(1), HEALTHY).await;
+    r.advance(Duration::from_secs(130)).await;
+    assert_eq!(
+        seals(&r.bodies().await),
+        vec![T0 + 3 * MINUTE],
+        "nothing before the recovery's time is scheduled, however early the trusted clock is"
+    );
+}
+
+async fn switch_proxy(to: &str, armed: Arc<std::sync::atomic::AtomicBool>) -> String {
+    let target = to
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .to_owned();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port");
+    let addr = listener.local_addr().expect("an address");
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let target = target.clone();
+            let armed = Arc::clone(&armed);
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let Ok(server) = tokio::net::TcpStream::connect(&target).await else {
+                    return;
+                };
+                let (mut client_read, mut client_write) = client.into_split();
+                let (mut server_read, mut server_write) = server.into_split();
+                tokio::spawn(async move {
+                    tokio::io::copy(&mut server_read, &mut client_write)
+                        .await
+                        .unwrap_or_default();
+                });
+                let mut buf = vec![0; 64 * 1024];
+                while let Ok(n) = client_read.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if armed.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_secs(6)).await;
+                        return;
+                    }
+                    let Some(chunk) = buf.get(..n) else { break };
+                    if server_write.write_all(chunk).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    format!("http://{addr}")
+}
+
+struct RealClock {
+    started: std::time::Instant,
+}
+
+impl Clock for RealClock {
+    fn now(&self) -> UtcMicros {
+        UtcMicros::new(now_micros())
+    }
+
+    fn monotonic(&self) -> Duration {
+        self.started.elapsed()
+    }
+
+    fn health(&self) -> ClockHealth {
+        HEALTHY
+    }
+}
+
+fn now_micros() -> u64 {
+    u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("after 1970")
+            .as_micros(),
+    )
+    .expect("in range")
+}
+
+#[tokio::test]
+async fn a_request_whose_seal_archive_stalls_past_5_seconds_is_refused_as_records_unavailable() {
+    let w = world(true).await;
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let endpoint = switch_proxy(&env("FBX_TEST_S3_ENDPOINT"), Arc::clone(&armed)).await;
+    let s3 = S3::from_conf(
+        aws_sdk_s3::Config::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .endpoint_url(endpoint)
+            .region(Region::new("us-east-1"))
+            .credentials_provider(Credentials::new(
+                env("FBX_TEST_S3_ACCESS_KEY"),
+                env("FBX_TEST_S3_SECRET_KEY"),
+                None,
+                None,
+                "test",
+            ))
+            .retry_config(aws_sdk_s3::config::retry::RetryConfig::standard().with_max_attempts(1))
+            .force_path_style(true)
+            .build(),
+    );
+    let db = JournalDb::connect(&w.writer_url, "service", Duration::from_secs(30))
+        .await
+        .expect("the lease is free");
+    let start = UtcMicros::new(now_micros());
+    let writer = Writer::start(db, SegmentStore::new(s3, &w.bucket), G1, start)
+        .await
+        .expect("start");
+    let feed = Arc::new(FixedFeed::new(Some(Quote {
+        mid: Price::new(10_000_000),
+        time: start,
+    })));
+    let mut service = Service::new(
+        writer,
+        RealClock {
+            started: std::time::Instant::now(),
+        },
+        Arc::clone(&feed),
+        ServiceConfig {
+            seal_interval: Duration::from_secs(1),
+        },
+    );
+    service.step().await.expect("step");
+    service.handle(Request::OpenAccount(A)).await.expect("open");
+    service.handle(Request::Faucet(A, 0)).await.expect("faucet");
+    service.step().await.expect("step");
+    let to_next = SECOND - now_micros() % SECOND;
+    tokio::time::sleep(Duration::from_micros(to_next + 50_000)).await;
+    feed.set(Some(Quote {
+        mid: Price::new(10_000_000),
+        time: UtcMicros::new(now_micros()),
+    }));
+    armed.store(true, Ordering::SeqCst);
+    let answer = service.handle(place(A, 1, Side::Buy, 9_900_000, 1)).await;
+    assert_eq!(
+        answer.map(|handled| handled.answer.reply),
+        Err(Refusal::RecordsUnavailable),
+        "the outcome went unarchived for 6 s while the request waited"
+    );
+}

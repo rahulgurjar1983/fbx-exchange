@@ -1214,7 +1214,7 @@ async fn after_a_region_loss_recovery_no_seal_is_claimed_skipped_and_times_still
     let mut second = w.start("b").await;
     assert_eq!(
         second.resume(),
-        Resume::From(UtcMicros::new(T0 + 90_000_000)),
+        Resume::Recovered(UtcMicros::new(T0 + 90_000_000)),
         "nothing before the recovery is claimed; times after it are the new writer's"
     );
     assert_eq!(
