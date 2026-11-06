@@ -42,6 +42,7 @@ const WEDGED: Duration = Duration::from_secs(5);
 const ANSWER_WAIT: Duration = Duration::from_secs(6);
 const SWEEP_EVERY: Duration = Duration::from_secs(1);
 const DAY_MICROS: u64 = 86_400_000_000;
+const LOOKUP_BOUND: Duration = Duration::from_millis(2_500);
 
 /// The API's settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -712,11 +713,8 @@ impl AppState {
                 ),
             ));
         }
-        let key = self
-            .keys
-            .find(id)
-            .await
-            .map_err(|_e| ApiError::unavailable("the key store is unavailable"))?
+        let key = bounded("the key store is unavailable", self.keys.find(id))
+            .await?
             .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "key", "unknown key"))?;
         let signed = signing::verify(
             &h,
@@ -734,11 +732,11 @@ impl AppState {
                 format!("over {} requests a second", self.config.requests_per_second),
             ));
         }
-        let admitted = self
-            .keys
-            .admit(signed.key, signed.nonce)
-            .await
-            .map_err(|_e| ApiError::unavailable("the key store is unavailable"))?;
+        let admitted = bounded(
+            "the key store is unavailable",
+            self.keys.admit(signed.key, signed.nonce),
+        )
+        .await?;
         if !admitted {
             return Err(ApiError::new(
                 StatusCode::UNAUTHORIZED,
@@ -1180,21 +1178,33 @@ fn query_number(q: &HashMap<String, String>, name: &str) -> Result<Option<u64>, 
     Ok(Some(n))
 }
 
-async fn generation_at(st: &AppState, seq: i64) -> Result<Option<String>, ApiError> {
-    Ok(st
-        .journal
-        .query_opt("SELECT generation FROM journal WHERE seq = $1", &[&seq])
+async fn bounded<T, E>(
+    what: &'static str,
+    call: impl Future<Output = Result<T, E>>,
+) -> Result<T, ApiError> {
+    tokio::time::timeout(LOOKUP_BOUND, call)
         .await
-        .map_err(|_e| ApiError::unavailable("the journal is unavailable"))?
-        .map(|row| signing::hex(&row.get::<_, Vec<u8>>(0))))
+        .ok()
+        .and_then(Result::ok)
+        .ok_or_else(|| ApiError::unavailable(what))
+}
+
+async fn generation_at(st: &AppState, seq: i64) -> Result<Option<String>, ApiError> {
+    Ok(bounded(
+        "the journal is unavailable",
+        st.journal
+            .query_opt("SELECT generation FROM journal WHERE seq = $1", &[&seq]),
+    )
+    .await?
+    .map(|row| signing::hex(&row.get::<_, Vec<u8>>(0))))
 }
 
 async fn recovery_point(st: &AppState, seq: i64) -> Result<Option<Value>, ApiError> {
-    let row = st
-        .journal
-        .query_opt(RECOVERY_SQL, &[&seq])
-        .await
-        .map_err(|_e| ApiError::unavailable("the journal is unavailable"))?;
+    let row = bounded(
+        "the journal is unavailable",
+        st.journal.query_opt(RECOVERY_SQL, &[&seq]),
+    )
+    .await?;
     Ok(row
         .map(|r| json!({"gen": signing::hex(&r.get::<_, Vec<u8>>(1)), "seq": r.get::<_, i64>(0)})))
 }
@@ -1248,14 +1258,14 @@ async fn history_page(
             ),
         });
     }
-    let rows = st
-        .journal
-        .query(
+    let rows = bounded(
+        "the journal is unavailable",
+        st.journal.query(
             HISTORY_SQL,
             &[&from_seq, &last, &format!("{:032x}", account.get()), &limit],
-        )
-        .await
-        .map_err(|_e| ApiError::unavailable("the journal is unavailable"))?;
+        ),
+    )
+    .await?;
     let mut entries = Vec::with_capacity(rows.len());
     let mut after = None;
     for row in rows {
