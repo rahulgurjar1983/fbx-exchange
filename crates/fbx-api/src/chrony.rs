@@ -2,10 +2,60 @@
 //! Records 7).
 
 use std::fmt;
+use std::time::Duration;
 
 use crate::clock::ClockHealth;
 
 const FIELDS: usize = 14;
+const READ_TIMEOUT: Duration = Duration::from_millis(300);
+
+/// Why `chronyc` gave no reading.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChronyError {
+    /// It ran but gave no line in time, or exited with an error: chronyd may not be up yet.
+    Unavailable(String),
+    /// It could not run, or wrote what chrony never writes: the setting is wrong.
+    Broken(String),
+}
+
+impl fmt::Display for ChronyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unavailable(m) | Self::Broken(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for ChronyError {}
+
+/// Runs `chronyc -n -c tracking` once, bounded by 300 ms, and reads its line.
+///
+/// # Errors
+///
+/// [`ChronyError::Unavailable`] if it takes over 300 ms or exits with an error (with what it
+/// wrote to stderr, cut to 200 characters); [`ChronyError::Broken`] if it cannot be run or its
+/// output is not a tracking line.
+pub async fn read_chronyc(chronyc: &str) -> Result<ClockHealth, ChronyError> {
+    let run = tokio::process::Command::new(chronyc)
+        .args(["-n", "-c", "tracking"])
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(READ_TIMEOUT, run)
+        .await
+        .map_err(|_e| ChronyError::Unavailable("chronyc took over 300 ms".to_owned()))?
+        .map_err(|e| ChronyError::Broken(format!("chronyc did not run: {e}")))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let said: String = stderr.trim().chars().take(200).collect();
+        return Err(ChronyError::Unavailable(format!(
+            "chronyc exited with {}: {said}",
+            out.status
+        )));
+    }
+    let line = std::str::from_utf8(&out.stdout)
+        .map_err(|e| ChronyError::Broken(format!("chronyc output: {e}")))?;
+    parse_tracking(line).map_err(|e| ChronyError::Broken(e.to_string()))
+}
 
 /// A tracking line chrony would not write.
 #[derive(Debug, Clone, PartialEq, Eq)]

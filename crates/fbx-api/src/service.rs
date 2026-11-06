@@ -82,7 +82,6 @@ struct Reading {
     wall: UtcMicros,
     mono: Duration,
     health: ClockHealth,
-    readings: Option<u64>,
 }
 
 impl Reading {
@@ -118,9 +117,8 @@ enum Progress {
 /// journaled as skipped, with the reason that held when the time fell: the writer was not
 /// running, the clock was in a fault, records were out, or the loop was late. Times are placed
 /// on the monotonic clock from the last trusted reading, so a clock that jumps cannot make or
-/// skip times that did not pass, and nothing is scheduled before the clock is first trusted. A
-/// clock that counts its readings must have taken one since the previous seal, or since the
-/// service started, or the time is skipped for the clock.
+/// skip times that did not pass, and nothing is scheduled before the clock is first trusted. Each
+/// seal decides on a reading of the clock taken for it, when the clock can take one.
 #[derive(Debug)]
 pub struct Service<C, F> {
     writer: Writer,
@@ -141,7 +139,6 @@ pub struct Service<C, F> {
     unarchived: VecDeque<(u64, Duration)>,
     inherited: Option<u64>,
     last_stamp: UtcMicros,
-    sealed_on: Option<u64>,
 }
 
 impl<C: Clock, F: Feed> Service<C, F> {
@@ -164,7 +161,6 @@ impl<C: Clock, F: Feed> Service<C, F> {
         }
         let interval = interval_micros(config);
         let mono = clock.monotonic();
-        let sealed_on = clock.readings();
         let mut unarchived = VecDeque::new();
         let mut inherited = None;
         if !acknowledges(&writer, writer.head()) {
@@ -203,7 +199,6 @@ impl<C: Clock, F: Feed> Service<C, F> {
             unarchived,
             inherited,
             last_stamp: UtcMicros::new(0),
-            sealed_on,
         }
     }
 
@@ -371,14 +366,8 @@ impl<C: Clock, F: Feed> Service<C, F> {
         let wall = self.clock.now();
         let mono = self.clock.monotonic();
         let health = self.clock.health();
-        let readings = self.clock.readings();
         if wall.get() <= MAX_JSON_INT {
-            return Reading {
-                wall,
-                mono,
-                health,
-                readings,
-            };
+            return Reading { wall, mono, health };
         }
         let placed = self
             .wall_now(mono)
@@ -391,12 +380,7 @@ impl<C: Clock, F: Feed> Service<C, F> {
                 synced: false,
                 ..health
             },
-            readings,
         }
-    }
-
-    fn unread(&self, r: &Reading) -> bool {
-        matches!((r.readings, self.sealed_on), (Some(now), Some(then)) if now <= then)
     }
 
     fn outage_at(&self, mono: Duration) -> bool {
@@ -551,7 +535,8 @@ impl<C: Clock, F: Feed> Service<C, F> {
         }
         let scheduled = UtcMicros::new(latest);
         let fell = self.reason(latest);
-        let now = if wrote {
+        let checked = self.clock.check().await;
+        let now = if wrote || checked {
             let fresh = self.read();
             self.observe(&fresh);
             self.sample(&fresh, false).await?;
@@ -561,7 +546,7 @@ impl<C: Clock, F: Feed> Service<C, F> {
         };
         let skip = if fell != SkipReason::Late {
             Some(fell)
-        } else if now.fault() || self.unread(&now) {
+        } else if now.fault() {
             Some(SkipReason::Clock)
         } else if self.outage_at(now.mono) {
             Some(SkipReason::Records)
@@ -575,7 +560,6 @@ impl<C: Clock, F: Feed> Service<C, F> {
             let sealed_at = self.stamp(now.wall);
             let frozen = reference(self.writer.last_clear(), self.feed.latest(), sealed_at);
             self.writer.seal(scheduled, sealed_at, frozen).await?;
-            self.sealed_on = now.readings;
             let after = self.read();
             self.observe(&after);
             self.sample(&after, false).await?;

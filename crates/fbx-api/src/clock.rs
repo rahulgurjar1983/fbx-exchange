@@ -34,11 +34,11 @@ pub trait Clock: Send + Sync {
     fn monotonic(&self) -> Duration;
     /// The synchronised clock's report on itself.
     fn health(&self) -> ClockHealth;
-    /// How many good readings of its health the clock has taken, if it counts them. A seal
-    /// needs one taken since the previous seal (spec 1 Records 7: the error is read before every
-    /// seal); a clock that does not count, such as a test clock, is read on every call.
-    fn readings(&self) -> Option<u64> {
-        None
+    /// Takes a new reading of the clock's health now, if the clock can, and answers whether it
+    /// did. A seal checks before it decides, so the error is read before every seal (spec 1
+    /// Records 7). A clock whose health is not read from outside takes none.
+    fn check(&self) -> impl Future<Output = bool> + Send {
+        std::future::ready(false)
     }
 }
 
@@ -55,8 +55,8 @@ impl<T: Clock + ?Sized> Clock for Arc<T> {
         (**self).health()
     }
 
-    fn readings(&self) -> Option<u64> {
-        (**self).readings()
+    fn check(&self) -> impl Future<Output = bool> + Send {
+        (**self).check()
     }
 }
 
@@ -128,7 +128,6 @@ const NO_BOUND: ClockHealth = ClockHealth {
 struct Fed {
     health: ClockHealth,
     read: Option<std::time::Instant>,
-    readings: u64,
 }
 
 /// The machine's clock, with its health fed by the chrony reader (spec 1 Records 7).
@@ -140,6 +139,7 @@ pub struct SystemClock {
     started: std::time::Instant,
     fed: Mutex<Fed>,
     max_age: Option<Duration>,
+    chronyc: Option<String>,
 }
 
 impl SystemClock {
@@ -148,12 +148,9 @@ impl SystemClock {
     pub fn with_health(health: ClockHealth) -> Self {
         Self {
             started: std::time::Instant::now(),
-            fed: Mutex::new(Fed {
-                health,
-                read: None,
-                readings: 0,
-            }),
+            fed: Mutex::new(Fed { health, read: None }),
             max_age: None,
+            chronyc: None,
         }
     }
 
@@ -167,9 +164,42 @@ impl SystemClock {
             fed: Mutex::new(Fed {
                 health: NO_BOUND,
                 read: None,
-                readings: 0,
             }),
             max_age: Some(max_age),
+            chronyc: None,
+        }
+    }
+
+    /// A fed clock, as [`SystemClock::fed`], that reads its health from `chronyc` whenever it
+    /// is refreshed or checked.
+    #[must_use]
+    pub fn from_chronyc(chronyc: String, max_age: Duration) -> Self {
+        Self {
+            chronyc: Some(chronyc),
+            ..Self::fed(max_age)
+        }
+    }
+
+    /// Reads `chronyc` once, if this clock has one, and sets the health from it: the reading as
+    /// of the read's start, or a fault at once if the read failed.
+    ///
+    /// # Errors
+    ///
+    /// Gives back why the read failed, after setting the fault.
+    pub async fn refresh(&self) -> Result<(), crate::ChronyError> {
+        let Some(chronyc) = &self.chronyc else {
+            return Ok(());
+        };
+        let began = std::time::Instant::now();
+        match crate::read_chronyc(chronyc).await {
+            Ok(health) => {
+                self.set_health_as_of(health, began);
+                Ok(())
+            }
+            Err(e) => {
+                self.set_failed();
+                Err(e)
+            }
         }
     }
 
@@ -184,7 +214,6 @@ impl SystemClock {
         let mut fed = self.fed.lock().unwrap_or_else(PoisonError::into_inner);
         fed.health = health;
         fed.read = Some(began);
-        fed.readings = fed.readings.saturating_add(1);
     }
 
     /// Records a read that failed: the clock is in a fault at once, without waiting for the
@@ -224,12 +253,12 @@ impl Clock for SystemClock {
         }
     }
 
-    fn readings(&self) -> Option<u64> {
-        self.max_age.map(|_| {
-            self.fed
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .readings
-        })
+    async fn check(&self) -> bool {
+        if self.chronyc.is_none() {
+            return false;
+        }
+        match self.refresh().await {
+            Ok(()) | Err(_) => true,
+        }
     }
 }
