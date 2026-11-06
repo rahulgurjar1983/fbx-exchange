@@ -307,7 +307,7 @@ impl<C: Clock, F: Feed> Service<C, F> {
     /// (spec 1 Records 3).
     #[must_use]
     pub fn is_acknowledged(&self, position: Position) -> bool {
-        acknowledges(&self.writer, position)
+        self.writer.lease_valid() && acknowledges(&self.writer, position)
     }
 
     /// Whether records are out: the oldest record not in the bucket is more than 5 seconds old

@@ -27,6 +27,7 @@ use crate::signing::{self, Headers, SignError};
 
 const TICK: Duration = Duration::from_millis(50);
 const PAGE_MAX: u64 = 1_000;
+const BUCKETS_BEFORE_SWEEP: usize = 10_000;
 const DAY_MICROS: u64 = 86_400_000_000;
 
 /// The API's settings.
@@ -236,6 +237,10 @@ async fn run<C: Clock, F: Feed>(
                 let _ = reply.send(Err(Fail::Pending));
             }
             gate.send_replace(Gate::Outage);
+            continue;
+        }
+        if !service.writer().lease_valid() {
+            gate.send_replace(Gate::Stopped);
             continue;
         }
         gate.send_replace(Gate::Open);
@@ -657,6 +662,9 @@ fn take<K: std::hash::Hash + Eq>(
     let per_second = u64::from(per_second);
     let cap = per_second.saturating_mul(1_000);
     let mut map = map.lock().unwrap_or_else(PoisonError::into_inner);
+    if map.len() >= BUCKETS_BEFORE_SWEEP {
+        map.retain(|_, b| now.saturating_sub(b.at) < Duration::from_secs(1));
+    }
     let bucket = map.entry(key).or_insert(Bucket {
         milli_tokens: cap,
         at: now,
@@ -779,9 +787,13 @@ fn no_op(v: &Value) -> Result<(), ApiError> {
 
 fn optional_json(body: &[u8]) -> Result<Value, ApiError> {
     if body.is_empty() {
-        Ok(Value::Null)
+        return Ok(Value::Null);
+    }
+    let v = parse_json(body)?;
+    if v.is_object() {
+        Ok(v)
     } else {
-        parse_json(body)
+        Err(bad_body("the body is a JSON object or empty"))
     }
 }
 
@@ -793,9 +805,16 @@ fn number(v: &Value, name: &str) -> Result<u64, ApiError> {
     let field = v
         .get(name)
         .ok_or_else(|| bad_body(&format!("{name} is missing")))?;
-    let n = field
-        .as_u64()
-        .ok_or_else(|| bad_body(&format!("{name} is not a whole number")))?;
+    if !field.is_number() {
+        return Err(bad_body(&format!("{name} is not a number")));
+    }
+    let n = field.as_u64().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "range",
+            format!("{name} is not a whole number from 0 to 2^53 - 1"),
+        )
+    })?;
     if n > MAX_JSON_INT {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -1040,6 +1059,17 @@ async fn history_page(
         .get("from_gen")
         .ok_or_else(|| bad_body("from_gen is missing"))?
         .clone();
+    if from_gen.len() != 32
+        || !from_gen
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "range",
+            "from_gen is 32 lower-case hex",
+        ));
+    }
     let from_seq = query_number(q, "from_seq")?.ok_or_else(|| bad_body("from_seq is missing"))?;
     let limit = query_number(q, "limit")?
         .unwrap_or(PAGE_MAX)
@@ -1049,9 +1079,11 @@ async fn history_page(
     let acknowledged = st.acknowledged();
     let watermark = position_json(acknowledged, &st.generation);
     let last = acknowledged.map_or(0, |p| i64::try_from(p.seq()).unwrap_or(i64::MAX));
-    if let Some(generation) = generation_at(st, from_seq).await?
-        && generation != from_gen
-    {
+    let orphaned = match generation_at(st, from_seq).await? {
+        Some(generation) => generation != from_gen,
+        None => from_gen != st.generation,
+    };
+    if orphaned {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             "off_chain",

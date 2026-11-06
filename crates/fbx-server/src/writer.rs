@@ -514,6 +514,14 @@ impl Writer {
         Ok(position)
     }
 
+    /// Whether this writer still surely holds its lease: it renewed it less than one lease length
+    /// ago and has not stopped. An answer that reflects records goes out only while this holds
+    /// (spec 1 Records 3, "A writer also checks its lease before each reply").
+    #[must_use]
+    pub fn lease_valid(&self) -> bool {
+        !self.stopped && self.renewed.elapsed() < self.db.ttl()
+    }
+
     /// Whether the writer has stopped after a failure and takes no more requests.
     #[must_use]
     pub const fn is_stopped(&self) -> bool {
