@@ -118,6 +118,7 @@ struct Cut {
     blocked: Arc<AtomicBool>,
     stalled: Arc<AtomicBool>,
     quiet: tokio::sync::watch::Sender<bool>,
+    delay: tokio::sync::watch::Sender<Duration>,
     links: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
 }
 
@@ -131,6 +132,8 @@ impl Cut {
         let stalled = Arc::new(AtomicBool::new(false));
         let links: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>> = Arc::default();
         let quiet = tokio::sync::watch::Sender::new(false);
+        let delay = tokio::sync::watch::Sender::new(Duration::ZERO);
+        let lagging = delay.clone();
         let (c, s, l, q) = (
             Arc::clone(&blocked),
             Arc::clone(&stalled),
@@ -149,10 +152,11 @@ impl Cut {
                 }
                 let upstream = upstream.clone();
                 let mut hushed = q.subscribe();
+                let lag = lagging.subscribe();
                 let link = tokio::spawn(async move {
                     if let Ok(mut out) = tokio::net::TcpStream::connect(upstream).await {
                         tokio::select! {
-                            _ = tokio::io::copy_bidirectional(&mut inbound, &mut out) => {}
+                            () = forward(&mut inbound, &mut out, lag) => {}
                             _ = hushed.wait_for(|q| *q) => {}
                         }
                         let silent = *hushed.borrow();
@@ -169,8 +173,13 @@ impl Cut {
             blocked,
             stalled,
             quiet,
+            delay,
             links,
         }
+    }
+
+    fn slow(&self, by: Duration) {
+        self.delay.send_replace(by);
     }
 
     fn silence(&self) {
@@ -193,6 +202,35 @@ impl Cut {
 
     fn mend(&self) {
         self.blocked.store(false, Ordering::SeqCst);
+    }
+}
+
+async fn forward(
+    inbound: &mut tokio::net::TcpStream,
+    out: &mut tokio::net::TcpStream,
+    lag: tokio::sync::watch::Receiver<Duration>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (mut from_client, mut to_client) = inbound.split();
+    let (mut from_server, mut to_server) = out.split();
+    let up = async {
+        let mut buf = vec![0; 64 * 1024];
+        while let Ok(n) = from_client.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+            let wait = *lag.borrow();
+            tokio::time::sleep(wait).await;
+            let Some(chunk) = buf.get(..n) else { break };
+            if to_server.write_all(chunk).await.is_err() {
+                break;
+            }
+        }
+    };
+    let down = tokio::io::copy(&mut from_server, &mut to_client);
+    tokio::select! {
+        () = up => {}
+        _ = down => {}
     }
 }
 
@@ -1699,4 +1737,51 @@ async fn an_order_id_that_is_a_number_out_of_range_is_refused_as_range() {
             "{id}: {v}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_history_page_is_not_released_once_the_lease_is_gone() {
+    let mut p = parts().await;
+    let pg = Cut::new(host_port(&p.journal_url)).await;
+    p.api_journal_url = through(&p.journal_url, pg.addr);
+    let s = Arc::new(serve_on(p, Arc::new(SystemClock::with_health(HEALTHY))).await);
+    let key = trader(&s, A).await;
+    pg.slow(Duration::from_millis(700));
+    let asking = Arc::clone(&s);
+    let page = tokio::spawn(async move {
+        asking
+            .call(
+                &key,
+                "GET",
+                &format!(
+                    "/v1/history?from_gen={}&from_seq=1&limit=5",
+                    asking.generation
+                ),
+                Value::Null,
+            )
+            .await
+    });
+    connect(&s.parts.journal_admin)
+        .await
+        .batch_execute(&format!(
+            "REVOKE EXECUTE ON FUNCTION public.fbx_renew(bigint, bigint) FROM {}",
+            s.parts.role
+        ))
+        .await
+        .expect("the writer may no longer renew");
+    until("the writer stops at its next renewal", || async {
+        let (status, body) = s
+            .http
+            .send(s.addr, "GET", "/v1/markets", &[], Vec::new())
+            .await;
+        let v: Value = serde_json::from_slice(&body).ok()?;
+        (status == 503 && v["code"] == "stopped").then_some((status, v))
+    })
+    .await;
+    let (status, v) = page.await.expect("the page task");
+    assert_eq!(
+        (status, v["code"].clone()),
+        (503, json!("stopped")),
+        "the page was read while the lease held but must not leave after it lapsed: {v}"
+    );
 }

@@ -1308,7 +1308,20 @@ mod tests {
     use std::sync::Mutex;
     use std::time::Duration;
 
-    use super::{Buckets, take};
+    use serde_json::json;
+
+    use super::{Buckets, MAX_JSON_INT, number, take};
+
+    #[test]
+    fn a_body_number_above_the_journal_bound_is_range_at_the_api() {
+        let refused = number(&json!({"client_id": MAX_JSON_INT + 1}), "client_id")
+            .expect_err("above 2^53 - 1");
+        assert_eq!(refused.code, "range");
+        assert!(matches!(
+            number(&json!({"client_id": MAX_JSON_INT}), "client_id"),
+            Ok(MAX_JSON_INT)
+        ));
+    }
 
     #[test]
     fn the_address_buckets_never_hold_more_than_a_hundred_thousand() {
