@@ -233,7 +233,9 @@ async fn the_acknowledged_records_are_the_unbroken_run_in_the_bucket() {
     let r = records(25);
     let mut db = w.writer("a", Duration::from_secs(30)).await;
     let store = w.store();
-    let mut archiver = Archiver::reconcile(&db, &store).await.expect("reconcile");
+    let mut archiver = Archiver::reconcile(&mut db, &store)
+        .await
+        .expect("reconcile");
     assert_eq!(archiver.acknowledged(), None);
     db.append(&r[..10]).await.expect("append");
     assert_eq!(
@@ -263,7 +265,9 @@ async fn a_crash_between_defining_and_uploading_loses_nothing_and_forks_nothing(
     let r = records(20);
     let store = w.store();
     let mut a = w.writer("a", SHORT).await;
-    let mut archiver = Archiver::reconcile(&a, &store).await.expect("reconcile");
+    let mut archiver = Archiver::reconcile(&mut a, &store)
+        .await
+        .expect("reconcile");
     a.append(&r[..10]).await.expect("append");
     archiver
         .step(&mut a, &store)
@@ -279,7 +283,9 @@ async fn a_crash_between_defining_and_uploading_loses_nothing_and_forks_nothing(
         .expect("defined, then the writer dies");
     tokio::time::sleep(PAST_SHORT).await;
     let mut b = w.writer("b", Duration::from_secs(30)).await;
-    let mut taken = Archiver::reconcile(&b, &store).await.expect("reconcile");
+    let mut taken = Archiver::reconcile(&mut b, &store)
+        .await
+        .expect("reconcile");
     assert_eq!(taken.acknowledged(), Some(head(&r[..10])));
     assert_eq!(
         taken.step(&mut b, &store).await.expect("step"),
@@ -316,7 +322,7 @@ async fn reconcile_refuses_a_bucket_whose_object_differs_from_its_defined_segmen
         .send()
         .await
         .expect("a stray object at the segment's key");
-    let err = Archiver::reconcile(&a, &store)
+    let err = Archiver::reconcile(&mut a, &store)
         .await
         .expect_err("the bucket's object is not the defined segment");
     assert!(err.is_integrity_breach(), "{err}");
@@ -346,7 +352,9 @@ async fn a_backlog_across_a_recovery_is_archived_one_generation_per_segment() {
     }
     let store = w.store();
     let mut db = w.writer("a", Duration::from_secs(30)).await;
-    let mut archiver = Archiver::reconcile(&db, &store).await.expect("reconcile");
+    let mut archiver = Archiver::reconcile(&mut db, &store)
+        .await
+        .expect("reconcile");
     db.append(&g1).await.expect("append");
     db.append(&g2)
         .await

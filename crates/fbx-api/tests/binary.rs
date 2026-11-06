@@ -259,7 +259,7 @@ async fn get_markets(addr: SocketAddr) -> Option<u16> {
 
 impl Exchange {
     async fn start_again(&mut self, tracking: &str) {
-        tokio::time::sleep(Duration::from_millis(6500)).await;
+        tokio::time::sleep(Duration::from_millis(10500)).await;
         self.set_tracking(tracking);
         self.child = spawn(&self.settings);
     }
@@ -470,7 +470,10 @@ async fn a_writer_that_loses_its_database_stops_the_process() {
     let (_, cause) = stderr
         .split_once("the writer stopped: ")
         .unwrap_or_else(|| panic!("no cause given: {stderr}"));
-    assert!(!cause.trim().is_empty(), "{stderr}");
+    assert!(
+        !cause.contains("its lease lapsed or the service task ended"),
+        "the cause is the writer's own error, not the fallback: {stderr}"
+    );
 }
 
 #[tokio::test]
@@ -502,7 +505,7 @@ async fn a_setting_that_cannot_work_is_refused_at_start() {
     for (name, value) in [
         ("FBX_RATE", "0"),
         ("FBX_LEASE_MS", "0"),
-        ("FBX_LEASE_MS", "5999"),
+        ("FBX_LEASE_MS", "9999"),
         ("FBX_S3_PATH_STYLE", "true"),
         ("FBX_BUCKET", ""),
         ("FBX_HOLDER", " "),
@@ -541,8 +544,8 @@ async fn the_binary_fails_without_its_settings() {
 
 #[tokio::test]
 async fn a_launch_that_waits_longer_than_its_lease_for_a_trusted_clock_still_starts() {
-    let mut x = exchange_with(UNSYNCED, &[("FBX_LEASE_MS", "6000")]).await;
-    tokio::time::sleep(Duration::from_secs(7)).await;
+    let mut x = exchange_with(UNSYNCED, &[("FBX_LEASE_MS", "10000")]).await;
+    tokio::time::sleep(Duration::from_secs(11)).await;
     x.set_tracking(SYNCED);
     x.serving().await;
     x.wait_for("a seal", |r| {
@@ -553,7 +556,7 @@ async fn a_launch_that_waits_longer_than_its_lease_for_a_trusted_clock_still_sta
 
 #[tokio::test]
 async fn a_restart_on_an_untrusted_clock_writes_nothing_until_the_clock_is_trusted() {
-    let mut x = exchange_with(SYNCED, &[("FBX_LEASE_MS", "6000")]).await;
+    let mut x = exchange_with(SYNCED, &[("FBX_LEASE_MS", "10000")]).await;
     x.serving().await;
     x.wait_for("a seal", |r| {
         r.iter().any(|rec| matches!(rec.body, Body::Seal { .. }))
@@ -781,10 +784,10 @@ async fn a_chronyc_that_answers_slowly_is_no_clock_fault() {
 
 #[tokio::test]
 async fn a_clock_that_loses_trust_while_the_lease_is_taken_stops_the_start() {
-    let mut x = exchange_with(SYNCED, &[("FBX_LEASE_MS", "6000")]).await;
+    let mut x = exchange_with(SYNCED, &[("FBX_LEASE_MS", "10000")]).await;
     x.serving().await;
     x.child.kill().await.expect("the first process stops");
-    tokio::time::sleep(Duration::from_millis(6500)).await;
+    tokio::time::sleep(Duration::from_millis(10500)).await;
     let base = env("FBX_TEST_DATABASE_URL");
     let (prefix, _) = base.rsplit_once('/').expect("a URL with a database");
     let (_, name) = x
@@ -864,7 +867,7 @@ async fn trickling_bucket() -> SocketAddr {
 
 #[tokio::test]
 async fn a_bucket_whose_answer_trickles_after_its_headers_stops_the_start() {
-    let mut x = exchange_with(SYNCED, &[("FBX_LEASE_MS", "6000")]).await;
+    let mut x = exchange_with(SYNCED, &[("FBX_LEASE_MS", "10000")]).await;
     x.serving().await;
     x.wait_for("an archived seal", |r| {
         r.iter()
@@ -874,7 +877,7 @@ async fn a_bucket_whose_answer_trickles_after_its_headers_stops_the_start() {
     })
     .await;
     x.child.kill().await.expect("the first process stops");
-    tokio::time::sleep(Duration::from_millis(6500)).await;
+    tokio::time::sleep(Duration::from_millis(10500)).await;
     let trickling = format!("http://{}", trickling_bucket().await);
     x.settings.retain(|(k, _)| k != "AWS_ENDPOINT_URL");
     x.settings.push(("AWS_ENDPOINT_URL".to_owned(), trickling));
