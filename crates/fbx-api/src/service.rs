@@ -145,8 +145,9 @@ impl<C: Clock, F: Feed> Service<C, F> {
     /// after the last one the journal shows; after a region-loss recovery it is the first at or
     /// after the recovery's time, and never at or before that last one; on a new journal it is
     /// the first at or after the start, which is placed once the clock is trusted. Before any
-    /// time is scheduled, a starting point later than the first trusted reading (a launch stamped
-    /// on a clock running ahead) gives way to that reading. Every record
+    /// time is scheduled, a launch's starting point later than the first trusted reading (a
+    /// launch stamped on a clock running ahead) gives way to that reading; a recovery's never
+    /// does, since nothing before it may be scheduled. Every record
     /// the service writes in one step or request is stamped no earlier than the one before it.
     ///
     /// # Panics
@@ -174,7 +175,7 @@ impl<C: Clock, F: Feed> Service<C, F> {
             _ if writer.launched() => None,
             Resume::Fresh => None,
             Resume::After(_) => after_last,
-            Resume::From(at) => {
+            Resume::Recovered(at) | Resume::Launched(at) => {
                 Some(ceil_multiple(at.get(), interval).max(after_last.unwrap_or_default()))
             }
         };
@@ -256,10 +257,15 @@ impl<C: Clock, F: Feed> Service<C, F> {
         let cancel = matches!(request, Request::Cancel { .. } | Request::CancelAll(_));
         let now = match self.seal(&r, false).await.map_err(failed)? {
             Progress::Done(now) => {
-                if !acknowledges(&self.writer, self.writer.head()) {
+                if acknowledges(&self.writer, self.writer.head()) {
+                    now
+                } else {
                     self.archive().await.map_err(failed)?;
+                    let fresh = self.read();
+                    self.observe(&fresh);
+                    self.sample(&fresh, false).await.map_err(failed)?;
+                    fresh
                 }
-                now
             }
             Progress::Behind if !cancel => return Err(Refusal::Opening),
             Progress::Behind | Progress::Idle => r,
@@ -379,7 +385,7 @@ impl<C: Clock, F: Feed> Service<C, F> {
                 let interval = interval_micros(self.config);
                 let first = ceil_multiple(started_at, interval);
                 let ahead = self.next_seal.is_some_and(|next| next > first)
-                    && self.writer.last_scheduled().is_none();
+                    && matches!(self.writer.resume(), Resume::Launched(_));
                 if self.next_seal.is_none() || ahead {
                     self.next_seal = Some(first);
                 }

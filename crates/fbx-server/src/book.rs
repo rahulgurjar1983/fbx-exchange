@@ -134,10 +134,13 @@ pub enum Resume {
     Fresh,
     /// The first scheduled time after this one, the last the journal shows sealed or skipped.
     After(UtcMicros),
-    /// The first scheduled time at or after this one: a region-loss recovery's, when what
-    /// happened before it is unknown and no seal is claimed skipped (spec 1 Records 3); or the
-    /// launch's, when nothing has been scheduled yet.
-    From(UtcMicros),
+    /// The first scheduled time at or after a region-loss recovery's time, when what happened
+    /// before it is unknown and no seal is claimed skipped (spec 1 Records 3). Nothing before
+    /// it may be scheduled.
+    Recovered(UtcMicros),
+    /// The first scheduled time at or after the launch's time, when nothing has been
+    /// scheduled yet.
+    Launched(UtcMicros),
 }
 
 /// The engine and what the writer keeps beside it. Every change goes through here and writes
@@ -209,7 +212,8 @@ impl Book {
 
     pub(crate) const fn resume(&self) -> Resume {
         match (self.recovered_at, self.last_scheduled, self.launched_at) {
-            (Some(at), _, _) | (None, None, Some(at)) => Resume::From(at),
+            (Some(at), _, _) => Resume::Recovered(at),
+            (None, None, Some(at)) => Resume::Launched(at),
             (None, Some(last), _) => Resume::After(last),
             (None, None, None) => Resume::Fresh,
         }
