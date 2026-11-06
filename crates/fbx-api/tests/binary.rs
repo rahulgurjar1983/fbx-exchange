@@ -779,7 +779,7 @@ async fn a_chronyc_that_answers_slowly_is_no_clock_fault() {
                 ..
             }
         )),
-        "a 200 ms read, inside the 500 ms bound, is not a fault: {after:?}"
+        "a 320 ms read, inside the 500 ms bound, is not a fault: {after:?}"
     );
 }
 
