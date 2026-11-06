@@ -269,8 +269,24 @@ impl Writer {
     /// stops the writer. The lease is checked after the upload, so a writer that lost it
     /// reports no acknowledgement.
     pub async fn archive(&mut self) -> Result<Option<Checkpoint>, WriterError> {
+        self.archive_noting(|_| {}).await
+    }
+
+    /// [`Writer::archive`], calling `acked` with the last sequence each put brings into the
+    /// unbroken run, as soon as that put succeeds and before the lease is checked.
+    ///
+    /// # Errors
+    ///
+    /// As [`Writer::archive`].
+    pub async fn archive_noting(
+        &mut self,
+        mut acked: impl FnMut(u64) + Send,
+    ) -> Result<Option<Checkpoint>, WriterError> {
         self.running()?;
-        let result = self.archiver.step(&mut self.db, &self.store).await;
+        let result = self
+            .archiver
+            .step_noting(&mut self.db, &self.store, &mut acked)
+            .await;
         if let Err(e) = &result
             && (e.is_fenced() || e.is_integrity_breach())
         {

@@ -603,17 +603,18 @@ impl<C: Clock, F: Feed> Service<C, F> {
     }
 
     async fn archive(&mut self) -> Result<(), WriterError> {
-        let oldest = self.unarchived.front().map(|(_, since)| *since);
-        let result = self.writer.archive().await;
-        let done = self.writer.acknowledged().map_or(0, |c| c.position.seq());
-        while self.unarchived.front().is_some_and(|(seq, _)| *seq <= done) {
-            self.unarchived.pop_front();
+        let mut acks = Vec::new();
+        let clock = &self.clock;
+        let result = self
+            .writer
+            .archive_noting(|seq| acks.push((seq, clock.monotonic())))
+            .await;
+        for (seq, at) in acks {
+            self.outage_during_archive(Some(at));
+            self.archived(seq);
         }
-        let from = oldest.map(|since| self.outage_start(since));
-        if self.inherited.is_some_and(|seq| seq <= done) {
-            self.inherited = None;
-        }
-        self.outage_during_archive(oldest, from);
+        self.archived(self.writer.acknowledged().map_or(0, |c| c.position.seq()));
+        self.outage_during_archive(None);
         match result {
             Err(e) if self.writer.is_stopped() => Err(e),
             Err(e) => {
@@ -627,15 +628,31 @@ impl<C: Clock, F: Feed> Service<C, F> {
         }
     }
 
-    fn outage_during_archive(&mut self, oldest: Option<Duration>, from: Option<i128>) {
-        let mono = self.clock.monotonic();
-        let (Some(_), Some(from)) = (oldest, from) else {
+    fn archived(&mut self, done: u64) {
+        while self.unarchived.front().is_some_and(|(seq, _)| *seq <= done) {
+            self.unarchived.pop_front();
+        }
+        if self.inherited.is_some_and(|seq| seq <= done) {
+            self.inherited = None;
+        }
+    }
+
+    fn outage_during_archive(&mut self, acked_at: Option<Duration>) {
+        let mono = acked_at.unwrap_or_else(|| self.clock.monotonic());
+        let Some(from) = self
+            .unarchived
+            .front()
+            .map(|(_, since)| self.outage_start(*since))
+        else {
             return;
         };
         if from > micros_i(mono) {
             return;
         }
-        let to = (!self.outage_at(mono)).then(|| micros_i(mono));
+        let to = match acked_at {
+            Some(at) => Some(micros_i(at)),
+            None => (!self.outage_at(mono)).then(|| micros_i(mono)),
+        };
         let open = self
             .spans
             .iter_mut()

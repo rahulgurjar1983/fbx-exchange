@@ -25,8 +25,9 @@ impl ClockHealth {
     }
 }
 
-/// The service's two clocks: the synchronised one for times, a monotonic one for durations.
-pub trait Clock {
+/// The service's two clocks: the synchronised one for times, a monotonic one for durations. A
+/// clock is shared between tasks.
+pub trait Clock: Send + Sync {
     /// The time now, from the synchronised clock.
     fn now(&self) -> UtcMicros;
     /// Time since an arbitrary start, never going back.
