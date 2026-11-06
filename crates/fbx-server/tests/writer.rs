@@ -1166,7 +1166,8 @@ async fn a_scheduled_time_never_goes_back() {
         )
         .await
         .expect_err("a time before the last scheduled one");
-    assert!(e.is_input(), "{e}");
+    assert!(e.is_out_of_order(), "{e}");
+    assert!(!e.is_input(), "{e}");
     let e = first
         .seal(
             UtcMicros::new(T0 + 60_000_000),
@@ -1175,7 +1176,7 @@ async fn a_scheduled_time_never_goes_back() {
         )
         .await
         .expect_err("the same time again");
-    assert!(e.is_input(), "{e}");
+    assert!(e.is_out_of_order(), "{e}");
     assert!(!first.is_stopped());
     assert_eq!(
         first.last_scheduled(),
@@ -1228,7 +1229,24 @@ async fn after_a_region_loss_recovery_no_seal_is_claimed_skipped_and_times_still
         )
         .await
         .expect_err("still not before the last scheduled time");
-    assert!(e.is_input(), "{e}");
+    assert!(e.is_out_of_order(), "{e}");
+    let e = second
+        .seal_skipped(
+            UtcMicros::new(T0 + 100_000_000),
+            UtcMicros::new(T0 + 80_000_000),
+            SkipReason::Late,
+        )
+        .await
+        .expect_err("after the last scheduled time but before the recovery");
+    assert!(e.is_out_of_order(), "{e}");
+    second
+        .seal_skipped(
+            UtcMicros::new(T0 + 100_000_000),
+            UtcMicros::new(T0 + 90_000_000),
+            SkipReason::Late,
+        )
+        .await
+        .expect("the recovery's own time is the new writer's");
 }
 
 #[tokio::test]

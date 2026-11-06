@@ -1,6 +1,7 @@
 #![doc = "The service drives the writer on a clock: seals on schedule, archiving, clock faults, records outages and hourly snapshots (spec 1 rules 1, 3 and 4, Records 3, 6 and 7)."]
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use aws_sdk_s3::Client as S3;
@@ -9,7 +10,7 @@ use aws_sdk_s3::types::{
     DefaultRetention, ObjectLockConfiguration, ObjectLockEnabled, ObjectLockRetentionMode,
     ObjectLockRule,
 };
-use fbx_api::{ClockHealth, FixedFeed, ManualClock, Quote, Refusal, Service, ServiceConfig};
+use fbx_api::{Clock, ClockHealth, FixedFeed, ManualClock, Quote, Refusal, Service, ServiceConfig};
 use fbx_core::engine::{Place, Reply, TimeInForce};
 use fbx_core::{AccountId, Lots, Price, Side};
 use fbx_io::{JournalDb, SegmentStore, install};
@@ -940,4 +941,134 @@ fn an_interval_that_is_not_whole_microseconds_is_named_as_such() {
     .check()
     .expect_err("not whole microseconds");
     assert!(e.contains("microsecond"), "{e}");
+}
+
+#[tokio::test]
+async fn a_cancel_is_taken_while_missed_times_are_still_being_journaled() {
+    let w = world(true).await;
+    let mut r = run_with(&w, T0 + SECOND, Duration::from_secs(1)).await;
+    two_accounts(&mut r).await;
+    let Ok(Reply::Accepted { order }) = r.handle(place(A, 1, Side::Buy, 9_900_000, 1)).await else {
+        panic!("accepted")
+    };
+    r.service.step().await.expect("step");
+    r.clock.advance(Duration::from_secs(10));
+    assert_eq!(
+        r.handle(place(A, 2, Side::Buy, 9_900_000, 1)).await,
+        Err(Refusal::Opening),
+        "a new order waits for the catch-up"
+    );
+    assert_eq!(
+        r.handle(Request::Cancel { account: A, order }).await,
+        Ok(Reply::Cancelled { order }),
+        "a cancel never waits (rule 4, Records 7)"
+    );
+    assert_eq!(
+        r.handle(Request::CancelAll(A)).await.map(|_| ()),
+        Ok(()),
+        "nor does a cancel-all"
+    );
+}
+
+#[tokio::test]
+async fn a_restart_over_an_old_unarchived_backlog_starts_in_a_records_outage() {
+    let w = world(false).await;
+    let mut r = run(&w, T0 + SECOND).await;
+    r.handle(Request::OpenAccount(A)).await.expect("open");
+    let r = restart(&w, r, T0 + 10 * MINUTE, Duration::from_mins(1), HEALTHY).await;
+    assert!(
+        r.service.outage(),
+        "the records left unarchived are minutes old, not new"
+    );
+}
+
+#[tokio::test]
+async fn a_time_exactly_five_seconds_after_an_unarchived_record_is_not_yet_in_the_outage() {
+    let w = world(false).await;
+    let mut r = run_with(&w, T0 + SECOND, Duration::from_secs(1)).await;
+    r.service.step().await.expect("step");
+    r.clock.advance(Duration::from_secs(7));
+    r.service.step().await.expect("step");
+    let found = skips(&r.bodies().await);
+    assert!(
+        found.contains(&(T0 + 6 * SECOND, SkipReason::Late)),
+        "mono 5 s is not more than 5 s: {found:?}"
+    );
+    assert!(
+        found.contains(&(T0 + 7 * SECOND, SkipReason::Records)),
+        "{found:?}"
+    );
+}
+
+struct FlipClock {
+    inner: Arc<ManualClock>,
+    healthy_reads: AtomicUsize,
+}
+
+impl Clock for FlipClock {
+    fn now(&self) -> UtcMicros {
+        self.inner.now()
+    }
+
+    fn monotonic(&self) -> Duration {
+        self.inner.monotonic()
+    }
+
+    fn health(&self) -> ClockHealth {
+        let left = self.healthy_reads.load(Ordering::SeqCst);
+        if left == 0 {
+            return UNSYNCED;
+        }
+        self.healthy_reads.store(left - 1, Ordering::SeqCst);
+        self.inner.health()
+    }
+}
+
+#[tokio::test]
+async fn a_fault_that_starts_during_a_catch_up_skips_the_latest_time() {
+    let w = world(true).await;
+    let db = JournalDb::connect(&w.writer_url, "service", LEASE)
+        .await
+        .expect("the lease is free");
+    let store = SegmentStore::new(w.s3.clone(), &w.bucket);
+    let writer = Writer::start(db, store, G1, UtcMicros::new(T0 + SECOND))
+        .await
+        .expect("start");
+    let inner = Arc::new(ManualClock::new(UtcMicros::new(T0 + SECOND), HEALTHY));
+    let clock = FlipClock {
+        inner: Arc::clone(&inner),
+        healthy_reads: AtomicUsize::new(2),
+    };
+    let feed = FixedFeed::new(Some(Quote {
+        mid: Price::new(10_000_000),
+        time: UtcMicros::new(T0 + SECOND),
+    }));
+    let mut service = Service::new(
+        writer,
+        clock,
+        feed,
+        ServiceConfig {
+            seal_interval: Duration::from_mins(1),
+        },
+    );
+    service.step().await.expect("step");
+    inner.advance(Duration::from_secs(150));
+    service.step().await.expect("step");
+    let bodies: Vec<Body> = service
+        .writer()
+        .records()
+        .await
+        .expect("records")
+        .into_iter()
+        .map(|rec| rec.body)
+        .collect();
+    assert_eq!(
+        skips(&bodies),
+        vec![
+            (T0 + MINUTE, SkipReason::Late),
+            (T0 + 2 * MINUTE, SkipReason::Clock)
+        ],
+        "the reading taken after the catch-up writes decides the latest time"
+    );
+    assert!(seals(&bodies).is_empty());
 }
