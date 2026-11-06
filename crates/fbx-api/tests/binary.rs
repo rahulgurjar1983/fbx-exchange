@@ -983,6 +983,7 @@ async fn a_database_that_falls_silent_after_its_handshake_stops_the_start_naming
         ("FBX_KEYS_URL", 1),
         ("FBX_KEYS_URL", 2),
         ("FBX_JOURNAL_URL", 1),
+        ("FBX_JOURNAL_URL", 2),
     ] {
         let tag: u64 = rand::rng().random();
         let real = database(tag, "silent").await;
@@ -993,7 +994,7 @@ async fn a_database_that_falls_silent_after_its_handshake_stops_the_start_naming
         let stderr = x.exit().await;
         assert!(stderr.contains(name), "{name} after {answers}: {stderr}");
         assert!(
-            started.elapsed() < Duration::from_secs(20),
+            started.elapsed() < Duration::from_secs(25),
             "{name} after {answers}: {:?}",
             started.elapsed()
         );

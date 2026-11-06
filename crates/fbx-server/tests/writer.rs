@@ -1612,3 +1612,87 @@ async fn an_archive_that_catches_up_for_longer_than_the_lease_keeps_the_lease() 
         Reply::Done
     );
 }
+
+async fn slow_puts(to: &str, delay: Duration) -> String {
+    let target = to
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .to_owned();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port");
+    let addr = listener.local_addr().expect("an address");
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let target = target.clone();
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let Ok(server) = tokio::net::TcpStream::connect(&target).await else {
+                    return;
+                };
+                let (mut client_read, mut client_write) = client.into_split();
+                let (mut server_read, mut server_write) = server.into_split();
+                tokio::spawn(async move {
+                    tokio::io::copy(&mut server_read, &mut client_write)
+                        .await
+                        .unwrap_or_default();
+                });
+                let mut buf = vec![0; 64 * 1024];
+                while let Ok(n) = client_read.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let Some(chunk) = buf.get(..n) else { break };
+                    if chunk.starts_with(b"PUT /") {
+                        tokio::time::sleep(delay).await;
+                    }
+                    if server_write.write_all(chunk).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn an_archive_whose_defined_segment_and_tail_together_outlast_the_lease_keeps_it() {
+    let w = world().await;
+    let fresh = world().await;
+    let short = Duration::from_secs(1);
+    let db = JournalDb::connect(&w.writer_url, "a", short)
+        .await
+        .expect("the lease is free");
+    let mut writer = Writer::start(
+        db,
+        store_at(&env("FBX_TEST_S3_ENDPOINT"), "fbx-no-such-bucket"),
+        G1,
+        UtcMicros::new(T0),
+    )
+    .await
+    .expect("start");
+    handle(&mut writer, Request::OpenAccount(A)).await;
+    writer
+        .archive()
+        .await
+        .expect_err("the segment is defined but its bucket is missing");
+    handle(&mut writer, Request::Faucet(A, 0)).await;
+    drop(writer);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let slow = slow_puts(&env("FBX_TEST_S3_ENDPOINT"), Duration::from_millis(600)).await;
+    let db = JournalDb::connect(&w.writer_url, "b", short)
+        .await
+        .expect("the lease has run out");
+    let mut writer = Writer::start(db, store_at(&slow, &fresh.bucket), G1, UtcMicros::new(T0))
+        .await
+        .expect("start");
+    writer
+        .archive()
+        .await
+        .expect("two puts of 600 ms each, the lease renewed between them, keep the 1 s lease");
+    assert_eq!(
+        handle(&mut writer, Request::Faucet(A, 1)).await,
+        Reply::Done
+    );
+}
