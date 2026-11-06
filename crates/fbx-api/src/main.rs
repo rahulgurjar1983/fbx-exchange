@@ -13,7 +13,7 @@
 //! - `FBX_LISTEN`: the address to serve on. It must be a loopback address: the API is plain
 //!   HTTP and a front on the same machine terminates TLS (spec 1 part 2, Transport).
 //! - `FBX_SEAL_INTERVAL_MS`: the seal interval (spec 1 rule 1).
-//! - Optional: `FBX_HOLDER` (lease holder name), `FBX_LEASE_MS` (default 15000, at least 6000),
+//! - Optional: `FBX_HOLDER` (lease holder name), `FBX_LEASE_MS` (default 15000, at least 10000),
 //!   `FBX_RATE` (requests a second per account, default 20), `FBX_PEER_RATE` (signed requests
 //!   a second per client address before the key lookup, default 100), `FBX_FEED_URL` (default
 //!   Coinbase's ticker), `FBX_FEED_CA` (a PEM file to trust instead of the system's
@@ -33,14 +33,14 @@
 //! chronyc must give a tracking line within 10 seconds of the start, synchronised or not, or the
 //! process stops with `FBX_CHRONYC` named. chrony is then read every 200 ms, each read bounded
 //! by 500 ms, and again before every seal, which decides on that read. A failed read is a clock
-//! fault at once, and a reading older than 1 second from the start of its read is one too: a
-//! slow chronyc leaves at most 400 ms between reads plus 500 ms for each. A reading never
+//! fault at once, and a reading older than 1.5 seconds from the start of its read is one too: a
+//! slow chronyc's reads can run back to back, so a reading can age by two reads of 500 ms. A reading never
 //! replaces one from a read that began later. Nothing is journaled, and the lease
 //! is not taken, until the clock is trusted, at a launch or a restart; if trust is lost while the
 //! lease is being taken, the process stops so that it starts again. A fetched quote replaces the
 //! held one only if it passes the reference's checks. When the writer stops after a failure, the
 //! process exits with an error so that its supervisor starts it again, and so does it when the
-//! chrony or feed follower stops.
+//! chrony or feed follower stops or the key store's or API journal's connection is lost, naming it.
 
 use std::net::SocketAddr;
 use std::process::ExitCode;
@@ -60,7 +60,7 @@ use fbx_server::Writer;
 use rand::RngExt;
 use tokio_postgres::NoTls;
 
-const READING_MAX_AGE: Duration = Duration::from_secs(1);
+const READING_MAX_AGE: Duration = Duration::from_millis(1_500);
 const MIN_LEASE_MS: u64 = 10_000;
 const DATABASE_LIMITS: &str = "SET statement_timeout = '5s'; SET lock_timeout = '5s'";
 const CHRONY_EVERY: Duration = Duration::from_millis(200);
@@ -308,13 +308,22 @@ async fn wait_for_trusted_clock(clock: &SystemClock) {
     }
 }
 
-async fn connect(url: &str, what: &str) -> Result<tokio_postgres::Client, String> {
+async fn connect(
+    url: &str,
+    what: &'static str,
+    watched: &mut tokio::task::JoinSet<String>,
+) -> Result<tokio_postgres::Client, String> {
     let (client, connection) =
         tokio::time::timeout(CONNECT_TIMEOUT, tokio_postgres::connect(url, NoTls))
             .await
             .map_err(|_e| format!("{what}: no answer in 5 s"))?
             .map_err(|e| format!("{what}: {e}"))?;
-    tokio::spawn(connection);
+    watched.spawn(async move {
+        match connection.await {
+            Ok(()) => format!("{what}: the connection closed"),
+            Err(e) => format!("{what}: the connection failed: {e}"),
+        }
+    });
     client
         .batch_execute(DATABASE_LIMITS)
         .await
@@ -347,18 +356,26 @@ async fn run() -> Result<(), String> {
         s.chronyc.clone(),
         READING_MAX_AGE,
     ));
-    let mut followers = tokio::task::JoinSet::new();
-    followers.spawn(follow_chrony(Arc::clone(&clock)));
+    let mut watched = tokio::task::JoinSet::new();
+    let chrony = Arc::clone(&clock);
+    watched.spawn(async move {
+        follow_chrony(chrony).await;
+        "the chrony follower stopped".to_owned()
+    });
     let feed = Arc::new(FixedFeed::new(None));
-    followers.spawn(follow_feed(coinbase, Arc::clone(&feed), Arc::clone(&clock)));
-    let mut keys_db = connect(&s.keys_url, "FBX_KEYS_URL").await?;
-    Keys::install(&mut keys_db)
-        .await
-        .map_err(|e| format!("FBX_KEYS_URL: {e}"))?;
-    let api_journal = connect(&s.journal_url, "FBX_JOURNAL_URL").await?;
+    let (quotes, feed_clock) = (Arc::clone(&feed), Arc::clone(&clock));
+    watched.spawn(async move {
+        follow_feed(coinbase, quotes, feed_clock).await;
+        "the feed follower stopped".to_owned()
+    });
     let s3 = s3_client(s.path_style, s.lease).await;
     let store = SegmentStore::new(s3, &s.bucket).with_body_limit(bucket_attempt(s.lease));
     wait_for_trusted_clock(&clock).await;
+    let mut keys_db = connect(&s.keys_url, "FBX_KEYS_URL", &mut watched).await?;
+    Keys::install(&mut keys_db)
+        .await
+        .map_err(|e| format!("FBX_KEYS_URL: {e}"))?;
+    let api_journal = connect(&s.journal_url, "FBX_JOURNAL_URL", &mut watched).await?;
     let db = tokio::time::timeout(
         LEASE_CONNECT_TIMEOUT,
         JournalDb::connect(&s.journal_url, &s.holder, s.lease),
@@ -399,7 +416,11 @@ async fn run() -> Result<(), String> {
     tokio::select! {
         served = serving => served.map_err(|e| format!("serving: {e}")),
         cause = app.stopped() => Err(format!("the writer stopped: {cause}")),
-        _ = followers.join_next() => Err("the chrony or feed follower stopped".to_owned()),
+        ended = watched.join_next() => Err(match ended {
+            Some(Ok(why)) => why,
+            Some(Err(e)) => format!("a watched task failed: {e}"),
+            None => "no watched task is left".to_owned(),
+        }),
     }
 }
 
