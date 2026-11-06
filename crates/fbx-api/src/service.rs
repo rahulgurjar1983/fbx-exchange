@@ -238,7 +238,8 @@ impl<C: Clock, F: Feed> Service<C, F> {
     /// a fault (read now, not at the last step), every request but a cancel or cancel-all while
     /// missed times are still being journaled, numbers the journal cannot hold, and anything once the writer has
     /// stopped. A scheduled time already passed is sealed first, so a request never joins a
-    /// batch whose time has gone, and its outcome is put in the bucket at once; the reading taken
+    /// batch whose time has gone, and its outcome is put in the bucket at once; if that put
+    /// outlasts the next scheduled time, the request waits for the next seal as `Opening` does; the reading taken
     /// after that seal then decides the request, so
     /// a fault or outage that began during it refuses the request and the price it cleared at is
     /// the reference.
@@ -255,6 +256,7 @@ impl<C: Clock, F: Feed> Service<C, F> {
             return Err(Refusal::Clock);
         }
         let cancel = matches!(request, Request::Cancel { .. } | Request::CancelAll(_));
+        let mut passed = false;
         let now = match self.seal(&r, false).await.map_err(failed)? {
             Progress::Done(now) => {
                 if acknowledges(&self.writer, self.writer.head()) {
@@ -264,6 +266,10 @@ impl<C: Clock, F: Feed> Service<C, F> {
                     let fresh = self.read();
                     self.observe(&fresh);
                     self.sample(&fresh, false).await.map_err(failed)?;
+                    passed = self
+                        .wall_now(fresh.mono)
+                        .zip(self.next_seal)
+                        .is_some_and(|(due, next)| due >= next);
                     fresh
                 }
             }
@@ -275,6 +281,9 @@ impl<C: Clock, F: Feed> Service<C, F> {
         }
         if now.fault() && matches!(request, Request::Place(_) | Request::Modify { .. }) {
             return Err(Refusal::Clock);
+        }
+        if passed && !cancel {
+            return Err(Refusal::Opening);
         }
         let at = self.stamp(now.wall);
         let reference = reference(self.writer.last_clear(), self.feed.latest(), at);
