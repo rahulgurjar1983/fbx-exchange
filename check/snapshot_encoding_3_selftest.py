@@ -93,6 +93,18 @@ PLANTS = {
 }
 
 
+def after_an_outcome(s):
+    for _, entry in engine(s)["live"]:
+        entry["open"]["sealed"] = False
+    engine(s).update(sealed=None, queued=[])
+    s["book"].update(sealed=None)
+
+
+TAKEN = {
+    "a state after an outcome: no sealed batch, the last frozen reference kept": after_an_outcome,
+}
+
+
 def run(state, out):
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
         json.dump(state, f)
@@ -114,11 +126,20 @@ def main():
             r = run(state, Path(work) / "planted.hex")
             if r.returncode == 0 or not r.stdout.startswith("FAIL:"):
                 failures.append(f"the encoder took a state with {name}")
+        for name, change in TAKEN.items():
+            state = copy.deepcopy(STATE)
+            change(state)
+            r = run(state, Path(work) / "taken.hex")
+            if r.returncode != 0:
+                failures.append(f"the encoder refused {name}: {r.stdout.strip()}")
     for f in failures:
         print(f"FAIL: {f}")
     if failures:
         return 1
-    print(f"PASS: the fixed state encodes to the committed bytes; {len(PLANTS)} planted states refused")
+    print(
+        f"PASS: the fixed state encodes to the committed bytes; {len(PLANTS)} planted states refused;"
+        f" {len(TAKEN)} other valid state taken"
+    )
     return 0
 
 
