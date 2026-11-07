@@ -626,24 +626,6 @@ async fn the_database_refuses_an_envelope_that_breaks_record_format_1() {
             "{what}: {err}"
         );
     }
-    w.append(&r[5..])
-        .await
-        .expect("the unchanged line is taken");
-    let tail = w.tail().await.expect("tail").expect("a tail");
-    let listed = format!(
-        "{{\"account\":null,\"body\":{{}},\"fmt\":1,\"gen\":\"{:032x}\",\"kind\":\"book_listed\",\"prev\":\"{}\",\"seq\":7,\"time\":\"2026-11-05T00:00:07.000000Z\"}}",
-        G1.get(),
-        tail.hash
-    );
-    let err = raw
-        .execute("SELECT fbx_append($1, $2)", &[&w.epoch(), &vec![listed]])
-        .await
-        .expect_err("a kind Rust cannot read yet");
-    assert_eq!(
-        err.code().map(tokio_postgres::error::SqlState::code),
-        Some("FB003"),
-        "{err}"
-    );
     let line = r[5].to_line().expect("line");
     for (what, time) in [
         ("month 13", "2026-13-05T00:00:07.000000Z"),
@@ -664,7 +646,30 @@ async fn the_database_refuses_an_envelope_that_breaks_record_format_1() {
             Some("FB003"),
             "{what}: {bad}: {err}"
         );
+        assert!(
+            err.as_db_error()
+                .is_some_and(|e| e.message().contains("time")),
+            "{what} is refused for its time: {err}"
+        );
     }
+    w.append(&r[5..])
+        .await
+        .expect("the unchanged line is taken");
+    let tail = w.tail().await.expect("tail").expect("a tail");
+    let listed = format!(
+        "{{\"account\":null,\"body\":{{}},\"fmt\":1,\"gen\":\"{:032x}\",\"kind\":\"book_listed\",\"prev\":\"{}\",\"seq\":7,\"time\":\"2026-11-05T00:00:07.000000Z\"}}",
+        G1.get(),
+        tail.hash
+    );
+    let err = raw
+        .execute("SELECT fbx_append($1, $2)", &[&w.epoch(), &vec![listed]])
+        .await
+        .expect_err("a kind Rust cannot read yet");
+    assert_eq!(
+        err.code().map(tokio_postgres::error::SqlState::code),
+        Some("FB003"),
+        "{err}"
+    );
 }
 
 #[tokio::test]
@@ -735,6 +740,43 @@ async fn the_database_refuses_a_launch_that_names_an_account() {
         Some("FB003"),
         "{err}"
     );
+}
+
+#[tokio::test]
+async fn the_database_refuses_a_recovery_that_names_an_account() {
+    let db = fresh().await;
+    let r = records(3);
+    let mut w = writer(&db, "a", Duration::from_secs(30)).await;
+    w.append(&r).await.expect("append");
+    let tail = w.tail().await.expect("tail").expect("a tail");
+    let raw = connect(&db.writer_url).await;
+    let recovery = |account: &str| {
+        format!(
+            "{{\"account\":{account},\"body\":{{\"orphaned\":[],\"parent_gen\":\"{:032x}\",\"parent_hash\":\"{}\",\"parent_seq\":3}},\"fmt\":1,\"gen\":\"{:032x}\",\"kind\":\"region_loss_recovery\",\"prev\":\"{}\",\"seq\":4,\"time\":\"2026-11-05T01:00:00.000000Z\"}}",
+            G1.get(),
+            tail.hash,
+            0x0bad_cafe_u128,
+            tail.hash
+        )
+    };
+    let err = raw
+        .execute(
+            "SELECT fbx_append($1, $2)",
+            &[&w.epoch(), &vec![recovery(&format!("\"{:032x}\"", 1))]],
+        )
+        .await
+        .expect_err("a generation's first record concerns no account");
+    assert!(
+        err.as_db_error()
+            .is_some_and(|e| e.message().contains("concerns no account")),
+        "{err}"
+    );
+    raw.execute(
+        "SELECT fbx_append($1, $2)",
+        &[&w.epoch(), &vec![recovery("null")]],
+    )
+    .await
+    .expect("the same recovery with no account is taken");
 }
 
 #[tokio::test]
