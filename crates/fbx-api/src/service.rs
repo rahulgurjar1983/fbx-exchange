@@ -13,7 +13,6 @@ const ARCHIVE_EVERY: Duration = fbx_budget::ARCHIVE_EVERY;
 const OUTAGE_AFTER: Duration = fbx_budget::RECORDS_OUTAGE;
 const SAMPLE_EVERY: Duration = fbx_budget::SAMPLE_EVERY;
 const SNAPSHOT_RETRY: Duration = fbx_budget::SNAPSHOT_RETRY;
-const HOUR_MICROS: u64 = 3_600_000_000;
 const SKIPS_PER_STEP: usize = fbx_budget::SKIPS_PER_STEP;
 
 /// The service's settings.
@@ -31,8 +30,10 @@ impl ServiceConfig {
     /// Says why an interval is not allowed.
     pub fn check(&self) -> Result<(), String> {
         let nanos = self.seal_interval.as_nanos();
-        let hour = u128::from(HOUR_MICROS).saturating_mul(1_000);
-        if !(500_000_000..=hour).contains(&nanos) {
+        let hour = fbx_budget::MAX_SEAL_INTERVAL.as_nanos();
+        if !(fbx_budget::MIN_SEAL_INTERVAL..=fbx_budget::MAX_SEAL_INTERVAL)
+            .contains(&self.seal_interval)
+        {
             return Err(format!(
                 "{:?} is outside 500 ms to 1 hour",
                 self.seal_interval
@@ -423,7 +424,7 @@ impl<C: Clock, F: Feed> Service<C, F> {
                 if self.next_seal.is_none() || ahead {
                     self.next_seal = Some(first);
                 }
-                self.next_snapshot = Some(ceil_multiple(started_at, HOUR_MICROS));
+                self.next_snapshot = Some(ceil_multiple(started_at, snapshot_every()));
             }
             self.trusted = Some((r.wall.get(), r.mono));
         }
@@ -607,7 +608,7 @@ impl<C: Clock, F: Feed> Service<C, F> {
                 self.wrote();
                 self.status.snapshot_error = None;
                 self.snapshot_retry = None;
-                self.next_snapshot = Some(next_multiple(now, HOUR_MICROS));
+                self.next_snapshot = Some(next_multiple(now, snapshot_every()));
                 Ok(())
             }
             Err(e) if self.writer.is_stopped() => Err(e),
@@ -708,6 +709,10 @@ fn interval_micros(config: ServiceConfig) -> u64 {
     let micros = u64::try_from(config.seal_interval.as_micros()).expect("a seal interval in range");
     assert!(micros > 0, "a seal interval above zero");
     micros
+}
+
+fn snapshot_every() -> u64 {
+    micros_u(fbx_budget::SNAPSHOT_EVERY)
 }
 
 fn micros_u(d: Duration) -> u64 {

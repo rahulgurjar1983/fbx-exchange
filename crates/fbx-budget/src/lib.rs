@@ -7,6 +7,11 @@ const fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
 }
 
+/// The shortest seal interval (spec 1 rule 1).
+pub const MIN_SEAL_INTERVAL: Duration = ms(500);
+/// The longest seal interval, an hour; every interval divides it, so seals fall on the hour (spec 1
+/// rule 1).
+pub const MAX_SEAL_INTERVAL: Duration = ms(3_600_000);
 /// A records outage begins when the oldest record not in the primary bucket is older than this
 /// (spec 1 Records 3).
 pub const RECORDS_OUTAGE: Duration = ms(5_000);
