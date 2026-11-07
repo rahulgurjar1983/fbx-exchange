@@ -68,7 +68,7 @@ use fbx_api::http::{App, AppConfig, TrustedHop};
 use fbx_api::keys::{Keys, MasterKey};
 use fbx_api::{
     COINBASE_BOOK, ChronyError, Clock, ClockHealth, Coinbase, FeedError, FixedFeed, Quote,
-    ServiceConfig, SystemClock, read_chronyc,
+    ServiceConfig, SystemClock, check_trust, read_chronyc,
 };
 use fbx_io::{JournalDb, SegmentStore};
 use fbx_journal::{Generation, UtcMicros};
@@ -617,10 +617,9 @@ async fn run() -> Result<(), String> {
     .await
     .map_err(|_e| "FBX_JOURNAL_URL: the lease was not taken in 15 s".to_owned())?
     .map_err(|e| format!("FBX_JOURNAL_URL: {e}"))?;
-    db.check(fbx_budget::threshold(fbx_budget::Threshold::Unit, db.ttl()))
+    check_trust(&mut db, &*clock)
         .await
         .map_err(|e| format!("FBX_JOURNAL_URL: {e}"))?;
-    clock.check().await;
     if clock.health().is_fault() {
         return Err("the clock lost its trust while the lease was taken".to_owned());
     }
