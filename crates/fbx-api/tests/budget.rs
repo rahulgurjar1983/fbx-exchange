@@ -428,3 +428,42 @@ async fn the_archiver_renews_from_the_writers_real_last_renewal() {
         "a third of the lease after the writer's renewal, the archive's first check renews: {events:?}"
     );
 }
+
+#[tokio::test]
+async fn a_start_on_an_empty_journal_checks_its_read_and_its_launch() {
+    let w = world(true).await;
+    let _writer = writer(&w, T0).await;
+    assert_checked(&w.trace.events(), &["start", "reconcile"], &[Op::Statement]);
+    let statements = w
+        .trace
+        .events()
+        .iter()
+        .filter(|e| **e == Event::Op(Op::Statement))
+        .count();
+    assert!(
+        statements >= 3,
+        "the snapshot lookup, the records read and the launch append each ran: {:?}",
+        w.trace.events()
+    );
+}
+
+#[tokio::test]
+async fn a_start_that_replays_with_no_snapshot_checks_the_replay_read() {
+    let w = world(true).await;
+    let mut first = writer(&w, T0).await;
+    open_two(&mut first, T0).await;
+    first.archive().await.expect("archived");
+    drop(first);
+    tokio::time::sleep(LEASE + Duration::from_millis(500)).await;
+    w.trace.clear();
+    let second = writer(&w, T0 + SECOND).await;
+    assert!(
+        second.restored_from().is_none(),
+        "it replayed from the launch"
+    );
+    assert_checked(
+        &w.trace.events(),
+        &["start", "reconcile"],
+        &[Op::Statement, Op::BucketGet],
+    );
+}
