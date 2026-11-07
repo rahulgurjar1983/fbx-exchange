@@ -23,35 +23,54 @@ const fn quote(time: u64) -> Quote {
 
 #[test]
 fn the_book_mid_is_rounded_down_to_the_tick_and_keeps_the_books_own_time() {
-    let q = parse_book(include_bytes!("coinbase_book.json")).expect("parses");
+    let q = parse_book(include_bytes!("coinbase_book.json"))
+        .expect("parses")
+        .expect("a quote");
     assert_eq!(q.mid, Price::new(7_587_684));
     assert_eq!(q.time, at(1_794_025_080_342_233));
     let odd = br#"{"bids":[["100.00","1",1]],"asks":[["100.03","1",1]],"auction_mode":false,"time":"2026-11-05T00:00:00Z"}"#;
-    assert_eq!(parse_book(odd).expect("parses").mid, Price::new(10_001));
+    assert_eq!(
+        parse_book(odd).expect("parses").expect("a quote").mid,
+        Price::new(10_001)
+    );
     let long = br#"{"bids":[["100.001","1",1]],"asks":[["100.004","1",1]],"auction_mode":false,"time":"2026-11-05T00:00:00.5Z"}"#;
-    let q = parse_book(long).expect("parses");
+    let q = parse_book(long).expect("parses").expect("a quote");
     assert_eq!(q.mid, Price::new(10_000));
     assert_eq!(q.time.get() % SECOND, 500_000);
 }
 
 #[test]
-fn a_book_without_a_side_or_time_in_an_auction_or_with_a_bad_number_is_refused() {
-    for bad in [
+fn a_book_in_an_auction_missing_a_side_crossed_or_at_zero_gives_no_quote() {
+    for none in [
         &br#"{"bids":[],"asks":[["1.00","1",1]],"auction_mode":false,"time":"2026-11-05T00:00:00Z"}"#[..],
         br#"{"bids":[["1.00","1",1]],"asks":[],"auction_mode":false,"time":"2026-11-05T00:00:00Z"}"#,
-        br#"{"asks":[["1.00","1",1]],"auction_mode":false,"time":"2026-11-05T00:00:00Z"}"#,
-        br#"{"bids":[["1.00","1",1]],"asks":[["1.00","1",1]],"auction_mode":false}"#,
-        br#"{"bids":[["1.00","1",1]],"asks":[["1.00","1",1]],"time":"2026-11-05T00:00:00Z"}"#,
         br#"{"bids":[["1.00","1",1]],"asks":[["1.01","1",1]],"auction_mode":true,"time":"2026-11-05T00:00:00Z"}"#,
-        br#"{"bids":[["-1.00","1",1]],"asks":[["1.00","1",1]],"auction_mode":false,"time":"2026-11-05T00:00:00Z"}"#,
-        br#"{"bids":[["1e3","1",1]],"asks":[["1.00","1",1]],"auction_mode":false,"time":"2026-11-05T00:00:00Z"}"#,
         br#"{"bids":[["0","1",1]],"asks":[["0","1",1]],"auction_mode":false,"time":"2026-11-05T00:00:00Z"}"#,
         br#"{"bids":[["0","1",1]],"asks":[["200000.00","1",1]],"auction_mode":false,"time":"2026-11-05T00:00:00Z"}"#,
         br#"{"bids":[["100.02","1",1]],"asks":[["100.01","1",1]],"auction_mode":false,"time":"2026-11-05T00:00:00Z"}"#,
+        br#"{"bids":[["0.001","1",1]],"asks":[["0.001","1",1]],"auction_mode":false,"time":"2026-11-05T00:00:00Z"}"#,
+    ] {
+        assert_eq!(
+            parse_book(none),
+            Ok(None),
+            "{}",
+            String::from_utf8_lossy(none)
+        );
+    }
+}
+
+#[test]
+fn a_book_without_a_field_or_with_a_bad_number_or_time_is_unreadable() {
+    for bad in [
+        &br#"{"asks":[["1.00","1",1]],"auction_mode":false,"time":"2026-11-05T00:00:00Z"}"#[..],
+        br#"{"bids":[["1.00","1",1]],"asks":[["1.00","1",1]],"auction_mode":false}"#,
+        br#"{"bids":[["1.00","1",1]],"asks":[["1.00","1",1]],"time":"2026-11-05T00:00:00Z"}"#,
+        br#"{"bids":[["-1.00","1",1]],"asks":[["1.00","1",1]],"auction_mode":false,"time":"2026-11-05T00:00:00Z"}"#,
+        br#"{"bids":[["1e3","1",1]],"asks":[["1.00","1",1]],"auction_mode":false,"time":"2026-11-05T00:00:00Z"}"#,
         br#"{"bids":[["1.00","1",1]],"asks":[["1.00","1",1]],"auction_mode":false,"time":"yesterday"}"#,
         b"not json",
     ] {
-        parse_book(bad).expect_err("refused");
+        parse_book(bad).expect_err("unreadable");
     }
 }
 

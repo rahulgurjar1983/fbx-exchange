@@ -1,4 +1,4 @@
-#![doc = "Fetching Coinbase's ticker over verified TLS (spec 1 rule 3): a server the client trusts is read; one it does not trust (by the system roots or by the roots it was given), one whose certificate names another host, a plain-HTTP address, an error status and a body that is not a ticker are refused."]
+#![doc = "Fetching Coinbase's level-1 book over verified TLS (spec 1 rule 3): a server the client trusts is read; one it does not trust (by the system roots or by the roots it was given), one whose certificate names another host, a plain-HTTP address, an error status and a body that is not a book are refused."]
 
 use std::net::SocketAddr;
 
@@ -59,7 +59,7 @@ async fn a_trusted_server_is_read() {
     let s = serve(StatusCode::OK, BOOK).await;
     let coinbase = Coinbase::with_roots(&url(&s), s.ca.as_bytes()).expect("a client");
     assert_eq!(
-        coinbase.fetch().await.expect("a quote"),
+        coinbase.fetch().await.expect("read"),
         parse_book(BOOK).expect("the fixture parses")
     );
 }
@@ -81,20 +81,28 @@ async fn a_plain_http_address_is_refused() {
 }
 
 #[tokio::test]
-async fn an_error_status_or_a_body_that_is_not_a_ticker_is_refused() {
+async fn an_error_status_or_a_body_that_is_not_a_book_is_refused() {
     let s = serve(StatusCode::TOO_MANY_REQUESTS, BOOK).await;
     let coinbase = Coinbase::with_roots(&url(&s), s.ca.as_bytes()).expect("a client");
     coinbase.fetch().await.expect_err("status 429");
     let s = serve(StatusCode::OK, b"{\"message\":\"NotFound\"}").await;
     let coinbase = Coinbase::with_roots(&url(&s), s.ca.as_bytes()).expect("a client");
-    coinbase.fetch().await.expect_err("not a ticker");
+    coinbase.fetch().await.expect_err("not a book");
+}
+
+#[tokio::test]
+async fn a_book_in_an_auction_is_read_as_no_quote() {
+    let auction = br#"{"bids":[["1.00","1",1]],"asks":[["1.01","1",1]],"auction_mode":true,"time":"2026-11-05T00:00:00Z"}"#;
+    let s = serve(StatusCode::OK, auction).await;
+    let coinbase = Coinbase::with_roots(&url(&s), s.ca.as_bytes()).expect("a client");
+    assert_eq!(coinbase.fetch().await, Ok(None));
 }
 
 #[tokio::test]
 async fn a_body_over_64_kib_is_refused() {
     let s = serve_owned(StatusCode::OK, vec![b' '; 64 * 1024 + 1]).await;
     let coinbase = Coinbase::with_roots(&url(&s), s.ca.as_bytes()).expect("a client");
-    let e = coinbase.fetch().await.expect_err("too large for a ticker");
+    let e = coinbase.fetch().await.expect_err("too large for a book");
     assert!(e.to_string().contains("64 KiB"), "{e}");
 }
 
