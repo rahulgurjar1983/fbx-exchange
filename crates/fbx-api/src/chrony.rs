@@ -75,7 +75,9 @@ impl std::error::Error for TrackingError {}
 /// The offset is the clock minus UTC: chrony's "system time" field is the correction still to
 /// apply, positive when the clock is slow. The error bound is chrony's own: the absolute offset
 /// plus the root dispersion plus half the root delay, rounded up to the nanosecond. The clock is
-/// synchronised unless the leap status says it is not.
+/// synchronised only when the leap status is "Normal": a leap second announced is lost sync, as
+/// the Amazon Time Sync endpoint smears leap seconds and never announces one. An unsynchronised
+/// line claims no error bound.
 ///
 /// # Errors
 ///
@@ -95,8 +97,8 @@ pub fn parse_tracking(line: &str) -> Result<ClockHealth, TrackingError> {
     let root_delay = nanos(field(10))?;
     let root_dispersion = nanos(field(11))?;
     let synced = match field(13) {
-        "Normal" | "Insert second" | "Delete second" => true,
-        "Not synchronised" => false,
+        "Normal" => true,
+        "Insert second" | "Delete second" | "Not synchronised" => false,
         other => return Err(TrackingError(format!("leap status {other:?}"))),
     };
     let offset = correction.checked_neg().ok_or_else(|| range(field(4)))?;
@@ -107,7 +109,11 @@ pub fn parse_tracking(line: &str) -> Result<ClockHealth, TrackingError> {
         .ok_or_else(|| range(field(11)))?;
     Ok(ClockHealth {
         offset_ns: i64::try_from(offset).map_err(|_e| range(field(4)))?,
-        error_ns: u64::try_from(error).map_err(|_e| range(field(11)))?,
+        error_ns: if synced {
+            u64::try_from(error).map_err(|_e| range(field(11)))?
+        } else {
+            u64::MAX
+        },
         synced,
     })
 }
