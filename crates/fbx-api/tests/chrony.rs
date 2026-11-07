@@ -1,4 +1,4 @@
-#![doc = "Reading chrony's tracking report into the clock's health (spec 1 Records 7): the offset, an error bound of |offset| + root dispersion + half the root delay, and sync; a reading that goes stale, a failed read and an unsynchronised reading are faults that claim no error bound; a reading is as old as the read that took it; a clock fed by chronyc reads it on demand."]
+#![doc = "Reading chrony's tracking report into the clock's health (spec 1 Records 7): the offset, an error bound of |offset| + root dispersion + half the root delay, and sync, a leap second chrony announces counting as lost sync; a reading that goes stale, a failed read and an unsynchronised reading are faults that claim no error bound; a reading is as old as the read that took it; a clock fed by chronyc reads it on demand."]
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -14,6 +14,16 @@ fn an_unsynchronised_chrony_is_a_fault() {
     let health = parse_tracking(UNSYNCED).expect("chrony 4.6.1's own line");
     assert!(!health.synced);
     assert!(health.is_fault());
+}
+
+#[test]
+fn a_leap_second_chrony_announces_is_lost_sync() {
+    for leap in ["Insert second", "Delete second"] {
+        let health =
+            parse_tracking(&HEALTHY.replace("Normal", leap)).expect("chrony's own leap status");
+        assert!(!health.synced, "{leap}");
+        assert!(health.is_fault(), "{leap}");
+    }
 }
 
 #[test]
