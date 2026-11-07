@@ -5,6 +5,7 @@ for tool in docker openssl curl python3 stat; do
   command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }
 done
 docker compose version >/dev/null || { echo "docker compose is required" >&2; exit 1; }
+[ "$(id -u)" != 0 ] || { echo "run the smoke as a user other than root: the secret-holding services run as its uid" >&2; exit 1; }
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 work="$(mktemp -d)"
@@ -16,9 +17,30 @@ export FBX_RETENTION_DAYS=1 FBX_SEAL_INTERVAL_MS=1000 FBX_SMOKE_CHRONYC="$root/c
 FBX_UID="$(id -u)" FBX_GID="$(id -g)"
 export FBX_UID FBX_GID
 
+redact() {
+  python3 -c '
+import pathlib, re, sys
+secrets = set()
+d = pathlib.Path(sys.argv[1])
+if d.is_dir():
+    for f in d.iterdir():
+        if f.is_file():
+            for line in f.read_text().splitlines():
+                value = line.split("=", 1)[-1].strip()
+                for part in re.split(r"[:@/]", value) + [value]:
+                    if len(part) >= 16:
+                        secrets.add(part)
+text = sys.stdin.read()
+for value in sorted(secrets, key=len, reverse=True):
+    text = text.replace(value, "[redacted]")
+text = re.sub(r"(?i)(rootpass|rootuser|password)(\S*\s*[:=]\s*)\S+", r"\1\2[redacted]", text)
+sys.stdout.write(text)
+' "$FBX_SECRETS"
+}
+
 cleanup() {
   code=$?
-  if [ "$code" != 0 ]; then "${compose[@]}" logs --no-color --tail 80 >&2 || true; fi
+  if [ "$code" != 0 ]; then "${compose[@]}" logs --no-color --tail 80 2>&1 | redact >&2 || true; fi
   "${compose[@]}" down -v --remove-orphans >/dev/null 2>&1 || true
   docker image rm -f "fbx-exchange:$project" "fbx-minio:$project" "fbx-chrony:$project" "fbx-front:$project" >/dev/null 2>&1 || true
   rm -rf "$work"
@@ -27,13 +49,28 @@ cleanup() {
 trap cleanup EXIT
 
 mkdir -p "$work/partial" && touch "$work/partial/postgres.env"
-if "$root/deploy/make-secrets.sh" "$work/partial" >/dev/null 2>&1; then
-  echo "FAIL: make-secrets completed a directory that already held a secret" >&2; exit 1
-fi
+rc=0; err="$("$root/deploy/make-secrets.sh" "$work/partial" 2>&1 >/dev/null)" || rc=$?
+[ "$rc" = 1 ] && grep -q "is not empty" <<<"$err" \
+  || { echo "FAIL: make-secrets on a partial directory exited $rc: $err" >&2; exit 1; }
+[ "$(ls -A "$work/partial")" = postgres.env ] && [ -z "$(find "$work" -maxdepth 1 -name '.secrets.*')" ] \
+  || { echo "FAIL: make-secrets changed a partial directory or left a temporary one" >&2; exit 1; }
+mkdir -p "$work/shim" && printf '#!/bin/sh\necho 0\n' > "$work/shim/id" && chmod 755 "$work/shim/id"
+rc=0; err="$(PATH="$work/shim:$PATH" "$root/deploy/make-secrets.sh" "$work/as-root" 2>&1 >/dev/null)" || rc=$?
+[ "$rc" = 1 ] && grep -q "not as root" <<<"$err" && [ ! -e "$work/as-root" ] \
+  || { echo "FAIL: make-secrets as root exited $rc and wrote $(ls -A "$work/as-root" 2>/dev/null): $err" >&2; exit 1; }
 "$root/deploy/make-secrets.sh" "$FBX_SECRETS" >/dev/null
 modes="$(stat -c '%a %n' "$FBX_SECRETS" "$FBX_SECRETS"/* | awk '{print $1}' | sort -u | tr '\n' ' ')"
 [ "$modes" = "600 700 " ] || { echo "FAIL: the secrets are not owner-only: modes $modes" >&2; exit 1; }
-echo "PASS: the secrets are readable by their owner alone (the directory 700, each file 600), and make-secrets refuses to complete a partial directory"
+minio_root="$(sed -n 's/^MINIO_ROOT_PASSWORD=//p' "$FBX_SECRETS/minio.env")"
+shown="$(printf 'RootPass: %s\npostgres://postgres:%s@postgres\n' "$minio_root" "$minio_root" | redact)"
+if grep -qF "$minio_root" <<<"$shown"; then echo "FAIL: a dumped log would show a secret" >&2; exit 1; fi
+echo "PASS: the secrets are readable by their owner alone (the directory 700, each file 600); make-secrets refuses a partial directory, leaving it as it was, and refuses root; a dumped log shows no secret"
+
+"${compose[@]}" up -d --wait --quiet-pull postgres
+rc=0; "${compose[@]}" run --rm -T -e "FBX_KEYS_PASSWORD=it's" databases >/dev/null 2>&1 || rc=$?
+[ "$rc" != 0 ] || { echo "FAIL: the database setup took a password that breaks its SQL" >&2; exit 1; }
+keys_roles="$("${compose[@]}" exec -T postgres psql -U postgres -tAc "SELECT count(*) FROM pg_roles WHERE rolname = 'fbx_keys'")"
+[ "$keys_roles" = 0 ] || { echo "FAIL: a database setup that failed after creating fbx_keys left it behind" >&2; exit 1; }
 
 "${compose[@]}" up -d --build --quiet-pull
 
@@ -43,9 +80,13 @@ journal() {
 
 exchange_id="$("${compose[@]}" ps -q exchange)"
 exchange_env="$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$exchange_id")"
-mounts="$(docker inspect --format '{{range .Mounts}}{{println .Source}}{{end}}' "$exchange_id" | grep -F "$FBX_SECRETS" || true)"
-[ "$mounts" = "$FBX_SECRETS/master_key" ] \
-  || { echo "FAIL: the exchange mounts from the secrets more than master_key: $mounts" >&2; exit 1; }
+mounts="$(docker inspect --format '{{range .Mounts}}{{.Source}} {{.RW}}{{println}}{{end}}' "$exchange_id" | grep -F "$FBX_SECRETS" || true)"
+[ "$mounts" = "$FBX_SECRETS/master_key false" ] \
+  || { echo "FAIL: the exchange's secret mounts are not master_key alone, read-only: $mounts" >&2; exit 1; }
+install_id="$("${compose[@]}" ps -a -q install)"
+install_mounts="$(docker inspect --format '{{range .Mounts}}{{.Source}} {{.RW}}{{println}}{{end}}' "$install_id" | grep -F "$FBX_SECRETS" || true)"
+[ "$install_mounts" = "$FBX_SECRETS/writer_password false" ] \
+  || { echo "FAIL: install's secret mounts are not writer_password alone, read-only: $install_mounts" >&2; exit 1; }
 for name in POSTGRES_PASSWORD MINIO_ROOT_PASSWORD FBX_ADMIN_URL FBX_KEYS_PASSWORD FBX_S3_SECRET; do
   if grep -q "^$name=" <<<"$exchange_env"; then
     echo "FAIL: the exchange container holds $name" >&2; exit 1
@@ -57,7 +98,7 @@ grep -q '^FBX_KEYS_URL=postgres://fbx_keys:' <<<"$exchange_env" \
   || { echo "FAIL: the exchange does not reach its key store as fbx_keys" >&2; exit 1; }
 grep -q '^FBX_JOURNAL_URL=postgres://fbx_writer:' <<<"$exchange_env" \
   || { echo "FAIL: the exchange does not reach its journal as fbx_writer" >&2; exit 1; }
-echo "PASS: the exchange holds only its own credentials (the writer role, the key store role, a bucket-scoped user and master_key): no journal owner, superuser or storage root"
+echo "PASS: the exchange holds only its own credentials (the writer role, the key store role, a bucket-scoped user and master_key, mounted read-only): no journal owner, superuser or storage root"
 
 mc() {
   "${compose[@]}" exec -T minio sh -c 'MC_HOST_local="http://$MINIO_ROOT_USER:$MINIO_ROOT_PASSWORD@127.0.0.1:9000" mc "$@"' mc "$@"
@@ -90,15 +131,19 @@ mc mb local/fbx-scratch >/dev/null
 denied "the exchange's storage user reading another bucket" "Access Denied" app_mc ls app/fbx-scratch
 app_mc ls app/fbx-journal >/dev/null \
   || { echo "FAIL: the exchange's storage user cannot list its own bucket" >&2; exit 1; }
+archived_before="$(mc ls --recursive local/fbx-journal | grep -vc ' probe$' || true)"
 mc admin policy attach local consoleAdmin --user fbx-exchange >/dev/null
 "${compose[@]}" run --rm -T storage >/dev/null \
   || { echo "FAIL: the storage setup does not run a second time" >&2; exit 1; }
 policies="$(mc admin user info --json local fbx-exchange | python3 -c 'import json, sys; print(json.load(sys.stdin).get("policyName"))')"
 [ "$policies" = fbx-journal ] || { echo "FAIL: after a second setup fbx-exchange holds '$policies'" >&2; exit 1; }
 denied "the exchange's storage user making a bucket after a second setup" "Access Denied" app_mc mb app/fbx-other
+"${compose[@]}" exec -T postgres psql -U postgres -qc "ALTER DATABASE identity OWNER TO postgres"
 "${compose[@]}" run --rm -T databases >/dev/null \
   || { echo "FAIL: the database setup does not run a second time" >&2; exit 1; }
-echo "PASS: the bucket keeps every object in compliance mode for 1 day, so even the storage root cannot delete a version; the exchange's user can use it, and is denied making a bucket or reading another; a second storage setup strips a broader policy, and the database setup runs again"
+owner="$("${compose[@]}" exec -T postgres psql -U postgres -tAc "SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = 'identity'")"
+[ "$owner" = fbx_keys ] || { echo "FAIL: a second database setup left identity owned by $owner" >&2; exit 1; }
+echo "PASS: the bucket keeps every object in compliance mode for 1 day, so even the storage root cannot delete a version; the exchange's user can use it, and is denied making a bucket or reading another; a second storage setup strips a broader policy without removing the user; the database setup makes fbx_keys in one transaction and gives identity back to it on a second run"
 
 feed_rc=0
 feed="$("${compose[@]}" run --rm --no-deps -T exchange check-feed 2>"$work/feed.err")" || feed_rc=$?
@@ -119,10 +164,12 @@ for _ in $(seq 1 120); do
   sleep 1
 done
 [ -n "$reading" ] || { echo "FAIL: the image's chronyc never read the chrony container: $(cat "$work/chrony.err")" >&2; exit 1; }
+"${compose[@]}" exec -T minio getent hosts postgres >/dev/null \
+  || { echo "FAIL: minio cannot resolve postgres, so the chrony check below proves nothing" >&2; exit 1; }
 if "${compose[@]}" exec -T minio getent hosts chrony >/dev/null 2>&1; then
   echo "FAIL: a container off the clock network can reach chrony" >&2; exit 1
 fi
-echo "PASS: the image's chronyc reads the chrony container over a network only the exchange shares (leap status ${reading##*,}); whether a real clock is trusted is the certification soak's check, and the server's response to an untrusted one is the binary tests'"
+echo "PASS: the image's chronyc reads the chrony container over the clock network, which only the exchange (and the front, in its network namespace) shares; minio resolves postgres but not chrony. The serving checks below use a fixed trusted chrony line, so they do not prove a live clock is trusted: that is the AWS certification environment's job (timing phase 1c)"
 
 status=""
 for _ in $(seq 1 120); do
@@ -144,8 +191,8 @@ echo "PASS: on a trusted clock line the front answers, the server seals ($seals 
 segments=0
 for _ in $(seq 1 60); do
   segments="$(mc ls --recursive local/fbx-journal | grep -vc ' probe$' || true)"
-  [ "$segments" -ge 1 ] && break
+  [ "$segments" -gt "$archived_before" ] && break
   sleep 1
 done
-[ "$segments" -ge 1 ] || { echo "FAIL: the exchange put no segment in the bucket in 60 s" >&2; exit 1; }
-echo "PASS: the exchange archives $segments objects with its bucket-scoped user"
+[ "$segments" -gt "$archived_before" ] || { echo "FAIL: the exchange archived nothing after the second storage setup ($segments objects, $archived_before before it)" >&2; exit 1; }
+echo "PASS: the exchange archives with its bucket-scoped user, also after a second storage setup ($archived_before objects before it, $segments after)"
