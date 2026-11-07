@@ -39,13 +39,19 @@ sys.stdout.write(text)
 
 cleanup() {
   code=$?
-  if [ "$code" != 0 ]; then "${compose[@]}" logs --no-color --tail 80 2>&1 | redact >&2 || true; fi
-  "${compose[@]}" down -v --remove-orphans >/dev/null 2>&1 || true
-  docker image rm -f "fbx-exchange:$project" "fbx-minio:$project" "fbx-chrony:$project" "fbx-front:$project" >/dev/null 2>&1 || true
+  if [ "$code" != 0 ]; then timeout 60 "${compose[@]}" logs --no-color --tail 80 2>&1 | redact >&2 || true; fi
+  timeout 180 "${compose[@]}" down -v --remove-orphans >/dev/null 2>&1 || true
+  timeout 60 docker image rm -f "fbx-exchange:$project" "fbx-minio:$project" "fbx-chrony:$project" "fbx-front:$project" >/dev/null 2>&1 || true
   rm -rf "$work"
   exit "$code"
 }
 trap cleanup EXIT
+
+must() {
+  local what="$1"; shift
+  local err
+  if ! err="$("$@" 2>&1 >/dev/null)"; then echo "FAIL: $what: $(redact <<<"$err")" >&2; exit 1; fi
+}
 
 mkdir -p "$work/partial" && touch "$work/partial/postgres.env"
 rc=0; err="$("$root/deploy/make-secrets.sh" "$work/partial" 2>&1 >/dev/null)" || rc=$?
@@ -70,7 +76,7 @@ shown="$(printf 'RootPass: %s\npostgres://postgres:%s@postgres\n' "$minio_root" 
 if grep -qF "$minio_root" <<<"$shown"; then echo "FAIL: a dumped log would show a secret" >&2; exit 1; fi
 echo "PASS: the secrets are readable by their owner alone (the directory 700, each file 600); make-secrets refuses a partial or unreadable directory, leaving it as it was, and refuses root; a dumped log shows no secret"
 
-"${compose[@]}" up -d --wait --quiet-pull postgres
+must "PostgreSQL did not start" timeout 300 "${compose[@]}" up -d --wait --quiet-pull postgres
 pg() {
   timeout 30 "${compose[@]}" exec -T postgres psql -U postgres -tAc "$1"
 }
@@ -78,7 +84,8 @@ timeout 60 "${compose[@]}" exec -T postgres psql -U postgres -qc \
   "BEGIN; LOCK TABLE pg_shdescription IN SHARE MODE; SELECT pg_sleep(15); COMMIT;" >/dev/null 2>&1 &
 holder=$!
 held=0
-for _ in $(seq 1 50); do
+end=$((SECONDS + 15))
+while [ "$SECONDS" -lt "$end" ]; do
   held="$(pg "SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation WHERE c.relname = 'pg_shdescription' AND l.mode = 'ShareLock' AND l.granted")"
   [ "$held" = 1 ] && break
   sleep 0.2
@@ -91,21 +98,21 @@ wait "$holder" || true
 [ "$(pg "SELECT count(*) FROM pg_roles WHERE rolname = 'fbx_keys'")" = 0 ] \
   || { echo "FAIL: a database setup that failed after creating fbx_keys left it behind" >&2; exit 1; }
 
-"${compose[@]}" up -d --build --quiet-pull
-port="$("${compose[@]}" port exchange 8081 | sed 's/.*://')"
+must "the stack did not start" timeout 1500 "${compose[@]}" up -d --build --quiet-pull
+port="$(timeout 30 "${compose[@]}" port exchange 8081 | sed 's/.*://')"
 [ -n "$port" ] || { echo "FAIL: the front has no published port" >&2; exit 1; }
 
 journal() {
   timeout 30 "${compose[@]}" exec -T postgres psql -U postgres -d journal -tAc "$1"
 }
 
-exchange_id="$("${compose[@]}" ps -q exchange)"
-exchange_env="$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$exchange_id")"
-mounts="$(docker inspect --format '{{range .Mounts}}{{.Source}} {{.RW}}{{println}}{{end}}' "$exchange_id" | grep -F "$FBX_SECRETS" || true)"
+exchange_id="$(timeout 30 "${compose[@]}" ps -q exchange)"
+exchange_env="$(timeout 30 docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$exchange_id")"
+mounts="$(timeout 30 docker inspect --format '{{range .Mounts}}{{.Source}} {{.RW}}{{println}}{{end}}' "$exchange_id" | grep -F "$FBX_SECRETS" || true)"
 [ "$mounts" = "$FBX_SECRETS/master_key false" ] \
   || { echo "FAIL: the exchange's secret mounts are not master_key alone, read-only: $mounts" >&2; exit 1; }
-install_id="$("${compose[@]}" ps -a -q install)"
-install_mounts="$(docker inspect --format '{{range .Mounts}}{{.Source}} {{.RW}}{{println}}{{end}}' "$install_id" | grep -F "$FBX_SECRETS" || true)"
+install_id="$(timeout 30 "${compose[@]}" ps -a -q install)"
+install_mounts="$(timeout 30 docker inspect --format '{{range .Mounts}}{{.Source}} {{.RW}}{{println}}{{end}}' "$install_id" | grep -F "$FBX_SECRETS" || true)"
 [ "$install_mounts" = "$FBX_SECRETS/writer_password false" ] \
   || { echo "FAIL: install's secret mounts are not writer_password alone, read-only: $install_mounts" >&2; exit 1; }
 for name in POSTGRES_PASSWORD MINIO_ROOT_PASSWORD FBX_ADMIN_URL FBX_KEYS_PASSWORD FBX_S3_SECRET; do
@@ -119,7 +126,14 @@ grep -q '^FBX_KEYS_URL=postgres://fbx_keys:' <<<"$exchange_env" \
   || { echo "FAIL: the exchange does not reach its key store as fbx_keys" >&2; exit 1; }
 grep -q '^FBX_JOURNAL_URL=postgres://fbx_writer:' <<<"$exchange_env" \
   || { echo "FAIL: the exchange does not reach its journal as fbx_writer" >&2; exit 1; }
-echo "PASS: the exchange holds only its own credentials (the writer role, the key store role, a bucket-scoped user and master_key, mounted read-only): no journal owner, superuser or storage root"
+hardened="$FBX_UID:$FBX_GID [ALL] [] true [no-new-privileges:true]"
+for service in exchange install; do
+  id_="$(timeout 30 "${compose[@]}" ps -a -q "$service")"
+  got="$(timeout 30 docker inspect --format '{{.Config.User}} {{.HostConfig.CapDrop}} {{.HostConfig.CapAdd}} {{.HostConfig.ReadonlyRootfs}} {{.HostConfig.SecurityOpt}}' "$id_")"
+  [ "$got" = "$hardened" ] \
+    || { echo "FAIL: $service is not the secrets' owner, capability-free, read-only and without new privileges: $got" >&2; exit 1; }
+done
+echo "PASS: the exchange holds only its own credentials (the writer role, the key store role, a bucket-scoped user and master_key, mounted read-only): no journal owner, superuser or storage root; it and install run as the secrets' owner, read-only, with no capabilities"
 
 mc() {
   timeout 60 "${compose[@]}" exec -T minio sh -c 'MC_HOST_local="http://$MINIO_ROOT_USER:$MINIO_ROOT_PASSWORD@127.0.0.1:9000" mc "$@"' mc "$@"
@@ -153,34 +167,39 @@ denied "the exchange's storage user reading another bucket" "Access Denied" app_
 app_mc ls app/fbx-journal >/dev/null \
   || { echo "FAIL: the exchange's storage user cannot list its own bucket" >&2; exit 1; }
 mc admin policy attach local consoleAdmin --user fbx-exchange >/dev/null
-timeout 120 "${compose[@]}" run --rm -T storage >/dev/null \
-  || { echo "FAIL: the storage setup does not run a second time" >&2; exit 1; }
+marker_secret="$(openssl rand -hex 16)"
+mc admin user svcacct add local fbx-exchange --access-key fbx-smoke-marker --secret-key "$marker_secret" >/dev/null
+must "the storage setup does not run a second time" timeout 120 "${compose[@]}" run --rm -T storage
+mc admin user svcacct info local fbx-smoke-marker >/dev/null \
+  || { echo "FAIL: the second storage setup removed fbx-exchange (its service account is gone)" >&2; exit 1; }
+mc admin user svcacct rm local fbx-smoke-marker >/dev/null
 policies="$(mc admin user info --json local fbx-exchange | python3 -c 'import json, sys; print(json.load(sys.stdin).get("policyName"))')"
 [ "$policies" = fbx-journal ] || { echo "FAIL: after a second setup fbx-exchange holds '$policies'" >&2; exit 1; }
 denied "the exchange's storage user making a bucket after a second setup" "Access Denied" app_mc mb app/fbx-other
 mc admin group add local fbx-admins fbx-exchange >/dev/null
 mc admin policy attach local consoleAdmin --group fbx-admins >/dev/null
-denied "a storage setup with fbx-exchange in a group" "is in a group" timeout 120 "${compose[@]}" run --rm -T storage
+denied "a storage setup with fbx-exchange in a group" "is in a group" \
+  timeout 120 "${compose[@]}" run --rm -T -e "FBX_S3_SECRET=$(openssl rand -hex 24)" storage
+app_mc ls app/fbx-journal >/dev/null \
+  || { echo "FAIL: a refused storage setup changed the exchange's storage secret" >&2; exit 1; }
 mc admin group rm local fbx-admins fbx-exchange >/dev/null
-timeout 120 "${compose[@]}" run --rm -T storage >/dev/null \
-  || { echo "FAIL: the storage setup does not run once fbx-exchange is out of the group" >&2; exit 1; }
+must "the storage setup does not run once fbx-exchange is out of the group" timeout 120 "${compose[@]}" run --rm -T storage
 app_mc ls app/fbx-journal >/dev/null \
   || { echo "FAIL: after the second setup the exchange's storage user cannot list its bucket" >&2; exit 1; }
 archived_before="$(mc ls --recursive local/fbx-journal | grep -vc ' probe$' || true)"
-"${compose[@]}" exec -T postgres psql -U postgres -qc "ALTER DATABASE identity OWNER TO postgres"
-timeout 120 "${compose[@]}" run --rm -T -e "FBX_KEYS_PASSWORD=it's a pass" databases >/dev/null \
-  || { echo "FAIL: the database setup refuses a password with an apostrophe" >&2; exit 1; }
-timeout 60 "${compose[@]}" run --rm -T --no-deps --entrypoint psql -e "PGPASSWORD=it's a pass" databases \
-  -h postgres -U fbx_keys -d identity -tAc "SELECT 1" >/dev/null \
-  || { echo "FAIL: fbx_keys cannot sign in with the apostrophe password the setup gave it" >&2; exit 1; }
-timeout 120 "${compose[@]}" run --rm -T databases >/dev/null \
-  || { echo "FAIL: the database setup does not run a second time" >&2; exit 1; }
-owner="$("${compose[@]}" exec -T postgres psql -U postgres -tAc "SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = 'identity'")"
+must "identity could not be given to postgres" pg "ALTER DATABASE identity OWNER TO postgres"
+must "the database setup refuses a password with an apostrophe" \
+  timeout 120 "${compose[@]}" run --rm -T -e "FBX_KEYS_PASSWORD=it's a pass" databases
+must "fbx_keys cannot sign in with the apostrophe password the setup gave it" \
+  timeout 60 "${compose[@]}" run --rm -T --no-deps --entrypoint psql -e "PGPASSWORD=it's a pass" databases \
+  -h postgres -U fbx_keys -d identity -tAc "SELECT 1"
+must "the database setup does not run a second time" timeout 120 "${compose[@]}" run --rm -T databases
+owner="$(pg "SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = 'identity'")"
 [ "$owner" = fbx_keys ] || { echo "FAIL: a second database setup left identity owned by $owner" >&2; exit 1; }
-echo "PASS: the bucket keeps every object in compliance mode for 1 day, so even the storage root cannot delete a version; the exchange's user can use it, and is denied making a bucket or reading another; a second storage setup strips a broader policy without removing the user and refuses a user in a group; the database setup makes fbx_keys in one transaction, takes any password, and gives identity back to it on a second run"
+echo "PASS: the bucket keeps every object in compliance mode for 1 day, so even the storage root cannot delete a version; the exchange's user can use it, and is denied making a bucket or reading another; a second storage setup strips a broader policy without removing the user (its service account survives), and refuses a user in a group before touching its secret; the database setup makes fbx_keys in one transaction, takes any password, and gives identity back to it on a second run"
 
 feed_rc=0
-feed="$("${compose[@]}" run --rm --no-deps -T exchange check-feed 2>"$work/feed.err")" || feed_rc=$?
+feed="$(timeout 120 "${compose[@]}" run --rm --no-deps -T exchange check-feed 2>"$work/feed.err")" || feed_rc=$?
 why="$(grep '^fbx-exchange:' "$work/feed.err" || true)"
 case "$feed_rc" in
   0) echo "PASS: the image reads the live Coinbase ticker over verified TLS, and the quote passes rule 3 on the host's clock: $feed" ;;
@@ -191,7 +210,8 @@ case "$feed_rc" in
 esac
 
 reading=""
-for _ in $(seq 1 120); do
+end=$((SECONDS + 120))
+while [ "$SECONDS" -lt "$end" ]; do
   if reading="$(timeout 20 "${compose[@]}" exec -T exchange /usr/local/bin/fbx-chronyc -n -c tracking 2>"$work/chrony.err")" \
     && [ "$(tr -cd , <<<"$reading" | wc -c)" = 13 ]; then
     break
@@ -209,22 +229,27 @@ if timeout 20 "${compose[@]}" exec -T minio getent hosts chrony >/dev/null 2>&1;
 fi
 echo "PASS: the image's chronyc reads the chrony container over the clock network, which only the exchange (and the front, in its network namespace) shares, and which takes monitoring commands only (a configuration command is not authorised); minio resolves postgres but not chrony. The serving checks below use a fixed trusted chrony line, so they do not prove a live clock is trusted: that is the AWS certification environment's job (timing phase 1c)"
 
-front_id="$("${compose[@]}" ps -q front)"
-front="$(docker inspect --format '{{.Config.User}} {{.HostConfig.CapDrop}} {{.HostConfig.CapAdd}} {{.HostConfig.ReadonlyRootfs}}' "$front_id")"
-[ "$front" = "65532:65532 [ALL] [] true" ] \
+front_id="$(timeout 30 "${compose[@]}" ps -q front)"
+front="$(timeout 30 docker inspect --format '{{.Config.User}} {{.HostConfig.CapDrop}} {{.HostConfig.CapAdd}} {{.HostConfig.ReadonlyRootfs}} {{.HostConfig.SecurityOpt}}' "$front_id")"
+[ "$front" = "65532:65532 [ALL] [] true [no-new-privileges:true]" ] \
   || { echo "FAIL: the front is not non-root, capability-free and read-only: $front" >&2; exit 1; }
-bindings="$(docker inspect --format '{{range $p, $b := .HostConfig.PortBindings}}{{range $b}}{{.HostIp}} {{end}}{{end}}' "$exchange_id")"
-[ "$bindings" = "127.0.0.1 " ] || { echo "FAIL: a published port is not on loopback alone: $bindings" >&2; exit 1; }
+bindings=""
+for id_ in $(timeout 30 "${compose[@]}" ps -a -q); do
+  bindings+="$(timeout 30 docker inspect --format '{{range $p, $b := .HostConfig.PortBindings}}{{range $b}}{{.HostIp}} {{end}}{{end}}' "$id_")"
+done
+[ "$bindings" = "127.0.0.1 " ] || { echo "FAIL: the stack's published ports are not one, on loopback: '$bindings'" >&2; exit 1; }
 
 status=""
-for _ in $(seq 1 120); do
+end=$((SECONDS + 120))
+while [ "$SECONDS" -lt "$end" ]; do
   status="$(curl -s --connect-timeout 2 --max-time 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port/v1/markets" || true)"
   [ "$status" = 200 ] && break
   sleep 1
 done
 [ "$status" = 200 ] || { echo "FAIL: on a trusted clock line /v1/markets answered '$status'" >&2; exit 1; }
 seals=0
-for _ in $(seq 1 60); do
+end=$((SECONDS + 60))
+while [ "$SECONDS" -lt "$end" ]; do
   seals="$(journal "SELECT count(*) FROM journal WHERE line LIKE '%\"kind\":\"seal\"%'")"
   [ "$seals" -ge 1 ] && break
   sleep 1
@@ -234,7 +259,8 @@ faucet="$(curl -s --connect-timeout 2 --max-time 5 -o /dev/null -w '%{http_code}
 [ "$faucet" = 401 ] || { echo "FAIL: a local stack should have the faucet, but an unsigned claim answered '$faucet'" >&2; exit 1; }
 echo "PASS: on a trusted clock line the front (non-root, no capabilities, read-only, on loopback alone) answers, the server seals ($seals batches), and the local stack has the faucet"
 segments=0
-for _ in $(seq 1 60); do
+end=$((SECONDS + 60))
+while [ "$SECONDS" -lt "$end" ]; do
   segments="$(mc ls --recursive local/fbx-journal | grep -vc ' probe$' || true)"
   [ "$segments" -gt "$archived_before" ] && break
   sleep 1
