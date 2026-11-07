@@ -190,21 +190,15 @@ async fn open_two(writer: &mut Writer, at: u64) {
     }
 }
 
-fn allowed(paths: &[&str], op: Op) -> Vec<Duration> {
-    let mut out = vec![Duration::ZERO];
-    for path in PATHS.iter().filter(|p| paths.contains(&p.name)) {
-        for step in path.steps.iter().filter(|s| s.op == op) {
-            out.push(threshold(step.threshold, LEASE));
-        }
-    }
-    out
-}
+const U: Threshold = Threshold::Unit;
+const C: Threshold = Threshold::Commit;
 
-fn assert_checked(events: &[Event], paths: &[&str], needs: &[Op]) {
+fn assert_checked(events: &[Event], paths: &[&str], expected: &[(Threshold, Op)]) {
     assert!(
         matches!(events.first(), Some(Event::Check { .. })),
         "{paths:?} starts with a check: {events:?}"
     );
+    let mut actual = Vec::new();
     for (i, event) in events.iter().enumerate() {
         let Event::Op(op) = event else {
             continue;
@@ -213,15 +207,23 @@ fn assert_checked(events: &[Event], paths: &[&str], needs: &[Op]) {
         let Some(Event::Check { threshold: t, .. }) = before else {
             panic!("{paths:?}: {op:?} at {i} has no check right before it: {events:?}");
         };
-        assert!(
-            allowed(paths, *op).contains(t),
-            "{paths:?}: {op:?} at {i} was checked at {t:?}, not a threshold fbx-budget lists for it: {events:?}"
-        );
+        actual.push((*t, *op));
     }
-    for op in needs {
+    let want: Vec<(Duration, Op)> = expected
+        .iter()
+        .map(|(kind, op)| (threshold(*kind, LEASE), *op))
+        .collect();
+    assert_eq!(
+        actual, want,
+        "{paths:?}: each operation and the threshold of the check right before it"
+    );
+    for (kind, op) in expected {
         assert!(
-            events.contains(&Event::Op(*op)),
-            "{paths:?} ran no {op:?}, so the case proves nothing about it: {events:?}"
+            PATHS
+                .iter()
+                .filter(|p| paths.contains(&p.name))
+                .any(|p| p.steps.iter().any(|s| s.threshold == *kind && s.op == *op)),
+            "{paths:?}: fbx-budget models no step {kind:?} {op:?}"
         );
     }
 }
@@ -240,11 +242,11 @@ async fn a_request_and_its_finals_read_are_checked_at_a_third() {
         )
         .await
         .expect("a place");
-    assert_checked(&w.trace.events(), &["request"], &[Op::Statement]);
+    assert_checked(&w.trace.events(), &["request"], &[(C, Op::Statement)]);
     writer.archive().await.expect("archived");
     w.trace.clear();
     writer.finals_since(1).await.expect("finals");
-    assert_checked(&w.trace.events(), &["finals"], &[Op::Statement]);
+    assert_checked(&w.trace.events(), &["finals"], &[(C, Op::Statement)]);
 }
 
 #[tokio::test]
@@ -270,7 +272,16 @@ async fn an_archive_step_checks_before_every_statement_and_put() {
     assert_checked(
         &w.trace.events(),
         &["archive"],
-        &[Op::Statement, Op::BucketPut],
+        &[
+            (U, Op::Statement),
+            (U, Op::Statement),
+            (U, Op::BucketPut),
+            (U, Op::Statement),
+            (U, Op::Statement),
+            (U, Op::Statement),
+            (U, Op::Statement),
+            (U, Op::BucketPut),
+        ],
     );
 }
 
@@ -287,7 +298,7 @@ async fn a_snapshot_puts_at_a_tenth_and_commits_at_a_third() {
     assert_checked(
         &w.trace.events(),
         &["snapshot"],
-        &[Op::BucketPut, Op::Statement],
+        &[(U, Op::BucketPut), (C, Op::Statement)],
     );
 }
 
@@ -328,26 +339,18 @@ async fn a_start_from_a_sealed_snapshot_checks_every_read_get_and_its_outcome_co
         second.restored_from().is_some(),
         "it started from the snapshot"
     );
-    assert_checked(
-        &w.trace.events(),
-        &["start", "reconcile"],
-        &[Op::Statement, Op::BucketGet],
-    );
-    let commit = threshold(Threshold::Commit, LEASE);
-    let commits_at_a_third = w
-        .trace
-        .events()
-        .windows(2)
-        .filter(|pair| {
-            matches!(pair.first(), Some(Event::Check { threshold: t, .. }) if *t == commit)
-                && pair.get(1) == Some(&Event::Op(Op::Statement))
-        })
-        .count();
-    assert!(
-        commits_at_a_third >= 1,
-        "the outcome the sealed book owes is committed after a check at a third: {:?}",
-        w.trace.events()
-    );
+    let segment = [(U, Op::Statement), (U, Op::BucketGet)];
+    let mut expected = vec![
+        (U, Op::Statement),
+        (U, Op::BucketGet),
+        (U, Op::Statement),
+        (U, Op::Statement),
+    ];
+    for _ in 0..4 {
+        expected.extend(segment);
+    }
+    expected.push((C, Op::Statement));
+    assert_checked(&w.trace.events(), &["start", "reconcile"], &expected);
 }
 
 #[tokio::test]
@@ -381,11 +384,17 @@ async fn a_seal_and_a_catch_up_through_the_service_check_the_chrony_read_and_eve
     }));
     w.trace.clear();
     service.step().await.expect("a due seal");
-    assert_checked(
-        &w.trace.events(),
-        &["seal", "archive"],
-        &[Op::ChronyRead, Op::Statement],
-    );
+    let archive = [
+        (U, Op::Statement),
+        (U, Op::Statement),
+        (U, Op::Statement),
+        (U, Op::Statement),
+        (U, Op::Statement),
+        (U, Op::BucketPut),
+    ];
+    let mut expected = vec![(C, Op::ChronyRead), (C, Op::Statement), (C, Op::Statement)];
+    expected.extend(archive);
+    assert_checked(&w.trace.events(), &["seal", "archive"], &expected);
     clock.clock.set_health(ClockHealth {
         synced: false,
         ..HEALTHY
@@ -400,11 +409,14 @@ async fn a_seal_and_a_catch_up_through_the_service_check_the_chrony_read_and_eve
     }));
     w.trace.clear();
     service.step().await.expect("a catch-up");
-    assert_checked(
-        &w.trace.events(),
-        &["seal", "archive"],
-        &[Op::ChronyRead, Op::Statement],
-    );
+    let mut expected = vec![
+        (C, Op::Statement),
+        (C, Op::Statement),
+        (C, Op::ChronyRead),
+        (C, Op::Statement),
+    ];
+    expected.extend(archive);
+    assert_checked(&w.trace.events(), &["seal", "archive"], &expected);
 }
 
 #[tokio::test]
@@ -433,17 +445,10 @@ async fn the_archiver_renews_from_the_writers_real_last_renewal() {
 async fn a_start_on_an_empty_journal_checks_its_read_and_its_launch() {
     let w = world(true).await;
     let _writer = writer(&w, T0).await;
-    assert_checked(&w.trace.events(), &["start", "reconcile"], &[Op::Statement]);
-    let statements = w
-        .trace
-        .events()
-        .iter()
-        .filter(|e| **e == Event::Op(Op::Statement))
-        .count();
-    assert!(
-        statements >= 3,
-        "the snapshot lookup, the records read and the launch append each ran: {:?}",
-        w.trace.events()
+    assert_checked(
+        &w.trace.events(),
+        &["start", "reconcile"],
+        &[(U, Op::Statement); 4],
     );
 }
 
@@ -464,6 +469,34 @@ async fn a_start_that_replays_with_no_snapshot_checks_the_replay_read() {
     assert_checked(
         &w.trace.events(),
         &["start", "reconcile"],
-        &[Op::Statement, Op::BucketGet],
+        &[
+            (U, Op::Statement),
+            (U, Op::Statement),
+            (U, Op::Statement),
+            (U, Op::Statement),
+            (U, Op::BucketGet),
+        ],
+    );
+}
+
+#[tokio::test]
+async fn the_archiver_does_not_renew_when_the_writer_just_did() {
+    let w = world(true).await;
+    let mut writer = writer(&w, T0).await;
+    open_two(&mut writer, T0).await;
+    tokio::time::pause();
+    tokio::time::advance(LEASE / 3 + Duration::from_millis(10)).await;
+    tokio::time::resume();
+    writer.renew().await.expect("renewed");
+    w.trace.clear();
+    writer.archive().await.expect("archived");
+    let events = w.trace.events();
+    assert_eq!(
+        events.first(),
+        Some(&Event::Check {
+            threshold: threshold(Threshold::Unit, LEASE),
+            renewed: false,
+        }),
+        "right after the writer's renewal, the archive's first check does not renew, whatever time passed before it: {events:?}"
     );
 }
