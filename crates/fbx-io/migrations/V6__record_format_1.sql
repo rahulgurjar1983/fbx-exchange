@@ -1,5 +1,3 @@
-INSERT INTO public.record_kind (kind) VALUES ('book_listed'), ('fee_released');
-
 ALTER TABLE public.journal ADD COLUMN kind text GENERATED ALWAYS AS ((line::jsonb) ->> 'kind') STORED;
 
 CREATE INDEX journal_kind_seq ON public.journal (kind, seq);
@@ -16,6 +14,7 @@ DECLARE
     pv bytea;
     k text;
     h bytea;
+    t timestamptz;
 BEGIN
     PERFORM public.fbx_check_lease(p_epoch);
     SELECT * INTO tail FROM public.journal ORDER BY seq DESC LIMIT 1;
@@ -30,7 +29,7 @@ BEGIN
         IF jsonb_typeof(j) IS DISTINCT FROM 'object'
             OR (SELECT array_agg(key ORDER BY key) FROM jsonb_object_keys(j) AS key)
                IS DISTINCT FROM ARRAY['account', 'body', 'fmt', 'gen', 'kind', 'prev', 'seq', 'time']
-            OR line !~ '^\{"account":(null|"[0-9a-f]{32}"),"body":\{.*\},"fmt":1,"gen":"[0-9a-f]{32}","kind":"[a-z_]+","prev":"[0-9a-f]{64}","seq":[1-9][0-9]{0,15},"time":"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}Z"\}$'
+            OR line !~ '^\{"account":(null|"[0-9a-f]{32}"),"body":\{.*\},"fmt":1,"gen":"[0-9a-f]{32}","kind":"[a-z_]+","prev":"[0-9a-f]{64}","seq":[1-9][0-9]{0,15},"time":"[0-9]{4}-[0-9]{2}-[0-9]{2}T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]\.[0-9]{6}Z"\}$'
             OR jsonb_typeof(j->'fmt') IS DISTINCT FROM 'number'
             OR j->>'fmt' IS DISTINCT FROM '1'
             OR NOT (jsonb_typeof(j->'account') = 'null'
@@ -44,6 +43,17 @@ BEGIN
             OR coalesce(j->>'time', '') !~ '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$'
             OR NOT EXISTS (SELECT 1 FROM public.record_kind rk WHERE rk.kind = coalesce(k, '')) THEN
             RAISE EXCEPTION 'chain break: a line is not a journal record' USING ERRCODE = 'FB003';
+        END IF;
+        BEGIN
+            t := (j->>'time')::timestamptz;
+        EXCEPTION WHEN others THEN
+            RAISE EXCEPTION 'chain break: a line''s time is not a real instant' USING ERRCODE = 'FB003';
+        END;
+        IF t < timestamptz '1970-01-01T00:00:00Z' THEN
+            RAISE EXCEPTION 'chain break: a line''s time is before 1970' USING ERRCODE = 'FB003';
+        END IF;
+        IF k IN ('launch', 'region_loss_recovery') AND jsonb_typeof(j->'account') <> 'null' THEN
+            RAISE EXCEPTION 'chain break: a generation''s first record concerns no account' USING ERRCODE = 'FB003';
         END IF;
         s := (j->>'seq')::bigint;
         g := decode(j->>'gen', 'hex');
