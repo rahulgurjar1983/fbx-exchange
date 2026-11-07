@@ -4,6 +4,8 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 DURATION = re.compile(r"Duration::(?:from_(?:nanos|micros|millis|secs|mins|hours)|new)\(\s*[0-9]")
+DURATION_STRING = re.compile(r"""["'][0-9]+\s*(?:ms|s|min|h)["']""")
+MS_DEFAULT = re.compile(r'"FBX_[A-Z_]*_MS"\s*,\s*"[0-9]+"')
 UNIT_CONST = re.compile(r"\bconst\s+([A-Z0-9_]*(?:_NS|_MICROS|_MILLIS|_SECS|_MS))\s*:[^=]*=\s*[0-9]")
 CALENDAR = {
     "DAY_MICROS": "a UTC day, a calendar unit, not a timing",
@@ -23,7 +25,7 @@ def scan(root):
             m = UNIT_CONST.search(line)
             if m and m.group(1) in CALENDAR:
                 continue
-            if DURATION.search(line) or m:
+            if DURATION.search(line) or m or DURATION_STRING.search(line) or MS_DEFAULT.search(line):
                 found.append(f"{path.relative_to(root)}:{n}: {line.strip()}")
     return found
 
