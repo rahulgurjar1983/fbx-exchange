@@ -998,6 +998,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "fbx-budget"
+version = "0.1.0"
+
+[[package]]
 name = "fbx-core"
 version = "0.1.0"
 dependencies = [
