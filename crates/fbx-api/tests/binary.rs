@@ -1000,3 +1000,35 @@ async fn a_database_that_falls_silent_after_its_handshake_stops_the_start_naming
         );
     }
 }
+
+#[tokio::test]
+async fn a_server_that_cannot_listen_takes_no_lease_and_writes_nothing() {
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+    let listen = taken.local_addr().expect("an address").to_string();
+    let mut x = exchange_with(SYNCED, &[("FBX_LISTEN", listen.as_str())]).await;
+    let stderr = x.exit().await;
+    assert!(stderr.contains("FBX_LISTEN"), "{stderr}");
+    let (_, rest) = x.journal_url.rsplit_once('@').expect("credentials");
+    let (_, database) = rest.split_once('/').expect("a database");
+    let (prefix, _) = env("FBX_TEST_DATABASE_URL")
+        .rsplit_once('/')
+        .map(|(p, d)| (p.to_owned(), d.to_owned()))
+        .expect("a URL with a database");
+    let admin = connect(&format!("{prefix}/{database}")).await;
+    let lease = admin
+        .query_one("SELECT epoch, holder FROM lease", &[])
+        .await
+        .expect("the lease row");
+    assert_eq!(
+        (lease.get::<_, i64>(0), lease.get::<_, String>(1)),
+        (0, String::new()),
+        "a process that cannot serve never takes the lease"
+    );
+    let records: i64 = admin
+        .query_one("SELECT count(*) FROM journal", &[])
+        .await
+        .expect("a count")
+        .get(0);
+    assert_eq!(records, 0, "nor writes a launch");
+    drop(taken);
+}

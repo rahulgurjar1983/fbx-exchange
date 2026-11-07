@@ -453,7 +453,51 @@ async fn s3_client(path_style: bool, lease: Duration) -> aws_sdk_s3::Client {
 
 #[cfg(test)]
 mod tests {
-    use super::{CHRONY_EVERY, READING_MAX_AGE};
+    use super::{CHRONY_EVERY, READING_MAX_AGE, connect};
+
+    #[tokio::test]
+    async fn a_session_opened_as_the_writer_role_lives_through_a_statement_past_its_role_bound() {
+        let base = std::env::var("FBX_TEST_DATABASE_URL")
+            .expect("FBX_TEST_DATABASE_URL: run `env=$(check/test_env.sh) && eval \"$env\"` first");
+        let tag: u64 = rand::random();
+        let (admin, connection) = tokio_postgres::connect(&base, tokio_postgres::NoTls)
+            .await
+            .expect("the test database");
+        tokio::spawn(connection);
+        let name = format!("fbx_main_{tag:016x}");
+        admin
+            .batch_execute(&format!("CREATE DATABASE {name}"))
+            .await
+            .expect("a database");
+        let (prefix, _) = base.rsplit_once('/').expect("a URL with a database");
+        let (mut db, connection) =
+            tokio_postgres::connect(&format!("{prefix}/{name}"), tokio_postgres::NoTls)
+                .await
+                .expect("the new database");
+        tokio::spawn(connection);
+        let role = format!("fbx_writer_{tag:016x}");
+        fbx_io::install(&mut db, &role, "pw")
+            .await
+            .expect("install");
+        let (scheme, rest) = prefix.split_once("://").expect("a URL");
+        let (_, host) = rest.split_once('@').expect("credentials");
+        let url = format!("{scheme}://{role}:pw@{host}/{name}");
+        let mut watched = tokio::task::JoinSet::new();
+        let client = connect(&url, "FBX_JOURNAL_URL", &mut watched)
+            .await
+            .expect("connected");
+        client.batch_execute("SELECT pg_sleep(2.5)").await.expect(
+            "a read the API bounds at 2.5 s is not ended by the role's 2 s transaction bound",
+        );
+        client
+            .batch_execute("SELECT 1")
+            .await
+            .expect("the session is still open");
+        assert!(
+            watched.try_join_next().is_none(),
+            "the connection did not end"
+        );
+    }
 
     #[test]
     fn a_reading_outlives_the_longest_gap_between_two_reads() {
