@@ -45,6 +45,19 @@ if python3 "$work/tree/check/timing_literals.py" "$work/tree" >/dev/null 2>&1; t
   echo "FAIL: the literal check passed a timing after a test module holding a brace in a string" >&2
   exit 1
 fi
+for body in \
+  '#[cfg(test)]\nmod tests {\n    /* { */\n}\n\nfn real() {\n    let a = Duration::from_millis(5);\n}' \
+  '#[cfg(test)]\nmod tests {\n    const F: &str = r#"\n{\n"#;\n}\n\nfn real() {\n    let a = Duration::from_millis(5);\n}' \
+  '/*\n#[cfg(test)]\nmod tests {\n*/\nfn real() {\n    let a = Duration::from_millis(5);\n}\n'; do
+  plant "$(printf "$body")"
+  if python3 "$work/tree/check/timing_literals.py" "$work/tree" >/dev/null 2>&1; then
+    echo "FAIL: the literal check passed a timing hidden by a comment or raw string: $body" >&2
+    exit 1
+  fi
+done
+plant "$(printf '#[cfg(test)]\nmod tests {\n    /* } */\n    fn t() {\n        let a = Duration::from_millis(5);\n    }\n}')"
+python3 "$work/tree/check/timing_literals.py" "$work/tree" >/dev/null \
+  || { echo "FAIL: the literal check refused a test module with a brace in a comment" >&2; exit 1; }
 plant 'let a = fbx_budget::TICK;'
 python3 "$work/tree/check/timing_literals.py" "$work/tree" >/dev/null \
   || { echo "FAIL: the literal check refused a tree with no timing literal" >&2; exit 1; }
