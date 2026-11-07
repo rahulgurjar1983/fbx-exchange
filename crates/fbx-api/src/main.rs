@@ -43,11 +43,15 @@
 //! chrony or feed follower stops or the key store's or API journal's connection is lost, naming it.
 //!
 //! `fbx-exchange check-feed` fetches the reference feed once, from `FBX_FEED_URL` and
-//! `FBX_FEED_CA` as above, and prints the mid in ticks and the feed's time, or fails.
+//! `FBX_FEED_CA` as above, and prints the mid in ticks and the feed's time. It exits 2 when it
+//! read a quote the server would not use (spec 1 rule 3), and 1, naming the cause, when it could
+//! not read one.
 //!
-//! `fbx-exchange install` sets up a new shard once, and changes nothing if it is set up already:
-//! it runs the journal migrations, makes the writer role, and makes the bucket with S3 Object Lock
-//! in compliance mode. It reads `FBX_ADMIN_URL` (the journal database as its owner),
+//! `fbx-exchange install` sets up a shard, and can run again: each run applies the journal
+//! migrations not yet applied, makes the writer role or brings the one it made before up to date
+//! (its password included), and makes the bucket with S3 Object Lock in compliance mode. It
+//! refuses a writer role it did not make, an existing bucket whose default retention is not
+//! compliance for the days given, and a bucket it cannot read. It reads `FBX_ADMIN_URL` (the journal database as its owner),
 //! `FBX_WRITER_ROLE`, `FBX_WRITER_PASSWORD_FILE`, `FBX_BUCKET` and `FBX_RETENTION_DAYS`, with
 //! `FBX_S3_PATH_STYLE` and the AWS SDK's own settings as above.
 
@@ -60,8 +64,8 @@ use aws_sdk_s3::config::BehaviorVersion;
 use fbx_api::http::{App, AppConfig, TrustedHop};
 use fbx_api::keys::{Keys, MasterKey};
 use fbx_api::{
-    COINBASE_TICKER, ChronyError, Clock, Coinbase, FixedFeed, ServiceConfig, SystemClock,
-    read_chronyc,
+    COINBASE_TICKER, ChronyError, Clock, ClockHealth, Coinbase, FixedFeed, ServiceConfig,
+    SystemClock, read_chronyc,
 };
 use fbx_io::{JournalDb, SegmentStore};
 use fbx_journal::Generation;
@@ -81,18 +85,19 @@ const LEASE_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(15);
 const FEED_EVERY: Duration = Duration::from_secs(1);
 const LAUNCH_WAIT_LOG: Duration = Duration::from_secs(10);
+const CHECK_FEED_NOT_USABLE: u8 = 2;
 
 #[tokio::main]
 async fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     let result = match (args.next().as_deref(), args.next()) {
-        (None, _) => run().await,
-        (Some("install"), None) => install().await,
+        (None, _) => run().await.map(|()| ExitCode::SUCCESS),
+        (Some("install"), None) => install().await.map(|()| ExitCode::SUCCESS),
         (Some("check-feed"), None) => check_feed().await,
         _ => Err("usage: fbx-exchange [install | check-feed]".to_owned()),
     };
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(e) => {
             eprintln!("fbx-exchange: {e}");
             ExitCode::FAILURE
@@ -252,10 +257,26 @@ fn coinbase() -> Result<Coinbase, String> {
     Ok(coinbase)
 }
 
-async fn check_feed() -> Result<(), String> {
+async fn check_feed() -> Result<ExitCode, String> {
     let quote = coinbase()?.fetch().await.map_err(|e| e.to_string())?;
+    let now = SystemClock::with_health(ClockHealth {
+        offset_ns: 0,
+        error_ns: 0,
+        synced: true,
+    })
+    .now();
+    if !FixedFeed::new(None).offer(quote, now) {
+        eprintln!(
+            "fbx-exchange: the feed's quote is not usable: mid {} at {}, read at {}; the server \
+             takes a quote under 10 s old and at most 1 s ahead (spec 1 rule 3)",
+            quote.mid.ticks(),
+            quote.time.get(),
+            now.get()
+        );
+        return Ok(ExitCode::from(CHECK_FEED_NOT_USABLE));
+    }
     println!("mid {} at {}", quote.mid.ticks(), quote.time.get());
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 async fn install() -> Result<(), String> {
@@ -274,6 +295,7 @@ async fn install() -> Result<(), String> {
     if days < 1 {
         return Err("FBX_RETENTION_DAYS must be at least 1".to_owned());
     }
+    let path_style = flag("FBX_S3_PATH_STYLE")?;
     let mut watched = tokio::task::JoinSet::new();
     let mut admin = connect(&admin_url, "FBX_ADMIN_URL", &mut watched).await?;
     let installed = admin
@@ -284,15 +306,17 @@ async fn install() -> Result<(), String> {
         )
         .await
         .map_err(|e| format!("the journal database: {e}"))?;
+    fbx_io::install(&mut admin, &role, &password)
+        .await
+        .map_err(|e| format!("the journal database: {e}"))?;
     if installed.get::<_, bool>(0) && installed.get::<_, bool>(1) {
-        println!("journal: already installed");
+        println!(
+            "journal: already installed; migrations applied, writer role {role} brought up to date"
+        );
     } else {
-        fbx_io::install(&mut admin, &role, &password)
-            .await
-            .map_err(|e| format!("the journal database: {e}"))?;
         println!("journal: installed, writer role {role}");
     }
-    let s3 = s3_client(optional("FBX_S3_PATH_STYLE", "0")? == "1", INSTALL_LEASE).await;
+    let s3 = s3_client(path_style, INSTALL_LEASE).await;
     make_bucket(&s3, &bucket, days).await
 }
 
@@ -301,22 +325,19 @@ async fn make_bucket(s3: &aws_sdk_s3::Client, bucket: &str, days: i32) -> Result
         DefaultRetention, ObjectLockConfiguration, ObjectLockEnabled, ObjectLockRetentionMode,
         ObjectLockRule,
     };
-    if s3.head_bucket().bucket(bucket).send().await.is_ok() {
-        let lock = s3
-            .get_object_lock_configuration()
-            .bucket(bucket)
-            .send()
-            .await
-            .map_err(|e| format!("bucket {bucket}: {e}"))?;
-        let enabled = lock
-            .object_lock_configuration()
-            .and_then(ObjectLockConfiguration::object_lock_enabled)
-            == Some(&ObjectLockEnabled::Enabled);
-        if !enabled {
-            return Err(format!("bucket {bucket} exists without Object Lock"));
+    match s3.head_bucket().bucket(bucket).send().await {
+        Ok(_) => {
+            check_retention(s3, bucket, days).await?;
+            println!("bucket: already installed");
+            return Ok(());
         }
-        println!("bucket: already installed");
-        return Ok(());
+        Err(e) if e.raw_response().map(|r| r.status().as_u16()) == Some(404) => {}
+        Err(e) => {
+            return Err(format!(
+                "bucket {bucket} could not be read: {}",
+                aws_sdk_s3::error::DisplayErrorContext(&e)
+            ));
+        }
     }
     s3.create_bucket()
         .bucket(bucket)
@@ -344,7 +365,39 @@ async fn make_bucket(s3: &aws_sdk_s3::Client, bucket: &str, days: i32) -> Result
         .send()
         .await
         .map_err(|e| format!("bucket {bucket} retention: {e}"))?;
+    check_retention(s3, bucket, days).await?;
     println!("bucket: installed, compliance retention {days} days");
+    Ok(())
+}
+
+async fn check_retention(s3: &aws_sdk_s3::Client, bucket: &str, days: i32) -> Result<(), String> {
+    use aws_sdk_s3::types::{
+        DefaultRetention, ObjectLockConfiguration, ObjectLockEnabled, ObjectLockRetentionMode,
+        ObjectLockRule,
+    };
+    let lock = s3
+        .get_object_lock_configuration()
+        .bucket(bucket)
+        .send()
+        .await
+        .map_err(|e| format!("bucket {bucket}: {e}"))?;
+    let lock = lock.object_lock_configuration();
+    if lock.and_then(ObjectLockConfiguration::object_lock_enabled)
+        != Some(&ObjectLockEnabled::Enabled)
+    {
+        return Err(format!("bucket {bucket} exists without Object Lock"));
+    }
+    let rule = lock
+        .and_then(ObjectLockConfiguration::rule)
+        .and_then(ObjectLockRule::default_retention);
+    let mode = rule.and_then(DefaultRetention::mode);
+    let held = rule.and_then(DefaultRetention::days);
+    if mode != Some(&ObjectLockRetentionMode::Compliance) || held != Some(days) {
+        return Err(format!(
+            "bucket {bucket} has default retention {mode:?} for {held:?} days, not compliance for \
+             {days}; install leaves an existing bucket's retention as it is"
+        ));
+    }
     Ok(())
 }
 
