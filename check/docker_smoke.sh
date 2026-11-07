@@ -135,6 +135,13 @@ for service in exchange install; do
 done
 echo "PASS: the exchange holds only its own credentials (the writer role, the key store role, a bucket-scoped user and master_key, mounted read-only): no journal owner, superuser or storage root; it and install run as the secrets' owner, read-only, with no capabilities"
 
+segment_count() {
+  local listing
+  listing="$(mc ls --recursive local/fbx-journal)" \
+    || { echo "FAIL: MinIO's journal bucket could not be listed" >&2; exit 1; }
+  grep -cE '[0-9a-f]{32}/[0-9]{20}' <<<"$listing" || true
+}
+
 mc() {
   timeout 60 "${compose[@]}" exec -T minio sh -c 'MC_HOST_local="http://$MINIO_ROOT_USER:$MINIO_ROOT_PASSWORD@127.0.0.1:9000" mc "$@"' mc "$@"
 }
@@ -186,7 +193,7 @@ mc admin group rm local fbx-admins fbx-exchange >/dev/null
 must "the storage setup does not run once fbx-exchange is out of the group" timeout 120 "${compose[@]}" run --rm -T storage
 app_mc ls app/fbx-journal >/dev/null \
   || { echo "FAIL: after the second setup the exchange's storage user cannot list its bucket" >&2; exit 1; }
-archived_before="$(mc ls --recursive local/fbx-journal | grep -vc ' probe$' || true)"
+archived_before="$(segment_count)"
 must "identity could not be given to postgres" pg "ALTER DATABASE identity OWNER TO postgres"
 must "the database setup refuses a password with an apostrophe" \
   timeout 120 "${compose[@]}" run --rm -T -e "FBX_KEYS_PASSWORD=it's a pass" databases
@@ -227,6 +234,17 @@ timeout 20 "${compose[@]}" exec -T minio getent hosts postgres >/dev/null \
 if timeout 20 "${compose[@]}" exec -T minio getent hosts chrony >/dev/null 2>&1; then
   echo "FAIL: a container off the clock network can reach chrony" >&2; exit 1
 fi
+exchange_id="$(timeout 30 "${compose[@]}" ps -q exchange)"
+chrony_id="$(timeout 30 "${compose[@]}" ps -q chrony)"
+[ -n "$exchange_id" ] && [ -n "$chrony_id" ] || { echo "FAIL: the exchange or chrony container is missing" >&2; exit 1; }
+on_clock=()
+for id in $(timeout 30 "${compose[@]}" ps -q -a); do
+  nets="$(timeout 20 docker inspect --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$id")" \
+    || { echo "FAIL: container $id could not be inspected" >&2; exit 1; }
+  case " $nets " in *" ${project}_clock "*) [ "$id" = "$chrony_id" ] || on_clock+=("$id") ;; esac
+done
+[ "${#on_clock[@]}" = 1 ] && [ "${on_clock[0]}" = "$exchange_id" ] \
+  || { echo "FAIL: the clock network holds ${#on_clock[@]} containers besides chrony, not the exchange alone: ${on_clock[*]}" >&2; exit 1; }
 echo "PASS: the image's chronyc reads the chrony container over the clock network, which only the exchange (and the front, in its network namespace) shares, and which takes monitoring commands only (a configuration command is not authorised); minio resolves postgres but not chrony. The serving checks below use a fixed trusted chrony line, so they do not prove a live clock is trusted: that is the AWS certification environment's job (timing phase 1c)"
 
 front_id="$(timeout 30 "${compose[@]}" ps -q front)"
@@ -261,9 +279,9 @@ echo "PASS: on a trusted clock line the front (non-root, no capabilities, read-o
 segments=0
 end=$((SECONDS + 60))
 while [ "$SECONDS" -lt "$end" ]; do
-  segments="$(mc ls --recursive local/fbx-journal | grep -vc ' probe$' || true)"
+  segments="$(segment_count)"
   [ "$segments" -gt "$archived_before" ] && break
   sleep 1
 done
-[ "$segments" -gt "$archived_before" ] || { echo "FAIL: the exchange archived nothing after the second storage setup ($segments objects, $archived_before before it)" >&2; exit 1; }
-echo "PASS: the exchange archives with its bucket-scoped user, also after a second storage setup ($archived_before objects before it, $segments after)"
+[ "$segments" -gt "$archived_before" ] || { echo "FAIL: the exchange archived nothing after the second storage setup ($segments segments, $archived_before before it)" >&2; exit 1; }
+echo "PASS: the exchange archives with its bucket-scoped user, also after a second storage setup ($archived_before segments before it, $segments after)"
