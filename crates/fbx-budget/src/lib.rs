@@ -127,11 +127,12 @@ pub const fn bucket_put(lease: Duration) -> Duration {
 /// When a lease check renews.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Threshold {
-    /// Before a statement or chrony read on the request and seal paths, and before the finals
-    /// read: once a third of the lease has passed.
+    /// Before a statement or chrony read on the request and seal paths, before the start's
+    /// commit of a restored batch's outcome, and before the finals read: once a third of the lease
+    /// has passed.
     Commit,
-    /// Before every bucket call, and before each statement of the archive, the reconcile and
-    /// the start: once a tenth has passed.
+    /// Before every bucket call, every statement of the archive and the reconcile, and every
+    /// other statement of the start: once a tenth has passed.
     Unit,
 }
 
