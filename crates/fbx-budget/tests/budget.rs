@@ -7,10 +7,11 @@ use fbx_budget::{
     ADDRESS_WINDOW, ANSWER_WAIT, ARCHIVE_EVERY, BLOCKER_GRACE, BUCKET_ATTEMPT_MAX, CHRONY_EVERY,
     CHRONY_PROBE_FOR, CHRONY_READ_BOUND, CLOCK_BOUND, CONNECT_BOUND, DEFAULT_LEASE, FEED_BODY_MAX,
     FEED_EVERY, FEED_FETCH_BOUND, HISTORY_PAGE_MAX, INSTALL_BOUND, INSTALL_LEASE, LAST_CLEAR_AGE,
-    LEASE_CONNECT_BOUND, LOOKUP_BOUND, MAX_LEASE, MIN_LEASE, Op, PATHS, QUOTE_AGE, QUOTE_AHEAD,
-    READING_MAX_AGE, RECORDS_OUTAGE, SAMPLE_EVERY, SIGNED_REQUEST_WINDOW, SKIPS_PER_STEP,
-    SNAPSHOT_EVERY, SNAPSHOT_RETRY, STATEMENT_BOUND, TICK, TRUST_WAIT_LOG, Threshold, WEDGED,
-    bucket_attempt, bucket_call, op_bound, threshold, worst_gap,
+    LEASE_ACQUIRE_BOUND, LEASE_CONNECT_BOUND, LOOKUP_BOUND, MAX_LEASE, MIN_LEASE, Op, PATHS,
+    QUOTE_AGE, QUOTE_AHEAD, READING_MAX_AGE, RECORDS_OUTAGE, SAMPLE_EVERY, SESSION_BOUND,
+    SIGNED_REQUEST_WINDOW, SKIPS_PER_STEP, SNAPSHOT_EVERY, SNAPSHOT_RETRY, STATEMENT_BOUND, Step,
+    TICK, TRUST_WAIT_LOG, Threshold, WEDGED, WRITER_TRANSACTION_BOUND, bucket_attempt, bucket_call,
+    op_bound, threshold, worst_gap,
 };
 
 const fn ms(n: u64) -> Duration {
@@ -62,6 +63,9 @@ fn the_clock_feed_and_io_timings_are_the_spec_values() {
     assert_eq!(INSTALL_BOUND, ms(15_000));
     assert_eq!(INSTALL_LEASE, ms(15_000));
     assert_eq!(BUCKET_ATTEMPT_MAX, ms(3_000));
+    assert_eq!(WRITER_TRANSACTION_BOUND, ms(2_000));
+    assert_eq!(LEASE_ACQUIRE_BOUND, ms(8_000));
+    assert_eq!(SESSION_BOUND, ms(5_000));
 }
 
 #[test]
@@ -87,38 +91,58 @@ fn a_commit_checks_at_a_third_and_a_unit_at_a_tenth() {
 }
 
 #[test]
-fn each_operation_has_its_bound() {
-    assert_eq!(op_bound(Op::Statement, ms(10_000)), STATEMENT_BOUND);
-    assert_eq!(op_bound(Op::ChronyRead, ms(10_000)), CHRONY_READ_BOUND);
-    assert_eq!(op_bound(Op::BucketCall, ms(10_000)), ms(2_500));
-    assert_eq!(op_bound(Op::BucketCall, ms(20_000)), ms(5_000));
+fn a_statement_outlasts_the_writer_roles_own_bound() {
+    assert!(STATEMENT_BOUND > WRITER_TRANSACTION_BOUND);
 }
 
 #[test]
-fn the_worst_gap_is_the_threshold_the_longest_operation_and_the_renewal() {
+fn a_get_is_a_call_and_its_body_read_and_a_put_a_call_and_the_get_after_a_412() {
+    assert_eq!(op_bound(Op::Statement, ms(10_000)), STATEMENT_BOUND);
+    assert_eq!(op_bound(Op::ChronyRead, ms(10_000)), CHRONY_READ_BOUND);
+    assert_eq!(op_bound(Op::BucketGet, ms(10_000)), ms(3_750));
+    assert_eq!(op_bound(Op::BucketPut, ms(10_000)), ms(6_250));
+    assert_eq!(op_bound(Op::BucketGet, ms(40_000)), ms(13_000));
+    assert_eq!(op_bound(Op::BucketPut, ms(40_000)), ms(23_000));
+}
+
+const fn step(threshold: Threshold, op: Op) -> Step {
+    Step { threshold, op }
+}
+
+#[test]
+fn the_worst_gap_is_the_worst_threshold_and_operation_then_the_renewal() {
     let lease = ms(10_000);
     assert_eq!(
-        worst_gap(Threshold::Commit, &[Op::Statement, Op::ChronyRead], lease),
+        worst_gap(
+            &[
+                step(Threshold::Commit, Op::Statement),
+                step(Threshold::Commit, Op::ChronyRead)
+            ],
+            lease
+        ),
         Duration::new(3, 333_333_333) + ms(2_500) + ms(2_500)
     );
     assert_eq!(
         worst_gap(
-            Threshold::Unit,
-            &[Op::Statement, Op::BucketCall],
-            ms(20_000)
+            &[
+                step(Threshold::Unit, Op::BucketPut),
+                step(Threshold::Commit, Op::Statement)
+            ],
+            lease
         ),
-        ms(2_000) + ms(5_000) + ms(2_500)
+        ms(1_000) + ms(6_250) + ms(2_500),
+        "the put at a tenth outweighs the commit at a third"
     );
     assert_eq!(
-        worst_gap(Threshold::Unit, &[], lease),
-        ms(1_000) + ms(2_500),
+        worst_gap(&[], lease),
+        ms(2_500),
         "a path with no operation still renews"
     );
 }
 
 #[test]
-fn a_gap_can_exceed_a_lease_so_the_check_below_is_not_vacuous() {
-    assert!(worst_gap(Threshold::Commit, &[Op::BucketCall], ms(5_000)) > ms(5_000));
+fn a_snapshot_put_at_the_commit_third_would_outlast_the_floor_lease() {
+    assert!(worst_gap(&[step(Threshold::Commit, Op::BucketPut)], MIN_LEASE) > MIN_LEASE);
 }
 
 #[test]
@@ -138,10 +162,21 @@ fn the_lease_held_paths_are_all_modelled() {
     );
     for path in PATHS {
         assert!(
-            !path.ops.is_empty(),
+            !path.steps.is_empty(),
             "{} runs at least one operation",
             path.name
         );
+    }
+}
+
+#[test]
+fn every_bucket_call_is_checked_at_the_unit_threshold() {
+    for path in PATHS {
+        for s in path.steps {
+            if matches!(s.op, Op::BucketGet | Op::BucketPut) {
+                assert_eq!(s.threshold, Threshold::Unit, "{}: {s:?}", path.name);
+            }
+        }
     }
 }
 
@@ -150,7 +185,7 @@ fn every_path_fits_in_every_allowed_lease() {
     let mut lease = MIN_LEASE;
     while lease <= MAX_LEASE {
         for path in PATHS {
-            let gap = worst_gap(path.threshold, path.ops, lease);
+            let gap = worst_gap(path.steps, lease);
             assert!(
                 gap < lease,
                 "{}: a gap of {gap:?} outlasts a lease of {lease:?}",
@@ -161,17 +196,14 @@ fn every_path_fits_in_every_allowed_lease() {
     }
 }
 
+fn gap(name: &str) -> Duration {
+    let path = PATHS.iter().find(|p| p.name == name).expect("the path");
+    worst_gap(path.steps, MIN_LEASE)
+}
+
 #[test]
-fn the_seal_path_at_the_floor_leaves_over_a_second() {
-    let seal = PATHS
-        .iter()
-        .find(|p| p.name == "seal")
-        .expect("the seal path");
-    let gap = worst_gap(seal.threshold, seal.ops, MIN_LEASE);
-    assert!(
-        MIN_LEASE
-            .checked_sub(gap)
-            .is_some_and(|left| left > ms(1_000)),
-        "{gap:?}"
-    );
+fn at_the_floor_the_archive_gap_is_9_75_s_and_the_seal_gap_8_33_s() {
+    assert_eq!(gap("archive"), ms(9_750));
+    assert_eq!(gap("snapshot"), ms(9_750));
+    assert_eq!(gap("seal"), Duration::new(8, 333_333_333));
 }
