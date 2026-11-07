@@ -13,21 +13,37 @@ CALENDAR = {
 }
 
 
+TEST_MODULE = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{")
+NOISE = re.compile(r"//.*$|\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])'")
+
+
+def test_module_end(lines, attribute):
+    first = attribute
+    while first < len(lines) and lines[first].strip().startswith("#["):
+        first += 1
+    if first >= len(lines) or not TEST_MODULE.match(lines[first]):
+        return attribute
+    depth = 0
+    for n in range(first, len(lines)):
+        code = NOISE.sub("", lines[n])
+        depth += code.count("{") - code.count("}")
+        if depth <= 0:
+            return n + 1
+    return len(lines)
+
+
 def scan(root):
     found = []
     for path in sorted((root / "crates").glob("*/src/**/*.rs")):
         if path.relative_to(root / "crates").parts[0] == "fbx-budget":
             continue
-        skipping, depth, opened = False, 0, False
-        for n, line in enumerate(path.read_text().splitlines(), 1):
-            if line.strip() == "#[cfg(test)]":
-                skipping, depth, opened = True, 0, False
+        lines = path.read_text().splitlines()
+        skip_until = 0
+        for n, line in enumerate(lines, 1):
+            if n <= skip_until:
                 continue
-            if skipping:
-                depth += line.count("{") - line.count("}")
-                opened = opened or "{" in line
-                if opened and depth <= 0:
-                    skipping = False
+            if line.strip() == "#[cfg(test)]":
+                skip_until = test_module_end(lines, n)
                 continue
             m = UNIT_CONST.search(line)
             if m and m.group(1) in CALENDAR:

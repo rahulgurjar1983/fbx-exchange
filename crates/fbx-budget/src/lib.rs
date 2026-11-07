@@ -204,10 +204,13 @@ const GET: Step = step(Threshold::Unit, Op::BucketGet);
 const PUT: Step = step(Threshold::Unit, Op::BucketPut);
 const TRUST: Step = step(Threshold::Unit, Op::ChronyRead);
 
-/// Every path that runs under the writer's lease.
+/// Every path that runs under the writer's lease and can lead to a write.
 ///
 /// A request can seal a passed time and archive its outcome first, so its steps include the
-/// seal's and the archive's; a start that restores a sealed batch commits its outcome.
+/// seal's and the archive's; a start that restores a sealed batch commits its outcome. The writer's
+/// read-only calls (the whole-journal read and the snapshot drill's checks) are not paths here:
+/// their results go to no client and a takeover fences the next write, so a read that outlasts the
+/// lease cannot cause a double write (fbx-exchange spec 2).
 pub const PATHS: &[Path] = &[
     Path {
         name: "request",
