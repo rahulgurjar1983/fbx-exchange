@@ -120,6 +120,7 @@ jobs:
           python3 check/fuzz_unfilled.py
           python3 check/seal_commitment.py
           python3 check/journal_lines.py
+          check/timing_literals_selftest.sh
           python3 check/timing_literals.py
 
   docker-smoke:
