@@ -15,13 +15,11 @@ pub struct ClockHealth {
 }
 
 impl ClockHealth {
-    /// The largest error the writer trusts: 1 ms.
-    pub const MAX_ERROR_NS: u64 = 1_000_000;
-
     /// Whether the clock cannot be trusted: out of sync, or an error above 1 ms.
     #[must_use]
     pub const fn is_fault(&self) -> bool {
-        !self.synced || self.error_ns > Self::MAX_ERROR_NS
+        !self.synced
+            || Duration::from_nanos(self.error_ns).as_nanos() > fbx_budget::CLOCK_BOUND.as_nanos()
     }
 }
 

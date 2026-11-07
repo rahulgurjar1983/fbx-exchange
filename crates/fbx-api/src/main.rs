@@ -76,18 +76,17 @@ use fbx_server::Writer;
 use rand::RngExt;
 use tokio_postgres::NoTls;
 
-const READING_MAX_AGE: Duration = Duration::from_millis(1_500);
-const MIN_LEASE_MS: u64 = 10_000;
-const INSTALL_LEASE: Duration = Duration::from_secs(15);
+const READING_MAX_AGE: Duration = fbx_budget::READING_MAX_AGE;
+const INSTALL_LEASE: Duration = fbx_budget::INSTALL_LEASE;
 const DATABASE_LIMITS: &str =
     "SET statement_timeout = '5s'; SET lock_timeout = '5s'; SET transaction_timeout = '5s'";
-const CHRONY_EVERY: Duration = Duration::from_millis(200);
-const CHRONY_PROBE_FOR: Duration = Duration::from_secs(10);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const LEASE_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-const INSTALL_TIMEOUT: Duration = Duration::from_secs(15);
-const FEED_EVERY: Duration = Duration::from_secs(1);
-const LAUNCH_WAIT_LOG: Duration = Duration::from_secs(10);
+const CHRONY_EVERY: Duration = fbx_budget::CHRONY_EVERY;
+const CHRONY_PROBE_FOR: Duration = fbx_budget::CHRONY_PROBE_FOR;
+const CONNECT_TIMEOUT: Duration = fbx_budget::CONNECT_BOUND;
+const LEASE_CONNECT_TIMEOUT: Duration = fbx_budget::LEASE_CONNECT_BOUND;
+const INSTALL_TIMEOUT: Duration = fbx_budget::INSTALL_BOUND;
+const FEED_EVERY: Duration = fbx_budget::FEED_EVERY;
+const LAUNCH_WAIT_LOG: Duration = fbx_budget::TRUST_WAIT_LOG;
 const CHECK_FEED_NOT_USABLE: u8 = 2;
 const CHECK_FEED_NO_QUOTE: u8 = 3;
 const PRODUCTION_RETENTION_DAYS: i32 = 2557;
@@ -161,11 +160,13 @@ fn positive(name: &str, value: &str) -> Result<u64, String> {
 
 fn lease_ms(value: &str) -> Result<u64, String> {
     let ms = positive("FBX_LEASE_MS", value)?;
-    if ms < MIN_LEASE_MS {
+    let lease = Duration::from_millis(ms);
+    if lease < fbx_budget::MIN_LEASE || lease > fbx_budget::MAX_LEASE {
         return Err(format!(
-            "FBX_LEASE_MS must be at least {MIN_LEASE_MS}: a tenth of the lease, one bucket read \
-             (three eighths of it) and two journal statements (2.5 s each) must fit between two \
-             renewals"
+            "FBX_LEASE_MS must be from {} to {}: fbx-budget proves every path's worst gap between \
+             two renewals fits in a lease in that range",
+            fbx_budget::MIN_LEASE.as_millis(),
+            fbx_budget::MAX_LEASE.as_millis()
         ));
     }
     Ok(ms)
@@ -654,15 +655,12 @@ async fn run() -> Result<(), String> {
 }
 
 fn bucket_attempt(lease: Duration) -> Duration {
-    lease
-        .checked_div(8)
-        .unwrap_or_default()
-        .min(Duration::from_secs(3))
+    fbx_budget::bucket_attempt(lease)
 }
 
 async fn s3_client(path_style: bool, lease: Duration) -> aws_sdk_s3::Client {
     let attempt = bucket_attempt(lease);
-    let call = lease.checked_div(4).unwrap_or_default();
+    let call = fbx_budget::bucket_call(lease);
     let sdk = aws_config::defaults(BehaviorVersion::latest()).load().await;
     aws_sdk_s3::Client::from_conf(
         aws_sdk_s3::config::Builder::from(&sdk)

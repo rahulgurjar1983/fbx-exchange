@@ -9,12 +9,12 @@ use crate::clock::{Clock, ClockHealth};
 use crate::feed::Feed;
 use crate::reference::reference;
 
-const ARCHIVE_EVERY: Duration = Duration::from_millis(250);
-const OUTAGE_AFTER: Duration = Duration::from_secs(5);
-const SAMPLE_EVERY: Duration = Duration::from_mins(1);
-const SNAPSHOT_RETRY: Duration = Duration::from_mins(1);
+const ARCHIVE_EVERY: Duration = fbx_budget::ARCHIVE_EVERY;
+const OUTAGE_AFTER: Duration = fbx_budget::RECORDS_OUTAGE;
+const SAMPLE_EVERY: Duration = fbx_budget::SAMPLE_EVERY;
+const SNAPSHOT_RETRY: Duration = fbx_budget::SNAPSHOT_RETRY;
 const HOUR_MICROS: u64 = 3_600_000_000;
-const SKIPS_PER_STEP: usize = 1_000;
+const SKIPS_PER_STEP: usize = fbx_budget::SKIPS_PER_STEP;
 
 /// The service's settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

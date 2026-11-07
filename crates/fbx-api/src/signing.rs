@@ -3,11 +3,11 @@
 use std::collections::BTreeSet;
 use std::fmt;
 use std::fmt::Write as _;
+use std::time::Duration;
 
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 
-const WINDOW_MILLIS: u64 = 5_000;
 const MAX_NONCE: u64 = (1 << 53) - 1;
 
 /// The signing headers of a request, as sent.
@@ -170,7 +170,7 @@ pub fn precheck(
     if headers.generation != generation {
         return Err(SignError::Generation);
     }
-    if timestamp.abs_diff(now_millis) > WINDOW_MILLIS {
+    if Duration::from_millis(timestamp.abs_diff(now_millis)) > fbx_budget::SIGNED_REQUEST_WINDOW {
         return Err(SignError::Timestamp);
     }
     Ok(key)

@@ -22,12 +22,7 @@ pub const TRANSACTION_TIMEOUT: &str = "2s";
 /// sessions that block it and are older than [`TRANSACTION_TIMEOUT`].
 pub const ACQUIRE_TIMEOUT: &str = "8s";
 
-/// How long a takeover waits for blocking writer transactions before ending them.
-pub const BLOCKER_GRACE: Duration = Duration::from_secs(5);
-/// How long the writer waits for any one journal statement before it gives up: a little over
-/// the writer role's 2 s server bound, so a connection that stops answering is an error rather
-/// than a wait as long as the kernel's.
-pub const STATEMENT_BOUND: Duration = Duration::from_millis(2500);
+pub use fbx_budget::{BLOCKER_GRACE, STATEMENT_BOUND};
 
 async fn bounded<T>(work: impl Future<Output = Result<T, IoError>>) -> Result<T, IoError> {
     tokio::time::timeout(STATEMENT_BOUND, work)
@@ -136,7 +131,7 @@ impl JournalDb {
                 if let Err(e) = end_stale_blockers(&watch, pid).await {
                     return e;
                 }
-                tokio::time::sleep(Duration::from_millis(250)).await;
+                tokio::time::sleep(fbx_budget::ACQUIRE_POLL).await;
             }
         };
         let epoch: i64 = tokio::select! {

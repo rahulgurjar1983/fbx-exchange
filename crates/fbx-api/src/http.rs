@@ -27,10 +27,10 @@ use crate::keys::{Keys, Scope};
 use crate::service::{Refusal, Service, ServiceConfig};
 use crate::signing::{self, Headers, SignError};
 
-const TICK: Duration = Duration::from_millis(50);
-const PAGE_MAX: u64 = 1_000;
-const BUCKETS_BEFORE_SWEEP: usize = 10_000;
-const BUCKETS_MAX: usize = 100_000;
+const TICK: Duration = fbx_budget::TICK;
+const PAGE_MAX: u64 = fbx_budget::HISTORY_PAGE_MAX;
+const BUCKETS_BEFORE_SWEEP: usize = fbx_budget::ADDRESS_BUCKETS_BEFORE_SWEEP;
+const BUCKETS_MAX: usize = fbx_budget::ADDRESS_BUCKETS_MAX;
 /// The query behind an account's history page: its records in a range of positions.
 pub const HISTORY_SQL: &str = "SELECT seq, line FROM journal WHERE seq >= $1 AND seq <= $2 \
     AND (line::jsonb ->> 'account') = $3 ORDER BY seq LIMIT $4";
@@ -38,11 +38,11 @@ pub const HISTORY_SQL: &str = "SELECT seq, line FROM journal WHERE seq >= $1 AND
 pub const RECOVERY_SQL: &str = "SELECT seq, generation FROM journal \
     WHERE (line::jsonb ->> 'kind') = 'region_loss_recovery' \
     AND ((line::jsonb -> 'body' ->> 'parent_seq')::bigint) < $1 ORDER BY seq DESC LIMIT 1";
-const WEDGED: Duration = Duration::from_secs(5);
-const ANSWER_WAIT: Duration = Duration::from_secs(6);
-const SWEEP_EVERY: Duration = Duration::from_secs(1);
+const WEDGED: Duration = fbx_budget::WEDGED;
+const ANSWER_WAIT: Duration = fbx_budget::ANSWER_WAIT;
+const SWEEP_EVERY: Duration = fbx_budget::ADDRESS_SWEEP_EVERY;
 const DAY_MICROS: u64 = 86_400_000_000;
-const LOOKUP_BOUND: Duration = Duration::from_millis(2_500);
+const LOOKUP_BOUND: Duration = fbx_budget::LOOKUP_BOUND;
 
 /// The API's settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -839,7 +839,7 @@ fn take<K: std::hash::Hash + Eq>(
         buckets.swept = now;
         buckets
             .map
-            .retain(|_, b| now.saturating_sub(b.at) < Duration::from_secs(1));
+            .retain(|_, b| now.saturating_sub(b.at) < fbx_budget::ADDRESS_WINDOW);
     }
     if buckets.map.len() >= BUCKETS_MAX && !buckets.map.contains_key(&key) {
         return false;
