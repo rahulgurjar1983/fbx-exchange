@@ -1,0 +1,729 @@
+use std::collections::VecDeque;
+use std::time::Duration;
+
+use fbx_core::Price;
+use fbx_journal::{MAX_JSON_INT, Position, SkipReason, UtcMicros};
+use fbx_server::{Handled, Request, Resume, Writer, WriterError};
+
+use crate::clock::{Clock, ClockHealth};
+use crate::feed::Feed;
+use crate::reference::reference;
+
+const ARCHIVE_EVERY: Duration = Duration::from_millis(250);
+const OUTAGE_AFTER: Duration = Duration::from_secs(5);
+const SAMPLE_EVERY: Duration = Duration::from_mins(1);
+const SNAPSHOT_RETRY: Duration = Duration::from_mins(1);
+const HOUR_MICROS: u64 = 3_600_000_000;
+const SKIPS_PER_STEP: usize = 1_000;
+
+/// The service's settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServiceConfig {
+    /// The seal interval (spec 1 rule 1): seals fall on its multiples of UTC time.
+    pub seal_interval: Duration,
+}
+
+impl ServiceConfig {
+    /// Checks the interval against spec 1 rule 1: from 500 ms to an hour, dividing an hour.
+    ///
+    /// # Errors
+    ///
+    /// Says why an interval is not allowed.
+    pub fn check(&self) -> Result<(), String> {
+        let nanos = self.seal_interval.as_nanos();
+        let hour = u128::from(HOUR_MICROS).saturating_mul(1_000);
+        if !(500_000_000..=hour).contains(&nanos) {
+            return Err(format!(
+                "{:?} is outside 500 ms to 1 hour",
+                self.seal_interval
+            ));
+        }
+        if nanos.checked_rem(1_000) != Some(0) {
+            return Err(format!(
+                "{:?} is not a whole number of microseconds",
+                self.seal_interval
+            ));
+        }
+        if hour.checked_rem(nanos) != Some(0) {
+            return Err(format!("{:?} does not divide an hour", self.seal_interval));
+        }
+        Ok(())
+    }
+}
+
+/// What the on-call needs to see: the last archive and snapshot failures, each cleared by the
+/// next success (spec 1 Records 3).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Status {
+    /// Why the last archive step failed, if it did.
+    pub archive_error: Option<String>,
+    /// Why the last snapshot failed, if it did.
+    pub snapshot_error: Option<String>,
+}
+
+/// Why the service refused a request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    /// The clock cannot be trusted, so new orders and modifies are refused (spec 1 Records 7).
+    Clock,
+    /// Records cannot be archived, so every new request is refused (spec 1 Records 3).
+    RecordsUnavailable,
+    /// The service is still journaling the scheduled times it missed, so no request may join
+    /// a batch yet.
+    Opening,
+    /// The request held a number the journal cannot record.
+    Invalid,
+    /// The writer failed and has stopped.
+    Failed(String),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Reading {
+    wall: UtcMicros,
+    mono: Duration,
+    health: ClockHealth,
+}
+
+impl Reading {
+    fn fault(&self) -> bool {
+        self.health.is_fault()
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Span {
+    reason: SkipReason,
+    from: i128,
+    to: Option<i128>,
+}
+
+impl Span {
+    fn holds(&self, at: i128) -> bool {
+        self.from <= at && self.to.is_none_or(|to| at < to)
+    }
+}
+
+enum Progress {
+    Idle,
+    Done(Reading),
+    Behind,
+}
+
+/// The writer driven on its own clock (spec 1 part 2, "The server loop").
+///
+/// It seals on the UTC schedule with the outcome right after, puts records in the bucket every
+/// 250 ms, journals a clock sample every minute and on every change, refuses work in a clock
+/// fault or a records outage, and snapshots every hour. Every scheduled time is sealed or
+/// journaled as skipped, with the reason that held when the time fell: the writer was not
+/// running, the clock was in a fault, records were out, or the loop was late. Times are placed
+/// on the monotonic clock from the last trusted reading, so a clock that jumps cannot make or
+/// skip times that did not pass, and nothing is scheduled before the clock is first trusted.
+#[derive(Debug)]
+pub struct Service<C, F> {
+    writer: Writer,
+    clock: C,
+    feed: F,
+    config: ServiceConfig,
+    started: Duration,
+    observed: Duration,
+    trusted: Option<(u64, Duration)>,
+    next_seal: Option<u64>,
+    spans: Vec<Span>,
+    status: Status,
+    next_snapshot: Option<u64>,
+    snapshot_retry: Option<Duration>,
+    next_sample: Option<Duration>,
+    fault: Option<bool>,
+    last_archive: Option<Duration>,
+    unarchived: VecDeque<(u64, Duration)>,
+    inherited: Option<u64>,
+    last_stamp: UtcMicros,
+}
+
+impl<C: Clock, F: Feed> Service<C, F> {
+    /// Takes over a started writer. The first time to seal or skip is the next on the schedule
+    /// after the last one the journal shows; after a region-loss recovery it is the first at or
+    /// after the recovery's time, and never at or before that last one; on a new journal it is
+    /// the first at or after the start, which is placed once the clock is trusted. Before any
+    /// time is scheduled, a launch's starting point later than the first trusted reading (a
+    /// launch stamped on a clock running ahead) gives way to that reading; a recovery's never
+    /// does, since nothing before it may be scheduled. Every record
+    /// the service writes in one step or request is stamped no earlier than the one before it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the seal interval is not one spec 1 rule 1 allows ([`ServiceConfig::check`]).
+    #[must_use]
+    pub fn new(writer: Writer, clock: C, feed: F, config: ServiceConfig) -> Self {
+        if let Err(why) = config.check() {
+            panic!("seal interval: {why}");
+        }
+        let interval = interval_micros(config);
+        let mono = clock.monotonic();
+        let mut unarchived = VecDeque::new();
+        let mut inherited = None;
+        if !acknowledges(&writer, writer.head()) {
+            unarchived.push_back((writer.head().seq(), mono));
+            if !writer.launched() && !acknowledges(&writer, writer.found()) {
+                inherited = Some(writer.found().seq());
+            }
+        }
+        let after_last = writer
+            .last_scheduled()
+            .map(|last| ceil_multiple(last.get().saturating_add(1), interval));
+        let next_seal = match writer.resume() {
+            _ if writer.launched() => None,
+            Resume::Fresh => None,
+            Resume::After(_) => after_last,
+            Resume::Recovered(at) | Resume::Launched(at) => {
+                Some(ceil_multiple(at.get(), interval).max(after_last.unwrap_or_default()))
+            }
+        };
+        Self {
+            writer,
+            clock,
+            feed,
+            config,
+            started: mono,
+            observed: mono,
+            trusted: None,
+            next_seal,
+            spans: Vec::new(),
+            status: Status::default(),
+            next_snapshot: None,
+            snapshot_retry: None,
+            next_sample: None,
+            fault: None,
+            last_archive: None,
+            unarchived,
+            inherited,
+            last_stamp: UtcMicros::new(0),
+        }
+    }
+
+    /// Does whatever is due now: the clock check, the times due (at most a thousand missed ones
+    /// a step), a snapshot, the archive step and the lease.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the writer fails and stops; a bucket that cannot be reached is not an error
+    /// here, it becomes a records outage.
+    pub async fn step(&mut self) -> Result<(), WriterError> {
+        self.last_stamp = UtcMicros::new(0);
+        let r = self.read();
+        self.observe(&r);
+        self.sample(&r, true).await?;
+        let (sealed, r) = match self.seal(&r, true).await? {
+            Progress::Done(now) => (true, now),
+            Progress::Idle | Progress::Behind => (false, r),
+        };
+        self.snapshot(&r).await?;
+        let due = self
+            .last_archive
+            .is_none_or(|at| r.mono.saturating_sub(at) >= ARCHIVE_EVERY);
+        if (sealed || due) && !acknowledges(&self.writer, self.writer.head()) {
+            if due {
+                self.last_archive = Some(self.clock.monotonic());
+            }
+            self.archive().await?;
+        }
+        self.writer.keep_lease().await
+    }
+
+    /// Makes one request at the current time against the current reference.
+    ///
+    /// # Errors
+    ///
+    /// Refuses every request in a records outage, new orders and modifies while the clock is in
+    /// a fault (read now, not at the last step), every request but a cancel or cancel-all while
+    /// missed times are still being journaled, numbers the journal cannot hold, and anything once the writer has
+    /// stopped. A scheduled time already passed is sealed first, so a request never joins a
+    /// batch whose time has gone, and its outcome is put in the bucket at once; if that put
+    /// outlasts the next scheduled time, the request waits for the next seal as `Opening` does; the reading taken
+    /// after that seal then decides the request, so
+    /// a fault or outage that began during it refuses the request and the price it cleared at is
+    /// the reference.
+    pub async fn handle(&mut self, request: Request) -> Result<Handled, Refusal> {
+        let failed = |e: WriterError| Refusal::Failed(e.to_string());
+        self.last_stamp = UtcMicros::new(0);
+        let r = self.read();
+        self.observe(&r);
+        self.sample(&r, false).await.map_err(failed)?;
+        if self.outage_at(r.mono) {
+            return Err(Refusal::RecordsUnavailable);
+        }
+        if r.fault() && matches!(request, Request::Place(_) | Request::Modify { .. }) {
+            return Err(Refusal::Clock);
+        }
+        let cancel = matches!(request, Request::Cancel { .. } | Request::CancelAll(_));
+        let mut passed = false;
+        let now = match self.seal(&r, false).await.map_err(failed)? {
+            Progress::Done(now) => {
+                if acknowledges(&self.writer, self.writer.head()) {
+                    now
+                } else {
+                    self.archive().await.map_err(failed)?;
+                    let fresh = self.read();
+                    self.observe(&fresh);
+                    self.sample(&fresh, false).await.map_err(failed)?;
+                    passed = self
+                        .wall_now(fresh.mono)
+                        .zip(self.next_seal)
+                        .is_some_and(|(due, next)| due >= next);
+                    fresh
+                }
+            }
+            Progress::Behind if !cancel => return Err(Refusal::Opening),
+            Progress::Behind | Progress::Idle => r,
+        };
+        if self.outage_at(now.mono) {
+            return Err(Refusal::RecordsUnavailable);
+        }
+        if now.fault() && matches!(request, Request::Place(_) | Request::Modify { .. }) {
+            return Err(Refusal::Clock);
+        }
+        if passed && !cancel {
+            return Err(Refusal::Opening);
+        }
+        let at = self.stamp(now.wall);
+        let reference = reference(self.writer.last_clear(), self.feed.latest(), at);
+        match self.writer.handle(request, at, reference).await {
+            Ok(handled) => {
+                self.wrote();
+                Ok(handled)
+            }
+            Err(e) if e.is_input() => Err(Refusal::Invalid),
+            Err(e) => Err(failed(e)),
+        }
+    }
+
+    /// The next scheduled time to seal or skip, once the clock has placed the schedule.
+    #[must_use]
+    pub fn next_seal(&self) -> Option<UtcMicros> {
+        self.next_seal.map(UtcMicros::new)
+    }
+
+    /// Whether the bucket has acknowledged `position`, so an answer that reflects it may go out
+    /// (spec 1 Records 3).
+    #[must_use]
+    pub fn is_acknowledged(&self, position: Position) -> bool {
+        acknowledges(&self.writer, position)
+    }
+
+    /// Whether records are out: the oldest record not in the bucket is more than 5 seconds old
+    /// by the monotonic clock.
+    #[must_use]
+    pub fn outage(&self) -> bool {
+        self.outage_at(self.clock.monotonic())
+    }
+
+    /// Whether the clock is in a fault now, as the service's own readings judge it: a clock
+    /// that reports a time no record can hold is in a fault, whatever its health says.
+    #[must_use]
+    pub fn clock_fault(&self) -> bool {
+        self.read().fault()
+    }
+
+    /// The reference price now (spec 1 rule 3). While the clock is in a fault, "now" is the
+    /// time the service places from its last trusted reading, not the faulty clock's; with no
+    /// trusted reading there is none.
+    #[must_use]
+    pub fn reference(&self) -> Option<Price> {
+        let r = self.read();
+        let now = if r.fault() {
+            UtcMicros::new(self.wall_now(r.mono)?)
+        } else {
+            r.wall
+        };
+        reference(self.writer.last_clear(), self.feed.latest(), now)
+    }
+
+    /// The last archive and snapshot failures.
+    #[must_use]
+    pub fn status(&self) -> Status {
+        self.status.clone()
+    }
+
+    /// The writer.
+    #[must_use]
+    pub const fn writer(&self) -> &Writer {
+        &self.writer
+    }
+
+    /// The settings.
+    #[must_use]
+    pub const fn config(&self) -> ServiceConfig {
+        self.config
+    }
+
+    fn stamp(&mut self, at: UtcMicros) -> UtcMicros {
+        self.last_stamp = self.last_stamp.max(at);
+        self.last_stamp
+    }
+
+    fn read(&self) -> Reading {
+        let wall = self.clock.now();
+        let mono = self.clock.monotonic();
+        let health = self.clock.health();
+        if wall.get() <= MAX_JSON_INT {
+            return Reading { wall, mono, health };
+        }
+        let placed = self
+            .wall_now(mono)
+            .unwrap_or(MAX_JSON_INT)
+            .min(MAX_JSON_INT);
+        Reading {
+            wall: UtcMicros::new(placed),
+            mono,
+            health: ClockHealth {
+                synced: false,
+                ..health
+            },
+        }
+    }
+
+    fn outage_at(&self, mono: Duration) -> bool {
+        self.inherited.is_some()
+            || self
+                .unarchived
+                .front()
+                .is_some_and(|(_, since)| mono.saturating_sub(*since) > OUTAGE_AFTER)
+    }
+
+    fn outage_start(&self, since: Duration) -> i128 {
+        if self.inherited.is_some() {
+            return micros_i(self.started);
+        }
+        micros_i(since)
+            .saturating_add(micros_i(OUTAGE_AFTER))
+            .saturating_add(1)
+    }
+
+    fn observe(&mut self, r: &Reading) {
+        let fault = r.fault();
+        let since = micros_i(self.observed);
+        let now = micros_i(r.mono);
+        self.track(SkipReason::Clock, fault, since, now);
+        let outage_from = self
+            .unarchived
+            .front()
+            .map_or(since, |(_, at)| self.outage_start(*at));
+        let outage = self.outage_at(r.mono);
+        self.track(SkipReason::Records, outage, outage_from, now);
+        self.prune();
+        if !fault {
+            if self.trusted.is_none() {
+                let running = micros_u(r.mono.saturating_sub(self.started));
+                let started_at = r.wall.get().saturating_sub(running);
+                let interval = interval_micros(self.config);
+                let first = ceil_multiple(started_at, interval);
+                let ahead = self.next_seal.is_some_and(|next| next > first)
+                    && matches!(self.writer.resume(), Resume::Launched(_));
+                if self.next_seal.is_none() || ahead {
+                    self.next_seal = Some(first);
+                }
+                self.next_snapshot = Some(ceil_multiple(started_at, HOUR_MICROS));
+            }
+            self.trusted = Some((r.wall.get(), r.mono));
+        }
+        self.observed = r.mono;
+    }
+
+    fn track(&mut self, reason: SkipReason, on: bool, from: i128, now: i128) {
+        let open = self
+            .spans
+            .iter_mut()
+            .rev()
+            .find(|s| s.reason == reason && s.to.is_none());
+        match (on, open) {
+            (true, None) => self.spans.push(Span {
+                reason,
+                from,
+                to: None,
+            }),
+            (false, Some(span)) => span.to = Some(now),
+            _ => {}
+        }
+    }
+
+    fn wall_now(&self, mono: Duration) -> Option<u64> {
+        self.trusted
+            .map(|(wall, at)| wall.saturating_add(micros_u(mono.saturating_sub(at))))
+    }
+
+    fn mono_of(&self, wall: u64) -> i128 {
+        self.trusted.map_or(i128::MIN, |(w, at)| {
+            micros_i(at)
+                .saturating_add(i128::from(wall))
+                .saturating_sub(i128::from(w))
+        })
+    }
+
+    fn reason(&self, wall: u64) -> SkipReason {
+        let at = self.mono_of(wall);
+        if at < micros_i(self.started) {
+            return SkipReason::Restart;
+        }
+        [SkipReason::Clock, SkipReason::Records]
+            .into_iter()
+            .find(|reason| {
+                self.spans
+                    .iter()
+                    .any(|s| s.reason == *reason && s.holds(at))
+            })
+            .unwrap_or(SkipReason::Late)
+    }
+
+    async fn sample(&mut self, r: &Reading, on_schedule: bool) -> Result<(), WriterError> {
+        let fault = r.fault();
+        let changed = self.fault != Some(fault);
+        let due = on_schedule && self.next_sample.is_none_or(|at| r.mono >= at);
+        self.fault = Some(fault);
+        if changed || due {
+            let limit = i64::try_from(MAX_JSON_INT).unwrap_or(i64::MAX);
+            let at = self.stamp(r.wall);
+            self.writer
+                .clock_sample(
+                    at,
+                    r.health.offset_ns.clamp(limit.saturating_neg(), limit),
+                    r.health.error_ns.min(MAX_JSON_INT),
+                )
+                .await?;
+            self.wrote();
+            self.next_sample = r.mono.checked_add(SAMPLE_EVERY);
+        }
+        Ok(())
+    }
+
+    async fn seal(&mut self, r: &Reading, catch_up: bool) -> Result<Progress, WriterError> {
+        let interval = interval_micros(self.config);
+        let (Some(due), Some(mut next)) = (self.wall_now(r.mono), self.next_seal) else {
+            return Ok(Progress::Idle);
+        };
+        if due < next {
+            return Ok(Progress::Idle);
+        }
+        let latest = last_multiple(due, interval);
+        let mut wrote = false;
+        if next < latest {
+            if !catch_up {
+                return Ok(Progress::Behind);
+            }
+            wrote = true;
+            let mut batch: Vec<UtcMicros> = Vec::new();
+            let mut reason = self.reason(next);
+            let mut done = 0;
+            while next < latest && done < SKIPS_PER_STEP {
+                let this = self.reason(next);
+                if this != reason && !batch.is_empty() {
+                    self.skip(r.wall, &batch, reason).await?;
+                    batch.clear();
+                }
+                reason = this;
+                batch.push(UtcMicros::new(next));
+                next = next.saturating_add(interval);
+                done = done.saturating_add(1);
+            }
+            if !batch.is_empty() {
+                self.skip(r.wall, &batch, reason).await?;
+            }
+            self.next_seal = Some(next);
+            if next < latest {
+                return Ok(Progress::Behind);
+            }
+        }
+        let scheduled = UtcMicros::new(latest);
+        let fell = self.reason(latest);
+        let now = if wrote {
+            let fresh = self.read();
+            self.observe(&fresh);
+            self.sample(&fresh, false).await?;
+            fresh
+        } else {
+            *r
+        };
+        let skip = if fell != SkipReason::Late {
+            Some(fell)
+        } else if now.fault() {
+            Some(SkipReason::Clock)
+        } else if self.outage_at(now.mono) {
+            Some(SkipReason::Records)
+        } else {
+            None
+        };
+        let mut newest = now;
+        if let Some(reason) = skip {
+            self.skip(now.wall, &[scheduled], reason).await?;
+        } else {
+            let sealed_at = self.stamp(now.wall);
+            let frozen = reference(self.writer.last_clear(), self.feed.latest(), sealed_at);
+            self.writer.seal(scheduled, sealed_at, frozen).await?;
+            let after = self.read();
+            self.observe(&after);
+            self.sample(&after, false).await?;
+            let executed = self.stamp(after.wall);
+            self.writer.outcome(executed).await?;
+            self.wrote();
+            newest = after;
+        }
+        self.next_seal = Some(latest.saturating_add(interval));
+        self.prune();
+        Ok(Progress::Done(newest))
+    }
+
+    async fn skip(
+        &mut self,
+        now: UtcMicros,
+        scheduled: &[UtcMicros],
+        reason: SkipReason,
+    ) -> Result<(), WriterError> {
+        let at = self.stamp(now);
+        self.writer.seals_skipped(at, scheduled, reason).await?;
+        self.wrote();
+        Ok(())
+    }
+
+    fn prune(&mut self) {
+        let Some(next) = self.next_seal else {
+            return;
+        };
+        let from = self.mono_of(next);
+        self.spans.retain(|s| s.to.is_none_or(|to| to > from));
+    }
+
+    async fn snapshot(&mut self, r: &Reading) -> Result<(), WriterError> {
+        let waiting = self.snapshot_retry.is_some_and(|at| r.mono < at);
+        let (Some(now), Some(next)) = (self.wall_now(r.mono), self.next_snapshot) else {
+            return Ok(());
+        };
+        if now < next || r.fault() || self.outage_at(r.mono) || waiting {
+            return Ok(());
+        }
+        let at = self.stamp(r.wall);
+        match self.writer.snapshot(at).await {
+            Ok(_) => {
+                self.wrote();
+                self.status.snapshot_error = None;
+                self.snapshot_retry = None;
+                self.next_snapshot = Some(next_multiple(now, HOUR_MICROS));
+                Ok(())
+            }
+            Err(e) if self.writer.is_stopped() => Err(e),
+            Err(e) => {
+                self.status.snapshot_error = Some(e.to_string());
+                self.snapshot_retry = r.mono.checked_add(SNAPSHOT_RETRY);
+                Ok(())
+            }
+        }
+    }
+
+    async fn archive(&mut self) -> Result<(), WriterError> {
+        let mut acks = Vec::new();
+        let clock = &self.clock;
+        let result = self
+            .writer
+            .archive_noting(|seq| acks.push((seq, clock.monotonic())))
+            .await;
+        for (seq, at) in acks {
+            self.outage_during_archive(Some(at));
+            self.archived(seq);
+        }
+        self.archived(self.writer.acknowledged().map_or(0, |c| c.position.seq()));
+        self.outage_during_archive(None);
+        match result {
+            Err(e) if self.writer.is_stopped() => Err(e),
+            Err(e) => {
+                self.status.archive_error = Some(e.to_string());
+                Ok(())
+            }
+            Ok(_) => {
+                self.status.archive_error = None;
+                Ok(())
+            }
+        }
+    }
+
+    fn archived(&mut self, done: u64) {
+        while self.unarchived.front().is_some_and(|(seq, _)| *seq <= done) {
+            self.unarchived.pop_front();
+        }
+        if self.inherited.is_some_and(|seq| seq <= done) {
+            self.inherited = None;
+        }
+    }
+
+    fn outage_during_archive(&mut self, acked_at: Option<Duration>) {
+        let mono = acked_at.unwrap_or_else(|| self.clock.monotonic());
+        let Some(from) = self
+            .unarchived
+            .front()
+            .map(|(_, since)| self.outage_start(*since))
+        else {
+            return;
+        };
+        if from > micros_i(mono) {
+            return;
+        }
+        let to = match acked_at {
+            Some(at) => Some(micros_i(at)),
+            None => (!self.outage_at(mono)).then(|| micros_i(mono)),
+        };
+        let open = self
+            .spans
+            .iter_mut()
+            .rev()
+            .find(|s| s.reason == SkipReason::Records && s.to.is_none());
+        match open {
+            Some(span) => {
+                span.from = span.from.min(from);
+                span.to = to;
+            }
+            None => self.spans.push(Span {
+                reason: SkipReason::Records,
+                from,
+                to,
+            }),
+        }
+    }
+
+    fn wrote(&mut self) {
+        let head = self.writer.head().seq();
+        if !acknowledges(&self.writer, self.writer.head())
+            && self.unarchived.back().is_none_or(|(seq, _)| *seq < head)
+        {
+            self.unarchived.push_back((head, self.clock.monotonic()));
+        }
+    }
+}
+
+fn acknowledges(writer: &Writer, position: Position) -> bool {
+    writer
+        .acknowledged()
+        .is_some_and(|c| c.position.seq() >= position.seq())
+}
+
+fn interval_micros(config: ServiceConfig) -> u64 {
+    let micros = u64::try_from(config.seal_interval.as_micros()).expect("a seal interval in range");
+    assert!(micros > 0, "a seal interval above zero");
+    micros
+}
+
+fn micros_u(d: Duration) -> u64 {
+    u64::try_from(d.as_micros()).unwrap_or(u64::MAX)
+}
+
+fn micros_i(d: Duration) -> i128 {
+    i128::try_from(d.as_micros()).unwrap_or(i128::MAX)
+}
+
+fn last_multiple(now: u64, every: u64) -> u64 {
+    now.saturating_sub(now.checked_rem(every).unwrap_or(0))
+}
+
+fn next_multiple(now: u64, every: u64) -> u64 {
+    last_multiple(now, every).saturating_add(every)
+}
+
+fn ceil_multiple(now: u64, every: u64) -> u64 {
+    now.checked_next_multiple_of(every).unwrap_or(u64::MAX)
+}

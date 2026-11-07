@@ -34,7 +34,9 @@ pub(crate) fn replay(records: &[Record]) -> Result<(Chain, Book), WriterError> {
     }
     let (chain, launch) = Chain::launch(first.position.generation(), first.time, rule_version)?;
     same(records, 0, &[launch])?;
-    replay_after(chain, Book::new(), records.get(1..).unwrap_or_default())
+    let mut book = Book::new();
+    book.launched(first.time);
+    replay_after(chain, book, records.get(1..).unwrap_or_default())
 }
 
 /// Writes `records` again after the state `chain` and `book` hold, as [`replay`] does after
@@ -107,6 +109,16 @@ fn again(book: &mut Book, chain: &Chain, r: &Record, rest: &[Record]) -> Result<
                 Chain::recover(r.position.generation(), *parent, orphaned.clone(), r.time)?;
             tx = Tx::new(recovered, r.time);
             tx.records.push(record);
+            book.recovered(r.time);
+        }
+        Body::Snapshot { covers, format, .. } if (1..snapshot::FORMAT).contains(format) => {
+            if *covers != chain.head().position {
+                return Err(WriterError::replay(
+                    r.position,
+                    "a snapshot record that does not follow the record it covers",
+                ));
+            }
+            tx.push(None, r.body.clone())?;
         }
         Body::Snapshot { format, .. } => {
             if *format != snapshot::FORMAT {
@@ -126,14 +138,21 @@ fn again(book: &mut Book, chain: &Chain, r: &Record, rest: &[Record]) -> Result<
                 },
             )?;
         }
-        Body::ClockSample { .. } | Body::SealSkipped { .. } => {
+        Body::ClockSample { .. } => {
             tx.push(r.account, r.body.clone())?;
+        }
+        Body::SealSkipped { scheduled, reason } => {
+            book.check_scheduled(*scheduled)
+                .map_err(|_e| WriterError::replay(r.position, "a scheduled time that goes back"))?;
+            book.skipped(&mut tx, *scheduled, *reason)?;
         }
         Body::Seal {
             scheduled,
             reference,
             ..
         } => {
+            book.check_scheduled(*scheduled)
+                .map_err(|_e| WriterError::replay(r.position, "a scheduled time that goes back"))?;
             book.seal(&mut tx, *scheduled, *reference)?;
         }
         Body::Outcome { outcome, .. } => {

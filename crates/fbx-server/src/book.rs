@@ -7,7 +7,7 @@ use fbx_core::engine::{
 use fbx_core::{AccountId, BatchId, Lots, OrderId, Outcome, Price, Seq, Side, curves};
 use fbx_journal::{
     Asset, Body, Chain, Commitment, Position, Record, RecordedOutcome, SealedOrder, SealedState,
-    UtcMicros,
+    SkipReason, UtcMicros,
 };
 
 use crate::error::WriterError;
@@ -127,6 +127,22 @@ impl Tx {
     }
 }
 
+/// Where the schedule picks up after a start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Resume {
+    /// A new journal: the first scheduled time at or after the start.
+    Fresh,
+    /// The first scheduled time after this one, the last the journal shows sealed or skipped.
+    After(UtcMicros),
+    /// The first scheduled time at or after a region-loss recovery's time, when what happened
+    /// before it is unknown and no seal is claimed skipped (spec 1 Records 3). Nothing before
+    /// it may be scheduled.
+    Recovered(UtcMicros),
+    /// The first scheduled time at or after the launch's time, when nothing has been
+    /// scheduled yet.
+    Launched(UtcMicros),
+}
+
 /// The engine and what the writer keeps beside it. Every change goes through here and writes
 /// its records into a [`Tx`]; the live writer and the replay share this code, so a replay
 /// writes again exactly what the journal holds or refuses it.
@@ -137,6 +153,10 @@ pub(crate) struct Book {
     sealed: Option<Position>,
     reference: Option<Price>,
     placed: BTreeMap<(AccountId, u64), Position>,
+    last_clear: Option<(Price, UtcMicros)>,
+    last_scheduled: Option<UtcMicros>,
+    recovered_at: Option<UtcMicros>,
+    launched_at: Option<UtcMicros>,
 }
 
 impl Book {
@@ -147,6 +167,10 @@ impl Book {
             sealed: None,
             reference: None,
             placed: BTreeMap::new(),
+            last_clear: None,
+            last_scheduled: None,
+            recovered_at: None,
+            launched_at: None,
         }
     }
 
@@ -162,6 +186,57 @@ impl Book {
             .open_orders(account)
             .into_iter()
             .find(|o| o.id == order)
+    }
+
+    pub(crate) const fn last_clear(&self) -> Option<(Price, UtcMicros)> {
+        self.last_clear
+    }
+
+    pub(crate) const fn last_scheduled(&self) -> Option<UtcMicros> {
+        self.last_scheduled
+    }
+
+    pub(crate) fn check_scheduled(&self, scheduled: UtcMicros) -> Result<(), WriterError> {
+        if self.last_scheduled.is_some_and(|last| scheduled <= last) {
+            return Err(WriterError::out_of_order(
+                "a scheduled time not after the last one",
+            ));
+        }
+        if self.recovered_at.is_some_and(|at| scheduled < at) {
+            return Err(WriterError::out_of_order(
+                "a scheduled time before the region-loss recovery",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) const fn resume(&self) -> Resume {
+        match (self.recovered_at, self.last_scheduled, self.launched_at) {
+            (Some(at), _, _) => Resume::Recovered(at),
+            (None, None, Some(at)) => Resume::Launched(at),
+            (None, Some(last), _) => Resume::After(last),
+            (None, None, None) => Resume::Fresh,
+        }
+    }
+
+    pub(crate) const fn launched(&mut self, at: UtcMicros) {
+        self.launched_at = Some(at);
+    }
+
+    pub(crate) const fn recovered(&mut self, at: UtcMicros) {
+        self.recovered_at = Some(at);
+    }
+
+    pub(crate) fn skipped(
+        &mut self,
+        tx: &mut Tx,
+        scheduled: UtcMicros,
+        reason: SkipReason,
+    ) -> Result<(), WriterError> {
+        tx.push(None, Body::SealSkipped { scheduled, reason })?;
+        self.last_scheduled = Some(scheduled);
+        self.recovered_at = None;
+        Ok(())
     }
 
     pub(crate) const fn is_sealed(&self) -> bool {
@@ -395,6 +470,8 @@ impl Book {
         )?;
         self.sealed = Some(batch);
         self.reference = reference;
+        self.last_scheduled = Some(scheduled);
+        self.recovered_at = None;
         Ok(batch)
     }
 
@@ -548,12 +625,18 @@ impl Book {
         }
         self.balances(&before, tx)?;
         self.sealed = None;
-        let answers = self.drain(tx)?;
+        if let RecordedOutcome::Clear { price, .. } = recorded {
+            self.last_clear = Some((price, tx.time));
+        }
+        let reference = match recorded {
+            RecordedOutcome::Clear { price, .. } => Some(price),
+            _ => self.reference,
+        };
+        let answers = self.drain(tx, reference)?;
         Ok(Settled { outcome, answers })
     }
 
-    fn drain(&mut self, tx: &mut Tx) -> Result<Vec<Final>, WriterError> {
-        let reference = self.reference;
+    fn drain(&mut self, tx: &mut Tx, reference: Option<Price>) -> Result<Vec<Final>, WriterError> {
         let mut answers = Vec::new();
         while let Some((made, account, order, request)) = self.engine.next_queued() {
             let before = self.funds([account]);

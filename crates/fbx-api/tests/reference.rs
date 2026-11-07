@@ -1,0 +1,114 @@
+#![doc = "Spec 1 rule 3: the reference price is the last clearing price under 10 minutes old, else a fresh Coinbase mid, else none."]
+
+use fbx_api::{Quote, parse_ticker, reference};
+use fbx_core::Price;
+use fbx_journal::UtcMicros;
+
+const NOW: u64 = 1_793_839_300_000_000;
+const MINUTE: u64 = 60_000_000;
+const SECOND: u64 = 1_000_000;
+
+const fn at(micros: u64) -> UtcMicros {
+    UtcMicros::new(micros)
+}
+
+const fn quote(time: u64) -> Quote {
+    Quote {
+        mid: Price::new(8_064_140),
+        time: at(time),
+    }
+}
+
+#[test]
+fn the_ticker_mid_is_rounded_down_to_the_tick_and_keeps_coinbases_time() {
+    let q = parse_ticker(include_bytes!("coinbase_ticker.json")).expect("parses");
+    assert_eq!(q.mid, Price::new(8_064_140));
+    assert_eq!(q.time, at(1_793_839_257_355_677));
+    let odd = br#"{"bid":"100.00","ask":"100.03","time":"2026-11-05T00:00:00Z"}"#;
+    assert_eq!(parse_ticker(odd).expect("parses").mid, Price::new(10_001));
+    let long = br#"{"bid":"100.001","ask":"100.004","time":"2026-11-05T00:00:00.5Z"}"#;
+    let q = parse_ticker(long).expect("parses");
+    assert_eq!(q.mid, Price::new(10_000));
+    assert_eq!(q.time.get() % SECOND, 500_000);
+}
+
+#[test]
+fn a_ticker_without_a_bid_ask_or_time_or_with_a_bad_number_is_refused() {
+    for bad in [
+        &br#"{"ask":"1.00","time":"2026-11-05T00:00:00Z"}"#[..],
+        br#"{"bid":"1.00","time":"2026-11-05T00:00:00Z"}"#,
+        br#"{"bid":"1.00","ask":"1.00"}"#,
+        br#"{"bid":"-1.00","ask":"1.00","time":"2026-11-05T00:00:00Z"}"#,
+        br#"{"bid":"1e3","ask":"1.00","time":"2026-11-05T00:00:00Z"}"#,
+        br#"{"bid":"0","ask":"0","time":"2026-11-05T00:00:00Z"}"#,
+        br#"{"bid":"0","ask":"200000.00","time":"2026-11-05T00:00:00Z"}"#,
+        br#"{"bid":"100.02","ask":"100.01","time":"2026-11-05T00:00:00Z"}"#,
+        br#"{"bid":"1.00","ask":"1.00","time":"yesterday"}"#,
+        b"not json",
+    ] {
+        parse_ticker(bad).expect_err("refused");
+    }
+}
+
+#[test]
+fn the_last_clearing_price_wins_while_it_is_under_ten_minutes_old() {
+    let clear = Some((Price::new(9_000_000), at(NOW - 10 * MINUTE + 1)));
+    assert_eq!(
+        reference(clear, Some(quote(NOW)), at(NOW)),
+        Some(Price::new(9_000_000))
+    );
+    let stale = Some((Price::new(9_000_000), at(NOW - 10 * MINUTE)));
+    assert_eq!(
+        reference(stale, Some(quote(NOW)), at(NOW)),
+        Some(Price::new(8_064_140))
+    );
+}
+
+#[test]
+fn a_coinbase_mid_counts_only_under_ten_seconds_old_and_at_most_one_second_ahead() {
+    assert_eq!(
+        reference(None, Some(quote(NOW - 10 * SECOND + 1)), at(NOW)),
+        Some(Price::new(8_064_140))
+    );
+    assert_eq!(
+        reference(None, Some(quote(NOW - 10 * SECOND)), at(NOW)),
+        None
+    );
+    assert_eq!(
+        reference(None, Some(quote(NOW + SECOND)), at(NOW)),
+        Some(Price::new(8_064_140))
+    );
+    assert_eq!(
+        reference(None, Some(quote(NOW + SECOND + 1)), at(NOW)),
+        None
+    );
+    assert_eq!(reference(None, None, at(NOW)), None);
+}
+
+#[test]
+fn a_price_the_journal_cannot_hold_is_no_reference() {
+    let huge = Some(Quote {
+        mid: Price::new(1 << 53),
+        time: at(NOW),
+    });
+    assert_eq!(reference(None, huge, at(NOW)), None);
+    let clear = Some((Price::new(1 << 53), at(NOW)));
+    assert_eq!(reference(clear, None, at(NOW)), None);
+}
+
+#[test]
+fn a_clear_stamped_ahead_of_now_is_not_the_reference() {
+    let clear = Some((Price::new(8_000_000), at(NOW + MINUTE)));
+    assert_eq!(
+        reference(clear, Some(quote(NOW)), at(NOW)),
+        Some(Price::new(8_064_140)),
+        "a clear from the future is not fresh; the feed is used"
+    );
+    assert_eq!(reference(clear, None, at(NOW)), None);
+}
+
+#[test]
+fn a_ticker_time_before_1970_is_refused_even_by_a_nanosecond() {
+    let just_before = br#"{"bid":"100.00","ask":"100.02","time":"1969-12-31T23:59:59.999999999Z"}"#;
+    parse_ticker(just_before).expect_err("a time before 1970");
+}

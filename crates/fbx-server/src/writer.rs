@@ -4,9 +4,11 @@ use std::time::Instant;
 use fbx_core::engine::{Answer, Engine, Place};
 use fbx_core::{AccountId, Lots, OrderId, Price};
 use fbx_io::{Archiver, JournalDb, SegmentStore};
-use fbx_journal::{Body, Chain, Checkpoint, Generation, MAX_JSON_INT, Position, Record, UtcMicros};
+use fbx_journal::{
+    Body, Chain, Checkpoint, Generation, MAX_JSON_INT, Position, Record, SkipReason, UtcMicros,
+};
 
-use crate::book::{Book, Final, Settled, Tx};
+use crate::book::{Book, Final, Resume, Settled, Tx};
 use crate::error::WriterError;
 use crate::replay::replay;
 use crate::snapshot;
@@ -77,6 +79,8 @@ pub struct Writer {
     restored_from: Option<Position>,
     passed_over: Vec<(Position, String)>,
     stopped: bool,
+    launched: bool,
+    found: Position,
 }
 
 impl fmt::Debug for Writer {
@@ -90,7 +94,9 @@ impl fmt::Debug for Writer {
 
 impl Writer {
     /// Starts under the lease `db` holds: launches the journal as `generation` if it is empty,
-    /// else replays it. A sealed batch with no outcome record gets its outcome now.
+    /// else replays it. A sealed batch with no outcome record gets its outcome now, so `now`
+    /// must come from a trusted clock (spec 1 Records 7); the server waits for one before it
+    /// starts the writer.
     ///
     /// # Errors
     ///
@@ -140,6 +146,7 @@ impl Writer {
             }
         };
         let passed_over = restored.passed_over;
+        let mut launched = false;
         let (restored_from, chain, book) = if let Some((at, chain, book)) = restored.from {
             (Some(at), chain, book)
         } else {
@@ -147,7 +154,10 @@ impl Writer {
             if records.is_empty() {
                 let (chain, launch) = Chain::launch(generation, now, RULE_VERSION)?;
                 db.append(std::slice::from_ref(&launch)).await?;
-                (None, chain, Book::new())
+                launched = true;
+                let mut book = Book::new();
+                book.launched(launch.time);
+                (None, chain, book)
             } else {
                 let (chain, book) = replay(&records)?;
                 (None, chain, book)
@@ -164,8 +174,11 @@ impl Writer {
             restored_from,
             passed_over,
             stopped: false,
+            launched,
+            found: Position::new(generation, 0),
         };
         writer.renew_now().await?;
+        writer.found = writer.head();
         if writer.book.is_sealed() {
             writer.outcome(now).await?;
         }
@@ -217,6 +230,7 @@ impl Writer {
         if self.book.is_sealed() {
             return Err(WriterError::unexpected("a batch is already sealed"));
         }
+        self.book.check_scheduled(scheduled)?;
         self.stopped = true;
         let mut tx = Tx::new(self.chain.clone(), now);
         let batch = self.book.seal(&mut tx, scheduled, reference)?;
@@ -255,8 +269,24 @@ impl Writer {
     /// stops the writer. The lease is checked after the upload, so a writer that lost it
     /// reports no acknowledgement.
     pub async fn archive(&mut self) -> Result<Option<Checkpoint>, WriterError> {
+        self.archive_noting(|_| {}).await
+    }
+
+    /// [`Writer::archive`], calling `acked` with the last sequence each put brings into the
+    /// unbroken run, as soon as that put succeeds and before the lease is checked.
+    ///
+    /// # Errors
+    ///
+    /// As [`Writer::archive`].
+    pub async fn archive_noting(
+        &mut self,
+        mut acked: impl FnMut(u64) + Send,
+    ) -> Result<Option<Checkpoint>, WriterError> {
         self.running()?;
-        let result = self.archiver.step(&mut self.db, &self.store).await;
+        let result = self
+            .archiver
+            .step_noting(&mut self.db, &self.store, &mut acked)
+            .await;
         if let Err(e) = &result
             && (e.is_fenced() || e.is_integrity_breach())
         {
@@ -329,13 +359,6 @@ impl Writer {
         self.running()?;
         let head = self.chain.head();
         let bytes = snapshot::encode(head, &self.book)?;
-        if let Err(e) = self.store.put_snapshot(head.position, &bytes).await {
-            if e.is_integrity_breach() {
-                self.stopped = true;
-            }
-            return Err(e.into());
-        }
-        self.stopped = true;
         let mut tx = Tx::new(self.chain.clone(), now);
         tx.push(
             None,
@@ -345,6 +368,13 @@ impl Writer {
                 format: snapshot::FORMAT,
             },
         )?;
+        if let Err(e) = self.store.put_snapshot(head.position, &bytes).await {
+            if e.is_integrity_breach() {
+                self.stopped = true;
+            }
+            return Err(e.into());
+        }
+        self.stopped = true;
         self.commit(tx).await?;
         self.stopped = false;
         Ok(head.position)
@@ -373,6 +403,154 @@ impl Writer {
     #[must_use]
     pub const fn restored_from(&self) -> Option<Position> {
         self.restored_from
+    }
+
+    /// Journals a clock sample (spec 1 Records 7): the clock's offset from UTC and its own
+    /// error estimate, in nanoseconds.
+    ///
+    /// # Errors
+    ///
+    /// Fails, changing nothing, if either number is beyond 2^53 - 1. Any other failure stops
+    /// the writer.
+    pub async fn clock_sample(
+        &mut self,
+        now: UtcMicros,
+        offset_ns: i64,
+        error_ns: u64,
+    ) -> Result<Position, WriterError> {
+        check(offset_ns.unsigned_abs(), "the clock offset")?;
+        check(error_ns, "the clock error")?;
+        self.journal(
+            now,
+            Body::ClockSample {
+                offset_ns,
+                error_ns,
+            },
+        )
+        .await
+    }
+
+    /// Journals that the seal `scheduled` for a time did not happen, and why (spec 1 Records 3
+    /// and 7).
+    ///
+    /// # Errors
+    ///
+    /// A failure stops the writer.
+    pub async fn seal_skipped(
+        &mut self,
+        now: UtcMicros,
+        scheduled: UtcMicros,
+        reason: SkipReason,
+    ) -> Result<Position, WriterError> {
+        self.seals_skipped(now, &[scheduled], reason).await
+    }
+
+    /// Journals in one transaction that the seals `scheduled` for each time did not happen, all
+    /// for one reason. Returns the last record.
+    ///
+    /// # Errors
+    ///
+    /// Fails, changing nothing, if `scheduled` is empty. Any other failure stops the writer.
+    pub async fn seals_skipped(
+        &mut self,
+        now: UtcMicros,
+        scheduled: &[UtcMicros],
+        reason: SkipReason,
+    ) -> Result<Position, WriterError> {
+        self.running()?;
+        if scheduled.is_empty() {
+            return Err(WriterError::unexpected("no scheduled time to skip"));
+        }
+        if scheduled.windows(2).any(|w| w[1] <= w[0]) {
+            return Err(WriterError::out_of_order("scheduled times out of order"));
+        }
+        if let Some(first) = scheduled.first() {
+            self.book.check_scheduled(*first)?;
+        }
+        self.stopped = true;
+        let mut tx = Tx::new(self.chain.clone(), now);
+        for time in scheduled {
+            self.book.skipped(&mut tx, *time, reason)?;
+        }
+        let position = tx.chain.head().position;
+        self.commit(tx).await?;
+        self.stopped = false;
+        Ok(position)
+    }
+
+    /// Where the schedule picks up: after the last scheduled time the journal shows, or, once a
+    /// region-loss recovery came after it, from the recovery's time.
+    #[must_use]
+    pub const fn resume(&self) -> Resume {
+        self.book.resume()
+    }
+
+    /// The last scheduled time the journal shows sealed or skipped.
+    #[must_use]
+    pub const fn last_scheduled(&self) -> Option<UtcMicros> {
+        self.book.last_scheduled()
+    }
+
+    /// Extends the lease once a third of it has passed since it was last extended, so a writer
+    /// that writes nothing for a while, as in a records outage, keeps it.
+    ///
+    /// # Errors
+    ///
+    /// A failure stops the writer.
+    pub async fn keep_lease(&mut self) -> Result<(), WriterError> {
+        if self.renewed.elapsed() < self.db.ttl().checked_div(3).unwrap_or_default() {
+            return self.running();
+        }
+        self.renew().await
+    }
+
+    async fn journal(&mut self, now: UtcMicros, body: Body) -> Result<Position, WriterError> {
+        self.running()?;
+        let mut tx = Tx::new(self.chain.clone(), now);
+        let position = tx.push(None, body)?;
+        self.stopped = true;
+        self.commit(tx).await?;
+        self.stopped = false;
+        Ok(position)
+    }
+
+    /// Whether the writer has stopped after a failure and takes no more requests.
+    #[must_use]
+    pub const fn is_stopped(&self) -> bool {
+        self.stopped
+    }
+
+    /// Whether this writer launched the journal: it found it empty and wrote the launch record.
+    #[must_use]
+    pub const fn launched(&self) -> bool {
+        self.launched
+    }
+
+    /// The last record the journal held when this writer started, before any record of its
+    /// own (the launch, or a recovered batch's outcome). A record at or before it not yet in the
+    /// bucket was left there by an earlier writer.
+    #[must_use]
+    pub const fn found(&self) -> Position {
+        self.found
+    }
+
+    /// The last record written.
+    #[must_use]
+    pub const fn head(&self) -> Position {
+        self.chain.head().position
+    }
+
+    /// The last record the bucket has acknowledged, as of the last archive step.
+    #[must_use]
+    pub const fn acknowledged(&self) -> Option<Checkpoint> {
+        self.archiver.acknowledged()
+    }
+
+    /// The last clearing price and the time of its outcome, which the reference uses for 10
+    /// minutes (spec 1 rule 3).
+    #[must_use]
+    pub const fn last_clear(&self) -> Option<(Price, UtcMicros)> {
+        self.book.last_clear()
     }
 
     /// The engine.

@@ -65,16 +65,29 @@ impl Archiver {
         db: &mut JournalDb,
         store: &SegmentStore,
     ) -> Result<Option<Checkpoint>, IoError> {
+        self.step_noting(db, store, &mut |_| {}).await
+    }
+
+    /// [`Archiver::step`], calling `acked` with the last sequence each put brings into the
+    /// unbroken run, as soon as that put succeeds.
+    ///
+    /// # Errors
+    ///
+    /// As [`Archiver::step`].
+    pub async fn step_noting(
+        &mut self,
+        db: &mut JournalDb,
+        store: &SegmentStore,
+        acked: &mut (dyn FnMut(u64) + Send),
+    ) -> Result<Option<Checkpoint>, IoError> {
         let done = self.acknowledged.map_or(0, |c| c.position.seq());
-        let mut last_defined = 0;
-        for key in db.segments().await? {
+        for key in db.segments_from(done.saturating_add(1)).await? {
             let segment = defined(db, key.first()).await?;
-            last_defined = segment.last();
-            if segment.first() > done {
-                store.put(&segment).await?;
-                self.acknowledged = Some(end(&segment));
-            }
+            store.put(&segment).await?;
+            self.acknowledged = Some(end(&segment));
+            acked(segment.last());
         }
+        let mut last_defined = db.last_defined().await?;
         let tail = db.tail().await?.map_or(0, |t| t.position.seq());
         while tail > last_defined {
             let first = last_defined.saturating_add(1);
@@ -82,6 +95,7 @@ impl Archiver {
             let segment = db.define_segment(first, last).await?;
             store.put(&segment).await?;
             self.acknowledged = Some(end(&segment));
+            acked(segment.last());
             last_defined = last;
         }
         Ok(self.acknowledged)

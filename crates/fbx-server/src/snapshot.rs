@@ -9,7 +9,7 @@ use crate::replay::replay_after;
 use crate::writer::RULE_VERSION;
 
 /// The snapshot encoding this writer makes and can check.
-pub(crate) const FORMAT: u32 = 1;
+pub(crate) const FORMAT: u32 = 2;
 
 /// The writer's whole state at one journal position (spec 1 Records 6), encoded as CBOR (RFC
 /// 8949). Maps are ordered, so the same state always gives the same bytes.
@@ -141,7 +141,7 @@ pub(crate) async fn check(
         let Body::Snapshot {
             covers,
             digest: named_digest,
-            ..
+            format,
         } = named.body
         else {
             continue;
@@ -154,11 +154,12 @@ pub(crate) async fn check(
                     "the object's digest is not the one named".to_owned(),
                 ));
             }
-            Some(bytes) => {
+            Some(bytes) if format == FORMAT => {
                 if let Err(e) = ciborium::from_reader::<Snapshot<Book>, _>(bytes.as_slice()) {
                     found.push((covers, format!("unreadable: {e}")));
                 }
             }
+            Some(_) => {}
         }
     }
     Ok(found)

@@ -11,8 +11,8 @@ use aws_sdk_s3::types::{
 use fbx_core::engine::{Place, Reject, Reply, TimeInForce, USDT_FAUCET_MICROS};
 use fbx_core::{AccountId, Lots, OrderId, Price, Side};
 use fbx_io::{JournalDb, SegmentStore, install};
-use fbx_journal::{Asset, Body, Chain, Checkpoint, Generation, UtcMicros, walk};
-use fbx_server::{Request, Writer};
+use fbx_journal::{Asset, Body, Chain, Checkpoint, Generation, SkipReason, UtcMicros, walk};
+use fbx_server::{Request, Resume, Writer};
 use rand::Rng;
 use tokio_postgres::{Client, NoTls};
 
@@ -799,7 +799,7 @@ async fn a_snapshot_is_named_in_the_journal_by_its_digest_right_after_the_state_
         Body::Snapshot {
             covers: at,
             digest: digest(&bytes),
-            format: 1,
+            format: 2,
         }
     );
     assert_eq!(w.store.snapshots().await.expect("list"), vec![at]);
@@ -958,7 +958,7 @@ async fn a_replay_from_the_launch_checks_every_named_snapshot_against_the_state_
             Body::Snapshot {
                 covers: tail.position,
                 digest: digest(&crafted),
-                format: 1,
+                format: 2,
             },
         )
         .expect("a chained record");
@@ -987,7 +987,7 @@ async fn a_snapshot_record_must_follow_the_record_it_covers() {
         Body::Snapshot {
             covers: at,
             digest: digest(&real),
-            format: 1,
+            format: 2,
         },
     )])
     .await;
@@ -1039,4 +1039,389 @@ async fn the_drill_reads_every_named_snapshot_and_reports_one_that_is_missing() 
     let found = drill.check_snapshots().await.expect("check");
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].0, tail);
+}
+
+#[tokio::test]
+async fn clock_samples_and_skipped_seals_are_journaled_and_replay() {
+    let w = world().await;
+    let mut first = w.start("a").await;
+    let sample = first
+        .clock_sample(UtcMicros::new(T0 + 1_000), -3_500, 120_000)
+        .await
+        .expect("sample");
+    let skipped = first
+        .seal_skipped(
+            UtcMicros::new(T0 + 60_000_100),
+            UtcMicros::new(T0 + 60_000_000),
+            fbx_journal::SkipReason::Clock,
+        )
+        .await
+        .expect("skipped");
+    assert_eq!(skipped.seq(), sample.seq() + 1);
+    let records = first.records().await.expect("records");
+    assert_eq!(
+        records[records.len() - 2].body,
+        Body::ClockSample {
+            offset_ns: -3_500,
+            error_ns: 120_000
+        }
+    );
+    assert_eq!(
+        records[records.len() - 1].body,
+        Body::SealSkipped {
+            scheduled: UtcMicros::new(T0 + 60_000_000),
+            reason: fbx_journal::SkipReason::Clock
+        }
+    );
+    assert_eq!(first.head(), skipped);
+    drop(first);
+    tokio::time::sleep(PAST_LEASE).await;
+    let second = w.start("b").await;
+    assert_eq!(second.head(), skipped);
+}
+
+#[tokio::test]
+async fn the_last_clearing_price_and_its_time_survive_a_restart() {
+    let w = world().await;
+    let mut first = w.start("a").await;
+    assert_eq!(first.last_clear(), None);
+    for account in [A, B] {
+        handle(&mut first, Request::OpenAccount(account)).await;
+        handle(&mut first, Request::Faucet(account, 0)).await;
+    }
+    accepted(&mut first, place(A, 1, Side::Buy, 10_000_000, 2)).await;
+    accepted(&mut first, place(B, 1, Side::Sell, 10_000_000, 2)).await;
+    first
+        .seal(
+            UtcMicros::new(T0 + 60_000_000),
+            UtcMicros::new(T0 + 60_000_100),
+            REF,
+        )
+        .await
+        .expect("seal");
+    first
+        .outcome(UtcMicros::new(T0 + 60_000_200))
+        .await
+        .expect("outcome");
+    let clear = Some((Price::new(10_000_000), UtcMicros::new(T0 + 60_000_200)));
+    assert_eq!(first.last_clear(), clear);
+    let snapshot_at = UtcMicros::new(T0 + 60_000_300);
+    first.snapshot(snapshot_at).await.expect("snapshot");
+    drop(first);
+    tokio::time::sleep(PAST_LEASE).await;
+    let from_snapshot = w.start("b").await;
+    assert_eq!(from_snapshot.last_clear(), clear);
+    drop(from_snapshot);
+    tokio::time::sleep(PAST_LEASE).await;
+    let db = JournalDb::connect(&w.writer_url, "c", LEASE)
+        .await
+        .expect("the lease is free");
+    let from_launch = Writer::start_from_launch(db, w.store.clone(), G1, UtcMicros::new(T0))
+        .await
+        .expect("start");
+    assert_eq!(from_launch.last_clear(), clear);
+}
+
+#[tokio::test]
+async fn a_snapshot_record_of_an_older_format_is_kept_unchecked_and_passed_over() {
+    let w = world().await;
+    let mut first = w.start("a").await;
+    session(&mut first).await;
+    let head = first.head();
+    drop(first);
+    tokio::time::sleep(PAST_LEASE).await;
+    w.forge(vec![(
+        None,
+        Body::Snapshot {
+            covers: head,
+            digest: [7; 32],
+            format: 1,
+        },
+    )])
+    .await;
+    tokio::time::sleep(PAST_LEASE).await;
+    let second = w.start("b").await;
+    assert_eq!(second.passed_over().len(), 1);
+    assert_eq!(second.passed_over()[0].0, head);
+    drop(second);
+    tokio::time::sleep(PAST_LEASE).await;
+    let db = JournalDb::connect(&w.writer_url, "c", LEASE)
+        .await
+        .expect("the lease is free");
+    Writer::start_from_launch(db, w.store.clone(), G1, UtcMicros::new(T0))
+        .await
+        .expect("an older snapshot record does not stop the drill's replay");
+}
+
+#[tokio::test]
+async fn a_scheduled_time_never_goes_back() {
+    let w = world().await;
+    let mut first = w.start("a").await;
+    session(&mut first).await;
+    let e = first
+        .seal_skipped(
+            UtcMicros::new(T0 + 70_000_000),
+            UtcMicros::new(T0 + 30_000_000),
+            SkipReason::Late,
+        )
+        .await
+        .expect_err("a time before the last scheduled one");
+    assert!(e.is_out_of_order(), "{e}");
+    assert!(!e.is_input(), "{e}");
+    let e = first
+        .seal(
+            UtcMicros::new(T0 + 60_000_000),
+            UtcMicros::new(T0 + 70_000_000),
+            REF,
+        )
+        .await
+        .expect_err("the same time again");
+    assert!(e.is_out_of_order(), "{e}");
+    assert!(!first.is_stopped());
+    assert_eq!(
+        first.last_scheduled(),
+        Some(UtcMicros::new(T0 + 60_000_000))
+    );
+}
+
+#[tokio::test]
+async fn after_a_region_loss_recovery_no_seal_is_claimed_skipped_and_times_still_go_forward() {
+    let w = world().await;
+    let mut first = w.start("a").await;
+    session(&mut first).await;
+    let parent = Checkpoint::new(
+        first.head(),
+        first
+            .records()
+            .await
+            .expect("records")
+            .last()
+            .expect("a record")
+            .hash()
+            .expect("a hash"),
+    );
+    drop(first);
+    tokio::time::sleep(PAST_LEASE).await;
+    let mut db = JournalDb::connect(&w.writer_url, "recovery", LEASE)
+        .await
+        .expect("the lease is free");
+    let g2 = Generation::new(0x7a2c_4f3b_0c9e_5a8f_1b2c_3d4e_5f60_7182);
+    let (_, record) = Chain::recover(g2, parent, Vec::new(), UtcMicros::new(T0 + 90_000_000))
+        .expect("a recovery record");
+    db.append(&[record]).await.expect("append");
+    drop(db);
+    tokio::time::sleep(PAST_LEASE).await;
+    let mut second = w.start("b").await;
+    assert_eq!(
+        second.resume(),
+        Resume::Recovered(UtcMicros::new(T0 + 90_000_000)),
+        "nothing before the recovery is claimed; times after it are the new writer's"
+    );
+    assert_eq!(
+        second.last_scheduled(),
+        Some(UtcMicros::new(T0 + 60_000_000))
+    );
+    let e = second
+        .seal_skipped(
+            UtcMicros::new(T0 + 100_000_000),
+            UtcMicros::new(T0 + 30_000_000),
+            SkipReason::Late,
+        )
+        .await
+        .expect_err("still not before the last scheduled time");
+    assert!(e.is_out_of_order(), "{e}");
+    let e = second
+        .seal_skipped(
+            UtcMicros::new(T0 + 100_000_000),
+            UtcMicros::new(T0 + 80_000_000),
+            SkipReason::Late,
+        )
+        .await
+        .expect_err("after the last scheduled time but before the recovery");
+    assert!(e.is_out_of_order(), "{e}");
+    second
+        .seal_skipped(
+            UtcMicros::new(T0 + 100_000_000),
+            UtcMicros::new(T0 + 90_000_000),
+            SkipReason::Late,
+        )
+        .await
+        .expect("the recovery's own time is the new writer's");
+}
+
+#[tokio::test]
+async fn a_clock_sample_beyond_what_the_journal_holds_is_refused_without_stopping() {
+    let w = world().await;
+    let mut first = w.start("a").await;
+    let e = first
+        .clock_sample(UtcMicros::new(T0 + 1_000), 0, 1 << 53)
+        .await
+        .expect_err("2^53 is beyond the journal");
+    assert!(e.is_input(), "{e}");
+    let e = first
+        .clock_sample(UtcMicros::new(T0 + 1_000), -(1 << 53), 0)
+        .await
+        .expect_err("-2^53 is beyond the journal");
+    assert!(e.is_input(), "{e}");
+    assert!(!first.is_stopped());
+}
+
+#[tokio::test]
+async fn a_snapshot_record_of_a_format_that_never_was_is_refused() {
+    let w = world().await;
+    let mut first = w.start("a").await;
+    session(&mut first).await;
+    let head = first.head();
+    drop(first);
+    tokio::time::sleep(PAST_LEASE).await;
+    w.forge(vec![(
+        None,
+        Body::Snapshot {
+            covers: head,
+            digest: [7; 32],
+            format: 0,
+        },
+    )])
+    .await;
+    tokio::time::sleep(PAST_LEASE).await;
+    let db = JournalDb::connect(&w.writer_url, "b", LEASE)
+        .await
+        .expect("the lease is free");
+    let e = Writer::start(db, w.store.clone(), G1, UtcMicros::new(T0))
+        .await
+        .expect_err("format 0 was never written");
+    assert!(e.is_replay(), "{e}");
+}
+
+#[tokio::test]
+async fn the_drill_check_does_not_decode_a_snapshot_of_an_older_format() {
+    let w = world().await;
+    let mut first = w.start("a").await;
+    session(&mut first).await;
+    let head = first.head();
+    drop(first);
+    let old = b"a format 1 object".to_vec();
+    w.store.put_snapshot(head, &old).await.expect("put");
+    tokio::time::sleep(PAST_LEASE).await;
+    w.forge(vec![(
+        None,
+        Body::Snapshot {
+            covers: head,
+            digest: digest(&old),
+            format: 1,
+        },
+    )])
+    .await;
+    tokio::time::sleep(PAST_LEASE).await;
+    let second = w.start("b").await;
+    assert_eq!(
+        second.check_snapshots().await.expect("check"),
+        vec![],
+        "its bytes are the ones named; its encoding is not this writer's to read"
+    );
+}
+
+#[tokio::test]
+async fn a_record_time_the_journal_cannot_write_is_refused_and_the_writer_runs_on() {
+    let w = world().await;
+    let db = JournalDb::connect(&w.writer_url, "a", LEASE)
+        .await
+        .expect("the lease is free");
+    let mut writer = Writer::start(db, w.store.clone(), G1, UtcMicros::new(T0))
+        .await
+        .expect("start");
+    writer
+        .clock_sample(UtcMicros::new(u64::MAX), 0, 0)
+        .await
+        .expect_err("a time no record can hold");
+    assert!(!writer.is_stopped(), "nothing was sent, so nothing failed");
+    assert_eq!(
+        handle(&mut writer, Request::OpenAccount(A)).await,
+        Reply::Done
+    );
+}
+
+#[tokio::test]
+async fn a_queued_modify_is_checked_against_the_price_its_batch_just_cleared_at() {
+    let w = world().await;
+    let mut writer = w.start("a").await;
+    for account in [A, B] {
+        handle(&mut writer, Request::OpenAccount(account)).await;
+        handle(&mut writer, Request::Faucet(account, 0)).await;
+    }
+    accepted(&mut writer, place(A, 1, Side::Buy, 11_000_000, 1)).await;
+    accepted(&mut writer, place(B, 1, Side::Sell, 11_000_000, 1)).await;
+    let resting = accepted(&mut writer, place(B, 2, Side::Sell, 12_000_000, 1)).await;
+    writer
+        .seal(
+            UtcMicros::new(T0 + 60_000_000),
+            UtcMicros::new(T0 + 60_000_100),
+            REF,
+        )
+        .await
+        .expect("seal");
+    let queued = writer
+        .handle(
+            Request::Modify {
+                account: B,
+                order: resting,
+                price: Price::new(9_600_000),
+                lots: Lots::new(1),
+                expected: Lots::new(1),
+            },
+            UtcMicros::new(T0 + 60_000_150),
+            REF,
+        )
+        .await
+        .expect("queued");
+    assert_eq!(queued.answer.reply, Reply::Queued { order: resting });
+    let settled = writer
+        .outcome(UtcMicros::new(T0 + 60_000_200))
+        .await
+        .expect("outcome");
+    assert_eq!(
+        writer.last_clear().map(|(price, _)| price),
+        Some(Price::new(11_000_000)),
+        "the batch cleared at 110"
+    );
+    assert_eq!(settled.answers.len(), 1);
+    assert_eq!(
+        settled.answers[0].reply,
+        Reply::Rejected(Reject::Collar),
+        "a sell at 96 is 4% under the frozen 100 but 12.7% under the 110 in force once the batch cleared"
+    );
+    let records = writer.records().await.expect("records");
+    let refused = records
+        .iter()
+        .find(|r| r.position == settled.answers[0].position)
+        .expect("the refusal")
+        .body
+        .clone();
+    assert!(
+        matches!(
+            refused,
+            Body::RequestRefused {
+                reason: Reject::Collar,
+                reference: Some(p),
+                ..
+            } if p == Price::new(11_000_000)
+        ),
+        "{refused:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_snapshot_at_a_time_no_record_can_hold_is_refused_and_the_writer_runs_on() {
+    let w = world().await;
+    let mut writer = w.start("a").await;
+    handle(&mut writer, Request::OpenAccount(A)).await;
+    writer
+        .snapshot(UtcMicros::new(u64::MAX))
+        .await
+        .expect_err("a time no record can hold");
+    assert!(!writer.is_stopped(), "the record was never sent");
+    assert_eq!(
+        handle(&mut writer, Request::Faucet(A, 0)).await,
+        Reply::Done
+    );
 }
