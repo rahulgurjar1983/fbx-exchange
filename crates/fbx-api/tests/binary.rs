@@ -1437,7 +1437,6 @@ async fn a_second_install_applies_a_new_writer_password_and_a_missing_migration(
         .batch_execute(
             "DROP INDEX journal_kind_seq; \
              ALTER TABLE journal DROP COLUMN kind; \
-             DELETE FROM record_kind WHERE kind IN ('book_listed', 'fee_released'); \
              DELETE FROM refinery_schema_history WHERE version = 6",
         )
         .await
