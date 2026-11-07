@@ -10,9 +10,9 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 work="$(mktemp -d)"
 project="fbx-smoke-$(openssl rand -hex 4)"
 port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')"
-compose=(docker compose -p "$project" -f "$root/deploy/compose.yaml")
+compose=(docker compose -p "$project" -f "$root/deploy/compose.yaml" -f "$root/check/smoke.compose.yaml")
 export FBX_SECRETS="$work/secrets" FBX_ENVIRONMENT=local FBX_PORT="$port" FBX_TAG="$project"
-export FBX_RETENTION_DAYS=1 FBX_SEAL_INTERVAL_MS=1000
+export FBX_RETENTION_DAYS=1 FBX_SEAL_INTERVAL_MS=1000 FBX_SMOKE_CHRONYC="$root/check/fixtures/trusted-chronyc"
 FBX_UID="$(id -u)" FBX_GID="$(id -g)"
 export FBX_UID FBX_GID
 
@@ -90,9 +90,15 @@ mc mb local/fbx-scratch >/dev/null
 denied "the exchange's storage user reading another bucket" "Access Denied" app_mc ls app/fbx-scratch
 app_mc ls app/fbx-journal >/dev/null \
   || { echo "FAIL: the exchange's storage user cannot list its own bucket" >&2; exit 1; }
+mc admin policy attach local consoleAdmin --user fbx-exchange >/dev/null
 "${compose[@]}" run --rm -T storage >/dev/null \
   || { echo "FAIL: the storage setup does not run a second time" >&2; exit 1; }
-echo "PASS: the bucket keeps every object in compliance mode for 1 day, so even the storage root cannot delete a version; the exchange's user can use it, and is denied making a bucket or reading another; the storage setup runs again cleanly"
+policies="$(mc admin user info --json local fbx-exchange | python3 -c 'import json, sys; print(json.load(sys.stdin).get("policyName"))')"
+[ "$policies" = fbx-journal ] || { echo "FAIL: after a second setup fbx-exchange holds '$policies'" >&2; exit 1; }
+denied "the exchange's storage user making a bucket after a second setup" "Access Denied" app_mc mb app/fbx-other
+"${compose[@]}" run --rm -T databases >/dev/null \
+  || { echo "FAIL: the database setup does not run a second time" >&2; exit 1; }
+echo "PASS: the bucket keeps every object in compliance mode for 1 day, so even the storage root cannot delete a version; the exchange's user can use it, and is denied making a bucket or reading another; a second storage setup strips a broader policy, and the database setup runs again"
 
 feed_rc=0
 feed="$("${compose[@]}" run --rm --no-deps -T exchange check-feed 2>"$work/feed.err")" || feed_rc=$?
@@ -103,69 +109,43 @@ case "$feed_rc" in
   *) echo "FAIL: check-feed could not read Coinbase from inside the image (exit $feed_rc): $why" >&2; exit 1 ;;
 esac
 
-clock=""
+reading=""
 for _ in $(seq 1 120); do
-  if ! line="$("${compose[@]}" exec -T chrony chronyc -h 127.0.0.1 -p 3230 -n -c tracking 2>"$work/chrony.err")"; then
-    sleep 1
-    continue
+  if reading="$("${compose[@]}" exec -T exchange /usr/local/bin/fbx-chronyc -n -c tracking 2>"$work/chrony.err")" \
+    && [ "$(tr -cd , <<<"$reading" | wc -c)" = 13 ]; then
+    break
   fi
-  clock="$(python3 - "$line" <<'PY'
-import sys
-f = sys.argv[1].strip().split(",")
-if len(f) != 14:
-    sys.exit(f"chronyc gave a line that is not 14 fields: {sys.argv[1]!r}")
-if f[13] == "Not synchronised":
-    sys.exit(0)
-if f[13] != "Normal":
-    print(f"untrusted: leap status {f[13]}")
-    sys.exit(0)
-ns = lambda s: round(abs(float(s)) * 1e9)
-print(ns(f[4]) + ns(f[11]) + (ns(f[10]) + 1) // 2)
-PY
-)"
-  [ -n "$clock" ] && break
+  reading=""
   sleep 1
 done
-if [ -z "$clock" ]; then
-  [ -n "${line:-}" ] || { echo "FAIL: chronyc never answered in 120 s: $(cat "$work/chrony.err")" >&2; exit 1; }
-  clock="untrusted: not synchronised after 120 s"
+[ -n "$reading" ] || { echo "FAIL: the image's chronyc never read the chrony container: $(cat "$work/chrony.err")" >&2; exit 1; }
+if "${compose[@]}" exec -T minio getent hosts chrony >/dev/null 2>&1; then
+  echo "FAIL: a container off the clock network can reach chrony" >&2; exit 1
 fi
+echo "PASS: the image's chronyc reads the chrony container over a network only the exchange shares (leap status ${reading##*,}); whether a real clock is trusted is the certification soak's check, and the server's response to an untrusted one is the binary tests'"
 
-if [[ "$clock" =~ ^[0-9]+$ ]] && [ "$clock" -le 1000000 ]; then
-  echo "PASS: chrony synchronised; its error bound is ${clock} ns"
-  status=""
-  for _ in $(seq 1 120); do
-    status="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port/v1/markets" || true)"
-    [ "$status" = 200 ] && break
-    sleep 1
-  done
-  [ "$status" = 200 ] || { echo "FAIL: the clock is trusted but /v1/markets answered '$status'" >&2; exit 1; }
-  seals=0
-  for _ in $(seq 1 60); do
-    seals="$(journal "SELECT count(*) FROM journal WHERE line LIKE '%\"kind\":\"seal\"%'")"
-    [ "$seals" -ge 1 ] && break
-    sleep 1
-  done
-  [ "$seals" -ge 1 ] || { echo "FAIL: the clock is trusted but nothing sealed in 60 s" >&2; exit 1; }
-  faucet="$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$port/v1/faucet" || true)"
-  [ "$faucet" = 401 ] || { echo "FAIL: a local stack should have the faucet, but an unsigned claim answered '$faucet'" >&2; exit 1; }
-  echo "PASS: on a trusted clock the front answers, the server seals ($seals batches), and the local stack has the faucet"
-
-  segments="$(mc ls --recursive local/fbx-journal | grep -vc ' probe$' || true)"
-  [ "$segments" -ge 1 ] || { echo "FAIL: the clock is trusted but the exchange put no segment in the bucket" >&2; exit 1; }
-  echo "PASS: the exchange archives $segments objects with its bucket-scoped user"
-else
-  echo "PASS: chrony answers, but its clock is not trusted: ${clock}"
-  waited=""
-  for _ in $(seq 1 60); do
-    waited="$("${compose[@]}" logs --no-color exchange 2>&1 | grep -c launch_waits_for_trusted_clock || true)"
-    [ "$waited" -ge 1 ] && break
-    sleep 1
-  done
-  [ "$waited" -ge 1 ] || { echo "FAIL: the clock is untrusted but the server did not say it waits" >&2; exit 1; }
-  records="$(journal "SELECT count(*) FROM journal")"
-  [ "$records" -eq 0 ] || { echo "FAIL: the clock is untrusted yet the journal holds $records records" >&2; exit 1; }
+status=""
+for _ in $(seq 1 120); do
   status="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port/v1/markets" || true)"
-  [ "$status" = 502 ] || { echo "FAIL: the front should have nothing behind it yet, but answered '$status'" >&2; exit 1; }
-  echo "PASS: on an untrusted clock the server waits to launch, writes nothing, and the front answers 502 (spec 1 Records 7)"
-fi
+  [ "$status" = 200 ] && break
+  sleep 1
+done
+[ "$status" = 200 ] || { echo "FAIL: on a trusted clock line /v1/markets answered '$status'" >&2; exit 1; }
+seals=0
+for _ in $(seq 1 60); do
+  seals="$(journal "SELECT count(*) FROM journal WHERE line LIKE '%\"kind\":\"seal\"%'")"
+  [ "$seals" -ge 1 ] && break
+  sleep 1
+done
+[ "$seals" -ge 1 ] || { echo "FAIL: on a trusted clock line nothing sealed in 60 s" >&2; exit 1; }
+faucet="$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$port/v1/faucet" || true)"
+[ "$faucet" = 401 ] || { echo "FAIL: a local stack should have the faucet, but an unsigned claim answered '$faucet'" >&2; exit 1; }
+echo "PASS: on a trusted clock line the front answers, the server seals ($seals batches), and the local stack has the faucet"
+segments=0
+for _ in $(seq 1 60); do
+  segments="$(mc ls --recursive local/fbx-journal | grep -vc ' probe$' || true)"
+  [ "$segments" -ge 1 ] && break
+  sleep 1
+done
+[ "$segments" -ge 1 ] || { echo "FAIL: the exchange put no segment in the bucket in 60 s" >&2; exit 1; }
+echo "PASS: the exchange archives $segments objects with its bucket-scoped user"
