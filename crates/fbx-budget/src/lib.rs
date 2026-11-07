@@ -197,7 +197,8 @@ const GET: Step = step(Threshold::Unit, Op::BucketGet);
 const PUT: Step = step(Threshold::Unit, Op::BucketPut);
 
 /// Every path that runs under the writer's lease. A request can seal a passed time and archive
-/// its outcome first, so its steps include the seal's and the archive's.
+/// its outcome first, so its steps include the seal's and the archive's; a start that restores a
+/// sealed batch commits its outcome.
 pub const PATHS: &[Path] = &[
     Path {
         name: "request",
@@ -225,7 +226,7 @@ pub const PATHS: &[Path] = &[
     },
     Path {
         name: "start",
-        steps: &[UNIT, GET],
+        steps: &[UNIT, GET, COMMIT],
     },
 ];
 
