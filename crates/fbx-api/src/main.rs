@@ -13,7 +13,7 @@
 //! - `FBX_LISTEN`: the address to serve on. It must be a loopback address: the API is plain
 //!   HTTP and a front on the same machine terminates TLS (spec 1 part 2, Transport).
 //! - `FBX_SEAL_INTERVAL_MS`: the seal interval (spec 1 rule 1).
-//! - Optional: `FBX_HOLDER` (lease holder name), `FBX_LEASE_MS` (default 15000, at least 10000),
+//! - Optional: `FBX_HOLDER` (lease holder name), `FBX_LEASE_MS` (default 15000, from 15000 to 3600000),
 //!   `FBX_RATE` (requests a second per account, default 20), `FBX_PEER_RATE` (signed requests
 //!   a second per client address before the key lookup, default 100), `FBX_FEED_URL` (default
 //!   Coinbase's level-1 book), `FBX_FEED_CA` (a PEM file to trust instead of the system's
@@ -26,9 +26,9 @@
 //! lock for 5 seconds, is refused with its setting named. Each journal statement gives up after
 //! 2.5 seconds. Each bucket call is bounded too: an attempt, each read and each object's body by
 //! the lower of 3 seconds and an eighth of the lease, the call by a quarter of it, so a silent
-//! bucket is a records outage and never stops the loop. The lease is renewed before each unit of
-//! long work once a tenth of it has passed, so the floor of 10 seconds holds: a tenth, one bucket
-//! read with its body and two statements stay under it.
+//! bucket is a records outage and never stops the loop. Every statement, bucket call and chrony
+//! read on the writer's paths is preceded by a lease check, and `fbx-budget` proves the worst gap
+//! between two renewals fits in every lease from 15 seconds to an hour (fbx-exchange spec 2).
 //!
 //! chronyc must give a tracking line within 10 seconds of the start, synchronised or not, or the
 //! process stops with `FBX_CHRONYC` named. chrony is then read every 200 ms, each read bounded

@@ -68,8 +68,9 @@ pub const FEED_EVERY: Duration = ms(1_000);
 pub const FEED_FETCH_BOUND: Duration = ms(2_000);
 /// The largest feed body read, in bytes.
 pub const FEED_BODY_MAX: usize = 64 * 1024;
-/// The shortest lease the exchange runs with.
-pub const MIN_LEASE: Duration = ms(10_000);
+/// The shortest lease the exchange runs with: the shortest for which every path's worst gap
+/// fits, a bucket put being the longest step.
+pub const MIN_LEASE: Duration = ms(15_000);
 /// The lease when none is set.
 pub const DEFAULT_LEASE: Duration = ms(15_000);
 /// The longest lease the exchange runs with.
@@ -237,15 +238,22 @@ pub const PATHS: &[Path] = &[
     },
 ];
 
-/// The longest a lease must hold from a renewal's start on a path of `steps`: the worst
-/// threshold and operation after it, then the renew statement.
+/// The longest a lease must hold from a renewal's start on a path of `steps`.
+///
+/// The next check comes no earlier than the renewal's own return, which can take a statement's
+/// bound, so each step waits the longer of its threshold and that; then its operation, then the
+/// next renew statement.
 #[must_use]
 pub fn worst_gap(steps: &[Step], lease: Duration) -> Duration {
     steps
         .iter()
-        .map(|s| threshold(s.threshold, lease).saturating_add(op_bound(s.op, lease)))
+        .map(|s| {
+            threshold(s.threshold, lease)
+                .max(STATEMENT_BOUND)
+                .saturating_add(op_bound(s.op, lease))
+        })
         .max()
-        .unwrap_or(Duration::ZERO)
+        .unwrap_or(STATEMENT_BOUND)
         .saturating_add(STATEMENT_BOUND)
 }
 
