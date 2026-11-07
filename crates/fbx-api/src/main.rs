@@ -38,7 +38,8 @@
 //! replaces one from a read that began later. Nothing is journaled, and the lease
 //! is not taken, until the clock is trusted, at a launch or a restart; if trust is lost while the
 //! lease is being taken, the process stops so that it starts again. A fetched quote replaces the
-//! held one only if it passes the reference's checks; a book that gives no quote clears it. When the writer stops after a failure, the
+//! held one only if it passes the reference's checks; a book that gives no quote leaves the held
+//! one to age out. When the writer stops after a failure, the
 //! process exits with an error so that its supervisor starts it again, and so does it when the
 //! chrony or feed follower stops or the key store's or API journal's connection is lost, naming it.
 //!
@@ -66,11 +67,11 @@ use aws_sdk_s3::config::BehaviorVersion;
 use fbx_api::http::{App, AppConfig, TrustedHop};
 use fbx_api::keys::{Keys, MasterKey};
 use fbx_api::{
-    COINBASE_BOOK, ChronyError, Clock, ClockHealth, Coinbase, FixedFeed, ServiceConfig,
-    SystemClock, read_chronyc,
+    COINBASE_BOOK, ChronyError, Clock, ClockHealth, Coinbase, FeedError, FixedFeed, Quote,
+    ServiceConfig, SystemClock, read_chronyc,
 };
 use fbx_io::{JournalDb, SegmentStore};
-use fbx_journal::Generation;
+use fbx_journal::{Generation, UtcMicros};
 use fbx_server::Writer;
 use rand::RngExt;
 use tokio_postgres::NoTls;
@@ -497,25 +498,30 @@ async fn follow_feed(coinbase: Coinbase, feed: Arc<FixedFeed>, clock: Arc<System
     let mut state = "feed_read_ok";
     loop {
         every.tick().await;
-        let (now, why) = match coinbase.fetch().await {
-            Ok(Some(quote)) if feed.offer(quote, clock.now()) => ("feed_read_ok", String::new()),
-            Ok(Some(quote)) => (
-                "feed_read_failed",
-                format!(": a quote that fails the reference checks: {quote:?}"),
-            ),
-            Ok(None) => {
-                feed.set(None);
-                (
-                    "feed_no_quote",
-                    ": the book is in an auction, missing a side, crossed or at zero".to_owned(),
-                )
-            }
-            Err(e) => ("feed_read_failed", format!(": {e}")),
-        };
+        let (now, why) = take_fetch(coinbase.fetch().await, &feed, clock.now());
         if now != state {
             eprintln!("fbx-exchange: {now}{why}");
             state = now;
         }
+    }
+}
+
+fn take_fetch(
+    fetched: Result<Option<Quote>, FeedError>,
+    feed: &FixedFeed,
+    now: UtcMicros,
+) -> (&'static str, String) {
+    match fetched {
+        Ok(Some(quote)) if feed.offer(quote, now) => ("feed_read_ok", String::new()),
+        Ok(Some(quote)) => (
+            "feed_read_failed",
+            format!(": a quote that fails the reference checks: {quote:?}"),
+        ),
+        Ok(None) => (
+            "feed_no_quote",
+            ": the book is in an auction, missing a side, crossed or at zero".to_owned(),
+        ),
+        Err(e) => ("feed_read_failed", format!(": {e}")),
     }
 }
 
