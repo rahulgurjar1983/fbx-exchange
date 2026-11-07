@@ -14,22 +14,67 @@ CALENDAR = {
 
 
 TEST_MODULE = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{")
-NOISE = re.compile(r"//.*$|\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])'")
+RAW = re.compile(r'b?r(#*)"')
 
 
-def test_module_end(lines, attribute):
+def blank(text):
+    out = []
+    i, n = 0, len(text)
+
+    def keep_newlines(chunk):
+        return "".join(c if c == "\n" else " " for c in chunk)
+
+    while i < n:
+        if text.startswith("//", i):
+            j = text.find("\n", i)
+            j = n if j < 0 else j
+            out.append(keep_newlines(text[i:j]))
+            i = j
+        elif text.startswith("/*", i):
+            depth, j = 1, i + 2
+            while j < n and depth:
+                if text.startswith("/*", j):
+                    depth, j = depth + 1, j + 2
+                elif text.startswith("*/", j):
+                    depth, j = depth - 1, j + 2
+                else:
+                    j += 1
+            out.append(keep_newlines(text[i:j]))
+            i = j
+        elif (m := RAW.match(text, i)) and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
+            end = '"' + m.group(1)
+            j = text.find(end, m.end())
+            j = n if j < 0 else j + len(end)
+            out.append(keep_newlines(text[i:j]))
+            i = j
+        elif text[i] == '"':
+            j = i + 1
+            while j < n and text[j] != '"':
+                j += 2 if text[j] == "\\" else 1
+            j = min(j + 1, n)
+            out.append(keep_newlines(text[i:j]))
+            i = j
+        elif text[i] == "'" and (m := re.match(r"'(?:\\.[^']*|[^'\\])'", text[i:])):
+            out.append(keep_newlines(m.group(0)))
+            i += len(m.group(0))
+        else:
+            out.append(text[i])
+            i += 1
+    return "".join(out)
+
+
+def test_module_end(code, attribute):
     first = attribute
-    while first < len(lines) and lines[first].strip().startswith("#["):
+    while first < len(code) and code[first].strip().startswith("#["):
         first += 1
-    if first >= len(lines) or not TEST_MODULE.match(lines[first]):
+    if first >= len(code) or not TEST_MODULE.match(code[first]):
         return attribute
     depth = 0
-    for n in range(first, len(lines)):
-        code = NOISE.sub("", lines[n])
-        depth += code.count("{") - code.count("}")
+    for n in range(first, len(code)):
+        depth += code[n].count("{") - code[n].count("}")
         if depth <= 0:
             return n + 1
-    return len(lines)
+    return len(code)
 
 
 def scan(root):
@@ -37,13 +82,15 @@ def scan(root):
     for path in sorted((root / "crates").glob("*/src/**/*.rs")):
         if path.relative_to(root / "crates").parts[0] == "fbx-budget":
             continue
-        lines = path.read_text().splitlines()
+        text = path.read_text()
+        lines = text.splitlines()
+        code = blank(text).splitlines()
         skip_until = 0
         for n, line in enumerate(lines, 1):
             if n <= skip_until:
                 continue
-            if line.strip() == "#[cfg(test)]":
-                skip_until = test_module_end(lines, n)
+            if code[n - 1].strip() == "#[cfg(test)]":
+                skip_until = test_module_end(code, n)
                 continue
             m = UNIT_CONST.search(line)
             if m and m.group(1) in CALENDAR:
