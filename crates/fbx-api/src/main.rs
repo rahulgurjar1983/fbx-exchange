@@ -68,7 +68,7 @@ use fbx_api::http::{App, AppConfig, TrustedHop};
 use fbx_api::keys::{Keys, MasterKey};
 use fbx_api::{
     COINBASE_BOOK, ChronyError, Clock, ClockHealth, Coinbase, FeedError, FixedFeed, Quote,
-    ServiceConfig, SystemClock, read_chronyc,
+    ServiceConfig, SystemClock, check_trust, read_chronyc,
 };
 use fbx_io::{JournalDb, SegmentStore};
 use fbx_journal::{Generation, UtcMicros};
@@ -610,14 +610,16 @@ async fn run() -> Result<(), String> {
     let listener = tokio::net::TcpListener::bind(s.listen)
         .await
         .map_err(|e| format!("FBX_LISTEN {}: {e}", s.listen))?;
-    let db = tokio::time::timeout(
+    let mut db = tokio::time::timeout(
         LEASE_CONNECT_TIMEOUT,
         JournalDb::connect(&s.journal_url, &s.holder, s.lease),
     )
     .await
     .map_err(|_e| "FBX_JOURNAL_URL: the lease was not taken in 15 s".to_owned())?
     .map_err(|e| format!("FBX_JOURNAL_URL: {e}"))?;
-    clock.check().await;
+    check_trust(&mut db, &*clock)
+        .await
+        .map_err(|e| format!("FBX_JOURNAL_URL: {e}"))?;
     if clock.health().is_fault() {
         return Err("the clock lost its trust while the lease was taken".to_owned());
     }

@@ -10,6 +10,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+fbx-budget = { path = "../fbx-budget" }
 fbx-core = { path = "../fbx-core" }
 fbx-io = { path = "../fbx-io" }
 fbx-journal = { path = "../fbx-journal" }

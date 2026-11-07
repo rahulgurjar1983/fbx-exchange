@@ -3,7 +3,11 @@ use std::time::Duration;
 use fbx_journal::{Checkpoint, Generation, Position, Record, RecordHash, Segment, SegmentKey};
 use tokio_postgres::{Client, GenericClient, NoTls};
 
+use fbx_budget::Op;
+use tokio::time::Instant;
+
 use crate::error::IoError;
+use crate::trace::{Event, Trace};
 
 mod embedded {
     refinery::embed_migrations!("migrations");
@@ -113,6 +117,8 @@ pub struct JournalDb {
     client: Client,
     epoch: i64,
     ttl_ms: i64,
+    renewed: Instant,
+    trace: Option<Trace>,
 }
 
 impl JournalDb {
@@ -140,6 +146,7 @@ impl JournalDb {
             .query_one("SELECT pg_backend_pid()", &[])
             .await?
             .get(0);
+        let asked = Instant::now();
         let params: [&(dyn tokio_postgres::types::ToSql + Sync); 2] = [&holder, &ttl_ms];
         let acquire = client.query_one("SELECT fbx_acquire($1, $2)", &params);
         let end_blockers = async {
@@ -160,7 +167,62 @@ impl JournalDb {
             client,
             epoch,
             ttl_ms,
+            renewed: asked,
+            trace: None,
         })
+    }
+
+    /// Logs every check and statement from now on to `trace`.
+    #[cfg(feature = "test-util")]
+    #[must_use]
+    pub fn traced(mut self, trace: Trace) -> Self {
+        self.trace = Some(trace);
+        self
+    }
+
+    /// When the lease was last extended: the moment just before the statement that extended it
+    /// was sent, so the lease surely holds for its length from then.
+    #[must_use]
+    pub const fn renewed(&self) -> Instant {
+        self.renewed
+    }
+
+    /// Checks the lease before an operation: renews it if `threshold` has passed since the last
+    /// renewal, and answers whether it did (fbx-exchange spec 2). A zero threshold always
+    /// renews.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`IoError::is_fenced`] if the lease is lost, and on a database error.
+    pub async fn check(&mut self, threshold: Duration) -> Result<bool, IoError> {
+        let due = self.renewed.elapsed() >= threshold;
+        self.log(Event::Check {
+            threshold,
+            renewed: due,
+        });
+        if due {
+            let started = Instant::now();
+            bounded(async {
+                self.client
+                    .execute("SELECT fbx_renew($1, $2)", &[&self.epoch, &self.ttl_ms])
+                    .await
+                    .map_err(IoError::from_database)?;
+                Ok(())
+            })
+            .await?;
+            self.renewed = started;
+        }
+        Ok(due)
+    }
+
+    fn log(&self, event: Event) {
+        if let Some(trace) = &self.trace {
+            trace.push(event);
+        }
+    }
+
+    fn statement(&self) {
+        self.log(Event::Op(Op::Statement));
     }
 
     /// This writer's epoch.
@@ -175,20 +237,13 @@ impl JournalDb {
         Duration::from_millis(u64::try_from(self.ttl_ms).unwrap_or(0))
     }
 
-    /// Extends the lease by its length from now.
+    /// Extends the lease by its length from now: a check with a zero threshold.
     ///
     /// # Errors
     ///
     /// Fails with [`IoError::is_fenced`] if the lease has expired or been taken over.
     pub async fn renew(&mut self) -> Result<(), IoError> {
-        bounded(async {
-            self.client
-                .execute("SELECT fbx_renew($1, $2)", &[&self.epoch, &self.ttl_ms])
-                .await
-                .map_err(IoError::from_database)?;
-            Ok(())
-        })
-        .await
+        self.check(Duration::ZERO).await.map(|_| ())
     }
 
     /// Writes records at the end of the journal in one transaction, under the lease.
@@ -200,6 +255,7 @@ impl JournalDb {
     /// hash, keeps its generation (a recovery starts a new one from the tail), and an empty
     /// journal starts with the launch record.
     pub async fn append(&mut self, records: &[Record]) -> Result<(), IoError> {
+        self.statement();
         bounded(async {
             let lines = records
                 .iter()
@@ -220,6 +276,7 @@ impl JournalDb {
     ///
     /// Fails on a database error or a malformed row.
     pub async fn tail(&self) -> Result<Option<Checkpoint>, IoError> {
+        self.statement();
         bounded(async { tail(&self.client).await }).await
     }
 
@@ -234,6 +291,7 @@ impl JournalDb {
     /// (or at the journal's first record) and holds every record in it in one generation, and
     /// on a database error, including when the segment is already defined.
     pub async fn define_segment(&mut self, first: u64, last: u64) -> Result<Segment, IoError> {
+        self.statement();
         bounded(async {
             let txn = self.client.transaction().await?;
             txn.execute(
@@ -256,6 +314,7 @@ impl JournalDb {
     /// Fails on a database error, or if the rows no longer give the defined last number and
     /// end hash.
     pub async fn segment(&self, first: u64) -> Result<Option<Segment>, IoError> {
+        self.statement();
         bounded(async {
             let Some(row) = self
                 .client
@@ -286,6 +345,7 @@ impl JournalDb {
     ///
     /// Fails if there is no record `first`, or on a database error.
     pub async fn generation_end(&self, first: u64) -> Result<u64, IoError> {
+        self.statement();
         bounded(async {
             let last: Option<i64> = self
                 .client
@@ -307,6 +367,7 @@ impl JournalDb {
     ///
     /// Fails on a database error or a line that is not a record.
     pub async fn records(&self, first: u64) -> Result<Vec<Record>, IoError> {
+        self.statement();
         bounded(async {
             self.client
                 .query(
@@ -327,6 +388,7 @@ impl JournalDb {
     ///
     /// Fails on a database error or a line that is not a record.
     pub async fn snapshot_records(&self) -> Result<Vec<Record>, IoError> {
+        self.statement();
         bounded(async {
             self.client
                 .query(
@@ -348,7 +410,8 @@ impl JournalDb {
     ///
     /// Fails on a database error or a malformed row.
     pub async fn segments(&self) -> Result<Vec<SegmentKey>, IoError> {
-        bounded(async { self.segments_from(1).await }).await
+        self.statement();
+        self.segment_keys(1).await
     }
 
     /// The keys of every defined segment that starts at `first` or later, in order.
@@ -357,6 +420,11 @@ impl JournalDb {
     ///
     /// Fails on a database error or a malformed row.
     pub async fn segments_from(&self, first: u64) -> Result<Vec<SegmentKey>, IoError> {
+        self.statement();
+        self.segment_keys(first).await
+    }
+
+    async fn segment_keys(&self, first: u64) -> Result<Vec<SegmentKey>, IoError> {
         bounded(async {
             self.client
                 .query(
@@ -377,6 +445,7 @@ impl JournalDb {
     ///
     /// Fails on a database error or a malformed row.
     pub async fn last_defined(&self) -> Result<u64, IoError> {
+        self.statement();
         bounded(async {
             let last: Option<i64> = self
                 .client
