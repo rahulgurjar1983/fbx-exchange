@@ -626,32 +626,6 @@ async fn the_database_refuses_an_envelope_that_breaks_record_format_1() {
             "{what}: {err}"
         );
     }
-    let line = r[5].to_line().expect("line");
-    for (what, time) in [
-        ("month 13", "2026-13-05T00:00:07.000000Z"),
-        ("before 1970", "1969-12-31T23:59:59.000000Z"),
-        ("day 32", "2026-11-32T00:00:07.000000Z"),
-    ] {
-        let at = line.find("\"time\":\"").expect("a time") + 8;
-        let bad = format!("{}{time}{}", &line[..at], &line[at + 27..]);
-        let err = raw
-            .execute(
-                "SELECT fbx_append($1, $2)",
-                &[&w.epoch(), &vec![bad.clone()]],
-            )
-            .await
-            .expect_err(what);
-        assert_eq!(
-            err.code().map(tokio_postgres::error::SqlState::code),
-            Some("FB003"),
-            "{what}: {bad}: {err}"
-        );
-        assert!(
-            err.as_db_error()
-                .is_some_and(|e| e.message().contains("time")),
-            "{what} is refused for its time: {err}"
-        );
-    }
     w.append(&r[5..])
         .await
         .expect("the unchanged line is taken");
@@ -740,6 +714,44 @@ async fn the_database_refuses_a_launch_that_names_an_account() {
         Some("FB003"),
         "{err}"
     );
+}
+
+#[tokio::test]
+async fn the_database_refuses_a_time_that_is_not_a_real_instant_from_1970() {
+    let db = fresh().await;
+    let r = records(6);
+    let mut w = writer(&db, "a", Duration::from_secs(30)).await;
+    w.append(&r[..5]).await.expect("append");
+    let raw = connect(&db.writer_url).await;
+    let line = r[5].to_line().expect("line");
+    for (what, time) in [
+        ("month 13", "2026-13-05T00:00:07.000000Z"),
+        ("before 1970", "1969-12-31T23:59:59.000000Z"),
+        ("day 32", "2026-11-32T00:00:07.000000Z"),
+    ] {
+        let at = line.find("\"time\":\"").expect("a time") + 8;
+        let bad = format!("{}{time}{}", &line[..at], &line[at + 27..]);
+        let err = raw
+            .execute(
+                "SELECT fbx_append($1, $2)",
+                &[&w.epoch(), &vec![bad.clone()]],
+            )
+            .await
+            .expect_err(what);
+        assert_eq!(
+            err.code().map(tokio_postgres::error::SqlState::code),
+            Some("FB003"),
+            "{what}: {bad}: {err}"
+        );
+        assert!(
+            err.as_db_error()
+                .is_some_and(|e| e.message().contains("time")),
+            "{what} is refused for its time: {err}"
+        );
+    }
+    w.append(&r[5..])
+        .await
+        .expect("the line with its real time is taken");
 }
 
 #[tokio::test]
