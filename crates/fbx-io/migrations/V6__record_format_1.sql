@@ -30,6 +30,7 @@ BEGIN
         IF jsonb_typeof(j) IS DISTINCT FROM 'object'
             OR (SELECT array_agg(key ORDER BY key) FROM jsonb_object_keys(j) AS key)
                IS DISTINCT FROM ARRAY['account', 'body', 'fmt', 'gen', 'kind', 'prev', 'seq', 'time']
+            OR line !~ '^\{"account":(null|"[0-9a-f]{32}"),"body":\{.*\},"fmt":1,"gen":"[0-9a-f]{32}","kind":"[a-z_]+","prev":"[0-9a-f]{64}","seq":[1-9][0-9]{0,15},"time":"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}Z"\}$'
             OR jsonb_typeof(j->'fmt') IS DISTINCT FROM 'number'
             OR j->>'fmt' IS DISTINCT FROM '1'
             OR NOT (jsonb_typeof(j->'account') = 'null'

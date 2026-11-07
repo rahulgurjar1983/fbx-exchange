@@ -529,6 +529,9 @@ impl Record {
             return Err(JournalError::new("not canonical", line));
         }
         let wire: RecordWire = from_value(value)?;
+        if wire.seq == 0 {
+            return Err(JournalError::new("a seq is from 1", line));
+        }
         let record = Self {
             position: Position::new(Generation::new(parse_hex128(&wire.generation)?), wire.seq),
             time: parse_time(&wire.time)?,
