@@ -1,0 +1,389 @@
+{
+ "format": 3,
+ "position": {
+  "gen": "5f0c2b9e7a1d4c3b8e6f0a9d2c7b1e45",
+  "seq": 37
+ },
+ "hash": "9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d",
+ "rule_version": 1,
+ "record_format": 1,
+ "assets": [
+  {
+   "asset": "BTC",
+   "scale": 8
+  },
+  {
+   "asset": "USDT",
+   "scale": 6
+  }
+ ],
+ "terms": {
+  "product": "spot",
+  "base": "BTC",
+  "quote": "USDT",
+  "settlement": "USDT",
+  "tick": 10000,
+  "lot": 10000,
+  "max_lots": 10000000,
+  "rule_version": 1,
+  "expiry": null,
+  "strike": null,
+  "option_type": null,
+  "exercise_style": null,
+  "settlement_style": null,
+  "instrument_id": null
+ },
+ "book": {
+  "engine": {
+   "accounts": [
+    [
+     "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+     {
+      "funds": {
+       "btc_available": 10020000,
+       "btc_reserved": 0,
+       "usdt_available": 9982012000,
+       "usdt_reserved": 5994000
+      },
+      "faucet_day": 20765,
+      "answers": [
+       [
+        1,
+        {
+         "reply": {
+          "kind": "accepted",
+          "order": 9
+         },
+         "batch": null
+        }
+       ],
+       [
+        2,
+        {
+         "reply": {
+          "kind": "accepted",
+          "order": 13
+         },
+         "batch": null
+        }
+       ],
+       [
+        3,
+        {
+         "reply": {
+          "kind": "accepted",
+          "order": 25
+         },
+         "batch": null
+        }
+       ],
+       [
+        4,
+        {
+         "reply": {
+          "kind": "rejected",
+          "reason": "funds"
+         },
+         "batch": null
+        }
+       ],
+       [
+        5,
+        {
+         "reply": {
+          "kind": "accepted",
+          "order": 30
+         },
+         "batch": null
+        }
+       ]
+      ]
+     }
+    ],
+    [
+     "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+     {
+      "funds": {
+       "btc_available": 9970000,
+       "btc_reserved": 10000,
+       "usdt_available": 10006082000,
+       "usdt_reserved": 5904000
+      },
+      "faucet_day": 20765,
+      "answers": [
+       [
+        1,
+        {
+         "reply": {
+          "kind": "accepted",
+          "order": 11
+         },
+         "batch": null
+        }
+       ],
+       [
+        2,
+        {
+         "reply": {
+          "kind": "accepted",
+          "order": 35
+         },
+         "batch": null
+        }
+       ]
+      ]
+     }
+    ],
+    [
+     "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
+     {
+      "funds": {
+       "btc_available": 0,
+       "btc_reserved": 0,
+       "usdt_available": 0,
+       "usdt_reserved": 0
+      },
+      "faucet_day": null,
+      "answers": []
+     }
+    ]
+   ],
+   "live": [
+    [
+     11,
+     {
+      "account": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+      "open": {
+       "id": 11,
+       "side": "sell",
+       "price": 5990000,
+       "lots": 1,
+       "batch": 15,
+       "seq": 11,
+       "tif": "gtc",
+       "sealed": true,
+       "held": {
+        "asset": "BTC",
+        "amount": 10000
+       },
+       "fee_reserved": 0
+      }
+     }
+    ],
+    [
+     30,
+     {
+      "account": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+      "open": {
+       "id": 30,
+       "side": "buy",
+       "price": 5990000,
+       "lots": 1,
+       "batch": 32,
+       "seq": 30,
+       "tif": "gtc",
+       "sealed": true,
+       "held": {
+        "asset": "USDT",
+        "amount": 5990000
+       },
+       "fee_reserved": 4000
+      }
+     }
+    ],
+    [
+     35,
+     {
+      "account": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+      "open": {
+       "id": 35,
+       "side": "buy",
+       "price": 5900000,
+       "lots": 1,
+       "batch": null,
+       "seq": 35,
+       "tif": "ioc",
+       "sealed": false,
+       "held": {
+        "asset": "USDT",
+        "amount": 5900000
+       },
+       "fee_reserved": 4000
+      }
+     }
+    ]
+   ],
+   "gone": [
+    [
+     9,
+     [
+      "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+      "filled",
+      15
+     ]
+    ],
+    [
+     13,
+     [
+      "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+      "expired",
+      15
+     ]
+    ],
+    [
+     25,
+     [
+      "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+      "cancelled",
+      null
+     ]
+    ]
+   ],
+   "rotation": [
+    [
+     "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+     15
+    ],
+    [
+     "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+     15
+    ]
+   ],
+   "opened_this_batch": [
+    "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3"
+   ],
+   "sealed": {
+    "batch": 32,
+    "reference": 5996000,
+    "orders": [
+     {
+      "id": 11,
+      "account": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+      "side": "sell",
+      "price": 5990000,
+      "lots": 1,
+      "batch": 15,
+      "seq": 11
+     },
+     {
+      "id": 30,
+      "account": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+      "side": "buy",
+      "price": 5990000,
+      "lots": 1,
+      "batch": 32,
+      "seq": 30
+     }
+    ]
+   },
+   "queued": [
+    [
+     33,
+     "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+     30,
+     {
+      "kind": "modify",
+      "price": 5980000,
+      "lots": 1,
+      "expected": 1
+     }
+    ],
+    [
+     34,
+     "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+     11,
+     {
+      "kind": "cancel"
+     }
+    ]
+   ],
+   "fee_account": 8000
+  },
+  "batches": [
+   [
+    15,
+    {
+     "gen": "5f0c2b9e7a1d4c3b8e6f0a9d2c7b1e45",
+     "seq": 15
+    }
+   ],
+   [
+    32,
+    {
+     "gen": "5f0c2b9e7a1d4c3b8e6f0a9d2c7b1e45",
+     "seq": 32
+    }
+   ]
+  ],
+  "sealed": {
+   "gen": "5f0c2b9e7a1d4c3b8e6f0a9d2c7b1e45",
+   "seq": 32
+  },
+  "reference": 5996000,
+  "placed": [
+   [
+    "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    1,
+    {
+     "gen": "5f0c2b9e7a1d4c3b8e6f0a9d2c7b1e45",
+     "seq": 9
+    }
+   ],
+   [
+    "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    2,
+    {
+     "gen": "5f0c2b9e7a1d4c3b8e6f0a9d2c7b1e45",
+     "seq": 13
+    }
+   ],
+   [
+    "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    3,
+    {
+     "gen": "5f0c2b9e7a1d4c3b8e6f0a9d2c7b1e45",
+     "seq": 25
+    }
+   ],
+   [
+    "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    4,
+    {
+     "gen": "5f0c2b9e7a1d4c3b8e6f0a9d2c7b1e45",
+     "seq": 27
+    }
+   ],
+   [
+    "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    5,
+    {
+     "gen": "5f0c2b9e7a1d4c3b8e6f0a9d2c7b1e45",
+     "seq": 30
+    }
+   ],
+   [
+    "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+    1,
+    {
+     "gen": "5f0c2b9e7a1d4c3b8e6f0a9d2c7b1e45",
+     "seq": 11
+    }
+   ],
+   [
+    "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+    2,
+    {
+     "gen": "5f0c2b9e7a1d4c3b8e6f0a9d2c7b1e45",
+     "seq": 35
+    }
+   ]
+  ],
+  "last_clear": [
+   5995000,
+   1794096060250000
+  ],
+  "last_scheduled": 1794096120000000,
+  "recovered_at": null,
+  "launched_at": 1794096000000000
+ }
+}
