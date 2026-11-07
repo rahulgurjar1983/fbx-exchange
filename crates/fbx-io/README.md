@@ -34,7 +34,7 @@ images in October 2025 and is archived, so build its last release from source (G
 
 ```sh
 git clone --depth 1 --branch RELEASE.2025-10-15T17-29-55Z https://github.com/minio/minio.git
-cd minio && CGO_ENABLED=0 go build -trimpath -o ~/.local/bin/minio .
+cd minio && test "$(git rev-parse HEAD)" = 9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a && CGO_ENABLED=0 go build -trimpath -o ~/.local/bin/minio .
 mkdir -p /dev/shm/fbx-minio
 MINIO_ROOT_USER=fbxtest MINIO_ROOT_PASSWORD=fbxtest-secret ~/.local/bin/minio server /dev/shm/fbx-minio --address 127.0.0.1:9100 &
 export FBX_TEST_S3_ENDPOINT=http://127.0.0.1:9100 FBX_TEST_S3_ACCESS_KEY=fbxtest FBX_TEST_S3_SECRET_KEY=fbxtest-secret
