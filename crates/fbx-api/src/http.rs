@@ -1,0 +1,1400 @@
+//! The HTTP API (spec 1 part 2, "Endpoints", "Signing a request", "Limits").
+
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use axum::body::Bytes;
+use axum::extract::rejection::{PathRejection, QueryRejection};
+use axum::extract::{ConnectInfo, Path, Query, State};
+use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use fbx_core::engine::{EngineConfig, Place, QueuedRequest, Reply, TimeInForce};
+use fbx_core::{AccountId, Lots, OrderId, Price, Side};
+use fbx_journal::{MAX_JSON_INT, Position, reject_name};
+use fbx_server::{Handled, Request, Writer};
+use ipnet::IpNet;
+use serde_json::{Value, json};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio_postgres::Client;
+
+use crate::clock::Clock;
+use crate::feed::Feed;
+use crate::keys::{Keys, Scope};
+use crate::service::{Refusal, Service, ServiceConfig};
+use crate::signing::{self, Headers, SignError};
+
+const TICK: Duration = Duration::from_millis(50);
+const PAGE_MAX: u64 = 1_000;
+const BUCKETS_BEFORE_SWEEP: usize = 10_000;
+const BUCKETS_MAX: usize = 100_000;
+/// The query behind an account's history page: its records in a range of positions.
+pub const HISTORY_SQL: &str = "SELECT seq, line FROM journal WHERE seq >= $1 AND seq <= $2 \
+    AND (line::jsonb ->> 'account') = $3 ORDER BY seq LIMIT $4";
+/// The query that finds the last region-loss recovery whose parent is before a position.
+pub const RECOVERY_SQL: &str = "SELECT seq, generation FROM journal \
+    WHERE (line::jsonb ->> 'kind') = 'region_loss_recovery' \
+    AND ((line::jsonb -> 'body' ->> 'parent_seq')::bigint) < $1 ORDER BY seq DESC LIMIT 1";
+const WEDGED: Duration = Duration::from_secs(5);
+const ANSWER_WAIT: Duration = Duration::from_secs(6);
+const SWEEP_EVERY: Duration = Duration::from_secs(1);
+const DAY_MICROS: u64 = 86_400_000_000;
+const LOOKUP_BOUND: Duration = Duration::from_millis(2_500);
+
+/// The API's settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppConfig {
+    /// Requests a second allowed per account over all its keys and sessions.
+    pub requests_per_second: u32,
+    /// Requests a second allowed from one address before its key is looked up.
+    pub peer_requests_per_second: u32,
+    /// The one hop whose `X-Forwarded-For` names the client.
+    pub trusted_hop: TrustedHop,
+}
+
+/// The hop that appends the client's address to `X-Forwarded-For` (spec 1 part 2, "The client's
+/// address").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrustedHop {
+    /// One machine: the front reaches the API over loopback; a request from loopback without the
+    /// header is local.
+    Loopback,
+    /// AWS: the load balancer, from these ranges, always sends the header.
+    Ranges(Vec<IpNet>),
+}
+
+/// The running API: the service task and the state its handlers share.
+#[derive(Clone)]
+pub struct App {
+    state: Arc<AppState>,
+}
+
+impl std::fmt::Debug for App {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("App").finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Gate {
+    Open,
+    Outage,
+    Stopped,
+}
+
+enum Fail {
+    Refused(Refusal),
+    Pending,
+    Stopped,
+}
+
+type Mono = Arc<dyn Fn() -> Duration + Send + Sync>;
+
+struct AppState {
+    commands: mpsc::Sender<Command>,
+    acknowledged: watch::Receiver<Option<Position>>,
+    gate: watch::Receiver<Gate>,
+    beat: watch::Receiver<(Duration, Duration)>,
+    mono: Mono,
+    peers: Mutex<Buckets<IpAddr>>,
+    keys: Keys,
+    journal: Client,
+    generation: String,
+    seal_interval_ms: u64,
+    rate: Mutex<Buckets<AccountId>>,
+    config: AppConfig,
+}
+
+struct Answer {
+    status: StatusCode,
+    body: Value,
+    watermark: Position,
+}
+
+type Replier = oneshot::Sender<Result<Answer, Fail>>;
+
+enum Read {
+    Balance,
+    Open,
+}
+
+enum Command {
+    Write {
+        request: Request,
+        reply: Replier,
+    },
+    Read {
+        account: AccountId,
+        read: Read,
+        reply: Replier,
+    },
+}
+
+impl App {
+    /// Starts the service task, which owns the writer and drives it on `clock`, and returns the
+    /// API around it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the seal interval does not fit in `u64` milliseconds.
+    pub fn start<C, F>(
+        writer: Writer,
+        clock: Arc<C>,
+        feed: F,
+        service: ServiceConfig,
+        keys: Keys,
+        journal: Client,
+        config: AppConfig,
+    ) -> Self
+    where
+        C: Clock + Send + Sync + 'static,
+        F: Feed + Send + 'static,
+    {
+        let generation = format!("{:032x}", writer.head().generation().get());
+        let (commands, rx) = mpsc::channel(1_024);
+        let ticks = Arc::clone(&clock);
+        let mono: Mono = Arc::new(move || ticks.monotonic());
+        let seal_interval_ms =
+            u64::try_from(service.seal_interval.as_millis()).expect("a seal interval in range");
+        let service = Service::new(writer, clock, feed, service);
+        let (ack_tx, acknowledged) =
+            watch::channel(service.writer().acknowledged().map(|c| c.position));
+        let (gate_tx, gate) = watch::channel(gate_of(&service));
+        let (beat_tx, beat) = watch::channel((
+            mono(),
+            mono().saturating_add(service.writer().lease_remaining()),
+        ));
+        tokio::spawn(run(
+            service,
+            rx,
+            ack_tx,
+            gate_tx,
+            (beat_tx, Arc::clone(&mono)),
+        ));
+        Self {
+            state: Arc::new(AppState {
+                commands,
+                acknowledged,
+                gate,
+                beat,
+                mono,
+                peers: Mutex::new(Buckets::default()),
+                keys,
+                journal,
+                generation,
+                seal_interval_ms,
+                rate: Mutex::new(Buckets::default()),
+                config,
+            }),
+        }
+    }
+
+    /// Opens an account through the writer, as provisioning does (spec 1 part 2, "Provisioning
+    /// an account"), and waits until its record is in the bucket.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the service refuses or has stopped.
+    pub async fn open_account(&self, account: AccountId) -> Result<(), Refusal> {
+        self.state
+            .write(Request::OpenAccount(account))
+            .await
+            .map(|_| ())
+            .map_err(|f| match f {
+                Fail::Refused(r) => r,
+                Fail::Pending => Refusal::RecordsUnavailable,
+                Fail::Stopped => Refusal::Failed("the writer has stopped".to_owned()),
+            })
+    }
+
+    /// Serves the routes on `listener` until it fails. The routes read each client's address
+    /// from the connection, so they must be served this way, with connect info.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the listener does.
+    pub async fn serve(&self, listener: tokio::net::TcpListener) -> std::io::Result<()> {
+        axum::serve(
+            listener,
+            self.router()
+                .into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+    }
+
+    /// The routes, to be served with connect info as [`App::serve`] does.
+    pub fn router(&self) -> Router {
+        Router::new()
+            .route("/v1/markets", get(markets))
+            .route("/v1/balance", get(balance))
+            .route("/v1/orders/open", get(open_orders))
+            .route("/v1/orders", post(place).delete(cancel_all))
+            .route(
+                "/v1/orders/{id}",
+                axum::routing::patch(modify).delete(cancel),
+            )
+            .route("/v1/faucet", post(faucet))
+            .route("/v1/history", get(history))
+            .with_state(Arc::clone(&self.state))
+    }
+}
+
+fn gate_answer(
+    gate: Gate,
+    now: Duration,
+    beat: Duration,
+    lease_until: Duration,
+) -> Result<(), ApiError> {
+    match gate {
+        Gate::Stopped => Err(ApiError::stopped()),
+        Gate::Outage => Err(Refusal::RecordsUnavailable.into()),
+        Gate::Open if now >= lease_until => Err(ApiError::stopped()),
+        Gate::Open if now.saturating_sub(beat) > WEDGED => Err(Refusal::RecordsUnavailable.into()),
+        Gate::Open => Ok(()),
+    }
+}
+
+fn gate_of<C: Clock, F: Feed>(service: &Service<C, F>) -> Gate {
+    if service.writer().is_stopped() || !service.writer().lease_valid() {
+        Gate::Stopped
+    } else if service.outage() {
+        Gate::Outage
+    } else {
+        Gate::Open
+    }
+}
+
+async fn run<C: Clock, F: Feed>(
+    mut service: Service<C, F>,
+    mut rx: mpsc::Receiver<Command>,
+    acked: watch::Sender<Option<Position>>,
+    gate: watch::Sender<Gate>,
+    (beat, mono): (watch::Sender<(Duration, Duration)>, Mono),
+) {
+    let mut tick = tokio::time::interval(TICK);
+    let mut pending: Vec<(Replier, Answer, bool)> = Vec::new();
+    let mut stopped = false;
+    loop {
+        tokio::select! {
+            command = rx.recv() => {
+                let Some(command) = command else { break };
+                match command {
+                    _ if stopped => command.reply(Err(Fail::Stopped)),
+                    Command::Write { request, reply } => match service.handle(request).await {
+                        Ok(handled) => pending.push((reply, write_answer(&handled), true)),
+                        Err(refusal) => {
+                            let _ = reply.send(Err(Fail::Refused(refusal)));
+                        }
+                    },
+                    Command::Read { reply, .. } if service.outage() => {
+                        let _ = reply.send(Err(Fail::Refused(Refusal::RecordsUnavailable)));
+                    }
+                    Command::Read { account, read, reply } => {
+                        pending.push((reply, read_answer(service.writer(), account, &read), false));
+                    }
+                }
+            }
+            _ = tick.tick(), if !stopped => {
+                if service.step().await.is_err() {
+                    stopped = true;
+                }
+            }
+        }
+        let now = mono();
+        beat.send_replace((now, now.saturating_add(service.writer().lease_remaining())));
+        stopped = stopped || service.writer().is_stopped();
+        if stopped {
+            for (reply, _, _) in pending.drain(..) {
+                let _ = reply.send(Err(Fail::Stopped));
+            }
+            gate.send_replace(Gate::Stopped);
+            continue;
+        }
+        let acknowledged = service.writer().acknowledged().map(|c| c.position);
+        acked.send_replace(acknowledged);
+        if service.outage() {
+            for (reply, _, wrote) in pending.drain(..) {
+                let _ = reply.send(Err(if wrote {
+                    Fail::Pending
+                } else {
+                    Fail::Refused(Refusal::RecordsUnavailable)
+                }));
+            }
+            gate.send_replace(Gate::Outage);
+            continue;
+        }
+        if !service.writer().lease_valid() {
+            gate.send_replace(Gate::Stopped);
+            continue;
+        }
+        gate.send_replace(Gate::Open);
+        let (ready, waiting): (Vec<_>, Vec<_>) = pending
+            .into_iter()
+            .partition(|(_, a, _)| service.is_acknowledged(a.watermark));
+        pending = waiting;
+        for (reply, answer, _) in ready {
+            let _ = reply.send(Ok(answer));
+        }
+    }
+}
+
+impl Command {
+    fn reply(self, outcome: Result<Answer, Fail>) {
+        let reply = match self {
+            Self::Write { reply, .. } | Self::Read { reply, .. } => reply,
+        };
+        let _ = reply.send(outcome);
+    }
+}
+
+fn id_number(order: OrderId) -> Value {
+    u64::try_from(order.get()).map_or(Value::Null, Value::from)
+}
+
+fn write_answer(handled: &Handled) -> Answer {
+    let (status, body) = match &handled.answer.reply {
+        Reply::Accepted { order } => (
+            StatusCode::OK,
+            json!({"reply": "accepted", "order": id_number(*order)}),
+        ),
+        Reply::Rejected(reason) => (
+            StatusCode::CONFLICT,
+            json!({"code": reject_name(*reason), "message": reason.to_string()}),
+        ),
+        Reply::Cancelled { order } => (
+            StatusCode::OK,
+            json!({"reply": "cancelled", "order": id_number(*order)}),
+        ),
+        Reply::Modified { order } => (
+            StatusCode::OK,
+            json!({"reply": "modified", "order": id_number(*order)}),
+        ),
+        Reply::Replaced { old, new } => (
+            StatusCode::OK,
+            json!({"reply": "replaced", "order": id_number(*old), "new": id_number(*new)}),
+        ),
+        Reply::Queued { order } => (
+            StatusCode::OK,
+            json!({"reply": "queued", "order": id_number(*order)}),
+        ),
+        Reply::CancelAll { cancelled, queued } => (
+            StatusCode::OK,
+            json!({
+                "cancelled": cancelled.iter().map(|o| id_number(*o)).collect::<Vec<_>>(),
+                "queued": queued.iter().map(|o| id_number(*o)).collect::<Vec<_>>(),
+            }),
+        ),
+        Reply::Done => (StatusCode::OK, json!({"reply": "done"})),
+    };
+    Answer {
+        status,
+        body,
+        watermark: handled.position,
+    }
+}
+
+fn read_answer(writer: &Writer, account: AccountId, read: &Read) -> Answer {
+    let engine = writer.engine();
+    let open = engine.open_orders(account);
+    let body = match read {
+        Read::Balance => {
+            let f = engine.funds(account);
+            let fee: u128 = open.iter().map(|o| o.fee_reserved).sum();
+            json!({
+                "usdt_available": f.usdt_available.to_string(),
+                "usdt_reserved": f.usdt_reserved.to_string(),
+                "btc_available": f.btc_available_lots,
+                "btc_reserved": f.btc_reserved_lots,
+                "fee_reserved": fee.to_string(),
+            })
+        }
+        Read::Open => json!({
+            "orders": open.iter().map(|o| json!({
+                "id": id_number(o.id),
+                "side": side_name(o.side),
+                "price": o.price.ticks(),
+                "lots": o.lots.get(),
+                "tif": tif_name(o.tif),
+                "batch": o.batch.map(fbx_core::BatchId::get),
+                "seq": o.seq.get(),
+                "fee_reserved": o.fee_reserved.to_string(),
+                "queued": o.queued.iter().map(|(at, r)| queued_json(at.get(), *r)).collect::<Vec<_>>(),
+            })).collect::<Vec<_>>(),
+        }),
+    };
+    Answer {
+        status: StatusCode::OK,
+        body,
+        watermark: writer.head(),
+    }
+}
+
+fn queued_json(at: u64, request: QueuedRequest) -> Value {
+    match request {
+        QueuedRequest::Cancel => json!({"at": at, "request": "cancel"}),
+        QueuedRequest::Modify {
+            price,
+            lots,
+            expected,
+        } => json!({
+            "at": at,
+            "request": "modify",
+            "price": price.ticks(),
+            "lots": lots.get(),
+            "expected": expected.get(),
+        }),
+    }
+}
+
+const fn side_name(side: Side) -> &'static str {
+    match side {
+        Side::Buy => "buy",
+        Side::Sell => "sell",
+    }
+}
+
+const fn tif_name(tif: TimeInForce) -> &'static str {
+    match tif {
+        TimeInForce::GoodTillCancelled => "gtc",
+        TimeInForce::ImmediateOrCancel => "ioc",
+    }
+}
+
+struct ApiError {
+    status: StatusCode,
+    code: &'static str,
+    message: String,
+    extra: Option<(&'static str, Value)>,
+}
+
+impl ApiError {
+    fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            code,
+            message: message.into(),
+            extra: None,
+        }
+    }
+
+    fn with(mut self, name: &'static str, value: Value) -> Self {
+        self.extra = Some((name, value));
+        self
+    }
+
+    fn stopped() -> Self {
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "stopped",
+            "the writer has stopped",
+        )
+    }
+
+    fn unavailable(what: &'static str) -> Self {
+        Self::new(StatusCode::SERVICE_UNAVAILABLE, "unavailable", what)
+    }
+}
+
+impl From<Fail> for ApiError {
+    fn from(f: Fail) -> Self {
+        match f {
+            Fail::Refused(r) => r.into(),
+            Fail::Pending => Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "records_unavailable_pending",
+                "the request may have been recorded; read again once records are back",
+            ),
+            Fail::Stopped => Self::stopped(),
+        }
+    }
+}
+
+impl From<SignError> for ApiError {
+    fn from(e: SignError) -> Self {
+        let status = if e == SignError::Target {
+            StatusCode::BAD_REQUEST
+        } else {
+            StatusCode::UNAUTHORIZED
+        };
+        Self::new(status, e.code(), format!("refused: {e}"))
+    }
+}
+
+impl From<Refusal> for ApiError {
+    fn from(r: Refusal) -> Self {
+        match r {
+            Refusal::Clock => Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "clock",
+                "the clock cannot be trusted",
+            ),
+            Refusal::RecordsUnavailable => Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "records_unavailable",
+                "trading paused: records unavailable",
+            ),
+            Refusal::Opening => Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "resuming",
+                "journaling the scheduled times missed while down",
+            ),
+            Refusal::Invalid => {
+                Self::new(StatusCode::BAD_REQUEST, "range", "a number above 2^53 - 1")
+            }
+            Refusal::Failed(_) => Self::stopped(),
+        }
+    }
+}
+
+fn position_json(p: Option<Position>, generation: &str) -> Value {
+    p.map_or_else(
+        || json!({"gen": generation, "seq": 0}),
+        |p| json!({"gen": format!("{:032x}", p.generation().get()), "seq": p.seq()}),
+    )
+}
+
+impl AppState {
+    fn acknowledged(&self) -> Option<Position> {
+        *self.acknowledged.borrow()
+    }
+
+    fn error(&self, e: ApiError) -> Response {
+        let ApiError {
+            status,
+            code,
+            message,
+            extra,
+        } = e;
+        let mut body = json!({
+            "code": code,
+            "message": message,
+            "watermark": position_json(self.acknowledged(), &self.generation),
+            "generation": self.generation,
+        });
+        if let (Some((name, value)), Value::Object(map)) = (extra, &mut body) {
+            map.insert(name.into(), value);
+        }
+        (status, Json(body)).into_response()
+    }
+
+    fn answer(&self, a: Answer) -> Response {
+        let mut body = a.body;
+        if let Value::Object(map) = &mut body {
+            map.insert(
+                "watermark".into(),
+                position_json(Some(a.watermark), &self.generation),
+            );
+            map.insert("generation".into(), Value::from(self.generation.clone()));
+        }
+        (a.status, Json(body)).into_response()
+    }
+
+    async fn send(
+        &self,
+        command: impl FnOnce(Replier) -> Command,
+        late: Fail,
+    ) -> Result<Answer, Fail> {
+        let (tx, rx) = oneshot::channel();
+        let asked = async {
+            self.commands
+                .send(command(tx))
+                .await
+                .map_err(|_e| Fail::Stopped)?;
+            rx.await.map_err(|_e| Fail::Stopped)?
+        };
+        tokio::time::timeout(ANSWER_WAIT, asked)
+            .await
+            .unwrap_or(Err(late))
+    }
+
+    fn gate(&self) -> Result<(), ApiError> {
+        if self.commands.is_closed() {
+            return Err(ApiError::stopped());
+        }
+        let (beat, lease_until) = *self.beat.borrow();
+        gate_answer(*self.gate.borrow(), (self.mono)(), beat, lease_until)
+    }
+
+    async fn write(&self, request: Request) -> Result<Answer, Fail> {
+        self.send(|reply| Command::Write { request, reply }, Fail::Pending)
+            .await
+    }
+
+    fn take_token(&self, account: AccountId) -> bool {
+        take(
+            &self.rate,
+            account,
+            self.config.requests_per_second,
+            (self.mono)(),
+        )
+    }
+
+    fn take_peer(&self, ip: IpAddr) -> bool {
+        take(
+            &self.peers,
+            ip,
+            self.config.peer_requests_per_second,
+            (self.mono)(),
+        )
+    }
+
+    fn client(&self, headers: &HeaderMap, peer: IpAddr) -> Result<IpAddr, ApiError> {
+        let from_hop = match &self.config.trusted_hop {
+            TrustedHop::Loopback => peer.is_loopback(),
+            TrustedHop::Ranges(ranges) => ranges.iter().any(|r| r.contains(&peer)),
+        };
+        if !from_hop {
+            return Ok(peer);
+        }
+        let refused = || match self.config.trusted_hop {
+            TrustedHop::Loopback => ApiError::from(SignError::Header),
+            TrustedHop::Ranges(_) => ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "framing",
+                "the load balancer's X-Forwarded-For is missing or malformed",
+            ),
+        };
+        let mut lines = headers.get_all("x-forwarded-for").iter().peekable();
+        if lines.peek().is_none() {
+            return match self.config.trusted_hop {
+                TrustedHop::Loopback => Ok(peer),
+                TrustedHop::Ranges(_) => Err(refused()),
+            };
+        }
+        let mut last = None;
+        for line in lines {
+            let line = line.to_str().map_err(|_e| refused())?;
+            last = line.rsplit(',').next().map(str::trim);
+        }
+        last.and_then(|entry| entry.parse::<IpAddr>().ok())
+            .map(canonical)
+            .ok_or_else(refused)
+    }
+
+    async fn auth(
+        &self,
+        method: &Method,
+        uri: &Uri,
+        headers: &HeaderMap,
+        body: &[u8],
+        peer: SocketAddr,
+        need: Scope,
+    ) -> Result<AccountId, ApiError> {
+        let target = uri.path_and_query().map_or("", |p| p.as_str());
+        if !signing::target_ok(target) {
+            return Err(SignError::Target.into());
+        }
+        if headers.contains_key(header::TRANSFER_ENCODING) {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "framing",
+                "ambiguous framing",
+            ));
+        }
+        let one = |name: &str| -> Result<String, ApiError> {
+            let mut values = headers.get_all(name).iter();
+            match (values.next(), values.next()) {
+                (Some(v), None) => v
+                    .to_str()
+                    .map(str::to_owned)
+                    .map_err(|_e| SignError::Header.into()),
+                _ => Err(SignError::Header.into()),
+            }
+        };
+        let h = Headers {
+            key: one("fbx-key")?,
+            generation: one("fbx-generation")?,
+            timestamp: one("fbx-timestamp")?,
+            nonce: one("fbx-nonce")?,
+            signature: one("fbx-signature")?,
+        };
+        let ip = self.client(headers, canonical(peer.ip()))?;
+        let now = now_millis();
+        let id = signing::precheck(&h, &self.generation, now)?;
+        if !self.take_peer(ip) {
+            return Err(ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate",
+                format!(
+                    "over {} requests a second from one address",
+                    self.config.peer_requests_per_second
+                ),
+            ));
+        }
+        let key = bounded("the key store is unavailable", self.keys.find(id))
+            .await?
+            .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "key", "unknown key"))?;
+        let signed = signing::verify(
+            &h,
+            &key.secret,
+            &self.generation,
+            method.as_str(),
+            target,
+            body,
+            now,
+        )?;
+        if !self.take_token(key.account) {
+            return Err(ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate",
+                format!("over {} requests a second", self.config.requests_per_second),
+            ));
+        }
+        let admitted = bounded(
+            "the key store is unavailable",
+            self.keys.admit(signed.key, signed.nonce),
+        )
+        .await?;
+        if !admitted {
+            return Err(ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "nonce",
+                "a nonce not above the key's last one, or a key that is not active",
+            ));
+        }
+        if need == Scope::Trade && key.scope != Scope::Trade {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "scope",
+                "a read key cannot trade",
+            ));
+        }
+        if !key.ranges.is_empty() && !key.ranges.iter().any(|r| r.contains(&ip)) {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "address",
+                "this key does not work from here",
+            ));
+        }
+        Ok(key.account)
+    }
+}
+
+struct Bucket {
+    milli_tokens: u64,
+    at: Duration,
+}
+
+struct Buckets<K> {
+    map: HashMap<K, Bucket>,
+    swept: Duration,
+}
+
+impl<K> Default for Buckets<K> {
+    fn default() -> Self {
+        Self {
+            map: HashMap::new(),
+            swept: Duration::ZERO,
+        }
+    }
+}
+
+fn take<K: std::hash::Hash + Eq>(
+    buckets: &Mutex<Buckets<K>>,
+    key: K,
+    per_second: u32,
+    now: Duration,
+) -> bool {
+    let per_second = u64::from(per_second);
+    let cap = per_second.saturating_mul(1_000);
+    let mut buckets = buckets.lock().unwrap_or_else(PoisonError::into_inner);
+    if buckets.map.len() >= BUCKETS_BEFORE_SWEEP && now.saturating_sub(buckets.swept) >= SWEEP_EVERY
+    {
+        buckets.swept = now;
+        buckets
+            .map
+            .retain(|_, b| now.saturating_sub(b.at) < Duration::from_secs(1));
+    }
+    if buckets.map.len() >= BUCKETS_MAX && !buckets.map.contains_key(&key) {
+        return false;
+    }
+    let bucket = buckets.map.entry(key).or_insert(Bucket {
+        milli_tokens: cap,
+        at: now,
+    });
+    let elapsed = u64::try_from(now.saturating_sub(bucket.at).as_millis()).unwrap_or(u64::MAX);
+    bucket.milli_tokens = bucket
+        .milli_tokens
+        .saturating_add(elapsed.saturating_mul(per_second))
+        .min(cap);
+    bucket.at = now;
+    if bucket.milli_tokens >= 1_000 {
+        bucket.milli_tokens = bucket.milli_tokens.saturating_sub(1_000);
+        true
+    } else {
+        false
+    }
+}
+
+fn canonical(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        v4 @ IpAddr::V4(_) => v4,
+    }
+}
+
+fn now_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+type Shared = State<Arc<AppState>>;
+type Peer = ConnectInfo<SocketAddr>;
+
+async fn markets(State(st): Shared) -> Response {
+    if let Err(e) = st.gate() {
+        return st.error(e);
+    }
+    let body = json!({
+        "market": "BTC/USDT",
+        "tick": "0.01",
+        "lot": "0.0001",
+        "seal_interval_ms": st.seal_interval_ms,
+        "taker_fee_micros": u64::try_from(EngineConfig::spec1().taker_fee).unwrap_or(u64::MAX),
+        "max_lots": fbx_core::Order::MAX_LOTS.get(),
+        "watermark": position_json(st.acknowledged(), &st.generation),
+        "generation": st.generation,
+    });
+    (StatusCode::OK, Json(body)).into_response()
+}
+
+async fn read(st: &AppState, account: AccountId, read: Read) -> Response {
+    if let Err(e) = st.gate() {
+        return st.error(e);
+    }
+    match st
+        .send(
+            |reply| Command::Read {
+                account,
+                read,
+                reply,
+            },
+            Fail::Refused(Refusal::RecordsUnavailable),
+        )
+        .await
+    {
+        Ok(a) => st.answer(a),
+        Err(r) => st.error(r.into()),
+    }
+}
+
+async fn balance(
+    State(st): Shared,
+    ConnectInfo(peer): Peer,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    match st
+        .auth(&method, &uri, &headers, &body, peer, Scope::Read)
+        .await
+    {
+        Ok(account) => read(&st, account, Read::Balance).await,
+        Err(e) => st.error(e),
+    }
+}
+
+async fn open_orders(
+    State(st): Shared,
+    ConnectInfo(peer): Peer,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    match st
+        .auth(&method, &uri, &headers, &body, peer, Scope::Read)
+        .await
+    {
+        Ok(account) => read(&st, account, Read::Open).await,
+        Err(e) => st.error(e),
+    }
+}
+
+async fn write(st: &AppState, request: Result<Request, ApiError>) -> Response {
+    let request = match request {
+        Ok(r) => r,
+        Err(e) => return st.error(e),
+    };
+    if let Err(e) = st.gate() {
+        return st.error(e);
+    }
+    match st.write(request).await {
+        Ok(a) => st.answer(a),
+        Err(r) => st.error(r.into()),
+    }
+}
+
+fn bad_body(message: &str) -> ApiError {
+    ApiError::new(StatusCode::BAD_REQUEST, "body", message)
+}
+
+fn no_op(v: &Value) -> Result<(), ApiError> {
+    if v.get("op").is_some() {
+        return Err(bad_body(
+            "op is not taken yet: a repeat with one op is not recorded as one",
+        ));
+    }
+    Ok(())
+}
+
+fn optional_json(body: &[u8]) -> Result<Value, ApiError> {
+    if body.is_empty() {
+        return Ok(Value::Null);
+    }
+    let v = parse_json(body)?;
+    if v.is_object() {
+        Ok(v)
+    } else {
+        Err(bad_body("the body is a JSON object or empty"))
+    }
+}
+
+fn parse_json(body: &[u8]) -> Result<Value, ApiError> {
+    serde_json::from_slice(body).map_err(|_e| bad_body("the body is not JSON"))
+}
+
+fn number(v: &Value, name: &str) -> Result<u64, ApiError> {
+    let field = v
+        .get(name)
+        .ok_or_else(|| bad_body(&format!("{name} is missing")))?;
+    if !field.is_number() {
+        return Err(bad_body(&format!("{name} is not a number")));
+    }
+    let n = field.as_u64().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "range",
+            format!("{name} is not a whole number from 0 to 2^53 - 1"),
+        )
+    })?;
+    if n > MAX_JSON_INT {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "range",
+            format!("{name} is above 2^53 - 1"),
+        ));
+    }
+    Ok(n)
+}
+
+fn word<'a>(v: &'a Value, name: &str) -> Result<&'a str, ApiError> {
+    v.get(name)
+        .and_then(Value::as_str)
+        .ok_or_else(|| bad_body(&format!("{name} is missing")))
+}
+
+fn order_id(raw: &str) -> Result<OrderId, ApiError> {
+    let digits = raw.strip_prefix('-').unwrap_or(raw);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "no such order",
+        ));
+    }
+    match raw.parse::<u64>() {
+        Ok(n) if n <= MAX_JSON_INT => Ok(OrderId::new(u128::from(n))),
+        _ => Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "range",
+            "an order id is from 0 to 2^53 - 1",
+        )),
+    }
+}
+
+async fn place(
+    State(st): Shared,
+    ConnectInfo(peer): Peer,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let account = match st
+        .auth(&method, &uri, &headers, &body, peer, Scope::Trade)
+        .await
+    {
+        Ok(a) => a,
+        Err(e) => return st.error(e),
+    };
+    let request = (|| {
+        let v = parse_json(&body)?;
+        let side = match word(&v, "side")? {
+            "buy" => Side::Buy,
+            "sell" => Side::Sell,
+            _ => return Err(bad_body("side is buy or sell")),
+        };
+        let tif = match word(&v, "tif")? {
+            "gtc" => TimeInForce::GoodTillCancelled,
+            "ioc" => TimeInForce::ImmediateOrCancel,
+            _ => return Err(bad_body("tif is gtc or ioc")),
+        };
+        Ok(Request::Place(Place {
+            account,
+            client_id: number(&v, "client_id")?,
+            side,
+            price: Price::new(number(&v, "price")?),
+            lots: Lots::new(number(&v, "lots")?),
+            tif,
+        }))
+    })();
+    write(&st, request).await
+}
+
+async fn modify(
+    State(st): Shared,
+    ConnectInfo(peer): Peer,
+    id: Result<Path<String>, PathRejection>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let account = match st
+        .auth(&method, &uri, &headers, &body, peer, Scope::Trade)
+        .await
+    {
+        Ok(a) => a,
+        Err(e) => return st.error(e),
+    };
+    let Ok(Path(id)) = id else {
+        return st.error(SignError::Target.into());
+    };
+    let request = (|| {
+        let v = parse_json(&body)?;
+        no_op(&v)?;
+        Ok(Request::Modify {
+            account,
+            order: order_id(&id)?,
+            price: Price::new(number(&v, "price")?),
+            lots: Lots::new(number(&v, "lots")?),
+            expected: Lots::new(number(&v, "expected")?),
+        })
+    })();
+    write(&st, request).await
+}
+
+async fn cancel(
+    State(st): Shared,
+    ConnectInfo(peer): Peer,
+    id: Result<Path<String>, PathRejection>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let account = match st
+        .auth(&method, &uri, &headers, &body, peer, Scope::Trade)
+        .await
+    {
+        Ok(a) => a,
+        Err(e) => return st.error(e),
+    };
+    let Ok(Path(id)) = id else {
+        return st.error(SignError::Target.into());
+    };
+    let request = optional_json(&body)
+        .and_then(|v| no_op(&v))
+        .and_then(|()| order_id(&id))
+        .map(|order| Request::Cancel { account, order });
+    write(&st, request).await
+}
+
+async fn cancel_all(
+    State(st): Shared,
+    ConnectInfo(peer): Peer,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    match st
+        .auth(&method, &uri, &headers, &body, peer, Scope::Trade)
+        .await
+    {
+        Ok(account) => {
+            let request = optional_json(&body)
+                .and_then(|v| no_op(&v))
+                .map(|()| Request::CancelAll(account));
+            write(&st, request).await
+        }
+        Err(e) => st.error(e),
+    }
+}
+
+async fn faucet(
+    State(st): Shared,
+    ConnectInfo(peer): Peer,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let account = match st
+        .auth(&method, &uri, &headers, &body, peer, Scope::Trade)
+        .await
+    {
+        Ok(a) => a,
+        Err(e) => return st.error(e),
+    };
+    let micros = now_millis().saturating_mul(1_000);
+    let day = u32::try_from(micros.checked_div(DAY_MICROS).unwrap_or(0)).unwrap_or(u32::MAX);
+    write(&st, Ok(Request::Faucet(account, day))).await
+}
+
+async fn history(
+    State(st): Shared,
+    ConnectInfo(peer): Peer,
+    query: Result<Query<HashMap<String, String>>, QueryRejection>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let account = match st
+        .auth(&method, &uri, &headers, &body, peer, Scope::Read)
+        .await
+    {
+        Ok(a) => a,
+        Err(e) => return st.error(e),
+    };
+    let Ok(Query(q)) = query else {
+        return st.error(SignError::Target.into());
+    };
+    let page = history_page(&st, account, &q).await;
+    if let Err(e) = st.gate() {
+        return st.error(e);
+    }
+    match page {
+        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Err(e) => st.error(e),
+    }
+}
+
+fn query_number(q: &HashMap<String, String>, name: &str) -> Result<Option<u64>, ApiError> {
+    let Some(raw) = q.get(name) else {
+        return Ok(None);
+    };
+    let n: u64 = raw.parse().map_err(|_e| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "range",
+            format!("{name} is a whole number from 0 to 2^53 - 1"),
+        )
+    })?;
+    if n > MAX_JSON_INT {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "range",
+            format!("{name} is above 2^53 - 1"),
+        ));
+    }
+    Ok(Some(n))
+}
+
+async fn bounded<T, E>(
+    what: &'static str,
+    call: impl Future<Output = Result<T, E>>,
+) -> Result<T, ApiError> {
+    tokio::time::timeout(LOOKUP_BOUND, call)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or_else(|| ApiError::unavailable(what))
+}
+
+async fn generation_at(st: &AppState, seq: i64) -> Result<Option<String>, ApiError> {
+    Ok(bounded(
+        "the journal is unavailable",
+        st.journal
+            .query_opt("SELECT generation FROM journal WHERE seq = $1", &[&seq]),
+    )
+    .await?
+    .map(|row| signing::hex(&row.get::<_, Vec<u8>>(0))))
+}
+
+async fn recovery_point(st: &AppState, seq: i64) -> Result<Option<Value>, ApiError> {
+    let row = bounded(
+        "the journal is unavailable",
+        st.journal.query_opt(RECOVERY_SQL, &[&seq]),
+    )
+    .await?;
+    Ok(row
+        .map(|r| json!({"gen": signing::hex(&r.get::<_, Vec<u8>>(1)), "seq": r.get::<_, i64>(0)})))
+}
+
+async fn history_page(
+    st: &AppState,
+    account: AccountId,
+    q: &HashMap<String, String>,
+) -> Result<Value, ApiError> {
+    st.gate()?;
+    let from_gen = q
+        .get("from_gen")
+        .ok_or_else(|| bad_body("from_gen is missing"))?
+        .clone();
+    if from_gen.len() != 32
+        || !from_gen
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "range",
+            "from_gen is 32 lower-case hex",
+        ));
+    }
+    let from_seq = query_number(q, "from_seq")?.ok_or_else(|| bad_body("from_seq is missing"))?;
+    let limit = query_number(q, "limit")?
+        .unwrap_or(PAGE_MAX)
+        .clamp(1, PAGE_MAX);
+    let from_seq = i64::try_from(from_seq).unwrap_or(i64::MAX);
+    let limit = i64::try_from(limit).unwrap_or(1);
+    let acknowledged = st.acknowledged();
+    let watermark = position_json(acknowledged, &st.generation);
+    let last = acknowledged.map_or(0, |p| i64::try_from(p.seq()).unwrap_or(i64::MAX));
+    let orphaned = match generation_at(st, from_seq).await? {
+        Some(generation) => generation != from_gen,
+        None => from_gen != st.generation,
+    };
+    if orphaned {
+        return Err(match recovery_point(st, from_seq).await? {
+            Some(recovery) => ApiError::new(
+                StatusCode::CONFLICT,
+                "off_chain",
+                "that position is not on the active chain",
+            )
+            .with("recovery", recovery),
+            None => ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "range",
+                "from_gen is not the generation at that position",
+            ),
+        });
+    }
+    let rows = bounded(
+        "the journal is unavailable",
+        st.journal.query(
+            HISTORY_SQL,
+            &[&from_seq, &last, &format!("{:032x}", account.get()), &limit],
+        ),
+    )
+    .await?;
+    let mut entries = Vec::with_capacity(rows.len());
+    let mut after = None;
+    for row in rows {
+        let seq: i64 = row.get(0);
+        let line: String = row.get(1);
+        let record: Value = serde_json::from_str(&line)
+            .map_err(|_e| ApiError::unavailable("the journal is unavailable"))?;
+        entries.push(json!({
+            "position": {"gen": record.get("gen"), "seq": seq},
+            "time": record.get("time"),
+            "kind": record.get("kind"),
+            "body": record.get("body"),
+        }));
+        after = Some(seq.saturating_add(1));
+    }
+    let next = match after {
+        None => Value::Null,
+        Some(seq) => {
+            let generation = generation_at(st, seq)
+                .await?
+                .unwrap_or_else(|| st.generation.clone());
+            json!({"gen": generation, "seq": seq})
+        }
+    };
+    Ok(json!({
+        "entries": entries,
+        "next": next,
+        "watermark": watermark,
+        "generation": st.generation,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use serde_json::json;
+
+    use super::{Buckets, Gate, MAX_JSON_INT, gate_answer, number, take};
+
+    #[test]
+    fn an_open_gate_with_a_fresh_beat_is_stopped_once_the_lease_has_run_out() {
+        let now = Duration::from_secs(100);
+        let fresh = Duration::from_millis(99_950);
+        let code = |r: Result<(), super::ApiError>| r.err().map(|e| e.code);
+        assert_eq!(
+            code(gate_answer(
+                Gate::Open,
+                now,
+                fresh,
+                now + Duration::from_secs(1)
+            )),
+            None
+        );
+        assert_eq!(
+            code(gate_answer(Gate::Open, now, fresh, now)),
+            Some("stopped"),
+            "the lease ran out though the loop beat 50 ms ago"
+        );
+        assert_eq!(
+            code(gate_answer(
+                Gate::Open,
+                now,
+                Duration::from_secs(94),
+                now + Duration::from_secs(1)
+            )),
+            Some("records_unavailable")
+        );
+        assert_eq!(
+            code(gate_answer(
+                Gate::Stopped,
+                now,
+                fresh,
+                now + Duration::from_secs(1)
+            )),
+            Some("stopped")
+        );
+    }
+
+    #[test]
+    fn a_body_number_above_the_journal_bound_is_range_at_the_api() {
+        let refused = number(&json!({"client_id": MAX_JSON_INT + 1}), "client_id")
+            .expect_err("above 2^53 - 1");
+        assert_eq!(refused.code, "range");
+        assert!(matches!(
+            number(&json!({"client_id": MAX_JSON_INT}), "client_id"),
+            Ok(MAX_JSON_INT)
+        ));
+    }
+
+    #[test]
+    fn the_address_buckets_never_hold_more_than_a_hundred_thousand() {
+        let buckets = Mutex::new(Buckets::default());
+        let now = Duration::from_secs(10);
+        for key in 0..100_000_u32 {
+            assert!(take(&buckets, key, 100, now), "{key}");
+        }
+        assert!(
+            !take(&buckets, 100_000, 100, now),
+            "a new address over the bound is refused"
+        );
+        assert!(take(&buckets, 7, 100, now), "a known one is still served");
+        assert_eq!(buckets.lock().expect("a lock").map.len(), 100_000);
+        let later = now + Duration::from_secs(1);
+        assert!(
+            take(&buckets, 100_000, 100, later),
+            "a second on, the idle buckets are full and dropped"
+        );
+        assert_eq!(buckets.lock().expect("a lock").map.len(), 1);
+    }
+}

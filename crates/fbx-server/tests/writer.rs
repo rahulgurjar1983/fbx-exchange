@@ -1425,3 +1425,25 @@ async fn a_snapshot_at_a_time_no_record_can_hold_is_refused_and_the_writer_runs_
         Reply::Done
     );
 }
+
+#[tokio::test]
+async fn a_writer_knows_when_its_lease_may_have_lapsed() {
+    let w = world().await;
+    let mut first = w.start("a").await;
+    assert!(first.lease_valid(), "just renewed");
+    let left = first.lease_remaining();
+    assert!(
+        left > Duration::from_secs(4) && left <= LEASE,
+        "just renewed, nearly the whole lease is left: {left:?}"
+    );
+    tokio::time::sleep(PAST_LEASE).await;
+    assert!(
+        !first.lease_valid(),
+        "not renewed for longer than the lease"
+    );
+    assert_eq!(first.lease_remaining(), Duration::ZERO);
+    first
+        .renew()
+        .await
+        .expect_err("another may hold it now; this writer stops");
+}

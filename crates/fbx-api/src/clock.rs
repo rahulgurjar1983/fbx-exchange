@@ -107,3 +107,44 @@ impl Clock for ManualClock {
         self.state.lock().unwrap_or_else(PoisonError::into_inner).2
     }
 }
+
+/// The machine's clock, with its health given by a source that stands in for chrony until the
+/// chrony reader is wired (spec 1 Records 7).
+#[derive(Debug)]
+pub struct SystemClock {
+    started: std::time::Instant,
+    health: Mutex<ClockHealth>,
+}
+
+impl SystemClock {
+    /// The system clock, reporting `health`.
+    #[must_use]
+    pub fn with_health(health: ClockHealth) -> Self {
+        Self {
+            started: std::time::Instant::now(),
+            health: Mutex::new(health),
+        }
+    }
+
+    /// Sets what the clock reports about itself.
+    pub fn set_health(&self, health: ClockHealth) {
+        *self.health.lock().unwrap_or_else(PoisonError::into_inner) = health;
+    }
+}
+
+impl Clock for SystemClock {
+    fn now(&self) -> UtcMicros {
+        let micros = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX));
+        UtcMicros::new(micros)
+    }
+
+    fn monotonic(&self) -> Duration {
+        self.started.elapsed()
+    }
+
+    fn health(&self) -> ClockHealth {
+        *self.health.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}

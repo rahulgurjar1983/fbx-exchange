@@ -602,7 +602,9 @@ fn tif(s: &str) -> Result<TimeInForce, JournalError> {
     }
 }
 
-fn reject_name(reason: Reject) -> &'static str {
+/// The published name of a refusal reason, as the journal records it.
+#[must_use]
+pub fn reject_name(reason: Reject) -> &'static str {
     REJECTS
         .iter()
         .find(|(r, _)| *r == reason)
