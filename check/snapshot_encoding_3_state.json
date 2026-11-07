@@ -166,15 +166,7 @@
         "asset": "BTC",
         "amount": 10000
        },
-       "fee_reserved": 0,
-       "queued": [
-        [
-         34,
-         {
-          "kind": "cancel"
-         }
-        ]
-       ]
+       "fee_reserved": 0
       }
      }
     ],
@@ -195,18 +187,7 @@
         "asset": "USDT",
         "amount": 5990000
        },
-       "fee_reserved": 4000,
-       "queued": [
-        [
-         33,
-         {
-          "kind": "modify",
-          "price": 5980000,
-          "lots": 1,
-          "expected": 1
-         }
-        ]
-       ]
+       "fee_reserved": 4000
       }
      }
     ],
@@ -227,8 +208,7 @@
         "asset": "USDT",
         "amount": 5900000
        },
-       "fee_reserved": 4000,
-       "queued": []
+       "fee_reserved": 4000
       }
      }
     ]

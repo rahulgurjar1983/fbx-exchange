@@ -69,6 +69,14 @@ PLANTS = {
     "a pair with no value": lambda s: s["book"]["batches"].__setitem__(0, [15]),
     "a last clear with one item": lambda s: s["book"].update(last_clear=[5995000]),
     "a sealed batch with no orders key": lambda s: engine(s)["sealed"].pop("orders"),
+    "queued requests stored on an open order": lambda s: live(s, 0).update(queued=[]),
+    "sealed orders out of id order": lambda s: engine(s)["sealed"]["orders"].reverse(),
+    "an engine queue whose seq falls": lambda s: engine(s)["queued"].reverse(),
+    "1 satoshi available": lambda s: account(s, 0)["funds"].update(btc_available=1),
+    "10,001 satoshis reserved": lambda s: account(s, 1)["funds"].update(btc_reserved=10001),
+    "a sell holding 10,001 satoshis": lambda s: live(s, 0)["held"].update(amount=10001),
+    "a batch position whose seq is not its key": lambda s: s["book"]["batches"][0][1].update(seq=16),
+    "a live order whose id is not its key": lambda s: live(s, 0).update(id=12),
 }
 
 

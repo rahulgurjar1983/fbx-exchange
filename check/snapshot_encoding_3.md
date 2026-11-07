@@ -36,7 +36,7 @@ them back to it.
 | `batch` | uint, 1 to 2^53 − 1: the sequence number of the seal that sealed the batch | integer |
 | `price` | uint, 0 to 2^53 − 1 ticks of 0.01 USDT | integer |
 | `lots` | uint, 0 to 2^53 − 1 lots of 0.0001 BTC | integer |
-| `sats` | uint: satoshis | integer |
+| `sats` | uint: satoshis. Format 1's engine counts BTC in satoshis, and only whole lots move, so every `sats` value is a multiple of 10,000 (one lot) | integer |
 | `micros` | uint: micro-USDT | integer |
 | `time` | uint: microseconds since 1970-01-01T00:00:00Z | integer |
 | `day` | uint, 0 to 2^32 − 1: whole UTC days since 1970-01-01 | integer |
@@ -83,8 +83,8 @@ every engine value has a name here and that the names round-trip.
 
 **`open_order`** is a map, in this order: `id` (`order_id`), `side` (`side`), `price` (`price`),
 `lots` (`lots`), `batch` (`batch` or null), `seq` (`seq`), `tif` (`tif`), `sealed` (bool), `held`
-(`held`), `fee_reserved` (`micros`), `queued` (array of `[seq, request]`, in the engine's order,
-which is the order the requests were made in).
+(`held`), `fee_reserved` (`micros`). The requests queued against an order are not stored with it:
+the engine keeps them once, in `engine.queued`, and an order's view of them is derived from there.
 
 **`order`** (a sealed order as the core sees it) is a map `id` (`order_id`), `account`
 (`account`), `side` (`side`), `price` (`price`), `lots` (`lots`), `batch` (`batch`), `seq` (`seq`).
@@ -115,7 +115,7 @@ in the amendment's section 5 order, without `book`: `product` (text `"spot"`), `
 | Key | Type |
 | --- | --- |
 | `engine` | map, below |
-| `batches` | pairs of `batch` → `position`: the seal position of each batch id the book has sealed. An open order names its batch by id, and this gives that batch's full position |
+| `batches` | pairs of `batch` → `position`: the seal position of each batch id the book has sealed; each position's `seq` equals its key. An open order names its batch by id, and this gives that batch's full position |
 | `sealed` | `position` or null: the sealed batch's seal |
 | `reference` | `price` or null: the sealed batch's frozen reference |
 | `placed` | pairs of `account`, `client_id` → `position`: where each client order id was first answered |
@@ -130,12 +130,12 @@ fee) is not stored: the decoder rebuilds it from `rule_version` 1.
 | Key | Type |
 | --- | --- |
 | `accounts` | pairs of `account` → map `funds` (`funds`), `faucet_day` (`day` or null), `answers` (pairs of `client_id` → `answer`) |
-| `live` | pairs of `order_id` → map `account` (`account`), `open` (`open_order`) |
+| `live` | pairs of `order_id` → map `account` (`account`), `open` (`open_order`); each `open.id` equals its key |
 | `gone` | pairs of `order_id` → array `[account, gone, batch or null]` |
 | `rotation` | pairs of `account` → `batch`: each account's rotation number |
 | `opened_this_batch` | array of `account`, rising, unique |
-| `sealed` | null, or a map `batch` (`batch`), `reference` (`price` or null), `orders` (array of `order`, in the engine's order) |
-| `queued` | array of `[seq, account, order_id, request]`, in the engine's order |
+| `sealed` | null, or a map `batch` (`batch`), `reference` (`price` or null), `orders` (array of `order`, by order id rising, unique: the engine seals its live orders in id order) |
+| `queued` | array of `[seq, account, order_id, request]`, in the order the engine applies them: `seq` never falls. Entries with one `seq` (a cancel-all's queued cancels) keep the engine's order, which the bytes carry; the decoder keeps the array order |
 | `fee_account` | `micros` |
 
 ## The JSON state file
