@@ -169,6 +169,8 @@ fn leap_line() -> String {
         .replace("Normal", "Insert second")
 }
 
+const LEASE_GONE: Duration = fbx_budget::MIN_LEASE.saturating_add(Duration::from_millis(500));
+
 fn is_leap_fault(body: &Body) -> bool {
     matches!(body, Body::ClockSample { offset_ns, error_ns, .. } if *error_ns == MAX_JSON_INT && *offset_ns == -999)
 }
@@ -309,7 +311,7 @@ async fn get_markets(addr: SocketAddr) -> Option<u16> {
 
 impl Exchange {
     async fn start_again(&mut self, tracking: &str) {
-        tokio::time::sleep(Duration::from_millis(10500)).await;
+        tokio::time::sleep(LEASE_GONE).await;
         self.set_tracking(tracking);
         self.child = spawn(&self.settings);
     }
@@ -944,7 +946,7 @@ async fn a_clock_that_loses_trust_while_the_lease_is_taken_stops_the_start() {
     let mut x = exchange_with(SYNCED, &[("FBX_LEASE_MS", "15000")]).await;
     x.serving().await;
     x.child.kill().await.expect("the first process stops");
-    tokio::time::sleep(Duration::from_millis(10500)).await;
+    tokio::time::sleep(LEASE_GONE).await;
     let base = env("FBX_TEST_DATABASE_URL");
     let (prefix, _) = base.rsplit_once('/').expect("a URL with a database");
     let (_, name) = x
@@ -1034,7 +1036,7 @@ async fn a_bucket_whose_answer_trickles_after_its_headers_stops_the_start() {
     })
     .await;
     x.child.kill().await.expect("the first process stops");
-    tokio::time::sleep(Duration::from_millis(10500)).await;
+    tokio::time::sleep(LEASE_GONE).await;
     let trickling = format!("http://{}", trickling_bucket().await);
     x.settings.retain(|(k, _)| k != "AWS_ENDPOINT_URL");
     x.settings.push(("AWS_ENDPOINT_URL".to_owned(), trickling));
