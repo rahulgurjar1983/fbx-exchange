@@ -1,6 +1,7 @@
 target
 .git
 **/secrets
-*.env
-*.pem
-*.key
+**/.secrets.*
+**/*.env
+**/*.pem
+**/*.key

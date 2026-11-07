@@ -31,7 +31,8 @@ FBX_JOURNAL_URL=postgres://fbx_writer:$writer@postgres:5432/journal
 FBX_KEYS_URL=postgres://fbx_keys:$keys@postgres:5432/identity
 AWS_SECRET_ACCESS_KEY=$app
 ENV
-chmod 600 "$tmp"/*
+printf '*\n' > "$tmp/.gitignore"
+chmod 600 "$tmp"/* "$tmp/.gitignore"
 chmod 700 "$tmp"
 mv -T "$tmp" "$dir"
 trap - EXIT
