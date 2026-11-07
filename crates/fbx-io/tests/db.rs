@@ -612,29 +612,6 @@ async fn the_database_refuses_an_envelope_that_breaks_record_format_1() {
         ("seq true", with("seq", Some(json!(true)))),
         ("seq \"6\"", with("seq", Some(json!("6")))),
     ];
-    let line = r[5].to_line().expect("line");
-    let spelled = [
-        ("fmt 1e0", line.replacen("\"fmt\":1,", "\"fmt\":1e0,", 1)),
-        ("seq 6e0", line.replacen("\"seq\":6,", "\"seq\":6e0,", 1)),
-        (
-            "a repeated key",
-            line.replacen("\"fmt\":1,", "\"fmt\":1,\"fmt\":1,", 1),
-        ),
-        (
-            "a space in the envelope",
-            line.replacen("\"fmt\":1,", "\"fmt\": 1,", 1),
-        ),
-        (
-            "an escaped hex digit",
-            line.replacen("\"gen\":\"6", "\"gen\":\"\\u0036", 1),
-        ),
-        (
-            "keys out of order",
-            line.replacen("\"fmt\":1,", "", 1)
-                .replacen("}", ",\"fmt\":1}", 1),
-        ),
-    ];
-    let bad: Vec<(&str, String)> = bad.into_iter().chain(spelled).collect();
     for (what, line) in bad {
         let err = raw
             .execute(
@@ -671,6 +648,54 @@ async fn the_database_refuses_an_envelope_that_breaks_record_format_1() {
     raw.execute("SELECT fbx_append($1, $2)", &[&w.epoch(), &vec![released]])
         .await
         .expect("the database takes a fee_released line");
+}
+
+#[tokio::test]
+async fn the_database_refuses_an_envelope_spelled_other_than_canonically() {
+    let db = fresh().await;
+    let r = records(6);
+    let mut w = writer(&db, "a", Duration::from_secs(30)).await;
+    w.append(&r[..5]).await.expect("append");
+    let raw = connect(&db.writer_url).await;
+    let line = r[5].to_line().expect("line");
+    let fmt_last = format!(
+        "{},\"fmt\":1}}",
+        line.replacen(",\"fmt\":1", "", 1)
+            .strip_suffix('}')
+            .expect("a JSON object")
+    );
+    let spelled = [
+        ("fmt 1e0", line.replacen("\"fmt\":1,", "\"fmt\":1e0,", 1)),
+        ("seq 6e0", line.replacen("\"seq\":6,", "\"seq\":6e0,", 1)),
+        (
+            "a repeated key",
+            line.replacen("\"fmt\":1,", "\"fmt\":1,\"fmt\":1,", 1),
+        ),
+        (
+            "a space in the envelope",
+            line.replacen("\"fmt\":1,", "\"fmt\": 1,", 1),
+        ),
+        (
+            "an escaped hex digit",
+            line.replacen("\"gen\":\"6", "\"gen\":\"\\u0036", 1),
+        ),
+        ("fmt after the other keys", fmt_last),
+    ];
+    for (what, bad) in spelled {
+        assert_ne!(bad, line, "{what} changes the line");
+        let err = raw
+            .execute("SELECT fbx_append($1, $2)", &[&w.epoch(), &vec![bad]])
+            .await
+            .expect_err(what);
+        assert_eq!(
+            err.code().map(tokio_postgres::error::SqlState::code),
+            Some("FB003"),
+            "{what}: {err}"
+        );
+    }
+    w.append(&r[5..])
+        .await
+        .expect("the canonical line is taken");
 }
 
 #[tokio::test]
