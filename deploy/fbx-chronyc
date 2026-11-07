@@ -1,2 +1,2 @@
 #!/bin/sh
-exec chronyc -h "${FBX_CHRONY_HOST:?FBX_CHRONY_HOST must be set}" "$@"
+exec chronyc -h "${FBX_CHRONY_HOST:?FBX_CHRONY_HOST must be set}" -p "${FBX_CHRONY_PORT:?FBX_CHRONY_PORT must be set}" "$@"
