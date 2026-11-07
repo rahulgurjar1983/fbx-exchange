@@ -97,7 +97,7 @@ struct AppState {
     commands: mpsc::Sender<Command>,
     acknowledged: watch::Receiver<Option<Position>>,
     gate: watch::Receiver<Gate>,
-    beat: watch::Receiver<Duration>,
+    beat: watch::Receiver<(Duration, Duration)>,
     mono: Mono,
     peers: Mutex<Buckets<IpAddr>>,
     keys: Keys,
@@ -163,7 +163,10 @@ impl App {
         let (ack_tx, acknowledged) =
             watch::channel(service.writer().acknowledged().map(|c| c.position));
         let (gate_tx, gate) = watch::channel(gate_of(&service));
-        let (beat_tx, beat) = watch::channel(mono());
+        let (beat_tx, beat) = watch::channel((
+            mono(),
+            mono().saturating_add(service.writer().lease_remaining()),
+        ));
         tokio::spawn(run(
             service,
             rx,
@@ -239,6 +242,21 @@ impl App {
     }
 }
 
+fn gate_answer(
+    gate: Gate,
+    now: Duration,
+    beat: Duration,
+    lease_until: Duration,
+) -> Result<(), ApiError> {
+    match gate {
+        Gate::Stopped => Err(ApiError::stopped()),
+        Gate::Outage => Err(Refusal::RecordsUnavailable.into()),
+        Gate::Open if now >= lease_until => Err(ApiError::stopped()),
+        Gate::Open if now.saturating_sub(beat) > WEDGED => Err(Refusal::RecordsUnavailable.into()),
+        Gate::Open => Ok(()),
+    }
+}
+
 fn gate_of<C: Clock, F: Feed>(service: &Service<C, F>) -> Gate {
     if service.writer().is_stopped() || !service.writer().lease_valid() {
         Gate::Stopped
@@ -254,7 +272,7 @@ async fn run<C: Clock, F: Feed>(
     mut rx: mpsc::Receiver<Command>,
     acked: watch::Sender<Option<Position>>,
     gate: watch::Sender<Gate>,
-    (beat, mono): (watch::Sender<Duration>, Mono),
+    (beat, mono): (watch::Sender<(Duration, Duration)>, Mono),
 ) {
     let mut tick = tokio::time::interval(TICK);
     let mut pending: Vec<(Replier, Answer, bool)> = Vec::new();
@@ -285,7 +303,8 @@ async fn run<C: Clock, F: Feed>(
                 }
             }
         }
-        beat.send_replace(mono());
+        let now = mono();
+        beat.send_replace((now, now.saturating_add(service.writer().lease_remaining())));
         stopped = stopped || service.writer().is_stopped();
         if stopped {
             for (reply, _, _) in pending.drain(..) {
@@ -595,14 +614,8 @@ impl AppState {
         if self.commands.is_closed() {
             return Err(ApiError::stopped());
         }
-        match *self.gate.borrow() {
-            Gate::Stopped => Err(ApiError::stopped()),
-            Gate::Outage => Err(Refusal::RecordsUnavailable.into()),
-            Gate::Open if (self.mono)().saturating_sub(*self.beat.borrow()) > WEDGED => {
-                Err(Refusal::RecordsUnavailable.into())
-            }
-            Gate::Open => Ok(()),
-        }
+        let (beat, lease_until) = *self.beat.borrow();
+        gate_answer(*self.gate.borrow(), (self.mono)(), beat, lease_until)
     }
 
     async fn write(&self, request: Request) -> Result<Answer, Fail> {

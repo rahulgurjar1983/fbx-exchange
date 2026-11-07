@@ -1,5 +1,5 @@
 use std::fmt;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use fbx_core::engine::{Answer, Engine, Place};
 use fbx_core::{AccountId, Lots, OrderId, Price};
@@ -520,6 +520,16 @@ impl Writer {
     #[must_use]
     pub fn lease_valid(&self) -> bool {
         !self.stopped && self.renewed.elapsed() < self.db.ttl()
+    }
+
+    /// How long the lease surely holds from now: the rest of the lease since the last renewal,
+    /// or nothing once the writer has stopped or the lease may have lapsed.
+    #[must_use]
+    pub fn lease_remaining(&self) -> Duration {
+        if self.stopped {
+            return Duration::ZERO;
+        }
+        self.db.ttl().saturating_sub(self.renewed.elapsed())
     }
 
     /// Whether the writer has stopped after a failure and takes no more requests.
