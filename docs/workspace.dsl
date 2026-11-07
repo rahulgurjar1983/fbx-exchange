@@ -79,7 +79,7 @@ workspace "fbx-exchange" "A frequent batch auction exchange: matching, API, reco
                     "compose" "minio"
                 }
             }
-            chrony = container "Clock" "chronyd: disciplines the clock and reports its error" "chrony" {
+            chrony = container "Clock" "chronyd: measures the clock and reports its error; it does not set it" "chrony" {
                 properties {
                     "compose" "chrony"
                 }
@@ -91,9 +91,9 @@ workspace "fbx-exchange" "A frequent batch auction exchange: matching, API, reco
             }
         }
 
-        trader -> front "Places, modifies and cancels orders; reads history" "HTTPS, signed requests"
+        trader -> front "Places, modifies and cancels orders; reads history" "HTTP, signed requests; TLS at the edge is not built"
         maker -> ccxt "Runs its bot on" "Python"
-        ccxt -> front "Sends signed requests" "HTTPS"
+        ccxt -> front "Sends signed requests" "HTTP; TLS at the edge is not built"
         front -> api "Passes requests on" "HTTP on loopback"
         api -> writer "Submits each request in order and drives the seals" "Rust"
         api -> db "Reads keys and history" "SQL"
