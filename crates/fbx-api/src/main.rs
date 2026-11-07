@@ -62,7 +62,8 @@ use tokio_postgres::NoTls;
 
 const READING_MAX_AGE: Duration = Duration::from_millis(1_500);
 const MIN_LEASE_MS: u64 = 10_000;
-const DATABASE_LIMITS: &str = "SET statement_timeout = '5s'; SET lock_timeout = '5s'";
+const DATABASE_LIMITS: &str =
+    "SET statement_timeout = '5s'; SET lock_timeout = '5s'; SET transaction_timeout = '5s'";
 const CHRONY_EVERY: Duration = Duration::from_millis(200);
 const CHRONY_PROBE_FOR: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -378,6 +379,9 @@ async fn run() -> Result<(), String> {
         .map_err(|_e| "FBX_KEYS_URL: the key store's schema was not installed in 15 s".to_owned())?
         .map_err(|e| format!("FBX_KEYS_URL: {e}"))?;
     let api_journal = connect(&s.journal_url, "FBX_JOURNAL_URL", &mut watched).await?;
+    let listener = tokio::net::TcpListener::bind(s.listen)
+        .await
+        .map_err(|e| format!("FBX_LISTEN {}: {e}", s.listen))?;
     let db = tokio::time::timeout(
         LEASE_CONNECT_TIMEOUT,
         JournalDb::connect(&s.journal_url, &s.holder, s.lease),
@@ -407,9 +411,6 @@ async fn run() -> Result<(), String> {
             faucet: s.faucet,
         },
     );
-    let listener = tokio::net::TcpListener::bind(s.listen)
-        .await
-        .map_err(|e| format!("FBX_LISTEN {}: {e}", s.listen))?;
     let serving = axum::serve(
         listener,
         app.router()
