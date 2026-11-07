@@ -18,9 +18,17 @@ def scan(root):
     for path in sorted((root / "crates").glob("*/src/**/*.rs")):
         if path.relative_to(root / "crates").parts[0] == "fbx-budget":
             continue
+        skipping, depth, opened = False, 0, False
         for n, line in enumerate(path.read_text().splitlines(), 1):
             if line.strip() == "#[cfg(test)]":
-                break
+                skipping, depth, opened = True, 0, False
+                continue
+            if skipping:
+                depth += line.count("{") - line.count("}")
+                opened = opened or "{" in line
+                if opened and depth <= 0:
+                    skipping = False
+                continue
             m = UNIT_CONST.search(line)
             if m and m.group(1) in CALENDAR:
                 continue
