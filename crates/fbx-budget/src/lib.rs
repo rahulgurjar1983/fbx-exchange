@@ -202,6 +202,7 @@ const CHRONY: Step = step(Threshold::Commit, Op::ChronyRead);
 const UNIT: Step = step(Threshold::Unit, Op::Statement);
 const GET: Step = step(Threshold::Unit, Op::BucketGet);
 const PUT: Step = step(Threshold::Unit, Op::BucketPut);
+const TRUST: Step = step(Threshold::Unit, Op::ChronyRead);
 
 /// Every path that runs under the writer's lease.
 ///
@@ -234,7 +235,7 @@ pub const PATHS: &[Path] = &[
     },
     Path {
         name: "start",
-        steps: &[UNIT, GET, COMMIT],
+        steps: &[UNIT, GET, COMMIT, TRUST],
     },
 ];
 
