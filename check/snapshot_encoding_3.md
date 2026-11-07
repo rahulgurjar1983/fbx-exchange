@@ -117,7 +117,7 @@ in the amendment's section 5 order, without `book`: `product` (text `"spot"`), `
 | `engine` | map, below |
 | `batches` | pairs of `batch` → `position`: the seal position of each batch id the book has sealed; each position's `seq` equals its key. An open order names its batch by id, and this gives that batch's full position |
 | `sealed` | `position` or null: the sealed batch's seal |
-| `reference` | `price` or null: the sealed batch's frozen reference |
+| `reference` | `price` or null: the sealed batch's frozen reference; after an outcome, the last one |
 | `placed` | pairs of `account`, `client_id` → `position`: where each client order id was first answered |
 | `last_clear` | array `[price, time]`, or null |
 | `last_scheduled` | `time` or null |
