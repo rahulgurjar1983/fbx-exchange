@@ -1,4 +1,4 @@
-//! The `fbx-exchange` server: the writer driven on chrony's clock, with Coinbase's ticker as the
+//! The `fbx-exchange` server: the writer driven on chrony's clock, with Coinbase's level-1 book as the
 //! reference and the signed API in front (spec 1 part 2, "The server loop").
 //!
 //! Its settings come from the environment, and it stops with a message if one it needs is
@@ -16,7 +16,7 @@
 //! - Optional: `FBX_HOLDER` (lease holder name), `FBX_LEASE_MS` (default 15000, at least 10000),
 //!   `FBX_RATE` (requests a second per account, default 20), `FBX_PEER_RATE` (signed requests
 //!   a second per client address before the key lookup, default 100), `FBX_FEED_URL` (default
-//!   Coinbase's ticker), `FBX_FEED_CA` (a PEM file to trust instead of the system's
+//!   Coinbase's level-1 book), `FBX_FEED_CA` (a PEM file to trust instead of the system's
 //!   authorities), `FBX_CHRONYC` (default `chronyc`) and `FBX_S3_PATH_STYLE` (`1` for
 //!   path-style bucket addresses, `0` otherwise).
 //!
@@ -65,7 +65,7 @@ use aws_sdk_s3::config::BehaviorVersion;
 use fbx_api::http::{App, AppConfig, TrustedHop};
 use fbx_api::keys::{Keys, MasterKey};
 use fbx_api::{
-    COINBASE_TICKER, ChronyError, Clock, ClockHealth, Coinbase, FixedFeed, ServiceConfig,
+    COINBASE_BOOK, ChronyError, Clock, ClockHealth, Coinbase, FixedFeed, ServiceConfig,
     SystemClock, read_chronyc,
 };
 use fbx_io::{JournalDb, SegmentStore};
@@ -243,7 +243,7 @@ impl Settings {
                 &optional("FBX_PEER_RATE", "100")?,
             )?)
             .map_err(|_e| "FBX_PEER_RATE is too large".to_owned())?,
-            feed_url: optional("FBX_FEED_URL", COINBASE_TICKER)?,
+            feed_url: optional("FBX_FEED_URL", COINBASE_BOOK)?,
             feed_ca,
             chronyc: optional("FBX_CHRONYC", "chronyc")?,
             path_style: flag("FBX_S3_PATH_STYLE")?,
@@ -252,7 +252,7 @@ impl Settings {
 }
 
 fn coinbase() -> Result<Coinbase, String> {
-    let url = optional("FBX_FEED_URL", COINBASE_TICKER)?;
+    let url = optional("FBX_FEED_URL", COINBASE_BOOK)?;
     let mut coinbase = Coinbase::new(&url).map_err(|e| format!("FBX_FEED_URL: {e}"))?;
     if let Some(path) = setting("FBX_FEED_CA")? {
         let pem = std::fs::read(&path).map_err(|e| format!("FBX_FEED_CA {path}: {e}"))?;

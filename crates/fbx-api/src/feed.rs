@@ -68,43 +68,53 @@ impl Feed for FixedFeed {
     }
 }
 
-/// Why a ticker could not be read.
+/// Why the feed could not be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FeedError(String);
 
 impl fmt::Display for FeedError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "ticker: {}", self.0)
+        write!(f, "feed: {}", self.0)
     }
 }
 
 impl std::error::Error for FeedError {}
 
 #[derive(Deserialize)]
-struct Ticker {
-    bid: String,
-    ask: String,
+struct Book {
+    bids: Vec<(String, serde_json::Value, serde_json::Value)>,
+    asks: Vec<(String, serde_json::Value, serde_json::Value)>,
+    auction_mode: bool,
     time: String,
 }
 
 const UNITS_PER_TICK: u128 = 1_000_000;
 const DECIMALS: usize = 8;
 
-/// Reads Coinbase's REST ticker (`GET /products/BTC-USDT/ticker`): the mid of `bid` and `ask`
-/// in ticks of 0.01 USDT, rounded down, and `time` to the microsecond, rounded down.
+/// Reads Coinbase's level-1 order book (`GET /products/BTC-USDT/book?level=1`) into a quote.
+///
+/// The quote is the mid of the best bid and ask in ticks of 0.01 USDT, rounded down, dated by the
+/// book's own `time` to the microsecond, rounded down. The ticker is not used: its time is the
+/// last trade's, which on a thin market is minutes old.
 ///
 /// # Errors
 ///
-/// Fails if a field is missing, a price is not a plain decimal with at most 8 places, the bid
-/// or ask is zero, the bid is above the ask, the mid rounds to zero, or the time is not RFC
-/// 3339.
-pub fn parse_ticker(json: &[u8]) -> Result<Quote, FeedError> {
-    let t: Ticker = serde_json::from_slice(json).map_err(|e| FeedError(e.to_string()))?;
-    let (bid, ask) = (units(&t.bid)?, units(&t.ask)?);
+/// Fails if a field is missing, the book is in an auction, a side is empty, a price is not a
+/// plain decimal with at most 8 places, the bid or ask is zero, the bid is above the ask, the
+/// mid rounds to zero, or the time is not RFC 3339.
+pub fn parse_book(json: &[u8]) -> Result<Quote, FeedError> {
+    let t: Book = serde_json::from_slice(json).map_err(|e| FeedError(e.to_string()))?;
+    if t.auction_mode {
+        return Err(FeedError("the book is in an auction".into()));
+    }
+    let (Some(best_bid), Some(best_ask)) = (t.bids.first(), t.asks.first()) else {
+        return Err(FeedError("the book has an empty side".into()));
+    };
+    let (bid, ask) = (units(&best_bid.0)?, units(&best_ask.0)?);
     if bid == 0 || ask == 0 || bid > ask {
         return Err(FeedError(format!(
             "not a sane quote: bid {} ask {}",
-            t.bid, t.ask
+            best_bid.0, best_ask.0
         )));
     }
     let total = bid
@@ -143,13 +153,13 @@ fn units(s: &str) -> Result<u128, FeedError> {
     digits.parse().map_err(|_e| bad())
 }
 
-/// Coinbase's REST ticker for BTC-USDT.
-pub const COINBASE_TICKER: &str = "https://api.exchange.coinbase.com/products/BTC-USDT/ticker";
+/// Coinbase's level-1 order book for BTC-USDT.
+pub const COINBASE_BOOK: &str = "https://api.exchange.coinbase.com/products/BTC-USDT/book?level=1";
 
 const FETCH_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_BODY: usize = 64 * 1024;
 
-/// Fetches Coinbase's ticker over verified TLS (spec 1 rule 3).
+/// Fetches Coinbase's level-1 book over verified TLS (spec 1 rule 3).
 #[derive(Debug, Clone)]
 pub struct Coinbase {
     client: reqwest::Client,
@@ -194,12 +204,12 @@ impl Coinbase {
         Ok(Self { client, url })
     }
 
-    /// Fetches and reads the ticker once.
+    /// Fetches and reads the book once.
     ///
     /// # Errors
     ///
     /// Fails on a network or TLS error, a status other than 200, a body over 64 KiB, or a body
-    /// [`parse_ticker`] refuses.
+    /// [`parse_book`] refuses.
     pub async fn fetch(&self) -> Result<Quote, FeedError> {
         let response = self
             .client
@@ -215,10 +225,10 @@ impl Coinbase {
         while let Some(chunk) = response.chunk().await.map_err(fail)? {
             body.extend_from_slice(&chunk);
             if body.len() > MAX_BODY {
-                return Err(FeedError("a ticker body over 64 KiB".to_owned()));
+                return Err(FeedError("a book body over 64 KiB".to_owned()));
             }
         }
-        parse_ticker(&body)
+        parse_book(&body)
     }
 }
 
