@@ -77,6 +77,19 @@ PLANTS = {
     "a sell holding 10,001 satoshis": lambda s: live(s, 0)["held"].update(amount=10001),
     "a batch position whose seq is not its key": lambda s: s["book"]["batches"][0][1].update(seq=16),
     "a live order whose id is not its key": lambda s: live(s, 0).update(id=12),
+    "an open order whose batch has no batches entry": lambda s: live(s, 2).update(batch=99),
+    "a missing batches entry": lambda s: s["book"]["batches"].pop(0),
+    "a book with no sealed batch while the engine has one": lambda s: s["book"].update(sealed=None),
+    "a book sealed at another batch": lambda s: s["book"].update(sealed=copy.deepcopy(s["book"]["batches"][0][1])),
+    "a book reference other than the frozen one": lambda s: s["book"].update(reference=5990000),
+    "a placed entry missing": lambda s: s["book"]["placed"].pop(),
+    "a placed entry with no answer": lambda s: s["book"]["placed"].append([B, 3, {"gen": s["position"]["gen"], "seq": 36}]),
+    "a sealed order priced unlike its live order": lambda s: engine(s)["sealed"]["orders"][0].update(price=5900000),
+    "a sealed order that is not live": lambda s: engine(s)["sealed"]["orders"].append(
+        {"id": 40, "account": B, "side": "buy", "price": 1, "lots": 1, "batch": 32, "seq": 40}
+    ),
+    "a sealed live order left out of the batch": lambda s: engine(s)["sealed"]["orders"].pop(0),
+    "a sealed live order with no sealed batch": lambda s: (engine(s).update(sealed=None), s["book"].update(sealed=None)),
 }
 
 

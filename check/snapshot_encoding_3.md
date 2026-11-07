@@ -138,6 +138,24 @@ fee) is not stored: the decoder rebuilds it from `rule_version` 1.
 | `queued` | array of `[seq, account, order_id, request]`, in the order the engine applies them: `seq` never falls. Entries with one `seq` (a cancel-all's queued cancels) keep the engine's order, which the bytes carry; the decoder keeps the array order |
 | `fee_account` | `micros` |
 
+## Consistency
+
+The object is one the writer could have made, so these hold, and the encoder refuses a state
+that breaks one:
+
+- Every batch id the state names is a key of `book.batches`: a live order's `batch`, a sealed
+  order's `batch`, `engine.sealed.batch`, a gone order's batch, a rotation number and an answer's
+  `batch`.
+- `book.sealed` is null exactly when `engine.sealed` is null. While a batch is sealed,
+  `book.sealed` is `batches[engine.sealed.batch]` and `book.reference` equals
+  `engine.sealed.reference`. After an outcome the book keeps its last frozen reference, so with no
+  sealed batch `book.reference` may still be set.
+- The keys of `book.placed` are exactly the pairs (account, client id) of every account's
+  `answers`.
+- While a batch is sealed, its orders are exactly the live orders whose `sealed` is true, and each
+  has that live order's account, side, price, lots, batch and seq. With no sealed batch, no live
+  order is sealed.
+
 ## The JSON state file
 
 `snapshot_encoding_3_state.json` is one JSON object with the top-level keys above, each in the
