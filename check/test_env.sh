@@ -14,7 +14,7 @@ if [ -n "$(docker ps -aq --filter name='^fbx-pg17$')" ]; then
   docker rm -f fbx-pg17 >/dev/null
 fi
 docker run -d --name fbx-pg17 --tmpfs /var/lib/postgresql/data:rw,size=4g \
-  -e POSTGRES_PASSWORD=fbxtest -p 127.0.0.1:55432:5432 postgres:17.6 >/dev/null
+  -e POSTGRES_PASSWORD=fbxtest -p 127.0.0.1:55432:5432 postgres:17.6@sha256:00bc86618629af00d2937fdc5a5d63db3ff8450acf52f0636ec813c7f4902929 >/dev/null
 
 if [ -f "$minio_pid" ]; then
   old=$(head -n 1 "$minio_pid")

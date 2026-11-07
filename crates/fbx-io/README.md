@@ -45,7 +45,7 @@ spinning disk the flushes that causes stall every session for seconds, past the 
 lease and transaction bounds. The settings are unchanged; only where the files live differs:
 
 ```sh
-docker run -d --name fbx-pg17 --tmpfs /var/lib/postgresql/data:rw,size=4g -e POSTGRES_PASSWORD=fbxtest -p 127.0.0.1:55432:5432 postgres:17.6
+docker run -d --name fbx-pg17 --tmpfs /var/lib/postgresql/data:rw,size=4g -e POSTGRES_PASSWORD=fbxtest -p 127.0.0.1:55432:5432 postgres:17.6@sha256:00bc86618629af00d2937fdc5a5d63db3ff8450acf52f0636ec813c7f4902929
 export FBX_TEST_DATABASE_URL=postgres://postgres:fbxtest@127.0.0.1:55432/postgres
 cargo test -p fbx-io
 ```

@@ -69,6 +69,10 @@ services:
         export MC_HOST_local="http://$$MINIO_ROOT_USER:$$MINIO_ROOT_PASSWORD@minio:9000"
         mc admin policy create local fbx-journal /etc/fbx/journal-policy.json >/dev/null
         printf '%s\n' "$$FBX_S3_SECRET" | mc admin user add local fbx-exchange >/dev/null
+        if mc admin user info local fbx-exchange --json | grep -q '"memberOf":\[[^]]'; then
+          echo "storage: fbx-exchange is in a group, whose policies it would hold too; take it out first" >&2
+          exit 1
+        fi
         held="$$(mc admin user info local fbx-exchange --json | sed -n 's/.*"policyName":"\([^"]*\)".*/\1/p' | tr , ' ')"
         for policy in $$held; do
           [ "$$policy" = fbx-journal ] || mc admin policy detach local "$$policy" --user fbx-exchange >/dev/null
@@ -106,6 +110,7 @@ services:
         set -e
         export PGPASSWORD="$$POSTGRES_PASSWORD"
         psql -q -v ON_ERROR_STOP=1 -h postgres -U postgres -d postgres <<SQL
+        \getenv keys_password FBX_KEYS_PASSWORD
         BEGIN;
         DO \$$\$$ BEGIN
           IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'fbx_keys'
@@ -115,7 +120,7 @@ services:
         END \$$\$$;
         SELECT 'CREATE ROLE fbx_keys' WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'fbx_keys') \gexec
         COMMENT ON ROLE fbx_keys IS 'made by the fbx stack as the key store role';
-        ALTER ROLE fbx_keys LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '$$FBX_KEYS_PASSWORD';
+        ALTER ROLE fbx_keys LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD :'keys_password';
         COMMIT;
         SELECT 'CREATE DATABASE journal' WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'journal') \gexec
         SELECT 'CREATE DATABASE identity OWNER fbx_keys' WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'identity') \gexec
@@ -170,7 +175,7 @@ services:
       - ${FBX_SECRETS:-./secrets}/master_key:/run/fbx-secrets/master_key:ro
     networks: [default, clock]
     ports:
-      - "127.0.0.1:${FBX_PORT:-8080}:8081"
+      - "127.0.0.1:${FBX_PORT-8080}:8081"
     restart: unless-stopped
 
   front:

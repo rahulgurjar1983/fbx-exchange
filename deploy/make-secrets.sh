@@ -3,9 +3,12 @@ set -euo pipefail
 dir="${1:?usage: deploy/make-secrets.sh <dir>}"
 command -v openssl >/dev/null || { echo "openssl is required" >&2; exit 1; }
 [ "$(id -u)" != 0 ] || { echo "run make-secrets not as root: the secret-holding services run as its uid" >&2; exit 1; }
-if [ -e "$dir" ] && [ -n "$(ls -A "$dir")" ]; then
-  echo "$dir is not empty; refusing to overwrite or complete it" >&2
-  exit 1
+if [ -e "$dir" ]; then
+  listing="$(ls -A "$dir")" || { echo "$dir is not readable; refusing to overwrite or complete it" >&2; exit 1; }
+  if [ -n "$listing" ]; then
+    echo "$dir is not empty; refusing to overwrite or complete it" >&2
+    exit 1
+  fi
 fi
 umask 077
 parent="$(dirname "$dir")"
