@@ -610,13 +610,16 @@ async fn run() -> Result<(), String> {
     let listener = tokio::net::TcpListener::bind(s.listen)
         .await
         .map_err(|e| format!("FBX_LISTEN {}: {e}", s.listen))?;
-    let db = tokio::time::timeout(
+    let mut db = tokio::time::timeout(
         LEASE_CONNECT_TIMEOUT,
         JournalDb::connect(&s.journal_url, &s.holder, s.lease),
     )
     .await
     .map_err(|_e| "FBX_JOURNAL_URL: the lease was not taken in 15 s".to_owned())?
     .map_err(|e| format!("FBX_JOURNAL_URL: {e}"))?;
+    db.check(fbx_budget::threshold(fbx_budget::Threshold::Unit, db.ttl()))
+        .await
+        .map_err(|e| format!("FBX_JOURNAL_URL: {e}"))?;
     clock.check().await;
     if clock.health().is_fault() {
         return Err("the clock lost its trust while the lease was taken".to_owned());
