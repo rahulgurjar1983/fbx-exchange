@@ -396,6 +396,29 @@ async fn a_new_journal_is_launched_only_once_chrony_is_trusted() {
 }
 
 #[tokio::test]
+async fn a_launch_while_chrony_announces_a_leap_second_waits_until_it_is_normal() {
+    let mut x = exchange(&SYNCED.replace("Normal", "Insert second")).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(
+        x.records().await.is_empty(),
+        "no launch while a leap second is announced"
+    );
+    assert_eq!(get_markets(x.addr).await, None, "not serving yet");
+    assert!(
+        x.child.try_wait().expect("the child").is_none(),
+        "it waits, it does not exit"
+    );
+    x.set_tracking(SYNCED);
+    x.serving().await;
+    let records = x
+        .wait_for("a seal", |r| {
+            r.iter().any(|rec| matches!(rec.body, Body::Seal { .. }))
+        })
+        .await;
+    assert!(matches!(records[0].body, Body::Launch { .. }));
+}
+
+#[tokio::test]
 async fn a_hung_chrony_is_a_fault_the_journal_shows_and_sealing_resumes_after_it() {
     let mut x = exchange(SYNCED).await;
     x.serving().await;
@@ -447,6 +470,63 @@ async fn a_hung_chrony_is_a_fault_the_journal_shows_and_sealing_resumes_after_it
         .expect("records");
     x.set_tracking(SYNCED);
     x.wait_for("a seal after the fault", |r| {
+        r.iter()
+            .any(|rec| matches!(rec.body, Body::Seal { .. }) && rec.position.seq() > skipped_at)
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_leap_second_announced_while_serving_is_a_fault_and_sealing_resumes_after_it() {
+    let mut x = exchange(SYNCED).await;
+    x.serving().await;
+    x.wait_for("a seal", |r| {
+        r.iter().any(|rec| matches!(rec.body, Body::Seal { .. }))
+    })
+    .await;
+    let announced_at = x
+        .records()
+        .await
+        .last()
+        .map(|rec| rec.position.seq())
+        .expect("records");
+    x.set_tracking(&SYNCED.replace("Normal", "Insert second"));
+    let fault_at = x
+        .wait_for("a fault sample with no error bound after the announcement", |r| {
+            r.iter().any(|rec| {
+                rec.position.seq() > announced_at
+                    && matches!(rec.body, Body::ClockSample { error_ns, .. } if error_ns == MAX_JSON_INT)
+            })
+        })
+        .await
+        .iter()
+        .find(|rec| {
+            rec.position.seq() > announced_at
+                && matches!(rec.body, Body::ClockSample { error_ns, .. } if error_ns == MAX_JSON_INT)
+        })
+        .map(|rec| rec.position.seq())
+        .expect("the fault sample");
+    x.wait_for("a time skipped for the clock during the leap", |r| {
+        r.iter().any(|rec| {
+            rec.position.seq() > fault_at
+                && matches!(
+                    rec.body,
+                    Body::SealSkipped {
+                        reason: SkipReason::Clock,
+                        ..
+                    }
+                )
+        })
+    })
+    .await;
+    let skipped_at = x
+        .records()
+        .await
+        .last()
+        .map(|rec| rec.position.seq())
+        .expect("records");
+    x.set_tracking(SYNCED);
+    x.wait_for("a seal after the leap", |r| {
         r.iter()
             .any(|rec| matches!(rec.body, Body::Seal { .. }) && rec.position.seq() > skipped_at)
     })
