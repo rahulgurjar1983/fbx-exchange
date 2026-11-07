@@ -87,7 +87,7 @@ pg() {
   timeout 30 "${compose[@]}" exec -T postgres psql -U postgres -tAc "$1"
 }
 timeout 60 "${compose[@]}" exec -T postgres psql -U postgres -qc \
-  "BEGIN; LOCK TABLE pg_shdescription IN SHARE MODE; SELECT pg_sleep(15); COMMIT;" >/dev/null 2>&1 &
+  "BEGIN; LOCK TABLE pg_shdescription IN SHARE MODE; SELECT pg_sleep(600); COMMIT;" >/dev/null 2>&1 &
 holder=$!
 held=0
 end=$((SECONDS + 15))
@@ -98,6 +98,8 @@ while [ "$SECONDS" -lt "$end" ]; do
 done
 [ "$held" = 1 ] || { echo "FAIL: the lock that stalls the role's comment was never taken" >&2; exit 1; }
 rc=0; timeout 120 "${compose[@]}" run --rm -T -e "PGOPTIONS=-c lock_timeout=2s" databases >"$work/databases.err" 2>&1 || rc=$?
+ended="$(pg "SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation, LATERAL pg_terminate_backend(l.pid) t WHERE c.relname = 'pg_shdescription' AND l.mode = 'ShareLock' AND l.granted AND t")"
+[ "$ended" = 1 ] || { echo "FAIL: the lock that stalls the role's comment was not still held when the setup ran (ended $ended)" >&2; exit 1; }
 wait "$holder" || true
 [ "$rc" != 0 ] && grep -q "lock timeout" "$work/databases.err" \
   || { echo "FAIL: the database setup did not stop at the stalled comment (exit $rc): $(redact <"$work/databases.err")" >&2; exit 1; }
