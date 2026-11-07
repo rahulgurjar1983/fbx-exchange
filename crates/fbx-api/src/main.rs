@@ -38,14 +38,15 @@
 //! replaces one from a read that began later. Nothing is journaled, and the lease
 //! is not taken, until the clock is trusted, at a launch or a restart; if trust is lost while the
 //! lease is being taken, the process stops so that it starts again. A fetched quote replaces the
-//! held one only if it passes the reference's checks. When the writer stops after a failure, the
+//! held one only if it passes the reference's checks; a book that gives no quote clears it. When the writer stops after a failure, the
 //! process exits with an error so that its supervisor starts it again, and so does it when the
 //! chrony or feed follower stops or the key store's or API journal's connection is lost, naming it.
 //!
 //! `fbx-exchange check-feed` fetches the reference feed once, from `FBX_FEED_URL` and
 //! `FBX_FEED_CA` as above, and prints the mid in ticks and the feed's time. It exits 2 when the
-//! quote fails spec 1 rule 3's age checks on this host's system clock, and 1, naming the cause,
-//! when it could not read one. It does not read chrony: whether the server trusts its clock is
+//! quote fails spec 1 rule 3's age checks on this host's system clock, 3 when the book gives no
+//! quote (an auction, a missing side, a crossed book), and 1, naming the cause, when it could not
+//! read the book. It does not read chrony: whether the server trusts its clock is
 //! the server's own check.
 //!
 //! `fbx-exchange install` sets up a shard, and can run again: each run applies the journal
@@ -87,6 +88,7 @@ const INSTALL_TIMEOUT: Duration = Duration::from_secs(15);
 const FEED_EVERY: Duration = Duration::from_secs(1);
 const LAUNCH_WAIT_LOG: Duration = Duration::from_secs(10);
 const CHECK_FEED_NOT_USABLE: u8 = 2;
+const CHECK_FEED_NO_QUOTE: u8 = 3;
 const PRODUCTION_RETENTION_DAYS: i32 = 2557;
 
 #[tokio::main]
@@ -262,7 +264,13 @@ fn coinbase() -> Result<Coinbase, String> {
 }
 
 async fn check_feed() -> Result<ExitCode, String> {
-    let quote = coinbase()?.fetch().await.map_err(|e| e.to_string())?;
+    let Some(quote) = coinbase()?.fetch().await.map_err(|e| e.to_string())? else {
+        eprintln!(
+            "fbx-exchange: the book gives no quote: it is in an auction, missing a side, crossed \
+             or at zero (spec 1 rule 3)"
+        );
+        return Ok(ExitCode::from(CHECK_FEED_NO_QUOTE));
+    };
     let now = SystemClock::with_health(ClockHealth {
         offset_ns: 0,
         error_ns: 0,
@@ -486,32 +494,27 @@ async fn follow_chrony(clock: Arc<SystemClock>) {
 async fn follow_feed(coinbase: Coinbase, feed: Arc<FixedFeed>, clock: Arc<SystemClock>) {
     let mut every = tokio::time::interval(FEED_EVERY);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut failing = false;
+    let mut state = "feed_read_ok";
     loop {
         every.tick().await;
-        let fetched = coinbase.fetch().await.map_err(|e| e.to_string());
-        let held = fetched.and_then(|quote| {
-            if feed.offer(quote, clock.now()) {
-                Ok(())
-            } else {
-                Err(format!(
-                    "a quote that fails the reference checks: {quote:?}"
-                ))
+        let (now, why) = match coinbase.fetch().await {
+            Ok(Some(quote)) if feed.offer(quote, clock.now()) => ("feed_read_ok", String::new()),
+            Ok(Some(quote)) => (
+                "feed_read_failed",
+                format!(": a quote that fails the reference checks: {quote:?}"),
+            ),
+            Ok(None) => {
+                feed.set(None);
+                (
+                    "feed_no_quote",
+                    ": the book is in an auction, missing a side, crossed or at zero".to_owned(),
+                )
             }
-        });
-        match held {
-            Ok(()) => {
-                if failing {
-                    eprintln!("fbx-exchange: feed_read_ok");
-                    failing = false;
-                }
-            }
-            Err(e) => {
-                if !failing {
-                    eprintln!("fbx-exchange: feed_read_failed: {e}");
-                    failing = true;
-                }
-            }
+            Err(e) => ("feed_read_failed", format!(": {e}")),
+        };
+        if now != state {
+            eprintln!("fbx-exchange: {now}{why}");
+            state = now;
         }
     }
 }

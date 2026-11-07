@@ -15,7 +15,7 @@ workspace "fbx-exchange" "A frequent batch auction exchange: matching, API, reco
         builder = person "Builder" "Claude Code: writes the specs, tests and code, and runs the checks"
         reviewer = person "Reviewer" "Codex or DeepSeek: reviews every push adversarially, read-only"
 
-        coinbase = softwareSystem "Coinbase" "Public BTC-USDT ticker, the reference price when no batch has cleared lately" "External"
+        coinbase = softwareSystem "Coinbase" "Public BTC-USDT level-1 order book, the reference price when no batch has cleared lately" "External"
         timesource = softwareSystem "Time source" "Amazon Time Sync over NTP in AWS; the public NTP pool in the local stack" "External"
         ccxt = softwareSystem "fbx-ccxt" "The Python ccxt package for this exchange, and a sample maker bot" "External"
         common = softwareSystem "fbx-common" "Shared crates and tools; this repo copies its repodocs tool from there" "External"
@@ -98,7 +98,7 @@ workspace "fbx-exchange" "A frequent batch auction exchange: matching, API, reco
         api -> writer "Submits each request in order and drives the seals" "Rust"
         api -> db "Reads keys and history" "SQL"
         api -> chrony "Reads the clock's error before every seal" "chronyc"
-        api -> coinbase "Fetches the reference ticker" "HTTPS"
+        api -> coinbase "Fetches the level-1 book for the reference" "HTTPS"
         writer -> core "Clears each batch" "Rust"
         writer -> journal "Builds and chains each record" "Rust"
         writer -> io "Appends, archives and snapshots" "Rust"

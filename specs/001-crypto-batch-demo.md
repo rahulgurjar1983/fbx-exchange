@@ -52,8 +52,8 @@ outside prices; the page says so.
    10 minutes old. Otherwise it is the mid of the best bid and ask in Coinbase's BTC-USDT
    level-1 order book (`/products/BTC-USDT/book?level=1`), rounded down to the tick. It is
    fetched over verified TLS and used only if the book's own timestamp is under 10 seconds old
-   and no more than 1 second ahead of our clock. A book in an auction, or missing a side, gives
-   no quote. (The ticker is not used: its time is the last trade's, often minutes old on this
+   and no more than 1 second ahead of our clock. A book in an auction, missing a side, crossed
+   (bid above ask), at a zero price or with a mid under one tick gives no quote. (The ticker is not used: its time is the last trade's, often minutes old on this
    market.) If
    neither is available, there is no reference: new orders are rejected with "no reference
    price", and a seal ends in a hold (rule 4). A second, independent feed is spec 4.

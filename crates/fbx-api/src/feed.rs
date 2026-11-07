@@ -95,27 +95,30 @@ const DECIMALS: usize = 8;
 ///
 /// The quote is the mid of the best bid and ask in ticks of 0.01 USDT, rounded down, dated by the
 /// book's own `time` to the microsecond, rounded down. The ticker is not used: its time is the
-/// last trade's, which on a thin market is minutes old.
+/// last trade's, which on a thin market is minutes old. A book in an auction, missing a side,
+/// crossed, at a zero price or with a mid under one tick gives no quote (spec 1 rule 3).
 ///
 /// # Errors
 ///
-/// Fails if a field is missing, the book is in an auction, a side is empty, a price is not a
-/// plain decimal with at most 8 places, the bid or ask is zero, the bid is above the ask, the
-/// mid rounds to zero, or the time is not RFC 3339.
-pub fn parse_book(json: &[u8]) -> Result<Quote, FeedError> {
+/// Fails if the book is unreadable: a field is missing, a price is not a plain decimal with at
+/// most 8 places, or the time is not RFC 3339 from 1970 on.
+pub fn parse_book(json: &[u8]) -> Result<Option<Quote>, FeedError> {
     let t: Book = serde_json::from_slice(json).map_err(|e| FeedError(e.to_string()))?;
-    if t.auction_mode {
-        return Err(FeedError("the book is in an auction".into()));
-    }
-    let (Some(best_bid), Some(best_ask)) = (t.bids.first(), t.asks.first()) else {
-        return Err(FeedError("the book has an empty side".into()));
+    let time = OffsetDateTime::parse(&t.time, &Rfc3339).map_err(|e| FeedError(e.to_string()))?;
+    let micros = u128::try_from(time.unix_timestamp_nanos())
+        .ok()
+        .and_then(|n| n.checked_div(1_000))
+        .and_then(|m| u64::try_from(m).ok())
+        .ok_or_else(|| FeedError("a time before 1970".into()))?;
+    let prices = |side: &[(String, serde_json::Value, serde_json::Value)]| {
+        side.first().map(|level| units(&level.0)).transpose()
     };
-    let (bid, ask) = (units(&best_bid.0)?, units(&best_ask.0)?);
-    if bid == 0 || ask == 0 || bid > ask {
-        return Err(FeedError(format!(
-            "not a sane quote: bid {} ask {}",
-            best_bid.0, best_ask.0
-        )));
+    let (bid, ask) = (prices(&t.bids)?, prices(&t.asks)?);
+    let (Some(bid), Some(ask)) = (bid, ask) else {
+        return Ok(None);
+    };
+    if t.auction_mode || bid == 0 || ask == 0 || bid > ask {
+        return Ok(None);
     }
     let total = bid
         .checked_add(ask)
@@ -125,18 +128,12 @@ pub fn parse_book(json: &[u8]) -> Result<Quote, FeedError> {
         .unwrap_or(0);
     let mid = u64::try_from(ticks).map_err(|e| FeedError(e.to_string()))?;
     if mid == 0 {
-        return Err(FeedError("a mid of zero".into()));
+        return Ok(None);
     }
-    let time = OffsetDateTime::parse(&t.time, &Rfc3339).map_err(|e| FeedError(e.to_string()))?;
-    let micros = u128::try_from(time.unix_timestamp_nanos())
-        .ok()
-        .and_then(|n| n.checked_div(1_000))
-        .and_then(|m| u64::try_from(m).ok())
-        .ok_or_else(|| FeedError("a time before 1970".into()))?;
-    Ok(Quote {
+    Ok(Some(Quote {
         mid: Price::new(mid),
         time: UtcMicros::new(micros),
-    })
+    }))
 }
 
 fn units(s: &str) -> Result<u128, FeedError> {
@@ -204,13 +201,13 @@ impl Coinbase {
         Ok(Self { client, url })
     }
 
-    /// Fetches and reads the book once.
+    /// Fetches and reads the book once: its quote, or `None` if the book gives none.
     ///
     /// # Errors
     ///
     /// Fails on a network or TLS error, a status other than 200, a body over 64 KiB, or a body
-    /// [`parse_book`] refuses.
-    pub async fn fetch(&self) -> Result<Quote, FeedError> {
+    /// [`parse_book`] cannot read.
+    pub async fn fetch(&self) -> Result<Option<Quote>, FeedError> {
         let response = self
             .client
             .get(self.url.clone())
