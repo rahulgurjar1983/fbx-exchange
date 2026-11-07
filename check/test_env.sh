@@ -2,7 +2,7 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd -P)"
-tag="$(printf '%s' "$root" | sha256sum | cut -c1-8)"
+tag="$(printf '%s' "$root" | sha256sum | cut -c1-16)"
 pg="fbx-pg17-$tag"
 minio_bin="${MINIO_BIN:-$HOME/.local/bin/minio}"
 minio_data="/dev/shm/fbx-minio-$tag"
@@ -11,15 +11,17 @@ minio_log="/dev/shm/fbx-minio-$tag.log"
 
 command -v docker >/dev/null || { echo "docker is required" >&2; exit 1; }
 
+ours() {
+  [ -r "/proc/$1/cmdline" ] && tr '\0' '\n' <"/proc/$1/cmdline" | grep -qxF "$minio_data"
+}
+
 stop_minio() {
   if [ -f "$minio_pid" ]; then
     old=$(head -n 1 "$minio_pid")
-    started=$(tail -n +2 "$minio_pid")
-    if [ "$(ps -o comm= -p "$old" 2>/dev/null)" = minio ] \
-      && [ "$(ps -o lstart= -p "$old" 2>/dev/null)" = "$started" ]; then
+    if [ -n "$old" ] && ours "$old"; then
       kill "$old"
-      for _ in $(seq 1 40); do kill -0 "$old" 2>/dev/null || break; sleep 0.25; done
-      if kill -0 "$old" 2>/dev/null; then echo "MinIO $old did not stop" >&2; exit 1; fi
+      for _ in $(seq 1 40); do ours "$old" || break; sleep 0.25; done
+      if ours "$old"; then echo "MinIO $old did not stop" >&2; exit 1; fi
     fi
     rm -f "$minio_pid"
   fi
@@ -41,6 +43,7 @@ fi
 
 command -v curl >/dev/null || { echo "curl is required" >&2; exit 1; }
 command -v python3 >/dev/null || { echo "python3 is required" >&2; exit 1; }
+command -v flock >/dev/null || { echo "flock is required" >&2; exit 1; }
 [ -x "$minio_bin" ] || { echo "MinIO is required at $minio_bin (crates/fbx-io/README.md)" >&2; exit 1; }
 minio_commit=9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a
 grep -a -q "vcs.revision=$minio_commit" "$minio_bin" \
@@ -52,14 +55,16 @@ docker run -d --name "$pg" --tmpfs /var/lib/postgresql/data:rw,size=4g \
 pg_port="$(docker port "$pg" 5432/tcp | sed -n 's|^127\.0\.0\.1:\([0-9]*\)$|\1|p' | head -n 1)"
 [ -n "$pg_port" ] || { echo "docker gave $pg no port on 127.0.0.1" >&2; exit 1; }
 
+exec 9>/dev/shm/fbx-test-env.lock
+flock 9
 stop_minio
 minio_port="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
 rm -rf "$minio_data"
 mkdir -p "$minio_data"
 MINIO_ROOT_USER=fbxtest MINIO_ROOT_PASSWORD=fbxtest-secret \
-  nohup "$minio_bin" server "$minio_data" --address "127.0.0.1:$minio_port" >"$minio_log" 2>&1 &
+  nohup "$minio_bin" server "$minio_data" --address "127.0.0.1:$minio_port" >"$minio_log" 2>&1 9>&- &
 started_pid=$!
-printf '%s\n%s\n' "$started_pid" "$(ps -o lstart= -p "$started_pid")" >"$minio_pid"
+printf '%s\n' "$started_pid" >"$minio_pid"
 
 ready=0
 for _ in $(seq 1 60); do
@@ -72,6 +77,7 @@ for _ in $(seq 1 60); do
   sleep 1
 done
 [ "$ready" = 1 ] || { echo "PostgreSQL or MinIO did not start in 60 seconds" >&2; exit 1; }
+exec 9>&-
 
 echo "export FBX_TEST_DATABASE_URL=postgres://postgres:fbxtest@127.0.0.1:$pg_port/postgres"
 echo "export FBX_TEST_S3_ENDPOINT=http://127.0.0.1:$minio_port FBX_TEST_S3_ACCESS_KEY=fbxtest FBX_TEST_S3_SECRET_KEY=fbxtest-secret"
