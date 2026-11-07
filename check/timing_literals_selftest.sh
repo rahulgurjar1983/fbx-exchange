@@ -35,6 +35,16 @@ fi
 plant "$(printf 'fn real() {}\n\n#[cfg(test)]\nmod tests {\n    fn t() {\n        let a = Duration::from_millis(5);\n    }\n}')"
 python3 "$work/tree/check/timing_literals.py" "$work/tree" >/dev/null \
   || { echo "FAIL: the literal check refused a timing inside a test module" >&2; exit 1; }
+plant "$(printf '#[cfg(test)]\nmod tests;\n\nfn real() {\n    let a = Duration::from_millis(5);\n}')"
+if python3 "$work/tree/check/timing_literals.py" "$work/tree" >/dev/null 2>&1; then
+  echo "FAIL: the literal check passed a timing after a test module declared with no body" >&2
+  exit 1
+fi
+plant "$(printf '#[cfg(test)]\nmod tests {\n    const S: &str = \"{\";\n}\n\nfn real() {\n    let a = Duration::from_millis(5);\n}')"
+if python3 "$work/tree/check/timing_literals.py" "$work/tree" >/dev/null 2>&1; then
+  echo "FAIL: the literal check passed a timing after a test module holding a brace in a string" >&2
+  exit 1
+fi
 plant 'let a = fbx_budget::TICK;'
 python3 "$work/tree/check/timing_literals.py" "$work/tree" >/dev/null \
   || { echo "FAIL: the literal check refused a tree with no timing literal" >&2; exit 1; }

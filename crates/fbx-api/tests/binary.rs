@@ -705,6 +705,19 @@ async fn the_binary_fails_without_its_settings() {
 async fn a_launch_that_waits_longer_than_its_lease_for_a_trusted_clock_still_starts() {
     let mut x = exchange_with(UNSYNCED, &[("FBX_LEASE_MS", "15000")]).await;
     tokio::time::sleep(LEASE_GONE).await;
+    let base = env("FBX_TEST_DATABASE_URL");
+    let (prefix, _) = base.rsplit_once('/').expect("a URL with a database");
+    let (_, name) = x
+        .journal_url
+        .rsplit_once('/')
+        .expect("a URL with a database");
+    let epoch: i64 = connect(&format!("{prefix}/{name}"))
+        .await
+        .query_one("SELECT epoch FROM public.lease WHERE id = 1", &[])
+        .await
+        .expect("the lease row")
+        .get(0);
+    assert_eq!(epoch, 0, "no lease is taken while the clock is untrusted");
     x.set_tracking(SYNCED);
     x.serving().await;
     x.wait_for("a seal", |r| {
