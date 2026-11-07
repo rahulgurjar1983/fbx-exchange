@@ -1,4 +1,4 @@
-#![doc = "The `fbx-exchange` binary run as deployed: it reads its settings from the environment and fails without them, serves the API, reads chrony for its clock, takes Coinbase's ticker over verified TLS as the reference, and seals on its schedule (spec 1 part 2, \"The server loop\"). It writes nothing until its clock is trusted, at a launch or a restart, draws its own generation at a launch, refuses a chronyc that gives no line, a database that never answers and a setting that is empty or not Unicode, and serves the faucet only in certification (rule 16)."]
+#![doc = "The `fbx-exchange` binary run as deployed: it reads its settings from the environment and fails without them, serves the API, reads chrony for its clock, takes Coinbase's level-1 book over verified TLS as the reference, and seals on its schedule (spec 1 part 2, \"The server loop\"). It writes nothing until its clock is trusted, at a launch or a restart, draws its own generation at a launch, refuses a chronyc that gives no line, a database that never answers and a setting that is empty or not Unicode, and serves the faucet only in certification (rule 16)."]
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -14,7 +14,7 @@ use aws_sdk_s3::types::{
 use axum::Router;
 use axum::routing::get;
 use axum_server::tls_rustls::RustlsConfig;
-use fbx_api::parse_ticker;
+use fbx_api::parse_book;
 use fbx_io::install;
 use fbx_journal::{Body, MAX_JSON_INT, Record, SkipReason};
 use rand::RngExt;
@@ -109,24 +109,26 @@ async fn bucket(tag: u64) -> String {
     name
 }
 
-fn ticker_at(time: OffsetDateTime) -> String {
+fn book_at(time: OffsetDateTime) -> String {
     let time = time.format(&Rfc3339).expect("an RFC 3339 time");
-    format!("{{\"ask\":\"80665.16\",\"bid\":\"80617.64\",\"time\":\"{time}\"}}")
+    format!(
+        "{{\"bids\":[[\"80617.64\",\"1\",1]],\"asks\":[[\"80665.16\",\"1\",1]],\"auction_mode\":false,\"time\":\"{time}\"}}"
+    )
 }
 
-fn ticker_now() -> String {
-    ticker_at(OffsetDateTime::now_utc())
+fn book_now() -> String {
+    book_at(OffsetDateTime::now_utc())
 }
 
-fn ticker_a_minute_old() -> String {
-    ticker_at(OffsetDateTime::now_utc() - Duration::from_mins(1))
+fn book_a_minute_old() -> String {
+    book_at(OffsetDateTime::now_utc() - Duration::from_mins(1))
 }
 
 async fn feed() -> (String, String) {
-    feed_serving(ticker_now).await
+    feed_serving(book_now).await
 }
 
-async fn feed_serving(ticker: fn() -> String) -> (String, String) {
+async fn feed_serving(book: fn() -> String) -> (String, String) {
     let ca =
         rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).expect("a certificate");
     let cert = ca.cert.pem();
@@ -137,8 +139,8 @@ async fn feed_serving(ticker: fn() -> String) -> (String, String) {
     .await
     .expect("a TLS config");
     let app = Router::new().route(
-        "/products/BTC-USDT/ticker",
-        get(move || async move { ticker() }),
+        "/products/BTC-USDT/book",
+        get(move || async move { book() }),
     );
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
     listener
@@ -148,7 +150,7 @@ async fn feed_serving(ticker: fn() -> String) -> (String, String) {
     let server = axum_server::from_tcp_rustls(listener, config).expect("a server");
     tokio::spawn(async move { server.serve(app.into_make_service()).await });
     (
-        format!("https://localhost:{port}/products/BTC-USDT/ticker"),
+        format!("https://localhost:{port}/products/BTC-USDT/book?level=1"),
         cert,
     )
 }
@@ -395,8 +397,9 @@ async fn the_binary_seals_on_its_clock_with_coinbase_as_the_reference() {
     x.serving().await;
     tokio::time::sleep(Duration::from_secs(4)).await;
     let records = x.records().await;
-    let mid = parse_ticker(ticker_now().as_bytes())
-        .expect("the served ticker parses")
+    let mid = parse_book(book_now().as_bytes())
+        .expect("the served book parses")
+        .expect("a quote")
         .mid;
     let references: Vec<_> = records
         .iter()
@@ -1334,8 +1337,9 @@ async fn check_feed_prints_one_quote_from_a_trusted_feed_and_fails_on_an_untrust
         "{}",
         String::from_utf8_lossy(&ok.stderr)
     );
-    let mid = parse_ticker(ticker_now().as_bytes())
-        .expect("the served ticker parses")
+    let mid = parse_book(book_now().as_bytes())
+        .expect("the served book parses")
+        .expect("a quote")
         .mid;
     let out = String::from_utf8_lossy(&ok.stdout);
     assert!(out.starts_with(&format!("mid {} ", mid.ticks())), "{out}");
@@ -1356,7 +1360,7 @@ async fn check_feed_prints_one_quote_from_a_trusted_feed_and_fails_on_an_untrust
 
 #[tokio::test]
 async fn check_feed_refuses_a_quote_the_server_would_not_use() {
-    let (feed_url, ca) = feed_serving(ticker_a_minute_old).await;
+    let (feed_url, ca) = feed_serving(book_a_minute_old).await;
     let dir = tempfile::tempdir().expect("a directory");
     let ca = write(dir.path(), "feed-ca.pem", &ca);
     let out = Command::new(env!("CARGO_BIN_EXE_fbx-exchange"))
@@ -1374,6 +1378,32 @@ async fn check_feed_refuses_a_quote_the_server_would_not_use() {
         stderr(&out)
     );
     assert!(stderr(&out).contains("not usable"), "{}", stderr(&out));
+}
+
+fn book_in_an_auction() -> String {
+    book_now().replace("\"auction_mode\":false", "\"auction_mode\":true")
+}
+
+#[tokio::test]
+async fn check_feed_reports_a_book_that_gives_no_quote() {
+    let (feed_url, ca) = feed_serving(book_in_an_auction).await;
+    let dir = tempfile::tempdir().expect("a directory");
+    let ca = write(dir.path(), "feed-ca.pem", &ca);
+    let out = Command::new(env!("CARGO_BIN_EXE_fbx-exchange"))
+        .arg("check-feed")
+        .env_clear()
+        .env("FBX_FEED_URL", &feed_url)
+        .env("FBX_FEED_CA", &ca)
+        .output()
+        .await
+        .expect("the binary runs");
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "a book in an auction is read but gives no quote: {}",
+        stderr(&out)
+    );
+    assert!(stderr(&out).contains("gives no quote"), "{}", stderr(&out));
 }
 
 #[tokio::test]

@@ -49,9 +49,12 @@ outside prices; the page says so.
    good-till-cancelled (rests until filled or cancelled) or immediate-or-cancel (takes part in
    one clear; any unfilled part is then cancelled).
 3. **Reference price and checks.** The reference price is the last clearing price if it is under
-   10 minutes old. Otherwise it is the Coinbase BTC-USDT mid from Coinbase's REST ticker,
-   rounded down to the tick. It is fetched over verified TLS and used only if Coinbase's own
-   timestamp on it is under 10 seconds old and no more than 1 second ahead of our clock. If
+   10 minutes old. Otherwise it is the mid of the best bid and ask in Coinbase's BTC-USDT
+   level-1 order book (`/products/BTC-USDT/book?level=1`), rounded down to the tick. It is
+   fetched over verified TLS and used only if the book's own timestamp is under 10 seconds old
+   and no more than 1 second ahead of our clock. A book in an auction, missing a side, crossed
+   (bid above ask), at a zero price or with a mid under one tick gives no quote. (The ticker is not used: its time is the last trade's, often minutes old on this
+   market.) If
    neither is available, there is no reference: new orders are rejected with "no reference
    price", and a seal ends in a hold (rule 4). A second, independent feed is spec 4.
     - On acceptance, an order is rejected if it is above 1,000 BTC, if a buy is priced more than

@@ -1,4 +1,4 @@
-//! The `fbx-exchange` server: the writer driven on chrony's clock, with Coinbase's ticker as the
+//! The `fbx-exchange` server: the writer driven on chrony's clock, with Coinbase's level-1 book as the
 //! reference and the signed API in front (spec 1 part 2, "The server loop").
 //!
 //! Its settings come from the environment, and it stops with a message if one it needs is
@@ -16,7 +16,7 @@
 //! - Optional: `FBX_HOLDER` (lease holder name), `FBX_LEASE_MS` (default 15000, at least 10000),
 //!   `FBX_RATE` (requests a second per account, default 20), `FBX_PEER_RATE` (signed requests
 //!   a second per client address before the key lookup, default 100), `FBX_FEED_URL` (default
-//!   Coinbase's ticker), `FBX_FEED_CA` (a PEM file to trust instead of the system's
+//!   Coinbase's level-1 book), `FBX_FEED_CA` (a PEM file to trust instead of the system's
 //!   authorities), `FBX_CHRONYC` (default `chronyc`) and `FBX_S3_PATH_STYLE` (`1` for
 //!   path-style bucket addresses, `0` otherwise).
 //!
@@ -38,14 +38,16 @@
 //! replaces one from a read that began later. Nothing is journaled, and the lease
 //! is not taken, until the clock is trusted, at a launch or a restart; if trust is lost while the
 //! lease is being taken, the process stops so that it starts again. A fetched quote replaces the
-//! held one only if it passes the reference's checks. When the writer stops after a failure, the
+//! held one only if it passes the reference's checks; a book that gives no quote leaves the held
+//! one to age out. When the writer stops after a failure, the
 //! process exits with an error so that its supervisor starts it again, and so does it when the
 //! chrony or feed follower stops or the key store's or API journal's connection is lost, naming it.
 //!
 //! `fbx-exchange check-feed` fetches the reference feed once, from `FBX_FEED_URL` and
 //! `FBX_FEED_CA` as above, and prints the mid in ticks and the feed's time. It exits 2 when the
-//! quote fails spec 1 rule 3's age checks on this host's system clock, and 1, naming the cause,
-//! when it could not read one. It does not read chrony: whether the server trusts its clock is
+//! quote fails spec 1 rule 3's age checks on this host's system clock, 3 when the book gives no
+//! quote (an auction, a missing side, a crossed book), and 1, naming the cause, when it could not
+//! read the book. It does not read chrony: whether the server trusts its clock is
 //! the server's own check.
 //!
 //! `fbx-exchange install` sets up a shard, and can run again: each run applies the journal
@@ -65,11 +67,11 @@ use aws_sdk_s3::config::BehaviorVersion;
 use fbx_api::http::{App, AppConfig, TrustedHop};
 use fbx_api::keys::{Keys, MasterKey};
 use fbx_api::{
-    COINBASE_TICKER, ChronyError, Clock, ClockHealth, Coinbase, FixedFeed, ServiceConfig,
-    SystemClock, read_chronyc,
+    COINBASE_BOOK, ChronyError, Clock, ClockHealth, Coinbase, FeedError, FixedFeed, Quote,
+    ServiceConfig, SystemClock, read_chronyc,
 };
 use fbx_io::{JournalDb, SegmentStore};
-use fbx_journal::Generation;
+use fbx_journal::{Generation, UtcMicros};
 use fbx_server::Writer;
 use rand::RngExt;
 use tokio_postgres::NoTls;
@@ -87,6 +89,7 @@ const INSTALL_TIMEOUT: Duration = Duration::from_secs(15);
 const FEED_EVERY: Duration = Duration::from_secs(1);
 const LAUNCH_WAIT_LOG: Duration = Duration::from_secs(10);
 const CHECK_FEED_NOT_USABLE: u8 = 2;
+const CHECK_FEED_NO_QUOTE: u8 = 3;
 const PRODUCTION_RETENTION_DAYS: i32 = 2557;
 
 #[tokio::main]
@@ -243,7 +246,7 @@ impl Settings {
                 &optional("FBX_PEER_RATE", "100")?,
             )?)
             .map_err(|_e| "FBX_PEER_RATE is too large".to_owned())?,
-            feed_url: optional("FBX_FEED_URL", COINBASE_TICKER)?,
+            feed_url: optional("FBX_FEED_URL", COINBASE_BOOK)?,
             feed_ca,
             chronyc: optional("FBX_CHRONYC", "chronyc")?,
             path_style: flag("FBX_S3_PATH_STYLE")?,
@@ -252,7 +255,7 @@ impl Settings {
 }
 
 fn coinbase() -> Result<Coinbase, String> {
-    let url = optional("FBX_FEED_URL", COINBASE_TICKER)?;
+    let url = optional("FBX_FEED_URL", COINBASE_BOOK)?;
     let mut coinbase = Coinbase::new(&url).map_err(|e| format!("FBX_FEED_URL: {e}"))?;
     if let Some(path) = setting("FBX_FEED_CA")? {
         let pem = std::fs::read(&path).map_err(|e| format!("FBX_FEED_CA {path}: {e}"))?;
@@ -262,7 +265,13 @@ fn coinbase() -> Result<Coinbase, String> {
 }
 
 async fn check_feed() -> Result<ExitCode, String> {
-    let quote = coinbase()?.fetch().await.map_err(|e| e.to_string())?;
+    let Some(quote) = coinbase()?.fetch().await.map_err(|e| e.to_string())? else {
+        eprintln!(
+            "fbx-exchange: the book gives no quote: it is in an auction, missing a side, crossed \
+             or at zero (spec 1 rule 3)"
+        );
+        return Ok(ExitCode::from(CHECK_FEED_NO_QUOTE));
+    };
     let now = SystemClock::with_health(ClockHealth {
         offset_ns: 0,
         error_ns: 0,
@@ -486,33 +495,33 @@ async fn follow_chrony(clock: Arc<SystemClock>) {
 async fn follow_feed(coinbase: Coinbase, feed: Arc<FixedFeed>, clock: Arc<SystemClock>) {
     let mut every = tokio::time::interval(FEED_EVERY);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut failing = false;
+    let mut state = "feed_read_ok";
     loop {
         every.tick().await;
-        let fetched = coinbase.fetch().await.map_err(|e| e.to_string());
-        let held = fetched.and_then(|quote| {
-            if feed.offer(quote, clock.now()) {
-                Ok(())
-            } else {
-                Err(format!(
-                    "a quote that fails the reference checks: {quote:?}"
-                ))
-            }
-        });
-        match held {
-            Ok(()) => {
-                if failing {
-                    eprintln!("fbx-exchange: feed_read_ok");
-                    failing = false;
-                }
-            }
-            Err(e) => {
-                if !failing {
-                    eprintln!("fbx-exchange: feed_read_failed: {e}");
-                    failing = true;
-                }
-            }
+        let (now, why) = take_fetch(coinbase.fetch().await, &feed, clock.now());
+        if now != state {
+            eprintln!("fbx-exchange: {now}{why}");
+            state = now;
         }
+    }
+}
+
+fn take_fetch(
+    fetched: Result<Option<Quote>, FeedError>,
+    feed: &FixedFeed,
+    now: UtcMicros,
+) -> (&'static str, String) {
+    match fetched {
+        Ok(Some(quote)) if feed.offer(quote, now) => ("feed_read_ok", String::new()),
+        Ok(Some(quote)) => (
+            "feed_read_failed",
+            format!(": a quote that fails the reference checks: {quote:?}"),
+        ),
+        Ok(None) => (
+            "feed_no_quote",
+            ": the book is in an auction, missing a side, crossed or at zero".to_owned(),
+        ),
+        Err(e) => ("feed_read_failed", format!(": {e}")),
     }
 }
 
@@ -671,7 +680,7 @@ async fn s3_client(path_style: bool, lease: Duration) -> aws_sdk_s3::Client {
 
 #[cfg(test)]
 mod tests {
-    use super::{CHRONY_EVERY, READING_MAX_AGE, connect};
+    use super::{CHRONY_EVERY, READING_MAX_AGE, connect, take_fetch};
 
     #[tokio::test]
     async fn a_session_opened_as_the_writer_role_lives_through_a_statement_past_its_role_bound() {
@@ -715,6 +724,22 @@ mod tests {
             watched.try_join_next().is_none(),
             "the connection did not end"
         );
+    }
+
+    #[test]
+    fn a_book_that_gives_no_quote_leaves_a_usable_held_quote_to_age_out() {
+        use fbx_api::{Feed, FixedFeed, Quote};
+        use fbx_core::Price;
+        use fbx_journal::UtcMicros;
+        let held = Quote {
+            mid: Price::new(7_587_684),
+            time: UtcMicros::new(1_794_025_080_000_000),
+        };
+        let feed = FixedFeed::new(Some(held));
+        let now = UtcMicros::new(1_794_025_083_000_000);
+        let (state, _) = take_fetch(Ok(None), &feed, now);
+        assert_eq!(state, "feed_no_quote");
+        assert_eq!(feed.latest(), Some(held));
     }
 
     #[test]
