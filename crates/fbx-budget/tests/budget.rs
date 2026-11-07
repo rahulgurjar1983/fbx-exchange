@@ -234,3 +234,15 @@ fn the_start_path_holds_the_outcome_a_restored_sealed_book_owes() {
         "{start:?}"
     );
 }
+
+#[test]
+fn the_start_path_holds_the_trust_read_after_the_lease_is_taken() {
+    let start = PATHS
+        .iter()
+        .find(|p| p.name == "start")
+        .expect("the start path");
+    assert!(
+        start.steps.contains(&step(Threshold::Unit, Op::ChronyRead)),
+        "{start:?}"
+    );
+}
