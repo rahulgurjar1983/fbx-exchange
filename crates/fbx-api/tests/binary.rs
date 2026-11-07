@@ -20,7 +20,7 @@ use fbx_journal::{Body, MAX_JSON_INT, Record, SkipReason};
 use rand::RngExt;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 use tokio_postgres::{Client, NoTls};
 
@@ -138,8 +138,20 @@ async fn feed() -> (String, String) {
 
 fn write(dir: &Path, name: &str, contents: &str) -> PathBuf {
     let path = dir.join(name);
-    std::fs::write(&path, contents).expect("a file");
+    let next = dir.join(format!(".{name}.next"));
+    std::fs::write(&next, contents).expect("a file");
+    std::fs::rename(&next, &path).expect("the file replaced whole");
     path
+}
+
+fn leap_line() -> String {
+    SYNCED
+        .replace("0.000000412", "0.000000999")
+        .replace("Normal", "Insert second")
+}
+
+fn is_leap_fault(body: &Body) -> bool {
+    matches!(body, Body::ClockSample { offset_ns, error_ns, .. } if *error_ns == MAX_JSON_INT && *offset_ns == -999)
 }
 
 fn chronyc(dir: &Path, line: &str) -> PathBuf {
@@ -397,8 +409,23 @@ async fn a_new_journal_is_launched_only_once_chrony_is_trusted() {
 
 #[tokio::test]
 async fn a_launch_while_chrony_announces_a_leap_second_waits_until_it_is_normal() {
-    let mut x = exchange(&SYNCED.replace("Normal", "Insert second")).await;
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    let mut x = exchange(&leap_line()).await;
+    let stderr = x.child.stderr.take().expect("stderr");
+    let mut lines = tokio::io::BufReader::new(stderr).lines();
+    let waited = tokio::time::timeout(Duration::from_secs(40), async {
+        while let Ok(Some(line)) = lines.next_line().await {
+            if line.contains("launch_waits_for_trusted_clock") {
+                return true;
+            }
+        }
+        false
+    })
+    .await;
+    assert_eq!(
+        waited,
+        Ok(true),
+        "the binary says it waits for a trusted clock"
+    );
     assert!(
         x.records().await.is_empty(),
         "no launch while a leap second is announced"
@@ -490,38 +517,47 @@ async fn a_leap_second_announced_while_serving_is_a_fault_and_sealing_resumes_af
         .last()
         .map(|rec| rec.position.seq())
         .expect("records");
-    x.set_tracking(&SYNCED.replace("Normal", "Insert second"));
+    x.set_tracking(&leap_line());
     let fault_at = x
-        .wait_for("a fault sample with no error bound after the announcement", |r| {
-            r.iter().any(|rec| {
-                rec.position.seq() > announced_at
-                    && matches!(rec.body, Body::ClockSample { error_ns, .. } if error_ns == MAX_JSON_INT)
-            })
-        })
+        .wait_for(
+            "a fault sample with the leap line's offset and no bound",
+            |r| {
+                r.iter()
+                    .any(|rec| rec.position.seq() > announced_at && is_leap_fault(&rec.body))
+            },
+        )
         .await
         .iter()
-        .find(|rec| {
-            rec.position.seq() > announced_at
-                && matches!(rec.body, Body::ClockSample { error_ns, .. } if error_ns == MAX_JSON_INT)
-        })
+        .find(|rec| rec.position.seq() > announced_at && is_leap_fault(&rec.body))
         .map(|rec| rec.position.seq())
         .expect("the fault sample");
-    x.wait_for("a time skipped for the clock during the leap", |r| {
-        r.iter().any(|rec| {
-            rec.position.seq() > fault_at
-                && matches!(
-                    rec.body,
-                    Body::SealSkipped {
-                        reason: SkipReason::Clock,
-                        ..
-                    }
-                )
-        })
-    })
-    .await;
-    let skipped_at = x
-        .records()
-        .await
+    let during = x
+        .wait_for(
+            "two times skipped for the clock while the leap is announced",
+            |r| {
+                r.iter()
+                    .filter(|rec| {
+                        rec.position.seq() > fault_at
+                            && matches!(
+                                rec.body,
+                                Body::SealSkipped {
+                                    reason: SkipReason::Clock,
+                                    ..
+                                }
+                            )
+                    })
+                    .count()
+                    >= 2
+            },
+        )
+        .await;
+    assert!(
+        !during
+            .iter()
+            .any(|rec| rec.position.seq() > fault_at && matches!(rec.body, Body::Seal { .. })),
+        "nothing seals while the leap is announced"
+    );
+    let skipped_at = during
         .last()
         .map(|rec| rec.position.seq())
         .expect("records");

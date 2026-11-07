@@ -14,6 +14,7 @@ fn an_unsynchronised_chrony_is_a_fault() {
     let health = parse_tracking(UNSYNCED).expect("chrony 4.6.1's own line");
     assert!(!health.synced);
     assert!(health.is_fault());
+    assert_eq!(health.error_ns, u64::MAX, "no bound is claimed");
 }
 
 #[test]
@@ -23,6 +24,7 @@ fn a_leap_second_chrony_announces_is_lost_sync() {
             parse_tracking(&HEALTHY.replace("Normal", leap)).expect("chrony's own leap status");
         assert!(!health.synced, "{leap}");
         assert!(health.is_fault(), "{leap}");
+        assert_eq!(health.error_ns, u64::MAX, "{leap}: no bound is claimed");
     }
 }
 
