@@ -1,6 +1,7 @@
 use std::fmt;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use fbx_budget::Threshold;
 use fbx_core::engine::{Answer, Engine, Place};
 use fbx_core::{AccountId, Lots, OrderId, Price};
 use fbx_io::{Archiver, JournalDb, SegmentStore};
@@ -75,7 +76,6 @@ pub struct Writer {
     archiver: Archiver,
     chain: Chain,
     book: Book,
-    renewed: Instant,
     restored_from: Option<Position>,
     passed_over: Vec<(Position, String)>,
     stopped: bool,
@@ -136,7 +136,6 @@ impl Writer {
         use_snapshots: bool,
     ) -> Result<Self, WriterError> {
         db.renew().await?;
-        let renewed = Instant::now();
         let restored = if use_snapshots {
             snapshot::restore(&mut db, &store).await?
         } else {
@@ -150,9 +149,11 @@ impl Writer {
         let (restored_from, chain, book) = if let Some((at, chain, book)) = restored.from {
             (Some(at), chain, book)
         } else {
+            check(&mut db, Threshold::Unit).await?;
             let records = db.records(1).await?;
             if records.is_empty() {
                 let (chain, launch) = Chain::launch(generation, now, RULE_VERSION)?;
+                check(&mut db, Threshold::Unit).await?;
                 db.append(std::slice::from_ref(&launch)).await?;
                 launched = true;
                 let mut book = Book::new();
@@ -171,7 +172,6 @@ impl Writer {
             archiver,
             chain,
             book,
-            renewed,
             restored_from,
             passed_over,
             stopped: false,
@@ -334,6 +334,7 @@ impl Writer {
     pub async fn finals_since(&mut self, first: u64) -> Result<Vec<Final>, WriterError> {
         self.running()?;
         let acknowledged = self.archiver.acknowledged().map_or(0, |c| c.position.seq());
+        self.check_at(Threshold::Commit).await?;
         let finals = self
             .db
             .records(first)
@@ -369,6 +370,7 @@ impl Writer {
                 format: snapshot::FORMAT,
             },
         )?;
+        self.check_at(Threshold::Unit).await?;
         if let Err(e) = self.store.put_snapshot(head.position, &bytes).await {
             if e.is_integrity_breach() {
                 self.stopped = true;
@@ -419,8 +421,8 @@ impl Writer {
         offset_ns: i64,
         error_ns: u64,
     ) -> Result<Position, WriterError> {
-        check(offset_ns.unsigned_abs(), "the clock offset")?;
-        check(error_ns, "the clock error")?;
+        check_number(offset_ns.unsigned_abs(), "the clock offset")?;
+        check_number(error_ns, "the clock error")?;
         self.journal(
             now,
             Body::ClockSample {
@@ -499,10 +501,25 @@ impl Writer {
     ///
     /// A failure stops the writer.
     pub async fn keep_lease(&mut self) -> Result<(), WriterError> {
-        if self.renewed.elapsed() < self.db.ttl().checked_div(3).unwrap_or_default() {
-            return self.running();
-        }
-        self.renew().await
+        self.check_lease().await
+    }
+
+    /// Checks the lease at a third of its length before an operation the writer does not run
+    /// itself, such as the chrony read before a seal (fbx-exchange spec 2).
+    ///
+    /// # Errors
+    ///
+    /// A failure stops the writer.
+    pub async fn check_lease(&mut self) -> Result<(), WriterError> {
+        self.running()?;
+        self.check_at(Threshold::Commit).await
+    }
+
+    async fn check_at(&mut self, kind: Threshold) -> Result<(), WriterError> {
+        self.stopped = true;
+        check(&mut self.db, kind).await?;
+        self.stopped = false;
+        Ok(())
     }
 
     async fn journal(&mut self, now: UtcMicros, body: Body) -> Result<Position, WriterError> {
@@ -520,7 +537,7 @@ impl Writer {
     /// (spec 1 Records 3, "A writer also checks its lease before each reply").
     #[must_use]
     pub fn lease_valid(&self) -> bool {
-        !self.stopped && self.renewed.elapsed() < self.db.ttl()
+        !self.stopped && self.db.renewed().elapsed() < self.db.ttl()
     }
 
     /// How long the lease surely holds from now: the rest of the lease since the last renewal,
@@ -530,7 +547,7 @@ impl Writer {
         if self.stopped {
             return Duration::ZERO;
         }
-        self.db.ttl().saturating_sub(self.renewed.elapsed())
+        self.db.ttl().saturating_sub(self.db.renewed().elapsed())
     }
 
     /// Whether the writer has stopped after a failure and takes no more requests.
@@ -587,9 +604,7 @@ impl Writer {
     }
 
     async fn renew_now(&mut self) -> Result<(), WriterError> {
-        let started = Instant::now();
         self.db.renew().await?;
-        self.renewed = started;
         Ok(())
     }
 
@@ -597,16 +612,19 @@ impl Writer {
         if tx.records.is_empty() {
             return self.renew_now().await;
         }
-        if self.renewed.elapsed() >= self.db.ttl().checked_div(3).unwrap_or_default() {
-            self.renew_now().await?;
-        }
+        check(&mut self.db, Threshold::Commit).await?;
         self.db.append(&tx.records).await?;
         self.chain = tx.chain;
         Ok(())
     }
 }
 
-fn check(n: u64, what: &'static str) -> Result<(), WriterError> {
+pub(crate) async fn check(db: &mut JournalDb, kind: Threshold) -> Result<(), WriterError> {
+    db.check(fbx_budget::threshold(kind, db.ttl())).await?;
+    Ok(())
+}
+
+fn check_number(n: u64, what: &'static str) -> Result<(), WriterError> {
     if n > MAX_JSON_INT {
         Err(WriterError::input(what))
     } else {
@@ -615,7 +633,7 @@ fn check(n: u64, what: &'static str) -> Result<(), WriterError> {
 }
 
 fn price_in_range(price: Option<Price>, what: &'static str) -> Result<(), WriterError> {
-    price.map_or(Ok(()), |p| check(p.ticks(), what))
+    price.map_or(Ok(()), |p| check_number(p.ticks(), what))
 }
 
 fn in_range(request: &Request, reference: Option<Price>) -> Result<(), WriterError> {
@@ -623,14 +641,14 @@ fn in_range(request: &Request, reference: Option<Price>) -> Result<(), WriterErr
     let order_in_range = |order: OrderId| {
         u64::try_from(order.get())
             .map_err(|_e| WriterError::input("the order id"))
-            .and_then(|n| check(n, "the order id"))
+            .and_then(|n| check_number(n, "the order id"))
     };
     match request {
         Request::OpenAccount(_) | Request::Faucet(..) | Request::CancelAll(_) => Ok(()),
         Request::Place(p) => {
-            check(p.client_id, "the client order id")?;
-            check(p.price.ticks(), "the price")?;
-            check(p.lots.get(), "the size")
+            check_number(p.client_id, "the client order id")?;
+            check_number(p.price.ticks(), "the price")?;
+            check_number(p.lots.get(), "the size")
         }
         Request::Cancel { order, .. } => order_in_range(*order),
         Request::Modify {
@@ -641,9 +659,9 @@ fn in_range(request: &Request, reference: Option<Price>) -> Result<(), WriterErr
             ..
         } => {
             order_in_range(*order)?;
-            check(price.ticks(), "the price")?;
-            check(lots.get(), "the size")?;
-            check(expected.get(), "the expected size")
+            check_number(price.ticks(), "the price")?;
+            check_number(lots.get(), "the size")?;
+            check_number(expected.get(), "the expected size")
         }
     }
 }

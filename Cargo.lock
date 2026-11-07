@@ -1046,6 +1046,7 @@ version = "0.1.0"
 dependencies = [
  "aws-sdk-s3",
  "ciborium",
+ "fbx-budget",
  "fbx-core",
  "fbx-io",
  "fbx-journal",

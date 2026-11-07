@@ -536,6 +536,7 @@ impl<C: Clock, F: Feed> Service<C, F> {
         }
         let scheduled = UtcMicros::new(latest);
         let fell = self.reason(latest);
+        self.writer.check_lease().await?;
         let checked = self.clock.check().await;
         let now = if wrote || checked {
             let fresh = self.read();
