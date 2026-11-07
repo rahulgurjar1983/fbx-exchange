@@ -68,7 +68,13 @@ chmod 700 "$work/unreadable"
 rc=0; err="$(PATH="$work/shim:$PATH" "$root/deploy/make-secrets.sh" "$work/as-root" 2>&1 >/dev/null)" || rc=$?
 [ "$rc" = 1 ] && grep -q "not as root" <<<"$err" && [ ! -e "$work/as-root" ] \
   || { echo "FAIL: make-secrets as root exited $rc and wrote $(ls -A "$work/as-root" 2>/dev/null): $err" >&2; exit 1; }
-"$root/deploy/make-secrets.sh" "$FBX_SECRETS" >/dev/null
+printed="$("$root/deploy/make-secrets.sh" "$FBX_SECRETS")"
+secrets_abs="$(cd "$FBX_SECRETS" && pwd -P)"
+root_abs="$(cd "$root" && pwd -P)"
+for want in "FBX_SECRETS=$(printf '%q' "$secrets_abs")" "FBX_ENVIRONMENT=local" "-f $(printf '%q' "$root_abs/deploy/compose.yaml")"; do
+  grep -qF -- "$want" <<<"$printed" \
+    || { echo "FAIL: make-secrets did not print $want in its run command: $printed" >&2; exit 1; }
+done
 modes="$(stat -c '%a %n' "$FBX_SECRETS" "$FBX_SECRETS"/* | awk '{print $1}' | sort -u | tr '\n' ' ')"
 [ "$modes" = "600 700 " ] || { echo "FAIL: the secrets are not owner-only: modes $modes" >&2; exit 1; }
 minio_root="$(sed -n 's/^MINIO_ROOT_PASSWORD=//p' "$FBX_SECRETS/minio.env")"
@@ -139,7 +145,7 @@ segment_count() {
   local listing
   listing="$(mc ls --recursive local/fbx-journal)" \
     || { echo "FAIL: MinIO's journal bucket could not be listed" >&2; exit 1; }
-  grep -cE '[0-9a-f]{32}/[0-9]{20}' <<<"$listing" || true
+  grep -cE ' [0-9a-f]{32}/[0-9]{20}$' <<<"$listing" || true
 }
 
 mc() {
@@ -241,6 +247,9 @@ on_clock=()
 for id in $(timeout 30 "${compose[@]}" ps -q -a); do
   nets="$(timeout 20 docker inspect --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$id")" \
     || { echo "FAIL: container $id could not be inspected" >&2; exit 1; }
+  mode="$(timeout 20 docker inspect --format '{{.HostConfig.NetworkMode}}' "$id")" \
+    || { echo "FAIL: container $id could not be inspected" >&2; exit 1; }
+  case "$mode" in container:"$chrony_id"*|service:chrony) echo "FAIL: container $id shares chrony's network namespace ($mode)" >&2; exit 1 ;; esac
   case " $nets " in *" ${project}_clock "*) [ "$id" = "$chrony_id" ] || on_clock+=("$id") ;; esac
 done
 [ "${#on_clock[@]}" = 1 ] && [ "${on_clock[0]}" = "$exchange_id" ] \
