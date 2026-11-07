@@ -291,6 +291,7 @@ struct RecoveryWire {
 struct RecordWire {
     account: Option<String>,
     body: Value,
+    fmt: u64,
     #[serde(rename = "gen")]
     generation: String,
     kind: String,
@@ -407,6 +408,10 @@ impl Body {
     }
 }
 
+/// The record format every line this writer makes carries in `fmt`, and the only one it reads
+/// (record format 1, section 1).
+pub const RECORD_FORMAT: u64 = 1;
+
 /// One journal record (spec 1 Records 2).
 ///
 /// On disk and in segments a record is one line of canonical JSON: keys sorted, no spaces,
@@ -437,6 +442,7 @@ impl Record {
         let wire = RecordWire {
             account: self.account.map(|a| format!("{:032x}", a.get())),
             body: self.body.to_value()?,
+            fmt: RECORD_FORMAT,
             generation: format!("{:032x}", self.position.generation().get()),
             kind: self.body.kind().to_owned(),
             prev: self.prev.to_string(),
@@ -507,6 +513,16 @@ impl Record {
     pub fn parse_line(line: &str) -> Result<Self, JournalError> {
         let value: Value =
             serde_json::from_str(line).map_err(|e| JournalError::new("not JSON", e))?;
+        match value.get("fmt") {
+            Some(Value::Number(n)) if n.as_u64() == Some(RECORD_FORMAT) => {}
+            Some(other) => {
+                return Err(JournalError::new(
+                    "record format",
+                    format!("{other} is not {RECORD_FORMAT}"),
+                ));
+            }
+            None => return Err(JournalError::new("record format", "missing")),
+        }
         let mut again = String::new();
         canonical(&value, &mut again)?;
         if again != line {

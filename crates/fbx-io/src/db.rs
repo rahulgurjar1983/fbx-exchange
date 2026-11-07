@@ -392,7 +392,7 @@ impl JournalDb {
         bounded(async {
             self.client
                 .query(
-                    "SELECT line FROM journal WHERE (line::jsonb ->> 'kind') = 'snapshot' \
+                    "SELECT line FROM journal WHERE kind = 'snapshot' \
                      ORDER BY seq DESC",
                     &[],
                 )
