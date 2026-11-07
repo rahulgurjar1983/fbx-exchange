@@ -29,7 +29,7 @@ lease, and segment storage in a write-once S3 bucket.
   segments present with their exact bytes is what is acknowledged), then on each step puts any
   defined segment not yet in the bucket, in order, and defines and puts the next one.
 
-The tests need `PostgreSQL` 17 and `MinIO` and fail without them. Each test leaves its database and bucket behind, so start both fresh before every full run: `env=$(check/test_env.sh) && eval "$env"` (it fails hard if a tool is missing or a service does not start) starts them in memory and sets the four `FBX_TEST_*` variables. The commands below are what it runs. `MinIO` stopped publishing
+The tests need `PostgreSQL` 17 and `MinIO` and fail without them. Each test leaves its database and bucket behind, so start both fresh before every full run: `env=$(check/test_env.sh) && eval "$env"` (it fails hard if a tool is missing or a service does not start) starts them in memory and sets the four `FBX_TEST_*` variables. Each checkout gets its own `PostgreSQL` container and `MinIO` on free ports, so two worktrees can run the tests at once; `check/test_env.sh stop` removes them, and `check/test_env_parallel.sh` proves it. The commands below are the same setup by hand, on fixed ports. `MinIO` stopped publishing
 images in October 2025 and is archived, so build its last release from source (Go 1.24):
 
 ```sh
