@@ -14,6 +14,7 @@ name = "fbx-exchange"
 path = "src/main.rs"
 
 [dependencies]
+fbx-budget = { path = "../fbx-budget" }
 aes-gcm = "0.11"
 aws-config = { version = "1", default-features = false, features = ["rt-tokio", "default-https-client", "behavior-version-latest"] }
 aws-sdk-s3 = { version = "1.157.0", default-features = false, features = ["rt-tokio", "default-https-client", "http-1x", "behavior-version-latest"] }
@@ -42,4 +43,5 @@ hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 rcgen = "0.14"
 tempfile = "3"
 time = { version = "0.3", default-features = false, features = ["std", "formatting"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "time"] }
+fbx-io = { path = "../fbx-io", features = ["test-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "time", "test-util"] }

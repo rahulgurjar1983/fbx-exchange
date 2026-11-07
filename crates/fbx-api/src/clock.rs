@@ -1,6 +1,7 @@
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use fbx_io::{IoError, JournalDb};
 use fbx_journal::UtcMicros;
 
 /// What the clock reports about itself (spec 1 Records 7).
@@ -15,13 +16,11 @@ pub struct ClockHealth {
 }
 
 impl ClockHealth {
-    /// The largest error the writer trusts: 1 ms.
-    pub const MAX_ERROR_NS: u64 = 1_000_000;
-
     /// Whether the clock cannot be trusted: out of sync, or an error above 1 ms.
     #[must_use]
     pub const fn is_fault(&self) -> bool {
-        !self.synced || self.error_ns > Self::MAX_ERROR_NS
+        !self.synced
+            || Duration::from_nanos(self.error_ns).as_nanos() > fbx_budget::CLOCK_BOUND.as_nanos()
     }
 }
 
@@ -40,6 +39,20 @@ pub trait Clock: Send + Sync {
     fn check(&self) -> impl Future<Output = bool> + Send {
         std::future::ready(false)
     }
+}
+
+/// Checks the lease `db` holds at a tenth of its length, then takes a reading of `clock`.
+///
+/// The start does this once it holds the lease and before it trusts the clock (fbx-exchange
+/// spec 2). Answers whether the clock took a reading.
+///
+/// # Errors
+///
+/// Fails if the lease check fails.
+pub async fn check_trust<C: Clock>(db: &mut JournalDb, clock: &C) -> Result<bool, IoError> {
+    db.check(fbx_budget::threshold(fbx_budget::Threshold::Unit, db.ttl()))
+        .await?;
+    Ok(clock.check().await)
 }
 
 impl<T: Clock + ?Sized> Clock for Arc<T> {

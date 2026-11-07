@@ -8,7 +8,7 @@ use crate::clock::ClockHealth;
 
 const FIELDS: usize = 14;
 /// How long one `chronyc` read may take.
-pub const CHRONY_READ_TIMEOUT: Duration = Duration::from_millis(500);
+pub const CHRONY_READ_TIMEOUT: Duration = fbx_budget::CHRONY_READ_BOUND;
 
 /// Why `chronyc` gave no reading.
 #[derive(Debug, Clone, PartialEq, Eq)]

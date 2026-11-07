@@ -975,6 +975,7 @@ dependencies = [
  "aws-sdk-s3",
  "axum",
  "axum-server",
+ "fbx-budget",
  "fbx-core",
  "fbx-io",
  "fbx-journal",
@@ -998,6 +999,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "fbx-budget"
+version = "0.1.0"
+
+[[package]]
 name = "fbx-core"
 version = "0.1.0"
 dependencies = [
@@ -1013,6 +1018,7 @@ name = "fbx-io"
 version = "0.1.0"
 dependencies = [
  "aws-sdk-s3",
+ "fbx-budget",
  "fbx-core",
  "fbx-journal",
  "rand 0.9.5",
@@ -1040,6 +1046,7 @@ version = "0.1.0"
 dependencies = [
  "aws-sdk-s3",
  "ciborium",
+ "fbx-budget",
  "fbx-core",
  "fbx-io",
  "fbx-journal",

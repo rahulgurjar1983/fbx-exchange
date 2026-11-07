@@ -153,8 +153,8 @@ fn units(s: &str) -> Result<u128, FeedError> {
 /// Coinbase's level-1 order book for BTC-USDT.
 pub const COINBASE_BOOK: &str = "https://api.exchange.coinbase.com/products/BTC-USDT/book?level=1";
 
-const FETCH_TIMEOUT: Duration = Duration::from_secs(2);
-const MAX_BODY: usize = 64 * 1024;
+const FETCH_TIMEOUT: Duration = fbx_budget::FEED_FETCH_BOUND;
+const MAX_BODY: usize = fbx_budget::FEED_BODY_MAX;
 
 /// Fetches Coinbase's level-1 book over verified TLS (spec 1 rule 3).
 #[derive(Debug, Clone)]

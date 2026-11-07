@@ -62,6 +62,12 @@ workspace "fbx-exchange" "A frequent batch auction exchange: matching, API, reco
                         "patterns" "Write-once archive (S3 Object Lock): segments are put create-only and kept for the retention period; Bounded calls: every statement and bucket call has a limit"
                     }
                 }
+                budget = component "fbx-budget" "Every timing with its rule, and the model that proves each lease-held path fits in the lease" "Rust" {
+                    properties {
+                        "crate" "fbx-budget"
+                        "patterns" "Timing budget: every timing lives in one table, and a gap model proves each lease-held path's worst gap is under the lease for every allowed lease"
+                    }
+                }
             }
             setup = container "Shard setup" "One-shot jobs: the databases and key-store role, the journal, writer role and bucket, and the exchange's bucket user" "Rust, psql, mc" {
                 properties {
@@ -103,6 +109,8 @@ workspace "fbx-exchange" "A frequent batch auction exchange: matching, API, reco
         writer -> journal "Builds and chains each record" "Rust"
         writer -> io "Appends, archives and snapshots" "Rust"
         io -> journal "Encodes records and segments" "Rust"
+        api -> budget "Reads its timings and the lease range from" "Rust"
+        io -> budget "Reads its statement, bucket and lease bounds from" "Rust"
         io -> db "Appends records and renews the lease" "SQL"
         io -> bucket "Puts segments and snapshots create-only" "S3"
         journal -> core "Uses the order and outcome types" "Rust"

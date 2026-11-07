@@ -5,7 +5,10 @@ use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::ChecksumAlgorithm;
 use fbx_journal::{Generation, Position, Segment, SegmentKey};
 
+use fbx_budget::Op;
+
 use crate::error::IoError;
+use crate::trace::{Event, Trace};
 
 /// What a [`SegmentStore::put`] found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,6 +28,7 @@ pub struct SegmentStore {
     client: Client,
     bucket: String,
     body_limit: Option<std::time::Duration>,
+    trace: Option<Trace>,
 }
 
 impl SegmentStore {
@@ -35,6 +39,21 @@ impl SegmentStore {
             client,
             bucket: bucket.to_owned(),
             body_limit: None,
+            trace: None,
+        }
+    }
+
+    /// Logs every put and get from now on to `trace`.
+    #[cfg(feature = "test-util")]
+    #[must_use]
+    pub fn traced(mut self, trace: Trace) -> Self {
+        self.trace = Some(trace);
+        self
+    }
+
+    fn log(&self, op: Op) {
+        if let Some(trace) = &self.trace {
+            trace.push(Event::Op(op));
         }
     }
 
@@ -54,6 +73,7 @@ impl SegmentStore {
     /// Fails with [`IoError::is_integrity_breach`] if the key holds other bytes, and on any
     /// storage error.
     pub async fn put(&self, segment: &Segment) -> Result<Put, IoError> {
+        self.log(Op::BucketPut);
         self.put_once(&segment.key().to_string(), segment.bytes())
             .await
     }
@@ -66,6 +86,7 @@ impl SegmentStore {
     /// Fails with [`IoError::is_integrity_breach`] if the key holds other bytes, and on any
     /// storage error.
     pub async fn put_snapshot(&self, position: Position, bytes: &[u8]) -> Result<Put, IoError> {
+        self.log(Op::BucketPut);
         self.put_once(&snapshot_key(position), bytes).await
     }
 
@@ -75,6 +96,7 @@ impl SegmentStore {
     ///
     /// Fails on a storage error.
     pub async fn snapshot(&self, position: Position) -> Result<Option<Vec<u8>>, IoError> {
+        self.log(Op::BucketGet);
         self.get_key(&snapshot_key(position)).await
     }
 
@@ -135,6 +157,7 @@ impl SegmentStore {
     ///
     /// Fails on a storage error.
     pub async fn get(&self, key: SegmentKey) -> Result<Option<Vec<u8>>, IoError> {
+        self.log(Op::BucketGet);
         self.get_key(&key.to_string()).await
     }
 

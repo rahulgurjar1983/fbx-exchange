@@ -169,6 +169,8 @@ fn leap_line() -> String {
         .replace("Normal", "Insert second")
 }
 
+const LEASE_GONE: Duration = fbx_budget::MIN_LEASE.saturating_add(Duration::from_millis(500));
+
 fn is_leap_fault(body: &Body) -> bool {
     matches!(body, Body::ClockSample { offset_ns, error_ns, .. } if *error_ns == MAX_JSON_INT && *offset_ns == -999)
 }
@@ -309,7 +311,7 @@ async fn get_markets(addr: SocketAddr) -> Option<u16> {
 
 impl Exchange {
     async fn start_again(&mut self, tracking: &str) {
-        tokio::time::sleep(Duration::from_millis(10500)).await;
+        tokio::time::sleep(LEASE_GONE).await;
         self.set_tracking(tracking);
         self.child = spawn(&self.settings);
     }
@@ -662,6 +664,7 @@ async fn a_setting_that_cannot_work_is_refused_at_start() {
         ("FBX_RATE", "0"),
         ("FBX_LEASE_MS", "0"),
         ("FBX_LEASE_MS", "9999"),
+        ("FBX_LEASE_MS", "14999"),
         ("FBX_S3_PATH_STYLE", "true"),
         ("FBX_BUCKET", ""),
         ("FBX_HOLDER", " "),
@@ -700,8 +703,21 @@ async fn the_binary_fails_without_its_settings() {
 
 #[tokio::test]
 async fn a_launch_that_waits_longer_than_its_lease_for_a_trusted_clock_still_starts() {
-    let mut x = exchange_with(UNSYNCED, &[("FBX_LEASE_MS", "10000")]).await;
-    tokio::time::sleep(Duration::from_secs(11)).await;
+    let mut x = exchange_with(UNSYNCED, &[("FBX_LEASE_MS", "15000")]).await;
+    tokio::time::sleep(LEASE_GONE).await;
+    let base = env("FBX_TEST_DATABASE_URL");
+    let (prefix, _) = base.rsplit_once('/').expect("a URL with a database");
+    let (_, name) = x
+        .journal_url
+        .rsplit_once('/')
+        .expect("a URL with a database");
+    let epoch: i64 = connect(&format!("{prefix}/{name}"))
+        .await
+        .query_one("SELECT epoch FROM public.lease WHERE id = 1", &[])
+        .await
+        .expect("the lease row")
+        .get(0);
+    assert_eq!(epoch, 0, "no lease is taken while the clock is untrusted");
     x.set_tracking(SYNCED);
     x.serving().await;
     x.wait_for("a seal", |r| {
@@ -712,7 +728,7 @@ async fn a_launch_that_waits_longer_than_its_lease_for_a_trusted_clock_still_sta
 
 #[tokio::test]
 async fn a_restart_on_an_untrusted_clock_writes_nothing_until_the_clock_is_trusted() {
-    let mut x = exchange_with(SYNCED, &[("FBX_LEASE_MS", "10000")]).await;
+    let mut x = exchange_with(SYNCED, &[("FBX_LEASE_MS", "15000")]).await;
     x.serving().await;
     x.wait_for("a seal", |r| {
         r.iter().any(|rec| matches!(rec.body, Body::Seal { .. }))
@@ -940,10 +956,10 @@ async fn a_chronyc_that_answers_slowly_is_no_clock_fault() {
 
 #[tokio::test]
 async fn a_clock_that_loses_trust_while_the_lease_is_taken_stops_the_start() {
-    let mut x = exchange_with(SYNCED, &[("FBX_LEASE_MS", "10000")]).await;
+    let mut x = exchange_with(SYNCED, &[("FBX_LEASE_MS", "15000")]).await;
     x.serving().await;
     x.child.kill().await.expect("the first process stops");
-    tokio::time::sleep(Duration::from_millis(10500)).await;
+    tokio::time::sleep(LEASE_GONE).await;
     let base = env("FBX_TEST_DATABASE_URL");
     let (prefix, _) = base.rsplit_once('/').expect("a URL with a database");
     let (_, name) = x
@@ -1023,7 +1039,7 @@ async fn trickling_bucket() -> SocketAddr {
 
 #[tokio::test]
 async fn a_bucket_whose_answer_trickles_after_its_headers_stops_the_start() {
-    let mut x = exchange_with(SYNCED, &[("FBX_LEASE_MS", "10000")]).await;
+    let mut x = exchange_with(SYNCED, &[("FBX_LEASE_MS", "15000")]).await;
     x.serving().await;
     x.wait_for("an archived seal", |r| {
         r.iter()
@@ -1033,7 +1049,7 @@ async fn a_bucket_whose_answer_trickles_after_its_headers_stops_the_start() {
     })
     .await;
     x.child.kill().await.expect("the first process stops");
-    tokio::time::sleep(Duration::from_millis(10500)).await;
+    tokio::time::sleep(LEASE_GONE).await;
     let trickling = format!("http://{}", trickling_bucket().await);
     x.settings.retain(|(k, _)| k != "AWS_ENDPOINT_URL");
     x.settings.push(("AWS_ENDPOINT_URL".to_owned(), trickling));

@@ -13,7 +13,7 @@
 //! - `FBX_LISTEN`: the address to serve on. It must be a loopback address: the API is plain
 //!   HTTP and a front on the same machine terminates TLS (spec 1 part 2, Transport).
 //! - `FBX_SEAL_INTERVAL_MS`: the seal interval (spec 1 rule 1).
-//! - Optional: `FBX_HOLDER` (lease holder name), `FBX_LEASE_MS` (default 15000, at least 10000),
+//! - Optional: `FBX_HOLDER` (lease holder name), `FBX_LEASE_MS` (default 15000, from 15000 to 3600000),
 //!   `FBX_RATE` (requests a second per account, default 20), `FBX_PEER_RATE` (signed requests
 //!   a second per client address before the key lookup, default 100), `FBX_FEED_URL` (default
 //!   Coinbase's level-1 book), `FBX_FEED_CA` (a PEM file to trust instead of the system's
@@ -26,9 +26,9 @@
 //! lock for 5 seconds, is refused with its setting named. Each journal statement gives up after
 //! 2.5 seconds. Each bucket call is bounded too: an attempt, each read and each object's body by
 //! the lower of 3 seconds and an eighth of the lease, the call by a quarter of it, so a silent
-//! bucket is a records outage and never stops the loop. The lease is renewed before each unit of
-//! long work once a tenth of it has passed, so the floor of 10 seconds holds: a tenth, one bucket
-//! read with its body and two statements stay under it.
+//! bucket is a records outage and never stops the loop. Every statement, bucket call and chrony
+//! read on the writer's paths is preceded by a lease check, and `fbx-budget` proves the worst gap
+//! between two renewals fits in every lease from 15 seconds to an hour (fbx-exchange spec 2).
 //!
 //! chronyc must give a tracking line within 10 seconds of the start, synchronised or not, or the
 //! process stops with `FBX_CHRONYC` named. chrony is then read every 200 ms, each read bounded
@@ -68,7 +68,7 @@ use fbx_api::http::{App, AppConfig, TrustedHop};
 use fbx_api::keys::{Keys, MasterKey};
 use fbx_api::{
     COINBASE_BOOK, ChronyError, Clock, ClockHealth, Coinbase, FeedError, FixedFeed, Quote,
-    ServiceConfig, SystemClock, read_chronyc,
+    ServiceConfig, SystemClock, check_trust, read_chronyc,
 };
 use fbx_io::{JournalDb, SegmentStore};
 use fbx_journal::{Generation, UtcMicros};
@@ -76,18 +76,15 @@ use fbx_server::Writer;
 use rand::RngExt;
 use tokio_postgres::NoTls;
 
-const READING_MAX_AGE: Duration = Duration::from_millis(1_500);
-const MIN_LEASE_MS: u64 = 10_000;
-const INSTALL_LEASE: Duration = Duration::from_secs(15);
-const DATABASE_LIMITS: &str =
-    "SET statement_timeout = '5s'; SET lock_timeout = '5s'; SET transaction_timeout = '5s'";
-const CHRONY_EVERY: Duration = Duration::from_millis(200);
-const CHRONY_PROBE_FOR: Duration = Duration::from_secs(10);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const LEASE_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-const INSTALL_TIMEOUT: Duration = Duration::from_secs(15);
-const FEED_EVERY: Duration = Duration::from_secs(1);
-const LAUNCH_WAIT_LOG: Duration = Duration::from_secs(10);
+const READING_MAX_AGE: Duration = fbx_budget::READING_MAX_AGE;
+const INSTALL_LEASE: Duration = fbx_budget::INSTALL_LEASE;
+const CHRONY_EVERY: Duration = fbx_budget::CHRONY_EVERY;
+const CHRONY_PROBE_FOR: Duration = fbx_budget::CHRONY_PROBE_FOR;
+const CONNECT_TIMEOUT: Duration = fbx_budget::CONNECT_BOUND;
+const LEASE_CONNECT_TIMEOUT: Duration = fbx_budget::LEASE_CONNECT_BOUND;
+const INSTALL_TIMEOUT: Duration = fbx_budget::INSTALL_BOUND;
+const FEED_EVERY: Duration = fbx_budget::FEED_EVERY;
+const LAUNCH_WAIT_LOG: Duration = fbx_budget::TRUST_WAIT_LOG;
 const CHECK_FEED_NOT_USABLE: u8 = 2;
 const CHECK_FEED_NO_QUOTE: u8 = 3;
 const PRODUCTION_RETENTION_DAYS: i32 = 2557;
@@ -161,11 +158,13 @@ fn positive(name: &str, value: &str) -> Result<u64, String> {
 
 fn lease_ms(value: &str) -> Result<u64, String> {
     let ms = positive("FBX_LEASE_MS", value)?;
-    if ms < MIN_LEASE_MS {
+    let lease = Duration::from_millis(ms);
+    if lease < fbx_budget::MIN_LEASE || lease > fbx_budget::MAX_LEASE {
         return Err(format!(
-            "FBX_LEASE_MS must be at least {MIN_LEASE_MS}: a tenth of the lease, one bucket read \
-             (three eighths of it) and two journal statements (2.5 s each) must fit between two \
-             renewals"
+            "FBX_LEASE_MS must be from {} to {}: fbx-budget proves every path's worst gap between \
+             two renewals fits in a lease in that range",
+            fbx_budget::MIN_LEASE.as_millis(),
+            fbx_budget::MAX_LEASE.as_millis()
         ));
     }
     Ok(ms)
@@ -238,7 +237,10 @@ impl Settings {
                 .map_err(|_e| format!("FBX_LISTEN is not an address: {listen:?}"))?,
             seal_interval: Duration::from_millis(number("FBX_SEAL_INTERVAL_MS", &interval)?),
             holder: optional("FBX_HOLDER", "fbx-exchange")?,
-            lease: Duration::from_millis(lease_ms(&optional("FBX_LEASE_MS", "15000")?)?),
+            lease: Duration::from_millis(lease_ms(&optional(
+                "FBX_LEASE_MS",
+                &fbx_budget::DEFAULT_LEASE.as_millis().to_string(),
+            )?)?),
             rate: u32::try_from(positive("FBX_RATE", &optional("FBX_RATE", "20")?)?)
                 .map_err(|_e| "FBX_RATE is too large".to_owned())?,
             peer_rate: u32::try_from(positive(
@@ -552,7 +554,7 @@ async fn connect(
             Err(e) => format!("{what}: the connection failed: {e}"),
         }
     });
-    tokio::time::timeout(CONNECT_TIMEOUT, client.batch_execute(DATABASE_LIMITS))
+    tokio::time::timeout(CONNECT_TIMEOUT, client.batch_execute(&database_limits()))
         .await
         .map_err(|_e| format!("{what}: no answer in 5 s"))?
         .map_err(|e| format!("{what}: {e}"))?;
@@ -608,14 +610,16 @@ async fn run() -> Result<(), String> {
     let listener = tokio::net::TcpListener::bind(s.listen)
         .await
         .map_err(|e| format!("FBX_LISTEN {}: {e}", s.listen))?;
-    let db = tokio::time::timeout(
+    let mut db = tokio::time::timeout(
         LEASE_CONNECT_TIMEOUT,
         JournalDb::connect(&s.journal_url, &s.holder, s.lease),
     )
     .await
     .map_err(|_e| "FBX_JOURNAL_URL: the lease was not taken in 15 s".to_owned())?
     .map_err(|e| format!("FBX_JOURNAL_URL: {e}"))?;
-    clock.check().await;
+    check_trust(&mut db, &*clock)
+        .await
+        .map_err(|e| format!("FBX_JOURNAL_URL: {e}"))?;
     if clock.health().is_fault() {
         return Err("the clock lost its trust while the lease was taken".to_owned());
     }
@@ -653,16 +657,21 @@ async fn run() -> Result<(), String> {
     }
 }
 
+fn database_limits() -> String {
+    let bound = fbx_budget::SESSION_BOUND.as_millis();
+    format!(
+        "SET statement_timeout = '{bound}ms'; SET lock_timeout = '{bound}ms'; \
+         SET transaction_timeout = '{bound}ms'"
+    )
+}
+
 fn bucket_attempt(lease: Duration) -> Duration {
-    lease
-        .checked_div(8)
-        .unwrap_or_default()
-        .min(Duration::from_secs(3))
+    fbx_budget::bucket_attempt(lease)
 }
 
 async fn s3_client(path_style: bool, lease: Duration) -> aws_sdk_s3::Client {
     let attempt = bucket_attempt(lease);
-    let call = lease.checked_div(4).unwrap_or_default();
+    let call = fbx_budget::bucket_call(lease);
     let sdk = aws_config::defaults(BehaviorVersion::latest()).load().await;
     aws_sdk_s3::Client::from_conf(
         aws_sdk_s3::config::Builder::from(&sdk)
@@ -680,7 +689,7 @@ async fn s3_client(path_style: bool, lease: Duration) -> aws_sdk_s3::Client {
 
 #[cfg(test)]
 mod tests {
-    use super::{CHRONY_EVERY, READING_MAX_AGE, connect, take_fetch};
+    use super::{CHRONY_EVERY, READING_MAX_AGE, connect, lease_ms, take_fetch};
 
     #[tokio::test]
     async fn a_session_opened_as_the_writer_role_lives_through_a_statement_past_its_role_bound() {
@@ -740,6 +749,15 @@ mod tests {
         let (state, _) = take_fetch(Ok(None), &feed, now);
         assert_eq!(state, "feed_no_quote");
         assert_eq!(feed.latest(), Some(held));
+    }
+
+    #[test]
+    fn a_lease_runs_from_15_s_to_an_hour_the_range_fbx_budget_proves() {
+        assert_eq!(lease_ms("9999").ok(), None);
+        assert_eq!(lease_ms("14999").ok(), None);
+        assert_eq!(lease_ms("15000"), Ok(15_000));
+        assert_eq!(lease_ms("3600000"), Ok(3_600_000));
+        assert_eq!(lease_ms("3600001").ok(), None);
     }
 
     #[test]

@@ -1,3 +1,4 @@
+use fbx_budget::Threshold;
 use fbx_io::{JournalDb, SegmentStore};
 use fbx_journal::{Body, Chain, Checkpoint, Position, Record};
 use serde::{Deserialize, Serialize};
@@ -59,6 +60,7 @@ pub(crate) async fn restore(
     store: &SegmentStore,
 ) -> Result<Restored, WriterError> {
     let mut passed_over = Vec::new();
+    crate::writer::check(db, Threshold::Unit).await?;
     for named in db.snapshot_records().await? {
         let Body::Snapshot {
             covers,
@@ -80,7 +82,7 @@ pub(crate) async fn restore(
             continue;
         }
         db.renew().await?;
-        match load(&*db, store, covers, named_digest).await? {
+        match load(db, store, covers, named_digest).await? {
             Ok(from) => {
                 return Ok(Restored {
                     from: Some(from),
@@ -97,11 +99,12 @@ pub(crate) async fn restore(
 }
 
 async fn load(
-    db: &JournalDb,
+    db: &mut JournalDb,
     store: &SegmentStore,
     covers: Position,
     named: [u8; 32],
 ) -> Result<Result<(Position, Chain, Book), String>, WriterError> {
+    crate::writer::check(db, Threshold::Unit).await?;
     let Some(bytes) = store.snapshot(covers).await? else {
         return Ok(Err("the object is missing".to_owned()));
     };
@@ -118,6 +121,7 @@ async fn load(
             snapshot.format, snapshot.rule_version
         )));
     }
+    crate::writer::check(db, Threshold::Unit).await?;
     let records = db.records(covers.seq()).await?;
     let Some(first) = records.first().filter(|r| r.position == covers) else {
         return Ok(Err("its position is not in the journal".to_owned()));

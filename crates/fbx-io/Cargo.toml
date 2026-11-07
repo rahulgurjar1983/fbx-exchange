@@ -9,7 +9,11 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+test-util = []
+
 [dependencies]
+fbx-budget = { path = "../fbx-budget" }
 aws-sdk-s3 = { version = "1.157.0", default-features = false, features = ["rt-tokio", "default-https-client", "http-1x", "behavior-version-latest"] }
 fbx-journal = { path = "../fbx-journal" }
 refinery = { version = "0.8", features = ["tokio-postgres"] }

@@ -1,0 +1,269 @@
+#![doc = include_str!("../README.md")]
+#![deny(clippy::arithmetic_side_effects)]
+
+use std::time::Duration;
+
+const fn ms(n: u64) -> Duration {
+    Duration::from_millis(n)
+}
+
+/// The shortest seal interval (spec 1 rule 1).
+pub const MIN_SEAL_INTERVAL: Duration = ms(500);
+/// The longest seal interval, an hour; every interval divides it, so seals fall on the hour (spec 1
+/// rule 1).
+pub const MAX_SEAL_INTERVAL: Duration = ms(3_600_000);
+/// A records outage begins when the oldest record not in the primary bucket is older than this
+/// (spec 1 Records 3).
+pub const RECORDS_OUTAGE: Duration = ms(5_000);
+/// A quote older than this is not a reference (spec 1 rule 3).
+pub const QUOTE_AGE: Duration = ms(10_000);
+/// A quote dated further ahead of the clock than this is not a reference (spec 1 rule 3).
+pub const QUOTE_AHEAD: Duration = ms(1_000);
+/// The last clearing price is the reference for this long after its outcome (spec 1 rule 3).
+pub const LAST_CLEAR_AGE: Duration = ms(600_000);
+/// The clock's error bound above which it is in a fault (spec 1 Records 7).
+pub const CLOCK_BOUND: Duration = ms(1);
+/// How often the writer puts records in the bucket (spec 1 Records 3).
+pub const ARCHIVE_EVERY: Duration = ms(250);
+/// How often the writer journals a clock sample when nothing changes (spec 1 Records 7).
+pub const SAMPLE_EVERY: Duration = ms(60_000);
+/// How often the writer snapshots: on the hour (spec 1 Records 6).
+pub const SNAPSHOT_EVERY: Duration = ms(3_600_000);
+/// How long after a failed snapshot the writer tries again (spec 1 Records 6).
+pub const SNAPSHOT_RETRY: Duration = ms(60_000);
+/// The server loop's step.
+pub const TICK: Duration = ms(50);
+/// A server loop step that has not ended after this is wedged.
+pub const WEDGED: Duration = ms(5_000);
+/// How long a request waits for its answer to be archived (spec 1 rule 15).
+pub const ANSWER_WAIT: Duration = ms(6_000);
+/// The most missed scheduled times one step journals.
+pub const SKIPS_PER_STEP: usize = 1_000;
+/// The most entries one history page holds (spec 1 rule 15).
+pub const HISTORY_PAGE_MAX: u64 = 1_000;
+/// The window each address's request count covers (spec 1 rule 15 limits).
+pub const ADDRESS_WINDOW: Duration = ms(1_000);
+/// How often the address counts are swept once there are many (spec 1 rule 15 limits).
+pub const ADDRESS_SWEEP_EVERY: Duration = ms(1_000);
+/// The address counts are swept from this many on (spec 1 rule 15 limits).
+pub const ADDRESS_BUCKETS_BEFORE_SWEEP: usize = 10_000;
+/// The most address counts kept (spec 1 rule 15 limits).
+pub const ADDRESS_BUCKETS_MAX: usize = 100_000;
+/// A signed request's timestamp may be this far from the server's clock (spec 1 rule 15).
+pub const SIGNED_REQUEST_WINDOW: Duration = ms(5_000);
+
+/// How often chrony is read.
+pub const CHRONY_EVERY: Duration = ms(200);
+/// A chrony read that takes longer fails.
+pub const CHRONY_READ_BOUND: Duration = ms(500);
+/// A clock reading older than this is stale.
+pub const READING_MAX_AGE: Duration = ms(1_500);
+/// How long the start waits for a first chrony answer.
+pub const CHRONY_PROBE_FOR: Duration = ms(10_000);
+/// How often the start logs that it is still waiting for a trusted clock.
+pub const TRUST_WAIT_LOG: Duration = ms(10_000);
+/// How often the reference feed is fetched.
+pub const FEED_EVERY: Duration = ms(1_000);
+/// A feed fetch that takes longer fails.
+pub const FEED_FETCH_BOUND: Duration = ms(2_000);
+/// The largest feed body read, in bytes.
+pub const FEED_BODY_MAX: usize = 64 * 1024;
+/// The shortest lease the exchange runs with: the shortest for which every path's worst gap
+/// fits, a bucket put being the longest step.
+pub const MIN_LEASE: Duration = ms(15_000);
+/// The lease when none is set.
+pub const DEFAULT_LEASE: Duration = ms(15_000);
+/// The longest lease the exchange runs with.
+pub const MAX_LEASE: Duration = ms(3_600_000);
+/// The client bound on each journal statement.
+pub const STATEMENT_BOUND: Duration = ms(2_500);
+/// The client bound on each API database read.
+pub const LOOKUP_BOUND: Duration = ms(2_500);
+/// How long a new writer lets an old holder's session finish before ending it.
+pub const BLOCKER_GRACE: Duration = ms(5_000);
+/// How often a new writer asks for the lease while it waits.
+pub const ACQUIRE_POLL: Duration = ms(250);
+/// The bound on connecting to the database.
+pub const CONNECT_BOUND: Duration = ms(5_000);
+/// The bound on connecting and taking the lease at start.
+pub const LEASE_CONNECT_BOUND: Duration = ms(15_000);
+/// The bound on installing the journal schema.
+pub const INSTALL_BOUND: Duration = ms(15_000);
+/// The lease the install holds.
+pub const INSTALL_LEASE: Duration = ms(15_000);
+/// The longest one bucket attempt may take, whatever the lease.
+pub const BUCKET_ATTEMPT_MAX: Duration = ms(3_000);
+/// The writer role's server-side `transaction_timeout`, a little under [`STATEMENT_BOUND`] so the
+/// server ends a stalled writer transaction before the client gives up on it.
+pub const WRITER_TRANSACTION_BOUND: Duration = ms(2_000);
+/// The server-side bound on the one transaction that takes the lease.
+pub const LEASE_ACQUIRE_BOUND: Duration = ms(8_000);
+/// The server-side statement, lock and transaction bound on the API's database sessions.
+pub const SESSION_BOUND: Duration = ms(5_000);
+
+/// One bucket attempt's bound: the lesser of [`BUCKET_ATTEMPT_MAX`] and an eighth of the lease.
+#[must_use]
+pub const fn bucket_attempt(lease: Duration) -> Duration {
+    let eighth = div(lease, 8);
+    if eighth.as_nanos() < BUCKET_ATTEMPT_MAX.as_nanos() {
+        eighth
+    } else {
+        BUCKET_ATTEMPT_MAX
+    }
+}
+
+/// One bucket call's bound, its retries included: a quarter of the lease.
+#[must_use]
+pub const fn bucket_call(lease: Duration) -> Duration {
+    div(lease, 4)
+}
+
+/// A bucket get's bound: the call, then its body read, bounded by one attempt.
+#[must_use]
+pub const fn bucket_get(lease: Duration) -> Duration {
+    bucket_call(lease).saturating_add(bucket_attempt(lease))
+}
+
+/// A bucket put's bound: the put call, then the get that checks the bytes after a 412.
+#[must_use]
+pub const fn bucket_put(lease: Duration) -> Duration {
+    bucket_call(lease).saturating_add(bucket_get(lease))
+}
+
+/// When a lease check renews.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Threshold {
+    /// Before a statement or chrony read on the request and seal paths, before the start's
+    /// commit of a restored batch's outcome, and before the finals read: once a third of the lease
+    /// has passed.
+    Commit,
+    /// Before every bucket call, every statement of the archive and the reconcile, and every
+    /// other statement of the start: once a tenth has passed.
+    Unit,
+}
+
+/// How long after the last renewal a check of `kind` renews.
+#[must_use]
+pub const fn threshold(kind: Threshold, lease: Duration) -> Duration {
+    match kind {
+        Threshold::Commit => div(lease, 3),
+        Threshold::Unit => div(lease, 10),
+    }
+}
+
+/// A bounded operation that runs while the lease must hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Op {
+    /// One journal statement.
+    Statement,
+    /// One bucket get, its body included.
+    BucketGet,
+    /// One bucket put, the get after a 412 included.
+    BucketPut,
+    /// One chrony read.
+    ChronyRead,
+}
+
+/// The longest `op` can take under `lease`.
+#[must_use]
+pub const fn op_bound(op: Op, lease: Duration) -> Duration {
+    match op {
+        Op::Statement => STATEMENT_BOUND,
+        Op::BucketGet => bucket_get(lease),
+        Op::BucketPut => bucket_put(lease),
+        Op::ChronyRead => CHRONY_READ_BOUND,
+    }
+}
+
+/// One operation of a path and the threshold of the check just before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Step {
+    /// When the check before the operation renews.
+    pub threshold: Threshold,
+    /// The operation.
+    pub op: Op,
+}
+
+/// A path that runs under the lease, as the steps it can take, each operation checked first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Path {
+    /// The path's name.
+    pub name: &'static str,
+    /// Every (threshold, operation) step the path can take.
+    pub steps: &'static [Step],
+}
+
+const fn step(threshold: Threshold, op: Op) -> Step {
+    Step { threshold, op }
+}
+
+const COMMIT: Step = step(Threshold::Commit, Op::Statement);
+const CHRONY: Step = step(Threshold::Commit, Op::ChronyRead);
+const UNIT: Step = step(Threshold::Unit, Op::Statement);
+const GET: Step = step(Threshold::Unit, Op::BucketGet);
+const PUT: Step = step(Threshold::Unit, Op::BucketPut);
+const TRUST: Step = step(Threshold::Unit, Op::ChronyRead);
+
+/// Every path that runs under the writer's lease and can lead to a write.
+///
+/// A request can seal a passed time and archive its outcome first, so its steps include the
+/// seal's and the archive's; a start that restores a sealed batch commits its outcome. The writer's
+/// read-only calls (the whole-journal read and the snapshot drill's checks) are not paths here:
+/// their results go to no client and a takeover fences the next write, so a read that outlasts the
+/// lease cannot cause a double write (fbx-exchange spec 2).
+pub const PATHS: &[Path] = &[
+    Path {
+        name: "request",
+        steps: &[COMMIT, CHRONY, UNIT, PUT],
+    },
+    Path {
+        name: "seal",
+        steps: &[COMMIT, CHRONY],
+    },
+    Path {
+        name: "snapshot",
+        steps: &[PUT, COMMIT],
+    },
+    Path {
+        name: "finals",
+        steps: &[COMMIT],
+    },
+    Path {
+        name: "archive",
+        steps: &[UNIT, PUT],
+    },
+    Path {
+        name: "reconcile",
+        steps: &[UNIT, GET],
+    },
+    Path {
+        name: "start",
+        steps: &[UNIT, GET, COMMIT, TRUST],
+    },
+];
+
+/// The longest a lease must hold from a renewal's start on a path of `steps`.
+///
+/// The next check comes no earlier than the renewal's own return, which can take a statement's
+/// bound, so each step waits the longer of its threshold and that; then its operation, then the
+/// next renew statement.
+#[must_use]
+pub fn worst_gap(steps: &[Step], lease: Duration) -> Duration {
+    steps
+        .iter()
+        .map(|s| {
+            threshold(s.threshold, lease)
+                .max(STATEMENT_BOUND)
+                .saturating_add(op_bound(s.op, lease))
+        })
+        .max()
+        .unwrap_or(STATEMENT_BOUND)
+        .saturating_add(STATEMENT_BOUND)
+}
+
+const fn div(d: Duration, by: u32) -> Duration {
+    match d.checked_div(by) {
+        Some(q) => q,
+        None => Duration::ZERO,
+    }
+}

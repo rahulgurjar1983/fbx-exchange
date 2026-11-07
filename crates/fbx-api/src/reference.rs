@@ -1,11 +1,9 @@
+use std::time::Duration;
+
 use fbx_core::Price;
 use fbx_journal::{MAX_JSON_INT, UtcMicros};
 
 use crate::feed::Quote;
-
-const CLEAR_FOR_MICROS: u64 = 10 * 60 * 1_000_000;
-const QUOTE_FOR_MICROS: u64 = 10 * 1_000_000;
-const QUOTE_AHEAD_MICROS: u64 = 1_000_000;
 
 /// The reference price at `now` (spec 1 rule 3).
 ///
@@ -23,7 +21,7 @@ pub fn reference(
         && now
             .get()
             .checked_sub(at.get())
-            .is_some_and(|age| age < CLEAR_FOR_MICROS)
+            .is_some_and(|age| Duration::from_micros(age) < fbx_budget::LAST_CLEAR_AGE)
     {
         return holdable(price).then_some(price);
     }
@@ -32,7 +30,9 @@ pub fn reference(
 }
 
 pub(crate) fn usable(q: &Quote, now: UtcMicros) -> bool {
-    let fresh = now.get().saturating_sub(q.time.get()) < QUOTE_FOR_MICROS;
-    let not_ahead = q.time.get().saturating_sub(now.get()) <= QUOTE_AHEAD_MICROS;
+    let fresh =
+        Duration::from_micros(now.get().saturating_sub(q.time.get())) < fbx_budget::QUOTE_AGE;
+    let not_ahead =
+        Duration::from_micros(q.time.get().saturating_sub(now.get())) <= fbx_budget::QUOTE_AHEAD;
     fresh && not_ahead && q.mid.ticks() <= MAX_JSON_INT
 }
