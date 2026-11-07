@@ -1,0 +1,511 @@
+//! The `fbx-exchange` server: the writer driven on chrony's clock, with Coinbase's ticker as the
+//! reference and the signed API in front (spec 1 part 2, "The server loop").
+//!
+//! Its settings come from the environment, and it stops with a message if one it needs is
+//! missing or wrong:
+//!
+//! - `FBX_JOURNAL_URL`: the journal database, as the writer role.
+//! - `FBX_KEYS_URL`: the API key database, as a role that may create its tables.
+//! - `FBX_MASTER_KEY_FILE`: a file holding the 32-byte key-wrapping key as 64 hex digits.
+//! - `FBX_BUCKET`: the write-once bucket; the AWS SDK's own settings say where it is.
+//! - `FBX_ENVIRONMENT`: `local` (a developer's or a PR's stack), `certification` or
+//!   `production`. Only production lacks the faucet (spec 1 rule 16).
+//! - `FBX_LISTEN`: the address to serve on. It must be a loopback address: the API is plain
+//!   HTTP and a front on the same machine terminates TLS (spec 1 part 2, Transport).
+//! - `FBX_SEAL_INTERVAL_MS`: the seal interval (spec 1 rule 1).
+//! - Optional: `FBX_HOLDER` (lease holder name), `FBX_LEASE_MS` (default 15000, at least 10000),
+//!   `FBX_RATE` (requests a second per account, default 20), `FBX_PEER_RATE` (signed requests
+//!   a second per client address before the key lookup, default 100), `FBX_FEED_URL` (default
+//!   Coinbase's ticker), `FBX_FEED_CA` (a PEM file to trust instead of the system's
+//!   authorities), `FBX_CHRONYC` (default `chronyc`) and `FBX_S3_PATH_STYLE` (`1` for
+//!   path-style bucket addresses, `0` otherwise).
+//!
+//! A setting that is set but empty, or not Unicode, is refused. `FBX_GENERATION` is refused:
+//! a launch draws its own random generation (spec 1 Records 2). A database that does not answer
+//! in 5 seconds (15 for the lease, which may wait out a takeover), or holds a statement or a
+//! lock for 5 seconds, is refused with its setting named. Each journal statement gives up after
+//! 2.5 seconds. Each bucket call is bounded too: an attempt, each read and each object's body by
+//! the lower of 3 seconds and an eighth of the lease, the call by a quarter of it, so a silent
+//! bucket is a records outage and never stops the loop. The lease is renewed before each unit of
+//! long work once a tenth of it has passed, so the floor of 10 seconds holds: a tenth, one bucket
+//! read with its body and two statements stay under it.
+//!
+//! chronyc must give a tracking line within 10 seconds of the start, synchronised or not, or the
+//! process stops with `FBX_CHRONYC` named. chrony is then read every 200 ms, each read bounded
+//! by 500 ms, and again before every seal, which decides on that read. A failed read is a clock
+//! fault at once, and a reading older than 1.5 seconds from the start of its read is one too: a
+//! slow chronyc's reads can run back to back, so a reading can age by two reads of 500 ms. A reading never
+//! replaces one from a read that began later. Nothing is journaled, and the lease
+//! is not taken, until the clock is trusted, at a launch or a restart; if trust is lost while the
+//! lease is being taken, the process stops so that it starts again. A fetched quote replaces the
+//! held one only if it passes the reference's checks. When the writer stops after a failure, the
+//! process exits with an error so that its supervisor starts it again, and so does it when the
+//! chrony or feed follower stops or the key store's or API journal's connection is lost, naming it.
+
+use std::net::SocketAddr;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+
+use aws_sdk_s3::config::BehaviorVersion;
+use fbx_api::http::{App, AppConfig, TrustedHop};
+use fbx_api::keys::{Keys, MasterKey};
+use fbx_api::{
+    COINBASE_TICKER, ChronyError, Clock, Coinbase, FixedFeed, ServiceConfig, SystemClock,
+    read_chronyc,
+};
+use fbx_io::{JournalDb, SegmentStore};
+use fbx_journal::Generation;
+use fbx_server::Writer;
+use rand::RngExt;
+use tokio_postgres::NoTls;
+
+const READING_MAX_AGE: Duration = Duration::from_millis(1_500);
+const MIN_LEASE_MS: u64 = 10_000;
+const DATABASE_LIMITS: &str =
+    "SET statement_timeout = '5s'; SET lock_timeout = '5s'; SET transaction_timeout = '5s'";
+const CHRONY_EVERY: Duration = Duration::from_millis(200);
+const CHRONY_PROBE_FOR: Duration = Duration::from_secs(10);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const LEASE_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const INSTALL_TIMEOUT: Duration = Duration::from_secs(15);
+const FEED_EVERY: Duration = Duration::from_secs(1);
+const LAUNCH_WAIT_LOG: Duration = Duration::from_secs(10);
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    match run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("fbx-exchange: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+struct Settings {
+    journal_url: String,
+    keys_url: String,
+    master: MasterKey,
+    bucket: String,
+    faucet: bool,
+    listen: SocketAddr,
+    seal_interval: Duration,
+    holder: String,
+    lease: Duration,
+    rate: u32,
+    peer_rate: u32,
+    feed_url: String,
+    feed_ca: Option<Vec<u8>>,
+    chronyc: String,
+    path_style: bool,
+}
+
+fn setting(name: &str) -> Result<Option<String>, String> {
+    match std::env::var(name) {
+        Ok(value) if value.trim().is_empty() => Err(format!("{name} is set but empty")),
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(format!("{name} is not Unicode")),
+    }
+}
+
+fn required(name: &str) -> Result<String, String> {
+    setting(name)?.ok_or_else(|| format!("{name} must be set"))
+}
+
+fn optional(name: &str, default: &str) -> Result<String, String> {
+    Ok(setting(name)?.unwrap_or_else(|| default.to_owned()))
+}
+
+fn number<T: std::str::FromStr>(name: &str, value: &str) -> Result<T, String> {
+    value
+        .parse()
+        .map_err(|_e| format!("{name} is not a number: {value:?}"))
+}
+
+fn positive(name: &str, value: &str) -> Result<u64, String> {
+    let n: u64 = number(name, value)?;
+    if n == 0 {
+        return Err(format!("{name} must be above 0"));
+    }
+    Ok(n)
+}
+
+fn lease_ms(value: &str) -> Result<u64, String> {
+    let ms = positive("FBX_LEASE_MS", value)?;
+    if ms < MIN_LEASE_MS {
+        return Err(format!(
+            "FBX_LEASE_MS must be at least {MIN_LEASE_MS}: a tenth of the lease, one bucket read \
+             (three eighths of it) and two journal statements (2.5 s each) must fit between two \
+             renewals"
+        ));
+    }
+    Ok(ms)
+}
+
+fn flag(name: &str) -> Result<bool, String> {
+    match optional(name, "0")?.as_str() {
+        "0" => Ok(false),
+        "1" => Ok(true),
+        other => Err(format!("{name} must be 0 or 1, not {other:?}")),
+    }
+}
+
+fn hex_bytes<const N: usize>(name: &str, s: &str) -> Result<[u8; N], String> {
+    let s = s.trim();
+    let bad = || format!("{name} is not {} hex digits", N.saturating_mul(2));
+    if s.len() != N.saturating_mul(2) || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(bad());
+    }
+    let mut out = [0; N];
+    for (i, byte) in out.iter_mut().enumerate() {
+        let at = i.saturating_mul(2);
+        let pair = s.get(at..at.saturating_add(2)).ok_or_else(bad)?;
+        *byte = u8::from_str_radix(pair, 16).map_err(|_e| bad())?;
+    }
+    Ok(out)
+}
+
+impl Settings {
+    fn from_env() -> Result<Self, String> {
+        let journal_url = required("FBX_JOURNAL_URL")?;
+        let keys_url = required("FBX_KEYS_URL")?;
+        let master_file = required("FBX_MASTER_KEY_FILE")?;
+        let master_hex = std::fs::read_to_string(&master_file)
+            .map_err(|e| format!("FBX_MASTER_KEY_FILE {master_file}: {e}"))?;
+        let master = MasterKey::from_bytes(hex_bytes("the master key", &master_hex)?);
+        if setting("FBX_GENERATION")?.is_some() {
+            return Err(
+                "FBX_GENERATION is not read: a launch draws its own generation (spec 1 Records 2)"
+                    .to_owned(),
+            );
+        }
+        let faucet = match required("FBX_ENVIRONMENT")?.as_str() {
+            "local" | "certification" => true,
+            "production" => false,
+            other => {
+                return Err(format!(
+                    "FBX_ENVIRONMENT must be local, certification or production, not {other:?}"
+                ));
+            }
+        };
+        let listen = required("FBX_LISTEN")?;
+        let interval = required("FBX_SEAL_INTERVAL_MS")?;
+        let feed_ca = match setting("FBX_FEED_CA")? {
+            Some(path) => {
+                Some(std::fs::read(&path).map_err(|e| format!("FBX_FEED_CA {path}: {e}"))?)
+            }
+            None => None,
+        };
+        Ok(Self {
+            journal_url,
+            keys_url,
+            master,
+            bucket: required("FBX_BUCKET")?,
+            faucet,
+            listen: listen
+                .parse()
+                .map_err(|_e| format!("FBX_LISTEN is not an address: {listen:?}"))?,
+            seal_interval: Duration::from_millis(number("FBX_SEAL_INTERVAL_MS", &interval)?),
+            holder: optional("FBX_HOLDER", "fbx-exchange")?,
+            lease: Duration::from_millis(lease_ms(&optional("FBX_LEASE_MS", "15000")?)?),
+            rate: u32::try_from(positive("FBX_RATE", &optional("FBX_RATE", "20")?)?)
+                .map_err(|_e| "FBX_RATE is too large".to_owned())?,
+            peer_rate: u32::try_from(positive(
+                "FBX_PEER_RATE",
+                &optional("FBX_PEER_RATE", "100")?,
+            )?)
+            .map_err(|_e| "FBX_PEER_RATE is too large".to_owned())?,
+            feed_url: optional("FBX_FEED_URL", COINBASE_TICKER)?,
+            feed_ca,
+            chronyc: optional("FBX_CHRONYC", "chronyc")?,
+            path_style: flag("FBX_S3_PATH_STYLE")?,
+        })
+    }
+}
+
+async fn probe_chronyc(chronyc: &str) -> Result<(), String> {
+    let deadline = tokio::time::Instant::now() + CHRONY_PROBE_FOR;
+    loop {
+        match read_chronyc(chronyc).await {
+            Ok(_) => return Ok(()),
+            Err(ChronyError::Broken(e)) => return Err(format!("FBX_CHRONYC {chronyc}: {e}")),
+            Err(ChronyError::Unavailable(e)) => {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(format!(
+                        "FBX_CHRONYC {chronyc}: no tracking line in 10 s: {e}"
+                    ));
+                }
+                tokio::time::sleep(CHRONY_EVERY).await;
+            }
+        }
+    }
+}
+
+async fn follow_chrony(clock: Arc<SystemClock>) {
+    let mut every = tokio::time::interval(CHRONY_EVERY);
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut failing = false;
+    loop {
+        every.tick().await;
+        match clock.refresh().await {
+            Ok(()) => {
+                if failing {
+                    eprintln!("fbx-exchange: chrony_read_ok");
+                    failing = false;
+                }
+            }
+            Err(e) => {
+                if !failing {
+                    eprintln!("fbx-exchange: chrony_read_failed: {e}");
+                    failing = true;
+                }
+            }
+        }
+    }
+}
+
+async fn follow_feed(coinbase: Coinbase, feed: Arc<FixedFeed>, clock: Arc<SystemClock>) {
+    let mut every = tokio::time::interval(FEED_EVERY);
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut failing = false;
+    loop {
+        every.tick().await;
+        let fetched = coinbase.fetch().await.map_err(|e| e.to_string());
+        let held = fetched.and_then(|quote| {
+            if feed.offer(quote, clock.now()) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "a quote that fails the reference checks: {quote:?}"
+                ))
+            }
+        });
+        match held {
+            Ok(()) => {
+                if failing {
+                    eprintln!("fbx-exchange: feed_read_ok");
+                    failing = false;
+                }
+            }
+            Err(e) => {
+                if !failing {
+                    eprintln!("fbx-exchange: feed_read_failed: {e}");
+                    failing = true;
+                }
+            }
+        }
+    }
+}
+
+async fn wait_for_trusted_clock(clock: &SystemClock) {
+    let mut since = tokio::time::Instant::now();
+    while clock.health().is_fault() {
+        if since.elapsed() >= LAUNCH_WAIT_LOG {
+            eprintln!("fbx-exchange: launch_waits_for_trusted_clock");
+            since = tokio::time::Instant::now();
+        }
+        tokio::time::sleep(CHRONY_EVERY).await;
+    }
+}
+
+async fn connect(
+    url: &str,
+    what: &'static str,
+    watched: &mut tokio::task::JoinSet<String>,
+) -> Result<tokio_postgres::Client, String> {
+    let (client, connection) =
+        tokio::time::timeout(CONNECT_TIMEOUT, tokio_postgres::connect(url, NoTls))
+            .await
+            .map_err(|_e| format!("{what}: no answer in 5 s"))?
+            .map_err(|e| format!("{what}: {e}"))?;
+    watched.spawn(async move {
+        match connection.await {
+            Ok(()) => format!("{what}: the connection closed"),
+            Err(e) => format!("{what}: the connection failed: {e}"),
+        }
+    });
+    tokio::time::timeout(CONNECT_TIMEOUT, client.batch_execute(DATABASE_LIMITS))
+        .await
+        .map_err(|_e| format!("{what}: no answer in 5 s"))?
+        .map_err(|e| format!("{what}: {e}"))?;
+    Ok(client)
+}
+
+async fn run() -> Result<(), String> {
+    let s = Settings::from_env()?;
+    if !s.listen.ip().is_loopback() {
+        return Err(format!(
+            "FBX_LISTEN {} is not a loopback address: the API is plain HTTP, served only to a \
+             front on the same machine",
+            s.listen
+        ));
+    }
+    let service = ServiceConfig {
+        seal_interval: s.seal_interval,
+    };
+    service
+        .check()
+        .map_err(|e| format!("FBX_SEAL_INTERVAL_MS: {e}"))?;
+    let mut coinbase = Coinbase::new(&s.feed_url).map_err(|e| format!("FBX_FEED_URL: {e}"))?;
+    if let Some(pem) = &s.feed_ca {
+        coinbase =
+            Coinbase::with_roots(&s.feed_url, pem).map_err(|e| format!("FBX_FEED_CA: {e}"))?;
+    }
+    probe_chronyc(&s.chronyc).await?;
+    let clock = Arc::new(SystemClock::from_chronyc(
+        s.chronyc.clone(),
+        READING_MAX_AGE,
+    ));
+    let mut watched = tokio::task::JoinSet::new();
+    let chrony = Arc::clone(&clock);
+    watched.spawn(async move {
+        follow_chrony(chrony).await;
+        "the chrony follower stopped".to_owned()
+    });
+    let feed = Arc::new(FixedFeed::new(None));
+    let (quotes, feed_clock) = (Arc::clone(&feed), Arc::clone(&clock));
+    watched.spawn(async move {
+        follow_feed(coinbase, quotes, feed_clock).await;
+        "the feed follower stopped".to_owned()
+    });
+    let s3 = s3_client(s.path_style, s.lease).await;
+    let store = SegmentStore::new(s3, &s.bucket).with_body_limit(bucket_attempt(s.lease));
+    wait_for_trusted_clock(&clock).await;
+    let mut keys_db = connect(&s.keys_url, "FBX_KEYS_URL", &mut watched).await?;
+    tokio::time::timeout(INSTALL_TIMEOUT, Keys::install(&mut keys_db))
+        .await
+        .map_err(|_e| "FBX_KEYS_URL: the key store's schema was not installed in 15 s".to_owned())?
+        .map_err(|e| format!("FBX_KEYS_URL: {e}"))?;
+    let api_journal = connect(&s.journal_url, "FBX_JOURNAL_URL", &mut watched).await?;
+    let listener = tokio::net::TcpListener::bind(s.listen)
+        .await
+        .map_err(|e| format!("FBX_LISTEN {}: {e}", s.listen))?;
+    let db = tokio::time::timeout(
+        LEASE_CONNECT_TIMEOUT,
+        JournalDb::connect(&s.journal_url, &s.holder, s.lease),
+    )
+    .await
+    .map_err(|_e| "FBX_JOURNAL_URL: the lease was not taken in 15 s".to_owned())?
+    .map_err(|e| format!("FBX_JOURNAL_URL: {e}"))?;
+    clock.check().await;
+    if clock.health().is_fault() {
+        return Err("the clock lost its trust while the lease was taken".to_owned());
+    }
+    let generation = Generation::new(rand::rng().random());
+    let writer = Writer::start(db, store, generation, clock.now())
+        .await
+        .map_err(|e| format!("the writer: {e}"))?;
+    let app = App::start(
+        writer,
+        clock,
+        feed,
+        service,
+        Keys::new(keys_db, s.master),
+        api_journal,
+        AppConfig {
+            trusted_hop: TrustedHop::Loopback,
+            requests_per_second: s.rate,
+            peer_requests_per_second: s.peer_rate,
+            faucet: s.faucet,
+        },
+    );
+    let serving = axum::serve(
+        listener,
+        app.router()
+            .into_make_service_with_connect_info::<SocketAddr>(),
+    );
+    tokio::select! {
+        served = serving => served.map_err(|e| format!("serving: {e}")),
+        cause = app.stopped() => Err(format!("the writer stopped: {cause}")),
+        ended = watched.join_next() => Err(match ended {
+            Some(Ok(why)) => why,
+            Some(Err(e)) => format!("a watched task failed: {e}"),
+            None => "no watched task is left".to_owned(),
+        }),
+    }
+}
+
+fn bucket_attempt(lease: Duration) -> Duration {
+    lease
+        .checked_div(8)
+        .unwrap_or_default()
+        .min(Duration::from_secs(3))
+}
+
+async fn s3_client(path_style: bool, lease: Duration) -> aws_sdk_s3::Client {
+    let attempt = bucket_attempt(lease);
+    let call = lease.checked_div(4).unwrap_or_default();
+    let sdk = aws_config::defaults(BehaviorVersion::latest()).load().await;
+    aws_sdk_s3::Client::from_conf(
+        aws_sdk_s3::config::Builder::from(&sdk)
+            .force_path_style(path_style)
+            .timeout_config(
+                aws_sdk_s3::config::timeout::TimeoutConfig::builder()
+                    .operation_attempt_timeout(attempt)
+                    .read_timeout(attempt)
+                    .operation_timeout(call)
+                    .build(),
+            )
+            .build(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CHRONY_EVERY, READING_MAX_AGE, connect};
+
+    #[tokio::test]
+    async fn a_session_opened_as_the_writer_role_lives_through_a_statement_past_its_role_bound() {
+        let base = std::env::var("FBX_TEST_DATABASE_URL")
+            .expect("FBX_TEST_DATABASE_URL: run `env=$(check/test_env.sh) && eval \"$env\"` first");
+        let tag: u64 = rand::random();
+        let (admin, connection) = tokio_postgres::connect(&base, tokio_postgres::NoTls)
+            .await
+            .expect("the test database");
+        tokio::spawn(connection);
+        let name = format!("fbx_main_{tag:016x}");
+        admin
+            .batch_execute(&format!("CREATE DATABASE {name}"))
+            .await
+            .expect("a database");
+        let (prefix, _) = base.rsplit_once('/').expect("a URL with a database");
+        let (mut db, connection) =
+            tokio_postgres::connect(&format!("{prefix}/{name}"), tokio_postgres::NoTls)
+                .await
+                .expect("the new database");
+        tokio::spawn(connection);
+        let role = format!("fbx_writer_{tag:016x}");
+        fbx_io::install(&mut db, &role, "pw")
+            .await
+            .expect("install");
+        let (scheme, rest) = prefix.split_once("://").expect("a URL");
+        let (_, host) = rest.split_once('@').expect("credentials");
+        let url = format!("{scheme}://{role}:pw@{host}/{name}");
+        let mut watched = tokio::task::JoinSet::new();
+        let client = connect(&url, "FBX_JOURNAL_URL", &mut watched)
+            .await
+            .expect("connected");
+        client.batch_execute("SELECT pg_sleep(2.5)").await.expect(
+            "a read the API bounds at 2.5 s is not ended by the role's 2 s transaction bound",
+        );
+        client
+            .batch_execute("SELECT 1")
+            .await
+            .expect("the session is still open");
+        assert!(
+            watched.try_join_next().is_none(),
+            "the connection did not end"
+        );
+    }
+
+    #[test]
+    fn a_reading_outlives_the_longest_gap_between_two_reads() {
+        let longest = fbx_api::CHRONY_READ_TIMEOUT * 2 + CHRONY_EVERY;
+        assert!(
+            READING_MAX_AGE > longest,
+            "a slow chronyc must not look stale: {READING_MAX_AGE:?} against {longest:?}"
+        );
+    }
+}

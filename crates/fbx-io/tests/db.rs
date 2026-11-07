@@ -645,3 +645,69 @@ async fn the_database_accepts_every_published_record_kind() {
         .expect("the second generation, every new kind in it");
     assert_eq!(second.last(), last);
 }
+
+async fn stalling_proxy(
+    to: String,
+    stalled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> std::net::SocketAddr {
+    use std::sync::atomic::Ordering;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port");
+    let addr = listener.local_addr().expect("an address");
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let Ok(server) = tokio::net::TcpStream::connect(&to).await else {
+                continue;
+            };
+            for (mut from, mut into) in [(client.into_split(), server.into_split())]
+                .into_iter()
+                .flat_map(|((cr, cw), (sr, sw))| [(cr, sw), (sr, cw)])
+            {
+                let stalled = std::sync::Arc::clone(&stalled);
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = vec![0; 64 * 1024];
+                    while let Ok(n) = from.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        while stalled.load(Ordering::SeqCst) {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                        let Some(chunk) = buf.get(..n) else { break };
+                        if into.write_all(chunk).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn a_statement_on_a_connection_that_stops_answering_fails_within_its_bound() {
+    let db = fresh().await;
+    let (scheme, rest) = db.writer_url.split_once("://").expect("a URL");
+    let (credentials, rest) = rest.split_once('@').expect("credentials");
+    let (host, database) = rest.split_once('/').expect("a database");
+    let stalled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let proxy = stalling_proxy(host.to_owned(), std::sync::Arc::clone(&stalled)).await;
+    let through = format!("{scheme}://{credentials}@{proxy}/{database}");
+    let journal = JournalDb::connect(&through, "a", Duration::from_secs(30))
+        .await
+        .expect("the lease is free");
+    stalled.store(true, std::sync::atomic::Ordering::SeqCst);
+    let started = Instant::now();
+    let answer = tokio::time::timeout(Duration::from_secs(10), journal.tail())
+        .await
+        .expect("the statement gives up on its own within 10 s");
+    assert!(answer.is_err(), "no answer is an error, not a hang");
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
+}

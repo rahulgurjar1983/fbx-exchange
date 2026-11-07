@@ -53,6 +53,8 @@ pub struct AppConfig {
     pub peer_requests_per_second: u32,
     /// The one hop whose `X-Forwarded-For` names the client.
     pub trusted_hop: TrustedHop,
+    /// Whether `POST /v1/faucet` exists: in certification only (spec 1 rule 16).
+    pub faucet: bool,
 }
 
 /// The hop that appends the client's address to `X-Forwarded-For` (spec 1 part 2, "The client's
@@ -94,6 +96,7 @@ enum Fail {
 type Mono = Arc<dyn Fn() -> Duration + Send + Sync>;
 
 struct AppState {
+    cause: Arc<Mutex<Option<String>>>,
     commands: mpsc::Sender<Command>,
     acknowledged: watch::Receiver<Option<Position>>,
     gate: watch::Receiver<Gate>,
@@ -167,15 +170,18 @@ impl App {
             mono(),
             mono().saturating_add(service.writer().lease_remaining()),
         ));
+        let cause = Arc::new(Mutex::new(None));
         tokio::spawn(run(
             service,
             rx,
             ack_tx,
             gate_tx,
             (beat_tx, Arc::clone(&mono)),
+            Arc::clone(&cause),
         ));
         Self {
             state: Arc::new(AppState {
+                cause,
                 commands,
                 acknowledged,
                 gate,
@@ -210,6 +216,19 @@ impl App {
             })
     }
 
+    /// Waits until the service task has ended: the writer stopped after a failure and answers
+    /// nothing more, so the process should exit and be started again. Gives the cause.
+    pub async fn stopped(&self) -> String {
+        let mut gate = self.state.gate.clone();
+        let _ = gate.wait_for(|g| *g == Gate::Stopped).await;
+        self.state
+            .cause
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .unwrap_or_else(|| "its lease lapsed or the service task ended".to_owned())
+    }
+
     /// Serves the routes on `listener` until it fails. The routes read each client's address
     /// from the connection, so they must be served this way, with connect info.
     ///
@@ -225,9 +244,10 @@ impl App {
         .await
     }
 
-    /// The routes, to be served with connect info as [`App::serve`] does.
+    /// The routes, to be served with connect info as [`App::serve`] does. The faucet is one only
+    /// when the config allows it.
     pub fn router(&self) -> Router {
-        Router::new()
+        let routes = Router::new()
             .route("/v1/markets", get(markets))
             .route("/v1/balance", get(balance))
             .route("/v1/orders/open", get(open_orders))
@@ -236,9 +256,13 @@ impl App {
                 "/v1/orders/{id}",
                 axum::routing::patch(modify).delete(cancel),
             )
-            .route("/v1/faucet", post(faucet))
-            .route("/v1/history", get(history))
-            .with_state(Arc::clone(&self.state))
+            .route("/v1/history", get(history));
+        let routes = if self.state.config.faucet {
+            routes.route("/v1/faucet", post(faucet))
+        } else {
+            routes
+        };
+        routes.with_state(Arc::clone(&self.state))
     }
 }
 
@@ -273,6 +297,7 @@ async fn run<C: Clock, F: Feed>(
     acked: watch::Sender<Option<Position>>,
     gate: watch::Sender<Gate>,
     (beat, mono): (watch::Sender<(Duration, Duration)>, Mono),
+    cause: Arc<Mutex<Option<String>>>,
 ) {
     let mut tick = tokio::time::interval(TICK);
     let mut pending: Vec<(Replier, Answer, bool)> = Vec::new();
@@ -286,6 +311,13 @@ async fn run<C: Clock, F: Feed>(
                     Command::Write { request, reply } => match service.handle(request).await {
                         Ok(handled) => pending.push((reply, write_answer(&handled), true)),
                         Err(refusal) => {
+                            if service.writer().is_stopped() {
+                                *cause.lock().unwrap_or_else(PoisonError::into_inner) =
+                                    Some(match &refusal {
+                                        Refusal::Failed(why) => why.clone(),
+                                        other => format!("{other:?}"),
+                                    });
+                            }
                             let _ = reply.send(Err(Fail::Refused(refusal)));
                         }
                     },
@@ -298,7 +330,8 @@ async fn run<C: Clock, F: Feed>(
                 }
             }
             _ = tick.tick(), if !stopped => {
-                if service.step().await.is_err() {
+                if let Err(e) = service.step().await {
+                    *cause.lock().unwrap_or_else(PoisonError::into_inner) = Some(e.to_string());
                     stopped = true;
                 }
             }

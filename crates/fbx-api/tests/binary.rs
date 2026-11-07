@@ -1,0 +1,1034 @@
+#![doc = "The `fbx-exchange` binary run as deployed: it reads its settings from the environment and fails without them, serves the API, reads chrony for its clock, takes Coinbase's ticker over verified TLS as the reference, and seals on its schedule (spec 1 part 2, \"The server loop\"). It writes nothing until its clock is trusted, at a launch or a restart, draws its own generation at a launch, refuses a chronyc that gives no line, a database that never answers and a setting that is empty or not Unicode, and serves the faucet only in certification (rule 16)."]
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use aws_sdk_s3::Client as S3;
+use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region};
+use aws_sdk_s3::types::{
+    DefaultRetention, ObjectLockConfiguration, ObjectLockEnabled, ObjectLockRetentionMode,
+    ObjectLockRule,
+};
+use axum::Router;
+use axum::routing::get;
+use axum_server::tls_rustls::RustlsConfig;
+use fbx_api::parse_ticker;
+use fbx_io::install;
+use fbx_journal::{Body, MAX_JSON_INT, Record, SkipReason};
+use rand::RngExt;
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::{Child, Command};
+use tokio_postgres::{Client, NoTls};
+
+const SYNCED: &str = "A9FEA97B,169.254.169.123,4,1793842916.137732219,0.000000412,0.000000150,0.000000900,-8.124,0.001,0.010,0.000022000,0.000106000,16.0,Normal";
+const UNSYNCED: &str = "00000000,,0,0.000000000,0.000000000,0.000000000,0.000000000,0.000,0.000,0.000,1.000000000,1.000000000,0.0,Not synchronised";
+const GENERATION: &str = "6f1c3e2a9b8d4f7e0a1b2c3d4e5f6071";
+
+fn env(name: &str) -> String {
+    std::env::var(name).unwrap_or_else(|_| {
+        panic!("{name} must be set: run `env=$(check/test_env.sh) && eval \"$env\"` first")
+    })
+}
+
+async fn connect(url: &str) -> Client {
+    let (client, connection) = tokio_postgres::connect(url, NoTls)
+        .await
+        .expect("PostgreSQL accepts the connection");
+    tokio::spawn(connection);
+    client
+}
+
+async fn database(tag: u64, what: &str) -> String {
+    let base = env("FBX_TEST_DATABASE_URL");
+    let root = connect(&base).await;
+    let name = format!("fbx_{what}_{tag:016x}");
+    root.batch_execute(&format!("CREATE DATABASE {name}"))
+        .await
+        .expect("a test database");
+    let (prefix, _) = base.rsplit_once('/').expect("a URL with a database");
+    format!("{prefix}/{name}")
+}
+
+fn with_role(url: &str, role: &str, password: &str) -> String {
+    let (scheme, rest) = url.split_once("://").expect("a URL");
+    let (_, host) = rest.split_once('@').expect("credentials");
+    format!("{scheme}://{role}:{password}@{host}")
+}
+
+async fn bucket(tag: u64) -> String {
+    let s3 = S3::from_conf(
+        aws_sdk_s3::Config::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .endpoint_url(env("FBX_TEST_S3_ENDPOINT"))
+            .region(Region::new("us-east-1"))
+            .credentials_provider(Credentials::new(
+                env("FBX_TEST_S3_ACCESS_KEY"),
+                env("FBX_TEST_S3_SECRET_KEY"),
+                None,
+                None,
+                "test",
+            ))
+            .force_path_style(true)
+            .build(),
+    );
+    let name = format!("fbx-bin-{tag:016x}");
+    s3.create_bucket()
+        .bucket(&name)
+        .object_lock_enabled_for_bucket(true)
+        .send()
+        .await
+        .expect("a bucket");
+    s3.put_object_lock_configuration()
+        .bucket(&name)
+        .object_lock_configuration(
+            ObjectLockConfiguration::builder()
+                .object_lock_enabled(ObjectLockEnabled::Enabled)
+                .rule(
+                    ObjectLockRule::builder()
+                        .default_retention(
+                            DefaultRetention::builder()
+                                .mode(ObjectLockRetentionMode::Compliance)
+                                .days(1)
+                                .build(),
+                        )
+                        .build(),
+                )
+                .build(),
+        )
+        .send()
+        .await
+        .expect("retention");
+    name
+}
+
+fn ticker_now() -> String {
+    let time = OffsetDateTime::now_utc()
+        .format(&Rfc3339)
+        .expect("an RFC 3339 time");
+    format!("{{\"ask\":\"80665.16\",\"bid\":\"80617.64\",\"time\":\"{time}\"}}")
+}
+
+async fn feed() -> (String, String) {
+    let ca =
+        rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).expect("a certificate");
+    let cert = ca.cert.pem();
+    let config = RustlsConfig::from_pem(
+        cert.clone().into_bytes(),
+        ca.signing_key.serialize_pem().into_bytes(),
+    )
+    .await
+    .expect("a TLS config");
+    let app = Router::new().route("/products/BTC-USDT/ticker", get(|| async { ticker_now() }));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+    listener
+        .set_nonblocking(true)
+        .expect("tokio takes a non-blocking listener");
+    let port = listener.local_addr().expect("an address").port();
+    let server = axum_server::from_tcp_rustls(listener, config).expect("a server");
+    tokio::spawn(async move { server.serve(app.into_make_service()).await });
+    (
+        format!("https://localhost:{port}/products/BTC-USDT/ticker"),
+        cert,
+    )
+}
+
+fn write(dir: &Path, name: &str, contents: &str) -> PathBuf {
+    let path = dir.join(name);
+    std::fs::write(&path, contents).expect("a file");
+    path
+}
+
+fn chronyc(dir: &Path, line: &str) -> PathBuf {
+    write(dir, "tracking", &format!("{line}\n"));
+    write(dir, "mode", "answer\n");
+    write(dir, "exit", "0\n");
+    let program = dir.join("chronyc");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/chronyc");
+    std::os::unix::fs::symlink(fixture, &program).expect("a link to the fixture");
+    program
+}
+
+fn free_port() -> SocketAddr {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .expect("a port")
+        .local_addr()
+        .expect("an address")
+}
+
+struct Exchange {
+    child: Child,
+    addr: SocketAddr,
+    journal_url: String,
+    role: String,
+    dir: tempfile::TempDir,
+    settings: Vec<(String, String)>,
+}
+
+async fn exchange(tracking: &str) -> Exchange {
+    exchange_with(tracking, &[]).await
+}
+
+async fn exchange_with(tracking: &str, overrides: &[(&str, &str)]) -> Exchange {
+    exchange_without(tracking, overrides, &[]).await
+}
+
+fn spawn(settings: &[(String, String)]) -> Child {
+    Command::new(env!("CARGO_BIN_EXE_fbx-exchange"))
+        .env_clear()
+        .envs(settings.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("the binary starts")
+}
+
+async fn exchange_without(
+    tracking: &str,
+    overrides: &[(&str, &str)],
+    removed: &[&str],
+) -> Exchange {
+    let tag: u64 = rand::rng().random();
+    let journal_admin = database(tag, "journal").await;
+    let mut admin = connect(&journal_admin).await;
+    let role = format!("fbx_writer_{tag:016x}");
+    let password = format!("pw{tag:016x}");
+    install(&mut admin, &role, &password)
+        .await
+        .expect("install");
+    let journal_url = with_role(&journal_admin, &role, &password);
+    let keys_url = database(tag, "identity").await;
+    let bucket = bucket(tag).await;
+    let (feed_url, ca) = feed().await;
+    let dir = tempfile::tempdir().expect("a directory");
+    let master = write(dir.path(), "master.key", &"ab".repeat(32));
+    let ca = write(dir.path(), "feed-ca.pem", &ca);
+    let chronyc = chronyc(dir.path(), tracking);
+    let addr = free_port();
+    let path = |p: &Path| p.display().to_string();
+    let mut settings: Vec<(String, String)> = [
+        ("FBX_JOURNAL_URL", journal_url.clone()),
+        ("FBX_KEYS_URL", keys_url),
+        ("FBX_MASTER_KEY_FILE", path(&master)),
+        ("FBX_BUCKET", bucket),
+        ("FBX_ENVIRONMENT", "certification".to_owned()),
+        ("FBX_LISTEN", addr.to_string()),
+        ("FBX_SEAL_INTERVAL_MS", "1000".to_owned()),
+        ("FBX_FEED_URL", feed_url),
+        ("FBX_FEED_CA", path(&ca)),
+        ("FBX_CHRONYC", path(&chronyc)),
+        ("FBX_S3_PATH_STYLE", "1".to_owned()),
+        ("AWS_ENDPOINT_URL", env("FBX_TEST_S3_ENDPOINT")),
+        ("AWS_ACCESS_KEY_ID", env("FBX_TEST_S3_ACCESS_KEY")),
+        ("AWS_SECRET_ACCESS_KEY", env("FBX_TEST_S3_SECRET_KEY")),
+        ("AWS_REGION", "us-east-1".to_owned()),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_owned(), v))
+    .collect();
+    for (name, value) in overrides {
+        settings.retain(|(k, _)| k != name);
+        settings.push(((*name).to_owned(), (*value).to_owned()));
+    }
+    settings.retain(|(k, _)| !removed.contains(&k.as_str()));
+    Exchange {
+        child: spawn(&settings),
+        addr,
+        journal_url,
+        role,
+        dir,
+        settings,
+    }
+}
+
+async fn get_markets(addr: SocketAddr) -> Option<u16> {
+    let mut stream = tokio::net::TcpStream::connect(addr).await.ok()?;
+    stream
+        .write_all(b"GET /v1/markets HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .ok()?;
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).await.ok()?;
+    let text = String::from_utf8_lossy(&answer);
+    text.split_whitespace().nth(1)?.parse().ok()
+}
+
+impl Exchange {
+    async fn start_again(&mut self, tracking: &str) {
+        tokio::time::sleep(Duration::from_millis(10500)).await;
+        self.set_tracking(tracking);
+        self.child = spawn(&self.settings);
+    }
+
+    async fn exit(&mut self) -> String {
+        let exit = tokio::time::timeout(Duration::from_secs(30), self.child.wait())
+            .await
+            .expect("it exits within 30 s")
+            .expect("an exit status");
+        assert!(!exit.success());
+        let mut stderr = String::new();
+        self.child
+            .stderr
+            .take()
+            .expect("stderr")
+            .read_to_string(&mut stderr)
+            .await
+            .expect("stderr reads");
+        stderr
+    }
+
+    async fn post_faucet(&self) -> Option<u16> {
+        let mut stream = tokio::net::TcpStream::connect(self.addr).await.ok()?;
+        stream
+            .write_all(
+                b"POST /v1/faucet HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .ok()?;
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer).await.ok()?;
+        let text = String::from_utf8_lossy(&answer);
+        text.split_whitespace().nth(1)?.parse().ok()
+    }
+
+    async fn serving(&mut self) {
+        for _ in 0..300 {
+            if let Some(status) = get_markets(self.addr).await {
+                assert_eq!(status, 200, "the markets route answers");
+                return;
+            }
+            if let Ok(Some(exit)) = self.child.try_wait() {
+                panic!("the binary exited: {exit}");
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("the binary never served");
+    }
+
+    fn set_tracking(&self, line: &str) {
+        write(self.dir.path(), "tracking", &format!("{line}\n"));
+        write(self.dir.path(), "mode", "answer\n");
+    }
+
+    fn hang_chrony(&self) {
+        write(self.dir.path(), "mode", "hang\n");
+    }
+
+    async fn wait_for<F: Fn(&[Record]) -> bool>(&self, what: &str, ok: F) -> Vec<Record> {
+        for _ in 0..100 {
+            let records = self.records().await;
+            if ok(&records) {
+                return records;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("not within 10 s: {what}");
+    }
+
+    async fn records(&self) -> Vec<Record> {
+        connect(&self.journal_url)
+            .await
+            .query("SELECT line FROM journal ORDER BY seq", &[])
+            .await
+            .expect("the journal")
+            .iter()
+            .map(|row| Record::parse_line(row.get(0)).expect("a record"))
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn the_binary_seals_on_its_clock_with_coinbase_as_the_reference() {
+    let mut x = exchange(SYNCED).await;
+    x.serving().await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let records = x.records().await;
+    let mid = parse_ticker(ticker_now().as_bytes())
+        .expect("the served ticker parses")
+        .mid;
+    let references: Vec<_> = records
+        .iter()
+        .filter_map(|r| match &r.body {
+            Body::Seal { reference, .. } => Some(*reference),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        references.len() >= 2,
+        "a seal each second: {} seals",
+        references.len()
+    );
+    assert!(references.iter().all(|r| *r == Some(mid)), "{references:?}");
+    assert!(
+        !records.iter().any(|r| matches!(
+            r.body,
+            Body::SealSkipped { reason, .. } if reason != SkipReason::Late
+        )),
+        "nothing skipped for the clock or records on a synced clock"
+    );
+}
+
+#[tokio::test]
+async fn a_new_journal_is_launched_only_once_chrony_is_trusted() {
+    let mut x = exchange(UNSYNCED).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(
+        x.records().await.is_empty(),
+        "no launch on an untrusted clock"
+    );
+    assert_eq!(get_markets(x.addr).await, None, "not serving yet");
+    assert!(
+        x.child.try_wait().expect("the child").is_none(),
+        "it waits, it does not exit"
+    );
+    x.set_tracking(SYNCED);
+    x.serving().await;
+    let records = x
+        .wait_for("a seal", |r| {
+            r.iter().any(|rec| matches!(rec.body, Body::Seal { .. }))
+        })
+        .await;
+    assert!(matches!(records[0].body, Body::Launch { .. }));
+}
+
+#[tokio::test]
+async fn a_hung_chrony_is_a_fault_the_journal_shows_and_sealing_resumes_after_it() {
+    let mut x = exchange(SYNCED).await;
+    x.serving().await;
+    x.wait_for("a seal", |r| {
+        r.iter().any(|rec| matches!(rec.body, Body::Seal { .. }))
+    })
+    .await;
+    let hung_at = x
+        .records()
+        .await
+        .last()
+        .map(|rec| rec.position.seq())
+        .expect("records");
+    x.hang_chrony();
+    let records = x
+        .wait_for("a fault sample with no error bound after the hang", |r| {
+            r.iter().any(|rec| {
+                rec.position.seq() > hung_at
+                    && matches!(rec.body, Body::ClockSample { error_ns, .. } if error_ns == MAX_JSON_INT)
+            })
+        })
+        .await;
+    let fault_at = records
+        .iter()
+        .find(|rec| {
+            rec.position.seq() > hung_at
+                && matches!(rec.body, Body::ClockSample { error_ns, .. } if error_ns == MAX_JSON_INT)
+        })
+        .map(|rec| rec.position.seq())
+        .expect("the fault sample");
+    x.wait_for("a time skipped for the clock during the hang", |r| {
+        r.iter().any(|rec| {
+            rec.position.seq() > fault_at
+                && matches!(
+                    rec.body,
+                    Body::SealSkipped {
+                        reason: SkipReason::Clock,
+                        ..
+                    }
+                )
+        })
+    })
+    .await;
+    let skipped_at = x
+        .records()
+        .await
+        .last()
+        .map(|rec| rec.position.seq())
+        .expect("records");
+    x.set_tracking(SYNCED);
+    x.wait_for("a seal after the fault", |r| {
+        r.iter()
+            .any(|rec| matches!(rec.body, Body::Seal { .. }) && rec.position.seq() > skipped_at)
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_writer_that_loses_its_database_stops_the_process() {
+    let mut x = exchange(SYNCED).await;
+    x.serving().await;
+    let base = env("FBX_TEST_DATABASE_URL");
+    connect(&base)
+        .await
+        .execute(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1",
+            &[&x.role],
+        )
+        .await
+        .expect("the writer's sessions end");
+    let stderr = x.exit().await;
+    assert!(
+        stderr.contains("the writer stopped: ") || stderr.contains("FBX_JOURNAL_URL: "),
+        "the process names the lost database: {stderr}"
+    );
+    assert!(
+        !stderr.contains("its lease lapsed or the service task ended"),
+        "the cause is the database's, not the fallback: {stderr}"
+    );
+}
+
+#[tokio::test]
+async fn plain_http_on_a_public_interface_is_refused() {
+    let port = free_port().port();
+    let listen = format!("0.0.0.0:{port}");
+    let mut x = exchange_with(SYNCED, &[("FBX_LISTEN", &listen)]).await;
+    let exit = tokio::time::timeout(Duration::from_secs(10), x.child.wait())
+        .await
+        .expect("it exits")
+        .expect("an exit status");
+    assert!(!exit.success());
+    let mut stderr = String::new();
+    x.child
+        .stderr
+        .take()
+        .expect("stderr")
+        .read_to_string(&mut stderr)
+        .await
+        .expect("stderr reads");
+    assert!(stderr.contains("loopback"), "{stderr}");
+}
+
+#[tokio::test]
+async fn a_setting_that_cannot_work_is_refused_at_start() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let not_pem = write(dir.path(), "not.pem", "not a certificate\n");
+    let not_pem = not_pem.display().to_string();
+    for (name, value) in [
+        ("FBX_RATE", "0"),
+        ("FBX_LEASE_MS", "0"),
+        ("FBX_LEASE_MS", "9999"),
+        ("FBX_S3_PATH_STYLE", "true"),
+        ("FBX_BUCKET", ""),
+        ("FBX_HOLDER", " "),
+        ("FBX_FEED_CA", not_pem.as_str()),
+        ("FBX_GENERATION", GENERATION),
+    ] {
+        let mut x = exchange_with(SYNCED, &[(name, value)]).await;
+        let exit = tokio::time::timeout(Duration::from_secs(10), x.child.wait())
+            .await
+            .expect("it exits")
+            .expect("an exit status");
+        assert!(!exit.success(), "{name}={value:?}");
+        let mut stderr = String::new();
+        x.child
+            .stderr
+            .take()
+            .expect("stderr")
+            .read_to_string(&mut stderr)
+            .await
+            .expect("stderr reads");
+        assert!(stderr.contains(name), "{name}: {stderr}");
+    }
+}
+
+#[tokio::test]
+async fn the_binary_fails_without_its_settings() {
+    let output = Command::new(env!("CARGO_BIN_EXE_fbx-exchange"))
+        .env_clear()
+        .output()
+        .await
+        .expect("the binary runs");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("FBX_JOURNAL_URL"), "{stderr}");
+}
+
+#[tokio::test]
+async fn a_launch_that_waits_longer_than_its_lease_for_a_trusted_clock_still_starts() {
+    let mut x = exchange_with(UNSYNCED, &[("FBX_LEASE_MS", "10000")]).await;
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    x.set_tracking(SYNCED);
+    x.serving().await;
+    x.wait_for("a seal", |r| {
+        r.iter().any(|rec| matches!(rec.body, Body::Seal { .. }))
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_restart_on_an_untrusted_clock_writes_nothing_until_the_clock_is_trusted() {
+    let mut x = exchange_with(SYNCED, &[("FBX_LEASE_MS", "10000")]).await;
+    x.serving().await;
+    x.wait_for("a seal", |r| {
+        r.iter().any(|rec| matches!(rec.body, Body::Seal { .. }))
+    })
+    .await;
+    x.child.kill().await.expect("the first process stops");
+    let before = x.records().await.len();
+    x.start_again(UNSYNCED).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        x.records().await.len(),
+        before,
+        "nothing journaled on an untrusted clock"
+    );
+    assert_eq!(get_markets(x.addr).await, None, "not serving yet");
+    x.set_tracking(SYNCED);
+    x.serving().await;
+}
+
+#[tokio::test]
+async fn a_launch_with_no_generation_given_draws_a_new_one() {
+    let mut generations = Vec::new();
+    for _ in 0..2 {
+        let mut x = exchange(SYNCED).await;
+        x.serving().await;
+        let first = x
+            .wait_for("the launch", |r| !r.is_empty())
+            .await
+            .first()
+            .map(|rec| rec.position.generation())
+            .expect("a record");
+        generations.push(first);
+    }
+    assert_ne!(generations[0], generations[1], "{generations:?}");
+}
+
+#[tokio::test]
+async fn a_chronyc_that_cannot_run_is_refused_at_start() {
+    let mut x = exchange_with(SYNCED, &[("FBX_CHRONYC", "/nonexistent/chronyc")]).await;
+    let stderr = x.exit().await;
+    assert!(stderr.contains("FBX_CHRONYC"), "{stderr}");
+}
+
+#[tokio::test]
+async fn the_environment_must_be_named_and_production_has_no_faucet() {
+    for (removed, value) in [(true, ""), (false, "staging")] {
+        let mut x = if removed {
+            exchange_without(SYNCED, &[], &["FBX_ENVIRONMENT"]).await
+        } else {
+            exchange_with(SYNCED, &[("FBX_ENVIRONMENT", value)]).await
+        };
+        let stderr = x.exit().await;
+        assert!(stderr.contains("FBX_ENVIRONMENT"), "{value:?}: {stderr}");
+    }
+    let mut certification = exchange(SYNCED).await;
+    certification.serving().await;
+    assert_eq!(certification.post_faucet().await, Some(401));
+    let mut local = exchange_with(SYNCED, &[("FBX_ENVIRONMENT", "local")]).await;
+    local.serving().await;
+    assert_eq!(local.post_faucet().await, Some(401), "local has the faucet");
+    let mut production = exchange_with(SYNCED, &[("FBX_ENVIRONMENT", "production")]).await;
+    production.serving().await;
+    assert_eq!(
+        production.post_faucet().await,
+        Some(404),
+        "no faucet in production"
+    );
+}
+
+#[tokio::test]
+async fn a_setting_that_is_not_unicode_is_refused_not_defaulted() {
+    use std::os::unix::ffi::OsStrExt;
+    let mut x = exchange(SYNCED).await;
+    x.child.kill().await.expect("the first process stops");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_fbx-exchange"))
+        .env_clear()
+        .envs(x.settings.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .env("FBX_LEASE_MS", std::ffi::OsStr::from_bytes(b"\xff"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("the binary starts");
+    let exit = tokio::time::timeout(Duration::from_secs(10), child.wait())
+        .await
+        .expect("it exits")
+        .expect("an exit status");
+    assert!(!exit.success());
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .expect("stderr")
+        .read_to_string(&mut stderr)
+        .await
+        .expect("stderr reads");
+    assert!(stderr.contains("FBX_LEASE_MS"), "{stderr}");
+}
+
+async fn silent_server() -> SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port");
+    let addr = listener.local_addr().expect("an address");
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            held.push(stream);
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn a_database_that_never_answers_is_named_and_refused() {
+    for name in ["FBX_KEYS_URL", "FBX_JOURNAL_URL"] {
+        let addr = silent_server().await;
+        let url = format!("postgres://u:p@{addr}/db");
+        let mut x = exchange_with(SYNCED, &[(name, url.as_str())]).await;
+        let stderr = x.exit().await;
+        assert!(stderr.contains(name), "{name}: {stderr}");
+    }
+}
+
+#[tokio::test]
+async fn a_chronyc_that_never_answers_with_a_line_is_refused_at_start() {
+    let mut x = exchange(SYNCED).await;
+    x.child.kill().await.expect("the first process stops");
+    write(x.dir.path(), "exit", "1\n");
+    x.child = spawn(&x.settings);
+    let stderr = x.exit().await;
+    assert!(stderr.contains("FBX_CHRONYC"), "{stderr}");
+}
+
+fn setting(x: &Exchange, name: &str) -> String {
+    x.settings
+        .iter()
+        .find(|(k, _)| k == name)
+        .map(|(_, v)| v.clone())
+        .expect("the setting")
+}
+
+#[tokio::test]
+async fn a_bucket_that_never_answers_is_a_records_outage_the_loop_journals() {
+    let silent = silent_server().await;
+    let endpoint = format!("http://{silent}");
+    let mut x = exchange_with(SYNCED, &[("AWS_ENDPOINT_URL", endpoint.as_str())]).await;
+    x.serving().await;
+    for _ in 0..300 {
+        if x.records().await.iter().any(|rec| {
+            matches!(
+                rec.body,
+                Body::SealSkipped {
+                    reason: SkipReason::Records,
+                    ..
+                }
+            )
+        }) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("no records outage journaled in 30 s: a stalled bucket call wedged the loop");
+}
+
+#[tokio::test]
+async fn a_keys_database_that_holds_a_lock_is_named_and_refused() {
+    let mut x = exchange(SYNCED).await;
+    x.serving().await;
+    x.child.kill().await.expect("the first process stops");
+    let holder = connect(&setting(&x, "FBX_KEYS_URL")).await;
+    holder
+        .batch_execute("BEGIN; LOCK TABLE refinery_schema_history IN ACCESS EXCLUSIVE MODE")
+        .await
+        .expect("the lock is held");
+    x.child = spawn(&x.settings);
+    let stderr = x.exit().await;
+    assert!(stderr.contains("FBX_KEYS_URL"), "{stderr}");
+    drop(holder);
+}
+
+#[tokio::test]
+async fn a_chronyc_that_answers_slowly_is_no_clock_fault() {
+    let mut x = exchange(SYNCED).await;
+    x.serving().await;
+    let from = x
+        .wait_for("a seal", |r| {
+            r.iter().any(|rec| matches!(rec.body, Body::Seal { .. }))
+        })
+        .await
+        .last()
+        .map(|rec| rec.position.seq())
+        .expect("records");
+    write(x.dir.path(), "mode", "slow\n");
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let after: Vec<Body> = x
+        .records()
+        .await
+        .into_iter()
+        .filter(|rec| rec.position.seq() > from)
+        .map(|rec| rec.body)
+        .collect();
+    assert!(
+        after
+            .iter()
+            .filter(|b| matches!(b, Body::Seal { .. }))
+            .count()
+            >= 3,
+        "it keeps sealing: {after:?}"
+    );
+    assert!(
+        !after.iter().any(|b| matches!(
+            b,
+            Body::SealSkipped {
+                reason: SkipReason::Clock,
+                ..
+            } | Body::ClockSample {
+                error_ns: MAX_JSON_INT,
+                ..
+            }
+        )),
+        "a 320 ms read, inside the 500 ms bound, is not a fault: {after:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_clock_that_loses_trust_while_the_lease_is_taken_stops_the_start() {
+    let mut x = exchange_with(SYNCED, &[("FBX_LEASE_MS", "10000")]).await;
+    x.serving().await;
+    x.child.kill().await.expect("the first process stops");
+    tokio::time::sleep(Duration::from_millis(10500)).await;
+    let base = env("FBX_TEST_DATABASE_URL");
+    let (prefix, _) = base.rsplit_once('/').expect("a URL with a database");
+    let (_, name) = x
+        .journal_url
+        .rsplit_once('/')
+        .expect("a URL with a database");
+    let holder = connect(&format!("{prefix}/{name}")).await;
+    holder
+        .batch_execute("BEGIN; SELECT * FROM public.lease WHERE id = 1 FOR UPDATE")
+        .await
+        .expect("the lease row is locked, as an in-flight writer would");
+    x.child = spawn(&x.settings);
+    let watch = connect(&base).await;
+    let mut waiting = false;
+    for _ in 0..500 {
+        let n: i64 = watch
+            .query_one(
+                "SELECT count(*) FROM pg_stat_activity WHERE usename = $1 AND query LIKE '%fbx_acquire%'",
+                &[&x.role],
+            )
+            .await
+            .expect("pg_stat_activity")
+            .get(0);
+        if n > 0 {
+            waiting = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(waiting, "the second process waits for the lease");
+    x.set_tracking(UNSYNCED);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    holder
+        .batch_execute("COMMIT")
+        .await
+        .expect("the lock is released");
+    let stderr = x.exit().await;
+    assert!(stderr.contains("lost its trust"), "{stderr}");
+}
+
+async fn trickling_bucket() -> SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port");
+    let addr = listener.local_addr().expect("an address");
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut request = Vec::new();
+            let mut buf = [0; 4096];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => request.extend_from_slice(buf.get(..n).unwrap_or_default()),
+                }
+            }
+            tokio::spawn(async move {
+                if stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 100000\r\n\r\n",
+                    )
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                loop {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    if stream.write_all(b"x").await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn a_bucket_whose_answer_trickles_after_its_headers_stops_the_start() {
+    let mut x = exchange_with(SYNCED, &[("FBX_LEASE_MS", "10000")]).await;
+    x.serving().await;
+    x.wait_for("an archived seal", |r| {
+        r.iter()
+            .filter(|rec| matches!(rec.body, Body::Seal { .. }))
+            .count()
+            >= 2
+    })
+    .await;
+    x.child.kill().await.expect("the first process stops");
+    tokio::time::sleep(Duration::from_millis(10500)).await;
+    let trickling = format!("http://{}", trickling_bucket().await);
+    x.settings.retain(|(k, _)| k != "AWS_ENDPOINT_URL");
+    x.settings.push(("AWS_ENDPOINT_URL".to_owned(), trickling));
+    x.child = spawn(&x.settings);
+    let stderr = x.exit().await;
+    assert!(stderr.contains("the writer"), "{stderr}");
+}
+
+#[tokio::test]
+async fn a_lost_key_store_connection_stops_the_process_naming_it() {
+    let mut x = exchange(SYNCED).await;
+    x.serving().await;
+    let keys = setting(&x, "FBX_KEYS_URL");
+    let (_, database) = keys.rsplit_once('/').expect("a database");
+    connect(&env("FBX_TEST_DATABASE_URL"))
+        .await
+        .execute(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1",
+            &[&database],
+        )
+        .await
+        .expect("the key store's sessions end");
+    let stderr = x.exit().await;
+    assert!(stderr.contains("FBX_KEYS_URL"), "{stderr}");
+}
+
+async fn falls_silent_after(upstream: String, answers: usize) -> SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port");
+    let addr = listener.local_addr().expect("an address");
+    tokio::spawn(async move {
+        while let Ok((inbound, _)) = listener.accept().await {
+            let upstream = upstream.clone();
+            tokio::spawn(async move {
+                let Ok(out) = tokio::net::TcpStream::connect(upstream).await else {
+                    return;
+                };
+                let (mut from_client, mut to_client) = inbound.into_split();
+                let (mut from_server, mut to_server) = out.into_split();
+                let silent = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let hushed = std::sync::Arc::clone(&silent);
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 8192];
+                    while let Ok(n) = from_client.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        if !hushed.load(std::sync::atomic::Ordering::SeqCst)
+                            && to_server.write_all(&buf[..n]).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                    std::future::pending::<()>().await;
+                });
+                let (mut frames, mut ready, mut buf) = (Vec::new(), 0, [0_u8; 8192]);
+                while let Ok(n) = from_server.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    frames.extend_from_slice(&buf[..n]);
+                    while frames.len() >= 5 {
+                        let len = u32::from_be_bytes([frames[1], frames[2], frames[3], frames[4]]);
+                        let whole = usize::try_from(len).expect("a length") + 1;
+                        if frames.len() < whole {
+                            break;
+                        }
+                        if frames[0] == b'Z' {
+                            ready += 1;
+                            if ready >= answers {
+                                silent.store(true, std::sync::atomic::Ordering::SeqCst);
+                            }
+                        }
+                        frames.drain(..whole);
+                    }
+                    if to_client.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+                std::future::pending::<()>().await;
+            });
+        }
+    });
+    addr
+}
+
+fn through(url: &str, proxy: SocketAddr) -> String {
+    let (head, rest) = url.rsplit_once('@').expect("credentials");
+    let (_, database) = rest.split_once('/').expect("a database");
+    format!("{head}@{proxy}/{database}")
+}
+
+fn host_port(url: &str) -> String {
+    let (_, rest) = url.rsplit_once('@').expect("credentials");
+    rest.split_once('/').expect("a database").0.to_owned()
+}
+
+#[tokio::test]
+async fn a_database_that_falls_silent_after_its_handshake_stops_the_start_naming_it() {
+    for (name, answers) in [
+        ("FBX_KEYS_URL", 1),
+        ("FBX_KEYS_URL", 2),
+        ("FBX_JOURNAL_URL", 1),
+        ("FBX_JOURNAL_URL", 2),
+    ] {
+        let tag: u64 = rand::rng().random();
+        let real = database(tag, "silent").await;
+        let proxy = falls_silent_after(host_port(&real), answers).await;
+        let url = through(&real, proxy);
+        let started = std::time::Instant::now();
+        let mut x = exchange_with(SYNCED, &[(name, url.as_str())]).await;
+        let stderr = x.exit().await;
+        assert!(stderr.contains(name), "{name} after {answers}: {stderr}");
+        assert!(
+            started.elapsed() < Duration::from_secs(25),
+            "{name} after {answers}: {:?}",
+            started.elapsed()
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_server_that_cannot_listen_takes_no_lease_and_writes_nothing() {
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+    let listen = taken.local_addr().expect("an address").to_string();
+    let mut x = exchange_with(SYNCED, &[("FBX_LISTEN", listen.as_str())]).await;
+    let stderr = x.exit().await;
+    assert!(stderr.contains("FBX_LISTEN"), "{stderr}");
+    let (_, rest) = x.journal_url.rsplit_once('@').expect("credentials");
+    let (_, database) = rest.split_once('/').expect("a database");
+    let (prefix, _) = env("FBX_TEST_DATABASE_URL")
+        .rsplit_once('/')
+        .map(|(p, d)| (p.to_owned(), d.to_owned()))
+        .expect("a URL with a database");
+    let admin = connect(&format!("{prefix}/{database}")).await;
+    let lease = admin
+        .query_one("SELECT epoch, holder FROM lease", &[])
+        .await
+        .expect("the lease row");
+    assert_eq!(
+        (lease.get::<_, i64>(0), lease.get::<_, String>(1)),
+        (0, String::new()),
+        "a process that cannot serve never takes the lease"
+    );
+    let records: i64 = admin
+        .query_one("SELECT count(*) FROM journal", &[])
+        .await
+        .expect("a count")
+        .get(0);
+    assert_eq!(records, 0, "nor writes a launch");
+    drop(taken);
+}

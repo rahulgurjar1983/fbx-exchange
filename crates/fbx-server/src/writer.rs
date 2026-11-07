@@ -108,7 +108,7 @@ impl Writer {
         generation: Generation,
         now: UtcMicros,
     ) -> Result<Self, WriterError> {
-        Self::begin(db, store, generation, now, true).await
+        Box::pin(Self::begin(db, store, generation, now, true)).await
     }
 
     /// Starts as [`Writer::start`] does but replays the whole journal from the launch, using no
@@ -125,7 +125,7 @@ impl Writer {
         generation: Generation,
         now: UtcMicros,
     ) -> Result<Self, WriterError> {
-        Self::begin(db, store, generation, now, false).await
+        Box::pin(Self::begin(db, store, generation, now, false)).await
     }
 
     async fn begin(
@@ -138,7 +138,7 @@ impl Writer {
         db.renew().await?;
         let renewed = Instant::now();
         let restored = if use_snapshots {
-            snapshot::restore(&db, &store).await?
+            snapshot::restore(&mut db, &store).await?
         } else {
             snapshot::Restored {
                 from: None,
@@ -163,7 +163,8 @@ impl Writer {
                 (None, chain, book)
             }
         };
-        let archiver = Archiver::reconcile(&db, &store).await?;
+        db.renew().await?;
+        let archiver = Archiver::reconcile(&mut db, &store).await?;
         let mut writer = Self {
             db,
             store,

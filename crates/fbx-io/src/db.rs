@@ -24,6 +24,16 @@ pub const ACQUIRE_TIMEOUT: &str = "8s";
 
 /// How long a takeover waits for blocking writer transactions before ending them.
 pub const BLOCKER_GRACE: Duration = Duration::from_secs(5);
+/// How long the writer waits for any one journal statement before it gives up: a little over
+/// the writer role's 2 s server bound, so a connection that stops answering is an error rather
+/// than a wait as long as the kernel's.
+pub const STATEMENT_BOUND: Duration = Duration::from_millis(2500);
+
+async fn bounded<T>(work: impl Future<Output = Result<T, IoError>>) -> Result<T, IoError> {
+    tokio::time::timeout(STATEMENT_BOUND, work)
+        .await
+        .unwrap_or_else(|_e| Err(IoError::unanswered()))
+}
 
 /// Creates the schema and the writer role in the database `admin` is connected to.
 ///
@@ -146,11 +156,14 @@ impl JournalDb {
     ///
     /// Fails with [`IoError::is_fenced`] if the lease has expired or been taken over.
     pub async fn renew(&mut self) -> Result<(), IoError> {
-        self.client
-            .execute("SELECT fbx_renew($1, $2)", &[&self.epoch, &self.ttl_ms])
-            .await
-            .map_err(IoError::from_database)?;
-        Ok(())
+        bounded(async {
+            self.client
+                .execute("SELECT fbx_renew($1, $2)", &[&self.epoch, &self.ttl_ms])
+                .await
+                .map_err(IoError::from_database)?;
+            Ok(())
+        })
+        .await
     }
 
     /// Writes records at the end of the journal in one transaction, under the lease.
@@ -162,15 +175,18 @@ impl JournalDb {
     /// hash, keeps its generation (a recovery starts a new one from the tail), and an empty
     /// journal starts with the launch record.
     pub async fn append(&mut self, records: &[Record]) -> Result<(), IoError> {
-        let lines = records
-            .iter()
-            .map(Record::to_line)
-            .collect::<Result<Vec<_>, _>>()?;
-        self.client
-            .execute("SELECT fbx_append($1, $2)", &[&self.epoch, &lines])
-            .await
-            .map_err(IoError::from_database)?;
-        Ok(())
+        bounded(async {
+            let lines = records
+                .iter()
+                .map(Record::to_line)
+                .collect::<Result<Vec<_>, _>>()?;
+            self.client
+                .execute("SELECT fbx_append($1, $2)", &[&self.epoch, &lines])
+                .await
+                .map_err(IoError::from_database)?;
+            Ok(())
+        })
+        .await
     }
 
     /// The journal's last record, or `None` if it is empty.
@@ -179,7 +195,7 @@ impl JournalDb {
     ///
     /// Fails on a database error or a malformed row.
     pub async fn tail(&self) -> Result<Option<Checkpoint>, IoError> {
-        tail(&self.client).await
+        bounded(async { tail(&self.client).await }).await
     }
 
     /// Defines the segment of records `first` to `last` under the lease, before any upload
@@ -193,16 +209,19 @@ impl JournalDb {
     /// (or at the journal's first record) and holds every record in it in one generation, and
     /// on a database error, including when the segment is already defined.
     pub async fn define_segment(&mut self, first: u64, last: u64) -> Result<Segment, IoError> {
-        let txn = self.client.transaction().await?;
-        txn.execute(
-            "SELECT fbx_define_segment($1, $2, $3)",
-            &[&self.epoch, &seq_param(first)?, &seq_param(last)?],
-        )
+        bounded(async {
+            let txn = self.client.transaction().await?;
+            txn.execute(
+                "SELECT fbx_define_segment($1, $2, $3)",
+                &[&self.epoch, &seq_param(first)?, &seq_param(last)?],
+            )
+            .await
+            .map_err(IoError::from_database)?;
+            let segment = build(&txn, first, last).await?;
+            txn.commit().await?;
+            Ok(segment)
+        })
         .await
-        .map_err(IoError::from_database)?;
-        let segment = build(&txn, first, last).await?;
-        txn.commit().await?;
-        Ok(segment)
     }
 
     /// Rebuilds the defined segment starting at `first` from its rows.
@@ -212,25 +231,28 @@ impl JournalDb {
     /// Fails on a database error, or if the rows no longer give the defined last number and
     /// end hash.
     pub async fn segment(&self, first: u64) -> Result<Option<Segment>, IoError> {
-        let Some(row) = self
-            .client
-            .query_opt(
-                "SELECT last, end_hash FROM segment WHERE first = $1",
-                &[&seq_param(first)?],
-            )
-            .await?
-        else {
-            return Ok(None);
-        };
-        let last = seq_value(row.get(0))?;
-        let segment = build(&self.client, first, last).await?;
-        let end_hash: &[u8] = row.get(1);
-        if segment.last() != last || segment.end_hash().as_bytes().as_slice() != end_hash {
-            return Err(IoError::chain_break(format!(
-                "segment {first} no longer matches its rows"
-            )));
-        }
-        Ok(Some(segment))
+        bounded(async {
+            let Some(row) = self
+                .client
+                .query_opt(
+                    "SELECT last, end_hash FROM segment WHERE first = $1",
+                    &[&seq_param(first)?],
+                )
+                .await?
+            else {
+                return Ok(None);
+            };
+            let last = seq_value(row.get(0))?;
+            let segment = build(&self.client, first, last).await?;
+            let end_hash: &[u8] = row.get(1);
+            if segment.last() != last || segment.end_hash().as_bytes().as_slice() != end_hash {
+                return Err(IoError::chain_break(format!(
+                    "segment {first} no longer matches its rows"
+                )));
+            }
+            Ok(Some(segment))
+        })
+        .await
     }
 
     /// The last record, from `first` on, of the generation that record `first` belongs to.
@@ -239,16 +261,19 @@ impl JournalDb {
     ///
     /// Fails if there is no record `first`, or on a database error.
     pub async fn generation_end(&self, first: u64) -> Result<u64, IoError> {
-        let last: Option<i64> = self
-            .client
-            .query_one(
-                "SELECT max(seq) FROM journal
-                 WHERE seq >= $1 AND generation = (SELECT generation FROM journal WHERE seq = $1)",
-                &[&seq_param(first)?],
-            )
-            .await?
-            .get(0);
-        seq_value(last.ok_or_else(|| IoError::chain_break(format!("no record {first}")))?)
+        bounded(async {
+            let last: Option<i64> = self
+                .client
+                .query_one(
+                    "SELECT max(seq) FROM journal
+                     WHERE seq >= $1 AND generation = (SELECT generation FROM journal WHERE seq = $1)",
+                    &[&seq_param(first)?],
+                )
+                .await?
+                .get(0);
+            seq_value(last.ok_or_else(|| IoError::chain_break(format!("no record {first}")))?)
+        })
+        .await
     }
 
     /// Every record from sequence number `first` on, in order.
@@ -257,15 +282,18 @@ impl JournalDb {
     ///
     /// Fails on a database error or a line that is not a record.
     pub async fn records(&self, first: u64) -> Result<Vec<Record>, IoError> {
-        self.client
-            .query(
-                "SELECT line FROM journal WHERE seq >= $1 ORDER BY seq",
-                &[&seq_param(first)?],
-            )
-            .await?
-            .iter()
-            .map(|r| Ok(Record::parse_line(r.get(0))?))
-            .collect()
+        bounded(async {
+            self.client
+                .query(
+                    "SELECT line FROM journal WHERE seq >= $1 ORDER BY seq",
+                    &[&seq_param(first)?],
+                )
+                .await?
+                .iter()
+                .map(|r| Ok(Record::parse_line(r.get(0))?))
+                .collect()
+        })
+        .await
     }
 
     /// Every snapshot record in the journal, newest first (spec 1 Records 6).
@@ -274,16 +302,19 @@ impl JournalDb {
     ///
     /// Fails on a database error or a line that is not a record.
     pub async fn snapshot_records(&self) -> Result<Vec<Record>, IoError> {
-        self.client
-            .query(
-                "SELECT line FROM journal WHERE (line::jsonb ->> 'kind') = 'snapshot' \
-                 ORDER BY seq DESC",
-                &[],
-            )
-            .await?
-            .iter()
-            .map(|r| Ok(Record::parse_line(r.get(0))?))
-            .collect()
+        bounded(async {
+            self.client
+                .query(
+                    "SELECT line FROM journal WHERE (line::jsonb ->> 'kind') = 'snapshot' \
+                     ORDER BY seq DESC",
+                    &[],
+                )
+                .await?
+                .iter()
+                .map(|r| Ok(Record::parse_line(r.get(0))?))
+                .collect()
+        })
+        .await
     }
 
     /// The keys of every defined segment, in order.
@@ -292,7 +323,7 @@ impl JournalDb {
     ///
     /// Fails on a database error or a malformed row.
     pub async fn segments(&self) -> Result<Vec<SegmentKey>, IoError> {
-        self.segments_from(1).await
+        bounded(async { self.segments_from(1).await }).await
     }
 
     /// The keys of every defined segment that starts at `first` or later, in order.
@@ -301,15 +332,18 @@ impl JournalDb {
     ///
     /// Fails on a database error or a malformed row.
     pub async fn segments_from(&self, first: u64) -> Result<Vec<SegmentKey>, IoError> {
-        self.client
-            .query(
-                "SELECT generation, first FROM segment WHERE first >= $1 ORDER BY first",
-                &[&seq_param(first)?],
-            )
-            .await?
-            .iter()
-            .map(|r| Ok(SegmentKey::new(generation(r.get(0))?, seq_value(r.get(1))?)))
-            .collect()
+        bounded(async {
+            self.client
+                .query(
+                    "SELECT generation, first FROM segment WHERE first >= $1 ORDER BY first",
+                    &[&seq_param(first)?],
+                )
+                .await?
+                .iter()
+                .map(|r| Ok(SegmentKey::new(generation(r.get(0))?, seq_value(r.get(1))?)))
+                .collect()
+        })
+        .await
     }
 
     /// The last sequence number any defined segment covers, or 0 if none is defined.
@@ -318,12 +352,15 @@ impl JournalDb {
     ///
     /// Fails on a database error or a malformed row.
     pub async fn last_defined(&self) -> Result<u64, IoError> {
-        let last: Option<i64> = self
-            .client
-            .query_one("SELECT max(last) FROM segment", &[])
-            .await?
-            .get(0);
-        last.map_or(Ok(0), seq_value)
+        bounded(async {
+            let last: Option<i64> = self
+                .client
+                .query_one("SELECT max(last) FROM segment", &[])
+                .await?
+                .get(0);
+            last.map_or(Ok(0), seq_value)
+        })
+        .await
     }
 }
 

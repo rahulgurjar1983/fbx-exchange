@@ -54,6 +54,15 @@ impl IoError {
         matches!(self.kind, Kind::IntegrityBreach(_))
     }
 
+    pub(crate) fn unanswered() -> Self {
+        Self {
+            kind: Kind::Storage(format!(
+                "the journal database gave no answer in {} ms",
+                crate::db::STATEMENT_BOUND.as_millis()
+            )),
+        }
+    }
+
     pub(crate) const fn invalid(reason: &'static str) -> Self {
         Self {
             kind: Kind::Invalid(reason),
@@ -106,7 +115,10 @@ impl fmt::Display for IoError {
             Kind::Fenced => f.write_str("this writer's lease has expired or been taken over"),
             Kind::ChainBreak(detail) => write!(f, "does not continue the journal: {detail}"),
             Kind::Journal(e) => write!(f, "journal: {e}"),
-            Kind::Database(e) => write!(f, "database: {e}"),
+            Kind::Database(e) => match e.as_db_error() {
+                Some(db) => write!(f, "database: {} ({})", db.message(), db.code().code()),
+                None => write!(f, "database: {e}"),
+            },
             Kind::Migration(e) => write!(f, "migration: {e}"),
             Kind::Invalid(reason) => write!(f, "invalid: {reason}"),
             Kind::IntegrityBreach(detail) => write!(f, "integrity breach: {detail}"),

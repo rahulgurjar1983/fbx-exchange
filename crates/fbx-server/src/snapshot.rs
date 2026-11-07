@@ -54,7 +54,10 @@ pub(crate) struct Restored {
 /// digest and whose position and hash lie on the journal, then writes the records after it
 /// again (spec 1 Records 6, "Restart"). A named snapshot that does not fit is passed over and
 /// reported, and an older one is tried; with none, the caller replays from the launch.
-pub(crate) async fn restore(db: &JournalDb, store: &SegmentStore) -> Result<Restored, WriterError> {
+pub(crate) async fn restore(
+    db: &mut JournalDb,
+    store: &SegmentStore,
+) -> Result<Restored, WriterError> {
     let mut passed_over = Vec::new();
     for named in db.snapshot_records().await? {
         let Body::Snapshot {
@@ -76,7 +79,8 @@ pub(crate) async fn restore(db: &JournalDb, store: &SegmentStore) -> Result<Rest
             ));
             continue;
         }
-        match load(db, store, covers, named_digest).await? {
+        db.renew().await?;
+        match load(&*db, store, covers, named_digest).await? {
             Ok(from) => {
                 return Ok(Restored {
                     from: Some(from),

@@ -2052,3 +2052,70 @@ async fn a_clock_past_any_record_time_is_a_fault_everywhere_and_prices_on_the_tr
         "the quote is fresh by the trusted time, whatever the raw wall says"
     );
 }
+
+struct CheckedClock {
+    inner: Arc<ManualClock>,
+}
+
+impl Clock for CheckedClock {
+    fn now(&self) -> UtcMicros {
+        self.inner.now()
+    }
+
+    fn monotonic(&self) -> Duration {
+        self.inner.monotonic()
+    }
+
+    fn health(&self) -> ClockHealth {
+        self.inner.health()
+    }
+
+    fn check(&self) -> impl Future<Output = bool> + Send {
+        self.inner.set_health(UNSYNCED);
+        std::future::ready(true)
+    }
+}
+
+#[tokio::test]
+async fn a_seal_decides_on_a_clock_reading_taken_for_it() {
+    let w = world(true).await;
+    let db = JournalDb::connect(&w.writer_url, "service", LEASE)
+        .await
+        .expect("the lease is free");
+    let store = SegmentStore::new(w.s3.clone(), &w.bucket);
+    let writer = Writer::start(db, store, G1, UtcMicros::new(T0 + SECOND))
+        .await
+        .expect("start");
+    let inner = Arc::new(ManualClock::new(UtcMicros::new(T0 + SECOND), HEALTHY));
+    let feed = FixedFeed::new(Some(Quote {
+        mid: Price::new(10_000_000),
+        time: UtcMicros::new(T0 + SECOND),
+    }));
+    let mut service = Service::new(
+        writer,
+        CheckedClock {
+            inner: Arc::clone(&inner),
+        },
+        feed,
+        ServiceConfig {
+            seal_interval: Duration::from_mins(1),
+        },
+    );
+    service.step().await.expect("step");
+    inner.advance(Duration::from_mins(1));
+    service.step().await.expect("step");
+    let bodies: Vec<Body> = service
+        .writer()
+        .records()
+        .await
+        .expect("records")
+        .into_iter()
+        .map(|rec| rec.body)
+        .collect();
+    assert!(seals(&bodies).is_empty(), "{bodies:?}");
+    assert_eq!(
+        skips(&bodies),
+        vec![(T0 + MINUTE, SkipReason::Clock)],
+        "the reading the seal took found the clock unsynchronised"
+    );
+}

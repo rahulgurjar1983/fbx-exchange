@@ -34,6 +34,12 @@ pub trait Clock: Send + Sync {
     fn monotonic(&self) -> Duration;
     /// The synchronised clock's report on itself.
     fn health(&self) -> ClockHealth;
+    /// Takes a new reading of the clock's health now, if the clock can, and answers whether it
+    /// did. A seal checks before it decides, so the error is read before every seal (spec 1
+    /// Records 7). A clock whose health is not read from outside takes none.
+    fn check(&self) -> impl Future<Output = bool> + Send {
+        std::future::ready(false)
+    }
 }
 
 impl<T: Clock + ?Sized> Clock for Arc<T> {
@@ -47,6 +53,10 @@ impl<T: Clock + ?Sized> Clock for Arc<T> {
 
     fn health(&self) -> ClockHealth {
         (**self).health()
+    }
+
+    fn check(&self) -> impl Future<Output = bool> + Send {
+        (**self).check()
     }
 }
 
@@ -108,27 +118,124 @@ impl Clock for ManualClock {
     }
 }
 
-/// The machine's clock, with its health given by a source that stands in for chrony until the
-/// chrony reader is wired (spec 1 Records 7).
+const NO_BOUND: ClockHealth = ClockHealth {
+    offset_ns: 0,
+    error_ns: u64::MAX,
+    synced: false,
+};
+
+#[derive(Debug)]
+struct Fed {
+    health: ClockHealth,
+    read: Option<std::time::Instant>,
+}
+
+/// The machine's clock, with its health fed by the chrony reader (spec 1 Records 7).
+///
+/// A fed clock whose last reading is older than its limit, that has none, whose last read
+/// failed, or whose last reading is unsynchronised reports a fault and claims no error bound.
 #[derive(Debug)]
 pub struct SystemClock {
     started: std::time::Instant,
-    health: Mutex<ClockHealth>,
+    fed: Mutex<Fed>,
+    max_age: Option<Duration>,
+    chronyc: Option<String>,
 }
 
 impl SystemClock {
-    /// The system clock, reporting `health`.
+    /// The system clock, always reporting `health`.
     #[must_use]
     pub fn with_health(health: ClockHealth) -> Self {
         Self {
             started: std::time::Instant::now(),
-            health: Mutex::new(health),
+            fed: Mutex::new(Fed { health, read: None }),
+            max_age: None,
+            chronyc: None,
         }
     }
 
-    /// Sets what the clock reports about itself.
+    /// The system clock, in a fault until a reading comes and again once the last one is older
+    /// than `max_age`. A clock in a fault for want of a fresh reading claims no error bound: it
+    /// reports `u64::MAX`, so the journal shows the fault for what it is.
+    #[must_use]
+    pub fn fed(max_age: Duration) -> Self {
+        Self {
+            started: std::time::Instant::now(),
+            fed: Mutex::new(Fed {
+                health: NO_BOUND,
+                read: None,
+            }),
+            max_age: Some(max_age),
+            chronyc: None,
+        }
+    }
+
+    /// A fed clock, as [`SystemClock::fed`], that reads its health from `chronyc` whenever it
+    /// is refreshed or checked.
+    #[must_use]
+    pub fn from_chronyc(chronyc: String, max_age: Duration) -> Self {
+        Self {
+            chronyc: Some(chronyc),
+            ..Self::fed(max_age)
+        }
+    }
+
+    /// Reads `chronyc` once, if this clock has one, and sets the health from it: the reading as
+    /// of the read's start, or a fault at once if the read failed.
+    ///
+    /// # Errors
+    ///
+    /// Gives back why the read failed, after setting the fault.
+    pub async fn refresh(&self) -> Result<(), crate::ChronyError> {
+        let Some(chronyc) = &self.chronyc else {
+            return Ok(());
+        };
+        let began = std::time::Instant::now();
+        match crate::read_chronyc(chronyc).await {
+            Ok(health) => {
+                self.set_health_as_of(health, began);
+                Ok(())
+            }
+            Err(e) => {
+                self.set_failed_as_of(began);
+                Err(e)
+            }
+        }
+    }
+
+    /// Sets what the clock reports about itself, as read now.
     pub fn set_health(&self, health: ClockHealth) {
-        *self.health.lock().unwrap_or_else(PoisonError::into_inner) = health;
+        self.set_health_as_of(health, std::time::Instant::now());
+    }
+
+    /// Sets what the clock reports about itself, from a read that began at `began`: the
+    /// reading is as old as its read, however late the read finished. A read that began before
+    /// the one held now is older news and changes nothing.
+    pub fn set_health_as_of(&self, health: ClockHealth, began: std::time::Instant) {
+        let mut fed = self.fed.lock().unwrap_or_else(PoisonError::into_inner);
+        if fed.read.is_none_or(|held| began >= held) {
+            fed.health = health;
+            fed.read = Some(began);
+        }
+    }
+
+    /// Records a read that failed, begun now: the clock is in a fault at once, without waiting
+    /// for the last good reading to go stale.
+    pub fn set_failed(&self) {
+        self.set_failed_as_of(std::time::Instant::now());
+    }
+
+    /// Records a read begun at `began` that failed. The clock is in a fault at once, claiming
+    /// no error bound but keeping the last measured offset, unless a later read is held.
+    pub fn set_failed_as_of(&self, began: std::time::Instant) {
+        let mut fed = self.fed.lock().unwrap_or_else(PoisonError::into_inner);
+        if fed.read.is_none_or(|held| began >= held) {
+            fed.health = ClockHealth {
+                offset_ns: fed.health.offset_ns,
+                ..NO_BOUND
+            };
+            fed.read = Some(began);
+        }
     }
 }
 
@@ -145,6 +252,27 @@ impl Clock for SystemClock {
     }
 
     fn health(&self) -> ClockHealth {
-        *self.health.lock().unwrap_or_else(PoisonError::into_inner)
+        let fed = self.fed.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(max) = self.max_age else {
+            return fed.health;
+        };
+        let fresh = fed.read.is_some_and(|at| at.elapsed() <= max);
+        if fresh && fed.health.synced {
+            fed.health
+        } else {
+            ClockHealth {
+                offset_ns: fed.health.offset_ns,
+                ..NO_BOUND
+            }
+        }
+    }
+
+    async fn check(&self) -> bool {
+        if self.chronyc.is_none() {
+            return false;
+        }
+        match self.refresh().await {
+            Ok(()) | Err(_) => true,
+        }
     }
 }

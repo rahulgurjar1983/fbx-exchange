@@ -117,7 +117,8 @@ enum Progress {
 /// journaled as skipped, with the reason that held when the time fell: the writer was not
 /// running, the clock was in a fault, records were out, or the loop was late. Times are placed
 /// on the monotonic clock from the last trusted reading, so a clock that jumps cannot make or
-/// skip times that did not pass, and nothing is scheduled before the clock is first trusted.
+/// skip times that did not pass, and nothing is scheduled before the clock is first trusted. Each
+/// seal decides on a reading of the clock taken for it, when the clock can take one.
 #[derive(Debug)]
 pub struct Service<C, F> {
     writer: Writer,
@@ -534,7 +535,8 @@ impl<C: Clock, F: Feed> Service<C, F> {
         }
         let scheduled = UtcMicros::new(latest);
         let fell = self.reason(latest);
-        let now = if wrote {
+        let checked = self.clock.check().await;
+        let now = if wrote || checked {
             let fresh = self.read();
             self.observe(&fresh);
             self.sample(&fresh, false).await?;

@@ -1,5 +1,6 @@
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use fbx_core::Price;
 use fbx_journal::UtcMicros;
@@ -29,7 +30,7 @@ impl<T: Feed + ?Sized> Feed for Arc<T> {
     }
 }
 
-/// A feed set by hand, for tests.
+/// A feed holding one quote, set by hand or offered by a fetcher.
 #[derive(Debug, Default)]
 pub struct FixedFeed {
     quote: Mutex<Option<Quote>>,
@@ -47,6 +48,17 @@ impl FixedFeed {
     /// Replaces the quote.
     pub fn set(&self, quote: Option<Quote>) {
         *self.quote.lock().unwrap_or_else(PoisonError::into_inner) = quote;
+    }
+
+    /// Holds `quote` in place of the current one only if it would pass the reference's checks
+    /// at `now` (spec 1 rule 3), so a stale, early or unholdable fetch never displaces a good
+    /// quote. Answers whether it was held.
+    pub fn offer(&self, quote: Quote, now: UtcMicros) -> bool {
+        let usable = crate::reference::usable(&quote, now);
+        if usable {
+            self.set(Some(quote));
+        }
+        usable
     }
 }
 
@@ -129,4 +141,87 @@ fn units(s: &str) -> Result<u128, FeedError> {
     }
     let digits = format!("{whole}{frac:0<DECIMALS$}");
     digits.parse().map_err(|_e| bad())
+}
+
+/// Coinbase's REST ticker for BTC-USDT.
+pub const COINBASE_TICKER: &str = "https://api.exchange.coinbase.com/products/BTC-USDT/ticker";
+
+const FETCH_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_BODY: usize = 64 * 1024;
+
+/// Fetches Coinbase's ticker over verified TLS (spec 1 rule 3).
+#[derive(Debug, Clone)]
+pub struct Coinbase {
+    client: reqwest::Client,
+    url: reqwest::Url,
+}
+
+impl Coinbase {
+    /// A client for `url` that trusts the system's certificate authorities.
+    ///
+    /// # Errors
+    ///
+    /// Fails if `url` is not an `https` address or the client cannot be built.
+    pub fn new(url: &str) -> Result<Self, FeedError> {
+        Self::build(url, reqwest::Client::builder())
+    }
+
+    /// A client for `url` that trusts only the certificate authorities in `pem`.
+    ///
+    /// # Errors
+    ///
+    /// Fails if `url` is not an `https` address, `pem` holds no certificate, or the client
+    /// cannot be built.
+    pub fn with_roots(url: &str, pem: &[u8]) -> Result<Self, FeedError> {
+        let certs = reqwest::Certificate::from_pem_bundle(pem).map_err(fail)?;
+        if certs.is_empty() {
+            return Err(FeedError("no certificate in the bundle".to_owned()));
+        }
+        Self::build(url, reqwest::Client::builder().tls_certs_only(certs))
+    }
+
+    fn build(url: &str, builder: reqwest::ClientBuilder) -> Result<Self, FeedError> {
+        let url = reqwest::Url::parse(url).map_err(fail)?;
+        if url.scheme() != "https" {
+            return Err(FeedError(format!("{url} is not https")));
+        }
+        let client = builder
+            .https_only(true)
+            .timeout(FETCH_TIMEOUT)
+            .user_agent(concat!("fbx-exchange/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(fail)?;
+        Ok(Self { client, url })
+    }
+
+    /// Fetches and reads the ticker once.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a network or TLS error, a status other than 200, a body over 64 KiB, or a body
+    /// [`parse_ticker`] refuses.
+    pub async fn fetch(&self) -> Result<Quote, FeedError> {
+        let response = self
+            .client
+            .get(self.url.clone())
+            .send()
+            .await
+            .map_err(fail)?;
+        if response.status() != reqwest::StatusCode::OK {
+            return Err(FeedError(format!("status {}", response.status())));
+        }
+        let mut response = response;
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(fail)? {
+            body.extend_from_slice(&chunk);
+            if body.len() > MAX_BODY {
+                return Err(FeedError("a ticker body over 64 KiB".to_owned()));
+            }
+        }
+        parse_ticker(&body)
+    }
+}
+
+fn fail(e: impl fmt::Display) -> FeedError {
+    FeedError(e.to_string())
 }

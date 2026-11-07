@@ -1,4 +1,6 @@
-use fbx_journal::{Checkpoint, Position, Segment};
+use std::time::Instant;
+
+use fbx_journal::{Checkpoint, Position, Segment, SegmentKey};
 
 use crate::db::JournalDb;
 use crate::error::IoError;
@@ -15,32 +17,25 @@ pub struct Archiver {
 
 impl Archiver {
     /// Starts from what the bucket already holds: the unbroken run of defined segments whose
-    /// objects are present with the bytes their rows give.
+    /// objects are present with the bytes their rows give. Before each segment's check, once a
+    /// tenth of the lease has passed, it renews the lease `db` holds, so a long check keeps it;
+    /// renewing before the work, not after, keeps every gap between renewals to one check.
     ///
     /// # Errors
     ///
     /// Fails with [`IoError::is_integrity_breach`] if a defined segment's key holds other
-    /// bytes, and on a database or storage error.
-    pub async fn reconcile(db: &JournalDb, store: &SegmentStore) -> Result<Self, IoError> {
-        let mut acknowledged = None;
-        let mut gap = false;
+    /// bytes, with [`IoError::is_fenced`] if the lease is lost, and on a database or storage
+    /// error.
+    pub async fn reconcile(db: &mut JournalDb, store: &SegmentStore) -> Result<Self, IoError> {
+        let mut lease = Renewal::new(db);
+        let mut walk = Walk::default();
         for key in db.segments().await? {
-            let segment = defined(db, key.first()).await?;
-            match store.get(key).await? {
-                Some(bytes) if bytes == segment.bytes() => {
-                    if !gap {
-                        acknowledged = Some(end(&segment));
-                    }
-                }
-                Some(_) => {
-                    return Err(IoError::integrity_breach(format!(
-                        "the object at {key} is not its defined segment"
-                    )));
-                }
-                None => gap = true,
-            }
+            lease.due(db).await?;
+            walk.check(db, store, key).await?;
         }
-        Ok(Self { acknowledged })
+        Ok(Self {
+            acknowledged: walk.acknowledged,
+        })
     }
 
     /// The last acknowledged record: the end of the unbroken run in the bucket.
@@ -80,8 +75,10 @@ impl Archiver {
         store: &SegmentStore,
         acked: &mut (dyn FnMut(u64) + Send),
     ) -> Result<Option<Checkpoint>, IoError> {
+        let mut lease = Renewal::new(db);
         let done = self.acknowledged.map_or(0, |c| c.position.seq());
         for key in db.segments_from(done.saturating_add(1)).await? {
+            lease.due(db).await?;
             let segment = defined(db, key.first()).await?;
             store.put(&segment).await?;
             self.acknowledged = Some(end(&segment));
@@ -90,6 +87,7 @@ impl Archiver {
         let mut last_defined = db.last_defined().await?;
         let tail = db.tail().await?.map_or(0, |t| t.position.seq());
         while tail > last_defined {
+            lease.due(db).await?;
             let first = last_defined.saturating_add(1);
             let last = db.generation_end(first).await?;
             let segment = db.define_segment(first, last).await?;
@@ -99,6 +97,60 @@ impl Archiver {
             last_defined = last;
         }
         Ok(self.acknowledged)
+    }
+}
+
+struct Renewal {
+    every: std::time::Duration,
+    renewed: Instant,
+}
+
+impl Renewal {
+    fn new(db: &JournalDb) -> Self {
+        Self {
+            every: db.ttl().checked_div(10).unwrap_or_default(),
+            renewed: Instant::now(),
+        }
+    }
+
+    async fn due(&mut self, db: &mut JournalDb) -> Result<(), IoError> {
+        if self.renewed.elapsed() >= self.every {
+            self.renewed = Instant::now();
+            db.renew().await?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Walk {
+    acknowledged: Option<Checkpoint>,
+    gap: bool,
+}
+
+impl Walk {
+    async fn check(
+        &mut self,
+        db: &JournalDb,
+        store: &SegmentStore,
+        key: SegmentKey,
+    ) -> Result<(), IoError> {
+        let segment = defined(db, key.first()).await?;
+        match store.get(key).await? {
+            Some(bytes) if bytes == segment.bytes() => {
+                if !self.gap {
+                    self.acknowledged = Some(end(&segment));
+                }
+                Ok(())
+            }
+            Some(_) => Err(IoError::integrity_breach(format!(
+                "the object at {key} is not its defined segment"
+            ))),
+            None => {
+                self.gap = true;
+                Ok(())
+            }
+        }
     }
 }
 
