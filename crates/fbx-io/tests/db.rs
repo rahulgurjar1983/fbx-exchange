@@ -6,6 +6,7 @@ use fbx_core::AccountId;
 use fbx_io::{JournalDb, install};
 use fbx_journal::{Body, Chain, Generation, Record, Segment, UtcMicros};
 use rand::Rng;
+use serde_json::json;
 use tokio_postgres::{Client, NoTls};
 
 const G1: Generation = Generation::new(0x6f1c_3e2a_9b8d_4f7e_0a1b_2c3d_4e5f_6071);
@@ -577,7 +578,6 @@ async fn the_database_refuses_an_envelope_that_breaks_record_format_1() {
         };
         v.to_string()
     };
-    use serde_json::json;
     let bad = [
         ("no fmt", with("fmt", None)),
         ("fmt 0", with("fmt", Some(json!(0)))),

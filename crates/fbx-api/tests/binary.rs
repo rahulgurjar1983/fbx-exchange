@@ -1435,8 +1435,10 @@ async fn a_second_install_applies_a_new_writer_password_and_a_missing_migration(
     let admin = connect(&admin_url).await;
     admin
         .batch_execute(
-            "DROP INDEX journal_recovery_seq; \
-             DELETE FROM refinery_schema_history WHERE version = 5",
+            "DROP INDEX journal_kind_seq; \
+             ALTER TABLE journal DROP COLUMN kind; \
+             DELETE FROM record_kind WHERE kind IN ('book_listed', 'fee_released'); \
+             DELETE FROM refinery_schema_history WHERE version = 6",
         )
         .await
         .expect("the newest migration undone, as on a shard installed before it");
@@ -1445,7 +1447,7 @@ async fn a_second_install_applies_a_new_writer_password_and_a_missing_migration(
     assert!(out.status.success(), "{}", stderr(&out));
     let index: bool = admin
         .query_one(
-            "SELECT to_regclass('public.journal_recovery_seq') IS NOT NULL",
+            "SELECT to_regclass('public.journal_kind_seq') IS NOT NULL",
             &[],
         )
         .await
