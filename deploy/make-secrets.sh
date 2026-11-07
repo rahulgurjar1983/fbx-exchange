@@ -40,4 +40,4 @@ chmod 600 "$tmp"/* "$tmp/.gitignore"
 chmod 700 "$tmp"
 mv -T "$tmp" "$dir"
 trap - EXIT
-echo "secrets written to $dir, readable by $(id -un) alone; run Compose with FBX_UID=$(id -u) FBX_GID=$(id -g)"
+echo "secrets written to $dir, readable by $(id -un) alone; run: FBX_SECRETS=$(cd "$dir" && pwd -P) FBX_ENVIRONMENT=local FBX_UID=$(id -u) FBX_GID=$(id -g) docker compose -f deploy/compose.yaml up"
