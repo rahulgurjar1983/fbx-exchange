@@ -128,6 +128,7 @@ def lots(v):
 
 
 def sats(v):
+    need(type(v) is int and v % 10000 == 0, f"sats: {v!r} is not a whole number of lots (10,000 satoshis)")
     return uint(v, 0, MAX64, "sats")
 
 
@@ -199,11 +200,6 @@ def held(v):
     return cmap(v, [("asset", text), ("amount", amount)], "held")
 
 
-def queued_on_order(v):
-    need(isinstance(v, list) and len(v) == 2, f"queued: {v!r} is not [seq, request]")
-    return head(4, 2) + seq(v[0]) + request(v[1])
-
-
 def open_order(v):
     return cmap(
         v,
@@ -211,7 +207,6 @@ def open_order(v):
             ("id", order_id), ("side", lambda s: text(s, SIDE, "side")), ("price", price), ("lots", lots),
             ("batch", lambda b: null_or(b, batch)), ("seq", seq), ("tif", lambda t: text(t, TIF, "tif")),
             ("sealed", lambda b: boolean(b, "sealed")), ("held", held), ("fee_reserved", micros),
-            ("queued", lambda q: array(q, queued_on_order)),
         ],
         "open_order",
     )
@@ -244,10 +239,17 @@ def gone_entry(v):
     return head(4, 3) + account(v[0]) + text(v[1], GONE, "gone") + null_or(v[2], batch)
 
 
+def by_id(orders):
+    need(isinstance(orders, list), f"orders: {orders!r} is not an array")
+    ids = [o.get("id") if isinstance(o, dict) else None for o in orders]
+    need(all(type(i) is int for i in ids) and ids == sorted(set(ids)), "sealed orders are not by order id rising")
+    return array(orders, order)
+
+
 def sealed_batch(v):
     return cmap(
         v,
-        [("batch", batch), ("reference", lambda r: null_or(r, price)), ("orders", lambda o: array(o, order))],
+        [("batch", batch), ("reference", lambda r: null_or(r, price)), ("orders", by_id)],
         "sealed",
     )
 
@@ -257,17 +259,44 @@ def engine_queued(v):
     return head(4, 4) + seq(v[0]) + account(v[1]) + order_id(v[2]) + request(v[3])
 
 
+def engine_queue(v):
+    need(isinstance(v, list), f"queued: {v!r} is not an array")
+    seqs = [q[0] if isinstance(q, list) and q else None for q in v]
+    need(all(type(x) is int for x in seqs) and seqs == sorted(seqs), "the engine queue's seq falls")
+    return array(v, engine_queued)
+
+
+def live_entry(key, v):
+    need(isinstance(v, dict) and isinstance(v.get("open"), dict), f"live: {v!r} has no open order")
+    need(v["open"].get("id") == key, f"live: open.id {v['open'].get('id')!r} is not its key {key!r}")
+    return cmap(v, [("account", account), ("open", open_order)], "live")
+
+
+def batch_entry(key, v):
+    need(isinstance(v, dict) and v.get("seq") == key, f"batches: position {v!r} is not at seq {key!r}")
+    return position(v)
+
+
+def keyed_pairs(v, key, value, what):
+    need(isinstance(v, list), f"{what}: {v!r} is not an array of pairs")
+    for item in v:
+        need(isinstance(item, list) and len(item) == 2, f"{what}: {item!r} is not a pair")
+    keys = [k for k, _ in v]
+    need(keys == sorted(set(keys)), f"{what}: keys are not sorted rising and unique")
+    return head(4, len(v)) + b"".join(head(4, 2) + key(k) + value(k, x) for k, x in v)
+
+
 def engine(v):
     return cmap(
         v,
         [
             ("accounts", lambda a: pairs(a, [account], account_state, "accounts")),
-            ("live", lambda l: pairs(l, [order_id], lambda x: cmap(x, [("account", account), ("open", open_order)], "live"), "live")),
+            ("live", lambda l: keyed_pairs(l, order_id, live_entry, "live")),
             ("gone", lambda g: pairs(g, [order_id], gone_entry, "gone")),
             ("rotation", lambda r: pairs(r, [account], batch, "rotation")),
             ("opened_this_batch", lambda o: (need(o == sorted(set(o)), "opened_this_batch is not rising"), array(o, account))[1]),
             ("sealed", lambda s: null_or(s, sealed_batch)),
-            ("queued", lambda q: array(q, engine_queued)),
+            ("queued", engine_queue),
             ("fee_account", micros),
         ],
         "engine",
@@ -284,7 +313,7 @@ def book(v):
         v,
         [
             ("engine", engine),
-            ("batches", lambda b: pairs(b, [batch], position, "batches")),
+            ("batches", lambda b: keyed_pairs(b, batch, batch_entry, "batches")),
             ("sealed", lambda s: null_or(s, position)),
             ("reference", lambda r: null_or(r, price)),
             ("placed", lambda p: pairs(p, [account, client_id], position, "placed")),
