@@ -704,7 +704,7 @@ async fn the_binary_fails_without_its_settings() {
 #[tokio::test]
 async fn a_launch_that_waits_longer_than_its_lease_for_a_trusted_clock_still_starts() {
     let mut x = exchange_with(UNSYNCED, &[("FBX_LEASE_MS", "15000")]).await;
-    tokio::time::sleep(Duration::from_secs(11)).await;
+    tokio::time::sleep(LEASE_GONE).await;
     x.set_tracking(SYNCED);
     x.serving().await;
     x.wait_for("a seal", |r| {

@@ -27,6 +27,14 @@ for line in \
     exit 1
   fi
 done
+plant "$(printf '#[cfg(test)]\nmod tests {\n    fn t() {}\n}\n\nfn real() {\n    let a = Duration::from_millis(5);\n}')"
+if python3 "$work/tree/check/timing_literals.py" "$work/tree" >/dev/null 2>&1; then
+  echo "FAIL: the literal check passed a timing after a test module" >&2
+  exit 1
+fi
+plant "$(printf 'fn real() {}\n\n#[cfg(test)]\nmod tests {\n    fn t() {\n        let a = Duration::from_millis(5);\n    }\n}')"
+python3 "$work/tree/check/timing_literals.py" "$work/tree" >/dev/null \
+  || { echo "FAIL: the literal check refused a timing inside a test module" >&2; exit 1; }
 plant 'let a = fbx_budget::TICK;'
 python3 "$work/tree/check/timing_literals.py" "$work/tree" >/dev/null \
   || { echo "FAIL: the literal check refused a tree with no timing literal" >&2; exit 1; }
@@ -35,4 +43,4 @@ if python3 "$work/tree/check/timing_literals.py" "$work/tree" >/dev/null 2>&1; t
   echo "FAIL: the literal check passed a tree with no crates/fbx-budget" >&2
   exit 1
 fi
-echo "PASS: the literal check refuses each of 10 planted timings and a tree without fbx-budget, and passes a clean tree"
+echo "PASS: the literal check refuses each of 10 planted timings, one after a test module, and a tree without fbx-budget, and passes a clean tree and a test module's own timing"
