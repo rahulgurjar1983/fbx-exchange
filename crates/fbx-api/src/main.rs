@@ -43,9 +43,10 @@
 //! chrony or feed follower stops or the key store's or API journal's connection is lost, naming it.
 //!
 //! `fbx-exchange check-feed` fetches the reference feed once, from `FBX_FEED_URL` and
-//! `FBX_FEED_CA` as above, and prints the mid in ticks and the feed's time. It exits 2 when it
-//! read a quote the server would not use (spec 1 rule 3), and 1, naming the cause, when it could
-//! not read one.
+//! `FBX_FEED_CA` as above, and prints the mid in ticks and the feed's time. It exits 2 when the
+//! quote fails spec 1 rule 3's age checks on this host's system clock, and 1, naming the cause,
+//! when it could not read one. It does not read chrony: whether the server trusts its clock is
+//! the server's own check.
 //!
 //! `fbx-exchange install` sets up a shard, and can run again: each run applies the journal
 //! migrations not yet applied, makes the writer role or brings the one it made before up to date
@@ -86,6 +87,7 @@ const INSTALL_TIMEOUT: Duration = Duration::from_secs(15);
 const FEED_EVERY: Duration = Duration::from_secs(1);
 const LAUNCH_WAIT_LOG: Duration = Duration::from_secs(10);
 const CHECK_FEED_NOT_USABLE: u8 = 2;
+const PRODUCTION_RETENTION_DAYS: i32 = 2557;
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -166,6 +168,16 @@ fn lease_ms(value: &str) -> Result<u64, String> {
     Ok(ms)
 }
 
+fn environment() -> Result<String, String> {
+    let value = required("FBX_ENVIRONMENT")?;
+    if !["local", "certification", "production"].contains(&value.as_str()) {
+        return Err(format!(
+            "FBX_ENVIRONMENT must be local, certification or production, not {value:?}"
+        ));
+    }
+    Ok(value)
+}
+
 fn flag(name: &str) -> Result<bool, String> {
     match optional(name, "0")?.as_str() {
         "0" => Ok(false),
@@ -203,15 +215,7 @@ impl Settings {
                     .to_owned(),
             );
         }
-        let faucet = match required("FBX_ENVIRONMENT")?.as_str() {
-            "local" | "certification" => true,
-            "production" => false,
-            other => {
-                return Err(format!(
-                    "FBX_ENVIRONMENT must be local, certification or production, not {other:?}"
-                ));
-            }
-        };
+        let faucet = environment()? != "production";
         let listen = required("FBX_LISTEN")?;
         let interval = required("FBX_SEAL_INTERVAL_MS")?;
         let feed_ca = match setting("FBX_FEED_CA")? {
@@ -267,8 +271,8 @@ async fn check_feed() -> Result<ExitCode, String> {
     .now();
     if !FixedFeed::new(None).offer(quote, now) {
         eprintln!(
-            "fbx-exchange: the feed's quote is not usable: mid {} at {}, read at {}; the server \
-             takes a quote under 10 s old and at most 1 s ahead (spec 1 rule 3)",
+            "fbx-exchange: the feed's quote is not usable: mid {} at {}, read at {} on this host's \
+             system clock; spec 1 rule 3 takes a quote under 10 s old and at most 1 s ahead",
             quote.mid.ticks(),
             quote.time.get(),
             now.get()
@@ -294,6 +298,12 @@ async fn install() -> Result<(), String> {
     let days: i32 = number("FBX_RETENTION_DAYS", &required("FBX_RETENTION_DAYS")?)?;
     if days < 1 {
         return Err("FBX_RETENTION_DAYS must be at least 1".to_owned());
+    }
+    if environment()? == "production" && days < PRODUCTION_RETENTION_DAYS {
+        return Err(format!(
+            "FBX_RETENTION_DAYS must be at least {PRODUCTION_RETENTION_DAYS} in production: \
+             records are kept 7 years (spec 1 Records 3)"
+        ));
     }
     let path_style = flag("FBX_S3_PATH_STYLE")?;
     let mut watched = tokio::task::JoinSet::new();
@@ -321,14 +331,16 @@ async fn install() -> Result<(), String> {
 }
 
 async fn make_bucket(s3: &aws_sdk_s3::Client, bucket: &str, days: i32) -> Result<(), String> {
-    use aws_sdk_s3::types::{
-        DefaultRetention, ObjectLockConfiguration, ObjectLockEnabled, ObjectLockRetentionMode,
-        ObjectLockRule,
-    };
     match s3.head_bucket().bucket(bucket).send().await {
-        Ok(_) => {
+        Ok(_) if has_retention(s3, bucket).await? => {
             check_retention(s3, bucket, days).await?;
             println!("bucket: already installed");
+            return Ok(());
+        }
+        Ok(_) => {
+            put_retention(s3, bucket, days).await?;
+            check_retention(s3, bucket, days).await?;
+            println!("bucket: finished, compliance retention {days} days");
             return Ok(());
         }
         Err(e) if e.raw_response().map(|r| r.status().as_u16()) == Some(404) => {}
@@ -345,6 +357,17 @@ async fn make_bucket(s3: &aws_sdk_s3::Client, bucket: &str, days: i32) -> Result
         .send()
         .await
         .map_err(|e| format!("bucket {bucket}: {e}"))?;
+    put_retention(s3, bucket, days).await?;
+    check_retention(s3, bucket, days).await?;
+    println!("bucket: installed, compliance retention {days} days");
+    Ok(())
+}
+
+async fn put_retention(s3: &aws_sdk_s3::Client, bucket: &str, days: i32) -> Result<(), String> {
+    use aws_sdk_s3::types::{
+        DefaultRetention, ObjectLockConfiguration, ObjectLockEnabled, ObjectLockRetentionMode,
+        ObjectLockRule,
+    };
     s3.put_object_lock_configuration()
         .bucket(bucket)
         .object_lock_configuration(
@@ -365,9 +388,27 @@ async fn make_bucket(s3: &aws_sdk_s3::Client, bucket: &str, days: i32) -> Result
         .send()
         .await
         .map_err(|e| format!("bucket {bucket} retention: {e}"))?;
-    check_retention(s3, bucket, days).await?;
-    println!("bucket: installed, compliance retention {days} days");
     Ok(())
+}
+
+async fn has_retention(s3: &aws_sdk_s3::Client, bucket: &str) -> Result<bool, String> {
+    use aws_sdk_s3::types::{ObjectLockConfiguration, ObjectLockEnabled, ObjectLockRule};
+    let lock = s3
+        .get_object_lock_configuration()
+        .bucket(bucket)
+        .send()
+        .await
+        .map_err(|e| format!("bucket {bucket}: {e}"))?;
+    let lock = lock.object_lock_configuration();
+    if lock.and_then(ObjectLockConfiguration::object_lock_enabled)
+        != Some(&ObjectLockEnabled::Enabled)
+    {
+        return Err(format!("bucket {bucket} exists without Object Lock"));
+    }
+    Ok(lock
+        .and_then(ObjectLockConfiguration::rule)
+        .and_then(ObjectLockRule::default_retention)
+        .is_some())
 }
 
 async fn check_retention(s3: &aws_sdk_s3::Client, bucket: &str, days: i32) -> Result<(), String> {

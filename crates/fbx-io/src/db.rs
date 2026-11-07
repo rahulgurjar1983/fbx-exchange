@@ -45,16 +45,13 @@ const INSTALL_MARK: &str = "made by fbx install as the journal's writer role";
 /// Names are quoted, so any database or role name works. Every run applies the migrations not
 /// yet applied. A role install made before (its comment is `INSTALL_MARK`) gets the password, the
 /// statement bound and the grants again, so a run after a password change applies it; any other
-/// role of that name is refused, as it may hold more.
+/// role of that name is refused, as it may hold more, before any migration runs. The role, its
+/// comment and its grants are one statement batch, so they commit together or not at all.
 ///
 /// # Errors
 ///
 /// Fails if a statement or migration fails, or the role exists and install did not make it.
 pub async fn install(admin: &mut Client, role: &str, password: &str) -> Result<(), IoError> {
-    embedded::migrations::runner()
-        .run_async(admin)
-        .await
-        .map_err(IoError::migration)?;
     let existing = admin
         .query_opt(
             "SELECT shobj_description(oid, 'pg_authid') FROM pg_roles WHERE rolname = $1",
@@ -71,6 +68,10 @@ pub async fn install(admin: &mut Client, role: &str, password: &str) -> Result<(
             ));
         }
     };
+    embedded::migrations::runner()
+        .run_async(admin)
+        .await
+        .map_err(IoError::migration)?;
     let row = admin
         .query_one(
             "SELECT format('%s ROLE %I LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT \
@@ -85,10 +86,8 @@ pub async fn install(admin: &mut Client, role: &str, password: &str) -> Result<(
             &[&role, &password, &TRANSACTION_TIMEOUT, &make, &INSTALL_MARK],
         )
         .await?;
-    for i in 0..row.len() {
-        let sql: String = row.get(i);
-        admin.batch_execute(&sql).await?;
-    }
+    let statements: Vec<String> = (0..row.len()).map(|i| row.get(i)).collect();
+    admin.batch_execute(&statements.join("; ")).await?;
     Ok(())
 }
 
