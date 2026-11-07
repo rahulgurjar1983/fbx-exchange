@@ -2,6 +2,7 @@
 set -euo pipefail
 dir="${1:?usage: deploy/make-secrets.sh <dir>}"
 command -v openssl >/dev/null || { echo "openssl is required" >&2; exit 1; }
+[ "$(id -u)" != 0 ] || { echo "run make-secrets not as root: the secret-holding services run as its uid" >&2; exit 1; }
 if [ -e "$dir" ] && [ -n "$(ls -A "$dir")" ]; then
   echo "$dir is not empty; refusing to overwrite or complete it" >&2
   exit 1

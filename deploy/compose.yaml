@@ -6,6 +6,8 @@ x-store: &store
   AWS_ENDPOINT_URL: http://minio:9000
   AWS_REGION: us-east-1
 
+x-debian-snapshot: &debian-snapshot "20261101T000000Z"
+
 x-hardened: &hardened
   cap_drop: [ALL]
   security_opt: ["no-new-privileges:true"]
@@ -31,7 +33,12 @@ services:
 
   minio:
     image: fbx-minio:${FBX_TAG:-local}
-    build: ./minio
+    build:
+      context: ./minio
+      args:
+        DEBIAN_SNAPSHOT: *debian-snapshot
+      additional_contexts:
+        snapshot: ./snapshot
     <<: *hardened
     command: ["server", "/data", "--address", ":9000"]
     environment:
@@ -61,16 +68,27 @@ services:
         set -e
         export MC_HOST_local="http://$$MINIO_ROOT_USER:$$MINIO_ROOT_PASSWORD@minio:9000"
         mc admin policy create local fbx-journal /etc/fbx/journal-policy.json >/dev/null
-        mc admin user remove local fbx-exchange >/dev/null 2>&1 || true
         printf '%s\n' "$$FBX_S3_SECRET" | mc admin user add local fbx-exchange >/dev/null
-        mc admin policy attach local fbx-journal --user fbx-exchange >/dev/null
+        held="$$(mc admin user info local fbx-exchange --json | sed -n 's/.*"policyName":"\([^"]*\)".*/\1/p' | tr , ' ')"
+        for policy in $$held; do
+          [ "$$policy" = fbx-journal ] || mc admin policy detach local "$$policy" --user fbx-exchange >/dev/null
+        done
+        case " $$held " in
+          *" fbx-journal "*) ;;
+          *) mc admin policy attach local fbx-journal --user fbx-exchange >/dev/null ;;
+        esac
         mc admin user info local fbx-exchange --json | grep -q '"policyName":"fbx-journal"' \
           || { echo "storage: fbx-exchange holds more than policy fbx-journal" >&2; exit 1; }
         echo "storage: user fbx-exchange holds only policy fbx-journal"
 
   chrony:
     image: fbx-chrony:${FBX_TAG:-local}
-    build: ./chrony
+    build:
+      context: ./chrony
+      args:
+        DEBIAN_SNAPSHOT: *debian-snapshot
+      additional_contexts:
+        snapshot: ./snapshot
     <<: *hardened
     networks: [clock]
     restart: unless-stopped
@@ -101,11 +119,17 @@ services:
         COMMIT;
         SELECT 'CREATE DATABASE journal' WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'journal') \gexec
         SELECT 'CREATE DATABASE identity OWNER fbx_keys' WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'identity') \gexec
+        ALTER DATABASE identity OWNER TO fbx_keys;
         SQL
 
   install:
     image: fbx-exchange:${FBX_TAG:-local}
-    build: ..
+    build:
+      context: ..
+      args:
+        DEBIAN_SNAPSHOT: *debian-snapshot
+      additional_contexts:
+        snapshot: ./snapshot
     <<: [*hardened, *secrets-owner]
     read_only: true
     depends_on:
@@ -151,7 +175,12 @@ services:
 
   front:
     image: fbx-front:${FBX_TAG:-local}
-    build: ./front
+    build:
+      context: ./front
+      args:
+        DEBIAN_SNAPSHOT: *debian-snapshot
+      additional_contexts:
+        snapshot: ./snapshot
     network_mode: "service:exchange"
     <<: *hardened
     read_only: true
