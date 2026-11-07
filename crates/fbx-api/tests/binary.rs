@@ -14,7 +14,7 @@ use aws_sdk_s3::types::{
 use axum::Router;
 use axum::routing::get;
 use axum_server::tls_rustls::RustlsConfig;
-use fbx_api::parse_ticker;
+use fbx_api::parse_book;
 use fbx_io::install;
 use fbx_journal::{Body, MAX_JSON_INT, Record, SkipReason};
 use rand::RngExt;
@@ -111,7 +111,9 @@ async fn bucket(tag: u64) -> String {
 
 fn ticker_at(time: OffsetDateTime) -> String {
     let time = time.format(&Rfc3339).expect("an RFC 3339 time");
-    format!("{{\"ask\":\"80665.16\",\"bid\":\"80617.64\",\"time\":\"{time}\"}}")
+    format!(
+        "{{\"bids\":[[\"80617.64\",\"1\",1]],\"asks\":[[\"80665.16\",\"1\",1]],\"auction_mode\":false,\"time\":\"{time}\"}}"
+    )
 }
 
 fn ticker_now() -> String {
@@ -137,7 +139,7 @@ async fn feed_serving(ticker: fn() -> String) -> (String, String) {
     .await
     .expect("a TLS config");
     let app = Router::new().route(
-        "/products/BTC-USDT/ticker",
+        "/products/BTC-USDT/book",
         get(move || async move { ticker() }),
     );
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
@@ -148,7 +150,7 @@ async fn feed_serving(ticker: fn() -> String) -> (String, String) {
     let server = axum_server::from_tcp_rustls(listener, config).expect("a server");
     tokio::spawn(async move { server.serve(app.into_make_service()).await });
     (
-        format!("https://localhost:{port}/products/BTC-USDT/ticker"),
+        format!("https://localhost:{port}/products/BTC-USDT/book?level=1"),
         cert,
     )
 }
@@ -395,7 +397,7 @@ async fn the_binary_seals_on_its_clock_with_coinbase_as_the_reference() {
     x.serving().await;
     tokio::time::sleep(Duration::from_secs(4)).await;
     let records = x.records().await;
-    let mid = parse_ticker(ticker_now().as_bytes())
+    let mid = parse_book(ticker_now().as_bytes())
         .expect("the served ticker parses")
         .mid;
     let references: Vec<_> = records
@@ -1334,7 +1336,7 @@ async fn check_feed_prints_one_quote_from_a_trusted_feed_and_fails_on_an_untrust
         "{}",
         String::from_utf8_lossy(&ok.stderr)
     );
-    let mid = parse_ticker(ticker_now().as_bytes())
+    let mid = parse_book(ticker_now().as_bytes())
         .expect("the served ticker parses")
         .mid;
     let out = String::from_utf8_lossy(&ok.stdout);
