@@ -217,10 +217,10 @@ feed_rc=0
 feed="$(timeout 120 "${compose[@]}" run --rm --no-deps -T exchange check-feed 2>"$work/feed.err")" || feed_rc=$?
 why="$(grep '^fbx-exchange:' "$work/feed.err" || true)"
 case "$feed_rc" in
-  0) echo "PASS: the image reads the live Coinbase ticker over verified TLS, and the quote passes rule 3 on the host's clock: $feed" ;;
+  0) echo "PASS: the image reads the live Coinbase level-1 book over verified TLS, and the quote passes rule 3 on the host's clock: $feed" ;;
   2) grep -q "spec 1 rule 3 takes a quote under 10 s old" <<<"$why" \
        || { echo "FAIL: check-feed exited 2 without naming rule 3's age check: $why" >&2; exit 1; }
-     echo "PASS: the image reads the live Coinbase ticker over verified TLS, but the quote fails rule 3 on the host's clock: $why" ;;
+     echo "PASS: the image reads the live Coinbase level-1 book over verified TLS, but the quote fails rule 3 on the host's clock: $why" ;;
   *) echo "FAIL: check-feed could not read Coinbase from inside the image (exit $feed_rc): $why" >&2; exit 1 ;;
 esac
 
