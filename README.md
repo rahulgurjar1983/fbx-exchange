@@ -303,10 +303,12 @@ graph LR
   c0 --> c3
   c0 --> c4
   c0 --> c5
+  c0 -.->|tests| c3
   c3 --> c1
   c3 --> c4
   c3 -.->|tests| c2
   c4 --> c2
+  c5 --> c1
   c5 --> c2
   c5 --> c3
   c5 --> c4
