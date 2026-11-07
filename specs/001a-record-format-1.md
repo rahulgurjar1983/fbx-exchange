@@ -211,7 +211,7 @@ The `book` map, in this order:
 
 | Field | CBOR value |
 | --- | --- |
-| `engine` | the engine (its configuration, the fee, collar and open-order limit, is not stored: it is rebuilt from `rule_version` 1, and the round trip checks it): each account's funds, faucet day and client order id answers (rejections included); the open orders with their priority, batch, reserve and fee reserve; the filled, cancelled and expired orders; every account's rotation number; the accounts opened this batch; the sealed batch with its frozen reference and orders; the queued requests; the fee account |
+| `engine` | the engine (its configuration, the fee, collar and open-order limit, is not stored: it is rebuilt from `rule_version` 1, and the round trip checks it): each account's funds (BTC in satoshis, USDT in micro-USDT, each asset in its smallest unit at the `assets` scale), faucet day and client order id answers (rejections included); the open orders with their priority, batch, reserve (a sell's in satoshis, a buy's in micro-USDT) and fee reserve; the filled, cancelled and expired orders; every account's rotation number; the accounts opened this batch; the sealed batch with its frozen reference and orders; the queued requests; the fee account |
 | `batches` | the seal position of each batch id the book has sealed, by batch id; every open order's batch is in it |
 | `sealed` | the sealed batch's position, or `null` |
 | `reference` | the frozen reference in ticks, or `null` |
@@ -323,7 +323,8 @@ They run with `env=$(check/test_env.sh) && eval "$env"`, then `cargo test --lock
      - a passive fill pays 0.
    - Balance records follow section 6's order: one faucet-credit transaction, and one outcome transaction with a fill and a queued cancel, checking the exact order and positions of every record across both.
    - The same `client_id` from one account in one book gives the first answer again.
-   - BTC balances are satoshis: a sell of n lots reserves n × 10,000 satoshis and a release gives the same back; a buy fill of n lots credits n × 10,000 satoshis; a sell fill debits them from the reserve; the BTC sum over accounts after a fill equals the sum before. Under format 1 only whole lots move, so a replay refuses a BTC balance record whose `available` or `reserved` is not a multiple of 10,000. Spec 3's deposits, in a later format, lift that rule.
+   - The engine counts satoshis, read from the engine itself, not from records (red on an engine that counts lots): after a faucet claim `funds` reports 10,000,000 satoshis available; a sell of 1 lot moves exactly 10,000 from available to reserved and its open order holds 10,000; a sell of the largest order, 10,000,000 lots, needs and reserves 10^11 satoshis; a buy fill of 1 lot adds 10,000 to the buyer's available.
+   - BTC balances are satoshis: a sell of n lots reserves n × 10,000 satoshis and a release gives the same back; a buy fill of n lots credits n × 10,000 satoshis; a sell fill debits them from the reserve; the BTC sum over accounts after a fill equals the sum before. Under format 1 only whole lots move, so the writer refuses to append, and a replay refuses, a BTC balance record whose `available` or `reserved` is not a multiple of 10,000; a writer-side test shows the append refused and nothing written. Spec 3's deposits, in a later format, lift that rule.
    - A faucet claim credits exactly 10,000,000 satoshis (1,000 lots) and 10,000,000,000 micro-USDT. A replay refuses other amounts, an unknown or repeated asset, an empty array, and a second claim in one day.
 5. **`C`.**
    - The `fbx-seal-v3` vectors match in Python and Rust. One of the five spans two generations, as rule 11 asks.
