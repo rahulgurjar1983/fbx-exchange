@@ -635,19 +635,36 @@ async fn the_database_refuses_an_envelope_that_breaks_record_format_1() {
         G1.get(),
         tail.hash
     );
-    raw.execute("SELECT fbx_append($1, $2)", &[&w.epoch(), &vec![listed]])
+    let err = raw
+        .execute("SELECT fbx_append($1, $2)", &[&w.epoch(), &vec![listed]])
         .await
-        .expect("the database takes a book_listed line");
-    let tail = w.tail().await.expect("tail").expect("a tail");
-    let released = format!(
-        "{{\"account\":\"{:032x}\",\"body\":{{}},\"fmt\":1,\"gen\":\"{:032x}\",\"kind\":\"fee_released\",\"prev\":\"{}\",\"seq\":8,\"time\":\"2026-11-05T00:00:08.000000Z\"}}",
-        1,
-        G1.get(),
-        tail.hash
+        .expect_err("a kind Rust cannot read yet");
+    assert_eq!(
+        err.code().map(tokio_postgres::error::SqlState::code),
+        Some("FB003"),
+        "{err}"
     );
-    raw.execute("SELECT fbx_append($1, $2)", &[&w.epoch(), &vec![released]])
-        .await
-        .expect("the database takes a fee_released line");
+    let line = r[5].to_line().expect("line");
+    for (what, time) in [
+        ("month 13", "2026-13-05T00:00:07.000000Z"),
+        ("before 1970", "1969-12-31T23:59:59.000000Z"),
+        ("day 32", "2026-11-32T00:00:07.000000Z"),
+    ] {
+        let at = line.find("\"time\":\"").expect("a time") + 8;
+        let bad = format!("{}{time}{}", &line[..at], &line[at + 27..]);
+        let err = raw
+            .execute(
+                "SELECT fbx_append($1, $2)",
+                &[&w.epoch(), &vec![bad.clone()]],
+            )
+            .await
+            .expect_err(what);
+        assert_eq!(
+            err.code().map(tokio_postgres::error::SqlState::code),
+            Some("FB003"),
+            "{what}: {bad}: {err}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -696,6 +713,28 @@ async fn the_database_refuses_an_envelope_spelled_other_than_canonically() {
     w.append(&r[5..])
         .await
         .expect("the canonical line is taken");
+}
+
+#[tokio::test]
+async fn the_database_refuses_a_launch_that_names_an_account() {
+    let db = fresh().await;
+    let r = records(1);
+    let w = writer(&db, "a", Duration::from_secs(30)).await;
+    let raw = connect(&db.writer_url).await;
+    let launch = r[0].to_line().expect("line").replacen(
+        "\"account\":null",
+        &format!("\"account\":\"{:032x}\"", 1),
+        1,
+    );
+    let err = raw
+        .execute("SELECT fbx_append($1, $2)", &[&w.epoch(), &vec![launch]])
+        .await
+        .expect_err("a generation's first record concerns no account");
+    assert_eq!(
+        err.code().map(tokio_postgres::error::SqlState::code),
+        Some("FB003"),
+        "{err}"
+    );
 }
 
 #[tokio::test]
