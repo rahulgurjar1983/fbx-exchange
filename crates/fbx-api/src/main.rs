@@ -674,7 +674,7 @@ async fn s3_client(path_style: bool, lease: Duration) -> aws_sdk_s3::Client {
 
 #[cfg(test)]
 mod tests {
-    use super::{CHRONY_EVERY, READING_MAX_AGE, connect};
+    use super::{CHRONY_EVERY, READING_MAX_AGE, connect, take_fetch};
 
     #[tokio::test]
     async fn a_session_opened_as_the_writer_role_lives_through_a_statement_past_its_role_bound() {
@@ -718,6 +718,22 @@ mod tests {
             watched.try_join_next().is_none(),
             "the connection did not end"
         );
+    }
+
+    #[test]
+    fn a_book_that_gives_no_quote_leaves_a_usable_held_quote_to_age_out() {
+        use fbx_api::{Feed, FixedFeed, Quote};
+        use fbx_core::Price;
+        use fbx_journal::UtcMicros;
+        let held = Quote {
+            mid: Price::new(7_587_684),
+            time: UtcMicros::new(1_794_025_080_000_000),
+        };
+        let feed = FixedFeed::new(Some(held));
+        let now = UtcMicros::new(1_794_025_083_000_000);
+        let (state, _) = take_fetch(Ok(None), &feed, now);
+        assert_eq!(state, "feed_no_quote");
+        assert_eq!(feed.latest(), Some(held));
     }
 
     #[test]
