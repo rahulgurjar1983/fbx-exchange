@@ -423,7 +423,7 @@ async fn the_database_refuses_generation_rule_breaks() {
             .is_chain_break()
     );
     let second_launch = format!(
-        "{{\"account\":null,\"body\":{{\"rule_version\":1}},\"gen\":\"{:032x}\",\"kind\":\"launch\",\"prev\":\"{}\",\"seq\":11,\"time\":\"2026-11-05T00:00:01.000000Z\"}}",
+        "{{\"account\":null,\"body\":{{\"rule_version\":1}},\"fmt\":1,\"gen\":\"{:032x}\",\"kind\":\"launch\",\"prev\":\"{}\",\"seq\":11,\"time\":\"2026-11-05T00:00:01.000000Z\"}}",
         G1.get(),
         tail.hash
     );
@@ -525,17 +525,17 @@ async fn malformed_lines_are_refused_and_every_accepted_line_segments() {
     let raw = connect(&db.writer_url).await;
     let bad = [
         format!(
-            "{{\"account\":null,\"body\":{{}},\"gen\":\"{generation}\",\"kind\":\"mystery\",\"prev\":\"{prev}\",\"seq\":6,\"time\":\"2026-11-05T00:00:01.000000Z\"}}"
+            "{{\"account\":null,\"body\":{{}},\"fmt\":1,\"gen\":\"{generation}\",\"kind\":\"mystery\",\"prev\":\"{prev}\",\"seq\":6,\"time\":\"2026-11-05T00:00:01.000000Z\"}}"
         ),
         format!(
-            "{{\"account\":null,\"body\":{{}},\"gen\":\"{:032x}\",\"kind\":\"region_loss_recovery\",\"prev\":\"{prev}\",\"seq\":6,\"time\":\"2026-11-05T00:00:01.000000Z\"}}",
+            "{{\"account\":null,\"body\":{{}},\"fmt\":1,\"gen\":\"{:032x}\",\"kind\":\"region_loss_recovery\",\"prev\":\"{prev}\",\"seq\":6,\"time\":\"2026-11-05T00:00:01.000000Z\"}}",
             9
         ),
         format!(
-            "{{\"account\":null,\"body\":{{\"error_ns\":1,\"offset_ns\":0}},\"gen\":\"{generation}\",\"kind\":\"clock_sample\",\"prev\":\"{prev}\",\"seq\":null,\"time\":\"2026-11-05T00:00:01.000000Z\"}}"
+            "{{\"account\":null,\"body\":{{\"error_ns\":1,\"offset_ns\":0}},\"fmt\":1,\"gen\":\"{generation}\",\"kind\":\"clock_sample\",\"prev\":\"{prev}\",\"seq\":null,\"time\":\"2026-11-05T00:00:01.000000Z\"}}"
         ),
         format!(
-            "{{\"account\":null,\"body\":{{\"error_ns\":1,\"offset_ns\":0}},\"gen\":\"{generation}\",\"kind\":\"clock_sample\",\"seq\":6,\"time\":\"2026-11-05T00:00:01.000000Z\"}}"
+            "{{\"account\":null,\"body\":{{\"error_ns\":1,\"offset_ns\":0}},\"fmt\":1,\"gen\":\"{generation}\",\"kind\":\"clock_sample\",\"seq\":6,\"time\":\"2026-11-05T00:00:01.000000Z\"}}"
         ),
         "not json".to_owned(),
     ];
@@ -557,6 +557,91 @@ async fn malformed_lines_are_refused_and_every_accepted_line_segments() {
     w.define_segment(1, 10)
         .await
         .expect("every accepted line segments");
+}
+
+#[tokio::test]
+async fn the_database_refuses_an_envelope_that_breaks_record_format_1() {
+    let db = fresh().await;
+    let r = records(6);
+    let mut w = writer(&db, "a", Duration::from_secs(30)).await;
+    w.append(&r[..5]).await.expect("append");
+    let raw = connect(&db.writer_url).await;
+    let next: serde_json::Value =
+        serde_json::from_str(&r[5].to_line().expect("line")).expect("JSON");
+    let with = |key: &str, value: Option<serde_json::Value>| {
+        let mut v = next.clone();
+        let map = v.as_object_mut().expect("an object");
+        match value {
+            Some(x) => map.insert(key.to_owned(), x),
+            None => map.remove(key),
+        };
+        v.to_string()
+    };
+    use serde_json::json;
+    let bad = [
+        ("no fmt", with("fmt", None)),
+        ("fmt 0", with("fmt", Some(json!(0)))),
+        ("fmt -1", with("fmt", Some(json!(-1)))),
+        ("fmt 1.5", with("fmt", Some(json!(1.5)))),
+        ("fmt 1.0", with("fmt", Some(json!(1.0)))),
+        ("fmt \"1\"", with("fmt", Some(json!("1")))),
+        ("fmt true", with("fmt", Some(json!(true)))),
+        ("fmt null", with("fmt", Some(serde_json::Value::Null))),
+        ("fmt 2", with("fmt", Some(json!(2)))),
+        ("an extra key", with("extra", Some(json!(1)))),
+        (
+            "a 31-hex account",
+            with("account", Some(json!("0".repeat(31)))),
+        ),
+        (
+            "a 33-hex account",
+            with("account", Some(json!("0".repeat(33)))),
+        ),
+        (
+            "an upper-case account",
+            with("account", Some(json!("A".repeat(32)))),
+        ),
+        ("a numeric account", with("account", Some(json!(1)))),
+        ("seq 1.5", with("seq", Some(json!(1.5)))),
+        ("seq true", with("seq", Some(json!(true)))),
+        ("seq \"6\"", with("seq", Some(json!("6")))),
+    ];
+    for (what, line) in bad {
+        let err = raw
+            .execute(
+                "SELECT fbx_append($1, $2)",
+                &[&w.epoch(), &vec![line.clone()]],
+            )
+            .await
+            .expect_err(what);
+        assert_eq!(
+            err.code().map(tokio_postgres::error::SqlState::code),
+            Some("FB003"),
+            "{what}: {err}"
+        );
+    }
+    w.append(&r[5..])
+        .await
+        .expect("the unchanged line is taken");
+    let tail = w.tail().await.expect("tail").expect("a tail");
+    let listed = format!(
+        "{{\"account\":null,\"body\":{{}},\"fmt\":1,\"gen\":\"{:032x}\",\"kind\":\"book_listed\",\"prev\":\"{}\",\"seq\":7,\"time\":\"2026-11-05T00:00:07.000000Z\"}}",
+        G1.get(),
+        tail.hash
+    );
+    raw.execute("SELECT fbx_append($1, $2)", &[&w.epoch(), &vec![listed]])
+        .await
+        .expect("the database takes a book_listed line");
+    let tail = w.tail().await.expect("tail").expect("a tail");
+    let released = format!(
+        "{{\"account\":\"{:032x}\",\"body\":{{}},\"fmt\":1,\"gen\":\"{:032x}\",\"kind\":\"fee_released\",\"prev\":\"{}\",\"seq\":8,\"time\":\"2026-11-05T00:00:08.000000Z\"}}",
+        1,
+        G1.get(),
+        tail.hash
+    );
+    raw.execute("SELECT fbx_append($1, $2)", &[&w.epoch(), &vec![released]])
+        .await
+        .expect("the database takes a fee_released line");
 }
 
 #[tokio::test]
