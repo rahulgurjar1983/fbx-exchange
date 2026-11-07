@@ -78,8 +78,6 @@ use tokio_postgres::NoTls;
 
 const READING_MAX_AGE: Duration = fbx_budget::READING_MAX_AGE;
 const INSTALL_LEASE: Duration = fbx_budget::INSTALL_LEASE;
-const DATABASE_LIMITS: &str =
-    "SET statement_timeout = '5s'; SET lock_timeout = '5s'; SET transaction_timeout = '5s'";
 const CHRONY_EVERY: Duration = fbx_budget::CHRONY_EVERY;
 const CHRONY_PROBE_FOR: Duration = fbx_budget::CHRONY_PROBE_FOR;
 const CONNECT_TIMEOUT: Duration = fbx_budget::CONNECT_BOUND;
@@ -239,7 +237,10 @@ impl Settings {
                 .map_err(|_e| format!("FBX_LISTEN is not an address: {listen:?}"))?,
             seal_interval: Duration::from_millis(number("FBX_SEAL_INTERVAL_MS", &interval)?),
             holder: optional("FBX_HOLDER", "fbx-exchange")?,
-            lease: Duration::from_millis(lease_ms(&optional("FBX_LEASE_MS", "15000")?)?),
+            lease: Duration::from_millis(lease_ms(&optional(
+                "FBX_LEASE_MS",
+                &fbx_budget::DEFAULT_LEASE.as_millis().to_string(),
+            )?)?),
             rate: u32::try_from(positive("FBX_RATE", &optional("FBX_RATE", "20")?)?)
                 .map_err(|_e| "FBX_RATE is too large".to_owned())?,
             peer_rate: u32::try_from(positive(
@@ -553,7 +554,7 @@ async fn connect(
             Err(e) => format!("{what}: the connection failed: {e}"),
         }
     });
-    tokio::time::timeout(CONNECT_TIMEOUT, client.batch_execute(DATABASE_LIMITS))
+    tokio::time::timeout(CONNECT_TIMEOUT, client.batch_execute(&database_limits()))
         .await
         .map_err(|_e| format!("{what}: no answer in 5 s"))?
         .map_err(|e| format!("{what}: {e}"))?;
@@ -652,6 +653,14 @@ async fn run() -> Result<(), String> {
             None => "no watched task is left".to_owned(),
         }),
     }
+}
+
+fn database_limits() -> String {
+    let bound = fbx_budget::SESSION_BOUND.as_millis();
+    format!(
+        "SET statement_timeout = '{bound}ms'; SET lock_timeout = '{bound}ms'; \
+         SET transaction_timeout = '{bound}ms'"
+    )
 }
 
 fn bucket_attempt(lease: Duration) -> Duration {

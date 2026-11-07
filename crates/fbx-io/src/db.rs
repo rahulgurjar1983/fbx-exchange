@@ -9,18 +9,26 @@ mod embedded {
     refinery::embed_migrations!("migrations");
 }
 
-/// The default bound on every writer transaction (spec 1 Records 3).
+/// The default bound on every writer transaction (spec 1 Records 3), as `PostgreSQL` reads it.
 ///
 /// It keeps a stalled old writer from holding up a takeover for long. A session can lower or
 /// lift its own default, so a takeover also ends any writer session that holds the lease row
-/// for more than 5 seconds.
-pub const TRANSACTION_TIMEOUT: &str = "2s";
+/// for more than [`BLOCKER_GRACE`].
+fn transaction_timeout() -> String {
+    interval(fbx_budget::WRITER_TRANSACTION_BOUND)
+}
 
-/// The bound on the one transaction that takes the lease.
+/// The bound on the one transaction that takes the lease, as `PostgreSQL` reads it.
 ///
 /// It may wait for in-flight writer transactions; after [`BLOCKER_GRACE`] it ends the writer
-/// sessions that block it and are older than [`TRANSACTION_TIMEOUT`].
-pub const ACQUIRE_TIMEOUT: &str = "8s";
+/// sessions that block it and are older than the writer transaction bound.
+fn acquire_timeout() -> String {
+    interval(fbx_budget::LEASE_ACQUIRE_BOUND)
+}
+
+fn interval(d: Duration) -> String {
+    format!("{}ms", d.as_millis())
+}
 
 pub use fbx_budget::{BLOCKER_GRACE, STATEMENT_BOUND};
 
@@ -78,7 +86,13 @@ pub async fn install(admin: &mut Client, role: &str, password: &str) -> Result<(
                     format('GRANT EXECUTE ON FUNCTION public.fbx_acquire(text, bigint), \
                             public.fbx_renew(bigint, bigint), public.fbx_append(bigint, text[]), \
                             public.fbx_define_segment(bigint, bigint, bigint) TO %I', $1::text)",
-            &[&role, &password, &TRANSACTION_TIMEOUT, &make, &INSTALL_MARK],
+            &[
+                &role,
+                &password,
+                &transaction_timeout(),
+                &make,
+                &INSTALL_MARK,
+            ],
         )
         .await?;
     let statements: Vec<String> = (0..row.len()).map(|i| row.get(i)).collect();
@@ -117,7 +131,10 @@ impl JournalDb {
         let (watch, watch_connection) = tokio_postgres::connect(url, NoTls).await?;
         tokio::spawn(watch_connection);
         client
-            .batch_execute(&format!("SET transaction_timeout = '{ACQUIRE_TIMEOUT}'"))
+            .batch_execute(&format!(
+                "SET transaction_timeout = '{}'",
+                acquire_timeout()
+            ))
             .await?;
         let pid: i32 = client
             .query_one("SELECT pg_backend_pid()", &[])
@@ -380,7 +397,7 @@ async fn end_stale_blockers(watch: &Client, waiter: i32) -> Result<(), IoError> 
              JOIN pg_stat_activity a ON a.pid = b.pid
              WHERE a.usename = current_user
                AND a.xact_start < clock_timestamp() - $2::text::interval",
-            &[&waiter, &TRANSACTION_TIMEOUT],
+            &[&waiter, &transaction_timeout()],
         )
         .await?;
     Ok(())

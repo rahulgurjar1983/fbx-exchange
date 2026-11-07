@@ -2,11 +2,13 @@ Every timing of the FBX batch exchange, in one place, with the rule each comes f
 spec 2). The other crates read their timings here; none keeps its own.
 
 It also holds the gap model. The writer's lease must hold through every statement and bucket
-call. A lease check renews once a threshold has passed since the last renewal: a third of the
-lease before a commit and on the seal path, a tenth before each step of the archive, the
-reconcile and the start. At most one bounded operation runs between two checks, so the longest time a lease must
-cover is the threshold, the longest operation, and the renew statement itself. [`worst_gap`]
-computes it for each path in [`PATHS`]; the tests require it under the lease for every lease
-from [`MIN_LEASE`] to an hour.
+call that can lead to a write. Each such operation is checked first: the check renews the lease
+once a threshold has passed since the last renewal began, a third of the lease before a statement
+or chrony read on the request and seal paths, a tenth before every bucket call and every
+statement of the archive, the reconcile and the start. So from a renewal's start the lease must
+cover the worst threshold and the operation after it, then the renew statement. [`worst_gap`]
+computes that for each path in [`PATHS`], from the operation bounds: a statement 2.5 s, a chrony
+read 500 ms, a bucket get [`bucket_get`] and a bucket put [`bucket_put`]. The tests require it
+under the lease for every lease from [`MIN_LEASE`] to [`MAX_LEASE`].
 
 This crate does no I/O and reads no clock.

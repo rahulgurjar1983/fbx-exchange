@@ -87,6 +87,13 @@ pub const INSTALL_BOUND: Duration = ms(15_000);
 pub const INSTALL_LEASE: Duration = ms(15_000);
 /// The longest one bucket attempt may take, whatever the lease.
 pub const BUCKET_ATTEMPT_MAX: Duration = ms(3_000);
+/// The writer role's server-side `transaction_timeout`, a little under [`STATEMENT_BOUND`] so the
+/// server ends a stalled writer transaction before the client gives up on it.
+pub const WRITER_TRANSACTION_BOUND: Duration = ms(2_000);
+/// The server-side bound on the one transaction that takes the lease.
+pub const LEASE_ACQUIRE_BOUND: Duration = ms(8_000);
+/// The server-side statement, lock and transaction bound on the API's database sessions.
+pub const SESSION_BOUND: Duration = ms(5_000);
 
 /// One bucket attempt's bound: the lesser of [`BUCKET_ATTEMPT_MAX`] and an eighth of the lease.
 #[must_use]
@@ -105,12 +112,26 @@ pub const fn bucket_call(lease: Duration) -> Duration {
     div(lease, 4)
 }
 
+/// A bucket get's bound: the call, then its body read, bounded by one attempt.
+#[must_use]
+pub const fn bucket_get(lease: Duration) -> Duration {
+    bucket_call(lease).saturating_add(bucket_attempt(lease))
+}
+
+/// A bucket put's bound: the put call, then the get that checks the bytes after a 412.
+#[must_use]
+pub const fn bucket_put(lease: Duration) -> Duration {
+    bucket_call(lease).saturating_add(bucket_get(lease))
+}
+
 /// When a lease check renews.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Threshold {
-    /// Before a commit, and on the paths built of commits: once a third of the lease has passed.
+    /// Before a statement or chrony read on the request and seal paths, and before the finals
+    /// read: once a third of the lease has passed.
     Commit,
-    /// Before each step of the archive, the reconcile and the start: once a tenth has passed.
+    /// Before every bucket call, and before each statement of the archive, the reconcile and
+    /// the start: once a tenth has passed.
     Unit,
 }
 
@@ -128,8 +149,10 @@ pub const fn threshold(kind: Threshold, lease: Duration) -> Duration {
 pub enum Op {
     /// One journal statement.
     Statement,
-    /// One bucket call.
-    BucketCall,
+    /// One bucket get, its body included.
+    BucketGet,
+    /// One bucket put, the get after a 412 included.
+    BucketPut,
     /// One chrony read.
     ChronyRead,
 }
@@ -139,72 +162,82 @@ pub enum Op {
 pub const fn op_bound(op: Op, lease: Duration) -> Duration {
     match op {
         Op::Statement => STATEMENT_BOUND,
-        Op::BucketCall => bucket_call(lease),
+        Op::BucketGet => bucket_get(lease),
+        Op::BucketPut => bucket_put(lease),
         Op::ChronyRead => CHRONY_READ_BOUND,
     }
 }
 
-/// A path that runs under the lease, with a check of `threshold` before each of its operations.
+/// One operation of a path and the threshold of the check just before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Step {
+    /// When the check before the operation renews.
+    pub threshold: Threshold,
+    /// The operation.
+    pub op: Op,
+}
+
+/// A path that runs under the lease, as the steps it can take, each operation checked first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Path {
     /// The path's name.
     pub name: &'static str,
-    /// When its checks renew.
-    pub threshold: Threshold,
-    /// The kinds of operation it runs.
-    pub ops: &'static [Op],
+    /// Every (threshold, operation) step the path can take.
+    pub steps: &'static [Step],
 }
 
-/// Every path that runs under the writer's lease.
+const fn step(threshold: Threshold, op: Op) -> Step {
+    Step { threshold, op }
+}
+
+const COMMIT: Step = step(Threshold::Commit, Op::Statement);
+const CHRONY: Step = step(Threshold::Commit, Op::ChronyRead);
+const UNIT: Step = step(Threshold::Unit, Op::Statement);
+const GET: Step = step(Threshold::Unit, Op::BucketGet);
+const PUT: Step = step(Threshold::Unit, Op::BucketPut);
+
+/// Every path that runs under the writer's lease. A request can seal a passed time and archive
+/// its outcome first, so its steps include the seal's and the archive's.
 pub const PATHS: &[Path] = &[
     Path {
         name: "request",
-        threshold: Threshold::Commit,
-        ops: &[Op::Statement, Op::ChronyRead],
+        steps: &[COMMIT, CHRONY, UNIT, PUT],
     },
     Path {
         name: "seal",
-        threshold: Threshold::Commit,
-        ops: &[Op::Statement, Op::ChronyRead],
+        steps: &[COMMIT, CHRONY],
     },
     Path {
         name: "snapshot",
-        threshold: Threshold::Commit,
-        ops: &[Op::BucketCall, Op::Statement],
+        steps: &[PUT, COMMIT],
     },
     Path {
         name: "finals",
-        threshold: Threshold::Commit,
-        ops: &[Op::Statement],
+        steps: &[COMMIT],
     },
     Path {
         name: "archive",
-        threshold: Threshold::Unit,
-        ops: &[Op::Statement, Op::BucketCall],
+        steps: &[UNIT, PUT],
     },
     Path {
         name: "reconcile",
-        threshold: Threshold::Unit,
-        ops: &[Op::Statement, Op::BucketCall],
+        steps: &[UNIT, GET],
     },
     Path {
         name: "start",
-        threshold: Threshold::Unit,
-        ops: &[Op::Statement, Op::BucketCall],
+        steps: &[UNIT, GET],
     },
 ];
 
-/// The longest a lease must hold between two renewals on a path of `ops` checked at `kind`:
-/// the threshold, the longest operation, then the renew statement.
+/// The longest a lease must hold from a renewal's start on a path of `steps`: the worst
+/// threshold and operation after it, then the renew statement.
 #[must_use]
-pub fn worst_gap(kind: Threshold, ops: &[Op], lease: Duration) -> Duration {
-    let longest = ops
+pub fn worst_gap(steps: &[Step], lease: Duration) -> Duration {
+    steps
         .iter()
-        .map(|op| op_bound(*op, lease))
+        .map(|s| threshold(s.threshold, lease).saturating_add(op_bound(s.op, lease)))
         .max()
-        .unwrap_or(Duration::ZERO);
-    threshold(kind, lease)
-        .saturating_add(longest)
+        .unwrap_or(Duration::ZERO)
         .saturating_add(STATEMENT_BOUND)
 }
 

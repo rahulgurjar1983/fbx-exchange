@@ -7,6 +7,6 @@ mod error;
 mod store;
 
 pub use archive::Archiver;
-pub use db::{ACQUIRE_TIMEOUT, BLOCKER_GRACE, JournalDb, TRANSACTION_TIMEOUT, install};
+pub use db::{BLOCKER_GRACE, JournalDb, install};
 pub use error::IoError;
 pub use store::{Put, SegmentStore};
