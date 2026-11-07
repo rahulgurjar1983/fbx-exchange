@@ -727,14 +727,20 @@ counsel reviews it before any licence application.
       fixed maximum; paged at 60 seconds of lag); service is back within 1 hour.
     - **Drill:** every week, a restore from the backup bucket alone into an empty account in
       the backup region runs automatically, and the result goes on the status page.
-7. **Clocks.** The server syncs to the Amazon Time Sync Service with chrony, which reports its
-   own error estimate. Once a minute, and whenever the clock's state changes, a clock sample (offset and error) is journaled; the writer also reads the error before every seal. If the
+7. **Clocks.** The server syncs, with chrony, to the Amazon Time Sync Service's NTP endpoint
+   (169.254.169.123) and nothing else: no other server, no PTP hardware clock and no local leap
+   table. chrony reports its own error estimate. Once a minute, and whenever the clock's state changes, a clock sample (offset and error) is journaled; the writer also reads the error before every seal. If the
    error goes above 1 ms or sync is lost, new orders and modifies are rejected and seals stop
    (each scheduled time journaled as "seal skipped: clock") until it recovers, and the on-call
    is paged. A leap second that chrony announces (leap status "Insert second" or "Delete
-   second") counts as lost sync: the Amazon Time Sync endpoint smears leap seconds and never
-   announces one (EC2 User Guide, "Set the time reference on your EC2 instance"; only the PTP
-   hardware clock follows UTC's leap seconds), so a clock that does is not on the source we trust. No batch is sealed on an untrusted clock. A batch sealed just before the fault
+   second") counts as lost sync, for as long as chrony reports it: the endpoint smears leap
+   seconds and never announces one (EC2 User Guide, "Set the time reference on your EC2
+   instance"; only the PTP hardware clock follows UTC's leap seconds), so an announcement means
+   the clock is not on that source, and the fault lasts until the source is fixed. During a leap
+   smear the server's time, and so every record time, follows the endpoint's smeared time, up to
+   half a second from UTC at the leap; chrony's bound is against that source. The local Compose
+   stack uses the public NTP pool, so it does not meet the endpoint-only source requirement; a
+   leap announcement still counts as lost sync there. No batch is sealed on an untrusted clock. A batch sealed just before the fault
    still gets its outcome a few milliseconds later, and that record carries the clock error, so
    its execution time is marked as untrusted rather than hidden. Its trade reports carry "time
    uncertain" (rule 13). Cancels and cancel-all are
