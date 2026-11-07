@@ -1312,7 +1312,46 @@ mod tests {
 
     use serde_json::json;
 
-    use super::{Buckets, MAX_JSON_INT, number, take};
+    use super::{Buckets, Gate, MAX_JSON_INT, gate_answer, number, take};
+
+    #[test]
+    fn an_open_gate_with_a_fresh_beat_is_stopped_once_the_lease_has_run_out() {
+        let now = Duration::from_secs(100);
+        let fresh = Duration::from_millis(99_950);
+        let code = |r: Result<(), super::ApiError>| r.err().map(|e| e.code);
+        assert_eq!(
+            code(gate_answer(
+                Gate::Open,
+                now,
+                fresh,
+                now + Duration::from_secs(1)
+            )),
+            None
+        );
+        assert_eq!(
+            code(gate_answer(Gate::Open, now, fresh, now)),
+            Some("stopped"),
+            "the lease ran out though the loop beat 50 ms ago"
+        );
+        assert_eq!(
+            code(gate_answer(
+                Gate::Open,
+                now,
+                Duration::from_secs(94),
+                now + Duration::from_secs(1)
+            )),
+            Some("records_unavailable")
+        );
+        assert_eq!(
+            code(gate_answer(
+                Gate::Stopped,
+                now,
+                fresh,
+                now + Duration::from_secs(1)
+            )),
+            Some("stopped")
+        );
+    }
 
     #[test]
     fn a_body_number_above_the_journal_bound_is_range_at_the_api() {

@@ -246,6 +246,7 @@ async fn forward(
 }
 
 struct Parts {
+    lease: Duration,
     journal_admin: String,
     journal_url: String,
     api_journal_url: String,
@@ -278,6 +279,7 @@ async fn parts() -> Parts {
         .await
         .expect("the identity schema");
     Parts {
+        lease: LEASE,
         journal_admin,
         api_journal_url: journal_url.clone(),
         journal_url,
@@ -382,7 +384,7 @@ async fn serve_with<C: Clock + Send + Sync + 'static>(
     clock: Arc<C>,
     config: AppConfig,
 ) -> Server {
-    let db = JournalDb::connect(&p.journal_url, "http", LEASE)
+    let db = JournalDb::connect(&p.journal_url, "http", p.lease)
         .await
         .expect("the lease is free");
     let start = now_micros();
@@ -1353,7 +1355,8 @@ async fn a_chunked_body_is_refused_as_ambiguous_framing() {
 
 #[tokio::test]
 async fn every_request_is_answered_while_the_service_loop_is_wedged_in_the_bucket() {
-    let p = parts().await;
+    let mut p = parts().await;
+    p.lease = Duration::from_secs(15);
     let s = serve_on(p, Arc::new(SystemClock::with_health(HEALTHY))).await;
     let a = trader(&s, A).await;
     s.parts.cut.stall();
