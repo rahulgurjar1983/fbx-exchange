@@ -9,7 +9,9 @@ use aws_sdk_s3::types::{
     DefaultRetention, ObjectLockConfiguration, ObjectLockEnabled, ObjectLockRetentionMode,
     ObjectLockRule,
 };
-use fbx_api::{Clock, ClockHealth, FixedFeed, ManualClock, Quote, Service, ServiceConfig};
+use fbx_api::{
+    Clock, ClockHealth, FixedFeed, ManualClock, Quote, Service, ServiceConfig, check_trust,
+};
 use fbx_budget::{Op, PATHS, Threshold, threshold};
 use fbx_core::engine::{Place, TimeInForce};
 use fbx_core::{AccountId, Lots, Price, Side};
@@ -132,7 +134,11 @@ async fn world(with_bucket: bool) -> World {
 }
 
 async fn writer(w: &World, at: u64) -> Writer {
-    let db = JournalDb::connect(&w.writer_url, "budget", LEASE)
+    writer_with(w, at, LEASE).await
+}
+
+async fn writer_with(w: &World, at: u64, lease: Duration) -> Writer {
+    let db = JournalDb::connect(&w.writer_url, "budget", lease)
         .await
         .expect("the lease is free")
         .traced(w.trace.clone());
@@ -481,22 +487,42 @@ async fn a_start_that_replays_with_no_snapshot_checks_the_replay_read() {
 
 #[tokio::test]
 async fn the_archiver_does_not_renew_when_the_writer_just_did() {
+    let lease = Duration::from_mins(1);
     let w = world(true).await;
-    let mut writer = writer(&w, T0).await;
+    let mut writer = writer_with(&w, T0, lease).await;
     open_two(&mut writer, T0).await;
     tokio::time::pause();
-    tokio::time::advance(LEASE / 3 + Duration::from_millis(10)).await;
+    tokio::time::advance(lease / 3 + Duration::from_millis(10)).await;
     tokio::time::resume();
     writer.renew().await.expect("renewed");
     w.trace.clear();
     writer.archive().await.expect("archived");
     let events = w.trace.events();
+    assert!(
+        threshold(Threshold::Unit, lease) > fbx_budget::STATEMENT_BOUND,
+        "a renew that returns at all returns before the archive's first check is due"
+    );
     assert_eq!(
         events.first(),
         Some(&Event::Check {
-            threshold: threshold(Threshold::Unit, LEASE),
+            threshold: threshold(Threshold::Unit, lease),
             renewed: false,
         }),
         "right after the writer's renewal, the archive's first check does not renew, whatever time passed before it: {events:?}"
     );
+}
+
+#[tokio::test]
+async fn the_start_checks_the_lease_before_its_trust_read() {
+    let w = world(true).await;
+    let mut db = JournalDb::connect(&w.writer_url, "budget", LEASE)
+        .await
+        .expect("the lease is free")
+        .traced(w.trace.clone());
+    let clock = TracedClock {
+        clock: ManualClock::new(UtcMicros::new(T0), HEALTHY),
+        trace: w.trace.clone(),
+    };
+    check_trust(&mut db, &clock).await.expect("checked");
+    assert_checked(&w.trace.events(), &["start"], &[(U, Op::ChronyRead)]);
 }
