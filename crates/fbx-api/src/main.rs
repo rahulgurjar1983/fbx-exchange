@@ -680,7 +680,7 @@ async fn s3_client(path_style: bool, lease: Duration) -> aws_sdk_s3::Client {
 
 #[cfg(test)]
 mod tests {
-    use super::{CHRONY_EVERY, READING_MAX_AGE, connect, take_fetch};
+    use super::{CHRONY_EVERY, READING_MAX_AGE, connect, lease_ms, take_fetch};
 
     #[tokio::test]
     async fn a_session_opened_as_the_writer_role_lives_through_a_statement_past_its_role_bound() {
@@ -740,6 +740,14 @@ mod tests {
         let (state, _) = take_fetch(Ok(None), &feed, now);
         assert_eq!(state, "feed_no_quote");
         assert_eq!(feed.latest(), Some(held));
+    }
+
+    #[test]
+    fn a_lease_runs_from_10_s_to_an_hour_the_range_fbx_budget_proves() {
+        assert_eq!(lease_ms("9999").ok(), None);
+        assert_eq!(lease_ms("10000"), Ok(10_000));
+        assert_eq!(lease_ms("3600000"), Ok(3_600_000));
+        assert_eq!(lease_ms("3600001").ok(), None);
     }
 
     #[test]
