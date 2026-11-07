@@ -207,3 +207,17 @@ fn at_the_floor_the_archive_gap_is_9_75_s_and_the_seal_gap_8_33_s() {
     assert_eq!(gap("snapshot"), ms(9_750));
     assert_eq!(gap("seal"), Duration::new(8, 333_333_333));
 }
+
+#[test]
+fn the_start_path_holds_the_outcome_a_restored_sealed_book_owes() {
+    let start = PATHS
+        .iter()
+        .find(|p| p.name == "start")
+        .expect("the start path");
+    assert!(
+        start
+            .steps
+            .contains(&step(Threshold::Commit, Op::Statement)),
+        "{start:?}"
+    );
+}
