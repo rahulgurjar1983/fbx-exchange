@@ -1214,6 +1214,7 @@ async fn install_command_with(
         .env("AWS_ACCESS_KEY_ID", env("FBX_TEST_S3_ACCESS_KEY"))
         .env("AWS_SECRET_ACCESS_KEY", env("FBX_TEST_S3_SECRET_KEY"))
         .env("AWS_REGION", "us-east-1")
+        .env("FBX_ENVIRONMENT", "local")
         .envs(overrides.iter().copied())
         .output()
         .await
@@ -1437,6 +1438,53 @@ async fn install_refuses_an_existing_bucket_whose_retention_differs() {
         (Some(ObjectLockRetentionMode::Compliance), Some(1)),
         "the existing retention is left as it was"
     );
+}
+
+#[tokio::test]
+async fn install_finishes_a_bucket_it_made_without_its_retention() {
+    let tag: u64 = rand::rng().random();
+    let admin_url = database(tag, "journal").await;
+    let role = format!("fbx_writer_{tag:016x}");
+    let bucket = format!("fbx-inst-{tag:016x}");
+    s3().create_bucket()
+        .bucket(&bucket)
+        .object_lock_enabled_for_bucket(true)
+        .send()
+        .await
+        .expect(
+            "a bucket with Object Lock and no default retention, as a failed first install leaves",
+        );
+    let dir = tempfile::tempdir().expect("a directory");
+    let password = write(dir.path(), "writer.password", "pw\n");
+    let out = install_command(&admin_url, &role, &password, &bucket).await;
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        retention(&bucket).await,
+        (Some(ObjectLockRetentionMode::Compliance), Some(1))
+    );
+}
+
+#[tokio::test]
+async fn install_refuses_a_production_retention_under_seven_years() {
+    let tag: u64 = rand::rng().random();
+    let admin_url = database(tag, "journal").await;
+    let role = format!("fbx_writer_{tag:016x}");
+    let bucket = format!("fbx-inst-{tag:016x}");
+    let dir = tempfile::tempdir().expect("a directory");
+    let password = write(dir.path(), "writer.password", "pw\n");
+    let out = install_command_with(
+        &admin_url,
+        &role,
+        &password,
+        &bucket,
+        &[
+            ("FBX_ENVIRONMENT", "production"),
+            ("FBX_RETENTION_DAYS", "2556"),
+        ],
+    )
+    .await;
+    assert!(!out.status.success(), "production kept for under 7 years");
+    assert!(stderr(&out).contains("2557"), "{}", stderr(&out));
 }
 
 #[tokio::test]
