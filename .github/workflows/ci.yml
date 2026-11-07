@@ -107,6 +107,10 @@ jobs:
         run: cargo audit --deny warnings
       - name: cargo-deny (one version of each crate, licences, sources)
         run: cargo deny check
+      - name: cog, PyYAML and markdown-it-py for the repo docs
+        run: pip install cogapp==3.6.0 PyYAML==6.0.3 markdown-it-py==4.0.0
+      - name: the README is current and the model covers the repo (fbx-common spec 2)
+        run: python3 check/repodocs.py check
       - name: spec checks
         run: |
           python3 check/clearing_cases.py
