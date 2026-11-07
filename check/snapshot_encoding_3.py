@@ -360,12 +360,42 @@ def snapshot(v):
     )
 
 
+def consistent(state):
+    bk = state["book"]
+    eng = bk["engine"]
+    known = {k for k, _ in bk["batches"]}
+    named = [o["open"]["batch"] for _, o in eng["live"]]
+    named += [g[2] for _, g in eng["gone"]]
+    named += [b for _, b in eng["rotation"]]
+    named += [a["batch"] for _, acc in eng["accounts"] for _, a in acc["answers"]]
+    sealed = eng["sealed"]
+    if sealed is not None:
+        named += [sealed["batch"]] + [o["batch"] for o in sealed["orders"]]
+    for b in named:
+        need(b is None or b in known, f"batch {b} has no batches entry")
+    need((bk["sealed"] is None) == (sealed is None), "book.sealed and engine.sealed disagree on whether a batch is sealed")
+    live_sealed = {k: o for k, o in eng["live"] if o["open"]["sealed"]}
+    if sealed is None:
+        need(not live_sealed, "a live order is sealed but no batch is")
+    else:
+        need(bk["sealed"] == dict(bk["batches"])[sealed["batch"]], "book.sealed is not the sealed batch's position")
+        need(bk["reference"] == sealed["reference"], "book.reference is not the sealed batch's frozen reference")
+        need([o["id"] for o in sealed["orders"]] == sorted(live_sealed), "the sealed orders are not the sealed live orders")
+        for o in sealed["orders"]:
+            lo = live_sealed[o["id"]]
+            view = {"account": lo["account"], **{k: lo["open"][k] for k in ("side", "price", "lots", "batch", "seq")}}
+            need({k: o[k] for k in view} == view, f"sealed order {o['id']} differs from its live order")
+    answered = sorted((a, c) for a, acc in eng["accounts"] for c, _ in acc["answers"])
+    need(sorted((a, c) for a, c, _ in bk["placed"]) == answered, "placed does not match the answers")
+
+
 def main():
     state_path = Path(sys.argv[1]) if len(sys.argv) > 1 else STATE
     out_path = Path(sys.argv[2]) if len(sys.argv) > 2 else OUT
     state = json.loads(state_path.read_text())
     try:
         data = snapshot(state)
+        consistent(state)
     except Refused as e:
         print(f"FAIL: {e}")
         return 1
