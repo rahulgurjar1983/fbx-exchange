@@ -439,6 +439,11 @@ async fn the_database_refuses_generation_rule_breaks() {
         err.code().map(tokio_postgres::error::SqlState::code),
         Some("FB003")
     );
+    assert!(
+        err.as_db_error()
+            .is_some_and(|e| e.message().contains("a launch after the first record")),
+        "{err}"
+    );
 }
 
 #[tokio::test]
@@ -539,6 +544,7 @@ async fn malformed_lines_are_refused_and_every_accepted_line_segments() {
             "{{\"account\":null,\"body\":{{\"error_ns\":1,\"offset_ns\":0}},\"fmt\":1,\"gen\":\"{generation}\",\"kind\":\"clock_sample\",\"seq\":6,\"time\":\"2026-11-05T00:00:01.000000Z\"}}"
         ),
         "not json".to_owned(),
+        r[5].to_line().expect("line").replacen("\"fmt\":1,", "", 1),
     ];
     for line in bad {
         let err = raw
@@ -606,6 +612,29 @@ async fn the_database_refuses_an_envelope_that_breaks_record_format_1() {
         ("seq true", with("seq", Some(json!(true)))),
         ("seq \"6\"", with("seq", Some(json!("6")))),
     ];
+    let line = r[5].to_line().expect("line");
+    let spelled = [
+        ("fmt 1e0", line.replacen("\"fmt\":1,", "\"fmt\":1e0,", 1)),
+        ("seq 6e0", line.replacen("\"seq\":6,", "\"seq\":6e0,", 1)),
+        (
+            "a repeated key",
+            line.replacen("\"fmt\":1,", "\"fmt\":1,\"fmt\":1,", 1),
+        ),
+        (
+            "a space in the envelope",
+            line.replacen("\"fmt\":1,", "\"fmt\": 1,", 1),
+        ),
+        (
+            "an escaped hex digit",
+            line.replacen("\"gen\":\"6", "\"gen\":\"\\u0036", 1),
+        ),
+        (
+            "keys out of order",
+            line.replacen("\"fmt\":1,", "", 1)
+                .replacen("}", ",\"fmt\":1}", 1),
+        ),
+    ];
+    let bad: Vec<(&str, String)> = bad.into_iter().chain(spelled).collect();
     for (what, line) in bad {
         let err = raw
             .execute(

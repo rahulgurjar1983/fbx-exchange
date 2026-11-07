@@ -162,6 +162,15 @@ fn a_line_that_is_not_canonical_is_refused() {
 }
 
 #[test]
+fn a_sequence_number_of_0_is_refused() {
+    let l = &lines()[1].line;
+    assert!(l.contains("\"seq\":2,"));
+    let zero = l.replacen("\"seq\":2,", "\"seq\":0,", 1);
+    let err = Record::parse_line(&zero).expect_err("seq 0").to_string();
+    assert!(err.contains("seq"), "{err}");
+}
+
+#[test]
 fn a_record_too_large_for_json_numbers_is_refused_when_written() {
     let (mut chain, _) = Chain::launch(G1, UtcMicros::new(T0), 1).expect("launch");
     let r = chain.append(
