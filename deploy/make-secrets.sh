@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+set -euo pipefail
+dir="${1:?usage: deploy/make-secrets.sh <dir>}"
+command -v openssl >/dev/null || { echo "openssl is required" >&2; exit 1; }
+[ "$(id -u)" != 0 ] || { echo "run make-secrets not as root: the secret-holding services run as its uid" >&2; exit 1; }
+if [ -e "$dir" ]; then
+  listing="$(ls -A "$dir")" || { echo "$dir is not readable; refusing to overwrite or complete it" >&2; exit 1; }
+  if [ -n "$listing" ]; then
+    echo "$dir is not empty; refusing to overwrite or complete it" >&2
+    exit 1
+  fi
+fi
+umask 077
+parent="$(dirname "$dir")"
+mkdir -p "$parent"
+tmp="$(mktemp -d "$parent/.secrets.XXXXXX")"
+trap 'rm -rf "$tmp"' EXIT
+pg=$(openssl rand -hex 24)
+minio=$(openssl rand -hex 24)
+app=$(openssl rand -hex 24)
+keys=$(openssl rand -hex 24)
+writer=$(openssl rand -hex 24)
+printf '%s\n' "$writer" > "$tmp/writer_password"
+openssl rand -hex 32 > "$tmp/master_key"
+printf 'POSTGRES_PASSWORD=%s\n' "$pg" > "$tmp/postgres.env"
+printf 'POSTGRES_PASSWORD=%s\nFBX_KEYS_PASSWORD=%s\n' "$pg" "$keys" > "$tmp/databases.env"
+printf 'MINIO_ROOT_PASSWORD=%s\n' "$minio" > "$tmp/minio.env"
+printf 'MINIO_ROOT_PASSWORD=%s\nFBX_S3_SECRET=%s\n' "$minio" "$app" > "$tmp/storage.env"
+cat > "$tmp/install.env" <<ENV
+FBX_ADMIN_URL=postgres://postgres:$pg@postgres:5432/journal
+AWS_SECRET_ACCESS_KEY=$minio
+ENV
+cat > "$tmp/exchange.env" <<ENV
+FBX_JOURNAL_URL=postgres://fbx_writer:$writer@postgres:5432/journal
+FBX_KEYS_URL=postgres://fbx_keys:$keys@postgres:5432/identity
+AWS_SECRET_ACCESS_KEY=$app
+ENV
+printf '*\n' > "$tmp/.gitignore"
+chmod 600 "$tmp"/* "$tmp/.gitignore"
+chmod 700 "$tmp"
+mv -T "$tmp" "$dir"
+trap - EXIT
+root="$(cd "$(dirname "$0")/.." && pwd -P)"
+printf 'secrets written to %s, readable by %s alone; run: FBX_SECRETS=%q FBX_ENVIRONMENT=local FBX_UID=%s FBX_GID=%s docker compose -f %q up\n' \
+  "$dir" "$(id -un)" "$(cd "$dir" && pwd -P)" "$(id -u)" "$(id -g)" "$root/deploy/compose.yaml"

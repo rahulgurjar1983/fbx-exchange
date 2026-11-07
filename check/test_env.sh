@@ -9,12 +9,15 @@ minio_port=9100
 command -v docker >/dev/null || { echo "docker is required" >&2; exit 1; }
 command -v curl >/dev/null || { echo "curl is required" >&2; exit 1; }
 [ -x "$minio_bin" ] || { echo "MinIO is required at $minio_bin (crates/fbx-io/README.md)" >&2; exit 1; }
+minio_commit=9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a
+grep -a -q "vcs.revision=$minio_commit" "$minio_bin" \
+  || { echo "$minio_bin was not built from MinIO commit $minio_commit (crates/fbx-io/README.md)" >&2; exit 1; }
 
 if [ -n "$(docker ps -aq --filter name='^fbx-pg17$')" ]; then
   docker rm -f fbx-pg17 >/dev/null
 fi
 docker run -d --name fbx-pg17 --tmpfs /var/lib/postgresql/data:rw,size=4g \
-  -e POSTGRES_PASSWORD=fbxtest -p 127.0.0.1:55432:5432 postgres:17.6 >/dev/null
+  -e POSTGRES_PASSWORD=fbxtest -p 127.0.0.1:55432:5432 postgres:17.6@sha256:00bc86618629af00d2937fdc5a5d63db3ff8450acf52f0636ec813c7f4902929 >/dev/null
 
 if [ -f "$minio_pid" ]; then
   old=$(head -n 1 "$minio_pid")

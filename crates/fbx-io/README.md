@@ -34,7 +34,7 @@ images in October 2025 and is archived, so build its last release from source (G
 
 ```sh
 git clone --depth 1 --branch RELEASE.2025-10-15T17-29-55Z https://github.com/minio/minio.git
-cd minio && CGO_ENABLED=0 go build -trimpath -o ~/.local/bin/minio .
+cd minio && test "$(git rev-parse HEAD)" = 9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a && CGO_ENABLED=0 go build -trimpath -o ~/.local/bin/minio .
 mkdir -p /dev/shm/fbx-minio
 MINIO_ROOT_USER=fbxtest MINIO_ROOT_PASSWORD=fbxtest-secret ~/.local/bin/minio server /dev/shm/fbx-minio --address 127.0.0.1:9100 &
 export FBX_TEST_S3_ENDPOINT=http://127.0.0.1:9100 FBX_TEST_S3_ACCESS_KEY=fbxtest FBX_TEST_S3_SECRET_KEY=fbxtest-secret
@@ -45,7 +45,7 @@ spinning disk the flushes that causes stall every session for seconds, past the 
 lease and transaction bounds. The settings are unchanged; only where the files live differs:
 
 ```sh
-docker run -d --name fbx-pg17 --tmpfs /var/lib/postgresql/data:rw,size=4g -e POSTGRES_PASSWORD=fbxtest -p 127.0.0.1:55432:5432 postgres:17.6
+docker run -d --name fbx-pg17 --tmpfs /var/lib/postgresql/data:rw,size=4g -e POSTGRES_PASSWORD=fbxtest -p 127.0.0.1:55432:5432 postgres:17.6@sha256:00bc86618629af00d2937fdc5a5d63db3ff8450acf52f0636ec813c7f4902929
 export FBX_TEST_DATABASE_URL=postgres://postgres:fbxtest@127.0.0.1:55432/postgres
 cargo test -p fbx-io
 ```

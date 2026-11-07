@@ -560,6 +560,66 @@ async fn malformed_lines_are_refused_and_every_accepted_line_segments() {
 }
 
 #[tokio::test]
+async fn install_refuses_a_foreign_role_before_it_touches_the_database() {
+    let tag: u64 = rand::rng().random();
+    let base = admin_base();
+    let root = connect(&base).await;
+    let role = format!("fbx_foreign_{tag:016x}");
+    root.batch_execute(&format!("CREATE ROLE {role} LOGIN PASSWORD 'x'"))
+        .await
+        .expect("a role install did not make");
+    let name = format!("fbx_test_{tag:016x}");
+    root.batch_execute(&format!("CREATE DATABASE {name}"))
+        .await
+        .expect("a test database");
+    let mut admin = connect(&with_database(&base, &name)).await;
+    install(&mut admin, &role, "pw")
+        .await
+        .expect_err("a role install did not make");
+    let migrated: bool = admin
+        .query_one("SELECT to_regclass('public.journal') IS NOT NULL", &[])
+        .await
+        .expect("a lookup")
+        .get(0);
+    assert!(!migrated, "the refusal came before any migration");
+}
+
+#[tokio::test]
+async fn an_install_that_fails_part_way_leaves_no_role_behind() {
+    let tag: u64 = rand::rng().random();
+    let base = admin_base();
+    let root = connect(&base).await;
+    let name = format!("fbx_test_{tag:016x}");
+    root.batch_execute(&format!("CREATE DATABASE {name}"))
+        .await
+        .expect("a test database");
+    let mut admin = connect(&with_database(&base, &name)).await;
+    install(&mut admin, &format!("fbx_first_{tag:016x}"), "pw")
+        .await
+        .expect("a first install");
+    admin
+        .batch_execute("DROP FUNCTION public.fbx_define_segment(bigint, bigint, bigint)")
+        .await
+        .expect("a function the grants name is gone, so the last grant fails");
+    let role = format!("fbx_second_{tag:016x}");
+    install(&mut admin, &role, "pw")
+        .await
+        .expect_err("the grant fails");
+    let exists: bool = admin
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1)",
+            &[&role],
+        )
+        .await
+        .expect("a lookup")
+        .get(0);
+    assert!(
+        !exists,
+        "a failed install leaves no role that a retry would refuse"
+    );
+}
+
+#[tokio::test]
 async fn install_refuses_a_role_that_already_exists() {
     let tag: u64 = rand::rng().random();
     let base = admin_base();

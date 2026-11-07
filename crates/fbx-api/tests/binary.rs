@@ -59,8 +59,8 @@ fn with_role(url: &str, role: &str, password: &str) -> String {
     format!("{scheme}://{role}:{password}@{host}")
 }
 
-async fn bucket(tag: u64) -> String {
-    let s3 = S3::from_conf(
+fn s3() -> S3 {
+    S3::from_conf(
         aws_sdk_s3::Config::builder()
             .behavior_version(BehaviorVersion::latest())
             .endpoint_url(env("FBX_TEST_S3_ENDPOINT"))
@@ -74,7 +74,11 @@ async fn bucket(tag: u64) -> String {
             ))
             .force_path_style(true)
             .build(),
-    );
+    )
+}
+
+async fn bucket(tag: u64) -> String {
+    let s3 = s3();
     let name = format!("fbx-bin-{tag:016x}");
     s3.create_bucket()
         .bucket(&name)
@@ -105,14 +109,24 @@ async fn bucket(tag: u64) -> String {
     name
 }
 
-fn ticker_now() -> String {
-    let time = OffsetDateTime::now_utc()
-        .format(&Rfc3339)
-        .expect("an RFC 3339 time");
+fn ticker_at(time: OffsetDateTime) -> String {
+    let time = time.format(&Rfc3339).expect("an RFC 3339 time");
     format!("{{\"ask\":\"80665.16\",\"bid\":\"80617.64\",\"time\":\"{time}\"}}")
 }
 
+fn ticker_now() -> String {
+    ticker_at(OffsetDateTime::now_utc())
+}
+
+fn ticker_a_minute_old() -> String {
+    ticker_at(OffsetDateTime::now_utc() - Duration::from_mins(1))
+}
+
 async fn feed() -> (String, String) {
+    feed_serving(ticker_now).await
+}
+
+async fn feed_serving(ticker: fn() -> String) -> (String, String) {
     let ca =
         rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).expect("a certificate");
     let cert = ca.cert.pem();
@@ -122,7 +136,10 @@ async fn feed() -> (String, String) {
     )
     .await
     .expect("a TLS config");
-    let app = Router::new().route("/products/BTC-USDT/ticker", get(|| async { ticker_now() }));
+    let app = Router::new().route(
+        "/products/BTC-USDT/ticker",
+        get(move || async move { ticker() }),
+    );
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
     listener
         .set_nonblocking(true)
@@ -213,10 +230,29 @@ async fn exchange_without(
         .await
         .expect("install");
     let journal_url = with_role(&journal_admin, &role, &password);
-    let keys_url = database(tag, "identity").await;
     let bucket = bucket(tag).await;
-    let (feed_url, ca) = feed().await;
     let dir = tempfile::tempdir().expect("a directory");
+    exchange_on(
+        tracking,
+        (journal_url, role),
+        bucket,
+        tag,
+        dir,
+        (overrides, removed),
+    )
+    .await
+}
+
+async fn exchange_on(
+    tracking: &str,
+    (journal_url, role): (String, String),
+    bucket: String,
+    tag: u64,
+    dir: tempfile::TempDir,
+    (overrides, removed): (&[(&str, &str)], &[&str]),
+) -> Exchange {
+    let (feed_url, ca) = feed().await;
+    let keys_url = database(tag, "identity").await;
     let master = write(dir.path(), "master.key", &"ab".repeat(32));
     let ca = write(dir.path(), "feed-ca.pem", &ca);
     let chronyc = chronyc(dir.path(), tracking);
@@ -1147,4 +1183,354 @@ async fn a_server_that_cannot_listen_takes_no_lease_and_writes_nothing() {
         .get(0);
     assert_eq!(records, 0, "nor writes a launch");
     drop(taken);
+}
+
+async fn install_command(
+    admin_url: &str,
+    role: &str,
+    password_file: &Path,
+    bucket: &str,
+) -> std::process::Output {
+    install_command_with(admin_url, role, password_file, bucket, &[]).await
+}
+
+async fn install_command_with(
+    admin_url: &str,
+    role: &str,
+    password_file: &Path,
+    bucket: &str,
+    overrides: &[(&str, &str)],
+) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_fbx-exchange"))
+        .arg("install")
+        .env_clear()
+        .env("FBX_ADMIN_URL", admin_url)
+        .env("FBX_WRITER_ROLE", role)
+        .env("FBX_WRITER_PASSWORD_FILE", password_file)
+        .env("FBX_BUCKET", bucket)
+        .env("FBX_RETENTION_DAYS", "1")
+        .env("FBX_S3_PATH_STYLE", "1")
+        .env("AWS_ENDPOINT_URL", env("FBX_TEST_S3_ENDPOINT"))
+        .env("AWS_ACCESS_KEY_ID", env("FBX_TEST_S3_ACCESS_KEY"))
+        .env("AWS_SECRET_ACCESS_KEY", env("FBX_TEST_S3_SECRET_KEY"))
+        .env("AWS_REGION", "us-east-1")
+        .env("FBX_ENVIRONMENT", "local")
+        .envs(overrides.iter().copied())
+        .output()
+        .await
+        .expect("the binary runs")
+}
+
+async fn retention(bucket: &str) -> (Option<ObjectLockRetentionMode>, Option<i32>) {
+    let lock = s3()
+        .get_object_lock_configuration()
+        .bucket(bucket)
+        .send()
+        .await
+        .expect("the bucket's Object Lock configuration");
+    let rule = lock
+        .object_lock_configuration()
+        .and_then(ObjectLockConfiguration::rule)
+        .and_then(ObjectLockRule::default_retention);
+    (
+        rule.and_then(|r| r.mode().cloned()),
+        rule.and_then(DefaultRetention::days),
+    )
+}
+
+fn stderr(out: &std::process::Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+#[tokio::test]
+async fn install_makes_the_journal_and_bucket_the_server_runs_on_and_a_second_install_changes_nothing()
+ {
+    let tag: u64 = rand::rng().random();
+    let admin_url = database(tag, "journal").await;
+    let role = format!("fbx_writer_{tag:016x}");
+    let bucket = format!("fbx-inst-{tag:016x}");
+    let dir = tempfile::tempdir().expect("a directory");
+    let password = write(dir.path(), "writer.password", &format!("pw{tag:016x}\n"));
+    let first = install_command(&admin_url, &role, &password, &bucket).await;
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert_eq!(
+        retention(&bucket).await,
+        (Some(ObjectLockRetentionMode::Compliance), Some(1)),
+        "the bucket keeps every object in compliance mode for the days given"
+    );
+    let again = install_command(&admin_url, &role, &password, &bucket).await;
+    assert!(
+        again.status.success(),
+        "{}",
+        String::from_utf8_lossy(&again.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&again.stdout).contains("already installed"),
+        "{}",
+        String::from_utf8_lossy(&again.stdout)
+    );
+    let journal_url = with_role(&admin_url, &role, &format!("pw{tag:016x}"));
+    let mut x = exchange_on(
+        SYNCED,
+        (journal_url, role.clone()),
+        bucket,
+        tag,
+        dir,
+        (&[], &[]),
+    )
+    .await;
+    x.serving().await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        x.records()
+            .await
+            .iter()
+            .any(|r| matches!(r.body, Body::Seal { .. })),
+        "the server seals on what install made"
+    );
+}
+
+#[tokio::test]
+async fn install_refuses_a_writer_role_it_did_not_make() {
+    let tag: u64 = rand::rng().random();
+    let admin_url = database(tag, "journal").await;
+    let role = format!("fbx_writer_{tag:016x}");
+    connect(&admin_url)
+        .await
+        .batch_execute(&format!("CREATE ROLE {role} LOGIN"))
+        .await
+        .expect("a role install did not make");
+    let bucket = format!("fbx-inst-{tag:016x}");
+    let dir = tempfile::tempdir().expect("a directory");
+    let password = write(dir.path(), "writer.password", "pw");
+    let out = install_command(&admin_url, &role, &password, &bucket).await;
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("writer role"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[tokio::test]
+async fn check_feed_prints_one_quote_from_a_trusted_feed_and_fails_on_an_untrusted_one() {
+    let (feed_url, ca) = feed().await;
+    let dir = tempfile::tempdir().expect("a directory");
+    let ca = write(dir.path(), "feed-ca.pem", &ca);
+    let ok = Command::new(env!("CARGO_BIN_EXE_fbx-exchange"))
+        .arg("check-feed")
+        .env_clear()
+        .env("FBX_FEED_URL", &feed_url)
+        .env("FBX_FEED_CA", &ca)
+        .output()
+        .await
+        .expect("the binary runs");
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let mid = parse_ticker(ticker_now().as_bytes())
+        .expect("the served ticker parses")
+        .mid;
+    let out = String::from_utf8_lossy(&ok.stdout);
+    assert!(out.starts_with(&format!("mid {} ", mid.ticks())), "{out}");
+    let untrusted = Command::new(env!("CARGO_BIN_EXE_fbx-exchange"))
+        .arg("check-feed")
+        .env_clear()
+        .env("FBX_FEED_URL", &feed_url)
+        .output()
+        .await
+        .expect("the binary runs");
+    assert!(!untrusted.status.success());
+    assert!(
+        stderr(&untrusted).contains("certificate"),
+        "refused for its certificate: {}",
+        stderr(&untrusted)
+    );
+}
+
+#[tokio::test]
+async fn check_feed_refuses_a_quote_the_server_would_not_use() {
+    let (feed_url, ca) = feed_serving(ticker_a_minute_old).await;
+    let dir = tempfile::tempdir().expect("a directory");
+    let ca = write(dir.path(), "feed-ca.pem", &ca);
+    let out = Command::new(env!("CARGO_BIN_EXE_fbx-exchange"))
+        .arg("check-feed")
+        .env_clear()
+        .env("FBX_FEED_URL", &feed_url)
+        .env("FBX_FEED_CA", &ca)
+        .output()
+        .await
+        .expect("the binary runs");
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "a minute-old quote is read but not usable: {}",
+        stderr(&out)
+    );
+    assert!(stderr(&out).contains("not usable"), "{}", stderr(&out));
+}
+
+#[tokio::test]
+async fn a_second_install_applies_a_new_writer_password_and_a_missing_migration() {
+    let tag: u64 = rand::rng().random();
+    let admin_url = database(tag, "journal").await;
+    let role = format!("fbx_writer_{tag:016x}");
+    let bucket = format!("fbx-inst-{tag:016x}");
+    let dir = tempfile::tempdir().expect("a directory");
+    let first = write(dir.path(), "first.password", "first-password\n");
+    let out = install_command(&admin_url, &role, &first, &bucket).await;
+    assert!(out.status.success(), "{}", stderr(&out));
+    let admin = connect(&admin_url).await;
+    admin
+        .batch_execute(
+            "DROP INDEX journal_recovery_seq; \
+             DELETE FROM refinery_schema_history WHERE version = 5",
+        )
+        .await
+        .expect("the newest migration undone, as on a shard installed before it");
+    let rotated = write(dir.path(), "rotated.password", "rotated-password\n");
+    let out = install_command(&admin_url, &role, &rotated, &bucket).await;
+    assert!(out.status.success(), "{}", stderr(&out));
+    let index: bool = admin
+        .query_one(
+            "SELECT to_regclass('public.journal_recovery_seq') IS NOT NULL",
+            &[],
+        )
+        .await
+        .expect("a lookup")
+        .get(0);
+    assert!(index, "the second install ran the missing migration");
+    let writer =
+        tokio_postgres::connect(&with_role(&admin_url, &role, "rotated-password"), NoTls).await;
+    assert!(writer.is_ok(), "the writer signs in with the new password");
+    let old = tokio_postgres::connect(&with_role(&admin_url, &role, "first-password"), NoTls).await;
+    assert!(old.is_err(), "the old password no longer works");
+}
+
+#[tokio::test]
+async fn install_refuses_an_existing_bucket_whose_retention_differs() {
+    let tag: u64 = rand::rng().random();
+    let admin_url = database(tag, "journal").await;
+    let role = format!("fbx_writer_{tag:016x}");
+    let bucket = format!("fbx-inst-{tag:016x}");
+    let dir = tempfile::tempdir().expect("a directory");
+    let password = write(dir.path(), "writer.password", "pw\n");
+    let out = install_command(&admin_url, &role, &password, &bucket).await;
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out = install_command_with(
+        &admin_url,
+        &role,
+        &password,
+        &bucket,
+        &[("FBX_RETENTION_DAYS", "2")],
+    )
+    .await;
+    assert!(!out.status.success(), "a bucket kept 1 day passed for 2");
+    assert!(stderr(&out).contains("retention"), "{}", stderr(&out));
+    assert_eq!(
+        retention(&bucket).await,
+        (Some(ObjectLockRetentionMode::Compliance), Some(1)),
+        "the existing retention is left as it was"
+    );
+}
+
+#[tokio::test]
+async fn install_finishes_a_bucket_it_made_without_its_retention() {
+    let tag: u64 = rand::rng().random();
+    let admin_url = database(tag, "journal").await;
+    let role = format!("fbx_writer_{tag:016x}");
+    let bucket = format!("fbx-inst-{tag:016x}");
+    s3().create_bucket()
+        .bucket(&bucket)
+        .object_lock_enabled_for_bucket(true)
+        .send()
+        .await
+        .expect(
+            "a bucket with Object Lock and no default retention, as a failed first install leaves",
+        );
+    let dir = tempfile::tempdir().expect("a directory");
+    let password = write(dir.path(), "writer.password", "pw\n");
+    let out = install_command(&admin_url, &role, &password, &bucket).await;
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        retention(&bucket).await,
+        (Some(ObjectLockRetentionMode::Compliance), Some(1))
+    );
+}
+
+#[tokio::test]
+async fn install_refuses_a_production_retention_under_seven_years() {
+    let tag: u64 = rand::rng().random();
+    let admin_url = database(tag, "journal").await;
+    let role = format!("fbx_writer_{tag:016x}");
+    let bucket = format!("fbx-inst-{tag:016x}");
+    let dir = tempfile::tempdir().expect("a directory");
+    let password = write(dir.path(), "writer.password", "pw\n");
+    let out = install_command_with(
+        &admin_url,
+        &role,
+        &password,
+        &bucket,
+        &[
+            ("FBX_ENVIRONMENT", "production"),
+            ("FBX_RETENTION_DAYS", "2556"),
+        ],
+    )
+    .await;
+    assert!(!out.status.success(), "production kept for under 7 years");
+    assert!(stderr(&out).contains("2557"), "{}", stderr(&out));
+}
+
+#[tokio::test]
+async fn install_names_a_bucket_it_cannot_read_instead_of_creating_one() {
+    let tag: u64 = rand::rng().random();
+    let admin_url = database(tag, "journal").await;
+    let role = format!("fbx_writer_{tag:016x}");
+    let bucket = format!("fbx-inst-{tag:016x}");
+    let dir = tempfile::tempdir().expect("a directory");
+    let password = write(dir.path(), "writer.password", "pw\n");
+    let out = install_command_with(
+        &admin_url,
+        &role,
+        &password,
+        &bucket,
+        &[("AWS_SECRET_ACCESS_KEY", "not-the-secret")],
+    )
+    .await;
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("could not be read"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[tokio::test]
+async fn install_refuses_a_path_style_setting_that_is_not_0_or_1() {
+    let tag: u64 = rand::rng().random();
+    let admin_url = database(tag, "journal").await;
+    let role = format!("fbx_writer_{tag:016x}");
+    let bucket = format!("fbx-inst-{tag:016x}");
+    let dir = tempfile::tempdir().expect("a directory");
+    let password = write(dir.path(), "writer.password", "pw\n");
+    let out = install_command_with(
+        &admin_url,
+        &role,
+        &password,
+        &bucket,
+        &[("FBX_S3_PATH_STYLE", "yes")],
+    )
+    .await;
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("FBX_S3_PATH_STYLE must be 0 or 1"),
+        "{}",
+        stderr(&out)
+    );
 }

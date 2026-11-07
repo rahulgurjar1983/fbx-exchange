@@ -1,2 +1,7 @@
 /target
 __pycache__/
+/deploy/secrets/
+**/.secrets.*
+**/*.env
+**/*.pem
+**/*.key

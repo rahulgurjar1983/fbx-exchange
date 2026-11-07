@@ -1,0 +1,6 @@
+services:
+  exchange:
+    environment:
+      FBX_CHRONYC: /run/fbx-fixture/chronyc
+    volumes:
+      - ${FBX_SMOKE_CHRONYC:?FBX_SMOKE_CHRONYC must name the trusted chronyc fixture}:/run/fbx-fixture/chronyc:ro

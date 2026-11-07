@@ -1,0 +1,9 @@
+target
+.git
+**/secrets
+**/.secrets.*
+**/*.env
+**/*.pem
+**/*.key
+**/master_key
+**/writer_password

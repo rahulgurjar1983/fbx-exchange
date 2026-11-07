@@ -1,0 +1,215 @@
+name: fbx
+
+x-store: &store
+  FBX_BUCKET: fbx-journal
+  FBX_S3_PATH_STYLE: "1"
+  AWS_ENDPOINT_URL: http://minio:9000
+  AWS_REGION: us-east-1
+
+x-debian-snapshot: &debian-snapshot "20261101T000000Z"
+
+x-hardened: &hardened
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+
+x-secrets-owner: &secrets-owner
+  user: "${FBX_UID:?FBX_UID must be the secrets' owner (id -u)}:${FBX_GID:?FBX_GID must be the secrets' group (id -g)}"
+
+services:
+  postgres:
+    image: postgres:17.6@sha256:00bc86618629af00d2937fdc5a5d63db3ff8450acf52f0636ec813c7f4902929
+    env_file: ${FBX_SECRETS:-./secrets}/postgres.env
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    volumes:
+      - postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres"]
+      interval: 2s
+      start_period: 120s
+      retries: 30
+
+  minio:
+    image: fbx-minio:${FBX_TAG:-local}
+    build:
+      context: ./minio
+      args:
+        DEBIAN_SNAPSHOT: *debian-snapshot
+      additional_contexts:
+        snapshot: ./snapshot
+    <<: *hardened
+    command: ["server", "/data", "--address", ":9000"]
+    environment:
+      MINIO_ROOT_USER: fbx
+    env_file: ${FBX_SECRETS:-./secrets}/minio.env
+    restart: unless-stopped
+    volumes:
+      - minio:/data
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:9000/minio/health/live"]
+      interval: 2s
+      start_period: 120s
+      retries: 30
+
+  storage:
+    image: fbx-minio:${FBX_TAG:-local}
+    pull_policy: never
+    <<: *hardened
+    depends_on:
+      minio: { condition: service_healthy }
+    environment:
+      MINIO_ROOT_USER: fbx
+    env_file: ${FBX_SECRETS:-./secrets}/storage.env
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        set -e
+        export MC_HOST_local="http://$$MINIO_ROOT_USER:$$MINIO_ROOT_PASSWORD@minio:9000"
+        grouped() {
+          printf '%s' "$$1" | grep -q '"memberOf":\[[^]]'
+        }
+        mc admin policy create local fbx-journal /etc/fbx/journal-policy.json >/dev/null
+        if info="$$(mc admin user info local fbx-exchange --json 2>&1)"; then
+          if grouped "$$info"; then
+            echo "storage: fbx-exchange is in a group, whose policies it would hold too; take it out first" >&2
+            exit 1
+          fi
+        elif ! printf '%s' "$$info" | grep -qi 'does not exist'; then
+          echo "storage: fbx-exchange could not be read; changing nothing" >&2
+          exit 1
+        fi
+        printf '%s\n' "$$FBX_S3_SECRET" | mc admin user add local fbx-exchange >/dev/null
+        info="$$(mc admin user info local fbx-exchange --json)"
+        held="$$(printf '%s' "$$info" | sed -n 's/.*"policyName":"\([^"]*\)".*/\1/p' | tr , ' ')"
+        for policy in $$held; do
+          [ "$$policy" = fbx-journal ] || mc admin policy detach local "$$policy" --user fbx-exchange >/dev/null
+        done
+        case " $$held " in
+          *" fbx-journal "*) ;;
+          *) mc admin policy attach local fbx-journal --user fbx-exchange >/dev/null ;;
+        esac
+        info="$$(mc admin user info local fbx-exchange --json)"
+        if grouped "$$info" || ! printf '%s' "$$info" | grep -q '"policyName":"fbx-journal"'; then
+          echo "storage: fbx-exchange holds more than policy fbx-journal" >&2
+          exit 1
+        fi
+        echo "storage: user fbx-exchange holds only policy fbx-journal"
+
+  chrony:
+    image: fbx-chrony:${FBX_TAG:-local}
+    build:
+      context: ./chrony
+      args:
+        DEBIAN_SNAPSHOT: *debian-snapshot
+      additional_contexts:
+        snapshot: ./snapshot
+    <<: *hardened
+    networks: [clock]
+    restart: unless-stopped
+
+  databases:
+    image: postgres:17.6@sha256:00bc86618629af00d2937fdc5a5d63db3ff8450acf52f0636ec813c7f4902929
+    <<: *hardened
+    user: postgres
+    depends_on:
+      postgres: { condition: service_healthy }
+    env_file: ${FBX_SECRETS:-./secrets}/databases.env
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        set -e
+        export PGPASSWORD="$$POSTGRES_PASSWORD"
+        psql -q -v ON_ERROR_STOP=1 -h postgres -U postgres -d postgres <<SQL
+        \getenv keys_password FBX_KEYS_PASSWORD
+        BEGIN;
+        DO \$$\$$ BEGIN
+          IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'fbx_keys'
+                     AND shobj_description(oid, 'pg_authid') IS DISTINCT FROM 'made by the fbx stack as the key store role') THEN
+            RAISE EXCEPTION 'role fbx_keys exists and the fbx stack did not make it';
+          END IF;
+        END \$$\$$;
+        SELECT 'CREATE ROLE fbx_keys' WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'fbx_keys') \gexec
+        COMMENT ON ROLE fbx_keys IS 'made by the fbx stack as the key store role';
+        ALTER ROLE fbx_keys LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD :'keys_password';
+        COMMIT;
+        SELECT 'CREATE DATABASE journal' WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'journal') \gexec
+        SELECT 'CREATE DATABASE identity OWNER fbx_keys' WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'identity') \gexec
+        ALTER DATABASE identity OWNER TO fbx_keys;
+        SQL
+
+  install:
+    image: fbx-exchange:${FBX_TAG:-local}
+    build:
+      context: ..
+      args:
+        DEBIAN_SNAPSHOT: *debian-snapshot
+      additional_contexts:
+        snapshot: ./snapshot
+    <<: [*hardened, *secrets-owner]
+    read_only: true
+    depends_on:
+      databases: { condition: service_completed_successfully }
+      minio: { condition: service_healthy }
+    command: ["install"]
+    environment:
+      <<: *store
+      AWS_ACCESS_KEY_ID: fbx
+      FBX_WRITER_ROLE: fbx_writer
+      FBX_WRITER_PASSWORD_FILE: /run/fbx-secrets/writer_password
+      FBX_RETENTION_DAYS: ${FBX_RETENTION_DAYS:-1}
+      FBX_ENVIRONMENT: ${FBX_ENVIRONMENT:?FBX_ENVIRONMENT must be local, certification or production}
+    env_file: ${FBX_SECRETS:-./secrets}/install.env
+    volumes:
+      - ${FBX_SECRETS:-./secrets}/writer_password:/run/fbx-secrets/writer_password:ro
+
+  exchange:
+    image: fbx-exchange:${FBX_TAG:-local}
+    <<: [*hardened, *secrets-owner]
+    read_only: true
+    tmpfs: [/tmp]
+    depends_on:
+      install: { condition: service_completed_successfully }
+      storage: { condition: service_completed_successfully }
+      chrony: { condition: service_started }
+    environment:
+      <<: *store
+      AWS_ACCESS_KEY_ID: fbx-exchange
+      FBX_ENVIRONMENT: ${FBX_ENVIRONMENT:?FBX_ENVIRONMENT must be local, certification or production}
+      FBX_LISTEN: 127.0.0.1:8080
+      FBX_SEAL_INTERVAL_MS: ${FBX_SEAL_INTERVAL_MS:-1000}
+      FBX_MASTER_KEY_FILE: /run/fbx-secrets/master_key
+      FBX_CHRONY_HOST: chrony
+      FBX_CHRONY_PORT: "3230"
+    env_file: ${FBX_SECRETS:-./secrets}/exchange.env
+    volumes:
+      - ${FBX_SECRETS:-./secrets}/master_key:/run/fbx-secrets/master_key:ro
+    networks: [default, clock]
+    ports:
+      - "127.0.0.1:${FBX_PORT-8080}:8081"
+    restart: unless-stopped
+
+  front:
+    image: fbx-front:${FBX_TAG:-local}
+    build:
+      context: ./front
+      args:
+        DEBIAN_SNAPSHOT: *debian-snapshot
+      additional_contexts:
+        snapshot: ./snapshot
+    network_mode: "service:exchange"
+    <<: *hardened
+    read_only: true
+    tmpfs: [/data, /config]
+    depends_on:
+      exchange: { condition: service_started }
+    restart: unless-stopped
+
+networks:
+  default:
+  clock:
+
+volumes:
+  postgres:
+  minio:

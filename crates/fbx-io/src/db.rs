@@ -35,46 +35,59 @@ async fn bounded<T>(work: impl Future<Output = Result<T, IoError>>) -> Result<T,
         .unwrap_or_else(|_e| Err(IoError::unanswered()))
 }
 
-/// Creates the schema and the writer role in the database `admin` is connected to.
+/// The comment install puts on the writer role it makes, so a later install knows the role.
+const INSTALL_MARK: &str = "made by fbx install as the journal's writer role";
+
+/// Creates or updates the schema and the writer role in the database `admin` is connected to.
 ///
 /// The role may only read journal and segment rows and call the journal's functions, which
 /// check the lease and the chain inside the database; it cannot write any table itself.
-/// Names are quoted, so any database or role name works.
+/// Names are quoted, so any database or role name works. Every run applies the migrations not
+/// yet applied. A role install made before (its comment is `INSTALL_MARK`) gets the password, the
+/// statement bound and the grants again, so a run after a password change applies it; any other
+/// role of that name is refused, as it may hold more, before any migration runs. The role, its
+/// comment and its grants are one statement batch, so they commit together or not at all.
 ///
 /// # Errors
 ///
-/// Fails if a statement or migration fails.
+/// Fails if a statement or migration fails, or the role exists and install did not make it.
 pub async fn install(admin: &mut Client, role: &str, password: &str) -> Result<(), IoError> {
+    let existing = admin
+        .query_opt(
+            "SELECT shobj_description(oid, 'pg_authid') FROM pg_roles WHERE rolname = $1",
+            &[&role],
+        )
+        .await?;
+    let make = match existing {
+        None => "CREATE",
+        Some(row) if row.get::<_, Option<String>>(0).as_deref() == Some(INSTALL_MARK) => "ALTER",
+        Some(_) => {
+            return Err(IoError::invalid(
+                "the writer role already exists and install did not make it; install makes its \
+                 own, so it holds nothing else",
+            ));
+        }
+    };
     embedded::migrations::runner()
         .run_async(admin)
         .await
         .map_err(IoError::migration)?;
-    let exists = admin
-        .query_opt("SELECT 1 FROM pg_roles WHERE rolname = $1", &[&role])
-        .await?
-        .is_some();
-    if exists {
-        return Err(IoError::invalid(
-            "the writer role already exists; install makes its own, so it holds nothing else",
-        ));
-    }
     let row = admin
         .query_one(
-            "SELECT format('CREATE ROLE %I LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT \
-                            NOREPLICATION NOBYPASSRLS PASSWORD %L', $1::text, $2::text),
+            "SELECT format('%s ROLE %I LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT \
+                            NOREPLICATION NOBYPASSRLS PASSWORD %L', $4::text, $1::text, $2::text),
+                    format('COMMENT ON ROLE %I IS %L', $1::text, $5::text),
                     format('ALTER ROLE %I SET transaction_timeout = %L', $1::text, $3::text),
                     format('GRANT CONNECT ON DATABASE %I TO %I', current_database(), $1::text),
                     format('GRANT SELECT ON public.journal, public.segment TO %I', $1::text),
                     format('GRANT EXECUTE ON FUNCTION public.fbx_acquire(text, bigint), \
                             public.fbx_renew(bigint, bigint), public.fbx_append(bigint, text[]), \
                             public.fbx_define_segment(bigint, bigint, bigint) TO %I', $1::text)",
-            &[&role, &password, &TRANSACTION_TIMEOUT],
+            &[&role, &password, &TRANSACTION_TIMEOUT, &make, &INSTALL_MARK],
         )
         .await?;
-    for i in 0..row.len() {
-        let sql: String = row.get(i);
-        admin.batch_execute(&sql).await?;
-    }
+    let statements: Vec<String> = (0..row.len()).map(|i| row.get(i)).collect();
+    admin.batch_execute(&statements.join("; ")).await?;
     Ok(())
 }
 

@@ -222,6 +222,12 @@ impl Coinbase {
     }
 }
 
-fn fail(e: impl fmt::Display) -> FeedError {
-    FeedError(e.to_string())
+fn fail(e: impl std::error::Error) -> FeedError {
+    let mut text = e.to_string();
+    let mut cause = e.source();
+    while let Some(c) = cause {
+        text = format!("{text}: {c}");
+        cause = c.source();
+    }
+    FeedError(text)
 }
