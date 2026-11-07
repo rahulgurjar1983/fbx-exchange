@@ -1,13 +1,376 @@
 # fbx-exchange
 
-A generic frequent batch auction exchange: the matching engine, REST API, records, web page and
-AWS deploy. Spec 1 (`specs/001-crypto-batch-demo.md`) opens it with one market, BTC/USDT, for
-market makers and retail traders, in a certification environment with test assets.
+## Purpose
+
+A frequent batch auction exchange. Orders collect in a batch and clear together at one price on a
+fixed clock, so being faster within a batch wins nothing. Every order, modify, cancel, seal and
+outcome is journaled, hash-chained and archived write-once before it is acknowledged, so the
+records alone prove what happened. Spec 1 (`specs/001-crypto-batch-demo.md`) opens it with one market,
+BTC/USDT, for market makers and retail traders, in a certification environment with test assets.
+
+Built so far: the matching core, the journal and its archive, the writer, the signed REST API and
+the server, the image and a local Compose stack. Not built yet: the web page with
+sign-up, the backup bucket in a second region and its replication watcher, the access log, and the
+alarms that page the operator (spec 1, later milestones).
 
 - `specs/` holds the product specs and the production needs they build toward.
-- `check/` holds the Python ground truth for the clearing rules (rules 9 to 11), the seal
-  commitment and the journal's record lines.
-- `crates/` holds the Rust workspace.
+- `crates/` holds the Rust workspace; `deploy/` the image and the Compose stack.
+- `check/` holds the Python ground truth for the clearing rules, the seal commitment and the
+  journal's record lines, the test environment, the Docker smoke and `repodocs.py`.
+- `docs/` holds the architecture model and the RACI that the sections below are made from.
+
+## Use it
+
+- **Build and test:** `env=$(check/test_env.sh) && eval "$env"` starts PostgreSQL 17 and MinIO in
+  memory; then `cargo test --workspace --locked`. Each claim and its command is under Verify.
+- **Run a local shard:** `check/docker_smoke.sh` builds the image, makes the secrets, starts the
+  Compose stack in `deploy/` and checks it; read it for the exact commands and settings.
+- **Call the API:** sign each request as `crates/fbx-api/src/signing.rs` does; its two published
+  vectors are tested by `cargo test --locked -p fbx-api --test signing`. A maker can use fbx-ccxt
+  instead.
+- **Trust the clock:** the server seals only when chrony's error is at most 1 ms. A laptop on the
+  public NTP pool usually is not, so the local stack mostly journals clock skips; real sealing
+  needs Amazon Time Sync in the AWS certification environment.
+
+## How it works
+
+The diagrams and tables below are generated from `docs/workspace.dsl` and `docs/raci.toml`; edit
+those and run `python3 check/repodocs.py gen` (it needs Docker, `pip install cogapp==3.6.0
+PyYAML==6.0.3 markdown-it-py==4.0.0`, and fbx-common spec 2).
+
+<!-- [[[cog import repodocs; cog.out(repodocs.diagrams()) ]]] -->
+### System Context View: fbx-exchange
+
+Who uses the exchange, what it relies on, and who builds it
+
+```mermaid
+graph LR
+  linkStyle default fill:#ffffff
+
+  subgraph diagram ["System Context View: fbx-exchange"]
+    style diagram fill:#ffffff,stroke:#ffffff
+
+    1["<div style='font-weight: bold'>Retail trader</div><div style='font-size: 70%; margin-top: 0px'>[Person]</div><div style='font-size: 80%; margin-top:10px'>Trades BTC/USDT through the<br />signed REST API with test<br />assets</div>"]
+    style 1 fill:#ffffff,stroke:#444444,color:#444444
+    10["<div style='font-weight: bold'>fbx-ccxt</div><div style='font-size: 70%; margin-top: 0px'>[Software System]</div><div style='font-size: 80%; margin-top:10px'>The Python ccxt package for<br />this exchange, and a sample<br />maker bot</div>"]
+    style 10 fill:#eeeeee,stroke:#a6a6a6,color:#444444
+    11["<div style='font-weight: bold'>fbx-common</div><div style='font-size: 70%; margin-top: 0px'>[Software System]</div><div style='font-size: 80%; margin-top:10px'>Shared crates and tools; this<br />repo copies its repodocs tool<br />from there</div>"]
+    style 11 fill:#eeeeee,stroke:#a6a6a6,color:#444444
+    12["<div style='font-weight: bold'>GitHub</div><div style='font-size: 70%; margin-top: 0px'>[Software System]</div><div style='font-size: 80%; margin-top:10px'>Hosts the repo, its pull<br />requests and CI</div>"]
+    style 12 fill:#eeeeee,stroke:#a6a6a6,color:#444444
+    13["<div style='font-weight: bold'>fbx-exchange</div><div style='font-size: 70%; margin-top: 0px'>[Software System]</div><div style='font-size: 80%; margin-top:10px'>One market per shard, cleared<br />in sealed batches on a fixed<br />clock, with write-once<br />records</div>"]
+    style 13 fill:#ffffff,stroke:#444444,color:#444444
+    2["<div style='font-weight: bold'>Market maker</div><div style='font-size: 70%; margin-top: 0px'>[Person]</div><div style='font-size: 80%; margin-top:10px'>Quotes both sides through<br />fbx-ccxt or its own client</div>"]
+    style 2 fill:#ffffff,stroke:#444444,color:#444444
+    3["<div style='font-weight: bold'>Operator</div><div style='font-size: 70%; margin-top: 0px'>[Person]</div><div style='font-size: 80%; margin-top:10px'>Runs the venue: sets up each<br />shard, watches health and the<br />clock, answers pages</div>"]
+    style 3 fill:#ffffff,stroke:#444444,color:#444444
+    4["<div style='font-weight: bold'>Auditor</div><div style='font-size: 70%; margin-top: 0px'>[Person]</div><div style='font-size: 80%; margin-top:10px'>Checks the records: the hash<br />chain, the seals and the<br />outcomes, from the bucket<br />alone</div>"]
+    style 4 fill:#ffffff,stroke:#444444,color:#444444
+    5["<div style='font-weight: bold'>Owner</div><div style='font-size: 70%; margin-top: 0px'>[Person]</div><div style='font-size: 80%; margin-top:10px'>Rahul: sets direction,<br />approves specs, reviews each<br />milestone</div>"]
+    style 5 fill:#ffffff,stroke:#444444,color:#444444
+    6["<div style='font-weight: bold'>Builder</div><div style='font-size: 70%; margin-top: 0px'>[Person]</div><div style='font-size: 80%; margin-top:10px'>Claude Code: writes the<br />specs, tests and code, and<br />runs the checks</div>"]
+    style 6 fill:#ffffff,stroke:#444444,color:#444444
+    7["<div style='font-weight: bold'>Reviewer</div><div style='font-size: 70%; margin-top: 0px'>[Person]</div><div style='font-size: 80%; margin-top:10px'>Codex or DeepSeek: reviews<br />every push adversarially,<br />read-only</div>"]
+    style 7 fill:#ffffff,stroke:#444444,color:#444444
+    8["<div style='font-weight: bold'>Coinbase</div><div style='font-size: 70%; margin-top: 0px'>[Software System]</div><div style='font-size: 80%; margin-top:10px'>Public BTC-USDT ticker, the<br />reference price when no batch<br />has cleared lately</div>"]
+    style 8 fill:#eeeeee,stroke:#a6a6a6,color:#444444
+    9["<div style='font-weight: bold'>Time source</div><div style='font-size: 70%; margin-top: 0px'>[Software System]</div><div style='font-size: 80%; margin-top:10px'>Amazon Time Sync over NTP in<br />AWS; the public NTP pool in<br />the local stack</div>"]
+    style 9 fill:#eeeeee,stroke:#a6a6a6,color:#444444
+
+    1-. "<div>Places, modifies and cancels<br />orders; reads history</div><div style='font-size: 70%'>[HTTPS, signed requests]</div>" .->13
+    2-. "<div>Runs its bot on</div><div style='font-size: 70%'>[Python]</div>" .->10
+    10-. "<div>Sends signed requests</div><div style='font-size: 70%'>[HTTPS]</div>" .->13
+    13-. "<div>Fetches the reference ticker</div><div style='font-size: 70%'>[HTTPS]</div>" .->8
+    13-. "<div>Synchronises with</div><div style='font-size: 70%'>[NTP]</div>" .->9
+    3-. "<div>Runs once per shard</div><div style='font-size: 70%'>[Docker Compose]</div>" .->13
+    4-. "<div>Reads the archived records<br />and checks the chain</div><div style='font-size: 70%'>[S3]</div>" .->13
+    6-. "<div>Copies check/repodocs.py from</div><div style='font-size: 70%'>[git]</div>" .->11
+    6-. "<div>Pushes branches and opens<br />draft pull requests</div><div style='font-size: 70%'>[git, gh]</div>" .->12
+    7-. "<div>Reads each push and reports<br />findings</div><div style='font-size: 70%'>[read-only]</div>" .->12
+    5-. "<div>Reviews milestones, steers<br />through the Claude Doc</div><div style='font-size: 70%'>[web]</div>" .->12
+    12-. "<div>Runs on each push</div><div style='font-size: 70%'>[GitHub Actions]</div>" .->13
+
+  end
+```
+
+### Container View: fbx-exchange
+
+What runs in a shard, what it relies on outside, and how data moves
+
+```mermaid
+graph LR
+  linkStyle default fill:#ffffff
+
+  subgraph diagram ["Container View: fbx-exchange"]
+    style diagram fill:#ffffff,stroke:#ffffff
+
+    1["<div style='font-weight: bold'>Retail trader</div><div style='font-size: 70%; margin-top: 0px'>[Person]</div><div style='font-size: 80%; margin-top:10px'>Trades BTC/USDT through the<br />signed REST API with test<br />assets</div>"]
+    style 1 fill:#ffffff,stroke:#444444,color:#444444
+    3["<div style='font-weight: bold'>Operator</div><div style='font-size: 70%; margin-top: 0px'>[Person]</div><div style='font-size: 80%; margin-top:10px'>Runs the venue: sets up each<br />shard, watches health and the<br />clock, answers pages</div>"]
+    style 3 fill:#ffffff,stroke:#444444,color:#444444
+    4["<div style='font-weight: bold'>Auditor</div><div style='font-size: 70%; margin-top: 0px'>[Person]</div><div style='font-size: 80%; margin-top:10px'>Checks the records: the hash<br />chain, the seals and the<br />outcomes, from the bucket<br />alone</div>"]
+    style 4 fill:#ffffff,stroke:#444444,color:#444444
+    8["<div style='font-weight: bold'>Coinbase</div><div style='font-size: 70%; margin-top: 0px'>[Software System]</div><div style='font-size: 80%; margin-top:10px'>Public BTC-USDT ticker, the<br />reference price when no batch<br />has cleared lately</div>"]
+    style 8 fill:#eeeeee,stroke:#a6a6a6,color:#444444
+    9["<div style='font-weight: bold'>Time source</div><div style='font-size: 70%; margin-top: 0px'>[Software System]</div><div style='font-size: 80%; margin-top:10px'>Amazon Time Sync over NTP in<br />AWS; the public NTP pool in<br />the local stack</div>"]
+    style 9 fill:#eeeeee,stroke:#a6a6a6,color:#444444
+    10["<div style='font-weight: bold'>fbx-ccxt</div><div style='font-size: 70%; margin-top: 0px'>[Software System]</div><div style='font-size: 80%; margin-top:10px'>The Python ccxt package for<br />this exchange, and a sample<br />maker bot</div>"]
+    style 10 fill:#eeeeee,stroke:#a6a6a6,color:#444444
+    12["<div style='font-weight: bold'>GitHub</div><div style='font-size: 70%; margin-top: 0px'>[Software System]</div><div style='font-size: 80%; margin-top:10px'>Hosts the repo, its pull<br />requests and CI</div>"]
+    style 12 fill:#eeeeee,stroke:#a6a6a6,color:#444444
+
+    subgraph 13 ["fbx-exchange"]
+      style 13 fill:#ffffff,stroke:#444444,color:#444444
+
+      14["<div style='font-weight: bold'>Front</div><div style='font-size: 70%; margin-top: 0px'>[Container: Caddy]</div><div style='font-size: 80%; margin-top:10px'>Caddy: the public edge; the<br />exchange itself listens on<br />loopback only</div>"]
+      style 14 fill:#ffffff,stroke:#444444,color:#444444
+      15["<div style='font-weight: bold'>Exchange server</div><div style='font-size: 70%; margin-top: 0px'>[Container: Rust, tokio, hyper]</div><div style='font-size: 80%; margin-top:10px'>The fbx-exchange binary: API,<br />service loop, writer, clock<br />and feed</div>"]
+      style 15 fill:#ffffff,stroke:#444444,color:#444444
+      21["<div style='font-weight: bold'>Shard setup</div><div style='font-size: 70%; margin-top: 0px'>[Container: Rust, psql, mc]</div><div style='font-size: 80%; margin-top:10px'>One-shot jobs: the databases<br />and key-store role, the<br />journal, writer role and<br />bucket, and the exchange's<br />bucket user</div>"]
+      style 21 fill:#ffffff,stroke:#444444,color:#444444
+      22["<div style='font-weight: bold'>Journal database</div><div style='font-size: 70%; margin-top: 0px'>[Container: PostgreSQL 17]</div><div style='font-size: 80%; margin-top:10px'>PostgreSQL: the journal with<br />its lease, and the key store</div>"]
+      style 22 fill:#ffffff,stroke:#444444,color:#444444
+      23["<div style='font-weight: bold'>Records bucket</div><div style='font-size: 70%; margin-top: 0px'>[Container: S3, MinIO]</div><div style='font-size: 80%; margin-top:10px'>S3 with Object Lock (MinIO in<br />the local stack): segments<br />and snapshots, write-once</div>"]
+      style 23 fill:#ffffff,stroke:#444444,color:#444444
+      24["<div style='font-weight: bold'>Clock</div><div style='font-size: 70%; margin-top: 0px'>[Container: chrony]</div><div style='font-size: 80%; margin-top:10px'>chronyd: disciplines the<br />clock and reports its error</div>"]
+      style 24 fill:#ffffff,stroke:#444444,color:#444444
+      25["<div style='font-weight: bold'>CI</div><div style='font-size: 70%; margin-top: 0px'>[Container: GitHub Actions]</div><div style='font-size: 80%; margin-top:10px'>Format, lints, tests against<br />real PostgreSQL and MinIO,<br />spec checks, and the Docker<br />smoke</div>"]
+      style 25 fill:#ffffff,stroke:#444444,color:#444444
+    end
+
+    1-. "<div>Places, modifies and cancels<br />orders; reads history</div><div style='font-size: 70%'>[HTTPS, signed requests]</div>" .->14
+    10-. "<div>Sends signed requests</div><div style='font-size: 70%'>[HTTPS]</div>" .->14
+    14-. "<div>Passes requests on</div><div style='font-size: 70%'>[HTTP on loopback]</div>" .->15
+    15-. "<div>Reads keys and history</div><div style='font-size: 70%'>[SQL]</div>" .->22
+    15-. "<div>Reads the clock's error<br />before every seal</div><div style='font-size: 70%'>[chronyc]</div>" .->24
+    15-. "<div>Fetches the reference ticker</div><div style='font-size: 70%'>[HTTPS]</div>" .->8
+    15-. "<div>Puts segments and snapshots<br />create-only</div><div style='font-size: 70%'>[S3]</div>" .->23
+    24-. "<div>Synchronises with</div><div style='font-size: 70%'>[NTP]</div>" .->9
+    21-. "<div>Creates the databases, roles<br />and journal</div><div style='font-size: 70%'>[SQL]</div>" .->22
+    21-. "<div>Creates the locked bucket and<br />the exchange's user</div><div style='font-size: 70%'>[S3]</div>" .->23
+    3-. "<div>Runs once per shard</div><div style='font-size: 70%'>[Docker Compose]</div>" .->21
+    3-. "<div>Watches health, the clock and<br />the logs</div><div style='font-size: 70%'>[logs, /v1/markets]</div>" .->15
+    4-. "<div>Reads the archived records<br />and checks the chain</div><div style='font-size: 70%'>[S3]</div>" .->23
+    12-. "<div>Runs on each push</div><div style='font-size: 70%'>[GitHub Actions]</div>" .->25
+    25-. "<div>Builds and tests</div><div style='font-size: 70%'>[cargo, Docker]</div>" .->15
+
+  end
+```
+
+### Component View: fbx-exchange - Exchange server
+
+Inside the exchange server: the crates and the order a request takes
+
+```mermaid
+graph LR
+  linkStyle default fill:#ffffff
+
+  subgraph diagram ["Component View: fbx-exchange - Exchange server"]
+    style diagram fill:#ffffff,stroke:#ffffff
+
+    8["<div style='font-weight: bold'>Coinbase</div><div style='font-size: 70%; margin-top: 0px'>[Software System]</div><div style='font-size: 80%; margin-top:10px'>Public BTC-USDT ticker, the<br />reference price when no batch<br />has cleared lately</div>"]
+    style 8 fill:#eeeeee,stroke:#a6a6a6,color:#444444
+
+    subgraph 13 ["fbx-exchange"]
+      style 13 fill:#ffffff,stroke:#444444,color:#444444
+
+      subgraph 15 ["Exchange server"]
+        style 15 fill:#ffffff,stroke:#444444,color:#444444
+
+        16["<div style='font-weight: bold'>fbx-api</div><div style='font-size: 70%; margin-top: 0px'>[Component: Rust]</div><div style='font-size: 80%; margin-top:10px'>Signed HTTP API, keys, the<br />service loop that seals on<br />the clock, the chrony reader<br />and the Coinbase feed</div>"]
+        style 16 fill:#ffffff,stroke:#444444,color:#444444
+        17["<div style='font-weight: bold'>fbx-server</div><div style='font-size: 70%; margin-top: 0px'>[Component: Rust]</div><div style='font-size: 80%; margin-top:10px'>The writer: one sequence<br />through the engine, the<br />journal, the database and the<br />bucket; replay and snapshots</div>"]
+        style 17 fill:#ffffff,stroke:#444444,color:#444444
+        18["<div style='font-weight: bold'>fbx-core</div><div style='font-size: 70%; margin-top: 0px'>[Component: Rust]</div><div style='font-size: 80%; margin-top:10px'>The matching core: clearing<br />price, allocation and tie<br />rotation</div>"]
+        style 18 fill:#ffffff,stroke:#444444,color:#444444
+        19["<div style='font-weight: bold'>fbx-journal</div><div style='font-size: 70%; margin-top: 0px'>[Component: Rust]</div><div style='font-size: 80%; margin-top:10px'>Records, the hash chain, the<br />sealed-state commitment and<br />segments</div>"]
+        style 19 fill:#ffffff,stroke:#444444,color:#444444
+        20["<div style='font-weight: bold'>fbx-io</div><div style='font-size: 70%; margin-top: 0px'>[Component: Rust]</div><div style='font-size: 80%; margin-top:10px'>PostgreSQL journal with the<br />lease, the archive to the<br />bucket, and the store</div>"]
+        style 20 fill:#ffffff,stroke:#444444,color:#444444
+      end
+
+      14["<div style='font-weight: bold'>Front</div><div style='font-size: 70%; margin-top: 0px'>[Container: Caddy]</div><div style='font-size: 80%; margin-top:10px'>Caddy: the public edge; the<br />exchange itself listens on<br />loopback only</div>"]
+      style 14 fill:#ffffff,stroke:#444444,color:#444444
+      22["<div style='font-weight: bold'>Journal database</div><div style='font-size: 70%; margin-top: 0px'>[Container: PostgreSQL 17]</div><div style='font-size: 80%; margin-top:10px'>PostgreSQL: the journal with<br />its lease, and the key store</div>"]
+      style 22 fill:#ffffff,stroke:#444444,color:#444444
+      23["<div style='font-weight: bold'>Records bucket</div><div style='font-size: 70%; margin-top: 0px'>[Container: S3, MinIO]</div><div style='font-size: 80%; margin-top:10px'>S3 with Object Lock (MinIO in<br />the local stack): segments<br />and snapshots, write-once</div>"]
+      style 23 fill:#ffffff,stroke:#444444,color:#444444
+      24["<div style='font-weight: bold'>Clock</div><div style='font-size: 70%; margin-top: 0px'>[Container: chrony]</div><div style='font-size: 80%; margin-top:10px'>chronyd: disciplines the<br />clock and reports its error</div>"]
+      style 24 fill:#ffffff,stroke:#444444,color:#444444
+    end
+
+    14-. "<div>Passes requests on</div><div style='font-size: 70%'>[HTTP on loopback]</div>" .->16
+    16-. "<div>Submits each request in order<br />and drives the seals</div><div style='font-size: 70%'>[Rust]</div>" .->17
+    16-. "<div>Reads keys and history</div><div style='font-size: 70%'>[SQL]</div>" .->22
+    16-. "<div>Reads the clock's error<br />before every seal</div><div style='font-size: 70%'>[chronyc]</div>" .->24
+    16-. "<div>Fetches the reference ticker</div><div style='font-size: 70%'>[HTTPS]</div>" .->8
+    17-. "<div>Clears each batch</div><div style='font-size: 70%'>[Rust]</div>" .->18
+    17-. "<div>Builds and chains each record</div><div style='font-size: 70%'>[Rust]</div>" .->19
+    17-. "<div>Appends, archives and<br />snapshots</div><div style='font-size: 70%'>[Rust]</div>" .->20
+    20-. "<div>Encodes records and segments</div><div style='font-size: 70%'>[Rust]</div>" .->19
+    20-. "<div>Appends records and renews<br />the lease</div><div style='font-size: 70%'>[SQL]</div>" .->22
+    20-. "<div>Puts segments and snapshots<br />create-only</div><div style='font-size: 70%'>[S3]</div>" .->23
+    19-. "<div>Uses the order and outcome<br />types</div><div style='font-size: 70%'>[Rust]</div>" .->18
+
+  end
+```
+
+### Dynamic View: fbx-exchange - Exchange server
+
+One order through one batch
+
+```mermaid
+graph LR
+  linkStyle default fill:#ffffff
+
+  subgraph diagram ["Dynamic View: fbx-exchange - Exchange server"]
+    style diagram fill:#ffffff,stroke:#ffffff
+
+    1["<div style='font-weight: bold'>Retail trader</div><div style='font-size: 70%; margin-top: 0px'>[Person]</div><div style='font-size: 80%; margin-top:10px'>Trades BTC/USDT through the<br />signed REST API with test<br />assets</div>"]
+    style 1 fill:#ffffff,stroke:#444444,color:#444444
+
+    subgraph 13 ["fbx-exchange"]
+      style 13 fill:#ffffff,stroke:#444444,color:#444444
+
+      subgraph 15 ["Exchange server"]
+        style 15 fill:#ffffff,stroke:#444444,color:#444444
+
+        16["<div style='font-weight: bold'>fbx-api</div><div style='font-size: 70%; margin-top: 0px'>[Component: Rust]</div><div style='font-size: 80%; margin-top:10px'>Signed HTTP API, keys, the<br />service loop that seals on<br />the clock, the chrony reader<br />and the Coinbase feed</div>"]
+        style 16 fill:#ffffff,stroke:#444444,color:#444444
+        17["<div style='font-weight: bold'>fbx-server</div><div style='font-size: 70%; margin-top: 0px'>[Component: Rust]</div><div style='font-size: 80%; margin-top:10px'>The writer: one sequence<br />through the engine, the<br />journal, the database and the<br />bucket; replay and snapshots</div>"]
+        style 17 fill:#ffffff,stroke:#444444,color:#444444
+        18["<div style='font-weight: bold'>fbx-core</div><div style='font-size: 70%; margin-top: 0px'>[Component: Rust]</div><div style='font-size: 80%; margin-top:10px'>The matching core: clearing<br />price, allocation and tie<br />rotation</div>"]
+        style 18 fill:#ffffff,stroke:#444444,color:#444444
+        20["<div style='font-weight: bold'>fbx-io</div><div style='font-size: 70%; margin-top: 0px'>[Component: Rust]</div><div style='font-size: 80%; margin-top:10px'>PostgreSQL journal with the<br />lease, the archive to the<br />bucket, and the store</div>"]
+        style 20 fill:#ffffff,stroke:#444444,color:#444444
+      end
+
+      14["<div style='font-weight: bold'>Front</div><div style='font-size: 70%; margin-top: 0px'>[Container: Caddy]</div><div style='font-size: 80%; margin-top:10px'>Caddy: the public edge; the<br />exchange itself listens on<br />loopback only</div>"]
+      style 14 fill:#ffffff,stroke:#444444,color:#444444
+      22["<div style='font-weight: bold'>Journal database</div><div style='font-size: 70%; margin-top: 0px'>[Container: PostgreSQL 17]</div><div style='font-size: 80%; margin-top:10px'>PostgreSQL: the journal with<br />its lease, and the key store</div>"]
+      style 22 fill:#ffffff,stroke:#444444,color:#444444
+      23["<div style='font-weight: bold'>Records bucket</div><div style='font-size: 70%; margin-top: 0px'>[Container: S3, MinIO]</div><div style='font-size: 80%; margin-top:10px'>S3 with Object Lock (MinIO in<br />the local stack): segments<br />and snapshots, write-once</div>"]
+      style 23 fill:#ffffff,stroke:#444444,color:#444444
+      24["<div style='font-weight: bold'>Clock</div><div style='font-size: 70%; margin-top: 0px'>[Container: chrony]</div><div style='font-size: 80%; margin-top:10px'>chronyd: disciplines the<br />clock and reports its error</div>"]
+      style 24 fill:#ffffff,stroke:#444444,color:#444444
+    end
+
+    1["<div style='font-weight: bold'>Retail trader</div><div style='font-size: 70%; margin-top: 0px'>[Person]</div><div style='font-size: 80%; margin-top:10px'>Trades BTC/USDT through the<br />signed REST API with test<br />assets</div>"]
+    style 1 fill:#ffffff,stroke:#444444,color:#444444
+    14["<div style='font-weight: bold'>Front</div><div style='font-size: 70%; margin-top: 0px'>[Container: Caddy]</div><div style='font-size: 80%; margin-top:10px'>Caddy: the public edge; the<br />exchange itself listens on<br />loopback only</div>"]
+    style 14 fill:#ffffff,stroke:#444444,color:#444444
+    22["<div style='font-weight: bold'>Journal database</div><div style='font-size: 70%; margin-top: 0px'>[Container: PostgreSQL 17]</div><div style='font-size: 80%; margin-top:10px'>PostgreSQL: the journal with<br />its lease, and the key store</div>"]
+    style 22 fill:#ffffff,stroke:#444444,color:#444444
+    23["<div style='font-weight: bold'>Records bucket</div><div style='font-size: 70%; margin-top: 0px'>[Container: S3, MinIO]</div><div style='font-size: 80%; margin-top:10px'>S3 with Object Lock (MinIO in<br />the local stack): segments<br />and snapshots, write-once</div>"]
+    style 23 fill:#ffffff,stroke:#444444,color:#444444
+    24["<div style='font-weight: bold'>Clock</div><div style='font-size: 70%; margin-top: 0px'>[Container: chrony]</div><div style='font-size: 80%; margin-top:10px'>chronyd: disciplines the<br />clock and reports its error</div>"]
+    style 24 fill:#ffffff,stroke:#444444,color:#444444
+
+    1-. "<div>1. Sends a signed place</div><div style='font-size: 70%'>[HTTPS, signed requests]</div>" .->14
+    14-. "<div>2. Passes it on</div><div style='font-size: 70%'>[HTTP on loopback]</div>" .->16
+    16-. "<div>3. Submits it; it joins the<br />open batch</div><div style='font-size: 70%'>[Rust]</div>" .->17
+    17-. "<div>4. Appends its record under<br />the lease</div><div style='font-size: 70%'>[Rust]</div>" .->20
+    20-. "<div>5. Commits the record</div><div style='font-size: 70%'>[SQL]</div>" .->22
+    20-. "<div>6. Archives the segment; only<br />then is the order<br />acknowledged</div><div style='font-size: 70%'>[S3]</div>" .->23
+    16-. "<div>7. Reads the clock's error at<br />the scheduled time</div><div style='font-size: 70%'>[chronyc]</div>" .->24
+    16-. "<div>8. Seals the batch</div><div style='font-size: 70%'>[Rust]</div>" .->17
+    17-. "<div>9. Clears it: one price,<br />allocation, tie rotation</div><div style='font-size: 70%'>[Rust]</div>" .->18
+    17-. "<div>10. Appends the seal and the<br />outcome, then archives them</div><div style='font-size: 70%'>[Rust]</div>" .->20
+
+  end
+```
+<!-- [[[end]]] -->
+
+<!-- [[[cog import repodocs; cog.out(repodocs.crates()) ]]] -->
+### Crates
+
+Each crate and the crates it uses by path; grey ones come from another repo.
+
+```mermaid
+graph LR
+  c0["fbx-api"]
+  c1["fbx-core"]
+  c2["fbx-io"]
+  c3["fbx-journal"]
+  c4["fbx-server"]
+  c0 --> c1
+  c0 --> c2
+  c0 --> c3
+  c0 --> c4
+  c2 --> c3
+  c2 -.->|tests| c1
+  c3 --> c1
+  c4 --> c1
+  c4 --> c2
+  c4 --> c3
+```
+<!-- [[[end]]] -->
+
+<!-- [[[cog import repodocs; cog.out(repodocs.patterns()) ]]] -->
+### Patterns
+
+| Where | Pattern | Why |
+|---|---|---|
+| Front | Reverse proxy at the edge | only the front faces the network, so the server binds loopback |
+| fbx-api | Acknowledge after archive | a write's reply waits until its record is in the bucket |
+| fbx-api | Watchdog gate | every request is answered within 6 s even if the loop wedges |
+| fbx-api | Trusted clock | nothing is written until chrony is trusted, and chrony is read before every seal |
+| fbx-server | Single writer with a lease and fencing | one writer per shard, and an old writer's appends are refused by epoch |
+| fbx-server | Event sourcing | the journal is the state, and replay or a snapshot rebuilds it |
+| fbx-core | Frequent batch auction | orders in a batch clear together at one price, so speed within a batch wins nothing |
+| fbx-core | Sans-I/O core | no I/O and no clock, so time, the schedule and the reference come in as inputs and replay is exact |
+| fbx-core | Deterministic core | the same inputs give the same outcome, checked against a Python model |
+| fbx-journal | Hash chain | each record carries the previous one's hash, so a change shows |
+| fbx-journal | Commitment | each seal commits to the sealed orders before the outcome |
+| fbx-io | Write-once archive (S3 Object Lock) | segments are put create-only and kept for the retention period |
+| fbx-io | Bounded calls | every statement and bucket call has a limit |
+| Shard setup | Least privilege | the writer role writes only through the journal's functions, and the exchange's bucket user holds one bucket's policy |
+<!-- [[[end]]] -->
+
+## Who does what
+
+<!-- [[[cog import repodocs; cog.out(repodocs.roles()) ]]] -->
+### Roles
+
+| Who | Kind | What it is | What is expected of it |
+|---|---|---|---|
+| Retail trader | Person | Trades BTC/USDT through the signed REST API with test assets | Signs every request with its own API key and a fresh nonce; Keeps to 20 requests a second; Reads its fills and history from the API, not from the screen alone |
+| Market maker | Person | Quotes both sides through fbx-ccxt or its own client | Quotes through signed requests, as a trader does; Pulls its quotes with cancel or cancel-all, which work even in a clock fault |
+| Operator | Person | Runs the venue: sets up each shard, watches health and the clock, answers pages | Sets up each shard once, with its own secrets; Watches the clock, the records outage and the writer's lease, and answers pages; Never edits the journal or the bucket by hand |
+| Auditor | Person | Checks the records: the hash chain, the seals and the outcomes, from the bucket alone | Checks the chain, seals and outcomes from the bucket alone; Reports any gap or broken link |
+| Owner | Person | Rahul: sets direction, approves specs, reviews each milestone | Approves each spec before it is built; Reviews the work at each milestone; Answers the decisions raised in the Claude Doc |
+| Builder | Person | Claude Code: writes the specs, tests and code, and runs the checks | Writes a spec for each request, then failing tests, then the code; Keeps every check green, and the README current; Fixes or rebuts each review finding, and shows both |
+| Reviewer | Person | Codex or DeepSeek: reviews every push adversarially, read-only | Reviews every push, adversarially and read-only; Cites file and line, says how it fails, and gives a fix; Ends with READY or NOT READY |
+| Front | Container | Caddy: the public edge; the exchange itself listens on loopback only | Is the only part that faces the network; Passes requests to the server on loopback, and passes nothing else |
+| Exchange server | Container | The fbx-exchange binary: API, service loop, writer, clock and feed | Seals each batch on the clock, or journals why it skipped; Writes nothing until the clock is trusted, and nothing without the lease; Acknowledges a write only once its record is in the bucket; Answers every request within 6 s |
+| Shard setup | Container | One-shot jobs: the databases and key-store role, the journal, writer role and bucket, and the exchange's bucket user | Makes the databases, roles, journal and locked bucket; Gives the server only the rights it needs; Can be run again without harm |
+| Journal database | Container | PostgreSQL: the journal with its lease, and the key store | Refuses an append from a writer whose lease has passed; Keeps the journal's order and hash chain |
+| Records bucket | Container | S3 with Object Lock (MinIO in the local stack): segments and snapshots, write-once | Refuses to overwrite or delete a record inside its retention; Holds every acknowledged record |
+| Clock | Container | chronyd: disciplines the clock and reports its error | Selects a trusted source from its configured NTP servers; Reports its error bound truthfully |
+| CI | Container | Format, lints, tests against real PostgreSQL and MinIO, spec checks, and the Docker smoke | Runs every check on every pull request, against real PostgreSQL and MinIO; Fails hard when a tool is missing |
+<!-- [[[end]]] -->
+
+<!-- [[[cog import repodocs; cog.out(repodocs.raci()) ]]] -->
+### RACI
+
+R does the work, A answers for it (one per activity), C is asked first, I is told after.
+
+| Activity | Responsible | Accountable | Consulted | Informed |
+|---|---|---|---|---|
+| Trade on the market | Retail trader | Retail trader |  | Auditor |
+| Quote both sides | Market maker | Market maker |  | Auditor |
+| Answer every request within 6 s | Front, Exchange server | Operator |  | Retail trader, Market maker |
+| Seal each batch on the clock, or journal the skip | Exchange server | Operator | Clock | Retail trader, Market maker, Auditor |
+| Keep the journal's order and hash chain | Exchange server, Journal database | Operator |  | Auditor |
+| Archive every record write-once | Exchange server, Records bucket | Operator |  | Auditor |
+| Set up a shard | Operator, Shard setup | Operator | Builder | Owner |
+| Audit the records | Auditor | Auditor | Operator | Owner |
+| Approve a spec | Owner | Owner | Builder, Reviewer | Operator |
+| Change the exchange | Builder | Builder | Reviewer | Owner, Operator |
+| Review each push | Reviewer | Builder |  | Owner |
+| Check a pull request | CI | Builder |  | Reviewer |
+| Merge to main, on green CI and a READY review | Builder | Owner | Reviewer | Operator |
+<!-- [[[end]]] -->
 
 ## Verify
 
@@ -24,6 +387,7 @@ market makers and retail traders, in a certification environment with test asset
 | Segments go to a write-once bucket once, with S3 checking their SHA-256; other bytes under a taken key are an integrity breach; a locked segment cannot be deleted; the acknowledged records are the unbroken run in the bucket, a crash between defining and uploading loses and forks nothing, and a backlog across a recovery archives one generation per segment (spec 1 Records 3) | start PostgreSQL 17 and MinIO as in `crates/fbx-io/README.md`, then `cargo test --locked -p fbx-io --test archive` with the four `FBX_TEST_*` variables set | `7 passed`, exit 0 |
 | The reference price is the last clearing price under 10 minutes old, else a Coinbase mid under 10 seconds old and at most 1 second ahead, else none; Coinbase's ticker reads to a mid rounded down to the tick ; a fetched quote replaces the held one only if it passes those checks (spec 1 rule 3) | `cargo test --locked -p fbx-api --test reference` | `8 passed`, exit 0 |
 | The service drives the writer on a clock: seals on the UTC schedule with each outcome right after, acknowledges writes only once archived, refuses orders but takes cancels in a clock fault and skips its seals, journals a clock sample every minute, goes into a records outage after 5 seconds unarchived and comes back with the bucket, snapshots on the hour; journals every missed seal with the reason that held when it fell (late, clock, records, restart; a time that fell while the writer was down is skipped, not sealed late), takes only rule 1's intervals in whole microseconds, resumes after a recovery never at or before the last scheduled time, stamps the records of one step or request in order while a bad reading in a fault dates nothing after it, clamps a clock sample to what the journal holds, decides each seal on a clock reading taken for it, follows real time through a clock fault and waits for a trusted clock at the start (a journal launched on an untrusted clock is scheduled from the first trusted reading, at launch and after a restart), decides a request on the reading taken after the seal it triggers (a fault or outage that began during the seal refuses it; the price just cleared is its reference; that outcome is in the bucket before the request returns, a request whose archive stalls past 5 s is refused, and one whose archive outlasts the next scheduled time waits for that batch), resumes after a recovery stamped ahead of the restart from the recovery's time, starts without a records outage when it settles a batch sealed before a restart, judges the reference on the trusted time while the clock is in a fault, takes no snapshot on a bad clock, keeps a changed interval's own schedule, catches up a thousand missed times a step and refuses requests until done, seals a passed time before taking a request but takes a cancel even mid catch-up, starts in a records outage over a backlog an earlier writer left, ends a records outage when its oldest record is put, not when the archive call returns, stamps a faulty clock's time no record can hold at its trusted estimate and calls that clock a fault everywhere, judges a seal's reference at the seal's recorded time, keeps its lease through a bucket outage, and names archive and snapshot failures (spec 1 rules 1, 3 and 4, Records 3, 6 and 7) | first `env=$(check/test_env.sh) && eval "$env"`, then `cargo test --locked -p fbx-api --test service` | `50 passed`, exit 0 |
+| This README is current, and the model and RACI cover every crate, Compose service and CI job (fbx-common spec 2) | `python3 check/repodocs.py check` | last line starts `PASS`, exit 0 |
 | One version of each crate (except the named `syn` skip), allowed licences, known sources | `cargo deny check` | `advisories ok, bans ok, licenses ok, sources ok` |
 | Signed requests: the two published vectors sign and verify; each target, header, generation, timestamp and signature refusal gets its code; a correct request names its key and nonce (spec 1 part 2, "Signing a request") | `cargo test --locked -p fbx-api --test signing` | `3 passed`, exit 0 |
 | The HTTP API over the service: a signed place answers with its record's watermark once archived; modify, cancel and cancel-all answer as the engine does; a bad signature, a replayed nonce and a revoked key are refused; a read key cannot trade and a key works only from its address ranges; 20 requests a second per account; history pages without gaps, across a region-loss recovery, with no next at its end; an answer waiting on a cut bucket gets records_unavailable_pending and new requests records_unavailable; a stopped writer answers stopped, however long after; every request is answered within 6 s while the service loop is wedged (a write pending, a read unavailable); a read waiting when records go out is unavailable, not pending; markets passes the same gate and states the acknowledged position from the start; a target the grammar refuses gets the error shape; the history and recovery queries read their indexes; a chunked body is refused; an op is refused until ops are journaled; one address gets 100 requests a second before any key lookup, and the buckets hold at most 100,000 addresses; behind the front or the load balancer the client is the hop's last forwarded entry, with its own bucket and ranges; a generation no recovery explains is refused as range; an order id that is a number out of range is refused as range; a key store or API journal that stops answering is unavailable within 2.5 s; a history page or refusal decided while the lease held is not released after it lapses; an open gate answers stopped once the writer's lease has run out, however fresh the loop's beat; a key prints no secret; errors carry no internal detail; markets needs no key and states the fee; without the faucet setting there is no faucet route; a write the journal refuses stops the API, naming the database's reason (spec 1 part 2, rule 16) | first `env=$(check/test_env.sh) && eval "$env"`, then `cargo test --locked -p fbx-api --test http --lib` | `37 passed` and `3 passed`, exit 0 |

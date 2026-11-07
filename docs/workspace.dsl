@@ -1,0 +1,156 @@
+workspace "fbx-exchange" "A frequent batch auction exchange: matching, API, records and deploy" {
+    properties {
+        "structurizr.inspection.model.softwaresystem.documentation" "ignore"
+        "structurizr.inspection.model.softwaresystem.decisions" "ignore"
+    }
+    configuration {
+        scope softwaresystem
+    }
+    model {
+        trader = person "Retail trader" "Trades BTC/USDT through the signed REST API with test assets"
+        maker = person "Market maker" "Quotes both sides through fbx-ccxt or its own client"
+        operator = person "Operator" "Runs the venue: sets up each shard, watches health and the clock, answers pages"
+        auditor = person "Auditor" "Checks the records: the hash chain, the seals and the outcomes, from the bucket alone"
+        owner = person "Owner" "Rahul: sets direction, approves specs, reviews each milestone"
+        builder = person "Builder" "Claude Code: writes the specs, tests and code, and runs the checks"
+        reviewer = person "Reviewer" "Codex or DeepSeek: reviews every push adversarially, read-only"
+
+        coinbase = softwareSystem "Coinbase" "Public BTC-USDT ticker, the reference price when no batch has cleared lately" "External"
+        timesource = softwareSystem "Time source" "Amazon Time Sync over NTP in AWS; the public NTP pool in the local stack" "External"
+        ccxt = softwareSystem "fbx-ccxt" "The Python ccxt package for this exchange, and a sample maker bot" "External"
+        common = softwareSystem "fbx-common" "Shared crates and tools; this repo copies its repodocs tool from there" "External"
+        github = softwareSystem "GitHub" "Hosts the repo, its pull requests and CI" "External"
+
+        exchange = softwareSystem "fbx-exchange" "One market per shard, cleared in sealed batches on a fixed clock, with write-once records" {
+            front = container "Front" "Caddy: the public edge; the exchange itself listens on loopback only" "Caddy" {
+                properties {
+                    "compose" "front"
+                    "patterns" "Reverse proxy at the edge: only the front faces the network, so the server binds loopback"
+                }
+            }
+            server = container "Exchange server" "The fbx-exchange binary: API, service loop, writer, clock and feed" "Rust, tokio, hyper" {
+                properties {
+                    "compose" "exchange"
+                }
+                api = component "fbx-api" "Signed HTTP API, keys, the service loop that seals on the clock, the chrony reader and the Coinbase feed" "Rust" {
+                    properties {
+                        "crate" "fbx-api"
+                        "patterns" "Acknowledge after archive: a write's reply waits until its record is in the bucket; Watchdog gate: every request is answered within 6 s even if the loop wedges; Trusted clock: nothing is written until chrony is trusted, and chrony is read before every seal"
+                    }
+                }
+                writer = component "fbx-server" "The writer: one sequence through the engine, the journal, the database and the bucket; replay and snapshots" "Rust" {
+                    properties {
+                        "crate" "fbx-server"
+                        "patterns" "Single writer with a lease and fencing: one writer per shard, and an old writer's appends are refused by epoch; Event sourcing: the journal is the state, and replay or a snapshot rebuilds it"
+                    }
+                }
+                core = component "fbx-core" "The matching core: clearing price, allocation and tie rotation" "Rust" {
+                    properties {
+                        "crate" "fbx-core"
+                        "patterns" "Frequent batch auction: orders in a batch clear together at one price, so speed within a batch wins nothing; Sans-I/O core: no I/O and no clock, so time, the schedule and the reference come in as inputs and replay is exact; Deterministic core: the same inputs give the same outcome, checked against a Python model"
+                    }
+                }
+                journal = component "fbx-journal" "Records, the hash chain, the sealed-state commitment and segments" "Rust" {
+                    properties {
+                        "crate" "fbx-journal"
+                        "patterns" "Hash chain: each record carries the previous one's hash, so a change shows; Commitment: each seal commits to the sealed orders before the outcome"
+                    }
+                }
+                io = component "fbx-io" "PostgreSQL journal with the lease, the archive to the bucket, and the store" "Rust" {
+                    properties {
+                        "crate" "fbx-io"
+                        "patterns" "Write-once archive (S3 Object Lock): segments are put create-only and kept for the retention period; Bounded calls: every statement and bucket call has a limit"
+                    }
+                }
+            }
+            setup = container "Shard setup" "One-shot jobs: the databases and key-store role, the journal, writer role and bucket, and the exchange's bucket user" "Rust, psql, mc" {
+                properties {
+                    "compose" "databases, install, storage"
+                    "patterns" "Least privilege: the writer role writes only through the journal's functions, and the exchange's bucket user holds one bucket's policy"
+                }
+            }
+            db = container "Journal database" "PostgreSQL: the journal with its lease, and the key store" "PostgreSQL 17" "Database" {
+                properties {
+                    "compose" "postgres"
+                }
+            }
+            bucket = container "Records bucket" "S3 with Object Lock (MinIO in the local stack): segments and snapshots, write-once" "S3, MinIO" "Database" {
+                properties {
+                    "compose" "minio"
+                }
+            }
+            chrony = container "Clock" "chronyd: disciplines the clock and reports its error" "chrony" {
+                properties {
+                    "compose" "chrony"
+                }
+            }
+            ci = container "CI" "Format, lints, tests against real PostgreSQL and MinIO, spec checks, and the Docker smoke" "GitHub Actions" {
+                properties {
+                    "ci" "check, docker-smoke"
+                }
+            }
+        }
+
+        trader -> front "Places, modifies and cancels orders; reads history" "HTTPS, signed requests"
+        maker -> ccxt "Runs its bot on" "Python"
+        ccxt -> front "Sends signed requests" "HTTPS"
+        front -> api "Passes requests on" "HTTP on loopback"
+        api -> writer "Submits each request in order and drives the seals" "Rust"
+        api -> db "Reads keys and history" "SQL"
+        api -> chrony "Reads the clock's error before every seal" "chronyc"
+        api -> coinbase "Fetches the reference ticker" "HTTPS"
+        writer -> core "Clears each batch" "Rust"
+        writer -> journal "Builds and chains each record" "Rust"
+        writer -> io "Appends, archives and snapshots" "Rust"
+        io -> journal "Encodes records and segments" "Rust"
+        io -> db "Appends records and renews the lease" "SQL"
+        io -> bucket "Puts segments and snapshots create-only" "S3"
+        journal -> core "Uses the order and outcome types" "Rust"
+        chrony -> timesource "Synchronises with" "NTP"
+        setup -> db "Creates the databases, roles and journal" "SQL"
+        setup -> bucket "Creates the locked bucket and the exchange's user" "S3"
+        operator -> setup "Runs once per shard" "Docker Compose"
+        operator -> server "Watches health, the clock and the logs" "logs, /v1/markets"
+        auditor -> bucket "Reads the archived records and checks the chain" "S3"
+        builder -> common "Copies check/repodocs.py from" "git"
+        builder -> github "Pushes branches and opens draft pull requests" "git, gh"
+        reviewer -> github "Reads each push and reports findings" "read-only"
+        owner -> github "Reviews milestones, steers through the Claude Doc" "web"
+        github -> ci "Runs on each push" "GitHub Actions"
+        ci -> server "Builds and tests" "cargo, Docker"
+    }
+
+    views {
+        systemContext exchange "context" "Who uses the exchange, what it relies on, and who builds it" {
+            include *
+            include maker ccxt owner builder reviewer github common
+            autolayout lr
+        }
+        container exchange "containers" "What runs in a shard, what it relies on outside, and how data moves" {
+            include *
+            autolayout lr
+        }
+        component server "server" "Inside the exchange server: the crates and the order a request takes" {
+            include *
+            autolayout lr
+        }
+        dynamic server "batch" "One order through one batch" {
+            trader -> front "Sends a signed place"
+            front -> api "Passes it on"
+            api -> writer "Submits it; it joins the open batch"
+            writer -> io "Appends its record under the lease"
+            io -> db "Commits the record"
+            io -> bucket "Archives the segment; only then is the order acknowledged"
+            api -> chrony "Reads the clock's error at the scheduled time"
+            api -> writer "Seals the batch"
+            writer -> core "Clears it: one price, allocation, tie rotation"
+            writer -> io "Appends the seal and the outcome, then archives them"
+            autolayout lr
+        }
+        styles {
+            element "External" {
+                background #eeeeee
+            }
+        }
+    }
+}
