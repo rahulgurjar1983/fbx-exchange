@@ -750,9 +750,10 @@ mod tests {
     }
 
     #[test]
-    fn a_lease_runs_from_10_s_to_an_hour_the_range_fbx_budget_proves() {
+    fn a_lease_runs_from_15_s_to_an_hour_the_range_fbx_budget_proves() {
         assert_eq!(lease_ms("9999").ok(), None);
-        assert_eq!(lease_ms("10000"), Ok(10_000));
+        assert_eq!(lease_ms("14999").ok(), None);
+        assert_eq!(lease_ms("15000"), Ok(15_000));
         assert_eq!(lease_ms("3600000"), Ok(3_600_000));
         assert_eq!(lease_ms("3600001").ok(), None);
     }

@@ -53,7 +53,7 @@ fn the_clock_feed_and_io_timings_are_the_spec_values() {
     assert_eq!(FEED_EVERY, ms(1_000));
     assert_eq!(FEED_FETCH_BOUND, ms(2_000));
     assert_eq!(FEED_BODY_MAX, 64 * 1024);
-    assert_eq!(MIN_LEASE, ms(10_000));
+    assert_eq!(MIN_LEASE, ms(15_000));
     assert_eq!(DEFAULT_LEASE, ms(15_000));
     assert_eq!(MAX_LEASE, ms(3_600_000));
     assert_eq!(STATEMENT_BOUND, ms(2_500));
@@ -112,7 +112,8 @@ const fn step(threshold: Threshold, op: Op) -> Step {
 }
 
 #[test]
-fn the_worst_gap_is_the_worst_threshold_and_operation_then_the_renewal() {
+fn the_worst_gap_waits_the_longer_of_the_threshold_and_the_last_renewal_then_the_operation_and_the_next_renewal()
+ {
     let lease = ms(10_000);
     assert_eq!(
         worst_gap(
@@ -122,7 +123,8 @@ fn the_worst_gap_is_the_worst_threshold_and_operation_then_the_renewal() {
             ],
             lease
         ),
-        Duration::new(3, 333_333_333) + ms(2_500) + ms(2_500)
+        Duration::new(3, 333_333_333) + ms(2_500) + ms(2_500),
+        "a third outlasts the renewal's own 2.5 s"
     );
     assert_eq!(
         worst_gap(
@@ -132,13 +134,13 @@ fn the_worst_gap_is_the_worst_threshold_and_operation_then_the_renewal() {
             ],
             lease
         ),
-        ms(1_000) + ms(6_250) + ms(2_500),
-        "the put at a tenth outweighs the commit at a third"
+        ms(2_500) + ms(6_250) + ms(2_500),
+        "a tenth is shorter than the renewal it follows, which can take 2.5 s to return"
     );
     assert_eq!(
         worst_gap(&[], lease),
-        ms(2_500),
-        "a path with no operation still renews"
+        ms(5_000),
+        "a path with no operation still waits out one renewal and sends the next"
     );
 }
 
@@ -204,10 +206,19 @@ fn gap(name: &str) -> Duration {
 }
 
 #[test]
-fn at_the_floor_the_archive_gap_is_9_75_s_and_the_seal_gap_8_33_s() {
-    assert_eq!(gap("archive"), ms(9_750));
-    assert_eq!(gap("snapshot"), ms(9_750));
-    assert_eq!(gap("seal"), Duration::new(8, 333_333_333));
+fn at_the_15_s_floor_the_archive_gap_is_14_375_s_and_the_seal_gap_10_s() {
+    assert_eq!(gap("archive"), ms(14_375));
+    assert_eq!(gap("snapshot"), ms(14_375));
+    assert_eq!(gap("seal"), ms(10_000));
+}
+
+#[test]
+fn a_10_s_lease_would_not_hold_a_put_after_a_renewal() {
+    let archive = PATHS
+        .iter()
+        .find(|p| p.name == "archive")
+        .expect("the archive path");
+    assert!(worst_gap(archive.steps, ms(10_000)) > ms(10_000));
 }
 
 #[test]
