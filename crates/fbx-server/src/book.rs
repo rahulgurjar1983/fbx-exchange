@@ -1,13 +1,13 @@
 use std::collections::BTreeMap;
 
 use fbx_core::engine::{
-    Answer, BTC_FAUCET_LOTS, Engine, EngineConfig, Fills, Funds, OpenOrder, Place, QueuedRequest,
+    Answer, BTC_FAUCET_SATS, Engine, EngineConfig, Fills, Funds, OpenOrder, Place, QueuedRequest,
     Reject, Reply, USDT_FAUCET_MICROS,
 };
-use fbx_core::{AccountId, BatchId, Lots, OrderId, Outcome, Price, Seq, Side, curves};
+use fbx_core::{AccountId, BatchId, OrderId, Outcome, Price, Seq, Side, curves};
 use fbx_journal::{
-    Asset, Body, Chain, Commitment, Position, Record, RecordedOutcome, SealedOrder, SealedState,
-    SkipReason, UtcMicros,
+    Asset, Body, Chain, Commitment, Credit, Position, Record, RecordedOutcome, SealedOrder,
+    SealedState, SkipReason, UtcMicros,
 };
 
 use crate::error::WriterError;
@@ -267,15 +267,13 @@ impl Book {
                     },
                 )?;
             }
-            if (new.btc_available_lots, new.btc_reserved_lots)
-                != (old.btc_available_lots, old.btc_reserved_lots)
-            {
+            if (new.btc_available, new.btc_reserved) != (old.btc_available, old.btc_reserved) {
                 tx.push(
                     Some(*account),
                     Body::Balance {
                         asset: Asset::Btc,
-                        available: u128::from(new.btc_available_lots),
-                        reserved: u128::from(new.btc_reserved_lots),
+                        available: u128::from(new.btc_available),
+                        reserved: u128::from(new.btc_reserved),
                     },
                 )?;
             }
@@ -368,8 +366,17 @@ impl Book {
             Some(account),
             Body::FaucetCredit {
                 day,
-                usdt_micros: u64::try_from(USDT_FAUCET_MICROS).map_err(WriterError::unexpected)?,
-                btc_lots: Lots::new(BTC_FAUCET_LOTS),
+                credits: vec![
+                    Credit {
+                        asset: Asset::Btc,
+                        amount: BTC_FAUCET_SATS,
+                    },
+                    Credit {
+                        asset: Asset::Usdt,
+                        amount: u64::try_from(USDT_FAUCET_MICROS)
+                            .map_err(WriterError::unexpected)?,
+                    },
+                ],
             },
         )?;
         self.balances(&before, tx)?;

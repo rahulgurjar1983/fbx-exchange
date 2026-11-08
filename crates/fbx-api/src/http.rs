@@ -439,8 +439,8 @@ fn read_answer(writer: &Writer, account: AccountId, read: &Read) -> Answer {
             json!({
                 "usdt_available": f.usdt_available.to_string(),
                 "usdt_reserved": f.usdt_reserved.to_string(),
-                "btc_available": f.btc_available_lots,
-                "btc_reserved": f.btc_reserved_lots,
+                "btc_available": f.btc_available.to_string(),
+                "btc_reserved": f.btc_reserved.to_string(),
                 "fee_reserved": fee.to_string(),
             })
         }

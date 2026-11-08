@@ -1,4 +1,6 @@
-use fbx_core::engine::{QueuedRequest, Reject, TimeInForce};
+use fbx_core::engine::{
+    BTC_FAUCET_SATS, LOT_SATS, QueuedRequest, Reject, TimeInForce, USDT_FAUCET_MICROS,
+};
 use fbx_core::{HoldReason, Lots, Price, Side};
 use serde_json::{Map, Value, json};
 
@@ -12,8 +14,65 @@ use crate::record::{Body, hex, parse_hex128};
 pub enum Asset {
     /// Paper USDT, counted in micro-USDT.
     Usdt,
-    /// Paper BTC, counted in lots.
+    /// Paper BTC, counted in satoshis.
     Btc,
+}
+
+/// One asset a faucet claim credits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Credit {
+    /// The asset.
+    pub asset: Asset,
+    /// How much, in the asset's smallest unit (satoshis, micro-USDT).
+    pub amount: u64,
+}
+
+const fn asset_id(asset: Asset) -> &'static str {
+    match asset {
+        Asset::Btc => "BTC",
+        Asset::Usdt => "USDT",
+    }
+}
+
+fn format_1_credits() -> Result<[Credit; 2], JournalError> {
+    Ok([
+        Credit {
+            asset: Asset::Btc,
+            amount: BTC_FAUCET_SATS,
+        },
+        Credit {
+            asset: Asset::Usdt,
+            amount: u64::try_from(USDT_FAUCET_MICROS)
+                .map_err(|e| JournalError::new("the USDT credit out of range", e))?,
+        },
+    ])
+}
+
+/// The amounts record format 1 allows (section 6): a faucet claim credits exactly its two
+/// amounts, and a BTC balance moves only in whole lots. The writer checks before it writes and
+/// replay checks what it reads.
+pub(crate) fn check_format_1(body: &Body) -> Result<(), JournalError> {
+    match body {
+        Body::FaucetCredit { credits, .. } if credits[..] != format_1_credits()? => {
+            Err(JournalError::new(
+                "a faucet credit other than format 1's",
+                format!("{credits:?}"),
+            ))
+        }
+        Body::Balance {
+            asset: Asset::Btc,
+            available,
+            reserved,
+        } if available.checked_rem(u128::from(LOT_SATS)) != Some(0)
+            || reserved.checked_rem(u128::from(LOT_SATS)) != Some(0) =>
+        {
+            Err(JournalError::new(
+                "a BTC balance that is not whole lots",
+                format!("{available} available, {reserved} reserved"),
+            ))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// A batch's outcome as the journal records it (spec 1 Records 1, batch events).
@@ -76,11 +135,13 @@ pub(crate) const fn kind(body: &Body) -> Option<&'static str> {
 pub(crate) fn to_value(body: &Body) -> Option<Value> {
     Some(match body {
         Body::AccountOpened => json!({}),
-        Body::FaucetCredit {
-            day,
-            usdt_micros,
-            btc_lots,
-        } => json!({"day": day, "usdt_micros": usdt_micros, "btc_lots": btc_lots.get()}),
+        Body::FaucetCredit { day, credits } => json!({
+            "credits": credits
+                .iter()
+                .map(|c| json!({"amount": c.amount.to_string(), "asset": asset_id(c.asset)}))
+                .collect::<Vec<_>>(),
+            "day": day,
+        }),
         Body::OrderAccepted { .. }
         | Body::OrderRejected { .. }
         | Body::OrderCancelled { .. }
@@ -236,12 +297,11 @@ pub(crate) fn from_value(kind: &str, value: &Value) -> Option<Result<Body, Journ
     let body =
         match kind {
             "account_opened" => fields(value, &[]).map(|_| Body::AccountOpened),
-            "faucet_credit" => fields(value, &["btc_lots", "day", "usdt_micros"]).and_then(|f| {
+            "faucet_credit" => fields(value, &["credits", "day"]).and_then(|f| {
                 Ok(Body::FaucetCredit {
                     day: u32::try_from(number(f, "day")?)
                         .map_err(|e| JournalError::new("day out of range", e))?,
-                    usdt_micros: number(f, "usdt_micros")?,
-                    btc_lots: Lots::new(number(f, "btc_lots")?),
+                    credits: credits(f)?,
                 })
             }),
             "order_accepted" | "order_rejected" | "order_cancelled" | "order_modified"
@@ -300,7 +360,7 @@ pub(crate) fn from_value(kind: &str, value: &Value) -> Option<Result<Body, Journ
             }),
             _ => return None,
         };
-    Some(body)
+    Some(body.and_then(|b| check_format_1(&b).map(|()| b)))
 }
 
 fn order_from_value(kind: &str, value: &Value) -> Option<Result<Body, JournalError>> {
@@ -506,6 +566,26 @@ fn fields<'a>(value: &'a Value, names: &[&str]) -> Result<&'a Map<String, Value>
         return Err(JournalError::new("wrong fields", value));
     }
     Ok(map)
+}
+
+fn credits(f: &Map<String, Value>) -> Result<Vec<Credit>, JournalError> {
+    f.get("credits")
+        .and_then(Value::as_array)
+        .ok_or(JournalError::new("not a list", "credits"))?
+        .iter()
+        .map(|c| {
+            let c = fields(c, &["amount", "asset"])?;
+            Ok(Credit {
+                asset: match text(c, "asset")? {
+                    "BTC" => Asset::Btc,
+                    "USDT" => Asset::Usdt,
+                    other => return Err(JournalError::new("unknown asset", other)),
+                },
+                amount: u64::try_from(amount(c, "amount")?)
+                    .map_err(|e| JournalError::new("a credit out of range", e))?,
+            })
+        })
+        .collect()
 }
 
 fn number(f: &Map<String, Value>, name: &'static str) -> Result<u64, JournalError> {
