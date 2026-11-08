@@ -1213,8 +1213,7 @@ async fn faucet(
     if let Err(e) = st.gate() {
         return st.error(e);
     }
-    let micros = now_millis().saturating_mul(1_000);
-    let day = u32::try_from(micros.checked_div(DAY_MICROS).unwrap_or(0)).unwrap_or(u32::MAX);
+    let day = faucet_day(now_millis());
     match st
         .write_after_open(account, Request::Faucet(account, day))
         .await
@@ -1222,6 +1221,12 @@ async fn faucet(
         Ok(a) => st.answer(a),
         Err(r) => st.error(r.into()),
     }
+}
+
+/// The UTC day number, since 1970-01-01, of a time in milliseconds: the day a faucet claim is for.
+fn faucet_day(now_millis: u64) -> u32 {
+    let micros = now_millis.saturating_mul(1_000);
+    u32::try_from(micros.checked_div(DAY_MICROS).unwrap_or(0)).unwrap_or(u32::MAX)
 }
 
 async fn history(
