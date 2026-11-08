@@ -657,29 +657,8 @@ impl AppState {
             .await
     }
 
-    /// Queues an open of `account` (which writes nothing if it is open) and then `request`,
-    /// and answers `request` under the one answer wait (spec 1b, section 1).
     async fn write_after_open(&self, account: AccountId, request: Request) -> Result<Answer, Fail> {
-        let (opened, open_rx) = oneshot::channel();
-        let (reply, rx) = oneshot::channel();
-        let asked = async {
-            self.commands
-                .send(Command::Write {
-                    request: Request::OpenAccount(account),
-                    reply: opened,
-                })
-                .await
-                .map_err(|_e| Fail::Stopped)?;
-            self.commands
-                .send(Command::Write { request, reply })
-                .await
-                .map_err(|_e| Fail::Stopped)?;
-            open_rx.await.map_err(|_e| Fail::Stopped)??;
-            rx.await.map_err(|_e| Fail::Stopped)?
-        };
-        tokio::time::timeout(ANSWER_WAIT, asked)
-            .await
-            .unwrap_or(Err(Fail::Pending))
+        open_then(&self.commands, account, request).await
     }
 
     fn take_token(&self, account: AccountId) -> bool {
@@ -973,6 +952,35 @@ async fn open_orders(
         Ok(account) => read(&st, account, Read::Open).await,
         Err(e) => st.error(e),
     }
+}
+
+/// Opens `account` (which writes nothing if it is open) and, only once that is answered and not
+/// refused, writes `request`, both under the one answer wait (spec 1b, section 1).
+async fn open_then(
+    commands: &mpsc::Sender<Command>,
+    account: AccountId,
+    request: Request,
+) -> Result<Answer, Fail> {
+    let asked = async {
+        let (opened, open_rx) = oneshot::channel();
+        commands
+            .send(Command::Write {
+                request: Request::OpenAccount(account),
+                reply: opened,
+            })
+            .await
+            .map_err(|_e| Fail::Stopped)?;
+        open_rx.await.map_err(|_e| Fail::Stopped)??;
+        let (reply, rx) = oneshot::channel();
+        commands
+            .send(Command::Write { request, reply })
+            .await
+            .map_err(|_e| Fail::Stopped)?;
+        rx.await.map_err(|_e| Fail::Stopped)?
+    };
+    tokio::time::timeout(ANSWER_WAIT, asked)
+        .await
+        .unwrap_or(Err(Fail::Pending))
 }
 
 async fn write(st: &AppState, request: Result<Request, ApiError>) -> Response {

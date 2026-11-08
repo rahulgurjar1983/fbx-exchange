@@ -317,7 +317,7 @@ enum KeyCommand {
 }
 
 fn lower_hex_16(name: &str, value: &str) -> Result<[u8; 16], String> {
-    if value.bytes().any(|b| b.is_ascii_uppercase()) {
+    if value.bytes().any(|b| b.is_ascii_uppercase()) || value.trim() != value {
         return Err(format!(
             "{name} must be 32 lower-case hex digits, not {value:?}"
         ));
