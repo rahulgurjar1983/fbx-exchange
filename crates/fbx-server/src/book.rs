@@ -146,17 +146,21 @@ pub enum Resume {
 /// The engine and what the writer keeps beside it. Every change goes through here and writes
 /// its records into a [`Tx`]; the live writer and the replay share this code, so a replay
 /// writes again exactly what the journal holds or refuses it.
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Debug)]
 pub(crate) struct Book {
     pub(crate) engine: Engine,
-    batches: BTreeMap<u64, Position>,
-    sealed: Option<Position>,
-    reference: Option<Price>,
-    placed: BTreeMap<(AccountId, u64), Position>,
-    last_clear: Option<(Price, UtcMicros)>,
-    last_scheduled: Option<UtcMicros>,
-    recovered_at: Option<UtcMicros>,
-    launched_at: Option<UtcMicros>,
+    /// The seal position of each batch the book has sealed, by batch id.
+    pub(crate) batches: BTreeMap<u64, Position>,
+    /// The sealed batch's seal, while its outcome is pending.
+    pub(crate) sealed: Option<Position>,
+    /// The sealed batch's frozen reference; after an outcome, the last one.
+    pub(crate) reference: Option<Price>,
+    /// Where each client order id was first answered, by account then client id.
+    pub(crate) placed: BTreeMap<(AccountId, u64), Position>,
+    pub(crate) last_clear: Option<(Price, UtcMicros)>,
+    pub(crate) last_scheduled: Option<UtcMicros>,
+    pub(crate) recovered_at: Option<UtcMicros>,
+    pub(crate) launched_at: Option<UtcMicros>,
 }
 
 impl Book {

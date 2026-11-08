@@ -2,6 +2,7 @@
 #![deny(clippy::arithmetic_side_effects)]
 
 mod book;
+mod encoding3;
 mod error;
 mod replay;
 mod snapshot;
@@ -9,4 +10,5 @@ mod writer;
 
 pub use book::{Final, Resume, Settled};
 pub use error::WriterError;
+pub use snapshot::FORMAT as SNAPSHOT_FORMAT;
 pub use writer::{Handled, RULE_VERSION, Request, Writer};

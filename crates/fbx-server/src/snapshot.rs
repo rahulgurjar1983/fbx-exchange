@@ -1,42 +1,18 @@
 use fbx_budget::Threshold;
 use fbx_io::{JournalDb, SegmentStore};
-use fbx_journal::{Body, Chain, Checkpoint, Position, Record};
-use serde::{Deserialize, Serialize};
+use fbx_journal::{Body, Chain, Checkpoint, Position, Record, SNAPSHOT_FORMATS};
 use sha2::{Digest, Sha256};
 
 use crate::book::Book;
+use crate::encoding3;
 use crate::error::WriterError;
 use crate::replay::replay_after;
-use crate::writer::RULE_VERSION;
 
-/// The snapshot encoding this writer makes and can check.
-pub(crate) const FORMAT: u32 = 2;
-
-/// The writer's whole state at one journal position (spec 1 Records 6), encoded as CBOR (RFC
-/// 8949). Maps are ordered, so the same state always gives the same bytes.
-#[derive(Serialize, Deserialize)]
-struct Snapshot<B> {
-    format: u32,
-    position: Position,
-    hash: [u8; 32],
-    rule_version: u32,
-    book: B,
-}
+/// The snapshot encoding this writer makes and can check (record format 1, section 8).
+pub const FORMAT: u32 = encoding3::FORMAT;
 
 pub(crate) fn encode(head: Checkpoint, book: &Book) -> Result<Vec<u8>, WriterError> {
-    let mut bytes = Vec::new();
-    ciborium::into_writer(
-        &Snapshot {
-            format: FORMAT,
-            position: head.position,
-            hash: *head.hash.as_bytes(),
-            rule_version: RULE_VERSION,
-            book,
-        },
-        &mut bytes,
-    )
-    .map_err(WriterError::unexpected)?;
-    Ok(bytes)
+    encoding3::encode(head, book)
 }
 
 /// The SHA-256 a snapshot record names its bytes by.
@@ -71,7 +47,14 @@ pub(crate) async fn restore(
             continue;
         };
         if format != FORMAT {
-            passed_over.push((covers, format!("format {format} has no decoder here")));
+            let why = if SNAPSHOT_FORMATS.contains(&format) {
+                format!(
+                    "encoding {format} is passed over: this writer decodes only encoding {FORMAT}"
+                )
+            } else {
+                format!("format {format} has no decoder here")
+            };
+            passed_over.push((covers, why));
             continue;
         }
         if covers.seq().checked_add(1) != Some(named.position.seq()) {
@@ -111,32 +94,39 @@ async fn load(
     if digest(&bytes) != named {
         return Ok(Err("the object's digest is not the one named".to_owned()));
     }
-    let snapshot: Snapshot<Book> = match ciborium::from_reader(bytes.as_slice()) {
-        Ok(s) => s,
-        Err(e) => return Ok(Err(format!("unreadable: {e}"))),
+    let object = match encoding3::decode(&bytes) {
+        Ok(object) => object,
+        Err(why) => return Ok(Err(why)),
     };
-    if snapshot.format != FORMAT || snapshot.rule_version != RULE_VERSION {
-        return Ok(Err(format!(
-            "format {} and rule version {}",
-            snapshot.format, snapshot.rule_version
-        )));
-    }
     crate::writer::check(db, Threshold::Unit).await?;
     let records = db.records(covers.seq()).await?;
     let Some(first) = records.first().filter(|r| r.position == covers) else {
         return Ok(Err("its position is not in the journal".to_owned()));
     };
     let hash = first.hash()?;
-    if snapshot.position != covers || snapshot.hash != *hash.as_bytes() {
-        return Ok(Err("its position or hash is not the journal's".to_owned()));
+    let (head, book) = object.into_parts();
+    if let Err(why) = placed(head, covers, hash) {
+        return Ok(Err(why));
     }
     let after: &[Record] = records.get(1..).unwrap_or_default();
-    let (chain, book) = replay_after(
-        Chain::resume(Checkpoint::new(covers, hash)),
-        snapshot.book,
-        after,
-    )?;
+    let (chain, book) = replay_after(Chain::resume(head), book, after)?;
     Ok(Ok((covers, chain, book)))
+}
+
+/// Whether an object naming `head` is the snapshot of the record at `covers` whose hash is
+/// `hash`: its position must be that record's, both generation and sequence number, and its
+/// hash that record's.
+fn placed(head: Checkpoint, covers: Position, hash: fbx_journal::RecordHash) -> Result<(), String> {
+    if head.position != covers {
+        return Err(format!(
+            "its position {} is not the record's {covers}",
+            head.position
+        ));
+    }
+    if head.hash != hash {
+        return Err("its hash is not the hash of the record it covers".to_owned());
+    }
+    Ok(())
 }
 
 /// Every journal-named snapshot whose object is missing, unreadable or not the named bytes.
@@ -163,8 +153,8 @@ pub(crate) async fn check(
                 ));
             }
             Some(bytes) if format == FORMAT => {
-                if let Err(e) = ciborium::from_reader::<Snapshot<Book>, _>(bytes.as_slice()) {
-                    found.push((covers, format!("unreadable: {e}")));
+                if let Err(why) = encoding3::decode(&bytes) {
+                    found.push((covers, why));
                 }
             }
             Some(_) => {}
@@ -190,15 +180,22 @@ mod tests {
             .next()
             .and_then(|l| l.strip_prefix("sha256 "))
             .expect("the SHA-256");
-        let bytes = (0..hex.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("hex"))
+        let bytes = hex
+            .as_bytes()
+            .chunks(2)
+            .map(|pair| {
+                u8::from_str_radix(std::str::from_utf8(pair).expect("ASCII"), 16).expect("hex")
+            })
             .collect();
         (bytes, sha.to_owned())
     }
 
     fn hex(bytes: &[u8]) -> String {
-        bytes.iter().map(|b| format!("{b:02x}")).collect()
+        use std::fmt::Write;
+        bytes.iter().fold(String::new(), |mut s, b| {
+            write!(s, "{b:02x}").expect("writing to a String cannot fail");
+            s
+        })
     }
 
     #[test]
@@ -207,9 +204,7 @@ mod tests {
         let state: serde_json::Value = serde_json::from_str(STATE).expect("the state parses");
         let object: Object =
             serde_json::from_value(state).expect("the state is an encoding-3 object");
-        let (head, book) = object
-            .into_parts()
-            .expect("the state is one the writer could make");
+        let (head, book) = object.into_parts();
         let encoded = encode(head, &book).expect("encodes");
         assert_eq!(hex(&encoded), hex(&bytes));
         assert_eq!(hex(&digest(&encoded)), sha);
