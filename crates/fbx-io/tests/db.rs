@@ -6,6 +6,7 @@ use fbx_core::AccountId;
 use fbx_io::{JournalDb, install};
 use fbx_journal::{Body, Chain, Generation, Record, Segment, UtcMicros};
 use rand::Rng;
+use serde_json::json;
 use tokio_postgres::{Client, NoTls};
 
 const G1: Generation = Generation::new(0x6f1c_3e2a_9b8d_4f7e_0a1b_2c3d_4e5f_6071);
@@ -423,7 +424,7 @@ async fn the_database_refuses_generation_rule_breaks() {
             .is_chain_break()
     );
     let second_launch = format!(
-        "{{\"account\":null,\"body\":{{\"rule_version\":1}},\"gen\":\"{:032x}\",\"kind\":\"launch\",\"prev\":\"{}\",\"seq\":11,\"time\":\"2026-11-05T00:00:01.000000Z\"}}",
+        "{{\"account\":null,\"body\":{{\"rule_version\":1}},\"fmt\":1,\"gen\":\"{:032x}\",\"kind\":\"launch\",\"prev\":\"{}\",\"seq\":11,\"time\":\"2026-11-05T00:00:01.000000Z\"}}",
         G1.get(),
         tail.hash
     );
@@ -437,6 +438,11 @@ async fn the_database_refuses_generation_rule_breaks() {
     assert_eq!(
         err.code().map(tokio_postgres::error::SqlState::code),
         Some("FB003")
+    );
+    assert!(
+        err.as_db_error()
+            .is_some_and(|e| e.message().contains("a launch after the first record")),
+        "{err}"
     );
 }
 
@@ -525,19 +531,20 @@ async fn malformed_lines_are_refused_and_every_accepted_line_segments() {
     let raw = connect(&db.writer_url).await;
     let bad = [
         format!(
-            "{{\"account\":null,\"body\":{{}},\"gen\":\"{generation}\",\"kind\":\"mystery\",\"prev\":\"{prev}\",\"seq\":6,\"time\":\"2026-11-05T00:00:01.000000Z\"}}"
+            "{{\"account\":null,\"body\":{{}},\"fmt\":1,\"gen\":\"{generation}\",\"kind\":\"mystery\",\"prev\":\"{prev}\",\"seq\":6,\"time\":\"2026-11-05T00:00:01.000000Z\"}}"
         ),
         format!(
-            "{{\"account\":null,\"body\":{{}},\"gen\":\"{:032x}\",\"kind\":\"region_loss_recovery\",\"prev\":\"{prev}\",\"seq\":6,\"time\":\"2026-11-05T00:00:01.000000Z\"}}",
+            "{{\"account\":null,\"body\":{{}},\"fmt\":1,\"gen\":\"{:032x}\",\"kind\":\"region_loss_recovery\",\"prev\":\"{prev}\",\"seq\":6,\"time\":\"2026-11-05T00:00:01.000000Z\"}}",
             9
         ),
         format!(
-            "{{\"account\":null,\"body\":{{\"error_ns\":1,\"offset_ns\":0}},\"gen\":\"{generation}\",\"kind\":\"clock_sample\",\"prev\":\"{prev}\",\"seq\":null,\"time\":\"2026-11-05T00:00:01.000000Z\"}}"
+            "{{\"account\":null,\"body\":{{\"error_ns\":1,\"offset_ns\":0}},\"fmt\":1,\"gen\":\"{generation}\",\"kind\":\"clock_sample\",\"prev\":\"{prev}\",\"seq\":null,\"time\":\"2026-11-05T00:00:01.000000Z\"}}"
         ),
         format!(
-            "{{\"account\":null,\"body\":{{\"error_ns\":1,\"offset_ns\":0}},\"gen\":\"{generation}\",\"kind\":\"clock_sample\",\"seq\":6,\"time\":\"2026-11-05T00:00:01.000000Z\"}}"
+            "{{\"account\":null,\"body\":{{\"error_ns\":1,\"offset_ns\":0}},\"fmt\":1,\"gen\":\"{generation}\",\"kind\":\"clock_sample\",\"seq\":6,\"time\":\"2026-11-05T00:00:01.000000Z\"}}"
         ),
         "not json".to_owned(),
+        r[5].to_line().expect("line").replacen("\"fmt\":1,", "", 1),
     ];
     for line in bad {
         let err = raw
@@ -557,6 +564,231 @@ async fn malformed_lines_are_refused_and_every_accepted_line_segments() {
     w.define_segment(1, 10)
         .await
         .expect("every accepted line segments");
+}
+
+#[tokio::test]
+async fn the_database_refuses_an_envelope_that_breaks_record_format_1() {
+    let db = fresh().await;
+    let r = records(6);
+    let mut w = writer(&db, "a", Duration::from_secs(30)).await;
+    w.append(&r[..5]).await.expect("append");
+    let raw = connect(&db.writer_url).await;
+    let next: serde_json::Value =
+        serde_json::from_str(&r[5].to_line().expect("line")).expect("JSON");
+    let with = |key: &str, value: Option<serde_json::Value>| {
+        let mut v = next.clone();
+        let map = v.as_object_mut().expect("an object");
+        match value {
+            Some(x) => map.insert(key.to_owned(), x),
+            None => map.remove(key),
+        };
+        v.to_string()
+    };
+    let bad = [
+        ("no fmt", with("fmt", None)),
+        ("fmt 0", with("fmt", Some(json!(0)))),
+        ("fmt -1", with("fmt", Some(json!(-1)))),
+        ("fmt 1.5", with("fmt", Some(json!(1.5)))),
+        ("fmt 1.0", with("fmt", Some(json!(1.0)))),
+        ("fmt \"1\"", with("fmt", Some(json!("1")))),
+        ("fmt true", with("fmt", Some(json!(true)))),
+        ("fmt null", with("fmt", Some(serde_json::Value::Null))),
+        ("fmt 2", with("fmt", Some(json!(2)))),
+        ("an extra key", with("extra", Some(json!(1)))),
+        (
+            "a 31-hex account",
+            with("account", Some(json!("0".repeat(31)))),
+        ),
+        (
+            "a 33-hex account",
+            with("account", Some(json!("0".repeat(33)))),
+        ),
+        (
+            "an upper-case account",
+            with("account", Some(json!("A".repeat(32)))),
+        ),
+        ("a numeric account", with("account", Some(json!(1)))),
+        ("seq 1.5", with("seq", Some(json!(1.5)))),
+        ("seq true", with("seq", Some(json!(true)))),
+        ("seq \"6\"", with("seq", Some(json!("6")))),
+    ];
+    for (what, line) in bad {
+        let err = raw
+            .execute(
+                "SELECT fbx_append($1, $2)",
+                &[&w.epoch(), &vec![line.clone()]],
+            )
+            .await
+            .expect_err(what);
+        assert_eq!(
+            err.code().map(tokio_postgres::error::SqlState::code),
+            Some("FB003"),
+            "{what}: {err}"
+        );
+    }
+    w.append(&r[5..])
+        .await
+        .expect("the unchanged line is taken");
+    let tail = w.tail().await.expect("tail").expect("a tail");
+    let listed = format!(
+        "{{\"account\":null,\"body\":{{}},\"fmt\":1,\"gen\":\"{:032x}\",\"kind\":\"book_listed\",\"prev\":\"{}\",\"seq\":7,\"time\":\"2026-11-05T00:00:07.000000Z\"}}",
+        G1.get(),
+        tail.hash
+    );
+    let err = raw
+        .execute("SELECT fbx_append($1, $2)", &[&w.epoch(), &vec![listed]])
+        .await
+        .expect_err("a kind Rust cannot read yet");
+    assert_eq!(
+        err.code().map(tokio_postgres::error::SqlState::code),
+        Some("FB003"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn the_database_refuses_an_envelope_spelled_other_than_canonically() {
+    let db = fresh().await;
+    let r = records(6);
+    let mut w = writer(&db, "a", Duration::from_secs(30)).await;
+    w.append(&r[..5]).await.expect("append");
+    let raw = connect(&db.writer_url).await;
+    let line = r[5].to_line().expect("line");
+    let fmt_last = format!(
+        "{},\"fmt\":1}}",
+        line.replacen(",\"fmt\":1", "", 1)
+            .strip_suffix('}')
+            .expect("a JSON object")
+    );
+    let spelled = [
+        ("fmt 1e0", line.replacen("\"fmt\":1,", "\"fmt\":1e0,", 1)),
+        ("seq 6e0", line.replacen("\"seq\":6,", "\"seq\":6e0,", 1)),
+        (
+            "a repeated key",
+            line.replacen("\"fmt\":1,", "\"fmt\":1,\"fmt\":1,", 1),
+        ),
+        (
+            "a space in the envelope",
+            line.replacen("\"fmt\":1,", "\"fmt\": 1,", 1),
+        ),
+        (
+            "an escaped hex digit",
+            line.replacen("\"gen\":\"6", "\"gen\":\"\\u0036", 1),
+        ),
+        ("fmt after the other keys", fmt_last),
+    ];
+    for (what, bad) in spelled {
+        assert_ne!(bad, line, "{what} changes the line");
+        let err = raw
+            .execute("SELECT fbx_append($1, $2)", &[&w.epoch(), &vec![bad]])
+            .await
+            .expect_err(what);
+        assert_eq!(
+            err.code().map(tokio_postgres::error::SqlState::code),
+            Some("FB003"),
+            "{what}: {err}"
+        );
+    }
+    w.append(&r[5..])
+        .await
+        .expect("the canonical line is taken");
+}
+
+#[tokio::test]
+async fn the_database_refuses_a_launch_that_names_an_account() {
+    let db = fresh().await;
+    let r = records(1);
+    let w = writer(&db, "a", Duration::from_secs(30)).await;
+    let raw = connect(&db.writer_url).await;
+    let launch = r[0].to_line().expect("line").replacen(
+        "\"account\":null",
+        &format!("\"account\":\"{:032x}\"", 1),
+        1,
+    );
+    let err = raw
+        .execute("SELECT fbx_append($1, $2)", &[&w.epoch(), &vec![launch]])
+        .await
+        .expect_err("a generation's first record concerns no account");
+    assert_eq!(
+        err.code().map(tokio_postgres::error::SqlState::code),
+        Some("FB003"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn the_database_refuses_a_time_that_is_not_a_real_instant_from_1970() {
+    let db = fresh().await;
+    let r = records(6);
+    let mut w = writer(&db, "a", Duration::from_secs(30)).await;
+    w.append(&r[..5]).await.expect("append");
+    let raw = connect(&db.writer_url).await;
+    let line = r[5].to_line().expect("line");
+    for (what, time) in [
+        ("month 13", "2026-13-05T00:00:07.000000Z"),
+        ("before 1970", "1969-12-31T23:59:59.000000Z"),
+        ("day 32", "2026-11-32T00:00:07.000000Z"),
+    ] {
+        let at = line.find("\"time\":\"").expect("a time") + 8;
+        let bad = format!("{}{time}{}", &line[..at], &line[at + 27..]);
+        let err = raw
+            .execute(
+                "SELECT fbx_append($1, $2)",
+                &[&w.epoch(), &vec![bad.clone()]],
+            )
+            .await
+            .expect_err(what);
+        assert_eq!(
+            err.code().map(tokio_postgres::error::SqlState::code),
+            Some("FB003"),
+            "{what}: {bad}: {err}"
+        );
+        assert!(
+            err.as_db_error()
+                .is_some_and(|e| e.message().contains("time")),
+            "{what} is refused for its time: {err}"
+        );
+    }
+    w.append(&r[5..])
+        .await
+        .expect("the line with its real time is taken");
+}
+
+#[tokio::test]
+async fn the_database_refuses_a_recovery_that_names_an_account() {
+    let db = fresh().await;
+    let r = records(3);
+    let mut w = writer(&db, "a", Duration::from_secs(30)).await;
+    w.append(&r).await.expect("append");
+    let tail = w.tail().await.expect("tail").expect("a tail");
+    let raw = connect(&db.writer_url).await;
+    let recovery = |account: &str| {
+        format!(
+            "{{\"account\":{account},\"body\":{{\"orphaned\":[],\"parent_gen\":\"{:032x}\",\"parent_hash\":\"{}\",\"parent_seq\":3}},\"fmt\":1,\"gen\":\"{:032x}\",\"kind\":\"region_loss_recovery\",\"prev\":\"{}\",\"seq\":4,\"time\":\"2026-11-05T01:00:00.000000Z\"}}",
+            G1.get(),
+            tail.hash,
+            0x0bad_cafe_u128,
+            tail.hash
+        )
+    };
+    let err = raw
+        .execute(
+            "SELECT fbx_append($1, $2)",
+            &[&w.epoch(), &vec![recovery(&format!("\"{:032x}\"", 1))]],
+        )
+        .await
+        .expect_err("a generation's first record concerns no account");
+    assert!(
+        err.as_db_error()
+            .is_some_and(|e| e.message().contains("concerns no account")),
+        "{err}"
+    );
+    raw.execute(
+        "SELECT fbx_append($1, $2)",
+        &[&w.epoch(), &vec![recovery("null")]],
+    )
+    .await
+    .expect("the same recovery with no account is taken");
 }
 
 #[tokio::test]

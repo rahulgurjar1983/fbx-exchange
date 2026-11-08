@@ -110,6 +110,45 @@ fn the_writer_builds_the_published_lines() {
 }
 
 #[test]
+fn the_record_format_is_read_first_and_must_be_1() {
+    let l = &lines()[1].line;
+    assert!(
+        l.contains(",\"fmt\":1,"),
+        "the published lines are format 1"
+    );
+    let cases = [
+        (l.replacen(",\"fmt\":1", "", 1), "missing"),
+        (l.replacen("\"fmt\":1", "\"fmt\":0", 1), "0"),
+        (l.replacen("\"fmt\":1", "\"fmt\":-1", 1), "-1"),
+        (l.replacen("\"fmt\":1", "\"fmt\":1.0", 1), "1.0"),
+        (l.replacen("\"fmt\":1", "\"fmt\":1.5", 1), "1.5"),
+        (l.replacen("\"fmt\":1", "\"fmt\":\"1\"", 1), "\"1\""),
+        (l.replacen("\"fmt\":1", "\"fmt\":true", 1), "true"),
+        (l.replacen("\"fmt\":1", "\"fmt\":null", 1), "null"),
+        (l.replacen("\"fmt\":1", "\"fmt\":2", 1), "2"),
+    ];
+    for (line, value) in cases {
+        let err = Record::parse_line(&line).expect_err(value).to_string();
+        assert!(
+            err.starts_with("record format") && err.contains(value),
+            "{value}: {err}"
+        );
+    }
+    let later = l.replacen("\"fmt\":1", "\"fmt\":2", 1).replacen(
+        "\"kind\":\"clock_sample\"",
+        "\"kind\":\"planned_upgrade\"",
+        1,
+    );
+    let err = Record::parse_line(&later)
+        .expect_err("a format-2 kind")
+        .to_string();
+    assert!(
+        err.starts_with("record format") && err.contains('2'),
+        "{err}"
+    );
+}
+
+#[test]
 fn a_line_that_is_not_canonical_is_refused() {
     let l = &lines()[1].line;
     let spaced = l.replacen(':', ": ", 1);
@@ -120,6 +159,15 @@ fn a_line_that_is_not_canonical_is_refused() {
     Record::parse_line(&reordered).expect_err("keys out of order");
     let big = l.replace("120000", "9007199254740992");
     Record::parse_line(&big).expect_err("an integer above 2^53 - 1");
+}
+
+#[test]
+fn a_sequence_number_of_0_is_refused() {
+    let l = &lines()[1].line;
+    assert!(l.contains("\"seq\":2,"));
+    let zero = l.replacen("\"seq\":2,", "\"seq\":0,", 1);
+    let err = Record::parse_line(&zero).expect_err("seq 0").to_string();
+    assert!(err.contains("seq"), "{err}");
 }
 
 #[test]

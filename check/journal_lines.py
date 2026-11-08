@@ -35,7 +35,8 @@ def main():
             "canonical form": canonical(record) == item["line"],
             "hash": hashlib.sha256(item["line"].encode()).hexdigest() == item["hash"],
             "integers within 2^53": all(abs(n) <= LIMIT for n in numbers(record)),
-            "fields": set(record) == {"account", "body", "gen", "kind", "prev", "seq", "time"},
+            "fields": set(record) == {"account", "body", "fmt", "gen", "kind", "prev", "seq", "time"},
+            "record format 1": type(record.get("fmt")) is int and record.get("fmt") == 1,
         }
         if record["kind"] == "region_loss_recovery":
             body = record["body"]
