@@ -45,6 +45,11 @@ pub trait Clock: Send + Sync {
     fn monotonic(&self) -> Duration;
     /// The synchronised clock's report on itself.
     fn health(&self) -> ClockHealth;
+    /// The time now and the clock's report on itself, taken together, so the health is the one
+    /// that applies to that time.
+    fn reading(&self) -> (UtcMicros, ClockHealth) {
+        (self.now(), self.health())
+    }
     /// Takes a new reading of the clock's health now, if the clock can, and answers whether it
     /// did. A seal checks before it decides, so the error is read before every seal (spec 1
     /// Records 7). A clock whose health is not read from outside takes none.
@@ -78,6 +83,10 @@ impl<T: Clock + ?Sized> Clock for Arc<T> {
 
     fn health(&self) -> ClockHealth {
         (**self).health()
+    }
+
+    fn reading(&self) -> (UtcMicros, ClockHealth) {
+        (**self).reading()
     }
 
     fn check(&self) -> impl Future<Output = bool> + Send {
@@ -264,6 +273,23 @@ impl SystemClock {
     }
 }
 
+/// The health a fed reading gives: its own, while it is fresh and synchronised; no bound
+/// otherwise, keeping the last measured offset.
+fn health_of(fed: &Fed, max_age: Option<Duration>) -> ClockHealth {
+    let Some(max) = max_age else {
+        return fed.health;
+    };
+    let fresh = fed.read.is_some_and(|at| at.elapsed() <= max);
+    if fresh && fed.health.synced {
+        fed.health
+    } else {
+        ClockHealth {
+            offset_ns: fed.health.offset_ns,
+            ..NO_BOUND
+        }
+    }
+}
+
 impl Clock for SystemClock {
     fn now(&self) -> UtcMicros {
         let micros = std::time::SystemTime::now()
@@ -277,19 +303,13 @@ impl Clock for SystemClock {
     }
 
     fn health(&self) -> ClockHealth {
+        self.reading().1
+    }
+
+    fn reading(&self) -> (UtcMicros, ClockHealth) {
         let fed = self.fed.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(max) = self.max_age else {
-            return fed.health;
-        };
-        let fresh = fed.read.is_some_and(|at| at.elapsed() <= max);
-        if fresh && fed.health.synced {
-            fed.health
-        } else {
-            ClockHealth {
-                offset_ns: fed.health.offset_ns,
-                ..NO_BOUND
-            }
-        }
+        let now = self.now();
+        (now, health_of(&fed, self.max_age))
     }
 
     async fn check(&self) -> bool {

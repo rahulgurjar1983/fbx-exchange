@@ -140,6 +140,7 @@ pub struct Service<C, F> {
     unarchived: VecDeque<(u64, Duration)>,
     inherited: Option<u64>,
     last_stamp: UtcMicros,
+    last_stamp_health: ClockHealth,
 }
 
 impl<C: Clock, F: Feed> Service<C, F> {
@@ -200,6 +201,11 @@ impl<C: Clock, F: Feed> Service<C, F> {
             unarchived,
             inherited,
             last_stamp: UtcMicros::new(0),
+            last_stamp_health: ClockHealth {
+                offset_ns: 0,
+                error_ns: u64::MAX,
+                synced: false,
+            },
         }
     }
 
@@ -287,7 +293,7 @@ impl<C: Clock, F: Feed> Service<C, F> {
         if passed && !cancel {
             return Err(Refusal::Opening);
         }
-        let at = self.stamp(now.wall);
+        let (at, _) = self.stamp(&now);
         let reference = reference(self.writer.last_clear(), self.feed.latest(), at);
         match self.writer.handle(request, at, reference).await {
             Ok(handled) => {
@@ -358,15 +364,20 @@ impl<C: Clock, F: Feed> Service<C, F> {
         self.config
     }
 
-    fn stamp(&mut self, at: UtcMicros) -> UtcMicros {
-        self.last_stamp = self.last_stamp.max(at);
-        self.last_stamp
+    /// The time a record gets from `r`: the reading's own time, or the last stamp if the clock
+    /// went back, so times never fall. Returns that time with the health of the reading it came
+    /// from, whose error an outcome records (Records 7).
+    fn stamp(&mut self, r: &Reading) -> (UtcMicros, ClockHealth) {
+        if r.wall >= self.last_stamp {
+            self.last_stamp = r.wall;
+            self.last_stamp_health = r.health;
+        }
+        (self.last_stamp, self.last_stamp_health)
     }
 
     fn read(&self) -> Reading {
-        let wall = self.clock.now();
+        let (wall, health) = self.clock.reading();
         let mono = self.clock.monotonic();
-        let health = self.clock.health();
         if wall.get() <= MAX_JSON_INT {
             return Reading { wall, mono, health };
         }
@@ -483,7 +494,7 @@ impl<C: Clock, F: Feed> Service<C, F> {
         self.fault = Some(fault);
         if changed || due {
             let limit = i64::try_from(MAX_JSON_INT).unwrap_or(i64::MAX);
-            let at = self.stamp(r.wall);
+            let (at, _) = self.stamp(r);
             self.writer
                 .clock_sample(
                     at,
@@ -518,7 +529,7 @@ impl<C: Clock, F: Feed> Service<C, F> {
             while next < latest && done < SKIPS_PER_STEP {
                 let this = self.reason(next);
                 if this != reason && !batch.is_empty() {
-                    self.skip(r.wall, &batch, reason).await?;
+                    self.skip(r, &batch, reason).await?;
                     batch.clear();
                 }
                 reason = this;
@@ -527,7 +538,7 @@ impl<C: Clock, F: Feed> Service<C, F> {
                 done = done.saturating_add(1);
             }
             if !batch.is_empty() {
-                self.skip(r.wall, &batch, reason).await?;
+                self.skip(r, &batch, reason).await?;
             }
             self.next_seal = Some(next);
             if next < latest {
@@ -557,17 +568,17 @@ impl<C: Clock, F: Feed> Service<C, F> {
         };
         let mut newest = now;
         if let Some(reason) = skip {
-            self.skip(now.wall, &[scheduled], reason).await?;
+            self.skip(&now, &[scheduled], reason).await?;
         } else {
-            let sealed_at = self.stamp(now.wall);
+            let (sealed_at, _) = self.stamp(&now);
             let frozen = reference(self.writer.last_clear(), self.feed.latest(), sealed_at);
             self.writer.seal(scheduled, sealed_at, frozen).await?;
             let after = self.read();
             self.observe(&after);
             self.sample(&after, false).await?;
-            let executed = self.stamp(after.wall);
+            let (executed, stamped_by) = self.stamp(&after);
             self.writer
-                .outcome(executed, after.health.outcome_error_ns())
+                .outcome(executed, stamped_by.outcome_error_ns())
                 .await?;
             self.wrote();
             newest = after;
@@ -579,11 +590,11 @@ impl<C: Clock, F: Feed> Service<C, F> {
 
     async fn skip(
         &mut self,
-        now: UtcMicros,
+        now: &Reading,
         scheduled: &[UtcMicros],
         reason: SkipReason,
     ) -> Result<(), WriterError> {
-        let at = self.stamp(now);
+        let (at, _) = self.stamp(now);
         self.writer.seals_skipped(at, scheduled, reason).await?;
         self.wrote();
         Ok(())
@@ -605,7 +616,7 @@ impl<C: Clock, F: Feed> Service<C, F> {
         if now < next || r.fault() || self.outage_at(r.mono) || waiting {
             return Ok(());
         }
-        let at = self.stamp(r.wall);
+        let (at, _) = self.stamp(r);
         match self.writer.snapshot(at).await {
             Ok(_) => {
                 self.wrote();
