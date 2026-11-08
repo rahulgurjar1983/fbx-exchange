@@ -1650,3 +1650,37 @@ fn invalid_typed_outcomes_are_not_written() {
         });
     }
 }
+
+#[test]
+fn a_references_presence_follows_its_record() {
+    let accepted = line_of("order_accepted");
+    assert!(accepted.contains("\"reference\":10200000"));
+    Record::parse_line(&accepted.replacen("\"reference\":10200000", "\"reference\":null", 1))
+        .expect_err("an order_accepted with no reference");
+    let rejected = line_of("order_rejected");
+    assert!(
+        rejected.contains("\"reason\":\"collar\"") && rejected.contains("\"reference\":10200000")
+    );
+    let no_reference = rejected.replacen("\"reason\":\"collar\"", "\"reason\":\"no_reference\"", 1);
+    Record::parse_line(&no_reference).expect_err("a no_reference rejection with a reference");
+    Record::parse_line(&no_reference.replacen("\"reference\":10200000", "\"reference\":null", 1))
+        .expect("a no_reference rejection with null");
+    Record::parse_line(&rejected.replacen("\"reference\":10200000", "\"reference\":null", 1))
+        .expect("a collar rejection may carry null before any clear or quote");
+    let refused_modify = line_of("request_refused");
+    let refused_cancel = refused_modify
+        .replacen("\"expected\":10,", "", 1)
+        .replacen("\"lots\":6,", "", 1)
+        .replacen("\"price\":10500000,", "", 1)
+        .replacen("\"request\":\"modify\"", "\"request\":\"cancel\"", 1)
+        .replacen(
+            "\"reason\":\"changed_by_fill\"",
+            "\"reason\":\"unknown_order\"",
+            1,
+        );
+    assert!(refused_cancel.contains("\"reference\":10200000"));
+    Record::parse_line(&refused_cancel).expect_err("a cancel's refusal with a reference");
+    Record::parse_line(&refused_cancel.replacen("\"reference\":10200000", "\"reference\":null", 1))
+        .expect("a cancel's refusal with null");
+    Record::parse_line(&refused_modify).expect("a modify's refusal keeps its reference");
+}
