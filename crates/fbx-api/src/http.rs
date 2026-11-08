@@ -657,6 +657,31 @@ impl AppState {
             .await
     }
 
+    /// Queues an open of `account` (which writes nothing if it is open) and then `request`,
+    /// and answers `request` under the one answer wait (spec 1b, section 1).
+    async fn write_after_open(&self, account: AccountId, request: Request) -> Result<Answer, Fail> {
+        let (opened, open_rx) = oneshot::channel();
+        let (reply, rx) = oneshot::channel();
+        let asked = async {
+            self.commands
+                .send(Command::Write {
+                    request: Request::OpenAccount(account),
+                    reply: opened,
+                })
+                .await
+                .map_err(|_e| Fail::Stopped)?;
+            self.commands
+                .send(Command::Write { request, reply })
+                .await
+                .map_err(|_e| Fail::Stopped)?;
+            open_rx.await.map_err(|_e| Fail::Stopped)??;
+            rx.await.map_err(|_e| Fail::Stopped)?
+        };
+        tokio::time::timeout(ANSWER_WAIT, asked)
+            .await
+            .unwrap_or(Err(Fail::Pending))
+    }
+
     fn take_token(&self, account: AccountId) -> bool {
         take(
             &self.rate,
@@ -1180,12 +1205,15 @@ async fn faucet(
     if let Err(e) = st.gate() {
         return st.error(e);
     }
-    if let Err(r) = st.write(Request::OpenAccount(account)).await {
-        return st.error(r.into());
-    }
     let micros = now_millis().saturating_mul(1_000);
     let day = u32::try_from(micros.checked_div(DAY_MICROS).unwrap_or(0)).unwrap_or(u32::MAX);
-    write(&st, Ok(Request::Faucet(account, day))).await
+    match st
+        .write_after_open(account, Request::Faucet(account, day))
+        .await
+    {
+        Ok(a) => st.answer(a),
+        Err(r) => st.error(r.into()),
+    }
 }
 
 async fn history(

@@ -372,6 +372,8 @@ fn key_command(args: &[&str]) -> Result<KeyCommand, String> {
             })
         }
         ["revoke", id] => Ok(KeyCommand::Revoke(lower_hex_16("the key id", id)?)),
+        ["revoke"] => Err("key revoke needs a key id, 32 lower-case hex digits".to_owned()),
+        ["revoke", _, extra, ..] => Err(format!("key revoke takes one key id, not {extra:?} too")),
         other => Err(format!(
             "key takes create or revoke, not {:?}",
             other.first().copied().unwrap_or("")
@@ -395,12 +397,7 @@ async fn key(args: &[&str]) -> Result<(), String> {
         .map_err(|e| format!("FBX_MASTER_KEY_FILE {master_file}: {e}"))?;
     let master = MasterKey::from_bytes(hex_bytes("the master key", &master_hex)?);
     let mut watched = tokio::task::JoinSet::new();
-    let mut client = connect(&keys_url, "FBX_KEYS_URL", &mut watched).await?;
-    tokio::time::timeout(INSTALL_TIMEOUT, Keys::install(&mut client))
-        .await
-        .map_err(|_e| "FBX_KEYS_URL: the key store's schema was not installed in 15 s".to_owned())?
-        .map_err(|e| format!("FBX_KEYS_URL: {e}"))?;
-    let keys = Keys::new(client, master);
+    let keys = Keys::new(key_store(&keys_url, &mut watched).await?, master);
     match command {
         KeyCommand::Create {
             account,
@@ -423,16 +420,13 @@ async fn key(args: &[&str]) -> Result<(), String> {
             );
         }
         KeyCommand::Revoke(id) => {
-            let found = keys
-                .find(id)
+            let revoked = keys
+                .revoke(id)
                 .await
                 .map_err(|e| format!("FBX_KEYS_URL: {e}"))?;
-            if found.is_none() {
+            if !revoked {
                 return Err(format!("no key {}", hex(&id)));
             }
-            keys.revoke(id)
-                .await
-                .map_err(|e| format!("FBX_KEYS_URL: {e}"))?;
         }
     }
     Ok(())
@@ -705,6 +699,18 @@ async fn connect(
     Ok(client)
 }
 
+async fn key_store(
+    url: &str,
+    watched: &mut tokio::task::JoinSet<String>,
+) -> Result<tokio_postgres::Client, String> {
+    let mut client = connect(url, "FBX_KEYS_URL", watched).await?;
+    tokio::time::timeout(INSTALL_TIMEOUT, Keys::install(&mut client))
+        .await
+        .map_err(|_e| "FBX_KEYS_URL: the key store's schema was not installed in 15 s".to_owned())?
+        .map_err(|e| format!("FBX_KEYS_URL: {e}"))?;
+    Ok(client)
+}
+
 async fn run() -> Result<(), String> {
     let s = Settings::from_env()?;
     if !s.listen.ip().is_loopback() {
@@ -745,11 +751,7 @@ async fn run() -> Result<(), String> {
     let s3 = s3_client(s.path_style, s.lease).await;
     let store = SegmentStore::new(s3, &s.bucket).with_body_limit(bucket_attempt(s.lease));
     wait_for_trusted_clock(&clock).await;
-    let mut keys_db = connect(&s.keys_url, "FBX_KEYS_URL", &mut watched).await?;
-    tokio::time::timeout(INSTALL_TIMEOUT, Keys::install(&mut keys_db))
-        .await
-        .map_err(|_e| "FBX_KEYS_URL: the key store's schema was not installed in 15 s".to_owned())?
-        .map_err(|e| format!("FBX_KEYS_URL: {e}"))?;
+    let keys_db = key_store(&s.keys_url, &mut watched).await?;
     let api_journal = connect(&s.journal_url, "FBX_JOURNAL_URL", &mut watched).await?;
     let listener = tokio::net::TcpListener::bind(s.listen)
         .await
