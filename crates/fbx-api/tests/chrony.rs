@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use fbx_api::{Clock, ClockHealth, SystemClock, parse_tracking};
+use fbx_api::{ChronyError, Clock, ClockHealth, SystemClock, parse_tracking, read_within_bound};
 
 const UNSYNCED: &str = "00000000,,0,0.000000000,0.000000000,0.000000000,0.000000000,0.000,0.000,0.000,1.000000000,1.000000000,0.0,Not synchronised";
 const DISPERSED: &str = "77120625,119.18.6.37,2,1793842916.137732219,-0.002591309,-0.000243234,0.000243234,0.000,-22.693,1000000.000,0.007334699,13.497409821,2.0,Normal";
@@ -212,4 +212,48 @@ fn a_failed_read_keeps_the_last_measured_offset() {
         (failed.offset_ns, failed.error_ns, failed.synced),
         (good.offset_ns, u64::MAX, false)
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_read_inside_the_bound_is_a_reading_and_one_past_it_is_unavailable() {
+    let healthy = parse_tracking(HEALTHY).expect("a tracking line");
+    for millis in [0, 320, 499] {
+        let health = read_within_bound(async move {
+            tokio::time::sleep(Duration::from_millis(millis)).await;
+            Ok(HEALTHY.to_owned())
+        })
+        .await
+        .unwrap_or_else(|e| panic!("a {millis} ms read is inside the bound: {e}"));
+        assert_eq!(health, healthy);
+    }
+    for millis in [501, 600, 30_000] {
+        let late = read_within_bound(async move {
+            tokio::time::sleep(Duration::from_millis(millis)).await;
+            Ok(HEALTHY.to_owned())
+        })
+        .await
+        .expect_err("a read past the bound is unavailable");
+        assert!(
+            matches!(late, ChronyError::Unavailable(_)),
+            "{millis} ms: {late}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_read_that_fails_or_misreads_inside_the_bound_is_what_it_is() {
+    let failed = read_within_bound(async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        Err(ChronyError::Unavailable("chronyc exited with 1".to_owned()))
+    })
+    .await
+    .expect_err("a failed read");
+    assert_eq!(
+        failed,
+        ChronyError::Unavailable("chronyc exited with 1".to_owned())
+    );
+    let garbage = read_within_bound(async { Ok("not a tracking line".to_owned()) })
+        .await
+        .expect_err("a line chrony would not write");
+    assert!(matches!(garbage, ChronyError::Broken(_)), "{garbage}");
 }
