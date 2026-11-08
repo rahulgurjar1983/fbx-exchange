@@ -2,10 +2,10 @@
 set -euo pipefail
 umask 077
 for tool in aws ssh ssh-keyscan ssh-keygen timeout sed sort awk wc date mktemp cat sleep; do command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }; done
-host="${1:?usage: deploy/aws/host-key.sh <host> <instance id> <known_hosts file>}"
-instance="${2:?usage: deploy/aws/host-key.sh <host> <instance id> <known_hosts file>}"
-known="${3:?usage: deploy/aws/host-key.sh <host> <instance id> <known_hosts file>}"
-region=ap-southeast-2
+host="${1:?usage: deploy/aws/host-key.sh <host> <instance id> <known_hosts file> <region>}"
+instance="${2:?usage: deploy/aws/host-key.sh <host> <instance id> <known_hosts file> <region>}"
+known="${3:?usage: deploy/aws/host-key.sh <host> <instance id> <known_hosts file> <region>}"
+region="${4:?usage: deploy/aws/host-key.sh <host> <instance id> <known_hosts file> <region>}"
 wait_s="${FBX_TRY_KEY_WAIT:-300}"
 every="${FBX_TRY_KEY_EVERY:-10}"
 end=$(( $(date +%s) + wait_s ))
@@ -35,7 +35,12 @@ console_failed=""
 while :; do
   [ -n "$scanned" ] || scanned="$(scan_key)"
   if [ ! -s "$known" ] && [ -z "$printed" ]; then
-    printed="$(console_key)" || { printed=""; console_failed=" (get-console-output also failed)"; }
+    if printed="$(console_key)"; then
+      console_failed=""
+    else
+      printed=""
+      console_failed=" (get-console-output also failed)"
+    fi
   fi
   if [ -n "$scanned" ] && { [ -s "$known" ] || [ -n "$printed" ]; }; then break; fi
   if [ "$(date +%s)" -ge "$end" ]; then
