@@ -3,7 +3,7 @@
 Status: draft. Slice 1 of spec 1's certification environment (Done when, item 8). It lets a person
 trade by hand on a server whose clock meets spec 1 Records 7, before the web page and the full
 environment exist. It changes no market rule. Section 1 lands first; section 2's files
-(`deploy/aws/`, `check/try_host.py`) and section 3's `check/fbx_request.py` land with the try
+(`deploy/aws/`, `check/try_host.py`) and section 3's `check/fbx_request.py` and its self-test land with the try
 host's own pull request, and their checks run from then.
 
 ## Why
@@ -37,7 +37,8 @@ which the server reads as any address.
   journal gets `account_opened`, then the faucet credit, so a key from this command can trade. A
   claim for an open account opens nothing (the engine answers the open `account_exists`, which
   writes no record, and the claim goes on). The claim is queued only once the open has an answer;
-  if the service refuses the open (a records outage, a clock fault, catching up), the claim is
+  if the service refuses the open (a records outage, or catching up after missed seals; a clock
+  fault refuses only orders and modifies, Records 7), the claim is
   not queued and the client gets that refusal. Both wait under the one 6 s answer wait. In production an
   account opens at sign-up (spec 1 part 2), and there is no faucet.
 - `fbx-exchange key revoke <32 hex>` revokes a key the same way, under the same rules.
