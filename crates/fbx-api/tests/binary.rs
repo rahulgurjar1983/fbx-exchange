@@ -1730,6 +1730,30 @@ async fn a_key_the_command_makes_claims_the_faucet_and_its_secret_is_shown_once_
     );
     let (status, v) = signed(x.addr, &key, 2, ("POST", "/v1/orders", ORDER)).await;
     assert_eq!(status, 200, "a trade key places: {v}");
+    let (status, v) = signed(x.addr, &key, 3, ("POST", "/v1/faucet", "")).await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (409, Some("faucet_used")),
+        "{v}"
+    );
+    let account_id = u128::from_str_radix(account, 16).expect("hex");
+    let records = x.records().await;
+    let mine: Vec<&Body> = records
+        .iter()
+        .filter(|r| r.account == Some(fbx_core::AccountId::new(account_id)))
+        .map(|r| &r.body)
+        .collect();
+    assert!(
+        matches!(mine.first(), Some(Body::AccountOpened)),
+        "the first faucet claim opens the account before its credit: {mine:?}"
+    );
+    assert_eq!(
+        mine.iter()
+            .filter(|b| matches!(b, Body::AccountOpened))
+            .count(),
+        1,
+        "a second claim opens nothing: {mine:?}"
+    );
     let rows: i64 = connect(&setting(&x, "FBX_KEYS_URL"))
         .await
         .query_one("SELECT count(*) FROM api_key WHERE secret IS NOT NULL", &[])
