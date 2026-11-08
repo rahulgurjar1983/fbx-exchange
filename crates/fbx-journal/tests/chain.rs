@@ -162,6 +162,72 @@ fn a_line_that_is_not_canonical_is_refused() {
 }
 
 #[test]
+fn the_faucet_credits_exactly_format_1_s_amounts() {
+    let l = lines()
+        .into_iter()
+        .find(|l| l.line.contains("\"kind\":\"faucet_credit\""))
+        .expect("a faucet line")
+        .line;
+    Record::parse_line(&l).expect("the published credit parses");
+    let good = "[{\"amount\":\"10000000\",\"asset\":\"BTC\"},{\"amount\":\"10000000000\",\"asset\":\"USDT\"}]";
+    assert!(l.contains(good));
+    for (what, credits) in [
+        (
+            "other amounts",
+            "[{\"amount\":\"1000\",\"asset\":\"BTC\"},{\"amount\":\"10000000000\",\"asset\":\"USDT\"}]",
+        ),
+        (
+            "an unknown asset",
+            "[{\"amount\":\"10000000\",\"asset\":\"ETH\"},{\"amount\":\"10000000000\",\"asset\":\"USDT\"}]",
+        ),
+        (
+            "an asset twice",
+            "[{\"amount\":\"10000000\",\"asset\":\"BTC\"},{\"amount\":\"10000000\",\"asset\":\"BTC\"}]",
+        ),
+        ("an empty array", "[]"),
+        (
+            "assets out of order",
+            "[{\"amount\":\"10000000000\",\"asset\":\"USDT\"},{\"amount\":\"10000000\",\"asset\":\"BTC\"}]",
+        ),
+        (
+            "a number for an amount",
+            "[{\"amount\":10000000,\"asset\":\"BTC\"},{\"amount\":\"10000000000\",\"asset\":\"USDT\"}]",
+        ),
+    ] {
+        Record::parse_line(&l.replacen(good, credits, 1)).expect_err(what);
+    }
+}
+
+#[test]
+fn a_btc_balance_is_whole_lots_when_written_and_when_read() {
+    use fbx_journal::Asset;
+    let l = lines()
+        .into_iter()
+        .find(|l| l.line.contains("\"asset\":\"btc\""))
+        .expect("a BTC balance line")
+        .line;
+    let record = Record::parse_line(&l).expect("a whole-lot balance parses");
+    let part = l.replacen(
+        "\"available\":\"10000000\"",
+        "\"available\":\"10000001\"",
+        1,
+    );
+    assert_ne!(part, l);
+    Record::parse_line(&part).expect_err("a part lot is refused on replay");
+    let written = Record {
+        body: Body::Balance {
+            asset: Asset::Btc,
+            available: 15_000,
+            reserved: 0,
+        },
+        ..record
+    };
+    written
+        .to_line()
+        .expect_err("and the writer will not write one");
+}
+
+#[test]
 fn a_sequence_number_of_0_is_refused() {
     let l = &lines()[1].line;
     assert!(l.contains("\"seq\":2,"));
@@ -825,7 +891,7 @@ fn an_unreadable_earlier_object_is_not_hidden_by_a_later_segment() {
 fn engine_bodies(published: &[Record]) -> Vec<Body> {
     use fbx_core::engine::{QueuedRequest, Reject, TimeInForce};
     use fbx_core::{Lots, Side};
-    use fbx_journal::Asset;
+    use fbx_journal::{Asset, Credit};
     let seq = |i: usize| published[i].position.seq();
     let (buy, sell, batch, queued, replacement) =
         (seq(4), seq(7), published[8].position, seq(9), seq(16));
@@ -839,11 +905,19 @@ fn engine_bodies(published: &[Record]) -> Vec<Body> {
         Body::AccountOpened,
         Body::FaucetCredit {
             day: 20_397,
-            usdt_micros: 10_000_000_000,
-            btc_lots: Lots::new(1_000),
+            credits: vec![
+                Credit {
+                    asset: Asset::Btc,
+                    amount: 10_000_000,
+                },
+                Credit {
+                    asset: Asset::Usdt,
+                    amount: 10_000_000_000,
+                },
+            ],
         },
         balance(Asset::Usdt, 10_000_000_000, 0),
-        balance(Asset::Btc, 1_000, 0),
+        balance(Asset::Btc, 10_000_000, 0),
         Body::OrderAccepted {
             client_id: 7,
             side: Side::Buy,
