@@ -336,7 +336,7 @@ impl fmt::Display for EngineError {
 impl std::error::Error for EngineError {}
 
 /// An account as the engine keeps it.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Account {
     /// Its balances.
     pub funds: Funds,
@@ -347,7 +347,7 @@ pub struct Account {
 }
 
 /// How an order left the book.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Gone {
     /// Filled in full.
     Filled,
@@ -358,7 +358,7 @@ pub enum Gone {
 }
 
 /// An open order and its account.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Live {
     /// The account that placed it.
     pub account: AccountId,
@@ -367,7 +367,7 @@ pub struct Live {
 }
 
 /// The batch sealed and awaiting its outcome.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sealed {
     /// The batch.
     pub batch: BatchId,
@@ -403,7 +403,7 @@ pub struct EngineState {
 ///
 /// Two engines are equal when every balance, order, queued request, rotation number and
 /// remembered answer is equal, which is what a replay must reproduce.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Engine {
     config: EngineConfig,
     accounts: BTreeMap<AccountId, Account>,

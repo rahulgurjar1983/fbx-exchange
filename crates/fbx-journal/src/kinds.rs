@@ -769,10 +769,24 @@ fn tif(s: &str) -> Result<TimeInForce, JournalError> {
 /// The published name of a refusal reason, as the journal records it.
 #[must_use]
 pub fn reject_name(reason: Reject) -> &'static str {
-    REJECTS
-        .iter()
-        .find(|(r, _)| *r == reason)
-        .map_or("unknown", |(_, name)| name)
+    match reason {
+        Reject::NoReference => "no_reference",
+        Reject::Collar => "collar",
+        Reject::TooLarge => "too_large",
+        Reject::ZeroSize => "zero_size",
+        Reject::Funds => "funds",
+        Reject::SelfTrade => "self_trade",
+        Reject::TooManyOpen => "too_many_open",
+        Reject::UnknownAccount => "unknown_account",
+        Reject::AccountExists => "account_exists",
+        Reject::UnknownOrder => "unknown_order",
+        Reject::AlreadyFilled => "already_filled",
+        Reject::AlreadyCancelled => "already_cancelled",
+        Reject::AlreadyExpired => "already_expired",
+        Reject::ChangedByFill => "changed_by_fill",
+        Reject::FaucetUsed => "faucet_used",
+        Reject::OutcomePending => "outcome_pending",
+    }
 }
 
 fn reject(s: &str) -> Result<Reject, JournalError> {

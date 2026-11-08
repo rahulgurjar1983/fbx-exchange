@@ -57,7 +57,9 @@ pub(crate) async fn restore(
             passed_over.push((covers, why));
             continue;
         }
-        if covers.seq().checked_add(1) != Some(named.position.seq()) {
+        if covers.seq().checked_add(1) != Some(named.position.seq())
+            || covers.generation() != named.position.generation()
+        {
             passed_over.push((
                 covers,
                 "its record does not follow the record it covers".to_owned(),

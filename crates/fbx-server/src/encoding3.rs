@@ -14,7 +14,6 @@ use fbx_core::engine::{
 use fbx_core::{AccountId, BatchId, Lots, Order, OrderId, Price, Rotation, Seq, Side};
 use fbx_journal::{
     Checkpoint, Generation, MAX_JSON_INT, Position, RECORD_FORMAT, RecordHash, UtcMicros,
-    reject_name,
 };
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -54,96 +53,97 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Object, String> {
     Ok(object)
 }
 
-/// The text the schema gives a rejection: the same name its record carries.
-pub(crate) fn reject_text(reject: Reject) -> &'static str {
-    reject_name(reject)
-}
-
-/// A value the schema writes as text, with its table of names.
+/// A value the schema writes as text: every value has one name, and the names are the
+/// schema's.
 trait Named: Copy + PartialEq + 'static {
     const WHAT: &'static str;
-    const TABLE: &'static [(Self, &'static str)];
+    const ALL: &'static [Self];
 
-    fn text(self) -> &'static str {
-        Self::TABLE
-            .iter()
-            .find(|(v, _)| *v == self)
-            .map_or("", |(_, t)| t)
-    }
+    fn text(self) -> &'static str;
 
     fn from_text(text: &str) -> Option<Self> {
-        Self::TABLE
-            .iter()
-            .find(|(_, t)| *t == text)
-            .map(|(v, _)| *v)
+        Self::ALL.iter().copied().find(|v| v.text() == text)
     }
 }
-
-const REJECTS: [Reject; 16] = [
-    Reject::NoReference,
-    Reject::Collar,
-    Reject::TooLarge,
-    Reject::ZeroSize,
-    Reject::Funds,
-    Reject::SelfTrade,
-    Reject::TooManyOpen,
-    Reject::UnknownAccount,
-    Reject::AccountExists,
-    Reject::UnknownOrder,
-    Reject::AlreadyFilled,
-    Reject::AlreadyCancelled,
-    Reject::AlreadyExpired,
-    Reject::ChangedByFill,
-    Reject::FaucetUsed,
-    Reject::OutcomePending,
-];
 
 impl Named for Reject {
     const WHAT: &'static str = "reject";
-    const TABLE: &'static [(Self, &'static str)] = &[
-        (REJECTS[0], "no_reference"),
-        (REJECTS[1], "collar"),
-        (REJECTS[2], "too_large"),
-        (REJECTS[3], "zero_size"),
-        (REJECTS[4], "funds"),
-        (REJECTS[5], "self_trade"),
-        (REJECTS[6], "too_many_open"),
-        (REJECTS[7], "unknown_account"),
-        (REJECTS[8], "account_exists"),
-        (REJECTS[9], "unknown_order"),
-        (REJECTS[10], "already_filled"),
-        (REJECTS[11], "already_cancelled"),
-        (REJECTS[12], "already_expired"),
-        (REJECTS[13], "changed_by_fill"),
-        (REJECTS[14], "faucet_used"),
-        (REJECTS[15], "outcome_pending"),
+    const ALL: &'static [Self] = &[
+        Self::NoReference,
+        Self::Collar,
+        Self::TooLarge,
+        Self::ZeroSize,
+        Self::Funds,
+        Self::SelfTrade,
+        Self::TooManyOpen,
+        Self::UnknownAccount,
+        Self::AccountExists,
+        Self::UnknownOrder,
+        Self::AlreadyFilled,
+        Self::AlreadyCancelled,
+        Self::AlreadyExpired,
+        Self::ChangedByFill,
+        Self::FaucetUsed,
+        Self::OutcomePending,
     ];
 
     fn text(self) -> &'static str {
-        reject_text(self)
+        match self {
+            Self::NoReference => "no_reference",
+            Self::Collar => "collar",
+            Self::TooLarge => "too_large",
+            Self::ZeroSize => "zero_size",
+            Self::Funds => "funds",
+            Self::SelfTrade => "self_trade",
+            Self::TooManyOpen => "too_many_open",
+            Self::UnknownAccount => "unknown_account",
+            Self::AccountExists => "account_exists",
+            Self::UnknownOrder => "unknown_order",
+            Self::AlreadyFilled => "already_filled",
+            Self::AlreadyCancelled => "already_cancelled",
+            Self::AlreadyExpired => "already_expired",
+            Self::ChangedByFill => "changed_by_fill",
+            Self::FaucetUsed => "faucet_used",
+            Self::OutcomePending => "outcome_pending",
+        }
     }
 }
 
 impl Named for Side {
     const WHAT: &'static str = "side";
-    const TABLE: &'static [(Self, &'static str)] = &[(Side::Buy, "buy"), (Side::Sell, "sell")];
+    const ALL: &'static [Self] = &[Self::Buy, Self::Sell];
+
+    fn text(self) -> &'static str {
+        match self {
+            Self::Buy => "buy",
+            Self::Sell => "sell",
+        }
+    }
 }
 
 impl Named for TimeInForce {
     const WHAT: &'static str = "tif";
-    const TABLE: &'static [(Self, &'static str)] = &[
-        (TimeInForce::GoodTillCancelled, "gtc"),
-        (TimeInForce::ImmediateOrCancel, "ioc"),
-    ];
+    const ALL: &'static [Self] = &[Self::GoodTillCancelled, Self::ImmediateOrCancel];
+
+    fn text(self) -> &'static str {
+        match self {
+            Self::GoodTillCancelled => "gtc",
+            Self::ImmediateOrCancel => "ioc",
+        }
+    }
 }
 
 impl Named for Gone {
     const WHAT: &'static str = "gone";
-    const TABLE: &'static [(Self, &'static str)] = &[
-        (Gone::Filled, "filled"),
-        (Gone::Cancelled, "cancelled"),
-        (Gone::Expired, "expired"),
-    ];
+    const ALL: &'static [Self] = &[Self::Filled, Self::Cancelled, Self::Expired];
+
+    fn text(self) -> &'static str {
+        match self {
+            Self::Filled => "filled",
+            Self::Cancelled => "cancelled",
+            Self::Expired => "expired",
+        }
+    }
 }
 
 /// The asset an open order's reserve is held in.
@@ -155,8 +155,14 @@ enum HeldAsset {
 
 impl Named for HeldAsset {
     const WHAT: &'static str = "held_asset";
-    const TABLE: &'static [(Self, &'static str)] =
-        &[(HeldAsset::Btc, "BTC"), (HeldAsset::Usdt, "USDT")];
+    const ALL: &'static [Self] = &[Self::Btc, Self::Usdt];
+
+    fn text(self) -> &'static str {
+        match self {
+            Self::Btc => "BTC",
+            Self::Usdt => "USDT",
+        }
+    }
 }
 
 /// A named value on the wire: its text.
