@@ -231,7 +231,7 @@ def monitoring_only(host, config):
         fail(f"a configuration command from the exchange was not refused: {probe.strip()}")
     active = ssh(host, "systemctl is-active systemd-timesyncd 2>/dev/null || true").strip()
     enabled = ssh(host, "systemctl is-enabled systemd-timesyncd 2>/dev/null || true").strip()
-    if active == "active" or enabled not in ("", "masked", "disabled"):
+    if active == "active" or enabled not in ("", "masked", "disabled", "not-found"):
         fail(f"systemd-timesyncd is {active} and {enabled}")
 
 
