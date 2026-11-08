@@ -8,13 +8,20 @@ services:
   chrony:
     image: ${FBX_CHRONY_IMAGE:?FBX_CHRONY_IMAGE must name the chrony image by digest}
     build: !reset null
-    volumes:
-      - ./chrony.cert.conf:/etc/chrony/chrony.conf:ro
+    profiles: ["local-clock"]
   install:
     image: ${FBX_EXCHANGE_IMAGE:?FBX_EXCHANGE_IMAGE must name the exchange image by digest}
     build: !reset null
   exchange:
     image: ${FBX_EXCHANGE_IMAGE:?FBX_EXCHANGE_IMAGE must name the exchange image by digest}
+    depends_on: !override
+      install: { condition: service_completed_successfully }
+      storage: { condition: service_completed_successfully }
+    environment:
+      FBX_CHRONY_HOST: host.docker.internal
+      FBX_CHRONY_PORT: "323"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     ports: !override
       - "80:8000"
       - "443:8443"
