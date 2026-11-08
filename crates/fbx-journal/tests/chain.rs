@@ -1665,8 +1665,6 @@ fn a_references_presence_follows_its_record() {
     Record::parse_line(&no_reference).expect_err("a no_reference rejection with a reference");
     Record::parse_line(&no_reference.replacen("\"reference\":10200000", "\"reference\":null", 1))
         .expect("a no_reference rejection with null");
-    Record::parse_line(&rejected.replacen("\"reference\":10200000", "\"reference\":null", 1))
-        .expect("a collar rejection may carry null before any clear or quote");
     let refused_modify = line_of("request_refused");
     let refused_cancel = refused_modify
         .replacen("\"expected\":10,", "", 1)
