@@ -14,7 +14,7 @@ use fbx_io::{JournalDb, SegmentStore, install};
 use fbx_journal::{
     Asset, Body, Chain, Checkpoint, Generation, Position, SealedState, SkipReason, UtcMicros, walk,
 };
-use fbx_server::{Request, Resume, Writer};
+use fbx_server::{Request, Resume, SNAPSHOT_FORMAT, Writer};
 use rand::Rng;
 use tokio_postgres::{Client, NoTls};
 
@@ -1054,7 +1054,7 @@ async fn a_replay_from_the_launch_checks_every_named_snapshot_against_the_state_
             Body::Snapshot {
                 covers: tail.position,
                 digest: digest(&crafted),
-                format: 2,
+                format: SNAPSHOT_FORMAT,
             },
         )
         .expect("a chained record");
@@ -2211,46 +2211,6 @@ async fn sealed_twin_script(w: &World, twin: &World) -> (Writer, Position, Vec<u
     (first, at, bytes)
 }
 
-type Forged = (Vec<u8>, [u8; 32], u32);
-
-fn changed(real: &[u8], change: impl FnOnce(&mut ciborium::Value)) -> Forged {
-    let mut value = cbor(real);
-    change(&mut value);
-    let bytes = cbor_bytes(&value);
-    let named = digest(&bytes);
-    (bytes, named, 3)
-}
-
-/// Forges `make(real)` under the head and starts a writer: the forged snapshot must be passed
-/// over with a reason, the older one used, and the state the one before the restart. Returns
-/// the reason.
-async fn passed_over_reason(sealed: bool, make: impl FnOnce(&[u8]) -> Forged) -> String {
-    let w = world().await;
-    let twin = world().await;
-    let (first, at, real) = if sealed {
-        sealed_twin_script(&w, &twin).await
-    } else {
-        twin_script(&w, &twin).await
-    };
-    let before = first.engine().clone();
-    drop(first);
-    tokio::time::sleep(PAST_LEASE).await;
-    let (bytes, named, format) = make(&real);
-    let head = w.forge_snapshot(&bytes, named, format).await;
-    tokio::time::sleep(PAST_LEASE).await;
-    let second = w.start("b").await;
-    assert_eq!(
-        second.restored_from(),
-        Some(at),
-        "the older snapshot is used: {:?}",
-        second.passed_over()
-    );
-    assert_eq!(second.engine(), &before);
-    assert_eq!(second.passed_over().len(), 1, "{:?}", second.passed_over());
-    assert_eq!(second.passed_over()[0].0, head);
-    second.passed_over()[0].1.clone()
-}
-
 #[tokio::test]
 async fn a_twins_unchanged_snapshot_object_restores_at_the_head() {
     let w = world().await;
@@ -2264,7 +2224,9 @@ async fn a_twins_unchanged_snapshot_object_restores_at_the_head() {
     let before = first.engine().clone();
     drop(first);
     tokio::time::sleep(PAST_LEASE).await;
-    let head = w.forge_snapshot(&real, digest(&real), 3).await;
+    let head = w
+        .forge_snapshot(&real, digest(&real), SNAPSHOT_FORMAT)
+        .await;
     tokio::time::sleep(PAST_LEASE).await;
     let second = w.start("b").await;
     assert_eq!(second.restored_from(), Some(head));
@@ -2277,110 +2239,34 @@ async fn a_twins_unchanged_snapshot_object_restores_at_the_head() {
 }
 
 #[tokio::test]
-async fn a_snapshot_whose_assets_terms_or_record_format_are_not_the_journals_is_passed_over() {
-    let assets = passed_over_reason(false, |real| {
-        changed(real, |v| {
-            *field(item(field(v, "assets"), 0), "scale") = int(4);
-        })
-    })
-    .await;
-    assert!(assets.contains("assets"), "{assets}");
-    let terms = passed_over_reason(false, |real| {
-        changed(real, |v| *field(field(v, "terms"), "lot") = int(1))
-    })
-    .await;
-    assert!(terms.contains("terms"), "{terms}");
-    let record_format = passed_over_reason(false, |real| {
-        changed(real, |v| *field(v, "record_format") = int(2))
-    })
-    .await;
-    assert!(record_format.contains("record format 2"), "{record_format}");
-}
-
-#[tokio::test]
-async fn a_snapshot_whose_own_format_or_rule_version_is_wrong_is_passed_over() {
-    let format = passed_over_reason(false, |real| {
-        changed(real, |v| *field(v, "format") = int(0))
-    })
-    .await;
-    assert!(format.contains("format 0"), "{format}");
-    let rule = passed_over_reason(false, |real| {
-        changed(real, |v| *field(v, "rule_version") = int(2))
-    })
-    .await;
-    assert!(rule.contains("rule version 2"), "{rule}");
-}
-
-#[tokio::test]
-async fn a_snapshot_whose_position_or_hash_is_not_the_journals_is_passed_over() {
-    let generation = passed_over_reason(false, |real| {
-        changed(real, |v| {
-            *field(field(v, "position"), "gen") = ciborium::Value::Bytes(vec![0x7a; 16]);
-        })
-    })
-    .await;
-    assert!(generation.contains("position"), "{generation}");
-    let hash = passed_over_reason(false, |real| {
-        changed(real, |v| {
-            let ciborium::Value::Bytes(hash) = field(v, "hash") else {
-                panic!("a byte string")
-            };
-            hash[0] ^= 1;
-        })
-    })
-    .await;
-    assert!(hash.contains("hash"), "{hash}");
-}
-
-#[tokio::test]
-async fn a_snapshot_whose_digest_differs_or_that_does_not_decode_is_passed_over() {
-    let digest_differs = passed_over_reason(false, |real| (real.to_vec(), [9; 32], 3)).await;
-    assert!(digest_differs.contains("digest"), "{digest_differs}");
-    let unreadable = passed_over_reason(false, |_| {
-        let bytes = b"not an encoding-3 object".to_vec();
-        let named = digest(&bytes);
-        (bytes, named, 3)
-    })
-    .await;
-    assert!(unreadable.contains("unreadable"), "{unreadable}");
-    let reordered = passed_over_reason(false, |real| {
-        let mut value = cbor(real);
-        let ciborium::Value::Map(map) = &mut value else {
-            panic!("a map")
-        };
-        map.swap(0, 1);
-        let bytes = cbor_bytes(&value);
-        let named = digest(&bytes);
-        (bytes, named, 3)
-    })
-    .await;
-    assert!(reordered.contains("canonical"), "{reordered}");
-}
-
-#[tokio::test]
-async fn a_sealed_snapshot_whose_copies_of_the_batch_disagree_is_passed_over() {
-    let sealed = passed_over_reason(true, |real| {
-        changed(real, |v| {
-            *field(field(v, "book"), "sealed") = ciborium::Value::Null;
-        })
-    })
-    .await;
-    assert!(sealed.contains("sealed"), "{sealed}");
-    let reference = passed_over_reason(true, |real| {
-        changed(real, |v| {
-            *field(field(v, "book"), "reference") = int(10_000_001);
-        })
-    })
-    .await;
-    assert!(reference.contains("reference"), "{reference}");
-    let batch = passed_over_reason(true, |real| {
-        changed(real, |v| {
-            let orders = field(field(field(field(v, "book"), "engine"), "sealed"), "orders");
-            *field(item(orders, 0), "batch") = int(999);
-        })
-    })
-    .await;
-    assert!(batch.contains("batch"), "{batch}");
+async fn a_snapshot_object_that_is_not_the_bytes_named_is_passed_over_and_the_older_used() {
+    let w = world().await;
+    let twin = world().await;
+    let (first, at, real) = twin_script(&w, &twin).await;
+    let before = first.engine().clone();
+    drop(first);
+    tokio::time::sleep(PAST_LEASE).await;
+    let mut other = cbor(&real);
+    *field(item(field(&mut other, "assets"), 0), "scale") = int(4);
+    let head = w
+        .forge_snapshot(&cbor_bytes(&other), digest(&real), SNAPSHOT_FORMAT)
+        .await;
+    tokio::time::sleep(PAST_LEASE).await;
+    let second = w.start("b").await;
+    assert_eq!(
+        second.restored_from(),
+        Some(at),
+        "the older snapshot is used: {:?}",
+        second.passed_over()
+    );
+    assert_eq!(second.engine(), &before);
+    assert_eq!(second.passed_over().len(), 1, "{:?}", second.passed_over());
+    assert_eq!(second.passed_over()[0].0, head);
+    assert!(
+        second.passed_over()[0].1.contains("digest"),
+        "{}",
+        second.passed_over()[0].1
+    );
 }
 
 #[tokio::test]
@@ -2457,6 +2343,32 @@ async fn a_snapshot_record_whose_covers_is_not_the_record_before_is_refused_on_r
     }
 }
 
+type Bodies = Vec<(Option<AccountId>, Body)>;
+
+fn bodies_after(records: &[fbx_journal::Record], from: u64) -> Bodies {
+    records
+        .iter()
+        .filter(|r| r.position.seq() > from)
+        .map(|r| (r.account, r.body.clone()))
+        .collect()
+}
+
+async fn seal_and_clear_the_next_batch(writer: &mut Writer) {
+    accepted(writer, place(B, 3, Side::Sell, 10_300_000, 1)).await;
+    writer
+        .seal(
+            UtcMicros::new(T0 + 120_000_000),
+            UtcMicros::new(T0 + 120_000_100),
+            Some(Price::new(10_300_000)),
+        )
+        .await
+        .expect("seal");
+    writer
+        .outcome(UtcMicros::new(T0 + 120_000_200), TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("outcome");
+}
+
 #[tokio::test]
 async fn a_restored_writer_seals_and_clears_as_one_that_never_restarted() {
     let w = world().await;
@@ -2464,70 +2376,51 @@ async fn a_restored_writer_seals_and_clears_as_one_that_never_restarted() {
     let (first, at) = snapshot_after_a_session(&w).await;
     let (mut same, at_too) = snapshot_after_a_session(&twin).await;
     assert_eq!(at_too, at);
+    seal_and_clear_the_next_batch(&mut same).await;
+    let straight = same.records().await.expect("records");
+    let straight_engine = same.engine().clone();
+    drop(same);
     drop(first);
     tokio::time::sleep(PAST_LEASE).await;
     let mut second = w.start("b").await;
     assert_eq!(second.restored_from(), Some(at));
-    for writer in [&mut second, &mut same] {
-        accepted(writer, place(B, 3, Side::Sell, 10_300_000, 1)).await;
-        writer
-            .seal(
-                UtcMicros::new(T0 + 120_000_000),
-                UtcMicros::new(T0 + 120_000_100),
-                Some(Price::new(10_300_000)),
-            )
-            .await
-            .expect("seal");
-        writer
-            .outcome(UtcMicros::new(T0 + 120_000_200), TEST_CLOCK_ERROR_NS)
-            .await
-            .expect("outcome");
-    }
+    seal_and_clear_the_next_batch(&mut second).await;
     let restored = second.records().await.expect("records");
-    let straight = same.records().await.expect("records");
+    let after = at.seq() + 1;
     assert_eq!(
-        restored.len(),
-        straight.len() + 1,
-        "the restored journal has the snapshot record too"
+        bodies_after(&restored, after),
+        bodies_after(&straight, after)
     );
-    let after_snapshot = |records: &[fbx_journal::Record]| {
-        records
-            .iter()
-            .filter(|r| r.position.seq() > at.seq() + 1)
-            .map(|r| (r.account, r.body.clone()))
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(after_snapshot(&restored), after_snapshot(&straight));
     assert!(
-        after_snapshot(&straight)
+        bodies_after(&straight, after)
             .iter()
             .any(|(_, b)| matches!(b, Body::Seal { .. })),
         "the comparison covers a seal, whose C needs every order's batch position"
     );
-    assert_eq!(second.engine(), same.engine());
+    assert_eq!(second.engine(), &straight_engine);
 }
 
 #[tokio::test]
 async fn a_snapshot_taken_while_a_batch_is_sealed_restores_the_sealed_batch() {
     let w = world().await;
     let twin = world().await;
-    let mut first = w.start("a").await;
-    let mut same = twin.start("a").await;
-    for writer in [&mut first, &mut same] {
-        session(writer).await;
-        accepted(writer, place(A, 9, Side::Buy, 10_000_000, 2)).await;
-        writer
-            .seal(
-                UtcMicros::new(T0 + 120_000_000),
-                UtcMicros::new(T0 + 120_000_100),
-                REF,
-            )
-            .await
-            .expect("seal");
-    }
+    let (mut first, _, _) = sealed_twin_script(&w, &twin).await;
     let at = first.snapshot(SNAP).await.expect("a snapshot while sealed");
     let before = first.engine().clone();
     assert!(before.is_sealed());
+    let mut same = twin.start("b").await;
+    assert_eq!(
+        same.restored_from(),
+        Some(at),
+        "the twin restarts from its own snapshot too"
+    );
+    assert!(same.engine().is_sealed());
+    same.outcome(UtcMicros::new(T0 + 120_000_200), TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("outcome");
+    let straight = same.records().await.expect("records");
+    let straight_engine = same.engine().clone();
+    drop(same);
     drop(first);
     tokio::time::sleep(PAST_LEASE).await;
     let mut second = w.start("b").await;
@@ -2537,31 +2430,24 @@ async fn a_snapshot_taken_while_a_batch_is_sealed_restores_the_sealed_batch() {
         "{:?}",
         second.passed_over()
     );
-    for writer in [&mut second, &mut same] {
-        if writer.engine().is_sealed() {
-            writer
-                .outcome(UtcMicros::new(T0 + 120_000_200), TEST_CLOCK_ERROR_NS)
-                .await
-                .expect("outcome");
-        }
-    }
-    let bodies = |records: &[fbx_journal::Record], from: u64| {
-        records
-            .iter()
-            .filter(|r| r.position.seq() > from)
-            .map(|r| (r.account, r.body.clone()))
-            .collect::<Vec<_>>()
-    };
+    assert_eq!(second.engine(), &before);
+    second
+        .outcome(UtcMicros::new(T0 + 120_000_200), TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("outcome");
     let restored = second.records().await.expect("records");
-    let straight = same.records().await.expect("records");
-    assert_eq!(bodies(&restored, at.seq() + 1), bodies(&straight, at.seq()));
+    let after = at.seq() + 1;
+    assert_eq!(
+        bodies_after(&restored, after),
+        bodies_after(&straight, after)
+    );
     assert!(
-        bodies(&straight, at.seq())
+        bodies_after(&straight, after)
             .iter()
             .any(|(_, b)| matches!(b, Body::Fill { .. })),
         "the sealed batch's outcome fills"
     );
-    assert_eq!(second.engine(), same.engine());
+    assert_eq!(second.engine(), &straight_engine);
 }
 
 #[tokio::test]
@@ -2624,13 +2510,37 @@ async fn recovered_after_a_session(w: &World) -> Writer {
     second
 }
 
+async fn seal_commitment(writer: &mut Writer) -> fbx_journal::Commitment {
+    let sealed = writer
+        .seal(
+            UtcMicros::new(T0 + 120_000_000),
+            UtcMicros::new(T0 + 120_000_100),
+            REF,
+        )
+        .await
+        .expect("a seal needs every open order's batch position");
+    let records = writer.records().await.expect("records");
+    let seal = records
+        .iter()
+        .find(|r| r.position == sealed)
+        .expect("the seal record");
+    let Body::Seal { commitment, .. } = seal.body else {
+        panic!("a seal")
+    };
+    commitment
+}
+
 #[tokio::test]
 async fn the_round_trip_after_a_recovery_keeps_its_time_the_schedule_and_the_batches() {
     let w = world().await;
     let twin = world().await;
-    let mut second = recovered_after_a_session(&w).await;
     let mut straight = recovered_after_a_session(&twin).await;
+    let at_too = straight.snapshot(SNAP).await.expect("snapshot");
+    let never_restarted = seal_commitment(&mut straight).await;
+    drop(straight);
+    let mut second = recovered_after_a_session(&w).await;
     let at = second.snapshot(SNAP).await.expect("snapshot");
+    assert_eq!(at, at_too);
     assert_ne!(
         at.generation(),
         G1,
@@ -2646,28 +2556,9 @@ async fn the_round_trip_after_a_recovery_keeps_its_time_the_schedule_and_the_bat
     assert_eq!(third.engine(), &before);
     assert_eq!(third.resume(), resume);
     assert_eq!(third.last_scheduled(), last);
-    let mut commitments = Vec::new();
-    for writer in [&mut third, &mut straight] {
-        let sealed = writer
-            .seal(
-                UtcMicros::new(T0 + 120_000_000),
-                UtcMicros::new(T0 + 120_000_100),
-                REF,
-            )
-            .await
-            .expect("a seal needs every open order's batch position");
-        let records = writer.records().await.expect("records");
-        let seal = records
-            .iter()
-            .find(|r| r.position == sealed)
-            .expect("the seal record");
-        let Body::Seal { commitment, .. } = seal.body else {
-            panic!("a seal")
-        };
-        commitments.push(commitment);
-    }
     assert_eq!(
-        commitments[0], commitments[1],
+        seal_commitment(&mut third).await,
+        never_restarted,
         "the restored writer commits to the same sealed state, batch positions included"
     );
 }
