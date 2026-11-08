@@ -28,7 +28,7 @@ def numbers(value):
 
 BOOK_KINDS = {
     "seal", "seal_skipped", "order_accepted", "order_rejected", "order_cancelled", "order_modified",
-    "order_replaced", "order_expired", "request_queued", "request_refused", "outcome", "fill",
+    "order_replaced", "order_expired", "request_queued", "request_refused", "outcome", "fill", "fee_released",
 }
 NO_BOOK = {"launch", "clock_sample", "region_loss_recovery", "account_opened", "faucet_credit", "cancel_all", "rotation", "snapshot"}
 LISTING = {

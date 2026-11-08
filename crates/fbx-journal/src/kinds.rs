@@ -38,6 +38,7 @@ pub(crate) fn names_the_book(kind: &str) -> bool {
             | "request_refused"
             | "outcome"
             | "fill"
+            | "fee_released"
     )
 }
 
