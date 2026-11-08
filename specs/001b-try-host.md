@@ -2,7 +2,9 @@
 
 Status: draft. Slice 1 of spec 1's certification environment (Done when, item 8). It lets a person
 trade by hand on a server whose clock meets spec 1 Records 7, before the web page and the full
-environment exist. It changes no market rule.
+environment exist. It changes no market rule. Section 1 lands first; section 2's files
+(`deploy/aws/`, `check/try_host.py`) and section 3's `check/fbx_request.py` land with the try
+host's own pull request, and their checks run from then.
 
 ## Why
 
@@ -33,12 +35,16 @@ which the server reads as any address.
   the capture worker and the format that brings identity events exist.
 - Outside production, a faucet claim from a key whose account is not open opens it first: the
   journal gets `account_opened`, then the faucet credit, so a key from this command can trade. A
-  claim for an open account opens nothing (a refused open writes no record). In production an
+  claim for an open account opens nothing (the engine answers the open `account_exists`, which
+  writes no record, and the claim goes on). The claim is queued only once the open has an answer;
+  if the service refuses the open (a records outage, a clock fault, catching up), the claim is
+  not queued and the client gets that refusal. Both wait under the one 6 s answer wait. In production an
   account opens at sign-up (spec 1 part 2), and there is no faucet.
 - `fbx-exchange key revoke <32 hex>` revokes a key the same way, under the same rules.
 - A bad account, scope, range or id is refused, naming it, and nothing is written.
 
-Tests (`crates/fbx-api/tests/binary.rs`): a key made by the command claims the faucet, which
+Tests (`crates/fbx-api/tests/binary.rs`, and `a_refused_open_queues_no_claim` in
+`crates/fbx-api/src/http.rs`, run by `--lib`): a key made by the command claims the faucet, which
 opens its account once, and places an order; `--scope read` cannot place an order; a `--range` key is refused from
 another address; `production` is refused before any connection (an unreachable `FBX_KEYS_URL`
 still gets the production refusal); a bad argument is refused by name before any connection; a revoked key gets `nonce` (the server's answer for a key that is not active); the secret appears once, on standard output only.
