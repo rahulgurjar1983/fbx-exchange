@@ -18,6 +18,30 @@ pub enum Asset {
     Btc,
 }
 
+/// The one book record format 1 lists.
+pub(crate) const BOOK: &str = "BTC-USDT";
+
+/// Whether records of this kind name the book in `book` (record format 1, section 4). A balance
+/// carries its own `book`, which may be `null`.
+pub(crate) fn names_the_book(kind: &str) -> bool {
+    matches!(
+        kind,
+        "seal"
+            | "seal_skipped"
+            | "order_accepted"
+            | "order_rejected"
+            | "order_cancelled"
+            | "order_modified"
+            | "order_replaced"
+            | "order_expired"
+            | "request_queued"
+            | "request_refused"
+            | "outcome"
+            | "fill"
+            | "fee_released"
+    )
+}
+
 /// One asset a faucet claim credits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Credit {
@@ -63,6 +87,7 @@ pub(crate) fn check_format_1(body: &Body) -> Result<(), JournalError> {
             asset: Asset::Btc,
             available,
             reserved,
+            ..
         } if available.checked_rem(u128::from(LOT_SATS)) != Some(0)
             || reserved.checked_rem(u128::from(LOT_SATS)) != Some(0) =>
         {
@@ -153,12 +178,11 @@ pub(crate) fn to_value(body: &Body) -> Option<Value> {
             asset,
             available,
             reserved,
+            book,
         } => json!({
-            "asset": match asset {
-                Asset::Usdt => "usdt",
-                Asset::Btc => "btc",
-            },
+            "asset": asset_id(*asset),
             "available": available.to_string(),
+            "book": if *book { Value::String(BOOK.to_owned()) } else { Value::Null },
             "reserved": reserved.to_string(),
         }),
         Body::RequestQueued { order, request } => Value::Object(request_map(*order, *request)),
@@ -308,15 +332,25 @@ pub(crate) fn from_value(kind: &str, value: &Value) -> Option<Result<Body, Journ
             | "order_replaced" | "order_expired" | "cancel_all" => {
                 return order_from_value(kind, value);
             }
-            "balance" => fields(value, &["asset", "available", "reserved"]).and_then(|f| {
+            "balance" => fields(value, &["asset", "available", "book", "reserved"]).and_then(|f| {
                 Ok(Body::Balance {
                     asset: match text(f, "asset")? {
-                        "usdt" => Asset::Usdt,
-                        "btc" => Asset::Btc,
+                        "USDT" => Asset::Usdt,
+                        "BTC" => Asset::Btc,
                         other => return Err(JournalError::new("unknown asset", other)),
                     },
                     available: amount(f, "available")?,
                     reserved: amount(f, "reserved")?,
+                    book: match f.get("book") {
+                        Some(Value::Null) => false,
+                        Some(Value::String(b)) if b == BOOK => true,
+                        other => {
+                            return Err(JournalError::new(
+                                "a book that is not listed",
+                                format!("{other:?}"),
+                            ));
+                        }
+                    },
                 })
             }),
             "request_queued" => request(value, &[])

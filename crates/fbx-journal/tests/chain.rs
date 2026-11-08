@@ -224,6 +224,51 @@ fn the_launch_lists_format_1_s_assets_and_the_listing_its_one_book() {
 }
 
 #[test]
+fn a_record_about_the_book_names_it_and_no_other() {
+    let lines = lines();
+    let find = |kind: &str| {
+        lines
+            .iter()
+            .find(|l| l.line.contains(&format!("\"kind\":\"{kind}\"")))
+            .expect("a line of that kind")
+            .line
+            .clone()
+    };
+    for kind in [
+        "seal",
+        "order_accepted",
+        "fill",
+        "outcome",
+        "request_queued",
+    ] {
+        let l = find(kind);
+        assert!(l.contains("\"book\":\"BTC-USDT\""), "{kind}");
+        Record::parse_line(&l.replacen("\"book\":\"BTC-USDT\"", "\"book\":\"ETH-USDT\"", 1))
+            .expect_err("an unlisted book");
+        Record::parse_line(&l.replacen("\"book\":\"BTC-USDT\",", "", 1)).expect_err("no book");
+        Record::parse_line(&l.replacen("\"book\":\"BTC-USDT\"", "\"book\":null", 1))
+            .expect_err("a null book on a record about the book");
+    }
+    let all = find("cancel_all");
+    Record::parse_line(&all.replacen("{\"cancelled\"", "{\"book\":\"BTC-USDT\",\"cancelled\"", 1))
+        .expect_err("a book on an account-wide record");
+    let balance = lines
+        .iter()
+        .find(|l| l.line.contains("\"kind\":\"balance\"") && l.line.contains("\"book\":null"))
+        .expect("a balance with no book")
+        .line
+        .clone();
+    assert!(matches!(
+        Record::parse_line(&balance).expect("parses").body,
+        Body::Balance { book: false, .. }
+    ));
+    Record::parse_line(&balance.replacen("\"book\":null", "\"book\":\"ETH-USDT\"", 1))
+        .expect_err("a balance naming an unlisted book");
+    Record::parse_line(&balance.replacen("\"asset\":\"BTC\"", "\"asset\":\"btc\"", 1))
+        .expect_err("an asset named other than by its id");
+}
+
+#[test]
 fn the_faucet_credits_exactly_format_1_s_amounts() {
     let l = lines()
         .into_iter()
@@ -265,7 +310,7 @@ fn a_btc_balance_is_whole_lots_when_written_and_when_read() {
     use fbx_journal::Asset;
     let l = lines()
         .into_iter()
-        .find(|l| l.line.contains("\"asset\":\"btc\""))
+        .find(|l| l.line.contains("\"kind\":\"balance\"") && l.line.contains("\"asset\":\"BTC\""))
         .expect("a BTC balance line")
         .line;
     let record = Record::parse_line(&l).expect("a whole-lot balance parses");
@@ -281,6 +326,7 @@ fn a_btc_balance_is_whole_lots_when_written_and_when_read() {
             asset: Asset::Btc,
             available: 15_000,
             reserved: 0,
+            book: false,
         },
         ..record
     };
@@ -324,6 +370,7 @@ fn a_balance_beyond_json_numbers_round_trips_as_a_decimal_string() {
                     asset: fbx_journal::Asset::Usdt,
                     available: amount,
                     reserved: amount - 1,
+                    book: true,
                 },
             )
             .expect("any balance the engine holds can be written");
@@ -958,10 +1005,11 @@ fn engine_bodies(published: &[Record]) -> Vec<Body> {
     let (buy, sell, batch, queued, replacement) =
         (seq(4), seq(7), published[8].position, seq(9), seq(16));
     let p = Price::new;
-    let balance = |asset, available, reserved| Body::Balance {
+    let balance = |asset, available, reserved, book| Body::Balance {
         asset,
         available,
         reserved,
+        book,
     };
     let mut bodies = vec![
         Body::AccountOpened,
@@ -978,8 +1026,8 @@ fn engine_bodies(published: &[Record]) -> Vec<Body> {
                 },
             ],
         },
-        balance(Asset::Usdt, 10_000_000_000, 0),
-        balance(Asset::Btc, 10_000_000, 0),
+        balance(Asset::Btc, 10_000_000, 0, false),
+        balance(Asset::Usdt, 10_000_000_000, 0, false),
         Body::OrderAccepted {
             client_id: 7,
             side: Side::Buy,
@@ -988,7 +1036,7 @@ fn engine_bodies(published: &[Record]) -> Vec<Body> {
             tif: TimeInForce::GoodTillCancelled,
             reference: Some(p(10_200_000)),
         },
-        balance(Asset::Usdt, 9_895_000_000, 105_000_000),
+        balance(Asset::Usdt, 9_895_000_000, 105_000_000, true),
         Body::OrderRejected {
             client_id: 8,
             side: Side::Buy,

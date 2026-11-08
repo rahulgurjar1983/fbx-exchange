@@ -26,6 +26,11 @@ def numbers(value):
         raise TypeError(f"not allowed in a record: {value!r}")
 
 
+BOOK_KINDS = {
+    "seal", "seal_skipped", "order_accepted", "order_rejected", "order_cancelled", "order_modified",
+    "order_replaced", "order_expired", "request_queued", "request_refused", "outcome", "fill", "fee_released",
+}
+NO_BOOK = {"launch", "clock_sample", "region_loss_recovery", "account_opened", "faucet_credit", "cancel_all", "rotation", "snapshot"}
 LISTING = {
     "base": "BTC",
     "book": "BTC-USDT",
@@ -73,7 +78,13 @@ def main():
                 {"amount": "10000000", "asset": "BTC"},
                 {"amount": "10000000000", "asset": "USDT"},
             ]
-        if record["kind"] == "balance" and record["body"]["asset"] == "btc":
+        if record["kind"] in BOOK_KINDS:
+            checks["a record about the book names it (record format 1, section 4)"] = record["body"].get("book") == "BTC-USDT"
+        if record["kind"] == "balance":
+            checks["a balance names its asset by id and its book or null (sections 3 and 6)"] = record["body"]["asset"] in ("BTC", "USDT") and record["body"]["book"] in (None, "BTC-USDT")
+        if record["kind"] in NO_BOOK:
+            checks["a record about no book has no book field"] = "book" not in record["body"]
+        if record["kind"] == "balance" and record["body"]["asset"] == "BTC":
             checks["a BTC balance is whole lots of 10,000 satoshis"] = all(
                 int(record["body"][k]) % 10000 == 0 for k in ("available", "reserved")
             )

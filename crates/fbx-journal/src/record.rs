@@ -187,6 +187,9 @@ pub enum Body {
         available: u128,
         /// Held by open orders, in the same unit and form.
         reserved: u128,
+        /// Whether its cause names the book (BTC-USDT); `false` (written `null`) after a faucet
+        /// claim or a cancel-all's immediate cancellations (record format 1, section 6).
+        book: bool,
     },
     /// An immediate-or-cancel order expired after its batch's outcome.
     OrderExpired {
@@ -361,6 +364,17 @@ impl Body {
     }
 
     fn to_value(&self) -> Result<Value, JournalError> {
+        let mut value = self.to_value_without_book()?;
+        if kinds::names_the_book(self.kind()) {
+            value
+                .as_object_mut()
+                .ok_or_else(|| JournalError::new("a body is not an object", self.kind()))?
+                .insert("book".to_owned(), Value::String(kinds::BOOK.to_owned()));
+        }
+        Ok(value)
+    }
+
+    fn to_value_without_book(&self) -> Result<Value, JournalError> {
         if let Some(value) = kinds::to_value(self) {
             return Ok(value);
         }
@@ -402,7 +416,18 @@ impl Body {
         }
     }
 
-    fn from_value(kind: &str, value: Value) -> Result<Self, JournalError> {
+    fn from_value(kind: &str, mut value: Value) -> Result<Self, JournalError> {
+        if kinds::names_the_book(kind) {
+            let book = value
+                .as_object_mut()
+                .and_then(|m| m.remove("book"))
+                .ok_or_else(|| {
+                    JournalError::new("a record about the book does not name it", kind)
+                })?;
+            if book != Value::String(kinds::BOOK.to_owned()) {
+                return Err(JournalError::new("a book that is not listed", book));
+            }
+        }
         if let Some(body) = kinds::from_value(kind, &value) {
             return body;
         }

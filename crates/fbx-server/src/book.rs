@@ -250,23 +250,17 @@ impl Book {
             .collect()
     }
 
+    /// Writes one balance record per changed asset of each account, by account, then BTC before
+    /// USDT (asset ids rising). `book` says whether the cause names the book: a faucet claim and a
+    /// cancel-all's immediate cancellations do not (record format 1, section 6).
     fn balances(
         &self,
         before: &BTreeMap<AccountId, Funds>,
         tx: &mut Tx,
+        book: bool,
     ) -> Result<(), WriterError> {
         for (account, old) in before {
             let new = self.engine.funds(*account);
-            if (new.usdt_available, new.usdt_reserved) != (old.usdt_available, old.usdt_reserved) {
-                tx.push(
-                    Some(*account),
-                    Body::Balance {
-                        asset: Asset::Usdt,
-                        available: new.usdt_available,
-                        reserved: new.usdt_reserved,
-                    },
-                )?;
-            }
             if (new.btc_available, new.btc_reserved) != (old.btc_available, old.btc_reserved) {
                 tx.push(
                     Some(*account),
@@ -274,6 +268,18 @@ impl Book {
                         asset: Asset::Btc,
                         available: u128::from(new.btc_available),
                         reserved: u128::from(new.btc_reserved),
+                        book,
+                    },
+                )?;
+            }
+            if (new.usdt_available, new.usdt_reserved) != (old.usdt_available, old.usdt_reserved) {
+                tx.push(
+                    Some(*account),
+                    Body::Balance {
+                        asset: Asset::Usdt,
+                        available: new.usdt_available,
+                        reserved: new.usdt_reserved,
+                        book,
                     },
                 )?;
             }
@@ -335,7 +341,7 @@ impl Book {
                     ref other => return Err(WriterError::unexpected(format!("{other:?}"))),
                 };
                 tx.push(Some(account), body)?;
-                self.balances(&before, tx)?;
+                self.balances(&before, tx, true)?;
                 Ok(answer)
             }
             Request::CancelAll(account) => {
@@ -351,7 +357,7 @@ impl Book {
                         queued: numbers(queued)?,
                     },
                 )?;
-                self.balances(&before, tx)?;
+                self.balances(&before, tx, false)?;
                 Ok(answer)
             }
         }
@@ -379,7 +385,7 @@ impl Book {
                 ],
             },
         )?;
-        self.balances(&before, tx)?;
+        self.balances(&before, tx, false)?;
         Ok(done(Reply::Done))
     }
 
@@ -424,7 +430,7 @@ impl Book {
             self.placed
                 .insert((place.account, place.client_id), position);
         }
-        self.balances(&before, tx)?;
+        self.balances(&before, tx, true)?;
         Ok(answer)
     }
 
@@ -451,7 +457,7 @@ impl Book {
             ref other => return Err(WriterError::unexpected(format!("{other:?}"))),
         };
         tx.push(Some(account), body)?;
-        self.balances(&before, tx)?;
+        self.balances(&before, tx, true)?;
         Ok(answer)
     }
 
@@ -630,7 +636,7 @@ impl Book {
                 },
             )?;
         }
-        self.balances(&before, tx)?;
+        self.balances(&before, tx, true)?;
         self.sealed = None;
         if let RecordedOutcome::Clear { price, .. } = recorded {
             self.last_clear = Some((price, tx.time));
@@ -693,7 +699,7 @@ impl Book {
                     "a final answer its record does not hold",
                 ));
             }
-            self.balances(&before, tx)?;
+            self.balances(&before, tx, true)?;
             answers.push(written);
         }
         Ok(answers)

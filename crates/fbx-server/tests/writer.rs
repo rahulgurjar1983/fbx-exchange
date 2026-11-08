@@ -620,6 +620,7 @@ async fn a_journal_with_a_balance_record_the_writer_did_not_write_is_refused_at_
             asset: Asset::Usdt,
             available: USDT_FAUCET_MICROS,
             reserved: 0,
+            book: false,
         },
     )])
     .await;
@@ -918,6 +919,7 @@ async fn records_after_a_snapshot_are_still_checked_on_replay() {
             asset: Asset::Usdt,
             available: 1,
             reserved: 0,
+            book: false,
         },
     )])
     .await;
@@ -1765,4 +1767,35 @@ async fn a_launch_with_no_listing_is_refused_at_restart() {
         .await
         .expect_err("a launch must be followed by its listing");
     assert!(e.is_replay(), "{e}");
+}
+
+#[tokio::test]
+async fn a_balance_block_goes_btc_before_usdt_and_names_the_book_of_its_cause() {
+    let w = world().await;
+    let mut writer = w.start("a").await;
+    handle(&mut writer, Request::OpenAccount(A)).await;
+    handle(&mut writer, Request::Faucet(A, 0)).await;
+    accepted(&mut writer, place(A, 1, Side::Sell, 10_000_000, 1)).await;
+    handle(&mut writer, Request::CancelAll(A)).await;
+    let balances: Vec<(Asset, bool)> = writer
+        .records()
+        .await
+        .expect("the journal")
+        .iter()
+        .filter_map(|r| match r.body {
+            Body::Balance { asset, book, .. } => Some((asset, book)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        balances,
+        vec![
+            (Asset::Btc, false),
+            (Asset::Usdt, false),
+            (Asset::Btc, true),
+            (Asset::Btc, false),
+        ],
+        "the faucet's block has no book, BTC first; the sell's block names the book; the \
+         cancel-all's block has no book"
+    );
 }
