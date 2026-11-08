@@ -2280,7 +2280,7 @@ async fn a_twins_unchanged_snapshot_object_restores_at_the_head() {
 async fn a_snapshot_whose_assets_terms_or_record_format_are_not_the_journals_is_passed_over() {
     let assets = passed_over_reason(false, |real| {
         changed(real, |v| {
-            *field(item(field(v, "assets"), 0), "scale") = int(4)
+            *field(item(field(v, "assets"), 0), "scale") = int(4);
         })
     })
     .await;
@@ -2361,14 +2361,14 @@ async fn a_snapshot_whose_digest_differs_or_that_does_not_decode_is_passed_over(
 async fn a_sealed_snapshot_whose_copies_of_the_batch_disagree_is_passed_over() {
     let sealed = passed_over_reason(true, |real| {
         changed(real, |v| {
-            *field(field(v, "book"), "sealed") = ciborium::Value::Null
+            *field(field(v, "book"), "sealed") = ciborium::Value::Null;
         })
     })
     .await;
     assert!(sealed.contains("sealed"), "{sealed}");
     let reference = passed_over_reason(true, |real| {
         changed(real, |v| {
-            *field(field(v, "book"), "reference") = int(10_000_001)
+            *field(field(v, "book"), "reference") = int(10_000_001);
         })
     })
     .await;
