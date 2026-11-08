@@ -136,7 +136,7 @@ pub(crate) fn check_format_1(body: &Body) -> Result<(), JournalError> {
         Body::OrderAccepted {
             reference: None, ..
         } => Err(JournalError::new(
-            "an accepted order without the reference in force",
+            "an accepted order without a reference",
             "null",
         )),
         Body::OrderRejected {
