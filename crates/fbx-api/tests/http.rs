@@ -569,6 +569,11 @@ async fn a_signed_place_answers_with_the_watermark_of_its_record_once_archived()
     assert_eq!(status, 200, "{balance}");
     assert_eq!(balance["usdt_reserved"], "20004000");
     assert_eq!(balance["fee_reserved"], "4000");
+    assert_eq!(
+        balance["btc_available"], "10000000",
+        "BTC in satoshis, as a decimal string like USDT (record format 1)"
+    );
+    assert_eq!(balance["btc_reserved"], "0");
     let (status, open) = s.call(&key, "GET", "/v1/orders/open", Value::Null).await;
     assert_eq!(status, 200);
     assert_eq!(open["orders"][0]["id"], v["order"]);
