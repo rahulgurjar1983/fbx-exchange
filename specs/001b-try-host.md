@@ -59,9 +59,9 @@ and `check/docker_smoke.sh` uses it unchanged; the host adds `deploy/aws/compose
 
 | Part | What | Tool |
 |---|---|---|
-| Cloud | one `t3.small` (Nitro) on Debian 13 with an instance profile that may only read ECR; an Elastic IP; a Route 53 `A` record; one security group, the only one attached, open on TCP 80 and 443 to all and 22 to the operator's address alone (IPv4, no IPv6 rule), egress open (UDP 123 to the endpoint included); one ECR repository per built service, `force_delete` on so destroy works; a monthly AWS budget at US$30 filtered to this host's tag, notifying an SNS topic whose policy lets only AWS Budgets publish and only this account subscribe (the code names no subscriber: an address is Rahul's to add, with `aws sns subscribe`) | Terraform, `deploy/aws/terraform/`; state in its own S3 bucket with versioning, encryption and every public access blocked, locked in a DynamoDB table so two applies cannot race |
+| Cloud | one `t3.small` (Nitro) on Debian 13 with an instance profile whose one inline policy may only pull from its four ECR repositories (and get the registry token); an Elastic IP; a Route 53 `A` record; one security group, the only one attached, open on TCP 80 and 443 to all and 22 to the operator's address alone (IPv4, no IPv6 rule), egress open (UDP 123 to the endpoint included); one ECR repository per built service, `force_delete` on so destroy works; a monthly AWS budget at US$30 filtered to this host's tag, notifying an SNS topic whose policy lets only AWS Budgets publish and only this account subscribe (the code names no subscriber: an address is Rahul's to add, with `aws sns subscribe`) | Terraform, `deploy/aws/terraform/`; state in its own S3 bucket with versioning, encryption and every public access blocked, locked in a DynamoDB table so two applies cannot race |
 | Host | Docker from Debian; host chrony with `server 169.254.169.123 prefer iburst minpoll 4 maxpoll 4` as its only source and `systemd-timesyncd` off; sshd with keys only and no root login; the secrets made on the host by `make-secrets.sh`, never copied off it; a systemd unit that runs the stack with `--no-build` at boot | Ansible, `deploy/aws/ansible/` |
-| The clock | the host's chrony keeps the system clock, which the server reads, on the endpoint, and the server reads that chrony's error through its monitoring port (`cmdallow` for the Docker networks alone, `172.16.0.0/12`; the security group keeps UDP 323 closed from outside; chrony answers only monitoring commands over the network). The chrony container does not run on the try host: measured on it, the container's bound ran 0.76 to 1.00 ms against the host's 0.56 to 0.60 ms, because its requests cross Docker's NAT, while the clock both measure is the host's (Records 7) | Ansible, the override |
+| The clock | the host's chrony keeps the system clock, which the server reads, on the endpoint, and the server reads that chrony's error through its monitoring port (`cmdallow` for the stack's two Docker networks alone, which the override fixes at `172.20.0.0/24` and `172.20.1.0/24`, clear of the VPC's `172.31.0.0/16`; the security group keeps UDP 323 closed from outside; chrony answers only monitoring commands over the network). The chrony container does not run on the try host: measured on it, the container's bound ran 0.76 to 1.00 ms against the host's 0.56 to 0.60 ms, because its requests cross Docker's NAT, while the clock both measure is the host's (Records 7) | Ansible, the override |
 | TLS | the front and the exchange share one network namespace, as in the local stack, but it belongs to a holder container that only sleeps (the pattern of a Kubernetes pod's pause container), so an exchange that exits and is restarted, as the server is built to, rejoins it and the front keeps serving; the front gets a site for `cert.fbatchex.com` with automatic HTTPS on internal ports 8000 and 8443 (8080 is the exchange's own loopback port in the same namespace), which the holder publishes as 80 and 443; its `/data` and `/config` are bind mounts of `/opt/fbx/caddy`, owned by the front's user, so the certificate and the ACME account survive a restart; port 80 answers the ACME challenge and redirects the rest | Caddy's own ACME, the override |
 | Images | every built service (exchange, front, minio, and chrony for the local stack) built here from one commit (the smoke's build), pushed to ECR tagged with the commit; the override names each image it runs by digest. The commit is on main, or, while its pull request is reviewed, the clean head of that branch; `play.sh` deploys only from a clean checkout of that commit, so the host's Compose files and Caddyfile come from it too | Docker |
 
@@ -106,10 +106,11 @@ does), never prints a secret, and proves, on the live host:
    `FBX_SEAL_INTERVAL_MS` is `60000`.
 6. **Clock.** The host's effective chrony configuration has exactly one source,
    `server 169.254.169.123`, and no pool, peer, refclock or leap table, no command key, no
-   `allow` or `deny`, and `cmdallow 172.16.0.0/12` alone; it is synchronised to the endpoint with
+   `allow` or `deny`, and `cmdallow` for the two Docker subnets alone, neither overlapping the
+   VPC, which are the subnets the stack's networks have; it is synchronised to the endpoint with
    leap status Normal; the exchange's settings point at it, and through the exchange's own
    `chronyc` it names that one source and refuses a configuration command (`Not authorised`);
-   `systemd-timesyncd` is not running; no chrony container runs; and the error, by the formula of
+   `systemd-timesyncd` is not running; no container of the chrony image or service runs; and the error, by the formula of
    `crates/fbx-api/src/chrony.rs`, is under 1 ms on the host and as the exchange reads it.
 7. **Seals.** From a journal head taken at the start, at least three seals follow, one minute
    apart by their scheduled times; no `seal_skipped` in that window; every `clock_sample` in it
@@ -117,23 +118,26 @@ does), never prints a secret, and proves, on the live host:
 8. **Trading.** Two keys, for two different new accounts, made on the host with
    `fbx-exchange key create` and saved owner-only on the operator's machine, each claim the
    faucet; just after a seal, so that both join one batch, one places a buy of 1 lot and the
-   other a sell that crosses it; within two intervals there is exactly one fill for each, both
-   1 lot at one price, each with a fee of 0.004 USDT (both aggressive, rule 7); the buyer then
+   other a sell that crosses it; within two intervals there is exactly one fill for each, each for
+   the order that account placed, and the batch's outcome trades exactly 1 lot, so the two
+   orders crossed each other (if anyone else's orders traded in that batch, the check fails and
+   says to run it again when the book is quiet); both fills are 1 lot at one price, each with a fee of 0.004 USDT (both aggressive, rule 7); the buyer then
    holds the faucet credit plus 10,000 satoshis and less the price and the fee, the seller the
    reverse, nothing reserved; then both keys are revoked and the next request with each is
    refused.
 9. **Access.** The instance has one security group with exactly three ingress rules: 80 and
    443 from anywhere and 22 from the operator's address, which must be one IPv4 address, and
    nothing IPv6, by prefix list or by group; instance metadata needs tokens, with a hop limit
-   of 1; the instance's role holds only `AmazonEC2ContainerRegistryReadOnly` and no inline
-   policy; `sshd -T` says no passwords, no keyboard-interactive, keys yes and no root login; the
+   of 1; the instance's role holds no managed policy and one inline policy, which grants the
+   registry token and pulls from the four repositories alone; `sshd -T` says no passwords, no keyboard-interactive, keys yes and no root login; the
    holder, the front and the exchange run unprivileged, with every capability dropped and none
-   added, read-only, with `no-new-privileges`, the holder and the front as `65532:65532`, and the
+   added, read-only, with `no-new-privileges`, the holder and the front as `65532:65532` and the exchange as the host's `fbx` user (not
+   root), and the
    holder sleeping and publishing exactly 80 and 443.
 10. **No secret leaked.** No value from the host's secrets directory appears in any version of
-    the Terraform state, the repository's history, index or tree, or the playbook's output; the
-    state bucket is the one Terraform's backend names, keeps versions, blocks public access and
-    is encrypted.
+    the Terraform state, the repository's history, index or tree, or any run's playbook log (`play.sh` keeps one
+    per run, owner-only); the state bucket is the one Terraform's backend names, keeps versions,
+    blocks public access and is encrypted with AES256 and a bucket key, as `state-bucket.sh` sets.
 
 ## 3. Trading by hand
 
@@ -149,7 +153,8 @@ refuses a key file others can read.
 
 About US$22 a month: the `t3.small` (about US$19), 20 GB of gp3 (about US$2), the Elastic IP
 while attached, ECR storage and Route 53 queries (cents). The budget notifies its SNS topic at US$30.
-`terraform destroy` removes all of it except the state bucket.
+`terraform destroy` removes all of it except the state bucket and its lock table, which
+`state-bucket.sh` made.
 
 ## Open
 
