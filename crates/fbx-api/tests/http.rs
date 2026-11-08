@@ -23,6 +23,7 @@ use rand::RngExt;
 use serde_json::{Value, json};
 use tokio_postgres::{Client, NoTls};
 
+const TEST_CLOCK_ERROR_NS: u64 = 1_000;
 const G1: Generation = Generation::new(0x6f1c_3e2a_9b8d_4f7e_0a1b_2c3d_4e5f_6071);
 const A: AccountId = AccountId::new(1);
 const B: AccountId = AccountId::new(2);
@@ -389,7 +390,7 @@ async fn serve_with<C: Clock + Send + Sync + 'static>(
         .await
         .expect("the lease is free");
     let start = now_micros();
-    let writer = Writer::start(db, p.store.clone(), G1, start)
+    let writer = Writer::start(db, p.store.clone(), G1, start, TEST_CLOCK_ERROR_NS)
         .await
         .expect("start");
     let generation = format!("{:032x}", writer.head().generation().get());
@@ -937,7 +938,7 @@ async fn recovered() -> Recovered {
     let db = JournalDb::connect(&p.journal_url, "first", LEASE)
         .await
         .expect("the lease is free");
-    let mut first = Writer::start(db, p.store.clone(), G1, now_micros())
+    let mut first = Writer::start(db, p.store.clone(), G1, now_micros(), TEST_CLOCK_ERROR_NS)
         .await
         .expect("start");
     first
@@ -1456,7 +1457,7 @@ async fn markets_states_the_acknowledged_position_before_the_first_step() {
     let db = JournalDb::connect(&p.journal_url, "first", LEASE)
         .await
         .expect("the lease is free");
-    let mut first = Writer::start(db, p.store.clone(), G1, now_micros())
+    let mut first = Writer::start(db, p.store.clone(), G1, now_micros(), TEST_CLOCK_ERROR_NS)
         .await
         .expect("start");
     first
@@ -1472,7 +1473,7 @@ async fn markets_states_the_acknowledged_position_before_the_first_step() {
     let db = JournalDb::connect(&p.journal_url, "second", LEASE)
         .await
         .expect("the lease is free");
-    let mut second = Writer::start(db, p.store.clone(), G1, now_micros())
+    let mut second = Writer::start(db, p.store.clone(), G1, now_micros(), TEST_CLOCK_ERROR_NS)
         .await
         .expect("start");
     second

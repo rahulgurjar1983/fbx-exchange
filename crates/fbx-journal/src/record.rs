@@ -232,6 +232,9 @@ pub enum Body {
         outcome: RecordedOutcome,
         /// `D(p)` and `S(p)` at every candidate price.
         curves: Vec<(Price, Lots, Lots)>,
+        /// The error bound of the clock reading that stamped this record's time, in nanoseconds,
+        /// from 0 to 2^53 - 1; 2^53 - 1 when the clock had none (Records 7).
+        clock_error_ns: u64,
     },
     /// An order filled; this record's position is the transaction id.
     Fill {

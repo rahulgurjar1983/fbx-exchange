@@ -624,7 +624,9 @@ async fn run() -> Result<(), String> {
         return Err("the clock lost its trust while the lease was taken".to_owned());
     }
     let generation = Generation::new(rand::rng().random());
-    let writer = Writer::start(db, store, generation, clock.now())
+    let (now, health) = clock.reading();
+    let error_ns = health.outcome_error_ns();
+    let writer = Writer::start(db, store, generation, now, error_ns)
         .await
         .map_err(|e| format!("the writer: {e}"))?;
     let app = App::start(

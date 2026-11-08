@@ -22,6 +22,7 @@ use fbx_server::{Request, Writer};
 use rand::RngExt;
 use tokio_postgres::{Client, NoTls};
 
+const TEST_CLOCK_ERROR_NS: u64 = 1_000;
 const G1: Generation = Generation::new(0x6f1c_3e2a_9b8d_4f7e_0a1b_2c3d_4e5f_6072);
 const T0: u64 = 1_793_836_800_000_000;
 const SECOND: u64 = 1_000_000;
@@ -143,7 +144,7 @@ async fn writer_with(w: &World, at: u64, lease: Duration) -> Writer {
         .expect("the lease is free")
         .traced(w.trace.clone());
     let store = SegmentStore::new(w.s3.clone(), &w.bucket).traced(w.trace.clone());
-    Writer::start(db, store, G1, UtcMicros::new(at))
+    Writer::start(db, store, G1, UtcMicros::new(at), TEST_CLOCK_ERROR_NS)
         .await
         .expect("start")
 }

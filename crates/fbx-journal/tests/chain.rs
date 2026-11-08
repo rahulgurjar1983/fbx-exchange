@@ -292,6 +292,30 @@ fn a_fee_release_gives_back_from_1_to_2_pow_53_less_1_and_names_no_asset() {
 }
 
 #[test]
+fn an_outcome_carries_its_clock_s_error_from_0_to_2_pow_53_less_1() {
+    let l = lines()
+        .into_iter()
+        .find(|l| l.line.contains("\"clock_error_ns\":120000"))
+        .expect("an outcome line")
+        .line;
+    let at = |e: &str| {
+        l.replacen(
+            "\"clock_error_ns\":120000",
+            &format!("\"clock_error_ns\":{e}"),
+            1,
+        )
+    };
+    for taken in ["0", "1000000", "9007199254740991"] {
+        Record::parse_line(&at(taken)).expect(taken);
+    }
+    for refused in ["-1", "9007199254740992", "\"120000\"", "null", "1.5"] {
+        Record::parse_line(&at(refused)).expect_err(refused);
+    }
+    Record::parse_line(&l.replacen("\"clock_error_ns\":120000,", "", 1))
+        .expect_err("no clock error");
+}
+
+#[test]
 fn the_faucet_credits_exactly_format_1_s_amounts() {
     let l = lines()
         .into_iter()
@@ -419,6 +443,7 @@ fn an_outcome_whose_totals_pass_json_numbers_round_trips_as_decimal_strings() {
                     volume: big,
                 },
                 curves: vec![(Price::new(10_000_000), big, Lots::new(u64::MAX))],
+                clock_error_ns: 0,
             },
         )
         .expect("any total the engine can reach can be written");
@@ -1124,6 +1149,7 @@ fn after_the_seal(
                 (p(10_000_000), Lots::new(10), Lots::new(4)),
                 (p(10_500_000), Lots::new(10), Lots::new(4)),
             ],
+            clock_error_ns: 120_000,
         },
         Body::Fill {
             order: buy,
@@ -1176,11 +1202,13 @@ fn after_the_seal(
             batch: later(20),
             outcome: RecordedOutcome::Hold(HoldReason::Collar),
             curves: vec![],
+            clock_error_ns: 2_000_000,
         },
         Body::Outcome {
             batch: later(40),
             outcome: RecordedOutcome::NoTrade,
             curves: vec![(p(9_900_000), Lots::new(0), Lots::new(3))],
+            clock_error_ns: (1 << 53) - 1,
         },
     ]
 }

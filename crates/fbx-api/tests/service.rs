@@ -19,6 +19,7 @@ use fbx_server::{Request, Writer};
 use rand::RngExt;
 use tokio_postgres::{Client, NoTls};
 
+const TEST_CLOCK_ERROR_NS: u64 = 1_000;
 const G1: Generation = Generation::new(0x6f1c_3e2a_9b8d_4f7e_0a1b_2c3d_4e5f_6071);
 const T0: u64 = 1_793_836_800_000_000;
 const SECOND: u64 = 1_000_000;
@@ -145,7 +146,7 @@ async fn run_with(w: &World, start: u64, seal_interval: Duration) -> Run {
         .await
         .expect("the lease is free");
     let store = SegmentStore::new(w.s3.clone(), &w.bucket);
-    let writer = Writer::start(db, store, G1, UtcMicros::new(start))
+    let writer = Writer::start(db, store, G1, UtcMicros::new(start), TEST_CLOCK_ERROR_NS)
         .await
         .expect("start");
     let clock = Arc::new(ManualClock::new(UtcMicros::new(start), HEALTHY));
@@ -616,7 +617,7 @@ async fn start_at(w: &World, at: u64, seal_interval: Duration, health: ClockHeal
         .await
         .expect("the lease is free");
     let store = SegmentStore::new(w.s3.clone(), &w.bucket);
-    let writer = Writer::start(db, store, G1, UtcMicros::new(at))
+    let writer = Writer::start(db, store, G1, UtcMicros::new(at), TEST_CLOCK_ERROR_NS)
         .await
         .expect("start");
     let clock = Arc::new(ManualClock::new(UtcMicros::new(at), health));
@@ -1003,11 +1004,17 @@ async fn a_time_exactly_five_seconds_after_an_unarchived_record_is_not_yet_in_th
 struct FlipClock {
     inner: Arc<ManualClock>,
     healthy_reads: AtomicUsize,
+    then: ClockHealth,
+    back_ns: u64,
 }
 
 impl Clock for FlipClock {
     fn now(&self) -> UtcMicros {
-        self.inner.now()
+        let now = self.inner.now();
+        if self.healthy_reads.load(Ordering::SeqCst) == 0 {
+            return UtcMicros::new(now.get() - self.back_ns / 1_000);
+        }
+        now
     }
 
     fn monotonic(&self) -> Duration {
@@ -1017,11 +1024,91 @@ impl Clock for FlipClock {
     fn health(&self) -> ClockHealth {
         let left = self.healthy_reads.load(Ordering::SeqCst);
         if left == 0 {
-            return UNSYNCED;
+            return self.then;
         }
         self.healthy_reads.store(left - 1, Ordering::SeqCst);
         self.inner.health()
     }
+}
+
+async fn outcome_errors_after_a_flip(then: ClockHealth, back_ns: u64) -> Vec<u64> {
+    let w = world(true).await;
+    let db = JournalDb::connect(&w.writer_url, "service", LEASE)
+        .await
+        .expect("the lease is free");
+    let store = SegmentStore::new(w.s3.clone(), &w.bucket);
+    let writer = Writer::start(
+        db,
+        store,
+        G1,
+        UtcMicros::new(T0 + SECOND),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("start");
+    let inner = Arc::new(ManualClock::new(UtcMicros::new(T0 + SECOND), HEALTHY));
+    let clock = FlipClock {
+        inner: Arc::clone(&inner),
+        healthy_reads: AtomicUsize::new(2),
+        then,
+        back_ns,
+    };
+    let feed = FixedFeed::new(Some(Quote {
+        mid: Price::new(10_000_000),
+        time: UtcMicros::new(T0 + SECOND),
+    }));
+    let mut service = Service::new(
+        writer,
+        clock,
+        feed,
+        ServiceConfig {
+            seal_interval: Duration::from_mins(1),
+        },
+    );
+    service.step().await.expect("step");
+    inner.advance(Duration::from_mins(1));
+    service.step().await.expect("step");
+    service
+        .writer()
+        .records()
+        .await
+        .expect("records")
+        .into_iter()
+        .filter_map(|rec| match rec.body {
+            Body::Outcome { clock_error_ns, .. } => Some(clock_error_ns),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn an_outcome_read_on_an_unsynchronised_clock_carries_no_bound() {
+    assert_eq!(
+        outcome_errors_after_a_flip(UNSYNCED, 0).await,
+        vec![(1 << 53) - 1]
+    );
+}
+
+#[tokio::test]
+async fn an_outcome_read_with_a_2_ms_error_carries_2_000_000() {
+    let two_ms = ClockHealth {
+        offset_ns: 0,
+        error_ns: 2_000_000,
+        synced: true,
+    };
+    assert_eq!(
+        outcome_errors_after_a_flip(two_ms, 0).await,
+        vec![2_000_000]
+    );
+}
+
+#[tokio::test]
+async fn an_outcome_stamped_by_the_seal_s_reading_carries_that_reading_s_error() {
+    assert_eq!(
+        outcome_errors_after_a_flip(UNSYNCED, 1_000_000).await,
+        vec![HEALTHY.error_ns],
+        "the clock stepped back, so the seal's later time stamps the outcome, with its bound"
+    );
 }
 
 #[tokio::test]
@@ -1031,13 +1118,21 @@ async fn a_fault_that_starts_during_a_catch_up_skips_the_latest_time() {
         .await
         .expect("the lease is free");
     let store = SegmentStore::new(w.s3.clone(), &w.bucket);
-    let writer = Writer::start(db, store, G1, UtcMicros::new(T0 + SECOND))
-        .await
-        .expect("start");
+    let writer = Writer::start(
+        db,
+        store,
+        G1,
+        UtcMicros::new(T0 + SECOND),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("start");
     let inner = Arc::new(ManualClock::new(UtcMicros::new(T0 + SECOND), HEALTHY));
     let clock = FlipClock {
         inner: Arc::clone(&inner),
         healthy_reads: AtomicUsize::new(2),
+        then: UNSYNCED,
+        back_ns: 0,
     };
     let feed = FixedFeed::new(Some(Quote {
         mid: Price::new(10_000_000),
@@ -1098,13 +1193,21 @@ async fn a_fault_that_starts_between_the_seal_and_the_outcome_is_journaled_befor
         .await
         .expect("the lease is free");
     let store = SegmentStore::new(w.s3.clone(), &w.bucket);
-    let writer = Writer::start(db, store, G1, UtcMicros::new(T0 + SECOND))
-        .await
-        .expect("start");
+    let writer = Writer::start(
+        db,
+        store,
+        G1,
+        UtcMicros::new(T0 + SECOND),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("start");
     let inner = Arc::new(ManualClock::new(UtcMicros::new(T0 + SECOND), HEALTHY));
     let clock = FlipClock {
         inner: Arc::clone(&inner),
         healthy_reads: AtomicUsize::new(2),
+        then: UNSYNCED,
+        back_ns: 0,
     };
     let feed = FixedFeed::new(Some(Quote {
         mid: Price::new(10_000_000),
@@ -1144,6 +1247,11 @@ async fn a_fault_that_starts_between_the_seal_and_the_outcome_is_journaled_befor
         }),
         "the fault read for the outcome's time is journaled before it: {:?}",
         &bodies[seal..=outcome]
+    );
+    assert!(
+        matches!(bodies[outcome], Body::Outcome { clock_error_ns, .. } if clock_error_ns == (1 << 53) - 1),
+        "the outcome read on an unsynchronised clock carries no bound: {:?}",
+        bodies[outcome]
     );
 }
 
@@ -1196,9 +1304,15 @@ async fn ticking(
         .await
         .expect("the lease is free");
     let store = SegmentStore::new(w.s3.clone(), &w.bucket);
-    let writer = Writer::start(db, store, G1, UtcMicros::new(T0 + SECOND))
-        .await
-        .expect("start");
+    let writer = Writer::start(
+        db,
+        store,
+        G1,
+        UtcMicros::new(T0 + SECOND),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("start");
     let inner = Arc::new(ManualClock::new(UtcMicros::new(T0 + SECOND), HEALTHY));
     let feed = Arc::new(FixedFeed::new(Some(Quote {
         mid: Price::new(10_000_000),
@@ -1327,7 +1441,7 @@ async fn a_journal_launched_on_an_untrusted_clock_is_scheduled_from_the_first_tr
         .expect("the lease is free");
     let store = SegmentStore::new(w.s3.clone(), &w.bucket);
     let fast = T0 + 20 * MINUTE + SECOND;
-    let writer = Writer::start(db, store, G1, UtcMicros::new(fast))
+    let writer = Writer::start(db, store, G1, UtcMicros::new(fast), TEST_CLOCK_ERROR_NS)
         .await
         .expect("start");
     let clock = Arc::new(ManualClock::new(UtcMicros::new(fast), UNSYNCED));
@@ -1573,9 +1687,15 @@ async fn a_request_whose_seal_archive_stalls_past_5_seconds_is_refused_as_record
         .await
         .expect("the lease is free");
     let start = UtcMicros::new(now_micros());
-    let writer = Writer::start(db, SegmentStore::new(s3, &w.bucket), G1, start)
-        .await
-        .expect("start");
+    let writer = Writer::start(
+        db,
+        SegmentStore::new(s3, &w.bucket),
+        G1,
+        start,
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("start");
     let feed = Arc::new(FixedFeed::new(Some(Quote {
         mid: Price::new(10_000_000),
         time: start,
@@ -1642,9 +1762,15 @@ async fn a_request_whose_seal_archive_outlasts_the_interval_waits_for_the_next_b
         .await
         .expect("the lease is free");
     let start = UtcMicros::new(now_micros());
-    let writer = Writer::start(db, SegmentStore::new(s3, &w.bucket), G1, start)
-        .await
-        .expect("start");
+    let writer = Writer::start(
+        db,
+        SegmentStore::new(s3, &w.bucket),
+        G1,
+        start,
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("start");
     let feed = Arc::new(FixedFeed::new(Some(Quote {
         mid: Price::new(10_000_000),
         time: start,
@@ -1707,9 +1833,15 @@ async fn a_restart_that_settles_a_sealed_batch_is_not_a_records_outage() {
         .await
         .expect("the lease is free");
     let store = SegmentStore::new(w.s3.clone(), &w.bucket);
-    let mut first = Writer::start(db, store, G1, UtcMicros::new(T0 + SECOND))
-        .await
-        .expect("start");
+    let mut first = Writer::start(
+        db,
+        store,
+        G1,
+        UtcMicros::new(T0 + SECOND),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("start");
     first
         .handle(Request::OpenAccount(A), UtcMicros::new(T0 + SECOND), None)
         .await
@@ -1846,6 +1978,7 @@ async fn a_records_outage_ends_when_its_oldest_record_is_put_not_when_the_archiv
         SegmentStore::new(s3, &w.bucket),
         G1,
         UtcMicros::new(start),
+        TEST_CLOCK_ERROR_NS,
     )
     .await
     .expect("start");
@@ -1913,9 +2046,15 @@ async fn a_clock_that_reports_a_time_no_record_can_hold_keeps_the_service_runnin
         .await
         .expect("the lease is free");
     let store = SegmentStore::new(w.s3.clone(), &w.bucket);
-    let writer = Writer::start(db, store, G1, UtcMicros::new(T0 + SECOND))
-        .await
-        .expect("start");
+    let writer = Writer::start(
+        db,
+        store,
+        G1,
+        UtcMicros::new(T0 + SECOND),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("start");
     let clock = Arc::new(ManualClock::new(UtcMicros::new(u64::MAX), UNSYNCED));
     let mut service = Service::new(
         writer,
@@ -1976,9 +2115,15 @@ async fn a_seal_takes_only_a_reference_good_at_the_time_it_is_recorded() {
         .await
         .expect("the lease is free");
     let store = SegmentStore::new(w.s3.clone(), &w.bucket);
-    let writer = Writer::start(db, store, G1, UtcMicros::new(T0 + SECOND))
-        .await
-        .expect("start");
+    let writer = Writer::start(
+        db,
+        store,
+        G1,
+        UtcMicros::new(T0 + SECOND),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("start");
     let inner = Arc::new(ManualClock::new(UtcMicros::new(T0 + SECOND), HEALTHY));
     let clock = Arc::new(BackClock {
         inner: Arc::clone(&inner),
@@ -2083,9 +2228,15 @@ async fn a_seal_decides_on_a_clock_reading_taken_for_it() {
         .await
         .expect("the lease is free");
     let store = SegmentStore::new(w.s3.clone(), &w.bucket);
-    let writer = Writer::start(db, store, G1, UtcMicros::new(T0 + SECOND))
-        .await
-        .expect("start");
+    let writer = Writer::start(
+        db,
+        store,
+        G1,
+        UtcMicros::new(T0 + SECOND),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("start");
     let inner = Arc::new(ManualClock::new(UtcMicros::new(T0 + SECOND), HEALTHY));
     let feed = FixedFeed::new(Some(Quote {
         mid: Price::new(10_000_000),
@@ -2117,5 +2268,56 @@ async fn a_seal_decides_on_a_clock_reading_taken_for_it() {
         skips(&bodies),
         vec![(T0 + MINUTE, SkipReason::Clock)],
         "the reading the seal took found the clock unsynchronised"
+    );
+}
+
+#[tokio::test]
+async fn an_outcome_carries_the_error_of_the_reading_that_stamped_it() {
+    let w = world(true).await;
+    let mut r = run(&w, T0 + SECOND).await;
+    r.advance(Duration::from_mins(1)).await;
+    let errors: Vec<u64> = r
+        .bodies()
+        .await
+        .iter()
+        .filter_map(|b| match b {
+            Body::Outcome { clock_error_ns, .. } => Some(*clock_error_ns),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        errors,
+        vec![HEALTHY.error_ns],
+        "a trusted reading carries its bound"
+    );
+}
+
+#[test]
+fn an_outcome_s_clock_error_is_the_reading_s_bound_or_none() {
+    let synced = |error_ns| ClockHealth {
+        offset_ns: 0,
+        error_ns,
+        synced: true,
+    };
+    assert_eq!(synced(120_000).outcome_error_ns(), 120_000);
+    assert_eq!(
+        synced(2_000_000).outcome_error_ns(),
+        2_000_000,
+        "an error above 1 ms is reported as it is"
+    );
+    assert_eq!(
+        synced(u64::MAX).outcome_error_ns(),
+        (1 << 53) - 1,
+        "clamped to what a record can hold"
+    );
+    let unsynced = ClockHealth {
+        offset_ns: 0,
+        error_ns: 5,
+        synced: false,
+    };
+    assert_eq!(
+        unsynced.outcome_error_ns(),
+        (1 << 53) - 1,
+        "an unsynchronised clock has no bound"
     );
 }

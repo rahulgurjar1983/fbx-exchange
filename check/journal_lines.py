@@ -73,6 +73,9 @@ def main():
             checks["the listing comes right after the launch"] = record["seq"] == 2 and launches.get(record["gen"]) == 1
         if record["kind"] == "launch":
             launches[record["gen"]] = record["seq"]
+        if record["kind"] == "outcome":
+            e = record["body"].get("clock_error_ns")
+            checks["an outcome carries its clock's error, 0 to 2^53 - 1 (Records 7)"] = type(e) is int and 0 <= e <= LIMIT
         if record["kind"] == "faucet_credit":
             checks["the faucet credits 0.1 BTC in satoshis and 10,000 USDT (record format 1, section 6)"] = record["body"]["credits"] == [
                 {"amount": "10000000", "asset": "BTC"},

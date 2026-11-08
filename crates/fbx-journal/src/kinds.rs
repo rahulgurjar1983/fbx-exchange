@@ -216,6 +216,7 @@ pub(crate) fn to_value(body: &Body) -> Option<Value> {
             batch,
             outcome,
             curves,
+            clock_error_ns,
         } => {
             let (result, price, volume, reason) = match outcome {
                 RecordedOutcome::Clear { price, volume } => (
@@ -237,6 +238,7 @@ pub(crate) fn to_value(body: &Body) -> Option<Value> {
             json!({
                 "batch_gen": format!("{:032x}", batch.generation().get()),
                 "batch_seq": batch.seq(),
+                "clock_error_ns": clock_error_ns,
                 "result": result,
                 "price": price,
                 "volume": volume,
@@ -541,6 +543,7 @@ fn outcome(value: &Value) -> Result<Body, JournalError> {
         &[
             "batch_gen",
             "batch_seq",
+            "clock_error_ns",
             "curves",
             "price",
             "reason",
@@ -599,6 +602,7 @@ fn outcome(value: &Value) -> Result<Body, JournalError> {
         ),
         outcome,
         curves,
+        clock_error_ns: number(f, "clock_error_ns")?,
     })
 }
 
