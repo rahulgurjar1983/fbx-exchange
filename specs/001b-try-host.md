@@ -2,9 +2,7 @@
 
 Status: draft. Slice 1 of spec 1's certification environment (Done when, item 8). It lets a person
 trade by hand on a server whose clock meets spec 1 Records 7, before the web page and the full
-environment exist. It changes no market rule. Section 1 lands first; section 2's files
-(`deploy/aws/`, `check/try_host.py`) and section 3's `check/fbx_request.py` and its self-test land with the try
-host's own pull request, and their checks run from then.
+environment exist. It changes no market rule. Section 1 landed with fbx-exchange #38; sections 2 and 3 land with #39.
 
 ## Why
 
