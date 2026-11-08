@@ -109,7 +109,7 @@ def answers_again(host, what):
             status, _ = fbx_request.call(f"https://{host}", "GET", "/v1/markets")
         except OSError:
             status = None
-        if status == 200:
+        if status == 200 and time.monotonic() <= deadline:
             return
         if time.monotonic() > deadline:
             fail(f"after {what}, /v1/markets answered {status} for 90 s")
@@ -463,6 +463,9 @@ def no_secret_leaked(host):
     logs = sorted(CONFIG.glob("try-host-ansible-*.log"))
     if not logs:
         fail(f"no playbook log in {CONFIG}: run the playbook through deploy/aws/play.sh")
+    shared = [l.name for l in logs if l.stat().st_mode & 0o077]
+    if shared:
+        fail(f"playbook logs others can read: {shared}")
     text = "".join(versions) + history + staged + tree + "".join(l.read_text(errors="replace") for l in logs)
     scan = "sudo python3 -I -c 'import pathlib,sys; t=sys.stdin.read(); v={x.split(\"=\",1)[-1].strip() for f in pathlib.Path(\"/opt/fbx/state/secrets\").iterdir() if f.is_file() for x in f.read_text().splitlines()}; v={x for x in v if len(x)>=16}; print(len(v), sum(x in t for x in v))'"
     count, hits = ssh(host, scan, text.encode()).split()
