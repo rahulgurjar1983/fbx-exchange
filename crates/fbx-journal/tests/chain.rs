@@ -310,7 +310,7 @@ fn a_btc_balance_is_whole_lots_when_written_and_when_read() {
     use fbx_journal::Asset;
     let l = lines()
         .into_iter()
-        .find(|l| l.line.contains("\"asset\":\"BTC\""))
+        .find(|l| l.line.contains("\"kind\":\"balance\"") && l.line.contains("\"asset\":\"BTC\""))
         .expect("a BTC balance line")
         .line;
     let record = Record::parse_line(&l).expect("a whole-lot balance parses");
