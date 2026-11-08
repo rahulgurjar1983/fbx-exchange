@@ -53,7 +53,8 @@ pub struct AppConfig {
     pub peer_requests_per_second: u32,
     /// The one hop whose `X-Forwarded-For` names the client.
     pub trusted_hop: TrustedHop,
-    /// Whether `POST /v1/faucet` exists: in certification only (spec 1 rule 16).
+    /// Whether `POST /v1/faucet` exists: outside production (spec 1 rule 16). A claim opens its
+    /// account first if it is not open (spec 1b, section 1).
     pub faucet: bool,
 }
 
@@ -1176,6 +1177,12 @@ async fn faucet(
         Ok(a) => a,
         Err(e) => return st.error(e),
     };
+    if let Err(e) = st.gate() {
+        return st.error(e);
+    }
+    if let Err(r) = st.write(Request::OpenAccount(account)).await {
+        return st.error(r.into());
+    }
     let micros = now_millis().saturating_mul(1_000);
     let day = u32::try_from(micros.checked_div(DAY_MICROS).unwrap_or(0)).unwrap_or(u32::MAX);
     write(&st, Ok(Request::Faucet(account, day))).await

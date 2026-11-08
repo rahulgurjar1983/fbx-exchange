@@ -189,6 +189,32 @@ impl Keys {
         scope: Scope,
         ranges: &[IpNet],
     ) -> Result<([u8; 16], [u8; 32]), KeyError> {
+        self.insert(account, scope, ranges, KeyState::Creating)
+            .await
+    }
+
+    /// Makes a key already `active`, in one statement, for `fbx-exchange key` outside
+    /// production, where no creation record comes first (spec 1b, section 1).
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error.
+    pub async fn create_active(
+        &self,
+        account: AccountId,
+        scope: Scope,
+        ranges: &[IpNet],
+    ) -> Result<([u8; 16], [u8; 32]), KeyError> {
+        self.insert(account, scope, ranges, KeyState::Active).await
+    }
+
+    async fn insert(
+        &self,
+        account: AccountId,
+        scope: Scope,
+        ranges: &[IpNet],
+        state: KeyState,
+    ) -> Result<([u8; 16], [u8; 32]), KeyError> {
         let mut id = [0u8; 16];
         let mut secret = [0u8; 32];
         let mut data_key = [0u8; 32];
@@ -201,7 +227,7 @@ impl Keys {
         self.client
             .execute(
                 "INSERT INTO api_key (id, account, scope, ranges, wrap_nonce, wrapped_key, \
-                 secret_nonce, secret, state) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'creating')",
+                 secret_nonce, secret, state) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
                 &[
                     &id.as_slice(),
                     &account.get().to_be_bytes().as_slice(),
@@ -211,6 +237,11 @@ impl Keys {
                     &wrapped,
                     &secret_nonce.as_slice(),
                     &sealed,
+                    &if state == KeyState::Active {
+                        "active"
+                    } else {
+                        "creating"
+                    },
                 ],
             )
             .await?;
