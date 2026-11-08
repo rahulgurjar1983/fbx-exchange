@@ -1393,7 +1393,37 @@ mod tests {
 
     use serde_json::json;
 
-    use super::{Buckets, Gate, MAX_JSON_INT, gate_answer, number, take};
+    use fbx_core::AccountId;
+    use fbx_server::Request;
+    use tokio::sync::mpsc;
+
+    use super::{
+        Buckets, Command, Fail, Gate, MAX_JSON_INT, Refusal, gate_answer, number, open_then, take,
+    };
+
+    #[tokio::test]
+    async fn a_refused_open_queues_no_claim() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let looped = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            while let Some(command) = rx.recv().await {
+                if let Command::Write { request, reply } = command {
+                    seen.push(matches!(request, Request::OpenAccount(_)));
+                    let _ = reply.send(Err(Fail::Refused(Refusal::Opening)));
+                }
+            }
+            seen
+        });
+        let account = AccountId::new(7);
+        let answer = open_then(&tx, account, Request::Faucet(account, 1)).await;
+        assert!(matches!(answer, Err(Fail::Refused(Refusal::Opening))));
+        drop(tx);
+        assert_eq!(
+            looped.await.expect("the loop ends"),
+            vec![true],
+            "only the open was queued; the claim waits for the open's answer"
+        );
+    }
 
     #[test]
     fn an_open_gate_with_a_fresh_beat_is_stopped_once_the_lease_has_run_out() {

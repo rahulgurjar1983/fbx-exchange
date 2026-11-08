@@ -1723,6 +1723,14 @@ async fn a_key_the_command_makes_claims_the_faucet_and_its_secret_is_shown_once_
     );
     let account = line["account"].as_str().expect("an account");
     assert!(account.len() == 32 && account.bytes().all(|b| b.is_ascii_hexdigit()));
+    let utc_day = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("after 1970")
+            .as_secs()
+            / 86_400
+    };
+    let first_day = utc_day();
     let (status, v) = signed(x.addr, &key, 1, ("POST", "/v1/faucet", "")).await;
     assert_eq!(
         status, 200,
@@ -1731,10 +1739,16 @@ async fn a_key_the_command_makes_claims_the_faucet_and_its_secret_is_shown_once_
     let (status, v) = signed(x.addr, &key, 2, ("POST", "/v1/orders", ORDER)).await;
     assert_eq!(status, 200, "a trade key places: {v}");
     let (status, v) = signed(x.addr, &key, 3, ("POST", "/v1/faucet", "")).await;
-    assert!(
-        (status, v["code"].as_str()) == (409, Some("faucet_used")) || status == 200,
-        "a second claim is refused the same UTC day, or credited on a new one: {status} {v}"
-    );
+    let same_day = utc_day() == first_day;
+    if same_day {
+        assert_eq!(
+            (status, v["code"].as_str()),
+            (409, Some("faucet_used")),
+            "a second claim the same UTC day: {v}"
+        );
+    } else {
+        assert_eq!(status, 200, "a claim on a new UTC day: {v}");
+    }
     let account_id = u128::from_str_radix(account, 16).expect("hex");
     let records = x.records().await;
     let mine: Vec<&Body> = records
@@ -1752,6 +1766,13 @@ async fn a_key_the_command_makes_claims_the_faucet_and_its_secret_is_shown_once_
             .count(),
         1,
         "a second claim opens nothing: {mine:?}"
+    );
+    assert_eq!(
+        mine.iter()
+            .filter(|b| matches!(b, Body::FaucetCredit { .. }))
+            .count(),
+        if same_day { 1 } else { 2 },
+        "one credit a UTC day: {mine:?}"
     );
     let rows: i64 = connect(&setting(&x, "FBX_KEYS_URL"))
         .await
@@ -1905,7 +1926,7 @@ const UNREACHABLE: &str = "postgres://fbx@127.0.0.1:1/nothing";
 async fn the_key_command_refuses_a_bad_argument_by_name_before_it_connects() {
     let (_keys_url, _dir, master) = bare_key_store().await;
     let master = master.display().to_string();
-    let cases: [(&[&str], &str); 12] = [
+    let cases: [(&[&str], &str); 14] = [
         (&["create", "--account", "xyz", "--scope", "trade"], "xyz"),
         (
             &[
@@ -1959,6 +1980,20 @@ async fn the_key_command_refuses_a_bad_argument_by_name_before_it_connects() {
         (&["revoke", "nothex"], "nothex"),
         (&["revoke"], "key id"),
         (
+            &[
+                "create",
+                "--account",
+                " 0123456789abcdef0123456789abcdef",
+                "--scope",
+                "trade",
+            ],
+            " 0123456789abcdef0123456789abcdef",
+        ),
+        (
+            &["revoke", "0123456789abcdef0123456789abcdef "],
+            "0123456789abcdef0123456789abcdef ",
+        ),
+        (
             &["revoke", "0123456789abcdef0123456789abcdef", "extra"],
             "extra",
         ),
@@ -1977,4 +2012,33 @@ async fn the_key_command_refuses_a_bad_argument_by_name_before_it_connects() {
             stderr(&out)
         );
     }
+}
+
+#[tokio::test]
+async fn revoking_a_key_that_is_not_there_is_refused_by_name() {
+    let (keys_url, _dir, master) = bare_key_store().await;
+    let master = master.display().to_string();
+    let made = key_command(
+        &keys_url,
+        &master,
+        "local",
+        &["create", "--account", "new", "--scope", "trade"],
+    )
+    .await;
+    assert!(made.status.success(), "{}", stderr(&made));
+    let absent = "0123456789abcdef0123456789abcdef";
+    let out = key_command(&keys_url, &master, "local", &["revoke", absent]).await;
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains(&format!("no key {absent}")),
+        "{}",
+        stderr(&out)
+    );
+    let active: i64 = connect(&keys_url)
+        .await
+        .query_one("SELECT count(*) FROM api_key WHERE state = 'active'", &[])
+        .await
+        .expect("the key store")
+        .get(0);
+    assert_eq!(active, 1, "the other key is untouched");
 }
