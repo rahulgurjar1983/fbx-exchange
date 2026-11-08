@@ -317,8 +317,20 @@ def yaml_files(patterns):
 def load_yaml(path):
     import yaml
 
+    class ComposeLoader(yaml.SafeLoader):
+        pass
+
+    def untagged(loader, node):
+        if isinstance(node, yaml.MappingNode):
+            return loader.construct_mapping(node, deep=True)
+        if isinstance(node, yaml.SequenceNode):
+            return loader.construct_sequence(node, deep=True)
+        return loader.construct_scalar(node) or None
+
+    for tag in ("!reset", "!override"):
+        ComposeLoader.add_constructor(tag, untagged)
     try:
-        data = yaml.safe_load(path.read_text()) or {}
+        data = yaml.load(path.read_text(), Loader=ComposeLoader) or {}
     except (yaml.YAMLError, UnicodeDecodeError) as e:
         fail(f"{path.relative_to(ROOT)} is not valid YAML: {e}")
     if not isinstance(data, dict):

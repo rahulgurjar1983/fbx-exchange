@@ -12,6 +12,8 @@ EnvironmentFile=/opt/fbx/host.env
 ExecStart=/usr/bin/docker compose -p fbx -f compose.yaml -f compose.cert.yaml up -d --no-build --remove-orphans
 ExecStop=/usr/bin/docker compose -p fbx -f compose.yaml -f compose.cert.yaml down
 TimeoutStartSec=900
+Restart=on-failure
+RestartSec=30
 
 [Install]
 WantedBy=multi-user.target

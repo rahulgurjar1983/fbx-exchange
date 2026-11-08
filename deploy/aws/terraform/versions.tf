@@ -7,9 +7,10 @@ terraform {
     }
   }
   backend "s3" {
-    key     = "fbx-exchange/try-host.tfstate"
-    region  = "ap-southeast-2"
-    encrypt = true
+    key            = "fbx-exchange/try-host.tfstate"
+    region         = "ap-southeast-2"
+    encrypt        = true
+    dynamodb_table = "fbx-exchange-tflock"
   }
 }
 

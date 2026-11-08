@@ -6,12 +6,16 @@
     deploy: "{{ playbook_dir }}/../.."
     aws: "{{ playbook_dir }}/.."
   tasks:
+    - name: The package lists are fresh
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 86400
+      changed_when: false
+
     - name: Packages
       ansible.builtin.apt:
         name: [acl, chrony, docker.io, docker-compose, amazon-ecr-credential-helper, openssl, python3]
         state: present
-        update_cache: true
-        cache_valid_time: 86400
 
     - name: Services present
       ansible.builtin.service_facts:

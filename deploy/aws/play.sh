@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
-for tool in ansible-playbook aws ssh ssh-keyscan ssh-keygen python3 tee mktemp timeout; do command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }; done
+for tool in ansible-playbook aws git ssh ssh-keyscan ssh-keygen python3 tee mktemp timeout; do command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }; done
 commit="${1:?usage: deploy/aws/play.sh <commit>}"
+root="$(cd "$(dirname "$0")/../.." && pwd)"
+[ "$(git -C "$root" rev-parse HEAD)" = "$(git -C "$root" rev-parse --verify "$commit^{commit}")" ] || { echo "check out $commit first: the host's files come from this checkout" >&2; exit 1; }
+[ -z "$(git -C "$root" status --porcelain)" ] || { echo "the checkout has changes; the host's files must be $commit's" >&2; exit 1; }
 config="${FBX_TRY_CONFIG:-$HOME/.config/fbx}"
 here="$(cd "$(dirname "$0")" && pwd)"
 region=ap-southeast-2
@@ -12,7 +15,7 @@ instance="$(aws ec2 describe-instances --region "$region" --filters Name=tag:Nam
 if [ -n "${FBX_TRY_SSH_PROXY:-}" ]; then
   fresh="$(mktemp)"
   trap 'rm -f "$fresh"' EXIT
-  timeout 60 ssh -o ProxyCommand="$FBX_TRY_SSH_PROXY" -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$fresh" -o HashKnownHosts=no -o HostKeyAlgorithms=ssh-ed25519 -o BatchMode=yes -o LogLevel=ERROR -i "$config/try-host-ssh" "admin@$host" true </dev/null || true
+  timeout 60 ssh -o ProxyCommand="$FBX_TRY_SSH_PROXY" -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$fresh" -o HashKnownHosts=no -o HostKeyAlgorithms=ssh-ed25519 -o BatchMode=yes -o LogLevel=ERROR -o PubkeyAuthentication=no -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o PreferredAuthentications=none -o IdentitiesOnly=yes -o IdentityFile=none "admin@$host" true </dev/null 2>/dev/null || true
   scanned="$(cat "$fresh")"
 else
   scanned="$(ssh-keyscan -t ed25519 "$host" 2>/dev/null)"
