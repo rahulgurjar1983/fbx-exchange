@@ -16,6 +16,7 @@ use fbx_server::{Request, Resume, Writer};
 use rand::Rng;
 use tokio_postgres::{Client, NoTls};
 
+const TEST_CLOCK_ERROR_NS: u64 = 1_000;
 const G1: Generation = Generation::new(0x6f1c_3e2a_9b8d_4f7e_0a1b_2c3d_4e5f_6071);
 const T0: u64 = 1_793_836_800_000_000;
 const REF: Option<Price> = Some(Price::new(10_000_000));
@@ -138,9 +139,15 @@ impl World {
         let db = JournalDb::connect(&self.writer_url, holder, LEASE)
             .await
             .expect("the lease is free");
-        Writer::start(db, self.store.clone(), G1, UtcMicros::new(T0))
-            .await
-            .expect("start")
+        Writer::start(
+            db,
+            self.store.clone(),
+            G1,
+            UtcMicros::new(T0),
+            TEST_CLOCK_ERROR_NS,
+        )
+        .await
+        .expect("start")
     }
 }
 
@@ -208,7 +215,7 @@ async fn session(w: &mut Writer) {
         },
     )
     .await;
-    w.outcome(UtcMicros::new(T0 + 60_000_200))
+    w.outcome(UtcMicros::new(T0 + 60_000_200), TEST_CLOCK_ERROR_NS)
         .await
         .expect("outcome");
     accepted(w, place(B, 2, Side::Sell, 10_400_000, 3)).await;
@@ -342,7 +349,7 @@ async fn a_tie_won_before_a_restart_passes_the_next_tie_to_the_other_account() {
         .await
         .expect("the batch the accounts opened in");
     first
-        .outcome(UtcMicros::new(T0 + 30_000_200))
+        .outcome(UtcMicros::new(T0 + 30_000_200), TEST_CLOCK_ERROR_NS)
         .await
         .expect("outcome");
     accepted(&mut first, ioc_sell(A, 1)).await;
@@ -357,7 +364,7 @@ async fn a_tie_won_before_a_restart_passes_the_next_tie_to_the_other_account() {
         .await
         .expect("seal");
     first
-        .outcome(UtcMicros::new(T0 + 60_000_200))
+        .outcome(UtcMicros::new(T0 + 60_000_200), TEST_CLOCK_ERROR_NS)
         .await
         .expect("outcome");
     assert_eq!(
@@ -381,7 +388,7 @@ async fn a_tie_won_before_a_restart_passes_the_next_tie_to_the_other_account() {
         .await
         .expect("seal");
     second
-        .outcome(UtcMicros::new(T0 + 120_000_200))
+        .outcome(UtcMicros::new(T0 + 120_000_200), TEST_CLOCK_ERROR_NS)
         .await
         .expect("outcome");
     assert_eq!(
@@ -518,7 +525,7 @@ async fn a_queued_request_gets_its_final_answer_from_the_outcome() {
         .expect("queued");
     assert_eq!(queued.answer.reply, Reply::Queued { order: buy });
     let settled = writer
-        .outcome(UtcMicros::new(T0 + 60_000_200))
+        .outcome(UtcMicros::new(T0 + 60_000_200), TEST_CLOCK_ERROR_NS)
         .await
         .expect("outcome");
     let records = writer.records().await.expect("records");
@@ -600,9 +607,15 @@ async fn a_journal_missing_a_balance_record_is_refused_at_restart() {
     let db = JournalDb::connect(&w.writer_url, "b", LEASE)
         .await
         .expect("the lease is free");
-    let e = Writer::start(db, w.store.clone(), G1, UtcMicros::new(T0))
-        .await
-        .expect_err("an order with no balance record is not what the writer writes");
+    let e = Writer::start(
+        db,
+        w.store.clone(),
+        G1,
+        UtcMicros::new(T0),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect_err("an order with no balance record is not what the writer writes");
     assert!(e.is_replay(), "{e}");
 }
 
@@ -628,11 +641,15 @@ async fn a_journal_with_a_balance_record_the_writer_did_not_write_is_refused_at_
     let db = JournalDb::connect(&w.writer_url, "b", LEASE)
         .await
         .expect("the lease is free");
-    let e = Writer::start(db, w.store.clone(), G1, UtcMicros::new(T0))
-        .await
-        .expect_err(
-            "a second balance record that agrees with the engine but was never written by it",
-        );
+    let e = Writer::start(
+        db,
+        w.store.clone(),
+        G1,
+        UtcMicros::new(T0),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect_err("a second balance record that agrees with the engine but was never written by it");
     assert!(e.is_replay(), "{e}");
 }
 
@@ -684,7 +701,10 @@ async fn every_final_answer_since_a_point_is_rebuilt_from_the_journal_after_a_re
         if minute == 1 {
             written.extend(
                 first
-                    .outcome(UtcMicros::new(T0 + minute * 60_000_000 + 200))
+                    .outcome(
+                        UtcMicros::new(T0 + minute * 60_000_000 + 200),
+                        TEST_CLOCK_ERROR_NS,
+                    )
                     .await
                     .expect("outcome")
                     .answers,
@@ -744,7 +764,7 @@ async fn each_fill_record_carries_the_fee_charged_and_a_restart_rebuilds_the_fee
         .await
         .expect("seal");
     first
-        .outcome(UtcMicros::new(T0 + 60_000_200))
+        .outcome(UtcMicros::new(T0 + 60_000_200), TEST_CLOCK_ERROR_NS)
         .await
         .expect("outcome");
     let fees: Vec<u64> = first
@@ -927,9 +947,15 @@ async fn records_after_a_snapshot_are_still_checked_on_replay() {
     let db = JournalDb::connect(&w.writer_url, "b", LEASE)
         .await
         .expect("the lease is free");
-    let e = Writer::start(db, w.store.clone(), G1, UtcMicros::new(T0))
-        .await
-        .expect_err("a record the writer would not write, after the snapshot");
+    let e = Writer::start(
+        db,
+        w.store.clone(),
+        G1,
+        UtcMicros::new(T0),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect_err("a record the writer would not write, after the snapshot");
     assert!(e.is_replay(), "{e}");
 }
 
@@ -999,9 +1025,15 @@ async fn a_snapshot_record_must_follow_the_record_it_covers() {
     let db = JournalDb::connect(&w.writer_url, "b", LEASE)
         .await
         .expect("the lease is free");
-    let e = Writer::start(db, w.store.clone(), G1, UtcMicros::new(T0))
-        .await
-        .expect_err("a snapshot record far from what it covers is not one the writer writes");
+    let e = Writer::start(
+        db,
+        w.store.clone(),
+        G1,
+        UtcMicros::new(T0),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect_err("a snapshot record far from what it covers is not one the writer writes");
     assert!(e.is_replay(), "{e}");
 }
 
@@ -1104,7 +1136,7 @@ async fn the_last_clearing_price_and_its_time_survive_a_restart() {
         .await
         .expect("seal");
     first
-        .outcome(UtcMicros::new(T0 + 60_000_200))
+        .outcome(UtcMicros::new(T0 + 60_000_200), TEST_CLOCK_ERROR_NS)
         .await
         .expect("outcome");
     let clear = Some((Price::new(10_000_000), UtcMicros::new(T0 + 60_000_200)));
@@ -1291,9 +1323,15 @@ async fn a_snapshot_record_of_a_format_that_never_was_is_refused() {
     let db = JournalDb::connect(&w.writer_url, "b", LEASE)
         .await
         .expect("the lease is free");
-    let e = Writer::start(db, w.store.clone(), G1, UtcMicros::new(T0))
-        .await
-        .expect_err("format 0 was never written");
+    let e = Writer::start(
+        db,
+        w.store.clone(),
+        G1,
+        UtcMicros::new(T0),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect_err("format 0 was never written");
     assert!(e.is_replay(), "{e}");
 }
 
@@ -1331,9 +1369,15 @@ async fn a_record_time_the_journal_cannot_write_is_refused_and_the_writer_runs_o
     let db = JournalDb::connect(&w.writer_url, "a", LEASE)
         .await
         .expect("the lease is free");
-    let mut writer = Writer::start(db, w.store.clone(), G1, UtcMicros::new(T0))
-        .await
-        .expect("start");
+    let mut writer = Writer::start(
+        db,
+        w.store.clone(),
+        G1,
+        UtcMicros::new(T0),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("start");
     writer
         .clock_sample(UtcMicros::new(u64::MAX), 0, 0)
         .await
@@ -1380,7 +1424,7 @@ async fn a_queued_modify_is_checked_against_the_price_its_batch_just_cleared_at(
         .expect("queued");
     assert_eq!(queued.answer.reply, Reply::Queued { order: resting });
     let settled = writer
-        .outcome(UtcMicros::new(T0 + 60_000_200))
+        .outcome(UtcMicros::new(T0 + 60_000_200), TEST_CLOCK_ERROR_NS)
         .await
         .expect("outcome");
     assert_eq!(
@@ -1522,9 +1566,15 @@ async fn a_restart_whose_archive_check_outlasts_the_lease_keeps_the_lease() {
     let db = JournalDb::connect(&w.writer_url, "a", short)
         .await
         .expect("the lease is free");
-    let mut writer = Writer::start(db, w.store.clone(), G1, UtcMicros::new(T0))
-        .await
-        .expect("start");
+    let mut writer = Writer::start(
+        db,
+        w.store.clone(),
+        G1,
+        UtcMicros::new(T0),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("start");
     handle(&mut writer, Request::OpenAccount(A)).await;
     for day in 0..30 {
         handle(&mut writer, Request::Faucet(A, day)).await;
@@ -1536,9 +1586,15 @@ async fn a_restart_whose_archive_check_outlasts_the_lease_keeps_the_lease() {
     let db = JournalDb::connect(&w.writer_url, "b", short)
         .await
         .expect("the lease has run out");
-    let mut writer = Writer::start(db, store_at(&slow, &w.bucket), G1, UtcMicros::new(T0))
-        .await
-        .expect("a start that checks 30 segments at 100 ms each keeps its 1 s lease");
+    let mut writer = Writer::start(
+        db,
+        store_at(&slow, &w.bucket),
+        G1,
+        UtcMicros::new(T0),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("a start that checks 30 segments at 100 ms each keeps its 1 s lease");
     assert_eq!(
         handle(&mut writer, Request::Faucet(A, 30)).await,
         Reply::Done
@@ -1553,9 +1609,15 @@ async fn a_restart_whose_snapshot_search_outlasts_the_lease_keeps_the_lease() {
     let db = JournalDb::connect(&w.writer_url, "a", short)
         .await
         .expect("the lease is free");
-    let mut writer = Writer::start(db, w.store.clone(), G1, UtcMicros::new(T0))
-        .await
-        .expect("start");
+    let mut writer = Writer::start(
+        db,
+        w.store.clone(),
+        G1,
+        UtcMicros::new(T0),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("start");
     handle(&mut writer, Request::OpenAccount(A)).await;
     for day in 0..15 {
         handle(&mut writer, Request::Faucet(A, day)).await;
@@ -1570,9 +1632,15 @@ async fn a_restart_whose_snapshot_search_outlasts_the_lease_keeps_the_lease() {
     let db = JournalDb::connect(&w.writer_url, "b", short)
         .await
         .expect("the lease has run out");
-    let mut writer = Writer::start(db, store_at(&slow, &empty.bucket), G1, UtcMicros::new(T0))
-        .await
-        .expect("a start that looks for 15 snapshots at 100 ms each keeps its 1 s lease");
+    let mut writer = Writer::start(
+        db,
+        store_at(&slow, &empty.bucket),
+        G1,
+        UtcMicros::new(T0),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("a start that looks for 15 snapshots at 100 ms each keeps its 1 s lease");
     assert_eq!(writer.passed_over().len(), 15, "none is in this bucket");
     assert_eq!(
         handle(&mut writer, Request::Faucet(A, 15)).await,
@@ -1588,9 +1656,15 @@ async fn an_archive_that_catches_up_for_longer_than_the_lease_keeps_the_lease() 
     let db = JournalDb::connect(&w.writer_url, "a", short)
         .await
         .expect("the lease is free");
-    let mut writer = Writer::start(db, w.store.clone(), G1, UtcMicros::new(T0))
-        .await
-        .expect("start");
+    let mut writer = Writer::start(
+        db,
+        w.store.clone(),
+        G1,
+        UtcMicros::new(T0),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("start");
     handle(&mut writer, Request::OpenAccount(A)).await;
     for day in 0..30 {
         handle(&mut writer, Request::Faucet(A, day)).await;
@@ -1602,9 +1676,15 @@ async fn an_archive_that_catches_up_for_longer_than_the_lease_keeps_the_lease() 
     let db = JournalDb::connect(&w.writer_url, "b", short)
         .await
         .expect("the lease has run out");
-    let mut writer = Writer::start(db, store_at(&slow, &empty.bucket), G1, UtcMicros::new(T0))
-        .await
-        .expect("start");
+    let mut writer = Writer::start(
+        db,
+        store_at(&slow, &empty.bucket),
+        G1,
+        UtcMicros::new(T0),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("start");
     writer
         .archive()
         .await
@@ -1671,6 +1751,7 @@ async fn an_archive_whose_defined_segment_and_tail_together_outlast_the_lease_ke
         store_at(&env("FBX_TEST_S3_ENDPOINT"), "fbx-no-such-bucket"),
         G1,
         UtcMicros::new(T0),
+        TEST_CLOCK_ERROR_NS,
     )
     .await
     .expect("start");
@@ -1686,9 +1767,15 @@ async fn an_archive_whose_defined_segment_and_tail_together_outlast_the_lease_ke
     let db = JournalDb::connect(&w.writer_url, "b", short)
         .await
         .expect("the lease has run out");
-    let mut writer = Writer::start(db, store_at(&slow, &fresh.bucket), G1, UtcMicros::new(T0))
-        .await
-        .expect("start");
+    let mut writer = Writer::start(
+        db,
+        store_at(&slow, &fresh.bucket),
+        G1,
+        UtcMicros::new(T0),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("start");
     writer
         .archive()
         .await
@@ -1732,9 +1819,15 @@ async fn a_second_listing_is_refused_at_restart() {
     let db = JournalDb::connect(&w.writer_url, "b", LEASE)
         .await
         .expect("the lease is free");
-    let e = Writer::start(db, w.store.clone(), G1, UtcMicros::new(T0))
-        .await
-        .expect_err("a listing anywhere but right after the launch");
+    let e = Writer::start(
+        db,
+        w.store.clone(),
+        G1,
+        UtcMicros::new(T0),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect_err("a listing anywhere but right after the launch");
     assert!(e.is_replay(), "{e}");
 }
 
@@ -1763,9 +1856,15 @@ async fn a_launch_with_no_listing_is_refused_at_restart() {
     let db = JournalDb::connect(&w.writer_url, "b", LEASE)
         .await
         .expect("the lease is free");
-    let e = Writer::start(db, w.store.clone(), G1, UtcMicros::new(T0))
-        .await
-        .expect_err("a launch must be followed by its listing");
+    let e = Writer::start(
+        db,
+        w.store.clone(),
+        G1,
+        UtcMicros::new(T0),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect_err("a launch must be followed by its listing");
     assert!(e.is_replay(), "{e}");
 }
 
@@ -1828,7 +1927,7 @@ async fn an_outcome_writes_each_fee_release_after_the_order_s_expiry_by_order_id
         .await
         .expect("seal");
     writer
-        .outcome(UtcMicros::new(T0 + 60_000_200))
+        .outcome(UtcMicros::new(T0 + 60_000_200), TEST_CLOCK_ERROR_NS)
         .await
         .expect("outcome");
     let records = writer.records().await.expect("the journal");
@@ -1859,4 +1958,46 @@ async fn an_outcome_writes_each_fee_release_after_the_order_s_expiry_by_order_id
             },
         ]
     );
+}
+
+#[tokio::test]
+async fn an_outcome_written_at_start_carries_the_start_s_clock_error() {
+    let w = world().await;
+    let mut crashed = w.start("a").await;
+    handle(&mut crashed, Request::OpenAccount(A)).await;
+    handle(&mut crashed, Request::Faucet(A, 0)).await;
+    accepted(&mut crashed, place(A, 1, Side::Buy, 10_000_000, 1)).await;
+    crashed
+        .seal(
+            UtcMicros::new(T0 + 60_000_000),
+            UtcMicros::new(T0 + 60_000_100),
+            REF,
+        )
+        .await
+        .expect("seal, then the writer dies before the outcome");
+    drop(crashed);
+    tokio::time::sleep(PAST_LEASE).await;
+    let db = JournalDb::connect(&w.writer_url, "b", LEASE)
+        .await
+        .expect("the lease is free");
+    let restarted = Writer::start(
+        db,
+        w.store.clone(),
+        G1,
+        UtcMicros::new(T0 + 90_000_000),
+        777,
+    )
+    .await
+    .expect("start");
+    let errors: Vec<u64> = restarted
+        .records()
+        .await
+        .expect("the journal")
+        .iter()
+        .filter_map(|r| match r.body {
+            Body::Outcome { clock_error_ns, .. } => Some(clock_error_ns),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(errors, vec![777], "the outcome takes the start's reading");
 }
