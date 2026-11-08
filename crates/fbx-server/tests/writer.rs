@@ -2404,17 +2404,24 @@ async fn a_restored_writer_seals_and_clears_as_one_that_never_restarted() {
 async fn a_snapshot_taken_while_a_batch_is_sealed_restores_the_sealed_batch() {
     let w = world().await;
     let twin = world().await;
-    let (mut first, _, _) = sealed_twin_script(&w, &twin).await;
+    let mut first = w.start("a").await;
+    let mut same = twin.start("a").await;
+    for writer in [&mut first, &mut same] {
+        session(writer).await;
+        accepted(writer, place(A, 9, Side::Buy, 10_000_000, 2)).await;
+        writer
+            .seal(
+                UtcMicros::new(T0 + 120_000_000),
+                UtcMicros::new(T0 + 120_000_100),
+                REF,
+            )
+            .await
+            .expect("seal");
+    }
     let at = first.snapshot(SNAP).await.expect("a snapshot while sealed");
-    let before = first.engine().clone();
-    assert!(before.is_sealed());
-    let mut same = twin.start("b").await;
-    assert_eq!(
-        same.restored_from(),
-        Some(at),
-        "the twin restarts from its own snapshot too"
-    );
-    assert!(same.engine().is_sealed());
+    assert!(first.engine().is_sealed());
+    let at_too = same.snapshot(SNAP).await.expect("the twin's snapshot");
+    assert_eq!(at_too, at);
     same.outcome(UtcMicros::new(T0 + 120_000_200), TEST_CLOCK_ERROR_NS)
         .await
         .expect("outcome");
@@ -2423,23 +2430,19 @@ async fn a_snapshot_taken_while_a_batch_is_sealed_restores_the_sealed_batch() {
     drop(same);
     drop(first);
     tokio::time::sleep(PAST_LEASE).await;
-    let mut second = w.start("b").await;
+    let second = w.start("b").await;
     assert_eq!(second.restored_from(), Some(at));
     assert!(
         second.passed_over().is_empty(),
         "{:?}",
         second.passed_over()
     );
-    assert_eq!(second.engine(), &before);
-    second
-        .outcome(UtcMicros::new(T0 + 120_000_200), TEST_CLOCK_ERROR_NS)
-        .await
-        .expect("outcome");
     let restored = second.records().await.expect("records");
     let after = at.seq() + 1;
     assert_eq!(
         bodies_after(&restored, after),
-        bodies_after(&straight, after)
+        bodies_after(&straight, after),
+        "the start settles the restored sealed batch as the twin's outcome did"
     );
     assert!(
         bodies_after(&straight, after)
