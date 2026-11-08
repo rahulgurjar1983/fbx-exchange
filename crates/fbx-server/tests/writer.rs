@@ -1696,3 +1696,73 @@ async fn an_archive_whose_defined_segment_and_tail_together_outlast_the_lease_ke
         Reply::Done
     );
 }
+
+#[tokio::test]
+async fn a_launch_writes_its_book_listing_in_the_same_transaction() {
+    let w = world().await;
+    let writer = w.start("a").await;
+    let records = writer.records().await.expect("the journal");
+    assert!(matches!(records[0].body, Body::Launch { rule_version: 1 }));
+    assert!(
+        matches!(records[1].body, Body::BookListed),
+        "{:?}",
+        records[1].body
+    );
+    assert_eq!(records[1].position.seq(), 2);
+    drop(writer);
+    tokio::time::sleep(PAST_LEASE).await;
+    let again = w.start("b").await;
+    assert_eq!(
+        again.records().await.expect("the journal")[..2],
+        records[..2],
+        "a restart replays from the launch and its listing"
+    );
+}
+
+#[tokio::test]
+async fn a_second_listing_is_refused_at_restart() {
+    let w = world().await;
+    let writer = w.start("a").await;
+    drop(writer);
+    tokio::time::sleep(PAST_LEASE).await;
+    w.forge(vec![(None, Body::BookListed)]).await;
+    tokio::time::sleep(PAST_LEASE).await;
+    let db = JournalDb::connect(&w.writer_url, "b", LEASE)
+        .await
+        .expect("the lease is free");
+    let e = Writer::start(db, w.store.clone(), G1, UtcMicros::new(T0))
+        .await
+        .expect_err("a listing anywhere but right after the launch");
+    assert!(e.is_replay(), "{e}");
+}
+
+#[tokio::test]
+async fn a_launch_with_no_listing_is_refused_at_restart() {
+    let w = world().await;
+    let mut db = JournalDb::connect(&w.writer_url, "forger", LEASE)
+        .await
+        .expect("the lease is free");
+    let (mut chain, launch) = Chain::launch(G1, UtcMicros::new(T0), 1).expect("a launch");
+    let sample = chain
+        .append(
+            UtcMicros::new(T0 + 1),
+            None,
+            Body::ClockSample {
+                offset_ns: 0,
+                error_ns: 1,
+            },
+        )
+        .expect("a record");
+    db.append(&[launch, sample])
+        .await
+        .expect("the database takes a launch with no listing");
+    drop(db);
+    tokio::time::sleep(PAST_LEASE).await;
+    let db = JournalDb::connect(&w.writer_url, "b", LEASE)
+        .await
+        .expect("the lease is free");
+    let e = Writer::start(db, w.store.clone(), G1, UtcMicros::new(T0))
+        .await
+        .expect_err("a launch must be followed by its listing");
+    assert!(e.is_replay(), "{e}");
+}

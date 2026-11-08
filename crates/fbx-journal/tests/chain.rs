@@ -60,6 +60,11 @@ fn the_writer_builds_the_published_lines() {
     let mut built = vec![launch];
     built.push(
         chain
+            .append(UtcMicros::new(T0), None, Body::BookListed)
+            .expect("the listing"),
+    );
+    built.push(
+        chain
             .append(
                 UtcMicros::new(T0 + 250_113),
                 None,
@@ -75,7 +80,7 @@ fn the_writer_builds_the_published_lines() {
         T0 + 60_000_412,
         T0 + 60_000_000,
         Some(10_200_000),
-        &lines[2].line,
+        &lines[3].line,
     ));
     built.push(
         chain
@@ -95,9 +100,9 @@ fn the_writer_builds_the_published_lines() {
         T0 + 150_000_000,
         T0 + 180_000_000,
         None,
-        &lines[4].line,
+        &lines[5].line,
     ));
-    let orphan: SegmentKey = format!("{:032x}/00000000000000000005", G1.get())
+    let orphan: SegmentKey = format!("{:032x}/00000000000000000006", G1.get())
         .parse()
         .expect("a key");
     let (_, recovery) =
@@ -111,7 +116,7 @@ fn the_writer_builds_the_published_lines() {
 
 #[test]
 fn the_record_format_is_read_first_and_must_be_1() {
-    let l = &lines()[1].line;
+    let l = &lines()[2].line;
     assert!(
         l.contains(",\"fmt\":1,"),
         "the published lines are format 1"
@@ -150,7 +155,7 @@ fn the_record_format_is_read_first_and_must_be_1() {
 
 #[test]
 fn a_line_that_is_not_canonical_is_refused() {
-    let l = &lines()[1].line;
+    let l = &lines()[2].line;
     let spaced = l.replacen(':', ": ", 1);
     Record::parse_line(&spaced).expect_err("extra whitespace");
     let reordered = l
@@ -159,6 +164,63 @@ fn a_line_that_is_not_canonical_is_refused() {
     Record::parse_line(&reordered).expect_err("keys out of order");
     let big = l.replace("120000", "9007199254740992");
     Record::parse_line(&big).expect_err("an integer above 2^53 - 1");
+}
+
+#[test]
+fn the_launch_lists_format_1_s_assets_and_the_listing_its_one_book() {
+    let lines = lines();
+    let launch = &lines[0].line;
+    let listed = &lines[1].line;
+    assert!(matches!(
+        Record::parse_line(listed).expect("the listing parses").body,
+        Body::BookListed
+    ));
+    let assets = "[{\"asset\":\"BTC\",\"scale\":8},{\"asset\":\"USDT\",\"scale\":6}]";
+    assert!(launch.contains(assets));
+    for (what, other) in [
+        (
+            "BTC at scale 4",
+            "[{\"asset\":\"BTC\",\"scale\":4},{\"asset\":\"USDT\",\"scale\":6}]",
+        ),
+        (
+            "a third asset",
+            "[{\"asset\":\"BTC\",\"scale\":8},{\"asset\":\"ETH\",\"scale\":18},{\"asset\":\"USDT\",\"scale\":6}]",
+        ),
+        ("no assets", "[]"),
+    ] {
+        Record::parse_line(&launch.replacen(assets, other, 1)).expect_err(what);
+    }
+    for (what, from, to) in [
+        (
+            "another book",
+            "\"book\":\"BTC-USDT\"",
+            "\"book\":\"ETH-USDT\"",
+        ),
+        (
+            "another product",
+            "\"product\":\"spot\"",
+            "\"product\":\"future\"",
+        ),
+        ("another tick", "\"tick\":10000", "\"tick\":100"),
+        ("lot 1", "\"lot\":10000", "\"lot\":1"),
+        (
+            "a string max",
+            "\"max_lots\":10000000",
+            "\"max_lots\":\"10000000\"",
+        ),
+        ("rule version 2", "\"rule_version\":1", "\"rule_version\":2"),
+        ("a strike", "\"strike\":null", "\"strike\":1"),
+        (
+            "a multiplier",
+            "\"max_lots\":10000000",
+            "\"max_lots\":10000000,\"multiplier\":1",
+        ),
+        ("no expiry field", "\"expiry\":null,", ""),
+    ] {
+        let changed = listed.replacen(from, to, 1);
+        assert_ne!(&changed, listed, "{what} changes the line");
+        Record::parse_line(&changed).expect_err(what);
+    }
 }
 
 #[test]
@@ -229,9 +291,9 @@ fn a_btc_balance_is_whole_lots_when_written_and_when_read() {
 
 #[test]
 fn a_sequence_number_of_0_is_refused() {
-    let l = &lines()[1].line;
-    assert!(l.contains("\"seq\":2,"));
-    let zero = l.replacen("\"seq\":2,", "\"seq\":0,", 1);
+    let l = &lines()[2].line;
+    assert!(l.contains("\"seq\":3,"));
+    let zero = l.replacen("\"seq\":3,", "\"seq\":0,", 1);
     let err = Record::parse_line(&zero).expect_err("seq 0").to_string();
     assert!(err.contains("seq"), "{err}");
 }
@@ -1051,7 +1113,7 @@ fn after_the_seal(
 #[test]
 fn the_engine_record_kinds_encode_as_published() {
     let lines = lines();
-    let published: Vec<Record> = lines[6..]
+    let published: Vec<Record> = lines[7..]
         .iter()
         .map(|l| Record::parse_line(&l.line).expect("parses"))
         .collect();

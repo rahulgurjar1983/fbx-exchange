@@ -26,9 +26,29 @@ def numbers(value):
         raise TypeError(f"not allowed in a record: {value!r}")
 
 
+LISTING = {
+    "base": "BTC",
+    "book": "BTC-USDT",
+    "exercise_style": None,
+    "expiry": None,
+    "instrument_id": None,
+    "lot": 10000,
+    "max_lots": 10000000,
+    "option_type": None,
+    "product": "spot",
+    "quote": "USDT",
+    "rule_version": 1,
+    "settlement": "USDT",
+    "settlement_style": None,
+    "strike": None,
+    "tick": 10000,
+}
+
+
 def main():
     fails = 0
     hashes = {}
+    launches = {}
     for i, item in enumerate(json.loads(LINES.read_text())):
         record = json.loads(item["line"])
         checks = {
@@ -38,6 +58,16 @@ def main():
             "fields": set(record) == {"account", "body", "fmt", "gen", "kind", "prev", "seq", "time"},
             "record format 1": type(record.get("fmt")) is int and record.get("fmt") == 1,
         }
+        if record["kind"] == "launch":
+            checks["the launch lists format 1's assets (record format 1, section 3)"] = record["body"] == {
+                "assets": [{"asset": "BTC", "scale": 8}, {"asset": "USDT", "scale": 6}],
+                "rule_version": 1,
+            }
+        if record["kind"] == "book_listed":
+            checks["the listing has exactly section 5's values"] = record["body"] == LISTING
+            checks["the listing comes right after the launch"] = record["seq"] == 2 and launches.get(record["gen"]) == 1
+        if record["kind"] == "launch":
+            launches[record["gen"]] = record["seq"]
         if record["kind"] == "faucet_credit":
             checks["the faucet credits 0.1 BTC in satoshis and 10,000 USDT (record format 1, section 6)"] = record["body"]["credits"] == [
                 {"amount": "10000000", "asset": "BTC"},
