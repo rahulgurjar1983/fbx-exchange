@@ -1004,11 +1004,17 @@ async fn a_time_exactly_five_seconds_after_an_unarchived_record_is_not_yet_in_th
 struct FlipClock {
     inner: Arc<ManualClock>,
     healthy_reads: AtomicUsize,
+    then: ClockHealth,
+    back_ns: u64,
 }
 
 impl Clock for FlipClock {
     fn now(&self) -> UtcMicros {
-        self.inner.now()
+        let now = self.inner.now();
+        if self.healthy_reads.load(Ordering::SeqCst) == 0 {
+            return UtcMicros::new(now.get() - self.back_ns / 1_000);
+        }
+        now
     }
 
     fn monotonic(&self) -> Duration {
@@ -1018,11 +1024,91 @@ impl Clock for FlipClock {
     fn health(&self) -> ClockHealth {
         let left = self.healthy_reads.load(Ordering::SeqCst);
         if left == 0 {
-            return UNSYNCED;
+            return self.then;
         }
         self.healthy_reads.store(left - 1, Ordering::SeqCst);
         self.inner.health()
     }
+}
+
+async fn outcome_errors_after_a_flip(then: ClockHealth, back_ns: u64) -> Vec<u64> {
+    let w = world(true).await;
+    let db = JournalDb::connect(&w.writer_url, "service", LEASE)
+        .await
+        .expect("the lease is free");
+    let store = SegmentStore::new(w.s3.clone(), &w.bucket);
+    let writer = Writer::start(
+        db,
+        store,
+        G1,
+        UtcMicros::new(T0 + SECOND),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("start");
+    let inner = Arc::new(ManualClock::new(UtcMicros::new(T0 + SECOND), HEALTHY));
+    let clock = FlipClock {
+        inner: Arc::clone(&inner),
+        healthy_reads: AtomicUsize::new(2),
+        then,
+        back_ns,
+    };
+    let feed = FixedFeed::new(Some(Quote {
+        mid: Price::new(10_000_000),
+        time: UtcMicros::new(T0 + SECOND),
+    }));
+    let mut service = Service::new(
+        writer,
+        clock,
+        feed,
+        ServiceConfig {
+            seal_interval: Duration::from_mins(1),
+        },
+    );
+    service.step().await.expect("step");
+    inner.advance(Duration::from_mins(1));
+    service.step().await.expect("step");
+    service
+        .writer()
+        .records()
+        .await
+        .expect("records")
+        .into_iter()
+        .filter_map(|rec| match rec.body {
+            Body::Outcome { clock_error_ns, .. } => Some(clock_error_ns),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn an_outcome_read_on_an_unsynchronised_clock_carries_no_bound() {
+    assert_eq!(
+        outcome_errors_after_a_flip(UNSYNCED, 0).await,
+        vec![(1 << 53) - 1]
+    );
+}
+
+#[tokio::test]
+async fn an_outcome_read_with_a_2_ms_error_carries_2_000_000() {
+    let two_ms = ClockHealth {
+        offset_ns: 0,
+        error_ns: 2_000_000,
+        synced: true,
+    };
+    assert_eq!(
+        outcome_errors_after_a_flip(two_ms, 0).await,
+        vec![2_000_000]
+    );
+}
+
+#[tokio::test]
+async fn an_outcome_stamped_by_the_seal_s_reading_carries_that_reading_s_error() {
+    assert_eq!(
+        outcome_errors_after_a_flip(UNSYNCED, 1_000_000).await,
+        vec![HEALTHY.error_ns],
+        "the clock stepped back, so the seal's later time stamps the outcome, with its bound"
+    );
 }
 
 #[tokio::test]
@@ -1045,6 +1131,8 @@ async fn a_fault_that_starts_during_a_catch_up_skips_the_latest_time() {
     let clock = FlipClock {
         inner: Arc::clone(&inner),
         healthy_reads: AtomicUsize::new(2),
+        then: UNSYNCED,
+        back_ns: 0,
     };
     let feed = FixedFeed::new(Some(Quote {
         mid: Price::new(10_000_000),
@@ -1118,6 +1206,8 @@ async fn a_fault_that_starts_between_the_seal_and_the_outcome_is_journaled_befor
     let clock = FlipClock {
         inner: Arc::clone(&inner),
         healthy_reads: AtomicUsize::new(2),
+        then: UNSYNCED,
+        back_ns: 0,
     };
     let feed = FixedFeed::new(Some(Quote {
         mid: Price::new(10_000_000),
@@ -1157,6 +1247,11 @@ async fn a_fault_that_starts_between_the_seal_and_the_outcome_is_journaled_befor
         }),
         "the fault read for the outcome's time is journaled before it: {:?}",
         &bodies[seal..=outcome]
+    );
+    assert!(
+        matches!(bodies[outcome], Body::Outcome { clock_error_ns, .. } if clock_error_ns == (1 << 53) - 1),
+        "the outcome read on an unsynchronised clock carries no bound: {:?}",
+        bodies[outcome]
     );
 }
 
