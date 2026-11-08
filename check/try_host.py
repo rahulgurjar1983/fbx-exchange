@@ -21,7 +21,7 @@ INTERVAL_US = 60_000_000
 FAUCET_SATS = 10_000_000
 FAUCET_MICROS = 10_000_000_000
 TAKER_FEE_MICROS = 4_000
-SERVICES = {"exchange": "fbx-exchange", "front": "fbx-front", "chrony": "fbx-chrony", "minio": "fbx-minio"}
+SERVICES = {"exchange": "fbx-exchange", "front": "fbx-front", "minio": "fbx-minio"}
 CONFIG = pathlib.Path(os.environ.get("FBX_TRY_CONFIG", pathlib.Path.home() / ".config/fbx"))
 TOOLS = ["ssh", "aws", "terraform", "curl", "git"]
 
@@ -97,7 +97,7 @@ def images(host, commit):
         state = ssh(host, f"sudo docker inspect --format '{{{{.State.Status}}}}' fbx-{service}-1").strip()
         if state != "running":
             fail(f"{service} is {state}")
-    print(f"PASS: exchange, front, chrony and minio run, each from its ECR digest at {commit[:12]}")
+    print(f"PASS: exchange, front and minio run, each from its ECR digest at {commit[:12]}")
 
 
 def environment(host):
@@ -132,13 +132,21 @@ def one_source(where, config, sources):
 def clock(host):
     one_source("the host", ssh(host, "cat /etc/chrony/chrony.conf"), ssh(host, "chronyc -n -c sources"))
     host_error = error_ns(ssh(host, "chronyc -c tracking"))
-    chronyc = "sudo docker exec fbx-chrony-1 chronyc -h 127.0.0.1 -p 3230"
-    one_source("the chrony container", ssh(host, "sudo docker exec fbx-chrony-1 cat /etc/chrony/chrony.conf"), ssh(host, f"{chronyc} -n -c sources"))
-    container_error = error_ns(ssh(host, f"{chronyc} -c tracking"))
-    for where, error in (("the host", host_error), ("the chrony container", container_error)):
+    settings = ssh(host, "sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' fbx-exchange-1 | grep -E '^FBX_CHRONY_(HOST|PORT)=' || true").split()
+    if sorted(settings) != ["FBX_CHRONY_HOST=host.docker.internal", "FBX_CHRONY_PORT=323"]:
+        fail(f"the exchange does not read the host's chrony: {settings}")
+    seen = "sudo docker exec fbx-exchange-1 /usr/local/bin/fbx-chronyc"
+    rows = [r.split(",") for r in ssh(host, f"{seen} -n -c sources").splitlines() if r]
+    if len(rows) != 1 or rows[0][2] != ENDPOINT or rows[0][1] != "*":
+        fail(f"the chrony the exchange reads is not synchronised to {ENDPOINT} alone: {rows}")
+    exchange_error = error_ns(ssh(host, f"{seen} -c tracking"))
+    running = ssh(host, "sudo docker ps --format '{{.Names}}'").split()
+    if "fbx-chrony-1" in running:
+        fail("the chrony container runs on the try host, where the server reads the host's chrony")
+    for where, error in (("the host", host_error), ("the chrony the exchange reads", exchange_error)):
         if error > MAX_ERROR_NS:
             fail(f"{where}'s chrony error is {error} ns, over 1 ms")
-    print(f"PASS: the host and the chrony container each take {ENDPOINT} alone, synchronised with leap status Normal; errors {host_error} ns and {container_error} ns, under 1 ms")
+    print(f"PASS: the host's chrony takes {ENDPOINT} alone, synchronised with leap status Normal, and the exchange reads it (no chrony container); errors {host_error} ns and {exchange_error} ns as read, under 1 ms")
 
 
 def micros(text):
