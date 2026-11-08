@@ -21,7 +21,7 @@ STUB
 cat > "$work/bin/aws" <<'STUB'
 #!/usr/bin/env bash
 n=$(( $(cat "$STUB_DIR/consoles" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$STUB_DIR/consoles"
-region=""; while [ $# -gt 0 ]; do [ "$1" != --region ] || region="$2"; shift; done
+region=""; while [ $# -gt 0 ]; do case "$1" in --region) region="$2" ;; --region=*) region="${1#--region=}" ;; esac; shift; done
 [ "$region" = "$STUB_REGION" ] || { echo "no such instance in region $region" >&2; exit 254; }
 [ -z "${STUB_AWS_SLEEP:-}" ] || sleep "$STUB_AWS_SLEEP"
 [ "$n" -ne "${STUB_AWS_FAIL_AT:-0}" ] && [ -z "${STUB_AWS_FAIL_ALWAYS:-}" ] || { echo "throttled" >&2; exit 255; }
