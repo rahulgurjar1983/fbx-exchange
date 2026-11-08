@@ -173,7 +173,11 @@ def seals(host):
 
 
 def coinbase_ticks():
-    with urllib.request.urlopen("https://api.exchange.coinbase.com/products/BTC-USDT/book?level=1", timeout=10) as r:
+    request = urllib.request.Request(
+        "https://api.exchange.coinbase.com/products/BTC-USDT/book?level=1",
+        headers={"User-Agent": "fbx-try-host-check"},
+    )
+    with urllib.request.urlopen(request, timeout=10) as r:
         book = json.loads(r.read())
     bid, ask = float(book["bids"][0][0]), float(book["asks"][0][0])
     return round((bid + ask) / 2 * 100)
@@ -271,7 +275,7 @@ def no_secret_leaked(host):
     if not log.exists():
         fail(f"{log} is missing: run the playbook through deploy/aws/play.sh")
     text += log.read_text(errors="replace")
-    scan = "sudo python3 -I -c 'import pathlib,sys; t=sys.stdin.read(); v={x.split(\"=\",1)[-1].strip() for f in pathlib.Path(\"/opt/fbx/secrets\").iterdir() if f.is_file() for x in f.read_text().splitlines()}; v={x for x in v if len(x)>=16}; print(len(v), sum(x in t for x in v))'"
+    scan = "sudo python3 -I -c 'import pathlib,sys; t=sys.stdin.read(); v={x.split(\"=\",1)[-1].strip() for f in pathlib.Path(\"/opt/fbx/state/secrets\").iterdir() if f.is_file() for x in f.read_text().splitlines()}; v={x for x in v if len(x)>=16}; print(len(v), sum(x in t for x in v))'"
     count, hits = ssh(host, scan, text.encode()).split()
     if int(count) < 6 or hits != "0":
         fail(f"{hits} of {count} secret values appear in the state, the repository or the playbook log")
