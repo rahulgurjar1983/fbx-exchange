@@ -125,6 +125,12 @@ impl From<tokio_postgres::Error> for KeyError {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Made {
+    Creating,
+    Active,
+}
+
 /// The identity database's key table.
 pub struct Keys {
     client: Client,
@@ -189,6 +195,31 @@ impl Keys {
         scope: Scope,
         ranges: &[IpNet],
     ) -> Result<([u8; 16], [u8; 32]), KeyError> {
+        self.insert(account, scope, ranges, Made::Creating).await
+    }
+
+    /// Makes a key already `active`, in one statement, for `fbx-exchange key` outside
+    /// production, where no creation record comes first (spec 1b, section 1).
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error.
+    pub async fn create_active(
+        &self,
+        account: AccountId,
+        scope: Scope,
+        ranges: &[IpNet],
+    ) -> Result<([u8; 16], [u8; 32]), KeyError> {
+        self.insert(account, scope, ranges, Made::Active).await
+    }
+
+    async fn insert(
+        &self,
+        account: AccountId,
+        scope: Scope,
+        ranges: &[IpNet],
+        state: Made,
+    ) -> Result<([u8; 16], [u8; 32]), KeyError> {
         let mut id = [0u8; 16];
         let mut secret = [0u8; 32];
         let mut data_key = [0u8; 32];
@@ -201,7 +232,7 @@ impl Keys {
         self.client
             .execute(
                 "INSERT INTO api_key (id, account, scope, ranges, wrap_nonce, wrapped_key, \
-                 secret_nonce, secret, state) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'creating')",
+                 secret_nonce, secret, state) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
                 &[
                     &id.as_slice(),
                     &account.get().to_be_bytes().as_slice(),
@@ -211,6 +242,10 @@ impl Keys {
                     &wrapped,
                     &secret_nonce.as_slice(),
                     &sealed,
+                    &match state {
+                        Made::Creating => "creating",
+                        Made::Active => "active",
+                    },
                 ],
             )
             .await?;
@@ -238,19 +273,20 @@ impl Keys {
         }
     }
 
-    /// Ends a key for good.
+    /// Ends a key for good, without decrypting it; says whether a key had this id.
     ///
     /// # Errors
     ///
     /// Fails on a database error.
-    pub async fn revoke(&self, id: [u8; 16]) -> Result<(), KeyError> {
-        self.client
+    pub async fn revoke(&self, id: [u8; 16]) -> Result<bool, KeyError> {
+        let n = self
+            .client
             .execute(
                 "UPDATE api_key SET state = 'revoked' WHERE id = $1",
                 &[&id.as_slice()],
             )
             .await?;
-        Ok(())
+        Ok(n == 1)
     }
 
     /// The key with this id, its secret decrypted, or `None`.

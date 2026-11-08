@@ -57,6 +57,14 @@
 //! compliance for the days given, and a bucket it cannot read. It reads `FBX_ADMIN_URL` (the journal database as its owner),
 //! `FBX_WRITER_ROLE`, `FBX_WRITER_PASSWORD_FILE`, `FBX_BUCKET` and `FBX_RETENTION_DAYS`, with
 //! `FBX_S3_PATH_STYLE` and the AWS SDK's own settings as above.
+//!
+//! `fbx-exchange key create --account new|<32 hex> --scope trade|read [--range <CIDR>]...` makes
+//! an active API key and prints one JSON line, `{"account","id","scope","secret"}`, with the
+//! secret shown this once; `new` draws a random account and no `--range` means any address.
+//! `fbx-exchange key revoke <32 hex>` revokes one. Both read `FBX_KEYS_URL`,
+//! `FBX_MASTER_KEY_FILE` and `FBX_ENVIRONMENT`, install the key store's schema if it is missing,
+//! and are refused in production before they connect: production keys come from the page, which
+//! journals a key's creation first (spec 1b, section 1).
 
 use std::net::SocketAddr;
 use std::process::ExitCode;
@@ -65,14 +73,17 @@ use std::time::Duration;
 
 use aws_sdk_s3::config::BehaviorVersion;
 use fbx_api::http::{App, AppConfig, TrustedHop};
-use fbx_api::keys::{Keys, MasterKey};
+use fbx_api::keys::{Keys, MasterKey, Scope};
+use fbx_api::signing::hex;
 use fbx_api::{
     COINBASE_BOOK, ChronyError, Clock, ClockHealth, Coinbase, FeedError, FixedFeed, Quote,
     ServiceConfig, SystemClock, check_trust, read_chronyc,
 };
+use fbx_core::AccountId;
 use fbx_io::{JournalDb, SegmentStore};
 use fbx_journal::{Generation, UtcMicros};
 use fbx_server::Writer;
+use ipnet::IpNet;
 use rand::RngExt;
 use tokio_postgres::NoTls;
 
@@ -91,12 +102,14 @@ const PRODUCTION_RETENTION_DAYS: i32 = 2557;
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let mut args = std::env::args().skip(1);
-    let result = match (args.next().as_deref(), args.next()) {
-        (None, _) => run().await.map(|()| ExitCode::SUCCESS),
-        (Some("install"), None) => install().await.map(|()| ExitCode::SUCCESS),
-        (Some("check-feed"), None) => check_feed().await,
-        _ => Err("usage: fbx-exchange [install | check-feed]".to_owned()),
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let result = match args.as_slice() {
+        [] => run().await.map(|()| ExitCode::SUCCESS),
+        ["install"] => install().await.map(|()| ExitCode::SUCCESS),
+        ["check-feed"] => check_feed().await,
+        ["key", rest @ ..] => key(rest).await.map(|()| ExitCode::SUCCESS),
+        _ => Err("usage: fbx-exchange [install | check-feed | key create | key revoke]".to_owned()),
     };
     match result {
         Ok(code) => code,
@@ -292,6 +305,131 @@ async fn check_feed() -> Result<ExitCode, String> {
     }
     println!("mid {} at {}", quote.mid.ticks(), quote.time.get());
     Ok(ExitCode::SUCCESS)
+}
+
+enum KeyCommand {
+    Create {
+        account: Option<[u8; 16]>,
+        scope: Scope,
+        ranges: Vec<IpNet>,
+    },
+    Revoke([u8; 16]),
+}
+
+fn lower_hex_16(name: &str, value: &str) -> Result<[u8; 16], String> {
+    if value.bytes().any(|b| b.is_ascii_uppercase()) || value.trim() != value {
+        return Err(format!(
+            "{name} must be 32 lower-case hex digits, not {value:?}"
+        ));
+    }
+    hex_bytes(name, value)
+        .map_err(|_e| format!("{name} must be 32 lower-case hex digits, not {value:?}"))
+}
+
+fn key_command(args: &[&str]) -> Result<KeyCommand, String> {
+    match args {
+        ["create", rest @ ..] => {
+            let (mut account, mut scope, mut ranges) = (None, None, Vec::new());
+            let mut rest = rest.iter();
+            while let Some(&flag) = rest.next() {
+                let &value = rest.next().ok_or_else(|| format!("{flag} needs a value"))?;
+                match flag {
+                    "--account" if account.is_none() => {
+                        account = Some(if value == "new" {
+                            None
+                        } else {
+                            Some(lower_hex_16("--account", value)?)
+                        });
+                    }
+                    "--scope" if scope.is_none() => {
+                        scope = Some(match value {
+                            "trade" => Scope::Trade,
+                            "read" => Scope::Read,
+                            other => {
+                                return Err(format!(
+                                    "--scope must be trade or read, not {other:?}"
+                                ));
+                            }
+                        });
+                    }
+                    "--range" => ranges.push(
+                        value
+                            .parse()
+                            .map_err(|_e| format!("--range is not a CIDR range: {value:?}"))?,
+                    ),
+                    "--account" | "--scope" => return Err(format!("{flag} is given twice")),
+                    other => {
+                        return Err(format!(
+                            "key create takes --account, --scope and --range, not {other:?}"
+                        ));
+                    }
+                }
+            }
+            Ok(KeyCommand::Create {
+                account: account.ok_or("key create needs --account new or --account <32 hex>")?,
+                scope: scope.ok_or("key create needs --scope trade or --scope read")?,
+                ranges,
+            })
+        }
+        ["revoke", id] => Ok(KeyCommand::Revoke(lower_hex_16("the key id", id)?)),
+        ["revoke"] => Err("key revoke needs a key id, 32 lower-case hex digits".to_owned()),
+        ["revoke", _, extra, ..] => Err(format!("key revoke takes one key id, not {extra:?} too")),
+        other => Err(format!(
+            "key takes create or revoke, not {:?}",
+            other.first().copied().unwrap_or("")
+        )),
+    }
+}
+
+async fn key(args: &[&str]) -> Result<(), String> {
+    let environment = environment()?;
+    if environment == "production" {
+        return Err(
+            "key is refused in production: production keys come from the page, which journals a \
+             key's creation first (spec 1b, section 1)"
+                .to_owned(),
+        );
+    }
+    let command = key_command(args)?;
+    let keys_url = required("FBX_KEYS_URL")?;
+    let master_file = required("FBX_MASTER_KEY_FILE")?;
+    let master_hex = std::fs::read_to_string(&master_file)
+        .map_err(|e| format!("FBX_MASTER_KEY_FILE {master_file}: {e}"))?;
+    let master = MasterKey::from_bytes(hex_bytes("the master key", &master_hex)?);
+    let mut watched = tokio::task::JoinSet::new();
+    let keys = Keys::new(key_store(&keys_url, &mut watched).await?, master);
+    match command {
+        KeyCommand::Create {
+            account,
+            scope,
+            ranges,
+        } => {
+            let account = account.unwrap_or_else(|| rand::rng().random::<[u8; 16]>());
+            let (id, secret) = keys
+                .create_active(AccountId::new(u128::from_be_bytes(account)), scope, &ranges)
+                .await
+                .map_err(|e| format!("FBX_KEYS_URL: {e}"))?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "account": hex(&account),
+                    "id": hex(&id),
+                    "scope": if scope == Scope::Trade { "trade" } else { "read" },
+                    "secret": hex(&secret),
+                })
+            );
+        }
+        KeyCommand::Revoke(id) => {
+            let revoked = keys
+                .revoke(id)
+                .await
+                .map_err(|e| format!("FBX_KEYS_URL: {e}"))?;
+            if !revoked {
+                return Err(format!("no key {}", hex(&id)));
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn install() -> Result<(), String> {
@@ -561,6 +699,18 @@ async fn connect(
     Ok(client)
 }
 
+async fn key_store(
+    url: &str,
+    watched: &mut tokio::task::JoinSet<String>,
+) -> Result<tokio_postgres::Client, String> {
+    let mut client = connect(url, "FBX_KEYS_URL", watched).await?;
+    tokio::time::timeout(INSTALL_TIMEOUT, Keys::install(&mut client))
+        .await
+        .map_err(|_e| "FBX_KEYS_URL: the key store's schema was not installed in 15 s".to_owned())?
+        .map_err(|e| format!("FBX_KEYS_URL: {e}"))?;
+    Ok(client)
+}
+
 async fn run() -> Result<(), String> {
     let s = Settings::from_env()?;
     if !s.listen.ip().is_loopback() {
@@ -601,11 +751,7 @@ async fn run() -> Result<(), String> {
     let s3 = s3_client(s.path_style, s.lease).await;
     let store = SegmentStore::new(s3, &s.bucket).with_body_limit(bucket_attempt(s.lease));
     wait_for_trusted_clock(&clock).await;
-    let mut keys_db = connect(&s.keys_url, "FBX_KEYS_URL", &mut watched).await?;
-    tokio::time::timeout(INSTALL_TIMEOUT, Keys::install(&mut keys_db))
-        .await
-        .map_err(|_e| "FBX_KEYS_URL: the key store's schema was not installed in 15 s".to_owned())?
-        .map_err(|e| format!("FBX_KEYS_URL: {e}"))?;
+    let keys_db = key_store(&s.keys_url, &mut watched).await?;
     let api_journal = connect(&s.journal_url, "FBX_JOURNAL_URL", &mut watched).await?;
     let listener = tokio::net::TcpListener::bind(s.listen)
         .await

@@ -1580,3 +1580,500 @@ async fn install_refuses_a_path_style_setting_that_is_not_0_or_1() {
         stderr(&out)
     );
 }
+
+async fn key_command(
+    keys_url: &str,
+    master: &str,
+    environment: &str,
+    args: &[&str],
+) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_fbx-exchange"))
+        .arg("key")
+        .args(args)
+        .env_clear()
+        .env("FBX_KEYS_URL", keys_url)
+        .env("FBX_MASTER_KEY_FILE", master)
+        .env("FBX_ENVIRONMENT", environment)
+        .output()
+        .await
+        .expect("the key command runs")
+}
+
+struct MadeKey {
+    id: String,
+    secret: [u8; 32],
+}
+
+async fn made_key(x: &Exchange, args: &[&str]) -> (MadeKey, std::process::Output) {
+    let out = key_command(
+        &setting(x, "FBX_KEYS_URL"),
+        &setting(x, "FBX_MASTER_KEY_FILE"),
+        "certification",
+        args,
+    )
+    .await;
+    assert!(out.status.success(), "{}", stderr(&out));
+    let line: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("one JSON line on standard output");
+    let secret_hex = line["secret"].as_str().expect("a secret");
+    let mut secret = [0u8; 32];
+    for (i, b) in secret.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&secret_hex[2 * i..2 * i + 2], 16).expect("hex");
+    }
+    (
+        MadeKey {
+            id: line["id"].as_str().expect("an id").to_owned(),
+            secret,
+        },
+        out,
+    )
+}
+
+async fn http(addr: SocketAddr, request: &str) -> (u16, serde_json::Value) {
+    let mut stream = tokio::net::TcpStream::connect(addr)
+        .await
+        .expect("connects");
+    stream.write_all(request.as_bytes()).await.expect("sends");
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).await.expect("reads");
+    let text = String::from_utf8_lossy(&answer);
+    let status = text
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let body = text
+        .split_once("\r\n\r\n")
+        .and_then(|(_, b)| serde_json::from_str(b).ok())
+        .unwrap_or(serde_json::Value::Null);
+    (status, body)
+}
+
+async fn generation(addr: SocketAddr) -> String {
+    let (status, v) = http(
+        addr,
+        "GET /v1/markets HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    v["watermark"]["gen"]
+        .as_str()
+        .expect("a generation")
+        .to_owned()
+}
+
+async fn signed(
+    addr: SocketAddr,
+    key: &MadeKey,
+    nonce: u64,
+    (method, target, body): (&str, &str, &str),
+) -> (u16, serde_json::Value) {
+    let generation = generation(addr).await;
+    let ts = u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("after 1970")
+            .as_millis(),
+    )
+    .expect("fits");
+    let sig = fbx_api::signing::sign(
+        &key.secret,
+        &generation,
+        ts,
+        nonce,
+        method,
+        target,
+        body.as_bytes(),
+    );
+    http(
+        addr,
+        &format!(
+            "{method} {target} HTTP/1.1\r\nHost: localhost\r\nfbx-key: {}\r\nfbx-generation: {generation}\r\nfbx-timestamp: {ts}\r\nfbx-nonce: {nonce}\r\nfbx-signature: {sig}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            key.id,
+            body.len()
+        ),
+    )
+    .await
+}
+
+const ORDER: &str = r#"{"client_id":1,"lots":1,"price":6000000,"side":"buy","tif":"gtc"}"#;
+
+fn credits_follow_the_utc_day(
+    mine: &[&Body],
+    (first_before, first_after): (u64, u64),
+    (before, after): (u64, u64),
+    (second, v): (u16, &serde_json::Value),
+) {
+    let days: Vec<u64> = mine
+        .iter()
+        .filter_map(|b| match b {
+            Body::FaucetCredit { day, .. } => Some(u64::from(*day)),
+            _ => None,
+        })
+        .collect();
+    let first = *days.first().expect("the first claim's credit");
+    assert!(
+        first == first_before || first == first_after,
+        "the first credit's day {first} is the UTC day of its claim ({first_before} or {first_after})"
+    );
+    if let Some(&next) = days.get(1) {
+        assert!(
+            next == before || next == after,
+            "the second credit's day {next} is the UTC day of its claim ({before} or {after})"
+        );
+    }
+    let refused = (second, v["code"].as_str()) == (409, Some("faucet_used"));
+    if first == before && before == after {
+        assert!(
+            refused && days.len() == 1,
+            "a second claim the same UTC day is refused: {second} {v} {days:?}"
+        );
+    } else if first < before {
+        assert!(
+            second == 200 && days.len() == 2 && days[1] > first,
+            "a claim on a later UTC day is credited: {second} {v} {days:?}"
+        );
+    } else {
+        assert!(
+            (refused && days.len() == 1) || (second == 200 && days.len() == 2 && days[1] > first),
+            "a claim at midnight is refused with one credit or credited on the new day: {second} {v} {days:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_key_the_command_makes_claims_the_faucet_and_its_secret_is_shown_once_on_standard_output()
+{
+    let mut x = exchange(SYNCED).await;
+    x.serving().await;
+    let (key, out) = made_key(&x, &["create", "--account", "new", "--scope", "trade"]).await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(stdout.lines().count(), 1, "one line: {stdout}");
+    let line: serde_json::Value = serde_json::from_str(&stdout).expect("JSON");
+    let keys: Vec<&str> = line
+        .as_object()
+        .expect("an object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(keys, ["account", "id", "scope", "secret"]);
+    assert_eq!(line["scope"], "trade");
+    let secret = line["secret"].as_str().expect("a secret");
+    assert!(secret.len() == 64 && secret.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert!(
+        !stderr(&out).contains(secret),
+        "the secret is not on standard error"
+    );
+    let account = line["account"].as_str().expect("an account");
+    assert!(account.len() == 32 && account.bytes().all(|b| b.is_ascii_hexdigit()));
+    let utc_day = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("after 1970")
+            .as_secs()
+            / 86_400
+    };
+    let first_before = utc_day();
+    let (status, v) = signed(x.addr, &key, 1, ("POST", "/v1/faucet", "")).await;
+    let first_after = utc_day();
+    assert_eq!(
+        status, 200,
+        "the faucet answers a key the command made: {v}"
+    );
+    let (status, v) = signed(x.addr, &key, 2, ("POST", "/v1/orders", ORDER)).await;
+    assert_eq!(status, 200, "a trade key places: {v}");
+    let before = utc_day();
+    let (second, v) = signed(x.addr, &key, 3, ("POST", "/v1/faucet", "")).await;
+    let after = utc_day();
+    let account_id = u128::from_str_radix(account, 16).expect("hex");
+    let records = x.records().await;
+    let mine: Vec<&Body> = records
+        .iter()
+        .filter(|r| r.account == Some(fbx_core::AccountId::new(account_id)))
+        .map(|r| &r.body)
+        .collect();
+    assert!(
+        matches!(mine.first(), Some(Body::AccountOpened)),
+        "the first faucet claim opens the account before its credit: {mine:?}"
+    );
+    assert_eq!(
+        mine.iter()
+            .filter(|b| matches!(b, Body::AccountOpened))
+            .count(),
+        1,
+        "a second claim opens nothing: {mine:?}"
+    );
+    credits_follow_the_utc_day(
+        &mine,
+        (first_before, first_after),
+        (before, after),
+        (second, &v),
+    );
+    let rows: i64 = connect(&setting(&x, "FBX_KEYS_URL"))
+        .await
+        .query_one("SELECT count(*) FROM api_key WHERE secret IS NOT NULL", &[])
+        .await
+        .expect("the key store")
+        .get(0);
+    assert_eq!(rows, 1, "the key store holds the key");
+}
+
+#[tokio::test]
+async fn a_read_key_the_command_makes_cannot_trade() {
+    let mut x = exchange(SYNCED).await;
+    x.serving().await;
+    let (key, _) = made_key(&x, &["create", "--account", "new", "--scope", "read"]).await;
+    let (status, v) = signed(x.addr, &key, 1, ("GET", "/v1/balance", "")).await;
+    assert_eq!(status, 200, "a read key reads: {v}");
+    let (status, v) = signed(x.addr, &key, 2, ("POST", "/v1/orders", ORDER)).await;
+    assert_eq!((status, v["code"].as_str()), (403, Some("scope")), "{v}");
+}
+
+#[tokio::test]
+async fn a_key_the_command_limits_to_a_range_is_refused_from_another_address() {
+    let mut x = exchange(SYNCED).await;
+    x.serving().await;
+    let (far, _) = made_key(
+        &x,
+        &[
+            "create",
+            "--account",
+            "new",
+            "--scope",
+            "trade",
+            "--range",
+            "10.0.0.0/8",
+        ],
+    )
+    .await;
+    let (status, v) = signed(x.addr, &far, 1, ("GET", "/v1/balance", "")).await;
+    assert_eq!((status, v["code"].as_str()), (403, Some("address")), "{v}");
+    let (near, _) = made_key(
+        &x,
+        &[
+            "create",
+            "--account",
+            "new",
+            "--scope",
+            "trade",
+            "--range",
+            "127.0.0.0/8",
+            "--range",
+            "::1/128",
+        ],
+    )
+    .await;
+    let (status, v) = signed(x.addr, &near, 1, ("GET", "/v1/balance", "")).await;
+    assert_eq!(status, 200, "{v}");
+}
+
+#[tokio::test]
+async fn a_key_the_command_makes_for_an_account_works_for_that_account_and_a_revoked_one_is_refused()
+ {
+    let mut x = exchange(SYNCED).await;
+    x.serving().await;
+    let account = "0123456789abcdef0123456789abcdef";
+    let (key, out) = made_key(&x, &["create", "--account", account, "--scope", "trade"]).await;
+    let line: serde_json::Value = serde_json::from_slice(&out.stdout).expect("JSON");
+    assert_eq!(line["account"], account);
+    let (status, v) = signed(x.addr, &key, 1, ("GET", "/v1/balance", "")).await;
+    assert_eq!(status, 200, "{v}");
+    let wrong = write(x.dir.path(), "wrong-master.key", &"cd".repeat(32));
+    let out = key_command(
+        &setting(&x, "FBX_KEYS_URL"),
+        &wrong.display().to_string(),
+        "certification",
+        &["revoke", &key.id],
+    )
+    .await;
+    assert!(out.status.success(), "{}", stderr(&out));
+    let (status, v) = signed(x.addr, &key, 2, ("GET", "/v1/balance", "")).await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (401, Some("nonce")),
+        "a revoked key: {v}"
+    );
+}
+
+async fn bare_key_store() -> (String, tempfile::TempDir, PathBuf) {
+    let tag: u64 = rand::rng().random();
+    let keys_url = database(tag, "identity").await;
+    let dir = tempfile::tempdir().expect("a directory");
+    let master = write(dir.path(), "master.key", &"ab".repeat(32));
+    (keys_url, dir, master)
+}
+
+async fn key_rows(keys_url: &str) -> i64 {
+    let client = connect(keys_url).await;
+    let exists: bool = client
+        .query_one("SELECT to_regclass('api_key') IS NOT NULL", &[])
+        .await
+        .expect("the catalogue")
+        .get(0);
+    if !exists {
+        return 0;
+    }
+    client
+        .query_one("SELECT count(*) FROM api_key", &[])
+        .await
+        .expect("the key store")
+        .get(0)
+}
+
+#[tokio::test]
+async fn the_key_command_is_refused_in_production_before_it_connects() {
+    let (keys_url, _dir, master) = bare_key_store().await;
+    let master = master.display().to_string();
+    for args in [
+        &["create", "--account", "new", "--scope", "trade"][..],
+        &["revoke", "0123456789abcdef0123456789abcdef"][..],
+    ] {
+        let out = key_command(UNREACHABLE, &master, "production", args).await;
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
+        assert!(
+            stderr(&out).contains("production") && !stderr(&out).contains("FBX_KEYS_URL"),
+            "refused for production, not for the database: {}",
+            stderr(&out)
+        );
+    }
+    let out = key_command(
+        &keys_url,
+        &master,
+        "local",
+        &["create", "--account", "new", "--scope", "trade"],
+    )
+    .await;
+    assert!(out.status.success(), "a local stack does: {}", stderr(&out));
+    assert_eq!(key_rows(&keys_url).await, 1);
+    let state: String = connect(&keys_url)
+        .await
+        .query_one("SELECT state FROM api_key", &[])
+        .await
+        .expect("the key")
+        .get(0);
+    assert_eq!(state, "active");
+}
+
+const UNREACHABLE: &str = "postgres://fbx@127.0.0.1:1/nothing";
+
+#[tokio::test]
+async fn the_key_command_refuses_a_bad_argument_by_name_before_it_connects() {
+    let (_keys_url, _dir, master) = bare_key_store().await;
+    let master = master.display().to_string();
+    let cases: [(&[&str], &str); 14] = [
+        (&["create", "--account", "xyz", "--scope", "trade"], "xyz"),
+        (
+            &[
+                "create",
+                "--account",
+                "0123456789ABCDEF0123456789ABCDEF",
+                "--scope",
+                "trade",
+            ],
+            "0123456789ABCDEF0123456789ABCDEF",
+        ),
+        (&["create", "--account", "new", "--scope", "admin"], "admin"),
+        (
+            &[
+                "create",
+                "--account",
+                "new",
+                "--scope",
+                "trade",
+                "--range",
+                "10.0.0.0/33",
+            ],
+            "10.0.0.0/33",
+        ),
+        (&["create", "--scope", "trade"], "--account"),
+        (&["create", "--account", "new"], "--scope"),
+        (
+            &[
+                "create",
+                "--account",
+                "new",
+                "--scope",
+                "trade",
+                "--colour",
+                "red",
+            ],
+            "--colour",
+        ),
+        (
+            &[
+                "create",
+                "--account",
+                "new",
+                "--account",
+                "new",
+                "--scope",
+                "trade",
+            ],
+            "--account",
+        ),
+        (&["revoke", "nothex"], "nothex"),
+        (&["revoke"], "key id"),
+        (
+            &[
+                "create",
+                "--account",
+                " 0123456789abcdef0123456789abcdef",
+                "--scope",
+                "trade",
+            ],
+            " 0123456789abcdef0123456789abcdef",
+        ),
+        (
+            &["revoke", "0123456789abcdef0123456789abcdef "],
+            "0123456789abcdef0123456789abcdef ",
+        ),
+        (
+            &["revoke", "0123456789abcdef0123456789abcdef", "extra"],
+            "extra",
+        ),
+        (&["rotate"], "rotate"),
+    ];
+    for (args, named) in cases {
+        let out = key_command(UNREACHABLE, &master, "certification", args).await;
+        assert!(!out.status.success(), "{args:?} is refused");
+        assert!(
+            out.stdout.is_empty(),
+            "{args:?} prints nothing on standard output"
+        );
+        assert!(
+            stderr(&out).contains(named) && !stderr(&out).contains("FBX_KEYS_URL"),
+            "{args:?} names {named}, not the database: {}",
+            stderr(&out)
+        );
+    }
+}
+
+#[tokio::test]
+async fn revoking_a_key_that_is_not_there_is_refused_by_name() {
+    let (keys_url, _dir, master) = bare_key_store().await;
+    let master = master.display().to_string();
+    let made = key_command(
+        &keys_url,
+        &master,
+        "local",
+        &["create", "--account", "new", "--scope", "trade"],
+    )
+    .await;
+    assert!(made.status.success(), "{}", stderr(&made));
+    let absent = "0123456789abcdef0123456789abcdef";
+    let out = key_command(&keys_url, &master, "local", &["revoke", absent]).await;
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains(&format!("no key {absent}")),
+        "{}",
+        stderr(&out)
+    );
+    let active: i64 = connect(&keys_url)
+        .await
+        .query_one("SELECT count(*) FROM api_key WHERE state = 'active'", &[])
+        .await
+        .expect("the key store")
+        .get(0);
+    assert_eq!(active, 1, "the other key is untouched");
+}

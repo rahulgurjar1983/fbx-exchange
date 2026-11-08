@@ -53,7 +53,8 @@ pub struct AppConfig {
     pub peer_requests_per_second: u32,
     /// The one hop whose `X-Forwarded-For` names the client.
     pub trusted_hop: TrustedHop,
-    /// Whether `POST /v1/faucet` exists: in certification only (spec 1 rule 16).
+    /// Whether `POST /v1/faucet` exists: outside production (spec 1 rule 16). A claim opens its
+    /// account first if it is not open (spec 1b, section 1).
     pub faucet: bool,
 }
 
@@ -656,6 +657,10 @@ impl AppState {
             .await
     }
 
+    async fn write_after_open(&self, account: AccountId, request: Request) -> Result<Answer, Fail> {
+        open_then(&self.commands, account, request).await
+    }
+
     fn take_token(&self, account: AccountId) -> bool {
         take(
             &self.rate,
@@ -949,6 +954,35 @@ async fn open_orders(
     }
 }
 
+/// Opens `account` (which writes nothing if it is open) and, only once that is answered and not
+/// refused, writes `request`, both under the one answer wait (spec 1b, section 1).
+async fn open_then(
+    commands: &mpsc::Sender<Command>,
+    account: AccountId,
+    request: Request,
+) -> Result<Answer, Fail> {
+    let asked = async {
+        let (opened, open_rx) = oneshot::channel();
+        commands
+            .send(Command::Write {
+                request: Request::OpenAccount(account),
+                reply: opened,
+            })
+            .await
+            .map_err(|_e| Fail::Stopped)?;
+        open_rx.await.map_err(|_e| Fail::Stopped)??;
+        let (reply, rx) = oneshot::channel();
+        commands
+            .send(Command::Write { request, reply })
+            .await
+            .map_err(|_e| Fail::Stopped)?;
+        rx.await.map_err(|_e| Fail::Stopped)?
+    };
+    tokio::time::timeout(ANSWER_WAIT, asked)
+        .await
+        .unwrap_or(Err(Fail::Pending))
+}
+
 async fn write(st: &AppState, request: Result<Request, ApiError>) -> Response {
     let request = match request {
         Ok(r) => r,
@@ -1176,9 +1210,23 @@ async fn faucet(
         Ok(a) => a,
         Err(e) => return st.error(e),
     };
-    let micros = now_millis().saturating_mul(1_000);
-    let day = u32::try_from(micros.checked_div(DAY_MICROS).unwrap_or(0)).unwrap_or(u32::MAX);
-    write(&st, Ok(Request::Faucet(account, day))).await
+    if let Err(e) = st.gate() {
+        return st.error(e);
+    }
+    let day = faucet_day(now_millis());
+    match st
+        .write_after_open(account, Request::Faucet(account, day))
+        .await
+    {
+        Ok(a) => st.answer(a),
+        Err(r) => st.error(r.into()),
+    }
+}
+
+/// The UTC day number, since 1970-01-01, of a time in milliseconds: the day a faucet claim is for.
+fn faucet_day(now_millis: u64) -> u32 {
+    let micros = now_millis.saturating_mul(1_000);
+    u32::try_from(micros.checked_div(DAY_MICROS).unwrap_or(0)).unwrap_or(u32::MAX)
 }
 
 async fn history(
@@ -1358,7 +1406,57 @@ mod tests {
 
     use serde_json::json;
 
-    use super::{Buckets, Gate, MAX_JSON_INT, gate_answer, number, take};
+    use fbx_core::AccountId;
+    use fbx_server::Request;
+    use tokio::sync::mpsc;
+
+    use super::{
+        Buckets, Command, Fail, Gate, MAX_JSON_INT, Refusal, faucet_day, gate_answer, number,
+        open_then, take,
+    };
+
+    #[test]
+    fn the_faucet_day_is_the_utc_day_and_turns_at_midnight() {
+        assert_eq!(
+            faucet_day(1_794_096_000_000),
+            20_765,
+            "2026-11-08T00:00:00Z"
+        );
+        assert_eq!(
+            faucet_day(1_794_182_399_999),
+            20_765,
+            "2026-11-08T23:59:59.999Z"
+        );
+        assert_eq!(
+            faucet_day(1_794_182_400_000),
+            20_766,
+            "2026-11-09T00:00:00Z"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_open_queues_no_claim() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let looped = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            while let Some(command) = rx.recv().await {
+                if let Command::Write { request, reply } = command {
+                    seen.push(matches!(request, Request::OpenAccount(_)));
+                    let _ = reply.send(Err(Fail::Refused(Refusal::Opening)));
+                }
+            }
+            seen
+        });
+        let account = AccountId::new(7);
+        let answer = open_then(&tx, account, Request::Faucet(account, 1)).await;
+        assert!(matches!(answer, Err(Fail::Refused(Refusal::Opening))));
+        drop(tx);
+        assert_eq!(
+            looped.await.expect("the loop ends"),
+            vec![true],
+            "only the open was queued; the claim waits for the open's answer"
+        );
+    }
 
     #[test]
     fn an_open_gate_with_a_fresh_beat_is_stopped_once_the_lease_has_run_out() {
