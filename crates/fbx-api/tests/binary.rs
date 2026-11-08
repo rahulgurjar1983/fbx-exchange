@@ -1865,23 +1865,22 @@ async fn key_rows(keys_url: &str) -> i64 {
 }
 
 #[tokio::test]
-async fn the_key_command_is_refused_in_production_before_it_writes() {
+async fn the_key_command_is_refused_in_production_before_it_connects() {
     let (keys_url, _dir, master) = bare_key_store().await;
     let master = master.display().to_string();
     for args in [
         &["create", "--account", "new", "--scope", "trade"][..],
         &["revoke", "0123456789abcdef0123456789abcdef"][..],
     ] {
-        let out = key_command(&keys_url, &master, "production", args).await;
+        let out = key_command(UNREACHABLE, &master, "production", args).await;
         assert!(!out.status.success());
         assert!(out.stdout.is_empty());
-        assert!(stderr(&out).contains("production"), "{}", stderr(&out));
+        assert!(
+            stderr(&out).contains("production") && !stderr(&out).contains("FBX_KEYS_URL"),
+            "refused for production, not for the database: {}",
+            stderr(&out)
+        );
     }
-    assert_eq!(
-        key_rows(&keys_url).await,
-        0,
-        "production gets no key from the command"
-    );
     let out = key_command(
         &keys_url,
         &master,
@@ -1891,13 +1890,22 @@ async fn the_key_command_is_refused_in_production_before_it_writes() {
     .await;
     assert!(out.status.success(), "a local stack does: {}", stderr(&out));
     assert_eq!(key_rows(&keys_url).await, 1);
+    let state: String = connect(&keys_url)
+        .await
+        .query_one("SELECT state FROM api_key", &[])
+        .await
+        .expect("the key")
+        .get(0);
+    assert_eq!(state, "active");
 }
 
+const UNREACHABLE: &str = "postgres://fbx@127.0.0.1:1/nothing";
+
 #[tokio::test]
-async fn the_key_command_refuses_a_bad_argument_by_name_and_writes_nothing() {
-    let (keys_url, _dir, master) = bare_key_store().await;
+async fn the_key_command_refuses_a_bad_argument_by_name_before_it_connects() {
+    let (_keys_url, _dir, master) = bare_key_store().await;
     let master = master.display().to_string();
-    let cases: [(&[&str], &str); 9] = [
+    let cases: [(&[&str], &str); 10] = [
         (&["create", "--account", "xyz", "--scope", "trade"], "xyz"),
         (
             &[
@@ -1936,25 +1944,32 @@ async fn the_key_command_refuses_a_bad_argument_by_name_and_writes_nothing() {
             ],
             "--colour",
         ),
+        (
+            &[
+                "create",
+                "--account",
+                "new",
+                "--account",
+                "new",
+                "--scope",
+                "trade",
+            ],
+            "--account",
+        ),
         (&["revoke", "nothex"], "nothex"),
         (&["rotate"], "rotate"),
     ];
     for (args, named) in cases {
-        let out = key_command(&keys_url, &master, "certification", args).await;
+        let out = key_command(UNREACHABLE, &master, "certification", args).await;
         assert!(!out.status.success(), "{args:?} is refused");
         assert!(
             out.stdout.is_empty(),
             "{args:?} prints nothing on standard output"
         );
         assert!(
-            stderr(&out).contains(named),
-            "{args:?} names {named}: {}",
+            stderr(&out).contains(named) && !stderr(&out).contains("FBX_KEYS_URL"),
+            "{args:?} names {named}, not the database: {}",
             stderr(&out)
         );
     }
-    assert_eq!(
-        key_rows(&keys_url).await,
-        0,
-        "a refused command writes nothing"
-    );
 }
