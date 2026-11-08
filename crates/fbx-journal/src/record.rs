@@ -178,7 +178,7 @@ pub enum Body {
     Balance {
         /// Which asset.
         asset: Asset,
-        /// Free: in micro-USDT, or in lots of BTC; written as a decimal string, since it can
+        /// Free: in micro-USDT, or in satoshis of BTC; written as a decimal string, since it can
         /// pass 2^53.
         available: u128,
         /// Held by open orders, in the same unit and form.
