@@ -95,6 +95,11 @@ def main():
             checks["a BTC balance is whole lots of 10,000 satoshis"] = all(
                 int(record["body"][k]) % 10000 == 0 for k in ("available", "reserved")
             )
+        if record["kind"] == "snapshot":
+            body = record["body"]
+            checks["a snapshot names encoding 1, 2 or 3 and covers the record before it (record format 1, sections 2 and 8)"] = (
+                body["format"] in (1, 2, 3) and (body["covers_gen"], body["covers_seq"]) == (record["gen"], record["seq"] - 1)
+            )
         if record["kind"] == "region_loss_recovery":
             body = record["body"]
             checks["recovery chains from its parent"] = record["prev"] == body["parent_hash"] == hashes.get((body["parent_gen"], body["parent_seq"]))

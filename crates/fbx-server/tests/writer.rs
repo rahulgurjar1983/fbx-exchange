@@ -888,7 +888,7 @@ async fn a_snapshot_is_named_in_the_journal_by_its_digest_right_after_the_state_
         Body::Snapshot {
             covers: at,
             digest: digest(&bytes),
-            format: 2,
+            format: 3,
         }
     );
     assert_eq!(w.store.snapshots().await.expect("list"), vec![at]);
@@ -1244,10 +1244,17 @@ async fn the_last_clearing_price_and_its_time_survive_a_restart() {
 
 #[tokio::test]
 async fn a_snapshot_record_of_an_older_format_is_kept_unchecked_and_passed_over() {
+    for format in [1, 2] {
+        a_snapshot_record_of_encoding_is_passed_over(format).await;
+    }
+}
+
+async fn a_snapshot_record_of_encoding_is_passed_over(format: u32) {
     let w = world().await;
     let mut first = w.start("a").await;
     session(&mut first).await;
     let head = first.head();
+    let before = first.engine().clone();
     drop(first);
     tokio::time::sleep(PAST_LEASE).await;
     w.forge(vec![(
@@ -1255,14 +1262,23 @@ async fn a_snapshot_record_of_an_older_format_is_kept_unchecked_and_passed_over(
         Body::Snapshot {
             covers: head,
             digest: [7; 32],
-            format: 1,
+            format,
         },
     )])
     .await;
     tokio::time::sleep(PAST_LEASE).await;
     let second = w.start("b").await;
+    assert_eq!(second.restored_from(), None);
+    assert_eq!(second.engine(), &before);
     assert_eq!(second.passed_over().len(), 1);
     assert_eq!(second.passed_over()[0].0, head);
+    assert!(
+        second.passed_over()[0]
+            .1
+            .contains(&format!("encoding {format}")),
+        "{}",
+        second.passed_over()[0].1
+    );
     drop(second);
     tokio::time::sleep(PAST_LEASE).await;
     let db = JournalDb::connect(&w.writer_url, "c", LEASE)
@@ -1398,31 +1414,22 @@ async fn a_snapshot_record_of_a_format_that_never_was_is_refused() {
     let mut first = w.start("a").await;
     session(&mut first).await;
     let head = first.head();
-    drop(first);
-    tokio::time::sleep(PAST_LEASE).await;
-    w.forge(vec![(
-        None,
-        Body::Snapshot {
-            covers: head,
-            digest: [7; 32],
-            format: 0,
-        },
-    )])
-    .await;
-    tokio::time::sleep(PAST_LEASE).await;
-    let db = JournalDb::connect(&w.writer_url, "b", LEASE)
-        .await
-        .expect("the lease is free");
-    let e = Writer::start(
-        db,
-        w.store.clone(),
-        G1,
-        UtcMicros::new(T0),
-        TEST_CLOCK_ERROR_NS,
-    )
-    .await
-    .expect_err("format 0 was never written");
-    assert!(e.is_replay(), "{e}");
+    let records = first.records().await.expect("records");
+    let last = records.last().expect("a record");
+    let mut chain = Chain::resume(Checkpoint::new(head, last.hash().expect("a hash")));
+    for format in [0, 4] {
+        chain
+            .append(
+                UtcMicros::new(T0 + 9_000_000),
+                None,
+                Body::Snapshot {
+                    covers: head,
+                    digest: [7; 32],
+                    format,
+                },
+            )
+            .expect_err("a snapshot encoding that never was is not written");
+    }
 }
 
 #[tokio::test]
@@ -2090,4 +2097,636 @@ async fn an_outcome_written_at_start_carries_the_start_s_clock_error() {
         })
         .collect();
     assert_eq!(errors, vec![777], "the outcome takes the start's reading");
+}
+
+fn cbor(bytes: &[u8]) -> ciborium::Value {
+    ciborium::from_reader(bytes).expect("CBOR")
+}
+
+fn cbor_bytes(value: &ciborium::Value) -> Vec<u8> {
+    let mut out = Vec::new();
+    ciborium::into_writer(value, &mut out).expect("CBOR");
+    out
+}
+
+fn field<'a>(value: &'a mut ciborium::Value, key: &str) -> &'a mut ciborium::Value {
+    let ciborium::Value::Map(map) = value else {
+        panic!("{key}: not a map")
+    };
+    &mut map
+        .iter_mut()
+        .find(|(k, _)| k.as_text() == Some(key))
+        .unwrap_or_else(|| panic!("no {key}"))
+        .1
+}
+
+fn item(value: &mut ciborium::Value, index: usize) -> &mut ciborium::Value {
+    let ciborium::Value::Array(items) = value else {
+        panic!("not an array")
+    };
+    &mut items[index]
+}
+
+fn int(n: u64) -> ciborium::Value {
+    ciborium::Value::Integer(n.into())
+}
+
+impl World {
+    async fn forge_snapshot(&self, bytes: &[u8], named: [u8; 32], format: u32) -> Position {
+        let mut db = JournalDb::connect(&self.writer_url, "forger", LEASE)
+            .await
+            .expect("the lease is free");
+        let mut chain = Chain::resume(db.tail().await.expect("tail").expect("a journal"));
+        let head = chain.head().position;
+        self.store.put_snapshot(head, bytes).await.expect("put");
+        let record = chain
+            .append(
+                UtcMicros::new(T0 + 9_000_000),
+                None,
+                Body::Snapshot {
+                    covers: head,
+                    digest: named,
+                    format,
+                },
+            )
+            .expect("a chained record");
+        db.append(&[record])
+            .await
+            .expect("the database takes any chained record");
+        head
+    }
+}
+
+/// The same steps in two worlds: a snapshot after a session, one more order, then the twin
+/// takes a snapshot at the head. Its bytes are exactly what a snapshot at `w`'s head would be,
+/// so a test can forge them, changed, under `w`'s head.
+async fn twin_script(w: &World, twin: &World) -> (Writer, Position, Vec<u8>) {
+    let (mut first, at) = snapshot_after_a_session(w).await;
+    let (mut same, at_too) = snapshot_after_a_session(twin).await;
+    assert_eq!(at_too, at);
+    accepted(&mut first, place(A, 9, Side::Buy, 10_000_000, 2)).await;
+    accepted(&mut same, place(A, 9, Side::Buy, 10_000_000, 2)).await;
+    let head = same
+        .snapshot(UtcMicros::new(SNAP.get() + 5))
+        .await
+        .expect("the twin's snapshot");
+    assert_eq!(head, first.head());
+    let bytes = twin
+        .store
+        .snapshot(head)
+        .await
+        .expect("get")
+        .expect("there");
+    (first, at, bytes)
+}
+
+/// The twins run a session and seal the next batch without its outcome; the twin's snapshot at
+/// the head is taken while that batch is sealed.
+async fn sealed_twin_script(w: &World, twin: &World) -> (Writer, Position, Vec<u8>) {
+    let (mut first, at) = snapshot_after_a_session(w).await;
+    let (mut same, at_too) = snapshot_after_a_session(twin).await;
+    assert_eq!(at_too, at);
+    for writer in [&mut first, &mut same] {
+        accepted(writer, place(A, 9, Side::Buy, 10_000_000, 2)).await;
+        writer
+            .seal(
+                UtcMicros::new(T0 + 120_000_000),
+                UtcMicros::new(T0 + 120_000_100),
+                REF,
+            )
+            .await
+            .expect("seal");
+    }
+    let head = same
+        .snapshot(UtcMicros::new(SNAP.get() + 5))
+        .await
+        .expect("the twin's snapshot");
+    assert_eq!(head, first.head());
+    let bytes = twin
+        .store
+        .snapshot(head)
+        .await
+        .expect("get")
+        .expect("there");
+    (first, at, bytes)
+}
+
+type Forged = (Vec<u8>, [u8; 32], u32);
+
+fn changed(real: &[u8], change: impl FnOnce(&mut ciborium::Value)) -> Forged {
+    let mut value = cbor(real);
+    change(&mut value);
+    let bytes = cbor_bytes(&value);
+    let named = digest(&bytes);
+    (bytes, named, 3)
+}
+
+/// Forges `make(real)` under the head and starts a writer: the forged snapshot must be passed
+/// over with a reason, the older one used, and the state the one before the restart. Returns
+/// the reason.
+async fn passed_over_reason(sealed: bool, make: impl FnOnce(&[u8]) -> Forged) -> String {
+    let w = world().await;
+    let twin = world().await;
+    let (first, at, real) = if sealed {
+        sealed_twin_script(&w, &twin).await
+    } else {
+        twin_script(&w, &twin).await
+    };
+    let before = first.engine().clone();
+    drop(first);
+    tokio::time::sleep(PAST_LEASE).await;
+    let (bytes, named, format) = make(&real);
+    let head = w.forge_snapshot(&bytes, named, format).await;
+    tokio::time::sleep(PAST_LEASE).await;
+    let second = w.start("b").await;
+    assert_eq!(
+        second.restored_from(),
+        Some(at),
+        "the older snapshot is used: {:?}",
+        second.passed_over()
+    );
+    assert_eq!(second.engine(), &before);
+    assert_eq!(second.passed_over().len(), 1, "{:?}", second.passed_over());
+    assert_eq!(second.passed_over()[0].0, head);
+    second.passed_over()[0].1.clone()
+}
+
+#[tokio::test]
+async fn a_twins_unchanged_snapshot_object_restores_at_the_head() {
+    let w = world().await;
+    let twin = world().await;
+    let (first, _, real) = twin_script(&w, &twin).await;
+    assert_eq!(
+        cbor_bytes(&cbor(&real)),
+        real,
+        "the bytes are canonical CBOR"
+    );
+    let before = first.engine().clone();
+    drop(first);
+    tokio::time::sleep(PAST_LEASE).await;
+    let head = w.forge_snapshot(&real, digest(&real), 3).await;
+    tokio::time::sleep(PAST_LEASE).await;
+    let second = w.start("b").await;
+    assert_eq!(second.restored_from(), Some(head));
+    assert!(
+        second.passed_over().is_empty(),
+        "{:?}",
+        second.passed_over()
+    );
+    assert_eq!(second.engine(), &before);
+}
+
+#[tokio::test]
+async fn a_snapshot_whose_assets_terms_or_record_format_are_not_the_journals_is_passed_over() {
+    let assets = passed_over_reason(false, |real| {
+        changed(real, |v| {
+            *field(item(field(v, "assets"), 0), "scale") = int(4)
+        })
+    })
+    .await;
+    assert!(assets.contains("assets"), "{assets}");
+    let terms = passed_over_reason(false, |real| {
+        changed(real, |v| *field(field(v, "terms"), "lot") = int(1))
+    })
+    .await;
+    assert!(terms.contains("terms"), "{terms}");
+    let record_format = passed_over_reason(false, |real| {
+        changed(real, |v| *field(v, "record_format") = int(2))
+    })
+    .await;
+    assert!(record_format.contains("record format 2"), "{record_format}");
+}
+
+#[tokio::test]
+async fn a_snapshot_whose_own_format_or_rule_version_is_wrong_is_passed_over() {
+    let format = passed_over_reason(false, |real| {
+        changed(real, |v| *field(v, "format") = int(0))
+    })
+    .await;
+    assert!(format.contains("format 0"), "{format}");
+    let rule = passed_over_reason(false, |real| {
+        changed(real, |v| *field(v, "rule_version") = int(2))
+    })
+    .await;
+    assert!(rule.contains("rule version 2"), "{rule}");
+}
+
+#[tokio::test]
+async fn a_snapshot_whose_position_or_hash_is_not_the_journals_is_passed_over() {
+    let generation = passed_over_reason(false, |real| {
+        changed(real, |v| {
+            *field(field(v, "position"), "gen") = ciborium::Value::Bytes(vec![0x7a; 16]);
+        })
+    })
+    .await;
+    assert!(generation.contains("position"), "{generation}");
+    let hash = passed_over_reason(false, |real| {
+        changed(real, |v| {
+            let ciborium::Value::Bytes(hash) = field(v, "hash") else {
+                panic!("a byte string")
+            };
+            hash[0] ^= 1;
+        })
+    })
+    .await;
+    assert!(hash.contains("hash"), "{hash}");
+}
+
+#[tokio::test]
+async fn a_snapshot_whose_digest_differs_or_that_does_not_decode_is_passed_over() {
+    let digest_differs = passed_over_reason(false, |real| (real.to_vec(), [9; 32], 3)).await;
+    assert!(digest_differs.contains("digest"), "{digest_differs}");
+    let unreadable = passed_over_reason(false, |_| {
+        let bytes = b"not an encoding-3 object".to_vec();
+        let named = digest(&bytes);
+        (bytes, named, 3)
+    })
+    .await;
+    assert!(unreadable.contains("unreadable"), "{unreadable}");
+    let reordered = passed_over_reason(false, |real| {
+        let mut value = cbor(real);
+        let ciborium::Value::Map(map) = &mut value else {
+            panic!("a map")
+        };
+        map.swap(0, 1);
+        let bytes = cbor_bytes(&value);
+        let named = digest(&bytes);
+        (bytes, named, 3)
+    })
+    .await;
+    assert!(reordered.contains("canonical"), "{reordered}");
+}
+
+#[tokio::test]
+async fn a_sealed_snapshot_whose_copies_of_the_batch_disagree_is_passed_over() {
+    let sealed = passed_over_reason(true, |real| {
+        changed(real, |v| {
+            *field(field(v, "book"), "sealed") = ciborium::Value::Null
+        })
+    })
+    .await;
+    assert!(sealed.contains("sealed"), "{sealed}");
+    let reference = passed_over_reason(true, |real| {
+        changed(real, |v| {
+            *field(field(v, "book"), "reference") = int(10_000_001)
+        })
+    })
+    .await;
+    assert!(reference.contains("reference"), "{reference}");
+    let batch = passed_over_reason(true, |real| {
+        changed(real, |v| {
+            let orders = field(field(field(field(v, "book"), "engine"), "sealed"), "orders");
+            *field(item(orders, 0), "batch") = int(999);
+        })
+    })
+    .await;
+    assert!(batch.contains("batch"), "{batch}");
+}
+
+#[tokio::test]
+async fn a_snapshot_after_an_outcome_keeps_the_last_frozen_reference_and_is_used() {
+    let w = world().await;
+    let (first, at) = snapshot_after_a_session(&w).await;
+    let mut value = cbor(&w.store.snapshot(at).await.expect("get").expect("there"));
+    let book = field(&mut value, "book");
+    assert_eq!(*field(book, "sealed"), ciborium::Value::Null);
+    assert_eq!(*field(book, "reference"), int(10_000_000));
+    assert_eq!(
+        *field(field(book, "engine"), "sealed"),
+        ciborium::Value::Null
+    );
+    let before = first.engine().clone();
+    drop(first);
+    tokio::time::sleep(PAST_LEASE).await;
+    let second = w.start("b").await;
+    assert_eq!(second.restored_from(), Some(at));
+    assert_eq!(second.engine(), &before);
+}
+
+#[tokio::test]
+async fn of_two_snapshots_that_pass_a_restart_uses_the_newer() {
+    let w = world().await;
+    let (mut first, at) = snapshot_after_a_session(&w).await;
+    accepted(&mut first, place(A, 9, Side::Buy, 10_000_000, 2)).await;
+    let newer = first
+        .snapshot(UtcMicros::new(SNAP.get() + 5))
+        .await
+        .expect("snapshot");
+    assert_ne!(newer, at);
+    let before = first.engine().clone();
+    drop(first);
+    tokio::time::sleep(PAST_LEASE).await;
+    let second = w.start("b").await;
+    assert_eq!(second.restored_from(), Some(newer));
+    assert!(second.passed_over().is_empty());
+    assert_eq!(second.engine(), &before);
+}
+
+#[tokio::test]
+async fn a_snapshot_record_whose_covers_is_not_the_record_before_is_refused_on_replay() {
+    for format in [1, 2, 3] {
+        let w = world().await;
+        let mut first = w.start("a").await;
+        session(&mut first).await;
+        let head = first.head();
+        drop(first);
+        tokio::time::sleep(PAST_LEASE).await;
+        w.forge(vec![(
+            None,
+            Body::Snapshot {
+                covers: Position::new(head.generation(), head.seq() - 1),
+                digest: [7; 32],
+                format,
+            },
+        )])
+        .await;
+        tokio::time::sleep(PAST_LEASE).await;
+        let db = JournalDb::connect(&w.writer_url, "b", LEASE)
+            .await
+            .expect("the lease is free");
+        let e = Writer::start(
+            db,
+            w.store.clone(),
+            G1,
+            UtcMicros::new(T0),
+            TEST_CLOCK_ERROR_NS,
+        )
+        .await
+        .expect_err("a snapshot record two records after the one it covers");
+        assert!(e.is_replay(), "encoding {format}: {e}");
+    }
+}
+
+#[tokio::test]
+async fn a_restored_writer_seals_and_clears_as_one_that_never_restarted() {
+    let w = world().await;
+    let twin = world().await;
+    let (first, at) = snapshot_after_a_session(&w).await;
+    let (mut same, at_too) = snapshot_after_a_session(&twin).await;
+    assert_eq!(at_too, at);
+    drop(first);
+    tokio::time::sleep(PAST_LEASE).await;
+    let mut second = w.start("b").await;
+    assert_eq!(second.restored_from(), Some(at));
+    for writer in [&mut second, &mut same] {
+        accepted(writer, place(B, 3, Side::Sell, 10_300_000, 1)).await;
+        writer
+            .seal(
+                UtcMicros::new(T0 + 120_000_000),
+                UtcMicros::new(T0 + 120_000_100),
+                Some(Price::new(10_300_000)),
+            )
+            .await
+            .expect("seal");
+        writer
+            .outcome(UtcMicros::new(T0 + 120_000_200), TEST_CLOCK_ERROR_NS)
+            .await
+            .expect("outcome");
+    }
+    let restored = second.records().await.expect("records");
+    let straight = same.records().await.expect("records");
+    assert_eq!(
+        restored.len(),
+        straight.len() + 1,
+        "the restored journal has the snapshot record too"
+    );
+    let after_snapshot = |records: &[fbx_journal::Record]| {
+        records
+            .iter()
+            .filter(|r| r.position.seq() > at.seq() + 1)
+            .map(|r| (r.account, r.body.clone()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(after_snapshot(&restored), after_snapshot(&straight));
+    assert!(
+        after_snapshot(&straight)
+            .iter()
+            .any(|(_, b)| matches!(b, Body::Seal { .. })),
+        "the comparison covers a seal, whose C needs every order's batch position"
+    );
+    assert_eq!(second.engine(), same.engine());
+}
+
+#[tokio::test]
+async fn a_snapshot_taken_while_a_batch_is_sealed_restores_the_sealed_batch() {
+    let w = world().await;
+    let twin = world().await;
+    let mut first = w.start("a").await;
+    let mut same = twin.start("a").await;
+    for writer in [&mut first, &mut same] {
+        session(writer).await;
+        accepted(writer, place(A, 9, Side::Buy, 10_000_000, 2)).await;
+        writer
+            .seal(
+                UtcMicros::new(T0 + 120_000_000),
+                UtcMicros::new(T0 + 120_000_100),
+                REF,
+            )
+            .await
+            .expect("seal");
+    }
+    let at = first.snapshot(SNAP).await.expect("a snapshot while sealed");
+    let before = first.engine().clone();
+    assert!(before.is_sealed());
+    drop(first);
+    tokio::time::sleep(PAST_LEASE).await;
+    let mut second = w.start("b").await;
+    assert_eq!(second.restored_from(), Some(at));
+    assert!(
+        second.passed_over().is_empty(),
+        "{:?}",
+        second.passed_over()
+    );
+    for writer in [&mut second, &mut same] {
+        if writer.engine().is_sealed() {
+            writer
+                .outcome(UtcMicros::new(T0 + 120_000_200), TEST_CLOCK_ERROR_NS)
+                .await
+                .expect("outcome");
+        }
+    }
+    let bodies = |records: &[fbx_journal::Record], from: u64| {
+        records
+            .iter()
+            .filter(|r| r.position.seq() > from)
+            .map(|r| (r.account, r.body.clone()))
+            .collect::<Vec<_>>()
+    };
+    let restored = second.records().await.expect("records");
+    let straight = same.records().await.expect("records");
+    assert_eq!(bodies(&restored, at.seq() + 1), bodies(&straight, at.seq()));
+    assert!(
+        bodies(&straight, at.seq())
+            .iter()
+            .any(|(_, b)| matches!(b, Body::Fill { .. })),
+        "the sealed batch's outcome fills"
+    );
+    assert_eq!(second.engine(), same.engine());
+}
+
+#[tokio::test]
+async fn a_snapshot_before_any_seal_gives_the_same_first_scheduled_time_as_a_replay() {
+    let w = world().await;
+    let twin = world().await;
+    let mut first = w.start("a").await;
+    let mut straight = twin.start("a").await;
+    for writer in [&mut first, &mut straight] {
+        handle(writer, Request::OpenAccount(A)).await;
+    }
+    let at = first
+        .snapshot(UtcMicros::new(T0 + 5_000_000))
+        .await
+        .expect("snapshot");
+    drop(first);
+    drop(straight);
+    tokio::time::sleep(PAST_LEASE).await;
+    let restored = w.start("b").await;
+    let replayed = twin.start("b").await;
+    assert_eq!(restored.restored_from(), Some(at));
+    assert_eq!(replayed.restored_from(), None);
+    assert_eq!(restored.resume(), replayed.resume());
+    assert_eq!(restored.resume(), Resume::Launched(UtcMicros::new(T0)));
+    assert_eq!(restored.last_scheduled(), None);
+    assert_eq!(restored.engine(), replayed.engine());
+}
+
+async fn recovered_after_a_session(w: &World) -> Writer {
+    let mut first = w.start("a").await;
+    session(&mut first).await;
+    let parent = Checkpoint::new(
+        first.head(),
+        first
+            .records()
+            .await
+            .expect("records")
+            .last()
+            .expect("a record")
+            .hash()
+            .expect("a hash"),
+    );
+    drop(first);
+    tokio::time::sleep(PAST_LEASE).await;
+    let mut db = JournalDb::connect(&w.writer_url, "recovery", LEASE)
+        .await
+        .expect("the lease is free");
+    let g2 = Generation::new(0x7a2c_4f3b_0c9e_5a8f_1b2c_3d4e_5f60_7182);
+    let (_, record) = Chain::recover(g2, parent, Vec::new(), UtcMicros::new(T0 + 90_000_000))
+        .expect("a recovery record");
+    db.append(&[record]).await.expect("append");
+    drop(db);
+    tokio::time::sleep(PAST_LEASE).await;
+    let mut second = w.start("b").await;
+    assert_eq!(
+        second.resume(),
+        Resume::Recovered(UtcMicros::new(T0 + 90_000_000))
+    );
+    accepted(&mut second, place(B, 3, Side::Sell, 10_300_000, 1)).await;
+    second
+}
+
+#[tokio::test]
+async fn the_round_trip_after_a_recovery_keeps_its_time_the_schedule_and_the_batches() {
+    let w = world().await;
+    let twin = world().await;
+    let mut second = recovered_after_a_session(&w).await;
+    let mut straight = recovered_after_a_session(&twin).await;
+    let at = second.snapshot(SNAP).await.expect("snapshot");
+    assert_ne!(
+        at.generation(),
+        G1,
+        "the snapshot is in the recovery's generation"
+    );
+    let before = second.engine().clone();
+    let resume = second.resume();
+    let last = second.last_scheduled();
+    drop(second);
+    tokio::time::sleep(PAST_LEASE).await;
+    let mut third = w.start("c").await;
+    assert_eq!(third.restored_from(), Some(at));
+    assert_eq!(third.engine(), &before);
+    assert_eq!(third.resume(), resume);
+    assert_eq!(third.last_scheduled(), last);
+    let mut commitments = Vec::new();
+    for writer in [&mut third, &mut straight] {
+        let sealed = writer
+            .seal(
+                UtcMicros::new(T0 + 120_000_000),
+                UtcMicros::new(T0 + 120_000_100),
+                REF,
+            )
+            .await
+            .expect("a seal needs every open order's batch position");
+        let records = writer.records().await.expect("records");
+        let seal = records
+            .iter()
+            .find(|r| r.position == sealed)
+            .expect("the seal record");
+        let Body::Seal { commitment, .. } = seal.body else {
+            panic!("a seal")
+        };
+        commitments.push(commitment);
+    }
+    assert_eq!(
+        commitments[0], commitments[1],
+        "the restored writer commits to the same sealed state, batch positions included"
+    );
+}
+
+#[tokio::test]
+async fn the_round_trip_keeps_rejections_ties_and_the_fee_account() {
+    let w = world().await;
+    let mut first = w.start("a").await;
+    let c = AccountId::new(3);
+    for account in [A, B, c] {
+        handle(&mut first, Request::OpenAccount(account)).await;
+        handle(&mut first, Request::Faucet(account, 0)).await;
+    }
+    first
+        .seal(
+            UtcMicros::new(T0 + 60_000_000),
+            UtcMicros::new(T0 + 60_000_100),
+            REF,
+        )
+        .await
+        .expect("seal");
+    first
+        .outcome(UtcMicros::new(T0 + 60_000_200), TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("outcome");
+    accepted(&mut first, place(A, 1, Side::Sell, 10_000_000, 1)).await;
+    accepted(&mut first, place(B, 1, Side::Sell, 10_000_000, 1)).await;
+    accepted(&mut first, place(c, 1, Side::Buy, 10_000_000, 1)).await;
+    assert_eq!(
+        handle(&mut first, place(A, 2, Side::Buy, 12_000_000, 1)).await,
+        Reply::Rejected(Reject::Collar)
+    );
+    first
+        .seal(
+            UtcMicros::new(T0 + 120_000_000),
+            UtcMicros::new(T0 + 120_000_100),
+            REF,
+        )
+        .await
+        .expect("seal");
+    first
+        .outcome(UtcMicros::new(T0 + 120_000_200), TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("outcome");
+    let at = first.snapshot(SNAP).await.expect("snapshot");
+    let before = first.engine().clone();
+    assert!(before.fee_account() > 0, "the aggressive fills paid");
+    assert_ne!(
+        before.rotation().get(A),
+        before.rotation().get(B),
+        "the tie moved one seller's rotation number"
+    );
+    assert_eq!(
+        before.remembered(A, 2).map(|a| a.reply.clone()),
+        Some(Reply::Rejected(Reject::Collar))
+    );
+    drop(first);
+    tokio::time::sleep(PAST_LEASE).await;
+    let second = w.start("b").await;
+    assert_eq!(second.restored_from(), Some(at));
+    assert_eq!(second.engine(), &before);
 }

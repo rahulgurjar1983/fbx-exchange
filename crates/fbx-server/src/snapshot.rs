@@ -172,3 +172,77 @@ pub(crate) async fn check(
     }
     Ok(found)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::encoding3::{Object, decode, reject_text};
+    use fbx_core::engine::Reject;
+
+    const STATE: &str = include_str!("../../../check/snapshot_encoding_3_state.json");
+    const HEX: &str = include_str!("../../../check/snapshot_encoding_3.hex");
+
+    fn published() -> (Vec<u8>, String) {
+        let mut lines = HEX.lines();
+        let hex = lines.next().expect("the bytes");
+        let sha = lines
+            .next()
+            .and_then(|l| l.strip_prefix("sha256 "))
+            .expect("the SHA-256");
+        let bytes = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("hex"))
+            .collect();
+        (bytes, sha.to_owned())
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn the_rust_encoder_makes_the_oracles_bytes_from_its_state() {
+        let (bytes, sha) = published();
+        let state: serde_json::Value = serde_json::from_str(STATE).expect("the state parses");
+        let object: Object =
+            serde_json::from_value(state).expect("the state is an encoding-3 object");
+        let (head, book) = object
+            .into_parts()
+            .expect("the state is one the writer could make");
+        let encoded = encode(head, &book).expect("encodes");
+        assert_eq!(hex(&encoded), hex(&bytes));
+        assert_eq!(hex(&digest(&encoded)), sha);
+    }
+
+    #[test]
+    fn the_rust_decoder_reads_the_oracles_bytes_back_to_its_state() {
+        let (bytes, _) = published();
+        let state: serde_json::Value = serde_json::from_str(STATE).expect("the state parses");
+        let object = decode(&bytes).expect("decodes");
+        assert_eq!(serde_json::to_value(&object).expect("json"), state);
+    }
+
+    #[test]
+    fn the_schema_names_every_reject_as_the_records_do() {
+        for reject in [
+            Reject::NoReference,
+            Reject::Collar,
+            Reject::TooLarge,
+            Reject::ZeroSize,
+            Reject::Funds,
+            Reject::SelfTrade,
+            Reject::TooManyOpen,
+            Reject::UnknownAccount,
+            Reject::AccountExists,
+            Reject::UnknownOrder,
+            Reject::AlreadyFilled,
+            Reject::AlreadyCancelled,
+            Reject::AlreadyExpired,
+            Reject::ChangedByFill,
+            Reject::FaucetUsed,
+            Reject::OutcomePending,
+        ] {
+            assert_eq!(reject_text(reject), fbx_journal::reject_name(reject));
+        }
+    }
+}

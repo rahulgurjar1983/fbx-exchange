@@ -116,11 +116,15 @@
     "hash": "0a209165fecab63abd2be3fa43869e7b8783d5252df70b211cf1de7b061b52fc"
   },
   {
-    "line": "{\"account\":null,\"body\":{\"covers_gen\":\"c0ffee00112233445566778899aabbcc\",\"covers_seq\":28,\"digest\":\"abababababababababababababababababababababababababababababababab\",\"format\":1},\"fmt\":1,\"gen\":\"c0ffee00112233445566778899aabbcc\",\"kind\":\"snapshot\",\"prev\":\"0a209165fecab63abd2be3fa43869e7b8783d5252df70b211cf1de7b061b52fc\",\"seq\":29,\"time\":\"2026-11-05T02:00:00.000000Z\"}",
-    "hash": "b9db7562e4444afc110bbd03e8a47410fb9e2e0cadc7c2761a77b4fefec5b77a"
+    "line": "{\"account\":null,\"body\":{\"covers_gen\":\"c0ffee00112233445566778899aabbcc\",\"covers_seq\":28,\"digest\":\"7d966dbcdfdd766218e083b2e5eff6122f53ec3bd13c246c432aa4006ee60523\",\"format\":3},\"fmt\":1,\"gen\":\"c0ffee00112233445566778899aabbcc\",\"kind\":\"snapshot\",\"prev\":\"0a209165fecab63abd2be3fa43869e7b8783d5252df70b211cf1de7b061b52fc\",\"seq\":29,\"time\":\"2026-11-05T02:00:00.000000Z\"}",
+    "hash": "22a464855328c9baef463448a48f24052f0556e809f567104de3321d477357a1"
   },
   {
-    "line": "{\"account\":\"00000000000000000000000000000001\",\"body\":{\"book\":\"BTC-USDT\",\"order\":11,\"released\":4000},\"fmt\":1,\"gen\":\"c0ffee00112233445566778899aabbcc\",\"kind\":\"fee_released\",\"prev\":\"b9db7562e4444afc110bbd03e8a47410fb9e2e0cadc7c2761a77b4fefec5b77a\",\"seq\":30,\"time\":\"2026-11-05T02:00:00.000000Z\"}",
-    "hash": "06c140e5764a80077bbd74fb30b9141ee7b7cb60de9bb965ae8591a04b1fb65c"
+    "line": "{\"account\":\"00000000000000000000000000000001\",\"body\":{\"book\":\"BTC-USDT\",\"order\":11,\"released\":4000},\"fmt\":1,\"gen\":\"c0ffee00112233445566778899aabbcc\",\"kind\":\"fee_released\",\"prev\":\"22a464855328c9baef463448a48f24052f0556e809f567104de3321d477357a1\",\"seq\":30,\"time\":\"2026-11-05T02:00:00.000000Z\"}",
+    "hash": "d034d783d16949896af82ea442ab534c6e6b641e98fefc5d356913c108e0ece2"
+  },
+  {
+    "line": "{\"account\":null,\"body\":{\"covers_gen\":\"c0ffee00112233445566778899aabbcc\",\"covers_seq\":30,\"digest\":\"abababababababababababababababababababababababababababababababab\",\"format\":2},\"fmt\":1,\"gen\":\"c0ffee00112233445566778899aabbcc\",\"kind\":\"snapshot\",\"prev\":\"d034d783d16949896af82ea442ab534c6e6b641e98fefc5d356913c108e0ece2\",\"seq\":31,\"time\":\"2026-11-05T02:00:01.000000Z\"}",
+    "hash": "9838e12270acf3976da09ffcdf24a10b843839873245bab06280b3f1ab8e5a33"
   }
 ]
