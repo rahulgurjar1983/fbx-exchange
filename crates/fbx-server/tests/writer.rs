@@ -998,9 +998,15 @@ async fn a_replay_from_the_launch_checks_every_named_snapshot_against_the_state_
     let db = JournalDb::connect(&w.writer_url, "auditor", LEASE)
         .await
         .expect("the lease is free");
-    let e = Writer::start_from_launch(db, w.store.clone(), G1, UtcMicros::new(T0))
-        .await
-        .expect_err("the named snapshot is not the state it covers");
+    let e = Writer::start_from_launch(
+        db,
+        w.store.clone(),
+        G1,
+        UtcMicros::new(T0),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect_err("the named snapshot is not the state it covers");
     assert!(e.is_replay(), "{e}");
 }
 
@@ -1069,9 +1075,15 @@ async fn the_drill_reads_every_named_snapshot_and_reports_one_that_is_missing() 
     let db = JournalDb::connect(&w.writer_url, "drill", LEASE)
         .await
         .expect("the lease is free");
-    let drill = Writer::start_from_launch(db, w.store.clone(), G1, UtcMicros::new(T0))
-        .await
-        .expect("the journal replays");
+    let drill = Writer::start_from_launch(
+        db,
+        w.store.clone(),
+        G1,
+        UtcMicros::new(T0),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("the journal replays");
     let found = drill.check_snapshots().await.expect("check");
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].0, tail);
@@ -1152,9 +1164,15 @@ async fn the_last_clearing_price_and_its_time_survive_a_restart() {
     let db = JournalDb::connect(&w.writer_url, "c", LEASE)
         .await
         .expect("the lease is free");
-    let from_launch = Writer::start_from_launch(db, w.store.clone(), G1, UtcMicros::new(T0))
-        .await
-        .expect("start");
+    let from_launch = Writer::start_from_launch(
+        db,
+        w.store.clone(),
+        G1,
+        UtcMicros::new(T0),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("start");
     assert_eq!(from_launch.last_clear(), clear);
 }
 
@@ -1184,9 +1202,15 @@ async fn a_snapshot_record_of_an_older_format_is_kept_unchecked_and_passed_over(
     let db = JournalDb::connect(&w.writer_url, "c", LEASE)
         .await
         .expect("the lease is free");
-    Writer::start_from_launch(db, w.store.clone(), G1, UtcMicros::new(T0))
-        .await
-        .expect("an older snapshot record does not stop the drill's replay");
+    Writer::start_from_launch(
+        db,
+        w.store.clone(),
+        G1,
+        UtcMicros::new(T0),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("an older snapshot record does not stop the drill's replay");
 }
 
 #[tokio::test]
