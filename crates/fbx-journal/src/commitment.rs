@@ -71,12 +71,13 @@ impl SealedState<'_> {
     ///
     /// # Errors
     ///
-    /// Fails if the book id is empty, not ASCII or over [`BOOK_BYTES`], if an account with an
-    /// open order has no rotation number, if an order's batch number is not its batch
-    /// position's sequence number, or if there are 2^32 or more orders.
+    /// Fails if the book id is outside its grammar (record format 1, section 3: 1 to
+    /// [`BOOK_BYTES`] characters of `A-Z`, `0-9` and single hyphens, neither first nor last),
+    /// if an account with an open order has no rotation number, if an order's batch number is
+    /// not its batch position's sequence number, or if there are 2^32 or more orders.
     pub fn encode(&self) -> Result<Vec<u8>, CommitError> {
         let book = self.book.as_bytes();
-        if book.is_empty() || book.len() > BOOK_BYTES || !self.book.is_ascii() {
+        if !book_id_well_formed(book) {
             return Err(CommitError::bad_book());
         }
         let mut orders: Vec<&SealedOrder> = self.orders.iter().collect();
@@ -132,6 +133,17 @@ impl SealedState<'_> {
     pub fn commitment(&self) -> Result<Commitment, CommitError> {
         Ok(Commitment(Sha256::digest(self.encode()?).into()))
     }
+}
+
+/// Whether `id` matches `^[A-Z0-9]+(-[A-Z0-9]+)*$` and is 1 to [`BOOK_BYTES`] bytes long.
+fn book_id_well_formed(id: &[u8]) -> bool {
+    (1..=BOOK_BYTES).contains(&id.len())
+        && id.split(|b| *b == b'-').all(|part| {
+            !part.is_empty()
+                && part
+                    .iter()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        })
 }
 
 fn count(n: usize) -> Result<[u8; 4], CommitError> {

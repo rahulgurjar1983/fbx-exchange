@@ -19,7 +19,10 @@ enum Kind {
 }
 
 impl CommitError {
-    pub(crate) const fn bad_book() -> Self {
+    /// The book id is outside its grammar: 1 to 40 characters of `A-Z`, `0-9` and single
+    /// hyphens, neither first nor last (record format 1, section 3).
+    #[must_use]
+    pub const fn bad_book() -> Self {
         Self {
             kind: Kind::BadBook,
         }
@@ -71,7 +74,7 @@ impl CommitError {
         matches!(self.kind, Kind::TooMany)
     }
 
-    /// The book id was empty, not ASCII or over the 40 bytes the encoding holds.
+    /// The book id was outside its grammar, so the 40 bytes could not hold it unambiguously.
     #[must_use]
     pub const fn is_bad_book(&self) -> bool {
         matches!(self.kind, Kind::BadBook)
@@ -81,7 +84,9 @@ impl CommitError {
 impl fmt::Display for CommitError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.kind {
-            Kind::BadBook => f.write_str("a book id that is empty, not ASCII or over 40 bytes"),
+            Kind::BadBook => f.write_str(
+                "a book id that is not 1 to 40 characters of A-Z, 0-9 and single hyphens",
+            ),
             Kind::MissingRotation(account) => {
                 write!(
                     f,
