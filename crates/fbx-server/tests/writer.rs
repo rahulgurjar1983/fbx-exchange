@@ -2180,37 +2180,6 @@ async fn twin_script(w: &World, twin: &World) -> (Writer, Position, Vec<u8>) {
     (first, at, bytes)
 }
 
-/// The twins run a session and seal the next batch without its outcome; the twin's snapshot at
-/// the head is taken while that batch is sealed.
-async fn sealed_twin_script(w: &World, twin: &World) -> (Writer, Position, Vec<u8>) {
-    let (mut first, at) = snapshot_after_a_session(w).await;
-    let (mut same, at_too) = snapshot_after_a_session(twin).await;
-    assert_eq!(at_too, at);
-    for writer in [&mut first, &mut same] {
-        accepted(writer, place(A, 9, Side::Buy, 10_000_000, 2)).await;
-        writer
-            .seal(
-                UtcMicros::new(T0 + 120_000_000),
-                UtcMicros::new(T0 + 120_000_100),
-                REF,
-            )
-            .await
-            .expect("seal");
-    }
-    let head = same
-        .snapshot(UtcMicros::new(SNAP.get() + 5))
-        .await
-        .expect("the twin's snapshot");
-    assert_eq!(head, first.head());
-    let bytes = twin
-        .store
-        .snapshot(head)
-        .await
-        .expect("get")
-        .expect("there");
-    (first, at, bytes)
-}
-
 #[tokio::test]
 async fn a_twins_unchanged_snapshot_object_restores_at_the_head() {
     let w = world().await;
