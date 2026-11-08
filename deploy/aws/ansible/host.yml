@@ -1,0 +1,149 @@
+- name: The fbx try host
+  hosts: try
+  become: true
+  vars:
+    deploy: "{{ playbook_dir }}/../.."
+    aws: "{{ playbook_dir }}/.."
+  tasks:
+    - name: Packages
+      ansible.builtin.apt:
+        name: [acl, chrony, docker.io, docker-compose, amazon-ecr-credential-helper, openssl, python3]
+        state: present
+        update_cache: true
+        cache_valid_time: 86400
+
+    - name: Services present
+      ansible.builtin.service_facts:
+
+    - name: systemd-timesyncd is off
+      ansible.builtin.systemd_service:
+        name: systemd-timesyncd
+        state: stopped
+        enabled: false
+        masked: true
+      when: "'systemd-timesyncd.service' in ansible_facts.services"
+
+    - name: The host's chrony takes the Amazon Time Sync endpoint alone
+      ansible.builtin.copy:
+        src: "{{ aws }}/chrony.host.conf"
+        dest: /etc/chrony/chrony.conf
+        mode: "0644"
+      notify: Restart chrony
+
+    - name: chrony runs
+      ansible.builtin.systemd_service:
+        name: chrony
+        state: started
+        enabled: true
+
+    - name: sshd takes keys only and no root
+      ansible.builtin.copy:
+        dest: /etc/ssh/sshd_config.d/10-fbx.conf
+        content: |
+          PasswordAuthentication no
+          KbdInteractiveAuthentication no
+          PermitRootLogin no
+        mode: "0644"
+      notify: Reload ssh
+
+    - name: Docker pulls from ECR with the instance's role
+      ansible.builtin.copy:
+        dest: /root/.docker/config.json
+        content: "{{ {'credHelpers': {registry: 'ecr-login'}} | to_nice_json }}\n"
+        mode: "0600"
+
+    - name: Docker runs
+      ansible.builtin.systemd_service:
+        name: docker
+        state: started
+        enabled: true
+
+    - name: The fbx user owns the secrets
+      ansible.builtin.user:
+        name: fbx
+        system: true
+        shell: /usr/sbin/nologin
+        create_home: false
+      register: fbx_user
+
+    - name: Directories
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: directory
+        owner: "{{ item.owner }}"
+        group: "{{ item.owner }}"
+        mode: "{{ item.mode }}"
+      loop:
+        - { path: /opt/fbx, owner: root, mode: "0755" }
+        - { path: /opt/fbx/deploy, owner: root, mode: "0755" }
+        - { path: /opt/fbx/caddy, owner: root, mode: "0755" }
+        - { path: /opt/fbx/caddy/data, owner: "65532", mode: "0700" }
+        - { path: /opt/fbx/caddy/config, owner: "65532", mode: "0700" }
+
+    - name: The stack's files
+      ansible.builtin.copy:
+        src: "{{ item.src }}"
+        dest: "/opt/fbx/deploy/{{ item.dest }}"
+        mode: "{{ item.mode | default('0644') }}"
+      loop:
+        - { src: "{{ deploy }}/compose.yaml", dest: compose.yaml }
+        - { src: "{{ deploy }}/make-secrets.sh", dest: make-secrets.sh, mode: "0755" }
+        - { src: "{{ aws }}/compose.cert.yaml", dest: compose.cert.yaml }
+        - { src: "{{ aws }}/Caddyfile.cert", dest: Caddyfile.cert }
+        - { src: "{{ aws }}/chrony.cert.conf", dest: chrony.cert.conf }
+      notify: Restart the stack
+
+    - name: The secrets, made on the host once
+      ansible.builtin.command:
+        cmd: /opt/fbx/deploy/make-secrets.sh /opt/fbx/secrets
+        creates: /opt/fbx/secrets/master_key
+      become_user: fbx
+      no_log: true
+
+    - name: The stack's settings
+      ansible.builtin.copy:
+        dest: /opt/fbx/host.env
+        content: |
+          FBX_SECRETS=/opt/fbx/secrets
+          FBX_ENVIRONMENT=certification
+          FBX_UID={{ fbx_user.uid }}
+          FBX_GID={{ fbx_user.group }}
+          FBX_SEAL_INTERVAL_MS=60000
+          FBX_RETENTION_DAYS=1
+          FBX_EXCHANGE_IMAGE={{ images['fbx-exchange'] }}
+          FBX_MINIO_IMAGE={{ images['fbx-minio'] }}
+          FBX_CHRONY_IMAGE={{ images['fbx-chrony'] }}
+          FBX_FRONT_IMAGE={{ images['fbx-front'] }}
+        mode: "0640"
+      notify: Restart the stack
+
+    - name: The stack's unit
+      ansible.builtin.copy:
+        src: "{{ aws }}/fbx-try.service"
+        dest: /etc/systemd/system/fbx-try.service
+        mode: "0644"
+      notify: Restart the stack
+
+    - name: The stack runs at boot
+      ansible.builtin.systemd_service:
+        name: fbx-try
+        enabled: true
+        state: started
+        daemon_reload: true
+
+  handlers:
+    - name: Restart chrony
+      ansible.builtin.systemd_service:
+        name: chrony
+        state: restarted
+
+    - name: Reload ssh
+      ansible.builtin.systemd_service:
+        name: ssh
+        state: reloaded
+
+    - name: Restart the stack
+      ansible.builtin.systemd_service:
+        name: fbx-try
+        state: restarted
+        daemon_reload: true

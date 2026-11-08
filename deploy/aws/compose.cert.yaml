@@ -1,0 +1,28 @@
+services:
+  minio:
+    image: ${FBX_MINIO_IMAGE:?FBX_MINIO_IMAGE must name the minio image by digest}
+    build: !reset null
+  storage:
+    image: ${FBX_MINIO_IMAGE:?FBX_MINIO_IMAGE must name the minio image by digest}
+    pull_policy: missing
+  chrony:
+    image: ${FBX_CHRONY_IMAGE:?FBX_CHRONY_IMAGE must name the chrony image by digest}
+    build: !reset null
+    volumes:
+      - ./chrony.cert.conf:/etc/chrony/chrony.conf:ro
+  install:
+    image: ${FBX_EXCHANGE_IMAGE:?FBX_EXCHANGE_IMAGE must name the exchange image by digest}
+    build: !reset null
+  exchange:
+    image: ${FBX_EXCHANGE_IMAGE:?FBX_EXCHANGE_IMAGE must name the exchange image by digest}
+    ports: !override
+      - "80:8000"
+      - "443:8443"
+  front:
+    image: ${FBX_FRONT_IMAGE:?FBX_FRONT_IMAGE must name the front image by digest}
+    build: !reset null
+    tmpfs: !reset []
+    volumes:
+      - ./Caddyfile.cert:/etc/caddy/Caddyfile:ro
+      - /opt/fbx/caddy/data:/data
+      - /opt/fbx/caddy/config:/config

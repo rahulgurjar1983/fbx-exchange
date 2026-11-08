@@ -1,0 +1,17 @@
+[Unit]
+Description=The fbx try host's Compose stack
+Requires=docker.service
+After=docker.service network-online.target chrony.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/opt/fbx/deploy
+EnvironmentFile=/opt/fbx/host.env
+ExecStart=/usr/bin/docker compose -p fbx -f compose.yaml -f compose.cert.yaml up -d --no-build --remove-orphans
+ExecStop=/usr/bin/docker compose -p fbx -f compose.yaml -f compose.cert.yaml down
+TimeoutStartSec=900
+
+[Install]
+WantedBy=multi-user.target
