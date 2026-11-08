@@ -133,6 +133,28 @@ fn format_1_credits() -> Result<[Credit; 2], JournalError> {
 /// replay checks what it reads.
 pub(crate) fn check_format_1(body: &Body) -> Result<(), JournalError> {
     match body {
+        Body::OrderAccepted {
+            reference: None, ..
+        } => Err(JournalError::new(
+            "an accepted order without the reference in force",
+            "null",
+        )),
+        Body::OrderRejected {
+            reason: Reject::NoReference,
+            reference: Some(reference),
+            ..
+        } => Err(JournalError::new(
+            "a no_reference rejection with a reference",
+            reference.ticks(),
+        )),
+        Body::RequestRefused {
+            request: QueuedRequest::Cancel,
+            reference: Some(reference),
+            ..
+        } => Err(JournalError::new(
+            "a cancel's refusal with a reference",
+            reference.ticks(),
+        )),
         Body::OrderRejected { reason, .. } if !PLACE_REJECTS.contains(reason) => Err(
             JournalError::new("a reject name a place cannot carry", reject_name(*reason)),
         ),
