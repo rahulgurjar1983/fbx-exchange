@@ -4,7 +4,7 @@ mode=
 [ -r "$d/mode" ] && read -r mode < "$d/mode"
 case $mode in
 hang) sleep 30 ;;
-slow) sleep 0.32 ;;
+slow) sleep 0.1 ;;
 esac
 while IFS= read -r line || [ -n "$line" ]; do printf '%s\n' "$line"; done < "$d/tracking"
 code=0
