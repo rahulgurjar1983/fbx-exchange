@@ -84,6 +84,26 @@ def serving(host):
     print(f"PASS: /v1/markets answers over verified TLS for {host}, and HTTP on 80 redirects to HTTPS")
 
 
+def survives_a_restart(host):
+    ssh(host, "sudo docker restart fbx-exchange-1")
+    deadline = time.monotonic() + 90
+    while True:
+        try:
+            status, _ = fbx_request.call(f"https://{host}", "GET", "/v1/markets")
+        except OSError:
+            status = None
+        if status == 200:
+            break
+        if time.monotonic() > deadline:
+            fail(f"after the exchange restarted, /v1/markets answered {status} for 90 s")
+        time.sleep(3)
+    owner = ssh(host, "sudo docker inspect --format '{{.HostConfig.NetworkMode}}' fbx-exchange-1 fbx-front-1").split()
+    holder = ssh(host, "sudo docker inspect --format '{{.Id}}' fbx-net-1").strip()
+    if owner != [f"container:{holder}"] * 2:
+        fail(f"the exchange and the front do not share the holder's network namespace: {owner}")
+    print("PASS: after the exchange restarts, the front serves again through the namespace both share with the holder")
+
+
 def images(host, commit):
     account = aws("sts", "get-caller-identity")["Account"]
     registry = f"{account}.dkr.ecr.{REGION}.amazonaws.com"
@@ -303,6 +323,7 @@ def main(argv):
             fail(f"{tool} is required")
     host, commit = argv[1], argv[2]
     serving(host)
+    survives_a_restart(host)
     images(host, commit)
     environment(host)
     clock(host)
