@@ -1698,6 +1698,49 @@ async fn signed(
 
 const ORDER: &str = r#"{"client_id":1,"lots":1,"price":6000000,"side":"buy","tif":"gtc"}"#;
 
+fn credits_follow_the_utc_day(
+    mine: &[&Body],
+    (first_before, first_after): (u64, u64),
+    (before, after): (u64, u64),
+    (second, v): (u16, &serde_json::Value),
+) {
+    let days: Vec<u64> = mine
+        .iter()
+        .filter_map(|b| match b {
+            Body::FaucetCredit { day, .. } => Some(u64::from(*day)),
+            _ => None,
+        })
+        .collect();
+    let first = *days.first().expect("the first claim's credit");
+    assert!(
+        first == first_before || first == first_after,
+        "the first credit's day {first} is the UTC day of its claim ({first_before} or {first_after})"
+    );
+    if let Some(&next) = days.get(1) {
+        assert!(
+            next == before || next == after,
+            "the second credit's day {next} is the UTC day of its claim ({before} or {after})"
+        );
+    }
+    let refused = (second, v["code"].as_str()) == (409, Some("faucet_used"));
+    if first == before && before == after {
+        assert!(
+            refused && days.len() == 1,
+            "a second claim the same UTC day is refused: {second} {v} {days:?}"
+        );
+    } else if first < before {
+        assert!(
+            second == 200 && days.len() == 2 && days[1] > first,
+            "a claim on a later UTC day is credited: {second} {v} {days:?}"
+        );
+    } else {
+        assert!(
+            (refused && days.len() == 1) || (second == 200 && days.len() == 2 && days[1] > first),
+            "a claim at midnight is refused with one credit or credited on the new day: {second} {v} {days:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_key_the_command_makes_claims_the_faucet_and_its_secret_is_shown_once_on_standard_output()
 {
@@ -1730,7 +1773,9 @@ async fn a_key_the_command_makes_claims_the_faucet_and_its_secret_is_shown_once_
             .as_secs()
             / 86_400
     };
+    let first_before = utc_day();
     let (status, v) = signed(x.addr, &key, 1, ("POST", "/v1/faucet", "")).await;
+    let first_after = utc_day();
     assert_eq!(
         status, 200,
         "the faucet answers a key the command made: {v}"
@@ -1758,31 +1803,12 @@ async fn a_key_the_command_makes_claims_the_faucet_and_its_secret_is_shown_once_
         1,
         "a second claim opens nothing: {mine:?}"
     );
-    let days: Vec<u64> = mine
-        .iter()
-        .filter_map(|b| match b {
-            Body::FaucetCredit { day, .. } => Some(u64::from(*day)),
-            _ => None,
-        })
-        .collect();
-    let first = *days.first().expect("the first claim's credit");
-    let refused = (second, v["code"].as_str()) == (409, Some("faucet_used"));
-    if first == before && before == after {
-        assert!(
-            refused && days.len() == 1,
-            "a second claim the same UTC day is refused: {second} {v} {days:?}"
-        );
-    } else if first < before {
-        assert!(
-            second == 200 && days.len() == 2 && days[1] > first,
-            "a claim on a later UTC day is credited: {second} {v} {days:?}"
-        );
-    } else {
-        assert!(
-            (refused && days.len() == 1) || (second == 200 && days.len() == 2 && days[1] > first),
-            "a claim at midnight is refused with one credit or credited on the new day: {second} {v} {days:?}"
-        );
-    }
+    credits_follow_the_utc_day(
+        &mine,
+        (first_before, first_after),
+        (before, after),
+        (second, &v),
+    );
     let rows: i64 = connect(&setting(&x, "FBX_KEYS_URL"))
         .await
         .query_one("SELECT count(*) FROM api_key WHERE secret IS NOT NULL", &[])
