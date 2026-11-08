@@ -62,7 +62,7 @@ and `check/docker_smoke.sh` uses it unchanged; the host adds `deploy/aws/compose
 | Cloud | one `t3.small` (Nitro) on Debian 13 with an instance profile that may only read ECR; an Elastic IP; a Route 53 `A` record; one security group, the only one attached, open on TCP 80 and 443 to all and 22 to the operator's address alone (IPv4, no IPv6 rule), egress open (UDP 123 to the endpoint included); one ECR repository per built service, `force_delete` on so destroy works; a monthly AWS budget at US$30 filtered to this host's tag, notifying an SNS topic whose policy lets only AWS Budgets publish and only this account subscribe | Terraform, `deploy/aws/terraform/`; state in its own S3 bucket with versioning, encryption and every public access blocked |
 | Host | Docker from Debian; host chrony with `server 169.254.169.123 prefer iburst minpoll 4 maxpoll 4` as its only source and `systemd-timesyncd` off; sshd with keys only and no root login; the secrets made on the host by `make-secrets.sh`, never copied off it; a systemd unit that runs the stack with `--no-build` at boot | Ansible, `deploy/aws/ansible/` |
 | The clock | the host's chrony keeps the system clock, which the server reads, on the endpoint, and the server reads that chrony's error through its monitoring port (`cmdallow` for the Docker networks alone, `172.16.0.0/12`; the security group keeps UDP 323 closed from outside; chrony answers only monitoring commands over the network). The chrony container does not run on the try host: measured on it, the container's bound ran 0.76 to 1.00 ms against the host's 0.56 to 0.60 ms, because its requests cross Docker's NAT, while the clock both measure is the host's (Records 7) | Ansible, the override |
-| TLS | the front and the exchange share one network namespace, as in the local stack, but it belongs to a holder container that only sleeps (the pattern of a Kubernetes pod's pause container), so an exchange that exits and is restarted, as the server is built to, rejoins it and the front keeps serving; the front gets a site for `cert.fbatchex.com` with automatic HTTPS on internal ports 8080 and 8443, which the holder publishes as 80 and 443; its `/data` and `/config` are named volumes, so the certificate survives a restart; port 80 answers the ACME challenge and redirects the rest | Caddy's own ACME, the override |
+| TLS | the front, in the exchange's network namespace as now, gets a site for `cert.fbatchex.com` with automatic HTTPS on internal ports 8080 and 8443, which the exchange service publishes as 80 and 443; its `/data` and `/config` are named volumes, so the certificate survives a restart; port 80 answers the ACME challenge and redirects the rest | Caddy's own ACME, the override |
 | Images | every built service (exchange, front, minio, and chrony for the local stack) built here from one commit of main (the smoke's build), pushed to ECR tagged with the commit; the override names each image it runs by digest | Docker |
 
 Slice 1 keeps PostgreSQL and MinIO on the instance's disk, so its journal is not lasting: it can
@@ -84,20 +84,17 @@ on the operator's machine, owner-only, and only its public half is given to AWS.
 does), never prints a secret, and proves, on the live host:
 1. **Serving.** `/v1/markets` answers over verified TLS for `cert.fbatchex.com`; HTTP on 80
    redirects to HTTPS.
-2. **Restart.** After `docker restart` of the exchange, `/v1/markets` answers again within 90
-   seconds (the old lease runs out first), and the exchange and the front both use the holder's
-   network namespace.
-3. **Images.** The exchange, front and minio containers run, each from the ECR digest of its
+2. **Images.** The exchange, front and minio containers run, each from the ECR digest of its
    service at `<commit>`.
-4. **Environment.** The exchange container's `FBX_ENVIRONMENT` is `certification` and its
+3. **Environment.** The exchange container's `FBX_ENVIRONMENT` is `certification` and its
    `FBX_SEAL_INTERVAL_MS` is `60000`.
-5. **Clock.** The host's effective chrony configuration has exactly one source,
+4. **Clock.** The host's effective chrony configuration has exactly one source,
    `server 169.254.169.123`, and no pool, peer, refclock or leap table; it is synchronised to
    it with leap status Normal; the exchange's settings point at the host's chrony, and read
    through the exchange's own `chronyc` it names that one source; the chrony container is not
    running; and the error, by the formula of `crates/fbx-api/src/chrony.rs`, is under 1 ms both
    on the host and as the exchange reads it.
-6. **Seals.** From a journal head taken at the start, at least three seals follow, one minute
+5. **Seals.** From a journal head taken at the start, at least three seals follow, one minute
    apart by their scheduled times; no `seal_skipped` in that window; every `clock_sample` in it
    has an error of at most 1,000,000 ns; every outcome's `clock_error_ns` is at most 1,000,000.
 7. **Trading.** Two keys, for two new accounts, made on the host with `fbx-exchange key create`
