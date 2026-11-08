@@ -1730,7 +1730,6 @@ async fn a_key_the_command_makes_claims_the_faucet_and_its_secret_is_shown_once_
             .as_secs()
             / 86_400
     };
-    let first_day = utc_day();
     let (status, v) = signed(x.addr, &key, 1, ("POST", "/v1/faucet", "")).await;
     assert_eq!(
         status, 200,
@@ -1738,17 +1737,9 @@ async fn a_key_the_command_makes_claims_the_faucet_and_its_secret_is_shown_once_
     );
     let (status, v) = signed(x.addr, &key, 2, ("POST", "/v1/orders", ORDER)).await;
     assert_eq!(status, 200, "a trade key places: {v}");
-    let (status, v) = signed(x.addr, &key, 3, ("POST", "/v1/faucet", "")).await;
-    let same_day = utc_day() == first_day;
-    if same_day {
-        assert_eq!(
-            (status, v["code"].as_str()),
-            (409, Some("faucet_used")),
-            "a second claim the same UTC day: {v}"
-        );
-    } else {
-        assert_eq!(status, 200, "a claim on a new UTC day: {v}");
-    }
+    let before = utc_day();
+    let (second, v) = signed(x.addr, &key, 3, ("POST", "/v1/faucet", "")).await;
+    let after = utc_day();
     let account_id = u128::from_str_radix(account, 16).expect("hex");
     let records = x.records().await;
     let mine: Vec<&Body> = records
@@ -1767,13 +1758,31 @@ async fn a_key_the_command_makes_claims_the_faucet_and_its_secret_is_shown_once_
         1,
         "a second claim opens nothing: {mine:?}"
     );
-    assert_eq!(
-        mine.iter()
-            .filter(|b| matches!(b, Body::FaucetCredit { .. }))
-            .count(),
-        if same_day { 1 } else { 2 },
-        "one credit a UTC day: {mine:?}"
-    );
+    let days: Vec<u64> = mine
+        .iter()
+        .filter_map(|b| match b {
+            Body::FaucetCredit { day, .. } => Some(u64::from(*day)),
+            _ => None,
+        })
+        .collect();
+    let first = *days.first().expect("the first claim's credit");
+    let refused = (second, v["code"].as_str()) == (409, Some("faucet_used"));
+    if first == before && before == after {
+        assert!(
+            refused && days.len() == 1,
+            "a second claim the same UTC day is refused: {second} {v} {days:?}"
+        );
+    } else if first < before {
+        assert!(
+            second == 200 && days.len() == 2 && days[1] > first,
+            "a claim on a later UTC day is credited: {second} {v} {days:?}"
+        );
+    } else {
+        assert!(
+            (refused && days.len() == 1) || (second == 200 && days.len() == 2 && days[1] > first),
+            "a claim at midnight is refused with one credit or credited on the new day: {second} {v} {days:?}"
+        );
+    }
     let rows: i64 = connect(&setting(&x, "FBX_KEYS_URL"))
         .await
         .query_one("SELECT count(*) FROM api_key WHERE secret IS NOT NULL", &[])
