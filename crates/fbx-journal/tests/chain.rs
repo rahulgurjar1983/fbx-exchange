@@ -370,6 +370,7 @@ fn a_balance_beyond_json_numbers_round_trips_as_a_decimal_string() {
                     asset: fbx_journal::Asset::Usdt,
                     available: amount,
                     reserved: amount - 1,
+                    book: true,
                 },
             )
             .expect("any balance the engine holds can be written");

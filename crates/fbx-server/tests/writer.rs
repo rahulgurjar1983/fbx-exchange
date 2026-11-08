@@ -620,6 +620,7 @@ async fn a_journal_with_a_balance_record_the_writer_did_not_write_is_refused_at_
             asset: Asset::Usdt,
             available: USDT_FAUCET_MICROS,
             reserved: 0,
+            book: false,
         },
     )])
     .await;
@@ -918,6 +919,7 @@ async fn records_after_a_snapshot_are_still_checked_on_replay() {
             asset: Asset::Usdt,
             available: 1,
             reserved: 0,
+            book: false,
         },
     )])
     .await;
