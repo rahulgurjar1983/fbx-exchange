@@ -43,6 +43,14 @@
         state: started
         enabled: true
 
+    - name: chrony's new configuration applies before anything reads the clock
+      ansible.builtin.meta: flush_handlers
+
+    - name: chrony is synchronised to the endpoint
+      ansible.builtin.command:
+        cmd: chronyc waitsync 60 0.0001
+      changed_when: false
+
     - name: sshd takes keys only and no root
       ansible.builtin.copy:
         dest: /etc/ssh/sshd_config.d/10-fbx.conf

@@ -325,7 +325,8 @@ def load_yaml(path):
             return loader.construct_mapping(node, deep=True)
         if isinstance(node, yaml.SequenceNode):
             return loader.construct_sequence(node, deep=True)
-        return loader.construct_scalar(node) or None
+        value = loader.construct_scalar(node)
+        return None if value in ("", "null", "~", "Null", "NULL") else value
 
     for tag in ("!reset", "!override"):
         ComposeLoader.add_constructor(tag, untagged)

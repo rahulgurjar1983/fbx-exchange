@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
-for tool in ansible-playbook aws git ssh ssh-keyscan ssh-keygen python3 tee mktemp timeout; do command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }; done
+umask 077
+for tool in ansible-playbook aws date git ssh ssh-keyscan ssh-keygen python3 tee mktemp timeout; do command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }; done
 commit="${1:?usage: deploy/aws/play.sh <commit>}"
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 [ "$(git -C "$root" rev-parse HEAD)" = "$(git -C "$root" rev-parse --verify "$commit^{commit}")" ] || { echo "check out $commit first: the host's files come from this checkout" >&2; exit 1; }
@@ -43,5 +44,5 @@ export ANSIBLE_PIPELINING=True
 if [ -n "${FBX_TRY_SSH_PROXY:-}" ]; then ANSIBLE_SSH_ARGS="$ANSIBLE_SSH_ARGS -o ProxyCommand=\"$FBX_TRY_SSH_PROXY\""; fi
 export ANSIBLE_HOST_KEY_CHECKING=True
 ansible-playbook -i "$here/ansible/inventory" "$here/ansible/host.yml" \
-  -e "{\"images\":$images,\"registry\":\"$registry\"}" 2>&1 | tee "$config/try-host-ansible.log"
+  -e "{\"images\":$images,\"registry\":\"$registry\"}" 2>&1 | tee "$config/try-host-ansible-$(date -u +%Y%m%dT%H%M%SZ).log"
 exit "${PIPESTATUS[0]}"

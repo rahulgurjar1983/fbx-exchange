@@ -50,3 +50,13 @@ services:
       - ./Caddyfile.cert:/etc/caddy/Caddyfile:ro
       - /opt/fbx/caddy/data:/data
       - /opt/fbx/caddy/config:/config
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.20.0.0/24
+  clock:
+    ipam:
+      config:
+        - subnet: 172.20.1.0/24

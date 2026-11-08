@@ -69,9 +69,21 @@ resource "aws_iam_role" "host" {
   assume_role_policy = data.aws_iam_policy_document.assume.json
 }
 
-resource "aws_iam_role_policy_attachment" "ecr_read" {
-  role       = aws_iam_role.host.name
-  policy_arn = "arn:aws:iam::aws:policy/AmazonEC2ContainerRegistryReadOnly"
+data "aws_iam_policy_document" "ecr_pull" {
+  statement {
+    actions   = ["ecr:GetAuthorizationToken"]
+    resources = ["*"]
+  }
+  statement {
+    actions   = ["ecr:BatchCheckLayerAvailability", "ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer"]
+    resources = [for r in aws_ecr_repository.service : r.arn]
+  }
+}
+
+resource "aws_iam_role_policy" "ecr_pull" {
+  name   = "fbx-try-host-ecr"
+  role   = aws_iam_role.host.id
+  policy = data.aws_iam_policy_document.ecr_pull.json
 }
 
 resource "aws_iam_instance_profile" "host" {
