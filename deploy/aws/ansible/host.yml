@@ -1,6 +1,7 @@
 - name: The fbx try host
   hosts: try
   become: true
+  force_handlers: true
   vars:
     deploy: "{{ playbook_dir }}/../.."
     aws: "{{ playbook_dir }}/.."
@@ -48,6 +49,12 @@
         mode: "0644"
       notify: Reload ssh
 
+    - name: Docker's client configuration directory
+      ansible.builtin.file:
+        path: /root/.docker
+        state: directory
+        mode: "0700"
+
     - name: Docker pulls from ECR with the instance's role
       ansible.builtin.copy:
         dest: /root/.docker/config.json
@@ -78,6 +85,7 @@
       loop:
         - { path: /opt/fbx, owner: root, mode: "0755" }
         - { path: /opt/fbx/deploy, owner: root, mode: "0755" }
+        - { path: /opt/fbx/state, owner: fbx, mode: "0700" }
         - { path: /opt/fbx/caddy, owner: root, mode: "0755" }
         - { path: /opt/fbx/caddy/data, owner: "65532", mode: "0700" }
         - { path: /opt/fbx/caddy/config, owner: "65532", mode: "0700" }
@@ -97,8 +105,8 @@
 
     - name: The secrets, made on the host once
       ansible.builtin.command:
-        cmd: /opt/fbx/deploy/make-secrets.sh /opt/fbx/secrets
-        creates: /opt/fbx/secrets/master_key
+        cmd: /opt/fbx/deploy/make-secrets.sh /opt/fbx/state/secrets
+        creates: /opt/fbx/state/secrets/master_key
       become_user: fbx
       no_log: true
 
@@ -106,7 +114,7 @@
       ansible.builtin.copy:
         dest: /opt/fbx/host.env
         content: |
-          FBX_SECRETS=/opt/fbx/secrets
+          FBX_SECRETS=/opt/fbx/state/secrets
           FBX_ENVIRONMENT=certification
           FBX_UID={{ fbx_user.uid }}
           FBX_GID={{ fbx_user.group }}
