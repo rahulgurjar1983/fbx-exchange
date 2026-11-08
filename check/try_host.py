@@ -25,11 +25,13 @@ FAUCET_SATS = 10_000_000
 FAUCET_MICROS = 10_000_000_000
 TAKER_FEE_MICROS = 4_000
 LOT_SATS = 10_000
-ECR_READ = "arn:aws:iam::aws:policy/AmazonEC2ContainerRegistryReadOnly"
 DEPLOYED = ["compose.yaml", "aws/compose.cert.yaml", "aws/Caddyfile.cert"]
 SERVICES = {"exchange": "fbx-exchange", "front": "fbx-front", "minio": "fbx-minio"}
 CONFIG = pathlib.Path(os.environ.get("FBX_TRY_CONFIG", pathlib.Path.home() / ".config/fbx"))
-TOOLS = ["ssh", "aws", "terraform", "curl", "git"]
+TOOLS = ["ssh", "aws", "curl", "git"]
+HOST_TOOLS = ["python3", "chronyc", "sha256sum", "docker", "sshd", "systemctl"]
+REPOSITORIES = ["fbx-exchange", "fbx-front", "fbx-chrony", "fbx-minio"]
+DOCKER_NETWORKS = ["172.20.0.0/24", "172.20.1.0/24"]
 
 
 def fail(what):
@@ -200,9 +202,9 @@ def clock(host):
     if len(rows) != 1 or rows[0][2] != ENDPOINT or rows[0][1] != "*":
         fail(f"the chrony the exchange reads is not synchronised to {ENDPOINT} alone: {rows}")
     exchange_error = error_ns(ssh(host, f"{seen} -c tracking"))
-    running = ssh(host, "sudo docker ps --format '{{.Names}}'").split()
-    if "fbx-chrony-1" in running:
-        fail("the chrony container runs on the try host, where the server reads the host's chrony")
+    running = ssh(host, "sudo docker ps --format '{{.Image}} {{.Label \"com.docker.compose.service\"}}'").splitlines()
+    if any("fbx-chrony" in r or r.endswith(" chrony") for r in running):
+        fail("a chrony container runs on the try host, where the server reads the host's chrony")
     monitoring_only(host, ssh(host, "cat /etc/chrony/chrony.conf"))
     for where, error in (("the host", host_error), ("the chrony the exchange reads", exchange_error)):
         if error > MAX_ERROR_NS:
@@ -214,8 +216,16 @@ def monitoring_only(host, config):
     lines = [l.split() for l in config.splitlines() if l.strip() and not l.strip().startswith(("#", "!"))]
     if any(l[0] in ("cmdkey", "keyfile", "allow", "deny", "cmddeny") for l in lines):
         fail(f"the host's chrony has a command key or serves time: {[l for l in lines if l[0] in ('cmdkey', 'keyfile', 'allow', 'deny', 'cmddeny')]}")
-    if [l for l in lines if l[0] == "cmdallow"] != [["cmdallow", "172.16.0.0/12"]]:
-        fail("the host's chrony takes commands from more than the Docker networks")
+    allowed = [l[1] for l in lines if l[0] == "cmdallow" and len(l) == 2]
+    if sorted(allowed) != DOCKER_NETWORKS or len(allowed) != len([l for l in lines if l[0] == "cmdallow"]):
+        fail(f"the host's chrony takes commands from {allowed}, not the Docker networks {DOCKER_NETWORKS} alone")
+    vpcs = [ipaddress.ip_network(v["CidrBlock"]) for v in aws("ec2", "describe-vpcs", "--filters", "Name=is-default,Values=true")["Vpcs"]]
+    if not vpcs or any(ipaddress.ip_network(a).overlaps(v) for a in allowed for v in vpcs):
+        fail(f"a chrony command range overlaps the VPC {vpcs}")
+    for name, subnet in (("fbx_default", DOCKER_NETWORKS[0]), ("fbx_clock", DOCKER_NETWORKS[1])):
+        got = ssh(host, f"sudo docker network inspect --format '{{{{range .IPAM.Config}}}}{{{{.Subnet}}}}{{{{end}}}}' {name}").strip()
+        if got != subnet:
+            fail(f"Docker network {name} is {got}, not {subnet}")
     probe = ssh(host, "sudo docker exec fbx-exchange-1 /usr/local/bin/fbx-chronyc add server 192.0.2.1 2>&1 || true")
     if "Not authorised" not in probe:
         fail(f"a configuration command from the exchange was not refused: {probe.strip()}")
@@ -307,11 +317,13 @@ def trading(host):
                 fail(f"the faucet answered {status}: {answer}")
         price = coinbase_ticks()
         next_seal(host)
-        for key, side in ((buyer, "buy"), (seller, "sell")):
+        placed = {}
+        for key, side, account in ((buyer, "buy", buyer_account), (seller, "sell", seller_account)):
             order = json.dumps({"client_id": 1, "lots": 1, "price": price, "side": side, "tif": "gtc"}).encode()
             status, answer = fbx_request.signed(base, key, "POST", "/v1/orders", order)
-            if status != 200:
+            if status != 200 or answer.get("reply") != "accepted":
                 fail(f"a {side} at {price} answered {status}: {answer}")
+            placed[account] = answer["order"]
         deadline = time.monotonic() + 2 * INTERVAL_US / 1e6 + 30
         while True:
             fills = [r for r in records_after(host, start) if r["kind"] == "fill" and r["account"] in (buyer_account, seller_account)]
@@ -323,6 +335,14 @@ def trading(host):
         if len(fills) != 2:
             fail(f"{len(fills)} fill records for one lot each way: {fills}")
         filled = {f["account"]: f["body"] for f in fills}
+        for account, body in filled.items():
+            if body["order"] != placed[account]:
+                fail(f"a fill for order {body['order']}, not the order {placed[account]} this check placed")
+        records = records_after(host, start)
+        first_fill = min(f["seq"] for f in fills)
+        outcome = [r for r in records if r["kind"] == "outcome" and r["seq"] < first_fill][-1]["body"]
+        if outcome["result"] != "clear" or outcome["volume"] != "1":
+            fail(f"the batch traded {outcome.get('volume')} lots: other orders were on the book, so the two test orders were not shown to cross each other; run again when the book is quiet")
         cleared = filled[buyer_account]["price"]
         for account, body in filled.items():
             if body["price"] != cleared or body["lots"] != 1 or body["fee"] != TAKER_FEE_MICROS:
@@ -341,7 +361,7 @@ def trading(host):
             status, answer = fbx_request.signed(base, key, "GET", "/v1/balance")
             if status != 401:
                 fail(f"a revoked key answered {status}: {answer}")
-    print(f"PASS: two new accounts' keys claim the faucet; a buy and a sell sent in one batch fill 1 lot each at {cleared} ticks, each paying {TAKER_FEE_MICROS} micro-USDT; each balance is the faucet credit moved by exactly that trade; both revoked keys are refused")
+    print(f"PASS: two new accounts' keys claim the faucet; a buy and a sell sent in one batch cross each other, the batch's only trade, filling 1 lot each at {cleared} ticks, each paying {TAKER_FEE_MICROS} micro-USDT; each balance is the faucet credit moved by exactly that trade; both revoked keys are refused")
 
 
 def operator_cidr():
@@ -381,12 +401,25 @@ def access(host):
     role = roles[0]["RoleName"]
     attached = [p["PolicyArn"] for p in aws("iam", "list-attached-role-policies", "--role-name", role)["AttachedPolicies"]]
     inline = aws("iam", "list-role-policies", "--role-name", role)["PolicyNames"]
-    if attached != [ECR_READ] or inline:
-        fail(f"the host's role holds {attached} and inline {inline}, not ECR read alone")
+    if attached or inline != ["fbx-try-host-ecr"]:
+        fail(f"the host's role holds {attached} and inline {inline}, not its one ECR policy")
+    document = aws("iam", "get-role-policy", "--role-name", role, "--policy-name", "fbx-try-host-ecr")["PolicyDocument"]
+    account = aws("sts", "get-caller-identity")["Account"]
+    want_repos = sorted(f"arn:aws:ecr:{REGION}:{account}:repository/{r}" for r in REPOSITORIES)
+    grants = sorted((tuple(sorted(st["Action"] if isinstance(st["Action"], list) else [st["Action"]])), tuple(sorted(st["Resource"] if isinstance(st["Resource"], list) else [st["Resource"]])), st["Effect"]) for st in document["Statement"])
+    expected = sorted([
+        (("ecr:GetAuthorizationToken",), ("*",), "Allow"),
+        (("ecr:BatchCheckLayerAvailability", "ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer"), tuple(want_repos), "Allow"),
+    ])
+    if grants != expected:
+        fail(f"the host's ECR policy grants {grants}, not pulls from its four repositories")
     settings = dict(l.split(" ", 1) for l in ssh(host, "sudo sshd -T").splitlines() if " " in l)
     wanted = {"passwordauthentication": "no", "kbdinteractiveauthentication": "no", "permitrootlogin": "no", "pubkeyauthentication": "yes"}
     if any(settings.get(k) != v for k, v in wanted.items()):
         fail(f"sshd settings {[(k, settings.get(k)) for k in wanted]}")
+    fbx_user = ssh(host, "echo $(id -u fbx):$(id -g fbx)").strip()
+    if fbx_user.startswith("0:") or fbx_user.endswith(":0") or ":" not in fbx_user:
+        fail(f"the fbx user is {fbx_user}")
     for name in ("net", "front", "exchange"):
         c = json.loads(ssh(host, f"sudo docker inspect fbx-{name}-1"))[0]
         h = c["HostConfig"]
@@ -394,11 +427,13 @@ def access(host):
             fail(f"{name} runs with privileges, capabilities, a writable root or without no-new-privileges")
         if name in ("net", "front") and c["Config"]["User"] != "65532:65532":
             fail(f"{name} runs as {c['Config']['User']!r}")
+        if name == "exchange" and c["Config"]["User"] != fbx_user:
+            fail(f"the exchange runs as {c['Config']['User']!r}, not the fbx user {fbx_user}")
         if name == "net":
             ports = {k: [b["HostPort"] for b in v] for k, v in (h.get("PortBindings") or {}).items()}
             if c["Config"]["Entrypoint"] != ["sleep", "infinity"] or ports != {"8000/tcp": ["80"], "8443/tcp": ["443"]}:
                 fail(f"the holder runs {c['Config']['Entrypoint']} and publishes {ports}")
-    print(f"PASS: exactly three ingress rules (80 and 443 to all, 22 from {operator} alone, nothing IPv6); IMDSv2 with a hop limit of 1 and a role that may only read ECR; sshd takes keys only and no root; the holder, front and exchange run without privileges or capabilities, read-only, with no-new-privileges")
+    print(f"PASS: exactly three ingress rules (80 and 443 to all, 22 from {operator} alone, nothing IPv6); IMDSv2 with a hop limit of 1 and a role that may only pull from its four ECR repositories; sshd takes keys only and no root; the holder, front and exchange run without privileges or capabilities, read-only, with no-new-privileges")
 
 
 def state_versions(bucket):
@@ -425,10 +460,10 @@ def no_secret_leaked(host):
     staged = run(["git", "-C", str(ROOT), "diff", "--cached"])
     tracked = run(["git", "-C", str(ROOT), "ls-files", "-z"]).split("\0")
     tree = "".join((ROOT / p).read_text(errors="replace") for p in tracked if p and (ROOT / p).is_file())
-    log = CONFIG / "try-host-ansible.log"
-    if not log.exists():
-        fail(f"{log} is missing: run the playbook through deploy/aws/play.sh")
-    text = "".join(versions) + history + staged + tree + log.read_text(errors="replace")
+    logs = sorted(CONFIG.glob("try-host-ansible-*.log"))
+    if not logs:
+        fail(f"no playbook log in {CONFIG}: run the playbook through deploy/aws/play.sh")
+    text = "".join(versions) + history + staged + tree + "".join(l.read_text(errors="replace") for l in logs)
     scan = "sudo python3 -I -c 'import pathlib,sys; t=sys.stdin.read(); v={x.split(\"=\",1)[-1].strip() for f in pathlib.Path(\"/opt/fbx/state/secrets\").iterdir() if f.is_file() for x in f.read_text().splitlines()}; v={x for x in v if len(x)>=16}; print(len(v), sum(x in t for x in v))'"
     count, hits = ssh(host, scan, text.encode()).split()
     if int(count) < 6 or hits != "0":
@@ -436,10 +471,12 @@ def no_secret_leaked(host):
     block = aws("s3api", "get-public-access-block", "--bucket", bucket)["PublicAccessBlockConfiguration"]
     if not all(block.values()) or len(block) != 4:
         fail(f"the state bucket's public access block is {block}")
-    aws("s3api", "get-bucket-encryption", "--bucket", bucket)
+    rules = aws("s3api", "get-bucket-encryption", "--bucket", bucket)["ServerSideEncryptionConfiguration"]["Rules"]
+    if [(r["ApplyServerSideEncryptionByDefault"]["SSEAlgorithm"], r.get("BucketKeyEnabled")) for r in rules] != [("AES256", True)]:
+        fail(f"the state bucket's encryption is {rules}, not the AES256 with a bucket key that state-bucket.sh sets")
     if aws("s3api", "get-bucket-versioning", "--bucket", bucket).get("Status") != "Enabled":
         fail("the state bucket does not keep versions")
-    print(f"PASS: none of the host's {count} secret values is in any of the {len(versions)} Terraform state versions, the repository's history, index or tree, or the playbook log; the state bucket is Terraform's backend, keeps versions, blocks public access and is encrypted")
+    print(f"PASS: none of the host's {count} secret values is in any of the {len(versions)} Terraform state versions, the repository's history, index or tree, or the {len(logs)} playbook logs; the state bucket is Terraform's backend, keeps versions, blocks public access and is encrypted")
 
 
 def main(argv):
@@ -449,6 +486,9 @@ def main(argv):
         if shutil.which(tool) is None:
             fail(f"{tool} is required")
     host, commit = argv[1], argv[2]
+    missing = ssh(host, "for t in " + " ".join(HOST_TOOLS) + "; do PATH=$PATH:/usr/sbin command -v $t >/dev/null || echo $t; done").split()
+    if missing:
+        fail(f"the host lacks {missing}")
     serving(host)
     survives_a_restart(host)
     provenance(host, commit)
