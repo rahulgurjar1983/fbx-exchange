@@ -251,13 +251,13 @@ async fn a_sealed_batch_with_no_outcome_record_gets_its_outcome_on_restart_once(
         !restarted.engine().is_sealed(),
         "the restart computed the outcome"
     );
-    assert_eq!(restarted.engine().funds(A).btc_available_lots, 1_005);
+    assert_eq!(restarted.engine().funds(A).btc_available, 10_050_000);
     drop(restarted);
     tokio::time::sleep(PAST_LEASE).await;
     let again = w.start("c").await;
     assert_eq!(
-        again.engine().funds(A).btc_available_lots,
-        1_005,
+        again.engine().funds(A).btc_available,
+        10_050_000,
         "each fill exactly once"
     );
     let fills = again
@@ -361,11 +361,11 @@ async fn a_tie_won_before_a_restart_passes_the_next_tie_to_the_other_account() {
         .await
         .expect("outcome");
     assert_eq!(
-        first.engine().funds(A).btc_available_lots,
-        999,
+        first.engine().funds(A).btc_available,
+        9_990_000,
         "A wins the first tie"
     );
-    assert_eq!(first.engine().funds(B).btc_available_lots, 1_000);
+    assert_eq!(first.engine().funds(B).btc_available, 10_000_000);
     drop(first);
     tokio::time::sleep(PAST_LEASE).await;
     let mut second = w.start("b").await;
@@ -385,11 +385,11 @@ async fn a_tie_won_before_a_restart_passes_the_next_tie_to_the_other_account() {
         .await
         .expect("outcome");
     assert_eq!(
-        second.engine().funds(B).btc_available_lots,
-        999,
+        second.engine().funds(B).btc_available,
+        9_990_000,
         "the replayed rotation gives B the second tie"
     );
-    assert_eq!(second.engine().funds(A).btc_available_lots, 999);
+    assert_eq!(second.engine().funds(A).btc_available, 9_990_000);
 }
 
 #[tokio::test]

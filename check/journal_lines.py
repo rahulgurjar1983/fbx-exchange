@@ -38,6 +38,15 @@ def main():
             "fields": set(record) == {"account", "body", "fmt", "gen", "kind", "prev", "seq", "time"},
             "record format 1": type(record.get("fmt")) is int and record.get("fmt") == 1,
         }
+        if record["kind"] == "faucet_credit":
+            checks["the faucet credits 0.1 BTC in satoshis and 10,000 USDT (record format 1, section 6)"] = record["body"]["credits"] == [
+                {"amount": "10000000", "asset": "BTC"},
+                {"amount": "10000000000", "asset": "USDT"},
+            ]
+        if record["kind"] == "balance" and record["body"]["asset"] == "btc":
+            checks["a BTC balance is whole lots of 10,000 satoshis"] = all(
+                int(record["body"][k]) % 10000 == 0 for k in ("available", "reserved")
+            )
         if record["kind"] == "region_loss_recovery":
             body = record["body"]
             checks["recovery chains from its parent"] = record["prev"] == body["parent_hash"] == hashes.get((body["parent_gen"], body["parent_seq"]))

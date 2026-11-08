@@ -1,8 +1,8 @@
 #![doc = "The writer's single sequence of requests, seals and outcomes (spec 1 rules 2 to 8, 11 and Records 4)."]
 
 use fbx_core::engine::{
-    Answer, Applied, Engine, EngineConfig, Fills, Funds, Held, Place, QueuedRequest, Reject, Reply,
-    TimeInForce, USDT_FAUCET_MICROS,
+    Answer, Applied, BTC_FAUCET_SATS, Engine, EngineConfig, Fills, Funds, Held, LOT_SATS, Place,
+    QueuedRequest, Reject, Reply, TimeInForce, USDT_FAUCET_MICROS,
 };
 use fbx_core::{AccountId, BatchId, Lots, OrderId, Outcome, Price, Seq, Side};
 
@@ -344,8 +344,8 @@ fn a_fill_moves_both_assets_and_returns_the_unused_reserve() {
         Funds {
             usdt_available: USDT_FAUCET_MICROS - u128::from(p) * 10 - FEE,
             usdt_reserved: 0,
-            btc_available_lots: 1_000 + 10,
-            btc_reserved_lots: 0,
+            btc_available: BTC_FAUCET_SATS + 10 * LOT_SATS,
+            btc_reserved: 0,
         }
     );
     assert_eq!(
@@ -353,8 +353,8 @@ fn a_fill_moves_both_assets_and_returns_the_unused_reserve() {
         Funds {
             usdt_available: USDT_FAUCET_MICROS + u128::from(p) * 10 - FEE,
             usdt_reserved: 0,
-            btc_available_lots: 1_000 - 10,
-            btc_reserved_lots: 0,
+            btc_available: BTC_FAUCET_SATS - 10 * LOT_SATS,
+            btc_reserved: 0,
         }
     );
     assert_eq!(
@@ -379,7 +379,7 @@ fn an_unfilled_aggressive_order_rests_keeping_its_batch_and_is_passive_next_time
     assert_eq!(open[0].lots, Lots::new(6));
     assert_eq!(
         open[0].held,
-        Held::Btc(Lots::new(6)),
+        Held::Btc(6 * LOT_SATS),
         "the order view shows the funds it holds"
     );
     assert!(w.engine.open_orders(A).iter().all(|o| o.id != buy));
@@ -796,7 +796,7 @@ fn check(engine: &Engine, accounts: &[AccountId]) {
     for a in accounts {
         let f = engine.funds(*a);
         usdt += f.usdt_available + f.usdt_reserved;
-        btc += f.btc_available_lots + f.btc_reserved_lots;
+        btc += f.btc_available + f.btc_reserved;
         let open = engine.open_orders(*a);
         let held_usdt: u128 = open
             .iter()
@@ -806,7 +806,7 @@ fn check(engine: &Engine, accounts: &[AccountId]) {
         let held_btc: u64 = open
             .iter()
             .filter(|o| o.side == Side::Sell)
-            .map(|o| o.lots.get())
+            .map(|o| o.lots.get() * LOT_SATS)
             .sum();
         assert_eq!(
             f.usdt_reserved, held_usdt,
@@ -825,7 +825,7 @@ fn check(engine: &Engine, accounts: &[AccountId]) {
             "every buy in the open batch holds the whole fee"
         );
         assert_eq!(
-            f.btc_reserved_lots, held_btc,
+            f.btc_reserved, held_btc,
             "{a:?}'s BTC reserve is its open sells"
         );
     }
@@ -837,7 +837,7 @@ fn check(engine: &Engine, accounts: &[AccountId]) {
     );
     assert_eq!(
         btc,
-        1_000 * u64::try_from(accounts.len()).expect("small"),
+        BTC_FAUCET_SATS * u64::try_from(accounts.len()).expect("small"),
         "BTC is conserved"
     );
 }
@@ -1229,4 +1229,54 @@ fn a_queued_replacement_is_a_new_aggressive_buy_that_reserves_its_own_fee() {
     assert_eq!(open[0].id, new);
     assert_eq!(open[0].fee_reserved, FEE);
     assert_eq!(usdt(&w, A).1, 9_950_000 + FEE);
+}
+
+#[test]
+fn the_engine_counts_btc_in_satoshis() {
+    let mut w = Writer::new();
+    assert_eq!(LOT_SATS, 10_000, "a lot is 0.0001 BTC");
+    assert_eq!(
+        w.engine.funds(A).btc_available,
+        10_000_000,
+        "the faucet's 0.1 BTC"
+    );
+    let sell = accepted(&w.place(B, 1, Side::Sell, 10_000_000, 1));
+    assert_eq!(w.engine.funds(B).btc_available, 10_000_000 - 10_000);
+    assert_eq!(w.engine.funds(B).btc_reserved, 10_000);
+    let open = w.engine.open_orders(B);
+    assert_eq!(
+        open.iter().find(|o| o.id == sell).expect("open").held,
+        Held::Btc(10_000)
+    );
+    accepted(&w.place(A, 1, Side::Buy, 10_000_000, 1));
+    w.seal();
+    w.clear();
+    assert_eq!(
+        w.engine.funds(A).btc_available,
+        10_000_000 + 10_000,
+        "a buy fill of 1 lot"
+    );
+    assert_eq!(
+        w.engine.funds(B).btc_reserved,
+        0,
+        "the sell's reserve is spent"
+    );
+}
+
+#[test]
+fn the_largest_sell_needs_its_whole_size_in_satoshis() {
+    let mut w = Writer::new();
+    assert_eq!(
+        w.place(A, 1, Side::Sell, 10_000_000, 10_000_000).reply,
+        Reply::Rejected(Reject::Funds),
+        "10,000,000 lots need 10^11 satoshis; the faucet gave 10^7"
+    );
+    assert_eq!(
+        w.place(A, 2, Side::Sell, 10_000_000, 1_001).reply,
+        Reply::Rejected(Reject::Funds),
+        "1,001 lots need 10,010,000 satoshis"
+    );
+    accepted(&w.place(A, 3, Side::Sell, 10_000_000, 1_000));
+    assert_eq!(w.engine.funds(A).btc_reserved, 10_000_000);
+    assert_eq!(w.engine.funds(A).btc_available, 0);
 }

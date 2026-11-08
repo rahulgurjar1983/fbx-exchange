@@ -9,8 +9,12 @@ use crate::types::{AccountId, BatchId, Lots, Order, OrderId, Price, Seq, Side};
 /// The test USDT a faucet claim credits: 10,000 USDT in micro-USDT.
 pub const USDT_FAUCET_MICROS: u128 = 10_000_000_000;
 
-/// The test BTC a faucet claim credits: 0.1 BTC in lots.
-pub const BTC_FAUCET_LOTS: u64 = 1_000;
+/// The test BTC a faucet claim credits: 0.1 BTC in satoshis.
+pub const BTC_FAUCET_SATS: u64 = 10_000_000;
+
+/// The satoshis in one lot of 0.0001 BTC (record format 1: BTC counts satoshis, orders count
+/// lots).
+pub const LOT_SATS: u64 = 10_000;
 
 /// The engine's settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -182,8 +186,8 @@ pub struct Answer {
 pub enum Held {
     /// A buy holds its price times its remaining size, in micro-USDT.
     Usdt(u128),
-    /// A sell holds its remaining size.
-    Btc(Lots),
+    /// A sell holds its remaining size, in satoshis.
+    Btc(u64),
 }
 
 /// A request waiting for a sealed order's outcome.
@@ -202,17 +206,17 @@ pub enum QueuedRequest {
     },
 }
 
-/// An account's balances, in micro-USDT and lots.
+/// An account's balances, in micro-USDT and satoshis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct Funds {
     /// Free USDT.
     pub usdt_available: u128,
     /// USDT held by open buys.
     pub usdt_reserved: u128,
-    /// Free BTC.
-    pub btc_available_lots: u64,
-    /// BTC held by open sells.
-    pub btc_reserved_lots: u64,
+    /// Free BTC, in satoshis.
+    pub btc_available: u64,
+    /// BTC held by open sells, in satoshis.
+    pub btc_reserved: u64,
 }
 
 /// An open order as its account sees it.
@@ -432,11 +436,11 @@ impl Engine {
             .ok_or(Reject::Funds)?;
         let btc = a
             .funds
-            .btc_available_lots
-            .checked_add(BTC_FAUCET_LOTS)
+            .btc_available
+            .checked_add(BTC_FAUCET_SATS)
             .ok_or(Reject::Funds)?;
         a.funds.usdt_available = usdt;
-        a.funds.btc_available_lots = btc;
+        a.funds.btc_available = btc;
         a.faucet_day = Some(day);
         Ok(())
     }
@@ -947,17 +951,12 @@ impl Engine {
                 Held::Usdt(c)
             }
             Side::Sell => {
-                let left = funds
-                    .btc_available_lots
-                    .checked_sub(place.lots.get())
-                    .ok_or(Reject::Funds)?;
-                let reserved = funds
-                    .btc_reserved_lots
-                    .checked_add(place.lots.get())
-                    .ok_or(Reject::Funds)?;
-                funds.btc_available_lots = left;
-                funds.btc_reserved_lots = reserved;
-                Held::Btc(place.lots)
+                let sats = sats(place.lots).ok_or(Reject::Funds)?;
+                let left = funds.btc_available.checked_sub(sats).ok_or(Reject::Funds)?;
+                let reserved = funds.btc_reserved.checked_add(sats).ok_or(Reject::Funds)?;
+                funds.btc_available = left;
+                funds.btc_reserved = reserved;
+                Held::Btc(sats)
             }
         };
         let id = OrderId::new(u128::from(at.get()));
@@ -1056,10 +1055,10 @@ impl Engine {
                 funds.usdt_available = funds
                     .usdt_available
                     .checked_add(reserved.checked_sub(paid)?)?;
-                funds.btc_available_lots = funds.btc_available_lots.checked_add(filled.get())?;
+                funds.btc_available = funds.btc_available.checked_add(sats(filled)?)?;
             }
             Side::Sell => {
-                funds.btc_reserved_lots = funds.btc_reserved_lots.checked_sub(filled.get())?;
+                funds.btc_reserved = funds.btc_reserved.checked_sub(sats(filled)?)?;
                 funds.usdt_available = funds.usdt_available.checked_add(cost(price, filled)?)?;
             }
         }
@@ -1101,12 +1100,14 @@ impl Engine {
                 }
             }
             Side::Sell => {
-                if let (Some(reserved), Some(free)) = (
-                    a.funds.btc_reserved_lots.checked_sub(lots.get()),
-                    a.funds.btc_available_lots.checked_add(lots.get()),
-                ) {
-                    a.funds.btc_reserved_lots = reserved;
-                    a.funds.btc_available_lots = free;
+                if let Some(back) = sats(lots)
+                    && let (Some(reserved), Some(free)) = (
+                        a.funds.btc_reserved.checked_sub(back),
+                        a.funds.btc_available.checked_add(back),
+                    )
+                {
+                    a.funds.btc_reserved = reserved;
+                    a.funds.btc_available = free;
                 }
             }
         }
@@ -1126,8 +1127,12 @@ const fn answer(reply: Reply, batch: Option<BatchId>) -> Answer {
 fn held(side: Side, price: Price, lots: Lots) -> Held {
     match side {
         Side::Buy => Held::Usdt(cost(price, lots).unwrap_or(u128::MAX)),
-        Side::Sell => Held::Btc(lots),
+        Side::Sell => Held::Btc(sats(lots).unwrap_or(u64::MAX)),
     }
+}
+
+fn sats(lots: Lots) -> Option<u64> {
+    lots.get().checked_mul(LOT_SATS)
 }
 
 fn cost(price: Price, lots: Lots) -> Option<u128> {

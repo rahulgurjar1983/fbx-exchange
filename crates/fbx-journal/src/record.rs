@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use crate::commitment::Commitment;
 use crate::error::JournalError;
 use crate::hash::{Checkpoint, RecordHash, parse_hex32};
-use crate::kinds::{self, Asset, RecordedOutcome};
+use crate::kinds::{self, Asset, Credit, RecordedOutcome};
 use crate::position::{Generation, Position, UtcMicros};
 use crate::segment::SegmentKey;
 
@@ -100,10 +100,9 @@ pub enum Body {
     FaucetCredit {
         /// The day, counted from 1970-01-01 in UTC.
         day: u32,
-        /// USDT credited, in micro-USDT.
-        usdt_micros: u64,
-        /// BTC credited, in lots.
-        btc_lots: Lots,
+        /// What was credited, by asset id rising: exactly 10,000,000 satoshis of BTC and
+        /// 10,000,000,000 micro-USDT under record format 1.
+        credits: Vec<Credit>,
     },
     /// An order was accepted into the open batch; its id is this record's sequence number.
     OrderAccepted {
@@ -179,7 +178,7 @@ pub enum Body {
     Balance {
         /// Which asset.
         asset: Asset,
-        /// Free: in micro-USDT, or in lots of BTC; written as a decimal string, since it can
+        /// Free: in micro-USDT, or in satoshis of BTC; written as a decimal string, since it can
         /// pass 2^53.
         available: u128,
         /// Held by open orders, in the same unit and form.
@@ -439,6 +438,7 @@ impl Record {
     /// Fails if a number is above [`MAX_JSON_INT`] or a time is out of range.
     pub fn to_line(&self) -> Result<String, JournalError> {
         self.check_generation_rules()?;
+        kinds::check_format_1(&self.body)?;
         let wire = RecordWire {
             account: self.account.map(|a| format!("{:032x}", a.get())),
             body: self.body.to_value()?,
