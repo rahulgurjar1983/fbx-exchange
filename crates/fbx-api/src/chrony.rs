@@ -37,25 +37,43 @@ impl std::error::Error for ChronyError {}
 /// wrote to stderr, cut to 200 characters); [`ChronyError::Broken`] if it cannot be run or its
 /// output is not a tracking line.
 pub async fn read_chronyc(chronyc: &str) -> Result<ClockHealth, ChronyError> {
-    let run = tokio::process::Command::new(chronyc)
-        .args(["-n", "-c", "tracking"])
-        .kill_on_drop(true)
-        .output();
-    let out = tokio::time::timeout(CHRONY_READ_TIMEOUT, run)
+    read_within_bound(async {
+        let out = tokio::process::Command::new(chronyc)
+            .args(["-n", "-c", "tracking"])
+            .kill_on_drop(true)
+            .output()
+            .await
+            .map_err(|e| ChronyError::Broken(format!("chronyc did not run: {e}")))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let said: String = stderr.trim().chars().take(200).collect();
+            return Err(ChronyError::Unavailable(format!(
+                "chronyc exited with {}: {said}",
+                out.status
+            )));
+        }
+        String::from_utf8(out.stdout)
+            .map_err(|e| ChronyError::Broken(format!("chronyc output: {e}")))
+    })
+    .await
+}
+
+/// Holds the 500 ms bound over any reader of the tracking line and parses what it gives.
+///
+/// The bound is a property of the reader's own time (spec 1d, section 1), so a test can hold
+/// it under a paused clock with no `chronyc` and no load.
+///
+/// # Errors
+///
+/// [`ChronyError::Unavailable`] if `read` takes over 500 ms; `read`'s own error if it fails
+/// inside the bound; [`ChronyError::Broken`] if its line is not a tracking line.
+pub async fn read_within_bound(
+    read: impl Future<Output = Result<String, ChronyError>>,
+) -> Result<ClockHealth, ChronyError> {
+    let line = tokio::time::timeout(CHRONY_READ_TIMEOUT, read)
         .await
-        .map_err(|_e| ChronyError::Unavailable("chronyc took over 500 ms".to_owned()))?
-        .map_err(|e| ChronyError::Broken(format!("chronyc did not run: {e}")))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let said: String = stderr.trim().chars().take(200).collect();
-        return Err(ChronyError::Unavailable(format!(
-            "chronyc exited with {}: {said}",
-            out.status
-        )));
-    }
-    let line = std::str::from_utf8(&out.stdout)
-        .map_err(|e| ChronyError::Broken(format!("chronyc output: {e}")))?;
-    parse_tracking(line).map_err(|e| ChronyError::Broken(e.to_string()))
+        .map_err(|_e| ChronyError::Unavailable("chronyc took over 500 ms".to_owned()))??;
+    parse_tracking(&line).map_err(|e| ChronyError::Broken(e.to_string()))
 }
 
 /// A tracking line chrony would not write.

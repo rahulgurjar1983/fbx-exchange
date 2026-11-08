@@ -10,7 +10,10 @@ mod reference;
 mod service;
 pub mod signing;
 
-pub use chrony::{CHRONY_READ_TIMEOUT, ChronyError, TrackingError, parse_tracking, read_chronyc};
+pub use chrony::{
+    CHRONY_READ_TIMEOUT, ChronyError, TrackingError, parse_tracking, read_chronyc,
+    read_within_bound,
+};
 pub use clock::{Clock, ClockHealth, ManualClock, SystemClock, check_trust};
 pub use feed::{COINBASE_BOOK, Coinbase, Feed, FeedError, FixedFeed, Quote, parse_book};
 pub use reference::reference;
