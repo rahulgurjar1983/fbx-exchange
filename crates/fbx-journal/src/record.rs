@@ -57,11 +57,15 @@ impl SkipReason {
 /// What a record says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Body {
-    /// The first record of the first generation.
+    /// The first record of the first generation. Its line carries record format 1's asset list
+    /// (section 3): BTC at scale 8 and USDT at scale 6.
     Launch {
         /// The market rules' version at launch.
         rule_version: u32,
     },
+    /// The book the launch lists, right after the launch in the same transaction: under record
+    /// format 1 always BTC-USDT with section 5's terms, which its line carries.
+    BookListed,
     /// A sample of the clock's offset and error (spec 1 Records 7).
     ClockSample {
         /// The offset from UTC in nanoseconds.
@@ -250,7 +254,48 @@ pub enum Body {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LaunchWire {
+    assets: Vec<AssetScale>,
     rule_version: u32,
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct AssetScale {
+    asset: String,
+    scale: u32,
+}
+
+fn format_1_assets() -> Vec<AssetScale> {
+    vec![
+        AssetScale {
+            asset: "BTC".to_owned(),
+            scale: 8,
+        },
+        AssetScale {
+            asset: "USDT".to_owned(),
+            scale: 6,
+        },
+    ]
+}
+
+fn format_1_listing() -> Value {
+    serde_json::json!({
+        "base": "BTC",
+        "book": "BTC-USDT",
+        "exercise_style": null,
+        "expiry": null,
+        "instrument_id": null,
+        "lot": 10_000,
+        "max_lots": 10_000_000,
+        "option_type": null,
+        "product": "spot",
+        "quote": "USDT",
+        "rule_version": 1,
+        "settlement": "USDT",
+        "settlement_style": null,
+        "strike": null,
+        "tick": 10_000,
+    })
 }
 
 #[derive(Serialize, Deserialize)]
@@ -306,6 +351,7 @@ impl Body {
         }
         match self {
             Self::Launch { .. } => "launch",
+            Self::BookListed => "book_listed",
             Self::ClockSample { .. } => "clock_sample",
             Self::Seal { .. } => "seal",
             Self::SealSkipped { .. } => "seal_skipped",
@@ -320,8 +366,10 @@ impl Body {
         }
         match self {
             Self::Launch { rule_version } => to_value(&LaunchWire {
+                assets: format_1_assets(),
                 rule_version: *rule_version,
             }),
+            Self::BookListed => Ok(format_1_listing()),
             Self::ClockSample {
                 offset_ns,
                 error_ns,
@@ -361,9 +409,24 @@ impl Body {
         Ok(match kind {
             "launch" => {
                 let w: LaunchWire = from_value(value)?;
+                if w.assets != format_1_assets() {
+                    return Err(JournalError::new(
+                        "a launch's asset list other than record format 1's",
+                        kind,
+                    ));
+                }
                 Self::Launch {
                     rule_version: w.rule_version,
                 }
+            }
+            "book_listed" => {
+                if value != format_1_listing() {
+                    return Err(JournalError::new(
+                        "a listing other than record format 1's BTC-USDT",
+                        value,
+                    ));
+                }
+                Self::BookListed
             }
             "clock_sample" => {
                 let w: ClockWire = from_value(value)?;

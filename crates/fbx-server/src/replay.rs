@@ -32,11 +32,12 @@ pub(crate) fn replay(records: &[Record]) -> Result<(Chain, Book), WriterError> {
             format!("rule version {rule_version}"),
         ));
     }
-    let (chain, launch) = Chain::launch(first.position.generation(), first.time, rule_version)?;
-    same(records, 0, &[launch])?;
+    let (mut chain, launch) = Chain::launch(first.position.generation(), first.time, rule_version)?;
+    let listed = chain.append(first.time, None, Body::BookListed)?;
+    same(records, 0, &[launch, listed])?;
     let mut book = Book::new();
     book.launched(first.time);
-    replay_after(chain, book, records.get(1..).unwrap_or_default())
+    replay_after(chain, book, records.get(2..).unwrap_or_default())
 }
 
 /// Writes `records` again after the state `chain` and `book` hold, as [`replay`] does after
@@ -98,6 +99,12 @@ fn same(journal: &[Record], at: usize, written: &[Record]) -> Result<(), WriterE
 fn again(book: &mut Book, chain: &Chain, r: &Record, rest: &[Record]) -> Result<Tx, WriterError> {
     let mut tx = Tx::new(chain.clone(), r.time);
     match &r.body {
+        Body::Launch { .. } | Body::BookListed => {
+            return Err(WriterError::replay(
+                r.position,
+                "a launch or a listing anywhere but the journal's first two records",
+            ));
+        }
         Body::RegionLossRecovery { parent, orphaned } => {
             if *parent != chain.head() {
                 return Err(WriterError::replay(

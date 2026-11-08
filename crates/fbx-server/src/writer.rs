@@ -152,9 +152,10 @@ impl Writer {
             check(&mut db, Threshold::Unit).await?;
             let records = db.records(1).await?;
             if records.is_empty() {
-                let (chain, launch) = Chain::launch(generation, now, RULE_VERSION)?;
+                let (mut chain, launch) = Chain::launch(generation, now, RULE_VERSION)?;
+                let listed = chain.append(now, None, Body::BookListed)?;
                 check(&mut db, Threshold::Unit).await?;
-                db.append(std::slice::from_ref(&launch)).await?;
+                db.append(&[launch.clone(), listed]).await?;
                 launched = true;
                 let mut book = Book::new();
                 book.launched(launch.time);
