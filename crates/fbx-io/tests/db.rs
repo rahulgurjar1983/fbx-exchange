@@ -630,13 +630,14 @@ async fn the_database_refuses_an_envelope_that_breaks_record_format_1() {
         .await
         .expect("the unchanged line is taken");
     let tail = w.tail().await.expect("tail").expect("a tail");
-    let listed = format!(
-        "{{\"account\":null,\"body\":{{}},\"fmt\":1,\"gen\":\"{:032x}\",\"kind\":\"book_listed\",\"prev\":\"{}\",\"seq\":7,\"time\":\"2026-11-05T00:00:07.000000Z\"}}",
+    let released = format!(
+        "{{\"account\":\"{:032x}\",\"body\":{{}},\"fmt\":1,\"gen\":\"{:032x}\",\"kind\":\"fee_released\",\"prev\":\"{}\",\"seq\":7,\"time\":\"2026-11-05T00:00:07.000000Z\"}}",
+        1,
         G1.get(),
         tail.hash
     );
     let err = raw
-        .execute("SELECT fbx_append($1, $2)", &[&w.epoch(), &vec![listed]])
+        .execute("SELECT fbx_append($1, $2)", &[&w.epoch(), &vec![released]])
         .await
         .expect_err("a kind Rust cannot read yet");
     assert_eq!(
@@ -714,6 +715,22 @@ async fn the_database_refuses_a_launch_that_names_an_account() {
         Some("FB003"),
         "{err}"
     );
+}
+
+#[tokio::test]
+async fn the_database_takes_a_book_listing() {
+    let db = fresh().await;
+    let r = records(1);
+    let mut w = writer(&db, "a", Duration::from_secs(30)).await;
+    w.append(&r).await.expect("the launch");
+    let tail = w.tail().await.expect("tail").expect("a tail");
+    let mut chain = Chain::resume(tail);
+    let listed = chain
+        .append(UtcMicros::new(T0), None, Body::BookListed)
+        .expect("the listing");
+    w.append(&[listed])
+        .await
+        .expect("the database takes book_listed");
 }
 
 #[tokio::test]
