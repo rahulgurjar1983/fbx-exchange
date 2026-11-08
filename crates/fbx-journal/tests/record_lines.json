@@ -118,5 +118,9 @@
   {
     "line": "{\"account\":null,\"body\":{\"covers_gen\":\"c0ffee00112233445566778899aabbcc\",\"covers_seq\":28,\"digest\":\"abababababababababababababababababababababababababababababababab\",\"format\":1},\"fmt\":1,\"gen\":\"c0ffee00112233445566778899aabbcc\",\"kind\":\"snapshot\",\"prev\":\"9d7b95bf4ad00030baedfd52c890fce7122e8a414a0486755470ebfbc9c1ed71\",\"seq\":29,\"time\":\"2026-11-05T02:00:00.000000Z\"}",
     "hash": "f7cc97bf6750c94163b1960f2416fb8e8a4dc56aae671aeb76a0ad1285f67e6e"
+  },
+  {
+    "line": "{\"account\":\"00000000000000000000000000000001\",\"body\":{\"book\":\"BTC-USDT\",\"order\":11,\"released\":4000},\"fmt\":1,\"gen\":\"c0ffee00112233445566778899aabbcc\",\"kind\":\"fee_released\",\"prev\":\"f7cc97bf6750c94163b1960f2416fb8e8a4dc56aae671aeb76a0ad1285f67e6e\",\"seq\":30,\"time\":\"2026-11-05T02:00:00.000000Z\"}",
+    "hash": "3c30f0a950c959d059f1acae9886cc1466b63c6eca9d305ba389a27d8a9f59b5"
   }
 ]

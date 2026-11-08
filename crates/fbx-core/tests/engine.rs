@@ -1280,3 +1280,44 @@ fn the_largest_sell_needs_its_whole_size_in_satoshis() {
     assert_eq!(w.engine.funds(A).btc_reserved, 10_000_000);
     assert_eq!(w.engine.funds(A).btc_available, 0);
 }
+
+#[test]
+fn an_outcome_reports_each_fee_reserve_it_gives_back() {
+    let mut w = Writer::new();
+    let gtc = accepted(&w.place(A, 1, Side::Buy, 9_000_000, 2));
+    let ioc = accepted(&w.place_tif(
+        A,
+        2,
+        Side::Buy,
+        9_000_000,
+        1,
+        TimeInForce::ImmediateOrCancel,
+    ));
+    let sell = accepted(&w.place(B, 1, Side::Sell, 11_000_000, 1));
+    w.seal();
+    let (applied, _) = w.clear();
+    assert!(
+        matches!(applied.outcome, Outcome::NoTrade),
+        "{:?}",
+        applied.outcome
+    );
+    assert_eq!(
+        applied
+            .released
+            .iter()
+            .map(|(o, r)| (*o, *r))
+            .collect::<Vec<_>>(),
+        vec![(gtc, FEE), (ioc, FEE)],
+        "each unfilled buy gets its whole fee reserve back, by order id"
+    );
+    assert!(
+        !applied.released.contains_key(&sell),
+        "a sell holds no fee, so releases none"
+    );
+    assert_eq!(applied.expired, vec![ioc]);
+    assert_eq!(
+        w.engine.funds(A).usdt_reserved,
+        9_000_000 * 2,
+        "only the GTC buy's cost stays held"
+    );
+}

@@ -1799,3 +1799,64 @@ async fn a_balance_block_goes_btc_before_usdt_and_names_the_book_of_its_cause() 
          cancel-all's block has no book"
     );
 }
+
+#[tokio::test]
+async fn an_outcome_writes_each_fee_release_after_the_order_s_expiry_by_order_id() {
+    let w = world().await;
+    let mut writer = w.start("a").await;
+    handle(&mut writer, Request::OpenAccount(A)).await;
+    handle(&mut writer, Request::Faucet(A, 0)).await;
+    let gtc = accepted(&mut writer, place(A, 1, Side::Buy, 9_000_000, 2)).await;
+    let ioc = accepted(
+        &mut writer,
+        Request::Place(Place {
+            account: A,
+            client_id: 2,
+            side: Side::Buy,
+            price: Price::new(9_000_000),
+            lots: Lots::new(1),
+            tif: TimeInForce::ImmediateOrCancel,
+        }),
+    )
+    .await;
+    writer
+        .seal(
+            UtcMicros::new(T0 + 60_000_000),
+            UtcMicros::new(T0 + 60_000_100),
+            REF,
+        )
+        .await
+        .expect("seal");
+    writer
+        .outcome(UtcMicros::new(T0 + 60_000_200))
+        .await
+        .expect("outcome");
+    let records = writer.records().await.expect("the journal");
+    let at = records
+        .iter()
+        .rposition(|r| matches!(r.body, Body::Outcome { .. }))
+        .expect("an outcome");
+    let after: Vec<Body> = records[at + 1..].iter().map(|r| r.body.clone()).collect();
+    assert_eq!(
+        after,
+        vec![
+            Body::FeeReleased {
+                order: u64::try_from(gtc.get()).expect("an id"),
+                released: 4_000,
+            },
+            Body::OrderExpired {
+                order: u64::try_from(ioc.get()).expect("an id"),
+            },
+            Body::FeeReleased {
+                order: u64::try_from(ioc.get()).expect("an id"),
+                released: 4_000,
+            },
+            Body::Balance {
+                asset: Asset::Usdt,
+                available: USDT_FAUCET_MICROS - 18_000_000,
+                reserved: 18_000_000,
+                book: true,
+            },
+        ]
+    );
+}
