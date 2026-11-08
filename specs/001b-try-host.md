@@ -27,11 +27,15 @@ which the server reads as any address.
   key's creation before it is active, is not built yet; until it is, a key made here has no
   creation record. That is allowed only where the faucet is (local and certification), whose
   assets are worthless.
+- Outside production, a faucet claim from a key whose account is not open opens it first: the
+  journal gets `account_opened`, then the faucet credit, so a key from this command can trade. A
+  claim for an open account opens nothing (a refused open writes no record). In production an
+  account opens at sign-up (spec 1 part 2), and there is no faucet.
 - `fbx-exchange key revoke <32 hex>` revokes a key the same way, under the same rules.
 - A bad account, scope, range or id is refused, naming it, and nothing is written.
 
-Tests (`crates/fbx-api/tests/binary.rs`): a key made by the command signs a request that the
-server answers 200 for; `--scope read` cannot place an order; a `--range` key is refused from
+Tests (`crates/fbx-api/tests/binary.rs`): a key made by the command claims the faucet, which
+opens its account once, and places an order; `--scope read` cannot place an order; a `--range` key is refused from
 another address; `production` is refused and the key store gains no row; a bad argument is refused
 and writes nothing; a revoked key gets `nonce` (the server's answer for a key that is not active); the secret appears once, on standard output only.
 
