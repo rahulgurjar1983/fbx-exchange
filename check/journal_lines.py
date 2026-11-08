@@ -4,6 +4,8 @@ import sys
 from pathlib import Path
 
 LINES = Path(__file__).resolve().parent.parent / "crates" / "fbx-journal" / "tests" / "record_lines.json"
+VECTORS = LINES.parent / "seal_commitment.json"
+COMMITMENTS = {v["commitment"] for v in json.loads(VECTORS.read_text())}
 LIMIT = 2**53 - 1
 
 
@@ -81,6 +83,8 @@ def main():
                 {"amount": "10000000", "asset": "BTC"},
                 {"amount": "10000000000", "asset": "USDT"},
             ]
+        if record["kind"] == "seal":
+            checks["a seal's commitment is one of the published fbx-seal-v3 vectors' C (record format 1, section 7)"] = record["body"]["commitment"] in COMMITMENTS
         if record["kind"] in BOOK_KINDS:
             checks["a record about the book names it (record format 1, section 4)"] = record["body"].get("book") == "BTC-USDT"
         if record["kind"] == "balance":

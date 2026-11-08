@@ -1,6 +1,7 @@
 import copy
 import hashlib
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -16,10 +17,14 @@ def position(p):
     return generation + p["seq"].to_bytes(8, "big")
 
 
+class Refused(Exception):
+    pass
+
+
 def book(b):
-    raw = b.encode("ascii")
-    assert 0 < len(raw) <= BOOK_BYTES, b
-    return raw.ljust(BOOK_BYTES, b"\0")
+    if not isinstance(b, str) or not 1 <= len(b) <= BOOK_BYTES or not re.fullmatch(r"[A-Z0-9]+(-[A-Z0-9]+)*", b):
+        raise Refused(f"book id {b!r} is not 1 to {BOOK_BYTES} characters of A-Z, 0-9 and single hyphens")
+    return b.encode("ascii").ljust(BOOK_BYTES, b"\0")
 
 
 def encode(state):
@@ -134,6 +139,22 @@ def main():
     same = commitment(shuffled) == commitment(base)
     fails += not same
     print(f"{'PASS' if same else 'FAIL'} listing the orders in another order leaves C unchanged")
+    for bad in ["", "-", "BTC-USDT\0", "\0BTC-USDT", "btc-usdt", "BTC--USDT", "-BTC-USDT", "BTC-USDT-", "BTC_USDT", "BTC USDT", "BTC\u2013USDT", "B" * 41]:
+        probe = copy.deepcopy(base)
+        probe["book"] = bad
+        try:
+            commitment(probe)
+        except Refused:
+            print(f"PASS book id {bad!r} is refused")
+        else:
+            fails += 1
+            print(f"FAIL book id {bad!r} is refused")
+    for good in ["A1-B2-C3", "0", "B" * 40]:
+        probe = copy.deepcopy(base)
+        probe["book"] = good
+        ok = commitment(probe) != commitment(base)
+        fails += not ok
+        print(f"{'PASS' if ok else 'FAIL'} book id {good!r} is taken and changes C")
     if fails:
         sys.exit(f"{fails} failed")
 

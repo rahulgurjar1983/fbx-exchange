@@ -267,17 +267,28 @@ fn the_book_id_follows_the_tag_as_forty_bytes_padded_with_zeros() {
 }
 
 #[test]
-fn a_book_id_the_encoding_cannot_hold_is_refused() {
+fn a_book_id_outside_the_grammar_is_refused() {
     let v = vectors().into_iter().next().expect("a vector");
     let rot = rotation(&v.state);
     let orders: Vec<SealedOrder> = v.state.orders.iter().map(sealed).collect();
     let forty = "B".repeat(40);
     let forty_one = "B".repeat(41);
-    state(&v.state, &rot, &orders);
     for (book, fits) in [
+        ("BTC-USDT", true),
+        ("A1-B2-C3", true),
+        ("0", true),
         (forty.as_str(), true),
         (forty_one.as_str(), false),
         ("", false),
+        ("-", false),
+        ("BTC-USDT\0", false),
+        ("\0BTC-USDT", false),
+        ("btc-usdt", false),
+        ("BTC--USDT", false),
+        ("-BTC-USDT", false),
+        ("BTC-USDT-", false),
+        ("BTC_USDT", false),
+        ("BTC USDT", false),
         ("BTC\u{2013}USDT", false),
     ] {
         let st = SealedState {
@@ -285,7 +296,7 @@ fn a_book_id_the_encoding_cannot_hold_is_refused() {
             ..state(&v.state, &rot, &orders)
         };
         match st.commitment() {
-            Ok(_) => assert!(fits, "{book:?} fits the 40 bytes"),
+            Ok(_) => assert!(fits, "{book:?} is outside the grammar"),
             Err(e) => assert!(!fits && e.is_bad_book(), "{book:?}: {e}"),
         }
     }
