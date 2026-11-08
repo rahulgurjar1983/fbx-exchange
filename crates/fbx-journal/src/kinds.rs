@@ -147,6 +147,7 @@ pub(crate) const fn kind(body: &Body) -> Option<&'static str> {
         Body::OrderModified { .. } => "order_modified",
         Body::OrderReplaced { .. } => "order_replaced",
         Body::OrderExpired { .. } => "order_expired",
+        Body::FeeReleased { .. } => "fee_released",
         Body::RequestQueued { .. } => "request_queued",
         Body::RequestRefused { .. } => "request_refused",
         Body::Outcome { .. } => "outcome",
@@ -160,6 +161,7 @@ pub(crate) const fn kind(body: &Body) -> Option<&'static str> {
 pub(crate) fn to_value(body: &Body) -> Option<Value> {
     Some(match body {
         Body::AccountOpened => json!({}),
+        Body::FeeReleased { order, released } => json!({"order": order, "released": released}),
         Body::FaucetCredit { day, credits } => json!({
             "credits": credits
                 .iter()
@@ -320,6 +322,16 @@ fn order_value(body: &Body) -> Option<Value> {
 pub(crate) fn from_value(kind: &str, value: &Value) -> Option<Result<Body, JournalError>> {
     let body =
         match kind {
+            "fee_released" => fields(value, &["order", "released"]).and_then(|f| {
+                let released = number(f, "released")?;
+                if released == 0 {
+                    return Err(JournalError::new("a fee release of 0 is not written", kind));
+                }
+                Ok(Body::FeeReleased {
+                    order: number(f, "order")?,
+                    released,
+                })
+            }),
             "account_opened" => fields(value, &[]).map(|_| Body::AccountOpened),
             "faucet_credit" => fields(value, &["credits", "day"]).and_then(|f| {
                 Ok(Body::FaucetCredit {
