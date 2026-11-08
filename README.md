@@ -425,5 +425,5 @@ R does the work, A answers for it (one per activity), C is asked first, I is tol
 | The try host matches its playbook: a second real run changes nothing | `deploy/aws/play.sh <commit>`, twice | the second ends `changed=0`, exit 0 |
 | The live try host is what spec 1b says: verified TLS, restarts, provenance, image digests, certification settings, the clock under 1 ms on the endpoint alone, seals a minute apart, a real two-account trade with each side's amounts, access, privileges and no leaked secret | `python3 -I check/try_host.py cert.fbatchex.com <commit>` | ten `PASS` lines, exit 0 |
 
-CI (`.github/workflows/ci.yml`) runs all of these, with PostgreSQL 17 as a service and MinIO built from its last release, plus
+CI (`.github/workflows/ci.yml`) runs all of these except the three try host rows, which need AWS and SSH and are run by the operator, with PostgreSQL 17 as a service and MinIO built from its last release, plus
 cargo-hack, cargo-udeps and cargo-audit on every pull request.

@@ -149,8 +149,9 @@ refuses a key file others can read.
 
 ## Cost
 
-About US$22 a month: the `t3.small` (about US$19), 20 GB of gp3 (about US$2), the Elastic IP
-while attached, ECR storage and Route 53 queries (cents). The budget notifies its SNS topic at US$30.
+About US$25 a month: the `t3.small` (about US$19), its public IPv4 address (US$0.005 an hour,
+about US$3.65, attached or not), 20 GB of gp3 (about US$2), and ECR storage, the lock table and
+Route 53 queries (cents). The budget notifies its SNS topic at US$30.
 `terraform destroy` removes all of it except the state bucket and its lock table, which
 `state-bucket.sh` made.
 
