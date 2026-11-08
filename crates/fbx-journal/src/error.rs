@@ -12,12 +12,19 @@ pub struct CommitError {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
+    BadBook,
     MissingRotation(AccountId),
     BatchMismatch(OrderId),
     TooMany,
 }
 
 impl CommitError {
+    pub(crate) const fn bad_book() -> Self {
+        Self {
+            kind: Kind::BadBook,
+        }
+    }
+
     /// An account with an open order has no rotation number.
     #[must_use]
     pub const fn missing_rotation(account: AccountId) -> Self {
@@ -45,7 +52,7 @@ impl CommitError {
     pub const fn account(&self) -> Option<AccountId> {
         match self.kind {
             Kind::MissingRotation(account) => Some(account),
-            Kind::BatchMismatch(_) | Kind::TooMany => None,
+            Kind::BadBook | Kind::BatchMismatch(_) | Kind::TooMany => None,
         }
     }
 
@@ -54,7 +61,7 @@ impl CommitError {
     pub const fn order(&self) -> Option<OrderId> {
         match self.kind {
             Kind::BatchMismatch(order) => Some(order),
-            Kind::MissingRotation(_) | Kind::TooMany => None,
+            Kind::BadBook | Kind::MissingRotation(_) | Kind::TooMany => None,
         }
     }
 
@@ -63,11 +70,18 @@ impl CommitError {
     pub const fn is_too_many(&self) -> bool {
         matches!(self.kind, Kind::TooMany)
     }
+
+    /// The book id was empty, not ASCII or over the 40 bytes the encoding holds.
+    #[must_use]
+    pub const fn is_bad_book(&self) -> bool {
+        matches!(self.kind, Kind::BadBook)
+    }
 }
 
 impl fmt::Display for CommitError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.kind {
+            Kind::BadBook => f.write_str("a book id that is empty, not ASCII or over 40 bytes"),
             Kind::MissingRotation(account) => {
                 write!(
                     f,

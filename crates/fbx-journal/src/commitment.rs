@@ -8,7 +8,11 @@ use crate::error::CommitError;
 use crate::position::{Position, UtcMicros};
 
 /// The domain tag that starts every encoded sealed state.
-pub const SEAL_TAG: &[u8] = b"fbx-seal-v2";
+pub const SEAL_TAG: &[u8] = b"fbx-seal-v3";
+
+/// The bytes the book id takes after the tag: ASCII, padded with zero bytes (record format 1,
+/// section 7).
+pub const BOOK_BYTES: usize = 40;
 
 /// An open order at the seal, with the full position of its batch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,6 +26,8 @@ pub struct SealedOrder {
 /// Everything a batch is sealed with (spec 1 rule 11, "Commitment and audit").
 #[derive(Debug, Clone, Copy)]
 pub struct SealedState<'a> {
+    /// The id of the book the batch belongs to.
+    pub book: &'a str,
     /// The batch being sealed.
     pub batch: Position,
     /// The scheduled seal time.
@@ -65,10 +71,14 @@ impl SealedState<'_> {
     ///
     /// # Errors
     ///
-    /// Fails if an account with an open order has no rotation number, if an order's batch
-    /// number is not its batch position's sequence number, or if there are 2^32 or more
-    /// orders.
+    /// Fails if the book id is empty, not ASCII or over [`BOOK_BYTES`], if an account with an
+    /// open order has no rotation number, if an order's batch number is not its batch
+    /// position's sequence number, or if there are 2^32 or more orders.
     pub fn encode(&self) -> Result<Vec<u8>, CommitError> {
+        let book = self.book.as_bytes();
+        if book.is_empty() || book.len() > BOOK_BYTES || !self.book.is_ascii() {
+            return Err(CommitError::bad_book());
+        }
         let mut orders: Vec<&SealedOrder> = self.orders.iter().collect();
         orders.sort_by_key(|o| (o.order.seq, o.order.id));
         if let Some(o) = orders.iter().find(|o| o.order.batch.get() != o.batch.seq()) {
@@ -78,9 +88,12 @@ impl SealedState<'_> {
         let mut out = Vec::with_capacity(
             SEAL_TAG
                 .len()
+                .saturating_add(BOOK_BYTES)
                 .saturating_add(orders.len().saturating_mul(73)),
         );
         out.extend_from_slice(SEAL_TAG);
+        out.extend_from_slice(book);
+        out.resize(SEAL_TAG.len().saturating_add(BOOK_BYTES), 0);
         out.extend_from_slice(&self.batch.to_bytes());
         out.extend_from_slice(&self.scheduled.get().to_be_bytes());
         out.extend_from_slice(&self.rule_version.to_be_bytes());

@@ -19,7 +19,7 @@ pub enum Asset {
 }
 
 /// The one book record format 1 lists.
-pub(crate) const BOOK: &str = "BTC-USDT";
+pub const BOOK: &str = "BTC-USDT";
 
 /// Whether records of this kind name the book in `book` (record format 1, section 4). A balance
 /// carries its own `book`, which may be `null`.

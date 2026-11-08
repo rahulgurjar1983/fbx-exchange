@@ -94,7 +94,7 @@ fn hex(bytes: &[u8]) -> String {
     })
 }
 
-fn state<'a>(s: &State, rotation: &'a Rotation, orders: &'a [SealedOrder]) -> SealedState<'a> {
+fn state<'a>(s: &'a State, rotation: &'a Rotation, orders: &'a [SealedOrder]) -> SealedState<'a> {
     SealedState {
         book: &s.book,
         batch: position(s.batch),
@@ -240,8 +240,16 @@ fn every_vector_names_the_book_and_changing_it_changes_c() {
         let base = state(&v.state, &rot, &orders);
         let c = base.commitment().expect("hashes");
         for other in ["ETH-USDT", "BTC-USDC", "BTC-USDT-2"] {
-            let changed = SealedState { book: other, ..base };
-            assert_ne!(changed.commitment().expect("hashes"), c, "{}: {other}", v.name);
+            let changed = SealedState {
+                book: other,
+                ..base
+            };
+            assert_ne!(
+                changed.commitment().expect("hashes"),
+                c,
+                "{}: {other}",
+                v.name
+            );
         }
     }
 }
