@@ -566,7 +566,9 @@ impl<C: Clock, F: Feed> Service<C, F> {
             self.observe(&after);
             self.sample(&after, false).await?;
             let executed = self.stamp(after.wall);
-            self.writer.outcome(executed).await?;
+            self.writer
+                .outcome(executed, after.health.outcome_error_ns())
+                .await?;
             self.wrote();
             newest = after;
         }

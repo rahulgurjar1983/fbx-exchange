@@ -22,6 +22,18 @@ impl ClockHealth {
         !self.synced
             || Duration::from_nanos(self.error_ns).as_nanos() > fbx_budget::CLOCK_BOUND.as_nanos()
     }
+
+    /// The error an outcome stamped from this reading records (Records 7): the reading's own
+    /// bound, clamped to 2^53 - 1, or 2^53 - 1 when the clock is not synchronised and so has
+    /// no bound.
+    #[must_use]
+    pub const fn outcome_error_ns(&self) -> u64 {
+        if !self.synced || self.error_ns > fbx_journal::MAX_JSON_INT {
+            fbx_journal::MAX_JSON_INT
+        } else {
+            self.error_ns
+        }
+    }
 }
 
 /// The service's two clocks: the synchronised one for times, a monotonic one for durations. A

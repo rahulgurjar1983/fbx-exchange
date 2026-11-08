@@ -107,8 +107,17 @@ impl Writer {
         store: SegmentStore,
         generation: Generation,
         now: UtcMicros,
+        clock_error_ns: u64,
     ) -> Result<Self, WriterError> {
-        Box::pin(Self::begin(db, store, generation, now, true)).await
+        Box::pin(Self::begin(
+            db,
+            store,
+            generation,
+            now,
+            clock_error_ns,
+            true,
+        ))
+        .await
     }
 
     /// Starts as [`Writer::start`] does but replays the whole journal from the launch, using no
@@ -124,8 +133,17 @@ impl Writer {
         store: SegmentStore,
         generation: Generation,
         now: UtcMicros,
+        clock_error_ns: u64,
     ) -> Result<Self, WriterError> {
-        Box::pin(Self::begin(db, store, generation, now, false)).await
+        Box::pin(Self::begin(
+            db,
+            store,
+            generation,
+            now,
+            clock_error_ns,
+            false,
+        ))
+        .await
     }
 
     async fn begin(
@@ -133,6 +151,7 @@ impl Writer {
         store: SegmentStore,
         generation: Generation,
         now: UtcMicros,
+        clock_error_ns: u64,
         use_snapshots: bool,
     ) -> Result<Self, WriterError> {
         db.renew().await?;
@@ -182,7 +201,7 @@ impl Writer {
         writer.renew_now().await?;
         writer.found = writer.head();
         if writer.book.is_sealed() {
-            writer.outcome(now).await?;
+            writer.outcome(now, clock_error_ns).await?;
         }
         Ok(writer)
     }
@@ -248,7 +267,11 @@ impl Writer {
     /// # Errors
     ///
     /// Fails, changing nothing, if no batch is sealed. Any other failure stops the writer.
-    pub async fn outcome(&mut self, now: UtcMicros) -> Result<Settled, WriterError> {
+    pub async fn outcome(
+        &mut self,
+        now: UtcMicros,
+        clock_error_ns: u64,
+    ) -> Result<Settled, WriterError> {
         self.running()?;
         if !self.book.is_sealed() {
             return Err(WriterError::unexpected("no batch is sealed"));
@@ -256,7 +279,9 @@ impl Writer {
         self.stopped = true;
         let (recorded, fills) = self.book.compute()?;
         let mut tx = Tx::new(self.chain.clone(), now);
-        let settled = self.book.settle(&mut tx, recorded, fills.as_ref())?;
+        let settled = self
+            .book
+            .settle(&mut tx, recorded, fills.as_ref(), clock_error_ns)?;
         self.commit(tx).await?;
         self.stopped = false;
         Ok(settled)

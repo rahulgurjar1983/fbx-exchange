@@ -162,8 +162,17 @@ fn again(book: &mut Book, chain: &Chain, r: &Record, rest: &[Record]) -> Result<
                 .map_err(|_e| WriterError::replay(r.position, "a scheduled time that goes back"))?;
             book.seal(&mut tx, *scheduled, *reference)?;
         }
-        Body::Outcome { outcome, .. } => {
-            book.settle(&mut tx, *outcome, recorded_fills(*outcome, rest).as_ref())?;
+        Body::Outcome {
+            outcome,
+            clock_error_ns,
+            ..
+        } => {
+            book.settle(
+                &mut tx,
+                *outcome,
+                recorded_fills(*outcome, rest).as_ref(),
+                *clock_error_ns,
+            )?;
         }
         _ => {
             let (request, reference) = request_of(book, r)?;

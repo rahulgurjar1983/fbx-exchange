@@ -548,6 +548,7 @@ impl Book {
         tx: &mut Tx,
         recorded: RecordedOutcome,
         fills: Option<&Fills>,
+        clock_error_ns: u64,
     ) -> Result<Settled, WriterError> {
         let batch = self
             .sealed
@@ -600,6 +601,7 @@ impl Book {
                 batch,
                 outcome: recorded,
                 curves: depth,
+                clock_error_ns,
             },
         )?;
         if let Some(f) = fills {
