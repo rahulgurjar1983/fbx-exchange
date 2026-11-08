@@ -102,18 +102,6 @@
         - { path: /opt/fbx/caddy/data, owner: "65532", mode: "0700" }
         - { path: /opt/fbx/caddy/config, owner: "65532", mode: "0700" }
 
-    - name: The stack's files
-      ansible.builtin.copy:
-        src: "{{ item.src }}"
-        dest: "/opt/fbx/deploy/{{ item.dest }}"
-        mode: "{{ item.mode | default('0644') }}"
-      loop:
-        - { src: "{{ deploy }}/compose.yaml", dest: compose.yaml }
-        - { src: "{{ deploy }}/make-secrets.sh", dest: make-secrets.sh, mode: "0755" }
-        - { src: "{{ aws }}/compose.cert.yaml", dest: compose.cert.yaml }
-        - { src: "{{ aws }}/Caddyfile.cert", dest: Caddyfile.cert }
-      notify: Restart the stack
-
     - name: The old container clock configuration is gone
       ansible.builtin.file:
         path: /opt/fbx/deploy/chrony.cert.conf
@@ -141,6 +129,18 @@
           FBX_CHRONY_IMAGE={{ images['fbx-chrony'] }}
           FBX_FRONT_IMAGE={{ images['fbx-front'] }}
         mode: "0640"
+      notify: Restart the stack
+
+    - name: The stack's files
+      ansible.builtin.copy:
+        src: "{{ item.src }}"
+        dest: "/opt/fbx/deploy/{{ item.dest }}"
+        mode: "{{ item.mode | default('0644') }}"
+      loop:
+        - { src: "{{ deploy }}/compose.yaml", dest: compose.yaml }
+        - { src: "{{ deploy }}/make-secrets.sh", dest: make-secrets.sh, mode: "0755" }
+        - { src: "{{ aws }}/compose.cert.yaml", dest: compose.cert.yaml }
+        - { src: "{{ aws }}/Caddyfile.cert", dest: Caddyfile.cert }
       notify: Restart the stack
 
     - name: The stack's unit
