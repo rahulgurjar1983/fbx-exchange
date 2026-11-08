@@ -1252,3 +1252,40 @@ impl RequestWire {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn every_name_round_trips<T: Named + fmt::Debug>() {
+        let mut seen = Vec::new();
+        for v in T::ALL {
+            let text = v.text();
+            assert!(!text.is_empty(), "{v:?} has no name");
+            assert_eq!(T::from_text(text), Some(*v), "{v:?} does not round-trip");
+            assert!(!seen.contains(&text), "{v:?}'s name {text} is used twice");
+            seen.push(text);
+        }
+    }
+
+    #[test]
+    fn every_enum_value_has_one_name_that_round_trips() {
+        every_name_round_trips::<Reject>();
+        every_name_round_trips::<Side>();
+        every_name_round_trips::<TimeInForce>();
+        every_name_round_trips::<Gone>();
+        every_name_round_trips::<HeldAsset>();
+    }
+
+    #[test]
+    fn the_schema_names_every_reject_as_the_records_do() {
+        for reject in Reject::ALL {
+            assert_eq!(
+                reject.text(),
+                fbx_journal::reject_name(*reject),
+                "{reject:?}"
+            );
+        }
+        assert_eq!(Reject::ALL.len(), 16);
+    }
+}

@@ -166,8 +166,7 @@ pub(crate) async fn check(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::encoding3::{Object, decode, reject_text};
-    use fbx_core::engine::Reject;
+    use crate::encoding3::{Object, decode};
     use fbx_journal::RecordHash;
 
     const STATE: &str = include_str!("../../../check/snapshot_encoding_3_state.json");
@@ -312,10 +311,18 @@ mod tests {
         let (bytes, _) = published();
         let (head, _) = decode(&bytes).expect("decodes").into_parts();
         placed(head, head.position, head.hash).expect("the record it covers");
-        let other_hash = RecordHash::from_bytes([1; 32]);
+        let lines: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("../../fbx-journal/tests/record_lines.json"))
+                .expect("the published lines");
+        let other_hash: RecordHash = lines[1]["hash"]
+            .as_str()
+            .expect("record B's hash")
+            .parse()
+            .expect("64 hex");
+        assert_ne!(other_hash, head.hash);
         assert!(
             placed(head, head.position, other_hash)
-                .expect_err("record B's hash")
+                .expect_err("record B's hash, a record on the chain")
                 .contains("hash")
         );
         let other_generation = Position::new(
@@ -327,29 +334,5 @@ mod tests {
                 .expect_err("another generation")
                 .contains("position")
         );
-    }
-
-    #[test]
-    fn the_schema_names_every_reject_as_the_records_do() {
-        for reject in [
-            Reject::NoReference,
-            Reject::Collar,
-            Reject::TooLarge,
-            Reject::ZeroSize,
-            Reject::Funds,
-            Reject::SelfTrade,
-            Reject::TooManyOpen,
-            Reject::UnknownAccount,
-            Reject::AccountExists,
-            Reject::UnknownOrder,
-            Reject::AlreadyFilled,
-            Reject::AlreadyCancelled,
-            Reject::AlreadyExpired,
-            Reject::ChangedByFill,
-            Reject::FaucetUsed,
-            Reject::OutcomePending,
-        ] {
-            assert_eq!(reject_text(reject), fbx_journal::reject_name(reject));
-        }
     }
 }

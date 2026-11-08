@@ -1195,29 +1195,43 @@ fn a_reordered_array_is_refused() {
         first.parse::<u64>().expect("digits") + 1
     );
     let cancel_all = find("cancel_all");
-    let cases: [(&str, String, &str, String, String); 5] = [
+    let outcome = lines()
+        .into_iter()
+        .map(|l| l.line)
+        .find(|l| l.contains("\"curves\":[[") && l.contains("],["))
+        .expect("an outcome with two curve points");
+    let points_start = outcome.find("\"curves\":[").expect("curves") + "\"curves\":".len();
+    let points_end = outcome[points_start..].find("]]").expect("the array ends") + points_start + 2;
+    let points: Vec<serde_json::Value> =
+        serde_json::from_str(&outcome[points_start..points_end]).expect("points");
+    let mut back = points.clone();
+    back.swap(0, 1);
+    let curves =
+        |a: &[serde_json::Value]| format!("\"curves\":{}", serde_json::to_string(a).expect("json"));
+    let cases: [(&str, String, &str, &str, String, String); 5] = [
         (
             "assets",
             find("launch"),
-            "[{\"asset\":\"BTC\",\"scale\":8},{\"asset\":\"USDT\",\"scale\":6}]",
-            "[{\"asset\":\"BTC\",\"scale\":8},{\"asset\":\"USDT\",\"scale\":6}]".to_owned(),
-            "[{\"asset\":\"USDT\",\"scale\":6},{\"asset\":\"BTC\",\"scale\":8}]".to_owned(),
+            "\"assets\":[",
+            "]",
+            "\"assets\":[{\"asset\":\"BTC\",\"scale\":8},{\"asset\":\"USDT\",\"scale\":6}]"
+                .to_owned(),
+            "\"assets\":[{\"asset\":\"USDT\",\"scale\":6},{\"asset\":\"BTC\",\"scale\":8}]"
+                .to_owned(),
         ),
         (
             "curves",
-            lines()
-                .into_iter()
-                .map(|l| l.line)
-                .find(|l| l.contains("\"curves\":[[") && l.matches("],[").count() >= 1)
-                .expect("an outcome with two curve points"),
+            outcome.clone(),
             "\"curves\":[",
-            String::new(),
-            String::new(),
+            "]]",
+            curves(&points),
+            curves(&back),
         ),
         (
             "orphaned",
             recovery.clone(),
             "\"orphaned\":[",
+            "]",
             format!("\"orphaned\":[\"{orphaned}\",\"{next}\"]"),
             format!("\"orphaned\":[\"{next}\",\"{orphaned}\"]"),
         ),
@@ -1225,47 +1239,26 @@ fn a_reordered_array_is_refused() {
             "cancelled",
             cancel_all.clone(),
             "\"cancelled\":[",
+            "]",
             "\"cancelled\":[20,21]".to_owned(),
             "\"cancelled\":[21,20]".to_owned(),
         ),
         (
             "queued",
             cancel_all.clone(),
-            "\"queued\":[]",
+            "\"queued\":[",
+            "]",
             "\"queued\":[22,23]".to_owned(),
             "\"queued\":[23,22]".to_owned(),
         ),
     ];
-    for (what, line, marker, rising, swapped) in cases {
-        let (rising_line, swapped_line) = if what == "curves" {
-            let start = line.find(marker).expect("curves");
-            let end = line[start..].find("]]").expect("the array ends") + start + 2;
-            let array: Vec<serde_json::Value> =
-                serde_json::from_str(&line[start + "\"curves\":".len()..end]).expect("points");
-            assert!(array.len() >= 2, "two curve points");
-            let mut back = array.clone();
-            back.swap(0, 1);
-            let put = |a: &[serde_json::Value]| {
-                format!(
-                    "{}\"curves\":{}{}",
-                    &line[..start],
-                    serde_json::to_string(a).expect("json"),
-                    &line[end..]
-                )
-            };
-            (put(&array), put(&back))
-        } else if what == "assets" {
-            (line.clone(), line.replacen(marker, &swapped, 1))
-        } else {
-            let start = line.find(marker).expect(marker);
-            let end = line[start..].find(']').expect("the array ends") + start + 1;
-            let put = |a: &str| format!("{}{}{}", &line[..start], a, &line[end..]);
-            (put(&rising), put(&swapped))
-        };
-        let _ = rising;
-        Record::parse_line(&rising_line)
+    for (what, line, marker, close, rising, swapped) in cases {
+        let start = line.find(marker).expect(marker);
+        let end = line[start..].find(close).expect("the array ends") + start + close.len();
+        let put = |a: &str| format!("{}{}{}", &line[..start], a, &line[end..]);
+        Record::parse_line(&put(&rising))
             .unwrap_or_else(|e| panic!("{what} in order is taken: {e}"));
-        Record::parse_line(&swapped_line).expect_err(&format!("{what} out of order is refused"));
+        Record::parse_line(&put(&swapped)).expect_err(&format!("{what} out of order is refused"));
     }
 }
 
