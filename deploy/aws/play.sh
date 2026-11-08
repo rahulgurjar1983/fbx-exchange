@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 umask 077
-for tool in ansible-playbook aws date git ssh ssh-keyscan ssh-keygen python3 tee mktemp timeout; do command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }; done
+for tool in ansible-playbook aws date git seq sleep ssh ssh-keyscan ssh-keygen python3 tee mktemp timeout; do command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }; done
 commit="${1:?usage: deploy/aws/play.sh <commit>}"
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 [ "$(git -C "$root" rev-parse HEAD)" = "$(git -C "$root" rev-parse --verify "$commit^{commit}")" ] || { echo "check out $commit first: the host's files come from this checkout" >&2; exit 1; }
@@ -25,7 +25,12 @@ seen="$(ssh-keygen -lf - <<<"$scanned" | awk '{print $2}')"
 if [ -s "$known" ]; then
   [ "$(ssh-keygen -lf "$known" | awk '{print $2}')" = "$seen" ] || { echo "the host's key is not the one pinned in $known" >&2; exit 1; }
 else
-  printed="$(aws ec2 get-console-output --region "$region" --instance-id "$instance" --output text --query Output | sed -n 's/.*\(SHA256:[A-Za-z0-9+/]*\) .*(ED25519).*/\1/p' | sort -u)"
+  printed=""
+  for _ in $(seq 1 30); do
+    printed="$(aws ec2 get-console-output --region "$region" --instance-id "$instance" --output text --query Output | sed -n 's/.*\(SHA256:[A-Za-z0-9+/]*\) .*(ED25519).*/\1/p' | sort -u)"
+    [ -z "$printed" ] || break
+    sleep 10
+  done
   [ "$(wc -l <<<"$printed")" = 1 ] && [ -n "$printed" ] || { echo "the console does not print one ED25519 host key: $printed" >&2; exit 1; }
   [ "$seen" = "$printed" ] || { echo "the host's key is not the one its console printed" >&2; exit 1; }
   umask 077

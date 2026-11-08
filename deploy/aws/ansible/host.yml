@@ -107,6 +107,12 @@
         path: /opt/fbx/deploy/chrony.cert.conf
         state: absent
 
+    - name: The script that makes the secrets
+      ansible.builtin.copy:
+        src: "{{ deploy }}/make-secrets.sh"
+        dest: /opt/fbx/deploy/make-secrets.sh
+        mode: "0755"
+
     - name: The secrets, made on the host once
       ansible.builtin.command:
         cmd: /opt/fbx/deploy/make-secrets.sh /opt/fbx/state/secrets
@@ -138,7 +144,6 @@
         mode: "{{ item.mode | default('0644') }}"
       loop:
         - { src: "{{ deploy }}/compose.yaml", dest: compose.yaml }
-        - { src: "{{ deploy }}/make-secrets.sh", dest: make-secrets.sh, mode: "0755" }
         - { src: "{{ aws }}/compose.cert.yaml", dest: compose.cert.yaml }
         - { src: "{{ aws }}/Caddyfile.cert", dest: Caddyfile.cert }
       notify: Restart the stack
