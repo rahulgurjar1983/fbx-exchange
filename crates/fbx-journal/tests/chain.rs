@@ -269,6 +269,29 @@ fn a_record_about_the_book_names_it_and_no_other() {
 }
 
 #[test]
+fn a_fee_release_gives_back_from_1_to_2_pow_53_less_1_and_names_no_asset() {
+    let l = lines()
+        .into_iter()
+        .find(|l| l.line.contains("\"kind\":\"fee_released\""))
+        .expect("a fee release line")
+        .line;
+    assert!(
+        !l.contains("\"asset\""),
+        "a fee release is in the book's settlement asset"
+    );
+    assert!(l.contains("\"book\":\"BTC-USDT\""));
+    let at =
+        |released: &str| l.replacen("\"released\":4000", &format!("\"released\":{released}"), 1);
+    for taken in ["1", "9007199254740991"] {
+        Record::parse_line(&at(taken)).expect(taken);
+    }
+    for refused in ["0", "9007199254740992", "\"4000\"", "-1"] {
+        Record::parse_line(&at(refused)).expect_err(refused);
+    }
+    Record::parse_line(&l.replacen("\"book\":\"BTC-USDT\",", "", 1)).expect_err("no book");
+}
+
+#[test]
 fn the_faucet_credits_exactly_format_1_s_amounts() {
     let l = lines()
         .into_iter()
@@ -1066,9 +1089,13 @@ fn engine_bodies(published: &[Record]) -> Vec<Body> {
     ];
     bodies.extend(after_the_seal(buy, sell, batch, queued, replacement));
     bodies.push(Body::Snapshot {
-        covers: published[published.len() - 2].position,
+        covers: published[published.len() - 3].position,
         digest: [0xab; 32],
         format: 1,
+    });
+    bodies.push(Body::FeeReleased {
+        order: buy,
+        released: 4_000,
     });
     bodies
 }

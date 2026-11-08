@@ -270,6 +270,9 @@ pub struct Applied {
     pub expired: Vec<OrderId>,
     /// The fee each filled order paid, in micro-USDT: 0 for a passive fill.
     pub fees: BTreeMap<OrderId, u128>,
+    /// The fee reserve each sealed order got back uncharged, in micro-USDT; an order that got
+    /// none back is absent (record format 1, `fee_released`).
+    pub released: BTreeMap<OrderId, u128>,
 }
 
 /// What applying an outcome did to the orders.
@@ -279,6 +282,8 @@ pub struct Effects {
     pub expired: Vec<OrderId>,
     /// The fee each filled order paid, in micro-USDT: 0 for a passive fill.
     pub fees: BTreeMap<OrderId, u128>,
+    /// The fee reserve each sealed order got back uncharged, in micro-USDT, when not 0.
+    pub released: BTreeMap<OrderId, u128>,
 }
 
 /// Why the engine could not seal or apply an outcome.
@@ -651,6 +656,7 @@ impl Engine {
             outcome,
             expired: effects.expired,
             fees: effects.fees,
+            released: effects.released,
         })
     }
 
@@ -728,8 +734,12 @@ impl Engine {
             }
             self.rotation.record_winners(&f.tie_winners, sealed.batch);
         }
+        let mut released = BTreeMap::new();
         for o in &sealed.orders {
-            self.release_fee(o.id);
+            let back = self.release_fee(o.id).ok_or_else(overflow)?;
+            if back > 0 {
+                released.insert(o.id, back);
+            }
         }
         let mut expired = Vec::new();
         for o in &sealed.orders {
@@ -746,7 +756,11 @@ impl Engine {
         for l in self.live.values_mut() {
             l.open.sealed = false;
         }
-        Ok(Effects { expired, fees })
+        Ok(Effects {
+            expired,
+            fees,
+            released,
+        })
     }
 
     /// The exchange's fee account: every fee paid, in micro-USDT (rule 7).
@@ -765,24 +779,21 @@ impl Engine {
         Some(())
     }
 
-    fn release_fee(&mut self, order: OrderId) {
+    /// Gives an order's unspent fee reserve back to its account and returns how much; `None` if
+    /// the account's funds cannot take it, which is an error, never skipped.
+    fn release_fee(&mut self, order: OrderId) -> Option<u128> {
         let Some(l) = self.live.get_mut(&order) else {
-            return;
+            return Some(0);
         };
         let fee = std::mem::take(&mut l.open.fee_reserved);
         if fee == 0 {
-            return;
+            return Some(0);
         }
         let account = l.account;
-        if let Some(a) = self.accounts.get_mut(&account)
-            && let (Some(reserved), Some(free)) = (
-                a.funds.usdt_reserved.checked_sub(fee),
-                a.funds.usdt_available.checked_add(fee),
-            )
-        {
-            a.funds.usdt_reserved = reserved;
-            a.funds.usdt_available = free;
-        }
+        let a = self.accounts.get_mut(&account)?;
+        a.funds.usdt_reserved = a.funds.usdt_reserved.checked_sub(fee)?;
+        a.funds.usdt_available = a.funds.usdt_available.checked_add(fee)?;
+        Some(fee)
     }
 
     /// The oldest queued request not yet applied: the position it was made at, its account,

@@ -196,6 +196,14 @@ pub enum Body {
         /// The order's id.
         order: u64,
     },
+    /// A sealed order's fee reserve given back uncharged at its batch's outcome, in the book's
+    /// settlement asset (micro-USDT), from 1 to 2^53 - 1; it names no asset (record format 1).
+    FeeReleased {
+        /// The order's id.
+        order: u64,
+        /// The micro-USDT given back.
+        released: u64,
+    },
     /// A request against a sealed order was queued until the outcome.
     RequestQueued {
         /// The order's id.

@@ -628,14 +628,7 @@ impl Book {
                 )?;
             }
         }
-        for id in &effects.expired {
-            tx.push(
-                Some(owner(id)?),
-                Body::OrderExpired {
-                    order: number(*id)?,
-                },
-            )?;
-        }
+        expiries_and_releases(tx, &effects, owner)?;
         self.balances(&before, tx, true)?;
         self.sealed = None;
         if let RecordedOutcome::Clear { price, .. } = recorded {
@@ -724,6 +717,41 @@ const fn refused(
         queued_at,
         reference,
     }
+}
+
+/// Writes an outcome's IOC expiries and fee releases together by order id, an order's expiry
+/// before its release (record format 1, Records 4's order).
+fn expiries_and_releases(
+    tx: &mut Tx,
+    effects: &fbx_core::engine::Effects,
+    owner: impl Fn(&OrderId) -> Result<AccountId, WriterError>,
+) -> Result<(), WriterError> {
+    let touched: std::collections::BTreeSet<OrderId> = effects
+        .expired
+        .iter()
+        .chain(effects.released.keys())
+        .copied()
+        .collect();
+    for id in &touched {
+        if effects.expired.contains(id) {
+            tx.push(
+                Some(owner(id)?),
+                Body::OrderExpired {
+                    order: number(*id)?,
+                },
+            )?;
+        }
+        if let Some(released) = effects.released.get(id) {
+            tx.push(
+                Some(owner(id)?),
+                Body::FeeReleased {
+                    order: number(*id)?,
+                    released: u64::try_from(*released).map_err(WriterError::unexpected)?,
+                },
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn number(order: OrderId) -> Result<u64, WriterError> {

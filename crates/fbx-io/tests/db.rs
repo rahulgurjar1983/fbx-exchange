@@ -631,7 +631,7 @@ async fn the_database_refuses_an_envelope_that_breaks_record_format_1() {
         .expect("the unchanged line is taken");
     let tail = w.tail().await.expect("tail").expect("a tail");
     let released = format!(
-        "{{\"account\":\"{:032x}\",\"body\":{{}},\"fmt\":1,\"gen\":\"{:032x}\",\"kind\":\"fee_released\",\"prev\":\"{}\",\"seq\":7,\"time\":\"2026-11-05T00:00:07.000000Z\"}}",
+        "{{\"account\":\"{:032x}\",\"body\":{{}},\"fmt\":1,\"gen\":\"{:032x}\",\"kind\":\"segment_confirmed\",\"prev\":\"{}\",\"seq\":7,\"time\":\"2026-11-05T00:00:07.000000Z\"}}",
         1,
         G1.get(),
         tail.hash
@@ -1019,4 +1019,27 @@ async fn a_statement_on_a_connection_that_stops_answering_fails_within_its_bound
         "{:?}",
         started.elapsed()
     );
+}
+
+#[tokio::test]
+async fn the_database_takes_a_fee_release() {
+    let db = fresh().await;
+    let r = records(1);
+    let mut w = writer(&db, "a", Duration::from_secs(30)).await;
+    w.append(&r).await.expect("the launch");
+    let tail = w.tail().await.expect("tail").expect("a tail");
+    let mut chain = Chain::resume(tail);
+    let released = chain
+        .append(
+            UtcMicros::new(T0),
+            Some(AccountId::new(1)),
+            Body::FeeReleased {
+                order: 1,
+                released: 4_000,
+            },
+        )
+        .expect("a fee release");
+    w.append(&[released])
+        .await
+        .expect("the database takes fee_released");
 }
