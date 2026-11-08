@@ -77,7 +77,9 @@ state bucket and lock table and writes `try-host-state-bucket`; `ssh-keygen -t e
 ~/.config/fbx/try-host-ssh` makes the key; `try-host-operator-cidr` holds the operator's address
 as a /32. Then `deploy/aws/push-images.sh <commit>`, `deploy/aws/tf.sh apply` and
 `deploy/aws/play.sh <commit>`. `play.sh` pins the host's SSH key the first time from the key the
-instance's console printed, and checks it against that pin after. If the operator's machine
+instance's console printed, and checks it against that pin after (`deploy/aws/host-key.sh`,
+which waits up to 5 minutes for a booting host and its console, each call bounded by the time
+left, and says which key never came). If the operator's machine
 cannot reach port 22 directly, `FBX_TRY_SSH_PROXY` names a `ProxyCommand` that only relays the
 connection.
 
