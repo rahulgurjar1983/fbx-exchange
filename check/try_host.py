@@ -212,6 +212,10 @@ def clock(host):
     print(f"PASS: the host's chrony takes {ENDPOINT} alone, synchronised with leap status Normal, the exchange reads it and may only monitor it, timesyncd is off, and no chrony container runs; errors {host_error} ns and {exchange_error} ns as read, under 1 ms")
 
 
+def timesyncd_off(active, enabled):
+    return active != "active" and enabled in ("", "masked", "disabled", "not-found")
+
+
 def monitoring_only(host, config):
     lines = [l.split() for l in config.splitlines() if l.strip() and not l.strip().startswith(("#", "!"))]
     if any(l[0] in ("cmdkey", "keyfile", "allow", "deny", "cmddeny") for l in lines):
@@ -231,7 +235,7 @@ def monitoring_only(host, config):
         fail(f"a configuration command from the exchange was not refused: {probe.strip()}")
     active = ssh(host, "systemctl is-active systemd-timesyncd 2>/dev/null || true").strip()
     enabled = ssh(host, "systemctl is-enabled systemd-timesyncd 2>/dev/null || true").strip()
-    if active == "active" or enabled not in ("", "masked", "disabled", "not-found"):
+    if not timesyncd_off(active, enabled):
         fail(f"systemd-timesyncd is {active} and {enabled}")
 
 
