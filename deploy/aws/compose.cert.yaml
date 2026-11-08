@@ -12,22 +12,39 @@ services:
   install:
     image: ${FBX_EXCHANGE_IMAGE:?FBX_EXCHANGE_IMAGE must name the exchange image by digest}
     build: !reset null
+  net:
+    image: ${FBX_FRONT_IMAGE:?FBX_FRONT_IMAGE must name the front image by digest}
+    entrypoint: ["sleep", "infinity"]
+    user: "65532:65532"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    networks: [default, clock]
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "80:8000"
+      - "443:8443"
+    restart: unless-stopped
   exchange:
     image: ${FBX_EXCHANGE_IMAGE:?FBX_EXCHANGE_IMAGE must name the exchange image by digest}
+    network_mode: "service:net"
+    networks: !reset []
+    ports: !reset []
     depends_on: !override
+      net: { condition: service_started }
       install: { condition: service_completed_successfully }
       storage: { condition: service_completed_successfully }
     environment:
       FBX_CHRONY_HOST: host.docker.internal
       FBX_CHRONY_PORT: "323"
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-    ports: !override
-      - "80:8000"
-      - "443:8443"
   front:
     image: ${FBX_FRONT_IMAGE:?FBX_FRONT_IMAGE must name the front image by digest}
     build: !reset null
+    network_mode: "service:net"
+    depends_on: !override
+      net: { condition: service_started }
+      exchange: { condition: service_started }
     tmpfs: !reset []
     volumes:
       - ./Caddyfile.cert:/etc/caddy/Caddyfile:ro

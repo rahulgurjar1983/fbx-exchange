@@ -138,6 +138,15 @@
         mode: "0644"
       notify: Restart the stack
 
+    - name: Containers the try host's stack does not run
+      ansible.builtin.shell:
+        cmd: |
+          set -eu
+          left="$(docker ps -aq --filter label=com.docker.compose.project=fbx --filter label=com.docker.compose.service=chrony)"
+          if [ -n "$left" ]; then docker rm -f $left >/dev/null; echo removed; fi
+      register: stray
+      changed_when: "'removed' in stray.stdout"
+
     - name: The stack runs at boot
       ansible.builtin.systemd_service:
         name: fbx-try
