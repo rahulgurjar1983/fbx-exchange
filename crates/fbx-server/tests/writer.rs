@@ -9,9 +9,11 @@ use aws_sdk_s3::types::{
     ObjectLockRule,
 };
 use fbx_core::engine::{Place, Reject, Reply, TimeInForce, USDT_FAUCET_MICROS};
-use fbx_core::{AccountId, Lots, OrderId, Price, Side};
+use fbx_core::{AccountId, Lots, OrderId, Price, Rotation, Side};
 use fbx_io::{JournalDb, SegmentStore, install};
-use fbx_journal::{Asset, Body, Chain, Checkpoint, Generation, SkipReason, UtcMicros, walk};
+use fbx_journal::{
+    Asset, Body, Chain, Checkpoint, Generation, Position, SealedState, SkipReason, UtcMicros, walk,
+};
 use fbx_server::{Request, Resume, Writer};
 use rand::Rng;
 use tokio_postgres::{Client, NoTls};
@@ -131,6 +133,42 @@ impl World {
             })
             .collect();
         db.append(&records)
+            .await
+            .expect("the database takes any chained record");
+    }
+
+    async fn forge_seal(&self, book: &str) {
+        let mut db = JournalDb::connect(&self.writer_url, "forger", LEASE)
+            .await
+            .expect("the lease is free");
+        let mut chain = Chain::resume(db.tail().await.expect("tail").expect("a journal"));
+        let head = chain.head().position;
+        let batch = Position::new(head.generation(), head.seq().saturating_add(1));
+        let scheduled = UtcMicros::new(T0 + 60_000_000);
+        let commitment = SealedState {
+            book,
+            batch,
+            scheduled,
+            rule_version: 1,
+            reference: None,
+            rotation: &Rotation::new(),
+            orders: &[],
+        }
+        .commitment()
+        .expect("a sealed state with no orders encodes");
+        let record = chain
+            .append(
+                UtcMicros::new(T0 + 9_000_000),
+                None,
+                Body::Seal {
+                    scheduled,
+                    rule_version: 1,
+                    reference: None,
+                    commitment,
+                },
+            )
+            .expect("a chained record");
+        db.append(&[record])
             .await
             .expect("the database takes any chained record");
     }
@@ -651,6 +689,34 @@ async fn a_journal_with_a_balance_record_the_writer_did_not_write_is_refused_at_
     .await
     .expect_err("a second balance record that agrees with the engine but was never written by it");
     assert!(e.is_replay(), "{e}");
+}
+
+#[tokio::test]
+async fn a_seal_whose_commitment_was_made_for_another_book_is_refused_on_replay() {
+    for (book, fits) in [("BTC-USDT", true), ("ETH-USDT", false)] {
+        let w = world().await;
+        let mut writer = w.start("a").await;
+        handle(&mut writer, Request::OpenAccount(A)).await;
+        drop(writer);
+        tokio::time::sleep(PAST_LEASE).await;
+        w.forge_seal(book).await;
+        tokio::time::sleep(PAST_LEASE).await;
+        let db = JournalDb::connect(&w.writer_url, "b", LEASE)
+            .await
+            .expect("the lease is free");
+        let started = Writer::start(
+            db,
+            w.store.clone(),
+            G1,
+            UtcMicros::new(T0),
+            TEST_CLOCK_ERROR_NS,
+        )
+        .await;
+        match started {
+            Ok(_) => assert!(fits, "a seal committed to {book} replayed"),
+            Err(e) => assert!(!fits && e.is_replay(), "{book}: {e}"),
+        }
+    }
 }
 
 #[tokio::test]
