@@ -106,7 +106,7 @@ does), never prints a secret, and proves, on the live host:
    balances and the fees their fill records carry add up to the two faucet credits, with
    0.004 USDT paid by each side, both aggressive as rule 7 says; then both keys are revoked and the
    next request with each is refused.
-8. **Access.** The instance has one security group; its only port 22 rule is the operator's
+7. **Access.** The instance has one security group; its only port 22 rule is the operator's
    address; there is no IPv6, prefix-list or group ingress rule; `sshd -T`
    says `passwordauthentication no` and `permitrootlogin no`.
 9. **No secret leaked.** No value from the host's secrets directory appears in
