@@ -3680,6 +3680,10 @@ async fn recovered_keys() -> RecoveredKeys {
         "ory_kratos_session=r1".to_owned(),
         kratos_session("sess-r1", IDENTITY_X, "aal2", true, true),
     );
+    sessions.lock().expect("sessions").insert(
+        "ory_kratos_session=r2".to_owned(),
+        kratos_session("sess-r2", IDENTITY_Y, "aal2", true, true),
+    );
     let kratos = kratos_whoami(Arc::clone(&sessions)).await;
     let s = serve_with(
         p,
@@ -3772,6 +3776,28 @@ async fn after_a_region_loss_recovery_every_active_key_is_suspended_until_its_ac
     );
     let write = r.write().await;
     let confirm = |id: [u8; 16]| format!("/v1/keys/{}/confirm", hex(&id));
+    let other = until_session(&r.s, "ory_kratos_session=r2").await;
+    let (status, v, _) =
+        r.s.with_cookie(
+            "ory_kratos_session=r2",
+            "POST",
+            &confirm(r.trade.id),
+            &[
+                (
+                    "x-csrf-token",
+                    other["csrf"].as_str().expect("a token").to_owned(),
+                ),
+                ("origin", ORIGIN.to_owned()),
+            ],
+            &Value::Null,
+        )
+        .await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (404, Some("not_found")),
+        "another account cannot confirm it: {v}"
+    );
+    assert_eq!(r.state(r.trade.id).await.as_deref(), Some("suspended"));
     let (status, v) = r.post(&confirm(r.revoked), &write, &Value::Null).await;
     assert_eq!(
         (status, v["code"].as_str()),
@@ -3819,9 +3845,9 @@ async fn after_a_region_loss_recovery_every_active_key_is_suspended_until_its_ac
         "the confirmed key stays active"
     );
     assert_eq!(
-        key_state(&r.identity_admin, made).await,
-        ("active".to_owned(), Some(r.g2.get().to_be_bytes().to_vec())),
-        "a key made in the recovery's generation counts as confirmed for it"
+        key_state(&r.identity_admin, made).await.0,
+        "active",
+        "a key made after the recovery's sweep is not swept again"
     );
 }
 
@@ -3868,6 +3894,15 @@ async fn a_key_suspended_for_one_recovery_and_never_confirmed_is_suspended_again
         "a revoked key is not confirmed"
     );
     assert!(
+        !keys.confirm(key, g2).await.expect("a confirm"),
+        "a confirm for G2 arriving after G3's sweep"
+    );
+    assert_eq!(
+        key_state(&p.identity_admin, key).await.0,
+        "suspended",
+        "a stale confirm changes nothing"
+    );
+    assert!(
         keys.confirm(key, g3).await.expect("a confirm"),
         "confirmed during G3"
     );
@@ -3908,4 +3943,81 @@ async fn a_start_with_no_recovery_suspends_no_key() {
         key_state(&identity_admin, id).await,
         ("active".to_owned(), None)
     );
+}
+
+#[tokio::test]
+async fn a_key_the_command_makes_after_the_sweep_is_not_swept_again() {
+    let p = parts().await;
+    let keys = Keys::new(
+        connect(&p.identity_admin).await,
+        MasterKey::from_bytes([9; 32]),
+    );
+    let g2 = 0x0bad_c0de_0000_0000_0000_0000_0000_0002_u128;
+    let (before, _) = keys
+        .create_active(A, Scope::Read, &[])
+        .await
+        .expect("a key");
+    assert_eq!(keys.suspend_for(g2).await.expect("G2's sweep"), 1);
+    let (after, _) = keys
+        .create_active(A, Scope::Read, &[])
+        .await
+        .expect("a key made in G2");
+    assert_eq!(
+        keys.suspend_for(g2).await.expect("G2's sweep again"),
+        0,
+        "a restart mid-G2"
+    );
+    assert_eq!(key_state(&p.identity_admin, after).await.0, "active");
+    assert_eq!(key_state(&p.identity_admin, before).await.0, "suspended");
+}
+
+#[tokio::test]
+async fn the_start_cannot_serve_until_its_sweep_has_run() {
+    let p = parts().await;
+    let keys = Keys::new(
+        connect(&p.identity_admin).await,
+        MasterKey::from_bytes([9; 32]),
+    );
+    let (g2, _, _) = journal_recovered(&p).await;
+    let (id, secret) = keys
+        .create_active(A, Scope::Read, &[])
+        .await
+        .expect("a key");
+    let identity_admin = p.identity_admin.clone();
+    let holder = connect(&identity_admin).await;
+    holder
+        .batch_execute("BEGIN; LOCK TABLE api_key IN EXCLUSIVE MODE")
+        .await
+        .expect("the key table held");
+    let starting = tokio::spawn(serve_on(p, Arc::new(SystemClock::with_health(HEALTHY))));
+    let watch = connect(&identity_admin).await;
+    let mut waiting = false;
+    for _ in 0..400 {
+        let n: i64 = watch
+            .query_one(
+                "SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation \
+                 WHERE c.relname = 'api_key' AND NOT l.granted",
+                &[],
+            )
+            .await
+            .expect("a count")
+            .get(0);
+        if n > 0 {
+            waiting = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(waiting, "the start's sweep reached the held table");
+    assert!(
+        !starting.is_finished(),
+        "the start has not returned while its sweep waits"
+    );
+    holder.batch_execute("COMMIT").await.expect("released");
+    let s = starting.await.expect("the start");
+    assert_eq!(s.generation, format!("{:032x}", g2.get()));
+    let (status, v) = s
+        .call(&Key { id, secret }, "GET", "/v1/balance", Value::Null)
+        .await;
+    assert_eq!((status, v["code"].as_str()), (401, Some("nonce")), "{v}");
 }
