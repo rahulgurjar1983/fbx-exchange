@@ -366,14 +366,23 @@ impl Exchange {
     }
 
     async fn serving(&mut self) {
+        self.serving_through(&[]).await;
+    }
+
+    async fn serving_after_a_killed_writer(&mut self) {
+        self.serving_through(&["records_unavailable", "resuming"])
+            .await;
+    }
+
+    async fn serving_through(&mut self, outages: &[&str]) {
         for _ in 0..300 {
             if let Some((status, code)) = markets_answer(self.addr).await {
                 if status == 200 {
                     return;
                 }
                 assert!(
-                    status == 503 && matches!(code.as_str(), "records_unavailable" | "resuming"),
-                    "the markets route answers 200, or 503 while a start archives what an earlier writer left or journals the seals it missed: {status} {code}"
+                    status == 503 && outages.contains(&code.as_str()),
+                    "the markets route answers 200, or 503 {outages:?} while a start archives what a killed writer left or journals the seals it missed: {status} {code}"
                 );
             }
             if let Ok(Some(exit)) = self.child.try_wait() {
@@ -768,7 +777,7 @@ async fn a_restart_on_an_untrusted_clock_writes_nothing_until_the_clock_is_trust
     );
     assert_eq!(get_markets(x.addr).await, None, "not serving yet");
     x.set_tracking(SYNCED);
-    x.serving().await;
+    x.serving_after_a_killed_writer().await;
 }
 
 #[tokio::test]

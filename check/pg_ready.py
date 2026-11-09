@@ -1,4 +1,4 @@
-import datetime
+import re
 import shutil
 import subprocess
 import sys
@@ -12,7 +12,8 @@ except ImportError:
 
 ROOT = Path(__file__).resolve().parent.parent
 TCP = ["pg_isready", "-U", "postgres", "-h", "127.0.0.1"]
-READY = "database system is ready to accept connections"
+PID = ["psql", "-U", "postgres", "-h", "127.0.0.1", "-tAc", "select split_part(pg_read_file('postmaster.pid'), E'\\n', 1)"]
+READY = re.compile(r"\[(\d+)\] LOG:  database system is ready to accept connections")
 
 
 def compose_probe():
@@ -23,10 +24,6 @@ def compose_probe():
 
 def docker(*args, check=True):
     return subprocess.run(["docker", *args], capture_output=True, text=True, check=check, timeout=120)
-
-
-def stamp(text):
-    return datetime.datetime.fromisoformat(text[:26].replace("Z", "") + "+00:00")
 
 
 def main():
@@ -43,22 +40,25 @@ def main():
     docker("run", "-d", "--name", name, "--label", f"fbx.test-env.root={ROOT}", "-e", "POSTGRES_PASSWORD=fbxtest",
            "--tmpfs", "/var/lib/postgresql/data:rw,size=1g", image)
     try:
-        first = None
+        answered = None
         deadline = time.monotonic() + 120
-        while time.monotonic() < deadline:
-            if docker("exec", name, *TCP, check=False).returncode == 0:
-                first = datetime.datetime.now(datetime.timezone.utc)
-                break
-            time.sleep(0.1)
-        if first is None:
+        while answered is None and time.monotonic() < deadline:
+            r = docker("exec", "-e", "PGPASSWORD=fbxtest", name, *PID, check=False)
+            if r.returncode == 0:
+                answered = r.stdout.strip()
+            time.sleep(0.05)
+        if answered is None:
             sys.exit("FAIL: PostgreSQL never answered over TCP in 120 s")
-        logs = docker("logs", "-t", name).stdout + docker("logs", "-t", name).stderr
-        ready = [stamp(line) for line in logs.splitlines() if READY in line]
+        ready = []
+        while len(ready) < 2 and time.monotonic() < deadline:
+            logs = docker("logs", name)
+            ready = READY.findall(logs.stdout + logs.stderr)
+            time.sleep(0.2)
         if len(ready) < 2:
-            sys.exit(f"FAIL: expected the init server's and the real server's ready lines, saw {len(ready)}")
-        if first < ready[-1] - datetime.timedelta(milliseconds=500):
-            sys.exit(f"FAIL: the TCP probe passed at {first}, before the real server was ready at {ready[-1]}")
-        print(f"PASS: over TCP the image answers only once its real server is ready ({len(ready)} ready lines; the first is the init server's)")
+            sys.exit(f"FAIL: expected the init server's and the real server's ready lines, saw {ready}")
+        if answered != ready[-1] or answered == ready[0]:
+            sys.exit(f"FAIL: the first server to answer over TCP was PID {answered}; the init server was {ready[0]}, the real one {ready[-1]}")
+        print(f"PASS: over TCP only the real server answers (PID {answered}), never the init server (PID {ready[0]})")
     finally:
         try:
             docker("rm", "-f", name, check=False)

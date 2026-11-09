@@ -33,6 +33,10 @@ PLANTS = {
     "rust-cache in other case": GOOD + f"      - uses: swatinem/rust-cache@{PIN}\n",
     "another cache action": GOOD + f"      - uses: mozilla-actions/sccache-action@{PIN}\n",
     "a docker image by tag": GOOD + "      - uses: docker://alpine:3.20\n",
+    "a service image by tag": GOOD.replace("    steps:\n", "    services:\n      postgres:\n        image: postgres:17.6\n    steps:\n"),
+    "a service with no image": GOOD.replace("    steps:\n", "    services:\n      postgres:\n        env: {}\n    steps:\n"),
+    "a job container by tag": GOOD.replace("    steps:\n", "    container: alpine:3.20\n    steps:\n"),
+    "a job container mapping by tag": GOOD.replace("    steps:\n", "    container:\n      image: alpine:3.20\n    steps:\n"),
 }
 
 COMPOSITE_GOOD = f"""
@@ -79,10 +83,17 @@ def main():
             if r.returncode == 0:
                 fails += 1
                 print(f"FAIL {what} is taken")
-        good_tree = run_tree(GOOD + "      - uses: docker://alpine@sha256:" + "a" * 64 + "\n      - uses: ./.github/actions/tools\n", COMPOSITE_GOOD, "yml", tmp)
+        pinned = "alpine@sha256:" + "a" * 64
+        good_tree = run_tree(
+            GOOD.replace("    steps:\n", f"    container: {pinned}\n    services:\n      postgres:\n        image: postgres:17.6@sha256:{'b' * 64}\n    steps:\n")
+            + f"      - uses: docker://{pinned}\n      - uses: ./.github/actions/tools\n",
+            COMPOSITE_GOOD,
+            "yml",
+            tmp,
+        )
         if good_tree.returncode != 0:
             fails += 1
-            print(f"FAIL a fleet tree with a pinned image and a clean composite action is refused: {good_tree.stdout}{good_tree.stderr}")
+            print(f"FAIL a fleet tree with pinned images and a clean composite action is refused: {good_tree.stdout}{good_tree.stderr}")
         hidden = run_tree(GOOD.replace("[self-hosted, fbx-heavy]", "ubuntu-24.04"), None, "yaml", tmp)
         if hidden.returncode == 0:
             fails += 1
