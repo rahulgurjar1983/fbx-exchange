@@ -69,9 +69,9 @@ workspace "fbx-exchange" "A frequent batch auction exchange: matching, API, reco
                     }
                 }
             }
-            setup = container "Shard setup" "One-shot jobs: the databases and key-store role, the journal, writer role and bucket, and the exchange's bucket user" "Rust, psql, mc" {
+            setup = container "Shard setup" "One-shot jobs: the databases and key-store role, the journal, writer role and bucket, the exchange's bucket user, and in the local stack the Kratos role and database" "Rust, psql, mc" {
                 properties {
-                    "compose" "databases, install, storage"
+                    "compose" "databases, install, storage, kratos-database"
                     "patterns" "Least privilege: the writer role writes only through the journal's functions, and the exchange's bucket user holds one bucket's policy"
                 }
             }
@@ -83,6 +83,17 @@ workspace "fbx-exchange" "A frequent batch auction exchange: matching, API, reco
             bucket = container "Records bucket" "S3 with Object Lock (MinIO in the local stack): segments and snapshots, write-once" "S3, MinIO" "Database" {
                 properties {
                     "compose" "minio"
+                }
+            }
+            identity = container "Identity" "Ory Kratos v26.2.0, in the local stack only until spec 2: sign-up with a verified email, password and TOTP; headless, on private networks" "Ory Kratos" {
+                properties {
+                    "compose" "kratos, kratos-migrate"
+                    "patterns" "Private admin API: Kratos binds its ports to its name on an internal network that only it and the exchange join"
+                }
+            }
+            mail = container "Mail sink" "Mailpit: holds the local stack's emails, such as verification codes, for the developer and the tests" "Mailpit" {
+                properties {
+                    "compose" "mailpit"
                 }
             }
             chrony = container "Clock" "chronyd: measures the clock and reports its error; it does not set it" "chrony" {
@@ -117,6 +128,8 @@ workspace "fbx-exchange" "A frequent batch auction exchange: matching, API, reco
         chrony -> timesource "Synchronises with" "NTP"
         setup -> db "Creates the databases, roles and journal" "SQL"
         setup -> bucket "Creates the locked bucket and the exchange's user" "S3"
+        identity -> db "Keeps identities and sessions in its own database" "SQL"
+        identity -> mail "Sends verification codes, never links" "SMTP"
         operator -> setup "Runs once per shard" "Docker Compose"
         operator -> server "Watches health, the clock and the logs" "logs, /v1/markets"
         auditor -> bucket "Reads the archived records and checks the chain" "S3"

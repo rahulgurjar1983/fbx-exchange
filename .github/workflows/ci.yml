@@ -135,6 +135,8 @@ jobs:
         run: check/ci_cleanup.sh
       - name: the image runs as deployed (Compose, real chrony, live Coinbase)
         run: check/docker_smoke.sh
+      - name: Kratos in the local stack (spec 1 part 2, identity items 2, 3 and 7)
+        run: python3 -I check/kratos_flows.py
       - name: remove what this run started, even when it was cancelled (spec 1f)
         if: always()
         run: check/ci_cleanup.sh

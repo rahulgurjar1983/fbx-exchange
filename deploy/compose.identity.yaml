@@ -1,0 +1,96 @@
+services:
+  postgres:
+    networks:
+      default: {}
+      identity-store: {}
+
+  kratos-database:
+    image: postgres:17.6@sha256:00bc86618629af00d2937fdc5a5d63db3ff8450acf52f0636ec813c7f4902929
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    user: postgres
+    depends_on:
+      postgres: { condition: service_healthy }
+    env_file: ${FBX_SECRETS:-./secrets}/kratos-database.env
+    networks:
+      identity-store: {}
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        set -e
+        export PGPASSWORD="$$POSTGRES_PASSWORD"
+        psql -q -v ON_ERROR_STOP=1 -h postgres -U postgres -d postgres <<SQL
+        \getenv kratos_password FBX_KRATOS_PASSWORD
+        BEGIN;
+        DO \$$\$$ BEGIN
+          IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'kratos'
+                     AND shobj_description(oid, 'pg_authid') IS DISTINCT FROM 'made by the fbx stack as the Kratos role') THEN
+            RAISE EXCEPTION 'role kratos exists and the fbx stack did not make it';
+          END IF;
+        END \$$\$$;
+        SELECT 'CREATE ROLE kratos' WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'kratos') \gexec
+        COMMENT ON ROLE kratos IS 'made by the fbx stack as the Kratos role';
+        ALTER ROLE kratos LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD :'kratos_password';
+        COMMIT;
+        SELECT 'CREATE DATABASE kratos OWNER kratos' WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'kratos') \gexec
+        ALTER DATABASE kratos OWNER TO kratos;
+        SQL
+
+  kratos-migrate:
+    image: oryd/kratos@sha256:2a13bb8d362c7a7ae33bd7c0f5168aee46921f15c916a06346db91c06dc76643
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    depends_on:
+      kratos-database: { condition: service_completed_successfully }
+    env_file: ${FBX_SECRETS:-./secrets}/kratos.env
+    networks:
+      identity-store: {}
+    command: ["migrate", "sql", "--read-from-env", "--yes"]
+
+  kratos:
+    image: oryd/kratos@sha256:2a13bb8d362c7a7ae33bd7c0f5168aee46921f15c916a06346db91c06dc76643
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    tmpfs: [/tmp]
+    depends_on:
+      kratos-migrate: { condition: service_completed_successfully }
+      mailpit: { condition: service_started }
+    command: ["serve", "--config", "/etc/kratos/kratos.yml", "--dev", "--watch-courier", "--sqa-opt-out"]
+    env_file: ${FBX_SECRETS:-./secrets}/kratos.env
+    volumes:
+      - ./kratos:/etc/kratos:ro
+    networks:
+      identity-store: {}
+      identity-admin:
+        aliases: [kratos-admin]
+    restart: unless-stopped
+
+  mailpit:
+    image: axllent/mailpit@sha256:0790692be935ea4420d085694f7985b1f692ca6a8771ab0e0bd8ba75ac180498
+    user: "65534:65534"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    tmpfs: [/tmp]
+    environment:
+      MP_DATABASE: /tmp/mailpit.db
+    networks:
+      default: {}
+      identity-store: {}
+    ports:
+      - "127.0.0.1:${FBX_MAIL_PORT-8025}:8025"
+    restart: unless-stopped
+
+  exchange:
+    networks:
+      default: {}
+      clock: {}
+      identity-admin: {}
+
+networks:
+  identity-store:
+    internal: true
+  identity-admin:
+    internal: true

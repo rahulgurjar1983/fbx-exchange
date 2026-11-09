@@ -25,6 +25,9 @@ alarms that page the operator (spec 1, later milestones).
   memory; then `cargo test --workspace --locked`. Each claim and its command is under Verify.
 - **Run a local shard:** `check/docker_smoke.sh` builds the image, makes the secrets, starts the
   Compose stack in `deploy/` and checks it; read it for the exact commands and settings.
+- **Sign up locally (spec 1 part 2):** add `-f deploy/compose.identity.yaml` to the Compose
+  command to run Ory Kratos and Mailpit beside the shard; verification codes land in Mailpit at
+  `http://127.0.0.1:8025`. The try host does not run Kratos until spec 2.
 - **Get a key:** outside production, `fbx-exchange key create --account new --scope trade` prints one
   JSON line with the key's secret, shown once (spec 1b).
 - **Call the API:** sign each request as `crates/fbx-api/src/signing.rs` does; its two published
@@ -128,33 +131,39 @@ graph LR
       style 14 fill:#ffffff,stroke:#444444,color:#444444
       15["<div style='font-weight: bold'>Exchange server</div><div style='font-size: 70%; margin-top: 0px'>[Container: Rust, tokio, hyper]</div><div style='font-size: 80%; margin-top:10px'>The fbx-exchange binary: API,<br />service loop, writer, clock<br />and feed</div>"]
       style 15 fill:#ffffff,stroke:#444444,color:#444444
-      22["<div style='font-weight: bold'>Shard setup</div><div style='font-size: 70%; margin-top: 0px'>[Container: Rust, psql, mc]</div><div style='font-size: 80%; margin-top:10px'>One-shot jobs: the databases<br />and key-store role, the<br />journal, writer role and<br />bucket, and the exchange's<br />bucket user</div>"]
+      22["<div style='font-weight: bold'>Shard setup</div><div style='font-size: 70%; margin-top: 0px'>[Container: Rust, psql, mc]</div><div style='font-size: 80%; margin-top:10px'>One-shot jobs: the databases<br />and key-store role, the<br />journal, writer role and<br />bucket, the exchange's bucket<br />user, and in the local stack<br />the Kratos role and database</div>"]
       style 22 fill:#ffffff,stroke:#444444,color:#444444
       23["<div style='font-weight: bold'>Journal database</div><div style='font-size: 70%; margin-top: 0px'>[Container: PostgreSQL 17]</div><div style='font-size: 80%; margin-top:10px'>PostgreSQL: the journal with<br />its lease, and the key store</div>"]
       style 23 fill:#ffffff,stroke:#444444,color:#444444
       24["<div style='font-weight: bold'>Records bucket</div><div style='font-size: 70%; margin-top: 0px'>[Container: S3, MinIO]</div><div style='font-size: 80%; margin-top:10px'>S3 with Object Lock (MinIO in<br />the local stack): segments<br />and snapshots, write-once</div>"]
       style 24 fill:#ffffff,stroke:#444444,color:#444444
-      25["<div style='font-weight: bold'>Clock</div><div style='font-size: 70%; margin-top: 0px'>[Container: chrony]</div><div style='font-size: 80%; margin-top:10px'>chronyd: measures the clock<br />and reports its error; it<br />does not set it</div>"]
+      25["<div style='font-weight: bold'>Identity</div><div style='font-size: 70%; margin-top: 0px'>[Container: Ory Kratos]</div><div style='font-size: 80%; margin-top:10px'>Ory Kratos v26.2.0, in the<br />local stack only until spec<br />2: sign-up with a verified<br />email, password and TOTP;<br />headless, on private networks</div>"]
       style 25 fill:#ffffff,stroke:#444444,color:#444444
-      26["<div style='font-weight: bold'>CI</div><div style='font-size: 70%; margin-top: 0px'>[Container: GitHub Actions]</div><div style='font-size: 80%; margin-top:10px'>Format, lints, tests against<br />real PostgreSQL and MinIO,<br />spec checks, and the Docker<br />smoke</div>"]
+      26["<div style='font-weight: bold'>Mail sink</div><div style='font-size: 70%; margin-top: 0px'>[Container: Mailpit]</div><div style='font-size: 80%; margin-top:10px'>Mailpit: holds the local<br />stack's emails, such as<br />verification codes, for the<br />developer and the tests</div>"]
       style 26 fill:#ffffff,stroke:#444444,color:#444444
+      27["<div style='font-weight: bold'>Clock</div><div style='font-size: 70%; margin-top: 0px'>[Container: chrony]</div><div style='font-size: 80%; margin-top:10px'>chronyd: measures the clock<br />and reports its error; it<br />does not set it</div>"]
+      style 27 fill:#ffffff,stroke:#444444,color:#444444
+      28["<div style='font-weight: bold'>CI</div><div style='font-size: 70%; margin-top: 0px'>[Container: GitHub Actions]</div><div style='font-size: 80%; margin-top:10px'>Format, lints, tests against<br />real PostgreSQL and MinIO,<br />spec checks, and the Docker<br />smoke</div>"]
+      style 28 fill:#ffffff,stroke:#444444,color:#444444
     end
 
     1-. "<div>Places, modifies and cancels<br />orders; reads history</div><div style='font-size: 70%'>[HTTP, signed requests; TLS at the edge is not built]</div>" .->14
     10-. "<div>Sends signed requests</div><div style='font-size: 70%'>[HTTP; TLS at the edge is not built]</div>" .->14
     14-. "<div>Passes requests on</div><div style='font-size: 70%'>[HTTP on loopback]</div>" .->15
     15-. "<div>Reads keys and history</div><div style='font-size: 70%'>[SQL]</div>" .->23
-    15-. "<div>Reads the clock's error<br />before every seal</div><div style='font-size: 70%'>[chronyc]</div>" .->25
+    15-. "<div>Reads the clock's error<br />before every seal</div><div style='font-size: 70%'>[chronyc]</div>" .->27
     15-. "<div>Fetches the level-1 book for<br />the reference</div><div style='font-size: 70%'>[HTTPS]</div>" .->8
     15-. "<div>Puts segments and snapshots<br />create-only</div><div style='font-size: 70%'>[S3]</div>" .->24
-    25-. "<div>Synchronises with</div><div style='font-size: 70%'>[NTP]</div>" .->9
+    27-. "<div>Synchronises with</div><div style='font-size: 70%'>[NTP]</div>" .->9
     22-. "<div>Creates the databases, roles<br />and journal</div><div style='font-size: 70%'>[SQL]</div>" .->23
     22-. "<div>Creates the locked bucket and<br />the exchange's user</div><div style='font-size: 70%'>[S3]</div>" .->24
+    25-. "<div>Keeps identities and sessions<br />in its own database</div><div style='font-size: 70%'>[SQL]</div>" .->23
+    25-. "<div>Sends verification codes,<br />never links</div><div style='font-size: 70%'>[SMTP]</div>" .->26
     3-. "<div>Runs once per shard</div><div style='font-size: 70%'>[Docker Compose]</div>" .->22
     3-. "<div>Watches health, the clock and<br />the logs</div><div style='font-size: 70%'>[logs, /v1/markets]</div>" .->15
     4-. "<div>Reads the archived records<br />and checks the chain</div><div style='font-size: 70%'>[S3]</div>" .->24
-    12-. "<div>Runs on each push</div><div style='font-size: 70%'>[GitHub Actions]</div>" .->26
-    26-. "<div>Builds and tests</div><div style='font-size: 70%'>[cargo, Docker]</div>" .->15
+    12-. "<div>Runs on each push</div><div style='font-size: 70%'>[GitHub Actions]</div>" .->28
+    28-. "<div>Builds and tests</div><div style='font-size: 70%'>[cargo, Docker]</div>" .->15
 
   end
 ```
@@ -199,14 +208,14 @@ graph LR
       style 23 fill:#ffffff,stroke:#444444,color:#444444
       24["<div style='font-weight: bold'>Records bucket</div><div style='font-size: 70%; margin-top: 0px'>[Container: S3, MinIO]</div><div style='font-size: 80%; margin-top:10px'>S3 with Object Lock (MinIO in<br />the local stack): segments<br />and snapshots, write-once</div>"]
       style 24 fill:#ffffff,stroke:#444444,color:#444444
-      25["<div style='font-weight: bold'>Clock</div><div style='font-size: 70%; margin-top: 0px'>[Container: chrony]</div><div style='font-size: 80%; margin-top:10px'>chronyd: measures the clock<br />and reports its error; it<br />does not set it</div>"]
-      style 25 fill:#ffffff,stroke:#444444,color:#444444
+      27["<div style='font-weight: bold'>Clock</div><div style='font-size: 70%; margin-top: 0px'>[Container: chrony]</div><div style='font-size: 80%; margin-top:10px'>chronyd: measures the clock<br />and reports its error; it<br />does not set it</div>"]
+      style 27 fill:#ffffff,stroke:#444444,color:#444444
     end
 
     14-. "<div>Passes requests on</div><div style='font-size: 70%'>[HTTP on loopback]</div>" .->16
     16-. "<div>Submits each request in order<br />and drives the seals</div><div style='font-size: 70%'>[Rust]</div>" .->17
     16-. "<div>Reads keys and history</div><div style='font-size: 70%'>[SQL]</div>" .->23
-    16-. "<div>Reads the clock's error<br />before every seal</div><div style='font-size: 70%'>[chronyc]</div>" .->25
+    16-. "<div>Reads the clock's error<br />before every seal</div><div style='font-size: 70%'>[chronyc]</div>" .->27
     16-. "<div>Fetches the level-1 book for<br />the reference</div><div style='font-size: 70%'>[HTTPS]</div>" .->8
     17-. "<div>Clears each batch</div><div style='font-size: 70%'>[Rust]</div>" .->18
     17-. "<div>Builds and chains each record</div><div style='font-size: 70%'>[Rust]</div>" .->19
@@ -257,8 +266,8 @@ graph LR
       style 23 fill:#ffffff,stroke:#444444,color:#444444
       24["<div style='font-weight: bold'>Records bucket</div><div style='font-size: 70%; margin-top: 0px'>[Container: S3, MinIO]</div><div style='font-size: 80%; margin-top:10px'>S3 with Object Lock (MinIO in<br />the local stack): segments<br />and snapshots, write-once</div>"]
       style 24 fill:#ffffff,stroke:#444444,color:#444444
-      25["<div style='font-weight: bold'>Clock</div><div style='font-size: 70%; margin-top: 0px'>[Container: chrony]</div><div style='font-size: 80%; margin-top:10px'>chronyd: measures the clock<br />and reports its error; it<br />does not set it</div>"]
-      style 25 fill:#ffffff,stroke:#444444,color:#444444
+      27["<div style='font-weight: bold'>Clock</div><div style='font-size: 70%; margin-top: 0px'>[Container: chrony]</div><div style='font-size: 80%; margin-top:10px'>chronyd: measures the clock<br />and reports its error; it<br />does not set it</div>"]
+      style 27 fill:#ffffff,stroke:#444444,color:#444444
     end
 
     1["<div style='font-weight: bold'>Retail trader</div><div style='font-size: 70%; margin-top: 0px'>[Person]</div><div style='font-size: 80%; margin-top:10px'>Trades BTC/USDT through the<br />signed REST API with test<br />assets</div>"]
@@ -269,8 +278,8 @@ graph LR
     style 23 fill:#ffffff,stroke:#444444,color:#444444
     24["<div style='font-weight: bold'>Records bucket</div><div style='font-size: 70%; margin-top: 0px'>[Container: S3, MinIO]</div><div style='font-size: 80%; margin-top:10px'>S3 with Object Lock (MinIO in<br />the local stack): segments<br />and snapshots, write-once</div>"]
     style 24 fill:#ffffff,stroke:#444444,color:#444444
-    25["<div style='font-weight: bold'>Clock</div><div style='font-size: 70%; margin-top: 0px'>[Container: chrony]</div><div style='font-size: 80%; margin-top:10px'>chronyd: measures the clock<br />and reports its error; it<br />does not set it</div>"]
-    style 25 fill:#ffffff,stroke:#444444,color:#444444
+    27["<div style='font-weight: bold'>Clock</div><div style='font-size: 70%; margin-top: 0px'>[Container: chrony]</div><div style='font-size: 80%; margin-top:10px'>chronyd: measures the clock<br />and reports its error; it<br />does not set it</div>"]
+    style 27 fill:#ffffff,stroke:#444444,color:#444444
 
     1-. "<div>1. Sends a signed place</div><div style='font-size: 70%'>[HTTP, signed requests; TLS at the edge is not built]</div>" .->14
     14-. "<div>2. Passes it on</div><div style='font-size: 70%'>[HTTP on loopback]</div>" .->16
@@ -278,7 +287,7 @@ graph LR
     17-. "<div>4. Appends its record under<br />the lease</div><div style='font-size: 70%'>[Rust]</div>" .->20
     20-. "<div>5. Commits the record</div><div style='font-size: 70%'>[SQL]</div>" .->23
     20-. "<div>6. Archives the segment; only<br />then is the order<br />acknowledged</div><div style='font-size: 70%'>[S3]</div>" .->24
-    16-. "<div>7. Reads the clock's error at<br />the scheduled time</div><div style='font-size: 70%'>[chronyc]</div>" .->25
+    16-. "<div>7. Reads the clock's error at<br />the scheduled time</div><div style='font-size: 70%'>[chronyc]</div>" .->27
     16-. "<div>8. Seals the batch</div><div style='font-size: 70%'>[Rust]</div>" .->17
     17-. "<div>9. Clears it: one price,<br />allocation, tie rotation</div><div style='font-size: 70%'>[Rust]</div>" .->18
     17-. "<div>10. Appends the seal and the<br />outcome, then archives them</div><div style='font-size: 70%'>[Rust]</div>" .->20
@@ -338,6 +347,7 @@ graph LR
 | fbx-io | Bounded calls | every statement and bucket call has a limit |
 | fbx-budget | Timing budget | every timing lives in one table, and a gap model proves each lease-held path's worst gap is under the lease for every allowed lease |
 | Shard setup | Least privilege | the writer role writes only through the journal's functions, and the exchange's bucket user holds one bucket's policy |
+| Identity | Private admin API | Kratos binds its ports to its name on an internal network that only it and the exchange join |
 <!-- [[[end]]] -->
 
 ## Who does what
@@ -356,9 +366,11 @@ graph LR
 | Reviewer | Person | Codex or DeepSeek: reviews every push adversarially, read-only | Reviews every push, adversarially and read-only; Cites file and line, says how it fails, and gives a fix; Ends with READY or NOT READY |
 | Front | Container | Caddy: the public edge; the exchange itself listens on loopback only | Is the only part that faces the network; Passes requests to the server on loopback, and passes nothing else |
 | Exchange server | Container | The fbx-exchange binary: API, service loop, writer, clock and feed | Seals each batch on the clock, or journals why it skipped; Writes nothing until the clock is trusted, and nothing without the lease; Acknowledges a write only once its record is in the bucket; Answers every request within 6 s |
-| Shard setup | Container | One-shot jobs: the databases and key-store role, the journal, writer role and bucket, and the exchange's bucket user | Makes the databases, roles, journal and locked bucket; Gives the server only the rights it needs; Can be run again without harm |
+| Shard setup | Container | One-shot jobs: the databases and key-store role, the journal, writer role and bucket, the exchange's bucket user, and in the local stack the Kratos role and database | Makes the databases, roles, journal and locked bucket; Gives the server only the rights it needs; Can be run again without harm |
 | Journal database | Container | PostgreSQL: the journal with its lease, and the key store | Refuses an append from a writer whose lease has passed; Keeps the journal's order and hash chain |
 | Records bucket | Container | S3 with Object Lock (MinIO in the local stack): segments and snapshots, write-once | Refuses to overwrite or delete a record inside its retention; Holds every acknowledged record |
+| Identity | Container | Ory Kratos v26.2.0, in the local stack only until spec 2: sign-up with a verified email, password and TOTP; headless, on private networks | Gives no session until the email is verified; Asks for TOTP once an identity has it; Keeps its admin API off every network but its own and the exchange's |
+| Mail sink | Container | Mailpit: holds the local stack's emails, such as verification codes, for the developer and the tests | Holds every email the local stack sends, and sends nothing on |
 | Clock | Container | chronyd: measures the clock and reports its error; it does not set it | Selects a trusted source from its configured NTP servers; Reports its error bound truthfully |
 | CI | Container | Format, lints, tests against real PostgreSQL and MinIO, spec checks, and the Docker smoke | Runs every check on every pull request, against real PostgreSQL and MinIO; Fails hard when a tool is missing |
 <!-- [[[end]]] -->
@@ -383,6 +395,7 @@ R does the work, A answers for it (one per activity), C is asked first, I is tol
 | Review each push | Reviewer | Builder |  | Owner |
 | Check a pull request | CI | Builder |  | Reviewer |
 | Merge to main, on green CI and a READY review | Builder | Owner | Reviewer | Operator |
+| Sign up and sign in with a verified email, password and TOTP (local stack) | Identity, Mail sink | Builder |  | Owner |
 <!-- [[[end]]] -->
 
 ## Verify
@@ -417,6 +430,7 @@ R does the work, A answers for it (one per activity), C is asked first, I is tol
 | Coinbase's level-1 book is fetched over verified TLS: a trusted server is read; an untrusted one (by the system roots or by the roots given), one whose certificate names another host, plain HTTP, an error status, a body over 64 KiB and a body that is not a book are refused, and a book in an auction is read as no quote (spec 1 rule 3) | `cargo test --locked -p fbx-api --test coinbase` | `8 passed`, exit 0 |
 | The `fbx-exchange` binary run as deployed: it seals each second with the feed's mid as the reference, skips nothing for the clock or records on a synced clock, journals nothing and takes no lease until chrony is trusted (at a launch, past its lease time, at a restart, and while a leap second is announced), draws its own generation and refuses one given, journals a hung chrony, and a leap second chrony announces, as a fault and seals again after it, exits naming the cause when its writer loses the database or its key store connection is lost, refuses a lease under 15 s or over an hour, takes no lease and writes nothing when it cannot listen, keeps its journal session through a read past the writer role's 2 s bound, serves the faucet locally and in certification and not in production, keeps sealing while its chronyc answers slowly, journals a silent bucket as a records outage, stops a start whose bucket body trickles, names a locked keys database, stops when trust is lost while the lease is taken, and refuses plain HTTP off loopback, a chronyc that cannot run or gives no line in 10 s, a database that does not answer or falls silent after its handshake, and settings that are unusable, empty, not Unicode or missing; `fbx-exchange install` makes the journal, writer role and Object Lock bucket (compliance, for the days given) the server runs on; a second install applies a migration it lacks and a new writer password; a writer role it did not make, an existing bucket kept for other days, a bucket it cannot read, a path-style flag other than 0 or 1 and production retention under 7 years are refused, a role it did not make before any migration; a failure part-way leaves no role; a bucket it made without retention is finished; `fbx-exchange check-feed` prints one quote from a trusted feed, exits 2 on a quote that fails rule 3's age checks and 3 on a book that gives no quote, and names the certificate fault of an untrusted feed; `fbx-exchange key create` makes an active key outside production and prints its secret once, on standard output, and `key revoke` ends one; both are refused in production, and a bad argument is refused by name, before either connects; a read key cannot trade, a ranged key works only from its range, and a key's first faucet claim opens its account once (spec 1b, section 1) | first `env=$(check/test_env.sh) && eval "$env"`, then `cargo test --locked -p fbx-api --test binary --bin fbx-exchange` | `43 passed` and `4 passed`, exit 0 |
 | The image runs as deployed, locally (certification and production run on AWS later): Docker Compose builds the server (as `local`, the developer and PR environment, its generation drawn at launch), PostgreSQL, MinIO and its client from their last source releases, chrony, and a Caddy front with no capabilities, on digest-pinned bases with every Debian package from one snapshot.debian.org date (`x-debian-snapshot` in `deploy/compose.yaml`); chrony takes only monitoring commands over the network and is on a network only the exchange shares (the front shares the exchange's network namespace, because the server serves plain HTTP on loopback alone); each secret is owner-only, make-secrets refuses root and never completes a partial directory, and each service gets only its own (the exchange has no journal owner, superuser or storage root, and mounts only its master key, read-only); the database setup makes the keys role in one transaction and keeps the identity database its own; `install` sets the shard up; the bucket keeps every object in compliance mode, so even the storage root cannot delete a version, and the exchange's storage user can use the journal bucket alone, even after a second setup over a broader policy; `check-feed` reads the live Coinbase level-1 book over verified TLS inside the image and says whether the quote passes rule 3's age checks on the host's clock; the image's chronyc reads the chrony container; then, on a fixed trusted chrony line (`check/fixtures/trusted-chronyc`), the front answers, the server seals and archives, and the local stack has the faucet. The smoke does not prove a live clock is trusted: that is the AWS certification environment's job (timing phase 1c). A failing run's logs are shown with secrets redacted (needs Docker and internet) | `check/docker_smoke.sh`, as a user other than root (it sets `FBX_UID`, `FBX_GID` and the rest itself) | seven `PASS` lines, exit 0 |
+| Kratos in the local stack does what spec 1 part 2 says (identity items 2, 3 and 7): Kratos v26.2.0 and Mailpit by digest; Kratos's admin port opens only on its internal `identity-admin` network, not from its store network; a registration gives no session; the verification email carries a code and no link; a login before verification is 403 `session_verified_address_required` with a verification flow; a wrong password is 4000006 for that identity and an unknown email alike; a verification flow lives 45 minutes and its code verifies; the session cookie is HttpOnly, SameSite=Lax and host-only; TOTP enrolment, the 422 step-up and 403 `session_aal2_required` at AAL1, a wrong code's 4000008, the AAL2 login, and logout (needs Docker) | `python3 -I check/kratos_flows.py` | 13 `PASS` lines, exit 0 |
 | The writer's sequence: orders join the open batch, unsealed changes apply at once and sealed ones queue until the outcome, holds and IOC expiry, acceptance checks, fills, cancel-all, faucet; random sequences conserve assets and replay identically; a recorded outcome applies without clearing again; the trading fee: buys reserve it, an aggressive fill pays it once, a passive fill pays nothing, a sell pays at most its proceeds, and USDT is conserved counting the fee account (spec 1 rules 2 to 8, Records 4); BTC counts satoshis (a lot is 10,000) and the faucet gives 10,000,000 (record format 1) | `cargo test --locked -p fbx-core --test engine` | `39 passed`, exit 0 |
 | The public curves `D(p)` and `S(p)` at every limit price in a batch (rule 13) | `cargo test --locked -p fbx-core --test clearing curves` | `3 passed`, exit 0 |
 | The writer journals every request, seal and outcome in one transaction each; a restart writes the journal again through the same code and refuses any record it would not write (a missing or extra balance); recorded outcomes apply as recorded, tie rotation included, and a sealed batch with no outcome record gets its outcome once; queued requests get their final answers; a write reports the record it created and a retry the same one; a dropped call or a lost lease stops the writer; numbers above 2^53 - 1 are refused before the engine; archived records walk back to the journal; each fill record carries its fee and a restart rebuilds the fee account; a snapshot of the whole state goes to the bucket create-only and the journal names it by digest; the same state gives the same bytes, also after a restore; a restart loads the newest named snapshot that matches, passes over and reports one that does not, never uses an unnamed object, and still checks every record after it; replay rebuilds each snapshot record from the state it covers, so a start from the launch checks every snapshot, and the drill check reads every named object; a snapshot record of an older format is kept unchecked and passed over; scheduled times only go forward, and after a region-loss recovery no seal before it is claimed skipped and the schedule resumes from its time; the drill check decodes only snapshots of the current format; a clock sample beyond 2^53 - 1 is refused without stopping; a queued modify is checked against the price its batch just cleared at; a time no record can hold, in a record or a snapshot, is refused and the writer runs on; snapshot format 0 is refused; a restart whose archive check or snapshot search outlasts the lease renews it, and so does a catch-up archive, over defined segments and the tail alike; a seal whose `C` was made for another book is refused on replay, while one made for the journal's own book replays; snapshots are encoding 3: a restart passes over and reports, newest first, a missing object, an object that is not the bytes its record names, and an encoding-1 or encoding-2 record (named as that encoding), and uses the newest that passes (a record naming bytes the writer would not make never survives replay, so those are the only object faults a restart can meet; the decoder's own refusals are under `--lib`); a snapshot record whose `covers` is not the record before it is refused on replay for every encoding, and one of an encoding that never was is not written; the round trip keeps a sealed batch, the batch positions after a recovery (the restored writer commits to the same `C`), the first scheduled time, rejections, ties and the fee account (spec 1 rules 4, 7 and 15, Records 3, 4 and 6; record format 1 sections 7 and 8) | start PostgreSQL 17 and MinIO as in `crates/fbx-io/README.md`, then `cargo test --locked -p fbx-server --test writer` with the four `FBX_TEST_*` variables set | `59 passed`, exit 0 |

@@ -20,6 +20,7 @@ minio=$(openssl rand -hex 24)
 app=$(openssl rand -hex 24)
 keys=$(openssl rand -hex 24)
 writer=$(openssl rand -hex 24)
+kratos=$(openssl rand -hex 24)
 printf '%s\n' "$writer" > "$tmp/writer_password"
 openssl rand -hex 32 > "$tmp/master_key"
 printf 'POSTGRES_PASSWORD=%s\n' "$pg" > "$tmp/postgres.env"
@@ -34,6 +35,12 @@ cat > "$tmp/exchange.env" <<ENV
 FBX_JOURNAL_URL=postgres://fbx_writer:$writer@postgres:5432/journal
 FBX_KEYS_URL=postgres://fbx_keys:$keys@postgres:5432/identity
 AWS_SECRET_ACCESS_KEY=$app
+ENV
+printf 'POSTGRES_PASSWORD=%s\nFBX_KRATOS_PASSWORD=%s\n' "$pg" "$kratos" > "$tmp/kratos-database.env"
+cat > "$tmp/kratos.env" <<ENV
+DSN=postgres://kratos:$kratos@postgres:5432/kratos?sslmode=disable
+SECRETS_COOKIE=$(openssl rand -hex 32)
+SECRETS_CIPHER=$(openssl rand -hex 16)
 ENV
 printf '*\n' > "$tmp/.gitignore"
 chmod 600 "$tmp"/* "$tmp/.gitignore"
