@@ -129,7 +129,10 @@ key-command flow until spec 2 deploys Kratos there. AWS comes with milestone 3.
    valid for one day. A request signed in by a session meets the per-address bucket before
    Kratos is asked, and `whoami` with a first session's account opening share one bound,
    `SIGN_IN_BOUND` (6 s); a request whose account is still opening when it runs out, or whose
-   open cannot be written yet, is answered 503 `opening`.
+   open cannot be written yet, is answered 503 `opening`. One open is in flight per identity:
+   another first session for it meanwhile is answered 503 `opening` at once. The request itself
+   then waits as a key-signed one does, so its worst answer time is `SIGN_IN_BOUND` plus the
+   answer wait, as a key-signed request's is the key lookup and admission plus the answer wait.
 5. **Transport.** Everything is TLS except on one machine, where `fbx-api` listens only on the
    loopback interface, `serve.public.base_url` is `http://<host>/auth/`, Kratos runs with
    `--dev`, and so the cookie has no `Secure`. `fbx-api` refuses to start with plain HTTP on any
