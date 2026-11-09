@@ -35,7 +35,7 @@ expects = ["Refuses an append from a writer whose lease has passed", "Keeps the 
 expects = ["Refuses to overwrite or delete a record inside its retention", "Holds every acknowledged record"]
 
 [actors.identity]
-expects = ["Gives no session until the email is verified", "Asks for TOTP once an identity has it", "Keeps its admin API off every network but its own and the exchange's"]
+expects = ["Gives no session until the email is verified", "Asks for TOTP once an identity has it", "Keeps its ports off every network but the one it shares with the exchange (and the front in its namespace)"]
 
 [actors.mail]
 expects = ["Holds every email the local stack sends, and sends nothing on"]

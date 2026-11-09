@@ -88,7 +88,7 @@ workspace "fbx-exchange" "A frequent batch auction exchange: matching, API, reco
             identity = container "Identity" "Ory Kratos v26.2.0, in the local stack only until spec 2: sign-up with a verified email, password and TOTP; headless, on private networks" "Ory Kratos" {
                 properties {
                     "compose" "kratos, kratos-migrate"
-                    "patterns" "Private admin API: Kratos binds its ports to its name on an internal network that only it and the exchange join"
+                    "patterns" "Private admin API: Kratos binds its ports to its name on an internal network that only it and the exchange (with the front in its namespace) join"
                 }
             }
             mail = container "Mail sink" "Mailpit: holds the local stack's emails, such as verification codes, for the developer and the tests" "Mailpit" {

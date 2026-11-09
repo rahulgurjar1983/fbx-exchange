@@ -34,6 +34,8 @@ services:
         COMMIT;
         SELECT 'CREATE DATABASE kratos OWNER kratos' WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'kratos') \gexec
         ALTER DATABASE kratos OWNER TO kratos;
+        REVOKE CONNECT, TEMPORARY ON DATABASE kratos FROM PUBLIC;
+        GRANT CONNECT, TEMPORARY ON DATABASE kratos TO kratos;
         SQL
 
   kratos-migrate:
