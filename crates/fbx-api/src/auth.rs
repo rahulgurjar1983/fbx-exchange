@@ -14,11 +14,12 @@ use serde_json::{Value, json};
 
 const FLOWS: [&str; 3] = ["registration", "login", "verification"];
 const SECOND_FACTORS: [&str; 3] = ["totp", "webauthn", "passkey"];
-const ANSWER_HEADERS: [header::HeaderName; 3] = [
-    header::CONTENT_TYPE,
-    header::CACHE_CONTROL,
-    header::SET_COOKIE,
+const SETTINGS_METHODS: [(&str, &[&str]); 3] = [
+    ("password", &["password"]),
+    ("profile", &["traits"]),
+    ("totp", &["totp_code", "totp_unlink"]),
 ];
+const ANSWER_HEADERS: [header::HeaderName; 2] = [header::CONTENT_TYPE, header::SET_COOKIE];
 
 /// Where Kratos listens: its public API, which the proxy serves under `/auth/`, and its admin
 /// API, which only the proxy reads.
@@ -168,6 +169,41 @@ fn json_body(headers: &HeaderMap, body: &[u8]) -> Result<Vec<u8>, Halt> {
         Ok(_) => Err(bad("the body must be a JSON object")),
         Err(_unparsed) => Err(bad("the body is not JSON")),
     }
+}
+
+fn settings_method(form: &Value) -> Result<&'static str, Halt> {
+    let bad = |m: &str| halt(StatusCode::BAD_REQUEST, "body", m);
+    let fields = form
+        .as_object()
+        .ok_or_else(|| bad("a settings submission is a JSON object"))?;
+    let named = form["method"].as_str().unwrap_or_default();
+    let (method, own) = SETTINGS_METHODS
+        .iter()
+        .find(|(m, _)| *m == named)
+        .ok_or_else(|| {
+            bad("a settings submission names password, profile or totp as its method")
+        })?;
+    for key in fields.keys() {
+        let known = key == "csrf_token" || key == "method" || own.contains(&key.as_str());
+        if !known {
+            return Err(bad(
+                "a settings submission carries only its method's own fields, in lower case",
+            ));
+        }
+    }
+    Ok(method)
+}
+
+fn joined_cookies(headers: &HeaderMap) -> Option<HeaderValue> {
+    let parts: Vec<&[u8]> = headers
+        .get_all(header::COOKIE)
+        .iter()
+        .map(HeaderValue::as_bytes)
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    HeaderValue::from_bytes(&parts.join(&b"; "[..])).ok()
 }
 
 fn error_id(body: &[u8]) -> Option<String> {
@@ -340,7 +376,12 @@ impl Inner {
         Ok(map.keys().cloned().collect())
     }
 
-    async fn settings_allowed(&self, session: &Session, form: &Value) -> Result<(), Halt> {
+    async fn settings_allowed(
+        &self,
+        session: &Session,
+        method: &str,
+        form: &Value,
+    ) -> Result<(), Halt> {
         let aal = || {
             halt(
                 StatusCode::FORBIDDEN,
@@ -348,7 +389,6 @@ impl Inner {
                 "this change needs a second-factor sign-in",
             )
         };
-        let method = form["method"].as_str().unwrap_or_default();
         let set = |name: &str| {
             !matches!(
                 form.get(name),
@@ -372,19 +412,13 @@ impl Inner {
                 Ok(())
             }
             Session::Aal2(identity) => {
-                let removal = match method {
-                    "totp" if set("totp_unlink") => Some("totp"),
-                    "webauthn" if set("webauthn_remove") => Some("webauthn"),
-                    "passkey" if set("passkey_remove") => Some("passkey"),
-                    _ => None,
-                };
-                let Some(gone) = removal else {
+                if !(method == "totp" && set("totp_unlink")) {
                     return Ok(());
-                };
+                }
                 let held = self.credentials(identity).await?;
                 if held
                     .iter()
-                    .any(|c| c != gone && SECOND_FACTORS.contains(&c.as_str()))
+                    .any(|c| c != "totp" && SECOND_FACTORS.contains(&c.as_str()))
                 {
                     Ok(())
                 } else {
@@ -409,7 +443,8 @@ impl Inner {
         let target = uri
             .query()
             .map_or_else(|| path.to_owned(), |q| format!("{path}?{q}"));
-        let cookie = headers.get(header::COOKIE);
+        let joined = joined_cookies(headers);
+        let cookie = joined.as_ref();
         let form = if method == Method::POST {
             Some(json_body(headers, body)?)
         } else {
@@ -422,12 +457,13 @@ impl Inner {
                 self.session(cookie).await?;
             }
             Route::SettingsSubmit => {
-                let session = self.session(cookie).await?;
                 let parsed: Value = form
                     .as_deref()
                     .and_then(|b| serde_json::from_slice(b).ok())
                     .unwrap_or(Value::Null);
-                self.settings_allowed(&session, &parsed).await?;
+                let named = settings_method(&parsed)?;
+                let session = self.session(cookie).await?;
+                self.settings_allowed(&session, named, &parsed).await?;
             }
         }
         Ok(into_response(self.public(method, &target, cookie, form).await?).await)
@@ -441,7 +477,7 @@ async fn proxy(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    match tokio::time::timeout(
+    let mut answer = match tokio::time::timeout(
         fbx_budget::KRATOS_BOUND,
         inner.serve(method, &uri, &headers, &body),
     )
@@ -450,5 +486,9 @@ async fn proxy(
         Ok(Ok(r)) => r,
         Ok(Err(r)) => r.into_inner(),
         Err(_elapsed) => unavailable().into_inner(),
-    }
+    };
+    answer
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    answer
 }
