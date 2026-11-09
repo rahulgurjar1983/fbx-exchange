@@ -669,9 +669,9 @@
   }
 
   async function placeFromForm() {
-    const waiting = [...s.pending.values()];
-    if (waiting.some((p) => p.unknown)) return say("an earlier order's outcome is still unknown: retry it, or wait until it is found");
-    if (waiting.length) return say("wait for your last order's answer");
+    const unknown = [...s.pending].find(([, p]) => p.unknown);
+    if (unknown) return sayWith("an earlier order's outcome is still unknown: retry it, or wait until it is found", "Retry", () => sendPlace(unknown[0]));
+    if (s.pending.size) return say("wait for your last order's answer");
     const ticks = amounts.ticks(value("price"));
     if (ticks === null) return say("the price must be a whole number of 0.01 USDT, above zero");
     const lots = amounts.lots(value("size"));
