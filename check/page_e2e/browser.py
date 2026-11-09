@@ -1,0 +1,648 @@
+import base64
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import struct
+import sys
+import time
+import urllib.error
+import urllib.request
+
+from playwright.sync_api import expect, sync_playwright
+
+BASE = "http://127.0.0.1:8080"
+MAIL = "http://127.0.0.1:8025"
+CSP = "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'"
+WAIT_MS = 30_000
+FORCE_IDS = """
+(() => {
+  const real = crypto.getRandomValues.bind(crypto);
+  window.__forcedIds = [];
+  crypto.getRandomValues = (array) => {
+    if (window.__forcedIds.length && array instanceof Uint32Array && array.length === 2) {
+      const id = window.__forcedIds.shift();
+      array[0] = Math.floor(id / 4294967296);
+      array[1] = id % 4294967296;
+      return array;
+    }
+    return real(array);
+  };
+})();
+"""
+SCRIPT = "<img src=x onerror=window.__pwned=1>"
+HISTORY = re.compile(r".*/v1/history\?.*")
+
+
+def fail(message):
+    print(f"FAIL: {message}", flush=True)
+    sys.exit(1)
+
+
+def passed(message):
+    print(f"PASS: {message}", flush=True)
+
+
+def call(method, path, body=None, headers=None):
+    data = None if body is None else body
+    req = urllib.request.Request(BASE + path, data=data, method=method, headers=headers or {})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return r.status, json.loads(r.read() or b"null")
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read() or b"null")
+
+
+def signed(key, method, target, body=None):
+    raw = b"" if body is None else json.dumps(body).encode()
+    status, markets = call("GET", "/v1/markets")
+    if status != 200:
+        fail(f"/v1/markets answered {status}: {markets}")
+    generation = markets["generation"]
+    nonce = time.time_ns() // 1000
+    timestamp = nonce // 1000
+    message = "\n".join([generation, str(timestamp), str(nonce), method, target, hashlib.sha256(raw).hexdigest()])
+    signature = hmac.new(bytes.fromhex(key["secret"]), message.encode(), hashlib.sha256).hexdigest()
+    headers = {"fbx-key": key["id"], "fbx-generation": generation, "fbx-timestamp": str(timestamp),
+               "fbx-nonce": str(nonce), "fbx-signature": signature}
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+    return call(method, target, raw or None, headers)
+
+
+def ready():
+    deadline = time.monotonic() + 300
+    while time.monotonic() < deadline:
+        try:
+            status, _ = call("GET", "/v1/markets")
+            if status == 200:
+                return
+        except (OSError, urllib.error.URLError):
+            pass
+        time.sleep(1)
+    fail("the front did not answer /v1/markets within 300 s")
+
+
+def totp(secret, step):
+    key = base64.b32decode(secret.upper() + "=" * (-len(secret) % 8))
+    digest = hmac.new(key, struct.pack(">Q", step), hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    return f"{(struct.unpack('>I', digest[offset:offset + 4])[0] & 0x7FFFFFFF) % 1_000_000:06d}"
+
+
+def step_after(after):
+    deadline = time.monotonic() + 90
+    while time.monotonic() < deadline:
+        now = time.time()
+        if now // 30 > after and now % 30 <= 20:
+            return int(now // 30)
+        time.sleep(0.5)
+    fail("no TOTP step after the last one within 90 s")
+
+
+def wrong_code(secret):
+    now = int(time.time() // 30)
+    near = {totp(secret, s) for s in range(now - 2, now + 3)}
+    return next(c for c in ("000000", "111111", "222222", "333333") if c not in near)
+
+
+def mail_codes(to, count):
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        q = urllib.request.quote("to:" + to)
+        with urllib.request.urlopen(f"{MAIL}/api/v1/search?query={q}", timeout=30) as r:
+            found = sorted(json.loads(r.read())["messages"], key=lambda m: m["Created"])
+        if len(found) >= count:
+            codes = []
+            for m in found:
+                with urllib.request.urlopen(f"{MAIL}/api/v1/message/{m['ID']}", timeout=30) as r:
+                    text = json.loads(r.read())["Text"]
+                code = re.search(r"\b(\d{6})\b", text)
+                if not code:
+                    fail(f"an email to {to} carries no six-digit code")
+                codes.append(code.group(1))
+            return codes
+        time.sleep(0.5)
+    fail(f"{to} did not get {count} email(s) within 60 s")
+
+
+def usdt(micros):
+    micros = int(micros)
+    return f"{micros // 1_000_000}.{micros % 1_000_000:06d}"
+
+
+def btc(sats):
+    sats = int(sats)
+    return f"{sats // 100_000_000}.{sats % 100_000_000:08d}"
+
+
+def price(ticks):
+    return f"{ticks // 100}.{ticks % 100:02d}"
+
+
+def size(lots):
+    return btc(lots * 10_000)
+
+
+def fill_text(body):
+    return (f"Fill of order {body['order']}: {size(body['lots'])} BTC at {price(body['price'])} USDT, "
+            f"fee {usdt(body['fee'])} USDT")
+
+
+class Run:
+    def __init__(self, browser, seller):
+        self.browser = browser
+        self.seller = seller
+        self.requests = []
+        self.answers = []
+
+    def context(self):
+        ctx = self.browser.new_context(base_url=BASE)
+        ctx.add_init_script(FORCE_IDS)
+        ctx.on("request", lambda r: self.requests.append(r))
+        ctx.on("response", lambda r: self.answers.append(r))
+        page = ctx.new_page()
+        page.set_default_timeout(WAIT_MS)
+        expect.set_options(timeout=WAIT_MS)
+        return ctx, page
+
+
+def heading(page, name):
+    expect(page.get_by_role("heading", name=name, exact=True)).to_be_visible()
+
+
+def sign_up(page, email, password):
+    page.goto("/")
+    heading(page, "Sign in")
+    page.get_by_role("button", name="Create an account").click()
+    heading(page, "Sign up")
+    page.get_by_label("Email").fill(email)
+    page.get_by_label("Password").fill(password)
+    page.get_by_role("button", name="Sign up").click()
+    heading(page, "Verify your email")
+
+
+def verify(page, code):
+    page.get_by_label("Code").fill(code)
+    page.get_by_role("button", name="Verify").click()
+    heading(page, "Sign in")
+
+
+def sign_in(page, email, password):
+    heading(page, "Sign in")
+    page.get_by_label("Email").fill(email)
+    page.get_by_label("Password").fill(password)
+    page.get_by_role("button", name="Sign in").click()
+
+
+def second_factor(page, secret, after):
+    heading(page, "Authenticator code")
+    step = step_after(after)
+    page.get_by_label("Code").fill(totp(secret, step))
+    page.get_by_role("button", name="Continue").click()
+    heading(page, "Trading")
+    return step
+
+
+def session(page):
+    answer = page.request.get("/v1/session")
+    if answer.status != 200:
+        fail(f"GET /v1/session from the page's browser answered {answer.status}")
+    return answer.json()
+
+
+def history(page, opened):
+    entries, cursor = [], opened
+    while True:
+        answer = page.request.get(f"/v1/history?from_gen={cursor['gen']}&from_seq={cursor['seq']}")
+        if answer.status != 200:
+            fail(f"history answered {answer.status}: {answer.text()}")
+        v = answer.json()
+        entries += v["entries"]
+        if v["next"] is None:
+            return entries
+        cursor = v["next"]
+
+
+def place(page, side, price_text, size_text, tif="GTC"):
+    page.get_by_label("Side").select_option(side)
+    page.get_by_label("Price").fill(price_text)
+    page.get_by_label("Size").fill(size_text)
+    page.get_by_label("Time in force").select_option(tif)
+    page.get_by_role("button", name="Place order").click()
+
+
+def open_rows(page, text):
+    return page.get_by_role("table", name="Open orders").get_by_role("row").filter(has_text=text)
+
+
+def history_items(page, text):
+    return page.get_by_role("list", name="History").get_by_role("listitem").filter(has_text=text)
+
+
+def status_line(page):
+    return page.get_by_role("status")
+
+
+def bodies(run, method, path):
+    out = []
+    for r in run.requests:
+        if r.method == method and r.url == BASE + path and r.post_data:
+            out.append(json.loads(r.post_data))
+    return out
+
+
+def main_flow(run):
+    ctx, page = run.context()
+    email = f"page-{secrets.token_hex(6)}@example.test"
+    password = secrets.token_urlsafe(18)
+    sign_up(page, email, password)
+    verify(page, mail_codes(email, 1)[-1])
+    sign_in(page, email, password)
+    heading(page, "Second factor")
+    secret = page.get_by_label("Authenticator secret").inner_text().strip()
+    if not re.fullmatch(r"[A-Z2-7]{16,64}", secret):
+        fail(f"the second factor screen shows no TOTP secret as text: {secret!r}")
+    if page.locator("a[href^='otpauth:'], img").count():
+        fail("the second factor screen carries an otpauth link or an image")
+    step = step_after(0)
+    page.get_by_label("Code").fill(totp(secret, step))
+    page.get_by_role("button", name="Enrol").click()
+    heading(page, "Trading")
+    expect(page.get_by_text(re.compile(r"a seal every \d+ seconds?"))).to_be_visible()
+    passed("sign up, the emailed code, sign in at AAL1 and TOTP enrolment lead to Trading, the secret shown as text only")
+
+    page.get_by_role("button", name="Sign out").click()
+    heading(page, "Sign in")
+    if page.request.get("/v1/balance").status != 401:
+        fail("after sign out the browser's session still reads /v1/balance")
+    page.go_back()
+    if page.get_by_text("USDT available").count():
+        fail("after sign out the back button shows account data")
+    page.goto("/")
+    sign_in(page, email, password)
+    step = second_factor(page, secret, step)
+    passed("sign out ends the session (the page shows Sign in, /v1/balance is 401, back shows no account data); password and TOTP sign in again")
+
+    page.get_by_role("button", name="Claim faucet").click()
+    expect(page.get_by_label("USDT available")).to_have_text("10000.000000")
+    expect(page.get_by_label("BTC available")).to_have_text("0.10000000")
+    place(page, "buy", "95000.00", "0.0001")
+    row = open_rows(page, "95000.00")
+    expect(row).to_have_count(1)
+    expect(page.get_by_label("USDT reserved")).not_to_have_text("0.000000")
+    row.get_by_role("button", name="Cancel").click()
+    expect(open_rows(page, "95000.00")).to_have_count(0)
+    expect(page.get_by_label("USDT reserved")).to_have_text("0.000000")
+    expect(page.get_by_label("USDT available")).to_have_text("10000.000000")
+    passed("the faucet credits 10,000 USDT and 0.1 BTC; a GTC buy shows under open orders in the open batch and its cancel releases its reserve")
+
+    status, v = signed(run.seller, "POST", "/v1/orders",
+                       {"client_id": 1, "side": "sell", "price": 10_000_000, "lots": 1, "tif": "gtc"})
+    if status != 200 or v.get("reply") != "accepted":
+        fail(f"the second account's sell answered {status}: {v}")
+    place(page, "buy", "100000.00", "0.0001")
+    writes = len([r for r in run.requests if r.method != "GET"])
+    opened = session(page)["opened"]
+    expect(history_items(page, "Fill of order")).to_have_count(1)
+    fill = next(e for e in history(page, opened) if e["kind"] == "fill")
+    expect(history_items(page, fill_text(fill["body"]))).to_have_count(1)
+    if len([r for r in run.requests if r.method != "GET"]) != writes:
+        fail("the page wrote again while waiting for the fill")
+    passed("a buy met by a second account's sell (through an API key) shows its fill, price, size and fee in the history with no write by the page after the buy")
+
+    page.reload()
+    heading(page, "Trading")
+    expect(history_items(page, "Faucet credit")).to_have_count(1)
+    expect(history_items(page, "Order accepted")).to_have_count(2)
+    expect(history_items(page, fill_text(fill["body"]))).to_have_count(1)
+    passed("after a reload the history again holds the faucet credit, both orders and the fill")
+    return ctx, page, email, password, secret, step, opened
+
+
+def lost_places(run, page, opened):
+    seen = {"history": True, "dropped": []}
+
+    def drop(route):
+        if route.request.method != "POST":
+            route.continue_()
+            return
+        answer = route.fetch()
+        seen["dropped"].append(answer.json())
+        route.abort()
+
+    def history_gate(route):
+        if seen["history"]:
+            route.continue_()
+        else:
+            route.abort()
+
+    page.route(HISTORY, history_gate)
+    page.route("**/v1/orders", drop)
+    seen["history"] = False
+    place(page, "buy", "95000.00", "0.0001")
+    expect(status_line(page)).to_contain_text("outcome unknown")
+    expect(page.get_by_role("button", name="Retry")).to_be_visible()
+    page.unroute("**/v1/orders")
+    sent = bodies(run, "POST", "/v1/orders")
+    first = sent[-1]["client_id"]
+    page.get_by_role("button", name="Retry").click()
+    sent = bodies(run, "POST", "/v1/orders")
+    if sent[-1] != sent[-2]:
+        fail(f"the retry did not resend the same order and client id: {sent[-2]} then {sent[-1]}")
+    order = seen["dropped"][-1]["order"]
+    expect(status_line(page)).to_contain_text(f"accepted as order {order}")
+    seen["history"] = True
+    rows = open_rows(page, "95000.00")
+    expect(rows).to_have_count(1)
+    expect(rows).to_contain_text(str(order))
+    passed("a place whose answer is lost shows outcome unknown; its retry resends the same client id, the exchange answers with the first order, and open orders hold it once")
+
+    page.route("**/v1/orders", drop)
+    status, v = signed(run.seller, "POST", "/v1/orders",
+                       {"client_id": 2, "side": "sell", "price": 10_000_000, "lots": 1, "tif": "gtc"})
+    if status != 200 or v.get("reply") != "accepted":
+        fail(f"the second account's sell answered {status}: {v}")
+    seen["history"] = False
+    place(page, "buy", "100000.00", "0.0001")
+    expect(status_line(page)).to_contain_text("outcome unknown")
+    seen["history"] = True
+    order = seen["dropped"][-1]["order"]
+    expect(status_line(page)).to_contain_text(f"accepted as order {order}")
+    expect(history_items(page, f"Fill of order {order}:")).to_have_count(1)
+    passed("a lost place that fills is found through its client id in the history, and its fill shows")
+
+    seen["history"] = False
+    place(page, "buy", "100000.00", "0.2000")
+    expect(status_line(page)).to_contain_text("outcome unknown")
+    seen["history"] = True
+    if seen["dropped"][-1].get("code") != "funds":
+        fail(f"the oversized buy was not rejected for funds: {seen['dropped'][-1]}")
+    expect(status_line(page)).to_contain_text("rejected: not enough balance")
+    passed("a lost place that was rejected is found through its client id in the history, with its reason")
+    page.unroute("**/v1/orders")
+    page.unroute(HISTORY)
+
+    used = first
+    page.evaluate(f"window.__forcedIds.push({used})")
+    place(page, "buy", "94000.00", "0.0001")
+    expect(open_rows(page, "94000.00")).to_have_count(1)
+    sent = bodies(run, "POST", "/v1/orders")[-1]
+    if sent["client_id"] == used:
+        fail("the page sent a client id its history already holds")
+    expect(open_rows(page, "95000.00")).to_have_count(1)
+    passed("a drawn client id the history already holds is drawn again; the new order and the old both show")
+
+
+def refusals(run, page):
+    before = len(run.requests)
+    place(page, "buy", "100000.005", "0.0001")
+    expect(status_line(page)).to_contain_text("price")
+    place(page, "buy", "100000.00", "0")
+    expect(status_line(page)).to_contain_text("size")
+    if any(r.method == "POST" and r.url == BASE + "/v1/orders" for r in run.requests[before:]):
+        fail("a refused amount was sent")
+    passed("a price of 100000.005 and a size of 0 are refused with no request sent")
+
+
+def csrf(run, page):
+    token = session(page)["csrf"]
+    origin = BASE
+    cases = [({"Origin": origin}, "no token"), ({"Origin": origin, "X-CSRF-Token": "0" * 64}, "a wrong token"),
+             ({"Origin": "http://evil.example", "X-CSRF-Token": token}, "a wrong Origin")]
+    for headers, what in cases:
+        answer = page.request.delete("/v1/orders/1", headers=headers)
+        if answer.status != 403 or answer.json().get("code") != "csrf":
+            fail(f"a write with {what} answered {answer.status}: {answer.text()}")
+    answer = page.request.delete("/v1/orders/1", headers={"Origin": origin, "X-CSRF-Token": token})
+    if answer.status == 403:
+        fail(f"a write with the token and the page origin was refused: {answer.text()}")
+
+    state = {"rotate": True}
+
+    def rotate(route):
+        if not state["rotate"]:
+            route.continue_()
+            return
+        state["rotate"] = False
+        answer = route.fetch()
+        body = answer.json()
+        body["csrf"] = "0" * 64
+        route.fulfill(response=answer, json=body)
+
+    page.route("**/v1/session", rotate)
+    page.reload()
+    heading(page, "Trading")
+    row = open_rows(page, "94000.00")
+    target = BASE + "/v1/orders/" + re.search(r"order (\d+)", row.inner_text()).group(1)
+    row.get_by_role("button", name="Cancel").click()
+    expect(open_rows(page, "94000.00")).to_have_count(0)
+    deletes = [r for r in run.requests if r.method == "DELETE" and r.url == target]
+    if len(deletes) != 2:
+        fail(f"after a definite 403 csrf the cancel was sent {len(deletes)} times, not twice")
+
+    state["rotate"] = True
+    page.reload()
+    heading(page, "Trading")
+    row = open_rows(page, "95000.00")
+    target = BASE + "/v1/orders/" + re.search(r"order (\d+)", row.inner_text()).group(1)
+    calls = {"n": 0}
+
+    def lose_retry(route):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            route.continue_()
+            return
+        route.fetch()
+        route.abort()
+
+    page.route(target, lose_retry)
+    row.get_by_role("button", name="Cancel").click()
+    expect(status_line(page)).to_contain_text("outcome unknown")
+    polls = len([r for r in run.requests if r.url == BASE + "/v1/orders/open"])
+    deadline = time.monotonic() + 30
+    while len([r for r in run.requests if r.url == BASE + "/v1/orders/open"]) < polls + 2:
+        if time.monotonic() > deadline:
+            fail("the page stopped reading open orders after a lost cancel")
+        page.wait_for_timeout(100)
+    if calls["n"] != 2:
+        fail(f"a cancel whose retry lost its answer was sent {calls['n']} times, not twice")
+    page.unroute(target)
+    page.unroute("**/v1/session")
+    passed("writes from the test with no token, a wrong token or a wrong Origin are 403 csrf; the page retries a cancel once after a definite 403 csrf, and never again when that retry's answer is lost")
+
+
+def failures(run, email, password, secret, step):
+    ctx, page = run.context()
+    page.goto("/")
+    sign_in(page, email, password + "x")
+    expect(page.get_by_role("alert")).to_contain_text("credentials are invalid")
+    page.get_by_label("Password").fill(password)
+    page.get_by_role("button", name="Sign in").click()
+    heading(page, "Authenticator code")
+    page.get_by_label("Code").fill(wrong_code(secret))
+    page.get_by_role("button", name="Continue").click()
+    expect(page.get_by_role("alert")).to_contain_text("authentication code is invalid")
+    step = step_after(step)
+    page.get_by_label("Code").fill(totp(secret, step))
+    page.get_by_role("button", name="Continue").click()
+    heading(page, "Trading")
+    passed("a wrong password and a wrong TOTP code show Kratos's messages as text")
+
+    page.route("**/auth/self-service/logout/browser", lambda route: route.abort())
+    page.get_by_role("button", name="Sign out").click()
+    expect(status_line(page)).to_contain_text("sign-out failed: your session may still be active")
+    expect(page.get_by_role("button", name="Try again")).to_be_visible()
+    heading(page, "Trading")
+    page.unroute("**/auth/self-service/logout/browser")
+    page.reload()
+    heading(page, "Trading")
+
+    def lose(route):
+        route.fetch()
+        route.abort()
+
+    page.route(re.compile(r".*/auth/self-service/logout\?token=.*"), lose)
+    page.get_by_role("button", name="Sign out").click()
+    expect(status_line(page)).to_contain_text("sign-out failed: your session may still be active")
+    page.unroute(re.compile(r".*/auth/self-service/logout\?token=.*"))
+    page.reload()
+    heading(page, "Sign in")
+    passed("a sign-out stopped before Kratos says it failed and the session stays; one whose answer was lost after Kratos ended the session says it failed, and a reload shows Sign in")
+    ctx.close()
+    return step
+
+
+def fallback_verification(run):
+    ctx, page = run.context()
+
+    def strip(route):
+        answer = route.fetch()
+        body = answer.json()
+        body.pop("continue_with", None)
+        route.fulfill(response=answer, json=body)
+
+    page.route(re.compile(r".*/auth/self-service/registration\?flow=.*"), strip)
+    email = f"page-{secrets.token_hex(6)}@example.test"
+    sign_up(page, email, secrets.token_urlsafe(18))
+    expect(page.get_by_role("button", name="Send a new code")).to_be_visible()
+    verify(page, mail_codes(email, 2)[-1])
+    passed("a registration answer without continue_with still verifies the address through a new verification flow")
+    ctx.close()
+
+
+def text_only(run):
+    ctx, page = run.context()
+
+    def inject(route):
+        answer = route.fetch()
+        body = answer.json()
+        body.setdefault("ui", {}).setdefault("messages", []).append({"id": 4000006, "type": "error", "text": SCRIPT})
+        route.fulfill(response=answer, status=400, json=body)
+
+    page.route(re.compile(r".*/auth/self-service/login\?flow=.*"), inject)
+    page.goto("/")
+    sign_in(page, "nobody@example.test", "not-a-password")
+    expect(page.get_by_role("alert")).to_contain_text(SCRIPT)
+    if page.evaluate("window.__pwned") is not None:
+        fail("a Kratos message ran as HTML")
+    passed("a Kratos message carrying markup is shown as text and runs nothing")
+    ctx.close()
+
+
+def history_markup(run, page):
+    def inject(route):
+        answer = route.fetch()
+        body = answer.json()
+        for e in body["entries"]:
+            if e["kind"] == "order_accepted":
+                e["body"]["tif"] = SCRIPT
+        route.fulfill(response=answer, json=body)
+
+    page.route(HISTORY, inject)
+    page.reload()
+    heading(page, "Trading")
+    expect(history_items(page, SCRIPT).first).to_be_visible()
+    if page.evaluate("window.__pwned") is not None:
+        fail("a history field ran as HTML")
+    page.unroute(HISTORY)
+    passed("an order history field carrying markup is shown as text and runs nothing")
+
+
+def origins(run):
+    bad = sorted({r.url for r in run.requests if not r.url.startswith(BASE + "/")})
+    if bad:
+        fail(f"the page made requests off its origin: {bad[:5]}")
+    if any(r.url.startswith(BASE + "/x") for r in run.requests):
+        fail("injected markup loaded an image")
+    passed(f"every one of the {len(run.requests)} requests the browser made went to the page's origin")
+
+
+def headers(run):
+    ctx, page = run.context()
+    for path in ("/", "/app.js", "/app.css"):
+        answer = page.request.get(path)
+        h = answer.headers
+        got = (answer.status, h.get("content-security-policy"), h.get("x-content-type-options"), h.get("referrer-policy"))
+        if got != (200, CSP, "nosniff", "no-referrer"):
+            fail(f"{path} answered {got}")
+    stale = []
+    for r in run.answers:
+        req = r.request
+        if not (req.url.startswith(BASE + "/v1/") or req.url.startswith(BASE + "/auth/")):
+            continue
+        if req.url.startswith(BASE + "/v1/") and (req.url.startswith(BASE + "/v1/markets") or r.status == 401):
+            continue
+        control = r.header_value("cache-control")
+        if control != "no-store":
+            stale.append(f"{req.method} {req.url} {r.status} {control}")
+    ctx.close()
+    if stale:
+        fail(f"signed-in answers without no-store: {stale[:5]}")
+    passed("the page's files carry the CSP, nosniff and no-referrer headers exactly; every /v1 answer to the session and every /auth/ answer is no-store")
+
+
+def amounts(page):
+    table = [
+        ("ticks", "100000.00", "10000000"), ("ticks", "100000.005", None), ("ticks", "0", None),
+        ("ticks", "-1", None), ("ticks", "1e5", None), ("ticks", "0x10", None), ("ticks", "1.2.3", None),
+        ("ticks", "90071992547409.92", None), ("lots", "0.0001", "1"), ("lots", "0.00015", None),
+        ("lots", "1000.0001", None), ("usdt", "9899996000", "9899.996000"), ("btc", "10100000", "0.10100000"),
+        ("btc", "18446744073709551615", "184467440737.09551615"),
+    ]
+    for fn, given, want in table:
+        got = page.evaluate(f"([g]) => window.fbxAmounts.{fn}(g)", [given])
+        if got != want:
+            fail(f"fbxAmounts.{fn}({given!r}) gave {got!r}, not {want!r}")
+    passed(f"the page's amount parsing and formatting give the {len(table)} fixed answers")
+
+
+def main():
+    with open("/run/page/seller.json", encoding="utf-8") as f:
+        seller = json.load(f)
+    ready()
+    status, v = signed(seller, "POST", "/v1/faucet")
+    if status != 200:
+        fail(f"the second account's faucet claim answered {status}: {v}")
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        run = Run(browser, seller)
+        ctx, page, email, password, secret, step, opened = main_flow(run)
+        refusals(run, page)
+        lost_places(run, page, opened)
+        csrf(run, page)
+        history_markup(run, page)
+        amounts(page)
+        ctx.close()
+        step = failures(run, email, password, secret, step)
+        fallback_verification(run)
+        text_only(run)
+        origins(run)
+        headers(run)
+        browser.close()
+
+
+if __name__ == "__main__":
+    main()
