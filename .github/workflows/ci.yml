@@ -123,6 +123,7 @@ jobs:
           python3 check/snapshot_encoding_3_selftest.py
           check/timing_literals_selftest.sh
           python3 check/timing_literals.py
+          python3 check/pg_ready.py
 
   docker-smoke:
     runs-on: ubuntu-24.04
