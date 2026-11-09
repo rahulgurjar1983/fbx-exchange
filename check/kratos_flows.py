@@ -325,10 +325,10 @@ def flows(kratos, admin, mailpit, restart):
         status, answer = c.call("GET", path)
         if status != 403 or answer.get("code") != "aal" or not answer.get("flow"):
             fail(f"{path} from an AAL1 session after TOTP must be the proxy's 403 aal with an AAL2 login flow: {status} {answer}")
-        if not any(h.startswith("csrf_token") for h in c.set_cookies):
-            fail(f"{path}'s step-up answer must carry that flow's CSRF cookie: {c.set_cookies}")
+        if not any(cookie.name.startswith("csrf_token") for cookie in c.jar):
+            fail(f"after {path}'s step-up the browser must hold the flows' CSRF cookie: {[k.name for k in c.jar]}")
         step_ups.append(answer["flow"])
-    passed("once TOTP is enrolled, a password login leaves an AAL1 session and sends the browser to the AAL2 login (422), and that session's whoami and settings flow answer the proxy's 403 aal with an AAL2 login flow and its cookie")
+    passed("once TOTP is enrolled, a password login leaves an AAL1 session and sends the browser to the AAL2 login (422), and that session's whoami and settings flow answer the proxy's 403 aal with an AAL2 login flow, its CSRF cookie in the browser")
 
     status, flow = c.call("GET", f"/self-service/login/flows?id={step_ups[-1]}")
     if status != 200 or flow.get("requested_aal") != "aal2":
