@@ -8,7 +8,7 @@ use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
-use fbx_api::auth::{Call, Kratos, Proxy, Reply, Transport};
+use fbx_api::auth::{Call, Holdings, Kratos, Proxy, Reply, Transport};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -72,6 +72,20 @@ impl Stub {
     }
 }
 
+#[derive(Debug)]
+struct Held(bool);
+
+impl Holdings for Held {
+    fn holds_account<'a>(
+        &'a self,
+        _identity: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, String>> + Send + 'a>>
+    {
+        let held = self.0;
+        Box::pin(async move { Ok(held) })
+    }
+}
+
 struct Front {
     url: String,
     client: reqwest::Client,
@@ -79,10 +93,17 @@ struct Front {
 
 impl Front {
     async fn start(public: &Stub, admin: &Stub) -> Self {
-        let proxy = Proxy::new(Kratos {
-            public: public.url.parse().expect("a URL"),
-            admin: admin.url.parse().expect("a URL"),
-        })
+        Self::holding(public, admin, false).await
+    }
+
+    async fn holding(public: &Stub, admin: &Stub, held: bool) -> Self {
+        let proxy = Proxy::new(
+            Kratos {
+                public: public.url.parse().expect("a URL"),
+                admin: admin.url.parse().expect("a URL"),
+            },
+            Arc::new(Held(held)),
+        )
         .expect("the proxy builds");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -1174,5 +1195,27 @@ async fn several_kratos_calls_share_one_bound() {
             format!("GET /admin/identities/{IDENTITY}"),
             "POST /self-service/settings".to_owned(),
         ]
+    );
+}
+
+#[tokio::test]
+async fn an_aal1_session_may_not_add_totp_once_the_identity_holds_an_account() {
+    let public = Stub::start(whoami("aal1")).await;
+    let admin = Stub::start(identity(&["password"])).await;
+    let front = Front::holding(&public, &admin, true).await;
+    let (status, _, body) = front
+        .post_json(
+            "/auth/self-service/settings?flow=s-1",
+            "{\"method\":\"totp\",\"totp_code\":\"123456\",\"csrf_token\":\"t\"}",
+        )
+        .await;
+    assert_eq!(
+        (status, code(&body).as_str()),
+        (StatusCode::FORBIDDEN, "aal")
+    );
+    assert!(
+        public.targets().iter().all(|t| !t.starts_with("POST ")),
+        "nothing submitted: {:?}",
+        public.targets()
     );
 }

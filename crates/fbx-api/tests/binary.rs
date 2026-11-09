@@ -2136,11 +2136,16 @@ async fn kratos_stub() -> String {
 #[tokio::test]
 async fn the_binary_serves_the_auth_proxy_only_when_kratos_is_set() {
     let kratos = kratos_stub().await;
+    let keys = tempfile::tempdir().expect("a directory");
+    let csrf = write(keys.path(), "csrf.key", &"cd".repeat(32));
+    let csrf = csrf.display().to_string();
     let mut x = exchange_with(
         SYNCED,
         &[
             ("FBX_KRATOS_PUBLIC_URL", kratos.as_str()),
             ("FBX_KRATOS_ADMIN_URL", kratos.as_str()),
+            ("FBX_CSRF_KEY_FILE", csrf.as_str()),
+            ("FBX_PAGE_ORIGIN", "http://127.0.0.1:8080"),
         ],
     )
     .await;
@@ -2163,6 +2168,50 @@ async fn the_binary_serves_the_auth_proxy_only_when_kratos_is_set() {
 
 #[tokio::test]
 async fn the_binary_needs_both_kratos_urls_and_each_must_be_a_url() {
+    let keys = tempfile::tempdir().expect("a directory");
+    let csrf = write(keys.path(), "csrf.key", &"cd".repeat(32));
+    let short = write(keys.path(), "short.key", "cd");
+    let (csrf, short) = (csrf.display().to_string(), short.display().to_string());
+    for (overrides, named) in [
+        (
+            vec![
+                ("FBX_KRATOS_PUBLIC_URL", "http://127.0.0.1:1/"),
+                ("FBX_KRATOS_ADMIN_URL", "http://127.0.0.1:1/"),
+                ("FBX_PAGE_ORIGIN", "http://127.0.0.1:8080"),
+            ],
+            "FBX_CSRF_KEY_FILE",
+        ),
+        (
+            vec![
+                ("FBX_KRATOS_PUBLIC_URL", "http://127.0.0.1:1/"),
+                ("FBX_KRATOS_ADMIN_URL", "http://127.0.0.1:1/"),
+                ("FBX_CSRF_KEY_FILE", short.as_str()),
+                ("FBX_PAGE_ORIGIN", "http://127.0.0.1:8080"),
+            ],
+            "csrf",
+        ),
+        (
+            vec![
+                ("FBX_KRATOS_PUBLIC_URL", "http://127.0.0.1:1/"),
+                ("FBX_KRATOS_ADMIN_URL", "http://127.0.0.1:1/"),
+                ("FBX_CSRF_KEY_FILE", csrf.as_str()),
+            ],
+            "FBX_PAGE_ORIGIN",
+        ),
+        (
+            vec![
+                ("FBX_KRATOS_PUBLIC_URL", "http://127.0.0.1:1/"),
+                ("FBX_KRATOS_ADMIN_URL", "http://127.0.0.1:1/"),
+                ("FBX_CSRF_KEY_FILE", csrf.as_str()),
+                ("FBX_PAGE_ORIGIN", "http://127.0.0.1:8080/path"),
+            ],
+            "FBX_PAGE_ORIGIN",
+        ),
+    ] {
+        let mut x = exchange_with(SYNCED, &overrides).await;
+        let stderr = x.exit().await;
+        assert!(stderr.contains(named), "{overrides:?}: {stderr}");
+    }
     for overrides in [
         vec![("FBX_KRATOS_PUBLIC_URL", "http://127.0.0.1:1/")],
         vec![("FBX_KRATOS_ADMIN_URL", "http://127.0.0.1:1/")],
