@@ -82,6 +82,12 @@ pub const LOOKUP_BOUND: Duration = ms(2_500);
 /// The bound on one request through the `/auth/` proxy, all its calls to Kratos together; under
 /// the answer wait, so a client is answered in time even when Kratos is silent.
 pub const KRATOS_BOUND: Duration = ms(5_000);
+/// The bound on signing a request in by a Kratos session: `whoami` and, for a first session,
+/// opening its account, together.
+pub const SIGN_IN_BOUND: Duration = ms(6_000);
+/// How long the previous CSRF key is still taken after a rotation (spec 1 part 2, identity
+/// item 4).
+pub const CSRF_PREVIOUS_FOR: Duration = ms(86_400_000);
 /// How long a new writer lets an old holder's session finish before ending it.
 pub const BLOCKER_GRACE: Duration = ms(5_000);
 /// How often a new writer asks for the lease while it waits.
