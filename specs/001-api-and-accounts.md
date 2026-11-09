@@ -1,7 +1,7 @@
 # Spec 1, part 2: the API and accounts
 
-Status: draft for milestone 2, revised 2026-11-09 after review rounds 1 to 13 (Codex 1-8, Claude
-9-13); not approved. It details spec 1's "Who uses it", rule 15 (API) and Records 1 (account
+Status: draft for milestone 2, revised 2026-11-09 after review rounds 1 to 14 (Codex 1-8, Claude
+9-14); not approved. It details spec 1's "Who uses it", rule 15 (API) and Records 1 (account
 events). It also details Records 3 (replies wait for the bucket; records outage), Records 6 (the
 identity store is rebuilt from the buckets) and Records 7 (clocks). Where this part and
 `001-crypto-batch-demo.md` disagree, that spec wins and this part is fixed. Record format 1
@@ -84,11 +84,13 @@ key-command flow until spec 2 deploys Kratos there. AWS comes with milestone 3.
    the step-up above. Kratos enforces the same levels on its side. `fbx-api` checks `whoami`
    (`aal`, verified email, active) on every `/v1` request that uses a session. An identity
    that has never had an AAL2 session owns nothing yet (no account, no key), so it may add TOTP
-   at AAL1 at any time, whatever its age. Once it has had an AAL2 session, adding a factor
+   at AAL1 at any time. Once it has had an AAL2 session, adding a factor
    needs AAL2. A settings submission that would remove an identity's last second factor
    (`totp_unlink` set, or a `webauthn` or `passkey` removal, with no other factor left) is
    refused 403 `aal` and the factor stays, so no identity with an account falls back to
-   password only.
+   password only. Spec 2's account recovery, which this part does not build, must reset the
+   password and every factor together, so a recovered account is never left half on its old
+   credentials.
 3. **The proxy.** Kratos's public API is served only under `/auth/` by `fbx-api`, with Kratos's
    `serve.public.base_url` set to `https://<host>/auth/` (`http://` on one machine, item 5)
    and `selfservice.allowed_return_urls` set to the page's own origin. Its admin API listens on
@@ -213,7 +215,7 @@ key-command flow until spec 2 deploys Kratos there. AWS comes with milestone 3.
      state IN ('active', 'suspended') AND suspended_for IS DISTINCT FROM $gen`. It runs before
      the new generation is announced to clients. A restart mid-recovery runs it again, and the
      `IS DISTINCT FROM` clause keeps it from touching a key already confirmed for this recovery.
-   - **confirm** (AAL2 session, a key that is `suspended`; any other state is refused): `active`,
+   - **confirm** (AAL2 session, a key that is `suspended`; any other state is refused 409 `state`): `active`,
      with `suspended_for` set to the current generation, so the sweep run again for the same
      recovery leaves it alone (this part builds). A confirm after a later recovery is a fresh
      AAL2 act for that recovery: a key suspended for G1 and never confirmed is re-marked G2 by
@@ -315,6 +317,7 @@ Built, `signing.rs` and `http.rs`, except where marked.
   ("Signing a request", item 3), so no maker's trading stops; and reaching the TOTP step needs
   the identity's password. The count is incremented after Kratos answers, so five submissions
   sent at once all reach Kratos and are all answered, and the sixth in that minute is refused;
+  the minute is read from the server's injected clock, so a test advances it rather than waiting;
   the limit bounds the rate, not the burst. The per-identifier table is a bounded LRU of 10,000
   entries shared by identifiers and identity ids, each expiring one minute after its last
   failure; a full table evicts the least recently failed entry, which is never one under
@@ -332,6 +335,9 @@ fee reserves, volumes and curve totals. An order id is the journal sequence numb
 that accepted it. Account and key ids are 32 lowercase hex. A **position** is
 `{"gen": "<32 hex>", "seq": <n>}`.
 
+In the Who column, `read` means a read or trade key, or an AAL2 session; `trade` means a trade
+key, or an AAL2 session (whose writes carry `X-CSRF-Token`, Identity item 4).
+
 | Method and path | Who | State | Request → answer |
 | --- | --- | --- | --- |
 | `GET /v1/markets` | anyone | built | → `{market, tick, lot, seal_interval_ms, taker_fee_micros, max_lots}`: `market` `"BTC/USDT"`, `tick` `"0.01"` and `lot` `"0.0001"` as strings; `seal_interval_ms`, `taker_fee_micros` and `max_lots` integers |
@@ -344,9 +350,9 @@ that accepted it. Account and key ids are 32 lowercase hex. A **position** is
 | `GET /v1/orders/open` | read | built | → `{orders: [{id, side, price, lots, tif, batch, seq, fee_reserved, queued: [...]}]}` |
 | `GET /v1/history?from_gen=&from_seq=&limit=` | read | built; `fmt` builds | → `{entries: [{position, time, kind, fmt, body}], next}`, at most 1,000: only records whose account is the caller's, with `kind`, `fmt` and `body` exactly as the journal's lines have them |
 | `POST /v1/orders` | trade | built | `{client_id, side, price, lots, tif}` → `{reply, order}` with `reply` `accepted` or `queued`; a rejection is 409 (below) |
-| `PATCH /v1/orders/{id}` | trade | built | `{price, lots, expected, op?}` → `{reply, order, new?}` with `reply` `modified`, `replaced` or `queued` |
-| `DELETE /v1/orders/{id}` | trade | built | `{op?}` → `{reply, order}` with `reply` `cancelled` or `queued` |
-| `DELETE /v1/orders` | trade | built | `{op?}` → `{cancelled: [...], queued: [...]}` |
+| `PATCH /v1/orders/{id}` | trade | built | `{price, lots, expected}` → `{reply, order, new?}` with `reply` `modified`, `replaced` or `queued` |
+| `DELETE /v1/orders/{id}` | trade | built | `{}` → `{reply, order}` with `reply` `cancelled` or `queued` |
+| `DELETE /v1/orders` | trade | built | `{}` → `{cancelled: [...], queued: [...]}` |
 | `POST /v1/faucet` | trade | built | → `{reply: "done"}`; outside production only (local and certification; rule 16); opens the account first if it is not open |
 | `POST /v1/keys`, `GET /v1/keys`, `DELETE /v1/keys/{id}` | AAL2 session | this part builds | create (`{scope, ranges}` → `{id, secret}`, once; in production 403 `environment`), list (`{keys: [{id, scope, ranges, state, addresses}]}`, `addresses` the remembered addresses, `[]` for a key with ranges), revoke (→ `{done: true}`); `POST /v1/keys/{id}/confirm` for a suspended key (→ `{done: true}`); and `DELETE /v1/keys/{id}/addresses` clearing the remembered addresses (→ `{done: true}`) |
 | `/auth/…` | as the table above | this part builds | Kratos, its logout flow included |
@@ -400,9 +406,9 @@ names it, and `message`. The reject names are `no_reference`, `collar`, `too_lar
    `generation`, `timestamp`, `key`, `signature`, `nonce` (401); `scope`, `address`, `aal`
    (an AAL2 step-up answer also carries `flow`, the AAL2 login flow id, and Kratos's
    `Set-Cookie` from that flow), `csrf`, `environment` (key creation in production) (403);
-   `not_found` (404); `off_chain` (409); `rate` (429); `records_unavailable`,
+   `not_found` (404); `off_chain`, `state` (a key confirmed that is not `suspended`) (409); `rate` (429); `records_unavailable`,
    `records_unavailable_pending`, `opening`, `resuming` (the writer is still journaling the
-   scheduled times it missed), `clock`, `stopped`, `unavailable` (503).
+   scheduled times it missed), `clock`, `stopped` (the writer has lost its lease and stopped), `unavailable` (503).
 
 ## The writer's new operations
 
@@ -483,7 +489,7 @@ durations and the synchronised clock for times (built):
    key suspended for G1 and never confirmed is still suspended after recovery G2, its
    `suspended_for` is G2; its account confirms it during G2; a restart mid-G2 runs G2's sweep
    again and the key stays `active`. A key revoked before the recovery point stays revoked and
-   its confirmation is refused.
+   its confirmation is refused 409 `state`.
 5. Every journal line decodes to its typed record under record format 1. The test collects every
    email, password, TOTP secret, client address and API secret it used, then compares every
    string-valued field of every line against that list; none matches. TOTP codes are not
@@ -494,7 +500,8 @@ durations and the synchronised clock for times (built):
    and zero identity reads on the password step, for a known email and for an unknown one alike.
    There is no timing test. The before-sign-in limit refuses both the same way. Five wrong
    passwords for one identifier sent at once all reach Kratos and get their five answers, and
-   the sixth login submission for that identifier in the minute is 429 `rate`; five wrong TOTP
+   the sixth login submission for that identifier in the minute is 429 `rate`; the test then
+   advances the server's injected clock past the minute and the next submission reaches Kratos; five wrong TOTP
    codes (message 4000008) for one identity end every session of that identity and the next
    TOTP submission has no session to use, while a signed request on that identity's API key
    is still admitted; an expired flow (410), a CSRF refusal (400) and the verified-address
@@ -521,7 +528,7 @@ durations and the synchronised clock for times (built):
 
 - Decision for Rahul, recommended: an identity that has never had an AAL2 session may add TOTP
   at AAL1 at any time, with no age window, since it owns nothing yet; once it has had an AAL2
-  session, adding a factor needs AAL2, and removing its last second factor is refused.
+  session, adding a factor needs AAL2.
 - Decision for Rahul, recommended: a key with no ranges remembers at most 64 addresses, a row
   inserted only after the request is admitted, IPv6 as its /64; the 65th is 403 `address`;
   `GET /v1/keys` lists them and `DELETE /v1/keys/{id}/addresses` (AAL2) clears them. The cost:
@@ -550,7 +557,7 @@ durations and the synchronised clock for times (built):
   (`require_verified_address` as the after-login hook of the password method, no session hook
   after registration; every later login method adds the hook); the verification email carries
   a code and no link, the code lives 45 minutes, and a code may be resent at any time while
-  the identity exists; spec 2's recovery resets the password and every factor. The cost: a new
+  the identity exists. The cost: a new
   user cannot act until their email arrives.
 - Decision for Rahul, recommended: an identity still unverified one hour after its creation is
   deleted by a sweep that re-reads it right before the delete and skips one verified meanwhile,
