@@ -1,0 +1,695 @@
+#![doc = "The `/auth/` proxy in front of Kratos (spec 1 part 2, \"Identity: Ory Kratos\", items 2 and 3), against a stub Kratos that records what reaches it."]
+
+use std::sync::{Arc, Mutex};
+
+use axum::Router;
+use axum::body::Bytes;
+use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
+use axum::response::{IntoResponse, Response};
+use fbx_api::auth::{Kratos, Proxy};
+use serde_json::{Value, json};
+
+#[derive(Clone, Debug)]
+struct Seen {
+    method: Method,
+    target: String,
+    headers: HeaderMap,
+    body: Vec<u8>,
+}
+
+const IDENTITY: &str = "0e0db065-4e6d-4b0a-a26e-2d9d9eac20ca";
+
+type Answer = Arc<dyn Fn(&Seen) -> Response + Send + Sync>;
+
+struct Stub {
+    seen: Arc<Mutex<Vec<Seen>>>,
+    url: String,
+}
+
+impl Stub {
+    async fn start(answer: Answer) -> Self {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        let app = Router::new().fallback(
+            move |method: Method, uri: Uri, headers: HeaderMap, body: Bytes| {
+                let log = Arc::clone(&log);
+                let answer = Arc::clone(&answer);
+                async move {
+                    let s = Seen {
+                        method,
+                        target: uri
+                            .path_and_query()
+                            .map(ToString::to_string)
+                            .unwrap_or_default(),
+                        headers,
+                        body: body.to_vec(),
+                    };
+                    log.lock().expect("the log").push(s.clone());
+                    answer(&s)
+                }
+            },
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a port");
+        let url = format!("http://{}", listener.local_addr().expect("an address"));
+        tokio::spawn(async move { axum::serve(listener, app).await.expect("the stub serves") });
+        Self { seen, url }
+    }
+
+    fn seen(&self) -> Vec<Seen> {
+        self.seen.lock().expect("the log").clone()
+    }
+
+    fn targets(&self) -> Vec<String> {
+        self.seen()
+            .into_iter()
+            .map(|s| format!("{} {}", s.method, s.target))
+            .collect()
+    }
+}
+
+struct Front {
+    url: String,
+    client: reqwest::Client,
+}
+
+impl Front {
+    async fn start(public: &Stub, admin: &Stub) -> Self {
+        let proxy = Proxy::new(Kratos {
+            public: public.url.parse().expect("a URL"),
+            admin: admin.url.parse().expect("a URL"),
+        })
+        .expect("the proxy builds");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a port");
+        let url = format!("http://{}", listener.local_addr().expect("an address"));
+        let app = proxy.router();
+        tokio::spawn(async move { axum::serve(listener, app).await.expect("the proxy serves") });
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("a client");
+        Self { url, client }
+    }
+
+    async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let mut req = self.client.request(method, format!("{}{path}", self.url));
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        let r = req
+            .body(body.to_vec())
+            .send()
+            .await
+            .expect("the proxy answers");
+        let status = r.status();
+        let headers = r.headers().clone();
+        (status, headers, r.bytes().await.expect("a body").to_vec())
+    }
+
+    async fn get(&self, path: &str) -> (StatusCode, HeaderMap, Vec<u8>) {
+        self.send(
+            Method::GET,
+            path,
+            &[("cookie", "ory_kratos_session=abc")],
+            b"",
+        )
+        .await
+    }
+
+    async fn post_json(&self, path: &str, body: &str) -> (StatusCode, HeaderMap, Vec<u8>) {
+        self.send(
+            Method::POST,
+            path,
+            &[
+                ("content-type", "application/json"),
+                ("cookie", "ory_kratos_session=abc"),
+            ],
+            body.as_bytes(),
+        )
+        .await
+    }
+}
+
+fn json_answer(status: StatusCode, body: &Value) -> Response {
+    (
+        status,
+        [(header::CONTENT_TYPE, "application/json")],
+        body.to_string(),
+    )
+        .into_response()
+}
+
+fn ok_flow() -> Answer {
+    Arc::new(|_| {
+        (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "application/json"),
+                (
+                    header::SET_COOKIE,
+                    "csrf_token_x=t; Path=/; HttpOnly; SameSite=Lax",
+                ),
+            ],
+            json!({"id": "flow-1", "ui": {"nodes": []}}).to_string(),
+        )
+            .into_response()
+    })
+}
+
+fn session(aal: &str) -> Value {
+    json!({"id": "s-1", "active": true, "authenticator_assurance_level": aal, "identity": {"id": IDENTITY}})
+}
+
+fn whoami(aal: &'static str) -> Answer {
+    Arc::new(move |s| {
+        if s.target.starts_with("/sessions/whoami") {
+            json_answer(StatusCode::OK, &session(aal))
+        } else {
+            json_answer(StatusCode::OK, &json!({"state": "success"}))
+        }
+    })
+}
+
+fn identity(credentials: &'static [&'static str]) -> Answer {
+    Arc::new(move |s| {
+        if s.target == format!("/admin/identities/{IDENTITY}") {
+            let creds: serde_json::Map<String, Value> = credentials
+                .iter()
+                .map(|c| {
+                    (
+                        (*c).to_owned(),
+                        json!({"type": c, "identifiers": ["victim@example.test"]}),
+                    )
+                })
+                .collect();
+            json_answer(
+                StatusCode::OK,
+                &json!({"id": IDENTITY, "credentials": creds}),
+            )
+        } else {
+            json_answer(StatusCode::NOT_FOUND, &json!({"error": {"code": 404}}))
+        }
+    })
+}
+
+fn code(body: &[u8]) -> String {
+    serde_json::from_slice::<Value>(body).expect("JSON")["code"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+#[tokio::test]
+async fn a_flow_submission_that_is_not_a_json_object_is_refused_and_reaches_nothing() {
+    let public = Stub::start(ok_flow()).await;
+    let admin = Stub::start(identity(&[])).await;
+    let front = Front::start(&public, &admin).await;
+    for (kind, body) in [
+        (
+            "application/x-www-form-urlencoded",
+            "method=password&identifier=a",
+        ),
+        ("text/plain", "{\"method\":\"password\"}"),
+        ("application/json", "[1]"),
+        ("application/json", "\"x\""),
+        ("application/json", "{\"method\":"),
+    ] {
+        let (status, _, answer) = front
+            .send(
+                Method::POST,
+                "/auth/self-service/login?flow=f",
+                &[("content-type", kind)],
+                body.as_bytes(),
+            )
+            .await;
+        assert_eq!(
+            (status, code(&answer).as_str()),
+            (StatusCode::BAD_REQUEST, "body"),
+            "{kind} {body}"
+        );
+    }
+    let (status, _, answer) = front
+        .send(
+            Method::POST,
+            "/auth/self-service/registration?flow=f",
+            &[],
+            b"{}",
+        )
+        .await;
+    assert_eq!(
+        (status, code(&answer).as_str()),
+        (StatusCode::BAD_REQUEST, "body"),
+        "no content type"
+    );
+    assert!(
+        public.seen().is_empty(),
+        "nothing reached Kratos: {:?}",
+        public.targets()
+    );
+    assert!(
+        admin.seen().is_empty(),
+        "nothing reached the admin API: {:?}",
+        admin.targets()
+    );
+}
+
+#[tokio::test]
+async fn a_flow_submission_reaches_kratos_as_the_proxy_own_bytes_and_its_answer_comes_back() {
+    let public = Stub::start(ok_flow()).await;
+    let admin = Stub::start(identity(&[])).await;
+    let front = Front::start(&public, &admin).await;
+    let (status, headers, body) = front
+        .send(
+            Method::POST,
+            "/auth/self-service/login?flow=f-1",
+            &[
+                ("content-type", "application/json; charset=utf-8"),
+                ("cookie", "ory_kratos_session=abc; csrf_token_x=t"),
+                ("authorization", "Bearer x"),
+                ("x-forwarded-for", "203.0.113.9"),
+                ("origin", "http://127.0.0.1:8080"),
+            ],
+            b"{ \"password\" : \"p\",\n \"method\": \"password\", \"identifier\":\"a@example.test\" }",
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).expect("JSON")["id"],
+        "flow-1"
+    );
+    assert_eq!(
+        headers
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .collect::<Vec<_>>(),
+        ["csrf_token_x=t; Path=/; HttpOnly; SameSite=Lax"],
+        "Kratos's Set-Cookie comes back"
+    );
+    let seen = public.seen();
+    assert_eq!(seen.len(), 1, "{:?}", public.targets());
+    let s = &seen[0];
+    assert_eq!(
+        (s.method.as_str(), s.target.as_str()),
+        ("POST", "/self-service/login?flow=f-1")
+    );
+    let parsed: Value = serde_json::from_slice(
+        b"{\"password\":\"p\",\"method\":\"password\",\"identifier\":\"a@example.test\"}",
+    )
+    .expect("JSON");
+    assert_eq!(
+        s.body,
+        serde_json::to_vec(&parsed).expect("bytes"),
+        "the proxy re-serialises the body"
+    );
+    assert_eq!(
+        s.headers
+            .get(header::CONTENT_TYPE)
+            .map(axum::http::HeaderValue::as_bytes),
+        Some(&b"application/json"[..])
+    );
+    assert_eq!(
+        s.headers
+            .get(header::ACCEPT)
+            .map(axum::http::HeaderValue::as_bytes),
+        Some(&b"application/json"[..])
+    );
+    assert_eq!(
+        s.headers
+            .get(header::COOKIE)
+            .map(axum::http::HeaderValue::as_bytes),
+        Some(&b"ory_kratos_session=abc; csrf_token_x=t"[..])
+    );
+    for dropped in ["authorization", "x-forwarded-for", "origin"] {
+        assert!(
+            s.headers.get(dropped).is_none(),
+            "{dropped} is not forwarded"
+        );
+    }
+    assert!(
+        admin.seen().is_empty(),
+        "a login submission makes no admin call"
+    );
+}
+
+#[tokio::test]
+async fn sign_up_and_sign_in_flows_pass_without_a_session_and_make_no_other_call() {
+    let public = Stub::start(ok_flow()).await;
+    let admin = Stub::start(identity(&[])).await;
+    let front = Front::start(&public, &admin).await;
+    let mut want = Vec::new();
+    for kind in ["registration", "login", "verification"] {
+        for (method, path, body) in [
+            (Method::GET, format!("/self-service/{kind}/browser"), ""),
+            (
+                Method::GET,
+                format!("/self-service/{kind}/flows?id=f-1"),
+                "",
+            ),
+            (
+                Method::POST,
+                format!("/self-service/{kind}?flow=f-1"),
+                "{\"method\":\"password\"}",
+            ),
+        ] {
+            let headers: &[(&str, &str)] = if method == Method::POST {
+                &[("content-type", "application/json")]
+            } else {
+                &[]
+            };
+            let (status, _, _) = front
+                .send(
+                    method.clone(),
+                    &format!("/auth{path}"),
+                    headers,
+                    body.as_bytes(),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{method} {path}");
+            want.push(format!("{method} {path}"));
+        }
+    }
+    assert_eq!(
+        public.targets(),
+        want,
+        "each reached Kratos once, with no whoami before it"
+    );
+    assert!(admin.seen().is_empty());
+}
+
+#[tokio::test]
+async fn the_login_flow_keeps_its_aal_query() {
+    let public = Stub::start(ok_flow()).await;
+    let admin = Stub::start(identity(&[])).await;
+    let front = Front::start(&public, &admin).await;
+    let (status, _, _) = front
+        .get("/auth/self-service/login/browser?aal=aal2&refresh=true")
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        public.targets(),
+        ["GET /self-service/login/browser?aal=aal2&refresh=true"]
+    );
+}
+
+#[tokio::test]
+async fn anything_off_the_table_is_404_and_reaches_nothing() {
+    let public = Stub::start(ok_flow()).await;
+    let admin = Stub::start(identity(&[])).await;
+    let front = Front::start(&public, &admin).await;
+    for (method, path) in [
+        (Method::GET, "/auth/admin/identities"),
+        (Method::GET, "/auth/self-service/recovery/browser"),
+        (Method::GET, "/auth/self-service/registration/api"),
+        (Method::GET, "/auth/self-service/login/api"),
+        (Method::GET, "/auth/health/ready"),
+        (Method::GET, "/auth/schemas/fbx"),
+        (Method::GET, "/auth/sessions"),
+        (Method::DELETE, "/auth/sessions/whoami"),
+        (Method::PUT, "/auth/self-service/login?flow=f"),
+        (
+            Method::GET,
+            "/auth/self-service/login/browser/../../../admin/identities",
+        ),
+        (Method::GET, "/auth/../admin/identities"),
+        (Method::GET, "/auth/self-service/logout/api"),
+    ] {
+        let (status, _, _) = front.send(method.clone(), path, &[], b"").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}");
+    }
+    assert!(public.seen().is_empty(), "{:?}", public.targets());
+    assert!(admin.seen().is_empty(), "{:?}", admin.targets());
+}
+
+#[tokio::test]
+async fn logout_and_whoami_go_to_kratos_as_they_are() {
+    let public = Stub::start(Arc::new(|s| {
+        if s.target.starts_with("/sessions/whoami") {
+            json_answer(
+                StatusCode::UNAUTHORIZED,
+                &json!({"error": {"id": "session_inactive", "code": 401}}),
+            )
+        } else {
+            json_answer(StatusCode::OK, &json!({"logout_token": "t"}))
+        }
+    }))
+    .await;
+    let admin = Stub::start(identity(&[])).await;
+    let front = Front::start(&public, &admin).await;
+    let (status, _, body) = front.get("/auth/sessions/whoami").await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "no session: Kratos's own answer"
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).expect("JSON")["error"]["id"],
+        "session_inactive"
+    );
+    assert_eq!(
+        front.get("/auth/self-service/logout/browser").await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        front.get("/auth/self-service/logout?token=t").await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        public.targets(),
+        [
+            "GET /sessions/whoami",
+            "GET /self-service/logout/browser",
+            "GET /self-service/logout?token=t"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn an_aal1_session_that_must_step_up_gets_403_aal_with_an_aal2_login_flow() {
+    let public = Stub::start(Arc::new(|s| {
+        if s.target.starts_with("/self-service/login/browser") {
+            (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, "application/json"),
+                    (header::SET_COOKIE, "csrf_token_x=step; Path=/; HttpOnly; SameSite=Lax"),
+                ],
+                json!({"id": "aal2-flow", "requested_aal": "aal2"}).to_string(),
+            )
+                .into_response()
+        } else {
+            json_answer(
+                StatusCode::FORBIDDEN,
+                &json!({"error": {"id": "session_aal2_required", "code": 403}, "redirect_browser_to": "x"}),
+            )
+        }
+    }))
+    .await;
+    let admin = Stub::start(identity(&["password", "totp"])).await;
+    let front = Front::start(&public, &admin).await;
+    for path in [
+        "/auth/sessions/whoami",
+        "/auth/self-service/settings/browser",
+        "/auth/self-service/settings/flows?id=s-1",
+    ] {
+        let (status, headers, body) = front.get(path).await;
+        let v: Value = serde_json::from_slice(&body).expect("JSON");
+        assert_eq!(
+            (status, v["code"].as_str(), v["flow"].as_str()),
+            (StatusCode::FORBIDDEN, Some("aal"), Some("aal2-flow")),
+            "{path}: {v}"
+        );
+        assert_eq!(
+            headers
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .collect::<Vec<_>>(),
+            ["csrf_token_x=step; Path=/; HttpOnly; SameSite=Lax"],
+            "{path}: the AAL2 flow's cookie comes back"
+        );
+    }
+    let targets = public.targets();
+    assert_eq!(
+        targets
+            .iter()
+            .filter(|t| *t == "GET /self-service/login/browser?aal=aal2")
+            .count(),
+        3,
+        "{targets:?}"
+    );
+    let step = public
+        .seen()
+        .into_iter()
+        .find(|s| s.target.starts_with("/self-service/login/browser"))
+        .expect("a step-up");
+    assert_eq!(
+        step.headers
+            .get(header::COOKIE)
+            .map(axum::http::HeaderValue::as_bytes),
+        Some(&b"ory_kratos_session=abc"[..]),
+        "the step-up flow is started for the caller's session"
+    );
+}
+
+#[tokio::test]
+async fn whoami_and_the_settings_flow_pass_when_kratos_allows_them() {
+    let public = Stub::start(whoami("aal1")).await;
+    let admin = Stub::start(identity(&["password"])).await;
+    let front = Front::start(&public, &admin).await;
+    assert_eq!(front.get("/auth/sessions/whoami").await.0, StatusCode::OK);
+    assert_eq!(
+        front.get("/auth/self-service/settings/browser").await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        front
+            .get("/auth/self-service/settings/flows?id=s-1")
+            .await
+            .0,
+        StatusCode::OK
+    );
+}
+
+async fn settings(
+    aal: &'static str,
+    credentials: &'static [&'static str],
+    body: Value,
+) -> (StatusCode, String, Vec<String>) {
+    let public = Stub::start(whoami(aal)).await;
+    let admin = Stub::start(identity(credentials)).await;
+    let front = Front::start(&public, &admin).await;
+    let (status, _, answer) = front
+        .post_json("/auth/self-service/settings?flow=s-1", &body.to_string())
+        .await;
+    let submitted = public
+        .targets()
+        .into_iter()
+        .filter(|t| t.starts_with("POST "))
+        .collect();
+    let code = serde_json::from_slice::<Value>(&answer)
+        .ok()
+        .and_then(|v| v["code"].as_str().map(str::to_owned))
+        .unwrap_or_default();
+    (status, code, submitted)
+}
+
+const SUBMITTED: &str = "POST /self-service/settings?flow=s-1";
+
+#[tokio::test]
+async fn an_aal1_session_may_add_totp_only_while_the_identity_has_none() {
+    let add = json!({"method": "totp", "totp_code": "123456", "csrf_token": "t"});
+    let (status, _, sent) = settings("aal1", &["password"], add.clone()).await;
+    assert_eq!(
+        (status, sent),
+        (StatusCode::OK, vec![SUBMITTED.to_owned()]),
+        "first TOTP at AAL1"
+    );
+    let (status, code, sent) = settings("aal1", &["password", "totp"], add).await;
+    assert_eq!(
+        (status, code.as_str(), sent.len()),
+        (StatusCode::FORBIDDEN, "aal", 0),
+        "a second TOTP at AAL1"
+    );
+}
+
+#[tokio::test]
+async fn an_aal1_session_may_do_nothing_else_in_settings() {
+    for body in [
+        json!({"method": "password", "password": "new", "csrf_token": "t"}),
+        json!({"method": "profile", "traits": {"email": "b@example.test"}, "csrf_token": "t"}),
+        json!({"method": "totp", "totp_unlink": true, "csrf_token": "t"}),
+        json!({"method": "totp", "totp_code": "123456", "totp_unlink": true, "csrf_token": "t"}),
+        json!({"method": "totp", "csrf_token": "t"}),
+        json!({"method": "webauthn", "webauthn_register": "{}", "csrf_token": "t"}),
+        json!({"method": "passkey", "passkey_register": "{}", "csrf_token": "t"}),
+        json!({"csrf_token": "t"}),
+    ] {
+        let (status, code, sent) = settings("aal1", &["password"], body.clone()).await;
+        assert_eq!(
+            (status, code.as_str(), sent.len()),
+            (StatusCode::FORBIDDEN, "aal", 0),
+            "{body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_aal2_session_may_change_settings_but_never_remove_the_last_second_factor() {
+    for body in [
+        json!({"method": "password", "password": "new", "csrf_token": "t"}),
+        json!({"method": "webauthn", "webauthn_register": "{}", "csrf_token": "t"}),
+        json!({"method": "passkey", "passkey_register": "{}", "csrf_token": "t"}),
+    ] {
+        let (status, _, sent) = settings("aal2", &["password", "totp"], body.clone()).await;
+        assert_eq!(
+            (status, sent),
+            (StatusCode::OK, vec![SUBMITTED.to_owned()]),
+            "{body}"
+        );
+    }
+    let unlink = json!({"method": "totp", "totp_unlink": true, "csrf_token": "t"});
+    let (status, code, sent) = settings("aal2", &["password", "totp"], unlink.clone()).await;
+    assert_eq!(
+        (status, code.as_str(), sent.len()),
+        (StatusCode::FORBIDDEN, "aal", 0),
+        "the last second factor stays"
+    );
+    let (status, _, sent) = settings("aal2", &["password", "totp", "webauthn"], unlink).await;
+    assert_eq!(
+        (status, sent),
+        (StatusCode::OK, vec![SUBMITTED.to_owned()]),
+        "one of two factors may go"
+    );
+    let remove_key = json!({"method": "webauthn", "webauthn_remove": "k-1", "csrf_token": "t"});
+    let (status, code, sent) =
+        settings("aal2", &["password", "webauthn"], remove_key.clone()).await;
+    assert_eq!(
+        (status, code.as_str(), sent.len()),
+        (StatusCode::FORBIDDEN, "aal", 0),
+        "the last key stays"
+    );
+    let (status, _, sent) = settings("aal2", &["password", "totp", "webauthn"], remove_key).await;
+    assert_eq!(
+        (status, sent),
+        (StatusCode::OK, vec![SUBMITTED.to_owned()]),
+        "a key may go while TOTP stays"
+    );
+}
+
+#[tokio::test]
+async fn a_settings_submission_with_no_session_reaches_nothing() {
+    let public = Stub::start(Arc::new(|s| {
+        if s.target.starts_with("/sessions/whoami") {
+            json_answer(
+                StatusCode::UNAUTHORIZED,
+                &json!({"error": {"id": "session_inactive", "code": 401}}),
+            )
+        } else {
+            json_answer(StatusCode::OK, &json!({}))
+        }
+    }))
+    .await;
+    let admin = Stub::start(identity(&["password"])).await;
+    let front = Front::start(&public, &admin).await;
+    let (status, _, _) = front
+        .post_json(
+            "/auth/self-service/settings?flow=s-1",
+            "{\"method\":\"totp\",\"totp_code\":\"123456\"}",
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        public.targets(),
+        ["GET /sessions/whoami"],
+        "only the whoami"
+    );
+    assert!(admin.seen().is_empty());
+}
