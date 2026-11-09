@@ -1370,3 +1370,283 @@ fn the_engine_record_kinds_encode_as_published() {
         );
     }
 }
+
+fn line_of(kind: &str) -> String {
+    lines()
+        .into_iter()
+        .map(|l| l.line)
+        .find(|l| l.contains(&format!("\"kind\":\"{kind}\"")))
+        .unwrap_or_else(|| panic!("a {kind} line"))
+}
+
+const EVERY_REJECT: [&str; 16] = [
+    "no_reference",
+    "collar",
+    "too_large",
+    "zero_size",
+    "funds",
+    "self_trade",
+    "too_many_open",
+    "unknown_account",
+    "account_exists",
+    "unknown_order",
+    "already_filled",
+    "already_cancelled",
+    "already_expired",
+    "changed_by_fill",
+    "faucet_used",
+    "outcome_pending",
+];
+
+#[test]
+fn each_reject_name_outside_its_records_list_is_refused() {
+    let place = [
+        "zero_size",
+        "too_large",
+        "no_reference",
+        "collar",
+        "self_trade",
+        "too_many_open",
+        "unknown_account",
+        "funds",
+        "outcome_pending",
+    ];
+    let cancel = [
+        "unknown_order",
+        "already_filled",
+        "already_cancelled",
+        "already_expired",
+        "outcome_pending",
+    ];
+    let modify = [
+        "unknown_order",
+        "already_filled",
+        "already_cancelled",
+        "already_expired",
+        "outcome_pending",
+        "changed_by_fill",
+        "zero_size",
+        "too_large",
+        "no_reference",
+        "collar",
+        "self_trade",
+        "funds",
+    ];
+    let rejected = line_of("order_rejected");
+    assert!(rejected.contains("\"reason\":\"collar\""));
+    let refused_modify = line_of("request_refused");
+    assert!(
+        refused_modify.contains("\"reason\":\"changed_by_fill\"")
+            && refused_modify.contains("\"request\":\"modify\"")
+    );
+    let refused_cancel = refused_modify
+        .replacen("\"expected\":10,", "", 1)
+        .replacen("\"lots\":6,", "", 1)
+        .replacen("\"price\":10500000,", "", 1)
+        .replacen("\"request\":\"modify\"", "\"request\":\"cancel\"", 1)
+        .replacen(
+            "\"reason\":\"changed_by_fill\"",
+            "\"reason\":\"unknown_order\"",
+            1,
+        )
+        .replacen("\"reference\":10200000", "\"reference\":null", 1);
+    Record::parse_line(&refused_cancel).expect("a cancel's refusal parses");
+    let cases: [(&str, &str, &str, &[&str]); 3] = [
+        ("order_rejected", &rejected, "\"reason\":\"collar\"", &place),
+        (
+            "a modify's request_refused",
+            &refused_modify,
+            "\"reason\":\"changed_by_fill\"",
+            &modify,
+        ),
+        (
+            "a cancel's request_refused",
+            &refused_cancel,
+            "\"reason\":\"unknown_order\"",
+            &cancel,
+        ),
+    ];
+    for (what, line, marker, allowed) in cases {
+        for name in EVERY_REJECT {
+            let mut probe = line.replacen(marker, &format!("\"reason\":\"{name}\""), 1);
+            if name == "no_reference" {
+                probe = probe.replacen("\"reference\":10200000", "\"reference\":null", 1);
+            }
+            assert_eq!(
+                Record::parse_line(&probe).is_ok(),
+                allowed.contains(&name),
+                "{what} with {name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_outcomes_fields_agree() {
+    let clear = line_of("outcome");
+    assert!(clear.contains("\"result\":\"clear\"") && clear.contains("\"volume\":\"4\""));
+    Record::parse_line(&clear).expect("the clear parses");
+    for (what, from, to) in [
+        (
+            "a clear with volume 0",
+            "\"volume\":\"4\"",
+            "\"volume\":\"0\"",
+        ),
+        (
+            "a clear with no curve point",
+            "\"curves\":[[10000000,\"10\",\"4\"],[10500000,\"10\",\"4\"]]",
+            "\"curves\":[]",
+        ),
+        (
+            "a clear with no price",
+            "\"price\":10500000",
+            "\"price\":null",
+        ),
+        (
+            "a clear with no volume",
+            "\"volume\":\"4\"",
+            "\"volume\":null",
+        ),
+        (
+            "a clear with a reason",
+            "\"reason\":null",
+            "\"reason\":\"collar\"",
+        ),
+    ] {
+        assert!(clear.contains(from), "{what}: the vector has {from}");
+        Record::parse_line(&clear.replacen(from, to, 1)).expect_err(what);
+    }
+    let hold = lines()
+        .into_iter()
+        .map(|l| l.line)
+        .find(|l| l.contains("\"result\":\"hold\""))
+        .expect("a hold");
+    assert!(hold.contains("\"curves\":[]"));
+    for (what, from, to) in [
+        (
+            "a hold with a curve point",
+            "\"curves\":[]",
+            "\"curves\":[[9900000,\"0\",\"3\"]]",
+        ),
+        (
+            "a hold with no reason",
+            "\"reason\":\"collar\"",
+            "\"reason\":null",
+        ),
+        ("a hold with a price", "\"price\":null", "\"price\":9900000"),
+        (
+            "a hold with a volume",
+            "\"volume\":null",
+            "\"volume\":\"1\"",
+        ),
+    ] {
+        assert!(hold.contains(from), "{what}: the vector has {from}");
+        Record::parse_line(&hold.replacen(from, to, 1)).expect_err(what);
+    }
+    let no_trade = lines()
+        .into_iter()
+        .map(|l| l.line)
+        .find(|l| l.contains("\"result\":\"no_trade\""))
+        .expect("a no_trade");
+    assert!(no_trade.contains("\"curves\":[[9900000,\"0\",\"3\"]]"));
+    Record::parse_line(&no_trade.replacen(
+        "\"curves\":[[9900000,\"0\",\"3\"]]",
+        "\"curves\":[]",
+        1,
+    ))
+    .expect("a no_trade with no curve point parses without batch context");
+    for (what, from, to) in [
+        (
+            "a no_trade with a price",
+            "\"price\":null",
+            "\"price\":9900000",
+        ),
+        (
+            "a no_trade with a volume",
+            "\"volume\":null",
+            "\"volume\":\"1\"",
+        ),
+        (
+            "a no_trade with a reason",
+            "\"reason\":null",
+            "\"reason\":\"collar\"",
+        ),
+    ] {
+        assert!(no_trade.contains(from), "{what}: the vector has {from}");
+        Record::parse_line(&no_trade.replacen(from, to, 1)).expect_err(what);
+    }
+}
+
+fn invalid_body_is_not_written(body: &Body) {
+    let (mut chain, mut record) = Chain::launch(G1, UtcMicros::new(T0), 1).expect("launch");
+    record.body = body.clone();
+    let line = record.to_line();
+    let head = chain.head();
+    let appended = chain.append(UtcMicros::new(T0), None, body.clone());
+    assert!(line.is_err(), "invalid body encodes: {body:?}");
+    assert!(appended.is_err(), "invalid body appended: {body:?}");
+    assert_eq!(chain.head(), head);
+}
+
+#[test]
+fn invalid_typed_reject_names_are_not_written() {
+    use fbx_core::engine::{QueuedRequest, Reject};
+    let mut place = Record::parse_line(&line_of("order_rejected"))
+        .expect("place")
+        .body;
+    if let Body::OrderRejected { reason, .. } = &mut place {
+        *reason = Reject::UnknownOrder;
+    } else {
+        panic!("order rejection")
+    }
+    invalid_body_is_not_written(&place);
+    let mut modify = Record::parse_line(&line_of("request_refused"))
+        .expect("modify")
+        .body;
+    if let Body::RequestRefused { reason, .. } = &mut modify {
+        *reason = Reject::AccountExists;
+    } else {
+        panic!("request refusal")
+    }
+    invalid_body_is_not_written(&modify);
+    if let Body::RequestRefused {
+        request, reason, ..
+    } = &mut modify
+    {
+        *request = QueuedRequest::Cancel;
+        *reason = Reject::ChangedByFill;
+    }
+    invalid_body_is_not_written(&modify);
+}
+
+#[test]
+fn invalid_typed_outcomes_are_not_written() {
+    use fbx_core::{HoldReason, Lots};
+    use fbx_journal::RecordedOutcome;
+    let batch = Position::new(G1, 4);
+    let point = (Price::new(10_000_000), Lots::new(1), Lots::new(1));
+    for (outcome, curves) in [
+        (
+            RecordedOutcome::Clear {
+                price: point.0,
+                volume: Lots::new(0),
+            },
+            vec![point],
+        ),
+        (
+            RecordedOutcome::Clear {
+                price: point.0,
+                volume: Lots::new(1),
+            },
+            vec![],
+        ),
+        (RecordedOutcome::Hold(HoldReason::Collar), vec![point]),
+    ] {
+        invalid_body_is_not_written(&Body::Outcome {
+            batch,
+            outcome,
+            curves,
+            clock_error_ns: 0,
+        });
+    }
+}

@@ -21,6 +21,45 @@ pub enum Asset {
 /// The one book record format 1 lists.
 pub const BOOK: &str = "BTC-USDT";
 
+/// The reject names an `order_rejected` record may carry (record format 1, section 4).
+const PLACE_REJECTS: [Reject; 9] = [
+    Reject::ZeroSize,
+    Reject::TooLarge,
+    Reject::NoReference,
+    Reject::Collar,
+    Reject::SelfTrade,
+    Reject::TooManyOpen,
+    Reject::UnknownAccount,
+    Reject::Funds,
+    Reject::OutcomePending,
+];
+
+/// The reject names a cancel's `request_refused` may carry.
+const CANCEL_REJECTS: [Reject; 5] = [
+    Reject::UnknownOrder,
+    Reject::AlreadyFilled,
+    Reject::AlreadyCancelled,
+    Reject::AlreadyExpired,
+    Reject::OutcomePending,
+];
+
+/// The reject names a modify's `request_refused` may carry: a cancel's, `changed_by_fill`,
+/// and the place names a modify can meet.
+const MODIFY_REJECTS: [Reject; 12] = [
+    Reject::UnknownOrder,
+    Reject::AlreadyFilled,
+    Reject::AlreadyCancelled,
+    Reject::AlreadyExpired,
+    Reject::OutcomePending,
+    Reject::ChangedByFill,
+    Reject::ZeroSize,
+    Reject::TooLarge,
+    Reject::NoReference,
+    Reject::Collar,
+    Reject::SelfTrade,
+    Reject::Funds,
+];
+
 /// The snapshot encodings a `snapshot` record may name (record format 1, section 2): 1 and 2
 /// are passed over on a restart, 3 is the one this format's writer makes and reads.
 pub const SNAPSHOT_FORMATS: std::ops::RangeInclusive<u32> = 1..=3;
@@ -94,6 +133,41 @@ fn format_1_credits() -> Result<[Credit; 2], JournalError> {
 /// replay checks what it reads.
 pub(crate) fn check_format_1(body: &Body) -> Result<(), JournalError> {
     match body {
+        Body::OrderRejected { reason, .. } if !PLACE_REJECTS.contains(reason) => Err(
+            JournalError::new("a reject name a place cannot carry", reject_name(*reason)),
+        ),
+        Body::RequestRefused {
+            request: QueuedRequest::Cancel,
+            reason,
+            ..
+        } if !CANCEL_REJECTS.contains(reason) => Err(JournalError::new(
+            "a reject name a cancel cannot carry",
+            reject_name(*reason),
+        )),
+        Body::RequestRefused {
+            request: QueuedRequest::Modify { .. },
+            reason,
+            ..
+        } if !MODIFY_REJECTS.contains(reason) => Err(JournalError::new(
+            "a reject name a modify cannot carry",
+            reject_name(*reason),
+        )),
+        Body::Outcome {
+            outcome: RecordedOutcome::Clear { volume, .. },
+            curves,
+            ..
+        } if volume.get() == 0 || curves.is_empty() => Err(JournalError::new(
+            "a clear without a volume or a curve point",
+            format!("{volume:?} {curves:?}"),
+        )),
+        Body::Outcome {
+            outcome: RecordedOutcome::Hold(_),
+            curves,
+            ..
+        } if !curves.is_empty() => Err(JournalError::new(
+            "a hold with a curve point",
+            format!("{curves:?}"),
+        )),
         Body::Snapshot { format, .. } if !SNAPSHOT_FORMATS.contains(format) => Err(
             JournalError::new("a snapshot encoding that never was", format),
         ),
