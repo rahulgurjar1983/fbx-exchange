@@ -53,6 +53,7 @@
       timer: null,
       interval: 1000,
       polling: false,
+      writing: false,
     };
   }
 
@@ -184,6 +185,20 @@
   }
 
   const value = (id) => document.getElementById(id).value;
+
+  async function once(fn) {
+    if (s.writing) {
+      say("wait for your last request's answer");
+      return;
+    }
+    const mine = s;
+    mine.writing = true;
+    try {
+      await fn();
+    } finally {
+      mine.writing = false;
+    }
+  }
 
   function unreachable() {
     say("the exchange is not answering; try again shortly");
@@ -479,9 +494,9 @@
     screen("Trading",
       el("p", { text: `${m.market}: tick ${m.tick} USDT, lot ${m.lot} BTC, fee ${point(String(m.taker_fee_micros), 6)} USDT per fill, a seal every ${seconds(s.interval)}.` }),
       el("h3", { text: "Balances" }), balances,
-      el("button", { type: "button", text: "Claim faucet", on: { click: faucet } }),
+      el("button", { type: "button", text: "Claim faucet", on: { click: () => once(faucet) } }),
       el("h3", { text: "Order" }),
-      form(placeFromForm,
+      form(() => once(placeFromForm),
         el("p", {}, el("label", { for: "side", text: "Side" }), sideSelect),
         field("Price", "price", "text", { inputmode: "decimal", autocomplete: "off" }),
         field("Size", "size", "text", { inputmode: "decimal", autocomplete: "off" }),
@@ -491,7 +506,7 @@
       el("p", { text: "Arriving first in a batch earns no better price; speed still matters for getting in before the seal and for reacting to outside prices." }),
       el("h3", { text: "Open orders" }),
       el("table", { "aria-label": "Open orders" }, el("thead", {}, el("tr", {}, ...["Order", "Seq", "Side", "Price", "Size", "Time in force", "Batch", "Queued", "Fee reserve", ""].map((h) => el("th", { text: h })))), el("tbody", { id: "orders" })),
-      el("button", { type: "button", text: "Cancel all", on: { click: cancelAll } }),
+      el("button", { type: "button", text: "Cancel all", on: { click: () => once(cancelAll) } }),
       el("h3", { text: "History" }),
       el("ul", { "aria-label": "History", id: "history" }),
       el("button", { type: "button", text: "Sign out", on: { click: signOut } }));
@@ -499,17 +514,19 @@
 
   async function refresh() {
     if (s.polling || !s.cursor) return;
-    s.polling = true;
+    const mine = s;
+    mine.polling = true;
     try {
       for (let round = 0; round < 2; round += 1) {
         const b = await request("GET", "/v1/balance");
-        if (!handleRead(b)) return;
+        if (s !== mine || !handleRead(b)) return;
         for (const id of ["usdt_available", "usdt_reserved", "fee_reserved"]) setText(`b-${id}`, amounts.usdt(b.data[id]));
         for (const id of ["btc_available", "btc_reserved"]) setText(`b-${id}`, amounts.btc(b.data[id]));
         const o = await request("GET", "/v1/orders/open");
-        if (!handleRead(o)) return;
+        if (s !== mine || !handleRead(o)) return;
         renderOrders(o.data.orders || []);
-        const h = await readHistory();
+        const h = await readHistory(mine);
+        if (s !== mine) return;
         if (h === "again") continue;
         if (h !== "done") return;
         resolvePending();
@@ -518,9 +535,9 @@
         return;
       }
     } catch (e) {
-      connection.textContent = "the exchange is not answering; retrying";
+      if (s === mine) connection.textContent = "the exchange is not answering; retrying";
     } finally {
-      s.polling = false;
+      mine.polling = false;
     }
   }
 
@@ -554,13 +571,14 @@
       el("td", { text: o.batch === null || o.batch === undefined ? "in the open batch" : `batch ${o.batch}` }),
       el("td", { text: (o.queued || []).map((q) => (q && q.request) || "request").join(", ") }),
       el("td", { text: amounts.usdt(o.fee_reserved) }),
-      el("td", {}, el("button", { type: "button", text: "Cancel", on: { click: () => cancel(o.id) } })))));
+      el("td", {}, el("button", { type: "button", text: "Cancel", on: { click: () => once(() => cancel(o.id)) } })))));
   }
 
-  async function readHistory() {
+  async function readHistory(mine) {
     for (let page = 0; page < 1000; page += 1) {
       const c = s.cursor;
       const r = await request("GET", `/v1/history?from_gen=${encodeURIComponent(c.gen)}&from_seq=${encodeURIComponent(c.seq)}`);
+      if (s !== mine) return "failed";
       if (r.status === 409 && r.data && r.data.code === "off_chain") {
         s.entries.clear();
         s.known.clear();
@@ -670,7 +688,7 @@
 
   async function placeFromForm() {
     const unknown = [...s.pending].find(([, p]) => p.unknown);
-    if (unknown) return sayWith("an earlier order's outcome is still unknown: retry it, or wait until it is found", "Retry", () => sendPlace(unknown[0]));
+    if (unknown) return sayWith("an earlier order's outcome is still unknown: retry it, or wait until it is found", "Retry", () => once(() => sendPlace(unknown[0])));
     if (s.pending.size) return say("wait for your last order's answer");
     const ticks = amounts.ticks(value("price"));
     if (ticks === null) return say("the price must be a whole number of 0.01 USDT, above zero");
@@ -691,7 +709,7 @@
       p.unknown = true;
       say("outcome unknown: reading your orders and history");
       await refresh();
-      if (s.pending.has(id)) sayWith("outcome unknown: your order may or may not be placed", "Retry", () => sendPlace(id));
+      if (s.pending.has(id)) sayWith("outcome unknown: your order may or may not be placed", "Retry", () => once(() => sendPlace(id)));
       return;
     }
     s.pending.delete(id);
