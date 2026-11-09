@@ -2784,18 +2784,47 @@ async fn concurrent_first_sessions_for_one_identity_open_it_once_and_the_rest_an
     );
 }
 
+async fn hold_account_inserts(identity_admin: &str) -> Client {
+    connect(identity_admin)
+        .await
+        .batch_execute(
+            "CREATE FUNCTION held_insert() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN PERFORM pg_advisory_xact_lock_shared(4242); RETURN NEW; END $$; \
+             CREATE TRIGGER held_insert BEFORE INSERT ON account FOR EACH ROW EXECUTE FUNCTION held_insert();",
+        )
+        .await
+        .expect("a trigger that holds each insert on a lock");
+    let holder = connect(identity_admin).await;
+    holder
+        .execute("SELECT pg_advisory_lock(4242)", &[])
+        .await
+        .expect("the lock that holds every insert");
+    holder
+}
+
+async fn until_waiting(identity_admin: &str, n: i64) {
+    let watch = connect(identity_admin).await;
+    for _ in 0..400 {
+        let waiting: i64 = watch
+            .query_one(
+                "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND objid = 4242 AND NOT granted",
+                &[],
+            )
+            .await
+            .expect("a count")
+            .get(0);
+        if waiting >= n {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("{n} inserts never reached the lock");
+}
+
 #[tokio::test]
 async fn racing_inserts_for_one_identity_settle_on_one_account() {
     let p = parts().await;
-    let admin = connect(&p.identity_admin).await;
-    admin
-        .batch_execute(
-            "CREATE FUNCTION slow_insert() RETURNS trigger LANGUAGE plpgsql AS \
-             $$ BEGIN PERFORM pg_sleep(0.3); RETURN NEW; END $$; \
-             CREATE TRIGGER slow_insert BEFORE INSERT ON account FOR EACH ROW EXECUTE FUNCTION slow_insert();",
-        )
-        .await
-        .expect("a trigger that holds each insert so they overlap");
+    let holder = hold_account_inserts(&p.identity_admin).await;
     let mut tasks = tokio::task::JoinSet::new();
     for _ in 0..8 {
         let url = p.identity_admin.clone();
@@ -2804,9 +2833,96 @@ async fn racing_inserts_for_one_identity_settle_on_one_account() {
             keys.account_for(IDENTITY_X).await.expect("an account")
         });
     }
+    until_waiting(&p.identity_admin, 8).await;
+    holder
+        .execute("SELECT pg_advisory_unlock(4242)", &[])
+        .await
+        .expect("all eight inserts go on together");
     let mut accounts = std::collections::BTreeSet::new();
     while let Some(done) = tasks.join_next().await {
         accounts.insert(done.expect("a task").0.get());
     }
     assert_eq!(accounts.len(), 1, "{accounts:?}");
+}
+
+#[tokio::test]
+async fn a_second_first_session_answers_opening_at_once_while_the_first_is_held_in_its_insert() {
+    let sessions: Sessions = Arc::default();
+    for n in 0..2 {
+        sessions.lock().expect("sessions").insert(
+            format!("ory_kratos_session=h{n}"),
+            kratos_session(&format!("sess-h{n}"), IDENTITY_X, "aal2", true, true),
+        );
+    }
+    let s = Arc::new(session_server(&sessions, None).await);
+    let holder = hold_account_inserts(&s.parts.identity_admin).await;
+    let first = {
+        let s = Arc::clone(&s);
+        tokio::spawn(async move {
+            s.with_cookie(
+                "ory_kratos_session=h0",
+                "GET",
+                "/v1/session",
+                &[],
+                &Value::Null,
+            )
+            .await
+        })
+    };
+    until_waiting(&s.parts.identity_admin, 1).await;
+    let started = std::time::Instant::now();
+    let (status, v, _) = s
+        .with_cookie(
+            "ory_kratos_session=h1",
+            "GET",
+            "/v1/session",
+            &[],
+            &Value::Null,
+        )
+        .await;
+    let took = started.elapsed();
+    holder
+        .execute("SELECT pg_advisory_unlock(4242)", &[])
+        .await
+        .expect("the first insert goes on");
+    assert_eq!((status, v["code"].as_str()), (503, Some("opening")), "{v}");
+    assert!(took < Duration::from_secs(1), "answered at once: {took:?}");
+    let _ = first.await;
+}
+
+#[tokio::test]
+async fn a_retry_after_the_sign_in_bound_sends_no_second_open() {
+    let sessions: Sessions = Arc::default();
+    sessions.lock().expect("sessions").insert(
+        "ory_kratos_session=t".to_owned(),
+        kratos_session("st", IDENTITY_Y, "aal2", true, true),
+    );
+    let s = session_server(&sessions, None).await;
+    s.parts.cut.cut();
+    let (status, v, _) = s
+        .with_cookie(
+            "ory_kratos_session=t",
+            "GET",
+            "/v1/session",
+            &[],
+            &Value::Null,
+        )
+        .await;
+    assert_eq!((status, v["code"].as_str()), (503, Some("opening")), "{v}");
+    let started = std::time::Instant::now();
+    let (status, v, _) = s
+        .with_cookie(
+            "ory_kratos_session=t",
+            "GET",
+            "/v1/session",
+            &[],
+            &Value::Null,
+        )
+        .await;
+    let took = started.elapsed();
+    assert_eq!((status, v["code"].as_str()), (503, Some("opening")), "{v}");
+    assert!(
+        took < Duration::from_secs(1),
+        "the first open is still in flight, so the retry answers at once: {took:?}"
+    );
 }
