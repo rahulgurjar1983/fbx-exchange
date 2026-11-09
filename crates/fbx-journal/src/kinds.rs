@@ -128,10 +128,9 @@ fn format_1_credits() -> Result<[Credit; 2], JournalError> {
     ])
 }
 
-/// The amounts record format 1 allows (section 6): a faucet claim credits exactly its two
-/// amounts, and a BTC balance moves only in whole lots. The writer checks before it writes and
-/// replay checks what it reads.
-pub(crate) fn check_format_1(body: &Body) -> Result<(), JournalError> {
+/// Where record format 1 allows a reference (section 4): every accepted order carries one, and
+/// neither a `no_reference` rejection nor a cancel's refusal does.
+fn check_references(body: &Body) -> Result<(), JournalError> {
     match body {
         Body::OrderAccepted {
             reference: None, ..
@@ -140,6 +139,12 @@ pub(crate) fn check_format_1(body: &Body) -> Result<(), JournalError> {
             "null",
         )),
         Body::OrderRejected {
+            reason: Reject::NoReference,
+            reference: Some(reference),
+            ..
+        }
+        | Body::RequestRefused {
+            request: QueuedRequest::Modify { .. },
             reason: Reject::NoReference,
             reference: Some(reference),
             ..
@@ -155,6 +160,16 @@ pub(crate) fn check_format_1(body: &Body) -> Result<(), JournalError> {
             "a cancel's refusal with a reference",
             reference.ticks(),
         )),
+        _ => Ok(()),
+    }
+}
+
+/// The amounts record format 1 allows (section 6): a faucet claim credits exactly its two
+/// amounts, and a BTC balance moves only in whole lots. The writer checks before it writes and
+/// replay checks what it reads.
+pub(crate) fn check_format_1(body: &Body) -> Result<(), JournalError> {
+    check_references(body)?;
+    match body {
         Body::OrderRejected { reason, .. } if !PLACE_REJECTS.contains(reason) => Err(
             JournalError::new("a reject name a place cannot carry", reject_name(*reason)),
         ),
