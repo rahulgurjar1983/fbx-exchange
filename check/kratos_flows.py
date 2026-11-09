@@ -308,7 +308,7 @@ def flows(kratos, mailpit, restart):
         fail(f"after the TOTP login whoami must be AAL2: {status} {answer}")
     passed("login with ?aal=aal2 and the TOTP code makes the session AAL2")
 
-    restart()
+    c.base = restart()
     status, answer = c.call("GET", "/sessions/whoami")
     if status != 200 or answer["authenticator_assurance_level"] != "aal2":
         fail(f"after Kratos restarts, the session must still be AAL2, so its cookie was signed with the stack's secret: {status} {answer}")
@@ -387,7 +387,9 @@ def main():
 
             def restart():
                 compose(project, env, "restart", "kratos")
-                ready(kratos)
+                again = f"http://127.0.0.1:{port(project, env, 'kratos', 4433)}"
+                ready(again)
+                return again
 
             flows(kratos, mailpit, restart)
         finally:
