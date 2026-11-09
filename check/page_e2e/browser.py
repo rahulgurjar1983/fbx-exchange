@@ -93,16 +93,18 @@ def signed(key, method, target, body=None):
 
 def ready():
     deadline = time.monotonic() + 300
+    last = "no answer"
     while time.monotonic() < deadline:
         try:
-            markets, _ = call("GET", "/v1/markets")
+            markets, m = call("GET", "/v1/markets")
             whoami, _ = call("GET", "/auth/sessions/whoami")
             if markets == 200 and whoami == 401:
                 return
-        except (OSError, urllib.error.URLError):
-            pass
+            last = f"/v1/markets {markets} {json.dumps(m)[:300]}, whoami {whoami}"
+        except (OSError, urllib.error.URLError) as e:
+            last = f"{type(e).__name__}: {e}"
         time.sleep(1)
-    fail("the front did not answer /v1/markets 200 and Kratos /auth/sessions/whoami 401 within 300 s")
+    fail(f"the front did not answer /v1/markets 200 and Kratos /auth/sessions/whoami 401 within 300 s; last: {last}")
 
 
 def totp(secret, step):
