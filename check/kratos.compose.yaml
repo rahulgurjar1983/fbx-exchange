@@ -1,0 +1,23 @@
+services:
+  kratos-probe:
+    image: alpine/socat@sha256:7f9a06753033f2b7de18edc2353f2c15153413d95a039163c6db270fc7a6c3b0
+    user: "65534:65534"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    depends_on:
+      kratos: { condition: service_started }
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        socat TCP-LISTEN:4433,fork,reuseaddr TCP:kratos-admin:4433 &
+        exec socat TCP-LISTEN:4434,fork,reuseaddr TCP:kratos-admin:4434
+    networks:
+      default: {}
+      identity-admin: {}
+    ports:
+      - "127.0.0.1::4433"
+      - "127.0.0.1::4434"
+  mailpit:
+    ports: !override
+      - "127.0.0.1::8025"

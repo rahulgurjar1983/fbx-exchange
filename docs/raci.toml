@@ -34,6 +34,12 @@ expects = ["Refuses an append from a writer whose lease has passed", "Keeps the 
 [actors.bucket]
 expects = ["Refuses to overwrite or delete a record inside its retention", "Holds every acknowledged record"]
 
+[actors.identity]
+expects = ["Gives no session until the email is verified", "Asks for TOTP once an identity has it", "Keeps its ports off every network but the one it shares with the exchange (and the front in its namespace)"]
+
+[actors.mail]
+expects = ["Holds every email the local stack sends, and sends nothing on"]
+
 [actors.chrony]
 expects = ["Selects a trusted source from its configured NTP servers", "Reports its error bound truthfully"]
 
@@ -130,3 +136,10 @@ r = ["builder"]
 a = "owner"
 c = ["reviewer"]
 i = ["operator"]
+
+[[activity]]
+name = "Sign up and sign in with a verified email, password and TOTP (local stack)"
+r = ["identity", "mail"]
+a = "builder"
+c = []
+i = ["owner"]
