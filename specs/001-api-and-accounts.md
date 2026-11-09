@@ -1,12 +1,12 @@
 # Spec 1, part 2: the API and accounts
 
-Status: draft for milestone 2, revised 2026-11-09 after review rounds 1 to 9 (Codex 1-8, Claude 9);
-not approved. It details spec 1's "Who uses it", rule 15 (API) and Records 1 (account events). It
-also details Records 3 (replies wait for the bucket; records outage), Records 6 (the identity store
-is rebuilt from the buckets) and Records 7 (clocks). Where this part and `001-crypto-batch-demo.md`
-disagree, that spec wins and this part is fixed. Record format 1 (`001a-record-format-1.md`) fixes
-what the journal holds at milestone 2. Account recovery (a lost second factor), identity events and
-the identity rebuild are spec 2.
+Status: draft for milestone 2, revised 2026-11-09 after review rounds 1 to 10 (Codex 1-8, Claude
+9-10); not approved. It details spec 1's "Who uses it", rule 15 (API) and Records 1 (account
+events). It also details Records 3 (replies wait for the bucket; records outage), Records 6 (the
+identity store is rebuilt from the buckets) and Records 7 (clocks). Where this part and
+`001-crypto-batch-demo.md` disagree, that spec wins and this part is fixed. Record format 1
+(`001a-record-format-1.md`) fixes what the journal holds at milestone 2. Account recovery (a lost
+second factor), identity events and the identity rebuild are spec 2.
 
 Each route and rule below is marked **(built)** when `crates/fbx-api/src/http.rs` on `main` has it
 today, and **(this part builds)** when it does not.
@@ -32,25 +32,29 @@ key-command flow until spec 2 deploys Kratos there. AWS comes with milestone 3.
    `required_aal` is `highest_available` for settings and `whoami`. A **privileged session** is
    a session whose last sign-in is at most 5 minutes old; Kratos's `privileged_session_max_age`
    sets it, and only a privileged session may change a password or remove a factor. A lost TOTP
-   has no self-service path in spec 1 (spec 2 adds recovery). This part builds the proxy and the
-   table.
+   has no self-service path in spec 1 (spec 2 adds recovery). Signing out is Kratos's own logout
+   flow, through the proxy, the same at AAL1 and AAL2; `fbx-api` has no logout route of its own.
+   This part builds the proxy and the table.
 
    | Kratos route through the proxy | Without a session | AAL1 | AAL2 |
    | --- | --- | --- | --- |
    | registration, login, verification flows (`GET` to start or read, `POST` to submit) | yes | yes | yes |
    | `whoami`, logout flow | — | yes | yes |
-   | settings flow, `POST` with `method=totp` adding a factor (`totp_code` set, `totp_unlink` absent) | — | yes, only for an identity that has no TOTP, has never had an AAL2 session, and was created under 15 minutes ago | yes |
+   | settings flow, `POST` with `method=totp` adding a factor (`totp_code` set, `totp_unlink` absent) | — | yes, only for an identity that has no TOTP and has never had an AAL2 session | yes |
    | settings flow, `POST` with `method=webauthn` or `passkey` adding a key | — | — | yes |
-   | settings flow, any other `POST` (password, profile, removing a factor) | — | — | yes, privileged session |
+   | settings flow, any other `POST` (password, profile, removing a factor) | — | — | yes, privileged session; removing the identity's last second factor is refused |
    | settings flow `GET` | — | yes | yes |
    | anything else | — | — | — (404) |
 
    The proxy reads the session with `whoami` and the form fields before forwarding a settings
    submission, and refuses one the table does not allow (403 `aal`). Kratos enforces the same
    levels on its side. `fbx-api` checks `whoami` (`aal`, verified email, active) on every `/v1`
-   request that uses a session. The 15-minute window for an AAL1 TOTP enrolment starts at the
-   identity's creation time as Kratos records it. After it, adding TOTP needs AAL2, which a
-   password-only identity cannot reach, so it must register again.
+   request that uses a session. An identity that has never had an AAL2 session owns nothing yet
+   (no account, no key), so it may add TOTP at AAL1 at any time, whatever its age. Once it has
+   had an AAL2 session, adding a factor needs AAL2. A settings submission that would remove an
+   identity's last second factor (`totp_unlink` set, or a `webauthn` or `passkey` removal, with
+   no other factor left) is refused 403 `aal` and the factor stays, so no identity with an
+   account falls back to password only.
 3. **The proxy.** Kratos's public API is served only under `/auth/` by `fbx-api`, with Kratos's
    `base_url` set to `https://<host>/auth/` and `allowed_return_urls` set to the page's own
    origin. Its admin API listens on a private network that only `fbx-api` reaches. The proxy
@@ -113,8 +117,10 @@ key-command flow until spec 2 deploys Kratos there. AWS comes with milestone 3.
    let through, a region-loss recovery ends every session and suspends every API key that is
    `active` at the recovery point. A key `revoked` at the recovery point stays revoked, since
    `revoked` is final. A key works again only after its account signs in and confirms it
-   (`POST /v1/keys/{id}/confirm`). The recovery notice asks everyone who changed a password or
-   revoked a key near the loss to do it again. This part builds the suspension and the confirm.
+   (`POST /v1/keys/{id}/confirm`). The sweep is keyed to the recovery's generation (API keys,
+   item 1, **suspend**) and runs before the new generation is announced to clients. The recovery
+   notice asks everyone who changed a password or revoked a key near the loss to do it again.
+   This part builds the suspension and the confirm.
 
 ## Events and accounts
 
@@ -145,18 +151,31 @@ key-command flow until spec 2 deploys Kratos there. AWS comes with milestone 3.
      is written `active` in one statement, as `fbx-exchange key create` does (`keys.rs`
      `create_active`), so a failure leaves no row or an active key, never one stuck in
      `creating`. The answer with the secret is sent once. If the answer is lost, the account
-     revokes the key and makes another; the secret is never shown again. In production a key is
-     written `creating` and becomes `active` only when its creation record is in the bucket.
-     That record is spec 2's, so production key creation waits for spec 2.
+     revokes the key and makes another; the secret is never shown again. In production
+     `POST /v1/keys` is refused 403 `environment`: a production key is written `creating` and
+     becomes `active` only when its creation record is in the bucket, that record is spec 2's,
+     and until spec 2 lands no production key is made.
    - **revoke**: `revoked`; it applies to every request not yet admitted (built for the command;
      the page route builds).
    - **suspend** (a region-loss recovery, for every key `active` at the recovery point; a
-     `revoked` key stays revoked): `suspended` (this part builds).
-   - **confirm** (AAL2 session, a key that is `suspended`; any other state is refused): `active`
+     `revoked` key stays revoked): `suspended` (this part builds). The sweep is one statement
+     keyed to the recovery's generation `$gen`: `UPDATE api_key SET state = 'suspended',
+     suspended_for = $gen WHERE state = 'active' AND suspended_for IS DISTINCT FROM $gen`. It
+     runs before the new generation is announced to clients. A restart mid-recovery runs it
+     again, and the `IS DISTINCT FROM` clause keeps it from touching a key already confirmed for
+     this recovery.
+   - **confirm** (AAL2 session, a key that is `suspended`; any other state is refused): `active`,
+     with `suspended_for` kept, so the sweep run again for the same recovery leaves it alone
      (this part builds).
    - **remembered addresses** (this part builds). A key with no ranges remembers each address it
-     is used from, as a `(key, address)` row, unique, up to 64 addresses. A request from a 65th
-     address is refused 403 `address`. A key with ranges remembers none; its ranges decide.
+     is used from, as a `(key, address)` row, unique, up to 64 entries. The row is inserted only
+     after the request is admitted (signature and nonce verified; "Signing a request", item 3),
+     so an unsigned or replayed request from a new address leaves no row. An IPv4 address is
+     remembered as itself; an IPv6 address is remembered as its /64 prefix, and one entry covers
+     that prefix. A request from a 65th address is refused 403 `address`. `GET /v1/keys` lists
+     each key's remembered addresses, and `DELETE /v1/keys/{id}/addresses` (AAL2) clears them,
+     after which the key is served again from new addresses. A key with ranges remembers none;
+     its ranges decide.
 2. **The secret** is 32 random bytes, shown once as 64 lower-case hex, everywhere: the page, the
    key command and the vectors below. It is stored encrypted with AES-256-GCM under its own data
    key with the key id as associated data. The row keeps that data key wrapped by the master key,
@@ -184,9 +203,10 @@ Built, `signing.rs` and `http.rs`, except where marked.
 2. **A request target** must match `^/v1/[a-z0-9/_-]*(\?[a-z0-9_]+=[A-Za-z0-9_-]*(&[a-z0-9_]+=[A-Za-z0-9_-]*)*)?$`,
    with no query key twice. Nothing is percent-encoded, so there is nothing to decode and the
    router sees exactly the signed target. HTTP/1.1 and HTTP/2 are served. A request with both
-   `Content-Length` and `Transfer-Encoding`, `Content-Length` values that disagree, or any
-   `Transfer-Encoding` on a signed request is refused (400 `framing`) before routing. Identical
-   repeated `Content-Length` values are one value, as RFC 9112 section 6.3 allows.
+   `Content-Length` and `Transfer-Encoding`, or any `Transfer-Encoding` on a signed request, is
+   refused (400 `framing`) before routing. `Content-Length` values that disagree are refused 400
+   by the HTTP layer (hyper) with no body, before `fbx-api` sees the request. Identical repeated
+   `Content-Length` values are one value, as RFC 9112 section 6.3 allows.
 3. **Refusals, in this order:** 400 for a bad target or framing. Then 401 for a missing or
    repeated header, a generation that is not the newest, or a timestamp more than 5 seconds from
    the server's clock. Then 401 for an unknown key, or a signature that does not match (compared
@@ -218,9 +238,13 @@ Built, `signing.rs` and `http.rs`, except where marked.
   client address, as a token bucket; over it, 429 `rate`. Requests with an unknown key or a bad
   signature cannot reach the key store faster than this.
 - **Before sign-in** (this part builds): login submissions through the proxy are limited to 10 a
-  minute per client address and 5 a minute per identifier (keyed by an HMAC of the lower-cased
-  identifier). Over either, 429 `rate` without forwarding, the same for an email that exists and
-  one that does not.
+  minute per client address, counting every submission, and 5 a minute per identifier (keyed by
+  an HMAC of the lower-cased identifier), counting failures only: a submission Kratos answers
+  with a sign-in error counts, one it accepts does not. Registration and verification
+  submissions are limited to 10 a minute per client address. Over any of these, 429 `rate`
+  without forwarding, the same for an email that exists and one that does not. The
+  per-identifier count is a failure count, so an attacker who knows an email can still lock it
+  for a minute; the trade-off is in Open.
 
 ## Endpoints
 
@@ -245,11 +269,9 @@ that accepted it. Account and key ids are 32 lowercase hex. A **position** is
 | `PATCH /v1/orders/{id}` | trade | built | `{price, lots, expected, op?}` → `{reply, order, new?}` with `reply` `modified`, `replaced` or `queued` |
 | `DELETE /v1/orders/{id}` | trade | built | `{op?}` → `{reply, order}` with `reply` `cancelled` or `queued` |
 | `DELETE /v1/orders` | trade | built | `{op?}` → `{cancelled: [...], queued: [...]}` |
-| `GET /v1/ops/{op}` | read | this part builds | → `{status: unknown}`, or `{status, answer, watermark, final?}` |
 | `POST /v1/faucet` | trade | built | → `{reply: "done"}`; outside production only (local and certification; rule 16); opens the account first if it is not open |
-| `POST /v1/keys`, `GET /v1/keys`, `DELETE /v1/keys/{id}` | AAL2 session | this part builds | create (`{scope, ranges}` → `{id, secret}`, once), list (`{keys: [{id, scope, ranges, state}]}`), revoke (→ `{done: true}`); and `POST /v1/keys/{id}/confirm` for a suspended key (→ `{done: true}`) |
-| `POST /v1/session/logout` | session | this part builds | sign out → `{done: true}` |
-| `/auth/…` | as the table above | this part builds | Kratos |
+| `POST /v1/keys`, `GET /v1/keys`, `DELETE /v1/keys/{id}` | AAL2 session | this part builds | create (`{scope, ranges}` → `{id, secret}`, once; in production 403 `environment`), list (`{keys: [{id, scope, ranges, state, addresses}]}`, `addresses` the remembered addresses, `[]` for a key with ranges), revoke (→ `{done: true}`); `POST /v1/keys/{id}/confirm` for a suspended key (→ `{done: true}`); and `DELETE /v1/keys/{id}/addresses` clearing the remembered addresses (→ `{done: true}`) |
+| `/auth/…` | as the table above | this part builds | Kratos, its logout flow included |
 
 `reply` is one of `accepted`, `cancelled`, `modified`, `replaced`, `queued`, `done`. A rejected
 request is an error answer (item 5): 409 with `code` = the engine's reject name, as the journal
@@ -269,17 +291,16 @@ names it, and `message`. The reject names are `no_reference`, `collar`, `too_lar
    write whose answer is still waiting when a records outage starts (below) is answered 503
    `records_unavailable_pending`. Its watermark is the last acknowledged position and it has no
    result, so it discloses nothing unacknowledged.
-3. **Operations and lost answers.** A place has its client order id (rule 2). A modify, cancel or
-   cancel-all may carry `op`, a number the client chooses, unique per account. Until the writer
-   journals ops, a request carrying `op` is refused 400 `body`, so no repeat can act twice
-   (built). Once journaled (this part builds), the writer keeps the first answer for each
-   `(account, op)`, so sending it again returns the first answer and changes nothing, as a
-   repeated client order id does. `GET /v1/ops/{op}` answers `unknown` (not yet written), or the
-   first answer with its watermark, and for a queued request its final answer once written. A
-   client that lost an answer, or got `records_unavailable_pending`, sends the same `op` again
-   or asks `/v1/ops/{op}`. Without an `op`, it must not resend a modify or cancel-all blind. A
-   repeated faucet claim is 409 `faucet_used`. A key creation whose answer was lost is revoked
-   and made again.
+3. **Operations and lost answers.** A place has its client order id (rule 2): a repeated place
+   returns the first request's answer and changes nothing. A modify, cancel or cancel-all has
+   no such id yet. The `op` field a client would choose for one is a new record field, and
+   adding a field is a format change under record format 1, section 2, so `op` journaling and
+   `GET /v1/ops/{op}` are deferred to the record format that carries the `op` field. Until then
+   a request carrying `op` is refused 400 `body`, so no repeat can act twice (built). A client
+   that lost a modify, cancel or cancel-all answer, or got `records_unavailable_pending`, reads
+   `GET /v1/orders/open` and its history to learn what happened; it must not resend a modify or
+   cancel-all blind. A repeated faucet claim is 409 `faucet_used`. A key creation whose answer
+   was lost is revoked and made again.
 4. **History** (built, except `fmt`). An account's history is every record whose account is that
    account: its accepts, rejections, modifies, replacements, cancels, cancel-alls, and queued
    requests with their final answers. Also its fills with their fees, fee releases, expiries,
@@ -294,23 +315,24 @@ names it, and `message`. The reject names are `no_reference`, `collar`, `too_lar
    region-loss recovery explains, is 400 `range`. A position off the active chain (a region-loss
    recovery orphaned it) is 409 `off_chain` with `recovery`, the recovery record's position,
    from which the client reads again (rule 15, "Reconciling"). Final answers to queued requests
-   (rule 4) name `queued_at`, their order and their `op`; there is no push in spec 1.
+   (rule 4) name `queued_at` and their order; there is no push in spec 1.
 5. **Errors** are `{"code", "message", "watermark", "generation"}` (built). `code` is an engine
    reject name above (409) or one of the API's own: `target`, `framing`, `body` (a JSON body
    that is not the operation's shape, or a missing query field), `range` (400); `header`,
    `generation`, `timestamp`, `key`, `signature`, `nonce` (401); `scope`, `address`, `aal`,
-   `csrf` (403); `not_found` (404); `off_chain` (409); `rate` (429); `records_unavailable`,
+   `csrf`, `environment` (key creation in production) (403); `not_found` (404); `off_chain`
+   (409); `rate` (429); `records_unavailable`,
    `records_unavailable_pending`, `opening`, `resuming` (the writer is still journaling the
    scheduled times it missed), `clock`, `stopped`, `unavailable` (503).
 
 ## The writer's new operations
 
 The writer (`fbx-server`) gains clock samples and seal-skipped records (format 1 kinds) written by
-the loop (built). It also gains an optional `op` field on the records of modifies, cancels and
-cancel-alls, with each op's first answer kept in its state, as client order ids are (this part
-builds). Adding `op` is a format change under record format 1, section 2, so it lands with the
-format that carries it. Clock samples and seal-skipped records are each their own transaction. The identity kinds and the
-writer's `identity` operation are spec 2's.
+the loop (built). Clock samples and seal-skipped records are each their own transaction. Every
+record this part writes is a kind in record format 1, section 4's table, with that table's fields
+and no other; this part adds no kind and no field. The `op` field and its first-answer state are
+the record format's that carries `op` (Endpoints, item 3). The identity kinds and the writer's
+`identity` operation are spec 2's.
 
 ## The server loop
 
@@ -338,30 +360,43 @@ durations and the synchronised clock for times (built):
    machine, driven by Playwright with a pinned Chromium. Every row of the assurance table is
    checked by a direct request that bypasses the page. A flow submission whose body is not
    `application/json` is refused 400 `body` and nothing reaches Kratos. An AAL1 TOTP enrolment
-   is refused for an identity older than 15 minutes and for one that has had an AAL2 session.
+   is accepted for an identity that has never had an AAL2 session, whatever its age, and refused
+   403 `aal` for one that has had one. A settings submission removing an identity's last second
+   factor is refused 403 `aal` from an AAL2 privileged session, the factor stays, and the next
+   sign-in still reaches AAL2 with it; removing one of two factors is accepted. Signing out at
+   AAL1 and at AAL2 goes through Kratos's logout flow and ends the session.
 2. An account opens once when two first sessions race and when `fbx-api` is killed at each step
    of provisioning; it is usable only after `account_opened` is in the bucket. A faucet claim
    from a key whose account is not open opens it once, then credits it; a second claim that day
    is 409 `faucet_used`.
 3. The two test vectors verify; a request with each refusal (each target and framing rule, a
-   reused nonce sent twice at once and again after a restart, a revocation racing a request, a
-   signature older than the newest generation's start) gets its code; a correct one succeeds.
-   A modify, cancel and cancel-all sent twice with one `op`, including after a new order placed
-   in between, act once and answer the same; `/v1/ops/{op}` reports a queued request's final
-   answer.
+   reused nonce sent twice at once and again after a restart, a signature older than the newest
+   generation's start) gets its code, and a `Content-Length` disagreement gets 400 from the
+   HTTP layer with no body; a correct one succeeds. A modify, cancel or cancel-all carrying
+   `op` is refused 400 `body`. The revocation race is tested by injecting the interleaving: a
+   revocation committed before the admission statement makes the request 401 `nonce` and it
+   acts not at all; one committed after the admission statement leaves the request admitted and
+   acted on, and the next request on that key is 401 `nonce`.
 4. A page-made key outside production is written `active` in one statement: a kill at each step
    leaves no row or an active key, never one stuck in `creating`. A revoked key is refused on
    the next request. A key with no ranges is served from each of its first 64 addresses and
-   refused 403 `address` from the 65th. Production refuses key creation until spec 2. After a
-   region-loss recovery every `active` key is suspended and signs again only after its account
-   confirms it. A key revoked before the recovery point stays revoked and its confirmation is
-   refused.
-5. Every journal line decodes to its typed record under record format 1. No line contains any
-   email, password, TOTP secret or code, IP address or API secret used in the tests.
+   refused 403 `address` from the 65th; a request with a bad signature or a reused nonce from a
+   new address leaves no address row; two IPv6 addresses in one /64 take one entry; `GET
+   /v1/keys` lists the 64; `DELETE /v1/keys/{id}/addresses` clears them and the key is served
+   from a new address again. `POST /v1/keys` in production is 403 `environment` and writes no
+   row. After a region-loss recovery every `active` key is suspended and signs again only after
+   its account confirms it; the sweep run a second time for the same recovery (a restart
+   mid-recovery) leaves a key confirmed in between `active`. A key revoked before the recovery
+   point stays revoked and its confirmation is refused.
+5. Every journal line decodes to its typed record under record format 1. The test collects every
+   email, password, TOTP secret, client address and API secret it used, then compares every
+   string-valued field of every line against that list; none matches. TOTP codes are not
+   searched (a six-digit code is a number any amount could equal).
 6. A failed sign-in's answer is Kratos's own and identical for an email that exists and one that
-   does not. The test shows one code path serves both: the proxy's handling of a login
-   submission has no branch on whether the identifier exists. The before-sign-in limit refuses
-   both the same way.
+   does not. The test shows one code path serves both: a counting double stands in for the
+   Kratos admin client and for the identity tables, and the test asserts zero admin-API calls
+   and zero identity reads on the login path, for a known email and for an unknown one alike.
+   There is no timing test. The before-sign-in limit refuses both the same way.
 7. A history read by one account never returns another account's record, and each entry's
    `fmt` is its record's.
 8. Place, modify, cancel and cancel-all return the watermark of the record each created. No
@@ -379,25 +414,16 @@ durations and the synchronised clock for times (built):
 
 ## Open
 
-- Decision for Rahul, recommended: identity journaling (the capture triggers, the identity and
-  account event kinds, and the identity rebuild drill) moves to spec 2 and its record format.
-  Under format 1 no identity event is journaled, and the identity database is not rebuilt from
-  the journal.
-- Decision for Rahul, recommended: outside production a page-made key is written `active` in one
-  statement, as `fbx-exchange key create` does; production key creation waits for spec 2's
-  journaled creation record.
-- Decision for Rahul, recommended: an account opens on its first AAL2 session or on a key's first
-  faucet claim; the faucet exists outside production (local and certification), not in
-  certification only.
-- Decision for Rahul, recommended: `/v1/balance` returns five decimal strings, BTC in satoshis
-  and USDT in micro-USDT, as record format 1 counts them.
-- Decision for Rahul, recommended: `/v1/markets` keeps its shipped string fields and adds one
-  field, `book_listed`, mirroring the listing's `book`, `tick`, `lot` and `max_lots`.
-- Decision for Rahul, recommended: Kratos runs in the local compose only at milestone 2; the try
-  host keeps the key-command flow until spec 2 deploys Kratos there.
-- Decision for Rahul, recommended: AAL1 TOTP enrolment is allowed only for an identity that has
-  never had an AAL2 session, within 15 minutes of its creation.
-- Decision for Rahul, recommended: a key with no ranges gets at most 64 remembered addresses; the
-  65th is 403 `address`.
-- Decision for Rahul, recommended: the 20 ms median timing test is dropped; the test proves the
-  mechanism, one code path for known and unknown emails.
+- Decision for Rahul, recommended: an identity that has never had an AAL2 session may add TOTP
+  at AAL1 at any time, with no age window, since it owns nothing yet; once it has had an AAL2
+  session, adding a factor needs AAL2, and removing its last second factor is refused.
+- Decision for Rahul, recommended: a key with no ranges remembers at most 64 addresses, a row
+  inserted only after the request is admitted, IPv6 as its /64; the 65th is 403 `address`;
+  `GET /v1/keys` lists them and `DELETE /v1/keys/{id}/addresses` (AAL2) clears them.
+- Decision for Rahul, recommended: `op` journaling and `GET /v1/ops/{op}` are deferred to the
+  record format that carries the `op` field, since adding a field is a format change under
+  format 1, section 2; until then a request carrying `op` stays refused 400 `body`.
+- Decision for Rahul, recommended: the per-identifier sign-in limit (5 a minute) counts failures
+  only, so a user who signs in correctly is never locked by their own traffic. The trade-off: an
+  attacker who knows an email can still lock it for a minute with five failures; the per-address
+  limit (10 a minute) and Kratos's own answer bound what that costs.
