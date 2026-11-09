@@ -512,6 +512,9 @@ impl Inner {
         tokio::spawn(async move {
             let target = format!("/admin/identities/{identity}/sessions");
             loop {
+                let next = tokio::time::Instant::now()
+                    .checked_add(fbx_budget::KRATOS_BOUND)
+                    .unwrap_or_else(tokio::time::Instant::now);
                 let ended = inner
                     .send(Method::DELETE, &inner.kratos.admin, &target, None, None)
                     .await
@@ -522,7 +525,7 @@ impl Inner {
                     inner.tables.unlock(&identity);
                     return;
                 }
-                tokio::time::sleep(fbx_budget::KRATOS_BOUND).await;
+                tokio::time::sleep_until(next).await;
             }
         });
     }
