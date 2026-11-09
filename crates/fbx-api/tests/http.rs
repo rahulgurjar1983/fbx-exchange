@@ -3527,3 +3527,76 @@ async fn an_unadmitted_request_from_a_new_address_leaves_no_row_and_one_64_is_on
         "the refused requests left no row; one /64 is one entry"
     );
 }
+
+#[tokio::test]
+async fn every_key_write_needs_the_session_token_and_the_page_origin_and_every_answer_its_position()
+{
+    let p = page_server(true).await;
+    let (_, id) = p.key("read").await;
+    let token = p.write[0].1.clone();
+    let refusals: Vec<(Vec<(&str, String)>, &str)> = vec![
+        (vec![("origin", ORIGIN.to_owned())], "no token"),
+        (
+            vec![
+                ("x-csrf-token", "00".repeat(32)),
+                ("origin", ORIGIN.to_owned()),
+            ],
+            "a wrong token",
+        ),
+        (vec![("x-csrf-token", token.clone())], "no origin"),
+        (
+            vec![
+                ("x-csrf-token", token.clone()),
+                ("origin", "http://evil.example".to_owned()),
+            ],
+            "another origin",
+        ),
+    ];
+    for (extra, why) in &refusals {
+        for (method, target, body) in [
+            (
+                "POST",
+                "/v1/keys".to_owned(),
+                json!({"scope": "read", "ranges": []}),
+            ),
+            ("DELETE", format!("/v1/keys/{id}"), Value::Null),
+            ("DELETE", format!("/v1/keys/{id}/addresses"), Value::Null),
+        ] {
+            let (status, v, _) =
+                p.s.with_cookie(&p.cookie, method, &target, extra, &body)
+                    .await;
+            assert_eq!(
+                (status, v["code"].as_str()),
+                (403, Some("csrf")),
+                "{method} {target}, {why}: {v}"
+            );
+        }
+    }
+    let listed = p.list().await;
+    assert_eq!(listed.len(), 1, "no refused write made a key: {listed:?}");
+    assert_eq!(listed[0]["state"], "active", "no refused write revoked it");
+    let (status, v, _) =
+        p.s.with_cookie(&p.cookie, "GET", "/v1/keys", &[], &Value::Null)
+            .await;
+    assert_eq!(status, 200);
+    let (made_status, made) = p.make(&json!({"scope": "read", "ranges": []})).await;
+    let (cleared_status, cleared) = p.delete(&format!("/v1/keys/{id}/addresses")).await;
+    let (revoked_status, revoked) = p.delete(&format!("/v1/keys/{id}")).await;
+    for (status, answer, what) in [
+        (status, &v, "a list"),
+        (made_status, &made, "a creation"),
+        (cleared_status, &cleared, "a clear"),
+        (revoked_status, &revoked, "a revocation"),
+    ] {
+        assert_eq!(status, 200, "{what}: {answer}");
+        assert_eq!(
+            answer["generation"].as_str(),
+            Some(p.s.generation.as_str()),
+            "{what}: {answer}"
+        );
+        assert!(
+            answer["watermark"]["seq"].is_u64(),
+            "{what} carries the watermark: {answer}"
+        );
+    }
+}
