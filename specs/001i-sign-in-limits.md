@@ -62,7 +62,7 @@ and advances.
   - A TOTP submission for an identity that is locked out (below) is 429 `rate` and reaches
     nothing, until its sessions are ended, whatever its failure count says.
   - The forwarded submission and its accounting run as their own task, which holds the in-flight
-    slot until Kratos answers or the transport's own `KRATOS_BOUND` ends the call; a client that
+    slot until Kratos answers or the proxy's own `KRATOS_BOUND` on each call to Kratos ends it; a client that
     disconnects or times out does not end it. A call that ends with no answer counts as a
     failure, since Kratos may have checked the guess.
 - **After Kratos answers a login submission**, its in-flight count ends, and:
@@ -82,8 +82,8 @@ and advances.
   - The TOTP failure that brings an identity to 5, whether Kratos's 4000008 or a call with no
     answer, marks it **locked out**: its reserved pending slot becomes the lockout in the same
     step, and Kratos's answer (or 503 `unavailable`) goes back at once. Ending its sessions (`DELETE /admin/identities/{id}/sessions`) runs apart from
-    the request: tried at once, then every `KRATOS_BOUND` until Kratos answers 204; only then does
-    the lockout end. Until then every TOTP submission for that identity is refused, however long
+    the request: tried at once, then every `KRATOS_BOUND` until Kratos answers 204 (or 404: no such
+    identity, so no session); only then does the lockout end. Until then every TOTP submission for that identity is refused, however long
     that takes and whatever happens to the failure count meanwhile.
 - **Registration and verification submissions** (`POST /auth/self-service/registration`,
   `POST /auth/self-service/verification`): 10 per unit and 100 per wide unit, as token buckets
