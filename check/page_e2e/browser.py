@@ -415,7 +415,7 @@ def lost_places(run, page, opened):
         if route.request.method != "POST":
             route.continue_()
             return
-        route.fulfill(status=307, headers={"Location": BASE + "/v1/redirected"})
+        route.fulfill(status=307, headers={"Location": BASE + "/v1/redirected", "Cache-Control": "no-store"})
 
     def trap(route):
         trapped.append(route.request.url)
@@ -443,12 +443,12 @@ def recovery_and_throttling(run, page, opened):
         state["handled"].append((time.monotonic(), "429" if state["throttle"] and not state["off_chain"] else "ok"))
         if state["off_chain"]:
             state["off_chain"] -= 1
-            route.fulfill(status=409, json={"code": "off_chain", "message": "that position is not on the active chain",
+            route.fulfill(status=409, headers={"Cache-Control": "no-store"}, json={"code": "off_chain", "message": "that position is not on the active chain",
                                             "recovery": opened, "watermark": opened, "generation": opened["gen"]})
             return
         if state["throttle"]:
             state["throttle"] -= 1
-            route.fulfill(status=429, json={"code": "rate", "message": "too many requests",
+            route.fulfill(status=429, headers={"Cache-Control": "no-store"}, json={"code": "rate", "message": "too many requests",
                                             "watermark": opened, "generation": opened["gen"]})
             return
         route.continue_()
