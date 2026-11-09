@@ -1,7 +1,7 @@
 # Spec 1, part 2: the API and accounts
 
-Status: draft for milestone 2, revised 2026-11-09 after review rounds 1 to 10 (Codex 1-8, Claude
-9-10); not approved. It details spec 1's "Who uses it", rule 15 (API) and Records 1 (account
+Status: draft for milestone 2, revised 2026-11-09 after review rounds 1 to 11 (Codex 1-8, Claude
+9-11); not approved. It details spec 1's "Who uses it", rule 15 (API) and Records 1 (account
 events). It also details Records 3 (replies wait for the bucket; records outage), Records 6 (the
 identity store is rebuilt from the buckets) and Records 7 (clocks). Where this part and
 `001-crypto-batch-demo.md` disagree, that spec wins and this part is fixed. Record format 1
@@ -27,14 +27,21 @@ key-command flow until spec 2 deploys Kratos there. AWS comes with milestone 3.
    page draws every screen) and covers password, TOTP and passkeys (spec 3 needs passkeys). It
    keeps all its state in PostgreSQL tables. Keycloak brings its own pages, admin console and a
    JVM. v26.2.0 is the newest open-source release; its release page marks it latest.
-2. **Assurance.** An identity has a verified email, a password and TOTP. A session at AAL1
-   (password only) may do only what the table below allows; everything else needs AAL2. Kratos's
-   `required_aal` is `highest_available` for settings and `whoami`. A **privileged session** is
-   a session whose last sign-in is at most 5 minutes old; Kratos's `privileged_session_max_age`
-   sets it, and only a privileged session may change a password or remove a factor. A lost TOTP
-   has no self-service path in spec 1 (spec 2 adds recovery). Signing out is Kratos's own logout
-   flow, through the proxy, the same at AAL1 and AAL2; `fbx-api` has no logout route of its own.
-   This part builds the proxy and the table.
+2. **Assurance.** An identity has a verified email, a password and TOTP. **No session exists
+   until the email address is verified** (this part builds): Kratos's login flow runs with
+   `require_verified_address` on, and registration has no session hook, so a registration
+   answers with no session and the verification flow follows; the first session is a login
+   after the address is verified. A sweep deletes every identity whose address is still
+   unverified one hour after its creation, so an address registered by someone who does not own
+   it is free again within the hour, and no password set at registration survives it. Spec 2's
+   recovery of a lost factor must reset the password and every factor, never one of them. A
+   session at AAL1 (password only) may do only what the table below allows; everything else
+   needs AAL2. Kratos's `required_aal` is `highest_available` for settings and `whoami`. A
+   **privileged session** is a session whose last sign-in is at most 5 minutes old; Kratos's
+   `privileged_session_max_age` sets it, and only a privileged session may change a password or
+   remove a factor. A lost TOTP has no self-service path in spec 1 (spec 2 adds recovery).
+   Signing out is Kratos's own logout flow, through the proxy, the same at AAL1 and AAL2;
+   `fbx-api` has no logout route of its own. This part builds the proxy and the table.
 
    | Kratos route through the proxy | Without a session | AAL1 | AAL2 |
    | --- | --- | --- | --- |
@@ -83,7 +90,9 @@ key-command flow until spec 2 deploys Kratos there. AWS comes with milestone 3.
    `fbx-api` takes the last entry of a request from the load balancer's ranges. A request from
    those ranges with a missing or malformed header is refused 400 `framing`. The header from any
    other peer is ignored. An address is kept in canonical form: IPv4 dotted decimal, IPv6 in RFC
-   5952 form, an IPv4-mapped IPv6 address as its IPv4 address.
+   5952 form, an IPv4-mapped IPv6 address as its IPv4 address. Every limit and every remembered
+   address is keyed by the address unit derived from that canonical address (Limits), not by
+   the address itself (this part builds).
 7. **Where Kratos runs** (this part builds). At milestone 2 Kratos runs only in the local compose
    stack (`deploy/compose.yaml`). The try host keeps spec 1b's key-command flow until spec 2
    deploys Kratos there. The local compose adds:
@@ -115,8 +124,9 @@ key-command flow until spec 2 deploys Kratos there. AWS comes with milestone 3.
 3. **After a region loss** (Records 3). The identity database is not in the journal, so a
    region-loss recovery does not restore it. To bound what a lost or stale identity database can
    let through, a region-loss recovery ends every session and suspends every API key that is
-   `active` at the recovery point. A key `revoked` at the recovery point stays revoked, since
-   `revoked` is final. A key works again only after its account signs in and confirms it
+   `active` at the recovery point, and re-marks for this recovery every key still `suspended`
+   from an earlier one. A key `revoked` at the recovery point stays revoked, since `revoked` is
+   final. A key works again only after its account signs in and confirms it
    (`POST /v1/keys/{id}/confirm`). The sweep is keyed to the recovery's generation (API keys,
    item 1, **suspend**) and runs before the new generation is announced to clients. The recovery
    notice asks everyone who changed a password or revoked a key near the loss to do it again.
@@ -157,25 +167,28 @@ key-command flow until spec 2 deploys Kratos there. AWS comes with milestone 3.
      and until spec 2 lands no production key is made.
    - **revoke**: `revoked`; it applies to every request not yet admitted (built for the command;
      the page route builds).
-   - **suspend** (a region-loss recovery, for every key `active` at the recovery point; a
-     `revoked` key stays revoked): `suspended` (this part builds). The sweep is one statement
-     keyed to the recovery's generation `$gen`: `UPDATE api_key SET state = 'suspended',
-     suspended_for = $gen WHERE state = 'active' AND suspended_for IS DISTINCT FROM $gen`. It
-     runs before the new generation is announced to clients. A restart mid-recovery runs it
-     again, and the `IS DISTINCT FROM` clause keeps it from touching a key already confirmed for
-     this recovery.
+   - **suspend** (a region-loss recovery, for every key `active` at the recovery point and
+     every key still `suspended` from an earlier recovery; a `revoked` key stays revoked):
+     `suspended` (this part builds). The sweep is one statement keyed to the recovery's
+     generation `$gen`: `UPDATE api_key SET state = 'suspended', suspended_for = $gen WHERE
+     state IN ('active', 'suspended') AND suspended_for IS DISTINCT FROM $gen`. It runs before
+     the new generation is announced to clients. A restart mid-recovery runs it again, and the
+     `IS DISTINCT FROM` clause keeps it from touching a key already confirmed for this recovery.
    - **confirm** (AAL2 session, a key that is `suspended`; any other state is refused): `active`,
-     with `suspended_for` kept, so the sweep run again for the same recovery leaves it alone
-     (this part builds).
+     with `suspended_for` set to the current generation, so the sweep run again for the same
+     recovery leaves it alone (this part builds). A confirm after a later recovery is a fresh
+     AAL2 act for that recovery: a key suspended for G1 and never confirmed is re-marked G2 by
+     G2's sweep, a confirm during G2 sets `suspended_for` to G2, and a restart mid-G2 leaves it
+     `active`.
    - **remembered addresses** (this part builds). A key with no ranges remembers each address it
      is used from, as a `(key, address)` row, unique, up to 64 entries. The row is inserted only
      after the request is admitted (signature and nonce verified; "Signing a request", item 3),
-     so an unsigned or replayed request from a new address leaves no row. An IPv4 address is
-     remembered as itself; an IPv6 address is remembered as its /64 prefix, and one entry covers
-     that prefix. A request from a 65th address is refused 403 `address`. `GET /v1/keys` lists
-     each key's remembered addresses, and `DELETE /v1/keys/{id}/addresses` (AAL2) clears them,
-     after which the key is served again from new addresses. A key with ranges remembers none;
-     its ranges decide.
+     so an unsigned or replayed request from a new address leaves no row. An address is
+     remembered as the **address unit** (Limits): an IPv4 address as itself, an IPv6 address as
+     its /64, and one entry covers that /64. A request from a 65th address is refused 403
+     `address`. `GET /v1/keys` lists each key's remembered addresses, and
+     `DELETE /v1/keys/{id}/addresses` (AAL2) clears them, after which the key is served again
+     from new addresses. A key with ranges remembers none; its ranges decide.
 2. **The secret** is 32 random bytes, shown once as 64 lower-case hex, everywhere: the page, the
    key command and the vectors below. It is stored encrypted with AES-256-GCM under its own data
    key with the key id as associated data. The row keeps that data key wrapped by the master key,
@@ -204,9 +217,11 @@ Built, `signing.rs` and `http.rs`, except where marked.
    with no query key twice. Nothing is percent-encoded, so there is nothing to decode and the
    router sees exactly the signed target. HTTP/1.1 and HTTP/2 are served. A request with both
    `Content-Length` and `Transfer-Encoding`, or any `Transfer-Encoding` on a signed request, is
-   refused (400 `framing`) before routing. `Content-Length` values that disagree are refused 400
-   by the HTTP layer (hyper) with no body, before `fbx-api` sees the request. Identical repeated
-   `Content-Length` values are one value, as RFC 9112 section 6.3 allows.
+   refused (400 `framing`) before routing. `Content-Length` values that disagree are an HTTP/1.1
+   case only: the HTTP layer (hyper) answers 400 with no body, before `fbx-api` sees the request.
+   Over HTTP/2 there is no such request to answer; the frame layer resets the stream with
+   `PROTOCOL_ERROR`. Identical repeated `Content-Length` values are one value, as RFC 9112
+   section 6.3 allows.
 3. **Refusals, in this order:** 400 for a bad target or framing. Then 401 for a missing or
    repeated header, a generation that is not the newest, or a timestamp more than 5 seconds from
    the server's clock. Then 401 for an unknown key, or a signature that does not match (compared
@@ -234,17 +249,31 @@ Built, `signing.rs` and `http.rs`, except where marked.
   token bucket in `fbx-api`; over it, 429 `rate`. A restart refills the bucket. It is taken after
   the signature checks and before the nonce is admitted, so a client over its limit costs no
   database write.
-- **Per address, before the key is looked up** (built): 100 signed requests a second from one
-  client address, as a token bucket; over it, 429 `rate`. Requests with an unknown key or a bad
-  signature cannot reach the key store faster than this.
+- **The address unit.** One unit keys every per-address limit and the remembered addresses: an
+  IPv4 address as itself, an IPv6 address as its /64. The before-sign-in limits alone use the
+  IPv6 /48 (an IPv4 address still as itself), since a home or mobile carrier hands out /64s by
+  the thousand and a sign-in attacker rotates through them. Today `http.rs` has two token-bucket
+  maps: `peers`, which `take_peer` keys on the full canonical `IpAddr`, and `rate`, keyed on the
+  account id; both are capped at 100,000 entries with idle entries swept. This part changes the
+  `peers` key to the address unit and leaves `rate` as it is.
+- **Per address, before the key is looked up** (built; the address unit builds): 100 signed
+  requests a second from one address unit, as a token bucket; over it, 429 `rate`. Requests
+  with an unknown key or a bad signature cannot reach the key store faster than this.
 - **Before sign-in** (this part builds): login submissions through the proxy are limited to 10 a
-  minute per client address, counting every submission, and 5 a minute per identifier (keyed by
-  an HMAC of the lower-cased identifier), counting failures only: a submission Kratos answers
-  with a sign-in error counts, one it accepts does not. Registration and verification
-  submissions are limited to 10 a minute per client address. Over any of these, 429 `rate`
-  without forwarding, the same for an email that exists and one that does not. The
-  per-identifier count is a failure count, so an attacker who knows an email can still lock it
-  for a minute; the trade-off is in Open.
+  minute per address unit (IPv6 /48), counting every submission, and 5 a minute per identifier
+  (keyed by an HMAC of the lower-cased identifier), counting failures only. A **failure** is
+  exactly Kratos's credentials-invalid answer, message id 4000006; nothing else counts: not a
+  flow refusal (410 expired flow, 400 CSRF), not a 429 from these limits, not an accepted
+  submission. A failed TOTP code at AAL2 counts the same way, against the session's identity id
+  in place of the identifier. The count is incremented after Kratos answers, so five submissions
+  sent at once all reach Kratos and are all answered, and the sixth is refused; the limit bounds
+  the rate, not the burst. The per-identifier table is a bounded LRU of 10,000 entries, each
+  expiring one minute after its last failure; a full table evicts the least recently failed
+  identifier, which is never one under attack. Registration and verification submissions are
+  limited to 10 a minute per address unit (IPv6 /48). Over any of these, 429 `rate` without
+  forwarding, the same for an email that exists and one that does not. The per-identifier count
+  is a failure count, so an attacker who knows an email can still lock it for a minute; the
+  trade-off is in Open.
 
 ## Endpoints
 
@@ -359,12 +388,17 @@ durations and the synchronised clock for times (built):
 1. Sign-up with email, password and TOTP works through the proxy in a real browser on one
    machine, driven by Playwright with a pinned Chromium. Every row of the assurance table is
    checked by a direct request that bypasses the page. A flow submission whose body is not
-   `application/json` is refused 400 `body` and nothing reaches Kratos. An AAL1 TOTP enrolment
-   is accepted for an identity that has never had an AAL2 session, whatever its age, and refused
-   403 `aal` for one that has had one. A settings submission removing an identity's last second
-   factor is refused 403 `aal` from an AAL2 privileged session, the factor stays, and the next
-   sign-in still reaches AAL2 with it; removing one of two factors is accepted. Signing out at
-   AAL1 and at AAL2 goes through Kratos's logout flow and ends the session.
+   `application/json` is refused 400 `body` and nothing reaches Kratos. A registration answers
+   with no session, and a login before the address is verified gets none; the first session is
+   the login after verification. The squatting case: a registration with a victim's email gets
+   no session; the victim's verification link, used later, verifies nothing anyone holds; one
+   hour after the registration the squatter's identity is gone, and the victim registers that
+   email and signs in. An AAL1 TOTP enrolment is accepted for an identity that has never had an
+   AAL2 session and refused 403 `aal` for one that has had one. A settings submission removing
+   an identity's last second factor is refused 403 `aal` from an AAL2 privileged session, the
+   factor stays, and the next sign-in still reaches AAL2 with it; removing one of two factors is
+   accepted. Signing out at AAL1 and at AAL2 goes through Kratos's logout flow and ends the
+   session.
 2. An account opens once when two first sessions race and when `fbx-api` is killed at each step
    of provisioning; it is usable only after `account_opened` is in the bucket. A faucet claim
    from a key whose account is not open opens it once, then credits it; a second claim that day
@@ -372,11 +406,12 @@ durations and the synchronised clock for times (built):
 3. The two test vectors verify; a request with each refusal (each target and framing rule, a
    reused nonce sent twice at once and again after a restart, a signature older than the newest
    generation's start) gets its code, and a `Content-Length` disagreement gets 400 from the
-   HTTP layer with no body; a correct one succeeds. A modify, cancel or cancel-all carrying
-   `op` is refused 400 `body`. The revocation race is tested by injecting the interleaving: a
-   revocation committed before the admission statement makes the request 401 `nonce` and it
-   acts not at all; one committed after the admission statement leaves the request admitted and
-   acted on, and the next request on that key is 401 `nonce`.
+   HTTP layer with no body over HTTP/1.1 and a stream reset with `PROTOCOL_ERROR` over HTTP/2;
+   a correct one succeeds. A modify, cancel or cancel-all carrying `op` is refused 400 `body`.
+   The revocation race is tested by injecting the interleaving: a revocation committed before
+   the admission statement makes the request 401 `nonce` and it acts not at all; one committed
+   after the admission statement leaves the request admitted and acted on, and the next request
+   on that key is 401 `nonce`.
 4. A page-made key outside production is written `active` in one statement: a kill at each step
    leaves no row or an active key, never one stuck in `creating`. A revoked key is refused on
    the next request. A key with no ranges is served from each of its first 64 addresses and
@@ -386,8 +421,11 @@ durations and the synchronised clock for times (built):
    from a new address again. `POST /v1/keys` in production is 403 `environment` and writes no
    row. After a region-loss recovery every `active` key is suspended and signs again only after
    its account confirms it; the sweep run a second time for the same recovery (a restart
-   mid-recovery) leaves a key confirmed in between `active`. A key revoked before the recovery
-   point stays revoked and its confirmation is refused.
+   mid-recovery) leaves a key confirmed in between `active`. The two-recovery interleaving: a
+   key suspended for G1 and never confirmed is still suspended after recovery G2, its
+   `suspended_for` is G2; its account confirms it during G2; a restart mid-G2 runs G2's sweep
+   again and the key stays `active`. A key revoked before the recovery point stays revoked and
+   its confirmation is refused.
 5. Every journal line decodes to its typed record under record format 1. The test collects every
    email, password, TOTP secret, client address and API secret it used, then compares every
    string-valued field of every line against that list; none matches. TOTP codes are not
@@ -396,7 +434,10 @@ durations and the synchronised clock for times (built):
    does not. The test shows one code path serves both: a counting double stands in for the
    Kratos admin client and for the identity tables, and the test asserts zero admin-API calls
    and zero identity reads on the login path, for a known email and for an unknown one alike.
-   There is no timing test. The before-sign-in limit refuses both the same way.
+   There is no timing test. The before-sign-in limit refuses both the same way. Five wrong
+   passwords for one identifier sent at once all reach Kratos and the sixth is 429 `rate`; an
+   expired flow (410) and a CSRF refusal (400) count nothing; two IPv6 addresses in one /48
+   share a before-sign-in bucket, and two in one /64 share the per-address request bucket.
 7. A history read by one account never returns another account's record, and each entry's
    `fmt` is its record's.
 8. Place, modify, cancel and cancel-all return the watermark of the record each created. No
@@ -419,7 +460,20 @@ durations and the synchronised clock for times (built):
   session, adding a factor needs AAL2, and removing its last second factor is refused.
 - Decision for Rahul, recommended: a key with no ranges remembers at most 64 addresses, a row
   inserted only after the request is admitted, IPv6 as its /64; the 65th is 403 `address`;
-  `GET /v1/keys` lists them and `DELETE /v1/keys/{id}/addresses` (AAL2) clears them.
+  `GET /v1/keys` lists them and `DELETE /v1/keys/{id}/addresses` (AAL2) clears them. The cost:
+  a roaming mobile user, whose carrier hands out a new address or /64 on every cell change, may
+  reach 64 in a day and is then refused until an AAL2 sign-in clears the list. The alternative:
+  each remembered address expires 24 hours after the key was last used from it, so a roaming
+  key never fills and the list bounds concurrent addresses, not addresses ever seen.
+- Decision for Rahul, recommended: one address unit, IPv4 as the address and IPv6 as its /64,
+  keys the per-address request limit and the remembered addresses; the before-sign-in limits
+  use the IPv6 /48. This changes the per-address bucket, which today `take_peer` keys on the
+  full address, so one IPv6 host could today rotate through its /64 for free.
+- Decision for Rahul, recommended: no session until the email address is verified (Kratos's
+  `require_verified_address` on login, no session hook after registration); an identity still
+  unverified one hour after its creation is deleted by a sweep; spec 2's recovery resets the
+  password and every factor. The cost: a new user cannot act until their email arrives, and an
+  email that arrives after the hour sends them back to register.
 - Decision for Rahul, recommended: `op` journaling and `GET /v1/ops/{op}` are deferred to the
   record format that carries the `op` field, since adding a field is a format change under
   format 1, section 2; until then a request carrying `op` stays refused 400 `body`.
