@@ -395,7 +395,7 @@ impl JournalDb {
     ///
     /// # Errors
     ///
-    /// Fails on a database error, a line that is not a record, or a `limit` over 2^53 - 1.
+    /// Fails on a database error, a line that is not a record, or a `limit` over `i64::MAX`.
     pub async fn records_page(&self, first: u64, limit: u64) -> Result<Vec<Record>, IoError> {
         self.statement();
         bounded(async {
