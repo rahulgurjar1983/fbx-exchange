@@ -4021,3 +4021,58 @@ async fn the_start_cannot_serve_until_its_sweep_has_run() {
         .await;
     assert_eq!((status, v["code"].as_str()), (401, Some("nonce")), "{v}");
 }
+
+#[tokio::test]
+async fn once_the_writer_stops_no_key_is_made_revoked_cleared_or_confirmed() {
+    let p = page_server(true).await;
+    let (key, id) = p.key("trade").await;
+    let (status, v) = p.s.call(&key, "GET", "/v1/balance", Value::Null).await;
+    assert_eq!(status, 200, "{v}");
+    connect(&env("FBX_TEST_DATABASE_URL"))
+        .await
+        .execute(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1",
+            &[&p.s.parts.role],
+        )
+        .await
+        .expect("the writer's sessions end");
+    p.s.call(&key, "POST", "/v1/orders", order(1, "buy", 9_900_000, 1))
+        .await;
+    until("a stopped answer", || async {
+        let (status, v) = p.s.call(&key, "GET", "/v1/balance", Value::Null).await;
+        (status == 503 && v["code"] == "stopped").then_some((status, v))
+    })
+    .await;
+    let (status, v) = p.make(&json!({"scope": "read", "ranges": []})).await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (503, Some("stopped")),
+        "no key made: {v}"
+    );
+    for target in [format!("/v1/keys/{id}"), format!("/v1/keys/{id}/addresses")] {
+        let (status, v) = p.delete(&target).await;
+        assert_eq!(
+            (status, v["code"].as_str()),
+            (503, Some("stopped")),
+            "{target}: {v}"
+        );
+    }
+    let (status, v, _) =
+        p.s.with_cookie(
+            &p.cookie,
+            "POST",
+            &format!("/v1/keys/{id}/confirm"),
+            &p.write,
+            &Value::Null,
+        )
+        .await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (503, Some("stopped")),
+        "confirm: {v}"
+    );
+    let listed = p.list().await;
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0]["state"], "active");
+    assert_eq!(listed[0]["addresses"], json!(["127.0.0.1"]));
+}
