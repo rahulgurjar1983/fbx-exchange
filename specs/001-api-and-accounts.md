@@ -154,6 +154,10 @@ key-command flow until spec 2 deploys Kratos there. AWS comes with milestone 3.
      the front in its namespace) join. Kratos binds both its ports to its alias
      `kratos-admin` on `identity-admin`, so nothing on `identity-store` can open them, and nothing publishes them;
    - Mailpit as the mail sink for the code emails, reachable by the developer on loopback;
+   - `selfservice.methods.password.config.haveibeenpwned_enabled: false`: Kratos has no route
+     to the internet, so the breach lookup only waits out its timeout (15 s a registration), and
+     it would send a hash prefix of every new password outside; Kratos's other password checks
+     (at least 8 characters, not like the email) stay;
    - `serve.public.base_url` set to `http://<host>/auth/` and Kratos run with `--dev` (one
      machine, item 5; `https://` and no `--dev` everywhere else), `selfservice.allowed_return_urls`
      set to the page's origin, and the session cookie `HttpOnly`, `SameSite=Lax`, host-only, and
