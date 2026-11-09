@@ -1,7 +1,7 @@
 # Spec 1, part 2: the API and accounts
 
-Status: draft for milestone 2, revised 2026-11-09 after review rounds 1 to 15 (Codex 1-8, Claude
-9-15; round 15 READY); not approved. It details spec 1's "Who uses it", rule 15 (API) and Records 1 (account
+Status: approved by Rahul on 2026-11-09, every Open item as recommended, after review rounds 1 to
+15 (Codex 1-8, Claude 9-15; round 15 READY). It details spec 1's "Who uses it", rule 15 (API) and Records 1 (account
 events). It also details Records 3 (replies wait for the bucket; records outage), Records 6 (the
 identity store is rebuilt from the buckets) and Records 7 (clocks). Where this part and
 `001-crypto-batch-demo.md` disagree, that spec wins and this part is fixed. Record format 1
