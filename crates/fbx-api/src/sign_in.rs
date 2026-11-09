@@ -453,3 +453,35 @@ fn forget(st: &mut State, hash: &[u8; 32]) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn the_eviction_order_holds_no_more_than_the_remembered_cookies() {
+        let tables = Tables::new(
+            Limits {
+                remembered_per_identity: 2,
+                ..Limits::default()
+            },
+            [3; 32],
+        );
+        tables.remember("first", "00000000-0000-4000-8000-000000000001");
+        for n in 0..50 {
+            tables.remember(&format!("c{n}"), "00000000-0000-4000-8000-000000000002");
+        }
+        let st = tables.lock();
+        assert_eq!(
+            st.remembered.len(),
+            3,
+            "one of the first identity's, two of the second's"
+        );
+        assert!(
+            st.order.len() <= st.remembered.len(),
+            "the eviction order keeps {} entries for {} remembered cookies",
+            st.order.len(),
+            st.remembered.len()
+        );
+    }
+}

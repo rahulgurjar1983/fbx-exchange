@@ -45,6 +45,7 @@ struct World {
     next: u64,
     calls: Vec<String>,
     delete_fails: bool,
+    silent_deletes: bool,
     lookup: Lookup,
     silent_logins: bool,
 }
@@ -68,6 +69,7 @@ impl Fake {
                 next: 0,
                 calls: Vec::new(),
                 delete_fails: false,
+                silent_deletes: false,
                 lookup: Lookup::Found,
                 silent_logins: false,
             }),
@@ -172,6 +174,9 @@ impl Fake {
         let path = call.url.path().to_owned();
         self.with(|w| {
             if call.method == Method::DELETE {
+                if w.silent_deletes {
+                    return None;
+                }
                 if w.delete_fails {
                     return Some(reply(StatusCode::INTERNAL_SERVER_ERROR, &json!({}), None));
                 }
@@ -1058,4 +1063,47 @@ fn kratos_states_the_session_lifespan_the_proxy_remembers_identities_for() {
         Some(format!("{hours}h")),
         "session.lifespan in deploy/kratos/kratos.yml"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_delete_kratos_never_answers_is_retried_every_kratos_bound_from_each_start() {
+    let fake = Fake::new(false);
+    let front = Front::new(&fake, Limits::default());
+    let cookie = front.stepped().await;
+    fake.with(|w| w.silent_deletes = true);
+    for _ in 0..5 {
+        assert_eq!(
+            front.totp(HOME, &cookie, "000000").await.status,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    settle().await;
+    let delete = format!("DELETE /admin/identities/{}/sessions", id(2));
+    assert_eq!(fake.count(&delete), 1);
+    for n in 2..5 {
+        tokio::time::advance(fbx_budget::KRATOS_BOUND).await;
+        settle().await;
+        assert_eq!(
+            fake.count(&delete),
+            n,
+            "attempt {n} starts one KRATOS_BOUND after the last"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_totp_submission_with_an_unknown_cookie_still_takes_its_address_token() {
+    let fake = Fake::new(false);
+    let front = Front::new(&fake, Limits::default());
+    for _ in 0..60 {
+        let a = front.totp(HOME, "never-seen", RIGHT_CODE).await;
+        assert_eq!(a.status, StatusCode::UNAUTHORIZED);
+    }
+    let next = front.password(HOME, "two@x.test", "wrong").await;
+    assert_eq!(
+        (next.status, next.code()),
+        (StatusCode::TOO_MANY_REQUESTS, "rate"),
+        "the 61st login submission from the unit"
+    );
+    assert!(fake.calls().is_empty());
 }
