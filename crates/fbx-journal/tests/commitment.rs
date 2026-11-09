@@ -14,6 +14,7 @@ struct Vector {
 
 #[derive(Deserialize)]
 struct State {
+    book: String,
     batch: Pos,
     scheduled_us: u64,
     rule_version: u32,
@@ -93,8 +94,9 @@ fn hex(bytes: &[u8]) -> String {
     })
 }
 
-fn state<'a>(s: &State, rotation: &'a Rotation, orders: &'a [SealedOrder]) -> SealedState<'a> {
+fn state<'a>(s: &'a State, rotation: &'a Rotation, orders: &'a [SealedOrder]) -> SealedState<'a> {
     SealedState {
+        book: &s.book,
         batch: position(s.batch),
         scheduled: UtcMicros::new(s.scheduled_us),
         rule_version: s.rule_version,
@@ -227,6 +229,77 @@ fn shift_batch_seq(o: &mut SealedOrder) {
     let seq = o.batch.seq() + 1;
     o.batch = Position::new(o.batch.generation(), seq);
     o.order.batch = BatchId::new(seq);
+}
+
+#[test]
+fn every_vector_names_the_book_and_changing_it_changes_c() {
+    for v in &vectors() {
+        assert_eq!(v.state.book, "BTC-USDT", "{}", v.name);
+        let rot = rotation(&v.state);
+        let orders: Vec<SealedOrder> = v.state.orders.iter().map(sealed).collect();
+        let base = state(&v.state, &rot, &orders);
+        let c = base.commitment().expect("hashes");
+        for other in ["ETH-USDT", "BTC-USDC", "BTC-USDT-2"] {
+            let changed = SealedState {
+                book: other,
+                ..base
+            };
+            assert_ne!(
+                changed.commitment().expect("hashes"),
+                c,
+                "{}: {other}",
+                v.name
+            );
+        }
+    }
+}
+
+#[test]
+fn the_book_id_follows_the_tag_as_forty_bytes_padded_with_zeros() {
+    let v = vectors().into_iter().next().expect("a vector");
+    let rot = rotation(&v.state);
+    let orders: Vec<SealedOrder> = v.state.orders.iter().map(sealed).collect();
+    let encoded = state(&v.state, &rot, &orders).encode().expect("encodes");
+    assert_eq!(&encoded[..11], b"fbx-seal-v3");
+    let mut book = [0_u8; 40];
+    book[..8].copy_from_slice(b"BTC-USDT");
+    assert_eq!(&encoded[11..51], &book);
+}
+
+#[test]
+fn a_book_id_outside_the_grammar_is_refused() {
+    let v = vectors().into_iter().next().expect("a vector");
+    let rot = rotation(&v.state);
+    let orders: Vec<SealedOrder> = v.state.orders.iter().map(sealed).collect();
+    let forty = "B".repeat(40);
+    let forty_one = "B".repeat(41);
+    for (book, fits) in [
+        ("BTC-USDT", true),
+        ("A1-B2-C3", true),
+        ("0", true),
+        (forty.as_str(), true),
+        (forty_one.as_str(), false),
+        ("", false),
+        ("-", false),
+        ("BTC-USDT\0", false),
+        ("\0BTC-USDT", false),
+        ("btc-usdt", false),
+        ("BTC--USDT", false),
+        ("-BTC-USDT", false),
+        ("BTC-USDT-", false),
+        ("BTC_USDT", false),
+        ("BTC USDT", false),
+        ("BTC\u{2013}USDT", false),
+    ] {
+        let st = SealedState {
+            book,
+            ..state(&v.state, &rot, &orders)
+        };
+        match st.commitment() {
+            Ok(_) => assert!(fits, "{book:?} is outside the grammar"),
+            Err(e) => assert!(!fits && e.is_bad_book(), "{book:?}: {e}"),
+        }
+    }
 }
 
 #[test]

@@ -185,7 +185,7 @@ Price × size settles exactly: a price of p ticks and a size of n lots cost p ×
 ## 7. The commitment `C` (rule 11)
 
 - The tag becomes `fbx-seal-v3`.
-- The book id follows the tag as 40 bytes of ASCII, padded with zero bytes. Every other field keeps its order.
+- The book id follows the tag as 40 bytes of ASCII, padded with zero bytes. Every other field keeps its order. Both encoders refuse an id outside section 3's grammar before encoding, so no two ids pad to the same bytes (a NUL is ASCII).
 - The rule version stays, because no market rule changes.
 - The five published vectors are written again by hand. `check/seal_commitment.py` and the Rust journal must both match them.
 

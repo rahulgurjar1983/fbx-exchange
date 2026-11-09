@@ -6,7 +6,7 @@ use fbx_core::engine::{
 };
 use fbx_core::{AccountId, BatchId, OrderId, Outcome, Price, Seq, Side, curves};
 use fbx_journal::{
-    Asset, Body, Chain, Commitment, Credit, Position, Record, RecordedOutcome, SealedOrder,
+    Asset, BOOK, Body, Chain, Commitment, Credit, Position, Record, RecordedOutcome, SealedOrder,
     SealedState, SkipReason, UtcMicros,
 };
 
@@ -510,6 +510,7 @@ impl Book {
             })
             .collect::<Result<Vec<_>, WriterError>>()?;
         Ok(SealedState {
+            book: BOOK,
             batch,
             scheduled,
             rule_version: RULE_VERSION,

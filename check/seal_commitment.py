@@ -1,11 +1,13 @@
 import copy
 import hashlib
 import json
+import re
 import sys
 from pathlib import Path
 
 VECTORS = Path(__file__).resolve().parent.parent / "crates" / "fbx-journal" / "tests" / "seal_commitment.json"
-TAG = b"fbx-seal-v2"
+TAG = b"fbx-seal-v3"
+BOOK_BYTES = 40
 SIDES = {"buy": b"\x00", "sell": b"\x01"}
 
 
@@ -15,8 +17,19 @@ def position(p):
     return generation + p["seq"].to_bytes(8, "big")
 
 
+class Refused(Exception):
+    pass
+
+
+def book(b):
+    if not isinstance(b, str) or not 1 <= len(b) <= BOOK_BYTES or not re.fullmatch(r"[A-Z0-9]+(-[A-Z0-9]+)*", b):
+        raise Refused(f"book id {b!r} is not 1 to {BOOK_BYTES} characters of A-Z, 0-9 and single hyphens")
+    return b.encode("ascii").ljust(BOOK_BYTES, b"\0")
+
+
 def encode(state):
     out = bytearray(TAG)
+    out += book(state["book"])
     out += position(state["batch"])
     out += state["scheduled_us"].to_bytes(8, "big")
     out += state["rule_version"].to_bytes(4, "big")
@@ -89,6 +102,8 @@ def main():
         print(f"{'PASS' if ok else 'FAIL'} a vector has {what}")
     base = next(v["state"] for v in vectors if len(v["state"]["orders"]) >= 2 and v["state"]["reference"] is not None)
     mutations = {
+        "book id": lambda s: s.update(book="ETH-USDT"),
+        "book id by one letter": lambda s: s.update(book="BTC-USDC"),
         "batch seq": lambda s: s["batch"].update(seq=s["batch"]["seq"] + 1),
         "batch generation": lambda s: s["batch"].update(generation="ee" * 16),
         "scheduled time": lambda s: s.update(scheduled_us=s["scheduled_us"] + 1),
@@ -124,6 +139,22 @@ def main():
     same = commitment(shuffled) == commitment(base)
     fails += not same
     print(f"{'PASS' if same else 'FAIL'} listing the orders in another order leaves C unchanged")
+    for bad in ["", "-", "BTC-USDT\0", "\0BTC-USDT", "btc-usdt", "BTC--USDT", "-BTC-USDT", "BTC-USDT-", "BTC_USDT", "BTC USDT", "BTC\u2013USDT", "B" * 41]:
+        probe = copy.deepcopy(base)
+        probe["book"] = bad
+        try:
+            commitment(probe)
+        except Refused:
+            print(f"PASS book id {bad!r} is refused")
+        else:
+            fails += 1
+            print(f"FAIL book id {bad!r} is refused")
+    for good in ["A1-B2-C3", "0", "B" * 40]:
+        probe = copy.deepcopy(base)
+        probe["book"] = good
+        ok = commitment(probe) != commitment(base)
+        fails += not ok
+        print(f"{'PASS' if ok else 'FAIL'} book id {good!r} is taken and changes C")
     if fails:
         sys.exit(f"{fails} failed")
 

@@ -12,10 +12,10 @@ mod segment;
 mod walk;
 
 pub use chain::Chain;
-pub use commitment::{Commitment, SEAL_TAG, SealedOrder, SealedState};
+pub use commitment::{BOOK_BYTES, Commitment, SEAL_TAG, SealedOrder, SealedState};
 pub use error::{CommitError, JournalError};
 pub use hash::{Checkpoint, RecordHash};
-pub use kinds::{Asset, Credit, RecordedOutcome, reject_name};
+pub use kinds::{Asset, BOOK, Credit, RecordedOutcome, reject_name};
 pub use position::{Generation, Position, UtcMicros};
 pub use record::{Body, MAX_JSON_INT, RECORD_FORMAT, Record, SkipReason};
 pub use segment::{Segment, SegmentKey};

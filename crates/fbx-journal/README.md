@@ -47,7 +47,8 @@ encoding, all integers big-endian:
 
 | Field | Bytes |
 | --- | --- |
-| the tag `fbx-seal-v2` | 11 |
+| the tag `fbx-seal-v3` | 11 |
+| the book id, ASCII, padded with zero bytes | 40 |
 | batch position: generation, then sequence number | 16 + 8 |
 | scheduled seal time, microseconds since 1970-01-01T00:00:00Z | 8 |
 | rule version | 4 |
