@@ -149,14 +149,15 @@ struct AppState {
     opening: Mutex<std::collections::HashSet<String>>,
 }
 
-struct Opening<'a> {
-    set: &'a Mutex<std::collections::HashSet<String>>,
+struct Opening {
+    state: Arc<AppState>,
     identity: String,
 }
 
-impl Drop for Opening<'_> {
+impl Drop for Opening {
     fn drop(&mut self) {
-        self.set
+        self.state
+            .opening
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&self.identity);
@@ -775,7 +776,7 @@ impl AppState {
     }
 
     async fn auth(
-        &self,
+        self: &Arc<Self>,
         method: &Method,
         uri: &Uri,
         headers: &HeaderMap,
@@ -796,7 +797,7 @@ impl AppState {
     }
 
     async fn signed_in(
-        &self,
+        self: &Arc<Self>,
         sessions: &SessionConfig,
         headers: &HeaderMap,
         peer: SocketAddr,
@@ -913,17 +914,21 @@ impl AppState {
     }
 
     async fn account_of(
-        &self,
+        self: &Arc<Self>,
         identity: &str,
         opening: &std::sync::atomic::AtomicBool,
     ) -> Result<AccountId, ApiError> {
-        let store = "the identity store is unavailable";
-        let found = bounded(store, self.keys.account_of(identity)).await?;
-        let (account, open) = match found {
-            Some(row) => row,
-            None => bounded(store, self.keys.account_for(identity)).await?,
-        };
-        if open {
+        let in_flight = self
+            .opening
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(identity);
+        if in_flight {
+            opening.store(true, std::sync::atomic::Ordering::SeqCst);
+            return Err(opening_refusal());
+        }
+        let found = bounded(STORE, self.keys.account_of(identity)).await?;
+        if let Some((account, true)) = found {
             return Ok(account);
         }
         opening.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -935,27 +940,13 @@ impl AppState {
         if !first {
             return Err(opening_refusal());
         }
-        let _held = Opening {
-            set: &self.opening,
+        let held = Opening {
+            state: Arc::clone(self),
             identity: identity.to_owned(),
         };
-        match self.write(Request::OpenAccount(account)).await {
-            Ok(a) if a.status == StatusCode::OK => {}
-            Ok(a) if a.status == StatusCode::CONFLICT && a.body["code"] == "account_exists" => {}
-            Ok(_) => {
-                return Err(ApiError::new(
-                    StatusCode::CONFLICT,
-                    "state",
-                    "the account could not be opened",
-                ));
-            }
-            Err(Fail::Stopped | Fail::Refused(Refusal::Failed(_))) => {
-                return Err(ApiError::stopped());
-            }
-            Err(Fail::Pending | Fail::Refused(_)) => return Err(opening_refusal()),
-        }
-        bounded(store, self.keys.mark_open(identity)).await?;
-        Ok(account)
+        tokio::spawn(open_account(held, found))
+            .await
+            .map_err(|_stopped| ApiError::unavailable("the account opening stopped"))?
     }
 
     async fn signed(
@@ -1111,6 +1102,40 @@ fn take<K: std::hash::Hash + Eq>(
     } else {
         false
     }
+}
+
+const STORE: &str = "the identity store is unavailable";
+
+async fn open_account(
+    held: Opening,
+    found: Option<(AccountId, bool)>,
+) -> Result<AccountId, ApiError> {
+    let state = &held.state;
+    let identity = held.identity.as_str();
+    let (account, open) = match found {
+        Some(row) => row,
+        None => bounded(STORE, state.keys.account_for(identity)).await?,
+    };
+    if open {
+        return Ok(account);
+    }
+    match state.write(Request::OpenAccount(account)).await {
+        Ok(a) if a.status == StatusCode::OK => {}
+        Ok(a) if a.status == StatusCode::CONFLICT && a.body["code"] == "account_exists" => {}
+        Ok(_) => {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "state",
+                "the account could not be opened",
+            ));
+        }
+        Err(Fail::Stopped | Fail::Refused(Refusal::Failed(_))) => {
+            return Err(ApiError::stopped());
+        }
+        Err(Fail::Pending | Fail::Refused(_)) => return Err(opening_refusal()),
+    }
+    bounded(STORE, state.keys.mark_open(identity)).await?;
+    Ok(account)
 }
 
 fn opening_refusal() -> ApiError {
