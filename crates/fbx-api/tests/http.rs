@@ -374,6 +374,7 @@ fn config() -> AppConfig {
         peer_requests_per_second: 100,
         trusted_hop: TrustedHop::Loopback,
         faucet: true,
+        make_keys: true,
         sessions: None,
     }
 }
@@ -3190,4 +3191,339 @@ async fn a_signed_request_on_an_api_key_is_admitted_after_its_identity_is_locked
     );
     let (status, v) = s.call(&key, "GET", "/v1/balance", Value::Null).await;
     assert_eq!(status, 200, "the API key still works: {v}");
+}
+
+fn unhex<const N: usize>(s: &str) -> [u8; N] {
+    let mut out = [0_u8; N];
+    assert_eq!(s.len(), N * 2, "{s}");
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).expect("hex");
+    }
+    out
+}
+
+struct Page {
+    s: Server,
+    cookie: String,
+    write: Vec<(&'static str, String)>,
+}
+
+async fn page_server(make_keys: bool) -> Page {
+    let sessions: Sessions = Arc::default();
+    sessions.lock().expect("sessions").insert(
+        "ory_kratos_session=k1".to_owned(),
+        kratos_session("sess-k1", IDENTITY_X, "aal2", true, true),
+    );
+    sessions.lock().expect("sessions").insert(
+        "ory_kratos_session=k2".to_owned(),
+        kratos_session("sess-k2", IDENTITY_Y, "aal2", true, true),
+    );
+    let kratos = kratos_whoami(Arc::clone(&sessions)).await;
+    let s = serve_with(
+        parts().await,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        AppConfig {
+            requests_per_second: 1_000,
+            make_keys,
+            ..session_config(&kratos, None)
+        },
+    )
+    .await;
+    let cookie = "ory_kratos_session=k1".to_owned();
+    let (status, v, _) = s
+        .with_cookie(&cookie, "GET", "/v1/session", &[], &Value::Null)
+        .await;
+    assert_eq!(status, 200, "{v}");
+    let write = vec![
+        (
+            "x-csrf-token",
+            v["csrf"].as_str().expect("a token").to_owned(),
+        ),
+        ("origin", ORIGIN.to_owned()),
+    ];
+    Page { s, cookie, write }
+}
+
+impl Page {
+    async fn make(&self, body: &Value) -> (u16, Value) {
+        let (status, v, _) = self
+            .s
+            .with_cookie(&self.cookie, "POST", "/v1/keys", &self.write, body)
+            .await;
+        (status, v)
+    }
+
+    async fn key(&self, scope: &str) -> (Key, String) {
+        let (status, v) = self.make(&json!({"scope": scope, "ranges": []})).await;
+        assert_eq!(status, 200, "{v}");
+        let id = v["id"].as_str().expect("an id").to_owned();
+        let secret = v["secret"].as_str().expect("a secret");
+        (
+            Key {
+                id: unhex(&id),
+                secret: unhex(secret),
+            },
+            id,
+        )
+    }
+
+    async fn list(&self) -> Vec<Value> {
+        let (status, v, _) = self
+            .s
+            .with_cookie(&self.cookie, "GET", "/v1/keys", &[], &Value::Null)
+            .await;
+        assert_eq!(status, 200, "{v}");
+        v["keys"].as_array().expect("keys").clone()
+    }
+
+    async fn delete(&self, target: &str) -> (u16, Value) {
+        let (status, v, _) = self
+            .s
+            .with_cookie(&self.cookie, "DELETE", target, &self.write, &Value::Null)
+            .await;
+        (status, v)
+    }
+}
+
+#[tokio::test]
+async fn the_page_makes_lists_and_revokes_its_own_account_keys() {
+    let p = page_server(true).await;
+    let (key, id) = p.key("trade").await;
+    let (status, v) = p.s.call(&key, "GET", "/v1/balance", Value::Null).await;
+    assert_eq!(status, 200, "the page-made key signs: {v}");
+    let listed = p.list().await;
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(
+        (
+            listed[0]["id"].as_str(),
+            listed[0]["scope"].as_str(),
+            listed[0]["state"].as_str(),
+            listed[0]["ranges"].clone(),
+            listed[0]["addresses"].clone()
+        ),
+        (
+            Some(id.as_str()),
+            Some("trade"),
+            Some("active"),
+            json!([]),
+            json!(["127.0.0.1"])
+        ),
+        "{listed:?}"
+    );
+    assert!(
+        listed[0].get("secret").is_none(),
+        "a list never shows a secret"
+    );
+    let (status, v, _) =
+        p.s.with_cookie(
+            "ory_kratos_session=k2",
+            "GET",
+            "/v1/keys",
+            &[],
+            &Value::Null,
+        )
+        .await;
+    assert_eq!(
+        (status, v["keys"].clone()),
+        (200, json!([])),
+        "another account sees none of them"
+    );
+    let (status, other, _) =
+        p.s.with_cookie(
+            "ory_kratos_session=k2",
+            "GET",
+            "/v1/session",
+            &[],
+            &Value::Null,
+        )
+        .await;
+    assert_eq!(status, 200, "{other}");
+    for target in [format!("/v1/keys/{id}"), format!("/v1/keys/{id}/addresses")] {
+        let (status, v, _) =
+            p.s.with_cookie(
+                "ory_kratos_session=k2",
+                "DELETE",
+                &target,
+                &[
+                    (
+                        "x-csrf-token",
+                        other["csrf"].as_str().expect("a token").to_owned(),
+                    ),
+                    ("origin", ORIGIN.to_owned()),
+                ],
+                &Value::Null,
+            )
+            .await;
+        assert_eq!(
+            (status, v["code"].as_str()),
+            (404, Some("not_found")),
+            "another account's {target}: {v}"
+        );
+    }
+    assert_eq!(
+        p.list().await[0]["state"],
+        "active",
+        "another account cannot revoke it"
+    );
+    assert_eq!(
+        p.list().await[0]["addresses"],
+        json!(["127.0.0.1"]),
+        "nor clear its addresses"
+    );
+    let (status, v) = p.delete(&format!("/v1/keys/{}", "0".repeat(32))).await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (404, Some("not_found")),
+        "{v}"
+    );
+    let (status, v) = p.delete(&format!("/v1/keys/{id}")).await;
+    assert_eq!((status, v["done"].clone()), (200, json!(true)), "{v}");
+    let (status, v) = p.s.call(&key, "GET", "/v1/balance", Value::Null).await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (401, Some("nonce")),
+        "a revoked key is refused: {v}"
+    );
+    assert_eq!(p.list().await[0]["state"], "revoked");
+}
+
+#[tokio::test]
+async fn keys_are_made_only_by_a_signed_in_page_with_its_token_and_a_valid_body() {
+    let p = page_server(true).await;
+    let (status, v, _) =
+        p.s.with_cookie(
+            &p.cookie,
+            "POST",
+            "/v1/keys",
+            &[("origin", ORIGIN.to_owned())],
+            &json!({"scope": "read", "ranges": []}),
+        )
+        .await;
+    assert_eq!((status, v["code"].as_str()), (403, Some("csrf")), "{v}");
+    for body in [
+        json!({"scope": "admin", "ranges": []}),
+        json!({"scope": "read"}),
+        json!({"scope": "read", "ranges": ["not-a-range"]}),
+        json!({"scope": "read", "ranges": [], "extra": 1}),
+    ] {
+        let (status, v) = p.make(&body).await;
+        assert_eq!(
+            (status, v["code"].as_str()),
+            (400, Some("body")),
+            "{body}: {v}"
+        );
+    }
+    let (key, _) = p.key("read").await;
+    for (method, target) in [("GET", "/v1/keys"), ("POST", "/v1/keys")] {
+        let (status, v) =
+            p.s.call(&key, method, target, json!({"scope": "read", "ranges": []}))
+                .await;
+        assert_eq!(
+            (status, v["code"].as_str()),
+            (403, Some("scope")),
+            "{method} {target} by a key: {v}"
+        );
+    }
+    assert_eq!(p.list().await.len(), 1, "no key made by a refused request");
+}
+
+#[tokio::test]
+async fn post_v1_keys_in_production_is_403_environment_and_writes_no_row() {
+    let p = page_server(false).await;
+    let (status, v) = p.make(&json!({"scope": "trade", "ranges": []})).await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (403, Some("environment")),
+        "{v}"
+    );
+    assert!(p.list().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_key_without_ranges_is_served_from_its_first_64_address_units_and_no_more() {
+    let p = page_server(true).await;
+    let (key, id) = p.key("read").await;
+    for n in 0..64 {
+        let (status, v) =
+            p.s.call_from(&key, "/v1/balance", &[&format!("198.51.100.{n}")])
+                .await;
+        assert_eq!(status, 200, "address {n}: {v}");
+    }
+    let (status, v) =
+        p.s.call_from(&key, "/v1/balance", &["198.51.100.200"])
+            .await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (403, Some("address")),
+        "the 65th: {v}"
+    );
+    let (status, v) = p.s.call_from(&key, "/v1/balance", &["198.51.100.7"]).await;
+    assert_eq!(status, 200, "a remembered address still works: {v}");
+    let listed = p.list().await;
+    let addresses = listed[0]["addresses"].as_array().expect("addresses");
+    assert_eq!(addresses.len(), 64, "{addresses:?}");
+    assert!(!addresses.contains(&json!("198.51.100.200")));
+    let (status, v) = p.delete(&format!("/v1/keys/{id}/addresses")).await;
+    assert_eq!((status, v["done"].clone()), (200, json!(true)), "{v}");
+    assert_eq!(p.list().await[0]["addresses"], json!([]));
+    let (status, v) =
+        p.s.call_from(&key, "/v1/balance", &["198.51.100.200"])
+            .await;
+    assert_eq!(
+        status, 200,
+        "served from a new address after the clear: {v}"
+    );
+}
+
+#[tokio::test]
+async fn an_unadmitted_request_from_a_new_address_leaves_no_row_and_one_64_is_one_entry() {
+    let p = page_server(true).await;
+    let (key, _) = p.key("read").await;
+    let forged = Key {
+        id: key.id,
+        secret: [7; 32],
+    };
+    let (status, v) =
+        p.s.call_from(&forged, "/v1/balance", &["203.0.113.1"])
+            .await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (401, Some("signature")),
+        "{v}"
+    );
+    let (status, v) =
+        p.s.signed_with(
+            &key,
+            1,
+            "GET",
+            "/v1/balance",
+            &Value::Null,
+            &[("x-forwarded-for", "203.0.113.2".to_owned())],
+        )
+        .await;
+    assert_eq!(status, 200, "{v}");
+    let (status, v) =
+        p.s.signed_with(
+            &key,
+            1,
+            "GET",
+            "/v1/balance",
+            &Value::Null,
+            &[("x-forwarded-for", "203.0.113.3".to_owned())],
+        )
+        .await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (401, Some("nonce")),
+        "a reused nonce: {v}"
+    );
+    for from in ["2001:db8:9:1::1", "2001:db8:9:1::2"] {
+        let (status, v) = p.s.call_from(&key, "/v1/balance", &[from]).await;
+        assert_eq!(status, 200, "{from}: {v}");
+    }
+    assert_eq!(
+        p.list().await[0]["addresses"],
+        json!(["203.0.113.2", "2001:db8:9:1::"]),
+        "the refused requests left no row; one /64 is one entry"
+    );
 }
