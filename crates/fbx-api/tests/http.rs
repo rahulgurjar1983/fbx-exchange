@@ -17,7 +17,7 @@ use fbx_api::signing::{hex, sign};
 use fbx_api::{Clock, ClockHealth, FixedFeed, ManualClock, Quote, ServiceConfig, SystemClock};
 use fbx_core::{AccountId, Price};
 use fbx_io::{JournalDb, SegmentStore, install};
-use fbx_journal::{Chain, Checkpoint, Generation, Record, UtcMicros};
+use fbx_journal::{Body, Chain, Checkpoint, Generation, Record, UtcMicros};
 use fbx_server::Writer;
 use rand::RngExt;
 use serde_json::{Value, json};
@@ -852,6 +852,34 @@ async fn markets_needs_no_key_and_states_the_fee() {
     assert_eq!(v["market"], "BTC/USDT");
     assert_eq!(v["taker_fee_micros"], 4_000);
     assert_eq!(v["seal_interval_ms"], 3_600_000);
+}
+
+#[tokio::test]
+async fn markets_carries_the_journal_listing() {
+    let s = server().await;
+    let (status, body) = s
+        .http
+        .send(s.addr, "GET", "/v1/markets", &[], Vec::new())
+        .await;
+    assert_eq!(status, 200);
+    let v: Value = serde_json::from_slice(&body).expect("json");
+    let at = UtcMicros::new(1_793_836_800_000_000);
+    let (mut chain, _) = Chain::launch(Generation::new(1), at, 1).expect("a launch");
+    let listed = chain
+        .append(at, None, Body::BookListed)
+        .expect("the listing");
+    let line: Value = serde_json::from_str(&listed.to_line().expect("a line")).expect("json");
+    let body = &line["body"];
+    assert_eq!(
+        v["book_listed"],
+        json!({
+            "book": body["book"],
+            "tick": body["tick"],
+            "lot": body["lot"],
+            "max_lots": body["max_lots"],
+        })
+    );
+    assert_eq!(v["book_listed"]["book"], "BTC-USDT");
 }
 
 #[tokio::test]
