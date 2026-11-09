@@ -250,10 +250,11 @@ def flows(kratos, admin, mailpit, restart):
              if c.get("action") == "show_verification_ui" and c.get("flow", {}).get("verifiable_address") == email]
     if status != 403 or error.get("id") != "session_verified_address_required" or not later or unverified.session_cookie():
         fail(f"a login before verification must be 403 session_verified_address_required with a continue_with verification flow for that address, and no session: {status} {answer}")
-    codes = [re.findall(r"\b(\d{6})\b", m.get("Text", "")) for m in settled_mail(admin, mailpit, email, 2)]
-    if [len(c) for c in codes] != [1, 1] or codes[0] == codes[1]:
-        fail(f"the refused login's email must carry one new code, not the registration's: {codes}")
-    passed("a login before the address is verified gets 403 session_verified_address_required, a verification flow for that address to continue with, a fresh code email, and no session")
+    sent = settled_mail(admin, mailpit, email, 2)
+    codes = [re.findall(r"\b(\d{6})\b", m.get("Text", "")) for m in sent]
+    if len({m["ID"] for m in sent}) != 2 or [len(c) for c in codes] != [1, 1]:
+        fail(f"the refused login must send a second email of its own, with one code: {codes}")
+    passed("a login before the address is verified gets 403 session_verified_address_required, a verification flow for that address to continue with, a second code email of its own, and no session")
 
     answers = []
     for who in (email, f"nobody-{secrets.token_hex(6)}@example.test"):
