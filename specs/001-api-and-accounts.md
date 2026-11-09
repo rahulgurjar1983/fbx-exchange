@@ -24,9 +24,10 @@ key-command flow until spec 2 deploys Kratos there. AWS comes with milestone 3.
 ## Identity: Ory Kratos
 
 1. **Kratos v26.2.0** (<https://github.com/ory/kratos/releases/tag/v26.2.0>), Apache-2.0, image
-   `oryd/kratos@sha256:2a13bb8d362c7a7ae33bd7c0f5168aee46921f15c916a06346db91c06dc76643`. Its
-   tables and ours (accounts, keys, key addresses) are the **identity database**, separate from
-   the journal database. Kratos was chosen over Keycloak because it is headless (the exchange's
+   `oryd/kratos@sha256:2a13bb8d362c7a7ae33bd7c0f5168aee46921f15c916a06346db91c06dc76643`.
+   Kratos's tables live in their own database, `kratos`, owned by its own role; ours (accounts,
+   keys, key addresses) live in the `identity` database. Together they are the **identity
+   store**, separate from the journal database, and spec 2's rebuild restores both. Kratos was chosen over Keycloak because it is headless (the exchange's
    page draws every screen) and covers password, TOTP and passkeys (spec 3 needs passkeys). It
    keeps all its state in PostgreSQL tables. Keycloak brings its own pages, admin console and a
    JVM. v26.2.0 is the newest open-source release; its release page marks it latest.
@@ -99,15 +100,19 @@ key-command flow until spec 2 deploys Kratos there. AWS comes with milestone 3.
    credentials.
 3. **The proxy.** Kratos's public API is served only under `/auth/` by `fbx-api`, with Kratos's
    `serve.public.base_url` set to `https://<host>/auth/` (`http://` on one machine, item 5)
-   and `selfservice.allowed_return_urls` set to the page's own origin. Its admin API listens on
-   a private network that only `fbx-api` reaches. The proxy accepts only `application/json`
+   and `selfservice.allowed_return_urls` set to the page's own origin. Kratos binds its public
+   and admin ports to its name on a private network that only `fbx-api` joins (item 7); the
+   front shares `fbx-api`'s network namespace, so it can open them too, as it can the chrony
+   port, and is trusted for that the same way: it runs a fixed config, read-only, with no
+   capabilities. The proxy accepts only `application/json`
    bodies to Kratos flows; any other content type, or a body that is not a JSON object, is
    refused 400 `body` and nothing reaches Kratos. It parses the body, re-serialises it, and
    forwards its own bytes, never the client's. The public answer to a failed sign-in is
    Kratos's own, unchanged. One code path serves an email that exists and one that does not;
    nothing in the proxy branches on whether the email exists.
 4. **Cookies and CSRF.** Kratos's session cookie is `Secure`, `HttpOnly`, `SameSite=Lax` and
-   host-only (Kratos derives `Secure` from the scheme of `serve.public.base_url`, item 5), and
+   host-only (in v26.2.0 Kratos sets `Secure` unless it runs with `--dev`, and only the
+   one-machine stack does, item 5), and
    Kratos guards its own flows with its CSRF token. For `/v1`, the page gets a token from
    `GET /v1/session` (AAL2): `csrf` = lowercase hex HMAC-SHA256(server CSRF key, Kratos session
    id). It is answered with `Cache-Control: no-store` and no CORS headers, so no other origin
@@ -132,18 +137,25 @@ key-command flow until spec 2 deploys Kratos there. AWS comes with milestone 3.
    address is keyed by the address unit derived from that canonical address (Limits), not by
    the address itself (this part builds).
 7. **Where Kratos runs** (this part builds). At milestone 2 Kratos runs only in the local compose
-   stack (`deploy/compose.yaml`). The try host keeps spec 1b's key-command flow until spec 2
-   deploys Kratos there. The local compose adds:
+   stack, through the overlay `deploy/compose.identity.yaml`; the try host runs
+   `deploy/compose.yaml` with its own overlay and never loads this one. It keeps spec 1b's
+   key-command flow until spec 2 deploys Kratos there. `deploy/make-secrets.sh` writes Kratos's
+   secrets on every host, so they sit unused on the try host until then. The overlay adds:
    - a `kratos` service from the pinned image above, hardened as the other services are, with
      its config and identity schema mounted read-only;
-   - a `kratos` database role and database, made by the `databases` job as `fbx_keys` is, and a
-     `kratos-migrate` job that runs `kratos migrate sql` once before `kratos` starts;
-   - a private `identity-admin` network that carries Kratos's admin API; only `kratos` and
-     `exchange` join it, and nothing publishes it;
+   - a `kratos` database role and database, made by a `kratos-database` job in the overlay the
+     way the `databases` job makes `fbx_keys` (so the try host never gets the role), with
+     CONNECT on `kratos` for that role alone, and a `kratos-migrate` job that runs
+     `kratos migrate sql` once before `kratos` starts;
+   - two internal networks, the only ones Kratos joins: `identity-store`, which it shares with
+     PostgreSQL and the mail sink, and `identity-admin`, which only `kratos` and `exchange` (with
+     the front in its namespace) join. Kratos binds both its ports to its name on
+     `identity-admin`, so nothing on `identity-store` can open them, and nothing publishes them;
+   - Mailpit as the mail sink for the code emails, reachable by the developer on loopback;
    - `serve.public.base_url` set to `http://<host>/auth/` and Kratos run with `--dev` (one
      machine, item 5; `https://` and no `--dev` everywhere else), `selfservice.allowed_return_urls`
-     set to the page's origin, and the session cookie `HttpOnly`, `SameSite=Lax`, host-only;
-     Kratos derives `Secure` from the `base_url` scheme (item 4);
+     set to the page's origin, and the session cookie `HttpOnly`, `SameSite=Lax`, host-only, and
+     without `Secure` because of `--dev` (item 4);
    - `selfservice.flows.login.after.password.hooks` holding `require_verified_address`, no
      hook after registration, `selfservice.flows.settings.required_aal: highest_available`,
      `session.whoami.required_aal: highest_available`,
@@ -152,7 +164,7 @@ key-command flow until spec 2 deploys Kratos there. AWS comes with milestone 3.
      `selfservice.flows.verification.use: code`, `selfservice.flows.verification.lifespan: 45m`,
      and `courier.templates.verification_code.valid` pointed at a template that carries the
      code and no link (item 2);
-   - the exchange's `/auth/` proxy pointed at `kratos`'s public port over the default network.
+   - the exchange's `/auth/` proxy pointed at Kratos's public port over `identity-admin`.
 
 ## Personal data and the journal
 
