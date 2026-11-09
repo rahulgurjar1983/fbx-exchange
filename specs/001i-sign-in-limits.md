@@ -194,5 +194,5 @@ All against an in-memory Kratos under a paused clock, except the last.
 
 | Claim | Command | Pass |
 |---|---|---|
-| Done when 1 to 6 | `cargo test --locked -p fbx-api --test auth` | all pass, exit 0 |
-| Done when 7 | first `env=$(check/test_env.sh) && eval "$env"`, then `cargo test --locked -p fbx-api --test http` | all pass, exit 0 |
+| Done when 1 to 6 | `cargo test --locked -p fbx-api --test sign_in --lib` | `20 passed` and `6 passed`, exit 0 |
+| Done when 7 | first `env=$(check/test_env.sh) && eval "$env"`, then `cargo test --locked -p fbx-api --test http -- two_addresses_in_one_64 api_key_is_admitted_after` | `2 passed`, exit 0 |
