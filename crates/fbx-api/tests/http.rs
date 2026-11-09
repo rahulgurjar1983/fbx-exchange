@@ -1274,6 +1274,21 @@ async fn an_accounts_history_query_reads_its_index() {
 }
 
 #[tokio::test]
+async fn an_accounts_opened_query_reads_one_row_of_its_index() {
+    let s = server().await;
+    trader(&s, A).await;
+    let account = format!("{:032x}", A.get());
+    let shown = plan(&s, fbx_api::http::OPENED_SQL, &[&account]).await;
+    assert!(shown.contains("journal_account_seq"), "{shown}");
+    assert!(!shown.contains("journal_kind_seq"), "{shown}");
+    assert!(!shown.contains("Seq Scan"), "{shown}");
+    assert!(
+        !shown.contains("Filter"),
+        "the first index row is the answer, so nothing is read and dropped: {shown}"
+    );
+}
+
+#[tokio::test]
 async fn a_key_store_failure_is_answered_without_its_details() {
     let s = server().await;
     let a = trader(&s, A).await;

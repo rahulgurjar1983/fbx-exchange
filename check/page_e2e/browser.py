@@ -156,12 +156,17 @@ class Run:
         self.browser = browser
         self.seller = seller
         self.requests = []
+        self.times = []
         self.answers = []
+
+    def record(self, request):
+        self.requests.append(request)
+        self.times.append(time.monotonic())
 
     def context(self):
         ctx = self.browser.new_context(base_url=BASE)
         ctx.add_init_script(FORCE_IDS)
-        ctx.on("request", lambda r: self.requests.append(r))
+        ctx.on("request", self.record)
         ctx.on("response", lambda r: self.answers.append(r))
         page = ctx.new_page()
         page.set_default_timeout(WAIT_MS)
@@ -274,17 +279,22 @@ def main_flow(run):
     expect(page.get_by_text(re.compile(r"a seal every \d+ seconds?"))).to_be_visible()
     passed("sign up, the emailed code, sign in at AAL1 and TOTP enrolment lead to Trading, the secret shown as text only")
 
-    page.get_by_role("button", name="Sign out").click()
-    heading(page, "Sign in")
+    page.goto("/app.css")
+    other = ctx.new_page()
+    other.goto("/")
+    heading(other, "Trading")
+    other.get_by_role("button", name="Sign out").click()
+    heading(other, "Sign in")
+    other.close()
     if page.request.get("/v1/balance").status != 401:
         fail("after sign out the browser's session still reads /v1/balance")
     page.go_back()
+    heading(page, "Sign in")
     if page.get_by_text("USDT available").count():
         fail("after sign out the back button shows account data")
-    page.goto("/")
     sign_in(page, email, password)
     step = second_factor(page, secret, step)
-    passed("sign out ends the session (the page shows Sign in, /v1/balance is 401, back shows no account data); password and TOTP sign in again")
+    passed("sign out ends the session (the page shows Sign in, /v1/balance is 401, and going back to a Trading page left before the sign out shows Sign in, no account data); password and TOTP sign in again")
 
     page.get_by_role("button", name="Claim faucet").click()
     expect(page.get_by_label("USDT available")).to_have_text("10000.000000")
@@ -292,12 +302,14 @@ def main_flow(run):
     place(page, "buy", "95000.00", "0.0001")
     row = open_rows(page, "95000.00")
     expect(row).to_have_count(1)
+    held = next(o for o in page.request.get("/v1/orders/open").json()["orders"] if o["price"] == 9_500_000)
+    expect(row).to_contain_text(f"seq {held['seq']}")
     expect(page.get_by_label("USDT reserved")).not_to_have_text("0.000000")
     row.get_by_role("button", name="Cancel").click()
     expect(open_rows(page, "95000.00")).to_have_count(0)
     expect(page.get_by_label("USDT reserved")).to_have_text("0.000000")
     expect(page.get_by_label("USDT available")).to_have_text("10000.000000")
-    passed("the faucet credits 10,000 USDT and 0.1 BTC; a GTC buy shows under open orders in the open batch and its cancel releases its reserve")
+    passed("the faucet credits 10,000 USDT and 0.1 BTC; a GTC buy shows under open orders with its seq, and its cancel releases its reserve")
 
     status, v = signed(run.seller, "POST", "/v1/orders",
                        {"client_id": 1, "side": "sell", "price": 10_000_000, "lots": 1, "tif": "gtc"})
@@ -345,10 +357,16 @@ def lost_places(run, page, opened):
     place(page, "buy", "95000.00", "0.0001")
     expect(status_line(page)).to_contain_text("outcome unknown")
     expect(page.get_by_role("button", name="Retry")).to_be_visible()
+    posts = len(bodies(run, "POST", "/v1/orders"))
+    place(page, "buy", "96000.00", "0.0001")
+    expect(status_line(page)).to_contain_text("still unknown")
+    if len(bodies(run, "POST", "/v1/orders")) != posts:
+        fail("a new order was sent while an earlier place's outcome was unknown")
     page.unroute("**/v1/orders")
     sent = bodies(run, "POST", "/v1/orders")
     first = sent[-1]["client_id"]
-    page.get_by_role("button", name="Retry").click()
+    with page.expect_response(lambda r: r.url == BASE + "/v1/orders" and r.request.method == "POST"):
+        page.get_by_role("button", name="Retry").click()
     sent = bodies(run, "POST", "/v1/orders")
     if sent[-1] != sent[-2]:
         fail(f"the retry did not resend the same order and client id: {sent[-2]} then {sent[-1]}")
@@ -358,7 +376,7 @@ def lost_places(run, page, opened):
     rows = open_rows(page, "95000.00")
     expect(rows).to_have_count(1)
     expect(rows).to_contain_text(str(order))
-    passed("a place whose answer is lost shows outcome unknown; its retry resends the same client id, the exchange answers with the first order, and open orders hold it once")
+    passed("a place whose answer is lost shows outcome unknown and blocks a new order until it is known; its retry resends the same client id, the exchange answers with the first order, and open orders hold it once")
 
     page.route("**/v1/orders", drop)
     status, v = signed(run.seller, "POST", "/v1/orders",
@@ -394,6 +412,77 @@ def lost_places(run, page, opened):
         fail("the page sent a client id its history already holds")
     expect(open_rows(page, "95000.00")).to_have_count(1)
     passed("a drawn client id the history already holds is drawn again; the new order and the old both show")
+
+    def redirect(route):
+        if route.request.method != "POST":
+            route.continue_()
+            return
+        route.fulfill(status=307, headers={"Location": "http://evil.example/steal"})
+
+    page.route("**/v1/orders", redirect)
+    place(page, "buy", "93000.00", "0.0001")
+    expect(status_line(page)).to_contain_text("outcome unknown")
+    expect(page.get_by_role("button", name="Retry")).to_be_visible()
+    page.unroute("**/v1/orders")
+    if any(not r.url.startswith(BASE + "/") for r in run.requests):
+        fail("the page followed a redirect off its origin")
+    with page.expect_response(lambda r: r.url == BASE + "/v1/orders" and r.request.method == "POST"):
+        page.get_by_role("button", name="Retry").click()
+    expect(open_rows(page, "93000.00")).to_have_count(1)
+    passed("a write answered with a redirect to another origin is not followed; it is outcome unknown, and its retry places it")
+
+
+def recovery_and_throttling(run, page, opened):
+    state = {"off_chain": 1, "throttle": 0}
+
+    def gate(route):
+        if state["off_chain"]:
+            state["off_chain"] -= 1
+            route.fulfill(status=409, json={"code": "off_chain", "message": "that position is not on the active chain",
+                                            "recovery": opened, "watermark": opened, "generation": opened["gen"]})
+            return
+        if state["throttle"]:
+            state["throttle"] -= 1
+            route.fulfill(status=429, json={"code": "rate", "message": "too many requests",
+                                            "watermark": opened, "generation": opened["gen"]})
+            return
+        route.continue_()
+
+    start = len(run.requests)
+    page.route(HISTORY, gate)
+    expect(status_line(page)).to_contain_text("records were recovered after an outage")
+    deadline = time.monotonic() + 30
+    while True:
+        after = [r.url.removeprefix(BASE) for r in run.requests[start:] if r.url.startswith(BASE + "/v1/")]
+        cut = next((i for i, u in enumerate(after) if u.startswith("/v1/history")), None)
+        tail = after[cut + 1:] if cut is not None else []
+        restart = [u for u in tail if not u.startswith("/v1/markets")][:4]
+        if len(restart) == 4:
+            break
+        if time.monotonic() > deadline:
+            fail(f"after an off_chain answer the page did not read again: {after[:10]}")
+        page.wait_for_timeout(100)
+    want = ["/v1/session", "/v1/balance", "/v1/orders/open", f"/v1/history?from_gen={opened['gen']}&from_seq={opened['seq']}"]
+    if restart != want:
+        fail(f"after an off_chain answer the page read {restart}, not the session, balance, open orders and history from opened")
+    passed("an off_chain history answer makes the page read its session, balance, open orders and history from opened again")
+
+    state["throttle"] = 2
+    first = len(run.requests)
+    deadline = time.monotonic() + 60
+    while True:
+        seen = [(t, r.url) for r, t in zip(run.requests[first:], run.times[first:]) if r.url.startswith(BASE + "/v1/history")]
+        if len(seen) >= 3:
+            break
+        if time.monotonic() > deadline:
+            fail("the page stopped reading history after a 429")
+        page.wait_for_timeout(100)
+    gaps = [seen[1][0] - seen[0][0], seen[2][0] - seen[1][0]]
+    if gaps[0] < 1.9 or gaps[1] < 3.9:
+        fail(f"after 429s the page read history again {gaps[0]:.2f} s and {gaps[1]:.2f} s later, not after doubled waits of 2 s and 4 s")
+    expect(page.locator("#connection")).not_to_contain_text("too many requests")
+    page.unroute(HISTORY)
+    passed("a 429 on history doubles the polling interval each time (2 s, then 4 s) until a whole refresh succeeds")
 
 
 def refusals(run, page):
@@ -627,11 +716,12 @@ def main():
     if status != 200:
         fail(f"the second account's faucet claim answered {status}: {v}")
     with sync_playwright() as p:
-        browser = p.chromium.launch()
+        browser = p.chromium.launch(ignore_default_args=["--disable-back-forward-cache"])
         run = Run(browser, seller)
         ctx, page, email, password, secret, step, opened = main_flow(run)
         refusals(run, page)
         lost_places(run, page, opened)
+        recovery_and_throttling(run, page, opened)
         csrf(run, page)
         history_markup(run, page)
         amounts(page)
@@ -645,4 +735,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as e:
+        fail(f"{type(e).__name__}: {e}")
