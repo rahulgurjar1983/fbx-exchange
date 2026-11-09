@@ -84,9 +84,9 @@ key-command flow until spec 2 deploys Kratos there. AWS comes with milestone 3.
    | settings flow, any other `POST` (password, profile, removing a factor) | — | — | yes, privileged session; removing the identity's last second factor is refused |
    | anything else | — | — | — (404) |
 
-   The proxy calls `whoami` before forwarding any request that is not part of a login or
-   logout flow (a registration or verification flow may carry no session; the table allows
-   those without one). For a settings submission it also reads the form fields, and refuses one
+   The proxy calls `whoami` before forwarding a `whoami`, settings read or settings
+   submission, and never for a registration, login, verification or logout flow (the table
+   allows those in every state, so a session would change nothing). For a settings submission it also reads the form fields, and refuses one
    the table does not allow (403 `aal`). Kratos picks the settings strategy from the fields as
    well as from `method`, and matches field names without regard to case, so a submission must
    name `method` as `password`, `profile` or `totp` and carry only `csrf_token`, `method` and
