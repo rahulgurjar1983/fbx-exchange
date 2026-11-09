@@ -1,7 +1,7 @@
 # Spec 1, part 2: the API and accounts
 
-Status: draft for milestone 2, revised 2026-11-09 after review rounds 1 to 14 (Codex 1-8, Claude
-9-14); not approved. It details spec 1's "Who uses it", rule 15 (API) and Records 1 (account
+Status: draft for milestone 2, revised 2026-11-09 after review rounds 1 to 15 (Codex 1-8, Claude
+9-15; round 15 READY); not approved. It details spec 1's "Who uses it", rule 15 (API) and Records 1 (account
 events). It also details Records 3 (replies wait for the bucket; records outage), Records 6 (the
 identity store is rebuilt from the buckets) and Records 7 (clocks). Where this part and
 `001-crypto-batch-demo.md` disagree, that spec wins and this part is fixed. Record format 1
@@ -48,8 +48,7 @@ key-command flow until spec 2 deploys Kratos there. AWS comes with milestone 3.
    by someone who does not own it is free again within the hour, and no password set at
    registration survives it. An unverified identity can own no account and no key: an account
    needs an AAL2 session, which needs a verified address, and a key needs an account; the sweep
-   removes Kratos rows and nothing else. Spec 2's recovery of a lost factor must reset the
-   password and every factor, never one of them.
+   removes Kratos rows and nothing else.
 
    **Sign-up, in order:** register → verify the address with the code → login (AAL1) →
    settings flow adds TOTP → login again with `?aal=aal2` (AAL2). A session at AAL1 (password
@@ -354,7 +353,7 @@ key, or an AAL2 session (whose writes carry `X-CSRF-Token`, Identity item 4).
 | `DELETE /v1/orders/{id}` | trade | built | `{}` → `{reply, order}` with `reply` `cancelled` or `queued` |
 | `DELETE /v1/orders` | trade | built | `{}` → `{cancelled: [...], queued: [...]}` |
 | `POST /v1/faucet` | trade | built | → `{reply: "done"}`; outside production only (local and certification; rule 16); opens the account first if it is not open |
-| `POST /v1/keys`, `GET /v1/keys`, `DELETE /v1/keys/{id}` | AAL2 session | this part builds | create (`{scope, ranges}` → `{id, secret}`, once; in production 403 `environment`), list (`{keys: [{id, scope, ranges, state, addresses}]}`, `addresses` the remembered addresses, `[]` for a key with ranges), revoke (→ `{done: true}`); `POST /v1/keys/{id}/confirm` for a suspended key (→ `{done: true}`); and `DELETE /v1/keys/{id}/addresses` clearing the remembered addresses (→ `{done: true}`) |
+| `POST /v1/keys`, `GET /v1/keys`, `DELETE /v1/keys/{id}` | AAL2 session | this part builds | create (`{scope, ranges}` → `{id, secret}`, once; in production 403 `environment`), list (`{keys: [{id, scope, ranges, state, addresses}]}`, `addresses` the remembered addresses, `[]` for a key with ranges), revoke (→ `{done: true}`); `POST /v1/keys/{id}/confirm` for a suspended key (→ `{done: true}`; any other state 409 `state`); and `DELETE /v1/keys/{id}/addresses` clearing the remembered addresses (→ `{done: true}`) |
 | `/auth/…` | as the table above | this part builds | Kratos, its logout flow included |
 
 `reply` is one of `accepted`, `cancelled`, `modified`, `replaced`, `queued`, `done`. A rejected
