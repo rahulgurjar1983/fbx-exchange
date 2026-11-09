@@ -309,6 +309,24 @@ async fn get_markets(addr: SocketAddr) -> Option<u16> {
     text.split_whitespace().nth(1)?.parse().ok()
 }
 
+async fn markets_answer(addr: SocketAddr) -> Option<(u16, String)> {
+    let mut stream = tokio::net::TcpStream::connect(addr).await.ok()?;
+    stream
+        .write_all(b"GET /v1/markets HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .ok()?;
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).await.ok()?;
+    let text = String::from_utf8_lossy(&answer);
+    let status = text.split_whitespace().nth(1)?.parse().ok()?;
+    let body = text.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+    let code = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v["code"].as_str().map(str::to_owned))
+        .unwrap_or_default();
+    Some((status, code))
+}
+
 impl Exchange {
     async fn start_again(&mut self, tracking: &str) {
         tokio::time::sleep(LEASE_GONE).await;
@@ -349,9 +367,14 @@ impl Exchange {
 
     async fn serving(&mut self) {
         for _ in 0..300 {
-            if let Some(status) = get_markets(self.addr).await {
-                assert_eq!(status, 200, "the markets route answers");
-                return;
+            if let Some((status, code)) = markets_answer(self.addr).await {
+                if status == 200 {
+                    return;
+                }
+                assert!(
+                    status == 503 && matches!(code.as_str(), "records_unavailable" | "resuming"),
+                    "the markets route answers 200, or 503 while a start archives what an earlier writer left or journals the seals it missed: {status} {code}"
+                );
             }
             if let Ok(Some(exit)) = self.child.try_wait() {
                 panic!("the binary exited: {exit}");

@@ -77,6 +77,18 @@ collaborator already has; the uv tarball and the Python packages are checked aga
 and `main`'s target is kept apart. A runner user of its own, or a fresh runner per job, would close
 it (Open item 3).
 
+## 5. What the first fleet runs found
+
+The fleet's boxes are slower than GitHub's, and two races hidden by speed showed:
+- The Compose stack's PostgreSQL health check passed against the image's first-boot init server
+  (spec 1g, carried here so this pull request's own smoke can pass).
+- The binary tests' `serving()` helper required the first answer from `/v1/markets` to be 200. A
+  restart after a killed writer starts in a records outage until it archives what that writer
+  left (spec 1 Records 3), and journals the seals it missed, so a slower box answers 503
+  `records_unavailable` or `resuming` first. The helper now waits through those two codes for up
+  to 30 s and fails on any other answer. This changes a test's wait, not a claim: the server's
+  behaviour is the spec's.
+
 ## Done when
 
 1. `python3 check/ci_jobs.py` passes on this repo's workflows and `python3 check/ci_jobs_selftest.py`
