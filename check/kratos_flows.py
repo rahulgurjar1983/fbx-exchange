@@ -1,4 +1,5 @@
 import base64
+import calendar
 import hashlib
 import hmac
 import http.cookiejar
@@ -157,15 +158,22 @@ def check_pins(config):
             fail(f"{name} runs {services[name]['image']}, not the spec's {KRATOS}")
     if services["mailpit"]["image"] != MAILPIT:
         fail(f"mailpit runs {services['mailpit']['image']}, not {MAILPIT}")
-    admin = config["networks"]["identity-admin"]
-    if admin.get("internal") is not True:
-        fail("the identity-admin network is not internal")
-    members = sorted(n for n, s in services.items() if "identity-admin" in (s.get("networks") or {}))
-    if members != ["exchange", "kratos"]:
-        fail(f"identity-admin is joined by {members}, not exactly exchange and kratos")
+    kratos_networks = sorted(services["kratos"].get("networks") or {})
+    if kratos_networks != ["identity-admin", "identity-store"]:
+        fail(f"Kratos joins {kratos_networks}, not exactly identity-admin and identity-store")
+    for name in kratos_networks:
+        if config["networks"][name].get("internal") is not True:
+            fail(f"the {name} network is not internal")
+    if services["kratos"].get("network_mode"):
+        fail("Kratos shares another service's network namespace")
+    joined = {n for n, s in services.items() if "identity-admin" in (s.get("networks") or {})}
+    members = sorted(joined | {n for n, s in services.items()
+                               if (s.get("network_mode") or "").removeprefix("service:") in joined})
+    if members != ["exchange", "front", "kratos"]:
+        fail(f"identity-admin is reached by {members}, not exactly kratos, exchange and the front in its namespace")
     if services["kratos"].get("ports"):
         fail("the stack publishes a Kratos port")
-    passed("Kratos v26.2.0 and Mailpit run by digest; identity-admin is internal, joined only by kratos and exchange, and publishes nothing")
+    passed("Kratos v26.2.0 and Mailpit run by digest; Kratos joins only the internal identity-admin and identity-store networks, identity-admin is reached only by kratos, exchange and the front in its namespace, and no Kratos port is published")
 
 
 def compose(project, env, *args, check=True, timeout=600):
@@ -181,7 +189,7 @@ def port(project, env, service, inner):
     return int(m.group(1))
 
 
-def flows(kratos, mailpit):
+def flows(kratos, mailpit, restart):
     email = f"victim-{secrets.token_hex(6)}@example.test"
     password = secrets.token_urlsafe(18)
 
@@ -208,7 +216,10 @@ def flows(kratos, mailpit):
              if c.get("action") == "show_verification_ui" and c.get("flow", {}).get("verifiable_address") == email]
     if status != 403 or error.get("id") != "session_verified_address_required" or not later or unverified.session_cookie():
         fail(f"a login before verification must be 403 session_verified_address_required with a continue_with verification flow for that address, and no session: {status} {answer}")
-    passed("a login before the address is verified gets 403 session_verified_address_required, a verification flow for that address to continue with, and no session")
+    sent = wait_mail(mailpit, email, 2)
+    if len(sent) != 2:
+        fail(f"the refused login must send exactly one more verification email, saw {len(sent)} in all")
+    passed("a login before the address is verified gets 403 session_verified_address_required, a verification flow for that address to continue with, a fresh code email, and no session")
 
     answers = []
     for who in (email, f"nobody-{secrets.token_hex(6)}@example.test"):
@@ -223,16 +234,18 @@ def flows(kratos, mailpit):
     passed("a wrong password for that identity answers 4000006, the same as for an unknown email but for per-flow ids and times")
 
     flow = start(c, "verification")
-    lifespan = time.mktime(time.strptime(flow["expires_at"][:19], "%Y-%m-%dT%H:%M:%S")) - \
-        time.mktime(time.strptime(flow["issued_at"][:19], "%Y-%m-%dT%H:%M:%S"))
+    lifespan = calendar.timegm(time.strptime(flow["expires_at"][:19], "%Y-%m-%dT%H:%M:%S")) - \
+        calendar.timegm(time.strptime(flow["issued_at"][:19], "%Y-%m-%dT%H:%M:%S"))
     if abs(lifespan - 45 * 60) > 1:
         fail(f"a verification flow lives {lifespan} s, not 45 minutes")
-    time.sleep(3)
-    before = len(mails(mailpit, email))
+    seen = {m["ID"] for m in mails(mailpit, email)}
     status, answer = submit(c, "verification", flow, {"method": "code", "email": email})
     if status != 200 or answer.get("state") != "sent_email":
         fail(f"asking for a verification code answered {status} {answer}")
-    code = re.search(r"\b(\d{6})\b", wait_mail(mailpit, email, before + 1)[-1]["Text"]).group(1)
+    new = [m for m in wait_mail(mailpit, email, len(seen) + 1) if m["ID"] not in seen]
+    if len(new) != 1:
+        fail(f"asking for a code must send exactly one email, saw {len(new)}")
+    code = re.search(r"\b(\d{6})\b", new[0]["Text"]).group(1)
     status, answer = submit(c, "verification", answer, {"method": "code", "code": code})
     if status != 200 or answer.get("state") != "passed_challenge":
         fail(f"the code did not verify the address: {status} state={answer.get('state')} messages={answer.get('ui', {}).get('messages')} mails={len(mails(mailpit, email))}")
@@ -246,9 +259,9 @@ def flows(kratos, mailpit):
     if len(cookie) != 1:
         fail(f"the login set {len(cookie)} session cookies")
     attrs = {a.strip().split("=", 1)[0].lower(): a.strip() for a in cookie[0].split(";")[1:]}
-    if "httponly" not in attrs or attrs.get("samesite", "").lower() != "samesite=lax" or "domain" in attrs:
-        fail(f"the session cookie must be HttpOnly, SameSite=Lax and host-only: {cookie[0]}")
-    passed("the first session is the login after verification: AAL1, its cookie HttpOnly, SameSite=Lax and host-only")
+    if "httponly" not in attrs or attrs.get("samesite", "").lower() != "samesite=lax" or "domain" in attrs or "secure" in attrs:
+        fail(f"the session cookie must be HttpOnly, SameSite=Lax, host-only, and without Secure on one machine (--dev): {cookie[0]}")
+    passed("the first session is the login after verification: AAL1, its cookie HttpOnly, SameSite=Lax, host-only, and without Secure on one machine (--dev)")
 
     status, answer = c.call("GET", "/sessions/whoami")
     if status != 200 or answer["authenticator_assurance_level"] != "aal1":
@@ -295,6 +308,12 @@ def flows(kratos, mailpit):
         fail(f"after the TOTP login whoami must be AAL2: {status} {answer}")
     passed("login with ?aal=aal2 and the TOTP code makes the session AAL2")
 
+    restart()
+    status, answer = c.call("GET", "/sessions/whoami")
+    if status != 200 or answer["authenticator_assurance_level"] != "aal2":
+        fail(f"after Kratos restarts, the session must still be AAL2, so its cookie was signed with the stack's secret: {status} {answer}")
+    passed("after Kratos restarts, the AAL2 session still holds: its cookie is signed with the stack's own secret, not a per-process one")
+
     status, answer = c.call("GET", "/self-service/logout/browser")
     if status != 200 or not answer.get("logout_token"):
         fail(f"starting a logout answered {status} {answer}")
@@ -305,6 +324,15 @@ def flows(kratos, mailpit):
     if status != 401:
         fail(f"after logout whoami answered {status}")
     passed("Kratos's logout flow ends the session")
+
+
+def kratos_database_is_private(project, env):
+    sql = ("CREATE ROLE fbx_probe NOLOGIN; SELECT has_database_privilege('kratos', 'kratos', 'CONNECT'), "
+           "has_database_privilege('fbx_probe', 'kratos', 'CONNECT'); DROP ROLE fbx_probe;")
+    r = compose(project, env, "exec", "-T", "postgres", "psql", "-q", "-U", "postgres", "-tA", "-v", "ON_ERROR_STOP=1", "-c", sql, check=False)
+    if r.returncode != 0 or r.stdout.split() != ["t|f"]:
+        fail(f"CONNECT on the kratos database must be the kratos role's alone: {r.stdout!r} {r.stderr!r}")
+    passed("only the kratos role may connect to the kratos database")
 
 
 def admin_is_private(project, env, image):
@@ -320,6 +348,18 @@ def admin_is_private(project, env, image):
     if member.returncode != 0:
         fail(f"a container on identity-admin cannot open kratos-admin:4434, so the refusal above proves nothing: {member.stderr}")
     passed("on identity-admin Kratos's admin port opens; from postgres, on Kratos's store network, it does not")
+
+
+def ready(kratos):
+    for _ in range(120):
+        try:
+            with urllib.request.urlopen(f"{kratos}/health/ready", timeout=5) as resp:
+                if resp.status == 200:
+                    return
+        except OSError:
+            pass
+        time.sleep(0.5)
+    fail("Kratos was not ready in 60 s")
 
 
 def main():
@@ -341,20 +381,19 @@ def main():
                 fail(f"the identity stack did not come up: {r.stderr[-2000:]}\n{logs[-4000:]}")
             kratos = f"http://127.0.0.1:{port(project, env, 'kratos', 4433)}"
             mailpit = f"http://127.0.0.1:{port(project, env, 'mailpit', 8025)}"
-            for _ in range(120):
-                try:
-                    with urllib.request.urlopen(f"{kratos}/health/ready", timeout=5) as resp:
-                        if resp.status == 200:
-                            break
-                except OSError:
-                    pass
-                time.sleep(0.5)
-            else:
-                fail("Kratos was not ready in 60 s")
+            ready(kratos)
             admin_is_private(project, env, config["services"]["postgres"]["image"])
-            flows(kratos, mailpit)
+            kratos_database_is_private(project, env)
+
+            def restart():
+                compose(project, env, "restart", "kratos")
+                ready(kratos)
+
+            flows(kratos, mailpit, restart)
         finally:
-            compose(project, env, "down", "-v", "--remove-orphans", "--timeout", "5", check=False)
+            down = compose(project, env, "down", "-v", "--remove-orphans", "--timeout", "5", check=False)
+        if down.returncode != 0:
+            fail(f"the identity stack was not taken down: {down.stderr[-2000:]}")
 
 
 if __name__ == "__main__":
