@@ -1,7 +1,7 @@
 use std::fmt;
 use std::time::Duration;
 
-use fbx_budget::{Op, Threshold};
+use fbx_budget::Threshold;
 use fbx_core::engine::{Answer, Engine, Place};
 use fbx_core::{AccountId, Lots, OrderId, Price};
 use fbx_io::{Archiver, JournalDb, SegmentStore};
@@ -180,9 +180,9 @@ impl Writer {
                 book.launched(launch.time);
                 (None, chain, book)
             } else {
-                let (chain, book) = replay(&records, async || {
+                let (chain, book) = replay(&records, async |op| {
                     check(&mut db, Threshold::Unit).await?;
-                    db.note(Op::ReplayChunk);
+                    db.note(op);
                     Ok(())
                 })
                 .await?;

@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use fbx_budget::REPLAY_CHUNK;
+use fbx_budget::{Op, REPLAY_CHUNK};
 use fbx_core::engine::{Fills, Place, QueuedRequest};
 use fbx_core::{AccountId, OrderId, Price};
 use fbx_journal::{Body, Chain, Record, RecordedOutcome};
@@ -19,7 +19,7 @@ use crate::writer::{RULE_VERSION, Request};
 /// never cleared again (spec 1 Records 4).
 pub(crate) async fn replay(
     records: &[Record],
-    pace: impl AsyncFnMut() -> Result<(), WriterError>,
+    pace: impl AsyncFnMut(Op) -> Result<(), WriterError>,
 ) -> Result<(Chain, Book), WriterError> {
     let first = records
         .first()
@@ -48,20 +48,25 @@ pub(crate) async fn replay(
 /// the launch; a restart from a snapshot (spec 1 Records 6) starts here.
 ///
 /// The work runs in chunks of at most [`REPLAY_CHUNK`] records, each ending at a transaction
-/// boundary; `pace` runs before the first record and before every chunk after it, so the
-/// caller can check its lease between chunks (spec 1e).
+/// boundary; `pace` runs with [`Op::ReplayChunk`] before the first record and before every
+/// chunk after it, and with [`Op::Decode`] before a snapshot record of the current encoding,
+/// whose replay encodes and hashes the whole book again, so the caller can check its lease
+/// before each (spec 1e).
 pub(crate) async fn replay_after(
     mut chain: Chain,
     mut book: Book,
     records: &[Record],
-    mut pace: impl AsyncFnMut() -> Result<(), WriterError>,
+    mut pace: impl AsyncFnMut(Op) -> Result<(), WriterError>,
 ) -> Result<(Chain, Book), WriterError> {
     let mut i = 0_usize;
     let mut in_chunk = REPLAY_CHUNK;
     while let Some(r) = records.get(i) {
         if in_chunk >= REPLAY_CHUNK {
-            pace().await?;
+            pace(Op::ReplayChunk).await?;
             in_chunk = 0;
+        }
+        if matches!(r.body, Body::Snapshot { format, .. } if format == snapshot::FORMAT) {
+            pace(Op::Decode).await?;
         }
         let rest = records.get(i.saturating_add(1)..).unwrap_or_default();
         let tx = again(&mut book, &chain, r, rest).map_err(|e| {

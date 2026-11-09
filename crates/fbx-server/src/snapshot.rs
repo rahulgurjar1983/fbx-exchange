@@ -93,11 +93,13 @@ async fn load(
     let Some(bytes) = store.snapshot(covers).await? else {
         return Ok(Err("the object is missing".to_owned()));
     };
+    crate::writer::check(db, Threshold::Unit).await?;
+    db.note(Op::Decode);
+    crate::writer::check(db, Threshold::Unit).await?;
+    db.note(Op::Decode);
     if digest(&bytes) != named {
         return Ok(Err("the object's digest is not the one named".to_owned()));
     }
-    crate::writer::check(db, Threshold::Unit).await?;
-    db.note(Op::Decode);
     let object = match encoding3::decode(&bytes) {
         Ok(object) => object,
         Err(why) => return Ok(Err(why)),
@@ -113,9 +115,9 @@ async fn load(
         return Ok(Err(why));
     }
     let after: &[Record] = records.get(1..).unwrap_or_default();
-    let (chain, book) = replay_after(Chain::resume(head), book, after, async || {
+    let (chain, book) = replay_after(Chain::resume(head), book, after, async |op| {
         crate::writer::check(db, Threshold::Unit).await?;
-        db.note(Op::ReplayChunk);
+        db.note(op);
         Ok(())
     })
     .await?;
