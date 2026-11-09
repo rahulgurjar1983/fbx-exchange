@@ -921,7 +921,9 @@ impl AppState {
                     "the account could not be opened",
                 ));
             }
-            Err(Fail::Stopped) => return Err(ApiError::stopped()),
+            Err(Fail::Stopped | Fail::Refused(Refusal::Failed(_))) => {
+                return Err(ApiError::stopped());
+            }
             Err(Fail::Pending | Fail::Refused(_)) => return Err(opening_refusal()),
         }
         bounded(store, self.keys.mark_open(identity)).await?;
