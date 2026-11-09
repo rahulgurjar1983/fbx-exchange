@@ -249,8 +249,11 @@ fn sessions(public: reqwest::Url) -> Result<SessionConfig, String> {
                         .to_owned(),
                 );
             }
-            let key = csrf_key("FBX_CSRF_PREVIOUS_KEY_FILE")?;
-            (until > now).then_some((key, until))
+            if until <= now {
+                None
+            } else {
+                Some((csrf_key("FBX_CSRF_PREVIOUS_KEY_FILE")?, until))
+            }
         }
         _ => {
             return Err(
