@@ -36,6 +36,14 @@ services:
         ALTER DATABASE kratos OWNER TO kratos;
         REVOKE CONNECT, TEMPORARY ON DATABASE kratos FROM PUBLIC;
         GRANT CONNECT, TEMPORARY ON DATABASE kratos TO kratos;
+        DO \$$\$$ DECLARE extra text; BEGIN
+          SELECT string_agg(rolname, ', ' ORDER BY rolname) INTO extra FROM pg_roles
+           WHERE NOT rolsuper AND rolname <> 'kratos'
+             AND (has_database_privilege(oid, 'kratos', 'CONNECT') OR has_database_privilege(oid, 'kratos', 'TEMPORARY'));
+          IF extra IS NOT NULL THEN
+            RAISE EXCEPTION 'roles other than kratos hold rights on the kratos database: %', extra;
+          END IF;
+        END \$$\$$;
         SQL
 
   kratos-migrate:
@@ -79,8 +87,8 @@ services:
     environment:
       MP_DATABASE: /tmp/mailpit.db
     networks:
-      default: {}
       identity-store: {}
+      mail: {}
     ports:
       - "127.0.0.1:${FBX_MAIL_PORT-8025}:8025"
     restart: unless-stopped
@@ -92,6 +100,7 @@ services:
       identity-admin: {}
 
 networks:
+  mail: {}
   identity-store:
     internal: true
   identity-admin:
