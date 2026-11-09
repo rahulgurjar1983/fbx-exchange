@@ -2331,3 +2331,181 @@ async fn provisioning_cut_at_each_step_opens_the_account_once() {
         assert_eq!(state, "open", "{cookie}");
     }
 }
+
+async fn row_state(s: &Server, identity: &str) -> Option<String> {
+    connect(&s.parts.identity_admin)
+        .await
+        .query_opt(
+            "SELECT state FROM account WHERE identity = $1",
+            &[&identity],
+        )
+        .await
+        .expect("a query")
+        .map(|r| r.get(0))
+}
+
+async fn until_session(s: &Server, cookie: &str) -> Value {
+    for _ in 0..120 {
+        let (status, v, _) = s
+            .with_cookie(cookie, "GET", "/v1/session", &[], &Value::Null)
+            .await;
+        if status == 200 {
+            return v;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    panic!("the session never opened its account");
+}
+
+#[tokio::test]
+async fn a_first_session_while_the_bucket_is_cut_answers_opening_and_opens_once_it_is_back() {
+    let sessions: Sessions = Arc::default();
+    sessions.lock().expect("sessions").insert(
+        "ory_kratos_session=z".to_owned(),
+        kratos_session("sz", IDENTITY_X, "aal2", true, true),
+    );
+    let s = session_server(&sessions, None).await;
+    s.parts.cut.cut();
+    for target in ["/v1/session", "/v1/balance"] {
+        let (status, v, _) = s
+            .with_cookie("ory_kratos_session=z", "GET", target, &[], &Value::Null)
+            .await;
+        assert_eq!(
+            (status, v["code"].as_str()),
+            (503, Some("opening")),
+            "{target}: {v}"
+        );
+    }
+    assert_eq!(row_state(&s, IDENTITY_X).await.as_deref(), Some("opening"));
+    s.parts.cut.mend();
+    let v = until_session(&s, "ory_kratos_session=z").await;
+    let account = v["account"].as_str().expect("an account").to_owned();
+    assert_eq!(s.opened(&account).await, 1);
+    assert_eq!(row_state(&s, IDENTITY_X).await.as_deref(), Some("open"));
+}
+
+#[tokio::test]
+async fn an_account_already_journaled_is_not_used_before_its_record_is_in_the_bucket() {
+    let sessions: Sessions = Arc::default();
+    sessions.lock().expect("sessions").insert(
+        "ory_kratos_session=j".to_owned(),
+        kratos_session("sj", IDENTITY_Y, "aal2", true, true),
+    );
+    let s = Arc::new(session_server(&sessions, None).await);
+    let account = AccountId::new(0x3333);
+    let want = format!("{account:032x}", account = account.get());
+    s.parts.cut.cut();
+    let opener = Arc::clone(&s);
+    let opening = tokio::spawn(async move { opener.app.open_account(account).await });
+    for _ in 0..100 {
+        if s.opened(&want).await == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        s.opened(&want).await,
+        1,
+        "the open is journaled, not yet archived"
+    );
+    connect(&s.parts.identity_admin)
+        .await
+        .execute(
+            "INSERT INTO account (identity, account, state) VALUES ($1, $2, 'opening')",
+            &[&IDENTITY_Y, &account.get().to_be_bytes().as_slice()],
+        )
+        .await
+        .expect("a row cut after the open");
+    let (status, v, _) = s
+        .with_cookie(
+            "ory_kratos_session=j",
+            "GET",
+            "/v1/session",
+            &[],
+            &Value::Null,
+        )
+        .await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (503, Some("opening")),
+        "account_exists must wait for the record to reach the bucket: {v}"
+    );
+    assert_eq!(row_state(&s, IDENTITY_Y).await.as_deref(), Some("opening"));
+    let _ = opening.await;
+    s.parts.cut.mend();
+    let v = until_session(&s, "ory_kratos_session=j").await;
+    assert_eq!(v["account"].as_str(), Some(want.as_str()));
+    assert_eq!(s.opened(&want).await, 1, "still opened once");
+}
+
+#[tokio::test]
+async fn a_kratos_answer_that_is_not_a_session_is_unavailable_not_signed_out() {
+    let sessions: Sessions = Arc::default();
+    sessions.lock().expect("sessions").insert(
+        "ory_kratos_session=odd".to_owned(),
+        (200, json!({"unexpected": true})),
+    );
+    let s = session_server(&sessions, None).await;
+    let (status, v, _) = s
+        .with_cookie(
+            "ory_kratos_session=odd",
+            "GET",
+            "/v1/session",
+            &[],
+            &Value::Null,
+        )
+        .await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (503, Some("unavailable")),
+        "{v}"
+    );
+}
+
+#[tokio::test]
+async fn cookie_requests_meet_the_address_limit_before_kratos_is_asked() {
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&asked);
+    let app = axum::Router::new().route(
+        "/sessions/whoami",
+        axum::routing::get(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            async {
+                (
+                    axum::http::StatusCode::UNAUTHORIZED,
+                    axum::Json(json!({"error": {"code": 401}})),
+                )
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port");
+    let kratos = format!("http://{}/", listener.local_addr().expect("an address"));
+    tokio::spawn(async move { axum::serve(listener, app).await.expect("serves") });
+    let s = serve_with(
+        parts().await,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        session_config(&kratos, None),
+    )
+    .await;
+    let mut limited = 0;
+    let sent = 300;
+    for n in 0..sent {
+        let target = if n % 2 == 0 {
+            "/v1/balance"
+        } else {
+            "/v1/session"
+        };
+        let (status, v, _) = s.with_cookie("x=1", "GET", target, &[], &Value::Null).await;
+        if status == 429 {
+            assert_eq!(v["code"], "rate", "{v}");
+            limited += 1;
+        }
+    }
+    assert!(limited > 0, "one address over its limit is refused 429");
+    assert!(
+        asked.load(Ordering::SeqCst) < sent - limited + 1,
+        "a refused request never reached Kratos"
+    );
+}
