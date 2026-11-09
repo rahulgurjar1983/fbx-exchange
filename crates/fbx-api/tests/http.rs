@@ -2892,12 +2892,48 @@ async fn a_second_first_session_answers_opening_at_once_while_the_first_is_held_
 
 #[tokio::test]
 async fn a_retry_after_the_sign_in_bound_sends_no_second_open() {
-    let sessions: Sessions = Arc::default();
-    sessions.lock().expect("sessions").insert(
-        "ory_kratos_session=t".to_owned(),
-        kratos_session("st", IDENTITY_Y, "aal2", true, true),
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let app = axum::Router::new().route(
+        "/sessions/whoami",
+        axum::routing::get(move || {
+            let first = counted.fetch_add(1, Ordering::SeqCst) == 0;
+            async move {
+                if first {
+                    tokio::time::sleep(
+                        fbx_budget::KRATOS_BOUND.saturating_sub(Duration::from_secs(1)),
+                    )
+                    .await;
+                }
+                let (_, body) = kratos_session("st", IDENTITY_Y, "aal2", true, true);
+                (axum::http::StatusCode::OK, axum::Json(body))
+            }
+        }),
     );
-    let s = session_server(&sessions, None).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port");
+    let kratos = format!("http://{}/", listener.local_addr().expect("an address"));
+    tokio::spawn(async move { axum::serve(listener, app).await.expect("serves") });
+    let s = serve_with(
+        parts().await,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        session_config(&kratos, None),
+    )
+    .await;
+    let journal = connect(&s.parts.journal_admin).await;
+    for _ in 0..200 {
+        let head: i64 = journal
+            .query_one("SELECT coalesce(max(seq), 0) FROM journal", &[])
+            .await
+            .expect("the head")
+            .get(0);
+        let (_, markets) = s.call_unsigned("GET", "/v1/markets").await;
+        if markets["watermark"]["seq"].as_i64() == Some(head) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     s.parts.cut.cut();
     let (status, v, _) = s
         .with_cookie(
@@ -2923,6 +2959,6 @@ async fn a_retry_after_the_sign_in_bound_sends_no_second_open() {
     assert_eq!((status, v["code"].as_str()), (503, Some("opening")), "{v}");
     assert!(
         took < Duration::from_secs(1),
-        "the first open is still in flight, so the retry answers at once: {took:?}"
+        "the first open outlived its request and is still in flight, so the retry answers at once: {took:?}"
     );
 }
