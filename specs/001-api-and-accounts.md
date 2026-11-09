@@ -571,6 +571,14 @@ durations and the synchronised clock for times (built):
 
 ## Open
 
+- Decision for Rahul, recommended: key-store writes (a key made, revoked, cleared or confirmed,
+  and the recovery's sweep) are fenced by the writer's lease only when they start, not at
+  commit, because the identity database and the journal are separate (issue #73). A server
+  that loses its lease in the middle of such a write during a region-loss recovery could commit
+  it after the new generation's sweep. Recommended until the recovery tooling exists
+  (milestone 3): the recovery procedure confirms every old-region server is down before the new
+  region starts, and #73 then fences the key store with its own copy of the generation chain.
+
 - Decision for Rahul, recommended: an identity that has never had an AAL2 session may add TOTP
   at AAL1 at any time, with no age window, since it owns nothing yet; once it has had an AAL2
   session, adding a factor needs AAL2.
