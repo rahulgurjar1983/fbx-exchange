@@ -29,7 +29,36 @@ PLANTS = {
     "an action pinned to a tag": GOOD.replace(f"@{PIN}", "@v6"),
     "a second job on a hosted runner": GOOD + "  smoke:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: true\n",
     "no jobs": "on: pull_request\n",
+    "setup-python in other case": GOOD + f"      - uses: actions/Setup-Python@{PIN}\n",
+    "rust-cache in other case": GOOD + f"      - uses: swatinem/rust-cache@{PIN}\n",
+    "another cache action": GOOD + f"      - uses: mozilla-actions/sccache-action@{PIN}\n",
+    "a docker image by tag": GOOD + "      - uses: docker://alpine:3.20\n",
 }
+
+COMPOSITE_GOOD = f"""
+runs:
+  using: composite
+  steps:
+    - uses: actions/checkout@{PIN}
+"""
+
+COMPOSITE_PLANTS = {
+    "a composite action using setup-python": COMPOSITE_GOOD + f"    - uses: actions/setup-python@{PIN}\n",
+    "a composite action using a cache": COMPOSITE_GOOD + f"    - uses: actions/cache@{PIN}\n",
+}
+
+
+def run_tree(workflow, composite, yaml_suffix, tmp):
+    root = Path(tmp) / "tree"
+    if root.exists():
+        import shutil
+        shutil.rmtree(root)
+    (root / ".github" / "workflows").mkdir(parents=True)
+    (root / ".github" / "workflows" / f"ci.{yaml_suffix}").write_text(workflow)
+    if composite is not None:
+        (root / ".github" / "actions" / "tools").mkdir(parents=True)
+        (root / ".github" / "actions" / "tools" / "action.yml").write_text(composite)
+    return subprocess.run([sys.executable, "-I", str(CHECK), "--root", str(root)], capture_output=True, text=True)
 
 
 def run(text, tmp, name):
@@ -50,9 +79,23 @@ def main():
             if r.returncode == 0:
                 fails += 1
                 print(f"FAIL {what} is taken")
+        good_tree = run_tree(GOOD + "      - uses: docker://alpine@sha256:" + "a" * 64 + "\n      - uses: ./.github/actions/tools\n", COMPOSITE_GOOD, "yml", tmp)
+        if good_tree.returncode != 0:
+            fails += 1
+            print(f"FAIL a fleet tree with a pinned image and a clean composite action is refused: {good_tree.stdout}{good_tree.stderr}")
+        hidden = run_tree(GOOD.replace("[self-hosted, fbx-heavy]", "ubuntu-24.04"), None, "yaml", tmp)
+        if hidden.returncode == 0:
+            fails += 1
+            print("FAIL a hosted job in a .yaml workflow is taken")
+        for what, text in COMPOSITE_PLANTS.items():
+            r = run_tree(GOOD, text, "yml", tmp)
+            if r.returncode == 0:
+                fails += 1
+                print(f"FAIL {what} is taken")
     if fails:
         sys.exit(f"{fails} failed")
-    print(f"PASS: the CI job check refuses {len(PLANTS)} planted workflows and passes a fleet one")
+    total = len(PLANTS) + len(COMPOSITE_PLANTS) + 1
+    print(f"PASS: the CI job check refuses {total} planted workflows and actions and passes two fleet trees")
 
 
 if __name__ == "__main__":
