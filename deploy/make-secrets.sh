@@ -23,6 +23,7 @@ writer=$(openssl rand -hex 24)
 kratos=$(openssl rand -hex 24)
 printf '%s\n' "$writer" > "$tmp/writer_password"
 openssl rand -hex 32 > "$tmp/master_key"
+openssl rand -hex 32 > "$tmp/csrf_key"
 printf 'POSTGRES_PASSWORD=%s\n' "$pg" > "$tmp/postgres.env"
 printf 'POSTGRES_PASSWORD=%s\nFBX_KEYS_PASSWORD=%s\n' "$pg" "$keys" > "$tmp/databases.env"
 printf 'MINIO_ROOT_PASSWORD=%s\n' "$minio" > "$tmp/minio.env"
