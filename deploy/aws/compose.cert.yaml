@@ -1,0 +1,62 @@
+services:
+  minio:
+    image: ${FBX_MINIO_IMAGE:?FBX_MINIO_IMAGE must name the minio image by digest}
+    build: !reset null
+  storage:
+    image: ${FBX_MINIO_IMAGE:?FBX_MINIO_IMAGE must name the minio image by digest}
+    pull_policy: missing
+  chrony:
+    image: ${FBX_CHRONY_IMAGE:?FBX_CHRONY_IMAGE must name the chrony image by digest}
+    build: !reset null
+    profiles: ["local-clock"]
+  install:
+    image: ${FBX_EXCHANGE_IMAGE:?FBX_EXCHANGE_IMAGE must name the exchange image by digest}
+    build: !reset null
+  net:
+    image: ${FBX_FRONT_IMAGE:?FBX_FRONT_IMAGE must name the front image by digest}
+    entrypoint: ["sleep", "infinity"]
+    user: "65532:65532"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    networks: [default, clock]
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "80:8000"
+      - "443:8443"
+    restart: unless-stopped
+  exchange:
+    image: ${FBX_EXCHANGE_IMAGE:?FBX_EXCHANGE_IMAGE must name the exchange image by digest}
+    network_mode: "service:net"
+    networks: !reset []
+    ports: !reset []
+    depends_on: !override
+      net: { condition: service_started }
+      install: { condition: service_completed_successfully }
+      storage: { condition: service_completed_successfully }
+    environment:
+      FBX_CHRONY_HOST: host.docker.internal
+      FBX_CHRONY_PORT: "323"
+  front:
+    image: ${FBX_FRONT_IMAGE:?FBX_FRONT_IMAGE must name the front image by digest}
+    build: !reset null
+    network_mode: "service:net"
+    depends_on: !override
+      net: { condition: service_started }
+      exchange: { condition: service_started }
+    tmpfs: !reset []
+    volumes:
+      - ./Caddyfile.cert:/etc/caddy/Caddyfile:ro
+      - /opt/fbx/caddy/data:/data
+      - /opt/fbx/caddy/config:/config
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.20.0.0/24
+  clock:
+    ipam:
+      config:
+        - subnet: 172.20.1.0/24

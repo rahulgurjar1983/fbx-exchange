@@ -24,8 +24,8 @@ workspace "fbx-exchange" "A frequent batch auction exchange: matching, API, reco
         exchange = softwareSystem "fbx-exchange" "One market per shard, cleared in sealed batches on a fixed clock, with write-once records" {
             front = container "Front" "Caddy: the public edge; the exchange itself listens on loopback only" "Caddy" {
                 properties {
-                    "compose" "front"
-                    "patterns" "Reverse proxy at the edge: only the front faces the network, so the server binds loopback"
+                    "compose" "front, net"
+                    "patterns" "Reverse proxy at the edge: only the front faces the network, so the server binds loopback; Namespace holder: on the AWS try host a container that only sleeps (net) owns the network namespace the front and server share, as a Kubernetes pod's pause container does, so a restarted server rejoins it"
                 }
             }
             server = container "Exchange server" "The fbx-exchange binary: API, service loop, writer, clock and feed" "Rust, tokio, hyper" {

@@ -1,0 +1,13 @@
+{
+	admin off
+	http_port 8000
+	https_port 8443
+}
+
+http://cert.fbatchex.com {
+	redir https://cert.fbatchex.com{uri} 308
+}
+
+https://cert.fbatchex.com {
+	reverse_proxy 127.0.0.1:8080
+}
