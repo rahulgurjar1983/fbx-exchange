@@ -15,41 +15,73 @@ are not billed. Both CI jobs move to them.
 
 ## 1. Where the jobs run
 
-- `check` and `docker-smoke` run on `[self-hosted, fbx-heavy]`. Each box has one runner, so one
-  job runs on a box at a time, and the `check` job's fixed ports (PostgreSQL on 55432, MinIO on
-  9100) cannot collide.
-- The boxes run Linux Mint 22.3. Marketplace `setup-*` actions refuse a platform that is not a
-  GitHub image, and the GitHub cache service is part of the hosted product. So no job uses a
-  `*/setup-*` action, `actions/cache` or `Swatinem/rust-cache`. Every action is pinned to a
-  full commit SHA.
-- `check/ci_jobs.py` holds all three rules for every workflow file, and its self-test refuses
-  planted workflows that break each.
+- `check` and `docker-smoke` run on `[self-hosted, fbx-heavy]`. Each box has one fbx-exchange
+  runner, so one fbx-exchange job runs on a box at a time, and the `check` job's fixed ports
+  (PostgreSQL on 127.0.0.1:55432, MinIO on 127.0.0.1:9100) cannot collide with another of ours.
+- Each box also runs the stopped FBatchEx project's runner, as the same user, and that project's
+  old dev containers. While FBatchEx is stopped its runner takes no job; if it did, the two
+  would share the box's 4 cores and 7 GB. This repo keeps its own Cargo, rustup and tool homes
+  under `~/.cache/fbx-ci`, so a FBatchEx job cannot replace one of our tools. Open item 2.
+- The boxes run Linux Mint 22.3. Some `setup-*` actions refuse a platform that is not a GitHub
+  image (`ruby/setup-ruby` did on these boxes in August), and `setup-python` installs only the
+  builds made for GitHub's images, so no job uses a `*/setup-*` action. No job uses a cache
+  action either: the boxes keep what a cache would (the Cargo target, the tool downloads), and a
+  cache restored across branches would carry one branch's files into another's run. Every
+  action is pinned to a full commit SHA, and every image to a digest.
+- `check/ci_jobs.py` holds these rules for every workflow file (`.yml` or `.yaml`) and every local
+  composite action, matching action names without regard to case and refusing any action whose
+  name holds `cache`; its self-test refuses 18 planted breaches.
 
 ## 2. The tools
 
 `check/ci_tools.sh` provisions what the `setup-*` actions did, into the runner's own
-`~/.cache/fbx-ci`, each pinned and hash-checked, and fails hard on any mismatch:
+`~/.cache/fbx-ci`, and fails hard on any mismatch or failed download:
 
 | Tool | Pin | Check |
 |---|---|---|
-| uv | 0.13.5 | the release tarball's SHA-256, `f68d291c…928f`, matched to the release's own `.sha256` file |
+| uv | 0.13.5 | the release tarball's SHA-256, `f68d291c…928f`, matched to the release's own `.sha256` file; the kept tarball is checked again and unpacked afresh every job |
 | Python | 3.14.9, installed by uv | uv's own hash for each CPython build; the venv's `python3 --version` |
-| cogapp, PyYAML, markdown-it-py | 3.6.0, 6.0.3, 4.0.0 | installed into a fresh venv each job |
+| cogapp, PyYAML, markdown-it-py, mdurl | 3.6.0, 6.0.3, 4.0.0, 0.1.2 | every file by SHA-256 in `check/ci-requirements.txt` (made by `uv pip compile --generate-hashes --python-version 3.14 --python-platform x86_64-unknown-linux-gnu`), installed with `--require-hashes` into a fresh venv each job |
 | Go | 1.24.13, only to build MinIO | the tarball's SHA-256 from go.dev, `1fc94b57…d730` |
 | MinIO | release 2025-10-15, commit `9e49d5e7…84a` | the clone's `HEAD` equals the commit, and the binary carries `vcs.revision` of it |
 
-Python moves from 3.14.10 to 3.14.9 because uv 0.13.5 offers 3.14.9 as its newest 3.14 build;
-the checks use nothing either patch release changed. Rust comes from `dtolnay/rust-toolchain` as
-before, which installs rustup when it is missing. Downloads retry on GitHub's intermittent 504s.
+Python moves from 3.14.10 to 3.14.9: under uv 0.13.5, `uv python list --all-versions
+--only-downloads` offers 3.14.9 as its newest 3.14 build. Both are patch releases of one minor
+version; if a check depended on the difference, the fleet run would show it. Rust comes from
+`dtolnay/rust-toolchain` as before, which installs rustup when it is missing. Downloads retry on
+GitHub's intermittent 504s for up to 15 minutes: the first fleet run met nine 504s in a row over
+45 seconds from GitHub's release downloads. A download is kept on the box once its hash checks,
+so only a box's first run depends on it.
 
-The Cargo target directory is `~/.cache/fbx-ci/target`, kept between jobs on a box so a run
-compiles only what changed; it is emptied when it passes 40 GB. Jobs on one box run one at a
-time, so two trees never share it at once.
+The Cargo target directory is kept between jobs on a box so a run compiles only what changed:
+`~/.cache/fbx-ci/target-main` for pushes to `main` and `~/.cache/fbx-ci/target-pr` for pull
+requests, so a pull request's build never writes what `main`'s run reuses. Each is emptied when it
+passes 40 GB, checked once a day. Jobs on one box run one at a time, so two trees never share a
+target at once.
+
+## 3. Cleanup
+
+A cancelled run (`cancel-in-progress`) can stop a step before its own cleanup. So each job runs
+`check/ci_cleanup.sh` first, and again as its last step with `if: always()`, which runs after a
+cancel too. It takes down every Compose project started from this repo's checkout (found by
+Compose's working-directory label), removes every test database `check/test_env.sh` started
+(labelled `fbx.test-env.root`), and stops this job's MinIO. It touches nothing else on the box,
+so FBatchEx's containers stay as they are.
+
+## 4. What a pull request can reach
+
+A pull request's code runs on the box as the runner's user, with Docker. It could change files a
+later run reuses: the Python under `~/.cache/fbx-ci`, the pull-request target, MinIO's binary.
+The repo is private and only its collaborators open pull requests, so this is the same trust a
+collaborator already has; the uv tarball and the Python packages are checked again every job,
+and `main`'s target is kept apart. A runner user of its own, or a fresh runner per job, would close
+it (Open item 3).
 
 ## Done when
 
 1. `python3 check/ci_jobs.py` passes on this repo's workflows and `python3 check/ci_jobs_selftest.py`
-   refuses each planted breach.
+   refuses each planted breach. `check/ci_tools.sh` refuses a download whose SHA-256 is not the
+   pin, and a kept tarball that changed.
 2. A pull request's `check` and `docker-smoke` both run to green on the fleet, the first run
    provisioning the tools and a second run reusing them.
 
@@ -62,5 +94,9 @@ time, so two trees never share it at once.
 
 ## Open
 
-- When GitHub billing works again, whether `check` moves back to hosted runners. Recommended:
-  stay on the fleet; it costs nothing and the target directory makes it faster.
+1. When GitHub billing works again, whether `check` moves back to hosted runners. Recommended:
+   stay on the fleet; it costs nothing and the target directory makes it faster.
+2. Stop the FBatchEx runners on m93p-3 and m93p-4 while FBatchEx is stopped. Recommended: yes;
+   they are FBatchEx's, which only Rahul changes.
+3. A runner user of its own for fbx-exchange (section 4). Recommended: after milestone 2, with
+   the move of the heavy jobs that issue #25 asks for.

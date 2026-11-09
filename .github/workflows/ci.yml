@@ -22,7 +22,7 @@ jobs:
         env:
           POSTGRES_PASSWORD: fbxtest
         ports:
-          - 55432:5432
+          - 127.0.0.1:55432:5432
         options: >-
           --tmpfs /var/lib/postgresql/data:rw,size=4g
           --health-cmd "pg_isready -U postgres"
@@ -45,6 +45,13 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           persist-credentials: false
+      - name: this repo's own Rust, Cargo and tool homes on the box (spec 1f)
+        run: |
+          echo "CARGO_HOME=$HOME/.cache/fbx-ci/cargo" >> "$GITHUB_ENV"
+          echo "RUSTUP_HOME=$HOME/.cache/fbx-ci/rustup" >> "$GITHUB_ENV"
+          echo "$HOME/.cache/fbx-ci/cargo/bin" >> "$GITHUB_PATH"
+      - name: remove what an earlier cancelled run of this repo left (spec 1f)
+        run: check/ci_cleanup.sh
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: 1.96.0
@@ -54,9 +61,10 @@ jobs:
           toolchain: nightly-2026-08-04
       - name: uv, Python and MinIO, pinned and hash-checked (spec 1f)
         run: check/ci_tools.sh
+        env:
+          FBX_CI_TARGET: ${{ github.event_name == 'push' && 'main' || 'pr' }}
       - name: start MinIO
         run: |
-          rm -rf /dev/shm/minio-data
           mkdir -p /dev/shm/minio-data
           MINIO_ROOT_USER=fbxtest MINIO_ROOT_PASSWORD=fbxtest-secret \
             nohup ~/.local/bin/minio server /dev/shm/minio-data --address 127.0.0.1:9100 \
@@ -108,6 +116,9 @@ jobs:
           python3 check/timing_literals.py
           python3 check/ci_jobs.py
           python3 check/ci_jobs_selftest.py
+      - name: remove what this run started, even when it was cancelled (spec 1f)
+        if: always()
+        run: check/ci_cleanup.sh
 
   docker-smoke:
     runs-on: [self-hosted, fbx-heavy]
@@ -116,5 +127,10 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           persist-credentials: false
+      - name: remove what an earlier cancelled run of this repo left (spec 1f)
+        run: check/ci_cleanup.sh
       - name: the image runs as deployed (Compose, real chrony, live Coinbase)
         run: check/docker_smoke.sh
+      - name: remove what this run started, even when it was cancelled (spec 1f)
+        if: always()
+        run: check/ci_cleanup.sh

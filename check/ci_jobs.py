@@ -1,3 +1,4 @@
+import argparse
 import re
 import sys
 from pathlib import Path
@@ -9,50 +10,89 @@ except ImportError:
 
 ROOT = Path(__file__).resolve().parent.parent
 FLEET = ["self-hosted", "fbx-heavy"]
-NO_CACHE = ("actions/cache", "Swatinem/rust-cache")
 SHA = re.compile(r"[0-9a-f]{40}")
+DIGEST = re.compile(r"@sha256:[0-9a-f]{64}")
 
 
-def problems(workflow, name):
+def step_problems(steps, where):
     found = []
+    for step in steps or []:
+        uses = step.get("uses") if isinstance(step, dict) else None
+        if uses is None:
+            continue
+        uses = str(uses)
+        if uses.startswith("./"):
+            continue
+        if uses.startswith("docker://"):
+            if not DIGEST.search(uses):
+                found.append(f"{where}: {uses} is not pinned to an image digest")
+            continue
+        action, _, ref = uses.partition("@")
+        name = action.lower()
+        if name.rsplit("/", 1)[-1].startswith("setup-"):
+            found.append(f"{where}: {action} is a setup action, which may refuse a runner that is not a GitHub image")
+        if "cache" in name:
+            found.append(f"{where}: {action} keeps state in a cache this repo does not use")
+        if not SHA.fullmatch(ref):
+            found.append(f"{where}: {action} is pinned to {ref!r}, not a full commit SHA")
+    return found
+
+
+def workflow_problems(workflow, name):
     jobs = workflow.get("jobs") if isinstance(workflow, dict) else None
     if not isinstance(jobs, dict) or not jobs:
         return [f"{name}: no jobs"]
+    found = []
     for job_id, job in jobs.items():
         where = f"{name} job {job_id}"
         if job.get("runs-on") != FLEET:
             found.append(f"{where}: runs on {job.get('runs-on')!r}, not {FLEET!r}")
-        for step in job.get("steps") or []:
-            uses = step.get("uses")
-            if uses is None:
-                continue
-            action, _, ref = str(uses).partition("@")
-            if action.rsplit("/", 1)[-1].startswith("setup-"):
-                found.append(f"{where}: {action} refuses a runner that is not a GitHub image")
-            if action in NO_CACHE or action.startswith("actions/cache/"):
-                found.append(f"{where}: {action} needs the hosted cache service")
-            if not SHA.fullmatch(ref):
-                found.append(f"{where}: {action} is pinned to {ref!r}, not a full commit SHA")
+        found += step_problems(job.get("steps"), where)
     return found
 
 
+def action_problems(action, name):
+    runs = action.get("runs") if isinstance(action, dict) else None
+    if not isinstance(runs, dict):
+        return [f"{name}: no runs"]
+    return step_problems(runs.get("steps"), name)
+
+
+def load(path):
+    try:
+        return yaml.safe_load(path.read_text()), None
+    except (OSError, yaml.YAMLError) as e:
+        return None, f"{path}: unreadable: {e}"
+
+
 def main():
-    paths = [Path(p) for p in sys.argv[1:]] or sorted((ROOT / ".github" / "workflows").glob("*.yml"))
-    if not paths:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--root", type=Path, default=ROOT)
+    parser.add_argument("files", nargs="*", type=Path)
+    args = parser.parse_args()
+    if args.files:
+        workflows, actions = args.files, []
+    else:
+        github = args.root / ".github"
+        workflows = sorted(p for p in (github / "workflows").glob("*") if p.suffix in (".yml", ".yaml"))
+        actions = sorted(p for p in (github / "actions").rglob("action.*") if p.suffix in (".yml", ".yaml"))
+    if not workflows:
         sys.exit("FAIL: no workflow files")
     fails = []
-    for path in paths:
-        try:
-            workflow = yaml.safe_load(path.read_text())
-        except (OSError, yaml.YAMLError) as e:
-            fails.append(f"{path.name}: unreadable: {e}")
-            continue
-        fails += problems(workflow, path.name)
+    for path in workflows:
+        data, error = load(path)
+        fails += [error] if error else workflow_problems(data, path.name)
+    for path in actions:
+        data, error = load(path)
+        fails += [error] if error else action_problems(data, str(path.relative_to(args.root)))
     for f in fails:
         print(f"FAIL {f}")
     if fails:
         sys.exit(f"{len(fails)} failed")
-    print(f"PASS: every job in {len(paths)} workflow file(s) runs on the fleet, uses no setup-* or cache action, and pins each action to a commit")
+    print(
+        f"PASS: every job in {len(workflows)} workflow file(s) runs on the fleet, and no step there or in "
+        f"{len(actions)} local action(s) uses a setup or cache action or an unpinned action or image"
+    )
 
 
 if __name__ == "__main__":
