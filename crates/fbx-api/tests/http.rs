@@ -1991,6 +1991,17 @@ impl Server {
         (status, v, headers)
     }
 
+    async fn call_unsigned(&self, method: &str, target: &str) -> (u16, Value) {
+        let (status, bytes) = self
+            .http
+            .send(self.addr, method, target, &[], Vec::new())
+            .await;
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
     async fn opened(&self, account: &str) -> i64 {
         connect(&self.parts.journal_admin)
             .await
@@ -2462,8 +2473,96 @@ async fn a_kratos_answer_that_is_not_a_session_is_unavailable_not_signed_out() {
     );
 }
 
+async fn frozen_session_server(sessions: &Sessions) -> (Server, Arc<ManualClock>) {
+    let kratos = kratos_whoami(Arc::clone(sessions)).await;
+    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+    let s = serve_with(
+        parts().await,
+        Arc::clone(&clock),
+        session_config(&kratos, None),
+    )
+    .await;
+    (s, clock)
+}
+
+async fn ticking<T, F: std::future::Future<Output = T>>(clock: &Arc<ManualClock>, work: F) -> T {
+    let running = Arc::new(AtomicBool::new(true));
+    let (tick, flag) = (Arc::clone(clock), Arc::clone(&running));
+    let ticker = tokio::spawn(async move {
+        while flag.load(Ordering::SeqCst) {
+            tick.advance(Duration::from_millis(50));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+    let out = work.await;
+    running.store(false, Ordering::SeqCst);
+    ticker.await.expect("the ticker stops");
+    out
+}
+
 #[tokio::test]
-async fn cookie_requests_meet_the_address_limit_before_kratos_is_asked() {
+async fn one_account_gets_twenty_requests_a_second_over_its_keys_and_sessions_together() {
+    let sessions: Sessions = Arc::default();
+    sessions.lock().expect("sessions").insert(
+        "ory_kratos_session=b".to_owned(),
+        kratos_session("sb", IDENTITY_X, "aal2", true, true),
+    );
+    let (s, clock) = frozen_session_server(&sessions).await;
+    let key = ticking(&clock, async {
+        let (status, v, _) = s
+            .with_cookie(
+                "ory_kratos_session=b",
+                "GET",
+                "/v1/session",
+                &[],
+                &Value::Null,
+            )
+            .await;
+        assert_eq!(status, 200, "{v}");
+        let hex = v["account"].as_str().expect("an account").to_owned();
+        let account = AccountId::new(u128::from_str_radix(&hex, 16).expect("hex"));
+        s.key(account, Scope::Read, &[]).await
+    })
+    .await;
+    clock.advance(Duration::from_secs(2));
+    let (mut ok, mut refused) = (0_u32, 0_u32);
+    for i in 0..60 {
+        let status = if i % 2 == 0 {
+            let (status, v, _) = s
+                .with_cookie(
+                    "ory_kratos_session=b",
+                    "GET",
+                    "/v1/balance",
+                    &[],
+                    &Value::Null,
+                )
+                .await;
+            if status == 429 {
+                assert_eq!(v["code"], "rate", "{v}");
+            }
+            status
+        } else {
+            let (status, v) = s.call(&key, "GET", "/v1/balance", Value::Null).await;
+            if status == 429 {
+                assert_eq!(v["code"], "rate", "{v}");
+            }
+            status
+        };
+        match status {
+            200 => ok += 1,
+            429 => refused += 1,
+            other => panic!("{other}"),
+        }
+    }
+    assert_eq!(
+        (ok, refused),
+        (20, 40),
+        "on a still clock the session and the key share 20"
+    );
+}
+
+#[tokio::test]
+async fn one_address_gets_its_hundred_before_kratos_is_asked_on_a_still_clock() {
     let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counted = Arc::clone(&asked);
     let app = axum::Router::new().route(
@@ -2483,37 +2582,154 @@ async fn cookie_requests_meet_the_address_limit_before_kratos_is_asked() {
         .expect("a port");
     let kratos = format!("http://{}/", listener.local_addr().expect("an address"));
     tokio::spawn(async move { axum::serve(listener, app).await.expect("serves") });
+    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+    let s = serve_with(
+        parts().await,
+        Arc::clone(&clock),
+        session_config(&kratos, None),
+    )
+    .await;
+    clock.advance(Duration::from_secs(2));
+    let mut limited = 0;
+    for n in 0..300 {
+        let target = if n % 2 == 0 {
+            "/v1/balance"
+        } else {
+            "/v1/session"
+        };
+        let (status, v, _) = s.with_cookie("x=1", "GET", target, &[], &Value::Null).await;
+        if status == 429 {
+            assert_eq!(v["code"], "rate", "{v}");
+            limited += 1;
+        }
+    }
+    assert_eq!(
+        (limited, asked.load(Ordering::SeqCst)),
+        (200, 100),
+        "100 reach Kratos, 200 are refused before it"
+    );
+}
+
+#[tokio::test]
+async fn a_slow_kratos_and_a_cut_bucket_still_answer_within_the_sign_in_bound() {
+    let app = axum::Router::new().route(
+        "/sessions/whoami",
+        axum::routing::get(|| async {
+            tokio::time::sleep(fbx_budget::KRATOS_BOUND.saturating_sub(Duration::from_secs(1)))
+                .await;
+            let (_, body) = kratos_session("slow", IDENTITY_Y, "aal2", true, true);
+            (axum::http::StatusCode::OK, axum::Json(body))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port");
+    let kratos = format!("http://{}/", listener.local_addr().expect("an address"));
+    tokio::spawn(async move { axum::serve(listener, app).await.expect("serves") });
     let s = serve_with(
         parts().await,
         Arc::new(SystemClock::with_health(HEALTHY)),
         session_config(&kratos, None),
     )
     .await;
-    let s = Arc::new(s);
-    let sent = 300;
-    let mut tasks = tokio::task::JoinSet::new();
-    for n in 0..sent {
-        let s = Arc::clone(&s);
-        tasks.spawn(async move {
-            let target = if n % 2 == 0 {
-                "/v1/balance"
-            } else {
-                "/v1/session"
-            };
-            s.with_cookie("x=1", "GET", target, &[], &Value::Null).await
-        });
-    }
-    let mut limited = 0;
-    while let Some(done) = tasks.join_next().await {
-        let (status, v, _) = done.expect("a task");
-        if status == 429 {
-            assert_eq!(v["code"], "rate", "{v}");
-            limited += 1;
+    let journal = connect(&s.parts.journal_admin).await;
+    for _ in 0..200 {
+        let head: i64 = journal
+            .query_one("SELECT coalesce(max(seq), 0) FROM journal", &[])
+            .await
+            .expect("the head")
+            .get(0);
+        let (_, markets) = s.call_unsigned("GET", "/v1/markets").await;
+        if markets["watermark"]["seq"].as_i64() == Some(head) {
+            break;
         }
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(limited > 0, "one address over its limit is refused 429");
+    s.parts.cut.cut();
+    let started = std::time::Instant::now();
+    let (status, v, _) = s
+        .with_cookie(
+            "ory_kratos_session=slow",
+            "GET",
+            "/v1/session",
+            &[],
+            &Value::Null,
+        )
+        .await;
+    let took = started.elapsed();
+    assert_eq!((status, v["code"].as_str()), (503, Some("opening")), "{v}");
     assert!(
-        asked.load(Ordering::SeqCst) < sent - limited + 1,
-        "a refused request never reached Kratos"
+        took < fbx_budget::SIGN_IN_BOUND + Duration::from_millis(500),
+        "a sign-in is answered within its bound: {took:?}"
     );
+}
+
+#[tokio::test]
+async fn an_open_account_costs_no_identity_write() {
+    let sessions: Sessions = Arc::default();
+    sessions.lock().expect("sessions").insert(
+        "ory_kratos_session=n".to_owned(),
+        kratos_session("sn", IDENTITY_X, "aal2", true, true),
+    );
+    let s = session_server(&sessions, None).await;
+    let (status, v, _) = s
+        .with_cookie(
+            "ory_kratos_session=n",
+            "GET",
+            "/v1/session",
+            &[],
+            &Value::Null,
+        )
+        .await;
+    assert_eq!(status, 200, "{v}");
+    connect(&s.parts.identity_admin)
+        .await
+        .batch_execute(
+            "CREATE FUNCTION refuse_insert() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN RAISE EXCEPTION 'no insert once the account is open'; END $$; \
+             CREATE TRIGGER refuse_insert BEFORE INSERT ON account FOR EACH ROW EXECUTE FUNCTION refuse_insert();",
+        )
+        .await
+        .expect("a trigger that refuses any insert");
+    for target in ["/v1/session", "/v1/balance", "/v1/session"] {
+        let (status, v, _) = s
+            .with_cookie("ory_kratos_session=n", "GET", target, &[], &Value::Null)
+            .await;
+        assert_eq!(
+            status, 200,
+            "{target} writes nothing for an open account: {v}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_first_session_after_the_writer_stops_is_answered_stopped() {
+    let sessions: Sessions = Arc::default();
+    sessions.lock().expect("sessions").insert(
+        "ory_kratos_session=q".to_owned(),
+        kratos_session("sq", IDENTITY_Y, "aal2", true, true),
+    );
+    let s = session_server(&sessions, None).await;
+    connect(&env("FBX_TEST_DATABASE_URL"))
+        .await
+        .execute(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1",
+            &[&s.parts.role],
+        )
+        .await
+        .expect("the writer's sessions end");
+    let (_, v) = until("a stopped answer to a first session", || async {
+        let (status, v, _) = s
+            .with_cookie(
+                "ory_kratos_session=q",
+                "GET",
+                "/v1/session",
+                &[],
+                &Value::Null,
+            )
+            .await;
+        (status == 503 && v["code"] == "stopped").then_some((status, v))
+    })
+    .await;
+    assert_eq!(v["code"], "stopped");
 }
