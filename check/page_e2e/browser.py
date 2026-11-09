@@ -553,6 +553,14 @@ def double_clicks(run, page):
     passed("a double click on Cancel all sends one write: a write control waits for its answer")
 
 
+def until(page, condition):
+    deadline = time.monotonic() + 30
+    while not page.evaluate(condition):
+        if time.monotonic() > deadline:
+            fail(f"the page never reached {condition} within 30 s")
+        page.wait_for_timeout(50)
+
+
 def next_account(page):
     email = f"page-{secrets.token_hex(6)}@example.test"
     password = secrets.token_urlsafe(18)
@@ -586,14 +594,14 @@ def stale_session(run, page):
 
     page.evaluate("window.__holdKind('session')")
     page.route(HISTORY, recovered)
-    page.wait_for_function("window.__held > 0")
+    until(page, "window.__held > 0")
     page.evaluate("window.__hold = null")
     page.unroute(HISTORY)
     page.get_by_role("button", name="Sign out").click()
     heading(page, "Sign in")
     next_account(page)
     page.evaluate("window.__release()")
-    page.wait_for_function("window.__consumed > 0")
+    until(page, "window.__consumed > 0")
     page.evaluate("new Promise((done) => setTimeout(done, 0))")
     start = len(run.answers)
     page.get_by_role("button", name="Claim faucet").click()
