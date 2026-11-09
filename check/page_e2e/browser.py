@@ -32,10 +32,14 @@ FORCE_IDS = """
   };
   const realFetch = window.fetch.bind(window);
   window.__hold = null;
+  window.__held = 0;
+  window.__consumed = 0;
   window.__gate = null;
   window.__release = () => {};
   window.__holdKind = (kind) => {
     window.__hold = kind;
+    window.__held = 0;
+    window.__consumed = 0;
     window.__gate = new Promise((done) => { window.__release = done; });
   };
   window.fetch = async (...args) => {
@@ -44,8 +48,18 @@ FORCE_IDS = """
     const kind = url.includes("/v1/history") ? "history" : url.includes("/v1/session") ? "session" : method !== "GET" ? "write" : null;
     const gate = kind && window.__hold === kind ? window.__gate : null;
     const answer = await realFetch(...args);
-    if (gate) await gate;
-    return answer;
+    if (!gate) return answer;
+    const body = await answer.text();
+    window.__held += 1;
+    await gate;
+    const copy = new Response(body, { status: answer.status, statusText: answer.statusText, headers: answer.headers });
+    const read = copy.text.bind(copy);
+    copy.text = async () => {
+      const text = await read();
+      window.__consumed += 1;
+      return text;
+    };
+    return copy;
   };
   window.__restored = null;
   window.addEventListener("pageshow", (e) => { window.__restored = e.persisted; });
@@ -572,14 +586,15 @@ def stale_session(run, page):
 
     page.evaluate("window.__holdKind('session')")
     page.route(HISTORY, recovered)
-    with page.expect_request(re.compile(r".*/v1/session$")):
-        pass
+    page.wait_for_function("window.__held > 0")
     page.evaluate("window.__hold = null")
     page.unroute(HISTORY)
     page.get_by_role("button", name="Sign out").click()
     heading(page, "Sign in")
     next_account(page)
     page.evaluate("window.__release()")
+    page.wait_for_function("window.__consumed > 0")
+    page.evaluate("new Promise((done) => setTimeout(done, 0))")
     start = len(run.answers)
     page.get_by_role("button", name="Claim faucet").click()
     expect(page.get_by_label("USDT available")).to_have_text("10000.000000")
