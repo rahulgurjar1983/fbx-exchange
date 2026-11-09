@@ -361,7 +361,7 @@ def flows(kratos, admin, mailpit, restart):
     status, answer = submit(c, "settings", flow, {"method": "totp", "totp_unlink": True})
     if status != 403 or answer.get("code") != "aal":
         fail(f"removing the identity's only second factor must be 403 aal: {status} {answer}")
-    e = Client(auth)
+    e = Client(kratos)
     flow = start(e, "login")
     submit(e, "login", flow, {"method": "password", "identifier": email, "password": password})
     status, answer = e.call("GET", "/sessions/whoami")
@@ -391,7 +391,7 @@ def flows(kratos, admin, mailpit, restart):
         fail(f"after logout whoami answered {status}")
     passed("Kratos's logout flow ends the session")
 
-    f = Client(auth)
+    f = Client(kratos)
     flow = start(f, "login")
     submit(f, "login", flow, {"method": "password", "identifier": email, "password": password})
     status, answer = f.call("GET", "/self-service/logout/browser")
