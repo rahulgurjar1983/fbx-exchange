@@ -13,6 +13,7 @@ use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 
 const FLOWS: [&str; 3] = ["registration", "login", "verification"];
+const BODY_LIMIT: usize = 65_536;
 const SETTINGS_METHODS: [(&str, &[&str]); 3] = [
     ("password", &["password"]),
     ("profile", &["traits"]),
@@ -478,26 +479,37 @@ impl Inner {
                     .unwrap_or(Value::Null);
                 let named = settings_method(&parsed)?;
                 let session = self.session(cookie).await?;
-                self.settings_allowed(&session, named, &parsed).await?;
+                if let Err(refused) = self.settings_allowed(&session, named, &parsed).await {
+                    if matches!(session, Session::Aal1(_))
+                        && refused.0.status() == StatusCode::FORBIDDEN
+                    {
+                        return Ok(self.step_up(cookie).await);
+                    }
+                    return Err(refused);
+                }
             }
         }
         Ok(into_response(self.public(method, &target, cookie, form).await?).await)
     }
 }
 
-async fn proxy(
-    State(inner): State<Arc<Inner>>,
-    method: Method,
-    uri: Uri,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    let mut answer = match tokio::time::timeout(
-        fbx_budget::KRATOS_BOUND,
-        inner.serve(method, &uri, &headers, &body),
-    )
-    .await
-    {
+async fn proxy(State(inner): State<Arc<Inner>>, request: axum::extract::Request) -> Response {
+    let (parts, body) = request.into_parts();
+    let served = async {
+        let body = axum::body::to_bytes(body, BODY_LIMIT)
+            .await
+            .map_err(|_unread| {
+                halt(
+                    StatusCode::BAD_REQUEST,
+                    "body",
+                    "the body could not be read",
+                )
+            })?;
+        inner
+            .serve(parts.method, &parts.uri, &parts.headers, &body)
+            .await
+    };
+    let mut answer = match tokio::time::timeout(fbx_budget::KRATOS_BOUND, served).await {
         Ok(Ok(r)) => r,
         Ok(Err(r)) => r.into_inner(),
         Err(_elapsed) => unavailable().into_inner(),
