@@ -80,14 +80,20 @@ key-command flow until spec 2 deploys Kratos there. AWS comes with milestone 3.
    | `whoami` | — | yes until the identity has TOTP; after that 403 `aal` with the AAL2 login flow id | yes |
    | settings flow `GET` | — | yes until the identity has TOTP; after that 403 `aal` with the AAL2 login flow id | yes |
    | settings flow, `POST` with `method=totp` adding a factor (`totp_code` set, `totp_unlink` absent) | — | yes, only for an identity that has no TOTP and has never had an AAL2 session | yes |
-   | settings flow, `POST` with `method=webauthn` or `passkey` adding a key | — | — | yes |
+   | settings flow, `POST` with `method=webauthn` or `passkey` adding a key | — | — | from spec 3 (until then 400 `body`) |
    | settings flow, any other `POST` (password, profile, removing a factor) | — | — | yes, privileged session; removing the identity's last second factor is refused |
    | anything else | — | — | — (404) |
 
    The proxy calls `whoami` before forwarding any request that is not part of a login or
    logout flow (a registration or verification flow may carry no session; the table allows
    those without one). For a settings submission it also reads the form fields, and refuses one
-   the table does not allow (403 `aal`). A `whoami` answer of 403 `session_aal2_required` is
+   the table does not allow (403 `aal`). Kratos picks the settings strategy from the fields as
+   well as from `method`, and matches field names without regard to case, so a submission must
+   name `method` as `password`, `profile` or `totp` and carry only `csrf_token`, `method` and
+   that method's own fields (`password`; `traits`; `totp_code`, `totp_unlink`), every name in
+   lower case, or it is refused 400 `body` and nothing reaches Kratos. WebAuthn, passkeys and
+   lookup codes are not enabled in Kratos until spec 3, which must also count an identity's keys
+   one by one, under a lock per identity, before it lets one be removed. A `whoami` answer of 403 `session_aal2_required` is
    the step-up above. Kratos enforces the same levels on its side. `fbx-api` checks `whoami`
    (`aal`, verified email, active) on every `/v1` request that uses a session. An identity
    that has never had an AAL2 session owns nothing yet (no account, no key), so it may add TOTP
