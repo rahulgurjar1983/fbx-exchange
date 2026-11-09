@@ -434,7 +434,8 @@ names it, and `message`. The reject names are `no_reference`, `collar`, `too_lar
 5. **Errors** are `{"code", "message", "watermark", "generation"}` (built). `code` is an engine
    reject name above (409) or one of the API's own: `target`, `framing`, `body` (a JSON body
    that is not the operation's shape, or a missing query field), `range` (400); `header`,
-   `generation`, `timestamp`, `key`, `signature`, `nonce` (401); `scope`, `address`, `aal`
+   `generation`, `timestamp`, `key`, `signature`, `nonce`, `session` (a request signed in by a
+   cookie whose Kratos session is missing, inactive or unverified) (401); `scope`, `address`, `aal`
    (an AAL2 step-up answer also carries `flow`, the AAL2 login flow id, and Kratos's
    `Set-Cookie` from that flow), `csrf`, `environment` (key creation in production) (403);
    `not_found` (404); `off_chain`, `state` (a key confirmed that is not `suspended`) (409); `rate` (429); `records_unavailable`,
