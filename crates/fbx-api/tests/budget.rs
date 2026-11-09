@@ -496,18 +496,27 @@ async fn a_replay_longer_than_a_chunk_checks_the_lease_before_every_chunk() {
     let mut first = writer(&w, T0).await;
     open_two(&mut first, T0).await;
     let places = u64::try_from(fbx_budget::REPLAY_CHUNK).expect("a small count") + 1;
+    let mut last_answer = None;
     for k in 1..=places {
-        first
-            .handle(
-                place(A, k, Side::Buy, 10_000_000),
-                UtcMicros::new(T0 + SECOND),
-                Some(Price::new(10_000_000)),
-            )
-            .await
-            .expect("a place");
+        last_answer = Some(
+            first
+                .handle(
+                    place(A, k, Side::Buy, 10_000_000),
+                    UtcMicros::new(T0 + SECOND),
+                    Some(Price::new(10_000_000)),
+                )
+                .await
+                .expect("a place"),
+        );
     }
     first.archive().await.expect("archived");
-    let records = first.records().await.expect("records").len();
+    let journal = first.records().await.expect("records");
+    let records = journal.len();
+    let head = first.head();
+    let head_hash = journal.last().expect("a last record").hash().expect("hash");
+    let engine = first.engine().clone();
+    let last_answer = last_answer.expect("a final place");
+    assert_eq!(last_answer.position, head);
     let chunks = records.div_ceil(fbx_budget::REPLAY_CHUNK);
     assert!(chunks >= 2, "{records} records make at least two chunks");
     let page = usize::try_from(fbx_budget::RECORDS_PAGE).expect("fits");
@@ -516,10 +525,11 @@ async fn a_replay_longer_than_a_chunk_checks_the_lease_before_every_chunk() {
         pages >= 2,
         "{records} records take at least two pages to read"
     );
+    assert!(records % page > 0, "the final page contains the last place");
     drop(first);
     tokio::time::sleep(LEASE + Duration::from_millis(500)).await;
     w.trace.clear();
-    let second = writer(&w, T0 + SECOND).await;
+    let mut second = writer(&w, T0 + SECOND).await;
     assert!(
         second.restored_from().is_none(),
         "it replayed from the launch"
@@ -529,6 +539,28 @@ async fn a_replay_longer_than_a_chunk_checks_the_lease_before_every_chunk() {
     expected.extend(std::iter::repeat_n((U, Op::ReplayChunk), chunks));
     expected.extend([(U, Op::Statement), (U, Op::Statement), (U, Op::BucketGet)]);
     assert_checked(&w.trace.events(), &["start", "reconcile"], &expected);
+    assert_eq!(second.head(), head);
+    assert_eq!(second.engine(), &engine);
+    let repeated = second
+        .handle(
+            place(A, places, Side::Buy, 10_000_000),
+            UtcMicros::new(T0 + SECOND),
+            Some(Price::new(10_000_000)),
+        )
+        .await
+        .expect("the final place repeated");
+    assert_eq!(repeated, last_answer);
+    assert_eq!(second.head(), head);
+    second
+        .handle(
+            place(A, places + 1, Side::Buy, 10_000_000),
+            UtcMicros::new(T0 + SECOND),
+            Some(Price::new(10_000_000)),
+        )
+        .await
+        .expect("a place after restart");
+    let journal = second.records().await.expect("records after restart");
+    assert_eq!(journal[records].prev, head_hash);
 }
 
 #[tokio::test]
