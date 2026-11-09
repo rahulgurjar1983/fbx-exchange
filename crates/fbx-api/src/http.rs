@@ -1832,6 +1832,9 @@ async fn keys_make(
         Ok(a) => a,
         Err(e) => return st.error(e),
     };
+    if let Err(e) = st.gate() {
+        return st.error(e);
+    }
     if !st.config.make_keys {
         return st.error(ApiError::new(
             StatusCode::FORBIDDEN,
@@ -1866,6 +1869,9 @@ async fn key_revoke(
         Ok(k) => k,
         Err(e) => return st.error(e),
     };
+    if let Err(e) = st.gate() {
+        return st.error(e);
+    }
     match bounded("the key store is unavailable", st.keys.revoke(key)).await {
         Ok(_) => st.keys_answer(json!({"done": true})),
         Err(e) => st.error(e),
@@ -1882,6 +1888,9 @@ async fn key_confirm(
         Ok(k) => k,
         Err(e) => return st.error(e),
     };
+    if let Err(e) = st.gate() {
+        return st.error(e);
+    }
     match bounded(
         "the key store is unavailable",
         st.keys.confirm(key, st.generation_id()),
@@ -1908,6 +1917,9 @@ async fn key_addresses_clear(
         Ok(k) => k,
         Err(e) => return st.error(e),
     };
+    if let Err(e) = st.gate() {
+        return st.error(e);
+    }
     match bounded("the key store is unavailable", st.keys.clear_addresses(key)).await {
         Ok(()) => st.keys_answer(json!({"done": true})),
         Err(e) => st.error(e),
