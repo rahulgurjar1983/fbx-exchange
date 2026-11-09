@@ -120,7 +120,7 @@
   const size = (lots) => point((BigInt(lots) * 10000n).toString(), 8);
 
   async function request(method, path, body, headers) {
-    const init = { method, credentials: "same-origin", cache: "no-store", redirect: "error", headers: { Accept: "application/json", ...(headers || {}) } };
+    const init = { method, credentials: "same-origin", cache: "no-store", redirect: "error", signal: AbortSignal.timeout(15000), headers: { Accept: "application/json", ...(headers || {}) } };
     if (body !== undefined) {
       init.headers["Content-Type"] = "application/json";
       init.body = JSON.stringify(body);
