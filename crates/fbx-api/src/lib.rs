@@ -1,6 +1,7 @@
 #![doc = include_str!("../README.md")]
 #![deny(clippy::arithmetic_side_effects)]
 
+pub mod auth;
 mod chrony;
 mod clock;
 mod feed;

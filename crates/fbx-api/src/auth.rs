@@ -1,0 +1,448 @@
+//! The `/auth/` proxy in front of Ory Kratos (spec 1 part 2, "Identity: Ory Kratos", items 2 and 3).
+//!
+//! It is the only way to Kratos's public API. It forwards only the routes the assurance table
+//! allows, and only JSON it has parsed and written again itself.
+
+use std::sync::Arc;
+
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
+use axum::response::{IntoResponse, Response};
+use serde_json::{Value, json};
+
+const FLOWS: [&str; 3] = ["registration", "login", "verification"];
+const SECOND_FACTORS: [&str; 3] = ["totp", "webauthn", "passkey"];
+const ANSWER_HEADERS: [header::HeaderName; 3] = [
+    header::CONTENT_TYPE,
+    header::CACHE_CONTROL,
+    header::SET_COOKIE,
+];
+
+/// Where Kratos listens: its public API, which the proxy serves under `/auth/`, and its admin
+/// API, which only the proxy reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Kratos {
+    /// Kratos's public API, on the private `identity-admin` network.
+    pub public: reqwest::Url,
+    /// Kratos's admin API, on the same network; never served to clients.
+    pub admin: reqwest::Url,
+}
+
+/// The proxy: build it once, then serve [`Proxy::router`] beside the API.
+#[derive(Clone, Debug)]
+pub struct Proxy {
+    inner: Arc<Inner>,
+}
+
+#[derive(Debug)]
+struct Inner {
+    kratos: Kratos,
+    client: reqwest::Client,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Route {
+    Flow,
+    Logout,
+    Whoami,
+    SettingsRead,
+    SettingsSubmit,
+}
+
+enum Session {
+    Aal1(String),
+    Aal2(String),
+}
+
+struct Halt(Box<Response>);
+
+impl Halt {
+    fn new(r: Response) -> Self {
+        Self(Box::new(r))
+    }
+
+    fn into_inner(self) -> Response {
+        *self.0
+    }
+}
+
+/// Why the proxy could not be built.
+#[derive(Debug)]
+pub struct ProxyError(String);
+
+impl std::fmt::Display for ProxyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ProxyError {}
+
+impl Proxy {
+    /// Builds the proxy's HTTP client for `kratos`.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the HTTP client cannot be built.
+    pub fn new(kratos: Kratos) -> Result<Self, ProxyError> {
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(fbx_budget::LOOKUP_BOUND)
+            .build()
+            .map_err(|e| ProxyError(format!("the Kratos client: {e}")))?;
+        Ok(Self {
+            inner: Arc::new(Inner { kratos, client }),
+        })
+    }
+
+    /// The `/auth/` routes; everything else under `/auth/` is 404 and reaches nothing.
+    pub fn router(&self) -> Router {
+        Router::new()
+            .route("/auth/{*rest}", axum::routing::any(proxy))
+            .with_state(Arc::clone(&self.inner))
+    }
+}
+
+fn route(method: &Method, path: &str) -> Option<Route> {
+    if *method == Method::GET && path == "/sessions/whoami" {
+        return Some(Route::Whoami);
+    }
+    let rest = path.strip_prefix("/self-service/")?;
+    if *method == Method::GET && (rest == "logout/browser" || rest == "logout") {
+        return Some(Route::Logout);
+    }
+    if *method == Method::GET && (rest == "settings/browser" || rest == "settings/flows") {
+        return Some(Route::SettingsRead);
+    }
+    if *method == Method::POST && rest == "settings" {
+        return Some(Route::SettingsSubmit);
+    }
+    FLOWS.iter().find_map(|flow| {
+        let tail = rest.strip_prefix(flow)?;
+        let get = *method == Method::GET && (tail == "/browser" || tail == "/flows");
+        let post = *method == Method::POST && tail.is_empty();
+        (get || post).then_some(Route::Flow)
+    })
+}
+
+fn refuse(status: StatusCode, code: &'static str, message: &str) -> Response {
+    (
+        status,
+        axum::Json(json!({"code": code, "message": message})),
+    )
+        .into_response()
+}
+
+fn halt(status: StatusCode, code: &'static str, message: &str) -> Halt {
+    Halt::new(refuse(status, code, message))
+}
+
+fn unavailable() -> Halt {
+    halt(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "unavailable",
+        "the identity service did not answer",
+    )
+}
+
+fn not_found() -> Halt {
+    halt(StatusCode::NOT_FOUND, "not_found", "no such route")
+}
+
+fn json_body(headers: &HeaderMap, body: &[u8]) -> Result<Vec<u8>, Halt> {
+    let bad = |m: &str| halt(StatusCode::BAD_REQUEST, "body", m);
+    let kind = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .map(str::trim);
+    if !kind.is_some_and(|k| k.eq_ignore_ascii_case("application/json")) {
+        return Err(bad("a Kratos flow takes application/json only"));
+    }
+    match serde_json::from_slice::<Value>(body) {
+        Ok(v @ Value::Object(_)) => {
+            serde_json::to_vec(&v).map_err(|_unwritable| bad("the body cannot be written again"))
+        }
+        Ok(_) => Err(bad("the body must be a JSON object")),
+        Err(_unparsed) => Err(bad("the body is not JSON")),
+    }
+}
+
+fn error_id(body: &[u8]) -> Option<String> {
+    let v: Value = serde_json::from_slice(body).ok()?;
+    v["error"]["id"].as_str().map(str::to_owned)
+}
+
+fn is_uuid(id: &str) -> bool {
+    id.len() == 36
+        && id.char_indices().all(|(i, c)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                c == '-'
+            } else {
+                c.is_ascii_digit() || ('a'..='f').contains(&c)
+            }
+        })
+}
+
+fn relay(status: StatusCode, headers: &HeaderMap, body: Bytes) -> Response {
+    let mut r = (status, body).into_response();
+    for name in ANSWER_HEADERS {
+        for v in headers.get_all(&name) {
+            r.headers_mut().append(name.clone(), v.clone());
+        }
+    }
+    r
+}
+
+async fn into_response(answer: reqwest::Response) -> Response {
+    let status = StatusCode::from_u16(answer.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let headers = answer.headers().clone();
+    match answer.bytes().await {
+        Ok(body) => relay(status, &headers, body),
+        Err(_unread) => unavailable().into_inner(),
+    }
+}
+
+impl Inner {
+    async fn send(
+        &self,
+        method: Method,
+        base: &reqwest::Url,
+        target: &str,
+        cookie: Option<&HeaderValue>,
+        body: Option<Vec<u8>>,
+    ) -> Result<reqwest::Response, Halt> {
+        let url = base
+            .join(target.trim_start_matches('/'))
+            .map_err(|_unjoinable| not_found())?;
+        let mut req = self
+            .client
+            .request(method, url)
+            .header(header::ACCEPT, "application/json");
+        if let Some(c) = cookie {
+            req = req.header(header::COOKIE, c.clone());
+        }
+        if let Some(b) = body {
+            req = req.header(header::CONTENT_TYPE, "application/json").body(b);
+        }
+        req.send().await.map_err(|_unsent| unavailable())
+    }
+
+    async fn public(
+        &self,
+        method: Method,
+        target: &str,
+        cookie: Option<&HeaderValue>,
+        body: Option<Vec<u8>>,
+    ) -> Result<reqwest::Response, Halt> {
+        self.send(method, &self.kratos.public, target, cookie, body)
+            .await
+    }
+
+    async fn whoami(&self, cookie: Option<&HeaderValue>) -> Result<reqwest::Response, Halt> {
+        let answer = self
+            .public(Method::GET, "/sessions/whoami", cookie, None)
+            .await?;
+        if answer.status() != reqwest::StatusCode::FORBIDDEN {
+            return Ok(answer);
+        }
+        let headers = answer.headers().clone();
+        let body = answer.bytes().await.map_err(|_unread| unavailable())?;
+        if error_id(&body).as_deref() == Some("session_aal2_required") {
+            return Err(Halt::new(self.step_up(cookie).await));
+        }
+        Err(Halt::new(relay(StatusCode::FORBIDDEN, &headers, body)))
+    }
+
+    async fn session(&self, cookie: Option<&HeaderValue>) -> Result<Session, Halt> {
+        let answer = self.whoami(cookie).await?;
+        if !answer.status().is_success() {
+            return Err(Halt::new(into_response(answer).await));
+        }
+        let body = answer.bytes().await.map_err(|_unread| unavailable())?;
+        let v: Value = serde_json::from_slice(&body).map_err(|_unparsed| unavailable())?;
+        let id = v["identity"]["id"].as_str().unwrap_or_default().to_owned();
+        let none = || halt(StatusCode::UNAUTHORIZED, "session", "no active session");
+        if !is_uuid(&id) || v["active"] != Value::Bool(true) {
+            return Err(none());
+        }
+        match v["authenticator_assurance_level"].as_str() {
+            Some("aal2") => Ok(Session::Aal2(id)),
+            Some("aal1") => Ok(Session::Aal1(id)),
+            _ => Err(none()),
+        }
+    }
+
+    async fn step_up(&self, cookie: Option<&HeaderValue>) -> Response {
+        let answer = match self
+            .public(
+                Method::GET,
+                "/self-service/login/browser?aal=aal2",
+                cookie,
+                None,
+            )
+            .await
+        {
+            Ok(a) => a,
+            Err(r) => return r.into_inner(),
+        };
+        let cookies: Vec<HeaderValue> = answer
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .cloned()
+            .collect();
+        let Ok(body) = answer.bytes().await else {
+            return unavailable().into_inner();
+        };
+        let flow = serde_json::from_slice::<Value>(&body)
+            .ok()
+            .and_then(|v| v["id"].as_str().map(str::to_owned));
+        let Some(flow) = flow else {
+            return unavailable().into_inner();
+        };
+        let mut r = (
+            StatusCode::FORBIDDEN,
+            axum::Json(json!({
+                "code": "aal",
+                "message": "sign in with your second factor",
+                "flow": flow,
+            })),
+        )
+            .into_response();
+        for c in cookies {
+            r.headers_mut().append(header::SET_COOKIE, c);
+        }
+        r
+    }
+
+    async fn credentials(&self, identity: &str) -> Result<Vec<String>, Halt> {
+        if !is_uuid(identity) {
+            return Err(unavailable());
+        }
+        let answer = self
+            .send(
+                Method::GET,
+                &self.kratos.admin,
+                &format!("/admin/identities/{identity}"),
+                None,
+                None,
+            )
+            .await?;
+        if !answer.status().is_success() {
+            return Err(unavailable());
+        }
+        let body = answer.bytes().await.map_err(|_unread| unavailable())?;
+        let v: Value = serde_json::from_slice(&body).map_err(|_unparsed| unavailable())?;
+        let map = v["credentials"].as_object().ok_or_else(unavailable)?;
+        Ok(map.keys().cloned().collect())
+    }
+
+    async fn settings_allowed(&self, session: &Session, form: &Value) -> Result<(), Halt> {
+        let aal = || {
+            halt(
+                StatusCode::FORBIDDEN,
+                "aal",
+                "this change needs a second-factor sign-in",
+            )
+        };
+        let method = form["method"].as_str().unwrap_or_default();
+        let set = |name: &str| {
+            !matches!(
+                form.get(name),
+                None | Some(Value::Null | Value::Bool(false))
+            )
+        };
+        match session {
+            Session::Aal1(identity) => {
+                let adds_totp = method == "totp"
+                    && form["totp_code"].as_str().is_some_and(|c| !c.is_empty())
+                    && !set("totp_unlink");
+                if !adds_totp
+                    || self
+                        .credentials(identity)
+                        .await?
+                        .iter()
+                        .any(|c| c == "totp")
+                {
+                    return Err(aal());
+                }
+                Ok(())
+            }
+            Session::Aal2(identity) => {
+                let removal = match method {
+                    "totp" if set("totp_unlink") => Some("totp"),
+                    "webauthn" if set("webauthn_remove") => Some("webauthn"),
+                    "passkey" if set("passkey_remove") => Some("passkey"),
+                    _ => None,
+                };
+                let Some(gone) = removal else {
+                    return Ok(());
+                };
+                let held = self.credentials(identity).await?;
+                if held
+                    .iter()
+                    .any(|c| c != gone && SECOND_FACTORS.contains(&c.as_str()))
+                {
+                    Ok(())
+                } else {
+                    Err(aal())
+                }
+            }
+        }
+    }
+
+    async fn serve(
+        &self,
+        method: Method,
+        uri: &Uri,
+        headers: &HeaderMap,
+        body: &[u8],
+    ) -> Result<Response, Halt> {
+        let path = uri.path().strip_prefix("/auth").ok_or_else(not_found)?;
+        if path.split('/').any(|s| s == ".." || s == ".") {
+            return Err(not_found());
+        }
+        let kind = route(&method, path).ok_or_else(not_found)?;
+        let target = uri
+            .query()
+            .map_or_else(|| path.to_owned(), |q| format!("{path}?{q}"));
+        let cookie = headers.get(header::COOKIE);
+        let form = if method == Method::POST {
+            Some(json_body(headers, body)?)
+        } else {
+            None
+        };
+        match kind {
+            Route::Flow | Route::Logout => {}
+            Route::Whoami => return Ok(into_response(self.whoami(cookie).await?).await),
+            Route::SettingsRead => {
+                self.session(cookie).await?;
+            }
+            Route::SettingsSubmit => {
+                let session = self.session(cookie).await?;
+                let parsed: Value = form
+                    .as_deref()
+                    .and_then(|b| serde_json::from_slice(b).ok())
+                    .unwrap_or(Value::Null);
+                self.settings_allowed(&session, &parsed).await?;
+            }
+        }
+        Ok(into_response(self.public(method, &target, cookie, form).await?).await)
+    }
+}
+
+async fn proxy(
+    State(inner): State<Arc<Inner>>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    match inner.serve(method, &uri, &headers, &body).await {
+        Ok(r) => r,
+        Err(r) => r.into_inner(),
+    }
+}
