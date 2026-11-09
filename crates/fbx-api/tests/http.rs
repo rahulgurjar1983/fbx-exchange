@@ -3532,7 +3532,12 @@ async fn an_unadmitted_request_from_a_new_address_leaves_no_row_and_one_64_is_on
 async fn every_key_write_needs_the_session_token_and_the_page_origin_and_every_answer_its_position()
 {
     let p = page_server(true).await;
-    let (_, id) = p.key("read").await;
+    let (key, id) = p.key("read").await;
+    let (status, v) = p.s.call(&key, "GET", "/v1/balance", Value::Null).await;
+    assert_eq!(
+        status, 200,
+        "the key is used once, so it remembers an address: {v}"
+    );
     let token = p.write[0].1.clone();
     let refusals: Vec<(Vec<(&str, String)>, &str)> = vec![
         (vec![("origin", ORIGIN.to_owned())], "no token"),
@@ -3575,6 +3580,11 @@ async fn every_key_write_needs_the_session_token_and_the_page_origin_and_every_a
     let listed = p.list().await;
     assert_eq!(listed.len(), 1, "no refused write made a key: {listed:?}");
     assert_eq!(listed[0]["state"], "active", "no refused write revoked it");
+    assert_eq!(
+        listed[0]["addresses"],
+        json!(["127.0.0.1"]),
+        "no refused clear erased its addresses"
+    );
     let (status, v, _) =
         p.s.with_cookie(&p.cookie, "GET", "/v1/keys", &[], &Value::Null)
             .await;
