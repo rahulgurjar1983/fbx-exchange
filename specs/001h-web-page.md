@@ -91,12 +91,12 @@ are requested with `Accept: application/json` and submitted as JSON, with the fl
    - **Client order ids.** Each order the user submits gets a new `client_id`: a random integer
      from 1 to 2^53 − 1 from `crypto.getRandomValues`, kept in memory with the order's fields until
      its outcome is known. A retry of that order sends the same id and the same fields. A repeated
-     id returns the first order's answer (spec 1 rule 2), so the page compares the answer's side,
-     price, size and time in force with what it sent: on a first send (not a retry), a mismatch
-     means the random id hit an earlier order of this account, and the page sends the order once
-     more under a new id; on a retry, a mismatch is shown as "this order id was used before;
-     check your open orders" and nothing is resent. After a reload the ids are gone, so the page
-     offers no retry.
+     id returns the first order's answer (spec 1 rule 2), and that answer (`{reply, order}`) does
+     not say which order it was, so the page avoids repeats instead: it keeps every `client_id`
+     named in the history it has read, and draws again while the id it drew is one of them. An id
+     another client of the same account used and the page has not read yet can still repeat; at
+     one in 2^53 per order, the page does not guard it further. After a reload the ids are gone,
+     so the page offers no retry.
    - **Finding a place's outcome.** The page finds the history's acceptance or rejection record
      whose `client_id` it sent; an acceptance names the exchange's order id, which open orders,
      fills, cancels, expiries and replacements name, so the page follows the order from there.
@@ -204,8 +204,9 @@ specifies them with the API.
      outcome found through its `client_id` in the history (resting under open orders, the fill in
      the history, the rejection with its reason); a retry of the resting one sends the same `client_id`, the
      exchange answers with the first order's id, and open orders hold that order once;
-   - a forced id collision: the test makes the page's random source return an id this account
-     already used; the page places the new order under a new id, and both orders show;
+   - a forced id repeat: the test makes the page's random source return, first, an id this
+     account's history already holds; the page draws again, places the new order under the next
+     id, and both orders show;
    - a fresh registration whose `continue_with` is removed by the test still verifies through a
      new verification flow;
    - sign-out stopped before it reaches Kratos (`route.abort`) shows "sign-out failed" and not
