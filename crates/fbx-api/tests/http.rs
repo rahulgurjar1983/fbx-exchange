@@ -3154,3 +3154,167 @@ async fn a_retry_after_the_sign_in_bound_sends_no_second_open() {
     let account = account.expect("the account opens once the bucket is back");
     assert_eq!(s.opened(&account).await, 1, "account_opened journaled once");
 }
+
+#[tokio::test]
+async fn behind_the_front_two_addresses_in_one_64_share_a_bucket_and_another_64_has_its_own() {
+    let p = parts().await;
+    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+    let s = serve_on(p, Arc::clone(&clock)).await;
+    let unknown = Key {
+        id: [7; 16],
+        secret: [1; 32],
+    };
+    for i in 0..100 {
+        let (status, v) = s
+            .call_from(&unknown, "/v1/balance", &["2001:db8:7:1::1"])
+            .await;
+        assert_eq!((status, v["code"].clone()), (401, json!("key")), "{i}: {v}");
+    }
+    let (status, v) = s
+        .call_from(&unknown, "/v1/balance", &["2001:db8:7:1::2"])
+        .await;
+    assert_eq!(
+        (status, v["code"].clone()),
+        (429, json!("rate")),
+        "another address in the same /64 shares its bucket: {v}"
+    );
+    let (status, v) = s
+        .call_from(&unknown, "/v1/balance", &["2001:db8:7:2::1"])
+        .await;
+    assert_eq!(
+        (status, v["code"].clone()),
+        (401, json!("key")),
+        "another /64 has its own bucket: {v}"
+    );
+}
+
+#[derive(Debug, Default)]
+struct LockingKratos {
+    deleted: Mutex<Vec<String>>,
+}
+
+impl fbx_api::auth::Transport for LockingKratos {
+    fn send(
+        &self,
+        call: fbx_api::auth::Call,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Option<fbx_api::auth::Reply>> + Send + '_>> {
+        Box::pin(async move {
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(
+                axum::http::header::CONTENT_TYPE,
+                axum::http::HeaderValue::from_static("application/json"),
+            );
+            let form: Value = call
+                .body
+                .as_deref()
+                .and_then(|b| serde_json::from_slice(b).ok())
+                .unwrap_or(Value::Null);
+            let (status, body) = match (call.method.as_str(), call.url.path()) {
+                ("POST", "/self-service/login") if form["method"] == "password" => {
+                    headers.insert(
+                        axum::http::header::SET_COOKIE,
+                        axum::http::HeaderValue::from_static("ory_kratos_session=locked; Path=/"),
+                    );
+                    (
+                        422,
+                        json!({"error": {"id": "browser_location_change_required"}}),
+                    )
+                }
+                ("POST", "/self-service/login") => (
+                    400,
+                    json!({"ui": {"messages": [], "nodes": [{"messages": [{"id": 4_000_008}]}]}}),
+                ),
+                ("GET", "/admin/identities") => (200, json!([{"id": IDENTITY_X}])),
+                ("DELETE", path) => {
+                    self.deleted.lock().expect("deleted").push(path.to_owned());
+                    (204, Value::Null)
+                }
+                _ => (404, json!({})),
+            };
+            Some(fbx_api::auth::Reply {
+                status: axum::http::StatusCode::from_u16(status).expect("a status"),
+                headers,
+                body: if body.is_null() {
+                    axum::body::Bytes::new()
+                } else {
+                    axum::body::Bytes::from(body.to_string())
+                },
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_signed_request_on_an_api_key_is_admitted_after_its_identity_is_locked_out() {
+    use tower::ServiceExt;
+    let s = serve_with(
+        parts().await,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        config(),
+    )
+    .await;
+    let key = trader(&s, A).await;
+    let kratos = Arc::new(LockingKratos::default());
+    let proxy = fbx_api::auth::Proxy::with_transport(
+        fbx_api::auth::Kratos {
+            public: "http://kratos-public/".parse().expect("a URL"),
+            admin: "http://kratos-admin/".parse().expect("a URL"),
+        },
+        Arc::new(s.app.clone()),
+        {
+            let k: Arc<dyn fbx_api::auth::Transport> = Arc::<LockingKratos>::clone(&kratos);
+            k
+        },
+        fbx_api::auth::Limits::default(),
+    );
+    let submit = async |body: Value, cookie: Option<&str>| {
+        let mut request = axum::http::Request::post("/auth/self-service/login?flow=f")
+            .header("content-type", "application/json");
+        if let Some(c) = cookie {
+            request = request.header("cookie", c);
+        }
+        let mut request = request
+            .body(axum::body::Body::from(body.to_string()))
+            .expect("a request");
+        request
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(SocketAddr::from((
+                [127, 0, 0, 1],
+                40_000,
+            ))));
+        proxy
+            .router()
+            .oneshot(request)
+            .await
+            .expect("a router never fails")
+            .status()
+            .as_u16()
+    };
+    let stepped = submit(
+        json!({"method": "password", "identifier": "a@x.test", "password": "p", "csrf_token": "t"}),
+        None,
+    )
+    .await;
+    assert_eq!(stepped, 422);
+    for _ in 0..5 {
+        let status = submit(
+            json!({"method": "totp", "totp_code": "000000", "csrf_token": "t"}),
+            Some("ory_kratos_session=locked"),
+        )
+        .await;
+        assert_eq!(status, 400);
+    }
+    for _ in 0..100 {
+        if !kratos.deleted.lock().expect("deleted").is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        *kratos.deleted.lock().expect("deleted"),
+        [format!("/admin/identities/{IDENTITY_X}/sessions")],
+        "the identity is locked out and its sessions ended"
+    );
+    let (status, v) = s.call(&key, "GET", "/v1/balance", Value::Null).await;
+    assert_eq!(status, 200, "the API key still works: {v}");
+}
