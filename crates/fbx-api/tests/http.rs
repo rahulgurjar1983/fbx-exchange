@@ -520,6 +520,47 @@ impl Server {
         (status, v)
     }
 
+    async fn call_headers(
+        &self,
+        key: &Key,
+        method: &str,
+        target: &str,
+        body: &Value,
+    ) -> (u16, reqwest::header::HeaderMap) {
+        let nonce = self.nonce.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let bytes = if body.is_null() {
+            Vec::new()
+        } else {
+            serde_json::to_vec(body).expect("json")
+        };
+        let ts = now_millis();
+        let sig = sign(
+            &key.secret,
+            &self.generation,
+            ts,
+            nonce,
+            method,
+            target,
+            &bytes,
+        );
+        let r = reqwest::Client::new()
+            .request(
+                method.parse().expect("a method"),
+                format!("http://{}{target}", self.addr),
+            )
+            .header("fbx-key", hex(&key.id))
+            .header("fbx-generation", self.generation.clone())
+            .header("fbx-timestamp", ts.to_string())
+            .header("fbx-nonce", nonce.to_string())
+            .header("fbx-signature", sig)
+            .header("content-type", "application/json")
+            .body(bytes)
+            .send()
+            .await
+            .expect("an answer");
+        (r.status().as_u16(), r.headers().clone())
+    }
+
     async fn call(&self, key: &Key, method: &str, target: &str, body: Value) -> (u16, Value) {
         let n = self.nonce.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.signed(key, n, method, target, &body).await
@@ -580,6 +621,36 @@ async fn a_signed_place_answers_with_the_watermark_of_its_record_once_archived()
     assert_eq!(status, 200);
     assert_eq!(open["orders"][0]["id"], v["order"]);
     assert_eq!(open["orders"][0]["fee_reserved"], "4000");
+}
+
+#[tokio::test]
+async fn every_answer_to_a_signed_request_is_no_store() {
+    let s = server().await;
+    let key = trader(&s, A).await;
+    let history = format!("/v1/history?from_gen={}&from_seq=1", s.generation);
+    let cases = [
+        ("GET", "/v1/balance", Value::Null, 200),
+        ("GET", "/v1/orders/open", Value::Null, 200),
+        ("GET", history.as_str(), Value::Null, 200),
+        ("GET", "/v1/markets", Value::Null, 200),
+        ("POST", "/v1/orders", order(31, "buy", 10_000_000, 1), 200),
+        ("POST", "/v1/orders", json!({"client_id": 32}), 400),
+        ("DELETE", "/v1/orders/999999", Value::Null, 409),
+        ("POST", "/v1/faucet", Value::Null, 409),
+    ];
+    for (method, target, body, want) in cases {
+        let (status, headers) = s.call_headers(&key, method, target, &body).await;
+        assert_eq!(status, want, "{method} {target}");
+        assert_eq!(
+            headers
+                .get_all("cache-control")
+                .iter()
+                .map(|v| v.to_str().expect("ascii"))
+                .collect::<Vec<_>>(),
+            ["no-store"],
+            "{method} {target}: an answer to a signed request is no-store (spec 1h)"
+        );
+    }
 }
 
 #[tokio::test]
@@ -2002,6 +2073,20 @@ impl Server {
         )
     }
 
+    async fn opened_at(&self, account: &str) -> (i64, String) {
+        let row = connect(&self.parts.journal_admin)
+            .await
+            .query_one(
+                "SELECT seq, encode(generation, 'hex') FROM journal \
+                 WHERE (line::jsonb ->> 'kind') = 'account_opened' \
+                 AND (line::jsonb ->> 'account') = $1",
+                &[&account],
+            )
+            .await
+            .expect("one account_opened record");
+        (row.get(0), row.get(1))
+    }
+
     async fn opened(&self, account: &str) -> i64 {
         connect(&self.parts.journal_admin)
             .await
@@ -2055,7 +2140,27 @@ async fn a_first_aal2_session_opens_its_account_once_and_then_reads_it() {
         "no CORS"
     );
     assert_eq!(s.opened(&account).await, 1, "account_opened journaled once");
-    let (status, v, _) = s
+    let (seq, generation) = s.opened_at(&account).await;
+    assert_eq!(
+        v["opened"],
+        json!({"gen": generation, "seq": seq}),
+        "the session names its account_opened record's position (spec 1h)"
+    );
+    let (status, history, _) = s
+        .with_cookie(
+            "ory_kratos_session=s1",
+            "GET",
+            &format!("/v1/history?from_gen={generation}&from_seq={seq}"),
+            &[],
+            &Value::Null,
+        )
+        .await;
+    assert_eq!(status, 200, "{history}");
+    assert_eq!(
+        history["entries"][0]["kind"], "account_opened",
+        "a history read from opened starts at the account's first record: {history}"
+    );
+    let (status, v, headers) = s
         .with_cookie(
             "ory_kratos_session=s1",
             "GET",
@@ -2066,6 +2171,13 @@ async fn a_first_aal2_session_opens_its_account_once_and_then_reads_it() {
         .await;
     assert_eq!(status, 200, "{v}");
     assert!(v["usdt_available"].is_string(), "{v}");
+    assert_eq!(
+        headers
+            .get("cache-control")
+            .map(hyper::http::HeaderValue::as_bytes),
+        Some(&b"no-store"[..]),
+        "an answer to a session is no-store (spec 1h)"
+    );
     let (status, again, _) = s
         .with_cookie(
             "ory_kratos_session=s1",

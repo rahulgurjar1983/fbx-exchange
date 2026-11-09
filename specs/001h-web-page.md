@@ -49,10 +49,8 @@ phase 3 it runs in the local stack only, beside Kratos (spec 1 part 2, identity 
 2. **Where an account's history starts.** `GET /v1/session` also answers `opened`: `{gen, seq}`,
    the position of the account's `account_opened` record, so a page can read the account's whole
    history from its first record.
-3. **Open orders name their client order id.** Each order in `GET /v1/orders/open` also carries
-   its `client_id`, so a page can match an order to the place it sent.
 
-All three are tested in `crates/fbx-api/tests/` with the rest of the API, test first.
+Both are tested in `crates/fbx-api/tests/` with the rest of the API, test first.
 
 ## Phase 1: screens
 
@@ -99,10 +97,11 @@ are requested with `Accept: application/json` and submitted as JSON, with the fl
      more under a new id; on a retry, a mismatch is shown as "this order id was used before;
      check your open orders" and nothing is resent. After a reload the ids are gone, so the page
      offers no retry.
-   - **Finding a place's outcome.** The page matches by `client_id`: in open orders (API change
-     3), and in the history's acceptance or rejection record, which names both the `client_id`
-     and, once accepted, the exchange's order id. Fills, cancels and expiries name the order id,
-     so the page follows them from the acceptance.
+   - **Finding a place's outcome.** The page finds the history's acceptance or rejection record
+     whose `client_id` it sent; an acceptance names the exchange's order id, which open orders,
+     fills, cancels, expiries and replacements name, so the page follows the order from there.
+     (Open orders carry no `client_id`: the engine keeps it only in each account's answers, and
+     an index from order to client id would be a change to its state.)
    - **Open orders** (`GET /v1/orders/open`): each with its side, price, remaining size, time in
      force, `batch` and `seq` as the API returns them, its queued requests, and its fee reserve; a
      cancel button each, and cancel all. A cancel answered `queued` shows "cancel queued: it
@@ -202,8 +201,8 @@ specifies them with the API.
    - three lost places: the test lets each request reach the exchange and then drops the answer
      (Playwright `route.fetch` then `route.abort`). One rests, one fills against a resting sell,
      and one is rejected for funds. For each the page shows "outcome unknown" and then the real
-     outcome found by its `client_id` (resting under open orders, the fill in the history, the
-     rejection with its reason); a retry of the resting one sends the same `client_id`, the
+     outcome found through its `client_id` in the history (resting under open orders, the fill in
+     the history, the rejection with its reason); a retry of the resting one sends the same `client_id`, the
      exchange answers with the first order's id, and open orders hold that order once;
    - a forced id collision: the test makes the page's random source return an id this account
      already used; the page places the new order under a new id, and both orders show;
@@ -232,8 +231,7 @@ specifies them with the API.
    all its digits.
 6. **API changes.** `cargo test -p fbx-api` holds a test per change: a signed-in answer of each
    route carries `no-store`; `GET /v1/session`'s `opened` is the position of that account's
-   `account_opened` record, and a history read from it returns that record first; each open
-   order's `client_id` is the one its place sent.
+   `account_opened` record, and a history read from it returns that record first.
 7. The Docker smoke and `check/kratos_flows.py` still pass; the README and `docs/` name the page.
 
 ### Phase 2
