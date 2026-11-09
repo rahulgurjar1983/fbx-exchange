@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+set -euo pipefail
+shopt -s inherit_errexit
+
+for v in UV_VERSION UV_SHA256 PYTHON_VERSION GO_VERSION GO_SHA256 MINIO_RELEASE MINIO_COMMIT FBX_CI_TARGET; do
+  [ -n "${!v:-}" ] || { echo "$v is required" >&2; exit 1; }
+done
+case "$FBX_CI_TARGET" in main | pr) ;; *) echo "FBX_CI_TARGET must be main or pr" >&2; exit 1 ;; esac
+for t in curl sha256sum tar git du find; do
+  command -v "$t" >/dev/null || { echo "$t is required" >&2; exit 1; }
+done
+
+here="$(cd "$(dirname "$0")" && pwd)"
+tools="${FBX_CI_TOOLS:-$HOME/.cache/fbx-ci}"
+run="${RUNNER_TEMP:-$(mktemp -d)}/fbx-ci"
+rm -rf "$run"
+mkdir -p "$tools/downloads" "$run"
+
+verified() {
+  local url="$1" sha="$2" out="$tools/downloads/$3"
+  if [ ! -f "$out" ]; then
+    curl -sSfL --retry 40 --retry-all-errors --retry-delay 20 --retry-max-time 900 -o "$out.part" "$url" \
+      || { rm -f "$out.part"; echo "could not download $url" >&2; exit 1; }
+    mv "$out.part" "$out"
+  fi
+  echo "$sha  $out" | sha256sum -c --quiet - \
+    || { rm -f "$out"; echo "$url does not have the pinned SHA-256" >&2; exit 1; }
+  printf '%s\n' "$out"
+}
+
+uv_tar="$(verified "https://github.com/astral-sh/uv/releases/download/$UV_VERSION/uv-x86_64-unknown-linux-gnu.tar.gz" "$UV_SHA256" "uv-$UV_VERSION.tar.gz")"
+tar -xzf "$uv_tar" -C "$run"
+uv="$run/uv-x86_64-unknown-linux-gnu/uv"
+"$uv" --version | grep -qF "uv $UV_VERSION " || { echo "$uv is not uv $UV_VERSION" >&2; exit 1; }
+
+export UV_PYTHON_INSTALL_DIR="$tools/python" UV_CACHE_DIR="$tools/uv-cache" UV_HTTP_RETRIES=20
+"$uv" python install --quiet "$PYTHON_VERSION"
+venv="$run/venv"
+"$uv" venv --quiet --python "$PYTHON_VERSION" --python-preference only-managed "$venv"
+"$uv" pip install --quiet --require-hashes --python "$venv/bin/python" -r "$here/ci-requirements.txt"
+"$venv/bin/python3" --version | grep -qxF "Python $PYTHON_VERSION" \
+  || { echo "$venv/bin/python3 is not Python $PYTHON_VERSION" >&2; exit 1; }
+
+minio="$tools/bin/minio"
+if ! { [ -x "$minio" ] && grep -a -q "vcs.revision=$MINIO_COMMIT" "$minio"; }; then
+  go_tar="$(verified "https://go.dev/dl/go$GO_VERSION.linux-amd64.tar.gz" "$GO_SHA256" "go-$GO_VERSION.tar.gz")"
+  tar -xzf "$go_tar" -C "$run"
+  git clone --quiet --depth 1 --branch "$MINIO_RELEASE" https://github.com/minio/minio.git "$run/minio"
+  [ "$(git -C "$run/minio" rev-parse HEAD)" = "$MINIO_COMMIT" ] \
+    || { echo "MinIO $MINIO_RELEASE is not commit $MINIO_COMMIT" >&2; exit 1; }
+  mkdir -p "$tools/bin"
+  (cd "$run/minio" && CGO_ENABLED=0 GOTOOLCHAIN=local GOPATH="$tools/gopath" GOCACHE="$tools/gocache" \
+    "$run/go/bin/go" build -trimpath -o "$minio.part" .)
+  mv "$minio.part" "$minio"
+  rm -rf "$run/minio" "$run/go"
+  grep -a -q "vcs.revision=$MINIO_COMMIT" "$minio" || { echo "$minio was not built from $MINIO_COMMIT" >&2; exit 1; }
+fi
+
+target="$tools/target-$FBX_CI_TARGET"
+stamp="$tools/target-$FBX_CI_TARGET.sized"
+if [ -d "$target" ] && { [ ! -f "$stamp" ] || [ -n "$(find "$stamp" -mmin +1440)" ]; }; then
+  if [ "$(du -s --block-size=1G "$target" | cut -f1)" -gt 40 ]; then
+    rm -rf "$target"
+  fi
+  touch "$stamp"
+fi
+
+if [ -n "${GITHUB_PATH:-}" ]; then
+  echo "$run/uv-x86_64-unknown-linux-gnu" >> "$GITHUB_PATH"
+  echo "$venv/bin" >> "$GITHUB_PATH"
+  echo "$tools/bin" >> "$GITHUB_PATH"
+fi
+if [ -n "${GITHUB_ENV:-}" ]; then
+  echo "CARGO_TARGET_DIR=$target" >> "$GITHUB_ENV"
+fi
+echo "PASS: uv $UV_VERSION from its checked tarball, Python $PYTHON_VERSION with hash-checked repo-doc tools, MinIO $MINIO_COMMIT, target $target"
