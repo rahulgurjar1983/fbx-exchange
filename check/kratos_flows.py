@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parent.parent
 KRATOS = "oryd/kratos@sha256:2a13bb8d362c7a7ae33bd7c0f5168aee46921f15c916a06346db91c06dc76643"
 MAILPIT = "axllent/mailpit@sha256:0790692be935ea4420d085694f7985b1f692ca6a8771ab0e0bd8ba75ac180498"
 STACK = ["-f", str(ROOT / "deploy" / "compose.yaml"), "-f", str(ROOT / "deploy" / "compose.identity.yaml")]
-FILES = [*STACK, "-f", str(ROOT / "check" / "kratos.compose.yaml")]
+FILES = [*STACK, "-f", str(ROOT / "check" / "smoke.compose.yaml"), "-f", str(ROOT / "check" / "kratos.compose.yaml")]
 PER_FLOW = {"id", "issued_at", "expires_at", "request_url", "updated_at", "created_at"}
 
 
@@ -410,16 +410,39 @@ def ports_are_private(project, env, image):
     passed("on identity-admin Kratos's public and admin ports open; from postgres, on Kratos's store network, neither does")
 
 
-def ready(kratos):
-    for _ in range(120):
+def ready(admin, auth):
+    for _ in range(240):
         try:
-            with urllib.request.urlopen(f"{kratos}/health/ready", timeout=5) as resp:
-                if resp.status == 200:
-                    return
+            with urllib.request.urlopen(f"{admin}/health/ready", timeout=5) as resp:
+                kratos_ready = resp.status == 200
         except OSError:
-            pass
+            kratos_ready = False
+        if kratos_ready:
+            status, answer = Client(auth).call("GET", "/sessions/whoami")
+            if status == 401 and isinstance(answer, dict) and answer.get("error", {}).get("id") == "session_inactive":
+                return
         time.sleep(0.5)
-    fail("Kratos was not ready in 60 s")
+    fail("Kratos, through the exchange's /auth/ proxy, did not answer in 120 s")
+
+
+def proxy_refusals(auth):
+    c = Client(auth)
+    flow = start(c, "login")
+    req = urllib.request.Request(f"{auth}/self-service/login?flow={flow['id']}", method="POST",
+                                 data=b"method=password&identifier=a%40example.test&password=x",
+                                 headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"})
+    try:
+        r = c.opener.open(req, timeout=30)
+    except urllib.error.HTTPError as e:
+        r = e
+    answer = json.loads(r.read() or b"null")
+    if r.status != 400 or not isinstance(answer, dict) or answer.get("code") != "body":
+        fail(f"a form-encoded login through the proxy must be 400 body: {r.status} {answer}")
+    for path in ("/admin/identities", "/health/ready", "/self-service/recovery/browser", "/self-service/login/api"):
+        status, answer = Client(auth).call("GET", path)
+        if status != 404:
+            fail(f"/auth{path} must be 404 through the proxy: {status} {answer}")
+    passed("through the exchange, the /auth/ proxy refuses a form-encoded flow submission (400 body) and has no admin, health, recovery or API-flow route (404)")
 
 
 def main():
@@ -431,19 +454,22 @@ def main():
         secrets_dir = Path(tmp) / "secrets"
         subprocess.run([str(ROOT / "deploy" / "make-secrets.sh"), str(secrets_dir)], check=True, capture_output=True)
         env = {**os.environ, "FBX_SECRETS": str(secrets_dir), "FBX_ENVIRONMENT": "local",
-               "FBX_UID": str(os.getuid()), "FBX_GID": str(os.getgid())}
+               "FBX_UID": str(os.getuid()), "FBX_GID": str(os.getgid()), "FBX_PORT": "", "FBX_TAG": project,
+               "FBX_SMOKE_CHRONYC": str(ROOT / "check" / "fixtures" / "trusted-chronyc")}
         config = stack_config(env)
         check_pins(config)
         check_secrets(secrets_dir)
         try:
-            r = compose(project, env, "up", "-d", "--wait", "--quiet-pull", "kratos", "kratos-probe", "mailpit", check=False)
+            r = compose(project, env, "up", "-d", "--wait", "--quiet-pull", "--build", "front", "kratos-probe", "mailpit",
+                        check=False, timeout=2400)
             if r.returncode != 0:
                 logs = compose(project, env, "logs", "--no-color", "--tail", "60", check=False).stdout
                 fail(f"the identity stack did not come up: {r.stderr[-2000:]}\n{logs[-4000:]}")
-            kratos = f"http://127.0.0.1:{port(project, env, 'kratos-probe', 4433)}"
+            auth = f"http://127.0.0.1:{port(project, env, 'exchange', 8081)}/auth"
             admin = f"http://127.0.0.1:{port(project, env, 'kratos-probe', 4434)}"
             mailpit = f"http://127.0.0.1:{port(project, env, 'mailpit', 8025)}"
-            ready(kratos)
+            ready(admin, auth)
+            proxy_refusals(auth)
             ports_are_private(project, env, config["services"]["postgres"]["image"])
             kratos_database_is_private(project, env)
 
@@ -457,9 +483,9 @@ def main():
                     r = compose(project, env, "up", "-d", "--force-recreate", "--no-deps", "kratos", check=False)
                 if r.returncode != 0:
                     fail(f"Kratos did not restart: {r.stderr[-2000:]}")
-                ready(kratos)
+                ready(admin, auth)
 
-            flows(kratos, admin, mailpit, restart)
+            flows(auth, admin, mailpit, restart)
         finally:
             down = compose(project, env, "down", "-v", "--remove-orphans", "--timeout", "5", check=False)
         if down.returncode != 0:
