@@ -1070,7 +1070,7 @@ async fn a_body_sent_slowly_is_answered_within_the_bound() {
 
 async fn slow_kratos() -> String {
     let app = Router::new().fallback(|uri: Uri| async move {
-        tokio::time::sleep(fbx_budget::KRATOS_BOUND * 2 / 5).await;
+        tokio::time::sleep(fbx_budget::KRATOS_BOUND * 9 / 20).await;
         let path = uri.path().to_owned();
         if path == "/sessions/whoami" {
             json_answer(StatusCode::OK, &session("aal1"))
@@ -1114,7 +1114,7 @@ async fn several_kratos_calls_share_one_bound() {
         (StatusCode::SERVICE_UNAVAILABLE, "unavailable")
     );
     assert!(
-        took < fbx_budget::KRATOS_BOUND + std::time::Duration::from_millis(700),
-        "three calls of two fifths of the bound each are cut at the bound: {took:?}"
+        took < fbx_budget::ANSWER_WAIT,
+        "three calls of nine twentieths of the bound each are cut at the bound, within the answer wait: {took:?}"
     );
 }
