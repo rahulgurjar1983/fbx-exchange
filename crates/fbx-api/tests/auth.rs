@@ -173,6 +173,8 @@ fn whoami(aal: &'static str) -> Answer {
     Arc::new(move |s| {
         if s.target.starts_with("/sessions/whoami") {
             json_answer(StatusCode::OK, &session(aal))
+        } else if s.target.starts_with("/self-service/login/browser") {
+            json_answer(StatusCode::OK, &json!({"id": "aal2-flow"}))
         } else {
             json_answer(StatusCode::OK, &json!({"state": "success"}))
         }
