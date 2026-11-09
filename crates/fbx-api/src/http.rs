@@ -1718,8 +1718,17 @@ fn no_store(mut r: Response) -> Response {
     r
 }
 
-fn done() -> Response {
-    no_store((StatusCode::OK, Json(json!({"done": true}))).into_response())
+impl AppState {
+    fn keys_answer(&self, mut body: Value) -> Response {
+        if let Some(fields) = body.as_object_mut() {
+            fields.insert(
+                "watermark".to_owned(),
+                position_json(self.acknowledged(), &self.generation),
+            );
+            fields.insert("generation".to_owned(), json!(self.generation));
+        }
+        no_store((StatusCode::OK, Json(body)).into_response())
+    }
 }
 
 const fn scope_name(scope: Scope) -> &'static str {
@@ -1757,7 +1766,7 @@ async fn keys_list(State(st): Shared, ConnectInfo(peer): Peer, headers: HeaderMa
                     })
                 })
                 .collect();
-            no_store((StatusCode::OK, Json(json!({"keys": keys}))).into_response())
+            st.keys_answer(json!({"keys": keys}))
         }
         Err(e) => st.error(e),
     }
@@ -1814,13 +1823,9 @@ async fn keys_make(
     )
     .await
     {
-        Ok((id, secret)) => no_store(
-            (
-                StatusCode::OK,
-                Json(json!({"id": signing::hex(&id), "secret": signing::hex(&secret)})),
-            )
-                .into_response(),
-        ),
+        Ok((id, secret)) => {
+            st.keys_answer(json!({"id": signing::hex(&id), "secret": signing::hex(&secret)}))
+        }
         Err(e) => st.error(e),
     }
 }
@@ -1836,7 +1841,7 @@ async fn key_revoke(
         Err(e) => return st.error(e),
     };
     match bounded("the key store is unavailable", st.keys.revoke(key)).await {
-        Ok(_) => done(),
+        Ok(_) => st.keys_answer(json!({"done": true})),
         Err(e) => st.error(e),
     }
 }
@@ -1852,7 +1857,7 @@ async fn key_addresses_clear(
         Err(e) => return st.error(e),
     };
     match bounded("the key store is unavailable", st.keys.clear_addresses(key)).await {
-        Ok(()) => done(),
+        Ok(()) => st.keys_answer(json!({"done": true})),
         Err(e) => st.error(e),
     }
 }

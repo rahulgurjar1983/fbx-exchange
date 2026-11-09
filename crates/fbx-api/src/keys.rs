@@ -508,13 +508,14 @@ impl Keys {
 
     /// Remembers `unit` for key `id` in the first of its 64 slots that is free, and says whether
     /// the key may be used from it: remembered already, or now (spec 1 part 2, API keys, item 1).
-    /// The slots are the table's own bound, so no race makes a 65th.
+    /// The slots are the table's own bound, so no race makes a 65th; an attempt that loses a
+    /// slot to another address tries the next, so it is refused only once all 64 are taken.
     ///
     /// # Errors
     ///
     /// Fails on a database error.
     pub async fn remember(&self, id: [u8; 16], unit: IpAddr) -> Result<bool, KeyError> {
-        for _ in 0..3 {
+        for _ in 0..=64 {
             self.client
                 .execute(
                     "INSERT INTO api_key_address (key, slot, address) \
