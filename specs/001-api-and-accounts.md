@@ -91,7 +91,8 @@ key-command flow until spec 2 deploys Kratos there. AWS comes with milestone 3.
    well as from `method`, and matches field names without regard to case, so a submission must
    name `method` as `password`, `profile` or `totp` and carry only `csrf_token`, `method` and
    that method's own fields (`password`; `traits`; `totp_code`, `totp_unlink`), every name in
-   lower case, or it is refused 400 `body` and nothing reaches Kratos. WebAuthn, passkeys and
+   lower case, or it is refused 400 `body` and nothing reaches Kratos; it reaches Kratos with its
+   `flow` query parameter alone. Until spec 3 no second factor may be removed at all. WebAuthn, passkeys and
    lookup codes are not enabled in Kratos until spec 3, which must also count an identity's keys
    one by one, under a lock per identity, before it lets one be removed. A `whoami` answer of 403 `session_aal2_required` is
    the step-up above. Kratos enforces the same levels on its side. `fbx-api` checks `whoami`
