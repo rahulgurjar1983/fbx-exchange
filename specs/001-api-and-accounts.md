@@ -247,18 +247,16 @@ key-command flow until spec 2 deploys Kratos there. AWS comes with milestone 3.
      the page route builds).
    - **suspend** (a region-loss recovery, for every key `active` at the recovery point and
      every key still `suspended` from an earlier recovery; a `revoked` key stays revoked):
-     `suspended` (this part builds). The sweep is one statement keyed to the recovery's
-     generation `$gen`: `UPDATE api_key SET state = 'suspended', suspended_for = $gen WHERE
-     state IN ('active', 'suspended') AND suspended_for IS DISTINCT FROM $gen`. It runs before
-     the new generation is announced to clients. A restart mid-recovery runs it again, and the
-     `IS DISTINCT FROM` clause keeps it from touching a key already confirmed for this recovery.
-     The start runs the sweep only when its generation began with a `region_loss_recovery`
-     record, and once per generation: the same statement records the generation in
-     `key_sweep` and suspends only if it was not recorded yet. A restart mid-recovery therefore
-     suspends nothing, and a key made after the sweep, by the page or by `fbx-exchange key
-     create`, is never swept for that generation. A confirm sets `active` only for a key
-     suspended for the current generation, so a confirm from before a later recovery changes
-     nothing.
+     `suspended` (this part builds). The start runs the sweep when its generation began with a
+     `region_loss_recovery` record, before it serves, and once per generation: one statement
+     records `$gen` in `key_sweep` and, only if it was not there yet, runs `UPDATE api_key SET
+     state = 'suspended', suspended_for = $gen WHERE state IN ('active', 'suspended') AND
+     suspended_for IS DISTINCT FROM $gen`. A restart mid-recovery therefore suspends nothing,
+     and a key made after the sweep, by the page or by `fbx-exchange key create`, belongs to the
+     new generation and is never swept for it. A server whose writer has stopped (its lease
+     gone) makes, revokes, clears and confirms no key (503 `stopped`), so no server from before
+     a recovery writes a key after its sweep. A confirm sets `active` only for a key suspended
+     for the current generation, so a confirm from before a later recovery changes nothing.
    - **confirm** (AAL2 session, a key that is `suspended`; any other state is refused 409 `state`): `active`,
      with `suspended_for` set to the current generation, so the sweep run again for the same
      recovery leaves it alone (this part builds). A confirm after a later recovery is a fresh
