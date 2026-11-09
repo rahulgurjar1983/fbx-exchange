@@ -296,6 +296,12 @@ def flows(kratos, admin, mailpit, restart):
         fail(f"the session cookie must be HttpOnly, SameSite=Lax, host-only, and without Secure on one machine (--dev): {cookie[0]}")
     passed("the first session is the login after verification: AAL1, its cookie HttpOnly, SameSite=Lax, host-only, and without Secure on one machine (--dev)")
 
+    flow = start(c, "settings")
+    status, answer = submit(c, "settings", flow, {"method": "password", "password": secrets.token_urlsafe(18)})
+    if status != 403 or answer.get("code") != "aal":
+        fail(f"an AAL1 session must not change the password: {status} {answer}")
+    passed("through the proxy, an AAL1 session cannot change the password (403 aal)")
+
     status, answer = c.call("GET", "/sessions/whoami")
     if status != 200 or answer["authenticator_assurance_level"] != "aal1":
         fail(f"whoami at AAL1 before TOTP answered {status} {answer}")
@@ -347,6 +353,27 @@ def flows(kratos, admin, mailpit, restart):
         fail(f"after the TOTP login whoami must be AAL2: {status} {answer}")
     passed("the step-up's own AAL2 login flow, completed with the TOTP code, makes the session AAL2")
 
+    flow = start(c, "settings")
+    status, answer = submit(c, "settings", flow, {"totp_unlink": True})
+    if status != 400 or answer.get("code") != "body":
+        fail(f"a removal that names no method must be 400 body, so Kratos never picks the strategy from the field: {status} {answer}")
+    flow = start(c, "settings")
+    status, answer = submit(c, "settings", flow, {"method": "totp", "totp_unlink": True})
+    if status != 403 or answer.get("code") != "aal":
+        fail(f"removing the identity's only second factor must be 403 aal: {status} {answer}")
+    e = Client(auth)
+    flow = start(e, "login")
+    submit(e, "login", flow, {"method": "password", "identifier": email, "password": password})
+    status, answer = e.call("GET", "/sessions/whoami")
+    if status != 403 or answer.get("code") != "aal":
+        fail(f"after the refused removals a password login must still need the second factor: {status} {answer}")
+    status, flow = e.call("GET", f"/self-service/login/flows?id={answer['flow']}")
+    status, answer = submit(e, "login", flow, {"method": "totp", "totp_code": totp(secret, step_after(step))})
+    status, answer = e.call("GET", "/sessions/whoami")
+    if status != 200 or answer["authenticator_assurance_level"] != "aal2":
+        fail(f"the next sign-in must still reach AAL2 with the same TOTP: {status} {answer}")
+    passed("through the proxy, a removal naming no method is 400 body and removing the only second factor is 403 aal; the factor stays, and the next sign-in reaches AAL2 with it")
+
     restart()
     status, answer = c.call("GET", "/sessions/whoami")
     if status != 200 or answer["authenticator_assurance_level"] != "aal2":
@@ -363,6 +390,18 @@ def flows(kratos, admin, mailpit, restart):
     if status != 401:
         fail(f"after logout whoami answered {status}")
     passed("Kratos's logout flow ends the session")
+
+    f = Client(auth)
+    flow = start(f, "login")
+    submit(f, "login", flow, {"method": "password", "identifier": email, "password": password})
+    status, answer = f.call("GET", "/self-service/logout/browser")
+    if status != 200 or not answer.get("logout_token"):
+        fail(f"an AAL1 session must be able to start a logout: {status} {answer}")
+    f.call("GET", f"/self-service/logout?token={answer['logout_token']}")
+    status, answer = f.call("GET", "/sessions/whoami")
+    if status != 401:
+        fail(f"after an AAL1 logout whoami must be 401: {status} {answer}")
+    passed("an AAL1 session signs out through Kratos's logout flow too")
 
     d = Client(kratos)
     flow = start(d, "login")
