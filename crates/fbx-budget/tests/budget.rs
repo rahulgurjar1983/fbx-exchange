@@ -246,6 +246,15 @@ fn the_start_pages_its_decode_and_replay_at_the_unit_threshold() {
 }
 
 #[test]
+fn the_start_reads_the_journal_a_page_of_1_000_records_at_a_time() {
+    assert_eq!(RECORDS_PAGE, 1_000, "spec 1e, section 3");
+    assert!(
+        u64::try_from(REPLAY_CHUNK).expect("fits") <= RECORDS_PAGE,
+        "a page holds at least a chunk"
+    );
+}
+
+#[test]
 fn at_the_15_s_floor_the_archive_gap_is_14_375_s_and_the_seal_gap_10_s() {
     assert_eq!(gap("archive"), ms(14_375));
     assert_eq!(gap("snapshot"), ms(14_375));

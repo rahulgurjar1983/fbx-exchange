@@ -510,6 +510,12 @@ async fn a_replay_longer_than_a_chunk_checks_the_lease_before_every_chunk() {
     let records = first.records().await.expect("records").len();
     let chunks = records.div_ceil(fbx_budget::REPLAY_CHUNK);
     assert!(chunks >= 2, "{records} records make at least two chunks");
+    let page = usize::try_from(fbx_budget::RECORDS_PAGE).expect("fits");
+    let pages = records / page + 1;
+    assert!(
+        pages >= 2,
+        "{records} records take at least two pages to read"
+    );
     drop(first);
     tokio::time::sleep(LEASE + Duration::from_millis(500)).await;
     w.trace.clear();
@@ -518,7 +524,8 @@ async fn a_replay_longer_than_a_chunk_checks_the_lease_before_every_chunk() {
         second.restored_from().is_none(),
         "it replayed from the launch"
     );
-    let mut expected = vec![(U, Op::Statement), (U, Op::Statement)];
+    let mut expected = vec![(U, Op::Statement)];
+    expected.extend(std::iter::repeat_n((U, Op::Statement), pages));
     expected.extend(std::iter::repeat_n((U, Op::ReplayChunk), chunks));
     expected.extend([(U, Op::Statement), (U, Op::Statement), (U, Op::BucketGet)]);
     assert_checked(&w.trace.events(), &["start", "reconcile"], &expected);

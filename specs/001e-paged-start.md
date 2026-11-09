@@ -43,16 +43,26 @@ than that is a page for the operator, not a refusal.
   operation.
 - `check/timing_literals.py` still holds: the two bounds and the chunk size live in `fbx-budget`.
 
+## 3. The journal read
+
+The start read the whole journal, or every record after a snapshot, in one statement under
+`STATEMENT_BOUND` (2.5 s). A long journal fails that read before any replay begins (issue #47).
+The read is now paged: each statement returns at most `RECORDS_PAGE` = 1,000 records, the
+start checks the lease at the unit threshold before each page, as before every other
+statement of the start, and the read ends at the first page shorter than the limit. The pages
+are one statement each in the model, so the `start` path's steps do not change.
+
 ## Done when
 
 1. **The model.** The two operations, their bounds and the start path are the spec values, and every path still fits every allowed lease.
 2. **The paging.** A start from a snapshot checks before it hashes and decodes the object, before its first replay chunk, and before every `snapshot` record it replays; a start that replays more than one chunk checks before each chunk. The trace of a start shows each operation right after its check.
 3. **The measurement** (not in this slice). A test builds the worst chunk the rules allow (a clear with 200 open orders in every account of a book whose object is 16 MB, then a `snapshot` record over it), replays it, and fails if the chunk or the snapshot record outlasts its bound. Its wall time is the bound's evidence; until it lands, item 1's bounds are estimates.
+5. **The paged read.** `RECORDS_PAGE` is the spec value; a start whose journal holds more than one page reads it in pages, each checked at the unit threshold, and replays the same state; the trace shows one statement per page before the first replay chunk.
 4. **Survival** (not in this slice). The issue asks for a replay longer than the lease. Replaying 1,000 records takes milliseconds, so a 15 s replay needs millions of records, and a test that writes them through the journal would take longer than CI allows and would still measure the box, not the code. Item 2's trace proves that a check precedes every chunk, and item 1's model proves that a chunk under its bound keeps the lease; item 3 makes the bound real. A survival test needs a journal generator that writes records without the writer, which is a sibling of this slice.
 
 ## Verify
 
 | Claim | Command | Pass |
 |---|---|---|
-| Item 1 | `cargo test --locked -p fbx-budget` | `16 passed`, exit 0 |
-| Item 2 | first `env=$(check/test_env.sh) && eval "$env"`, then `cargo test --locked -p fbx-api --test budget` | `11 passed`, exit 0 |
+| Items 1 and 5 | `cargo test --locked -p fbx-budget` | `17 passed`, exit 0 |
+| Items 2 and 5 | first `env=$(check/test_env.sh) && eval "$env"`, then `cargo test --locked -p fbx-api --test budget` | `11 passed`, exit 0 |
