@@ -2489,15 +2489,23 @@ async fn cookie_requests_meet_the_address_limit_before_kratos_is_asked() {
         session_config(&kratos, None),
     )
     .await;
-    let mut limited = 0;
+    let s = Arc::new(s);
     let sent = 300;
+    let mut tasks = tokio::task::JoinSet::new();
     for n in 0..sent {
-        let target = if n % 2 == 0 {
-            "/v1/balance"
-        } else {
-            "/v1/session"
-        };
-        let (status, v, _) = s.with_cookie("x=1", "GET", target, &[], &Value::Null).await;
+        let s = Arc::clone(&s);
+        tasks.spawn(async move {
+            let target = if n % 2 == 0 {
+                "/v1/balance"
+            } else {
+                "/v1/session"
+            };
+            s.with_cookie("x=1", "GET", target, &[], &Value::Null).await
+        });
+    }
+    let mut limited = 0;
+    while let Some(done) = tasks.join_next().await {
+        let (status, v, _) = done.expect("a task");
         if status == 429 {
             assert_eq!(v["code"], "rate", "{v}");
             limited += 1;
