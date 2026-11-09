@@ -101,7 +101,7 @@ key-command flow until spec 2 deploys Kratos there. AWS comes with milestone 3.
 3. **The proxy.** Kratos's public API is served only under `/auth/` by `fbx-api`, with Kratos's
    `serve.public.base_url` set to `https://<host>/auth/` (`http://` on one machine, item 5)
    and `selfservice.allowed_return_urls` set to the page's own origin. Kratos binds its public
-   and admin ports to its name on a private network that only `fbx-api` joins (item 7); the
+   and admin ports to its alias `kratos-admin` on a private network that only `fbx-api` joins (item 7); the
    front shares `fbx-api`'s network namespace, so it can open them too, as it can the chrony
    port, and is trusted for that the same way: it runs a fixed config, read-only, with no
    capabilities. The proxy accepts only `application/json`
@@ -151,8 +151,8 @@ key-command flow until spec 2 deploys Kratos there. AWS comes with milestone 3.
      `kratos migrate sql` once before `kratos` starts;
    - two internal networks, the only ones Kratos joins: `identity-store`, which it shares with
      PostgreSQL and the mail sink, and `identity-admin`, which only `kratos` and `exchange` (with
-     the front in its namespace) join. Kratos binds both its ports to its name on
-     `identity-admin`, so nothing on `identity-store` can open them, and nothing publishes them;
+     the front in its namespace) join. Kratos binds both its ports to its alias
+     `kratos-admin` on `identity-admin`, so nothing on `identity-store` can open them, and nothing publishes them;
    - Mailpit as the mail sink for the code emails, reachable by the developer on loopback;
    - `serve.public.base_url` set to `http://<host>/auth/` and Kratos run with `--dev` (one
      machine, item 5; `https://` and no `--dev` everywhere else), `selfservice.allowed_return_urls`
