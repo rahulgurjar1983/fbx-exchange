@@ -157,6 +157,16 @@ def stack_config(env):
     return json.loads(r.stdout)
 
 
+def check_secrets(secrets_dir):
+    held = [l for l in (secrets_dir / "kratos.env").read_text().splitlines() if l.startswith("SECRETS_COOKIE=")]
+    if len(held) != 1 or not re.fullmatch(r"SECRETS_COOKIE=[0-9a-f]{64}", held[0]):
+        fail("make-secrets must write exactly one SECRETS_COOKIE of 64 hex characters into kratos.env")
+    config = (ROOT / "deploy" / "kratos" / "kratos.yml").read_text()
+    if re.search(r"^secrets:", config, re.MULTILINE):
+        fail("deploy/kratos/kratos.yml holds a secrets key; Kratos's secrets come only from make-secrets")
+    passed("make-secrets writes Kratos's cookie secret, 64 hex characters, and the committed config holds no secrets key")
+
+
 def check_pins(config):
     services = config["services"]
     for name in ("kratos", "kratos-migrate"):
@@ -351,12 +361,15 @@ def flows(kratos, admin, mailpit, restart):
 
 
 def kratos_database_is_private(project, env):
-    sql = ("CREATE ROLE fbx_probe NOLOGIN; SELECT has_database_privilege('kratos', 'kratos', 'CONNECT'), "
-           "has_database_privilege('fbx_probe', 'kratos', 'CONNECT'); DROP ROLE fbx_probe;")
+    sql = ("CREATE ROLE fbx_probe NOLOGIN; SELECT "
+           "(SELECT coalesce(string_agg(rolname, ',' ORDER BY rolname), '') FROM pg_roles "
+           "WHERE NOT rolsuper AND has_database_privilege(oid, 'kratos', 'CONNECT')), "
+           "(SELECT coalesce(string_agg(rolname, ',' ORDER BY rolname), '') FROM pg_roles "
+           "WHERE NOT rolsuper AND has_database_privilege(oid, 'kratos', 'TEMPORARY')); DROP ROLE fbx_probe;")
     r = compose(project, env, "exec", "-T", "postgres", "psql", "-q", "-U", "postgres", "-tA", "-v", "ON_ERROR_STOP=1", "-c", sql, check=False)
-    if r.returncode != 0 or r.stdout.split() != ["t|f"]:
-        fail(f"CONNECT on the kratos database must be the kratos role's alone: {r.stdout!r} {r.stderr!r}")
-    passed("only the kratos role may connect to the kratos database")
+    if r.returncode != 0 or r.stdout.split() != ["kratos|kratos"]:
+        fail(f"CONNECT and TEMPORARY on the kratos database must be the kratos role's alone among non-superusers: {r.stdout!r} {r.stderr!r}")
+    passed("of every non-superuser role, a fresh one included, only kratos may connect to or make temporary objects in the kratos database")
 
 
 def ports_are_private(project, env, image):
@@ -400,6 +413,7 @@ def main():
                "FBX_UID": str(os.getuid()), "FBX_GID": str(os.getgid())}
         config = stack_config(env)
         check_pins(config)
+        check_secrets(secrets_dir)
         try:
             r = compose(project, env, "up", "-d", "--wait", "--quiet-pull", "kratos", "kratos-probe", "mailpit", check=False)
             if r.returncode != 0:
