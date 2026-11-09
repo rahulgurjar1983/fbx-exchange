@@ -3,8 +3,11 @@
 //! It is the only way to Kratos's public API. It forwards only the routes the assurance table
 //! allows, and only JSON it has parsed and written again itself.
 
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
+
+use rand::Rng;
 
 use axum::Router;
 use axum::body::Bytes;
@@ -13,6 +16,8 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 
+use crate::sign_in::{self, Login, Refusal, Tables, Ticket};
+
 const FLOWS: [&str; 3] = ["registration", "login", "verification"];
 const BODY_LIMIT: usize = 65_536;
 const SETTINGS_METHODS: [(&str, &[&str]); 3] = [
@@ -20,6 +25,7 @@ const SETTINGS_METHODS: [(&str, &[&str]); 3] = [
     ("profile", &["traits"]),
     ("totp", &["totp_code", "totp_unlink"]),
 ];
+const SESSION_COOKIE: &str = "ory_kratos_session=";
 const ANSWER_HEADERS: [header::HeaderName; 2] = [header::CONTENT_TYPE, header::SET_COOKIE];
 
 /// Where Kratos listens: its public API, which the proxy serves under `/auth/`, and its admin
@@ -101,7 +107,15 @@ pub trait Holdings: Send + Sync + std::fmt::Debug {
         &'a self,
         identity: &'a str,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, String>> + Send + 'a>>;
+
+    /// The hop whose `X-Forwarded-For` names the client: the server's own setting, loopback
+    /// unless it says otherwise.
+    fn trusted_hop(&self) -> crate::http::TrustedHop {
+        crate::http::TrustedHop::Loopback
+    }
 }
+
+pub use crate::sign_in::Limits;
 
 /// The proxy: build it once, then serve [`Proxy::router`] beside the API.
 #[derive(Clone, Debug)]
@@ -114,6 +128,7 @@ struct Inner {
     kratos: Kratos,
     transport: Arc<dyn Transport>,
     holdings: Arc<dyn Holdings>,
+    tables: Tables,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -171,21 +186,26 @@ impl Proxy {
             kratos,
             holdings,
             Arc::new(Http(client)),
+            Limits::default(),
         ))
     }
 
-    /// Builds the proxy over `transport` instead of HTTP.
+    /// Builds the proxy over `transport` instead of HTTP, holding `limits` before sign-in.
     #[must_use]
     pub fn with_transport(
         kratos: Kratos,
         holdings: Arc<dyn Holdings>,
         transport: Arc<dyn Transport>,
+        limits: Limits,
     ) -> Self {
+        let mut secret = [0_u8; 32];
+        rand::rng().fill_bytes(&mut secret);
         Self {
             inner: Arc::new(Inner {
                 kratos,
                 transport,
                 holdings,
+                tables: Tables::new(limits, secret),
             }),
         }
     }
@@ -355,7 +375,158 @@ fn into_response(answer: Reply) -> Response {
     relay(answer.status, &answer.headers, answer.body)
 }
 
+fn rate() -> Halt {
+    halt(
+        StatusCode::TOO_MANY_REQUESTS,
+        "rate",
+        "too many sign-in attempts; wait a minute",
+    )
+}
+
+fn session_cookie(joined: &HeaderValue) -> Option<String> {
+    joined
+        .to_str()
+        .ok()?
+        .split(';')
+        .find_map(|c| c.trim().strip_prefix(SESSION_COOKIE))
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned)
+}
+
+fn new_session_cookie(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find_map(|v| v.strip_prefix(SESSION_COOKIE))
+        .and_then(|v| v.split(';').next())
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned)
+}
+
 impl Inner {
+    fn client(&self, headers: &HeaderMap, peer: Option<SocketAddr>) -> Result<IpAddr, Halt> {
+        let peer = peer.ok_or_else(unavailable)?;
+        crate::http::forwarded_client(
+            &self.holdings.trusted_hop(),
+            headers,
+            crate::http::canonical(peer.ip()),
+        )
+        .ok_or_else(|| {
+            halt(
+                StatusCode::BAD_REQUEST,
+                "framing",
+                "the client's address is missing or malformed",
+            )
+        })
+    }
+
+    async fn login(
+        self: &Arc<Self>,
+        client: IpAddr,
+        login: Login,
+        target: &str,
+        cookie: Option<HeaderValue>,
+        form: Vec<u8>,
+    ) -> Result<Response, Halt> {
+        let session = cookie.as_ref().and_then(session_cookie);
+        let ticket = self
+            .tables
+            .admit(login, client, session.as_deref())
+            .map_err(|refused| match refused {
+                Refusal::Rate => rate(),
+                Refusal::Session => halt(StatusCode::UNAUTHORIZED, "session", "sign in again"),
+            })?;
+        let inner = Arc::clone(self);
+        let target = target.to_owned();
+        tokio::spawn(async move { inner.forward_login(&ticket, &target, cookie, form).await })
+            .await
+            .map_err(|_stopped| unavailable())?
+    }
+
+    async fn forward_login(
+        self: &Arc<Self>,
+        ticket: &Ticket,
+        target: &str,
+        cookie: Option<HeaderValue>,
+        form: Vec<u8>,
+    ) -> Result<Response, Halt> {
+        let answer = self
+            .public(Method::POST, target, cookie.as_ref(), Some(form))
+            .await;
+        let failed = answer.as_ref().map_or(true, |a| {
+            sign_in::is_failure(a.status.as_u16(), &a.body, Tables::login(ticket))
+        });
+        if self.tables.finish(ticket, failed)
+            && let Some(identity) = ticket.identity()
+        {
+            self.lock_out(identity.to_owned());
+        }
+        let answer = answer?;
+        if let Login::Password(identifier) = Tables::login(ticket)
+            && let Some(new) = new_session_cookie(&answer.headers)
+        {
+            if answer.status == StatusCode::OK {
+                let v: Value = serde_json::from_slice(&answer.body).unwrap_or(Value::Null);
+                if let Some(id) = v["session"]["identity"]["id"]
+                    .as_str()
+                    .filter(|id| is_uuid(id))
+                {
+                    self.tables.remember(&new, id);
+                }
+            } else if answer.status == StatusCode::UNPROCESSABLE_ENTITY
+                && error_id(&answer.body).as_deref() == Some("browser_location_change_required")
+            {
+                let id = self.identity_of(identifier).await?;
+                self.tables.remember(&new, &id);
+            }
+        }
+        Ok(into_response(answer))
+    }
+
+    async fn identity_of(&self, identifier: &str) -> Result<String, Halt> {
+        let mut url = reqwest::Url::parse("http://kratos/admin/identities")
+            .map_err(|_unparsed| unavailable())?;
+        url.query_pairs_mut()
+            .append_pair("credentials_identifier", identifier);
+        let target = format!("{}?{}", url.path(), url.query().unwrap_or_default());
+        let answer = self
+            .send(Method::GET, &self.kratos.admin, &target, None, None)
+            .await?;
+        if !answer.status.is_success() {
+            return Err(unavailable());
+        }
+        let v: Value = serde_json::from_slice(&answer.body).map_err(|_unparsed| unavailable())?;
+        match v.as_array().map(Vec::as_slice) {
+            Some([one]) => one["id"]
+                .as_str()
+                .filter(|id| is_uuid(id))
+                .map(str::to_owned)
+                .ok_or_else(unavailable),
+            _ => Err(unavailable()),
+        }
+    }
+
+    fn lock_out(self: &Arc<Self>, identity: String) {
+        let inner = Arc::clone(self);
+        tokio::spawn(async move {
+            let target = format!("/admin/identities/{identity}/sessions");
+            loop {
+                let ended = inner
+                    .send(Method::DELETE, &inner.kratos.admin, &target, None, None)
+                    .await
+                    .is_ok_and(|a| {
+                        a.status == StatusCode::NO_CONTENT || a.status == StatusCode::NOT_FOUND
+                    });
+                if ended {
+                    inner.tables.unlock(&identity);
+                    return;
+                }
+                tokio::time::sleep(fbx_budget::KRATOS_BOUND).await;
+            }
+        });
+    }
+
     async fn send(
         &self,
         method: Method,
@@ -367,14 +538,16 @@ impl Inner {
         let url = base
             .join(target.trim_start_matches('/'))
             .map_err(|_unjoinable| not_found())?;
-        self.transport
-            .send(Call {
-                method,
-                url,
-                cookie: cookie.cloned(),
-                body,
-            })
+        let call = self.transport.send(Call {
+            method,
+            url,
+            cookie: cookie.cloned(),
+            body,
+        });
+        tokio::time::timeout(fbx_budget::KRATOS_BOUND, call)
             .await
+            .ok()
+            .flatten()
             .ok_or_else(unavailable)
     }
 
@@ -528,11 +701,12 @@ impl Inner {
     }
 
     async fn serve(
-        &self,
+        self: &Arc<Self>,
         method: Method,
         uri: &Uri,
         headers: &HeaderMap,
         body: &[u8],
+        peer: Option<SocketAddr>,
     ) -> Result<Response, Halt> {
         let path = uri.path().strip_prefix("/auth").ok_or_else(not_found)?;
         if path.split('/').any(|s| s == ".." || s == ".") {
@@ -552,6 +726,23 @@ impl Inner {
         } else {
             None
         };
+        if method == Method::POST && kind == Route::Flow {
+            let client = self.client(headers, peer)?;
+            if path == "/self-service/login" {
+                let parsed: Value = form
+                    .as_deref()
+                    .and_then(|b| serde_json::from_slice(b).ok())
+                    .unwrap_or(Value::Null);
+                let login = sign_in::login_form(&parsed)
+                    .map_err(|m| halt(StatusCode::BAD_REQUEST, "body", m))?;
+                return self
+                    .login(client, login, &target, joined, form.unwrap_or_default())
+                    .await;
+            }
+            if !self.tables.join(client) {
+                return Err(rate());
+            }
+        }
         match kind {
             Route::Flow | Route::Logout => {}
             Route::Whoami => return Ok(into_response(self.whoami(cookie).await?)),
@@ -583,6 +774,10 @@ impl Inner {
 
 async fn proxy(State(inner): State<Arc<Inner>>, request: axum::extract::Request) -> Response {
     let (parts, body) = request.into_parts();
+    let peer = parts
+        .extensions
+        .get::<axum::extract::ConnectInfo<SocketAddr>>()
+        .map(|c| c.0);
     let served = async {
         let body = axum::body::to_bytes(body, BODY_LIMIT)
             .await
@@ -594,7 +789,7 @@ async fn proxy(State(inner): State<Arc<Inner>>, request: axum::extract::Request)
                 )
             })?;
         inner
-            .serve(parts.method, &parts.uri, &parts.headers, &body)
+            .serve(parts.method, &parts.uri, &parts.headers, &body, peer)
             .await
     };
     let mut answer = match tokio::time::timeout(fbx_budget::KRATOS_BOUND, served).await {
