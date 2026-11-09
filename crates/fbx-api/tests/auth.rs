@@ -1,13 +1,16 @@
 #![doc = "The `/auth/` proxy in front of Kratos (spec 1 part 2, \"Identity: Ory Kratos\", items 2 and 3), against a stub Kratos that records what reaches it."]
 
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 
 use axum::Router;
-use axum::body::Bytes;
-use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
+use axum::body::{Body, Bytes};
+use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
-use fbx_api::auth::{Kratos, Proxy};
+use fbx_api::auth::{Call, Kratos, Proxy, Reply, Transport};
 use serde_json::{Value, json};
+use tower::ServiceExt;
 
 #[derive(Clone, Debug)]
 struct Seen {
@@ -714,59 +717,27 @@ async fn a_settings_submission_with_no_session_reaches_nothing() {
 }
 
 #[tokio::test]
-async fn a_slow_kratos_answer_still_comes_back_and_a_silent_one_is_503_within_the_bound() {
-    let slow = Stub::start(Arc::new(|_| {
-        json_answer(StatusCode::OK, &json!({"id": "slow"}))
-    }))
-    .await;
-    let delayed = Router::new().fallback(|| async {
-        tokio::time::sleep(fbx_budget::KRATOS_BOUND / 2).await;
-        json_answer(StatusCode::OK, &json!({"id": "late"}))
-    });
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("a port");
-    let late = format!("http://{}", listener.local_addr().expect("an address"));
-    tokio::spawn(async move { axum::serve(listener, delayed).await.expect("serves") });
+async fn a_silent_kratos_over_http_is_503() {
     let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
     let quiet = format!("http://{}", silent.local_addr().expect("an address"));
     let admin = Stub::start(identity(&[])).await;
     let front = Front::start(
         &Stub {
-            seen: Arc::clone(&slow.seen),
-            url: late,
-        },
-        &admin,
-    )
-    .await;
-    let (status, _, body) = front.get("/auth/self-service/login/browser").await;
-    assert_eq!(
-        status,
-        StatusCode::OK,
-        "an answer in half the bound comes back"
-    );
-    assert_eq!(
-        serde_json::from_slice::<Value>(&body).expect("JSON")["id"],
-        "late"
-    );
-    let front = Front::start(
-        &Stub {
-            seen: Arc::clone(&slow.seen),
+            seen: Arc::clone(&admin.seen),
             url: quiet,
         },
         &admin,
     )
     .await;
-    let started = std::time::Instant::now();
-    let (status, _, body) = front.get("/auth/self-service/login/browser").await;
-    let took = started.elapsed();
+    let (status, _, body) = tokio::time::timeout(
+        fbx_budget::ANSWER_WAIT * 3,
+        front.get("/auth/self-service/login/browser"),
+    )
+    .await
+    .expect("the proxy answers a silent Kratos");
     assert_eq!(
         (status, code(&body).as_str()),
         (StatusCode::SERVICE_UNAVAILABLE, "unavailable")
-    );
-    assert!(
-        took >= fbx_budget::KRATOS_BOUND && took < fbx_budget::ANSWER_WAIT,
-        "a silent Kratos is answered after the bound and within the answer wait: {took:?}"
     );
     drop(silent);
 }
@@ -1030,91 +1001,178 @@ async fn an_aal1_settings_refusal_carries_the_aal2_flow_and_its_cookie() {
     );
 }
 
-#[tokio::test]
-async fn a_body_sent_slowly_is_answered_within_the_bound() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let public = Stub::start(ok_flow()).await;
-    let admin = Stub::start(identity(&[])).await;
-    let front = Front::start(&public, &admin).await;
-    let mut stream = tokio::net::TcpStream::connect(front.url.trim_start_matches("http://"))
-        .await
-        .expect("the proxy");
-    stream
-        .write_all(b"POST /auth/self-service/login?flow=f HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 64\r\nConnection: close\r\n\r\n{")
-        .await
-        .expect("sent");
-    let started = std::time::Instant::now();
-    let trickle = async {
-        for _ in 0..16 {
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            if stream.write_all(b" ").await.is_err() {
-                break;
-            }
-        }
-        let mut answer = Vec::new();
-        let _ = stream.read_to_end(&mut answer).await;
-        answer
-    };
-    let answer = tokio::time::timeout(fbx_budget::ANSWER_WAIT * 3, trickle)
-        .await
-        .unwrap_or_default();
-    let took = started.elapsed();
-    let text = String::from_utf8_lossy(&answer);
-    assert!(text.starts_with("HTTP/1.1 503"), "{text}");
-    assert!(
-        took < fbx_budget::ANSWER_WAIT,
-        "a stalled body is answered within the answer wait: {took:?}"
+#[derive(Debug)]
+struct InMemory {
+    each: Option<std::time::Duration>,
+    calls: Mutex<Vec<String>>,
+}
+
+impl InMemory {
+    fn new(each: Option<std::time::Duration>) -> Arc<Self> {
+        Arc::new(Self {
+            each,
+            calls: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.calls.lock().expect("the log").clone()
+    }
+}
+
+impl Transport for InMemory {
+    fn send(&self, call: Call) -> Pin<Box<dyn Future<Output = Option<Reply>> + Send + '_>> {
+        Box::pin(async move {
+            let path = call.url.path().to_owned();
+            self.calls
+                .lock()
+                .expect("the log")
+                .push(format!("{} {path}", call.method));
+            let Some(each) = self.each else {
+                return std::future::pending().await;
+            };
+            tokio::time::sleep(each).await;
+            let body = if path == "/sessions/whoami" {
+                session("aal1")
+            } else if path.starts_with("/admin/identities/") {
+                json!({"id": IDENTITY, "credentials": {"password": {}}})
+            } else {
+                json!({"id": "late"})
+            };
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            );
+            Some(Reply {
+                status: StatusCode::OK,
+                headers,
+                body: Bytes::from(body.to_string()),
+            })
+        })
+    }
+}
+
+async fn in_memory(
+    kratos: Arc<InMemory>,
+    request: Request<Body>,
+) -> (StatusCode, Vec<u8>, std::time::Duration) {
+    let proxy = Proxy::with_transport(
+        Kratos {
+            public: "http://kratos-public/".parse().expect("a URL"),
+            admin: "http://kratos-admin/".parse().expect("a URL"),
+        },
+        kratos,
     );
-    assert!(public.seen().is_empty(), "nothing reached Kratos");
-}
-
-async fn slow_kratos() -> String {
-    let app = Router::new().fallback(|uri: Uri| async move {
-        tokio::time::sleep(fbx_budget::KRATOS_BOUND * 9 / 20).await;
-        let path = uri.path().to_owned();
-        if path == "/sessions/whoami" {
-            json_answer(StatusCode::OK, &session("aal1"))
-        } else if path.starts_with("/admin/identities/") {
-            json_answer(
-                StatusCode::OK,
-                &json!({"id": IDENTITY, "credentials": {"password": {}}}),
-            )
-        } else {
-            json_answer(StatusCode::OK, &json!({"state": "success"}))
-        }
-    });
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("a port");
-    let url = format!("http://{}", listener.local_addr().expect("an address"));
-    tokio::spawn(async move { axum::serve(listener, app).await.expect("serves") });
-    url
-}
-
-#[tokio::test]
-async fn several_kratos_calls_share_one_bound() {
-    let url = slow_kratos().await;
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    let public = Stub {
-        seen: Arc::clone(&seen),
-        url: url.clone(),
-    };
-    let admin = Stub { seen, url };
-    let front = Front::start(&public, &admin).await;
-    let started = std::time::Instant::now();
-    let (status, _, body) = front
-        .post_json(
-            "/auth/self-service/settings?flow=s-1",
-            "{\"method\":\"totp\",\"totp_code\":\"123456\",\"csrf_token\":\"t\"}",
-        )
-        .await;
+    let started = tokio::time::Instant::now();
+    let answer = tokio::time::timeout(
+        fbx_budget::ANSWER_WAIT * 10,
+        proxy.router().oneshot(request),
+    )
+    .await
+    .expect("the proxy answers")
+    .expect("a router never fails");
     let took = started.elapsed();
+    let status = answer.status();
+    let body = axum::body::to_bytes(answer.into_body(), usize::MAX)
+        .await
+        .expect("a body");
+    (status, body.to_vec(), took)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_kratos_answer_inside_the_bound_comes_back_and_a_silent_one_is_503_at_the_bound() {
+    let get = || {
+        Request::get("/auth/self-service/login/browser")
+            .body(Body::empty())
+            .expect("a request")
+    };
+    let late = InMemory::new(Some(fbx_budget::KRATOS_BOUND * 9 / 10));
+    let (status, body, took) = in_memory(Arc::clone(&late), get()).await;
+    assert_eq!(
+        (
+            status,
+            serde_json::from_slice::<Value>(&body).expect("JSON")["id"].as_str()
+        ),
+        (StatusCode::OK, Some("late")),
+        "an answer at nine tenths of the bound comes back"
+    );
+    assert!(
+        took >= fbx_budget::KRATOS_BOUND * 9 / 10 && took < fbx_budget::KRATOS_BOUND,
+        "{took:?}"
+    );
+    let silent = InMemory::new(None);
+    let (status, body, took) = in_memory(Arc::clone(&silent), get()).await;
     assert_eq!(
         (status, code(&body).as_str()),
         (StatusCode::SERVICE_UNAVAILABLE, "unavailable")
     );
     assert!(
-        took < fbx_budget::ANSWER_WAIT,
-        "three calls of nine twentieths of the bound each are cut at the bound, within the answer wait: {took:?}"
+        took >= fbx_budget::KRATOS_BOUND && took < fbx_budget::ANSWER_WAIT,
+        "a silent Kratos is answered at the bound, within the answer wait: {took:?}"
+    );
+    assert_eq!(silent.calls(), ["GET /self-service/login/browser"]);
+}
+
+#[derive(Debug)]
+struct Stalled;
+
+impl http_body::Body for Stalled {
+    type Data = Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
+        Poll::Pending
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stalled_body_is_answered_at_the_bound_and_reaches_nothing() {
+    let kratos = InMemory::new(Some(std::time::Duration::ZERO));
+    let request = Request::post("/auth/self-service/login?flow=f")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::new(Stalled))
+        .expect("a request");
+    let (status, body, took) = in_memory(Arc::clone(&kratos), request).await;
+    assert_eq!(
+        (status, code(&body).as_str()),
+        (StatusCode::SERVICE_UNAVAILABLE, "unavailable")
+    );
+    assert!(
+        took >= fbx_budget::KRATOS_BOUND && took < fbx_budget::ANSWER_WAIT,
+        "a stalled body is answered at the bound, within the answer wait: {took:?}"
+    );
+    assert!(kratos.calls().is_empty(), "nothing reached Kratos");
+}
+
+#[tokio::test(start_paused = true)]
+async fn several_kratos_calls_share_one_bound() {
+    let kratos = InMemory::new(Some(fbx_budget::KRATOS_BOUND * 9 / 20));
+    let request = Request::post("/auth/self-service/settings?flow=s-1")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::COOKIE, "ory_kratos_session=abc")
+        .body(Body::from(
+            "{\"method\":\"totp\",\"totp_code\":\"123456\",\"csrf_token\":\"t\"}",
+        ))
+        .expect("a request");
+    let (status, body, took) = in_memory(Arc::clone(&kratos), request).await;
+    assert_eq!(
+        (status, code(&body).as_str()),
+        (StatusCode::SERVICE_UNAVAILABLE, "unavailable")
+    );
+    assert!(
+        took >= fbx_budget::KRATOS_BOUND && took < fbx_budget::ANSWER_WAIT,
+        "three calls of nine twentieths of the bound each are cut at the bound: {took:?}"
+    );
+    assert_eq!(
+        kratos.calls(),
+        [
+            "GET /sessions/whoami".to_owned(),
+            format!("GET /admin/identities/{IDENTITY}"),
+            "POST /self-service/settings".to_owned(),
+        ]
     );
 }

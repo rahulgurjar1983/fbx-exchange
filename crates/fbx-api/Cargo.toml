@@ -37,11 +37,13 @@ tokio-postgres = "0.7"
 
 [dev-dependencies]
 axum-server = { version = "0.8", features = ["tls-rustls"] }
+http-body = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 rcgen = "0.14"
 tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
 time = { version = "0.3", default-features = false, features = ["std", "formatting"] }
 fbx-io = { path = "../fbx-io", features = ["test-util"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "time", "test-util"] }
