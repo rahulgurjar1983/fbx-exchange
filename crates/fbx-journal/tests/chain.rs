@@ -1652,6 +1652,62 @@ fn invalid_typed_outcomes_are_not_written() {
 }
 
 #[test]
+fn an_accepted_order_without_a_reference_is_not_written() {
+    let mut body = Record::parse_line(&line_of("order_accepted"))
+        .expect("accepted")
+        .body;
+    if let Body::OrderAccepted { reference, .. } = &mut body {
+        *reference = None;
+    } else {
+        panic!("accepted order")
+    }
+    invalid_body_is_not_written(&body);
+}
+
+#[test]
+fn a_no_reference_place_rejection_with_a_reference_is_not_written() {
+    let mut body = Record::parse_line(&line_of("order_rejected"))
+        .expect("rejected")
+        .body;
+    if let Body::OrderRejected { reason, .. } = &mut body {
+        *reason = fbx_core::engine::Reject::NoReference;
+    } else {
+        panic!("order rejection")
+    }
+    invalid_body_is_not_written(&body);
+}
+
+#[test]
+fn a_cancel_refusal_with_a_reference_is_not_written() {
+    let mut body = Record::parse_line(&line_of("request_refused"))
+        .expect("refused")
+        .body;
+    if let Body::RequestRefused {
+        request, reason, ..
+    } = &mut body
+    {
+        *request = fbx_core::engine::QueuedRequest::Cancel;
+        *reason = fbx_core::engine::Reject::UnknownOrder;
+    } else {
+        panic!("request refusal")
+    }
+    invalid_body_is_not_written(&body);
+}
+
+#[test]
+fn a_no_reference_modify_refusal_with_a_reference_is_not_written() {
+    let mut body = Record::parse_line(&line_of("request_refused"))
+        .expect("refused")
+        .body;
+    if let Body::RequestRefused { reason, .. } = &mut body {
+        *reason = fbx_core::engine::Reject::NoReference;
+    } else {
+        panic!("request refusal")
+    }
+    invalid_body_is_not_written(&body);
+}
+
+#[test]
 fn a_references_presence_follows_its_record() {
     let accepted = line_of("order_accepted");
     assert!(accepted.contains("\"reference\":10200000"));
@@ -1681,4 +1737,17 @@ fn a_references_presence_follows_its_record() {
     Record::parse_line(&refused_cancel.replacen("\"reference\":10200000", "\"reference\":null", 1))
         .expect("a cancel's refusal with null");
     Record::parse_line(&refused_modify).expect("a modify's refusal keeps its reference");
+    let no_reference_modify = refused_modify.replacen(
+        "\"reason\":\"changed_by_fill\"",
+        "\"reason\":\"no_reference\"",
+        1,
+    );
+    Record::parse_line(&no_reference_modify)
+        .expect_err("a no_reference modify refusal with a reference");
+    Record::parse_line(&no_reference_modify.replacen(
+        "\"reference\":10200000",
+        "\"reference\":null",
+        1,
+    ))
+    .expect("a no_reference modify refusal with null");
 }
