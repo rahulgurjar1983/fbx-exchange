@@ -1,7 +1,7 @@
 # Spec 1, part 2: the API and accounts
 
-Status: draft for milestone 2, revised 2026-11-09 after review rounds 1 to 11 (Codex 1-8, Claude
-9-11); not approved. It details spec 1's "Who uses it", rule 15 (API) and Records 1 (account
+Status: draft for milestone 2, revised 2026-11-09 after review rounds 1 to 12 (Codex 1-8, Claude
+9-12); not approved. It details spec 1's "Who uses it", rule 15 (API) and Records 1 (account
 events). It also details Records 3 (replies wait for the bucket; records outage), Records 6 (the
 identity store is rebuilt from the buckets) and Records 7 (clocks). Where this part and
 `001-crypto-batch-demo.md` disagree, that spec wins and this part is fixed. Record format 1
@@ -28,16 +28,34 @@ key-command flow until spec 2 deploys Kratos there. AWS comes with milestone 3.
    keeps all its state in PostgreSQL tables. Keycloak brings its own pages, admin console and a
    JVM. v26.2.0 is the newest open-source release; its release page marks it latest.
 2. **Assurance.** An identity has a verified email, a password and TOTP. **No session exists
-   until the email address is verified** (this part builds): Kratos's login flow runs with
-   `require_verified_address` on, and registration has no session hook, so a registration
-   answers with no session and the verification flow follows; the first session is a login
-   after the address is verified. A sweep deletes every identity whose address is still
-   unverified one hour after its creation, so an address registered by someone who does not own
-   it is free again within the hour, and no password set at registration survives it. Spec 2's
-   recovery of a lost factor must reset the password and every factor, never one of them. A
-   session at AAL1 (password only) may do only what the table below allows; everything else
-   needs AAL2. Kratos's `required_aal` is `highest_available` for settings and `whoami`. A
-   **privileged session** is a session whose last sign-in is at most 5 minutes old; Kratos's
+   until the email address is verified** (this part builds): `require_verified_address` is the
+   after-login hook of the password method (`selfservice.flows.login.after.password.hooks`),
+   and registration has no session hook, so a registration answers with no session and the
+   verification flow follows; a login before the address is verified is answered by Kratos
+   with 400 and a `continue_with` verification flow, and no session. Every later login method
+   (spec 3's WebAuthn and passkey) must add the same hook under its own method, or it would
+   sign an unverified identity in. The verification email carries a **code only, never a
+   link** (`courier.templates.verification_code.valid` is overridden to drop the link), so an
+   unrequested email gives its reader nothing to click and verifies nothing. The code is valid
+   for 45 minutes (`selfservice.flows.verification.lifespan`); a resend asked for an identity
+   created more than 15 minutes ago is refused 410 `expired` with the message "register
+   again", so no code outlives the hour. A sweep deletes every identity whose address is still
+   unverified one hour after its creation; it re-reads each identity right before its delete
+   and skips one verified meanwhile. So an address registered by someone who does not own it
+   is free again within the hour, and no password set at registration survives it. An
+   unverified identity can own no account and no key: an account needs an AAL2 session, which
+   needs a verified address, and a key needs an account; the sweep removes Kratos rows and
+   nothing else. Spec 2's recovery of a lost factor must reset the password and every factor,
+   never one of them.
+
+   **Sign-up, in order:** register → verify the address with the code → login (AAL1) →
+   settings flow adds TOTP → login again with `?aal=aal2` (AAL2). A session at AAL1 (password
+   only) may do only what the table below allows; everything else needs AAL2. Kratos's
+   `required_aal` is `highest_available` for settings and `whoami`, so once an identity has
+   TOTP, Kratos answers `whoami` and the settings flow from an AAL1 session with 403
+   `session_aal2_required`; the proxy treats that as "step up now" and answers 403 `aal` with
+   `flow`, the id of an AAL2 login flow it has started (`?aal=aal2`). A **privileged session**
+   is a session whose last sign-in is at most 5 minutes old; Kratos's
    `privileged_session_max_age` sets it, and only a privileged session may change a password or
    remove a factor. A lost TOTP has no self-service path in spec 1 (spec 2 adds recovery).
    Signing out is Kratos's own logout flow, through the proxy, the same at AAL1 and AAL2;
@@ -46,22 +64,26 @@ key-command flow until spec 2 deploys Kratos there. AWS comes with milestone 3.
    | Kratos route through the proxy | Without a session | AAL1 | AAL2 |
    | --- | --- | --- | --- |
    | registration, login, verification flows (`GET` to start or read, `POST` to submit) | yes | yes | yes |
-   | `whoami`, logout flow | — | yes | yes |
+   | logout flow | — | yes | yes |
+   | `whoami` | — | yes until the identity has TOTP; after that 403 `aal` with the AAL2 login flow id | yes |
+   | settings flow `GET` | — | yes until the identity has TOTP; after that 403 `aal` with the AAL2 login flow id | yes |
    | settings flow, `POST` with `method=totp` adding a factor (`totp_code` set, `totp_unlink` absent) | — | yes, only for an identity that has no TOTP and has never had an AAL2 session | yes |
    | settings flow, `POST` with `method=webauthn` or `passkey` adding a key | — | — | yes |
    | settings flow, any other `POST` (password, profile, removing a factor) | — | — | yes, privileged session; removing the identity's last second factor is refused |
-   | settings flow `GET` | — | yes | yes |
    | anything else | — | — | — (404) |
 
-   The proxy reads the session with `whoami` and the form fields before forwarding a settings
-   submission, and refuses one the table does not allow (403 `aal`). Kratos enforces the same
-   levels on its side. `fbx-api` checks `whoami` (`aal`, verified email, active) on every `/v1`
-   request that uses a session. An identity that has never had an AAL2 session owns nothing yet
-   (no account, no key), so it may add TOTP at AAL1 at any time, whatever its age. Once it has
-   had an AAL2 session, adding a factor needs AAL2. A settings submission that would remove an
-   identity's last second factor (`totp_unlink` set, or a `webauthn` or `passkey` removal, with
-   no other factor left) is refused 403 `aal` and the factor stays, so no identity with an
-   account falls back to password only.
+   The proxy calls `whoami` before forwarding any request that is not part of a login or
+   logout flow (a registration or verification flow may carry no session; the table allows
+   those without one). For a settings submission it also reads the form fields, and refuses one
+   the table does not allow (403 `aal`). A `whoami` answer of 403 `session_aal2_required` is
+   the step-up above. Kratos enforces the same levels on its side. `fbx-api` checks `whoami`
+   (`aal`, verified email, active) on every `/v1` request that uses a session. An identity
+   that has never had an AAL2 session owns nothing yet (no account, no key), so it may add TOTP
+   at AAL1 at any time, whatever its age. Once it has had an AAL2 session, adding a factor
+   needs AAL2. A settings submission that would remove an identity's last second factor
+   (`totp_unlink` set, or a `webauthn` or `passkey` removal, with no other factor left) is
+   refused 403 `aal` and the factor stays, so no identity with an account falls back to
+   password only.
 3. **The proxy.** Kratos's public API is served only under `/auth/` by `fbx-api`, with Kratos's
    `base_url` set to `https://<host>/auth/` and `allowed_return_urls` set to the page's own
    origin. Its admin API listens on a private network that only `fbx-api` reaches. The proxy
@@ -105,6 +127,11 @@ key-command flow until spec 2 deploys Kratos there. AWS comes with milestone 3.
    - `serve.public.base_url` set to `https://<host>/auth/`, `allowed_return_urls` set to the
      page's origin, and the session cookie set `Secure`, `HttpOnly`, `SameSite=Lax`, host-only
      (`Secure` may drop on one machine, item 5);
+   - `selfservice.flows.login.after.password.hooks` holding `require_verified_address`, no
+     hook after registration, `required_aal: highest_available` for settings and `whoami`,
+     `selfservice.flows.verification.lifespan: 45m`, and
+     `courier.templates.verification_code.valid` pointed at a template that carries the code
+     and no link (item 2);
    - the exchange's `/auth/` proxy pointed at `kratos`'s public port over the default network.
 
 ## Personal data and the journal
@@ -250,30 +277,36 @@ Built, `signing.rs` and `http.rs`, except where marked.
   the signature checks and before the nonce is admitted, so a client over its limit costs no
   database write.
 - **The address unit.** One unit keys every per-address limit and the remembered addresses: an
-  IPv4 address as itself, an IPv6 address as its /64. The before-sign-in limits alone use the
-  IPv6 /48 (an IPv4 address still as itself), since a home or mobile carrier hands out /64s by
-  the thousand and a sign-in attacker rotates through them. Today `http.rs` has two token-bucket
-  maps: `peers`, which `take_peer` keys on the full canonical `IpAddr`, and `rate`, keyed on the
-  account id; both are capped at 100,000 entries with idle entries swept. This part changes the
-  `peers` key to the address unit and leaves `rate` as it is.
+  IPv4 address as itself, an IPv6 address as its /64. The before-sign-in limits add a second,
+  wider bucket per IPv6 /48 (an IPv4 address has only its own), since a home or mobile carrier
+  hands out /64s by the thousand and a sign-in attacker rotates through them. Today `http.rs`
+  has two token-bucket maps: `peers`, which `take_peer` keys on the full canonical `IpAddr`,
+  and `rate`, keyed on the account id; both are capped at 100,000 entries with idle entries
+  swept. This part changes the `peers` key to the address unit and leaves `rate` as it is.
 - **Per address, before the key is looked up** (built; the address unit builds): 100 signed
   requests a second from one address unit, as a token bucket; over it, 429 `rate`. Requests
   with an unknown key or a bad signature cannot reach the key store faster than this.
-- **Before sign-in** (this part builds): login submissions through the proxy are limited to 10 a
-  minute per address unit (IPv6 /48), counting every submission, and 5 a minute per identifier
-  (keyed by an HMAC of the lower-cased identifier), counting failures only. A **failure** is
-  exactly Kratos's credentials-invalid answer, message id 4000006; nothing else counts: not a
-  flow refusal (410 expired flow, 400 CSRF), not a 429 from these limits, not an accepted
-  submission. A failed TOTP code at AAL2 counts the same way, against the session's identity id
-  in place of the identifier. The count is incremented after Kratos answers, so five submissions
+- **Before sign-in** (this part builds): login submissions through the proxy are limited to 60 a
+  minute per address unit (IPv4 address or IPv6 /64) and 600 a minute per IPv6 /48, counting
+  every submission, and 5 a minute per identifier (keyed by an HMAC of the lower-cased
+  identifier), counting failures only; the per-identifier count is the real bound, the address
+  limits only keep one address from flooding Kratos. A **failure** is exactly Kratos's
+  credentials-invalid answer on the password step, message id 4000006, or its wrong-TOTP answer
+  on the TOTP step, message id 4000008 (`ErrorValidationTOTPVerifierWrong`); nothing else
+  counts: not a flow refusal (410 expired flow, 400 CSRF), not a 429 from these limits, not an
+  accepted submission. A TOTP failure counts against the session's identity id in place of the
+  identifier, in the same table. When an identity's TOTP count trips (5 a minute), the proxy
+  ends every session of that identity through the admin API (`DELETE
+  /admin/identities/{id}/sessions`), so each lockout costs an attacker a fresh password login;
+  the trade-off is in Open. The count is incremented after Kratos answers, so five submissions
   sent at once all reach Kratos and are all answered, and the sixth is refused; the limit bounds
-  the rate, not the burst. The per-identifier table is a bounded LRU of 10,000 entries, each
-  expiring one minute after its last failure; a full table evicts the least recently failed
-  identifier, which is never one under attack. Registration and verification submissions are
-  limited to 10 a minute per address unit (IPv6 /48). Over any of these, 429 `rate` without
-  forwarding, the same for an email that exists and one that does not. The per-identifier count
-  is a failure count, so an attacker who knows an email can still lock it for a minute; the
-  trade-off is in Open.
+  the rate, not the burst. The per-identifier table is a bounded LRU of 10,000 entries shared
+  by identifiers and identity ids, each expiring one minute after its last failure; a full table
+  evicts the least recently failed entry, which is never one under attack. Registration and
+  verification submissions are limited to 10 a minute per address unit and 100 a minute per
+  IPv6 /48. Over any of these, 429 `rate` without forwarding, the same for an email that exists
+  and one that does not. The per-identifier count is a failure count, so an attacker who knows
+  an email can still lock it for a minute; the trade-off is in Open, with the numbers.
 
 ## Endpoints
 
@@ -348,9 +381,11 @@ names it, and `message`. The reject names are `no_reference`, `collar`, `too_lar
 5. **Errors** are `{"code", "message", "watermark", "generation"}` (built). `code` is an engine
    reject name above (409) or one of the API's own: `target`, `framing`, `body` (a JSON body
    that is not the operation's shape, or a missing query field), `range` (400); `header`,
-   `generation`, `timestamp`, `key`, `signature`, `nonce` (401); `scope`, `address`, `aal`,
-   `csrf`, `environment` (key creation in production) (403); `not_found` (404); `off_chain`
-   (409); `rate` (429); `records_unavailable`,
+   `generation`, `timestamp`, `key`, `signature`, `nonce` (401); `scope`, `address`, `aal`
+   (an AAL2 step-up answer also carries `flow`, the AAL2 login flow id), `csrf`, `environment`
+   (key creation in production) (403); `not_found` (404); `off_chain` (409); `expired` (a
+   verification resend for an identity older than 15 minutes; the message says to register
+   again) (410); `rate` (429); `records_unavailable`,
    `records_unavailable_pending`, `opening`, `resuming` (the writer is still journaling the
    scheduled times it missed), `clock`, `stopped`, `unavailable` (503).
 
@@ -386,19 +421,26 @@ durations and the synchronised clock for times (built):
 ## Done when
 
 1. Sign-up with email, password and TOTP works through the proxy in a real browser on one
-   machine, driven by Playwright with a pinned Chromium. Every row of the assurance table is
-   checked by a direct request that bypasses the page. A flow submission whose body is not
-   `application/json` is refused 400 `body` and nothing reaches Kratos. A registration answers
-   with no session, and a login before the address is verified gets none; the first session is
-   the login after verification. The squatting case: a registration with a victim's email gets
-   no session; the victim's verification link, used later, verifies nothing anyone holds; one
-   hour after the registration the squatter's identity is gone, and the victim registers that
-   email and signs in. An AAL1 TOTP enrolment is accepted for an identity that has never had an
-   AAL2 session and refused 403 `aal` for one that has had one. A settings submission removing
-   an identity's last second factor is refused 403 `aal` from an AAL2 privileged session, the
-   factor stays, and the next sign-in still reaches AAL2 with it; removing one of two factors is
-   accepted. Signing out at AAL1 and at AAL2 goes through Kratos's logout flow and ends the
-   session.
+   machine, driven by Playwright with a pinned Chromium, in the order register → verify with
+   the code → AAL1 login → settings adds TOTP → login with `?aal=aal2`. Every row of the
+   assurance table is checked by a direct request that bypasses the page. A flow submission
+   whose body is not `application/json` is refused 400 `body` and nothing reaches Kratos. A
+   registration answers with no session, and a login before the address is verified gets
+   Kratos's 400 with a `continue_with` verification flow and no session; the first session is
+   the login after verification. Once TOTP is enrolled, `whoami` and the settings flow `GET`
+   from an AAL1 session answer 403 `aal` with `flow`, that flow completes with the TOTP code,
+   and the session is then AAL2. The squatting case: a registration with a victim's email gets
+   no session; the victim's email carries a code and no link, so there is nothing to click and
+   the unrequested email verifies nothing; a resend asked 15 minutes after the registration is
+   refused 410 `expired`; with the sweep's cutoff time injected one hour after the
+   registration, one run deletes the squatter's identity, and the victim registers that email
+   and signs in; the same run, with the identity verified between the sweep's read and its
+   delete, leaves it in place. No test waits the hour. An AAL1 TOTP enrolment is accepted for
+   an identity that has never had an AAL2 session and refused 403 `aal` for one that has had
+   one. A settings submission removing an identity's last second factor is refused 403 `aal`
+   from an AAL2 privileged session, the factor stays, and the next sign-in still reaches AAL2
+   with it; removing one of two factors is accepted. Signing out at AAL1 and at AAL2 goes
+   through Kratos's logout flow and ends the session.
 2. An account opens once when two first sessions race and when `fbx-api` is killed at each step
    of provisioning; it is usable only after `account_opened` is in the bucket. A faucet claim
    from a key whose account is not open opens it once, then credits it; a second claim that day
@@ -433,11 +475,14 @@ durations and the synchronised clock for times (built):
 6. A failed sign-in's answer is Kratos's own and identical for an email that exists and one that
    does not. The test shows one code path serves both: a counting double stands in for the
    Kratos admin client and for the identity tables, and the test asserts zero admin-API calls
-   and zero identity reads on the login path, for a known email and for an unknown one alike.
+   and zero identity reads on the password step, for a known email and for an unknown one alike.
    There is no timing test. The before-sign-in limit refuses both the same way. Five wrong
-   passwords for one identifier sent at once all reach Kratos and the sixth is 429 `rate`; an
-   expired flow (410) and a CSRF refusal (400) count nothing; two IPv6 addresses in one /48
-   share a before-sign-in bucket, and two in one /64 share the per-address request bucket.
+   passwords for one identifier sent at once all reach Kratos and the sixth is 429 `rate`; five
+   wrong TOTP codes (message 4000008) for one identity end every session of that identity and
+   the next TOTP submission has no session to use; an expired flow (410) and a CSRF refusal
+   (400) count nothing; two IPv6 addresses in one /64 share the before-sign-in unit bucket and
+   the per-address request bucket, and two in one /48 but different /64s share only the /48
+   bucket (the 61st login submission from one /64 and the 601st from one /48 are 429 `rate`).
 7. A history read by one account never returns another account's record, and each entry's
    `fmt` is its record's.
 8. Place, modify, cancel and cancel-all return the watermark of the record each created. No
@@ -467,17 +512,36 @@ durations and the synchronised clock for times (built):
   key never fills and the list bounds concurrent addresses, not addresses ever seen.
 - Decision for Rahul, recommended: one address unit, IPv4 as the address and IPv6 as its /64,
   keys the per-address request limit and the remembered addresses; the before-sign-in limits
-  use the IPv6 /48. This changes the per-address bucket, which today `take_peer` keys on the
-  full address, so one IPv6 host could today rotate through its /64 for free.
-- Decision for Rahul, recommended: no session until the email address is verified (Kratos's
-  `require_verified_address` on login, no session hook after registration); an identity still
-  unverified one hour after its creation is deleted by a sweep; spec 2's recovery resets the
-  password and every factor. The cost: a new user cannot act until their email arrives, and an
-  email that arrives after the hour sends them back to register.
+  add a second bucket per IPv6 /48. This changes the per-address bucket, which today
+  `take_peer` keys on the full address, so one IPv6 host could today rotate through its /64 for
+  free.
+- Decision for Rahul, recommended: before-sign-in limits of 60 login submissions a minute per
+  IPv4 address or IPv6 /64 and 600 a minute per IPv6 /48, and 10 registration or verification
+  submissions a minute per IPv4 address or /64 and 100 a minute per /48; the per-identifier 5
+  failures a minute stays the real bound. The reasoning: an office or a carrier's NAT puts
+  hundreds of people behind one IPv4 address, and a carrier hands one /48 to a whole region of
+  /64s, so a tight address limit would lock out a building or a town while the per-identifier
+  count already stops a guess at five a minute; the address limits only keep one source from
+  flooding Kratos. The alternative: 10 a minute per unit for login too, which a shared office
+  address would hit at the start of a working day.
+- Decision for Rahul, recommended: no session until the email address is verified
+  (`require_verified_address` as the after-login hook of the password method, no session hook
+  after registration; every later login method adds the hook); the verification email carries
+  a code and no link, the code lives 45 minutes, a resend is refused for an identity older than
+  15 minutes, and an identity still unverified one hour after its creation is deleted by a
+  sweep that re-reads it right before the delete; spec 2's recovery resets the password and
+  every factor. The cost: a new user cannot act until their email arrives, and an email that
+  arrives after the hour sends them back to register.
+- Decision for Rahul, recommended: when an identity's TOTP failures trip (5 a minute), the proxy
+  ends every session of that identity through the admin API, so each lockout costs an attacker
+  a fresh password login; the count is keyed by identity id and shares the 10,000-entry LRU.
+  The cost: someone holding a stolen password can log the owner out every minute by failing
+  TOTP five times. The alternative, counting per session, would let the attacker open a new
+  session per five guesses and brute-force TOTP at the password limit's pace.
 - Decision for Rahul, recommended: `op` journaling and `GET /v1/ops/{op}` are deferred to the
   record format that carries the `op` field, since adding a field is a format change under
   format 1, section 2; until then a request carrying `op` stays refused 400 `body`.
 - Decision for Rahul, recommended: the per-identifier sign-in limit (5 a minute) counts failures
   only, so a user who signs in correctly is never locked by their own traffic. The trade-off: an
   attacker who knows an email can still lock it for a minute with five failures; the per-address
-  limit (10 a minute) and Kratos's own answer bound what that costs.
+  limits (60 a minute per unit, 600 per /48) and Kratos's own answer bound what that costs.
