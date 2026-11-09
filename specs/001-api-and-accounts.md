@@ -145,7 +145,9 @@ key-command flow until spec 2 deploys Kratos there. AWS comes with milestone 3.
      its config and identity schema mounted read-only;
    - a `kratos` database role and database, made by a `kratos-database` job in the overlay the
      way the `databases` job makes `fbx_keys` (so the try host never gets the role), with
-     CONNECT on `kratos` for that role alone, and a `kratos-migrate` job that runs
+     CONNECT on `kratos` for that role alone (the `journal` and `identity` databases still give
+     CONNECT to every role, as PostgreSQL does by default; table rights refuse them, and issue
+     #54 narrows it), and a `kratos-migrate` job that runs
      `kratos migrate sql` once before `kratos` starts;
    - two internal networks, the only ones Kratos joins: `identity-store`, which it shares with
      PostgreSQL and the mail sink, and `identity-admin`, which only `kratos` and `exchange` (with
