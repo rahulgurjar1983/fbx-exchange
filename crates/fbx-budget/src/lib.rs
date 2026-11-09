@@ -66,6 +66,8 @@ pub const DECODE_BOUND: Duration = ms(2_000);
 pub const REPLAY_CHUNK: usize = 1_000;
 /// The longest replaying one chunk may take (spec 1e).
 pub const REPLAY_CHUNK_BOUND: Duration = ms(1_000);
+/// The most records one statement of the start's journal read returns (spec 1e, section 3).
+pub const RECORDS_PAGE: u64 = 1_000;
 /// How often the start logs that it is still waiting for a trusted clock.
 pub const TRUST_WAIT_LOG: Duration = ms(10_000);
 /// How often the reference feed is fetched.

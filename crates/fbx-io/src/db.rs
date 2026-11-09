@@ -390,6 +390,28 @@ impl JournalDb {
         .await
     }
 
+    /// At most `limit` records from sequence number `first` on, in order: one page of a read
+    /// the caller continues from the last sequence number returned (spec 1e, section 3).
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error, a line that is not a record, or a `limit` over 2^53 - 1.
+    pub async fn records_page(&self, first: u64, limit: u64) -> Result<Vec<Record>, IoError> {
+        self.statement();
+        bounded(async {
+            self.client
+                .query(
+                    "SELECT line FROM journal WHERE seq >= $1 ORDER BY seq LIMIT $2",
+                    &[&seq_param(first)?, &seq_param(limit)?],
+                )
+                .await?
+                .iter()
+                .map(|r| Ok(Record::parse_line(r.get(0))?))
+                .collect()
+        })
+        .await
+    }
+
     /// Every snapshot record in the journal, newest first (spec 1 Records 6).
     ///
     /// # Errors

@@ -1,7 +1,7 @@
 use std::fmt;
 use std::time::Duration;
 
-use fbx_budget::Threshold;
+use fbx_budget::{RECORDS_PAGE, Threshold};
 use fbx_core::engine::{Answer, Engine, Place};
 use fbx_core::{AccountId, Lots, OrderId, Price};
 use fbx_io::{Archiver, JournalDb, SegmentStore};
@@ -168,8 +168,7 @@ impl Writer {
         let (restored_from, chain, book) = if let Some((at, chain, book)) = restored.from {
             (Some(at), chain, book)
         } else {
-            check(&mut db, Threshold::Unit).await?;
-            let records = db.records(1).await?;
+            let records = read_from(&mut db, 1).await?;
             if records.is_empty() {
                 let (mut chain, launch) = Chain::launch(generation, now, RULE_VERSION)?;
                 let listed = chain.append(now, None, Body::BookListed)?;
@@ -648,6 +647,27 @@ impl Writer {
         self.chain = tx.chain;
         Ok(())
     }
+}
+
+/// Reads every record from `first` on, a page of [`RECORDS_PAGE`] at a time, checking the
+/// lease at the unit threshold before each page (spec 1e, section 3).
+pub(crate) async fn read_from(db: &mut JournalDb, first: u64) -> Result<Vec<Record>, WriterError> {
+    let mut records = Vec::new();
+    let mut next = first;
+    loop {
+        check(db, Threshold::Unit).await?;
+        let page = db.records_page(next, RECORDS_PAGE).await?;
+        let full = u64::try_from(page.len()).map_err(WriterError::unexpected)? == RECORDS_PAGE;
+        match page.last() {
+            Some(last) => next = last.position.seq().saturating_add(1),
+            None => break,
+        }
+        records.extend(page);
+        if !full {
+            break;
+        }
+    }
+    Ok(records)
 }
 
 pub(crate) async fn check(db: &mut JournalDb, kind: Threshold) -> Result<(), WriterError> {
