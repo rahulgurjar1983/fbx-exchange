@@ -95,8 +95,6 @@ async fn load(
     };
     crate::writer::check(db, Threshold::Unit).await?;
     db.note(Op::Decode);
-    crate::writer::check(db, Threshold::Unit).await?;
-    db.note(Op::Decode);
     if digest(&bytes) != named {
         return Ok(Err("the object's digest is not the one named".to_owned()));
     }
