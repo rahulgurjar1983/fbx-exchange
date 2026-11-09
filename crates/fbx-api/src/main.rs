@@ -136,6 +136,7 @@ struct Settings {
     master: MasterKey,
     bucket: String,
     faucet: bool,
+    make_keys: bool,
     listen: SocketAddr,
     seal_interval: Duration,
     holder: String,
@@ -344,7 +345,7 @@ impl Settings {
                     .to_owned(),
             );
         }
-        let faucet = environment()? != "production";
+        let production = environment()? == "production";
         let listen = required("FBX_LISTEN")?;
         let interval = required("FBX_SEAL_INTERVAL_MS")?;
         let feed_ca = match setting("FBX_FEED_CA")? {
@@ -358,7 +359,8 @@ impl Settings {
             keys_url,
             master,
             bucket: required("FBX_BUCKET")?,
-            faucet,
+            faucet: !production,
+            make_keys: !production,
             listen: listen
                 .parse()
                 .map_err(|_e| format!("FBX_LISTEN is not an address: {listen:?}"))?,
@@ -902,6 +904,7 @@ async fn run() -> Result<(), String> {
             requests_per_second: s.rate,
             peer_requests_per_second: s.peer_rate,
             faucet: s.faucet,
+            make_keys: s.make_keys,
             sessions: s.kratos.as_ref().map(|(_, sessions)| sessions.clone()),
         },
     );
