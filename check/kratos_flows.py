@@ -368,8 +368,8 @@ def flows(kratos, admin, mailpit, restart):
     flow = start(d, "login")
     submit(d, "login", flow, {"method": "password", "identifier": email, "password": password})
     status, answer = d.call("GET", "/sessions/whoami")
-    if status != 403 or answer.get("error", {}).get("id") != "session_aal2_required":
-        fail(f"a fresh password login must hold an AAL1 session: {status} {answer}")
+    if status != 403 or answer.get("code") != "aal":
+        fail(f"a fresh password login must hold an AAL1 session, which the proxy steps up: {status} {answer}")
     restart(secrets.token_hex(32))
     status, answer = d.call("GET", "/sessions/whoami")
     if status != 401:
