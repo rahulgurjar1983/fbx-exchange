@@ -2187,6 +2187,24 @@ async fn an_expired_previous_csrf_key_does_not_stop_a_restart() {
     )
     .await;
     x.serving().await;
+    let gone = keys
+        .path()
+        .join("removed-after-the-day.key")
+        .display()
+        .to_string();
+    let mut y = exchange_with(
+        SYNCED,
+        &[
+            ("FBX_KRATOS_PUBLIC_URL", kratos.as_str()),
+            ("FBX_KRATOS_ADMIN_URL", kratos.as_str()),
+            ("FBX_CSRF_KEY_FILE", csrf.as_str()),
+            ("FBX_PAGE_ORIGIN", "http://127.0.0.1:8080"),
+            ("FBX_CSRF_PREVIOUS_KEY_FILE", gone.as_str()),
+            ("FBX_CSRF_PREVIOUS_UNTIL_MS", past.as_str()),
+        ],
+    )
+    .await;
+    y.serving().await;
 }
 
 #[tokio::test]
