@@ -417,7 +417,9 @@ async fn serve_with<C: Clock + Send + Sync + 'static>(
         ),
         connect(&p.api_journal_url).await,
         config,
-    );
+    )
+    .await
+    .expect("the app starts");
     let router = app.router();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -937,6 +939,26 @@ struct Recovered {
 
 async fn recovered() -> Recovered {
     let p = parts().await;
+    let (g2, in_g1, recovery_seq) = journal_recovered(&p).await;
+    let s = serve_on(p, Arc::new(SystemClock::with_health(HEALTHY))).await;
+    assert_eq!(s.generation, format!("{:032x}", g2.get()));
+    let a = s.key(A, Scope::Trade, &[]).await;
+    until("a placed order in the new generation", || async {
+        let (status, v) = s
+            .call(&a, "POST", "/v1/orders", order(1, "buy", 9_900_000, 1))
+            .await;
+        (status == 200).then_some((status, v))
+    })
+    .await;
+    Recovered {
+        s,
+        a,
+        in_g1,
+        recovery_seq,
+    }
+}
+
+async fn journal_recovered(p: &Parts) -> (Generation, usize, u64) {
     let db = JournalDb::connect(&p.journal_url, "first", LEASE)
         .await
         .expect("the lease is free");
@@ -970,22 +992,7 @@ async fn recovered() -> Recovered {
     db.append(&[recovery]).await.expect("append");
     drop(db);
     tokio::time::sleep(LEASE + Duration::from_millis(500)).await;
-    let s = serve_on(p, Arc::new(SystemClock::with_health(HEALTHY))).await;
-    assert_eq!(s.generation, format!("{:032x}", g2.get()));
-    let a = s.key(A, Scope::Trade, &[]).await;
-    until("a placed order in the new generation", || async {
-        let (status, v) = s
-            .call(&a, "POST", "/v1/orders", order(1, "buy", 9_900_000, 1))
-            .await;
-        (status == 200).then_some((status, v))
-    })
-    .await;
-    Recovered {
-        s,
-        a,
-        in_g1,
-        recovery_seq,
-    }
+    (g2, in_g1, recovery_seq)
 }
 
 #[tokio::test]
@@ -1496,7 +1503,9 @@ async fn markets_states_the_acknowledged_position_before_the_first_step() {
         ),
         connect(&p.journal_url).await,
         config(),
-    );
+    )
+    .await
+    .expect("the app starts");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("a port");
@@ -3609,4 +3618,294 @@ async fn every_key_write_needs_the_session_token_and_the_page_origin_and_every_a
             "{what} carries the watermark: {answer}"
         );
     }
+}
+
+async fn key_state(identity_admin: &str, id: [u8; 16]) -> (String, Option<Vec<u8>>) {
+    let row = connect(identity_admin)
+        .await
+        .query_one(
+            "SELECT state, suspended_for FROM api_key WHERE id = $1",
+            &[&id.as_slice()],
+        )
+        .await
+        .expect("a key");
+    (row.get(0), row.get(1))
+}
+
+struct RecoveredKeys {
+    s: Server,
+    keys: Keys,
+    identity_admin: String,
+    g2: Generation,
+    trade: Key,
+    ranged: [u8; 16],
+    revoked: [u8; 16],
+}
+
+async fn recovered_keys() -> RecoveredKeys {
+    let p = parts().await;
+    let keys = Keys::new(
+        connect(&p.identity_admin).await,
+        MasterKey::from_bytes([9; 32]),
+    );
+    let (g2, _, _) = journal_recovered(&p).await;
+    let (trade, secret) = keys
+        .create_active(A, Scope::Trade, &[])
+        .await
+        .expect("a key");
+    let (ranged, _) = keys
+        .create_active(
+            A,
+            Scope::Read,
+            &["198.51.100.0/24".parse().expect("a range")],
+        )
+        .await
+        .expect("a key");
+    let (revoked, _) = keys
+        .create_active(A, Scope::Read, &[])
+        .await
+        .expect("a key");
+    assert!(keys.revoke(revoked).await.expect("revoked"));
+    connect(&p.identity_admin)
+        .await
+        .execute(
+            "INSERT INTO account (identity, account, state) VALUES ($1, $2, 'open')",
+            &[&IDENTITY_X, &A.get().to_be_bytes().as_slice()],
+        )
+        .await
+        .expect("the identity holds account A");
+    let identity_admin = p.identity_admin.clone();
+    let sessions: Sessions = Arc::default();
+    sessions.lock().expect("sessions").insert(
+        "ory_kratos_session=r1".to_owned(),
+        kratos_session("sess-r1", IDENTITY_X, "aal2", true, true),
+    );
+    let kratos = kratos_whoami(Arc::clone(&sessions)).await;
+    let s = serve_with(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        session_config(&kratos, None),
+    )
+    .await;
+    assert_eq!(s.generation, format!("{:032x}", g2.get()));
+    RecoveredKeys {
+        s,
+        keys,
+        identity_admin,
+        g2,
+        trade: Key { id: trade, secret },
+        ranged,
+        revoked,
+    }
+}
+
+impl RecoveredKeys {
+    async fn write(&self) -> Vec<(&'static str, String)> {
+        let (status, v, _) = self
+            .s
+            .with_cookie(
+                "ory_kratos_session=r1",
+                "GET",
+                "/v1/session",
+                &[],
+                &Value::Null,
+            )
+            .await;
+        assert_eq!(status, 200, "{v}");
+        vec![
+            (
+                "x-csrf-token",
+                v["csrf"].as_str().expect("a token").to_owned(),
+            ),
+            ("origin", ORIGIN.to_owned()),
+        ]
+    }
+
+    async fn post(&self, target: &str, extra: &[(&str, String)], body: &Value) -> (u16, Value) {
+        let (status, v, _) = self
+            .s
+            .with_cookie("ory_kratos_session=r1", "POST", target, extra, body)
+            .await;
+        (status, v)
+    }
+
+    async fn state(&self, id: [u8; 16]) -> Option<String> {
+        let (_, listed, _) = self
+            .s
+            .with_cookie(
+                "ory_kratos_session=r1",
+                "GET",
+                "/v1/keys",
+                &[],
+                &Value::Null,
+            )
+            .await;
+        listed["keys"]
+            .as_array()
+            .expect("keys")
+            .iter()
+            .find(|k| k["id"] == hex(&id))
+            .map(|k| k["state"].as_str().unwrap_or_default().to_owned())
+    }
+}
+
+#[tokio::test]
+async fn after_a_region_loss_recovery_every_active_key_is_suspended_until_its_account_confirms_it()
+{
+    let r = recovered_keys().await;
+    let (status, v) = r.s.call(&r.trade, "GET", "/v1/balance", Value::Null).await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (401, Some("nonce")),
+        "the first request after the start: the sweep ran before the generation was served: {v}"
+    );
+    assert_eq!(r.state(r.trade.id).await.as_deref(), Some("suspended"));
+    assert_eq!(
+        r.state(r.ranged).await.as_deref(),
+        Some("suspended"),
+        "a key with ranges too"
+    );
+    assert_eq!(
+        r.state(r.revoked).await.as_deref(),
+        Some("revoked"),
+        "a revoked key stays revoked"
+    );
+    let write = r.write().await;
+    let confirm = |id: [u8; 16]| format!("/v1/keys/{}/confirm", hex(&id));
+    let (status, v) = r.post(&confirm(r.revoked), &write, &Value::Null).await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (409, Some("state")),
+        "a revoked key cannot be confirmed: {v}"
+    );
+    let (status, v) = r
+        .post(
+            &confirm(r.trade.id),
+            &[("origin", ORIGIN.to_owned())],
+            &Value::Null,
+        )
+        .await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (403, Some("csrf")),
+        "a confirm is a session write: {v}"
+    );
+    let (status, v) = r.post(&confirm(r.trade.id), &write, &Value::Null).await;
+    assert_eq!((status, v["done"].clone()), (200, json!(true)), "{v}");
+    let (status, v) = r.s.call(&r.trade, "GET", "/v1/balance", Value::Null).await;
+    assert_eq!(status, 200, "the confirmed key signs again: {v}");
+    let (status, v) = r.post(&confirm(r.trade.id), &write, &Value::Null).await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (409, Some("state")),
+        "an active key is not confirmed again: {v}"
+    );
+    let (status, made) = r
+        .post("/v1/keys", &write, &json!({"scope": "read", "ranges": []}))
+        .await;
+    assert_eq!(status, 200, "{made}");
+    let made: [u8; 16] = unhex(made["id"].as_str().expect("an id"));
+    assert_eq!(
+        r.keys
+            .suspend_for(r.g2.get())
+            .await
+            .expect("the sweep again"),
+        0,
+        "a restart mid-recovery runs the sweep again and touches no key"
+    );
+    assert_eq!(
+        key_state(&r.identity_admin, r.trade.id).await.0,
+        "active",
+        "the confirmed key stays active"
+    );
+    assert_eq!(
+        key_state(&r.identity_admin, made).await,
+        ("active".to_owned(), Some(r.g2.get().to_be_bytes().to_vec())),
+        "a key made in the recovery's generation counts as confirmed for it"
+    );
+}
+
+#[tokio::test]
+async fn a_key_suspended_for_one_recovery_and_never_confirmed_is_suspended_again_for_the_next() {
+    let p = parts().await;
+    let keys = Keys::new(
+        connect(&p.identity_admin).await,
+        MasterKey::from_bytes([9; 32]),
+    );
+    let (g2, g3) = (
+        0x0bad_c0de_0000_0000_0000_0000_0000_0002_u128,
+        0x0bad_c0de_0000_0000_0000_0000_0000_0003_u128,
+    );
+    let (key, _) = keys
+        .create_active(A, Scope::Read, &[])
+        .await
+        .expect("a key");
+    let (revoked, _) = keys
+        .create_active(A, Scope::Read, &[])
+        .await
+        .expect("a key");
+    assert!(keys.revoke(revoked).await.expect("revoked"));
+    assert_eq!(
+        keys.suspend_for(g2).await.expect("G2's sweep"),
+        1,
+        "the one active key"
+    );
+    assert_eq!(
+        key_state(&p.identity_admin, key).await,
+        ("suspended".to_owned(), Some(g2.to_be_bytes().to_vec()))
+    );
+    assert_eq!(
+        keys.suspend_for(g3).await.expect("G3's sweep"),
+        1,
+        "the key G2 suspended, never confirmed"
+    );
+    assert_eq!(
+        key_state(&p.identity_admin, key).await,
+        ("suspended".to_owned(), Some(g3.to_be_bytes().to_vec()))
+    );
+    assert!(
+        !keys.confirm(revoked, g3).await.expect("a confirm"),
+        "a revoked key is not confirmed"
+    );
+    assert!(
+        keys.confirm(key, g3).await.expect("a confirm"),
+        "confirmed during G3"
+    );
+    assert_eq!(
+        keys.suspend_for(g3).await.expect("G3's sweep again"),
+        0,
+        "a restart mid-G3"
+    );
+    assert_eq!(
+        key_state(&p.identity_admin, key).await,
+        ("active".to_owned(), Some(g3.to_be_bytes().to_vec()))
+    );
+    assert_eq!(key_state(&p.identity_admin, revoked).await.0, "revoked");
+}
+
+#[tokio::test]
+async fn a_start_with_no_recovery_suspends_no_key() {
+    let p = parts().await;
+    let keys = Keys::new(
+        connect(&p.identity_admin).await,
+        MasterKey::from_bytes([9; 32]),
+    );
+    let (id, secret) = keys
+        .create_active(A, Scope::Read, &[])
+        .await
+        .expect("a key");
+    let identity_admin = p.identity_admin.clone();
+    let s = serve_on(p, Arc::new(SystemClock::with_health(HEALTHY))).await;
+    s.app.open_account(A).await.expect("provisioned");
+    let (status, v) = s
+        .call(&Key { id, secret }, "GET", "/v1/balance", Value::Null)
+        .await;
+    assert_eq!(
+        status, 200,
+        "a key made before an ordinary start still signs: {v}"
+    );
+    assert_eq!(
+        key_state(&identity_admin, id).await,
+        ("active".to_owned(), None)
+    );
 }
