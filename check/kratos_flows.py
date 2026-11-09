@@ -456,7 +456,8 @@ def ports_are_private(project, env, image):
 
 
 def ready(admin, auth):
-    for _ in range(240):
+    deadline = time.monotonic() + 120
+    while time.monotonic() < deadline:
         try:
             with urllib.request.urlopen(f"{admin}/health/ready", timeout=5) as resp:
                 kratos_ready = resp.status == 200
