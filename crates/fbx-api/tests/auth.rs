@@ -1083,6 +1083,7 @@ async fn in_memory(
             public: "http://kratos-public/".parse().expect("a URL"),
             admin: "http://kratos-admin/".parse().expect("a URL"),
         },
+        Arc::new(Held(false)),
         kratos,
     );
     let started = tokio::time::Instant::now();
