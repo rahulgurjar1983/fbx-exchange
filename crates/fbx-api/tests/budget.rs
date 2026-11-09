@@ -350,7 +350,9 @@ async fn a_start_from_a_sealed_snapshot_checks_every_read_get_and_its_outcome_co
     let mut expected = vec![
         (U, Op::Statement),
         (U, Op::BucketGet),
+        (U, Op::Decode),
         (U, Op::Statement),
+        (U, Op::ReplayChunk),
         (U, Op::Statement),
     ];
     for _ in 0..4 {
@@ -479,11 +481,46 @@ async fn a_start_that_replays_with_no_snapshot_checks_the_replay_read() {
         &[
             (U, Op::Statement),
             (U, Op::Statement),
+            (U, Op::ReplayChunk),
             (U, Op::Statement),
             (U, Op::Statement),
             (U, Op::BucketGet),
         ],
     );
+}
+
+#[tokio::test]
+async fn a_replay_longer_than_a_chunk_checks_the_lease_before_every_chunk() {
+    let w = world(true).await;
+    let mut first = writer(&w, T0).await;
+    open_two(&mut first, T0).await;
+    let places = u64::try_from(fbx_budget::REPLAY_CHUNK).expect("a small count") + 1;
+    for k in 1..=places {
+        first
+            .handle(
+                place(A, k, Side::Buy, 10_000_000),
+                UtcMicros::new(T0 + SECOND),
+                Some(Price::new(10_000_000)),
+            )
+            .await
+            .expect("a place");
+    }
+    first.archive().await.expect("archived");
+    let records = first.records().await.expect("records").len();
+    let chunks = records.div_ceil(fbx_budget::REPLAY_CHUNK);
+    assert!(chunks >= 2, "{records} records make at least two chunks");
+    drop(first);
+    tokio::time::sleep(LEASE + Duration::from_millis(500)).await;
+    w.trace.clear();
+    let second = writer(&w, T0 + SECOND).await;
+    assert!(
+        second.restored_from().is_none(),
+        "it replayed from the launch"
+    );
+    let mut expected = vec![(U, Op::Statement), (U, Op::Statement)];
+    expected.extend(std::iter::repeat_n((U, Op::ReplayChunk), chunks));
+    expected.extend([(U, Op::Statement), (U, Op::Statement), (U, Op::BucketGet)]);
+    assert_checked(&w.trace.events(), &["start", "reconcile"], &expected);
 }
 
 #[tokio::test]
