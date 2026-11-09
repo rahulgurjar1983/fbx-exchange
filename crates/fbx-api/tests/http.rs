@@ -2113,9 +2113,16 @@ async fn racing_first_sessions_open_one_account() {
     let mut accounts = std::collections::BTreeSet::new();
     while let Some(done) = tasks.join_next().await {
         let (status, v, _) = done.expect("a task");
-        assert_eq!(status, 200, "{v}");
-        accounts.insert(v["account"].as_str().expect("an account").to_owned());
+        match status {
+            200 => {
+                accounts.insert(v["account"].as_str().expect("an account").to_owned());
+            }
+            503 => assert_eq!(v["code"], "opening", "{v}"),
+            other => panic!("{other}: {v}"),
+        }
     }
+    let v = until_session(&s, "ory_kratos_session=r0").await;
+    accounts.insert(v["account"].as_str().expect("an account").to_owned());
     assert_eq!(accounts.len(), 1, "{accounts:?}");
     let account = accounts.into_iter().next().expect("one");
     assert_eq!(s.opened(&account).await, 1);
