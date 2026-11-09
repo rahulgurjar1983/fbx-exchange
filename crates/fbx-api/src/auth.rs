@@ -13,7 +13,6 @@ use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 
 const FLOWS: [&str; 3] = ["registration", "login", "verification"];
-const SECOND_FACTORS: [&str; 3] = ["totp", "webauthn", "passkey"];
 const SETTINGS_METHODS: [(&str, &[&str]); 3] = [
     ("password", &["password"]),
     ("profile", &["traits"]),
@@ -54,7 +53,7 @@ enum Route {
 
 enum Session {
     Aal1(String),
-    Aal2(String),
+    Aal2,
 }
 
 struct Halt(Box<Response>);
@@ -101,6 +100,8 @@ impl Proxy {
     /// The `/auth/` routes; everything else under `/auth/` is 404 and reaches nothing.
     pub fn router(&self) -> Router {
         Router::new()
+            .route("/auth", axum::routing::any(proxy))
+            .route("/auth/", axum::routing::any(proxy))
             .route("/auth/{*rest}", axum::routing::any(proxy))
             .with_state(Arc::clone(&self.inner))
     }
@@ -192,6 +193,31 @@ fn settings_method(form: &Value) -> Result<&'static str, Halt> {
         }
     }
     Ok(method)
+}
+
+fn settings_target(query: Option<&str>) -> Result<String, Halt> {
+    let bad = || {
+        halt(
+            StatusCode::BAD_REQUEST,
+            "body",
+            "a settings submission names its flow",
+        )
+    };
+    let mut url =
+        reqwest::Url::parse("http://kratos/self-service/settings").map_err(|_unparsed| bad())?;
+    let flow = reqwest::Url::parse(&format!("http://kratos/?{}", query.unwrap_or_default()))
+        .map_err(|_unparsed| bad())?
+        .query_pairs()
+        .find(|(k, _)| k == "flow")
+        .map(|(_, v)| v.into_owned())
+        .filter(|v| !v.is_empty())
+        .ok_or_else(bad)?;
+    url.query_pairs_mut().append_pair("flow", &flow);
+    Ok(format!(
+        "{}?{}",
+        url.path(),
+        url.query().unwrap_or_default()
+    ))
 }
 
 fn joined_cookies(headers: &HeaderMap) -> Option<HeaderValue> {
@@ -305,7 +331,7 @@ impl Inner {
             return Err(none());
         }
         match v["authenticator_assurance_level"].as_str() {
-            Some("aal2") => Ok(Session::Aal2(id)),
+            Some("aal2") => Ok(Session::Aal2),
             Some("aal1") => Ok(Session::Aal1(id)),
             _ => Err(none()),
         }
@@ -389,17 +415,15 @@ impl Inner {
                 "this change needs a second-factor sign-in",
             )
         };
-        let set = |name: &str| {
-            !matches!(
-                form.get(name),
-                None | Some(Value::Null | Value::Bool(false))
-            )
-        };
+        let unlinks = !matches!(
+            form.get("totp_unlink"),
+            None | Some(Value::Null | Value::Bool(false))
+        );
         match session {
             Session::Aal1(identity) => {
                 let adds_totp = method == "totp"
                     && form["totp_code"].as_str().is_some_and(|c| !c.is_empty())
-                    && !set("totp_unlink");
+                    && form.get("totp_unlink").is_none();
                 if !adds_totp
                     || self
                         .credentials(identity)
@@ -411,20 +435,8 @@ impl Inner {
                 }
                 Ok(())
             }
-            Session::Aal2(identity) => {
-                if !(method == "totp" && set("totp_unlink")) {
-                    return Ok(());
-                }
-                let held = self.credentials(identity).await?;
-                if held
-                    .iter()
-                    .any(|c| c != "totp" && SECOND_FACTORS.contains(&c.as_str()))
-                {
-                    Ok(())
-                } else {
-                    Err(aal())
-                }
-            }
+            Session::Aal2 if method == "totp" && unlinks => Err(aal()),
+            Session::Aal2 => Ok(()),
         }
     }
 
@@ -440,9 +452,12 @@ impl Inner {
             return Err(not_found());
         }
         let kind = route(&method, path).ok_or_else(not_found)?;
-        let target = uri
-            .query()
-            .map_or_else(|| path.to_owned(), |q| format!("{path}?{q}"));
+        let target = if kind == Route::SettingsSubmit {
+            settings_target(uri.query())?
+        } else {
+            uri.query()
+                .map_or_else(|| path.to_owned(), |q| format!("{path}?{q}"))
+        };
         let joined = joined_cookies(headers);
         let cookie = joined.as_ref();
         let form = if method == Method::POST {
