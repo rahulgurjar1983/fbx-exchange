@@ -41,7 +41,7 @@ FORCE_IDS = """
   window.fetch = async (...args) => {
     const url = String(args[0]);
     const method = ((args[1] && args[1].method) || "GET").toUpperCase();
-    const kind = url.includes("/v1/history") ? "history" : method !== "GET" ? "write" : null;
+    const kind = url.includes("/v1/history") ? "history" : url.includes("/v1/session") ? "session" : method !== "GET" ? "write" : null;
     const gate = kind && window.__hold === kind ? window.__gate : null;
     const answer = await realFetch(...args);
     if (gate) await gate;
@@ -537,13 +537,7 @@ def double_clicks(run, page):
     passed("a double click on Cancel all sends one write: a write control waits for its answer")
 
 
-def stale_refresh(run, page):
-    page.evaluate("window.__holdKind('history')")
-    with page.expect_request(HISTORY):
-        pass
-    page.evaluate("window.__hold = null")
-    page.get_by_role("button", name="Sign out").click()
-    heading(page, "Sign in")
+def next_account(page):
     email = f"page-{secrets.token_hex(6)}@example.test"
     password = secrets.token_urlsafe(18)
     page.get_by_role("button", name="Create an account").click()
@@ -560,6 +554,47 @@ def stale_refresh(run, page):
     page.get_by_role("button", name="Enrol").click()
     heading(page, "Trading")
     expect(history_items(page, "Account opened")).to_have_count(1)
+
+
+def stale_session(run, page):
+    opened = session(page)["opened"]
+    state = {"off_chain": 1}
+
+    def recovered(route):
+        if state["off_chain"]:
+            state["off_chain"] -= 1
+            route.fulfill(status=409, headers={"Cache-Control": "no-store"}, json={"code": "off_chain", "message": "that position is not on the active chain",
+                                            "recovery": opened, "watermark": opened, "generation": opened["gen"]})
+            return
+        route.continue_()
+
+    page.evaluate("window.__holdKind('session')")
+    page.route(HISTORY, recovered)
+    with page.expect_request(re.compile(r".*/v1/session$")):
+        pass
+    page.evaluate("window.__hold = null")
+    page.unroute(HISTORY)
+    page.get_by_role("button", name="Sign out").click()
+    heading(page, "Sign in")
+    next_account(page)
+    page.evaluate("window.__release()")
+    start = len(run.answers)
+    page.get_by_role("button", name="Claim faucet").click()
+    expect(page.get_by_label("USDT available")).to_have_text("10000.000000")
+    refused = [a for a in run.answers[start:] if a[0] == "POST" and a[1] == BASE + "/v1/faucet" and a[2] != 200]
+    if refused:
+        fail(f"after a session read in flight at sign-out came back, the next account's faucet claim was refused: {refused}")
+    passed("a session read still in flight at sign-out is dropped: the next account to sign in keeps its own CSRF token and its first write succeeds")
+
+
+def stale_refresh(run, page):
+    page.evaluate("window.__holdKind('history')")
+    with page.expect_request(HISTORY):
+        pass
+    page.evaluate("window.__hold = null")
+    page.get_by_role("button", name="Sign out").click()
+    heading(page, "Sign in")
+    next_account(page)
     page.evaluate("window.__release()")
     for _ in range(2):
         with page.expect_response(HISTORY):
@@ -826,6 +861,7 @@ def main():
         amounts(page)
         double_clicks(run, page)
         stale_refresh(run, page)
+        stale_session(run, page)
         ctx.close()
         step = failures(run, email, password, secret, step)
         fallback_verification(run)
