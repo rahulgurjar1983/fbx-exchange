@@ -89,7 +89,7 @@ impl Proxy {
     pub fn new(kratos: Kratos) -> Result<Self, ProxyError> {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(fbx_budget::LOOKUP_BOUND)
+            .timeout(fbx_budget::KRATOS_BOUND)
             .build()
             .map_err(|e| ProxyError(format!("the Kratos client: {e}")))?;
         Ok(Self {
@@ -441,8 +441,14 @@ async fn proxy(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    match inner.serve(method, &uri, &headers, &body).await {
-        Ok(r) => r,
-        Err(r) => r.into_inner(),
+    match tokio::time::timeout(
+        fbx_budget::KRATOS_BOUND,
+        inner.serve(method, &uri, &headers, &body),
+    )
+    .await
+    {
+        Ok(Ok(r)) => r,
+        Ok(Err(r)) => r.into_inner(),
+        Err(_elapsed) => unavailable().into_inner(),
     }
 }

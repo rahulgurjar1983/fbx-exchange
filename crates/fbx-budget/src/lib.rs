@@ -79,6 +79,9 @@ pub const MAX_LEASE: Duration = ms(3_600_000);
 pub const STATEMENT_BOUND: Duration = ms(2_500);
 /// The client bound on each API database read.
 pub const LOOKUP_BOUND: Duration = ms(2_500);
+/// The bound on one request through the `/auth/` proxy, all its calls to Kratos together; under
+/// the answer wait, so a client is answered in time even when Kratos is silent.
+pub const KRATOS_BOUND: Duration = ms(5_000);
 /// How long a new writer lets an old holder's session finish before ending it.
 pub const BLOCKER_GRACE: Duration = ms(5_000);
 /// How often a new writer asks for the lease while it waits.
