@@ -240,8 +240,8 @@ fn the_start_pages_its_decode_and_replay_at_the_unit_threshold() {
     );
     assert_eq!(
         gap("start"),
-        ms(7_000),
-        "2.5 s + 2 s decode + 2.5 s at the floor"
+        ms(10_625),
+        "the bucket get, not the decode or a chunk, still sets the start's floor gap"
     );
 }
 
