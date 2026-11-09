@@ -3,7 +3,8 @@
 Status: approved by Rahul on 2026-11-09, every Open item as recommended, after review rounds 1 to
 15 (Codex 1-8, Claude 9-15; round 15 READY). Corrected 2026-11-09 from the first run against
 Kratos v26.2.0: a login before verification answers 403 `session_verified_address_required`,
-not 400 with message 4000010; no decision changes. It details spec 1's "Who uses it", rule 15 (API) and Records 1 (account
+not 400 with message 4000010; enrolling TOTP makes the enrolling session AAL2, and a later
+password login answers 422 with the AAL2 login to follow; no decision changes. It details spec 1's "Who uses it", rule 15 (API) and Records 1 (account
 events). It also details Records 3 (replies wait for the bucket; records outage), Records 6 (the
 identity store is rebuilt from the buckets) and Records 7 (clocks). Where this part and
 `001-crypto-batch-demo.md` disagree, that spec wins and this part is fixed. Record format 1
@@ -54,8 +55,11 @@ key-command flow until spec 2 deploys Kratos there. AWS comes with milestone 3.
    removes Kratos rows and nothing else.
 
    **Sign-up, in order:** register → verify the address with the code → login (AAL1) →
-   settings flow adds TOTP → login again with `?aal=aal2` (AAL2). A session at AAL1 (password
-   only) may do only what the table below allows; everything else needs AAL2.
+   settings flow adds TOTP, which makes that session AAL2 (Kratos counts the enrolment as a TOTP
+   step). Every later sign-in is a password login, which Kratos answers with an AAL1 session and
+   422 `browser_location_change_required` pointing at the AAL2 login, then that login with
+   `?aal=aal2` and the TOTP code (AAL2). A session at AAL1 (password only) may do only what the
+   table below allows; everything else needs AAL2.
    `selfservice.flows.settings.required_aal` and `session.whoami.required_aal` are both
    `highest_available`, so once an identity has TOTP, Kratos answers `whoami` and the settings
    flow from an AAL1 session with 403 `session_aal2_required`; the proxy treats that as "step
