@@ -137,6 +137,9 @@ services:
         SELECT 'CREATE DATABASE journal' WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'journal') \gexec
         SELECT 'CREATE DATABASE identity OWNER fbx_keys' WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'identity') \gexec
         ALTER DATABASE identity OWNER TO fbx_keys;
+        REVOKE CONNECT, TEMPORARY ON DATABASE journal FROM PUBLIC;
+        REVOKE CONNECT, TEMPORARY ON DATABASE identity FROM PUBLIC;
+        GRANT CONNECT ON DATABASE identity TO fbx_keys;
         SQL
 
   install:

@@ -84,7 +84,7 @@ echo "PASS: the secrets are readable by their owner alone (the directory 700, ea
 
 must "PostgreSQL did not start" timeout 300 "${compose[@]}" up -d --wait --quiet-pull postgres
 pg() {
-  timeout 30 "${compose[@]}" exec -T postgres psql -U postgres -tAc "$1"
+  timeout 30 "${compose[@]}" exec -T postgres psql -v ON_ERROR_STOP=1 -U postgres -tAc "$1"
 }
 timeout 60 "${compose[@]}" exec -T postgres psql -U postgres -qc \
   "BEGIN; LOCK TABLE pg_shdescription IN SHARE MODE; SELECT pg_sleep(600); COMMIT;" >/dev/null 2>&1 &
@@ -211,6 +211,24 @@ must "fbx_keys cannot sign in with the apostrophe password the setup gave it" \
 must "the database setup does not run a second time" timeout 120 "${compose[@]}" run --rm -T databases
 owner="$(pg "SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = 'identity'")"
 [ "$owner" = fbx_keys ] || { echo "FAIL: a second database setup left identity owned by $owner" >&2; exit 1; }
+must "the databases allow unexpected roles to connect or grant a probe role access" pg "
+BEGIN;
+CREATE ROLE fbx_smoke_probe;
+DO \$\$
+BEGIN
+  IF (SELECT array_agg(rolname::text ORDER BY rolname) FROM pg_roles
+      WHERE NOT rolsuper AND has_database_privilege(oid, 'journal', 'CONNECT')) IS DISTINCT FROM ARRAY['fbx_writer']::text[]
+     OR (SELECT array_agg(rolname::text ORDER BY rolname) FROM pg_roles
+         WHERE NOT rolsuper AND has_database_privilege(oid, 'identity', 'CONNECT')) IS DISTINCT FROM ARRAY['fbx_keys']::text[]
+     OR EXISTS (SELECT 1 FROM pg_database d CROSS JOIN pg_roles r
+                WHERE d.datname IN ('journal', 'identity') AND r.rolname = 'fbx_smoke_probe'
+                  AND (has_database_privilege(r.oid, d.oid, 'CONNECT') OR has_database_privilege(r.oid, d.oid, 'TEMPORARY'))) THEN
+    RAISE EXCEPTION 'unexpected database privileges';
+  END IF;
+END \$\$;
+DROP ROLE fbx_smoke_probe;
+COMMIT;"
+echo "PASS: only the writer can connect to journal and only fbx_keys can connect to identity among non-superusers; a new role has neither CONNECT nor TEMPORARY on either"
 echo "PASS: the bucket keeps every object in compliance mode for 1 day, so even the storage root cannot delete a version; the exchange's user can use it, and is denied making a bucket or reading another; a second storage setup strips a broader policy without removing the user (its service account survives), and refuses a user in a group before touching its secret; the database setup makes fbx_keys in one transaction, takes any password, and gives identity back to it on a second run"
 
 feed_rc=0
