@@ -120,7 +120,7 @@
   const size = (lots) => point((BigInt(lots) * 10000n).toString(), 8);
 
   async function request(method, path, body, headers) {
-    const init = { method, credentials: "same-origin", cache: "no-store", headers: { Accept: "application/json", ...(headers || {}) } };
+    const init = { method, credentials: "same-origin", cache: "no-store", redirect: "error", headers: { Accept: "application/json", ...(headers || {}) } };
     if (body !== undefined) {
       init.headers["Content-Type"] = "application/json";
       init.body = JSON.stringify(body);
@@ -490,7 +490,7 @@
       el("p", { text: "Everyone in a batch gets one price; when resting orders fill, a buyer pays up to their limit, so treat your limit as the price you will pay." }),
       el("p", { text: "Arriving first in a batch earns no better price; speed still matters for getting in before the seal and for reacting to outside prices." }),
       el("h3", { text: "Open orders" }),
-      el("table", { "aria-label": "Open orders" }, el("thead", {}, el("tr", {}, ...["Order", "Side", "Price", "Size", "Time in force", "Batch", "Queued", "Fee reserve", ""].map((h) => el("th", { text: h })))), el("tbody", { id: "orders" })),
+      el("table", { "aria-label": "Open orders" }, el("thead", {}, el("tr", {}, ...["Order", "Seq", "Side", "Price", "Size", "Time in force", "Batch", "Queued", "Fee reserve", ""].map((h) => el("th", { text: h })))), el("tbody", { id: "orders" })),
       el("button", { type: "button", text: "Cancel all", on: { click: cancelAll } }),
       el("h3", { text: "History" }),
       el("ul", { "aria-label": "History", id: "history" }),
@@ -501,17 +501,22 @@
     if (s.polling || !s.cursor) return;
     s.polling = true;
     try {
-      const b = await request("GET", "/v1/balance");
-      if (!handleRead(b)) return;
-      for (const id of ["usdt_available", "usdt_reserved", "fee_reserved"]) setText(`b-${id}`, amounts.usdt(b.data[id]));
-      for (const id of ["btc_available", "btc_reserved"]) setText(`b-${id}`, amounts.btc(b.data[id]));
-      const o = await request("GET", "/v1/orders/open");
-      if (!handleRead(o)) return;
-      renderOrders(o.data.orders || []);
-      await readHistory();
-      resolvePending();
-      connection.textContent = "";
-      s.interval = Math.max(1000, Number(s.market.seal_interval_ms) || 1000);
+      for (let round = 0; round < 2; round += 1) {
+        const b = await request("GET", "/v1/balance");
+        if (!handleRead(b)) return;
+        for (const id of ["usdt_available", "usdt_reserved", "fee_reserved"]) setText(`b-${id}`, amounts.usdt(b.data[id]));
+        for (const id of ["btc_available", "btc_reserved"]) setText(`b-${id}`, amounts.btc(b.data[id]));
+        const o = await request("GET", "/v1/orders/open");
+        if (!handleRead(o)) return;
+        renderOrders(o.data.orders || []);
+        const h = await readHistory();
+        if (h === "again") continue;
+        if (h !== "done") return;
+        resolvePending();
+        connection.textContent = "";
+        s.interval = Math.max(1000, Number(s.market.seal_interval_ms) || 1000);
+        return;
+      }
     } catch (e) {
       connection.textContent = "the exchange is not answering; retrying";
     } finally {
@@ -544,7 +549,7 @@
     const body = document.getElementById("orders");
     if (!body) return;
     body.replaceChildren(...orders.map((o) => el("tr", {},
-      el("td", { text: `order ${o.id}` }), el("td", { text: String(o.side) }), el("td", { text: price(o.price) }),
+      el("td", { text: `order ${o.id}` }), el("td", { text: `seq ${o.seq}` }), el("td", { text: String(o.side) }), el("td", { text: price(o.price) }),
       el("td", { text: size(o.lots) }), el("td", { text: String(o.tif) }),
       el("td", { text: o.batch === null || o.batch === undefined ? "in the open batch" : `batch ${o.batch}` }),
       el("td", { text: (o.queued || []).map((q) => (q && q.request) || "request").join(", ") }),
@@ -561,12 +566,13 @@
         s.known.clear();
         s.byClient.clear();
         s.pending.clear();
-        if (!(await readSession())) return;
+        renderHistory();
+        if (!(await readSession())) return "failed";
         s.cursor = s.opened;
         say("records were recovered after an outage; your history continues from the recovery point");
-        continue;
+        return "again";
       }
-      if (!handleRead(r)) return;
+      if (!handleRead(r)) return "failed";
       for (const e of r.data.entries || []) {
         const key = `${e.position.gen}:${e.position.seq}`;
         if (s.entries.has(key)) continue;
@@ -581,6 +587,7 @@
       s.cursor = r.data.next;
     }
     renderHistory();
+    return "done";
   }
 
   function describe(e) {
@@ -662,6 +669,9 @@
   }
 
   async function placeFromForm() {
+    const waiting = [...s.pending.values()];
+    if (waiting.some((p) => p.unknown)) return say("an earlier order's outcome is still unknown: retry it, or wait until it is found");
+    if (waiting.length) return say("wait for your last order's answer");
     const ticks = amounts.ticks(value("price"));
     if (ticks === null) return say("the price must be a whole number of 0.01 USDT, above zero");
     const lots = amounts.lots(value("size"));
@@ -773,6 +783,16 @@
     showSignIn();
     say("signed out");
   }
+
+  window.addEventListener("pageshow", (e) => {
+    if (!e.persisted) return;
+    stop();
+    s = fresh();
+    app.replaceChildren();
+    say("");
+    connection.textContent = "";
+    boot();
+  });
 
   boot();
 })();

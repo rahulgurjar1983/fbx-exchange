@@ -35,9 +35,10 @@ const BUCKETS_MAX: usize = fbx_budget::ADDRESS_BUCKETS_MAX;
 /// The query behind an account's history page: its records in a range of positions.
 pub const HISTORY_SQL: &str = "SELECT seq, line FROM journal WHERE seq >= $1 AND seq <= $2 \
     AND (line::jsonb ->> 'account') = $3 ORDER BY seq LIMIT $4";
-/// The query that finds an account's `account_opened` record, its first.
-pub const OPENED_SQL: &str = "SELECT seq, generation FROM journal \
-    WHERE (line::jsonb ->> 'account') = $1 AND kind = 'account_opened' ORDER BY seq LIMIT 1";
+/// The query that finds an account's first record, which is its `account_opened`: one row of
+/// the account index.
+pub const OPENED_SQL: &str = "SELECT seq, generation, kind FROM journal \
+    WHERE (line::jsonb ->> 'account') = $1 ORDER BY seq LIMIT 1";
 /// The query that finds the last region-loss recovery whose parent is before a position.
 pub const RECOVERY_SQL: &str = "SELECT seq, generation FROM journal \
     WHERE (line::jsonb ->> 'kind') = 'region_loss_recovery' \
@@ -1316,6 +1317,7 @@ async fn opened_at(st: &AppState, account: AccountId) -> Result<Value, ApiError>
             .query_opt(OPENED_SQL, &[&format!("{:032x}", account.get())]),
     )
     .await?
+    .filter(|row| row.get::<_, String>(2) == "account_opened")
     .ok_or_else(|| ApiError::unavailable("the journal is unavailable"))?;
     Ok(json!({
         "gen": signing::hex(&row.get::<_, Vec<u8>>(1)),
