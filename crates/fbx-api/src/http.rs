@@ -146,6 +146,21 @@ struct AppState {
     rate: Mutex<Buckets<AccountId>>,
     config: AppConfig,
     kratos: reqwest::Client,
+    opening: Mutex<std::collections::HashSet<String>>,
+}
+
+struct Opening<'a> {
+    set: &'a Mutex<std::collections::HashSet<String>>,
+    identity: String,
+}
+
+impl Drop for Opening<'_> {
+    fn drop(&mut self) {
+        self.set
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.identity);
+    }
 }
 
 struct Answer {
@@ -236,6 +251,7 @@ impl App {
                     .redirect(reqwest::redirect::Policy::none())
                     .build()
                     .expect("an HTTP client for Kratos"),
+                opening: Mutex::new(std::collections::HashSet::new()),
             }),
         }
     }
@@ -911,6 +927,18 @@ impl AppState {
             return Ok(account);
         }
         opening.store(true, std::sync::atomic::Ordering::SeqCst);
+        let first = self
+            .opening
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(identity.to_owned());
+        if !first {
+            return Err(opening_refusal());
+        }
+        let _held = Opening {
+            set: &self.opening,
+            identity: identity.to_owned(),
+        };
         match self.write(Request::OpenAccount(account)).await {
             Ok(a) if a.status == StatusCode::OK => {}
             Ok(a) if a.status == StatusCode::CONFLICT && a.body["code"] == "account_exists" => {}
