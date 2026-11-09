@@ -60,6 +60,12 @@ pub const CHRONY_READ_BOUND: Duration = ms(500);
 pub const READING_MAX_AGE: Duration = ms(1_500);
 /// How long the start waits for a first chrony answer.
 pub const CHRONY_PROBE_FOR: Duration = ms(10_000);
+/// The longest decoding and checking one snapshot object may take (spec 1e).
+pub const DECODE_BOUND: Duration = ms(2_000);
+/// The most records the start replays between two lease checks (spec 1e).
+pub const REPLAY_CHUNK: usize = 1_000;
+/// The longest replaying one chunk may take (spec 1e).
+pub const REPLAY_CHUNK_BOUND: Duration = ms(1_000);
 /// How often the start logs that it is still waiting for a trusted clock.
 pub const TRUST_WAIT_LOG: Duration = ms(10_000);
 /// How often the reference feed is fetched.
@@ -197,6 +203,10 @@ pub enum Op {
     BucketPut,
     /// One chrony read.
     ChronyRead,
+    /// Decoding and checking one snapshot object (spec 1e).
+    Decode,
+    /// Replaying one chunk of at most [`REPLAY_CHUNK`] records (spec 1e).
+    ReplayChunk,
 }
 
 /// The longest `op` can take under `lease`.
@@ -207,6 +217,8 @@ pub const fn op_bound(op: Op, lease: Duration) -> Duration {
         Op::BucketGet => bucket_get(lease),
         Op::BucketPut => bucket_put(lease),
         Op::ChronyRead => CHRONY_READ_BOUND,
+        Op::Decode => DECODE_BOUND,
+        Op::ReplayChunk => REPLAY_CHUNK_BOUND,
     }
 }
 
@@ -238,6 +250,8 @@ const UNIT: Step = step(Threshold::Unit, Op::Statement);
 const GET: Step = step(Threshold::Unit, Op::BucketGet);
 const PUT: Step = step(Threshold::Unit, Op::BucketPut);
 const TRUST: Step = step(Threshold::Unit, Op::ChronyRead);
+const DECODE: Step = step(Threshold::Unit, Op::Decode);
+const REPLAY: Step = step(Threshold::Unit, Op::ReplayChunk);
 
 /// Every path that runs under the writer's lease and can lead to a write.
 ///
@@ -273,7 +287,7 @@ pub const PATHS: &[Path] = &[
     },
     Path {
         name: "start",
-        steps: &[UNIT, GET, COMMIT, TRUST],
+        steps: &[UNIT, GET, DECODE, REPLAY, COMMIT, TRUST],
     },
 ];
 

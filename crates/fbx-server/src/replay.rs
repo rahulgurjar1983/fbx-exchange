@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use fbx_budget::REPLAY_CHUNK;
 use fbx_core::engine::{Fills, Place, QueuedRequest};
 use fbx_core::{AccountId, OrderId, Price};
 use fbx_journal::{Body, Chain, Record, RecordedOutcome};
@@ -16,7 +17,10 @@ use crate::writer::{RULE_VERSION, Request};
 /// the journal's, field for field and hash for hash. So the chain is checked from launch, no
 /// record can be missing, extra or changed, and a recorded outcome is applied as recorded,
 /// never cleared again (spec 1 Records 4).
-pub(crate) fn replay(records: &[Record]) -> Result<(Chain, Book), WriterError> {
+pub(crate) async fn replay(
+    records: &[Record],
+    pace: impl AsyncFnMut() -> Result<(), WriterError>,
+) -> Result<(Chain, Book), WriterError> {
     let first = records
         .first()
         .ok_or_else(|| WriterError::unexpected("an empty journal has nothing to replay"))?;
@@ -37,18 +41,28 @@ pub(crate) fn replay(records: &[Record]) -> Result<(Chain, Book), WriterError> {
     same(records, 0, &[launch, listed])?;
     let mut book = Book::new();
     book.launched(first.time);
-    replay_after(chain, book, records.get(2..).unwrap_or_default())
+    replay_after(chain, book, records.get(2..).unwrap_or_default(), pace).await
 }
 
 /// Writes `records` again after the state `chain` and `book` hold, as [`replay`] does after
 /// the launch; a restart from a snapshot (spec 1 Records 6) starts here.
-pub(crate) fn replay_after(
+///
+/// The work runs in chunks of at most [`REPLAY_CHUNK`] records, each ending at a transaction
+/// boundary; `pace` runs before the first record and before every chunk after it, so the
+/// caller can check its lease between chunks (spec 1e).
+pub(crate) async fn replay_after(
     mut chain: Chain,
     mut book: Book,
     records: &[Record],
+    mut pace: impl AsyncFnMut() -> Result<(), WriterError>,
 ) -> Result<(Chain, Book), WriterError> {
     let mut i = 0_usize;
+    let mut in_chunk = REPLAY_CHUNK;
     while let Some(r) = records.get(i) {
+        if in_chunk >= REPLAY_CHUNK {
+            pace().await?;
+            in_chunk = 0;
+        }
         let rest = records.get(i.saturating_add(1)..).unwrap_or_default();
         let tx = again(&mut book, &chain, r, rest).map_err(|e| {
             if e.is_replay() {
@@ -59,6 +73,7 @@ pub(crate) fn replay_after(
         })?;
         same(records, i, &tx.records)?;
         i = i.saturating_add(tx.records.len());
+        in_chunk = in_chunk.saturating_add(tx.records.len());
         chain = tx.chain;
     }
     Ok((chain, book))

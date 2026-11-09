@@ -1,4 +1,4 @@
-use fbx_budget::Threshold;
+use fbx_budget::{Op, Threshold};
 use fbx_io::{JournalDb, SegmentStore};
 use fbx_journal::{Body, Chain, Checkpoint, Position, Record, SNAPSHOT_FORMATS};
 use sha2::{Digest, Sha256};
@@ -96,6 +96,8 @@ async fn load(
     if digest(&bytes) != named {
         return Ok(Err("the object's digest is not the one named".to_owned()));
     }
+    crate::writer::check(db, Threshold::Unit).await?;
+    db.note(Op::Decode);
     let object = match encoding3::decode(&bytes) {
         Ok(object) => object,
         Err(why) => return Ok(Err(why)),
@@ -111,7 +113,12 @@ async fn load(
         return Ok(Err(why));
     }
     let after: &[Record] = records.get(1..).unwrap_or_default();
-    let (chain, book) = replay_after(Chain::resume(head), book, after)?;
+    let (chain, book) = replay_after(Chain::resume(head), book, after, async || {
+        crate::writer::check(db, Threshold::Unit).await?;
+        db.note(Op::ReplayChunk);
+        Ok(())
+    })
+    .await?;
     Ok(Ok((covers, chain, book)))
 }
 
