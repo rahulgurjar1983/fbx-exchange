@@ -407,10 +407,12 @@ mod tests {
         records
     }
 
-    #[test]
-    fn a_nonempty_batch_cannot_replay_a_no_trade_with_its_curve_removed() {
+    #[tokio::test]
+    async fn a_nonempty_batch_cannot_replay_a_no_trade_with_its_curve_removed() {
         let mut records = no_trade_journal(true);
-        replay(&records).expect("the original journal replays");
+        replay(&records, async |_op| Ok(()))
+            .await
+            .expect("the original journal replays");
         let outcome = records
             .iter_mut()
             .find(|r| matches!(r.body, Body::Outcome { .. }))
@@ -424,14 +426,15 @@ mod tests {
             .to_line()
             .expect("the altered outcome is valid in isolation");
         assert!(
-            replay(&records)
+            replay(&records, async |_op| Ok(()))
+                .await
                 .expect_err("the sealed batch has a curve")
                 .is_replay()
         );
     }
 
-    #[test]
-    fn an_empty_batch_replays_a_no_trade_with_no_curve() {
+    #[tokio::test]
+    async fn an_empty_batch_replays_a_no_trade_with_no_curve() {
         let records = no_trade_journal(false);
         let outcome = records
             .iter()
@@ -440,6 +443,8 @@ mod tests {
         assert!(
             matches!(&outcome.body, Body::Outcome { outcome: RecordedOutcome::NoTrade, curves, .. } if curves.is_empty())
         );
-        replay(&records).expect("the empty batch replays");
+        replay(&records, async |_op| Ok(()))
+            .await
+            .expect("the empty batch replays");
     }
 }
