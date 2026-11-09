@@ -93,6 +93,16 @@ impl Transport for Http {
     }
 }
 
+/// Whether an identity already holds an account: once it does, it may add a second factor only
+/// from an AAL2 session (spec 1 part 2, the assurance table).
+pub trait Holdings: Send + Sync + std::fmt::Debug {
+    /// Whether `identity` has an account, opening or open.
+    fn holds_account<'a>(
+        &'a self,
+        identity: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, String>> + Send + 'a>>;
+}
+
 /// The proxy: build it once, then serve [`Proxy::router`] beside the API.
 #[derive(Clone, Debug)]
 pub struct Proxy {
@@ -103,6 +113,7 @@ pub struct Proxy {
 struct Inner {
     kratos: Kratos,
     transport: Arc<dyn Transport>,
+    holdings: Arc<dyn Holdings>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,25 +155,38 @@ impl std::fmt::Display for ProxyError {
 impl std::error::Error for ProxyError {}
 
 impl Proxy {
-    /// Builds the proxy's HTTP client for `kratos`.
+    /// Builds the proxy's HTTP client for `kratos`, asking `holdings` whether an identity has an
+    /// account.
     ///
     /// # Errors
     ///
     /// Fails if the HTTP client cannot be built.
-    pub fn new(kratos: Kratos) -> Result<Self, ProxyError> {
+    pub fn new(kratos: Kratos, holdings: Arc<dyn Holdings>) -> Result<Self, ProxyError> {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(fbx_budget::KRATOS_BOUND)
             .build()
             .map_err(|e| ProxyError(format!("the Kratos client: {e}")))?;
-        Ok(Self::with_transport(kratos, Arc::new(Http(client))))
+        Ok(Self::with_transport(
+            kratos,
+            holdings,
+            Arc::new(Http(client)),
+        ))
     }
 
     /// Builds the proxy over `transport` instead of HTTP.
     #[must_use]
-    pub fn with_transport(kratos: Kratos, transport: Arc<dyn Transport>) -> Self {
+    pub fn with_transport(
+        kratos: Kratos,
+        holdings: Arc<dyn Holdings>,
+        transport: Arc<dyn Transport>,
+    ) -> Self {
         Self {
-            inner: Arc::new(Inner { kratos, transport }),
+            inner: Arc::new(Inner {
+                kratos,
+                transport,
+                holdings,
+            }),
         }
     }
 
@@ -486,6 +510,14 @@ impl Inner {
                         .iter()
                         .any(|c| c == "totp")
                 {
+                    return Err(aal());
+                }
+                let held = self
+                    .holdings
+                    .holds_account(identity)
+                    .await
+                    .map_err(|_unread| unavailable())?;
+                if held {
                     return Err(aal());
                 }
                 Ok(())

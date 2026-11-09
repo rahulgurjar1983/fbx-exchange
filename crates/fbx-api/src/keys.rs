@@ -7,7 +7,7 @@ use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use fbx_core::AccountId;
 use ipnet::IpNet;
-use rand::Rng;
+use rand::{Rng, RngExt};
 use tokio_postgres::Client;
 
 mod embedded {
@@ -332,6 +332,68 @@ impl Keys {
                 .try_into()
                 .map_err(|_e| KeyError("a secret of the wrong length".into()))?,
         }))
+    }
+
+    /// The account of a Kratos identity, made in state `opening` with a random id if it has
+    /// none; two callers racing for one identity get the same row (spec 1 part 2, "Opening an
+    /// account"). The flag is `true` once the account is open.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error or an identity that is not a lowercase UUID.
+    pub async fn account_for(&self, identity: &str) -> Result<(AccountId, bool), KeyError> {
+        let drawn: u128 = rand::rng().random();
+        self.client
+            .execute(
+                "INSERT INTO account (identity, account, state) VALUES ($1, $2, 'opening') \
+                 ON CONFLICT (identity) DO NOTHING",
+                &[&identity, &drawn.to_be_bytes().as_slice()],
+            )
+            .await?;
+        let row = self
+            .client
+            .query_one(
+                "SELECT account, state FROM account WHERE identity = $1",
+                &[&identity],
+            )
+            .await?;
+        let account: Vec<u8> = row.get(0);
+        let account: [u8; 16] = account
+            .try_into()
+            .map_err(|_e| KeyError("an account of the wrong length".into()))?;
+        let state: String = row.get(1);
+        Ok((
+            AccountId::new(u128::from_be_bytes(account)),
+            state == "open",
+        ))
+    }
+
+    /// Marks an identity's account open, once its `account_opened` record is in the bucket.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error.
+    pub async fn mark_open(&self, identity: &str) -> Result<(), KeyError> {
+        self.client
+            .execute(
+                "UPDATE account SET state = 'open' WHERE identity = $1",
+                &[&identity],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Whether a Kratos identity has an account, opening or open.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error.
+    pub async fn holds_account(&self, identity: &str) -> Result<bool, KeyError> {
+        Ok(self
+            .client
+            .query_opt("SELECT 1 FROM account WHERE identity = $1", &[&identity])
+            .await?
+            .is_some())
     }
 
     /// Admits a request: in one statement, sets the key's last nonce to `nonce` if the key is

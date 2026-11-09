@@ -180,6 +180,10 @@ fn nonce(s: &str) -> Option<u64> {
     decimal(s).filter(|n| (1..=MAX_NONCE).contains(n))
 }
 
+pub(crate) fn csrf_mac(key: &[u8; 32], session: &[u8]) -> Hmac<Sha256> {
+    mac(key, session)
+}
+
 fn mac(secret: &[u8; 32], message: &[u8]) -> Hmac<Sha256> {
     let mut m =
         <Hmac<Sha256> as KeyInit>::new_from_slice(secret).expect("HMAC takes a key of any length");
