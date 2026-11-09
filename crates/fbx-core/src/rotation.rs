@@ -8,9 +8,17 @@ use crate::types::{AccountId, BatchId};
 /// The number is the batch in which the account last won a tied lot, or the batch in which it
 /// opened if it never has. The lowest number goes first. The caller keeps it that way: this
 /// type stores what it is given and checks nothing.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Rotation {
     numbers: BTreeMap<AccountId, BatchId>,
+}
+
+impl FromIterator<(AccountId, BatchId)> for Rotation {
+    fn from_iter<I: IntoIterator<Item = (AccountId, BatchId)>>(iter: I) -> Self {
+        Self {
+            numbers: iter.into_iter().collect(),
+        }
+    }
 }
 
 impl Rotation {
@@ -31,6 +39,11 @@ impl Rotation {
     #[must_use]
     pub fn get(&self, account: AccountId) -> Option<BatchId> {
         self.numbers.get(&account).copied()
+    }
+
+    /// Every account's number, by account id rising.
+    pub fn entries(&self) -> impl Iterator<Item = (AccountId, BatchId)> + '_ {
+        self.numbers.iter().map(|(a, b)| (*a, *b))
     }
 
     /// Sets the number of each account in `winners` to `batch`.

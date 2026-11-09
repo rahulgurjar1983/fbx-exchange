@@ -1114,15 +1114,152 @@ fn engine_bodies(published: &[Record]) -> Vec<Body> {
     ];
     bodies.extend(after_the_seal(buy, sell, batch, queued, replacement));
     bodies.push(Body::Snapshot {
-        covers: published[published.len() - 3].position,
-        digest: [0xab; 32],
-        format: 1,
+        covers: published[published.len() - 4].position,
+        digest: encoding_3_digest(),
+        format: 3,
     });
     bodies.push(Body::FeeReleased {
         order: buy,
         released: 4_000,
     });
+    bodies.push(Body::Snapshot {
+        covers: published[published.len() - 2].position,
+        digest: [0xab; 32],
+        format: 2,
+    });
     bodies
+}
+
+/// The SHA-256 `check/snapshot_encoding_3.hex` names for the fixed state's bytes.
+fn encoding_3_digest() -> [u8; 32] {
+    let hex = include_str!("../../../check/snapshot_encoding_3.hex");
+    let sha = hex
+        .lines()
+        .find_map(|l| l.strip_prefix("sha256 "))
+        .expect("the hex file names its SHA-256");
+    sha.parse::<RecordHash>()
+        .map(|h| *h.as_bytes())
+        .expect("64 hex")
+}
+
+fn snapshot_line() -> String {
+    lines()
+        .into_iter()
+        .map(|l| l.line)
+        .find(|l| l.contains("\"kind\":\"snapshot\"") && l.contains("\"format\":3"))
+        .expect("the encoding-3 snapshot vector")
+}
+
+#[test]
+fn a_snapshot_records_format_is_1_2_or_3() {
+    let line = snapshot_line();
+    for taken in ["1", "2", "3"] {
+        Record::parse_line(&line.replacen("\"format\":3", &format!("\"format\":{taken}"), 1))
+            .unwrap_or_else(|e| panic!("format {taken} is taken: {e}"));
+    }
+    for refused in [
+        "-1",
+        "0",
+        "4",
+        "4294967295",
+        "4294967296",
+        "1.5",
+        "3.0",
+        "\"3\"",
+        "null",
+    ] {
+        Record::parse_line(&line.replacen("\"format\":3", &format!("\"format\":{refused}"), 1))
+            .expect_err(&format!("format {refused} is refused"));
+    }
+}
+
+#[test]
+fn a_reordered_array_is_refused() {
+    let find = |kind: &str| {
+        lines()
+            .into_iter()
+            .map(|l| l.line)
+            .find(|l| l.contains(&format!("\"kind\":\"{kind}\"")))
+            .expect(kind)
+    };
+    let recovery = find("region_loss_recovery");
+    let orphaned = recovery
+        .split("\"orphaned\":[\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("one orphaned key")
+        .to_owned();
+    let (generation, first) = orphaned.split_once('/').expect("a segment key");
+    let next = format!(
+        "{generation}/{:020}",
+        first.parse::<u64>().expect("digits") + 1
+    );
+    let cancel_all = find("cancel_all");
+    let outcome = lines()
+        .into_iter()
+        .map(|l| l.line)
+        .find(|l| l.contains("\"curves\":[[") && l.contains("],["))
+        .expect("an outcome with two curve points");
+    let points_start = outcome.find("\"curves\":[").expect("curves") + "\"curves\":".len();
+    let points_end = outcome[points_start..].find("]]").expect("the array ends") + points_start + 2;
+    let points: Vec<serde_json::Value> =
+        serde_json::from_str(&outcome[points_start..points_end]).expect("points");
+    let mut back = points.clone();
+    back.swap(0, 1);
+    let curves =
+        |a: &[serde_json::Value]| format!("\"curves\":{}", serde_json::to_string(a).expect("json"));
+    let cases: [(&str, String, &str, &str, String, String); 5] = [
+        (
+            "assets",
+            find("launch"),
+            "\"assets\":[",
+            "]",
+            "\"assets\":[{\"asset\":\"BTC\",\"scale\":8},{\"asset\":\"USDT\",\"scale\":6}]"
+                .to_owned(),
+            "\"assets\":[{\"asset\":\"USDT\",\"scale\":6},{\"asset\":\"BTC\",\"scale\":8}]"
+                .to_owned(),
+        ),
+        (
+            "curves",
+            outcome.clone(),
+            "\"curves\":[",
+            "]]",
+            curves(&points),
+            curves(&back),
+        ),
+        (
+            "orphaned",
+            recovery.clone(),
+            "\"orphaned\":[",
+            "]",
+            format!("\"orphaned\":[\"{orphaned}\",\"{next}\"]"),
+            format!("\"orphaned\":[\"{next}\",\"{orphaned}\"]"),
+        ),
+        (
+            "cancelled",
+            cancel_all.clone(),
+            "\"cancelled\":[",
+            "]",
+            "\"cancelled\":[20,21]".to_owned(),
+            "\"cancelled\":[21,20]".to_owned(),
+        ),
+        (
+            "queued",
+            cancel_all.clone(),
+            "\"queued\":[",
+            "]",
+            "\"queued\":[22,23]".to_owned(),
+            "\"queued\":[23,22]".to_owned(),
+        ),
+    ];
+    for (what, line, marker, close, rising, swapped) in cases {
+        let start = line.find(marker).expect(marker);
+        let end = line[start..].find(close).expect("the array ends") + start + close.len();
+        let put = |a: &str| format!("{}{}{}", &line[..start], a, &line[end..]);
+        Record::parse_line(&put(&rising))
+            .unwrap_or_else(|e| panic!("{what} in order is taken: {e}"));
+        Record::parse_line(&put(&swapped)).expect_err(&format!("{what} out of order is refused"));
+    }
 }
 
 fn after_the_seal(

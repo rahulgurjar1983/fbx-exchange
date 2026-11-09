@@ -21,6 +21,23 @@ pub enum Asset {
 /// The one book record format 1 lists.
 pub const BOOK: &str = "BTC-USDT";
 
+/// The snapshot encodings a `snapshot` record may name (record format 1, section 2): 1 and 2
+/// are passed over on a restart, 3 is the one this format's writer makes and reads.
+pub const SNAPSHOT_FORMATS: std::ops::RangeInclusive<u32> = 1..=3;
+
+/// Whether `items` strictly rise, so an array in a line has one order (record format 1,
+/// section 4, "Arrays").
+fn rising<T: PartialOrd>(items: impl Iterator<Item = T>) -> bool {
+    let mut last: Option<T> = None;
+    for item in items {
+        if last.as_ref().is_some_and(|l| *l >= item) {
+            return false;
+        }
+        last = Some(item);
+    }
+    true
+}
+
 /// Whether records of this kind name the book in `book` (record format 1, section 4). A balance
 /// carries its own `book`, which may be `null`.
 pub(crate) fn names_the_book(kind: &str) -> bool {
@@ -77,6 +94,23 @@ fn format_1_credits() -> Result<[Credit; 2], JournalError> {
 /// replay checks what it reads.
 pub(crate) fn check_format_1(body: &Body) -> Result<(), JournalError> {
     match body {
+        Body::Snapshot { format, .. } if !SNAPSHOT_FORMATS.contains(format) => Err(
+            JournalError::new("a snapshot encoding that never was", format),
+        ),
+        Body::Outcome { curves, .. } if !rising(curves.iter().map(|(price, ..)| *price)) => Err(
+            JournalError::new("curves not by price rising", format!("{curves:?}")),
+        ),
+        Body::CancelAll { cancelled, queued }
+            if !rising(cancelled.iter()) || !rising(queued.iter()) =>
+        {
+            Err(JournalError::new(
+                "cancelled or queued order ids not rising",
+                format!("{cancelled:?} {queued:?}"),
+            ))
+        }
+        Body::RegionLossRecovery { orphaned, .. } if !rising(orphaned.iter()) => Err(
+            JournalError::new("orphaned segment keys not rising", format!("{orphaned:?}")),
+        ),
         Body::FaucetCredit { credits, .. } if credits[..] != format_1_credits()? => {
             Err(JournalError::new(
                 "a faucet credit other than format 1's",
@@ -735,10 +769,24 @@ fn tif(s: &str) -> Result<TimeInForce, JournalError> {
 /// The published name of a refusal reason, as the journal records it.
 #[must_use]
 pub fn reject_name(reason: Reject) -> &'static str {
-    REJECTS
-        .iter()
-        .find(|(r, _)| *r == reason)
-        .map_or("unknown", |(_, name)| name)
+    match reason {
+        Reject::NoReference => "no_reference",
+        Reject::Collar => "collar",
+        Reject::TooLarge => "too_large",
+        Reject::ZeroSize => "zero_size",
+        Reject::Funds => "funds",
+        Reject::SelfTrade => "self_trade",
+        Reject::TooManyOpen => "too_many_open",
+        Reject::UnknownAccount => "unknown_account",
+        Reject::AccountExists => "account_exists",
+        Reject::UnknownOrder => "unknown_order",
+        Reject::AlreadyFilled => "already_filled",
+        Reject::AlreadyCancelled => "already_cancelled",
+        Reject::AlreadyExpired => "already_expired",
+        Reject::ChangedByFill => "changed_by_fill",
+        Reject::FaucetUsed => "faucet_used",
+        Reject::OutcomePending => "outcome_pending",
+    }
 }
 
 fn reject(s: &str) -> Result<Reject, JournalError> {

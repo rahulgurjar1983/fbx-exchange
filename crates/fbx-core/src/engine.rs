@@ -335,38 +335,75 @@ impl fmt::Display for EngineError {
 
 impl std::error::Error for EngineError {}
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-struct Account {
-    funds: Funds,
-    faucet_day: Option<u32>,
-    answers: BTreeMap<u64, Answer>,
+/// An account as the engine keeps it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Account {
+    /// Its balances.
+    pub funds: Funds,
+    /// The UTC day of its last faucet claim, if any.
+    pub faucet_day: Option<u32>,
+    /// The first answer to each client order id it has used.
+    pub answers: BTreeMap<u64, Answer>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-enum Gone {
+/// How an order left the book.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gone {
+    /// Filled in full.
     Filled,
+    /// Cancelled by its account.
     Cancelled,
+    /// An immediate-or-cancel order's unfilled part expired.
     Expired,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-struct Live {
-    account: AccountId,
-    open: OpenOrder,
+/// An open order and its account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Live {
+    /// The account that placed it.
+    pub account: AccountId,
+    /// The order. Its `queued` list is kept once, in [`EngineState::queued`], and is empty here.
+    pub open: OpenOrder,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-struct Sealed {
-    batch: BatchId,
-    reference: Option<Price>,
-    orders: Vec<Order>,
+/// The batch sealed and awaiting its outcome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sealed {
+    /// The batch.
+    pub batch: BatchId,
+    /// The reference price frozen at the seal.
+    pub reference: Option<Price>,
+    /// The orders sealed into it, by order id rising.
+    pub orders: Vec<Order>,
+}
+
+/// The engine's whole state, field by field, for a snapshot encoder (spec 1 Records 6). The
+/// configuration is not part of it: a decoder gives it back from the rule version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineState {
+    /// Every account.
+    pub accounts: BTreeMap<AccountId, Account>,
+    /// Every open order, by id.
+    pub live: BTreeMap<OrderId, Live>,
+    /// Every filled, cancelled or expired order: its account, how it went, and its batch.
+    pub gone: BTreeMap<OrderId, (AccountId, Gone, Option<BatchId>)>,
+    /// Each account's rotation number.
+    pub rotation: Rotation,
+    /// The accounts opened since the last seal, whose rotation numbers the next seal sets.
+    pub opened_this_batch: BTreeSet<AccountId>,
+    /// The sealed batch, if one awaits its outcome.
+    pub sealed: Option<Sealed>,
+    /// The requests queued against sealed orders, in the order they apply.
+    pub queued: Vec<(Seq, AccountId, OrderId, QueuedRequest)>,
+    /// The fees collected, in micro-USDT.
+    pub fee_account: u128,
 }
 
 /// The writer's state and its rules (spec 1 rules 2 to 8 and 11).
 ///
 /// Two engines are equal when every balance, order, queued request, rotation number and
 /// remembered answer is equal, which is what a replay must reproduce.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Engine {
     config: EngineConfig,
     accounts: BTreeMap<AccountId, Account>,
@@ -393,6 +430,37 @@ impl Engine {
             sealed: None,
             queued: Vec::new(),
             fee_account: 0,
+        }
+    }
+
+    /// The engine's state, field by field, without its configuration.
+    #[must_use]
+    pub fn state(&self) -> EngineState {
+        EngineState {
+            accounts: self.accounts.clone(),
+            live: self.live.clone(),
+            gone: self.gone.clone(),
+            rotation: self.rotation.clone(),
+            opened_this_batch: self.opened_this_batch.clone(),
+            sealed: self.sealed.clone(),
+            queued: self.queued.clone(),
+            fee_account: self.fee_account,
+        }
+    }
+
+    /// An engine in `state` under `config`: the inverse of [`Engine::state`].
+    #[must_use]
+    pub fn from_state(config: EngineConfig, state: EngineState) -> Self {
+        Self {
+            config,
+            accounts: state.accounts,
+            live: state.live,
+            gone: state.gone,
+            rotation: state.rotation,
+            opened_this_batch: state.opened_this_batch,
+            sealed: state.sealed,
+            queued: state.queued,
+            fee_account: state.fee_account,
         }
     }
 
