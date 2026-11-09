@@ -2034,7 +2034,9 @@ async fn a_first_aal2_session_opens_its_account_once_and_then_reads_it() {
         "the CSRF token is the HMAC of the session id"
     );
     assert_eq!(
-        headers.get("cache-control").map(|h| h.as_bytes()),
+        headers
+            .get("cache-control")
+            .map(hyper::http::HeaderValue::as_bytes),
         Some(&b"no-store"[..])
     );
     assert!(
@@ -2131,8 +2133,8 @@ async fn a_session_must_be_active_verified_and_aal2() {
                 403,
                 json!({"error": {"id": "session_aal2_required", "code": 403}}),
             ),
-        );
-    }
+        )
+    };
     let s = session_server(&sessions, None).await;
     for (cookie, want) in [
         ("ory_kratos_session=aal1", (403, "aal")),
@@ -2280,8 +2282,8 @@ async fn provisioning_cut_at_each_step_opens_the_account_once() {
         map.insert(
             "ory_kratos_session=y".to_owned(),
             kratos_session("sy", IDENTITY_Y, "aal2", true, true),
-        );
-    }
+        )
+    };
     let s = session_server(&sessions, None).await;
     let identity = connect(&s.parts.identity_admin).await;
     let row_only = AccountId::new(0x1111);
