@@ -2639,19 +2639,7 @@ async fn a_slow_kratos_and_a_cut_bucket_still_answer_within_the_sign_in_bound() 
         session_config(&kratos, None),
     )
     .await;
-    let journal = connect(&s.parts.journal_admin).await;
-    for _ in 0..200 {
-        let head: i64 = journal
-            .query_one("SELECT coalesce(max(seq), 0) FROM journal", &[])
-            .await
-            .expect("the head")
-            .get(0);
-        let (_, markets) = s.call_unsigned("GET", "/v1/markets").await;
-        if markets["watermark"]["seq"].as_i64() == Some(head) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    until_archived(&s).await;
     s.parts.cut.cut();
     let started = std::time::Instant::now();
     let (status, v, _) = s
@@ -2752,12 +2740,12 @@ async fn concurrent_first_sessions_for_one_identity_open_it_once_and_the_rest_an
         );
     }
     let s = Arc::new(session_server(&sessions, None).await);
+    count_account_inserts(&s.parts.identity_admin).await;
     s.parts.cut.cut();
     let mut tasks = tokio::task::JoinSet::new();
     for n in 0..8 {
         let s = Arc::clone(&s);
         tasks.spawn(async move {
-            let started = std::time::Instant::now();
             let (status, v, _) = s
                 .with_cookie(
                     &format!("ory_kratos_session=c{n}"),
@@ -2767,21 +2755,78 @@ async fn concurrent_first_sessions_for_one_identity_open_it_once_and_the_rest_an
                     &Value::Null,
                 )
                 .await;
-            (status, v, started.elapsed())
+            (status, v)
         });
     }
-    let mut quick = 0;
-    while let Some(done) = tasks.join_next().await {
-        let (status, v, took) = done.expect("a task");
-        assert_eq!((status, v["code"].as_str()), (503, Some("opening")), "{v}");
-        if took < Duration::from_secs(1) {
-            quick += 1;
-        }
+    for _ in 0..7 {
+        let (status, v) = tasks.join_next().await.expect("an answer").expect("a task");
+        assert_eq!(
+            (status, v["code"].as_str()),
+            (503, Some("opening")),
+            "while the bucket is cut the open cannot end, so these seven answered without waiting for it: {v}"
+        );
     }
+    s.parts.cut.mend();
+    let (status, v) = tasks
+        .join_next()
+        .await
+        .expect("the opener's answer")
+        .expect("a task");
     assert_eq!(
-        quick, 7,
-        "one request opens the account; the others answer opening at once"
+        account_inserts(&s.parts.identity_admin).await,
+        1,
+        "only the one request that opens the account makes its row"
     );
+    assert_eq!(
+        status, 200,
+        "the one open ends once the bucket is back: {v}"
+    );
+    let account = v["account"].as_str().expect("an account").to_owned();
+    assert_eq!(s.opened(&account).await, 1, "account_opened journaled once");
+}
+
+async fn until_archived(s: &Server) {
+    let journal = connect(&s.parts.journal_admin).await;
+    let mut archived = false;
+    for _ in 0..200 {
+        let head: i64 = journal
+            .query_one("SELECT coalesce(max(seq), 0) FROM journal", &[])
+            .await
+            .expect("the head")
+            .get(0);
+        let (_, markets) = s.call_unsigned("GET", "/v1/markets").await;
+        if markets["watermark"]["seq"].as_i64() == Some(head) {
+            archived = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        archived,
+        "the launch records reached the bucket before the cut"
+    );
+}
+
+async fn count_account_inserts(identity_admin: &str) {
+    connect(identity_admin)
+        .await
+        .batch_execute(
+            "CREATE TABLE account_inserts (n bigint NOT NULL); INSERT INTO account_inserts VALUES (0); \
+             CREATE FUNCTION counted_insert() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN UPDATE account_inserts SET n = n + 1; RETURN NEW; END $$; \
+             CREATE TRIGGER counted_insert BEFORE INSERT ON account FOR EACH ROW EXECUTE FUNCTION counted_insert();",
+        )
+        .await
+        .expect("a trigger that counts each insert");
+}
+
+async fn account_inserts(identity_admin: &str) -> i64 {
+    connect(identity_admin)
+        .await
+        .query_one("SELECT n FROM account_inserts", &[])
+        .await
+        .expect("the count")
+        .get(0)
 }
 
 async fn hold_account_inserts(identity_admin: &str) -> Client {
@@ -2870,7 +2915,6 @@ async fn a_second_first_session_answers_opening_at_once_while_the_first_is_held_
         })
     };
     until_waiting(&s.parts.identity_admin, 1).await;
-    let started = std::time::Instant::now();
     let (status, v, _) = s
         .with_cookie(
             "ory_kratos_session=h1",
@@ -2880,13 +2924,20 @@ async fn a_second_first_session_answers_opening_at_once_while_the_first_is_held_
             &Value::Null,
         )
         .await;
-    let took = started.elapsed();
+    let held = !first.is_finished();
     holder
         .execute("SELECT pg_advisory_unlock(4242)", &[])
         .await
         .expect("the first insert goes on");
-    assert_eq!((status, v["code"].as_str()), (503, Some("opening")), "{v}");
-    assert!(took < Duration::from_secs(1), "answered at once: {took:?}");
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (503, Some("opening")),
+        "the second answered with no database work: one would wait behind the held insert and end unavailable: {v}"
+    );
+    assert!(
+        held,
+        "the second answered while the first was still held in its insert"
+    );
     let _ = first.await;
 }
 
@@ -2921,19 +2972,7 @@ async fn a_retry_after_the_sign_in_bound_sends_no_second_open() {
         session_config(&kratos, None),
     )
     .await;
-    let journal = connect(&s.parts.journal_admin).await;
-    for _ in 0..200 {
-        let head: i64 = journal
-            .query_one("SELECT coalesce(max(seq), 0) FROM journal", &[])
-            .await
-            .expect("the head")
-            .get(0);
-        let (_, markets) = s.call_unsigned("GET", "/v1/markets").await;
-        if markets["watermark"]["seq"].as_i64() == Some(head) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    until_archived(&s).await;
     s.parts.cut.cut();
     let (status, v, _) = s
         .with_cookie(
@@ -2945,7 +2984,10 @@ async fn a_retry_after_the_sign_in_bound_sends_no_second_open() {
         )
         .await;
     assert_eq!((status, v["code"].as_str()), (503, Some("opening")), "{v}");
-    let started = std::time::Instant::now();
+    let lock = connect(&s.parts.identity_admin).await;
+    lock.batch_execute("BEGIN; LOCK TABLE account IN ACCESS EXCLUSIVE MODE")
+        .await
+        .expect("the account table locked");
     let (status, v, _) = s
         .with_cookie(
             "ory_kratos_session=t",
@@ -2955,10 +2997,33 @@ async fn a_retry_after_the_sign_in_bound_sends_no_second_open() {
             &Value::Null,
         )
         .await;
-    let took = started.elapsed();
-    assert_eq!((status, v["code"].as_str()), (503, Some("opening")), "{v}");
-    assert!(
-        took < Duration::from_secs(1),
-        "the first open outlived its request and is still in flight, so the retry answers at once: {took:?}"
+    lock.batch_execute("COMMIT")
+        .await
+        .expect("the lock released");
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (503, Some("opening")),
+        "the first open outlived its request and is still in flight, so the retry answers opening with no database work (one would wait on the locked table and end unavailable) and sends no open of its own: {v}"
     );
+    s.parts.cut.mend();
+    let mut account = None;
+    for _ in 0..200 {
+        let (status, v, _) = s
+            .with_cookie(
+                "ory_kratos_session=t",
+                "GET",
+                "/v1/session",
+                &[],
+                &Value::Null,
+            )
+            .await;
+        if status == 200 {
+            account = v["account"].as_str().map(str::to_owned);
+            break;
+        }
+        assert_eq!((status, v["code"].as_str()), (503, Some("opening")), "{v}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let account = account.expect("the account opens once the bucket is back");
+    assert_eq!(s.opened(&account).await, 1, "account_opened journaled once");
 }
