@@ -17,6 +17,6 @@ pub use error::{CommitError, JournalError};
 pub use hash::{Checkpoint, RecordHash};
 pub use kinds::{Asset, BOOK, Credit, RecordedOutcome, SNAPSHOT_FORMATS, reject_name};
 pub use position::{Generation, Position, UtcMicros};
-pub use record::{Body, MAX_JSON_INT, RECORD_FORMAT, Record, SkipReason};
+pub use record::{Body, MAX_JSON_INT, RECORD_FORMAT, Record, SkipReason, format_1_listing};
 pub use segment::{Segment, SegmentKey};
 pub use walk::{Stop, Walk, walk};

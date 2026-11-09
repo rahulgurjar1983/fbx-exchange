@@ -292,7 +292,9 @@ fn format_1_assets() -> Vec<AssetScale> {
     ]
 }
 
-fn format_1_listing() -> Value {
+/// The body of record format 1's one `book_listed` record (section 5), as its line carries it.
+#[must_use]
+pub fn format_1_listing() -> Value {
     serde_json::json!({
         "base": "BTC",
         "book": "BTC-USDT",
