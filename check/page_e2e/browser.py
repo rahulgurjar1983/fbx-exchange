@@ -167,7 +167,7 @@ class Run:
         ctx = self.browser.new_context(base_url=BASE)
         ctx.add_init_script(FORCE_IDS)
         ctx.on("request", self.record)
-        ctx.on("response", lambda r: self.answers.append(r))
+        ctx.on("response", lambda r: self.answers.append((r.request.method, r.request.url, r.status, r.headers.get("cache-control"))))
         page = ctx.new_page()
         page.set_default_timeout(WAIT_MS)
         expect.set_options(timeout=WAIT_MS)
@@ -678,15 +678,13 @@ def headers(run):
         if got != (200, CSP, "nosniff", "no-referrer"):
             fail(f"{path} answered {got}")
     stale = []
-    for r in run.answers:
-        req = r.request
-        if not (req.url.startswith(BASE + "/v1/") or req.url.startswith(BASE + "/auth/")):
+    for method, url, status, control in run.answers:
+        if not (url.startswith(BASE + "/v1/") or url.startswith(BASE + "/auth/")):
             continue
-        if req.url.startswith(BASE + "/v1/") and (req.url.startswith(BASE + "/v1/markets") or r.status == 401):
+        if url.startswith(BASE + "/v1/") and (url.startswith(BASE + "/v1/markets") or status == 401):
             continue
-        control = r.header_value("cache-control")
         if control != "no-store":
-            stale.append(f"{req.method} {req.url} {r.status} {control}")
+            stale.append(f"{method} {url} {status} {control}")
     ctx.close()
     if stale:
         fail(f"signed-in answers without no-store: {stale[:5]}")
