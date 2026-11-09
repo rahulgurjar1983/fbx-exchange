@@ -608,9 +608,6 @@ async fn an_aal1_session_may_do_nothing_else_in_settings() {
         json!({"method": "totp", "totp_unlink": true, "csrf_token": "t"}),
         json!({"method": "totp", "totp_code": "123456", "totp_unlink": true, "csrf_token": "t"}),
         json!({"method": "totp", "csrf_token": "t"}),
-        json!({"method": "webauthn", "webauthn_register": "{}", "csrf_token": "t"}),
-        json!({"method": "passkey", "passkey_register": "{}", "csrf_token": "t"}),
-        json!({"csrf_token": "t"}),
     ] {
         let (status, code, sent) = settings("aal1", &["password"], body.clone()).await;
         assert_eq!(
@@ -622,11 +619,41 @@ async fn an_aal1_session_may_do_nothing_else_in_settings() {
 }
 
 #[tokio::test]
+async fn a_settings_submission_must_name_one_known_method_and_only_its_fields() {
+    for aal in ["aal1", "aal2"] {
+        for body in [
+            json!({"csrf_token": "t"}),
+            json!({"csrf_token": "t", "totp_unlink": true}),
+            json!({"method": "", "csrf_token": "t", "totp_unlink": true}),
+            json!({"method": "password", "password": "new", "totp_unlink": true, "csrf_token": "t"}),
+            json!({"method": "profile", "traits": {}, "totp_code": "123456", "csrf_token": "t"}),
+            json!({"method": "totp", "TOTP_UNLINK": true, "csrf_token": "t"}),
+            json!({"method": "totp", "totp_code": "123456", "Totp_Unlink": true, "csrf_token": "t"}),
+            json!({"method": "TOTP", "totp_unlink": true, "csrf_token": "t"}),
+            json!({"method": "totp", "totp_code": "123456", "csrf_token": "t", "transient_payload": {}}),
+            json!({"method": "lookup_secret", "lookup_secret_disable": true, "csrf_token": "t"}),
+            json!({"method": "webauthn", "webauthn_register": "{}", "csrf_token": "t"}),
+            json!({"method": "webauthn", "webauthn_remove": "k-1", "csrf_token": "t"}),
+            json!({"method": "passkey", "passkey_register": "{}", "csrf_token": "t"}),
+            json!({"method": "oidc", "unlink": "google", "csrf_token": "t"}),
+            json!({"method": 1, "csrf_token": "t"}),
+        ] {
+            let (status, code, sent) = settings(aal, &["password", "totp"], body.clone()).await;
+            assert_eq!(
+                (status, code.as_str(), sent.len()),
+                (StatusCode::BAD_REQUEST, "body", 0),
+                "{aal}: {body}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn an_aal2_session_may_change_settings_but_never_remove_the_last_second_factor() {
     for body in [
         json!({"method": "password", "password": "new", "csrf_token": "t"}),
-        json!({"method": "webauthn", "webauthn_register": "{}", "csrf_token": "t"}),
-        json!({"method": "passkey", "passkey_register": "{}", "csrf_token": "t"}),
+        json!({"method": "profile", "traits": {"email": "b@example.test"}, "csrf_token": "t"}),
+        json!({"method": "totp", "totp_unlink": false, "totp_code": "123456", "csrf_token": "t"}),
     ] {
         let (status, _, sent) = settings("aal2", &["password", "totp"], body.clone()).await;
         assert_eq!(
@@ -636,32 +663,22 @@ async fn an_aal2_session_may_change_settings_but_never_remove_the_last_second_fa
         );
     }
     let unlink = json!({"method": "totp", "totp_unlink": true, "csrf_token": "t"});
-    let (status, code, sent) = settings("aal2", &["password", "totp"], unlink.clone()).await;
-    assert_eq!(
-        (status, code.as_str(), sent.len()),
-        (StatusCode::FORBIDDEN, "aal", 0),
-        "the last second factor stays"
-    );
-    let (status, _, sent) = settings("aal2", &["password", "totp", "webauthn"], unlink).await;
-    assert_eq!(
-        (status, sent),
-        (StatusCode::OK, vec![SUBMITTED.to_owned()]),
-        "one of two factors may go"
-    );
-    let remove_key = json!({"method": "webauthn", "webauthn_remove": "k-1", "csrf_token": "t"});
-    let (status, code, sent) =
-        settings("aal2", &["password", "webauthn"], remove_key.clone()).await;
-    assert_eq!(
-        (status, code.as_str(), sent.len()),
-        (StatusCode::FORBIDDEN, "aal", 0),
-        "the last key stays"
-    );
-    let (status, _, sent) = settings("aal2", &["password", "totp", "webauthn"], remove_key).await;
-    assert_eq!(
-        (status, sent),
-        (StatusCode::OK, vec![SUBMITTED.to_owned()]),
-        "a key may go while TOTP stays"
-    );
+    for held in [
+        &["password", "totp"][..],
+        &["password", "totp", "lookup_secret"][..],
+    ] {
+        let creds: &'static [&'static str] = if held.len() == 2 {
+            &["password", "totp"]
+        } else {
+            &["password", "totp", "lookup_secret"]
+        };
+        let (status, code, sent) = settings("aal2", creds, unlink.clone()).await;
+        assert_eq!(
+            (status, code.as_str(), sent.len()),
+            (StatusCode::FORBIDDEN, "aal", 0),
+            "TOTP is the last second factor this stack offers: {held:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -701,7 +718,7 @@ async fn a_slow_kratos_answer_still_comes_back_and_a_silent_one_is_503_within_th
     }))
     .await;
     let delayed = Router::new().fallback(|| async {
-        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        tokio::time::sleep(fbx_budget::KRATOS_BOUND / 2).await;
         json_answer(StatusCode::OK, &json!({"id": "late"}))
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -721,7 +738,11 @@ async fn a_slow_kratos_answer_still_comes_back_and_a_silent_one_is_503_within_th
     )
     .await;
     let (status, _, body) = front.get("/auth/self-service/login/browser").await;
-    assert_eq!(status, StatusCode::OK, "a 3 s answer is within the bound");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "an answer in half the bound comes back"
+    );
     assert_eq!(
         serde_json::from_slice::<Value>(&body).expect("JSON")["id"],
         "late"
@@ -746,4 +767,130 @@ async fn a_slow_kratos_answer_still_comes_back_and_a_silent_one_is_503_within_th
         "a silent Kratos is answered after the bound and within the answer wait: {took:?}"
     );
     drop(silent);
+}
+
+async fn raw(addr: &str, request: &str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let host = addr.trim_start_matches("http://");
+    let mut stream = tokio::net::TcpStream::connect(host)
+        .await
+        .expect("the proxy");
+    stream.write_all(request.as_bytes()).await.expect("sent");
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).await.expect("read");
+    String::from_utf8_lossy(&answer).into_owned()
+}
+
+#[tokio::test]
+async fn raw_paths_off_the_table_are_404_and_reach_nothing() {
+    let public = Stub::start(ok_flow()).await;
+    let admin = Stub::start(identity(&[])).await;
+    let front = Front::start(&public, &admin).await;
+    for line in [
+        "GET /auth/self-service/login/browser/../../../admin/identities HTTP/1.1",
+        "GET /auth/self-service/../admin/identities HTTP/1.1",
+        "GET /auth/./sessions/whoami HTTP/1.1",
+        "GET /auth/self-service%2Flogin%2Fbrowser HTTP/1.1",
+        "GET /auth/self-service/login%2Fbrowser HTTP/1.1",
+        "GET /auth//self-service/login/browser HTTP/1.1",
+        "GET /auth/self-service//login/browser HTTP/1.1",
+        "GET /auth/self-service/login/browser/ HTTP/1.1",
+        "GET /auth/Self-Service/Login/Browser HTTP/1.1",
+        "GET /auth/sessions/whoami/ HTTP/1.1",
+        "HEAD /auth/self-service/login/browser HTTP/1.1",
+        "OPTIONS /auth/self-service/login/browser HTTP/1.1",
+        "GET /AUTH/self-service/login/browser HTTP/1.1",
+    ] {
+        let answer = raw(
+            &front.url,
+            &format!("{line}\r\nHost: x\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(
+            answer.starts_with("HTTP/1.1 404") || answer.starts_with("HTTP/1.1 405"),
+            "{line}: {}",
+            answer.lines().next().unwrap_or_default()
+        );
+    }
+    assert!(public.seen().is_empty(), "{:?}", public.targets());
+}
+
+#[tokio::test]
+async fn an_auth_answer_carries_only_its_type_its_cookies_and_no_store() {
+    let public = Stub::start(Arc::new(|_| {
+        (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "application/json"),
+                (
+                    header::SET_COOKIE,
+                    "csrf_token_x=t; Path=/; HttpOnly; SameSite=Lax",
+                ),
+                (header::LOCATION, "https://elsewhere.example/"),
+                (header::CACHE_CONTROL, "public, max-age=600"),
+                (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+                (header::HeaderName::from_static("x-kratos-internal"), "1"),
+            ],
+            json!({"id": "flow-1"}).to_string(),
+        )
+            .into_response()
+    }))
+    .await;
+    let admin = Stub::start(identity(&[])).await;
+    let front = Front::start(&public, &admin).await;
+    for path in [
+        "/auth/self-service/login/browser",
+        "/auth/sessions/whoami",
+        "/auth/admin/identities",
+    ] {
+        let (_, headers, _) = front.get(path).await;
+        let mut names: Vec<&str> = headers.keys().map(header::HeaderName::as_str).collect();
+        names.sort_unstable();
+        names.dedup();
+        for name in &names {
+            assert!(
+                [
+                    "cache-control",
+                    "content-length",
+                    "content-type",
+                    "date",
+                    "set-cookie"
+                ]
+                .contains(name),
+                "{path}: {name} must not come back"
+            );
+        }
+        assert_eq!(
+            headers
+                .get_all(header::CACHE_CONTROL)
+                .iter()
+                .collect::<Vec<_>>(),
+            ["no-store"],
+            "{path}: every /auth answer is no-store"
+        );
+    }
+}
+
+#[tokio::test]
+async fn every_cookie_header_reaches_kratos() {
+    let public = Stub::start(ok_flow()).await;
+    let admin = Stub::start(identity(&[])).await;
+    let front = Front::start(&public, &admin).await;
+    let answer = raw(
+        &front.url,
+        "GET /auth/self-service/login/browser HTTP/1.1\r\nHost: x\r\nCookie: ory_kratos_session=abc\r\nCookie: csrf_token_x=t\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    let seen = public.seen();
+    assert_eq!(
+        seen[0]
+            .headers
+            .get_all(header::COOKIE)
+            .iter()
+            .map(|v| v.to_str().expect("text"))
+            .collect::<Vec<_>>()
+            .join("; "),
+        "ory_kratos_session=abc; csrf_token_x=t"
+    );
 }
