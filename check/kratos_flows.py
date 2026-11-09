@@ -419,7 +419,7 @@ def ready(admin, auth):
             kratos_ready = False
         if kratos_ready:
             status, answer = Client(auth).call("GET", "/sessions/whoami")
-            if status == 401 and isinstance(answer, dict) and answer.get("error", {}).get("id") == "session_inactive":
+            if status == 401 and isinstance(answer, dict) and answer.get("error", {}).get("code") == 401:
                 return
         time.sleep(0.5)
     fail("Kratos, through the exchange's /auth/ proxy, did not answer in 120 s")
