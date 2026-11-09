@@ -755,43 +755,14 @@ impl AppState {
     fn take_peer(&self, ip: IpAddr) -> bool {
         take(
             &self.peers,
-            ip,
+            address_unit(ip),
             self.config.peer_requests_per_second,
             (self.mono)(),
         )
     }
 
     fn client(&self, headers: &HeaderMap, peer: IpAddr) -> Result<IpAddr, ApiError> {
-        let from_hop = match &self.config.trusted_hop {
-            TrustedHop::Loopback => peer.is_loopback(),
-            TrustedHop::Ranges(ranges) => ranges.iter().any(|r| r.contains(&peer)),
-        };
-        if !from_hop {
-            return Ok(peer);
-        }
-        let refused = || match self.config.trusted_hop {
-            TrustedHop::Loopback => ApiError::from(SignError::Header),
-            TrustedHop::Ranges(_) => ApiError::new(
-                StatusCode::BAD_REQUEST,
-                "framing",
-                "the load balancer's X-Forwarded-For is missing or malformed",
-            ),
-        };
-        let mut lines = headers.get_all("x-forwarded-for").iter().peekable();
-        if lines.peek().is_none() {
-            return match self.config.trusted_hop {
-                TrustedHop::Loopback => Ok(peer),
-                TrustedHop::Ranges(_) => Err(refused()),
-            };
-        }
-        let mut last = None;
-        for line in lines {
-            let line = line.to_str().map_err(|_e| refused())?;
-            last = line.rsplit(',').next().map(str::trim);
-        }
-        last.and_then(|entry| entry.parse::<IpAddr>().ok())
-            .map(canonical)
-            .ok_or_else(refused)
+        client_address(&self.config.trusted_hop, headers, peer)
     }
 
     async fn auth(
@@ -1224,7 +1195,71 @@ pub fn csrf_token(keys: &CsrfKeys, session: &str) -> String {
     )
 }
 
-fn canonical(ip: IpAddr) -> IpAddr {
+/// The client's address by the trusted hop's rule, or none when its header is missing or
+/// malformed: what the `/auth/` proxy keys its limits on.
+pub(crate) fn forwarded_client(
+    hop: &TrustedHop,
+    headers: &HeaderMap,
+    peer: IpAddr,
+) -> Option<IpAddr> {
+    client_address(hop, headers, peer).ok()
+}
+
+fn client_address(hop: &TrustedHop, headers: &HeaderMap, peer: IpAddr) -> Result<IpAddr, ApiError> {
+    let from_hop = match hop {
+        TrustedHop::Loopback => peer.is_loopback(),
+        TrustedHop::Ranges(ranges) => ranges.iter().any(|r| r.contains(&peer)),
+    };
+    if !from_hop {
+        return Ok(peer);
+    }
+    let refused = || match *hop {
+        TrustedHop::Loopback => ApiError::from(SignError::Header),
+        TrustedHop::Ranges(_) => ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "framing",
+            "the load balancer's X-Forwarded-For is missing or malformed",
+        ),
+    };
+    let mut lines = headers.get_all("x-forwarded-for").iter().peekable();
+    if lines.peek().is_none() {
+        return match *hop {
+            TrustedHop::Loopback => Ok(peer),
+            TrustedHop::Ranges(_) => Err(refused()),
+        };
+    }
+    let mut last = None;
+    for line in lines {
+        let line = line.to_str().map_err(|_e| refused())?;
+        last = line.rsplit(',').next().map(str::trim);
+    }
+    last.and_then(|entry| entry.parse::<IpAddr>().ok())
+        .map(canonical)
+        .ok_or_else(refused)
+}
+
+/// The address unit every per-address limit keys on: an IPv4 address itself, an IPv6 address's
+/// /64 (spec 1 part 2, "Limits").
+pub(crate) fn address_unit(ip: IpAddr) -> IpAddr {
+    match canonical(ip) {
+        IpAddr::V6(v6) => IpAddr::V6(std::net::Ipv6Addr::from_bits(
+            v6.to_bits() & !((1_u128 << 64) - 1),
+        )),
+        v4 @ IpAddr::V4(_) => v4,
+    }
+}
+
+/// The wider unit the before-sign-in limits add: an IPv6 address's /48; an IPv4 address has none.
+pub(crate) fn wide_unit(ip: IpAddr) -> Option<IpAddr> {
+    match canonical(ip) {
+        IpAddr::V6(v6) => Some(IpAddr::V6(std::net::Ipv6Addr::from_bits(
+            v6.to_bits() & !((1_u128 << 80) - 1),
+        ))),
+        IpAddr::V4(_) => None,
+    }
+}
+
+pub(crate) fn canonical(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
         v4 @ IpAddr::V4(_) => v4,
@@ -1326,6 +1361,10 @@ async fn opened_at(st: &AppState, account: AccountId) -> Result<Value, ApiError>
 }
 
 impl crate::auth::Holdings for App {
+    fn trusted_hop(&self) -> TrustedHop {
+        self.state.config.trusted_hop.clone()
+    }
+
     fn holds_account<'a>(
         &'a self,
         identity: &'a str,
