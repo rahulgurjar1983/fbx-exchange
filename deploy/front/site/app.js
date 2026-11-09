@@ -325,7 +325,8 @@
       }
       if (r.status === 422 && error === "browser_location_change_required") return stepUp();
       if (r.status === 403 && error === "session_verified_address_required") {
-        const next = (r.data.continue_with || []).find((c) => c.action === "show_verification_ui");
+        const details = (r.data.error && r.data.error.details) || {};
+        const next = (details.continue_with || []).find((c) => c.action === "show_verification_ui");
         s.email = email;
         if (next && next.flow && uuid(next.flow.id)) {
           s.verification = next.flow.id;
