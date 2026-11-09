@@ -2733,3 +2733,73 @@ async fn a_first_session_after_the_writer_stops_is_answered_stopped() {
     .await;
     assert_eq!(v["code"], "stopped");
 }
+
+#[tokio::test]
+async fn concurrent_first_sessions_for_one_identity_open_it_once_and_the_rest_answer_opening_at_once()
+ {
+    let sessions: Sessions = Arc::default();
+    for n in 0..8 {
+        sessions.lock().expect("sessions").insert(
+            format!("ory_kratos_session=c{n}"),
+            kratos_session(&format!("sess-c{n}"), IDENTITY_X, "aal2", true, true),
+        );
+    }
+    let s = Arc::new(session_server(&sessions, None).await);
+    s.parts.cut.cut();
+    let mut tasks = tokio::task::JoinSet::new();
+    for n in 0..8 {
+        let s = Arc::clone(&s);
+        tasks.spawn(async move {
+            let started = std::time::Instant::now();
+            let (status, v, _) = s
+                .with_cookie(
+                    &format!("ory_kratos_session=c{n}"),
+                    "GET",
+                    "/v1/session",
+                    &[],
+                    &Value::Null,
+                )
+                .await;
+            (status, v, started.elapsed())
+        });
+    }
+    let mut quick = 0;
+    while let Some(done) = tasks.join_next().await {
+        let (status, v, took) = done.expect("a task");
+        assert_eq!((status, v["code"].as_str()), (503, Some("opening")), "{v}");
+        if took < Duration::from_secs(1) {
+            quick += 1;
+        }
+    }
+    assert_eq!(
+        quick, 7,
+        "one request opens the account; the others answer opening at once"
+    );
+}
+
+#[tokio::test]
+async fn racing_inserts_for_one_identity_settle_on_one_account() {
+    let p = parts().await;
+    let admin = connect(&p.identity_admin).await;
+    admin
+        .batch_execute(
+            "CREATE FUNCTION slow_insert() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN PERFORM pg_sleep(0.3); RETURN NEW; END $$; \
+             CREATE TRIGGER slow_insert BEFORE INSERT ON account FOR EACH ROW EXECUTE FUNCTION slow_insert();",
+        )
+        .await
+        .expect("a trigger that holds each insert so they overlap");
+    let mut tasks = tokio::task::JoinSet::new();
+    for _ in 0..8 {
+        let url = p.identity_admin.clone();
+        tasks.spawn(async move {
+            let keys = Keys::new(connect(&url).await, MasterKey::from_bytes([9; 32]));
+            keys.account_for(IDENTITY_X).await.expect("an account")
+        });
+    }
+    let mut accounts = std::collections::BTreeSet::new();
+    while let Some(done) = tasks.join_next().await {
+        accounts.insert(done.expect("a task").0.get());
+    }
+    assert_eq!(accounts.len(), 1, "{accounts:?}");
+}
