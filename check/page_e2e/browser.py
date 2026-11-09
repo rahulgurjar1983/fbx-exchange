@@ -139,7 +139,12 @@ def mail_codes(to, count):
             with urllib.request.urlopen(f"{MAIL}/api/v1/search?query={q}", timeout=30) as r:
                 again = sorted(json.loads(r.read())["messages"], key=lambda m: m["Created"])
             if len(again) != count:
-                fail(f"{to} got {len(again)} emails, not exactly {count}")
+                seen = []
+                for m in again:
+                    with urllib.request.urlopen(f"{MAIL}/api/v1/message/{m['ID']}", timeout=30) as r:
+                        text = json.loads(r.read())["Text"]
+                    seen.append((m["Created"], m["Subject"], re.findall(r"\b\d{6}\b", text)))
+                fail(f"{to} got {len(again)} emails, not exactly {count}: {seen}")
             found = again
             codes = []
             for m in found:
@@ -285,6 +290,9 @@ def main_flow(run):
     email = f"page-{secrets.token_hex(6)}@example.test"
     password = secrets.token_urlsafe(18)
     sign_up(page, email, password)
+    posts = [r.url for r in run.requests if r.method == "POST" and "/auth/self-service/" in r.url]
+    if len(posts) != 1 or "/registration?flow=" not in posts[0]:
+        fail(f"sign up sent {posts}, not one registration")
     verify(page, mail_codes(email, 1)[-1])
     sign_in(page, email, password)
     heading(page, "Second factor")
@@ -699,6 +707,22 @@ def fallback_verification(run):
     ctx.close()
 
 
+def unverified_sign_in(run):
+    ctx, page = run.context()
+    email = f"page-{secrets.token_hex(6)}@example.test"
+    password = secrets.token_urlsafe(18)
+    sign_up(page, email, password)
+    mail_codes(email, 1)
+    page.goto("/")
+    sign_in(page, email, password)
+    heading(page, "Verify your email")
+    expect(status_line(page)).to_contain_text("verify your email first")
+    codes = mail_codes(email, 2)
+    verify(page, codes[-1])
+    passed("a sign-in before the email is verified goes to the code screen with Kratos's own verification flow, which sends the one new code, and that code verifies")
+    ctx.close()
+
+
 def text_only(run):
     ctx, page = run.context()
 
@@ -805,6 +829,7 @@ def main():
         ctx.close()
         step = failures(run, email, password, secret, step)
         fallback_verification(run)
+        unverified_sign_in(run)
         text_only(run)
         origins(run)
         headers(run)
