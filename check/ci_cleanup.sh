@@ -3,7 +3,10 @@ set -euo pipefail
 
 command -v docker >/dev/null || { echo "docker is required" >&2; exit 1; }
 ws="${GITHUB_WORKSPACE:?GITHUB_WORKSPACE is required}"
+ws="$(cd "$ws" && pwd -P)"
 
+projects="$(timeout 60 docker ps -a --format '{{.Label "com.docker.compose.project"}}|{{.Label "com.docker.compose.project.working_dir"}}')" \
+  || { echo "could not list Docker's containers" >&2; exit 1; }
 removed=0
 while IFS='|' read -r project dir; do
   [ -n "$project" ] || continue
@@ -14,14 +17,18 @@ while IFS='|' read -r project dir; do
       removed=$((removed + 1))
       ;;
   esac
-done < <(docker ps -a --format '{{.Label "com.docker.compose.project"}}|{{.Label "com.docker.compose.project.working_dir"}}' | sort -u)
+done < <(sort -u <<<"$projects")
 
-mapfile -t envs < <(docker ps -aq --filter label=fbx.test-env.root)
-if [ "${#envs[@]}" -gt 0 ]; then
-  timeout 60 docker rm -f "${envs[@]}" >/dev/null || { echo "could not remove a test environment's database" >&2; exit 1; }
+envs="$(timeout 60 docker ps -aq --filter "label=fbx.test-env.root=$ws")" \
+  || { echo "could not list this checkout's test databases" >&2; exit 1; }
+count=0
+if [ -n "$envs" ]; then
+  mapfile -t ids <<<"$envs"
+  count=${#ids[@]}
+  timeout 60 docker rm -f "${ids[@]}" >/dev/null || { echo "could not remove a test environment's database" >&2; exit 1; }
 fi
 
 pkill -u "$(id -u)" -f "minio server /dev/shm/minio-data" || true
 rm -rf /dev/shm/minio-data
 
-echo "PASS: removed $removed Compose project(s) and ${#envs[@]} test database(s) left from this repo's checkout"
+echo "PASS: removed $removed Compose project(s) and $count test database(s) left from this repo's checkout"

@@ -38,6 +38,12 @@ def step_problems(steps, where):
     return found
 
 
+def image_problems(image, where):
+    if not isinstance(image, str) or not DIGEST.search(image):
+        return [f"{where}: image {image!r} is not pinned to a digest"]
+    return []
+
+
 def workflow_problems(workflow, name):
     jobs = workflow.get("jobs") if isinstance(workflow, dict) else None
     if not isinstance(jobs, dict) or not jobs:
@@ -47,6 +53,12 @@ def workflow_problems(workflow, name):
         where = f"{name} job {job_id}"
         if job.get("runs-on") != FLEET:
             found.append(f"{where}: runs on {job.get('runs-on')!r}, not {FLEET!r}")
+        container = job.get("container")
+        if container is not None:
+            found += image_problems(container.get("image") if isinstance(container, dict) else container, f"{where} container")
+        services = job.get("services") or {}
+        for service, spec in (services.items() if isinstance(services, dict) else [("services", services)]):
+            found += image_problems(spec.get("image") if isinstance(spec, dict) else None, f"{where} service {service}")
         found += step_problems(job.get("steps"), where)
     return found
 
@@ -91,7 +103,7 @@ def main():
         sys.exit(f"{len(fails)} failed")
     print(
         f"PASS: every job in {len(workflows)} workflow file(s) runs on the fleet, and no step there or in "
-        f"{len(actions)} local action(s) uses a setup or cache action or an unpinned action or image"
+        f"{len(actions)} local action(s) uses a setup or cache action or an unpinned action, and every step, service and job image is pinned"
     )
 
 

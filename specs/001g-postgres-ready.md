@@ -1,6 +1,6 @@
 # Spec 1g: the stack waits for the real PostgreSQL server
 
-Status: draft, 2026-11-09. A fix to the Compose stack of spec 1; no market rule changes.
+Status: draft, 2026-11-09, carried in fbx-exchange PR #50 (spec 1f). A fix to the Compose stack of spec 1; no market rule changes.
 
 ## Why
 
@@ -19,9 +19,10 @@ port, so the check passes only once the real server is up.
 ## Done when
 
 `check/pg_ready.py` confirms the stack's health check is the TCP form, then starts the pinned
-image fresh and polls the TCP probe every 100 ms: its first success is never before the real
-server's "ready to accept connections" line (the second such line; the first is the temporary
-server's).
+image fresh and polls over TCP every 50 ms, asking the server that answers for its process id. The
+first answer must come from the real server: its id is the one on the second "ready to accept
+connections" line in the log, and not the one on the first (the temporary server's). Comparing
+process ids, not times, leaves no slack for a probe that the temporary server answered.
 
 ## Verify
 

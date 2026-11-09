@@ -41,14 +41,14 @@ venv="$run/venv"
 "$venv/bin/python3" --version | grep -qxF "Python $PYTHON_VERSION" \
   || { echo "$venv/bin/python3 is not Python $PYTHON_VERSION" >&2; exit 1; }
 
-minio="$HOME/.local/bin/minio"
+minio="$tools/bin/minio"
 if ! { [ -x "$minio" ] && grep -a -q "vcs.revision=$MINIO_COMMIT" "$minio"; }; then
   go_tar="$(verified "https://go.dev/dl/go$GO_VERSION.linux-amd64.tar.gz" "$GO_SHA256" "go-$GO_VERSION.tar.gz")"
   tar -xzf "$go_tar" -C "$run"
   git clone --quiet --depth 1 --branch "$MINIO_RELEASE" https://github.com/minio/minio.git "$run/minio"
   [ "$(git -C "$run/minio" rev-parse HEAD)" = "$MINIO_COMMIT" ] \
     || { echo "MinIO $MINIO_RELEASE is not commit $MINIO_COMMIT" >&2; exit 1; }
-  mkdir -p "$HOME/.local/bin"
+  mkdir -p "$tools/bin"
   (cd "$run/minio" && CGO_ENABLED=0 GOTOOLCHAIN=local GOPATH="$tools/gopath" GOCACHE="$tools/gocache" \
     "$run/go/bin/go" build -trimpath -o "$minio.part" .)
   mv "$minio.part" "$minio"
@@ -68,6 +68,7 @@ fi
 if [ -n "${GITHUB_PATH:-}" ]; then
   echo "$run/uv-x86_64-unknown-linux-gnu" >> "$GITHUB_PATH"
   echo "$venv/bin" >> "$GITHUB_PATH"
+  echo "$tools/bin" >> "$GITHUB_PATH"
 fi
 if [ -n "${GITHUB_ENV:-}" ]; then
   echo "CARGO_TARGET_DIR=$target" >> "$GITHUB_ENV"
