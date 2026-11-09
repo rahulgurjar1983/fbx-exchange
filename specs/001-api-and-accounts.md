@@ -1,7 +1,9 @@
 # Spec 1, part 2: the API and accounts
 
 Status: approved by Rahul on 2026-11-09, every Open item as recommended, after review rounds 1 to
-15 (Codex 1-8, Claude 9-15; round 15 READY). It details spec 1's "Who uses it", rule 15 (API) and Records 1 (account
+15 (Codex 1-8, Claude 9-15; round 15 READY). Corrected 2026-11-09 from the first run against
+Kratos v26.2.0: a login before verification answers 403 `session_verified_address_required`,
+not 400 with message 4000010; no decision changes. It details spec 1's "Who uses it", rule 15 (API) and Records 1 (account
 events). It also details Records 3 (replies wait for the bucket; records outage), Records 6 (the
 identity store is rebuilt from the buckets) and Records 7 (clocks). Where this part and
 `001-crypto-batch-demo.md` disagree, that spec wins and this part is fixed. Record format 1
@@ -32,8 +34,9 @@ key-command flow until spec 2 deploys Kratos there. AWS comes with milestone 3.
    after-login hook of the password method (`selfservice.flows.login.after.password.hooks`),
    and registration has no session hook, so a registration answers with no session and the
    verification flow follows; a login before the address is verified is answered by Kratos
-   with 400 and a `continue_with` verification flow, and no session (the hook's own message,
-   id 4000010, `ErrorValidationAddressNotVerified`, pinned by the test). Kratos runs the hook
+   with 403, error id `session_verified_address_required`, a `continue_with` entry
+   `show_verification_ui` naming a verification flow for that address, and no session (the
+   hook's own answer in v26.2.0, pinned by `check/kratos_flows.py`). Kratos runs the hook
    only after the password matched, so a wrong password on an unverified identity answers
    4000006 like an unknown email, and nothing leaks that a correct password does not. Every
    later login method (spec 3's WebAuthn and passkey) must add the same hook under its own
@@ -307,7 +310,7 @@ Built, `signing.rs` and `http.rs`, except where marked.
   credentials-invalid answer on the password step, message id 4000006, or its wrong-TOTP answer
   on the TOTP step, message id 4000008 (`ErrorValidationTOTPVerifierWrong`); nothing else
   counts: not a flow refusal (410 expired flow, 400 CSRF), not the verified-address hook's
-  4000010, not a 429 from these limits, not an accepted submission. A TOTP failure counts
+  `session_verified_address_required`, not a 429 from these limits, not an accepted submission. A TOTP failure counts
   against the session's identity id in place of the identifier, in the same table. When an
   identity's TOTP count trips (5 a minute), the proxy ends every session of that identity
   through the admin API (`DELETE /admin/identities/{id}/sessions`), so each lockout costs an
@@ -446,7 +449,8 @@ durations and the synchronised clock for times (built):
    assurance table is checked by a direct request that bypasses the page. A flow submission
    whose body is not `application/json` is refused 400 `body` and nothing reaches Kratos. A
    registration answers with no session, and a login before the address is verified gets
-   Kratos's 400 with a `continue_with` verification flow, message 4000010, and no session,
+   Kratos's 403 `session_verified_address_required` with a `continue_with` verification flow,
+   and no session,
    while a wrong password for that identity gets 4000006, byte for byte the unknown-email
    answer; the first session is the login after verification. Once TOTP is enrolled, `whoami`
    and the settings flow `GET` from an AAL1 session answer 403 `aal` with `flow` and that
@@ -504,7 +508,7 @@ durations and the synchronised clock for times (built):
    codes (message 4000008) for one identity end every session of that identity and the next
    TOTP submission has no session to use, while a signed request on that identity's API key
    is still admitted; an expired flow (410), a CSRF refusal (400) and the verified-address
-   answer (4000010) count nothing; two IPv6 addresses in one /64 share the before-sign-in unit
+   answer (`session_verified_address_required`) count nothing; two IPv6 addresses in one /64 share the before-sign-in unit
    bucket and the per-address request bucket, and two in one /48 but different /64s share only
    the /48 bucket (the 61st login submission from one /64 and the 601st from one /48 are 429
    `rate`).
