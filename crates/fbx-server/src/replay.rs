@@ -370,7 +370,7 @@ mod tests {
         let mut tx = Tx::new(chain, time);
         book.seal(
             &mut tx,
-            UtcMicros::new(time.get() + 60_000_000),
+            UtcMicros::new(time.get().saturating_add(60_000_000)),
             Some(Price::new(10_000_000)),
         )
         .expect("seal");

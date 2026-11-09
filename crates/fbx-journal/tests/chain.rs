@@ -1577,7 +1577,7 @@ fn an_outcomes_fields_agree() {
     }
 }
 
-fn invalid_body_is_not_written(body: Body) {
+fn invalid_body_is_not_written(body: &Body) {
     let (mut chain, mut record) = Chain::launch(G1, UtcMicros::new(T0), 1).expect("launch");
     record.body = body.clone();
     let line = record.to_line();
@@ -1599,7 +1599,7 @@ fn invalid_typed_reject_names_are_not_written() {
     } else {
         panic!("order rejection")
     }
-    invalid_body_is_not_written(place);
+    invalid_body_is_not_written(&place);
     let mut modify = Record::parse_line(&line_of("request_refused"))
         .expect("modify")
         .body;
@@ -1608,7 +1608,7 @@ fn invalid_typed_reject_names_are_not_written() {
     } else {
         panic!("request refusal")
     }
-    invalid_body_is_not_written(modify.clone());
+    invalid_body_is_not_written(&modify);
     if let Body::RequestRefused {
         request, reason, ..
     } = &mut modify
@@ -1616,7 +1616,7 @@ fn invalid_typed_reject_names_are_not_written() {
         *request = QueuedRequest::Cancel;
         *reason = Reject::ChangedByFill;
     }
-    invalid_body_is_not_written(modify);
+    invalid_body_is_not_written(&modify);
 }
 
 #[test]
@@ -1642,7 +1642,7 @@ fn invalid_typed_outcomes_are_not_written() {
         ),
         (RecordedOutcome::Hold(HoldReason::Collar), vec![point]),
     ] {
-        invalid_body_is_not_written(Body::Outcome {
+        invalid_body_is_not_written(&Body::Outcome {
             batch,
             outcome,
             curves,
