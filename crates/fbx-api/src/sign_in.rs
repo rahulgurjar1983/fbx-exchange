@@ -3,7 +3,7 @@
 //!
 //! Every table is in memory, bounded, and fails closed when full.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::sync::{Mutex, PoisonError};
 
@@ -142,6 +142,7 @@ struct Buckets {
 struct Remembered {
     identity: String,
     at: Instant,
+    seq: u64,
 }
 
 #[derive(Debug, Default)]
@@ -150,7 +151,8 @@ struct State {
     joins: Buckets,
     failures: HashMap<Key, Entry>,
     remembered: HashMap<[u8; 32], Remembered>,
-    order: VecDeque<[u8; 32]>,
+    order: BTreeMap<u64, [u8; 32]>,
+    next: u64,
     per_identity: HashMap<String, VecDeque<[u8; 32]>>,
     reserved: usize,
     locked: HashSet<String>,
@@ -293,6 +295,14 @@ impl Tables {
     ) -> Result<Ticket, Refusal> {
         let now = Instant::now();
         let mut st = self.lock();
+        if !st.logins.take(
+            client,
+            self.limits.login_per_unit,
+            self.limits.login_per_wide,
+            now,
+        ) {
+            return Err(Refusal::Rate);
+        }
         let (key, identity) = match &login {
             Login::Password(identifier) => (
                 Key::Identifier(self.hash(identifier.to_lowercase().as_bytes())),
@@ -312,14 +322,6 @@ impl Tables {
                 (Key::Identity(identity.clone()), Some(identity))
             }
         };
-        if !st.logins.take(
-            client,
-            self.limits.login_per_unit,
-            self.limits.login_per_wide,
-            now,
-        ) {
-            return Err(Refusal::Rate);
-        }
         if let Some(id) = &identity
             && (st.locked.contains(id)
                 || st.reserved.saturating_add(st.locked.len()) >= self.limits.pending)
@@ -410,29 +412,43 @@ impl Tables {
         let hash = self.hash(cookie.as_bytes());
         let mut st = self.lock();
         let st = &mut *st;
-        while let Some(oldest) = st.order.front().copied() {
+        forget(st, &hash);
+        while let Some(oldest) = st.order.first_key_value().map(|(_, h)| *h) {
             let stale = st.remembered.get(&oldest).is_none_or(|r| {
                 now.saturating_duration_since(r.at) >= fbx_budget::KRATOS_SESSION_LIFESPAN
             });
             if !stale && st.remembered.len() < self.limits.remembered {
                 break;
             }
-            st.order.pop_front();
             forget(st, &oldest);
         }
-        let mine = st.per_identity.entry(identity.to_owned()).or_default();
-        while mine.len() >= self.limits.remembered_per_identity {
-            if let Some(old) = mine.pop_front() {
-                st.remembered.remove(&old);
+        while st
+            .per_identity
+            .get(identity)
+            .is_some_and(|mine| mine.len() >= self.limits.remembered_per_identity)
+        {
+            let old = st
+                .per_identity
+                .get_mut(identity)
+                .and_then(VecDeque::pop_front);
+            match old {
+                Some(old) => forget(st, &old),
+                None => break,
             }
         }
-        mine.push_back(hash);
-        st.order.push_back(hash);
+        let seq = st.next;
+        st.next = st.next.saturating_add(1);
+        st.per_identity
+            .entry(identity.to_owned())
+            .or_default()
+            .push_back(hash);
+        st.order.insert(seq, hash);
         st.remembered.insert(
             hash,
             Remembered {
                 identity: identity.to_owned(),
                 at: now,
+                seq,
             },
         );
     }
@@ -444,12 +460,13 @@ impl Tables {
 }
 
 fn forget(st: &mut State, hash: &[u8; 32]) {
-    if let Some(r) = st.remembered.remove(hash)
-        && let Some(mine) = st.per_identity.get_mut(&r.identity)
-    {
-        mine.retain(|h| h != hash);
-        if mine.is_empty() {
-            st.per_identity.remove(&r.identity);
+    if let Some(r) = st.remembered.remove(hash) {
+        st.order.remove(&r.seq);
+        if let Some(mine) = st.per_identity.get_mut(&r.identity) {
+            mine.retain(|h| h != hash);
+            if mine.is_empty() {
+                st.per_identity.remove(&r.identity);
+            }
         }
     }
 }
