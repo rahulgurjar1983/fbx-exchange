@@ -26,7 +26,8 @@
 //!   needs `FBX_CSRF_KEY_FILE`, a file holding the CSRF key as 64 hex digits, and
 //!   `FBX_PAGE_ORIGIN`, the page's origin (`scheme://host` or `scheme://host:port`); after a
 //!   key rotation, `FBX_CSRF_PREVIOUS_KEY_FILE` and `FBX_CSRF_PREVIOUS_UNTIL_MS` (Unix
-//!   milliseconds, a day after the rotation) keep the old key, both or neither.
+//!   milliseconds, at most a day ahead) keep the old key, both or neither; once that time has
+//!   passed the old key is ignored, so a restart after it still starts.
 //!
 //! A setting that is set but empty, or not Unicode, is refused. `FBX_GENERATION` is refused:
 //! a launch draws its own random generation (spec 1 Records 2). A database that does not answer
@@ -242,13 +243,14 @@ fn sessions(public: reqwest::Url) -> Result<SessionConfig, String> {
             let until: u64 = number("FBX_CSRF_PREVIOUS_UNTIL_MS", &until)?;
             let now = now_unix_millis();
             let day = u64::try_from(fbx_budget::CSRF_PREVIOUS_FOR.as_millis()).unwrap_or(u64::MAX);
-            if until <= now || until > now.saturating_add(day) {
+            if until > now.saturating_add(day) {
                 return Err(
-                    "FBX_CSRF_PREVIOUS_UNTIL_MS must be in the next day: the old CSRF key holds a day after a rotation"
+                    "FBX_CSRF_PREVIOUS_UNTIL_MS must be within a day: the old CSRF key holds a day after a rotation"
                         .to_owned(),
                 );
             }
-            Some((csrf_key("FBX_CSRF_PREVIOUS_KEY_FILE")?, until))
+            let key = csrf_key("FBX_CSRF_PREVIOUS_KEY_FILE")?;
+            (until > now).then_some((key, until))
         }
         _ => {
             return Err(
