@@ -51,7 +51,8 @@ pub(crate) async fn replay(
 /// boundary; `pace` runs with [`Op::ReplayChunk`] before the first record and before every
 /// chunk after it, and with [`Op::Decode`] before a snapshot record of the current encoding,
 /// whose replay encodes and hashes the whole book again, so the caller can check its lease
-/// before each (spec 1e).
+/// before each; a snapshot record ends its chunk, so no check is followed by more than one
+/// bounded operation (spec 1e).
 pub(crate) async fn replay_after(
     mut chain: Chain,
     mut book: Book,
@@ -67,6 +68,7 @@ pub(crate) async fn replay_after(
         }
         if matches!(r.body, Body::Snapshot { format, .. } if format == snapshot::FORMAT) {
             pace(Op::Decode).await?;
+            in_chunk = REPLAY_CHUNK;
         }
         let rest = records.get(i.saturating_add(1)..).unwrap_or_default();
         let tx = again(&mut book, &chain, r, rest).map_err(|e| {
