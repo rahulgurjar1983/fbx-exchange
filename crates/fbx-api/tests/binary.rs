@@ -2212,6 +2212,28 @@ async fn the_binary_needs_both_kratos_urls_and_each_must_be_a_url() {
         let stderr = x.exit().await;
         assert!(stderr.contains(named), "{overrides:?}: {stderr}");
     }
+    let soon = (now_millis_for_test() + 3_600_000).to_string();
+    let later = (now_millis_for_test() + 2 * 86_400_000).to_string();
+    let past = (now_millis_for_test() - 1).to_string();
+    let old = write(keys.path(), "old.key", &"ef".repeat(32));
+    let old = old.display().to_string();
+    for (until, previous, named) in [
+        (soon.as_str(), csrf.as_str(), "FBX_CSRF_PREVIOUS_KEY_FILE"),
+        (later.as_str(), old.as_str(), "FBX_CSRF_PREVIOUS_UNTIL_MS"),
+        (past.as_str(), old.as_str(), "FBX_CSRF_PREVIOUS_UNTIL_MS"),
+    ] {
+        let overrides = vec![
+            ("FBX_KRATOS_PUBLIC_URL", "http://127.0.0.1:1/"),
+            ("FBX_KRATOS_ADMIN_URL", "http://127.0.0.1:1/"),
+            ("FBX_CSRF_KEY_FILE", csrf.as_str()),
+            ("FBX_PAGE_ORIGIN", "http://127.0.0.1:8080"),
+            ("FBX_CSRF_PREVIOUS_KEY_FILE", previous),
+            ("FBX_CSRF_PREVIOUS_UNTIL_MS", until),
+        ];
+        let mut x = exchange_with(SYNCED, &overrides).await;
+        let stderr = x.exit().await;
+        assert!(stderr.contains(named), "{overrides:?}: {stderr}");
+    }
     for overrides in [
         vec![("FBX_KRATOS_PUBLIC_URL", "http://127.0.0.1:1/")],
         vec![("FBX_KRATOS_ADMIN_URL", "http://127.0.0.1:1/")],
@@ -2228,4 +2250,14 @@ async fn the_binary_needs_both_kratos_urls_and_each_must_be_a_url() {
         let stderr = x.exit().await;
         assert!(stderr.contains("FBX_KRATOS_"), "{overrides:?}: {stderr}");
     }
+}
+
+fn now_millis_for_test() -> u64 {
+    u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("after 1970")
+            .as_millis(),
+    )
+    .expect("in range")
 }
