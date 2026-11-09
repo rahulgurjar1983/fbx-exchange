@@ -334,6 +334,33 @@ impl Keys {
         }))
     }
 
+    /// The account of a Kratos identity and whether it is open, without writing anything.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error.
+    pub async fn account_of(&self, identity: &str) -> Result<Option<(AccountId, bool)>, KeyError> {
+        let Some(row) = self
+            .client
+            .query_opt(
+                "SELECT account, state FROM account WHERE identity = $1",
+                &[&identity],
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        let account: Vec<u8> = row.get(0);
+        let account: [u8; 16] = account
+            .try_into()
+            .map_err(|_e| KeyError("an account of the wrong length".into()))?;
+        let state: String = row.get(1);
+        Ok(Some((
+            AccountId::new(u128::from_be_bytes(account)),
+            state == "open",
+        )))
+    }
+
     /// The account of a Kratos identity, made in state `opening` with a random id if it has
     /// none; two callers racing for one identity get the same row (spec 1 part 2, "Opening an
     /// account"). The flag is `true` once the account is open.

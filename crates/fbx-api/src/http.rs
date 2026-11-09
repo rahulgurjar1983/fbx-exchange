@@ -45,6 +45,7 @@ const SWEEP_EVERY: Duration = fbx_budget::ADDRESS_SWEEP_EVERY;
 const DAY_MICROS: u64 = 86_400_000_000;
 const LOOKUP_BOUND: Duration = fbx_budget::LOOKUP_BOUND;
 const KRATOS_BOUND: Duration = fbx_budget::KRATOS_BOUND;
+const SIGN_IN_BOUND: Duration = fbx_budget::SIGN_IN_BOUND;
 
 /// Signing in with a Kratos session on `/v1` (spec 1 part 2, "Identity: Ory Kratos", item 4).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -770,21 +771,56 @@ impl AppState {
             && !headers.contains_key("fbx-key")
             && headers.contains_key(header::COOKIE)
         {
+            return self
+                .signed_in(sessions, headers, peer, need)
+                .await
+                .map(|(account, _)| account);
+        }
+        self.signed(method, uri, headers, body, peer, need).await
+    }
+
+    async fn signed_in(
+        &self,
+        sessions: &SessionConfig,
+        headers: &HeaderMap,
+        peer: SocketAddr,
+        need: Scope,
+    ) -> Result<(AccountId, String), ApiError> {
+        let ip = self.client(headers, canonical(peer.ip()))?;
+        if !self.take_peer(ip) {
+            return Err(ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate",
+                format!(
+                    "over {} requests a second from one address",
+                    self.config.peer_requests_per_second
+                ),
+            ));
+        }
+        let opening = std::sync::atomic::AtomicBool::new(false);
+        let signing_in = async {
             let (session, identity) = self.session(sessions, headers).await?;
             if need == Scope::Trade {
                 csrf_ok(sessions, headers, &session, now_millis())?;
             }
-            let account = self.account_of(&identity).await?;
-            if !self.take_token(account) {
-                return Err(ApiError::new(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "rate",
-                    format!("over {} requests a second", self.config.requests_per_second),
-                ));
+            let account = self.account_of(&identity, &opening).await?;
+            Ok::<_, ApiError>((account, session))
+        };
+        let (account, session) = match tokio::time::timeout(SIGN_IN_BOUND, signing_in).await {
+            Ok(done) => done?,
+            Err(_elapsed) if opening.load(std::sync::atomic::Ordering::SeqCst) => {
+                return Err(opening_refusal());
             }
-            return Ok(account);
+            Err(_elapsed) => return Err(ApiError::unavailable("signing in took too long")),
+        };
+        if !self.take_token(account) {
+            return Err(ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate",
+                format!("over {} requests a second", self.config.requests_per_second),
+            ));
         }
-        self.signed(method, uri, headers, body, peer, need).await
+        Ok((account, session))
     }
 
     async fn session(
@@ -827,6 +863,9 @@ impl AppState {
         .map_err(|_elapsed| unavailable())??;
         let (status, body) = answer;
         let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        if status.as_u16() == 200 && (!v["id"].is_string() || !v["identity"]["id"].is_string()) {
+            return Err(unavailable());
+        }
         match status.as_u16() {
             200 => {}
             401 => return Err(none()),
@@ -857,39 +896,35 @@ impl AppState {
         Ok((id, identity))
     }
 
-    async fn account_of(&self, identity: &str) -> Result<AccountId, ApiError> {
-        let (account, open) = bounded(
-            "the identity store is unavailable",
-            self.keys.account_for(identity),
-        )
-        .await?;
+    async fn account_of(
+        &self,
+        identity: &str,
+        opening: &std::sync::atomic::AtomicBool,
+    ) -> Result<AccountId, ApiError> {
+        let store = "the identity store is unavailable";
+        let found = bounded(store, self.keys.account_of(identity)).await?;
+        let (account, open) = match found {
+            Some(row) => row,
+            None => bounded(store, self.keys.account_for(identity)).await?,
+        };
         if open {
             return Ok(account);
         }
-        let answer = self.write(Request::OpenAccount(account)).await?;
-        if answer.status == StatusCode::CONFLICT {
-            if answer.body["code"] != "account_exists" {
+        opening.store(true, std::sync::atomic::Ordering::SeqCst);
+        match self.write(Request::OpenAccount(account)).await {
+            Ok(a) if a.status == StatusCode::OK => {}
+            Ok(a) if a.status == StatusCode::CONFLICT && a.body["code"] == "account_exists" => {}
+            Ok(_) => {
                 return Err(ApiError::new(
                     StatusCode::CONFLICT,
                     "state",
                     "the account could not be opened",
                 ));
             }
-            self.send(
-                |reply| Command::Read {
-                    account,
-                    read: Read::Balance,
-                    reply,
-                },
-                Fail::Refused(Refusal::RecordsUnavailable),
-            )
-            .await?;
+            Err(Fail::Stopped) => return Err(ApiError::stopped()),
+            Err(Fail::Pending | Fail::Refused(_)) => return Err(opening_refusal()),
         }
-        bounded(
-            "the identity store is unavailable",
-            self.keys.mark_open(identity),
-        )
-        .await?;
+        bounded(store, self.keys.mark_open(identity)).await?;
         Ok(account)
     }
 
@@ -1048,6 +1083,14 @@ fn take<K: std::hash::Hash + Eq>(
     }
 }
 
+fn opening_refusal() -> ApiError {
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "opening",
+        "the account is being opened; ask again shortly",
+    )
+}
+
 fn csrf_ok(
     sessions: &SessionConfig,
     headers: &HeaderMap,
@@ -1160,7 +1203,7 @@ async fn read(st: &AppState, account: AccountId, read: Read) -> Response {
     }
 }
 
-async fn session(State(st): Shared, headers: HeaderMap) -> Response {
+async fn session(State(st): Shared, ConnectInfo(peer): Peer, headers: HeaderMap) -> Response {
     let Some(sessions) = st.config.sessions.clone() else {
         return st.error(ApiError::new(
             StatusCode::NOT_FOUND,
@@ -1175,13 +1218,8 @@ async fn session(State(st): Shared, headers: HeaderMap) -> Response {
             "the session route takes a signed-in session, not a key",
         ));
     }
-    let signed_in = async {
-        let (session, identity) = st.session(&sessions, &headers).await?;
-        let account = st.account_of(&identity).await?;
-        Ok::<_, ApiError>((session, account))
-    };
-    match signed_in.await {
-        Ok((session, account)) => {
+    match st.signed_in(&sessions, &headers, peer, Scope::Read).await {
+        Ok((account, session)) => {
             let body = json!({
                 "account": format!("{:032x}", account.get()),
                 "csrf": csrf_token(&sessions.csrf, &session),

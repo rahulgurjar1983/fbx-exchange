@@ -213,6 +213,12 @@ fn csrf_key(name: &str) -> Result<[u8; 32], String> {
     hex_bytes("the csrf key", &text)
 }
 
+fn now_unix_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
 fn page_origin() -> Result<String, String> {
     let value = required("FBX_PAGE_ORIGIN")?;
     let bad = || format!("FBX_PAGE_ORIGIN must be scheme://host or scheme://host:port: {value:?}");
@@ -232,10 +238,18 @@ fn sessions(public: reqwest::Url) -> Result<SessionConfig, String> {
         setting("FBX_CSRF_PREVIOUS_UNTIL_MS")?,
     ) {
         (None, None) => None,
-        (Some(_), Some(until)) => Some((
-            csrf_key("FBX_CSRF_PREVIOUS_KEY_FILE")?,
-            number("FBX_CSRF_PREVIOUS_UNTIL_MS", &until)?,
-        )),
+        (Some(_), Some(until)) => {
+            let until: u64 = number("FBX_CSRF_PREVIOUS_UNTIL_MS", &until)?;
+            let now = now_unix_millis();
+            let day = u64::try_from(fbx_budget::CSRF_PREVIOUS_FOR.as_millis()).unwrap_or(u64::MAX);
+            if until <= now || until > now.saturating_add(day) {
+                return Err(
+                    "FBX_CSRF_PREVIOUS_UNTIL_MS must be in the next day: the old CSRF key holds a day after a rotation"
+                        .to_owned(),
+                );
+            }
+            Some((csrf_key("FBX_CSRF_PREVIOUS_KEY_FILE")?, until))
+        }
         _ => {
             return Err(
                 "FBX_CSRF_PREVIOUS_KEY_FILE and FBX_CSRF_PREVIOUS_UNTIL_MS are set together or not at all"
@@ -243,12 +257,16 @@ fn sessions(public: reqwest::Url) -> Result<SessionConfig, String> {
             );
         }
     };
+    let current = csrf_key("FBX_CSRF_KEY_FILE")?;
+    if previous.is_some_and(|(key, _)| key == current) {
+        return Err(
+            "FBX_CSRF_PREVIOUS_KEY_FILE holds the current key; a rotation keeps the old one"
+                .to_owned(),
+        );
+    }
     Ok(SessionConfig {
         kratos_public: public,
-        csrf: CsrfKeys {
-            current: csrf_key("FBX_CSRF_KEY_FILE")?,
-            previous,
-        },
+        csrf: CsrfKeys { current, previous },
         origin: page_origin()?,
     })
 }
