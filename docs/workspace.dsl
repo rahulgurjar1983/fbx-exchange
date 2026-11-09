@@ -22,7 +22,7 @@ workspace "fbx-exchange" "A frequent batch auction exchange: matching, API, reco
         github = softwareSystem "GitHub" "Hosts the repo, its pull requests and CI" "External"
 
         exchange = softwareSystem "fbx-exchange" "One market per shard, cleared in sealed batches on a fixed clock, with write-once records" {
-            front = container "Front" "Caddy: the public edge; the exchange itself listens on loopback only" "Caddy" {
+            front = container "Front" "Caddy: the public edge, and the web page's static files; the exchange itself listens on loopback only" "Caddy" {
                 properties {
                     "compose" "front, net"
                     "patterns" "Reverse proxy at the edge: only the front faces the network, so the server binds loopback; Namespace holder: on the AWS try host a container that only sleeps (net) owns the network namespace the front and server share, as a Kubernetes pod's pause container does, so a restarted server rejoins it"
@@ -108,7 +108,7 @@ workspace "fbx-exchange" "A frequent batch auction exchange: matching, API, reco
             }
         }
 
-        trader -> front "Places, modifies and cancels orders; reads history" "HTTP, signed requests; TLS at the edge is not built"
+        trader -> front "Signs up and trades on the web page, or places, modifies and cancels orders with a key; reads history" "HTTP, a session or signed requests; TLS at the edge is not built"
         maker -> ccxt "Runs its bot on" "Python"
         ccxt -> front "Sends signed requests" "HTTP; TLS at the edge is not built"
         front -> api "Passes requests on" "HTTP on loopback"
