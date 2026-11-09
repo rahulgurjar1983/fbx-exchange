@@ -194,13 +194,19 @@ enum Command {
 
 impl App {
     /// Starts the service task, which owns the writer and drives it on `clock`, and returns the
-    /// API around it.
+    /// API around it. When this generation began with a region-loss recovery, the recovery's
+    /// key sweep runs first, so no key from before the recovery signs in the new generation
+    /// until its account confirms it (spec 1 part 2, API keys, item 1).
+    ///
+    /// # Errors
+    ///
+    /// Fails if the journal cannot say how this generation began, or the sweep fails.
     ///
     /// # Panics
     ///
     /// Panics if the seal interval does not fit in `u64` milliseconds, or if no HTTP client
     /// can be built for Kratos.
-    pub fn start<C, F>(
+    pub async fn start<C, F>(
         writer: Writer,
         clock: Arc<C>,
         feed: F,
@@ -208,12 +214,27 @@ impl App {
         keys: Keys,
         journal: Client,
         config: AppConfig,
-    ) -> Self
+    ) -> Result<Self, String>
     where
         C: Clock + Send + Sync + 'static,
         F: Feed + Send + 'static,
     {
-        let generation = format!("{:032x}", writer.head().generation().get());
+        let current = writer.head().generation().get();
+        let first = journal
+            .query_opt(
+                "SELECT (line::jsonb ->> 'kind') FROM journal WHERE generation = $1 \
+                 ORDER BY seq LIMIT 1",
+                &[&current.to_be_bytes().as_slice()],
+            )
+            .await
+            .map_err(|e| format!("the journal's first record of this generation: {e}"))?
+            .and_then(|row| row.get::<_, Option<String>>(0));
+        if first.as_deref() == Some("region_loss_recovery") {
+            keys.suspend_for(current)
+                .await
+                .map_err(|e| format!("the recovery's key sweep: {e}"))?;
+        }
+        let generation = format!("{current:032x}");
         let (commands, rx) = mpsc::channel(1_024);
         let ticks = Arc::clone(&clock);
         let mono: Mono = Arc::new(move || ticks.monotonic());
@@ -236,7 +257,7 @@ impl App {
             (beat_tx, Arc::clone(&mono)),
             Arc::clone(&cause),
         ));
-        Self {
+        Ok(Self {
             state: Arc::new(AppState {
                 cause,
                 commands,
@@ -257,7 +278,7 @@ impl App {
                     .expect("an HTTP client for Kratos"),
                 opening: Mutex::new(std::collections::HashSet::new()),
             }),
-        }
+        })
     }
 
     /// Opens an account through the writer, as provisioning does (spec 1 part 2, "Provisioning
@@ -329,6 +350,7 @@ impl App {
                 .route("/v1/session", get(session))
                 .route("/v1/keys", get(keys_list).post(keys_make))
                 .route("/v1/keys/{id}", axum::routing::delete(key_revoke))
+                .route("/v1/keys/{id}/confirm", post(key_confirm))
                 .route(
                     "/v1/keys/{id}/addresses",
                     axum::routing::delete(key_addresses_clear),
@@ -1719,6 +1741,10 @@ fn no_store(mut r: Response) -> Response {
 }
 
 impl AppState {
+    fn generation_id(&self) -> u128 {
+        u128::from_str_radix(&self.generation, 16).unwrap_or_default()
+    }
+
     fn keys_answer(&self, mut body: Value) -> Response {
         if let Some(fields) = body.as_object_mut() {
             fields.insert(
@@ -1819,7 +1845,8 @@ async fn keys_make(
     };
     match bounded(
         "the key store is unavailable",
-        st.keys.create_active(account, scope, &ranges),
+        st.keys
+            .create_active_in(account, scope, &ranges, st.generation_id()),
     )
     .await
     {
@@ -1842,6 +1869,32 @@ async fn key_revoke(
     };
     match bounded("the key store is unavailable", st.keys.revoke(key)).await {
         Ok(_) => st.keys_answer(json!({"done": true})),
+        Err(e) => st.error(e),
+    }
+}
+
+async fn key_confirm(
+    State(st): Shared,
+    ConnectInfo(peer): Peer,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let key = match st.owned_key(&headers, peer, &id).await {
+        Ok(k) => k,
+        Err(e) => return st.error(e),
+    };
+    match bounded(
+        "the key store is unavailable",
+        st.keys.confirm(key, st.generation_id()),
+    )
+    .await
+    {
+        Ok(true) => st.keys_answer(json!({"done": true})),
+        Ok(false) => st.error(ApiError::new(
+            StatusCode::CONFLICT,
+            "state",
+            "only a suspended key is confirmed",
+        )),
         Err(e) => st.error(e),
     }
 }
