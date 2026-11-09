@@ -40,12 +40,10 @@ MINIO_ROOT_USER=fbxtest MINIO_ROOT_PASSWORD=fbxtest-secret ~/.local/bin/minio se
 export FBX_TEST_S3_ENDPOINT=http://127.0.0.1:9100 FBX_TEST_S3_ACCESS_KEY=fbxtest FBX_TEST_S3_SECRET_KEY=fbxtest-secret
 ```
 
-`MinIO` keeps its data in memory (`/dev/shm`) for the reason given for `PostgreSQL` below. Then `PostgreSQL` 17, with its data in memory. The tests create many databases at once, and on a
-spinning disk the flushes that causes stall every session for seconds, past the tests' 2-second
-lease and transaction bounds. The settings are unchanged; only where the files live differs:
+`MinIO` keeps its data in memory (`/dev/shm`) for the reason given for `PostgreSQL` below. Then `PostgreSQL` 17. The tests create many databases at once, and on a spinning disk the flushes that causes stall every session for seconds, past the tests' 2-second lease and transaction bounds; so the test server never waits for the disk (`fsync`, `synchronous_commit` and `full_page_writes` off). Its data stays on disk, not in memory: a full run makes about 330 databases of about 10 MB, more than a memory file system of a few gigabytes holds. These settings are for a throwaway test server only:
 
 ```sh
-docker run -d --name fbx-pg17 --tmpfs /var/lib/postgresql/data:rw,size=4g -e POSTGRES_PASSWORD=fbxtest -p 127.0.0.1:55432:5432 postgres:17.6@sha256:00bc86618629af00d2937fdc5a5d63db3ff8450acf52f0636ec813c7f4902929
+docker run -d --name fbx-pg17 -e POSTGRES_PASSWORD=fbxtest -p 127.0.0.1:55432:5432 postgres:17.6@sha256:00bc86618629af00d2937fdc5a5d63db3ff8450acf52f0636ec813c7f4902929 -c fsync=off -c synchronous_commit=off -c full_page_writes=off
 export FBX_TEST_DATABASE_URL=postgres://postgres:fbxtest@127.0.0.1:55432/postgres
 cargo test -p fbx-io
 ```
