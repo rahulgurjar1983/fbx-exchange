@@ -79,7 +79,7 @@ it (Open item 3).
 
 ## 5. What the first fleet runs found
 
-The fleet's boxes are slower than GitHub's, and two races hidden by speed showed:
+The fleet's boxes are slower than GitHub's, and three races hidden by speed showed:
 - The Compose stack's PostgreSQL health check passed against the image's first-boot init server
   (spec 1g, carried here so this pull request's own smoke can pass).
 - The binary tests' `serving()` helper required the first answer from `/v1/markets` to be 200. A
@@ -88,6 +88,9 @@ The fleet's boxes are slower than GitHub's, and two races hidden by speed showed
   `records_unavailable` or `resuming` first. The helper now waits through those two codes for up
   to 30 s and fails on any other answer. This changes a test's wait, not a claim: the server's
   behaviour is the spec's.
+- The binary test that a 320 ms chronyc read is no clock fault timed the shell's start too, so
+  on a busy box a correct exchange faulted (issue #27). Spec 1d's fix, from pull request #44, is
+  carried here: the claim moves to a paused-clock test with an injected reader.
 
 ## Done when
 
