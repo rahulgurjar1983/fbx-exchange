@@ -1,0 +1,361 @@
+import base64
+import hashlib
+import hmac
+import http.cookiejar
+import json
+import os
+import re
+import secrets
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+KRATOS = "oryd/kratos@sha256:2a13bb8d362c7a7ae33bd7c0f5168aee46921f15c916a06346db91c06dc76643"
+MAILPIT = "axllent/mailpit@sha256:0790692be935ea4420d085694f7985b1f692ca6a8771ab0e0bd8ba75ac180498"
+STACK = ["-f", str(ROOT / "deploy" / "compose.yaml"), "-f", str(ROOT / "deploy" / "compose.identity.yaml")]
+FILES = [*STACK, "-f", str(ROOT / "check" / "kratos.compose.yaml")]
+PER_FLOW = {"id", "issued_at", "expires_at", "request_url", "updated_at", "created_at"}
+
+
+def fail(message):
+    sys.exit(f"FAIL: {message}")
+
+
+def passed(message):
+    print(f"PASS: {message}")
+
+
+class Client:
+    def __init__(self, base):
+        self.base = base
+        self.jar = http.cookiejar.CookieJar()
+        self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.jar), NoRedirect())
+        self.set_cookies = []
+
+    def call(self, method, path, body=None):
+        data = None if body is None else json.dumps(body).encode()
+        req = urllib.request.Request(self.base + path, data=data, method=method,
+                                     headers={"Accept": "application/json", "Content-Type": "application/json"})
+        try:
+            r = self.opener.open(req, timeout=30)
+        except urllib.error.HTTPError as e:
+            r = e
+        raw = r.read()
+        self.set_cookies = r.headers.get_all("Set-Cookie") or []
+        try:
+            answer = json.loads(raw) if raw else None
+        except json.JSONDecodeError:
+            answer = raw.decode(errors="replace")
+        return r.status, answer
+
+    def session_cookie(self):
+        return [c for c in self.jar if c.name == "ory_kratos_session"]
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def csrf(flow):
+    for node in flow["ui"]["nodes"]:
+        if node["attributes"].get("name") == "csrf_token":
+            return node["attributes"]["value"]
+    fail(f"flow {flow.get('id')} has no csrf_token node")
+
+
+def message_ids(flow):
+    ids = [m["id"] for m in (flow.get("ui", {}).get("messages") or [])]
+    for node in flow.get("ui", {}).get("nodes", []):
+        ids += [m["id"] for m in node.get("messages") or []]
+    return ids
+
+
+def start(client, kind, query=""):
+    status, flow = client.call("GET", f"/self-service/{kind}/browser{query}")
+    if status != 200:
+        fail(f"starting a {kind} flow answered {status}: {flow}")
+    return flow
+
+
+def submit(client, kind, flow, body):
+    return client.call("POST", f"/self-service/{kind}?flow={flow['id']}", {**body, "csrf_token": csrf(flow)})
+
+
+def totp(secret, step):
+    key = base64.b32decode(secret.upper() + "=" * (-len(secret) % 8))
+    digest = hmac.new(key, struct.pack(">Q", step), hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    return f"{(struct.unpack('>I', digest[offset:offset + 4])[0] & 0x7FFFFFFF) % 1_000_000:06d}"
+
+
+def step_after(after):
+    while True:
+        now = time.time()
+        if now // 30 > after and now % 30 <= 20:
+            return int(now // 30)
+        time.sleep(0.5)
+
+
+def wrong_code(secret):
+    now = int(time.time() // 30)
+    near = {totp(secret, s) for s in range(now - 2, now + 3)}
+    return next(c for c in ("000000", "111111", "222222", "333333", "444444", "555555") if c not in near)
+
+
+def normalised(flow):
+    def walk(value):
+        if isinstance(value, dict):
+            return {k: ("<typed>" if k == "value" and value.get("name") in ("csrf_token", "identifier") else walk(v))
+                    for k, v in value.items()}
+        if isinstance(value, list):
+            return [walk(v) for v in value]
+        if isinstance(value, str):
+            return re.sub(r"flow=[0-9a-f-]{36}", "flow=<per-flow>", value)
+        return value
+    return {k: ("<per-flow>" if k in PER_FLOW else walk(v)) for k, v in flow.items()}
+
+
+def mails(mailpit, to):
+    with urllib.request.urlopen(f"{mailpit}/api/v1/search?query={urllib.request.quote('to:' + to)}", timeout=30) as r:
+        found = json.loads(r.read())["messages"]
+    out = []
+    for m in sorted(found, key=lambda m: m["Created"]):
+        with urllib.request.urlopen(f"{mailpit}/api/v1/message/{m['ID']}", timeout=30) as r:
+            out.append(json.loads(r.read()))
+    return out
+
+
+def wait_mail(mailpit, to, count):
+    for _ in range(120):
+        got = mails(mailpit, to)
+        if len(got) >= count:
+            return got
+        time.sleep(0.5)
+    fail(f"expected {count} email(s) to {to} within 60 s")
+
+
+def stack_config(env):
+    r = subprocess.run(["docker", "compose", "-p", "fbx-kratos-config", *STACK, "config", "--format", "json"], env=env,
+                       capture_output=True, text=True, timeout=120)
+    if r.returncode != 0:
+        fail(f"docker compose cannot read the identity stack: {r.stderr}")
+    return json.loads(r.stdout)
+
+
+def check_pins(config):
+    services = config["services"]
+    for name in ("kratos", "kratos-migrate"):
+        if services[name]["image"] != KRATOS:
+            fail(f"{name} runs {services[name]['image']}, not the spec's {KRATOS}")
+    if services["mailpit"]["image"] != MAILPIT:
+        fail(f"mailpit runs {services['mailpit']['image']}, not {MAILPIT}")
+    admin = config["networks"]["identity-admin"]
+    if admin.get("internal") is not True:
+        fail("the identity-admin network is not internal")
+    members = sorted(n for n, s in services.items() if "identity-admin" in (s.get("networks") or {}))
+    if members != ["exchange", "kratos"]:
+        fail(f"identity-admin is joined by {members}, not exactly exchange and kratos")
+    if services["kratos"].get("ports"):
+        fail("the stack publishes a Kratos port")
+    passed("Kratos v26.2.0 and Mailpit run by digest; identity-admin is internal, joined only by kratos and exchange, and publishes nothing")
+
+
+def compose(project, env, *args, check=True, timeout=600):
+    return subprocess.run(["docker", "compose", "-p", project, *FILES, *args], env=env, capture_output=True,
+                          text=True, check=check, timeout=timeout)
+
+
+def port(project, env, service, inner):
+    out = compose(project, env, "port", service, str(inner)).stdout.strip()
+    m = re.fullmatch(r"127\.0\.0\.1:(\d+)", out)
+    if not m:
+        fail(f"{service}:{inner} is not published on 127.0.0.1: {out!r}")
+    return int(m.group(1))
+
+
+def flows(kratos, mailpit):
+    email = f"victim-{secrets.token_hex(6)}@example.test"
+    password = secrets.token_urlsafe(18)
+
+    c = Client(kratos)
+    flow = start(c, "registration")
+    status, answer = submit(c, "registration", flow, {"method": "password", "traits": {"email": email}, "password": password})
+    if status != 200 or answer.get("session") or c.session_cookie():
+        fail(f"a registration must answer 200 with no session: {status} {answer}")
+    passed("a registration answers with no session and sets no session cookie")
+
+    first = wait_mail(mailpit, email, 1)[0]
+    words = " ".join([first.get("Subject", ""), first.get("Text", ""), first.get("HTML", "")])
+    if not re.search(r"\b\d{6}\b", first.get("Text", "")):
+        fail(f"the verification email carries no six-digit code: {first.get('Text')!r}")
+    if re.search(r"https?:|://|<a\b|href", words, re.IGNORECASE):
+        fail(f"the verification email carries a link: {words!r}")
+    passed("the verification email carries a code and no link")
+
+    unverified = Client(kratos)
+    flow = start(unverified, "login")
+    status, answer = submit(unverified, "login", flow, {"method": "password", "identifier": email, "password": password})
+    error = answer.get("error", {}) if isinstance(answer, dict) else {}
+    later = [c for c in (error.get("details", {}).get("continue_with") or [])
+             if c.get("action") == "show_verification_ui" and c.get("flow", {}).get("verifiable_address") == email]
+    if status != 403 or error.get("id") != "session_verified_address_required" or not later or unverified.session_cookie():
+        fail(f"a login before verification must be 403 session_verified_address_required with a continue_with verification flow for that address, and no session: {status} {answer}")
+    passed("a login before the address is verified gets 403 session_verified_address_required, a verification flow for that address to continue with, and no session")
+
+    answers = []
+    for who in (email, f"nobody-{secrets.token_hex(6)}@example.test"):
+        other = Client(kratos)
+        flow = start(other, "login")
+        status, answer = submit(other, "login", flow, {"method": "password", "identifier": who, "password": "wrong-" + password})
+        if status != 400 or message_ids(answer) != [4000006]:
+            fail(f"a wrong password must answer 400 with only message 4000006: {status} {answer}")
+        answers.append(json.dumps(normalised(answer), sort_keys=True))
+    if answers[0] != answers[1]:
+        fail(f"a wrong password for an unverified identity is not the unknown-email answer:\n{answers[0]}\n{answers[1]}")
+    passed("a wrong password for that identity answers 4000006, the same as for an unknown email but for per-flow ids and times")
+
+    flow = start(c, "verification")
+    lifespan = time.mktime(time.strptime(flow["expires_at"][:19], "%Y-%m-%dT%H:%M:%S")) - \
+        time.mktime(time.strptime(flow["issued_at"][:19], "%Y-%m-%dT%H:%M:%S"))
+    if abs(lifespan - 45 * 60) > 1:
+        fail(f"a verification flow lives {lifespan} s, not 45 minutes")
+    time.sleep(3)
+    before = len(mails(mailpit, email))
+    status, answer = submit(c, "verification", flow, {"method": "code", "email": email})
+    if status != 200 or answer.get("state") != "sent_email":
+        fail(f"asking for a verification code answered {status} {answer}")
+    code = re.search(r"\b(\d{6})\b", wait_mail(mailpit, email, before + 1)[-1]["Text"]).group(1)
+    status, answer = submit(c, "verification", answer, {"method": "code", "code": code})
+    if status != 200 or answer.get("state") != "passed_challenge":
+        fail(f"the code did not verify the address: {status} state={answer.get('state')} messages={answer.get('ui', {}).get('messages')} mails={len(mails(mailpit, email))}")
+    passed("a verification flow lives 45 minutes, and its emailed code verifies the address")
+
+    flow = start(c, "login")
+    status, answer = submit(c, "login", flow, {"method": "password", "identifier": email, "password": password})
+    if status != 200 or answer["session"]["authenticator_assurance_level"] != "aal1":
+        fail(f"the login after verification must give an AAL1 session: {status} {answer}")
+    cookie = [h for h in c.set_cookies if h.startswith("ory_kratos_session=")]
+    if len(cookie) != 1:
+        fail(f"the login set {len(cookie)} session cookies")
+    attrs = {a.strip().split("=", 1)[0].lower(): a.strip() for a in cookie[0].split(";")[1:]}
+    if "httponly" not in attrs or attrs.get("samesite", "").lower() != "samesite=lax" or "domain" in attrs:
+        fail(f"the session cookie must be HttpOnly, SameSite=Lax and host-only: {cookie[0]}")
+    passed("the first session is the login after verification: AAL1, its cookie HttpOnly, SameSite=Lax and host-only")
+
+    status, answer = c.call("GET", "/sessions/whoami")
+    if status != 200 or answer["authenticator_assurance_level"] != "aal1":
+        fail(f"whoami at AAL1 before TOTP answered {status} {answer}")
+    flow = start(c, "settings")
+    secret = next((n["attributes"]["text"]["text"] for n in flow["ui"]["nodes"]
+                   if n["attributes"].get("id") == "totp_secret_key"), None)
+    if secret is None:
+        fail("the settings flow offers no TOTP secret")
+    enrolled = step_after(0)
+    status, answer = submit(c, "settings", flow, {"method": "totp", "totp_code": totp(secret, enrolled)})
+    if status != 200 or answer.get("state") != "success":
+        fail(f"adding TOTP at AAL1 answered {status} {answer}")
+    status, answer = c.call("GET", "/sessions/whoami")
+    if status != 200 or answer["authenticator_assurance_level"] != "aal2":
+        fail(f"the session that enrolled TOTP must be AAL2: {status} {answer}")
+    passed("an AAL1 session with no second factor adds TOTP through the settings flow, which makes that session AAL2")
+
+    c = Client(kratos)
+    flow = start(c, "login")
+    status, answer = submit(c, "login", flow, {"method": "password", "identifier": email, "password": password})
+    step_up = answer.get("redirect_browser_to", "") if isinstance(answer, dict) else ""
+    if status != 422 or answer.get("error", {}).get("id") != "browser_location_change_required" \
+            or not step_up.endswith("/self-service/login/browser?aal=aal2") or not c.session_cookie():
+        fail(f"a password login after TOTP must leave an AAL1 session and send the browser to the AAL2 login: {status} {answer}")
+    for path in ("/sessions/whoami", "/self-service/settings/browser"):
+        status, answer = c.call("GET", path)
+        if status != 403 or answer.get("error", {}).get("id") != "session_aal2_required":
+            fail(f"{path} from an AAL1 session after TOTP must be 403 session_aal2_required: {status} {answer}")
+    passed("once TOTP is enrolled, a password login leaves an AAL1 session and sends the browser to the AAL2 login (422), and that session's whoami and settings flow answer 403 session_aal2_required")
+
+    flow = start(c, "login", "?aal=aal2")
+    status, answer = submit(c, "login", flow, {"method": "totp", "totp_code": wrong_code(secret)})
+    if status != 400 or 4000008 not in message_ids(answer):
+        fail(f"a wrong TOTP code must answer 400 with message 4000008: {status} {answer}")
+    passed("a wrong TOTP code answers 4000008")
+    step = step_after(enrolled)
+    flow = start(c, "login", "?aal=aal2")
+    status, answer = submit(c, "login", flow, {"method": "totp", "totp_code": totp(secret, step)})
+    if status != 200:
+        fail(f"the AAL2 login with TOTP answered {status} {answer}")
+    status, answer = c.call("GET", "/sessions/whoami")
+    if status != 200 or answer["authenticator_assurance_level"] != "aal2":
+        fail(f"after the TOTP login whoami must be AAL2: {status} {answer}")
+    passed("login with ?aal=aal2 and the TOTP code makes the session AAL2")
+
+    status, answer = c.call("GET", "/self-service/logout/browser")
+    if status != 200 or not answer.get("logout_token"):
+        fail(f"starting a logout answered {status} {answer}")
+    status, _ = c.call("GET", f"/self-service/logout?token={answer['logout_token']}")
+    if status != 204:
+        fail(f"the logout answered {status}")
+    status, _ = c.call("GET", "/sessions/whoami")
+    if status != 401:
+        fail(f"after logout whoami answered {status}")
+    passed("Kratos's logout flow ends the session")
+
+
+def admin_is_private(project, env, image):
+    probe = "timeout 5 bash -c 'echo > /dev/tcp/kratos/4434'"
+    reach = compose(project, env, "exec", "-T", "postgres", "bash", "-c", "getent hosts kratos", check=False)
+    if reach.returncode != 0:
+        fail(f"postgres cannot even resolve kratos, so the probe below would prove nothing: {reach.stderr}")
+    r = compose(project, env, "exec", "-T", "postgres", "bash", "-c", probe, check=False)
+    if r.returncode == 0:
+        fail("postgres, on Kratos's store network, opened Kratos's admin port")
+    member = subprocess.run(["docker", "run", "--rm", "--network", f"{project}_identity-admin", "--entrypoint", "bash", image,
+                             "-c", "timeout 5 bash -c 'echo > /dev/tcp/kratos-admin/4434'"], capture_output=True, text=True, timeout=120)
+    if member.returncode != 0:
+        fail(f"a container on identity-admin cannot open kratos-admin:4434, so the refusal above proves nothing: {member.stderr}")
+    passed("on identity-admin Kratos's admin port opens; from postgres, on Kratos's store network, it does not")
+
+
+def main():
+    for tool in ("docker", "openssl"):
+        if shutil.which(tool) is None:
+            fail(f"{tool} is required")
+    project = f"fbx-kratos-{os.getpid()}"
+    with tempfile.TemporaryDirectory() as tmp:
+        secrets_dir = Path(tmp) / "secrets"
+        subprocess.run([str(ROOT / "deploy" / "make-secrets.sh"), str(secrets_dir)], check=True, capture_output=True)
+        env = {**os.environ, "FBX_SECRETS": str(secrets_dir), "FBX_ENVIRONMENT": "local",
+               "FBX_UID": str(os.getuid()), "FBX_GID": str(os.getgid())}
+        config = stack_config(env)
+        check_pins(config)
+        try:
+            r = compose(project, env, "up", "-d", "--wait", "--quiet-pull", "kratos", "mailpit", check=False)
+            if r.returncode != 0:
+                logs = compose(project, env, "logs", "--no-color", "--tail", "60", check=False).stdout
+                fail(f"the identity stack did not come up: {r.stderr[-2000:]}\n{logs[-4000:]}")
+            kratos = f"http://127.0.0.1:{port(project, env, 'kratos', 4433)}"
+            mailpit = f"http://127.0.0.1:{port(project, env, 'mailpit', 8025)}"
+            for _ in range(120):
+                try:
+                    with urllib.request.urlopen(f"{kratos}/health/ready", timeout=5) as resp:
+                        if resp.status == 200:
+                            break
+                except OSError:
+                    pass
+                time.sleep(0.5)
+            else:
+                fail("Kratos was not ready in 60 s")
+            admin_is_private(project, env, config["services"]["postgres"]["image"])
+            flows(kratos, mailpit)
+        finally:
+            compose(project, env, "down", "-v", "--remove-orphans", "--timeout", "5", check=False)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,11 @@
+services:
+  kratos:
+    environment:
+      SERVE_PUBLIC_HOST: 0.0.0.0
+    networks:
+      default: {}
+    ports: !override
+      - "127.0.0.1::4433"
+  mailpit:
+    ports: !override
+      - "127.0.0.1::8025"
