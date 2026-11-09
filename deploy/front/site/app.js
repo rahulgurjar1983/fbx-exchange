@@ -418,8 +418,10 @@
   }
 
   async function readSession() {
+    const mine = s;
     for (let i = 0; i < 60; i += 1) {
       const r = await request("GET", "/v1/session");
+      if (s !== mine) return false;
       if (r.status === 200) {
         s.csrf = r.data.csrf;
         s.account = r.data.account;
