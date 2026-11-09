@@ -693,3 +693,57 @@ async fn a_settings_submission_with_no_session_reaches_nothing() {
     );
     assert!(admin.seen().is_empty());
 }
+
+#[tokio::test]
+async fn a_slow_kratos_answer_still_comes_back_and_a_silent_one_is_503_within_the_bound() {
+    let slow = Stub::start(Arc::new(|_| {
+        json_answer(StatusCode::OK, &json!({"id": "slow"}))
+    }))
+    .await;
+    let delayed = Router::new().fallback(|| async {
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        json_answer(StatusCode::OK, &json!({"id": "late"}))
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port");
+    let late = format!("http://{}", listener.local_addr().expect("an address"));
+    tokio::spawn(async move { axum::serve(listener, delayed).await.expect("serves") });
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+    let quiet = format!("http://{}", silent.local_addr().expect("an address"));
+    let admin = Stub::start(identity(&[])).await;
+    let front = Front::start(
+        &Stub {
+            seen: Arc::clone(&slow.seen),
+            url: late,
+        },
+        &admin,
+    )
+    .await;
+    let (status, _, body) = front.get("/auth/self-service/login/browser").await;
+    assert_eq!(status, StatusCode::OK, "a 3 s answer is within the bound");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).expect("JSON")["id"],
+        "late"
+    );
+    let front = Front::start(
+        &Stub {
+            seen: Arc::clone(&slow.seen),
+            url: quiet,
+        },
+        &admin,
+    )
+    .await;
+    let started = std::time::Instant::now();
+    let (status, _, body) = front.get("/auth/self-service/login/browser").await;
+    let took = started.elapsed();
+    assert_eq!(
+        (status, code(&body).as_str()),
+        (StatusCode::SERVICE_UNAVAILABLE, "unavailable")
+    );
+    assert!(
+        took >= fbx_budget::KRATOS_BOUND && took < fbx_budget::ANSWER_WAIT,
+        "a silent Kratos is answered after the bound and within the answer wait: {took:?}"
+    );
+    drop(silent);
+}
