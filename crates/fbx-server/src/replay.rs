@@ -327,3 +327,97 @@ fn request_of(book: &Book, r: &Record) -> Result<(Request, Option<Price>), Write
         _ => return Err(fail("a record the writer writes only inside a transaction")),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::replay;
+    use crate::book::{Book, Tx};
+    use crate::writer::Request;
+    use fbx_core::engine::{Place, Reply, TimeInForce};
+    use fbx_core::{AccountId, Lots, Price, Side};
+    use fbx_journal::{Body, Chain, Generation, Record, RecordedOutcome, UtcMicros};
+
+    fn no_trade_journal(with_order: bool) -> Vec<Record> {
+        let time = UtcMicros::new(1_793_836_800_000_000);
+        let (mut chain, launch) = Chain::launch(Generation::new(1), time, 1).expect("launch");
+        let listed = chain.append(time, None, Body::BookListed).expect("listing");
+        let mut records = vec![launch, listed];
+        let mut book = Book::new();
+        book.launched(time);
+        if with_order {
+            let account = AccountId::new(1);
+            for request in [
+                Request::OpenAccount(account),
+                Request::Faucet(account, 0),
+                Request::Place(Place {
+                    account,
+                    client_id: 1,
+                    side: Side::Buy,
+                    price: Price::new(10_000_000),
+                    lots: Lots::new(1),
+                    tif: TimeInForce::GoodTillCancelled,
+                }),
+            ] {
+                let mut tx = Tx::new(chain, time);
+                let answer = book
+                    .request(&mut tx, request, Some(Price::new(10_000_000)))
+                    .expect("request");
+                assert!(!matches!(answer.reply, Reply::Rejected(_)));
+                chain = tx.chain;
+                records.extend(tx.records);
+            }
+        }
+        let mut tx = Tx::new(chain, time);
+        book.seal(
+            &mut tx,
+            UtcMicros::new(time.get() + 60_000_000),
+            Some(Price::new(10_000_000)),
+        )
+        .expect("seal");
+        chain = tx.chain;
+        records.extend(tx.records);
+        let (outcome, fills) = book.compute().expect("compute");
+        assert_eq!(outcome, RecordedOutcome::NoTrade);
+        let mut tx = Tx::new(chain, time);
+        book.settle(&mut tx, outcome, fills.as_ref(), 0)
+            .expect("settle");
+        records.extend(tx.records);
+        records
+    }
+
+    #[test]
+    fn a_nonempty_batch_cannot_replay_a_no_trade_with_its_curve_removed() {
+        let mut records = no_trade_journal(true);
+        replay(&records).expect("the original journal replays");
+        let outcome = records
+            .iter_mut()
+            .find(|r| matches!(r.body, Body::Outcome { .. }))
+            .expect("outcome");
+        let Body::Outcome { curves, .. } = &mut outcome.body else {
+            unreachable!()
+        };
+        assert!(!curves.is_empty());
+        curves.clear();
+        outcome
+            .to_line()
+            .expect("the altered outcome is valid in isolation");
+        assert!(
+            replay(&records)
+                .expect_err("the sealed batch has a curve")
+                .is_replay()
+        );
+    }
+
+    #[test]
+    fn an_empty_batch_replays_a_no_trade_with_no_curve() {
+        let records = no_trade_journal(false);
+        let outcome = records
+            .iter()
+            .find(|r| matches!(r.body, Body::Outcome { .. }))
+            .expect("outcome");
+        assert!(
+            matches!(&outcome.body, Body::Outcome { outcome: RecordedOutcome::NoTrade, curves, .. } if curves.is_empty())
+        );
+        replay(&records).expect("the empty batch replays");
+    }
+}

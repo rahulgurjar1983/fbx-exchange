@@ -1554,7 +1554,7 @@ fn an_outcomes_fields_agree() {
         "\"curves\":[]",
         1,
     ))
-    .expect("an empty batch's no_trade with no curve point is taken");
+    .expect("a no_trade with no curve point parses without batch context");
     for (what, from, to) in [
         (
             "a no_trade with a price",
@@ -1574,5 +1574,79 @@ fn an_outcomes_fields_agree() {
     ] {
         assert!(no_trade.contains(from), "{what}: the vector has {from}");
         Record::parse_line(&no_trade.replacen(from, to, 1)).expect_err(what);
+    }
+}
+
+fn invalid_body_is_not_written(body: Body) {
+    let (mut chain, mut record) = Chain::launch(G1, UtcMicros::new(T0), 1).expect("launch");
+    record.body = body.clone();
+    let line = record.to_line();
+    let head = chain.head();
+    let appended = chain.append(UtcMicros::new(T0), None, body.clone());
+    assert!(line.is_err(), "invalid body encodes: {body:?}");
+    assert!(appended.is_err(), "invalid body appended: {body:?}");
+    assert_eq!(chain.head(), head);
+}
+
+#[test]
+fn invalid_typed_reject_names_are_not_written() {
+    use fbx_core::engine::{QueuedRequest, Reject};
+    let mut place = Record::parse_line(&line_of("order_rejected"))
+        .expect("place")
+        .body;
+    if let Body::OrderRejected { reason, .. } = &mut place {
+        *reason = Reject::UnknownOrder;
+    } else {
+        panic!("order rejection")
+    }
+    invalid_body_is_not_written(place);
+    let mut modify = Record::parse_line(&line_of("request_refused"))
+        .expect("modify")
+        .body;
+    if let Body::RequestRefused { reason, .. } = &mut modify {
+        *reason = Reject::AccountExists;
+    } else {
+        panic!("request refusal")
+    }
+    invalid_body_is_not_written(modify.clone());
+    if let Body::RequestRefused {
+        request, reason, ..
+    } = &mut modify
+    {
+        *request = QueuedRequest::Cancel;
+        *reason = Reject::ChangedByFill;
+    }
+    invalid_body_is_not_written(modify);
+}
+
+#[test]
+fn invalid_typed_outcomes_are_not_written() {
+    use fbx_core::{HoldReason, Lots};
+    use fbx_journal::RecordedOutcome;
+    let batch = Position::new(G1, 4);
+    let point = (Price::new(10_000_000), Lots::new(1), Lots::new(1));
+    for (outcome, curves) in [
+        (
+            RecordedOutcome::Clear {
+                price: point.0,
+                volume: Lots::new(0),
+            },
+            vec![point],
+        ),
+        (
+            RecordedOutcome::Clear {
+                price: point.0,
+                volume: Lots::new(1),
+            },
+            vec![],
+        ),
+        (RecordedOutcome::Hold(HoldReason::Collar), vec![point]),
+    ] {
+        invalid_body_is_not_written(Body::Outcome {
+            batch,
+            outcome,
+            curves,
+            clock_error_ns: 0,
+        });
     }
 }
