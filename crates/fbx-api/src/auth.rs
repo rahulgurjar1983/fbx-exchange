@@ -3,6 +3,7 @@
 //! It is the only way to Kratos's public API. It forwards only the routes the assurance table
 //! allows, and only JSON it has parsed and written again itself.
 
+use std::pin::Pin;
 use std::sync::Arc;
 
 use axum::Router;
@@ -31,6 +32,67 @@ pub struct Kratos {
     pub admin: reqwest::Url,
 }
 
+/// One request the proxy makes to Kratos.
+#[derive(Debug, Clone)]
+pub struct Call {
+    /// The request's method.
+    pub method: Method,
+    /// The whole URL, on Kratos's public or admin API.
+    pub url: reqwest::Url,
+    /// The client's cookies, joined into one header, if it sent any.
+    pub cookie: Option<HeaderValue>,
+    /// The JSON the proxy wrote again itself, if the call has a body.
+    pub body: Option<Vec<u8>>,
+}
+
+/// Kratos's whole answer to a [`Call`].
+#[derive(Debug, Clone)]
+pub struct Reply {
+    /// Its status.
+    pub status: StatusCode,
+    /// Its headers; the proxy passes on only the content type and cookies.
+    pub headers: HeaderMap,
+    /// Its whole body.
+    pub body: Bytes,
+}
+
+/// How the proxy reaches Kratos: over HTTP in the server, or in memory in a test, so the
+/// proxy's one bound over a request can be held under a paused clock, as
+/// [`crate::read_within_bound`] holds chrony's.
+pub trait Transport: Send + Sync + std::fmt::Debug {
+    /// Sends `call` and reads Kratos's whole answer; `None` if Kratos gave none.
+    fn send(&self, call: Call) -> Pin<Box<dyn Future<Output = Option<Reply>> + Send + '_>>;
+}
+
+#[derive(Debug)]
+struct Http(reqwest::Client);
+
+impl Transport for Http {
+    fn send(&self, call: Call) -> Pin<Box<dyn Future<Output = Option<Reply>> + Send + '_>> {
+        Box::pin(async move {
+            let mut req = self
+                .0
+                .request(call.method, call.url)
+                .header(header::ACCEPT, "application/json");
+            if let Some(c) = call.cookie {
+                req = req.header(header::COOKIE, c);
+            }
+            if let Some(b) = call.body {
+                req = req.header(header::CONTENT_TYPE, "application/json").body(b);
+            }
+            let answer = req.send().await.ok()?;
+            let status = answer.status();
+            let headers = answer.headers().clone();
+            let body = answer.bytes().await.ok()?;
+            Some(Reply {
+                status,
+                headers,
+                body,
+            })
+        })
+    }
+}
+
 /// The proxy: build it once, then serve [`Proxy::router`] beside the API.
 #[derive(Clone, Debug)]
 pub struct Proxy {
@@ -40,7 +102,7 @@ pub struct Proxy {
 #[derive(Debug)]
 struct Inner {
     kratos: Kratos,
-    client: reqwest::Client,
+    transport: Arc<dyn Transport>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,9 +155,15 @@ impl Proxy {
             .timeout(fbx_budget::KRATOS_BOUND)
             .build()
             .map_err(|e| ProxyError(format!("the Kratos client: {e}")))?;
-        Ok(Self {
-            inner: Arc::new(Inner { kratos, client }),
-        })
+        Ok(Self::with_transport(kratos, Arc::new(Http(client))))
+    }
+
+    /// Builds the proxy over `transport` instead of HTTP.
+    #[must_use]
+    pub fn with_transport(kratos: Kratos, transport: Arc<dyn Transport>) -> Self {
+        Self {
+            inner: Arc::new(Inner { kratos, transport }),
+        }
     }
 
     /// The `/auth/` routes; everything else under `/auth/` is 404 and reaches nothing.
@@ -259,13 +327,8 @@ fn relay(status: StatusCode, headers: &HeaderMap, body: Bytes) -> Response {
     r
 }
 
-async fn into_response(answer: reqwest::Response) -> Response {
-    let status = StatusCode::from_u16(answer.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-    let headers = answer.headers().clone();
-    match answer.bytes().await {
-        Ok(body) => relay(status, &headers, body),
-        Err(_unread) => unavailable().into_inner(),
-    }
+fn into_response(answer: Reply) -> Response {
+    relay(answer.status, &answer.headers, answer.body)
 }
 
 impl Inner {
@@ -276,21 +339,19 @@ impl Inner {
         target: &str,
         cookie: Option<&HeaderValue>,
         body: Option<Vec<u8>>,
-    ) -> Result<reqwest::Response, Halt> {
+    ) -> Result<Reply, Halt> {
         let url = base
             .join(target.trim_start_matches('/'))
             .map_err(|_unjoinable| not_found())?;
-        let mut req = self
-            .client
-            .request(method, url)
-            .header(header::ACCEPT, "application/json");
-        if let Some(c) = cookie {
-            req = req.header(header::COOKIE, c.clone());
-        }
-        if let Some(b) = body {
-            req = req.header(header::CONTENT_TYPE, "application/json").body(b);
-        }
-        req.send().await.map_err(|_unsent| unavailable())
+        self.transport
+            .send(Call {
+                method,
+                url,
+                cookie: cookie.cloned(),
+                body,
+            })
+            .await
+            .ok_or_else(unavailable)
     }
 
     async fn public(
@@ -299,33 +360,30 @@ impl Inner {
         target: &str,
         cookie: Option<&HeaderValue>,
         body: Option<Vec<u8>>,
-    ) -> Result<reqwest::Response, Halt> {
+    ) -> Result<Reply, Halt> {
         self.send(method, &self.kratos.public, target, cookie, body)
             .await
     }
 
-    async fn whoami(&self, cookie: Option<&HeaderValue>) -> Result<reqwest::Response, Halt> {
+    async fn whoami(&self, cookie: Option<&HeaderValue>) -> Result<Reply, Halt> {
         let answer = self
             .public(Method::GET, "/sessions/whoami", cookie, None)
             .await?;
-        if answer.status() != reqwest::StatusCode::FORBIDDEN {
+        if answer.status != StatusCode::FORBIDDEN {
             return Ok(answer);
         }
-        let headers = answer.headers().clone();
-        let body = answer.bytes().await.map_err(|_unread| unavailable())?;
-        if error_id(&body).as_deref() == Some("session_aal2_required") {
+        if error_id(&answer.body).as_deref() == Some("session_aal2_required") {
             return Err(Halt::new(self.step_up(cookie).await));
         }
-        Err(Halt::new(relay(StatusCode::FORBIDDEN, &headers, body)))
+        Err(Halt::new(into_response(answer)))
     }
 
     async fn session(&self, cookie: Option<&HeaderValue>) -> Result<Session, Halt> {
         let answer = self.whoami(cookie).await?;
-        if !answer.status().is_success() {
-            return Err(Halt::new(into_response(answer).await));
+        if !answer.status.is_success() {
+            return Err(Halt::new(into_response(answer)));
         }
-        let body = answer.bytes().await.map_err(|_unread| unavailable())?;
-        let v: Value = serde_json::from_slice(&body).map_err(|_unparsed| unavailable())?;
+        let v: Value = serde_json::from_slice(&answer.body).map_err(|_unparsed| unavailable())?;
         let id = v["identity"]["id"].as_str().unwrap_or_default().to_owned();
         let none = || halt(StatusCode::UNAUTHORIZED, "session", "no active session");
         if !is_uuid(&id) || v["active"] != Value::Bool(true) {
@@ -352,15 +410,12 @@ impl Inner {
             Err(r) => return r.into_inner(),
         };
         let cookies: Vec<HeaderValue> = answer
-            .headers()
+            .headers
             .get_all(header::SET_COOKIE)
             .iter()
             .cloned()
             .collect();
-        let Ok(body) = answer.bytes().await else {
-            return unavailable().into_inner();
-        };
-        let flow = serde_json::from_slice::<Value>(&body)
+        let flow = serde_json::from_slice::<Value>(&answer.body)
             .ok()
             .and_then(|v| v["id"].as_str().map(str::to_owned));
         let Some(flow) = flow else {
@@ -394,11 +449,10 @@ impl Inner {
                 None,
             )
             .await?;
-        if !answer.status().is_success() {
+        if !answer.status.is_success() {
             return Err(unavailable());
         }
-        let body = answer.bytes().await.map_err(|_unread| unavailable())?;
-        let v: Value = serde_json::from_slice(&body).map_err(|_unparsed| unavailable())?;
+        let v: Value = serde_json::from_slice(&answer.body).map_err(|_unparsed| unavailable())?;
         let map = v["credentials"].as_object().ok_or_else(unavailable)?;
         Ok(map.keys().cloned().collect())
     }
@@ -468,7 +522,7 @@ impl Inner {
         };
         match kind {
             Route::Flow | Route::Logout => {}
-            Route::Whoami => return Ok(into_response(self.whoami(cookie).await?).await),
+            Route::Whoami => return Ok(into_response(self.whoami(cookie).await?)),
             Route::SettingsRead => {
                 self.session(cookie).await?;
             }
@@ -489,7 +543,9 @@ impl Inner {
                 }
             }
         }
-        Ok(into_response(self.public(method, &target, cookie, form).await?).await)
+        Ok(into_response(
+            self.public(method, &target, cookie, form).await?,
+        ))
     }
 }
 
