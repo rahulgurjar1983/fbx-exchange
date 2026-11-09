@@ -9,10 +9,10 @@ use fbx_budget::{
     FEED_EVERY, FEED_FETCH_BOUND, HISTORY_PAGE_MAX, INSTALL_BOUND, INSTALL_LEASE, KRATOS_BOUND,
     LAST_CLEAR_AGE, LEASE_ACQUIRE_BOUND, LEASE_CONNECT_BOUND, LOOKUP_BOUND, MAX_LEASE,
     MAX_SEAL_INTERVAL, MIN_LEASE, MIN_SEAL_INTERVAL, Op, PATHS, QUOTE_AGE, QUOTE_AHEAD,
-    READING_MAX_AGE, RECORDS_OUTAGE, SAMPLE_EVERY, SESSION_BOUND, SIGNED_REQUEST_WINDOW,
-    SKIPS_PER_STEP, SNAPSHOT_EVERY, SNAPSHOT_RETRY, STATEMENT_BOUND, Step, TICK, TRUST_WAIT_LOG,
-    Threshold, WEDGED, WRITER_TRANSACTION_BOUND, bucket_attempt, bucket_call, op_bound, threshold,
-    worst_gap,
+    READING_MAX_AGE, RECORDS_OUTAGE, SAMPLE_EVERY, SESSION_BOUND, SIGN_IN_BOUND,
+    SIGNED_REQUEST_WINDOW, SKIPS_PER_STEP, SNAPSHOT_EVERY, SNAPSHOT_RETRY, STATEMENT_BOUND, Step,
+    TICK, TRUST_WAIT_LOG, Threshold, WEDGED, WRITER_TRANSACTION_BOUND, bucket_attempt, bucket_call,
+    op_bound, threshold, worst_gap,
 };
 
 const fn ms(n: u64) -> Duration {
@@ -60,6 +60,11 @@ fn the_clock_feed_and_io_timings_are_the_spec_values() {
     assert_eq!(STATEMENT_BOUND, ms(2_500));
     assert_eq!(LOOKUP_BOUND, ms(2_500));
     assert_eq!(KRATOS_BOUND, ms(5_000));
+    assert_eq!(SIGN_IN_BOUND, ms(6_000));
+    assert!(
+        KRATOS_BOUND < SIGN_IN_BOUND,
+        "whoami fits inside a session sign-in"
+    );
     assert!(
         KRATOS_BOUND < ANSWER_WAIT,
         "the proxy answers within the answer wait"
