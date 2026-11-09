@@ -31,11 +31,20 @@ FORCE_IDS = """
     return real(array);
   };
   const realFetch = window.fetch.bind(window);
-  window.__delayHistoryMs = 0;
+  window.__hold = null;
+  window.__gate = null;
+  window.__release = () => {};
+  window.__holdKind = (kind) => {
+    window.__hold = kind;
+    window.__gate = new Promise((done) => { window.__release = done; });
+  };
   window.fetch = async (...args) => {
+    const url = String(args[0]);
+    const method = ((args[1] && args[1].method) || "GET").toUpperCase();
+    const kind = url.includes("/v1/history") ? "history" : method !== "GET" ? "write" : null;
+    const gate = kind && window.__hold === kind ? window.__gate : null;
     const answer = await realFetch(...args);
-    const ms = window.__delayHistoryMs;
-    if (ms && String(args[0]).includes("/v1/history")) await new Promise((done) => setTimeout(done, ms));
+    if (gate) await gate;
     return answer;
   };
   window.__restored = null;
@@ -126,6 +135,12 @@ def mail_codes(to, count):
         with urllib.request.urlopen(f"{MAIL}/api/v1/search?query={q}", timeout=30) as r:
             found = sorted(json.loads(r.read())["messages"], key=lambda m: m["Created"])
         if len(found) >= count:
+            time.sleep(2)
+            with urllib.request.urlopen(f"{MAIL}/api/v1/search?query={q}", timeout=30) as r:
+                again = sorted(json.loads(r.read())["messages"], key=lambda m: m["Created"])
+            if len(again) != count:
+                fail(f"{to} got {len(again)} emails, not exactly {count}")
+            found = again
             codes = []
             for m in found:
                 with urllib.request.urlopen(f"{MAIL}/api/v1/message/{m['ID']}", timeout=30) as r:
@@ -503,21 +518,24 @@ def recovery_and_throttling(run, page, opened):
 
 def double_clicks(run, page):
     before = len([r for r in run.requests if r.method == "DELETE" and r.url == BASE + "/v1/orders"])
+    page.evaluate("window.__holdKind('write')")
     page.get_by_role("button", name="Cancel all").dblclick()
-    expect(status_line(page)).to_contain_text("cancelled")
+    expect(status_line(page)).to_contain_text("wait for your last request's answer")
     sent = len([r for r in run.requests if r.method == "DELETE" and r.url == BASE + "/v1/orders"]) - before
+    page.evaluate("window.__hold = null; window.__release()")
+    expect(status_line(page)).to_contain_text("cancelled")
     if sent != 1:
-        fail(f"a double click on Cancel all sent {sent} writes, not one")
+        fail(f"a double click on Cancel all sent {sent} writes while the first was unanswered, not one")
     passed("a double click on Cancel all sends one write: a write control waits for its answer")
 
 
 def stale_refresh(run, page):
-    page.evaluate("window.__delayHistoryMs = 4000")
+    page.evaluate("window.__holdKind('history')")
     with page.expect_request(HISTORY):
         pass
+    page.evaluate("window.__hold = null")
     page.get_by_role("button", name="Sign out").click()
     heading(page, "Sign in")
-    page.evaluate("window.__delayHistoryMs = 0")
     email = f"page-{secrets.token_hex(6)}@example.test"
     password = secrets.token_urlsafe(18)
     page.get_by_role("button", name="Create an account").click()
@@ -534,6 +552,7 @@ def stale_refresh(run, page):
     page.get_by_role("button", name="Enrol").click()
     heading(page, "Trading")
     expect(history_items(page, "Account opened")).to_have_count(1)
+    page.evaluate("window.__release()")
     for _ in range(2):
         with page.expect_response(HISTORY):
             pass
