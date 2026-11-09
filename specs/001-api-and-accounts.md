@@ -253,9 +253,12 @@ key-command flow until spec 2 deploys Kratos there. AWS comes with milestone 3.
      the new generation is announced to clients. A restart mid-recovery runs it again, and the
      `IS DISTINCT FROM` clause keeps it from touching a key already confirmed for this recovery.
      The start runs the sweep only when its generation began with a `region_loss_recovery`
-     record. A key the page makes is written with `suspended_for` set to the generation it is
-     made in, so it counts as confirmed for that generation and a restart mid-recovery leaves
-     it alone; a key `fbx-exchange key create` makes has none, as one made before a recovery.
+     record, and once per generation: the same statement records the generation in
+     `key_sweep` and suspends only if it was not recorded yet. A restart mid-recovery therefore
+     suspends nothing, and a key made after the sweep, by the page or by `fbx-exchange key
+     create`, is never swept for that generation. A confirm sets `active` only for a key
+     suspended for the current generation, so a confirm from before a later recovery changes
+     nothing.
    - **confirm** (AAL2 session, a key that is `suspended`; any other state is refused 409 `state`): `active`,
      with `suspended_for` set to the current generation, so the sweep run again for the same
      recovery leaves it alone (this part builds). A confirm after a later recovery is a fresh
