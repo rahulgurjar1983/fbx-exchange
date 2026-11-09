@@ -129,6 +129,7 @@ workspace "fbx-exchange" "A frequent batch auction exchange: matching, API, reco
         setup -> db "Creates the databases, roles and journal" "SQL"
         setup -> bucket "Creates the locked bucket and the exchange's user" "S3"
         identity -> db "Keeps identities and sessions in its own database" "SQL"
+        api -> identity "Proxies sign-up and sign-in under /auth/, and reads an identity's factors" "HTTP on identity-admin"
         identity -> mail "Sends verification codes, never links" "SMTP"
         operator -> setup "Runs once per shard" "Docker Compose"
         operator -> server "Watches health, the clock and the logs" "logs, /v1/markets"

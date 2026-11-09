@@ -2096,3 +2096,87 @@ async fn revoking_a_key_that_is_not_there_is_refused_by_name() {
         .get(0);
     assert_eq!(active, 1, "the other key is untouched");
 }
+
+async fn http_get(addr: SocketAddr, path: &str) -> Option<(u16, String)> {
+    let mut stream = tokio::net::TcpStream::connect(addr).await.ok()?;
+    stream
+        .write_all(
+            format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .ok()?;
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).await.ok()?;
+    let text = String::from_utf8_lossy(&answer).into_owned();
+    let status = text.split_whitespace().nth(1)?.parse().ok()?;
+    let body = text.split_once("\r\n\r\n").map(|(_, b)| b.to_owned())?;
+    Some((status, body))
+}
+
+async fn kratos_stub() -> String {
+    let app = Router::new().route(
+        "/sessions/whoami",
+        get(|| async {
+            (
+                axum::http::StatusCode::UNAUTHORIZED,
+                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                "{\"error\":{\"id\":\"session_inactive\",\"code\":401}}",
+            )
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port");
+    let url = format!("http://{}/", listener.local_addr().expect("an address"));
+    tokio::spawn(async move { axum::serve(listener, app).await.expect("the stub serves") });
+    url
+}
+
+#[tokio::test]
+async fn the_binary_serves_the_auth_proxy_only_when_kratos_is_set() {
+    let kratos = kratos_stub().await;
+    let mut x = exchange_with(
+        SYNCED,
+        &[
+            ("FBX_KRATOS_PUBLIC_URL", kratos.as_str()),
+            ("FBX_KRATOS_ADMIN_URL", kratos.as_str()),
+        ],
+    )
+    .await;
+    x.serving().await;
+    let (status, body) = http_get(x.addr, "/auth/sessions/whoami")
+        .await
+        .expect("an answer");
+    assert_eq!(status, 401, "{body}");
+    assert!(
+        body.contains("session_inactive"),
+        "Kratos's own answer: {body}"
+    );
+    let mut bare = exchange(SYNCED).await;
+    bare.serving().await;
+    let (status, _) = http_get(bare.addr, "/auth/sessions/whoami")
+        .await
+        .expect("an answer");
+    assert_eq!(status, 404, "without Kratos's URLs there is no /auth/");
+}
+
+#[tokio::test]
+async fn the_binary_needs_both_kratos_urls_and_each_must_be_a_url() {
+    for overrides in [
+        vec![("FBX_KRATOS_PUBLIC_URL", "http://127.0.0.1:1/")],
+        vec![("FBX_KRATOS_ADMIN_URL", "http://127.0.0.1:1/")],
+        vec![
+            ("FBX_KRATOS_PUBLIC_URL", "not a url"),
+            ("FBX_KRATOS_ADMIN_URL", "http://127.0.0.1:1/"),
+        ],
+        vec![
+            ("FBX_KRATOS_PUBLIC_URL", "http://127.0.0.1:1/"),
+            ("FBX_KRATOS_ADMIN_URL", "ftp://127.0.0.1:1/"),
+        ],
+    ] {
+        let mut x = exchange_with(SYNCED, &overrides).await;
+        let stderr = x.exit().await;
+        assert!(stderr.contains("FBX_KRATOS_"), "{overrides:?}: {stderr}");
+    }
+}

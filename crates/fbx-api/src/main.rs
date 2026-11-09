@@ -19,6 +19,10 @@
 //!   Coinbase's level-1 book), `FBX_FEED_CA` (a PEM file to trust instead of the system's
 //!   authorities), `FBX_CHRONYC` (default `chronyc`) and `FBX_S3_PATH_STYLE` (`1` for
 //!   path-style bucket addresses, `0` otherwise).
+//! - Optional, both or neither: `FBX_KRATOS_PUBLIC_URL` and `FBX_KRATOS_ADMIN_URL`, Kratos's
+//!   public and admin APIs (`http` or `https`). With them the server serves the `/auth/` proxy
+//!   in front of Kratos (spec 1 part 2, "Identity: Ory Kratos"); without them it has no
+//!   `/auth/` routes.
 //!
 //! A setting that is set but empty, or not Unicode, is refused. `FBX_GENERATION` is refused:
 //! a launch draws its own random generation (spec 1 Records 2). A database that does not answer
@@ -72,6 +76,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aws_sdk_s3::config::BehaviorVersion;
+use fbx_api::auth::{Kratos, Proxy};
 use fbx_api::http::{App, AppConfig, TrustedHop};
 use fbx_api::keys::{Keys, MasterKey, Scope};
 use fbx_api::signing::hex;
@@ -136,6 +141,7 @@ struct Settings {
     feed_ca: Option<Vec<u8>>,
     chronyc: String,
     path_style: bool,
+    kratos: Option<Kratos>,
 }
 
 fn setting(name: &str) -> Result<Option<String>, String> {
@@ -181,6 +187,37 @@ fn lease_ms(value: &str) -> Result<u64, String> {
         ));
     }
     Ok(ms)
+}
+
+fn kratos_url(name: &str, value: &str) -> Result<reqwest::Url, String> {
+    let with_slash = if value.ends_with('/') {
+        value.to_owned()
+    } else {
+        format!("{value}/")
+    };
+    let url =
+        reqwest::Url::parse(&with_slash).map_err(|_e| format!("{name} is not a URL: {value:?}"))?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return Err(format!("{name} must be an http or https URL: {value:?}"));
+    }
+    Ok(url)
+}
+
+fn kratos() -> Result<Option<Kratos>, String> {
+    match (
+        setting("FBX_KRATOS_PUBLIC_URL")?,
+        setting("FBX_KRATOS_ADMIN_URL")?,
+    ) {
+        (None, None) => Ok(None),
+        (Some(public), Some(admin)) => Ok(Some(Kratos {
+            public: kratos_url("FBX_KRATOS_PUBLIC_URL", &public)?,
+            admin: kratos_url("FBX_KRATOS_ADMIN_URL", &admin)?,
+        })),
+        _ => Err(
+            "FBX_KRATOS_PUBLIC_URL and FBX_KRATOS_ADMIN_URL are set together or not at all"
+                .to_owned(),
+        ),
+    }
 }
 
 fn environment() -> Result<String, String> {
@@ -265,6 +302,7 @@ impl Settings {
             feed_ca,
             chronyc: optional("FBX_CHRONYC", "chronyc")?,
             path_style: flag("FBX_S3_PATH_STYLE")?,
+            kratos: kratos()?,
         })
     }
 }
@@ -789,10 +827,14 @@ async fn run() -> Result<(), String> {
             faucet: s.faucet,
         },
     );
+    let mut routes = app.router();
+    if let Some(kratos) = s.kratos {
+        let proxy = Proxy::new(kratos).map_err(|e| format!("FBX_KRATOS_PUBLIC_URL: {e}"))?;
+        routes = routes.merge(proxy.router());
+    }
     let serving = axum::serve(
         listener,
-        app.router()
-            .into_make_service_with_connect_info::<SocketAddr>(),
+        routes.into_make_service_with_connect_info::<SocketAddr>(),
     );
     tokio::select! {
         served = serving => served.map_err(|e| format!("serving: {e}")),

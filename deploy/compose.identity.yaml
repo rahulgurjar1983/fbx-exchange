@@ -94,6 +94,11 @@ services:
     restart: unless-stopped
 
   exchange:
+    environment:
+      FBX_KRATOS_PUBLIC_URL: http://kratos-admin:4433/
+      FBX_KRATOS_ADMIN_URL: http://kratos-admin:4434/
+    depends_on:
+      kratos: { condition: service_started }
     networks:
       default: {}
       clock: {}
