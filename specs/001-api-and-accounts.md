@@ -126,7 +126,10 @@ key-command flow until spec 2 deploys Kratos there. AWS comes with milestone 3.
    can read it. Every `/v1` request authenticated by the cookie that changes anything must
    carry it as `X-CSRF-Token` and an `Origin` equal to the page's origin, else 403 `csrf`. A
    new session has a new id and so a new token. The CSRF key rotates by keeping the old key
-   valid for one day.
+   valid for one day. A request signed in by a session meets the per-address bucket before
+   Kratos is asked, and `whoami` with a first session's account opening share one bound,
+   `SIGN_IN_BOUND` (6 s); a request whose account is still opening when it runs out, or whose
+   open cannot be written yet, is answered 503 `opening`.
 5. **Transport.** Everything is TLS except on one machine, where `fbx-api` listens only on the
    loopback interface, `serve.public.base_url` is `http://<host>/auth/`, Kratos runs with
    `--dev`, and so the cookie has no `Secure`. `fbx-api` refuses to start with plain HTTP on any
@@ -436,8 +439,9 @@ names it, and `message`. The reject names are `no_reference`, `collar`, `too_lar
    that is not the operation's shape, or a missing query field), `range` (400); `header`,
    `generation`, `timestamp`, `key`, `signature`, `nonce`, `session` (a request signed in by a
    cookie whose Kratos session is missing, inactive or unverified) (401); `scope`, `address`, `aal`
-   (an AAL2 step-up answer also carries `flow`, the AAL2 login flow id, and Kratos's
-   `Set-Cookie` from that flow), `csrf`, `environment` (key creation in production) (403);
+   (under `/auth/` a step-up answer also carries `flow`, the AAL2 login flow id, and Kratos's
+   `Set-Cookie` from that flow; under `/v1` it carries neither, and the page steps up through
+   `/auth/`), `csrf`, `environment` (key creation in production) (403);
    `not_found` (404); `off_chain`, `state` (a key confirmed that is not `suspended`) (409); `rate` (429); `records_unavailable`,
    `records_unavailable_pending`, `opening`, `resuming` (the writer is still journaling the
    scheduled times it missed), `clock`, `stopped` (the writer has lost its lease and stopped), `unavailable` (503).
