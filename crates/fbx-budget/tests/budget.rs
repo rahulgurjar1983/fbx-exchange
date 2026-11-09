@@ -61,6 +61,11 @@ fn the_clock_feed_and_io_timings_are_the_spec_values() {
     assert_eq!(LOOKUP_BOUND, ms(2_500));
     assert_eq!(KRATOS_BOUND, ms(5_000));
     assert_eq!(SIGN_IN_BOUND, ms(6_000));
+    assert_eq!(
+        CSRF_PREVIOUS_FOR,
+        ms(86_400_000),
+        "the old CSRF key holds a day"
+    );
     assert!(
         KRATOS_BOUND < SIGN_IN_BOUND,
         "whoami fits inside a session sign-in"
