@@ -30,6 +30,16 @@ FORCE_IDS = """
     }
     return real(array);
   };
+  const realFetch = window.fetch.bind(window);
+  window.__delayHistoryMs = 0;
+  window.fetch = async (...args) => {
+    const answer = await realFetch(...args);
+    const ms = window.__delayHistoryMs;
+    if (ms && String(args[0]).includes("/v1/history")) await new Promise((done) => setTimeout(done, ms));
+    return answer;
+  };
+  window.__restored = null;
+  window.addEventListener("pageshow", (e) => { window.__restored = e.persisted; });
 })();
 """
 SCRIPT = "<img src=x onerror=window.__pwned=1>"
@@ -288,9 +298,10 @@ def main_flow(run):
     heading(page, "Sign in")
     if page.get_by_text("USDT available").count():
         fail("after sign out the back button shows account data")
+    restored = page.evaluate("window.__restored")
     sign_in(page, email, password)
     step = second_factor(page, secret, step)
-    passed("sign out ends the session (the page shows Sign in, /v1/balance is 401, and going back to a Trading page left before the sign out shows Sign in, no account data); password and TOTP sign in again")
+    passed(f"sign out ends the session (the page shows Sign in, /v1/balance is 401, and going back to a Trading page left before the sign out shows Sign in, no account data; restored from the back-forward cache: {'yes' if restored else 'no, reloaded'}); password and TOTP sign in again")
 
     page.get_by_role("button", name="Claim faucet").click()
     expect(page.get_by_label("USDT available")).to_have_text("10000.000000")
@@ -488,6 +499,48 @@ def recovery_and_throttling(run, page, opened):
     expect(page.locator("#connection")).not_to_contain_text("too many requests")
     page.unroute(HISTORY)
     passed("a 429 on history doubles the polling interval each time (2 s, then 4 s) until a whole refresh succeeds")
+
+
+def double_clicks(run, page):
+    before = len([r for r in run.requests if r.method == "DELETE" and r.url == BASE + "/v1/orders"])
+    page.get_by_role("button", name="Cancel all").dblclick()
+    expect(status_line(page)).to_contain_text("cancelled")
+    sent = len([r for r in run.requests if r.method == "DELETE" and r.url == BASE + "/v1/orders"]) - before
+    if sent != 1:
+        fail(f"a double click on Cancel all sent {sent} writes, not one")
+    passed("a double click on Cancel all sends one write: a write control waits for its answer")
+
+
+def stale_refresh(run, page):
+    page.evaluate("window.__delayHistoryMs = 4000")
+    with page.expect_request(HISTORY):
+        pass
+    page.get_by_role("button", name="Sign out").click()
+    heading(page, "Sign in")
+    page.evaluate("window.__delayHistoryMs = 0")
+    email = f"page-{secrets.token_hex(6)}@example.test"
+    password = secrets.token_urlsafe(18)
+    page.get_by_role("button", name="Create an account").click()
+    heading(page, "Sign up")
+    page.get_by_label("Email").fill(email)
+    page.get_by_label("Password").fill(password)
+    page.get_by_role("button", name="Sign up").click()
+    heading(page, "Verify your email")
+    verify(page, mail_codes(email, 1)[-1])
+    sign_in(page, email, password)
+    heading(page, "Second factor")
+    secret = page.get_by_label("Authenticator secret").inner_text().strip()
+    page.get_by_label("Code").fill(totp(secret, step_after(0)))
+    page.get_by_role("button", name="Enrol").click()
+    heading(page, "Trading")
+    expect(history_items(page, "Account opened")).to_have_count(1)
+    for _ in range(2):
+        with page.expect_response(HISTORY):
+            pass
+    for text in ("Fill of order", "Faucet credit", "Order accepted"):
+        if history_items(page, text).count():
+            fail(f"after one account signed out and another signed in, the page shows the first account's \"{text}\" records")
+    passed("a history read still in flight at sign-out is dropped: the next account to sign in on the page sees only its own records")
 
 
 def refusals(run, page):
@@ -728,6 +781,8 @@ def main():
         csrf(run, page)
         history_markup(run, page)
         amounts(page)
+        double_clicks(run, page)
+        stale_refresh(run, page)
         ctx.close()
         step = failures(run, email, password, secret, step)
         fallback_verification(run)
