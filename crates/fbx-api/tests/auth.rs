@@ -8,7 +8,7 @@ use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
-use fbx_api::auth::{Call, Holdings, Kratos, Proxy, Reply, Transport};
+use fbx_api::auth::{Call, Holdings, Kratos, Limits, Proxy, Reply, Transport};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -109,7 +109,9 @@ impl Front {
             .await
             .expect("a port");
         let url = format!("http://{}", listener.local_addr().expect("an address"));
-        let app = proxy.router();
+        let app = proxy
+            .router()
+            .into_make_service_with_connect_info::<std::net::SocketAddr>();
         tokio::spawn(async move { axum::serve(listener, app).await.expect("the proxy serves") });
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -383,7 +385,11 @@ async fn sign_up_and_sign_in_flows_pass_without_a_session_and_make_no_other_call
             (
                 Method::POST,
                 format!("/self-service/{kind}?flow=f-1"),
-                "{\"method\":\"password\"}",
+                if kind == "login" {
+                    "{\"method\":\"password\",\"identifier\":\"a@x.test\",\"password\":\"p\"}"
+                } else {
+                    "{\"method\":\"password\"}"
+                },
             ),
         ] {
             let headers: &[(&str, &str)] = if method == Method::POST {
@@ -1085,6 +1091,7 @@ async fn in_memory(
         },
         Arc::new(Held(false)),
         kratos,
+        Limits::default(),
     );
     let started = tokio::time::Instant::now();
     let answer = tokio::time::timeout(
