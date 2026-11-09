@@ -140,13 +140,15 @@ def settled_mail(admin, mailpit, to, count):
         for status in ("queued", "processing"):
             with urllib.request.urlopen(f"{admin}/admin/courier/messages?status={status}", timeout=30) as r:
                 pending += json.loads(r.read())
-        if not pending:
+        got = mails(mailpit, to) if not pending else []
+        if not pending and len(got) >= count:
+            time.sleep(1)
             got = mails(mailpit, to)
             if len(got) != count:
                 fail(f"with Kratos's courier queue empty, {to} has {len(got)} email(s), not exactly {count}")
             return got
         time.sleep(0.5)
-    fail("Kratos's courier queue did not empty within 60 s")
+    fail(f"{to} did not get {count} email(s) with Kratos's courier queue empty within 60 s")
 
 
 def stack_config(env):
@@ -172,6 +174,12 @@ def check_pins(config):
     for name in ("kratos", "kratos-migrate"):
         if services[name]["image"] != KRATOS:
             fail(f"{name} runs {services[name]['image']}, not the spec's {KRATOS}")
+    mail_networks = sorted(services["mailpit"].get("networks") or {})
+    if mail_networks != ["identity-store", "mail"]:
+        fail(f"Mailpit joins {mail_networks}, not exactly identity-store and mail")
+    sharing = sorted(n for n, s in services.items() if n != "mailpit" and "mail" in (s.get("networks") or {}))
+    if sharing:
+        fail(f"{sharing} share Mailpit's own network, where the verification codes are read")
     if services["mailpit"]["image"] != MAILPIT:
         fail(f"mailpit runs {services['mailpit']['image']}, not {MAILPIT}")
     kratos_networks = sorted(services["kratos"].get("networks") or {})
@@ -242,7 +250,9 @@ def flows(kratos, admin, mailpit, restart):
              if c.get("action") == "show_verification_ui" and c.get("flow", {}).get("verifiable_address") == email]
     if status != 403 or error.get("id") != "session_verified_address_required" or not later or unverified.session_cookie():
         fail(f"a login before verification must be 403 session_verified_address_required with a continue_with verification flow for that address, and no session: {status} {answer}")
-    settled_mail(admin, mailpit, email, 2)
+    codes = [re.findall(r"\b(\d{6})\b", m.get("Text", "")) for m in settled_mail(admin, mailpit, email, 2)]
+    if [len(c) for c in codes] != [1, 1] or codes[0] == codes[1]:
+        fail(f"the refused login's email must carry one new code, not the registration's: {codes}")
     passed("a login before the address is verified gets 403 session_verified_address_required, a verification flow for that address to continue with, a fresh code email, and no session")
 
     answers = []
@@ -370,6 +380,16 @@ def kratos_database_is_private(project, env):
     if r.returncode != 0 or r.stdout.split() != ["kratos|kratos"]:
         fail(f"CONNECT and TEMPORARY on the kratos database must be the kratos role's alone among non-superusers: {r.stdout!r} {r.stderr!r}")
     passed("of every non-superuser role, a fresh one included, only kratos may connect to or make temporary objects in the kratos database")
+    plant = compose(project, env, "exec", "-T", "postgres", "psql", "-q", "-U", "postgres", "-v", "ON_ERROR_STOP=1", "-c",
+                    "CREATE ROLE fbx_planted; GRANT CONNECT ON DATABASE kratos TO fbx_planted;", check=False)
+    if plant.returncode != 0:
+        fail(f"could not plant a grant: {plant.stderr}")
+    rerun = compose(project, env, "run", "--rm", "-T", "kratos-database", check=False, timeout=300)
+    compose(project, env, "exec", "-T", "postgres", "psql", "-q", "-U", "postgres", "-c",
+            "REVOKE ALL ON DATABASE kratos FROM fbx_planted; DROP ROLE fbx_planted;", check=False)
+    if rerun.returncode == 0 or "fbx_planted" not in rerun.stderr + rerun.stdout:
+        fail(f"a rerun of kratos-database must fail, naming a role granted rights on kratos: {rerun.returncode} {rerun.stderr[-1000:]}")
+    passed("a rerun of the Kratos database setup refuses a role granted rights on the kratos database, naming it")
 
 
 def ports_are_private(project, env, image):
