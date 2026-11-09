@@ -894,3 +894,82 @@ async fn every_cookie_header_reaches_kratos() {
         "ory_kratos_session=abc; csrf_token_x=t"
     );
 }
+
+#[tokio::test]
+async fn no_second_factor_is_removed_until_spec_3_and_aal1_carries_no_unlink_at_all() {
+    let unlink = json!({"method": "totp", "totp_unlink": true, "csrf_token": "t"});
+    for creds in [
+        &["password", "totp", "webauthn"][..],
+        &["password", "totp", "passkey"][..],
+    ] {
+        let held: &'static [&'static str] = if creds.contains(&"webauthn") {
+            &["password", "totp", "webauthn"]
+        } else {
+            &["password", "totp", "passkey"]
+        };
+        let (status, code, sent) = settings("aal2", held, unlink.clone()).await;
+        assert_eq!(
+            (status, code.as_str(), sent.len()),
+            (StatusCode::FORBIDDEN, "aal", 0),
+            "{held:?}"
+        );
+    }
+    for value in [json!(false), Value::Null] {
+        let body = json!({"method": "totp", "totp_code": "123456", "totp_unlink": value, "csrf_token": "t"});
+        let (status, code, sent) = settings("aal1", &["password"], body.clone()).await;
+        assert_eq!(
+            (status, code.as_str(), sent.len()),
+            (StatusCode::FORBIDDEN, "aal", 0),
+            "{body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_settings_submission_reaches_kratos_with_its_flow_alone() {
+    let public = Stub::start(whoami("aal2")).await;
+    let admin = Stub::start(identity(&["password", "totp"])).await;
+    let front = Front::start(&public, &admin).await;
+    let (status, _, _) = front
+        .post_json(
+            "/auth/self-service/settings?flow=s-1&return_to=https%3A%2F%2Felsewhere.example&method=oidc",
+            "{\"method\":\"password\",\"password\":\"new\",\"csrf_token\":\"t\"}",
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let posted: Vec<String> = public
+        .targets()
+        .into_iter()
+        .filter(|t| t.starts_with("POST "))
+        .collect();
+    assert_eq!(posted, [SUBMITTED]);
+    let (status, _, _) = front
+        .post_json(
+            "/auth/self-service/settings?return_to=x",
+            "{\"method\":\"password\",\"password\":\"new\"}",
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "a settings submission names its flow"
+    );
+}
+
+#[tokio::test]
+async fn the_bare_auth_paths_are_the_proxy_own_404() {
+    let public = Stub::start(ok_flow()).await;
+    let admin = Stub::start(identity(&[])).await;
+    let front = Front::start(&public, &admin).await;
+    for path in ["/auth", "/auth/"] {
+        let (status, headers, _) = front.get(path).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+        assert_eq!(
+            headers
+                .get(header::CACHE_CONTROL)
+                .map(axum::http::HeaderValue::as_bytes),
+            Some(&b"no-store"[..]),
+            "{path}"
+        );
+    }
+}
