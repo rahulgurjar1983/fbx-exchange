@@ -50,8 +50,9 @@ grep -a -q "vcs.revision=$minio_commit" "$minio_bin" \
   || { echo "$minio_bin was not built from MinIO commit $minio_commit (crates/fbx-io/README.md)" >&2; exit 1; }
 
 stop_pg
-docker run -d --name "$pg" --label "fbx.test-env.root=$root" --tmpfs /var/lib/postgresql/data:rw,size=4g \
-  -e POSTGRES_PASSWORD=fbxtest -p 127.0.0.1::5432 postgres:17.6@sha256:00bc86618629af00d2937fdc5a5d63db3ff8450acf52f0636ec813c7f4902929 >/dev/null
+docker run -d --name "$pg" --label "fbx.test-env.root=$root" \
+  -e POSTGRES_PASSWORD=fbxtest -p 127.0.0.1::5432 postgres:17.6@sha256:00bc86618629af00d2937fdc5a5d63db3ff8450acf52f0636ec813c7f4902929 \
+  -c fsync=off -c synchronous_commit=off -c full_page_writes=off >/dev/null
 pg_port="$(docker port "$pg" 5432/tcp | sed -n 's|^127\.0\.0\.1:\([0-9]*\)$|\1|p' | head -n 1)"
 [ -n "$pg_port" ] || { echo "docker gave $pg no port on 127.0.0.1" >&2; exit 1; }
 
