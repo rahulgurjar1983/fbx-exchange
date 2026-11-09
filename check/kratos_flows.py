@@ -320,26 +320,32 @@ def flows(kratos, admin, mailpit, restart):
     if status != 422 or answer.get("error", {}).get("id") != "browser_location_change_required" \
             or not step_up.endswith("/self-service/login/browser?aal=aal2") or not c.session_cookie():
         fail(f"a password login after TOTP must leave an AAL1 session and send the browser to the AAL2 login: {status} {answer}")
+    step_ups = []
     for path in ("/sessions/whoami", "/self-service/settings/browser"):
         status, answer = c.call("GET", path)
-        if status != 403 or answer.get("error", {}).get("id") != "session_aal2_required":
-            fail(f"{path} from an AAL1 session after TOTP must be 403 session_aal2_required: {status} {answer}")
-    passed("once TOTP is enrolled, a password login leaves an AAL1 session and sends the browser to the AAL2 login (422), and that session's whoami and settings flow answer 403 session_aal2_required")
+        if status != 403 or answer.get("code") != "aal" or not answer.get("flow"):
+            fail(f"{path} from an AAL1 session after TOTP must be the proxy's 403 aal with an AAL2 login flow: {status} {answer}")
+        if not any(h.startswith("csrf_token") for h in c.set_cookies):
+            fail(f"{path}'s step-up answer must carry that flow's CSRF cookie: {c.set_cookies}")
+        step_ups.append(answer["flow"])
+    passed("once TOTP is enrolled, a password login leaves an AAL1 session and sends the browser to the AAL2 login (422), and that session's whoami and settings flow answer the proxy's 403 aal with an AAL2 login flow and its cookie")
 
-    flow = start(c, "login", "?aal=aal2")
+    status, flow = c.call("GET", f"/self-service/login/flows?id={step_ups[-1]}")
+    if status != 200 or flow.get("requested_aal") != "aal2":
+        fail(f"the step-up's flow must be an AAL2 login flow: {status} {flow}")
     status, answer = submit(c, "login", flow, {"method": "totp", "totp_code": wrong_code(secret)})
     if status != 400 or 4000008 not in message_ids(answer):
         fail(f"a wrong TOTP code must answer 400 with message 4000008: {status} {answer}")
     passed("a wrong TOTP code answers 4000008")
     step = step_after(enrolled)
-    flow = start(c, "login", "?aal=aal2")
+    status, flow = c.call("GET", f"/self-service/login/flows?id={step_ups[-1]}")
     status, answer = submit(c, "login", flow, {"method": "totp", "totp_code": totp(secret, step)})
     if status != 200:
         fail(f"the AAL2 login with TOTP answered {status} {answer}")
     status, answer = c.call("GET", "/sessions/whoami")
     if status != 200 or answer["authenticator_assurance_level"] != "aal2":
         fail(f"after the TOTP login whoami must be AAL2: {status} {answer}")
-    passed("login with ?aal=aal2 and the TOTP code makes the session AAL2")
+    passed("the step-up's own AAL2 login flow, completed with the TOTP code, makes the session AAL2")
 
     restart()
     status, answer = c.call("GET", "/sessions/whoami")
