@@ -1,8 +1,8 @@
 # Spec 1i: the sign-in limits on the `/auth/` proxy
 
-Status: draft 4, 2026-11-10, for issue #66, after three Codex rounds (round 1: 10 findings, 8
+Status: draft 5, 2026-11-10, for issue #66, after four Codex rounds (round 1: 10 findings, 8
 taken, 2 answered below; round 2: 6 findings, all taken, the design made fail-closed; round 3:
-1 finding, taken). It builds what spec 1 part 2 already decided ("Limits", the address unit and
+1 finding, taken; round 4: 2, taken). It builds what spec 1 part 2 already decided ("Limits", the address unit and
 "Before sign-in"; "Done when" 6), and pins how the proxy learns the identity behind a TOTP step,
 which spec 1 part 2 assumed Kratos would say. No market rule changes.
 
@@ -79,8 +79,9 @@ and advances.
     answer: 503 `unavailable`, and the client signs in again. These are the only answers that
     cause an admin call, so a failed sign-in makes none, for an email that exists and one that
     does not alike (spec 1 part 2, "Done when" 6).
-  - The TOTP failure that brings an identity to 5 marks it **locked out**, and Kratos's 400 goes
-    back at once. Ending its sessions (`DELETE /admin/identities/{id}/sessions`) runs apart from
+  - The TOTP failure that brings an identity to 5, whether Kratos's 4000008 or a call with no
+    answer, marks it **locked out**: its reserved pending slot becomes the lockout in the same
+    step, and Kratos's answer (or 503 `unavailable`) goes back at once. Ending its sessions (`DELETE /admin/identities/{id}/sessions`) runs apart from
     the request: tried at once, then every `KRATOS_BOUND` until Kratos answers 204; only then does
     the lockout end. Until then every TOTP submission for that identity is refused, however long
     that takes and whatever happens to the failure count meanwhile.
@@ -101,7 +102,8 @@ constant added to `crates/fbx-budget`.
   failures, its in-flight count and its expiry. A key with an unexpired failure or a submission
   in flight is never evicted. When the table holds no expired key to replace, a submission for a
   new key is 429 `rate` and reaches nothing: the table fails closed. Filling it takes 100,000
-  failed sign-ins inside one minute, against the address limits.
+  keys with a failure in the last minute or a submission in flight, past the address limits; the
+  refusals last as long as the flood keeps it full.
 - **Address buckets:** per unit and per wide unit, at most 100,000 of each, idle ones swept, as
   `peers`.
 - **Remembered identities:** 100,000 cookie keys, each kept for the Kratos session's lifespan,
@@ -112,9 +114,11 @@ constant added to `crates/fbx-budget`.
 - **Lockouts pending:** at most 10,000 slots, each an identity whose sessions are still to be
   ended or a TOTP submission in flight. Every TOTP submission takes a slot before it is
   forwarded; the slot becomes that identity's lockout if the answer locks it out, and is freed
-  otherwise. With no free slot, a TOTP submission is 429 `rate`: the table fails closed, which
-  only an admin API outage during thousands of lockouts can cause, and no lockout is ever
-  dropped.
+  otherwise. With no free slot, a TOTP submission is 429 `rate`: the table fails closed and no
+  lockout is ever dropped. It fills either through an admin API outage during thousands of
+  lockouts, or with Kratos healthy through 10,000 TOTP submissions in flight at once; since a
+  key admits at most 5 in flight and each needs a remembered session, that takes 2,000
+  identities with verified email addresses and correct passwords, past the address limits.
 - After a restart the tables are empty: a lockout whose delete had not yet succeeded is lost, and
   so is every remembered identity, so every AAL1 session waiting for its TOTP step signs in again
   with its password (401 `session`). A restart is the operator's act, not a client's.
@@ -141,10 +145,10 @@ All against an in-memory Kratos under a paused clock, except the last.
    (its whoami is 401 after); the sixth TOTP submission is 429 and reaches nothing. With the
    delete failing, it is retried every `KRATOS_BOUND` until it succeeds, past the failures'
    expiry, and every TOTP submission for that identity meanwhile is 429, even after the failures
-   expire. The proxy's only admin calls are the lookup and the delete. With the pending table
+   expire. A fifth TOTP call that Kratos never answers locks the identity out the same way. The proxy's only admin calls are the lookup and the delete. With the pending table
    full, every TOTP submission is 429; with one slot left and two TOTP submissions for two
    identities at once, the second is 429, and when the first ends without a lockout its slot is
-   free again.
+   free again. A full failure table made only of submissions in flight refuses a new key too.
 5. A TOTP submission with a cookie the proxy remembers no identity for is 401 `session` and
    reaches nothing. A session made by a 200 password login before TOTP was enrolled keeps its
    remembered identity for a later TOTP step, and a cookie remembered 23 hours ago still keeps
@@ -169,11 +173,15 @@ All against an in-memory Kratos under a paused clock, except the last.
 
 ## Open
 
-- Decision for Rahul, recommended: the failure table fails closed (100,000 keys; a full table
-  refuses new keys for up to a minute) where spec 1 part 2 said 10,000 keys evicting the least
-  recently failed. Eviction lets an attacker push a targeted key out by flooding fresh failures
-  and guess again before its minute ends; refusal turns the same flood into a sign-in outage of
-  at most a minute, which needs 100,000 failed sign-ins a minute past the address limits.
+- Decision for Rahul, recommended: the tables fail closed. The failure table (100,000 keys)
+  refuses new keys while it is full, where spec 1 part 2 said 10,000 keys evicting the least
+  recently failed; submissions in flight count against a key's 5 and hold its entry; a call
+  Kratos never answers counts as a failure; and the pending-lockout table refuses TOTP
+  submissions while full. Eviction or not counting would let an attacker push a targeted key out,
+  or hold guesses open, and guess more than 5 a minute. The cost is availability: a flood of
+  100,000 keys, kept up, refuses every new sign-in for as long as it lasts; 2,000 attacker-owned
+  verified accounts submitting TOTP together refuse every TOTP step meanwhile; a Kratos that stops
+  answering costs a user one counted failure per lost call.
 
 - Decision for Rahul, recommended: the proxy learns the identity at the password step (from a
   200's session, or by one admin lookup on a 422), because Kratos names no identity at the TOTP
