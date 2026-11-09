@@ -212,8 +212,7 @@ impl Keys {
         scope: Scope,
         ranges: &[IpNet],
     ) -> Result<([u8; 16], [u8; 32]), KeyError> {
-        self.insert(account, scope, ranges, Made::Creating, None)
-            .await
+        self.insert(account, scope, ranges, Made::Creating).await
     }
 
     /// Makes a key already `active`, in one statement, for `fbx-exchange key` outside
@@ -228,31 +227,14 @@ impl Keys {
         scope: Scope,
         ranges: &[IpNet],
     ) -> Result<([u8; 16], [u8; 32]), KeyError> {
-        self.insert(account, scope, ranges, Made::Active, None)
-            .await
+        self.insert(account, scope, ranges, Made::Active).await
     }
 
-    /// [`Keys::create_active`] for a key made by a signed-in page in `generation`: it counts as
-    /// confirmed for that generation, so a sweep run again for the same recovery leaves it alone.
-    ///
-    /// # Errors
-    ///
-    /// Fails on a database error.
-    pub async fn create_active_in(
-        &self,
-        account: AccountId,
-        scope: Scope,
-        ranges: &[IpNet],
-        generation: u128,
-    ) -> Result<([u8; 16], [u8; 32]), KeyError> {
-        self.insert(account, scope, ranges, Made::Active, Some(generation))
-            .await
-    }
-
-    /// The region-loss recovery's sweep for `generation`: every key `active`, or still
-    /// `suspended` from an earlier recovery, is `suspended` for this one, in one statement; a key
-    /// already marked for `generation` (confirmed, or made in it) is left alone, so running it
-    /// again is safe. Returns the keys it suspended (spec 1 part 2, API keys, item 1).
+    /// The region-loss recovery's sweep for `generation`, once: in one statement it records the
+    /// generation as swept and, only if it was not already, suspends for it every key `active`,
+    /// or still `suspended` from an earlier recovery. A restart mid-recovery therefore suspends
+    /// nothing, and a key made after the sweep, by the page or the command, is never swept for
+    /// that generation. Returns the keys it suspended (spec 1 part 2, API keys, item 1).
     ///
     /// # Errors
     ///
@@ -261,15 +243,19 @@ impl Keys {
         Ok(self
             .client
             .execute(
-                "UPDATE api_key SET state = 'suspended', suspended_for = $1 \
-                 WHERE state IN ('active', 'suspended') AND suspended_for IS DISTINCT FROM $1",
+                "WITH first AS (INSERT INTO key_sweep (generation) VALUES ($1) \
+                 ON CONFLICT DO NOTHING RETURNING generation) \
+                 UPDATE api_key SET state = 'suspended', suspended_for = $1 \
+                 WHERE EXISTS (SELECT 1 FROM first) AND state IN ('active', 'suspended') \
+                 AND suspended_for IS DISTINCT FROM $1",
                 &[&generation.to_be_bytes().as_slice()],
             )
             .await?)
     }
 
-    /// Confirms a `suspended` key for `generation`: `active` again, marked for that generation.
-    /// `false` if the key is in any other state.
+    /// Confirms a key `suspended` for `generation`: `active` again. `false` if the key is in any
+    /// other state, or was suspended for another generation (a confirm from before a later
+    /// recovery).
     ///
     /// # Errors
     ///
@@ -278,8 +264,8 @@ impl Keys {
         let n = self
             .client
             .execute(
-                "UPDATE api_key SET state = 'active', suspended_for = $2 \
-                 WHERE id = $1 AND state = 'suspended'",
+                "UPDATE api_key SET state = 'active' \
+                 WHERE id = $1 AND state = 'suspended' AND suspended_for = $2",
                 &[&id.as_slice(), &generation.to_be_bytes().as_slice()],
             )
             .await?;
@@ -292,9 +278,7 @@ impl Keys {
         scope: Scope,
         ranges: &[IpNet],
         state: Made,
-        made_in: Option<u128>,
     ) -> Result<([u8; 16], [u8; 32]), KeyError> {
-        let made_in = made_in.map(u128::to_be_bytes);
         let mut id = [0u8; 16];
         let mut secret = [0u8; 32];
         let mut data_key = [0u8; 32];
@@ -307,8 +291,7 @@ impl Keys {
         self.client
             .execute(
                 "INSERT INTO api_key (id, account, scope, ranges, wrap_nonce, wrapped_key, \
-                 secret_nonce, secret, state, suspended_for) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+                 secret_nonce, secret, state) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
                 &[
                     &id.as_slice(),
                     &account.get().to_be_bytes().as_slice(),
@@ -322,7 +305,6 @@ impl Keys {
                         Made::Creating => "creating",
                         Made::Active => "active",
                     },
-                    &made_in.as_ref().map(<[u8; 16]>::as_slice),
                 ],
             )
             .await?;

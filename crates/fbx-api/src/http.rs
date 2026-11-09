@@ -1845,8 +1845,7 @@ async fn keys_make(
     };
     match bounded(
         "the key store is unavailable",
-        st.keys
-            .create_active_in(account, scope, &ranges, st.generation_id()),
+        st.keys.create_active(account, scope, &ranges),
     )
     .await
     {
