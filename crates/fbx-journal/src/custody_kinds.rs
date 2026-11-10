@@ -183,6 +183,9 @@ pub fn ledger_of(account: AccountId) -> Option<(Ledger, Asset)> {
 }
 
 /// Whether an account id is in the ledger range, `ff` first.
+///
+/// Under record format 2 no account is opened in it. A format-1 account whose random id starts
+/// with `ff` stays a user account, since only [`ledger_id`]'s ids are ledgers (section 3).
 #[must_use]
 pub fn is_ledger(account: AccountId) -> bool {
     account.get().to_be_bytes()[0] == 0xff
@@ -693,10 +696,8 @@ impl CustodyEvent {
             Self::DepositSuspense { asset, .. } => {
                 account == Some(ledger_id(Ledger::Suspense, *asset))
             }
-            Self::DepositRemoved { .. } => {
-                account.is_none_or(|a| !is_ledger(a) || ledger_of(a).is_some())
-            }
-            _ => account.is_some_and(|a| !is_ledger(a)),
+            Self::DepositRemoved { .. } => true,
+            _ => account.is_some_and(|a| ledger_of(a).is_none()),
         };
         if wanted {
             Ok(())
@@ -1002,21 +1003,18 @@ impl CustodyBalance {
         let Some(account) = account else {
             return Err(JournalError::new("a balance of no account", "balance"));
         };
-        if !is_ledger(account) {
-            return if matches!(self.asset, Asset::Btc | Asset::Usdt) {
-                Ok(())
-            } else {
-                Err(JournalError::new(
+        match ledger_of(account) {
+            None if matches!(self.asset, Asset::Btc | Asset::Usdt) => return Ok(()),
+            None => {
+                return Err(JournalError::new(
                     "a user balance of a gas asset",
                     asset_id(self.asset),
-                ))
-            };
-        }
-        match ledger_of(account) {
+                ));
+            }
             Some((_, asset)) if asset == self.asset => {}
-            _ => {
+            Some(_) => {
                 return Err(JournalError::new(
-                    "a ledger id that is not section 3's for its asset",
+                    "a ledger balance of another asset than its id's",
                     format!("{:032x}", account.get()),
                 ));
             }

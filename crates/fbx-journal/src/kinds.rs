@@ -246,6 +246,13 @@ pub(crate) fn check_kinds(body: &Body, format: RecordFormat) -> Result<(), Journ
             ))
         }
         Body::Balance {
+            asset: asset @ (Asset::Eth | Asset::Trx),
+            ..
+        } => Err(JournalError::new(
+            "a format-1 balance of a gas asset",
+            asset_id(*asset),
+        )),
+        Body::Balance {
             asset: Asset::Btc,
             available,
             reserved,

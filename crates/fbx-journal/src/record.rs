@@ -9,7 +9,8 @@ use sha2::{Digest, Sha256};
 use crate::commitment::Commitment;
 use crate::custody::{Custody, RailWire};
 use crate::custody_kinds::{
-    CustodyBalance, CustodyEvent, segment_confirmed_from_value, segment_confirmed_value,
+    CustodyBalance, CustodyEvent, is_ledger, ledger_of, segment_confirmed_from_value,
+    segment_confirmed_value,
 };
 use crate::error::JournalError;
 use crate::hash::{Checkpoint, RecordHash, parse_hex32};
@@ -775,6 +776,20 @@ impl Record {
             Body::SegmentConfirmed { last, .. } if self.account.is_some() || last.seq() == 0 => {
                 Err(JournalError::new(
                     "a segment_confirmed concerns no account and names a record from 1",
+                    self.position,
+                ))
+            }
+            Body::AccountOpened
+                if self.format == RecordFormat::Two && self.account.is_some_and(is_ledger) =>
+            {
+                Err(JournalError::new(
+                    "an account opened under record format 2 starting with ff, the ledgers' prefix",
+                    self.position,
+                ))
+            }
+            _ if self.format == RecordFormat::Two && self.account.and_then(ledger_of).is_some() => {
+                Err(JournalError::new(
+                    "a ledger id on a record that is not its ledger's",
                     self.position,
                 ))
             }
