@@ -189,7 +189,7 @@ fn a_format_upgrade_that_breaks_section_1_or_2_is_refused() {
         (
             "with a rail outside section 2's list",
             planted(up, |v| {
-                v["body"]["rails"][0]["rail"] = "BTC/bitcoin-mainnet".into()
+                v["body"]["rails"][0]["rail"] = "BTC/bitcoin-mainnet".into();
             }),
         ),
         (
@@ -202,19 +202,19 @@ fn a_format_upgrade_that_breaks_section_1_or_2_is_refused() {
         (
             "with one operator key",
             planted(up, |v| {
-                v["body"]["operators"] = serde_json::json!([operators[0]])
+                v["body"]["operators"] = serde_json::json!([operators[0]]);
             }),
         ),
         (
             "with two equal operator keys",
             planted(up, |v| {
-                v["body"]["operators"] = serde_json::json!([operators[0], operators[0]])
+                v["body"]["operators"] = serde_json::json!([operators[0], operators[0]]);
             }),
         ),
         (
             "with unsorted operator keys",
             planted(up, |v| {
-                v["body"]["operators"] = serde_json::json!([operators[1], operators[0]])
+                v["body"]["operators"] = serde_json::json!([operators[1], operators[0]]);
             }),
         ),
         (
@@ -227,7 +227,7 @@ fn a_format_upgrade_that_breaks_section_1_or_2_is_refused() {
         (
             "with an account",
             planted(up, |v| {
-                v["account"] = "00000000000000000000000000000011".into()
+                v["account"] = "00000000000000000000000000000011".into();
             }),
         ),
         (
