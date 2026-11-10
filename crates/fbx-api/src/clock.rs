@@ -174,6 +174,7 @@ pub struct SystemClock {
     fed: Mutex<Fed>,
     max_age: Option<Duration>,
     chronyc: Option<String>,
+    read_bound: Duration,
 }
 
 impl SystemClock {
@@ -185,6 +186,7 @@ impl SystemClock {
             fed: Mutex::new(Fed { health, read: None }),
             max_age: None,
             chronyc: None,
+            read_bound: crate::CHRONY_READ_TIMEOUT,
         }
     }
 
@@ -201,6 +203,7 @@ impl SystemClock {
             }),
             max_age: Some(max_age),
             chronyc: None,
+            read_bound: crate::CHRONY_READ_TIMEOUT,
         }
     }
 
@@ -214,6 +217,15 @@ impl SystemClock {
         }
     }
 
+    /// The same clock, holding each `chronyc` read to `bound` instead of `CHRONY_READ_BOUND`
+    /// (spec 1d, section 3): the server keeps the budget's bound, and a test of what a read does
+    /// sets a bound the box's load cannot reach.
+    #[must_use]
+    pub const fn read_bound(mut self, bound: Duration) -> Self {
+        self.read_bound = bound;
+        self
+    }
+
     /// Reads `chronyc` once, if this clock has one, and sets the health from it: the reading as
     /// of the read's start, or a fault at once if the read failed.
     ///
@@ -225,7 +237,7 @@ impl SystemClock {
             return Ok(());
         };
         let began = std::time::Instant::now();
-        match crate::read_chronyc(chronyc).await {
+        match crate::chrony::read_chronyc_within(chronyc, self.read_bound).await {
             Ok(health) => {
                 self.set_health_as_of(health, began);
                 Ok(())

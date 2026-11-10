@@ -30,9 +30,18 @@ clock's own.
 real 200 ms sleeps against a real database lease. It stays as it is for now and is the open
 half of issue #27; it needs a lease the test can pause, which is spec 2's.
 
+## 3. What a clock fed by `chronyc` does with a read (issue #78)
+
+Two tests check wiring, not the bound: a check reads `chronyc` now, not a minute-old reading,
+and a failed read is a fault at once. They ran the stub `chronyc` inside the real 500 ms bound,
+so a loaded runner's spawn alone could red them. `SystemClock::read_bound` sets the bound a
+chronyc-fed clock holds each read to; the server keeps `CHRONY_READ_BOUND`. The two tests set a
+minute. A third test proves the setting is held: a stub read of 100 ms against a 10 ms bound is
+a fault, and load can only make that read slower.
+
 ## Verify
 
 | Claim | Command | Pass |
 |---|---|---|
-| The bound holds over an injected reader under a paused clock | `cargo test --locked -p fbx-api --test chrony` | `17 passed`, exit 0 |
+| The bound holds over an injected reader under a paused clock; a chronyc-fed clock holds its own bound (section 3) | `cargo test --locked -p fbx-api --test chrony` | `18 passed`, exit 0 |
 | A slow stub `chronyc` still feeds the exchange's clock | first `env=$(check/test_env.sh) && eval "$env"`, then `cargo test --locked -p fbx-api --test binary a_chronyc_that_answers_slowly` | `1 passed`, exit 0 |
