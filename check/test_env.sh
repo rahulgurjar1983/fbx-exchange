@@ -29,7 +29,7 @@ stop_minio() {
 
 stop_pg() {
   if [ -n "$(docker ps -aq --filter name="^$pg\$")" ]; then
-    docker rm -f "$pg" >/dev/null
+    docker rm -f -v "$pg" >/dev/null
   fi
 }
 
