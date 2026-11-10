@@ -696,6 +696,7 @@ def custody_consistent(state):
     for (lid, value) in c["ledgers"]:
         if LEDGERS[lid][0] == "02":
             need(not value[0] or value[1] == 0, f"suspense {lid} is negative")
+    need(c["fees"] == [], "fees: not empty, but every format-2 withdrawal fee is 0")
     want_paused = sorted(a for a, r in c["reconciled"] if r["difference"][0])
     need(c["paused"] == want_paused, f"paused {c['paused']} is not the assets with a negative difference {want_paused}")
     ids = sorted((w["account"], w["client_id"], i) for i, w in c["withdrawals"])
@@ -737,13 +738,18 @@ def custody_consistent(state):
         need(len(live_c) == (1 if w["state"] == "completed" else 0), f"withdrawal {i}: {len(live_c)} live completions in {w['state']}")
         live_p = [e["attempt"] for e in w["paid_twice"] if e["live"]]
         need(len(live_p) == len(set(live_p)) and all(not live_c or a != live_c[0]["attempt"] for a in live_p), f"withdrawal {i}: a live paid-twice record on the completed attempt, or two on one attempt")
-        need(not live_p or live_c or w["state"] != "requested", f"withdrawal {i}: a live paid-twice record with no completion")
+        need(not live_p or w["state"] == "completed", f"withdrawal {i}: a live paid-twice record outside completed")
+        need(w["fee"] == 0, f"withdrawal {i}: a fee other than 0 (format 2)")
         live_f = [e for e in w["failures"] if e["live"]]
         need(len(live_f) == (1 if w["state"] == "failed" else 0), f"withdrawal {i}: {len(live_f)} live failures in {w['state']}")
         sends = [k + 1 for k, a in enumerate(w["attempts"]) if a["kind"] in ("send", "bump")]
         ours = {a["txid"]: a["network_fee"] for a in w["attempts"]}
         for e in w["failures"]:
-            need([p["attempt"] for p in e["proof"]] == sends, f"withdrawal {i}: a failure's proof does not name every send and bump")
+            named = [p["attempt"] for p in e["proof"]]
+            if e["live"]:
+                need(named == sends, f"withdrawal {i}: the live failure's proof does not name every send and bump")
+            else:
+                need(named == sends[: len(named)], f"withdrawal {i}: a reversed failure's proof is not the send and bump attempts of its time")
             spent = {s["txid"] for p in e["proof"] for s in p["spenders"]}
             need(e["network_fee"] == sum(ours[x] for x in spent if x in ours), f"withdrawal {i}: a failure's network fee is not its spenders' prepared fees")
     need({(a, s): v for a, s, v in c["held"]} == holds, "held is not the open withdrawals' amount plus fee per account and asset")

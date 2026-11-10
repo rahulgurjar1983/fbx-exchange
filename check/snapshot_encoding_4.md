@@ -88,7 +88,7 @@ A map, in this order:
 | `ledgers` | pairs of `ledger` → `signed`: each house and suspense account's `available`, for every ledger whose `available` is not 0. A suspense entry is never negative |
 | `held` | pairs of `account`, `user_asset` → `amount`, each above 0: the withdrawal holds |
 | `debt` | pairs of `account`, `user_asset` → `amount`, each above 0 |
-| `fees` | pairs of `asset` → `amount`, above 0: withdrawal fees taken. Every format-2 withdrawal fee is 0, so under format 2 this is empty |
+| `fees` | pairs of `asset` → `amount`, above 0: withdrawal fees taken. Every format-2 withdrawal fee is 0, so under format 2 this is empty, and the encoder refuses an entry |
 | `daily` | pairs of `account`, `user_asset` → map `day` (`day`), `amount` (`amount`): the account's withdrawals of the asset on the UTC day of its last request |
 | `addresses` | pairs of `account`, `rail` → `address`: each deposit address |
 | `house_addresses` | array of `[rail, address, asset]`, rising by all three, unique |
@@ -113,7 +113,7 @@ A **withdrawal** is a map, in this order:
 | `rail` | `rail` |
 | `to` | `address` |
 | `amount` | `amount` |
-| `fee` | `amount` |
+| `fee` | `amount`, exactly 0 under format 2 |
 | `client_id` | `client_id` |
 | `state` | `state` |
 | `attempts` | array of maps, the n-th the attempt numbered n: `kind` (`attempt_kind`), `tx` (`tx`), `txid` (`txid`), `network_fee` (`amount`), `change` (uint, 0 to 2^53 − 1, or null), `expiry` (`time` or null), `sent` (bool) |
@@ -151,9 +151,11 @@ and these, and the encoder refuses a state that breaks one:
   paid-twice record names a `send` or `bump` attempt, with that attempt's `txid` and `network_fee`;
   each attempt's completion and paid-twice occurrences together are 1 to n, and the failures'
   occurrences 1 to n; exactly one completion is live in `completed` and none otherwise; exactly
-  one failure is live in `failed` and none otherwise; no live paid-twice record names the live
-  completion's attempt, and no attempt has two; each failure's proof names exactly the `send` and
-  `bump` attempts, rising, and its `network_fee` is the sum of the prepared `network_fee` of the
+  one failure is live in `failed` and none otherwise; a live paid-twice record exists only in `completed`
+  (a reopening resolves one in its own transaction), names no live completion's attempt, and no
+  attempt has two; the live failure's proof names exactly the `send` and `bump` attempts, rising,
+  and a reversed failure's names those of its time (the first k of them, since a reversal returns
+  to `in_flight`, where more may be prepared); each failure's `network_fee` is the sum of the prepared `network_fee` of the
   attempts whose `txid` is among its spenders.
 - A disposition's `account` and `asset` are what its `kind` says above; `credited_to` is set only
   for a `suspense` entry.

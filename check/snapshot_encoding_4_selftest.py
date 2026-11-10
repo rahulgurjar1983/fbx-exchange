@@ -161,6 +161,10 @@ PLANTS = {
     "an ETH house off by 1": (lambda s: [x for x in custody(s)["ledgers"] if x[0].startswith("ff01") and x[0].endswith("455448")][0].__setitem__(1, [True, 30001]), "ETH: U + S + H + F"),
     "a failure fee that is not its spenders'": (lambda s: withdrawal(s, 3)["failures"][0].update(network_fee=30001), "is not its spenders' prepared fees"),
     "a failure proof that leaves out a send": (lambda s: withdrawal(s, 3)["failures"][0]["proof"][0].update(attempt=2), "does not name every send and bump"),
+    "a fee entry under format 2": (lambda s: (custody(s).update(fees=[["ETH", 1]]), custody(s)["adjusted"].insert(1, ["ETH", [False, 1]])), "every format-2 withdrawal fee is 0"),
+    "a withdrawal fee of 1": (lambda s: withdrawal(s, 1).update(fee=1), "a fee other than 0"),
+    "a live paid-twice record outside completed": (lambda s: withdrawal(s, 0)["paid_twice"].append({"attempt": 2, "occurrence": 1, "txid": withdrawal(s, 0)["attempts"][1]["txid"], "block": withdrawal(s, 0)["completions"][0]["block"], "network_fee": 2820, "live": True}), "a live paid-twice record outside completed"),
+    "a reversed failure's proof naming an attempt out of its time": (lambda s: (withdrawal(s, 3)["attempts"].insert(1, dict(withdrawal(s, 3)["attempts"][0], kind="bump", txid="cd" * 32, network_fee=25000)), withdrawal(s, 3)["failures"].insert(0, {"occurrence": 1, "live": False, "proof": [{"attempt": 2, "spenders": withdrawal(s, 3)["failures"][0]["proof"][0]["spenders"]}], "network_fee": 30000}), withdrawal(s, 3)["failures"][1].update(occurrence=2, proof=[{"attempt": 1, "spenders": withdrawal(s, 3)["failures"][0]["proof"][0]["spenders"]}, {"attempt": 2, "spenders": withdrawal(s, 3)["failures"][0]["proof"][0]["spenders"]}])), "a reversed failure's proof is not the send and bump attempts of its time"),
     "a withdrawal id after the snapshot's position": (lambda s: custody(s)["withdrawals"][-1].__setitem__(0, 40) or custody(s)["client_ids"].__setitem__(-1, [C, 1, 40]), "is not before the snapshot's position"),
     "a cut after the snapshot's position": (lambda s: custody(s)["reconciled"][0][1]["cut"].update(seq=38), "cut is after the snapshot's position"),
     "an unconfirmed position after the snapshot's": (lambda s: s["confirmed"]["unconfirmed"].update(seq=38), "after the snapshot's position"),
@@ -201,7 +205,19 @@ def no_money(s):
     s["confirmed"].update(last=None, unconfirmed=None)
 
 
+def failed_reversed_then_bumped(s):
+    w = withdrawal(s, 3)
+    spenders = w["failures"][0]["proof"][0]["spenders"]
+    w["attempts"].insert(1, dict(w["attempts"][0], kind="bump", tx="02000000" + "66" * 60, txid="cd" * 32, network_fee=25000))
+    w["attempts"][2]["txid"] = spenders[0]["txid"]
+    w["failures"] = [
+        {"occurrence": 1, "live": False, "proof": [{"attempt": 1, "spenders": spenders}], "network_fee": 30000},
+        {"occurrence": 2, "live": True, "proof": [{"attempt": 1, "spenders": spenders}, {"attempt": 2, "spenders": spenders}], "network_fee": 30000},
+    ]
+
+
 TAKEN = {
+    "a failure reversed, a bump prepared, and a second failure: the first proof names only the send of its time": failed_reversed_then_bumped,
     "a state after an outcome: no sealed batch, the last frozen reference kept": after_an_outcome,
     "1 satoshi more available, a part lot, with the baseline that conserves it": part_lot,
     "a state with no money: no orders, zero funds and fees, an empty custody state and no baseline": no_money,
