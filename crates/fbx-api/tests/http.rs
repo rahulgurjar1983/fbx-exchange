@@ -376,6 +376,7 @@ fn config() -> AppConfig {
         faucet: true,
         make_keys: true,
         sessions: None,
+        lookup_bound: Duration::from_mins(1),
     }
 }
 
@@ -1777,7 +1778,15 @@ async fn a_key_store_that_stops_answering_is_unavailable_within_the_bound() {
     let mut p = parts().await;
     let pg = Cut::new(host_port(&p.identity_admin)).await;
     p.identity_admin = through(&p.identity_admin, pg.addr);
-    let s = serve_on(p, Arc::new(SystemClock::with_health(HEALTHY))).await;
+    let s = serve_with(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        AppConfig {
+            lookup_bound: fbx_budget::LOOKUP_BOUND,
+            ..config()
+        },
+    )
+    .await;
     let key = trader(&s, A).await;
     pg.silence();
     let started = std::time::Instant::now();
@@ -1800,11 +1809,46 @@ async fn a_key_store_that_stops_answering_is_unavailable_within_the_bound() {
 }
 
 #[tokio::test]
+async fn a_silent_key_store_is_waited_on_for_the_bound_the_config_gives() {
+    let mut p = parts().await;
+    let pg = Cut::new(host_port(&p.identity_admin)).await;
+    p.identity_admin = through(&p.identity_admin, pg.addr);
+    let s = Arc::new(serve_on(p, Arc::new(SystemClock::with_health(HEALTHY))).await);
+    let key = trader(&s, A).await;
+    let before = pg.arrived();
+    pg.hold(true);
+    let asking = Arc::clone(&s);
+    let waiting =
+        tokio::spawn(async move { asking.call(&key, "GET", "/v1/balance", Value::Null).await });
+    for _ in 0..600 {
+        if pg.arrived() > before {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(pg.arrived() > before, "the key lookup reached the store");
+    let waited = tokio::time::timeout(fbx_budget::LOOKUP_BOUND.saturating_mul(2), waiting).await;
+    pg.hold(false);
+    assert!(
+        waited.is_err(),
+        "with a minute's bound the lookup, once it reached the store, is still waiting at twice the server's: {waited:?}"
+    );
+}
+
+#[tokio::test]
 async fn an_api_journal_that_stops_answering_is_unavailable_within_the_bound() {
     let mut p = parts().await;
     let pg = Cut::new(host_port(&p.journal_url)).await;
     p.api_journal_url = through(&p.journal_url, pg.addr);
-    let s = serve_on(p, Arc::new(SystemClock::with_health(HEALTHY))).await;
+    let s = serve_with(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        AppConfig {
+            lookup_bound: fbx_budget::LOOKUP_BOUND,
+            ..config()
+        },
+    )
+    .await;
     let key = trader(&s, A).await;
     pg.silence();
     let started = std::time::Instant::now();

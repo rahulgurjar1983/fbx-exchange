@@ -828,6 +828,7 @@ fn app_config(s: &Settings) -> AppConfig {
         faucet: s.faucet,
         make_keys: s.make_keys,
         sessions: s.kratos.as_ref().map(|(_, sessions)| sessions.clone()),
+        lookup_bound: fbx_budget::LOOKUP_BOUND,
     }
 }
 
