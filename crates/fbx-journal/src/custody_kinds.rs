@@ -666,7 +666,8 @@ impl CustodyEvent {
     }
 
     /// Checks a `house_adjusted`'s two signatures against the generation's two operator keys:
-    /// both keys sign, and each signature verifies (Ed25519, RFC 8032).
+    /// both keys sign, each key is its point's canonical encoding, and each signature verifies
+    /// (Ed25519, RFC 8032, cofactorless as the RFC's reference code).
     ///
     /// # Errors
     ///
@@ -686,6 +687,12 @@ impl CustodyEvent {
         for s in operators {
             let key = VerifyingKey::from_bytes(s.operator.as_bytes())
                 .map_err(|e| JournalError::new("an operator key that is no Ed25519 key", e))?;
+            if key.to_edwards().compress().to_bytes() != *s.operator.as_bytes() {
+                return Err(JournalError::new(
+                    "an operator key that is not its point's canonical encoding (RFC 8032)",
+                    s.operator,
+                ));
+            }
             key.verify(&message, &Signature::from_bytes(&s.signature))
                 .map_err(|_e| {
                     JournalError::new(
