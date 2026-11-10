@@ -2817,6 +2817,19 @@ async fn a_format_2_writer_restored_from_a_snapshot_upgrades_after_it() {
         alone(&transactions(&w).await, upgrade.position.seq()),
         "the upgrade commits in a transaction of its own"
     );
+    drop(upgraded);
+    tokio::time::sleep(PAST_LEASE).await;
+    let again = w.start_format_2("c", G3).await;
+    assert_eq!(
+        again.restored_from(),
+        Some(at),
+        "restored from the same snapshot"
+    );
+    assert_eq!(
+        again.records().await.expect("records"),
+        after,
+        "the upgrade after the snapshot replays, and nothing more is written"
+    );
 }
 
 #[tokio::test]

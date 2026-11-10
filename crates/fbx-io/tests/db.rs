@@ -1349,7 +1349,12 @@ async fn the_database_lists_every_generation_it_holds() {
     .expect("recover");
     w.append(&[recovery]).await.expect("a recovery");
     assert_eq!(
-        w.generations().await.expect("generations"),
+        w.generations_through(4).await.expect("generations"),
         std::collections::BTreeSet::from([G1, Generation::new(2)])
+    );
+    assert_eq!(
+        w.generations_through(3).await.expect("generations"),
+        std::collections::BTreeSet::from([G1]),
+        "only the generations at or before the position"
     );
 }
