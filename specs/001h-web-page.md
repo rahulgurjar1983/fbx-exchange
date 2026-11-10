@@ -136,9 +136,10 @@ are requested with `Accept: application/json` and submitted as JSON, with the fl
    answers success does it clear every screen and in-memory value (CSRF token, cursor, orders,
    balances, retry ids) and show Sign in. If it fails, the page says "sign-out failed: your session
    may still be active", keeps a "try again" button, and does not show Sign in. From the moment a
-   sign-out starts the page reads nothing more, and the answer to a read already in flight changes
-   nothing, so a read that comes back 401 once Kratos has ended the session cannot replace that
-   message; after a failure the page stays as it is until the user tries again or reloads.
+   sign-out starts the page sends nothing but the sign-out's own calls, and the answer to any
+   request already in flight, a read or a write, is dropped before it changes anything, so a read
+   that comes back 401 once Kratos has ended the session cannot replace that message; after a
+   failure the page stays as it is until the user tries again or reloads.
 8. **Page load.** The screen after a load or reload comes from the session as it is: the page
    asks `/auth/sessions/whoami` and `GET /v1/session`, and shows Sign in, Second factor or
    Trading by their answers, never by anything remembered.
