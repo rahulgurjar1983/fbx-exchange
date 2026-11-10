@@ -165,7 +165,9 @@ the AWS SDK's own settings, and nothing else: it gets and lists objects and neve
 4. for each position given, prints `at <position>: <the record's journal line>`, or
    `at <position>: not in the archive`.
 
-It exits 0 only when the walk stops at `end` and every position given is found; otherwise 1;
+When several recoveries branch at one point and none names the others, the walk takes the latest
+and the check prints `ambiguous: …`, an integrity breach. It exits 0 only when the walk stops at
+`end`, is not ambiguous, and every position given is found; otherwise 1;
 2 when a setting is missing or the bucket cannot be read. A tester gives the positions their own
 answers carried as watermarks, so an archive that stops before them (a lost tail, which a walk
 alone cannot see) fails the check. On the try host the archive is MinIO on the instance's disk:
