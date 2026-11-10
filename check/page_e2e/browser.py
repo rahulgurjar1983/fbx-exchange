@@ -564,6 +564,77 @@ def recovery_and_throttling(run, page, opened):
     passed("a 429 on history doubles the polling interval each time (2 s, then 4 s) until a whole refresh succeeds")
 
 
+def keys_section(run, page):
+    page.get_by_label("Scope").select_option("trade")
+    page.get_by_role("button", name="Create key").click()
+    expect(page.get_by_text("this is shown once; store it now")).to_be_visible()
+    key_id = page.get_by_label("Key id").inner_text().strip()
+    secret = page.get_by_label("Key secret").inner_text().strip()
+    if not re.fullmatch(r"[0-9a-f]{32}", key_id) or not re.fullmatch(r"[0-9a-f]{64}", secret):
+        fail(f"the new key is shown as {key_id!r} and a secret of {len(secret)} characters")
+    key = {"id": key_id, "secret": secret}
+    status, v = signed(key, "POST", "/v1/orders", {"client_id": 7_700, "side": "buy", "price": 9_000_000, "lots": 1, "tif": "gtc"})
+    if status != 200:
+        fail(f"an order with the page's new key answered {status}: {v}")
+    page.get_by_role("button", name="Refresh keys").click()
+    row = page.get_by_role("row").filter(has_text=key_id)
+    expect(row.get_by_label("State")).to_have_text("active")
+    expect(row.get_by_label("Addresses")).not_to_have_text("none")
+    if secret in page.content():
+        fail("the key's secret is still on the page after the list was read again")
+    listing = page.request.get("/v1/keys")
+    if listing.status != 200 or secret in listing.text():
+        fail(f"GET /v1/keys answered {listing.status} or carried the secret")
+    row.get_by_role("button", name="Clear addresses").click()
+    expect(row.get_by_label("Addresses")).to_have_text("none")
+    row.get_by_role("button", name="Revoke").click()
+    expect(row.get_by_label("State")).to_have_text("revoked")
+    status, v = signed(key, "GET", "/v1/balance")
+    if (status, v.get("code")) != (401, "nonce"):
+        fail(f"the revoked key's next request answered {status}: {v}")
+    passed("the page makes a key and shows its secret once; the key trades, is listed with its remembered address, has its addresses cleared, and once revoked is refused")
+
+    page.route(re.compile(r".*/v1/keys$"), lambda route: route.abort() if route.request.method == "POST" else route.continue_())
+    page.get_by_role("button", name="Create key").click()
+    expect(status_line(page)).to_contain_text("outcome unknown: revoke any key you do not recognise and create it again")
+    page.unroute(re.compile(r".*/v1/keys$"))
+    page.route(re.compile(r".*/v1/keys$"), lambda route: route.fulfill(status=403, headers={"Cache-Control": "no-store"}, json={"code": "environment", "message": "not here"}) if route.request.method == "POST" else route.continue_())
+    page.get_by_role("button", name="Create key").click()
+    expect(status_line(page)).to_contain_text("keys are not offered here yet")
+    page.unroute(re.compile(r".*/v1/keys$"))
+    passed("a lost key creation tells the user to revoke any key they do not recognise and create it again; a 403 environment says keys are not offered here yet")
+
+    suspended = "ab" * 16
+    state = {"confirmed": False}
+
+    def listed(route):
+        if route.request.method != "GET":
+            route.continue_()
+            return
+        body = route.fetch().json()
+        body["keys"].append({"id": suspended, "scope": "read", "ranges": [], "addresses": [],
+                             "state": "active" if state["confirmed"] else "suspended"})
+        route.fulfill(status=200, headers={"Cache-Control": "no-store"}, json=body)
+
+    def confirm(route):
+        state["confirmed"] = route.request.headers.get("x-csrf-token") is not None
+        route.fulfill(status=200, headers={"Cache-Control": "no-store"}, json={"done": True})
+
+    page.route(re.compile(r".*/v1/keys$"), listed)
+    page.route(re.compile(rf".*/v1/keys/{suspended}/confirm$"), confirm)
+    page.get_by_role("button", name="Refresh keys").click()
+    row = page.get_by_role("row").filter(has_text=suspended)
+    expect(row.get_by_label("State")).to_have_text("suspended")
+    row.get_by_role("button", name="Confirm").click()
+    expect(row.get_by_label("State")).to_have_text("active")
+    if not state["confirmed"]:
+        fail("the confirm was sent without the session's CSRF token")
+    expect(row.get_by_role("button", name="Confirm")).to_have_count(0)
+    page.unroute(re.compile(rf".*/v1/keys/{suspended}/confirm$"))
+    page.unroute(re.compile(r".*/v1/keys$"))
+    passed("a suspended key is shown with a Confirm button that sends the session's token, and is active after it")
+
+
 def double_clicks(run, page):
     before = len([r for r in run.requests if r.method == "DELETE" and r.url == BASE + "/v1/orders"])
     page.evaluate("window.__holdKind('write')")
@@ -940,6 +1011,7 @@ def main():
         csrf(run, page)
         history_markup(run, page)
         amounts(page)
+        keys_section(run, page)
         double_clicks(run, page)
         stale_refresh(run, page)
         stale_session(run, page)
