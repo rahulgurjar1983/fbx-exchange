@@ -35,6 +35,7 @@ time = { version = "0.3", default-features = false, features = ["std", "parsing"
 tokio = { version = "1", features = ["macros", "process", "rt-multi-thread", "sync", "time"] }
 tokio-postgres = "0.7"
 governor = { version = "0.10", default-features = false, features = ["std"] }
+hex = "0.4"
 
 [dev-dependencies]
 axum-server = { version = "0.8", features = ["tls-rustls"] }

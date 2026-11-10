@@ -1209,14 +1209,8 @@ fn csrf_ok(
 }
 
 fn unhex32(s: &str) -> Option<[u8; 32]> {
-    if s.len() != 64 {
-        return None;
-    }
     let mut out = [0; 32];
-    for (i, byte) in out.iter_mut().enumerate() {
-        let at = i.checked_mul(2)?;
-        *byte = u8::from_str_radix(s.get(at..at.checked_add(2)?)?, 16).ok()?;
-    }
+    hex::decode_to_slice(s, &mut out).ok()?;
     Some(out)
 }
 

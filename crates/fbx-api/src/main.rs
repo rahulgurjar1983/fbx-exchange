@@ -317,17 +317,9 @@ fn flag(name: &str) -> Result<bool, String> {
 }
 
 fn hex_bytes<const N: usize>(name: &str, s: &str) -> Result<[u8; N], String> {
-    let s = s.trim();
-    let bad = || format!("{name} is not {} hex digits", N.saturating_mul(2));
-    if s.len() != N.saturating_mul(2) || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(bad());
-    }
     let mut out = [0; N];
-    for (i, byte) in out.iter_mut().enumerate() {
-        let at = i.saturating_mul(2);
-        let pair = s.get(at..at.saturating_add(2)).ok_or_else(bad)?;
-        *byte = u8::from_str_radix(pair, 16).map_err(|_e| bad())?;
-    }
+    hex::decode_to_slice(s.trim(), &mut out)
+        .map_err(|_e| format!("{name} is not {} hex digits", N.saturating_mul(2)))?;
     Ok(out)
 }
 

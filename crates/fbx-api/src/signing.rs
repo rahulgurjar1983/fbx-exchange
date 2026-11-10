@@ -2,7 +2,6 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
-use std::fmt::Write as _;
 use std::time::Duration;
 
 use hmac::{Hmac, KeyInit, Mac};
@@ -228,35 +227,28 @@ fn decimal(s: &str) -> Option<u64> {
     s.parse().ok()
 }
 
-fn lower_hex(s: &str, len: usize) -> Option<Vec<u8>> {
-    if s.len() != len.checked_mul(2)?
-        || !s
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+fn lower_hex<const N: usize>(s: &str) -> Option<[u8; N]> {
+    if !s
+        .bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     {
         return None;
     }
-    (0..len)
-        .map(|i| {
-            let at = i.checked_mul(2)?;
-            u8::from_str_radix(s.get(at..at.checked_add(2)?)?, 16).ok()
-        })
-        .collect()
+    let mut out = [0; N];
+    hex::decode_to_slice(s, &mut out).ok()?;
+    Some(out)
 }
 
 fn hex16(s: &str) -> Option<[u8; 16]> {
-    lower_hex(s, 16)?.try_into().ok()
+    lower_hex(s)
 }
 
 fn hex32(s: &str) -> Option<[u8; 32]> {
-    lower_hex(s, 32)?.try_into().ok()
+    lower_hex(s)
 }
 
 /// Lowercase hex of `bytes`.
 #[must_use]
 pub fn hex(bytes: &[u8]) -> String {
-    bytes.iter().fold(String::with_capacity(64), |mut s, b| {
-        let _ = write!(s, "{b:02x}");
-        s
-    })
+    hex::encode(bytes)
 }
