@@ -987,6 +987,7 @@ dependencies = [
  "fbx-journal",
  "fbx-server",
  "governor",
+ "hex",
  "hmac",
  "http-body",
  "http-body-util",
