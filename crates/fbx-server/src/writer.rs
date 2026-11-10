@@ -6,8 +6,8 @@ use fbx_core::engine::{Answer, Engine, Place};
 use fbx_core::{AccountId, Lots, OrderId, Price};
 use fbx_io::{Archiver, JournalDb, SegmentStore};
 use fbx_journal::{
-    Body, Chain, Checkpoint, Custody, Generation, MAX_JSON_INT, Position, Record, RecordFormat,
-    SkipReason, UtcMicros,
+    Body, Chain, Checkpoint, Custody, CustodyEvent, Generation, MAX_JSON_INT, Position, Record,
+    RecordFormat, SkipReason, UtcMicros,
 };
 
 use crate::book::{Book, Final, Resume, Settled, Tx};
@@ -209,10 +209,13 @@ impl Writer {
                     None => Chain::launch(generation, now, RULE_VERSION)?,
                 };
                 let listed = chain.append(now, None, Body::BookListed)?;
+                let mut book = Book::new();
+                if let Some(terms) = custody.clone() {
+                    book.start_custody(terms)?;
+                }
                 check(&mut db, Threshold::Unit).await?;
                 db.append(&[launch.clone(), listed]).await?;
                 launched = true;
-                let mut book = Book::new();
                 book.launched(launch.time);
                 (None, chain, book)
             } else {
@@ -220,8 +223,10 @@ impl Writer {
                 (None, chain, book)
             }
         };
+        let mut book = book;
         let chain = match custody {
             Some(terms) if chain.format() == RecordFormat::One => {
+                book.start_custody(terms.clone())?;
                 let (upgraded, record) = chain.upgrade(generation, now, terms)?;
                 check(&mut db, Threshold::Unit).await?;
                 db.append(&[record]).await?;
@@ -430,6 +435,11 @@ impl Writer {
     /// integrity breach, and any failure after the put, stop the writer.
     pub async fn snapshot(&mut self, now: UtcMicros) -> Result<Position, WriterError> {
         self.running()?;
+        if self.book.ledgers.is_some() {
+            return Err(WriterError::refused(
+                "encoding 3 holds no custody state; a format-2 snapshot is encoding 4's",
+            ));
+        }
         let head = self.chain.head();
         let bytes = snapshot::encode(head, &self.book)?;
         let mut tx = Tx::new(self.chain.clone(), now);
@@ -679,7 +689,34 @@ impl Writer {
         Ok(())
     }
 
+    /// Writes `house_adjusted`, the operators' adjustment of a house, and the house's balance
+    /// (record format 2, sections 4 and 5).
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`WriterError::is_refused`], changing nothing, if the journal is not record
+    /// format 2, a signature is not one of the generation's operator keys' or does not verify,
+    /// the nonce was used before, or the reason does not allow the amount's sign. Any other
+    /// failure stops the writer.
+    pub async fn adjust_house(
+        &mut self,
+        event: CustodyEvent,
+        now: UtcMicros,
+    ) -> Result<Position, WriterError> {
+        self.running()?;
+        let mut tx = Tx::new(self.chain.clone(), now);
+        self.book.adjust_house(&mut tx, event)?;
+        let position = tx
+            .first()
+            .ok_or_else(|| WriterError::unexpected("an adjustment wrote nothing"))?;
+        self.stopped = true;
+        self.commit(tx).await?;
+        self.stopped = false;
+        Ok(position)
+    }
+
     async fn commit(&mut self, tx: Tx) -> Result<(), WriterError> {
+        self.book.conserved()?;
         if tx.records.is_empty() {
             return self.renew_now().await;
         }

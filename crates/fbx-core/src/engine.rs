@@ -105,6 +105,9 @@ pub enum Reject {
     /// The account owes a debt in some asset, so it is frozen (record format 2, section 4, "The
     /// freeze"). The exchange's custody state refuses it before the engine sees the request.
     Frozen,
+    /// The house cannot cover the faucet's credit (record format 2, section 3); nothing is
+    /// journaled for it.
+    FaucetEmpty,
 }
 
 impl fmt::Display for Reject {
@@ -127,6 +130,7 @@ impl fmt::Display for Reject {
             Self::FaucetUsed => "faucet already claimed today",
             Self::OutcomePending => "the last batch's queued requests are still being applied",
             Self::Frozen => "the account owes a debt, so it is frozen",
+            Self::FaucetEmpty => "the house cannot cover the faucet's credit",
         })
     }
 }

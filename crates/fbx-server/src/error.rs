@@ -14,6 +14,7 @@ pub struct WriterError {
 #[derive(Debug)]
 enum Kind {
     Input(&'static str),
+    Refused(String),
     OutOfOrder(&'static str),
     Stopped,
     Replay(Position, String),
@@ -29,6 +30,12 @@ impl WriterError {
     pub(crate) const fn input(what: &'static str) -> Self {
         Self {
             kind: Kind::Input(what),
+        }
+    }
+
+    pub(crate) fn refused(detail: impl fmt::Display) -> Self {
+        Self {
+            kind: Kind::Refused(detail.to_string()),
         }
     }
 
@@ -63,6 +70,13 @@ impl WriterError {
         matches!(self.kind, Kind::Input(_))
     }
 
+    /// An operator's or the custody service's call broke a rule of record format 2 (section
+    /// 4); nothing changed and nothing was written.
+    #[must_use]
+    pub const fn is_refused(&self) -> bool {
+        matches!(self.kind, Kind::Refused(_))
+    }
+
     /// A scheduled time was refused because it does not come after the schedule so far: the
     /// last scheduled time, or a region-loss recovery. Nothing changed.
     #[must_use]
@@ -93,6 +107,7 @@ impl fmt::Display for WriterError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.kind {
             Kind::Input(what) => write!(f, "{what} is above 2^53 - 1"),
+            Kind::Refused(detail) => write!(f, "refused: {detail}"),
             Kind::OutOfOrder(what) => write!(f, "out of order: {what}"),
             Kind::Stopped => f.write_str("the writer has stopped"),
             Kind::Replay(at, detail) => write!(f, "replay at {at}: {detail}"),

@@ -1,3 +1,4 @@
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use fbx_core::AccountId;
 use fbx_core::engine::LOT_SATS;
 use serde_json::{Map, Value, json};
@@ -9,6 +10,9 @@ use crate::kinds::{Asset, asset_id, decimal, fields, number, text};
 use crate::position::{Generation, Position, UtcMicros};
 use crate::record::{Body, canonical_text, format_time, hex, parse_hex128, parse_time};
 use crate::segment::SegmentKey;
+
+/// What a `house_adjusted`'s signed bytes start with.
+pub const HOUSE_ADJUSTED_TAG: &str = "fbx-house-adjusted-v1";
 
 /// The most hex characters a prepared transaction's `tx` may hold (record format 2, section 4).
 const MAX_TX_HEX: usize = 1 << 20;
@@ -647,6 +651,50 @@ impl CustodyEvent {
             "nonce": format!("{nonce:032x}"),
             "reason": adjust_name(*reason),
         }))
+    }
+
+    /// The bytes a `house_adjusted`'s operators sign: `fbx-house-adjusted-v1`, then the
+    /// canonical JSON of its body without `operators` (record format 2, section 4).
+    ///
+    /// # Errors
+    ///
+    /// Fails if this is not a `house_adjusted`.
+    pub fn signed_message(&self) -> Result<Vec<u8>, JournalError> {
+        let mut message = HOUSE_ADJUSTED_TAG.as_bytes().to_vec();
+        message.extend_from_slice(canonical_text(&self.house_adjusted_unsigned()?)?.as_bytes());
+        Ok(message)
+    }
+
+    /// Checks a `house_adjusted`'s two signatures against the generation's two operator keys:
+    /// both keys sign, and each signature verifies (Ed25519, RFC 8032).
+    ///
+    /// # Errors
+    ///
+    /// Fails if this is not a `house_adjusted`, if its operators are not exactly `keys`, or if a
+    /// signature does not verify, naming the operator.
+    pub fn verify_operators(&self, keys: &[OperatorKey; 2]) -> Result<(), JournalError> {
+        let Self::HouseAdjusted { operators, .. } = self else {
+            return Err(JournalError::new("not a house_adjusted", self.kind()));
+        };
+        if operators.map(|s| s.operator) != *keys {
+            return Err(JournalError::new(
+                "a house_adjusted not signed by both of the generation's operator keys",
+                operators[1].operator,
+            ));
+        }
+        let message = self.signed_message()?;
+        for s in operators {
+            let key = VerifyingKey::from_bytes(s.operator.as_bytes())
+                .map_err(|e| JournalError::new("an operator key that is no Ed25519 key", e))?;
+            key.verify(&message, &Signature::from_bytes(&s.signature))
+                .map_err(|_e| {
+                    JournalError::new(
+                        "a house_adjusted signature that does not verify",
+                        s.operator,
+                    )
+                })?;
+        }
+        Ok(())
     }
 
     pub(crate) fn from_value(kind: &str, value: &Value) -> Option<Result<Self, JournalError>> {
