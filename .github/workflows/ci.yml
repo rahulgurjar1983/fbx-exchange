@@ -100,6 +100,8 @@ jobs:
         run: python3 check/lints_deny.py
       - name: test
         run: cargo +1.96.0 test --workspace --locked
+      - name: every test drops the database it made (#86)
+        run: check/test_db_leftovers.sh "${{ job.services.postgres.id }}"
       - name: seal speed (Done when 9, core alone)
         run: cargo +1.96.0 run --release --locked -p fbx-core --example seal_speed
       - name: cargo-hack
