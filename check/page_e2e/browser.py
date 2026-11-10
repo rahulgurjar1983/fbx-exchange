@@ -565,6 +565,10 @@ def recovery_and_throttling(run, page, opened):
 
 
 def keys_section(run, page):
+    token = session(page)["csrf"]
+    start = len(run.requests)
+    logs = []
+    page.on("console", lambda m: logs.append(m.text))
     page.get_by_label("Scope").select_option("trade")
     page.get_by_role("button", name="Create key").click()
     expect(page.get_by_text("this is shown once; store it now")).to_be_visible()
@@ -573,6 +577,9 @@ def keys_section(run, page):
     if not re.fullmatch(r"[0-9a-f]{32}", key_id) or not re.fullmatch(r"[0-9a-f]{64}", secret):
         fail(f"the new key is shown as {key_id!r} and a secret of {len(secret)} characters")
     key = {"id": key_id, "secret": secret}
+    kept = page.evaluate("JSON.stringify([localStorage, sessionStorage, document.cookie, location.href, history.state])")
+    if secret in kept or any(secret in r.url for r in run.requests):
+        fail("the key's secret reached the page's storage, cookies, address or a request's URL")
     status, v = signed(key, "POST", "/v1/orders", {"client_id": 7_700, "side": "buy", "price": 9_000_000, "lots": 1, "tif": "gtc"})
     if status != 200:
         fail(f"an order with the page's new key answered {status}: {v}")
@@ -594,15 +601,28 @@ def keys_section(run, page):
         fail(f"the revoked key's next request answered {status}: {v}")
     passed("the page makes a key and shows its secret once; the key trades, is listed with its remembered address, has its addresses cleared, and once revoked is refused")
 
-    page.route(re.compile(r".*/v1/keys$"), lambda route: route.abort() if route.request.method == "POST" else route.continue_())
+    def lost(route):
+        if route.request.method != "POST":
+            route.continue_()
+            return
+        route.fetch()
+        route.abort()
+
+    creates = len([r for r in run.requests if r.method == "POST" and r.url == BASE + "/v1/keys"])
+    listed_before = page.request.get("/v1/keys").json()["keys"]
+    page.route(re.compile(r".*/v1/keys$"), lost)
     page.get_by_role("button", name="Create key").click()
     expect(status_line(page)).to_contain_text("outcome unknown: revoke any key you do not recognise and create it again")
     page.unroute(re.compile(r".*/v1/keys$"))
+    sent = len([r for r in run.requests if r.method == "POST" and r.url == BASE + "/v1/keys"]) - creates
+    made = len(page.request.get("/v1/keys").json()["keys"]) - len(listed_before)
+    if (sent, made) != (1, 1):
+        fail(f"a create whose answer was lost after the server made the key sent {sent} creates and made {made} keys, not one")
     page.route(re.compile(r".*/v1/keys$"), lambda route: route.fulfill(status=403, headers={"Cache-Control": "no-store"}, json={"code": "environment", "message": "not here"}) if route.request.method == "POST" else route.continue_())
     page.get_by_role("button", name="Create key").click()
     expect(status_line(page)).to_contain_text("keys are not offered here yet")
     page.unroute(re.compile(r".*/v1/keys$"))
-    passed("a lost key creation tells the user to revoke any key they do not recognise and create it again; a 403 environment says keys are not offered here yet")
+    passed("a key creation the server made but whose answer was lost is sent once and tells the user to revoke any key they do not recognise and create it again; a 403 environment says keys are not offered here yet")
 
     suspended = "ab" * 16
     state = {"confirmed": False}
@@ -612,12 +632,14 @@ def keys_section(run, page):
             route.continue_()
             return
         body = route.fetch().json()
-        body["keys"].append({"id": suspended, "scope": "read", "ranges": [], "addresses": [],
+        body["keys"].append({"id": suspended, "scope": SCRIPT, "ranges": [SCRIPT], "addresses": [SCRIPT],
                              "state": "active" if state["confirmed"] else "suspended"})
+        body["keys"].append({"id": "../../v1/orders", "scope": "trade", "ranges": [], "addresses": ["198.51.100.7"],
+                             "state": "suspended"})
         route.fulfill(status=200, headers={"Cache-Control": "no-store"}, json=body)
 
     def confirm(route):
-        state["confirmed"] = route.request.headers.get("x-csrf-token") is not None
+        state["confirmed"] = route.request.headers.get("x-csrf-token") == token
         route.fulfill(status=200, headers={"Cache-Control": "no-store"}, json={"done": True})
 
     page.route(re.compile(r".*/v1/keys$"), listed)
@@ -630,9 +652,39 @@ def keys_section(run, page):
     if not state["confirmed"]:
         fail("the confirm was sent without the session's CSRF token")
     expect(row.get_by_role("button", name="Confirm")).to_have_count(0)
+    expect(row).to_contain_text(SCRIPT)
+    if page.evaluate("window.__pwned === 1") or page.get_by_role("row").filter(has_text="../").count():
+        fail("a key list carrying markup ran it, or a key id that is not 32 hex digits was shown")
     page.unroute(re.compile(rf".*/v1/keys/{suspended}/confirm$"))
     page.unroute(re.compile(r".*/v1/keys$"))
-    passed("a suspended key is shown with a Confirm button that sends the session's token, and is active after it")
+    writes = [r for r in run.requests[start:] if "/v1/keys" in r.url and r.method != "GET"]
+    if not writes or any(r.headers.get("x-csrf-token") != token for r in writes):
+        fail("a key write was sent without the session's CSRF token")
+    stray = [r.url for r in run.requests[start:] if r.method != "GET" and not re.fullmatch(re.escape(BASE) + r"/v1/keys(/[0-9a-f]{32}(/confirm|/addresses)?)?", r.url)]
+    if stray:
+        fail(f"a key write went to a path no key id of 32 hex digits makes: {stray}")
+    if any(secret in line for line in logs):
+        fail("the key's secret was written to the console")
+    passed("a suspended key is shown with a Confirm button that sends the session's token, and is active after it; every key write carries that token; key fields carrying markup are shown as text; a key id that is not 32 hex digits is never shown or sent; the secret never reaches the console")
+
+
+def stale_key(run, page):
+    page.evaluate("window.__holdKind('write')")
+    page.get_by_label("Scope").select_option("read")
+    page.get_by_role("button", name="Create key").click()
+    until(page, "window.__held > 0")
+    page.evaluate("window.__hold = null")
+    page.get_by_role("button", name="Sign out").click()
+    heading(page, "Sign in")
+    next_account(page)
+    page.evaluate("window.__release()")
+    until(page, "window.__consumed > 0")
+    page.evaluate("new Promise((done) => setTimeout(done, 0))")
+    if page.get_by_label("Key secret").count() or page.get_by_text("this is shown once; store it now").count():
+        fail("a key created by the account that signed out was shown to the next account to sign in, with its secret")
+    page.get_by_role("button", name="Refresh keys").click()
+    expect(page.get_by_role("row").filter(has_text=re.compile(r"[0-9a-f]{32}"))).to_have_count(0)
+    passed("a key creation still in flight at sign-out is dropped: the next account to sign in never sees its id or secret")
 
 
 def double_clicks(run, page):
@@ -1013,6 +1065,7 @@ def main():
         amounts(page)
         keys_section(run, page)
         double_clicks(run, page)
+        stale_key(run, page)
         stale_refresh(run, page)
         stale_session(run, page)
         ctx.close()
