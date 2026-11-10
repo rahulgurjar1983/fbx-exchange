@@ -105,6 +105,12 @@ workspace "fbx-exchange" "A frequent batch auction exchange: matching, API, reco
                 properties {
                     "ci" "check, docker-smoke"
                 }
+                testdb = component "fbx-test-db" "The tests' databases, each dropped when its test ends, so the test server's data fits in memory" "Rust" {
+                    properties {
+                        "crate" "fbx-test-db"
+                        "patterns" "Clean room: every test drops the database it made, passing or failing, and a check after the run finds none left"
+                    }
+                }
             }
         }
 
@@ -140,6 +146,7 @@ workspace "fbx-exchange" "A frequent batch auction exchange: matching, API, reco
         owner -> github "Reviews milestones, steers through the Claude Doc" "web"
         github -> ci "Runs on each push" "GitHub Actions"
         ci -> server "Builds and tests" "cargo, Docker"
+        testdb -> db "Drops each test's database on the throwaway test server, a PostgreSQL like the journal's" "SQL"
     }
 
     views {
@@ -153,6 +160,10 @@ workspace "fbx-exchange" "A frequent batch auction exchange: matching, API, reco
             autolayout lr
         }
         component server "server" "Inside the exchange server: the crates and the order a request takes" {
+            include *
+            autolayout lr
+        }
+        component ci "ci" "Inside CI: the tests' databases, each dropped when its test ends" {
             include *
             autolayout lr
         }
