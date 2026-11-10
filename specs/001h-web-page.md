@@ -155,7 +155,7 @@ micro-USDT and satoshis and are shown the same way, however large.
 
 ## Phase 2: API keys (after `/v1/keys` is built)
 
-A Keys screen, AAL2 only, on the routes spec 1 part 2 lists: create with a scope and optional
+An API keys section on the trading screen (so AAL2 only), on the routes spec 1 part 2 lists: create with a scope and optional
 address ranges (the secret is shown once, as text, with "this is shown once; store it now"),
 list with each key's state and remembered addresses, revoke, confirm a suspended key, and clear a
 key's remembered addresses. A create whose answer is lost is shown as "outcome unknown: revoke
@@ -244,6 +244,10 @@ specifies them with the API.
 1. In the same browser run: create a key on the page; the test places an order with it; the
    page lists it with its remembered address; clear the addresses; revoke it; the test's next
    request with it is 401. The secret appears once and is not in any later answer or screen.
+2. A creation whose answer is lost shows "outcome unknown: revoke any key you do not recognise
+   and create it again"; a 403 `environment` shows "keys are not offered here yet"; a suspended
+   key (a stand-in list, since the browser run makes no recovery) is confirmed with the
+   session's token and is shown active after it.
 
 ## Verify
 
