@@ -1,3 +1,4 @@
+import copy
 import datetime
 import hashlib
 import json
@@ -381,12 +382,6 @@ class Replay:
                 left = self.total(asset)
                 right = self.inflow[asset] - self.outflow[asset] + self.adjusted[asset]
                 checks[f"{asset}: U + S + H + F = I - O + J after {self.cause} (section 4)"] = left == right
-            for (acct, asset), v in self.bal.items():
-                role = LEDGERS.get(acct)
-                if role and role[0] == "02":
-                    checks[f"the {asset} suspense never goes below zero"] = v[0] >= 0
-                elif role and v[0] < 0 and self.cause not in HOUSE_MAY_GO_NEGATIVE:
-                    checks[f"the {asset} house goes below zero only through a send, a failure, a removal or an adjustment (section 3)"] = False
         self.pending = {}
         self.cause = None
         self.last_key = None
@@ -406,8 +401,14 @@ class Replay:
         delta = self.pending.pop(key, [0, 0, 0])
         new = [old[i] + delta[i] for i in range(3)]
         checks["the balance is the one before plus its cause's move"] = [signed_value(body["available"]), int(body["held"]), int(body["reserved"])] == new
-        if not account.startswith("ff") and new[0] < 0:
-            checks["a user goes below zero only through a removal, a paid-twice or a failure reversal (section 3)"] = self.cause in USER_MAY_GO_NEGATIVE
+        if new[0] < 0 and delta[0] < 0:
+            role = LEDGERS.get(account)
+            if role is None:
+                checks["a user goes below zero only through a removal, a paid-twice or a failure reversal (section 3)"] = self.cause in USER_MAY_GO_NEGATIVE
+            elif role[0] == "02":
+                checks[f"the {body['asset']} suspense never goes below zero (section 3)"] = False
+            else:
+                checks[f"the {body['asset']} house goes below zero only through a send, a failure, a removal or an adjustment (section 3)"] = self.cause in HOUSE_MAY_GO_NEGATIVE
         self.bal[key] = new
 
     def key(self, checks, kind, key):
@@ -446,6 +447,14 @@ class Replay:
     def on_order_rejected(self, checks, record, body, account, gen):
         if body.get("reason") == "frozen":
             checks["frozen names an account with debt (section 4, the freeze)"] = self.frozen(account)
+
+    def on_request_refused(self, checks, record, body, account, gen):
+        if body.get("reason") == "frozen":
+            checks["frozen names an account with debt (section 4, the freeze)"] = self.frozen(account)
+            checks["a request refused frozen is a modify (section 4, the freeze)"] = body.get("request") == "modify"
+
+    def on_order_replaced(self, checks, record, body, account, gen):
+        checks["a modify that changes the price or raises the size is refused while frozen (section 4, the freeze)"] = not self.frozen(account)
 
     def on_snapshot(self, checks, record, body, account, gen):
         self.snapshot_seq = record["seq"]
@@ -751,7 +760,7 @@ class Replay:
         checks["every out entry names a prepared attempt on the asset's rails or whose fee coin it is; a cancel's is its network fee, in the fee coin's record"] = outs_ok
         total = int(body["holdings"]) + sum(int(o["amount"]) for o in body["final_unjournaled_out"]) - sum(int(x["amount"]) for x in body["final_unjournaled_in"]) - int(body["owed"])
         checks["holdings + out - in - owed = difference (section 4)"] = total == signed_value(body["difference"])
-        self.reconciled[asset] = cut["seq"]
+        self.reconciled[asset] = record["seq"]
         if signed_value(body["difference"]) < 0:
             self.paused.add(asset)
         else:
@@ -876,6 +885,7 @@ class Journal:
         self.confirmed_last = None
         self.tail = None
         self.replay = Replay()
+        self.states = {}
 
     def active(self, gen, seq):
         record = self.records.get((gen, seq))
@@ -931,6 +941,10 @@ def journal_checks(j, record, item):
             for (g, s) in list(j.records):
                 if g == body.get("parent_gen") and isinstance(body.get("parent_seq"), int) and s > body["parent_seq"]:
                     j.orphaned.add((g, s))
+            restored = j.states.get((body.get("parent_gen"), body.get("parent_seq")))
+            if restored is not None:
+                j.replay = copy.deepcopy(restored[0])
+                j.confirmed_last = restored[1]
         else:
             gen = Generation(record["fmt"], body.get("rails"), body.get("operators"))
         checks["a generation starts once"] = record["gen"] not in j.generations
@@ -1015,6 +1029,7 @@ def run(journal, items):
         journal.hashes[(record.get("gen"), record.get("seq"))] = item["hash"]
         journal.records[(record.get("gen"), record.get("seq"))] = record
         journal.tail = (record.get("gen"), record.get("seq"))
+        journal.states[journal.tail] = (copy.deepcopy(journal.replay), journal.confirmed_last)
         for name, ok in checks.items():
             fails += not ok
             print(f"{'PASS' if ok else 'FAIL'} {journal.name} line {i + 1} ({record.get('kind')}): {name}")

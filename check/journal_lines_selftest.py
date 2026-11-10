@@ -36,7 +36,7 @@ def rechain(lines, start):
     out = [dict(item) for item in lines]
     for i in range(start, len(records)):
         r = records[i]
-        if i > start and r["kind"] not in ("launch", "format_upgrade", "region_loss_recovery") and r["seq"] > 1:
+        if i > 0 and r["kind"] not in ("launch", "format_upgrade", "region_loss_recovery") and r["seq"] > 1:
             r["prev"] = out[i - 1]["hash"]
         line = canonical(r)
         out[i] = {"line": line, "hash": hashlib.sha256(line.encode()).hexdigest()}
@@ -119,6 +119,117 @@ def ed25519_problems():
         if ed.verify(bytes.fromhex(public), m + b"x", sig):
             found.append(f"RFC 8032 test {n}: a changed message verifies")
     return found
+
+
+def insert_after(doc, index, records):
+    doc = copy.deepcopy(doc)
+    lines = doc["journals"][0]["lines"]
+    old = [json.loads(item["line"]) for item in lines]
+    shift = len(records)
+    pivot = old[index]["seq"]
+    moved = lambda s: s + shift if s > pivot else s
+    for r in old[index + 1:]:
+        r["seq"] += shift
+        b = r["body"]
+        if r["kind"] == "outcome":
+            b["batch_seq"] = moved(b["batch_seq"])
+        if r["kind"] == "segment_confirmed":
+            g, s = b["segment"].split("/")
+            b["segment"] = f"{g}/{moved(int(s)):020d}"
+            b["last"]["seq"] = moved(b["last"]["seq"])
+    for n, r in enumerate(records, 1):
+        r["seq"] = pivot + n
+    lines = [dict(i) for i in lines[: index + 1]] + [{"line": canonical(r), "hash": ""} for r in records + old[index + 1 :]]
+    doc["journals"][0]["lines"] = rechain(lines, index + 1)
+    return doc
+
+
+def record_like(doc, kind, nth=0):
+    lines = doc["journals"][0]["lines"]
+    return json.loads(lines[first(lines, kind, nth)]["line"])
+
+
+def signed_adjustment(doc, body):
+    sys.path.insert(0, str(HERE))
+    import ed25519_rfc8032 as ed
+    secrets = [bytes.fromhex(s) for s in doc["operator_secrets"]]
+    message = b"fbx-house-adjusted-v1" + canonical(body).encode()
+    keys = sorted((ed.secret_to_public(s).hex(), s) for s in secrets)
+    return dict(body, operators=[{"operator": k, "signature": ed.sign(s, message).hex()} for k, s in keys])
+
+
+def partial_repayment(doc):
+    lines = doc["journals"][0]["lines"]
+    removal = first(lines, "deposit_removed", 1)
+    credit = record_like(doc, "deposit_credited", 1)
+    base = json.loads(lines[removal + 1]["line"])
+    again = dict(credit, body=dict(credit["body"], identity=dict(credit["body"]["identity"], amount="20000", txid="ab" * 32)))
+    balance = dict(base, body=dict(base["body"], available="-30000"))
+    return insert_after(doc, removal + 1, [again, balance])
+
+
+def house_below_zero_then_cursor(doc):
+    lines = doc["journals"][0]["lines"]
+    end = len(lines) - 1
+    tail = json.loads(lines[end]["line"])
+    house = "ff010000000000000000000000425443"
+    held = [json.loads(i["line"]) for i in lines if json.loads(i["line"])["kind"] == "balance" and json.loads(i["line"])["account"] == house][-1]
+    loss = -(int(held["body"]["available"]) + 1)
+    body = signed_adjustment(doc, {"amount": str(loss), "asset": "BTC", "evidence": "a booked loss", "nonce": "c" * 32, "reason": "loss"})
+    adjusted = {"account": house, "body": body, "fmt": 2, "gen": tail["gen"], "kind": "house_adjusted", "prev": "", "time": tail["time"]}
+    balance = {"account": house, "body": dict(held["body"], available="-1"), "fmt": 2, "gen": tail["gen"], "kind": "balance", "prev": "", "time": tail["time"]}
+    cursor = dict(record_like(doc, "custody_cursor"), gen=tail["gen"], time=tail["time"])
+    cursor["body"] = dict(cursor["body"], position={"hash": "d" * 64, "height": 300})
+    return insert_after(doc, end, [adjusted, balance, cursor])
+
+
+def reconciliation_cut_before_the_last(doc):
+    lines = doc["journals"][0]["lines"]
+    rec = first(lines, "reconciliation")
+    first_rec = json.loads(lines[rec]["line"])
+    cut = first_rec["body"]["cut"]["seq"]
+    first_rec["body"]["cut"]["seq"] = cut - 1
+    lines = [dict(i) for i in lines]
+    lines[rec] = {"line": canonical(first_rec), "hash": ""}
+    doc = copy.deepcopy(doc)
+    doc["journals"][0]["lines"] = rechain(lines, rec)
+    second = json.loads(doc["journals"][0]["lines"][rec]["line"])
+    second["body"]["cut"]["seq"] = cut
+    refusal = {"account": "00000000000000000000000000000011", "body": {"book": "BTC-USDT", "expected": 5, "lots": 6, "order": 1, "price": 10200000, "queued_at": None, "reason": "frozen", "reference": 10200000, "request": "modify"}, "fmt": 2, "gen": second["gen"], "kind": "request_refused", "prev": "", "time": second["time"]}
+    return insert_after(doc, rec, [second, refusal])
+
+
+def recovery_restores_the_replay(doc):
+    launch = [json.loads(i["line"]) for i in doc["journals"][1]["lines"]]
+    gen = launch[0]["gen"]
+    t = launch[0]["time"]
+    account = "00000000000000000000000000000011"
+    rail = "BTC/bitcoin-regtest"
+    address = "bcrt1qdepositaddressforaccount11xxxxxxxxx"
+    identity = {"amount": "50000", "k": 0, "network": "bitcoin-regtest", "to": address, "token": None, "txid": "ef" * 32}
+    credit = {"block": {"hash": "aa" * 32, "height": 201}, "identity": identity, "occurrence": 1, "rail": rail}
+    balance = {"asset": "BTC", "available": "50000", "book": None, "held": "0", "reserved": "0"}
+    records = launch + [
+        {"account": account, "body": {}, "kind": "account_opened"},
+        {"account": account, "body": {"address": address, "rail": rail}, "kind": "deposit_address"},
+        {"account": account, "body": credit, "kind": "deposit_credited"},
+        {"account": account, "body": balance, "kind": "balance"},
+    ]
+    for n, r in enumerate(records, 1):
+        r.update(fmt=2, gen=gen, seq=n, time=t)
+        r.setdefault("prev", "")
+    items = rechain([{"line": canonical(r), "hash": ""} for r in records], 0)
+    parent = json.loads(items[3]["line"])
+    recovery = {"account": None, "body": {"orphaned": [f"{gen}/{5:020d}"], "parent_gen": gen, "parent_hash": items[3]["hash"], "parent_seq": 4}, "fmt": 2, "gen": "e" * 32, "kind": "region_loss_recovery", "prev": items[3]["hash"], "seq": 5, "time": t}
+    line = canonical(recovery)
+    items.append({"line": line, "hash": hashlib.sha256(line.encode()).hexdigest()})
+    again = [dict(records[4], gen="e" * 32, seq=6, prev=""), dict(records[5], gen="e" * 32, seq=7, prev="")]
+    for r in again:
+        items.append({"line": canonical(r), "hash": ""})
+    doc = copy.deepcopy(doc)
+    doc["journals"][1]["lines"] = rechain(items, 6)
+    assert parent["seq"] == 4
+    return doc
 
 
 def refused(path_1, path_2, fragment):
@@ -206,7 +317,7 @@ def main():
         "a ledger balance with something held": (0, "balance", body(held="1"), "a ledger balance has no book, nothing held or reserved"),
         "a balance off its cause's move by 1 satoshi": (0, "balance", body(available="10050001"), "the balance is the one before plus its cause's move", 6),
         "a custody balance block naming a book": (0, "balance", body(book="BTC-USDT"), "a custody record's balance block names no book", 6),
-        "a negative suspense balance": (0, "balance", body(available="-1"), "the balance is the one before plus its cause's move", 8),
+        "a suspense balance off its cause's move": (0, "balance", body(available="-1"), "the balance is the one before plus its cause's move", 8),
         "a segment key of 19 digits": (0, "segment_confirmed", lambda r: r["body"].update(segment=r["body"]["segment"][:-1]), "segment_confirmed.segment " + G),
         "a segment key of 21 digits": (0, "segment_confirmed", lambda r: r["body"].update(segment=r["body"]["segment"] + "0"), "segment_confirmed.segment " + G),
         "a segment key in upper case": (0, "segment_confirmed", lambda r: r["body"].update(segment=r["body"]["segment"].upper()), "segment_confirmed.segment " + G),
@@ -280,6 +391,28 @@ def main():
         if outcome:
             fails += 1
             print(f"FAIL a segment_confirmed that skips an older unconfirmed outcome: {outcome}")
+        for what, build in {
+            "a credit that pays only part of a debt": partial_repayment,
+            "a house a booked loss takes below zero, then an unrelated cursor": house_below_zero_then_cursor,
+            "a deposit orphaned by a recovery and journaled again after it": recovery_restores_the_replay,
+        }.items():
+            path = Path(tmp) / "taken.json"
+            path.write_text(json.dumps(build(doc)))
+            r = subprocess.run([sys.executable, "-I", str(CHECK), str(LINES), str(path)], capture_output=True, text=True)
+            if r.returncode != 0:
+                fails += 1
+                named = [line for line in r.stdout.splitlines() if line.startswith("FAIL")][:3] or r.stderr.strip().splitlines()[-1:]
+                print(f"FAIL {what} is refused: {named}")
+        for what, (build, fragment) in {
+            "a reconciliation whose cut is before the last reconciliation record": (reconciliation_cut_before_the_last, "the cut is at or after the asset's last reconciliation"),
+            "a modify refused frozen for an account with no debt": (reconciliation_cut_before_the_last, "frozen names an account with debt"),
+        }.items():
+            path = Path(tmp) / "built.json"
+            path.write_text(json.dumps(build(doc)))
+            outcome = refused(LINES, path, fragment)
+            if outcome:
+                fails += 1
+                print(f"FAIL {what}: {outcome}")
         for what, spec in plants.items():
             journal, kind, change, fragment = spec[:4]
             nth = spec[4] if len(spec) > 4 else 0
@@ -292,7 +425,7 @@ def main():
                 print(f"FAIL {what}: {outcome}")
     if fails:
         sys.exit(f"{fails} failed")
-    print(f"PASS: RFC 8032's test vectors 1 and 2 sign and verify; the journal line oracle takes the published vectors and refuses {len(plants) + 2} planted journals, each by the check that names its breach")
+    print(f"PASS: RFC 8032's test vectors 1 and 2 sign and verify; the journal line oracle takes the published vectors and refuses {len(plants) + 4} planted journals, each by the check that names its breach, and takes 3 journals that bend no rule")
 
 
 def reuse_nonce(doc):
