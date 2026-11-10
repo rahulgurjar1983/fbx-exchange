@@ -2678,6 +2678,10 @@ async fn a_format_2_writer_upgrades_a_format_1_journal_once_and_alone() {
         "the upgrade is appended alone"
     );
     let upgrade = after.last().expect("the upgrade");
+    assert!(
+        alone(&transactions(&w).await, upgrade.position.seq()),
+        "the upgrade commits in a transaction of its own"
+    );
     assert_eq!(upgrade.format, RecordFormat::Two);
     assert_eq!(upgrade.position, Position::new(G2, tail.position.seq() + 1));
     let Body::FormatUpgrade {
@@ -2735,6 +2739,84 @@ async fn a_format_2_writer_on_an_empty_journal_launches_at_format_2() {
             .any(|r| matches!(r.body, Body::FormatUpgrade { .. })),
         "a format-2 launch needs no upgrade"
     );
+    assert!(
+        !alone(&transactions(&w).await, 1),
+        "the launch and its listing commit together, so the check can tell"
+    );
+    drop(writer);
+    tokio::time::sleep(PAST_LEASE).await;
+    let again = w.start_format_2("b", G2).await;
+    assert_eq!(
+        again.records().await.expect("records"),
+        records,
+        "a format-2 journal replays and is not upgraded"
+    );
+    drop(again);
+    tokio::time::sleep(PAST_LEASE).await;
+    let db = JournalDb::connect(&w.writer_url, "c", LEASE)
+        .await
+        .expect("the lease is free");
+    Writer::start_from_launch(
+        db,
+        w.store.clone(),
+        G1,
+        UtcMicros::new(T0 + 200_000_000),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("a format-2 launch replays from the launch");
+}
+
+async fn transactions(w: &World) -> Vec<(i64, String)> {
+    let client = connect(&w.writer_url).await;
+    client
+        .query(
+            "SELECT seq, xmin::text FROM public.journal ORDER BY seq",
+            &[],
+        )
+        .await
+        .expect("the journal's rows")
+        .iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect()
+}
+
+fn alone(rows: &[(i64, String)], seq: u64) -> bool {
+    let seq = i64::try_from(seq).expect("a seq");
+    let Some((_, mine)) = rows.iter().find(|(s, _)| *s == seq) else {
+        return false;
+    };
+    rows.iter().filter(|(_, x)| x == mine).count() == 1
+}
+
+#[tokio::test]
+async fn a_format_2_writer_restored_from_a_snapshot_upgrades_after_it() {
+    let w = world().await;
+    let (writer, at) = snapshot_after_a_session(&w).await;
+    let before = writer.records().await.expect("records");
+    let tail = before.last().expect("a tail").clone();
+    drop(writer);
+    tokio::time::sleep(PAST_LEASE).await;
+    let upgraded = w.start_format_2("b", G2).await;
+    assert_eq!(
+        upgraded.restored_from(),
+        Some(at),
+        "restored from the snapshot"
+    );
+    let after = upgraded.records().await.expect("records");
+    assert_eq!(after.len(), before.len() + 1);
+    let upgrade = after.last().expect("the upgrade");
+    let Body::FormatUpgrade { parent, .. } = &upgrade.body else {
+        panic!("not an upgrade: {:?}", upgrade.body)
+    };
+    assert_eq!(
+        *parent,
+        Checkpoint::new(tail.position, tail.hash().expect("a hash"))
+    );
+    assert!(
+        alone(&transactions(&w).await, upgrade.position.seq()),
+        "the upgrade commits in a transaction of its own"
+    );
 }
 
 #[tokio::test]
@@ -2767,6 +2849,10 @@ async fn an_upgrade_between_a_seal_and_its_outcome_replays_and_the_outcome_names
         records[at - 1].position,
         batch,
         "the upgrade follows the seal"
+    );
+    assert!(
+        alone(&transactions(&w).await, records[at].position.seq()),
+        "the upgrade commits alone, before the restored batch's outcome"
     );
     let Body::Outcome { batch: named, .. } = &records[at + 1].body else {
         panic!(

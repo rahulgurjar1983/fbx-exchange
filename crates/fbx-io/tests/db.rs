@@ -1169,18 +1169,14 @@ async fn the_database_refuses_record_format_breaks() {
         "a format_upgrade with fmt 1",
     )
     .await;
-    let early = Chain::resume(
-        fbx_journal::Checkpoint::new(r[2].position, r[2].hash().expect("hash")),
-        RecordFormat::One,
-    );
-    let (_, not_from_tail) = early
-        .upgrade(Generation::new(2), UtcMicros::new(T0 + 10_000), custody())
-        .expect("upgrade");
+    let mut not_from_tail: serde_json::Value = serde_json::from_str(&upgrade_line).expect("JSON");
+    not_from_tail["body"]["parent_seq"] = r[2].position.seq().into();
+    not_from_tail["body"]["parent_hash"] = r[2].hash().expect("hash").to_string().into();
     refused(
         &db,
         &w,
-        vec![not_from_tail.to_line().expect("line")],
-        "an upgrade not from the tail",
+        vec![not_from_tail.to_string()],
+        "an upgrade that follows the tail but names an earlier record as its parent",
     )
     .await;
     let (mut upgraded, upgrade) = chain

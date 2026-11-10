@@ -329,15 +329,24 @@ fn custody_terms_follow_section_2() {
 }
 
 fn store(records: &[Record]) -> BTreeMap<SegmentKey, Vec<u8>> {
-    let mut by_generation: BTreeMap<Generation, Vec<Record>> = BTreeMap::new();
+    let mut runs: Vec<Vec<Record>> = Vec::new();
     for r in records {
-        by_generation
-            .entry(r.position.generation())
-            .or_default()
-            .push(r.clone());
+        let starts = matches!(
+            r.body,
+            Body::Launch { .. } | Body::FormatUpgrade { .. } | Body::RegionLossRecovery { .. }
+        );
+        match runs.last_mut() {
+            Some(run)
+                if !starts
+                    && run.last().map(|l| l.position.generation())
+                        == Some(r.position.generation()) =>
+            {
+                run.push(r.clone());
+            }
+            _ => runs.push(vec![r.clone()]),
+        }
     }
-    by_generation
-        .values()
+    runs.iter()
         .map(|rs| {
             let s = Segment::cut(rs).expect("cut");
             (s.key(), s.bytes().to_vec())
@@ -430,5 +439,92 @@ fn a_recovery_after_the_upgrade_keeps_format_2() {
         matches!(w.stop, Stop::Mismatch(_)),
         "a format-1 recovery after the upgrade: {:?}",
         w.stop
+    );
+}
+
+#[test]
+fn a_walk_from_a_format_2_checkpoint_refuses_a_format_1_record_after_it() {
+    let custody = custody_of(&journals()[0][2].line);
+    let g1 = Generation::new(0x11);
+    let g2 = Generation::new(0x22);
+    let (mut chain, launch) = Chain::launch(g1, UtcMicros::new(1), 1).expect("launch");
+    let mut records = vec![launch, sample(&mut chain, 1)];
+    let (mut upgraded, upgrade) = chain
+        .upgrade(g2, UtcMicros::new(10), custody)
+        .expect("upgrade");
+    records.push(upgrade);
+    records.push(sample(&mut upgraded, 2));
+    let from = records[3].clone().position_checkpoint();
+    let mut odd = Chain::resume(from, RecordFormat::One);
+    records.push(sample(&mut odd, 3));
+    let w = walk(&store(&records), from);
+    assert!(matches!(w.stop, Stop::Mismatch(_)), "{:?}", w.stop);
+    assert!(w.records.is_empty(), "{:?}", w.records);
+}
+
+fn forged_upgrade(parent: Checkpoint, generation: Generation, custody: Custody) -> Record {
+    Record {
+        position: fbx_journal::Position::new(generation, parent.position.seq() + 1),
+        format: RecordFormat::Two,
+        time: UtcMicros::new(50),
+        account: None,
+        prev: parent.hash,
+        body: Body::FormatUpgrade {
+            parent,
+            from_format: 1,
+            custody,
+            rule_version: 1,
+        },
+    }
+}
+
+#[test]
+fn the_walk_refuses_an_upgrade_from_a_format_2_tail_or_into_a_used_generation() {
+    let custody = custody_of(&journals()[0][2].line);
+    let g1 = Generation::new(0x11);
+    let g2 = Generation::new(0x22);
+    let g3 = Generation::new(0x33);
+    let (mut chain, launch) = Chain::launch(g1, UtcMicros::new(1), 1).expect("launch");
+    let mut records = vec![launch, sample(&mut chain, 1)];
+    let (mut upgraded, upgrade) = chain
+        .upgrade(g2, UtcMicros::new(10), custody.clone())
+        .expect("upgrade");
+    records.push(upgrade);
+    records.push(sample(&mut upgraded, 2));
+    let mut twice = records.clone();
+    twice.push(forged_upgrade(upgraded.head(), g3, custody.clone()));
+    let w = walk(&store(&twice), Checkpoint::before_launch(g1));
+    assert_eq!(
+        w.records.len(),
+        4,
+        "the walk stops before an upgrade from format 2"
+    );
+    assert_ne!(w.stop, Stop::End);
+
+    let (mut chain, launch) = Chain::launch(g1, UtcMicros::new(1), 1).expect("launch");
+    let mut records = vec![launch, sample(&mut chain, 1)];
+    let (recovered, recovery) = Chain::recover(
+        g3,
+        chain.head(),
+        RecordFormat::One,
+        vec![],
+        UtcMicros::new(5),
+    )
+    .expect("recover");
+    records.push(recovery);
+    let (_, back) = recovered
+        .upgrade(g1, UtcMicros::new(10), custody)
+        .expect("an upgrade naming the launch's generation");
+    records.push(back);
+    let w = walk(&store(&records), Checkpoint::before_launch(g1));
+    assert_eq!(
+        w.records.len(),
+        3,
+        "the walk does not follow an upgrade into a used generation"
+    );
+    assert_eq!(
+        w.unreached.len(),
+        1,
+        "the upgrade's segment is left unreached"
     );
 }
