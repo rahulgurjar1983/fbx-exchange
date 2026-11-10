@@ -56,7 +56,7 @@ FORCE_IDS = """
   window.fetch = async (...args) => {
     const url = String(args[0]);
     const method = ((args[1] && args[1].method) || "GET").toUpperCase();
-    const kind = url.includes("/v1/history") ? "history" : url.includes("/v1/session") ? "session" : method !== "GET" ? "write" : null;
+    const kind = url.includes("/v1/history") ? "history" : url.includes("/v1/session") ? "session" : url.includes("/self-service/logout/browser") ? "logout" : method !== "GET" ? "write" : null;
     if (kind && window.__holdSend === kind) {
       window.__holdSend = null;
       window.__sendHeld += 1;
@@ -776,10 +776,31 @@ def failures(run, email, password, secret, step):
     expect(status_line(page)).to_have_text("sign-out failed: your session may still be active")
     expect(page.get_by_role("button", name="Try again")).to_be_visible()
     heading(page, "Trading")
+    before = len(run.requests)
+    page.get_by_role("button", name="Cancel all").click()
+    place(page, "buy", "100000.005", "0.0001")
+    page.evaluate("new Promise((done) => setTimeout(done, 0))")
+    expect(status_line(page)).to_have_text("sign-out failed: your session may still be active")
+    if any(r.url.startswith(BASE + "/v1/") for r in run.requests[before:]):
+        fail("a trading control clicked after a failed sign-out sent a request")
     page.unroute(re.compile(r".*/auth/self-service/logout\?token=.*"))
     page.reload()
     heading(page, "Sign in")
-    passed("a sign-out stopped before Kratos says it failed and the session stays; one whose answer was lost after Kratos ended the session says it failed, a read in flight that comes back 401 changes nothing, and a reload shows Sign in")
+
+    next_account(page)
+    page.evaluate("window.__holdSendKind('logout')")
+    page.get_by_role("button", name="Sign out").click()
+    until(page, "window.__sendHeld > 0")
+    page.get_by_role("button", name="Sign out").click()
+    heading(page, "Sign in")
+    expect(status_line(page)).to_have_text("signed out")
+    with page.expect_response(re.compile(r".*/auth/self-service/logout/browser$")):
+        page.evaluate("window.__releaseSend()")
+    until(page, "window.__sendConsumed > 0")
+    page.evaluate("new Promise((done) => setTimeout(done, 0))")
+    expect(status_line(page)).to_have_text("signed out")
+    heading(page, "Sign in")
+    passed("a sign-out stopped before Kratos says it failed and the session stays; one whose answer was lost after Kratos ended the session says it failed, a read in flight that comes back 401 changes nothing, a trading control sends nothing, and a reload shows Sign in; an earlier sign-out answered after a later one succeeded changes nothing")
     ctx.close()
     return step
 
