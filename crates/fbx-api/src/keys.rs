@@ -1,6 +1,7 @@
 //! API keys in the identity database (spec 1 part 2, "API keys").
 
 use std::fmt;
+use std::net::IpAddr;
 use std::str::FromStr;
 
 use aes_gcm::aead::{Aead, Payload};
@@ -30,6 +31,22 @@ impl Scope {
             Self::Trade => "trade",
         }
     }
+}
+
+/// One key as its account's page lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listed {
+    /// Its id.
+    pub id: [u8; 16],
+    /// What it may do.
+    pub scope: Scope,
+    /// The addresses it works from; empty means any.
+    pub ranges: Vec<IpNet>,
+    /// Its state.
+    pub state: KeyState,
+    /// The address units it has been used from, in the order it first was (a key with ranges
+    /// remembers none).
+    pub addresses: Vec<IpAddr>,
 }
 
 /// A key's state.
@@ -211,6 +228,48 @@ impl Keys {
         ranges: &[IpNet],
     ) -> Result<([u8; 16], [u8; 32]), KeyError> {
         self.insert(account, scope, ranges, Made::Active).await
+    }
+
+    /// The region-loss recovery's sweep for `generation`, once: in one statement it records the
+    /// generation as swept and, only if it was not already, suspends for it every key `active`,
+    /// or still `suspended` from an earlier recovery. A restart mid-recovery therefore suspends
+    /// nothing, and a key made after the sweep, by the page or the command, is never swept for
+    /// that generation. Returns the keys it suspended (spec 1 part 2, API keys, item 1).
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error.
+    pub async fn suspend_for(&self, generation: u128) -> Result<u64, KeyError> {
+        Ok(self
+            .client
+            .execute(
+                "WITH first AS (INSERT INTO key_sweep (generation) VALUES ($1) \
+                 ON CONFLICT DO NOTHING RETURNING generation) \
+                 UPDATE api_key SET state = 'suspended', suspended_for = $1 \
+                 WHERE EXISTS (SELECT 1 FROM first) AND state IN ('active', 'suspended') \
+                 AND suspended_for IS DISTINCT FROM $1",
+                &[&generation.to_be_bytes().as_slice()],
+            )
+            .await?)
+    }
+
+    /// Confirms a key `suspended` for `generation`: `active` again. `false` if the key is in any
+    /// other state, or was suspended for another generation (a confirm from before a later
+    /// recovery).
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error.
+    pub async fn confirm(&self, id: [u8; 16], generation: u128) -> Result<bool, KeyError> {
+        let n = self
+            .client
+            .execute(
+                "UPDATE api_key SET state = 'active' \
+                 WHERE id = $1 AND state = 'suspended' AND suspended_for = $2",
+                &[&id.as_slice(), &generation.to_be_bytes().as_slice()],
+            )
+            .await?;
+        Ok(n == 1)
     }
 
     async fn insert(
@@ -421,6 +480,127 @@ impl Keys {
             .query_opt("SELECT 1 FROM account WHERE identity = $1", &[&identity])
             .await?
             .is_some())
+    }
+
+    /// The account a key belongs to, if the key exists.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error.
+    pub async fn owner(&self, id: [u8; 16]) -> Result<Option<AccountId>, KeyError> {
+        let Some(row) = self
+            .client
+            .query_opt(
+                "SELECT account FROM api_key WHERE id = $1",
+                &[&id.as_slice()],
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        let account: Vec<u8> = row.get(0);
+        let account: [u8; 16] = account
+            .try_into()
+            .map_err(|_e| KeyError("an account of the wrong length".into()))?;
+        Ok(Some(AccountId::new(u128::from_be_bytes(account))))
+    }
+
+    /// An account's keys as its page lists them, each with its remembered address units, and no
+    /// secret.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error.
+    pub async fn list(&self, account: AccountId) -> Result<Vec<Listed>, KeyError> {
+        let rows = self
+            .client
+            .query(
+                "SELECT k.id, k.scope, k.ranges, k.state, \
+                 coalesce(array_agg(a.address ORDER BY a.slot) FILTER (WHERE a.address IS NOT NULL), '{}') \
+                 FROM api_key k LEFT JOIN api_key_address a ON a.key = k.id \
+                 WHERE k.account = $1 GROUP BY k.id ORDER BY k.id",
+                &[&account.get().to_be_bytes().as_slice()],
+            )
+            .await?;
+        rows.iter()
+            .map(|row| {
+                let id: Vec<u8> = row.get(0);
+                let scope: String = row.get(1);
+                let ranges: Vec<String> = row.get(2);
+                let state: String = row.get(3);
+                Ok(Listed {
+                    id: id
+                        .try_into()
+                        .map_err(|_e| KeyError("an id of the wrong length".into()))?,
+                    scope: if scope == "trade" {
+                        Scope::Trade
+                    } else {
+                        Scope::Read
+                    },
+                    ranges: ranges
+                        .iter()
+                        .map(|r| r.parse().map_err(|_e| KeyError(format!("a bad range {r}"))))
+                        .collect::<Result<_, _>>()?,
+                    state: state.parse()?,
+                    addresses: row.get(4),
+                })
+            })
+            .collect()
+    }
+
+    /// Remembers `unit` for key `id` in the first of its 64 slots that is free, and says whether
+    /// the key may be used from it: remembered already, or now (spec 1 part 2, API keys, item 1).
+    /// The slots are the table's own bound, so no race makes a 65th; an attempt that loses a
+    /// slot to another address tries the next, so it is refused only once all 64 are taken.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error.
+    pub async fn remember(&self, id: [u8; 16], unit: IpAddr) -> Result<bool, KeyError> {
+        for _ in 0..=64 {
+            self.client
+                .execute(
+                    "INSERT INTO api_key_address (key, slot, address) \
+                     SELECT $1, s::smallint, $2 FROM generate_series(1, 64) AS s \
+                     WHERE NOT EXISTS (SELECT 1 FROM api_key_address WHERE key = $1 AND address = $2) \
+                     AND s NOT IN (SELECT slot FROM api_key_address WHERE key = $1) \
+                     ORDER BY s LIMIT 1 ON CONFLICT DO NOTHING",
+                    &[&id.as_slice(), &unit],
+                )
+                .await?;
+            let row = self
+                .client
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM api_key_address WHERE key = $1 AND address = $2), \
+                     (SELECT count(*) FROM api_key_address WHERE key = $1)",
+                    &[&id.as_slice(), &unit],
+                )
+                .await?;
+            let present: bool = row.get(0);
+            let taken: i64 = row.get(1);
+            if present {
+                return Ok(true);
+            }
+            if taken >= 64 {
+                return Ok(false);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Forgets every address key `id` remembers, so it is served from new ones again.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error.
+    pub async fn clear_addresses(&self, id: [u8; 16]) -> Result<(), KeyError> {
+        self.client
+            .execute(
+                "DELETE FROM api_key_address WHERE key = $1",
+                &[&id.as_slice()],
+            )
+            .await?;
+        Ok(())
     }
 
     /// Admits a request: in one statement, sets the key's last nonce to `nonce` if the key is

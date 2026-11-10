@@ -11,6 +11,7 @@ skip = [
     { crate = "base64@0.22.1", reason = "postgres-protocol 0.6.12 uses base64 0.22; hyper-util 0.1.21 (under aws-sdk-s3) uses 0.23." },
     { crate = "digest@0.10.7", reason = "crc-fast 1.10 under aws-smithy-checksums 0.65 uses digest 0.10; sha2 0.11 uses 0.11." },
     { crate = "crypto-common@0.1.7", reason = "comes with digest 0.10 above." },
+    { crate = "hashbrown@0.16.1", reason = "governor 0.10 (the sign-in rate limiter, chosen over our own token buckets) depends on hashbrown 0.16; indexmap under h2 and aws-config uses 0.17." },
 ]
 
 [advisories]

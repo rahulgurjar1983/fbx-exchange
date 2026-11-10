@@ -24,7 +24,7 @@ use tokio_postgres::Client;
 
 use crate::clock::Clock;
 use crate::feed::Feed;
-use crate::keys::{Keys, Scope};
+use crate::keys::{KeyState, Keys, Scope};
 use crate::service::{Refusal, Service, ServiceConfig};
 use crate::signing::{self, Headers, SignError};
 
@@ -92,6 +92,9 @@ pub struct AppConfig {
     /// Whether `POST /v1/faucet` exists: outside production (spec 1 rule 16). A claim opens its
     /// account first if it is not open (spec 1b, section 1).
     pub faucet: bool,
+    /// Whether a signed-in page may make API keys: outside production, where a key is written
+    /// `active` in one statement (spec 1 part 2, API keys, item 1).
+    pub make_keys: bool,
     /// Kratos sessions as a way to sign in on `/v1`, with `GET /v1/session`; `None` for keys
     /// alone.
     pub sessions: Option<SessionConfig>,
@@ -195,13 +198,19 @@ enum Command {
 
 impl App {
     /// Starts the service task, which owns the writer and drives it on `clock`, and returns the
-    /// API around it.
+    /// API around it. When this generation began with a region-loss recovery, the recovery's
+    /// key sweep runs first, so no key from before the recovery signs in the new generation
+    /// until its account confirms it (spec 1 part 2, API keys, item 1).
+    ///
+    /// # Errors
+    ///
+    /// Fails if the journal cannot say how this generation began, or the sweep fails.
     ///
     /// # Panics
     ///
     /// Panics if the seal interval does not fit in `u64` milliseconds, or if no HTTP client
     /// can be built for Kratos.
-    pub fn start<C, F>(
+    pub async fn start<C, F>(
         writer: Writer,
         clock: Arc<C>,
         feed: F,
@@ -209,12 +218,27 @@ impl App {
         keys: Keys,
         journal: Client,
         config: AppConfig,
-    ) -> Self
+    ) -> Result<Self, String>
     where
         C: Clock + Send + Sync + 'static,
         F: Feed + Send + 'static,
     {
-        let generation = format!("{:032x}", writer.head().generation().get());
+        let current = writer.head().generation().get();
+        let first = journal
+            .query_opt(
+                "SELECT (line::jsonb ->> 'kind') FROM journal WHERE generation = $1 \
+                 ORDER BY seq LIMIT 1",
+                &[&current.to_be_bytes().as_slice()],
+            )
+            .await
+            .map_err(|e| format!("the journal's first record of this generation: {e}"))?
+            .and_then(|row| row.get::<_, Option<String>>(0));
+        if first.as_deref() == Some("region_loss_recovery") {
+            keys.suspend_for(current)
+                .await
+                .map_err(|e| format!("the recovery's key sweep: {e}"))?;
+        }
+        let generation = format!("{current:032x}");
         let (commands, rx) = mpsc::channel(1_024);
         let ticks = Arc::clone(&clock);
         let mono: Mono = Arc::new(move || ticks.monotonic());
@@ -237,7 +261,7 @@ impl App {
             (beat_tx, Arc::clone(&mono)),
             Arc::clone(&cause),
         ));
-        Self {
+        Ok(Self {
             state: Arc::new(AppState {
                 cause,
                 commands,
@@ -258,7 +282,7 @@ impl App {
                     .expect("an HTTP client for Kratos"),
                 opening: Mutex::new(std::collections::HashSet::new()),
             }),
-        }
+        })
     }
 
     /// Opens an account through the writer, as provisioning does (spec 1 part 2, "Provisioning
@@ -326,7 +350,15 @@ impl App {
             routes
         };
         let routes = if self.state.config.sessions.is_some() {
-            routes.route("/v1/session", get(session))
+            routes
+                .route("/v1/session", get(session))
+                .route("/v1/keys", get(keys_list).post(keys_make))
+                .route("/v1/keys/{id}", axum::routing::delete(key_revoke))
+                .route("/v1/keys/{id}/confirm", post(key_confirm))
+                .route(
+                    "/v1/keys/{id}/addresses",
+                    axum::routing::delete(key_addresses_clear),
+                )
         } else {
             routes
         };
@@ -755,43 +787,14 @@ impl AppState {
     fn take_peer(&self, ip: IpAddr) -> bool {
         take(
             &self.peers,
-            ip,
+            address_unit(ip),
             self.config.peer_requests_per_second,
             (self.mono)(),
         )
     }
 
     fn client(&self, headers: &HeaderMap, peer: IpAddr) -> Result<IpAddr, ApiError> {
-        let from_hop = match &self.config.trusted_hop {
-            TrustedHop::Loopback => peer.is_loopback(),
-            TrustedHop::Ranges(ranges) => ranges.iter().any(|r| r.contains(&peer)),
-        };
-        if !from_hop {
-            return Ok(peer);
-        }
-        let refused = || match self.config.trusted_hop {
-            TrustedHop::Loopback => ApiError::from(SignError::Header),
-            TrustedHop::Ranges(_) => ApiError::new(
-                StatusCode::BAD_REQUEST,
-                "framing",
-                "the load balancer's X-Forwarded-For is missing or malformed",
-            ),
-        };
-        let mut lines = headers.get_all("x-forwarded-for").iter().peekable();
-        if lines.peek().is_none() {
-            return match self.config.trusted_hop {
-                TrustedHop::Loopback => Ok(peer),
-                TrustedHop::Ranges(_) => Err(refused()),
-            };
-        }
-        let mut last = None;
-        for line in lines {
-            let line = line.to_str().map_err(|_e| refused())?;
-            last = line.rsplit(',').next().map(str::trim);
-        }
-        last.and_then(|entry| entry.parse::<IpAddr>().ok())
-            .map(canonical)
-            .ok_or_else(refused)
+        client_address(&self.config.trusted_hop, headers, peer)
     }
 
     async fn auth(
@@ -1063,6 +1066,9 @@ impl AppState {
                 "this key does not work from here",
             ));
         }
+        if key.ranges.is_empty() {
+            self.remembered(key.id, ip).await?;
+        }
         Ok(key.account)
     }
 }
@@ -1224,7 +1230,71 @@ pub fn csrf_token(keys: &CsrfKeys, session: &str) -> String {
     )
 }
 
-fn canonical(ip: IpAddr) -> IpAddr {
+/// The client's address by the trusted hop's rule, or none when its header is missing or
+/// malformed: what the `/auth/` proxy keys its limits on.
+pub(crate) fn forwarded_client(
+    hop: &TrustedHop,
+    headers: &HeaderMap,
+    peer: IpAddr,
+) -> Option<IpAddr> {
+    client_address(hop, headers, peer).ok()
+}
+
+fn client_address(hop: &TrustedHop, headers: &HeaderMap, peer: IpAddr) -> Result<IpAddr, ApiError> {
+    let from_hop = match hop {
+        TrustedHop::Loopback => peer.is_loopback(),
+        TrustedHop::Ranges(ranges) => ranges.iter().any(|r| r.contains(&peer)),
+    };
+    if !from_hop {
+        return Ok(peer);
+    }
+    let refused = || match *hop {
+        TrustedHop::Loopback => ApiError::from(SignError::Header),
+        TrustedHop::Ranges(_) => ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "framing",
+            "the load balancer's X-Forwarded-For is missing or malformed",
+        ),
+    };
+    let mut lines = headers.get_all("x-forwarded-for").iter().peekable();
+    if lines.peek().is_none() {
+        return match *hop {
+            TrustedHop::Loopback => Ok(peer),
+            TrustedHop::Ranges(_) => Err(refused()),
+        };
+    }
+    let mut last = None;
+    for line in lines {
+        let line = line.to_str().map_err(|_e| refused())?;
+        last = line.rsplit(',').next().map(str::trim);
+    }
+    last.and_then(|entry| entry.parse::<IpAddr>().ok())
+        .map(canonical)
+        .ok_or_else(refused)
+}
+
+/// The address unit every per-address limit keys on: an IPv4 address itself, an IPv6 address's
+/// /64 (spec 1 part 2, "Limits").
+pub(crate) fn address_unit(ip: IpAddr) -> IpAddr {
+    match canonical(ip) {
+        IpAddr::V6(v6) => IpAddr::V6(std::net::Ipv6Addr::from_bits(
+            v6.to_bits() & !((1_u128 << 64) - 1),
+        )),
+        v4 @ IpAddr::V4(_) => v4,
+    }
+}
+
+/// The wider unit the before-sign-in limits add: an IPv6 address's /48; an IPv4 address has none.
+pub(crate) fn wide_unit(ip: IpAddr) -> Option<IpAddr> {
+    match canonical(ip) {
+        IpAddr::V6(v6) => Some(IpAddr::V6(std::net::Ipv6Addr::from_bits(
+            v6.to_bits() & !((1_u128 << 80) - 1),
+        ))),
+        IpAddr::V4(_) => None,
+    }
+}
+
+pub(crate) fn canonical(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
         v4 @ IpAddr::V4(_) => v4,
@@ -1326,6 +1396,10 @@ async fn opened_at(st: &AppState, account: AccountId) -> Result<Value, ApiError>
 }
 
 impl crate::auth::Holdings for App {
+    fn trusted_hop(&self) -> TrustedHop {
+        self.state.config.trusted_hop.clone()
+    }
+
     fn holds_account<'a>(
         &'a self,
         identity: &'a str,
@@ -1612,6 +1686,275 @@ async fn cancel_all(
                 .map(|()| Request::CancelAll(account));
             write(&st, request).await
         }
+        Err(e) => st.error(e),
+    }
+}
+
+impl AppState {
+    async fn remembered(&self, key: [u8; 16], ip: IpAddr) -> Result<(), ApiError> {
+        let remembered = bounded(
+            "the key store is unavailable",
+            self.keys.remember(key, address_unit(ip)),
+        )
+        .await?;
+        if remembered {
+            Ok(())
+        } else {
+            Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "address",
+                "this key has been used from 64 addresses; clear them on the page",
+            ))
+        }
+    }
+
+    async fn page_account(
+        self: &Arc<Self>,
+        headers: &HeaderMap,
+        peer: SocketAddr,
+        need: Scope,
+    ) -> Result<AccountId, ApiError> {
+        let Some(sessions) = self.config.sessions.clone() else {
+            return Err(ApiError::new(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "no sessions here",
+            ));
+        };
+        if headers.contains_key("fbx-key") {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "scope",
+                "keys are managed by a signed-in session, not a key",
+            ));
+        }
+        self.signed_in(&sessions, headers, peer, need)
+            .await
+            .map(|(account, _)| account)
+    }
+
+    async fn owned_key(
+        self: &Arc<Self>,
+        headers: &HeaderMap,
+        peer: SocketAddr,
+        id: &str,
+    ) -> Result<[u8; 16], ApiError> {
+        let account = self.page_account(headers, peer, Scope::Trade).await?;
+        let none = || ApiError::new(StatusCode::NOT_FOUND, "not_found", "no such key");
+        let key = key_id(id).ok_or_else(none)?;
+        let owner = bounded("the key store is unavailable", self.keys.owner(key)).await?;
+        if owner != Some(account) {
+            return Err(none());
+        }
+        Ok(key)
+    }
+}
+
+fn key_id(hex: &str) -> Option<[u8; 16]> {
+    if hex.len() != 32
+        || !hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    let mut id = [0_u8; 16];
+    for (b, pair) in id.iter_mut().zip(hex.as_bytes().chunks(2)) {
+        *b = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some(id)
+}
+
+fn uncached(mut r: Response) -> Response {
+    r.headers_mut().insert(
+        header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    r
+}
+
+impl AppState {
+    fn generation_id(&self) -> u128 {
+        u128::from_str_radix(&self.generation, 16).unwrap_or_default()
+    }
+
+    fn keys_answer(&self, mut body: Value) -> Response {
+        if let Some(fields) = body.as_object_mut() {
+            fields.insert(
+                "watermark".to_owned(),
+                position_json(self.acknowledged(), &self.generation),
+            );
+            fields.insert("generation".to_owned(), json!(self.generation));
+        }
+        uncached((StatusCode::OK, Json(body)).into_response())
+    }
+}
+
+const fn scope_name(scope: Scope) -> &'static str {
+    match scope {
+        Scope::Read => "read",
+        Scope::Trade => "trade",
+    }
+}
+
+const fn state_name(state: KeyState) -> &'static str {
+    match state {
+        KeyState::Creating => "creating",
+        KeyState::Active => "active",
+        KeyState::Suspended => "suspended",
+        KeyState::Revoked => "revoked",
+    }
+}
+
+async fn keys_list(State(st): Shared, ConnectInfo(peer): Peer, headers: HeaderMap) -> Response {
+    let account = match st.page_account(&headers, peer, Scope::Read).await {
+        Ok(a) => a,
+        Err(e) => return st.error(e),
+    };
+    match bounded("the key store is unavailable", st.keys.list(account)).await {
+        Ok(keys) => {
+            let keys: Vec<Value> = keys
+                .iter()
+                .map(|k| {
+                    json!({
+                        "id": signing::hex(&k.id),
+                        "scope": scope_name(k.scope),
+                        "ranges": k.ranges.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                        "state": state_name(k.state),
+                        "addresses": k.addresses.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                    })
+                })
+                .collect();
+            st.keys_answer(json!({"keys": keys}))
+        }
+        Err(e) => st.error(e),
+    }
+}
+
+fn key_form(body: &[u8]) -> Result<(Scope, Vec<IpNet>), ApiError> {
+    let bad = |m: &str| ApiError::new(StatusCode::BAD_REQUEST, "body", m);
+    let v: Value = serde_json::from_slice(body).map_err(|_e| bad("the body is not JSON"))?;
+    let fields = v.as_object().ok_or_else(|| bad("a key is a JSON object"))?;
+    if fields.len() != 2 || !fields.contains_key("scope") || !fields.contains_key("ranges") {
+        return Err(bad(
+            "a key names its scope and its ranges, and nothing else",
+        ));
+    }
+    let scope = match v["scope"].as_str() {
+        Some("read") => Scope::Read,
+        Some("trade") => Scope::Trade,
+        _ => return Err(bad("a key's scope is read or trade")),
+    };
+    let ranges = v["ranges"]
+        .as_array()
+        .ok_or_else(|| bad("a key's ranges are a list"))?
+        .iter()
+        .map(|r| r.as_str().and_then(|r| r.parse::<IpNet>().ok()))
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| bad("each range is an address range, such as 203.0.113.0/24"))?;
+    Ok((scope, ranges))
+}
+
+async fn keys_make(
+    State(st): Shared,
+    ConnectInfo(peer): Peer,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let account = match st.page_account(&headers, peer, Scope::Trade).await {
+        Ok(a) => a,
+        Err(e) => return st.error(e),
+    };
+    if let Err(e) = st.gate() {
+        return st.error(e);
+    }
+    if !st.config.make_keys {
+        return st.error(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "environment",
+            "keys are not made here until their creation is journaled (spec 2)",
+        ));
+    }
+    let (scope, ranges) = match key_form(&body) {
+        Ok(f) => f,
+        Err(e) => return st.error(e),
+    };
+    match bounded(
+        "the key store is unavailable",
+        st.keys.create_active(account, scope, &ranges),
+    )
+    .await
+    {
+        Ok((id, secret)) => {
+            st.keys_answer(json!({"id": signing::hex(&id), "secret": signing::hex(&secret)}))
+        }
+        Err(e) => st.error(e),
+    }
+}
+
+async fn key_revoke(
+    State(st): Shared,
+    ConnectInfo(peer): Peer,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let key = match st.owned_key(&headers, peer, &id).await {
+        Ok(k) => k,
+        Err(e) => return st.error(e),
+    };
+    if let Err(e) = st.gate() {
+        return st.error(e);
+    }
+    match bounded("the key store is unavailable", st.keys.revoke(key)).await {
+        Ok(_) => st.keys_answer(json!({"done": true})),
+        Err(e) => st.error(e),
+    }
+}
+
+async fn key_confirm(
+    State(st): Shared,
+    ConnectInfo(peer): Peer,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let key = match st.owned_key(&headers, peer, &id).await {
+        Ok(k) => k,
+        Err(e) => return st.error(e),
+    };
+    if let Err(e) = st.gate() {
+        return st.error(e);
+    }
+    match bounded(
+        "the key store is unavailable",
+        st.keys.confirm(key, st.generation_id()),
+    )
+    .await
+    {
+        Ok(true) => st.keys_answer(json!({"done": true})),
+        Ok(false) => st.error(ApiError::new(
+            StatusCode::CONFLICT,
+            "state",
+            "only a suspended key is confirmed",
+        )),
+        Err(e) => st.error(e),
+    }
+}
+
+async fn key_addresses_clear(
+    State(st): Shared,
+    ConnectInfo(peer): Peer,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let key = match st.owned_key(&headers, peer, &id).await {
+        Ok(k) => k,
+        Err(e) => return st.error(e),
+    };
+    if let Err(e) = st.gate() {
+        return st.error(e);
+    }
+    match bounded("the key store is unavailable", st.keys.clear_addresses(key)).await {
+        Ok(()) => st.keys_answer(json!({"done": true})),
         Err(e) => st.error(e),
     }
 }

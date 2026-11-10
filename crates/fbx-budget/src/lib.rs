@@ -85,6 +85,32 @@ pub const KRATOS_BOUND: Duration = ms(5_000);
 /// The bound on signing a request in by a Kratos session: `whoami` and, for a first session,
 /// opening its account, together.
 pub const SIGN_IN_BOUND: Duration = ms(6_000);
+/// The window of every before-sign-in limit: a token bucket refills its limit in it, and a
+/// failure is counted for it (spec 1i).
+pub const SIGN_IN_WINDOW: Duration = ms(60_000);
+/// Login submissions per address unit (an IPv4 address or IPv6 /64), a minute (spec 1i).
+pub const SIGN_IN_LOGINS_PER_UNIT: u32 = 60;
+/// Login submissions per IPv6 /48, a minute (spec 1i).
+pub const SIGN_IN_LOGINS_PER_WIDE: u32 = 600;
+/// Registration and verification submissions per address unit, a minute (spec 1i).
+pub const SIGN_IN_JOINS_PER_UNIT: u32 = 10;
+/// Registration and verification submissions per IPv6 /48, a minute (spec 1i).
+pub const SIGN_IN_JOINS_PER_WIDE: u32 = 100;
+/// Failures plus submissions in flight one identifier or identity may hold in its minute
+/// (spec 1i).
+pub const SIGN_IN_FAILURES: u32 = 5;
+/// The keys the failure table holds; full, it refuses new ones (spec 1i).
+pub const SIGN_IN_FAILURE_KEYS: usize = 100_000;
+/// The session cookies whose identities the proxy remembers (spec 1i).
+pub const SIGN_IN_REMEMBERED: usize = 100_000;
+/// The session cookies remembered for one identity (spec 1i).
+pub const SIGN_IN_REMEMBERED_PER_IDENTITY: usize = 8;
+/// The pending-lockout slots: identities whose sessions are still to be ended, and TOTP
+/// submissions in flight (spec 1i).
+pub const SIGN_IN_PENDING: usize = 10_000;
+/// A Kratos session's lifespan, which `deploy/kratos/kratos.yml` states; the proxy remembers a
+/// session's identity this long.
+pub const KRATOS_SESSION_LIFESPAN: Duration = ms(86_400_000);
 /// How long the previous CSRF key is still taken after a rotation (spec 1 part 2, identity
 /// item 4).
 pub const CSRF_PREVIOUS_FOR: Duration = ms(86_400_000);

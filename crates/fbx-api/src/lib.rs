@@ -9,6 +9,7 @@ pub mod http;
 pub mod keys;
 mod reference;
 mod service;
+mod sign_in;
 pub mod signing;
 
 pub use chrony::{
