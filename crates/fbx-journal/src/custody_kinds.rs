@@ -685,14 +685,14 @@ impl CustodyEvent {
         }
         let message = self.signed_message()?;
         for s in operators {
-            let key = VerifyingKey::from_bytes(s.operator.as_bytes())
-                .map_err(|e| JournalError::new("an operator key that is no Ed25519 key", e))?;
-            if key.to_edwards().compress().to_bytes() != *s.operator.as_bytes() {
+            if !s.operator.is_point() {
                 return Err(JournalError::new(
                     "an operator key that is not its point's canonical encoding (RFC 8032)",
                     s.operator,
                 ));
             }
+            let key = VerifyingKey::from_bytes(s.operator.as_bytes())
+                .map_err(|e| JournalError::new("an operator key that is no Ed25519 key", e))?;
             key.verify(&message, &Signature::from_bytes(&s.signature))
                 .map_err(|_e| {
                     JournalError::new(
