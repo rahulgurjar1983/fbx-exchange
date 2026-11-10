@@ -429,8 +429,15 @@ impl Exchange {
 async fn the_binary_seals_on_its_clock_with_coinbase_as_the_reference() {
     let mut x = exchange(SYNCED).await;
     x.serving().await;
-    tokio::time::sleep(Duration::from_secs(4)).await;
-    let records = x.records().await;
+    let records = x
+        .wait_for("two seals", |records| {
+            records
+                .iter()
+                .filter(|r| matches!(r.body, Body::Seal { .. }))
+                .count()
+                >= 2
+        })
+        .await;
     let mid = parse_book(book_now().as_bytes())
         .expect("the served book parses")
         .expect("a quote")
@@ -442,12 +449,22 @@ async fn the_binary_seals_on_its_clock_with_coinbase_as_the_reference() {
             _ => None,
         })
         .collect();
-    assert!(
-        references.len() >= 2,
-        "a seal each second: {} seals",
-        references.len()
-    );
     assert!(references.iter().all(|r| *r == Some(mid)), "{references:?}");
+    let scheduled: Vec<u64> = records
+        .iter()
+        .filter_map(|r| match &r.body {
+            Body::Seal { scheduled, .. }
+            | Body::SealSkipped {
+                scheduled,
+                reason: SkipReason::Late,
+            } => Some(scheduled.get()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        scheduled.windows(2).all(|w| w[1] == w[0] + 1_000_000),
+        "a seal, or a late skip, each second: {scheduled:?}"
+    );
     assert!(
         !records.iter().any(|r| matches!(
             r.body,
