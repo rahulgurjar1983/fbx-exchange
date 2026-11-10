@@ -2090,6 +2090,28 @@ fn session_config(kratos: &str, previous_until_millis: Option<u64>) -> AppConfig
 
 const HELD: Duration = Duration::from_hours(1);
 
+async fn journaled_opens(s: &Server) -> i64 {
+    connect(&s.parts.journal_admin)
+        .await
+        .query_one(
+            "SELECT count(*) FROM journal WHERE (line::jsonb ->> 'kind') = 'account_opened'",
+            &[],
+        )
+        .await
+        .expect("a count")
+        .get(0)
+}
+
+async fn until_open_written(s: &Server, before: i64) {
+    for _ in 0..400 {
+        if journaled_opens(s).await > before {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the open's record never reached the journal");
+}
+
 async fn held_open_server(
     sessions: &Sessions,
     sign_in_bound: Duration,
@@ -2942,6 +2964,7 @@ async fn concurrent_first_sessions_for_one_identity_open_it_once_and_the_rest_an
     let (s, clock) = held_open_server(&sessions, HELD).await;
     let s = Arc::new(s);
     count_account_inserts(&s.parts.identity_admin).await;
+    let before = journaled_opens(&s).await;
     s.parts.cut.cut();
     let mut tasks = tokio::task::JoinSet::new();
     for n in 0..8 {
@@ -2972,6 +2995,7 @@ async fn concurrent_first_sessions_for_one_identity_open_it_once_and_the_rest_an
     let opener = (0..8)
         .find(|n| !answered.contains(n))
         .expect("one request still waits");
+    until_open_written(&s, before).await;
     tokio::time::sleep(fbx_budget::SIGN_IN_BOUND.max(fbx_budget::ANSWER_WAIT)).await;
     assert!(
         tasks.try_join_next().is_none(),
@@ -3160,6 +3184,7 @@ async fn a_retry_after_the_sign_in_bound_sends_no_second_open() {
         kratos_session("st", IDENTITY_Y, "aal2", true, true),
     );
     let (s, clock) = held_open_server(&sessions, fbx_budget::SIGN_IN_BOUND).await;
+    let before = journaled_opens(&s).await;
     s.parts.cut.cut();
     let (status, v, _) = s
         .with_cookie(
@@ -3175,6 +3200,7 @@ async fn a_retry_after_the_sign_in_bound_sends_no_second_open() {
         (503, Some("opening")),
         "the sign-in bound ran out while the open was held by the cut: {v}"
     );
+    until_open_written(&s, before).await;
     tokio::time::sleep(fbx_budget::ANSWER_WAIT).await;
     let lock = connect(&s.parts.identity_admin).await;
     lock.batch_execute("BEGIN; LOCK TABLE account IN ACCESS EXCLUSIVE MODE")
