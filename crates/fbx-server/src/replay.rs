@@ -420,7 +420,9 @@ fn request_of(book: &Book, r: &Record) -> Result<(Request, Option<Price>), Write
 
 #[cfg(test)]
 mod tests {
-    use super::{Pace, replay};
+    use std::collections::BTreeSet;
+
+    use super::{Pace, replay, replay_after};
     use crate::book::{Book, Tx};
     use crate::writer::Request;
     use fbx_core::engine::{Place, Reply, TimeInForce};
@@ -431,6 +433,54 @@ mod tests {
     };
 
     struct Free;
+
+    #[tokio::test]
+    async fn replay_after_a_snapshot_refuses_a_generation_used_before_it() {
+        let time = UtcMicros::new(1_793_836_800_000_000);
+        let (mut chain, _) = Chain::launch(Generation::new(1), time, 1).expect("launch");
+        chain.append(time, None, Body::BookListed).expect("listing");
+        let (recovered, _) = Chain::recover(
+            Generation::new(2),
+            chain.head(),
+            RecordFormat::One,
+            vec![],
+            time,
+        )
+        .expect("recover");
+        let (_, back) = Chain::recover(
+            Generation::new(1),
+            recovered.head(),
+            RecordFormat::One,
+            vec![],
+            time,
+        )
+        .expect("recover");
+        let book = || {
+            let mut book = Book::new();
+            book.launched(time);
+            book
+        };
+        let before_the_snapshot = BTreeSet::from([Generation::new(1), Generation::new(2)]);
+        let err = replay_after(
+            recovered.clone(),
+            book(),
+            &[back.clone()],
+            &mut Free,
+            before_the_snapshot,
+        )
+        .await
+        .expect_err("a recovery into a generation used before the snapshot");
+        assert!(err.is_replay(), "{err}");
+        replay_after(
+            recovered,
+            book(),
+            &[back],
+            &mut Free,
+            BTreeSet::from([Generation::new(2)]),
+        )
+        .await
+        .expect("knowing only the head's generation, the replay could not tell");
+    }
 
     #[tokio::test]
     async fn a_recovery_into_a_generation_already_used_is_refused_on_replay() {

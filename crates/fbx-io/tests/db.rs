@@ -1332,3 +1332,24 @@ async fn the_database_refuses_a_recovery_into_a_generation_already_used() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn the_database_lists_every_generation_it_holds() {
+    let db = fresh().await;
+    let mut w = writer(&db, "a", Duration::from_secs(30)).await;
+    w.append(&records(3)).await.expect("format 1");
+    let tail = w.tail().await.expect("tail").expect("a tail");
+    let (_, recovery) = Chain::recover(
+        Generation::new(2),
+        tail,
+        RecordFormat::One,
+        vec![],
+        UtcMicros::new(T0 + 5_000),
+    )
+    .expect("recover");
+    w.append(&[recovery]).await.expect("a recovery");
+    assert_eq!(
+        w.generations().await.expect("generations"),
+        std::collections::BTreeSet::from([G1, Generation::new(2)])
+    );
+}
