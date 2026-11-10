@@ -7,7 +7,11 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::sync::{Mutex, PoisonError};
 
+use governor::middleware::NoOpMiddleware;
+use governor::state::keyed::HashMapStateStore;
+use governor::{Quota, RateLimiter};
 use serde_json::Value;
+use std::num::NonZeroU32;
 use tokio::time::Instant;
 
 use crate::http::{address_unit, wide_unit};
@@ -126,16 +130,28 @@ struct Entry {
     expires: Instant,
 }
 
-#[derive(Debug)]
-struct Bucket {
-    milli: u64,
-    at: Instant,
+/// Tokio's clock, which a test pauses, as the rate limiter's clock.
+#[derive(Debug, Clone, Copy, Default)]
+struct TokioClock;
+
+impl governor::clock::Clock for TokioClock {
+    type Instant = std::time::Instant;
+
+    fn now(&self) -> std::time::Instant {
+        Instant::now().into_std()
+    }
 }
 
-#[derive(Debug, Default)]
+type Keyed =
+    RateLimiter<IpAddr, HashMapStateStore<IpAddr>, TokioClock, NoOpMiddleware<std::time::Instant>>;
+
+/// The address limits: `governor`'s GCRA buckets per address unit and per wide unit, each
+/// holding its minute's limit and refilling it over the minute, as at most
+/// `ADDRESS_BUCKETS_MAX` keys each.
+#[derive(Debug)]
 struct Buckets {
-    units: HashMap<IpAddr, Bucket>,
-    wides: HashMap<IpAddr, Bucket>,
+    units: Keyed,
+    wides: Keyed,
 }
 
 #[derive(Debug)]
@@ -147,8 +163,6 @@ struct Remembered {
 
 #[derive(Debug, Default)]
 struct State {
-    logins: Buckets,
-    joins: Buckets,
     failures: HashMap<Key, Entry>,
     remembered: HashMap<[u8; 32], Remembered>,
     order: BTreeMap<u64, [u8; 32]>,
@@ -187,78 +201,48 @@ impl Ticket {
 pub(crate) struct Tables {
     limits: Limits,
     secret: [u8; 32],
+    logins: Buckets,
+    joins: Buckets,
     state: Mutex<State>,
 }
 
-fn per_minute(limit: u32) -> u64 {
-    u64::from(limit).saturating_mul(1_000)
+fn quota(limit: u32) -> Quota {
+    let burst = NonZeroU32::new(limit).unwrap_or(NonZeroU32::MIN);
+    fbx_budget::SIGN_IN_WINDOW
+        .checked_div(burst.get())
+        .and_then(Quota::with_period)
+        .map_or_else(|| Quota::per_minute(burst), |q| q.allow_burst(burst))
 }
 
-fn refilled(bucket: &Bucket, limit: u32, now: Instant) -> u64 {
-    let elapsed =
-        u64::try_from(now.saturating_duration_since(bucket.at).as_millis()).unwrap_or(u64::MAX);
-    let window = u64::try_from(fbx_budget::SIGN_IN_WINDOW.as_millis())
-        .unwrap_or(u64::MAX)
-        .max(1);
-    let gained = elapsed
-        .saturating_mul(per_minute(limit))
-        .checked_div(window)
-        .unwrap_or(0);
-    bucket.milli.saturating_add(gained).min(per_minute(limit))
+fn admitted(limiter: &Keyed, key: &IpAddr) -> bool {
+    if limiter.len() >= fbx_budget::ADDRESS_BUCKETS_MAX {
+        limiter.retain_recent();
+        if limiter.len() >= fbx_budget::ADDRESS_BUCKETS_MAX {
+            return false;
+        }
+    }
+    limiter.check_key(key).is_ok()
 }
 
 impl Buckets {
-    fn take(&mut self, ip: IpAddr, per_unit: u32, per_wide: u32, now: Instant) -> bool {
-        let unit = address_unit(ip);
-        let wide = wide_unit(ip);
-        let cap = fbx_budget::ADDRESS_BUCKETS_MAX;
-        for (map, limit) in [(&mut self.units, per_unit), (&mut self.wides, per_wide)] {
-            if map.len() >= cap {
-                map.retain(|_, b| refilled(b, limit, now) < per_minute(limit));
-            }
+    fn new(per_unit: u32, per_wide: u32) -> Self {
+        Self {
+            units: RateLimiter::hashmap_with_clock(quota(per_unit), TokioClock),
+            wides: RateLimiter::hashmap_with_clock(quota(per_wide), TokioClock),
         }
-        let fresh = |limit| Bucket {
-            milli: per_minute(limit),
-            at: now,
-        };
-        let unit_left = self
-            .units
-            .get(&unit)
-            .map_or(Some(per_minute(per_unit)), |b| {
-                Some(refilled(b, per_unit, now))
-            })
-            .filter(|_| self.units.contains_key(&unit) || self.units.len() < cap);
-        let wide_left = match wide {
-            None => Some(u64::MAX),
-            Some(w) => self
-                .wides
-                .get(&w)
-                .map_or(Some(per_minute(per_wide)), |b| {
-                    Some(refilled(b, per_wide, now))
-                })
-                .filter(|_| self.wides.contains_key(&w) || self.wides.len() < cap),
-        };
-        let (Some(u), Some(w)) = (unit_left, wide_left) else {
-            return false;
-        };
-        if u < 1_000 || w < 1_000 {
-            return false;
-        }
-        let b = self.units.entry(unit).or_insert_with(|| fresh(per_unit));
-        b.milli = u.saturating_sub(1_000);
-        b.at = now;
-        if let Some(w_key) = wide {
-            let b = self.wides.entry(w_key).or_insert_with(|| fresh(per_wide));
-            b.milli = w.saturating_sub(1_000);
-            b.at = now;
-        }
-        true
+    }
+
+    fn take(&self, ip: IpAddr) -> bool {
+        admitted(&self.units, &address_unit(ip))
+            && wide_unit(ip).is_none_or(|wide| admitted(&self.wides, &wide))
     }
 }
 
 impl Tables {
     pub(crate) fn new(limits: Limits, secret: [u8; 32]) -> Self {
         Self {
+            logins: Buckets::new(limits.login_per_unit, limits.login_per_wide),
+            joins: Buckets::new(limits.join_per_unit, limits.join_per_wide),
             limits,
             secret,
             state: Mutex::new(State::default()),
@@ -279,10 +263,7 @@ impl Tables {
 
     /// Takes a registration or verification submission from `client`, or refuses it.
     pub(crate) fn join(&self, client: IpAddr) -> bool {
-        let (per_unit, per_wide) = (self.limits.join_per_unit, self.limits.join_per_wide);
-        self.lock()
-            .joins
-            .take(client, per_unit, per_wide, Instant::now())
+        self.joins.take(client)
     }
 
     /// Admits a login submission from `client`, with the session cookie it carries, or refuses
@@ -295,12 +276,7 @@ impl Tables {
     ) -> Result<Ticket, Refusal> {
         let now = Instant::now();
         let mut st = self.lock();
-        if !st.logins.take(
-            client,
-            self.limits.login_per_unit,
-            self.limits.login_per_wide,
-            now,
-        ) {
+        if !self.logins.take(client) {
             return Err(Refusal::Rate);
         }
         let (key, identity) = match &login {
