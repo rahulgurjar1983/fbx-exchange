@@ -479,7 +479,7 @@
     renderTrading();
     say("");
     await refresh();
-    await readKeys(false);
+    await readKeys(true);
     schedule();
   }
 
