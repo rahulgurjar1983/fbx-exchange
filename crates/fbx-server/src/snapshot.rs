@@ -114,7 +114,7 @@ async fn load(
     }
     let after: &[Record] = records.get(1..).unwrap_or_default();
     crate::writer::check(db, Threshold::Unit).await?;
-    let used = db.generations().await?;
+    let used = db.generations_through(covers.seq()).await?;
     let (chain, book) = replay_after(
         Chain::resume(head, first.format),
         book,

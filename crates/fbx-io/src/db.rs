@@ -289,17 +289,22 @@ impl JournalDb {
         bounded(async { tail(&self.client).await }).await
     }
 
-    /// Every generation the journal holds a record of, so a writer restored from a snapshot
-    /// knows the generations used before it (record format 2, section 1).
+    /// The generations of the journal's records at or before sequence number `last`, so a
+    /// writer restored from a snapshot knows the generations used before it (record format 2,
+    /// section 1).
     ///
     /// # Errors
     ///
     /// Fails on a database error or a malformed row.
-    pub async fn generations(&self) -> Result<BTreeSet<Generation>, IoError> {
+    pub async fn generations_through(&self, last: u64) -> Result<BTreeSet<Generation>, IoError> {
         self.statement();
+        let last = seq_param(last)?;
         bounded(async {
             self.client
-                .query("SELECT DISTINCT generation FROM journal", &[])
+                .query(
+                    "SELECT DISTINCT generation FROM journal WHERE seq <= $1",
+                    &[&last],
+                )
                 .await?
                 .iter()
                 .map(|r| generation(r.get(0)))
