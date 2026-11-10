@@ -108,7 +108,8 @@ constant added to `crates/fbx-budget`.
   the minute's limit, refilled over the minute), on tokio's clock; at most 100,000 keys each,
   idle ones swept. A table still full after its sweep refuses every address, known or new, until
   idle ones go: `governor` cannot tell a known address from a new one without adding it. This
-  fails closed, as the other tables do. The unit is checked first; a
+  fails closed, as the other tables do. Every check and its insert run under the tables' one
+  lock, so racing submissions cannot take a table past its bound. The unit is checked first; a
   submission the wide unit refuses has still spent its unit's token.
 - **Remembered identities:** 100,000 cookie keys, each kept for the Kratos session's lifespan,
   24 hours, which `deploy/kratos/kratos.yml` states as `session.lifespan` and a test compares

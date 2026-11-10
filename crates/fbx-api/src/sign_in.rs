@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use governor::middleware::NoOpMiddleware;
 use governor::state::keyed::HashMapStateStore;
@@ -232,7 +232,7 @@ impl Buckets {
         }
     }
 
-    fn take(&self, ip: IpAddr) -> bool {
+    fn take(&self, _held: &MutexGuard<'_, State>, ip: IpAddr) -> bool {
         admitted(&self.units, &address_unit(ip))
             && wide_unit(ip).is_none_or(|wide| admitted(&self.wides, &wide))
     }
@@ -249,7 +249,7 @@ impl Tables {
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+    fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -263,7 +263,8 @@ impl Tables {
 
     /// Takes a registration or verification submission from `client`, or refuses it.
     pub(crate) fn join(&self, client: IpAddr) -> bool {
-        self.joins.take(client)
+        let held = self.lock();
+        self.joins.take(&held, client)
     }
 
     /// Admits a login submission from `client`, with the session cookie it carries, or refuses
@@ -276,7 +277,7 @@ impl Tables {
     ) -> Result<Ticket, Refusal> {
         let now = Instant::now();
         let mut st = self.lock();
-        if !self.logins.take(client) {
+        if !self.logins.take(&st, client) {
             return Err(Refusal::Rate);
         }
         let (key, identity) = match &login {
