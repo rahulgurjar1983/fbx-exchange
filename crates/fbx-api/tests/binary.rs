@@ -1339,14 +1339,10 @@ async fn install_makes_the_journal_and_bucket_the_server_runs_on_and_a_second_in
     )
     .await;
     x.serving().await;
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    assert!(
-        x.records()
-            .await
-            .iter()
-            .any(|r| matches!(r.body, Body::Seal { .. })),
-        "the server seals on what install made"
-    );
+    x.wait_for("the server seals on what install made", |records| {
+        records.iter().any(|r| matches!(r.body, Body::Seal { .. }))
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -1906,7 +1902,15 @@ async fn a_key_the_command_limits_to_a_range_is_refused_from_another_address() {
         ],
     )
     .await;
-    let (status, v) = signed(x.addr, &near, 1, ("GET", "/v1/balance", "")).await;
+    let mut answer = signed(x.addr, &near, 1, ("GET", "/v1/balance", "")).await;
+    for nonce in 2..=100 {
+        if answer.0 != 503 || answer.1["code"] != "records_unavailable" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        answer = signed(x.addr, &near, nonce, ("GET", "/v1/balance", "")).await;
+    }
+    let (status, v) = answer;
     assert_eq!(status, 200, "{v}");
 }
 
