@@ -44,11 +44,13 @@ FORCE_IDS = """
   };
   window.__holdSend = null;
   window.__sendHeld = 0;
+  window.__sendConsumed = 0;
   window.__sendGate = null;
   window.__releaseSend = () => {};
   window.__holdSendKind = (kind) => {
     window.__holdSend = kind;
     window.__sendHeld = 0;
+    window.__sendConsumed = 0;
     window.__sendGate = new Promise((done) => { window.__releaseSend = done; });
   };
   window.fetch = async (...args) => {
@@ -59,6 +61,14 @@ FORCE_IDS = """
       window.__holdSend = null;
       window.__sendHeld += 1;
       await window.__sendGate;
+      const sent = await realFetch(...args);
+      const read = sent.text.bind(sent);
+      sent.text = async () => {
+        const text = await read();
+        window.__sendConsumed += 1;
+        return text;
+      };
+      return sent;
     }
     const gate = kind && window.__hold === kind ? window.__gate : null;
     const answer = await realFetch(...args);
@@ -761,6 +771,7 @@ def failures(run, email, password, secret, step):
         page.evaluate("window.__releaseSend()")
     if late.value.status != 401:
         fail(f"a read held across the lost sign-out was answered {late.value.status}, not 401: the session had not ended")
+    until(page, "window.__sendConsumed > 0")
     page.evaluate("new Promise((done) => setTimeout(done, 0))")
     expect(status_line(page)).to_have_text("sign-out failed: your session may still be active")
     expect(page.get_by_role("button", name="Try again")).to_be_visible()
