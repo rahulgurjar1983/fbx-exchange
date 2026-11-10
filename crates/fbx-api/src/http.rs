@@ -1765,7 +1765,7 @@ fn key_id(hex: &str) -> Option<[u8; 16]> {
     Some(id)
 }
 
-fn no_store(mut r: Response) -> Response {
+fn uncached(mut r: Response) -> Response {
     r.headers_mut().insert(
         header::CACHE_CONTROL,
         axum::http::HeaderValue::from_static("no-store"),
@@ -1786,7 +1786,7 @@ impl AppState {
             );
             fields.insert("generation".to_owned(), json!(self.generation));
         }
-        no_store((StatusCode::OK, Json(body)).into_response())
+        uncached((StatusCode::OK, Json(body)).into_response())
     }
 }
 
