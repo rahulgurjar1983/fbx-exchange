@@ -1,0 +1,62 @@
+services:
+  exchange:
+    environment:
+      FBX_FEED_URL: https://page-feed:8443/products/BTC-USDT/book?level=1
+      FBX_FEED_CA: /run/fbx-fixture/feed-ca.pem
+    volumes:
+      - ${FBX_PAGE_FIXTURE:?FBX_PAGE_FIXTURE must name the page check's fixture directory}/ca.pem:/run/fbx-fixture/feed-ca.pem:ro
+    depends_on:
+      page-feed: { condition: service_healthy }
+
+  page-feed:
+    image: fbx-page-test:${FBX_TAG:-local}
+    build:
+      context: ../check/page_e2e
+    user: "${FBX_UID}:${FBX_GID}"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    entrypoint: ["python3", "-I", "/test/feed.py"]
+    volumes:
+      - ${FBX_PAGE_FIXTURE}/cert.pem:/run/feed/cert.pem:ro
+      - ${FBX_PAGE_FIXTURE}/key.pem:/run/feed/key.pem:ro
+    healthcheck:
+      test: ["CMD", "python3", "-I", "-c", "import socket; socket.create_connection(('127.0.0.1', 8443), 2)"]
+      interval: 1s
+      retries: 60
+
+  page-origin:
+    image: alpine/socat@sha256:7f9a06753033f2b7de18edc2353f2c15153413d95a039163c6db270fc7a6c3b0
+    user: "65534:65534"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    depends_on:
+      front: { condition: service_started }
+      mailpit: { condition: service_started }
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        socat TCP-LISTEN:8080,fork,reuseaddr TCP:exchange:8081 &
+        exec socat TCP-LISTEN:8025,fork,reuseaddr TCP:mailpit:8025
+    networks:
+      default: {}
+      mail: {}
+
+  page-test:
+    image: fbx-page-test:${FBX_TAG:-local}
+    pull_policy: never
+    profiles: [page-test]
+    user: "${FBX_UID}:${FBX_GID}"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    network_mode: service:page-origin
+    shm_size: 1gb
+    environment:
+      HOME: /tmp
+    tmpfs: [/tmp]
+    entrypoint: ["python3", "-I", "-u", "/test/browser.py"]
+    volumes:
+      - ${FBX_PAGE_FIXTURE}/seller.json:/run/page/seller.json:ro
+    depends_on:
+      page-origin: { condition: service_started }

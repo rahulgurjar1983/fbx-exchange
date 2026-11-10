@@ -35,6 +35,10 @@ const BUCKETS_MAX: usize = fbx_budget::ADDRESS_BUCKETS_MAX;
 /// The query behind an account's history page: its records in a range of positions.
 pub const HISTORY_SQL: &str = "SELECT seq, line FROM journal WHERE seq >= $1 AND seq <= $2 \
     AND (line::jsonb ->> 'account') = $3 ORDER BY seq LIMIT $4";
+/// The query that finds an account's first record, which is its `account_opened`: one row of
+/// the account index.
+pub const OPENED_SQL: &str = "SELECT seq, generation, kind FROM journal \
+    WHERE (line::jsonb ->> 'account') = $1 ORDER BY seq LIMIT 1";
 /// The query that finds the last region-loss recovery whose parent is before a position.
 pub const RECOVERY_SQL: &str = "SELECT seq, generation FROM journal \
     WHERE (line::jsonb ->> 'kind') = 'region_loss_recovery' \
@@ -326,8 +330,23 @@ impl App {
         } else {
             routes
         };
-        routes.with_state(Arc::clone(&self.state))
+        routes
+            .layer(axum::middleware::from_fn(no_store))
+            .with_state(Arc::clone(&self.state))
     }
+}
+
+async fn no_store(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let credentialed =
+        request.headers().contains_key("fbx-key") || request.headers().contains_key(header::COOKIE);
+    let mut response = next.run(request).await;
+    if credentialed {
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-store"),
+        );
+    }
+    response
 }
 
 fn gate_answer(
@@ -1274,22 +1293,36 @@ async fn session(State(st): Shared, ConnectInfo(peer): Peer, headers: HeaderMap)
         ));
     }
     match st.signed_in(&sessions, &headers, peer, Scope::Read).await {
-        Ok((account, session)) => {
-            let body = json!({
-                "account": format!("{:032x}", account.get()),
-                "csrf": csrf_token(&sessions.csrf, &session),
-                "watermark": position_json(st.acknowledged(), &st.generation),
-                "generation": st.generation,
-            });
-            let mut r = (StatusCode::OK, Json(body)).into_response();
-            r.headers_mut().insert(
-                header::CACHE_CONTROL,
-                axum::http::HeaderValue::from_static("no-store"),
-            );
-            r
-        }
+        Ok((account, session)) => match opened_at(&st, account).await {
+            Ok(opened) => {
+                let body = json!({
+                    "account": format!("{:032x}", account.get()),
+                    "csrf": csrf_token(&sessions.csrf, &session),
+                    "opened": opened,
+                    "watermark": position_json(st.acknowledged(), &st.generation),
+                    "generation": st.generation,
+                });
+                (StatusCode::OK, Json(body)).into_response()
+            }
+            Err(e) => st.error(e),
+        },
         Err(e) => st.error(e),
     }
+}
+
+async fn opened_at(st: &AppState, account: AccountId) -> Result<Value, ApiError> {
+    let row = bounded(
+        "the journal is unavailable",
+        st.journal
+            .query_opt(OPENED_SQL, &[&format!("{:032x}", account.get())]),
+    )
+    .await?
+    .filter(|row| row.get::<_, String>(2) == "account_opened")
+    .ok_or_else(|| ApiError::unavailable("the journal is unavailable"))?;
+    Ok(json!({
+        "gen": signing::hex(&row.get::<_, Vec<u8>>(1)),
+        "seq": row.get::<_, i64>(0),
+    }))
 }
 
 impl crate::auth::Holdings for App {

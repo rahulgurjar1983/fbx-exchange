@@ -1,0 +1,265 @@
+# Spec 1h: the web page
+
+Status: draft 4, 2026-11-10, after Codex review rounds 1 (10 findings), 2 (9) and 3 (5), all
+taken. It details spec 1's "Who uses it" (a retail trader signs up on the web page with email,
+password and a second factor and trades there; a market maker creates a signed API key on the
+same page) and the page that spec 1 part 2 (`001-api-and-accounts.md`) builds its `/auth/` proxy
+and `GET /v1/session` for. It changes no market rule.
+
+It is built in three phases, each when its routes exist:
+
+- **Phase 1, sign up and trade:** routes built today, plus two small API changes it names.
+- **Phase 2, API keys:** the `/v1/keys` routes spec 1 part 2 lists as "this part builds".
+- **Phase 3, market data:** routes not yet specified (a next-seal status, batch discovery,
+  `/v1/batches`, `/v1/trades`, `/v1/chain`); it gets its own spec, 1h part 2, with them.
+
+The page is spec 1's page, and may leave the local stack, only when phase 3 is done (Open 4).
+
+## What this adds
+
+One page, served by the stack's front (Caddy) from `deploy/front/site/`. It talks only to its own
+origin: `/auth/` for Kratos's flows and `/v1` for the exchange, both through the front. Until
+phase 3 it runs in the local stack only, beside Kratos (spec 1 part 2, identity item 7).
+
+- **Plain files, no build step.** `index.html`, `app.js` and `app.css`; no framework, package
+  manager or third-party script.
+- **Headers on the page's own files:** `Content-Security-Policy: default-src 'self';
+  frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'`,
+  `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` (three headers). The page has
+  no inline script or style.
+- **Text only.** Everything that comes from a server (Kratos's messages and field labels, error
+  messages, order, history, key and market data) is put into the page as text (`textContent`),
+  never as HTML or into an attribute that loads anything. A flow's `ui.action` is never followed:
+  the page builds every request URL itself from a fixed list of routes and the flow id, after
+  checking the id is a UUID.
+- **Secrets in the browser.** The session cookie is `HttpOnly`; the page never reads it. Nothing
+  is written to `localStorage`, `sessionStorage` or `IndexedDB`, and nothing secret is written to
+  the console.
+- **Writes carry the CSRF token.** The token from `GET /v1/session` lives in memory only, is
+  fetched again after every sign-in and every page load, and is sent as `X-CSRF-Token` on every
+  `/v1` write (`POST`, `PUT`, `PATCH`, `DELETE`). The browser sends the page's own `Origin`, which
+  the API checks against the configured origin (spec 1 part 2, sessions). Kratos's own flow CSRF
+  token is read from the flow's `csrf_token` node and sent in each flow submission.
+
+## API changes phase 1 needs
+
+1. **No caching of signed-in answers.** Every `/v1` answer to a request with a session or key,
+   and every `/auth/` answer (already so, #56), carries `Cache-Control: no-store`. Today `/v1`
+   sets it only on `GET /v1/session`.
+2. **Where an account's history starts.** `GET /v1/session` also answers `opened`: `{gen, seq}`,
+   the position of the account's `account_opened` record, so a page can read the account's whole
+   history from its first record.
+
+Both are tested in `crates/fbx-api/tests/` with the rest of the API, test first.
+
+## Phase 1: screens
+
+The page shows one screen at a time, chosen by its state, not by the URL. Kratos's browser flows
+are requested with `Accept: application/json` and submitted as JSON, with the flow's CSRF field.
+
+1. **Sign up.** Email and password: a registration flow, submitted. Kratos answers with no
+   session (spec 1 part 2, identity item 2). The page asks for the emailed code and submits it to
+   the verification flow named in the answer's `continue_with`. If none is named, or that flow has
+   expired, it starts a new verification flow and submits it twice, as `check/kratos_flows.py`
+   does: `{method: "code", email}` to send a code, then `{method: "code", code}`. "Send a new
+   code" repeats the first submission. Then it goes to Sign in.
+2. **Sign in.** Email and password: a login flow, submitted.
+   - Kratos 200 with an AAL1 session, for an identity with no second factor: go to Second factor.
+   - Kratos 422 `browser_location_change_required` naming the AAL2 login: start that flow
+     (`/auth/self-service/login/browser?aal=aal2`) and ask for the TOTP code.
+   - The proxy's 403 `aal` with `flow` (from `whoami` or a settings read): fetch that flow by id and
+     ask for the TOTP code.
+   - 403 `session_verified_address_required`: go to the code screen with the flow Kratos names.
+   - 400 with Kratos's messages: show them as text and stay.
+3. **Second factor.** From an AAL1 session with no TOTP: a settings flow; the page shows the TOTP
+   secret from its `totp_secret_key` node as text the user copies into an authenticator app. No
+   `otpauth://` link and no QR code (Open 1). The user enrols with a first code; the session is
+   then AAL2 and the page goes to Trading.
+4. **Trading** (AAL2 only). On entry the page reads `GET /v1/session` (account, CSRF token,
+   `opened`), `GET /v1/markets`, `GET /v1/balance`, `GET /v1/orders/open` and the history. It
+   reads balance, open orders and history again after every write and every `seal_interval_ms`,
+   so fills and released reserves show without a write.
+   - **Market terms:** tick, lot, the flat fee, and "a seal every N seconds" from
+     `seal_interval_ms`. No next-seal time and no sealed state until phase 3.
+   - **Balances:** available and reserved, USDT to 6 decimal places and BTC to 8, by placing the
+     decimal point in the decimal string the API returns.
+   - **Order form:** side, price, size, GTC or IOC. Beside it, in words: "everyone in a batch gets
+     one price; when resting orders fill, a buyer pays up to their limit, so treat your limit as
+     the price you will pay" (spec 1 rule 9), and "arriving first in a batch earns no better
+     price; speed still matters for getting in before the seal and for reacting to outside
+     prices" (spec 1, the claim we test).
+   - **Client order ids.** Each order the user submits gets a new `client_id`: a random integer
+     from 1 to 2^53 − 1 from `crypto.getRandomValues`, kept in memory with the order's fields until
+     its outcome is known. A retry of that order sends the same id and the same fields. A repeated
+     id returns the first order's answer (spec 1 rule 2), and that answer (`{reply, order}`) does
+     not say which order it was, so the page avoids repeats instead: it keeps every `client_id`
+     named in the history it has read, and draws again while the id it drew is one of them. An id
+     another client of the same account used and the page has not read yet can still repeat; at
+     one in 2^53 per order, the page does not guard it further. After a reload the ids are gone,
+     so the page offers no retry.
+   - **Finding a place's outcome.** The page finds the history's acceptance or rejection record
+     whose `client_id` it sent; an acceptance names the exchange's order id, which open orders,
+     fills, cancels, expiries and replacements name, so the page follows the order from there.
+     (Open orders carry no `client_id`: the engine keeps it only in each account's answers, and
+     an index from order to client id would be a change to its state.)
+   - **Open orders** (`GET /v1/orders/open`): each with its side, price, remaining size, time in
+     force, `batch` and `seq` as the API returns them, its queued requests, and its fee reserve; a
+     cancel button each, and cancel all. A cancel answered `queued` shows "cancel queued: it
+     applies after this batch's outcome, unless the outcome fills the order".
+   - **History** (`GET /v1/history`): the page reads from `opened` forward, page by page, and
+     shows the entries newest first, at most the latest 1,000. It keeps the cursor: each page's
+     `next` when it is not null; a page with `next` null leaves the cursor where it was, and the
+     next poll reads from there. Entries are kept by position, so one read twice shows once.
+     Fills show price, size and fee. A `409 off_chain` (a region-loss recovery; it cannot happen in
+     the one-region local stack) makes the page drop every entry and every retry id and read
+     session, balance, open orders and history again from `opened`.
+   - **Faucet** where the market has one (local and certification).
+5. **Lost answers.** A write whose answer is lost (a network error, a timeout, or 503
+   `records_unavailable_pending`) is shown as "outcome unknown"; the page then reads open orders
+   and history to learn what happened. For a place still unknown after that, it offers a retry,
+   which resends the same client order id (spec 1 rule 2). It never resends a modify, cancel or
+   cancel-all (spec 1 part 2, Endpoints item 3).
+6. **Status and errors.** Each code is shown in words, never as a raw code:
+   - 503 `records_unavailable`: "trading paused: records unavailable"; `clock`: "orders paused: the
+     clock is not trusted; cancels still work"; `resuming`: "the exchange is catching up; try
+     again in a moment"; `opening`: "your account is being opened"; `stopped` or `unavailable`:
+     "the exchange is not answering; try again shortly".
+   - 401 `session`: the session ended; go to Sign in. 403 `aal` from `/v1`: start the AAL2 login
+     through `/auth/` (the `/v1` answer carries no flow). 403 `csrf`: fetch `GET /v1/session` again
+     once, then retry the request once. Only a definite 403 `csrf` answer is retried this way: it
+     is refused before any record. If the token read or the retried write loses its answer, the
+     write is "outcome unknown" under Lost answers, never sent again blind.
+   - 409 rejects: each engine reject name has a sentence (for example `funds` "not enough
+     balance", `collar` "the price is too far from the reference", `self_trade`, `too_large`).
+   - 429 `rate`: the page doubles its polling interval, up to one minute, and resets on success.
+7. **Sign out.** The page starts Kratos's logout flow and follows its token. Only when that
+   answers success does it clear every screen and in-memory value (CSRF token, cursor, orders,
+   balances, retry ids) and show Sign in. If it fails, the page says "sign-out failed: your session
+   may still be active", keeps a "try again" button, and does not show Sign in.
+8. **Page load.** The screen after a load or reload comes from the session as it is: the page
+   asks `/auth/sessions/whoami` and `GET /v1/session`, and shows Sign in, Second factor or
+   Trading by their answers, never by anything remembered.
+
+## Amounts
+
+No floating point. The page parses a typed price or size as a decimal string into whole ticks
+(0.01 USDT) or whole lots (0.0001 BTC), with `BigInt`, and refuses before any request: a value
+that is not a whole number of either, zero, negative, a size over the market's `max_lots`, any
+number above 2^53 − 1, and anything that is not plain digits with at most one decimal point. It
+formats integers back by placing the decimal point. Balances and fees arrive as decimal strings of
+micro-USDT and satoshis and are shown the same way, however large.
+
+## Phase 2: API keys (after `/v1/keys` is built)
+
+A Keys screen, AAL2 only, on the routes spec 1 part 2 lists: create with a scope and optional
+address ranges (the secret is shown once, as text, with "this is shown once; store it now"),
+list with each key's state and remembered addresses, revoke, confirm a suspended key, and clear a
+key's remembered addresses. A create whose answer is lost is shown as "outcome unknown: revoke
+any key you do not recognise and create it again" (spec 1 part 2, Endpoints item 3). In
+production, where create is 403 `environment`, the screen says keys are not offered there yet.
+
+## Phase 3: market data (its own spec, 1h part 2)
+
+Spec 1 requires the page to show, and spec 1h part 2 must specify with browser checks:
+
+1. the next seal time, or "after batch N's outcome";
+2. for each order, whether it is sealed, beside its batch and queued requests, from a field the
+   API adds to open orders, checked in the browser from placement through seal to outcome;
+3. each published batch's price, volume and curves once rule 13 makes them public ("batch N:
+   confirming" until then), no-trade batches, and both reasons a batch is held;
+4. reconciling (spec 1, "Reconciling"): keep each reply until the backup position passes its
+   watermark; check the active chain and the backup position on reconnect, on an error or
+   timeout, on a new generation, and at least once a minute; drop a reply that is off the active
+   chain and read the affected orders and fills again; check the chain before retrying a place
+   after a recovery; with a browser check of a delayed reply from the old region.
+
+None of the routes this needs (a next-seal status, a way to find batch ids, the sealed field,
+`/v1/batches`, `/v1/trades`, `/v1/chain`) is specified to that level yet; spec 1h part 2
+specifies them with the API.
+
+## Done when
+
+### Phase 1
+
+1. **End to end, in a real browser.** `check/page_e2e.py` runs Playwright 1.64.1 in
+   `mcr.microsoft.com/playwright/python@sha256:330d401ae23c905896a0c26c66c36fc971b621519e7b11b435a8328d7bf6e031`
+   (Python 3.12, Chromium 156; checked 2026-11-10: the image holds the browsers; the `playwright`
+   wheel, `577b8d88…57e2`, is installed by hash into a test image built from it) on the stack's
+   network, against the front. In one run, each step a `PASS` line:
+   - sign up a new email; read the code from Mailpit; verify; sign in at AAL1; enrol TOTP;
+   - sign out (the page shows Sign in, and a `/v1/balance` from the same browser is 401); sign in
+     again with password and TOTP;
+   - claim the faucet; place a GTC buy and see it under open orders; cancel it and see its reserve
+     released;
+   - place a buy that a second account's sell (placed through an API key) meets in the next batch,
+     and see the fill in the history with its price, size and fee, with no write by the page
+     after the buy;
+   - reload: the history again holds the faucet credit, both orders and the fill.
+2. **Failure paths**, each a `PASS` line in the same run:
+   - a wrong password and a wrong TOTP code show Kratos's messages as text;
+   - a price of `100000.005` and a size of `0` are refused with no request sent;
+   - three lost places: the test lets each request reach the exchange and then drops the answer
+     (Playwright `route.fetch` then `route.abort`). One rests, one fills against a resting sell,
+     and one is rejected for funds. For each the page shows "outcome unknown" and then the real
+     outcome found through its `client_id` in the history (resting under open orders, the fill in
+     the history, the rejection with its reason); a retry of the resting one sends the same `client_id`, the
+     exchange answers with the first order's id, and open orders hold that order once;
+   - a forced id repeat: the test makes the page's random source return, first, an id this
+     account's history already holds; the page draws again, places the new order under the next
+     id, and both orders show;
+   - a fresh registration whose `continue_with` is removed by the test still verifies through a
+     new verification flow;
+   - sign-out stopped before it reaches Kratos (`route.abort`) shows "sign-out failed" and not
+     Sign in, and a reload shows Trading; sign-out whose answer is lost after Kratos ended the
+     session (`route.fetch` then `route.abort`) shows "sign-out failed", and a reload shows Sign
+     in;
+   - after a definite 403 `csrf` (the test rotates the token the page holds), a cancel is sent
+     once more and succeeds; when that retry's answer is dropped, the cancel is "outcome
+     unknown" and is not sent a third time;
+   - writes sent by the test, not the page: no `X-CSRF-Token` is 403 `csrf`, a wrong one is 403
+     `csrf`, and the right one with a wrong `Origin` is 403 `csrf`.
+3. **Only its own origin, and text only.** The run records every request the browser makes, and
+   each goes to the page's origin. A Kratos message and an order history field carrying
+   `<img src=x onerror=...>` are shown as that text, and no request or script runs.
+4. **Headers and caching.** The page's own files carry the three headers above, exactly; every
+   signed-in `/v1` answer and every `/auth/` answer carries `Cache-Control: no-store`; after sign
+   out, the browser's back button shows no account data.
+5. **Amounts.** The run evaluates the page's own parse and format functions on a fixed table:
+   `100000.00` is 10,000,000 ticks; `100000.005`, `0`, `-1`, `1e5`, `0x10`, `1.2.3`, and
+   `90071992547409.92` (above 2^53 − 1 ticks) are refused; `0.0001` BTC is 1 lot, `0.00015` is
+   refused; a size above `max_lots` is refused; `"9899996000"` micro-USDT shows as
+   `9899.996000`; `"10100000"` satoshis as `0.10100000`; `"18446744073709551615"` satoshis shows
+   all its digits.
+6. **API changes.** `cargo test -p fbx-api` holds a test per change: a signed-in answer of each
+   route carries `no-store`; `GET /v1/session`'s `opened` is the position of that account's
+   `account_opened` record, and a history read from it returns that record first.
+7. The Docker smoke and `check/kratos_flows.py` still pass; the README and `docs/` name the page.
+
+### Phase 2
+
+1. In the same browser run: create a key on the page; the test places an order with it; the
+   page lists it with its remembered address; clear the addresses; revoke it; the test's next
+   request with it is 401. The secret appears once and is not in any later answer or screen.
+
+## Verify
+
+| Claim | Command | Pass |
+| --- | --- | --- |
+| Phase 1, 1 to 5; phase 2 | `python3 -I check/page_e2e.py` (needs Docker) | its `PASS` lines, exit 0 |
+| Phase 1, 6 | `cargo test -p fbx-api` | the named tests pass |
+| Phase 1, 7 | `check/docker_smoke.sh` and `python3 -I check/kratos_flows.py` | their `PASS` lines |
+
+## Open (recommended answer first)
+
+1. **TOTP enrolment shows the secret as text only.** A QR code needs a library or a hand-written
+   encoder, and an `otpauth://` link hands the seed to whatever app opens it. Alternative: a
+   vendored, hash-pinned QR encoder, rendered on the page.
+2. **No framework.** Plain JavaScript keeps every dependency in this repository. Alternative: a
+   framework with a build step and its supply chain.
+3. **Client order ids live in page memory only.** A reload loses a pending retry, and the page
+   then shows the outcome from history instead. Alternative: keep pending ids in
+   `sessionStorage`, which survives a reload but is readable by any script on the origin.
+4. **Phases 1 and 2 run in the local stack only; the page is spec 1's page only after phase 3.**
+   It lets a person sign up and trade on their own machine now, while the market display waits
+   for routes that need their own spec. Alternative: build phase 3's routes first and ship the
+   page once, complete.

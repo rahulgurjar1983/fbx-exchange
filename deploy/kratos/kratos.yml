@@ -38,7 +38,8 @@ selfservice:
       login_hints: false
       after:
         password:
-          hooks: []
+          hooks:
+            - hook: show_verification_ui
     login:
       ui_url: http://127.0.0.1:8080/login
       after:
