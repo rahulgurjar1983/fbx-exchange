@@ -352,6 +352,7 @@ async fn a_start_from_a_sealed_snapshot_checks_every_read_get_and_its_outcome_co
         (U, Op::BucketGet),
         (U, Op::Decode),
         (U, Op::Statement),
+        (U, Op::Statement),
         (U, Op::ReplayChunk),
         (U, Op::Decode),
         (U, Op::Statement),
