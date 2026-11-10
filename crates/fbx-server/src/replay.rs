@@ -413,9 +413,55 @@ mod tests {
     use crate::writer::Request;
     use fbx_core::engine::{Place, Reply, TimeInForce};
     use fbx_core::{AccountId, Lots, Price, Side};
-    use fbx_journal::{Body, Chain, Generation, Record, RecordedOutcome, UtcMicros};
+    use fbx_journal::{
+        Body, Chain, Custody, Generation, OperatorKey, Rail, Record, RecordFormat, RecordedOutcome,
+        UtcMicros,
+    };
 
     struct Free;
+
+    #[tokio::test]
+    async fn an_upgrade_into_a_generation_already_used_is_refused_on_replay() {
+        let time = UtcMicros::new(1_793_836_800_000_000);
+        let custody = Custody::new(
+            vec![Rail {
+                id: "BTC/bitcoin-regtest".to_owned(),
+                minimum: 10_000,
+                token: None,
+            }],
+            [
+                OperatorKey::from_bytes([1; 32]),
+                OperatorKey::from_bytes([2; 32]),
+            ],
+        )
+        .expect("custody terms");
+        let (mut chain, launch) = Chain::launch(Generation::new(1), time, 1).expect("launch");
+        let listed = chain.append(time, None, Body::BookListed).expect("listing");
+        let (recovered, recovery) = Chain::recover(
+            Generation::new(2),
+            chain.head(),
+            RecordFormat::One,
+            vec![],
+            time,
+        )
+        .expect("recover");
+        let (_, into_used) = recovered
+            .upgrade(Generation::new(1), time, custody.clone())
+            .expect("the chain alone cannot know the generation was used");
+        let err = replay(
+            &[launch.clone(), listed.clone(), recovery.clone(), into_used],
+            &mut Free,
+        )
+        .await
+        .expect_err("an upgrade into the launch's generation");
+        assert!(err.is_replay(), "{err}");
+        let (_, into_new) = recovered
+            .upgrade(Generation::new(3), time, custody)
+            .expect("upgrade");
+        replay(&[launch, listed, recovery, into_new], &mut Free)
+            .await
+            .expect("an upgrade into a new generation replays");
+    }
 
     impl Pace for Free {
         async fn pace(&mut self, _op: fbx_budget::Op) -> Result<(), crate::error::WriterError> {
