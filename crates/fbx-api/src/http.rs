@@ -48,7 +48,6 @@ const ANSWER_WAIT: Duration = fbx_budget::ANSWER_WAIT;
 const SWEEP_EVERY: Duration = fbx_budget::ADDRESS_SWEEP_EVERY;
 const DAY_MICROS: u64 = 86_400_000_000;
 const KRATOS_BOUND: Duration = fbx_budget::KRATOS_BOUND;
-const SIGN_IN_BOUND: Duration = fbx_budget::SIGN_IN_BOUND;
 
 /// Signing in with a Kratos session on `/v1` (spec 1 part 2, "Identity: Ory Kratos", item 4).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,6 +58,11 @@ pub struct SessionConfig {
     pub csrf: CsrfKeys,
     /// The page's origin, the only `Origin` a session's write may carry.
     pub origin: String,
+    /// The one bound on `whoami` and a first session's account opening: `SIGN_IN_BOUND`.
+    pub sign_in_bound: Duration,
+    /// How long an account opening waits for its record, past the request that started it:
+    /// `ANSWER_WAIT`.
+    pub open_wait: Duration,
 }
 
 /// The CSRF keys: the current one, and the one before it with the Unix millisecond it stops
@@ -746,6 +750,15 @@ impl AppState {
         command: impl FnOnce(Replier) -> Command,
         late: Fail,
     ) -> Result<Answer, Fail> {
+        self.send_within(command, late, ANSWER_WAIT).await
+    }
+
+    async fn send_within(
+        &self,
+        command: impl FnOnce(Replier) -> Command,
+        late: Fail,
+        wait: Duration,
+    ) -> Result<Answer, Fail> {
         let (tx, rx) = oneshot::channel();
         let asked = async {
             self.commands
@@ -754,9 +767,7 @@ impl AppState {
                 .map_err(|_e| Fail::Stopped)?;
             rx.await.map_err(|_e| Fail::Stopped)?
         };
-        tokio::time::timeout(ANSWER_WAIT, asked)
-            .await
-            .unwrap_or(Err(late))
+        tokio::time::timeout(wait, asked).await.unwrap_or(Err(late))
     }
 
     fn gate(&self) -> Result<(), ApiError> {
@@ -843,16 +854,19 @@ impl AppState {
             if need == Scope::Trade {
                 csrf_ok(sessions, headers, &session, now_millis())?;
             }
-            let account = self.account_of(&identity, &opening).await?;
+            let account = self
+                .account_of(&identity, &opening, sessions.open_wait)
+                .await?;
             Ok::<_, ApiError>((account, session))
         };
-        let (account, session) = match tokio::time::timeout(SIGN_IN_BOUND, signing_in).await {
-            Ok(done) => done?,
-            Err(_elapsed) if opening.load(std::sync::atomic::Ordering::SeqCst) => {
-                return Err(opening_refusal());
-            }
-            Err(_elapsed) => return Err(ApiError::unavailable("signing in took too long")),
-        };
+        let (account, session) =
+            match tokio::time::timeout(sessions.sign_in_bound, signing_in).await {
+                Ok(done) => done?,
+                Err(_elapsed) if opening.load(std::sync::atomic::Ordering::SeqCst) => {
+                    return Err(opening_refusal());
+                }
+                Err(_elapsed) => return Err(ApiError::unavailable("signing in took too long")),
+            };
         if !self.take_token(account) {
             return Err(ApiError::new(
                 StatusCode::TOO_MANY_REQUESTS,
@@ -940,6 +954,7 @@ impl AppState {
         self: &Arc<Self>,
         identity: &str,
         opening: &std::sync::atomic::AtomicBool,
+        wait: Duration,
     ) -> Result<AccountId, ApiError> {
         let in_flight = self
             .opening
@@ -967,7 +982,7 @@ impl AppState {
             state: Arc::clone(self),
             identity: identity.to_owned(),
         };
-        tokio::spawn(open_account(held, found))
+        tokio::spawn(open_account(held, found, wait))
             .await
             .map_err(|_stopped| ApiError::unavailable("the account opening stopped"))?
     }
@@ -1137,6 +1152,7 @@ const STORE: &str = "the identity store is unavailable";
 async fn open_account(
     held: Opening,
     found: Option<(AccountId, bool)>,
+    wait: Duration,
 ) -> Result<AccountId, ApiError> {
     let state = &held.state;
     let identity = held.identity.as_str();
@@ -1151,7 +1167,15 @@ async fn open_account(
     if open {
         return Ok(account);
     }
-    match state.write(Request::OpenAccount(account)).await {
+    let request = Request::OpenAccount(account);
+    let written = state
+        .send_within(
+            |reply| Command::Write { request, reply },
+            Fail::Pending,
+            wait,
+        )
+        .await;
+    match written {
         Ok(a) if a.status == StatusCode::OK => {}
         Ok(a) if a.status == StatusCode::CONFLICT && a.body["code"] == "account_exists" => {}
         Ok(_) => {

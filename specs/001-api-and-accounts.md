@@ -133,6 +133,11 @@ key-command flow until spec 2 deploys Kratos there. AWS comes with milestone 3.
    another first session for it meanwhile is answered 503 `opening` at once. The request itself
    then waits as a key-signed one does, so its worst answer time is `SIGN_IN_BOUND` plus the
    answer wait, as a key-signed request's is the key lookup and admission plus the answer wait.
+   Both bounds, `SIGN_IN_BOUND` and the open's own wait (`ANSWER_WAIT`), are `SessionConfig`
+   settings the server takes from `fbx-budget`. The session race tests set the open's wait to an
+   hour (the concurrent one sets the sign-in bound to an hour too), stop the service clock and
+   cut the archive bucket; once the open's record is in the journal they wait past the production
+   bounds, and the open still ends only when the test mends the bucket (issue #67).
 5. **Transport.** Everything is TLS except on one machine, where `fbx-api` listens only on the
    loopback interface, `serve.public.base_url` is `http://<host>/auth/`, Kratos runs with
    `--dev`, and so the cookie has no `Secure`. `fbx-api` refuses to start with plain HTTP on any

@@ -2081,9 +2081,50 @@ fn session_config(kratos: &str, previous_until_millis: Option<u64>) -> AppConfig
                 previous: previous_until_millis.map(|until| (OLD_CSRF_KEY, until)),
             },
             origin: ORIGIN.to_owned(),
+            sign_in_bound: fbx_budget::SIGN_IN_BOUND,
+            open_wait: fbx_budget::ANSWER_WAIT,
         }),
         ..config()
     }
+}
+
+const HELD: Duration = Duration::from_hours(1);
+
+async fn journaled_opens(s: &Server) -> i64 {
+    connect(&s.parts.journal_admin)
+        .await
+        .query_one(
+            "SELECT count(*) FROM journal WHERE (line::jsonb ->> 'kind') = 'account_opened'",
+            &[],
+        )
+        .await
+        .expect("a count")
+        .get(0)
+}
+
+async fn until_open_written(s: &Server, before: i64) {
+    for _ in 0..400 {
+        if journaled_opens(s).await > before {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the open's record never reached the journal");
+}
+
+async fn held_open_server(
+    sessions: &Sessions,
+    sign_in_bound: Duration,
+) -> (Server, Arc<ManualClock>) {
+    let kratos = kratos_whoami(Arc::clone(sessions)).await;
+    let mut config = session_config(&kratos, None);
+    let set = config.sessions.as_mut().expect("sessions");
+    set.sign_in_bound = sign_in_bound;
+    set.open_wait = HELD;
+    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+    let s = serve_with(parts().await, Arc::clone(&clock), config).await;
+    ticking(&clock, until_archived(&s)).await;
+    (s, clock)
 }
 
 async fn session_server(sessions: &Sessions, previous_until_millis: Option<u64>) -> Server {
@@ -2920,8 +2961,10 @@ async fn concurrent_first_sessions_for_one_identity_open_it_once_and_the_rest_an
             kratos_session(&format!("sess-c{n}"), IDENTITY_X, "aal2", true, true),
         );
     }
-    let s = Arc::new(session_server(&sessions, None).await);
+    let (s, clock) = held_open_server(&sessions, HELD).await;
+    let s = Arc::new(s);
     count_account_inserts(&s.parts.identity_admin).await;
+    let before = journaled_opens(&s).await;
     s.parts.cut.cut();
     let mut tasks = tokio::task::JoinSet::new();
     for n in 0..8 {
@@ -2936,23 +2979,34 @@ async fn concurrent_first_sessions_for_one_identity_open_it_once_and_the_rest_an
                     &Value::Null,
                 )
                 .await;
-            (status, v)
+            (n, status, v)
         });
     }
+    let mut answered = std::collections::BTreeSet::new();
     for _ in 0..7 {
-        let (status, v) = tasks.join_next().await.expect("an answer").expect("a task");
+        let (n, status, v) = tasks.join_next().await.expect("an answer").expect("a task");
         assert_eq!(
             (status, v["code"].as_str()),
             (503, Some("opening")),
-            "while the bucket is cut the open cannot end, so these seven answered without waiting for it: {v}"
+            "the open is held by the cut and both bounds are an hour, so only a request that is not the opener can answer now, and it answers without waiting: {v}"
         );
+        answered.insert(n);
     }
+    let opener = (0..8)
+        .find(|n| !answered.contains(n))
+        .expect("one request still waits");
+    until_open_written(&s, before).await;
+    tokio::time::sleep(fbx_budget::SIGN_IN_BOUND.max(fbx_budget::ANSWER_WAIT)).await;
+    assert!(
+        tasks.try_join_next().is_none(),
+        "past the production bounds the opener c{opener} still waits: the open is held by the cut on a still service clock, not by a timer"
+    );
     s.parts.cut.mend();
-    let (status, v) = tasks
-        .join_next()
+    let (n, status, v) = ticking(&clock, tasks.join_next())
         .await
         .expect("the opener's answer")
         .expect("a task");
+    assert_eq!(n, opener, "the last answer is the opener's");
     assert_eq!(
         account_inserts(&s.parts.identity_admin).await,
         1,
@@ -3124,36 +3178,13 @@ async fn a_second_first_session_answers_opening_at_once_while_the_first_is_held_
 
 #[tokio::test]
 async fn a_retry_after_the_sign_in_bound_sends_no_second_open() {
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let counted = Arc::clone(&calls);
-    let app = axum::Router::new().route(
-        "/sessions/whoami",
-        axum::routing::get(move || {
-            let first = counted.fetch_add(1, Ordering::SeqCst) == 0;
-            async move {
-                if first {
-                    tokio::time::sleep(
-                        fbx_budget::KRATOS_BOUND.saturating_sub(Duration::from_secs(1)),
-                    )
-                    .await;
-                }
-                let (_, body) = kratos_session("st", IDENTITY_Y, "aal2", true, true);
-                (axum::http::StatusCode::OK, axum::Json(body))
-            }
-        }),
+    let sessions: Sessions = Arc::default();
+    sessions.lock().expect("sessions").insert(
+        "ory_kratos_session=t".to_owned(),
+        kratos_session("st", IDENTITY_Y, "aal2", true, true),
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("a port");
-    let kratos = format!("http://{}/", listener.local_addr().expect("an address"));
-    tokio::spawn(async move { axum::serve(listener, app).await.expect("serves") });
-    let s = serve_with(
-        parts().await,
-        Arc::new(SystemClock::with_health(HEALTHY)),
-        session_config(&kratos, None),
-    )
-    .await;
-    until_archived(&s).await;
+    let (s, clock) = held_open_server(&sessions, fbx_budget::SIGN_IN_BOUND).await;
+    let before = journaled_opens(&s).await;
     s.parts.cut.cut();
     let (status, v, _) = s
         .with_cookie(
@@ -3164,7 +3195,13 @@ async fn a_retry_after_the_sign_in_bound_sends_no_second_open() {
             &Value::Null,
         )
         .await;
-    assert_eq!((status, v["code"].as_str()), (503, Some("opening")), "{v}");
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (503, Some("opening")),
+        "the sign-in bound ran out while the open was held by the cut: {v}"
+    );
+    until_open_written(&s, before).await;
+    tokio::time::sleep(fbx_budget::ANSWER_WAIT).await;
     let lock = connect(&s.parts.identity_admin).await;
     lock.batch_execute("BEGIN; LOCK TABLE account IN ACCESS EXCLUSIVE MODE")
         .await
@@ -3187,24 +3224,26 @@ async fn a_retry_after_the_sign_in_bound_sends_no_second_open() {
         "the first open outlived its request and is still in flight, so the retry answers opening with no database work (one would wait on the locked table and end unavailable) and sends no open of its own: {v}"
     );
     s.parts.cut.mend();
-    let mut account = None;
-    for _ in 0..200 {
-        let (status, v, _) = s
-            .with_cookie(
-                "ory_kratos_session=t",
-                "GET",
-                "/v1/session",
-                &[],
-                &Value::Null,
-            )
-            .await;
-        if status == 200 {
-            account = v["account"].as_str().map(str::to_owned);
-            break;
+    let account = ticking(&clock, async {
+        for _ in 0..200 {
+            let (status, v, _) = s
+                .with_cookie(
+                    "ory_kratos_session=t",
+                    "GET",
+                    "/v1/session",
+                    &[],
+                    &Value::Null,
+                )
+                .await;
+            if status == 200 {
+                return v["account"].as_str().map(str::to_owned);
+            }
+            assert_eq!((status, v["code"].as_str()), (503, Some("opening")), "{v}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        assert_eq!((status, v["code"].as_str()), (503, Some("opening")), "{v}");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+        None
+    })
+    .await;
     let account = account.expect("the account opens once the bucket is back");
     assert_eq!(s.opened(&account).await, 1, "account_opened journaled once");
 }
