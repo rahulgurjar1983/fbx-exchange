@@ -3,6 +3,7 @@
 
 mod chain;
 mod commitment;
+mod custody;
 mod error;
 mod hash;
 mod kinds;
@@ -13,10 +14,13 @@ mod walk;
 
 pub use chain::Chain;
 pub use commitment::{BOOK_BYTES, Commitment, SEAL_TAG, SealedOrder, SealedState};
+pub use custody::{Custody, FORMAT_2_RAILS, OperatorKey, Rail};
 pub use error::{CommitError, JournalError};
 pub use hash::{Checkpoint, RecordHash};
 pub use kinds::{Asset, BOOK, Credit, RecordedOutcome, SNAPSHOT_FORMATS, reject_name};
 pub use position::{Generation, Position, UtcMicros};
-pub use record::{Body, MAX_JSON_INT, RECORD_FORMAT, Record, SkipReason, format_1_listing};
+pub use record::{
+    Body, MAX_JSON_INT, RECORD_FORMAT, Record, RecordFormat, SkipReason, format_1_listing,
+};
 pub use segment::{Segment, SegmentKey};
 pub use walk::{Stop, Walk, walk};

@@ -113,7 +113,13 @@ async fn load(
         return Ok(Err(why));
     }
     let after: &[Record] = records.get(1..).unwrap_or_default();
-    let (chain, book) = replay_after(Chain::resume(head), book, after, &mut Lease(db)).await?;
+    let (chain, book) = replay_after(
+        Chain::resume(head, first.format),
+        book,
+        after,
+        &mut Lease(db),
+    )
+    .await?;
     Ok(Ok((covers, chain, book)))
 }
 

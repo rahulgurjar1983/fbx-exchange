@@ -43,7 +43,11 @@ pub(crate) async fn replay(
     let first = records
         .first()
         .ok_or_else(|| WriterError::unexpected("an empty journal has nothing to replay"))?;
-    let Body::Launch { rule_version } = first.body else {
+    let Body::Launch {
+        rule_version,
+        custody: None,
+    } = first.body
+    else {
         return Err(WriterError::replay(
             first.position,
             "the journal does not start with its launch",
@@ -153,8 +157,13 @@ fn again(book: &mut Book, chain: &Chain, r: &Record, rest: &[Record]) -> Result<
                     "a recovery not from the head",
                 ));
             }
-            let (recovered, record) =
-                Chain::recover(r.position.generation(), *parent, orphaned.clone(), r.time)?;
+            let (recovered, record) = Chain::recover(
+                r.position.generation(),
+                *parent,
+                chain.format(),
+                orphaned.clone(),
+                r.time,
+            )?;
             tx = Tx::new(recovered, r.time);
             tx.records.push(record);
             book.recovered(r.time);
