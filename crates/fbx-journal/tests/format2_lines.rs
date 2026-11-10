@@ -5,7 +5,10 @@
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
-use fbx_journal::{Body, Checkpoint, Generation, Record, Segment, SegmentKey, Stop, walk};
+use fbx_core::AccountId;
+use fbx_journal::{
+    Asset, Body, Checkpoint, Generation, Record, RecordFormat, Segment, SegmentKey, Stop, walk,
+};
 use serde_json::{Value, json};
 
 const TWO_53: u64 = 1 << 53;
@@ -13,6 +16,7 @@ const USER: &str = "00000000000000000000000000000011";
 const BTC_HOUSE: &str = "ff010000000000000000000000425443";
 const BTC_SUSPENSE: &str = "ff020000000000000000000000425443";
 const USDT_HOUSE: &str = "ff010000000000000000000055534454";
+const CARRIED: &str = "ff3a00000000000000000000000000aa";
 const SEGMENT: &str = "9b8a7c6d5e4f30211203f4e5d6c7b8a9";
 
 #[derive(Clone)]
@@ -402,10 +406,6 @@ fn signed_and_balance_breaches() -> Vec<(&'static str, String)> {
         (
             "a ledger balance of another asset than its id's",
             set(5, "/body/asset", json!("USDT")),
-        ),
-        (
-            "a ledger id with an unknown role",
-            set(5, "/account", json!("ff030000000000000000000000425443")),
         ),
         (
             "a segment of 19 digits",
@@ -834,5 +834,83 @@ fn the_walk_takes_the_whole_upgraded_journal_and_refuses_a_rail_outside_its_rail
             "{name} on a rail outside the journal's rails: {:?}",
             w.stop
         );
+    }
+}
+
+#[test]
+fn only_section_3s_ids_are_ledgers_and_a_format_1_account_starting_ff_stays_a_user() {
+    let refused = [
+        (
+            "a format-2 account_opened starting ff",
+            set(8, "/account", json!(CARRIED)),
+        ),
+        (
+            "a format-2 account_opened of a ledger id",
+            set(8, "/account", json!(BTC_HOUSE)),
+        ),
+        (
+            "an order_accepted on a ledger id",
+            set(73, "/account", json!(BTC_HOUSE)),
+        ),
+        (
+            "an order_rejected on a ledger id",
+            set(77, "/account", json!(BTC_SUSPENSE)),
+        ),
+        (
+            "a faucet_credit to a ledger id",
+            set(9, "/account", json!(BTC_HOUSE)),
+        ),
+    ];
+    let taken: Vec<_> = refused
+        .iter()
+        .filter(|(_, line)| Record::parse_line(line).is_ok())
+        .map(|(name, _)| *name)
+        .collect();
+    assert!(taken.is_empty(), "taken: {taken:#?}");
+    for (name, line) in [
+        (
+            "a carried user's deposit_address",
+            set(14, "/account", json!(CARRIED)),
+        ),
+        (
+            "a carried user's withdrawal_requested",
+            set(27, "/account", json!(CARRIED)),
+        ),
+        (
+            "a carried user's BTC balance",
+            set(10, "/account", json!(CARRIED)),
+        ),
+        (
+            "a carried user's order_accepted",
+            set(73, "/account", json!(CARRIED)),
+        ),
+    ] {
+        Record::parse_line(&line).unwrap_or_else(|e| panic!("{name} refused: {e}"));
+    }
+}
+
+#[test]
+fn a_format_1_balance_of_a_gas_asset_is_refused_when_written() {
+    let launch = Record::parse_line(&upgraded()[0]).expect("the format-1 launch");
+    let balance = |asset| Record {
+        position: launch.position,
+        format: RecordFormat::One,
+        time: launch.time,
+        account: Some(AccountId::new(0x11)),
+        prev: launch.prev,
+        body: Body::Balance {
+            asset,
+            available: 0,
+            reserved: 0,
+            book: false,
+        },
+    };
+    balance(Asset::Btc)
+        .to_line()
+        .expect("the same balance of BTC is written");
+    for asset in [Asset::Eth, Asset::Trx] {
+        balance(asset)
+            .to_line()
+            .expect_err("a format-1 balance of a gas asset is not written");
     }
 }

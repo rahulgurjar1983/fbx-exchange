@@ -27,6 +27,24 @@ RFC_8032 = [
 ]
 
 
+CARRIED = "ff3a00000000000000000000000000aa"
+
+
+def carried_account_problems():
+    sys.path.insert(0, str(HERE))
+    import journal_lines as jl
+    found = []
+    balance = {"account": CARRIED, "body": {"asset": "BTC", "available": "10000", "book": None, "held": "0", "reserved": "0"}}
+    checks, typed = jl.balance_checks(balance, 2)
+    if not typed or not all(checks.values()):
+        found.append(f"a format-2 BTC balance of a format-1 account starting ff is refused: {checks}")
+    if not all(jl.account_opened_checks({"account": CARRIED}, 1).values()):
+        found.append("a format-1 account_opened starting ff is refused")
+    if all(jl.account_opened_checks({"account": CARRIED}, 2).values()):
+        found.append("a format-2 account_opened starting ff is taken")
+    return found
+
+
 def canonical(v):
     return json.dumps(v, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
@@ -409,6 +427,8 @@ def main():
         "a signed decimal +1": (0, "balance", body(available="+1"), "available is a signed decimal string"),
         "a signed decimal -01": (0, "balance", body(available="-01"), "available is a signed decimal string"),
         "a reconciliation whose out entries are out of order": (0, "reconciliation", lambda r: r["body"].update(final_unjournaled_out=r["body"]["final_unjournaled_out"][::-1]), "reconciliation.final_unjournaled_out " + G),
+        "a format-2 order_accepted on a ledger id": (0, "order_accepted", setter(["account"], "ff010000000000000000000000425443"), "names a ledger id only in a ledger's own kinds and balances"),
+        "a format-2 account_opened starting ff": (0, "account_opened", setter(["account"], CARRIED), "an account opened under format 2 never starts with ff"),
         "a reconciliation whose heights are out of order": (0, "reconciliation", lambda r: r["body"].update(heights=[dict(r["body"]["heights"][0], rail="BTC/bitcoin-testnet4"), r["body"]["heights"][0]]), "reconciliation.heights " + G),
         "a reconciliation naming a rail twice in heights": (0, "reconciliation", lambda r: r["body"].update(heights=r["body"]["heights"] * 2), "reconciliation.heights " + G),
         "a reconciliation naming a foreign transfer twice": (0, "reconciliation", lambda r: r["body"].update(foreign=[foreign, foreign]), "reconciliation.foreign " + G),
@@ -471,7 +491,7 @@ def main():
     fmt1 = json.loads(LINES.read_text())
     rejected = [i for i, item in enumerate(fmt1) if json.loads(item["line"])["kind"] == "order_rejected"][0]
     fails = 0
-    for problem in ed25519_problems():
+    for problem in ed25519_problems() + carried_account_problems():
         fails += 1
         print(f"FAIL {problem}")
     with tempfile.TemporaryDirectory() as tmp:
@@ -535,7 +555,7 @@ def main():
                 print(f"FAIL {what}: {outcome}")
     if fails:
         sys.exit(f"{fails} failed")
-    print(f"PASS: RFC 8032's test vectors 1 and 2 sign and verify; the journal line oracle takes the published vectors and refuses {len(plants) + 6} planted journals, each by the check that names its breach, and takes 7 journals that bend no rule")
+    print(f"PASS: RFC 8032's test vectors 1 and 2 sign and verify; the journal line oracle takes the published vectors and refuses {len(plants) + 6} planted journals, each by the check that names its breach, and takes 7 journals that bend no rule; a format-1 account whose random id starts with ff stays a user account")
 
 
 def reuse_nonce(doc):
