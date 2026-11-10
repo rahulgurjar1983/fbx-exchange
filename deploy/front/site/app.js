@@ -54,6 +54,7 @@
       interval: 1000,
       polling: false,
       writing: false,
+      leaving: false,
     };
   }
 
@@ -422,7 +423,7 @@
     const mine = s;
     for (let i = 0; i < 60; i += 1) {
       const r = await request("GET", "/v1/session");
-      if (s !== mine) return false;
+      if (s !== mine || s.leaving) return false;
       if (r.status === 200) {
         s.csrf = r.data.csrf;
         s.account = r.data.account;
@@ -474,6 +475,7 @@
 
   function schedule() {
     stop();
+    if (s.leaving) return;
     s.timer = setTimeout(async () => {
       await refresh();
       if (s.timer !== null) schedule();
@@ -516,7 +518,7 @@
   }
 
   async function refresh() {
-    if (s.polling || !s.cursor) return;
+    if (s.polling || !s.cursor || s.leaving) return;
     const mine = s;
     mine.polling = true;
     try {
@@ -550,6 +552,7 @@
   }
 
   function handleRead(r) {
+    if (s.leaving) return false;
     if (r.status === 200) return true;
     if (r.status === 401) {
       showSignIn();
@@ -789,6 +792,8 @@
   }
 
   async function signOut() {
+    stop();
+    s.leaving = true;
     try {
       const start = await kratos("GET", "/self-service/logout/browser");
       if (start.status !== 200 || !start.data || typeof start.data.logout_token !== "string") throw new Error("logout");
