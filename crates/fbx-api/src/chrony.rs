@@ -37,7 +37,14 @@ impl std::error::Error for ChronyError {}
 /// wrote to stderr, cut to 200 characters); [`ChronyError::Broken`] if it cannot be run or its
 /// output is not a tracking line.
 pub async fn read_chronyc(chronyc: &str) -> Result<ClockHealth, ChronyError> {
-    read_within_bound(async {
+    read_chronyc_within(chronyc, CHRONY_READ_TIMEOUT).await
+}
+
+pub(crate) async fn read_chronyc_within(
+    chronyc: &str,
+    bound: Duration,
+) -> Result<ClockHealth, ChronyError> {
+    read_within(bound, async {
         let out = tokio::process::Command::new(chronyc)
             .args(["-n", "-c", "tracking"])
             .kill_on_drop(true)
@@ -70,9 +77,16 @@ pub async fn read_chronyc(chronyc: &str) -> Result<ClockHealth, ChronyError> {
 pub async fn read_within_bound(
     read: impl Future<Output = Result<String, ChronyError>>,
 ) -> Result<ClockHealth, ChronyError> {
-    let line = tokio::time::timeout(CHRONY_READ_TIMEOUT, read)
-        .await
-        .map_err(|_e| ChronyError::Unavailable("chronyc took over 500 ms".to_owned()))??;
+    read_within(CHRONY_READ_TIMEOUT, read).await
+}
+
+async fn read_within(
+    bound: Duration,
+    read: impl Future<Output = Result<String, ChronyError>>,
+) -> Result<ClockHealth, ChronyError> {
+    let line = tokio::time::timeout(bound, read).await.map_err(|_e| {
+        ChronyError::Unavailable(format!("chronyc took over {} ms", bound.as_millis()))
+    })??;
     parse_tracking(&line).map_err(|e| ChronyError::Broken(e.to_string()))
 }
 
