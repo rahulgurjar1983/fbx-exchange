@@ -91,7 +91,7 @@ use fbx_api::{
 };
 use fbx_core::AccountId;
 use fbx_io::{JournalDb, SegmentStore};
-use fbx_journal::{Generation, UtcMicros};
+use fbx_journal::{Checkpoint, Generation, Position, Stop, UtcMicros, walk};
 use fbx_server::Writer;
 use ipnet::IpNet;
 use rand::RngExt;
@@ -109,6 +109,7 @@ const LAUNCH_WAIT_LOG: Duration = fbx_budget::TRUST_WAIT_LOG;
 const CHECK_FEED_NOT_USABLE: u8 = 2;
 const CHECK_FEED_NO_QUOTE: u8 = 3;
 const PRODUCTION_RETENTION_DAYS: i32 = 2557;
+const CHECK_RECORDS_SETUP: u8 = 2;
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -119,7 +120,11 @@ async fn main() -> ExitCode {
         ["install"] => install().await.map(|()| ExitCode::SUCCESS),
         ["check-feed"] => check_feed().await,
         ["key", rest @ ..] => key(rest).await.map(|()| ExitCode::SUCCESS),
-        _ => Err("usage: fbx-exchange [install | check-feed | key create | key revoke]".to_owned()),
+        ["check-records", rest @ ..] => check_records(rest).await,
+        _ => Err(
+            "usage: fbx-exchange [install | check-feed | key create | key revoke | check-records [<generation>:<seq> ...]]"
+                .to_owned(),
+        ),
     };
     match result {
         Ok(code) => code,
@@ -414,6 +419,85 @@ async fn check_feed() -> Result<ExitCode, String> {
     }
     println!("mid {} at {}", quote.mid.ticks(), quote.time.get());
     Ok(ExitCode::SUCCESS)
+}
+
+fn position_arg(arg: &str) -> Result<Position, String> {
+    let bad = || format!("{arg} is not <generation>:<seq>, 32 hex digits, a colon and a number");
+    let (generation, seq) = arg.split_once(':').ok_or_else(bad)?;
+    if generation.len() != 32 || !generation.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(bad());
+    }
+    let id = u128::from_str_radix(generation, 16).map_err(|_e| bad())?;
+    let seq = seq.parse::<u64>().map_err(|_e| bad())?;
+    Ok(Position::new(Generation::new(id), seq))
+}
+
+async fn check_records(args: &[&str]) -> Result<ExitCode, String> {
+    let wanted = args
+        .iter()
+        .map(|a| position_arg(a))
+        .collect::<Result<Vec<_>, _>>()?;
+    let setup = |e: String| {
+        eprintln!("fbx-exchange: {e}");
+        Ok(ExitCode::from(CHECK_RECORDS_SETUP))
+    };
+    let bucket = match required("FBX_BUCKET") {
+        Ok(b) => b,
+        Err(e) => return setup(e),
+    };
+    let path_style = match flag("FBX_S3_PATH_STYLE") {
+        Ok(p) => p,
+        Err(e) => return setup(e),
+    };
+    let store = SegmentStore::new(s3_client(path_style, INSTALL_LEASE).await, &bucket);
+    let segments = match store.list().await {
+        Ok(s) => s,
+        Err(e) => return setup(format!("bucket {bucket}: {e}")),
+    };
+    let Some(launch) = segments
+        .keys()
+        .find(|k| k.first() == 1)
+        .map(|k| k.generation())
+    else {
+        println!("no launch segment");
+        return Ok(ExitCode::FAILURE);
+    };
+    let w = walk(&segments, Checkpoint::before_launch(launch));
+    println!(
+        "segments: {} read, {} not on the chain",
+        w.active.len(),
+        w.unreached.len()
+    );
+    println!("records: {}", w.records.len());
+    println!("end: {} {}", w.end.position, w.end.hash);
+    let stop = match &w.stop {
+        Stop::End => "end".to_owned(),
+        Stop::Gap(at) => format!("gap at {at}"),
+        Stop::Mismatch(key) => format!("mismatch at {key}"),
+        Stop::Overlap(a, b) => format!("overlap {a} {b}"),
+        Stop::BadBranch(generation) => format!("bad branch {:032x}", generation.get()),
+    };
+    println!("stop: {stop}");
+    if w.ambiguous {
+        println!("ambiguous: several recoveries branch at one point and none names the others");
+    }
+    let mut found = true;
+    for at in &wanted {
+        if let Some(record) = w.records.iter().find(|r| r.position == *at) {
+            let line = record
+                .to_line()
+                .map_err(|e| format!("the record at {at}: {e}"))?;
+            println!("at {at}: {line}");
+        } else {
+            found = false;
+            println!("at {at}: not in the archive");
+        }
+    }
+    Ok(if w.stop == Stop::End && !w.ambiguous && found {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
 }
 
 enum KeyCommand {
