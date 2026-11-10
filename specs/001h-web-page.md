@@ -135,7 +135,10 @@ are requested with `Accept: application/json` and submitted as JSON, with the fl
 7. **Sign out.** The page starts Kratos's logout flow and follows its token. Only when that
    answers success does it clear every screen and in-memory value (CSRF token, cursor, orders,
    balances, retry ids) and show Sign in. If it fails, the page says "sign-out failed: your session
-   may still be active", keeps a "try again" button, and does not show Sign in.
+   may still be active", keeps a "try again" button, and does not show Sign in. From the moment a
+   sign-out starts the page reads nothing more, and the answer to a read already in flight changes
+   nothing, so a read that comes back 401 once Kratos has ended the session cannot replace that
+   message; after a failure the page stays as it is until the user tries again or reloads.
 8. **Page load.** The screen after a load or reload comes from the session as it is: the page
    asks `/auth/sessions/whoami` and `GET /v1/session`, and shows Sign in, Second factor or
    Trading by their answers, never by anything remembered.
@@ -211,8 +214,8 @@ specifies them with the API.
      new verification flow;
    - sign-out stopped before it reaches Kratos (`route.abort`) shows "sign-out failed" and not
      Sign in, and a reload shows Trading; sign-out whose answer is lost after Kratos ended the
-     session (`route.fetch` then `route.abort`) shows "sign-out failed", and a reload shows Sign
-     in;
+     session (`route.fetch` then `route.abort`) shows "sign-out failed", a history read the test
+     holds back until then comes back 401 and changes nothing, and a reload shows Sign in;
    - after a definite 403 `csrf` (the test rotates the token the page holds), a cancel is sent
      once more and succeeds; when that retry's answer is dropped, the cancel is "outcome
      unknown" and is not sent a third time;

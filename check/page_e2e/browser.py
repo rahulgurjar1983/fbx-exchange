@@ -42,10 +42,24 @@ FORCE_IDS = """
     window.__consumed = 0;
     window.__gate = new Promise((done) => { window.__release = done; });
   };
+  window.__holdSend = null;
+  window.__sendHeld = 0;
+  window.__sendGate = null;
+  window.__releaseSend = () => {};
+  window.__holdSendKind = (kind) => {
+    window.__holdSend = kind;
+    window.__sendHeld = 0;
+    window.__sendGate = new Promise((done) => { window.__releaseSend = done; });
+  };
   window.fetch = async (...args) => {
     const url = String(args[0]);
     const method = ((args[1] && args[1].method) || "GET").toUpperCase();
     const kind = url.includes("/v1/history") ? "history" : url.includes("/v1/session") ? "session" : method !== "GET" ? "write" : null;
+    if (kind && window.__holdSend === kind) {
+      window.__holdSend = null;
+      window.__sendHeld += 1;
+      await window.__sendGate;
+    }
     const gate = kind && window.__hold === kind ? window.__gate : null;
     const answer = await realFetch(...args);
     if (!gate) return answer;
@@ -738,13 +752,23 @@ def failures(run, email, password, secret, step):
         route.fetch()
         route.abort()
 
+    page.evaluate("window.__holdSendKind('history')")
+    until(page, "window.__sendHeld > 0")
     page.route(re.compile(r".*/auth/self-service/logout\?token=.*"), lose)
     page.get_by_role("button", name="Sign out").click()
     expect(status_line(page)).to_contain_text("sign-out failed: your session may still be active")
+    with page.expect_response(HISTORY) as late:
+        page.evaluate("window.__releaseSend()")
+    if late.value.status != 401:
+        fail(f"a read held across the lost sign-out was answered {late.value.status}, not 401: the session had not ended")
+    page.evaluate("new Promise((done) => setTimeout(done, 0))")
+    expect(status_line(page)).to_have_text("sign-out failed: your session may still be active")
+    expect(page.get_by_role("button", name="Try again")).to_be_visible()
+    heading(page, "Trading")
     page.unroute(re.compile(r".*/auth/self-service/logout\?token=.*"))
     page.reload()
     heading(page, "Sign in")
-    passed("a sign-out stopped before Kratos says it failed and the session stays; one whose answer was lost after Kratos ended the session says it failed, and a reload shows Sign in")
+    passed("a sign-out stopped before Kratos says it failed and the session stays; one whose answer was lost after Kratos ended the session says it failed, a read in flight that comes back 401 changes nothing, and a reload shows Sign in")
     ctx.close()
     return step
 
