@@ -105,6 +105,7 @@ impl Named for Reject {
             Self::ChangedByFill => "changed_by_fill",
             Self::FaucetUsed => "faucet_used",
             Self::OutcomePending => "outcome_pending",
+            Self::Frozen => "frozen",
         }
     }
 }

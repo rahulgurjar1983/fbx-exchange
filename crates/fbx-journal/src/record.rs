@@ -8,6 +8,10 @@ use sha2::{Digest, Sha256};
 
 use crate::commitment::Commitment;
 use crate::custody::{Custody, RailWire};
+use crate::custody_kinds::{
+    CustodyBalance, CustodyEvent, is_ledger, ledger_of, segment_confirmed_from_value,
+    segment_confirmed_value,
+};
 use crate::error::JournalError;
 use crate::hash::{Checkpoint, RecordHash, parse_hex32};
 use crate::kinds::{self, Asset, Credit, RecordedOutcome};
@@ -82,6 +86,19 @@ pub enum Body {
     /// The book the launch lists, right after the launch in the same transaction: under record
     /// format 1 always BTC-USDT with section 5's terms, which its line carries.
     BookListed,
+    /// A custody record of record format 2 (section 4).
+    Custody(CustodyEvent),
+    /// A `balance` under record format 2 (section 2), with `held` and a signed `available`.
+    CustodyBalance(CustodyBalance),
+    /// A segment holding an outcome put to the archive (record format 2, section 4; rule 13).
+    SegmentConfirmed {
+        /// The segment's key.
+        segment: SegmentKey,
+        /// The segment's last record.
+        last: Position,
+        /// The error of the clock reading that stamped this record's time.
+        clock_error_ns: u64,
+    },
     /// A sample of the clock's offset and error (spec 1 Records 7).
     ClockSample {
         /// The offset from UTC in nanoseconds.
@@ -409,6 +426,16 @@ struct RecordWire {
 }
 
 impl Body {
+    /// The rails a record names (record format 2, section 4), which must be among its
+    /// generation's.
+    #[must_use]
+    pub fn rails(&self) -> Vec<&str> {
+        match self {
+            Self::Custody(event) => event.rails(),
+            _ => Vec::new(),
+        }
+    }
+
     const fn kind(&self) -> &'static str {
         if let Some(kind) = kinds::kind(self) {
             return kind;
@@ -421,6 +448,9 @@ impl Body {
             Self::Seal { .. } => "seal",
             Self::SealSkipped { .. } => "seal_skipped",
             Self::RegionLossRecovery { .. } => "region_loss_recovery",
+            Self::Custody(event) => event.kind(),
+            Self::CustodyBalance(_) => "balance",
+            Self::SegmentConfirmed { .. } => "segment_confirmed",
             _ => "unknown",
         }
     }
@@ -507,6 +537,13 @@ impl Body {
                 parent_hash: parent.hash.to_string(),
                 parent_seq: parent.position.seq(),
             }),
+            Self::Custody(event) => event.to_value(),
+            Self::CustodyBalance(balance) => Ok(balance.to_value()),
+            Self::SegmentConfirmed {
+                segment,
+                last,
+                clock_error_ns,
+            } => Ok(segment_confirmed_value(segment, *last, *clock_error_ns)),
             _ => Err(JournalError::new("a kind with no encoding", self.kind())),
         }
     }
@@ -585,7 +622,16 @@ impl Body {
                 return Err(JournalError::new("a book that is not listed", book));
             }
         }
-        if let Some(body) = kinds::from_value(kind, &value) {
+        if format == RecordFormat::Two && kind == "balance" {
+            return CustodyBalance::from_value(&value).map(Self::CustodyBalance);
+        }
+        if kind == "segment_confirmed" {
+            return segment_confirmed_from_value(&value);
+        }
+        if let Some(event) = CustodyEvent::from_value(kind, &value) {
+            return event.map(Self::Custody);
+        }
+        if let Some(body) = kinds::from_value(kind, &value, format) {
             return body;
         }
         if let Some(body) = Self::generation_start(kind, &value, format) {
@@ -705,7 +751,8 @@ impl Record {
     pub fn to_line(&self) -> Result<String, JournalError> {
         self.check_generation_rules()?;
         self.check_format()?;
-        kinds::check_format_1(&self.body)?;
+        kinds::check_kinds(&self.body, self.format)?;
+        self.check_custody()?;
         let wire = RecordWire {
             account: self.account.map(|a| format!("{:032x}", a.get())),
             body: self.body.to_value()?,
@@ -722,8 +769,47 @@ impl Record {
         Ok(out)
     }
 
+    fn check_custody(&self) -> Result<(), JournalError> {
+        match &self.body {
+            Body::Custody(event) => event.check(self.account),
+            Body::CustodyBalance(balance) => balance.check(self.account),
+            Body::SegmentConfirmed { last, .. } if self.account.is_some() || last.seq() == 0 => {
+                Err(JournalError::new(
+                    "a segment_confirmed concerns no account and names a record from 1",
+                    self.position,
+                ))
+            }
+            Body::AccountOpened
+                if self.format == RecordFormat::Two && self.account.is_some_and(is_ledger) =>
+            {
+                Err(JournalError::new(
+                    "an account opened under record format 2 starting with ff, the ledgers' prefix",
+                    self.position,
+                ))
+            }
+            _ if self.format == RecordFormat::Two && self.account.and_then(ledger_of).is_some() => {
+                Err(JournalError::new(
+                    "a ledger id on a record that is not its ledger's",
+                    self.position,
+                ))
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn check_format(&self) -> Result<(), JournalError> {
         match (&self.body, self.format) {
+            (
+                Body::Custody(_) | Body::CustodyBalance(_) | Body::SegmentConfirmed { .. },
+                RecordFormat::One,
+            ) => Err(JournalError::new(
+                "a format-2 kind in a format-1 record",
+                self.body.kind(),
+            )),
+            (Body::Balance { .. }, RecordFormat::Two) => Err(JournalError::new(
+                "a format-1 balance in a format-2 record",
+                self.position,
+            )),
             (Body::Launch { custody: None, .. }, RecordFormat::Two) => Err(JournalError::new(
                 "a format-2 launch carries rails and operator keys",
                 self.position,
@@ -876,6 +962,12 @@ fn from_value<T: for<'de> Deserialize<'de>>(v: Value) -> Result<T, JournalError>
     serde_json::from_value(v).map_err(|e| JournalError::new("wrong fields", e))
 }
 
+pub(crate) fn canonical_text(value: &Value) -> Result<String, JournalError> {
+    let mut out = String::new();
+    canonical(value, &mut out)?;
+    Ok(out)
+}
+
 fn canonical(value: &Value, out: &mut String) -> Result<(), JournalError> {
     match value {
         Value::Null => out.push_str("null"),
@@ -943,7 +1035,7 @@ const TIME_FORMAT: &[time::format_description::BorrowedFormatItem<'_>] = time::m
     "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:6]Z"
 );
 
-fn format_time(t: UtcMicros) -> Result<String, JournalError> {
+pub(crate) fn format_time(t: UtcMicros) -> Result<String, JournalError> {
     let nanos = i128::from(t.get())
         .checked_mul(1000)
         .ok_or(JournalError::new("time out of range", t.get()))?;
@@ -953,7 +1045,7 @@ fn format_time(t: UtcMicros) -> Result<String, JournalError> {
         .map_err(|e| JournalError::new("time out of range", e))
 }
 
-fn parse_time(s: &str) -> Result<UtcMicros, JournalError> {
+pub(crate) fn parse_time(s: &str) -> Result<UtcMicros, JournalError> {
     let dt = time::PrimitiveDateTime::parse(s, TIME_FORMAT)
         .map_err(|e| JournalError::new("time not as YYYY-MM-DDThh:mm:ss.ffffffZ", e))?
         .assume_utc();

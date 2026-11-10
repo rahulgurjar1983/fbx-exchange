@@ -12,8 +12,8 @@ use fbx_core::engine::{Place, Reject, Reply, TimeInForce, USDT_FAUCET_MICROS};
 use fbx_core::{AccountId, Lots, OrderId, Price, Rotation, Side};
 use fbx_io::{JournalDb, SegmentStore, install};
 use fbx_journal::{
-    Asset, Body, Chain, Checkpoint, Custody, Generation, OperatorKey, Position, Rail, RecordFormat,
-    SealedState, SkipReason, UtcMicros, walk,
+    Asset, Body, Chain, Checkpoint, Custody, CustodyBalance, Generation, OperatorKey, Position,
+    Rail, RecordFormat, SealedState, SkipReason, UtcMicros, walk,
 };
 use fbx_server::{Request, Resume, SNAPSHOT_FORMAT, Writer};
 use rand::Rng;
@@ -2716,6 +2716,44 @@ async fn a_format_2_writer_upgrades_a_format_1_journal_once_and_alone() {
         funds,
         "the upgraded journal replays"
     );
+}
+
+#[tokio::test]
+async fn after_the_upgrade_the_writer_writes_format_2_balances_and_replays_them() {
+    let w = world().await;
+    let mut first = w.start("a").await;
+    handle(&mut first, Request::OpenAccount(A)).await;
+    handle(&mut first, Request::Faucet(A, 0)).await;
+    drop(first);
+    tokio::time::sleep(PAST_LEASE).await;
+    let mut upgraded = w.start_format_2("b", G2).await;
+    let before = upgraded.records().await.expect("records").len();
+    accepted(&mut upgraded, place(A, 1, Side::Buy, 10_000_000, 2)).await;
+    let records = upgraded.records().await.expect("records");
+    let funds = upgraded.engine().funds(A);
+    let balances: Vec<_> = records[before..]
+        .iter()
+        .filter(|r| matches!(r.body, Body::Balance { .. } | Body::CustodyBalance(_)))
+        .map(|r| (r.account, r.body.clone()))
+        .collect();
+    assert_eq!(
+        balances,
+        vec![(
+            Some(A),
+            Body::CustodyBalance(CustodyBalance {
+                asset: Asset::Usdt,
+                available: i128::try_from(funds.usdt_available).expect("in range"),
+                held: 0,
+                reserved: u64::try_from(funds.usdt_reserved).expect("in range"),
+                book: true,
+            })
+        )],
+        "a format-2 balance, with held and a signed available"
+    );
+    drop(upgraded);
+    tokio::time::sleep(PAST_LEASE).await;
+    let again = w.start_format_2("c", G3).await;
+    assert_eq!(again.engine().funds(A), funds, "the balances replay");
 }
 
 #[tokio::test]

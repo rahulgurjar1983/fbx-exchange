@@ -226,6 +226,50 @@ impl Store<'_> {
     }
 }
 
+/// The rails a generation's first record sets: a launch's or an upgrade's, none under record
+/// format 1. A recovery keeps its parent's, so it sets none of its own.
+fn rails_set_by(record: &Record) -> Option<Vec<String>> {
+    match &record.body {
+        Body::Launch { custody, .. } => Some(
+            custody
+                .iter()
+                .flat_map(|c| c.rails().iter().map(|r| r.id.clone()))
+                .collect(),
+        ),
+        Body::FormatUpgrade { custody, .. } => {
+            Some(custody.rails().iter().map(|r| r.id.clone()).collect())
+        }
+        _ => None,
+    }
+}
+
+/// Whether every rail a record names is one of its generation's (record format 2, section
+/// 4). Rails not yet known, on a walk that starts inside a generation whose first record the
+/// store lacks, hold nothing back; the replay that knows them checks.
+fn on_its_rails(record: &Record, rails: Option<&[String]>) -> bool {
+    rails.is_none_or(|known| {
+        record
+            .body
+            .rails()
+            .iter()
+            .all(|r| known.iter().any(|k| k == r))
+    })
+}
+
+/// Whether `record` may come next after `end`: it chains from it, starts a generation only where
+/// one may start, carries its generation's format and names only its generation's rails.
+fn follows(
+    record: &Record,
+    end: Checkpoint,
+    format: Option<RecordFormat>,
+    rails: Option<&[String]>,
+) -> bool {
+    record.prev == end.hash
+        && !starts_wrongly(record, end)
+        && in_format(record, format)
+        && on_its_rails(record, rails)
+}
+
 fn in_format(record: &Record, format: Option<RecordFormat>) -> bool {
     match &record.body {
         Body::Launch { .. } => true,
@@ -235,6 +279,31 @@ fn in_format(record: &Record, format: Option<RecordFormat>) -> bool {
 }
 
 impl Store<'_> {
+    /// The rails of the generation holding `at`, from its first record, or its recovery
+    /// parent's, as far back as the store holds them.
+    fn rails_at(&mut self, at: Position) -> Option<Vec<String>> {
+        if at.seq() == 0 {
+            return None;
+        }
+        let mut generation = at.generation();
+        for _ in 0..self.by_generation.len() {
+            let key = self
+                .by_generation
+                .get(&generation)?
+                .first_key_value()
+                .map(|(_, k)| *k)?;
+            let first = self.read(key)?.into_iter().next()?;
+            if let Some(rails) = rails_set_by(&first) {
+                return Some(rails);
+            }
+            let Body::RegionLossRecovery { parent, .. } = first.body else {
+                return None;
+            };
+            generation = parent.position.generation();
+        }
+        None
+    }
+
     fn format_at(&mut self, at: Position) -> Option<RecordFormat> {
         if at.seq() == 0 {
             return None;
@@ -309,6 +378,7 @@ fn walk_with(
     let mut reached: BTreeSet<SegmentKey> = BTreeSet::new();
     let mut generation = from.position.generation();
     let mut format = known.or_else(|| store.format_at(from.position));
+    let mut rails = store.rails_at(from.position);
     let before: Vec<SegmentKey> = store
         .by_generation
         .get(&generation)
@@ -371,15 +441,13 @@ fn walk_with(
         };
         for record in &records[start..] {
             let hash = record.hash().ok();
-            let Some(hash) = hash.filter(|_| {
-                record.prev == walk.end.hash
-                    && !starts_wrongly(record, walk.end)
-                    && in_format(record, format)
-            }) else {
+            let Some(hash) = hash.filter(|_| follows(record, walk.end, format, rails.as_deref()))
+            else {
                 walk.stop = Stop::Mismatch(key);
                 break 'chain;
             };
             format = Some(record.format);
+            rails = rails_set_by(record).or(rails);
             reached.insert(key);
             walk.end = Checkpoint::new(record.position, hash);
             walk.records.push(record.clone());

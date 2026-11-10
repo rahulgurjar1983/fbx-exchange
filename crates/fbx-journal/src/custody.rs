@@ -215,7 +215,7 @@ pub(crate) struct RailWire {
     token: Option<String>,
 }
 
-fn is_address(s: &str) -> bool {
+pub(crate) fn is_address(s: &str) -> bool {
     (20..=128).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 

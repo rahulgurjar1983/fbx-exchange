@@ -251,7 +251,7 @@ def signatures_shape(v):
 
 
 def identities(v):
-    return isinstance(v, list) and all(not identity_problems(x, None) for x in v) and [canonical(x) for x in v] == sorted(canonical(x) for x in v)
+    return isinstance(v, list) and all(not identity_problems(x, None) for x in v) and [canonical(x) for x in v] == sorted({canonical(x) for x in v})
 
 
 def out_entries(v):
@@ -263,7 +263,11 @@ def out_entries(v):
 
 
 def heights_shape(v):
-    return isinstance(v, list) and all(isinstance(x, dict) and set(x) == {"block", "rail"} and is_block(x["block"]) and is_rail_id(x["rail"]) for x in v)
+    return (
+        isinstance(v, list)
+        and all(isinstance(x, dict) and set(x) == {"block", "rail"} and is_block(x["block"]) and is_rail_id(x["rail"]) for x in v)
+        and [x["rail"] for x in v] == sorted({x["rail"] for x in v})
+    )
 
 
 ID = lambda v: is_int(v, 1, LIMIT)
@@ -372,8 +376,8 @@ class Replay:
         d[2] += reserved
 
     def total(self, asset):
-        user = sum(sum(v) for (acct, a), v in self.bal.items() if a == asset and not acct.startswith("ff"))
-        ledgers = sum(v[0] for (acct, a), v in self.bal.items() if a == asset and acct.startswith("ff"))
+        user = sum(sum(v) for (acct, a), v in self.bal.items() if a == asset and acct not in LEDGERS)
+        ledgers = sum(v[0] for (acct, a), v in self.bal.items() if a == asset and acct in LEDGERS)
         return user + ledgers + self.fees[asset]
 
     def finish(self, checks, seq):
@@ -818,7 +822,7 @@ def custody_checks(j, record, gen):
     elif kind == "deposit_removed":
         checks["deposit_removed's account is a user, a ledger or null"] = account is None or isinstance(account, str)
     else:
-        checks[f"{kind}'s account is a user, not a ledger"] = isinstance(account, str) and not account.startswith("ff")
+        checks[f"{kind}'s account is a user, not a ledger"] = isinstance(account, str) and account not in LEDGERS
     if kind in ("house_address", "house_funded"):
         checks[f"{kind}.asset is its rail's asset"] = body["asset"] == asset_of(rail)
     if kind in ("deposit_address", "withdrawal_requested"):
@@ -866,6 +870,18 @@ def custody_checks(j, record, gen):
     return checks, True
 
 
+LEDGER_KINDS = HOUSE_ACCOUNT | {"deposit_suspense", "deposit_removed", "balance"}
+
+
+def account_opened_checks(record, fmt):
+    account = record["account"]
+    return {
+        "an account opened under format 2 never starts with ff, the ledgers' prefix (section 3); a format-1 account's random id may": (
+            isinstance(account, str) and (fmt != 2 or not account.startswith("ff"))
+        ),
+    }
+
+
 def balance_checks(record, fmt):
     body, account = record["body"], record["account"]
     checks = {}
@@ -884,9 +900,8 @@ def balance_checks(record, fmt):
         return checks, False
     if body["asset"] == "BTC":
         checks["a BTC reserve is whole lots of 10,000 satoshis (format 2 lifts the rule for available and held only)"] = int(body["reserved"]) % 10000 == 0
-    if isinstance(account, str) and account.startswith("ff"):
-        role = LEDGERS.get(account)
-        checks["a ledger id is ff, a role and the asset id's hex (section 3)"] = role is not None and role[1] == body["asset"]
+    if account in LEDGERS:
+        checks["a ledger balance is of its id's asset (section 3)"] = LEDGERS[account][1] == body["asset"]
         checks["a ledger balance has no book, nothing held or reserved"] = body["book"] is None and body["held"] == "0" and body["reserved"] == "0"
     else:
         checks["a user balance names a user asset, not a gas asset"] = body["asset"] in USER_ASSETS
@@ -1014,7 +1029,9 @@ def journal_checks(j, record, item):
     if kind in ("order_rejected", "request_refused") and body.get("reason") == "frozen":
         checks["the reject name frozen exists only in format 2 (record format 2, section 2)"] = fmt == 2
     if kind == "account_opened":
-        checks["an account id never starts with ff, the ledgers' prefix (section 3)"] = isinstance(record["account"], str) and not record["account"].startswith("ff")
+        checks.update(account_opened_checks(record, fmt))
+    if fmt == 2 and record["account"] in LEDGERS and kind not in LEDGER_KINDS:
+        checks["a record names a ledger id only in a ledger's own kinds and balances (section 3)"] = False
     if kind in NO_BOOK:
         checks["a record about no book has no book field"] = "book" not in body
     replayable = True

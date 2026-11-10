@@ -7,7 +7,7 @@ use serde_json::{Map, Value, json};
 use crate::error::JournalError;
 use crate::hash::parse_hex32;
 use crate::position::{Generation, Position};
-use crate::record::{Body, hex, parse_hex128};
+use crate::record::{Body, RecordFormat, hex, parse_hex128};
 
 /// An asset an account holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,6 +16,10 @@ pub enum Asset {
     Usdt,
     /// Paper BTC, counted in satoshis.
     Btc,
+    /// Testnet ether, counted in wei: record format 2's gas asset for Ethereum rails.
+    Eth,
+    /// Testnet TRX, counted in sun: record format 2's gas asset for Tron rails.
+    Trx,
 }
 
 /// The one book record format 1 lists.
@@ -107,9 +111,11 @@ pub struct Credit {
     pub amount: u64,
 }
 
-const fn asset_id(asset: Asset) -> &'static str {
+pub(crate) const fn asset_id(asset: Asset) -> &'static str {
     match asset {
         Asset::Btc => "BTC",
+        Asset::Eth => "ETH",
+        Asset::Trx => "TRX",
         Asset::Usdt => "USDT",
     }
 }
@@ -164,15 +170,27 @@ fn check_references(body: &Body) -> Result<(), JournalError> {
     }
 }
 
+/// Whether a place or a modify may be refused `frozen`: only under record format 2, whose
+/// accounts in debt are frozen (section 4, "The freeze").
+fn frozen_allowed(reason: Reject, format: RecordFormat) -> bool {
+    reason == Reject::Frozen && format == RecordFormat::Two
+}
+
 /// The amounts record format 1 allows (section 6): a faucet claim credits exactly its two
-/// amounts, and a BTC balance moves only in whole lots. The writer checks before it writes and
+/// amounts, and a BTC balance moves only in whole lots; record format 2 keeps them and adds
+/// `frozen` to the reasons a place or a modify may carry. The writer checks before it writes and
 /// replay checks what it reads.
-pub(crate) fn check_format_1(body: &Body) -> Result<(), JournalError> {
+pub(crate) fn check_kinds(body: &Body, format: RecordFormat) -> Result<(), JournalError> {
     check_references(body)?;
     match body {
-        Body::OrderRejected { reason, .. } if !PLACE_REJECTS.contains(reason) => Err(
-            JournalError::new("a reject name a place cannot carry", reject_name(*reason)),
-        ),
+        Body::OrderRejected { reason, .. }
+            if !PLACE_REJECTS.contains(reason) && !frozen_allowed(*reason, format) =>
+        {
+            Err(JournalError::new(
+                "a reject name a place cannot carry",
+                reject_name(*reason),
+            ))
+        }
         Body::RequestRefused {
             request: QueuedRequest::Cancel,
             reason,
@@ -185,10 +203,9 @@ pub(crate) fn check_format_1(body: &Body) -> Result<(), JournalError> {
             request: QueuedRequest::Modify { .. },
             reason,
             ..
-        } if !MODIFY_REJECTS.contains(reason) => Err(JournalError::new(
-            "a reject name a modify cannot carry",
-            reject_name(*reason),
-        )),
+        } if !MODIFY_REJECTS.contains(reason) && !frozen_allowed(*reason, format) => Err(
+            JournalError::new("a reject name a modify cannot carry", reject_name(*reason)),
+        ),
         Body::Outcome {
             outcome: RecordedOutcome::Clear { volume, .. },
             curves,
@@ -229,6 +246,13 @@ pub(crate) fn check_format_1(body: &Body) -> Result<(), JournalError> {
             ))
         }
         Body::Balance {
+            asset: asset @ (Asset::Eth | Asset::Trx),
+            ..
+        } => Err(JournalError::new(
+            "a format-1 balance of a gas asset",
+            asset_id(*asset),
+        )),
+        Body::Balance {
             asset: Asset::Btc,
             available,
             reserved,
@@ -261,7 +285,7 @@ pub enum RecordedOutcome {
     Hold(HoldReason),
 }
 
-const REJECTS: [(Reject, &str); 16] = [
+const REJECTS: [(Reject, &str); 17] = [
     (Reject::NoReference, "no_reference"),
     (Reject::Collar, "collar"),
     (Reject::TooLarge, "too_large"),
@@ -278,6 +302,7 @@ const REJECTS: [(Reject, &str); 16] = [
     (Reject::ChangedByFill, "changed_by_fill"),
     (Reject::FaucetUsed, "faucet_used"),
     (Reject::OutcomePending, "outcome_pending"),
+    (Reject::Frozen, "frozen"),
 ];
 
 pub(crate) const fn kind(body: &Body) -> Option<&'static str> {
@@ -466,7 +491,11 @@ fn order_value(body: &Body) -> Option<Value> {
     })
 }
 
-pub(crate) fn from_value(kind: &str, value: &Value) -> Option<Result<Body, JournalError>> {
+pub(crate) fn from_value(
+    kind: &str,
+    value: &Value,
+    format: RecordFormat,
+) -> Option<Result<Body, JournalError>> {
     let body =
         match kind {
             "fee_released" => fields(value, &["order", "released"]).and_then(|f| {
@@ -553,7 +582,7 @@ pub(crate) fn from_value(kind: &str, value: &Value) -> Option<Result<Body, Journ
             }),
             _ => return None,
         };
-    Some(body.and_then(|b| check_format_1(&b).map(|()| b)))
+    Some(body.and_then(|b| check_kinds(&b, format).map(|()| b)))
 }
 
 fn order_from_value(kind: &str, value: &Value) -> Option<Result<Body, JournalError>> {
@@ -751,7 +780,10 @@ fn outcome(value: &Value) -> Result<Body, JournalError> {
     })
 }
 
-fn fields<'a>(value: &'a Value, names: &[&str]) -> Result<&'a Map<String, Value>, JournalError> {
+pub(crate) fn fields<'a>(
+    value: &'a Value,
+    names: &[&str],
+) -> Result<&'a Map<String, Value>, JournalError> {
     let map = value
         .as_object()
         .ok_or(JournalError::new("a body is not an object", value))?;
@@ -783,7 +815,7 @@ fn credits(f: &Map<String, Value>) -> Result<Vec<Credit>, JournalError> {
         .collect()
 }
 
-fn number(f: &Map<String, Value>, name: &'static str) -> Result<u64, JournalError> {
+pub(crate) fn number(f: &Map<String, Value>, name: &'static str) -> Result<u64, JournalError> {
     f.get(name)
         .and_then(Value::as_u64)
         .ok_or(JournalError::new("not a whole number", name))
@@ -802,7 +834,7 @@ fn lots(value: &Value) -> Result<Lots, JournalError> {
         .map_err(|e| JournalError::new("lots out of range", e))
 }
 
-fn decimal(value: &Value) -> Result<u128, JournalError> {
+pub(crate) fn decimal(value: &Value) -> Result<u128, JournalError> {
     let s = value
         .as_str()
         .ok_or(JournalError::new("not a decimal string", value))?;
@@ -841,7 +873,10 @@ fn optional_number(
     }
 }
 
-fn text<'a>(f: &'a Map<String, Value>, name: &'static str) -> Result<&'a str, JournalError> {
+pub(crate) fn text<'a>(
+    f: &'a Map<String, Value>,
+    name: &'static str,
+) -> Result<&'a str, JournalError> {
     f.get(name)
         .and_then(Value::as_str)
         .ok_or(JournalError::new("not text", name))
@@ -897,6 +932,7 @@ pub fn reject_name(reason: Reject) -> &'static str {
         Reject::ChangedByFill => "changed_by_fill",
         Reject::FaucetUsed => "faucet_used",
         Reject::OutcomePending => "outcome_pending",
+        Reject::Frozen => "frozen",
     }
 }
 
