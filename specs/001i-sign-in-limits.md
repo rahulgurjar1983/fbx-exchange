@@ -104,8 +104,10 @@ constant added to `crates/fbx-budget`.
   new key is 429 `rate` and reaches nothing: the table fails closed. Filling it takes 100,000
   keys with a failure in the last minute or a submission in flight, past the address limits; the
   refusals last as long as the flood keeps it full.
-- **Address buckets:** per unit and per wide unit, at most 100,000 of each, idle ones swept, as
-  `peers`.
+- **Address buckets:** per unit and per wide unit, `governor`'s keyed GCRA buckets (a burst of
+  the minute's limit, refilled over the minute), on tokio's clock; at most 100,000 keys each,
+  idle ones swept, and a full table refuses new addresses. The unit is checked first; a
+  submission the wide unit refuses has still spent its unit's token.
 - **Remembered identities:** 100,000 cookie keys, each kept for the Kratos session's lifespan,
   24 hours, which `deploy/kratos/kratos.yml` states as `session.lifespan` and a test compares
   with the budget constant; at most 8 per identity (a ninth replaces that identity's oldest). When full, the
@@ -122,6 +124,23 @@ constant added to `crates/fbx-budget`.
 - After a restart the tables are empty: a lockout whose delete had not yet succeeded is lost, and
   so is every remembered identity, so every AAL1 session waiting for its TOTP step signs in again
   with its password (401 `session`). A restart is the operator's act, not a client's.
+
+## Build or buy
+
+Searched 2026-11-10 (the Claude Doc's "Build or buy" tab has the links):
+
+- **Address buckets: `governor`** (a widely used keyed rate limiter) replaces our own token
+  buckets. Caddy's `caddy-ratelimit` was not used: the limits key on the address unit and
+  answer with this API's own refusal.
+- **Per-identifier failures: ours, for now.** Kratos's own brute-force protection
+  (`selfservice.flows.login.brute_force_protection`, a delay per identifier and per address)
+  shipped on Ory Network and the Enterprise License in v26.4.6 and is due in the next open-source
+  release; we run the open-source v26.2.0. Once it is there, Kratos's protection replaces the
+  password-step counter. It has no lockout and does not cover TOTP, so the TOTP lockout stays.
+- **Remembered identities and the failure table: ours.** `moka` (a bounded cache with
+  time-to-live) expires entries on its own clock, which a paused test cannot drive, and evicts
+  by its own policy; the failure table must refuse new keys when full, which an evicting cache
+  cannot do.
 
 ## Done when
 
