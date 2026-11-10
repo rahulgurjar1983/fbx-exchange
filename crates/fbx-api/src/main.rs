@@ -136,6 +136,7 @@ struct Settings {
     master: MasterKey,
     bucket: String,
     faucet: bool,
+    make_keys: bool,
     listen: SocketAddr,
     seal_interval: Duration,
     holder: String,
@@ -344,7 +345,7 @@ impl Settings {
                     .to_owned(),
             );
         }
-        let faucet = environment()? != "production";
+        let production = environment()? == "production";
         let listen = required("FBX_LISTEN")?;
         let interval = required("FBX_SEAL_INTERVAL_MS")?;
         let feed_ca = match setting("FBX_FEED_CA")? {
@@ -358,7 +359,8 @@ impl Settings {
             keys_url,
             master,
             bucket: required("FBX_BUCKET")?,
-            faucet,
+            faucet: !production,
+            make_keys: !production,
             listen: listen
                 .parse()
                 .map_err(|_e| format!("FBX_LISTEN is not an address: {listen:?}"))?,
@@ -826,6 +828,17 @@ async fn key_store(
     Ok(client)
 }
 
+fn app_config(s: &Settings) -> AppConfig {
+    AppConfig {
+        trusted_hop: TrustedHop::Loopback,
+        requests_per_second: s.rate,
+        peer_requests_per_second: s.peer_rate,
+        faucet: s.faucet,
+        make_keys: s.make_keys,
+        sessions: s.kratos.as_ref().map(|(_, sessions)| sessions.clone()),
+    }
+}
+
 async fn run() -> Result<(), String> {
     let s = Settings::from_env()?;
     if !s.listen.ip().is_loopback() {
@@ -890,6 +903,7 @@ async fn run() -> Result<(), String> {
     let writer = Writer::start(db, store, generation, now, error_ns)
         .await
         .map_err(|e| format!("the writer: {e}"))?;
+    let config = app_config(&s);
     let app = App::start(
         writer,
         clock,
@@ -897,14 +911,9 @@ async fn run() -> Result<(), String> {
         service,
         Keys::new(keys_db, s.master),
         api_journal,
-        AppConfig {
-            trusted_hop: TrustedHop::Loopback,
-            requests_per_second: s.rate,
-            peer_requests_per_second: s.peer_rate,
-            faucet: s.faucet,
-            sessions: s.kratos.as_ref().map(|(_, sessions)| sessions.clone()),
-        },
-    );
+        config,
+    )
+    .await?;
     let mut routes = app.router();
     if let Some((kratos, _)) = s.kratos {
         let proxy = Proxy::new(kratos, Arc::new(app.clone()))
