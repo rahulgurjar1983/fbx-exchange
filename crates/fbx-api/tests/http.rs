@@ -1813,17 +1813,25 @@ async fn a_silent_key_store_is_waited_on_for_the_bound_the_config_gives() {
     let mut p = parts().await;
     let pg = Cut::new(host_port(&p.identity_admin)).await;
     p.identity_admin = through(&p.identity_admin, pg.addr);
-    let s = serve_on(p, Arc::new(SystemClock::with_health(HEALTHY))).await;
+    let s = Arc::new(serve_on(p, Arc::new(SystemClock::with_health(HEALTHY))).await);
     let key = trader(&s, A).await;
-    pg.silence();
-    let waited = tokio::time::timeout(
-        fbx_budget::LOOKUP_BOUND.saturating_mul(2),
-        s.call(&key, "GET", "/v1/balance", Value::Null),
-    )
-    .await;
+    let before = pg.arrived();
+    pg.hold(true);
+    let asking = Arc::clone(&s);
+    let waiting =
+        tokio::spawn(async move { asking.call(&key, "GET", "/v1/balance", Value::Null).await });
+    for _ in 0..600 {
+        if pg.arrived() > before {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(pg.arrived() > before, "the key lookup reached the store");
+    let waited = tokio::time::timeout(fbx_budget::LOOKUP_BOUND.saturating_mul(2), waiting).await;
+    pg.hold(false);
     assert!(
         waited.is_err(),
-        "with a minute's bound the call is still waiting at twice the server's: {waited:?}"
+        "with a minute's bound the lookup, once it reached the store, is still waiting at twice the server's: {waited:?}"
     );
 }
 
