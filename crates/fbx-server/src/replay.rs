@@ -4,7 +4,7 @@ use fbx_budget::{Op, REPLAY_CHUNK, Threshold};
 use fbx_core::engine::{Fills, Place, QueuedRequest};
 use fbx_core::{AccountId, OrderId, Price};
 use fbx_io::JournalDb;
-use fbx_journal::{Body, Chain, Record, RecordedOutcome};
+use fbx_journal::{Body, Chain, Generation, Record, RecordedOutcome};
 
 use crate::book::{Book, Tx};
 use crate::error::WriterError;
@@ -92,7 +92,14 @@ pub(crate) async fn replay_after(
 ) -> Result<(Chain, Book), WriterError> {
     let mut i = 0_usize;
     let mut in_chunk = REPLAY_CHUNK;
+    let mut used: BTreeSet<Generation> = BTreeSet::from([chain.head().position.generation()]);
     while let Some(r) = records.get(i) {
+        if matches!(r.body, Body::FormatUpgrade { .. }) && used.contains(&r.position.generation()) {
+            return Err(WriterError::replay(
+                r.position,
+                "an upgrade into a generation the journal already used",
+            ));
+        }
         if in_chunk >= REPLAY_CHUNK {
             pace.pace(Op::ReplayChunk).await?;
             in_chunk = 0;
@@ -110,6 +117,7 @@ pub(crate) async fn replay_after(
             }
         })?;
         same(records, i, &tx.records)?;
+        used.extend(tx.records.iter().map(|w| w.position.generation()));
         i = i.saturating_add(tx.records.len());
         in_chunk = in_chunk.saturating_add(tx.records.len());
         chain = tx.chain;
