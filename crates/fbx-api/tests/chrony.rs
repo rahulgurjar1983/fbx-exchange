@@ -143,7 +143,8 @@ fn chronyc(dir: &Path, line: &str, exit: u8) -> PathBuf {
 async fn a_clock_fed_by_chronyc_takes_a_reading_when_checked() {
     let dir = tempfile::tempdir().expect("a directory");
     let path = chronyc(dir.path(), HEALTHY, 0);
-    let clock = SystemClock::from_chronyc(path.display().to_string(), Duration::from_mins(1));
+    let clock = SystemClock::from_chronyc(path.display().to_string(), Duration::from_mins(1))
+        .read_bound(Duration::from_mins(1));
     assert!(clock.health().is_fault(), "no reading yet");
     assert!(clock.check().await, "a reading was taken");
     assert_eq!(
@@ -162,7 +163,8 @@ async fn a_clock_fed_by_chronyc_takes_a_reading_when_checked() {
 async fn a_chronyc_that_fails_when_checked_is_a_fault_at_once() {
     let dir = tempfile::tempdir().expect("a directory");
     let path = chronyc(dir.path(), HEALTHY, 0);
-    let clock = SystemClock::from_chronyc(path.display().to_string(), Duration::from_mins(1));
+    let clock = SystemClock::from_chronyc(path.display().to_string(), Duration::from_mins(1))
+        .read_bound(Duration::from_mins(1));
     assert!(clock.check().await);
     assert!(!clock.health().is_fault());
     chronyc(dir.path(), HEALTHY, 1);
@@ -170,6 +172,20 @@ async fn a_chronyc_that_fails_when_checked_is_a_fault_at_once() {
     let failed = clock.health();
     assert!(failed.is_fault(), "a failed read, well inside the minute");
     assert_eq!(failed.error_ns, u64::MAX);
+}
+
+#[tokio::test]
+async fn a_chronyc_read_past_the_clocks_own_bound_is_a_fault() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let path = chronyc(dir.path(), HEALTHY, 0);
+    std::fs::write(dir.path().join("mode"), "slow\n").expect("a file");
+    let clock = SystemClock::from_chronyc(path.display().to_string(), Duration::from_mins(1))
+        .read_bound(Duration::from_millis(10));
+    assert!(clock.check().await);
+    assert!(
+        clock.health().is_fault(),
+        "a 100 ms read is past a 10 ms bound however idle the box"
+    );
 }
 
 #[tokio::test]
