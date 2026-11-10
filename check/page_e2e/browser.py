@@ -622,7 +622,15 @@ def keys_section(run, page):
     page.get_by_role("button", name="Create key").click()
     expect(status_line(page)).to_contain_text("keys are not offered here yet")
     page.unroute(re.compile(r".*/v1/keys$"))
-    passed("a key creation the server made but whose answer was lost is sent once and tells the user to revoke any key they do not recognise and create it again; a 403 environment says keys are not offered here yet")
+    sent = len([r for r in run.requests if r.method == "POST" and r.url == BASE + "/v1/keys"])
+    for ranges in (",,", "203.0.113.0/24,", " , 203.0.113.0/24"):
+        page.get_by_label("Address ranges (optional, comma-separated)").fill(ranges)
+        page.get_by_role("button", name="Create key").click()
+        expect(status_line(page)).to_have_text("each address range must be written out, separated by commas")
+    page.get_by_label("Address ranges (optional, comma-separated)").fill("")
+    if len([r for r in run.requests if r.method == "POST" and r.url == BASE + "/v1/keys"]) != sent:
+        fail("a ranges field with an empty entry sent a key creation")
+    passed("a key creation the server made but whose answer was lost is sent once and tells the user to revoke any key they do not recognise and create it again; a 403 environment says keys are not offered here yet; a ranges field with an empty entry is refused with nothing sent")
 
     suspended = "ab" * 16
     state = {"confirmed": False}

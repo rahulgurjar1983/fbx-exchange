@@ -248,7 +248,9 @@ specifies them with the API.
    and create it again"; a 403 `environment` shows "keys are not offered here yet"; a suspended
    key (a stand-in list, since the browser run makes no recovery) is confirmed with the
    session's token and is shown active after it.
-3. A create the server made but whose answer was lost is sent once. Every key write carries the
+3. A ranges field with an empty entry (only commas, or a trailing or doubled comma) is refused
+   on the page and sends nothing, so it can never make an unrestricted key. A create the server
+   made but whose answer was lost is sent once. Every key write carries the
    session's token. Key fields carrying markup are shown as text, and a key id that is not 32 hex
    digits is never shown or sent. The secret never reaches storage, cookies, the page's address,
    a request's URL or the console. A create or key action still in flight at sign-out is dropped,
