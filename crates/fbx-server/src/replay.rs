@@ -72,7 +72,15 @@ pub(crate) async fn replay(
     same(records, 0, &[launch, listed])?;
     let mut book = Book::new();
     book.launched(first.time);
-    replay_after(chain, book, records.get(2..).unwrap_or_default(), pace).await
+    let used = BTreeSet::from([first.position.generation()]);
+    replay_after(
+        chain,
+        book,
+        records.get(2..).unwrap_or_default(),
+        pace,
+        used,
+    )
+    .await
 }
 
 /// Writes `records` again after the state `chain` and `book` hold, as [`replay`] does after
@@ -83,16 +91,18 @@ pub(crate) async fn replay(
 /// chunk after it, and with [`Op::Decode`] before a snapshot record of the current encoding,
 /// whose replay encodes and hashes the whole book again, so the caller can check its lease
 /// before each; a snapshot record ends its chunk, so no check is followed by more than one
-/// bounded operation (spec 1e).
+/// bounded operation (spec 1e). `used` holds the generations the journal holds before
+/// `records`; a recovery or upgrade into one of them is refused (record format 2, section 1).
 pub(crate) async fn replay_after(
     mut chain: Chain,
     mut book: Book,
     records: &[Record],
     pace: &mut impl Pace,
+    mut used: BTreeSet<Generation>,
 ) -> Result<(Chain, Book), WriterError> {
     let mut i = 0_usize;
     let mut in_chunk = REPLAY_CHUNK;
-    let mut used: BTreeSet<Generation> = BTreeSet::from([chain.head().position.generation()]);
+    used.insert(chain.head().position.generation());
     while let Some(r) = records.get(i) {
         let starts = matches!(
             r.body,

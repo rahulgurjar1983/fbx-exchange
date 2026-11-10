@@ -113,11 +113,14 @@ async fn load(
         return Ok(Err(why));
     }
     let after: &[Record] = records.get(1..).unwrap_or_default();
+    crate::writer::check(db, Threshold::Unit).await?;
+    let used = db.generations().await?;
     let (chain, book) = replay_after(
         Chain::resume(head, first.format),
         book,
         after,
         &mut Lease(db),
+        used,
     )
     .await?;
     Ok(Ok((covers, chain, book)))
