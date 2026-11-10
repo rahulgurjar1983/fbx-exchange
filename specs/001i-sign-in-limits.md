@@ -106,7 +106,9 @@ constant added to `crates/fbx-budget`.
   refusals last as long as the flood keeps it full.
 - **Address buckets:** per unit and per wide unit, `governor`'s keyed GCRA buckets (a burst of
   the minute's limit, refilled over the minute), on tokio's clock; at most 100,000 keys each,
-  idle ones swept, and a full table refuses new addresses. The unit is checked first; a
+  idle ones swept. A table still full after its sweep refuses every address, known or new, until
+  idle ones go: `governor` cannot tell a known address from a new one without adding it. This
+  fails closed, as the other tables do. The unit is checked first; a
   submission the wide unit refuses has still spent its unit's token.
 - **Remembered identities:** 100,000 cookie keys, each kept for the Kratos session's lifespan,
   24 hours, which `deploy/kratos/kratos.yml` states as `session.lifespan` and a test compares
@@ -130,7 +132,9 @@ constant added to `crates/fbx-budget`.
 Searched 2026-11-10 (the Claude Doc's "Build or buy" tab has the links):
 
 - **Address buckets: `governor`** (a widely used keyed rate limiter) replaces our own token
-  buckets. Caddy's `caddy-ratelimit` was not used: the limits key on the address unit and
+  buckets; the one change is that a full table refuses known addresses too (above). `/v1`'s
+  per-address buckets stay ours: there a full table must keep serving known addresses, or a flood
+  of new ones would stop all trading. Caddy's `caddy-ratelimit` was not used: the limits key on the address unit and
   answer with this API's own refusal.
 - **Per-identifier failures: ours, for now.** Kratos's own brute-force protection
   (`selfservice.flows.login.brute_force_protection`, a delay per identifier and per address)
