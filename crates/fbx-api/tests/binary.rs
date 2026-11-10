@@ -2136,11 +2136,16 @@ async fn kratos_stub() -> String {
 #[tokio::test]
 async fn the_binary_serves_the_auth_proxy_only_when_kratos_is_set() {
     let kratos = kratos_stub().await;
+    let keys = tempfile::tempdir().expect("a directory");
+    let csrf = write(keys.path(), "csrf.key", &"cd".repeat(32));
+    let csrf = csrf.display().to_string();
     let mut x = exchange_with(
         SYNCED,
         &[
             ("FBX_KRATOS_PUBLIC_URL", kratos.as_str()),
             ("FBX_KRATOS_ADMIN_URL", kratos.as_str()),
+            ("FBX_CSRF_KEY_FILE", csrf.as_str()),
+            ("FBX_PAGE_ORIGIN", "http://127.0.0.1:8080"),
         ],
     )
     .await;
@@ -2162,7 +2167,112 @@ async fn the_binary_serves_the_auth_proxy_only_when_kratos_is_set() {
 }
 
 #[tokio::test]
+async fn an_expired_previous_csrf_key_does_not_stop_a_restart() {
+    let kratos = kratos_stub().await;
+    let keys = tempfile::tempdir().expect("a directory");
+    let csrf = write(keys.path(), "csrf.key", &"cd".repeat(32));
+    let old = write(keys.path(), "old.key", &"ef".repeat(32));
+    let (csrf, old) = (csrf.display().to_string(), old.display().to_string());
+    let past = (now_millis_for_test() - 1).to_string();
+    let mut x = exchange_with(
+        SYNCED,
+        &[
+            ("FBX_KRATOS_PUBLIC_URL", kratos.as_str()),
+            ("FBX_KRATOS_ADMIN_URL", kratos.as_str()),
+            ("FBX_CSRF_KEY_FILE", csrf.as_str()),
+            ("FBX_PAGE_ORIGIN", "http://127.0.0.1:8080"),
+            ("FBX_CSRF_PREVIOUS_KEY_FILE", old.as_str()),
+            ("FBX_CSRF_PREVIOUS_UNTIL_MS", past.as_str()),
+        ],
+    )
+    .await;
+    x.serving().await;
+    let gone = keys
+        .path()
+        .join("removed-after-the-day.key")
+        .display()
+        .to_string();
+    let mut y = exchange_with(
+        SYNCED,
+        &[
+            ("FBX_KRATOS_PUBLIC_URL", kratos.as_str()),
+            ("FBX_KRATOS_ADMIN_URL", kratos.as_str()),
+            ("FBX_CSRF_KEY_FILE", csrf.as_str()),
+            ("FBX_PAGE_ORIGIN", "http://127.0.0.1:8080"),
+            ("FBX_CSRF_PREVIOUS_KEY_FILE", gone.as_str()),
+            ("FBX_CSRF_PREVIOUS_UNTIL_MS", past.as_str()),
+        ],
+    )
+    .await;
+    y.serving().await;
+}
+
+#[tokio::test]
 async fn the_binary_needs_both_kratos_urls_and_each_must_be_a_url() {
+    let keys = tempfile::tempdir().expect("a directory");
+    let csrf = write(keys.path(), "csrf.key", &"cd".repeat(32));
+    let short = write(keys.path(), "short.key", "cd");
+    let (csrf, short) = (csrf.display().to_string(), short.display().to_string());
+    for (overrides, named) in [
+        (
+            vec![
+                ("FBX_KRATOS_PUBLIC_URL", "http://127.0.0.1:1/"),
+                ("FBX_KRATOS_ADMIN_URL", "http://127.0.0.1:1/"),
+                ("FBX_PAGE_ORIGIN", "http://127.0.0.1:8080"),
+            ],
+            "FBX_CSRF_KEY_FILE",
+        ),
+        (
+            vec![
+                ("FBX_KRATOS_PUBLIC_URL", "http://127.0.0.1:1/"),
+                ("FBX_KRATOS_ADMIN_URL", "http://127.0.0.1:1/"),
+                ("FBX_CSRF_KEY_FILE", short.as_str()),
+                ("FBX_PAGE_ORIGIN", "http://127.0.0.1:8080"),
+            ],
+            "csrf",
+        ),
+        (
+            vec![
+                ("FBX_KRATOS_PUBLIC_URL", "http://127.0.0.1:1/"),
+                ("FBX_KRATOS_ADMIN_URL", "http://127.0.0.1:1/"),
+                ("FBX_CSRF_KEY_FILE", csrf.as_str()),
+            ],
+            "FBX_PAGE_ORIGIN",
+        ),
+        (
+            vec![
+                ("FBX_KRATOS_PUBLIC_URL", "http://127.0.0.1:1/"),
+                ("FBX_KRATOS_ADMIN_URL", "http://127.0.0.1:1/"),
+                ("FBX_CSRF_KEY_FILE", csrf.as_str()),
+                ("FBX_PAGE_ORIGIN", "http://127.0.0.1:8080/path"),
+            ],
+            "FBX_PAGE_ORIGIN",
+        ),
+    ] {
+        let mut x = exchange_with(SYNCED, &overrides).await;
+        let stderr = x.exit().await;
+        assert!(stderr.contains(named), "{overrides:?}: {stderr}");
+    }
+    let soon = (now_millis_for_test() + 3_600_000).to_string();
+    let later = (now_millis_for_test() + 2 * 86_400_000).to_string();
+    let old = write(keys.path(), "old.key", &"ef".repeat(32));
+    let old = old.display().to_string();
+    for (until, previous, named) in [
+        (soon.as_str(), csrf.as_str(), "FBX_CSRF_PREVIOUS_KEY_FILE"),
+        (later.as_str(), old.as_str(), "FBX_CSRF_PREVIOUS_UNTIL_MS"),
+    ] {
+        let overrides = vec![
+            ("FBX_KRATOS_PUBLIC_URL", "http://127.0.0.1:1/"),
+            ("FBX_KRATOS_ADMIN_URL", "http://127.0.0.1:1/"),
+            ("FBX_CSRF_KEY_FILE", csrf.as_str()),
+            ("FBX_PAGE_ORIGIN", "http://127.0.0.1:8080"),
+            ("FBX_CSRF_PREVIOUS_KEY_FILE", previous),
+            ("FBX_CSRF_PREVIOUS_UNTIL_MS", until),
+        ];
+        let mut x = exchange_with(SYNCED, &overrides).await;
+        let stderr = x.exit().await;
+        assert!(stderr.contains(named), "{overrides:?}: {stderr}");
+    }
     for overrides in [
         vec![("FBX_KRATOS_PUBLIC_URL", "http://127.0.0.1:1/")],
         vec![("FBX_KRATOS_ADMIN_URL", "http://127.0.0.1:1/")],
@@ -2179,4 +2289,14 @@ async fn the_binary_needs_both_kratos_urls_and_each_must_be_a_url() {
         let stderr = x.exit().await;
         assert!(stderr.contains("FBX_KRATOS_"), "{overrides:?}: {stderr}");
     }
+}
+
+fn now_millis_for_test() -> u64 {
+    u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("after 1970")
+            .as_millis(),
+    )
+    .expect("in range")
 }

@@ -11,7 +11,7 @@ use aws_sdk_s3::types::{
     DefaultRetention, ObjectLockConfiguration, ObjectLockEnabled, ObjectLockRetentionMode,
     ObjectLockRule,
 };
-use fbx_api::http::{App, AppConfig, TrustedHop};
+use fbx_api::http::{App, AppConfig, CsrfKeys, SessionConfig, TrustedHop};
 use fbx_api::keys::{Keys, MasterKey, Scope};
 use fbx_api::signing::{hex, sign};
 use fbx_api::{Clock, ClockHealth, FixedFeed, ManualClock, Quote, ServiceConfig, SystemClock};
@@ -374,6 +374,7 @@ fn config() -> AppConfig {
         peer_requests_per_second: 100,
         trusted_hop: TrustedHop::Loopback,
         faucet: true,
+        sessions: None,
     }
 }
 
@@ -1863,4 +1864,1166 @@ async fn a_write_the_journal_refuses_stops_the_api_naming_the_cause() {
         .await
         .expect("the API stops");
     assert!(cause.contains("fbx_append"), "{cause}");
+}
+
+const CSRF_KEY: [u8; 32] = [7; 32];
+const OLD_CSRF_KEY: [u8; 32] = [8; 32];
+const ORIGIN: &str = "http://127.0.0.1:8080";
+
+type Sessions = Arc<Mutex<std::collections::HashMap<String, (u16, Value)>>>;
+
+async fn kratos_whoami(sessions: Sessions) -> String {
+    let app = axum::Router::new().route(
+        "/sessions/whoami",
+        axum::routing::get(move |headers: axum::http::HeaderMap| {
+            let sessions = Arc::clone(&sessions);
+            async move {
+                let cookie = headers
+                    .get(axum::http::header::COOKIE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default()
+                    .to_owned();
+                let found = sessions.lock().expect("sessions").get(&cookie).cloned();
+                let (status, body) = found.unwrap_or((
+                    401,
+                    json!({"error": {"code": 401, "message": "no session"}}),
+                ));
+                (
+                    axum::http::StatusCode::from_u16(status).expect("a status"),
+                    axum::Json(body),
+                )
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port");
+    let url = format!("http://{}/", listener.local_addr().expect("an address"));
+    tokio::spawn(async move { axum::serve(listener, app).await.expect("serves") });
+    url
+}
+
+fn kratos_session(
+    id: &str,
+    identity: &str,
+    aal: &str,
+    active: bool,
+    verified: bool,
+) -> (u16, Value) {
+    (
+        200,
+        json!({
+            "id": id,
+            "active": active,
+            "authenticator_assurance_level": aal,
+            "identity": {
+                "id": identity,
+                "state": "active",
+                "verifiable_addresses": [{"value": "a@example.test", "verified": verified, "via": "email"}],
+            },
+        }),
+    )
+}
+
+fn csrf_for(key: &[u8; 32], session: &str) -> String {
+    use hmac::{Hmac, KeyInit, Mac};
+    let mut mac = <Hmac<sha2::Sha256> as KeyInit>::new_from_slice(key).expect("a key");
+    mac.update(session.as_bytes());
+    hex(&mac.finalize().into_bytes())
+}
+
+fn session_config(kratos: &str, previous_until_millis: Option<u64>) -> AppConfig {
+    AppConfig {
+        sessions: Some(SessionConfig {
+            kratos_public: kratos.parse().expect("a URL"),
+            csrf: CsrfKeys {
+                current: CSRF_KEY,
+                previous: previous_until_millis.map(|until| (OLD_CSRF_KEY, until)),
+            },
+            origin: ORIGIN.to_owned(),
+        }),
+        ..config()
+    }
+}
+
+async fn session_server(sessions: &Sessions, previous_until_millis: Option<u64>) -> Server {
+    let kratos = kratos_whoami(Arc::clone(sessions)).await;
+    serve_with(
+        parts().await,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        session_config(&kratos, previous_until_millis),
+    )
+    .await
+}
+
+impl Server {
+    async fn with_cookie(
+        &self,
+        cookie: &str,
+        method: &str,
+        target: &str,
+        extra: &[(&str, String)],
+        body: &Value,
+    ) -> (u16, Value, reqwest::header::HeaderMap) {
+        let client = reqwest::Client::new();
+        let mut req = client
+            .request(
+                method.parse().expect("a method"),
+                format!("http://{}{target}", self.addr),
+            )
+            .header("cookie", cookie)
+            .header("content-type", "application/json");
+        for (k, v) in extra {
+            req = req.header(*k, v.as_str());
+        }
+        if !body.is_null() {
+            req = req.body(serde_json::to_vec(body).expect("json"));
+        }
+        let r = req.send().await.expect("an answer");
+        let status = r.status().as_u16();
+        let headers = r.headers().clone();
+        let bytes = r.bytes().await.expect("a body");
+        let v = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).expect("a JSON answer")
+        };
+        (status, v, headers)
+    }
+
+    async fn call_unsigned(&self, method: &str, target: &str) -> (u16, Value) {
+        let (status, bytes) = self
+            .http
+            .send(self.addr, method, target, &[], Vec::new())
+            .await;
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    async fn opened(&self, account: &str) -> i64 {
+        connect(&self.parts.journal_admin)
+            .await
+            .query_one(
+                "SELECT count(*) FROM journal WHERE (line::jsonb ->> 'kind') = 'account_opened' \
+                 AND (line::jsonb ->> 'account') = $1",
+                &[&account],
+            )
+            .await
+            .expect("a count")
+            .get(0)
+    }
+}
+
+const IDENTITY_X: &str = "0e0db065-4e6d-4b0a-a26e-2d9d9eac20ca";
+const IDENTITY_Y: &str = "5e87f6eb-0431-4b7c-b101-8c8e690d894c";
+
+#[tokio::test]
+async fn a_first_aal2_session_opens_its_account_once_and_then_reads_it() {
+    let sessions: Sessions = Arc::default();
+    sessions.lock().expect("sessions").insert(
+        "ory_kratos_session=s1".to_owned(),
+        kratos_session("sess-1", IDENTITY_X, "aal2", true, true),
+    );
+    let s = session_server(&sessions, None).await;
+    let (status, v, headers) = s
+        .with_cookie(
+            "ory_kratos_session=s1",
+            "GET",
+            "/v1/session",
+            &[],
+            &Value::Null,
+        )
+        .await;
+    assert_eq!(status, 200, "{v}");
+    let account = v["account"].as_str().expect("an account").to_owned();
+    assert_eq!(account.len(), 32, "{v}");
+    assert_eq!(
+        v["csrf"],
+        csrf_for(&CSRF_KEY, "sess-1"),
+        "the CSRF token is the HMAC of the session id"
+    );
+    assert_eq!(
+        headers
+            .get("cache-control")
+            .map(hyper::http::HeaderValue::as_bytes),
+        Some(&b"no-store"[..])
+    );
+    assert!(
+        headers.get("access-control-allow-origin").is_none(),
+        "no CORS"
+    );
+    assert_eq!(s.opened(&account).await, 1, "account_opened journaled once");
+    let (status, v, _) = s
+        .with_cookie(
+            "ory_kratos_session=s1",
+            "GET",
+            "/v1/balance",
+            &[],
+            &Value::Null,
+        )
+        .await;
+    assert_eq!(status, 200, "{v}");
+    assert!(v["usdt_available"].is_string(), "{v}");
+    let (status, again, _) = s
+        .with_cookie(
+            "ory_kratos_session=s1",
+            "GET",
+            "/v1/session",
+            &[],
+            &Value::Null,
+        )
+        .await;
+    assert_eq!(
+        (status, again["account"].as_str()),
+        (200, Some(account.as_str()))
+    );
+    assert_eq!(
+        s.opened(&account).await,
+        1,
+        "a second session opens nothing"
+    );
+}
+
+#[tokio::test]
+async fn racing_first_sessions_open_one_account() {
+    let sessions: Sessions = Arc::default();
+    for n in 0..8 {
+        sessions.lock().expect("sessions").insert(
+            format!("ory_kratos_session=r{n}"),
+            kratos_session(&format!("sess-r{n}"), IDENTITY_X, "aal2", true, true),
+        );
+    }
+    let s = Arc::new(session_server(&sessions, None).await);
+    let mut tasks = tokio::task::JoinSet::new();
+    for n in 0..8 {
+        let s = Arc::clone(&s);
+        tasks.spawn(async move {
+            s.with_cookie(
+                &format!("ory_kratos_session=r{n}"),
+                "GET",
+                "/v1/session",
+                &[],
+                &Value::Null,
+            )
+            .await
+        });
+    }
+    let mut accounts = std::collections::BTreeSet::new();
+    while let Some(done) = tasks.join_next().await {
+        let (status, v, _) = done.expect("a task");
+        match status {
+            200 => {
+                accounts.insert(v["account"].as_str().expect("an account").to_owned());
+            }
+            503 => assert_eq!(v["code"], "opening", "{v}"),
+            other => panic!("{other}: {v}"),
+        }
+    }
+    let v = until_session(&s, "ory_kratos_session=r0").await;
+    accounts.insert(v["account"].as_str().expect("an account").to_owned());
+    assert_eq!(accounts.len(), 1, "{accounts:?}");
+    let account = accounts.into_iter().next().expect("one");
+    assert_eq!(s.opened(&account).await, 1);
+}
+
+#[tokio::test]
+async fn a_session_must_be_active_verified_and_aal2() {
+    let sessions: Sessions = Arc::default();
+    {
+        let mut map = sessions.lock().expect("sessions");
+        map.insert(
+            "ory_kratos_session=aal1".to_owned(),
+            kratos_session("a1", IDENTITY_X, "aal1", true, true),
+        );
+        map.insert(
+            "ory_kratos_session=off".to_owned(),
+            kratos_session("a2", IDENTITY_X, "aal2", false, true),
+        );
+        map.insert(
+            "ory_kratos_session=unverified".to_owned(),
+            kratos_session("a3", IDENTITY_X, "aal2", true, false),
+        );
+        map.insert(
+            "ory_kratos_session=stepup".to_owned(),
+            (
+                403,
+                json!({"error": {"id": "session_aal2_required", "code": 403}}),
+            ),
+        )
+    };
+    let s = session_server(&sessions, None).await;
+    for (cookie, want) in [
+        ("ory_kratos_session=aal1", (403, "aal")),
+        ("ory_kratos_session=stepup", (403, "aal")),
+        ("ory_kratos_session=off", (401, "session")),
+        ("ory_kratos_session=unverified", (401, "session")),
+        ("ory_kratos_session=unknown", (401, "session")),
+    ] {
+        for target in ["/v1/session", "/v1/balance"] {
+            let (status, v, _) = s
+                .with_cookie(cookie, "GET", target, &[], &Value::Null)
+                .await;
+            assert_eq!(
+                (status, v["code"].as_str().unwrap_or_default()),
+                want,
+                "{cookie} {target}: {v}"
+            );
+        }
+    }
+    let n: i64 = connect(&s.parts.journal_admin)
+        .await
+        .query_one(
+            "SELECT count(*) FROM journal WHERE (line::jsonb ->> 'kind') = 'account_opened'",
+            &[],
+        )
+        .await
+        .expect("a count")
+        .get(0);
+    assert_eq!(n, 0, "no refused session opens an account");
+}
+
+#[tokio::test]
+async fn a_session_write_needs_its_csrf_token_and_the_page_origin() {
+    let sessions: Sessions = Arc::default();
+    sessions.lock().expect("sessions").insert(
+        "ory_kratos_session=w1".to_owned(),
+        kratos_session("sess-w1", IDENTITY_X, "aal2", true, true),
+    );
+    let s = session_server(&sessions, None).await;
+    let cookie = "ory_kratos_session=w1";
+    let (status, v, _) = s
+        .with_cookie(cookie, "GET", "/v1/session", &[], &Value::Null)
+        .await;
+    assert_eq!(status, 200, "{v}");
+    let token = v["csrf"].as_str().expect("a token").to_owned();
+    let origin = ("origin", ORIGIN.to_owned());
+    for (extra, why) in [
+        (vec![origin.clone()], "no token"),
+        (
+            vec![
+                ("x-csrf-token", csrf_for(&CSRF_KEY, "sess-other")),
+                origin.clone(),
+            ],
+            "another session's token",
+        ),
+        (
+            vec![("x-csrf-token", "00".repeat(32)), origin.clone()],
+            "a wrong token",
+        ),
+        (vec![("x-csrf-token", token.clone())], "no origin"),
+        (
+            vec![
+                ("x-csrf-token", token.clone()),
+                ("origin", "http://evil.example".to_owned()),
+            ],
+            "another origin",
+        ),
+        (
+            vec![
+                ("x-csrf-token", csrf_for(&OLD_CSRF_KEY, "sess-w1")),
+                origin.clone(),
+            ],
+            "a retired key with no previous key set",
+        ),
+    ] {
+        let (status, v, _) = s
+            .with_cookie(cookie, "POST", "/v1/faucet", &extra, &Value::Null)
+            .await;
+        assert_eq!(
+            (status, v["code"].as_str()),
+            (403, Some("csrf")),
+            "{why}: {v}"
+        );
+    }
+    let (status, v, _) = s
+        .with_cookie(
+            cookie,
+            "POST",
+            "/v1/faucet",
+            &[("x-csrf-token", token), origin],
+            &Value::Null,
+        )
+        .await;
+    assert_eq!((status, v["reply"].as_str()), (200, Some("done")), "{v}");
+}
+
+#[tokio::test]
+async fn the_previous_csrf_key_holds_until_its_day_ends() {
+    let sessions: Sessions = Arc::default();
+    sessions.lock().expect("sessions").insert(
+        "ory_kratos_session=p1".to_owned(),
+        kratos_session("sess-p1", IDENTITY_X, "aal2", true, true),
+    );
+    let old = [
+        ("x-csrf-token", csrf_for(&OLD_CSRF_KEY, "sess-p1")),
+        ("origin", ORIGIN.to_owned()),
+    ];
+    let still = session_server(&sessions, Some(now_millis() + 3_600_000)).await;
+    let (status, v, _) = still
+        .with_cookie(
+            "ory_kratos_session=p1",
+            "POST",
+            "/v1/faucet",
+            &old,
+            &Value::Null,
+        )
+        .await;
+    assert_eq!(status, 200, "inside its day: {v}");
+    let past = session_server(&sessions, Some(now_millis() - 1)).await;
+    let (status, v, _) = past
+        .with_cookie(
+            "ory_kratos_session=p1",
+            "POST",
+            "/v1/faucet",
+            &old,
+            &Value::Null,
+        )
+        .await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (403, Some("csrf")),
+        "after its day: {v}"
+    );
+}
+
+#[tokio::test]
+async fn provisioning_cut_at_each_step_opens_the_account_once() {
+    let sessions: Sessions = Arc::default();
+    {
+        let mut map = sessions.lock().expect("sessions");
+        map.insert(
+            "ory_kratos_session=x".to_owned(),
+            kratos_session("sx", IDENTITY_X, "aal2", true, true),
+        );
+        map.insert(
+            "ory_kratos_session=y".to_owned(),
+            kratos_session("sy", IDENTITY_Y, "aal2", true, true),
+        )
+    };
+    let s = session_server(&sessions, None).await;
+    let identity = connect(&s.parts.identity_admin).await;
+    let row_only = AccountId::new(0x1111);
+    let opened_too = AccountId::new(0x2222);
+    identity
+        .execute(
+            "INSERT INTO account (identity, account, state) VALUES ($1, $2, 'opening')",
+            &[&IDENTITY_X, &row_only.get().to_be_bytes().as_slice()],
+        )
+        .await
+        .expect("a row cut after its insert");
+    s.app
+        .open_account(opened_too)
+        .await
+        .expect("opened before the cut");
+    identity
+        .execute(
+            "INSERT INTO account (identity, account, state) VALUES ($1, $2, 'opening')",
+            &[&IDENTITY_Y, &opened_too.get().to_be_bytes().as_slice()],
+        )
+        .await
+        .expect("a row cut after the open");
+    for (cookie, account) in [
+        ("ory_kratos_session=x", row_only),
+        ("ory_kratos_session=y", opened_too),
+    ] {
+        let want = format!("{:032x}", account.get());
+        let (status, v, _) = s
+            .with_cookie(cookie, "GET", "/v1/session", &[], &Value::Null)
+            .await;
+        assert_eq!(
+            (status, v["account"].as_str()),
+            (200, Some(want.as_str())),
+            "{cookie}: {v}"
+        );
+        assert_eq!(s.opened(&want).await, 1, "{cookie}: opened once");
+        let state: String = identity
+            .query_one(
+                "SELECT state FROM account WHERE account = $1",
+                &[&account.get().to_be_bytes().as_slice()],
+            )
+            .await
+            .expect("the row")
+            .get(0);
+        assert_eq!(state, "open", "{cookie}");
+    }
+}
+
+async fn row_state(s: &Server, identity: &str) -> Option<String> {
+    connect(&s.parts.identity_admin)
+        .await
+        .query_opt(
+            "SELECT state FROM account WHERE identity = $1",
+            &[&identity],
+        )
+        .await
+        .expect("a query")
+        .map(|r| r.get(0))
+}
+
+async fn until_session(s: &Server, cookie: &str) -> Value {
+    for _ in 0..120 {
+        let (status, v, _) = s
+            .with_cookie(cookie, "GET", "/v1/session", &[], &Value::Null)
+            .await;
+        if status == 200 {
+            return v;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    panic!("the session never opened its account");
+}
+
+#[tokio::test]
+async fn a_first_session_while_the_bucket_is_cut_answers_opening_and_opens_once_it_is_back() {
+    let sessions: Sessions = Arc::default();
+    sessions.lock().expect("sessions").insert(
+        "ory_kratos_session=z".to_owned(),
+        kratos_session("sz", IDENTITY_X, "aal2", true, true),
+    );
+    let s = session_server(&sessions, None).await;
+    s.parts.cut.cut();
+    for target in ["/v1/session", "/v1/balance"] {
+        let (status, v, _) = s
+            .with_cookie("ory_kratos_session=z", "GET", target, &[], &Value::Null)
+            .await;
+        assert_eq!(
+            (status, v["code"].as_str()),
+            (503, Some("opening")),
+            "{target}: {v}"
+        );
+    }
+    assert_eq!(row_state(&s, IDENTITY_X).await.as_deref(), Some("opening"));
+    s.parts.cut.mend();
+    let v = until_session(&s, "ory_kratos_session=z").await;
+    let account = v["account"].as_str().expect("an account").to_owned();
+    assert_eq!(s.opened(&account).await, 1);
+    assert_eq!(row_state(&s, IDENTITY_X).await.as_deref(), Some("open"));
+}
+
+#[tokio::test]
+async fn an_account_already_journaled_is_not_used_before_its_record_is_in_the_bucket() {
+    let sessions: Sessions = Arc::default();
+    sessions.lock().expect("sessions").insert(
+        "ory_kratos_session=j".to_owned(),
+        kratos_session("sj", IDENTITY_Y, "aal2", true, true),
+    );
+    let s = Arc::new(session_server(&sessions, None).await);
+    let account = AccountId::new(0x3333);
+    let want = format!("{account:032x}", account = account.get());
+    s.parts.cut.cut();
+    let opener = Arc::clone(&s);
+    let opening = tokio::spawn(async move { opener.app.open_account(account).await });
+    for _ in 0..100 {
+        if s.opened(&want).await == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        s.opened(&want).await,
+        1,
+        "the open is journaled, not yet archived"
+    );
+    connect(&s.parts.identity_admin)
+        .await
+        .execute(
+            "INSERT INTO account (identity, account, state) VALUES ($1, $2, 'opening')",
+            &[&IDENTITY_Y, &account.get().to_be_bytes().as_slice()],
+        )
+        .await
+        .expect("a row cut after the open");
+    let (status, v, _) = s
+        .with_cookie(
+            "ory_kratos_session=j",
+            "GET",
+            "/v1/session",
+            &[],
+            &Value::Null,
+        )
+        .await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (503, Some("opening")),
+        "account_exists must wait for the record to reach the bucket: {v}"
+    );
+    assert_eq!(row_state(&s, IDENTITY_Y).await.as_deref(), Some("opening"));
+    let _ = opening.await;
+    s.parts.cut.mend();
+    let v = until_session(&s, "ory_kratos_session=j").await;
+    assert_eq!(v["account"].as_str(), Some(want.as_str()));
+    assert_eq!(s.opened(&want).await, 1, "still opened once");
+}
+
+#[tokio::test]
+async fn a_kratos_answer_that_is_not_a_session_is_unavailable_not_signed_out() {
+    let sessions: Sessions = Arc::default();
+    sessions.lock().expect("sessions").insert(
+        "ory_kratos_session=odd".to_owned(),
+        (200, json!({"unexpected": true})),
+    );
+    let s = session_server(&sessions, None).await;
+    let (status, v, _) = s
+        .with_cookie(
+            "ory_kratos_session=odd",
+            "GET",
+            "/v1/session",
+            &[],
+            &Value::Null,
+        )
+        .await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (503, Some("unavailable")),
+        "{v}"
+    );
+}
+
+async fn frozen_session_server(sessions: &Sessions) -> (Server, Arc<ManualClock>) {
+    let kratos = kratos_whoami(Arc::clone(sessions)).await;
+    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+    let s = serve_with(
+        parts().await,
+        Arc::clone(&clock),
+        session_config(&kratos, None),
+    )
+    .await;
+    (s, clock)
+}
+
+async fn ticking<T, F: std::future::Future<Output = T>>(clock: &Arc<ManualClock>, work: F) -> T {
+    let running = Arc::new(AtomicBool::new(true));
+    let (tick, flag) = (Arc::clone(clock), Arc::clone(&running));
+    let ticker = tokio::spawn(async move {
+        while flag.load(Ordering::SeqCst) {
+            tick.advance(Duration::from_millis(50));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+    let out = work.await;
+    running.store(false, Ordering::SeqCst);
+    ticker.await.expect("the ticker stops");
+    out
+}
+
+#[tokio::test]
+async fn one_account_gets_twenty_requests_a_second_over_its_keys_and_sessions_together() {
+    let sessions: Sessions = Arc::default();
+    sessions.lock().expect("sessions").insert(
+        "ory_kratos_session=b".to_owned(),
+        kratos_session("sb", IDENTITY_X, "aal2", true, true),
+    );
+    let (s, clock) = frozen_session_server(&sessions).await;
+    let key = ticking(&clock, async {
+        let (status, v, _) = s
+            .with_cookie(
+                "ory_kratos_session=b",
+                "GET",
+                "/v1/session",
+                &[],
+                &Value::Null,
+            )
+            .await;
+        assert_eq!(status, 200, "{v}");
+        let hex = v["account"].as_str().expect("an account").to_owned();
+        let account = AccountId::new(u128::from_str_radix(&hex, 16).expect("hex"));
+        s.key(account, Scope::Read, &[]).await
+    })
+    .await;
+    clock.advance(Duration::from_secs(2));
+    let (mut ok, mut refused) = (0_u32, 0_u32);
+    for i in 0..60 {
+        let status = if i % 2 == 0 {
+            let (status, v, _) = s
+                .with_cookie(
+                    "ory_kratos_session=b",
+                    "GET",
+                    "/v1/balance",
+                    &[],
+                    &Value::Null,
+                )
+                .await;
+            if status == 429 {
+                assert_eq!(v["code"], "rate", "{v}");
+            }
+            status
+        } else {
+            let (status, v) = s.call(&key, "GET", "/v1/balance", Value::Null).await;
+            if status == 429 {
+                assert_eq!(v["code"], "rate", "{v}");
+            }
+            status
+        };
+        match status {
+            200 => ok += 1,
+            429 => refused += 1,
+            other => panic!("{other}"),
+        }
+    }
+    assert_eq!(
+        (ok, refused),
+        (20, 40),
+        "on a still clock the session and the key share 20"
+    );
+}
+
+#[tokio::test]
+async fn one_address_gets_its_hundred_before_kratos_is_asked_on_a_still_clock() {
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&asked);
+    let app = axum::Router::new().route(
+        "/sessions/whoami",
+        axum::routing::get(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            async {
+                (
+                    axum::http::StatusCode::UNAUTHORIZED,
+                    axum::Json(json!({"error": {"code": 401}})),
+                )
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port");
+    let kratos = format!("http://{}/", listener.local_addr().expect("an address"));
+    tokio::spawn(async move { axum::serve(listener, app).await.expect("serves") });
+    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+    let s = serve_with(
+        parts().await,
+        Arc::clone(&clock),
+        session_config(&kratos, None),
+    )
+    .await;
+    clock.advance(Duration::from_secs(2));
+    let mut limited = 0;
+    for n in 0..300 {
+        let target = if n % 2 == 0 {
+            "/v1/balance"
+        } else {
+            "/v1/session"
+        };
+        let (status, v, _) = s.with_cookie("x=1", "GET", target, &[], &Value::Null).await;
+        if status == 429 {
+            assert_eq!(v["code"], "rate", "{v}");
+            limited += 1;
+        }
+    }
+    assert_eq!(
+        (limited, asked.load(Ordering::SeqCst)),
+        (200, 100),
+        "100 reach Kratos, 200 are refused before it"
+    );
+}
+
+#[tokio::test]
+async fn a_slow_kratos_and_a_cut_bucket_still_answer_within_the_sign_in_bound() {
+    let app = axum::Router::new().route(
+        "/sessions/whoami",
+        axum::routing::get(|| async {
+            tokio::time::sleep(fbx_budget::KRATOS_BOUND.saturating_sub(Duration::from_secs(1)))
+                .await;
+            let (_, body) = kratos_session("slow", IDENTITY_Y, "aal2", true, true);
+            (axum::http::StatusCode::OK, axum::Json(body))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port");
+    let kratos = format!("http://{}/", listener.local_addr().expect("an address"));
+    tokio::spawn(async move { axum::serve(listener, app).await.expect("serves") });
+    let s = serve_with(
+        parts().await,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        session_config(&kratos, None),
+    )
+    .await;
+    until_archived(&s).await;
+    s.parts.cut.cut();
+    let started = std::time::Instant::now();
+    let (status, v, _) = s
+        .with_cookie(
+            "ory_kratos_session=slow",
+            "GET",
+            "/v1/session",
+            &[],
+            &Value::Null,
+        )
+        .await;
+    let took = started.elapsed();
+    assert_eq!((status, v["code"].as_str()), (503, Some("opening")), "{v}");
+    assert!(
+        took < fbx_budget::SIGN_IN_BOUND + Duration::from_millis(500),
+        "a sign-in is answered within its bound: {took:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_open_account_costs_no_identity_write() {
+    let sessions: Sessions = Arc::default();
+    sessions.lock().expect("sessions").insert(
+        "ory_kratos_session=n".to_owned(),
+        kratos_session("sn", IDENTITY_X, "aal2", true, true),
+    );
+    let s = session_server(&sessions, None).await;
+    let (status, v, _) = s
+        .with_cookie(
+            "ory_kratos_session=n",
+            "GET",
+            "/v1/session",
+            &[],
+            &Value::Null,
+        )
+        .await;
+    assert_eq!(status, 200, "{v}");
+    connect(&s.parts.identity_admin)
+        .await
+        .batch_execute(
+            "CREATE FUNCTION refuse_insert() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN RAISE EXCEPTION 'no insert once the account is open'; END $$; \
+             CREATE TRIGGER refuse_insert BEFORE INSERT ON account FOR EACH ROW EXECUTE FUNCTION refuse_insert();",
+        )
+        .await
+        .expect("a trigger that refuses any insert");
+    for target in ["/v1/session", "/v1/balance", "/v1/session"] {
+        let (status, v, _) = s
+            .with_cookie("ory_kratos_session=n", "GET", target, &[], &Value::Null)
+            .await;
+        assert_eq!(
+            status, 200,
+            "{target} writes nothing for an open account: {v}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_first_session_after_the_writer_stops_is_answered_stopped() {
+    let sessions: Sessions = Arc::default();
+    sessions.lock().expect("sessions").insert(
+        "ory_kratos_session=q".to_owned(),
+        kratos_session("sq", IDENTITY_Y, "aal2", true, true),
+    );
+    let s = session_server(&sessions, None).await;
+    connect(&env("FBX_TEST_DATABASE_URL"))
+        .await
+        .execute(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1",
+            &[&s.parts.role],
+        )
+        .await
+        .expect("the writer's sessions end");
+    let (_, v) = until("a stopped answer to a first session", || async {
+        let (status, v, _) = s
+            .with_cookie(
+                "ory_kratos_session=q",
+                "GET",
+                "/v1/session",
+                &[],
+                &Value::Null,
+            )
+            .await;
+        (status == 503 && v["code"] == "stopped").then_some((status, v))
+    })
+    .await;
+    assert_eq!(v["code"], "stopped");
+}
+
+#[tokio::test]
+async fn concurrent_first_sessions_for_one_identity_open_it_once_and_the_rest_answer_opening_at_once()
+ {
+    let sessions: Sessions = Arc::default();
+    for n in 0..8 {
+        sessions.lock().expect("sessions").insert(
+            format!("ory_kratos_session=c{n}"),
+            kratos_session(&format!("sess-c{n}"), IDENTITY_X, "aal2", true, true),
+        );
+    }
+    let s = Arc::new(session_server(&sessions, None).await);
+    count_account_inserts(&s.parts.identity_admin).await;
+    s.parts.cut.cut();
+    let mut tasks = tokio::task::JoinSet::new();
+    for n in 0..8 {
+        let s = Arc::clone(&s);
+        tasks.spawn(async move {
+            let (status, v, _) = s
+                .with_cookie(
+                    &format!("ory_kratos_session=c{n}"),
+                    "GET",
+                    "/v1/session",
+                    &[],
+                    &Value::Null,
+                )
+                .await;
+            (status, v)
+        });
+    }
+    for _ in 0..7 {
+        let (status, v) = tasks.join_next().await.expect("an answer").expect("a task");
+        assert_eq!(
+            (status, v["code"].as_str()),
+            (503, Some("opening")),
+            "while the bucket is cut the open cannot end, so these seven answered without waiting for it: {v}"
+        );
+    }
+    s.parts.cut.mend();
+    let (status, v) = tasks
+        .join_next()
+        .await
+        .expect("the opener's answer")
+        .expect("a task");
+    assert_eq!(
+        account_inserts(&s.parts.identity_admin).await,
+        1,
+        "only the one request that opens the account makes its row"
+    );
+    assert_eq!(
+        status, 200,
+        "the one open ends once the bucket is back: {v}"
+    );
+    let account = v["account"].as_str().expect("an account").to_owned();
+    assert_eq!(s.opened(&account).await, 1, "account_opened journaled once");
+}
+
+async fn until_archived(s: &Server) {
+    let journal = connect(&s.parts.journal_admin).await;
+    let mut archived = false;
+    for _ in 0..200 {
+        let head: i64 = journal
+            .query_one("SELECT coalesce(max(seq), 0) FROM journal", &[])
+            .await
+            .expect("the head")
+            .get(0);
+        let (_, markets) = s.call_unsigned("GET", "/v1/markets").await;
+        if markets["watermark"]["seq"].as_i64() == Some(head) {
+            archived = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        archived,
+        "the launch records reached the bucket before the cut"
+    );
+}
+
+async fn count_account_inserts(identity_admin: &str) {
+    connect(identity_admin)
+        .await
+        .batch_execute(
+            "CREATE TABLE account_inserts (n bigint NOT NULL); INSERT INTO account_inserts VALUES (0); \
+             CREATE FUNCTION counted_insert() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN UPDATE account_inserts SET n = n + 1; RETURN NEW; END $$; \
+             CREATE TRIGGER counted_insert BEFORE INSERT ON account FOR EACH ROW EXECUTE FUNCTION counted_insert();",
+        )
+        .await
+        .expect("a trigger that counts each insert");
+}
+
+async fn account_inserts(identity_admin: &str) -> i64 {
+    connect(identity_admin)
+        .await
+        .query_one("SELECT n FROM account_inserts", &[])
+        .await
+        .expect("the count")
+        .get(0)
+}
+
+async fn hold_account_inserts(identity_admin: &str) -> Client {
+    connect(identity_admin)
+        .await
+        .batch_execute(
+            "CREATE FUNCTION held_insert() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN PERFORM pg_advisory_xact_lock_shared(4242); RETURN NEW; END $$; \
+             CREATE TRIGGER held_insert BEFORE INSERT ON account FOR EACH ROW EXECUTE FUNCTION held_insert();",
+        )
+        .await
+        .expect("a trigger that holds each insert on a lock");
+    let holder = connect(identity_admin).await;
+    holder
+        .execute("SELECT pg_advisory_lock(4242)", &[])
+        .await
+        .expect("the lock that holds every insert");
+    holder
+}
+
+async fn until_waiting(identity_admin: &str, n: i64) {
+    let watch = connect(identity_admin).await;
+    for _ in 0..400 {
+        let waiting: i64 = watch
+            .query_one(
+                "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND objid = 4242 AND NOT granted",
+                &[],
+            )
+            .await
+            .expect("a count")
+            .get(0);
+        if waiting >= n {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("{n} inserts never reached the lock");
+}
+
+#[tokio::test]
+async fn racing_inserts_for_one_identity_settle_on_one_account() {
+    let p = parts().await;
+    let holder = hold_account_inserts(&p.identity_admin).await;
+    let mut tasks = tokio::task::JoinSet::new();
+    for _ in 0..8 {
+        let url = p.identity_admin.clone();
+        tasks.spawn(async move {
+            let keys = Keys::new(connect(&url).await, MasterKey::from_bytes([9; 32]));
+            keys.account_for(IDENTITY_X).await.expect("an account")
+        });
+    }
+    until_waiting(&p.identity_admin, 8).await;
+    holder
+        .execute("SELECT pg_advisory_unlock(4242)", &[])
+        .await
+        .expect("all eight inserts go on together");
+    let mut accounts = std::collections::BTreeSet::new();
+    while let Some(done) = tasks.join_next().await {
+        accounts.insert(done.expect("a task").0.get());
+    }
+    assert_eq!(accounts.len(), 1, "{accounts:?}");
+}
+
+#[tokio::test]
+async fn a_second_first_session_answers_opening_at_once_while_the_first_is_held_in_its_insert() {
+    let sessions: Sessions = Arc::default();
+    for n in 0..2 {
+        sessions.lock().expect("sessions").insert(
+            format!("ory_kratos_session=h{n}"),
+            kratos_session(&format!("sess-h{n}"), IDENTITY_X, "aal2", true, true),
+        );
+    }
+    let s = Arc::new(session_server(&sessions, None).await);
+    let holder = hold_account_inserts(&s.parts.identity_admin).await;
+    let first = {
+        let s = Arc::clone(&s);
+        tokio::spawn(async move {
+            s.with_cookie(
+                "ory_kratos_session=h0",
+                "GET",
+                "/v1/session",
+                &[],
+                &Value::Null,
+            )
+            .await
+        })
+    };
+    until_waiting(&s.parts.identity_admin, 1).await;
+    let (status, v, _) = s
+        .with_cookie(
+            "ory_kratos_session=h1",
+            "GET",
+            "/v1/session",
+            &[],
+            &Value::Null,
+        )
+        .await;
+    let held = !first.is_finished();
+    holder
+        .execute("SELECT pg_advisory_unlock(4242)", &[])
+        .await
+        .expect("the first insert goes on");
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (503, Some("opening")),
+        "the second answered with no database work: one would wait behind the held insert and end unavailable: {v}"
+    );
+    assert!(
+        held,
+        "the second answered while the first was still held in its insert"
+    );
+    let _ = first.await;
+}
+
+#[tokio::test]
+async fn a_retry_after_the_sign_in_bound_sends_no_second_open() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let app = axum::Router::new().route(
+        "/sessions/whoami",
+        axum::routing::get(move || {
+            let first = counted.fetch_add(1, Ordering::SeqCst) == 0;
+            async move {
+                if first {
+                    tokio::time::sleep(
+                        fbx_budget::KRATOS_BOUND.saturating_sub(Duration::from_secs(1)),
+                    )
+                    .await;
+                }
+                let (_, body) = kratos_session("st", IDENTITY_Y, "aal2", true, true);
+                (axum::http::StatusCode::OK, axum::Json(body))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port");
+    let kratos = format!("http://{}/", listener.local_addr().expect("an address"));
+    tokio::spawn(async move { axum::serve(listener, app).await.expect("serves") });
+    let s = serve_with(
+        parts().await,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        session_config(&kratos, None),
+    )
+    .await;
+    until_archived(&s).await;
+    s.parts.cut.cut();
+    let (status, v, _) = s
+        .with_cookie(
+            "ory_kratos_session=t",
+            "GET",
+            "/v1/session",
+            &[],
+            &Value::Null,
+        )
+        .await;
+    assert_eq!((status, v["code"].as_str()), (503, Some("opening")), "{v}");
+    let lock = connect(&s.parts.identity_admin).await;
+    lock.batch_execute("BEGIN; LOCK TABLE account IN ACCESS EXCLUSIVE MODE")
+        .await
+        .expect("the account table locked");
+    let (status, v, _) = s
+        .with_cookie(
+            "ory_kratos_session=t",
+            "GET",
+            "/v1/session",
+            &[],
+            &Value::Null,
+        )
+        .await;
+    lock.batch_execute("COMMIT")
+        .await
+        .expect("the lock released");
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (503, Some("opening")),
+        "the first open outlived its request and is still in flight, so the retry answers opening with no database work (one would wait on the locked table and end unavailable) and sends no open of its own: {v}"
+    );
+    s.parts.cut.mend();
+    let mut account = None;
+    for _ in 0..200 {
+        let (status, v, _) = s
+            .with_cookie(
+                "ory_kratos_session=t",
+                "GET",
+                "/v1/session",
+                &[],
+                &Value::Null,
+            )
+            .await;
+        if status == 200 {
+            account = v["account"].as_str().map(str::to_owned);
+            break;
+        }
+        assert_eq!((status, v["code"].as_str()), (503, Some("opening")), "{v}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let account = account.expect("the account opens once the bucket is back");
+    assert_eq!(s.opened(&account).await, 1, "account_opened journaled once");
 }

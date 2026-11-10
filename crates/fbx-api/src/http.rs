@@ -16,6 +16,7 @@ use fbx_core::engine::{EngineConfig, Place, QueuedRequest, Reply, TimeInForce};
 use fbx_core::{AccountId, Lots, OrderId, Price, Side};
 use fbx_journal::{MAX_JSON_INT, Position, reject_name};
 use fbx_server::{Handled, Request, Writer};
+use hmac::Mac;
 use ipnet::IpNet;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -43,6 +44,37 @@ const ANSWER_WAIT: Duration = fbx_budget::ANSWER_WAIT;
 const SWEEP_EVERY: Duration = fbx_budget::ADDRESS_SWEEP_EVERY;
 const DAY_MICROS: u64 = 86_400_000_000;
 const LOOKUP_BOUND: Duration = fbx_budget::LOOKUP_BOUND;
+const KRATOS_BOUND: Duration = fbx_budget::KRATOS_BOUND;
+const SIGN_IN_BOUND: Duration = fbx_budget::SIGN_IN_BOUND;
+
+/// Signing in with a Kratos session on `/v1` (spec 1 part 2, "Identity: Ory Kratos", item 4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionConfig {
+    /// Kratos's public API, where each session is checked with `whoami`.
+    pub kratos_public: reqwest::Url,
+    /// The keys the CSRF tokens are made with.
+    pub csrf: CsrfKeys,
+    /// The page's origin, the only `Origin` a session's write may carry.
+    pub origin: String,
+}
+
+/// The CSRF keys: the current one, and the one before it with the Unix millisecond it stops
+/// being taken (a day after the rotation).
+#[derive(Clone, PartialEq, Eq)]
+pub struct CsrfKeys {
+    /// The key new tokens are made with.
+    pub current: [u8; 32],
+    /// The previous key and when it stops, if a rotation is under a day old.
+    pub previous: Option<([u8; 32], u64)>,
+}
+
+impl std::fmt::Debug for CsrfKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CsrfKeys")
+            .field("previous_until", &self.previous.map(|(_, until)| until))
+            .finish_non_exhaustive()
+    }
+}
 
 /// The API's settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,6 +88,9 @@ pub struct AppConfig {
     /// Whether `POST /v1/faucet` exists: outside production (spec 1 rule 16). A claim opens its
     /// account first if it is not open (spec 1b, section 1).
     pub faucet: bool,
+    /// Kratos sessions as a way to sign in on `/v1`, with `GET /v1/session`; `None` for keys
+    /// alone.
+    pub sessions: Option<SessionConfig>,
 }
 
 /// The hop that appends the client's address to `X-Forwarded-For` (spec 1 part 2, "The client's
@@ -110,6 +145,23 @@ struct AppState {
     seal_interval_ms: u64,
     rate: Mutex<Buckets<AccountId>>,
     config: AppConfig,
+    kratos: reqwest::Client,
+    opening: Mutex<std::collections::HashSet<String>>,
+}
+
+struct Opening {
+    state: Arc<AppState>,
+    identity: String,
+}
+
+impl Drop for Opening {
+    fn drop(&mut self) {
+        self.state
+            .opening
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.identity);
+    }
 }
 
 struct Answer {
@@ -143,7 +195,8 @@ impl App {
     ///
     /// # Panics
     ///
-    /// Panics if the seal interval does not fit in `u64` milliseconds.
+    /// Panics if the seal interval does not fit in `u64` milliseconds, or if no HTTP client
+    /// can be built for Kratos.
     pub fn start<C, F>(
         writer: Writer,
         clock: Arc<C>,
@@ -195,6 +248,11 @@ impl App {
                 seal_interval_ms,
                 rate: Mutex::new(Buckets::default()),
                 config,
+                kratos: reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .expect("an HTTP client for Kratos"),
+                opening: Mutex::new(std::collections::HashSet::new()),
             }),
         }
     }
@@ -260,6 +318,11 @@ impl App {
             .route("/v1/history", get(history));
         let routes = if self.state.config.faucet {
             routes.route("/v1/faucet", post(faucet))
+        } else {
+            routes
+        };
+        let routes = if self.state.config.sessions.is_some() {
+            routes.route("/v1/session", get(session))
         } else {
             routes
         };
@@ -713,6 +776,180 @@ impl AppState {
     }
 
     async fn auth(
+        self: &Arc<Self>,
+        method: &Method,
+        uri: &Uri,
+        headers: &HeaderMap,
+        body: &[u8],
+        peer: SocketAddr,
+        need: Scope,
+    ) -> Result<AccountId, ApiError> {
+        if let Some(sessions) = &self.config.sessions
+            && !headers.contains_key("fbx-key")
+            && headers.contains_key(header::COOKIE)
+        {
+            return self
+                .signed_in(sessions, headers, peer, need)
+                .await
+                .map(|(account, _)| account);
+        }
+        self.signed(method, uri, headers, body, peer, need).await
+    }
+
+    async fn signed_in(
+        self: &Arc<Self>,
+        sessions: &SessionConfig,
+        headers: &HeaderMap,
+        peer: SocketAddr,
+        need: Scope,
+    ) -> Result<(AccountId, String), ApiError> {
+        let ip = self.client(headers, canonical(peer.ip()))?;
+        if !self.take_peer(ip) {
+            return Err(ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate",
+                format!(
+                    "over {} requests a second from one address",
+                    self.config.peer_requests_per_second
+                ),
+            ));
+        }
+        let opening = std::sync::atomic::AtomicBool::new(false);
+        let signing_in = async {
+            let (session, identity) = self.session(sessions, headers).await?;
+            if need == Scope::Trade {
+                csrf_ok(sessions, headers, &session, now_millis())?;
+            }
+            let account = self.account_of(&identity, &opening).await?;
+            Ok::<_, ApiError>((account, session))
+        };
+        let (account, session) = match tokio::time::timeout(SIGN_IN_BOUND, signing_in).await {
+            Ok(done) => done?,
+            Err(_elapsed) if opening.load(std::sync::atomic::Ordering::SeqCst) => {
+                return Err(opening_refusal());
+            }
+            Err(_elapsed) => return Err(ApiError::unavailable("signing in took too long")),
+        };
+        if !self.take_token(account) {
+            return Err(ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate",
+                format!("over {} requests a second", self.config.requests_per_second),
+            ));
+        }
+        Ok((account, session))
+    }
+
+    async fn session(
+        &self,
+        sessions: &SessionConfig,
+        headers: &HeaderMap,
+    ) -> Result<(String, String), ApiError> {
+        let none = || {
+            ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "session",
+                "no active, verified session",
+            )
+        };
+        let unavailable = || ApiError::unavailable("the identity service did not answer");
+        let cookies: Vec<&[u8]> = headers
+            .get_all(header::COOKIE)
+            .iter()
+            .map(axum::http::HeaderValue::as_bytes)
+            .collect();
+        let cookie = axum::http::HeaderValue::from_bytes(&cookies.join(&b"; "[..]))
+            .map_err(|_bad| none())?;
+        let url = sessions
+            .kratos_public
+            .join("sessions/whoami")
+            .map_err(|_unjoinable| unavailable())?;
+        let asked = self
+            .kratos
+            .get(url)
+            .header(header::ACCEPT, "application/json")
+            .header(header::COOKIE, cookie)
+            .send();
+        let answer = tokio::time::timeout(KRATOS_BOUND, async {
+            let r = asked.await.map_err(|_unsent| unavailable())?;
+            let status = r.status();
+            let body = r.bytes().await.map_err(|_unread| unavailable())?;
+            Ok::<_, ApiError>((status, body))
+        })
+        .await
+        .map_err(|_elapsed| unavailable())??;
+        let (status, body) = answer;
+        let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        if status.as_u16() == 200 && (!v["id"].is_string() || !v["identity"]["id"].is_string()) {
+            return Err(unavailable());
+        }
+        match status.as_u16() {
+            200 => {}
+            401 => return Err(none()),
+            403 if v["error"]["id"] == "session_aal2_required" => {
+                return Err(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "aal",
+                    "sign in with your second factor",
+                ));
+            }
+            _ => return Err(unavailable()),
+        }
+        let verified = v["identity"]["verifiable_addresses"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|x| x["verified"] == Value::Bool(true)));
+        let id = v["id"].as_str().unwrap_or_default().to_owned();
+        let identity = v["identity"]["id"].as_str().unwrap_or_default().to_owned();
+        if v["active"] != Value::Bool(true) || !verified || id.is_empty() || identity.is_empty() {
+            return Err(none());
+        }
+        if v["authenticator_assurance_level"] != "aal2" {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "aal",
+                "sign in with your second factor",
+            ));
+        }
+        Ok((id, identity))
+    }
+
+    async fn account_of(
+        self: &Arc<Self>,
+        identity: &str,
+        opening: &std::sync::atomic::AtomicBool,
+    ) -> Result<AccountId, ApiError> {
+        let in_flight = self
+            .opening
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(identity);
+        if in_flight {
+            opening.store(true, std::sync::atomic::Ordering::SeqCst);
+            return Err(opening_refusal());
+        }
+        let found = bounded(STORE, self.keys.account_of(identity)).await?;
+        if let Some((account, true)) = found {
+            return Ok(account);
+        }
+        opening.store(true, std::sync::atomic::Ordering::SeqCst);
+        let first = self
+            .opening
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(identity.to_owned());
+        if !first {
+            return Err(opening_refusal());
+        }
+        let held = Opening {
+            state: Arc::clone(self),
+            identity: identity.to_owned(),
+        };
+        tokio::spawn(open_account(held, found))
+            .await
+            .map_err(|_stopped| ApiError::unavailable("the account opening stopped"))?
+    }
+
+    async fn signed(
         &self,
         method: &Method,
         uri: &Uri,
@@ -867,6 +1104,107 @@ fn take<K: std::hash::Hash + Eq>(
     }
 }
 
+const STORE: &str = "the identity store is unavailable";
+
+async fn open_account(
+    held: Opening,
+    found: Option<(AccountId, bool)>,
+) -> Result<AccountId, ApiError> {
+    let state = &held.state;
+    let identity = held.identity.as_str();
+    let (account, open) = match found {
+        Some(row) => row,
+        None => bounded(STORE, state.keys.account_for(identity)).await?,
+    };
+    if open {
+        return Ok(account);
+    }
+    match state.write(Request::OpenAccount(account)).await {
+        Ok(a) if a.status == StatusCode::OK => {}
+        Ok(a) if a.status == StatusCode::CONFLICT && a.body["code"] == "account_exists" => {}
+        Ok(_) => {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "state",
+                "the account could not be opened",
+            ));
+        }
+        Err(Fail::Stopped | Fail::Refused(Refusal::Failed(_))) => {
+            return Err(ApiError::stopped());
+        }
+        Err(Fail::Pending | Fail::Refused(_)) => return Err(opening_refusal()),
+    }
+    bounded(STORE, state.keys.mark_open(identity)).await?;
+    Ok(account)
+}
+
+fn opening_refusal() -> ApiError {
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "opening",
+        "the account is being opened; ask again shortly",
+    )
+}
+
+fn csrf_ok(
+    sessions: &SessionConfig,
+    headers: &HeaderMap,
+    session: &str,
+    now_millis: u64,
+) -> Result<(), ApiError> {
+    let refused = || {
+        ApiError::new(
+            StatusCode::FORBIDDEN,
+            "csrf",
+            "a session's write carries its CSRF token and the page's origin",
+        )
+    };
+    let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
+    if origin != Some(sessions.origin.as_str()) {
+        return Err(refused());
+    }
+    let token = headers
+        .get("x-csrf-token")
+        .and_then(|v| v.to_str().ok())
+        .and_then(unhex32)
+        .ok_or_else(refused)?;
+    let previous = sessions
+        .csrf
+        .previous
+        .filter(|(_, until)| now_millis < *until)
+        .map(|(key, _)| key);
+    let matches = std::iter::once(sessions.csrf.current)
+        .chain(previous)
+        .any(|key| {
+            signing::csrf_mac(&key, session.as_bytes())
+                .verify_slice(&token)
+                .is_ok()
+        });
+    if matches { Ok(()) } else { Err(refused()) }
+}
+
+fn unhex32(s: &str) -> Option<[u8; 32]> {
+    if s.len() != 64 {
+        return None;
+    }
+    let mut out = [0; 32];
+    for (i, byte) in out.iter_mut().enumerate() {
+        let at = i.checked_mul(2)?;
+        *byte = u8::from_str_radix(s.get(at..at.checked_add(2)?)?, 16).ok()?;
+    }
+    Some(out)
+}
+
+/// The CSRF token of a session: lowercase hex HMAC-SHA256 of its id under the current key.
+#[must_use]
+pub fn csrf_token(keys: &CsrfKeys, session: &str) -> String {
+    signing::hex(
+        &signing::csrf_mac(&keys.current, session.as_bytes())
+            .finalize()
+            .into_bytes(),
+    )
+}
+
 fn canonical(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
@@ -917,6 +1255,56 @@ async fn read(st: &AppState, account: AccountId, read: Read) -> Response {
     {
         Ok(a) => st.answer(a),
         Err(r) => st.error(r.into()),
+    }
+}
+
+async fn session(State(st): Shared, ConnectInfo(peer): Peer, headers: HeaderMap) -> Response {
+    let Some(sessions) = st.config.sessions.clone() else {
+        return st.error(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "no sessions here",
+        ));
+    };
+    if headers.contains_key("fbx-key") {
+        return st.error(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "scope",
+            "the session route takes a signed-in session, not a key",
+        ));
+    }
+    match st.signed_in(&sessions, &headers, peer, Scope::Read).await {
+        Ok((account, session)) => {
+            let body = json!({
+                "account": format!("{:032x}", account.get()),
+                "csrf": csrf_token(&sessions.csrf, &session),
+                "watermark": position_json(st.acknowledged(), &st.generation),
+                "generation": st.generation,
+            });
+            let mut r = (StatusCode::OK, Json(body)).into_response();
+            r.headers_mut().insert(
+                header::CACHE_CONTROL,
+                axum::http::HeaderValue::from_static("no-store"),
+            );
+            r
+        }
+        Err(e) => st.error(e),
+    }
+}
+
+impl crate::auth::Holdings for App {
+    fn holds_account<'a>(
+        &'a self,
+        identity: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, String>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            self.state
+                .keys
+                .holds_account(identity)
+                .await
+                .map_err(|e| e.to_string())
+        })
     }
 }
 

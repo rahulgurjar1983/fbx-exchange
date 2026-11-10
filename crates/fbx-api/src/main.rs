@@ -21,8 +21,13 @@
 //!   path-style bucket addresses, `0` otherwise).
 //! - Optional, both or neither: `FBX_KRATOS_PUBLIC_URL` and `FBX_KRATOS_ADMIN_URL`, Kratos's
 //!   public and admin APIs (`http` or `https`). With them the server serves the `/auth/` proxy
-//!   in front of Kratos (spec 1 part 2, "Identity: Ory Kratos"); without them it has no
-//!   `/auth/` routes.
+//!   in front of Kratos and takes Kratos sessions on `/v1` (spec 1 part 2, "Identity: Ory
+//!   Kratos"); without them it has no `/auth/` routes and takes keys alone. With them it also
+//!   needs `FBX_CSRF_KEY_FILE`, a file holding the CSRF key as 64 hex digits, and
+//!   `FBX_PAGE_ORIGIN`, the page's origin (`scheme://host` or `scheme://host:port`); after a
+//!   key rotation, `FBX_CSRF_PREVIOUS_KEY_FILE` and `FBX_CSRF_PREVIOUS_UNTIL_MS` (Unix
+//!   milliseconds, at most a day ahead) keep the old key, both or neither; once that time has
+//!   passed the old key is ignored, so a restart after it still starts.
 //!
 //! A setting that is set but empty, or not Unicode, is refused. `FBX_GENERATION` is refused:
 //! a launch draws its own random generation (spec 1 Records 2). A database that does not answer
@@ -77,7 +82,7 @@ use std::time::Duration;
 
 use aws_sdk_s3::config::BehaviorVersion;
 use fbx_api::auth::{Kratos, Proxy};
-use fbx_api::http::{App, AppConfig, TrustedHop};
+use fbx_api::http::{App, AppConfig, CsrfKeys, SessionConfig, TrustedHop};
 use fbx_api::keys::{Keys, MasterKey, Scope};
 use fbx_api::signing::hex;
 use fbx_api::{
@@ -141,7 +146,7 @@ struct Settings {
     feed_ca: Option<Vec<u8>>,
     chronyc: String,
     path_style: bool,
-    kratos: Option<Kratos>,
+    kratos: Option<(Kratos, SessionConfig)>,
 }
 
 fn setting(name: &str) -> Result<Option<String>, String> {
@@ -203,16 +208,88 @@ fn kratos_url(name: &str, value: &str) -> Result<reqwest::Url, String> {
     Ok(url)
 }
 
-fn kratos() -> Result<Option<Kratos>, String> {
+fn csrf_key(name: &str) -> Result<[u8; 32], String> {
+    let file = required(name)?;
+    let text = std::fs::read_to_string(&file).map_err(|e| format!("{name} {file}: {e}"))?;
+    hex_bytes("the csrf key", &text)
+}
+
+fn now_unix_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+fn page_origin() -> Result<String, String> {
+    let value = required("FBX_PAGE_ORIGIN")?;
+    let bad = || format!("FBX_PAGE_ORIGIN must be scheme://host or scheme://host:port: {value:?}");
+    let url = reqwest::Url::parse(&value).map_err(|_e| bad())?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none()
+        || url.origin().ascii_serialization() != value
+    {
+        return Err(bad());
+    }
+    Ok(value)
+}
+
+fn sessions(public: reqwest::Url) -> Result<SessionConfig, String> {
+    let previous = match (
+        setting("FBX_CSRF_PREVIOUS_KEY_FILE")?,
+        setting("FBX_CSRF_PREVIOUS_UNTIL_MS")?,
+    ) {
+        (None, None) => None,
+        (Some(_), Some(until)) => {
+            let until: u64 = number("FBX_CSRF_PREVIOUS_UNTIL_MS", &until)?;
+            let now = now_unix_millis();
+            let day = u64::try_from(fbx_budget::CSRF_PREVIOUS_FOR.as_millis()).unwrap_or(u64::MAX);
+            if until > now.saturating_add(day) {
+                return Err(
+                    "FBX_CSRF_PREVIOUS_UNTIL_MS must be within a day: the old CSRF key holds a day after a rotation"
+                        .to_owned(),
+                );
+            }
+            if until <= now {
+                None
+            } else {
+                Some((csrf_key("FBX_CSRF_PREVIOUS_KEY_FILE")?, until))
+            }
+        }
+        _ => {
+            return Err(
+                "FBX_CSRF_PREVIOUS_KEY_FILE and FBX_CSRF_PREVIOUS_UNTIL_MS are set together or not at all"
+                    .to_owned(),
+            );
+        }
+    };
+    let current = csrf_key("FBX_CSRF_KEY_FILE")?;
+    if previous.is_some_and(|(key, _)| key == current) {
+        return Err(
+            "FBX_CSRF_PREVIOUS_KEY_FILE holds the current key; a rotation keeps the old one"
+                .to_owned(),
+        );
+    }
+    Ok(SessionConfig {
+        kratos_public: public,
+        csrf: CsrfKeys { current, previous },
+        origin: page_origin()?,
+    })
+}
+
+fn kratos() -> Result<Option<(Kratos, SessionConfig)>, String> {
     match (
         setting("FBX_KRATOS_PUBLIC_URL")?,
         setting("FBX_KRATOS_ADMIN_URL")?,
     ) {
         (None, None) => Ok(None),
-        (Some(public), Some(admin)) => Ok(Some(Kratos {
-            public: kratos_url("FBX_KRATOS_PUBLIC_URL", &public)?,
-            admin: kratos_url("FBX_KRATOS_ADMIN_URL", &admin)?,
-        })),
+        (Some(public), Some(admin)) => {
+            let kratos = Kratos {
+                public: kratos_url("FBX_KRATOS_PUBLIC_URL", &public)?,
+                admin: kratos_url("FBX_KRATOS_ADMIN_URL", &admin)?,
+            };
+            let sessions = sessions(kratos.public.clone())?;
+            Ok(Some((kratos, sessions)))
+        }
         _ => Err(
             "FBX_KRATOS_PUBLIC_URL and FBX_KRATOS_ADMIN_URL are set together or not at all"
                 .to_owned(),
@@ -825,11 +902,13 @@ async fn run() -> Result<(), String> {
             requests_per_second: s.rate,
             peer_requests_per_second: s.peer_rate,
             faucet: s.faucet,
+            sessions: s.kratos.as_ref().map(|(_, sessions)| sessions.clone()),
         },
     );
     let mut routes = app.router();
-    if let Some(kratos) = s.kratos {
-        let proxy = Proxy::new(kratos).map_err(|e| format!("FBX_KRATOS_PUBLIC_URL: {e}"))?;
+    if let Some((kratos, _)) = s.kratos {
+        let proxy = Proxy::new(kratos, Arc::new(app.clone()))
+            .map_err(|e| format!("FBX_KRATOS_PUBLIC_URL: {e}"))?;
         routes = routes.merge(proxy.router());
     }
     let serving = axum::serve(
