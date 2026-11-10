@@ -155,7 +155,8 @@ and these, and the encoder refuses a state that breaks one:
   (a reopening resolves one in its own transaction), names no live completion's attempt, and no
   attempt has two; the live failure's proof names exactly the `send` and `bump` attempts, rising,
   and a reversed failure's names those of its time (the first k of them, since a reversal returns
-  to `in_flight`, where more may be prepared); each failure's `network_fee` is the sum of the prepared `network_fee` of the
+  to `in_flight`, where more may be prepared), and no failure's proof names fewer attempts than an
+  earlier failure's; each failure's `network_fee` is the sum of the prepared `network_fee` of the
   attempts whose `txid` is among its spenders.
 - A disposition's `account` and `asset` are what its `kind` says above; `credited_to` is set only
   for a `suspense` entry.

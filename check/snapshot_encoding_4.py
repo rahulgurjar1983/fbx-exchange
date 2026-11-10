@@ -744,6 +744,8 @@ def custody_consistent(state):
         need(len(live_f) == (1 if w["state"] == "failed" else 0), f"withdrawal {i}: {len(live_f)} live failures in {w['state']}")
         sends = [k + 1 for k, a in enumerate(w["attempts"]) if a["kind"] in ("send", "bump")]
         ours = {a["txid"]: a["network_fee"] for a in w["attempts"]}
+        lengths = [len(e["proof"]) for e in w["failures"]]
+        need(lengths == sorted(lengths), f"withdrawal {i}: a later failure's proof names fewer attempts than an earlier one's")
         for e in w["failures"]:
             named = [p["attempt"] for p in e["proof"]]
             if e["live"]:

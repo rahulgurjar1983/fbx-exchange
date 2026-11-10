@@ -38,6 +38,26 @@ def disposition(s, n):
     return custody(s)["dispositions"][n][1]
 
 
+def failed_reversed_then_bumped(s):
+    w = withdrawal(s, 3)
+    spenders = w["failures"][0]["proof"][0]["spenders"]
+    w["attempts"].insert(1, dict(w["attempts"][0], kind="bump", tx="02000000" + "66" * 60, txid="cd" * 32, network_fee=25000))
+    w["attempts"][2]["txid"] = spenders[0]["txid"]
+    w["failures"] = [
+        {"occurrence": 1, "live": False, "proof": [{"attempt": 1, "spenders": spenders}], "network_fee": 30000},
+        {"occurrence": 2, "live": True, "proof": [{"attempt": 1, "spenders": spenders}, {"attempt": 2, "spenders": spenders}], "network_fee": 30000},
+    ]
+
+
+def shrinking_proofs(s):
+    failed_reversed_then_bumped(s)
+    w = withdrawal(s, 3)
+    first = copy.deepcopy(w["failures"][1]["proof"])
+    w["failures"].insert(0, {"occurrence": 1, "live": False, "proof": first, "network_fee": 30000})
+    w["failures"][1]["occurrence"] = 2
+    w["failures"][2]["occurrence"] = 3
+
+
 CARRIED = {
     "rule version 2": lambda s: s.update(rule_version=2),
     "lot 1": lambda s: s["terms"].update(lot=1),
@@ -159,6 +179,7 @@ PLANTS = {
     "a baseline off by 1": (lambda s: custody(s)["baseline"][0].__setitem__(1, custody(s)["baseline"][0][1] + 1), "BTC: U + S + H + F"),
     "a house off by 1": (lambda s: [x for x in custody(s)["ledgers"] if x[0] == BTC_HOUSE][0].__setitem__(1, [False, [x for x in custody(s)["ledgers"] if x[0] == BTC_HOUSE][0][1][1] + 1]), "BTC: U + S + H + F"),
     "an ETH house off by 1": (lambda s: [x for x in custody(s)["ledgers"] if x[0].startswith("ff01") and x[0].endswith("455448")][0].__setitem__(1, [True, 30001]), "ETH: U + S + H + F"),
+    "failure proofs that shrink from one failure to the next": (shrinking_proofs, "names fewer attempts than an earlier one's"),
     "a failure fee that is not its spenders'": (lambda s: withdrawal(s, 3)["failures"][0].update(network_fee=30001), "is not its spenders' prepared fees"),
     "a failure proof that leaves out a send": (lambda s: withdrawal(s, 3)["failures"][0]["proof"][0].update(attempt=2), "does not name every send and bump"),
     "a fee entry under format 2": (lambda s: (custody(s).update(fees=[["ETH", 1]]), custody(s)["adjusted"].insert(1, ["ETH", [False, 1]])), "every format-2 withdrawal fee is 0"),
@@ -203,17 +224,6 @@ def no_money(s):
     s["book"].update(sealed=None)
     s["custody"].update({k: [] for k in s["custody"]})
     s["confirmed"].update(last=None, unconfirmed=None)
-
-
-def failed_reversed_then_bumped(s):
-    w = withdrawal(s, 3)
-    spenders = w["failures"][0]["proof"][0]["spenders"]
-    w["attempts"].insert(1, dict(w["attempts"][0], kind="bump", tx="02000000" + "66" * 60, txid="cd" * 32, network_fee=25000))
-    w["attempts"][2]["txid"] = spenders[0]["txid"]
-    w["failures"] = [
-        {"occurrence": 1, "live": False, "proof": [{"attempt": 1, "spenders": spenders}], "network_fee": 30000},
-        {"occurrence": 2, "live": True, "proof": [{"attempt": 1, "spenders": spenders}, {"attempt": 2, "spenders": spenders}], "network_fee": 30000},
-    ]
 
 
 TAKEN = {
