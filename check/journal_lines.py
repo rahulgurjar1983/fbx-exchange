@@ -335,6 +335,7 @@ class Replay:
         self.outflow = {a: 0 for a in ASSET_IDS}
         self.adjusted = {a: 0 for a in ASSET_IDS}
         self.fees = {a: 0 for a in ASSET_IDS}
+        self.base = {a: 0 for a in ASSET_IDS}
         self.pending = {}
         self.pending_book = None
         self.cause = None
@@ -354,6 +355,7 @@ class Replay:
         self.paused = set()
         self.snapshot_seq = 0
         self.expect = []
+        self.chain = None
 
     def balance_of(self, account, asset):
         return self.bal.get((account, asset), [0, 0, 0])
@@ -380,12 +382,23 @@ class Replay:
             checks[f"the block of {self.cause} has a balance for every account and asset it moves (section 3)"] = not missing
             for asset in ASSET_IDS:
                 left = self.total(asset)
-                right = self.inflow[asset] - self.outflow[asset] + self.adjusted[asset]
-                checks[f"{asset}: U + S + H + F = I - O + J after {self.cause} (section 4)"] = left == right
+                right = self.base[asset] + self.inflow[asset] - self.outflow[asset] + self.adjusted[asset]
+                checks[f"{asset}: U + S + H + F = B + I - O + J after {self.cause} (section 4)"] = left == right
         self.pending = {}
         self.cause = None
         self.last_key = None
         self.sums[seq] = {a: self.total(a) for a in ASSET_IDS}
+
+    def format_1(self, record):
+        body = record["body"]
+        if record["kind"] == "balance" and isinstance(body, dict):
+            self.bal[(record["account"], body["asset"])] = [int(body["available"]), 0, int(body["reserved"])]
+        if record["kind"] == "fill" and isinstance(body, dict) and isinstance(body.get("fee"), int):
+            self.fees["USDT"] += body["fee"]
+
+    def upgrade(self, seq):
+        self.base = {a: self.total(a) for a in ASSET_IDS}
+        self.sums[seq] = dict(self.base)
 
     def balance(self, checks, record):
         body, account = record["body"], record["account"]
@@ -428,6 +441,9 @@ class Replay:
         method = getattr(self, "on_" + kind, None)
         if method:
             method(checks, record, body, account, gen)
+
+    def on_chain(self, gen, seq):
+        return self.chain is not None and self.chain(gen, seq) is not None
 
     def on_faucet_credit(self, checks, record, body, account, gen):
         for credit in body["credits"]:
@@ -745,7 +761,7 @@ class Replay:
         self.key(checks, "reconciliation", (asset, canonical(cut)))
         last = self.reconciled.get(asset, 0)
         checks["the cut is at or after the asset's last reconciliation, at or after the newest snapshot record, and before the record (section 4)"] = (
-            cut["gen"] == record["gen"] and last <= cut["seq"] >= self.snapshot_seq and cut["seq"] < record["seq"]
+            self.on_chain(cut["gen"], cut["seq"]) and last <= cut["seq"] >= self.snapshot_seq and cut["seq"] < record["seq"]
         )
         checks["owed is U + S + H + F of the asset at the cut (section 4)"] = int(body["owed"]) == self.sums.get(cut["seq"], {}).get(asset)
         checks["heights names every rail of the asset once, and no other"] = [x["rail"] for x in body["heights"]] == sorted(r for r in gen.rails if asset_of(r) == asset)
@@ -893,8 +909,9 @@ class Journal:
 
     def active_outcomes(self):
         return sorted(
-            (g, s) for (g, s), r in self.records.items()
-            if r["kind"] == "outcome" and (g, s) not in self.orphaned and g in self.generations and self.generations[g].fmt == 2
+            ((g, s) for (g, s), r in self.records.items()
+             if r["kind"] == "outcome" and (g, s) not in self.orphaned and g in self.generations and self.generations[g].fmt == 2),
+            key=lambda p: p[1],
         )
 
 
@@ -939,7 +956,7 @@ def journal_checks(j, record, item):
             gen = Generation(record["fmt"], list(parent.rails.values()) if parent else [], parent.operators if parent else [])
             checks["a recovery keeps its parent's format (record format 2, section 1)"] = parent is not None and parent.fmt == record["fmt"]
             for (g, s) in list(j.records):
-                if g == body.get("parent_gen") and isinstance(body.get("parent_seq"), int) and s > body["parent_seq"]:
+                if isinstance(body.get("parent_seq"), int) and s > body["parent_seq"]:
                     j.orphaned.add((g, s))
             restored = j.states.get((body.get("parent_gen"), body.get("parent_seq")))
             if restored is not None:
@@ -955,7 +972,12 @@ def journal_checks(j, record, item):
     checks["the record's fmt is its generation's first record's (record format 2, section 1)"] = record["fmt"] == gen.fmt
     fmt = gen.fmt
     r = j.replay
-    if fmt == 2 and kind != "balance":
+    r.chain = j.active
+    if fmt == 1:
+        r.format_1(record)
+    if kind == "format_upgrade":
+        r.upgrade(j.tail[1] if j.tail else 0)
+    elif fmt == 2 and kind != "balance":
         r.finish(checks, j.tail[1] if j.tail else 0)
     if kind == "launch":
         if fmt == 1:
@@ -1029,6 +1051,7 @@ def run(journal, items):
         journal.hashes[(record.get("gen"), record.get("seq"))] = item["hash"]
         journal.records[(record.get("gen"), record.get("seq"))] = record
         journal.tail = (record.get("gen"), record.get("seq"))
+        journal.replay.chain = None
         journal.states[journal.tail] = (copy.deepcopy(journal.replay), journal.confirmed_last)
         for name, ok in checks.items():
             fails += not ok
@@ -1049,8 +1072,9 @@ def main():
     doc = json.loads(lines_2.read_text())
     keys = sorted(ed25519_rfc8032.secret_to_public(bytes.fromhex(s)).hex() for s in doc["operator_secrets"])
     for n, journal in enumerate(doc["journals"], 2):
-        first = json.loads(journal["lines"][0]["line"])
-        named = first["body"].get("operators") or json.loads(journal["lines"][2]["line"])["body"].get("operators")
+        records = [json.loads(item["line"]) for item in journal["lines"]]
+        starts = [r for r in records if r.get("kind") in ("launch", "format_upgrade") and isinstance(r.get("body"), dict) and r["body"].get("operators") is not None]
+        named = starts[0]["body"]["operators"] if starts else None
         ok = named == keys
         fails += not ok
         print(f"{'PASS' if ok else 'FAIL'} journal {n}: its operator keys are the file's two test keys")

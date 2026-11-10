@@ -232,6 +232,65 @@ def recovery_restores_the_replay(doc):
     return doc
 
 
+def with_format_1_money(doc):
+    doc = copy.deepcopy(doc)
+    lines = doc["journals"][0]["lines"]
+    records = [json.loads(i["line"]) for i in lines]
+    launch, listing = records[0], records[1]
+    gen, t = launch["gen"], listing["time"]
+    account = "00000000000000000000000000000099"
+    extra = [
+        {"account": account, "body": {}, "kind": "account_opened"},
+        {"account": account, "body": {"credits": [{"amount": "10000000", "asset": "BTC"}, {"amount": "10000000000", "asset": "USDT"}], "day": 20397}, "kind": "faucet_credit"},
+        {"account": account, "body": {"asset": "BTC", "available": "10000000", "book": None, "reserved": "0"}, "kind": "balance"},
+        {"account": account, "body": {"asset": "USDT", "available": "10000000000", "book": None, "reserved": "0"}, "kind": "balance"},
+    ]
+    for n, r in enumerate(extra, 3):
+        r.update(fmt=1, gen=gen, seq=n, time=t, prev="")
+    shift = len(extra)
+    moved = lambda s: s + shift if s > 2 else s
+    for r in records[2:]:
+        r["seq"] += shift
+        b = r["body"]
+        if r["kind"].startswith("withdrawal_") and r["kind"] != "withdrawal_requested":
+            b["id"] = moved(b["id"])
+        if r["kind"] == "outcome":
+            b["batch_seq"] = moved(b["batch_seq"])
+        if r["kind"] == "segment_confirmed":
+            g, s = b["segment"].split("/")
+            b["segment"] = f"{g}/{moved(int(s)):020d}"
+            b["last"]["seq"] = moved(b["last"]["seq"])
+        if r["kind"] == "reconciliation":
+            b["cut"]["seq"] = moved(b["cut"]["seq"])
+            for o in b["final_unjournaled_out"]:
+                o["id"] = moved(o["id"])
+            b["owed"] = str(int(b["owed"]) + 10000000)
+            b["holdings"] = str(int(b["holdings"]) + 10000000)
+    head = rechain([{"line": canonical(r), "hash": ""} for r in records[:2] + extra], 0)
+    upgrade = records[2]
+    upgrade["body"]["parent_seq"] = 2 + shift
+    upgrade["body"]["parent_hash"] = head[-1]["hash"]
+    upgrade["prev"] = head[-1]["hash"]
+    rest = [{"line": canonical(r), "hash": ""} for r in records[2:]]
+    doc["journals"][0]["lines"] = rechain(head + rest, len(head))
+    return doc
+
+
+def cut_in_format_1(doc):
+    lines = doc["journals"][0]["lines"]
+    rec = first(lines, "reconciliation")
+    record = json.loads(lines[rec]["line"])
+    record["body"]["cut"] = {"gen": json.loads(lines[1]["line"])["gen"], "seq": 2}
+    record["body"]["owed"] = "0"
+    record["body"]["holdings"] = "0"
+    record["body"]["difference"] = "17500"
+    doc = copy.deepcopy(doc)
+    items = [dict(i) for i in lines]
+    items[rec] = {"line": canonical(record), "hash": ""}
+    doc["journals"][0]["lines"] = rechain(items, rec)
+    return doc
+
+
 def refused(path_1, path_2, fragment):
     r = subprocess.run([sys.executable, "-I", str(CHECK), str(path_1), str(path_2)], capture_output=True, text=True)
     if "Traceback" in r.stderr:
@@ -395,6 +454,8 @@ def main():
             "a credit that pays only part of a debt": partial_repayment,
             "a house a booked loss takes below zero, then an unrelated cursor": house_below_zero_then_cursor,
             "a deposit orphaned by a recovery and journaled again after it": recovery_restores_the_replay,
+            "a journal whose format-1 faucet money carries into format 2 (B in the equation)": with_format_1_money,
+            "a reconciliation whose cut is in the format-1 generation, on the active chain": cut_in_format_1,
         }.items():
             path = Path(tmp) / "taken.json"
             path.write_text(json.dumps(build(doc)))
@@ -425,7 +486,7 @@ def main():
                 print(f"FAIL {what}: {outcome}")
     if fails:
         sys.exit(f"{fails} failed")
-    print(f"PASS: RFC 8032's test vectors 1 and 2 sign and verify; the journal line oracle takes the published vectors and refuses {len(plants) + 4} planted journals, each by the check that names its breach, and takes 3 journals that bend no rule")
+    print(f"PASS: RFC 8032's test vectors 1 and 2 sign and verify; the journal line oracle takes the published vectors and refuses {len(plants) + 4} planted journals, each by the check that names its breach, and takes 5 journals that bend no rule")
 
 
 def reuse_nonce(doc):
