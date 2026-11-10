@@ -125,7 +125,7 @@
 
   async function request(method, path, body, headers, leave) {
     const mine = s;
-    const live = () => leave || (s === mine && !s.leaving);
+    const live = () => s === mine && s.leaving === (leave || false);
     if (!live()) return dropped();
     const init = { method, credentials: "same-origin", cache: "no-store", redirect: "error", signal: AbortSignal.timeout(15000), headers: { Accept: "application/json", ...(headers || {}) } };
     if (body !== undefined) {
@@ -195,12 +195,13 @@
   }
 
   function form(onSubmit, ...children) {
-    return el("form", { on: { submit: (e) => { e.preventDefault(); onSubmit(); } } }, ...children);
+    return el("form", { on: { submit: (e) => { e.preventDefault(); if (!s.leaving) onSubmit(); } } }, ...children);
   }
 
   const value = (id) => document.getElementById(id).value;
 
   async function once(fn) {
+    if (s.leaving) return;
     if (s.writing) {
       say("wait for your last request's answer");
       return;
@@ -805,11 +806,12 @@
 
   async function signOut() {
     stop();
-    s.leaving = true;
+    const attempt = {};
+    s.leaving = attempt;
     try {
-      const start = await kratos("GET", "/self-service/logout/browser", undefined, true);
+      const start = await kratos("GET", "/self-service/logout/browser", undefined, attempt);
       if (start.status !== 200 || !start.data || typeof start.data.logout_token !== "string") throw new Error("logout");
-      const end = await kratos("GET", `/self-service/logout?token=${encodeURIComponent(start.data.logout_token)}`, undefined, true);
+      const end = await kratos("GET", `/self-service/logout?token=${encodeURIComponent(start.data.logout_token)}`, undefined, attempt);
       if (end.status !== 204 && end.status !== 200) throw new Error("logout");
     } catch (e) {
       sayWith("sign-out failed: your session may still be active", "Try again", signOut);
