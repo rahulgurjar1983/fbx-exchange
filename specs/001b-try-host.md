@@ -149,6 +149,38 @@ from its arguments, and prints the answer. `check/try_host.py` uses it, and so c
 Its self-test, `python3 -I check/fbx_request_selftest.py`, signs both published vectors and
 refuses a key file others can read.
 
+## 4. The record check (10 Nov, for certification)
+
+A tester who trades on the try host can check that what the API acknowledged is in the archive.
+`fbx-exchange check-records [<generation>:<seq> ...]` reads `FBX_BUCKET`, `FBX_S3_PATH_STYLE` and
+the AWS SDK's own settings, and nothing else: it gets and lists objects and never writes. It:
+
+1. lists every segment in the bucket, each object's read bounded as the server's are, and takes
+   the launch generation from the one segment that starts at seq 1 (none: exit 1,
+   `no launch segment`; more than one: exit 1, `several launch segments: …`);
+2. walks the active chain from before the launch with `fbx-journal`'s walk, which checks every
+   record's hash, link and order;
+3. prints `segments: <read> read, <orphan> not on the chain`, `records: <n>`,
+   `end: <generation>:<seq> <hash>` and `stop: <why>`, where why is `end`, `gap at <position>`,
+   `mismatch at <segment>`, `overlap <segment> <segment>` or `bad branch <generation>`;
+4. prints `not on the chain: <segment>` for every segment the walk did not reach. After a
+   recovery its orphaned segments show here too and fail the check; the try host has had none;
+5. for each position given, prints `at <position>: <the record's journal line>`, or
+   `at <position>: not in the archive`.
+
+When several recoveries branch at one point and none names the others, the walk takes the latest
+and the check prints `ambiguous: …`, an integrity breach. It exits 0 only when the walk stops at
+`end`, is not ambiguous, reached every segment, and every position given is found; otherwise 1;
+2 when a setting is missing or the bucket cannot be read. A tester gives the positions their own
+answers carried as watermarks, so an archive that stops before them (a lost tail, which a walk
+alone cannot see) fails the check, and reads the line printed at each to see that it is their own
+order (its client id, side, price and lots). What it shows: every acknowledged position is in an
+archive whose chain is whole and internally consistent, with the tester's own records in it.
+What it does not: a position carries no hash, so someone able to rewrite the whole bucket and
+recompute the chain could pass it; on the try host that is the operator, and the archive is
+MinIO on the instance's disk, without seven-year retention. The list holds every object in
+memory, which suits the try host's archive; spec 1j's audit pages it for a lasting one.
+
 ## Cost
 
 About US$25 a month: the `t3.small` (about US$19), its public IPv4 address (US$0.005 an hour,

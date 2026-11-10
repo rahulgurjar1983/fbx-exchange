@@ -2300,3 +2300,251 @@ fn now_millis_for_test() -> u64 {
     )
     .expect("in range")
 }
+
+async fn watermark(addr: SocketAddr) -> String {
+    let mut stream = tokio::net::TcpStream::connect(addr)
+        .await
+        .expect("the exchange listens");
+    stream
+        .write_all(b"GET /v1/markets HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("a request");
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).await.expect("an answer");
+    let text = String::from_utf8_lossy(&answer);
+    let body = text.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+    let v: serde_json::Value = serde_json::from_str(body).expect("markets is JSON");
+    format!(
+        "{}:{}",
+        v["watermark"]["gen"].as_str().expect("a generation"),
+        v["watermark"]["seq"].as_u64().expect("a seq")
+    )
+}
+
+async fn check_records(x: &Exchange, bucket: &str, positions: &[String]) -> (i32, String) {
+    let keep = [
+        "FBX_S3_PATH_STYLE",
+        "AWS_ENDPOINT_URL",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_REGION",
+    ];
+    let out = Command::new(env!("CARGO_BIN_EXE_fbx-exchange"))
+        .env_clear()
+        .envs(
+            x.settings
+                .iter()
+                .filter(|(k, _)| keep.contains(&k.as_str()))
+                .map(|(k, v)| (k.as_str(), v.as_str())),
+        )
+        .env("FBX_BUCKET", bucket)
+        .arg("check-records")
+        .args(positions)
+        .output()
+        .await
+        .expect("check-records runs");
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+    )
+}
+
+fn bucket_of(x: &Exchange) -> String {
+    x.settings
+        .iter()
+        .find(|(k, _)| k == "FBX_BUCKET")
+        .map(|(_, v)| v.clone())
+        .expect("a bucket")
+}
+
+#[tokio::test]
+async fn check_records_walks_the_archive_to_every_acknowledged_position() {
+    let mut x = exchange(SYNCED).await;
+    x.serving().await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let acknowledged = watermark(x.addr).await;
+    let (code, out) = check_records(&x, &bucket_of(&x), std::slice::from_ref(&acknowledged)).await;
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("stop: end"), "{out}");
+    assert!(out.contains("records: "), "{out}");
+    assert!(out.contains("end: "), "{out}");
+    assert!(
+        out.contains(&format!("at {acknowledged}: {{")),
+        "the acknowledged record's line is printed: {out}"
+    );
+}
+
+#[tokio::test]
+async fn check_records_fails_when_a_position_is_not_in_the_archive() {
+    let mut x = exchange(SYNCED).await;
+    x.serving().await;
+    let acknowledged = watermark(x.addr).await;
+    let (generation, _) = acknowledged.split_once(':').expect("gen:seq");
+    let beyond = format!("{generation}:{MAX_JSON_INT}");
+    let (code, out) = check_records(&x, &bucket_of(&x), std::slice::from_ref(&beyond)).await;
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        out.contains(&format!("at {beyond}: not in the archive")),
+        "{out}"
+    );
+}
+
+async fn archive_copy(x: &Exchange, suffix: &str) -> (String, Vec<String>) {
+    let source = bucket_of(x);
+    let s3 = s3();
+    let listed = s3
+        .list_objects_v2()
+        .bucket(&source)
+        .send()
+        .await
+        .expect("a listing");
+    let mut keys: Vec<String> = listed
+        .contents()
+        .iter()
+        .filter_map(|o| o.key().map(str::to_owned))
+        .collect();
+    keys.sort();
+    let copy = format!("{source}-{suffix}");
+    s3.create_bucket()
+        .bucket(&copy)
+        .send()
+        .await
+        .expect("an unlocked bucket");
+    for key in &keys {
+        s3.copy_object()
+            .bucket(&copy)
+            .key(key)
+            .copy_source(format!("{source}/{key}"))
+            .send()
+            .await
+            .expect("a copy");
+    }
+    (copy, keys)
+}
+
+fn segment_keys(keys: &[String]) -> Vec<String> {
+    keys.iter()
+        .filter(|k| {
+            k.split_once('/').is_some_and(|(g, f)| {
+                g.len() == 32 && f.len() == 20 && f.bytes().all(|b| b.is_ascii_digit())
+            })
+        })
+        .cloned()
+        .collect()
+}
+
+#[tokio::test]
+async fn check_records_refuses_two_launch_segments() {
+    let mut x = exchange(SYNCED).await;
+    x.serving().await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let (copy, keys) = archive_copy(&x, "twolaunch").await;
+    let launch = segment_keys(&keys)
+        .into_iter()
+        .find(|k| k.ends_with(&format!("{:020}", 1)))
+        .expect("a launch segment");
+    s3().copy_object()
+        .bucket(&copy)
+        .key(format!("{}/{:020}", "f".repeat(32), 1))
+        .copy_source(format!("{copy}/{launch}"))
+        .send()
+        .await
+        .expect("a second launch");
+    let (code, out) = check_records(&x, &copy, &[]).await;
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("several launch segments"), "{out}");
+}
+
+#[tokio::test]
+async fn check_records_fails_when_a_segment_is_not_on_the_chain() {
+    let mut x = exchange(SYNCED).await;
+    x.serving().await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let (copy, keys) = archive_copy(&x, "stray").await;
+    let segments = segment_keys(&keys);
+    s3().copy_object()
+        .bucket(&copy)
+        .key(format!("{}/{:020}", "e".repeat(32), 2))
+        .copy_source(format!("{copy}/{}", segments[1]))
+        .send()
+        .await
+        .expect("a stray segment");
+    let (code, out) = check_records(&x, &copy, &[]).await;
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("not on the chain: "), "{out}");
+}
+
+#[tokio::test]
+async fn check_records_without_a_bucket_setting_exits_2() {
+    let x = exchange(SYNCED).await;
+    let out = Command::new(env!("CARGO_BIN_EXE_fbx-exchange"))
+        .env_clear()
+        .envs(
+            x.settings
+                .iter()
+                .filter(|(k, _)| k.starts_with("AWS_"))
+                .map(|(k, v)| (k.as_str(), v.as_str())),
+        )
+        .arg("check-records")
+        .output()
+        .await
+        .expect("check-records runs");
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[tokio::test]
+async fn check_records_fails_on_a_gap_in_the_archive() {
+    let mut x = exchange(SYNCED).await;
+    x.serving().await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let source = bucket_of(&x);
+    let s3 = s3();
+    let listed = s3
+        .list_objects_v2()
+        .bucket(&source)
+        .send()
+        .await
+        .expect("a listing");
+    let mut keys: Vec<String> = listed
+        .contents()
+        .iter()
+        .filter_map(|o| o.key().map(str::to_owned))
+        .collect();
+    keys.sort();
+    let segments: Vec<&String> = keys
+        .iter()
+        .filter(|k| {
+            k.split_once('/').is_some_and(|(g, f)| {
+                g.len() == 32 && f.len() == 20 && f.bytes().all(|b| b.is_ascii_digit())
+            })
+        })
+        .collect();
+    assert!(
+        segments.len() >= 3,
+        "enough segments to cut one: {segments:?}"
+    );
+    let cut = segments[1].clone();
+    let copy = format!("{source}-gap");
+    s3.create_bucket()
+        .bucket(&copy)
+        .send()
+        .await
+        .expect("an unlocked bucket");
+    for key in keys.iter().filter(|k| **k != cut) {
+        s3.copy_object()
+            .bucket(&copy)
+            .key(key)
+            .copy_source(format!("{source}/{key}"))
+            .send()
+            .await
+            .expect("a copy");
+    }
+    let (code, out) = check_records(&x, &copy, &[]).await;
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("stop: gap at "), "{out}");
+}
