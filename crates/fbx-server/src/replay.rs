@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use fbx_budget::{Op, REPLAY_CHUNK};
+use fbx_budget::{Op, REPLAY_CHUNK, Threshold};
 use fbx_core::engine::{Fills, Place, QueuedRequest};
 use fbx_core::{AccountId, OrderId, Price};
+use fbx_io::JournalDb;
 use fbx_journal::{Body, Chain, Record, RecordedOutcome};
 
 use crate::book::{Book, Tx};
@@ -17,9 +18,27 @@ use crate::writer::{RULE_VERSION, Request};
 /// the journal's, field for field and hash for hash. So the chain is checked from launch, no
 /// record can be missing, extra or changed, and a recorded outcome is applied as recorded,
 /// never cleared again (spec 1 Records 4).
+/// What a replay calls before each bounded step, so its caller can check its lease (spec 1e).
+pub(crate) trait Pace {
+    /// Runs before `op`; an error stops the replay.
+    fn pace(&mut self, op: Op) -> impl Future<Output = Result<(), WriterError>> + Send;
+}
+
+/// Paces a replay by the journal's lease: a check at the unit threshold, then `op` noted in
+/// the trace.
+pub(crate) struct Lease<'a>(pub(crate) &'a mut JournalDb);
+
+impl Pace for Lease<'_> {
+    async fn pace(&mut self, op: Op) -> Result<(), WriterError> {
+        crate::writer::check(self.0, Threshold::Unit).await?;
+        self.0.note(op);
+        Ok(())
+    }
+}
+
 pub(crate) async fn replay(
     records: &[Record],
-    pace: impl AsyncFnMut(Op) -> Result<(), WriterError>,
+    pace: &mut impl Pace,
 ) -> Result<(Chain, Book), WriterError> {
     let first = records
         .first()
@@ -57,17 +76,17 @@ pub(crate) async fn replay_after(
     mut chain: Chain,
     mut book: Book,
     records: &[Record],
-    mut pace: impl AsyncFnMut(Op) -> Result<(), WriterError>,
+    pace: &mut impl Pace,
 ) -> Result<(Chain, Book), WriterError> {
     let mut i = 0_usize;
     let mut in_chunk = REPLAY_CHUNK;
     while let Some(r) = records.get(i) {
         if in_chunk >= REPLAY_CHUNK {
-            pace(Op::ReplayChunk).await?;
+            pace.pace(Op::ReplayChunk).await?;
             in_chunk = 0;
         }
         if matches!(r.body, Body::Snapshot { format, .. } if format == snapshot::FORMAT) {
-            pace(Op::Decode).await?;
+            pace.pace(Op::Decode).await?;
             in_chunk = REPLAY_CHUNK;
         }
         let rest = records.get(i.saturating_add(1)..).unwrap_or_default();
@@ -352,12 +371,20 @@ fn request_of(book: &Book, r: &Record) -> Result<(Request, Option<Price>), Write
 
 #[cfg(test)]
 mod tests {
-    use super::replay;
+    use super::{Pace, replay};
     use crate::book::{Book, Tx};
     use crate::writer::Request;
     use fbx_core::engine::{Place, Reply, TimeInForce};
     use fbx_core::{AccountId, Lots, Price, Side};
     use fbx_journal::{Body, Chain, Generation, Record, RecordedOutcome, UtcMicros};
+
+    struct Free;
+
+    impl Pace for Free {
+        async fn pace(&mut self, _op: fbx_budget::Op) -> Result<(), crate::error::WriterError> {
+            Ok(())
+        }
+    }
 
     fn no_trade_journal(with_order: bool) -> Vec<Record> {
         let time = UtcMicros::new(1_793_836_800_000_000);
@@ -410,7 +437,7 @@ mod tests {
     #[tokio::test]
     async fn a_nonempty_batch_cannot_replay_a_no_trade_with_its_curve_removed() {
         let mut records = no_trade_journal(true);
-        replay(&records, async |_op| Ok(()))
+        replay(&records, &mut Free)
             .await
             .expect("the original journal replays");
         let outcome = records
@@ -426,7 +453,7 @@ mod tests {
             .to_line()
             .expect("the altered outcome is valid in isolation");
         assert!(
-            replay(&records, async |_op| Ok(()))
+            replay(&records, &mut Free)
                 .await
                 .expect_err("the sealed batch has a curve")
                 .is_replay()
@@ -443,7 +470,7 @@ mod tests {
         assert!(
             matches!(&outcome.body, Body::Outcome { outcome: RecordedOutcome::NoTrade, curves, .. } if curves.is_empty())
         );
-        replay(&records, async |_op| Ok(()))
+        replay(&records, &mut Free)
             .await
             .expect("the empty batch replays");
     }

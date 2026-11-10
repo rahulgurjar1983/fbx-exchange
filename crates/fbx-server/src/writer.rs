@@ -11,7 +11,7 @@ use fbx_journal::{
 
 use crate::book::{Book, Final, Resume, Settled, Tx};
 use crate::error::WriterError;
-use crate::replay::replay;
+use crate::replay::{Lease, replay};
 use crate::snapshot;
 
 /// The version of the market rules this writer seals and clears under.
@@ -180,12 +180,7 @@ impl Writer {
                 book.launched(launch.time);
                 (None, chain, book)
             } else {
-                let (chain, book) = replay(&records, async |op| {
-                    check(&mut db, Threshold::Unit).await?;
-                    db.note(op);
-                    Ok(())
-                })
-                .await?;
+                let (chain, book) = replay(&records, &mut Lease(&mut db)).await?;
                 (None, chain, book)
             }
         };
