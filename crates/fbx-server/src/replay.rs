@@ -474,7 +474,7 @@ mod tests {
         let err = replay_after(
             recovered.clone(),
             book(),
-            &[back.clone()],
+            std::slice::from_ref(&back),
             &mut Free,
             before_the_snapshot,
         )
