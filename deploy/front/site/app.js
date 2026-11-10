@@ -479,6 +479,7 @@
     renderTrading();
     say("");
     await refresh();
+    await readKeys(false);
     schedule();
   }
 
@@ -526,6 +527,14 @@
       el("h3", { text: "Open orders" }),
       el("table", { "aria-label": "Open orders" }, el("thead", {}, el("tr", {}, ...["Order", "Seq", "Side", "Price", "Size", "Time in force", "Batch", "Queued", "Fee reserve", ""].map((h) => el("th", { text: h })))), el("tbody", { id: "orders" })),
       el("button", { type: "button", text: "Cancel all", on: { click: () => once(cancelAll) } }),
+      el("h3", { text: "API keys" }),
+      form(() => once(createKey),
+        el("p", {}, el("label", { for: "scope", text: "Scope" }), el("select", { id: "scope", name: "scope" }, el("option", { value: "read", text: "read" }), el("option", { value: "trade", text: "trade" }))),
+        field("Address ranges (optional, comma-separated)", "ranges", "text", { autocomplete: "off" }),
+        el("button", { type: "submit", text: "Create key" })),
+      el("div", { id: "new-key" }),
+      el("button", { type: "button", text: "Refresh keys", on: { click: () => once(() => readKeys(false)) } }),
+      el("table", { "aria-label": "API keys" }, el("thead", {}, el("tr", {}, ...["Key", "Scope", "State", "Ranges", "Addresses", ""].map((h) => el("th", { text: h })))), el("tbody", { id: "keys" })),
       el("h3", { text: "History" }),
       el("ul", { "aria-label": "History", id: "history" }),
       el("button", { type: "button", text: "Sign out", on: { click: signOut } }));
@@ -757,6 +766,90 @@
     }
     if (r.status === 503 && r.data && r.data.code === "records_unavailable_pending") return null;
     return r;
+  }
+
+  const KEY_ID = /^[0-9a-f]{32}$/;
+
+  async function readKeys(keepNew) {
+    const mine = s;
+    if (!keepNew) document.getElementById("new-key")?.replaceChildren();
+    let r;
+    try {
+      r = await request("GET", "/v1/keys");
+    } catch (e) {
+      if (s === mine) say("the keys could not be read; refresh to try again");
+      return;
+    }
+    if (s !== mine || !handleRead(r)) return;
+    renderKeys(Array.isArray(r.data && r.data.keys) ? r.data.keys : []);
+  }
+
+  function renderKeys(keys) {
+    const body = document.getElementById("keys");
+    if (!body) return;
+    body.replaceChildren(...keys.filter((k) => KEY_ID.test(k.id)).map((k) => {
+      const addresses = Array.isArray(k.addresses) ? k.addresses.map(String) : [];
+      const ranges = Array.isArray(k.ranges) ? k.ranges.map(String) : [];
+      const buttons = [];
+      if (k.state === "suspended") buttons.push(el("button", { type: "button", text: "Confirm", on: { click: () => once(() => keyAction("POST", `/v1/keys/${k.id}/confirm`, "key confirmed")) } }));
+      if (addresses.length) buttons.push(el("button", { type: "button", text: "Clear addresses", on: { click: () => once(() => keyAction("DELETE", `/v1/keys/${k.id}/addresses`, "addresses cleared")) } }));
+      if (k.state !== "revoked") buttons.push(el("button", { type: "button", text: "Revoke", on: { click: () => once(() => keyAction("DELETE", `/v1/keys/${k.id}`, "key revoked")) } }));
+      return el("tr", {},
+        el("td", { text: k.id }),
+        el("td", { text: String(k.scope) }),
+        el("td", { "aria-label": "State", text: String(k.state) }),
+        el("td", { text: ranges.length ? ranges.join(", ") : "any" }),
+        el("td", { "aria-label": "Addresses", text: addresses.length ? addresses.join(", ") : "none" }),
+        el("td", {}, ...buttons));
+    }));
+  }
+
+  async function createKey() {
+    const scope = value("scope");
+    const raw = value("ranges").trim();
+    const ranges = raw ? raw.split(",").map((r) => r.trim()).filter(Boolean) : [];
+    let r;
+    try {
+      r = await write("POST", "/v1/keys", { scope, ranges });
+    } catch (e) {
+      say("outcome unknown: revoke any key you do not recognise and create it again");
+      await readKeys(false);
+      return;
+    }
+    if (r.status === 200 && r.data && KEY_ID.test(r.data.id) && /^[0-9a-f]{64}$/.test(r.data.secret)) {
+      document.getElementById("new-key")?.replaceChildren(
+        el("p", { text: "this is shown once; store it now" }),
+        el("dl", {},
+          el("dt", { text: "Key id" }), el("dd", { "aria-label": "Key id", text: r.data.id }),
+          el("dt", { text: "Key secret" }), el("dd", { "aria-label": "Key secret", text: r.data.secret })));
+      say("key created");
+      await readKeys(true);
+      return;
+    }
+    if (r.status === 403 && r.data && r.data.code === "environment") return say("keys are not offered here yet");
+    return afterWriteError(r);
+  }
+
+  async function keyAction(method, path, done) {
+    let r;
+    try {
+      r = await write(method, path);
+    } catch (e) {
+      say("outcome unknown: the list shows what happened");
+      await readKeys(false);
+      return;
+    }
+    if (r.status === 200) {
+      say(done);
+      await readKeys(false);
+      return;
+    }
+    if (r.status === 409 && r.data && r.data.code === "state") {
+      say("that key is not suspended");
+      await readKeys(false);
+      return;
+    }
+    afterWriteError(r);
   }
 
   function afterWriteError(r) {
