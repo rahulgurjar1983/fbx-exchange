@@ -449,18 +449,24 @@ async fn check_records(args: &[&str]) -> Result<ExitCode, String> {
         Ok(p) => p,
         Err(e) => return setup(e),
     };
-    let store = SegmentStore::new(s3_client(path_style, INSTALL_LEASE).await, &bucket);
+    let store = SegmentStore::new(s3_client(path_style, INSTALL_LEASE).await, &bucket)
+        .with_body_limit(bucket_attempt(INSTALL_LEASE));
     let segments = match store.list().await {
         Ok(s) => s,
         Err(e) => return setup(format!("bucket {bucket}: {e}")),
     };
-    let Some(launch) = segments
-        .keys()
-        .find(|k| k.first() == 1)
-        .map(|k| k.generation())
-    else {
-        println!("no launch segment");
-        return Ok(ExitCode::FAILURE);
+    let launches: Vec<_> = segments.keys().filter(|k| k.first() == 1).collect();
+    let launch = match launches.as_slice() {
+        [one] => one.generation(),
+        [] => {
+            println!("no launch segment");
+            return Ok(ExitCode::FAILURE);
+        }
+        several => {
+            let names: Vec<String> = several.iter().map(ToString::to_string).collect();
+            println!("several launch segments: {}", names.join(" "));
+            return Ok(ExitCode::FAILURE);
+        }
     };
     let w = walk(&segments, Checkpoint::before_launch(launch));
     println!(
@@ -478,6 +484,9 @@ async fn check_records(args: &[&str]) -> Result<ExitCode, String> {
         Stop::BadBranch(generation) => format!("bad branch {:032x}", generation.get()),
     };
     println!("stop: {stop}");
+    for key in &w.unreached {
+        println!("not on the chain: {key}");
+    }
     if w.ambiguous {
         println!("ambiguous: several recoveries branch at one point and none names the others");
     }
@@ -493,11 +502,13 @@ async fn check_records(args: &[&str]) -> Result<ExitCode, String> {
             println!("at {at}: not in the archive");
         }
     }
-    Ok(if w.stop == Stop::End && !w.ambiguous && found {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    })
+    Ok(
+        if w.stop == Stop::End && !w.ambiguous && w.unreached.is_empty() && found {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        },
+    )
 }
 
 enum KeyCommand {
