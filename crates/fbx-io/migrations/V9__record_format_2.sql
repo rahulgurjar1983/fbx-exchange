@@ -100,13 +100,13 @@ BEGIN
                     RAISE EXCEPTION 'chain break at %: a % must start a new generation from the tail', s, k
                         USING ERRCODE = 'FB003';
                 END IF;
+                IF EXISTS (SELECT 1 FROM public.journal WHERE generation = g) THEN
+                    RAISE EXCEPTION 'chain break at %: a %''s generation is already used', s, k
+                        USING ERRCODE = 'FB003';
+                END IF;
                 IF k = 'format_upgrade' THEN
                     IF f <> '2' OR tail_fmt <> '1' THEN
                         RAISE EXCEPTION 'chain break at %: a format_upgrade moves a format-1 journal to format 2', s
-                            USING ERRCODE = 'FB003';
-                    END IF;
-                    IF EXISTS (SELECT 1 FROM public.journal WHERE generation = g) THEN
-                        RAISE EXCEPTION 'chain break at %: a format_upgrade''s generation is already used', s
                             USING ERRCODE = 'FB003';
                     END IF;
                 ELSIF f IS DISTINCT FROM tail_fmt THEN

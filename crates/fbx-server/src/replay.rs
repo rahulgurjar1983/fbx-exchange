@@ -94,10 +94,14 @@ pub(crate) async fn replay_after(
     let mut in_chunk = REPLAY_CHUNK;
     let mut used: BTreeSet<Generation> = BTreeSet::from([chain.head().position.generation()]);
     while let Some(r) = records.get(i) {
-        if matches!(r.body, Body::FormatUpgrade { .. }) && used.contains(&r.position.generation()) {
+        let starts = matches!(
+            r.body,
+            Body::FormatUpgrade { .. } | Body::RegionLossRecovery { .. }
+        );
+        if starts && used.contains(&r.position.generation()) {
             return Err(WriterError::replay(
                 r.position,
-                "an upgrade into a generation the journal already used",
+                "a new generation the journal already used",
             ));
         }
         if in_chunk >= REPLAY_CHUNK {
