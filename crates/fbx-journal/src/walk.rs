@@ -276,9 +276,11 @@ pub fn walk(segments: &BTreeMap<SegmentKey, Vec<u8>>, from: Checkpoint) -> Walk 
     walk_with(segments, from, None)
 }
 
-/// Walks as [`walk`] does from a checkpoint whose record is of `format`, for a caller that
-/// trusts a checkpoint whose own segment may be missing: [`walk`] reads the format from that
-/// record and, without it, cannot hold the first records after the checkpoint to it.
+/// Walks as [`walk`] does from a checkpoint whose record is of `format`.
+///
+/// For a caller that trusts a checkpoint whose own segment may be missing: [`walk`] reads the
+/// format from that record and, without it, cannot hold the first records after the checkpoint
+/// to it.
 #[must_use]
 pub fn walk_from(
     segments: &BTreeMap<SegmentKey, Vec<u8>>,
