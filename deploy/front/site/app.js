@@ -808,14 +808,17 @@
     const scope = value("scope");
     const raw = value("ranges").trim();
     const ranges = raw ? raw.split(",").map((r) => r.trim()).filter(Boolean) : [];
+    const mine = s;
     let r;
     try {
       r = await write("POST", "/v1/keys", { scope, ranges });
     } catch (e) {
+      if (s !== mine) return;
       say("outcome unknown: revoke any key you do not recognise and create it again");
       await readKeys(false);
       return;
     }
+    if (s !== mine) return;
     if (r.status === 200 && r.data && KEY_ID.test(r.data.id) && /^[0-9a-f]{64}$/.test(r.data.secret)) {
       document.getElementById("new-key")?.replaceChildren(
         el("p", { text: "this is shown once; store it now" }),
@@ -831,14 +834,17 @@
   }
 
   async function keyAction(method, path, done) {
+    const mine = s;
     let r;
     try {
       r = await write(method, path);
     } catch (e) {
+      if (s !== mine) return;
       say("outcome unknown: the list shows what happened");
       await readKeys(false);
       return;
     }
+    if (s !== mine) return;
     if (r.status === 200) {
       say(done);
       await readKeys(false);
