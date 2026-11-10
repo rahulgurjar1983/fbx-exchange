@@ -8,14 +8,16 @@ use aws_sdk_s3::types::{
     DefaultRetention, ObjectLockConfiguration, ObjectLockEnabled, ObjectLockRetentionMode,
     ObjectLockRule,
 };
-use fbx_core::engine::{Place, Reject, Reply, TimeInForce, USDT_FAUCET_MICROS};
+use ed25519_dalek::{Signer, SigningKey};
+use fbx_core::engine::{BTC_FAUCET_SATS, Place, Reject, Reply, TimeInForce, USDT_FAUCET_MICROS};
 use fbx_core::{AccountId, Lots, OrderId, Price, Rotation, Side};
 use fbx_io::{JournalDb, SegmentStore, install};
 use fbx_journal::{
-    Asset, Body, Chain, Checkpoint, Custody, CustodyBalance, Generation, OperatorKey, Position,
-    Rail, RecordFormat, SealedState, SkipReason, UtcMicros, walk,
+    AdjustReason, Asset, Body, Chain, Checkpoint, Custody, CustodyBalance, CustodyEvent,
+    Generation, Ledger, OperatorKey, OperatorSignature, Position, Rail, Record, RecordFormat,
+    SealedState, SkipReason, UtcMicros, ledger_id, walk,
 };
-use fbx_server::{Request, Resume, SNAPSHOT_FORMAT, Writer};
+use fbx_server::{Request, Resume, SNAPSHOT_FORMAT, Writer, WriterError};
 use fbx_test_db::Dropped;
 use rand::Rng;
 use tokio_postgres::{Client, NoTls};
@@ -2936,4 +2938,381 @@ async fn an_upgrade_between_a_seal_and_its_outcome_replays_and_the_outcome_names
     .await
     .expect("the journal replays from its launch through the upgrade");
     assert_eq!(replayed.engine().funds(A).btc_available, 10_050_000);
+}
+
+const OPERATOR_SECRETS: [&str; 2] = [
+    "14fccbaaa7255c078b5b5e2f9a5ec60c07203b626d43ca0f45b981142b9b00d8",
+    "490f5dbe7691ae36109623d12506fbbd4582b1603ac948d012cd15dbac16104d",
+];
+
+fn signing_key(secret: &str) -> SigningKey {
+    let bytes: Vec<u8> = (0..secret.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&secret[i..i + 2], 16).expect("hex"))
+        .collect();
+    SigningKey::from_bytes(&bytes.try_into().expect("32 bytes"))
+}
+
+fn operators() -> [SigningKey; 2] {
+    let mut keys = OPERATOR_SECRETS.map(signing_key);
+    keys.sort_by_key(|k| k.verifying_key().to_bytes());
+    keys
+}
+
+fn operator_key(key: &SigningKey) -> OperatorKey {
+    OperatorKey::from_bytes(key.verifying_key().to_bytes())
+}
+
+fn signed_custody(rails: Vec<Rail>) -> Custody {
+    let [a, b] = operators();
+    Custody::new(rails, [operator_key(&a), operator_key(&b)]).expect("custody terms")
+}
+
+fn regtest() -> Vec<Rail> {
+    vec![Rail {
+        id: "BTC/bitcoin-regtest".to_owned(),
+        minimum: 10_000,
+        token: None,
+    }]
+}
+
+fn signed_by(
+    keys: &[SigningKey; 2],
+    asset: Asset,
+    amount: i128,
+    reason: AdjustReason,
+    nonce: u128,
+) -> CustodyEvent {
+    let unsigned = CustodyEvent::HouseAdjusted {
+        asset,
+        amount,
+        reason,
+        nonce,
+        evidence: "the house's test funds".to_owned(),
+        operators: [OperatorSignature {
+            operator: OperatorKey::from_bytes([0; 32]),
+            signature: [0; 64],
+        }; 2],
+    };
+    let message = unsigned.signed_message().expect("a house_adjusted");
+    let mut signatures = keys.each_ref().map(|k| OperatorSignature {
+        operator: operator_key(k),
+        signature: k.sign(&message).to_bytes(),
+    });
+    signatures.sort_by_key(|s| s.operator);
+    let CustodyEvent::HouseAdjusted {
+        asset,
+        amount,
+        reason,
+        nonce,
+        evidence,
+        ..
+    } = unsigned
+    else {
+        unreachable!("built above")
+    };
+    CustodyEvent::HouseAdjusted {
+        asset,
+        amount,
+        reason,
+        nonce,
+        evidence,
+        operators: signatures,
+    }
+}
+
+fn adjustment(asset: Asset, amount: i128, reason: AdjustReason, nonce: u128) -> CustodyEvent {
+    signed_by(&operators(), asset, amount, reason, nonce)
+}
+
+async fn adjust(w: &mut Writer, event: CustodyEvent) -> Result<Position, WriterError> {
+    w.adjust_house(event, UtcMicros::new(T0 + 1_000)).await
+}
+
+fn btc_faucet() -> i128 {
+    i128::from(BTC_FAUCET_SATS)
+}
+
+fn usdt_faucet() -> i128 {
+    i128::try_from(USDT_FAUCET_MICROS).expect("in range")
+}
+
+impl World {
+    async fn start_format_2_with(
+        &self,
+        holder: &str,
+        custody: Custody,
+    ) -> Result<Writer, WriterError> {
+        let db = JournalDb::connect(&self.writer_url, holder, LEASE)
+            .await
+            .expect("the lease is free");
+        Writer::start_format_2(
+            db,
+            self.store.clone(),
+            G2,
+            UtcMicros::new(T0 + 100_000_000),
+            TEST_CLOCK_ERROR_NS,
+            custody,
+        )
+        .await
+    }
+}
+
+fn house(asset: Asset) -> AccountId {
+    ledger_id(Ledger::House, asset)
+}
+
+fn house_balance(asset: Asset, available: i128) -> Body {
+    Body::CustodyBalance(CustodyBalance {
+        asset,
+        available,
+        held: 0,
+        reserved: 0,
+        book: false,
+    })
+}
+
+fn new_records(all: &[Record], from: usize) -> Vec<(Option<AccountId>, Body)> {
+    all[from..]
+        .iter()
+        .map(|r| (r.account, r.body.clone()))
+        .collect()
+}
+
+#[tokio::test]
+async fn under_format_2_the_faucet_draws_on_the_house_and_an_empty_house_answers_faucet_empty() {
+    let w = world().await;
+    let mut writer = w
+        .start_format_2_with("a", signed_custody(vec![]))
+        .await
+        .expect("a format-2 launch with no rails");
+    handle(&mut writer, Request::OpenAccount(A)).await;
+    let before = writer.records().await.expect("records").len();
+    assert_eq!(
+        handle(&mut writer, Request::Faucet(A, 0)).await,
+        Reply::Rejected(Reject::FaucetEmpty)
+    );
+    assert_eq!(
+        writer.records().await.expect("records").len(),
+        before,
+        "an empty house writes nothing"
+    );
+    for (asset, amount, nonce) in [
+        (Asset::Btc, btc_faucet(), 1),
+        (Asset::Usdt, usdt_faucet(), 2),
+    ] {
+        let at = writer.records().await.expect("records").len();
+        adjust(
+            &mut writer,
+            adjustment(asset, amount, AdjustReason::Seed, nonce),
+        )
+        .await
+        .expect("a seed in a journal with no rails");
+        let records = writer.records().await.expect("records");
+        let written = new_records(&records, at);
+        assert_eq!(written.len(), 2, "the adjustment and the house's balance");
+        assert!(matches!(
+            &written[0],
+            (account, Body::Custody(CustodyEvent::HouseAdjusted { .. })) if *account == Some(house(asset))
+        ));
+        assert_eq!(
+            written[1],
+            (Some(house(asset)), house_balance(asset, amount))
+        );
+    }
+    let at = writer.records().await.expect("records").len();
+    assert_eq!(
+        handle(&mut writer, Request::Faucet(A, 0)).await,
+        Reply::Done
+    );
+    let records = writer.records().await.expect("records");
+    let written = new_records(&records, at);
+    assert_eq!(
+        written.len(),
+        5,
+        "the credit, two user balances, two house balances"
+    );
+    assert!(matches!(written[0], (Some(A), Body::FaucetCredit { .. })));
+    assert_eq!(
+        written[3],
+        (Some(house(Asset::Btc)), house_balance(Asset::Btc, 0))
+    );
+    assert_eq!(
+        written[4],
+        (Some(house(Asset::Usdt)), house_balance(Asset::Usdt, 0))
+    );
+    handle(&mut writer, Request::OpenAccount(B)).await;
+    assert_eq!(
+        handle(&mut writer, Request::Faucet(B, 0)).await,
+        Reply::Rejected(Reject::FaucetEmpty),
+        "the house is down by exactly the first claim"
+    );
+    let funds = writer.engine().funds(A);
+    let count = writer.records().await.expect("records").len();
+    drop(writer);
+    tokio::time::sleep(PAST_LEASE).await;
+    let again = w
+        .start_format_2_with("b", signed_custody(vec![]))
+        .await
+        .expect("the journal replays");
+    assert_eq!(again.engine().funds(A), funds);
+    assert_eq!(again.records().await.expect("records").len(), count);
+}
+
+#[tokio::test]
+async fn a_house_adjustment_needs_both_operators_on_a_new_nonce_and_a_sign_its_reason_allows() {
+    let w = world().await;
+    let mut writer = w
+        .start_format_2_with("a", signed_custody(regtest()))
+        .await
+        .expect("a format-2 launch");
+    let stranger = signing_key(&"7".repeat(64));
+    let [first, _] = operators();
+    let tampered = match signed_by(&operators(), Asset::Btc, 5, AdjustReason::Gain, 9) {
+        CustodyEvent::HouseAdjusted {
+            asset,
+            amount,
+            reason,
+            nonce,
+            operators,
+            ..
+        } => CustodyEvent::HouseAdjusted {
+            asset,
+            amount,
+            reason,
+            nonce,
+            evidence: "changed after signing".to_owned(),
+            operators,
+        },
+        other => panic!("{other:?}"),
+    };
+    let before = writer.records().await.expect("records").len();
+    for (name, request) in [
+        (
+            "a seed in a journal with rails",
+            adjustment(Asset::Btc, 5, AdjustReason::Seed, 1),
+        ),
+        (
+            "a gain below zero",
+            adjustment(Asset::Btc, -5, AdjustReason::Gain, 2),
+        ),
+        (
+            "a loss above zero",
+            adjustment(Asset::Btc, 5, AdjustReason::Loss, 3),
+        ),
+        (
+            "a key not the generation's",
+            signed_by(&[first, stranger], Asset::Btc, 5, AdjustReason::Gain, 4),
+        ),
+        ("a body changed after signing", tampered),
+    ] {
+        let refused = adjust(&mut writer, request).await.expect_err(name);
+        assert!(refused.is_refused(), "{name}: {refused:?}");
+    }
+    assert_eq!(
+        writer.records().await.expect("records").len(),
+        before,
+        "a refused adjustment writes nothing"
+    );
+    adjust(
+        &mut writer,
+        adjustment(Asset::Btc, 5, AdjustReason::Gain, 6),
+    )
+    .await
+    .expect("the writer runs on after a refusal");
+    let reused = adjust(
+        &mut writer,
+        adjustment(Asset::Btc, 7, AdjustReason::Gain, 6),
+    )
+    .await
+    .expect_err("a nonce used before");
+    assert!(reused.is_refused(), "{reused:?}");
+    adjust(
+        &mut writer,
+        adjustment(Asset::Btc, -5, AdjustReason::Loss, 7),
+    )
+    .await
+    .expect("a loss");
+    let records = writer.records().await.expect("records");
+    assert_eq!(
+        records.last().map(|r| (r.account, r.body.clone())),
+        Some((Some(house(Asset::Btc)), house_balance(Asset::Btc, 0)))
+    );
+    let count = records.len();
+    drop(writer);
+    tokio::time::sleep(PAST_LEASE).await;
+    let again = w
+        .start_format_2_with("b", signed_custody(regtest()))
+        .await
+        .expect("the adjustments replay");
+    assert_eq!(again.records().await.expect("records").len(), count);
+}
+
+#[tokio::test]
+async fn after_the_upgrade_the_house_starts_empty_and_format_1_money_is_the_baseline() {
+    let w = world().await;
+    let mut first = w.start("a").await;
+    handle(&mut first, Request::OpenAccount(A)).await;
+    handle(&mut first, Request::Faucet(A, 0)).await;
+    accepted(&mut first, place(A, 1, Side::Buy, 10_000_000, 2)).await;
+    drop(first);
+    tokio::time::sleep(PAST_LEASE).await;
+    let mut upgraded = w
+        .start_format_2_with("b", signed_custody(regtest()))
+        .await
+        .expect("the upgrade");
+    handle(&mut upgraded, Request::OpenAccount(B)).await;
+    assert_eq!(
+        handle(&mut upgraded, Request::Faucet(B, 0)).await,
+        Reply::Rejected(Reject::FaucetEmpty),
+        "format 1's faucet money is not the house's"
+    );
+    for (asset, amount, nonce) in [
+        (Asset::Btc, btc_faucet(), 1),
+        (Asset::Usdt, usdt_faucet(), 2),
+    ] {
+        adjust(
+            &mut upgraded,
+            adjustment(asset, amount, AdjustReason::Gain, nonce),
+        )
+        .await
+        .expect("a gain");
+    }
+    assert_eq!(
+        handle(&mut upgraded, Request::Faucet(B, 0)).await,
+        Reply::Done
+    );
+    accepted(&mut upgraded, place(B, 1, Side::Sell, 10_000_000, 1)).await;
+    let funds = (upgraded.engine().funds(A), upgraded.engine().funds(B));
+    drop(upgraded);
+    tokio::time::sleep(PAST_LEASE).await;
+    let again = w
+        .start_format_2_with("c", signed_custody(regtest()))
+        .await
+        .expect("the upgraded journal replays, conserving every asset");
+    assert_eq!((again.engine().funds(A), again.engine().funds(B)), funds);
+}
+
+#[tokio::test]
+async fn the_upgrade_is_refused_while_an_account_holds_a_ledger_id() {
+    let w = world().await;
+    let mut first = w.start("a").await;
+    let ledger = ledger_id(Ledger::House, Asset::Btc);
+    handle(&mut first, Request::OpenAccount(ledger)).await;
+    let before = first.records().await.expect("records").len();
+    drop(first);
+    tokio::time::sleep(PAST_LEASE).await;
+    assert!(
+        w.start_format_2_with("b", signed_custody(regtest()))
+            .await
+            .is_err(),
+        "no upgrade while a format-1 account holds a ledger id"
+    );
+    tokio::time::sleep(PAST_LEASE).await;
+    let again = w.start("c").await;
+    assert_eq!(
+        again.records().await.expect("records").len(),
+        before,
+        "nothing was written"
+    );
 }
