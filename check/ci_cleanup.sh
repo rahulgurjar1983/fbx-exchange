@@ -25,7 +25,7 @@ count=0
 if [ -n "$envs" ]; then
   mapfile -t ids <<<"$envs"
   count=${#ids[@]}
-  timeout 60 docker rm -f "${ids[@]}" >/dev/null || { echo "could not remove a test environment's database" >&2; exit 1; }
+  timeout 60 docker rm -f -v "${ids[@]}" >/dev/null || { echo "could not remove a test environment's database" >&2; exit 1; }
 fi
 
 pkill -u "$(id -u)" -f "minio server /dev/shm/minio-data" || true
