@@ -54,6 +54,7 @@
       interval: 1000,
       polling: false,
       writing: false,
+      leaving: false,
     };
   }
 
@@ -120,14 +121,27 @@
   const price = (ticks) => point(String(ticks), 2);
   const size = (lots) => point((BigInt(lots) * 10000n).toString(), 8);
 
-  async function request(method, path, body, headers) {
+  const dropped = () => new Promise(() => {});
+
+  async function request(method, path, body, headers, leave) {
+    const mine = s;
+    const live = () => s === mine && s.leaving === (leave || false);
+    if (!live()) return dropped();
     const init = { method, credentials: "same-origin", cache: "no-store", redirect: "error", signal: AbortSignal.timeout(15000), headers: { Accept: "application/json", ...(headers || {}) } };
     if (body !== undefined) {
       init.headers["Content-Type"] = "application/json";
       init.body = JSON.stringify(body);
     }
-    const r = await fetch(path, init);
-    const text = await r.text();
+    let r;
+    let text;
+    try {
+      r = await fetch(path, init);
+      text = await r.text();
+    } catch (e) {
+      if (!live()) return dropped();
+      throw e;
+    }
+    if (!live()) return dropped();
     let data = null;
     try {
       data = text ? JSON.parse(text) : null;
@@ -137,7 +151,7 @@
     return { status: r.status, data };
   }
 
-  const kratos = (method, path, body) => request(method, `/auth${path}`, body);
+  const kratos = (method, path, body, leave) => request(method, `/auth${path}`, body, undefined, leave);
 
   function write(method, path, body) {
     return request(method, path, body, { "X-CSRF-Token": s.csrf || "" });
@@ -181,12 +195,13 @@
   }
 
   function form(onSubmit, ...children) {
-    return el("form", { on: { submit: (e) => { e.preventDefault(); onSubmit(); } } }, ...children);
+    return el("form", { on: { submit: (e) => { e.preventDefault(); if (!s.leaving) onSubmit(); } } }, ...children);
   }
 
   const value = (id) => document.getElementById(id).value;
 
   async function once(fn) {
+    if (s.leaving) return;
     if (s.writing) {
       say("wait for your last request's answer");
       return;
@@ -474,6 +489,7 @@
 
   function schedule() {
     stop();
+    if (s.leaving) return;
     s.timer = setTimeout(async () => {
       await refresh();
       if (s.timer !== null) schedule();
@@ -789,10 +805,13 @@
   }
 
   async function signOut() {
+    stop();
+    const attempt = {};
+    s.leaving = attempt;
     try {
-      const start = await kratos("GET", "/self-service/logout/browser");
+      const start = await kratos("GET", "/self-service/logout/browser", undefined, attempt);
       if (start.status !== 200 || !start.data || typeof start.data.logout_token !== "string") throw new Error("logout");
-      const end = await kratos("GET", `/self-service/logout?token=${encodeURIComponent(start.data.logout_token)}`);
+      const end = await kratos("GET", `/self-service/logout?token=${encodeURIComponent(start.data.logout_token)}`, undefined, attempt);
       if (end.status !== 204 && end.status !== 200) throw new Error("logout");
     } catch (e) {
       sayWith("sign-out failed: your session may still be active", "Try again", signOut);

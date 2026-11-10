@@ -42,10 +42,34 @@ FORCE_IDS = """
     window.__consumed = 0;
     window.__gate = new Promise((done) => { window.__release = done; });
   };
+  window.__holdSend = null;
+  window.__sendHeld = 0;
+  window.__sendConsumed = 0;
+  window.__sendGate = null;
+  window.__releaseSend = () => {};
+  window.__holdSendKind = (kind) => {
+    window.__holdSend = kind;
+    window.__sendHeld = 0;
+    window.__sendConsumed = 0;
+    window.__sendGate = new Promise((done) => { window.__releaseSend = done; });
+  };
   window.fetch = async (...args) => {
     const url = String(args[0]);
     const method = ((args[1] && args[1].method) || "GET").toUpperCase();
-    const kind = url.includes("/v1/history") ? "history" : url.includes("/v1/session") ? "session" : method !== "GET" ? "write" : null;
+    const kind = url.includes("/v1/history") ? "history" : url.includes("/v1/session") ? "session" : url.includes("/self-service/logout/browser") ? "logout" : method !== "GET" ? "write" : null;
+    if (kind && window.__holdSend === kind) {
+      window.__holdSend = null;
+      window.__sendHeld += 1;
+      await window.__sendGate;
+      const sent = await realFetch(...args);
+      const read = sent.text.bind(sent);
+      sent.text = async () => {
+        const text = await read();
+        window.__sendConsumed += 1;
+        return text;
+      };
+      return sent;
+    }
     const gate = kind && window.__hold === kind ? window.__gate : null;
     const answer = await realFetch(...args);
     if (!gate) return answer;
@@ -738,13 +762,45 @@ def failures(run, email, password, secret, step):
         route.fetch()
         route.abort()
 
+    page.evaluate("window.__holdSendKind('history')")
+    until(page, "window.__sendHeld > 0")
     page.route(re.compile(r".*/auth/self-service/logout\?token=.*"), lose)
     page.get_by_role("button", name="Sign out").click()
     expect(status_line(page)).to_contain_text("sign-out failed: your session may still be active")
+    with page.expect_response(HISTORY) as late:
+        page.evaluate("window.__releaseSend()")
+    if late.value.status != 401:
+        fail(f"a read held across the lost sign-out was answered {late.value.status}, not 401: the session had not ended")
+    until(page, "window.__sendConsumed > 0")
+    page.evaluate("new Promise((done) => setTimeout(done, 0))")
+    expect(status_line(page)).to_have_text("sign-out failed: your session may still be active")
+    expect(page.get_by_role("button", name="Try again")).to_be_visible()
+    heading(page, "Trading")
+    before = len(run.requests)
+    page.get_by_role("button", name="Cancel all").click()
+    place(page, "buy", "100000.005", "0.0001")
+    page.evaluate("new Promise((done) => setTimeout(done, 0))")
+    expect(status_line(page)).to_have_text("sign-out failed: your session may still be active")
+    if any(r.url.startswith(BASE + "/v1/") for r in run.requests[before:]):
+        fail("a trading control clicked after a failed sign-out sent a request")
     page.unroute(re.compile(r".*/auth/self-service/logout\?token=.*"))
     page.reload()
     heading(page, "Sign in")
-    passed("a sign-out stopped before Kratos says it failed and the session stays; one whose answer was lost after Kratos ended the session says it failed, and a reload shows Sign in")
+
+    next_account(page)
+    page.evaluate("window.__holdSendKind('logout')")
+    page.get_by_role("button", name="Sign out").click()
+    until(page, "window.__sendHeld > 0")
+    page.get_by_role("button", name="Sign out").click()
+    heading(page, "Sign in")
+    expect(status_line(page)).to_have_text("signed out")
+    with page.expect_response(re.compile(r".*/auth/self-service/logout/browser$")):
+        page.evaluate("window.__releaseSend()")
+    until(page, "window.__sendConsumed > 0")
+    page.evaluate("new Promise((done) => setTimeout(done, 0))")
+    expect(status_line(page)).to_have_text("signed out")
+    heading(page, "Sign in")
+    passed("a sign-out stopped before Kratos says it failed and the session stays; one whose answer was lost after Kratos ended the session says it failed, a read in flight that comes back 401 changes nothing, a trading control sends nothing, and a reload shows Sign in; an earlier sign-out answered after a later one succeeded changes nothing")
     ctx.close()
     return step
 
