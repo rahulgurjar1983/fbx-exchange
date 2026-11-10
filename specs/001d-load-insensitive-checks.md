@@ -38,6 +38,7 @@ so a loaded runner's spawn alone could red them. `SystemClock::read_bound` sets 
 chronyc-fed clock holds each read to; the server keeps `CHRONY_READ_BOUND`. The two tests set a
 minute. A third test proves the setting is held: a stub read of 100 ms against a 10 ms bound is
 a fault, and load can only make that read slower.
+
 ## 4. The API's database bound (issue #81)
 
 Every database call a request makes is bounded by `LOOKUP_BOUND` (2.5 s). HTTP tests of other
