@@ -1536,7 +1536,9 @@ async fn every_request_is_answered_while_the_service_loop_is_wedged_in_the_bucke
 
 #[tokio::test]
 async fn a_read_waiting_when_records_go_out_is_refused_as_unavailable_not_pending() {
-    let s = server().await;
+    let mut p = parts().await;
+    p.lease = Duration::from_secs(15);
+    let s = serve_on(p, Arc::new(SystemClock::with_health(HEALTHY))).await;
     let a = trader(&s, A).await;
     s.parts.cut.cut();
     let write = s.call(&a, "POST", "/v1/orders", order(1, "buy", 9_900_000, 1));

@@ -10,7 +10,9 @@ use aws_sdk_s3::types::{
     DefaultRetention, ObjectLockConfiguration, ObjectLockEnabled, ObjectLockRetentionMode,
     ObjectLockRule,
 };
-use fbx_api::{Clock, ClockHealth, FixedFeed, ManualClock, Quote, Refusal, Service, ServiceConfig};
+use fbx_api::{
+    Clock, ClockHealth, Feed, FixedFeed, ManualClock, Quote, Refusal, Service, ServiceConfig,
+};
 use fbx_core::engine::{Place, Reply, TimeInForce};
 use fbx_core::{AccountId, Lots, Price, Side};
 use fbx_io::{JournalDb, SegmentStore, install};
@@ -1736,6 +1738,21 @@ async fn a_request_whose_seal_archive_stalls_past_5_seconds_is_refused_as_record
     );
 }
 
+/// Hands `request` to `service`, stepping and asking again while it answers `Opening`: a
+/// request that crosses a scheduled seal time is refused so the next batch takes it.
+async fn taken_once_open<C: Clock, F: Feed>(service: &mut Service<C, F>, request: Request) {
+    for _ in 0..20 {
+        match service.handle(request).await {
+            Err(Refusal::Opening) => service.step().await.expect("step"),
+            answer => {
+                answer.expect("taken once its batch is open");
+                return;
+            }
+        }
+    }
+    panic!("still opening after 20 tries");
+}
+
 #[tokio::test]
 async fn a_request_whose_seal_archive_outlasts_the_interval_waits_for_the_next_batch() {
     let w = world(true).await;
@@ -1790,8 +1807,9 @@ async fn a_request_whose_seal_archive_outlasts_the_interval_waits_for_the_next_b
         },
     );
     service.step().await.expect("step");
-    service.handle(Request::OpenAccount(A)).await.expect("open");
-    service.handle(Request::Faucet(A, 0)).await.expect("faucet");
+    for request in [Request::OpenAccount(A), Request::Faucet(A, 0)] {
+        taken_once_open(&mut service, request).await;
+    }
     service.step().await.expect("step");
     let crossed = service.next_seal().expect("a scheduled time").get();
     tokio::time::sleep(Duration::from_micros(
