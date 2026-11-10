@@ -231,6 +231,29 @@ mod tests {
     }
 
     #[test]
+    fn a_holding_beyond_2_64_stops_format_2_from_starting() {
+        let (engine, _) = started();
+        for reserved in [false, true] {
+            let mut state = engine.state();
+            let funds = &mut state
+                .accounts
+                .get_mut(&AccountId::new(7))
+                .expect("the account")
+                .funds;
+            let beyond = u128::from(u64::MAX).saturating_add(1);
+            if reserved {
+                funds.usdt_reserved = beyond;
+            } else {
+                funds.usdt_available = beyond;
+            }
+            let big = Engine::from_state(EngineConfig::spec1(), state);
+            let refused =
+                Ledgers::start(terms(), &big).expect_err("a holding format 2 cannot write");
+            assert!(refused.is_refused(), "reserved {reserved}: {refused:?}");
+        }
+    }
+
+    #[test]
     fn an_account_holding_a_ledger_id_stops_format_2_from_starting() {
         let mut engine = Engine::new(EngineConfig::spec1());
         let house = fbx_journal::ledger_id(fbx_journal::Ledger::House, Asset::Btc);
