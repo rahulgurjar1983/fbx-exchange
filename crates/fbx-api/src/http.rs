@@ -1339,7 +1339,14 @@ async fn markets(State(st): Shared) -> Response {
     if let Err(e) = st.gate() {
         return st.error(e);
     }
+    let listing = fbx_journal::format_1_listing();
     let body = json!({
+        "book_listed": {
+            "book": listing["book"],
+            "tick": listing["tick"],
+            "lot": listing["lot"],
+            "max_lots": listing["max_lots"],
+        },
         "market": "BTC/USDT",
         "tick": "0.01",
         "lot": "0.0001",
