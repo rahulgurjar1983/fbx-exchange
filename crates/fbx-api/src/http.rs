@@ -47,7 +47,6 @@ const WEDGED: Duration = fbx_budget::WEDGED;
 const ANSWER_WAIT: Duration = fbx_budget::ANSWER_WAIT;
 const SWEEP_EVERY: Duration = fbx_budget::ADDRESS_SWEEP_EVERY;
 const DAY_MICROS: u64 = 86_400_000_000;
-const LOOKUP_BOUND: Duration = fbx_budget::LOOKUP_BOUND;
 const KRATOS_BOUND: Duration = fbx_budget::KRATOS_BOUND;
 const SIGN_IN_BOUND: Duration = fbx_budget::SIGN_IN_BOUND;
 
@@ -98,6 +97,8 @@ pub struct AppConfig {
     /// Kratos sessions as a way to sign in on `/v1`, with `GET /v1/session`; `None` for keys
     /// alone.
     pub sessions: Option<SessionConfig>,
+    /// The bound on each database call a request makes: `LOOKUP_BOUND`.
+    pub lookup_bound: Duration,
 }
 
 /// The hop that appends the client's address to `X-Forwarded-For` (spec 1 part 2, "The client's
@@ -949,7 +950,7 @@ impl AppState {
             opening.store(true, std::sync::atomic::Ordering::SeqCst);
             return Err(opening_refusal());
         }
-        let found = bounded(STORE, self.keys.account_of(identity)).await?;
+        let found = self.bounded(STORE, self.keys.account_of(identity)).await?;
         if let Some((account, true)) = found {
             return Ok(account);
         }
@@ -1021,7 +1022,8 @@ impl AppState {
                 ),
             ));
         }
-        let key = bounded("the key store is unavailable", self.keys.find(id))
+        let key = self
+            .bounded("the key store is unavailable", self.keys.find(id))
             .await?
             .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "key", "unknown key"))?;
         let signed = signing::verify(
@@ -1040,11 +1042,12 @@ impl AppState {
                 format!("over {} requests a second", self.config.requests_per_second),
             ));
         }
-        let admitted = bounded(
-            "the key store is unavailable",
-            self.keys.admit(signed.key, signed.nonce),
-        )
-        .await?;
+        let admitted = self
+            .bounded(
+                "the key store is unavailable",
+                self.keys.admit(signed.key, signed.nonce),
+            )
+            .await?;
         if !admitted {
             return Err(ApiError::new(
                 StatusCode::UNAUTHORIZED,
@@ -1139,7 +1142,11 @@ async fn open_account(
     let identity = held.identity.as_str();
     let (account, open) = match found {
         Some(row) => row,
-        None => bounded(STORE, state.keys.account_for(identity)).await?,
+        None => {
+            state
+                .bounded(STORE, state.keys.account_for(identity))
+                .await?
+        }
     };
     if open {
         return Ok(account);
@@ -1159,7 +1166,7 @@ async fn open_account(
         }
         Err(Fail::Pending | Fail::Refused(_)) => return Err(opening_refusal()),
     }
-    bounded(STORE, state.keys.mark_open(identity)).await?;
+    state.bounded(STORE, state.keys.mark_open(identity)).await?;
     Ok(account)
 }
 
@@ -1375,14 +1382,15 @@ async fn session(State(st): Shared, ConnectInfo(peer): Peer, headers: HeaderMap)
 }
 
 async fn opened_at(st: &AppState, account: AccountId) -> Result<Value, ApiError> {
-    let row = bounded(
-        "the journal is unavailable",
-        st.journal
-            .query_opt(OPENED_SQL, &[&format!("{:032x}", account.get())]),
-    )
-    .await?
-    .filter(|row| row.get::<_, String>(2) == "account_opened")
-    .ok_or_else(|| ApiError::unavailable("the journal is unavailable"))?;
+    let row = st
+        .bounded(
+            "the journal is unavailable",
+            st.journal
+                .query_opt(OPENED_SQL, &[&format!("{:032x}", account.get())]),
+        )
+        .await?
+        .filter(|row| row.get::<_, String>(2) == "account_opened")
+        .ok_or_else(|| ApiError::unavailable("the journal is unavailable"))?;
     Ok(json!({
         "gen": signing::hex(&row.get::<_, Vec<u8>>(1)),
         "seq": row.get::<_, i64>(0),
@@ -1686,11 +1694,12 @@ async fn cancel_all(
 
 impl AppState {
     async fn remembered(&self, key: [u8; 16], ip: IpAddr) -> Result<(), ApiError> {
-        let remembered = bounded(
-            "the key store is unavailable",
-            self.keys.remember(key, address_unit(ip)),
-        )
-        .await?;
+        let remembered = self
+            .bounded(
+                "the key store is unavailable",
+                self.keys.remember(key, address_unit(ip)),
+            )
+            .await?;
         if remembered {
             Ok(())
         } else {
@@ -1736,7 +1745,9 @@ impl AppState {
         let account = self.page_account(headers, peer, Scope::Trade).await?;
         let none = || ApiError::new(StatusCode::NOT_FOUND, "not_found", "no such key");
         let key = key_id(id).ok_or_else(none)?;
-        let owner = bounded("the key store is unavailable", self.keys.owner(key)).await?;
+        let owner = self
+            .bounded("the key store is unavailable", self.keys.owner(key))
+            .await?;
         if owner != Some(account) {
             return Err(none());
         }
@@ -1805,7 +1816,10 @@ async fn keys_list(State(st): Shared, ConnectInfo(peer): Peer, headers: HeaderMa
         Ok(a) => a,
         Err(e) => return st.error(e),
     };
-    match bounded("the key store is unavailable", st.keys.list(account)).await {
+    match st
+        .bounded("the key store is unavailable", st.keys.list(account))
+        .await
+    {
         Ok(keys) => {
             let keys: Vec<Value> = keys
                 .iter()
@@ -1873,11 +1887,12 @@ async fn keys_make(
         Ok(f) => f,
         Err(e) => return st.error(e),
     };
-    match bounded(
-        "the key store is unavailable",
-        st.keys.create_active(account, scope, &ranges),
-    )
-    .await
+    match st
+        .bounded(
+            "the key store is unavailable",
+            st.keys.create_active(account, scope, &ranges),
+        )
+        .await
     {
         Ok((id, secret)) => {
             st.keys_answer(json!({"id": signing::hex(&id), "secret": signing::hex(&secret)}))
@@ -1899,7 +1914,10 @@ async fn key_revoke(
     if let Err(e) = st.gate() {
         return st.error(e);
     }
-    match bounded("the key store is unavailable", st.keys.revoke(key)).await {
+    match st
+        .bounded("the key store is unavailable", st.keys.revoke(key))
+        .await
+    {
         Ok(_) => st.keys_answer(json!({"done": true})),
         Err(e) => st.error(e),
     }
@@ -1918,11 +1936,12 @@ async fn key_confirm(
     if let Err(e) = st.gate() {
         return st.error(e);
     }
-    match bounded(
-        "the key store is unavailable",
-        st.keys.confirm(key, st.generation_id()),
-    )
-    .await
+    match st
+        .bounded(
+            "the key store is unavailable",
+            st.keys.confirm(key, st.generation_id()),
+        )
+        .await
     {
         Ok(true) => st.keys_answer(json!({"done": true})),
         Ok(false) => st.error(ApiError::new(
@@ -1947,7 +1966,10 @@ async fn key_addresses_clear(
     if let Err(e) = st.gate() {
         return st.error(e);
     }
-    match bounded("the key store is unavailable", st.keys.clear_addresses(key)).await {
+    match st
+        .bounded("the key store is unavailable", st.keys.clear_addresses(key))
+        .await
+    {
         Ok(()) => st.keys_answer(json!({"done": true})),
         Err(e) => st.error(e),
     }
@@ -2037,33 +2059,40 @@ fn query_number(q: &HashMap<String, String>, name: &str) -> Result<Option<u64>, 
     Ok(Some(n))
 }
 
-async fn bounded<T, E>(
-    what: &'static str,
-    call: impl Future<Output = Result<T, E>>,
-) -> Result<T, ApiError> {
-    tokio::time::timeout(LOOKUP_BOUND, call)
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .ok_or_else(|| ApiError::unavailable(what))
+impl AppState {
+    /// Runs one database call under the config's lookup bound, answering `what` as unavailable
+    /// if it fails or runs out.
+    async fn bounded<T, E>(
+        &self,
+        what: &'static str,
+        call: impl Future<Output = Result<T, E>>,
+    ) -> Result<T, ApiError> {
+        tokio::time::timeout(self.config.lookup_bound, call)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .ok_or_else(|| ApiError::unavailable(what))
+    }
 }
 
 async fn generation_at(st: &AppState, seq: i64) -> Result<Option<String>, ApiError> {
-    Ok(bounded(
-        "the journal is unavailable",
-        st.journal
-            .query_opt("SELECT generation FROM journal WHERE seq = $1", &[&seq]),
-    )
-    .await?
-    .map(|row| signing::hex(&row.get::<_, Vec<u8>>(0))))
+    Ok(st
+        .bounded(
+            "the journal is unavailable",
+            st.journal
+                .query_opt("SELECT generation FROM journal WHERE seq = $1", &[&seq]),
+        )
+        .await?
+        .map(|row| signing::hex(&row.get::<_, Vec<u8>>(0))))
 }
 
 async fn recovery_point(st: &AppState, seq: i64) -> Result<Option<Value>, ApiError> {
-    let row = bounded(
-        "the journal is unavailable",
-        st.journal.query_opt(RECOVERY_SQL, &[&seq]),
-    )
-    .await?;
+    let row = st
+        .bounded(
+            "the journal is unavailable",
+            st.journal.query_opt(RECOVERY_SQL, &[&seq]),
+        )
+        .await?;
     Ok(row
         .map(|r| json!({"gen": signing::hex(&r.get::<_, Vec<u8>>(1)), "seq": r.get::<_, i64>(0)})))
 }
@@ -2117,14 +2146,15 @@ async fn history_page(
             ),
         });
     }
-    let rows = bounded(
-        "the journal is unavailable",
-        st.journal.query(
-            HISTORY_SQL,
-            &[&from_seq, &last, &format!("{:032x}", account.get()), &limit],
-        ),
-    )
-    .await?;
+    let rows = st
+        .bounded(
+            "the journal is unavailable",
+            st.journal.query(
+                HISTORY_SQL,
+                &[&from_seq, &last, &format!("{:032x}", account.get()), &limit],
+            ),
+        )
+        .await?;
     let mut entries = Vec::with_capacity(rows.len());
     let mut after = None;
     for row in rows {
