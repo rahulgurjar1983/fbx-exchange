@@ -14,7 +14,9 @@ use fbx_api::{Clock, ClockHealth, FixedFeed, ManualClock, Quote, Refusal, Servic
 use fbx_core::engine::{Place, Reply, TimeInForce};
 use fbx_core::{AccountId, Lots, Price, Side};
 use fbx_io::{JournalDb, SegmentStore, install};
-use fbx_journal::{Body, Chain, Checkpoint, Generation, MAX_JSON_INT, SkipReason, UtcMicros};
+use fbx_journal::{
+    Body, Chain, Checkpoint, Generation, MAX_JSON_INT, RecordFormat, SkipReason, UtcMicros,
+};
 use fbx_server::{Request, Writer};
 use rand::RngExt;
 use tokio_postgres::{Client, NoTls};
@@ -882,6 +884,7 @@ async fn a_recovery_stamped_before_the_last_scheduled_time_resumes_after_it() {
     let (_, record) = Chain::recover(
         g2,
         Checkpoint::new(head, hash),
+        RecordFormat::One,
         Vec::new(),
         UtcMicros::new(T0 + 30 * SECOND),
     )
@@ -1557,6 +1560,7 @@ async fn a_recovery_stamped_ahead_of_the_restart_is_still_where_the_schedule_res
     let (_, record) = Chain::recover(
         g2,
         Checkpoint::new(head, hash),
+        RecordFormat::One,
         Vec::new(),
         UtcMicros::new(T0 + 150 * SECOND),
     )

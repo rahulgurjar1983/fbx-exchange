@@ -1,0 +1,434 @@
+//! Record format 2, Done-when step 1: the envelope and the move to format 2.
+
+use std::collections::BTreeMap;
+
+use fbx_core::AccountId;
+use fbx_journal::{
+    Body, Chain, Checkpoint, Custody, Generation, OperatorKey, Rail, Record, RecordFormat, Segment,
+    SegmentKey, Stop, UtcMicros, walk,
+};
+use serde_json::Value;
+
+struct Line {
+    line: String,
+    hash: String,
+}
+
+fn journals() -> Vec<Vec<Line>> {
+    let doc: Value = serde_json::from_str(include_str!("record_lines_format2.json"))
+        .expect("the format-2 vectors parse");
+    doc["journals"]
+        .as_array()
+        .expect("journals")
+        .iter()
+        .map(|j| {
+            j["lines"]
+                .as_array()
+                .expect("lines")
+                .iter()
+                .map(|l| Line {
+                    line: l["line"].as_str().expect("a line").to_owned(),
+                    hash: l["hash"].as_str().expect("a hash").to_owned(),
+                })
+                .collect()
+        })
+        .collect()
+}
+
+fn value(line: &str) -> Value {
+    serde_json::from_str(line).expect("JSON")
+}
+
+fn line_of(v: &Value) -> String {
+    serde_json::to_string(v).expect("encodes")
+}
+
+fn time_of(line: &str) -> UtcMicros {
+    Record::parse_line(line).expect("parses").time
+}
+
+fn custody_of(line: &str) -> Custody {
+    match Record::parse_line(line).expect("parses").body {
+        Body::FormatUpgrade { custody, .. }
+        | Body::Launch {
+            custody: Some(custody),
+            ..
+        } => custody,
+        other => panic!("no custody terms in {other:?}"),
+    }
+}
+
+fn generation_of(line: &str) -> Generation {
+    Record::parse_line(line)
+        .expect("parses")
+        .position
+        .generation()
+}
+
+#[test]
+fn the_envelope_lines_parse_re_encode_and_hash_as_published() {
+    let journals = journals();
+    let lines = journals[0][..3].iter().chain(journals[1][..2].iter());
+    for l in lines {
+        let record = Record::parse_line(&l.line).expect("a published line parses");
+        assert_eq!(record.to_line().expect("encodes"), l.line);
+        assert_eq!(record.hash().expect("hashes").to_string(), l.hash);
+    }
+    let upgrade = Record::parse_line(&journals[0][2].line).expect("parses");
+    assert_eq!(upgrade.format, RecordFormat::Two);
+    assert!(matches!(
+        upgrade.body,
+        Body::FormatUpgrade { from_format: 1, .. }
+    ));
+    let launch = Record::parse_line(&journals[0][0].line).expect("parses");
+    assert_eq!(launch.format, RecordFormat::One);
+    let launch_2 = Record::parse_line(&journals[1][0].line).expect("parses");
+    assert_eq!(launch_2.format, RecordFormat::Two);
+    assert!(matches!(
+        launch_2.body,
+        Body::Launch {
+            custody: Some(_),
+            ..
+        }
+    ));
+}
+
+#[test]
+fn the_writer_builds_the_upgrade_and_the_format_2_launch_as_published() {
+    let journals = journals();
+    let j = &journals[0];
+    let (mut chain, launch) =
+        Chain::launch(generation_of(&j[0].line), time_of(&j[0].line), 1).expect("launch");
+    let listing = chain
+        .append(time_of(&j[1].line), None, Body::BookListed)
+        .expect("listing");
+    let (upgraded, upgrade) = chain
+        .upgrade(
+            generation_of(&j[2].line),
+            time_of(&j[2].line),
+            custody_of(&j[2].line),
+        )
+        .expect("upgrade");
+    let built: Vec<String> = [launch, listing, upgrade]
+        .iter()
+        .map(|r| r.to_line().expect("encodes"))
+        .collect();
+    let published: Vec<&str> = j[..3].iter().map(|l| l.line.as_str()).collect();
+    assert_eq!(built, published);
+    assert_eq!(upgraded.format(), RecordFormat::Two);
+    assert_eq!(upgraded.head().hash.to_string(), j[2].hash);
+
+    let k = &journals[1];
+    let (mut chain, launch) = Chain::launch_format_2(
+        generation_of(&k[0].line),
+        time_of(&k[0].line),
+        1,
+        custody_of(&k[0].line),
+    )
+    .expect("a format-2 launch");
+    let listing = chain
+        .append(time_of(&k[1].line), None, Body::BookListed)
+        .expect("listing");
+    assert_eq!(launch.to_line().expect("encodes"), k[0].line);
+    assert_eq!(listing.to_line().expect("encodes"), k[1].line);
+    assert_eq!(chain.format(), RecordFormat::Two);
+}
+
+#[test]
+fn a_record_format_other_than_1_or_2_is_refused_by_name_before_its_body() {
+    let j = journals();
+    let upgrade = &j[0][2].line;
+    for (from, to) in [
+        (r#""fmt":2"#, r#""fmt":3"#),
+        (r#""fmt":2"#, r#""fmt":"2""#),
+        (r#""fmt":2"#, r#""fmt":2.0"#),
+    ] {
+        let bad = upgrade.replacen(from, to, 1);
+        let err = Record::parse_line(&bad).expect_err("refused");
+        assert!(err.to_string().contains("record format"), "{err}");
+    }
+    let unknown_body = j[0][2]
+        .line
+        .replacen(r#""kind":"format_upgrade""#, r#""kind":"halt""#, 1);
+    let err = Record::parse_line(&unknown_body.replacen(r#""fmt":2"#, r#""fmt":3"#, 1))
+        .expect_err("refused");
+    assert!(err.to_string().contains("record format"), "{err}");
+}
+
+fn planted(line: &str, change: impl FnOnce(&mut Value)) -> String {
+    let mut v = value(line);
+    change(&mut v);
+    line_of(&v)
+}
+
+#[test]
+fn a_format_upgrade_that_breaks_section_1_or_2_is_refused() {
+    let j = journals();
+    let up = &j[0][2].line;
+    let operators = value(up)["body"]["operators"].clone();
+    let cases: Vec<(&str, String)> = vec![
+        ("with fmt 1", planted(up, |v| v["fmt"] = 1.into())),
+        (
+            "from format 2 under fmt 2",
+            planted(up, |v| v["body"]["from_format"] = 2.into()),
+        ),
+        (
+            "from format 0",
+            planted(up, |v| v["body"]["from_format"] = 0.into()),
+        ),
+        (
+            "with rule version 2",
+            planted(up, |v| v["body"]["rule_version"] = 2.into()),
+        ),
+        (
+            "with format 1's assets",
+            planted(up, |v| {
+                v["body"]["assets"] = serde_json::json!([{"asset": "BTC", "scale": 8}, {"asset": "USDT", "scale": 6}]);
+            }),
+        ),
+        (
+            "with a rail outside section 2's list",
+            planted(up, |v| {
+                v["body"]["rails"][0]["rail"] = "BTC/bitcoin-mainnet".into()
+            }),
+        ),
+        (
+            "with a gas rail naming the USDT rail's token",
+            planted(up, |v| {
+                let token = v["body"]["rails"][2]["token"].clone();
+                v["body"]["rails"][1]["token"] = token;
+            }),
+        ),
+        (
+            "with one operator key",
+            planted(up, |v| {
+                v["body"]["operators"] = serde_json::json!([operators[0]])
+            }),
+        ),
+        (
+            "with two equal operator keys",
+            planted(up, |v| {
+                v["body"]["operators"] = serde_json::json!([operators[0], operators[0]])
+            }),
+        ),
+        (
+            "with unsorted operator keys",
+            planted(up, |v| {
+                v["body"]["operators"] = serde_json::json!([operators[1], operators[0]])
+            }),
+        ),
+        (
+            "with an operator key of 63 hex",
+            planted(up, |v| {
+                let short = &operators[0].as_str().expect("hex")[..63];
+                v["body"]["operators"] = serde_json::json!([short, operators[1]]);
+            }),
+        ),
+        (
+            "with an account",
+            planted(up, |v| {
+                v["account"] = "00000000000000000000000000000011".into()
+            }),
+        ),
+        (
+            "not chained from its parent",
+            planted(up, |v| v["prev"] = "0".repeat(64).into()),
+        ),
+        (
+            "in its parent's generation",
+            planted(up, |v| v["gen"] = v["body"]["parent_gen"].clone()),
+        ),
+        (
+            "not the record after its parent",
+            planted(up, |v| v["seq"] = 4.into()),
+        ),
+    ];
+    for (what, line) in cases {
+        assert!(
+            Record::parse_line(&line).is_err(),
+            "an upgrade {what} is taken"
+        );
+    }
+}
+
+#[test]
+fn a_launch_carries_rails_and_operators_exactly_under_format_2() {
+    let j = journals();
+    let launch_1 = &j[0][0].line;
+    let launch_2 = &j[1][0].line;
+    let launch_2_body = value(launch_2)["body"].clone();
+    assert!(
+        Record::parse_line(&planted(launch_1, |v| v["fmt"] = 2.into())).is_err(),
+        "a format-2 launch with format 1's body is taken"
+    );
+    assert!(
+        Record::parse_line(&planted(launch_1, |v| v["body"] = launch_2_body.clone())).is_err(),
+        "a format-1 launch with rails and operators is taken"
+    );
+    assert!(
+        Record::parse_line(&planted(launch_2, |v| {
+            v["body"]["rails"] = serde_json::json!([]);
+        }))
+        .is_ok(),
+        "a format-2 launch with no rails (the local environment) is refused"
+    );
+}
+
+#[test]
+fn an_upgrade_or_a_launch_comes_only_from_its_constructor_and_upgrades_only_a_format_1_chain() {
+    let j = journals();
+    let custody = custody_of(&j[0][2].line);
+    let (mut chain, _) = Chain::launch(Generation::new(1), UtcMicros::new(1), 1).expect("launch");
+    let head = chain.head();
+    chain
+        .append(
+            UtcMicros::new(2),
+            None,
+            Body::FormatUpgrade {
+                parent: head,
+                from_format: 1,
+                custody: custody.clone(),
+                rule_version: 1,
+            },
+        )
+        .expect_err("an upgrade appended as an ordinary record");
+    chain
+        .upgrade(Generation::new(1), UtcMicros::new(2), custody.clone())
+        .expect_err("an upgrade in its parent's generation");
+    let (upgraded, _) = chain
+        .upgrade(Generation::new(2), UtcMicros::new(2), custody.clone())
+        .expect("upgrades");
+    upgraded
+        .upgrade(Generation::new(3), UtcMicros::new(3), custody)
+        .expect_err("a format-2 chain upgrades again");
+}
+
+#[test]
+fn custody_terms_follow_section_2() {
+    let key = |b: u8| OperatorKey::from_bytes([b; 32]);
+    let btc = |minimum| Rail {
+        id: "BTC/bitcoin-regtest".to_owned(),
+        minimum,
+        token: None,
+    };
+    Custody::new(vec![btc(10_000)], [key(1), key(2)]).expect("one BTC rail");
+    Custody::new(vec![], [key(1), key(2)]).expect("no rails: the local environment");
+    Custody::new(vec![btc(1)], [key(1), key(2)]).expect_err("a BTC minimum other than 10,000");
+    Custody::new(vec![btc(10_000)], [key(2), key(1)]).expect_err("operator keys falling");
+    Custody::new(vec![btc(10_000)], [key(1), key(1)]).expect_err("equal operator keys");
+    Custody::new(
+        vec![Rail {
+            id: "USDT/ethereum-anvil".to_owned(),
+            minimum: 1_000_000,
+            token: None,
+        }],
+        [key(1), key(2)],
+    )
+    .expect_err("a USDT rail with no token");
+    Custody::new(vec![btc(10_000), btc(10_000)], [key(1), key(2)]).expect_err("a rail twice");
+}
+
+fn store(records: &[Record]) -> BTreeMap<SegmentKey, Vec<u8>> {
+    let mut by_generation: BTreeMap<Generation, Vec<Record>> = BTreeMap::new();
+    for r in records {
+        by_generation
+            .entry(r.position.generation())
+            .or_default()
+            .push(r.clone());
+    }
+    by_generation
+        .values()
+        .map(|rs| {
+            let s = Segment::cut(rs).expect("cut");
+            (s.key(), s.bytes().to_vec())
+        })
+        .collect()
+}
+
+fn sample(chain: &mut Chain, i: u64) -> Record {
+    chain
+        .append(
+            UtcMicros::new(1000 + i),
+            Some(AccountId::new(1)),
+            Body::ClockSample {
+                offset_ns: 1,
+                error_ns: 100,
+            },
+        )
+        .expect("append")
+}
+
+#[test]
+fn the_walk_follows_an_upgrade_into_its_generation_and_refuses_a_record_of_another_format() {
+    let custody = custody_of(&journals()[0][2].line);
+    let g1 = Generation::new(0x11);
+    let g2 = Generation::new(0x22);
+    let (mut chain, launch) = Chain::launch(g1, UtcMicros::new(1), 1).expect("launch");
+    let mut records = vec![launch, sample(&mut chain, 1), sample(&mut chain, 2)];
+    let (mut upgraded, upgrade) = chain
+        .upgrade(g2, UtcMicros::new(10), custody)
+        .expect("upgrade");
+    records.push(upgrade);
+    records.push(sample(&mut upgraded, 3));
+    records.push(sample(&mut upgraded, 4));
+    let w = walk(&store(&records), Checkpoint::before_launch(g1));
+    assert_eq!(w.stop, Stop::End);
+    assert_eq!(w.records, records);
+    assert!(w.records[3..].iter().all(|r| r.format == RecordFormat::Two));
+
+    let mut format_1_in_2 = records.clone();
+    let mut odd = Chain::resume(
+        format_1_in_2[4].clone().position_checkpoint(),
+        RecordFormat::One,
+    );
+    format_1_in_2[5] = sample(&mut odd, 4);
+    let w = walk(&store(&format_1_in_2), Checkpoint::before_launch(g1));
+    assert!(matches!(w.stop, Stop::Mismatch(_)), "{:?}", w.stop);
+    assert_eq!(w.records.len(), 5);
+}
+
+trait CheckpointOf {
+    fn position_checkpoint(self) -> Checkpoint;
+}
+
+impl CheckpointOf for Record {
+    fn position_checkpoint(self) -> Checkpoint {
+        let hash = self.hash().expect("hashes");
+        Checkpoint::new(self.position, hash)
+    }
+}
+
+#[test]
+fn a_recovery_after_the_upgrade_keeps_format_2() {
+    let custody = custody_of(&journals()[0][2].line);
+    let g1 = Generation::new(0x11);
+    let g2 = Generation::new(0x22);
+    let g3 = Generation::new(0x33);
+    let (mut chain, launch) = Chain::launch(g1, UtcMicros::new(1), 1).expect("launch");
+    let mut records = vec![launch, sample(&mut chain, 1)];
+    let (mut upgraded, upgrade) = chain
+        .upgrade(g2, UtcMicros::new(10), custody)
+        .expect("upgrade");
+    records.push(upgrade);
+    records.push(sample(&mut upgraded, 2));
+    let parent = upgraded.head();
+    let (_, recovery) =
+        Chain::recover(g3, parent, RecordFormat::Two, vec![], UtcMicros::new(20)).expect("recover");
+    assert_eq!(recovery.format, RecordFormat::Two);
+    let mut kept = records.clone();
+    kept.push(recovery);
+    let w = walk(&store(&kept), Checkpoint::before_launch(g1));
+    assert_eq!(w.stop, Stop::End);
+    assert_eq!(w.records.len(), 5);
+
+    let (_, recovery_1) =
+        Chain::recover(g3, parent, RecordFormat::One, vec![], UtcMicros::new(20)).expect("recover");
+    let mut wrong = records;
+    wrong.push(recovery_1);
+    let w = walk(&store(&wrong), Checkpoint::before_launch(g1));
+    assert!(
+        matches!(w.stop, Stop::Mismatch(_)),
+        "a format-1 recovery after the upgrade: {:?}",
+        w.stop
+    );
+}

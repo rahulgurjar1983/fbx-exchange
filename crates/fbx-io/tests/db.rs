@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use fbx_core::AccountId;
 use fbx_io::{JournalDb, install};
-use fbx_journal::{Body, Chain, Generation, Record, Segment, UtcMicros};
+use fbx_journal::{Body, Chain, Generation, Record, RecordFormat, Segment, UtcMicros};
 use rand::Rng;
 use serde_json::json;
 use tokio_postgres::{Client, NoTls};
@@ -724,7 +724,7 @@ async fn the_database_takes_a_book_listing() {
     let mut w = writer(&db, "a", Duration::from_secs(30)).await;
     w.append(&r).await.expect("the launch");
     let tail = w.tail().await.expect("tail").expect("a tail");
-    let mut chain = Chain::resume(tail);
+    let mut chain = Chain::resume(tail, RecordFormat::One);
     let listed = chain
         .append(UtcMicros::new(T0), None, Body::BookListed)
         .expect("the listing");
@@ -1028,7 +1028,7 @@ async fn the_database_takes_a_fee_release() {
     let mut w = writer(&db, "a", Duration::from_secs(30)).await;
     w.append(&r).await.expect("the launch");
     let tail = w.tail().await.expect("tail").expect("a tail");
-    let mut chain = Chain::resume(tail);
+    let mut chain = Chain::resume(tail, RecordFormat::One);
     let released = chain
         .append(
             UtcMicros::new(T0),

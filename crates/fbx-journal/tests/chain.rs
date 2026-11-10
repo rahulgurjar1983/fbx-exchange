@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 
 use fbx_core::{AccountId, Price};
 use fbx_journal::{
-    Body, Chain, Checkpoint, Generation, Position, Record, RecordHash, Segment, SegmentKey,
-    SkipReason, Stop, UtcMicros, walk,
+    Body, Chain, Checkpoint, Generation, Position, Record, RecordFormat, RecordHash, Segment,
+    SegmentKey, SkipReason, Stop, UtcMicros, walk,
 };
 use serde::Deserialize;
 
@@ -105,9 +105,14 @@ fn the_writer_builds_the_published_lines() {
     let orphan: SegmentKey = format!("{:032x}/00000000000000000006", G1.get())
         .parse()
         .expect("a key");
-    let (_, recovery) =
-        Chain::recover(G2, parent, vec![orphan], UtcMicros::new(T0 + 3_600_000_000))
-            .expect("recover");
+    let (_, recovery) = Chain::recover(
+        G2,
+        parent,
+        RecordFormat::One,
+        vec![orphan],
+        UtcMicros::new(T0 + 3_600_000_000),
+    )
+    .expect("recover");
     built.push(recovery);
     for (record, l) in built.iter().zip(&lines) {
         assert_eq!(record.to_line().expect("encodes"), l.line);
@@ -115,7 +120,7 @@ fn the_writer_builds_the_published_lines() {
 }
 
 #[test]
-fn the_record_format_is_read_first_and_must_be_1() {
+fn the_record_format_is_read_first_and_must_be_1_or_2() {
     let l = &lines()[2].line;
     assert!(
         l.contains(",\"fmt\":1,"),
@@ -130,7 +135,8 @@ fn the_record_format_is_read_first_and_must_be_1() {
         (l.replacen("\"fmt\":1", "\"fmt\":\"1\"", 1), "\"1\""),
         (l.replacen("\"fmt\":1", "\"fmt\":true", 1), "true"),
         (l.replacen("\"fmt\":1", "\"fmt\":null", 1), "null"),
-        (l.replacen("\"fmt\":1", "\"fmt\":2", 1), "2"),
+        (l.replacen("\"fmt\":1", "\"fmt\":3", 1), "3"),
+        (l.replacen("\"fmt\":1", "\"fmt\":2.0", 1), "2.0"),
     ];
     for (line, value) in cases {
         let err = Record::parse_line(&line).expect_err(value).to_string();
@@ -139,16 +145,16 @@ fn the_record_format_is_read_first_and_must_be_1() {
             "{value}: {err}"
         );
     }
-    let later = l.replacen("\"fmt\":1", "\"fmt\":2", 1).replacen(
+    let later = l.replacen("\"fmt\":1", "\"fmt\":3", 1).replacen(
         "\"kind\":\"clock_sample\"",
         "\"kind\":\"planned_upgrade\"",
         1,
     );
     let err = Record::parse_line(&later)
-        .expect_err("a format-2 kind")
+        .expect_err("a format-3 kind")
         .to_string();
     assert!(
-        err.starts_with("record format") && err.contains('2'),
+        err.starts_with("record format") && err.contains('3'),
         "{err}"
     );
 }
@@ -599,8 +605,14 @@ fn recovered(
     n: u64,
 ) -> Vec<Record> {
     let cp = Checkpoint::new(parent.position, parent.hash().expect("hash"));
-    let (mut chain, first) =
-        Chain::recover(generation, cp, orphaned, UtcMicros::new(T0 + at)).expect("recover");
+    let (mut chain, first) = Chain::recover(
+        generation,
+        cp,
+        RecordFormat::One,
+        orphaned,
+        UtcMicros::new(T0 + at),
+    )
+    .expect("recover");
     let mut out = vec![first];
     for i in 1..n {
         out.push(sample(&mut chain, 1000 + i));
@@ -643,8 +655,14 @@ fn a_recovery_with_the_wrong_parent_hash_or_no_first_record_is_off_the_chain() {
     let (_, g1) = build(20);
     let mut bad = recovered(&g1[9], G2, vec![], 9_000_000, 5);
     let forged = Checkpoint::new(g1[9].position, g1[8].hash().expect("hash"));
-    let (_, first) =
-        Chain::recover(G2, forged, vec![], UtcMicros::new(T0 + 9_000_000)).expect("recover");
+    let (_, first) = Chain::recover(
+        G2,
+        forged,
+        RecordFormat::One,
+        vec![],
+        UtcMicros::new(T0 + 9_000_000),
+    )
+    .expect("recover");
     bad[0] = first;
     let mut s = store(&g1, 10);
     s.extend(store(&bad[..1], 1));
@@ -756,7 +774,10 @@ fn only_their_constructors_make_launch_and_recovery_records() {
         .append(
             UtcMicros::new(T0 + 1),
             None,
-            Body::Launch { rule_version: 1 },
+            Body::Launch {
+                rule_version: 1,
+                custody: None,
+            },
         )
         .expect_err("a second launch");
     let head = chain.head();
@@ -770,7 +791,7 @@ fn only_their_constructors_make_launch_and_recovery_records() {
             },
         )
         .expect_err("a recovery appended to a running chain");
-    Chain::recover(G1, head, vec![], UtcMicros::new(T0 + 2))
+    Chain::recover(G1, head, RecordFormat::One, vec![], UtcMicros::new(T0 + 2))
         .expect_err("a recovery must start a new generation");
 }
 
@@ -783,13 +804,20 @@ fn a_record_breaking_a_generation_rule_cannot_be_encoded_or_read() {
     let bad = [
         Record {
             position: Position::new(G1, 5),
-            body: Body::Launch { rule_version: 1 },
+            body: Body::Launch {
+                rule_version: 1,
+                custody: None,
+            },
             ..g1[4].clone()
         },
         Record {
             position: Position::new(G1, 1),
+            format: RecordFormat::One,
             prev: g1[0].prev,
-            body: Body::Launch { rule_version: 1 },
+            body: Body::Launch {
+                rule_version: 1,
+                custody: None,
+            },
             time: g1[0].time,
             account: Some(AccountId::new(1)),
         },
@@ -872,8 +900,14 @@ fn a_recovery_naming_another_parent_is_refused_even_as_the_first_record_read() {
     let (_, g1) = build(10);
     let h5 = g1[4].hash().expect("hash");
     let impostor = Checkpoint::new(Position::new(G2, 5), h5);
-    let (_, recovery) =
-        Chain::recover(G1, impostor, vec![], UtcMicros::new(T0 + 9_000_000)).expect("recover");
+    let (_, recovery) = Chain::recover(
+        G1,
+        impostor,
+        RecordFormat::One,
+        vec![],
+        UtcMicros::new(T0 + 9_000_000),
+    )
+    .expect("recover");
     assert_eq!(recovery.position, Position::new(G1, 6));
     let mut s = store(&g1[..5], 5);
     s.extend(store(&[recovery], 1));

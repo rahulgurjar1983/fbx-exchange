@@ -12,7 +12,7 @@ use aws_sdk_s3::types::{
 use fbx_core::AccountId;
 use fbx_io::{Archiver, JournalDb, Put, SegmentStore, install};
 use fbx_journal::{
-    Body, Chain, Checkpoint, Generation, Record, Segment, SegmentKey, UtcMicros, walk,
+    Body, Chain, Checkpoint, Generation, Record, RecordFormat, Segment, SegmentKey, UtcMicros, walk,
 };
 use rand::Rng;
 use tokio_postgres::{Client, NoTls};
@@ -333,8 +333,14 @@ async fn a_backlog_across_a_recovery_is_archived_one_generation_per_segment() {
     let w = world().await;
     let g1 = records(10);
     let g2_id = Generation::new(0xc0ff_ee00_1122_3344_5566_7788_99aa_bbcc);
-    let (mut chain, recovery) =
-        Chain::recover(g2_id, head(&g1), vec![], UtcMicros::new(T0 + 9_000_000)).expect("recover");
+    let (mut chain, recovery) = Chain::recover(
+        g2_id,
+        head(&g1),
+        RecordFormat::One,
+        vec![],
+        UtcMicros::new(T0 + 9_000_000),
+    )
+    .expect("recover");
     let mut g2 = vec![recovery];
     for i in 1..5 {
         g2.push(

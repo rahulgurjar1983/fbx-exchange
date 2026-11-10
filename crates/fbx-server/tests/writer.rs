@@ -12,7 +12,8 @@ use fbx_core::engine::{Place, Reject, Reply, TimeInForce, USDT_FAUCET_MICROS};
 use fbx_core::{AccountId, Lots, OrderId, Price, Rotation, Side};
 use fbx_io::{JournalDb, SegmentStore, install};
 use fbx_journal::{
-    Asset, Body, Chain, Checkpoint, Generation, Position, SealedState, SkipReason, UtcMicros, walk,
+    Asset, Body, Chain, Checkpoint, Generation, Position, RecordFormat, SealedState, SkipReason,
+    UtcMicros, walk,
 };
 use fbx_server::{Request, Resume, SNAPSHOT_FORMAT, Writer};
 use rand::Rng;
@@ -123,7 +124,10 @@ impl World {
         let mut db = JournalDb::connect(&self.writer_url, "forger", LEASE)
             .await
             .expect("the lease is free");
-        let mut chain = Chain::resume(db.tail().await.expect("tail").expect("a journal"));
+        let mut chain = Chain::resume(
+            db.tail().await.expect("tail").expect("a journal"),
+            RecordFormat::One,
+        );
         let records: Vec<_> = bodies
             .into_iter()
             .map(|(account, body)| {
@@ -141,7 +145,10 @@ impl World {
         let mut db = JournalDb::connect(&self.writer_url, "forger", LEASE)
             .await
             .expect("the lease is free");
-        let mut chain = Chain::resume(db.tail().await.expect("tail").expect("a journal"));
+        let mut chain = Chain::resume(
+            db.tail().await.expect("tail").expect("a journal"),
+            RecordFormat::One,
+        );
         let head = chain.head().position;
         let batch = Position::new(head.generation(), head.seq().saturating_add(1));
         let scheduled = UtcMicros::new(T0 + 60_000_000);
@@ -1036,7 +1043,7 @@ async fn a_replay_from_the_launch_checks_every_named_snapshot_against_the_state_
         .await
         .expect("the lease is free");
     let tail = db.tail().await.expect("tail").expect("a journal");
-    let mut chain = Chain::resume(tail);
+    let mut chain = Chain::resume(tail, RecordFormat::One);
     let crafted = {
         let mut b = real.clone();
         let last = b.len() - 1;
@@ -1348,8 +1355,14 @@ async fn after_a_region_loss_recovery_no_seal_is_claimed_skipped_and_times_still
         .await
         .expect("the lease is free");
     let g2 = Generation::new(0x7a2c_4f3b_0c9e_5a8f_1b2c_3d4e_5f60_7182);
-    let (_, record) = Chain::recover(g2, parent, Vec::new(), UtcMicros::new(T0 + 90_000_000))
-        .expect("a recovery record");
+    let (_, record) = Chain::recover(
+        g2,
+        parent,
+        RecordFormat::One,
+        Vec::new(),
+        UtcMicros::new(T0 + 90_000_000),
+    )
+    .expect("a recovery record");
     db.append(&[record]).await.expect("append");
     drop(db);
     tokio::time::sleep(PAST_LEASE).await;
@@ -1416,7 +1429,10 @@ async fn a_snapshot_record_of_a_format_that_never_was_is_refused() {
     let head = first.head();
     let records = first.records().await.expect("records");
     let last = records.last().expect("a record");
-    let mut chain = Chain::resume(Checkpoint::new(head, last.hash().expect("a hash")));
+    let mut chain = Chain::resume(
+        Checkpoint::new(head, last.hash().expect("a hash")),
+        RecordFormat::One,
+    );
     for format in [0, 4] {
         chain
             .append(
@@ -1888,7 +1904,13 @@ async fn a_launch_writes_its_book_listing_in_the_same_transaction() {
     let w = world().await;
     let writer = w.start("a").await;
     let records = writer.records().await.expect("the journal");
-    assert!(matches!(records[0].body, Body::Launch { rule_version: 1 }));
+    assert!(matches!(
+        records[0].body,
+        Body::Launch {
+            rule_version: 1,
+            custody: None
+        }
+    ));
     assert!(
         matches!(records[1].body, Body::BookListed),
         "{:?}",
@@ -2136,7 +2158,10 @@ impl World {
         let mut db = JournalDb::connect(&self.writer_url, "forger", LEASE)
             .await
             .expect("the lease is free");
-        let mut chain = Chain::resume(db.tail().await.expect("tail").expect("a journal"));
+        let mut chain = Chain::resume(
+            db.tail().await.expect("tail").expect("a journal"),
+            RecordFormat::One,
+        );
         let head = chain.head().position;
         self.store.put_snapshot(head, bytes).await.expect("put");
         let record = chain
@@ -2468,8 +2493,14 @@ async fn recovered_after_a_session(w: &World) -> Writer {
         .await
         .expect("the lease is free");
     let g2 = Generation::new(0x7a2c_4f3b_0c9e_5a8f_1b2c_3d4e_5f60_7182);
-    let (_, record) = Chain::recover(g2, parent, Vec::new(), UtcMicros::new(T0 + 90_000_000))
-        .expect("a recovery record");
+    let (_, record) = Chain::recover(
+        g2,
+        parent,
+        RecordFormat::One,
+        Vec::new(),
+        UtcMicros::new(T0 + 90_000_000),
+    )
+    .expect("a recovery record");
     db.append(&[record]).await.expect("append");
     drop(db);
     tokio::time::sleep(PAST_LEASE).await;
