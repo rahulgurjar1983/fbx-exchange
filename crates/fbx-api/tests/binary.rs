@@ -429,8 +429,15 @@ impl Exchange {
 async fn the_binary_seals_on_its_clock_with_coinbase_as_the_reference() {
     let mut x = exchange(SYNCED).await;
     x.serving().await;
-    tokio::time::sleep(Duration::from_secs(4)).await;
-    let records = x.records().await;
+    let records = x
+        .wait_for("two seals", |records| {
+            records
+                .iter()
+                .filter(|r| matches!(r.body, Body::Seal { .. }))
+                .count()
+                >= 2
+        })
+        .await;
     let mid = parse_book(book_now().as_bytes())
         .expect("the served book parses")
         .expect("a quote")
@@ -442,12 +449,34 @@ async fn the_binary_seals_on_its_clock_with_coinbase_as_the_reference() {
             _ => None,
         })
         .collect();
-    assert!(
-        references.len() >= 2,
-        "a seal each second: {} seals",
-        references.len()
-    );
     assert!(references.iter().all(|r| *r == Some(mid)), "{references:?}");
+    let lateness: Vec<u64> = records
+        .iter()
+        .filter_map(|r| match &r.body {
+            Body::Seal { scheduled, .. } => Some(r.time.get().checked_sub(scheduled.get())),
+            _ => None,
+        })
+        .collect::<Option<_>>()
+        .expect("no seal stamped before its scheduled time");
+    assert!(
+        lateness.iter().all(|l| *l < 2_000_000),
+        "each seal stamped within its interval plus the lease check: {lateness:?}"
+    );
+    let scheduled: Vec<u64> = records
+        .iter()
+        .filter_map(|r| match &r.body {
+            Body::Seal { scheduled, .. }
+            | Body::SealSkipped {
+                scheduled,
+                reason: SkipReason::Late,
+            } => Some(scheduled.get()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        scheduled.windows(2).all(|w| w[1] == w[0] + 1_000_000),
+        "a seal, or a late skip, each second: {scheduled:?}"
+    );
     assert!(
         !records.iter().any(|r| matches!(
             r.body,
@@ -1322,14 +1351,10 @@ async fn install_makes_the_journal_and_bucket_the_server_runs_on_and_a_second_in
     )
     .await;
     x.serving().await;
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    assert!(
-        x.records()
-            .await
-            .iter()
-            .any(|r| matches!(r.body, Body::Seal { .. })),
-        "the server seals on what install made"
-    );
+    x.wait_for("the server seals on what install made", |records| {
+        records.iter().any(|r| matches!(r.body, Body::Seal { .. }))
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -1889,7 +1914,15 @@ async fn a_key_the_command_limits_to_a_range_is_refused_from_another_address() {
         ],
     )
     .await;
-    let (status, v) = signed(x.addr, &near, 1, ("GET", "/v1/balance", "")).await;
+    let mut answer = signed(x.addr, &near, 1, ("GET", "/v1/balance", "")).await;
+    for nonce in 2..=100 {
+        if answer.0 != 503 || answer.1["code"] != "records_unavailable" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        answer = signed(x.addr, &near, nonce, ("GET", "/v1/balance", "")).await;
+    }
+    let (status, v) = answer;
     assert_eq!(status, 200, "{v}");
 }
 
