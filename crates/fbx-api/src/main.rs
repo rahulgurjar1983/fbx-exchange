@@ -279,6 +279,8 @@ fn sessions(public: reqwest::Url) -> Result<SessionConfig, String> {
         kratos_public: public,
         csrf: CsrfKeys { current, previous },
         origin: page_origin()?,
+        sign_in_bound: fbx_budget::SIGN_IN_BOUND,
+        open_wait: fbx_budget::ANSWER_WAIT,
     })
 }
 
