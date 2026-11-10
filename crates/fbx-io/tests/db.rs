@@ -4,7 +4,9 @@ use std::time::{Duration, Instant};
 
 use fbx_core::AccountId;
 use fbx_io::{JournalDb, install};
-use fbx_journal::{Body, Chain, Generation, Record, Segment, UtcMicros};
+use fbx_journal::{
+    Body, Chain, Custody, Generation, OperatorKey, Rail, Record, RecordFormat, Segment, UtcMicros,
+};
 use rand::Rng;
 use serde_json::json;
 use tokio_postgres::{Client, NoTls};
@@ -724,7 +726,7 @@ async fn the_database_takes_a_book_listing() {
     let mut w = writer(&db, "a", Duration::from_secs(30)).await;
     w.append(&r).await.expect("the launch");
     let tail = w.tail().await.expect("tail").expect("a tail");
-    let mut chain = Chain::resume(tail);
+    let mut chain = Chain::resume(tail, RecordFormat::One);
     let listed = chain
         .append(UtcMicros::new(T0), None, Body::BookListed)
         .expect("the listing");
@@ -1028,7 +1030,7 @@ async fn the_database_takes_a_fee_release() {
     let mut w = writer(&db, "a", Duration::from_secs(30)).await;
     w.append(&r).await.expect("the launch");
     let tail = w.tail().await.expect("tail").expect("a tail");
-    let mut chain = Chain::resume(tail);
+    let mut chain = Chain::resume(tail, RecordFormat::One);
     let released = chain
         .append(
             UtcMicros::new(T0),
@@ -1042,4 +1044,317 @@ async fn the_database_takes_a_fee_release() {
     w.append(&[released])
         .await
         .expect("the database takes fee_released");
+}
+
+fn custody() -> Custody {
+    Custody::new(
+        vec![Rail {
+            id: "BTC/bitcoin-regtest".to_owned(),
+            minimum: 10_000,
+            token: None,
+        }],
+        [
+            OperatorKey::from_bytes([1; 32]),
+            OperatorKey::from_bytes([2; 32]),
+        ],
+    )
+    .expect("custody terms")
+}
+
+fn sample(chain: &mut Chain, i: u64) -> Record {
+    chain
+        .append(
+            UtcMicros::new(T0 + i * 1000),
+            Some(AccountId::new(1)),
+            Body::ClockSample {
+                offset_ns: 0,
+                error_ns: i,
+            },
+        )
+        .expect("append")
+}
+
+async fn refused(db: &Db, w: &JournalDb, lines: Vec<String>, what: &str) {
+    let raw = connect(&db.writer_url).await;
+    let err = raw
+        .execute("SELECT fbx_append($1, $2)", &[&w.epoch(), &lines])
+        .await
+        .expect_err(what);
+    assert_eq!(
+        err.code().map(tokio_postgres::error::SqlState::code),
+        Some("FB003"),
+        "{what}: {err}"
+    );
+}
+
+#[tokio::test]
+async fn the_database_takes_an_upgrade_from_the_tail_and_format_2_records_after_it() {
+    let db = fresh().await;
+    let r = records(5);
+    let mut w = writer(&db, "a", Duration::from_secs(30)).await;
+    w.append(&r).await.expect("format 1");
+    let tail = w.tail().await.expect("tail").expect("a tail");
+    let chain = Chain::resume(tail, RecordFormat::One);
+    let (mut upgraded, upgrade) = chain
+        .upgrade(Generation::new(2), UtcMicros::new(T0 + 10_000), custody())
+        .expect("upgrade");
+    let after = vec![
+        upgrade,
+        sample(&mut upgraded, 11),
+        sample(&mut upgraded, 12),
+    ];
+    w.append(&after)
+        .await
+        .expect("the upgrade and format-2 records");
+    let (_, recovery) = Chain::recover(
+        Generation::new(3),
+        upgraded.head(),
+        RecordFormat::Two,
+        vec![],
+        UtcMicros::new(T0 + 20_000),
+    )
+    .expect("recover");
+    w.append(&[recovery])
+        .await
+        .expect("a format-2 recovery after the upgrade");
+}
+
+#[tokio::test]
+async fn the_database_takes_a_format_2_launch() {
+    let db = fresh().await;
+    let mut w = writer(&db, "a", Duration::from_secs(30)).await;
+    let (mut chain, launch) =
+        Chain::launch_format_2(G1, UtcMicros::new(T0), 1, custody()).expect("launch");
+    let listing = chain
+        .append(UtcMicros::new(T0), None, Body::BookListed)
+        .expect("listing");
+    let next = sample(&mut chain, 1);
+    w.append(&[launch, listing, next])
+        .await
+        .expect("a format-2 launch");
+}
+
+#[tokio::test]
+async fn the_database_refuses_record_format_breaks() {
+    let db = fresh().await;
+    let r = records(5);
+    let mut w = writer(&db, "a", Duration::from_secs(30)).await;
+    w.append(&r).await.expect("format 1");
+    let tail = w.tail().await.expect("tail").expect("a tail");
+    let mut wrong = Chain::resume(tail, RecordFormat::Two);
+    let line = sample(&mut wrong, 6).to_line().expect("line");
+    refused(
+        &db,
+        &w,
+        vec![line.clone()],
+        "a format-2 record in a format-1 generation",
+    )
+    .await;
+    for (from, to) in [
+        ("\"fmt\":2", "\"fmt\":3"),
+        ("\"fmt\":2", "\"fmt\":\"2\""),
+        ("\"fmt\":2", "\"fmt\":2.0"),
+    ] {
+        refused(&db, &w, vec![line.replacen(from, to, 1)], to).await;
+    }
+    let chain = Chain::resume(tail, RecordFormat::One);
+    let (_, upgrade) = chain
+        .upgrade(Generation::new(2), UtcMicros::new(T0 + 10_000), custody())
+        .expect("upgrade");
+    let upgrade_line = upgrade.to_line().expect("line");
+    refused(
+        &db,
+        &w,
+        vec![upgrade_line.replacen("\"fmt\":2", "\"fmt\":1", 1)],
+        "a format_upgrade with fmt 1",
+    )
+    .await;
+    let mut not_from_tail: serde_json::Value = serde_json::from_str(&upgrade_line).expect("JSON");
+    not_from_tail["body"]["parent_seq"] = r[2].position.seq().into();
+    not_from_tail["body"]["parent_hash"] = r[2].hash().expect("hash").to_string().into();
+    refused(
+        &db,
+        &w,
+        vec![not_from_tail.to_string()],
+        "an upgrade that follows the tail but names an earlier record as its parent",
+    )
+    .await;
+    let (mut upgraded, upgrade) = chain
+        .upgrade(Generation::new(2), UtcMicros::new(T0 + 10_000), custody())
+        .expect("upgrade");
+    w.append(&[upgrade]).await.expect("the upgrade");
+    let head = upgraded.head();
+    let mut back = Chain::resume(head, RecordFormat::One);
+    refused(
+        &db,
+        &w,
+        vec![sample(&mut back, 7).to_line().expect("line")],
+        "a format-1 record after the upgrade",
+    )
+    .await;
+    let (_, recovery_1) = Chain::recover(
+        Generation::new(3),
+        head,
+        RecordFormat::One,
+        vec![],
+        UtcMicros::new(T0 + 20_000),
+    )
+    .expect("recover");
+    refused(
+        &db,
+        &w,
+        vec![recovery_1.to_line().expect("line")],
+        "a format-1 recovery after the upgrade",
+    )
+    .await;
+    w.append(&[sample(&mut upgraded, 8)])
+        .await
+        .expect("format 2 goes on");
+}
+
+#[tokio::test]
+async fn the_database_refuses_an_upgrade_on_an_empty_journal_or_into_a_used_generation() {
+    let db = fresh().await;
+    let w = writer(&db, "a", Duration::from_secs(30)).await;
+    let r = records(3);
+    let chain = Chain::resume(
+        fbx_journal::Checkpoint::new(r[2].position, r[2].hash().expect("hash")),
+        RecordFormat::One,
+    );
+    let (_, upgrade) = chain
+        .upgrade(Generation::new(2), UtcMicros::new(T0 + 10_000), custody())
+        .expect("upgrade");
+    refused(
+        &db,
+        &w,
+        vec![upgrade.to_line().expect("line")],
+        "an upgrade on an empty journal",
+    )
+    .await;
+
+    let db = fresh().await;
+    let mut w = writer(&db, "a", Duration::from_secs(30)).await;
+    let r = records(3);
+    w.append(&r).await.expect("format 1");
+    let tail = w.tail().await.expect("tail").expect("a tail");
+    let (recovered, recovery) = Chain::recover(
+        Generation::new(9),
+        tail,
+        RecordFormat::One,
+        vec![],
+        UtcMicros::new(T0 + 5_000),
+    )
+    .expect("recover");
+    w.append(&[recovery])
+        .await
+        .expect("a recovery into generation 9");
+    let (_, into_used) = recovered
+        .upgrade(G1, UtcMicros::new(T0 + 10_000), custody())
+        .expect("upgrade");
+    refused(
+        &db,
+        &w,
+        vec![into_used.to_line().expect("line")],
+        "an upgrade into the launch's generation",
+    )
+    .await;
+    let (_, into_new) = recovered
+        .upgrade(Generation::new(10), UtcMicros::new(T0 + 10_000), custody())
+        .expect("upgrade");
+    w.append(&[into_new])
+        .await
+        .expect("an upgrade into a generation never used");
+}
+
+#[tokio::test]
+async fn the_database_refuses_a_recovery_into_a_generation_already_used() {
+    let db = fresh().await;
+    let mut w = writer(&db, "a", Duration::from_secs(30)).await;
+    w.append(&records(3)).await.expect("format 1");
+    let tail = w.tail().await.expect("tail").expect("a tail");
+    let (upgraded, upgrade) = Chain::resume(tail, RecordFormat::One)
+        .upgrade(Generation::new(2), UtcMicros::new(T0 + 10_000), custody())
+        .expect("upgrade");
+    w.append(&[upgrade]).await.expect("the upgrade");
+    let (_, back) = Chain::recover(
+        G1,
+        upgraded.head(),
+        RecordFormat::Two,
+        vec![],
+        UtcMicros::new(T0 + 20_000),
+    )
+    .expect("recover");
+    refused(
+        &db,
+        &w,
+        vec![back.to_line().expect("line")],
+        "a format-2 recovery into the format-1 launch's generation",
+    )
+    .await;
+    let (_, onward) = Chain::recover(
+        Generation::new(3),
+        upgraded.head(),
+        RecordFormat::Two,
+        vec![],
+        UtcMicros::new(T0 + 20_000),
+    )
+    .expect("recover");
+    w.append(&[onward])
+        .await
+        .expect("a recovery into a new generation");
+
+    let db = fresh().await;
+    let mut w = writer(&db, "a", Duration::from_secs(30)).await;
+    w.append(&records(3)).await.expect("format 1");
+    let tail = w.tail().await.expect("tail").expect("a tail");
+    let (recovered, recovery) = Chain::recover(
+        Generation::new(2),
+        tail,
+        RecordFormat::One,
+        vec![],
+        UtcMicros::new(T0 + 5_000),
+    )
+    .expect("recover");
+    w.append(&[recovery]).await.expect("a recovery");
+    let (_, back) = Chain::recover(
+        G1,
+        recovered.head(),
+        RecordFormat::One,
+        vec![],
+        UtcMicros::new(T0 + 6_000),
+    )
+    .expect("recover");
+    refused(
+        &db,
+        &w,
+        vec![back.to_line().expect("line")],
+        "a recovery into the launch's generation",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn the_database_lists_every_generation_it_holds() {
+    let db = fresh().await;
+    let mut w = writer(&db, "a", Duration::from_secs(30)).await;
+    w.append(&records(3)).await.expect("format 1");
+    let tail = w.tail().await.expect("tail").expect("a tail");
+    let (_, recovery) = Chain::recover(
+        Generation::new(2),
+        tail,
+        RecordFormat::One,
+        vec![],
+        UtcMicros::new(T0 + 5_000),
+    )
+    .expect("recover");
+    w.append(&[recovery]).await.expect("a recovery");
+    assert_eq!(
+        w.generations_through(4).await.expect("generations"),
+        std::collections::BTreeSet::from([G1, Generation::new(2)])
+    );
+    assert_eq!(
+        w.generations_through(3).await.expect("generations"),
+        std::collections::BTreeSet::from([G1]),
+        "only the generations at or before the position"
+    );
 }

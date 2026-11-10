@@ -4,7 +4,7 @@ use fbx_budget::{Op, REPLAY_CHUNK, Threshold};
 use fbx_core::engine::{Fills, Place, QueuedRequest};
 use fbx_core::{AccountId, OrderId, Price};
 use fbx_io::JournalDb;
-use fbx_journal::{Body, Chain, Record, RecordedOutcome};
+use fbx_journal::{Body, Chain, Generation, Record, RecordedOutcome};
 
 use crate::book::{Book, Tx};
 use crate::error::WriterError;
@@ -43,7 +43,11 @@ pub(crate) async fn replay(
     let first = records
         .first()
         .ok_or_else(|| WriterError::unexpected("an empty journal has nothing to replay"))?;
-    let Body::Launch { rule_version } = first.body else {
+    let Body::Launch {
+        rule_version,
+        ref custody,
+    } = first.body
+    else {
         return Err(WriterError::replay(
             first.position,
             "the journal does not start with its launch",
@@ -55,12 +59,28 @@ pub(crate) async fn replay(
             format!("rule version {rule_version}"),
         ));
     }
-    let (mut chain, launch) = Chain::launch(first.position.generation(), first.time, rule_version)?;
+    let (mut chain, launch) = match custody {
+        Some(terms) => Chain::launch_format_2(
+            first.position.generation(),
+            first.time,
+            rule_version,
+            terms.clone(),
+        )?,
+        None => Chain::launch(first.position.generation(), first.time, rule_version)?,
+    };
     let listed = chain.append(first.time, None, Body::BookListed)?;
     same(records, 0, &[launch, listed])?;
     let mut book = Book::new();
     book.launched(first.time);
-    replay_after(chain, book, records.get(2..).unwrap_or_default(), pace).await
+    let used = BTreeSet::from([first.position.generation()]);
+    replay_after(
+        chain,
+        book,
+        records.get(2..).unwrap_or_default(),
+        pace,
+        used,
+    )
+    .await
 }
 
 /// Writes `records` again after the state `chain` and `book` hold, as [`replay`] does after
@@ -71,16 +91,29 @@ pub(crate) async fn replay(
 /// chunk after it, and with [`Op::Decode`] before a snapshot record of the current encoding,
 /// whose replay encodes and hashes the whole book again, so the caller can check its lease
 /// before each; a snapshot record ends its chunk, so no check is followed by more than one
-/// bounded operation (spec 1e).
+/// bounded operation (spec 1e). `used` holds the generations the journal holds before
+/// `records`; a recovery or upgrade into one of them is refused (record format 2, section 1).
 pub(crate) async fn replay_after(
     mut chain: Chain,
     mut book: Book,
     records: &[Record],
     pace: &mut impl Pace,
+    mut used: BTreeSet<Generation>,
 ) -> Result<(Chain, Book), WriterError> {
     let mut i = 0_usize;
     let mut in_chunk = REPLAY_CHUNK;
+    used.insert(chain.head().position.generation());
     while let Some(r) = records.get(i) {
+        let starts = matches!(
+            r.body,
+            Body::FormatUpgrade { .. } | Body::RegionLossRecovery { .. }
+        );
+        if starts && used.contains(&r.position.generation()) {
+            return Err(WriterError::replay(
+                r.position,
+                "a new generation the journal already used",
+            ));
+        }
         if in_chunk >= REPLAY_CHUNK {
             pace.pace(Op::ReplayChunk).await?;
             in_chunk = 0;
@@ -98,6 +131,7 @@ pub(crate) async fn replay_after(
             }
         })?;
         same(records, i, &tx.records)?;
+        used.extend(tx.records.iter().map(|w| w.position.generation()));
         i = i.saturating_add(tx.records.len());
         in_chunk = in_chunk.saturating_add(tx.records.len());
         chain = tx.chain;
@@ -137,6 +171,41 @@ fn same(journal: &[Record], at: usize, written: &[Record]) -> Result<(), WriterE
     }
 }
 
+fn start_again(book: &mut Book, chain: &Chain, r: &Record) -> Result<Tx, WriterError> {
+    let (parent, next) = match &r.body {
+        Body::RegionLossRecovery { parent, orphaned } => (
+            *parent,
+            Chain::recover(
+                r.position.generation(),
+                *parent,
+                chain.format(),
+                orphaned.clone(),
+                r.time,
+            ),
+        ),
+        Body::FormatUpgrade {
+            parent, custody, ..
+        } => (
+            *parent,
+            chain.upgrade(r.position.generation(), r.time, custody.clone()),
+        ),
+        _ => return Err(WriterError::unexpected("not a generation's first record")),
+    };
+    if parent != chain.head() {
+        return Err(WriterError::replay(
+            r.position,
+            "a new generation not from the head",
+        ));
+    }
+    let (started, record) = next?;
+    let mut tx = Tx::new(started, r.time);
+    tx.records.push(record);
+    if matches!(r.body, Body::RegionLossRecovery { .. }) {
+        book.recovered(r.time);
+    }
+    Ok(tx)
+}
+
 fn again(book: &mut Book, chain: &Chain, r: &Record, rest: &[Record]) -> Result<Tx, WriterError> {
     let mut tx = Tx::new(chain.clone(), r.time);
     match &r.body {
@@ -146,18 +215,8 @@ fn again(book: &mut Book, chain: &Chain, r: &Record, rest: &[Record]) -> Result<
                 "a launch or a listing anywhere but the journal's first two records",
             ));
         }
-        Body::RegionLossRecovery { parent, orphaned } => {
-            if *parent != chain.head() {
-                return Err(WriterError::replay(
-                    r.position,
-                    "a recovery not from the head",
-                ));
-            }
-            let (recovered, record) =
-                Chain::recover(r.position.generation(), *parent, orphaned.clone(), r.time)?;
-            tx = Tx::new(recovered, r.time);
-            tx.records.push(record);
-            book.recovered(r.time);
+        Body::RegionLossRecovery { .. } | Body::FormatUpgrade { .. } => {
+            tx = start_again(book, chain, r)?;
         }
         Body::Snapshot { covers, format, .. } if (1..snapshot::FORMAT).contains(format) => {
             if *covers != chain.head().position {
@@ -371,14 +430,137 @@ fn request_of(book: &Book, r: &Record) -> Result<(Request, Option<Price>), Write
 
 #[cfg(test)]
 mod tests {
-    use super::{Pace, replay};
+    use std::collections::BTreeSet;
+
+    use super::{Pace, replay, replay_after};
     use crate::book::{Book, Tx};
     use crate::writer::Request;
     use fbx_core::engine::{Place, Reply, TimeInForce};
     use fbx_core::{AccountId, Lots, Price, Side};
-    use fbx_journal::{Body, Chain, Generation, Record, RecordedOutcome, UtcMicros};
+    use fbx_journal::{
+        Body, Chain, Custody, Generation, OperatorKey, Rail, Record, RecordFormat, RecordedOutcome,
+        UtcMicros,
+    };
 
     struct Free;
+
+    #[tokio::test]
+    async fn replay_after_a_snapshot_refuses_a_generation_used_before_it() {
+        let time = UtcMicros::new(1_793_836_800_000_000);
+        let (mut chain, _) = Chain::launch(Generation::new(1), time, 1).expect("launch");
+        chain.append(time, None, Body::BookListed).expect("listing");
+        let (recovered, _) = Chain::recover(
+            Generation::new(2),
+            chain.head(),
+            RecordFormat::One,
+            vec![],
+            time,
+        )
+        .expect("recover");
+        let (_, back) = Chain::recover(
+            Generation::new(1),
+            recovered.head(),
+            RecordFormat::One,
+            vec![],
+            time,
+        )
+        .expect("recover");
+        let book = || {
+            let mut book = Book::new();
+            book.launched(time);
+            book
+        };
+        let before_the_snapshot = BTreeSet::from([Generation::new(1), Generation::new(2)]);
+        let err = replay_after(
+            recovered.clone(),
+            book(),
+            std::slice::from_ref(&back),
+            &mut Free,
+            before_the_snapshot,
+        )
+        .await
+        .expect_err("a recovery into a generation used before the snapshot");
+        assert!(err.is_replay(), "{err}");
+        replay_after(
+            recovered,
+            book(),
+            &[back],
+            &mut Free,
+            BTreeSet::from([Generation::new(2)]),
+        )
+        .await
+        .expect("knowing only the head's generation, the replay could not tell");
+    }
+
+    #[tokio::test]
+    async fn a_recovery_into_a_generation_already_used_is_refused_on_replay() {
+        let time = UtcMicros::new(1_793_836_800_000_000);
+        let (mut chain, launch) = Chain::launch(Generation::new(1), time, 1).expect("launch");
+        let listed = chain.append(time, None, Body::BookListed).expect("listing");
+        let (recovered, recovery) = Chain::recover(
+            Generation::new(2),
+            chain.head(),
+            RecordFormat::One,
+            vec![],
+            time,
+        )
+        .expect("recover");
+        let (_, back) = Chain::recover(
+            Generation::new(1),
+            recovered.head(),
+            RecordFormat::One,
+            vec![],
+            time,
+        )
+        .expect("the chain alone cannot know the generation was used");
+        let err = replay(&[launch, listed, recovery, back], &mut Free)
+            .await
+            .expect_err("a recovery into the launch's generation");
+        assert!(err.is_replay(), "{err}");
+    }
+
+    #[tokio::test]
+    async fn an_upgrade_into_a_generation_already_used_is_refused_on_replay() {
+        let time = UtcMicros::new(1_793_836_800_000_000);
+        let custody = Custody::new(
+            vec![Rail {
+                id: "BTC/bitcoin-regtest".to_owned(),
+                minimum: 10_000,
+                token: None,
+            }],
+            [
+                OperatorKey::from_bytes([1; 32]),
+                OperatorKey::from_bytes([2; 32]),
+            ],
+        )
+        .expect("custody terms");
+        let (mut chain, launch) = Chain::launch(Generation::new(1), time, 1).expect("launch");
+        let listed = chain.append(time, None, Body::BookListed).expect("listing");
+        let (recovered, recovery) = Chain::recover(
+            Generation::new(2),
+            chain.head(),
+            RecordFormat::One,
+            vec![],
+            time,
+        )
+        .expect("recover");
+        let (_, into_used) = recovered
+            .upgrade(Generation::new(1), time, custody.clone())
+            .expect("the chain alone cannot know the generation was used");
+        let err = replay(
+            &[launch.clone(), listed.clone(), recovery.clone(), into_used],
+            &mut Free,
+        )
+        .await
+        .expect_err("an upgrade into the launch's generation");
+        assert!(err.is_replay(), "{err}");
+        let (_, into_new) = recovered
+            .upgrade(Generation::new(3), time, custody)
+            .expect("upgrade");
+        replay(&[launch, listed, recovery, into_new], &mut Free)
+            .await
+            .expect("an upgrade into a new generation replays");
+    }
 
     impl Pace for Free {
         async fn pace(&mut self, _op: fbx_budget::Op) -> Result<(), crate::error::WriterError> {

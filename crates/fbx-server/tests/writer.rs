@@ -12,7 +12,8 @@ use fbx_core::engine::{Place, Reject, Reply, TimeInForce, USDT_FAUCET_MICROS};
 use fbx_core::{AccountId, Lots, OrderId, Price, Rotation, Side};
 use fbx_io::{JournalDb, SegmentStore, install};
 use fbx_journal::{
-    Asset, Body, Chain, Checkpoint, Generation, Position, SealedState, SkipReason, UtcMicros, walk,
+    Asset, Body, Chain, Checkpoint, Custody, Generation, OperatorKey, Position, Rail, RecordFormat,
+    SealedState, SkipReason, UtcMicros, walk,
 };
 use fbx_server::{Request, Resume, SNAPSHOT_FORMAT, Writer};
 use rand::Rng;
@@ -123,7 +124,10 @@ impl World {
         let mut db = JournalDb::connect(&self.writer_url, "forger", LEASE)
             .await
             .expect("the lease is free");
-        let mut chain = Chain::resume(db.tail().await.expect("tail").expect("a journal"));
+        let mut chain = Chain::resume(
+            db.tail().await.expect("tail").expect("a journal"),
+            RecordFormat::One,
+        );
         let records: Vec<_> = bodies
             .into_iter()
             .map(|(account, body)| {
@@ -141,7 +145,10 @@ impl World {
         let mut db = JournalDb::connect(&self.writer_url, "forger", LEASE)
             .await
             .expect("the lease is free");
-        let mut chain = Chain::resume(db.tail().await.expect("tail").expect("a journal"));
+        let mut chain = Chain::resume(
+            db.tail().await.expect("tail").expect("a journal"),
+            RecordFormat::One,
+        );
         let head = chain.head().position;
         let batch = Position::new(head.generation(), head.seq().saturating_add(1));
         let scheduled = UtcMicros::new(T0 + 60_000_000);
@@ -171,6 +178,22 @@ impl World {
         db.append(&[record])
             .await
             .expect("the database takes any chained record");
+    }
+
+    async fn start_format_2(&self, holder: &str, generation: Generation) -> Writer {
+        let db = JournalDb::connect(&self.writer_url, holder, LEASE)
+            .await
+            .expect("the lease is free");
+        Writer::start_format_2(
+            db,
+            self.store.clone(),
+            generation,
+            UtcMicros::new(T0 + 100_000_000),
+            TEST_CLOCK_ERROR_NS,
+            custody(),
+        )
+        .await
+        .expect("a format-2 start")
     }
 
     async fn start(&self, holder: &str) -> Writer {
@@ -1036,7 +1059,7 @@ async fn a_replay_from_the_launch_checks_every_named_snapshot_against_the_state_
         .await
         .expect("the lease is free");
     let tail = db.tail().await.expect("tail").expect("a journal");
-    let mut chain = Chain::resume(tail);
+    let mut chain = Chain::resume(tail, RecordFormat::One);
     let crafted = {
         let mut b = real.clone();
         let last = b.len() - 1;
@@ -1348,8 +1371,14 @@ async fn after_a_region_loss_recovery_no_seal_is_claimed_skipped_and_times_still
         .await
         .expect("the lease is free");
     let g2 = Generation::new(0x7a2c_4f3b_0c9e_5a8f_1b2c_3d4e_5f60_7182);
-    let (_, record) = Chain::recover(g2, parent, Vec::new(), UtcMicros::new(T0 + 90_000_000))
-        .expect("a recovery record");
+    let (_, record) = Chain::recover(
+        g2,
+        parent,
+        RecordFormat::One,
+        Vec::new(),
+        UtcMicros::new(T0 + 90_000_000),
+    )
+    .expect("a recovery record");
     db.append(&[record]).await.expect("append");
     drop(db);
     tokio::time::sleep(PAST_LEASE).await;
@@ -1416,7 +1445,10 @@ async fn a_snapshot_record_of_a_format_that_never_was_is_refused() {
     let head = first.head();
     let records = first.records().await.expect("records");
     let last = records.last().expect("a record");
-    let mut chain = Chain::resume(Checkpoint::new(head, last.hash().expect("a hash")));
+    let mut chain = Chain::resume(
+        Checkpoint::new(head, last.hash().expect("a hash")),
+        RecordFormat::One,
+    );
     for format in [0, 4] {
         chain
             .append(
@@ -1888,7 +1920,13 @@ async fn a_launch_writes_its_book_listing_in_the_same_transaction() {
     let w = world().await;
     let writer = w.start("a").await;
     let records = writer.records().await.expect("the journal");
-    assert!(matches!(records[0].body, Body::Launch { rule_version: 1 }));
+    assert!(matches!(
+        records[0].body,
+        Body::Launch {
+            rule_version: 1,
+            custody: None
+        }
+    ));
     assert!(
         matches!(records[1].body, Body::BookListed),
         "{:?}",
@@ -2136,7 +2174,10 @@ impl World {
         let mut db = JournalDb::connect(&self.writer_url, "forger", LEASE)
             .await
             .expect("the lease is free");
-        let mut chain = Chain::resume(db.tail().await.expect("tail").expect("a journal"));
+        let mut chain = Chain::resume(
+            db.tail().await.expect("tail").expect("a journal"),
+            RecordFormat::One,
+        );
         let head = chain.head().position;
         self.store.put_snapshot(head, bytes).await.expect("put");
         let record = chain
@@ -2468,8 +2509,14 @@ async fn recovered_after_a_session(w: &World) -> Writer {
         .await
         .expect("the lease is free");
     let g2 = Generation::new(0x7a2c_4f3b_0c9e_5a8f_1b2c_3d4e_5f60_7182);
-    let (_, record) = Chain::recover(g2, parent, Vec::new(), UtcMicros::new(T0 + 90_000_000))
-        .expect("a recovery record");
+    let (_, record) = Chain::recover(
+        g2,
+        parent,
+        RecordFormat::One,
+        Vec::new(),
+        UtcMicros::new(T0 + 90_000_000),
+    )
+    .expect("a recovery record");
     db.append(&[record]).await.expect("append");
     drop(db);
     tokio::time::sleep(PAST_LEASE).await;
@@ -2592,4 +2639,259 @@ async fn the_round_trip_keeps_rejections_ties_and_the_fee_account() {
     let second = w.start("b").await;
     assert_eq!(second.restored_from(), Some(at));
     assert_eq!(second.engine(), &before);
+}
+
+fn custody() -> Custody {
+    Custody::new(
+        vec![Rail {
+            id: "BTC/bitcoin-regtest".to_owned(),
+            minimum: 10_000,
+            token: None,
+        }],
+        [
+            OperatorKey::from_bytes([1; 32]),
+            OperatorKey::from_bytes([2; 32]),
+        ],
+    )
+    .expect("custody terms")
+}
+
+const G2: Generation = Generation::new(0x2222_2222_2222_2222_2222_2222_2222_2222);
+const G3: Generation = Generation::new(0x3333_3333_3333_3333_3333_3333_3333_3333);
+
+#[tokio::test]
+async fn a_format_2_writer_upgrades_a_format_1_journal_once_and_alone() {
+    let w = world().await;
+    let mut first = w.start("a").await;
+    handle(&mut first, Request::OpenAccount(A)).await;
+    handle(&mut first, Request::Faucet(A, 0)).await;
+    accepted(&mut first, place(A, 1, Side::Buy, 10_000_000, 5)).await;
+    let before = first.records().await.expect("records");
+    let tail = before.last().expect("a tail").clone();
+    drop(first);
+    tokio::time::sleep(PAST_LEASE).await;
+    let mut upgraded = w.start_format_2("b", G2).await;
+    let after = upgraded.records().await.expect("records");
+    assert_eq!(
+        after.len(),
+        before.len() + 1,
+        "the upgrade is appended alone"
+    );
+    let upgrade = after.last().expect("the upgrade");
+    assert!(
+        alone(&transactions(&w).await, upgrade.position.seq()),
+        "the upgrade commits in a transaction of its own"
+    );
+    assert_eq!(upgrade.format, RecordFormat::Two);
+    assert_eq!(upgrade.position, Position::new(G2, tail.position.seq() + 1));
+    let Body::FormatUpgrade {
+        parent,
+        from_format,
+        ..
+    } = &upgrade.body
+    else {
+        panic!("not an upgrade: {:?}", upgrade.body)
+    };
+    assert_eq!(*from_format, 1);
+    assert_eq!(
+        *parent,
+        Checkpoint::new(tail.position, tail.hash().expect("a hash"))
+    );
+    accepted(&mut upgraded, place(A, 2, Side::Buy, 10_000_000, 1)).await;
+    let later = upgraded.records().await.expect("records");
+    assert!(
+        later[after.len()..]
+            .iter()
+            .all(|r| r.format == RecordFormat::Two && r.position.generation() == G2),
+        "records after the upgrade are format 2, in its generation"
+    );
+    let funds = upgraded.engine().funds(A);
+    drop(upgraded);
+    tokio::time::sleep(PAST_LEASE).await;
+    let again = w.start_format_2("c", G3).await;
+    let replayed = again.records().await.expect("records");
+    assert_eq!(replayed.len(), later.len(), "no second upgrade");
+    assert_eq!(
+        again.engine().funds(A),
+        funds,
+        "the upgraded journal replays"
+    );
+}
+
+#[tokio::test]
+async fn a_format_2_writer_on_an_empty_journal_launches_at_format_2() {
+    let w = world().await;
+    let writer = w.start_format_2("a", G1).await;
+    let records = writer.records().await.expect("records");
+    assert_eq!(records.len(), 2);
+    assert!(matches!(
+        records[0].body,
+        Body::Launch {
+            rule_version: 1,
+            custody: Some(_)
+        }
+    ));
+    assert!(matches!(records[1].body, Body::BookListed));
+    assert!(records.iter().all(|r| r.format == RecordFormat::Two));
+    assert!(
+        !records
+            .iter()
+            .any(|r| matches!(r.body, Body::FormatUpgrade { .. })),
+        "a format-2 launch needs no upgrade"
+    );
+    assert!(
+        !alone(&transactions(&w).await, 1),
+        "the launch and its listing commit together, so the check can tell"
+    );
+    drop(writer);
+    tokio::time::sleep(PAST_LEASE).await;
+    let again = w.start_format_2("b", G2).await;
+    assert_eq!(
+        again.records().await.expect("records"),
+        records,
+        "a format-2 journal replays and is not upgraded"
+    );
+    drop(again);
+    tokio::time::sleep(PAST_LEASE).await;
+    let db = JournalDb::connect(&w.writer_url, "c", LEASE)
+        .await
+        .expect("the lease is free");
+    Writer::start_from_launch(
+        db,
+        w.store.clone(),
+        G1,
+        UtcMicros::new(T0 + 200_000_000),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("a format-2 launch replays from the launch");
+}
+
+async fn transactions(w: &World) -> Vec<(i64, String)> {
+    let client = connect(&w.writer_url).await;
+    client
+        .query(
+            "SELECT seq, xmin::text FROM public.journal ORDER BY seq",
+            &[],
+        )
+        .await
+        .expect("the journal's rows")
+        .iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect()
+}
+
+fn alone(rows: &[(i64, String)], seq: u64) -> bool {
+    let seq = i64::try_from(seq).expect("a seq");
+    let Some((_, mine)) = rows.iter().find(|(s, _)| *s == seq) else {
+        return false;
+    };
+    rows.iter().filter(|(_, x)| x == mine).count() == 1
+}
+
+#[tokio::test]
+async fn a_format_2_writer_restored_from_a_snapshot_upgrades_after_it() {
+    let w = world().await;
+    let (writer, at) = snapshot_after_a_session(&w).await;
+    let before = writer.records().await.expect("records");
+    let tail = before.last().expect("a tail").clone();
+    drop(writer);
+    tokio::time::sleep(PAST_LEASE).await;
+    let upgraded = w.start_format_2("b", G2).await;
+    assert_eq!(
+        upgraded.restored_from(),
+        Some(at),
+        "restored from the snapshot"
+    );
+    let after = upgraded.records().await.expect("records");
+    assert_eq!(after.len(), before.len() + 1);
+    let upgrade = after.last().expect("the upgrade");
+    let Body::FormatUpgrade { parent, .. } = &upgrade.body else {
+        panic!("not an upgrade: {:?}", upgrade.body)
+    };
+    assert_eq!(
+        *parent,
+        Checkpoint::new(tail.position, tail.hash().expect("a hash"))
+    );
+    assert!(
+        alone(&transactions(&w).await, upgrade.position.seq()),
+        "the upgrade commits in a transaction of its own"
+    );
+    drop(upgraded);
+    tokio::time::sleep(PAST_LEASE).await;
+    let again = w.start_format_2("c", G3).await;
+    assert_eq!(
+        again.restored_from(),
+        Some(at),
+        "restored from the same snapshot"
+    );
+    assert_eq!(
+        again.records().await.expect("records"),
+        after,
+        "the upgrade after the snapshot replays, and nothing more is written"
+    );
+}
+
+#[tokio::test]
+async fn an_upgrade_between_a_seal_and_its_outcome_replays_and_the_outcome_names_the_seal() {
+    let w = world().await;
+    let mut crashed = w.start("a").await;
+    for account in [A, B] {
+        handle(&mut crashed, Request::OpenAccount(account)).await;
+        handle(&mut crashed, Request::Faucet(account, 0)).await;
+    }
+    accepted(&mut crashed, place(A, 1, Side::Buy, 10_000_000, 5)).await;
+    accepted(&mut crashed, place(B, 1, Side::Sell, 10_000_000, 5)).await;
+    let batch = crashed
+        .seal(
+            UtcMicros::new(T0 + 60_000_000),
+            UtcMicros::new(T0 + 60_000_100),
+            REF,
+        )
+        .await
+        .expect("seal, then the writer dies before the outcome");
+    drop(crashed);
+    tokio::time::sleep(PAST_LEASE).await;
+    let upgraded = w.start_format_2("b", G2).await;
+    let records = upgraded.records().await.expect("records");
+    let at = records
+        .iter()
+        .position(|r| matches!(r.body, Body::FormatUpgrade { .. }))
+        .expect("an upgrade");
+    assert_eq!(
+        records[at - 1].position,
+        batch,
+        "the upgrade follows the seal"
+    );
+    assert!(
+        alone(&transactions(&w).await, records[at].position.seq()),
+        "the upgrade commits alone, before the restored batch's outcome"
+    );
+    let Body::Outcome { batch: named, .. } = &records[at + 1].body else {
+        panic!(
+            "the outcome follows the upgrade: {:?}",
+            records[at + 1].body
+        )
+    };
+    assert_eq!(
+        *named, batch,
+        "the outcome names the seal across the generation change"
+    );
+    assert_eq!(records[at + 1].position.generation(), G2);
+    assert_eq!(upgraded.engine().funds(A).btc_available, 10_050_000);
+    drop(upgraded);
+    tokio::time::sleep(PAST_LEASE).await;
+    let db = JournalDb::connect(&w.writer_url, "c", LEASE)
+        .await
+        .expect("the lease is free");
+    let replayed = Writer::start_from_launch(
+        db,
+        w.store.clone(),
+        G1,
+        UtcMicros::new(T0 + 200_000_000),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("the journal replays from its launch through the upgrade");
+    assert_eq!(replayed.engine().funds(A).btc_available, 10_050_000);
 }

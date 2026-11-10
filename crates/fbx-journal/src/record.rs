@@ -7,6 +7,7 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::commitment::Commitment;
+use crate::custody::{Custody, RailWire};
 use crate::error::JournalError;
 use crate::hash::{Checkpoint, RecordHash, parse_hex32};
 use crate::kinds::{self, Asset, Credit, RecordedOutcome};
@@ -57,10 +58,25 @@ impl SkipReason {
 /// What a record says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Body {
-    /// The first record of the first generation. Its line carries record format 1's asset list
-    /// (section 3): BTC at scale 8 and USDT at scale 6.
+    /// The first record of the first generation. Under record format 1 its line carries format
+    /// 1's asset list (section 3): BTC at scale 8 and USDT at scale 6. Under record format 2 it
+    /// carries format 2's four assets and the generation's custody terms (section 2).
     Launch {
         /// The market rules' version at launch.
+        rule_version: u32,
+        /// The rails and operator keys: `Some` exactly for a format-2 launch.
+        custody: Option<Custody>,
+    },
+    /// The first record of a new generation that moves the journal from record format 1 to
+    /// record format 2, chained from the tail of its parent (record format 2, section 1).
+    FormatUpgrade {
+        /// The tail of the active chain the upgrade continues from.
+        parent: Checkpoint,
+        /// The parent's record format: 1.
+        from_format: u64,
+        /// The generation's rails and operator keys.
+        custody: Custody,
+        /// The market rules' version: 1.
         rule_version: u32,
     },
     /// The book the launch lists, right after the launch in the same transaction: under record
@@ -272,11 +288,43 @@ struct LaunchWire {
     rule_version: u32,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Launch2Wire {
+    assets: Vec<AssetScale>,
+    operators: Vec<String>,
+    rails: Vec<RailWire>,
+    rule_version: u32,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpgradeWire {
+    assets: Vec<AssetScale>,
+    from_format: u64,
+    operators: Vec<String>,
+    parent_gen: String,
+    parent_hash: String,
+    parent_seq: u64,
+    rails: Vec<RailWire>,
+    rule_version: u32,
+}
+
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct AssetScale {
     asset: String,
     scale: u32,
+}
+
+fn format_2_assets() -> Vec<AssetScale> {
+    [("BTC", 8), ("ETH", 18), ("TRX", 6), ("USDT", 6)]
+        .into_iter()
+        .map(|(asset, scale)| AssetScale {
+            asset: asset.to_owned(),
+            scale,
+        })
+        .collect()
 }
 
 fn format_1_assets() -> Vec<AssetScale> {
@@ -367,6 +415,7 @@ impl Body {
         }
         match self {
             Self::Launch { .. } => "launch",
+            Self::FormatUpgrade { .. } => "format_upgrade",
             Self::BookListed => "book_listed",
             Self::ClockSample { .. } => "clock_sample",
             Self::Seal { .. } => "seal",
@@ -392,10 +441,43 @@ impl Body {
             return Ok(value);
         }
         match self {
-            Self::Launch { rule_version } => to_value(&LaunchWire {
+            Self::Launch {
+                rule_version,
+                custody: None,
+            } => to_value(&LaunchWire {
                 assets: format_1_assets(),
                 rule_version: *rule_version,
             }),
+            Self::Launch {
+                rule_version,
+                custody: Some(custody),
+            } => {
+                let (rails, operators) = custody.to_wire();
+                to_value(&Launch2Wire {
+                    assets: format_2_assets(),
+                    operators,
+                    rails,
+                    rule_version: *rule_version,
+                })
+            }
+            Self::FormatUpgrade {
+                parent,
+                from_format,
+                custody,
+                rule_version,
+            } => {
+                let (rails, operators) = custody.to_wire();
+                to_value(&UpgradeWire {
+                    assets: format_2_assets(),
+                    from_format: *from_format,
+                    operators,
+                    parent_gen: format!("{:032x}", parent.position.generation().get()),
+                    parent_hash: parent.hash.to_string(),
+                    parent_seq: parent.position.seq(),
+                    rails,
+                    rule_version: *rule_version,
+                })
+            }
             Self::BookListed => Ok(format_1_listing()),
             Self::ClockSample {
                 offset_ns,
@@ -429,7 +511,69 @@ impl Body {
         }
     }
 
-    fn from_value(kind: &str, mut value: Value) -> Result<Self, JournalError> {
+    fn generation_start(
+        kind: &str,
+        value: &Value,
+        format: RecordFormat,
+    ) -> Option<Result<Self, JournalError>> {
+        match kind {
+            "launch" => Some(Self::launch_from_value(value.clone(), format)),
+            "format_upgrade" => Some(Self::upgrade_from_value(value.clone())),
+            _ => None,
+        }
+    }
+
+    fn launch_from_value(value: Value, format: RecordFormat) -> Result<Self, JournalError> {
+        if format == RecordFormat::One {
+            let w: LaunchWire = from_value(value)?;
+            if w.assets != format_1_assets() {
+                return Err(JournalError::new(
+                    "a launch's asset list other than record format 1's",
+                    "launch",
+                ));
+            }
+            return Ok(Self::Launch {
+                rule_version: w.rule_version,
+                custody: None,
+            });
+        }
+        let w: Launch2Wire = from_value(value)?;
+        if w.assets != format_2_assets() {
+            return Err(JournalError::new(
+                "a format-2 launch's asset list other than record format 2's",
+                "launch",
+            ));
+        }
+        Ok(Self::Launch {
+            rule_version: w.rule_version,
+            custody: Some(Custody::from_wire(w.rails, &w.operators)?),
+        })
+    }
+
+    fn upgrade_from_value(value: Value) -> Result<Self, JournalError> {
+        let w: UpgradeWire = from_value(value)?;
+        if w.assets != format_2_assets() {
+            return Err(JournalError::new(
+                "an upgrade's asset list other than record format 2's",
+                "format_upgrade",
+            ));
+        }
+        Ok(Self::FormatUpgrade {
+            parent: Checkpoint::new(
+                Position::new(Generation::new(parse_hex128(&w.parent_gen)?), w.parent_seq),
+                w.parent_hash.parse()?,
+            ),
+            from_format: w.from_format,
+            custody: Custody::from_wire(w.rails, &w.operators)?,
+            rule_version: w.rule_version,
+        })
+    }
+
+    fn from_value(
+        kind: &str,
+        mut value: Value,
+        format: RecordFormat,
+    ) -> Result<Self, JournalError> {
         if kinds::names_the_book(kind) {
             let book = value
                 .as_object_mut()
@@ -444,19 +588,10 @@ impl Body {
         if let Some(body) = kinds::from_value(kind, &value) {
             return body;
         }
+        if let Some(body) = Self::generation_start(kind, &value, format) {
+            return body;
+        }
         Ok(match kind {
-            "launch" => {
-                let w: LaunchWire = from_value(value)?;
-                if w.assets != format_1_assets() {
-                    return Err(JournalError::new(
-                        "a launch's asset list other than record format 1's",
-                        kind,
-                    ));
-                }
-                Self::Launch {
-                    rule_version: w.rule_version,
-                }
-            }
             "book_listed" => {
                 if value != format_1_listing() {
                     return Err(JournalError::new(
@@ -508,8 +643,36 @@ impl Body {
     }
 }
 
-/// The record format every line this writer makes carries in `fmt`, and the only one it reads
-/// (record format 1, section 1).
+/// The record formats a line may carry in `fmt` (record format 1, section 1; record format 2,
+/// section 1). Every record of a generation carries its first record's format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RecordFormat {
+    /// Record format 1 (`specs/001a-record-format-1.md`).
+    One,
+    /// Record format 2 (`specs/001c-record-format-2.md`): custody.
+    Two,
+}
+
+impl RecordFormat {
+    /// The number a line carries in `fmt`.
+    #[must_use]
+    pub const fn number(self) -> u64 {
+        match self {
+            Self::One => 1,
+            Self::Two => 2,
+        }
+    }
+
+    fn from_number(n: u64) -> Option<Self> {
+        match n {
+            1 => Some(Self::One),
+            2 => Some(Self::Two),
+            _ => None,
+        }
+    }
+}
+
+/// Record format 1's number, which snapshot encoding 3 carries as its `record_format`.
 pub const RECORD_FORMAT: u64 = 1;
 
 /// One journal record (spec 1 Records 2).
@@ -521,6 +684,8 @@ pub const RECORD_FORMAT: u64 = 1;
 pub struct Record {
     /// Where the record sits in the journal.
     pub position: Position,
+    /// The record format of its generation.
+    pub format: RecordFormat,
     /// When the writer made it.
     pub time: UtcMicros,
     /// The account's pseudonymous id, if the record concerns one account.
@@ -539,11 +704,12 @@ impl Record {
     /// Fails if a number is above [`MAX_JSON_INT`] or a time is out of range.
     pub fn to_line(&self) -> Result<String, JournalError> {
         self.check_generation_rules()?;
+        self.check_format()?;
         kinds::check_format_1(&self.body)?;
         let wire = RecordWire {
             account: self.account.map(|a| format!("{:032x}", a.get())),
             body: self.body.to_value()?,
-            fmt: RECORD_FORMAT,
+            fmt: self.format.number(),
             generation: format!("{:032x}", self.position.generation().get()),
             kind: self.body.kind().to_owned(),
             prev: self.prev.to_string(),
@@ -556,11 +722,42 @@ impl Record {
         Ok(out)
     }
 
+    fn check_format(&self) -> Result<(), JournalError> {
+        match (&self.body, self.format) {
+            (Body::Launch { custody: None, .. }, RecordFormat::Two) => Err(JournalError::new(
+                "a format-2 launch carries rails and operator keys",
+                self.position,
+            )),
+            (
+                Body::Launch {
+                    custody: Some(_), ..
+                },
+                RecordFormat::One,
+            ) => Err(JournalError::new(
+                "a format-1 launch carries no rails or operator keys",
+                self.position,
+            )),
+            (Body::FormatUpgrade { .. }, RecordFormat::One) => Err(JournalError::new(
+                "a format_upgrade is a format-2 record",
+                self.position,
+            )),
+            (Body::FormatUpgrade { from_format, .. }, format)
+                if *from_format == 0 || *from_format >= format.number() =>
+            {
+                Err(JournalError::new(
+                    "an upgrade's from_format is not below its own format",
+                    from_format,
+                ))
+            }
+            (Body::FormatUpgrade { rule_version, .. }, _) if *rule_version != 1 => Err(
+                JournalError::new("an upgrade's rule version is not 1", rule_version),
+            ),
+            _ => Ok(()),
+        }
+    }
+
     fn check_generation_rules(&self) -> Result<(), JournalError> {
-        let starts = matches!(
-            self.body,
-            Body::Launch { .. } | Body::RegionLossRecovery { .. }
-        );
+        let starts = self.starts_generation();
         if starts && self.account.is_some() {
             return Err(JournalError::new(
                 "a generation's first record concerns no account",
@@ -584,6 +781,16 @@ impl Record {
                     self.position,
                 ))
             }
+            Body::FormatUpgrade { parent, .. }
+                if parent.position.generation() == self.position.generation()
+                    || parent.position.seq().checked_add(1) != Some(self.position.seq())
+                    || self.prev != parent.hash =>
+            {
+                Err(JournalError::new(
+                    "an upgrade record starts a new generation right after its parent and chains from it",
+                    self.position,
+                ))
+            }
             _ => Ok(()),
         }
     }
@@ -591,7 +798,7 @@ impl Record {
     pub(crate) const fn starts_generation(&self) -> bool {
         matches!(
             self.body,
-            Body::Launch { .. } | Body::RegionLossRecovery { .. }
+            Body::Launch { .. } | Body::RegionLossRecovery { .. } | Body::FormatUpgrade { .. }
         )
     }
 
@@ -614,16 +821,24 @@ impl Record {
     pub fn parse_line(line: &str) -> Result<Self, JournalError> {
         let value: Value =
             serde_json::from_str(line).map_err(|e| JournalError::new("not JSON", e))?;
-        match value.get("fmt") {
-            Some(Value::Number(n)) if n.as_u64() == Some(RECORD_FORMAT) => {}
+        let format = match value.get("fmt") {
+            Some(Value::Number(n)) => match n.as_u64().and_then(RecordFormat::from_number) {
+                Some(format) => format,
+                None => {
+                    return Err(JournalError::new(
+                        "record format",
+                        format!("{n} is not 1 or 2"),
+                    ));
+                }
+            },
             Some(other) => {
                 return Err(JournalError::new(
                     "record format",
-                    format!("{other} is not {RECORD_FORMAT}"),
+                    format!("{other} is not 1 or 2"),
                 ));
             }
             None => return Err(JournalError::new("record format", "missing")),
-        }
+        };
         let mut again = String::new();
         canonical(&value, &mut again)?;
         if again != line {
@@ -635,6 +850,7 @@ impl Record {
         }
         let record = Self {
             position: Position::new(Generation::new(parse_hex128(&wire.generation)?), wire.seq),
+            format,
             time: parse_time(&wire.time)?,
             account: wire
                 .account
@@ -643,7 +859,7 @@ impl Record {
                 .transpose()?
                 .map(AccountId::new),
             prev: wire.prev.parse()?,
-            body: Body::from_value(&wire.kind, wire.body)?,
+            body: Body::from_value(&wire.kind, wire.body, format)?,
         };
         if record.to_line()? != line {
             return Err(JournalError::new("does not re-encode to itself", line));

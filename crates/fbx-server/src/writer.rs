@@ -6,7 +6,8 @@ use fbx_core::engine::{Answer, Engine, Place};
 use fbx_core::{AccountId, Lots, OrderId, Price};
 use fbx_io::{Archiver, JournalDb, SegmentStore};
 use fbx_journal::{
-    Body, Chain, Checkpoint, Generation, MAX_JSON_INT, Position, Record, SkipReason, UtcMicros,
+    Body, Chain, Checkpoint, Custody, Generation, MAX_JSON_INT, Position, Record, RecordFormat,
+    SkipReason, UtcMicros,
 };
 
 use crate::book::{Book, Final, Resume, Settled, Tx};
@@ -116,6 +117,36 @@ impl Writer {
             now,
             clock_error_ns,
             true,
+            None,
+        ))
+        .await
+    }
+
+    /// Starts as [`Writer::start`] does, as a record format 2 writer with the custody terms
+    /// `custody` (record format 2, section 1): an empty journal is launched at format 2 as
+    /// `generation`; a format-1 journal is replayed and then moved to format 2 by one
+    /// `format_upgrade` record, alone in its transaction and before anything else, starting
+    /// `generation`, which must be new; a format-2 journal is replayed.
+    ///
+    /// # Errors
+    ///
+    /// As [`Writer::start`], and fails if the upgrade cannot be written.
+    pub async fn start_format_2(
+        db: JournalDb,
+        store: SegmentStore,
+        generation: Generation,
+        now: UtcMicros,
+        clock_error_ns: u64,
+        custody: Custody,
+    ) -> Result<Self, WriterError> {
+        Box::pin(Self::begin(
+            db,
+            store,
+            generation,
+            now,
+            clock_error_ns,
+            true,
+            Some(custody),
         ))
         .await
     }
@@ -142,6 +173,7 @@ impl Writer {
             now,
             clock_error_ns,
             false,
+            None,
         ))
         .await
     }
@@ -153,6 +185,7 @@ impl Writer {
         now: UtcMicros,
         clock_error_ns: u64,
         use_snapshots: bool,
+        custody: Option<Custody>,
     ) -> Result<Self, WriterError> {
         db.renew().await?;
         let restored = if use_snapshots {
@@ -171,7 +204,10 @@ impl Writer {
             check(&mut db, Threshold::Unit).await?;
             let records = db.records(1).await?;
             if records.is_empty() {
-                let (mut chain, launch) = Chain::launch(generation, now, RULE_VERSION)?;
+                let (mut chain, launch) = match custody.clone() {
+                    Some(terms) => Chain::launch_format_2(generation, now, RULE_VERSION, terms)?,
+                    None => Chain::launch(generation, now, RULE_VERSION)?,
+                };
                 let listed = chain.append(now, None, Body::BookListed)?;
                 check(&mut db, Threshold::Unit).await?;
                 db.append(&[launch.clone(), listed]).await?;
@@ -183,6 +219,15 @@ impl Writer {
                 let (chain, book) = replay(&records, &mut Lease(&mut db)).await?;
                 (None, chain, book)
             }
+        };
+        let chain = match custody {
+            Some(terms) if chain.format() == RecordFormat::One => {
+                let (upgraded, record) = chain.upgrade(generation, now, terms)?;
+                check(&mut db, Threshold::Unit).await?;
+                db.append(&[record]).await?;
+                upgraded
+            }
+            _ => chain,
         };
         db.renew().await?;
         let archiver = Archiver::reconcile(&mut db, &store).await?;

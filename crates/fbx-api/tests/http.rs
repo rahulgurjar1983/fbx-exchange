@@ -17,7 +17,7 @@ use fbx_api::signing::{hex, sign};
 use fbx_api::{Clock, ClockHealth, FixedFeed, ManualClock, Quote, ServiceConfig, SystemClock};
 use fbx_core::{AccountId, Price};
 use fbx_io::{JournalDb, SegmentStore, install};
-use fbx_journal::{Body, Chain, Checkpoint, Generation, Record, UtcMicros};
+use fbx_journal::{Body, Chain, Checkpoint, Generation, Record, RecordFormat, UtcMicros};
 use fbx_server::Writer;
 use rand::RngExt;
 use serde_json::{Value, json};
@@ -1086,8 +1086,8 @@ async fn journal_recovered(p: &Parts) -> (Generation, usize, u64) {
         .await
         .expect("the lease is free");
     let g2 = Generation::new(0x7a2c_4f3b_0c9e_5a8f_1b2c_3d4e_5f60_7182);
-    let (_, recovery) =
-        Chain::recover(g2, parent, Vec::new(), now_micros()).expect("a recovery record");
+    let (_, recovery) = Chain::recover(g2, parent, RecordFormat::One, Vec::new(), now_micros())
+        .expect("a recovery record");
     let recovery_seq = recovery.position.seq();
     db.append(&[recovery]).await.expect("append");
     drop(db);

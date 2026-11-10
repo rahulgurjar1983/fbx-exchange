@@ -1,9 +1,10 @@
 use fbx_core::AccountId;
 
+use crate::custody::Custody;
 use crate::error::JournalError;
 use crate::hash::{Checkpoint, RecordHash};
 use crate::position::{Generation, Position, UtcMicros};
-use crate::record::{Body, Record};
+use crate::record::{Body, Record, RecordFormat};
 use crate::segment::SegmentKey;
 
 /// The writer's end of the journal: it numbers and chains each new record.
@@ -12,6 +13,7 @@ use crate::segment::SegmentKey;
 #[derive(Debug, Clone)]
 pub struct Chain {
     head: Checkpoint,
+    format: RecordFormat,
 }
 
 impl Chain {
@@ -27,15 +29,96 @@ impl Chain {
     ) -> Result<(Self, Record), JournalError> {
         let mut chain = Self {
             head: Checkpoint::before_launch(generation),
+            format: RecordFormat::One,
         };
-        let record = chain.push(time, None, Body::Launch { rule_version })?;
+        let record = chain.push(
+            time,
+            None,
+            Body::Launch {
+                rule_version,
+                custody: None,
+            },
+        )?;
+        Ok((chain, record))
+    }
+
+    /// Starts the first generation of a format-2 journal with its launch record at sequence
+    /// number 1, carrying the generation's rails and operator keys (record format 2, section 1).
+    ///
+    /// # Errors
+    ///
+    /// Fails if the record cannot be encoded.
+    pub fn launch_format_2(
+        generation: Generation,
+        time: UtcMicros,
+        rule_version: u32,
+        custody: Custody,
+    ) -> Result<(Self, Record), JournalError> {
+        let mut chain = Self {
+            head: Checkpoint::before_launch(generation),
+            format: RecordFormat::Two,
+        };
+        let record = chain.push(
+            time,
+            None,
+            Body::Launch {
+                rule_version,
+                custody: Some(custody),
+            },
+        )?;
+        Ok((chain, record))
+    }
+
+    /// Moves a format-1 journal to record format 2: a new generation whose first record is the
+    /// `format_upgrade`, chained from this chain's head (record format 2, section 1).
+    ///
+    /// # Errors
+    ///
+    /// Fails if this chain is not record format 1, if `generation` is this chain's, or if the
+    /// record cannot be encoded or the sequence number would overflow.
+    pub fn upgrade(
+        &self,
+        generation: Generation,
+        time: UtcMicros,
+        custody: Custody,
+    ) -> Result<(Self, Record), JournalError> {
+        if self.format != RecordFormat::One {
+            return Err(JournalError::new(
+                "only a format-1 journal upgrades to format 2",
+                self.head.position,
+            ));
+        }
+        if generation == self.head.position.generation() {
+            return Err(JournalError::new(
+                "an upgrade must start a new generation",
+                self.head.position,
+            ));
+        }
+        let parent = self.head;
+        let mut chain = Self {
+            head: Checkpoint::new(
+                Position::new(generation, parent.position.seq()),
+                parent.hash,
+            ),
+            format: RecordFormat::Two,
+        };
+        let record = chain.push(
+            time,
+            None,
+            Body::FormatUpgrade {
+                parent,
+                from_format: RecordFormat::One.number(),
+                custody,
+                rule_version: 1,
+            },
+        )?;
         Ok((chain, record))
     }
 
     /// Starts a new generation after a primary-region recovery (spec 1 Records 3).
     ///
     /// Its first record is the recovery record, at the sequence number after `parent` and
-    /// chained from `parent`'s hash.
+    /// chained from `parent`'s hash, in `format`, the record format of `parent`'s generation.
     ///
     /// # Errors
     ///
@@ -43,6 +126,7 @@ impl Chain {
     pub fn recover(
         generation: Generation,
         parent: Checkpoint,
+        format: RecordFormat,
         orphaned: Vec<SegmentKey>,
         time: UtcMicros,
     ) -> Result<(Self, Record), JournalError> {
@@ -57,6 +141,7 @@ impl Chain {
                 Position::new(generation, parent.position.seq()),
                 parent.hash,
             ),
+            format,
         };
         let record = chain.push(time, None, Body::RegionLossRecovery { parent, orphaned })?;
         Ok((chain, record))
@@ -66,8 +151,8 @@ impl Chain {
     ///
     /// # Errors
     ///
-    /// Fails if `body` is a launch or recovery, which only [`Chain::launch`] and
-    /// [`Chain::recover`] write, if the record cannot be encoded, or if the sequence number
+    /// Fails if `body` is a launch, recovery or upgrade, which only [`Chain::launch`],
+    /// [`Chain::launch_format_2`], [`Chain::recover`] and [`Chain::upgrade`] write, if the record cannot be encoded, or if the sequence number
     /// would overflow; the head does not move.
     pub fn append(
         &mut self,
@@ -75,9 +160,12 @@ impl Chain {
         account: Option<AccountId>,
         body: Body,
     ) -> Result<Record, JournalError> {
-        if matches!(body, Body::Launch { .. } | Body::RegionLossRecovery { .. }) {
+        if matches!(
+            body,
+            Body::Launch { .. } | Body::RegionLossRecovery { .. } | Body::FormatUpgrade { .. }
+        ) {
             return Err(JournalError::new(
-                "launch and recovery records come only from their constructors",
+                "launch, recovery and upgrade records come only from their constructors",
                 self.head.position,
             ));
         }
@@ -101,6 +189,7 @@ impl Chain {
             ))?;
         let record = Record {
             position: Position::new(self.head.position.generation(), seq),
+            format: self.format,
             time,
             account,
             prev: self.head.hash,
@@ -111,10 +200,17 @@ impl Chain {
         Ok(record)
     }
 
-    /// Continues a journal whose last record is `head`, as a restarted writer does.
+    /// Continues a journal whose last record is `head`, in its generation's record `format`,
+    /// as a restarted writer does.
     #[must_use]
-    pub const fn resume(head: Checkpoint) -> Self {
-        Self { head }
+    pub const fn resume(head: Checkpoint, format: RecordFormat) -> Self {
+        Self { head, format }
+    }
+
+    /// The record format the chain writes.
+    #[must_use]
+    pub const fn format(&self) -> RecordFormat {
+        self.format
     }
 
     /// The last record written: its position and hash.

@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::hash::Checkpoint;
 use crate::position::{Generation, Position, UtcMicros};
-use crate::record::{Body, Record};
+use crate::record::{Body, Record, RecordFormat};
 use crate::segment::{Segment, SegmentKey};
 
 /// Why a walk ended.
@@ -130,7 +130,19 @@ impl<'a> Store<'a> {
             let Some(first) = first else {
                 continue;
             };
-            if let Body::RegionLossRecovery { parent, orphaned } = &first.body {
+            let start = match &first.body {
+                Body::RegionLossRecovery { parent, orphaned } => Some((
+                    *parent,
+                    orphaned
+                        .iter()
+                        .map(|k| k.generation())
+                        .collect::<BTreeSet<_>>(),
+                )),
+                Body::FormatUpgrade { parent, .. } => Some((*parent, BTreeSet::new())),
+                _ => None,
+            };
+            if let Some((parent, orphaned)) = start {
+                let parent = &parent;
                 let follows = parent.position.seq().checked_add(1) == Some(first.position.seq());
                 if follows && first.prev == parent.hash {
                     let generation = first.position.generation();
@@ -142,7 +154,7 @@ impl<'a> Store<'a> {
                     branches.entry(*parent).or_default().push(Branch {
                         generation,
                         time: first.time,
-                        orphaned: orphaned.iter().map(|k| k.generation()).collect(),
+                        orphaned,
                         sound,
                     });
                 }
@@ -214,11 +226,37 @@ impl Store<'_> {
     }
 }
 
+fn in_format(record: &Record, format: Option<RecordFormat>) -> bool {
+    match &record.body {
+        Body::Launch { .. } => true,
+        Body::FormatUpgrade { .. } => format == Some(RecordFormat::One),
+        _ => format.is_none_or(|f| f == record.format),
+    }
+}
+
+impl Store<'_> {
+    fn format_at(&mut self, at: Position) -> Option<RecordFormat> {
+        if at.seq() == 0 {
+            return None;
+        }
+        let key = self
+            .by_generation
+            .get(&at.generation())?
+            .range(..=at.seq())
+            .next_back()
+            .map(|(_, k)| *k)?;
+        self.read(key)?
+            .iter()
+            .find(|r| r.position == at)
+            .map(|r| r.format)
+    }
+}
+
 fn starts_wrongly(record: &Record, end: Checkpoint) -> bool {
     let launch_due = end.position.seq() == 0;
     match &record.body {
         Body::Launch { .. } => !launch_due,
-        Body::RegionLossRecovery { parent, .. } => {
+        Body::RegionLossRecovery { parent, .. } | Body::FormatUpgrade { parent, .. } => {
             *parent != end || record.position.generation() == end.position.generation()
         }
         _ => launch_due,
@@ -227,12 +265,36 @@ fn starts_wrongly(record: &Record, end: Checkpoint) -> bool {
 
 /// Walks the active chain from `from` through `segments`, keyed as stored.
 ///
-/// It reads records in sequence order. At a position where a later generation's recovery
-/// record names it as parent with the matching hash, the walk moves to that generation; when
-/// several do, it takes the one whose recovery record names every other's generation as
-/// orphaned. It ends at the first missing, failing or overlapping segment.
+/// It reads records in sequence order. At a position where a later generation's recovery or
+/// upgrade record names it as parent with the matching hash, the walk moves to that generation;
+/// when several do, it takes the one whose first record names every other's generation as
+/// orphaned. Every record of a generation carries its first record's format, and a recovery its
+/// parent's; a record that does not ends the walk as a mismatch. It ends at the first missing,
+/// failing or overlapping segment.
 #[must_use]
 pub fn walk(segments: &BTreeMap<SegmentKey, Vec<u8>>, from: Checkpoint) -> Walk {
+    walk_with(segments, from, None)
+}
+
+/// Walks as [`walk`] does from a checkpoint whose record is of `format`.
+///
+/// For a caller that trusts a checkpoint whose own segment may be missing: [`walk`] reads the
+/// format from that record and, without it, cannot hold the first records after the checkpoint
+/// to it.
+#[must_use]
+pub fn walk_from(
+    segments: &BTreeMap<SegmentKey, Vec<u8>>,
+    from: Checkpoint,
+    format: RecordFormat,
+) -> Walk {
+    walk_with(segments, from, Some(format))
+}
+
+fn walk_with(
+    segments: &BTreeMap<SegmentKey, Vec<u8>>,
+    from: Checkpoint,
+    known: Option<RecordFormat>,
+) -> Walk {
     let mut store = Store::new(segments);
     let overlaps = store.overlaps();
     let branches = store.branches(&overlaps, from);
@@ -246,6 +308,7 @@ pub fn walk(segments: &BTreeMap<SegmentKey, Vec<u8>>, from: Checkpoint) -> Walk 
     };
     let mut reached: BTreeSet<SegmentKey> = BTreeSet::new();
     let mut generation = from.position.generation();
+    let mut format = known.or_else(|| store.format_at(from.position));
     let before: Vec<SegmentKey> = store
         .by_generation
         .get(&generation)
@@ -308,12 +371,15 @@ pub fn walk(segments: &BTreeMap<SegmentKey, Vec<u8>>, from: Checkpoint) -> Walk 
         };
         for record in &records[start..] {
             let hash = record.hash().ok();
-            let Some(hash) =
-                hash.filter(|_| record.prev == walk.end.hash && !starts_wrongly(record, walk.end))
-            else {
+            let Some(hash) = hash.filter(|_| {
+                record.prev == walk.end.hash
+                    && !starts_wrongly(record, walk.end)
+                    && in_format(record, format)
+            }) else {
                 walk.stop = Stop::Mismatch(key);
                 break 'chain;
             };
+            format = Some(record.format);
             reached.insert(key);
             walk.end = Checkpoint::new(record.position, hash);
             walk.records.push(record.clone());
