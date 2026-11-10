@@ -361,6 +361,7 @@ def main():
         plants[f"{kind} with an extra field"] = (0, kind, setter(["body", "extra"], 1), "has exactly its fields")
         for field in fields:
             plants[f"{kind} with {field} of the wrong type"] = (0, kind, setter(["body", field], [[]]), f"{kind}.{field} has its type and grammar")
+    foreign = json.loads(upgrade[first(upgrade, "foreign_received")]["line"])["body"]["identity"]
     big = 2**53
     G = "has its type and grammar"
     plants.update({
@@ -408,6 +409,9 @@ def main():
         "a signed decimal +1": (0, "balance", body(available="+1"), "available is a signed decimal string"),
         "a signed decimal -01": (0, "balance", body(available="-01"), "available is a signed decimal string"),
         "a reconciliation whose out entries are out of order": (0, "reconciliation", lambda r: r["body"].update(final_unjournaled_out=r["body"]["final_unjournaled_out"][::-1]), "reconciliation.final_unjournaled_out " + G),
+        "a reconciliation whose heights are out of order": (0, "reconciliation", lambda r: r["body"].update(heights=[dict(r["body"]["heights"][0], rail="BTC/bitcoin-testnet4"), r["body"]["heights"][0]]), "reconciliation.heights " + G),
+        "a reconciliation naming a rail twice in heights": (0, "reconciliation", lambda r: r["body"].update(heights=r["body"]["heights"] * 2), "reconciliation.heights " + G),
+        "a reconciliation naming a foreign transfer twice": (0, "reconciliation", lambda r: r["body"].update(foreign=[foreign, foreign]), "reconciliation.foreign " + G),
         "a reconciliation whose equation is off by 1": (0, "reconciliation", body(difference="1"), "holdings + out - in - owed = difference"),
         "a reconciliation whose owed is not the sum at its cut": (0, "reconciliation", lambda r: r["body"].update(owed=str(int(r["body"]["owed"]) + 1), holdings=str(int(r["body"]["holdings"]) + 1)), "owed is U + S + H + F"),
         "a reconciliation whose cut is not before it": (0, "reconciliation", lambda r: r["body"]["cut"].update(seq=r["seq"]), "the cut is at or after"),

@@ -3,6 +3,7 @@
 //! fields, types and grammars is refused.
 
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 
 use fbx_journal::{Body, Checkpoint, Generation, Record, Segment, SegmentKey, Stop, walk};
 use serde_json::{Value, json};
@@ -14,12 +15,18 @@ const BTC_SUSPENSE: &str = "ff020000000000000000000000425443";
 const USDT_HOUSE: &str = "ff010000000000000000000055534454";
 const SEGMENT: &str = "9b8a7c6d5e4f30211203f4e5d6c7b8a9";
 
+#[derive(Clone)]
 struct Line {
     line: String,
     hash: String,
 }
 
 fn journals() -> Vec<Vec<Line>> {
+    static JOURNALS: OnceLock<Vec<Vec<Line>>> = OnceLock::new();
+    JOURNALS.get_or_init(read_journals).clone()
+}
+
+fn read_journals() -> Vec<Vec<Line>> {
     let doc: Value = serde_json::from_str(include_str!("record_lines_format2.json"))
         .expect("the format-2 vectors parse");
     doc["journals"]
