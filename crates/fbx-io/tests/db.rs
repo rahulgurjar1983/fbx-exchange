@@ -80,6 +80,7 @@ async fn fresh_named(name: &str, role: &str, password: &str) -> Db {
     root.batch_execute(&format!("CREATE DATABASE {quoted}"))
         .await
         .expect("a test database");
+    let database = Dropped::new(&base, name);
     let admin_url = with_database(&base, &encode(name));
     let mut admin = connect(&admin_url).await;
     install(&mut admin, role, password).await.expect("install");
@@ -87,7 +88,7 @@ async fn fresh_named(name: &str, role: &str, password: &str) -> Db {
         writer_url: with_user(&admin_url, &encode(role), &encode(password)),
         admin_url,
         role: role.to_owned(),
-        _database: Dropped::new(&base, name),
+        _database: database,
     }
 }
 

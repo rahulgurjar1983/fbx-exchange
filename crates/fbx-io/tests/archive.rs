@@ -56,6 +56,7 @@ async fn world() -> World {
     root.batch_execute(&format!("CREATE DATABASE {name}"))
         .await
         .expect("a test database");
+    let database = Dropped::new(&base, &name);
     let (prefix, _) = base.rsplit_once('/').expect("a URL with a database");
     let admin_url = format!("{prefix}/{name}");
     let mut admin = connect(&admin_url).await;
@@ -112,7 +113,7 @@ async fn world() -> World {
         writer_url: format!("{scheme}://{role}:{password}@{host}"),
         s3,
         bucket,
-        _database: Dropped::new(&base, &name),
+        _database: database,
     }
 }
 
