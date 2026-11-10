@@ -20,6 +20,7 @@ use fbx_journal::{
     Body, Chain, Checkpoint, Generation, MAX_JSON_INT, RecordFormat, SkipReason, UtcMicros,
 };
 use fbx_server::{Request, Writer};
+use fbx_test_db::Dropped;
 use rand::RngExt;
 use tokio_postgres::{Client, NoTls};
 
@@ -97,6 +98,7 @@ struct World {
     writer_url: String,
     s3: S3,
     bucket: String,
+    _database: Dropped,
 }
 
 async fn world(with_bucket: bool) -> World {
@@ -126,6 +128,7 @@ async fn world(with_bucket: bool) -> World {
         writer_url: format!("{scheme}://{role}:{password}@{host}"),
         s3,
         bucket,
+        _database: Dropped::new(&base, &name),
     }
 }
 

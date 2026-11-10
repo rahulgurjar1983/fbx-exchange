@@ -16,6 +16,7 @@ use fbx_journal::{
     Rail, RecordFormat, SealedState, SkipReason, UtcMicros, walk,
 };
 use fbx_server::{Request, Resume, SNAPSHOT_FORMAT, Writer};
+use fbx_test_db::Dropped;
 use rand::Rng;
 use tokio_postgres::{Client, NoTls};
 
@@ -50,6 +51,7 @@ struct World {
     writer_url: String,
     store: SegmentStore,
     bucket: String,
+    _database: Dropped,
 }
 
 async fn world() -> World {
@@ -116,6 +118,7 @@ async fn world() -> World {
         writer_url: format!("{scheme}://{role}:{password}@{host}"),
         store: SegmentStore::new(s3, &bucket),
         bucket,
+        _database: Dropped::new(&base, &name),
     }
 }
 

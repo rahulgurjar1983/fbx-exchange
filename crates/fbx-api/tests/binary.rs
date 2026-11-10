@@ -17,6 +17,7 @@ use axum_server::tls_rustls::RustlsConfig;
 use fbx_api::parse_book;
 use fbx_io::install;
 use fbx_journal::{Body, MAX_JSON_INT, Record, SkipReason};
+use fbx_test_db::Dropped;
 use rand::RngExt;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -42,7 +43,7 @@ async fn connect(url: &str) -> Client {
     client
 }
 
-async fn database(tag: u64, what: &str) -> String {
+async fn database(tag: u64, what: &str) -> (String, Dropped) {
     let base = env("FBX_TEST_DATABASE_URL");
     let root = connect(&base).await;
     let name = format!("fbx_{what}_{tag:016x}");
@@ -50,7 +51,7 @@ async fn database(tag: u64, what: &str) -> String {
         .await
         .expect("a test database");
     let (prefix, _) = base.rsplit_once('/').expect("a URL with a database");
-    format!("{prefix}/{name}")
+    (format!("{prefix}/{name}"), Dropped::new(&base, &name))
 }
 
 fn with_role(url: &str, role: &str, password: &str) -> String {
@@ -199,6 +200,7 @@ struct Exchange {
     role: String,
     dir: tempfile::TempDir,
     settings: Vec<(String, String)>,
+    _databases: [Dropped; 2],
 }
 
 async fn exchange(tracking: &str) -> Exchange {
@@ -226,7 +228,7 @@ async fn exchange_without(
     removed: &[&str],
 ) -> Exchange {
     let tag: u64 = rand::rng().random();
-    let journal_admin = database(tag, "journal").await;
+    let (journal_admin, journal_db) = database(tag, "journal").await;
     let mut admin = connect(&journal_admin).await;
     let role = format!("fbx_writer_{tag:016x}");
     let password = format!("pw{tag:016x}");
@@ -240,7 +242,7 @@ async fn exchange_without(
         tracking,
         (journal_url, role),
         bucket,
-        tag,
+        (tag, journal_db),
         dir,
         (overrides, removed),
     )
@@ -251,12 +253,12 @@ async fn exchange_on(
     tracking: &str,
     (journal_url, role): (String, String),
     bucket: String,
-    tag: u64,
+    (tag, journal_db): (u64, Dropped),
     dir: tempfile::TempDir,
     (overrides, removed): (&[(&str, &str)], &[&str]),
 ) -> Exchange {
     let (feed_url, ca) = feed().await;
-    let keys_url = database(tag, "identity").await;
+    let (keys_url, keys_db) = database(tag, "identity").await;
     let master = write(dir.path(), "master.key", &"ab".repeat(32));
     let ca = write(dir.path(), "feed-ca.pem", &ca);
     let chronyc = chronyc(dir.path(), tracking);
@@ -294,6 +296,7 @@ async fn exchange_on(
         role,
         dir,
         settings,
+        _databases: [journal_db, keys_db],
     }
 }
 
@@ -1205,7 +1208,7 @@ async fn a_database_that_falls_silent_after_its_handshake_stops_the_start_naming
         ("FBX_JOURNAL_URL", 2),
     ] {
         let tag: u64 = rand::rng().random();
-        let real = database(tag, "silent").await;
+        let (real, _silent) = database(tag, "silent").await;
         let proxy = falls_silent_after(host_port(&real), answers).await;
         let url = through(&real, proxy);
         let started = std::time::Instant::now();
@@ -1313,7 +1316,7 @@ fn stderr(out: &std::process::Output) -> String {
 async fn install_makes_the_journal_and_bucket_the_server_runs_on_and_a_second_install_changes_nothing()
  {
     let tag: u64 = rand::rng().random();
-    let admin_url = database(tag, "journal").await;
+    let (admin_url, journal_db) = database(tag, "journal").await;
     let role = format!("fbx_writer_{tag:016x}");
     let bucket = format!("fbx-inst-{tag:016x}");
     let dir = tempfile::tempdir().expect("a directory");
@@ -1345,7 +1348,7 @@ async fn install_makes_the_journal_and_bucket_the_server_runs_on_and_a_second_in
         SYNCED,
         (journal_url, role.clone()),
         bucket,
-        tag,
+        (tag, journal_db),
         dir,
         (&[], &[]),
     )
@@ -1360,7 +1363,7 @@ async fn install_makes_the_journal_and_bucket_the_server_runs_on_and_a_second_in
 #[tokio::test]
 async fn install_refuses_a_writer_role_it_did_not_make() {
     let tag: u64 = rand::rng().random();
-    let admin_url = database(tag, "journal").await;
+    let (admin_url, _journal) = database(tag, "journal").await;
     let role = format!("fbx_writer_{tag:016x}");
     connect(&admin_url)
         .await
@@ -1469,7 +1472,7 @@ async fn check_feed_reports_a_book_that_gives_no_quote() {
 #[tokio::test]
 async fn a_second_install_applies_a_new_writer_password_and_a_missing_migration() {
     let tag: u64 = rand::rng().random();
-    let admin_url = database(tag, "journal").await;
+    let (admin_url, _journal) = database(tag, "journal").await;
     let role = format!("fbx_writer_{tag:016x}");
     let bucket = format!("fbx-inst-{tag:016x}");
     let dir = tempfile::tempdir().expect("a directory");
@@ -1513,7 +1516,7 @@ async fn a_second_install_applies_a_new_writer_password_and_a_missing_migration(
 #[tokio::test]
 async fn install_refuses_an_existing_bucket_whose_retention_differs() {
     let tag: u64 = rand::rng().random();
-    let admin_url = database(tag, "journal").await;
+    let (admin_url, _journal) = database(tag, "journal").await;
     let role = format!("fbx_writer_{tag:016x}");
     let bucket = format!("fbx-inst-{tag:016x}");
     let dir = tempfile::tempdir().expect("a directory");
@@ -1540,7 +1543,7 @@ async fn install_refuses_an_existing_bucket_whose_retention_differs() {
 #[tokio::test]
 async fn install_finishes_a_bucket_it_made_without_its_retention() {
     let tag: u64 = rand::rng().random();
-    let admin_url = database(tag, "journal").await;
+    let (admin_url, _journal) = database(tag, "journal").await;
     let role = format!("fbx_writer_{tag:016x}");
     let bucket = format!("fbx-inst-{tag:016x}");
     s3().create_bucket()
@@ -1564,7 +1567,7 @@ async fn install_finishes_a_bucket_it_made_without_its_retention() {
 #[tokio::test]
 async fn install_refuses_a_production_retention_under_seven_years() {
     let tag: u64 = rand::rng().random();
-    let admin_url = database(tag, "journal").await;
+    let (admin_url, _journal) = database(tag, "journal").await;
     let role = format!("fbx_writer_{tag:016x}");
     let bucket = format!("fbx-inst-{tag:016x}");
     let dir = tempfile::tempdir().expect("a directory");
@@ -1587,7 +1590,7 @@ async fn install_refuses_a_production_retention_under_seven_years() {
 #[tokio::test]
 async fn install_names_a_bucket_it_cannot_read_instead_of_creating_one() {
     let tag: u64 = rand::rng().random();
-    let admin_url = database(tag, "journal").await;
+    let (admin_url, _journal) = database(tag, "journal").await;
     let role = format!("fbx_writer_{tag:016x}");
     let bucket = format!("fbx-inst-{tag:016x}");
     let dir = tempfile::tempdir().expect("a directory");
@@ -1611,7 +1614,7 @@ async fn install_names_a_bucket_it_cannot_read_instead_of_creating_one() {
 #[tokio::test]
 async fn install_refuses_a_path_style_setting_that_is_not_0_or_1() {
     let tag: u64 = rand::rng().random();
-    let admin_url = database(tag, "journal").await;
+    let (admin_url, _journal) = database(tag, "journal").await;
     let role = format!("fbx_writer_{tag:016x}");
     let bucket = format!("fbx-inst-{tag:016x}");
     let dir = tempfile::tempdir().expect("a directory");
@@ -1954,12 +1957,12 @@ async fn a_key_the_command_makes_for_an_account_works_for_that_account_and_a_rev
     );
 }
 
-async fn bare_key_store() -> (String, tempfile::TempDir, PathBuf) {
+async fn bare_key_store() -> (String, tempfile::TempDir, PathBuf, Dropped) {
     let tag: u64 = rand::rng().random();
-    let keys_url = database(tag, "identity").await;
+    let (keys_url, keys_db) = database(tag, "identity").await;
     let dir = tempfile::tempdir().expect("a directory");
     let master = write(dir.path(), "master.key", &"ab".repeat(32));
-    (keys_url, dir, master)
+    (keys_url, dir, master, keys_db)
 }
 
 async fn key_rows(keys_url: &str) -> i64 {
@@ -1981,7 +1984,7 @@ async fn key_rows(keys_url: &str) -> i64 {
 
 #[tokio::test]
 async fn the_key_command_is_refused_in_production_before_it_connects() {
-    let (keys_url, _dir, master) = bare_key_store().await;
+    let (keys_url, _dir, master, _keys) = bare_key_store().await;
     let master = master.display().to_string();
     for args in [
         &["create", "--account", "new", "--scope", "trade"][..],
@@ -2018,7 +2021,7 @@ const UNREACHABLE: &str = "postgres://fbx@127.0.0.1:1/nothing";
 
 #[tokio::test]
 async fn the_key_command_refuses_a_bad_argument_by_name_before_it_connects() {
-    let (_keys_url, _dir, master) = bare_key_store().await;
+    let (_keys_url, _dir, master, _keys) = bare_key_store().await;
     let master = master.display().to_string();
     let cases: [(&[&str], &str); 14] = [
         (&["create", "--account", "xyz", "--scope", "trade"], "xyz"),
@@ -2110,7 +2113,7 @@ async fn the_key_command_refuses_a_bad_argument_by_name_before_it_connects() {
 
 #[tokio::test]
 async fn revoking_a_key_that_is_not_there_is_refused_by_name() {
-    let (keys_url, _dir, master) = bare_key_store().await;
+    let (keys_url, _dir, master, _keys) = bare_key_store().await;
     let master = master.display().to_string();
     let made = key_command(
         &keys_url,

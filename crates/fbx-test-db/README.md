@@ -1,0 +1,7 @@
+A test's `PostgreSQL` database, dropped when the test ends, whether it passes or fails.
+
+The tests make a database each, `fbx_test_<16 hex>`. Left behind, they filled the test server's
+disk, and the server had to leave a RAM disk for a slow one, which then failed timing bounds
+(fbx-exchange issue #86). A test holds a [`Dropped`] for each database it makes; when the guard
+goes, the database goes, its open connections ended (`DROP DATABASE ... WITH (FORCE)`).
+`check/test_db_leftovers.sh` checks that a test run leaves none.

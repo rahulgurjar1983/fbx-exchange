@@ -19,6 +19,7 @@ use fbx_core::{AccountId, Price};
 use fbx_io::{JournalDb, SegmentStore, install};
 use fbx_journal::{Body, Chain, Checkpoint, Generation, Record, RecordFormat, UtcMicros};
 use fbx_server::Writer;
+use fbx_test_db::Dropped;
 use rand::RngExt;
 use serde_json::{Value, json};
 use tokio_postgres::{Client, NoTls};
@@ -48,7 +49,7 @@ async fn connect(url: &str) -> Client {
     client
 }
 
-async fn database(tag: u64, what: &str) -> (String, String) {
+async fn database(tag: u64, what: &str) -> (String, Dropped) {
     let base = env("FBX_TEST_DATABASE_URL");
     let root = connect(&base).await;
     let name = format!("fbx_{what}_{tag:016x}");
@@ -56,7 +57,7 @@ async fn database(tag: u64, what: &str) -> (String, String) {
         .await
         .expect("a test database");
     let (prefix, _) = base.rsplit_once('/').expect("a URL with a database");
-    (format!("{prefix}/{name}"), name)
+    (format!("{prefix}/{name}"), Dropped::new(&base, &name))
 }
 
 fn with_role(url: &str, role: &str, password: &str) -> String {
@@ -255,11 +256,12 @@ struct Parts {
     identity_admin: String,
     store: SegmentStore,
     cut: Cut,
+    _databases: [Dropped; 2],
 }
 
 async fn parts() -> Parts {
     let tag: u64 = rand::rng().random();
-    let (journal_admin, _) = database(tag, "journal").await;
+    let (journal_admin, journal_db) = database(tag, "journal").await;
     let mut admin = connect(&journal_admin).await;
     let role = format!("fbx_writer_{tag:016x}");
     let password = format!("pw{tag:016x}");
@@ -274,7 +276,7 @@ async fn parts() -> Parts {
         .to_owned();
     let cut = Cut::new(upstream).await;
     let store = SegmentStore::new(s3_at(&format!("http://{}", cut.addr)), &name);
-    let (identity_admin, _) = database(tag, "identity").await;
+    let (identity_admin, identity_db) = database(tag, "identity").await;
     let mut identity = connect(&identity_admin).await;
     Keys::install(&mut identity)
         .await
@@ -288,6 +290,7 @@ async fn parts() -> Parts {
         identity_admin,
         store,
         cut,
+        _databases: [journal_db, identity_db],
     }
 }
 
