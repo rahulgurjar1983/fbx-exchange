@@ -395,6 +395,9 @@ class Replay:
             self.bal[(record["account"], body["asset"])] = [int(body["available"]), 0, int(body["reserved"])]
         if record["kind"] == "fill" and isinstance(body, dict) and isinstance(body.get("fee"), int):
             self.fees["USDT"] += body["fee"]
+        if record["kind"] == "snapshot":
+            self.snapshot_seq = record["seq"]
+        self.sums[record["seq"]] = {a: self.total(a) for a in ASSET_IDS}
 
     def upgrade(self, seq):
         self.base = {a: self.total(a) for a in ASSET_IDS}
@@ -955,6 +958,7 @@ def journal_checks(j, record, item):
             parent = j.generations.get(body.get("parent_gen"))
             gen = Generation(record["fmt"], list(parent.rails.values()) if parent else [], parent.operators if parent else [])
             checks["a recovery keeps its parent's format (record format 2, section 1)"] = parent is not None and parent.fmt == record["fmt"]
+            checks["a recovery's parent is on the active chain"] = j.active(body.get("parent_gen"), body.get("parent_seq")) is not None
             for (g, s) in list(j.records):
                 if isinstance(body.get("parent_seq"), int) and s > body["parent_seq"]:
                     j.orphaned.add((g, s))

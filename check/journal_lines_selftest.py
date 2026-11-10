@@ -233,18 +233,36 @@ def recovery_restores_the_replay(doc):
 
 
 def with_format_1_money(doc):
+    account = "00000000000000000000000000000099"
+    return with_format_1_records(doc, [
+        {"account": account, "body": {}, "kind": "account_opened"},
+        {"account": account, "body": {"credits": [{"amount": "10000000", "asset": "BTC"}, {"amount": "10000000000", "asset": "USDT"}], "day": 20397}, "kind": "faucet_credit"},
+        {"account": account, "body": {"asset": "BTC", "available": "10000000", "book": None, "reserved": "0"}, "kind": "balance"},
+        {"account": account, "body": {"asset": "USDT", "available": "10000000000", "book": None, "reserved": "0"}, "kind": "balance"},
+    ], 10000000)
+
+
+def with_format_1_snapshot(doc, cut):
+    gen = json.loads(doc["journals"][0]["lines"][0]["line"])["gen"]
+    built = with_format_1_records(doc, [
+        {"account": None, "body": {"covers_gen": gen, "covers_seq": 2, "digest": "ab" * 32, "format": 3}, "kind": "snapshot"},
+    ], 0)
+    lines = built["journals"][0]["lines"]
+    rec = first(lines, "reconciliation")
+    record = json.loads(lines[rec]["line"])
+    record["body"].update(cut={"gen": gen, "seq": cut}, owed="0", holdings="0", difference="17500")
+    items = [dict(i) for i in lines]
+    items[rec] = {"line": canonical(record), "hash": ""}
+    built["journals"][0]["lines"] = rechain(items, rec)
+    return built
+
+
+def with_format_1_records(doc, extra, owed_delta):
     doc = copy.deepcopy(doc)
     lines = doc["journals"][0]["lines"]
     records = [json.loads(i["line"]) for i in lines]
     launch, listing = records[0], records[1]
     gen, t = launch["gen"], listing["time"]
-    account = "00000000000000000000000000000099"
-    extra = [
-        {"account": account, "body": {}, "kind": "account_opened"},
-        {"account": account, "body": {"credits": [{"amount": "10000000", "asset": "BTC"}, {"amount": "10000000000", "asset": "USDT"}], "day": 20397}, "kind": "faucet_credit"},
-        {"account": account, "body": {"asset": "BTC", "available": "10000000", "book": None, "reserved": "0"}, "kind": "balance"},
-        {"account": account, "body": {"asset": "USDT", "available": "10000000000", "book": None, "reserved": "0"}, "kind": "balance"},
-    ]
     for n, r in enumerate(extra, 3):
         r.update(fmt=1, gen=gen, seq=n, time=t, prev="")
     shift = len(extra)
@@ -264,8 +282,8 @@ def with_format_1_money(doc):
             b["cut"]["seq"] = moved(b["cut"]["seq"])
             for o in b["final_unjournaled_out"]:
                 o["id"] = moved(o["id"])
-            b["owed"] = str(int(b["owed"]) + 10000000)
-            b["holdings"] = str(int(b["holdings"]) + 10000000)
+            b["owed"] = str(int(b["owed"]) + owed_delta)
+            b["holdings"] = str(int(b["holdings"]) + owed_delta)
     head = rechain([{"line": canonical(r), "hash": ""} for r in records[:2] + extra], 0)
     upgrade = records[2]
     upgrade["body"]["parent_seq"] = 2 + shift
@@ -274,6 +292,29 @@ def with_format_1_money(doc):
     rest = [{"line": canonical(r), "hash": ""} for r in records[2:]]
     doc["journals"][0]["lines"] = rechain(head + rest, len(head))
     return doc
+
+
+def cut_at_format_1_launch(doc):
+    built = cut_in_format_1(doc)
+    lines = built["journals"][0]["lines"]
+    rec = first(lines, "reconciliation")
+    record = json.loads(lines[rec]["line"])
+    record["body"]["cut"]["seq"] = 1
+    items = [dict(i) for i in lines]
+    items[rec] = {"line": canonical(record), "hash": ""}
+    built["journals"][0]["lines"] = rechain(items, rec)
+    return built
+
+
+def recovery_to_an_orphaned_parent(doc):
+    built = recovery_restores_the_replay(doc)
+    items = built["journals"][1]["lines"]
+    orphan = json.loads(items[4]["line"])
+    tail = json.loads(items[-1]["line"])
+    recovery = {"account": None, "body": {"orphaned": [], "parent_gen": orphan["gen"], "parent_hash": items[4]["hash"], "parent_seq": orphan["seq"]}, "fmt": 2, "gen": "f" * 32, "kind": "region_loss_recovery", "prev": items[4]["hash"], "seq": orphan["seq"] + 1, "time": tail["time"]}
+    line = canonical(recovery)
+    built["journals"][1]["lines"] = items + [{"line": line, "hash": hashlib.sha256(line.encode()).hexdigest()}]
+    return built
 
 
 def cut_in_format_1(doc):
@@ -456,6 +497,8 @@ def main():
             "a deposit orphaned by a recovery and journaled again after it": recovery_restores_the_replay,
             "a journal whose format-1 faucet money carries into format 2 (B in the equation)": with_format_1_money,
             "a reconciliation whose cut is in the format-1 generation, on the active chain": cut_in_format_1,
+            "a reconciliation whose cut is the format-1 launch": cut_at_format_1_launch,
+            "a reconciliation whose cut is a format-1 snapshot record": lambda doc: with_format_1_snapshot(doc, 3),
         }.items():
             path = Path(tmp) / "taken.json"
             path.write_text(json.dumps(build(doc)))
@@ -467,6 +510,8 @@ def main():
         for what, (build, fragment) in {
             "a reconciliation whose cut is before the last reconciliation record": (reconciliation_cut_before_the_last, "the cut is at or after the asset's last reconciliation"),
             "a modify refused frozen for an account with no debt": (reconciliation_cut_before_the_last, "frozen names an account with debt"),
+            "a reconciliation whose cut is before a format-1 snapshot": (lambda doc: with_format_1_snapshot(doc, 2), "the cut is at or after"),
+            "a recovery whose parent an earlier recovery orphaned": (recovery_to_an_orphaned_parent, "a recovery's parent is on the active chain"),
         }.items():
             path = Path(tmp) / "built.json"
             path.write_text(json.dumps(build(doc)))
@@ -486,7 +531,7 @@ def main():
                 print(f"FAIL {what}: {outcome}")
     if fails:
         sys.exit(f"{fails} failed")
-    print(f"PASS: RFC 8032's test vectors 1 and 2 sign and verify; the journal line oracle takes the published vectors and refuses {len(plants) + 4} planted journals, each by the check that names its breach, and takes 5 journals that bend no rule")
+    print(f"PASS: RFC 8032's test vectors 1 and 2 sign and verify; the journal line oracle takes the published vectors and refuses {len(plants) + 6} planted journals, each by the check that names its breach, and takes 7 journals that bend no rule")
 
 
 def reuse_nonce(doc):
