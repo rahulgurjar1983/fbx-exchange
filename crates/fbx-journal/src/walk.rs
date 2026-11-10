@@ -228,8 +228,24 @@ impl Store<'_> {
 
 fn in_format(record: &Record, format: Option<RecordFormat>) -> bool {
     match &record.body {
-        Body::Launch { .. } | Body::FormatUpgrade { .. } => true,
+        Body::Launch { .. } => true,
+        Body::FormatUpgrade { .. } => format == Some(RecordFormat::One),
         _ => format.is_none_or(|f| f == record.format),
+    }
+}
+
+impl Store<'_> {
+    fn format_at(&mut self, at: Position) -> Option<RecordFormat> {
+        let key = self
+            .by_generation
+            .get(&at.generation())?
+            .range(..=at.seq())
+            .next_back()
+            .map(|(_, k)| *k)?;
+        self.read(key)?
+            .iter()
+            .find(|r| r.position == at)
+            .map(|r| r.format)
     }
 }
 
@@ -267,7 +283,11 @@ pub fn walk(segments: &BTreeMap<SegmentKey, Vec<u8>>, from: Checkpoint) -> Walk 
     };
     let mut reached: BTreeSet<SegmentKey> = BTreeSet::new();
     let mut generation = from.position.generation();
-    let mut format: Option<RecordFormat> = None;
+    let mut format: Option<RecordFormat> = if from.position.seq() > 0 {
+        store.format_at(from.position)
+    } else {
+        None
+    };
     let before: Vec<SegmentKey> = store
         .by_generation
         .get(&generation)
