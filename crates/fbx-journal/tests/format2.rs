@@ -528,3 +528,28 @@ fn the_walk_refuses_an_upgrade_from_a_format_2_tail_or_into_a_used_generation() 
         "the upgrade's segment is left unreached"
     );
 }
+
+#[test]
+fn a_walk_from_a_trusted_checkpoint_without_its_segment_holds_the_format_it_is_given() {
+    let custody = custody_of(&journals()[0][2].line);
+    let g1 = Generation::new(0x11);
+    let g2 = Generation::new(0x22);
+    let (mut chain, launch) = Chain::launch(g1, UtcMicros::new(1), 1).expect("launch");
+    let _ = (launch, sample(&mut chain, 1));
+    let trusted = chain.head();
+    let (mut upgraded, upgrade) = chain
+        .upgrade(g2, UtcMicros::new(10), custody)
+        .expect("upgrade");
+    let after = vec![upgrade, sample(&mut upgraded, 2)];
+    let only_after = store(&after);
+    let w = fbx_journal::walk_from(&only_after, trusted, RecordFormat::One);
+    assert_eq!(w.stop, Stop::End, "a format-1 checkpoint takes its upgrade");
+    assert_eq!(w.records, after);
+
+    let from_2 = upgraded.head();
+    let mut odd = Chain::resume(from_2, RecordFormat::One);
+    let mixed = vec![sample(&mut odd, 3)];
+    let w = fbx_journal::walk_from(&store(&mixed), from_2, RecordFormat::Two);
+    assert!(matches!(w.stop, Stop::Mismatch(_)), "{:?}", w.stop);
+    assert!(w.records.is_empty());
+}
