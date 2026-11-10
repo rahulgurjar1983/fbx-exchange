@@ -121,6 +121,7 @@ jobs:
           python3 check/fuzz_unfilled.py
           python3 check/seal_commitment.py
           python3 check/journal_lines.py
+          python3 check/journal_lines_selftest.py
           python3 check/snapshot_encoding_3_selftest.py
           python3 -I check/fbx_request_selftest.py
           python3 -I check/try_host_selftest.py
