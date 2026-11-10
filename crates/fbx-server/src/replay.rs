@@ -429,6 +429,33 @@ mod tests {
     struct Free;
 
     #[tokio::test]
+    async fn a_recovery_into_a_generation_already_used_is_refused_on_replay() {
+        let time = UtcMicros::new(1_793_836_800_000_000);
+        let (mut chain, launch) = Chain::launch(Generation::new(1), time, 1).expect("launch");
+        let listed = chain.append(time, None, Body::BookListed).expect("listing");
+        let (recovered, recovery) = Chain::recover(
+            Generation::new(2),
+            chain.head(),
+            RecordFormat::One,
+            vec![],
+            time,
+        )
+        .expect("recover");
+        let (_, back) = Chain::recover(
+            Generation::new(1),
+            recovered.head(),
+            RecordFormat::One,
+            vec![],
+            time,
+        )
+        .expect("the chain alone cannot know the generation was used");
+        let err = replay(&[launch, listed, recovery, back], &mut Free)
+            .await
+            .expect_err("a recovery into the launch's generation");
+        assert!(err.is_replay(), "{err}");
+    }
+
+    #[tokio::test]
     async fn an_upgrade_into_a_generation_already_used_is_refused_on_replay() {
         let time = UtcMicros::new(1_793_836_800_000_000);
         let custody = Custody::new(

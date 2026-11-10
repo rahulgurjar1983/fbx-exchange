@@ -1265,3 +1265,70 @@ async fn the_database_refuses_an_upgrade_on_an_empty_journal_or_into_a_used_gene
         .await
         .expect("an upgrade into a generation never used");
 }
+
+#[tokio::test]
+async fn the_database_refuses_a_recovery_into_a_generation_already_used() {
+    let db = fresh().await;
+    let mut w = writer(&db, "a", Duration::from_secs(30)).await;
+    w.append(&records(3)).await.expect("format 1");
+    let tail = w.tail().await.expect("tail").expect("a tail");
+    let (upgraded, upgrade) = Chain::resume(tail, RecordFormat::One)
+        .upgrade(Generation::new(2), UtcMicros::new(T0 + 10_000), custody())
+        .expect("upgrade");
+    w.append(&[upgrade]).await.expect("the upgrade");
+    let (_, back) = Chain::recover(
+        G1,
+        upgraded.head(),
+        RecordFormat::Two,
+        vec![],
+        UtcMicros::new(T0 + 20_000),
+    )
+    .expect("recover");
+    refused(
+        &db,
+        &w,
+        vec![back.to_line().expect("line")],
+        "a format-2 recovery into the format-1 launch's generation",
+    )
+    .await;
+    let (_, onward) = Chain::recover(
+        Generation::new(3),
+        upgraded.head(),
+        RecordFormat::Two,
+        vec![],
+        UtcMicros::new(T0 + 20_000),
+    )
+    .expect("recover");
+    w.append(&[onward])
+        .await
+        .expect("a recovery into a new generation");
+
+    let db = fresh().await;
+    let mut w = writer(&db, "a", Duration::from_secs(30)).await;
+    w.append(&records(3)).await.expect("format 1");
+    let tail = w.tail().await.expect("tail").expect("a tail");
+    let (recovered, recovery) = Chain::recover(
+        Generation::new(2),
+        tail,
+        RecordFormat::One,
+        vec![],
+        UtcMicros::new(T0 + 5_000),
+    )
+    .expect("recover");
+    w.append(&[recovery]).await.expect("a recovery");
+    let (_, back) = Chain::recover(
+        G1,
+        recovered.head(),
+        RecordFormat::One,
+        vec![],
+        UtcMicros::new(T0 + 6_000),
+    )
+    .expect("recover");
+    refused(
+        &db,
+        &w,
+        vec![back.to_line().expect("line")],
+        "a recovery into the launch's generation",
+    )
+    .await;
+}
