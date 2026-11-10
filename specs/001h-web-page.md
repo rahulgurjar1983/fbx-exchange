@@ -254,7 +254,9 @@ specifies them with the API.
    session's token. Key fields carrying markup are shown as text, and a key id that is not 32 hex
    digits is never shown or sent. The secret never reaches storage, cookies, the page's address,
    a request's URL or the console. A key made while the screen's first read is still running keeps
-   its secret on screen. A create or key action still in flight at sign-out is dropped,
+   its secret on screen. A 401 that ends the session clears the page's state with the screen, so
+   a key read in flight from that session never reaches the next account to sign in. A create or
+   key action still in flight at sign-out is dropped,
    so the next account to sign in never sees the last one's key or secret.
 
 ## Verify

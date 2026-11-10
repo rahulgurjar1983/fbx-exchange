@@ -61,7 +61,7 @@ FORCE_IDS = """
   window.fetch = async (...args) => {
     const url = String(args[0]);
     const method = ((args[1] && args[1].method) || "GET").toUpperCase();
-    const kind = url.includes("/v1/history") ? "history" : url.includes("/v1/session") ? "session" : url.includes("/self-service/logout/browser") ? "logout" : method !== "GET" ? "write" : null;
+    const kind = url.includes("/v1/history") ? "history" : url.includes("/v1/session") ? "session" : url.includes("/self-service/logout/browser") ? "logout" : method !== "GET" ? "write" : url.endsWith("/v1/keys") ? "keys" : null;
     if (kind && window.__holdSend === kind) {
       window.__holdSend = null;
       window.__sendHeld += 1;
@@ -695,6 +695,32 @@ def keys_section(run, page):
     passed("a suspended key is shown with a Confirm button that sends the session's token, and is active after it; every key write carries that token; a key made while the screen's first read is still running keeps its secret on screen; key fields carrying markup are shown as text; a key id that is not 32 hex digits is never shown or sent; the secret never reaches the console")
 
 
+def ended_session_keys(run, page):
+    mine = [k["id"] for k in page.request.get("/v1/keys").json()["keys"]]
+    if not mine:
+        fail("the account has no keys for this step to hold")
+    page.evaluate("window.__holdKind('keys')")
+    page.get_by_role("button", name="Refresh keys").click()
+    until(page, "window.__held > 0")
+    page.evaluate("window.__hold = null")
+    start = page.request.get("/auth/self-service/logout/browser")
+    if start.status != 200:
+        fail(f"the test's own logout flow answered {start.status}")
+    end = page.request.get("/auth/self-service/logout?token=" + start.json()["logout_token"])
+    if end.status not in (200, 204):
+        fail(f"the test's own logout answered {end.status}")
+    heading(page, "Sign in")
+    expect(status_line(page)).to_have_text("your session ended; sign in again")
+    next_account(page)
+    page.evaluate("window.__release()")
+    until(page, "window.__consumed > 0")
+    page.evaluate("new Promise((done) => setTimeout(done, 0))")
+    for key in mine:
+        if page.get_by_role("row").filter(has_text=key).count():
+            fail(f"after a 401 ended one session and another account signed in, the page shows the first account's key {key}")
+    passed("a key list read in flight when a 401 ends the session never reaches the next account to sign in")
+
+
 def stale_key(run, page):
     page.evaluate("window.__holdKind('write')")
     page.get_by_label("Scope").select_option("read")
@@ -1091,6 +1117,7 @@ def main():
         history_markup(run, page)
         amounts(page)
         keys_section(run, page)
+        ended_session_keys(run, page)
         double_clicks(run, page)
         stale_key(run, page)
         stale_refresh(run, page)
