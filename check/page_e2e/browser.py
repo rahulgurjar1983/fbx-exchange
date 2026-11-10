@@ -53,6 +53,11 @@ FORCE_IDS = """
     window.__sendConsumed = 0;
     window.__sendGate = new Promise((done) => { window.__releaseSend = done; });
   };
+  const onLoad = sessionStorage.getItem("__holdSendOnLoad");
+  if (onLoad) {
+    sessionStorage.removeItem("__holdSendOnLoad");
+    window.__holdSendKind(onLoad);
+  }
   window.fetch = async (...args) => {
     const url = String(args[0]);
     const method = ((args[1] && args[1].method) || "GET").toUpperCase();
@@ -673,7 +678,21 @@ def keys_section(run, page):
         fail(f"a key write went to a path no key id of 32 hex digits makes: {stray}")
     if any(secret in line for line in logs):
         fail("the key's secret was written to the console")
-    passed("a suspended key is shown with a Confirm button that sends the session's token, and is active after it; every key write carries that token; key fields carrying markup are shown as text; a key id that is not 32 hex digits is never shown or sent; the secret never reaches the console")
+    page.evaluate("sessionStorage.setItem('__holdSendOnLoad', 'history')")
+    page.reload()
+    heading(page, "Trading")
+    until(page, "window.__sendHeld > 0")
+    page.get_by_label("Scope").select_option("read")
+    page.get_by_role("button", name="Create key").click()
+    expect(page.get_by_label("Key secret")).to_be_visible()
+    made = page.get_by_label("Key id").inner_text().strip()
+    expect(page.get_by_role("row").filter(has_text=made)).to_have_count(1)
+    with page.expect_request(re.compile(r".*/v1/keys$")):
+        page.evaluate("window.__releaseSend()")
+    with page.expect_request(HISTORY):
+        pass
+    expect(page.get_by_label("Key secret")).to_be_visible()
+    passed("a suspended key is shown with a Confirm button that sends the session's token, and is active after it; every key write carries that token; a key made while the screen's first read is still running keeps its secret on screen; key fields carrying markup are shown as text; a key id that is not 32 hex digits is never shown or sent; the secret never reaches the console")
 
 
 def stale_key(run, page):
