@@ -236,6 +236,9 @@ fn in_format(record: &Record, format: Option<RecordFormat>) -> bool {
 
 impl Store<'_> {
     fn format_at(&mut self, at: Position) -> Option<RecordFormat> {
+        if at.seq() == 0 {
+            return None;
+        }
         let key = self
             .by_generation
             .get(&at.generation())?
@@ -283,11 +286,7 @@ pub fn walk(segments: &BTreeMap<SegmentKey, Vec<u8>>, from: Checkpoint) -> Walk 
     };
     let mut reached: BTreeSet<SegmentKey> = BTreeSet::new();
     let mut generation = from.position.generation();
-    let mut format: Option<RecordFormat> = if from.position.seq() > 0 {
-        store.format_at(from.position)
-    } else {
-        None
-    };
+    let mut format = store.format_at(from.position);
     let before: Vec<SegmentKey> = store
         .by_generation
         .get(&generation)
