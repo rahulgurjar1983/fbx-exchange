@@ -362,6 +362,12 @@
     const w = await kratos("GET", "/sessions/whoami");
     if (w.status === 403 && w.data && w.data.code === "aal" && uuid(w.data.flow)) return showTotpLogin(w.data.flow);
     if (w.status === 200 && w.data.authenticator_assurance_level === "aal2") return enterTrading();
+    sessionEnded();
+  }
+
+  function sessionEnded() {
+    stop();
+    s = fresh();
     showSignIn();
     say("your session ended; sign in again");
   }
@@ -454,8 +460,7 @@
         return false;
       }
       if (r.status === 401) {
-        showSignIn();
-        say("your session ended; sign in again");
+        sessionEnded();
         return false;
       }
       say(errorText(r));
@@ -577,8 +582,7 @@
   function handleRead(r) {
     if (r.status === 200) return true;
     if (r.status === 401) {
-      showSignIn();
-      say("your session ended; sign in again");
+      sessionEnded();
     } else if (r.status === 403 && r.data && r.data.code === "aal") {
       stepUp();
     } else if (r.status === 429) {
@@ -860,10 +864,7 @@
   }
 
   function afterWriteError(r) {
-    if (r.status === 401) {
-      showSignIn();
-      return say("your session ended; sign in again");
-    }
+    if (r.status === 401) return sessionEnded();
     if (r.status === 403 && r.data && r.data.code === "aal") return stepUp();
     say(errorText(r));
   }
