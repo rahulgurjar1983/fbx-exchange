@@ -6,8 +6,8 @@ use fbx_core::engine::{
 };
 use fbx_core::{AccountId, BatchId, OrderId, Outcome, Price, Seq, Side, curves};
 use fbx_journal::{
-    Asset, BOOK, Body, Chain, Commitment, Credit, Position, Record, RecordedOutcome, SealedOrder,
-    SealedState, SkipReason, UtcMicros,
+    Asset, BOOK, Body, Chain, Commitment, Credit, CustodyBalance, Position, Record, RecordFormat,
+    RecordedOutcome, SealedOrder, SealedState, SkipReason, UtcMicros,
 };
 
 use crate::error::WriterError;
@@ -256,7 +256,8 @@ impl Book {
 
     /// Writes one balance record per changed asset of each account, by account, then BTC before
     /// USDT (asset ids rising). `book` says whether the cause names the book: a faucet claim and a
-    /// cancel-all's immediate cancellations do not (record format 1, section 6).
+    /// cancel-all's immediate cancellations do not (record format 1, section 6). Under record
+    /// format 2 each is that format's balance, with `held` (record format 2, section 2).
     fn balances(
         &self,
         before: &BTreeMap<AccountId, Funds>,
@@ -265,27 +266,26 @@ impl Book {
     ) -> Result<(), WriterError> {
         for (account, old) in before {
             let new = self.engine.funds(*account);
-            if (new.btc_available, new.btc_reserved) != (old.btc_available, old.btc_reserved) {
-                tx.push(
-                    Some(*account),
-                    Body::Balance {
-                        asset: Asset::Btc,
-                        available: u128::from(new.btc_available),
-                        reserved: u128::from(new.btc_reserved),
-                        book,
-                    },
-                )?;
-            }
-            if (new.usdt_available, new.usdt_reserved) != (old.usdt_available, old.usdt_reserved) {
-                tx.push(
-                    Some(*account),
-                    Body::Balance {
-                        asset: Asset::Usdt,
-                        available: new.usdt_available,
-                        reserved: new.usdt_reserved,
-                        book,
-                    },
-                )?;
+            let changed = [
+                (
+                    Asset::Btc,
+                    (new.btc_available, new.btc_reserved) != (old.btc_available, old.btc_reserved),
+                    u128::from(new.btc_available),
+                    u128::from(new.btc_reserved),
+                ),
+                (
+                    Asset::Usdt,
+                    (new.usdt_available, new.usdt_reserved)
+                        != (old.usdt_available, old.usdt_reserved),
+                    new.usdt_available,
+                    new.usdt_reserved,
+                ),
+            ];
+            for (asset, moved, available, reserved) in changed {
+                if moved {
+                    let body = balance(tx.chain.format(), asset, available, reserved, book)?;
+                    tx.push(Some(*account), body)?;
+                }
             }
         }
         Ok(())
@@ -759,6 +759,31 @@ fn expiries_and_releases(
         }
     }
     Ok(())
+}
+
+/// A balance record as `format` writes it: format 1's, or format 2's with nothing held.
+fn balance(
+    format: RecordFormat,
+    asset: Asset,
+    available: u128,
+    reserved: u128,
+    book: bool,
+) -> Result<Body, WriterError> {
+    Ok(match format {
+        RecordFormat::One => Body::Balance {
+            asset,
+            available,
+            reserved,
+            book,
+        },
+        RecordFormat::Two => Body::CustodyBalance(CustodyBalance {
+            asset,
+            available: i128::try_from(available).map_err(WriterError::unexpected)?,
+            held: 0,
+            reserved: u64::try_from(reserved).map_err(WriterError::unexpected)?,
+            book,
+        }),
+    })
 }
 
 fn number(order: OrderId) -> Result<u64, WriterError> {
