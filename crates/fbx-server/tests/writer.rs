@@ -2656,7 +2656,7 @@ fn custody() -> Custody {
         }],
         [
             OperatorKey::from_bytes([1; 32]),
-            OperatorKey::from_bytes([2; 32]),
+            OperatorKey::from_bytes([3; 32]),
         ],
     )
     .expect("custody terms")

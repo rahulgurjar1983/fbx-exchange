@@ -311,10 +311,10 @@ fn custody_terms_follow_section_2() {
         minimum,
         token: None,
     };
-    Custody::new(vec![btc(10_000)], [key(1), key(2)]).expect("one BTC rail");
-    Custody::new(vec![], [key(1), key(2)]).expect("no rails: the local environment");
-    Custody::new(vec![btc(1)], [key(1), key(2)]).expect_err("a BTC minimum other than 10,000");
-    Custody::new(vec![btc(10_000)], [key(2), key(1)]).expect_err("operator keys falling");
+    Custody::new(vec![btc(10_000)], [key(1), key(3)]).expect("one BTC rail");
+    Custody::new(vec![], [key(1), key(3)]).expect("no rails: the local environment");
+    Custody::new(vec![btc(1)], [key(1), key(3)]).expect_err("a BTC minimum other than 10,000");
+    Custody::new(vec![btc(10_000)], [key(3), key(1)]).expect_err("operator keys falling");
     Custody::new(vec![btc(10_000)], [key(1), key(1)]).expect_err("equal operator keys");
     Custody::new(
         vec![Rail {
@@ -322,10 +322,10 @@ fn custody_terms_follow_section_2() {
             minimum: 1_000_000,
             token: None,
         }],
-        [key(1), key(2)],
+        [key(1), key(3)],
     )
     .expect_err("a USDT rail with no token");
-    Custody::new(vec![btc(10_000), btc(10_000)], [key(1), key(2)]).expect_err("a rail twice");
+    Custody::new(vec![btc(10_000), btc(10_000)], [key(1), key(3)]).expect_err("a rail twice");
 }
 
 fn store(records: &[Record]) -> BTreeMap<SegmentKey, Vec<u8>> {

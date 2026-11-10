@@ -1,7 +1,7 @@
 //! Record format 2, section 4, "Operator signatures": a `house_adjusted` is taken only signed
 //! by both of its generation's operator keys, each signature verifying under RFC 8032.
 
-use fbx_journal::{Body, CustodyEvent, OperatorKey, OperatorSignature, Record};
+use fbx_journal::{Body, Custody, CustodyEvent, OperatorKey, OperatorSignature, Record};
 use serde_json::Value;
 
 fn lines() -> Vec<String> {
@@ -101,4 +101,25 @@ fn a_key_that_is_not_the_canonical_encoding_of_its_point_signs_nothing() {
     forged
         .verify_operators(&keys)
         .expect_err("R = identity and S = 0 under a non-canonical identity key");
+}
+
+fn not_canonical() -> OperatorKey {
+    let mut y_is_p_plus_1 = [0xff_u8; 32];
+    y_is_p_plus_1[0] = 0xee;
+    y_is_p_plus_1[31] = 0x7f;
+    OperatorKey::from_bytes(y_is_p_plus_1)
+}
+
+#[test]
+fn custody_terms_take_only_keys_that_are_canonical_ed25519_points() {
+    let key = |b: u8| OperatorKey::from_bytes([b; 32]);
+    Custody::new(vec![], [key(1), key(3)]).expect("two points");
+    Custody::new(vec![], [key(1), key(2)]).expect_err("[2; 32] decodes to no point");
+    Custody::new(vec![], [key(1), not_canonical()]).expect_err("y = p + 1 is not canonical");
+    let upgrade = lines()[2].clone();
+    let mut v: Value = serde_json::from_str(&upgrade).expect("JSON");
+    v["body"]["operators"][1] = Value::String(not_canonical().to_string());
+    let planted = serde_json::to_string(&v).expect("encodes");
+    Record::parse_line(&upgrade).expect("the published upgrade");
+    Record::parse_line(&planted).expect_err("an upgrade naming a key that can never sign");
 }
