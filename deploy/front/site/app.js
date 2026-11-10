@@ -807,7 +807,8 @@
   async function createKey() {
     const scope = value("scope");
     const raw = value("ranges").trim();
-    const ranges = raw ? raw.split(",").map((r) => r.trim()).filter(Boolean) : [];
+    const ranges = raw ? raw.split(",").map((r) => r.trim()) : [];
+    if (ranges.some((r) => !r)) return say("each address range must be written out, separated by commas");
     const mine = s;
     let r;
     try {
