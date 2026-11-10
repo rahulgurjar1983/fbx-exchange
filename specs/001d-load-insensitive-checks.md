@@ -38,6 +38,16 @@ so a loaded runner's spawn alone could red them. `SystemClock::read_bound` sets 
 chronyc-fed clock holds each read to; the server keeps `CHRONY_READ_BOUND`. The two tests set a
 minute. A third test proves the setting is held: a stub read of 100 ms against a 10 ms bound is
 a fault, and load can only make that read slower.
+## 4. The API's database bound (issue #81)
+
+Every database call a request makes is bounded by `LOOKUP_BOUND` (2.5 s). HTTP tests of other
+behaviour ran inside that real bound, so a loaded runner could turn a slow call into 503
+`unavailable` and red a test that checks something else (CI run 42767752702 redded two). The
+bound is an `AppConfig` setting, `lookup_bound`; the server sets `LOOKUP_BOUND`. The HTTP tests
+run with a minute, and the two tests of the bound itself, a key store and an API journal that
+stop answering, set `LOOKUP_BOUND` and still answer `unavailable` within 4 s. A third proves
+the setting is held: with a minute's bound, a silent key store is still being waited on at
+twice `LOOKUP_BOUND`, and load can only make an answer later.
 
 ## Verify
 
