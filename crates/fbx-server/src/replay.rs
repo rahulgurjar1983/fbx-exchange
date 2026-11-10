@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use fbx_budget::{Op, REPLAY_CHUNK, Threshold};
 use fbx_core::engine::{Fills, Place, QueuedRequest};
 use fbx_core::{AccountId, OrderId, Price};
+use fbx_io::JournalDb;
 use fbx_journal::{Body, Chain, Record, RecordedOutcome};
 
 use crate::book::{Book, Tx};
@@ -16,7 +18,28 @@ use crate::writer::{RULE_VERSION, Request};
 /// the journal's, field for field and hash for hash. So the chain is checked from launch, no
 /// record can be missing, extra or changed, and a recorded outcome is applied as recorded,
 /// never cleared again (spec 1 Records 4).
-pub(crate) fn replay(records: &[Record]) -> Result<(Chain, Book), WriterError> {
+/// What a replay calls before each bounded step, so its caller can check its lease (spec 1e).
+pub(crate) trait Pace {
+    /// Runs before `op`; an error stops the replay.
+    fn pace(&mut self, op: Op) -> impl Future<Output = Result<(), WriterError>> + Send;
+}
+
+/// Paces a replay by the journal's lease: a check at the unit threshold, then `op` noted in
+/// the trace.
+pub(crate) struct Lease<'a>(pub(crate) &'a mut JournalDb);
+
+impl Pace for Lease<'_> {
+    async fn pace(&mut self, op: Op) -> Result<(), WriterError> {
+        crate::writer::check(self.0, Threshold::Unit).await?;
+        self.0.note(op);
+        Ok(())
+    }
+}
+
+pub(crate) async fn replay(
+    records: &[Record],
+    pace: &mut impl Pace,
+) -> Result<(Chain, Book), WriterError> {
     let first = records
         .first()
         .ok_or_else(|| WriterError::unexpected("an empty journal has nothing to replay"))?;
@@ -37,18 +60,35 @@ pub(crate) fn replay(records: &[Record]) -> Result<(Chain, Book), WriterError> {
     same(records, 0, &[launch, listed])?;
     let mut book = Book::new();
     book.launched(first.time);
-    replay_after(chain, book, records.get(2..).unwrap_or_default())
+    replay_after(chain, book, records.get(2..).unwrap_or_default(), pace).await
 }
 
 /// Writes `records` again after the state `chain` and `book` hold, as [`replay`] does after
 /// the launch; a restart from a snapshot (spec 1 Records 6) starts here.
-pub(crate) fn replay_after(
+///
+/// The work runs in chunks of at most [`REPLAY_CHUNK`] records, each ending at a transaction
+/// boundary; `pace` runs with [`Op::ReplayChunk`] before the first record and before every
+/// chunk after it, and with [`Op::Decode`] before a snapshot record of the current encoding,
+/// whose replay encodes and hashes the whole book again, so the caller can check its lease
+/// before each; a snapshot record ends its chunk, so no check is followed by more than one
+/// bounded operation (spec 1e).
+pub(crate) async fn replay_after(
     mut chain: Chain,
     mut book: Book,
     records: &[Record],
+    pace: &mut impl Pace,
 ) -> Result<(Chain, Book), WriterError> {
     let mut i = 0_usize;
+    let mut in_chunk = REPLAY_CHUNK;
     while let Some(r) = records.get(i) {
+        if in_chunk >= REPLAY_CHUNK {
+            pace.pace(Op::ReplayChunk).await?;
+            in_chunk = 0;
+        }
+        if matches!(r.body, Body::Snapshot { format, .. } if format == snapshot::FORMAT) {
+            pace.pace(Op::Decode).await?;
+            in_chunk = REPLAY_CHUNK;
+        }
         let rest = records.get(i.saturating_add(1)..).unwrap_or_default();
         let tx = again(&mut book, &chain, r, rest).map_err(|e| {
             if e.is_replay() {
@@ -59,6 +99,7 @@ pub(crate) fn replay_after(
         })?;
         same(records, i, &tx.records)?;
         i = i.saturating_add(tx.records.len());
+        in_chunk = in_chunk.saturating_add(tx.records.len());
         chain = tx.chain;
     }
     Ok((chain, book))
@@ -330,12 +371,20 @@ fn request_of(book: &Book, r: &Record) -> Result<(Request, Option<Price>), Write
 
 #[cfg(test)]
 mod tests {
-    use super::replay;
+    use super::{Pace, replay};
     use crate::book::{Book, Tx};
     use crate::writer::Request;
     use fbx_core::engine::{Place, Reply, TimeInForce};
     use fbx_core::{AccountId, Lots, Price, Side};
     use fbx_journal::{Body, Chain, Generation, Record, RecordedOutcome, UtcMicros};
+
+    struct Free;
+
+    impl Pace for Free {
+        async fn pace(&mut self, _op: fbx_budget::Op) -> Result<(), crate::error::WriterError> {
+            Ok(())
+        }
+    }
 
     fn no_trade_journal(with_order: bool) -> Vec<Record> {
         let time = UtcMicros::new(1_793_836_800_000_000);
@@ -385,10 +434,12 @@ mod tests {
         records
     }
 
-    #[test]
-    fn a_nonempty_batch_cannot_replay_a_no_trade_with_its_curve_removed() {
+    #[tokio::test]
+    async fn a_nonempty_batch_cannot_replay_a_no_trade_with_its_curve_removed() {
         let mut records = no_trade_journal(true);
-        replay(&records).expect("the original journal replays");
+        replay(&records, &mut Free)
+            .await
+            .expect("the original journal replays");
         let outcome = records
             .iter_mut()
             .find(|r| matches!(r.body, Body::Outcome { .. }))
@@ -402,14 +453,15 @@ mod tests {
             .to_line()
             .expect("the altered outcome is valid in isolation");
         assert!(
-            replay(&records)
+            replay(&records, &mut Free)
+                .await
                 .expect_err("the sealed batch has a curve")
                 .is_replay()
         );
     }
 
-    #[test]
-    fn an_empty_batch_replays_a_no_trade_with_no_curve() {
+    #[tokio::test]
+    async fn an_empty_batch_replays_a_no_trade_with_no_curve() {
         let records = no_trade_journal(false);
         let outcome = records
             .iter()
@@ -418,6 +470,8 @@ mod tests {
         assert!(
             matches!(&outcome.body, Body::Outcome { outcome: RecordedOutcome::NoTrade, curves, .. } if curves.is_empty())
         );
-        replay(&records).expect("the empty batch replays");
+        replay(&records, &mut Free)
+            .await
+            .expect("the empty batch replays");
     }
 }

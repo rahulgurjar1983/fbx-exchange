@@ -172,6 +172,14 @@ impl JournalDb {
         })
     }
 
+    /// Notes an operation that is not a statement (a decode, a replay chunk) in the trace, so a
+    /// lease-held path's own work shows beside its checks.
+    pub fn note(&self, op: Op) {
+        if let Some(trace) = &self.trace {
+            trace.push(Event::Op(op));
+        }
+    }
+
     /// Logs every check and statement from now on to `trace`.
     #[cfg(feature = "test-util")]
     #[must_use]

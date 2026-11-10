@@ -9,7 +9,8 @@ outcome; a tenth before every bucket call, every statement of the archive and th
 every other statement of the start. So from a renewal's start the lease must
 cover the worst threshold and the operation after it, then the renew statement. [`worst_gap`]
 computes that for each path in [`PATHS`], from the operation bounds: a statement 2.5 s, a chrony
-read 500 ms, a bucket get [`bucket_get`] and a bucket put [`bucket_put`]. The tests require it
-under the lease for every lease from [`MIN_LEASE`] to [`MAX_LEASE`].
+read 500 ms, a bucket get [`bucket_get`] and a bucket put [`bucket_put`], a snapshot decode
+[`DECODE_BOUND`] and a replay chunk of [`REPLAY_CHUNK`] records [`REPLAY_CHUNK_BOUND`] (spec 1e).
+The tests require it under the lease for every lease from [`MIN_LEASE`] to [`MAX_LEASE`].
 
 This crate does no I/O and reads no clock.

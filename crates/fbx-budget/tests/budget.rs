@@ -6,13 +6,14 @@ use fbx_budget::{
     ACQUIRE_POLL, ADDRESS_BUCKETS_BEFORE_SWEEP, ADDRESS_BUCKETS_MAX, ADDRESS_SWEEP_EVERY,
     ADDRESS_WINDOW, ANSWER_WAIT, ARCHIVE_EVERY, BLOCKER_GRACE, BUCKET_ATTEMPT_MAX, CHRONY_EVERY,
     CHRONY_PROBE_FOR, CHRONY_READ_BOUND, CLOCK_BOUND, CONNECT_BOUND, CSRF_PREVIOUS_FOR,
-    DEFAULT_LEASE, FEED_BODY_MAX, FEED_EVERY, FEED_FETCH_BOUND, HISTORY_PAGE_MAX, INSTALL_BOUND,
-    INSTALL_LEASE, KRATOS_BOUND, LAST_CLEAR_AGE, LEASE_ACQUIRE_BOUND, LEASE_CONNECT_BOUND,
-    LOOKUP_BOUND, MAX_LEASE, MAX_SEAL_INTERVAL, MIN_LEASE, MIN_SEAL_INTERVAL, Op, PATHS, QUOTE_AGE,
-    QUOTE_AHEAD, READING_MAX_AGE, RECORDS_OUTAGE, SAMPLE_EVERY, SESSION_BOUND, SIGN_IN_BOUND,
-    SIGNED_REQUEST_WINDOW, SKIPS_PER_STEP, SNAPSHOT_EVERY, SNAPSHOT_RETRY, STATEMENT_BOUND, Step,
-    TICK, TRUST_WAIT_LOG, Threshold, WEDGED, WRITER_TRANSACTION_BOUND, bucket_attempt, bucket_call,
-    op_bound, threshold, worst_gap,
+    DECODE_BOUND, DEFAULT_LEASE, FEED_BODY_MAX, FEED_EVERY, FEED_FETCH_BOUND, HISTORY_PAGE_MAX,
+    INSTALL_BOUND, INSTALL_LEASE, KRATOS_BOUND, LAST_CLEAR_AGE, LEASE_ACQUIRE_BOUND,
+    LEASE_CONNECT_BOUND, LOOKUP_BOUND, MAX_LEASE, MAX_SEAL_INTERVAL, MIN_LEASE, MIN_SEAL_INTERVAL,
+    Op, PATHS, QUOTE_AGE, QUOTE_AHEAD, READING_MAX_AGE, RECORDS_OUTAGE, REPLAY_CHUNK,
+    REPLAY_CHUNK_BOUND, SAMPLE_EVERY, SESSION_BOUND, SIGN_IN_BOUND, SIGNED_REQUEST_WINDOW,
+    SKIPS_PER_STEP, SNAPSHOT_EVERY, SNAPSHOT_RETRY, STATEMENT_BOUND, Step, TICK, TRUST_WAIT_LOG,
+    Threshold, WEDGED, WRITER_TRANSACTION_BOUND, bucket_attempt, bucket_call, op_bound, threshold,
+    worst_gap,
 };
 
 const fn ms(n: u64) -> Duration {
@@ -219,6 +220,40 @@ fn every_path_fits_in_every_allowed_lease() {
 fn gap(name: &str) -> Duration {
     let path = PATHS.iter().find(|p| p.name == name).expect("the path");
     worst_gap(path.steps, MIN_LEASE)
+}
+
+#[test]
+fn the_start_pages_its_decode_and_replay_at_the_unit_threshold() {
+    assert_eq!(DECODE_BOUND, ms(2_000), "spec 1e");
+    assert_eq!(REPLAY_CHUNK_BOUND, ms(1_000), "spec 1e");
+    assert_eq!(REPLAY_CHUNK, 1_000, "spec 1e");
+    assert_eq!(op_bound(Op::Decode, MIN_LEASE), DECODE_BOUND);
+    assert_eq!(op_bound(Op::ReplayChunk, MIN_LEASE), REPLAY_CHUNK_BOUND);
+    let start = PATHS
+        .iter()
+        .find(|p| p.name == "start")
+        .expect("the start path");
+    for op in [Op::Decode, Op::ReplayChunk] {
+        assert!(
+            start
+                .steps
+                .iter()
+                .any(|s| s.op == op && s.threshold == Threshold::Unit),
+            "the start checks at a tenth before {op:?}"
+        );
+    }
+    assert!(
+        !PATHS.iter().filter(|p| p.name != "start").any(|p| p
+            .steps
+            .iter()
+            .any(|s| matches!(s.op, Op::Decode | Op::ReplayChunk))),
+        "only the start decodes and replays"
+    );
+    assert_eq!(
+        gap("start"),
+        ms(10_625),
+        "the bucket get, not the decode or a chunk, still sets the start's floor gap"
+    );
 }
 
 #[test]

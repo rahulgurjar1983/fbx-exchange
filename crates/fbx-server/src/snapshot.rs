@@ -1,4 +1,4 @@
-use fbx_budget::Threshold;
+use fbx_budget::{Op, Threshold};
 use fbx_io::{JournalDb, SegmentStore};
 use fbx_journal::{Body, Chain, Checkpoint, Position, Record, SNAPSHOT_FORMATS};
 use sha2::{Digest, Sha256};
@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use crate::book::Book;
 use crate::encoding3;
 use crate::error::WriterError;
-use crate::replay::replay_after;
+use crate::replay::{Lease, replay_after};
 
 /// The snapshot encoding this writer makes and can check (record format 1, section 8).
 pub const FORMAT: u32 = encoding3::FORMAT;
@@ -93,6 +93,8 @@ async fn load(
     let Some(bytes) = store.snapshot(covers).await? else {
         return Ok(Err("the object is missing".to_owned()));
     };
+    crate::writer::check(db, Threshold::Unit).await?;
+    db.note(Op::Decode);
     if digest(&bytes) != named {
         return Ok(Err("the object's digest is not the one named".to_owned()));
     }
@@ -111,7 +113,7 @@ async fn load(
         return Ok(Err(why));
     }
     let after: &[Record] = records.get(1..).unwrap_or_default();
-    let (chain, book) = replay_after(Chain::resume(head), book, after)?;
+    let (chain, book) = replay_after(Chain::resume(head), book, after, &mut Lease(db)).await?;
     Ok(Ok((covers, chain, book)))
 }
 
