@@ -382,6 +382,15 @@ def signed(v, what="signed"):
     return head(4, 2) + boolean(v[0], what) + amount(v[1], what)
 
 
+def nonzero_signed(what):
+    def enc(v):
+        encoded = signed(v, what)
+        need(v[1] != 0, f"{what}: {v!r} is a zero entry")
+        return encoded
+
+    return enc
+
+
 def signed_value(v):
     return -v[1] if v[0] else v[1]
 
@@ -577,10 +586,10 @@ def custody(v):
     return cmap(
         v,
         [
-            ("ledgers", lambda x: pairs(x, [ledger], signed, "ledgers")),
+            ("ledgers", lambda x: pairs(x, [ledger], nonzero_signed("ledgers"), "ledgers")),
             ("held", lambda x: pairs(x, [account, user_asset], positive("held"), "held")),
             ("debt", lambda x: pairs(x, [account, user_asset], positive("debt"), "debt")),
-            ("fees", lambda x: pairs(x, [asset], amount, "fees")),
+            ("fees", lambda x: pairs(x, [asset], positive("fees"), "fees")),
             ("daily", lambda x: pairs(x, [account, user_asset], lambda d: cmap(d, [("day", day), ("amount", amount)], "daily"), "daily")),
             ("addresses", lambda x: pairs(x, [account, rail], address, "addresses")),
             ("house_addresses", house_addresses),
@@ -591,8 +600,8 @@ def custody(v):
             ("nonces", nonces),
             ("reconciled", lambda x: pairs(x, [asset], lambda r: cmap(r, [("cut", position), ("difference", signed), ("adjusted_since", lambda b: boolean(b, "adjusted_since"))], "reconciled"), "reconciled")),
             ("paused", paused),
-            ("baseline", lambda x: pairs(x, [asset], amount, "baseline")),
-            ("adjusted", lambda x: pairs(x, [asset], signed, "adjusted")),
+            ("baseline", lambda x: pairs(x, [asset], positive("baseline"), "baseline")),
+            ("adjusted", lambda x: pairs(x, [asset], nonzero_signed("adjusted"), "adjusted")),
         ],
         "custody",
     )
@@ -691,6 +700,13 @@ def custody_consistent(state):
     need(c["paused"] == want_paused, f"paused {c['paused']} is not the assets with a negative difference {want_paused}")
     ids = sorted((w["account"], w["client_id"], i) for i, w in c["withdrawals"])
     need(sorted(tuple(x) for x in c["client_ids"]) == ids, "client_ids is not each withdrawal's account and client id")
+    at = state["position"]["seq"]
+    for i, _ in c["withdrawals"]:
+        need(i < at, f"withdrawal {i} is not before the snapshot's position {at}")
+    for a, r in c["reconciled"]:
+        need(r["cut"]["seq"] <= at, f"the {a} cut is after the snapshot's position")
+    for p in state["confirmed"].values():
+        need(p is None or p["seq"] <= at, "a confirmed position is after the snapshot's position")
     holds = {}
     for i, w in c["withdrawals"]:
         if w["state"] in ("requested", "sending", "in_flight"):
@@ -705,10 +721,31 @@ def custody_consistent(state):
             need(1 <= e["attempt"] <= n, f"withdrawal {i}: a settlement names attempt {e['attempt']} it does not have")
             a = w["attempts"][e["attempt"] - 1]
             need(a["txid"] == e["txid"] and a["network_fee"] == e["network_fee"], f"withdrawal {i}: a settlement's txid or network fee is not its attempt's")
+        if n:
+            need(w["attempts"][0]["kind"] == "send", f"withdrawal {i}: its first attempt is not a send")
+        if w["state"] == "sending":
+            need(n and not w["attempts"][-1]["sent"], f"withdrawal {i}: sending, but its newest attempt is sent")
+        for e in w["completions"] + w["paid_twice"]:
+            need(w["attempts"][e["attempt"] - 1]["kind"] in ("send", "bump"), f"withdrawal {i}: a cancel attempt is settled")
+        per_attempt = {}
+        for e in w["completions"] + w["paid_twice"]:
+            per_attempt.setdefault(e["attempt"], []).append(e["occurrence"])
+        for n_, occ in per_attempt.items():
+            need(sorted(occ) == list(range(1, len(occ) + 1)), f"withdrawal {i}: attempt {n_}'s occurrences are not 1 to {len(occ)}")
+        need([e["occurrence"] for e in w["failures"]] == list(range(1, len(w["failures"]) + 1)), f"withdrawal {i}: failure occurrences are not 1 to n")
         live_c = [e for e in w["completions"] if e["live"]]
-        need(len(live_c) <= 1 and (not live_c or w["state"] == "completed"), f"withdrawal {i}: a live completion outside completed, or two")
+        need(len(live_c) == (1 if w["state"] == "completed" else 0), f"withdrawal {i}: {len(live_c)} live completions in {w['state']}")
+        live_p = [e["attempt"] for e in w["paid_twice"] if e["live"]]
+        need(len(live_p) == len(set(live_p)) and all(not live_c or a != live_c[0]["attempt"] for a in live_p), f"withdrawal {i}: a live paid-twice record on the completed attempt, or two on one attempt")
+        need(not live_p or live_c or w["state"] != "requested", f"withdrawal {i}: a live paid-twice record with no completion")
         live_f = [e for e in w["failures"] if e["live"]]
-        need(len(live_f) <= 1 and (not live_f or w["state"] == "failed"), f"withdrawal {i}: a live failure outside failed, or two")
+        need(len(live_f) == (1 if w["state"] == "failed" else 0), f"withdrawal {i}: {len(live_f)} live failures in {w['state']}")
+        sends = [k + 1 for k, a in enumerate(w["attempts"]) if a["kind"] in ("send", "bump")]
+        ours = {a["txid"]: a["network_fee"] for a in w["attempts"]}
+        for e in w["failures"]:
+            need([p["attempt"] for p in e["proof"]] == sends, f"withdrawal {i}: a failure's proof does not name every send and bump")
+            spent = {s["txid"] for p in e["proof"] for s in p["spenders"]}
+            need(e["network_fee"] == sum(ours[x] for x in spent if x in ours), f"withdrawal {i}: a failure's network fee is not its spenders' prepared fees")
     need({(a, s): v for a, s, v in c["held"]} == holds, "held is not the open withdrawals' amount plus fee per account and asset")
     for name, d in c["dispositions"]:
         ident = identity_of(name)

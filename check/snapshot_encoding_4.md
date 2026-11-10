@@ -85,10 +85,10 @@ A map, in this order:
 
 | Key | Type |
 | --- | --- |
-| `ledgers` | pairs of `ledger` → `signed`: each house and suspense account's `available`. A suspense entry is never negative |
+| `ledgers` | pairs of `ledger` → `signed`: each house and suspense account's `available`, for every ledger whose `available` is not 0. A suspense entry is never negative |
 | `held` | pairs of `account`, `user_asset` → `amount`, each above 0: the withdrawal holds |
 | `debt` | pairs of `account`, `user_asset` → `amount`, each above 0 |
-| `fees` | pairs of `asset` → `amount`: withdrawal fees taken (every format-2 withdrawal fee is 0, so an entry, when present, is 0 or more) |
+| `fees` | pairs of `asset` → `amount`, above 0: withdrawal fees taken. Every format-2 withdrawal fee is 0, so under format 2 this is empty |
 | `daily` | pairs of `account`, `user_asset` → map `day` (`day`), `amount` (`amount`): the account's withdrawals of the asset on the UTC day of its last request |
 | `addresses` | pairs of `account`, `rail` → `address`: each deposit address |
 | `house_addresses` | array of `[rail, address, asset]`, rising by all three, unique |
@@ -99,8 +99,11 @@ A map, in this order:
 | `nonces` | array of `nonce`, rising, unique: every `house_adjusted.nonce` |
 | `reconciled` | pairs of `asset` → map `cut` (`position`), `difference` (`signed`), `adjusted_since` (bool): the asset's latest `reconciliation` |
 | `paused` | array of `asset`, rising, unique |
-| `baseline` | pairs of `asset` → `amount`: B of section 4's equation |
-| `adjusted` | pairs of `asset` → `signed`: J of section 4's equation |
+| `baseline` | pairs of `asset` → `amount`, above 0: B of section 4's equation |
+| `adjusted` | pairs of `asset` → `signed`, not 0: J of section 4's equation |
+
+**No zero entries.** An amount that is 0 has no entry in `ledgers`, `held`, `debt`, `fees`, `baseline`
+or `adjusted`, so one state has one encoding; an absent entry counts 0.
 
 A **withdrawal** is a map, in this order:
 
@@ -114,12 +117,12 @@ A **withdrawal** is a map, in this order:
 | `client_id` | `client_id` |
 | `state` | `state` |
 | `attempts` | array of maps, the n-th the attempt numbered n: `kind` (`attempt_kind`), `tx` (`tx`), `txid` (`txid`), `network_fee` (`amount`), `change` (uint, 0 to 2^53 − 1, or null), `expiry` (`time` or null), `sent` (bool) |
-| `broadcasts` | array of maps `attempt` (`attempt`), `result` (`result`), `reason` (text of 1 to 1,024 code points, or null; text only with `refused`), in journal order |
+| `broadcasts` | array of maps `attempt` (`attempt`), `result` (`result`), `reason` (text of 1 to 1,024 code points with no control character, U+0000 to U+001F or U+007F to U+009F, or null; text only with `refused`), in journal order |
 | `completions` | array of maps `attempt`, `occurrence`, `txid`, `block`, `network_fee` (`amount`), `live` (bool), by attempt then occurrence rising, unique |
 | `paid_twice` | array of maps with the same keys as `completions`, by attempt then occurrence rising, unique |
 | `failures` | array of maps `occurrence`, `live` (bool), `proof`, `network_fee` (`amount`), by occurrence rising, unique |
 
-A **proof** is an array of maps `attempt` (`attempt`), `spenders` (a non-empty array of maps `block`
+A **proof** is a non-empty array of maps `attempt` (`attempt`), `spenders` (a non-empty array of maps `block`
 (`block`), `txid` (`txid`), by txid rising, unique), by attempt rising, unique: section 4's proof.
 
 ## Consistency
@@ -139,11 +142,19 @@ and these, and the encoder refuses a state that breaks one:
 - `client_ids` holds exactly each withdrawal's (`account`, `client_id`) → its id.
 - `held` holds, per (account, user asset), the sum of `amount` + `fee` of the withdrawals in
   `requested`, `sending` or `in_flight`, and no zero entry.
-- A withdrawal's attempts, broadcasts, completions, paid-twice records and failures are
-  well-formed: a `requested` or `cancelled` withdrawal has no attempts; a broadcast, completion or
-  paid-twice record names an attempt it has; a completion or paid-twice record's `txid` and
-  `network_fee` are its attempt's; at most one completion is live, and only in `completed`; at most
-  one failure is live, and only in `failed`.
+- Every position the custody state names is at or before the snapshot's `position`: each
+  withdrawal id is below its `seq`, and each reconciled `cut` and `confirmed` position at or below it.
+- A withdrawal is one section 4's state machine makes: a `requested` or `cancelled` withdrawal has
+  no attempts; attempt 1 is a `send`; in `sending` the newest attempt is not sent (only
+  `withdrawal_prepared` enters `sending`, and `withdrawal_sent` leaves it; `in_flight` may hold an
+  unsent attempt, after a reopening); a broadcast, completion or paid-twice record names an attempt it has; a completion or
+  paid-twice record names a `send` or `bump` attempt, with that attempt's `txid` and `network_fee`;
+  each attempt's completion and paid-twice occurrences together are 1 to n, and the failures'
+  occurrences 1 to n; exactly one completion is live in `completed` and none otherwise; exactly
+  one failure is live in `failed` and none otherwise; no live paid-twice record names the live
+  completion's attempt, and no attempt has two; each failure's proof names exactly the `send` and
+  `bump` attempts, rising, and its `network_fee` is the sum of the prepared `network_fee` of the
+  attempts whose `txid` is among its spenders.
 - A disposition's `account` and `asset` are what its `kind` says above; `credited_to` is set only
   for a `suspense` entry.
 - **Conservation**, per asset A, on this state (section 4): U + S + H + F = B + I − O + J, where U

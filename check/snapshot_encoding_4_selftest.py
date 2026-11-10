@@ -117,7 +117,7 @@ PLANTS = {
     "operator keys out of order": (lambda s: s["operators"].reverse(), "operators"),
     "a 16-byte operator key": (lambda s: s["operators"].__setitem__(0, s["operators"][0][:32]), "operator_key"),
     "a negative zero": (lambda s: custody(s)["ledgers"][0][1].__setitem__(0, True) if custody(s)["ledgers"][0][1][1] == 0 else custody(s)["reconciled"][0][1].update(difference=[True, 0]), "negative zero"),
-    "a signed that is not a pair": (lambda s: custody(s)["ledgers"][0].__setitem__(1, 5), "signed"),
+    "a signed that is not a pair": (lambda s: custody(s)["ledgers"][0].__setitem__(1, 5), "is not [negative, magnitude]"),
     "a ledger key that is no ledger": (lambda s: custody(s)["ledgers"][0].__setitem__(0, "ff03" + "0" * 22 + "425443"), "ledger"),
     "a negative suspense": (lambda s: [x for x in custody(s)["ledgers"] if x[0].startswith("ff02")][0].__setitem__(1, [True, 70000]), "suspense"),
     "a zero hold": (lambda s: custody(s)["held"][0].__setitem__(2, 0), "held"),
@@ -145,9 +145,9 @@ PLANTS = {
     "a broadcast of an attempt it does not have": (lambda s: withdrawal(s, 0)["broadcasts"][0].update(attempt=3), "a broadcast names attempt"),
     "a completion whose txid is not its attempt's": (lambda s: withdrawal(s, 0)["completions"][0].update(txid="ab" * 32), "txid or network fee is not its attempt's"),
     "a completion whose network fee is not its attempt's": (lambda s: withdrawal(s, 2)["completions"][0].update(network_fee=1001), "txid or network fee is not its attempt's"),
-    "a live completion outside completed": (lambda s: withdrawal(s, 0)["completions"][0].update(live=True), "a live completion outside completed"),
+    "a live completion outside completed": (lambda s: withdrawal(s, 0)["completions"][0].update(live=True), "1 live completions in in_flight"),
     "completions out of order": (lambda s: withdrawal(s, 0)["completions"].append(dict(withdrawal(s, 0)["completions"][0], occurrence=1)), "completions: entries are not rising"),
-    "a live failure outside failed": (lambda s: withdrawal(s, 3).update(state="in_flight"), "a live failure outside failed"),
+    "a live failure outside failed": (lambda s: withdrawal(s, 3).update(state="in_flight"), "1 live failures in in_flight"),
     "a proof with no spenders": (lambda s: withdrawal(s, 3)["failures"][0]["proof"][0].update(spenders=[]), "spenders is empty"),
     "a requested withdrawal with attempts": (lambda s: withdrawal(s, 1).update(state="requested", attempts=copy.deepcopy(withdrawal(s, 2)["attempts"])), "with attempts"),
     "client_ids that miss a withdrawal": (lambda s: custody(s)["client_ids"].pop(), "client_ids is not"),
@@ -158,7 +158,22 @@ PLANTS = {
     "a negative difference not paused": (lambda s: custody(s).update(paused=[]), "paused"),
     "a baseline off by 1": (lambda s: custody(s)["baseline"][0].__setitem__(1, custody(s)["baseline"][0][1] + 1), "BTC: U + S + H + F"),
     "a house off by 1": (lambda s: [x for x in custody(s)["ledgers"] if x[0] == BTC_HOUSE][0].__setitem__(1, [False, [x for x in custody(s)["ledgers"] if x[0] == BTC_HOUSE][0][1][1] + 1]), "BTC: U + S + H + F"),
-    "an ETH failure fee off by 1": (lambda s: withdrawal(s, 3)["failures"][0].update(network_fee=30001), "ETH: U + S + H + F"),
+    "an ETH house off by 1": (lambda s: [x for x in custody(s)["ledgers"] if x[0].startswith("ff01") and x[0].endswith("455448")][0].__setitem__(1, [True, 30001]), "ETH: U + S + H + F"),
+    "a failure fee that is not its spenders'": (lambda s: withdrawal(s, 3)["failures"][0].update(network_fee=30001), "is not its spenders' prepared fees"),
+    "a failure proof that leaves out a send": (lambda s: withdrawal(s, 3)["failures"][0]["proof"][0].update(attempt=2), "does not name every send and bump"),
+    "a withdrawal id after the snapshot's position": (lambda s: custody(s)["withdrawals"][-1].__setitem__(0, 40) or custody(s)["client_ids"].__setitem__(-1, [C, 1, 40]), "is not before the snapshot's position"),
+    "a cut after the snapshot's position": (lambda s: custody(s)["reconciled"][0][1]["cut"].update(seq=38), "cut is after the snapshot's position"),
+    "an unconfirmed position after the snapshot's": (lambda s: s["confirmed"]["unconfirmed"].update(seq=38), "after the snapshot's position"),
+    "a zero ledger entry": (lambda s: custody(s)["ledgers"].append(["ff020000000000000000000055534454", [False, 0]]), "zero entry"),
+    "a zero fee entry": (lambda s: custody(s).update(fees=[["BTC", 0]]), "fees"),
+    "a zero baseline entry": (lambda s: custody(s).update(baseline=[["BTC", 0]] + custody(s)["baseline"][1:]), "baseline"),
+    "a zero adjusted entry": (lambda s: custody(s)["adjusted"].insert(1, ["ETH", [False, 0]]), "zero entry"),
+    "a first attempt that is a cancel": (lambda s: withdrawal(s, 2)["attempts"][0].update(kind="cancel"), "its first attempt is not a send"),
+    "a settled cancel attempt": (lambda s: (withdrawal(s, 0)["attempts"][1].update(kind="cancel"), withdrawal(s, 0)["completions"].append(dict(withdrawal(s, 0)["completions"][0], attempt=2, txid=withdrawal(s, 0)["attempts"][1]["txid"], network_fee=2820))), "a cancel attempt is settled"),
+    "a completed withdrawal with no live completion": (lambda s: withdrawal(s, 2)["completions"][0].update(live=False), "0 live completions in completed"),
+    "a failed withdrawal with no live failure": (lambda s: withdrawal(s, 3)["failures"][0].update(live=False), "0 live failures in failed"),
+    "an occurrence that skips one": (lambda s: withdrawal(s, 2)["completions"][0].update(occurrence=2), "occurrences are not 1 to"),
+    "a sending withdrawal whose newest attempt is sent": (lambda s: withdrawal(s, 2).update(state="sending") or withdrawal(s, 2)["completions"][0].update(live=False), "sending, but its newest attempt is sent"),
     "a dead deposit counted live": (lambda s: [d for _, d in custody(s)["dispositions"] if d["kind"] == "foreign"][0].update(live=True, kind="house", account="ff010000000000000000000055534454", asset="USDT"), "USDT: U + S + H + F"),
     "an unconfirmed position that is not a position": (lambda s: s["confirmed"].update(unconfirmed={"gen": "ab", "seq": 1}), "generation"),
 }
@@ -176,14 +191,20 @@ def part_lot(s):
     custody(s)["baseline"][0][1] += 1
 
 
+def no_money(s):
+    eng = engine(s)
+    eng.update(live=[], gone=[], sealed=None, queued=[], fee_account=0)
+    for _, st in eng["accounts"]:
+        st["funds"] = {"btc_available": 0, "btc_reserved": 0, "usdt_available": 0, "usdt_reserved": 0}
+    s["book"].update(sealed=None)
+    s["custody"].update({k: [] for k in s["custody"]})
+    s["confirmed"].update(last=None, unconfirmed=None)
+
+
 TAKEN = {
     "a state after an outcome: no sealed batch, the last frozen reference kept": after_an_outcome,
     "1 satoshi more available, a part lot, with the baseline that conserves it": part_lot,
-    "an empty custody state of a format-2 launch with no money": lambda s: (
-        s["custody"].update({k: [] for k in s["custody"]}),
-        engine(s).update(accounts=[[a, dict(st, funds={"btc_available": 0, "btc_reserved": st["funds"]["btc_reserved"], "usdt_available": 0, "usdt_reserved": st["funds"]["usdt_reserved"]})] for a, st in engine(s)["accounts"]], fee_account=0),
-        s["custody"].update(baseline=[x for x in [["BTC", sum(st["funds"]["btc_reserved"] for _, st in engine(s)["accounts"])], ["USDT", sum(st["funds"]["usdt_reserved"] for _, st in engine(s)["accounts"])]] if x[1]]),
-    ),
+    "a state with no money: no orders, zero funds and fees, an empty custody state and no baseline": no_money,
 }
 
 

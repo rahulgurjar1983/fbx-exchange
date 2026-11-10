@@ -460,16 +460,7 @@
     50000
    ]
   ],
-  "fees": [
-   [
-    "BTC",
-    0
-   ],
-   [
-    "USDT",
-    0
-   ]
-  ],
+  "fees": [],
   "daily": [
    [
     "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
@@ -581,7 +572,7 @@
   ],
   "withdrawals": [
    [
-    40,
+    17,
     {
      "account": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
      "rail": "BTC/bitcoin-regtest",
@@ -640,7 +631,7 @@
     }
    ],
    [
-    42,
+    18,
     {
      "account": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
      "rail": "BTC/bitcoin-regtest",
@@ -657,7 +648,7 @@
     }
    ],
    [
-    48,
+    21,
     {
      "account": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
      "rail": "BTC/bitcoin-regtest",
@@ -702,7 +693,7 @@
     }
    ],
    [
-    55,
+    23,
     {
      "account": "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
      "rail": "USDT/ethereum-anvil",
@@ -762,22 +753,22 @@
    [
     "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
     1,
-    40
+    17
    ],
    [
     "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
     2,
-    42
+    18
    ],
    [
     "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
     3,
-    48
+    21
    ],
    [
     "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
     1,
-    55
+    23
    ]
   ],
   "cursors": [
