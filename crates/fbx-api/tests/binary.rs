@@ -450,6 +450,18 @@ async fn the_binary_seals_on_its_clock_with_coinbase_as_the_reference() {
         })
         .collect();
     assert!(references.iter().all(|r| *r == Some(mid)), "{references:?}");
+    let lateness: Vec<u64> = records
+        .iter()
+        .filter_map(|r| match &r.body {
+            Body::Seal { scheduled, .. } => Some(r.time.get().checked_sub(scheduled.get())),
+            _ => None,
+        })
+        .collect::<Option<_>>()
+        .expect("no seal stamped before its scheduled time");
+    assert!(
+        lateness.iter().all(|l| *l < 2_000_000),
+        "each seal stamped within its interval plus the lease check: {lateness:?}"
+    );
     let scheduled: Vec<u64> = records
         .iter()
         .filter_map(|r| match &r.body {
