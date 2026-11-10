@@ -273,6 +273,26 @@ fn starts_wrongly(record: &Record, end: Checkpoint) -> bool {
 /// failing or overlapping segment.
 #[must_use]
 pub fn walk(segments: &BTreeMap<SegmentKey, Vec<u8>>, from: Checkpoint) -> Walk {
+    walk_with(segments, from, None)
+}
+
+/// Walks as [`walk`] does from a checkpoint whose record is of `format`, for a caller that
+/// trusts a checkpoint whose own segment may be missing: [`walk`] reads the format from that
+/// record and, without it, cannot hold the first records after the checkpoint to it.
+#[must_use]
+pub fn walk_from(
+    segments: &BTreeMap<SegmentKey, Vec<u8>>,
+    from: Checkpoint,
+    format: RecordFormat,
+) -> Walk {
+    walk_with(segments, from, Some(format))
+}
+
+fn walk_with(
+    segments: &BTreeMap<SegmentKey, Vec<u8>>,
+    from: Checkpoint,
+    known: Option<RecordFormat>,
+) -> Walk {
     let mut store = Store::new(segments);
     let overlaps = store.overlaps();
     let branches = store.branches(&overlaps, from);
@@ -286,7 +306,7 @@ pub fn walk(segments: &BTreeMap<SegmentKey, Vec<u8>>, from: Checkpoint) -> Walk 
     };
     let mut reached: BTreeSet<SegmentKey> = BTreeSet::new();
     let mut generation = from.position.generation();
-    let mut format = store.format_at(from.position);
+    let mut format = known.or_else(|| store.format_at(from.position));
     let before: Vec<SegmentKey> = store
         .by_generation
         .get(&generation)

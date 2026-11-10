@@ -23,4 +23,4 @@ pub use record::{
     Body, MAX_JSON_INT, RECORD_FORMAT, Record, RecordFormat, SkipReason, format_1_listing,
 };
 pub use segment::{Segment, SegmentKey};
-pub use walk::{Stop, Walk, walk};
+pub use walk::{Stop, Walk, walk, walk_from};
