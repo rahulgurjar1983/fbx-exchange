@@ -34,7 +34,8 @@ impl Ledgers {
     /// holdings and fee account, the money record format 1 made (section 4, the term B).
     ///
     /// Refused while an account holds one of section 3's ledger ids, which format 1 never
-    /// reserved.
+    /// reserved, or a holding beyond 2^64 - 1, which format 2's amounts cannot carry (Open item
+    /// 8).
     pub(crate) fn start(terms: Custody, engine: &Engine) -> Result<Self, WriterError> {
         let state = engine.state();
         if let Some(account) = state.accounts.keys().find(|a| ledger_of(**a).is_some()) {
@@ -44,8 +45,17 @@ impl Ledgers {
             )));
         }
         let mut users: BTreeMap<Asset, i128> = ASSETS.iter().map(|a| (*a, 0)).collect();
-        for account in state.accounts.values() {
+        for (id, account) in &state.accounts {
             let f = account.funds;
+            if [f.usdt_available, f.usdt_reserved]
+                .iter()
+                .any(|n| *n > u128::from(u64::MAX))
+            {
+                return Err(WriterError::refused(format!(
+                    "account {:032x} holds more USDT than record format 2 can write (2^64 - 1)",
+                    id.get()
+                )));
+            }
             for (asset, held) in [
                 (
                     Asset::Btc,
