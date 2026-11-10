@@ -181,11 +181,14 @@ async fn a_chronyc_read_past_the_clocks_own_bound_is_a_fault() {
     std::fs::write(dir.path().join("mode"), "slow\n").expect("a file");
     let clock = SystemClock::from_chronyc(path.display().to_string(), Duration::from_mins(1))
         .read_bound(Duration::from_millis(10));
-    assert!(clock.check().await);
-    assert!(
-        clock.health().is_fault(),
-        "a 100 ms read is past a 10 ms bound however idle the box"
+    assert_eq!(
+        clock.refresh().await,
+        Err(ChronyError::Unavailable(
+            "chronyc took over 10 ms".to_owned()
+        )),
+        "a 100 ms read is past this clock's own 10 ms bound however idle the box, and the refusal names that bound"
     );
+    assert!(clock.health().is_fault());
 }
 
 #[tokio::test]
