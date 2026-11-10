@@ -155,7 +155,7 @@ micro-USDT and satoshis and are shown the same way, however large.
 
 ## Phase 2: API keys (after `/v1/keys` is built)
 
-A Keys screen, AAL2 only, on the routes spec 1 part 2 lists: create with a scope and optional
+An API keys section on the trading screen (so AAL2 only), on the routes spec 1 part 2 lists: create with a scope and optional
 address ranges (the secret is shown once, as text, with "this is shown once; store it now"),
 list with each key's state and remembered addresses, revoke, confirm a suspended key, and clear a
 key's remembered addresses. A create whose answer is lost is shown as "outcome unknown: revoke
@@ -244,6 +244,20 @@ specifies them with the API.
 1. In the same browser run: create a key on the page; the test places an order with it; the
    page lists it with its remembered address; clear the addresses; revoke it; the test's next
    request with it is 401. The secret appears once and is not in any later answer or screen.
+2. A creation whose answer is lost shows "outcome unknown: revoke any key you do not recognise
+   and create it again"; a 403 `environment` shows "keys are not offered here yet"; a suspended
+   key (a stand-in list, since the browser run makes no recovery) is confirmed with the
+   session's token and is shown active after it.
+3. A ranges field with an empty entry (only commas, or a trailing or doubled comma) is refused
+   on the page and sends nothing, so it can never make an unrestricted key. A create the server
+   made but whose answer was lost is sent once. Every key write carries the
+   session's token. Key fields carrying markup are shown as text, and a key id that is not 32 hex
+   digits is never shown or sent. The secret never reaches storage, cookies, the page's address,
+   a request's URL or the console. A key made while the screen's first read is still running keeps
+   its secret on screen. A 401 that ends the session clears the page's state with the screen, so
+   a key read in flight from that session never reaches the next account to sign in. A create or
+   key action still in flight at sign-out is dropped,
+   so the next account to sign in never sees the last one's key or secret.
 
 ## Verify
 
