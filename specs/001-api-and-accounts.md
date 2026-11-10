@@ -247,11 +247,16 @@ key-command flow until spec 2 deploys Kratos there. AWS comes with milestone 3.
      the page route builds).
    - **suspend** (a region-loss recovery, for every key `active` at the recovery point and
      every key still `suspended` from an earlier recovery; a `revoked` key stays revoked):
-     `suspended` (this part builds). The sweep is one statement keyed to the recovery's
-     generation `$gen`: `UPDATE api_key SET state = 'suspended', suspended_for = $gen WHERE
-     state IN ('active', 'suspended') AND suspended_for IS DISTINCT FROM $gen`. It runs before
-     the new generation is announced to clients. A restart mid-recovery runs it again, and the
-     `IS DISTINCT FROM` clause keeps it from touching a key already confirmed for this recovery.
+     `suspended` (this part builds). The start runs the sweep when its generation began with a
+     `region_loss_recovery` record, before it serves, and once per generation: one statement
+     records `$gen` in `key_sweep` and, only if it was not there yet, runs `UPDATE api_key SET
+     state = 'suspended', suspended_for = $gen WHERE state IN ('active', 'suspended') AND
+     suspended_for IS DISTINCT FROM $gen`. A restart mid-recovery therefore suspends nothing,
+     and a key made after the sweep, by the page or by `fbx-exchange key create`, belongs to the
+     new generation and is never swept for it. A server whose writer has stopped (its lease
+     gone) makes, revokes, clears and confirms no key (503 `stopped`), so no server from before
+     a recovery writes a key after its sweep. A confirm sets `active` only for a key suspended
+     for the current generation, so a confirm from before a later recovery changes nothing.
    - **confirm** (AAL2 session, a key that is `suspended`; any other state is refused 409 `state`): `active`,
      with `suspended_for` set to the current generation, so the sweep run again for the same
      recovery leaves it alone (this part builds). A confirm after a later recovery is a fresh
@@ -565,6 +570,14 @@ durations and the synchronised clock for times (built):
    USDT in micro-USDT, that match the journal's balance records.
 
 ## Open
+
+- Decision for Rahul, recommended: key-store writes (a key made, revoked, cleared or confirmed,
+  and the recovery's sweep) are fenced by the writer's lease only when they start, not at
+  commit, because the identity database and the journal are separate (issue #73). A server
+  that loses its lease in the middle of such a write during a region-loss recovery could commit
+  it after the new generation's sweep. Recommended until the recovery tooling exists
+  (milestone 3): the recovery procedure confirms every old-region server is down before the new
+  region starts, and #73 then fences the key store with its own copy of the generation chain.
 
 - Decision for Rahul, recommended: an identity that has never had an AAL2 session may add TOTP
   at AAL1 at any time, with no age window, since it owns nothing yet; once it has had an AAL2

@@ -230,6 +230,48 @@ impl Keys {
         self.insert(account, scope, ranges, Made::Active).await
     }
 
+    /// The region-loss recovery's sweep for `generation`, once: in one statement it records the
+    /// generation as swept and, only if it was not already, suspends for it every key `active`,
+    /// or still `suspended` from an earlier recovery. A restart mid-recovery therefore suspends
+    /// nothing, and a key made after the sweep, by the page or the command, is never swept for
+    /// that generation. Returns the keys it suspended (spec 1 part 2, API keys, item 1).
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error.
+    pub async fn suspend_for(&self, generation: u128) -> Result<u64, KeyError> {
+        Ok(self
+            .client
+            .execute(
+                "WITH first AS (INSERT INTO key_sweep (generation) VALUES ($1) \
+                 ON CONFLICT DO NOTHING RETURNING generation) \
+                 UPDATE api_key SET state = 'suspended', suspended_for = $1 \
+                 WHERE EXISTS (SELECT 1 FROM first) AND state IN ('active', 'suspended') \
+                 AND suspended_for IS DISTINCT FROM $1",
+                &[&generation.to_be_bytes().as_slice()],
+            )
+            .await?)
+    }
+
+    /// Confirms a key `suspended` for `generation`: `active` again. `false` if the key is in any
+    /// other state, or was suspended for another generation (a confirm from before a later
+    /// recovery).
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error.
+    pub async fn confirm(&self, id: [u8; 16], generation: u128) -> Result<bool, KeyError> {
+        let n = self
+            .client
+            .execute(
+                "UPDATE api_key SET state = 'active' \
+                 WHERE id = $1 AND state = 'suspended' AND suspended_for = $2",
+                &[&id.as_slice(), &generation.to_be_bytes().as_slice()],
+            )
+            .await?;
+        Ok(n == 1)
+    }
+
     async fn insert(
         &self,
         account: AccountId,

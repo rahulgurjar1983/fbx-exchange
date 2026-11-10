@@ -828,6 +828,17 @@ async fn key_store(
     Ok(client)
 }
 
+fn app_config(s: &Settings) -> AppConfig {
+    AppConfig {
+        trusted_hop: TrustedHop::Loopback,
+        requests_per_second: s.rate,
+        peer_requests_per_second: s.peer_rate,
+        faucet: s.faucet,
+        make_keys: s.make_keys,
+        sessions: s.kratos.as_ref().map(|(_, sessions)| sessions.clone()),
+    }
+}
+
 async fn run() -> Result<(), String> {
     let s = Settings::from_env()?;
     if !s.listen.ip().is_loopback() {
@@ -892,6 +903,7 @@ async fn run() -> Result<(), String> {
     let writer = Writer::start(db, store, generation, now, error_ns)
         .await
         .map_err(|e| format!("the writer: {e}"))?;
+    let config = app_config(&s);
     let app = App::start(
         writer,
         clock,
@@ -899,15 +911,9 @@ async fn run() -> Result<(), String> {
         service,
         Keys::new(keys_db, s.master),
         api_journal,
-        AppConfig {
-            trusted_hop: TrustedHop::Loopback,
-            requests_per_second: s.rate,
-            peer_requests_per_second: s.peer_rate,
-            faucet: s.faucet,
-            make_keys: s.make_keys,
-            sessions: s.kratos.as_ref().map(|(_, sessions)| sessions.clone()),
-        },
-    );
+        config,
+    )
+    .await?;
     let mut routes = app.router();
     if let Some((kratos, _)) = s.kratos {
         let proxy = Proxy::new(kratos, Arc::new(app.clone()))
