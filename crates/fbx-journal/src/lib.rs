@@ -4,6 +4,7 @@
 mod chain;
 mod commitment;
 mod custody;
+mod custody_kinds;
 mod error;
 mod hash;
 mod kinds;
@@ -15,6 +16,11 @@ mod walk;
 pub use chain::Chain;
 pub use commitment::{BOOK_BYTES, Commitment, SEAL_TAG, SealedOrder, SealedState};
 pub use custody::{Custody, FORMAT_2_RAILS, OperatorKey, Rail};
+pub use custody_kinds::{
+    AdjustReason, AttemptKind, Block, BroadcastResult, CustodyBalance, CustodyEvent, Feed,
+    FinalOut, Identity, Ledger, OperatorSignature, ProofAttempt, RailHeight, Spender,
+    SuspenseReason, is_ledger, ledger_id, ledger_of,
+};
 pub use error::{CommitError, JournalError};
 pub use hash::{Checkpoint, RecordHash};
 pub use kinds::{Asset, BOOK, Credit, RecordedOutcome, SNAPSHOT_FORMATS, reject_name};

@@ -251,7 +251,7 @@ def signatures_shape(v):
 
 
 def identities(v):
-    return isinstance(v, list) and all(not identity_problems(x, None) for x in v) and [canonical(x) for x in v] == sorted(canonical(x) for x in v)
+    return isinstance(v, list) and all(not identity_problems(x, None) for x in v) and [canonical(x) for x in v] == sorted({canonical(x) for x in v})
 
 
 def out_entries(v):
@@ -263,7 +263,11 @@ def out_entries(v):
 
 
 def heights_shape(v):
-    return isinstance(v, list) and all(isinstance(x, dict) and set(x) == {"block", "rail"} and is_block(x["block"]) and is_rail_id(x["rail"]) for x in v)
+    return (
+        isinstance(v, list)
+        and all(isinstance(x, dict) and set(x) == {"block", "rail"} and is_block(x["block"]) and is_rail_id(x["rail"]) for x in v)
+        and [x["rail"] for x in v] == sorted({x["rail"] for x in v})
+    )
 
 
 ID = lambda v: is_int(v, 1, LIMIT)

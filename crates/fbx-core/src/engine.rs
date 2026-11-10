@@ -102,6 +102,9 @@ pub enum Reject {
     /// The last batch's queued requests are still being applied; nothing else may run between
     /// an outcome and its queued requests (rule 4).
     OutcomePending,
+    /// The account owes a debt in some asset, so it is frozen (record format 2, section 4, "The
+    /// freeze"). The exchange's custody state refuses it before the engine sees the request.
+    Frozen,
 }
 
 impl fmt::Display for Reject {
@@ -123,6 +126,7 @@ impl fmt::Display for Reject {
             Self::ChangedByFill => "order changed by fill",
             Self::FaucetUsed => "faucet already claimed today",
             Self::OutcomePending => "the last batch's queued requests are still being applied",
+            Self::Frozen => "the account owes a debt, so it is frozen",
         })
     }
 }
