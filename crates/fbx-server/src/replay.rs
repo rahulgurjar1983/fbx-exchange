@@ -45,7 +45,7 @@ pub(crate) async fn replay(
         .ok_or_else(|| WriterError::unexpected("an empty journal has nothing to replay"))?;
     let Body::Launch {
         rule_version,
-        custody: None,
+        ref custody,
     } = first.body
     else {
         return Err(WriterError::replay(
@@ -59,7 +59,15 @@ pub(crate) async fn replay(
             format!("rule version {rule_version}"),
         ));
     }
-    let (mut chain, launch) = Chain::launch(first.position.generation(), first.time, rule_version)?;
+    let (mut chain, launch) = match custody {
+        Some(terms) => Chain::launch_format_2(
+            first.position.generation(),
+            first.time,
+            rule_version,
+            terms.clone(),
+        )?,
+        None => Chain::launch(first.position.generation(), first.time, rule_version)?,
+    };
     let listed = chain.append(first.time, None, Body::BookListed)?;
     same(records, 0, &[launch, listed])?;
     let mut book = Book::new();
@@ -141,6 +149,41 @@ fn same(journal: &[Record], at: usize, written: &[Record]) -> Result<(), WriterE
     }
 }
 
+fn start_again(book: &mut Book, chain: &Chain, r: &Record) -> Result<Tx, WriterError> {
+    let (parent, next) = match &r.body {
+        Body::RegionLossRecovery { parent, orphaned } => (
+            *parent,
+            Chain::recover(
+                r.position.generation(),
+                *parent,
+                chain.format(),
+                orphaned.clone(),
+                r.time,
+            ),
+        ),
+        Body::FormatUpgrade {
+            parent, custody, ..
+        } => (
+            *parent,
+            chain.upgrade(r.position.generation(), r.time, custody.clone()),
+        ),
+        _ => return Err(WriterError::unexpected("not a generation's first record")),
+    };
+    if parent != chain.head() {
+        return Err(WriterError::replay(
+            r.position,
+            "a new generation not from the head",
+        ));
+    }
+    let (started, record) = next?;
+    let mut tx = Tx::new(started, r.time);
+    tx.records.push(record);
+    if matches!(r.body, Body::RegionLossRecovery { .. }) {
+        book.recovered(r.time);
+    }
+    Ok(tx)
+}
+
 fn again(book: &mut Book, chain: &Chain, r: &Record, rest: &[Record]) -> Result<Tx, WriterError> {
     let mut tx = Tx::new(chain.clone(), r.time);
     match &r.body {
@@ -150,23 +193,8 @@ fn again(book: &mut Book, chain: &Chain, r: &Record, rest: &[Record]) -> Result<
                 "a launch or a listing anywhere but the journal's first two records",
             ));
         }
-        Body::RegionLossRecovery { parent, orphaned } => {
-            if *parent != chain.head() {
-                return Err(WriterError::replay(
-                    r.position,
-                    "a recovery not from the head",
-                ));
-            }
-            let (recovered, record) = Chain::recover(
-                r.position.generation(),
-                *parent,
-                chain.format(),
-                orphaned.clone(),
-                r.time,
-            )?;
-            tx = Tx::new(recovered, r.time);
-            tx.records.push(record);
-            book.recovered(r.time);
+        Body::RegionLossRecovery { .. } | Body::FormatUpgrade { .. } => {
+            tx = start_again(book, chain, r)?;
         }
         Body::Snapshot { covers, format, .. } if (1..snapshot::FORMAT).contains(format) => {
             if *covers != chain.head().position {
