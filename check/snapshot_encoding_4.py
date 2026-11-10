@@ -1,0 +1,813 @@
+import hashlib
+import json
+import re
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+STATE = HERE / "snapshot_encoding_4_state.json"
+OUT = HERE / "snapshot_encoding_4.hex"
+
+MAX53 = 2**53 - 1
+MAX64 = 2**64 - 1
+
+SIDE = ["buy", "sell"]
+TIF = ["gtc", "ioc"]
+REJECT = [
+    "no_reference", "collar", "too_large", "zero_size", "funds", "self_trade", "too_many_open",
+    "unknown_account", "account_exists", "unknown_order", "already_filled", "already_cancelled",
+    "already_expired", "changed_by_fill", "faucet_used", "outcome_pending", "frozen",
+]
+GONE = ["filled", "cancelled", "expired"]
+HELD = ["BTC", "USDT"]
+ASSETS = [{"asset": "BTC", "scale": 8}, {"asset": "ETH", "scale": 18}, {"asset": "TRX", "scale": 6}, {"asset": "USDT", "scale": 6}]
+ASSET_IDS = ["BTC", "ETH", "TRX", "USDT"]
+USER_ASSETS = ["BTC", "USDT"]
+RAILS = [
+    "BTC/bitcoin-regtest", "BTC/bitcoin-testnet4", "ETH/ethereum-anvil", "ETH/ethereum-sepolia", "TRX/tron-nile",
+    "TRX/tron-tre", "USDT/ethereum-anvil", "USDT/ethereum-sepolia", "USDT/tron-nile", "USDT/tron-tre",
+]
+MINIMUM = {"BTC": 10000, "USDT": 1000000, "ETH": 0, "TRX": 0}
+FEE_COIN = {"bitcoin": "BTC", "ethereum": "ETH", "tron": "TRX"}
+DISPOSITION = ["credited", "suspense", "house", "foreign"]
+STATES = ["requested", "cancelled", "sending", "in_flight", "completed", "failed"]
+ATTEMPT_KIND = ["send", "bump", "cancel"]
+RESULT = ["broadcast", "refused", "unknown"]
+FEED = ["deposits"]
+ADDRESS = re.compile(r"[A-Za-z0-9]{20,128}")
+NETWORK = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*")
+HEX = "0123456789abcdef"
+TERMS = [
+    ("product", "spot"), ("base", "BTC"), ("quote", "USDT"), ("settlement", "USDT"),
+    ("tick", 10000), ("lot", 10000), ("max_lots", 10000000), ("rule_version", 1),
+    ("expiry", None), ("strike", None), ("option_type", None), ("exercise_style", None),
+    ("settlement_style", None), ("instrument_id", None),
+]
+
+
+class Refused(Exception):
+    pass
+
+
+def head(major, n):
+    if n < 24:
+        return bytes([major << 5 | n])
+    for extra, width in ((24, 1), (25, 2), (26, 4), (27, 8)):
+        if n < 256**width:
+            return bytes([major << 5 | extra]) + n.to_bytes(width, "big")
+    raise Refused(f"{n} does not fit a CBOR head")
+
+
+def need(cond, what):
+    if not cond:
+        raise Refused(what)
+
+
+def uint(v, low=0, high=MAX64, what="uint"):
+    need(type(v) is int and low <= v <= high, f"{what}: {v!r} is not an integer from {low} to {high}")
+    return head(0, v)
+
+
+def text(v, allowed=None, what="text"):
+    need(isinstance(v, str) and v.isascii(), f"{what}: {v!r} is not ASCII text")
+    if allowed is not None:
+        need(v in allowed, f"{what}: {v!r} is not one of {allowed}")
+    b = v.encode()
+    return head(3, len(b)) + b
+
+
+def hexbytes(v, n, what):
+    need(
+        isinstance(v, str) and len(v) == 2 * n and all(c in "0123456789abcdef" for c in v),
+        f"{what}: {v!r} is not {2 * n} lower-case hex",
+    )
+    return head(2, n) + bytes.fromhex(v)
+
+
+def boolean(v, what):
+    need(type(v) is bool, f"{what}: {v!r} is not a bool")
+    return b"\xf5" if v else b"\xf4"
+
+
+def null_or(v, enc):
+    return b"\xf6" if v is None else enc(v)
+
+
+def array(items, enc):
+    need(isinstance(items, list), f"{items!r} is not an array")
+    return head(4, len(items)) + b"".join(enc(i) for i in items)
+
+
+def cmap(v, fields, what):
+    need(isinstance(v, dict), f"{what}: {v!r} is not a map")
+    need(set(v) == {k for k, _ in fields}, f"{what}: keys {sorted(v)} are not {[k for k, _ in fields]}")
+    return head(5, len(fields)) + b"".join(text(k) + enc(v[k]) for k, enc in fields)
+
+
+def pairs(v, keys, value, what):
+    need(isinstance(v, list), f"{what}: {v!r} is not an array of pairs")
+    seen = []
+    out = head(4, len(v))
+    for item in v:
+        need(isinstance(item, list) and len(item) == len(keys) + 1, f"{what}: {item!r} is not a pair")
+        seen.append(tuple(item[: len(keys)]))
+        out += head(4, len(item)) + b"".join(enc(k) for enc, k in zip(keys, item)) + value(item[-1])
+    need(seen == sorted(set(seen)), f"{what}: keys are not sorted rising and unique")
+    return out
+
+
+def account(v):
+    return hexbytes(v, 16, "account")
+
+
+def generation(v):
+    return hexbytes(v, 16, "generation")
+
+
+def seq(v):
+    return uint(v, 1, MAX53, "seq")
+
+
+def order_id(v):
+    return uint(v, 1, MAX53, "order_id")
+
+
+def batch(v):
+    return uint(v, 1, MAX53, "batch")
+
+
+def price(v):
+    return uint(v, 0, MAX53, "price")
+
+
+def lots(v):
+    return uint(v, 0, MAX53, "lots")
+
+
+def sats(v):
+    return uint(v, 0, MAX64, "sats")
+
+
+def lot_sats(v):
+    need(type(v) is int and v % 10000 == 0, f"lot_sats: {v!r} is not a whole number of lots (10,000 satoshis)")
+    return uint(v, 0, MAX64, "lot_sats")
+
+
+def micros(v):
+    return uint(v, 0, MAX64, "micros")
+
+
+def time(v):
+    return uint(v, 0, MAX64, "time")
+
+
+def day(v):
+    return uint(v, 0, 2**32 - 1, "day")
+
+
+def client_id(v):
+    return uint(v, 0, MAX53, "client_id")
+
+
+def position(v):
+    return cmap(v, [("gen", generation), ("seq", seq)], "position")
+
+
+def request(v):
+    need(isinstance(v, dict) and "kind" in v, f"request: {v!r} has no kind")
+    if v["kind"] == "cancel":
+        return cmap(v, [("kind", text)], "request")
+    need(v["kind"] == "modify", f"request: kind {v['kind']!r} is not cancel or modify")
+    return cmap(v, [("kind", text), ("price", price), ("lots", lots), ("expected", lots)], "request")
+
+
+def rising_ids(v):
+    need(isinstance(v, list) and v == sorted(set(v)), f"{v!r} is not rising and unique")
+    return array(v, order_id)
+
+
+REPLY = {
+    "accepted": [("order", order_id)],
+    "rejected": [("reason", lambda r: text(r, REJECT, "reject"))],
+    "cancelled": [("order", order_id)],
+    "modified": [("order", order_id)],
+    "replaced": [("old", order_id), ("new", order_id)],
+    "done": [],
+    "queued": [("order", order_id)],
+    "cancel_all": [("cancelled", rising_ids), ("queued", rising_ids)],
+}
+
+
+def reply(v):
+    need(isinstance(v, dict) and v.get("kind") in REPLY, f"reply: {v!r} has no known kind")
+    return cmap(v, [("kind", text)] + REPLY[v["kind"]], "reply")
+
+
+def answer(v):
+    return cmap(v, [("reply", reply), ("batch", lambda b: null_or(b, batch))], "answer")
+
+
+def funds(v):
+    return cmap(
+        v,
+        [("btc_available", sats), ("btc_reserved", lot_sats), ("usdt_available", micros), ("usdt_reserved", micros)],
+        "funds",
+    )
+
+
+def held(v):
+    need(isinstance(v, dict) and v.get("asset") in HELD, f"held: {v!r} has no known asset")
+    amount = lot_sats if v["asset"] == "BTC" else micros
+    return cmap(v, [("asset", text), ("amount", amount)], "held")
+
+
+def open_order(v):
+    return cmap(
+        v,
+        [
+            ("id", order_id), ("side", lambda s: text(s, SIDE, "side")), ("price", price), ("lots", lots),
+            ("batch", lambda b: null_or(b, batch)), ("seq", seq), ("tif", lambda t: text(t, TIF, "tif")),
+            ("sealed", lambda b: boolean(b, "sealed")), ("held", held), ("fee_reserved", micros),
+        ],
+        "open_order",
+    )
+
+
+def order(v):
+    return cmap(
+        v,
+        [
+            ("id", order_id), ("account", account), ("side", lambda s: text(s, SIDE, "side")),
+            ("price", price), ("lots", lots), ("batch", batch), ("seq", seq),
+        ],
+        "order",
+    )
+
+
+def account_state(v):
+    return cmap(
+        v,
+        [
+            ("funds", funds), ("faucet_day", lambda d: null_or(d, day)),
+            ("answers", lambda a: pairs(a, [client_id], answer, "answers")),
+        ],
+        "account",
+    )
+
+
+def gone_entry(v):
+    need(isinstance(v, list) and len(v) == 3, f"gone: {v!r} is not [account, gone, batch]")
+    return head(4, 3) + account(v[0]) + text(v[1], GONE, "gone") + null_or(v[2], batch)
+
+
+def by_id(orders):
+    need(isinstance(orders, list), f"orders: {orders!r} is not an array")
+    ids = [o.get("id") if isinstance(o, dict) else None for o in orders]
+    need(all(type(i) is int for i in ids) and ids == sorted(set(ids)), "sealed orders are not by order id rising")
+    return array(orders, order)
+
+
+def sealed_batch(v):
+    return cmap(
+        v,
+        [("batch", batch), ("reference", lambda r: null_or(r, price)), ("orders", by_id)],
+        "sealed",
+    )
+
+
+def engine_queued(v):
+    need(isinstance(v, list) and len(v) == 4, f"queued: {v!r} is not [seq, account, order, request]")
+    return head(4, 4) + seq(v[0]) + account(v[1]) + order_id(v[2]) + request(v[3])
+
+
+def engine_queue(v):
+    need(isinstance(v, list), f"queued: {v!r} is not an array")
+    seqs = [q[0] if isinstance(q, list) and q else None for q in v]
+    need(all(type(x) is int for x in seqs) and seqs == sorted(seqs), "the engine queue's seq falls")
+    return array(v, engine_queued)
+
+
+def live_entry(key, v):
+    need(isinstance(v, dict) and isinstance(v.get("open"), dict), f"live: {v!r} has no open order")
+    need(v["open"].get("id") == key, f"live: open.id {v['open'].get('id')!r} is not its key {key!r}")
+    return cmap(v, [("account", account), ("open", open_order)], "live")
+
+
+def batch_entry(key, v):
+    need(isinstance(v, dict) and v.get("seq") == key, f"batches: position {v!r} is not at seq {key!r}")
+    return position(v)
+
+
+def keyed_pairs(v, key, value, what):
+    need(isinstance(v, list), f"{what}: {v!r} is not an array of pairs")
+    for item in v:
+        need(isinstance(item, list) and len(item) == 2, f"{what}: {item!r} is not a pair")
+    keys = [k for k, _ in v]
+    need(keys == sorted(set(keys)), f"{what}: keys are not sorted rising and unique")
+    return head(4, len(v)) + b"".join(head(4, 2) + key(k) + value(k, x) for k, x in v)
+
+
+def engine(v):
+    return cmap(
+        v,
+        [
+            ("accounts", lambda a: pairs(a, [account], account_state, "accounts")),
+            ("live", lambda l: keyed_pairs(l, order_id, live_entry, "live")),
+            ("gone", lambda g: pairs(g, [order_id], gone_entry, "gone")),
+            ("rotation", lambda r: pairs(r, [account], batch, "rotation")),
+            ("opened_this_batch", lambda o: (need(o == sorted(set(o)), "opened_this_batch is not rising"), array(o, account))[1]),
+            ("sealed", lambda s: null_or(s, sealed_batch)),
+            ("queued", engine_queue),
+            ("fee_account", micros),
+        ],
+        "engine",
+    )
+
+
+def last_clear(v):
+    need(isinstance(v, list) and len(v) == 2, f"last_clear: {v!r} is not [price, time]")
+    return head(4, 2) + price(v[0]) + time(v[1])
+
+
+def book(v):
+    return cmap(
+        v,
+        [
+            ("engine", engine),
+            ("batches", lambda b: keyed_pairs(b, batch, batch_entry, "batches")),
+            ("sealed", lambda s: null_or(s, position)),
+            ("reference", lambda r: null_or(r, price)),
+            ("placed", lambda p: pairs(p, [account, client_id], position, "placed")),
+            ("last_clear", lambda c: null_or(c, last_clear)),
+            ("last_scheduled", lambda t: null_or(t, time)),
+            ("recovered_at", lambda t: null_or(t, time)),
+            ("launched_at", lambda t: null_or(t, time)),
+        ],
+        "book",
+    )
+
+
+def fixed(expected, what):
+    def enc(v):
+        need(v == expected and type(v) is type(expected), f"{what}: {v!r} is not {expected!r}")
+        return {int: uint, str: text}[type(expected)](v) if expected is not None else b"\xf6"
+
+    return enc
+
+
+def assets(v):
+    need(v == ASSETS, f"assets: {v!r} is not {ASSETS!r}")
+    return array(v, lambda a: cmap(a, [("asset", text), ("scale", uint)], "asset"))
+
+
+def terms(v):
+    return cmap(v, [(k, fixed(x, k)) for k, x in TERMS], "terms")
+
+
+def amount(v, what="amount"):
+    return uint(v, 0, MAX64, what)
+
+
+def positive(what):
+    def enc(v):
+        need(type(v) is int and v > 0, f"{what}: {v!r} is not above 0")
+        return amount(v, what)
+
+    return enc
+
+
+def signed(v, what="signed"):
+    need(isinstance(v, list) and len(v) == 2 and type(v[0]) is bool, f"{what}: {v!r} is not [negative, magnitude]")
+    need(not (v[0] and v[1] == 0), f"{what}: negative zero")
+    return head(4, 2) + boolean(v[0], what) + amount(v[1], what)
+
+
+def nonzero_signed(what):
+    def enc(v):
+        encoded = signed(v, what)
+        need(v[1] != 0, f"{what}: {v!r} is a zero entry")
+        return encoded
+
+    return enc
+
+
+def signed_value(v):
+    return -v[1] if v[0] else v[1]
+
+
+def asset(v):
+    return text(v, ASSET_IDS, "asset")
+
+
+def user_asset(v):
+    return text(v, USER_ASSETS, "user_asset")
+
+
+def rail(v):
+    return text(v, RAILS, "rail")
+
+
+def address(v):
+    need(isinstance(v, str) and ADDRESS.fullmatch(v) is not None, f"address: {v!r} is not 20 to 128 letters and digits")
+    return text(v)
+
+
+def canonical(v):
+    return json.dumps(v, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def identity_of(v):
+    need(isinstance(v, str), f"identity: {v!r} is not text")
+    try:
+        ident = json.loads(v)
+    except ValueError:
+        raise Refused(f"identity: {v!r} is not JSON")
+    need(isinstance(ident, dict) and set(ident) == {"amount", "k", "network", "to", "token", "txid"}, f"identity: {v!r} does not have section 4's fields")
+    need(canonical(ident) == v, f"identity: {v!r} is not canonical JSON")
+    need(isinstance(ident["amount"], str) and re.fullmatch(r"0|[1-9][0-9]*", ident["amount"]) is not None and int(ident["amount"]) <= MAX64, "identity: amount is not a decimal string")
+    need(type(ident["k"]) is int and 0 <= ident["k"] <= MAX53, "identity: k is not 0 to 2^53 - 1")
+    need(isinstance(ident["network"], str) and NETWORK.fullmatch(ident["network"]) is not None, "identity: network is not a network id")
+    need(isinstance(ident["to"], str) and ADDRESS.fullmatch(ident["to"]) is not None, "identity: to is not an address")
+    need(ident["token"] is None or (isinstance(ident["token"], str) and ADDRESS.fullmatch(ident["token"]) is not None), "identity: token is not an address or null")
+    need(isinstance(ident["txid"], str) and len(ident["txid"]) == 64 and all(c in HEX for c in ident["txid"]), "identity: txid is not 64 hex")
+    return ident
+
+
+def identity(v):
+    identity_of(v)
+    return text(v)
+
+
+def block(v):
+    return cmap(v, [("hash", lambda h: hexbytes(h, 32, "block hash")), ("height", lambda n: uint(n, 0, MAX53, "height"))], "block")
+
+
+def txid(v):
+    return hexbytes(v, 32, "txid")
+
+
+def tx(v):
+    need(isinstance(v, str) and len(v) % 2 == 0 and 2 <= len(v) <= 2**20 and all(c in HEX for c in v), f"tx: {str(v)[:40]!r} is not 1 to 2^19 bytes of lower-case hex")
+    return head(2, len(v) // 2) + bytes.fromhex(v)
+
+
+def ledger_id(role, a):
+    return "ff" + role + a.encode().hex().rjust(28, "0")
+
+
+LEDGERS = {ledger_id(role, a): (role, a) for role in ("01", "02") for a in ASSET_IDS}
+
+
+def ledger(v):
+    need(v in LEDGERS, f"ledger: {v!r} is not a house or suspense id")
+    return account(v)
+
+
+def occurrence(v):
+    return uint(v, 1, MAX53, "occurrence")
+
+
+def attempt_number(v):
+    return uint(v, 1, MAX53, "attempt")
+
+
+def short_text(v, what):
+    need(isinstance(v, str) and 1 <= len(v) <= 1024 and not any(ord(c) < 32 or 127 <= ord(c) < 160 for c in v), f"{what}: {v!r} is not 1 to 1,024 code points without control characters")
+    b = v.encode()
+    return head(3, len(b)) + b
+
+
+def rising(v, key, what):
+    need(isinstance(v, list), f"{what}: {v!r} is not an array")
+    keys = [key(x) for x in v]
+    need(keys == sorted(set(keys)), f"{what}: entries are not rising and unique")
+
+
+def rails(v):
+    need(isinstance(v, list), f"rails: {v!r} is not an array")
+    for r in v:
+        need(isinstance(r, dict) and isinstance(r.get("rail"), str), f"rails: {r!r} has no rail")
+    rising(v, lambda r: r["rail"], "rails")
+    return array(v, lambda r: cmap(r, [("rail", rail), ("minimum", amount), ("token", lambda t: null_or(t, address))], "rail"))
+
+
+def operators(v):
+    need(isinstance(v, list) and len(v) == 2 and v[0] < v[1], f"operators: {v!r} is not two keys rising and differing")
+    return array(v, lambda k: hexbytes(k, 32, "operator_key"))
+
+
+def proof(v):
+    need(isinstance(v, list) and v, "proof: not a non-empty array")
+    rising(v, lambda e: e.get("attempt") if isinstance(e, dict) else None, "proof")
+    def spenders(s):
+        need(isinstance(s, list) and s, "proof: spenders is empty")
+        rising(s, lambda x: x.get("txid") if isinstance(x, dict) else None, "spenders")
+        return array(s, lambda x: cmap(x, [("block", block), ("txid", txid)], "spender"))
+    return array(v, lambda e: cmap(e, [("attempt", attempt_number), ("spenders", spenders)], "proof entry"))
+
+
+def attempt(v):
+    return cmap(
+        v,
+        [
+            ("kind", lambda k: text(k, ATTEMPT_KIND, "attempt_kind")), ("tx", tx), ("txid", txid), ("network_fee", amount),
+            ("change", lambda c: null_or(c, lambda n: uint(n, 0, MAX53, "change"))), ("expiry", lambda t: null_or(t, time)),
+            ("sent", lambda b: boolean(b, "sent")),
+        ],
+        "attempt",
+    )
+
+
+def broadcast(v):
+    need(isinstance(v, dict), f"broadcast: {v!r} is not a map")
+    need(v.get("reason") is None or v.get("result") == "refused", "broadcast: a reason without refused")
+    return cmap(
+        v,
+        [("attempt", attempt_number), ("result", lambda r: text(r, RESULT, "result")), ("reason", lambda r: null_or(r, lambda x: short_text(x, "reason")))],
+        "broadcast",
+    )
+
+
+SETTLED = [("attempt", attempt_number), ("occurrence", occurrence), ("txid", txid), ("block", block), ("network_fee", amount), ("live", lambda b: boolean(b, "live"))]
+
+
+def settled(v, what):
+    rising(v, lambda e: (e.get("attempt"), e.get("occurrence")) if isinstance(e, dict) else None, what)
+    return array(v, lambda e: cmap(e, SETTLED, what))
+
+
+def failures(v):
+    rising(v, lambda e: e.get("occurrence") if isinstance(e, dict) else None, "failures")
+    return array(v, lambda e: cmap(e, [("occurrence", occurrence), ("live", lambda b: boolean(b, "live")), ("proof", proof), ("network_fee", amount)], "failure"))
+
+
+def withdrawal(v):
+    return cmap(
+        v,
+        [
+            ("account", account), ("rail", rail), ("to", address), ("amount", amount), ("fee", amount), ("client_id", client_id),
+            ("state", lambda s: text(s, STATES, "state")), ("attempts", lambda a: array(a, attempt)),
+            ("broadcasts", lambda b: array(b, broadcast)), ("completions", lambda c: settled(c, "completions")),
+            ("paid_twice", lambda p: settled(p, "paid_twice")), ("failures", failures),
+        ],
+        "withdrawal",
+    )
+
+
+def disposition(v):
+    return cmap(
+        v,
+        [
+            ("occurrence", occurrence), ("kind", lambda k: text(k, DISPOSITION, "disposition")), ("account", lambda a: null_or(a, account)),
+            ("asset", lambda a: null_or(a, asset)), ("block", block), ("live", lambda b: boolean(b, "live")),
+            ("credited_to", lambda a: null_or(a, account)),
+        ],
+        "disposition",
+    )
+
+
+def house_addresses(v):
+    need(isinstance(v, list) and all(isinstance(x, list) and len(x) == 3 for x in v), "house_addresses: not an array of [rail, address, asset]")
+    rising(v, tuple, "house_addresses")
+    return array(v, lambda x: head(4, 3) + rail(x[0]) + address(x[1]) + asset(x[2]))
+
+
+def nonces(v):
+    rising(v, lambda x: x, "nonces")
+    return array(v, lambda n: hexbytes(n, 16, "nonce"))
+
+
+def paused(v):
+    rising(v, lambda x: x, "paused")
+    return array(v, asset)
+
+
+def custody(v):
+    return cmap(
+        v,
+        [
+            ("ledgers", lambda x: pairs(x, [ledger], nonzero_signed("ledgers"), "ledgers")),
+            ("held", lambda x: pairs(x, [account, user_asset], positive("held"), "held")),
+            ("debt", lambda x: pairs(x, [account, user_asset], positive("debt"), "debt")),
+            ("fees", lambda x: pairs(x, [asset], positive("fees"), "fees")),
+            ("daily", lambda x: pairs(x, [account, user_asset], lambda d: cmap(d, [("day", day), ("amount", amount)], "daily"), "daily")),
+            ("addresses", lambda x: pairs(x, [account, rail], address, "addresses")),
+            ("house_addresses", house_addresses),
+            ("dispositions", lambda x: pairs(x, [identity], disposition, "dispositions")),
+            ("withdrawals", lambda x: pairs(x, [seq], withdrawal, "withdrawals")),
+            ("client_ids", lambda x: pairs(x, [account, client_id], seq, "client_ids")),
+            ("cursors", lambda x: pairs(x, [rail, lambda f: text(f, FEED, "feed")], block, "cursors")),
+            ("nonces", nonces),
+            ("reconciled", lambda x: pairs(x, [asset], lambda r: cmap(r, [("cut", position), ("difference", signed), ("adjusted_since", lambda b: boolean(b, "adjusted_since"))], "reconciled"), "reconciled")),
+            ("paused", paused),
+            ("baseline", lambda x: pairs(x, [asset], positive("baseline"), "baseline")),
+            ("adjusted", lambda x: pairs(x, [asset], nonzero_signed("adjusted"), "adjusted")),
+        ],
+        "custody",
+    )
+
+
+def confirmed(v):
+    return cmap(v, [("last", lambda p: null_or(p, position)), ("unconfirmed", lambda p: null_or(p, position))], "confirmed")
+
+
+def snapshot(v):
+    return cmap(
+        v,
+        [
+            ("format", fixed(4, "format")),
+            ("position", position),
+            ("hash", lambda h: hexbytes(h, 32, "hash")),
+            ("rule_version", fixed(1, "rule_version")),
+            ("record_format", fixed(2, "record_format")),
+            ("assets", assets),
+            ("rails", rails),
+            ("operators", operators),
+            ("terms", terms),
+            ("book", book),
+            ("custody", custody),
+            ("confirmed", confirmed),
+        ],
+        "snapshot",
+    )
+
+
+def consistent(state):
+    bk = state["book"]
+    eng = bk["engine"]
+    known = {k for k, _ in bk["batches"]}
+    named = [o["open"]["batch"] for _, o in eng["live"]]
+    named += [g[2] for _, g in eng["gone"]]
+    named += [b for _, b in eng["rotation"]]
+    named += [a["batch"] for _, acc in eng["accounts"] for _, a in acc["answers"]]
+    sealed = eng["sealed"]
+    if sealed is not None:
+        named += [sealed["batch"]] + [o["batch"] for o in sealed["orders"]]
+    for b in named:
+        need(b is None or b in known, f"batch {b} has no batches entry")
+    need((bk["sealed"] is None) == (sealed is None), "book.sealed and engine.sealed disagree on whether a batch is sealed")
+    live_sealed = {k: o for k, o in eng["live"] if o["open"]["sealed"]}
+    if sealed is None:
+        need(not live_sealed, "a live order is sealed but no batch is")
+    else:
+        need(bk["sealed"] == dict(bk["batches"])[sealed["batch"]], "book.sealed is not the sealed batch's position")
+        need(bk["reference"] == sealed["reference"], "book.reference is not the sealed batch's frozen reference")
+        need([o["id"] for o in sealed["orders"]] == sorted(live_sealed), "the sealed orders are not the sealed live orders")
+        for o in sealed["orders"]:
+            lo = live_sealed[o["id"]]
+            view = {"account": lo["account"], **{k: lo["open"][k] for k in ("side", "price", "lots", "batch", "seq")}}
+            need({k: o[k] for k in view} == view, f"sealed order {o['id']} differs from its live order")
+    answered = sorted((a, c) for a, acc in eng["accounts"] for c, _ in acc["answers"])
+    need(sorted((a, c) for a, c, _ in bk["placed"]) == answered, "placed does not match the answers")
+
+
+def network_of(r):
+    return r.split("/", 1)[1]
+
+
+def asset_of(r):
+    return r.split("/", 1)[0]
+
+
+def fee_coin(r):
+    return FEE_COIN[network_of(r).split("-", 1)[0]]
+
+
+def custody_consistent(state):
+    c = state["custody"]
+    eng = state["book"]["engine"]
+    accounts = dict(eng["accounts"])
+    for r in state["rails"]:
+        need(r["minimum"] == MINIMUM[asset_of(r["rail"])], f"rails: {r['rail']} has minimum {r['minimum']}, not its asset's")
+        need((r["token"] is not None) == (asset_of(r["rail"]) == "USDT"), f"rails: {r['rail']} names a token only if it is a USDT rail")
+    tokens = [(network_of(r["rail"]), r["token"]) for r in state["rails"] if r["token"] is not None]
+    need(len(tokens) == len(set(tokens)), "rails: two rails on one network share a token")
+    known = {r["rail"] for r in state["rails"]}
+    named = [k[1] for k in c["addresses"]] + [h[0] for h in c["house_addresses"]] + [w["rail"] for _, w in c["withdrawals"]] + [k[0] for k in c["cursors"]]
+    for r in named:
+        need(r in known, f"rail {r} is not one of the snapshot's rails")
+    users = [k[0] for k in c["held"]] + [k[0] for k in c["debt"]] + [k[0] for k in c["daily"]] + [k[0] for k in c["addresses"]] + [k[0] for k in c["client_ids"]] + list(accounts)
+    for a in users:
+        need(a not in LEDGERS, f"account {a} is a ledger id outside ledgers")
+    for (a, asset_id, _) in c["debt"]:
+        funds = accounts.get(a, {}).get("funds", {})
+        key = "btc_available" if asset_id == "BTC" else "usdt_available"
+        need(funds.get(key, 0) == 0, f"account {a} has debt in {asset_id} but available in the engine")
+    for (lid, value) in c["ledgers"]:
+        if LEDGERS[lid][0] == "02":
+            need(not value[0] or value[1] == 0, f"suspense {lid} is negative")
+    need(c["fees"] == [], "fees: not empty, but every format-2 withdrawal fee is 0")
+    want_paused = sorted(a for a, r in c["reconciled"] if r["difference"][0])
+    need(c["paused"] == want_paused, f"paused {c['paused']} is not the assets with a negative difference {want_paused}")
+    ids = sorted((w["account"], w["client_id"], i) for i, w in c["withdrawals"])
+    need(sorted(tuple(x) for x in c["client_ids"]) == ids, "client_ids is not each withdrawal's account and client id")
+    at = state["position"]["seq"]
+    for i, _ in c["withdrawals"]:
+        need(i < at, f"withdrawal {i} is not before the snapshot's position {at}")
+    for a, r in c["reconciled"]:
+        need(r["cut"]["seq"] <= at, f"the {a} cut is after the snapshot's position")
+    for p in state["confirmed"].values():
+        need(p is None or p["seq"] <= at, "a confirmed position is after the snapshot's position")
+    holds = {}
+    for i, w in c["withdrawals"]:
+        if w["state"] in ("requested", "sending", "in_flight"):
+            key = (w["account"], asset_of(w["rail"]))
+            holds[key] = holds.get(key, 0) + w["amount"] + w["fee"]
+        n = len(w["attempts"])
+        if w["state"] in ("requested", "cancelled"):
+            need(n == 0, f"withdrawal {i} is {w['state']} with attempts")
+        for b in w["broadcasts"]:
+            need(1 <= b["attempt"] <= n, f"withdrawal {i}: a broadcast names attempt {b['attempt']} it does not have")
+        for e in w["completions"] + w["paid_twice"]:
+            need(1 <= e["attempt"] <= n, f"withdrawal {i}: a settlement names attempt {e['attempt']} it does not have")
+            a = w["attempts"][e["attempt"] - 1]
+            need(a["txid"] == e["txid"] and a["network_fee"] == e["network_fee"], f"withdrawal {i}: a settlement's txid or network fee is not its attempt's")
+        if n:
+            need(w["attempts"][0]["kind"] == "send", f"withdrawal {i}: its first attempt is not a send")
+        if w["state"] == "sending":
+            need(n and not w["attempts"][-1]["sent"], f"withdrawal {i}: sending, but its newest attempt is sent")
+        for e in w["completions"] + w["paid_twice"]:
+            need(w["attempts"][e["attempt"] - 1]["kind"] in ("send", "bump"), f"withdrawal {i}: a cancel attempt is settled")
+        per_attempt = {}
+        for e in w["completions"] + w["paid_twice"]:
+            per_attempt.setdefault(e["attempt"], []).append(e["occurrence"])
+        for n_, occ in per_attempt.items():
+            need(sorted(occ) == list(range(1, len(occ) + 1)), f"withdrawal {i}: attempt {n_}'s occurrences are not 1 to {len(occ)}")
+        need([e["occurrence"] for e in w["failures"]] == list(range(1, len(w["failures"]) + 1)), f"withdrawal {i}: failure occurrences are not 1 to n")
+        live_c = [e for e in w["completions"] if e["live"]]
+        need(len(live_c) == (1 if w["state"] == "completed" else 0), f"withdrawal {i}: {len(live_c)} live completions in {w['state']}")
+        live_p = [e["attempt"] for e in w["paid_twice"] if e["live"]]
+        need(len(live_p) == len(set(live_p)) and all(not live_c or a != live_c[0]["attempt"] for a in live_p), f"withdrawal {i}: a live paid-twice record on the completed attempt, or two on one attempt")
+        need(not live_p or w["state"] == "completed", f"withdrawal {i}: a live paid-twice record outside completed")
+        need(w["fee"] == 0, f"withdrawal {i}: a fee other than 0 (format 2)")
+        live_f = [e for e in w["failures"] if e["live"]]
+        need(len(live_f) == (1 if w["state"] == "failed" else 0), f"withdrawal {i}: {len(live_f)} live failures in {w['state']}")
+        sends = [k + 1 for k, a in enumerate(w["attempts"]) if a["kind"] in ("send", "bump")]
+        ours = {a["txid"]: a["network_fee"] for a in w["attempts"]}
+        lengths = [len(e["proof"]) for e in w["failures"]]
+        need(lengths == sorted(lengths), f"withdrawal {i}: a later failure's proof names fewer attempts than an earlier one's")
+        for e in w["failures"]:
+            named = [p["attempt"] for p in e["proof"]]
+            if e["live"]:
+                need(named == sends, f"withdrawal {i}: the live failure's proof does not name every send and bump")
+            else:
+                need(named == sends[: len(named)], f"withdrawal {i}: a reversed failure's proof is not the send and bump attempts of its time")
+            spent = {s["txid"] for p in e["proof"] for s in p["spenders"]}
+            need(e["network_fee"] == sum(ours[x] for x in spent if x in ours), f"withdrawal {i}: a failure's network fee is not its spenders' prepared fees")
+    need({(a, s): v for a, s, v in c["held"]} == holds, "held is not the open withdrawals' amount plus fee per account and asset")
+    for name, d in c["dispositions"]:
+        ident = identity_of(name)
+        if d["kind"] == "credited":
+            need(d["account"] is not None and d["account"] not in LEDGERS and d["asset"] in USER_ASSETS, "a credited disposition names its user and a user asset")
+        elif d["kind"] == "suspense":
+            need(d["asset"] is not None and d["account"] == ledger_id("02", d["asset"]), "a suspense disposition names its asset's suspense")
+        elif d["kind"] == "house":
+            need(d["asset"] is not None and d["account"] == ledger_id("01", d["asset"]), "a house disposition names its asset's house")
+        else:
+            need(d["account"] is None and d["asset"] is None, "a foreign disposition names no account or asset")
+        need(d["credited_to"] is None or d["kind"] == "suspense", "credited_to is set only for a suspense entry")
+    for a in ASSET_IDS:
+        u = 0
+        for acct, st in eng["accounts"]:
+            f = st["funds"]
+            if a == "BTC":
+                u += f["btc_available"] + f["btc_reserved"]
+            elif a == "USDT":
+                u += f["usdt_available"] + f["usdt_reserved"]
+        u += sum(v for _, s, v in c["held"] if s == a) - sum(v for _, s, v in c["debt"] if s == a)
+        ledgers = sum(signed_value(v) for lid, v in c["ledgers"] if LEDGERS[lid][1] == a)
+        fees = dict(c["fees"]).get(a, 0) + (eng["fee_account"] if a == "USDT" else 0)
+        base = dict(c["baseline"]).get(a, 0)
+        adjusted = signed_value(dict(c["adjusted"]).get(a, [False, 0]))
+        inflow = sum(int(identity_of(name)["amount"]) for name, d in c["dispositions"] if d["live"] and d["kind"] != "foreign" and d["asset"] == a)
+        outflow = 0
+        for _, w in c["withdrawals"]:
+            for e in w["completions"] + w["paid_twice"]:
+                if e["live"]:
+                    outflow += w["amount"] if asset_of(w["rail"]) == a else 0
+                    outflow += e["network_fee"] if fee_coin(w["rail"]) == a else 0
+            for e in w["failures"]:
+                if e["live"] and fee_coin(w["rail"]) == a:
+                    outflow += e["network_fee"]
+        need(u + ledgers + fees == base + inflow - outflow + adjusted, f"{a}: U + S + H + F = {u + ledgers + fees} is not B + I - O + J = {base + inflow - outflow + adjusted}")
+
+
+def main():
+    state_path = Path(sys.argv[1]) if len(sys.argv) > 1 else STATE
+    out_path = Path(sys.argv[2]) if len(sys.argv) > 2 else OUT
+    state = json.loads(state_path.read_text())
+    try:
+        data = snapshot(state)
+        consistent(state)
+        custody_consistent(state)
+    except Refused as e:
+        print(f"FAIL: {e}")
+        return 1
+    digest = hashlib.sha256(data).hexdigest()
+    out_path.write_text(f"{data.hex()}\nsha256 {digest}\n")
+    print(f"PASS: {len(data)} bytes, sha256 {digest}, written to {out_path.name}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

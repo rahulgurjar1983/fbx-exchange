@@ -1,0 +1,176 @@
+# Snapshot encoding 4
+
+Encoding 4 is the snapshot object of record format 2 (`specs/001c-record-format-2.md`, section 6).
+It is encoding 3 (`snapshot_encoding_3.md`) with the changes below; where this file is silent,
+encoding 3's text stands. This file names every field it adds or changes, its CBOR type and its
+place. `snapshot_encoding_4_state.json` holds one fixed writer state in the JSON form below.
+`snapshot_encoding_4.py` encodes that state from these files alone, and writes its bytes and their
+SHA-256 to `snapshot_encoding_4.hex`. The Rust encoder must make exactly those bytes from the same
+state, and the Rust decoder must read them back to it.
+
+## Rules
+
+Encoding 3's rules stand: CBOR (RFC 8949), definite lengths only, no tags or floats; maps in the
+order this file lists, every key present and no other; uints in shortest form; pairs sorted by key
+rising, keys unique, keys comparing as unsigned integers, byte strings bytewise and texts by code
+point.
+
+## Value types
+
+Encoding 3's types stand, with one change and these additions.
+
+| Type | CBOR | JSON form in the state file |
+| --- | --- | --- |
+| `sats` | uint: satoshis. Under format 2 a whole-lot multiple of 10,000 only where this file says `lot_sats` | integer |
+| `lot_sats` | uint, a multiple of 10,000: a BTC reserve or an order's BTC hold, which still move whole lots | integer |
+| `amount` | uint, 0 to 2^64 − 1, in the asset's smallest unit (satoshis, wei, sun, micro-USDT) | integer |
+| `signed` | array `[negative, magnitude]`: bool, then `amount`; zero is `[false, 0]` and `[true, 0]` is refused | `[bool, integer]` |
+| `asset` | text, one of `BTC`, `ETH`, `TRX`, `USDT` | text |
+| `user_asset` | text, `BTC` or `USDT` | text |
+| `rail` | text, one of format 2's ten rail ids (section 2) | text |
+| `address` | text matching `^[A-Za-z0-9]{20,128}$` | text |
+| `identity` | text: the identity's canonical JSON (keys sorted, no spaces), as in a record, with the fields of section 4's identity grammar | text |
+| `block` | map `hash` (`hash`), `height` (uint, 0 to 2^53 − 1) | `{"hash": ..., "height": ...}` |
+| `cursor` | the same map as `block` | the same |
+| `txid` | bytes 32 | 64 lower-case hex |
+| `tx` | bytes, 1 to 2^19 bytes: a signed transaction | lower-case hex of even length |
+| `operator_key` | bytes 32: an Ed25519 public key (RFC 8032) | 64 lower-case hex |
+| `nonce` | bytes 16 | 32 lower-case hex |
+| `ledger` | `account` whose 16 bytes are `ff`, a role (`01` house, `02` suspense), then the asset id's ASCII bytes left-padded with zero bytes (section 3) | 32 lower-case hex |
+| `occurrence`, `attempt` | uint, 1 to 2^53 − 1 | integer |
+| `withdrawal_id` | `seq`: the sequence number of the `withdrawal_requested` record | integer |
+
+## Enums
+
+Encoding 3's enums stand, and:
+
+| Enum | Values |
+| --- | --- |
+| `reject` | encoding 3's sixteen, and `frozen` (record format 2, section 2) |
+| `disposition` | `credited`, `suspense`, `house`, `foreign` |
+| `state` | `requested`, `cancelled`, `sending`, `in_flight`, `completed`, `failed` |
+| `attempt_kind` | `send`, `bump`, `cancel` |
+| `result` | `broadcast`, `refused`, `unknown` |
+| `feed` | `deposits` |
+
+## Changes inside `book`
+
+- **`funds`**: `btc_available` is `sats` (any number of satoshis, since deposits and withdrawals
+  move them); `btc_reserved` is `lot_sats`. The engine never holds a ledger account or a negative
+  amount: debt lives in `custody.debt`.
+- **`held`** (an open order's hold): BTC amounts are `lot_sats`.
+
+## The object
+
+The top level is a map, in this order:
+
+| Key | Type |
+| --- | --- |
+| `format` | uint, exactly 4 |
+| `position` | `position` |
+| `hash` | `hash` |
+| `rule_version` | uint, exactly 1 |
+| `record_format` | uint, exactly 2 |
+| `assets` | array of maps `asset` (text), `scale` (uint): exactly `[{"asset":"BTC","scale":8},{"asset":"ETH","scale":18},{"asset":"TRX","scale":6},{"asset":"USDT","scale":6}]` |
+| `rails` | array of maps `rail` (`rail`), `minimum` (`amount`), `token` (`address` or null), by rail rising, rails unique: the generation's first record's `rails`, with section 2's minimums and tokens |
+| `operators` | array of exactly two `operator_key`, rising, the two differing |
+| `terms` | encoding 3's map |
+| `book` | encoding 3's map, with the changes above |
+| `custody` | map, below |
+| `confirmed` | map `last` (`position` or null), `unconfirmed` (`position` or null): section 6's |
+
+## `custody`
+
+A map, in this order:
+
+| Key | Type |
+| --- | --- |
+| `ledgers` | pairs of `ledger` → `signed`: each house and suspense account's `available`, for every ledger whose `available` is not 0. A suspense entry is never negative |
+| `held` | pairs of `account`, `user_asset` → `amount`, each above 0: the withdrawal holds |
+| `debt` | pairs of `account`, `user_asset` → `amount`, each above 0 |
+| `fees` | pairs of `asset` → `amount`, above 0: withdrawal fees taken. Every format-2 withdrawal fee is 0, so under format 2 this is empty, and the encoder refuses an entry |
+| `daily` | pairs of `account`, `user_asset` → map `day` (`day`), `amount` (`amount`): the account's withdrawals of the asset on the UTC day of its last request |
+| `addresses` | pairs of `account`, `rail` → `address`: each deposit address |
+| `house_addresses` | array of `[rail, address, asset]`, rising by all three, unique |
+| `dispositions` | pairs of `identity` → map, in this order: `occurrence` (`occurrence`), `kind` (`disposition`), `account` (`account` or null: the user for `credited`, the suspense ledger for `suspense`, the house ledger for `house`, null for `foreign`), `asset` (`asset`, or null for `foreign`), `block` (`block`), `live` (bool), `credited_to` (`account` or null: set only for a `suspense` entry an operator credited out). The latest occurrence per identity |
+| `withdrawals` | pairs of `withdrawal_id` → map, below |
+| `client_ids` | pairs of `account`, `client_id` → `withdrawal_id` |
+| `cursors` | pairs of `rail`, `feed` → `cursor` |
+| `nonces` | array of `nonce`, rising, unique: every `house_adjusted.nonce` |
+| `reconciled` | pairs of `asset` → map `cut` (`position`), `difference` (`signed`), `adjusted_since` (bool): the asset's latest `reconciliation` |
+| `paused` | array of `asset`, rising, unique |
+| `baseline` | pairs of `asset` → `amount`, above 0: B of section 4's equation |
+| `adjusted` | pairs of `asset` → `signed`, not 0: J of section 4's equation |
+
+**No zero entries.** An amount that is 0 has no entry in `ledgers`, `held`, `debt`, `fees`, `baseline`
+or `adjusted`, so one state has one encoding; an absent entry counts 0.
+
+A **withdrawal** is a map, in this order:
+
+| Key | Type |
+| --- | --- |
+| `account` | `account` |
+| `rail` | `rail` |
+| `to` | `address` |
+| `amount` | `amount` |
+| `fee` | `amount`, exactly 0 under format 2 |
+| `client_id` | `client_id` |
+| `state` | `state` |
+| `attempts` | array of maps, the n-th the attempt numbered n: `kind` (`attempt_kind`), `tx` (`tx`), `txid` (`txid`), `network_fee` (`amount`), `change` (uint, 0 to 2^53 − 1, or null), `expiry` (`time` or null), `sent` (bool) |
+| `broadcasts` | array of maps `attempt` (`attempt`), `result` (`result`), `reason` (text of 1 to 1,024 code points with no control character, U+0000 to U+001F or U+007F to U+009F, or null; text only with `refused`), in journal order |
+| `completions` | array of maps `attempt`, `occurrence`, `txid`, `block`, `network_fee` (`amount`), `live` (bool), by attempt then occurrence rising, unique |
+| `paid_twice` | array of maps with the same keys as `completions`, by attempt then occurrence rising, unique |
+| `failures` | array of maps `occurrence`, `live` (bool), `proof`, `network_fee` (`amount`), by occurrence rising, unique |
+
+A **proof** is a non-empty array of maps `attempt` (`attempt`), `spenders` (a non-empty array of maps `block`
+(`block`), `txid` (`txid`), by txid rising, unique), by attempt rising, unique: section 4's proof.
+
+## Consistency
+
+The object is one the writer could have made, so encoding 3's consistency rules hold for `book`,
+and these, and the encoder refuses a state that breaks one:
+
+- Every `ledger` key of `ledgers` is a house or suspense id of one of the four assets; no
+  ledger id is a key of `book.engine.accounts`, `held`, `debt`, `daily`, `addresses` or
+  `client_ids`.
+- An account with a `debt` entry for an asset has 0 available in that asset in
+  `book.engine.accounts` (section 3).
+- `paused` is exactly the assets whose `reconciled` `difference` is negative.
+- `rails` is valid under section 2: each minimum is its asset's, a `USDT` rail names a token and
+  no other rail does, and no two rails on one network share a token. Every rail the custody state
+  names is one of `rails`.
+- `client_ids` holds exactly each withdrawal's (`account`, `client_id`) → its id.
+- `held` holds, per (account, user asset), the sum of `amount` + `fee` of the withdrawals in
+  `requested`, `sending` or `in_flight`, and no zero entry.
+- Every position the custody state names is at or before the snapshot's `position`: each
+  withdrawal id is below its `seq`, and each reconciled `cut` and `confirmed` position at or below it.
+- A withdrawal is one section 4's state machine makes: a `requested` or `cancelled` withdrawal has
+  no attempts; attempt 1 is a `send`; in `sending` the newest attempt is not sent (only
+  `withdrawal_prepared` enters `sending`, and `withdrawal_sent` leaves it; `in_flight` may hold an
+  unsent attempt, after a reopening); a broadcast, completion or paid-twice record names an attempt it has; a completion or
+  paid-twice record names a `send` or `bump` attempt, with that attempt's `txid` and `network_fee`;
+  each attempt's completion and paid-twice occurrences together are 1 to n, and the failures'
+  occurrences 1 to n; exactly one completion is live in `completed` and none otherwise; exactly
+  one failure is live in `failed` and none otherwise; a live paid-twice record exists only in `completed`
+  (a reopening resolves one in its own transaction), names no live completion's attempt, and no
+  attempt has two; the live failure's proof names exactly the `send` and `bump` attempts, rising,
+  and a reversed failure's names those of its time (the first k of them, since a reversal returns
+  to `in_flight`, where more may be prepared), and no failure's proof names fewer attempts than an
+  earlier failure's; each failure's `network_fee` is the sum of the prepared `network_fee` of the
+  attempts whose `txid` is among its spenders.
+- A disposition's `account` and `asset` are what its `kind` says above; `credited_to` is set only
+  for a `suspense` entry.
+- **Conservation**, per asset A, on this state (section 4): U + S + H + F = B + I − O + J, where U
+  is the sum over the engine's accounts of A's available and reserved (USDT's reserved includes the
+  fee reserves), plus `held`, minus `debt`; S and H are the suspense and house entries of
+  `ledgers`; F is `custody.fees`, plus `book.engine.fee_account` for USDT; B is `baseline`; I is
+  the sum of the identity amounts of the live `credited`, `suspense` and `house` dispositions of
+  asset A; O is, over the withdrawals, the `amount` of each live completion and live paid-twice
+  record of a withdrawal of A, and, where A is the rail's fee coin, the `network_fee` of each live
+  completion, paid-twice record and failure; J is `adjusted`. An asset absent from `fees`,
+  `baseline` or `adjusted` counts 0.
+
+## The JSON state file
+
+As encoding 3's: one JSON object with the top-level keys above, each in the JSON form of its type;
+key order in the JSON does not matter.
