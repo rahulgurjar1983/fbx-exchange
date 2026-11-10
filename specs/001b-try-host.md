@@ -149,6 +149,28 @@ from its arguments, and prints the answer. `check/try_host.py` uses it, and so c
 Its self-test, `python3 -I check/fbx_request_selftest.py`, signs both published vectors and
 refuses a key file others can read.
 
+## 4. The record check (10 Nov, for certification)
+
+A tester who trades on the try host can check that what the API acknowledged is in the archive.
+`fbx-exchange check-records [<generation>:<seq> ...]` reads `FBX_BUCKET`, `FBX_S3_PATH_STYLE` and
+the AWS SDK's own settings, and nothing else: it gets and lists objects and never writes. It:
+
+1. lists every segment in the bucket and takes the launch generation from the segment that
+   starts at seq 1 (no such segment: exit 1, `no launch segment`);
+2. walks the active chain from before the launch with `fbx-journal`'s walk, which checks every
+   record's hash, link and order;
+3. prints `segments: <read> read, <orphan> not on the chain`, `records: <n>`,
+   `end: <generation>:<seq> <hash>` and `stop: <why>`, where why is `end`, `gap at <position>`,
+   `mismatch at <segment>`, `overlap <segment> <segment>` or `bad branch <generation>`;
+4. for each position given, prints `at <position>: <the record's journal line>`, or
+   `at <position>: not in the archive`.
+
+It exits 0 only when the walk stops at `end` and every position given is found; otherwise 1;
+2 when a setting is missing or the bucket cannot be read. A tester gives the positions their own
+answers carried as watermarks, so an archive that stops before them (a lost tail, which a walk
+alone cannot see) fails the check. On the try host the archive is MinIO on the instance's disk:
+the check shows the archive matches what the API acknowledged, not seven-year retention.
+
 ## Cost
 
 About US$25 a month: the `t3.small` (about US$19), its public IPv4 address (US$0.005 an hour,
