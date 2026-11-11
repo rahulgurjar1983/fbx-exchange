@@ -28,7 +28,6 @@ if [ -n "$envs" ]; then
   timeout 60 docker rm -f -v "${ids[@]}" >/dev/null || { echo "could not remove a test environment's database" >&2; exit 1; }
 fi
 
-pkill -u "$(id -u)" -f "minio server /dev/shm/minio-data" || true
-rm -rf /dev/shm/minio-data
+"$(dirname "$0")/ci_minio_stop.sh"
 
 echo "PASS: removed $removed Compose project(s) and $count test database(s) left from this repo's checkout"
