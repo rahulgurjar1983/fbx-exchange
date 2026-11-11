@@ -3731,7 +3731,7 @@ async fn a_credit_counts_the_reserve_so_a_cancel_never_makes_a_balance_format_2_
 }
 
 #[tokio::test]
-async fn money_ever_added_per_asset_stays_within_2_64_so_no_fill_faucet_or_cancel_overflows() {
+async fn money_ever_added_per_asset_stays_within_2_64_so_a_fill_at_the_bound_is_written() {
     let w = world().await;
     let mut writer = bound_writer(&w).await;
     handle(&mut writer, Request::OpenAccount(B)).await;
@@ -3751,7 +3751,7 @@ async fn money_ever_added_per_asset_stays_within_2_64_so_no_fill_faucet_or_cance
     credit(
         &mut writer,
         USDT_RAIL,
-        usdt(a_address, u64::MAX - 1_000_000, 7),
+        usdt(a_address, u64::MAX - 20_000_000, 7),
         block(210),
     )
     .await
@@ -3759,7 +3759,7 @@ async fn money_ever_added_per_asset_stays_within_2_64_so_no_fill_faucet_or_cance
     let refused = credit(
         &mut writer,
         USDT_RAIL,
-        usdt(b_address, 2_000_000, 8),
+        usdt(b_address, 40_000_000, 8),
         block(211),
     )
     .await
@@ -3768,7 +3768,7 @@ async fn money_ever_added_per_asset_stays_within_2_64_so_no_fill_faucet_or_cance
     credit(
         &mut writer,
         USDT_RAIL,
-        usdt(b_address, 1_000_000, 9),
+        usdt(b_address, 20_000_000, 9),
         block(212),
     )
     .await
@@ -3780,5 +3780,48 @@ async fn money_ever_added_per_asset_stays_within_2_64_so_no_fill_faucet_or_cance
     .await
     .expect_err("a gain past the cap");
     assert!(gain.is_refused(), "{gain:?}");
-    restarted(&w, writer).await;
+    credit(
+        &mut writer,
+        BTC_RAIL,
+        btc(ADDRESS_A, 10_000, 10),
+        block(213),
+    )
+    .await
+    .expect("bitcoin to sell");
+    accepted(&mut writer, place(A, 1, Side::Sell, 10_000_000, 1)).await;
+    accepted(&mut writer, place(B, 1, Side::Buy, 10_000_000, 1)).await;
+    writer
+        .seal(
+            UtcMicros::new(T0 + 60_000_000),
+            UtcMicros::new(T0 + 60_000_100),
+            REF,
+        )
+        .await
+        .expect("seal");
+    writer
+        .outcome(UtcMicros::new(T0 + 60_000_200), TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("a fill that takes the seller to the bound is written");
+    let (a, b) = (writer.engine().funds(A), writer.engine().funds(B));
+    assert_eq!(a.btc_available, 0, "the fill happened");
+    assert_eq!(b.btc_available, 10_000, "the fill happened");
+    assert_eq!(
+        a.usdt_available
+            + a.usdt_reserved
+            + b.usdt_available
+            + b.usdt_reserved
+            + writer.engine().fee_account(),
+        u128::from(u64::MAX),
+        "the accounts and the fee account hold all the asset ever added"
+    );
+    let mut writer = restarted(&w, writer).await;
+    let after = credit(
+        &mut writer,
+        USDT_RAIL,
+        usdt(b_address, 1_000_000, 11),
+        block(214),
+    )
+    .await
+    .expect_err("the replay counts what was added, so one more deposit passes the cap");
+    assert!(after.is_refused(), "{after:?}");
 }
