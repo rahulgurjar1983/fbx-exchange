@@ -551,6 +551,23 @@ mod tests {
     }
 
     #[test]
+    fn a_usdt_holding_whose_parts_fit_but_whose_sum_does_not_stops_format_2_from_starting() {
+        let (engine, _) = started();
+        let mut state = engine.state();
+        let funds = &mut state
+            .accounts
+            .get_mut(&AccountId::new(7))
+            .expect("the account")
+            .funds;
+        funds.usdt_available = u128::from(u64::MAX);
+        funds.usdt_reserved = 1;
+        let big = Engine::from_state(EngineConfig::spec1(), state);
+        let refused =
+            Ledgers::start(terms(), &big).expect_err("available plus reserved beyond 2^64 - 1");
+        assert!(refused.is_refused(), "{refused:?}");
+    }
+
+    #[test]
     fn an_account_holding_a_ledger_id_stops_format_2_from_starting() {
         let mut engine = Engine::new(EngineConfig::spec1());
         let house = fbx_journal::ledger_id(fbx_journal::Ledger::House, Asset::Btc);

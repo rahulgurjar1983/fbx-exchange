@@ -3702,3 +3702,30 @@ async fn a_credit_format_2_cannot_write_is_refused_before_it_changes_anything() 
         .expect("the writer runs on");
     restarted(&w, writer).await;
 }
+
+#[tokio::test]
+async fn a_credit_counts_the_reserve_so_a_cancel_never_makes_a_balance_format_2_cannot_write() {
+    let w = world().await;
+    let mut writer = bound_writer(&w).await;
+    let now = UtcMicros::new(T0 + 2_000);
+    let address = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8";
+    writer.request_address(A, USDT_RAIL).expect("asked");
+    writer
+        .address(A, USDT_RAIL, address.to_owned(), now)
+        .await
+        .expect("bound");
+    let usdt = |amount, txid| transfer(address, amount, txid, Some(USDT_TOKEN), "ethereum-anvil");
+    credit(&mut writer, USDT_RAIL, usdt(u64::MAX, 7), block(210))
+        .await
+        .expect("a deposit up to 2^64 - 1 micro-USDT");
+    let order = accepted(&mut writer, place(A, 1, Side::Buy, 10_000_000, 1)).await;
+    let refused = credit(&mut writer, USDT_RAIL, usdt(1_000_000, 8), block(211))
+        .await
+        .expect_err("a credit that fits beside the reserve but not with it");
+    assert!(refused.is_refused(), "{refused:?}");
+    assert!(matches!(
+        handle(&mut writer, Request::Cancel { account: A, order }).await,
+        Reply::Cancelled { .. }
+    ));
+    restarted(&w, writer).await;
+}
