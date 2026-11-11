@@ -13,11 +13,11 @@ use fbx_core::engine::{BTC_FAUCET_SATS, Place, Reject, Reply, TimeInForce, USDT_
 use fbx_core::{AccountId, Lots, OrderId, Price, Rotation, Side};
 use fbx_io::{JournalDb, SegmentStore, install};
 use fbx_journal::{
-    AdjustReason, Asset, Body, Chain, Checkpoint, Custody, CustodyBalance, CustodyEvent,
-    Generation, Ledger, OperatorKey, OperatorSignature, Position, Rail, Record, RecordFormat,
-    SealedState, SkipReason, UtcMicros, ledger_id, walk,
+    AdjustReason, Asset, Block, Body, Chain, Checkpoint, Custody, CustodyBalance, CustodyEvent,
+    Generation, Identity, Ledger, OperatorKey, OperatorSignature, Position, Rail, Record,
+    RecordFormat, SealedState, SkipReason, SuspenseReason, UtcMicros, ledger_id, walk,
 };
-use fbx_server::{Request, Resume, SNAPSHOT_FORMAT, Writer, WriterError};
+use fbx_server::{AddressAsk, Request, Resume, SNAPSHOT_FORMAT, Writer, WriterError};
 use fbx_test_db::Dropped;
 use rand::Rng;
 use tokio_postgres::{Client, NoTls};
@@ -3315,4 +3315,344 @@ async fn the_upgrade_is_refused_while_an_account_holds_a_ledger_id() {
         before,
         "nothing was written"
     );
+}
+
+const BTC_RAIL: &str = "BTC/bitcoin-regtest";
+const USDT_RAIL: &str = "USDT/ethereum-anvil";
+const USDT_TOKEN: &str = "0x5FbDB2315678afecb367f032d93F642f64180aa3";
+const FOREIGN_TOKEN: &str = "0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512";
+const ADDRESS_A: &str = "bcrt1qdepositaddressforaccountaaaaaaaaaa";
+const ADDRESS_B: &str = "bcrt1qdepositaddressforaccountbbbbbbbbbb";
+const HOUSE_BTC: &str = "bcrt1qhouseaddressforbitcoinregtestxxxxx";
+const NOBODY: &str = "bcrt1qaddressboundtonoaccountatallxxxxxx";
+
+fn deposit_rails() -> Vec<Rail> {
+    let mut rails = regtest();
+    rails.push(Rail {
+        id: "ETH/ethereum-anvil".to_owned(),
+        minimum: 0,
+        token: None,
+    });
+    rails.push(Rail {
+        id: USDT_RAIL.to_owned(),
+        minimum: 1_000_000,
+        token: Some(USDT_TOKEN.to_owned()),
+    });
+    rails
+}
+
+fn transfer(to: &str, amount: u64, txid: u8, token: Option<&str>, network: &str) -> Identity {
+    Identity {
+        amount,
+        k: 0,
+        network: network.to_owned(),
+        to: to.to_owned(),
+        token: token.map(str::to_owned),
+        txid: [txid; 32],
+    }
+}
+
+fn btc(to: &str, amount: u64, txid: u8) -> Identity {
+    transfer(to, amount, txid, None, "bitcoin-regtest")
+}
+
+fn block(height: u64) -> Block {
+    Block {
+        hash: [u8::try_from(height % 256).expect("a byte"); 32],
+        height,
+    }
+}
+
+async fn credit(
+    w: &mut Writer,
+    rail: &str,
+    identity: Identity,
+    at: Block,
+) -> Result<Position, WriterError> {
+    w.credit(rail, identity, at, UtcMicros::new(T0 + 2_000))
+        .await
+}
+
+fn ledger_balance(ledger: Ledger, asset: Asset, available: i128) -> (Option<AccountId>, Body) {
+    (
+        Some(ledger_id(ledger, asset)),
+        house_balance(asset, available),
+    )
+}
+
+#[tokio::test]
+async fn a_deposit_address_is_asked_for_queued_once_bound_once_and_never_a_house_address() {
+    let w = world().await;
+    let mut writer = w
+        .start_format_2_with("a", signed_custody(deposit_rails()))
+        .await
+        .expect("a format-2 launch");
+    for account in [A, B] {
+        handle(&mut writer, Request::OpenAccount(account)).await;
+    }
+    let now = UtcMicros::new(T0 + 2_000);
+    assert_eq!(
+        writer.request_address(A, BTC_RAIL).expect("asked"),
+        AddressAsk::Queued
+    );
+    assert_eq!(
+        writer.request_address(A, BTC_RAIL).expect("asked again"),
+        AddressAsk::Queued
+    );
+    assert_eq!(writer.address_requests(BTC_RAIL), vec![A], "queued once");
+    writer
+        .request_address(A, "ETH/ethereum-anvil")
+        .expect_err("a gas asset's rail has no deposit address");
+    writer
+        .request_address(AccountId::new(99), BTC_RAIL)
+        .expect_err("no such account");
+    let before = writer.records().await.expect("records").len();
+    let bound = writer
+        .address(A, BTC_RAIL, ADDRESS_A.to_owned(), now)
+        .await
+        .expect("the queued account's address");
+    let records = writer.records().await.expect("records");
+    assert_eq!(
+        new_records(&records, before),
+        vec![(
+            Some(A),
+            Body::Custody(CustodyEvent::DepositAddress {
+                rail: BTC_RAIL.to_owned(),
+                address: ADDRESS_A.to_owned(),
+            })
+        )],
+        "one deposit_address, and no balance"
+    );
+    assert!(
+        writer.address_requests(BTC_RAIL).is_empty(),
+        "the queue entry is gone"
+    );
+    assert_eq!(
+        writer
+            .request_address(A, BTC_RAIL)
+            .expect("asked once bound"),
+        AddressAsk::Bound(ADDRESS_A.to_owned())
+    );
+    assert_eq!(
+        writer
+            .address(A, BTC_RAIL, ADDRESS_A.to_owned(), now)
+            .await
+            .expect("a repeat"),
+        bound,
+        "a repeat answers the first record"
+    );
+    for (name, refused) in [
+        (
+            "a second address for (account, rail)",
+            writer.address(A, BTC_RAIL, ADDRESS_B.to_owned(), now).await,
+        ),
+        (
+            "an account not queued",
+            writer.address(B, BTC_RAIL, ADDRESS_B.to_owned(), now).await,
+        ),
+    ] {
+        assert!(refused.expect_err(name).is_refused(), "{name}");
+    }
+    writer
+        .house_address(BTC_RAIL, HOUSE_BTC.to_owned(), now)
+        .await
+        .expect("an operator's house address");
+    assert_eq!(
+        writer.request_address(B, BTC_RAIL).expect("asked"),
+        AddressAsk::Queued
+    );
+    let refused = writer
+        .address(B, BTC_RAIL, HOUSE_BTC.to_owned(), now)
+        .await
+        .expect_err("a house address on the same network");
+    assert!(refused.is_refused(), "{refused:?}");
+    let refused = writer
+        .address(B, BTC_RAIL, ADDRESS_A.to_owned(), now)
+        .await
+        .expect_err("an address another account holds");
+    assert!(refused.is_refused(), "{refused:?}");
+    writer
+        .address(B, BTC_RAIL, ADDRESS_B.to_owned(), now)
+        .await
+        .expect("B's own address");
+    let count = writer.records().await.expect("records").len();
+    drop(writer);
+    tokio::time::sleep(PAST_LEASE).await;
+    let mut again = w
+        .start_format_2_with("b", signed_custody(deposit_rails()))
+        .await
+        .expect("the bindings replay");
+    assert_eq!(again.records().await.expect("records").len(), count);
+    assert_eq!(
+        again
+            .request_address(A, BTC_RAIL)
+            .expect("asked after the restart"),
+        AddressAsk::Bound(ADDRESS_A.to_owned())
+    );
+    assert!(
+        again.address_requests(BTC_RAIL).is_empty(),
+        "the queue is not journaled"
+    );
+}
+
+#[tokio::test]
+async fn a_transfer_is_credited_held_in_suspense_or_counted_as_the_houses_by_where_it_went() {
+    let w = world().await;
+    let mut writer = w
+        .start_format_2_with("a", signed_custody(deposit_rails()))
+        .await
+        .expect("a format-2 launch");
+    handle(&mut writer, Request::OpenAccount(A)).await;
+    let now = UtcMicros::new(T0 + 2_000);
+    writer.request_address(A, BTC_RAIL).expect("asked");
+    writer
+        .address(A, BTC_RAIL, ADDRESS_A.to_owned(), now)
+        .await
+        .expect("bound");
+    writer
+        .house_address(BTC_RAIL, HOUSE_BTC.to_owned(), now)
+        .await
+        .expect("a house address");
+    let cases = [
+        (btc(ADDRESS_A, 50_000, 1), "deposit_credited"),
+        (btc(ADDRESS_A, 9_999, 2), "deposit_suspense below_minimum"),
+        (
+            btc(NOBODY, 70_000, 3),
+            "deposit_suspense unassigned_address",
+        ),
+        (btc(HOUSE_BTC, 2_000_000, 4), "house_funded"),
+    ];
+    let mut written = Vec::new();
+    for (identity, name) in cases {
+        let at = writer.records().await.expect("records").len();
+        credit(&mut writer, BTC_RAIL, identity.clone(), block(201))
+            .await
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let records = writer.records().await.expect("records");
+        written.push((name, new_records(&records, at)));
+    }
+    let occurrence = 1;
+    assert_eq!(
+        written[0].1,
+        vec![
+            (
+                Some(A),
+                Body::Custody(CustodyEvent::DepositCredited {
+                    rail: BTC_RAIL.to_owned(),
+                    block: block(201),
+                    identity: btc(ADDRESS_A, 50_000, 1),
+                    occurrence,
+                })
+            ),
+            (
+                Some(A),
+                Body::CustodyBalance(CustodyBalance {
+                    asset: Asset::Btc,
+                    available: 50_000,
+                    held: 0,
+                    reserved: 0,
+                    book: false,
+                })
+            ),
+        ],
+        "a credit to a bound address, part lots and all"
+    );
+    assert!(matches!(
+        &written[1].1[0],
+        (account, Body::Custody(CustodyEvent::DepositSuspense { reason: SuspenseReason::BelowMinimum, asset: Asset::Btc, .. }))
+            if *account == Some(ledger_id(Ledger::Suspense, Asset::Btc))
+    ));
+    assert_eq!(
+        written[1].1[1],
+        ledger_balance(Ledger::Suspense, Asset::Btc, 9_999)
+    );
+    assert!(matches!(
+        &written[2].1[0],
+        (
+            _,
+            Body::Custody(CustodyEvent::DepositSuspense {
+                reason: SuspenseReason::UnassignedAddress,
+                ..
+            })
+        )
+    ));
+    assert_eq!(
+        written[2].1[1],
+        ledger_balance(Ledger::Suspense, Asset::Btc, 79_999)
+    );
+    assert!(matches!(
+        &written[3].1[0],
+        (account, Body::Custody(CustodyEvent::HouseFunded { asset: Asset::Btc, .. }))
+            if *account == Some(ledger_id(Ledger::House, Asset::Btc))
+    ));
+    assert_eq!(
+        written[3].1[1],
+        ledger_balance(Ledger::House, Asset::Btc, 2_000_000)
+    );
+    assert_eq!(writer.engine().funds(A).btc_available, 50_000);
+
+    let at = writer.records().await.expect("records").len();
+    credit(
+        &mut writer,
+        USDT_RAIL,
+        transfer(
+            "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+            5_000_000,
+            5,
+            Some(FOREIGN_TOKEN),
+            "ethereum-anvil",
+        ),
+        block(202),
+    )
+    .await
+    .expect("a token that is none of ours");
+    let records = writer.records().await.expect("records");
+    let foreign = new_records(&records, at);
+    assert_eq!(foreign.len(), 1, "a foreign entry moves no money");
+    assert!(matches!(
+        &foreign[0],
+        (None, Body::Custody(CustodyEvent::ForeignReceived { .. }))
+    ));
+
+    let repeat = writer.records().await.expect("records").len();
+    let first = credit(&mut writer, BTC_RAIL, btc(ADDRESS_A, 50_000, 1), block(201))
+        .await
+        .expect("a repeat");
+    assert_eq!(
+        writer.records().await.expect("records").len(),
+        repeat,
+        "a repeat writes nothing"
+    );
+    assert_eq!(
+        records
+            .iter()
+            .find(|r| matches!(r.body, Body::Custody(CustodyEvent::DepositCredited { .. })))
+            .map(|r| r.position),
+        Some(first),
+        "a repeat answers the first record"
+    );
+    let moved = credit(&mut writer, BTC_RAIL, btc(ADDRESS_A, 50_000, 1), block(205))
+        .await
+        .expect_err("the same transfer in another block while its first is live");
+    assert!(moved.is_refused(), "{moved:?}");
+    let wrong = credit(
+        &mut writer,
+        BTC_RAIL,
+        transfer(ADDRESS_A, 50_000, 6, None, "bitcoin-testnet4"),
+        block(206),
+    )
+    .await
+    .expect_err("an identity whose network is not the rail's");
+    assert!(wrong.is_refused(), "{wrong:?}");
+
+    let funds = writer.engine().funds(A);
+    let count = writer.records().await.expect("records").len();
+    drop(writer);
+    tokio::time::sleep(PAST_LEASE).await;
+    let again = w
+        .start_format_2_with("b", signed_custody(deposit_rails()))
+        .await
+        .expect("the deposits replay, conserving every asset");
+    assert_eq!(again.engine().funds(A), funds);
+    assert_eq!(again.records().await.expect("records").len(), count);
 }
