@@ -3872,5 +3872,48 @@ async fn a_house_loss_counts_in_the_gross_flow_so_no_signed_sum_passes_what_form
     .await
     .expect_err("the loss filled the cap, so a gain of 1 passes it");
     assert!(gain.is_refused(), "{gain:?}");
-    restarted(&w, writer).await;
+    let mut writer = restarted(&w, writer).await;
+    let after = adjust(
+        &mut writer,
+        adjustment(Asset::Usdt, -1, AdjustReason::Loss, 54),
+    )
+    .await
+    .expect_err("the replay counts the loss, so one more passes the cap");
+    assert!(after.is_refused(), "{after:?}");
+}
+
+#[tokio::test]
+async fn suspense_and_house_deposits_count_in_the_gross_flow() {
+    let w = world().await;
+    let mut writer = bound_writer(&w).await;
+    credit(
+        &mut writer,
+        BTC_RAIL,
+        btc(ADDRESS_A, (1 << 63) - 3_000_000, 1),
+        block(210),
+    )
+    .await
+    .expect("a deposit just under the cap");
+    for (identity, name) in [
+        (btc(NOBODY, 4_000_000, 2), "suspense"),
+        (btc(HOUSE_BTC, 4_000_000, 3), "house"),
+    ] {
+        let refused = credit(&mut writer, BTC_RAIL, identity, block(211))
+            .await
+            .expect_err(name);
+        assert!(refused.is_refused(), "{name}: {refused:?}");
+    }
+    for (identity, name) in [
+        (btc(NOBODY, 1_000_000, 4), "suspense"),
+        (btc(HOUSE_BTC, 2_000_000, 5), "house"),
+    ] {
+        credit(&mut writer, BTC_RAIL, identity, block(212))
+            .await
+            .expect(name);
+    }
+    let mut writer = restarted(&w, writer).await;
+    let after = credit(&mut writer, BTC_RAIL, btc(HOUSE_BTC, 1, 6), block(213))
+        .await
+        .expect_err("the replay counts suspense and house deposits, so one more passes the cap");
+    assert!(after.is_refused(), "{after:?}");
 }

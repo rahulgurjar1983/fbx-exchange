@@ -623,6 +623,19 @@ mod tests {
         let big = Engine::from_state(EngineConfig::spec1(), state);
         let refused = Ledgers::start(terms(), &big).expect_err("a baseline past 2^63");
         assert!(refused.is_refused(), "{refused:?}");
+        let (engine, _) = started();
+        let mut state = engine.state();
+        state
+            .accounts
+            .get_mut(&AccountId::new(7))
+            .expect("the account")
+            .funds
+            .usdt_available = 1 << 62;
+        state.fee_account = (1 << 62) + 1;
+        let summed = Engine::from_state(EngineConfig::spec1(), state);
+        let refused = Ledgers::start(terms(), &summed)
+            .expect_err("an account and the fees past 2^63 together");
+        assert!(refused.is_refused(), "{refused:?}");
     }
 
     #[test]
