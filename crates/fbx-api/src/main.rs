@@ -1073,6 +1073,7 @@ mod tests {
             .batch_execute(&format!("CREATE DATABASE {name}"))
             .await
             .expect("a database");
+        let _database = fbx_test_db::Dropped::new(&base, &name);
         let (prefix, _) = base.rsplit_once('/').expect("a URL with a database");
         let (mut db, connection) =
             tokio_postgres::connect(&format!("{prefix}/{name}"), tokio_postgres::NoTls)

@@ -7,6 +7,7 @@ use fbx_io::{JournalDb, install};
 use fbx_journal::{
     Body, Chain, Custody, Generation, OperatorKey, Rail, Record, RecordFormat, Segment, UtcMicros,
 };
+use fbx_test_db::Dropped;
 use rand::Rng;
 use serde_json::json;
 use tokio_postgres::{Client, NoTls};
@@ -20,6 +21,7 @@ struct Db {
     admin_url: String,
     writer_url: String,
     role: String,
+    _database: Dropped,
 }
 
 fn admin_base() -> String {
@@ -78,6 +80,7 @@ async fn fresh_named(name: &str, role: &str, password: &str) -> Db {
     root.batch_execute(&format!("CREATE DATABASE {quoted}"))
         .await
         .expect("a test database");
+    let database = Dropped::new(&base, name);
     let admin_url = with_database(&base, &encode(name));
     let mut admin = connect(&admin_url).await;
     install(&mut admin, role, password).await.expect("install");
@@ -85,6 +88,7 @@ async fn fresh_named(name: &str, role: &str, password: &str) -> Db {
         writer_url: with_user(&admin_url, &encode(role), &encode(password)),
         admin_url,
         role: role.to_owned(),
+        _database: database,
     }
 }
 
@@ -823,6 +827,7 @@ async fn install_refuses_a_foreign_role_before_it_touches_the_database() {
     root.batch_execute(&format!("CREATE DATABASE {name}"))
         .await
         .expect("a test database");
+    let _database = Dropped::new(&base, &name);
     let mut admin = connect(&with_database(&base, &name)).await;
     install(&mut admin, &role, "pw")
         .await
@@ -844,6 +849,7 @@ async fn an_install_that_fails_part_way_leaves_no_role_behind() {
     root.batch_execute(&format!("CREATE DATABASE {name}"))
         .await
         .expect("a test database");
+    let _database = Dropped::new(&base, &name);
     let mut admin = connect(&with_database(&base, &name)).await;
     install(&mut admin, &format!("fbx_first_{tag:016x}"), "pw")
         .await
@@ -883,6 +889,7 @@ async fn install_refuses_a_role_that_already_exists() {
     root.batch_execute(&format!("CREATE DATABASE {name}"))
         .await
         .expect("a test database");
+    let _database = Dropped::new(&base, &name);
     let mut admin = connect(&with_database(&base, &name)).await;
     let err = install(&mut admin, &role, "pw")
         .await

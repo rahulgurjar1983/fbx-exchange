@@ -19,6 +19,7 @@ use fbx_io::trace::{Event, Trace};
 use fbx_io::{JournalDb, SegmentStore, install};
 use fbx_journal::{Generation, UtcMicros};
 use fbx_server::{Request, Writer};
+use fbx_test_db::Dropped;
 use rand::RngExt;
 use tokio_postgres::{Client, NoTls};
 
@@ -101,6 +102,7 @@ struct World {
     s3: S3,
     bucket: String,
     trace: Trace,
+    _database: Dropped,
 }
 
 async fn world(with_bucket: bool) -> World {
@@ -111,6 +113,7 @@ async fn world(with_bucket: bool) -> World {
     root.batch_execute(&format!("CREATE DATABASE {name}"))
         .await
         .expect("a test database");
+    let database = Dropped::new(&base, &name);
     let (prefix, _) = base.rsplit_once('/').expect("a URL with a database");
     let admin_url = format!("{prefix}/{name}");
     let mut admin = connect(&admin_url).await;
@@ -131,6 +134,7 @@ async fn world(with_bucket: bool) -> World {
         s3,
         bucket,
         trace: Trace::default(),
+        _database: database,
     }
 }
 

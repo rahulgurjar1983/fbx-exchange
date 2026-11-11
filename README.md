@@ -171,6 +171,7 @@ graph LR
     4-. "<div>Reads the archived records<br />and checks the chain</div><div style='font-size: 70%'>[S3]</div>" .->24
     12-. "<div>Runs on each push</div><div style='font-size: 70%'>[GitHub Actions]</div>" .->28
     28-. "<div>Builds and tests</div><div style='font-size: 70%'>[cargo, Docker]</div>" .->15
+    28-. "<div>Drops each test's database on<br />the throwaway test server, a<br />PostgreSQL like the journal's</div><div style='font-size: 70%'>[SQL]</div>" .->23
 
   end
 ```
@@ -237,6 +238,36 @@ graph LR
     19-. "<div>Uses the order and outcome<br />types</div><div style='font-size: 70%'>[Rust]</div>" .->18
     25-. "<div>Keeps identities and sessions<br />in its own database</div><div style='font-size: 70%'>[SQL]</div>" .->23
     16-. "<div>Proxies sign-up and sign-in<br />under /auth/, and reads an<br />identity's factors</div><div style='font-size: 70%'>[HTTP on identity-admin]</div>" .->25
+
+  end
+```
+
+### Component View: fbx-exchange - CI
+
+Inside CI: the tests' databases, each dropped when its test ends
+
+```mermaid
+graph LR
+  linkStyle default fill:#ffffff
+
+  subgraph diagram ["Component View: fbx-exchange - CI"]
+    style diagram fill:#ffffff,stroke:#ffffff
+
+    subgraph 13 ["fbx-exchange"]
+      style 13 fill:#ffffff,stroke:#444444,color:#444444
+
+      subgraph 28 ["CI"]
+        style 28 fill:#ffffff,stroke:#444444,color:#444444
+
+        29["<div style='font-weight: bold'>fbx-test-db</div><div style='font-size: 70%; margin-top: 0px'>[Component: Rust]</div><div style='font-size: 80%; margin-top:10px'>The tests' databases, each<br />dropped when its test ends,<br />so the test server's data<br />fits in memory</div>"]
+        style 29 fill:#ffffff,stroke:#444444,color:#444444
+      end
+
+      23["<div style='font-weight: bold'>Journal database</div><div style='font-size: 70%; margin-top: 0px'>[Container: PostgreSQL 17]</div><div style='font-size: 80%; margin-top:10px'>PostgreSQL: the journal with<br />its lease, and the key store</div>"]
+      style 23 fill:#ffffff,stroke:#444444,color:#444444
+    end
+
+    29-. "<div>Drops each test's database on<br />the throwaway test server, a<br />PostgreSQL like the journal's</div><div style='font-size: 70%'>[SQL]</div>" .->23
 
   end
 ```
@@ -320,20 +351,24 @@ graph LR
   c3["fbx-io"]
   c4["fbx-journal"]
   c5["fbx-server"]
+  c6["fbx-test-db"]
   c0 --> c1
   c0 --> c2
   c0 --> c3
   c0 --> c4
   c0 --> c5
   c0 -.->|tests| c3
+  c0 -.->|tests| c6
   c3 --> c1
   c3 --> c4
   c3 -.->|tests| c2
+  c3 -.->|tests| c6
   c4 --> c2
   c5 --> c1
   c5 --> c2
   c5 --> c3
   c5 --> c4
+  c5 -.->|tests| c6
 ```
 <!-- [[[end]]] -->
 
@@ -359,6 +394,7 @@ graph LR
 | fbx-budget | Timing budget | every timing lives in one table, and a gap model proves each lease-held path's worst gap is under the lease for every allowed lease |
 | Shard setup | Least privilege | the writer role writes only through the journal's functions, and the exchange's bucket user holds one bucket's policy |
 | Identity | Private admin API | Kratos binds its ports to its alias kratos-admin on an internal network that only it and the exchange (with the front in its namespace) join |
+| fbx-test-db | Clean room | every test drops the database it made, passing or failing, and a check after the run finds none left |
 <!-- [[[end]]] -->
 
 ## Who does what
@@ -421,7 +457,8 @@ R does the work, A answers for it (one per activity), C is asked first, I is tol
 | Every operation on a lease-held path (a request, a seal and catch-up through the service, an archive step, a snapshot, the finals read, a start from a sealed snapshot with its reconcile, a start on an empty journal, a replay with no snapshot) comes right after a lease check at the threshold `fbx-budget` lists for it, in the exact order pinned per path,, the start checks the lease before its trust read, before a snapshot decode and before every replay chunk of 1,000 records, so a replay longer than one chunk renews between chunks (spec 1e), and the archiver renews from the writer's real last renewal both ways (spec 2) | first `env=$(check/test_env.sh) && eval "$env"`, then `cargo test --locked -p fbx-api --test budget` | `11 passed`, exit 0 |
 | No timing literal is left outside `fbx-budget`: no `Duration` literal, unit-named constant, duration string or literal lease default in `crates/*/src` (spec 2) | `python3 check/timing_literals.py` | `PASS: every timing in crates/*/src comes from fbx-budget`, exit 0 |
 | The literal check itself refuses ten planted timings (each `Duration` constructor, unit-named constants, duration strings, a literal lease default), one after a test module, and a tree without `fbx-budget`, and passes a clean tree and a test module's own timing | `check/timing_literals_selftest.sh` | `PASS: the literal check refuses each of 10 planted timings, one after a test module, and a tree without fbx-budget, and passes a clean tree and a test module's own timing`, exit 0 |
-| Test databases leave no volume behind: `check/test_env.sh` run again, `check/test_env.sh stop` and `check/ci_cleanup.sh` each remove the PostgreSQL container with its volume (`docker rm -f -v`), so CI runs and local runs do not fill the disk with one ~1 GB volume per run | `check/test_db_volume_selftest.sh` (needs Docker and the MinIO binary `test_env.sh` names) | `PASS`, exit 0 |
+| Test databases live in memory and leave nothing behind: `check/test_env.sh` keeps PostgreSQL's data on a 1 GB tmpfs with no volume, and `check/test_env.sh` run again, `check/test_env.sh stop` and `check/ci_cleanup.sh` leave no database container or volume (#86) | `check/test_db_volume_selftest.sh` (needs Docker and the MinIO binary `test_env.sh` names) | `PASS`, exit 0 |
+| Every test drops the database it made (`fbx-test-db`'s guard, also when the test fails), so a full run leaves no `fbx_` database (#86) | `env=$(check/test_env.sh) && eval "$env"`, then `cargo test --locked --workspace`, then `check/test_db_leftovers.sh fbx-pg17-$(printf '%s' "$PWD" \| sha256sum \| cut -c1-16)` | `PASS`, exit 0 |
 | Two checkouts can run the tests at once: started together, each gets its own PostgreSQL and MinIO, ports and data; restarting or stopping one leaves the other running, and stop removes them | `check/test_env_parallel.sh` | `PASS: two worktrees started at once get their own PostgreSQL and MinIO, ports and data; restarting or stopping one leaves the other running`, exit 0 |
 | Rust gives the Python model's outcome on 2,500 seeded books, and the books are the same under `PYTHONHASHSEED` 0, 1 and 4242 | `cargo test --locked -p fbx-core --test clearing vectors` | `2 passed`, exit 0 |
 | The sealed-state commitment `C` matches its five published `fbx-seal-v3` vectors, each naming its book as 40 zero-padded ASCII bytes after the tag; changing any encoded field, the book id or the order of two orders changes it, and a book id outside section 3's grammar (1 to 40 characters of `A-Z`, `0-9` and single hyphens; a NUL would otherwise pad to the same 40 bytes) is refused, in Python and in Rust (spec 1 rule 11, record format 1 sections 3 and 7) | `python3 check/seal_commitment.py && cargo test --locked -p fbx-journal --test commitment` | every line `PASS`; `12 passed`, exit 0 |

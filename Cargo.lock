@@ -986,6 +986,7 @@ dependencies = [
  "fbx-io",
  "fbx-journal",
  "fbx-server",
+ "fbx-test-db",
  "governor",
  "hex",
  "hmac",
@@ -1031,6 +1032,7 @@ dependencies = [
  "fbx-budget",
  "fbx-core",
  "fbx-journal",
+ "fbx-test-db",
  "rand 0.9.5",
  "refinery",
  "serde",
@@ -1060,10 +1062,19 @@ dependencies = [
  "fbx-core",
  "fbx-io",
  "fbx-journal",
+ "fbx-test-db",
  "rand 0.9.5",
  "serde",
  "serde_json",
  "sha2",
+ "tokio",
+ "tokio-postgres",
+]
+
+[[package]]
+name = "fbx-test-db"
+version = "0.1.0"
+dependencies = [
  "tokio",
  "tokio-postgres",
 ]

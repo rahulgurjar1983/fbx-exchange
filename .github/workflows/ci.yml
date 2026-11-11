@@ -24,6 +24,7 @@ jobs:
         ports:
           - 127.0.0.1:55432:5432
         options: >-
+          --tmpfs /var/lib/postgresql/data:rw,size=1g
           --health-cmd "pg_isready -U postgres -h 127.0.0.1"
           --health-interval 2s
           --health-timeout 5s
@@ -64,6 +65,8 @@ jobs:
           FBX_CI_TARGET: ${{ github.event_name == 'push' && 'main' || 'pr' }}
       - name: the test database writes without waiting for the disk
         run: |
+          tmpfs="$(docker inspect -f '{{json .HostConfig.Tmpfs}}' "${{ job.services.postgres.id }}")"
+          grep -q '"/var/lib/postgresql/data"' <<<"$tmpfs" || { echo "the test database's data is not on a tmpfs: $tmpfs" >&2; exit 1; }
           docker exec "${{ job.services.postgres.id }}" psql -v ON_ERROR_STOP=1 -U postgres \
             -c "ALTER SYSTEM SET fsync = off" \
             -c "ALTER SYSTEM SET synchronous_commit = off" \
@@ -100,6 +103,8 @@ jobs:
         run: python3 check/lints_deny.py
       - name: test
         run: cargo +1.96.0 test --workspace --locked
+      - name: every test drops the database it made (#86)
+        run: check/test_db_leftovers.sh "${{ job.services.postgres.id }}"
       - name: seal speed (Done when 9, core alone)
         run: cargo +1.96.0 run --release --locked -p fbx-core --example seal_speed
       - name: cargo-hack
@@ -132,7 +137,7 @@ jobs:
           python3 check/ci_jobs.py
           python3 check/ci_jobs_selftest.py
           python3 check/pg_ready.py
-      - name: test databases leave no volume behind (it stops MinIO, so it runs last)
+      - name: test databases live in memory and leave no volume behind (it stops MinIO, so it runs last)
         run: check/test_db_volume_selftest.sh
       - name: remove what this run started, even when it was cancelled (spec 1f)
         if: always()

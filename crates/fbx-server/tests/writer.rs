@@ -16,6 +16,7 @@ use fbx_journal::{
     Rail, RecordFormat, SealedState, SkipReason, UtcMicros, walk,
 };
 use fbx_server::{Request, Resume, SNAPSHOT_FORMAT, Writer};
+use fbx_test_db::Dropped;
 use rand::Rng;
 use tokio_postgres::{Client, NoTls};
 
@@ -50,6 +51,7 @@ struct World {
     writer_url: String,
     store: SegmentStore,
     bucket: String,
+    _database: Dropped,
 }
 
 async fn world() -> World {
@@ -60,6 +62,7 @@ async fn world() -> World {
     root.batch_execute(&format!("CREATE DATABASE {name}"))
         .await
         .expect("a test database");
+    let database = Dropped::new(&base, &name);
     let (prefix, _) = base.rsplit_once('/').expect("a URL with a database");
     let admin_url = format!("{prefix}/{name}");
     let mut admin = connect(&admin_url).await;
@@ -116,6 +119,7 @@ async fn world() -> World {
         writer_url: format!("{scheme}://{role}:{password}@{host}"),
         store: SegmentStore::new(s3, &bucket),
         bucket,
+        _database: database,
     }
 }
 
