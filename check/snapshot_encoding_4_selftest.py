@@ -14,6 +14,13 @@ C = "c3" * 16
 BTC_HOUSE = "ff010000000000000000000000425443"
 
 
+def dead_credit_past_2_126(s):
+    entry = next(e for e in custody(s)["dispositions"] if e[1]["kind"] == "credited")
+    entry[0] = json.dumps(dict(json.loads(entry[0]), amount=str(2**126 + 1)), sort_keys=True, separators=(",", ":"))
+    entry[1]["live"] = False
+    custody(s)["dispositions"].sort(key=lambda e: e[0])
+
+
 def engine(s):
     return s["book"]["engine"]
 
@@ -122,6 +129,7 @@ CARRIED = {
 }
 
 PLANTS = {
+    "a dead credit of our asset past 2^126": (dead_credit_past_2_126, "at most 2^126"),
     "a gross flow below the baseline, deposits and adjustments it covers": (lambda s: custody(s)["flow"][0].__setitem__(1, 1), "flow"),
     "a gross flow above 2^126": (lambda s: custody(s)["flow"][0].__setitem__(1, 2**126 + 1), "flow"),
     "format 3": (lambda s: s.update(format=3), "format"),
