@@ -247,13 +247,18 @@ class Run:
 
     def sent(self, r):
         self.requests.append(r)
-        self.timeline[id(r)] = {"method": r.method, "path": r.url.removeprefix(BASE), "at": time.monotonic(), "status": None, "done": None, "error": None}
+        self.timeline[id(r)] = {"method": r.method, "path": r.url.removeprefix(BASE), "at": time.monotonic(), "status": None, "finished": None, "done": None, "error": None}
 
     def answered(self, r):
         self.answers.append((r.request.method, r.request.url, r.status, r.headers.get("cache-control")))
         record = self.timeline.get(id(r.request))
         if record is not None:
             record["status"], record["done"] = r.status, time.monotonic()
+
+    def finished(self, r):
+        record = self.timeline.get(id(r))
+        if record is not None:
+            record["finished"] = time.monotonic()
 
     def failed(self, r):
         record = self.timeline.get(id(r))
@@ -265,6 +270,7 @@ class Run:
         ctx.add_init_script(FORCE_IDS)
         ctx.on("request", self.sent)
         ctx.on("response", self.answered)
+        ctx.on("requestfinished", self.finished)
         ctx.on("requestfailed", self.failed)
         ctx.on("console", lambda m: self.console.append(m.text))
         page = ctx.new_page()
