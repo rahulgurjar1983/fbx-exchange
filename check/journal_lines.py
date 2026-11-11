@@ -413,13 +413,15 @@ class Replay:
     def flowed(self, checks, asset, amount, admitted):
         self.flow[asset] += abs(amount)
         if admitted:
-            checks["a deposit or adjustment keeps its asset's gross flow within 2^125 (section 3)"] = self.flow[asset] <= ADMIT
+            checks[f"a deposit or adjustment keeps {asset}'s gross flow within 2^125 (section 3)"] = self.flow[asset] <= ADMIT
         else:
-            checks["a fact keeps its asset's gross flow within 2^126 (section 3)"] = self.flow[asset] <= AMOUNT
+            checks[f"a fact keeps {asset}'s gross flow within 2^126 (section 3)"] = self.flow[asset] <= AMOUNT
 
-    def upgrade(self, seq):
+    def upgrade(self, checks, seq):
         self.base = {a: self.total(a) for a in ASSET_IDS}
         self.flow = {a: abs(self.base[a]) for a in ASSET_IDS}
+        for a in ASSET_IDS:
+            checks[f"the upgrade's B of {a} is within the 2^125 gross-flow cap (section 3)"] = self.flow[a] <= ADMIT
         self.sums[seq] = dict(self.base)
 
     def balance(self, checks, record):
@@ -1019,7 +1021,7 @@ def journal_checks(j, record, item):
     if fmt == 1:
         r.format_1(record)
     if kind == "format_upgrade":
-        r.upgrade(j.tail[1] if j.tail else 0)
+        r.upgrade(checks, j.tail[1] if j.tail else 0)
     elif fmt == 2 and kind != "balance":
         r.finish(checks, j.tail[1] if j.tail else 0)
     if kind == "launch":
