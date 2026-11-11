@@ -3928,7 +3928,7 @@ async fn a_removed_credit_is_taken_back_into_debt_and_the_account_is_frozen_unti
         .await
         .expect("a credit");
     let order = accepted(&mut writer, place(A, 1, Side::Sell, 10_000_000, 1)).await;
-    remove(&mut writer, &deposit, 1)
+    let removed = remove(&mut writer, &deposit, 1)
         .await
         .expect("the credit's block left the chain");
     assert_eq!(kind_of_last(&writer).await.trim(), "balance");
@@ -3991,10 +3991,16 @@ async fn a_removed_credit_is_taken_back_into_debt_and_the_account_is_frozen_unti
         Reply::Rejected(Reject::Frozen),
         "a repeat answers the first record"
     );
+    let written = writer.records().await.expect("records").len();
     let again = remove(&mut writer, &deposit, 1)
         .await
-        .expect_err("a second removal of the same occurrence");
-    assert!(again.is_refused(), "{again:?}");
+        .expect("a repeat of the removal");
+    assert_eq!(again, removed, "a repeat answers the first removal");
+    assert_eq!(
+        writer.records().await.expect("records").len(),
+        written,
+        "and writes nothing"
+    );
     credit(&mut writer, BTC_RAIL, deposit.clone(), block(211))
         .await
         .expect("the transfer again, in a new block");
@@ -4006,7 +4012,21 @@ async fn a_removed_credit_is_taken_back_into_debt_and_the_account_is_frozen_unti
             .any(|l| l.contains("deposit_credited") && l.contains("\"occurrence\":2")),
         "its second occurrence"
     );
-    restarted(&w, writer).await;
+    assert_eq!(
+        remove(&mut writer, &deposit, 1)
+            .await
+            .expect("a late repeat"),
+        removed,
+        "a repeat after a later occurrence still answers the first removal"
+    );
+    let mut writer = restarted(&w, writer).await;
+    assert_eq!(
+        remove(&mut writer, &deposit, 1)
+            .await
+            .expect("a repeat after a restart"),
+        removed,
+        "the replay keeps the removal's position"
+    );
 }
 
 #[tokio::test]
