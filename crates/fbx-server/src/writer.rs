@@ -8,7 +8,7 @@ use fbx_core::{AccountId, Lots, OrderId, Price};
 use fbx_io::{Archiver, JournalDb, SegmentStore};
 use fbx_journal::{
     Asset, Block, Body, Chain, Checkpoint, Custody, CustodyEvent, Generation, Identity,
-    MAX_JSON_INT, Position, Record, RecordFormat, SkipReason, UtcMicros,
+    MAX_JSON_INT, OperatorKey, Position, Record, RecordFormat, SkipReason, UtcMicros,
 };
 
 use crate::book::{Book, Final, Resume, Settled, Tx};
@@ -818,6 +818,28 @@ impl Writer {
     ) -> Result<Position, WriterError> {
         self.custody_call(now, |book, tx| book.credit(tx, rail, identity, block))
             .await
+    }
+
+    /// Writes `suspense_credited`: an operator credits a suspense entry to `account`, with the
+    /// evidence that the transfer was theirs (record format 2, section 4).
+    ///
+    /// # Errors
+    ///
+    /// Refused for an entry that is not live, already credited out, a `wrong_asset`, of a gas
+    /// asset, or for an account that is not a user's; any other failure stops the writer.
+    pub async fn suspense_credited(
+        &mut self,
+        identity: Identity,
+        occurrence: u64,
+        account: AccountId,
+        operator: OperatorKey,
+        evidence: String,
+        now: UtcMicros,
+    ) -> Result<Position, WriterError> {
+        self.custody_call(now, |book, tx| {
+            book.credit_out(tx, &identity, occurrence, account, operator, evidence)
+        })
+        .await
     }
 
     /// Writes `deposit_removed` for a transfer whose block left the chain, reversing its live
