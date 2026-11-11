@@ -356,6 +356,10 @@ def status_line(page):
     return page.get_by_role("status")
 
 
+def settled(page):
+    expect(page.locator("#app")).to_have_attribute("aria-busy", "false")
+
+
 def bodies(run, method, path):
     out = []
     for r in run.requests:
@@ -756,6 +760,7 @@ def ended_session_keys(run, page):
 
 
 def stale_key(run, page):
+    settled(page)
     page.evaluate("window.__holdKind('write')")
     page.get_by_label("Scope").select_option("read")
     page.get_by_role("button", name="Create key").click()
@@ -775,6 +780,7 @@ def stale_key(run, page):
 
 
 def double_clicks(run, page):
+    settled(page)
     before = len([r for r in run.requests if r.method == "DELETE" and r.url == BASE + "/v1/orders"])
     page.evaluate("window.__holdKind('write')")
     page.get_by_role("button", name="Cancel all").dblclick()
@@ -784,7 +790,30 @@ def double_clicks(run, page):
     expect(status_line(page)).to_contain_text("cancelled")
     if sent != 1:
         fail(f"a double click on Cancel all sent {sent} writes while the first was unanswered, not one")
+    settled(page)
     passed("a double click on Cancel all sends one write: a write control waits for its answer")
+
+
+def busy_while_writing(run, page):
+    settled(page)
+    faucets = lambda: len([r for r in run.requests if r.method == "POST" and r.url == BASE + "/v1/faucet"])
+    page.evaluate("window.__holdKind('write')")
+    page.get_by_role("button", name="Cancel all").click()
+    until(page, "window.__held > 0")
+    expect(page.locator("#app")).to_have_attribute("aria-busy", "true")
+    before = faucets()
+    page.get_by_role("button", name="Claim faucet").click()
+    expect(status_line(page)).to_contain_text("wait for your last request's answer")
+    if faucets() != before:
+        fail("a write was sent while the page's last write was still running")
+    page.evaluate("window.__hold = null; window.__release()")
+    settled(page)
+    page.get_by_role("button", name="Claim faucet").click()
+    expect(status_line(page)).to_contain_text("faucet")
+    if faucets() != before + 1:
+        fail(f"once the page was settled, a click sent {faucets() - before} faucet writes, not one")
+    settled(page)
+    passed("the page is aria-busy while a write and its refresh run: a click then sends nothing and says so, and once it is settled the next write goes out")
 
 
 def until(page, condition):
@@ -1169,6 +1198,7 @@ def main():
         keys_section(run, page)
         ended_session_keys(run, page)
         double_clicks(run, page)
+        busy_while_writing(run, page)
         stale_key(run, page)
         stale_refresh(run, page)
         stale_session(run, page)
