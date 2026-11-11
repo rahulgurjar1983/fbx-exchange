@@ -10,6 +10,7 @@ OUT = HERE / "snapshot_encoding_4.hex"
 
 MAX53 = 2**53 - 1
 MAX64 = 2**64 - 1
+AMOUNT = 2**126
 
 SIDE = ["buy", "sell"]
 TIF = ["gtc", "ioc"]
@@ -145,16 +146,16 @@ def lots(v):
 
 
 def sats(v):
-    return uint(v, 0, MAX64, "sats")
+    return amount(v, "sats")
 
 
 def lot_sats(v):
     need(type(v) is int and v % 10000 == 0, f"lot_sats: {v!r} is not a whole number of lots (10,000 satoshis)")
-    return uint(v, 0, MAX64, "lot_sats")
+    return amount(v, "lot_sats")
 
 
 def micros(v):
-    return uint(v, 0, MAX64, "micros")
+    return amount(v, "micros")
 
 
 def time(v):
@@ -365,6 +366,10 @@ def terms(v):
 
 
 def amount(v, what="amount"):
+    if type(v) is int and v > MAX64:
+        need(v <= AMOUNT, f"{what}: {v!r} is above 2^126")
+        magnitude = v.to_bytes((v.bit_length() + 7) // 8, "big")
+        return head(6, 2) + head(2, len(magnitude)) + magnitude
     return uint(v, 0, MAX64, what)
 
 
@@ -602,6 +607,7 @@ def custody(v):
             ("paused", paused),
             ("baseline", lambda x: pairs(x, [asset], positive("baseline"), "baseline")),
             ("adjusted", lambda x: pairs(x, [asset], nonzero_signed("adjusted"), "adjusted")),
+            ("flow", lambda x: pairs(x, [asset], positive("flow"), "flow")),
         ],
         "custody",
     )

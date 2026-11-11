@@ -15,7 +15,8 @@ LINES_FORMAT_2 = TESTS / "record_lines_format2.json"
 VECTORS = TESTS / "seal_commitment.json"
 COMMITMENTS = {v["commitment"] for v in json.loads(VECTORS.read_text())}
 LIMIT = 2**53 - 1
-AMOUNT = 2**64 - 1
+AMOUNT = 2**126
+IDENTITY_AMOUNT = 2**256 - 1
 LOT = 10000
 
 
@@ -208,7 +209,7 @@ def identity_problems(v, rail):
     if not (isinstance(v, dict) and set(v) == {"amount", "k", "network", "to", "token", "txid"}):
         return ["identity does not have exactly amount, k, network, to, token, txid"]
     found = []
-    if not is_decimal(v["amount"]):
+    if not (is_str(v["amount"], DECIMAL) and int(v["amount"]) <= IDENTITY_AMOUNT):
         found.append("identity amount is not a decimal string")
     if not is_int(v["k"], 0, LIMIT):
         found.append("identity k is not 0 to 2^53 - 1")

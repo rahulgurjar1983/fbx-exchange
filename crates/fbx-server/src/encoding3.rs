@@ -975,8 +975,8 @@ impl AccountWire {
     fn from_account(a: Account) -> Result<Self, String> {
         Ok(Self {
             funds: FundsWire {
-                btc_available: a.funds.btc_available,
-                btc_reserved: a.funds.btc_reserved,
+                btc_available: small("btc_available", a.funds.btc_available)?,
+                btc_reserved: small("btc_reserved", a.funds.btc_reserved)?,
                 usdt_available: small("usdt_available", a.funds.usdt_available)?,
                 usdt_reserved: small("usdt_reserved", a.funds.usdt_reserved)?,
             },
@@ -994,8 +994,8 @@ impl AccountWire {
             funds: Funds {
                 usdt_available: u128::from(self.funds.usdt_available),
                 usdt_reserved: u128::from(self.funds.usdt_reserved),
-                btc_available: self.funds.btc_available,
-                btc_reserved: self.funds.btc_reserved,
+                btc_available: u128::from(self.funds.btc_available),
+                btc_reserved: u128::from(self.funds.btc_reserved),
             },
             faucet_day: self.faucet_day,
             answers: self

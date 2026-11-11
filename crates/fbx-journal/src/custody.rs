@@ -245,8 +245,8 @@ fn parse_decimal(s: &str) -> Result<u128, JournalError> {
     let value: u128 = s
         .parse()
         .map_err(|e| JournalError::new("not a decimal string", e))?;
-    if value > u128::from(u64::MAX) {
-        return Err(JournalError::new("an amount above 2^64 - 1", s));
+    if value > crate::custody_kinds::AMOUNT_BOUND {
+        return Err(JournalError::new("an amount above 2^126", s));
     }
     Ok(value)
 }
