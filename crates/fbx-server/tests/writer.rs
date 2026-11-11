@@ -2750,7 +2750,7 @@ async fn after_the_upgrade_the_writer_writes_format_2_balances_and_replays_them(
                 asset: Asset::Usdt,
                 available: i128::try_from(funds.usdt_available).expect("in range"),
                 held: 0,
-                reserved: u64::try_from(funds.usdt_reserved).expect("in range"),
+                reserved: funds.usdt_reserved,
                 book: true,
             })
         )],
