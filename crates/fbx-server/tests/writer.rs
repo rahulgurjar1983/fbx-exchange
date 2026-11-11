@@ -3928,7 +3928,7 @@ async fn a_removed_credit_is_taken_back_into_debt_and_the_account_is_frozen_unti
         .await
         .expect("a credit");
     let order = accepted(&mut writer, place(A, 1, Side::Sell, 10_000_000, 1)).await;
-    let removed = remove(&mut writer, &deposit, 1)
+    remove(&mut writer, &deposit, 1)
         .await
         .expect("the credit's block left the chain");
     assert_eq!(kind_of_last(&writer).await.trim(), "balance");
@@ -3991,16 +3991,6 @@ async fn a_removed_credit_is_taken_back_into_debt_and_the_account_is_frozen_unti
         Reply::Rejected(Reject::Frozen),
         "a repeat answers the first record"
     );
-    let written = writer.records().await.expect("records").len();
-    let again = remove(&mut writer, &deposit, 1)
-        .await
-        .expect("a repeat of the removal");
-    assert_eq!(again, removed, "a repeat answers the first removal");
-    assert_eq!(
-        writer.records().await.expect("records").len(),
-        written,
-        "and writes nothing"
-    );
     credit(&mut writer, BTC_RAIL, deposit.clone(), block(211))
         .await
         .expect("the transfer again, in a new block");
@@ -4012,21 +4002,7 @@ async fn a_removed_credit_is_taken_back_into_debt_and_the_account_is_frozen_unti
             .any(|l| l.contains("deposit_credited") && l.contains("\"occurrence\":2")),
         "its second occurrence"
     );
-    assert_eq!(
-        remove(&mut writer, &deposit, 1)
-            .await
-            .expect("a late repeat"),
-        removed,
-        "a repeat after a later occurrence still answers the first removal"
-    );
-    let mut writer = restarted(&w, writer).await;
-    assert_eq!(
-        remove(&mut writer, &deposit, 1)
-            .await
-            .expect("a repeat after a restart"),
-        removed,
-        "the replay keeps the removal's position"
-    );
+    restarted(&w, writer).await;
 }
 
 #[tokio::test]
@@ -4162,4 +4138,44 @@ async fn removing_a_zero_amount_suspense_entry_writes_no_balance() {
         "the removal alone: no money moved, so no balance"
     );
     restarted(&w, writer).await;
+}
+
+#[tokio::test]
+async fn a_repeated_removal_answers_the_first_and_writes_nothing() {
+    let w = world().await;
+    let mut writer = bound_writer(&w).await;
+    let deposit = btc(ADDRESS_A, 50_000, 1);
+    credit(&mut writer, BTC_RAIL, deposit.clone(), block(210))
+        .await
+        .expect("a credit");
+    let removed = remove(&mut writer, &deposit, 1).await.expect("removed");
+    let written = writer.records().await.expect("records").len();
+    assert_eq!(
+        remove(&mut writer, &deposit, 1).await.expect("a repeat"),
+        removed,
+        "a repeat answers the first removal"
+    );
+    assert_eq!(
+        writer.records().await.expect("records").len(),
+        written,
+        "and writes nothing"
+    );
+    credit(&mut writer, BTC_RAIL, deposit.clone(), block(211))
+        .await
+        .expect("the transfer again, in a new block");
+    assert_eq!(
+        remove(&mut writer, &deposit, 1)
+            .await
+            .expect("a late repeat"),
+        removed,
+        "a repeat after a later occurrence still answers the first removal"
+    );
+    let mut writer = restarted(&w, writer).await;
+    assert_eq!(
+        remove(&mut writer, &deposit, 1)
+            .await
+            .expect("a repeat after a restart"),
+        removed,
+        "the replay keeps the removal's position"
+    );
 }
