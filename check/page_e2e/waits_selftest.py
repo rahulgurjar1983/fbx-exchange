@@ -37,6 +37,12 @@ check("only the last 12 requests are listed", "/v1/history?n=9 " not in text and
 check("the page's status line is shown", "status line: wait for your last request's answer" in text)
 check("the fetch hook's state is shown", "__hold=write" in text and "__held=0" in text)
 check("the last 10 console lines are shown, and no older one", "console: line 14" in text and "console: line 5" in text and "console: line 4" not in text)
+old = [{"method": "POST", "path": "/v1/keys", "at": 10.0, "status": None, "done": None, "error": None}] + [
+    {"method": "GET", "path": f"/v1/balance?poll={i}", "at": 20.0 + i, "status": 200, "done": 20.1 + i, "error": None}
+    for i in range(30)
+]
+polled = "\n".join(waits.describe(old, now=50.0, status="", holds={}, console=[]))
+check("an unanswered request older than the latest ones is still listed", "POST /v1/keys sent 40.0 s ago: no answer" in polled)
 check("no request recorded is said plainly", "no request recorded" in "\n".join(waits.describe([], now=1.0, status="", holds={}, console=[])))
 if fails:
     sys.exit(f"{fails} failed")
