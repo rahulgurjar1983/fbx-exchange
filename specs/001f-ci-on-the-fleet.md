@@ -89,7 +89,7 @@ they can push to a branch. A runner user of its own, or a fresh runner per job, 
 
 The fleet's boxes are slower than GitHub's, and three races hidden by speed showed:
 - The Compose stack's PostgreSQL health check passed against the image's first-boot init server
-  (spec 1g, carried here so this pull request's own smoke can pass). `check/pg_ready.py` asks the
+  (carried here so this pull request's own smoke can pass). `check/pg_ready.py` asks the
   server that first answers over TCP for its process id, and fails unless it is the real server's
   (the second ready line in the log), not the init server's. The CI job's own PostgreSQL service
   probes over TCP too.
