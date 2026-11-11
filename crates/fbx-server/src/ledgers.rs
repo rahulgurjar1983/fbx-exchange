@@ -45,6 +45,7 @@ pub(crate) struct Ledgers {
     houses: BTreeMap<(String, String), Position>,
     dispositions: HashMap<Identity, Disposition>,
     debt: BTreeMap<(AccountId, Asset), u128>,
+    removals: HashMap<(Identity, u64), Position>,
 }
 
 /// Who an address on a network belongs to.
@@ -167,6 +168,7 @@ impl Ledgers {
             houses: BTreeMap::new(),
             dispositions: HashMap::new(),
             debt: BTreeMap::new(),
+            removals: HashMap::new(),
         })
     }
 
@@ -320,6 +322,12 @@ impl Ledgers {
         }
     }
 
+    /// The position of the `deposit_removed` already journaled for `identity`'s `occurrence`, if
+    /// any: a repeat answers it and writes nothing (section 4, "once per key").
+    pub(crate) fn removed_at(&self, identity: &Identity, occurrence: u64) -> Option<Position> {
+        self.removals.get(&(identity.clone(), occurrence)).copied()
+    }
+
     /// Checks that `identity`'s disposition of `occurrence` is live and returns its kind and
     /// amount, so `deposit_removed` can reverse it (section 4, "Deposits"). Changes nothing.
     pub(crate) fn removal(
@@ -348,9 +356,13 @@ impl Ledgers {
     pub(crate) fn removed(
         &mut self,
         identity: &Identity,
+        occurrence: u64,
         kind: Kind,
         amount: u128,
+        position: Position,
     ) -> Result<(), WriterError> {
+        self.removals
+            .insert((identity.clone(), occurrence), position);
         let less = i128::try_from(amount)
             .ok()
             .and_then(i128::checked_neg)

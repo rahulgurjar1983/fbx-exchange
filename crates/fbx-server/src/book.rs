@@ -549,6 +549,9 @@ impl Book {
         identity: &Identity,
         occurrence: u64,
     ) -> Result<Position, WriterError> {
+        if let Some(first) = self.custody()?.removed_at(identity, occurrence) {
+            return Ok(first);
+        }
         let (kind, amount) = self.custody()?.removal(identity, occurrence)?;
         let account = match kind {
             Kind::Credited(user, _) => Some(user),
@@ -586,7 +589,7 @@ impl Book {
             .ledgers
             .as_mut()
             .ok_or_else(|| WriterError::unexpected("no custody state"))?;
-        ledgers.removed(identity, kind, amount)?;
+        ledgers.removed(identity, occurrence, kind, amount, position)?;
         if amount == 0 {
             return Ok(position);
         }
