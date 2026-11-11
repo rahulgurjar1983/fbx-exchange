@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use fbx_core::AccountId;
 use fbx_core::engine::Engine;
 use fbx_journal::{
-    AdjustReason, Asset, Block, Credit, Custody, CustodyEvent, Identity, Position,
-    QuarantineReason, Rail, SuspenseReason, ceiling, ledger_of,
+    AdjustReason, Asset, Block, Credit, Custody, CustodyEvent, Identity, Limits, Position,
+    QuarantineReason, Rail, SuspenseReason, ledger_of,
 };
 
 use crate::error::WriterError;
@@ -26,12 +26,13 @@ pub(crate) fn units(identity: &Identity) -> Option<u128> {
 const ADMIT: u128 = 1 << 125;
 
 /// What record format 2 adds to the writer's state (sections 3 and 4): the generation's custody
-/// terms, each asset's house and suspense, the users' holdings per asset, the parts of the
+/// terms and the limits in force, each asset's house and suspense, the users' holdings per asset, the parts of the
 /// conservation equation that no balance shows (the baseline B, the money in I and the
 /// adjustments J), the deposit and house addresses, and every transfer's disposition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Ledgers {
     terms: Custody,
+    limits: Limits,
     house: BTreeMap<Asset, i128>,
     suspense: BTreeMap<Asset, i128>,
     users: BTreeMap<Asset, i128>,
@@ -156,6 +157,7 @@ impl Ledgers {
         }
         let zero = || ASSETS.iter().map(|a| (*a, 0)).collect();
         Ok(Self {
+            limits: *terms.limits(),
             terms,
             house: zero(),
             suspense: zero(),
@@ -220,14 +222,16 @@ impl Ledgers {
             .verify_operators(self.terms.operators())
             .map_err(WriterError::refused)?;
         if self.nonces.contains(nonce) {
-            return Err(WriterError::refused("a house_adjusted nonce used before"));
+            return Err(WriterError::refused(
+                "a nonce a house_adjusted or a limits_changed used before",
+            ));
         }
         let allowed = match reason {
             AdjustReason::Loss => *amount < 0,
             AdjustReason::Gain => *amount > 0,
             AdjustReason::Seed => *amount > 0 && self.terms.rails().is_empty(),
         };
-        if !allowed || amount.unsigned_abs() > ceiling(*asset) {
+        if !allowed || amount.unsigned_abs() > self.ceiling(*asset) {
             return Err(WriterError::refused(
                 "a loss is negative, a gain positive, and a seed positive and only without rails",
             ));
@@ -240,6 +244,37 @@ impl Ledgers {
         self.nonces.insert(*nonce);
         self.flow_by(*asset, amount.unsigned_abs())?;
         Ok(*asset)
+    }
+
+    /// Checks a `limits_changed` against section 4 and the generation's terms, then puts its
+    /// limits in force from the next record on. Nothing changes on a refusal.
+    pub(crate) fn change_limits(&mut self, event: &CustodyEvent) -> Result<(), WriterError> {
+        let CustodyEvent::LimitsChanged { limits, nonce, .. } = event else {
+            return Err(WriterError::refused("not a limits_changed"));
+        };
+        event
+            .verify_operators(self.terms.operators())
+            .map_err(WriterError::refused)?;
+        if self.nonces.contains(nonce) {
+            return Err(WriterError::refused(
+                "a nonce a house_adjusted or a limits_changed used before",
+            ));
+        }
+        limits
+            .check(self.terms.rails())
+            .map_err(WriterError::refused)?;
+        if *limits == self.limits {
+            return Err(WriterError::refused(
+                "a limits_changed equal to the limits in force",
+            ));
+        }
+        self.limits = *limits;
+        self.nonces.insert(*nonce);
+        Ok(())
+    }
+
+    fn ceiling(&self, asset: Asset) -> u128 {
+        self.limits.get(asset).ceiling
     }
 
     /// Checks section 4's equation for every asset: U + S + H + F = B + I - O + J. No
@@ -660,7 +695,7 @@ impl Ledgers {
     }
 
     /// Why an arrived transfer of `amount` of `asset` is quarantined, if it is: above the
-    /// asset's ceiling (an amount past 2^126 counts as above it), or else past the gross-flow
+    /// asset's ceiling in force (an amount past 2^126 counts as above it), or else past the gross-flow
     /// cap (section 3, "Quarantine").
     pub(crate) fn quarantine(
         &self,
@@ -668,7 +703,7 @@ impl Ledgers {
         amount: Option<u128>,
     ) -> Option<QuarantineReason> {
         match amount {
-            Some(a) if a <= ceiling(asset) => {
+            Some(a) if a <= self.ceiling(asset) => {
                 let g = self.flow.get(&asset).copied().unwrap_or(0);
                 (g.saturating_add(a) > ADMIT).then_some(QuarantineReason::OverFlow)
             }

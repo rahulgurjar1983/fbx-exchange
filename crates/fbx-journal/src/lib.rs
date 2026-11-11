@@ -15,11 +15,11 @@ mod walk;
 
 pub use chain::Chain;
 pub use commitment::{BOOK_BYTES, Commitment, SEAL_TAG, SealedOrder, SealedState};
-pub use custody::{Custody, FORMAT_2_RAILS, OperatorKey, Rail};
+pub use custody::{AssetLimits, Custody, FORMAT_2_RAILS, Limits, OperatorKey, Rail, hard_maximum};
 pub use custody_kinds::{
     AMOUNT_BOUND, AdjustReason, AttemptKind, Block, BroadcastResult, CustodyBalance, CustodyEvent,
     Feed, FinalOut, Identity, Ledger, OperatorSignature, ProofAttempt, QuarantineReason,
-    RailHeight, Spender, SuspenseReason, ceiling, is_ledger, ledger_id, ledger_of,
+    RailHeight, Spender, SuspenseReason, is_ledger, ledger_id, ledger_of,
 };
 pub use error::{CommitError, JournalError};
 pub use hash::{Checkpoint, RecordHash};

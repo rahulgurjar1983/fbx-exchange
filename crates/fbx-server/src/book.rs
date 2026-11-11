@@ -385,6 +385,24 @@ impl Book {
         Ok(())
     }
 
+    /// Writes `limits_changed` alone in its transaction, once both operators' signatures, its
+    /// nonce and its limits pass (record format 2, section 4).
+    pub(crate) fn change_limits(
+        &mut self,
+        tx: &mut Tx,
+        event: CustodyEvent,
+    ) -> Result<(), WriterError> {
+        let mut next = self
+            .ledgers
+            .clone()
+            .ok_or_else(|| WriterError::refused("a limits_changed before record format 2"))?;
+        next.change_limits(&event)?;
+        tx.push(None, Body::Custody(event))
+            .map_err(WriterError::refused)?;
+        self.ledgers = Some(next);
+        Ok(())
+    }
+
     /// The answer and record of a client order id already used.
     pub(crate) fn cached(&self, account: AccountId, client_id: u64) -> Option<(Answer, Position)> {
         let answer = self.engine.remembered(account, client_id)?.clone();
