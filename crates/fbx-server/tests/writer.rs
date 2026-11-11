@@ -3897,10 +3897,25 @@ async fn lines(w: &Writer) -> Vec<String> {
         .collect()
 }
 
-fn holds(lines: &[String], account: AccountId, asset: &str, available: &str) -> bool {
-    let id = format!("\"account\":\"{:032x}\"", account.get());
-    let body = format!("\"asset\":\"{asset}\",\"available\":\"{available}\"");
-    lines.iter().any(|l| l.contains(&id) && l.contains(&body))
+fn last_balance(lines: &[String], account: AccountId, asset: &str) -> (String, String) {
+    let id = format!("{:032x}", account.get());
+    lines
+        .iter()
+        .rev()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).expect("json"))
+        .find(|v| {
+            v["kind"] == "balance" && v["account"] == id.as_str() && v["body"]["asset"] == asset
+        })
+        .map(|v| {
+            (
+                v["body"]["available"]
+                    .as_str()
+                    .expect("available")
+                    .to_owned(),
+                v["body"]["reserved"].as_str().expect("reserved").to_owned(),
+            )
+        })
+        .expect("a balance")
 }
 
 #[tokio::test]
@@ -3919,9 +3934,17 @@ async fn a_removed_credit_is_taken_back_into_debt_and_the_account_is_frozen_unti
     assert_eq!(kind_of_last(&writer).await.trim(), "balance");
     let funds = writer.engine().funds(A);
     assert_eq!((funds.btc_available, funds.btc_reserved), (0, 10_000));
-    assert!(
-        holds(&lines(&writer).await, A, "BTC", "-10000"),
+    let written = lines(&writer).await;
+    assert_eq!(
+        last_balance(&written, A, "BTC"),
+        ("-10000".to_owned(), "10000".to_owned()),
         "the balance shows the debt"
+    );
+    let removal = &written[written.len() - 2];
+    assert!(
+        removal.contains("deposit_removed")
+            && removal.contains(&format!("\"account\":\"{:032x}\"", A.get())),
+        "the removal names the account the money is taken from: {removal}"
     );
     assert_eq!(
         handle(&mut writer, place(A, 2, Side::Sell, 10_000_000, 1)).await,
@@ -3953,7 +3976,11 @@ async fn a_removed_credit_is_taken_back_into_debt_and_the_account_is_frozen_unti
         (0, 0),
         "the release paid the debt"
     );
-    assert!(holds(&lines(&writer).await, A, "BTC", "0"));
+    assert_eq!(
+        last_balance(&lines(&writer).await, A, "BTC"),
+        ("0".to_owned(), "0".to_owned()),
+        "the release paid the debt"
+    );
     assert_eq!(
         handle(&mut writer, place(A, 3, Side::Sell, 10_000_000, 1)).await,
         Reply::Rejected(Reject::Funds),
@@ -4031,17 +4058,88 @@ async fn removing_suspense_house_foreign_and_quarantined_entries_reverses_only_w
             "{name}: the removal, and a balance only where money moved"
         );
         if let Some(ledger) = balance {
-            assert!(
-                holds(
-                    &lines(&writer).await,
-                    ledger_id(ledger, Asset::Btc),
-                    "BTC",
-                    "0"
-                ),
+            assert_eq!(
+                last_balance(&lines(&writer).await, ledger_id(ledger, Asset::Btc), "BTC").0,
+                "0",
                 "{name}: the ledger is back to 0"
             );
         }
     }
     assert_eq!(writer.engine().funds(A), funds, "no user money moved");
+    restarted(&w, writer).await;
+}
+
+#[tokio::test]
+async fn a_debt_is_paid_in_part_by_a_cut_and_in_full_by_a_deposit_and_the_freeze_survives_a_restart()
+ {
+    let w = world().await;
+    let mut writer = bound_writer(&w).await;
+    let first = btc(ADDRESS_A, 50_000, 1);
+    credit(&mut writer, BTC_RAIL, first.clone(), block(210))
+        .await
+        .expect("a credit");
+    let order = accepted(&mut writer, place(A, 1, Side::Sell, 10_000_000, 3)).await;
+    remove(&mut writer, &first, 1).await.expect("removed");
+    assert_eq!(
+        last_balance(&lines(&writer).await, A, "BTC"),
+        ("-30000".to_owned(), "30000".to_owned())
+    );
+    let cut = handle(
+        &mut writer,
+        Request::Modify {
+            account: A,
+            order,
+            price: Price::new(10_000_000),
+            lots: Lots::new(1),
+            expected: Lots::new(3),
+        },
+    )
+    .await;
+    assert!(
+        matches!(cut, Reply::Modified { .. }),
+        "a cut passes while the account owes: {cut:?}"
+    );
+    assert_eq!(
+        last_balance(&lines(&writer).await, A, "BTC"),
+        ("-10000".to_owned(), "10000".to_owned()),
+        "the cut's release paid part of the debt"
+    );
+    let mut writer = restarted(&w, writer).await;
+    assert_eq!(
+        handle(&mut writer, place(A, 2, Side::Sell, 10_000_000, 1)).await,
+        Reply::Rejected(Reject::Frozen),
+        "the replay keeps the freeze"
+    );
+    credit(&mut writer, BTC_RAIL, btc(ADDRESS_A, 10_000, 2), block(211))
+        .await
+        .expect("a deposit");
+    assert_eq!(
+        last_balance(&lines(&writer).await, A, "BTC"),
+        ("0".to_owned(), "10000".to_owned()),
+        "the deposit paid the rest"
+    );
+    assert_eq!(
+        handle(&mut writer, place(A, 3, Side::Sell, 10_000_000, 1)).await,
+        Reply::Rejected(Reject::Funds),
+        "paid up, the account is no longer frozen"
+    );
+    restarted(&w, writer).await;
+}
+
+#[tokio::test]
+async fn removing_a_zero_amount_suspense_entry_writes_no_balance() {
+    let w = world().await;
+    let mut writer = bound_writer(&w).await;
+    let nothing = btc(NOBODY, 0, 1);
+    credit(&mut writer, BTC_RAIL, nothing.clone(), block(210))
+        .await
+        .expect("a zero transfer to an unassigned address");
+    let before = writer.records().await.expect("records").len();
+    remove(&mut writer, &nothing, 1).await.expect("removed");
+    assert_eq!(
+        writer.records().await.expect("records").len(),
+        before + 1,
+        "the removal alone: no money moved, so no balance"
+    );
     restarted(&w, writer).await;
 }
