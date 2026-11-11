@@ -225,6 +225,38 @@ fn a_format_upgrade_that_breaks_section_1_or_2_is_refused() {
             }),
         ),
         (
+            "with an account",
+            planted(up, |v| {
+                v["account"] = "00000000000000000000000000000011".into();
+            }),
+        ),
+        (
+            "not chained from its parent",
+            planted(up, |v| v["prev"] = "0".repeat(64).into()),
+        ),
+        (
+            "in its parent's generation",
+            planted(up, |v| v["gen"] = v["body"]["parent_gen"].clone()),
+        ),
+        (
+            "not the record after its parent",
+            planted(up, |v| v["seq"] = 4.into()),
+        ),
+    ];
+    for (what, line) in cases {
+        assert!(
+            Record::parse_line(&line).is_err(),
+            "an upgrade {what} is taken"
+        );
+    }
+}
+
+#[test]
+fn a_format_upgrade_whose_limits_break_section_2_is_refused() {
+    let j = journals();
+    let up = &j[0][2].line;
+    let cases: Vec<(&str, String)> = vec![
+        (
             "without limits",
             planted(up, |v| {
                 v["body"].as_object_mut().expect("a body").remove("limits");
@@ -259,24 +291,6 @@ fn a_format_upgrade_that_breaks_section_1_or_2_is_refused() {
         (
             "with a day for TRX",
             planted(up, |v| v["body"]["limits"]["TRX"]["day"] = "0".into()),
-        ),
-        (
-            "with an account",
-            planted(up, |v| {
-                v["account"] = "00000000000000000000000000000011".into();
-            }),
-        ),
-        (
-            "not chained from its parent",
-            planted(up, |v| v["prev"] = "0".repeat(64).into()),
-        ),
-        (
-            "in its parent's generation",
-            planted(up, |v| v["gen"] = v["body"]["parent_gen"].clone()),
-        ),
-        (
-            "not the record after its parent",
-            planted(up, |v| v["seq"] = 4.into()),
         ),
     ];
     for (what, line) in cases {

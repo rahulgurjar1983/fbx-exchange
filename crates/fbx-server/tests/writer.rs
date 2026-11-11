@@ -2232,7 +2232,7 @@ async fn twin_script(w: &World, twin: &World) -> (Writer, Position, Vec<u8>) {
 async fn a_twins_unchanged_snapshot_object_restores_at_the_head() {
     let w = world().await;
     let twin = world().await;
-    let (first, _, real) = twin_script(&w, &twin).await;
+    let (first, _, real) = Box::pin(twin_script(&w, &twin)).await;
     assert_eq!(
         cbor_bytes(&cbor(&real)),
         real,
@@ -2259,7 +2259,7 @@ async fn a_twins_unchanged_snapshot_object_restores_at_the_head() {
 async fn a_snapshot_object_that_is_not_the_bytes_named_is_passed_over_and_the_older_used() {
     let w = world().await;
     let twin = world().await;
-    let (first, at, real) = twin_script(&w, &twin).await;
+    let (first, at, real) = Box::pin(twin_script(&w, &twin)).await;
     let before = first.engine().clone();
     drop(first);
     tokio::time::sleep(PAST_LEASE).await;
@@ -4521,12 +4521,30 @@ async fn a_lowered_ceiling_holds_arrivals_and_adjustments_from_its_record_on_and
     restarted(&w, writer).await;
 }
 
+fn signed_over_the_house_tag(limits: Limits, nonce: u128) -> CustodyEvent {
+    let message = limits_signed_by(&operators(), limits, nonce)
+        .signed_message()
+        .expect("a limits_changed");
+    let body = &message[b"fbx-limits-changed-v1".len()..];
+    let wrong = [b"fbx-house-adjusted-v1".as_slice(), body].concat();
+    let mut signatures = operators().map(|k| OperatorSignature {
+        operator: operator_key(&k),
+        signature: k.sign(&wrong).to_bytes(),
+    });
+    signatures.sort_by_key(|s| s.operator);
+    CustodyEvent::LimitsChanged {
+        limits,
+        nonce,
+        operators: signatures,
+    }
+}
+
 #[tokio::test]
 async fn a_limits_change_needs_both_keys_a_fresh_nonce_of_either_signed_kind_and_a_valid_new_map() {
     let w = world().await;
     let mut writer = usdt_writer(&w).await;
     let stranger = signing_key(&"7".repeat(64));
-    let [first, second] = operators();
+    let [first, _] = operators();
     let lowered = usdt_limits(MILLION_USDT, 0);
     let other_map = match limits_signed_by(&operators(), lowered, 40) {
         CustodyEvent::LimitsChanged {
@@ -4538,23 +4556,7 @@ async fn a_limits_change_needs_both_keys_a_fresh_nonce_of_either_signed_kind_and
         },
         other => panic!("{other:?}"),
     };
-    let house_tagged = {
-        let message = limits_signed_by(&operators(), lowered, 41)
-            .signed_message()
-            .expect("a limits_changed");
-        let body = &message[b"fbx-limits-changed-v1".len()..];
-        let wrong = [b"fbx-house-adjusted-v1".as_slice(), body].concat();
-        let mut signatures = [&first, &second].map(|k| OperatorSignature {
-            operator: operator_key(k),
-            signature: k.sign(&wrong).to_bytes(),
-        });
-        signatures.sort_by_key(|s| s.operator);
-        CustodyEvent::LimitsChanged {
-            limits: lowered,
-            nonce: 41,
-            operators: signatures,
-        }
-    };
+    let house_tagged = signed_over_the_house_tag(lowered, 41);
     adjust(
         &mut writer,
         adjustment(Asset::Usdt, 5, AdjustReason::Gain, 7),
