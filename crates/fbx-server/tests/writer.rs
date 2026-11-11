@@ -4180,6 +4180,8 @@ async fn a_repeated_removal_answers_the_first_and_writes_nothing() {
     );
 }
 
+const ADDRESS_ETH_NOBODY: &str = "0x9965507D1a55bcC2695C58ba16FB37d819B0A4dc";
+
 async fn credit_out(
     w: &mut Writer,
     identity: &Identity,
@@ -4239,21 +4241,51 @@ async fn a_suspense_entry_credited_out_pays_the_accounts_debt_first_and_its_remo
         ),
         "the debt is paid, so the account is not frozen"
     );
+    let count = lines(&writer).await.len();
+    let mut writer = restarted(&w, writer).await;
     assert_eq!(
         credit_out(&mut writer, &entry, 1, A)
             .await
-            .expect("a repeat"),
+            .expect("a repeat after a restart"),
         first,
         "a repeat answers the first record"
     );
+    assert_eq!(lines(&writer).await.len(), count, "a repeat writes nothing");
     remove(&mut writer, &entry, 1)
         .await
         .expect("the entry's block left the chain");
     let written = lines(&writer).await;
+    let removal = serde_json::from_str::<serde_json::Value>(&written[count]).expect("json");
+    assert_eq!(removal["kind"], "deposit_removed");
+    assert_eq!(
+        removal["account"],
+        format!("{:032x}", A.get()).as_str(),
+        "the removal names the account the entry was credited to"
+    );
+    assert_eq!(
+        written.len(),
+        count + 2,
+        "one record and A's balance; suspense does not move"
+    );
     assert_eq!(
         last_balance(&written, A, "BTC"),
         ("-70000".to_owned(), "70000".to_owned()),
         "the credited-out entry is taken back from A, into debt"
+    );
+    let gone = btc(NOBODY, 20_000, 3);
+    credit(&mut writer, BTC_RAIL, gone.clone(), block(212))
+        .await
+        .expect("a suspense entry");
+    remove(&mut writer, &gone, 1).await.expect("removed");
+    let count = lines(&writer).await.len();
+    let refused = credit_out(&mut writer, &gone, 1, A)
+        .await
+        .expect_err("a removed entry is never credited out");
+    assert!(refused.is_refused(), "{refused:?}");
+    assert_eq!(
+        lines(&writer).await.len(),
+        count,
+        "a refusal writes nothing"
     );
     restarted(&w, writer).await;
 }
@@ -4294,6 +4326,17 @@ async fn a_wrong_asset_goes_to_its_tokens_suspense_and_neither_it_nor_a_gas_entr
         .await
         .expect_err("a wrong_asset entry is never credited out");
     assert!(refused.is_refused(), "{refused:?}");
+    let count = lines(&writer).await.len();
+    let elsewhere = transfer(ADDRESS_ETH_NOBODY, two_eth, 4, None, "ethereum-anvil");
+    let refused = credit(&mut writer, USDT_RAIL, elsewhere, block(213))
+        .await
+        .expect_err("another rail's asset to an address that is not a deposit address");
+    assert!(refused.is_refused(), "{refused:?}");
+    assert_eq!(
+        lines(&writer).await.len(),
+        count,
+        "a refusal writes nothing"
+    );
     let huge = transfer(usdt_address, 10u128.pow(27) + 1, 2, None, "ethereum-anvil");
     credit(&mut writer, USDT_RAIL, huge, block(211))
         .await
@@ -4305,13 +4348,7 @@ async fn a_wrong_asset_goes_to_its_tokens_suspense_and_neither_it_nor_a_gas_entr
             && last.contains("\"asset\":\"ETH\""),
         "{last}"
     );
-    let gas = transfer(
-        "0x9965507D1a55bcC2695C58ba16FB37d819B0A4dc",
-        two_eth,
-        3,
-        None,
-        "ethereum-anvil",
-    );
+    let gas = transfer(ADDRESS_ETH_NOBODY, two_eth, 3, None, "ethereum-anvil");
     credit(&mut writer, ETH_RAIL, gas.clone(), block(212))
         .await
         .expect("ETH to an address of nobody's");
