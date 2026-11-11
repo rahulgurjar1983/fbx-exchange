@@ -587,6 +587,9 @@ impl Book {
             .as_mut()
             .ok_or_else(|| WriterError::unexpected("no custody state"))?;
         ledgers.removed(identity, kind, amount)?;
+        if amount == 0 {
+            return Ok(position);
+        }
         match kind {
             Kind::Suspense(_, asset) => {
                 tx.push(
