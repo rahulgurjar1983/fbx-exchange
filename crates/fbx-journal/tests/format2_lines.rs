@@ -263,10 +263,6 @@ fn scalar_breaches() -> Vec<(&'static str, String)> {
             set(27, "/body/fee", json!("1")),
         ),
         (
-            "an amount above 2^64 - 1",
-            set(27, "/body/amount", json!("18446744073709551616")),
-        ),
-        (
             "an amount with a leading zero",
             set(27, "/body/amount", json!("030000")),
         ),
@@ -381,10 +377,6 @@ fn signed_and_balance_breaches() -> Vec<(&'static str, String)> {
         (
             "a signed decimal \"-01\"",
             set(10, "/body/available", json!("-01")),
-        ),
-        (
-            "a signed decimal below -(2^64 - 1)",
-            set(10, "/body/available", json!("-18446744073709551616")),
         ),
         (
             "a user balance naming ETH",
@@ -744,6 +736,87 @@ fn values_at_the_edges_of_section_4s_grammars_are_taken_and_re_encode() {
     for (name, line) in edges() {
         let record = Record::parse_line(&line).unwrap_or_else(|e| panic!("{name} refused: {e}"));
         assert_eq!(record.to_line().expect("encodes"), line, "{name}");
+    }
+}
+
+#[test]
+fn amounts_reach_2_126_and_identity_amounts_2_256_minus_1_and_no_further() {
+    for (name, line) in [
+        (
+            "an amount of 2^126",
+            set(
+                27,
+                "/body/amount",
+                json!("85070591730234615865843651857942052864"),
+            ),
+        ),
+        (
+            "a signed available of -2^126",
+            set(
+                10,
+                "/body/available",
+                json!("-85070591730234615865843651857942052864"),
+            ),
+        ),
+        (
+            "a held of 2^126",
+            set(
+                10,
+                "/body/held",
+                json!("85070591730234615865843651857942052864"),
+            ),
+        ),
+        (
+            "an identity amount of 2^256 - 1",
+            set(
+                15,
+                "/body/identity/amount",
+                json!(
+                    "115792089237316195423570985008687907853269984665640564039457584007913129639935"
+                ),
+            ),
+        ),
+    ] {
+        let record = Record::parse_line(&line).unwrap_or_else(|e| panic!("{name} refused: {e}"));
+        assert_eq!(record.to_line().expect("encodes"), line, "{name}");
+    }
+    for (name, line) in [
+        (
+            "an amount above 2^126",
+            set(
+                27,
+                "/body/amount",
+                json!("85070591730234615865843651857942052865"),
+            ),
+        ),
+        (
+            "a signed available below -2^126",
+            set(
+                10,
+                "/body/available",
+                json!("-85070591730234615865843651857942052865"),
+            ),
+        ),
+        (
+            "a held above 2^126",
+            set(
+                10,
+                "/body/held",
+                json!("85070591730234615865843651857942052865"),
+            ),
+        ),
+        (
+            "an identity amount of 2^256",
+            set(
+                15,
+                "/body/identity/amount",
+                json!(
+                    "115792089237316195423570985008687907853269984665640564039457584007913129639936"
+                ),
+            ),
+        ),
+    ] {
+        assert!(Record::parse_line(&line).is_err(), "{name} taken");
     }
 }
 

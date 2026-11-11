@@ -45,6 +45,24 @@ def carried_account_problems():
     return found
 
 
+def amount_bound_problems():
+    sys.path.insert(0, str(HERE))
+    import journal_lines as jl
+    found = []
+    top, past = str(2**126), str(2**126 + 1)
+    for available, held, want in [(top, "0", True), (past, "0", False), ("-" + top, "0", True), ("-" + past, "0", False), ("0", top, True), ("0", past, False)]:
+        balance = {"account": "00" * 16, "body": {"asset": "USDT", "available": available, "book": None, "held": held, "reserved": "0"}}
+        checks, typed = jl.balance_checks(balance, 2)
+        if (typed and all(checks.values())) != want:
+            found.append(f"a format-2 balance with available {available} and held {held} is {'refused' if want else 'taken'}")
+    for amount, want in [(str(2**256 - 1), True), (str(2**256), False)]:
+        identity = {"amount": amount, "k": 0, "network": "ethereum-anvil", "to": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8", "token": None, "txid": "ab" * 32}
+        taken = "identity amount is not a decimal string" not in jl.identity_problems(identity, None)
+        if taken != want:
+            found.append(f"an identity amount of {amount} is {'refused' if want else 'taken'}")
+    return found
+
+
 def canonical(v):
     return json.dumps(v, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
@@ -493,7 +511,7 @@ def main():
     fmt1 = json.loads(LINES.read_text())
     rejected = [i for i, item in enumerate(fmt1) if json.loads(item["line"])["kind"] == "order_rejected"][0]
     fails = 0
-    for problem in ed25519_problems() + carried_account_problems():
+    for problem in ed25519_problems() + carried_account_problems() + amount_bound_problems():
         fails += 1
         print(f"FAIL {problem}")
     with tempfile.TemporaryDirectory() as tmp:

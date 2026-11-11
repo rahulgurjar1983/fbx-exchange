@@ -581,7 +581,7 @@ mod tests {
                 .get_mut(&AccountId::new(7))
                 .expect("the account")
                 .funds;
-            let beyond = u128::from(u64::MAX).saturating_add(1);
+            let beyond = (1 << 125) + 1;
             if reserved {
                 funds.usdt_reserved = beyond;
             } else {
@@ -603,16 +603,17 @@ mod tests {
             .get_mut(&AccountId::new(7))
             .expect("the account")
             .funds;
-        funds.usdt_available = u128::from(u64::MAX);
+        funds.usdt_available = 1 << 125;
         funds.usdt_reserved = 1;
         let big = Engine::from_state(EngineConfig::spec1(), state);
         let refused =
-            Ledgers::start(terms(), &big).expect_err("available plus reserved beyond 2^64 - 1");
+            Ledgers::start(terms(), &big).expect_err("available plus reserved past 2^125");
         assert!(refused.is_refused(), "{refused:?}");
     }
 
     #[test]
-    fn a_baseline_past_2_63_stops_format_2_from_starting_so_its_gross_flow_starts_within_the_cap() {
+    fn a_baseline_past_2_125_stops_format_2_from_starting_so_its_gross_flow_starts_within_the_cap()
+    {
         let (engine, _) = started();
         let mut state = engine.state();
         state
@@ -620,9 +621,17 @@ mod tests {
             .get_mut(&AccountId::new(7))
             .expect("the account")
             .funds
-            .usdt_available = (1 << 63) + 1;
+            .usdt_available = 1 << 125;
+        let at = Engine::from_state(EngineConfig::spec1(), state.clone());
+        Ledgers::start(terms(), &at).expect("a baseline of exactly 2^125");
+        state
+            .accounts
+            .get_mut(&AccountId::new(7))
+            .expect("the account")
+            .funds
+            .usdt_available = (1 << 125) + 1;
         let big = Engine::from_state(EngineConfig::spec1(), state);
-        let refused = Ledgers::start(terms(), &big).expect_err("a baseline past 2^63");
+        let refused = Ledgers::start(terms(), &big).expect_err("a baseline past 2^125");
         assert!(refused.is_refused(), "{refused:?}");
         let (engine, _) = started();
         let mut state = engine.state();
@@ -631,11 +640,11 @@ mod tests {
             .get_mut(&AccountId::new(7))
             .expect("the account")
             .funds
-            .usdt_available = 1 << 62;
-        state.fee_account = (1 << 62) + 1;
+            .usdt_available = 1 << 124;
+        state.fee_account = (1 << 124) + 1;
         let summed = Engine::from_state(EngineConfig::spec1(), state);
         let refused = Ledgers::start(terms(), &summed)
-            .expect_err("an account and the fees past 2^63 together");
+            .expect_err("an account and the fees past 2^125 together");
         assert!(refused.is_refused(), "{refused:?}");
     }
 
