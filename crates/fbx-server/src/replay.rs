@@ -4,7 +4,7 @@ use fbx_budget::{Op, REPLAY_CHUNK, Threshold};
 use fbx_core::engine::{Fills, Place, QueuedRequest};
 use fbx_core::{AccountId, OrderId, Price};
 use fbx_io::JournalDb;
-use fbx_journal::{Body, Chain, Generation, Record, RecordedOutcome};
+use fbx_journal::{Body, Chain, CustodyEvent, Generation, Record, RecordedOutcome};
 
 use crate::book::{Book, Tx};
 use crate::error::WriterError;
@@ -71,6 +71,10 @@ pub(crate) async fn replay(
     let listed = chain.append(first.time, None, Body::BookListed)?;
     same(records, 0, &[launch, listed])?;
     let mut book = Book::new();
+    if let Some(terms) = custody {
+        book.start_custody(terms.clone())
+            .map_err(|e| WriterError::replay(first.position, e))?;
+    }
     book.launched(first.time);
     let used = BTreeSet::from([first.position.generation()]);
     replay_after(
@@ -131,6 +135,8 @@ pub(crate) async fn replay_after(
             }
         })?;
         same(records, i, &tx.records)?;
+        book.conserved()
+            .map_err(|e| WriterError::replay(r.position, e))?;
         used.extend(tx.records.iter().map(|w| w.position.generation()));
         i = i.saturating_add(tx.records.len());
         in_chunk = in_chunk.saturating_add(tx.records.len());
@@ -185,10 +191,14 @@ fn start_again(book: &mut Book, chain: &Chain, r: &Record) -> Result<Tx, WriterE
         ),
         Body::FormatUpgrade {
             parent, custody, ..
-        } => (
-            *parent,
-            chain.upgrade(r.position.generation(), r.time, custody.clone()),
-        ),
+        } => {
+            book.start_custody(custody.clone())
+                .map_err(|e| WriterError::replay(r.position, e))?;
+            (
+                *parent,
+                chain.upgrade(r.position.generation(), r.time, custody.clone()),
+            )
+        }
         _ => return Err(WriterError::unexpected("not a generation's first record")),
     };
     if parent != chain.head() {
@@ -247,6 +257,10 @@ fn again(book: &mut Book, chain: &Chain, r: &Record, rest: &[Record]) -> Result<
         }
         Body::ClockSample { .. } => {
             tx.push(r.account, r.body.clone())?;
+        }
+        Body::Custody(event @ CustodyEvent::HouseAdjusted { .. }) => {
+            book.adjust_house(&mut tx, event.clone())
+                .map_err(|e| WriterError::replay(r.position, e))?;
         }
         Body::SealSkipped { scheduled, reason } => {
             book.check_scheduled(*scheduled)
@@ -530,7 +544,7 @@ mod tests {
             }],
             [
                 OperatorKey::from_bytes([1; 32]),
-                OperatorKey::from_bytes([2; 32]),
+                OperatorKey::from_bytes([3; 32]),
             ],
         )
         .expect("custody terms");

@@ -133,6 +133,10 @@ def is_operator_key(v):
     return is_str(v, HEX64)
 
 
+def is_point(v):
+    return is_operator_key(v) and ed25519_rfc8032.point_decompress(bytes.fromhex(v)) is not None
+
+
 def is_operator_keys(v):
     return isinstance(v, list) and len(v) == 2 and all(is_operator_key(k) for k in v) and v[0] < v[1]
 
@@ -952,6 +956,7 @@ def upgrade_checks(j, record, body, fmt):
     problems = rails_problems(body["rails"])
     checks[f"format_upgrade's rails are format 2's ({'; '.join(problems) or 'ok'})"] = not problems
     checks["format_upgrade carries two operator keys, 64 hex, sorted, distinct"] = is_operator_keys(body["operators"])
+    checks["each of format_upgrade's operator keys is an Ed25519 point's canonical encoding (RFC 8032)"] = is_operator_keys(body["operators"]) and all(is_point(k) for k in body["operators"])
     return checks
 
 
@@ -1007,6 +1012,7 @@ def journal_checks(j, record, item):
             problems = rails_problems(body.get("rails"))
             checks[f"a format-2 launch's rails are format 2's ({'; '.join(problems) or 'ok'})"] = not problems
             checks["a format-2 launch carries two operator keys, 64 hex, sorted, distinct"] = is_operator_keys(body.get("operators"))
+            checks["each of a format-2 launch's operator keys is an Ed25519 point's canonical encoding (RFC 8032)"] = is_operator_keys(body.get("operators")) and all(is_point(k) for k in body["operators"])
     if kind == "format_upgrade":
         checks.update(upgrade_checks(j, record, body, fmt))
     if kind == "book_listed":

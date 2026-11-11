@@ -6,11 +6,13 @@ use fbx_core::engine::{
 };
 use fbx_core::{AccountId, BatchId, OrderId, Outcome, Price, Seq, Side, curves};
 use fbx_journal::{
-    Asset, BOOK, Body, Chain, Commitment, Credit, CustodyBalance, Position, Record, RecordFormat,
-    RecordedOutcome, SealedOrder, SealedState, SkipReason, UtcMicros,
+    Asset, BOOK, Body, Chain, Commitment, Credit, Custody, CustodyBalance, CustodyEvent, Ledger,
+    Position, Record, RecordFormat, RecordedOutcome, SealedOrder, SealedState, SkipReason,
+    UtcMicros, ledger_id,
 };
 
 use crate::error::WriterError;
+use crate::ledgers::Ledgers;
 use crate::writer::{RULE_VERSION, Request};
 
 /// The final answer to a request that waited for an outcome (spec 1 rule 4).
@@ -161,6 +163,8 @@ pub(crate) struct Book {
     pub(crate) last_scheduled: Option<UtcMicros>,
     pub(crate) recovered_at: Option<UtcMicros>,
     pub(crate) launched_at: Option<UtcMicros>,
+    /// Record format 2's custody state, from the format-2 launch or the upgrade on.
+    pub(crate) ledgers: Option<Ledgers>,
 }
 
 impl Book {
@@ -175,7 +179,42 @@ impl Book {
             last_scheduled: None,
             recovered_at: None,
             launched_at: None,
+            ledgers: None,
         }
+    }
+
+    /// Starts record format 2's custody state at a format-2 launch or an upgrade.
+    pub(crate) fn start_custody(&mut self, terms: Custody) -> Result<(), WriterError> {
+        self.ledgers = Some(Ledgers::start(terms, &self.engine)?);
+        Ok(())
+    }
+
+    /// Checks section 4's conservation equation under record format 2.
+    pub(crate) fn conserved(&self) -> Result<(), WriterError> {
+        self.ledgers
+            .as_ref()
+            .map_or(Ok(()), |l| l.conserved(self.engine.fee_account()))
+    }
+
+    /// Writes a `house_adjusted` and the house's balance (record format 2, section 4). A
+    /// refusal changes nothing and writes nothing.
+    pub(crate) fn adjust_house(
+        &mut self,
+        tx: &mut Tx,
+        event: CustodyEvent,
+    ) -> Result<(), WriterError> {
+        let mut next = self
+            .ledgers
+            .clone()
+            .ok_or_else(|| WriterError::refused("a house_adjusted before record format 2"))?;
+        let asset = next.adjust(&event)?;
+        let house = Some(ledger_id(Ledger::House, asset));
+        tx.push(house, Body::Custody(event))
+            .map_err(WriterError::refused)?;
+        tx.push(house, house_balance(asset, next.house(asset)))
+            .map_err(WriterError::refused)?;
+        self.ledgers = Some(next);
+        Ok(())
     }
 
     /// The answer and record of a client order id already used.
@@ -259,7 +298,7 @@ impl Book {
     /// cancel-all's immediate cancellations do not (record format 1, section 6). Under record
     /// format 2 each is that format's balance, with `held` (record format 2, section 2).
     fn balances(
-        &self,
+        &mut self,
         before: &BTreeMap<AccountId, Funds>,
         tx: &mut Tx,
         book: bool,
@@ -281,10 +320,28 @@ impl Book {
                     new.usdt_reserved,
                 ),
             ];
-            for (asset, moved, available, reserved) in changed {
+            let held = [
+                (
+                    u128::from(old.btc_available).saturating_add(u128::from(old.btc_reserved)),
+                    u128::from(new.btc_available).saturating_add(u128::from(new.btc_reserved)),
+                ),
+                (
+                    old.usdt_available.saturating_add(old.usdt_reserved),
+                    new.usdt_available.saturating_add(new.usdt_reserved),
+                ),
+            ];
+            for ((asset, moved, available, reserved), (was, is)) in changed.into_iter().zip(held) {
                 if moved {
                     let body = balance(tx.chain.format(), asset, available, reserved, book)?;
                     tx.push(Some(*account), body)?;
+                    if let Some(ledgers) = self.ledgers.as_mut() {
+                        let by = i128::try_from(is)
+                            .ok()
+                            .zip(i128::try_from(was).ok())
+                            .and_then(|(is, was)| is.checked_sub(was))
+                            .ok_or_else(|| WriterError::unexpected("a balance out of range"))?;
+                        ledgers.moved(asset, by)?;
+                    }
                 }
             }
         }
@@ -367,7 +424,24 @@ impl Book {
         }
     }
 
+    /// Credits the day's test assets. Under record format 2 they come from the houses: a
+    /// claim the houses cannot cover is answered `faucet_empty`, asks the engine nothing and
+    /// writes nothing, and a credit writes the houses' balances after the claimant's (record
+    /// format 2, section 3).
     fn faucet(&mut self, tx: &mut Tx, account: AccountId, day: u32) -> Result<Answer, WriterError> {
+        let credits = vec![
+            Credit {
+                asset: Asset::Btc,
+                amount: BTC_FAUCET_SATS,
+            },
+            Credit {
+                asset: Asset::Usdt,
+                amount: u64::try_from(USDT_FAUCET_MICROS).map_err(WriterError::unexpected)?,
+            },
+        ];
+        if self.ledgers.as_ref().is_some_and(|l| !l.covers(&credits)) {
+            return Ok(done(Reply::Rejected(Reject::FaucetEmpty)));
+        }
         let before = self.funds([account]);
         if let Err(reason) = self.engine.faucet(account, day) {
             return Ok(done(Reply::Rejected(reason)));
@@ -376,20 +450,19 @@ impl Book {
             Some(account),
             Body::FaucetCredit {
                 day,
-                credits: vec![
-                    Credit {
-                        asset: Asset::Btc,
-                        amount: BTC_FAUCET_SATS,
-                    },
-                    Credit {
-                        asset: Asset::Usdt,
-                        amount: u64::try_from(USDT_FAUCET_MICROS)
-                            .map_err(WriterError::unexpected)?,
-                    },
-                ],
+                credits: credits.clone(),
             },
         )?;
         self.balances(&before, tx, false)?;
+        if let Some(ledgers) = self.ledgers.as_mut() {
+            ledgers.draw(&credits)?;
+            for c in &credits {
+                tx.push(
+                    Some(ledger_id(Ledger::House, c.asset)),
+                    house_balance(c.asset, ledgers.house(c.asset)),
+                )?;
+            }
+        }
         Ok(done(Reply::Done))
     }
 
@@ -759,6 +832,17 @@ fn expiries_and_releases(
         }
     }
     Ok(())
+}
+
+/// A house's balance record: no book, nothing held or reserved (record format 2, section 3).
+const fn house_balance(asset: Asset, available: i128) -> Body {
+    Body::CustodyBalance(CustodyBalance {
+        asset,
+        available,
+        held: 0,
+        reserved: 0,
+        book: false,
+    })
 }
 
 /// A balance record as `format` writes it: format 1's, or format 2's with nothing held.

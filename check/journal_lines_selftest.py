@@ -410,6 +410,8 @@ def main():
         "a launch with three operator keys": (1, "launch", lambda r: r["body"].update(operators=r["body"]["operators"] + ["c" * 64]), "two operator keys, 64 hex, sorted, distinct"),
         "a launch with two equal operator keys": (1, "launch", lambda r: r["body"].update(operators=[r["body"]["operators"][0]] * 2), "two operator keys, 64 hex, sorted, distinct"),
         "a launch with unsorted operator keys": (1, "launch", lambda r: r["body"].update(operators=r["body"]["operators"][::-1]), "two operator keys, 64 hex, sorted, distinct"),
+        "a format_upgrade naming an operator key that is no canonical point": (0, "format_upgrade", lambda r: r["body"].update(operators=[r["body"]["operators"][0], "ee" + "ff" * 30 + "7f"]), "an Ed25519 point's canonical encoding"),
+        "a format-2 launch naming an operator key that is no point": (1, "launch", lambda r: r["body"].update(operators=["01" * 32, "02" * 32]), "an Ed25519 point's canonical encoding"),
         "an operator key of 63 hex": (0, "format_upgrade", lambda r: r["body"].update(operators=[r["body"]["operators"][0][:63], r["body"]["operators"][1]]), "two operator keys, 64 hex, sorted, distinct"),
         "house_adjusted with one operator": (0, "house_adjusted", lambda r: r["body"].update(operators=r["body"]["operators"][:1]), "house_adjusted.operators " + G),
         "house_adjusted with three operators": (0, "house_adjusted", lambda r: r["body"].update(operators=(r["body"]["operators"] * 2)[:3]), "house_adjusted.operators " + G),

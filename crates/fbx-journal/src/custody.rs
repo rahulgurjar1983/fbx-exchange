@@ -1,5 +1,6 @@
 use std::fmt;
 
+use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
 
 use crate::error::JournalError;
@@ -37,6 +38,16 @@ impl OperatorKey {
     #[must_use]
     pub const fn as_bytes(&self) -> &[u8; 32] {
         &self.0
+    }
+}
+
+impl OperatorKey {
+    /// Whether the key is an Ed25519 point written in its canonical encoding, as RFC 8032's
+    /// decoding requires: a key that is not can never sign.
+    #[must_use]
+    pub fn is_point(&self) -> bool {
+        VerifyingKey::from_bytes(&self.0)
+            .is_ok_and(|key| key.to_edwards().compress().to_bytes() == self.0)
     }
 }
 
@@ -96,8 +107,14 @@ impl Custody {
     /// Fails if a rail id is not one of [`FORMAT_2_RAILS`], the rails are not by id rising and
     /// unique, a minimum is not its asset's, a `USDT` rail has no token or another rail has one,
     /// two rails on one network share a token, or the operator keys are not two, rising and
-    /// differing.
+    /// differing canonical Ed25519 points.
     pub fn new(rails: Vec<Rail>, operators: [OperatorKey; 2]) -> Result<Self, JournalError> {
+        if let Some(key) = operators.iter().find(|k| !k.is_point()) {
+            return Err(JournalError::new(
+                "an operator key that is no canonical Ed25519 point",
+                key,
+            ));
+        }
         if operators[0] >= operators[1] {
             return Err(JournalError::new(
                 "operator keys are not two, rising and differing",

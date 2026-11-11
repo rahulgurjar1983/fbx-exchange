@@ -106,6 +106,7 @@ impl Named for Reject {
             Self::FaucetUsed => "faucet_used",
             Self::OutcomePending => "outcome_pending",
             Self::Frozen => "frozen",
+            Self::FaucetEmpty => "faucet_empty",
         }
     }
 }
@@ -621,6 +622,7 @@ impl Object {
             last_scheduled: wire.last_scheduled.map(UtcMicros::new),
             recovered_at: wire.recovered_at.map(UtcMicros::new),
             launched_at: wire.launched_at.map(UtcMicros::new),
+            ledgers: None,
         };
         (head, book)
     }

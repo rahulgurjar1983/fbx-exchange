@@ -10,7 +10,7 @@ use crate::position::{Generation, Position};
 use crate::record::{Body, RecordFormat, hex, parse_hex128};
 
 /// An asset an account holds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Asset {
     /// Paper USDT, counted in micro-USDT.
     Usdt,
@@ -933,6 +933,7 @@ pub fn reject_name(reason: Reject) -> &'static str {
         Reject::FaucetUsed => "faucet_used",
         Reject::OutcomePending => "outcome_pending",
         Reject::Frozen => "frozen",
+        Reject::FaucetEmpty => "faucet_empty",
     }
 }
 

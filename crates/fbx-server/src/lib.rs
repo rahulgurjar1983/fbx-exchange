@@ -4,6 +4,7 @@
 mod book;
 mod encoding3;
 mod error;
+mod ledgers;
 mod replay;
 mod snapshot;
 mod writer;

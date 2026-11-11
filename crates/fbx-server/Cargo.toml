@@ -20,6 +20,7 @@ serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
 fbx-test-db = { path = "../fbx-test-db" }
+ed25519-dalek = "3"
 serde_json = "1"
 aws-sdk-s3 = { version = "1.157.0", default-features = false, features = ["rt-tokio", "default-https-client", "http-1x", "behavior-version-latest"] }
 rand = "0.9"
