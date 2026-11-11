@@ -336,12 +336,16 @@ def history(page, opened):
         cursor = v["next"]
 
 
-def place(page, side, price_text, size_text, tif="GTC"):
+def place(page, side, price_text, size_text, tif="GTC", settle=True):
     page.get_by_label("Side").select_option(side)
     page.get_by_label("Price").fill(price_text)
     page.get_by_label("Size").fill(size_text)
     page.get_by_label("Time in force").select_option(tif)
-    page.get_by_role("button", name="Place order").click()
+    button = page.get_by_role("button", name="Place order")
+    if settle:
+        write(page, button)
+    else:
+        button.click()
 
 
 def open_rows(page, text):
@@ -358,6 +362,11 @@ def status_line(page):
 
 def settled(page):
     expect(page.locator("#app")).to_have_attribute("aria-busy", "false")
+
+
+def write(page, button):
+    settled(page)
+    button.click()
 
 
 def bodies(run, method, path):
@@ -409,7 +418,7 @@ def main_flow(run):
     step = second_factor(page, secret, step)
     passed(f"sign out ends the session (the page shows Sign in, /v1/balance is 401, and going back to a Trading page left before the sign out shows Sign in, no account data; restored from the back-forward cache: {'yes' if restored else 'no, reloaded'}); password and TOTP sign in again")
 
-    page.get_by_role("button", name="Claim faucet").click()
+    write(page, page.get_by_role("button", name="Claim faucet"))
     expect(page.get_by_label("USDT available")).to_have_text("10000.000000")
     expect(page.get_by_label("BTC available")).to_have_text("0.10000000")
     place(page, "buy", "95000.00", "0.0001")
@@ -418,7 +427,7 @@ def main_flow(run):
     held = next(o for o in page.request.get("/v1/orders/open").json()["orders"] if o["price"] == 9_500_000)
     expect(row).to_contain_text(f"seq {held['seq']}")
     expect(page.get_by_label("USDT reserved")).not_to_have_text("0.000000")
-    row.get_by_role("button", name="Cancel").click()
+    write(page, row.get_by_role("button", name="Cancel"))
     expect(open_rows(page, "95000.00")).to_have_count(0)
     expect(page.get_by_label("USDT reserved")).to_have_text("0.000000")
     expect(page.get_by_label("USDT available")).to_have_text("10000.000000")
@@ -479,7 +488,7 @@ def lost_places(run, page, opened):
     sent = bodies(run, "POST", "/v1/orders")
     first = sent[-1]["client_id"]
     with page.expect_response(lambda r: r.url == BASE + "/v1/orders" and r.request.method == "POST"):
-        page.get_by_role("button", name="Retry").click()
+        write(page, page.get_by_role("button", name="Retry"))
     sent = bodies(run, "POST", "/v1/orders")
     if sent[-1] != sent[-2]:
         fail(f"the retry did not resend the same order and client id: {sent[-2]} then {sent[-1]}")
@@ -548,7 +557,7 @@ def lost_places(run, page, opened):
     if trapped or any(r.url == BASE + "/v1/redirected" for r in run.requests):
         fail("the page followed a redirect its write was answered with")
     with page.expect_response(lambda r: r.url == BASE + "/v1/orders" and r.request.method == "POST"):
-        page.get_by_role("button", name="Retry").click()
+        write(page, page.get_by_role("button", name="Retry"))
     expect(open_rows(page, "93000.00")).to_have_count(1)
     passed("a write answered with a redirect, even to its own origin, is not followed; it is outcome unknown, and its retry places it")
 
@@ -613,7 +622,7 @@ def keys_section(run, page):
     logs = []
     page.on("console", lambda m: logs.append(m.text))
     page.get_by_label("Scope").select_option("trade")
-    page.get_by_role("button", name="Create key").click()
+    write(page, page.get_by_role("button", name="Create key"))
     expect(page.get_by_text("this is shown once; store it now")).to_be_visible()
     key_id = page.get_by_label("Key id").inner_text().strip()
     secret = page.get_by_label("Key secret").inner_text().strip()
@@ -635,9 +644,9 @@ def keys_section(run, page):
     listing = page.request.get("/v1/keys")
     if listing.status != 200 or secret in listing.text():
         fail(f"GET /v1/keys answered {listing.status} or carried the secret")
-    row.get_by_role("button", name="Clear addresses").click()
+    write(page, row.get_by_role("button", name="Clear addresses"))
     expect(row.get_by_label("Addresses")).to_have_text("none")
-    row.get_by_role("button", name="Revoke").click()
+    write(page, row.get_by_role("button", name="Revoke"))
     expect(row.get_by_label("State")).to_have_text("revoked")
     status, v = signed(key, "GET", "/v1/balance")
     if (status, v.get("code")) != (401, "nonce"):
@@ -654,7 +663,7 @@ def keys_section(run, page):
     creates = len([r for r in run.requests if r.method == "POST" and r.url == BASE + "/v1/keys"])
     listed_before = page.request.get("/v1/keys").json()["keys"]
     page.route(re.compile(r".*/v1/keys$"), lost)
-    page.get_by_role("button", name="Create key").click()
+    write(page, page.get_by_role("button", name="Create key"))
     expect(status_line(page)).to_contain_text("outcome unknown: revoke any key you do not recognise and create it again")
     page.unroute(re.compile(r".*/v1/keys$"))
     sent = len([r for r in run.requests if r.method == "POST" and r.url == BASE + "/v1/keys"]) - creates
@@ -662,13 +671,13 @@ def keys_section(run, page):
     if (sent, made) != (1, 1):
         fail(f"a create whose answer was lost after the server made the key sent {sent} creates and made {made} keys, not one")
     page.route(re.compile(r".*/v1/keys$"), lambda route: route.fulfill(status=403, headers={"Cache-Control": "no-store"}, json={"code": "environment", "message": "not here"}) if route.request.method == "POST" else route.continue_())
-    page.get_by_role("button", name="Create key").click()
+    write(page, page.get_by_role("button", name="Create key"))
     expect(status_line(page)).to_contain_text("keys are not offered here yet")
     page.unroute(re.compile(r".*/v1/keys$"))
     sent = len([r for r in run.requests if r.method == "POST" and r.url == BASE + "/v1/keys"])
     for ranges in (",,", "203.0.113.0/24,", " , 203.0.113.0/24"):
         page.get_by_label("Address ranges (optional, comma-separated)").fill(ranges)
-        page.get_by_role("button", name="Create key").click()
+        write(page, page.get_by_role("button", name="Create key"))
         expect(status_line(page)).to_have_text("each address range must be written out, separated by commas")
     page.get_by_label("Address ranges (optional, comma-separated)").fill("")
     if len([r for r in run.requests if r.method == "POST" and r.url == BASE + "/v1/keys"]) != sent:
@@ -698,7 +707,7 @@ def keys_section(run, page):
     page.get_by_role("button", name="Refresh keys").click()
     row = page.get_by_role("row").filter(has_text=suspended)
     expect(row.get_by_label("State")).to_have_text("suspended")
-    row.get_by_role("button", name="Confirm").click()
+    write(page, row.get_by_role("button", name="Confirm"))
     expect(row.get_by_label("State")).to_have_text("active")
     if not state["confirmed"]:
         fail("the confirm was sent without the session's CSRF token")
@@ -721,7 +730,7 @@ def keys_section(run, page):
     heading(page, "Trading")
     until(page, "window.__sendHeld > 0")
     page.get_by_label("Scope").select_option("read")
-    page.get_by_role("button", name="Create key").click()
+    write(page, page.get_by_role("button", name="Create key"))
     expect(page.get_by_label("Key secret")).to_be_visible()
     made = page.get_by_label("Key id").inner_text().strip()
     expect(page.get_by_role("row").filter(has_text=made)).to_have_count(1)
@@ -763,7 +772,7 @@ def stale_key(run, page):
     settled(page)
     page.evaluate("window.__holdKind('write')")
     page.get_by_label("Scope").select_option("read")
-    page.get_by_role("button", name="Create key").click()
+    write(page, page.get_by_role("button", name="Create key"))
     until(page, "window.__held > 0")
     page.evaluate("window.__hold = null")
     page.get_by_role("button", name="Sign out").click()
@@ -798,7 +807,7 @@ def busy_while_writing(run, page):
     settled(page)
     faucets = lambda: len([r for r in run.requests if r.method == "POST" and r.url == BASE + "/v1/faucet"])
     page.evaluate("window.__holdKind('write')")
-    page.get_by_role("button", name="Cancel all").click()
+    write(page, page.get_by_role("button", name="Cancel all"))
     until(page, "window.__held > 0")
     expect(page.locator("#app")).to_have_attribute("aria-busy", "true")
     before = faucets()
@@ -808,7 +817,7 @@ def busy_while_writing(run, page):
         fail("a write was sent while the page's last write was still running")
     page.evaluate("window.__hold = null; window.__release()")
     settled(page)
-    page.get_by_role("button", name="Claim faucet").click()
+    write(page, page.get_by_role("button", name="Claim faucet"))
     expect(status_line(page)).to_contain_text("faucet")
     if faucets() != before + 1:
         fail(f"once the page was settled, a click sent {faucets() - before} faucet writes, not one")
@@ -883,7 +892,7 @@ def stale_session(run, page):
     until(page, "window.__consumed > 0")
     page.evaluate("new Promise((done) => setTimeout(done, 0))")
     start = len(run.answers)
-    page.get_by_role("button", name="Claim faucet").click()
+    write(page, page.get_by_role("button", name="Claim faucet"))
     expect(page.get_by_label("USDT available")).to_have_text("10000.000000")
     refused = [a for a in run.answers[start:] if a[0] == "POST" and a[1] == BASE + "/v1/faucet" and a[2] != 200]
     if refused:
@@ -950,7 +959,7 @@ def csrf(run, page):
     heading(page, "Trading")
     row = open_rows(page, "94000.00")
     target = BASE + "/v1/orders/" + re.search(r"order (\d+)", row.inner_text()).group(1)
-    row.get_by_role("button", name="Cancel").click()
+    write(page, row.get_by_role("button", name="Cancel"))
     expect(open_rows(page, "94000.00")).to_have_count(0)
     deletes = [r for r in run.requests if r.method == "DELETE" and r.url == target]
     if len(deletes) != 2:
@@ -972,7 +981,7 @@ def csrf(run, page):
         route.abort()
 
     page.route(target, lose_retry)
-    row.get_by_role("button", name="Cancel").click()
+    write(page, row.get_by_role("button", name="Cancel"))
     expect(status_line(page)).to_contain_text("outcome unknown")
     polls = len([r for r in run.requests if r.url == BASE + "/v1/orders/open"])
     deadline = time.monotonic() + 30
@@ -1031,9 +1040,10 @@ def failures(run, email, password, secret, step):
     expect(status_line(page)).to_have_text("sign-out failed: your session may still be active")
     expect(page.get_by_role("button", name="Try again")).to_be_visible()
     heading(page, "Trading")
+    expect(page.locator("#app")).to_have_attribute("aria-busy", "true")
     before = len(run.requests)
     page.get_by_role("button", name="Cancel all").click()
-    place(page, "buy", "100000.005", "0.0001")
+    place(page, "buy", "100000.005", "0.0001", settle=False)
     page.evaluate("new Promise((done) => setTimeout(done, 0))")
     expect(status_line(page)).to_have_text("sign-out failed: your session may still be active")
     if any(r.url.startswith(BASE + "/v1/") for r in run.requests[before:]):
