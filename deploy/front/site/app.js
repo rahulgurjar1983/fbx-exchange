@@ -32,7 +32,7 @@
 
   const app = document.getElementById("app");
   app.setAttribute("aria-busy", "false");
-  const showBusy = () => app.setAttribute("aria-busy", String(Boolean(s.writing)));
+  const showBusy = () => app.setAttribute("aria-busy", String(Boolean(s.writing || s.leaving)));
   const statusLine = document.getElementById("status");
   const actions = document.getElementById("actions");
   const connection = document.getElementById("connection");
@@ -915,6 +915,7 @@
     stop();
     const attempt = {};
     s.leaving = attempt;
+    showBusy();
     try {
       const start = await kratos("GET", "/self-service/logout/browser", undefined, attempt);
       if (start.status !== 200 || !start.data || typeof start.data.logout_token !== "string") throw new Error("logout");
