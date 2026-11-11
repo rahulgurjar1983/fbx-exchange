@@ -267,6 +267,17 @@ def quarantine_claiming_2_200(doc):
     return doc
 
 
+def wrong_asset_quarantined(doc):
+    lines = doc["journals"][0]["lines"]
+    end = len(lines) - 1
+    tail = json.loads(lines[end]["line"])
+    address = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8"
+    bound = {"account": "00000000000000000000000000000011", "body": {"address": address, "rail": "USDT/ethereum-anvil"}, "fmt": 2, "gen": tail["gen"], "kind": "deposit_address", "prev": "", "time": tail["time"]}
+    identity = {"amount": str(10**27 + 1), "k": 0, "network": "ethereum-anvil", "to": address, "token": None, "txid": "9b" * 32}
+    quarantined = {"account": None, "body": {"asset": "ETH", "block": {"hash": "9c" * 32, "height": 300}, "identity": identity, "occurrence": 1, "rail": "USDT/ethereum-anvil", "reason": "over_ceiling"}, "fmt": 2, "gen": tail["gen"], "kind": "deposit_quarantined", "prev": "", "time": tail["time"]}
+    return insert_after(doc, end, [bound, quarantined])
+
+
 def reconciliation_cut_before_the_last(doc):
     lines = doc["journals"][0]["lines"]
     rec = first(lines, "reconciliation")
@@ -595,6 +606,7 @@ def main():
             "a reconciliation whose cut is the format-1 launch": cut_at_format_1_launch,
             "a reconciliation whose cut is a format-1 snapshot record": lambda doc: with_format_1_snapshot(doc, 3),
             "a quarantined transfer claiming 2^200": quarantine_claiming_2_200,
+            "ETH past its ceiling sent to a USDT deposit address, quarantined under ETH": wrong_asset_quarantined,
         }.items():
             path = Path(tmp) / "taken.json"
             path.write_text(json.dumps(build(doc)))

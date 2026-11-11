@@ -4179,3 +4179,145 @@ async fn a_repeated_removal_answers_the_first_and_writes_nothing() {
         "the replay keeps the removal's position"
     );
 }
+
+async fn credit_out(
+    w: &mut Writer,
+    identity: &Identity,
+    occurrence: u64,
+    account: AccountId,
+) -> Result<Position, WriterError> {
+    let [operator, _] = operators();
+    w.suspense_credited(
+        identity.clone(),
+        occurrence,
+        account,
+        operator_key(&operator),
+        "the sender proved the transfer was theirs".to_owned(),
+        UtcMicros::new(T0 + 2_000),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_suspense_entry_credited_out_pays_the_accounts_debt_first_and_its_removal_takes_it_back()
+{
+    let w = world().await;
+    let mut writer = bound_writer(&w).await;
+    let deposit = btc(ADDRESS_A, 50_000, 1);
+    credit(&mut writer, BTC_RAIL, deposit.clone(), block(210))
+        .await
+        .expect("a credit");
+    accepted(&mut writer, place(A, 1, Side::Sell, 10_000_000, 3)).await;
+    remove(&mut writer, &deposit, 1).await.expect("removed");
+    let entry = btc(NOBODY, 70_000, 2);
+    credit(&mut writer, BTC_RAIL, entry.clone(), block(211))
+        .await
+        .expect("a suspense entry");
+    let first = credit_out(&mut writer, &entry, 1, A)
+        .await
+        .expect("an operator credits the entry to A");
+    let written = lines(&writer).await;
+    let n = written.len();
+    assert!(
+        written[n - 3].contains("suspense_credited"),
+        "{}",
+        written[n - 3]
+    );
+    assert_eq!(
+        last_balance(&written, A, "BTC"),
+        ("40000".to_owned(), "30000".to_owned()),
+        "70,000 in, 30,000 of it to the debt"
+    );
+    assert_eq!(
+        last_balance(&written, ledger_id(Ledger::Suspense, Asset::Btc), "BTC").0,
+        "0"
+    );
+    assert!(
+        matches!(
+            handle(&mut writer, place(A, 2, Side::Sell, 10_000_000, 4)).await,
+            Reply::Accepted { .. }
+        ),
+        "the debt is paid, so the account is not frozen"
+    );
+    assert_eq!(
+        credit_out(&mut writer, &entry, 1, A)
+            .await
+            .expect("a repeat"),
+        first,
+        "a repeat answers the first record"
+    );
+    remove(&mut writer, &entry, 1)
+        .await
+        .expect("the entry's block left the chain");
+    let written = lines(&writer).await;
+    assert_eq!(
+        last_balance(&written, A, "BTC"),
+        ("-70000".to_owned(), "70000".to_owned()),
+        "the credited-out entry is taken back from A, into debt"
+    );
+    restarted(&w, writer).await;
+}
+
+#[tokio::test]
+async fn a_wrong_asset_goes_to_its_tokens_suspense_and_neither_it_nor_a_gas_entry_is_credited_out()
+{
+    let w = world().await;
+    let mut writer = bound_writer(&w).await;
+    let now = UtcMicros::new(T0 + 2_000);
+    let usdt_address = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8";
+    writer.request_address(A, USDT_RAIL).expect("asked");
+    writer
+        .address(A, USDT_RAIL, usdt_address.to_owned(), now)
+        .await
+        .expect("bound");
+    let two_eth = 2 * 10u128.pow(18);
+    let wrong = transfer(usdt_address, two_eth, 1, None, "ethereum-anvil");
+    let funds = writer.engine().funds(A);
+    credit(&mut writer, USDT_RAIL, wrong.clone(), block(210))
+        .await
+        .expect("ETH sent to A's USDT address");
+    assert_eq!(kind_of_last(&writer).await, "balance ");
+    let written = lines(&writer).await;
+    let record = &written[written.len() - 2];
+    assert!(
+        record.contains("deposit_suspense")
+            && record.contains("\"reason\":\"wrong_asset\"")
+            && record.contains("\"asset\":\"ETH\""),
+        "{record}"
+    );
+    assert_eq!(
+        last_balance(&written, ledger_id(Ledger::Suspense, Asset::Eth), "ETH").0,
+        two_eth.to_string()
+    );
+    assert_eq!(writer.engine().funds(A), funds, "A gets nothing");
+    let refused = credit_out(&mut writer, &wrong, 1, A)
+        .await
+        .expect_err("a wrong_asset entry is never credited out");
+    assert!(refused.is_refused(), "{refused:?}");
+    let huge = transfer(usdt_address, 10u128.pow(27) + 1, 2, None, "ethereum-anvil");
+    credit(&mut writer, USDT_RAIL, huge, block(211))
+        .await
+        .expect("ETH past its ceiling sent to A's USDT address");
+    let last = lines(&writer).await.pop().expect("a line");
+    assert!(
+        last.contains("deposit_quarantined")
+            && last.contains("over_ceiling")
+            && last.contains("\"asset\":\"ETH\""),
+        "{last}"
+    );
+    let gas = transfer(
+        "0x9965507D1a55bcC2695C58ba16FB37d819B0A4dc",
+        two_eth,
+        3,
+        None,
+        "ethereum-anvil",
+    );
+    credit(&mut writer, ETH_RAIL, gas.clone(), block(212))
+        .await
+        .expect("ETH to an address of nobody's");
+    let refused = credit_out(&mut writer, &gas, 1, A)
+        .await
+        .expect_err("a gas asset's entry is never credited to an account");
+    assert!(refused.is_refused(), "{refused:?}");
+    restarted(&w, writer).await;
+}
