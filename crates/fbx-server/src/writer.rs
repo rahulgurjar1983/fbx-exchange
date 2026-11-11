@@ -827,12 +827,18 @@ impl Writer {
     ) -> Result<Position, WriterError> {
         self.running()?;
         let mut tx = Tx::new(self.chain.clone(), now);
-        let position = call(&mut self.book, &mut tx)?;
-        if tx.records.is_empty() {
-            return Ok(position);
-        }
         self.stopped = true;
-        self.commit(tx).await?;
+        let position = match call(&mut self.book, &mut tx) {
+            Ok(position) => position,
+            Err(e) if e.is_refused() => {
+                self.stopped = false;
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
+        if !tx.records.is_empty() {
+            self.commit(tx).await?;
+        }
         self.stopped = false;
         Ok(position)
     }
