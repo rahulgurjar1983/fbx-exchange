@@ -17,13 +17,14 @@ point.
 
 ## Value types
 
-Encoding 3's types stand, with one change and these additions.
+Encoding 3's types stand, changed and added as below.
 
 | Type | CBOR | JSON form in the state file |
 | --- | --- | --- |
-| `sats` | uint: satoshis. Under format 2 a whole-lot multiple of 10,000 only where this file says `lot_sats` | integer |
-| `lot_sats` | uint, a multiple of 10,000: a BTC reserve or an order's BTC hold, which still move whole lots | integer |
-| `amount` | uint, 0 to 2^64 − 1, in the asset's smallest unit (satoshis, wei, sun, micro-USDT) | integer |
+| `sats` | `amount`: satoshis. Under format 2 a whole-lot multiple of 10,000 only where this file says `lot_sats` | integer |
+| `lot_sats` | `amount`, a multiple of 10,000: a BTC reserve or an order's BTC hold, which still move whole lots | integer |
+| `micros` | `amount`: micro-USDT | integer |
+| `amount` | 0 to 2^126 in the asset's smallest unit (satoshis, wei, sun, micro-USDT): a uint up to 2^64 − 1, and above it a tag-2 bignum (RFC 8949 section 3.4.3) whose byte string has no leading zero byte, so each value has one encoding | integer |
 | `signed` | array `[negative, magnitude]`: bool, then `amount`; zero is `[false, 0]` and `[true, 0]` is refused | `[bool, integer]` |
 | `asset` | text, one of `BTC`, `ETH`, `TRX`, `USDT` | text |
 | `user_asset` | text, `BTC` or `USDT` | text |
@@ -101,9 +102,10 @@ A map, in this order:
 | `paused` | array of `asset`, rising, unique |
 | `baseline` | pairs of `asset` → `amount`, above 0: B of section 4's equation |
 | `adjusted` | pairs of `asset` → `signed`, not 0: J of section 4's equation |
+| `flow` | pairs of `asset` → `amount`, above 0: the asset's gross flow G (section 3, "Gross flow") |
 
-**No zero entries.** An amount that is 0 has no entry in `ledgers`, `held`, `debt`, `fees`, `baseline`
-or `adjusted`, so one state has one encoding; an absent entry counts 0.
+**No zero entries.** An amount that is 0 has no entry in `ledgers`, `held`, `debt`, `fees`, `baseline`,
+`adjusted` or `flow`, so one state has one encoding; an absent entry counts 0.
 
 A **withdrawal** is a map, in this order:
 

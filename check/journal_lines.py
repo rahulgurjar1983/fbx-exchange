@@ -15,7 +15,9 @@ LINES_FORMAT_2 = TESTS / "record_lines_format2.json"
 VECTORS = TESTS / "seal_commitment.json"
 COMMITMENTS = {v["commitment"] for v in json.loads(VECTORS.read_text())}
 LIMIT = 2**53 - 1
-AMOUNT = 2**64 - 1
+AMOUNT = 2**126
+ADMIT = 2**125
+IDENTITY_AMOUNT = 2**256 - 1
 LOT = 10000
 
 
@@ -208,7 +210,7 @@ def identity_problems(v, rail):
     if not (isinstance(v, dict) and set(v) == {"amount", "k", "network", "to", "token", "txid"}):
         return ["identity does not have exactly amount, k, network, to, token, txid"]
     found = []
-    if not is_decimal(v["amount"]):
+    if not (is_str(v["amount"], DECIMAL) and int(v["amount"]) <= IDENTITY_AMOUNT):
         found.append("identity amount is not a decimal string")
     if not is_int(v["k"], 0, LIMIT):
         found.append("identity k is not 0 to 2^53 - 1")
@@ -344,6 +346,7 @@ class Replay:
         self.adjusted = {a: 0 for a in ASSET_IDS}
         self.fees = {a: 0 for a in ASSET_IDS}
         self.base = {a: 0 for a in ASSET_IDS}
+        self.flow = {a: 0 for a in ASSET_IDS}
         self.pending = {}
         self.pending_book = None
         self.cause = None
@@ -407,8 +410,18 @@ class Replay:
             self.snapshot_seq = record["seq"]
         self.sums[record["seq"]] = {a: self.total(a) for a in ASSET_IDS}
 
-    def upgrade(self, seq):
+    def flowed(self, checks, asset, amount, admitted):
+        self.flow[asset] += abs(amount)
+        if admitted:
+            checks[f"a deposit or adjustment keeps {asset}'s gross flow within 2^125 (section 3)"] = self.flow[asset] <= ADMIT
+        else:
+            checks[f"a fact keeps {asset}'s gross flow within 2^126 (section 3)"] = self.flow[asset] <= AMOUNT
+
+    def upgrade(self, checks, seq):
         self.base = {a: self.total(a) for a in ASSET_IDS}
+        self.flow = {a: abs(self.base[a]) for a in ASSET_IDS}
+        for a in ASSET_IDS:
+            checks[f"the upgrade's B of {a} is within the 2^125 gross-flow cap (section 3)"] = self.flow[a] <= ADMIT
         self.sums[seq] = dict(self.base)
 
     def balance(self, checks, record):
@@ -509,6 +522,8 @@ class Replay:
         checks["a disposition's occurrence is one past the identity's last (section 4)"] = body["occurrence"] == (latest["occurrence"] + 1 if latest else 1)
         checks["a credit waits while the identity's last disposition is live (section 4, deposits)"] = latest is None or not latest["live"]
         amount = int(ident["amount"])
+        if kind != "foreign_received":
+            checks["an amount of our asset is at most 2^126 (section 1; a foreign token's may claim up to 2^256 - 1)"] = amount <= AMOUNT
         asset = body.get("asset", asset_of(rail))
         entry = {"occurrence": body["occurrence"], "kind": DISPOSITIONS[kind], "account": account, "asset": asset, "amount": amount, "live": True, "credited_to": None, "reason": body.get("reason")}
         network, to = network_of(rail), ident["to"]
@@ -532,6 +547,7 @@ class Replay:
             self.move(account, asset, available=amount)
         if kind != "foreign_received":
             self.inflow[asset] += amount
+            self.flowed(checks, asset, amount, True)
         self.dispositions[name] = entry
 
     on_house_funded = on_foreign_received = on_deposit_credited = on_deposit_suspense = disposition
@@ -556,6 +572,7 @@ class Replay:
         if target is not None:
             self.move(target, entry["asset"], available=-entry["amount"])
             self.inflow[entry["asset"]] -= entry["amount"]
+            self.flowed(checks, entry["asset"], entry["amount"], False)
         entry["live"] = False
 
     def on_suspense_credited(self, checks, record, body, account, gen):
@@ -576,6 +593,7 @@ class Replay:
         self.key(checks, "withdrawal_requested", (account, body["client_id"]))
         asset = asset_of(rail)
         amount = int(body["amount"]) + int(body["fee"])
+        checks["a withdrawal request keeps its asset's gross flow within 2^125 (section 3)"] = self.flow[asset] + amount <= ADMIT
         checks["a withdrawal is refused while its account is frozen (section 4)"] = not self.frozen(account)
         checks["a withdrawal is at least its rail's minimum"] = rail in gen.rails and int(body["amount"]) >= int(gen.rails[rail]["minimum"])
         day = (account, asset, day_of(record["time"]))
@@ -642,10 +660,12 @@ class Replay:
         checks["a broadcast follows its attempt's withdrawal_prepared"] = body["attempt"] in w.attempts
         w.broadcasts.setdefault(body["attempt"], []).append(body["result"])
 
-    def settle(self, w, account, sign, amount_from, nf):
+    def settle(self, checks, w, account, sign, amount_from, nf):
         asset, coin = asset_of(w.rail), fee_coin(w.rail)
         self.outflow[asset] += sign * amount_from
         self.outflow[coin] += sign * nf
+        self.flowed(checks, asset, amount_from, False)
+        self.flowed(checks, coin, nf, False)
         self.move(ledger_id("01", coin), coin, available=-sign * nf)
 
     def on_withdrawal_completed(self, checks, record, body, account, gen):
@@ -664,7 +684,7 @@ class Replay:
         total = w.amount + w.fee
         self.move(account, asset_of(w.rail), held=-total)
         self.fees[asset_of(w.rail)] += w.fee
-        self.settle(w, account, 1, w.amount, int(body["network_fee"]))
+        self.settle(checks, w, account, 1, w.amount, int(body["network_fee"]))
 
     def on_withdrawal_reopened(self, checks, record, body, account, gen):
         self.key(checks, "withdrawal_reopened", (body["id"], body["attempt"], body["occurrence"]))
@@ -680,7 +700,7 @@ class Replay:
         total = w.amount + w.fee
         self.move(account, asset_of(w.rail), held=total)
         self.fees[asset_of(w.rail)] -= w.fee
-        self.settle(w, account, -1, w.amount, live[0]["network_fee"])
+        self.settle(checks, w, account, -1, w.amount, live[0]["network_fee"])
         others = sorted((p for p in w.live(w.paid_twice) if p["attempt"] != body["attempt"]), key=lambda p: p["attempt"])
         if others:
             p = others[0]
@@ -705,7 +725,7 @@ class Replay:
         checks["a paid-twice occurrence is one past its attempt's last completion or paid-twice"] = body["occurrence"] == max(w.occurrences(body["attempt"]), default=0) + 1
         w.paid_twice.append({"attempt": body["attempt"], "occurrence": body["occurrence"], "live": True, "network_fee": int(body["network_fee"]), "txid": body["txid"], "block": body["block"]})
         self.move(account, asset_of(w.rail), available=-w.amount)
-        self.settle(w, account, 1, w.amount, int(body["network_fee"]))
+        self.settle(checks, w, account, 1, w.amount, int(body["network_fee"]))
 
     def on_withdrawal_paid_twice_reversed(self, checks, record, body, account, gen):
         self.key(checks, "withdrawal_paid_twice_reversed", (body["id"], body["attempt"], body["occurrence"]))
@@ -718,7 +738,7 @@ class Replay:
             return
         live[0]["live"] = False
         self.move(account, asset_of(w.rail), available=w.amount)
-        self.settle(w, account, -1, w.amount, live[0]["network_fee"])
+        self.settle(checks, w, account, -1, w.amount, live[0]["network_fee"])
 
     def on_withdrawal_failed(self, checks, record, body, account, gen):
         self.key(checks, "withdrawal_failed", (body["id"], body["occurrence"]))
@@ -736,7 +756,7 @@ class Replay:
         w.state = "failed"
         total = w.amount + w.fee
         self.move(account, asset_of(w.rail), available=total, held=-total)
-        self.settle(w, account, 1, 0, int(body["network_fee"]))
+        self.settle(checks, w, account, 1, 0, int(body["network_fee"]))
 
     def on_withdrawal_failure_reversed(self, checks, record, body, account, gen):
         self.key(checks, "withdrawal_failure_reversed", (body["id"], body["occurrence"]))
@@ -751,13 +771,14 @@ class Replay:
         w.state = "in_flight"
         total = w.amount + w.fee
         self.move(account, asset_of(w.rail), available=-total, held=total)
-        self.settle(w, account, -1, 0, live[0]["network_fee"])
+        self.settle(checks, w, account, -1, 0, live[0]["network_fee"])
 
     def on_house_adjusted(self, checks, record, body, account, gen):
         checks["a house_adjusted nonce is never seen twice"] = body["nonce"] not in self.nonces
         self.nonces.add(body["nonce"])
         amount = signed_value(body["amount"])
         self.adjusted[body["asset"]] += amount
+        self.flowed(checks, body["asset"], amount, True)
         self.move(account, body["asset"], available=amount)
 
     def on_custody_cursor(self, checks, record, body, account, gen):
@@ -1000,7 +1021,7 @@ def journal_checks(j, record, item):
     if fmt == 1:
         r.format_1(record)
     if kind == "format_upgrade":
-        r.upgrade(j.tail[1] if j.tail else 0)
+        r.upgrade(checks, j.tail[1] if j.tail else 0)
     elif fmt == 2 and kind != "balance":
         r.finish(checks, j.tail[1] if j.tail else 0)
     if kind == "launch":

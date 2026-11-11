@@ -45,6 +45,47 @@ def carried_account_problems():
     return found
 
 
+def amount_bound_problems():
+    sys.path.insert(0, str(HERE))
+    import journal_lines as jl
+    found = []
+    top, past = str(2**126), str(2**126 + 1)
+    for available, held, want in [(top, "0", True), (past, "0", False), ("-" + top, "0", True), ("-" + past, "0", False), ("0", top, True), ("0", past, False)]:
+        balance = {"account": "00" * 16, "body": {"asset": "USDT", "available": available, "book": None, "held": held, "reserved": "0"}}
+        checks, typed = jl.balance_checks(balance, 2)
+        if (typed and all(checks.values())) != want:
+            found.append(f"a format-2 balance with available {available} and held {held} is {'refused' if want else 'taken'}")
+    for amount, want in [(str(2**256 - 1), True), (str(2**256), False)]:
+        identity = {"amount": amount, "k": 0, "network": "ethereum-anvil", "to": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8", "token": None, "txid": "ab" * 32}
+        taken = "identity amount is not a decimal string" not in jl.identity_problems(identity, None)
+        if taken != want:
+            found.append(f"an identity amount of {amount} is {'refused' if want else 'taken'}")
+    return found
+
+
+def gross_flow_problems():
+    sys.path.insert(0, str(HERE))
+    import journal_lines as jl
+    found = []
+    r = jl.Replay()
+    checks = {}
+    r.flow["USDT"] = 2**126
+    r.flowed(checks, "USDT", 1, False)
+    r.flowed(checks, "ETH", 1, False)
+    if all(checks.values()):
+        found.append("a USDT fact past 2^126 is taken when its fee coin's fact fits")
+    r = jl.Replay()
+    r.total = lambda a: 2**125 + 1 if a == "USDT" else 0
+    checks = {}
+    try:
+        r.upgrade(checks, 0)
+        if all(checks.values()):
+            found.append("an upgrade whose B is past 2^125 is taken")
+    except TypeError as e:
+        found.append(f"an upgrade is not checked: {e}")
+    return found
+
+
 def canonical(v):
     return json.dumps(v, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
@@ -199,6 +240,19 @@ def house_below_zero_then_cursor(doc):
     cursor = dict(record_like(doc, "custody_cursor"), gen=tail["gen"], time=tail["time"])
     cursor["body"] = dict(cursor["body"], position={"hash": "d" * 64, "height": 300})
     return insert_after(doc, end, [adjusted, balance, cursor])
+
+
+def loss_past_the_gross_flow_cap(doc):
+    lines = doc["journals"][0]["lines"]
+    end = len(lines) - 1
+    tail = json.loads(lines[end]["line"])
+    house = "ff010000000000000000000000425443"
+    held = [json.loads(i["line"]) for i in lines if json.loads(i["line"])["kind"] == "balance" and json.loads(i["line"])["account"] == house][-1]
+    loss = -(2**125)
+    body = signed_adjustment(doc, {"amount": str(loss), "asset": "BTC", "evidence": "a booked loss", "nonce": "d" * 32, "reason": "loss"})
+    adjusted = {"account": house, "body": body, "fmt": 2, "gen": tail["gen"], "kind": "house_adjusted", "prev": "", "time": tail["time"]}
+    balance = {"account": house, "body": dict(held["body"], available=str(int(held["body"]["available"]) + loss)), "fmt": 2, "gen": tail["gen"], "kind": "balance", "prev": "", "time": tail["time"]}
+    return insert_after(doc, end, [adjusted, balance])
 
 
 def reconciliation_cut_before_the_last(doc):
@@ -404,6 +458,7 @@ def main():
         "an unknown feed": (0, "custody_cursor", body(feed="withdrawals"), "custody_cursor.feed " + G),
         "a reason text with broadcast": (0, "withdrawal_broadcast", body(reason="ok"), "a broadcast reason is text only with refused"),
         "an identity with k -1": (0, "deposit_credited", setter(["body", "identity", "k"], -1), "deposit_credited.identity " + G),
+        "a credit of our asset past 2^126": (0, "deposit_credited", setter(["body", "identity", "amount"], str(2**126 + 1)), "an amount of our asset is at most 2^126"),
         "an identity with a 63-hex txid": (0, "deposit_credited", setter(["body", "identity", "txid"], "a" * 63), "deposit_credited.identity " + G),
         "an identity whose network is not its rail's": (0, "deposit_credited", setter(["body", "identity", "network"], "bitcoin-testnet4"), "identity's network is its rail's"),
         "a launch with one operator key": (1, "launch", lambda r: r["body"].update(operators=r["body"]["operators"][:1]), "two operator keys, 64 hex, sorted, distinct"),
@@ -493,7 +548,7 @@ def main():
     fmt1 = json.loads(LINES.read_text())
     rejected = [i for i, item in enumerate(fmt1) if json.loads(item["line"])["kind"] == "order_rejected"][0]
     fails = 0
-    for problem in ed25519_problems() + carried_account_problems():
+    for problem in ed25519_problems() + carried_account_problems() + amount_bound_problems() + gross_flow_problems():
         fails += 1
         print(f"FAIL {problem}")
     with tempfile.TemporaryDirectory() as tmp:
@@ -534,6 +589,7 @@ def main():
                 named = [line for line in r.stdout.splitlines() if line.startswith("FAIL")][:3] or r.stderr.strip().splitlines()[-1:]
                 print(f"FAIL {what} is refused: {named}")
         for what, (build, fragment) in {
+            "a house loss that takes the gross flow past 2^125": (loss_past_the_gross_flow_cap, "gross flow within 2^125"),
             "a reconciliation whose cut is before the last reconciliation record": (reconciliation_cut_before_the_last, "the cut is at or after the asset's last reconciliation"),
             "a modify refused frozen for an account with no debt": (reconciliation_cut_before_the_last, "frozen names an account with debt"),
             "a reconciliation whose cut is before a format-1 snapshot": (lambda doc: with_format_1_snapshot(doc, 2), "the cut is at or after"),

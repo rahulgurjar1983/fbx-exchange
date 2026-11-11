@@ -7,7 +7,8 @@ use std::sync::OnceLock;
 
 use fbx_core::AccountId;
 use fbx_journal::{
-    Asset, Body, Checkpoint, Generation, Record, RecordFormat, Segment, SegmentKey, Stop, walk,
+    AMOUNT_BOUND, Asset, Body, Checkpoint, CustodyEvent, Generation, Record, RecordFormat, Segment,
+    SegmentKey, Stop, walk,
 };
 use serde_json::{Value, json};
 
@@ -263,10 +264,6 @@ fn scalar_breaches() -> Vec<(&'static str, String)> {
             set(27, "/body/fee", json!("1")),
         ),
         (
-            "an amount above 2^64 - 1",
-            set(27, "/body/amount", json!("18446744073709551616")),
-        ),
-        (
             "an amount with a leading zero",
             set(27, "/body/amount", json!("030000")),
         ),
@@ -381,10 +378,6 @@ fn signed_and_balance_breaches() -> Vec<(&'static str, String)> {
         (
             "a signed decimal \"-01\"",
             set(10, "/body/available", json!("-01")),
-        ),
-        (
-            "a signed decimal below -(2^64 - 1)",
-            set(10, "/body/available", json!("-18446744073709551616")),
         ),
         (
             "a user balance naming ETH",
@@ -745,6 +738,146 @@ fn values_at_the_edges_of_section_4s_grammars_are_taken_and_re_encode() {
         let record = Record::parse_line(&line).unwrap_or_else(|e| panic!("{name} refused: {e}"));
         assert_eq!(record.to_line().expect("encodes"), line, "{name}");
     }
+}
+
+#[test]
+fn amounts_reach_2_126_and_identity_amounts_2_256_minus_1_and_no_further() {
+    for (name, line) in [
+        (
+            "an amount of 2^126",
+            set(
+                27,
+                "/body/amount",
+                json!("85070591730234615865843651857942052864"),
+            ),
+        ),
+        (
+            "a signed available of -2^126",
+            set(
+                10,
+                "/body/available",
+                json!("-85070591730234615865843651857942052864"),
+            ),
+        ),
+        (
+            "a held of 2^126",
+            set(
+                10,
+                "/body/held",
+                json!("85070591730234615865843651857942052864"),
+            ),
+        ),
+        (
+            "an identity amount of 2^256 - 1",
+            set(
+                15,
+                "/body/identity/amount",
+                json!(
+                    "115792089237316195423570985008687907853269984665640564039457584007913129639935"
+                ),
+            ),
+        ),
+    ] {
+        let record = Record::parse_line(&line).unwrap_or_else(|e| panic!("{name} refused: {e}"));
+        assert_eq!(record.to_line().expect("encodes"), line, "{name}");
+    }
+    for (name, line) in [
+        (
+            "an amount above 2^126",
+            set(
+                27,
+                "/body/amount",
+                json!("85070591730234615865843651857942052865"),
+            ),
+        ),
+        (
+            "a signed available below -2^126",
+            set(
+                10,
+                "/body/available",
+                json!("-85070591730234615865843651857942052865"),
+            ),
+        ),
+        (
+            "a held above 2^126",
+            set(
+                10,
+                "/body/held",
+                json!("85070591730234615865843651857942052865"),
+            ),
+        ),
+        (
+            "an identity amount of 2^256",
+            set(
+                15,
+                "/body/identity/amount",
+                json!(
+                    "115792089237316195423570985008687907853269984665640564039457584007913129639936"
+                ),
+            ),
+        ),
+    ] {
+        assert!(Record::parse_line(&line).is_err(), "{name} taken");
+    }
+}
+
+#[test]
+fn a_record_built_past_the_bounds_is_not_written_so_the_writer_never_makes_what_replay_refuses() {
+    let past = AMOUNT_BOUND + 1;
+    let built = |seq: usize, change: &dyn Fn(&mut Body)| {
+        let mut record = Record::parse_line(&at(seq)).expect("the vector parses");
+        record.to_line().expect("the vector writes");
+        change(&mut record.body);
+        record
+    };
+    let cases: Vec<(&str, Record)> = vec![
+        (
+            "a balance holding past 2^126",
+            built(10, &|b| {
+                if let Body::CustodyBalance(balance) = b {
+                    balance.held = past;
+                }
+            }),
+        ),
+        (
+            "a balance reserving past 2^126",
+            built(10, &|b| {
+                if let Body::CustodyBalance(balance) = b {
+                    balance.reserved = past - past % 10_000 + 10_000;
+                }
+            }),
+        ),
+        (
+            "an identity amount of 2^256",
+            built(15, &|b| {
+                if let Body::Custody(CustodyEvent::DepositCredited { identity, .. }) = b {
+                    identity.amount = num_bigint::BigUint::from(1u8) << 256u32;
+                }
+            }),
+        ),
+        (
+            "a withdrawal of past 2^126",
+            built(27, &|b| {
+                if let Body::Custody(CustodyEvent::WithdrawalRequested { amount, .. }) = b {
+                    *amount = past;
+                }
+            }),
+        ),
+        (
+            "a reconciliation holding past 2^126",
+            built(68, &|b| {
+                if let Body::Custody(CustodyEvent::Reconciliation { holdings, .. }) = b {
+                    *holdings = past;
+                }
+            }),
+        ),
+    ];
+    let written: Vec<_> = cases
+        .into_iter()
+        .filter(|(_, record)| record.to_line().is_ok())
+        .map(|(name, _)| name)
+        .collect();
+    assert!(written.is_empty(), "written: {written:#?}");
 }
 
 fn store(records: &[Record]) -> BTreeMap<SegmentKey, Vec<u8>> {

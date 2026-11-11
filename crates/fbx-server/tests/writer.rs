@@ -2750,7 +2750,7 @@ async fn after_the_upgrade_the_writer_writes_format_2_balances_and_replays_them(
                 asset: Asset::Usdt,
                 available: i128::try_from(funds.usdt_available).expect("in range"),
                 held: 0,
-                reserved: u64::try_from(funds.usdt_reserved).expect("in range"),
+                reserved: funds.usdt_reserved,
                 book: true,
             })
         )],
@@ -3319,6 +3319,7 @@ async fn the_upgrade_is_refused_while_an_account_holds_a_ledger_id() {
 
 const BTC_RAIL: &str = "BTC/bitcoin-regtest";
 const USDT_RAIL: &str = "USDT/ethereum-anvil";
+const ETH_RAIL: &str = "ETH/ethereum-anvil";
 const USDT_TOKEN: &str = "0x5FbDB2315678afecb367f032d93F642f64180aa3";
 const FOREIGN_TOKEN: &str = "0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512";
 const ADDRESS_A: &str = "bcrt1qdepositaddressforaccountaaaaaaaaaa";
@@ -3329,7 +3330,7 @@ const NOBODY: &str = "bcrt1qaddressboundtonoaccountatallxxxxxx";
 fn deposit_rails() -> Vec<Rail> {
     let mut rails = regtest();
     rails.push(Rail {
-        id: "ETH/ethereum-anvil".to_owned(),
+        id: ETH_RAIL.to_owned(),
         minimum: 0,
         token: None,
     });
@@ -3341,9 +3342,9 @@ fn deposit_rails() -> Vec<Rail> {
     rails
 }
 
-fn transfer(to: &str, amount: u64, txid: u8, token: Option<&str>, network: &str) -> Identity {
+fn transfer(to: &str, amount: u128, txid: u8, token: Option<&str>, network: &str) -> Identity {
     Identity {
-        amount,
+        amount: amount.into(),
         k: 0,
         network: network.to_owned(),
         to: to.to_owned(),
@@ -3352,7 +3353,7 @@ fn transfer(to: &str, amount: u64, txid: u8, token: Option<&str>, network: &str)
     }
 }
 
-fn btc(to: &str, amount: u64, txid: u8) -> Identity {
+fn btc(to: &str, amount: u128, txid: u8) -> Identity {
     transfer(to, amount, txid, None, "bitcoin-regtest")
 }
 
@@ -3682,9 +3683,9 @@ async fn a_credit_format_2_cannot_write_is_refused_before_it_changes_anything() 
         .await
         .expect("bound");
     let usdt = |amount, txid| transfer(address, amount, txid, Some(USDT_TOKEN), "ethereum-anvil");
-    credit(&mut writer, USDT_RAIL, usdt(1 << 63, 7), block(210))
+    credit(&mut writer, USDT_RAIL, usdt(1 << 125, 7), block(210))
         .await
-        .expect("a deposit up to the 2^63 cap");
+        .expect("a deposit up to the 2^125 cap");
     let before = writer.records().await.expect("records").len();
     let funds = writer.engine().funds(A);
     let refused = credit(&mut writer, USDT_RAIL, usdt(1_000_000, 8), block(211))
@@ -3715,9 +3716,9 @@ async fn a_credit_counts_the_reserve_so_a_cancel_never_makes_a_balance_format_2_
         .await
         .expect("bound");
     let usdt = |amount, txid| transfer(address, amount, txid, Some(USDT_TOKEN), "ethereum-anvil");
-    credit(&mut writer, USDT_RAIL, usdt(1 << 63, 7), block(210))
+    credit(&mut writer, USDT_RAIL, usdt(1 << 125, 7), block(210))
         .await
-        .expect("a deposit up to the 2^63 cap");
+        .expect("a deposit up to the 2^125 cap");
     let order = accepted(&mut writer, place(A, 1, Side::Buy, 10_000_000, 1)).await;
     let refused = credit(&mut writer, USDT_RAIL, usdt(1_000_000, 8), block(211))
         .await
@@ -3731,7 +3732,7 @@ async fn a_credit_counts_the_reserve_so_a_cancel_never_makes_a_balance_format_2_
 }
 
 #[tokio::test]
-async fn the_gross_flow_per_asset_stays_within_2_63_so_a_fill_at_the_bound_is_written() {
+async fn the_gross_flow_per_asset_stays_within_2_125_so_a_fill_at_the_bound_is_written() {
     let w = world().await;
     let mut writer = bound_writer(&w).await;
     handle(&mut writer, Request::OpenAccount(B)).await;
@@ -3751,7 +3752,7 @@ async fn the_gross_flow_per_asset_stays_within_2_63_so_a_fill_at_the_bound_is_wr
     credit(
         &mut writer,
         USDT_RAIL,
-        usdt(a_address, (1 << 63) - 20_000_000, 7),
+        usdt(a_address, (1 << 125) - 20_000_000, 7),
         block(210),
     )
     .await
@@ -3811,7 +3812,7 @@ async fn the_gross_flow_per_asset_stays_within_2_63_so_a_fill_at_the_bound_is_wr
             + b.usdt_available
             + b.usdt_reserved
             + writer.engine().fee_account(),
-        1 << 63,
+        1 << 125,
         "the accounts and the fee account hold the asset's whole gross flow"
     );
     let mut writer = restarted(&w, writer).await;
@@ -3841,7 +3842,7 @@ async fn a_house_loss_counts_in_the_gross_flow_so_no_signed_sum_passes_what_form
     credit(
         &mut writer,
         USDT_RAIL,
-        usdt((1 << 63) - 1_000_000, 7),
+        usdt((1 << 125) - 1_000_000, 7),
         block(210),
     )
     .await
@@ -3889,7 +3890,7 @@ async fn suspense_and_house_deposits_count_in_the_gross_flow() {
     credit(
         &mut writer,
         BTC_RAIL,
-        btc(ADDRESS_A, (1 << 63) - 3_000_000, 1),
+        btc(ADDRESS_A, (1 << 125) - 3_000_000, 1),
         block(210),
     )
     .await
@@ -3916,4 +3917,103 @@ async fn suspense_and_house_deposits_count_in_the_gross_flow() {
         .await
         .expect_err("the replay counts suspense and house deposits, so one more passes the cap");
     assert!(after.is_refused(), "{after:?}");
+}
+
+#[tokio::test]
+async fn amounts_past_2_64_are_credited_journaled_and_replayed() {
+    let w = world().await;
+    let mut writer = bound_writer(&w).await;
+    let now = UtcMicros::new(T0 + 2_000);
+    let usdt_address = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8";
+    let eth_house = "0x90F79bf6EB2c4f870365E785982E1f101E93b906";
+    writer.request_address(A, USDT_RAIL).expect("asked");
+    writer
+        .address(A, USDT_RAIL, usdt_address.to_owned(), now)
+        .await
+        .expect("bound");
+    writer
+        .house_address(ETH_RAIL, eth_house.to_owned(), now)
+        .await
+        .expect("an ETH house address");
+    let two_64 = 1u128 << 64;
+    credit(
+        &mut writer,
+        USDT_RAIL,
+        transfer(usdt_address, two_64, 7, Some(USDT_TOKEN), "ethereum-anvil"),
+        block(210),
+    )
+    .await
+    .expect("2^64 micro-USDT");
+    credit(&mut writer, BTC_RAIL, btc(ADDRESS_A, two_64, 8), block(211))
+        .await
+        .expect("2^64 satoshis");
+    let twenty_eth = 20 * 10u128.pow(18);
+    credit(
+        &mut writer,
+        ETH_RAIL,
+        transfer(eth_house, twenty_eth, 9, None, "ethereum-anvil"),
+        block(212),
+    )
+    .await
+    .expect("20 ETH to the house");
+    let funds = writer.engine().funds(A);
+    assert_eq!(funds.usdt_available, two_64);
+    assert_eq!(funds.btc_available, two_64);
+    let lines: Vec<String> = writer
+        .records()
+        .await
+        .expect("records")
+        .iter()
+        .map(|r| r.to_line().expect("a line"))
+        .collect();
+    let house_eth = ledger_id(Ledger::House, Asset::Eth);
+    for (account, asset, amount) in [
+        (A, "USDT", two_64),
+        (A, "BTC", two_64),
+        (house_eth, "ETH", twenty_eth),
+    ] {
+        let id = format!("\"account\":\"{:032x}\"", account.get());
+        let body = format!("\"asset\":\"{asset}\",\"available\":\"{amount}\"");
+        assert!(
+            lines.iter().any(|l| l.contains(&id) && l.contains(&body)),
+            "{asset} balance of {amount}"
+        );
+    }
+    restarted(&w, writer).await;
+}
+
+#[tokio::test]
+async fn a_foreign_token_claiming_10_24_units_is_journaled_as_foreign_and_replays() {
+    let w = world().await;
+    let mut writer = bound_writer(&w).await;
+    let now = UtcMicros::new(T0 + 2_000);
+    let address = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8";
+    writer.request_address(A, USDT_RAIL).expect("asked");
+    writer
+        .address(A, USDT_RAIL, address.to_owned(), now)
+        .await
+        .expect("bound");
+    let spam = "0x1111111111111111111111111111111111111111";
+    credit(
+        &mut writer,
+        USDT_RAIL,
+        transfer(address, 10u128.pow(24), 7, Some(spam), "ethereum-anvil"),
+        block(210),
+    )
+    .await
+    .expect("a foreign token claiming 10^24 units");
+    let line = writer
+        .records()
+        .await
+        .expect("records")
+        .last()
+        .expect("a record")
+        .to_line()
+        .expect("a line");
+    assert!(line.contains("foreign_received"), "{line}");
+    assert!(
+        line.contains("\"amount\":\"1000000000000000000000000\""),
+        "{line}"
+    );
+    restarted(&w, writer).await;
 }

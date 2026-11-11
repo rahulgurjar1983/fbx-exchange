@@ -14,6 +14,13 @@ C = "c3" * 16
 BTC_HOUSE = "ff010000000000000000000000425443"
 
 
+def dead_credit_past_2_126(s):
+    entry = next(e for e in custody(s)["dispositions"] if e[1]["kind"] == "credited")
+    entry[0] = json.dumps(dict(json.loads(entry[0]), amount=str(2**126 + 1)), sort_keys=True, separators=(",", ":"))
+    entry[1]["live"] = False
+    custody(s)["dispositions"].sort(key=lambda e: e[0])
+
+
 def engine(s):
     return s["book"]["engine"]
 
@@ -122,6 +129,9 @@ CARRIED = {
 }
 
 PLANTS = {
+    "a dead credit of our asset past 2^126": (dead_credit_past_2_126, "at most 2^126"),
+    "a gross flow below the baseline, deposits and adjustments it covers": (lambda s: custody(s)["flow"][0].__setitem__(1, 1), "flow"),
+    "a gross flow above 2^126": (lambda s: custody(s)["flow"][0].__setitem__(1, 2**126 + 1), "flow"),
     "format 3": (lambda s: s.update(format=3), "format"),
     "record format 1": (lambda s: s.update(record_format=1), "record_format"),
     "format 1's two assets": (lambda s: s.update(assets=[{"asset": "BTC", "scale": 8}, {"asset": "USDT", "scale": 6}]), "assets"),
@@ -214,6 +224,20 @@ def after_an_outcome(s):
 def part_lot(s):
     account(s, 0)["funds"]["btc_available"] += 1
     custody(s)["baseline"][0][1] += 1
+    custody(s)["flow"][0][1] += 1
+
+
+def past_2_64(s):
+    account(s, 0)["funds"]["btc_available"] += 2**64
+    custody(s)["baseline"][0][1] += 2**64
+    custody(s)["flow"][0][1] += 2**64
+
+
+def foreign_claiming_10_24(s):
+    entry = custody(s)["dispositions"][2]
+    assert entry[1]["kind"] == "foreign", entry
+    entry[0] = json.dumps(dict(json.loads(entry[0]), amount=str(10**24)), sort_keys=True, separators=(",", ":"))
+    custody(s)["dispositions"].sort(key=lambda e: e[0])
 
 
 def no_money(s):
@@ -227,11 +251,33 @@ def no_money(s):
 
 
 TAKEN = {
+    "a foreign transfer claiming 10^24 units": foreign_claiming_10_24,
+    "a gross flow of 2^126": lambda s: custody(s)["flow"][0].__setitem__(1, 2**126),
     "a failure reversed, a bump prepared, and a second failure: the first proof names only the send of its time": failed_reversed_then_bumped,
     "a state after an outcome: no sealed batch, the last frozen reference kept": after_an_outcome,
-    "1 satoshi more available, a part lot, with the baseline that conserves it": part_lot,
+    "1 satoshi more available, a part lot, with the baseline that conserves it and the flow that covers it": part_lot,
+    "an account holding 2^64 satoshis more, with the baseline and gross flow that carry it": past_2_64,
     "a state with no money: no orders, zero funds and fees, an empty custody state and no baseline": no_money,
 }
+
+
+def amount_bytes_problems():
+    sys.path.insert(0, str(HERE))
+    import snapshot_encoding_4 as e4
+    found = []
+    for value, want in [(2**64 - 1, "1bffffffffffffffff"), (2**64, "c249010000000000000000"), (2**126, "c25040000000000000000000000000000000")]:
+        try:
+            got = e4.amount(value).hex()
+        except e4.Refused as refused:
+            got = f"refused: {refused}"
+        if got != want:
+            found.append(f"the amount {value} encodes as {got}, not {want}")
+    try:
+        e4.amount(2**126 + 1)
+        found.append("the amount 2^126 + 1 encodes")
+    except e4.Refused:
+        pass
+    return found
 
 
 def run(state, out):
@@ -241,7 +287,7 @@ def run(state, out):
 
 
 def main():
-    failures = []
+    failures = amount_bytes_problems()
     with tempfile.TemporaryDirectory() as work:
         out = Path(work) / "out.hex"
         r = run(STATE, out)

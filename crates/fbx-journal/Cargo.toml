@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 ed25519-dalek = "3"
 fbx-core = { path = "../fbx-core" }
+num-bigint = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"

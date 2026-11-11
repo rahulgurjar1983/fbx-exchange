@@ -10,6 +10,7 @@ OUT = HERE / "snapshot_encoding_4.hex"
 
 MAX53 = 2**53 - 1
 MAX64 = 2**64 - 1
+AMOUNT = 2**126
 
 SIDE = ["buy", "sell"]
 TIF = ["gtc", "ioc"]
@@ -145,16 +146,16 @@ def lots(v):
 
 
 def sats(v):
-    return uint(v, 0, MAX64, "sats")
+    return amount(v, "sats")
 
 
 def lot_sats(v):
     need(type(v) is int and v % 10000 == 0, f"lot_sats: {v!r} is not a whole number of lots (10,000 satoshis)")
-    return uint(v, 0, MAX64, "lot_sats")
+    return amount(v, "lot_sats")
 
 
 def micros(v):
-    return uint(v, 0, MAX64, "micros")
+    return amount(v, "micros")
 
 
 def time(v):
@@ -365,6 +366,10 @@ def terms(v):
 
 
 def amount(v, what="amount"):
+    if type(v) is int and v > MAX64:
+        need(v <= AMOUNT, f"{what}: {v!r} is above 2^126")
+        magnitude = v.to_bytes((v.bit_length() + 7) // 8, "big")
+        return head(6, 2) + head(2, len(magnitude)) + magnitude
     return uint(v, 0, MAX64, what)
 
 
@@ -424,7 +429,7 @@ def identity_of(v):
         raise Refused(f"identity: {v!r} is not JSON")
     need(isinstance(ident, dict) and set(ident) == {"amount", "k", "network", "to", "token", "txid"}, f"identity: {v!r} does not have section 4's fields")
     need(canonical(ident) == v, f"identity: {v!r} is not canonical JSON")
-    need(isinstance(ident["amount"], str) and re.fullmatch(r"0|[1-9][0-9]*", ident["amount"]) is not None and int(ident["amount"]) <= MAX64, "identity: amount is not a decimal string")
+    need(isinstance(ident["amount"], str) and re.fullmatch(r"0|[1-9][0-9]*", ident["amount"]) is not None and int(ident["amount"]) <= 2**256 - 1, "identity: amount is not a decimal string up to 2^256 - 1")
     need(type(ident["k"]) is int and 0 <= ident["k"] <= MAX53, "identity: k is not 0 to 2^53 - 1")
     need(isinstance(ident["network"], str) and NETWORK.fullmatch(ident["network"]) is not None, "identity: network is not a network id")
     need(isinstance(ident["to"], str) and ADDRESS.fullmatch(ident["to"]) is not None, "identity: to is not an address")
@@ -602,6 +607,7 @@ def custody(v):
             ("paused", paused),
             ("baseline", lambda x: pairs(x, [asset], positive("baseline"), "baseline")),
             ("adjusted", lambda x: pairs(x, [asset], nonzero_signed("adjusted"), "adjusted")),
+            ("flow", lambda x: pairs(x, [asset], positive("flow"), "flow")),
         ],
         "custody",
     )
@@ -757,6 +763,7 @@ def custody_consistent(state):
     need({(a, s): v for a, s, v in c["held"]} == holds, "held is not the open withdrawals' amount plus fee per account and asset")
     for name, d in c["dispositions"]:
         ident = identity_of(name)
+        need(d["kind"] == "foreign" or int(ident["amount"]) <= AMOUNT, "a disposition of our asset, live or not, is at most 2^126; only a foreign one may claim up to 2^256 - 1")
         if d["kind"] == "credited":
             need(d["account"] is not None and d["account"] not in LEDGERS and d["asset"] in USER_ASSETS, "a credited disposition names its user and a user asset")
         elif d["kind"] == "suspense":
@@ -790,6 +797,8 @@ def custody_consistent(state):
                 if e["live"] and fee_coin(w["rail"]) == a:
                     outflow += e["network_fee"]
         need(u + ledgers + fees == base + inflow - outflow + adjusted, f"{a}: U + S + H + F = {u + ledgers + fees} is not B + I - O + J = {base + inflow - outflow + adjusted}")
+        covered = base + inflow + outflow + abs(adjusted)
+        need(dict(c["flow"]).get(a, 0) >= covered, f"{a}: flow {dict(c['flow']).get(a, 0)} is below B + I + O + |J| = {covered}, which it counts at least")
 
 
 def main():

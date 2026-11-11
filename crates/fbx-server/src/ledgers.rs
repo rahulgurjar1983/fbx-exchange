@@ -11,11 +11,19 @@ use crate::error::WriterError;
 
 const ASSETS: [Asset; 4] = [Asset::Btc, Asset::Eth, Asset::Trx, Asset::Usdt];
 
-/// The most gross flow an asset admits: 2^63. A deposit or adjustment that would take G past it
-/// is refused. The room from 2^63 to 2^64 - 1, the most a format-2 amount holds, is kept for
-/// the facts that must be journaled whatever G is, which come with withdrawals ("Number
-/// limits": admission at 2^125 and facts to 2^126 once amounts are 128 bits).
-const ADMIT: u128 = 1 << 63;
+/// The amount of `identity` as one of our assets' amounts, or `None` past 2^126: a token
+/// transfer may claim up to 2^256 - 1, and only one of our assets within the bound enters a sum.
+pub(crate) fn units(identity: &Identity) -> Option<u128> {
+    u128::try_from(&identity.amount)
+        .ok()
+        .filter(|a| *a <= fbx_journal::AMOUNT_BOUND)
+}
+
+/// The most gross flow an asset admits: 2^125 (section 3, "Gross flow"). A deposit or adjustment
+/// that would take G past it is refused. The room from 2^125 to 2^126, the most a format-2
+/// amount holds, is kept for the facts that must be journaled whatever G is, which come with
+/// withdrawals.
+const ADMIT: u128 = 1 << 125;
 
 /// What record format 2 adds to the writer's state (sections 3 and 4): the generation's custody
 /// terms, each asset's house and suspense, the users' holdings per asset, the parts of the
@@ -105,8 +113,7 @@ impl Ledgers {
     /// holdings and fee account, the money record format 1 made (section 4, the term B).
     ///
     /// Refused while an account holds one of section 3's ledger ids, which format 1 never
-    /// reserved, or a holding beyond 2^64 - 1, which format 2's amounts cannot carry (Open item
-    /// 8).
+    /// reserved, or while an asset's B is past [`ADMIT`], where its gross flow would start.
     pub(crate) fn start(terms: Custody, engine: &Engine) -> Result<Self, WriterError> {
         let state = engine.state();
         if let Some(account) = state.accounts.keys().find(|a| ledger_of(**a).is_some()) {
@@ -116,19 +123,10 @@ impl Ledgers {
             )));
         }
         let mut users: BTreeMap<Asset, i128> = ASSETS.iter().map(|a| (*a, 0)).collect();
-        for (id, account) in &state.accounts {
+        for account in state.accounts.values() {
             let f = account.funds;
-            if f.usdt_available.saturating_add(f.usdt_reserved) > u128::from(u64::MAX) {
-                return Err(WriterError::refused(format!(
-                    "account {:032x} holds more USDT than record format 2 can write (2^64 - 1)",
-                    id.get()
-                )));
-            }
             for (asset, held) in [
-                (
-                    Asset::Btc,
-                    u128::from(f.btc_available).saturating_add(u128::from(f.btc_reserved)),
-                ),
+                (Asset::Btc, f.btc_available.saturating_add(f.btc_reserved)),
                 (
                     Asset::Usdt,
                     f.usdt_available.saturating_add(f.usdt_reserved),
@@ -147,7 +145,7 @@ impl Ledgers {
             .collect();
         if let Some((asset, _)) = flow.iter().find(|(_, g)| **g > ADMIT) {
             return Err(WriterError::refused(format!(
-                "format 1 holds more {asset:?} than format 2 admits (2^63 in all)"
+                "format 1 holds more {asset:?} than format 2 admits (2^125 in all)"
             )));
         }
         let zero = || ASSETS.iter().map(|a| (*a, 0)).collect();
@@ -220,7 +218,7 @@ impl Ledgers {
             AdjustReason::Gain => *amount > 0,
             AdjustReason::Seed => *amount > 0 && self.terms.rails().is_empty(),
         };
-        if !allowed || amount.unsigned_abs() > u128::from(u64::MAX) {
+        if !allowed || amount.unsigned_abs() > fbx_journal::AMOUNT_BOUND {
             return Err(WriterError::refused(
                 "a loss is negative, a gain positive, and a seed positive and only without rails",
             ));
@@ -231,7 +229,7 @@ impl Ledgers {
         self.house.insert(*asset, house);
         self.adjusted.insert(*asset, adjusted);
         self.nonces.insert(*nonce);
-        self.flow_by(*asset, amount.unsigned_abs());
+        self.flow_by(*asset, amount.unsigned_abs())?;
         Ok(*asset)
     }
 
@@ -281,15 +279,21 @@ impl Ledgers {
             .saturating_add(amount);
         if total > ADMIT {
             return Err(WriterError::refused(format!(
-                "{asset:?}'s gross flow would pass what format 2 admits (2^63)"
+                "{asset:?}'s gross flow would pass what format 2 admits (2^125)"
             )));
         }
         Ok(())
     }
 
-    fn flow_by(&mut self, asset: Asset, amount: u128) {
+    fn flow_by(&mut self, asset: Asset, amount: u128) -> Result<(), WriterError> {
         let total = self.flow.entry(asset).or_insert(0);
-        *total = total.saturating_add(amount);
+        *total = total
+            .checked_add(amount)
+            .filter(|g| *g <= fbx_journal::AMOUNT_BOUND)
+            .ok_or_else(|| {
+                WriterError::unexpected(format!("{asset:?}'s gross flow passes 2^126"))
+            })?;
+        Ok(())
     }
 
     /// The asset's suspense.
@@ -441,7 +445,7 @@ impl Ledgers {
             {
                 Some(Owner::User(account)) => match self.bound(*account, rail_id) {
                     Some((address, _)) if *address == identity.to => {
-                        if u128::from(identity.amount) >= rail.minimum {
+                        if units(identity).is_none_or(|a| a >= rail.minimum) {
                             Kind::Credited(*account, asset)
                         } else {
                             Kind::Suspense(SuspenseReason::BelowMinimum, asset)
@@ -475,7 +479,12 @@ impl Ledgers {
         block: Block,
         position: Position,
     ) -> Result<(), WriterError> {
-        let amount = i128::from(identity.amount);
+        let amount = match kind {
+            Kind::Foreign => 0,
+            _ => units(&identity)
+                .and_then(|a| i128::try_from(a).ok())
+                .ok_or_else(|| WriterError::refused("an amount of our asset past 2^126"))?,
+        };
         let asset = match kind {
             Kind::Credited(_, asset) | Kind::Suspense(_, asset) | Kind::House(asset) => Some(asset),
             Kind::Foreign => None,
@@ -494,7 +503,7 @@ impl Ledgers {
         if let Some(asset) = asset {
             let i = self.inflow.entry(asset).or_insert(0);
             *i = add(*i, amount)?;
-            self.flow_by(asset, u128::from(identity.amount));
+            self.flow_by(asset, amount.unsigned_abs())?;
         }
         self.dispositions.insert(
             identity,
@@ -581,7 +590,7 @@ mod tests {
                 .get_mut(&AccountId::new(7))
                 .expect("the account")
                 .funds;
-            let beyond = u128::from(u64::MAX).saturating_add(1);
+            let beyond = (1 << 125) + 1;
             if reserved {
                 funds.usdt_reserved = beyond;
             } else {
@@ -603,16 +612,17 @@ mod tests {
             .get_mut(&AccountId::new(7))
             .expect("the account")
             .funds;
-        funds.usdt_available = u128::from(u64::MAX);
+        funds.usdt_available = 1 << 125;
         funds.usdt_reserved = 1;
         let big = Engine::from_state(EngineConfig::spec1(), state);
         let refused =
-            Ledgers::start(terms(), &big).expect_err("available plus reserved beyond 2^64 - 1");
+            Ledgers::start(terms(), &big).expect_err("available plus reserved past 2^125");
         assert!(refused.is_refused(), "{refused:?}");
     }
 
     #[test]
-    fn a_baseline_past_2_63_stops_format_2_from_starting_so_its_gross_flow_starts_within_the_cap() {
+    fn a_baseline_past_2_125_stops_format_2_from_starting_so_its_gross_flow_starts_within_the_cap()
+    {
         let (engine, _) = started();
         let mut state = engine.state();
         state
@@ -620,9 +630,17 @@ mod tests {
             .get_mut(&AccountId::new(7))
             .expect("the account")
             .funds
-            .usdt_available = (1 << 63) + 1;
+            .usdt_available = 1 << 125;
+        let at = Engine::from_state(EngineConfig::spec1(), state.clone());
+        Ledgers::start(terms(), &at).expect("a baseline of exactly 2^125");
+        state
+            .accounts
+            .get_mut(&AccountId::new(7))
+            .expect("the account")
+            .funds
+            .usdt_available = (1 << 125) + 1;
         let big = Engine::from_state(EngineConfig::spec1(), state);
-        let refused = Ledgers::start(terms(), &big).expect_err("a baseline past 2^63");
+        let refused = Ledgers::start(terms(), &big).expect_err("a baseline past 2^125");
         assert!(refused.is_refused(), "{refused:?}");
         let (engine, _) = started();
         let mut state = engine.state();
@@ -631,11 +649,11 @@ mod tests {
             .get_mut(&AccountId::new(7))
             .expect("the account")
             .funds
-            .usdt_available = 1 << 62;
-        state.fee_account = (1 << 62) + 1;
+            .usdt_available = 1 << 124;
+        state.fee_account = (1 << 124) + 1;
         let summed = Engine::from_state(EngineConfig::spec1(), state);
         let refused = Ledgers::start(terms(), &summed)
-            .expect_err("an account and the fees past 2^63 together");
+            .expect_err("an account and the fees past 2^125 together");
         assert!(refused.is_refused(), "{refused:?}");
     }
 

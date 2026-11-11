@@ -1,6 +1,7 @@
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use fbx_core::AccountId;
 use fbx_core::engine::LOT_SATS;
+use num_bigint::BigUint;
 use serde_json::{Map, Value, json};
 
 use crate::custody::{FORMAT_2_RAILS, OperatorKey, is_address};
@@ -36,8 +37,8 @@ pub struct Block {
 /// interface"; record format 2, section 4, "Identity").
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Identity {
-    /// What it moved, in the asset's smallest unit.
-    pub amount: u64,
+    /// What it moved, in the asset's smallest unit: up to 2^256 - 1, whatever a token claims.
+    pub amount: BigUint,
     /// Its index within the transaction.
     pub k: u64,
     /// The network id: its record's rail's network.
@@ -83,7 +84,7 @@ pub struct OperatorSignature {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FinalOut {
     /// What left the holdings for it.
-    pub amount: u64,
+    pub amount: u128,
     /// The attempt.
     pub attempt: u64,
     /// The withdrawal's id.
@@ -290,9 +291,9 @@ pub enum CustodyEvent {
         /// Where to.
         to: String,
         /// How much, in the asset's smallest unit.
-        amount: u64,
+        amount: u128,
         /// The exchange's fee: 0 under record format 2.
-        fee: u64,
+        fee: u128,
         /// The account's own id for it.
         client_id: u64,
     },
@@ -314,7 +315,7 @@ pub enum CustodyEvent {
         /// When it can no longer be mined, if the network has such a time.
         expiry: Option<UtcMicros>,
         /// The network fee, in the rail's fee coin.
-        network_fee: u64,
+        network_fee: u128,
         /// The signed transaction.
         tx: Vec<u8>,
         /// Its id.
@@ -351,7 +352,7 @@ pub enum CustodyEvent {
         /// The block it is in.
         block: Block,
         /// The attempt's prepared network fee.
-        network_fee: u64,
+        network_fee: u128,
         /// The attempt's transaction id.
         txid: [u8; 32],
     },
@@ -374,11 +375,11 @@ pub enum CustodyEvent {
         /// Its occurrence, from 1.
         occurrence: u64,
         /// The withdrawal's amount, paid again.
-        amount: u64,
+        amount: u128,
         /// The block it is in.
         block: Block,
         /// The attempt's prepared network fee.
-        network_fee: u64,
+        network_fee: u128,
         /// The attempt's transaction id.
         txid: [u8; 32],
     },
@@ -398,7 +399,7 @@ pub enum CustodyEvent {
         /// Its occurrence, from 1.
         occurrence: u64,
         /// The prepared network fee of our attempts among the spenders.
-        network_fee: u64,
+        network_fee: u128,
         /// The proof, by attempt rising.
         proof: Vec<ProofAttempt>,
     },
@@ -443,9 +444,9 @@ pub enum CustodyEvent {
         /// The holdings, plus the final outs, less the final ins, less what is owed.
         difference: i128,
         /// What the chain holds at `heights`.
-        holdings: u64,
+        holdings: u128,
         /// What the journal owes at `cut`.
-        owed: u64,
+        owed: u128,
         /// The rails' heights, by rail.
         heights: Vec<RailHeight>,
         /// Deposits the chain shows as final that the journal does not yet hold, by canonical
@@ -735,7 +736,43 @@ impl CustodyEvent {
             check_rail(rail)?;
         }
         self.check_fields()?;
+        self.check_amounts()?;
         self.check_identity()
+    }
+
+    fn check_amounts(&self) -> Result<(), JournalError> {
+        let amounts: Vec<u128> = match self {
+            Self::WithdrawalRequested { amount, fee, .. } => vec![*amount, *fee],
+            Self::WithdrawalPrepared { network_fee, .. }
+            | Self::WithdrawalCompleted { network_fee, .. }
+            | Self::WithdrawalFailed { network_fee, .. } => vec![*network_fee],
+            Self::WithdrawalPaidTwice {
+                amount,
+                network_fee,
+                ..
+            } => vec![*amount, *network_fee],
+            Self::Reconciliation {
+                holdings,
+                owed,
+                final_unjournaled_in,
+                final_unjournaled_out,
+                foreign,
+                ..
+            } => {
+                for identity in final_unjournaled_in.iter().chain(foreign) {
+                    check_identity_grammar(identity)?;
+                }
+                [*holdings, *owed]
+                    .into_iter()
+                    .chain(final_unjournaled_out.iter().map(|o| o.amount))
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+        for amount in amounts {
+            bounded(amount)?;
+        }
+        Ok(())
     }
 
     fn check_account(&self, account: Option<AccountId>) -> Result<(), JournalError> {
@@ -1009,9 +1046,9 @@ pub struct CustodyBalance {
     /// Free, in the asset's smallest unit; negative is a debt.
     pub available: i128,
     /// Held by withdrawals.
-    pub held: u64,
+    pub held: u128,
     /// Held by open orders.
-    pub reserved: u64,
+    pub reserved: u128,
     /// Whether its cause names the book.
     pub book: bool,
 }
@@ -1032,8 +1069,8 @@ impl CustodyBalance {
         Ok(Self {
             asset: asset_2(text(f, "asset")?)?,
             available: signed(f, "available")?,
-            held: amount_64(f, "held")?,
-            reserved: amount_64(f, "reserved")?,
+            held: amount_126(f, "held")?,
+            reserved: amount_126(f, "reserved")?,
             book: match f.get("book") {
                 Some(Value::Null) => false,
                 Some(Value::String(b)) if b == crate::kinds::BOOK => true,
@@ -1049,7 +1086,9 @@ impl CustodyBalance {
 
     pub(crate) fn check(&self, account: Option<AccountId>) -> Result<(), JournalError> {
         check_signed(self.available)?;
-        if self.asset == Asset::Btc && !self.reserved.is_multiple_of(LOT_SATS) {
+        bounded(self.held)?;
+        bounded(self.reserved)?;
+        if self.asset == Asset::Btc && !self.reserved.is_multiple_of(u128::from(LOT_SATS)) {
             return Err(JournalError::new(
                 "a BTC reserve that is not whole lots",
                 self.reserved,
@@ -1201,6 +1240,12 @@ fn check_network(s: &str) -> bool {
 }
 
 fn check_identity_grammar(identity: &Identity) -> Result<(), JournalError> {
+    if identity.amount.bits() > 256 {
+        return Err(JournalError::new(
+            "an identity amount above 2^256 - 1",
+            identity.amount.to_string(),
+        ));
+    }
     check_address(&identity.to)?;
     if let Some(token) = &identity.token {
         check_address(token)?;
@@ -1212,10 +1257,10 @@ fn check_identity_grammar(identity: &Identity) -> Result<(), JournalError> {
 }
 
 fn check_signed(n: i128) -> Result<(), JournalError> {
-    if n.unsigned_abs() <= u128::from(u64::MAX) {
+    if n.unsigned_abs() <= AMOUNT_BOUND {
         Ok(())
     } else {
-        Err(JournalError::new("a signed amount beyond 2^64 - 1", n))
+        Err(JournalError::new("a signed amount beyond 2^126", n))
     }
 }
 
@@ -1252,18 +1297,46 @@ fn signed(f: &Map<String, Value>, name: &'static str) -> Result<i128, JournalErr
         .as_str()
         .ok_or(JournalError::new("not a signed decimal string", name))?;
     let (negative, digits) = s.strip_prefix('-').map_or((false, s), |d| (true, d));
-    let magnitude = u64::try_from(decimal(&Value::String(digits.to_owned()))?)
-        .map_err(|e| JournalError::new("an amount above 2^64 - 1", e))?;
+    let magnitude = bounded(decimal(&Value::String(digits.to_owned()))?)?;
     if negative && magnitude == 0 {
         return Err(JournalError::new("a signed decimal \"-0\"", name));
     }
-    let n = i128::from(magnitude);
+    let n = i128::try_from(magnitude).map_err(|e| JournalError::new("an amount above 2^126", e))?;
     Ok(if negative { n.saturating_neg() } else { n })
 }
 
-fn amount_64(f: &Map<String, Value>, name: &'static str) -> Result<u64, JournalError> {
-    u64::try_from(decimal(field(f, name)?)?)
-        .map_err(|e| JournalError::new("an amount above 2^64 - 1", e))
+/// The most an amount of one of our assets holds under record format 2: 2^126 base units
+/// (section 1, Open item 8).
+pub const AMOUNT_BOUND: u128 = 1 << 126;
+
+fn bounded(n: u128) -> Result<u128, JournalError> {
+    if n <= AMOUNT_BOUND {
+        Ok(n)
+    } else {
+        Err(JournalError::new("an amount above 2^126", n))
+    }
+}
+
+fn amount_126(f: &Map<String, Value>, name: &'static str) -> Result<u128, JournalError> {
+    bounded(decimal(field(f, name)?)?)
+}
+
+fn units(f: &Map<String, Value>, name: &'static str) -> Result<BigUint, JournalError> {
+    let s = field(f, name)?
+        .as_str()
+        .ok_or(JournalError::new("not a decimal string", name))?;
+    let canonical =
+        !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && (s == "0" || !s.starts_with('0'));
+    if !canonical {
+        return Err(JournalError::new("not a canonical decimal string", s));
+    }
+    let n: BigUint = s
+        .parse()
+        .map_err(|e| JournalError::new("not a decimal string", e))?;
+    if n.bits() > 256 {
+        return Err(JournalError::new("an identity amount above 2^256 - 1", s));
+    }
+    Ok(n)
 }
 
 fn from_1(f: &Map<String, Value>, name: &'static str) -> Result<u64, JournalError> {
@@ -1341,7 +1414,7 @@ fn position_value(p: Position) -> Value {
 fn identity(value: &Value) -> Result<Identity, JournalError> {
     let f = fields(value, &["amount", "k", "network", "to", "token", "txid"])?;
     let identity = Identity {
-        amount: amount_64(f, "amount")?,
+        amount: units(f, "amount")?,
         k: number(f, "k")?,
         network: text(f, "network")?.to_owned(),
         to: text(f, "to")?.to_owned(),
@@ -1593,8 +1666,8 @@ fn addressed(kind: &str, value: &Value) -> Result<CustodyEvent, JournalError> {
             CustodyEvent::WithdrawalRequested {
                 rail: rail_id(f)?,
                 to: address(f, "to")?,
-                amount: amount_64(f, "amount")?,
-                fee: amount_64(f, "fee")?,
+                amount: amount_126(f, "amount")?,
+                fee: amount_126(f, "fee")?,
                 client_id: number(f, "client_id")?,
             }
         }
@@ -1776,7 +1849,7 @@ fn attempt_money(kind: &str, value: &Value) -> Result<CustodyEvent, JournalError
                     Value::Null => None,
                     _ => Some(parse_time(text(f, "expiry")?)?),
                 },
-                network_fee: amount_64(f, "network_fee")?,
+                network_fee: amount_126(f, "network_fee")?,
                 tx: hex_vec(text(f, "tx")?)?,
                 txid: hash_64(f, "txid")?,
             }
@@ -1798,7 +1871,7 @@ fn attempt_money(kind: &str, value: &Value) -> Result<CustodyEvent, JournalError
                 attempt: from_1(f, "attempt")?,
                 occurrence: from_1(f, "occurrence")?,
                 block: block(field(f, "block")?)?,
-                network_fee: amount_64(f, "network_fee")?,
+                network_fee: amount_126(f, "network_fee")?,
                 txid: hash_64(f, "txid")?,
             }
         }
@@ -1819,9 +1892,9 @@ fn attempt_money(kind: &str, value: &Value) -> Result<CustodyEvent, JournalError
                 id: from_1(f, "id")?,
                 attempt: from_1(f, "attempt")?,
                 occurrence: from_1(f, "occurrence")?,
-                amount: amount_64(f, "amount")?,
+                amount: amount_126(f, "amount")?,
                 block: block(field(f, "block")?)?,
-                network_fee: amount_64(f, "network_fee")?,
+                network_fee: amount_126(f, "network_fee")?,
                 txid: hash_64(f, "txid")?,
             }
         }
@@ -1893,7 +1966,7 @@ fn failed(value: &Value) -> Result<CustodyEvent, JournalError> {
     Ok(CustodyEvent::WithdrawalFailed {
         id: from_1(f, "id")?,
         occurrence: from_1(f, "occurrence")?,
-        network_fee: amount_64(f, "network_fee")?,
+        network_fee: amount_126(f, "network_fee")?,
         proof: list(f, "proof")?
             .iter()
             .map(|p| {
@@ -1935,8 +2008,8 @@ fn reconciliation(value: &Value) -> Result<CustodyEvent, JournalError> {
         asset: asset_2(text(f, "asset")?)?,
         cut: position(field(f, "cut")?)?,
         difference: signed(f, "difference")?,
-        holdings: amount_64(f, "holdings")?,
-        owed: amount_64(f, "owed")?,
+        holdings: amount_126(f, "holdings")?,
+        owed: amount_126(f, "owed")?,
         heights: list(f, "heights")?
             .iter()
             .map(|h| {
@@ -1956,7 +2029,7 @@ fn reconciliation(value: &Value) -> Result<CustodyEvent, JournalError> {
             .map(|o| {
                 let o = fields(o, &["amount", "attempt", "id"])?;
                 Ok(FinalOut {
-                    amount: amount_64(o, "amount")?,
+                    amount: amount_126(o, "amount")?,
                     attempt: from_1(o, "attempt")?,
                     id: from_1(o, "id")?,
                 })

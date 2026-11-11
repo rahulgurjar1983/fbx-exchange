@@ -222,9 +222,9 @@ pub struct Funds {
     /// USDT held by open buys.
     pub usdt_reserved: u128,
     /// Free BTC, in satoshis.
-    pub btc_available: u64,
+    pub btc_available: u128,
     /// BTC held by open sells, in satoshis.
-    pub btc_reserved: u64,
+    pub btc_reserved: u128,
 }
 
 /// An open order as its account sees it.
@@ -518,7 +518,7 @@ impl Engine {
         let btc = a
             .funds
             .btc_available
-            .checked_add(BTC_FAUCET_SATS)
+            .checked_add(u128::from(BTC_FAUCET_SATS))
             .ok_or(Reject::Funds)?;
         a.funds.usdt_available = usdt;
         a.funds.btc_available = btc;
@@ -533,7 +533,7 @@ impl Engine {
     ///
     /// Refuses, changing nothing, an unknown account, a credit while the last batch's queued
     /// requests are still being applied, or one that would overflow.
-    pub fn credit_btc(&mut self, account: AccountId, sats: u64) -> Result<(), Reject> {
+    pub fn credit_btc(&mut self, account: AccountId, sats: u128) -> Result<(), Reject> {
         if self.draining() {
             return Err(Reject::OutcomePending);
         }
@@ -1089,8 +1089,14 @@ impl Engine {
             }
             Side::Sell => {
                 let sats = sats(place.lots).ok_or(Reject::Funds)?;
-                let left = funds.btc_available.checked_sub(sats).ok_or(Reject::Funds)?;
-                let reserved = funds.btc_reserved.checked_add(sats).ok_or(Reject::Funds)?;
+                let left = funds
+                    .btc_available
+                    .checked_sub(u128::from(sats))
+                    .ok_or(Reject::Funds)?;
+                let reserved = funds
+                    .btc_reserved
+                    .checked_add(u128::from(sats))
+                    .ok_or(Reject::Funds)?;
                 funds.btc_available = left;
                 funds.btc_reserved = reserved;
                 Held::Btc(sats)
@@ -1192,10 +1198,10 @@ impl Engine {
                 funds.usdt_available = funds
                     .usdt_available
                     .checked_add(reserved.checked_sub(paid)?)?;
-                funds.btc_available = funds.btc_available.checked_add(sats(filled)?)?;
+                funds.btc_available = funds.btc_available.checked_add(u128::from(sats(filled)?))?;
             }
             Side::Sell => {
-                funds.btc_reserved = funds.btc_reserved.checked_sub(sats(filled)?)?;
+                funds.btc_reserved = funds.btc_reserved.checked_sub(u128::from(sats(filled)?))?;
                 funds.usdt_available = funds.usdt_available.checked_add(cost(price, filled)?)?;
             }
         }
@@ -1239,8 +1245,8 @@ impl Engine {
             Side::Sell => {
                 if let Some(back) = sats(lots)
                     && let (Some(reserved), Some(free)) = (
-                        a.funds.btc_reserved.checked_sub(back),
-                        a.funds.btc_available.checked_add(back),
+                        a.funds.btc_reserved.checked_sub(u128::from(back)),
+                        a.funds.btc_available.checked_add(u128::from(back)),
                     )
                 {
                     a.funds.btc_reserved = reserved;

@@ -12,7 +12,7 @@ use fbx_journal::{
 };
 
 use crate::error::WriterError;
-use crate::ledgers::{Classified, Kind, Ledgers, rail_asset};
+use crate::ledgers::{Classified, Kind, Ledgers, rail_asset, units};
 use crate::writer::{RULE_VERSION, Request};
 
 /// The final answer to a request that waited for an outcome (spec 1 rule 4).
@@ -274,7 +274,8 @@ impl Book {
             Classified::New(kind, occurrence) => (kind, occurrence),
         };
         if let Kind::Credited(_, asset) | Kind::Suspense(_, asset) | Kind::House(asset) = kind {
-            self.custody()?.admit(asset, u128::from(identity.amount))?;
+            self.custody()?
+                .admit(asset, units(&identity).unwrap_or(u128::MAX))?;
         }
         let rail_id = rail.to_owned();
         let (account, event) = match kind {
@@ -323,9 +324,12 @@ impl Book {
             .map_err(WriterError::refused)?;
         if let Kind::Credited(user, asset) = kind {
             let before = self.funds([user]);
+            let amount = units(&identity).ok_or_else(|| {
+                WriterError::unexpected("a credit past 2^126 that admission took")
+            })?;
             match asset {
-                Asset::Btc => self.engine.credit_btc(user, identity.amount),
-                _ => self.engine.credit_usdt(user, u128::from(identity.amount)),
+                Asset::Btc => self.engine.credit_btc(user, amount),
+                _ => self.engine.credit_usdt(user, amount),
             }
             .map_err(|r| WriterError::unexpected(format!("a credit the engine refused: {r:?}")))?;
             self.balances(&before, tx, false)?;
@@ -466,8 +470,8 @@ impl Book {
                 (
                     Asset::Btc,
                     (new.btc_available, new.btc_reserved) != (old.btc_available, old.btc_reserved),
-                    u128::from(new.btc_available),
-                    u128::from(new.btc_reserved),
+                    new.btc_available,
+                    new.btc_reserved,
                 ),
                 (
                     Asset::Usdt,
@@ -479,8 +483,8 @@ impl Book {
             ];
             let held = [
                 (
-                    u128::from(old.btc_available).saturating_add(u128::from(old.btc_reserved)),
-                    u128::from(new.btc_available).saturating_add(u128::from(new.btc_reserved)),
+                    old.btc_available.saturating_add(old.btc_reserved),
+                    new.btc_available.saturating_add(new.btc_reserved),
                 ),
                 (
                     old.usdt_available.saturating_add(old.usdt_reserved),
@@ -1021,7 +1025,7 @@ fn balance(
             asset,
             available: i128::try_from(available).map_err(WriterError::unexpected)?,
             held: 0,
-            reserved: u64::try_from(reserved).map_err(WriterError::unexpected)?,
+            reserved,
             book,
         }),
     })

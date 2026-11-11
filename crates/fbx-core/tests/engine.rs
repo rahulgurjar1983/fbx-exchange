@@ -344,7 +344,7 @@ fn a_fill_moves_both_assets_and_returns_the_unused_reserve() {
         Funds {
             usdt_available: USDT_FAUCET_MICROS - u128::from(p) * 10 - FEE,
             usdt_reserved: 0,
-            btc_available: BTC_FAUCET_SATS + 10 * LOT_SATS,
+            btc_available: u128::from(BTC_FAUCET_SATS + 10 * LOT_SATS),
             btc_reserved: 0,
         }
     );
@@ -353,7 +353,7 @@ fn a_fill_moves_both_assets_and_returns_the_unused_reserve() {
         Funds {
             usdt_available: USDT_FAUCET_MICROS + u128::from(p) * 10 - FEE,
             usdt_reserved: 0,
-            btc_available: BTC_FAUCET_SATS - 10 * LOT_SATS,
+            btc_available: u128::from(BTC_FAUCET_SATS - 10 * LOT_SATS),
             btc_reserved: 0,
         }
     );
@@ -792,7 +792,7 @@ fn random_run(seed: u64, steps: usize) -> (Engine, Vec<AccountId>, Vec<Input>, V
 
 fn check(engine: &Engine, accounts: &[AccountId]) {
     let mut usdt = 0u128;
-    let mut btc = 0u64;
+    let mut btc = 0u128;
     for a in accounts {
         let f = engine.funds(*a);
         usdt += f.usdt_available + f.usdt_reserved;
@@ -825,7 +825,8 @@ fn check(engine: &Engine, accounts: &[AccountId]) {
             "every buy in the open batch holds the whole fee"
         );
         assert_eq!(
-            f.btc_reserved, held_btc,
+            f.btc_reserved,
+            u128::from(held_btc),
             "{a:?}'s BTC reserve is its open sells"
         );
     }
@@ -837,7 +838,7 @@ fn check(engine: &Engine, accounts: &[AccountId]) {
     );
     assert_eq!(
         btc,
-        BTC_FAUCET_SATS * u64::try_from(accounts.len()).expect("small"),
+        u128::from(BTC_FAUCET_SATS) * u128::try_from(accounts.len()).expect("small"),
         "BTC is conserved"
     );
 }
@@ -1361,7 +1362,7 @@ fn a_deposit_credits_any_number_of_satoshis_or_micro_usdt_and_a_reserve_stays_wh
         Err(Reject::UnknownAccount)
     );
     assert_eq!(
-        engine.credit_btc(a, u64::MAX),
+        engine.credit_btc(a, u128::MAX),
         Err(Reject::Funds),
         "a credit that would overflow is refused and changes nothing"
     );
