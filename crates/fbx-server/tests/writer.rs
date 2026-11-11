@@ -3729,3 +3729,56 @@ async fn a_credit_counts_the_reserve_so_a_cancel_never_makes_a_balance_format_2_
     ));
     restarted(&w, writer).await;
 }
+
+#[tokio::test]
+async fn money_ever_added_per_asset_stays_within_2_64_so_no_fill_faucet_or_cancel_overflows() {
+    let w = world().await;
+    let mut writer = bound_writer(&w).await;
+    handle(&mut writer, Request::OpenAccount(B)).await;
+    let now = UtcMicros::new(T0 + 2_000);
+    let (a_address, b_address) = (
+        "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+        "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+    );
+    for (account, address) in [(A, a_address), (B, b_address)] {
+        writer.request_address(account, USDT_RAIL).expect("asked");
+        writer
+            .address(account, USDT_RAIL, address.to_owned(), now)
+            .await
+            .expect("bound");
+    }
+    let usdt = |to, amount, txid| transfer(to, amount, txid, Some(USDT_TOKEN), "ethereum-anvil");
+    credit(
+        &mut writer,
+        USDT_RAIL,
+        usdt(a_address, u64::MAX - 1_000_000, 7),
+        block(210),
+    )
+    .await
+    .expect("a deposit just under the cap");
+    let refused = credit(
+        &mut writer,
+        USDT_RAIL,
+        usdt(b_address, 2_000_000, 8),
+        block(211),
+    )
+    .await
+    .expect_err("a deposit to another account that passes what the asset can ever hold");
+    assert!(refused.is_refused(), "{refused:?}");
+    credit(
+        &mut writer,
+        USDT_RAIL,
+        usdt(b_address, 1_000_000, 9),
+        block(212),
+    )
+    .await
+    .expect("a deposit up to the cap");
+    let gain = adjust(
+        &mut writer,
+        adjustment(Asset::Usdt, 1, AdjustReason::Gain, 50),
+    )
+    .await
+    .expect_err("a gain past the cap");
+    assert!(gain.is_refused(), "{gain:?}");
+    restarted(&w, writer).await;
+}
