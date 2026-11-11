@@ -533,6 +533,8 @@ class Replay:
         if kind != "foreign_received":
             over_ceiling = amount > CEILINGS[asset]
             over_flow = not over_ceiling and self.flow[asset] + amount > ADMIT
+            if kind == "deposit_quarantined" and asset != asset_of(rail):
+                checks["a quarantined wrong_asset paid a deposit address of its rail (section 4)"] = owner is not None and owner[1] == rail
             if kind == "deposit_quarantined":
                 checks["a quarantine's reason holds: over_ceiling above its asset's ceiling, else over_flow past the gross-flow cap (section 3)"] = (body["reason"] == "over_ceiling" and over_ceiling) or (body["reason"] == "over_flow" and over_flow)
             else:
@@ -872,7 +874,11 @@ def custody_checks(j, record, gen):
         else:
             checks["deposit_suspense's token is its rail's token and its asset the rail's"] = token == gen.rails[rail]["token"] and body["asset"] == asset_of(rail)
     if kind == "deposit_quarantined":
-        checks["a quarantine's token is its rail's token and its asset the rail's"] = body["identity"]["token"] == gen.rails[rail]["token"] and body["asset"] == asset_of(rail)
+        token = body["identity"]["token"]
+        own = token == gen.rails[rail]["token"] and body["asset"] == asset_of(rail)
+        others = [r for r in gen.rails.values() if network_of(r["rail"]) == network_of(rail) and r["rail"] != rail and r["token"] == token]
+        wrong = len(others) == 1 and body["asset"] == asset_of(others[0]["rail"])
+        checks["a quarantine's token is its rail's and its asset the rail's, or another rail's token on the network and that rail's asset (section 4)"] = own or wrong
     if kind == "foreign_received":
         token = body["identity"]["token"]
         checks["a foreign entry's token is none of the network's rails'"] = all(r["token"] != token for r in gen.rails.values() if network_of(r["rail"]) == network_of(rail))

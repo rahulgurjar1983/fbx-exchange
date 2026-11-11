@@ -46,6 +46,7 @@ pub(crate) struct Ledgers {
     dispositions: HashMap<Identity, Disposition>,
     debt: BTreeMap<(AccountId, Asset), u128>,
     removals: HashMap<(Identity, u64), Position>,
+    credits_out: HashMap<(Identity, u64), Position>,
 }
 
 /// Who an address on a network belongs to.
@@ -78,6 +79,7 @@ struct Disposition {
     block: Block,
     position: Position,
     live: bool,
+    credited_to: Option<AccountId>,
 }
 
 /// What `credit` must write for a transfer: nothing new (a repeat of a live disposition in the
@@ -169,6 +171,7 @@ impl Ledgers {
             dispositions: HashMap::new(),
             debt: BTreeMap::new(),
             removals: HashMap::new(),
+            credits_out: HashMap::new(),
         })
     }
 
@@ -334,7 +337,7 @@ impl Ledgers {
         &self,
         identity: &Identity,
         occurrence: u64,
-    ) -> Result<(Kind, u128), WriterError> {
+    ) -> Result<(Kind, u128, Option<AccountId>), WriterError> {
         let d = self
             .dispositions
             .get(identity)
@@ -347,7 +350,78 @@ impl Ledgers {
             _ => units(identity)
                 .ok_or_else(|| WriterError::unexpected("a live disposition past 2^126"))?,
         };
-        Ok((d.kind, amount))
+        Ok((d.kind, amount, d.credited_to))
+    }
+
+    /// The position of the `suspense_credited` already journaled for `identity`'s `occurrence`,
+    /// if any: a repeat answers it and writes nothing.
+    pub(crate) fn credited_out_at(&self, identity: &Identity, occurrence: u64) -> Option<Position> {
+        self.credits_out
+            .get(&(identity.clone(), occurrence))
+            .copied()
+    }
+
+    /// Checks that `identity`'s disposition of `occurrence` is a live suspense entry no one has
+    /// credited out yet, not a `wrong_asset` and not of a gas asset, and returns its asset and
+    /// amount (section 4, "Deposits"). Changes nothing.
+    pub(crate) fn credit_out_check(
+        &self,
+        identity: &Identity,
+        occurrence: u64,
+    ) -> Result<(Asset, u128), WriterError> {
+        let d = self
+            .dispositions
+            .get(identity)
+            .filter(|d| d.live && d.occurrence == occurrence)
+            .ok_or_else(|| {
+                WriterError::refused("no live disposition of that transfer and occurrence")
+            })?;
+        let Kind::Suspense(reason, asset) = d.kind else {
+            return Err(WriterError::refused(
+                "only a suspense entry is credited out",
+            ));
+        };
+        if reason == SuspenseReason::WrongAsset {
+            return Err(WriterError::refused(
+                "a wrong_asset entry is never credited out",
+            ));
+        }
+        if !matches!(asset, Asset::Btc | Asset::Usdt) {
+            return Err(WriterError::refused(
+                "a gas asset's entry is never credited to an account",
+            ));
+        }
+        if d.credited_to.is_some() {
+            return Err(WriterError::refused("the entry was credited out already"));
+        }
+        let amount = units(identity)
+            .ok_or_else(|| WriterError::unexpected("a suspense entry past 2^126"))?;
+        Ok((asset, amount))
+    }
+
+    /// Books a credit out [`Self::credit_out_check`] checked: the entry leaves suspense for
+    /// `account`, and its record answers any repeat.
+    pub(crate) fn credited_out(
+        &mut self,
+        identity: &Identity,
+        occurrence: u64,
+        account: AccountId,
+        asset: Asset,
+        amount: u128,
+        position: Position,
+    ) -> Result<(), WriterError> {
+        let less = i128::try_from(amount)
+            .ok()
+            .and_then(i128::checked_neg)
+            .ok_or_else(|| WriterError::unexpected("a credit out of range"))?;
+        let s = self.suspense.entry(asset).or_insert(0);
+        *s = add(*s, less)?;
+        if let Some(d) = self.dispositions.get_mut(identity) {
+            d.credited_to = Some(account);
+        }
+        self.credits_out
+            .insert((identity.clone(), occurrence), position);
+        Ok(())
     }
 
     /// Books a removal [`Self::removal`] checked: the disposition is no longer live; suspense
@@ -360,6 +434,7 @@ impl Ledgers {
         kind: Kind,
         amount: u128,
         position: Position,
+        credited_out: bool,
     ) -> Result<(), WriterError> {
         self.removals
             .insert((identity.clone(), occurrence), position);
@@ -369,8 +444,10 @@ impl Ledgers {
             .ok_or_else(|| WriterError::unexpected("a removal out of range"))?;
         let asset = match kind {
             Kind::Suspense(_, asset) => {
-                let s = self.suspense.entry(asset).or_insert(0);
-                *s = add(*s, less)?;
+                if !credited_out {
+                    let s = self.suspense.entry(asset).or_insert(0);
+                    *s = add(*s, less)?;
+                }
                 Some(asset)
             }
             Kind::House(asset) => {
@@ -519,16 +596,28 @@ impl Ledgers {
             .get(identity)
             .map_or(1, |d| d.occurrence.saturating_add(1));
         let asset = rail_asset(rail_id).ok_or_else(|| WriterError::refused("an unknown asset"))?;
-        let ours_elsewhere = self.terms.rails().iter().any(|r| {
+        let other = self.terms.rails().iter().find(|r| {
             r.id != rail.id && network(&r.id) == network(rail_id) && r.token == identity.token
         });
         let kind = if identity.token != rail.token {
-            if ours_elsewhere {
-                return Err(WriterError::refused(
-                    "a transfer of another rail's asset: wrong_asset is step 4b's",
-                ));
+            match other {
+                None => Kind::Foreign,
+                Some(other) => {
+                    let paid_ours = matches!(
+                        self.owners.get(&(network(rail_id).to_owned(), identity.to.clone())),
+                        Some(Owner::User(account))
+                            if self.bound(*account, rail_id).is_some_and(|(a, _)| *a == identity.to)
+                    );
+                    if !paid_ours {
+                        return Err(WriterError::refused(
+                            "another rail's asset sent to an address that is not this rail's deposit address",
+                        ));
+                    }
+                    let asset = rail_asset(&other.id)
+                        .ok_or_else(|| WriterError::refused("an unknown asset"))?;
+                    Kind::Suspense(SuspenseReason::WrongAsset, asset)
+                }
             }
-            Kind::Foreign
         } else if self
             .houses
             .contains_key(&(rail_id.to_owned(), identity.to.clone()))
@@ -632,6 +721,7 @@ impl Ledgers {
                 block,
                 position,
                 live: true,
+                credited_to: None,
             },
         );
         Ok(())

@@ -7,8 +7,8 @@ use fbx_core::engine::{
 use fbx_core::{AccountId, BatchId, OrderId, Outcome, Price, Seq, Side, curves};
 use fbx_journal::{
     Asset, BOOK, Block, Body, Chain, Commitment, Credit, Custody, CustodyBalance, CustodyEvent,
-    Identity, Ledger, Position, Record, RecordFormat, RecordedOutcome, SealedOrder, SealedState,
-    SkipReason, UtcMicros, ledger_id,
+    Identity, Ledger, OperatorKey, Position, Record, RecordFormat, RecordedOutcome, SealedOrder,
+    SealedState, SkipReason, UtcMicros, ledger_id, ledger_of,
 };
 
 use crate::error::WriterError;
@@ -539,6 +539,58 @@ impl Book {
         Ok(())
     }
 
+    /// Writes `suspense_credited`: an operator moves a live, uncredited suspense entry of a user
+    /// asset to `account`, as evidence shows the transfer was theirs (record format 2, section
+    /// 4, "Deposits"). The credit pays the account's debt first; a repeat answers the first
+    /// record and writes nothing.
+    pub(crate) fn credit_out(
+        &mut self,
+        tx: &mut Tx,
+        identity: &Identity,
+        occurrence: u64,
+        account: AccountId,
+        operator: OperatorKey,
+        evidence: String,
+    ) -> Result<Position, WriterError> {
+        if let Some(first) = self.custody()?.credited_out_at(identity, occurrence) {
+            return Ok(first);
+        }
+        let (asset, amount) = self.custody()?.credit_out_check(identity, occurrence)?;
+        if ledger_of(account).is_some() || !self.engine.has_account(account) {
+            return Err(WriterError::refused(
+                "a suspense entry is credited only to a user's open account",
+            ));
+        }
+        let position = tx
+            .push(
+                Some(account),
+                Body::Custody(CustodyEvent::SuspenseCredited {
+                    identity: identity.clone(),
+                    occurrence,
+                    operator,
+                    evidence,
+                }),
+            )
+            .map_err(WriterError::refused)?;
+        let before = self.funds([account]);
+        match asset {
+            Asset::Btc => self.engine.credit_btc(account, amount),
+            _ => self.engine.credit_usdt(account, amount),
+        }
+        .map_err(|r| WriterError::unexpected(format!("a credit the engine refused: {r:?}")))?;
+        self.balances(&before, tx, false)?;
+        let ledgers = self
+            .ledgers
+            .as_mut()
+            .ok_or_else(|| WriterError::unexpected("no custody state"))?;
+        ledgers.credited_out(identity, occurrence, account, asset, amount, position)?;
+        tx.push(
+            Some(ledger_id(Ledger::Suspense, asset)),
+            house_balance(asset, ledgers.suspense(asset)),
+        )?;
+        Ok(position)
+    }
+
     /// Writes `deposit_removed` for the transfer's live disposition of `occurrence` and reverses
     /// it (record format 2, section 4, "Deposits"): a credit is taken back from the account,
     /// into debt for what its free funds cannot cover; suspense and house funding leave their
@@ -552,12 +604,18 @@ impl Book {
         if let Some(first) = self.custody()?.removed_at(identity, occurrence) {
             return Ok(first);
         }
-        let (kind, amount) = self.custody()?.removal(identity, occurrence)?;
-        let account = match kind {
-            Kind::Credited(user, _) => Some(user),
-            Kind::Suspense(_, asset) => Some(ledger_id(Ledger::Suspense, asset)),
-            Kind::House(asset) => Some(ledger_id(Ledger::House, asset)),
-            Kind::Foreign | Kind::Quarantined(..) => None,
+        let (kind, amount, credited_to) = self.custody()?.removal(identity, occurrence)?;
+        let debtor = match (kind, credited_to) {
+            (Kind::Credited(user, asset), _) | (Kind::Suspense(_, asset), Some(user)) => {
+                Some((user, asset))
+            }
+            _ => None,
+        };
+        let account = match (kind, debtor) {
+            (_, Some((user, _))) => Some(user),
+            (Kind::Suspense(_, asset), None) => Some(ledger_id(Ledger::Suspense, asset)),
+            (Kind::House(asset), None) => Some(ledger_id(Ledger::House, asset)),
+            _ => None,
         };
         let position = tx
             .push(
@@ -568,7 +626,7 @@ impl Book {
                 }),
             )
             .map_err(WriterError::refused)?;
-        if let Kind::Credited(user, asset) = kind {
+        if let Some((user, asset)) = debtor {
             let before = self.funds([user]);
             let taken = match asset {
                 Asset::Btc => self.engine.take_btc(user, amount),
@@ -589,8 +647,15 @@ impl Book {
             .ledgers
             .as_mut()
             .ok_or_else(|| WriterError::unexpected("no custody state"))?;
-        ledgers.removed(identity, occurrence, kind, amount, position)?;
-        if amount == 0 {
+        ledgers.removed(
+            identity,
+            occurrence,
+            kind,
+            amount,
+            position,
+            credited_to.is_some(),
+        )?;
+        if amount == 0 || credited_to.is_some() {
             return Ok(position);
         }
         match kind {

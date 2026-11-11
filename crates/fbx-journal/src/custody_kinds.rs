@@ -882,12 +882,6 @@ impl CustodyEvent {
                 asset,
                 occurrence,
                 ..
-            }
-            | Self::DepositQuarantined {
-                rail,
-                asset,
-                occurrence,
-                ..
             } => {
                 check_from_1("occurrence", *occurrence)?;
                 check_rail_asset(rail, *asset)
@@ -907,6 +901,7 @@ impl CustodyEvent {
                 }
             }
             Self::ForeignReceived { occurrence, .. }
+            | Self::DepositQuarantined { occurrence, .. }
             | Self::DepositCredited { occurrence, .. }
             | Self::DepositRemoved { occurrence, .. } => check_from_1("occurrence", *occurrence),
             Self::SuspenseCredited {

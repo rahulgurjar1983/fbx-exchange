@@ -279,6 +279,26 @@ fn custody_again(
             .remove(tx, identity, *occurrence)
             .map(|_| ())
             .map_err(again),
+        CustodyEvent::SuspenseCredited {
+            identity,
+            occurrence,
+            operator,
+            evidence,
+        } => {
+            let account = r.account.ok_or_else(|| {
+                WriterError::replay(r.position, "a suspense_credited of no account")
+            })?;
+            book.credit_out(
+                tx,
+                identity,
+                *occurrence,
+                account,
+                *operator,
+                evidence.clone(),
+            )
+            .map(|_| ())
+            .map_err(again)
+        }
         other => Err(WriterError::replay(
             r.position,
             format!("no writer call yet makes {}", other_kind(other)),
