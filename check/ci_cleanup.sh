@@ -28,17 +28,6 @@ if [ -n "$envs" ]; then
   timeout 60 docker rm -f -v "${ids[@]}" >/dev/null || { echo "could not remove a test environment's database" >&2; exit 1; }
 fi
 
-minio_data="${FBX_CI_MINIO_DATA:-/dev/shm/minio-data}"
-minio="minio server $minio_data"
-pkill -u "$(id -u)" -f "$minio" || true
-for _ in $(seq 1 40); do
-  pgrep -u "$(id -u)" -f "$minio" >/dev/null || break
-  sleep 0.25
-done
-if pgrep -u "$(id -u)" -f "$minio" >/dev/null; then
-  echo "CI's MinIO did not stop within 10 s" >&2
-  exit 1
-fi
-rm -rf "$minio_data"
+"$(dirname "$0")/ci_minio_stop.sh"
 
 echo "PASS: removed $removed Compose project(s) and $count test database(s) left from this repo's checkout"

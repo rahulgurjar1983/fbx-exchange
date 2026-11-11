@@ -103,6 +103,7 @@ jobs:
         run: python3 check/lints_deny.py
       - name: test, every binary reported and nothing failed, ignored or filtered out
         run: |
+          set -o pipefail
           cargo +1.96.0 test --workspace --locked 2>&1 | tee "$RUNNER_TEMP/cargo-test.log"
           python3 check/test_inventory.py "$RUNNER_TEMP/cargo-test.log" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: every test drops the database it made (#86)
@@ -140,7 +141,7 @@ jobs:
           python3 check/ci_jobs.py
           python3 check/ci_jobs_selftest.py
           python3 check/test_inventory_selftest.py
-          check/ci_cleanup_selftest.sh
+          check/ci_minio_stop_selftest.sh
           python3 check/pg_ready.py
       - name: test databases live in memory and leave no volume behind (it stops MinIO, so it runs last)
         run: check/test_db_volume_selftest.sh

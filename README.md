@@ -447,25 +447,25 @@ R does the work, A answers for it (one per activity), C is asked first, I is tol
 
 ## Verify
 
-Each check fails hard when a tool it needs is missing. CI runs every row on the fleet; its job
-summary lists each test binary and how many tests passed.
+Each check fails hard when a tool it needs is missing. CI runs every row on the fleet except the
+try host's, which needs AWS; its job summary lists each test binary and how many tests passed.
 
 | What | Command | Expected |
 | --- | --- | --- |
 | Format, lints and docs | `cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo doc --workspace --no-deps --locked` | exit 0 |
-| Every Rust test, with the test PostgreSQL and MinIO | `env=$(check/test_env.sh) && eval "$env"`, then `cargo test --workspace --locked 2>&1 \| tee test.log`, then `python3 check/test_inventory.py test.log` | `PASS`: no test failed, ignored or filtered out, and every binary reported |
+| Every Rust test, with the test PostgreSQL and MinIO | `env=$(check/test_env.sh) && eval "$env"`, then `cargo test --workspace --locked > test.log 2>&1 && python3 check/test_inventory.py test.log` | `PASS`: no test failed, ignored or filtered out, and every binary reported |
 | Every test drops its database | `check/test_db_leftovers.sh <postgres container>` | `PASS` |
 | Seal speed | `cargo run --release --locked -p fbx-core --example seal_speed` | exit 0 |
 | Lints stop a plain build | `python3 check/lints_deny.py` | last line starts `PASS` |
 | Supply chain | `cargo hack check --workspace --each-feature --locked && cargo audit --deny warnings && cargo deny check` | exit 0 |
-| Clearing rules, second build | `python3 check/clearing_cases.py && python3 check/fuzz_tie_price.py && python3 check/fuzz_unfilled.py` | every line `PASS`, and both fuzz counts 0 |
+| Clearing rules, second build | `python3 check/clearing_cases.py && python3 check/fuzz_tie_price.py && python3 check/fuzz_unfilled.py` | `clearing_cases.py` prints `PASS` on every line; each fuzz script ends with its count, 0 |
 | Seal commitment, second build | `python3 check/seal_commitment.py` | every line `PASS` |
 | Record formats 1 and 2, second build | `python3 check/journal_lines.py && python3 check/journal_lines_selftest.py` | every line `PASS` |
-| Snapshot encodings 3 and 4, second build | `python3 check/snapshot_encoding_3_selftest.py && python3 check/snapshot_encoding_4.py && python3 check/snapshot_encoding_4_selftest.py` | every line `PASS`, and `check/snapshot_encoding_4.hex` unchanged |
+| Snapshot encodings 3 and 4, second build | `python3 check/snapshot_encoding_3_selftest.py && python3 check/snapshot_encoding_4.py && python3 check/snapshot_encoding_4_selftest.py && git diff --exit-code check/snapshot_encoding_4.hex` | every line `PASS`, and the last command exit 0 |
 | Timings come from the budget | `python3 check/timing_literals.py && check/timing_literals_selftest.sh` | two `PASS` lines |
 | The test inventory itself | `python3 check/test_inventory_selftest.py` | `PASS` |
 | CI jobs run on the fleet, actions pinned | `python3 check/ci_jobs.py && python3 check/ci_jobs_selftest.py` | two `PASS` lines |
-| The test environment | `check/test_env_parallel.sh && check/test_db_volume_selftest.sh && check/ci_cleanup_selftest.sh && python3 check/pg_ready.py` | every line `PASS` |
+| The test environment | `check/test_env_parallel.sh && check/test_db_volume_selftest.sh && check/ci_minio_stop_selftest.sh && python3 check/pg_ready.py` | every line `PASS` |
 | README current, model covers the repo | `python3 check/repodocs.py check` | last line starts `PASS` |
 | The image as deployed | `check/docker_smoke.sh`, as a user other than root | every line `PASS` |
 | Sign-in flows against Kratos | `python3 -I check/kratos_flows.py` | every line `PASS` |

@@ -2,6 +2,7 @@ import re
 import sys
 from pathlib import Path
 
+ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 HEAD = re.compile(r"^\s+(Running|Doc-tests)\s+(.+?)\s*$")
 UNIT = re.compile(r"^unittests (\S+) \(\S*/deps/(\w+?)-[0-9a-f]+\)$")
 TARGET = re.compile(r"^(\S+) \(\S*/deps/\w+?-[0-9a-f]+\)$")
@@ -20,7 +21,7 @@ def binary(kind, rest):
 
 def inventory(text):
     rows, problems, current = [], [], None
-    for line in text.splitlines():
+    for line in ANSI.sub("", text).splitlines():
         head = HEAD.match(line)
         if head:
             if current is not None:
