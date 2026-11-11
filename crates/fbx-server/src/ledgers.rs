@@ -44,6 +44,7 @@ pub(crate) struct Ledgers {
     owners: BTreeMap<(String, String), Owner>,
     houses: BTreeMap<(String, String), Position>,
     dispositions: HashMap<Identity, Disposition>,
+    debt: BTreeMap<(AccountId, Asset), u128>,
 }
 
 /// Who an address on a network belongs to.
@@ -165,6 +166,7 @@ impl Ledgers {
             owners: BTreeMap::new(),
             houses: BTreeMap::new(),
             dispositions: HashMap::new(),
+            debt: BTreeMap::new(),
         })
     }
 
@@ -295,6 +297,86 @@ impl Ledgers {
             .ok_or_else(|| {
                 WriterError::unexpected(format!("{asset:?}'s gross flow passes 2^126"))
             })?;
+        Ok(())
+    }
+
+    /// What `account` owes in `asset`: money a removed deposit took back that its free funds
+    /// could not cover (section 3, "Debt").
+    pub(crate) fn debt(&self, account: AccountId, asset: Asset) -> u128 {
+        self.debt.get(&(account, asset)).copied().unwrap_or(0)
+    }
+
+    /// Whether `account` owes in any asset, and so is frozen (section 4, "The freeze").
+    pub(crate) fn owes(&self, account: AccountId) -> bool {
+        self.debt.keys().any(|(a, _)| *a == account)
+    }
+
+    /// Sets what `account` owes in `asset`; 0 clears it.
+    pub(crate) fn set_debt(&mut self, account: AccountId, asset: Asset, amount: u128) {
+        if amount == 0 {
+            self.debt.remove(&(account, asset));
+        } else {
+            self.debt.insert((account, asset), amount);
+        }
+    }
+
+    /// Checks that `identity`'s disposition of `occurrence` is live and returns its kind and
+    /// amount, so `deposit_removed` can reverse it (section 4, "Deposits"). Changes nothing.
+    pub(crate) fn removal(
+        &self,
+        identity: &Identity,
+        occurrence: u64,
+    ) -> Result<(Kind, u128), WriterError> {
+        let d = self
+            .dispositions
+            .get(identity)
+            .filter(|d| d.live && d.occurrence == occurrence)
+            .ok_or_else(|| {
+                WriterError::refused("no live disposition of that transfer and occurrence")
+            })?;
+        let amount = match d.kind {
+            Kind::Foreign | Kind::Quarantined(..) => 0,
+            _ => units(identity)
+                .ok_or_else(|| WriterError::unexpected("a live disposition past 2^126"))?,
+        };
+        Ok((d.kind, amount))
+    }
+
+    /// Books a removal [`Self::removal`] checked: the disposition is no longer live; suspense
+    /// and house funding leave their ledgers; every removal of our asset leaves I and counts in
+    /// G, a fact journaled while G stays within 2^126.
+    pub(crate) fn removed(
+        &mut self,
+        identity: &Identity,
+        kind: Kind,
+        amount: u128,
+    ) -> Result<(), WriterError> {
+        let less = i128::try_from(amount)
+            .ok()
+            .and_then(i128::checked_neg)
+            .ok_or_else(|| WriterError::unexpected("a removal out of range"))?;
+        let asset = match kind {
+            Kind::Suspense(_, asset) => {
+                let s = self.suspense.entry(asset).or_insert(0);
+                *s = add(*s, less)?;
+                Some(asset)
+            }
+            Kind::House(asset) => {
+                let h = self.house.entry(asset).or_insert(0);
+                *h = add(*h, less)?;
+                Some(asset)
+            }
+            Kind::Credited(_, asset) => Some(asset),
+            Kind::Foreign | Kind::Quarantined(..) => None,
+        };
+        if let Some(asset) = asset {
+            let i = self.inflow.entry(asset).or_insert(0);
+            *i = add(*i, less)?;
+            self.flow_by(asset, amount)?;
+        }
+        if let Some(d) = self.dispositions.get_mut(identity) {
+            d.live = false;
+        }
         Ok(())
     }
 

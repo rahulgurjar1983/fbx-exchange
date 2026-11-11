@@ -422,6 +422,7 @@ pub struct Engine {
     sealed: Option<Sealed>,
     queued: Vec<(Seq, AccountId, OrderId, QueuedRequest)>,
     fee_account: u128,
+    frozen: BTreeSet<AccountId>,
 }
 
 impl Engine {
@@ -438,6 +439,7 @@ impl Engine {
             sealed: None,
             queued: Vec::new(),
             fee_account: 0,
+            frozen: BTreeSet::new(),
         }
     }
 
@@ -469,6 +471,7 @@ impl Engine {
             sealed: state.sealed,
             queued: state.queued,
             fee_account: state.fee_account,
+            frozen: BTreeSet::new(),
         }
     }
 
@@ -547,6 +550,49 @@ impl Engine {
             .checked_add(sats)
             .ok_or(Reject::Funds)?;
         Ok(())
+    }
+
+    /// Takes up to `sats` from the account's free BTC and returns what it took: a deposit that
+    /// left the chain takes back what it can, and the rest is the account's debt (record format
+    /// 2, section 3).
+    ///
+    /// # Errors
+    ///
+    /// `UnknownAccount` for an account that was never opened.
+    pub fn take_btc(&mut self, account: AccountId, sats: u128) -> Result<u128, Reject> {
+        let a = self
+            .accounts
+            .get_mut(&account)
+            .ok_or(Reject::UnknownAccount)?;
+        let taken = sats.min(a.funds.btc_available);
+        a.funds.btc_available = a.funds.btc_available.saturating_sub(taken);
+        Ok(taken)
+    }
+
+    /// Takes up to `micros` from the account's free USDT and returns what it took.
+    ///
+    /// # Errors
+    ///
+    /// `UnknownAccount` for an account that was never opened.
+    pub fn take_usdt(&mut self, account: AccountId, micros: u128) -> Result<u128, Reject> {
+        let a = self
+            .accounts
+            .get_mut(&account)
+            .ok_or(Reject::UnknownAccount)?;
+        let taken = micros.min(a.funds.usdt_available);
+        a.funds.usdt_available = a.funds.usdt_available.saturating_sub(taken);
+        Ok(taken)
+    }
+
+    /// Freezes or thaws an account. While it owes a debt, a place and a modify that changes the
+    /// price or raises the size are rejected `frozen`; a cut and a cancel pass (record format 2,
+    /// section 4, "The freeze").
+    pub fn set_frozen(&mut self, account: AccountId, frozen: bool) {
+        if frozen {
+            self.frozen.insert(account);
+        } else {
+            self.frozen.remove(&account);
+        }
     }
 
     /// Credits a deposit's micro-USDT to the account's free USDT.
@@ -1038,6 +1084,9 @@ impl Engine {
         at: Seq,
         reference: Option<Price>,
     ) -> Result<OrderId, Reject> {
+        if self.frozen.contains(&place.account) {
+            return Err(Reject::Frozen);
+        }
         if place.lots.get() == 0 {
             return Err(Reject::ZeroSize);
         }

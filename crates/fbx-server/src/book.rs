@@ -454,11 +454,45 @@ impl Book {
         self.engine.is_sealed()
     }
 
-    fn funds(&self, accounts: impl IntoIterator<Item = AccountId>) -> BTreeMap<AccountId, Funds> {
+    fn funds(
+        &self,
+        accounts: impl IntoIterator<Item = AccountId>,
+    ) -> BTreeMap<AccountId, (Funds, [u128; 2])> {
         accounts
             .into_iter()
-            .map(|a| (a, self.engine.funds(a)))
+            .map(|a| (a, (self.engine.funds(a), self.debts(a))))
             .collect()
+    }
+
+    /// What the account owes in BTC and in USDT (record format 2, section 3, "Debt").
+    fn debts(&self, account: AccountId) -> [u128; 2] {
+        self.ledgers.as_ref().map_or([0, 0], |l| {
+            [l.debt(account, Asset::Btc), l.debt(account, Asset::Usdt)]
+        })
+    }
+
+    /// Pays the account's debts from its free funds, as every credit into `available` must
+    /// first, and keeps its freeze in step with what it still owes.
+    fn repay(&mut self, account: AccountId) -> Result<(), WriterError> {
+        let Some(ledgers) = self.ledgers.as_mut() else {
+            return Ok(());
+        };
+        for asset in [Asset::Btc, Asset::Usdt] {
+            let owed = ledgers.debt(account, asset);
+            if owed == 0 {
+                continue;
+            }
+            let paid = match asset {
+                Asset::Btc => self.engine.take_btc(account, owed),
+                _ => self.engine.take_usdt(account, owed),
+            }
+            .map_err(|r| {
+                WriterError::unexpected(format!("a repayment the engine refused: {r:?}"))
+            })?;
+            ledgers.set_debt(account, asset, owed.saturating_sub(paid));
+        }
+        self.engine.set_frozen(account, ledgers.owes(account));
+        Ok(())
     }
 
     /// Writes one balance record per changed asset of each account, by account, then BTC before
@@ -467,53 +501,108 @@ impl Book {
     /// format 2 each is that format's balance, with `held` (record format 2, section 2).
     fn balances(
         &mut self,
-        before: &BTreeMap<AccountId, Funds>,
+        before: &BTreeMap<AccountId, (Funds, [u128; 2])>,
         tx: &mut Tx,
         book: bool,
     ) -> Result<(), WriterError> {
-        for (account, old) in before {
+        for (account, (old, old_debt)) in before {
+            self.repay(*account)?;
             let new = self.engine.funds(*account);
-            let changed = [
+            let new_debt = self.debts(*account);
+            let sides = [
                 (
                     Asset::Btc,
-                    (new.btc_available, new.btc_reserved) != (old.btc_available, old.btc_reserved),
-                    new.btc_available,
-                    new.btc_reserved,
+                    (old.btc_available, old.btc_reserved, old_debt[0]),
+                    (new.btc_available, new.btc_reserved, new_debt[0]),
                 ),
                 (
                     Asset::Usdt,
-                    (new.usdt_available, new.usdt_reserved)
-                        != (old.usdt_available, old.usdt_reserved),
-                    new.usdt_available,
-                    new.usdt_reserved,
+                    (old.usdt_available, old.usdt_reserved, old_debt[1]),
+                    (new.usdt_available, new.usdt_reserved, new_debt[1]),
                 ),
             ];
-            let held = [
-                (
-                    old.btc_available.saturating_add(old.btc_reserved),
-                    new.btc_available.saturating_add(new.btc_reserved),
-                ),
-                (
-                    old.usdt_available.saturating_add(old.usdt_reserved),
-                    new.usdt_available.saturating_add(new.usdt_reserved),
-                ),
-            ];
-            for ((asset, moved, available, reserved), (was, is)) in changed.into_iter().zip(held) {
-                if moved {
-                    let body = balance(tx.chain.format(), asset, available, reserved, book)?;
-                    tx.push(Some(*account), body)?;
-                    if let Some(ledgers) = self.ledgers.as_mut() {
-                        let by = i128::try_from(is)
-                            .ok()
-                            .zip(i128::try_from(was).ok())
-                            .and_then(|(is, was)| is.checked_sub(was))
-                            .ok_or_else(|| WriterError::unexpected("a balance out of range"))?;
-                        ledgers.moved(asset, by)?;
-                    }
+            for (asset, (was_free, was_reserved, was_owed), (free, reserved, owed)) in sides {
+                let (was, is) = (position(was_free, was_owed)?, position(free, owed)?);
+                if (was, was_reserved) == (is, reserved) {
+                    continue;
+                }
+                let body = balance(tx.chain.format(), asset, is, reserved, book)?;
+                tx.push(Some(*account), body)?;
+                if let Some(ledgers) = self.ledgers.as_mut() {
+                    let by = held(is, reserved)?
+                        .checked_sub(held(was, was_reserved)?)
+                        .ok_or_else(|| WriterError::unexpected("a balance out of range"))?;
+                    ledgers.moved(asset, by)?;
                 }
             }
         }
         Ok(())
+    }
+
+    /// Writes `deposit_removed` for the transfer's live disposition of `occurrence` and reverses
+    /// it (record format 2, section 4, "Deposits"): a credit is taken back from the account,
+    /// into debt for what its free funds cannot cover; suspense and house funding leave their
+    /// ledgers; a foreign or quarantined entry moves nothing.
+    pub(crate) fn remove(
+        &mut self,
+        tx: &mut Tx,
+        identity: &Identity,
+        occurrence: u64,
+    ) -> Result<Position, WriterError> {
+        let (kind, amount) = self.custody()?.removal(identity, occurrence)?;
+        let account = match kind {
+            Kind::Credited(user, _) => Some(user),
+            Kind::Suspense(_, asset) => Some(ledger_id(Ledger::Suspense, asset)),
+            Kind::House(asset) => Some(ledger_id(Ledger::House, asset)),
+            Kind::Foreign | Kind::Quarantined(..) => None,
+        };
+        let position = tx
+            .push(
+                account,
+                Body::Custody(CustodyEvent::DepositRemoved {
+                    identity: identity.clone(),
+                    occurrence,
+                }),
+            )
+            .map_err(WriterError::refused)?;
+        if let Kind::Credited(user, asset) = kind {
+            let before = self.funds([user]);
+            let taken = match asset {
+                Asset::Btc => self.engine.take_btc(user, amount),
+                _ => self.engine.take_usdt(user, amount),
+            }
+            .map_err(|r| WriterError::unexpected(format!("a removal the engine refused: {r:?}")))?;
+            let ledgers = self
+                .ledgers
+                .as_mut()
+                .ok_or_else(|| WriterError::unexpected("no custody state"))?;
+            let owed = ledgers
+                .debt(user, asset)
+                .saturating_add(amount.saturating_sub(taken));
+            ledgers.set_debt(user, asset, owed);
+            self.balances(&before, tx, false)?;
+        }
+        let ledgers = self
+            .ledgers
+            .as_mut()
+            .ok_or_else(|| WriterError::unexpected("no custody state"))?;
+        ledgers.removed(identity, kind, amount)?;
+        match kind {
+            Kind::Suspense(_, asset) => {
+                tx.push(
+                    Some(ledger_id(Ledger::Suspense, asset)),
+                    house_balance(asset, ledgers.suspense(asset)),
+                )?;
+            }
+            Kind::House(asset) => {
+                tx.push(
+                    Some(ledger_id(Ledger::House, asset)),
+                    house_balance(asset, ledgers.house(asset)),
+                )?;
+            }
+            Kind::Credited(..) | Kind::Foreign | Kind::Quarantined(..) => {}
+        }
+        Ok(position)
     }
 
     /// Makes one request and writes its records, with the account's resulting balances.
@@ -1017,25 +1106,42 @@ const fn house_balance(asset: Asset, available: i128) -> Body {
 fn balance(
     format: RecordFormat,
     asset: Asset,
-    available: u128,
+    available: i128,
     reserved: u128,
     book: bool,
 ) -> Result<Body, WriterError> {
     Ok(match format {
         RecordFormat::One => Body::Balance {
             asset,
-            available,
+            available: u128::try_from(available).map_err(WriterError::unexpected)?,
             reserved,
             book,
         },
         RecordFormat::Two => Body::CustodyBalance(CustodyBalance {
             asset,
-            available: i128::try_from(available).map_err(WriterError::unexpected)?,
+            available,
             held: 0,
             reserved,
             book,
         }),
     })
+}
+
+/// An account's signed position in one asset: its free funds less what it owes.
+fn position(free: u128, owed: u128) -> Result<i128, WriterError> {
+    i128::try_from(free)
+        .ok()
+        .zip(i128::try_from(owed).ok())
+        .and_then(|(f, o)| f.checked_sub(o))
+        .ok_or_else(|| WriterError::unexpected("a balance out of range"))
+}
+
+/// A position plus its reserve: what the account holds in the asset, debt counted.
+fn held(position: i128, reserved: u128) -> Result<i128, WriterError> {
+    i128::try_from(reserved)
+        .ok()
+        .and_then(|r| position.checked_add(r))
+        .ok_or_else(|| WriterError::unexpected("a balance out of range"))
 }
 
 fn number(order: OrderId) -> Result<u64, WriterError> {

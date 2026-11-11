@@ -820,6 +820,24 @@ impl Writer {
             .await
     }
 
+    /// Writes `deposit_removed` for a transfer whose block left the chain, reversing its live
+    /// disposition of `occurrence` (record format 2, section 5, `removed`). A transfer with no
+    /// such live disposition is refused, writing nothing, and the writer runs on.
+    ///
+    /// # Errors
+    ///
+    /// Refused for a transfer with no live disposition of `occurrence`; any other failure
+    /// stops the writer.
+    pub async fn removed(
+        &mut self,
+        identity: Identity,
+        occurrence: u64,
+        now: UtcMicros,
+    ) -> Result<Position, WriterError> {
+        self.custody_call(now, |book, tx| book.remove(tx, &identity, occurrence))
+            .await
+    }
+
     async fn custody_call(
         &mut self,
         now: UtcMicros,

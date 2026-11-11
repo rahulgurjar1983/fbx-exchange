@@ -272,6 +272,13 @@ fn custody_again(
             .credit(tx, rail, identity.clone(), *block)
             .map(|_| ())
             .map_err(again),
+        CustodyEvent::DepositRemoved {
+            identity,
+            occurrence,
+        } => book
+            .remove(tx, identity, *occurrence)
+            .map(|_| ())
+            .map_err(again),
         other => Err(WriterError::replay(
             r.position,
             format!("no writer call yet makes {}", other_kind(other)),
