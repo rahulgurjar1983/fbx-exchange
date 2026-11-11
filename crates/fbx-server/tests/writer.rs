@@ -3380,25 +3380,57 @@ fn ledger_balance(ledger: Ledger, asset: Asset, available: i128) -> (Option<Acco
     )
 }
 
-#[tokio::test]
-async fn a_deposit_address_is_asked_for_queued_once_bound_once_and_never_a_house_address() {
-    let w = world().await;
+async fn deposit_writer(w: &World, accounts: &[AccountId]) -> Writer {
     let mut writer = w
         .start_format_2_with("a", signed_custody(deposit_rails()))
         .await
         .expect("a format-2 launch");
-    for account in [A, B] {
-        handle(&mut writer, Request::OpenAccount(account)).await;
+    for account in accounts {
+        handle(&mut writer, Request::OpenAccount(*account)).await;
     }
+    writer
+}
+
+async fn bound_writer(w: &World) -> Writer {
+    let mut writer = deposit_writer(w, &[A]).await;
     let now = UtcMicros::new(T0 + 2_000);
-    assert_eq!(
-        writer.request_address(A, BTC_RAIL).expect("asked"),
-        AddressAsk::Queued
-    );
-    assert_eq!(
-        writer.request_address(A, BTC_RAIL).expect("asked again"),
-        AddressAsk::Queued
-    );
+    writer.request_address(A, BTC_RAIL).expect("asked");
+    writer
+        .address(A, BTC_RAIL, ADDRESS_A.to_owned(), now)
+        .await
+        .expect("bound");
+    writer
+        .house_address(BTC_RAIL, HOUSE_BTC.to_owned(), now)
+        .await
+        .expect("a house address");
+    writer
+}
+
+async fn restarted(w: &World, writer: Writer) -> Writer {
+    let count = writer.records().await.expect("records").len();
+    let funds = writer.engine().funds(A);
+    drop(writer);
+    tokio::time::sleep(PAST_LEASE).await;
+    let again = w
+        .start_format_2_with("b", signed_custody(deposit_rails()))
+        .await
+        .expect("the journal replays, conserving every asset");
+    assert_eq!(again.records().await.expect("records").len(), count);
+    assert_eq!(again.engine().funds(A), funds);
+    again
+}
+
+#[tokio::test]
+async fn a_deposit_address_is_queued_once_bound_once_and_its_repeat_answers_the_first() {
+    let w = world().await;
+    let mut writer = deposit_writer(&w, &[A, B]).await;
+    let now = UtcMicros::new(T0 + 2_000);
+    for _ in 0..2 {
+        assert_eq!(
+            writer.request_address(A, BTC_RAIL).expect("asked"),
+            AddressAsk::Queued
+        );
+    }
     assert_eq!(writer.address_requests(BTC_RAIL), vec![A], "queued once");
     writer
         .request_address(A, "ETH/ethereum-anvil")
@@ -3453,36 +3485,7 @@ async fn a_deposit_address_is_asked_for_queued_once_bound_once_and_never_a_house
     ] {
         assert!(refused.expect_err(name).is_refused(), "{name}");
     }
-    writer
-        .house_address(BTC_RAIL, HOUSE_BTC.to_owned(), now)
-        .await
-        .expect("an operator's house address");
-    assert_eq!(
-        writer.request_address(B, BTC_RAIL).expect("asked"),
-        AddressAsk::Queued
-    );
-    let refused = writer
-        .address(B, BTC_RAIL, HOUSE_BTC.to_owned(), now)
-        .await
-        .expect_err("a house address on the same network");
-    assert!(refused.is_refused(), "{refused:?}");
-    let refused = writer
-        .address(B, BTC_RAIL, ADDRESS_A.to_owned(), now)
-        .await
-        .expect_err("an address another account holds");
-    assert!(refused.is_refused(), "{refused:?}");
-    writer
-        .address(B, BTC_RAIL, ADDRESS_B.to_owned(), now)
-        .await
-        .expect("B's own address");
-    let count = writer.records().await.expect("records").len();
-    drop(writer);
-    tokio::time::sleep(PAST_LEASE).await;
-    let mut again = w
-        .start_format_2_with("b", signed_custody(deposit_rails()))
-        .await
-        .expect("the bindings replay");
-    assert_eq!(again.records().await.expect("records").len(), count);
+    let mut again = restarted(&w, writer).await;
     assert_eq!(
         again
             .request_address(A, BTC_RAIL)
@@ -3496,23 +3499,36 @@ async fn a_deposit_address_is_asked_for_queued_once_bound_once_and_never_a_house
 }
 
 #[tokio::test]
+async fn a_deposit_address_is_never_a_house_address_or_another_accounts() {
+    let w = world().await;
+    let mut writer = bound_writer(&w).await;
+    handle(&mut writer, Request::OpenAccount(B)).await;
+    let now = UtcMicros::new(T0 + 2_000);
+    assert_eq!(
+        writer.request_address(B, BTC_RAIL).expect("asked"),
+        AddressAsk::Queued
+    );
+    for (name, address) in [
+        ("a house address on the same network", HOUSE_BTC),
+        ("an address another account holds", ADDRESS_A),
+    ] {
+        let refused = writer
+            .address(B, BTC_RAIL, address.to_owned(), now)
+            .await
+            .expect_err(name);
+        assert!(refused.is_refused(), "{name}: {refused:?}");
+    }
+    writer
+        .address(B, BTC_RAIL, ADDRESS_B.to_owned(), now)
+        .await
+        .expect("B's own address");
+    restarted(&w, writer).await;
+}
+
+#[tokio::test]
 async fn a_transfer_is_credited_held_in_suspense_or_counted_as_the_houses_by_where_it_went() {
     let w = world().await;
-    let mut writer = w
-        .start_format_2_with("a", signed_custody(deposit_rails()))
-        .await
-        .expect("a format-2 launch");
-    handle(&mut writer, Request::OpenAccount(A)).await;
-    let now = UtcMicros::new(T0 + 2_000);
-    writer.request_address(A, BTC_RAIL).expect("asked");
-    writer
-        .address(A, BTC_RAIL, ADDRESS_A.to_owned(), now)
-        .await
-        .expect("bound");
-    writer
-        .house_address(BTC_RAIL, HOUSE_BTC.to_owned(), now)
-        .await
-        .expect("a house address");
+    let mut writer = bound_writer(&w).await;
     let cases = [
         (btc(ADDRESS_A, 50_000, 1), "deposit_credited"),
         (btc(ADDRESS_A, 9_999, 2), "deposit_suspense below_minimum"),
@@ -3529,11 +3545,10 @@ async fn a_transfer_is_credited_held_in_suspense_or_counted_as_the_houses_by_whe
             .await
             .unwrap_or_else(|e| panic!("{name}: {e}"));
         let records = writer.records().await.expect("records");
-        written.push((name, new_records(&records, at)));
+        written.push(new_records(&records, at));
     }
-    let occurrence = 1;
     assert_eq!(
-        written[0].1,
+        written[0],
         vec![
             (
                 Some(A),
@@ -3541,7 +3556,7 @@ async fn a_transfer_is_credited_held_in_suspense_or_counted_as_the_houses_by_whe
                     rail: BTC_RAIL.to_owned(),
                     block: block(201),
                     identity: btc(ADDRESS_A, 50_000, 1),
-                    occurrence,
+                    occurrence: 1,
                 })
             ),
             (
@@ -3558,16 +3573,16 @@ async fn a_transfer_is_credited_held_in_suspense_or_counted_as_the_houses_by_whe
         "a credit to a bound address, part lots and all"
     );
     assert!(matches!(
-        &written[1].1[0],
+        &written[1][0],
         (account, Body::Custody(CustodyEvent::DepositSuspense { reason: SuspenseReason::BelowMinimum, asset: Asset::Btc, .. }))
             if *account == Some(ledger_id(Ledger::Suspense, Asset::Btc))
     ));
     assert_eq!(
-        written[1].1[1],
+        written[1][1],
         ledger_balance(Ledger::Suspense, Asset::Btc, 9_999)
     );
     assert!(matches!(
-        &written[2].1[0],
+        &written[2][0],
         (
             _,
             Body::Custody(CustodyEvent::DepositSuspense {
@@ -3577,20 +3592,29 @@ async fn a_transfer_is_credited_held_in_suspense_or_counted_as_the_houses_by_whe
         )
     ));
     assert_eq!(
-        written[2].1[1],
+        written[2][1],
         ledger_balance(Ledger::Suspense, Asset::Btc, 79_999)
     );
     assert!(matches!(
-        &written[3].1[0],
+        &written[3][0],
         (account, Body::Custody(CustodyEvent::HouseFunded { asset: Asset::Btc, .. }))
             if *account == Some(ledger_id(Ledger::House, Asset::Btc))
     ));
     assert_eq!(
-        written[3].1[1],
+        written[3][1],
         ledger_balance(Ledger::House, Asset::Btc, 2_000_000)
     );
     assert_eq!(writer.engine().funds(A).btc_available, 50_000);
+    restarted(&w, writer).await;
+}
 
+#[tokio::test]
+async fn a_foreign_token_moves_no_money_and_a_repeat_answers_the_first_record() {
+    let w = world().await;
+    let mut writer = bound_writer(&w).await;
+    let first = credit(&mut writer, BTC_RAIL, btc(ADDRESS_A, 50_000, 1), block(201))
+        .await
+        .expect("a credit");
     let at = writer.records().await.expect("records").len();
     credit(
         &mut writer,
@@ -3613,46 +3637,35 @@ async fn a_transfer_is_credited_held_in_suspense_or_counted_as_the_houses_by_whe
         &foreign[0],
         (None, Body::Custody(CustodyEvent::ForeignReceived { .. }))
     ));
-
     let repeat = writer.records().await.expect("records").len();
-    let first = credit(&mut writer, BTC_RAIL, btc(ADDRESS_A, 50_000, 1), block(201))
-        .await
-        .expect("a repeat");
+    assert_eq!(
+        credit(&mut writer, BTC_RAIL, btc(ADDRESS_A, 50_000, 1), block(201))
+            .await
+            .expect("a repeat"),
+        first,
+        "a repeat answers the first record"
+    );
     assert_eq!(
         writer.records().await.expect("records").len(),
         repeat,
         "a repeat writes nothing"
     );
-    assert_eq!(
-        records
-            .iter()
-            .find(|r| matches!(r.body, Body::Custody(CustodyEvent::DepositCredited { .. })))
-            .map(|r| r.position),
-        Some(first),
-        "a repeat answers the first record"
-    );
-    let moved = credit(&mut writer, BTC_RAIL, btc(ADDRESS_A, 50_000, 1), block(205))
-        .await
-        .expect_err("the same transfer in another block while its first is live");
-    assert!(moved.is_refused(), "{moved:?}");
-    let wrong = credit(
-        &mut writer,
-        BTC_RAIL,
-        transfer(ADDRESS_A, 50_000, 6, None, "bitcoin-testnet4"),
-        block(206),
-    )
-    .await
-    .expect_err("an identity whose network is not the rail's");
-    assert!(wrong.is_refused(), "{wrong:?}");
-
-    let funds = writer.engine().funds(A);
-    let count = writer.records().await.expect("records").len();
-    drop(writer);
-    tokio::time::sleep(PAST_LEASE).await;
-    let again = w
-        .start_format_2_with("b", signed_custody(deposit_rails()))
-        .await
-        .expect("the deposits replay, conserving every asset");
-    assert_eq!(again.engine().funds(A), funds);
-    assert_eq!(again.records().await.expect("records").len(), count);
+    for (name, identity, at) in [
+        (
+            "the same transfer in another block while its first is live",
+            btc(ADDRESS_A, 50_000, 1),
+            block(205),
+        ),
+        (
+            "an identity whose network is not the rail's",
+            transfer(ADDRESS_A, 50_000, 6, None, "bitcoin-testnet4"),
+            block(206),
+        ),
+    ] {
+        let refused = credit(&mut writer, BTC_RAIL, identity, at)
+            .await
+            .expect_err(name);
+        assert!(refused.is_refused(), "{name}: {refused:?}");
+    }
+    restarted(&w, writer).await;
 }
