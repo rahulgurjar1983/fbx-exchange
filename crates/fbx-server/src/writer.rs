@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::time::Duration;
 
@@ -6,12 +7,13 @@ use fbx_core::engine::{Answer, Engine, Place};
 use fbx_core::{AccountId, Lots, OrderId, Price};
 use fbx_io::{Archiver, JournalDb, SegmentStore};
 use fbx_journal::{
-    Body, Chain, Checkpoint, Custody, CustodyEvent, Generation, MAX_JSON_INT, Position, Record,
-    RecordFormat, SkipReason, UtcMicros,
+    Asset, Block, Body, Chain, Checkpoint, Custody, CustodyEvent, Generation, Identity,
+    MAX_JSON_INT, Position, Record, RecordFormat, SkipReason, UtcMicros,
 };
 
 use crate::book::{Book, Final, Resume, Settled, Tx};
 use crate::error::WriterError;
+use crate::ledgers::rail_asset;
 use crate::replay::{Lease, replay};
 use crate::snapshot;
 
@@ -82,6 +84,17 @@ pub struct Writer {
     stopped: bool,
     launched: bool,
     found: Position,
+    asks: BTreeMap<String, BTreeSet<AccountId>>,
+}
+
+/// The answer to an account's request for its deposit address on a rail (record format 2,
+/// section 5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AddressAsk {
+    /// No address yet: the account waits in the rail's queue for the custody service.
+    Queued,
+    /// The address bound to the account on the rail.
+    Bound(String),
 }
 
 impl fmt::Debug for Writer {
@@ -247,6 +260,7 @@ impl Writer {
             stopped: false,
             launched,
             found: Position::new(generation, 0),
+            asks: BTreeMap::new(),
         };
         writer.renew_now().await?;
         writer.found = writer.head();
@@ -687,6 +701,140 @@ impl Writer {
     async fn renew_now(&mut self) -> Result<(), WriterError> {
         self.db.renew().await?;
         Ok(())
+    }
+
+    /// An account asks for its deposit address on a rail. Bound, the answer is the address;
+    /// otherwise the account is queued once for the custody service. Nothing is journaled, and
+    /// a restart empties the queue (record format 2, section 5, `address_requests`).
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`WriterError::is_refused`] for an unknown account, a rail outside the
+    /// journal's, a gas asset's rail, or a journal not yet at record format 2.
+    pub fn request_address(
+        &mut self,
+        account: AccountId,
+        rail: &str,
+    ) -> Result<AddressAsk, WriterError> {
+        if !self.book.engine.has_account(account) {
+            return Err(WriterError::refused("no such account"));
+        }
+        let ledgers = self
+            .book
+            .ledgers
+            .as_ref()
+            .ok_or_else(|| WriterError::refused("deposit addresses before record format 2"))?;
+        ledgers.rail(rail)?;
+        if !matches!(rail_asset(rail), Some(Asset::Btc | Asset::Usdt)) {
+            return Err(WriterError::refused(
+                "a gas asset's rail takes no deposit address",
+            ));
+        }
+        if let Some((address, _)) = ledgers.bound(account, rail) {
+            return Ok(AddressAsk::Bound(address.clone()));
+        }
+        self.asks
+            .entry(rail.to_owned())
+            .or_default()
+            .insert(account);
+        Ok(AddressAsk::Queued)
+    }
+
+    /// The accounts waiting for a deposit address on the rail, by id.
+    #[must_use]
+    pub fn address_requests(&self, rail: &str) -> Vec<AccountId> {
+        self.asks
+            .get(rail)
+            .map(|s| s.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
+    /// Writes `deposit_address` for an account waiting on the rail, after the custody
+    /// backend made its address, and takes it off the queue. A repeat answers the first record.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`WriterError::is_refused`], changing nothing, for an account not queued, a
+    /// second address for the account on the rail, or an address another account or the house
+    /// holds on the network. Any other failure stops the writer.
+    pub async fn address(
+        &mut self,
+        account: AccountId,
+        rail: &str,
+        address: String,
+        now: UtcMicros,
+    ) -> Result<Position, WriterError> {
+        let queued = self.asks.get(rail).is_some_and(|s| s.contains(&account));
+        let bound = self
+            .book
+            .ledgers
+            .as_ref()
+            .and_then(|l| l.bound(account, rail))
+            .is_some();
+        if !queued && !bound {
+            return Err(WriterError::refused("an address for an account not queued"));
+        }
+        let position = self
+            .custody_call(now, |book, tx| book.address(tx, account, rail, &address))
+            .await?;
+        if let Some(waiting) = self.asks.get_mut(rail) {
+            waiting.remove(&account);
+        }
+        Ok(position)
+    }
+
+    /// Writes `house_address`, an operator's address for the rail's asset's house (record
+    /// format 2, section 5). A repeat answers the first record.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`WriterError::is_refused`], changing nothing, for a rail outside the
+    /// journal's or an address an account holds. Any other failure stops the writer.
+    pub async fn house_address(
+        &mut self,
+        rail: &str,
+        address: String,
+        now: UtcMicros,
+    ) -> Result<Position, WriterError> {
+        self.custody_call(now, |book, tx| book.house_address(tx, rail, &address))
+            .await
+    }
+
+    /// Journals where a transfer the custody service saw on the rail went: credited, held in
+    /// suspense, the house's or foreign, allocating its occurrence (record format 2, section 5,
+    /// `credit`). A repeat answers the first record.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`WriterError::is_refused`], changing nothing, for a transfer whose network
+    /// is not the rail's, one with a live disposition in another block, or one of another
+    /// rail's asset (step 4b). Any other failure stops the writer.
+    pub async fn credit(
+        &mut self,
+        rail: &str,
+        identity: Identity,
+        block: Block,
+        now: UtcMicros,
+    ) -> Result<Position, WriterError> {
+        self.custody_call(now, |book, tx| book.credit(tx, rail, identity, block))
+            .await
+    }
+
+    async fn custody_call(
+        &mut self,
+        now: UtcMicros,
+        call: impl FnOnce(&mut Book, &mut Tx) -> Result<Position, WriterError>,
+    ) -> Result<Position, WriterError> {
+        self.running()?;
+        let mut tx = Tx::new(self.chain.clone(), now);
+        let position = call(&mut self.book, &mut tx)?;
+        if tx.records.is_empty() {
+            return Ok(position);
+        }
+        self.stopped = true;
+        self.commit(tx).await?;
+        self.stopped = false;
+        Ok(position)
     }
 
     /// Writes `house_adjusted`, the operators' adjustment of a house, and the house's balance

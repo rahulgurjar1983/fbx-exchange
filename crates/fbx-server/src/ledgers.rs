@@ -1,23 +1,87 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use fbx_core::AccountId;
 use fbx_core::engine::Engine;
-use fbx_journal::{AdjustReason, Asset, Credit, Custody, CustodyEvent, ledger_of};
+use fbx_journal::{
+    AdjustReason, Asset, Block, Credit, Custody, CustodyEvent, Identity, Position, Rail,
+    SuspenseReason, ledger_of,
+};
 
 use crate::error::WriterError;
 
 const ASSETS: [Asset; 4] = [Asset::Btc, Asset::Eth, Asset::Trx, Asset::Usdt];
 
 /// What record format 2 adds to the writer's state (sections 3 and 4): the generation's custody
-/// terms, each asset's house, the users' holdings per asset, and the two sides of the
-/// conservation equation that no balance shows: the baseline B and the adjustments J.
+/// terms, each asset's house and suspense, the users' holdings per asset, the parts of the
+/// conservation equation that no balance shows (the baseline B, the money in I and the
+/// adjustments J), the deposit and house addresses, and every transfer's disposition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Ledgers {
     terms: Custody,
     house: BTreeMap<Asset, i128>,
+    suspense: BTreeMap<Asset, i128>,
     users: BTreeMap<Asset, i128>,
     baseline: BTreeMap<Asset, i128>,
+    inflow: BTreeMap<Asset, i128>,
     adjusted: BTreeMap<Asset, i128>,
     nonces: BTreeSet<u128>,
+    bindings: BTreeMap<(String, AccountId), (String, Position)>,
+    owners: BTreeMap<(String, String), Owner>,
+    houses: BTreeMap<(String, String), Position>,
+    dispositions: HashMap<Identity, Disposition>,
+}
+
+/// Who an address on a network belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Owner {
+    User(AccountId),
+    House,
+}
+
+/// Where a transfer's money went (record format 2, section 4, "Deposits").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// To the account its address is bound to, in the rail's asset.
+    Credited(AccountId, Asset),
+    /// To the asset's suspense, for the reason given.
+    Suspense(SuspenseReason, Asset),
+    /// To the asset's house.
+    House(Asset),
+    /// A token that is none of ours: no money moves.
+    Foreign,
+}
+
+/// A transfer's journaled disposition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Disposition {
+    kind: Kind,
+    occurrence: u64,
+    block: Block,
+    position: Position,
+    live: bool,
+}
+
+/// What `credit` must write for a transfer: nothing new (a repeat of a live disposition in the
+/// same block), or a disposition of this kind and occurrence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Classified {
+    Repeat(Position),
+    New(Kind, u64),
+}
+
+fn network(rail: &str) -> &str {
+    rail.split_once('/').map_or("", |(_, n)| n)
+}
+
+/// The asset a rail carries.
+pub(crate) fn rail_asset(rail: &str) -> Option<Asset> {
+    match rail.split_once('/').map_or("", |(a, _)| a) {
+        "BTC" => Some(Asset::Btc),
+        "ETH" => Some(Asset::Eth),
+        "TRX" => Some(Asset::Trx),
+        "USDT" => Some(Asset::Usdt),
+        _ => None,
+    }
 }
 
 fn add(a: i128, b: i128) -> Result<i128, WriterError> {
@@ -73,13 +137,20 @@ impl Ledgers {
         let mut baseline = users.clone();
         let fees = baseline.entry(Asset::Usdt).or_insert(0);
         *fees = add(*fees, signed(state.fee_account)?)?;
+        let zero = || ASSETS.iter().map(|a| (*a, 0)).collect();
         Ok(Self {
             terms,
-            house: ASSETS.iter().map(|a| (*a, 0)).collect(),
+            house: zero(),
+            suspense: zero(),
             users,
             baseline,
-            adjusted: ASSETS.iter().map(|a| (*a, 0)).collect(),
+            inflow: zero(),
+            adjusted: zero(),
             nonces: BTreeSet::new(),
+            bindings: BTreeMap::new(),
+            owners: BTreeMap::new(),
+            houses: BTreeMap::new(),
+            dispositions: HashMap::new(),
         })
     }
 
@@ -148,9 +219,10 @@ impl Ledgers {
         Ok(*asset)
     }
 
-    /// Checks section 4's equation for every asset: U + S + H + F = B + I - O + J. No custody
-    /// record moves money in or out yet, so S, I and O are 0.
+    /// Checks section 4's equation for every asset: U + S + H + F = B + I - O + J. No
+    /// withdrawal is journaled yet, so O is 0.
     pub(crate) fn conserved(&self, fees: u128) -> Result<(), WriterError> {
+        let of = |map: &BTreeMap<Asset, i128>, asset| map.get(&asset).copied().unwrap_or(0);
         for asset in ASSETS {
             let fee = if asset == Asset::Usdt {
                 signed(fees)?
@@ -159,30 +231,245 @@ impl Ledgers {
             };
             let held = add(
                 add(
-                    self.users.get(&asset).copied().unwrap_or(0),
+                    add(of(&self.users, asset), of(&self.suspense, asset))?,
                     self.house(asset),
                 )?,
                 fee,
             )?;
             let owed = add(
-                self.baseline.get(&asset).copied().unwrap_or(0),
-                self.adjusted.get(&asset).copied().unwrap_or(0),
+                add(of(&self.baseline, asset), of(&self.inflow, asset))?,
+                of(&self.adjusted, asset),
             )?;
             if held != owed {
                 return Err(WriterError::unexpected(format!(
-                    "{asset:?} is not conserved: users, house and fees hold {held}, B + J is {owed}"
+                    "{asset:?} is not conserved: users, suspense, house and fees hold {held}, B + I + J is {owed}"
                 )));
             }
         }
+        Ok(())
+    }
+
+    /// The asset's suspense.
+    pub(crate) fn suspense(&self, asset: Asset) -> i128 {
+        self.suspense.get(&asset).copied().unwrap_or(0)
+    }
+
+    /// The generation's rail with this id.
+    pub(crate) fn rail(&self, id: &str) -> Result<&Rail, WriterError> {
+        self.terms
+            .rails()
+            .iter()
+            .find(|r| r.id == id)
+            .ok_or_else(|| WriterError::refused(format!("{id} is not one of the journal's rails")))
+    }
+
+    /// The address bound to the account on the rail, with the record that bound it.
+    pub(crate) fn bound(&self, account: AccountId, rail: &str) -> Option<&(String, Position)> {
+        self.bindings.get(&(rail.to_owned(), account))
+    }
+
+    /// Checks a `deposit_address` for the account on the rail (record format 2, section 4,
+    /// "Keys"): the rail is the journal's and carries a user asset, and the address is
+    /// nobody's yet on its network. A repeat of the bound address answers its first record.
+    pub(crate) fn check_address(
+        &self,
+        account: AccountId,
+        rail: &str,
+        address: &str,
+    ) -> Result<Option<Position>, WriterError> {
+        self.rail(rail)?;
+        if !matches!(rail_asset(rail), Some(Asset::Btc | Asset::Usdt)) {
+            return Err(WriterError::refused(
+                "a gas asset's rail takes no deposit address",
+            ));
+        }
+        if let Some((bound, position)) = self.bound(account, rail) {
+            return if bound == address {
+                Ok(Some(*position))
+            } else {
+                Err(WriterError::refused("a second address for (account, rail)"))
+            };
+        }
+        if self
+            .owners
+            .contains_key(&(network(rail).to_owned(), address.to_owned()))
+        {
+            return Err(WriterError::refused(
+                "an address another account or the house holds on the network",
+            ));
+        }
+        Ok(None)
+    }
+
+    /// Binds the address, after its `deposit_address` is written.
+    pub(crate) fn bind(
+        &mut self,
+        account: AccountId,
+        rail: &str,
+        address: &str,
+        position: Position,
+    ) {
+        self.bindings
+            .insert((rail.to_owned(), account), (address.to_owned(), position));
+        self.owners.insert(
+            (network(rail).to_owned(), address.to_owned()),
+            Owner::User(account),
+        );
+    }
+
+    /// Checks a `house_address` (record format 2, section 4): the rail is the journal's and
+    /// the address no account's. A repeat on the same rail answers its first record.
+    pub(crate) fn check_house_address(
+        &self,
+        rail: &str,
+        address: &str,
+    ) -> Result<Option<Position>, WriterError> {
+        self.rail(rail)?;
+        if let Some(position) = self.houses.get(&(rail.to_owned(), address.to_owned())) {
+            return Ok(Some(*position));
+        }
+        match self
+            .owners
+            .get(&(network(rail).to_owned(), address.to_owned()))
+        {
+            Some(Owner::User(_)) => Err(WriterError::refused("an address an account holds")),
+            _ => Ok(None),
+        }
+    }
+
+    /// Records a house address, after its `house_address` is written.
+    pub(crate) fn add_house_address(&mut self, rail: &str, address: &str, position: Position) {
+        self.houses
+            .insert((rail.to_owned(), address.to_owned()), position);
+        self.owners
+            .insert((network(rail).to_owned(), address.to_owned()), Owner::House);
+    }
+
+    /// Decides where a transfer on the rail went (record format 2, section 4, "Deposits"):
+    /// to a house address, the house; to a bound address, the account at or above the rail's
+    /// minimum and suspense below it; to an address bound to nobody, suspense; a token none of
+    /// the network's rails carry, foreign. A live disposition of the same transfer in the same
+    /// block is a repeat; in another block it is refused until a removal is journaled.
+    pub(crate) fn classify(
+        &self,
+        rail_id: &str,
+        identity: &Identity,
+        block: Block,
+    ) -> Result<Classified, WriterError> {
+        let rail = self.rail(rail_id)?;
+        if identity.network != network(rail_id) {
+            return Err(WriterError::refused(
+                "an identity whose network is not its rail's",
+            ));
+        }
+        if let Some(d) = self.dispositions.get(identity).filter(|d| d.live) {
+            return if d.block == block {
+                Ok(Classified::Repeat(d.position))
+            } else {
+                Err(WriterError::refused(
+                    "a transfer with a live disposition in another block, until its removal",
+                ))
+            };
+        }
+        let occurrence = self
+            .dispositions
+            .get(identity)
+            .map_or(1, |d| d.occurrence.saturating_add(1));
+        let asset = rail_asset(rail_id).ok_or_else(|| WriterError::refused("an unknown asset"))?;
+        let ours_elsewhere = self.terms.rails().iter().any(|r| {
+            r.id != rail.id && network(&r.id) == network(rail_id) && r.token == identity.token
+        });
+        let kind = if identity.token != rail.token {
+            if ours_elsewhere {
+                return Err(WriterError::refused(
+                    "a transfer of another rail's asset: wrong_asset is step 4b's",
+                ));
+            }
+            Kind::Foreign
+        } else if self
+            .houses
+            .contains_key(&(rail_id.to_owned(), identity.to.clone()))
+        {
+            Kind::House(asset)
+        } else {
+            match self
+                .owners
+                .get(&(network(rail_id).to_owned(), identity.to.clone()))
+            {
+                Some(Owner::User(account)) => match self.bound(*account, rail_id) {
+                    Some((address, _)) if *address == identity.to => {
+                        if u128::from(identity.amount) >= rail.minimum {
+                            Kind::Credited(*account, asset)
+                        } else {
+                            Kind::Suspense(SuspenseReason::BelowMinimum, asset)
+                        }
+                    }
+                    _ => {
+                        return Err(WriterError::refused(
+                            "a transfer to another rail's deposit address: wrong_asset is step 4b's",
+                        ));
+                    }
+                },
+                Some(Owner::House) => {
+                    return Err(WriterError::refused(
+                        "a transfer to another rail's house address",
+                    ));
+                }
+                None => Kind::Suspense(SuspenseReason::UnassignedAddress, asset),
+            }
+        };
+        Ok(Classified::New(kind, occurrence))
+    }
+
+    /// Records a transfer's disposition, after its record is written, and moves the money it
+    /// brings into the suspense or the house; a credit's money reaches the user through the
+    /// engine and its balance record.
+    pub(crate) fn dispose(
+        &mut self,
+        identity: Identity,
+        kind: Kind,
+        occurrence: u64,
+        block: Block,
+        position: Position,
+    ) -> Result<(), WriterError> {
+        let amount = i128::from(identity.amount);
+        let asset = match kind {
+            Kind::Credited(_, asset) | Kind::Suspense(_, asset) | Kind::House(asset) => Some(asset),
+            Kind::Foreign => None,
+        };
+        match kind {
+            Kind::Suspense(_, asset) => {
+                let s = self.suspense.entry(asset).or_insert(0);
+                *s = add(*s, amount)?;
+            }
+            Kind::House(asset) => {
+                let h = self.house.entry(asset).or_insert(0);
+                *h = add(*h, amount)?;
+            }
+            Kind::Credited(..) | Kind::Foreign => {}
+        }
+        if let Some(asset) = asset {
+            let i = self.inflow.entry(asset).or_insert(0);
+            *i = add(*i, amount)?;
+        }
+        self.dispositions.insert(
+            identity,
+            Disposition {
+                kind,
+                occurrence,
+                block,
+                position,
+                live: true,
+            },
+        );
         Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use fbx_core::AccountId;
     use fbx_core::engine::{BTC_FAUCET_SATS, EngineConfig};
-    use fbx_journal::{OperatorKey, Rail};
+    use fbx_journal::OperatorKey;
 
     use super::*;
 

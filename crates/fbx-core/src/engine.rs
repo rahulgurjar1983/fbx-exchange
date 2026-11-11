@@ -526,6 +526,50 @@ impl Engine {
         Ok(())
     }
 
+    /// Credits a deposit's satoshis to the account's free BTC, in any count: record format 2's
+    /// deposits are not whole lots, while a reserve still is (record format 2, Done-when 0).
+    ///
+    /// # Errors
+    ///
+    /// Refuses, changing nothing, an unknown account, a credit while the last batch's queued
+    /// requests are still being applied, or one that would overflow.
+    pub fn credit_btc(&mut self, account: AccountId, sats: u64) -> Result<(), Reject> {
+        if self.draining() {
+            return Err(Reject::OutcomePending);
+        }
+        let a = self
+            .accounts
+            .get_mut(&account)
+            .ok_or(Reject::UnknownAccount)?;
+        a.funds.btc_available = a
+            .funds
+            .btc_available
+            .checked_add(sats)
+            .ok_or(Reject::Funds)?;
+        Ok(())
+    }
+
+    /// Credits a deposit's micro-USDT to the account's free USDT.
+    ///
+    /// # Errors
+    ///
+    /// As [`Engine::credit_btc`].
+    pub fn credit_usdt(&mut self, account: AccountId, micros: u128) -> Result<(), Reject> {
+        if self.draining() {
+            return Err(Reject::OutcomePending);
+        }
+        let a = self
+            .accounts
+            .get_mut(&account)
+            .ok_or(Reject::UnknownAccount)?;
+        a.funds.usdt_available = a
+            .funds
+            .usdt_available
+            .checked_add(micros)
+            .ok_or(Reject::Funds)?;
+        Ok(())
+    }
+
     /// Places a new order in the open batch, at journal position `at`, checked against
     /// `reference` (rules 2, 3 and 6). A repeated client id returns the first answer and
     /// changes nothing.
@@ -918,6 +962,12 @@ impl Engine {
             }
         }
         Some((made, answer(reply, batch)))
+    }
+
+    /// Whether the account is open.
+    #[must_use]
+    pub fn has_account(&self, account: AccountId) -> bool {
+        self.accounts.contains_key(&account)
     }
 
     /// An account's balances; zero for an unknown account.

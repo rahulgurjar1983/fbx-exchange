@@ -216,6 +216,71 @@ fn start_again(book: &mut Book, chain: &Chain, r: &Record) -> Result<Tx, WriterE
     Ok(tx)
 }
 
+/// Writes a custody record again through the writer's own call for it (record format 2,
+/// section 5), so replay refuses any the writer would not write.
+fn custody_again(
+    book: &mut Book,
+    tx: &mut Tx,
+    r: &Record,
+    event: &CustodyEvent,
+) -> Result<(), WriterError> {
+    let again = |e: WriterError| WriterError::replay(r.position, e);
+    match event {
+        CustodyEvent::HouseAdjusted { .. } => book.adjust_house(tx, event.clone()).map_err(again),
+        CustodyEvent::DepositAddress { rail, address } => {
+            let account = r.account.ok_or_else(|| {
+                WriterError::replay(r.position, "a deposit_address of no account")
+            })?;
+            book.address(tx, account, rail, address)
+                .map(|_| ())
+                .map_err(again)
+        }
+        CustodyEvent::HouseAddress { rail, address, .. } => book
+            .house_address(tx, rail, address)
+            .map(|_| ())
+            .map_err(again),
+        CustodyEvent::DepositCredited {
+            rail,
+            block,
+            identity,
+            ..
+        }
+        | CustodyEvent::DepositSuspense {
+            rail,
+            block,
+            identity,
+            ..
+        }
+        | CustodyEvent::HouseFunded {
+            rail,
+            block,
+            identity,
+            ..
+        }
+        | CustodyEvent::ForeignReceived {
+            rail,
+            block,
+            identity,
+            ..
+        } => book
+            .credit(tx, rail, identity.clone(), *block)
+            .map(|_| ())
+            .map_err(again),
+        other => Err(WriterError::replay(
+            r.position,
+            format!("no writer call yet makes {}", other_kind(other)),
+        )),
+    }
+}
+
+fn other_kind(event: &CustodyEvent) -> String {
+    format!("{event:?}")
+        .split([' ', '{', '('])
+        .next()
+        .unwrap_or("")
+        .to_owned()
+}
+
 fn again(book: &mut Book, chain: &Chain, r: &Record, rest: &[Record]) -> Result<Tx, WriterError> {
     let mut tx = Tx::new(chain.clone(), r.time);
     match &r.body {
@@ -258,10 +323,7 @@ fn again(book: &mut Book, chain: &Chain, r: &Record, rest: &[Record]) -> Result<
         Body::ClockSample { .. } => {
             tx.push(r.account, r.body.clone())?;
         }
-        Body::Custody(event @ CustodyEvent::HouseAdjusted { .. }) => {
-            book.adjust_house(&mut tx, event.clone())
-                .map_err(|e| WriterError::replay(r.position, e))?;
-        }
+        Body::Custody(event) => custody_again(book, &mut tx, r, event)?,
         Body::SealSkipped { scheduled, reason } => {
             book.check_scheduled(*scheduled)
                 .map_err(|_e| WriterError::replay(r.position, "a scheduled time that goes back"))?;
