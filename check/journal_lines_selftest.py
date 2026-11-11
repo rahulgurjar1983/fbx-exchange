@@ -219,6 +219,19 @@ def house_below_zero_then_cursor(doc):
     return insert_after(doc, end, [adjusted, balance, cursor])
 
 
+def loss_past_the_gross_flow_cap(doc):
+    lines = doc["journals"][0]["lines"]
+    end = len(lines) - 1
+    tail = json.loads(lines[end]["line"])
+    house = "ff010000000000000000000000425443"
+    held = [json.loads(i["line"]) for i in lines if json.loads(i["line"])["kind"] == "balance" and json.loads(i["line"])["account"] == house][-1]
+    loss = -(2**125)
+    body = signed_adjustment(doc, {"amount": str(loss), "asset": "BTC", "evidence": "a booked loss", "nonce": "d" * 32, "reason": "loss"})
+    adjusted = {"account": house, "body": body, "fmt": 2, "gen": tail["gen"], "kind": "house_adjusted", "prev": "", "time": tail["time"]}
+    balance = {"account": house, "body": dict(held["body"], available=str(int(held["body"]["available"]) + loss)), "fmt": 2, "gen": tail["gen"], "kind": "balance", "prev": "", "time": tail["time"]}
+    return insert_after(doc, end, [adjusted, balance])
+
+
 def reconciliation_cut_before_the_last(doc):
     lines = doc["journals"][0]["lines"]
     rec = first(lines, "reconciliation")
@@ -553,6 +566,7 @@ def main():
                 named = [line for line in r.stdout.splitlines() if line.startswith("FAIL")][:3] or r.stderr.strip().splitlines()[-1:]
                 print(f"FAIL {what} is refused: {named}")
         for what, (build, fragment) in {
+            "a house loss that takes the gross flow past 2^125": (loss_past_the_gross_flow_cap, "gross flow within 2^125"),
             "a reconciliation whose cut is before the last reconciliation record": (reconciliation_cut_before_the_last, "the cut is at or after the asset's last reconciliation"),
             "a modify refused frozen for an account with no debt": (reconciliation_cut_before_the_last, "frozen names an account with debt"),
             "a reconciliation whose cut is before a format-1 snapshot": (lambda doc: with_format_1_snapshot(doc, 2), "the cut is at or after"),
