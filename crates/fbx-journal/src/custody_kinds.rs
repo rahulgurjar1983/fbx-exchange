@@ -736,7 +736,43 @@ impl CustodyEvent {
             check_rail(rail)?;
         }
         self.check_fields()?;
+        self.check_amounts()?;
         self.check_identity()
+    }
+
+    fn check_amounts(&self) -> Result<(), JournalError> {
+        let amounts: Vec<u128> = match self {
+            Self::WithdrawalRequested { amount, fee, .. } => vec![*amount, *fee],
+            Self::WithdrawalPrepared { network_fee, .. }
+            | Self::WithdrawalCompleted { network_fee, .. }
+            | Self::WithdrawalFailed { network_fee, .. } => vec![*network_fee],
+            Self::WithdrawalPaidTwice {
+                amount,
+                network_fee,
+                ..
+            } => vec![*amount, *network_fee],
+            Self::Reconciliation {
+                holdings,
+                owed,
+                final_unjournaled_in,
+                final_unjournaled_out,
+                foreign,
+                ..
+            } => {
+                for identity in final_unjournaled_in.iter().chain(foreign) {
+                    check_identity_grammar(identity)?;
+                }
+                [*holdings, *owed]
+                    .into_iter()
+                    .chain(final_unjournaled_out.iter().map(|o| o.amount))
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+        for amount in amounts {
+            bounded(amount)?;
+        }
+        Ok(())
     }
 
     fn check_account(&self, account: Option<AccountId>) -> Result<(), JournalError> {
@@ -1050,6 +1086,8 @@ impl CustodyBalance {
 
     pub(crate) fn check(&self, account: Option<AccountId>) -> Result<(), JournalError> {
         check_signed(self.available)?;
+        bounded(self.held)?;
+        bounded(self.reserved)?;
         if self.asset == Asset::Btc && !self.reserved.is_multiple_of(u128::from(LOT_SATS)) {
             return Err(JournalError::new(
                 "a BTC reserve that is not whole lots",
@@ -1202,6 +1240,12 @@ fn check_network(s: &str) -> bool {
 }
 
 fn check_identity_grammar(identity: &Identity) -> Result<(), JournalError> {
+    if identity.amount.bits() > 256 {
+        return Err(JournalError::new(
+            "an identity amount above 2^256 - 1",
+            identity.amount.to_string(),
+        ));
+    }
     check_address(&identity.to)?;
     if let Some(token) = &identity.token {
         check_address(token)?;

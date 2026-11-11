@@ -510,6 +510,8 @@ class Replay:
         checks["a disposition's occurrence is one past the identity's last (section 4)"] = body["occurrence"] == (latest["occurrence"] + 1 if latest else 1)
         checks["a credit waits while the identity's last disposition is live (section 4, deposits)"] = latest is None or not latest["live"]
         amount = int(ident["amount"])
+        if kind != "foreign_received":
+            checks["an amount of our asset is at most 2^126 (section 1; a foreign token's may claim up to 2^256 - 1)"] = amount <= AMOUNT
         asset = body.get("asset", asset_of(rail))
         entry = {"occurrence": body["occurrence"], "kind": DISPOSITIONS[kind], "account": account, "asset": asset, "amount": amount, "live": True, "credited_to": None, "reason": body.get("reason")}
         network, to = network_of(rail), ident["to"]

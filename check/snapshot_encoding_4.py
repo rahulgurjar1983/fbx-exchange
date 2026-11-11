@@ -429,7 +429,7 @@ def identity_of(v):
         raise Refused(f"identity: {v!r} is not JSON")
     need(isinstance(ident, dict) and set(ident) == {"amount", "k", "network", "to", "token", "txid"}, f"identity: {v!r} does not have section 4's fields")
     need(canonical(ident) == v, f"identity: {v!r} is not canonical JSON")
-    need(isinstance(ident["amount"], str) and re.fullmatch(r"0|[1-9][0-9]*", ident["amount"]) is not None and int(ident["amount"]) <= MAX64, "identity: amount is not a decimal string")
+    need(isinstance(ident["amount"], str) and re.fullmatch(r"0|[1-9][0-9]*", ident["amount"]) is not None and int(ident["amount"]) <= 2**256 - 1, "identity: amount is not a decimal string up to 2^256 - 1")
     need(type(ident["k"]) is int and 0 <= ident["k"] <= MAX53, "identity: k is not 0 to 2^53 - 1")
     need(isinstance(ident["network"], str) and NETWORK.fullmatch(ident["network"]) is not None, "identity: network is not a network id")
     need(isinstance(ident["to"], str) and ADDRESS.fullmatch(ident["to"]) is not None, "identity: to is not an address")
@@ -796,6 +796,8 @@ def custody_consistent(state):
                 if e["live"] and fee_coin(w["rail"]) == a:
                     outflow += e["network_fee"]
         need(u + ledgers + fees == base + inflow - outflow + adjusted, f"{a}: U + S + H + F = {u + ledgers + fees} is not B + I - O + J = {base + inflow - outflow + adjusted}")
+        covered = base + inflow + outflow + abs(adjusted)
+        need(dict(c["flow"]).get(a, 0) >= covered, f"{a}: flow {dict(c['flow']).get(a, 0)} is below B + I + O + |J| = {covered}, which it counts at least")
 
 
 def main():

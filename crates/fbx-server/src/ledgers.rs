@@ -229,7 +229,7 @@ impl Ledgers {
         self.house.insert(*asset, house);
         self.adjusted.insert(*asset, adjusted);
         self.nonces.insert(*nonce);
-        self.flow_by(*asset, amount.unsigned_abs());
+        self.flow_by(*asset, amount.unsigned_abs())?;
         Ok(*asset)
     }
 
@@ -285,9 +285,15 @@ impl Ledgers {
         Ok(())
     }
 
-    fn flow_by(&mut self, asset: Asset, amount: u128) {
+    fn flow_by(&mut self, asset: Asset, amount: u128) -> Result<(), WriterError> {
         let total = self.flow.entry(asset).or_insert(0);
-        *total = total.saturating_add(amount);
+        *total = total
+            .checked_add(amount)
+            .filter(|g| *g <= fbx_journal::AMOUNT_BOUND)
+            .ok_or_else(|| {
+                WriterError::unexpected(format!("{asset:?}'s gross flow passes 2^126"))
+            })?;
+        Ok(())
     }
 
     /// The asset's suspense.
@@ -497,7 +503,7 @@ impl Ledgers {
         if let Some(asset) = asset {
             let i = self.inflow.entry(asset).or_insert(0);
             *i = add(*i, amount)?;
-            self.flow_by(asset, amount.unsigned_abs());
+            self.flow_by(asset, amount.unsigned_abs())?;
         }
         self.dispositions.insert(
             identity,
