@@ -31,6 +31,8 @@
   };
 
   const app = document.getElementById("app");
+  app.setAttribute("aria-busy", "false");
+  const showBusy = () => app.setAttribute("aria-busy", String(Boolean(s.writing)));
   const statusLine = document.getElementById("status");
   const actions = document.getElementById("actions");
   const connection = document.getElementById("connection");
@@ -208,10 +210,12 @@
     }
     const mine = s;
     mine.writing = true;
+    showBusy();
     try {
       await fn();
     } finally {
       mine.writing = false;
+      showBusy();
     }
   }
 
@@ -222,6 +226,7 @@
   async function boot() {
     stop();
     s = fresh();
+    showBusy();
     let w;
     try {
       w = await kratos("GET", "/sessions/whoami");
@@ -368,6 +373,7 @@
   function sessionEnded() {
     stop();
     s = fresh();
+    showBusy();
     showSignIn();
     say("your session ended; sign in again");
   }
@@ -920,6 +926,7 @@
     }
     stop();
     s = fresh();
+    showBusy();
     connection.textContent = "";
     showSignIn();
     say("signed out");
@@ -929,6 +936,7 @@
     if (!e.persisted) return;
     stop();
     s = fresh();
+    showBusy();
     app.replaceChildren();
     say("");
     connection.textContent = "";
