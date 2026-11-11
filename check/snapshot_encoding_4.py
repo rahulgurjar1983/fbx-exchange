@@ -763,6 +763,7 @@ def custody_consistent(state):
     need({(a, s): v for a, s, v in c["held"]} == holds, "held is not the open withdrawals' amount plus fee per account and asset")
     for name, d in c["dispositions"]:
         ident = identity_of(name)
+        need(d["kind"] == "foreign" or int(ident["amount"]) <= AMOUNT, "a disposition of our asset, live or not, is at most 2^126; only a foreign one may claim up to 2^256 - 1")
         if d["kind"] == "credited":
             need(d["account"] is not None and d["account"] not in LEDGERS and d["asset"] in USER_ASSETS, "a credited disposition names its user and a user asset")
         elif d["kind"] == "suspense":
