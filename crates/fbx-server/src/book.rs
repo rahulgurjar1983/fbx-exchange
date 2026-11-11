@@ -273,19 +273,8 @@ impl Book {
             Classified::Repeat(first) => return Ok(first),
             Classified::New(kind, occurrence) => (kind, occurrence),
         };
-        if let Kind::Credited(user, asset) = kind {
-            let funds = self.engine.funds(user);
-            let held = match asset {
-                Asset::Btc => {
-                    u128::from(funds.btc_available).saturating_add(u128::from(funds.btc_reserved))
-                }
-                _ => funds.usdt_available.saturating_add(funds.usdt_reserved),
-            };
-            if held.saturating_add(u128::from(identity.amount)) > u128::from(u64::MAX) {
-                return Err(WriterError::refused(
-                    "a credit that takes a balance beyond 2^64 - 1, which record format 2 cannot write",
-                ));
-            }
+        if let Kind::Credited(_, asset) | Kind::Suspense(_, asset) | Kind::House(asset) = kind {
+            self.custody()?.admit(asset, u128::from(identity.amount))?;
         }
         let rail_id = rail.to_owned();
         let (account, event) = match kind {
