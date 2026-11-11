@@ -3669,3 +3669,36 @@ async fn a_foreign_token_moves_no_money_and_a_repeat_answers_the_first_record() 
     }
     restarted(&w, writer).await;
 }
+
+#[tokio::test]
+async fn a_credit_format_2_cannot_write_is_refused_before_it_changes_anything() {
+    let w = world().await;
+    let mut writer = bound_writer(&w).await;
+    let now = UtcMicros::new(T0 + 2_000);
+    let address = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8";
+    writer.request_address(A, USDT_RAIL).expect("asked");
+    writer
+        .address(A, USDT_RAIL, address.to_owned(), now)
+        .await
+        .expect("bound");
+    let usdt = |amount, txid| transfer(address, amount, txid, Some(USDT_TOKEN), "ethereum-anvil");
+    credit(&mut writer, USDT_RAIL, usdt(u64::MAX, 7), block(210))
+        .await
+        .expect("a deposit up to 2^64 - 1 micro-USDT");
+    let before = writer.records().await.expect("records").len();
+    let funds = writer.engine().funds(A);
+    let refused = credit(&mut writer, USDT_RAIL, usdt(1_000_000, 8), block(211))
+        .await
+        .expect_err("a balance format 2 cannot write");
+    assert!(refused.is_refused(), "{refused:?}");
+    assert_eq!(
+        writer.records().await.expect("records").len(),
+        before,
+        "nothing written"
+    );
+    assert_eq!(writer.engine().funds(A), funds, "nothing changed");
+    credit(&mut writer, BTC_RAIL, btc(ADDRESS_A, 50_000, 9), block(212))
+        .await
+        .expect("the writer runs on");
+    restarted(&w, writer).await;
+}
