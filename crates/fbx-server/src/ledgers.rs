@@ -267,10 +267,11 @@ impl Ledgers {
 
     /// Checks that moving `amount` of `asset` into or out of its ledgers keeps the asset's
     /// gross flow G within [`ADMIT`]. G is the size of B plus every deposit and every house
-    /// adjustment, losses too, each counted once with its sign removed. Every ledger value is
-    /// money that came in or went out, so all of them together, signs removed, come to at most
-    /// G, and so does every sum the exchange forms from them: fills, fees, faucet claims and
-    /// cancels included, none can carry an amount format 2 cannot write ("Number limits").
+    /// adjustment, losses too, each counted once with its sign removed. Each holding (an
+    /// account's available plus reserved, the fee account, a house, a suspense) is money that
+    /// came in or went out, and fills, fees, faucet claims and cancels only move it between
+    /// holdings, so the holdings together, signs removed, come to at most G, and so does any sum
+    /// of distinct holdings: none can carry an amount format 2 cannot write ("Number limits").
     pub(crate) fn admit(&self, asset: Asset, amount: u128) -> Result<(), WriterError> {
         let total = self
             .flow
