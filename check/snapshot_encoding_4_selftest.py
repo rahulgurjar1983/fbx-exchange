@@ -216,6 +216,7 @@ def after_an_outcome(s):
 def part_lot(s):
     account(s, 0)["funds"]["btc_available"] += 1
     custody(s)["baseline"][0][1] += 1
+    custody(s)["flow"][0][1] += 1
 
 
 def past_2_64(s):
@@ -239,7 +240,7 @@ TAKEN = {
     "a gross flow of 2^126": lambda s: custody(s)["flow"][0].__setitem__(1, 2**126),
     "a failure reversed, a bump prepared, and a second failure: the first proof names only the send of its time": failed_reversed_then_bumped,
     "a state after an outcome: no sealed batch, the last frozen reference kept": after_an_outcome,
-    "1 satoshi more available, a part lot, with the baseline that conserves it": part_lot,
+    "1 satoshi more available, a part lot, with the baseline that conserves it and the flow that covers it": part_lot,
     "an account holding 2^64 satoshis more, with the baseline and gross flow that carry it": past_2_64,
     "a state with no money: no orders, zero funds and fees, an empty custody state and no baseline": no_money,
 }
