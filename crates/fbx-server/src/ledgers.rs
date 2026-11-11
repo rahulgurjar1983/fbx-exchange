@@ -11,6 +11,12 @@ use crate::error::WriterError;
 
 const ASSETS: [Asset; 4] = [Asset::Btc, Asset::Eth, Asset::Trx, Asset::Usdt];
 
+/// The most gross flow an asset admits: 2^63. A deposit or adjustment that would take G past it
+/// is refused. The room from 2^63 to 2^64 - 1, the most a format-2 amount holds, is kept for
+/// the facts that must be journaled whatever G is, which come with withdrawals ("Number
+/// limits": admission at 2^125 and facts to 2^126 once amounts are 128 bits).
+const ADMIT: u128 = 1 << 63;
+
 /// What record format 2 adds to the writer's state (sections 3 and 4): the generation's custody
 /// terms, each asset's house and suspense, the users' holdings per asset, the parts of the
 /// conservation equation that no balance shows (the baseline B, the money in I and the
@@ -24,7 +30,7 @@ pub(crate) struct Ledgers {
     baseline: BTreeMap<Asset, i128>,
     inflow: BTreeMap<Asset, i128>,
     adjusted: BTreeMap<Asset, i128>,
-    added: BTreeMap<Asset, u128>,
+    flow: BTreeMap<Asset, u128>,
     nonces: BTreeSet<u128>,
     bindings: BTreeMap<(String, AccountId), (String, Position)>,
     owners: BTreeMap<(String, String), Owner>,
@@ -135,13 +141,13 @@ impl Ledgers {
         let mut baseline = users.clone();
         let fees = baseline.entry(Asset::Usdt).or_insert(0);
         *fees = add(*fees, signed(state.fee_account)?)?;
-        let added: BTreeMap<Asset, u128> = baseline
+        let flow: BTreeMap<Asset, u128> = baseline
             .iter()
             .map(|(asset, b)| (*asset, b.unsigned_abs()))
             .collect();
-        if let Some((asset, _)) = added.iter().find(|(_, a)| **a > u128::from(u64::MAX)) {
+        if let Some((asset, _)) = flow.iter().find(|(_, g)| **g > ADMIT) {
             return Err(WriterError::refused(format!(
-                "format 1 holds more {asset:?} than record format 2 can ever write (2^64 - 1)"
+                "format 1 holds more {asset:?} than format 2 admits (2^63 in all)"
             )));
         }
         let zero = || ASSETS.iter().map(|a| (*a, 0)).collect();
@@ -153,7 +159,7 @@ impl Ledgers {
             baseline,
             inflow: zero(),
             adjusted: zero(),
-            added,
+            flow,
             nonces: BTreeSet::new(),
             bindings: BTreeMap::new(),
             owners: BTreeMap::new(),
@@ -219,17 +225,13 @@ impl Ledgers {
                 "a loss is negative, a gain positive, and a seed positive and only without rails",
             ));
         }
-        if *amount > 0 {
-            self.admit(*asset, amount.unsigned_abs())?;
-        }
+        self.admit(*asset, amount.unsigned_abs())?;
         let house = add(self.house(*asset), *amount)?;
         let adjusted = add(self.adjusted.get(asset).copied().unwrap_or(0), *amount)?;
         self.house.insert(*asset, house);
         self.adjusted.insert(*asset, adjusted);
         self.nonces.insert(*nonce);
-        if *amount > 0 {
-            self.note_added(*asset, amount.unsigned_abs());
-        }
+        self.flow_by(*asset, amount.unsigned_abs());
         Ok(*asset)
     }
 
@@ -263,27 +265,29 @@ impl Ledgers {
         Ok(())
     }
 
-    /// Checks that adding `amount` of `asset` keeps the money ever added to the asset, B plus
-    /// every deposit, gain and seed, within 2^64 - 1. No balance holds more than was ever
-    /// added, so no later record, fill, faucet claim or cancel included, can carry an amount
-    /// record format 2 cannot write (Open item 8).
+    /// Checks that moving `amount` of `asset` into or out of its ledgers keeps the asset's
+    /// gross flow G within [`ADMIT`]. G is the size of B plus every deposit and every house
+    /// adjustment, losses too, each counted once with its sign removed. Every ledger value is
+    /// money that came in or went out, so all of them together, signs removed, come to at most
+    /// G, and so does every sum the exchange forms from them: fills, fees, faucet claims and
+    /// cancels included, none can carry an amount format 2 cannot write ("Number limits").
     pub(crate) fn admit(&self, asset: Asset, amount: u128) -> Result<(), WriterError> {
         let total = self
-            .added
+            .flow
             .get(&asset)
             .copied()
             .unwrap_or(0)
             .saturating_add(amount);
-        if total > u128::from(u64::MAX) {
+        if total > ADMIT {
             return Err(WriterError::refused(format!(
-                "more {asset:?} than record format 2 can ever write (2^64 - 1 added in all)"
+                "{asset:?}'s gross flow would pass what format 2 admits (2^63)"
             )));
         }
         Ok(())
     }
 
-    fn note_added(&mut self, asset: Asset, amount: u128) {
-        let total = self.added.entry(asset).or_insert(0);
+    fn flow_by(&mut self, asset: Asset, amount: u128) {
+        let total = self.flow.entry(asset).or_insert(0);
         *total = total.saturating_add(amount);
     }
 
@@ -489,7 +493,7 @@ impl Ledgers {
         if let Some(asset) = asset {
             let i = self.inflow.entry(asset).or_insert(0);
             *i = add(*i, amount)?;
-            self.note_added(asset, u128::from(identity.amount));
+            self.flow_by(asset, u128::from(identity.amount));
         }
         self.dispositions.insert(
             identity,
