@@ -240,6 +240,14 @@ def foreign_claiming_10_24(s):
     custody(s)["dispositions"].sort(key=lambda e: e[0])
 
 
+def quarantined(s):
+    credited = next(e for e in custody(s)["dispositions"] if e[1]["kind"] == "credited")
+    ident = dict(json.loads(credited[0]), amount=str(2**200), txid="9a" * 32)
+    entry = dict(credited[1], kind="quarantined", account=None, asset="BTC", credited_to=None)
+    custody(s)["dispositions"].append([json.dumps(ident, sort_keys=True, separators=(",", ":")), entry])
+    custody(s)["dispositions"].sort(key=lambda e: e[0])
+
+
 def no_money(s):
     eng = engine(s)
     eng.update(live=[], gone=[], sealed=None, queued=[], fee_account=0)
@@ -251,6 +259,7 @@ def no_money(s):
 
 
 TAKEN = {
+    "a quarantined transfer claiming 2^200, which counts in no ledger": quarantined,
     "a foreign transfer claiming 10^24 units": foreign_claiming_10_24,
     "a gross flow of 2^126": lambda s: custody(s)["flow"][0].__setitem__(1, 2**126),
     "a failure reversed, a bump prepared, and a second failure: the first proof names only the send of its time": failed_reversed_then_bumped,

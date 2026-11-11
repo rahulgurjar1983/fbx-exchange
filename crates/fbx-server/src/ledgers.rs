@@ -658,6 +658,28 @@ mod tests {
     }
 
     #[test]
+    fn a_deposit_above_its_ceiling_or_past_the_gross_flow_cap_is_quarantined() {
+        let (_, mut ledgers) = started();
+        let ceiling = 2_100_000_000_000_000;
+        assert_eq!(ledgers.quarantine(Asset::Btc, Some(ceiling)), None);
+        assert_eq!(
+            ledgers.quarantine(Asset::Btc, Some(ceiling + 1)),
+            Some(fbx_journal::QuarantineReason::OverCeiling)
+        );
+        assert_eq!(
+            ledgers.quarantine(Asset::Btc, None),
+            Some(fbx_journal::QuarantineReason::OverCeiling)
+        );
+        ledgers.flow.insert(Asset::Btc, ADMIT - 10);
+        assert_eq!(ledgers.quarantine(Asset::Btc, Some(10)), None);
+        assert_eq!(
+            ledgers.quarantine(Asset::Btc, Some(11)),
+            Some(fbx_journal::QuarantineReason::OverFlow)
+        );
+        assert!(ledgers.admit(Asset::Btc, 11).is_err(), "a loss of 11 too");
+    }
+
+    #[test]
     fn an_account_holding_a_ledger_id_stops_format_2_from_starting() {
         let mut engine = Engine::new(EngineConfig::spec1());
         let house = fbx_journal::ledger_id(fbx_journal::Ledger::House, Asset::Btc);
