@@ -75,6 +75,7 @@ The top level is a map, in this order:
 | `assets` | array of maps `asset` (text), `scale` (uint): exactly `[{"asset":"BTC","scale":8},{"asset":"ETH","scale":18},{"asset":"TRX","scale":6},{"asset":"USDT","scale":6}]` |
 | `rails` | array of maps `rail` (`rail`), `minimum` (`amount`), `token` (`address` or null), by rail rising, rails unique: the generation's first record's `rails`, with section 2's minimums and tokens |
 | `operators` | array of exactly two `operator_key`, rising, the two differing |
+| `limits` | array of exactly four arrays [`asset`, ceiling (`amount`), day (`amount` or null)], by asset rising, one per asset: the limits in force at `position` (section 2) |
 | `terms` | encoding 3's map |
 | `book` | encoding 3's map, with the changes above |
 | `custody` | map, below |
@@ -97,7 +98,7 @@ A map, in this order:
 | `withdrawals` | pairs of `withdrawal_id` → map, below |
 | `client_ids` | pairs of `account`, `client_id` → `withdrawal_id` |
 | `cursors` | pairs of `rail`, `feed` → `cursor` |
-| `nonces` | array of `nonce`, rising, unique: every `house_adjusted.nonce` |
+| `nonces` | array of `nonce`, rising, unique: every `house_adjusted.nonce` and `limits_changed.nonce` |
 | `reconciled` | pairs of `asset` → map `cut` (`position`), `difference` (`signed`), `adjusted_since` (bool): the asset's latest `reconciliation` |
 | `paused` | array of `asset`, rising, unique |
 | `baseline` | pairs of `asset` → `amount`, above 0: B of section 4's equation |
@@ -141,6 +142,7 @@ and these, and the encoder refuses a state that breaks one:
 - `rails` is valid under section 2: each minimum is its asset's, a `USDT` rail names a token and
   no other rail does, and no two rails on one network share a token. Every rail the custody state
   names is one of `rails`.
+- `limits` is valid under section 2: each ceiling is at least 1, at least the `minimum` of every one of `rails` of its asset, and at most its asset's hard maximum (21,000,000 BTC = 2.1 × 10^15, 10^27 wei, 10^18 sun, 10^18 micro-USDT); `BTC` and `USDT` have a day at most their ceiling, `ETH` and `TRX` a null day.
 - `client_ids` holds exactly each withdrawal's (`account`, `client_id`) → its id.
 - `held` holds, per (account, user asset), the sum of `amount` + `fee` of the withdrawals in
   `requested`, `sending` or `in_flight`, and no zero entry.
