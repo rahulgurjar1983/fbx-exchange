@@ -607,6 +607,21 @@ mod tests {
     }
 
     #[test]
+    fn a_baseline_past_2_63_stops_format_2_from_starting_so_its_gross_flow_starts_within_the_cap() {
+        let (engine, _) = started();
+        let mut state = engine.state();
+        state
+            .accounts
+            .get_mut(&AccountId::new(7))
+            .expect("the account")
+            .funds
+            .usdt_available = (1 << 63) + 1;
+        let big = Engine::from_state(EngineConfig::spec1(), state);
+        let refused = Ledgers::start(terms(), &big).expect_err("a baseline past 2^63");
+        assert!(refused.is_refused(), "{refused:?}");
+    }
+
+    #[test]
     fn an_account_holding_a_ledger_id_stops_format_2_from_starting() {
         let mut engine = Engine::new(EngineConfig::spec1());
         let house = fbx_journal::ledger_id(fbx_journal::Ledger::House, Asset::Btc);
