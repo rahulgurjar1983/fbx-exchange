@@ -12,4 +12,4 @@ mod writer;
 pub use book::{Final, Resume, Settled};
 pub use error::WriterError;
 pub use snapshot::FORMAT as SNAPSHOT_FORMAT;
-pub use writer::{Handled, RULE_VERSION, Request, Writer};
+pub use writer::{AddressAsk, Handled, RULE_VERSION, Request, Writer};

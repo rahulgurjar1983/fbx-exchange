@@ -1321,3 +1321,49 @@ fn an_outcome_reports_each_fee_reserve_it_gives_back() {
         "only the GTC buy's cost stays held"
     );
 }
+
+#[test]
+fn a_deposit_credits_any_number_of_satoshis_or_micro_usdt_and_a_reserve_stays_whole_lots() {
+    let mut engine = Engine::new(EngineConfig::spec1());
+    let a = AccountId::new(41);
+    engine.open_account(a, Seq::new(1)).expect("open");
+    engine.credit_btc(a, 12_345).expect("a part-lot deposit");
+    engine
+        .credit_usdt(a, 1_000_001)
+        .expect("a deposit of any micro-USDT");
+    let funds = engine.funds(a);
+    assert_eq!(
+        (funds.btc_available, funds.usdt_available),
+        (12_345, 1_000_001)
+    );
+    let sell = Place {
+        account: a,
+        client_id: 1,
+        side: Side::Sell,
+        price: Price::new(10_000_000),
+        lots: Lots::new(1),
+        tif: TimeInForce::GoodTillCancelled,
+    };
+    assert!(matches!(
+        engine
+            .place(sell, Seq::new(2), Some(Price::new(10_000_000)))
+            .reply,
+        Reply::Accepted { .. }
+    ));
+    let funds = engine.funds(a);
+    assert_eq!(
+        (funds.btc_available, funds.btc_reserved),
+        (2_345, 10_000),
+        "a sell of 1 lot still reserves 10,000 satoshis"
+    );
+    assert_eq!(
+        engine.credit_btc(AccountId::new(42), 1),
+        Err(Reject::UnknownAccount)
+    );
+    assert_eq!(
+        engine.credit_btc(a, u64::MAX),
+        Err(Reject::Funds),
+        "a credit that would overflow is refused and changes nothing"
+    );
+    assert_eq!(engine.funds(a).btc_available, 2_345);
+}

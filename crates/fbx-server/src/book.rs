@@ -6,13 +6,13 @@ use fbx_core::engine::{
 };
 use fbx_core::{AccountId, BatchId, OrderId, Outcome, Price, Seq, Side, curves};
 use fbx_journal::{
-    Asset, BOOK, Body, Chain, Commitment, Credit, Custody, CustodyBalance, CustodyEvent, Ledger,
-    Position, Record, RecordFormat, RecordedOutcome, SealedOrder, SealedState, SkipReason,
-    UtcMicros, ledger_id,
+    Asset, BOOK, Block, Body, Chain, Commitment, Credit, Custody, CustodyBalance, CustodyEvent,
+    Identity, Ledger, Position, Record, RecordFormat, RecordedOutcome, SealedOrder, SealedState,
+    SkipReason, UtcMicros, ledger_id,
 };
 
 use crate::error::WriterError;
-use crate::ledgers::Ledgers;
+use crate::ledgers::{Classified, Kind, Ledgers, rail_asset};
 use crate::writer::{RULE_VERSION, Request};
 
 /// The final answer to a request that waited for an outcome (spec 1 rule 4).
@@ -194,6 +194,163 @@ impl Book {
         self.ledgers
             .as_ref()
             .map_or(Ok(()), |l| l.conserved(self.engine.fee_account()))
+    }
+
+    fn custody(&self) -> Result<&Ledgers, WriterError> {
+        self.ledgers
+            .as_ref()
+            .ok_or_else(|| WriterError::refused("a custody record before record format 2"))
+    }
+
+    /// Writes `deposit_address` binding the address to the account on the rail (record format
+    /// 2, section 4), or answers the first record of a repeat. A refusal changes nothing.
+    pub(crate) fn address(
+        &mut self,
+        tx: &mut Tx,
+        account: AccountId,
+        rail: &str,
+        address: &str,
+    ) -> Result<Position, WriterError> {
+        if !self.engine.has_account(account) {
+            return Err(WriterError::refused("no such account"));
+        }
+        if let Some(first) = self.custody()?.check_address(account, rail, address)? {
+            return Ok(first);
+        }
+        let position = tx
+            .push(
+                Some(account),
+                Body::Custody(CustodyEvent::DepositAddress {
+                    rail: rail.to_owned(),
+                    address: address.to_owned(),
+                }),
+            )
+            .map_err(WriterError::refused)?;
+        if let Some(ledgers) = self.ledgers.as_mut() {
+            ledgers.bind(account, rail, address, position);
+        }
+        Ok(position)
+    }
+
+    /// Writes `house_address` for the rail's asset, or answers the first record of a repeat.
+    pub(crate) fn house_address(
+        &mut self,
+        tx: &mut Tx,
+        rail: &str,
+        address: &str,
+    ) -> Result<Position, WriterError> {
+        if let Some(first) = self.custody()?.check_house_address(rail, address)? {
+            return Ok(first);
+        }
+        let asset = rail_asset(rail).ok_or_else(|| WriterError::refused("an unknown asset"))?;
+        let position = tx
+            .push(
+                Some(ledger_id(Ledger::House, asset)),
+                Body::Custody(CustodyEvent::HouseAddress {
+                    rail: rail.to_owned(),
+                    address: address.to_owned(),
+                    asset,
+                }),
+            )
+            .map_err(WriterError::refused)?;
+        if let Some(ledgers) = self.ledgers.as_mut() {
+            ledgers.add_house_address(rail, address, position);
+        }
+        Ok(position)
+    }
+
+    /// Journals where a transfer on the rail went, with the balance it moves (record format 2,
+    /// section 4, "Deposits"), or answers the first record of a repeat. A refusal changes
+    /// nothing.
+    pub(crate) fn credit(
+        &mut self,
+        tx: &mut Tx,
+        rail: &str,
+        identity: Identity,
+        block: Block,
+    ) -> Result<Position, WriterError> {
+        let (kind, occurrence) = match self.custody()?.classify(rail, &identity, block)? {
+            Classified::Repeat(first) => return Ok(first),
+            Classified::New(kind, occurrence) => (kind, occurrence),
+        };
+        if let Kind::Credited(_, asset) | Kind::Suspense(_, asset) | Kind::House(asset) = kind {
+            self.custody()?.admit(asset, u128::from(identity.amount))?;
+        }
+        let rail_id = rail.to_owned();
+        let (account, event) = match kind {
+            Kind::Credited(account, _) => (
+                Some(account),
+                CustodyEvent::DepositCredited {
+                    rail: rail_id,
+                    block,
+                    identity: identity.clone(),
+                    occurrence,
+                },
+            ),
+            Kind::Suspense(reason, asset) => (
+                Some(ledger_id(Ledger::Suspense, asset)),
+                CustodyEvent::DepositSuspense {
+                    rail: rail_id,
+                    asset,
+                    block,
+                    identity: identity.clone(),
+                    occurrence,
+                    reason,
+                },
+            ),
+            Kind::House(asset) => (
+                Some(ledger_id(Ledger::House, asset)),
+                CustodyEvent::HouseFunded {
+                    rail: rail_id,
+                    asset,
+                    block,
+                    identity: identity.clone(),
+                    occurrence,
+                },
+            ),
+            Kind::Foreign => (
+                None,
+                CustodyEvent::ForeignReceived {
+                    rail: rail_id,
+                    block,
+                    identity: identity.clone(),
+                    occurrence,
+                },
+            ),
+        };
+        let position = tx
+            .push(account, Body::Custody(event))
+            .map_err(WriterError::refused)?;
+        if let Kind::Credited(user, asset) = kind {
+            let before = self.funds([user]);
+            match asset {
+                Asset::Btc => self.engine.credit_btc(user, identity.amount),
+                _ => self.engine.credit_usdt(user, u128::from(identity.amount)),
+            }
+            .map_err(|r| WriterError::unexpected(format!("a credit the engine refused: {r:?}")))?;
+            self.balances(&before, tx, false)?;
+        }
+        let ledgers = self
+            .ledgers
+            .as_mut()
+            .ok_or_else(|| WriterError::unexpected("no custody state"))?;
+        ledgers.dispose(identity, kind, occurrence, block, position)?;
+        match kind {
+            Kind::Suspense(_, asset) => {
+                tx.push(
+                    Some(ledger_id(Ledger::Suspense, asset)),
+                    house_balance(asset, ledgers.suspense(asset)),
+                )?;
+            }
+            Kind::House(asset) => {
+                tx.push(
+                    Some(ledger_id(Ledger::House, asset)),
+                    house_balance(asset, ledgers.house(asset)),
+                )?;
+            }
+            Kind::Credited(..) | Kind::Foreign => {}
+        }
+        Ok(position)
     }
 
     /// Writes a `house_adjusted` and the house's balance (record format 2, section 4). A
