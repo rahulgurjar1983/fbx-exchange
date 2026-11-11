@@ -7,7 +7,8 @@ use std::sync::OnceLock;
 
 use fbx_core::AccountId;
 use fbx_journal::{
-    Asset, Body, Checkpoint, Generation, Record, RecordFormat, Segment, SegmentKey, Stop, walk,
+    AMOUNT_BOUND, Asset, Body, Checkpoint, CustodyEvent, Generation, Record, RecordFormat, Segment,
+    SegmentKey, Stop, walk,
 };
 use serde_json::{Value, json};
 
@@ -818,6 +819,65 @@ fn amounts_reach_2_126_and_identity_amounts_2_256_minus_1_and_no_further() {
     ] {
         assert!(Record::parse_line(&line).is_err(), "{name} taken");
     }
+}
+
+#[test]
+fn a_record_built_past_the_bounds_is_not_written_so_the_writer_never_makes_what_replay_refuses() {
+    let past = AMOUNT_BOUND + 1;
+    let built = |seq: usize, change: &dyn Fn(&mut Body)| {
+        let mut record = Record::parse_line(&at(seq)).expect("the vector parses");
+        record.to_line().expect("the vector writes");
+        change(&mut record.body);
+        record
+    };
+    let cases: Vec<(&str, Record)> = vec![
+        (
+            "a balance holding past 2^126",
+            built(10, &|b| {
+                if let Body::CustodyBalance(balance) = b {
+                    balance.held = past;
+                }
+            }),
+        ),
+        (
+            "a balance reserving past 2^126",
+            built(10, &|b| {
+                if let Body::CustodyBalance(balance) = b {
+                    balance.reserved = past - past % 10_000 + 10_000;
+                }
+            }),
+        ),
+        (
+            "an identity amount of 2^256",
+            built(15, &|b| {
+                if let Body::Custody(CustodyEvent::DepositCredited { identity, .. }) = b {
+                    identity.amount = num_bigint::BigUint::from(1u8) << 256u32;
+                }
+            }),
+        ),
+        (
+            "a withdrawal of past 2^126",
+            built(27, &|b| {
+                if let Body::Custody(CustodyEvent::WithdrawalRequested { amount, .. }) = b {
+                    *amount = past;
+                }
+            }),
+        ),
+        (
+            "a reconciliation holding past 2^126",
+            built(68, &|b| {
+                if let Body::Custody(CustodyEvent::Reconciliation { holdings, .. }) = b {
+                    *holdings = past;
+                }
+            }),
+        ),
+    ];
+    let written: Vec<_> = cases
+        .into_iter()
+        .filter(|(_, record)| record.to_line().is_ok())
+        .map(|(name, _)| name)
+        .collect();
+    assert!(written.is_empty(), "written: {written:#?}");
 }
 
 fn store(records: &[Record]) -> BTreeMap<SegmentKey, Vec<u8>> {

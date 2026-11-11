@@ -422,6 +422,7 @@ def main():
         "an unknown feed": (0, "custody_cursor", body(feed="withdrawals"), "custody_cursor.feed " + G),
         "a reason text with broadcast": (0, "withdrawal_broadcast", body(reason="ok"), "a broadcast reason is text only with refused"),
         "an identity with k -1": (0, "deposit_credited", setter(["body", "identity", "k"], -1), "deposit_credited.identity " + G),
+        "a credit of our asset past 2^126": (0, "deposit_credited", setter(["body", "identity", "amount"], str(2**126 + 1)), "an amount of our asset is at most 2^126"),
         "an identity with a 63-hex txid": (0, "deposit_credited", setter(["body", "identity", "txid"], "a" * 63), "deposit_credited.identity " + G),
         "an identity whose network is not its rail's": (0, "deposit_credited", setter(["body", "identity", "network"], "bitcoin-testnet4"), "identity's network is its rail's"),
         "a launch with one operator key": (1, "launch", lambda r: r["body"].update(operators=r["body"]["operators"][:1]), "two operator keys, 64 hex, sorted, distinct"),

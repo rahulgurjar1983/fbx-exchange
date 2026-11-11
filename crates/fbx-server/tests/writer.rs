@@ -3966,12 +3966,17 @@ async fn amounts_past_2_64_are_credited_journaled_and_replayed() {
         .iter()
         .map(|r| r.to_line().expect("a line"))
         .collect();
-    for amount in [two_64, twenty_eth] {
+    let house_eth = ledger_id(Ledger::House, Asset::Eth);
+    for (account, asset, amount) in [
+        (A, "USDT", two_64),
+        (A, "BTC", two_64),
+        (house_eth, "ETH", twenty_eth),
+    ] {
+        let id = format!("\"account\":\"{:032x}\"", account.get());
+        let body = format!("\"asset\":\"{asset}\",\"available\":\"{amount}\"");
         assert!(
-            lines
-                .iter()
-                .any(|l| l.contains(&format!("\"available\":\"{amount}\""))),
-            "a balance of {amount}"
+            lines.iter().any(|l| l.contains(&id) && l.contains(&body)),
+            "{asset} balance of {amount}"
         );
     }
     restarted(&w, writer).await;

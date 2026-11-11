@@ -122,6 +122,7 @@ CARRIED = {
 }
 
 PLANTS = {
+    "a gross flow below the baseline, deposits and adjustments it covers": (lambda s: custody(s)["flow"][0].__setitem__(1, 1), "flow"),
     "a gross flow above 2^126": (lambda s: custody(s)["flow"][0].__setitem__(1, 2**126 + 1), "flow"),
     "format 3": (lambda s: s.update(format=3), "format"),
     "record format 1": (lambda s: s.update(record_format=1), "record_format"),
@@ -234,6 +235,7 @@ def no_money(s):
 
 
 TAKEN = {
+    "a foreign transfer claiming 10^24 units": lambda s: custody(s)["dispositions"][2].__setitem__(0, json.dumps(dict(json.loads(custody(s)["dispositions"][2][0]), amount=str(10**24)), sort_keys=True, separators=(",", ":"))),
     "a gross flow of 2^126": lambda s: custody(s)["flow"][0].__setitem__(1, 2**126),
     "a failure reversed, a bump prepared, and a second failure: the first proof names only the send of its time": failed_reversed_then_bumped,
     "a state after an outcome: no sealed batch, the last frozen reference kept": after_an_outcome,
