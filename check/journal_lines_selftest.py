@@ -63,6 +63,29 @@ def amount_bound_problems():
     return found
 
 
+def gross_flow_problems():
+    sys.path.insert(0, str(HERE))
+    import journal_lines as jl
+    found = []
+    r = jl.Replay()
+    checks = {}
+    r.flow["USDT"] = 2**126
+    r.flowed(checks, "USDT", 1, False)
+    r.flowed(checks, "ETH", 1, False)
+    if all(checks.values()):
+        found.append("a USDT fact past 2^126 is taken when its fee coin's fact fits")
+    r = jl.Replay()
+    r.total = lambda a: 2**125 + 1 if a == "USDT" else 0
+    checks = {}
+    try:
+        r.upgrade(checks, 0)
+        if all(checks.values()):
+            found.append("an upgrade whose B is past 2^125 is taken")
+    except TypeError as e:
+        found.append(f"an upgrade is not checked: {e}")
+    return found
+
+
 def canonical(v):
     return json.dumps(v, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
@@ -525,7 +548,7 @@ def main():
     fmt1 = json.loads(LINES.read_text())
     rejected = [i for i, item in enumerate(fmt1) if json.loads(item["line"])["kind"] == "order_rejected"][0]
     fails = 0
-    for problem in ed25519_problems() + carried_account_problems() + amount_bound_problems():
+    for problem in ed25519_problems() + carried_account_problems() + amount_bound_problems() + gross_flow_problems():
         fails += 1
         print(f"FAIL {problem}")
     with tempfile.TemporaryDirectory() as tmp:
