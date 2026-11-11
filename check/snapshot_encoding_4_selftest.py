@@ -225,6 +225,13 @@ def past_2_64(s):
     custody(s)["flow"][0][1] += 2**64
 
 
+def foreign_claiming_10_24(s):
+    entry = custody(s)["dispositions"][2]
+    assert entry[1]["kind"] == "foreign", entry
+    entry[0] = json.dumps(dict(json.loads(entry[0]), amount=str(10**24)), sort_keys=True, separators=(",", ":"))
+    custody(s)["dispositions"].sort(key=lambda e: e[0])
+
+
 def no_money(s):
     eng = engine(s)
     eng.update(live=[], gone=[], sealed=None, queued=[], fee_account=0)
@@ -236,7 +243,7 @@ def no_money(s):
 
 
 TAKEN = {
-    "a foreign transfer claiming 10^24 units": lambda s: custody(s)["dispositions"][2].__setitem__(0, json.dumps(dict(json.loads(custody(s)["dispositions"][2][0]), amount=str(10**24)), sort_keys=True, separators=(",", ":"))),
+    "a foreign transfer claiming 10^24 units": foreign_claiming_10_24,
     "a gross flow of 2^126": lambda s: custody(s)["flow"][0].__setitem__(1, 2**126),
     "a failure reversed, a bump prepared, and a second failure: the first proof names only the send of its time": failed_reversed_then_bumped,
     "a state after an outcome: no sealed batch, the last frozen reference kept": after_an_outcome,
