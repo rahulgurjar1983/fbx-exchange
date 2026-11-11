@@ -3682,9 +3682,9 @@ async fn a_credit_format_2_cannot_write_is_refused_before_it_changes_anything() 
         .await
         .expect("bound");
     let usdt = |amount, txid| transfer(address, amount, txid, Some(USDT_TOKEN), "ethereum-anvil");
-    credit(&mut writer, USDT_RAIL, usdt(u64::MAX, 7), block(210))
+    credit(&mut writer, USDT_RAIL, usdt(1 << 63, 7), block(210))
         .await
-        .expect("a deposit up to 2^64 - 1 micro-USDT");
+        .expect("a deposit up to the 2^63 cap");
     let before = writer.records().await.expect("records").len();
     let funds = writer.engine().funds(A);
     let refused = credit(&mut writer, USDT_RAIL, usdt(1_000_000, 8), block(211))
@@ -3715,9 +3715,9 @@ async fn a_credit_counts_the_reserve_so_a_cancel_never_makes_a_balance_format_2_
         .await
         .expect("bound");
     let usdt = |amount, txid| transfer(address, amount, txid, Some(USDT_TOKEN), "ethereum-anvil");
-    credit(&mut writer, USDT_RAIL, usdt(u64::MAX, 7), block(210))
+    credit(&mut writer, USDT_RAIL, usdt(1 << 63, 7), block(210))
         .await
-        .expect("a deposit up to 2^64 - 1 micro-USDT");
+        .expect("a deposit up to the 2^63 cap");
     let order = accepted(&mut writer, place(A, 1, Side::Buy, 10_000_000, 1)).await;
     let refused = credit(&mut writer, USDT_RAIL, usdt(1_000_000, 8), block(211))
         .await
