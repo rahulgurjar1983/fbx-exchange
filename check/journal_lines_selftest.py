@@ -255,6 +255,18 @@ def loss_past_the_gross_flow_cap(doc):
     return insert_after(doc, end, [adjusted, balance])
 
 
+def quarantine_claiming_2_200(doc):
+    doc = copy.deepcopy(doc)
+    lines = doc["journals"][0]["lines"]
+    at = first(lines, "deposit_quarantined")
+    record = json.loads(lines[at]["line"])
+    record["body"]["identity"]["amount"] = str(2**200)
+    items = [dict(i) for i in lines]
+    items[at] = {"line": canonical(record), "hash": ""}
+    doc["journals"][0]["lines"] = rechain(items, at)
+    return doc
+
+
 def reconciliation_cut_before_the_last(doc):
     lines = doc["journals"][0]["lines"]
     rec = first(lines, "reconciliation")
@@ -582,6 +594,7 @@ def main():
             "a reconciliation whose cut is in the format-1 generation, on the active chain": cut_in_format_1,
             "a reconciliation whose cut is the format-1 launch": cut_at_format_1_launch,
             "a reconciliation whose cut is a format-1 snapshot record": lambda doc: with_format_1_snapshot(doc, 3),
+            "a quarantined transfer claiming 2^200": quarantine_claiming_2_200,
         }.items():
             path = Path(tmp) / "taken.json"
             path.write_text(json.dumps(build(doc)))
