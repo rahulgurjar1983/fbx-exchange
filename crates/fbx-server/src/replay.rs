@@ -257,6 +257,12 @@ fn custody_again(
             identity,
             ..
         }
+        | CustodyEvent::DepositQuarantined {
+            rail,
+            block,
+            identity,
+            ..
+        }
         | CustodyEvent::ForeignReceived {
             rail,
             block,

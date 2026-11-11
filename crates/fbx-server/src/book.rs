@@ -273,10 +273,6 @@ impl Book {
             Classified::Repeat(first) => return Ok(first),
             Classified::New(kind, occurrence) => (kind, occurrence),
         };
-        if let Kind::Credited(_, asset) | Kind::Suspense(_, asset) | Kind::House(asset) = kind {
-            self.custody()?
-                .admit(asset, units(&identity).unwrap_or(u128::MAX))?;
-        }
         let rail_id = rail.to_owned();
         let (account, event) = match kind {
             Kind::Credited(account, _) => (
@@ -307,6 +303,17 @@ impl Book {
                     block,
                     identity: identity.clone(),
                     occurrence,
+                },
+            ),
+            Kind::Quarantined(reason, asset) => (
+                None,
+                CustodyEvent::DepositQuarantined {
+                    rail: rail_id,
+                    asset,
+                    block,
+                    identity: identity.clone(),
+                    occurrence,
+                    reason,
                 },
             ),
             Kind::Foreign => (
@@ -352,7 +359,7 @@ impl Book {
                     house_balance(asset, ledgers.house(asset)),
                 )?;
             }
-            Kind::Credited(..) | Kind::Foreign => {}
+            Kind::Credited(..) | Kind::Foreign | Kind::Quarantined(..) => {}
         }
         Ok(position)
     }

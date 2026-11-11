@@ -326,6 +326,10 @@
     {
      "line": "{\"account\":null,\"body\":{\"clock_error_ns\":130000,\"last\":{\"gen\":\"9b8a7c6d5e4f30211203f4e5d6c7b8a9\",\"seq\":79},\"segment\":\"9b8a7c6d5e4f30211203f4e5d6c7b8a9/00000000000000000078\"},\"fmt\":2,\"gen\":\"9b8a7c6d5e4f30211203f4e5d6c7b8a9\",\"kind\":\"segment_confirmed\",\"prev\":\"0e3ffa0fe00bc18c86ffde2297258282f09132e5cd845aa738c6aeca9953d7d9\",\"seq\":80,\"time\":\"2026-11-05T00:11:01.250000Z\"}",
      "hash": "151c5b08263a91680dec6033b4aa3e102a435c4aa1d0636e0f26ada5c6275304"
+    },
+    {
+     "line": "{\"account\":null,\"body\":{\"asset\":\"BTC\",\"block\":{\"hash\":\"d961d69ff66d4bc701afa347deee10192c8d3cb2a20bfcc3a53bb546d0d1ffc5\",\"height\":208},\"identity\":{\"amount\":\"2100000000000001\",\"k\":0,\"network\":\"bitcoin-regtest\",\"to\":\"bcrt1qdepositaddressforaccount11xxxxxxxxx\",\"token\":null,\"txid\":\"e9402f0083b4545fbb27c3a56410488758aa19d773a18ab46d8f0c3ee29d0ca0\"},\"occurrence\":1,\"rail\":\"BTC/bitcoin-regtest\",\"reason\":\"over_ceiling\"},\"fmt\":2,\"gen\":\"9b8a7c6d5e4f30211203f4e5d6c7b8a9\",\"kind\":\"deposit_quarantined\",\"prev\":\"151c5b08263a91680dec6033b4aa3e102a435c4aa1d0636e0f26ada5c6275304\",\"seq\":81,\"time\":\"2026-11-05T00:11:01.250000Z\"}",
+     "hash": "aaf4c08a3106891d803491b66ebdafcfac01bc8f52cd6e5d6bdba6e797c05aa0"
     }
    ]
   },

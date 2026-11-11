@@ -111,6 +111,26 @@ pub enum SuspenseReason {
     WrongAsset,
 }
 
+/// Why an arrived transfer of one of our assets is quarantined (section 3, "Quarantine").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum QuarantineReason {
+    /// Above its asset's sanity ceiling.
+    OverCeiling,
+    /// Its amount would take the asset's gross flow past 2^125.
+    OverFlow,
+}
+
+/// One transfer, request or adjustment of `asset` is at most this many base units: about ten
+/// times the coin's supply (section 1, "Sanity ceilings").
+#[must_use]
+pub const fn ceiling(asset: Asset) -> u128 {
+    match asset {
+        Asset::Btc => 2_100_000_000_000_000,
+        Asset::Eth => 1_000_000_000_000_000_000_000_000_000,
+        Asset::Trx | Asset::Usdt => 1_000_000_000_000_000_000,
+    }
+}
+
 /// What an attempt does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AttemptKind {
@@ -238,6 +258,21 @@ pub enum CustodyEvent {
         identity: Identity,
         /// Its occurrence, from 1.
         occurrence: u64,
+    },
+    /// A transfer of one of our assets the ledgers do not take: quarantined, moving no money.
+    DepositQuarantined {
+        /// The rail.
+        rail: String,
+        /// The rail's asset.
+        asset: Asset,
+        /// The block the transfer is in.
+        block: Block,
+        /// The transfer.
+        identity: Identity,
+        /// Its occurrence, from 1.
+        occurrence: u64,
+        /// Why it is quarantined.
+        reason: QuarantineReason,
     },
     /// A deposit credited to the account whose address it paid.
     DepositCredited {
@@ -466,6 +501,7 @@ impl CustodyEvent {
             Self::HouseAddress { .. } => "house_address",
             Self::HouseFunded { .. } => "house_funded",
             Self::ForeignReceived { .. } => "foreign_received",
+            Self::DepositQuarantined { .. } => "deposit_quarantined",
             Self::DepositCredited { .. } => "deposit_credited",
             Self::DepositSuspense { .. } => "deposit_suspense",
             Self::DepositRemoved { .. } => "deposit_removed",
@@ -495,6 +531,7 @@ impl CustodyEvent {
             | Self::HouseAddress { rail, .. }
             | Self::HouseFunded { rail, .. }
             | Self::ForeignReceived { rail, .. }
+            | Self::DepositQuarantined { rail, .. }
             | Self::DepositCredited { rail, .. }
             | Self::DepositSuspense { rail, .. }
             | Self::WithdrawalRequested { rail, .. }
@@ -510,6 +547,42 @@ impl CustodyEvent {
         match self {
             Self::Reconciliation { .. } => None,
             other => other.rails().first().copied(),
+        }
+    }
+
+    fn held_json(&self) -> Value {
+        match self {
+            Self::DepositSuspense {
+                rail,
+                asset,
+                block,
+                identity,
+                occurrence,
+                reason,
+            } => held_value(
+                rail,
+                *asset,
+                block,
+                identity,
+                *occurrence,
+                suspense_name(*reason),
+            ),
+            Self::DepositQuarantined {
+                rail,
+                asset,
+                block,
+                identity,
+                occurrence,
+                reason,
+            } => held_value(
+                rail,
+                *asset,
+                block,
+                identity,
+                *occurrence,
+                quarantine_name(*reason),
+            ),
+            _ => Value::Null,
         }
     }
 
@@ -551,21 +624,7 @@ impl CustodyEvent {
                 "occurrence": occurrence,
                 "rail": rail,
             }),
-            Self::DepositSuspense {
-                rail,
-                asset,
-                block,
-                identity,
-                occurrence,
-                reason,
-            } => json!({
-                "asset": asset_id(*asset),
-                "block": block_value(block),
-                "identity": identity_value(identity),
-                "occurrence": occurrence,
-                "rail": rail,
-                "reason": suspense_name(*reason),
-            }),
+            Self::DepositSuspense { .. } | Self::DepositQuarantined { .. } => self.held_json(),
             Self::DepositRemoved {
                 identity,
                 occurrence,
@@ -708,9 +767,11 @@ impl CustodyEvent {
     pub(crate) fn from_value(kind: &str, value: &Value) -> Option<Result<Self, JournalError>> {
         let parse = match kind {
             "deposit_address" | "house_address" | "withdrawal_requested" => addressed,
-            "house_funded" | "foreign_received" | "deposit_credited" | "deposit_suspense" => {
-                disposition
-            }
+            "house_funded"
+            | "foreign_received"
+            | "deposit_quarantined"
+            | "deposit_credited"
+            | "deposit_suspense" => disposition,
             "deposit_removed" | "suspense_credited" => after_disposition,
             "withdrawal_cancelled"
             | "withdrawal_sent"
@@ -778,6 +839,7 @@ impl CustodyEvent {
     fn check_account(&self, account: Option<AccountId>) -> Result<(), JournalError> {
         let wanted = match self {
             Self::ForeignReceived { .. }
+            | Self::DepositQuarantined { .. }
             | Self::CustodyCursor { .. }
             | Self::Reconciliation { .. } => account.is_none(),
             Self::HouseAddress { asset, .. }
@@ -816,6 +878,12 @@ impl CustodyEvent {
                 check_rail_asset(rail, *asset)
             }
             Self::HouseFunded {
+                rail,
+                asset,
+                occurrence,
+                ..
+            }
+            | Self::DepositQuarantined {
                 rail,
                 asset,
                 occurrence,
@@ -1019,6 +1087,7 @@ impl CustodyEvent {
     fn check_identity(&self) -> Result<(), JournalError> {
         let (Self::HouseFunded { identity, .. }
         | Self::ForeignReceived { identity, .. }
+        | Self::DepositQuarantined { identity, .. }
         | Self::DepositCredited { identity, .. }
         | Self::DepositSuspense { identity, .. }
         | Self::DepositRemoved { identity, .. }
@@ -1462,6 +1531,31 @@ fn list<'a>(f: &'a Map<String, Value>, name: &'static str) -> Result<&'a Vec<Val
         .ok_or(JournalError::new("not a list", name))
 }
 
+fn held_value(
+    rail: &str,
+    asset: Asset,
+    block: &Block,
+    identity: &Identity,
+    occurrence: u64,
+    reason: &str,
+) -> Value {
+    json!({
+        "asset": asset_id(asset),
+        "block": block_value(block),
+        "identity": identity_value(identity),
+        "occurrence": occurrence,
+        "rail": rail,
+        "reason": reason,
+    })
+}
+
+const fn quarantine_name(r: QuarantineReason) -> &'static str {
+    match r {
+        QuarantineReason::OverCeiling => "over_ceiling",
+        QuarantineReason::OverFlow => "over_flow",
+    }
+}
+
 const fn suspense_name(r: SuspenseReason) -> &'static str {
     match r {
         SuspenseReason::BelowMinimum => "below_minimum",
@@ -1677,7 +1771,9 @@ fn addressed(kind: &str, value: &Value) -> Result<CustodyEvent, JournalError> {
 fn disposition(kind: &str, value: &Value) -> Result<CustodyEvent, JournalError> {
     let names: &[&str] = match kind {
         "house_funded" => &["asset", "block", "identity", "occurrence", "rail"],
-        "deposit_suspense" => &["asset", "block", "identity", "occurrence", "rail", "reason"],
+        "deposit_suspense" | "deposit_quarantined" => {
+            &["asset", "block", "identity", "occurrence", "rail", "reason"]
+        }
         _ => &["block", "identity", "occurrence", "rail"],
     };
     let f = fields(value, names)?;
@@ -1708,6 +1804,19 @@ fn disposition(kind: &str, value: &Value) -> Result<CustodyEvent, JournalError> 
                 ],
                 suspense_name,
                 "unknown suspense reason",
+            )?,
+        },
+        "deposit_quarantined" => CustodyEvent::DepositQuarantined {
+            rail,
+            asset: asset_2(text(f, "asset")?)?,
+            block,
+            identity,
+            occurrence,
+            reason: named(
+                text(f, "reason")?,
+                &[QuarantineReason::OverCeiling, QuarantineReason::OverFlow],
+                quarantine_name,
+                "unknown quarantine reason",
             )?,
         },
         "foreign_received" => CustodyEvent::ForeignReceived {

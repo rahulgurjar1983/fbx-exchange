@@ -48,7 +48,7 @@ Encoding 3's enums stand, and:
 | Enum | Values |
 | --- | --- |
 | `reject` | encoding 3's sixteen, and `frozen` (record format 2, section 2) |
-| `disposition` | `credited`, `suspense`, `house`, `foreign` |
+| `disposition` | `credited`, `suspense`, `house`, `foreign`, `quarantined` |
 | `state` | `requested`, `cancelled`, `sending`, `in_flight`, `completed`, `failed` |
 | `attempt_kind` | `send`, `bump`, `cancel` |
 | `result` | `broadcast`, `refused`, `unknown` |
@@ -93,7 +93,7 @@ A map, in this order:
 | `daily` | pairs of `account`, `user_asset` → map `day` (`day`), `amount` (`amount`): the account's withdrawals of the asset on the UTC day of its last request |
 | `addresses` | pairs of `account`, `rail` → `address`: each deposit address |
 | `house_addresses` | array of `[rail, address, asset]`, rising by all three, unique |
-| `dispositions` | pairs of `identity` → map, in this order: `occurrence` (`occurrence`), `kind` (`disposition`), `account` (`account` or null: the user for `credited`, the suspense ledger for `suspense`, the house ledger for `house`, null for `foreign`), `asset` (`asset`, or null for `foreign`), `block` (`block`), `live` (bool), `credited_to` (`account` or null: set only for a `suspense` entry an operator credited out). The latest occurrence per identity |
+| `dispositions` | pairs of `identity` → map, in this order: `occurrence` (`occurrence`), `kind` (`disposition`), `account` (`account` or null: the user for `credited`, the suspense ledger for `suspense`, the house ledger for `house`, null for `foreign` and `quarantined`), `asset` (`asset`, or null for `foreign`), `block` (`block`), `live` (bool), `credited_to` (`account` or null: set only for a `suspense` entry an operator credited out). The latest occurrence per identity |
 | `withdrawals` | pairs of `withdrawal_id` → map, below |
 | `client_ids` | pairs of `account`, `client_id` → `withdrawal_id` |
 | `cursors` | pairs of `rail`, `feed` → `cursor` |

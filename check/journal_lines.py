@@ -17,6 +17,7 @@ COMMITMENTS = {v["commitment"] for v in json.loads(VECTORS.read_text())}
 LIMIT = 2**53 - 1
 AMOUNT = 2**126
 ADMIT = 2**125
+CEILINGS = {"BTC": 21_000_000 * 10**8, "ETH": 10**9 * 10**18, "TRX": 10**12 * 10**6, "USDT": 10**12 * 10**6}
 IDENTITY_AMOUNT = 2**256 - 1
 LOT = 10000
 
@@ -45,7 +46,7 @@ BOOK_KINDS = {
     "order_replaced", "order_expired", "request_queued", "request_refused", "outcome", "fill", "fee_released",
 }
 CUSTODY_KINDS = {
-    "format_upgrade", "deposit_address", "house_address", "house_funded", "foreign_received", "deposit_credited",
+    "format_upgrade", "deposit_address", "house_address", "house_funded", "foreign_received", "deposit_quarantined", "deposit_credited",
     "deposit_suspense", "deposit_removed", "suspense_credited", "withdrawal_requested", "withdrawal_cancelled",
     "withdrawal_prepared", "withdrawal_sent", "withdrawal_broadcast", "withdrawal_completed", "withdrawal_reopened",
     "withdrawal_paid_twice", "withdrawal_paid_twice_reversed", "withdrawal_failed", "withdrawal_failure_reversed",
@@ -285,6 +286,7 @@ SCHEMAS = {
     "house_address": {"address": is_address, "asset": ASSET, "rail": is_rail_id},
     "house_funded": {"asset": ASSET, "block": is_block, "identity": IDENTITY, "occurrence": ID, "rail": is_rail_id},
     "foreign_received": {"block": is_block, "identity": IDENTITY, "occurrence": ID, "rail": is_rail_id},
+    "deposit_quarantined": {"asset": ASSET, "block": is_block, "identity": IDENTITY, "occurrence": ID, "rail": is_rail_id, "reason": lambda v: v in ("over_ceiling", "over_flow")},
     "deposit_credited": {"block": is_block, "identity": IDENTITY, "occurrence": ID, "rail": is_rail_id},
     "deposit_suspense": {"asset": ASSET, "block": is_block, "identity": IDENTITY, "occurrence": ID, "rail": is_rail_id, "reason": lambda v: v in ("below_minimum", "unassigned_address", "wrong_asset")},
     "deposit_removed": {"identity": IDENTITY, "occurrence": ID},
@@ -311,9 +313,9 @@ SCHEMAS = {
     },
     "segment_confirmed": {"clock_error_ns": lambda v: is_int(v, 0, LIMIT), "last": is_position, "segment": lambda v: is_str(v, SEGMENT)},
 }
-NULL_ACCOUNT = {"format_upgrade", "foreign_received", "custody_cursor", "reconciliation", "segment_confirmed"}
+NULL_ACCOUNT = {"format_upgrade", "foreign_received", "deposit_quarantined", "custody_cursor", "reconciliation", "segment_confirmed"}
 HOUSE_ACCOUNT = {"house_address", "house_funded", "house_adjusted"}
-DISPOSITIONS = {"house_funded": "house", "foreign_received": "foreign", "deposit_credited": "credited", "deposit_suspense": "suspense"}
+DISPOSITIONS = {"house_funded": "house", "foreign_received": "foreign", "deposit_quarantined": "quarantined", "deposit_credited": "credited", "deposit_suspense": "suspense"}
 HOUSE_MAY_GO_NEGATIVE = {"withdrawal_completed", "withdrawal_paid_twice", "withdrawal_failed", "deposit_removed", "house_adjusted"}
 USER_MAY_GO_NEGATIVE = {"deposit_removed", "withdrawal_paid_twice", "withdrawal_failure_reversed"}
 
@@ -522,12 +524,19 @@ class Replay:
         checks["a disposition's occurrence is one past the identity's last (section 4)"] = body["occurrence"] == (latest["occurrence"] + 1 if latest else 1)
         checks["a credit waits while the identity's last disposition is live (section 4, deposits)"] = latest is None or not latest["live"]
         amount = int(ident["amount"])
-        if kind != "foreign_received":
-            checks["an amount of our asset is at most 2^126 (section 1; a foreign token's may claim up to 2^256 - 1)"] = amount <= AMOUNT
+        if kind not in ("foreign_received", "deposit_quarantined"):
+            checks["an amount of our asset is at most 2^126 (section 1; a foreign or quarantined transfer may claim up to 2^256 - 1)"] = amount <= AMOUNT
         asset = body.get("asset", asset_of(rail))
         entry = {"occurrence": body["occurrence"], "kind": DISPOSITIONS[kind], "account": account, "asset": asset, "amount": amount, "live": True, "credited_to": None, "reason": body.get("reason")}
         network, to = network_of(rail), ident["to"]
         owner = self.address_owner.get((network, to))
+        if kind != "foreign_received":
+            over_ceiling = amount > CEILINGS[asset]
+            over_flow = not over_ceiling and self.flow[asset] + amount > ADMIT
+            if kind == "deposit_quarantined":
+                checks["a quarantine's reason holds: over_ceiling above its asset's ceiling, else over_flow past the gross-flow cap (section 3)"] = (body["reason"] == "over_ceiling" and over_ceiling) or (body["reason"] == "over_flow" and over_flow)
+            else:
+                checks["a transfer above its asset's ceiling or past the gross-flow cap is quarantined, not taken (section 3)"] = not (over_ceiling or over_flow)
         if kind == "deposit_credited":
             checks["a credit's address is bound to its account on its rail (section 4, deposits)"] = self.addresses.get((account, rail)) == to
             checks["a credit is at least its rail's minimum"] = rail in gen.rails and amount >= int(gen.rails[rail]["minimum"])
@@ -545,12 +554,12 @@ class Replay:
         elif kind == "house_funded":
             checks["house funding needs a house address for its rail, address and asset (section 4, deposits)"] = (rail, to, asset) in self.house_addresses
             self.move(account, asset, available=amount)
-        if kind != "foreign_received":
+        if kind not in ("foreign_received", "deposit_quarantined"):
             self.inflow[asset] += amount
             self.flowed(checks, asset, amount, True)
         self.dispositions[name] = entry
 
-    on_house_funded = on_foreign_received = on_deposit_credited = on_deposit_suspense = disposition
+    on_house_funded = on_foreign_received = on_deposit_quarantined = on_deposit_credited = on_deposit_suspense = disposition
 
     def on_deposit_removed(self, checks, record, body, account, gen):
         name = canonical(body["identity"])
@@ -777,6 +786,7 @@ class Replay:
         checks["a house_adjusted nonce is never seen twice"] = body["nonce"] not in self.nonces
         self.nonces.add(body["nonce"])
         amount = signed_value(body["amount"])
+        checks["a house_adjusted is within its asset's ceiling (section 1)"] = abs(amount) <= CEILINGS[body["asset"]]
         self.adjusted[body["asset"]] += amount
         self.flowed(checks, body["asset"], amount, True)
         self.move(account, body["asset"], available=amount)
@@ -861,6 +871,8 @@ def custody_checks(j, record, gen):
             checks["a wrong_asset entry's token is another rail's on the network, and its asset that rail's"] = len(others) == 1 and body["asset"] == asset_of(others[0]["rail"])
         else:
             checks["deposit_suspense's token is its rail's token and its asset the rail's"] = token == gen.rails[rail]["token"] and body["asset"] == asset_of(rail)
+    if kind == "deposit_quarantined":
+        checks["a quarantine's token is its rail's token and its asset the rail's"] = body["identity"]["token"] == gen.rails[rail]["token"] and body["asset"] == asset_of(rail)
     if kind == "foreign_received":
         token = body["identity"]["token"]
         checks["a foreign entry's token is none of the network's rails'"] = all(r["token"] != token for r in gen.rails.values() if network_of(r["rail"]) == network_of(rail))

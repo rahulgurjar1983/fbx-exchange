@@ -3671,8 +3671,28 @@ async fn a_foreign_token_moves_no_money_and_a_repeat_answers_the_first_record() 
     restarted(&w, writer).await;
 }
 
+const USDT_CEILING: u128 = 1_000_000_000_000_000_000;
+const BTC_CEILING: u128 = 2_100_000_000_000_000;
+
+async fn kind_of_last(w: &Writer) -> String {
+    let line = w
+        .records()
+        .await
+        .expect("records")
+        .last()
+        .expect("a record")
+        .to_line()
+        .expect("a line");
+    let v: serde_json::Value = serde_json::from_str(&line).expect("json");
+    format!(
+        "{} {}",
+        v["kind"].as_str().expect("a kind"),
+        v["body"]["reason"].as_str().unwrap_or("")
+    )
+}
+
 #[tokio::test]
-async fn a_credit_format_2_cannot_write_is_refused_before_it_changes_anything() {
+async fn a_transfer_above_its_ceiling_is_quarantined_moving_no_money_and_one_at_it_is_credited() {
     let w = world().await;
     let mut writer = bound_writer(&w).await;
     let now = UtcMicros::new(T0 + 2_000);
@@ -3683,178 +3703,68 @@ async fn a_credit_format_2_cannot_write_is_refused_before_it_changes_anything() 
         .await
         .expect("bound");
     let usdt = |amount, txid| transfer(address, amount, txid, Some(USDT_TOKEN), "ethereum-anvil");
-    credit(&mut writer, USDT_RAIL, usdt(1 << 125, 7), block(210))
-        .await
-        .expect("a deposit up to the 2^125 cap");
-    let before = writer.records().await.expect("records").len();
-    let funds = writer.engine().funds(A);
-    let refused = credit(&mut writer, USDT_RAIL, usdt(1_000_000, 8), block(211))
-        .await
-        .expect_err("a balance format 2 cannot write");
-    assert!(refused.is_refused(), "{refused:?}");
-    assert_eq!(
-        writer.records().await.expect("records").len(),
-        before,
-        "nothing written"
-    );
-    assert_eq!(writer.engine().funds(A), funds, "nothing changed");
-    credit(&mut writer, BTC_RAIL, btc(ADDRESS_A, 50_000, 9), block(212))
-        .await
-        .expect("the writer runs on");
-    restarted(&w, writer).await;
-}
-
-#[tokio::test]
-async fn a_credit_counts_the_reserve_so_a_cancel_never_makes_a_balance_format_2_cannot_write() {
-    let w = world().await;
-    let mut writer = bound_writer(&w).await;
-    let now = UtcMicros::new(T0 + 2_000);
-    let address = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8";
-    writer.request_address(A, USDT_RAIL).expect("asked");
-    writer
-        .address(A, USDT_RAIL, address.to_owned(), now)
-        .await
-        .expect("bound");
-    let usdt = |amount, txid| transfer(address, amount, txid, Some(USDT_TOKEN), "ethereum-anvil");
-    credit(&mut writer, USDT_RAIL, usdt(1 << 125, 7), block(210))
-        .await
-        .expect("a deposit up to the 2^125 cap");
-    let order = accepted(&mut writer, place(A, 1, Side::Buy, 10_000_000, 1)).await;
-    let refused = credit(&mut writer, USDT_RAIL, usdt(1_000_000, 8), block(211))
-        .await
-        .expect_err("a credit that fits beside the reserve but not with it");
-    assert!(refused.is_refused(), "{refused:?}");
-    assert!(matches!(
-        handle(&mut writer, Request::Cancel { account: A, order }).await,
-        Reply::Cancelled { .. }
-    ));
-    restarted(&w, writer).await;
-}
-
-#[tokio::test]
-async fn the_gross_flow_per_asset_stays_within_2_125_so_a_fill_at_the_bound_is_written() {
-    let w = world().await;
-    let mut writer = bound_writer(&w).await;
-    handle(&mut writer, Request::OpenAccount(B)).await;
-    let now = UtcMicros::new(T0 + 2_000);
-    let (a_address, b_address) = (
-        "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
-        "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
-    );
-    for (account, address) in [(A, a_address), (B, b_address)] {
-        writer.request_address(account, USDT_RAIL).expect("asked");
-        writer
-            .address(account, USDT_RAIL, address.to_owned(), now)
+    let cases = [
+        (USDT_RAIL, usdt(USDT_CEILING + 1, 7), "a credit"),
+        (BTC_RAIL, btc(ADDRESS_A, BTC_CEILING + 1, 8), "a BTC credit"),
+        (
+            BTC_RAIL,
+            btc(NOBODY, BTC_CEILING + 1, 9),
+            "a suspense entry",
+        ),
+        (
+            BTC_RAIL,
+            btc(HOUSE_BTC, BTC_CEILING + 1, 10),
+            "house funding",
+        ),
+    ];
+    let mut first = Vec::new();
+    for (rail, identity, name) in cases.clone() {
+        let before = writer.records().await.expect("records").len();
+        let funds = writer.engine().funds(A);
+        let at = credit(&mut writer, rail, identity, block(210))
             .await
-            .expect("bound");
+            .unwrap_or_else(|e| panic!("{name} above its ceiling: {e:?}"));
+        assert_eq!(
+            kind_of_last(&writer).await,
+            "deposit_quarantined over_ceiling",
+            "{name}"
+        );
+        assert_eq!(
+            writer.records().await.expect("records").len(),
+            before + 1,
+            "{name}: the quarantine alone, no balance"
+        );
+        assert_eq!(writer.engine().funds(A), funds, "{name}: no money moved");
+        first.push(at);
     }
-    let usdt = |to, amount, txid| transfer(to, amount, txid, Some(USDT_TOKEN), "ethereum-anvil");
-    credit(
-        &mut writer,
-        USDT_RAIL,
-        usdt(a_address, (1 << 125) - 20_000_000, 7),
-        block(210),
-    )
-    .await
-    .expect("a deposit just under the cap");
-    let refused = credit(
-        &mut writer,
-        USDT_RAIL,
-        usdt(b_address, 40_000_000, 8),
-        block(211),
-    )
-    .await
-    .expect_err("a deposit to another account that passes what the asset can ever hold");
-    assert!(refused.is_refused(), "{refused:?}");
-    credit(
-        &mut writer,
-        USDT_RAIL,
-        usdt(b_address, 20_000_000, 9),
-        block(212),
-    )
-    .await
-    .expect("a deposit up to the cap");
-    let gain = adjust(
-        &mut writer,
-        adjustment(Asset::Usdt, 1, AdjustReason::Gain, 50),
-    )
-    .await
-    .expect_err("a gain past the cap");
-    assert!(gain.is_refused(), "{gain:?}");
-    credit(
-        &mut writer,
-        BTC_RAIL,
-        btc(ADDRESS_A, 10_000, 10),
-        block(213),
-    )
-    .await
-    .expect("bitcoin to sell");
-    accepted(&mut writer, place(A, 1, Side::Sell, 10_000_000, 1)).await;
-    accepted(&mut writer, place(B, 1, Side::Buy, 10_000_000, 1)).await;
-    writer
-        .seal(
-            UtcMicros::new(T0 + 60_000_000),
-            UtcMicros::new(T0 + 60_000_100),
-            REF,
-        )
+    credit(&mut writer, USDT_RAIL, usdt(USDT_CEILING, 11), block(211))
         .await
-        .expect("seal");
-    writer
-        .outcome(UtcMicros::new(T0 + 60_000_200), TEST_CLOCK_ERROR_NS)
-        .await
-        .expect("a fill that takes the seller to the bound is written");
-    let (a, b) = (writer.engine().funds(A), writer.engine().funds(B));
-    assert_eq!(a.btc_available, 0, "the fill happened");
-    assert_eq!(b.btc_available, 10_000, "the fill happened");
-    assert_eq!(
-        a.usdt_available
-            + a.usdt_reserved
-            + b.usdt_available
-            + b.usdt_reserved
-            + writer.engine().fee_account(),
-        1 << 125,
-        "the accounts and the fee account hold the asset's whole gross flow"
-    );
+        .expect("a credit at the ceiling");
+    assert_eq!(writer.engine().funds(A).usdt_available, USDT_CEILING);
     let mut writer = restarted(&w, writer).await;
-    let after = credit(
-        &mut writer,
-        USDT_RAIL,
-        usdt(b_address, 1_000_000, 11),
-        block(214),
-    )
-    .await
-    .expect_err("the replay counts the gross flow, so one more deposit passes the cap");
-    assert!(after.is_refused(), "{after:?}");
+    for ((rail, identity, name), at) in cases.into_iter().zip(first) {
+        let again = credit(&mut writer, rail, identity, block(210))
+            .await
+            .unwrap_or_else(|e| panic!("{name} repeated: {e:?}"));
+        assert_eq!(again, at, "{name}: a repeat answers the first record");
+    }
 }
 
 #[tokio::test]
-async fn a_house_loss_counts_in_the_gross_flow_so_no_signed_sum_passes_what_format_2_can_write() {
+async fn an_adjustment_above_its_ceiling_is_refused_and_one_at_it_is_taken() {
     let w = world().await;
     let mut writer = bound_writer(&w).await;
-    let now = UtcMicros::new(T0 + 2_000);
-    let address = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8";
-    writer.request_address(A, USDT_RAIL).expect("asked");
-    writer
-        .address(A, USDT_RAIL, address.to_owned(), now)
-        .await
-        .expect("bound");
-    let usdt = |amount, txid| transfer(address, amount, txid, Some(USDT_TOKEN), "ethereum-anvil");
-    credit(
-        &mut writer,
-        USDT_RAIL,
-        usdt((1 << 125) - 1_000_000, 7),
-        block(210),
-    )
-    .await
-    .expect("a deposit just under the cap");
+    let ceiling = i128::try_from(USDT_CEILING).expect("small");
     let before = writer.records().await.expect("records").len();
-    let refused = adjust(
-        &mut writer,
-        adjustment(Asset::Usdt, -2_000_000, AdjustReason::Loss, 51),
-    )
-    .await
-    .expect_err("a loss that takes the gross flow past the cap");
-    assert!(refused.is_refused(), "{refused:?}");
+    for (amount, reason, nonce) in [
+        (-(ceiling + 1), AdjustReason::Loss, 51),
+        (ceiling + 1, AdjustReason::Gain, 52),
+    ] {
+        let refused = adjust(&mut writer, adjustment(Asset::Usdt, amount, reason, nonce))
+            .await
+            .expect_err("an adjustment above the ceiling");
+        assert!(refused.is_refused(), "{refused:?}");
+    }
     assert_eq!(
         writer.records().await.expect("records").len(),
         before,
@@ -3862,61 +3772,11 @@ async fn a_house_loss_counts_in_the_gross_flow_so_no_signed_sum_passes_what_form
     );
     adjust(
         &mut writer,
-        adjustment(Asset::Usdt, -1_000_000, AdjustReason::Loss, 52),
+        adjustment(Asset::Usdt, -ceiling, AdjustReason::Loss, 53),
     )
     .await
-    .expect("a loss up to the cap");
-    let gain = adjust(
-        &mut writer,
-        adjustment(Asset::Usdt, 1, AdjustReason::Gain, 53),
-    )
-    .await
-    .expect_err("the loss filled the cap, so a gain of 1 passes it");
-    assert!(gain.is_refused(), "{gain:?}");
-    let mut writer = restarted(&w, writer).await;
-    let after = adjust(
-        &mut writer,
-        adjustment(Asset::Usdt, -1, AdjustReason::Loss, 54),
-    )
-    .await
-    .expect_err("the replay counts the loss, so one more passes the cap");
-    assert!(after.is_refused(), "{after:?}");
-}
-
-#[tokio::test]
-async fn suspense_and_house_deposits_count_in_the_gross_flow() {
-    let w = world().await;
-    let mut writer = bound_writer(&w).await;
-    credit(
-        &mut writer,
-        BTC_RAIL,
-        btc(ADDRESS_A, (1 << 125) - 3_000_000, 1),
-        block(210),
-    )
-    .await
-    .expect("a deposit just under the cap");
-    for (identity, name) in [
-        (btc(NOBODY, 4_000_000, 2), "suspense"),
-        (btc(HOUSE_BTC, 4_000_000, 3), "house"),
-    ] {
-        let refused = credit(&mut writer, BTC_RAIL, identity, block(211))
-            .await
-            .expect_err(name);
-        assert!(refused.is_refused(), "{name}: {refused:?}");
-    }
-    for (identity, name) in [
-        (btc(NOBODY, 1_000_000, 4), "suspense"),
-        (btc(HOUSE_BTC, 2_000_000, 5), "house"),
-    ] {
-        credit(&mut writer, BTC_RAIL, identity, block(212))
-            .await
-            .expect(name);
-    }
-    let mut writer = restarted(&w, writer).await;
-    let after = credit(&mut writer, BTC_RAIL, btc(HOUSE_BTC, 1, 6), block(213))
-        .await
-        .expect_err("the replay counts suspense and house deposits, so one more passes the cap");
-    assert!(after.is_refused(), "{after:?}");
+    .expect("a loss at the ceiling");
+    restarted(&w, writer).await;
 }
 
 #[tokio::test]
@@ -3935,30 +3795,35 @@ async fn amounts_past_2_64_are_credited_journaled_and_replayed() {
         .house_address(ETH_RAIL, eth_house.to_owned(), now)
         .await
         .expect("an ETH house address");
-    let two_64 = 1u128 << 64;
-    credit(
-        &mut writer,
-        USDT_RAIL,
-        transfer(usdt_address, two_64, 7, Some(USDT_TOKEN), "ethereum-anvil"),
-        block(210),
-    )
-    .await
-    .expect("2^64 micro-USDT");
-    credit(&mut writer, BTC_RAIL, btc(ADDRESS_A, two_64, 8), block(211))
+    for txid in 1..=19u8 {
+        credit(
+            &mut writer,
+            USDT_RAIL,
+            transfer(
+                usdt_address,
+                USDT_CEILING,
+                txid,
+                Some(USDT_TOKEN),
+                "ethereum-anvil",
+            ),
+            block(210),
+        )
         .await
-        .expect("2^64 satoshis");
+        .expect("10^12 USDT");
+    }
+    let usdt_held = 19 * USDT_CEILING;
+    assert!(usdt_held > 1u128 << 64);
     let twenty_eth = 20 * 10u128.pow(18);
+    assert!(twenty_eth > 1u128 << 64);
     credit(
         &mut writer,
         ETH_RAIL,
-        transfer(eth_house, twenty_eth, 9, None, "ethereum-anvil"),
+        transfer(eth_house, twenty_eth, 30, None, "ethereum-anvil"),
         block(212),
     )
     .await
     .expect("20 ETH to the house");
-    let funds = writer.engine().funds(A);
-    assert_eq!(funds.usdt_available, two_64);
-    assert_eq!(funds.btc_available, two_64);
+    assert_eq!(writer.engine().funds(A).usdt_available, usdt_held);
     let lines: Vec<String> = writer
         .records()
         .await
@@ -3967,11 +3832,7 @@ async fn amounts_past_2_64_are_credited_journaled_and_replayed() {
         .map(|r| r.to_line().expect("a line"))
         .collect();
     let house_eth = ledger_id(Ledger::House, Asset::Eth);
-    for (account, asset, amount) in [
-        (A, "USDT", two_64),
-        (A, "BTC", two_64),
-        (house_eth, "ETH", twenty_eth),
-    ] {
+    for (account, asset, amount) in [(A, "USDT", usdt_held), (house_eth, "ETH", twenty_eth)] {
         let id = format!("\"account\":\"{:032x}\"", account.get());
         let body = format!("\"asset\":\"{asset}\",\"available\":\"{amount}\"");
         assert!(
