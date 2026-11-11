@@ -28,7 +28,11 @@ running 2 tests
 test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.30s
 """
 
+ESC = "\x1b"
+COLOURED = OK.replace("     Running", f"{ESC}[1m{ESC}[92m     Running{ESC}[0m").replace("   Doc-tests", f"{ESC}[1m{ESC}[92m   Doc-tests{ESC}[0m").replace("test result: ok.", f"test result: {ESC}[32mok{ESC}[0m.")
+
 BROKEN = {
+    "a coloured log whose binary crashed": (COLOURED.replace("running 40 tests\ntest result: \x1b[32mok\x1b[0m. 40 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s\n", "running 40 tests\n"), "no test result"),
     "a failed test": (OK.replace("test result: ok. 40 passed; 0 failed", "test result: FAILED. 39 passed; 1 failed"), "failed"),
     "an ignored test": (OK.replace("40 passed; 0 failed; 0 ignored", "39 passed; 0 failed; 1 ignored"), "ignored"),
     "a filtered test": (OK.replace("3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out", "2 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out"), "filtered"),
@@ -52,6 +56,9 @@ def main():
     for want in ["| fbx_core: src/lib.rs | 3 |", "| tests/engine.rs | 40 |", "| fbx_exchange: src/main.rs | 0 |", "| fbx_core: doc-tests | 2 |", "PASS: 4 test binaries, 45 tests"]:
         if want not in r.stdout:
             fails.append(f"a clean log's report lacks {want!r}: {r.stdout}")
+    r = run(COLOURED)
+    if r.returncode != 0 or "PASS: 4 test binaries, 45 tests" not in r.stdout:
+        fails.append(f"a clean coloured log is refused: {r.stdout}{r.stderr}")
     for name, (text, fragment) in BROKEN.items():
         r = run(text)
         if r.returncode == 0:
