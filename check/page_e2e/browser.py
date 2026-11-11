@@ -11,7 +11,12 @@ import time
 import urllib.error
 import urllib.request
 
+from pathlib import Path
+
 from playwright.sync_api import expect, sync_playwright
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import waits
 
 BASE = "http://127.0.0.1:8080"
 MAIL = "http://127.0.0.1:8025"
@@ -227,18 +232,47 @@ def fill_text(body):
             f"fee {usdt(body['fee'])} USDT")
 
 
+WATCHED = []
+
+
 class Run:
     def __init__(self, browser, seller):
         self.browser = browser
         self.seller = seller
         self.requests = []
         self.answers = []
+        self.timeline = {}
+        self.console = []
+        WATCHED[:] = [self]
+
+    def sent(self, r):
+        self.requests.append(r)
+        self.timeline[id(r)] = {"method": r.method, "path": r.url.removeprefix(BASE), "at": time.monotonic(), "status": None, "finished": None, "done": None, "error": None}
+
+    def answered(self, r):
+        self.answers.append((r.request.method, r.request.url, r.status, r.headers.get("cache-control")))
+        record = self.timeline.get(id(r.request))
+        if record is not None:
+            record["status"], record["done"] = r.status, time.monotonic()
+
+    def finished(self, r):
+        record = self.timeline.get(id(r))
+        if record is not None:
+            record["finished"] = time.monotonic()
+
+    def failed(self, r):
+        record = self.timeline.get(id(r))
+        if record is not None:
+            record["error"], record["done"] = r.failure or "failed", time.monotonic()
 
     def context(self):
         ctx = self.browser.new_context(base_url=BASE)
         ctx.add_init_script(FORCE_IDS)
-        ctx.on("request", lambda r: self.requests.append(r))
-        ctx.on("response", lambda r: self.answers.append((r.request.method, r.request.url, r.status, r.headers.get("cache-control"))))
+        ctx.on("request", self.sent)
+        ctx.on("response", self.answered)
+        ctx.on("requestfinished", self.finished)
+        ctx.on("requestfailed", self.failed)
+        ctx.on("console", lambda m: self.console.append(m.text))
         page = ctx.new_page()
         page.set_default_timeout(WAIT_MS)
         expect.set_options(timeout=WAIT_MS)
@@ -757,8 +791,24 @@ def until(page, condition):
     deadline = time.monotonic() + 30
     while not page.evaluate(condition):
         if time.monotonic() > deadline:
+            explain(page)
             fail(f"the page never reached {condition} within 30 s")
         page.wait_for_timeout(50)
+
+
+def explain(page):
+    run = WATCHED[0] if WATCHED else None
+    try:
+        holds = page.evaluate("({__hold: window.__hold, __held: window.__held, __consumed: window.__consumed, __holdSend: window.__holdSend, __sendHeld: window.__sendHeld, __sendConsumed: window.__sendConsumed})")
+    except Exception as e:
+        holds = {"unreadable": e}
+    try:
+        status = page.get_by_role("status").inner_text(timeout=2000)
+    except Exception as e:
+        status = f"unreadable: {e}"
+    records = sorted(run.timeline.values(), key=lambda r: r["at"]) if run else []
+    for line in waits.describe(records, time.monotonic(), status, holds, run.console if run else []):
+        print(f"WAITED: {line}", flush=True)
 
 
 def next_account(page):
