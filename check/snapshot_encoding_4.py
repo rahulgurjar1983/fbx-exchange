@@ -30,7 +30,7 @@ RAILS = [
 ]
 MINIMUM = {"BTC": 10000, "USDT": 1000000, "ETH": 0, "TRX": 0}
 FEE_COIN = {"bitcoin": "BTC", "ethereum": "ETH", "tron": "TRX"}
-DISPOSITION = ["credited", "suspense", "house", "foreign"]
+DISPOSITION = ["credited", "suspense", "house", "foreign", "quarantined"]
 STATES = ["requested", "cancelled", "sending", "in_flight", "completed", "failed"]
 ATTEMPT_KIND = ["send", "bump", "cancel"]
 RESULT = ["broadcast", "refused", "unknown"]
@@ -763,13 +763,15 @@ def custody_consistent(state):
     need({(a, s): v for a, s, v in c["held"]} == holds, "held is not the open withdrawals' amount plus fee per account and asset")
     for name, d in c["dispositions"]:
         ident = identity_of(name)
-        need(d["kind"] == "foreign" or int(ident["amount"]) <= AMOUNT, "a disposition of our asset, live or not, is at most 2^126; only a foreign one may claim up to 2^256 - 1")
+        need(d["kind"] in ("foreign", "quarantined") or int(ident["amount"]) <= AMOUNT, "a disposition of our asset, live or not, is at most 2^126; only a foreign or quarantined one may claim up to 2^256 - 1")
         if d["kind"] == "credited":
             need(d["account"] is not None and d["account"] not in LEDGERS and d["asset"] in USER_ASSETS, "a credited disposition names its user and a user asset")
         elif d["kind"] == "suspense":
             need(d["asset"] is not None and d["account"] == ledger_id("02", d["asset"]), "a suspense disposition names its asset's suspense")
         elif d["kind"] == "house":
             need(d["asset"] is not None and d["account"] == ledger_id("01", d["asset"]), "a house disposition names its asset's house")
+        elif d["kind"] == "quarantined":
+            need(d["account"] is None and d["asset"] is not None, "a quarantined disposition names its asset and no account")
         else:
             need(d["account"] is None and d["asset"] is None, "a foreign disposition names no account or asset")
         need(d["credited_to"] is None or d["kind"] == "suspense", "credited_to is set only for a suspense entry")
@@ -786,7 +788,7 @@ def custody_consistent(state):
         fees = dict(c["fees"]).get(a, 0) + (eng["fee_account"] if a == "USDT" else 0)
         base = dict(c["baseline"]).get(a, 0)
         adjusted = signed_value(dict(c["adjusted"]).get(a, [False, 0]))
-        inflow = sum(int(identity_of(name)["amount"]) for name, d in c["dispositions"] if d["live"] and d["kind"] != "foreign" and d["asset"] == a)
+        inflow = sum(int(identity_of(name)["amount"]) for name, d in c["dispositions"] if d["live"] and d["kind"] not in ("foreign", "quarantined") and d["asset"] == a)
         outflow = 0
         for _, w in c["withdrawals"]:
             for e in w["completions"] + w["paid_twice"]:

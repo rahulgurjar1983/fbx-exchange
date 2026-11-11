@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use fbx_core::AccountId;
 use fbx_core::engine::Engine;
 use fbx_journal::{
-    AdjustReason, Asset, Block, Credit, Custody, CustodyEvent, Identity, Position, Rail,
-    SuspenseReason, ledger_of,
+    AdjustReason, Asset, Block, Credit, Custody, CustodyEvent, Identity, Position,
+    QuarantineReason, Rail, SuspenseReason, ceiling, ledger_of,
 };
 
 use crate::error::WriterError;
@@ -64,6 +64,8 @@ pub(crate) enum Kind {
     House(Asset),
     /// A token that is none of ours: no money moves.
     Foreign,
+    /// One of our assets the ledgers do not take (section 3, "Quarantine"): no money moves.
+    Quarantined(QuarantineReason, Asset),
 }
 
 /// A transfer's journaled disposition.
@@ -218,7 +220,7 @@ impl Ledgers {
             AdjustReason::Gain => *amount > 0,
             AdjustReason::Seed => *amount > 0 && self.terms.rails().is_empty(),
         };
-        if !allowed || amount.unsigned_abs() > fbx_journal::AMOUNT_BOUND {
+        if !allowed || amount.unsigned_abs() > ceiling(*asset) {
             return Err(WriterError::refused(
                 "a loss is negative, a gain positive, and a seed positive and only without rails",
             ));
@@ -465,7 +467,30 @@ impl Ledgers {
                 None => Kind::Suspense(SuspenseReason::UnassignedAddress, asset),
             }
         };
+        let kind = match kind {
+            Kind::Credited(_, asset) | Kind::Suspense(_, asset) | Kind::House(asset) => self
+                .quarantine(asset, units(identity))
+                .map_or(kind, |reason| Kind::Quarantined(reason, asset)),
+            Kind::Foreign | Kind::Quarantined(..) => kind,
+        };
         Ok(Classified::New(kind, occurrence))
+    }
+
+    /// Why an arrived transfer of `amount` of `asset` is quarantined, if it is: above the
+    /// asset's ceiling (an amount past 2^126 counts as above it), or else past the gross-flow
+    /// cap (section 3, "Quarantine").
+    pub(crate) fn quarantine(
+        &self,
+        asset: Asset,
+        amount: Option<u128>,
+    ) -> Option<QuarantineReason> {
+        match amount {
+            Some(a) if a <= ceiling(asset) => {
+                let g = self.flow.get(&asset).copied().unwrap_or(0);
+                (g.saturating_add(a) > ADMIT).then_some(QuarantineReason::OverFlow)
+            }
+            _ => Some(QuarantineReason::OverCeiling),
+        }
     }
 
     /// Records a transfer's disposition, after its record is written, and moves the money it
@@ -480,14 +505,14 @@ impl Ledgers {
         position: Position,
     ) -> Result<(), WriterError> {
         let amount = match kind {
-            Kind::Foreign => 0,
+            Kind::Foreign | Kind::Quarantined(..) => 0,
             _ => units(&identity)
                 .and_then(|a| i128::try_from(a).ok())
                 .ok_or_else(|| WriterError::refused("an amount of our asset past 2^126"))?,
         };
         let asset = match kind {
             Kind::Credited(_, asset) | Kind::Suspense(_, asset) | Kind::House(asset) => Some(asset),
-            Kind::Foreign => None,
+            Kind::Foreign | Kind::Quarantined(..) => None,
         };
         match kind {
             Kind::Suspense(_, asset) => {
@@ -498,7 +523,7 @@ impl Ledgers {
                 let h = self.house.entry(asset).or_insert(0);
                 *h = add(*h, amount)?;
             }
-            Kind::Credited(..) | Kind::Foreign => {}
+            Kind::Credited(..) | Kind::Foreign | Kind::Quarantined(..) => {}
         }
         if let Some(asset) = asset {
             let i = self.inflow.entry(asset).or_insert(0);
