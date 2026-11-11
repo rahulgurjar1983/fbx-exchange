@@ -1094,6 +1094,7 @@ dependencies = [
 name = "fbx-journal"
 version = "0.1.0"
 dependencies = [
+ "ed25519-dalek",
  "fbx-core",
  "serde",
  "serde_json",
