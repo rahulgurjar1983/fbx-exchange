@@ -275,11 +275,13 @@ impl Book {
         };
         if let Kind::Credited(user, asset) = kind {
             let funds = self.engine.funds(user);
-            let available = match asset {
-                Asset::Btc => u128::from(funds.btc_available),
-                _ => funds.usdt_available,
+            let held = match asset {
+                Asset::Btc => {
+                    u128::from(funds.btc_available).saturating_add(u128::from(funds.btc_reserved))
+                }
+                _ => funds.usdt_available.saturating_add(funds.usdt_reserved),
             };
-            if available.saturating_add(u128::from(identity.amount)) > u128::from(u64::MAX) {
+            if held.saturating_add(u128::from(identity.amount)) > u128::from(u64::MAX) {
                 return Err(WriterError::refused(
                     "a credit that takes a balance beyond 2^64 - 1, which record format 2 cannot write",
                 ));

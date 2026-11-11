@@ -111,10 +111,7 @@ impl Ledgers {
         let mut users: BTreeMap<Asset, i128> = ASSETS.iter().map(|a| (*a, 0)).collect();
         for (id, account) in &state.accounts {
             let f = account.funds;
-            if [f.usdt_available, f.usdt_reserved]
-                .iter()
-                .any(|n| *n > u128::from(u64::MAX))
-            {
+            if f.usdt_available.saturating_add(f.usdt_reserved) > u128::from(u64::MAX) {
                 return Err(WriterError::refused(format!(
                     "account {:032x} holds more USDT than record format 2 can write (2^64 - 1)",
                     id.get()
