@@ -6534,6 +6534,7 @@ async fn cancelled_attempts(w: &World) -> (Writer, u64) {
 /// refuses before its first, each writing nothing.
 async fn refuse_bad_failures(writer: &mut Writer, id: u64) {
     let before = writer.records().await.expect("records").len();
+    let funds = writer.engine().funds(A);
     for (name, result) in [
         (
             "a proof missing a prepared send or bump",
@@ -6555,6 +6556,7 @@ async fn refuse_bad_failures(writer: &mut Writer, id: u64) {
         before,
         "a refused failure writes nothing"
     );
+    assert_eq!(writer.engine().funds(A), funds, "and moves no funds");
 }
 
 /// After [`a_failure_returns_the_hold_and_the_house_pays_its_network_fee_and_a_reversal_undoes_both`]'s
@@ -6619,7 +6621,11 @@ async fn a_failure_returns_the_hold_and_the_house_pays_its_network_fee_and_a_rev
         "the hold returns and the BTC house pays the cancel's fee"
     );
     let count = writer.records().await.expect("records").len();
-    let state = (writer.watch(BTC_RAIL), writer.withdrawals(BTC_RAIL));
+    let state = (
+        writer.watch(BTC_RAIL),
+        writer.withdrawals(BTC_RAIL),
+        writer.engine().funds(A),
+    );
     assert_eq!(
         fail(&mut writer, id, proof(&[1, 2], 3, 215), 1_410)
             .await
@@ -6640,7 +6646,11 @@ async fn a_failure_returns_the_hold_and_the_house_pays_its_network_fee_and_a_rev
         "a repeat and refusals write nothing"
     );
     assert_eq!(
-        (writer.watch(BTC_RAIL), writer.withdrawals(BTC_RAIL)),
+        (
+            writer.watch(BTC_RAIL),
+            writer.withdrawals(BTC_RAIL),
+            writer.engine().funds(A),
+        ),
         state,
         "and change nothing"
     );
@@ -6659,7 +6669,11 @@ async fn a_failure_returns_the_hold_and_the_house_pays_its_network_fee_and_a_rev
         "the fee returns"
     );
     let count = writer.records().await.expect("records").len();
-    let state = (writer.watch(BTC_RAIL), writer.withdrawals(BTC_RAIL));
+    let state = (
+        writer.watch(BTC_RAIL),
+        writer.withdrawals(BTC_RAIL),
+        writer.engine().funds(A),
+    );
     assert_eq!(
         unfail(&mut writer, id, 1).await.expect("a repeat"),
         reversal
@@ -6671,7 +6685,11 @@ async fn a_failure_returns_the_hold_and_the_house_pays_its_network_fee_and_a_rev
         "a repeated reversal and a refused one write nothing"
     );
     assert_eq!(
-        (writer.watch(BTC_RAIL), writer.withdrawals(BTC_RAIL)),
+        (
+            writer.watch(BTC_RAIL),
+            writer.withdrawals(BTC_RAIL),
+            writer.engine().funds(A),
+        ),
         state,
         "and change nothing"
     );
