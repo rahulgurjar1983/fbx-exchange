@@ -114,6 +114,8 @@ pub(crate) async fn replay_after(
     let mut i = 0_usize;
     let mut in_chunk = REPLAY_CHUNK;
     used.insert(chain.head().position.generation());
+    book.sums = Some(BTreeMap::new());
+    book.note_sums(chain.head().position)?;
     while let Some(r) = records.get(i) {
         let starts = matches!(
             r.body,
@@ -148,7 +150,9 @@ pub(crate) async fn replay_after(
         i = i.saturating_add(tx.records.len());
         in_chunk = in_chunk.saturating_add(tx.records.len());
         chain = tx.chain;
+        book.note_sums(chain.head().position)?;
     }
+    book.sums = None;
     Ok((chain, book))
 }
 
@@ -235,6 +239,15 @@ fn custody_again(
     match event {
         CustodyEvent::HouseAdjusted { .. } => book.adjust_house(tx, event.clone()).map_err(again),
         CustodyEvent::LimitsChanged { .. } => book.change_limits(tx, event.clone()).map_err(again),
+        CustodyEvent::CustodyCursor {
+            rail,
+            feed,
+            position,
+        } => book
+            .cursor(tx, rail, *feed, *position)
+            .map(|_| ())
+            .map_err(again),
+        CustodyEvent::Reconciliation { .. } => book.reconcile_again(tx, event).map_err(again),
         CustodyEvent::DepositAddress { rail, address } => {
             let account = r.account.ok_or_else(|| {
                 WriterError::replay(r.position, "a deposit_address of no account")
@@ -318,10 +331,6 @@ fn custody_again(
         | CustodyEvent::WithdrawalPaidTwiceReversed { .. }
         | CustodyEvent::WithdrawalFailed { .. }
         | CustodyEvent::WithdrawalFailureReversed { .. } => withdrawal_again(book, tx, r, event),
-        other => Err(WriterError::replay(
-            r.position,
-            format!("no writer call yet makes {}", other_kind(other)),
-        )),
     }
 }
 
@@ -443,14 +452,6 @@ fn outcome_again(book: &mut Book, tx: &mut Tx, event: &CustodyEvent) -> Result<(
     .map(|_| ())
 }
 
-fn other_kind(event: &CustodyEvent) -> String {
-    format!("{event:?}")
-        .split([' ', '{', '('])
-        .next()
-        .unwrap_or("")
-        .to_owned()
-}
-
 fn again(book: &mut Book, chain: &Chain, r: &Record, rest: &[Record]) -> Result<Tx, WriterError> {
     let mut tx = Tx::new(chain.clone(), r.time);
     match &r.body {
@@ -470,6 +471,7 @@ fn again(book: &mut Book, chain: &Chain, r: &Record, rest: &[Record]) -> Result<
                     "a snapshot record that does not follow the record it covers",
                 ));
             }
+            book.sums = Some(BTreeMap::new());
             tx.push(None, r.body.clone())?;
         }
         Body::Snapshot { format, .. } => {
@@ -481,6 +483,7 @@ fn again(book: &mut Book, chain: &Chain, r: &Record, rest: &[Record]) -> Result<
             }
             let head = chain.head();
             let digest = snapshot::digest(&snapshot::encode(head, book)?);
+            book.sums = Some(BTreeMap::new());
             tx.push(
                 None,
                 Body::Snapshot {

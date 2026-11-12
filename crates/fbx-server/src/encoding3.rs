@@ -627,6 +627,7 @@ impl Object {
             ledgers: None,
             open_version: RULE_VERSION,
             markets_at: None,
+            sums: None,
         };
         (head, book)
     }

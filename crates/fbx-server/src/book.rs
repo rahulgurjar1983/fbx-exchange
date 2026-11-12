@@ -7,14 +7,15 @@ use fbx_core::engine::{
 use fbx_core::{AccountId, BatchId, OrderId, Outcome, Price, Seq, Side, curves};
 use fbx_journal::{
     Asset, BOOK, Block, Body, BroadcastResult, Chain, Commitment, Credit, Custody, CustodyBalance,
-    CustodyEvent, Identity, Ledger, OperatorKey, Position, ProofAttempt, RULE_VERSION_2, Record,
-    RecordFormat, RecordedOutcome, SealedOrder, SealedState, SkipReason, UtcMicros, ledger_id,
-    ledger_of,
+    CustodyEvent, Feed, Generation, Identity, Ledger, OperatorKey, Position, ProofAttempt,
+    RULE_VERSION_2, Record, RecordFormat, RecordedOutcome, SealedOrder, SealedState, SkipReason,
+    UtcMicros, ledger_id, ledger_of,
 };
 
 use crate::error::WriterError;
 use crate::ledgers::{
-    Cancel, Classified, Kind, Landing, Ledgers, Outcomes, Settles, Step, rail_asset, units, utc_day,
+    Cancel, ChainReading, Classified, Cut, Kind, Landing, Ledgers, Outcomes, Settles, Step,
+    rail_asset, units, utc_day,
 };
 use crate::writer::{Markets, RULE_VERSION, Request};
 
@@ -107,7 +108,7 @@ impl Tx {
         }
     }
 
-    fn next(&self) -> Result<u64, WriterError> {
+    pub(crate) fn next(&self) -> Result<u64, WriterError> {
         self.chain
             .head()
             .position
@@ -148,6 +149,10 @@ pub enum Resume {
     Launched(UtcMicros),
 }
 
+/// An asset's U + S + H + F after each transaction a replay wrote again, by the sequence number
+/// of its last record, with that record's generation.
+pub(crate) type Sums = BTreeMap<u64, (Generation, i128)>;
+
 /// The engine and what the writer keeps beside it. Every change goes through here and writes
 /// its records into a [`Tx`]; the live writer and the replay share this code, so a replay
 /// writes again exactly what the journal holds or refuses it.
@@ -174,6 +179,11 @@ pub(crate) struct Book {
     /// The record that last changed the open batch's rule version or market limits, in force or
     /// next; `None` while they are format 1's from the launch on.
     pub(crate) markets_at: Option<Position>,
+    /// While a replay runs: each asset's U + S + H + F after each transaction, by the sequence
+    /// number of its last record, kept from the later of the asset's last `reconciliation` and
+    /// the newest snapshot record on, so a journaled cut is checked against it (record format 2,
+    /// section 4). `None` outside a replay.
+    pub(crate) sums: Option<BTreeMap<Asset, Sums>>,
 }
 
 impl Book {
@@ -191,6 +201,7 @@ impl Book {
             ledgers: None,
             open_version: RULE_VERSION,
             markets_at: None,
+            sums: None,
         }
     }
 
@@ -307,6 +318,11 @@ impl Book {
             Classified::Repeat(first) => return Ok(first),
             Classified::New(kind, occurrence) => (kind, occurrence),
         };
+        if matches!(kind, Kind::Credited(..))
+            && rail_asset(rail).is_some_and(|a| self.custody().is_ok_and(|l| l.paused(a)))
+        {
+            return Err(WriterError::refused("a credit on a paused asset's rail"));
+        }
         let rail_id = rail.to_owned();
         let (account, event) = match kind {
             Kind::Credited(account, _) => (
@@ -438,6 +454,110 @@ impl Book {
         self.ledgers = Some(next);
         if self.markets() != before {
             self.markets_at = Some(at);
+        }
+        Ok(())
+    }
+
+    /// Writes `custody_cursor` (record format 2, section 4), or answers the first record of a
+    /// repeat. A refusal changes nothing.
+    pub(crate) fn cursor(
+        &mut self,
+        tx: &mut Tx,
+        rail: &str,
+        feed: Feed,
+        position: Block,
+    ) -> Result<Position, WriterError> {
+        if let Some(first) = self.custody()?.cursor_check(rail, feed, position)? {
+            return Ok(first);
+        }
+        let at = tx
+            .push(
+                None,
+                Body::Custody(CustodyEvent::CustodyCursor {
+                    rail: rail.to_owned(),
+                    feed,
+                    position,
+                }),
+            )
+            .map_err(WriterError::refused)?;
+        self.ledgers_mut()?.cursor_moved(rail, feed, position, at);
+        Ok(at)
+    }
+
+    /// Allocates the asset's cut at the head `at` (record format 2, section 5, `cut`).
+    pub(crate) fn cut(&mut self, asset: Asset, at: Position) -> Result<Cut, WriterError> {
+        self.ledgers
+            .as_mut()
+            .ok_or_else(|| WriterError::refused("a cut before record format 2"))?
+            .cut(asset, at)
+    }
+
+    /// Writes the `reconciliation` of `reading` against the asset's outstanding cut (record
+    /// format 2, section 5, `reconcile`). A refusal changes nothing.
+    pub(crate) fn reconcile(
+        &mut self,
+        tx: &mut Tx,
+        asset: Asset,
+        cut: Position,
+        reading: ChainReading,
+    ) -> Result<Position, WriterError> {
+        let event = self.custody()?.reconcile_check(asset, cut, reading)?;
+        self.write_reconciliation(tx, asset, event)
+    }
+
+    /// Writes a journaled `reconciliation` again, checking its cut against the sums the replay
+    /// keeps, since a replay holds no outstanding pair (record format 2, section 4).
+    pub(crate) fn reconcile_again(
+        &mut self,
+        tx: &mut Tx,
+        event: &CustodyEvent,
+    ) -> Result<(), WriterError> {
+        let CustodyEvent::Reconciliation { asset, cut, .. } = event else {
+            return Err(WriterError::unexpected("not a reconciliation"));
+        };
+        let owed_at = self
+            .sums
+            .as_ref()
+            .and_then(|s| s.get(asset))
+            .and_then(|s| s.get(&cut.seq()))
+            .filter(|(generation, _)| *generation == cut.generation())
+            .map(|(_, sum)| *sum);
+        let asset = self
+            .custody()?
+            .reconciliation_check(event, owed_at, tx.next()?)?;
+        self.write_reconciliation(tx, asset, event.clone())
+            .map(|_| ())
+    }
+
+    fn write_reconciliation(
+        &mut self,
+        tx: &mut Tx,
+        asset: Asset,
+        event: CustodyEvent,
+    ) -> Result<Position, WriterError> {
+        let CustodyEvent::Reconciliation { difference, .. } = event else {
+            return Err(WriterError::unexpected("not a reconciliation"));
+        };
+        let at = tx
+            .push(None, Body::Custody(event))
+            .map_err(WriterError::refused)?;
+        self.ledgers_mut()?.reconciled(asset, difference, at);
+        if let Some(sums) = self.sums.as_mut() {
+            sums.remove(&asset);
+        }
+        Ok(at)
+    }
+
+    /// Keeps each asset's U + S + H + F at `at`, the last record of a transaction a replay wrote
+    /// again; outside a replay, or before record format 2, it keeps nothing.
+    pub(crate) fn note_sums(&mut self, at: Position) -> Result<(), WriterError> {
+        let (Some(sums), Some(ledgers)) = (self.sums.as_mut(), self.ledgers.as_ref()) else {
+            return Ok(());
+        };
+        for asset in [Asset::Btc, Asset::Eth, Asset::Trx, Asset::Usdt] {
+            sums.entry(asset)
+                .or_default()
+                .insert(at.seq(), (at.generation(), ledgers.owed(asset)?));
         }
         Ok(())
     }

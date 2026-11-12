@@ -12,8 +12,8 @@ mod writer;
 pub use book::{Final, Resume, Settled};
 pub use error::WriterError;
 pub use ledgers::{
-    AttemptView, Disposed, DispositionView, FailureView, Landing, OutcomeView, Watch,
-    WithdrawalState, WithdrawalView,
+    AttemptView, ChainReading, Cut, Disposed, DispositionView, FailureView, Landing, OutcomeView,
+    Watch, WithdrawalState, WithdrawalView,
 };
 pub use snapshot::FORMAT as SNAPSHOT_FORMAT;
 pub use writer::{AddressAsk, Handled, Markets, RULE_VERSION, Request, Writer};
