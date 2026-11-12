@@ -6191,13 +6191,21 @@ async fn completions_and_paid_twice_records_move_net_deposits_and_n_can_go_negat
     ] {
         let w = world().await;
         let mut writer = pilot_writer(&w).await;
-        adjust(
-            &mut writer,
-            adjustment(Asset::Usdt, usdt_faucet(), AdjustReason::Gain, 3),
-        )
-        .await
-        .expect("the house can pay the faucet");
-        handle(&mut writer, Request::Faucet(A, 0)).await;
+        for (asset, amount, nonce) in [
+            (Asset::Btc, btc_faucet(), 3),
+            (Asset::Usdt, usdt_faucet(), 4),
+        ] {
+            adjust(
+                &mut writer,
+                adjustment(asset, amount, AdjustReason::Gain, nonce),
+            )
+            .await
+            .expect("the houses can pay the faucet");
+        }
+        assert_eq!(
+            handle(&mut writer, Request::Faucet(A, 0)).await,
+            Reply::Done
+        );
         let id = writer
             .request_withdrawal(
                 A,
