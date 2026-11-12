@@ -8421,7 +8421,7 @@ async fn a_shortage_pauses_the_assets_credits_and_attempts_until_a_reconciliatio
 
 /// A journal with a valid BTC reconciliation, its cut and the record's position, and the owed at
 /// the head after it.
-async fn reconciled_journal(w: &World) -> (Position, Position, u128) {
+async fn reconciled_journal(w: &World) -> (Position, Position, i128) {
     let mut writer = funded_writer(w, 100_000).await;
     let cut = writer.cut(Asset::Btc).expect("a cut");
     let at = reconcile(&mut writer, Asset::Btc, cut.at, reading(100_000, vec![]))
@@ -8433,9 +8433,9 @@ async fn reconciled_journal(w: &World) -> (Position, Position, u128) {
     (cut.at, at, owed)
 }
 
-fn forged_reconciliation(cut: Position, owed: u128, difference: i128, out: Vec<FinalOut>) -> Body {
+fn forged_reconciliation(cut: Position, owed: i128, difference: i128, out: Vec<FinalOut>) -> Body {
     let holdings = u128::try_from(
-        i128::try_from(owed).expect("owed") + difference
+        owed + difference
             - out
                 .iter()
                 .map(|o| i128::try_from(o.amount).expect("an amount"))
@@ -8455,7 +8455,7 @@ fn forged_reconciliation(cut: Position, owed: u128, difference: i128, out: Vec<F
     })
 }
 
-type Forge = fn(Position, Position, u128) -> Body;
+type Forge = fn(Position, Position, i128) -> Body;
 
 /// Forged reconciliations after [`reconciled_journal`], each with whether replay takes it.
 fn reconciliation_forgeries() -> [(&'static str, Forge, bool); 10] {
@@ -8623,4 +8623,53 @@ async fn a_cut_at_the_launch_is_reconciled_and_replays() {
     w.start_format_2_with("b", signed_custody(deposit_rails()))
         .await
         .expect("replay takes a cut at the launch's last record");
+}
+
+#[tokio::test]
+async fn an_eth_reconciliation_after_gas_took_the_house_below_zero_carries_a_negative_owed() {
+    let w = world().await;
+    let mut writer = usdt_writer(&w).await;
+    credit(&mut writer, USDT_RAIL, usdt(5_000_000, 1), block(301))
+        .await
+        .expect("USDT");
+    let id = writer
+        .request_withdrawal(
+            A,
+            USDT_RAIL,
+            USDT_TO.to_owned(),
+            1_000_000,
+            1,
+            UtcMicros::new(T0 + 3_000),
+        )
+        .await
+        .expect("a request")
+        .seq();
+    prepare(&mut writer, attempt(id, 1, AttemptKind::Send, 1))
+        .await
+        .expect("attempt 1");
+    send(&mut writer, id, 1, 1).await.expect("sent");
+    complete(&mut writer, id, 1, 1, 320)
+        .await
+        .expect("the gas leaves ETH's house");
+    let cut = writer.cut(Asset::Eth).expect("an ETH cut");
+    assert_eq!(
+        cut.owed, -1_410,
+        "ETH's house paid gas it was never funded for"
+    );
+    reconcile(
+        &mut writer,
+        Asset::Eth,
+        cut.at,
+        eth_reading(ETH_RAIL, vec![]),
+    )
+    .await
+    .expect("a reconciliation owing less than nothing");
+    let Body::Custody(CustodyEvent::Reconciliation {
+        owed, difference, ..
+    }) = last_body(&writer).await
+    else {
+        panic!("a reconciliation");
+    };
+    assert_eq!((owed, difference), (-1_410, 1_410));
+    restarted(&w, writer).await;
 }
