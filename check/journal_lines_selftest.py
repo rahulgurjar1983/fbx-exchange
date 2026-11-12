@@ -283,9 +283,16 @@ USDT_RAIL = "USDT/ethereum-anvil"
 USDT_TOKEN = "0x5FbDB2315678afecb367f032d93F642f64180aa3"
 
 
+def latest_markets(doc):
+    changes = [json.loads(item["line"]) for item in doc["journals"][0]["lines"]]
+    return [r for r in changes if r["kind"] == "limits_changed"][-1]["body"]["markets"]
+
+
 def signed_as(doc, tag, body):
     sys.path.insert(0, str(HERE))
     import ed25519_rfc8032 as ed
+    if tag == b"fbx-limits-changed-v1" and "markets" not in body:
+        body = dict(body, markets=latest_markets(doc))
     secrets = [bytes.fromhex(s) for s in doc["operator_secrets"]]
     message = tag + canonical(body).encode()
     keys = sorted((ed.secret_to_public(s).hex(), s) for s in secrets)
@@ -302,7 +309,7 @@ def resigned_change(limits=None, nonce=None, tag=b"fbx-limits-changed-v1"):
         lines = doc["journals"][0]["lines"]
         at = first(lines, "limits_changed")
         record = json.loads(lines[at]["line"])
-        unsigned = {"limits": limits(doc) if limits else record["body"]["limits"], "nonce": nonce(doc) if nonce else record["body"]["nonce"]}
+        unsigned = {"limits": limits(doc) if limits else record["body"]["limits"], "markets": record["body"]["markets"], "nonce": nonce(doc) if nonce else record["body"]["nonce"]}
         record["body"] = signed_as(doc, tag, unsigned)
         lines[at] = {"line": canonical(record), "hash": ""}
         doc["journals"][0]["lines"] = rechain(lines, at)
@@ -372,7 +379,7 @@ def btc_day_then_request(day, amount):
 
     def records(doc):
         lines = doc["journals"][0]["lines"]
-        held = [json.loads(i["line"]) for i in lines if json.loads(i["line"])["kind"] == "balance" and json.loads(i["line"])["account"] == user and json.loads(i["line"])["body"]["asset"] == "BTC"][-1]["body"]
+        held = [json.loads(i["line"]) for i in lines if json.loads(i["line"])["kind"] == "balance" and json.loads(i["line"])["account"] == user and json.loads(i["line"])["body"]["asset"] == "BTC"][-1]["body"] | {"book": None}
         limits = copy.deepcopy(certification(doc))
         limits["BTC"]["day"] = str(day)
         change = signed_as(doc, b"fbx-limits-changed-v1", {"limits": limits, "nonce": "71" * 16})
@@ -399,7 +406,7 @@ BTC_SUSPENSE = "ff020000000000000000000000425443"
 
 def last_balance_body(doc, account, asset):
     lines = doc["journals"][0]["lines"]
-    return [json.loads(i["line"]) for i in lines if json.loads(i["line"])["kind"] == "balance" and json.loads(i["line"])["account"] == account and json.loads(i["line"])["body"]["asset"] == asset][-1]["body"]
+    return [json.loads(i["line"]) for i in lines if json.loads(i["line"])["kind"] == "balance" and json.loads(i["line"])["account"] == account and json.loads(i["line"])["body"]["asset"] == asset][-1]["body"] | {"book": None}
 
 
 def btc_identity(amount, byte):
@@ -477,10 +484,13 @@ def failed_again(doc):
     lines = [json.loads(i["line"]) for i in doc["journals"][0]["lines"]]
     at = [n for n, r in enumerate(lines) if r["kind"] == "withdrawal_failed"][0]
     failure, account, house = lines[at], lines[at + 1], lines[at + 2]
+    hold = int(next(r for r in lines if r["seq"] == failure["body"]["id"])["body"]["amount"])
+    mine = last_balance_body(doc, account["account"], "BTC")
+    theirs = last_balance_body(doc, house["account"], "BTC")
     return [
         {"account": failure["account"], "body": dict(failure["body"], occurrence=2), "kind": "withdrawal_failed"},
-        {"account": account["account"], "body": account["body"], "kind": "balance"},
-        {"account": house["account"], "body": house["body"], "kind": "balance"},
+        {"account": account["account"], "body": dict(mine, available=str(int(mine["available"]) + hold), held=str(int(mine["held"]) - hold)), "kind": "balance"},
+        {"account": house["account"], "body": moved(theirs, -int(failure["body"]["network_fee"])), "kind": "balance"},
     ]
 
 
@@ -660,6 +670,45 @@ def cut_in_format_1(doc):
 CONFIRMED = {"refused": 0, "taken": 0}
 
 
+def market(**changes):
+    def change(record):
+        record["body"]["markets"]["BTC-USDT"].update(changes)
+    return change
+
+
+def as_rejection(reason):
+    def change(record):
+        record["kind"] = "order_rejected"
+        record["body"]["reason"] = reason
+    return change
+
+
+def as_acceptance(record):
+    record["kind"] = "order_accepted"
+    del record["body"]["reason"]
+
+
+def new_limits_change(markets):
+    def build(doc):
+        lines = doc["journals"][0]["lines"]
+        at = first(lines, "limits_changed", 1)
+        record = json.loads(lines[at]["line"])
+        unsigned = {"limits": record["body"]["limits"], "markets": markets(doc), "nonce": "5d" * 16}
+        made = {"account": None, "body": signed_as(doc, b"fbx-limits-changed-v1", unsigned), "kind": "limits_changed", "fmt": 2, "gen": record["gen"], "time": record["time"], "prev": ""}
+        return insert_after(doc, at, [made])
+    return build
+
+
+def in_force_markets(doc):
+    return json.loads(doc["journals"][0]["lines"][first(doc["journals"][0]["lines"], "limits_changed")]["line"])["body"]["markets"]
+
+
+def launch_markets(markets):
+    def build(doc):
+        return plant(doc, 1, "launch", lambda r: r["body"].update(markets=markets))
+    return build
+
+
 def refused(path_1, path_2, fragment):
     r = subprocess.run([sys.executable, "-I", str(CHECK), str(path_1), str(path_2)], capture_output=True, text=True)
     if "Traceback" in r.stderr:
@@ -680,7 +729,7 @@ def main():
     for item in upgrade:
         r = json.loads(item["line"])
         if r["fmt"] == 2 and r["kind"] not in custody_kinds and r["kind"] not in (
-            "format_upgrade", "balance", "account_opened", "faucet_credit", "order_accepted", "order_rejected", "seal", "outcome",
+            "format_upgrade", "balance", "account_opened", "faucet_credit", "order_accepted", "order_rejected", "seal", "seal_skipped", "outcome",
         ):
             custody_kinds.append(r["kind"])
     plants = {}
@@ -776,7 +825,8 @@ def main():
         "a format_upgrade with an account": (0, "format_upgrade", setter(["account"], "00000000000000000000000000000011"), "format_upgrade's account is null"),
         "a format_upgrade whose parent is not the tail": (0, "format_upgrade", body(parent_seq=1), "chains from the tail of its parent"),
         "a format_upgrade with format 1's assets": (0, "format_upgrade", body(assets=[{"asset": "BTC", "scale": 8}, {"asset": "USDT", "scale": 6}]), "lists format 2's four assets"),
-        "a format_upgrade with rule version 2": (0, "format_upgrade", body(rule_version=2), "lists format 2's four assets and rule version 1"),
+        "a format_upgrade with rule version 1": (0, "format_upgrade", body(rule_version=1), "lists format 2's four assets and rule version 2"),
+        "a format_upgrade with rule version 3": (0, "format_upgrade", body(rule_version=3), "lists format 2's four assets and rule version 2"),
         "a format_upgrade with a rail outside format 2's list": (0, "format_upgrade", lambda r: r["body"]["rails"][0].update(rail="BTC/bitcoin-mainnet"), "rails are format 2's"),
         "a gas rail naming the USDT rail's token": (0, "format_upgrade", lambda r: r["body"]["rails"][1].update(token=r["body"]["rails"][2]["token"]), "names a token"),
         "a deposit_credited whose token is not its rail's": (0, "deposit_credited", setter(["body", "identity", "token"], "0x5FbDB2315678afecb367f032d93F642f64180aa3"), "token is its rail's token"),
@@ -805,6 +855,37 @@ def main():
         "a second withdrawal_cancelled of the id": (0, "withdrawal_cancelled", None, "withdrawal_cancelled key is once", 0, cancelled_twice),
         "a frozen rejection of an account with no debt": (0, "order_rejected", setter(["account"], "00000000000000000000000000000011"), "frozen names an account with debt"),
         "a broadcast before its attempt is prepared": (0, "withdrawal_broadcast", body(attempt=5), "a broadcast follows its attempt's withdrawal_prepared"),
+        "a 101-lot order accepted after the seal moved the lowered limits in": (0, "order_rejected", as_acceptance, "within the market limits in force", 1),
+        "a 101-lot too_large before the seal": (0, "order_accepted", as_rejection("too_large"), "names the first of section 9's checks that fails", 1),
+        "a 101-lot too_large after the seal_skipped, before the seal": (0, "order_accepted", as_rejection("too_large"), "names the first of section 9's checks that fails", 2),
+        "a price_range within the range": (0, "order_rejected", body(price=10200000), "names the first of section 9's checks that fails", 2),
+        "a value_too_large within the value": (0, "order_rejected", body(lots=1), "names the first of section 9's checks that fails", 3),
+        "a value_too_large at an out-of-range price": (0, "order_rejected", body(price=11000001), "names the first of section 9's checks that fails", 3),
+        "a frozen account's out-of-range rejection named price_range": (0, "order_rejected", body(reason="price_range"), "names the first of section 9's checks that fails", 4),
+        "a version-2 batch's seal carrying 1": (0, "seal", body(rule_version=1), "a seal names the version of the batch it seals", 1),
+        "the first seal after the upgrade carrying 2": (0, "seal", body(rule_version=2), "a seal names the version of the batch it seals", 0),
+        "a format-2 launch with rule version 1": (1, "launch", body(rule_version=1), "rule version 2 (section 9)"),
+        "a format-2 launch with rule version 3": (1, "launch", body(rule_version=3), "rule version 2 (section 9)"),
+        "a format-2 launch's listing with rule version 1": (1, "book_listed", body(rule_version=1), "the listing has exactly"),
+        "a format-2 launch without markets": (1, "launch", deleter(["body", "markets"]), "a format-2 launch has assets, limits, markets"),
+        "a format_upgrade without markets": (0, "format_upgrade", deleter(["body", "markets"]), "format_upgrade has exactly its fields"),
+        "a format_upgrade whose markets has max_lots 0": (0, "format_upgrade", market(max_lots=0), "a markets map follows section 9"),
+        "a format-2 launch whose markets has max_open 201": (1, "launch", market(max_open=201), "a markets map follows section 9"),
+        "a limits_changed whose markets has max_lots 0": (0, "limits_changed", market(max_lots=0), "limits_changed.markets has its type and grammar", 1),
+        "a limits_changed whose markets has max_lots 10,000,001": (0, "limits_changed", market(max_lots=10_000_001), "limits_changed.markets has its type and grammar", 1),
+        "a limits_changed whose markets has max_open 0": (0, "limits_changed", market(max_open=0), "limits_changed.markets has its type and grammar", 1),
+        "a limits_changed whose markets has max_open 201": (0, "limits_changed", market(max_open=201), "limits_changed.markets has its type and grammar", 1),
+        "a limits_changed whose markets has min_price 0": (0, "limits_changed", market(min_price=0), "limits_changed.markets has its type and grammar", 1),
+        "a limits_changed whose markets has min_price above max_price": (0, "limits_changed", market(min_price=11_000_001), "limits_changed.markets has its type and grammar", 1),
+        "a limits_changed whose markets has max_price 10,000,000,001": (0, "limits_changed", market(max_price=10_000_000_001), "limits_changed.markets has its type and grammar", 1),
+        "a limits_changed whose markets has max_value 0": (0, "limits_changed", market(max_value="0"), "limits_changed.markets has its type and grammar", 1),
+        "a limits_changed whose markets has max_value 01": (0, "limits_changed", market(max_value="01"), "limits_changed.markets has its type and grammar", 1),
+        "a limits_changed whose markets has max_value 10^14 + 1": (0, "limits_changed", market(max_value="100000000000001"), "limits_changed.markets has its type and grammar", 1),
+        "a limits_changed whose markets has an integer max_value": (0, "limits_changed", market(max_value=500000000), "limits_changed.markets has its type and grammar", 1),
+        "a limits_changed whose markets has an entry without max_open": (0, "limits_changed", lambda r: r["body"]["markets"]["BTC-USDT"].pop("max_open"), "limits_changed.markets has its type and grammar", 1),
+        "a limits_changed whose markets has an entry with a sixth key": (0, "limits_changed", market(min_lots=1), "limits_changed.markets has its type and grammar", 1),
+        "a limits_changed whose markets has a second book": (0, "limits_changed", lambda r: r["body"]["markets"].update({"ETH-USDT": r["body"]["markets"]["BTC-USDT"]}), "limits_changed.markets has its type and grammar", 1),
+        "a limits_changed whose markets has no BTC-USDT": (0, "limits_changed", lambda r: r["body"].update(markets={"ETH-USDT": r["body"]["markets"]["BTC-USDT"]}), "limits_changed.markets has its type and grammar", 1),
     })
     fmt1 = json.loads(LINES.read_text())
     rejected = [i for i, item in enumerate(fmt1) if json.loads(item["line"])["kind"] == "order_rejected"][0]
@@ -827,6 +908,16 @@ def main():
         if outcome:
             fails += 1
             print(f"FAIL a frozen rejection in a format-1 journal: {outcome}")
+        for reason in ("price_range", "value_too_large"):
+            named = copy.deepcopy(fmt1)
+            record = json.loads(named[rejected]["line"])
+            record["body"]["reason"] = reason
+            named[rejected] = {"line": canonical(record), "hash": ""}
+            path_1.write_text(json.dumps(rechain(named, rejected)))
+            outcome = refused(path_1, LINES_FORMAT_2, "exist only in a version-2 batch")
+            if outcome:
+                fails += 1
+                print(f"FAIL a {reason} rejection in a format-1 journal: {outcome}")
         path = Path(tmp) / "skip.json"
         path.write_text(json.dumps(skipping(doc)))
         outcome = refused(LINES, path, "the oldest unconfirmed outcome of a format-2 generation is in this segment")
@@ -847,8 +938,10 @@ def main():
             "a USDT gain at the lowered ceiling": after_the_change(usdt_gain(LOWERED_USDT, lambda doc: "6a" * 16)),
             "a limits_changed raising USDT's ceiling to its hard maximum": after_the_change(lambda doc: [{"account": None, "body": signed_as(doc, b"fbx-limits-changed-v1", {"limits": certification(doc), "nonce": "6b" * 16}), "kind": "limits_changed"}]),
             "a limits_changed whose USDT ceiling and day equal the rail's minimum": resigned_change(limits=usdt_ceiling(1_000_000, 1_000_000)),
+            "a format-2 launch whose markets sit at each lower bound": launch_markets({"BTC-USDT": {"max_lots": 1, "max_open": 1, "max_price": 10_000_000_000, "max_value": "1", "min_price": 10_000_000_000}}),
+            "a format-2 launch whose markets sit at each upper bound": launch_markets({"BTC-USDT": {"max_lots": 10_000_000, "max_open": 200, "max_price": 10_000_000_000, "max_value": "100000000000000", "min_price": 1}}),
             "a recovery after a limits_changed, then a transfer above the changed ceiling quarantined": recovered_after_a_change(LOWERED_USDT + 1),
-            "a BTC withdrawal of exactly the account's available, under a raised day": after_the_change(btc_day_then_request(2 * 10**7, 10_075_000)),
+            "a BTC withdrawal of exactly the account's available, under a raised day": after_the_change(btc_day_then_request(2 * 10**7, 8_055_000)),
             "a BTC withdrawal that brings the day's sum exactly to a lowered day": after_the_change(btc_day_then_request(75_000, 10_000)),
             "a BTC credit that brings N exactly to the net": after_the_change(btc_caps_then({"net": "100000"}, btc_credit(10_000))),
             "a BTC transfer past the net, held over_limit": after_the_change(btc_caps_then({"net": "90000"}, btc_over_limit(10_000))),
@@ -874,6 +967,8 @@ def main():
             "a limits_changed signed over fbx-house-adjusted-v1": (resigned_change(tag=b"fbx-house-adjusted-v1"), "each limits_changed signature verifies"),
             "a limits_changed equal to the limits in force": (resigned_change(limits=certification), "a limits_changed differs from the limits in force"),
             "a limits_changed whose USDT ceiling is below the rail's minimum": (resigned_change(limits=usdt_ceiling(999_999, 0)), "a limits map follows section 2"),
+            "a limits_changed equal to the effective next markets while they are pending": (new_limits_change(latest_markets), "a limits_changed differs from the limits in force or the effective next markets"),
+            "a limits_changed carrying the markets in force, which clears next, then a too_large after the seal": (new_limits_change(in_force_markets), "names the first of section 9's checks that fails"),
             "a limits_changed whose USDT ceiling is above its hard maximum": (resigned_change(limits=usdt_ceiling(10**18 + 1, 0)), "a limits map follows section 2"),
             "a limits_changed whose USDT day is above its ceiling": (resigned_change(limits=usdt_ceiling(10**12, 10**12 + 1)), "a limits map follows section 2"),
             "a limits_changed whose BTC day is null": (resigned_change(limits=asset_limits("BTC", 10**8, None)), "a limits map follows section 2"),

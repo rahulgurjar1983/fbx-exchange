@@ -41,7 +41,7 @@ NETWORK = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*")
 HEX = "0123456789abcdef"
 TERMS = [
     ("product", "spot"), ("base", "BTC"), ("quote", "USDT"), ("settlement", "USDT"),
-    ("tick", 10000), ("lot", 10000), ("max_lots", 10000000), ("rule_version", 1),
+    ("tick", 10000), ("lot", 10000), ("max_lots", 10000000), ("rule_version", (1, 2)),
     ("expiry", None), ("strike", None), ("option_type", None), ("exercise_style", None),
     ("settlement_style", None), ("instrument_id", None),
 ]
@@ -350,6 +350,13 @@ def book(v):
 
 
 def fixed(expected, what):
+    if isinstance(expected, tuple):
+        def one_of(v):
+            need(type(v) is int and v in expected, f"{what}: {v!r} is not one of {expected!r}")
+            return uint(v)
+
+        return one_of
+
     def enc(v):
         need(v == expected and type(v) is type(expected), f"{what}: {v!r} is not {expected!r}")
         return {int: uint, str: text}[type(expected)](v) if expected is not None else b"\xf6"
@@ -508,6 +515,31 @@ def limits(v):
     return array(v, lambda e: head(4, 5) + asset(e[0]) + amount(e[1], "ceiling") + b"".join(null_or(x, lambda d, w=w: amount(d, w)) for x, w in zip(e[2:], ("day", "exchange_day", "net"))))
 
 
+def markets(v):
+    def entry(e):
+        need(isinstance(e, list) and len(e) == 6, f"markets: {e!r} is not [book, max_lots, max_open, max_price, max_value, min_price]")
+        book_id, max_lots, max_open, max_price, max_value, min_price = e
+        need(type(min_price) is int and type(max_price) is int and min_price <= max_price, f"markets: min_price {min_price!r} is above max_price {max_price!r}")
+        need(type(max_value) is int and 1 <= max_value <= 10**14, f"markets: max_value {max_value!r} is not from 1 to 10^14")
+        return (
+            head(4, 6) + text(book_id, ["BTC-USDT"], "book") + uint(max_lots, 1, 10_000_000, "max_lots") + uint(max_open, 1, 200, "max_open")
+            + uint(max_price, 1, 10_000_000_000, "max_price") + amount(max_value, "max_value") + uint(min_price, 1, 10_000_000_000, "min_price")
+        )
+
+    need(isinstance(v, list) and len(v) == 1, f"markets: {v!r} is not one entry, BTC-USDT")
+    return array(v, entry)
+
+
+def markets_consistent(state):
+    version, now, upcoming = state["rule_version"], state["markets"], state["markets_next"]
+    if version == 2:
+        need(now is not None, "markets: a version-2 open batch has no market limits in force")
+    else:
+        need(now is None, "markets: a version-1 open batch, between an upgrade and its first seal, has market limits in force")
+        need(upcoming is not None, "markets_next: a version-1 open batch after an upgrade has no market limits waiting")
+    need(upcoming is None or upcoming != now, "markets_next: equal to markets, which clears it (section 9)")
+
+
 def limits_consistent(state):
     for asset_id, ceiling, day, exchange_day, net in state["limits"]:
         minimum = max([r["minimum"] for r in state["rails"] if asset_of(r["rail"]) == asset_id] or [0])
@@ -656,12 +688,14 @@ def snapshot(v):
             ("format", fixed(4, "format")),
             ("position", position),
             ("hash", lambda h: hexbytes(h, 32, "hash")),
-            ("rule_version", fixed(1, "rule_version")),
+            ("rule_version", fixed((1, 2), "rule_version")),
             ("record_format", fixed(2, "record_format")),
             ("assets", assets),
             ("rails", rails),
             ("operators", operators),
             ("limits", limits),
+            ("markets", lambda m: null_or(m, markets)),
+            ("markets_next", lambda m: null_or(m, markets)),
             ("terms", terms),
             ("book", book),
             ("custody", custody),
@@ -845,6 +879,7 @@ def main():
         consistent(state)
         custody_consistent(state)
         limits_consistent(state)
+        markets_consistent(state)
     except Refused as e:
         print(f"FAIL: {e}")
         return 1
