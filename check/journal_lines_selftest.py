@@ -310,6 +310,14 @@ def resigned_change(limits=None, nonce=None, tag=b"fbx-limits-changed-v1"):
     return build
 
 
+def asset_limits(asset, ceiling, day):
+    def limits(doc):
+        changed = copy.deepcopy(certification(doc))
+        changed[asset] = {"ceiling": str(ceiling), "day": None if day is None else str(day)}
+        return changed
+    return limits
+
+
 def usdt_ceiling(ceiling, day):
     def limits(doc):
         changed = copy.deepcopy(certification(doc))
@@ -524,6 +532,9 @@ def cut_in_format_1(doc):
     return doc
 
 
+CONFIRMED = {"refused": 0, "taken": 0}
+
+
 def refused(path_1, path_2, fragment):
     r = subprocess.run([sys.executable, "-I", str(CHECK), str(path_1), str(path_2)], capture_output=True, text=True)
     if "Traceback" in r.stderr:
@@ -533,6 +544,7 @@ def refused(path_1, path_2, fragment):
     if not any(line.startswith("FAIL") and fragment in line for line in r.stdout.splitlines()):
         named = [line for line in r.stdout.splitlines() if line.startswith("FAIL")][:2]
         return f"refused, but not by the check naming {fragment!r}: {named}"
+    CONFIRMED["refused"] += 1
     return None
 
 
@@ -717,6 +729,8 @@ def main():
                 fails += 1
                 named = [line for line in r.stdout.splitlines() if line.startswith("FAIL")][:3] or r.stderr.strip().splitlines()[-1:]
                 print(f"FAIL {what} is refused: {named}")
+            else:
+                CONFIRMED["taken"] += 1
         for what, (build, fragment) in {
             "a house loss that takes the gross flow past 2^125": (loss_past_the_gross_flow_cap, "gross flow within 2^125"),
             "a reconciliation whose cut is before the last reconciliation record": (reconciliation_cut_before_the_last, "the cut is at or after the asset's last reconciliation"),
@@ -727,6 +741,9 @@ def main():
             "a limits_changed equal to the limits in force": (resigned_change(limits=certification), "a limits_changed differs from the limits in force"),
             "a limits_changed whose USDT ceiling is below the rail's minimum": (resigned_change(limits=usdt_ceiling(999_999, 0)), "a limits map follows section 2"),
             "a limits_changed whose USDT ceiling is above its hard maximum": (resigned_change(limits=usdt_ceiling(10**18 + 1, 0)), "a limits map follows section 2"),
+            "a limits_changed whose USDT day is above its ceiling": (resigned_change(limits=usdt_ceiling(10**12, 10**12 + 1)), "a limits map follows section 2"),
+            "a limits_changed whose BTC day is null": (resigned_change(limits=asset_limits("BTC", 10**8, None)), "a limits map follows section 2"),
+            "a limits_changed with a day for ETH": (resigned_change(limits=asset_limits("ETH", 10**18, 1)), "a limits map follows section 2"),
             "a limits_changed reusing a house_adjusted nonce": (resigned_change(nonce=first_house_nonce), "a nonce neither signed kind used before"),
             "a house_adjusted reusing a limits_changed nonce": (after_the_change(usdt_gain(5, lambda doc: record_like(doc, "limits_changed")["body"]["nonce"])), "a nonce neither signed kind used before"),
             "a USDT gain above the lowered ceiling": (after_the_change(usdt_gain(LOWERED_USDT + 1, lambda doc: "6c" * 16)), "within its asset's ceiling in force"),
@@ -752,7 +769,7 @@ def main():
                 print(f"FAIL {what}: {outcome}")
     if fails:
         sys.exit(f"{fails} failed")
-    print(f"PASS: RFC 8032's test vectors 1 and 2 sign and verify; the journal line oracle takes the published vectors and refuses {len(plants) + 16} planted journals, each by the check that names its breach, and takes 12 journals that bend no rule; a format-1 account whose random id starts with ff stays a user account")
+    print(f"PASS: RFC 8032's test vectors 1 and 2 sign and verify; the journal line oracle takes the published vectors and refuses {CONFIRMED['refused']} planted journals, each by the check that names its breach, and takes {CONFIRMED['taken']} journals that bend no rule; a format-1 account whose random id starts with ff stays a user account")
 
 
 def reuse_nonce(doc):

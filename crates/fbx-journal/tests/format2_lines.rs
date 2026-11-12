@@ -214,6 +214,18 @@ fn limits_breaches() -> Vec<(&'static str, String)> {
         ),
         ("a day for ETH", set(82, "/body/limits/ETH/day", json!("1"))),
         (
+            "a USDT entry without its day",
+            planted(&at(82), |v| {
+                object_at(v, "/body/limits/USDT").remove("day");
+            }),
+        ),
+        (
+            "a BTC entry with a third field",
+            planted(&at(82), |v| {
+                object_at(v, "/body/limits/BTC").insert("hour".to_owned(), json!("1"));
+            }),
+        ),
+        (
             "a limits map without TRX",
             planted(&at(82), |v| {
                 object_at(v, "/body/limits").remove("TRX");
