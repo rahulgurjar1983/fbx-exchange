@@ -7,15 +7,16 @@ use fbx_core::engine::{
 use fbx_core::{AccountId, BatchId, OrderId, Outcome, Price, Seq, Side, curves};
 use fbx_journal::{
     Asset, BOOK, Block, Body, BroadcastResult, Chain, Commitment, Credit, Custody, CustodyBalance,
-    CustodyEvent, Identity, Ledger, OperatorKey, Position, ProofAttempt, Record, RecordFormat,
-    RecordedOutcome, SealedOrder, SealedState, SkipReason, UtcMicros, ledger_id, ledger_of,
+    CustodyEvent, Identity, Ledger, OperatorKey, Position, ProofAttempt, RULE_VERSION_2, Record,
+    RecordFormat, RecordedOutcome, SealedOrder, SealedState, SkipReason, UtcMicros, ledger_id,
+    ledger_of,
 };
 
 use crate::error::WriterError;
 use crate::ledgers::{
     Cancel, Classified, Kind, Landing, Ledgers, Outcomes, Settles, Step, rail_asset, units, utc_day,
 };
-use crate::writer::{RULE_VERSION, Request};
+use crate::writer::{Markets, RULE_VERSION, Request};
 
 /// The final answer to a request that waited for an outcome (spec 1 rule 4).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -167,6 +168,12 @@ pub(crate) struct Book {
     pub(crate) launched_at: Option<UtcMicros>,
     /// Record format 2's custody state, from the format-2 launch or the upgrade on.
     pub(crate) ledgers: Option<Ledgers>,
+    /// The open batch's rule version: 1, and 2 from a format-2 launch or the first seal after
+    /// an upgrade on (record format 2, section 9).
+    pub(crate) open_version: u32,
+    /// The record that last changed the open batch's rule version or market limits, in force or
+    /// next; `None` while they are format 1's from the launch on.
+    pub(crate) markets_at: Option<Position>,
 }
 
 impl Book {
@@ -182,13 +189,38 @@ impl Book {
             recovered_at: None,
             launched_at: None,
             ledgers: None,
+            open_version: RULE_VERSION,
+            markets_at: None,
         }
     }
 
-    /// Starts record format 2's custody state at a format-2 launch or an upgrade.
-    pub(crate) fn start_custody(&mut self, terms: Custody) -> Result<(), WriterError> {
-        self.ledgers = Some(Ledgers::start(terms, &self.engine)?);
+    /// Starts record format 2's custody state at a format-2 launch, whose batches are all rule
+    /// version 2, or at an upgrade, whose open batch stays version 1 until its seal (section 9).
+    pub(crate) fn start_custody(
+        &mut self,
+        terms: Custody,
+        launch: bool,
+        at: Position,
+    ) -> Result<(), WriterError> {
+        let mut ledgers = Ledgers::start(terms, &self.engine)?;
+        if launch {
+            self.open_version = RULE_VERSION_2;
+            self.engine.set_config(ledgers.open_batch());
+        }
+        self.ledgers = Some(ledgers);
+        self.markets_at = Some(at);
         Ok(())
+    }
+
+    /// The open batch's rule version, the market limits in force, and those waiting for the
+    /// next batch to open (record format 2, section 9).
+    pub(crate) fn markets(&self) -> Markets {
+        Markets {
+            rule_version: self.open_version,
+            in_force: self.ledgers.as_ref().and_then(Ledgers::markets),
+            next: self.ledgers.as_ref().and_then(Ledgers::markets_next),
+            at: self.markets_at,
+        }
     }
 
     /// Checks section 4's conservation equation under record format 2.
@@ -399,9 +431,14 @@ impl Book {
             .clone()
             .ok_or_else(|| WriterError::refused("a limits_changed before record format 2"))?;
         next.change_limits(&event)?;
-        tx.push(None, Body::Custody(event))
+        let at = tx
+            .push(None, Body::Custody(event))
             .map_err(WriterError::refused)?;
+        let before = self.markets();
         self.ledgers = Some(next);
+        if self.markets() != before {
+            self.markets_at = Some(at);
+        }
         Ok(())
     }
 
@@ -1359,11 +1396,19 @@ impl Book {
             None,
             Body::Seal {
                 scheduled,
-                rule_version: RULE_VERSION,
+                rule_version: self.open_version,
                 reference,
                 commitment,
             },
         )?;
+        let before = self.markets();
+        if let Some(ledgers) = self.ledgers.as_mut() {
+            self.open_version = RULE_VERSION_2;
+            self.engine.set_config(ledgers.open_batch());
+        }
+        if self.markets() != before {
+            self.markets_at = Some(batch);
+        }
         self.sealed = Some(batch);
         self.reference = reference;
         self.last_scheduled = Some(scheduled);
@@ -1396,7 +1441,7 @@ impl Book {
             book: BOOK,
             batch,
             scheduled,
-            rule_version: RULE_VERSION,
+            rule_version: self.open_version,
             reference,
             rotation: self.engine.rotation(),
             orders: &orders,

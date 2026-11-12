@@ -109,7 +109,7 @@ impl Chain {
                 parent,
                 from_format: RecordFormat::One.number(),
                 custody,
-                rule_version: 1,
+                rule_version: crate::record::RULE_VERSION_2,
             },
         )?;
         Ok((chain, record))

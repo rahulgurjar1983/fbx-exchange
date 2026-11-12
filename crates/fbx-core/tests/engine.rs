@@ -30,6 +30,12 @@ impl Writer {
         w
     }
 
+    fn with(config: EngineConfig) -> Self {
+        let mut w = Self::new();
+        w.engine.set_config(config);
+        w
+    }
+
     fn at(&mut self) -> Seq {
         let s = Seq::new(self.next);
         self.next += 1;
@@ -1367,4 +1373,166 @@ fn a_deposit_credits_any_number_of_satoshis_or_micro_usdt_and_a_reserve_stays_wh
         "a credit that would overflow is refused and changes nothing"
     );
     assert_eq!(engine.funds(a).btc_available, 2_345);
+}
+
+fn version_2(max_lots: u64, max_open: usize, prices: (u64, u64), max_value: u128) -> EngineConfig {
+    EngineConfig {
+        max_lots: Lots::new(max_lots),
+        max_open_per_account: max_open,
+        min_price: Price::new(prices.0),
+        max_price: Price::new(prices.1),
+        max_value,
+        ..EngineConfig::spec1()
+    }
+}
+
+const TIGHT: (u64, u64) = (9_500_000, 10_500_000);
+
+#[test]
+fn version_2_checks_size_then_price_range_then_value_then_the_reference_and_open_orders() {
+    let mut w = Writer::with(version_2(100, 2, TIGHT, 1_000_000_000));
+    let rejected = |a: Answer| a.reply;
+    assert_eq!(
+        rejected(w.place(A, 1, Side::Buy, 10_000_000, 101)),
+        Reply::Rejected(Reject::TooLarge)
+    );
+    for (client, price) in [(2, 9_499_999), (3, 10_500_001)] {
+        assert_eq!(
+            rejected(w.place(A, client, Side::Buy, price, 1)),
+            Reply::Rejected(Reject::PriceRange),
+            "{price}"
+        );
+    }
+    assert_eq!(
+        rejected(w.place(A, 4, Side::Buy, 10_000_001, 100)),
+        Reply::Rejected(Reject::ValueTooLarge),
+        "100 lots at 10,000,001 ticks is 1,000,000,100 micro-USDT"
+    );
+    assert_eq!(
+        rejected(w.place(A, 5, Side::Buy, 20_000_000, 0)),
+        Reply::Rejected(Reject::ZeroSize)
+    );
+    assert_eq!(
+        rejected(w.place(A, 6, Side::Buy, 20_000_000, 101)),
+        Reply::Rejected(Reject::TooLarge)
+    );
+    assert_eq!(
+        rejected(w.place(A, 7, Side::Buy, 10_500_001, 100)),
+        Reply::Rejected(Reject::PriceRange),
+        "an out-of-range price over the value limit names the price"
+    );
+    let at = w.at();
+    let no_reference = w.engine.place(
+        Place {
+            account: A,
+            client_id: 8,
+            side: Side::Buy,
+            price: Price::new(10_000_001),
+            lots: Lots::new(100),
+            tif: TimeInForce::GoodTillCancelled,
+        },
+        at,
+        None,
+    );
+    assert_eq!(
+        no_reference.reply,
+        Reply::Rejected(Reject::ValueTooLarge),
+        "the value check comes before the reference"
+    );
+    let ninth = accepted(&w.place(A, 9, Side::Buy, 9_500_000, 1));
+    accepted(&w.place(A, 10, Side::Buy, 10_000_000, 100));
+    assert_eq!(
+        rejected(w.place(A, 11, Side::Buy, 10_500_000, 1)),
+        Reply::Rejected(Reject::TooManyOpen)
+    );
+    assert_eq!(
+        rejected(w.place(A, 9, Side::Buy, 20_000_000, 101)),
+        Reply::Accepted { order: ninth },
+        "a repeated client order id gets its first answer before any limit"
+    );
+    assert_eq!(
+        rejected(w.place(AccountId::new(99), 1, Side::Buy, 20_000_000, 101)),
+        Reply::Rejected(Reject::UnknownAccount),
+        "an unknown account is refused before any limit"
+    );
+    w.engine.set_frozen(B, true);
+    assert_eq!(
+        rejected(w.place(B, 1, Side::Buy, 20_000_000, 0)),
+        Reply::Rejected(Reject::Frozen),
+        "a frozen account is refused before every limit"
+    );
+}
+
+#[test]
+fn version_2_admits_each_limit_at_its_bound() {
+    let mut w = Writer::with(version_2(100, 3, TIGHT, 1_000_000_000));
+    accepted(&w.place(A, 1, Side::Buy, 9_500_000, 1));
+    accepted(&w.place(A, 2, Side::Buy, 10_500_000, 1));
+    accepted(&w.place(A, 3, Side::Buy, 10_000_000, 100));
+}
+
+#[test]
+fn a_lowered_limit_leaves_resting_orders_a_cut_passes_and_a_replacement_is_checked_but_never_too_many_open()
+ {
+    let mut w = Writer::new();
+    let first = accepted(&w.place(A, 1, Side::Buy, 10_000_000, 200));
+    let second = accepted(&w.place(A, 2, Side::Buy, 10_000_000, 200));
+    w.engine.set_config(version_2(100, 1, TIGHT, 1_000_000_000));
+    assert_eq!(w.engine.open_orders(A).len(), 2, "both orders rest");
+    let (_, cut) = w.modify(A, first, 10_000_000, 150, 200);
+    assert_eq!(
+        cut.reply,
+        Reply::Modified { order: first },
+        "a size cut meets no limit, even above max_lots"
+    );
+    let funds = w.engine.funds(A);
+    let before = w.engine.open_orders(A);
+    for (price, lots, why) in [
+        (10_000_001, 101, Reject::TooLarge),
+        (10_500_001, 1, Reject::PriceRange),
+        (10_000_001, 100, Reject::ValueTooLarge),
+    ] {
+        let (_, refused) = w.modify(A, second, price, lots, 200);
+        assert_eq!(refused.reply, Reply::Rejected(why), "{price} {lots}");
+        assert_eq!(
+            w.engine.open_orders(A),
+            before,
+            "the original stays as it was"
+        );
+        assert_eq!(w.engine.funds(A), funds, "with its reserve");
+    }
+    let (_, replaced) = w.modify(A, second, 10_000_001, 50, 200);
+    assert!(
+        matches!(replaced.reply, Reply::Replaced { old, .. } if old == second),
+        "a replacement swaps one order for one, so it is never too_many_open: {replaced:?}"
+    );
+    assert_eq!(
+        w.place(A, 3, Side::Buy, 10_000_000, 1).reply,
+        Reply::Rejected(Reject::TooManyOpen),
+        "an account above a lowered max_open places nothing new"
+    );
+}
+
+#[test]
+fn version_1_keeps_its_constants() {
+    let mut w = Writer::new();
+    w.engine.credit_usdt(A, 1_000_000_000_000).expect("credit");
+    accepted(&w.place(A, 1, Side::Buy, 10_000_000, 10_001));
+    assert_eq!(
+        w.place(A, 2, Side::Buy, 10_000_000, 10_000_001).reply,
+        Reply::Rejected(Reject::TooLarge)
+    );
+    accepted(&w.place(A, 3, Side::Buy, 9_000_001, 1));
+}
+
+#[test]
+fn a_modify_of_an_order_a_fill_changed_is_changed_by_fill_before_any_limit() {
+    let mut w = Writer::with(version_2(100, 200, TIGHT, 1_000_000_000));
+    let buy = accepted(&w.place(A, 1, Side::Buy, 10_000_000, 10));
+    accepted(&w.place(B, 1, Side::Sell, 10_000_000, 4));
+    w.seal();
+    let (at, answer) = w.modify(A, buy, 10_500_001, 101, 10);
+    assert_eq!(answer.reply, Reply::Queued { order: buy });
+    let (_, queued) = w.clear();
+    assert_eq!(queued, vec![(at, Reply::Rejected(Reject::ChangedByFill))]);
 }

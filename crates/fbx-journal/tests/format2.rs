@@ -4,8 +4,9 @@ use std::collections::BTreeMap;
 
 use fbx_core::AccountId;
 use fbx_journal::{
-    Asset, AssetLimits, Body, Chain, Checkpoint, Custody, Generation, Limits, OperatorKey, Rail,
-    Record, RecordFormat, Segment, SegmentKey, Stop, UtcMicros, hard_maximum, walk,
+    Asset, AssetLimits, Body, Chain, Checkpoint, Custody, Generation, Limits, MarketLimits,
+    OperatorKey, Rail, Record, RecordFormat, Segment, SegmentKey, Stop, UtcMicros, hard_maximum,
+    walk,
 };
 use serde_json::Value;
 
@@ -122,7 +123,7 @@ fn the_writer_builds_the_upgrade_and_the_format_2_launch_as_published() {
     let (mut chain, launch) = Chain::launch_format_2(
         generation_of(&k[0].line),
         time_of(&k[0].line),
-        1,
+        2,
         custody_of(&k[0].line),
     )
     .expect("a format-2 launch");
@@ -177,8 +178,12 @@ fn a_format_upgrade_that_breaks_section_1_or_2_is_refused() {
             planted(up, |v| v["body"]["from_format"] = 0.into()),
         ),
         (
-            "with rule version 2",
-            planted(up, |v| v["body"]["rule_version"] = 2.into()),
+            "with rule version 1",
+            planted(up, |v| v["body"]["rule_version"] = 1.into()),
+        ),
+        (
+            "with rule version 3",
+            planted(up, |v| v["body"]["rule_version"] = 3.into()),
         ),
         (
             "with format 1's assets",
@@ -738,7 +743,7 @@ fn forged_upgrade(parent: Checkpoint, generation: Generation, custody: Custody) 
             parent,
             from_format: 1,
             custody,
-            rule_version: 1,
+            rule_version: 2,
         },
     }
 }
@@ -817,4 +822,83 @@ fn a_walk_from_a_trusted_checkpoint_without_its_segment_holds_the_format_it_is_g
     let w = fbx_journal::walk_from(&store(&mixed), from_2, RecordFormat::Two);
     assert!(matches!(w.stop, Stop::Mismatch(_)), "{:?}", w.stop);
     assert!(w.records.is_empty());
+}
+
+#[test]
+fn an_upgrade_and_a_launch_carry_rule_version_2_and_certifications_markets_and_take_each_bound() {
+    let j = journals();
+    let up = &j[0][2].line;
+    let launch = &j[1][0].line;
+    assert_eq!(
+        custody_of(up).limits().markets(),
+        MarketLimits::certification()
+    );
+    assert_eq!(
+        custody_of(launch).limits().markets(),
+        MarketLimits::certification()
+    );
+    assert_eq!(
+        MarketLimits::certification(),
+        MarketLimits {
+            max_lots: 10_000,
+            max_open: 200,
+            max_price: 10_000_000_000,
+            max_value: 1_000_000_000_000,
+            min_price: 1,
+        },
+        "1 BTC, 200 orders, 0.01 to 100,000,000 USDT and 1,000,000 USDT (section 9)"
+    );
+    for line in [up, launch] {
+        assert!(
+            matches!(
+                Record::parse_line(line).expect("parses").body,
+                Body::FormatUpgrade {
+                    rule_version: 2,
+                    ..
+                } | Body::Launch {
+                    rule_version: 2,
+                    ..
+                }
+            ),
+            "rule version 2: {line}"
+        );
+    }
+    let mut old = value(launch);
+    old["body"]["rule_version"] = 1.into();
+    Record::parse_line(&line_of(&old)).expect_err("a format-2 launch with rule version 1");
+    for (what, markets) in [
+        (
+            "at each lower bound",
+            serde_json::json!({"BTC-USDT": {"max_lots": 1, "max_open": 1, "max_price": 10_000_000_000_u64, "max_value": "1", "min_price": 10_000_000_000_u64}}),
+        ),
+        (
+            "at each upper bound",
+            serde_json::json!({"BTC-USDT": {"max_lots": 10_000_000, "max_open": 200, "max_price": 10_000_000_000_u64, "max_value": "100000000000000", "min_price": 1}}),
+        ),
+    ] {
+        for base in [up, launch] {
+            let line = planted(base, |v| v["body"]["markets"] = markets.clone());
+            let record =
+                Record::parse_line(&line).unwrap_or_else(|e| panic!("markets {what} refused: {e}"));
+            assert_eq!(record.to_line().expect("encodes"), line, "{what}");
+        }
+    }
+    for (what, change) in [
+        ("without markets", None),
+        ("with max_lots 0", Some(("max_lots", serde_json::json!(0)))),
+        (
+            "with max_open 201",
+            Some(("max_open", serde_json::json!(201))),
+        ),
+    ] {
+        for base in [up, launch] {
+            let line = planted(base, |v| match &change {
+                None => {
+                    v["body"].as_object_mut().expect("a body").remove("markets");
+                }
+                Some((key, to)) => v["body"]["markets"]["BTC-USDT"][*key] = to.clone(),
+            });
+            assert!(Record::parse_line(&line).is_err(), "{what} is taken");
+        }
+    }
 }

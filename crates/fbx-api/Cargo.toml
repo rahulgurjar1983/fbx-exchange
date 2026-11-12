@@ -38,6 +38,7 @@ governor = { version = "0.10", default-features = false, features = ["std"] }
 hex = "0.4"
 
 [dev-dependencies]
+ed25519-dalek = "3"
 fbx-test-db = { path = "../fbx-test-db" }
 axum-server = { version = "0.8", features = ["tls-rustls"] }
 http-body = "1"

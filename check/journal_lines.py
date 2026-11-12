@@ -71,6 +71,8 @@ LISTING = {
     "tick": 10000,
 }
 ASSETS_1 = [{"asset": "BTC", "scale": 8}, {"asset": "USDT", "scale": 6}]
+MARKET_KEYS = {"max_lots", "max_open", "max_price", "max_value", "min_price"}
+MARKET_REASONS = ("too_large", "price_range", "value_too_large")
 ASSETS_2 = [{"asset": "BTC", "scale": 8}, {"asset": "ETH", "scale": 18}, {"asset": "TRX", "scale": 6}, {"asset": "USDT", "scale": 6}]
 ASSET_IDS = [a["asset"] for a in ASSETS_2]
 USER_ASSETS = {"BTC", "USDT"}
@@ -226,6 +228,43 @@ def limits_problems(limits, rails):
     return found
 
 
+def markets_problems(m):
+    if not isinstance(m, dict) or set(m) != {"BTC-USDT"}:
+        return ["markets is not one entry, BTC-USDT"]
+    e = m["BTC-USDT"]
+    if not isinstance(e, dict) or set(e) != MARKET_KEYS:
+        return ["a market entry other than max_lots, max_open, max_price, max_value and min_price"]
+    problems = []
+    if not is_int(e["max_lots"], 1, 10_000_000):
+        problems.append("max_lots outside 1 to 10,000,000")
+    if not is_int(e["max_open"], 1, 200):
+        problems.append("max_open outside 1 to 200")
+    if not is_int(e["min_price"], 1, LIMIT) or not is_int(e["max_price"], 1, 10_000_000_000) or e["min_price"] > e["max_price"]:
+        problems.append("a price range outside 1 <= min_price <= max_price <= 10,000,000,000")
+    if not is_decimal(e["max_value"]) or not 1 <= int(e["max_value"]) <= 10**14:
+        problems.append("max_value not a decimal string from 1 to 10^14")
+    return problems
+
+
+def markets_check(checks, markets):
+    problems = markets_problems(markets)
+    checks[f"a markets map follows section 9: BTC-USDT alone, max_lots 1 to 10,000,000, max_open 1 to 200, 1 <= min_price <= max_price <= 10,000,000,000, max_value a decimal string from 1 to 10^14 ({'; '.join(problems) or 'ok'})"] = not problems
+    return not problems
+
+
+def market_failure(markets, lots, price):
+    m = markets["BTC-USDT"]
+    if lots == 0:
+        return "zero_size"
+    if lots > m["max_lots"]:
+        return "too_large"
+    if not m["min_price"] <= price <= m["max_price"]:
+        return "price_range"
+    if price * lots > int(m["max_value"]):
+        return "value_too_large"
+    return None
+
+
 def limits_check(checks, limits, rails):
     problems = limits_problems(limits, rails)
     checks[f"a limits map follows section 2: four assets, each ceiling from 1 and its rails' minimums to its hard maximum, a day at most it for BTC and USDT, null for ETH and TRX, an exchange_day and net null or at most the hard maximum, null for ETH and TRX ({'; '.join(problems) or 'ok'})"] = not problems
@@ -343,7 +382,7 @@ SCHEMAS = {
     "withdrawal_failed": {"id": ID, "network_fee": is_decimal, "occurrence": ID, "proof": lambda v: not proof_problems(v)},
     "withdrawal_failure_reversed": {"id": ID, "occurrence": ID},
     "house_adjusted": {"amount": is_signed, "asset": ASSET, "evidence": is_text, "nonce": lambda v: is_str(v, HEX32), "operators": signatures_shape, "reason": lambda v: v in ("loss", "gain", "seed")},
-    "limits_changed": {"limits": limits_shape, "nonce": lambda v: is_str(v, HEX32), "operators": signatures_shape},
+    "limits_changed": {"limits": limits_shape, "markets": lambda v: not markets_problems(v), "nonce": lambda v: is_str(v, HEX32), "operators": signatures_shape},
     "custody_cursor": {"feed": lambda v: v == "deposits", "position": is_block, "rail": is_rail_id},
     "reconciliation": {
         "asset": ASSET, "cut": is_position, "difference": is_signed, "final_unjournaled_in": identities, "final_unjournaled_out": out_entries,
@@ -403,6 +442,9 @@ class Replay:
         self.cursors = {}
         self.nonces = set()
         self.limits = {a: (HARD_MAXIMUM[a], None, None, None) for a in ASSET_IDS}
+        self.version = None
+        self.markets = None
+        self.markets_next = None
         self.net = {a: 0 for a in ASSET_IDS}
         self.exchange_daily = {}
         self.reconciled = {}
@@ -520,8 +562,24 @@ class Replay:
             self.move(account, credit["asset"], available=amount)
             self.move(house, credit["asset"], available=-amount)
 
+    def markets_known(self, checks):
+        checks["a version-2 batch has market limits in force (section 9)"] = self.markets is not None
+        return self.markets is not None
+
+    def within_markets(self, checks, body):
+        if self.version == 2 and self.markets_known(checks):
+            checks["an order or replacement of a version-2 batch is within the market limits in force (section 9)"] = market_failure(self.markets, body["lots"], body["price"]) is None
+
+    def market_reason(self, checks, body, account):
+        reason = body.get("reason")
+        if reason in MARKET_REASONS and self.version == 2 and self.markets_known(checks):
+            checks[f"{reason} names the first of section 9's checks that fails: frozen, zero_size, too_large, price_range, value_too_large"] = (
+                not self.frozen(account) and market_failure(self.markets, body["lots"], body["price"]) == reason
+            )
+
     def on_order_accepted(self, checks, record, body, account, gen):
         checks["an order is refused while its account is frozen (section 4, the freeze)"] = not self.frozen(account)
+        self.within_markets(checks, body)
         if body["side"] == "sell":
             self.move(account, "BTC", available=-body["lots"] * LOT, reserved=body["lots"] * LOT)
         else:
@@ -530,14 +588,18 @@ class Replay:
     def on_order_rejected(self, checks, record, body, account, gen):
         if body.get("reason") == "frozen":
             checks["frozen names an account with debt (section 4, the freeze)"] = self.frozen(account)
+        self.market_reason(checks, body, account)
 
     def on_request_refused(self, checks, record, body, account, gen):
         if body.get("reason") == "frozen":
             checks["frozen names an account with debt (section 4, the freeze)"] = self.frozen(account)
             checks["a request refused frozen is a modify (section 4, the freeze)"] = body.get("request") == "modify"
+        if body.get("request") == "modify":
+            self.market_reason(checks, body, account)
 
     def on_order_replaced(self, checks, record, body, account, gen):
         checks["a modify that changes the price or raises the size is refused while frozen (section 4, the freeze)"] = not self.frozen(account)
+        self.within_markets(checks, body)
 
     def on_snapshot(self, checks, record, body, account, gen):
         self.snapshot_seq = record["seq"]
@@ -867,8 +929,10 @@ class Replay:
         self.nonces.add(body["nonce"])
         if limits_check(checks, body["limits"], list(gen.rails.values())):
             limits = limits_of(body["limits"])
-            checks["a limits_changed differs from the limits in force (section 4)"] = limits != self.limits
+            effective = self.markets_next if self.markets_next is not None else self.markets
+            checks["a limits_changed differs from the limits in force or the effective next markets (sections 4 and 9)"] = limits != self.limits or body["markets"] != effective
             self.limits = limits
+            self.markets_next = None if body["markets"] == self.markets else body["markets"]
 
     def on_custody_cursor(self, checks, record, body, account, gen):
         position = body["position"]
@@ -1057,7 +1121,7 @@ class Journal:
 
 def upgrade_checks(j, record, body, fmt):
     checks = {}
-    fields = isinstance(body, dict) and set(body) == {"assets", "from_format", "limits", "operators", "parent_gen", "parent_hash", "parent_seq", "rails", "rule_version"}
+    fields = isinstance(body, dict) and set(body) == {"assets", "from_format", "limits", "markets", "operators", "parent_gen", "parent_hash", "parent_seq", "rails", "rule_version"}
     checks["format_upgrade has exactly its fields (record format 2, section 4)"] = fields
     if not fields:
         return checks
@@ -1070,13 +1134,15 @@ def upgrade_checks(j, record, body, fmt):
     )
     checks["format_upgrade continues its parent's numbers"] = type(body["parent_seq"]) is int and record["seq"] == body["parent_seq"] + 1
     checks["from_format is its parent's format and below its own"] = parent is not None and type(body["from_format"]) is int and body["from_format"] == parent.fmt and body["from_format"] < record["fmt"]
-    checks["format_upgrade lists format 2's four assets and rule version 1"] = body["assets"] == ASSETS_2 and type(body["rule_version"]) is int and body["rule_version"] == 1
+    checks["format_upgrade lists format 2's four assets and rule version 2 (section 9)"] = body["assets"] == ASSETS_2 and type(body["rule_version"]) is int and body["rule_version"] == 2
     problems = rails_problems(body["rails"])
     checks[f"format_upgrade's rails are format 2's ({'; '.join(problems) or 'ok'})"] = not problems
     checks["format_upgrade carries two operator keys, 64 hex, sorted, distinct"] = is_operator_keys(body["operators"])
     checks["each of format_upgrade's operator keys is an Ed25519 point's canonical encoding (RFC 8032)"] = is_operator_keys(body["operators"]) and all(is_point(k) for k in body["operators"])
     if limits_check(checks, body["limits"], body["rails"] if isinstance(body["rails"], list) else []):
         j.replay.limits = limits_of(body["limits"])
+    if markets_check(checks, body["markets"]):
+        j.replay.markets_next = body["markets"]
     return checks
 
 
@@ -1126,9 +1192,13 @@ def journal_checks(j, record, item):
     if kind == "launch":
         if fmt == 1:
             checks["the launch lists format 1's assets (record format 1, section 3)"] = body == {"assets": ASSETS_1, "rule_version": 1}
+            r.version = 1
         else:
-            checks["a format-2 launch has assets, limits, operators, rails and rule_version (record format 2, section 2)"] = set(body) == {"assets", "limits", "operators", "rails", "rule_version"}
-            checks["a format-2 launch lists format 2's four assets and rule version 1"] = body.get("assets") == ASSETS_2 and type(body.get("rule_version")) is int and body.get("rule_version") == 1
+            checks["a format-2 launch has assets, limits, markets, operators, rails and rule_version (record format 2, sections 2 and 9)"] = set(body) == {"assets", "limits", "markets", "operators", "rails", "rule_version"}
+            checks["a format-2 launch lists format 2's four assets and rule version 2 (section 9)"] = body.get("assets") == ASSETS_2 and type(body.get("rule_version")) is int and body.get("rule_version") == 2
+            r.version = 2
+            if markets_check(checks, body.get("markets")):
+                r.markets = body["markets"]
             problems = rails_problems(body.get("rails"))
             checks[f"a format-2 launch's rails are format 2's ({'; '.join(problems) or 'ok'})"] = not problems
             checks["a format-2 launch carries two operator keys, 64 hex, sorted, distinct"] = is_operator_keys(body.get("operators"))
@@ -1138,7 +1208,7 @@ def journal_checks(j, record, item):
     if kind == "format_upgrade":
         checks.update(upgrade_checks(j, record, body, fmt))
     if kind == "book_listed":
-        checks["the listing has exactly section 5's values"] = body == LISTING
+        checks["the listing has exactly section 5's values, with its launch's rule version (section 9)"] = body == dict(LISTING, rule_version=2 if fmt == 2 else 1)
         checks["the listing comes right after the launch"] = record["seq"] == 2 and j.launches.get(record["gen"]) == 1
     if kind == "launch":
         j.launches[record["gen"]] = record["seq"]
@@ -1152,10 +1222,17 @@ def journal_checks(j, record, item):
         ]
     if kind == "seal":
         checks["a seal's commitment is one of the published fbx-seal-v3 vectors' C (record format 1, section 7)"] = body.get("commitment") in COMMITMENTS
+        checks["a seal names the version of the batch it seals: the one open since the seal before, 1 until the first seal after an upgrade (section 9)"] = body.get("rule_version") == r.version
+        if fmt == 2:
+            r.version = 2
+            if r.markets_next is not None:
+                r.markets, r.markets_next = r.markets_next, None
     if kind in BOOK_KINDS:
         checks["a record about the book names it (record format 1, section 4)"] = body.get("book") == "BTC-USDT"
     if kind in ("order_rejected", "request_refused") and body.get("reason") == "frozen":
         checks["the reject name frozen exists only in format 2 (record format 2, section 2)"] = fmt == 2
+    if kind in ("order_rejected", "request_refused") and body.get("reason") in ("price_range", "value_too_large"):
+        checks["the reject names price_range and value_too_large exist only in a version-2 batch (section 9)"] = fmt == 2 and r.version == 2
     if kind == "account_opened":
         checks.update(account_opened_checks(record, fmt))
     if fmt == 2 and record["account"] in LEDGERS and kind not in LEDGER_KINDS:

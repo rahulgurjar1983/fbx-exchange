@@ -11,13 +11,17 @@ use aws_sdk_s3::types::{
     DefaultRetention, ObjectLockConfiguration, ObjectLockEnabled, ObjectLockRetentionMode,
     ObjectLockRule,
 };
+use ed25519_dalek::{Signer, SigningKey};
 use fbx_api::http::{App, AppConfig, CsrfKeys, SessionConfig, TrustedHop};
 use fbx_api::keys::{Keys, MasterKey, Scope};
 use fbx_api::signing::{hex, sign};
 use fbx_api::{Clock, ClockHealth, FixedFeed, ManualClock, Quote, ServiceConfig, SystemClock};
 use fbx_core::{AccountId, Price};
 use fbx_io::{JournalDb, SegmentStore, install};
-use fbx_journal::{Body, Chain, Checkpoint, Generation, Record, RecordFormat, UtcMicros};
+use fbx_journal::{
+    Body, Chain, Checkpoint, Custody, CustodyEvent, Generation, Limits, MarketLimits, OperatorKey,
+    OperatorSignature, Record, RecordFormat, UtcMicros,
+};
 use fbx_server::Writer;
 use fbx_test_db::Dropped;
 use rand::RngExt;
@@ -395,10 +399,19 @@ async fn serve_with<C: Clock + Send + Sync + 'static>(
     let db = JournalDb::connect(&p.journal_url, "http", p.lease)
         .await
         .expect("the lease is free");
-    let start = now_micros();
-    let writer = Writer::start(db, p.store.clone(), G1, start, TEST_CLOCK_ERROR_NS)
+    let writer = Writer::start(db, p.store.clone(), G1, now_micros(), TEST_CLOCK_ERROR_NS)
         .await
         .expect("start");
+    Box::pin(serve_writer(p, clock, config, writer)).await
+}
+
+async fn serve_writer<C: Clock + Send + Sync + 'static>(
+    p: Parts,
+    clock: Arc<C>,
+    config: AppConfig,
+    writer: Writer,
+) -> Server {
+    let start = now_micros();
     let generation = format!("{:032x}", writer.head().generation().get());
     let keys = Keys::new(
         connect(&p.identity_admin).await,
@@ -4318,4 +4331,180 @@ async fn once_the_writer_stops_no_key_is_made_revoked_cleared_or_confirmed() {
     assert_eq!(listed.len(), 1, "{listed:?}");
     assert_eq!(listed[0]["state"], "active");
     assert_eq!(listed[0]["addresses"], json!(["127.0.0.1"]));
+}
+
+fn operator_keys() -> [SigningKey; 2] {
+    let mut keys = [7_u8, 8].map(|b| SigningKey::from_bytes(&[b; 32]));
+    keys.sort_by_key(|k| k.verifying_key().to_bytes());
+    keys
+}
+
+async fn format_2_writer(p: &Parts) -> Writer {
+    let db = JournalDb::connect(&p.journal_url, "http", p.lease)
+        .await
+        .expect("the lease is free");
+    let keys = operator_keys().map(|k| OperatorKey::from_bytes(k.verifying_key().to_bytes()));
+    Writer::start_format_2(
+        db,
+        p.store.clone(),
+        G1,
+        now_micros(),
+        TEST_CLOCK_ERROR_NS,
+        Custody::new(Vec::new(), keys).expect("custody terms"),
+    )
+    .await
+    .expect("a format-2 launch")
+}
+
+const LOWERED: MarketLimits = MarketLimits {
+    max_lots: 100,
+    max_open: 50,
+    max_price: 11_000_000,
+    max_value: 500_000_000,
+    min_price: 9_000_000,
+};
+
+fn lowered_change() -> CustodyEvent {
+    let limits = Box::new(Limits::certification().with_markets(LOWERED));
+    let blank = OperatorSignature {
+        operator: OperatorKey::from_bytes([0; 32]),
+        signature: [0; 64],
+    };
+    let message = CustodyEvent::LimitsChanged {
+        limits: limits.clone(),
+        nonce: 1,
+        operators: [blank; 2],
+    }
+    .signed_message()
+    .expect("a limits_changed");
+    let mut operators = operator_keys().map(|k| OperatorSignature {
+        operator: OperatorKey::from_bytes(k.verifying_key().to_bytes()),
+        signature: k.sign(&message).to_bytes(),
+    });
+    operators.sort_by_key(|s| s.operator);
+    CustodyEvent::LimitsChanged {
+        limits,
+        nonce: 1,
+        operators,
+    }
+}
+
+async fn markets_of(s: &Server) -> Value {
+    let (status, body) = s
+        .http
+        .send(s.addr, "GET", "/v1/markets", &[], Vec::new())
+        .await;
+    assert_eq!(status, 200);
+    serde_json::from_slice(&body).expect("json")
+}
+
+fn ccxt(amount: (&str, &str), cost: Option<&str>, price: Option<(&str, &str)>) -> Value {
+    json!({
+        "amount": {"max": amount.1, "min": amount.0},
+        "cost": {"max": cost, "min": null},
+        "leverage": {"max": null, "min": null},
+        "price": {"max": price.map(|p| p.1), "min": price.map(|p| p.0)},
+    })
+}
+
+#[tokio::test]
+async fn markets_publishes_the_limits_in_force_and_next_under_ccxts_keys() {
+    let v = markets_of(&server().await).await;
+    assert_eq!(
+        v["limits"],
+        ccxt(("0.0001", "1000"), None, None),
+        "rule version 1"
+    );
+    assert_eq!(
+        (v["max_lots"].clone(), v["max_open_orders"].clone()),
+        (json!(10_000_000), json!(200))
+    );
+    assert_eq!(
+        (v["limits_next"].clone(), v["max_open_orders_next"].clone()),
+        (Value::Null, Value::Null)
+    );
+
+    let p = parts().await;
+    let writer = format_2_writer(&p).await;
+    let healthy = Arc::new(SystemClock::with_health(HEALTHY));
+    let v =
+        markets_of(&Box::pin(serve_writer(p, Arc::clone(&healthy), config(), writer)).await).await;
+    let certification = ccxt(
+        ("0.0001", "1"),
+        Some("1000000"),
+        Some(("0.01", "100000000")),
+    );
+    assert_eq!(v["limits"], certification);
+    assert_eq!(v["max_lots"], 10_000, "the max_lots in force");
+    assert_eq!(v["book_listed"]["max_lots"], 10_000_000, "the listing term");
+    assert_eq!(v["limits_next"], Value::Null);
+
+    let p = parts().await;
+    let mut writer = format_2_writer(&p).await;
+    let changed = writer
+        .change_limits(lowered_change(), now_micros())
+        .await
+        .expect("both operators lower the market limits");
+    let v =
+        markets_of(&Box::pin(serve_writer(p, Arc::clone(&healthy), config(), writer)).await).await;
+    let lowered = ccxt(("0.0001", "0.01"), Some("500"), Some(("90000", "110000")));
+    assert_eq!(
+        v["limits"], certification,
+        "the change waits for the next seal"
+    );
+    assert_eq!(
+        (v["limits_next"].clone(), v["max_open_orders_next"].clone()),
+        (lowered.clone(), json!(50))
+    );
+    assert!(
+        v["watermark"]["seq"].as_u64().expect("a seq") >= changed.seq(),
+        "the watermark covers the change: {v}"
+    );
+
+    let p = parts().await;
+    let mut writer = format_2_writer(&p).await;
+    writer
+        .change_limits(lowered_change(), now_micros())
+        .await
+        .expect("the change");
+    let scheduled = UtcMicros::new(now_micros().get().next_multiple_of(60_000_000));
+    writer
+        .seal(scheduled, scheduled, Some(Price::new(10_000_000)))
+        .await
+        .expect("seal");
+    writer
+        .outcome(scheduled, TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("outcome");
+    let v = markets_of(&Box::pin(serve_writer(p, healthy, config(), writer)).await).await;
+    assert_eq!(v["limits"], lowered, "the seal moved them in");
+    assert_eq!(
+        (v["max_lots"].clone(), v["max_open_orders"].clone()),
+        (json!(100), json!(50))
+    );
+    assert_eq!(v["limits_next"], Value::Null);
+}
+
+#[tokio::test]
+async fn markets_never_shows_a_change_the_archive_has_not_taken() {
+    let p = parts().await;
+    let mut writer = format_2_writer(&p).await;
+    writer.archive().await.expect("the launch is archived");
+    writer
+        .change_limits(lowered_change(), now_micros())
+        .await
+        .expect("the change");
+    p.cut.hold(true);
+    let healthy = Arc::new(SystemClock::with_health(HEALTHY));
+    let s = Box::pin(serve_writer(p, healthy, config(), writer)).await;
+    let (status, body) = s
+        .http
+        .send(s.addr, "GET", "/v1/markets", &[], Vec::new())
+        .await;
+    let v: Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(
+        (status, v["code"].clone()),
+        (503, json!("records_unavailable")),
+        "a change the archive has not taken is never shown: {v}"
+    );
 }

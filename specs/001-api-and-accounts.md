@@ -409,7 +409,8 @@ request is an error answer (item 5): 409 with `code` = the engine's reject name,
 names it, and `message`. The reject names are `no_reference`, `collar`, `too_large`, `zero_size`,
 `funds`, `self_trade`, `too_many_open`, `unknown_account`, `account_exists`, `unknown_order`,
 `already_filled`, `already_cancelled`, `already_expired`, `changed_by_fill`, `faucet_used`,
-`outcome_pending`. `side` is `buy` or `sell`, `tif` is `gtc` or `ioc`. Every answer also carries
+`outcome_pending`, and under rule version 2 `price_range` and `value_too_large` (record format 2,
+section 9). `side` is `buy` or `sell`, `tif` is `gtc` or `ioc`. Every answer also carries
 `watermark` and `generation`.
 
 1. **Watermarks** (built). A write's watermark is the record it created, or for a repeated client

@@ -70,13 +70,15 @@ The top level is a map, in this order:
 | `format` | uint, exactly 4 |
 | `position` | `position` |
 | `hash` | `hash` |
-| `rule_version` | uint, exactly 1 |
+| `rule_version` | uint, 1 or 2: the open batch's rule version (record format 2, section 9). 2, or 1 between a `format_upgrade` and its first `seal` |
 | `record_format` | uint, exactly 2 |
 | `assets` | array of maps `asset` (text), `scale` (uint): exactly `[{"asset":"BTC","scale":8},{"asset":"ETH","scale":18},{"asset":"TRX","scale":6},{"asset":"USDT","scale":6}]` |
 | `rails` | array of maps `rail` (`rail`), `minimum` (`amount`), `token` (`address` or null), by rail rising, rails unique: the generation's first record's `rails`, with section 2's minimums and tokens |
 | `operators` | array of exactly two `operator_key`, rising, the two differing |
 | `limits` | array of exactly four arrays [`asset`, ceiling (`amount`), day (`amount` or null), exchange_day (`amount` or null), net (`amount` or null)], by asset rising, one per asset: the limits in force at `position` (section 2) |
-| `terms` | encoding 3's map |
+| `markets` | null, or an array of exactly one array [`BTC-USDT` (text), max_lots (uint, 1 to 10,000,000), max_open (uint, 1 to 200), max_price (uint, 1 to 10,000,000,000), max_value (`amount`, 1 to 10^14), min_price (uint, 1 to max_price)]: the market limits in force (section 9). Null exactly when `rule_version` is 1 |
+| `markets_next` | null, or an array as `markets`, never equal to it: the market limits waiting for the next batch to open (section 9). Never null when `rule_version` is 1 |
+| `terms` | encoding 3's map, except `rule_version`: 1 or 2, its listing's (1 for a journal that upgraded, 2 for a format-2 launch; section 9) |
 | `book` | encoding 3's map, with the changes above |
 | `custody` | map, below |
 | `confirmed` | map `last` (`position` or null), `unconfirmed` (`position` or null): section 6's |

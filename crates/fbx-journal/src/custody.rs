@@ -121,41 +121,131 @@ pub struct AssetLimits {
     pub net: Option<u128>,
 }
 
-/// The business limits in force, one entry per asset (record format 2, section 2).
+/// The one book's market limits under rule version 2 (record format 2, section 9).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Limits([AssetLimits; 4]);
+pub struct MarketLimits {
+    /// The largest order size, in lots: 1 to 10,000,000.
+    pub max_lots: u64,
+    /// The most open orders an account may hold in the book: 1 to 200.
+    pub max_open: u32,
+    /// The highest limit price, in ticks: `min_price` to 10,000,000,000.
+    pub max_price: u64,
+    /// The largest order value, price times size, in micro-USDT: 1 to 10^14.
+    pub max_value: u128,
+    /// The lowest limit price, in ticks: 1 to `max_price`.
+    pub min_price: u64,
+}
+
+impl MarketLimits {
+    /// Certification's and the pilot's values (decision 4): 1 BTC, 200 open orders, 0.01 to
+    /// 100,000,000 USDT and 1,000,000 USDT.
+    #[must_use]
+    pub const fn certification() -> Self {
+        Self {
+            max_lots: 10_000,
+            max_open: 200,
+            max_price: 10_000_000_000,
+            max_value: 1_000_000_000_000,
+            min_price: 1,
+        }
+    }
+
+    /// Checks the limits against section 9's hard maxima.
+    ///
+    /// # Errors
+    ///
+    /// Fails if a limit is 0 or above its hard maximum, or `min_price` is above `max_price`.
+    pub fn check(&self) -> Result<(), JournalError> {
+        let fits = (1..=10_000_000).contains(&self.max_lots)
+            && (1..=200).contains(&self.max_open)
+            && (1..=self.max_price).contains(&self.min_price)
+            && self.max_price <= 10_000_000_000
+            && (1..=100_000_000_000_000).contains(&self.max_value);
+        if fits {
+            Ok(())
+        } else {
+            Err(JournalError::new(
+                "market limits outside section 9's bounds",
+                format!("{self:?}"),
+            ))
+        }
+    }
+
+    pub(crate) fn to_wire(self) -> BTreeMap<String, MarketWire> {
+        BTreeMap::from([(
+            crate::kinds::BOOK.to_owned(),
+            MarketWire {
+                max_lots: self.max_lots,
+                max_open: self.max_open,
+                max_price: self.max_price,
+                max_value: self.max_value.to_string(),
+                min_price: self.min_price,
+            },
+        )])
+    }
+
+    pub(crate) fn from_wire(wire: &BTreeMap<String, MarketWire>) -> Result<Self, JournalError> {
+        let (Some(entry), 1) = (wire.get(crate::kinds::BOOK), wire.len()) else {
+            return Err(JournalError::new(
+                "a markets map other than one entry, BTC-USDT",
+                wire.len(),
+            ));
+        };
+        let limits = Self {
+            max_lots: entry.max_lots,
+            max_open: entry.max_open,
+            max_price: entry.max_price,
+            max_value: parse_decimal(&entry.max_value)?,
+            min_price: entry.min_price,
+        };
+        limits.check()?;
+        Ok(limits)
+    }
+}
+
+/// The business limits in force (record format 2, sections 2 and 9): one entry per asset, and
+/// the market limits a `limits_changed` carries for the next batch to open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    assets: [AssetLimits; 4],
+    markets: MarketLimits,
+}
 
 impl Limits {
     /// Certification's limits: each ceiling at its hard maximum, spec 3's daily withdrawal
-    /// limits of 0.05 BTC and 5,000 USDT per account, and no exchange-wide day or net cap.
+    /// limits of 0.05 BTC and 5,000 USDT per account, no exchange-wide day or net cap, and
+    /// certification's market limits.
     #[must_use]
     pub const fn certification() -> Self {
-        Self([
-            AssetLimits {
-                ceiling: hard_maximum(Asset::Btc),
-                day: Some(5_000_000),
-                exchange_day: None,
-                net: None,
-            },
-            AssetLimits {
-                ceiling: hard_maximum(Asset::Eth),
-                day: None,
-                exchange_day: None,
-                net: None,
-            },
-            AssetLimits {
-                ceiling: hard_maximum(Asset::Trx),
-                day: None,
-                exchange_day: None,
-                net: None,
-            },
-            AssetLimits {
-                ceiling: hard_maximum(Asset::Usdt),
-                day: Some(5_000_000_000),
-                exchange_day: None,
-                net: None,
-            },
-        ])
+        Self {
+            markets: MarketLimits::certification(),
+            assets: [
+                AssetLimits {
+                    ceiling: hard_maximum(Asset::Btc),
+                    day: Some(5_000_000),
+                    exchange_day: None,
+                    net: None,
+                },
+                AssetLimits {
+                    ceiling: hard_maximum(Asset::Eth),
+                    day: None,
+                    exchange_day: None,
+                    net: None,
+                },
+                AssetLimits {
+                    ceiling: hard_maximum(Asset::Trx),
+                    day: None,
+                    exchange_day: None,
+                    net: None,
+                },
+                AssetLimits {
+                    ceiling: hard_maximum(Asset::Usdt),
+                    day: Some(5_000_000_000),
+                    exchange_day: None,
+                    net: None,
+                },
+            ],
+        }
     }
 
     const fn index(asset: Asset) -> usize {
@@ -170,13 +260,26 @@ impl Limits {
     /// The limits of `asset`.
     #[must_use]
     pub const fn get(&self, asset: Asset) -> AssetLimits {
-        self.0[Self::index(asset)]
+        self.assets[Self::index(asset)]
+    }
+
+    /// The market limits.
+    #[must_use]
+    pub const fn markets(&self) -> MarketLimits {
+        self.markets
+    }
+
+    /// These limits with `markets` in place of theirs; [`Limits::check`] checks them.
+    #[must_use]
+    pub const fn with_markets(mut self, markets: MarketLimits) -> Self {
+        self.markets = markets;
+        self
     }
 
     /// These limits with `asset`'s replaced; [`Custody::with_limits`] checks them.
     #[must_use]
     pub const fn with(mut self, asset: Asset, limits: AssetLimits) -> Self {
-        self.0[Self::index(asset)] = limits;
+        self.assets[Self::index(asset)] = limits;
         self
     }
 
@@ -186,9 +289,10 @@ impl Limits {
     ///
     /// Fails if a ceiling is 0, below the minimum of one of its asset's rails or above its hard
     /// maximum, if `BTC` or `USDT` has no day or one above its ceiling, or an exchange day or a
-    /// net cap above its hard maximum, or if `ETH` or `TRX` has a day, an exchange day or a net
-    /// cap.
+    /// net cap above its hard maximum, if `ETH` or `TRX` has a day, an exchange day or a net
+    /// cap, or if the market limits break section 9 ([`MarketLimits::check`]).
     pub fn check(&self, rails: &[Rail]) -> Result<(), JournalError> {
+        self.markets.check()?;
         for asset in ASSETS {
             let AssetLimits {
                 ceiling,
@@ -398,7 +502,7 @@ impl Custody {
         &self.operators
     }
 
-    pub(crate) fn to_wire(&self) -> (Vec<RailWire>, Vec<String>, BTreeMap<String, LimitWire>) {
+    pub(crate) fn to_wire(&self) -> TermsWire {
         (
             self.rails
                 .iter()
@@ -410,6 +514,7 @@ impl Custody {
                 .collect(),
             self.operators.iter().map(ToString::to_string).collect(),
             self.limits.to_wire(),
+            self.limits.markets.to_wire(),
         )
     }
 
@@ -417,6 +522,7 @@ impl Custody {
         rails: Vec<RailWire>,
         operators: &[String],
         limits: &BTreeMap<String, LimitWire>,
+        markets: &BTreeMap<String, MarketWire>,
     ) -> Result<Self, JournalError> {
         let [a, b] = operators else {
             return Err(JournalError::new(
@@ -434,7 +540,8 @@ impl Custody {
                 })
             })
             .collect::<Result<Vec<_>, JournalError>>()?;
-        Self::new(rails, [a.parse()?, b.parse()?])?.with_limits(Limits::from_wire(limits)?)
+        Self::new(rails, [a.parse()?, b.parse()?])?
+            .with_limits(Limits::from_wire(limits)?.with_markets(MarketLimits::from_wire(markets)?))
     }
 }
 
@@ -445,6 +552,23 @@ pub(crate) struct LimitWire {
     day: Option<String>,
     exchange_day: Option<String>,
     net: Option<String>,
+}
+
+pub(crate) type TermsWire = (
+    Vec<RailWire>,
+    Vec<String>,
+    BTreeMap<String, LimitWire>,
+    BTreeMap<String, MarketWire>,
+);
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MarketWire {
+    max_lots: u64,
+    max_open: u32,
+    max_price: u64,
+    max_value: String,
+    min_price: u64,
 }
 
 #[derive(Serialize, Deserialize)]

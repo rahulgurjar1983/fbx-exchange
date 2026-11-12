@@ -723,6 +723,80 @@ fn account_breaches() -> Vec<(&'static str, String)> {
             "a frozen rejection in a format-1 record",
             set(77, "/fmt", json!(1)),
         ),
+        (
+            "a price_range rejection in a format-1 record",
+            set(91, "/fmt", json!(1)),
+        ),
+        (
+            "a value_too_large rejection in a format-1 record",
+            set(92, "/fmt", json!(1)),
+        ),
+    ]
+}
+
+const MARKET: &str = "/body/markets/BTC-USDT";
+
+fn market(key: &str, to: Value) -> String {
+    set(83, &format!("{MARKET}/{key}"), to)
+}
+
+fn markets_breaches() -> Vec<(&'static str, String)> {
+    vec![
+        ("max_lots 0", market("max_lots", json!(0))),
+        ("max_lots 10,000,001", market("max_lots", json!(10_000_001))),
+        ("max_open 0", market("max_open", json!(0))),
+        ("max_open 201", market("max_open", json!(201))),
+        ("min_price 0", market("min_price", json!(0))),
+        (
+            "min_price above max_price",
+            market("min_price", json!(11_000_001)),
+        ),
+        (
+            "max_price 10,000,000,001",
+            market("max_price", json!(10_000_000_001_u64)),
+        ),
+        ("max_value 0", market("max_value", json!("0"))),
+        ("max_value written 01", market("max_value", json!("01"))),
+        (
+            "max_value 10^14 + 1",
+            market("max_value", json!("100000000000001")),
+        ),
+        (
+            "an integer max_value",
+            market("max_value", json!(500_000_000)),
+        ),
+        (
+            "an entry without max_open",
+            planted(&at(83), |v| {
+                object_at(v, MARKET).remove("max_open");
+            }),
+        ),
+        (
+            "an entry with a sixth key",
+            planted(&at(83), |v| {
+                object_at(v, MARKET).insert("min_lots".to_owned(), json!(1));
+            }),
+        ),
+        (
+            "a second book",
+            planted(&at(83), |v| {
+                let entry = v["body"]["markets"]["BTC-USDT"].clone();
+                object_at(v, "/body/markets").insert("ETH-USDT".to_owned(), entry);
+            }),
+        ),
+        (
+            "no BTC-USDT",
+            planted(&at(83), |v| {
+                let entry = v["body"]["markets"]["BTC-USDT"].clone();
+                v["body"]["markets"] = json!({"ETH-USDT": entry});
+            }),
+        ),
+        (
+            "a limits_changed without markets",
+            planted(&at(83), |v| {
+                object_at(v, "/body").remove("markets");
+            }),
+        ),
     ]
 }
 
@@ -730,6 +804,7 @@ fn account_breaches() -> Vec<(&'static str, String)> {
 fn every_breach_of_section_4s_grammars_is_refused() {
     let bases = [
         4, 5, 10, 14, 15, 17, 18, 20, 22, 25, 27, 31, 33, 34, 35, 37, 38, 61, 67, 68, 77, 80, 82,
+        83, 89, 90, 91, 92,
     ];
     for base in bases.map(at).into_iter().chain([launch_2()]) {
         Record::parse_line(&base)
@@ -742,6 +817,7 @@ fn every_breach_of_section_4s_grammars_is_refused() {
         .chain(array_breaches())
         .chain(account_breaches())
         .chain(limits_breaches())
+        .chain(markets_breaches())
         .filter(|(_, line)| Record::parse_line(line).is_ok())
         .map(|(name, _)| name)
         .collect();

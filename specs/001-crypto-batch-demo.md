@@ -34,6 +34,11 @@ outside prices; the page says so.
   uses checked 128-bit integers and no floating point.
 - Per account: at most 200 open orders and 20 requests a second; over a limit, the API answers
   429 with a published error code.
+- Rule version 2 (record format 2, section 9, approved 2026-11-12) reads the order limits from
+  the journal: size, price range, order value and open orders per account, signed by both
+  operators and changed from the next batch to open. Certification's are 1 BTC, 0.01 to
+  100,000,000 USDT, 1,000,000 USDT and 200 orders. Rule version 1's constants stand for
+  format 1.
 
 ## Market rules
 

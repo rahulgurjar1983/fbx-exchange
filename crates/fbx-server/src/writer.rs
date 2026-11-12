@@ -8,8 +8,8 @@ use fbx_core::{AccountId, Lots, OrderId, Price};
 use fbx_io::{Archiver, JournalDb, SegmentStore};
 use fbx_journal::{
     Asset, Block, Body, BroadcastResult, Chain, Checkpoint, Custody, CustodyEvent, Generation,
-    Identity, MAX_JSON_INT, OperatorKey, Position, ProofAttempt, Record, RecordFormat, SkipReason,
-    UtcMicros,
+    Identity, MAX_JSON_INT, MarketLimits, OperatorKey, Position, ProofAttempt, RULE_VERSION_2,
+    Record, RecordFormat, SkipReason, UtcMicros,
 };
 
 use crate::book::{Book, Final, Resume, Settled, Tx};
@@ -20,6 +20,22 @@ use crate::snapshot;
 
 /// The version of the market rules this writer seals and clears under.
 pub const RULE_VERSION: u32 = 1;
+
+/// The open batch's rule version and its book's market limits (record format 2, section 9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Markets {
+    /// The open batch's rule version: 1 under record format 1 and until the first seal after
+    /// an upgrade, else 2.
+    pub rule_version: u32,
+    /// The market limits in force; `None` while the open batch is rule version 1.
+    pub in_force: Option<MarketLimits>,
+    /// The market limits waiting for the next batch to open, when they differ from those in
+    /// force.
+    pub next: Option<MarketLimits>,
+    /// The record that last changed any of the above; `None` while they are format 1's from
+    /// the launch on. An answer that shows them is at or after it.
+    pub at: Option<Position>,
+}
 
 /// A request from an account, as the API hands it to the writer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,13 +235,13 @@ impl Writer {
             let records = db.records(1).await?;
             if records.is_empty() {
                 let (mut chain, launch) = match custody.clone() {
-                    Some(terms) => Chain::launch_format_2(generation, now, RULE_VERSION, terms)?,
+                    Some(terms) => Chain::launch_format_2(generation, now, RULE_VERSION_2, terms)?,
                     None => Chain::launch(generation, now, RULE_VERSION)?,
                 };
                 let listed = chain.append(now, None, Body::BookListed)?;
                 let mut book = Book::new();
                 if let Some(terms) = custody.clone() {
-                    book.start_custody(terms)?;
+                    book.start_custody(terms, true, launch.position)?;
                 }
                 check(&mut db, Threshold::Unit).await?;
                 db.append(&[launch.clone(), listed]).await?;
@@ -240,8 +256,8 @@ impl Writer {
         let mut book = book;
         let chain = match custody {
             Some(terms) if chain.format() == RecordFormat::One => {
-                book.start_custody(terms.clone())?;
-                let (upgraded, record) = chain.upgrade(generation, now, terms)?;
+                let (upgraded, record) = chain.upgrade(generation, now, terms.clone())?;
+                book.start_custody(terms, false, record.position)?;
                 check(&mut db, Threshold::Unit).await?;
                 db.append(&[record]).await?;
                 upgraded
@@ -689,6 +705,13 @@ impl Writer {
     #[must_use]
     pub const fn engine(&self) -> &Engine {
         &self.book.engine
+    }
+
+    /// The open batch's rule version and the market limits in force and next (record format
+    /// 2, section 9).
+    #[must_use]
+    pub fn markets(&self) -> Markets {
+        self.book.markets()
     }
 
     fn running(&self) -> Result<(), WriterError> {

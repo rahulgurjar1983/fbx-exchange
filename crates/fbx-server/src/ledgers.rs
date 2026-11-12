@@ -1,11 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use fbx_core::AccountId;
-use fbx_core::engine::Engine;
+use fbx_core::engine::{Engine, EngineConfig};
+use fbx_core::{AccountId, Lots, Price};
 use fbx_journal::{
     AdjustReason, Asset, AttemptKind, Block, BroadcastResult, Credit, Custody, CustodyEvent,
-    Identity, Limits, MAX_JSON_INT, Position, ProofAttempt, QuarantineReason, Rail, SuspenseReason,
-    UtcMicros, ledger_of,
+    Identity, Limits, MAX_JSON_INT, MarketLimits, Position, ProofAttempt, QuarantineReason, Rail,
+    SuspenseReason, UtcMicros, ledger_of,
 };
 
 use crate::error::WriterError;
@@ -34,6 +34,7 @@ const ADMIT: u128 = 1 << 125;
 pub(crate) struct Ledgers {
     terms: Custody,
     limits: Limits,
+    markets: Option<MarketLimits>,
     house: BTreeMap<Asset, i128>,
     suspense: BTreeMap<Asset, i128>,
     users: BTreeMap<Asset, i128>,
@@ -549,6 +550,7 @@ impl Ledgers {
         let zero = || ASSETS.iter().map(|a| (*a, 0)).collect();
         Ok(Self {
             limits: *terms.limits(),
+            markets: None,
             terms,
             house: zero(),
             suspense: zero(),
@@ -663,12 +665,39 @@ impl Ledgers {
             .map_err(WriterError::refused)?;
         if **limits == self.limits {
             return Err(WriterError::refused(
-                "a limits_changed equal to the limits in force",
+                "a limits_changed equal to the limits in force and the next batch's markets",
             ));
         }
         self.limits = **limits;
         self.nonces.insert(*nonce);
         Ok(())
+    }
+
+    /// Opens a batch (record format 2, section 9): the market limits the next batch would open
+    /// with come into force, and the engine's settings for them are returned.
+    pub(crate) fn open_batch(&mut self) -> EngineConfig {
+        let markets = self.limits.markets();
+        self.markets = Some(markets);
+        EngineConfig {
+            max_open_per_account: usize::try_from(markets.max_open).unwrap_or(usize::MAX),
+            max_lots: Lots::new(markets.max_lots),
+            min_price: Price::new(markets.min_price),
+            max_price: Price::new(markets.max_price),
+            max_value: markets.max_value,
+            ..EngineConfig::spec1()
+        }
+    }
+
+    /// The market limits in force: none before the first seal after an upgrade, whose open
+    /// batch is rule version 1.
+    pub(crate) const fn markets(&self) -> Option<MarketLimits> {
+        self.markets
+    }
+
+    /// The market limits waiting for the next batch to open, if they differ from those in force.
+    pub(crate) fn markets_next(&self) -> Option<MarketLimits> {
+        let next = self.limits.markets();
+        (self.markets != Some(next)).then_some(next)
     }
 
     fn ceiling(&self, asset: Asset) -> u128 {
@@ -2012,7 +2041,7 @@ impl Ledgers {
 
 #[cfg(test)]
 mod tests {
-    use fbx_core::engine::{BTC_FAUCET_SATS, EngineConfig};
+    use fbx_core::engine::BTC_FAUCET_SATS;
     use fbx_journal::OperatorKey;
 
     use super::*;

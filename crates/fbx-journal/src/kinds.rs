@@ -170,21 +170,25 @@ fn check_references(body: &Body) -> Result<(), JournalError> {
     }
 }
 
-/// Whether a place or a modify may be refused `frozen`: only under record format 2, whose
-/// accounts in debt are frozen (section 4, "The freeze").
-fn frozen_allowed(reason: Reject, format: RecordFormat) -> bool {
-    reason == Reject::Frozen && format == RecordFormat::Two
+/// Whether a place or a modify may carry a reject name only record format 2 has: `frozen`, for
+/// accounts in debt (section 4, "The freeze"), and rule version 2's `price_range` and
+/// `value_too_large` (section 9).
+fn format_2_allowed(reason: Reject, format: RecordFormat) -> bool {
+    matches!(
+        reason,
+        Reject::Frozen | Reject::PriceRange | Reject::ValueTooLarge
+    ) && format == RecordFormat::Two
 }
 
 /// The amounts record format 1 allows (section 6): a faucet claim credits exactly its two
 /// amounts, and a BTC balance moves only in whole lots; record format 2 keeps them and adds
-/// `frozen` to the reasons a place or a modify may carry. The writer checks before it writes and
+/// `frozen`, `price_range` and `value_too_large` to the reasons a place or a modify may carry. The writer checks before it writes and
 /// replay checks what it reads.
 pub(crate) fn check_kinds(body: &Body, format: RecordFormat) -> Result<(), JournalError> {
     check_references(body)?;
     match body {
         Body::OrderRejected { reason, .. }
-            if !PLACE_REJECTS.contains(reason) && !frozen_allowed(*reason, format) =>
+            if !PLACE_REJECTS.contains(reason) && !format_2_allowed(*reason, format) =>
         {
             Err(JournalError::new(
                 "a reject name a place cannot carry",
@@ -203,7 +207,7 @@ pub(crate) fn check_kinds(body: &Body, format: RecordFormat) -> Result<(), Journ
             request: QueuedRequest::Modify { .. },
             reason,
             ..
-        } if !MODIFY_REJECTS.contains(reason) && !frozen_allowed(*reason, format) => Err(
+        } if !MODIFY_REJECTS.contains(reason) && !format_2_allowed(*reason, format) => Err(
             JournalError::new("a reject name a modify cannot carry", reject_name(*reason)),
         ),
         Body::Outcome {
@@ -285,10 +289,12 @@ pub enum RecordedOutcome {
     Hold(HoldReason),
 }
 
-const REJECTS: [(Reject, &str); 17] = [
+const REJECTS: [(Reject, &str); 19] = [
     (Reject::NoReference, "no_reference"),
     (Reject::Collar, "collar"),
     (Reject::TooLarge, "too_large"),
+    (Reject::PriceRange, "price_range"),
+    (Reject::ValueTooLarge, "value_too_large"),
     (Reject::ZeroSize, "zero_size"),
     (Reject::Funds, "funds"),
     (Reject::SelfTrade, "self_trade"),
@@ -919,6 +925,8 @@ pub fn reject_name(reason: Reject) -> &'static str {
         Reject::NoReference => "no_reference",
         Reject::Collar => "collar",
         Reject::TooLarge => "too_large",
+        Reject::PriceRange => "price_range",
+        Reject::ValueTooLarge => "value_too_large",
         Reject::ZeroSize => "zero_size",
         Reject::Funds => "funds",
         Reject::SelfTrade => "self_trade",
