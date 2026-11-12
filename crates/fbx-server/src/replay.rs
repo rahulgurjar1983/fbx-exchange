@@ -309,7 +309,9 @@ fn custody_again(
         | CustodyEvent::WithdrawalCompleted { .. }
         | CustodyEvent::WithdrawalPaidTwice { .. }
         | CustodyEvent::WithdrawalReopened { .. }
-        | CustodyEvent::WithdrawalPaidTwiceReversed { .. } => withdrawal_again(book, tx, r, event),
+        | CustodyEvent::WithdrawalPaidTwiceReversed { .. }
+        | CustodyEvent::WithdrawalFailed { .. }
+        | CustodyEvent::WithdrawalFailureReversed { .. } => withdrawal_again(book, tx, r, event),
         other => Err(WriterError::replay(
             r.position,
             format!("no writer call yet makes {}", other_kind(other)),
@@ -421,6 +423,15 @@ fn outcome_again(book: &mut Book, tx: &mut Tx, event: &CustodyEvent) -> Result<(
             attempt,
             occurrence,
         } => book.unpay(tx, *id, *attempt, *occurrence),
+        CustodyEvent::WithdrawalFailed {
+            id,
+            network_fee,
+            proof,
+            ..
+        } => book.fail(tx, *id, proof, *network_fee),
+        CustodyEvent::WithdrawalFailureReversed { id, occurrence } => {
+            book.unfail(tx, *id, *occurrence)
+        }
         _ => Err(WriterError::unexpected("not a withdrawal outcome")),
     }
     .map(|_| ())

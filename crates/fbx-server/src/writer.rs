@@ -8,12 +8,13 @@ use fbx_core::{AccountId, Lots, OrderId, Price};
 use fbx_io::{Archiver, JournalDb, SegmentStore};
 use fbx_journal::{
     Asset, Block, Body, BroadcastResult, Chain, Checkpoint, Custody, CustodyEvent, Generation,
-    Identity, MAX_JSON_INT, OperatorKey, Position, Record, RecordFormat, SkipReason, UtcMicros,
+    Identity, MAX_JSON_INT, OperatorKey, Position, ProofAttempt, Record, RecordFormat, SkipReason,
+    UtcMicros,
 };
 
 use crate::book::{Book, Final, Resume, Settled, Tx};
 use crate::error::WriterError;
-use crate::ledgers::{Landing, WithdrawalState, WithdrawalView, rail_asset};
+use crate::ledgers::{Landing, Watch, WithdrawalState, WithdrawalView, rail_asset};
 use crate::replay::{Lease, replay};
 use crate::snapshot;
 
@@ -1038,14 +1039,56 @@ impl Writer {
         })
     }
 
-    /// Every withdrawal on the rail that is `sending` or `in_flight`, by id, with every journaled
-    /// attempt, so the custody service can relock and re-broadcast (record format 2, section 5,
-    /// `watch`; its dispositions and completions come with step 5c).
+    /// Everything the custody service watches on the rail (record format 2, section 5, `watch`):
+    /// the latest disposition of every transfer on it and every withdrawal on it, each with its
+    /// liveness, its attempts, outcomes and failures. Nothing is left out for its height or age.
     #[must_use]
-    pub fn watch(&self, rail: &str) -> Vec<WithdrawalView> {
-        self.book.ledgers.as_ref().map_or_else(Vec::new, |l| {
-            l.views(rail, &[WithdrawalState::Sending, WithdrawalState::InFlight])
-        })
+    pub fn watch(&self, rail: &str) -> Watch {
+        self.book.ledgers.as_ref().map_or_else(
+            || Watch {
+                dispositions: Vec::new(),
+                withdrawals: Vec::new(),
+            },
+            |l| l.watch(rail),
+        )
+    }
+
+    /// Writes `withdrawal_failed`: every attempt is dead, the hold returns and the fee coin's
+    /// house pays our attempts' network fee among the spenders (record format 2, section 5,
+    /// `failed`). A call repeating the live failure answers it.
+    ///
+    /// # Errors
+    ///
+    /// Refused, writing nothing, while another failure is live with other fields, from a state
+    /// other than `sending` or `in_flight`, for a proof that does not name every prepared send
+    /// and bump, or a network fee other than our attempts' among the spenders; any other failure
+    /// stops the writer.
+    pub async fn failed(
+        &mut self,
+        id: u64,
+        proof: Vec<ProofAttempt>,
+        network_fee: u128,
+        now: UtcMicros,
+    ) -> Result<Position, WriterError> {
+        self.custody_call(now, |book, tx| book.fail(tx, id, &proof, network_fee))
+            .await
+    }
+
+    /// Writes `withdrawal_failure_reversed` for a live failure whose proof a reorg undid (record
+    /// format 2, section 5, `failure_reversed`). A call whose key a reversal holds answers it.
+    ///
+    /// # Errors
+    ///
+    /// Refused, writing nothing, for no live failure of that occurrence; any other failure stops
+    /// the writer.
+    pub async fn failure_reversed(
+        &mut self,
+        id: u64,
+        occurrence: u64,
+        now: UtcMicros,
+    ) -> Result<Position, WriterError> {
+        self.custody_call(now, |book, tx| book.unfail(tx, id, occurrence))
+            .await
     }
 
     /// Writes `deposit_removed` for a transfer whose block left the chain, reversing its live

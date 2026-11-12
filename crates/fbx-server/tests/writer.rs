@@ -15,12 +15,12 @@ use fbx_io::{JournalDb, SegmentStore, install};
 use fbx_journal::{
     AdjustReason, Asset, AssetLimits, AttemptKind, Block, Body, BroadcastResult, Chain, Checkpoint,
     Custody, CustodyBalance, CustodyEvent, Generation, Identity, Ledger, Limits, OperatorKey,
-    OperatorSignature, Position, Rail, Record, RecordFormat, SealedState, SkipReason,
-    SuspenseReason, UtcMicros, ledger_id, walk,
+    OperatorSignature, Position, ProofAttempt, QuarantineReason, Rail, Record, RecordFormat,
+    SealedState, SkipReason, Spender, SuspenseReason, UtcMicros, ledger_id, walk,
 };
 use fbx_server::{
-    AddressAsk, AttemptView, Landing, Request, Resume, SNAPSHOT_FORMAT, WithdrawalState, Writer,
-    WriterError,
+    AddressAsk, AttemptView, Disposed, Landing, Request, Resume, SNAPSHOT_FORMAT, Watch,
+    WithdrawalState, Writer, WriterError,
 };
 use fbx_test_db::Dropped;
 use rand::Rng;
@@ -34,6 +34,8 @@ const A: AccountId = AccountId::new(1);
 const B: AccountId = AccountId::new(2);
 const LEASE: Duration = Duration::from_secs(5);
 const PAST_LEASE: Duration = Duration::from_millis(5500);
+
+type Outcome = (bool, u64, u64, [u8; 32], Block, u128, bool);
 
 fn env(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| {
@@ -5600,7 +5602,7 @@ async fn an_attempt_is_prepared_broadcast_and_sent_and_a_restart_shows_it_in_wat
     );
     assert_eq!(writer.records().await.expect("records").len(), count);
     let writer = restarted(&w, writer).await;
-    let watched = writer.watch(BTC_RAIL);
+    let watched = writer.watch(BTC_RAIL).withdrawals;
     assert_eq!(watched.len(), 1);
     assert_eq!(
         (watched[0].id, watched[0].state),
@@ -5802,11 +5804,12 @@ async fn withdrawals_lists_a_rails_open_withdrawals_by_id_and_no_others() {
     assert_eq!(
         writer
             .watch(BTC_RAIL)
+            .withdrawals
             .iter()
             .map(|v| v.id)
             .collect::<Vec<_>>(),
-        vec![ids[2]],
-        "watch holds the attempted withdrawal alone"
+        ids,
+        "watch holds every withdrawal of the rail, the cancelled one too"
     );
 }
 
@@ -6485,4 +6488,657 @@ async fn with_two_live_paid_twice_records_a_reopening_completes_the_lower_attemp
         .await
         .expect("attempt 3's paid-twice record is still live");
     restarted(&w, writer).await;
+}
+
+/// A proof that each listed attempt is dead: spent by the spender with txid `byte` in block
+/// `height`.
+fn proof(attempts: &[u64], byte: u8, height: u64) -> Vec<ProofAttempt> {
+    attempts
+        .iter()
+        .map(|a| ProofAttempt {
+            attempt: *a,
+            spenders: vec![Spender {
+                block: block(height),
+                txid: [byte; 32],
+            }],
+        })
+        .collect()
+}
+
+async fn fail(
+    w: &mut Writer,
+    id: u64,
+    proof: Vec<ProofAttempt>,
+    network_fee: u128,
+) -> Result<Position, WriterError> {
+    w.failed(id, proof, network_fee, UtcMicros::new(T0 + 7_000))
+        .await
+}
+
+async fn unfail(w: &mut Writer, id: u64, occurrence: u64) -> Result<Position, WriterError> {
+    w.failure_reversed(id, occurrence, UtcMicros::new(T0 + 7_000))
+        .await
+}
+
+/// [`two_attempts`] with a third attempt, a cancel (txid 3, network fee 1,410) that spent the
+/// coins of both.
+async fn cancelled_attempts(w: &World) -> (Writer, u64) {
+    let (mut writer, id) = two_attempts(w).await;
+    prepare(&mut writer, attempt(id, 3, AttemptKind::Cancel, 3))
+        .await
+        .expect("a cancel");
+    (writer, id)
+}
+
+/// The failures [`a_failure_returns_the_hold_and_the_house_pays_its_network_fee_and_a_reversal_undoes_both`]
+/// refuses before its first, each writing nothing.
+async fn refuse_bad_failures(writer: &mut Writer, id: u64) {
+    let before = writer.records().await.expect("records").len();
+    let funds = writer.engine().funds(A);
+    for (name, result) in [
+        (
+            "a proof missing a prepared send or bump",
+            fail(writer, id, proof(&[1], 3, 215), 1_410).await,
+        ),
+        (
+            "a network_fee that is not our spenders'",
+            fail(writer, id, proof(&[1, 2], 3, 215), 0).await,
+        ),
+        (
+            "a network_fee counting a spender that is not ours",
+            fail(writer, id, proof(&[1, 2], 9, 215), 1_410).await,
+        ),
+    ] {
+        refused(name, result);
+    }
+    assert_eq!(
+        writer.records().await.expect("records").len(),
+        before,
+        "a refused failure writes nothing"
+    );
+    assert_eq!(writer.engine().funds(A), funds, "and moves no funds");
+}
+
+/// After [`a_failure_returns_the_hold_and_the_house_pays_its_network_fee_and_a_reversal_undoes_both`]'s
+/// first failure and `reversal`: a second failure is occurrence 2, the first reversal still
+/// answers its repeat while the second failure is live, and the second reverses too.
+async fn fail_and_reverse_again(writer: &mut Writer, id: u64, reversal: Position) {
+    let count = writer.records().await.expect("records").len();
+    fail(writer, id, proof(&[1, 2], 3, 217), 1_410)
+        .await
+        .expect("failed again");
+    let records = writer.records().await.expect("records");
+    assert_eq!(
+        new_records(&records, count)[0],
+        (
+            Some(A),
+            Body::Custody(CustodyEvent::WithdrawalFailed {
+                id,
+                occurrence: 2,
+                network_fee: 1_410,
+                proof: proof(&[1, 2], 3, 217),
+            })
+        ),
+        "the second failure is occurrence 2"
+    );
+    assert_eq!(
+        unfail(writer, id, 1)
+            .await
+            .expect("a repeat of the first reversal while the second failure is live"),
+        reversal
+    );
+    unfail(writer, id, 2)
+        .await
+        .expect("reversed again, occurrence 2");
+}
+
+#[tokio::test]
+async fn a_failure_returns_the_hold_and_the_house_pays_its_network_fee_and_a_reversal_undoes_both()
+{
+    let w = world().await;
+    let (mut writer, id) = cancelled_attempts(&w).await;
+    refuse_bad_failures(&mut writer, id).await;
+    let count = writer.records().await.expect("records").len();
+    let failure = fail(&mut writer, id, proof(&[1, 2], 3, 215), 1_410)
+        .await
+        .expect("both attempts dead, the cancel ours");
+    let records = writer.records().await.expect("records");
+    assert_eq!(
+        new_records(&records, count),
+        vec![
+            (
+                Some(A),
+                Body::Custody(CustodyEvent::WithdrawalFailed {
+                    id,
+                    occurrence: 1,
+                    network_fee: 1_410,
+                    proof: proof(&[1, 2], 3, 215),
+                })
+            ),
+            btc_balance(50_000, 0),
+            ledger_balance(Ledger::House, Asset::Btc, -1_410),
+        ],
+        "the hold returns and the BTC house pays the cancel's fee"
+    );
+    let count = writer.records().await.expect("records").len();
+    let state = (
+        writer.watch(BTC_RAIL),
+        writer.withdrawals(BTC_RAIL),
+        writer.engine().funds(A),
+    );
+    assert_eq!(
+        fail(&mut writer, id, proof(&[1, 2], 3, 215), 1_410)
+            .await
+            .expect("a repeat"),
+        failure
+    );
+    refused(
+        "another proof while the failure is live",
+        fail(&mut writer, id, proof(&[1, 2], 3, 216), 1_410).await,
+    );
+    refused(
+        "a completion of a failed withdrawal",
+        complete(&mut writer, id, 1, 1, 220).await,
+    );
+    assert_eq!(
+        writer.records().await.expect("records").len(),
+        count,
+        "a repeat and refusals write nothing"
+    );
+    assert_eq!(
+        (
+            writer.watch(BTC_RAIL),
+            writer.withdrawals(BTC_RAIL),
+            writer.engine().funds(A),
+        ),
+        state,
+        "and change nothing"
+    );
+    let reversal = unfail(&mut writer, id, 1)
+        .await
+        .expect("the spender's block left the chain");
+    let written = lines(&writer).await;
+    assert_eq!(
+        last_balance(&written, A, "BTC").0,
+        "20000",
+        "the hold is taken again"
+    );
+    assert_eq!(
+        last_balance(&written, ledger_id(Ledger::House, Asset::Btc), "BTC").0,
+        "0",
+        "the fee returns"
+    );
+    let count = writer.records().await.expect("records").len();
+    let state = (
+        writer.watch(BTC_RAIL),
+        writer.withdrawals(BTC_RAIL),
+        writer.engine().funds(A),
+    );
+    assert_eq!(
+        unfail(&mut writer, id, 1).await.expect("a repeat"),
+        reversal
+    );
+    refused("a reversal of no failure", unfail(&mut writer, id, 2).await);
+    assert_eq!(
+        writer.records().await.expect("records").len(),
+        count,
+        "a repeated reversal and a refused one write nothing"
+    );
+    assert_eq!(
+        (
+            writer.watch(BTC_RAIL),
+            writer.withdrawals(BTC_RAIL),
+            writer.engine().funds(A),
+        ),
+        state,
+        "and change nothing"
+    );
+    fail_and_reverse_again(&mut writer, id, reversal).await;
+    restarted(&w, writer).await;
+}
+
+#[tokio::test]
+async fn a_failure_pays_the_accounts_debt_first_and_its_reversal_takes_the_hold_into_debt() {
+    let w = world().await;
+    let (mut writer, id) = cancelled_attempts(&w).await;
+    remove(&mut writer, &btc(ADDRESS_A, 50_000, 1), 1)
+        .await
+        .expect("the credit is removed, 20,000 free and 30,000 into debt");
+    assert_eq!(
+        last_balance(&lines(&writer).await, A, "BTC").0,
+        "-30000",
+        "the debt"
+    );
+    let count = writer.records().await.expect("records").len();
+    fail(&mut writer, id, proof(&[1, 2], 3, 215), 1_410)
+        .await
+        .expect("both attempts dead");
+    let records = writer.records().await.expect("records");
+    assert_eq!(
+        new_records(&records, count)[1..],
+        [
+            btc_balance(0, 0),
+            ledger_balance(Ledger::House, Asset::Btc, -1_410),
+        ],
+        "the returned hold pays the debt"
+    );
+    unfail(&mut writer, id, 1)
+        .await
+        .expect("the spender's block left the chain");
+    assert_eq!(
+        last_balance(&lines(&writer).await, A, "BTC").0,
+        "-30000",
+        "the hold is taken again, into debt"
+    );
+    let frozen = withdraw(&mut writer, A, 1, 2, T0 + 3_000)
+        .await
+        .expect_err("frozen by the debt");
+    assert!(frozen.is_refused(), "{frozen:?}");
+    restarted(&w, writer).await;
+}
+
+#[tokio::test]
+async fn a_failure_spent_by_two_of_our_cancels_charges_both_their_fees() {
+    let w = world().await;
+    let (mut writer, id) = cancelled_attempts(&w).await;
+    send(&mut writer, id, 3, 3)
+        .await
+        .expect("the first cancel sent");
+    prepare(&mut writer, attempt(id, 4, AttemptKind::Cancel, 4))
+        .await
+        .expect("a second cancel");
+    let both = |height| {
+        vec![
+            ProofAttempt {
+                attempt: 1,
+                spenders: vec![Spender {
+                    block: block(height),
+                    txid: [3; 32],
+                }],
+            },
+            ProofAttempt {
+                attempt: 2,
+                spenders: vec![Spender {
+                    block: block(height),
+                    txid: [4; 32],
+                }],
+            },
+        ]
+    };
+    refused(
+        "one cancel's fee where two of ours spent",
+        fail(&mut writer, id, both(215), 1_410).await,
+    );
+    fail(&mut writer, id, both(215), 2_820)
+        .await
+        .expect("both cancels' fees");
+    assert_eq!(
+        last_balance(
+            &lines(&writer).await,
+            ledger_id(Ledger::House, Asset::Btc),
+            "BTC"
+        )
+        .0,
+        "-2820"
+    );
+    restarted(&w, writer).await;
+}
+
+#[tokio::test]
+async fn a_usdt_failure_charges_the_eth_house_and_its_reversal_returns_the_fee() {
+    let w = world().await;
+    let mut writer = usdt_writer(&w).await;
+    credit(&mut writer, USDT_RAIL, usdt(5_000_000, 1), block(301))
+        .await
+        .expect("USDT");
+    let id = writer
+        .request_withdrawal(
+            A,
+            USDT_RAIL,
+            USDT_TO.to_owned(),
+            1_000_000,
+            1,
+            UtcMicros::new(T0 + 3_000),
+        )
+        .await
+        .expect("a request")
+        .seq();
+    prepare(&mut writer, attempt(id, 1, AttemptKind::Send, 1))
+        .await
+        .expect("attempt 1");
+    send(&mut writer, id, 1, 1).await.expect("sent");
+    prepare(&mut writer, attempt(id, 2, AttemptKind::Cancel, 2))
+        .await
+        .expect("a cancel");
+    fail(&mut writer, id, proof(&[1], 2, 320), 1_410)
+        .await
+        .expect("the send is dead, spent by our cancel");
+    let written = lines(&writer).await;
+    assert_eq!(
+        last_balance(&written, ledger_id(Ledger::House, Asset::Eth), "ETH").0,
+        "-1410",
+        "gas on an ethereum rail is ETH"
+    );
+    assert_eq!(
+        last_balance(&written, A, "USDT").0,
+        "5000000",
+        "the hold returns"
+    );
+    unfail(&mut writer, id, 1)
+        .await
+        .expect("the spender's block left the chain");
+    let written = lines(&writer).await;
+    assert_eq!(
+        last_balance(&written, ledger_id(Ledger::House, Asset::Eth), "ETH").0,
+        "0",
+        "the fee returns to the ETH house"
+    );
+    assert_eq!(last_balance(&written, A, "USDT").0, "4000000");
+    restarted(&w, writer).await;
+}
+
+#[tokio::test]
+async fn a_failure_whose_spenders_are_none_of_ours_has_no_network_fee() {
+    let w = world().await;
+    let (mut writer, id) = two_attempts(&w).await;
+    refused(
+        "a fee of 1 with no spender ours",
+        fail(&mut writer, id, proof(&[1, 2], 9, 215), 1).await,
+    );
+    fail(&mut writer, id, proof(&[1, 2], 9, 215), 0)
+        .await
+        .expect("the coins went elsewhere");
+    assert_eq!(last_balance(&lines(&writer).await, A, "BTC").0, "50000");
+    let requested = withdraw(&mut writer, A, 30_000, 2, T0 + 3_000)
+        .await
+        .expect("a second request")
+        .seq();
+    refused(
+        "a failure of a withdrawal still requested",
+        fail(&mut writer, requested, Vec::new(), 0).await,
+    );
+    restarted(&w, writer).await;
+}
+
+#[tokio::test]
+async fn a_forged_failure_record_is_refused_on_replay_at_its_own_record() {
+    for name in [
+        "a failure whose network_fee is not its spenders'",
+        "a failure whose proof misses an attempt",
+    ] {
+        let w = world().await;
+        let (writer, id) = cancelled_attempts(&w).await;
+        let (attempts, network_fee) = if name.contains("misses") {
+            (vec![1], 1_410)
+        } else {
+            (vec![1, 2], 0)
+        };
+        let forged = vec![(
+            Some(A),
+            Body::Custody(CustodyEvent::WithdrawalFailed {
+                id,
+                occurrence: 1,
+                network_fee,
+                proof: proof(&attempts, 3, 215),
+            }),
+        )];
+        let head = writer.head();
+        drop(writer);
+        tokio::time::sleep(PAST_LEASE).await;
+        w.forge_in(RecordFormat::Two, forged).await;
+        tokio::time::sleep(PAST_LEASE).await;
+        let refused = w
+            .start_format_2_with("b", signed_custody(deposit_rails()))
+            .await
+            .expect_err(name);
+        let at = Position::new(head.generation(), head.seq() + 1);
+        assert!(
+            refused.is_replay() && refused.to_string().starts_with(&format!("replay at {at}:")),
+            "{name}: {refused}"
+        );
+    }
+}
+
+/// Three BTC withdrawals of 30,000 by A, each with a send (txid 1) and a bump (txid 2) sent.
+async fn three_withdrawals(writer: &mut Writer) -> Vec<u64> {
+    let mut ids = Vec::new();
+    for client_id in 1..=3 {
+        let id = withdraw(writer, A, 30_000, client_id, T0 + 3_000)
+            .await
+            .expect("a request")
+            .seq();
+        for (n, kind) in [(1, AttemptKind::Send), (2, AttemptKind::Bump)] {
+            let byte = u8::try_from(n).expect("a byte");
+            prepare(writer, attempt(id, n, kind, byte))
+                .await
+                .expect("an attempt");
+            send(writer, id, n, byte).await.expect("sent");
+        }
+        ids.push(id);
+    }
+    ids
+}
+
+/// The dispositions, outcomes and failures of [`watch_returns_every_disposition_and_withdrawal_of_the_rail_with_its_liveness`].
+async fn watched_journal(writer: &mut Writer) -> Vec<u64> {
+    let removed = btc(ADDRESS_A, 10_000, 2);
+    credit(writer, BTC_RAIL, removed.clone(), block(201))
+        .await
+        .expect("a credit");
+    remove(writer, &removed, 1).await.expect("removed");
+    let twice = btc(ADDRESS_A, 10_000, 4);
+    credit(writer, BTC_RAIL, twice.clone(), block(202))
+        .await
+        .expect("a credit");
+    remove(writer, &twice, 1).await.expect("removed");
+    credit(writer, BTC_RAIL, twice, block(203))
+        .await
+        .expect("journaled again");
+    credit(writer, BTC_RAIL, btc(ADDRESS_A, 10_000, 3), block(204))
+        .await
+        .expect("a lower txid journaled later");
+    for (identity, name) in [
+        (btc(ADDRESS_A, 9_999, 5), "below the minimum"),
+        (btc(NOBODY, 70_000, 6), "to no account"),
+        (btc(HOUSE_BTC, 2_000_000, 7), "the house's"),
+        (btc(ADDRESS_A, 2_100_000_000_000_001, 8), "over the ceiling"),
+    ] {
+        credit(writer, BTC_RAIL, identity, block(205))
+            .await
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
+    writer.request_address(A, USDT_RAIL).expect("asked");
+    writer
+        .address(
+            A,
+            USDT_RAIL,
+            USDT_ADDRESS_A.to_owned(),
+            UtcMicros::new(T0 + 2_000),
+        )
+        .await
+        .expect("bound");
+    credit(writer, USDT_RAIL, usdt(5_000_000, 7), block(301))
+        .await
+        .expect("another rail's credit");
+    writer
+        .request_withdrawal(
+            A,
+            USDT_RAIL,
+            USDT_TO.to_owned(),
+            1_000_000,
+            4,
+            UtcMicros::new(T0 + 3_000),
+        )
+        .await
+        .expect("another rail's withdrawal");
+    let ids = three_withdrawals(writer).await;
+    complete(writer, ids[0], 1, 1, 210).await.expect("final");
+    pay_twice(writer, ids[0], 2, 2, 211)
+        .await
+        .expect("paid twice");
+    unpay(writer, ids[0], 2, 1).await.expect("reversed");
+    reopen(writer, ids[0], 1, 1).await.expect("reopened");
+    complete(writer, ids[0], 1, 1, 212)
+        .await
+        .expect("final again");
+    complete(writer, ids[1], 1, 1, 213).await.expect("final");
+    pay_twice(writer, ids[1], 2, 2, 214)
+        .await
+        .expect("paid twice");
+    prepare(writer, attempt(ids[2], 3, AttemptKind::Cancel, 3))
+        .await
+        .expect("a cancel");
+    fail(writer, ids[2], proof(&[1, 2], 3, 215), 1_410)
+        .await
+        .expect("failed");
+    unfail(writer, ids[2], 1).await.expect("reversed");
+    fail(writer, ids[2], proof(&[1, 2], 3, 216), 1_410)
+        .await
+        .expect("failed again");
+    ids
+}
+
+/// The dispositions [`watched_journal`] leaves on the BTC rail, in journal order.
+fn watched_dispositions() -> Vec<(Identity, u64, Disposed, Block, bool)> {
+    vec![
+        (
+            btc(ADDRESS_A, 200_000, 1),
+            1,
+            Disposed::Credited,
+            block(201),
+            true,
+        ),
+        (
+            btc(ADDRESS_A, 10_000, 2),
+            1,
+            Disposed::Credited,
+            block(201),
+            false,
+        ),
+        (
+            btc(ADDRESS_A, 10_000, 4),
+            2,
+            Disposed::Credited,
+            block(203),
+            true,
+        ),
+        (
+            btc(ADDRESS_A, 10_000, 3),
+            1,
+            Disposed::Credited,
+            block(204),
+            true,
+        ),
+        (
+            btc(ADDRESS_A, 9_999, 5),
+            1,
+            Disposed::Suspense(SuspenseReason::BelowMinimum),
+            block(205),
+            true,
+        ),
+        (
+            btc(NOBODY, 70_000, 6),
+            1,
+            Disposed::Suspense(SuspenseReason::UnassignedAddress),
+            block(205),
+            true,
+        ),
+        (
+            btc(HOUSE_BTC, 2_000_000, 7),
+            1,
+            Disposed::House,
+            block(205),
+            true,
+        ),
+        (
+            btc(ADDRESS_A, 2_100_000_000_000_001, 8),
+            1,
+            Disposed::Quarantined(QuarantineReason::OverCeiling),
+            block(205),
+            true,
+        ),
+    ]
+}
+
+/// Each watched disposition as (txid's first byte, occurrence, kind, height, live).
+fn disposition_rows(watch: &Watch) -> Vec<(Identity, u64, Disposed, Block, bool)> {
+    watch
+        .dispositions
+        .iter()
+        .map(|d| (d.identity.clone(), d.occurrence, d.kind, d.block, d.live))
+        .collect()
+}
+
+/// Each watched withdrawal's outcomes as [`Outcome`] rows.
+fn outcome_rows(watch: &Watch) -> Vec<Vec<Outcome>> {
+    watch
+        .withdrawals
+        .iter()
+        .map(|v| {
+            v.outcomes
+                .iter()
+                .map(|o| {
+                    (
+                        o.paid_twice,
+                        o.attempt,
+                        o.occurrence,
+                        o.txid,
+                        o.block,
+                        o.network_fee,
+                        o.live,
+                    )
+                })
+                .collect()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn watch_returns_every_disposition_and_withdrawal_of_the_rail_with_its_liveness() {
+    let w = world().await;
+    let mut writer = funded_writer(&w, 200_000).await;
+    let ids = watched_journal(&mut writer).await;
+    let watched = writer.watch(BTC_RAIL);
+    let dispositions = disposition_rows(&watched);
+    assert_eq!(
+        dispositions,
+        watched_dispositions(),
+        "the latest occurrence of each transfer in journal order, removed ones too, and no other rail's"
+    );
+    let outcomes = outcome_rows(&watched);
+    assert_eq!(
+        outcomes,
+        vec![
+            vec![
+                (false, 1, 1, [1; 32], block(210), 1_410, false),
+                (false, 1, 2, [1; 32], block(212), 1_410, true),
+                (true, 2, 1, [2; 32], block(211), 1_410, false),
+            ],
+            vec![
+                (false, 1, 1, [1; 32], block(213), 1_410, true),
+                (true, 2, 1, [2; 32], block(214), 1_410, true)
+            ],
+            vec![],
+        ],
+        "completions and paid-twice records with their liveness, an older live completion beside a newer paid-twice"
+    );
+    let failures: Vec<(u64, Vec<ProofAttempt>, bool)> = watched.withdrawals[2]
+        .failures
+        .iter()
+        .map(|f| (f.occurrence, f.proof.clone(), f.live))
+        .collect();
+    assert_eq!(
+        failures,
+        vec![
+            (1, proof(&[1, 2], 3, 215), false),
+            (2, proof(&[1, 2], 3, 216), true)
+        ]
+    );
+    assert_eq!(
+        watched.withdrawals.iter().map(|v| v.id).collect::<Vec<_>>(),
+        ids,
+        "no other rail's withdrawal"
+    );
+    let writer = restarted(&w, writer).await;
+    assert_eq!(writer.watch(BTC_RAIL), watched, "the same after a restart");
 }
