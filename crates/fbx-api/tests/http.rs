@@ -4489,6 +4489,7 @@ async fn markets_publishes_the_limits_in_force_and_next_under_ccxts_keys() {
 async fn markets_never_shows_a_change_the_archive_has_not_taken() {
     let p = parts().await;
     let mut writer = format_2_writer(&p).await;
+    writer.archive().await.expect("the launch is archived");
     writer
         .change_limits(lowered_change(), now_micros())
         .await
