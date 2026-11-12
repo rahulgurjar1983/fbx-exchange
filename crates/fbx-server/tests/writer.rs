@@ -8354,14 +8354,14 @@ async fn a_shortage_pauses_the_assets_credits_and_attempts_until_a_reconciliatio
         .expect("a request")
         .seq();
     reconciled(&mut writer, 100_005).await;
-    credit(&mut writer, BTC_RAIL, btc(ADDRESS_A, 1_000, 2), block(202))
+    credit(&mut writer, BTC_RAIL, btc(ADDRESS_A, 20_000, 2), block(202))
         .await
         .expect("a surplus pauses nothing");
-    reconciled(&mut writer, 100_999).await;
+    reconciled(&mut writer, 119_999).await;
     let mut writer = restarted(&w, writer).await;
     refused(
         "a credit on a paused asset's rail",
-        credit(&mut writer, BTC_RAIL, btc(ADDRESS_A, 1_000, 3), block(203)).await,
+        credit(&mut writer, BTC_RAIL, btc(ADDRESS_A, 20_000, 3), block(203)).await,
     );
     refused(
         "an attempt on a paused asset's rail",
@@ -8374,7 +8374,7 @@ async fn a_shortage_pauses_the_assets_credits_and_attempts_until_a_reconciliatio
         new_records(&writer.records().await.expect("records"), 0)
             .last()
             .cloned(),
-        Some(btc_balance(41_000, 60_000)),
+        Some(btc_balance(60_000, 60_000)),
         "its hold is booked"
     );
     adjust(
@@ -8385,10 +8385,10 @@ async fn a_shortage_pauses_the_assets_credits_and_attempts_until_a_reconciliatio
     .expect("an adjustment");
     refused(
         "a house_adjusted alone lifts nothing",
-        credit(&mut writer, BTC_RAIL, btc(ADDRESS_A, 1_000, 3), block(203)).await,
+        credit(&mut writer, BTC_RAIL, btc(ADDRESS_A, 20_000, 3), block(203)).await,
     );
-    reconciled(&mut writer, 101_001).await;
-    credit(&mut writer, BTC_RAIL, btc(ADDRESS_A, 1_000, 3), block(203))
+    reconciled(&mut writer, 120_001).await;
+    credit(&mut writer, BTC_RAIL, btc(ADDRESS_A, 20_000, 3), block(203))
         .await
         .expect("a reconciliation of 0 lifts the pause");
     prepare(&mut writer, attempt(id, 1, AttemptKind::Send, 1))
@@ -8397,10 +8397,10 @@ async fn a_shortage_pauses_the_assets_credits_and_attempts_until_a_reconciliatio
     reconciled(&mut writer, 0).await;
     refused(
         "paused again",
-        credit(&mut writer, BTC_RAIL, btc(ADDRESS_A, 1_000, 4), block(204)).await,
+        credit(&mut writer, BTC_RAIL, btc(ADDRESS_A, 20_000, 4), block(204)).await,
     );
     reconciled(&mut writer, 200_000).await;
-    credit(&mut writer, BTC_RAIL, btc(ADDRESS_A, 1_000, 4), block(204))
+    credit(&mut writer, BTC_RAIL, btc(ADDRESS_A, 20_000, 4), block(204))
         .await
         .expect("a surplus lifts the pause");
     restarted(&w, writer).await;
