@@ -4484,3 +4484,26 @@ async fn markets_publishes_the_limits_in_force_and_next_under_ccxts_keys() {
     );
     assert_eq!(v["limits_next"], Value::Null);
 }
+
+#[tokio::test]
+async fn markets_never_shows_a_change_the_archive_has_not_taken() {
+    let p = parts().await;
+    let mut writer = format_2_writer(&p).await;
+    writer
+        .change_limits(lowered_change(), now_micros())
+        .await
+        .expect("the change");
+    p.cut.hold(true);
+    let healthy = Arc::new(SystemClock::with_health(HEALTHY));
+    let s = Box::pin(serve_writer(p, healthy, config(), writer)).await;
+    let (status, body) = s
+        .http
+        .send(s.addr, "GET", "/v1/markets", &[], Vec::new())
+        .await;
+    let v: Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(
+        (status, v["code"].clone()),
+        (503, json!("records_unavailable")),
+        "a change the archive has not taken is never shown: {v}"
+    );
+}

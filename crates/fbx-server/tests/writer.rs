@@ -155,21 +155,29 @@ impl World {
     }
 
     async fn forge_seal(&self, book: &str) {
+        self.forge_seal_as(book, RecordFormat::One, 1, T0 + 60_000_000)
+            .await;
+    }
+
+    async fn forge_seal_as(
+        &self,
+        book: &str,
+        format: RecordFormat,
+        rule_version: u32,
+        scheduled: u64,
+    ) {
         let mut db = JournalDb::connect(&self.writer_url, "forger", LEASE)
             .await
             .expect("the lease is free");
-        let mut chain = Chain::resume(
-            db.tail().await.expect("tail").expect("a journal"),
-            RecordFormat::One,
-        );
+        let mut chain = Chain::resume(db.tail().await.expect("tail").expect("a journal"), format);
         let head = chain.head().position;
         let batch = Position::new(head.generation(), head.seq().saturating_add(1));
-        let scheduled = UtcMicros::new(T0 + 60_000_000);
+        let scheduled = UtcMicros::new(scheduled);
         let commitment = SealedState {
             book,
             batch,
             scheduled,
-            rule_version: 1,
+            rule_version,
             reference: None,
             rotation: &Rotation::new(),
             orders: &[],
@@ -182,7 +190,7 @@ impl World {
                 None,
                 Body::Seal {
                     scheduled,
-                    rule_version: 1,
+                    rule_version,
                     reference: None,
                     commitment,
                 },
@@ -7706,37 +7714,71 @@ async fn a_recovery_keeps_the_market_limits_in_force_and_next() {
     );
 }
 
+fn forged_order(reason: Option<Reject>, price: u64, lots: u64) -> Body {
+    let (client_id, side, tif, reference) = (90, Side::Sell, TimeInForce::GoodTillCancelled, REF);
+    let (price, lots) = (Price::new(price), Lots::new(lots));
+    match reason {
+        None => Body::OrderAccepted {
+            client_id,
+            side,
+            price,
+            lots,
+            tif,
+            reference,
+        },
+        Some(reason) => Body::OrderRejected {
+            client_id,
+            side,
+            price,
+            lots,
+            tif,
+            reference,
+            reason,
+        },
+    }
+}
+
+#[tokio::test]
+async fn replay_takes_a_whole_accepted_sell_within_max_lots_and_refuses_one_past_it() {
+    let sell_of = |lots: u64| {
+        let reserved = u128::from(lots) * 10_000;
+        vec![
+            (Some(A), forged_order(None, 10_000_000, lots)),
+            (
+                Some(A),
+                Body::CustodyBalance(CustodyBalance {
+                    asset: Asset::Btc,
+                    available: 300_000_000 - i128::try_from(reserved).expect("small"),
+                    held: 0,
+                    reserved,
+                    book: true,
+                }),
+            ),
+        ]
+    };
+    for (lots, taken) in [(10_000, true), (10_001, false)] {
+        let w = world().await;
+        let writer = market_writer(&w).await;
+        drop(writer);
+        tokio::time::sleep(PAST_LEASE).await;
+        w.forge_in(RecordFormat::Two, sell_of(lots)).await;
+        tokio::time::sleep(PAST_LEASE).await;
+        let started = w
+            .start_format_2_with("b", signed_custody(deposit_rails()))
+            .await;
+        assert_eq!(
+            started.is_ok(),
+            taken,
+            "a whole accepted sell of {lots} lots, with its balance: {:?}",
+            started.err()
+        );
+    }
+}
+
 #[tokio::test]
 async fn replay_refuses_order_records_the_market_limits_contradict() {
-    let order = |reason: Option<Reject>, price: u64, lots: u64| {
-        let (client_id, side, tif, reference) =
-            (90, Side::Sell, TimeInForce::GoodTillCancelled, REF);
-        let (price, lots) = (Price::new(price), Lots::new(lots));
-        match reason {
-            None => Body::OrderAccepted {
-                client_id,
-                side,
-                price,
-                lots,
-                tif,
-                reference,
-            },
-            Some(reason) => Body::OrderRejected {
-                client_id,
-                side,
-                price,
-                lots,
-                tif,
-                reference,
-                reason,
-            },
-        }
-    };
+    let order = forged_order;
     for (name, body) in [
-        (
-            "an order_accepted above max_lots",
-            order(None, 10_000_000, 10_001),
-        ),
         (
             "a too_large that fits",
             order(Some(Reject::TooLarge), 10_000_000, 10),
@@ -7798,6 +7840,95 @@ async fn replay_refuses_order_records_the_market_limits_contradict() {
         assert!(
             refused.is_replay() && refused.to_string().starts_with(&format!("replay at {at}:")),
             "{reason:?}: {refused}"
+        );
+    }
+}
+
+async fn starts_after_a_forged_seal(
+    w: &World,
+    format: RecordFormat,
+    rule_version: u32,
+    holder: &str,
+) -> bool {
+    tokio::time::sleep(PAST_LEASE).await;
+    w.forge_seal_as("BTC-USDT", format, rule_version, T0 + 3_600_000_000)
+        .await;
+    tokio::time::sleep(PAST_LEASE).await;
+    match format {
+        RecordFormat::One => {
+            let db = JournalDb::connect(&w.writer_url, holder, LEASE)
+                .await
+                .expect("the lease is free");
+            Writer::start(
+                db,
+                w.store.clone(),
+                G1,
+                UtcMicros::new(T0),
+                TEST_CLOCK_ERROR_NS,
+            )
+            .await
+            .is_ok()
+        }
+        RecordFormat::Two => w
+            .start_format_2_with(holder, signed_custody(regtest()))
+            .await
+            .is_ok(),
+    }
+}
+
+#[tokio::test]
+async fn replay_refuses_a_seal_naming_another_version_than_its_batchs() {
+    for (version, taken) in [(1, true), (2, false)] {
+        let w = world().await;
+        drop(w.start("a").await);
+        assert_eq!(
+            starts_after_a_forged_seal(&w, RecordFormat::One, version, "b").await,
+            taken,
+            "a format-1 seal naming {version}"
+        );
+    }
+    for (version, taken) in [(1, true), (2, false)] {
+        let w = world().await;
+        drop(w.start("a").await);
+        tokio::time::sleep(PAST_LEASE).await;
+        drop(
+            w.start_format_2_with("b", signed_custody(regtest()))
+                .await
+                .expect("the upgrade"),
+        );
+        assert_eq!(
+            starts_after_a_forged_seal(&w, RecordFormat::Two, version, "c").await,
+            taken,
+            "the first seal after an upgrade naming {version}"
+        );
+    }
+    for (version, taken) in [(2, true), (1, false)] {
+        let w = world().await;
+        drop(w.start("a").await);
+        tokio::time::sleep(PAST_LEASE).await;
+        let mut upgraded = w
+            .start_format_2_with("b", signed_custody(regtest()))
+            .await
+            .expect("the upgrade");
+        next_batch(&mut upgraded, 1).await;
+        drop(upgraded);
+        assert_eq!(
+            starts_after_a_forged_seal(&w, RecordFormat::Two, version, "c").await,
+            taken,
+            "a later seal after an upgrade naming {version}"
+        );
+    }
+    for (version, taken) in [(2, true), (1, false)] {
+        let w = world().await;
+        drop(
+            w.start_format_2_with("a", signed_custody(regtest()))
+                .await
+                .expect("a format-2 launch"),
+        );
+        assert_eq!(
+            starts_after_a_forged_seal(&w, RecordFormat::Two, version, "b").await,
+            taken,
+            "a format-2 launch's seal naming {version}"
         );
     }
 }
