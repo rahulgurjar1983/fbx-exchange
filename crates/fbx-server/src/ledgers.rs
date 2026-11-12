@@ -558,8 +558,8 @@ impl Ledgers {
     /// whose free funds in the rail's asset are `available` (section 4): a `client_id` the
     /// journal can hold, the journal's rail of a user asset, an account that owes nothing, an
     /// amount from the rail's minimum to `available`, and the day's sum of the account's
-    /// requests, cancelled ones included, within the asset's `day` in force. Returns the asset;
-    /// changes nothing.
+    /// requests, cancelled ones included, within the asset's `day` in force; and its completion
+    /// keeping G within [`ADMIT`] (section 3, "Gross flow"). Returns the asset; changes nothing.
     pub(crate) fn request_check(
         &self,
         account: AccountId,
@@ -587,6 +587,7 @@ impl Ledgers {
         if amount > available {
             return Err(WriterError::refused("above the account's available"));
         }
+        self.admit(asset, amount)?;
         let limit = self.limits.get(asset).day.unwrap_or(0);
         let sum = self
             .daily

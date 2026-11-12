@@ -310,8 +310,9 @@ fn custody_again(
     }
 }
 
-/// Writes a withdrawal record again through the writer's call for it; a record the call
-/// answers with an earlier one, a repeat, is a second record of its key and refused.
+/// Writes a withdrawal record again through the writer's call for it; a second record of a
+/// key, which the call answers with the first and so writes nothing for, is refused as a record
+/// the writer did not write.
 fn withdrawal_again(
     book: &mut Book,
     tx: &mut Tx,
@@ -324,43 +325,23 @@ fn withdrawal_again(
             rail,
             to,
             amount,
-            fee,
             client_id,
+            ..
         } => {
             let account = r.account.ok_or_else(|| {
                 WriterError::replay(r.position, "a withdrawal_requested of no account")
             })?;
-            if *fee != 0 {
-                return Err(WriterError::replay(
-                    r.position,
-                    "a withdrawal fee other than 0",
-                ));
-            }
-            let first = book
-                .request_withdrawal(tx, account, rail, to, *amount, *client_id)
-                .map_err(again)?;
-            if first == r.position {
-                Ok(())
-            } else {
-                Err(WriterError::replay(
-                    r.position,
-                    "a second withdrawal_requested of the account's client_id",
-                ))
-            }
+            book.request_withdrawal(tx, account, rail, to, *amount, *client_id)
+                .map(|_| ())
+                .map_err(again)
         }
         CustodyEvent::WithdrawalCancelled { id } => {
             let account = r.account.ok_or_else(|| {
                 WriterError::replay(r.position, "a withdrawal_cancelled of no account")
             })?;
-            let first = book.cancel_withdrawal(tx, account, *id).map_err(again)?;
-            if first == r.position {
-                Ok(())
-            } else {
-                Err(WriterError::replay(
-                    r.position,
-                    "a second withdrawal_cancelled of the withdrawal",
-                ))
-            }
+            book.cancel_withdrawal(tx, account, *id)
+                .map(|_| ())
+                .map_err(again)
         }
         _ => Err(WriterError::unexpected("not a withdrawal record")),
     }
