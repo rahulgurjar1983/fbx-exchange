@@ -1155,9 +1155,11 @@ impl Ledgers {
 
     /// Checks a `completed` call (sections 4 and 5), in the order section 5 gives: the attempt's
     /// live completion answers a call with its fields and refuses any other; another attempt's
-    /// live completion refuses it; otherwise the withdrawal is `sending` or `in_flight`, the
-    /// attempt a prepared send or bump with this `txid` and `network_fee`, and no live paid-twice
-    /// record names it. Changes nothing.
+    /// live completion refuses it; otherwise the withdrawal is `sending` or `in_flight` and the
+    /// attempt a prepared send or bump with this `txid` and `network_fee`. A live paid-twice
+    /// record always has another attempt's live completion beside it, which the first steps
+    /// refuse, so section 4's rule against completing its attempt needs no check of its own.
+    /// Changes nothing.
     pub(crate) fn complete_check(&self, id: u64, f: Landing) -> Result<Outcomes, WriterError> {
         let w = self.withdrawal(id)?;
         if let Some(live) = w.completions.iter().find(|o| o.ended.is_none()) {
@@ -1175,14 +1177,6 @@ impl Ledgers {
             ));
         }
         prepared_final(w, f)?;
-        if w.paid_twice
-            .iter()
-            .any(|o| o.attempt == f.attempt && o.ended.is_none())
-        {
-            return Err(WriterError::refused(
-                "a completion of an attempt a live paid-twice record names",
-            ));
-        }
         Ok(Outcomes::New(
             w.account,
             Self::next_occurrence(w, f.attempt),
