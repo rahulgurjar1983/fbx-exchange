@@ -184,7 +184,7 @@ fn the_published_limits_change_verifies_and_one_over_another_map_does_not() {
         unreachable!("matched above")
     };
     let other = CustodyEvent::LimitsChanged {
-        limits: Limits::certification(),
+        limits: Box::new(Limits::certification()),
         nonce,
         operators,
     };
@@ -200,7 +200,7 @@ fn a_signature_under_one_kinds_tag_never_verifies_as_the_other() {
         unreachable!("matched above")
     };
     CustodyEvent::LimitsChanged {
-        limits,
+        limits: limits.clone(),
         nonce,
         operators: signed_over(&message),
     }

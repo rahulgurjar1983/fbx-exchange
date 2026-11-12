@@ -4382,7 +4382,7 @@ fn limits_signed_by(keys: &[SigningKey; 2], limits: Limits, nonce: u128) -> Cust
         signature: [0; 64],
     };
     let message = CustodyEvent::LimitsChanged {
-        limits,
+        limits: Box::new(limits),
         nonce,
         operators: [blank; 2],
     }
@@ -4394,7 +4394,7 @@ fn limits_signed_by(keys: &[SigningKey; 2], limits: Limits, nonce: u128) -> Cust
     });
     signatures.sort_by_key(|s| s.operator);
     CustodyEvent::LimitsChanged {
-        limits,
+        limits: Box::new(limits),
         nonce,
         operators: signatures,
     }
@@ -4536,7 +4536,7 @@ fn signed_over_the_house_tag(limits: Limits, nonce: u128) -> CustodyEvent {
     });
     signatures.sort_by_key(|s| s.operator);
     CustodyEvent::LimitsChanged {
-        limits,
+        limits: Box::new(limits),
         nonce,
         operators: signatures,
     }
@@ -4553,7 +4553,7 @@ async fn a_limits_change_needs_both_keys_a_fresh_nonce_of_either_signed_kind_and
         CustodyEvent::LimitsChanged {
             nonce, operators, ..
         } => CustodyEvent::LimitsChanged {
-            limits: usdt_limits(MILLION_USDT, 1),
+            limits: Box::new(usdt_limits(MILLION_USDT, 1)),
             nonce,
             operators,
         },
