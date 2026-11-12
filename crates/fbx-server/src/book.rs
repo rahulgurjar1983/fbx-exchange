@@ -7,8 +7,8 @@ use fbx_core::engine::{
 use fbx_core::{AccountId, BatchId, OrderId, Outcome, Price, Seq, Side, curves};
 use fbx_journal::{
     Asset, BOOK, Block, Body, BroadcastResult, Chain, Commitment, Credit, Custody, CustodyBalance,
-    CustodyEvent, Identity, Ledger, OperatorKey, Position, Record, RecordFormat, RecordedOutcome,
-    SealedOrder, SealedState, SkipReason, UtcMicros, ledger_id, ledger_of,
+    CustodyEvent, Identity, Ledger, OperatorKey, Position, ProofAttempt, Record, RecordFormat,
+    RecordedOutcome, SealedOrder, SealedState, SkipReason, UtcMicros, ledger_id, ledger_of,
 };
 
 use crate::error::WriterError;
@@ -347,7 +347,7 @@ impl Book {
             .ledgers
             .as_mut()
             .ok_or_else(|| WriterError::unexpected("no custody state"))?;
-        ledgers.dispose(identity, kind, occurrence, block, position)?;
+        ledgers.dispose(rail, identity, kind, occurrence, block, position)?;
         match kind {
             Kind::Suspense(_, asset) => {
                 tx.push(
@@ -901,6 +901,84 @@ impl Book {
             _ => self.engine.credit_usdt(account, settles.amount),
         }
         .map_err(|r| WriterError::unexpected(format!("a reversal the engine refused: {r:?}")))?;
+        self.balances(&before, tx, false)?;
+        self.house_block(tx, settles)?;
+        Ok(position)
+    }
+
+    /// Writes `withdrawal_failed`: every attempt of the withdrawal is dead, so the hold returns to
+    /// the account (paying any debt first) and the fee coin's house pays the network fee of our
+    /// attempts among the spenders (record format 2, sections 4 and 5); a repeat answers the live
+    /// failure. A refusal changes nothing.
+    pub(crate) fn fail(
+        &mut self,
+        tx: &mut Tx,
+        id: u64,
+        proof: &[ProofAttempt],
+        network_fee: u128,
+    ) -> Result<Position, WriterError> {
+        let (account, occurrence) = match self.custody()?.fail_check(id, proof, network_fee)? {
+            Outcomes::Repeat(first) => return Ok(first),
+            Outcomes::New(account, occurrence) => (account, occurrence),
+        };
+        let position = tx
+            .push(
+                Some(account),
+                Body::Custody(CustodyEvent::WithdrawalFailed {
+                    id,
+                    occurrence,
+                    network_fee,
+                    proof: proof.to_vec(),
+                }),
+            )
+            .map_err(WriterError::refused)?;
+        let before = self.funds([account]);
+        let (settles, hold) =
+            self.ledgers_mut()?
+                .failed(id, occurrence, proof, network_fee, position)?;
+        match settles.asset {
+            Asset::Btc => self.engine.credit_btc(account, hold),
+            _ => self.engine.credit_usdt(account, hold),
+        }
+        .map_err(|r| {
+            WriterError::unexpected(format!("a released hold the engine refused: {r:?}"))
+        })?;
+        self.balances(&before, tx, false)?;
+        self.house_block(tx, settles)?;
+        Ok(position)
+    }
+
+    /// Writes `withdrawal_failure_reversed`: a block in the failure's proof left the chain, so
+    /// the hold is taken again (into debt if need be) and the network fee returns to the house;
+    /// a repeat answers the first reversal. A refusal changes nothing.
+    pub(crate) fn unfail(
+        &mut self,
+        tx: &mut Tx,
+        id: u64,
+        occurrence: u64,
+    ) -> Result<Position, WriterError> {
+        let account = match self.custody()?.unfail_check(id, occurrence)? {
+            Outcomes::Repeat(first) => return Ok(first),
+            Outcomes::New(account, _) => account,
+        };
+        let position = tx
+            .push(
+                Some(account),
+                Body::Custody(CustodyEvent::WithdrawalFailureReversed { id, occurrence }),
+            )
+            .map_err(WriterError::refused)?;
+        let before = self.funds([account]);
+        let (settles, hold) = self.ledgers_mut()?.unfailed(id, occurrence, position)?;
+        let taken = match settles.asset {
+            Asset::Btc => self.engine.take_btc(account, hold),
+            _ => self.engine.take_usdt(account, hold),
+        }
+        .map_err(|r| WriterError::unexpected(format!("a hold the engine refused: {r:?}")))?;
+        let ledgers = self.ledgers_mut()?;
+        let owed = ledgers
+            .debt(account, settles.asset)
+            .saturating_add(hold.saturating_sub(taken));
+        ledgers.set_debt(account, settles.asset, owed);
         self.balances(&before, tx, false)?;
         self.house_block(tx, settles)?;
         Ok(position)

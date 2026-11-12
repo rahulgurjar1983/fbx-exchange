@@ -4,8 +4,8 @@ use fbx_core::AccountId;
 use fbx_core::engine::Engine;
 use fbx_journal::{
     AdjustReason, Asset, AttemptKind, Block, BroadcastResult, Credit, Custody, CustodyEvent,
-    Identity, Limits, MAX_JSON_INT, Position, QuarantineReason, Rail, SuspenseReason, UtcMicros,
-    ledger_of,
+    Identity, Limits, MAX_JSON_INT, Position, ProofAttempt, QuarantineReason, Rail, SuspenseReason,
+    UtcMicros, ledger_of,
 };
 
 use crate::error::WriterError;
@@ -72,6 +72,17 @@ struct Withdrawal {
     attempts: BTreeMap<u64, Attempt>,
     completions: Vec<Outcome>,
     paid_twice: Vec<Outcome>,
+    failures: Vec<Failure>,
+}
+
+/// A journaled failure: live until its reversal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Failure {
+    occurrence: u64,
+    proof: Vec<ProofAttempt>,
+    network_fee: u128,
+    position: Position,
+    ended: Option<Position>,
 }
 
 /// A journaled completion or paid-twice record of an attempt: live until a reopening or a
@@ -129,6 +140,7 @@ enum State {
     Sending,
     InFlight,
     Completed,
+    Failed,
 }
 
 /// A journaled attempt: its `withdrawal_prepared` and what followed it.
@@ -159,6 +171,79 @@ pub enum WithdrawalState {
     InFlight,
     /// An attempt final on chain.
     Completed,
+    /// Every attempt dead, the hold returned.
+    Failed,
+}
+
+/// What the custody service watches on a rail (record format 2, section 5, `watch`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Watch {
+    /// The latest occurrence of every transfer's disposition on the rail, by journal position.
+    pub dispositions: Vec<DispositionView>,
+    /// Every withdrawal on the rail, by id.
+    pub withdrawals: Vec<WithdrawalView>,
+}
+
+/// Where a transfer went (record format 2, section 4, "Deposits").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Disposed {
+    /// Credited to the account its address is bound to.
+    Credited,
+    /// Held in suspense, for this reason.
+    Suspense(SuspenseReason),
+    /// Counted as the house's.
+    House,
+    /// A token none of ours.
+    Foreign,
+    /// Quarantined, for this reason.
+    Quarantined(QuarantineReason),
+}
+
+/// A transfer's latest journaled disposition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DispositionView {
+    /// The transfer.
+    pub identity: Identity,
+    /// Its occurrence.
+    pub occurrence: u64,
+    /// Where it went.
+    pub kind: Disposed,
+    /// The block it was journaled in.
+    pub block: Block,
+    /// Whether no `deposit_removed` has ended it.
+    pub live: bool,
+}
+
+/// A completion or paid-twice record of an attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutcomeView {
+    /// Whether it is a paid-twice record rather than a completion.
+    pub paid_twice: bool,
+    /// The attempt.
+    pub attempt: u64,
+    /// Its occurrence.
+    pub occurrence: u64,
+    /// The attempt's id.
+    pub txid: [u8; 32],
+    /// The block it is final in.
+    pub block: Block,
+    /// Its network fee.
+    pub network_fee: u128,
+    /// Whether no reopening or reversal has ended it.
+    pub live: bool,
+}
+
+/// A journaled failure of a withdrawal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailureView {
+    /// Its occurrence.
+    pub occurrence: u64,
+    /// Every send and bump with the spenders that killed it.
+    pub proof: Vec<ProofAttempt>,
+    /// The network fee of our attempts among the spenders.
+    pub network_fee: u128,
+    /// Whether no reversal has ended it.
+    pub live: bool,
 }
 
 /// A journaled withdrawal with its attempts (record format 2, section 5, `withdrawals` and
@@ -181,6 +266,10 @@ pub struct WithdrawalView {
     pub may_prepare: bool,
     /// Its journaled attempts, by attempt rising.
     pub attempts: Vec<AttemptView>,
+    /// Its completions, then its paid-twice records, each in journal order.
+    pub outcomes: Vec<OutcomeView>,
+    /// Its failures, in journal order.
+    pub failures: Vec<FailureView>,
 }
 
 /// A journaled attempt, as the custody service needs it to relock and re-broadcast (3a-2).
@@ -278,7 +367,7 @@ fn may_prepare(w: &Withdrawal) -> bool {
             .next_back()
             .and_then(|a| a.broadcasts.last())
             .is_some_and(|(result, _)| *result == BroadcastResult::Refused),
-        State::Cancelled(_) | State::Completed => false,
+        State::Cancelled(_) | State::Completed | State::Failed => false,
     }
 }
 
@@ -295,6 +384,7 @@ fn view(id: u64, w: &Withdrawal) -> WithdrawalView {
             State::Sending => WithdrawalState::Sending,
             State::InFlight => WithdrawalState::InFlight,
             State::Completed => WithdrawalState::Completed,
+            State::Failed => WithdrawalState::Failed,
         },
         may_prepare: may_prepare(w),
         attempts: w
@@ -310,6 +400,31 @@ fn view(id: u64, w: &Withdrawal) -> WithdrawalView {
                 expiry: a.expiry,
                 sent: a.sent.is_some(),
                 broadcasts: a.broadcasts.clone(),
+            })
+            .collect(),
+        outcomes: w
+            .completions
+            .iter()
+            .map(|o| (false, o))
+            .chain(w.paid_twice.iter().map(|o| (true, o)))
+            .map(|(paid_twice, o)| OutcomeView {
+                paid_twice,
+                attempt: o.attempt,
+                occurrence: o.occurrence,
+                txid: o.txid,
+                block: o.block,
+                network_fee: o.network_fee,
+                live: o.ended.is_none(),
+            })
+            .collect(),
+        failures: w
+            .failures
+            .iter()
+            .map(|f| FailureView {
+                occurrence: f.occurrence,
+                proof: f.proof.clone(),
+                network_fee: f.network_fee,
+                live: f.ended.is_none(),
             })
             .collect(),
     }
@@ -348,8 +463,9 @@ pub(crate) enum Kind {
 }
 
 /// A transfer's journaled disposition.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Disposition {
+    rail: String,
     kind: Kind,
     occurrence: u64,
     block: Block,
@@ -948,6 +1064,7 @@ impl Ledgers {
                 attempts: BTreeMap::new(),
                 completions: Vec::new(),
                 paid_twice: Vec::new(),
+                failures: Vec::new(),
             },
         );
         Ok(())
@@ -965,9 +1082,9 @@ impl Ledgers {
         match w.state {
             State::Requested => Ok(Cancel::New(w.asset, w.held)),
             State::Cancelled(first) => Ok(Cancel::Repeat(first)),
-            State::Sending | State::InFlight | State::Completed => Err(WriterError::refused(
-                "a cancel of a withdrawal no longer requested",
-            )),
+            State::Sending | State::InFlight | State::Completed | State::Failed => Err(
+                WriterError::refused("a cancel of a withdrawal no longer requested"),
+            ),
         }
     }
 
@@ -1006,7 +1123,7 @@ impl Ledgers {
         let allowed = match w.state {
             State::Requested => kind == AttemptKind::Send,
             State::Sending | State::InFlight => may_prepare(w),
-            State::Cancelled(_) | State::Completed => false,
+            State::Cancelled(_) | State::Completed | State::Failed => false,
         };
         if !allowed {
             return Err(WriterError::refused(
@@ -1432,6 +1549,175 @@ impl Ledgers {
         self.net_by(s.asset, amount.saturating_mul(sign).saturating_neg())
     }
 
+    /// Checks a `failed` call (sections 4 and 5): the live failure answers a call with its proof
+    /// and network fee and refuses any other; otherwise the withdrawal is `sending` or
+    /// `in_flight`, the proof names every prepared send and bump, and `network_fee` is the sum of
+    /// the prepared network fees of our attempts among its spenders. Changes nothing.
+    pub(crate) fn fail_check(
+        &self,
+        id: u64,
+        proof: &[ProofAttempt],
+        network_fee: u128,
+    ) -> Result<Outcomes, WriterError> {
+        let w = self.withdrawal(id)?;
+        if let Some(live) = w.failures.iter().find(|f| f.ended.is_none()) {
+            return if live.proof == proof && live.network_fee == network_fee {
+                Ok(Outcomes::Repeat(live.position))
+            } else {
+                Err(WriterError::refused(
+                    "a failure while another is live with other fields",
+                ))
+            };
+        }
+        if !matches!(w.state, State::Sending | State::InFlight) {
+            return Err(WriterError::refused(
+                "a failure from a state other than sending or in_flight",
+            ));
+        }
+        let paying: Vec<u64> = w
+            .attempts
+            .iter()
+            .filter(|(_, a)| matches!(a.kind, AttemptKind::Send | AttemptKind::Bump))
+            .map(|(n, _)| *n)
+            .collect();
+        if proof.iter().map(|p| p.attempt).collect::<Vec<_>>() != paying {
+            return Err(WriterError::refused(
+                "a proof that does not name every prepared send and bump",
+            ));
+        }
+        let spent: BTreeSet<[u8; 32]> = proof
+            .iter()
+            .flat_map(|p| p.spenders.iter().map(|s| s.txid))
+            .collect();
+        let ours = w
+            .attempts
+            .values()
+            .filter(|a| spent.contains(&a.txid))
+            .try_fold(0_u128, |sum, a| sum.checked_add(a.network_fee))
+            .ok_or_else(|| WriterError::refused("network fees out of range"))?;
+        if ours != network_fee {
+            return Err(WriterError::refused(
+                "a network_fee other than our attempts' among the spenders",
+            ));
+        }
+        let occurrence = u64::try_from(w.failures.len())
+            .map_err(WriterError::unexpected)?
+            .saturating_add(1);
+        Ok(Outcomes::New(w.account, occurrence))
+    }
+
+    /// Books a failure [`Self::fail_check`] checked, journaled at `position`: the hold leaves
+    /// `held` (the caller returns it to the account's `available`), and the fee coin's house pays
+    /// the network fee. Returns the money the failure moves and the hold.
+    pub(crate) fn failed(
+        &mut self,
+        id: u64,
+        occurrence: u64,
+        proof: &[ProofAttempt],
+        network_fee: u128,
+        position: Position,
+    ) -> Result<(Settles, u128), WriterError> {
+        let w = self.withdrawal_mut(id)?;
+        w.failures.push(Failure {
+            occurrence,
+            proof: proof.to_vec(),
+            network_fee,
+            position,
+            ended: None,
+        });
+        w.state = State::Failed;
+        let held = w.held;
+        let settles = Settles {
+            amount: 0,
+            ..Self::settles(w, network_fee)?
+        };
+        self.hold_by(settles.account, settles.asset, held, false)?;
+        self.settle(settles, 1)?;
+        Ok((settles, held))
+    }
+
+    /// Checks a `failure_reversed` call: a journaled reversal of the occurrence answers it;
+    /// otherwise the withdrawal is `failed` and the failure it names is live. Changes nothing.
+    pub(crate) fn unfail_check(&self, id: u64, occurrence: u64) -> Result<Outcomes, WriterError> {
+        let w = self.withdrawal(id)?;
+        match w.failures.iter().find(|f| f.occurrence == occurrence) {
+            Some(Failure {
+                ended: Some(at), ..
+            }) => Ok(Outcomes::Repeat(*at)),
+            Some(_) if w.state == State::Failed => Ok(Outcomes::New(w.account, occurrence)),
+            _ => Err(WriterError::refused(
+                "a reversal of no live failure of the withdrawal",
+            )),
+        }
+    }
+
+    /// Books a failure's reversal [`Self::unfail_check`] checked, journaled at `position`: the
+    /// hold is held again (the caller takes it from the account, into debt if need be) and the
+    /// network fee returns to the house. The withdrawal is `in_flight` again.
+    pub(crate) fn unfailed(
+        &mut self,
+        id: u64,
+        occurrence: u64,
+        position: Position,
+    ) -> Result<(Settles, u128), WriterError> {
+        let w = self.withdrawal_mut(id)?;
+        let f = w
+            .failures
+            .iter_mut()
+            .find(|f| f.occurrence == occurrence)
+            .ok_or_else(|| WriterError::unexpected("a reversal of no failure"))?;
+        f.ended = Some(position);
+        let network_fee = f.network_fee;
+        w.state = State::InFlight;
+        let held = w.held;
+        let settles = Settles {
+            amount: 0,
+            ..Self::settles(w, network_fee)?
+        };
+        self.hold_by(settles.account, settles.asset, held, true)?;
+        self.settle(settles, -1)?;
+        Ok((settles, held))
+    }
+
+    /// Everything the custody service watches on the rail (section 5, `watch`): the latest
+    /// disposition of every transfer on it, by journal position, and every withdrawal on it,
+    /// by id, each with its liveness.
+    pub(crate) fn watch(&self, rail: &str) -> Watch {
+        let mut dispositions: Vec<(Position, DispositionView)> = self
+            .dispositions
+            .iter()
+            .filter(|(_, d)| d.rail == rail)
+            .map(|(identity, d)| {
+                (
+                    d.position,
+                    DispositionView {
+                        identity: identity.clone(),
+                        occurrence: d.occurrence,
+                        kind: match d.kind {
+                            Kind::Credited(..) => Disposed::Credited,
+                            Kind::Suspense(reason, _) => Disposed::Suspense(reason),
+                            Kind::House(_) => Disposed::House,
+                            Kind::Foreign => Disposed::Foreign,
+                            Kind::Quarantined(reason, _) => Disposed::Quarantined(reason),
+                        },
+                        block: d.block,
+                        live: d.live,
+                    },
+                )
+            })
+            .collect();
+        dispositions.sort_by_key(|(at, _)| at.seq());
+        Watch {
+            dispositions: dispositions.into_iter().map(|(_, d)| d).collect(),
+            withdrawals: self
+                .withdrawals
+                .iter()
+                .filter(|(_, w)| w.rail == rail)
+                .map(|(id, w)| view(*id, w))
+                .collect(),
+        }
+    }
+
     /// Every withdrawal on the rail in one of `states`, by id, as the custody service reads it.
     pub(crate) fn views(&self, rail: &str, states: &[WithdrawalState]) -> Vec<WithdrawalView> {
         self.withdrawals
@@ -1674,6 +1960,7 @@ impl Ledgers {
     /// engine and its balance record.
     pub(crate) fn dispose(
         &mut self,
+        rail: &str,
         identity: Identity,
         kind: Kind,
         occurrence: u64,
@@ -1710,6 +1997,7 @@ impl Ledgers {
         self.dispositions.insert(
             identity,
             Disposition {
+                rail: rail.to_owned(),
                 kind,
                 occurrence,
                 block,
