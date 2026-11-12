@@ -1106,7 +1106,7 @@ async fn history_pages_across_a_region_loss_recovery_and_an_orphaned_position_na
         a,
         in_g1,
         recovery_seq,
-    } = recovered().await;
+    } = Box::pin(recovered()).await;
     let g1 = format!("{:032x}", G1.get());
     let (status, page) = s
         .call(
