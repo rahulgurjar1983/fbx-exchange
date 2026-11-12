@@ -1131,7 +1131,7 @@ async fn the_database_takes_a_format_2_launch() {
     let db = fresh().await;
     let mut w = writer(&db, "a", Duration::from_secs(30)).await;
     let (mut chain, launch) =
-        Chain::launch_format_2(G1, UtcMicros::new(T0), 1, custody()).expect("launch");
+        Chain::launch_format_2(G1, UtcMicros::new(T0), 2, custody()).expect("launch");
     let listing = chain
         .append(UtcMicros::new(T0), None, Body::BookListed)
         .expect("listing");
