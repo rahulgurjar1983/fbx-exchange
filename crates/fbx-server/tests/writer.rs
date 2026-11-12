@@ -6020,6 +6020,12 @@ async fn a_paid_twice_takes_the_amount_into_debt_and_a_plain_reopening_reverses_
         "a paid_twice of the completed attempt",
         pay_twice(&mut writer, id, 1, 1, 210).await,
     );
+    refused(
+        "a paid_twice whose amount is not the withdrawal's",
+        writer
+            .paid_twice(id, landing(2, 2, 211), 29_999, UtcMicros::new(T0 + 5_000))
+            .await,
+    );
     let count = writer.records().await.expect("records").len();
     let paid = pay_twice(&mut writer, id, 2, 2, 211)
         .await
@@ -6356,21 +6362,25 @@ async fn a_forged_completion_or_paid_twice_record_is_refused_on_replay_at_its_ow
     }
 }
 
-/// Sets USDT's net to `n` + 1,000,000 and shows N is `n`: a credit of 1,000,000 fits exactly
-/// and a second one does not.
+/// Shows N is exactly `n`: under a net of `n` + 999,999 a credit of 1,000,000 is held, so N is at
+/// least `n`; under `n` + 1,000,000 the same credit is taken, so N is at most `n`. N ends at `n` +
+/// 1,000,000.
 async fn n_is(w: &mut Writer, n: u128, nonce: u128, txid: u8) {
-    change(w, &usdt_net(Some(n + 1_000_000)), nonce)
+    change(w, &usdt_net(Some(n + 999_999)), nonce)
         .await
-        .expect("a net");
+        .expect("a net one under");
     assert_eq!(
         arrived(w, usdt(1_000_000, txid)).await,
-        "deposit_credited",
-        "N is at most {n}"
-    );
-    assert_eq!(
-        arrived(w, usdt(1_000_000, txid + 1)).await,
         "deposit_suspense over_limit",
         "N is at least {n}"
+    );
+    change(w, &usdt_net(Some(n + 1_000_000)), nonce + 100)
+        .await
+        .expect("a net at it");
+    assert_eq!(
+        arrived(w, usdt(1_000_000, txid + 1)).await,
+        "deposit_credited",
+        "N is at most {n}"
     );
 }
 
@@ -6404,23 +6414,75 @@ async fn paid_twice_records_their_reversals_and_the_three_record_reopening_move_
     writer
         .completed(id, paid(1, 320), now)
         .await
-        .expect("N is 2,000,000");
+        .expect("a completion takes 1,000,000 out");
+    n_is(&mut writer, 2_000_000, 1, 10).await;
     writer
         .paid_twice(id, paid(2, 321), 1_000_000, now)
         .await
-        .expect("N is 1,000,000");
-    n_is(&mut writer, 1_000_000, 1, 10).await;
+        .expect("a paid-twice takes 1,000,000 out");
+    n_is(&mut writer, 2_000_000, 2, 20).await;
     unpay(&mut writer, id, 2, 1)
         .await
-        .expect("the reversal puts the amount back: N is 3,000,000");
-    n_is(&mut writer, 3_000_000, 2, 20).await;
+        .expect("its reversal puts 1,000,000 back");
+    n_is(&mut writer, 4_000_000, 3, 30).await;
     writer
         .paid_twice(id, paid(2, 322), 1_000_000, now)
         .await
-        .expect("paid twice again: N is 3,000,000");
+        .expect("paid twice again");
+    n_is(&mut writer, 4_000_000, 4, 40).await;
     reopen(&mut writer, id, 1, 1)
         .await
-        .expect("three records: +1,000,000, +1,000,000, -1,000,000");
-    n_is(&mut writer, 4_000_000, 3, 30).await;
+        .expect("three records: +1,000,000, +1,000,000, -1,000,000, each as its own call moves it");
+    n_is(&mut writer, 6_000_000, 5, 50).await;
+    restarted(&w, writer).await;
+}
+
+#[tokio::test]
+async fn with_two_live_paid_twice_records_a_reopening_completes_the_lower_attempt() {
+    let w = world().await;
+    let (mut writer, id) = two_attempts(&w).await;
+    prepare(&mut writer, attempt(id, 3, AttemptKind::Bump, 3))
+        .await
+        .expect("a second bump");
+    send(&mut writer, id, 3, 3).await.expect("sent");
+    complete(&mut writer, id, 1, 1, 210)
+        .await
+        .expect("attempt 1 final");
+    pay_twice(&mut writer, id, 3, 3, 212)
+        .await
+        .expect("attempt 3 landed too");
+    pay_twice(&mut writer, id, 2, 2, 211)
+        .await
+        .expect("and attempt 2");
+    let count = writer.records().await.expect("records").len();
+    reopen(&mut writer, id, 1, 1)
+        .await
+        .expect("attempt 1's block left the chain");
+    let records = writer.records().await.expect("records");
+    let custody: Vec<Body> = records[count..]
+        .iter()
+        .filter(|r| matches!(r.body, Body::Custody(_)))
+        .map(|r| r.body.clone())
+        .collect();
+    assert_eq!(
+        custody,
+        vec![
+            Body::Custody(CustodyEvent::WithdrawalReopened {
+                id,
+                attempt: 1,
+                occurrence: 1,
+            }),
+            Body::Custody(CustodyEvent::WithdrawalPaidTwiceReversed {
+                id,
+                attempt: 2,
+                occurrence: 1,
+            }),
+            completed_body(id, 2, 2, 211),
+        ],
+        "the lower attempt's paid-twice record becomes the completion; attempt 3's stays live"
+    );
+    unpay(&mut writer, id, 3, 1)
+        .await
+        .expect("attempt 3's paid-twice record is still live");
     restarted(&w, writer).await;
 }
