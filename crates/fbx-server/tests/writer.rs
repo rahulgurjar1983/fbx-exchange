@@ -8587,6 +8587,12 @@ async fn a_reconciliation_whose_sum_passes_i128_on_the_way_but_whose_difference_
             id,
         }],
     );
+    let mut past = big.clone();
+    past.final_unjournaled_in = vec![btc(ADDRESS_A, top + 1, 9)];
+    refused(
+        "an in entry past 2^126, which no holdings of at most 2^126 include",
+        reconcile(&mut writer, Asset::Btc, cut.at, past).await,
+    );
     big.final_unjournaled_in = vec![btc(ADDRESS_A, top, 9)];
     reconcile(&mut writer, Asset::Btc, cut.at, big)
         .await
