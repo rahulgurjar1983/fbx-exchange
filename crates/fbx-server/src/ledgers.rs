@@ -55,6 +55,7 @@ pub(crate) struct Ledgers {
     daily: BTreeMap<(AccountId, Asset), (u64, u128)>,
     exchange_daily: BTreeMap<Asset, (u64, u128)>,
     net: BTreeMap<Asset, i128>,
+    outflow: BTreeMap<Asset, i128>,
 }
 
 /// A journaled withdrawal and where its state machine stands (record format 2, section 4, "The
@@ -69,6 +70,54 @@ struct Withdrawal {
     held: u128,
     state: State,
     attempts: BTreeMap<u64, Attempt>,
+    completions: Vec<Outcome>,
+    paid_twice: Vec<Outcome>,
+}
+
+/// A journaled completion or paid-twice record of an attempt: live until a reopening or a
+/// reversal ends it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Outcome {
+    attempt: u64,
+    occurrence: u64,
+    txid: [u8; 32],
+    block: Block,
+    network_fee: u128,
+    position: Position,
+    ended: Option<Position>,
+}
+
+/// Where an attempt landed on chain, as a completion or paid-twice call reports it (record
+/// format 2, section 5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Landing {
+    /// The attempt.
+    pub attempt: u64,
+    /// Its id.
+    pub txid: [u8; 32],
+    /// The block it is final in.
+    pub block: Block,
+    /// Its network fee, in the rail's fee coin.
+    pub network_fee: u128,
+}
+
+/// What a completion, paid-twice, reopening or reversal call must write: nothing new (a repeat),
+/// or a record of this occurrence under this account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Outcomes {
+    Repeat(Position),
+    New(AccountId, u64),
+}
+
+/// What a withdrawal outcome moves: the withdrawal's asset and amount, its account, and the
+/// network fee in the rail's fee coin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Settles {
+    pub(crate) account: AccountId,
+    pub(crate) asset: Asset,
+    pub(crate) amount: u128,
+    pub(crate) coin: Asset,
+    pub(crate) network_fee: u128,
 }
 
 /// A withdrawal's state.
@@ -79,6 +128,7 @@ enum State {
     Cancelled(Position),
     Sending,
     InFlight,
+    Completed,
 }
 
 /// A journaled attempt: its `withdrawal_prepared` and what followed it.
@@ -107,6 +157,8 @@ pub enum WithdrawalState {
     Sending,
     /// An attempt sent.
     InFlight,
+    /// An attempt final on chain.
+    Completed,
 }
 
 /// A journaled withdrawal with its attempts (record format 2, section 5, `withdrawals` and
@@ -170,6 +222,52 @@ pub(crate) enum Cancel {
     New(Asset, u128),
 }
 
+/// Whether a live outcome has a call's fields.
+fn same(o: &Outcome, f: Landing) -> bool {
+    (o.txid, o.block, o.network_fee) == (f.txid, f.block, f.network_fee)
+}
+
+fn outcome(f: Landing, occurrence: u64, position: Position) -> Outcome {
+    Outcome {
+        attempt: f.attempt,
+        occurrence,
+        txid: f.txid,
+        block: f.block,
+        network_fee: f.network_fee,
+        position,
+        ended: None,
+    }
+}
+
+/// Checks that `f` names a prepared send or bump of `w` with its `txid` and prepared
+/// `network_fee` (section 4, "Network fees").
+fn prepared_final(w: &Withdrawal, f: Landing) -> Result<(), WriterError> {
+    let a = w
+        .attempts
+        .get(&f.attempt)
+        .filter(|a| matches!(a.kind, AttemptKind::Send | AttemptKind::Bump))
+        .ok_or_else(|| WriterError::refused("no prepared send or bump of that attempt"))?;
+    if a.txid != f.txid {
+        return Err(WriterError::refused("a txid other than the attempt's"));
+    }
+    if a.network_fee != f.network_fee {
+        return Err(WriterError::refused(
+            "a network_fee other than the attempt's prepared one",
+        ));
+    }
+    Ok(())
+}
+
+/// The coin a rail pays its network fees in: the network's own.
+pub(crate) fn fee_coin(rail: &str) -> Result<Asset, WriterError> {
+    match network(rail).split('-').next() {
+        Some("bitcoin") => Ok(Asset::Btc),
+        Some("ethereum") => Ok(Asset::Eth),
+        Some("tron") => Ok(Asset::Trx),
+        _ => Err(WriterError::refused("a rail of no known network")),
+    }
+}
+
 /// Whether section 4's state machine takes a new attempt of `w` now.
 fn may_prepare(w: &Withdrawal) -> bool {
     match w.state {
@@ -180,7 +278,7 @@ fn may_prepare(w: &Withdrawal) -> bool {
             .next_back()
             .and_then(|a| a.broadcasts.last())
             .is_some_and(|(result, _)| *result == BroadcastResult::Refused),
-        State::Cancelled(_) => false,
+        State::Cancelled(_) | State::Completed => false,
     }
 }
 
@@ -196,6 +294,7 @@ fn view(id: u64, w: &Withdrawal) -> WithdrawalView {
             State::Cancelled(_) => WithdrawalState::Cancelled,
             State::Sending => WithdrawalState::Sending,
             State::InFlight => WithdrawalState::InFlight,
+            State::Completed => WithdrawalState::Completed,
         },
         may_prepare: may_prepare(w),
         attempts: w
@@ -356,6 +455,7 @@ impl Ledgers {
             daily: BTreeMap::new(),
             exchange_daily: BTreeMap::new(),
             net: BTreeMap::new(),
+            outflow: BTreeMap::new(),
         })
     }
 
@@ -489,7 +589,7 @@ impl Ledgers {
     }
 
     /// Checks section 4's equation for every asset: U + S + H + F = B + I - O + J. A hold
-    /// stays in U, and no withdrawal completes yet, so O is 0.
+    /// stays in U; O is every live completion's and paid-twice record's amount and network fee.
     pub(crate) fn conserved(&self, fees: u128) -> Result<(), WriterError> {
         let of = |map: &BTreeMap<Asset, i128>, asset| map.get(&asset).copied().unwrap_or(0);
         for asset in ASSETS {
@@ -506,8 +606,11 @@ impl Ledgers {
                 fee,
             )?;
             let owed = add(
-                add(of(&self.baseline, asset), of(&self.inflow, asset))?,
-                of(&self.adjusted, asset),
+                add(
+                    add(of(&self.baseline, asset), of(&self.inflow, asset))?,
+                    of(&self.adjusted, asset),
+                )?,
+                of(&self.outflow, asset).saturating_neg(),
             )?;
             if held != owed {
                 return Err(WriterError::unexpected(format!(
@@ -843,6 +946,8 @@ impl Ledgers {
                 held: amount,
                 state: State::Requested,
                 attempts: BTreeMap::new(),
+                completions: Vec::new(),
+                paid_twice: Vec::new(),
             },
         );
         Ok(())
@@ -860,7 +965,7 @@ impl Ledgers {
         match w.state {
             State::Requested => Ok(Cancel::New(w.asset, w.held)),
             State::Cancelled(first) => Ok(Cancel::Repeat(first)),
-            State::Sending | State::InFlight => Err(WriterError::refused(
+            State::Sending | State::InFlight | State::Completed => Err(WriterError::refused(
                 "a cancel of a withdrawal no longer requested",
             )),
         }
@@ -901,7 +1006,7 @@ impl Ledgers {
         let allowed = match w.state {
             State::Requested => kind == AttemptKind::Send,
             State::Sending | State::InFlight => may_prepare(w),
-            State::Cancelled(_) => false,
+            State::Cancelled(_) | State::Completed => false,
         };
         if !allowed {
             return Err(WriterError::refused(
@@ -1025,6 +1130,312 @@ impl Ledgers {
             .broadcasts
             .push((result, reason));
         Ok(())
+    }
+
+    fn settles(w: &Withdrawal, network_fee: u128) -> Result<Settles, WriterError> {
+        Ok(Settles {
+            account: w.account,
+            asset: w.asset,
+            amount: w.amount,
+            coin: fee_coin(&w.rail)?,
+            network_fee,
+        })
+    }
+
+    fn next_occurrence(w: &Withdrawal, attempt: u64) -> u64 {
+        w.completions
+            .iter()
+            .chain(&w.paid_twice)
+            .filter(|o| o.attempt == attempt)
+            .map(|o| o.occurrence)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1)
+    }
+
+    /// Checks a `completed` call (sections 4 and 5), in the order section 5 gives: the attempt's
+    /// live completion answers a call with its fields and refuses any other; another attempt's
+    /// live completion refuses it; otherwise the withdrawal is `sending` or `in_flight`, the
+    /// attempt a prepared send or bump with this `txid` and `network_fee`, and no live paid-twice
+    /// record names it. Changes nothing.
+    pub(crate) fn complete_check(&self, id: u64, f: Landing) -> Result<Outcomes, WriterError> {
+        let w = self.withdrawal(id)?;
+        if let Some(live) = w.completions.iter().find(|o| o.ended.is_none()) {
+            return if live.attempt == f.attempt && same(live, f) {
+                Ok(Outcomes::Repeat(live.position))
+            } else {
+                Err(WriterError::refused(
+                    "a completion while another is live: a repeat needs its fields, another attempt is a paid-twice",
+                ))
+            };
+        }
+        if !matches!(w.state, State::Sending | State::InFlight) {
+            return Err(WriterError::refused(
+                "a completion from a state other than sending or in_flight",
+            ));
+        }
+        prepared_final(w, f)?;
+        if w.paid_twice
+            .iter()
+            .any(|o| o.attempt == f.attempt && o.ended.is_none())
+        {
+            return Err(WriterError::refused(
+                "a completion of an attempt a live paid-twice record names",
+            ));
+        }
+        Ok(Outcomes::New(
+            w.account,
+            Self::next_occurrence(w, f.attempt),
+        ))
+    }
+
+    /// Books a completion [`Self::complete_check`] checked, journaled at `position`: the hold
+    /// leaves the account, the network fee leaves the fee coin's house, and both leave the
+    /// ledgers (O), count in G and, the amount, leave N.
+    pub(crate) fn completed(
+        &mut self,
+        id: u64,
+        occurrence: u64,
+        f: Landing,
+        position: Position,
+    ) -> Result<Settles, WriterError> {
+        let w = self.withdrawal_mut(id)?;
+        w.completions.push(outcome(f, occurrence, position));
+        w.state = State::Completed;
+        let held = w.held;
+        let settles = Self::settles(w, f.network_fee)?;
+        self.hold_by(settles.account, settles.asset, held, false)?;
+        self.settle(settles, 1)?;
+        Ok(settles)
+    }
+
+    /// Checks a `paid_twice` call (sections 4 and 5), in section 5's order: the attempt's live
+    /// paid-twice record answers a call with its fields and refuses any other; the attempt's
+    /// live completion refuses it; otherwise another attempt has the live completion, the
+    /// attempt is a prepared send or bump with this `txid` and `network_fee`, and `amount` is
+    /// the withdrawal's. Changes nothing.
+    pub(crate) fn paid_twice_check(
+        &self,
+        id: u64,
+        f: Landing,
+        amount: u128,
+    ) -> Result<Outcomes, WriterError> {
+        let w = self.withdrawal(id)?;
+        if let Some(live) = w
+            .paid_twice
+            .iter()
+            .find(|o| o.attempt == f.attempt && o.ended.is_none())
+        {
+            return if same(live, f) && amount == w.amount {
+                Ok(Outcomes::Repeat(live.position))
+            } else {
+                Err(WriterError::refused(
+                    "a paid-twice while the attempt's is live with other fields",
+                ))
+            };
+        }
+        let completed = w.completions.iter().find(|o| o.ended.is_none());
+        if completed.is_none_or(|c| c.attempt == f.attempt) {
+            return Err(WriterError::refused(
+                "a paid-twice needs another attempt's live completion",
+            ));
+        }
+        prepared_final(w, f)?;
+        if amount != w.amount {
+            return Err(WriterError::refused(
+                "a paid-twice whose amount is not its withdrawal's",
+            ));
+        }
+        Ok(Outcomes::New(
+            w.account,
+            Self::next_occurrence(w, f.attempt),
+        ))
+    }
+
+    /// Books a paid-twice record [`Self::paid_twice_check`] checked, journaled at `position`:
+    /// the amount leaves the account a second time (the caller takes it from the engine, into
+    /// debt), the network fee leaves the house, and both leave the ledgers.
+    pub(crate) fn paid(
+        &mut self,
+        id: u64,
+        occurrence: u64,
+        f: Landing,
+        position: Position,
+    ) -> Result<Settles, WriterError> {
+        let w = self.withdrawal_mut(id)?;
+        w.paid_twice.push(outcome(f, occurrence, position));
+        let settles = Self::settles(w, f.network_fee)?;
+        self.settle(settles, 1)?;
+        Ok(settles)
+    }
+
+    /// Checks a `reopened` call: a journaled reopening of (attempt, occurrence) answers it;
+    /// otherwise the withdrawal is `completed` and the completion it names is live. Returns, for
+    /// a new reopening, the live paid-twice record of the lowest other attempt, if any, which
+    /// the reopening reverses and completes in the same transaction (section 4). Changes
+    /// nothing.
+    pub(crate) fn reopen_check(
+        &self,
+        id: u64,
+        attempt: u64,
+        occurrence: u64,
+    ) -> Result<(Outcomes, Option<(u64, u64)>), WriterError> {
+        let w = self.withdrawal(id)?;
+        let named = w
+            .completions
+            .iter()
+            .find(|o| o.attempt == attempt && o.occurrence == occurrence);
+        match named {
+            Some(Outcome {
+                ended: Some(at), ..
+            }) => return Ok((Outcomes::Repeat(*at), None)),
+            Some(_) if w.state == State::Completed => {}
+            _ => {
+                return Err(WriterError::refused(
+                    "a reopening of no live completion of the withdrawal",
+                ));
+            }
+        }
+        let other = w
+            .paid_twice
+            .iter()
+            .filter(|o| o.ended.is_none() && o.attempt != attempt)
+            .min_by_key(|o| o.attempt)
+            .map(|o| (o.attempt, o.occurrence));
+        Ok((Outcomes::New(w.account, occurrence), other))
+    }
+
+    /// Books a reopening [`Self::reopen_check`] checked, journaled at `position`: the reverse of
+    /// its completion. The withdrawal is `in_flight` again.
+    pub(crate) fn reopened(
+        &mut self,
+        id: u64,
+        attempt: u64,
+        occurrence: u64,
+        position: Position,
+    ) -> Result<Settles, WriterError> {
+        let w = self.withdrawal_mut(id)?;
+        let c = w
+            .completions
+            .iter_mut()
+            .find(|o| o.attempt == attempt && o.occurrence == occurrence)
+            .ok_or_else(|| WriterError::unexpected("a reopening of no completion"))?;
+        c.ended = Some(position);
+        let network_fee = c.network_fee;
+        w.state = State::InFlight;
+        let held = w.held;
+        let settles = Self::settles(w, network_fee)?;
+        self.hold_by(settles.account, settles.asset, held, true)?;
+        self.settle(settles, -1)?;
+        Ok(settles)
+    }
+
+    /// Checks a `paid_twice_reversed` call: a journaled reversal of (attempt, occurrence)
+    /// answers it; otherwise the paid-twice record it names is live. Changes nothing.
+    pub(crate) fn unpay_check(
+        &self,
+        id: u64,
+        attempt: u64,
+        occurrence: u64,
+    ) -> Result<Outcomes, WriterError> {
+        let w = self.withdrawal(id)?;
+        match w
+            .paid_twice
+            .iter()
+            .find(|o| o.attempt == attempt && o.occurrence == occurrence)
+        {
+            Some(Outcome {
+                ended: Some(at), ..
+            }) => Ok(Outcomes::Repeat(*at)),
+            Some(_) => Ok(Outcomes::New(w.account, occurrence)),
+            None => Err(WriterError::refused(
+                "a reversal of no paid-twice record of the withdrawal",
+            )),
+        }
+    }
+
+    /// Books a reversal [`Self::unpay_check`] checked, journaled at `position`: the reverse of
+    /// its paid-twice record (the caller returns the amount to the account).
+    pub(crate) fn unpaid(
+        &mut self,
+        id: u64,
+        attempt: u64,
+        occurrence: u64,
+        position: Position,
+    ) -> Result<Settles, WriterError> {
+        let w = self.withdrawal_mut(id)?;
+        let p = w
+            .paid_twice
+            .iter_mut()
+            .find(|o| o.attempt == attempt && o.occurrence == occurrence)
+            .ok_or_else(|| WriterError::unexpected("a reversal of no paid-twice record"))?;
+        p.ended = Some(position);
+        let network_fee = p.network_fee;
+        let settles = Self::settles(w, network_fee)?;
+        self.settle(settles, -1)?;
+        Ok(settles)
+    }
+
+    /// The live paid-twice record's fields, for the completion a three-record reopening writes.
+    pub(crate) fn paid_final(
+        &self,
+        id: u64,
+        attempt: u64,
+        occurrence: u64,
+    ) -> Result<Landing, WriterError> {
+        self.withdrawal(id)?
+            .paid_twice
+            .iter()
+            .find(|o| o.attempt == attempt && o.occurrence == occurrence)
+            .map(|o| Landing {
+                attempt,
+                txid: o.txid,
+                block: o.block,
+                network_fee: o.network_fee,
+            })
+            .ok_or_else(|| WriterError::unexpected("no such paid-twice record"))
+    }
+
+    /// The next occurrence of an attempt's shared completion and paid-twice counter.
+    pub(crate) fn occurrence(&self, id: u64, attempt: u64) -> Result<u64, WriterError> {
+        Ok(Self::next_occurrence(self.withdrawal(id)?, attempt))
+    }
+
+    fn hold_by(
+        &mut self,
+        account: AccountId,
+        asset: Asset,
+        amount: u128,
+        back: bool,
+    ) -> Result<(), WriterError> {
+        let held = self.held.entry((account, asset)).or_insert(0);
+        *held = if back {
+            held.checked_add(amount)
+        } else {
+            held.checked_sub(amount)
+        }
+        .ok_or_else(|| WriterError::unexpected("a hold out of range"))?;
+        if *held == 0 {
+            self.held.remove(&(account, asset));
+        }
+        Ok(())
+    }
+
+    /// Moves an outcome's money by `sign` (1 for a completion or paid-twice record, -1 for its
+    /// reversal): the fee coin's house pays the network fee, O counts the amount and the fee,
+    /// G counts both once more, and N loses the amount.
+    fn settle(&mut self, s: Settles, sign: i128) -> Result<(), WriterError> {
+        let amount = signed(s.amount)?;
+        let fee = signed(s.network_fee)?;
+        let house = self.house.entry(s.coin).or_insert(0);
+        *house = add(*house, fee.saturating_mul(sign).saturating_neg())?;
+        for (asset, by) in [(s.asset, amount), (s.coin, fee)] {
+            let o = self.outflow.entry(asset).or_insert(0);
+            *o = add(*o, by.saturating_mul(sign))?;
+        }
+        self.flow_by(s.asset, s.amount)?;
+        self.flow_by(s.coin, s.network_fee)?;
+        self.net_by(s.asset, amount.saturating_mul(sign).saturating_neg())
     }
 
     /// Every withdrawal on the rail in one of `states`, by id, as the custody service reads it.
