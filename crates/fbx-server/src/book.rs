@@ -12,7 +12,7 @@ use fbx_journal::{
 };
 
 use crate::error::WriterError;
-use crate::ledgers::{Classified, Kind, Ledgers, rail_asset, units};
+use crate::ledgers::{Cancel, Classified, Kind, Ledgers, rail_asset, units, utc_day};
 use crate::writer::{RULE_VERSION, Request};
 
 /// The final answer to a request that waited for an outcome (spec 1 rule 4).
@@ -472,14 +472,28 @@ impl Book {
         self.engine.is_sealed()
     }
 
-    fn funds(
-        &self,
-        accounts: impl IntoIterator<Item = AccountId>,
-    ) -> BTreeMap<AccountId, (Funds, [u128; 2])> {
+    fn funds(&self, accounts: impl IntoIterator<Item = AccountId>) -> BTreeMap<AccountId, Holding> {
         accounts
             .into_iter()
-            .map(|a| (a, (self.engine.funds(a), self.debts(a))))
+            .map(|a| {
+                (
+                    a,
+                    Holding {
+                        funds: self.engine.funds(a),
+                        owed: self.debts(a),
+                        held: self.holds(a),
+                    },
+                )
+            })
             .collect()
+    }
+
+    /// What the account holds for withdrawals in BTC and in USDT (record format 2, section 3,
+    /// "Holds").
+    fn holds(&self, account: AccountId) -> [u128; 2] {
+        self.ledgers.as_ref().map_or([0, 0], |l| {
+            [l.held(account, Asset::Btc), l.held(account, Asset::Usdt)]
+        })
     }
 
     /// What the account owes in BTC and in USDT (record format 2, section 3, "Debt").
@@ -519,42 +533,127 @@ impl Book {
     /// format 2 each is that format's balance, with `held` (record format 2, section 2).
     fn balances(
         &mut self,
-        before: &BTreeMap<AccountId, (Funds, [u128; 2])>,
+        before: &BTreeMap<AccountId, Holding>,
         tx: &mut Tx,
         book: bool,
     ) -> Result<(), WriterError> {
-        for (account, (old, old_debt)) in before {
+        for (account, old) in before {
             self.repay(*account)?;
-            let new = self.engine.funds(*account);
-            let new_debt = self.debts(*account);
-            let sides = [
-                (
-                    Asset::Btc,
-                    (old.btc_available, old.btc_reserved, old_debt[0]),
-                    (new.btc_available, new.btc_reserved, new_debt[0]),
-                ),
-                (
-                    Asset::Usdt,
-                    (old.usdt_available, old.usdt_reserved, old_debt[1]),
-                    (new.usdt_available, new.usdt_reserved, new_debt[1]),
-                ),
-            ];
-            for (asset, (was_free, was_reserved, was_owed), (free, reserved, owed)) in sides {
-                let (was, is) = (position(was_free, was_owed)?, position(free, owed)?);
-                if (was, was_reserved) == (is, reserved) {
+            let new = Holding {
+                funds: self.engine.funds(*account),
+                owed: self.debts(*account),
+                held: self.holds(*account),
+            };
+            for (i, asset) in [Asset::Btc, Asset::Usdt].into_iter().enumerate() {
+                let (was, was_reserved) = old.side(i)?;
+                let (is, reserved) = new.side(i)?;
+                let (was_held, now_held) = (old.held[i], new.held[i]);
+                if (was, was_reserved, was_held) == (is, reserved, now_held) {
                     continue;
                 }
-                let body = balance(tx.chain.format(), asset, is, reserved, book)?;
+                let body = balance(tx.chain.format(), asset, is, now_held, reserved, book)?;
                 tx.push(Some(*account), body)?;
                 if let Some(ledgers) = self.ledgers.as_mut() {
-                    let by = held(is, reserved)?
-                        .checked_sub(held(was, was_reserved)?)
+                    let by = held(is, now_held, reserved)?
+                        .checked_sub(held(was, was_held, was_reserved)?)
                         .ok_or_else(|| WriterError::unexpected("a balance out of range"))?;
                     ledgers.moved(asset, by)?;
                 }
             }
         }
         Ok(())
+    }
+
+    /// Writes `withdrawal_requested` and the account's balance with the hold: `amount` moves
+    /// from the account's `available` to its `held` (record format 2, sections 3 and 4). The id
+    /// is the record's sequence number; a repeated `client_id` answers the first record and
+    /// writes nothing. A refusal changes nothing.
+    pub(crate) fn request_withdrawal(
+        &mut self,
+        tx: &mut Tx,
+        account: AccountId,
+        rail: &str,
+        to: &str,
+        amount: u128,
+        client_id: u64,
+    ) -> Result<Position, WriterError> {
+        if let Some(first) = self.custody()?.requested_at(account, client_id) {
+            return Ok(first);
+        }
+        if ledger_of(account).is_some() || !self.engine.has_account(account) {
+            return Err(WriterError::refused("a withdrawal by no user's account"));
+        }
+        let funds = self.engine.funds(account);
+        let available = match rail_asset(rail) {
+            Some(Asset::Btc) => funds.btc_available,
+            _ => funds.usdt_available,
+        };
+        let day = utc_day(tx.time);
+        let asset = self
+            .custody()?
+            .request_check(account, rail, amount, client_id, day, available)?;
+        let position = tx
+            .push(
+                Some(account),
+                Body::Custody(CustodyEvent::WithdrawalRequested {
+                    rail: rail.to_owned(),
+                    to: to.to_owned(),
+                    amount,
+                    fee: 0,
+                    client_id,
+                }),
+            )
+            .map_err(WriterError::refused)?;
+        let before = self.funds([account]);
+        let taken = match asset {
+            Asset::Btc => self.engine.take_btc(account, amount),
+            _ => self.engine.take_usdt(account, amount),
+        }
+        .map_err(|r| WriterError::unexpected(format!("a hold the engine refused: {r:?}")))?;
+        if taken != amount {
+            return Err(WriterError::unexpected(
+                "a hold above the account's available",
+            ));
+        }
+        self.ledgers
+            .as_mut()
+            .ok_or_else(|| WriterError::unexpected("no custody state"))?
+            .requested(account, asset, amount, client_id, day, position)?;
+        self.balances(&before, tx, false)?;
+        Ok(position)
+    }
+
+    /// Writes `withdrawal_cancelled` for the account's withdrawal `id`, still `requested`, and
+    /// the account's balance with the hold returned (record format 2, section 4); a repeat
+    /// answers the first cancel and writes nothing. A refusal changes nothing.
+    pub(crate) fn cancel_withdrawal(
+        &mut self,
+        tx: &mut Tx,
+        account: AccountId,
+        id: u64,
+    ) -> Result<Position, WriterError> {
+        let (asset, amount) = match self.custody()?.cancel_check(account, id)? {
+            Cancel::Repeat(first) => return Ok(first),
+            Cancel::New(asset, amount) => (asset, amount),
+        };
+        let position = tx
+            .push(
+                Some(account),
+                Body::Custody(CustodyEvent::WithdrawalCancelled { id }),
+            )
+            .map_err(WriterError::refused)?;
+        let before = self.funds([account]);
+        match asset {
+            Asset::Btc => self.engine.credit_btc(account, amount),
+            _ => self.engine.credit_usdt(account, amount),
+        }
+        .map_err(|r| WriterError::unexpected(format!("a release the engine refused: {r:?}")))?;
+        self.ledgers
+            .as_mut()
+            .ok_or_else(|| WriterError::unexpected("no custody state"))?
+            .cancelled(id, position)?;
+        self.balances(&before, tx, false)?;
+        Ok(position)
     }
 
     /// Writes `suspense_credited`: an operator moves a live, uncredited suspense entry of a user
@@ -1191,11 +1290,12 @@ const fn house_balance(asset: Asset, available: i128) -> Body {
     })
 }
 
-/// A balance record as `format` writes it: format 1's, or format 2's with nothing held.
+/// A balance record as `format` writes it: format 1's, or format 2's with what is held.
 fn balance(
     format: RecordFormat,
     asset: Asset,
     available: i128,
+    held: u128,
     reserved: u128,
     book: bool,
 ) -> Result<Body, WriterError> {
@@ -1209,7 +1309,7 @@ fn balance(
         RecordFormat::Two => Body::CustodyBalance(CustodyBalance {
             asset,
             available,
-            held: 0,
+            held,
             reserved,
             book,
         }),
@@ -1225,12 +1325,33 @@ fn position(free: u128, owed: u128) -> Result<i128, WriterError> {
         .ok_or_else(|| WriterError::unexpected("a balance out of range"))
 }
 
-/// A position plus its reserve: what the account holds in the asset, debt counted.
-fn held(position: i128, reserved: u128) -> Result<i128, WriterError> {
-    i128::try_from(reserved)
+/// A position plus its hold and reserve: what the account holds in the asset, debt counted.
+fn held(position: i128, hold: u128, reserved: u128) -> Result<i128, WriterError> {
+    i128::try_from(hold)
         .ok()
-        .and_then(|r| position.checked_add(r))
+        .zip(i128::try_from(reserved).ok())
+        .and_then(|(h, r)| position.checked_add(h)?.checked_add(r))
         .ok_or_else(|| WriterError::unexpected("a balance out of range"))
+}
+
+/// An account's funds in the engine, what it owes and what it holds for withdrawals, BTC then
+/// USDT.
+struct Holding {
+    funds: Funds,
+    owed: [u128; 2],
+    held: [u128; 2],
+}
+
+impl Holding {
+    /// The signed position and the reserve of side `i`: 0 for BTC, 1 for USDT.
+    fn side(&self, i: usize) -> Result<(i128, u128), WriterError> {
+        let (free, reserved) = if i == 0 {
+            (self.funds.btc_available, self.funds.btc_reserved)
+        } else {
+            (self.funds.usdt_available, self.funds.usdt_reserved)
+        };
+        Ok((position(free, self.owed[i])?, reserved))
+    }
 }
 
 fn number(order: OrderId) -> Result<u64, WriterError> {

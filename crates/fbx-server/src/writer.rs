@@ -842,6 +842,50 @@ impl Writer {
         .await
     }
 
+    /// Writes `withdrawal_requested` and the account's balance with the hold (record format
+    /// 2, section 4; spec 3's `POST /v1/withdrawals`). The withdrawal's id is the returned
+    /// position's sequence number; a repeated `client_id` answers the first record and writes
+    /// nothing.
+    ///
+    /// # Errors
+    ///
+    /// Refused, writing nothing, for a rail that is not the journal's or carries a gas asset, a
+    /// `client_id` past 2^53 - 1, a frozen account, an amount below the rail's minimum or above
+    /// the account's `available`, or one that would take the account's sum for the UTC day past
+    /// the asset's `day` in force; any other failure stops the writer.
+    pub async fn request_withdrawal(
+        &mut self,
+        account: AccountId,
+        rail: &str,
+        to: String,
+        amount: u128,
+        client_id: u64,
+        now: UtcMicros,
+    ) -> Result<Position, WriterError> {
+        self.custody_call(now, |book, tx| {
+            book.request_withdrawal(tx, account, rail, &to, amount, client_id)
+        })
+        .await
+    }
+
+    /// Writes `withdrawal_cancelled` for the account's withdrawal `id` and the account's
+    /// balance with the hold returned (record format 2, section 4; spec 3's `DELETE
+    /// /v1/withdrawals/{id}`); a repeat answers the first cancel and writes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Refused, writing nothing, for an id that is not a withdrawal of the account or one no
+    /// longer `requested`; any other failure stops the writer.
+    pub async fn cancel_withdrawal(
+        &mut self,
+        account: AccountId,
+        id: u64,
+        now: UtcMicros,
+    ) -> Result<Position, WriterError> {
+        self.custody_call(now, |book, tx| book.cancel_withdrawal(tx, account, id))
+            .await
+    }
+
     /// Writes `deposit_removed` for a transfer whose block left the chain, reversing its live
     /// disposition of `occurrence` (record format 2, section 5, `removed`). A transfer with no
     /// such live disposition is refused, writing nothing, and the writer runs on.

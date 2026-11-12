@@ -80,7 +80,6 @@ RAIL_IDS = {
 }
 MINIMUM = {"BTC": "10000", "USDT": "1000000", "ETH": "0", "TRX": "0"}
 FEE_COIN = {"bitcoin": "BTC", "ethereum": "ETH", "tron": "TRX"}
-DAY_LIMIT = {"BTC": 5_000_000, "USDT": 5_000_000_000}
 
 DECIMAL = re.compile(r"0|[1-9][0-9]*")
 NETWORK = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*")
@@ -643,9 +642,11 @@ class Replay:
         checks["a withdrawal request keeps its asset's gross flow within 2^125 (section 3)"] = self.flow[asset] + amount <= ADMIT
         checks["a withdrawal is refused while its account is frozen (section 4)"] = not self.frozen(account)
         checks["a withdrawal is at least its rail's minimum"] = rail in gen.rails and int(body["amount"]) >= int(gen.rails[rail]["minimum"])
+        checks["a withdrawal request is at most the account's available in the asset (section 4)"] = amount <= self.balance_of(account, asset)[0]
         day = (account, asset, day_of(record["time"]))
         self.daily[day] = self.daily.get(day, 0) + int(body["amount"])
-        checks["the account's withdrawals of the asset on the UTC day stay within the certification limit"] = asset in DAY_LIMIT and self.daily[day] <= DAY_LIMIT[asset]
+        limit = self.limits[asset][1] if asset in self.limits else None
+        checks["the account's withdrawals of the asset on the UTC day stay within the asset's day in force (section 4)"] = limit is not None and self.daily[day] <= limit
         self.withdrawals[record["seq"]] = Withdrawal(account, body)
         self.move(account, asset, available=-amount, held=amount)
 
