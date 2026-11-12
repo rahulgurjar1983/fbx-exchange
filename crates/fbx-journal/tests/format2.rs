@@ -311,8 +311,7 @@ fn an_upgrade_and_a_launch_carry_the_certification_limits_and_take_them_at_their
         (
             "a USDT ceiling equal to its rails' minimum",
             planted(up, |v| {
-                v["body"]["limits"]["USDT"] =
-                    serde_json::json!({"ceiling": "1000000", "day": "1000000"});
+                v["body"]["limits"]["USDT"] = serde_json::json!({"ceiling": "1000000", "day": "1000000", "exchange_day": null, "net": null});
             }),
         ),
         (
@@ -341,6 +340,73 @@ fn an_upgrade_and_a_launch_carry_the_certification_limits_and_take_them_at_their
 }
 
 #[test]
+fn pilot_caps_follow_section_2() {
+    let key = |b: u8| OperatorKey::from_bytes([b; 32]);
+    let custody = Custody::new(Vec::new(), [key(1), key(3)]).expect("custody terms");
+    let caps = |asset, exchange_day, net| {
+        let base = Limits::certification().get(asset);
+        Limits::certification().with(
+            asset,
+            AssetLimits {
+                exchange_day,
+                net,
+                ..base
+            },
+        )
+    };
+    let pilot = Limits::certification()
+        .with(
+            Asset::Btc,
+            AssetLimits {
+                ceiling: 2_100_000_000_000_000,
+                day: Some(50_000),
+                exchange_day: Some(50_000),
+                net: Some(50_000),
+            },
+        )
+        .with(
+            Asset::Usdt,
+            AssetLimits {
+                ceiling: 10_u128.pow(18),
+                day: Some(50_000_000),
+                exchange_day: Some(50_000_000),
+                net: Some(50_000_000),
+            },
+        );
+    for (what, limits) in [
+        ("the pilot's values", pilot),
+        (
+            "a net at the hard maximum",
+            caps(Asset::Btc, None, Some(2_100_000_000_000_000)),
+        ),
+        ("an exchange_day of 0", caps(Asset::Usdt, Some(0), None)),
+        ("a net of 0", caps(Asset::Usdt, None, Some(0))),
+    ] {
+        let changed = custody
+            .clone()
+            .with_limits(limits)
+            .unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(changed.limits(), &limits, "{what}");
+    }
+    for (what, limits) in [
+        ("a net for ETH", caps(Asset::Eth, None, Some(1))),
+        ("an exchange_day for TRX", caps(Asset::Trx, Some(1), None)),
+        (
+            "a net above the hard maximum",
+            caps(Asset::Btc, None, Some(2_100_000_000_000_001)),
+        ),
+        (
+            "an exchange_day above the hard maximum",
+            caps(Asset::Usdt, Some(10_u128.pow(18) + 1), None),
+        ),
+    ] {
+        custody.clone().with_limits(limits).expect_err(what);
+    }
+    assert_eq!(Limits::certification().get(Asset::Btc).net, None);
+    assert_eq!(Limits::certification().get(Asset::Usdt).exchange_day, None);
+}
+
+#[test]
 fn custody_limits_follow_section_2() {
     let key = |b: u8| OperatorKey::from_bytes([b; 32]);
     let rails = vec![Rail {
@@ -350,8 +416,17 @@ fn custody_limits_follow_section_2() {
     }];
     let custody = Custody::new(rails, [key(1), key(3)]).expect("custody terms");
     assert_eq!(custody.limits(), &Limits::certification());
-    let set =
-        |asset, ceiling, day| Limits::certification().with(asset, AssetLimits { ceiling, day });
+    let set = |asset, ceiling, day| {
+        Limits::certification().with(
+            asset,
+            AssetLimits {
+                ceiling,
+                day,
+                exchange_day: None,
+                net: None,
+            },
+        )
+    };
     let usdt = 10_u128.pow(18);
     for (what, limits) in [
         (
@@ -392,32 +467,45 @@ fn custody_limits_follow_section_2() {
     ] {
         custody.clone().with_limits(limits).expect_err(what);
     }
+}
+
+#[test]
+fn certifications_limits_are_spec_3s_with_each_ceiling_at_its_hard_maximum() {
+    let usdt = 10_u128.pow(18);
     assert_eq!(
         Limits::certification().get(Asset::Btc),
         AssetLimits {
             ceiling: 2_100_000_000_000_000,
-            day: Some(5_000_000)
+            day: Some(5_000_000),
+            exchange_day: None,
+            net: None,
         }
     );
     assert_eq!(
         Limits::certification().get(Asset::Usdt),
         AssetLimits {
             ceiling: usdt,
-            day: Some(5_000_000_000)
+            day: Some(5_000_000_000),
+            exchange_day: None,
+            net: None,
         }
     );
     assert_eq!(
         Limits::certification().get(Asset::Eth),
         AssetLimits {
             ceiling: 10_u128.pow(27),
-            day: None
+            day: None,
+            exchange_day: None,
+            net: None,
         }
     );
     assert_eq!(
         Limits::certification().get(Asset::Trx),
         AssetLimits {
             ceiling: usdt,
-            day: None
+            day: None,
+            exchange_day: None,
+            net: None,
         }
     );
     for asset in [Asset::Btc, Asset::Eth, Asset::Trx, Asset::Usdt] {

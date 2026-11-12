@@ -51,7 +51,9 @@ pub(crate) struct Ledgers {
     held: BTreeMap<(AccountId, Asset), u128>,
     withdrawals: BTreeMap<u64, Withdrawal>,
     client_ids: BTreeMap<(AccountId, u64), Position>,
-    daily: BTreeMap<(AccountId, Asset, u64), u128>,
+    daily: BTreeMap<(AccountId, Asset), (u64, u128)>,
+    exchange_daily: BTreeMap<Asset, (u64, u128)>,
+    net: BTreeMap<Asset, i128>,
 }
 
 /// A journaled withdrawal and where its state machine stands (record format 2, section 4, "The
@@ -78,6 +80,11 @@ enum State {
 pub(crate) enum Cancel {
     Repeat(Position),
     New(Asset, u128),
+}
+
+/// A day's sum as of `day`: the sum kept if it is that day's, else 0.
+fn same_day(kept: Option<(u64, u128)>, day: u64) -> u128 {
+    kept.filter(|(d, _)| *d == day).map_or(0, |(_, sum)| sum)
 }
 
 /// The UTC day of a record's time: the day a withdrawal request counts toward.
@@ -213,6 +220,8 @@ impl Ledgers {
             withdrawals: BTreeMap::new(),
             client_ids: BTreeMap::new(),
             daily: BTreeMap::new(),
+            exchange_daily: BTreeMap::new(),
+            net: BTreeMap::new(),
         })
     }
 
@@ -302,18 +311,47 @@ impl Ledgers {
         limits
             .check(self.terms.rails())
             .map_err(WriterError::refused)?;
-        if *limits == self.limits {
+        if **limits == self.limits {
             return Err(WriterError::refused(
                 "a limits_changed equal to the limits in force",
             ));
         }
-        self.limits = *limits;
+        self.limits = **limits;
         self.nonces.insert(*nonce);
         Ok(())
     }
 
     fn ceiling(&self, asset: Asset) -> u128 {
         self.limits.get(asset).ceiling
+    }
+
+    /// The asset's net deposits N (section 3, "Net deposits").
+    fn net(&self, asset: Asset) -> i128 {
+        self.net.get(&asset).copied().unwrap_or(0)
+    }
+
+    /// Whether crediting `amount` of `asset` would take N past the asset's `net` in force; an
+    /// amount past 2^126 always would.
+    fn over_net(&self, asset: Asset, amount: Option<u128>) -> bool {
+        match (self.limits.get(asset).net, amount) {
+            (None, _) => false,
+            (Some(cap), Some(a)) => i128::try_from(a)
+                .ok()
+                .and_then(|a| self.net(asset).checked_add(a))
+                .is_none_or(|n| i128::try_from(cap).is_ok_and(|cap| n > cap)),
+            (Some(_), None) => true,
+        }
+    }
+
+    fn net_by(&mut self, asset: Asset, by: i128) -> Result<(), WriterError> {
+        let n = self.net.entry(asset).or_insert(0);
+        *n = n.checked_add(by).ok_or_else(|| {
+            WriterError::unexpected(format!("{asset:?}'s net deposits out of range"))
+        })?;
+        if *n == 0 {
+            self.net.remove(&asset);
+        }
+        Ok(())
     }
 
     /// Checks section 4's equation for every asset: U + S + H + F = B + I - O + J. A hold
@@ -470,6 +508,11 @@ impl Ledgers {
         }
         let amount = units(identity)
             .ok_or_else(|| WriterError::unexpected("a suspense entry past 2^126"))?;
+        if self.over_net(asset, Some(amount)) {
+            return Err(WriterError::refused(
+                "a credit out past the asset's net deposit cap",
+            ));
+        }
         Ok((asset, amount))
     }
 
@@ -490,6 +533,7 @@ impl Ledgers {
             .ok_or_else(|| WriterError::unexpected("a credit out of range"))?;
         let s = self.suspense.entry(asset).or_insert(0);
         *s = add(*s, less)?;
+        self.net_by(asset, signed(amount)?)?;
         if let Some(d) = self.dispositions.get_mut(identity) {
             d.credited_to = Some(account);
         }
@@ -518,7 +562,9 @@ impl Ledgers {
             .ok_or_else(|| WriterError::unexpected("a removal out of range"))?;
         let asset = match kind {
             Kind::Suspense(_, asset) => {
-                if !credited_out {
+                if credited_out {
+                    self.net_by(asset, less)?;
+                } else {
                     let s = self.suspense.entry(asset).or_insert(0);
                     *s = add(*s, less)?;
                 }
@@ -529,7 +575,10 @@ impl Ledgers {
                 *h = add(*h, less)?;
                 Some(asset)
             }
-            Kind::Credited(_, asset) => Some(asset),
+            Kind::Credited(_, asset) => {
+                self.net_by(asset, less)?;
+                Some(asset)
+            }
             Kind::Foreign | Kind::Quarantined(..) => None,
         };
         if let Some(asset) = asset {
@@ -557,9 +606,10 @@ impl Ledgers {
     /// Checks a withdrawal request of `amount` on the rail made on UTC `day` by an account
     /// whose free funds in the rail's asset are `available` (section 4): a `client_id` the
     /// journal can hold, the journal's rail of a user asset, an account that owes nothing, an
-    /// amount from the rail's minimum to `available`, and the day's sum of the account's
-    /// requests, cancelled ones included, within the asset's `day` in force; and its completion
-    /// keeping G within [`ADMIT`] (section 3, "Gross flow"). Returns the asset; changes nothing.
+    /// amount from the rail's minimum to `available`, its completion keeping G within [`ADMIT`]
+    /// (section 3, "Gross flow"), a day no earlier than the asset's newest request's, and the
+    /// day's sums of the account's requests and of every account's, cancelled ones included,
+    /// within the asset's `day` and `exchange_day` in force. Returns the asset; changes nothing.
     pub(crate) fn request_check(
         &self,
         account: AccountId,
@@ -588,16 +638,23 @@ impl Ledgers {
             return Err(WriterError::refused("above the account's available"));
         }
         self.admit(asset, amount)?;
-        let limit = self.limits.get(asset).day.unwrap_or(0);
-        let sum = self
-            .daily
-            .get(&(account, asset, day))
-            .copied()
-            .unwrap_or(0)
-            .saturating_add(amount);
-        if sum > limit {
+        let (newest, everyone) = self.exchange_daily.get(&asset).copied().unwrap_or((day, 0));
+        if day < newest {
+            return Err(WriterError::refused(
+                "a request on a UTC day before the asset's newest request's",
+            ));
+        }
+        let limits = self.limits.get(asset);
+        let sum = same_day(self.daily.get(&(account, asset)).copied(), day).saturating_add(amount);
+        if sum > limits.day.unwrap_or(0) {
             return Err(WriterError::refused(
                 "past the account's withdrawals of the asset for the UTC day",
+            ));
+        }
+        let all = same_day(Some((newest, everyone)), day).saturating_add(amount);
+        if limits.exchange_day.is_some_and(|cap| all > cap) {
+            return Err(WriterError::refused(
+                "past the exchange's withdrawals of the asset for the UTC day",
             ));
         }
         Ok(asset)
@@ -614,10 +671,18 @@ impl Ledgers {
         day: u64,
         position: Position,
     ) -> Result<(), WriterError> {
-        let sum = self.daily.entry((account, asset, day)).or_insert(0);
-        *sum = sum
-            .checked_add(amount)
-            .ok_or_else(|| WriterError::unexpected("a day's sum out of range"))?;
+        for sum in [
+            self.daily.entry((account, asset)).or_insert((day, 0)),
+            self.exchange_daily.entry(asset).or_insert((day, 0)),
+        ] {
+            let before = same_day(Some(*sum), day);
+            *sum = (
+                day,
+                before
+                    .checked_add(amount)
+                    .ok_or_else(|| WriterError::unexpected("a day's sum out of range"))?,
+            );
+        }
         let held = self.held.entry((account, asset)).or_insert(0);
         *held = held
             .checked_add(amount)
@@ -829,10 +894,12 @@ impl Ledgers {
             {
                 Some(Owner::User(account)) => match self.bound(*account, rail_id) {
                     Some((address, _)) if *address == identity.to => {
-                        if units(identity).is_none_or(|a| a >= rail.minimum) {
-                            Kind::Credited(*account, asset)
-                        } else {
+                        if units(identity).is_some_and(|a| a < rail.minimum) {
                             Kind::Suspense(SuspenseReason::BelowMinimum, asset)
+                        } else if self.over_net(asset, units(identity)) {
+                            Kind::Suspense(SuspenseReason::OverLimit, asset)
+                        } else {
+                            Kind::Credited(*account, asset)
                         }
                     }
                     _ => {
@@ -905,7 +972,8 @@ impl Ledgers {
                 let h = self.house.entry(asset).or_insert(0);
                 *h = add(*h, amount)?;
             }
-            Kind::Credited(..) | Kind::Foreign | Kind::Quarantined(..) => {}
+            Kind::Credited(_, asset) => self.net_by(asset, amount)?,
+            Kind::Foreign | Kind::Quarantined(..) => {}
         }
         if let Some(asset) = asset {
             let i = self.inflow.entry(asset).or_insert(0);

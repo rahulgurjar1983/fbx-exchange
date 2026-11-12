@@ -220,7 +220,32 @@ fn limits_breaches() -> Vec<(&'static str, String)> {
             }),
         ),
         (
-            "a BTC entry with a third field",
+            "a BTC entry without its net",
+            planted(&at(82), |v| {
+                object_at(v, "/body/limits/BTC").remove("net");
+            }),
+        ),
+        (
+            "a TRX entry without its exchange_day",
+            planted(&at(82), |v| {
+                object_at(v, "/body/limits/TRX").remove("exchange_day");
+            }),
+        ),
+        ("a net for ETH", set(82, "/body/limits/ETH/net", json!("1"))),
+        (
+            "an exchange_day for TRX",
+            set(82, "/body/limits/TRX/exchange_day", json!("1")),
+        ),
+        (
+            "a net above its hard maximum",
+            set(82, "/body/limits/USDT/net", json!("1000000000000000001")),
+        ),
+        (
+            "an exchange_day written 02",
+            set(82, "/body/limits/USDT/exchange_day", json!("02")),
+        ),
+        (
+            "a BTC entry with a fifth field",
             planted(&at(82), |v| {
                 object_at(v, "/body/limits/BTC").insert("hour".to_owned(), json!("1"));
             }),
@@ -789,6 +814,11 @@ fn edges() -> Vec<(&'static str, String)> {
             "a clock_error_ns of 0",
             set(80, "/body/clock_error_ns", json!(0)),
         ),
+    ]
+}
+
+fn limits_edges() -> Vec<(&'static str, String)> {
+    vec![
         ("a day of 0", set(82, "/body/limits/USDT/day", json!("0"))),
         (
             "a day equal to its ceiling",
@@ -807,7 +837,27 @@ fn edges() -> Vec<(&'static str, String)> {
             set(
                 82,
                 "/body/limits/USDT",
-                json!({"ceiling": "1000000", "day": "1000000"}),
+                json!({"ceiling": "1000000", "day": "1000000", "exchange_day": null, "net": null}),
+            ),
+        ),
+        (
+            "a net at its hard maximum",
+            set(82, "/body/limits/BTC/net", json!("2100000000000000")),
+        ),
+        (
+            "an exchange_day and a net of 0",
+            set(
+                82,
+                "/body/limits/USDT",
+                json!({"ceiling": "1000000000000", "day": "0", "exchange_day": "0", "net": "0"}),
+            ),
+        ),
+        (
+            "no net and no exchange_day",
+            set(
+                82,
+                "/body/limits/USDT",
+                json!({"ceiling": "1000000000000", "day": "1000000000", "exchange_day": null, "net": null}),
             ),
         ),
     ]
@@ -815,7 +865,7 @@ fn edges() -> Vec<(&'static str, String)> {
 
 #[test]
 fn values_at_the_edges_of_section_4s_grammars_are_taken_and_re_encode() {
-    for (name, line) in edges() {
+    for (name, line) in edges().into_iter().chain(limits_edges()) {
         let record = Record::parse_line(&line).unwrap_or_else(|e| panic!("{name} refused: {e}"));
         assert_eq!(record.to_line().expect("encodes"), line, "{name}");
     }

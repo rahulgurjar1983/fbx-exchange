@@ -4370,17 +4370,19 @@ fn usdt_limits(ceiling: u128, day: u128) -> Limits {
         AssetLimits {
             ceiling,
             day: Some(day),
+            exchange_day: None,
+            net: None,
         },
     )
 }
 
-fn limits_signed_by(keys: &[SigningKey; 2], limits: Limits, nonce: u128) -> CustodyEvent {
+fn limits_signed_by(keys: &[SigningKey; 2], limits: &Limits, nonce: u128) -> CustodyEvent {
     let blank = OperatorSignature {
         operator: OperatorKey::from_bytes([0; 32]),
         signature: [0; 64],
     };
     let message = CustodyEvent::LimitsChanged {
-        limits,
+        limits: Box::new(*limits),
         nonce,
         operators: [blank; 2],
     }
@@ -4392,13 +4394,13 @@ fn limits_signed_by(keys: &[SigningKey; 2], limits: Limits, nonce: u128) -> Cust
     });
     signatures.sort_by_key(|s| s.operator);
     CustodyEvent::LimitsChanged {
-        limits,
+        limits: Box::new(*limits),
         nonce,
         operators: signatures,
     }
 }
 
-async fn change(w: &mut Writer, limits: Limits, nonce: u128) -> Result<Position, WriterError> {
+async fn change(w: &mut Writer, limits: &Limits, nonce: u128) -> Result<Position, WriterError> {
     w.change_limits(
         limits_signed_by(&operators(), limits, nonce),
         UtcMicros::new(T0 + 2_000),
@@ -4459,7 +4461,7 @@ async fn a_lowered_ceiling_holds_arrivals_and_adjustments_from_its_record_on_and
             .await
             .contains("deposit_credited")
     );
-    change(&mut writer, usdt_limits(MILLION_USDT, 1_000_000_000), 1)
+    change(&mut writer, &usdt_limits(MILLION_USDT, 1_000_000_000), 1)
         .await
         .expect("both operators lower USDT's ceiling");
     assert_eq!(kind_of_last(&writer).await, "limits_changed ");
@@ -4511,7 +4513,7 @@ async fn a_lowered_ceiling_holds_arrivals_and_adjustments_from_its_record_on_and
         held.contains("over_ceiling"),
         "the lowered ceiling survives a restart: {held}"
     );
-    change(&mut writer, Limits::certification(), 2)
+    change(&mut writer, &Limits::certification(), 2)
         .await
         .expect("both operators raise it again");
     assert!(
@@ -4522,7 +4524,7 @@ async fn a_lowered_ceiling_holds_arrivals_and_adjustments_from_its_record_on_and
     restarted(&w, writer).await;
 }
 
-fn signed_over_the_house_tag(limits: Limits, nonce: u128) -> CustodyEvent {
+fn signed_over_the_house_tag(limits: &Limits, nonce: u128) -> CustodyEvent {
     let message = limits_signed_by(&operators(), limits, nonce)
         .signed_message()
         .expect("a limits_changed");
@@ -4534,7 +4536,7 @@ fn signed_over_the_house_tag(limits: Limits, nonce: u128) -> CustodyEvent {
     });
     signatures.sort_by_key(|s| s.operator);
     CustodyEvent::LimitsChanged {
-        limits,
+        limits: Box::new(*limits),
         nonce,
         operators: signatures,
     }
@@ -4547,17 +4549,17 @@ async fn a_limits_change_needs_both_keys_a_fresh_nonce_of_either_signed_kind_and
     let stranger = signing_key(&"7".repeat(64));
     let [first, _] = operators();
     let lowered = usdt_limits(MILLION_USDT, 0);
-    let other_map = match limits_signed_by(&operators(), lowered, 40) {
+    let other_map = match limits_signed_by(&operators(), &lowered, 40) {
         CustodyEvent::LimitsChanged {
             nonce, operators, ..
         } => CustodyEvent::LimitsChanged {
-            limits: usdt_limits(MILLION_USDT, 1),
+            limits: Box::new(usdt_limits(MILLION_USDT, 1)),
             nonce,
             operators,
         },
         other => panic!("{other:?}"),
     };
-    let house_tagged = signed_over_the_house_tag(lowered, 41);
+    let house_tagged = signed_over_the_house_tag(&lowered, 41);
     adjust(
         &mut writer,
         adjustment(Asset::Usdt, 5, AdjustReason::Gain, 7),
@@ -4569,35 +4571,35 @@ async fn a_limits_change_needs_both_keys_a_fresh_nonce_of_either_signed_kind_and
     for (name, request) in [
         (
             "a key not the generation's",
-            limits_signed_by(&[first.clone(), stranger], lowered, 30),
+            limits_signed_by(&[first.clone(), stranger], &lowered, 30),
         ),
         (
             "one key twice",
-            limits_signed_by(&[first.clone(), first.clone()], lowered, 31),
+            limits_signed_by(&[first.clone(), first.clone()], &lowered, 31),
         ),
         ("a valid signature over another map", other_map),
         ("a signature over fbx-house-adjusted-v1", house_tagged),
         (
             "a nonce a house_adjusted used",
-            limits_signed_by(&operators(), lowered, 7),
+            limits_signed_by(&operators(), &lowered, 7),
         ),
         (
             "the limits in force",
-            limits_signed_by(&operators(), Limits::certification(), 32),
+            limits_signed_by(&operators(), &Limits::certification(), 32),
         ),
         (
             "a ceiling below the USDT rail's minimum",
-            limits_signed_by(&operators(), usdt_limits(999_999, 0), 33),
+            limits_signed_by(&operators(), &usdt_limits(999_999, 0), 33),
         ),
         (
             "a ceiling above the hard maximum",
-            limits_signed_by(&operators(), usdt_limits(10_u128.pow(18) + 1, 0), 34),
+            limits_signed_by(&operators(), &usdt_limits(10_u128.pow(18) + 1, 0), 34),
         ),
         (
             "a day above the ceiling",
             limits_signed_by(
                 &operators(),
-                usdt_limits(MILLION_USDT, MILLION_USDT + 1),
+                &usdt_limits(MILLION_USDT, MILLION_USDT + 1),
                 35,
             ),
         ),
@@ -4610,10 +4612,10 @@ async fn a_limits_change_needs_both_keys_a_fresh_nonce_of_either_signed_kind_and
         before,
         "a refused change writes nothing"
     );
-    change(&mut writer, usdt_limits(1_000_000, 1_000_000), 8)
+    change(&mut writer, &usdt_limits(1_000_000, 1_000_000), 8)
         .await
         .expect("a ceiling equal to the rail's minimum, and a day equal to it");
-    change(&mut writer, usdt_limits(MILLION_USDT, 0), 9)
+    change(&mut writer, &usdt_limits(MILLION_USDT, 0), 9)
         .await
         .expect("a day of 0");
     let reused = adjust(
@@ -4623,13 +4625,13 @@ async fn a_limits_change_needs_both_keys_a_fresh_nonce_of_either_signed_kind_and
     .await
     .expect_err("a nonce a limits_changed used");
     assert!(reused.is_refused(), "{reused:?}");
-    let reused = change(&mut writer, usdt_limits(MILLION_USDT, 5), 9)
+    let reused = change(&mut writer, &usdt_limits(MILLION_USDT, 5), 9)
         .await
         .expect_err("a nonce used before, with another map");
     assert!(reused.is_refused(), "{reused:?}");
     let mut writer = restarted(&w, writer).await;
     for nonce in [7, 8, 9] {
-        let reused = change(&mut writer, usdt_limits(MILLION_USDT, 7), nonce)
+        let reused = change(&mut writer, &usdt_limits(MILLION_USDT, 7), nonce)
             .await
             .expect_err("a nonce used before the restart");
         assert!(reused.is_refused(), "{reused:?}");
@@ -4648,7 +4650,7 @@ async fn a_limits_change_needs_both_keys_a_fresh_nonce_of_either_signed_kind_and
 async fn a_recovery_after_a_limits_change_keeps_the_changed_limits() {
     let w = world().await;
     let mut writer = usdt_writer(&w).await;
-    change(&mut writer, usdt_limits(MILLION_USDT, 0), 1)
+    change(&mut writer, &usdt_limits(MILLION_USDT, 0), 1)
         .await
         .expect("both operators lower USDT's ceiling");
     let parent = Checkpoint::new(
@@ -4744,6 +4746,8 @@ fn btc_day(day: u128) -> Limits {
         AssetLimits {
             ceiling: 2_100_000_000_000_000,
             day: Some(day),
+            exchange_day: None,
+            net: None,
         },
     )
 }
@@ -4928,7 +4932,7 @@ async fn a_days_withdrawals_stay_within_the_day_in_force_cancels_counted_and_res
     withdraw(&mut writer, A, 2_000_000, 3, T0 + 3_000)
         .await
         .expect("exactly at the certification day, the refusal counting nothing");
-    change(&mut writer, btc_day(4_000_000), 1)
+    change(&mut writer, &btc_day(4_000_000), 1)
         .await
         .expect("both operators lower BTC's day mid-day");
     let refused = withdraw(&mut writer, A, 10_000, 4, T0 + 3_000)
@@ -4940,7 +4944,7 @@ async fn a_days_withdrawals_stay_within_the_day_in_force_cancels_counted_and_res
         .await
         .expect_err("the day's sum and the lowered day survive a restart");
     assert!(refused.is_refused(), "{refused:?}");
-    change(&mut writer, btc_day(6_000_000), 2)
+    change(&mut writer, &btc_day(6_000_000), 2)
         .await
         .expect("a raise");
     withdraw(&mut writer, A, 1_000_000, 6, T0 + 3_000)
@@ -4949,7 +4953,7 @@ async fn a_days_withdrawals_stay_within_the_day_in_force_cancels_counted_and_res
     withdraw(&mut writer, A, 1_000_000, 7, T0 + DAY)
         .await
         .expect("the next UTC day counts from zero");
-    change(&mut writer, btc_day(0), 3)
+    change(&mut writer, &btc_day(0), 3)
         .await
         .expect("a day of 0");
     let refused = withdraw(&mut writer, A, 10_000, 8, T0 + 2 * DAY)
@@ -5042,4 +5046,422 @@ async fn a_forged_withdrawal_request_or_cancel_is_refused_on_replay_at_its_own_r
             "{name}: {refused}"
         );
     }
+}
+
+const USDT_ADDRESS_B: &str = "0x90F79bf6EB2c4f870365E785982E1f101E93b906";
+
+fn usdt_net(net: Option<u128>) -> Limits {
+    let base = Limits::certification().get(Asset::Usdt);
+    Limits::certification().with(Asset::Usdt, AssetLimits { net, ..base })
+}
+
+fn btc_exchange_day(exchange_day: Option<u128>) -> Limits {
+    let base = Limits::certification().get(Asset::Btc);
+    Limits::certification().with(
+        Asset::Btc,
+        AssetLimits {
+            exchange_day,
+            ..base
+        },
+    )
+}
+
+fn usdt_to_b(amount: u128, txid: u8) -> Identity {
+    transfer(
+        USDT_ADDRESS_B,
+        amount,
+        txid,
+        Some(USDT_TOKEN),
+        "ethereum-anvil",
+    )
+}
+
+async fn pilot_writer(w: &World) -> Writer {
+    let mut writer = usdt_writer(w).await;
+    handle(&mut writer, Request::OpenAccount(B)).await;
+    writer.request_address(B, USDT_RAIL).expect("asked");
+    writer
+        .address(
+            B,
+            USDT_RAIL,
+            USDT_ADDRESS_B.to_owned(),
+            UtcMicros::new(T0 + 2_000),
+        )
+        .await
+        .expect("bound");
+    writer
+}
+
+/// The kind and reason of the transfer's disposition, once the writer has journaled it.
+async fn arrived(w: &mut Writer, identity: Identity) -> String {
+    credit(w, USDT_RAIL, identity, block(310))
+        .await
+        .expect("an arrival is journaled");
+    let line = lines(w)
+        .await
+        .into_iter()
+        .rev()
+        .find(|l| l.contains("\"identity\""))
+        .expect("the disposition");
+    let v: serde_json::Value = serde_json::from_str(&line).expect("json");
+    format!(
+        "{} {}",
+        v["kind"].as_str().expect("a kind"),
+        v["body"]["reason"].as_str().unwrap_or("")
+    )
+    .trim_end()
+    .to_owned()
+}
+
+#[tokio::test]
+async fn a_credit_past_the_net_cap_waits_in_suspense_and_is_credited_out_once_there_is_room() {
+    let w = world().await;
+    let mut writer = pilot_writer(&w).await;
+    change(&mut writer, &usdt_net(Some(0)), 1)
+        .await
+        .expect("a net of 0");
+    assert_eq!(
+        arrived(&mut writer, usdt(1_000_000, 1)).await,
+        "deposit_suspense over_limit",
+        "with N at 0 a net of 0 holds every credit"
+    );
+    let suspense = last_balance(
+        &lines(&writer).await,
+        ledger_id(Ledger::Suspense, Asset::Usdt),
+        "USDT",
+    );
+    assert_eq!(suspense.0, "1000000", "the over-limit entry is suspense");
+    change(&mut writer, &usdt_net(Some(50_000_000)), 2)
+        .await
+        .expect("the pilot's net");
+    assert_eq!(
+        arrived(&mut writer, usdt(30_000_000, 2)).await,
+        "deposit_credited"
+    );
+    assert_eq!(
+        arrived(&mut writer, usdt_to_b(20_000_000, 3)).await,
+        "deposit_credited",
+        "B's credit brings the exchange's N exactly to the cap"
+    );
+    let held = usdt(1_000_000, 4);
+    assert_eq!(
+        arrived(&mut writer, held.clone()).await,
+        "deposit_suspense over_limit"
+    );
+    assert_eq!(writer.engine().funds(A).usdt_available, 30_000_000);
+    assert_eq!(
+        arrived(&mut writer, usdt(999_999, 5)).await,
+        "deposit_suspense below_minimum"
+    );
+    assert_eq!(
+        arrived(&mut writer, usdt(10_u128.pow(18) + 1, 6)).await,
+        "deposit_quarantined over_ceiling"
+    );
+    let refused = credit_out(&mut writer, &held, 1, A)
+        .await
+        .expect_err("no room under the cap");
+    assert!(refused.is_refused(), "{refused:?}");
+    remove(&mut writer, &usdt_to_b(20_000_000, 3), 1)
+        .await
+        .expect("B's credit is removed");
+    credit_out(&mut writer, &held, 1, A)
+        .await
+        .expect("the removal made room");
+    assert_eq!(writer.engine().funds(A).usdt_available, 31_000_000);
+    change(&mut writer, &usdt_net(Some(10_000_000)), 3)
+        .await
+        .expect("a net below N");
+    assert_eq!(
+        arrived(&mut writer, usdt(1_000_000, 7)).await,
+        "deposit_suspense over_limit"
+    );
+    assert_eq!(
+        writer.engine().funds(A).usdt_available,
+        31_000_000,
+        "what was credited stays"
+    );
+    let mut writer = restarted(&w, writer).await;
+    assert_eq!(
+        arrived(&mut writer, usdt(1_000_000, 8)).await,
+        "deposit_suspense over_limit",
+        "N and the cap survive a restart"
+    );
+    change(&mut writer, &usdt_net(Some(32_000_000)), 4)
+        .await
+        .expect("a raise");
+    assert_eq!(
+        arrived(&mut writer, usdt(1_000_000, 9)).await,
+        "deposit_credited",
+        "N exactly at the raised cap"
+    );
+    assert_eq!(
+        arrived(&mut writer, usdt(1_000_000, 10)).await,
+        "deposit_suspense over_limit"
+    );
+    change(&mut writer, &usdt_net(None), 5)
+        .await
+        .expect("no cap");
+    assert_eq!(
+        arrived(&mut writer, usdt(1_000_000, 11)).await,
+        "deposit_credited"
+    );
+    restarted(&w, writer).await;
+}
+
+#[tokio::test]
+async fn the_whole_exchanges_withdrawals_per_utc_day_stay_within_exchange_day() {
+    let w = world().await;
+    let mut writer = funded_writer(&w, 100_000).await;
+    let now = UtcMicros::new(T0 + 2_000);
+    writer.request_address(B, BTC_RAIL).expect("asked");
+    writer
+        .address(B, BTC_RAIL, ADDRESS_B.to_owned(), now)
+        .await
+        .expect("bound");
+    credit(
+        &mut writer,
+        BTC_RAIL,
+        btc(ADDRESS_B, 100_000, 2),
+        block(201),
+    )
+    .await
+    .expect("B's credit");
+    change(&mut writer, &btc_exchange_day(Some(50_000)), 1)
+        .await
+        .expect("an exchange_day");
+    let first = withdraw(&mut writer, A, 30_000, 1, T0 + 3_000)
+        .await
+        .expect("A's request");
+    let refused = withdraw(&mut writer, B, 20_001, 1, T0 + 3_000)
+        .await
+        .expect_err("past the exchange's day");
+    assert!(refused.is_refused(), "{refused:?}");
+    withdraw(&mut writer, B, 20_000, 2, T0 + 3_000)
+        .await
+        .expect("the exchange's sum exactly at its day, the refusal counting nothing");
+    cancel(&mut writer, A, first.seq())
+        .await
+        .expect("cancelled");
+    let refused = withdraw(&mut writer, B, 10_000, 3, T0 + 3_000)
+        .await
+        .expect_err("a cancelled request still counts toward the exchange's day");
+    assert!(refused.is_refused(), "{refused:?}");
+    change(&mut writer, &btc_exchange_day(Some(40_000)), 2)
+        .await
+        .expect("an exchange_day below the day's sum");
+    let mut writer = restarted(&w, writer).await;
+    let refused = withdraw(&mut writer, B, 10_000, 4, T0 + 3_000)
+        .await
+        .expect_err("the sum and the lowered day survive a restart");
+    assert!(refused.is_refused(), "{refused:?}");
+    change(&mut writer, &btc_exchange_day(None), 3)
+        .await
+        .expect("no exchange_day");
+    withdraw(&mut writer, B, 10_000, 5, T0 + 3_000)
+        .await
+        .expect("null is no limit");
+    change(&mut writer, &btc_exchange_day(Some(50_000)), 4)
+        .await
+        .expect("an exchange_day again");
+    withdraw(&mut writer, A, 30_000, 6, T0 + DAY)
+        .await
+        .expect("the next UTC day counts from zero");
+    let refused = withdraw(&mut writer, B, 10_000, 6, T0 + 3_000)
+        .await
+        .expect_err("a request on a UTC day before the newest request's");
+    assert!(refused.is_refused(), "{refused:?}");
+    restarted(&w, writer).await;
+}
+
+fn usdt_balance(account: AccountId, available: i128) -> (Option<AccountId>, Body) {
+    (
+        Some(account),
+        Body::CustodyBalance(CustodyBalance {
+            asset: Asset::Usdt,
+            available,
+            held: 0,
+            reserved: 0,
+            book: false,
+        }),
+    )
+}
+
+#[tokio::test]
+async fn a_forged_credit_past_the_net_cap_or_an_over_limit_that_fits_is_refused_on_replay() {
+    let [operator, _] = operators();
+    let identity = usdt(1_000_000, 2);
+    for (name, net, credited) in [
+        ("a credit past the cap", 50_000_000, true),
+        ("an over_limit that fits", 50_000_000, false),
+        ("a credit out past the cap", 0, true),
+    ] {
+        let w = world().await;
+        let mut writer = pilot_writer(&w).await;
+        change(&mut writer, &usdt_net(Some(net)), 1)
+            .await
+            .expect("a net");
+        let forged = if name == "a credit out past the cap" {
+            assert_eq!(
+                arrived(&mut writer, identity.clone()).await,
+                "deposit_suspense over_limit"
+            );
+            vec![
+                (
+                    Some(A),
+                    Body::Custody(CustodyEvent::SuspenseCredited {
+                        identity: identity.clone(),
+                        occurrence: 1,
+                        operator: operator_key(&operator),
+                        evidence: "the sender proved the transfer was theirs".to_owned(),
+                    }),
+                ),
+                usdt_balance(A, 1_000_000),
+                ledger_balance(Ledger::Suspense, Asset::Usdt, 0),
+            ]
+        } else if credited {
+            assert_eq!(
+                arrived(&mut writer, usdt(50_000_000, 1)).await,
+                "deposit_credited"
+            );
+            vec![
+                (
+                    Some(A),
+                    Body::Custody(CustodyEvent::DepositCredited {
+                        rail: USDT_RAIL.to_owned(),
+                        block: block(311),
+                        identity: identity.clone(),
+                        occurrence: 1,
+                    }),
+                ),
+                usdt_balance(A, 51_000_000),
+            ]
+        } else {
+            vec![
+                (
+                    Some(ledger_id(Ledger::Suspense, Asset::Usdt)),
+                    Body::Custody(CustodyEvent::DepositSuspense {
+                        rail: USDT_RAIL.to_owned(),
+                        asset: Asset::Usdt,
+                        block: block(311),
+                        identity: identity.clone(),
+                        occurrence: 1,
+                        reason: SuspenseReason::OverLimit,
+                    }),
+                ),
+                ledger_balance(Ledger::Suspense, Asset::Usdt, 1_000_000),
+            ]
+        };
+        let head = writer.head();
+        drop(writer);
+        tokio::time::sleep(PAST_LEASE).await;
+        w.forge_in(RecordFormat::Two, forged).await;
+        tokio::time::sleep(PAST_LEASE).await;
+        let refused = w
+            .start_format_2_with("b", signed_custody(deposit_rails()))
+            .await
+            .expect_err(name);
+        let at = Position::new(head.generation(), head.seq() + 1);
+        assert!(
+            refused.is_replay() && refused.to_string().starts_with(&format!("replay at {at}:")),
+            "{name}: {refused}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_recovery_after_credits_keeps_the_net_deposits() {
+    let w = world().await;
+    let mut writer = pilot_writer(&w).await;
+    change(&mut writer, &usdt_net(Some(50_000_000)), 1)
+        .await
+        .expect("the pilot's net");
+    assert_eq!(
+        arrived(&mut writer, usdt(50_000_000, 1)).await,
+        "deposit_credited"
+    );
+    let parent = Checkpoint::new(
+        writer.head(),
+        writer
+            .records()
+            .await
+            .expect("records")
+            .last()
+            .expect("a record")
+            .hash()
+            .expect("a hash"),
+    );
+    drop(writer);
+    tokio::time::sleep(PAST_LEASE).await;
+    let mut db = JournalDb::connect(&w.writer_url, "recovery", LEASE)
+        .await
+        .expect("the lease is free");
+    let (_, record) = Chain::recover(
+        Generation::new(0x4d5e_6f7a_8b9c_0d1e_2f3a_4b5c_6d7e_8f90),
+        parent,
+        RecordFormat::Two,
+        Vec::new(),
+        UtcMicros::new(T0 + 90_000_000),
+    )
+    .expect("a recovery record");
+    db.append(&[record]).await.expect("append");
+    drop(db);
+    tokio::time::sleep(PAST_LEASE).await;
+    let mut writer = w
+        .start_format_2_with("c", signed_custody(deposit_rails()))
+        .await
+        .expect("the recovered journal replays");
+    assert_eq!(
+        arrived(&mut writer, usdt(1_000_000, 2)).await,
+        "deposit_suspense over_limit",
+        "the recovery's generation keeps N"
+    );
+}
+
+#[tokio::test]
+async fn removing_a_credited_out_entry_into_debt_takes_its_full_amount_out_of_n_once() {
+    let w = world().await;
+    let mut writer = pilot_writer(&w).await;
+    change(&mut writer, &usdt_net(Some(3_000_000)), 1)
+        .await
+        .expect("a net");
+    let entry = usdt(999_999, 20);
+    assert_eq!(
+        arrived(&mut writer, entry.clone()).await,
+        "deposit_suspense below_minimum"
+    );
+    assert_eq!(
+        arrived(&mut writer, usdt(2_000_000, 21)).await,
+        "deposit_credited"
+    );
+    credit_out(&mut writer, &entry, 1, A)
+        .await
+        .expect("N is 2,999,999");
+    writer
+        .request_withdrawal(
+            A,
+            USDT_RAIL,
+            USDT_TO.to_owned(),
+            2_999_999,
+            1,
+            UtcMicros::new(T0 + 3_000),
+        )
+        .await
+        .expect("everything held");
+    remove(&mut writer, &entry, 1)
+        .await
+        .expect("the credited-out entry is removed, all of it into debt");
+    assert_eq!(
+        arrived(&mut writer, usdt(1_000_000, 22)).await,
+        "deposit_credited",
+        "N is 2,000,000: the removal took its amount out"
+    );
+    change(&mut writer, &usdt_net(Some(3_999_999)), 2)
+        .await
+        .expect("a raise");
+    assert_eq!(
+        arrived(&mut writer, usdt(1_000_000, 23)).await,
+        "deposit_suspense over_limit",
+        "N is 3,000,000: the removal took its amount out once"
+    );
+    restarted(&w, writer).await;
 }

@@ -313,7 +313,15 @@ def resigned_change(limits=None, nonce=None, tag=b"fbx-limits-changed-v1"):
 def asset_limits(asset, ceiling, day):
     def limits(doc):
         changed = copy.deepcopy(certification(doc))
-        changed[asset] = {"ceiling": str(ceiling), "day": None if day is None else str(day)}
+        changed[asset] = {"ceiling": str(ceiling), "day": None if day is None else str(day), "exchange_day": None, "net": None}
+        return changed
+    return limits
+
+
+def capped(asset, key):
+    def limits(doc):
+        changed = copy.deepcopy(certification(doc))
+        changed[asset][key] = "1"
         return changed
     return limits
 
@@ -321,7 +329,7 @@ def asset_limits(asset, ceiling, day):
 def usdt_ceiling(ceiling, day):
     def limits(doc):
         changed = copy.deepcopy(certification(doc))
-        changed["USDT"] = {"ceiling": str(ceiling), "day": str(day)}
+        changed["USDT"] = {"ceiling": str(ceiling), "day": str(day), "exchange_day": None, "net": None}
         return changed
     return limits
 
@@ -335,7 +343,7 @@ def after_the_change(records):
         lines = doc["journals"][0]["lines"]
         end = len(lines) - 1
         tail = json.loads(lines[end]["line"])
-        made = [dict(r, fmt=2, gen=tail["gen"], prev="", time=tail["time"]) for r in records(doc)]
+        made = [dict(r, fmt=2, gen=tail["gen"], prev="", time=r.get("time", tail["time"])) for r in records(doc)]
         return insert_after(doc, end, made)
     return build
 
@@ -385,12 +393,92 @@ def cancelled_twice(doc):
     return insert_after(doc, at + 1, [{k: r[k] for k in ("account", "body", "kind", "fmt", "gen", "time")} | {"prev": ""} for r in again])
 
 
+BTC_USER = "00000000000000000000000000000011"
+BTC_SUSPENSE = "ff020000000000000000000000425443"
+
+
+def last_balance_body(doc, account, asset):
+    lines = doc["journals"][0]["lines"]
+    return [json.loads(i["line"]) for i in lines if json.loads(i["line"])["kind"] == "balance" and json.loads(i["line"])["account"] == account and json.loads(i["line"])["body"]["asset"] == asset][-1]["body"]
+
+
+def btc_identity(amount, byte):
+    return {"amount": str(amount), "k": 0, "network": "bitcoin-regtest", "to": "bcrt1qdepositaddressforaccount11xxxxxxxxx", "token": None, "txid": byte * 32}
+
+
+def moved(body, by):
+    return dict(body, available=str(int(body["available"]) + by))
+
+
+def btc_caps_then(entry, then):
+    def records(doc):
+        limits = copy.deepcopy(certification(doc))
+        limits["BTC"].update(entry)
+        change = signed_as(doc, b"fbx-limits-changed-v1", {"limits": limits, "nonce": "73" * 16})
+        return [{"account": None, "body": change, "kind": "limits_changed"}] + then(doc)
+    return records
+
+
+def btc_credit(amount):
+    def then(doc):
+        body = {"block": {"hash": "7e" * 32, "height": 320}, "identity": btc_identity(amount, "7f"), "occurrence": 1, "rail": "BTC/bitcoin-regtest"}
+        return [
+            {"account": BTC_USER, "body": body, "kind": "deposit_credited"},
+            {"account": BTC_USER, "body": moved(last_balance_body(doc, BTC_USER, "BTC"), amount), "kind": "balance"},
+        ]
+    return then
+
+
+def btc_over_limit(amount, credit_out=False, raise_to=None):
+    def then(doc):
+        body = {"asset": "BTC", "block": {"hash": "7e" * 32, "height": 320}, "identity": btc_identity(amount, "7f"), "occurrence": 1, "rail": "BTC/bitcoin-regtest", "reason": "over_limit"}
+        suspense = last_balance_body(doc, BTC_SUSPENSE, "BTC")
+        made = [
+            {"account": BTC_SUSPENSE, "body": body, "kind": "deposit_suspense"},
+            {"account": BTC_SUSPENSE, "body": moved(suspense, amount), "kind": "balance"},
+        ]
+        if raise_to:
+            limits = copy.deepcopy(certification(doc))
+            limits["BTC"]["net"] = raise_to
+            made.append({"account": None, "body": signed_as(doc, b"fbx-limits-changed-v1", {"limits": limits, "nonce": "74" * 16}), "kind": "limits_changed"})
+        if credit_out:
+            operator = record_like(doc, "suspense_credited")["body"]["operator"]
+            out = {"evidence": "the sender proved the transfer was theirs", "identity": btc_identity(amount, "7f"), "occurrence": 1, "operator": operator}
+            made += [
+                {"account": BTC_USER, "body": out, "kind": "suspense_credited"},
+                {"account": BTC_USER, "body": moved(last_balance_body(doc, BTC_USER, "BTC"), amount), "kind": "balance"},
+                {"account": BTC_SUSPENSE, "body": suspense, "kind": "balance"},
+            ]
+        return made
+    return then
+
+
+def btc_request(amount, time=None):
+    def then(doc):
+        held = last_balance_body(doc, BTC_USER, "BTC")
+        request = {"account": BTC_USER, "body": {"amount": str(amount), "client_id": 5, "fee": "0", "rail": "BTC/bitcoin-regtest", "to": "bcrt1qtesterwithdrawaladdressxxxxxxxxxxx"}, "kind": "withdrawal_requested"}
+        balance = {"account": BTC_USER, "body": dict(held, available=str(int(held["available"]) - amount), held=str(int(held["held"]) + amount)), "kind": "balance"}
+        if time:
+            request["time"] = balance["time"] = time
+        return [request, balance]
+    return then
+
+
+def eth_quarantined_on_its_own_rail_to_a_usdt_address(doc):
+    address = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8"
+    identity = {"amount": str(10**27 + 1), "k": 0, "network": "ethereum-anvil", "to": address, "token": None, "txid": "8a" * 32}
+    return [
+        {"account": BTC_USER, "body": {"address": address, "rail": "USDT/ethereum-anvil"}, "kind": "deposit_address"},
+        {"account": None, "body": {"asset": "ETH", "block": {"hash": "8b" * 32, "height": 330}, "identity": identity, "occurrence": 1, "rail": "ETH/ethereum-anvil", "reason": "over_ceiling"}, "kind": "deposit_quarantined"},
+    ]
+
+
 def recovered_after_a_change(amount):
     def build(doc):
         launch = [json.loads(i["line"]) for i in doc["journals"][1]["lines"]]
         gen, t = launch[0]["gen"], launch[0]["time"]
         lowered = copy.deepcopy(launch[0]["body"]["limits"])
-        lowered["USDT"] = {"ceiling": str(LOWERED_USDT), "day": "0"}
+        lowered["USDT"] = {"ceiling": str(LOWERED_USDT), "day": "0", "exchange_day": None, "net": None}
         change = {"account": None, "body": signed_as(doc, b"fbx-limits-changed-v1", {"limits": lowered, "nonce": "5e" * 16}), "kind": "limits_changed"}
         records = launch + [change]
         for n, r in enumerate(records, 1):
@@ -751,6 +839,10 @@ def main():
             "a recovery after a limits_changed, then a transfer above the changed ceiling quarantined": recovered_after_a_change(LOWERED_USDT + 1),
             "a BTC withdrawal of exactly the account's available, under a raised day": after_the_change(btc_day_then_request(2 * 10**7, 10_075_000)),
             "a BTC withdrawal that brings the day's sum exactly to a lowered day": after_the_change(btc_day_then_request(75_000, 10_000)),
+            "a BTC credit that brings N exactly to the net": after_the_change(btc_caps_then({"net": "100000"}, btc_credit(10_000))),
+            "a BTC transfer past the net, held over_limit": after_the_change(btc_caps_then({"net": "90000"}, btc_over_limit(10_000))),
+            "an over_limit entry credited out once a raise makes room": after_the_change(btc_caps_then({"net": "90000"}, btc_over_limit(10_000, credit_out=True, raise_to="100000"))),
+            "a BTC withdrawal that brings the exchange's day exactly to exchange_day": after_the_change(btc_caps_then({"exchange_day": "75000"}, btc_request(10_000))),
         }.items():
             path = Path(tmp) / "taken.json"
             path.write_text(json.dumps(build(doc)))
@@ -774,6 +866,8 @@ def main():
             "a limits_changed whose USDT day is above its ceiling": (resigned_change(limits=usdt_ceiling(10**12, 10**12 + 1)), "a limits map follows section 2"),
             "a limits_changed whose BTC day is null": (resigned_change(limits=asset_limits("BTC", 10**8, None)), "a limits map follows section 2"),
             "a limits_changed with a day for ETH": (resigned_change(limits=asset_limits("ETH", 10**18, 1)), "a limits map follows section 2"),
+            "a limits_changed with a net for ETH": (resigned_change(limits=capped("ETH", "net")), "a limits map follows section 2"),
+            "a limits_changed with an exchange_day for TRX": (resigned_change(limits=capped("TRX", "exchange_day")), "a limits map follows section 2"),
             "a limits_changed reusing a house_adjusted nonce": (resigned_change(nonce=first_house_nonce), "a nonce neither signed kind used before"),
             "a house_adjusted reusing a limits_changed nonce": (after_the_change(usdt_gain(5, lambda doc: record_like(doc, "limits_changed")["body"]["nonce"])), "a nonce neither signed kind used before"),
             "a USDT gain above the lowered ceiling": (after_the_change(usdt_gain(LOWERED_USDT + 1, lambda doc: "6c" * 16)), "within its asset's ceiling in force"),
@@ -781,6 +875,12 @@ def main():
             "a USDT quarantine over_flow above the lowered ceiling": (after_the_change(usdt_quarantine(LOWERED_USDT + 1, "over_flow")), "a quarantine's reason holds"),
             "a BTC withdrawal one satoshi above the account's available, under a raised day": (after_the_change(btc_day_then_request(2 * 10**7, 10_075_001)), "at most the account's available"),
             "a BTC withdrawal one satoshi past a lowered day": (after_the_change(btc_day_then_request(74_999, 10_000)), "day in force"),
+            "a BTC credit one satoshi past the net": (after_the_change(btc_caps_then({"net": "99999"}, btc_credit(10_000))), "within its net"),
+            "an over_limit entry whose amount fits the net": (after_the_change(btc_caps_then({"net": "100000"}, btc_over_limit(10_000))), "over_limit"),
+            "a suspense_credited past the net": (after_the_change(btc_caps_then({"net": "90000"}, btc_over_limit(10_000, credit_out=True))), "within its net"),
+            "a BTC withdrawal one satoshi past exchange_day": (after_the_change(btc_caps_then({"exchange_day": "74999"}, btc_request(10_000))), "exchange_day"),
+            "an ETH quarantine on the ETH rail to a USDT deposit address, which the USDT rail reports": (after_the_change(eth_quarantined_on_its_own_rail_to_a_usdt_address), "an address its rail takes"),
+            "a BTC withdrawal on a UTC day before the newest request's": (after_the_change(btc_request(10_000, time="2026-11-04T23:59:59.000000Z")), "UTC day before"),
             "a recovery after a limits_changed, then a quarantine at the changed ceiling": (recovered_after_a_change(LOWERED_USDT), "a quarantine's reason holds"),
         }.items():
             path = Path(tmp) / "built.json"
