@@ -217,6 +217,15 @@ def signed_adjustment(doc, body):
     return dict(body, operators=[{"operator": k, "signature": ed.sign(s, message).hex()} for k, s in keys])
 
 
+def in_past_2_126(r, identity):
+    b = r["body"]
+    entry = dict(identity, amount=str(2**126 + 1))
+    outs = sum(int(o["amount"]) for o in b["final_unjournaled_out"])
+    holdings = 2**126
+    difference = holdings + outs - (2**126 + 1) - int(b["owed"])
+    b.update(final_unjournaled_in=[entry], holdings=str(holdings), difference=str(difference))
+
+
 def negative_eth_owed(doc):
     lines = doc["journals"][0]["lines"]
     end = len(lines) - 1
@@ -821,6 +830,7 @@ def main():
         "a reconciliation naming a foreign transfer twice": (0, "reconciliation", lambda r: r["body"].update(foreign=[foreign, foreign]), "reconciliation.foreign " + G),
         "a reconciliation whose equation is off by 1": (0, "reconciliation", body(difference="1"), "holdings + out - in - owed = difference"),
         "a reconciliation whose owed is -0": (0, "reconciliation", body(owed="-0"), "reconciliation.owed " + G),
+        "a reconciliation with an in entry of 2^126 + 1": (0, "reconciliation", lambda r: in_past_2_126(r, foreign), "every final_unjournaled_in amount is at most 2^126"),
         "a reconciliation whose owed is not the sum at its cut": (0, "reconciliation", lambda r: r["body"].update(owed=str(int(r["body"]["owed"]) + 1), holdings=str(int(r["body"]["holdings"]) + 1)), "owed is U + S + H + F"),
         "a reconciliation whose cut is not before it": (0, "reconciliation", lambda r: r["body"]["cut"].update(seq=r["seq"]), "the cut is at or after"),
         "a reconciliation with a cancel entry that is not its network fee": (0, "reconciliation", lambda r: r["body"].update(final_unjournaled_out=[r["body"]["final_unjournaled_out"][0], dict(r["body"]["final_unjournaled_out"][1], amount="1501")], holdings=str(int(r["body"]["holdings"]) - 1)), "a cancel's is its network fee"),
