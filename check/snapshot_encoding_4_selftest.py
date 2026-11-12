@@ -158,7 +158,7 @@ PLANTS = {
     "an exchange_day above its hard maximum": (lambda s: s["limits"][0].__setitem__(3, 2100000000000001), "hard maximum"),
     "a net entry of 0": (lambda s: custody(s)["net"][0].__setitem__(1, [False, 0]), "net"),
     "a net entry of a gas asset": (lambda s: custody(s)["net"].insert(1, ["ETH", [False, 1]]), "user_asset"),
-    "net entries out of order": (lambda s: custody(s)["net"].reverse(), "net: entries are not rising"),
+    "net entries out of order": (lambda s: custody(s)["net"].reverse(), "net: keys are not sorted rising"),
     "an exchange_daily below an account's daily of its day": (lambda s: custody(s)["exchange_daily"][0][1].update(amount=64999), "exchange_daily"),
     "an exchange_daily on a day before an account's daily": (lambda s: custody(s)["exchange_daily"][0][1].update(day=20396), "exchange_daily"),
     "no exchange_daily": (lambda s: custody(s).pop("exchange_daily"), "exchange_daily"),
