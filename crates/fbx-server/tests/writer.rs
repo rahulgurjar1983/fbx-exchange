@@ -19,7 +19,8 @@ use fbx_journal::{
     SuspenseReason, UtcMicros, ledger_id, walk,
 };
 use fbx_server::{
-    AddressAsk, AttemptView, Request, Resume, SNAPSHOT_FORMAT, WithdrawalState, Writer, WriterError,
+    AddressAsk, AttemptView, Landing, Request, Resume, SNAPSHOT_FORMAT, WithdrawalState, Writer,
+    WriterError,
 };
 use fbx_test_db::Dropped;
 use rand::Rng;
@@ -5809,6 +5810,15 @@ async fn withdrawals_lists_a_rails_open_withdrawals_by_id_and_no_others() {
     );
 }
 
+fn landing(attempt: u64, byte: u8, height: u64) -> Landing {
+    Landing {
+        attempt,
+        txid: [byte; 32],
+        block: block(height),
+        network_fee: 1_410,
+    }
+}
+
 async fn complete(
     w: &mut Writer,
     id: u64,
@@ -5818,10 +5828,7 @@ async fn complete(
 ) -> Result<Position, WriterError> {
     w.completed(
         id,
-        attempt,
-        [byte; 32],
-        block(height),
-        1_410,
+        landing(attempt, byte, height),
         UtcMicros::new(T0 + 5_000),
     )
     .await
@@ -5836,11 +5843,8 @@ async fn pay_twice(
 ) -> Result<Position, WriterError> {
     w.paid_twice(
         id,
-        attempt,
-        [byte; 32],
-        block(height),
+        landing(attempt, byte, height),
         30_000,
-        1_410,
         UtcMicros::new(T0 + 5_000),
     )
     .await
@@ -5907,10 +5911,10 @@ async fn a_completion_takes_the_hold_books_the_fee_and_pays_the_network_fee_from
             writer
                 .completed(
                     id,
-                    1,
-                    [1; 32],
-                    block(210),
-                    1_411,
+                    Landing {
+                        network_fee: 1_411,
+                        ..landing(1, 1, 210)
+                    },
                     UtcMicros::new(T0 + 5_000),
                 )
                 .await,
