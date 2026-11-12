@@ -35,6 +35,8 @@ const B: AccountId = AccountId::new(2);
 const LEASE: Duration = Duration::from_secs(5);
 const PAST_LEASE: Duration = Duration::from_millis(5500);
 
+type Outcome = (bool, u64, u64, u64, bool);
+
 fn env(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| {
         panic!(
@@ -6778,7 +6780,7 @@ async fn watch_returns_every_disposition_and_withdrawal_of_the_rail_with_its_liv
         ],
         "the latest occurrence of each transfer, removed ones too, and no other rail's"
     );
-    let outcomes: Vec<Vec<(bool, u64, u64, u64, bool)>> = watched
+    let outcomes: Vec<Vec<Outcome>> = watched
         .withdrawals
         .iter()
         .map(|v| {
