@@ -1030,6 +1030,7 @@ dependencies = [
  "aws-sdk-s3",
  "axum",
  "axum-server",
+ "ed25519-dalek",
  "fbx-budget",
  "fbx-core",
  "fbx-io",

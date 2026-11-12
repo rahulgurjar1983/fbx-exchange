@@ -14,9 +14,9 @@ use fbx_core::{AccountId, Lots, OrderId, Price, Rotation, Side};
 use fbx_io::{JournalDb, SegmentStore, install};
 use fbx_journal::{
     AdjustReason, Asset, AssetLimits, AttemptKind, Block, Body, BroadcastResult, Chain, Checkpoint,
-    Custody, CustodyBalance, CustodyEvent, Generation, Identity, Ledger, Limits, OperatorKey,
-    OperatorSignature, Position, ProofAttempt, QuarantineReason, Rail, Record, RecordFormat,
-    SealedState, SkipReason, Spender, SuspenseReason, UtcMicros, ledger_id, walk,
+    Custody, CustodyBalance, CustodyEvent, Generation, Identity, Ledger, Limits, MarketLimits,
+    OperatorKey, OperatorSignature, Position, ProofAttempt, QuarantineReason, Rail, Record,
+    RecordFormat, SealedState, SkipReason, Spender, SuspenseReason, UtcMicros, ledger_id, walk,
 };
 use fbx_server::{
     AddressAsk, AttemptView, Disposed, Landing, Request, Resume, SNAPSHOT_FORMAT, Watch,
@@ -2778,7 +2778,7 @@ async fn a_format_2_writer_on_an_empty_journal_launches_at_format_2() {
     assert!(matches!(
         records[0].body,
         Body::Launch {
-            rule_version: 1,
+            rule_version: 2,
             custody: Some(_)
         }
     ));
@@ -7141,4 +7141,656 @@ async fn watch_returns_every_disposition_and_withdrawal_of_the_rail_with_its_liv
     );
     let writer = restarted(&w, writer).await;
     assert_eq!(writer.watch(BTC_RAIL), watched, "the same after a restart");
+}
+
+fn markets(max_lots: u64, max_open: u32, prices: (u64, u64), max_value: u128) -> Limits {
+    Limits::certification().with_markets(MarketLimits {
+        max_lots,
+        max_open,
+        max_price: prices.1,
+        max_value,
+        min_price: prices.0,
+    })
+}
+
+fn max_lots(lots: u64) -> Limits {
+    markets(lots, 200, (1, 10_000_000_000), 1_000_000_000_000)
+}
+
+fn sell(client_id: u64, price: u64, lots: u64) -> Request {
+    place(A, client_id, Side::Sell, price, lots)
+}
+
+async fn market_writer(w: &World) -> Writer {
+    let mut writer = bound_writer(w).await;
+    handle(&mut writer, Request::OpenAccount(B)).await;
+    credit(
+        &mut writer,
+        BTC_RAIL,
+        btc(ADDRESS_A, 300_000_000, 1),
+        block(201),
+    )
+    .await
+    .expect("3 BTC for A");
+    writer
+}
+
+async fn usdt_for_b(writer: &mut Writer) {
+    let now = UtcMicros::new(T0 + 2_000);
+    writer.request_address(B, USDT_RAIL).expect("asked");
+    writer
+        .address(B, USDT_RAIL, USDT_ADDRESS_B.to_owned(), now)
+        .await
+        .expect("bound");
+    credit(writer, USDT_RAIL, usdt_to_b(200_000_000_000, 2), block(202))
+        .await
+        .expect("200,000 USDT for B");
+}
+
+async fn next_batch(w: &mut Writer, n: u64) {
+    let scheduled = T0 + 120_000_000 + n * 60_000_000;
+    w.seal(
+        UtcMicros::new(scheduled),
+        UtcMicros::new(scheduled + 100),
+        REF,
+    )
+    .await
+    .expect("seal");
+    w.outcome(UtcMicros::new(scheduled + 200), TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("outcome");
+}
+
+async fn refused_with(w: &mut Writer, request: Request) -> Reject {
+    match handle(w, request).await {
+        Reply::Rejected(why) => why,
+        other => panic!("expected a rejection, got {other:?}"),
+    }
+}
+
+async fn last_of(w: &Writer, kind: &str) -> serde_json::Value {
+    lines(w)
+        .await
+        .iter()
+        .rev()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).expect("json"))
+        .find(|v| v["kind"] == kind)
+        .unwrap_or_else(|| panic!("no {kind}"))
+}
+
+#[tokio::test]
+async fn a_format_2_launch_its_listing_and_each_seal_are_rule_version_2_with_certifications_markets()
+ {
+    let w = world().await;
+    let mut writer = market_writer(&w).await;
+    let written = lines(&writer).await;
+    let launch: serde_json::Value = serde_json::from_str(&written[0]).expect("json");
+    assert_eq!(launch["body"]["rule_version"], 2);
+    assert_eq!(
+        launch["body"]["markets"],
+        serde_json::json!({"BTC-USDT": {"max_lots": 10_000, "max_open": 200, "max_price": 10_000_000_000_u64, "max_value": "1000000000000", "min_price": 1}})
+    );
+    let listing: serde_json::Value = serde_json::from_str(&written[1]).expect("json");
+    assert_eq!(listing["body"]["rule_version"], 2);
+    assert_eq!(listing["body"]["max_lots"], 10_000_000, "the listing term");
+    next_batch(&mut writer, 1).await;
+    assert_eq!(last_of(&writer, "seal").await["body"]["rule_version"], 2);
+    restarted(&w, writer).await;
+}
+
+#[tokio::test]
+async fn the_batch_open_at_an_upgrade_stays_version_1_until_its_seal() {
+    let w = world().await;
+    let mut first = w.start("a").await;
+    handle(&mut first, Request::OpenAccount(A)).await;
+    handle(&mut first, Request::Faucet(A, 0)).await;
+    accepted(&mut first, place(A, 1, Side::Sell, 10_000_000, 1)).await;
+    let sealed = first
+        .seal(
+            UtcMicros::new(T0 + 60_000_000),
+            UtcMicros::new(T0 + 60_000_100),
+            REF,
+        )
+        .await
+        .expect("a format-1 seal");
+    drop(first);
+    tokio::time::sleep(PAST_LEASE).await;
+    let mut upgraded = w
+        .start_format_2_with("b", signed_custody(regtest()))
+        .await
+        .expect("the upgrade");
+    let outcome = last_of(&upgraded, "outcome").await;
+    assert_eq!(
+        outcome["body"]["batch_seq"],
+        sealed.seq(),
+        "the outcome names the format-1 seal"
+    );
+    let now = UtcMicros::new(T0 + 100_002_000);
+    upgraded.request_address(A, BTC_RAIL).expect("asked");
+    upgraded
+        .address(A, BTC_RAIL, ADDRESS_A.to_owned(), now)
+        .await
+        .expect("bound");
+    credit(
+        &mut upgraded,
+        BTC_RAIL,
+        btc(ADDRESS_A, 300_000_000, 1),
+        block(201),
+    )
+    .await
+    .expect("3 BTC for A");
+    accepted(&mut upgraded, sell(2, 10_000_000, 10_001)).await;
+    next_batch(&mut upgraded, 1).await;
+    assert_eq!(
+        last_of(&upgraded, "seal").await["body"]["rule_version"],
+        1,
+        "the batch open at the upgrade is sealed as version 1"
+    );
+    assert_eq!(
+        refused_with(&mut upgraded, sell(3, 10_000_000, 10_001)).await,
+        Reject::TooLarge,
+        "the next batch is version 2, under certification's markets"
+    );
+    accepted(&mut upgraded, sell(4, 10_000_000, 10_000)).await;
+    next_batch(&mut upgraded, 2).await;
+    assert_eq!(last_of(&upgraded, "seal").await["body"]["rule_version"], 2);
+    let count = upgraded.records().await.expect("records").len();
+    drop(upgraded);
+    tokio::time::sleep(PAST_LEASE).await;
+    let again = w
+        .start_format_2_with("c", signed_custody(regtest()))
+        .await
+        .expect("the upgraded journal replays");
+    assert_eq!(again.records().await.expect("records").len(), count);
+}
+
+#[tokio::test]
+async fn version_2_checks_size_price_range_and_value_in_order_and_replacements_meet_them() {
+    let w = world().await;
+    let mut writer = market_writer(&w).await;
+    accepted(&mut writer, sell(1, 10_000_000, 10_000)).await;
+    assert_eq!(
+        refused_with(&mut writer, sell(2, 10_000_000, 10_001)).await,
+        Reject::TooLarge
+    );
+    change(
+        &mut writer,
+        &markets(10_000, 200, (9_500_000, 10_500_000), 10_000_000_000),
+        1,
+    )
+    .await
+    .expect("a narrower range and a value limit");
+    next_batch(&mut writer, 1).await;
+    for (client, price) in [(3, 9_500_000), (4, 10_500_000)] {
+        accepted(&mut writer, sell(client, price, 1)).await;
+    }
+    for (client, price) in [(5, 9_499_999), (6, 10_500_001)] {
+        assert_eq!(
+            refused_with(&mut writer, sell(client, price, 1)).await,
+            Reject::PriceRange,
+            "{price}"
+        );
+    }
+    let thousand = accepted(&mut writer, sell(7, 10_000_000, 1_000)).await;
+    assert_eq!(
+        refused_with(&mut writer, sell(8, 10_000_000, 1_001)).await,
+        Reject::ValueTooLarge
+    );
+    for (client, price, lots, why) in [
+        (9, 20_000_000, 0, Reject::ZeroSize),
+        (10, 20_000_000, 10_001, Reject::TooLarge),
+        (11, 10_500_001, 1_001, Reject::PriceRange),
+    ] {
+        assert_eq!(
+            refused_with(&mut writer, sell(client, price, lots)).await,
+            why
+        );
+    }
+    let no_reference = writer
+        .handle(
+            sell(12, 10_000_000, 1_001),
+            UtcMicros::new(T0 + 1_000),
+            None,
+        )
+        .await
+        .expect("handled")
+        .answer
+        .reply;
+    assert_eq!(
+        no_reference,
+        Reply::Rejected(Reject::ValueTooLarge),
+        "the value check comes before the reference"
+    );
+    assert_eq!(
+        handle(&mut writer, sell(7, 20_000_000, 10_001)).await,
+        Reply::Accepted { order: thousand },
+        "a repeated client order id gets its first answer"
+    );
+    assert_eq!(
+        refused_with(
+            &mut writer,
+            place(AccountId::new(99), 1, Side::Sell, 20_000_000, 10_001)
+        )
+        .await,
+        Reject::UnknownAccount
+    );
+    let before = writer.engine().open_orders(A);
+    let funds = writer.engine().funds(A);
+    for (price, lots, why) in [
+        (10_000_000, 10_001, Reject::TooLarge),
+        (10_500_001, 1_000, Reject::PriceRange),
+        (10_000_001, 1_000, Reject::ValueTooLarge),
+    ] {
+        let reply = handle(
+            &mut writer,
+            Request::Modify {
+                account: A,
+                order: thousand,
+                price: Price::new(price),
+                lots: Lots::new(lots),
+                expected: Lots::new(1_000),
+            },
+        )
+        .await;
+        assert_eq!(reply, Reply::Rejected(why), "{price} {lots}");
+        assert_eq!(writer.engine().open_orders(A), before, "the original stays");
+        assert_eq!(writer.engine().funds(A), funds, "with its reserve");
+    }
+    assert_eq!(
+        last_of(&writer, "request_refused").await["body"]["reason"],
+        "value_too_large"
+    );
+    restarted(&w, writer).await;
+}
+
+#[tokio::test]
+async fn a_market_limit_change_waits_for_the_next_seal_and_resting_orders_stay_and_fill() {
+    let w = world().await;
+    let mut writer = market_writer(&w).await;
+    usdt_for_b(&mut writer).await;
+    change(&mut writer, &max_lots(100), 1)
+        .await
+        .expect("both operators lower max_lots");
+    let early = accepted(&mut writer, sell(1, 10_000_000, 101)).await;
+    writer
+        .seal_skipped(
+            UtcMicros::new(T0 + 150_000_000),
+            UtcMicros::new(T0 + 150_000_000),
+            SkipReason::Late,
+        )
+        .await
+        .expect("a skipped seal");
+    accepted(&mut writer, sell(2, 10_000_000, 101)).await;
+    next_batch(&mut writer, 1).await;
+    assert_eq!(
+        refused_with(&mut writer, sell(3, 10_000_000, 101)).await,
+        Reject::TooLarge
+    );
+    assert!(
+        writer
+            .engine()
+            .open_orders(A)
+            .iter()
+            .any(|o| o.id == early && o.lots == Lots::new(101)),
+        "the order accepted before rests"
+    );
+    accepted(&mut writer, place(B, 1, Side::Buy, 10_000_000, 100)).await;
+    next_batch(&mut writer, 2).await;
+    assert!(
+        writer
+            .engine()
+            .open_orders(A)
+            .iter()
+            .any(|o| o.id == early && o.lots == Lots::new(1)),
+        "and fills: {:?}",
+        writer.engine().open_orders(A)
+    );
+    restarted(&w, writer).await;
+}
+
+#[tokio::test]
+async fn next_is_replaced_kept_or_cancelled_and_a_change_of_nothing_is_refused() {
+    let w = world().await;
+    let mut writer = market_writer(&w).await;
+    change(&mut writer, &max_lots(100), 1).await.expect("next");
+    change(&mut writer, &max_lots(50), 2)
+        .await
+        .expect("a second change replaces next");
+    next_batch(&mut writer, 1).await;
+    assert_eq!(
+        refused_with(&mut writer, sell(1, 10_000_000, 51)).await,
+        Reject::TooLarge
+    );
+    accepted(&mut writer, sell(2, 10_000_000, 50)).await;
+    change(&mut writer, &max_lots(10_000), 3)
+        .await
+        .expect("next");
+    change(&mut writer, &max_lots(50), 4)
+        .await
+        .expect("the markets in force, which clears next");
+    next_batch(&mut writer, 2).await;
+    assert_eq!(
+        refused_with(&mut writer, sell(3, 10_000_000, 51)).await,
+        Reject::TooLarge,
+        "nothing moved in at the seal"
+    );
+    let before = lines(&writer).await.len();
+    let refused = change(&mut writer, &max_lots(50), 5)
+        .await
+        .expect_err("equal to the limits in force, with none next");
+    assert!(refused.is_refused(), "{refused:?}");
+    change(&mut writer, &max_lots(200), 7).await.expect("next");
+    let refused = change(&mut writer, &max_lots(200), 8)
+        .await
+        .expect_err("equal to the effective next");
+    assert!(refused.is_refused(), "{refused:?}");
+    assert_eq!(
+        lines(&writer).await.len(),
+        before + 1,
+        "only the one change was written"
+    );
+    let asset_only = max_lots(200).with(
+        Asset::Btc,
+        AssetLimits {
+            ceiling: 2_100_000_000_000_000,
+            day: Some(1_000_000),
+            exchange_day: None,
+            net: None,
+        },
+    );
+    change(&mut writer, &asset_only, 9)
+        .await
+        .expect("an asset-only change carrying next keeps it");
+    next_batch(&mut writer, 3).await;
+    accepted(&mut writer, sell(4, 10_000_000, 200)).await;
+    assert_eq!(
+        refused_with(&mut writer, sell(5, 10_000_000, 201)).await,
+        Reject::TooLarge
+    );
+    change(
+        &mut writer,
+        &max_lots(10_000).with(Asset::Btc, asset_only.get(Asset::Btc)),
+        10,
+    )
+    .await
+    .expect("next");
+    change(
+        &mut writer,
+        &asset_only.with(Asset::Btc, Limits::certification().get(Asset::Btc)),
+        11,
+    )
+    .await
+    .expect("an asset-only change carrying the markets in force cancels next");
+    next_batch(&mut writer, 4).await;
+    assert_eq!(
+        refused_with(&mut writer, sell(6, 10_000_000, 201)).await,
+        Reject::TooLarge,
+        "the cancelled change never moved in"
+    );
+    restarted(&w, writer).await;
+}
+
+#[tokio::test]
+async fn a_lowered_max_open_keeps_the_orders_and_refuses_new_ones_until_fewer_are_open() {
+    let w = world().await;
+    let mut writer = market_writer(&w).await;
+    let first = accepted(&mut writer, sell(1, 10_000_000, 1)).await;
+    let second = accepted(&mut writer, sell(2, 10_000_000, 1)).await;
+    change(
+        &mut writer,
+        &markets(10_000, 1, (1, 10_000_000_000), 1_000_000_000_000),
+        1,
+    )
+    .await
+    .expect("max_open 1");
+    next_batch(&mut writer, 1).await;
+    assert_eq!(writer.engine().open_orders(A).len(), 2, "both rest");
+    let replaced = handle(
+        &mut writer,
+        Request::Modify {
+            account: A,
+            order: second,
+            price: Price::new(10_100_000),
+            lots: Lots::new(1),
+            expected: Lots::new(1),
+        },
+    )
+    .await;
+    let Reply::Replaced { new: second, .. } = replaced else {
+        panic!("a replacement is never too_many_open: {replaced:?}")
+    };
+    assert_eq!(
+        refused_with(&mut writer, sell(3, 10_000_000, 1)).await,
+        Reject::TooManyOpen
+    );
+    handle(
+        &mut writer,
+        Request::Cancel {
+            account: A,
+            order: first,
+        },
+    )
+    .await;
+    assert_eq!(
+        refused_with(&mut writer, sell(4, 10_000_000, 1)).await,
+        Reject::TooManyOpen,
+        "one open is still max_open"
+    );
+    handle(
+        &mut writer,
+        Request::Cancel {
+            account: A,
+            order: second,
+        },
+    )
+    .await;
+    accepted(&mut writer, sell(5, 10_000_000, 1)).await;
+    restarted(&w, writer).await;
+}
+
+async fn queued_replacement(w: &mut Writer, order: OrderId) {
+    let reply = handle(
+        w,
+        Request::Modify {
+            account: A,
+            order,
+            price: Price::new(10_100_000),
+            lots: Lots::new(100),
+            expected: Lots::new(100),
+        },
+    )
+    .await;
+    assert!(matches!(reply, Reply::Queued { .. }), "{reply:?}");
+}
+
+async fn seal_now(w: &mut Writer, n: u64) {
+    let scheduled = T0 + 120_000_000 + n * 60_000_000;
+    w.seal(
+        UtcMicros::new(scheduled),
+        UtcMicros::new(scheduled + 100),
+        REF,
+    )
+    .await
+    .expect("seal");
+}
+
+async fn outcome_now(w: &mut Writer, n: u64) {
+    w.outcome(
+        UtcMicros::new(T0 + 120_000_200 + n * 60_000_000),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("outcome");
+}
+
+#[tokio::test]
+async fn a_queued_replacement_meets_the_limits_of_the_batch_it_runs_in() {
+    let w = world().await;
+    let mut writer = market_writer(&w).await;
+    let order = accepted(&mut writer, sell(1, 10_000_000, 100)).await;
+    seal_now(&mut writer, 1).await;
+    queued_replacement(&mut writer, order).await;
+    change(&mut writer, &max_lots(50), 1)
+        .await
+        .expect("set between the seal and its outcome");
+    outcome_now(&mut writer, 1).await;
+    assert_eq!(
+        last_of(&writer, "order_replaced").await["body"]["order"],
+        order.get(),
+        "the limits in force at the seal take it"
+    );
+    let mut writer = restarted(&w, writer).await;
+    next_batch(&mut writer, 2).await;
+    assert_eq!(
+        refused_with(&mut writer, sell(2, 10_000_000, 51)).await,
+        Reject::TooLarge,
+        "the change moved in at the next seal"
+    );
+
+    let w = world().await;
+    let mut writer = market_writer(&w).await;
+    let order = accepted(&mut writer, sell(1, 10_000_000, 100)).await;
+    change(&mut writer, &max_lots(50), 1)
+        .await
+        .expect("set before the seal");
+    seal_now(&mut writer, 1).await;
+    queued_replacement(&mut writer, order).await;
+    outcome_now(&mut writer, 1).await;
+    let refused = last_of(&writer, "request_refused").await;
+    assert_eq!(refused["body"]["reason"], "too_large", "{refused}");
+    restarted(&w, writer).await;
+}
+
+#[tokio::test]
+async fn a_recovery_keeps_the_market_limits_in_force_and_next() {
+    let w = world().await;
+    let mut writer = market_writer(&w).await;
+    change(&mut writer, &max_lots(100), 1).await.expect("next");
+    let parent = Checkpoint::new(
+        writer.head(),
+        writer
+            .records()
+            .await
+            .expect("records")
+            .last()
+            .expect("a record")
+            .hash()
+            .expect("a hash"),
+    );
+    drop(writer);
+    tokio::time::sleep(PAST_LEASE).await;
+    let mut db = JournalDb::connect(&w.writer_url, "recovery", LEASE)
+        .await
+        .expect("the lease is free");
+    let (_, record) = Chain::recover(
+        Generation::new(0x4d5e_6f7a_8b9c_0d1e_2f3a_4b5c_6d7e_8f9a),
+        parent,
+        RecordFormat::Two,
+        Vec::new(),
+        UtcMicros::new(T0 + 90_000_000),
+    )
+    .expect("a recovery record");
+    db.append(&[record]).await.expect("append");
+    drop(db);
+    tokio::time::sleep(PAST_LEASE).await;
+    let mut writer = w
+        .start_format_2_with("c", signed_custody(deposit_rails()))
+        .await
+        .expect("the recovered journal replays");
+    accepted(&mut writer, sell(1, 10_000_000, 101)).await;
+    next_batch(&mut writer, 1).await;
+    assert_eq!(
+        refused_with(&mut writer, sell(2, 10_000_000, 101)).await,
+        Reject::TooLarge,
+        "next survived the recovery and moved in at its generation's first seal"
+    );
+}
+
+#[tokio::test]
+async fn replay_refuses_order_records_the_market_limits_contradict() {
+    let order = |reason: Option<Reject>, price: u64, lots: u64| {
+        let (client_id, side, tif, reference) =
+            (90, Side::Sell, TimeInForce::GoodTillCancelled, REF);
+        let (price, lots) = (Price::new(price), Lots::new(lots));
+        match reason {
+            None => Body::OrderAccepted {
+                client_id,
+                side,
+                price,
+                lots,
+                tif,
+                reference,
+            },
+            Some(reason) => Body::OrderRejected {
+                client_id,
+                side,
+                price,
+                lots,
+                tif,
+                reference,
+                reason,
+            },
+        }
+    };
+    for (name, body) in [
+        (
+            "an order_accepted above max_lots",
+            order(None, 10_000_000, 10_001),
+        ),
+        (
+            "a too_large that fits",
+            order(Some(Reject::TooLarge), 10_000_000, 10),
+        ),
+        (
+            "a price_range in range",
+            order(Some(Reject::PriceRange), 10_000_000, 1),
+        ),
+        (
+            "a value_too_large that fits",
+            order(Some(Reject::ValueTooLarge), 10_000_000, 1),
+        ),
+        (
+            "a value_too_large that is too_large first",
+            order(Some(Reject::ValueTooLarge), 10_000_000_000, 10_001),
+        ),
+    ] {
+        let w = world().await;
+        let writer = market_writer(&w).await;
+        let head = writer.head();
+        drop(writer);
+        tokio::time::sleep(PAST_LEASE).await;
+        w.forge_in(RecordFormat::Two, vec![(Some(A), body)]).await;
+        tokio::time::sleep(PAST_LEASE).await;
+        let refused = w
+            .start_format_2_with("b", signed_custody(deposit_rails()))
+            .await
+            .expect_err(name);
+        let at = Position::new(head.generation(), head.seq() + 1);
+        assert!(
+            refused.is_replay() && refused.to_string().starts_with(&format!("replay at {at}:")),
+            "{name}: {refused}"
+        );
+    }
+    for reason in [Reject::PriceRange, Reject::ValueTooLarge] {
+        let w = world().await;
+        let mut first = w.start("a").await;
+        handle(&mut first, Request::OpenAccount(A)).await;
+        drop(first);
+        tokio::time::sleep(PAST_LEASE).await;
+        w.forge(vec![(Some(A), order(Some(reason), 20_000_000, 1))])
+            .await;
+        tokio::time::sleep(PAST_LEASE).await;
+        let db = JournalDb::connect(&w.writer_url, "b", LEASE)
+            .await
+            .expect("the lease is free");
+        Writer::start(
+            db,
+            w.store.clone(),
+            G1,
+            UtcMicros::new(T0),
+            TEST_CLOCK_ERROR_NS,
+        )
+        .await
+        .expect_err("a version-1 batch never names a market limit");
+    }
 }
