@@ -456,6 +456,15 @@ def btc_request(amount, time=None):
     return then
 
 
+def eth_quarantined_on_its_own_rail_to_a_usdt_address(doc):
+    address = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8"
+    identity = {"amount": str(10**27 + 1), "k": 0, "network": "ethereum-anvil", "to": address, "token": None, "txid": "8a" * 32}
+    return [
+        {"account": BTC_USER, "body": {"address": address, "rail": "USDT/ethereum-anvil"}, "kind": "deposit_address"},
+        {"account": None, "body": {"asset": "ETH", "block": {"hash": "8b" * 32, "height": 330}, "identity": identity, "occurrence": 1, "rail": "ETH/ethereum-anvil", "reason": "over_ceiling"}, "kind": "deposit_quarantined"},
+    ]
+
+
 def recovered_after_a_change(amount):
     def build(doc):
         launch = [json.loads(i["line"]) for i in doc["journals"][1]["lines"]]
@@ -860,6 +869,7 @@ def main():
             "an over_limit entry whose amount fits the net": (after_the_change(btc_caps_then({"net": "100000"}, btc_over_limit(10_000))), "over_limit"),
             "a suspense_credited past the net": (after_the_change(btc_caps_then({"net": "90000"}, btc_over_limit(10_000, credit_out=True))), "within its net"),
             "a BTC withdrawal one satoshi past exchange_day": (after_the_change(btc_caps_then({"exchange_day": "74999"}, btc_request(10_000))), "exchange_day"),
+            "an ETH quarantine on the ETH rail to a USDT deposit address, which the USDT rail reports": (after_the_change(eth_quarantined_on_its_own_rail_to_a_usdt_address), "an address its rail takes"),
             "a BTC withdrawal on a UTC day before the newest request's": (after_the_change(btc_request(10_000, time="2026-11-04T23:59:59.000000Z")), "UTC day before"),
             "a recovery after a limits_changed, then a quarantine at the changed ceiling": (recovered_after_a_change(LOWERED_USDT), "a quarantine's reason holds"),
         }.items():

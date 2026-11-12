@@ -162,6 +162,9 @@ PLANTS = {
     "an exchange_daily below an account's daily of its day": (lambda s: custody(s)["exchange_daily"][0][1].update(amount=64999), "exchange_daily"),
     "an exchange_daily on a day before an account's daily": (lambda s: custody(s)["exchange_daily"][0][1].update(day=20396), "exchange_daily"),
     "no exchange_daily": (lambda s: custody(s).pop("exchange_daily"), "exchange_daily"),
+    "an exchange_daily above the accounts' daily of its day": (lambda s: custody(s)["exchange_daily"][0][1].update(amount=65001), "exchange_daily"),
+    "an exchange_daily on a later day than every account's": (lambda s: custody(s)["exchange_daily"][0][1].update(day=20398, amount=10**6), "exchange_daily"),
+    "no exchange_daily entry for an asset an account requested": (lambda s: custody(s)["exchange_daily"].pop(0), "exchange_daily"),
     "a ceiling of 0": (lambda s: s["limits"][2].__setitem__(1, 0), "ceiling"),
     "a day above its ceiling": (lambda s: s["limits"][0].__setitem__(2, 2100000000000001), "day"),
     "a null day for BTC": (lambda s: s["limits"][0].__setitem__(2, None), "day"),
@@ -290,7 +293,6 @@ TAKEN = {
     "a USDT ceiling and day equal to its rail's minimum": lambda s: s["limits"].__setitem__(3, ["USDT", 1000000, 1000000, None, None]),
     "a day of 0 and every ceiling at its hard maximum": lambda s: s["limits"].__setitem__(3, ["USDT", 10**18, 0, None, None]),
     "a net and an exchange_day of 0, and a net at its hard maximum": lambda s: [s["limits"][3].__setitem__(3, 0), s["limits"][3].__setitem__(4, 0), s["limits"][0].__setitem__(4, 2100000000000000)],
-    "an exchange_daily above the sum of the accounts' daily, on a later day": lambda s: custody(s)["exchange_daily"][0][1].update(day=20398, amount=10**6),
 }
 
 

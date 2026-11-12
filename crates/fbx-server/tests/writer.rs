@@ -5416,3 +5416,52 @@ async fn a_recovery_after_credits_keeps_the_net_deposits() {
         "the recovery's generation keeps N"
     );
 }
+
+#[tokio::test]
+async fn removing_a_credited_out_entry_into_debt_takes_its_full_amount_out_of_n_once() {
+    let w = world().await;
+    let mut writer = pilot_writer(&w).await;
+    change(&mut writer, &usdt_net(Some(3_000_000)), 1)
+        .await
+        .expect("a net");
+    let entry = usdt(999_999, 20);
+    assert_eq!(
+        arrived(&mut writer, entry.clone()).await,
+        "deposit_suspense below_minimum"
+    );
+    assert_eq!(
+        arrived(&mut writer, usdt(2_000_000, 21)).await,
+        "deposit_credited"
+    );
+    credit_out(&mut writer, &entry, 1, A)
+        .await
+        .expect("N is 2,999,999");
+    writer
+        .request_withdrawal(
+            A,
+            USDT_RAIL,
+            USDT_TO.to_owned(),
+            2_999_999,
+            1,
+            UtcMicros::new(T0 + 3_000),
+        )
+        .await
+        .expect("everything held");
+    remove(&mut writer, &entry, 1)
+        .await
+        .expect("the credited-out entry is removed, all of it into debt");
+    assert_eq!(
+        arrived(&mut writer, usdt(1_000_000, 22)).await,
+        "deposit_credited",
+        "N is 2,000,000: the removal took its amount out"
+    );
+    change(&mut writer, &usdt_net(Some(3_999_999)), 2)
+        .await
+        .expect("a raise");
+    assert_eq!(
+        arrived(&mut writer, usdt(1_000_000, 23)).await,
+        "deposit_suspense over_limit",
+        "N is 3,000,000: the removal took its amount out once"
+    );
+    restarted(&w, writer).await;
+}

@@ -145,7 +145,7 @@ and these, and the encoder refuses a state that breaks one:
   no other rail does, and no two rails on one network share a token. Every rail the custody state
   names is one of `rails`.
 - `limits` is valid under section 2: each ceiling is at least 1, at least the `minimum` of every one of `rails` of its asset, and at most its asset's hard maximum (21,000,000 BTC = 2.1 × 10^15, 10^27 wei, 10^18 sun, 10^18 micro-USDT); `BTC` and `USDT` have a day at most their ceiling, `ETH` and `TRX` a null day; `BTC` and `USDT` have an exchange_day and a net each null or at most the asset's hard maximum, `ETH` and `TRX` both null.
-- `exchange_daily` holds, per user asset, a day no earlier than the day of any `daily` entry of the asset, and on that day an amount at least the sum of the `daily` amounts of the asset with that day.
+- `exchange_daily` holds an entry for exactly the user assets with a `daily` entry, each with the latest day of the asset's `daily` entries and the sum of the `daily` amounts with that day: each account keeps its latest day, and no request is on a day before the asset's newest.
 - `client_ids` holds exactly each withdrawal's (`account`, `client_id`) → its id.
 - `held` holds, per (account, user asset), the sum of `amount` + `fee` of the withdrawals in
   `requested`, `sending` or `in_flight`, and no zero entry.
