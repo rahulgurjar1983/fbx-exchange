@@ -8455,10 +8455,11 @@ fn forged_reconciliation(cut: Position, owed: u128, difference: i128, out: Vec<F
     })
 }
 
-#[tokio::test]
-async fn replay_refuses_a_reconciliation_whose_equation_owed_cut_or_entries_break_section_4() {
-    type Forge = fn(Position, Position, u128) -> Body;
-    let cases: [(&str, Forge, bool); 10] = [
+type Forge = fn(Position, Position, u128) -> Body;
+
+/// Forged reconciliations after [`reconciled_journal`], each with whether replay takes it.
+fn reconciliation_forgeries() -> [(&'static str, Forge, bool); 10] {
+    [
         (
             "a valid one at the head",
             |_, at, owed| forged_reconciliation(at, owed, 0, vec![]),
@@ -8546,7 +8547,12 @@ async fn replay_refuses_a_reconciliation_whose_equation_owed_cut_or_entries_brea
             },
             false,
         ),
-    ];
+    ]
+}
+
+#[tokio::test]
+async fn replay_refuses_a_reconciliation_whose_equation_owed_cut_or_entries_break_section_4() {
+    let cases = reconciliation_forgeries();
     for (name, forge, taken) in cases {
         let w = world().await;
         let (cut, at, owed) = reconciled_journal(&w).await;
