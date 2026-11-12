@@ -220,7 +220,32 @@ fn limits_breaches() -> Vec<(&'static str, String)> {
             }),
         ),
         (
-            "a BTC entry with a third field",
+            "a BTC entry without its net",
+            planted(&at(82), |v| {
+                object_at(v, "/body/limits/BTC").remove("net");
+            }),
+        ),
+        (
+            "a TRX entry without its exchange_day",
+            planted(&at(82), |v| {
+                object_at(v, "/body/limits/TRX").remove("exchange_day");
+            }),
+        ),
+        ("a net for ETH", set(82, "/body/limits/ETH/net", json!("1"))),
+        (
+            "an exchange_day for TRX",
+            set(82, "/body/limits/TRX/exchange_day", json!("1")),
+        ),
+        (
+            "a net above its hard maximum",
+            set(82, "/body/limits/USDT/net", json!("1000000000000000001")),
+        ),
+        (
+            "an exchange_day written 02",
+            set(82, "/body/limits/USDT/exchange_day", json!("02")),
+        ),
+        (
+            "a BTC entry with a fifth field",
             planted(&at(82), |v| {
                 object_at(v, "/body/limits/BTC").insert("hour".to_owned(), json!("1"));
             }),
@@ -807,7 +832,27 @@ fn edges() -> Vec<(&'static str, String)> {
             set(
                 82,
                 "/body/limits/USDT",
-                json!({"ceiling": "1000000", "day": "1000000"}),
+                json!({"ceiling": "1000000", "day": "1000000", "exchange_day": null, "net": null}),
+            ),
+        ),
+        (
+            "a net at its hard maximum",
+            set(82, "/body/limits/BTC/net", json!("2100000000000000")),
+        ),
+        (
+            "an exchange_day and a net of 0",
+            set(
+                82,
+                "/body/limits/USDT",
+                json!({"ceiling": "1000000000000", "day": "0", "exchange_day": "0", "net": "0"}),
+            ),
+        ),
+        (
+            "no net and no exchange_day",
+            set(
+                82,
+                "/body/limits/USDT",
+                json!({"ceiling": "1000000000000", "day": "1000000000", "exchange_day": null, "net": null}),
             ),
         ),
     ]

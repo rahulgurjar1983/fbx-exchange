@@ -75,7 +75,7 @@ The top level is a map, in this order:
 | `assets` | array of maps `asset` (text), `scale` (uint): exactly `[{"asset":"BTC","scale":8},{"asset":"ETH","scale":18},{"asset":"TRX","scale":6},{"asset":"USDT","scale":6}]` |
 | `rails` | array of maps `rail` (`rail`), `minimum` (`amount`), `token` (`address` or null), by rail rising, rails unique: the generation's first record's `rails`, with section 2's minimums and tokens |
 | `operators` | array of exactly two `operator_key`, rising, the two differing |
-| `limits` | array of exactly four arrays [`asset`, ceiling (`amount`), day (`amount` or null)], by asset rising, one per asset: the limits in force at `position` (section 2) |
+| `limits` | array of exactly four arrays [`asset`, ceiling (`amount`), day (`amount` or null), exchange_day (`amount` or null), net (`amount` or null)], by asset rising, one per asset: the limits in force at `position` (section 2) |
 | `terms` | encoding 3's map |
 | `book` | encoding 3's map, with the changes above |
 | `custody` | map, below |
@@ -92,6 +92,7 @@ A map, in this order:
 | `debt` | pairs of `account`, `user_asset` → `amount`, each above 0 |
 | `fees` | pairs of `asset` → `amount`, above 0: withdrawal fees taken. Every format-2 withdrawal fee is 0, so under format 2 this is empty, and the encoder refuses an entry |
 | `daily` | pairs of `account`, `user_asset` → map `day` (`day`), `amount` (`amount`): the account's withdrawals of the asset on the UTC day of its last request |
+| `exchange_daily` | pairs of `user_asset` → map `day` (`day`), `amount` (`amount`): every account's withdrawals of the asset on the UTC day of the asset's last request |
 | `addresses` | pairs of `account`, `rail` → `address`: each deposit address |
 | `house_addresses` | array of `[rail, address, asset]`, rising by all three, unique |
 | `dispositions` | pairs of `identity` → map, in this order: `occurrence` (`occurrence`), `kind` (`disposition`), `account` (`account` or null: the user for `credited`, the suspense ledger for `suspense`, the house ledger for `house`, null for `foreign` and `quarantined`), `asset` (`asset`, or null for `foreign`), `block` (`block`), `live` (bool), `credited_to` (`account` or null: set only for a `suspense` entry an operator credited out). The latest occurrence per identity |
@@ -104,9 +105,10 @@ A map, in this order:
 | `baseline` | pairs of `asset` → `amount`, above 0: B of section 4's equation |
 | `adjusted` | pairs of `asset` → `signed`, not 0: J of section 4's equation |
 | `flow` | pairs of `asset` → `amount`, above 0: the asset's gross flow G (section 3, "Gross flow") |
+| `net` | pairs of `user_asset` → `signed`, not 0: the asset's net deposits N (section 3, "Net deposits") |
 
 **No zero entries.** An amount that is 0 has no entry in `ledgers`, `held`, `debt`, `fees`, `baseline`,
-`adjusted` or `flow`, so one state has one encoding; an absent entry counts 0.
+`adjusted`, `flow` or `net`, so one state has one encoding; an absent entry counts 0.
 
 A **withdrawal** is a map, in this order:
 
@@ -142,7 +144,8 @@ and these, and the encoder refuses a state that breaks one:
 - `rails` is valid under section 2: each minimum is its asset's, a `USDT` rail names a token and
   no other rail does, and no two rails on one network share a token. Every rail the custody state
   names is one of `rails`.
-- `limits` is valid under section 2: each ceiling is at least 1, at least the `minimum` of every one of `rails` of its asset, and at most its asset's hard maximum (21,000,000 BTC = 2.1 × 10^15, 10^27 wei, 10^18 sun, 10^18 micro-USDT); `BTC` and `USDT` have a day at most their ceiling, `ETH` and `TRX` a null day.
+- `limits` is valid under section 2: each ceiling is at least 1, at least the `minimum` of every one of `rails` of its asset, and at most its asset's hard maximum (21,000,000 BTC = 2.1 × 10^15, 10^27 wei, 10^18 sun, 10^18 micro-USDT); `BTC` and `USDT` have a day at most their ceiling, `ETH` and `TRX` a null day; `BTC` and `USDT` have an exchange_day and a net each null or at most the asset's hard maximum, `ETH` and `TRX` both null.
+- `exchange_daily` holds, per user asset, a day no earlier than the day of any `daily` entry of the asset, and on that day an amount at least the sum of the `daily` amounts of the asset with that day.
 - `client_ids` holds exactly each withdrawal's (`account`, `client_id`) → its id.
 - `held` holds, per (account, user asset), the sum of `amount` + `fee` of the withdrawals in
   `requested`, `sending` or `in_flight`, and no zero entry.
