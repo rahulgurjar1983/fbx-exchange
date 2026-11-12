@@ -14,13 +14,14 @@ use fbx_core::{AccountId, Lots, OrderId, Price, Rotation, Side};
 use fbx_io::{JournalDb, SegmentStore, install};
 use fbx_journal::{
     AdjustReason, Asset, AssetLimits, AttemptKind, Block, Body, BroadcastResult, Chain, Checkpoint,
-    Custody, CustodyBalance, CustodyEvent, Generation, Identity, Ledger, Limits, MarketLimits,
-    OperatorKey, OperatorSignature, Position, ProofAttempt, QuarantineReason, Rail, Record,
-    RecordFormat, SealedState, SkipReason, Spender, SuspenseReason, UtcMicros, ledger_id, walk,
+    Custody, CustodyBalance, CustodyEvent, Feed, FinalOut, Generation, Identity, Ledger, Limits,
+    MarketLimits, OperatorKey, OperatorSignature, Position, ProofAttempt, QuarantineReason, Rail,
+    RailHeight, Record, RecordFormat, SealedState, SkipReason, Spender, SuspenseReason, UtcMicros,
+    ledger_id, walk,
 };
 use fbx_server::{
-    AddressAsk, AttemptView, Disposed, Landing, Request, Resume, SNAPSHOT_FORMAT, Watch,
-    WithdrawalState, Writer, WriterError,
+    AddressAsk, AttemptView, ChainReading, Disposed, Landing, Request, Resume, SNAPSHOT_FORMAT,
+    Watch, WithdrawalState, Writer, WriterError,
 };
 use fbx_test_db::Dropped;
 use rand::Rng;
@@ -7930,5 +7931,606 @@ async fn replay_refuses_a_seal_naming_another_version_than_its_batchs() {
             taken,
             "a format-2 launch's seal naming {version}"
         );
+    }
+}
+
+const NOW: u64 = T0 + 5_000;
+
+async fn cursor(w: &mut Writer, rail: &str, at: Block) -> Result<Position, WriterError> {
+    w.cursor(rail, Feed::Deposits, at, UtcMicros::new(NOW))
+        .await
+}
+
+fn btc_heights() -> Vec<RailHeight> {
+    vec![RailHeight {
+        block: block(210),
+        rail: BTC_RAIL.to_owned(),
+    }]
+}
+
+fn reading(holdings: u128, out: Vec<FinalOut>) -> ChainReading {
+    ChainReading {
+        heights: btc_heights(),
+        holdings,
+        final_unjournaled_in: Vec::new(),
+        final_unjournaled_out: out,
+        foreign: Vec::new(),
+    }
+}
+
+async fn reconcile(
+    w: &mut Writer,
+    asset: Asset,
+    cut: Position,
+    reading: ChainReading,
+) -> Result<Position, WriterError> {
+    w.reconcile(asset, cut, reading, UtcMicros::new(NOW)).await
+}
+
+async fn head(w: &Writer) -> Position {
+    w.records()
+        .await
+        .expect("records")
+        .last()
+        .expect("a record")
+        .position
+}
+
+async fn last_body(w: &Writer) -> Body {
+    w.records()
+        .await
+        .expect("records")
+        .last()
+        .expect("a record")
+        .body
+        .clone()
+}
+
+fn no_cut<T: std::fmt::Debug>(name: &str, result: Result<T, WriterError>) {
+    let e = result.expect_err(name);
+    assert!(
+        e.is_refused() && e.to_string().contains("no_cut"),
+        "{name}: {e}"
+    );
+}
+
+#[tokio::test]
+async fn a_custody_cursor_never_goes_back_and_its_repeat_answers_the_first() {
+    let w = world().await;
+    let mut writer = bound_writer(&w).await;
+    let ten = cursor(&mut writer, BTC_RAIL, block(10))
+        .await
+        .expect("height 10");
+    assert_eq!(head(&writer).await, ten);
+    assert_eq!(
+        last_body(&writer).await,
+        Body::Custody(CustodyEvent::CustodyCursor {
+            rail: BTC_RAIL.to_owned(),
+            feed: Feed::Deposits,
+            position: block(10),
+        })
+    );
+    refused("height 9", cursor(&mut writer, BTC_RAIL, block(9)).await);
+    refused(
+        "height 10 with another hash",
+        cursor(
+            &mut writer,
+            BTC_RAIL,
+            Block {
+                hash: [0xee; 32],
+                height: 10,
+            },
+        )
+        .await,
+    );
+    refused(
+        "a rail the journal does not hold",
+        cursor(&mut writer, "BTC/bitcoin-mainnet", block(10)).await,
+    );
+    assert_eq!(
+        cursor(&mut writer, BTC_RAIL, block(10))
+            .await
+            .expect("a repeat"),
+        ten,
+        "10 then 10 with the same hash answers the first"
+    );
+    assert_eq!(head(&writer).await, ten, "a repeat writes nothing");
+    let eleven = cursor(&mut writer, BTC_RAIL, block(11))
+        .await
+        .expect("height 11");
+    assert!(eleven.seq() > ten.seq());
+    let mut writer = restarted(&w, writer).await;
+    refused(
+        "height 10 after a restart",
+        cursor(&mut writer, BTC_RAIL, block(10)).await,
+    );
+    assert_eq!(
+        cursor(&mut writer, BTC_RAIL, block(11))
+            .await
+            .expect("a repeat after a restart"),
+        eleven
+    );
+}
+
+#[tokio::test]
+async fn replay_refuses_a_custody_cursor_that_goes_back_or_repeats_a_height() {
+    let other_hash = Block {
+        hash: [0xee; 32],
+        height: 10,
+    };
+    for (forged, taken) in [
+        (block(11), true),
+        (block(9), false),
+        (other_hash, false),
+        (block(10), false),
+    ] {
+        let w = world().await;
+        let mut writer = bound_writer(&w).await;
+        cursor(&mut writer, BTC_RAIL, block(10))
+            .await
+            .expect("height 10");
+        drop(writer);
+        tokio::time::sleep(PAST_LEASE).await;
+        w.forge_in(
+            RecordFormat::Two,
+            vec![(
+                None,
+                Body::Custody(CustodyEvent::CustodyCursor {
+                    rail: BTC_RAIL.to_owned(),
+                    feed: Feed::Deposits,
+                    position: forged,
+                }),
+            )],
+        )
+        .await;
+        tokio::time::sleep(PAST_LEASE).await;
+        assert_eq!(
+            w.start_format_2_with("b", signed_custody(deposit_rails()))
+                .await
+                .is_ok(),
+            taken,
+            "a cursor at {} after 10",
+            forged.height
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_reconciliation_names_the_outstanding_cut_and_a_used_cut_answers_no_cut() {
+    let w = world().await;
+    let mut writer = funded_writer(&w, 100_000).await;
+    let at = head(&writer).await;
+    no_cut(
+        "no cut called",
+        reconcile(&mut writer, Asset::Btc, at, reading(100_000, vec![])).await,
+    );
+    let cut = writer.cut(Asset::Btc).expect("a cut");
+    assert_eq!(cut.at, head(&writer).await, "W is the head's position");
+    assert_eq!(cut.owed, 100_000, "U + S + H + F of BTC at W");
+    for heights in [
+        Vec::new(),
+        vec![
+            btc_heights()[0].clone(),
+            RailHeight {
+                block: block(300),
+                rail: USDT_RAIL.to_owned(),
+            },
+        ],
+    ] {
+        let mut wrong = reading(100_000, vec![]);
+        wrong.heights = heights;
+        refused(
+            "heights not every rail of the asset once",
+            reconcile(&mut writer, Asset::Btc, cut.at, wrong).await,
+        );
+    }
+    let at = reconcile(&mut writer, Asset::Btc, cut.at, reading(100_007, vec![]))
+        .await
+        .expect("the pair's cut is taken");
+    assert_eq!(head(&writer).await, at);
+    assert_eq!(
+        last_body(&writer).await,
+        Body::Custody(CustodyEvent::Reconciliation {
+            asset: Asset::Btc,
+            cut: cut.at,
+            difference: 7,
+            holdings: 100_007,
+            owed: 100_000,
+            heights: btc_heights(),
+            final_unjournaled_in: Vec::new(),
+            final_unjournaled_out: Vec::new(),
+            foreign: Vec::new(),
+        }),
+        "the writer fills owed from the pair and computes the difference"
+    );
+    no_cut(
+        "the same cut again",
+        reconcile(&mut writer, Asset::Btc, cut.at, reading(100_000, vec![])).await,
+    );
+    let first = writer.cut(Asset::Btc).expect("a cut");
+    credit(&mut writer, BTC_RAIL, btc(ADDRESS_A, 5_000, 2), block(202))
+        .await
+        .expect("a credit");
+    let second = writer.cut(Asset::Btc).expect("a second cut");
+    assert_eq!(second.owed, 105_000);
+    refused(
+        "a cut the second call replaced",
+        reconcile(&mut writer, Asset::Btc, first.at, reading(100_000, vec![])).await,
+    );
+    reconcile(&mut writer, Asset::Btc, second.at, reading(105_000, vec![]))
+        .await
+        .expect("the replacing cut");
+    let pending = writer.cut(Asset::Btc).expect("a cut left outstanding");
+    let mut writer = restarted(&w, writer).await;
+    no_cut(
+        "a replay holds no outstanding pair",
+        reconcile(
+            &mut writer,
+            Asset::Btc,
+            pending.at,
+            reading(105_000, vec![]),
+        )
+        .await,
+    );
+    let fresh = writer.cut(Asset::Btc).expect("a fresh cut");
+    assert_eq!(fresh.owed, 105_000, "the replayed writer rebuilds the sum");
+    reconcile(&mut writer, Asset::Btc, fresh.at, reading(105_000, vec![]))
+        .await
+        .expect("a fresh cut after the replay");
+    restarted(&w, writer).await;
+}
+
+#[tokio::test]
+async fn a_reconciliations_out_entries_name_prepared_attempts_and_a_cancel_its_fee_in_the_fee_coins_record()
+ {
+    let w = world().await;
+    let mut writer = funded_writer(&w, 100_000).await;
+    let id = withdraw(&mut writer, A, 50_000, 1, T0 + 3_000)
+        .await
+        .expect("a request")
+        .seq();
+    prepare(&mut writer, attempt(id, 1, AttemptKind::Send, 1))
+        .await
+        .expect("a send");
+    send(&mut writer, id, 1, 1).await.expect("sent");
+    prepare(&mut writer, attempt(id, 2, AttemptKind::Cancel, 2))
+        .await
+        .expect("a cancel");
+    let out = |attempt: u64, amount: u128| FinalOut {
+        amount,
+        attempt,
+        id,
+    };
+    let cut = writer.cut(Asset::Btc).expect("a cut");
+    refused(
+        "an unprepared attempt",
+        reconcile(
+            &mut writer,
+            Asset::Btc,
+            cut.at,
+            reading(48_590, vec![out(3, 51_410)]),
+        )
+        .await,
+    );
+    refused(
+        "a cancel entry that is not its network fee",
+        reconcile(
+            &mut writer,
+            Asset::Btc,
+            cut.at,
+            reading(98_589, vec![out(2, 1_411)]),
+        )
+        .await,
+    );
+    reconcile(
+        &mut writer,
+        Asset::Btc,
+        cut.at,
+        reading(48_590, vec![out(1, 51_410)]),
+    )
+    .await
+    .expect("a send's amount and network fee");
+    let cut = writer.cut(Asset::Btc).expect("a cut");
+    reconcile(
+        &mut writer,
+        Asset::Btc,
+        cut.at,
+        reading(98_590, vec![out(2, 1_410)]),
+    )
+    .await
+    .expect("a final cancel with its prepared network fee");
+    restarted(&w, writer).await;
+}
+
+fn eth_reading(rail: &str, out: Vec<FinalOut>) -> ChainReading {
+    ChainReading {
+        heights: vec![RailHeight {
+            block: block(320),
+            rail: rail.to_owned(),
+        }],
+        holdings: 0,
+        final_unjournaled_in: Vec::new(),
+        final_unjournaled_out: out,
+        foreign: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn a_usdt_withdrawals_gas_and_cancel_are_entries_of_eths_reconciliation_not_usdts() {
+    let w = world().await;
+    let mut writer = usdt_writer(&w).await;
+    credit(&mut writer, USDT_RAIL, usdt(5_000_000, 1), block(301))
+        .await
+        .expect("USDT");
+    let id = writer
+        .request_withdrawal(
+            A,
+            USDT_RAIL,
+            USDT_TO.to_owned(),
+            1_000_000,
+            1,
+            UtcMicros::new(T0 + 3_000),
+        )
+        .await
+        .expect("a request")
+        .seq();
+    prepare(&mut writer, attempt(id, 1, AttemptKind::Send, 1))
+        .await
+        .expect("attempt 1");
+    send(&mut writer, id, 1, 1).await.expect("sent");
+    prepare(&mut writer, attempt(id, 2, AttemptKind::Cancel, 2))
+        .await
+        .expect("a cancel");
+    let gas = FinalOut {
+        amount: 1_410,
+        attempt: 1,
+        id,
+    };
+    let cancel = FinalOut {
+        amount: 1_410,
+        attempt: 2,
+        id,
+    };
+    let usdt_cut = writer.cut(Asset::Usdt).expect("a USDT cut");
+    refused(
+        "a cancel entry in a record whose asset is not the rail's fee coin",
+        reconcile(
+            &mut writer,
+            Asset::Usdt,
+            usdt_cut.at,
+            eth_reading(USDT_RAIL, vec![cancel]),
+        )
+        .await,
+    );
+    reconcile(
+        &mut writer,
+        Asset::Usdt,
+        usdt_cut.at,
+        eth_reading(
+            USDT_RAIL,
+            vec![FinalOut {
+                amount: 1_000_000,
+                attempt: 1,
+                id,
+            }],
+        ),
+    )
+    .await
+    .expect("the send's USDT in USDT's record");
+    let eth_cut = writer.cut(Asset::Eth).expect("an ETH cut");
+    reconcile(
+        &mut writer,
+        Asset::Eth,
+        eth_cut.at,
+        eth_reading(ETH_RAIL, vec![gas]),
+    )
+    .await
+    .expect("a USDT withdrawal's gas by its (id, attempt) in ETH's record");
+    let eth_cut = writer.cut(Asset::Eth).expect("an ETH cut");
+    reconcile(
+        &mut writer,
+        Asset::Eth,
+        eth_cut.at,
+        eth_reading(ETH_RAIL, vec![cancel]),
+    )
+    .await
+    .expect("the cancel's network fee in ETH's record");
+    restarted(&w, writer).await;
+}
+
+async fn reconciled(w: &mut Writer, holdings: u128) -> Position {
+    let cut = w.cut(Asset::Btc).expect("a cut");
+    reconcile(w, Asset::Btc, cut.at, reading(holdings, vec![]))
+        .await
+        .expect("a reconciliation")
+}
+
+#[tokio::test]
+async fn a_shortage_pauses_the_assets_credits_and_attempts_until_a_reconciliation_shows_none() {
+    let w = world().await;
+    let mut writer = funded_writer(&w, 100_000).await;
+    let id = withdraw(&mut writer, A, 50_000, 1, T0 + 3_000)
+        .await
+        .expect("a request")
+        .seq();
+    reconciled(&mut writer, 100_005).await;
+    credit(&mut writer, BTC_RAIL, btc(ADDRESS_A, 1_000, 2), block(202))
+        .await
+        .expect("a surplus pauses nothing");
+    reconciled(&mut writer, 100_999).await;
+    let mut writer = restarted(&w, writer).await;
+    refused(
+        "a credit on a paused asset's rail",
+        credit(&mut writer, BTC_RAIL, btc(ADDRESS_A, 1_000, 3), block(203)).await,
+    );
+    refused(
+        "an attempt on a paused asset's rail",
+        prepare(&mut writer, attempt(id, 1, AttemptKind::Send, 1)).await,
+    );
+    withdraw(&mut writer, A, 10_000, 2, T0 + 3_000)
+        .await
+        .expect("a request only moves the user's own funds into a hold");
+    assert_eq!(
+        new_records(&writer.records().await.expect("records"), 0)
+            .last()
+            .cloned(),
+        Some(btc_balance(41_000, 60_000)),
+        "its hold is booked"
+    );
+    adjust(
+        &mut writer,
+        adjustment(Asset::Btc, 1, AdjustReason::Gain, 1),
+    )
+    .await
+    .expect("an adjustment");
+    refused(
+        "a house_adjusted alone lifts nothing",
+        credit(&mut writer, BTC_RAIL, btc(ADDRESS_A, 1_000, 3), block(203)).await,
+    );
+    reconciled(&mut writer, 101_001).await;
+    credit(&mut writer, BTC_RAIL, btc(ADDRESS_A, 1_000, 3), block(203))
+        .await
+        .expect("a reconciliation of 0 lifts the pause");
+    prepare(&mut writer, attempt(id, 1, AttemptKind::Send, 1))
+        .await
+        .expect("an attempt");
+    reconciled(&mut writer, 0).await;
+    refused(
+        "paused again",
+        credit(&mut writer, BTC_RAIL, btc(ADDRESS_A, 1_000, 4), block(204)).await,
+    );
+    reconciled(&mut writer, 200_000).await;
+    credit(&mut writer, BTC_RAIL, btc(ADDRESS_A, 1_000, 4), block(204))
+        .await
+        .expect("a surplus lifts the pause");
+    restarted(&w, writer).await;
+}
+
+/// A journal with a valid BTC reconciliation, its cut and the record's position, and the owed at
+/// the head after it.
+async fn reconciled_journal(w: &World) -> (Position, Position, u128) {
+    let mut writer = funded_writer(w, 100_000).await;
+    let cut = writer.cut(Asset::Btc).expect("a cut");
+    let at = reconcile(&mut writer, Asset::Btc, cut.at, reading(100_000, vec![]))
+        .await
+        .expect("a reconciliation");
+    let owed = cut.owed;
+    drop(writer);
+    tokio::time::sleep(PAST_LEASE).await;
+    (cut.at, at, owed)
+}
+
+fn forged_reconciliation(cut: Position, owed: u128, difference: i128, out: Vec<FinalOut>) -> Body {
+    let holdings = u128::try_from(
+        i128::try_from(owed).expect("owed") + difference
+            - out
+                .iter()
+                .map(|o| i128::try_from(o.amount).expect("an amount"))
+                .sum::<i128>(),
+    )
+    .expect("holdings");
+    Body::Custody(CustodyEvent::Reconciliation {
+        asset: Asset::Btc,
+        cut,
+        difference,
+        holdings,
+        owed,
+        heights: btc_heights(),
+        final_unjournaled_in: Vec::new(),
+        final_unjournaled_out: out,
+        foreign: Vec::new(),
+    })
+}
+
+#[tokio::test]
+async fn replay_refuses_a_reconciliation_whose_equation_owed_cut_or_entries_break_section_4() {
+    type Forge = fn(Position, Position, u128) -> Body;
+    let cases: [(&str, Forge, bool); 9] = [
+        (
+            "a valid one at the head",
+            |_, at, owed| forged_reconciliation(at, owed, 0, vec![]),
+            true,
+        ),
+        (
+            "a shortage at the head",
+            |_, at, owed| forged_reconciliation(at, owed, -3, vec![]),
+            true,
+        ),
+        (
+            "the equation off by 1",
+            |_, at, owed| {
+                let mut body = forged_reconciliation(at, owed, 0, vec![]);
+                if let Body::Custody(CustodyEvent::Reconciliation { difference, .. }) = &mut body {
+                    *difference = 1;
+                }
+                body
+            },
+            false,
+        ),
+        (
+            "owed not the sum at the cut",
+            |_, at, owed| forged_reconciliation(at, owed + 1, 0, vec![]),
+            false,
+        ),
+        (
+            "the same (asset, cut) as the last",
+            |cut, _, owed| forged_reconciliation(cut, owed, 0, vec![]),
+            false,
+        ),
+        (
+            "a cut at the record itself",
+            |_, at, owed| {
+                forged_reconciliation(
+                    Position::new(at.generation(), at.seq() + 1),
+                    owed,
+                    0,
+                    vec![],
+                )
+            },
+            false,
+        ),
+        (
+            "a cut in another generation",
+            |_, at, owed| forged_reconciliation(Position::new(G1, at.seq()), owed, 0, vec![]),
+            false,
+        ),
+        (
+            "an entry naming no prepared attempt",
+            |_, at, owed| {
+                forged_reconciliation(
+                    at,
+                    owed,
+                    0,
+                    vec![FinalOut {
+                        amount: 1,
+                        attempt: 1,
+                        id: 1,
+                    }],
+                )
+            },
+            false,
+        ),
+        (
+            "heights naming no rail",
+            |_, at, owed| {
+                let mut body = forged_reconciliation(at, owed, 0, vec![]);
+                if let Body::Custody(CustodyEvent::Reconciliation { heights, .. }) = &mut body {
+                    heights.clear();
+                }
+                body
+            },
+            false,
+        ),
+    ];
+    for (name, forge, taken) in cases {
+        let w = world().await;
+        let (cut, at, owed) = reconciled_journal(&w).await;
+        w.forge_in(RecordFormat::Two, vec![(None, forge(cut, at, owed))])
+            .await;
+        tokio::time::sleep(PAST_LEASE).await;
+        let started = w
+            .start_format_2_with("b", signed_custody(deposit_rails()))
+            .await;
+        assert_eq!(started.is_ok(), taken, "{name}: {:?}", started.err());
     }
 }
