@@ -4690,6 +4690,7 @@ async fn a_recovery_after_a_limits_change_keeps_the_changed_limits() {
 }
 
 const TO: &str = "bcrt1qtesterwithdrawaladdressxxxxxxxxxxx";
+const USDT_TO: &str = "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC";
 const DAY: u64 = 86_400_000_000;
 
 async fn withdraw(
@@ -4881,15 +4882,24 @@ async fn a_withdrawal_request_is_refused_below_the_minimum_on_a_gas_rail_above_a
         .expect("exactly the account's available, under a refused request's client_id");
     let records = writer.records().await.expect("records");
     assert_eq!(new_records(&records, count)[1], btc_balance(0, 50_000));
+    writer.request_address(A, USDT_RAIL).expect("asked");
+    writer
+        .address(A, USDT_RAIL, USDT_ADDRESS_A.to_owned(), now)
+        .await
+        .expect("bound");
+    credit(&mut writer, USDT_RAIL, usdt(5_000_000, 7), block(301))
+        .await
+        .expect("USDT the account may withdraw");
     remove(&mut writer, &btc(ADDRESS_A, 50_000, 1), 1)
         .await
         .expect("the credit is removed, into debt");
     credit(&mut writer, BTC_RAIL, btc(ADDRESS_A, 20_000, 2), block(202))
         .await
         .expect("a credit that pays part of the debt");
-    let refused = withdraw(&mut writer, A, 10_000, 2, T0 + 3_000)
+    let refused = writer
+        .request_withdrawal(A, USDT_RAIL, USDT_TO.to_owned(), 1_000_000, 2, now)
         .await
-        .expect_err("frozen");
+        .expect_err("frozen by its BTC debt, though its USDT is free");
     assert!(refused.is_refused(), "{refused:?}");
     cancel(&mut writer, A, all.seq())
         .await
@@ -4981,6 +4991,11 @@ async fn a_forged_withdrawal_request_or_cancel_is_refused_on_replay_at_its_own_r
             vec![requested(5_000_001, 1), btc_balance(1_999_999, 5_000_001)],
         ),
         (
+            "a second request of one client_id",
+            50_000,
+            vec![requested(10_000, 9), btc_balance(10_000, 40_000)],
+        ),
+        (
             "a cancel of another account's withdrawal",
             50_000,
             vec![(
@@ -5000,7 +5015,7 @@ async fn a_forged_withdrawal_request_or_cancel_is_refused_on_replay_at_its_own_r
         let w = world().await;
         let mut writer = funded_writer(&w, sats).await;
         let mut forged = forged;
-        if name.contains("cancel") {
+        if name.contains("cancel") || name.contains("client_id") {
             let id = withdraw(&mut writer, A, 30_000, 9, T0 + 3_000)
                 .await
                 .expect("a request")
@@ -5008,7 +5023,9 @@ async fn a_forged_withdrawal_request_or_cancel_is_refused_on_replay_at_its_own_r
             if name.contains("second") {
                 cancel(&mut writer, A, id).await.expect("the first cancel");
             }
-            forged[0].1 = Body::Custody(CustodyEvent::WithdrawalCancelled { id });
+            if name.contains("cancel") {
+                forged[0].1 = Body::Custody(CustodyEvent::WithdrawalCancelled { id });
+            }
         }
         let head = writer.head();
         drop(writer);

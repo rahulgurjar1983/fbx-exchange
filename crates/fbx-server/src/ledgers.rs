@@ -1087,6 +1087,37 @@ mod tests {
     }
 
     #[test]
+    fn a_withdrawal_request_that_would_take_the_gross_flow_past_2_125_is_refused() {
+        let mut engine = Engine::new(EngineConfig::spec1());
+        let account = AccountId::new(7);
+        engine
+            .open_account(account, fbx_core::Seq::new(1))
+            .expect("open");
+        let rail = "BTC/bitcoin-regtest";
+        let terms = Custody::new(
+            vec![Rail {
+                id: rail.to_owned(),
+                minimum: 10_000,
+                token: None,
+            }],
+            [
+                OperatorKey::from_bytes([1; 32]),
+                OperatorKey::from_bytes([3; 32]),
+            ],
+        )
+        .expect("terms");
+        let mut ledgers = Ledgers::start(terms, &engine).expect("start");
+        ledgers.flow.insert(Asset::Btc, ADMIT - 10_000);
+        ledgers
+            .request_check(account, rail, 10_000, 1, 0, 20_000)
+            .expect("a completion would take G exactly to 2^125");
+        let refused = ledgers
+            .request_check(account, rail, 10_001, 1, 0, 20_000)
+            .expect_err("a completion would take G past 2^125");
+        assert!(refused.is_refused(), "{refused:?}");
+    }
+
+    #[test]
     fn an_account_holding_a_ledger_id_stops_format_2_from_starting() {
         let mut engine = Engine::new(EngineConfig::spec1());
         let house = fbx_journal::ledger_id(fbx_journal::Ledger::House, Asset::Btc);
