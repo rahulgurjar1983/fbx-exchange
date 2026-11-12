@@ -6725,6 +6725,17 @@ async fn watched_journal(writer: &mut Writer) -> Vec<u64> {
     credit(writer, USDT_RAIL, usdt(5_000_000, 7), block(301))
         .await
         .expect("another rail's credit");
+    writer
+        .request_withdrawal(
+            A,
+            USDT_RAIL,
+            USDT_TO.to_owned(),
+            1_000_000,
+            4,
+            UtcMicros::new(T0 + 3_000),
+        )
+        .await
+        .expect("another rail's withdrawal");
     let ids = three_withdrawals(writer).await;
     complete(writer, ids[0], 1, 1, 210).await.expect("final");
     pay_twice(writer, ids[0], 2, 2, 211)
