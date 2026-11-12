@@ -278,6 +278,111 @@ def wrong_asset_quarantined(doc):
     return insert_after(doc, end, [bound, quarantined])
 
 
+LOWERED_USDT = 10**12
+USDT_RAIL = "USDT/ethereum-anvil"
+USDT_TOKEN = "0x5FbDB2315678afecb367f032d93F642f64180aa3"
+
+
+def signed_as(doc, tag, body):
+    sys.path.insert(0, str(HERE))
+    import ed25519_rfc8032 as ed
+    secrets = [bytes.fromhex(s) for s in doc["operator_secrets"]]
+    message = tag + canonical(body).encode()
+    keys = sorted((ed.secret_to_public(s).hex(), s) for s in secrets)
+    return dict(body, operators=[{"operator": k, "signature": ed.sign(s, message).hex()} for k, s in keys])
+
+
+def certification(doc):
+    return json.loads(doc["journals"][0]["lines"][2]["line"])["body"]["limits"]
+
+
+def resigned_change(limits=None, nonce=None, tag=b"fbx-limits-changed-v1"):
+    def build(doc):
+        doc = copy.deepcopy(doc)
+        lines = doc["journals"][0]["lines"]
+        at = first(lines, "limits_changed")
+        record = json.loads(lines[at]["line"])
+        unsigned = {"limits": limits(doc) if limits else record["body"]["limits"], "nonce": nonce(doc) if nonce else record["body"]["nonce"]}
+        record["body"] = signed_as(doc, tag, unsigned)
+        lines[at] = {"line": canonical(record), "hash": ""}
+        doc["journals"][0]["lines"] = rechain(lines, at)
+        return doc
+    return build
+
+
+def asset_limits(asset, ceiling, day):
+    def limits(doc):
+        changed = copy.deepcopy(certification(doc))
+        changed[asset] = {"ceiling": str(ceiling), "day": None if day is None else str(day)}
+        return changed
+    return limits
+
+
+def usdt_ceiling(ceiling, day):
+    def limits(doc):
+        changed = copy.deepcopy(certification(doc))
+        changed["USDT"] = {"ceiling": str(ceiling), "day": str(day)}
+        return changed
+    return limits
+
+
+def first_house_nonce(doc):
+    return record_like(doc, "house_adjusted")["body"]["nonce"]
+
+
+def after_the_change(records):
+    def build(doc):
+        lines = doc["journals"][0]["lines"]
+        end = len(lines) - 1
+        tail = json.loads(lines[end]["line"])
+        made = [dict(r, fmt=2, gen=tail["gen"], prev="", time=tail["time"]) for r in records(doc)]
+        return insert_after(doc, end, made)
+    return build
+
+
+def usdt_quarantine(amount, reason):
+    identity = {"amount": str(amount), "k": 0, "network": "ethereum-anvil", "to": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC", "token": USDT_TOKEN, "txid": "7c" * 32}
+    return lambda doc: [{"account": None, "body": {"asset": "USDT", "block": {"hash": "7d" * 32, "height": 310}, "identity": identity, "occurrence": 1, "rail": USDT_RAIL, "reason": reason}, "kind": "deposit_quarantined"}]
+
+
+def usdt_gain(amount, nonce):
+    house = "ff010000000000000000000055534454"
+
+    def records(doc):
+        lines = doc["journals"][0]["lines"]
+        held = [json.loads(i["line"]) for i in lines if json.loads(i["line"])["kind"] == "balance" and json.loads(i["line"])["account"] == house][-1]
+        body = signed_as(doc, b"fbx-house-adjusted-v1", {"amount": str(amount), "asset": "USDT", "evidence": "a booked gain", "nonce": nonce(doc), "reason": "gain"})
+        return [
+            {"account": house, "body": body, "kind": "house_adjusted"},
+            {"account": house, "body": dict(held["body"], available=str(int(held["body"]["available"]) + amount)), "kind": "balance"},
+        ]
+    return records
+
+
+def recovered_after_a_change(amount):
+    def build(doc):
+        launch = [json.loads(i["line"]) for i in doc["journals"][1]["lines"]]
+        gen, t = launch[0]["gen"], launch[0]["time"]
+        lowered = copy.deepcopy(launch[0]["body"]["limits"])
+        lowered["USDT"] = {"ceiling": str(LOWERED_USDT), "day": "0"}
+        change = {"account": None, "body": signed_as(doc, b"fbx-limits-changed-v1", {"limits": lowered, "nonce": "5e" * 16}), "kind": "limits_changed"}
+        records = launch + [change]
+        for n, r in enumerate(records, 1):
+            r.update(fmt=2, gen=gen, seq=n, time=t)
+            r.setdefault("prev", "")
+        items = rechain([{"line": canonical(r), "hash": ""} for r in records], 0)
+        tip = items[-1]["hash"]
+        recovery = {"account": None, "body": {"orphaned": [], "parent_gen": gen, "parent_hash": tip, "parent_seq": 3}, "fmt": 2, "gen": "e" * 32, "kind": "region_loss_recovery", "prev": tip, "seq": 4, "time": t}
+        line = canonical(recovery)
+        items.append({"line": line, "hash": hashlib.sha256(line.encode()).hexdigest()})
+        held = dict(usdt_quarantine(amount, "over_ceiling")(doc)[0], fmt=2, gen="e" * 32, seq=5, time=t, prev="")
+        items.append({"line": canonical(held), "hash": ""})
+        doc = copy.deepcopy(doc)
+        doc["journals"][1]["lines"] = rechain(items, 4)
+        return doc
+    return build
+
+
 def reconciliation_cut_before_the_last(doc):
     lines = doc["journals"][0]["lines"]
     rec = first(lines, "reconciliation")
@@ -427,6 +532,9 @@ def cut_in_format_1(doc):
     return doc
 
 
+CONFIRMED = {"refused": 0, "taken": 0}
+
+
 def refused(path_1, path_2, fragment):
     r = subprocess.run([sys.executable, "-I", str(CHECK), str(path_1), str(path_2)], capture_output=True, text=True)
     if "Traceback" in r.stderr:
@@ -436,6 +544,7 @@ def refused(path_1, path_2, fragment):
     if not any(line.startswith("FAIL") and fragment in line for line in r.stdout.splitlines()):
         named = [line for line in r.stdout.splitlines() if line.startswith("FAIL")][:2]
         return f"refused, but not by the check naming {fragment!r}: {named}"
+    CONFIRMED["refused"] += 1
     return None
 
 
@@ -607,6 +716,11 @@ def main():
             "a reconciliation whose cut is a format-1 snapshot record": lambda doc: with_format_1_snapshot(doc, 3),
             "a quarantined transfer claiming 2^200": quarantine_claiming_2_200,
             "ETH past its ceiling sent to a USDT deposit address, quarantined under ETH": wrong_asset_quarantined,
+            "a USDT transfer above the lowered ceiling, quarantined over_ceiling": after_the_change(usdt_quarantine(LOWERED_USDT + 1, "over_ceiling")),
+            "a USDT gain at the lowered ceiling": after_the_change(usdt_gain(LOWERED_USDT, lambda doc: "6a" * 16)),
+            "a limits_changed raising USDT's ceiling to its hard maximum": after_the_change(lambda doc: [{"account": None, "body": signed_as(doc, b"fbx-limits-changed-v1", {"limits": certification(doc), "nonce": "6b" * 16}), "kind": "limits_changed"}]),
+            "a limits_changed whose USDT ceiling and day equal the rail's minimum": resigned_change(limits=usdt_ceiling(1_000_000, 1_000_000)),
+            "a recovery after a limits_changed, then a transfer above the changed ceiling quarantined": recovered_after_a_change(LOWERED_USDT + 1),
         }.items():
             path = Path(tmp) / "taken.json"
             path.write_text(json.dumps(build(doc)))
@@ -615,12 +729,27 @@ def main():
                 fails += 1
                 named = [line for line in r.stdout.splitlines() if line.startswith("FAIL")][:3] or r.stderr.strip().splitlines()[-1:]
                 print(f"FAIL {what} is refused: {named}")
+            else:
+                CONFIRMED["taken"] += 1
         for what, (build, fragment) in {
             "a house loss that takes the gross flow past 2^125": (loss_past_the_gross_flow_cap, "gross flow within 2^125"),
             "a reconciliation whose cut is before the last reconciliation record": (reconciliation_cut_before_the_last, "the cut is at or after the asset's last reconciliation"),
             "a modify refused frozen for an account with no debt": (reconciliation_cut_before_the_last, "frozen names an account with debt"),
             "a reconciliation whose cut is before a format-1 snapshot": (lambda doc: with_format_1_snapshot(doc, 2), "the cut is at or after"),
             "a recovery whose parent an earlier recovery orphaned": (recovery_to_an_orphaned_parent, "a recovery's parent is on the active chain"),
+            "a limits_changed signed over fbx-house-adjusted-v1": (resigned_change(tag=b"fbx-house-adjusted-v1"), "each limits_changed signature verifies"),
+            "a limits_changed equal to the limits in force": (resigned_change(limits=certification), "a limits_changed differs from the limits in force"),
+            "a limits_changed whose USDT ceiling is below the rail's minimum": (resigned_change(limits=usdt_ceiling(999_999, 0)), "a limits map follows section 2"),
+            "a limits_changed whose USDT ceiling is above its hard maximum": (resigned_change(limits=usdt_ceiling(10**18 + 1, 0)), "a limits map follows section 2"),
+            "a limits_changed whose USDT day is above its ceiling": (resigned_change(limits=usdt_ceiling(10**12, 10**12 + 1)), "a limits map follows section 2"),
+            "a limits_changed whose BTC day is null": (resigned_change(limits=asset_limits("BTC", 10**8, None)), "a limits map follows section 2"),
+            "a limits_changed with a day for ETH": (resigned_change(limits=asset_limits("ETH", 10**18, 1)), "a limits map follows section 2"),
+            "a limits_changed reusing a house_adjusted nonce": (resigned_change(nonce=first_house_nonce), "a nonce neither signed kind used before"),
+            "a house_adjusted reusing a limits_changed nonce": (after_the_change(usdt_gain(5, lambda doc: record_like(doc, "limits_changed")["body"]["nonce"])), "a nonce neither signed kind used before"),
+            "a USDT gain above the lowered ceiling": (after_the_change(usdt_gain(LOWERED_USDT + 1, lambda doc: "6c" * 16)), "within its asset's ceiling in force"),
+            "a USDT quarantine over_ceiling at the lowered ceiling": (after_the_change(usdt_quarantine(LOWERED_USDT, "over_ceiling")), "a quarantine's reason holds"),
+            "a USDT quarantine over_flow above the lowered ceiling": (after_the_change(usdt_quarantine(LOWERED_USDT + 1, "over_flow")), "a quarantine's reason holds"),
+            "a recovery after a limits_changed, then a quarantine at the changed ceiling": (recovered_after_a_change(LOWERED_USDT), "a quarantine's reason holds"),
         }.items():
             path = Path(tmp) / "built.json"
             path.write_text(json.dumps(build(doc)))
@@ -640,7 +769,7 @@ def main():
                 print(f"FAIL {what}: {outcome}")
     if fails:
         sys.exit(f"{fails} failed")
-    print(f"PASS: RFC 8032's test vectors 1 and 2 sign and verify; the journal line oracle takes the published vectors and refuses {len(plants) + 6} planted journals, each by the check that names its breach, and takes 7 journals that bend no rule; a format-1 account whose random id starts with ff stays a user account")
+    print(f"PASS: RFC 8032's test vectors 1 and 2 sign and verify; the journal line oracle takes the published vectors and refuses {CONFIRMED['refused']} planted journals, each by the check that names its breach, and takes {CONFIRMED['taken']} journals that bend no rule; a format-1 account whose random id starts with ff stays a user account")
 
 
 def reuse_nonce(doc):

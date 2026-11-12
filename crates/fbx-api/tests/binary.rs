@@ -1482,8 +1482,8 @@ async fn a_second_install_applies_a_new_writer_password_and_a_missing_migration(
     let admin = connect(&admin_url).await;
     admin
         .batch_execute(
-            "DELETE FROM record_kind WHERE kind = 'deposit_quarantined'; \
-             DELETE FROM refinery_schema_history WHERE version = 10",
+            "DELETE FROM record_kind WHERE kind = 'limits_changed'; \
+             DELETE FROM refinery_schema_history WHERE version = 11",
         )
         .await
         .expect("the newest migration undone, as on a shard installed before it");
@@ -1492,7 +1492,7 @@ async fn a_second_install_applies_a_new_writer_password_and_a_missing_migration(
     assert!(out.status.success(), "{}", stderr(&out));
     let index: bool = admin
         .query_one(
-            "SELECT EXISTS (SELECT 1 FROM record_kind WHERE kind = 'deposit_quarantined')",
+            "SELECT EXISTS (SELECT 1 FROM record_kind WHERE kind = 'limits_changed')",
             &[],
         )
         .await

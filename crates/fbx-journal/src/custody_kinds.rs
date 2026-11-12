@@ -4,7 +4,7 @@ use fbx_core::engine::LOT_SATS;
 use num_bigint::BigUint;
 use serde_json::{Map, Value, json};
 
-use crate::custody::{FORMAT_2_RAILS, OperatorKey, is_address};
+use crate::custody::{FORMAT_2_RAILS, Limits, OperatorKey, is_address};
 use crate::error::JournalError;
 use crate::hash::parse_hex32;
 use crate::kinds::{Asset, asset_id, decimal, fields, number, text};
@@ -14,6 +14,10 @@ use crate::segment::SegmentKey;
 
 /// What a `house_adjusted`'s signed bytes start with.
 pub const HOUSE_ADJUSTED_TAG: &str = "fbx-house-adjusted-v1";
+
+/// What a `limits_changed`'s signed bytes start with: another tag than `house_adjusted`'s, so a
+/// signature for one kind never verifies as the other.
+pub const LIMITS_CHANGED_TAG: &str = "fbx-limits-changed-v1";
 
 /// The most hex characters a prepared transaction's `tx` may hold (record format 2, section 4).
 const MAX_TX_HEX: usize = 1 << 20;
@@ -118,17 +122,6 @@ pub enum QuarantineReason {
     OverCeiling,
     /// Its amount would take the asset's gross flow past 2^125.
     OverFlow,
-}
-
-/// One transfer, request or adjustment of `asset` is at most this many base units: about ten
-/// times the coin's supply (section 1, "Sanity ceilings").
-#[must_use]
-pub const fn ceiling(asset: Asset) -> u128 {
-    match asset {
-        Asset::Btc => 2_100_000_000_000_000,
-        Asset::Eth => 1_000_000_000_000_000_000_000_000_000,
-        Asset::Trx | Asset::Usdt => 1_000_000_000_000_000_000,
-    }
 }
 
 /// What an attempt does.
@@ -460,6 +453,16 @@ pub enum CustodyEvent {
         /// The two signatures, by operator rising.
         operators: [OperatorSignature; 2],
     },
+    /// The limits in force replaced by both operators. Key: nonce, one space with
+    /// `house_adjusted`'s.
+    LimitsChanged {
+        /// The limits from this record on.
+        limits: Limits,
+        /// The value both operators signed before the write.
+        nonce: u128,
+        /// The two signatures, by operator rising.
+        operators: [OperatorSignature; 2],
+    },
     /// How far the custody service has read a rail's feed. Key: (rail, feed, position).
     CustodyCursor {
         /// The rail.
@@ -518,6 +521,7 @@ impl CustodyEvent {
             Self::WithdrawalFailed { .. } => "withdrawal_failed",
             Self::WithdrawalFailureReversed { .. } => "withdrawal_failure_reversed",
             Self::HouseAdjusted { .. } => "house_adjusted",
+            Self::LimitsChanged { .. } => "limits_changed",
             Self::CustodyCursor { .. } => "custody_cursor",
             Self::Reconciliation { .. } => "reconciliation",
         }
@@ -653,7 +657,7 @@ impl CustodyEvent {
                 "rail": rail,
                 "to": to,
             }),
-            Self::HouseAdjusted { .. } => self.house_adjusted_value()?,
+            Self::HouseAdjusted { .. } | Self::LimitsChanged { .. } => self.signed_value()?,
             Self::CustodyCursor {
                 rail,
                 feed: Feed::Deposits,
@@ -664,11 +668,9 @@ impl CustodyEvent {
         })
     }
 
-    fn house_adjusted_value(&self) -> Result<Value, JournalError> {
-        let Self::HouseAdjusted { operators, .. } = self else {
-            return Err(JournalError::new("not a house_adjusted", self.kind()));
-        };
-        let mut value = self.house_adjusted_unsigned()?;
+    fn signed_value(&self) -> Result<Value, JournalError> {
+        let operators = self.signatures()?;
+        let mut value = self.unsigned_body()?;
         if let Some(map) = value.as_object_mut() {
             map.insert(
                 "operators".to_owned(),
@@ -686,60 +688,83 @@ impl CustodyEvent {
         Ok(value)
     }
 
-    /// The body a `house_adjusted`'s operators sign: every field but `operators` (record format
-    /// 2, section 4, "Operator signatures").
-    ///
-    /// # Errors
-    ///
-    /// Fails if this is not a `house_adjusted`.
-    pub fn house_adjusted_unsigned(&self) -> Result<Value, JournalError> {
-        let Self::HouseAdjusted {
-            asset,
-            amount,
-            reason,
-            nonce,
-            evidence,
-            ..
-        } = self
-        else {
-            return Err(JournalError::new("not a house_adjusted", self.kind()));
-        };
-        Ok(json!({
-            "amount": signed_text(*amount),
-            "asset": asset_id(*asset),
-            "evidence": evidence,
-            "nonce": format!("{nonce:032x}"),
-            "reason": adjust_name(*reason),
-        }))
+    fn signatures(&self) -> Result<&[OperatorSignature; 2], JournalError> {
+        match self {
+            Self::HouseAdjusted { operators, .. } | Self::LimitsChanged { operators, .. } => {
+                Ok(operators)
+            }
+            _ => Err(JournalError::new(
+                "neither a house_adjusted nor a limits_changed",
+                self.kind(),
+            )),
+        }
     }
 
-    /// The bytes a `house_adjusted`'s operators sign: `fbx-house-adjusted-v1`, then the
-    /// canonical JSON of its body without `operators` (record format 2, section 4).
+    /// The body a `house_adjusted`'s or a `limits_changed`'s operators sign: every field but
+    /// `operators` (record format 2, section 4, "Operator signatures").
     ///
     /// # Errors
     ///
-    /// Fails if this is not a `house_adjusted`.
+    /// Fails if this is neither kind.
+    pub fn unsigned_body(&self) -> Result<Value, JournalError> {
+        match self {
+            Self::HouseAdjusted {
+                asset,
+                amount,
+                reason,
+                nonce,
+                evidence,
+                ..
+            } => Ok(json!({
+                "amount": signed_text(*amount),
+                "asset": asset_id(*asset),
+                "evidence": evidence,
+                "nonce": format!("{nonce:032x}"),
+                "reason": adjust_name(*reason),
+            })),
+            Self::LimitsChanged { limits, nonce, .. } => Ok(json!({
+                "limits": serde_json::to_value(limits.to_wire())
+                    .map_err(|e| JournalError::new("cannot encode", e))?,
+                "nonce": format!("{nonce:032x}"),
+            })),
+            _ => Err(JournalError::new(
+                "neither a house_adjusted nor a limits_changed",
+                self.kind(),
+            )),
+        }
+    }
+
+    /// The bytes a signed kind's operators sign: its kind's tag (`fbx-house-adjusted-v1` or
+    /// `fbx-limits-changed-v1`), then the canonical JSON of its body without `operators` (record
+    /// format 2, section 4).
+    ///
+    /// # Errors
+    ///
+    /// Fails if this is neither a `house_adjusted` nor a `limits_changed`.
     pub fn signed_message(&self) -> Result<Vec<u8>, JournalError> {
-        let mut message = HOUSE_ADJUSTED_TAG.as_bytes().to_vec();
-        message.extend_from_slice(canonical_text(&self.house_adjusted_unsigned()?)?.as_bytes());
+        let tag = if matches!(self, Self::LimitsChanged { .. }) {
+            LIMITS_CHANGED_TAG
+        } else {
+            HOUSE_ADJUSTED_TAG
+        };
+        let mut message = tag.as_bytes().to_vec();
+        message.extend_from_slice(canonical_text(&self.unsigned_body()?)?.as_bytes());
         Ok(message)
     }
 
-    /// Checks a `house_adjusted`'s two signatures against the generation's two operator keys:
-    /// both keys sign, each key is its point's canonical encoding, and each signature verifies
-    /// (Ed25519, RFC 8032, cofactorless as the RFC's reference code).
+    /// Checks a signed kind's two signatures against the generation's two operator keys: both
+    /// keys sign, each key is its point's canonical encoding, and each signature verifies over
+    /// the kind's own tag (Ed25519, RFC 8032, cofactorless as the RFC's reference code).
     ///
     /// # Errors
     ///
-    /// Fails if this is not a `house_adjusted`, if its operators are not exactly `keys`, or if a
-    /// signature does not verify, naming the operator.
+    /// Fails if this is neither a `house_adjusted` nor a `limits_changed`, if its operators are
+    /// not exactly `keys`, or if a signature does not verify, naming the operator.
     pub fn verify_operators(&self, keys: &[OperatorKey; 2]) -> Result<(), JournalError> {
-        let Self::HouseAdjusted { operators, .. } = self else {
-            return Err(JournalError::new("not a house_adjusted", self.kind()));
-        };
+        let operators = self.signatures()?;
         if operators.map(|s| s.operator) != *keys {
             return Err(JournalError::new(
-                "a house_adjusted not signed by both of the generation's operator keys",
+                "a signed record not signed by both of the generation's operator keys",
                 operators[1].operator,
             ));
         }
@@ -755,10 +780,7 @@ impl CustodyEvent {
                 .map_err(|e| JournalError::new("an operator key that is no Ed25519 key", e))?;
             key.verify(&message, &Signature::from_bytes(&s.signature))
                 .map_err(|_e| {
-                    JournalError::new(
-                        "a house_adjusted signature that does not verify",
-                        s.operator,
-                    )
+                    JournalError::new("an operator signature that does not verify", s.operator)
                 })?;
         }
         Ok(())
@@ -783,7 +805,9 @@ impl CustodyEvent {
             | "withdrawal_completed"
             | "withdrawal_paid_twice"
             | "withdrawal_failed" => attempt_money,
-            "house_adjusted" | "custody_cursor" | "reconciliation" => house_and_feeds,
+            "house_adjusted" | "limits_changed" | "custody_cursor" | "reconciliation" => {
+                house_and_feeds
+            }
             _ => return None,
         };
         Some(parse(kind, value))
@@ -840,6 +864,7 @@ impl CustodyEvent {
         let wanted = match self {
             Self::ForeignReceived { .. }
             | Self::DepositQuarantined { .. }
+            | Self::LimitsChanged { .. }
             | Self::CustodyCursor { .. }
             | Self::Reconciliation { .. } => account.is_none(),
             Self::HouseAddress { asset, .. }
@@ -920,6 +945,12 @@ impl CustodyEvent {
                 check_user_asset(rail)
             }
             Self::HouseAdjusted { .. } => self.check_house_adjusted(),
+            Self::LimitsChanged {
+                limits, operators, ..
+            } => {
+                check_signers(operators)?;
+                limits.check(&[])
+            }
             Self::CustodyCursor { .. } => Ok(()),
             Self::Reconciliation { .. } => self.check_reconciliation(),
             _ => self.check_withdrawal_steps(),
@@ -1012,12 +1043,7 @@ impl CustodyEvent {
         };
         check_text(evidence)?;
         check_signed(*amount)?;
-        if operators[0].operator >= operators[1].operator {
-            return Err(JournalError::new(
-                "operator signatures are not two, by operator rising and differing",
-                operators[1].operator,
-            ));
-        }
+        check_signers(operators)?;
         let signed_right = match reason {
             AdjustReason::Loss => *amount < 0,
             AdjustReason::Gain | AdjustReason::Seed => *amount > 0,
@@ -2006,6 +2032,36 @@ fn attempt_money(kind: &str, value: &Value) -> Result<CustodyEvent, JournalError
     })
 }
 
+fn check_signers(operators: &[OperatorSignature; 2]) -> Result<(), JournalError> {
+    if operators[0].operator >= operators[1].operator {
+        return Err(JournalError::new(
+            "operator signatures are not two, by operator rising and differing",
+            operators[1].operator,
+        ));
+    }
+    Ok(())
+}
+
+fn signers(f: &Map<String, Value>) -> Result<[OperatorSignature; 2], JournalError> {
+    let signatures = list(f, "operators")?
+        .iter()
+        .map(|s| {
+            let s = fields(s, &["operator", "signature"])?;
+            Ok(OperatorSignature {
+                operator: text(s, "operator")?.parse()?,
+                signature: hex_bytes::<64>(text(s, "signature")?)?,
+            })
+        })
+        .collect::<Result<Vec<_>, JournalError>>()?;
+    let [a, b] = signatures.as_slice() else {
+        return Err(JournalError::new(
+            "operator signatures are not two",
+            signatures.len(),
+        ));
+    };
+    Ok([*a, *b])
+}
+
 fn house_and_feeds(kind: &str, value: &Value) -> Result<CustodyEvent, JournalError> {
     Ok(match kind {
         "house_adjusted" => {
@@ -2020,22 +2076,6 @@ fn house_and_feeds(kind: &str, value: &Value) -> Result<CustodyEvent, JournalErr
                     "reason",
                 ],
             )?;
-            let signatures = list(f, "operators")?
-                .iter()
-                .map(|s| {
-                    let s = fields(s, &["operator", "signature"])?;
-                    Ok(OperatorSignature {
-                        operator: text(s, "operator")?.parse()?,
-                        signature: hex_bytes::<64>(text(s, "signature")?)?,
-                    })
-                })
-                .collect::<Result<Vec<_>, JournalError>>()?;
-            let [a, b] = signatures.as_slice() else {
-                return Err(JournalError::new(
-                    "operator signatures are not two",
-                    signatures.len(),
-                ));
-            };
             CustodyEvent::HouseAdjusted {
                 asset: asset_2(text(f, "asset")?)?,
                 amount: signed(f, "amount")?,
@@ -2047,7 +2087,17 @@ fn house_and_feeds(kind: &str, value: &Value) -> Result<CustodyEvent, JournalErr
                 )?,
                 nonce: parse_hex128(text(f, "nonce")?)?,
                 evidence: text(f, "evidence")?.to_owned(),
-                operators: [*a, *b],
+                operators: signers(f)?,
+            }
+        }
+        "limits_changed" => {
+            let f = fields(value, &["limits", "nonce", "operators"])?;
+            let wire = serde_json::from_value(field(f, "limits")?.clone())
+                .map_err(|e| JournalError::new("a limits map of other fields", e))?;
+            CustodyEvent::LimitsChanged {
+                limits: Limits::from_wire(&wire)?,
+                nonce: parse_hex128(text(f, "nonce")?)?,
+                operators: signers(f)?,
             }
         }
         "custody_cursor" => {

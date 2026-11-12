@@ -146,6 +146,15 @@ PLANTS = {
     "one operator key": (lambda s: s.update(operators=s["operators"][:1]), "operators"),
     "operator keys out of order": (lambda s: s["operators"].reverse(), "operators"),
     "a 16-byte operator key": (lambda s: s["operators"].__setitem__(0, s["operators"][0][:32]), "operator_key"),
+    "no limits": (lambda s: s.pop("limits"), "limits"),
+    "three limits": (lambda s: s["limits"].pop(), "limits"),
+    "limits out of order": (lambda s: s["limits"].reverse(), "limits"),
+    "a ceiling above its hard maximum": (lambda s: s["limits"][3].__setitem__(1, 10**18 + 1), "hard maximum"),
+    "a ceiling below a rail's minimum": (lambda s: s["limits"].__setitem__(3, ["USDT", 999999, 0]), "minimum"),
+    "a ceiling of 0": (lambda s: s["limits"][2].__setitem__(1, 0), "ceiling"),
+    "a day above its ceiling": (lambda s: s["limits"][0].__setitem__(2, 2100000000000001), "day"),
+    "a null day for BTC": (lambda s: s["limits"][0].__setitem__(2, None), "day"),
+    "a day for ETH": (lambda s: s["limits"][1].__setitem__(2, 0), "day"),
     "a negative zero": (lambda s: custody(s)["ledgers"][0][1].__setitem__(0, True) if custody(s)["ledgers"][0][1][1] == 0 else custody(s)["reconciled"][0][1].update(difference=[True, 0]), "negative zero"),
     "a signed that is not a pair": (lambda s: custody(s)["ledgers"][0].__setitem__(1, 5), "is not [negative, magnitude]"),
     "a ledger key that is no ledger": (lambda s: custody(s)["ledgers"][0].__setitem__(0, "ff03" + "0" * 22 + "425443"), "ledger"),
@@ -267,6 +276,8 @@ TAKEN = {
     "1 satoshi more available, a part lot, with the baseline that conserves it and the flow that covers it": part_lot,
     "an account holding 2^64 satoshis more, with the baseline and gross flow that carry it": past_2_64,
     "a state with no money: no orders, zero funds and fees, an empty custody state and no baseline": no_money,
+    "a USDT ceiling and day equal to its rail's minimum": lambda s: s["limits"].__setitem__(3, ["USDT", 1000000, 1000000]),
+    "a day of 0 and every ceiling at its hard maximum": lambda s: s["limits"].__setitem__(3, ["USDT", 10**18, 0]),
 }
 
 

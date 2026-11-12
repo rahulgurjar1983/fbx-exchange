@@ -17,7 +17,7 @@ COMMITMENTS = {v["commitment"] for v in json.loads(VECTORS.read_text())}
 LIMIT = 2**53 - 1
 AMOUNT = 2**126
 ADMIT = 2**125
-CEILINGS = {"BTC": 21_000_000 * 10**8, "ETH": 10**9 * 10**18, "TRX": 10**12 * 10**6, "USDT": 10**12 * 10**6}
+HARD_MAXIMUM = {"BTC": 21_000_000 * 10**8, "ETH": 10**9 * 10**18, "TRX": 10**12 * 10**6, "USDT": 10**12 * 10**6}
 IDENTITY_AMOUNT = 2**256 - 1
 LOT = 10000
 
@@ -50,7 +50,7 @@ CUSTODY_KINDS = {
     "deposit_suspense", "deposit_removed", "suspense_credited", "withdrawal_requested", "withdrawal_cancelled",
     "withdrawal_prepared", "withdrawal_sent", "withdrawal_broadcast", "withdrawal_completed", "withdrawal_reopened",
     "withdrawal_paid_twice", "withdrawal_paid_twice_reversed", "withdrawal_failed", "withdrawal_failure_reversed",
-    "house_adjusted", "custody_cursor", "reconciliation", "segment_confirmed",
+    "house_adjusted", "limits_changed", "custody_cursor", "reconciliation", "segment_confirmed",
 }
 NO_BOOK = {"launch", "clock_sample", "region_loss_recovery", "account_opened", "faucet_credit", "cancel_all", "rotation", "snapshot"} | CUSTODY_KINDS
 LISTING = {
@@ -200,6 +200,40 @@ def rails_problems(rails):
     return found
 
 
+def limits_shape(v):
+    return (
+        isinstance(v, dict) and set(v) == set(ASSET_IDS)
+        and all(isinstance(e, dict) and set(e) == {"ceiling", "day"} and is_decimal(e["ceiling"]) and (e["day"] is None or is_decimal(e["day"])) for e in v.values())
+    )
+
+
+def limits_problems(limits, rails):
+    if not limits_shape(limits):
+        return ["the map is not each of the four assets with exactly a decimal ceiling and a decimal or null day"]
+    found = []
+    for asset, e in sorted(limits.items()):
+        ceiling = int(e["ceiling"])
+        minimum = max([int(r["minimum"]) for r in rails if isinstance(r, dict) and r.get("rail", "").split("/")[0] == asset] or [0])
+        if not 1 <= ceiling <= HARD_MAXIMUM[asset] or ceiling < minimum:
+            found.append(f"{asset}'s ceiling {ceiling} is not from 1 and its rails' minimum {minimum} to its hard maximum")
+        user = asset in ("BTC", "USDT")
+        if user and (e["day"] is None or int(e["day"]) > ceiling):
+            found.append(f"{asset}'s day is not at most its ceiling")
+        if not user and e["day"] is not None:
+            found.append(f"{asset} is a gas asset with a day")
+    return found
+
+
+def limits_check(checks, limits, rails):
+    problems = limits_problems(limits, rails)
+    checks[f"a limits map follows section 2: four assets, each ceiling from 1 and its rails' minimums to its hard maximum, a day at most it for BTC and USDT, null for ETH and TRX ({'; '.join(problems) or 'ok'})"] = not problems
+    return not problems
+
+
+def limits_of(limits):
+    return {a: (int(e["ceiling"]), None if e["day"] is None else int(e["day"])) for a, e in limits.items()}
+
+
 class Generation:
     def __init__(self, fmt, rails, operators):
         self.fmt = fmt
@@ -306,6 +340,7 @@ SCHEMAS = {
     "withdrawal_failed": {"id": ID, "network_fee": is_decimal, "occurrence": ID, "proof": lambda v: not proof_problems(v)},
     "withdrawal_failure_reversed": {"id": ID, "occurrence": ID},
     "house_adjusted": {"amount": is_signed, "asset": ASSET, "evidence": is_text, "nonce": lambda v: is_str(v, HEX32), "operators": signatures_shape, "reason": lambda v: v in ("loss", "gain", "seed")},
+    "limits_changed": {"limits": limits_shape, "nonce": lambda v: is_str(v, HEX32), "operators": signatures_shape},
     "custody_cursor": {"feed": lambda v: v == "deposits", "position": is_block, "rail": is_rail_id},
     "reconciliation": {
         "asset": ASSET, "cut": is_position, "difference": is_signed, "final_unjournaled_in": identities, "final_unjournaled_out": out_entries,
@@ -313,7 +348,7 @@ SCHEMAS = {
     },
     "segment_confirmed": {"clock_error_ns": lambda v: is_int(v, 0, LIMIT), "last": is_position, "segment": lambda v: is_str(v, SEGMENT)},
 }
-NULL_ACCOUNT = {"format_upgrade", "foreign_received", "deposit_quarantined", "custody_cursor", "reconciliation", "segment_confirmed"}
+NULL_ACCOUNT = {"format_upgrade", "foreign_received", "deposit_quarantined", "limits_changed", "custody_cursor", "reconciliation", "segment_confirmed"}
 HOUSE_ACCOUNT = {"house_address", "house_funded", "house_adjusted"}
 DISPOSITIONS = {"house_funded": "house", "foreign_received": "foreign", "deposit_quarantined": "quarantined", "deposit_credited": "credited", "deposit_suspense": "suspense"}
 HOUSE_MAY_GO_NEGATIVE = {"withdrawal_completed", "withdrawal_paid_twice", "withdrawal_failed", "deposit_removed", "house_adjusted"}
@@ -364,6 +399,7 @@ class Replay:
         self.daily = {}
         self.cursors = {}
         self.nonces = set()
+        self.limits = {a: (HARD_MAXIMUM[a], None) for a in ASSET_IDS}
         self.reconciled = {}
         self.paused = set()
         self.snapshot_seq = 0
@@ -531,7 +567,7 @@ class Replay:
         network, to = network_of(rail), ident["to"]
         owner = self.address_owner.get((network, to))
         if kind != "foreign_received":
-            over_ceiling = amount > CEILINGS[asset]
+            over_ceiling = amount > self.limits[asset][0]
             over_flow = not over_ceiling and self.flow[asset] + amount > ADMIT
             if kind == "deposit_quarantined" and asset != asset_of(rail):
                 checks["a quarantined wrong_asset paid a deposit address of its rail (section 4)"] = owner is not None and owner[1] == rail
@@ -785,13 +821,21 @@ class Replay:
         self.settle(checks, w, account, -1, 0, live[0]["network_fee"])
 
     def on_house_adjusted(self, checks, record, body, account, gen):
-        checks["a house_adjusted nonce is never seen twice"] = body["nonce"] not in self.nonces
+        checks["a nonce neither signed kind used before (section 4): a nonce is never seen twice"] = body["nonce"] not in self.nonces
         self.nonces.add(body["nonce"])
         amount = signed_value(body["amount"])
-        checks["a house_adjusted is within its asset's ceiling (section 1)"] = abs(amount) <= CEILINGS[body["asset"]]
+        checks["a house_adjusted is within its asset's ceiling in force (section 1)"] = abs(amount) <= self.limits[body["asset"]][0]
         self.adjusted[body["asset"]] += amount
         self.flowed(checks, body["asset"], amount, True)
         self.move(account, body["asset"], available=amount)
+
+    def on_limits_changed(self, checks, record, body, account, gen):
+        checks["a nonce neither signed kind used before (section 4): a nonce is never seen twice"] = body["nonce"] not in self.nonces
+        self.nonces.add(body["nonce"])
+        if limits_check(checks, body["limits"], list(gen.rails.values())):
+            limits = limits_of(body["limits"])
+            checks["a limits_changed differs from the limits in force (section 4)"] = limits != self.limits
+            self.limits = limits
 
     def on_custody_cursor(self, checks, record, body, account, gen):
         position = body["position"]
@@ -884,14 +928,16 @@ def custody_checks(j, record, gen):
         checks["a foreign entry's token is none of the network's rails'"] = all(r["token"] != token for r in gen.rails.values() if network_of(r["rail"]) == network_of(rail))
     if kind == "withdrawal_broadcast":
         checks["a broadcast reason is text only with refused"] = (body["reason"] is None) or body["result"] == "refused"
-    if kind == "house_adjusted":
+    if kind in ("house_adjusted", "limits_changed"):
         sigs = body["operators"]
         checks["both of the generation's operator keys sign"] = sorted(s["operator"] for s in sigs) == gen.operators
         unsigned = {k: v for k, v in body.items() if k != "operators"}
-        message = b"fbx-house-adjusted-v1" + canonical(unsigned).encode()
-        checks["each house_adjusted signature verifies against its operator key (Ed25519, RFC 8032)"] = all(
+        tag = b"fbx-limits-changed-v1" if kind == "limits_changed" else b"fbx-house-adjusted-v1"
+        message = tag + canonical(unsigned).encode()
+        checks[f"each {kind} signature verifies against its operator key (Ed25519, RFC 8032)"] = all(
             ed25519_rfc8032.verify(bytes.fromhex(s["operator"]), message, bytes.fromhex(s["signature"])) for s in sigs
         )
+    if kind == "house_adjusted":
         amount = signed_value(body["amount"])
         checks["loss is negative, gain positive, seed only without rails"] = (
             (body["reason"] == "loss" and amount < 0) or (body["reason"] == "gain" and amount > 0) or (body["reason"] == "seed" and amount > 0 and not gen.rails)
@@ -978,7 +1024,7 @@ class Journal:
 
 def upgrade_checks(j, record, body, fmt):
     checks = {}
-    fields = isinstance(body, dict) and set(body) == {"assets", "from_format", "operators", "parent_gen", "parent_hash", "parent_seq", "rails", "rule_version"}
+    fields = isinstance(body, dict) and set(body) == {"assets", "from_format", "limits", "operators", "parent_gen", "parent_hash", "parent_seq", "rails", "rule_version"}
     checks["format_upgrade has exactly its fields (record format 2, section 4)"] = fields
     if not fields:
         return checks
@@ -996,6 +1042,8 @@ def upgrade_checks(j, record, body, fmt):
     checks[f"format_upgrade's rails are format 2's ({'; '.join(problems) or 'ok'})"] = not problems
     checks["format_upgrade carries two operator keys, 64 hex, sorted, distinct"] = is_operator_keys(body["operators"])
     checks["each of format_upgrade's operator keys is an Ed25519 point's canonical encoding (RFC 8032)"] = is_operator_keys(body["operators"]) and all(is_point(k) for k in body["operators"])
+    if limits_check(checks, body["limits"], body["rails"] if isinstance(body["rails"], list) else []):
+        j.replay.limits = limits_of(body["limits"])
     return checks
 
 
@@ -1046,12 +1094,14 @@ def journal_checks(j, record, item):
         if fmt == 1:
             checks["the launch lists format 1's assets (record format 1, section 3)"] = body == {"assets": ASSETS_1, "rule_version": 1}
         else:
-            checks["a format-2 launch has assets, operators, rails and rule_version (record format 2, section 2)"] = set(body) == {"assets", "operators", "rails", "rule_version"}
+            checks["a format-2 launch has assets, limits, operators, rails and rule_version (record format 2, section 2)"] = set(body) == {"assets", "limits", "operators", "rails", "rule_version"}
             checks["a format-2 launch lists format 2's four assets and rule version 1"] = body.get("assets") == ASSETS_2 and type(body.get("rule_version")) is int and body.get("rule_version") == 1
             problems = rails_problems(body.get("rails"))
             checks[f"a format-2 launch's rails are format 2's ({'; '.join(problems) or 'ok'})"] = not problems
             checks["a format-2 launch carries two operator keys, 64 hex, sorted, distinct"] = is_operator_keys(body.get("operators"))
             checks["each of a format-2 launch's operator keys is an Ed25519 point's canonical encoding (RFC 8032)"] = is_operator_keys(body.get("operators")) and all(is_point(k) for k in body["operators"])
+            if limits_check(checks, body.get("limits"), body.get("rails") if isinstance(body.get("rails"), list) else []):
+                r.limits = limits_of(body["limits"])
     if kind == "format_upgrade":
         checks.update(upgrade_checks(j, record, body, fmt))
     if kind == "book_listed":

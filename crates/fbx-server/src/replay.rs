@@ -227,6 +227,7 @@ fn custody_again(
     let again = |e: WriterError| WriterError::replay(r.position, e);
     match event {
         CustodyEvent::HouseAdjusted { .. } => book.adjust_house(tx, event.clone()).map_err(again),
+        CustodyEvent::LimitsChanged { .. } => book.change_limits(tx, event.clone()).map_err(again),
         CustodyEvent::DepositAddress { rail, address } => {
             let account = r.account.ok_or_else(|| {
                 WriterError::replay(r.position, "a deposit_address of no account")

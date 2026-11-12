@@ -909,6 +909,32 @@ impl Writer {
         Ok(position)
     }
 
+    /// Writes `limits_changed`, the operators' change of the limits in force (record format 2,
+    /// sections 4 and 5), alone in its transaction.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`WriterError::is_refused`], changing nothing, if the journal is not record
+    /// format 2, a signature is not one of the generation's operator keys' or does not verify,
+    /// the nonce was used by either signed kind, or the limits break section 2 or equal those in
+    /// force. Any other failure stops the writer.
+    pub async fn change_limits(
+        &mut self,
+        event: CustodyEvent,
+        now: UtcMicros,
+    ) -> Result<Position, WriterError> {
+        self.running()?;
+        let mut tx = Tx::new(self.chain.clone(), now);
+        self.book.change_limits(&mut tx, event)?;
+        let position = tx
+            .first()
+            .ok_or_else(|| WriterError::unexpected("a limits change wrote nothing"))?;
+        self.stopped = true;
+        self.commit(tx).await?;
+        self.stopped = false;
+        Ok(position)
+    }
+
     async fn commit(&mut self, tx: Tx) -> Result<(), WriterError> {
         self.book.conserved()?;
         if tx.records.is_empty() {

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use fbx_core::engine::{QueuedRequest, Reject, TimeInForce};
@@ -7,7 +8,7 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::commitment::Commitment;
-use crate::custody::{Custody, RailWire};
+use crate::custody::{Custody, LimitWire, RailWire};
 use crate::custody_kinds::{
     CustodyBalance, CustodyEvent, is_ledger, ledger_of, segment_confirmed_from_value,
     segment_confirmed_value,
@@ -309,6 +310,7 @@ struct LaunchWire {
 #[serde(deny_unknown_fields)]
 struct Launch2Wire {
     assets: Vec<AssetScale>,
+    limits: BTreeMap<String, LimitWire>,
     operators: Vec<String>,
     rails: Vec<RailWire>,
     rule_version: u32,
@@ -319,6 +321,7 @@ struct Launch2Wire {
 struct UpgradeWire {
     assets: Vec<AssetScale>,
     from_format: u64,
+    limits: BTreeMap<String, LimitWire>,
     operators: Vec<String>,
     parent_gen: String,
     parent_hash: String,
@@ -482,9 +485,10 @@ impl Body {
                 rule_version,
                 custody: Some(custody),
             } => {
-                let (rails, operators) = custody.to_wire();
+                let (rails, operators, limits) = custody.to_wire();
                 to_value(&Launch2Wire {
                     assets: format_2_assets(),
+                    limits,
                     operators,
                     rails,
                     rule_version: *rule_version,
@@ -496,10 +500,11 @@ impl Body {
                 custody,
                 rule_version,
             } => {
-                let (rails, operators) = custody.to_wire();
+                let (rails, operators, limits) = custody.to_wire();
                 to_value(&UpgradeWire {
                     assets: format_2_assets(),
                     from_format: *from_format,
+                    limits,
                     operators,
                     parent_gen: format!("{:032x}", parent.position.generation().get()),
                     parent_hash: parent.hash.to_string(),
@@ -583,7 +588,7 @@ impl Body {
         }
         Ok(Self::Launch {
             rule_version: w.rule_version,
-            custody: Some(Custody::from_wire(w.rails, &w.operators)?),
+            custody: Some(Custody::from_wire(w.rails, &w.operators, &w.limits)?),
         })
     }
 
@@ -601,7 +606,7 @@ impl Body {
                 w.parent_hash.parse()?,
             ),
             from_format: w.from_format,
-            custody: Custody::from_wire(w.rails, &w.operators)?,
+            custody: Custody::from_wire(w.rails, &w.operators, &w.limits)?,
             rule_version: w.rule_version,
         })
     }

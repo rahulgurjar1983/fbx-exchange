@@ -186,6 +186,65 @@ fn a_missing_extra_or_wrongly_typed_field_is_refused_in_every_kind() {
     assert!(taken.is_empty(), "taken: {taken:#?}");
 }
 
+fn limits_breaches() -> Vec<(&'static str, String)> {
+    vec![
+        (
+            "a ceiling written 01",
+            set(82, "/body/limits/BTC/ceiling", json!("01")),
+        ),
+        (
+            "a ceiling of 0",
+            set(82, "/body/limits/ETH/ceiling", json!("0")),
+        ),
+        (
+            "a ceiling above its hard maximum",
+            set(
+                82,
+                "/body/limits/USDT/ceiling",
+                json!("1000000000000000001"),
+            ),
+        ),
+        (
+            "a day above its ceiling",
+            set(82, "/body/limits/USDT/day", json!("1000000000001")),
+        ),
+        (
+            "a null day for BTC",
+            set(82, "/body/limits/BTC/day", Value::Null),
+        ),
+        ("a day for ETH", set(82, "/body/limits/ETH/day", json!("1"))),
+        (
+            "an ETH entry without its null day",
+            planted(&at(82), |v| {
+                object_at(v, "/body/limits/ETH").remove("day");
+            }),
+        ),
+        (
+            "a BTC entry with a third field",
+            planted(&at(82), |v| {
+                object_at(v, "/body/limits/BTC").insert("hour".to_owned(), json!("1"));
+            }),
+        ),
+        (
+            "a limits map without TRX",
+            planted(&at(82), |v| {
+                object_at(v, "/body/limits").remove("TRX");
+            }),
+        ),
+        (
+            "a limits map with a fifth asset",
+            planted(&at(82), |v| {
+                object_at(v, "/body/limits")
+                    .insert("XRP".to_owned(), json!({"ceiling": "1", "day": null}));
+            }),
+        ),
+        (
+            "a limits_changed with an account",
+            set(82, "/account", json!(USER)),
+        ),
+    ]
+}
+
 fn scalar_breaches() -> Vec<(&'static str, String)> {
     let dashed = json!("bcrt1q-depositaddressforaccount11xxxxxxx");
     vec![
@@ -645,7 +704,7 @@ fn account_breaches() -> Vec<(&'static str, String)> {
 #[test]
 fn every_breach_of_section_4s_grammars_is_refused() {
     let bases = [
-        4, 5, 10, 14, 15, 17, 18, 20, 22, 25, 27, 31, 33, 34, 35, 37, 38, 61, 67, 68, 77, 80,
+        4, 5, 10, 14, 15, 17, 18, 20, 22, 25, 27, 31, 33, 34, 35, 37, 38, 61, 67, 68, 77, 80, 82,
     ];
     for base in bases.map(at).into_iter().chain([launch_2()]) {
         Record::parse_line(&base)
@@ -657,6 +716,7 @@ fn every_breach_of_section_4s_grammars_is_refused() {
         .chain(signed_and_balance_breaches())
         .chain(array_breaches())
         .chain(account_breaches())
+        .chain(limits_breaches())
         .filter(|(_, line)| Record::parse_line(line).is_ok())
         .map(|(name, _)| name)
         .collect();
@@ -728,6 +788,27 @@ fn edges() -> Vec<(&'static str, String)> {
         (
             "a clock_error_ns of 0",
             set(80, "/body/clock_error_ns", json!(0)),
+        ),
+        ("a day of 0", set(82, "/body/limits/USDT/day", json!("0"))),
+        (
+            "a day equal to its ceiling",
+            set(82, "/body/limits/USDT/day", json!("1000000000000")),
+        ),
+        (
+            "a ceiling at its hard maximum",
+            set(
+                82,
+                "/body/limits/USDT/ceiling",
+                json!("1000000000000000000"),
+            ),
+        ),
+        (
+            "a ceiling equal to the largest minimum",
+            set(
+                82,
+                "/body/limits/USDT",
+                json!({"ceiling": "1000000", "day": "1000000"}),
+            ),
         ),
     ]
 }

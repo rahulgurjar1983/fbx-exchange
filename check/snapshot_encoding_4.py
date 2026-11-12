@@ -29,6 +29,7 @@ RAILS = [
     "TRX/tron-tre", "USDT/ethereum-anvil", "USDT/ethereum-sepolia", "USDT/tron-nile", "USDT/tron-tre",
 ]
 MINIMUM = {"BTC": 10000, "USDT": 1000000, "ETH": 0, "TRX": 0}
+HARD_MAXIMUM = {"BTC": 21_000_000 * 10**8, "ETH": 10**27, "TRX": 10**18, "USDT": 10**18}
 FEE_COIN = {"bitcoin": "BTC", "ethereum": "ETH", "tron": "TRX"}
 DISPOSITION = ["credited", "suspense", "house", "foreign", "quarantined"]
 STATES = ["requested", "cancelled", "sending", "in_flight", "completed", "failed"]
@@ -501,6 +502,24 @@ def operators(v):
     return array(v, lambda k: hexbytes(k, 32, "operator_key"))
 
 
+def limits(v):
+    need(isinstance(v, list) and len(v) == 4 and all(isinstance(e, list) and len(e) == 3 for e in v), f"limits: {v!r} is not four [asset, ceiling, day]")
+    need([e[0] for e in v] == ASSET_IDS, "limits: not one entry per asset, by asset rising")
+    return array(v, lambda e: head(4, 3) + asset(e[0]) + amount(e[1], "ceiling") + null_or(e[2], lambda d: amount(d, "day")))
+
+
+def limits_consistent(state):
+    for asset_id, ceiling, day in state["limits"]:
+        minimum = max([r["minimum"] for r in state["rails"] if asset_of(r["rail"]) == asset_id] or [0])
+        need(1 <= ceiling, f"limits: {asset_id}'s ceiling {ceiling} is below 1")
+        need(ceiling <= HARD_MAXIMUM[asset_id], f"limits: {asset_id}'s ceiling {ceiling} is above its hard maximum")
+        need(ceiling >= minimum, f"limits: {asset_id}'s ceiling {ceiling} is below its rails' minimum {minimum}")
+        if asset_id in ("BTC", "USDT"):
+            need(day is not None and day <= ceiling, f"limits: {asset_id}'s day {day} is not at most its ceiling")
+        else:
+            need(day is None, f"limits: {asset_id} is a gas asset with a day")
+
+
 def proof(v):
     need(isinstance(v, list) and v, "proof: not a non-empty array")
     rising(v, lambda e: e.get("attempt") if isinstance(e, dict) else None, "proof")
@@ -629,6 +648,7 @@ def snapshot(v):
             ("assets", assets),
             ("rails", rails),
             ("operators", operators),
+            ("limits", limits),
             ("terms", terms),
             ("book", book),
             ("custody", custody),
@@ -811,6 +831,7 @@ def main():
         data = snapshot(state)
         consistent(state)
         custody_consistent(state)
+        limits_consistent(state)
     except Refused as e:
         print(f"FAIL: {e}")
         return 1
