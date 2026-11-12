@@ -68,8 +68,9 @@ pub(crate) struct Ledgers {
 pub struct Cut {
     /// W, the head's position.
     pub at: Position,
-    /// What the journal owed in the asset at W.
-    pub owed: u128,
+    /// What the journal owed in the asset at W: below zero when a house's network fees or
+    /// booked losses pass what the asset's other ledgers hold.
+    pub owed: i128,
 }
 
 /// What the custody service read on chain for a `reconciliation` (record format 2, section 5,
@@ -2124,9 +2125,10 @@ impl Ledgers {
     /// Allocates the asset's cut at the head `at` and keeps it as the outstanding pair, replacing
     /// any before it (section 4).
     pub(crate) fn cut(&mut self, asset: Asset, at: Position) -> Result<Cut, WriterError> {
-        let owed = u128::try_from(self.owed(asset)?)
-            .map_err(|_e| WriterError::refused("the journal owes less than nothing"))?;
-        let cut = Cut { at, owed };
+        let cut = Cut {
+            at,
+            owed: self.owed(asset)?,
+        };
         self.cuts.insert(asset, cut);
         Ok(cut)
     }
@@ -2202,7 +2204,7 @@ impl Ledgers {
                 "a cut replay holds no sum at: not a transaction's last record from the later of the asset's last reconciliation and the newest snapshot on, before this record, on the chain",
             ));
         };
-        if signed(*owed)? != sum {
+        if *owed != sum {
             return Err(WriterError::refused(
                 "owed is not U + S + H + F of the asset at the cut",
             ));
@@ -2283,7 +2285,7 @@ impl Ledgers {
 /// negative one taken off while it is, so the total stays within 2^127 while terms of both signs
 /// remain; past that, an overflow means the difference itself is out of range. An amount past
 /// 2^126, or such a difference, is refused.
-fn difference(reading: &ChainReading, owed: u128) -> Result<i128, WriterError> {
+fn difference(reading: &ChainReading, owed: i128) -> Result<i128, WriterError> {
     let past = || WriterError::refused("a reconciliation amount past 2^126");
     let amount = |n: u128| {
         (n <= fbx_journal::AMOUNT_BOUND)
@@ -2295,7 +2297,12 @@ fn difference(reading: &ChainReading, owed: u128) -> Result<i128, WriterError> {
     for out in &reading.final_unjournaled_out {
         plus.push(amount(out.amount)?);
     }
-    let mut minus = vec![amount(owed)?];
+    let mut minus = Vec::new();
+    if owed < 0 {
+        plus.push(amount(owed.unsigned_abs())?);
+    } else {
+        minus.push(amount(owed.unsigned_abs())?);
+    }
     for identity in &reading.final_unjournaled_in {
         minus.push(amount(units(identity).ok_or_else(past)?)?);
     }

@@ -487,7 +487,7 @@ pub enum CustodyEvent {
         /// What the chain holds at `heights`.
         holdings: u128,
         /// What the journal owes at `cut`.
-        owed: u128,
+        owed: i128,
         /// The rails' heights, by rail.
         heights: Vec<RailHeight>,
         /// Deposits the chain shows as final that the journal does not yet hold, by canonical
@@ -843,7 +843,6 @@ impl CustodyEvent {
             } => vec![*amount, *network_fee],
             Self::Reconciliation {
                 holdings,
-                owed,
                 final_unjournaled_in,
                 final_unjournaled_out,
                 foreign,
@@ -852,7 +851,7 @@ impl CustodyEvent {
                 for identity in final_unjournaled_in.iter().chain(foreign) {
                     check_identity_grammar(identity)?;
                 }
-                [*holdings, *owed]
+                [*holdings]
                     .into_iter()
                     .chain(final_unjournaled_out.iter().map(|o| o.amount))
                     .collect()
@@ -1066,6 +1065,7 @@ impl CustodyEvent {
         let Self::Reconciliation {
             cut,
             difference,
+            owed,
             heights,
             final_unjournaled_in,
             final_unjournaled_out,
@@ -1077,6 +1077,7 @@ impl CustodyEvent {
         };
         check_from_1("cut.seq", cut.seq())?;
         check_signed(*difference)?;
+        check_signed(*owed)?;
         if !rising(heights.iter().map(|h| h.rail.as_str())) {
             return Err(JournalError::new(
                 "heights not by rail, once each",
@@ -1761,7 +1762,7 @@ fn reconciliation_value(event: &CustodyEvent) -> Result<Value, JournalError> {
             .map(|h| json!({"block": block_value(&h.block), "rail": h.rail}))
             .collect::<Vec<_>>(),
         "holdings": holdings.to_string(),
-        "owed": owed.to_string(),
+        "owed": signed_text(*owed),
     }))
 }
 
@@ -2174,7 +2175,7 @@ fn reconciliation(value: &Value) -> Result<CustodyEvent, JournalError> {
         cut: position(field(f, "cut")?)?,
         difference: signed(f, "difference")?,
         holdings: amount_126(f, "holdings")?,
-        owed: amount_126(f, "owed")?,
+        owed: signed(f, "owed")?,
         heights: list(f, "heights")?
             .iter()
             .map(|h| {
