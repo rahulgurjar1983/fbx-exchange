@@ -20,8 +20,8 @@ use fbx_journal::{
     ledger_id, walk,
 };
 use fbx_server::{
-    AddressAsk, AttemptView, ChainReading, Disposed, Landing, Request, Resume, SNAPSHOT_FORMAT,
-    Watch, WithdrawalState, Writer, WriterError,
+    AddressAsk, AttemptView, ChainReading, Cut, Disposed, Landing, Request, Resume,
+    SNAPSHOT_FORMAT, Watch, WithdrawalState, Writer, WriterError,
 };
 use fbx_test_db::Dropped;
 use rand::Rng;
@@ -8291,6 +8291,11 @@ async fn a_usdt_withdrawals_gas_and_cancel_are_entries_of_eths_reconciliation_no
         attempt: 2,
         id,
     };
+    let btc_cut = writer.cut(Asset::Btc).expect("a BTC cut");
+    refused(
+        "an entry of a rail neither of the asset nor paying its fees in it",
+        reconcile(&mut writer, Asset::Btc, btc_cut.at, reading(0, vec![gas])).await,
+    );
     let usdt_cut = writer.cut(Asset::Usdt).expect("a USDT cut");
     refused(
         "a cancel entry in a record whose asset is not the rail's fee coin",
@@ -8367,9 +8372,10 @@ async fn a_shortage_pauses_the_assets_credits_and_attempts_until_a_reconciliatio
         "an attempt on a paused asset's rail",
         prepare(&mut writer, attempt(id, 1, AttemptKind::Send, 1)).await,
     );
-    withdraw(&mut writer, A, 10_000, 2, T0 + 3_000)
+    let second = withdraw(&mut writer, A, 10_000, 2, T0 + 3_000)
         .await
-        .expect("a request only moves the user's own funds into a hold");
+        .expect("a request only moves the user's own funds into a hold")
+        .seq();
     assert_eq!(
         new_records(&writer.records().await.expect("records"), 0)
             .last()
@@ -8399,10 +8405,17 @@ async fn a_shortage_pauses_the_assets_credits_and_attempts_until_a_reconciliatio
         "paused again",
         credit(&mut writer, BTC_RAIL, btc(ADDRESS_A, 20_000, 4), block(204)).await,
     );
+    refused(
+        "an attempt while paused again",
+        prepare(&mut writer, attempt(second, 1, AttemptKind::Send, 5)).await,
+    );
     reconciled(&mut writer, 200_000).await;
     credit(&mut writer, BTC_RAIL, btc(ADDRESS_A, 20_000, 4), block(204))
         .await
         .expect("a surplus lifts the pause");
+    prepare(&mut writer, attempt(second, 1, AttemptKind::Send, 5))
+        .await
+        .expect("an attempt after a surplus");
     restarted(&w, writer).await;
 }
 
@@ -8445,7 +8458,7 @@ fn forged_reconciliation(cut: Position, owed: u128, difference: i128, out: Vec<F
 #[tokio::test]
 async fn replay_refuses_a_reconciliation_whose_equation_owed_cut_or_entries_break_section_4() {
     type Forge = fn(Position, Position, u128) -> Body;
-    let cases: [(&str, Forge, bool); 9] = [
+    let cases: [(&str, Forge, bool); 10] = [
         (
             "a valid one at the head",
             |_, at, owed| forged_reconciliation(at, owed, 0, vec![]),
@@ -8482,6 +8495,18 @@ async fn replay_refuses_a_reconciliation_whose_equation_owed_cut_or_entries_brea
             |_, at, owed| {
                 forged_reconciliation(
                     Position::new(at.generation(), at.seq() + 1),
+                    owed,
+                    0,
+                    vec![],
+                )
+            },
+            false,
+        ),
+        (
+            "a cut inside its transaction, at the credit before its balance",
+            |_, at, owed| {
+                forged_reconciliation(
+                    Position::new(at.generation(), at.seq() - 2),
                     owed,
                     0,
                     vec![],
@@ -8533,4 +8558,63 @@ async fn replay_refuses_a_reconciliation_whose_equation_owed_cut_or_entries_brea
             .await;
         assert_eq!(started.is_ok(), taken, "{name}: {:?}", started.err());
     }
+}
+
+#[tokio::test]
+async fn a_reconciliation_whose_sum_passes_i128_on_the_way_but_whose_difference_fits_is_taken() {
+    let w = world().await;
+    let mut writer = funded_writer(&w, 100_000).await;
+    let id = withdraw(&mut writer, A, 50_000, 1, T0 + 3_000)
+        .await
+        .expect("a request")
+        .seq();
+    prepare(&mut writer, attempt(id, 1, AttemptKind::Send, 1))
+        .await
+        .expect("a send");
+    let top = 1_u128 << 126;
+    let cut = writer.cut(Asset::Btc).expect("a cut");
+    let mut big = reading(
+        top,
+        vec![FinalOut {
+            amount: top,
+            attempt: 1,
+            id,
+        }],
+    );
+    big.final_unjournaled_in = vec![btc(ADDRESS_A, top, 9)];
+    reconcile(&mut writer, Asset::Btc, cut.at, big)
+        .await
+        .expect("holdings + out passes i128::MAX, the difference does not");
+    let Body::Custody(CustodyEvent::Reconciliation { difference, .. }) = last_body(&writer).await
+    else {
+        panic!("a reconciliation");
+    };
+    assert_eq!(difference, i128::try_from(top - 100_000).expect("fits"));
+    restarted(&w, writer).await;
+}
+
+#[tokio::test]
+async fn a_cut_at_the_launch_is_reconciled_and_replays() {
+    let w = world().await;
+    let mut writer = w
+        .start_format_2_with("a", signed_custody(deposit_rails()))
+        .await
+        .expect("a format-2 launch");
+    let cut = writer.cut(Asset::Btc).expect("a cut");
+    assert_eq!(
+        cut,
+        Cut {
+            at: head(&writer).await,
+            owed: 0
+        },
+        "the launch's listing, owing nothing"
+    );
+    reconcile(&mut writer, Asset::Btc, cut.at, reading(0, vec![]))
+        .await
+        .expect("a reconciliation at the launch");
+    drop(writer);
+    tokio::time::sleep(PAST_LEASE).await;
+    w.start_format_2_with("b", signed_custody(deposit_rails()))
+        .await
+        .expect("replay takes a cut at the launch's last record");
 }
