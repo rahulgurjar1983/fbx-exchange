@@ -128,13 +128,14 @@ async fn world() -> World {
 
 impl World {
     async fn forge(&self, bodies: Vec<(Option<AccountId>, Body)>) {
+        self.forge_in(RecordFormat::One, bodies).await;
+    }
+
+    async fn forge_in(&self, format: RecordFormat, bodies: Vec<(Option<AccountId>, Body)>) {
         let mut db = JournalDb::connect(&self.writer_url, "forger", LEASE)
             .await
             .expect("the lease is free");
-        let mut chain = Chain::resume(
-            db.tail().await.expect("tail").expect("a journal"),
-            RecordFormat::One,
-        );
+        let mut chain = Chain::resume(db.tail().await.expect("tail").expect("a journal"), format);
         let records: Vec<_> = bodies
             .into_iter()
             .map(|(account, body)| {
@@ -4686,4 +4687,342 @@ async fn a_recovery_after_a_limits_change_keeps_the_changed_limits() {
         held.contains("over_ceiling"),
         "the recovery's generation keeps the changed ceiling: {held}"
     );
+}
+
+const TO: &str = "bcrt1qtesterwithdrawaladdressxxxxxxxxxxx";
+const DAY: u64 = 86_400_000_000;
+
+async fn withdraw(
+    w: &mut Writer,
+    account: AccountId,
+    amount: u128,
+    client_id: u64,
+    at: u64,
+) -> Result<Position, WriterError> {
+    w.request_withdrawal(
+        account,
+        BTC_RAIL,
+        TO.to_owned(),
+        amount,
+        client_id,
+        UtcMicros::new(at),
+    )
+    .await
+}
+
+async fn cancel(w: &mut Writer, account: AccountId, id: u64) -> Result<Position, WriterError> {
+    w.cancel_withdrawal(account, id, UtcMicros::new(T0 + 3_000))
+        .await
+}
+
+fn btc_balance(available: i128, held: u128) -> (Option<AccountId>, Body) {
+    (
+        Some(A),
+        Body::CustodyBalance(CustodyBalance {
+            asset: Asset::Btc,
+            available,
+            held,
+            reserved: 0,
+            book: false,
+        }),
+    )
+}
+
+async fn funded_writer(w: &World, sats: u128) -> Writer {
+    let mut writer = bound_writer(w).await;
+    handle(&mut writer, Request::OpenAccount(B)).await;
+    credit(&mut writer, BTC_RAIL, btc(ADDRESS_A, sats, 1), block(201))
+        .await
+        .expect("a credit");
+    writer
+}
+
+fn btc_day(day: u128) -> Limits {
+    Limits::certification().with(
+        Asset::Btc,
+        AssetLimits {
+            ceiling: 2_100_000_000_000_000,
+            day: Some(day),
+        },
+    )
+}
+
+#[tokio::test]
+async fn a_withdrawal_request_holds_its_amount_and_its_cancel_returns_it_once() {
+    let w = world().await;
+    let mut writer = funded_writer(&w, 50_000).await;
+    let at = writer.records().await.expect("records").len();
+    let requested = withdraw(&mut writer, A, 30_000, 1, T0 + 3_000)
+        .await
+        .expect("a request");
+    let records = writer.records().await.expect("records");
+    assert_eq!(
+        new_records(&records, at),
+        vec![
+            (
+                Some(A),
+                Body::Custody(CustodyEvent::WithdrawalRequested {
+                    rail: BTC_RAIL.to_owned(),
+                    to: TO.to_owned(),
+                    amount: 30_000,
+                    fee: 0,
+                    client_id: 1,
+                })
+            ),
+            btc_balance(20_000, 30_000),
+        ],
+        "the request, then the balance with the hold"
+    );
+    assert_eq!(records[at].position, requested, "the id is its own record");
+    let id = requested.seq();
+    let count = records.len();
+    assert_eq!(
+        withdraw(&mut writer, A, 20_000, 1, T0 + 3_000)
+            .await
+            .expect("a repeat"),
+        requested,
+        "a repeated client_id answers the first id"
+    );
+    for (name, refused) in [
+        ("an unknown id", cancel(&mut writer, A, 1).await),
+        (
+            "another account's withdrawal",
+            cancel(&mut writer, B, id).await,
+        ),
+    ] {
+        assert!(refused.expect_err(name).is_refused(), "{name}");
+    }
+    assert_eq!(
+        writer.records().await.expect("records").len(),
+        count,
+        "a repeat and the refusals write nothing"
+    );
+    let cancelled = cancel(&mut writer, A, id).await.expect("a cancel");
+    let records = writer.records().await.expect("records");
+    assert_eq!(
+        new_records(&records, count),
+        vec![
+            (
+                Some(A),
+                Body::Custody(CustodyEvent::WithdrawalCancelled { id })
+            ),
+            btc_balance(50_000, 0),
+        ],
+        "the cancel, then the hold returned"
+    );
+    assert_eq!(writer.engine().funds(A).btc_available, 50_000);
+    let mut writer = restarted(&w, writer).await;
+    let count = writer.records().await.expect("records").len();
+    assert_eq!(
+        cancel(&mut writer, A, id).await.expect("a repeated cancel"),
+        cancelled,
+        "a repeated cancel answers the first after a restart"
+    );
+    assert_eq!(
+        withdraw(&mut writer, A, 20_000, 1, T0 + 3_000)
+            .await
+            .expect("a repeat after a restart"),
+        requested
+    );
+    assert_eq!(
+        writer.records().await.expect("records").len(),
+        count,
+        "repeats write nothing"
+    );
+    restarted(&w, writer).await;
+}
+
+#[tokio::test]
+async fn a_withdrawal_request_is_refused_below_the_minimum_on_a_gas_rail_above_available_or_frozen()
+{
+    let w = world().await;
+    let mut writer = funded_writer(&w, 50_000).await;
+    let count = writer.records().await.expect("records").len();
+    let now = UtcMicros::new(T0 + 3_000);
+    for (name, refused) in [
+        (
+            "below the rail's minimum",
+            withdraw(&mut writer, A, 9_999, 1, T0 + 3_000).await,
+        ),
+        (
+            "a satoshi above the account's available",
+            withdraw(&mut writer, A, 50_001, 2, T0 + 3_000).await,
+        ),
+        (
+            "a gas asset's rail",
+            writer
+                .request_withdrawal(A, ETH_RAIL, TO.to_owned(), 50_000, 3, now)
+                .await,
+        ),
+        (
+            "a rail that is not the journal's",
+            writer
+                .request_withdrawal(A, "BTC/bitcoin-mainnet", TO.to_owned(), 50_000, 4, now)
+                .await,
+        ),
+        (
+            "a client_id of 2^53",
+            withdraw(&mut writer, A, 50_000, 1 << 53, T0 + 3_000).await,
+        ),
+        (
+            "an account with nothing",
+            withdraw(&mut writer, B, 10_000, 1, T0 + 3_000).await,
+        ),
+    ] {
+        assert!(refused.expect_err(name).is_refused(), "{name}");
+    }
+    assert_eq!(
+        writer.records().await.expect("records").len(),
+        count,
+        "a refusal writes nothing"
+    );
+    let all = withdraw(&mut writer, A, 50_000, 1, T0 + 3_000)
+        .await
+        .expect("exactly the account's available, under a refused request's client_id");
+    let records = writer.records().await.expect("records");
+    assert_eq!(new_records(&records, count)[1], btc_balance(0, 50_000));
+    remove(&mut writer, &btc(ADDRESS_A, 50_000, 1), 1)
+        .await
+        .expect("the credit is removed, into debt");
+    credit(&mut writer, BTC_RAIL, btc(ADDRESS_A, 20_000, 2), block(202))
+        .await
+        .expect("a credit that pays part of the debt");
+    let refused = withdraw(&mut writer, A, 10_000, 2, T0 + 3_000)
+        .await
+        .expect_err("frozen");
+    assert!(refused.is_refused(), "{refused:?}");
+    cancel(&mut writer, A, all.seq())
+        .await
+        .expect("a frozen account may still cancel, and the hold pays its debt");
+    withdraw(&mut writer, A, 10_000, 3, T0 + 3_000)
+        .await
+        .expect("no debt is left, so the freeze has lifted");
+    restarted(&w, writer).await;
+}
+
+#[tokio::test]
+async fn a_days_withdrawals_stay_within_the_day_in_force_cancels_counted_and_reset_at_utc_midnight()
+{
+    let w = world().await;
+    let mut writer = funded_writer(&w, 7_000_000).await;
+    let first = withdraw(&mut writer, A, 3_000_000, 1, T0 + 3_000)
+        .await
+        .expect("a request");
+    cancel(&mut writer, A, first.seq())
+        .await
+        .expect("cancelled");
+    let refused = withdraw(&mut writer, A, 2_000_001, 2, T0 + 3_000)
+        .await
+        .expect_err("a cancelled request still counts toward the day");
+    assert!(refused.is_refused(), "{refused:?}");
+    withdraw(&mut writer, A, 2_000_000, 3, T0 + 3_000)
+        .await
+        .expect("exactly at the certification day, the refusal counting nothing");
+    change(&mut writer, btc_day(4_000_000), 1)
+        .await
+        .expect("both operators lower BTC's day mid-day");
+    let refused = withdraw(&mut writer, A, 10_000, 4, T0 + 3_000)
+        .await
+        .expect_err("the old day allowed it, the lowered one does not");
+    assert!(refused.is_refused(), "{refused:?}");
+    let mut writer = restarted(&w, writer).await;
+    let refused = withdraw(&mut writer, A, 10_000, 5, T0 + 3_000)
+        .await
+        .expect_err("the day's sum and the lowered day survive a restart");
+    assert!(refused.is_refused(), "{refused:?}");
+    change(&mut writer, btc_day(6_000_000), 2)
+        .await
+        .expect("a raise");
+    withdraw(&mut writer, A, 1_000_000, 6, T0 + 3_000)
+        .await
+        .expect("the old day refused it, the raised one brings the sum exactly to it");
+    withdraw(&mut writer, A, 1_000_000, 7, T0 + DAY)
+        .await
+        .expect("the next UTC day counts from zero");
+    change(&mut writer, btc_day(0), 3)
+        .await
+        .expect("a day of 0");
+    let refused = withdraw(&mut writer, A, 10_000, 8, T0 + 2 * DAY)
+        .await
+        .expect_err("a day of 0 refuses every request");
+    assert!(refused.is_refused(), "{refused:?}");
+    restarted(&w, writer).await;
+}
+
+fn requested(amount: u128, client_id: u64) -> (Option<AccountId>, Body) {
+    (
+        Some(A),
+        Body::Custody(CustodyEvent::WithdrawalRequested {
+            rail: BTC_RAIL.to_owned(),
+            to: TO.to_owned(),
+            amount,
+            fee: 0,
+            client_id,
+        }),
+    )
+}
+
+#[tokio::test]
+async fn a_forged_withdrawal_request_or_cancel_is_refused_on_replay_at_its_own_record() {
+    for (name, sats, forged) in [
+        (
+            "a request above the account's available",
+            50_000,
+            vec![requested(50_001, 1), btc_balance(-1, 50_001)],
+        ),
+        (
+            "a request below the rail's minimum",
+            50_000,
+            vec![requested(9_999, 1), btc_balance(40_001, 9_999)],
+        ),
+        (
+            "a request past the day's limit",
+            7_000_000,
+            vec![requested(5_000_001, 1), btc_balance(1_999_999, 5_000_001)],
+        ),
+        (
+            "a cancel of another account's withdrawal",
+            50_000,
+            vec![(
+                Some(B),
+                Body::Custody(CustodyEvent::WithdrawalCancelled { id: 0 }),
+            )],
+        ),
+        (
+            "a second cancel of one withdrawal",
+            50_000,
+            vec![(
+                Some(A),
+                Body::Custody(CustodyEvent::WithdrawalCancelled { id: 0 }),
+            )],
+        ),
+    ] {
+        let w = world().await;
+        let mut writer = funded_writer(&w, sats).await;
+        let mut forged = forged;
+        if name.contains("cancel") {
+            let id = withdraw(&mut writer, A, 30_000, 9, T0 + 3_000)
+                .await
+                .expect("a request")
+                .seq();
+            if name.contains("second") {
+                cancel(&mut writer, A, id).await.expect("the first cancel");
+            }
+            forged[0].1 = Body::Custody(CustodyEvent::WithdrawalCancelled { id });
+        }
+        let head = writer.head();
+        drop(writer);
+        tokio::time::sleep(PAST_LEASE).await;
+        w.forge_in(RecordFormat::Two, forged).await;
+        tokio::time::sleep(PAST_LEASE).await;
+        let refused = w
+            .start_format_2_with("b", signed_custody(deposit_rails()))
+            .await
+            .expect_err(name);
+        let at = Position::new(head.generation(), head.seq() + 1);
+        assert!(
+            refused.is_replay() && refused.to_string().starts_with(&format!("replay at {at}:")),
+            "{name}: {refused}"
+        );
+    }
 }

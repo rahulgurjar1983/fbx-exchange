@@ -359,6 +359,32 @@ def usdt_gain(amount, nonce):
     return records
 
 
+def btc_day_then_request(day, amount):
+    user = "00000000000000000000000000000011"
+
+    def records(doc):
+        lines = doc["journals"][0]["lines"]
+        held = [json.loads(i["line"]) for i in lines if json.loads(i["line"])["kind"] == "balance" and json.loads(i["line"])["account"] == user and json.loads(i["line"])["body"]["asset"] == "BTC"][-1]["body"]
+        limits = copy.deepcopy(certification(doc))
+        limits["BTC"]["day"] = str(day)
+        change = signed_as(doc, b"fbx-limits-changed-v1", {"limits": limits, "nonce": "71" * 16})
+        request = {"amount": str(amount), "client_id": 4, "fee": "0", "rail": "BTC/bitcoin-regtest", "to": "bcrt1qtesterwithdrawaladdressxxxxxxxxxxx"}
+        balance = dict(held, available=str(int(held["available"]) - amount), held=str(int(held["held"]) + amount))
+        return [
+            {"account": None, "body": change, "kind": "limits_changed"},
+            {"account": user, "body": request, "kind": "withdrawal_requested"},
+            {"account": user, "body": balance, "kind": "balance"},
+        ]
+    return records
+
+
+def cancelled_twice(doc):
+    lines = doc["journals"][0]["lines"]
+    at = first(lines, "withdrawal_cancelled")
+    again = [json.loads(lines[at]["line"]), json.loads(lines[at + 1]["line"])]
+    return insert_after(doc, at + 1, [{k: r[k] for k in ("account", "body", "kind", "fmt", "gen", "time")} | {"prev": ""} for r in again])
+
+
 def recovered_after_a_change(amount):
     def build(doc):
         launch = [json.loads(i["line"]) for i in doc["journals"][1]["lines"]]
@@ -676,6 +702,8 @@ def main():
         "a reopening's synthesized completion with the wrong occurrence": (0, "withdrawal_completed", body(occurrence=3), "a reopening of a withdrawal with a live paid-twice record writes", 1),
         "a paid-twice whose amount is not its withdrawal's": (0, "withdrawal_paid_twice", body(amount="29999"), "a paid-twice amount is its withdrawal's"),
         "a cancel naming a record that is no withdrawal": (0, "withdrawal_cancelled", body(id=1), "names a withdrawal of its account by its id"),
+        "a cancel of another account's withdrawal": (0, "withdrawal_cancelled", setter(["account"], "00000000000000000000000000000022"), "names a withdrawal of its account by its id"),
+        "a second withdrawal_cancelled of the id": (0, "withdrawal_cancelled", None, "withdrawal_cancelled key is once", 0, cancelled_twice),
         "a frozen rejection of an account with no debt": (0, "order_rejected", setter(["account"], "00000000000000000000000000000011"), "frozen names an account with debt"),
         "a broadcast before its attempt is prepared": (0, "withdrawal_broadcast", body(attempt=5), "a broadcast follows its attempt's withdrawal_prepared"),
     })
@@ -721,6 +749,8 @@ def main():
             "a limits_changed raising USDT's ceiling to its hard maximum": after_the_change(lambda doc: [{"account": None, "body": signed_as(doc, b"fbx-limits-changed-v1", {"limits": certification(doc), "nonce": "6b" * 16}), "kind": "limits_changed"}]),
             "a limits_changed whose USDT ceiling and day equal the rail's minimum": resigned_change(limits=usdt_ceiling(1_000_000, 1_000_000)),
             "a recovery after a limits_changed, then a transfer above the changed ceiling quarantined": recovered_after_a_change(LOWERED_USDT + 1),
+            "a BTC withdrawal of exactly the account's available, under a raised day": after_the_change(btc_day_then_request(2 * 10**7, 10_075_000)),
+            "a BTC withdrawal that brings the day's sum exactly to a lowered day": after_the_change(btc_day_then_request(75_000, 10_000)),
         }.items():
             path = Path(tmp) / "taken.json"
             path.write_text(json.dumps(build(doc)))
@@ -749,6 +779,8 @@ def main():
             "a USDT gain above the lowered ceiling": (after_the_change(usdt_gain(LOWERED_USDT + 1, lambda doc: "6c" * 16)), "within its asset's ceiling in force"),
             "a USDT quarantine over_ceiling at the lowered ceiling": (after_the_change(usdt_quarantine(LOWERED_USDT, "over_ceiling")), "a quarantine's reason holds"),
             "a USDT quarantine over_flow above the lowered ceiling": (after_the_change(usdt_quarantine(LOWERED_USDT + 1, "over_flow")), "a quarantine's reason holds"),
+            "a BTC withdrawal one satoshi above the account's available, under a raised day": (after_the_change(btc_day_then_request(2 * 10**7, 10_075_001)), "at most the account's available"),
+            "a BTC withdrawal one satoshi past a lowered day": (after_the_change(btc_day_then_request(74_999, 10_000)), "day in force"),
             "a recovery after a limits_changed, then a quarantine at the changed ceiling": (recovered_after_a_change(LOWERED_USDT), "a quarantine's reason holds"),
         }.items():
             path = Path(tmp) / "built.json"
