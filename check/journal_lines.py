@@ -202,13 +202,13 @@ def rails_problems(rails):
 def limits_shape(v):
     return (
         isinstance(v, dict) and set(v) == set(ASSET_IDS)
-        and all(isinstance(e, dict) and set(e) == {"ceiling", "day"} and is_decimal(e["ceiling"]) and (e["day"] is None or is_decimal(e["day"])) for e in v.values())
+        and all(isinstance(e, dict) and set(e) == {"ceiling", "day", "exchange_day", "net"} and is_decimal(e["ceiling"]) and all(e[k] is None or is_decimal(e[k]) for k in ("day", "exchange_day", "net")) for e in v.values())
     )
 
 
 def limits_problems(limits, rails):
     if not limits_shape(limits):
-        return ["the map is not each of the four assets with exactly a decimal ceiling and a decimal or null day"]
+        return ["the map is not each of the four assets with exactly a decimal ceiling and a decimal or null day, exchange_day and net"]
     found = []
     for asset, e in sorted(limits.items()):
         ceiling = int(e["ceiling"])
@@ -220,17 +220,21 @@ def limits_problems(limits, rails):
             found.append(f"{asset}'s day is not at most its ceiling")
         if not user and e["day"] is not None:
             found.append(f"{asset} is a gas asset with a day")
+        for cap in ("exchange_day", "net"):
+            if (not user and e[cap] is not None) or (e[cap] is not None and int(e[cap]) > HARD_MAXIMUM[asset]):
+                found.append(f"{asset}'s {cap} is not null or at most its hard maximum for a user asset, and null for a gas asset")
     return found
 
 
 def limits_check(checks, limits, rails):
     problems = limits_problems(limits, rails)
-    checks[f"a limits map follows section 2: four assets, each ceiling from 1 and its rails' minimums to its hard maximum, a day at most it for BTC and USDT, null for ETH and TRX ({'; '.join(problems) or 'ok'})"] = not problems
+    checks[f"a limits map follows section 2: four assets, each ceiling from 1 and its rails' minimums to its hard maximum, a day at most it for BTC and USDT, null for ETH and TRX, an exchange_day and net null or at most the hard maximum, null for ETH and TRX ({'; '.join(problems) or 'ok'})"] = not problems
     return not problems
 
 
 def limits_of(limits):
-    return {a: (int(e["ceiling"]), None if e["day"] is None else int(e["day"])) for a, e in limits.items()}
+    number = lambda v: None if v is None else int(v)
+    return {a: (int(e["ceiling"]), number(e["day"]), number(e["exchange_day"]), number(e["net"])) for a, e in limits.items()}
 
 
 class Generation:
@@ -321,7 +325,7 @@ SCHEMAS = {
     "foreign_received": {"block": is_block, "identity": IDENTITY, "occurrence": ID, "rail": is_rail_id},
     "deposit_quarantined": {"asset": ASSET, "block": is_block, "identity": IDENTITY, "occurrence": ID, "rail": is_rail_id, "reason": lambda v: v in ("over_ceiling", "over_flow")},
     "deposit_credited": {"block": is_block, "identity": IDENTITY, "occurrence": ID, "rail": is_rail_id},
-    "deposit_suspense": {"asset": ASSET, "block": is_block, "identity": IDENTITY, "occurrence": ID, "rail": is_rail_id, "reason": lambda v: v in ("below_minimum", "unassigned_address", "wrong_asset")},
+    "deposit_suspense": {"asset": ASSET, "block": is_block, "identity": IDENTITY, "occurrence": ID, "rail": is_rail_id, "reason": lambda v: v in ("over_limit", "below_minimum", "unassigned_address", "wrong_asset")},
     "deposit_removed": {"identity": IDENTITY, "occurrence": ID},
     "suspense_credited": {"evidence": is_text, "identity": IDENTITY, "occurrence": ID, "operator": is_operator_key},
     "withdrawal_requested": {"amount": is_decimal, "client_id": lambda v: is_int(v, 0, LIMIT), "fee": lambda v: v == "0", "rail": is_rail_id, "to": is_address},
@@ -398,7 +402,9 @@ class Replay:
         self.daily = {}
         self.cursors = {}
         self.nonces = set()
-        self.limits = {a: (HARD_MAXIMUM[a], None) for a in ASSET_IDS}
+        self.limits = {a: (HARD_MAXIMUM[a], None, None, None) for a in ASSET_IDS}
+        self.net = {a: 0 for a in ASSET_IDS}
+        self.exchange_daily = {}
         self.reconciled = {}
         self.paused = set()
         self.snapshot_seq = 0
@@ -578,11 +584,17 @@ class Replay:
             checks["a credit's address is bound to its account on its rail (section 4, deposits)"] = self.addresses.get((account, rail)) == to
             checks["a credit is at least its rail's minimum"] = rail in gen.rails and amount >= int(gen.rails[rail]["minimum"])
             checks["no credit on a paused asset's rails (section 4, reconciliation)"] = asset_of(rail) not in self.paused
+            checks["a credit keeps the asset's net deposits within its net in force (section 3)"] = self.fits_net(asset, amount)
+            self.net[asset] += amount
             self.move(account, asset, available=amount)
         elif kind == "deposit_suspense":
             reason = body["reason"]
             if reason == "below_minimum":
                 checks["a below_minimum entry's address is bound and its amount below the minimum"] = owner is not None and owner[1] == rail and rail in gen.rails and amount < int(gen.rails[rail]["minimum"])
+            elif reason == "over_limit":
+                checks["an over_limit entry's address is bound, its amount at least the minimum, and it would take the asset's net deposits past its net in force (section 3)"] = (
+                    owner is not None and owner[1] == rail and rail in gen.rails and amount >= int(gen.rails[rail]["minimum"]) and not self.fits_net(asset, amount)
+                )
             elif reason == "unassigned_address":
                 checks["an unassigned_address entry's address is bound to no account and no house"] = owner is None and not any(network_of(r) == network and a == to for r, a, _ in self.house_addresses)
             else:
@@ -615,6 +627,8 @@ class Replay:
         else:
             target = None
         checks["deposit_removed names the account the money is taken from (section 4)"] = account == target
+        if entry["kind"] == "credited" or (entry["kind"] == "suspense" and entry["credited_to"]):
+            self.net[entry["asset"]] -= entry["amount"]
         if target is not None:
             self.move(target, entry["asset"], available=-entry["amount"])
             self.inflow[entry["asset"]] -= entry["amount"]
@@ -630,6 +644,8 @@ class Replay:
         if not ok:
             return
         checks["a wrong_asset entry, or one of a gas asset, is never credited to an account (section 4)"] = entry["reason"] != "wrong_asset" and entry["asset"] in USER_ASSETS
+        checks["a suspense_credited keeps the asset's net deposits within its net in force (section 3)"] = self.fits_net(entry["asset"], entry["amount"])
+        self.net[entry["asset"]] += entry["amount"]
         self.move(entry["account"], entry["asset"], available=-entry["amount"])
         self.move(account, entry["asset"], available=entry["amount"])
         entry["credited_to"] = account
@@ -643,10 +659,15 @@ class Replay:
         checks["a withdrawal is refused while its account is frozen (section 4)"] = not self.frozen(account)
         checks["a withdrawal is at least its rail's minimum"] = rail in gen.rails and int(body["amount"]) >= int(gen.rails[rail]["minimum"])
         checks["a withdrawal request is at most the account's available in the asset (section 4)"] = amount <= self.balance_of(account, asset)[0]
-        day = (account, asset, day_of(record["time"]))
-        self.daily[day] = self.daily.get(day, 0) + int(body["amount"])
-        limit = self.limits[asset][1] if asset in self.limits else None
-        checks["the account's withdrawals of the asset on the UTC day stay within the asset's day in force (section 4)"] = limit is not None and self.daily[day] <= limit
+        day = day_of(record["time"])
+        newest, everyone = self.exchange_daily.get(asset, (day, 0))
+        checks["a withdrawal request is not on a UTC day before the asset's newest request's (section 4)"] = day >= newest
+        kept_day, kept = self.daily.get((account, asset), (day, 0))
+        self.daily[(account, asset)] = (day, (kept if kept_day == day else 0) + int(body["amount"]))
+        self.exchange_daily[asset] = (day, (everyone if newest == day else 0) + int(body["amount"]))
+        limit, exchange = (self.limits[asset][1], self.limits[asset][2]) if asset in self.limits else (None, None)
+        checks["the account's withdrawals of the asset on the UTC day stay within the asset's day in force (section 4)"] = limit is not None and self.daily[(account, asset)][1] <= limit
+        checks["the exchange's withdrawals of the asset on the UTC day stay within the asset's exchange_day in force (section 4)"] = exchange is None or self.exchange_daily[asset][1] <= exchange
         self.withdrawals[record["seq"]] = Withdrawal(account, body)
         self.move(account, asset, available=-amount, held=amount)
 
@@ -708,8 +729,13 @@ class Replay:
         checks["a broadcast follows its attempt's withdrawal_prepared"] = body["attempt"] in w.attempts
         w.broadcasts.setdefault(body["attempt"], []).append(body["result"])
 
+    def fits_net(self, asset, amount):
+        cap = self.limits[asset][3] if asset in self.limits else None
+        return cap is None or self.net[asset] + amount <= cap
+
     def settle(self, checks, w, account, sign, amount_from, nf):
         asset, coin = asset_of(w.rail), fee_coin(w.rail)
+        self.net[asset] -= sign * w.amount
         self.outflow[asset] += sign * amount_from
         self.outflow[coin] += sign * nf
         self.flowed(checks, asset, amount_from, False)

@@ -113,6 +113,12 @@ pub struct AssetLimits {
     pub ceiling: u128,
     /// The most one account may withdraw per UTC day: `None` for a gas asset.
     pub day: Option<u128>,
+    /// The most every account together may withdraw per UTC day: `None` for no limit, and for a
+    /// gas asset.
+    pub exchange_day: Option<u128>,
+    /// The cap on the asset's net deposits (section 3, "Net deposits"): `None` for no cap, and
+    /// for a gas asset.
+    pub net: Option<u128>,
 }
 
 /// The business limits in force, one entry per asset (record format 2, section 2).
@@ -120,26 +126,34 @@ pub struct AssetLimits {
 pub struct Limits([AssetLimits; 4]);
 
 impl Limits {
-    /// Certification's limits: each ceiling at its hard maximum, and spec 3's daily withdrawal
-    /// limits of 0.05 BTC and 5,000 USDT.
+    /// Certification's limits: each ceiling at its hard maximum, spec 3's daily withdrawal
+    /// limits of 0.05 BTC and 5,000 USDT per account, and no exchange-wide day or net cap.
     #[must_use]
     pub const fn certification() -> Self {
         Self([
             AssetLimits {
                 ceiling: hard_maximum(Asset::Btc),
                 day: Some(5_000_000),
+                exchange_day: None,
+                net: None,
             },
             AssetLimits {
                 ceiling: hard_maximum(Asset::Eth),
                 day: None,
+                exchange_day: None,
+                net: None,
             },
             AssetLimits {
                 ceiling: hard_maximum(Asset::Trx),
                 day: None,
+                exchange_day: None,
+                net: None,
             },
             AssetLimits {
                 ceiling: hard_maximum(Asset::Usdt),
                 day: Some(5_000_000_000),
+                exchange_day: None,
+                net: None,
             },
         ])
     }
@@ -171,11 +185,17 @@ impl Limits {
     /// # Errors
     ///
     /// Fails if a ceiling is 0, below the minimum of one of its asset's rails or above its hard
-    /// maximum, or if `BTC` or `USDT` has no day or one above its ceiling, or `ETH` or `TRX` has
-    /// one.
+    /// maximum, if `BTC` or `USDT` has no day or one above its ceiling, or an exchange day or a
+    /// net cap above its hard maximum, or if `ETH` or `TRX` has a day, an exchange day or a net
+    /// cap.
     pub fn check(&self, rails: &[Rail]) -> Result<(), JournalError> {
         for asset in ASSETS {
-            let AssetLimits { ceiling, day } = self.get(asset);
+            let AssetLimits {
+                ceiling,
+                day,
+                exchange_day,
+                net,
+            } = self.get(asset);
             let id = asset_id(asset);
             let minimum = rails
                 .iter()
@@ -200,6 +220,16 @@ impl Limits {
                     id,
                 ));
             }
+            let capped = |cap: Option<u128>| match asset {
+                Asset::Btc | Asset::Usdt => cap.is_none_or(|c| c <= hard_maximum(asset)),
+                Asset::Eth | Asset::Trx => cap.is_none(),
+            };
+            if !capped(exchange_day) || !capped(net) {
+                return Err(JournalError::new(
+                    "an exchange day or net cap above the hard maximum, or one for a gas asset",
+                    id,
+                ));
+            }
         }
         Ok(())
     }
@@ -214,6 +244,8 @@ impl Limits {
                     LimitWire {
                         ceiling: l.ceiling.to_string(),
                         day: l.day.map(|d| d.to_string()),
+                        exchange_day: l.exchange_day.map(|d| d.to_string()),
+                        net: l.net.map(|d| d.to_string()),
                     },
                 )
             })
@@ -237,6 +269,12 @@ impl Limits {
                 AssetLimits {
                     ceiling: parse_decimal(&entry.ceiling)?,
                     day: entry.day.as_deref().map(parse_decimal).transpose()?,
+                    exchange_day: entry
+                        .exchange_day
+                        .as_deref()
+                        .map(parse_decimal)
+                        .transpose()?,
+                    net: entry.net.as_deref().map(parse_decimal).transpose()?,
                 },
             );
         }
@@ -405,6 +443,8 @@ impl Custody {
 pub(crate) struct LimitWire {
     ceiling: String,
     day: Option<String>,
+    exchange_day: Option<String>,
+    net: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]

@@ -503,21 +503,30 @@ def operators(v):
 
 
 def limits(v):
-    need(isinstance(v, list) and len(v) == 4 and all(isinstance(e, list) and len(e) == 3 for e in v), f"limits: {v!r} is not four [asset, ceiling, day]")
+    need(isinstance(v, list) and len(v) == 4 and all(isinstance(e, list) and len(e) == 5 for e in v), f"limits: {v!r} is not four [asset, ceiling, day, exchange_day, net]")
     need([e[0] for e in v] == ASSET_IDS, "limits: not one entry per asset, by asset rising")
-    return array(v, lambda e: head(4, 3) + asset(e[0]) + amount(e[1], "ceiling") + null_or(e[2], lambda d: amount(d, "day")))
+    return array(v, lambda e: head(4, 5) + asset(e[0]) + amount(e[1], "ceiling") + b"".join(null_or(x, lambda d, w=w: amount(d, w)) for x, w in zip(e[2:], ("day", "exchange_day", "net"))))
 
 
 def limits_consistent(state):
-    for asset_id, ceiling, day in state["limits"]:
+    for asset_id, ceiling, day, exchange_day, net in state["limits"]:
         minimum = max([r["minimum"] for r in state["rails"] if asset_of(r["rail"]) == asset_id] or [0])
         need(1 <= ceiling, f"limits: {asset_id}'s ceiling {ceiling} is below 1")
         need(ceiling <= HARD_MAXIMUM[asset_id], f"limits: {asset_id}'s ceiling {ceiling} is above its hard maximum")
         need(ceiling >= minimum, f"limits: {asset_id}'s ceiling {ceiling} is below its rails' minimum {minimum}")
         if asset_id in ("BTC", "USDT"):
             need(day is not None and day <= ceiling, f"limits: {asset_id}'s day {day} is not at most its ceiling")
+            for name, cap in (("exchange_day", exchange_day), ("net", net)):
+                need(cap is None or cap <= HARD_MAXIMUM[asset_id], f"limits: {asset_id}'s {name} {cap} is above its hard maximum")
         else:
             need(day is None, f"limits: {asset_id} is a gas asset with a day")
+            need(exchange_day is None and net is None, f"limits: {asset_id} is a gas asset with an exchange_day or a net")
+    c = state["custody"]
+    for asset_id, kept in c["exchange_daily"]:
+        days = [d for _, a, d in c["daily"] if a == asset_id]
+        need(all(d["day"] <= kept["day"] for d in days), f"exchange_daily: {asset_id}'s day {kept['day']} is before an account's daily day")
+        same = sum(d["amount"] for d in days if d["day"] == kept["day"])
+        need(kept["amount"] >= same, f"exchange_daily: {asset_id}'s {kept['amount']} is below the accounts' daily sum {same} of its day")
 
 
 def proof(v):
@@ -615,6 +624,7 @@ def custody(v):
             ("debt", lambda x: pairs(x, [account, user_asset], positive("debt"), "debt")),
             ("fees", lambda x: pairs(x, [asset], positive("fees"), "fees")),
             ("daily", lambda x: pairs(x, [account, user_asset], lambda d: cmap(d, [("day", day), ("amount", amount)], "daily"), "daily")),
+            ("exchange_daily", lambda x: pairs(x, [user_asset], lambda d: cmap(d, [("day", day), ("amount", amount)], "exchange_daily"), "exchange_daily")),
             ("addresses", lambda x: pairs(x, [account, rail], address, "addresses")),
             ("house_addresses", house_addresses),
             ("dispositions", lambda x: pairs(x, [identity], disposition, "dispositions")),
@@ -627,6 +637,7 @@ def custody(v):
             ("baseline", lambda x: pairs(x, [asset], positive("baseline"), "baseline")),
             ("adjusted", lambda x: pairs(x, [asset], nonzero_signed("adjusted"), "adjusted")),
             ("flow", lambda x: pairs(x, [asset], positive("flow"), "flow")),
+            ("net", lambda x: pairs(x, [user_asset], nonzero_signed("net"), "net")),
         ],
         "custody",
     )

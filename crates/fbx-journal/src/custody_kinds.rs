@@ -113,6 +113,9 @@ pub enum SuspenseReason {
     UnassignedAddress,
     /// One of our assets sent to a deposit address of another asset's rail.
     WrongAsset,
+    /// A credit that would take the asset's net deposits past its cap in force (section 3, "Net
+    /// deposits").
+    OverLimit,
 }
 
 /// Why an arrived transfer of one of our assets is quarantined (section 3, "Quarantine").
@@ -456,8 +459,8 @@ pub enum CustodyEvent {
     /// The limits in force replaced by both operators. Key: nonce, one space with
     /// `house_adjusted`'s.
     LimitsChanged {
-        /// The limits from this record on.
-        limits: Limits,
+        /// The limits from this record on, boxed so the event stays small.
+        limits: Box<Limits>,
         /// The value both operators signed before the write.
         nonce: u128,
         /// The two signatures, by operator rising.
@@ -1582,6 +1585,7 @@ const fn suspense_name(r: SuspenseReason) -> &'static str {
         SuspenseReason::BelowMinimum => "below_minimum",
         SuspenseReason::UnassignedAddress => "unassigned_address",
         SuspenseReason::WrongAsset => "wrong_asset",
+        SuspenseReason::OverLimit => "over_limit",
     }
 }
 
@@ -1822,6 +1826,7 @@ fn disposition(kind: &str, value: &Value) -> Result<CustodyEvent, JournalError> 
                     SuspenseReason::BelowMinimum,
                     SuspenseReason::UnassignedAddress,
                     SuspenseReason::WrongAsset,
+                    SuspenseReason::OverLimit,
                 ],
                 suspense_name,
                 "unknown suspense reason",
@@ -2095,7 +2100,7 @@ fn house_and_feeds(kind: &str, value: &Value) -> Result<CustodyEvent, JournalErr
             let wire = serde_json::from_value(field(f, "limits")?.clone())
                 .map_err(|e| JournalError::new("a limits map of other fields", e))?;
             CustodyEvent::LimitsChanged {
-                limits: Limits::from_wire(&wire)?,
+                limits: Box::new(Limits::from_wire(&wire)?),
                 nonce: parse_hex128(text(f, "nonce")?)?,
                 operators: signers(f)?,
             }
