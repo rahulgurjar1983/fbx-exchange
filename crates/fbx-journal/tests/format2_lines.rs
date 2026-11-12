@@ -214,9 +214,9 @@ fn limits_breaches() -> Vec<(&'static str, String)> {
         ),
         ("a day for ETH", set(82, "/body/limits/ETH/day", json!("1"))),
         (
-            "a USDT entry without its day",
+            "an ETH entry without its null day",
             planted(&at(82), |v| {
-                object_at(v, "/body/limits/USDT").remove("day");
+                object_at(v, "/body/limits/ETH").remove("day");
             }),
         ),
         (
