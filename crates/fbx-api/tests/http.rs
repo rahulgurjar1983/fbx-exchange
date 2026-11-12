@@ -402,7 +402,7 @@ async fn serve_with<C: Clock + Send + Sync + 'static>(
     let writer = Writer::start(db, p.store.clone(), G1, now_micros(), TEST_CLOCK_ERROR_NS)
         .await
         .expect("start");
-    serve_writer(p, clock, config, writer).await
+    Box::pin(serve_writer(p, clock, config, writer)).await
 }
 
 async fn serve_writer<C: Clock + Send + Sync + 'static>(
@@ -4427,7 +4427,8 @@ async fn markets_publishes_the_limits_in_force_and_next_under_ccxts_keys() {
     let p = parts().await;
     let writer = format_2_writer(&p).await;
     let healthy = Arc::new(SystemClock::with_health(HEALTHY));
-    let v = markets_of(&serve_writer(p, Arc::clone(&healthy), config(), writer).await).await;
+    let v =
+        markets_of(&Box::pin(serve_writer(p, Arc::clone(&healthy), config(), writer)).await).await;
     let certification = ccxt(
         ("0.0001", "1"),
         Some("1000000"),
@@ -4444,7 +4445,8 @@ async fn markets_publishes_the_limits_in_force_and_next_under_ccxts_keys() {
         .change_limits(lowered_change(), now_micros())
         .await
         .expect("both operators lower the market limits");
-    let v = markets_of(&serve_writer(p, Arc::clone(&healthy), config(), writer).await).await;
+    let v =
+        markets_of(&Box::pin(serve_writer(p, Arc::clone(&healthy), config(), writer)).await).await;
     let lowered = ccxt(("0.0001", "0.01"), Some("500"), Some(("90000", "110000")));
     assert_eq!(
         v["limits"], certification,
@@ -4474,7 +4476,7 @@ async fn markets_publishes_the_limits_in_force_and_next_under_ccxts_keys() {
         .outcome(scheduled, TEST_CLOCK_ERROR_NS)
         .await
         .expect("outcome");
-    let v = markets_of(&serve_writer(p, healthy, config(), writer).await).await;
+    let v = markets_of(&Box::pin(serve_writer(p, healthy, config(), writer)).await).await;
     assert_eq!(v["limits"], lowered, "the seal moved them in");
     assert_eq!(
         (v["max_lots"].clone(), v["max_open_orders"].clone()),

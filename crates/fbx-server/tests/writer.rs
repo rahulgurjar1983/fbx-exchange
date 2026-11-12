@@ -7636,7 +7636,7 @@ async fn a_queued_replacement_meets_the_limits_of_the_batch_it_runs_in() {
     outcome_now(&mut writer, 1).await;
     assert_eq!(
         last_of(&writer, "order_replaced").await["body"]["order"],
-        order.get(),
+        u64::try_from(order.get()).expect("an order id"),
         "the limits in force at the seal take it"
     );
     let mut writer = restarted(&w, writer).await;
@@ -7777,20 +7777,27 @@ async fn replay_refuses_order_records_the_market_limits_contradict() {
         handle(&mut first, Request::OpenAccount(A)).await;
         drop(first);
         tokio::time::sleep(PAST_LEASE).await;
-        w.forge(vec![(Some(A), order(Some(reason), 20_000_000, 1))])
-            .await;
-        tokio::time::sleep(PAST_LEASE).await;
-        let db = JournalDb::connect(&w.writer_url, "b", LEASE)
+        let upgraded = w
+            .start_format_2_with("b", signed_custody(regtest()))
             .await
-            .expect("the lease is free");
-        Writer::start(
-            db,
-            w.store.clone(),
-            G1,
-            UtcMicros::new(T0),
-            TEST_CLOCK_ERROR_NS,
+            .expect("the upgrade");
+        let head = upgraded.head();
+        drop(upgraded);
+        tokio::time::sleep(PAST_LEASE).await;
+        w.forge_in(
+            RecordFormat::Two,
+            vec![(Some(A), order(Some(reason), 20_000_000_000, 1))],
         )
-        .await
-        .expect_err("a version-1 batch never names a market limit");
+        .await;
+        tokio::time::sleep(PAST_LEASE).await;
+        let refused = w
+            .start_format_2_with("c", signed_custody(regtest()))
+            .await
+            .expect_err("the batch open at the upgrade is version 1");
+        let at = Position::new(head.generation(), head.seq() + 1);
+        assert!(
+            refused.is_replay() && refused.to_string().starts_with(&format!("replay at {at}:")),
+            "{reason:?}: {refused}"
+        );
     }
 }
