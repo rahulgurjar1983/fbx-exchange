@@ -311,8 +311,7 @@ fn an_upgrade_and_a_launch_carry_the_certification_limits_and_take_them_at_their
         (
             "a USDT ceiling equal to its rails' minimum",
             planted(up, |v| {
-                v["body"]["limits"]["USDT"] =
-                    serde_json::json!({"ceiling": "1000000", "day": "1000000"});
+                v["body"]["limits"]["USDT"] = serde_json::json!({"ceiling": "1000000", "day": "1000000", "exchange_day": null, "net": null});
             }),
         ),
         (
