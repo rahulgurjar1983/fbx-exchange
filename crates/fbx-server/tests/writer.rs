@@ -5506,6 +5506,38 @@ fn refused<T: std::fmt::Debug>(name: &str, result: Result<T, WriterError>) {
     assert!(e.is_refused(), "{name}: {e:?}");
 }
 
+/// Every step section 4 refuses before a requested withdrawal's first attempt.
+async fn refuse_steps_before_an_attempt(writer: &mut Writer, id: u64) {
+    for (name, event) in [
+        (
+            "a bump from requested",
+            attempt(id, 1, AttemptKind::Bump, 1),
+        ),
+        (
+            "a cancel from requested",
+            attempt(id, 1, AttemptKind::Cancel, 1),
+        ),
+        (
+            "attempt 2 before attempt 1",
+            attempt(id, 2, AttemptKind::Send, 1),
+        ),
+        (
+            "no such withdrawal",
+            attempt(id + 99, 1, AttemptKind::Send, 1),
+        ),
+    ] {
+        refused(name, prepare(writer, event).await);
+    }
+    refused(
+        "a broadcast before its attempt is prepared",
+        broadcast(writer, id, 1, BroadcastResult::Broadcast).await,
+    );
+    refused(
+        "a sent naming an unprepared attempt",
+        send(writer, id, 1, 1).await,
+    );
+}
+
 #[tokio::test]
 async fn an_attempt_is_prepared_broadcast_and_sent_and_a_restart_shows_it_in_watch() {
     let w = world().await;
@@ -5531,34 +5563,7 @@ async fn an_attempt_is_prepared_broadcast_and_sent_and_a_restart_shows_it_in_wat
         "the request's fields, for a first attempt"
     );
     assert!(listed[0].attempts.is_empty());
-    for (name, event) in [
-        (
-            "a bump from requested",
-            attempt(id, 1, AttemptKind::Bump, 1),
-        ),
-        (
-            "a cancel from requested",
-            attempt(id, 1, AttemptKind::Cancel, 1),
-        ),
-        (
-            "attempt 2 before attempt 1",
-            attempt(id, 2, AttemptKind::Send, 1),
-        ),
-        (
-            "no such withdrawal",
-            attempt(id + 99, 1, AttemptKind::Send, 1),
-        ),
-    ] {
-        refused(name, prepare(&mut writer, event).await);
-    }
-    refused(
-        "a broadcast before its attempt is prepared",
-        broadcast(&mut writer, id, 1, BroadcastResult::Broadcast).await,
-    );
-    refused(
-        "a sent naming an unprepared attempt",
-        send(&mut writer, id, 1, 1).await,
-    );
+    refuse_steps_before_an_attempt(&mut writer, id).await;
     let count = writer.records().await.expect("records").len();
     let first = prepare(&mut writer, attempt(id, 1, AttemptKind::Send, 1))
         .await
