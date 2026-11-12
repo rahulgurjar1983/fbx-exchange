@@ -8,6 +8,7 @@ use fbx_journal::{Body, Chain, CustodyEvent, Generation, Record, RecordedOutcome
 
 use crate::book::{Book, Tx};
 use crate::error::WriterError;
+use crate::ledgers::Landing;
 use crate::snapshot;
 use crate::writer::{RULE_VERSION, Request};
 
@@ -304,7 +305,11 @@ fn custody_again(
         | CustodyEvent::WithdrawalCancelled { .. }
         | CustodyEvent::WithdrawalPrepared { .. }
         | CustodyEvent::WithdrawalSent { .. }
-        | CustodyEvent::WithdrawalBroadcast { .. } => withdrawal_again(book, tx, r, event),
+        | CustodyEvent::WithdrawalBroadcast { .. }
+        | CustodyEvent::WithdrawalCompleted { .. }
+        | CustodyEvent::WithdrawalPaidTwice { .. }
+        | CustodyEvent::WithdrawalReopened { .. }
+        | CustodyEvent::WithdrawalPaidTwiceReversed { .. } => withdrawal_again(book, tx, r, event),
         other => Err(WriterError::replay(
             r.position,
             format!("no writer call yet makes {}", other_kind(other)),
@@ -361,8 +366,64 @@ fn withdrawal_again(
             .broadcast(tx, *id, *attempt, *result, reason.clone())
             .map(|_| ())
             .map_err(again),
-        _ => Err(WriterError::unexpected("not a withdrawal record")),
+        _ => outcome_again(book, tx, event).map_err(again),
     }
+}
+
+/// Writes a completion, paid-twice, reopening or reversal record again through the writer's
+/// call for it; the call allocates the occurrence, so a record of another occurrence differs
+/// from what the writer writes and is refused.
+fn outcome_again(book: &mut Book, tx: &mut Tx, event: &CustodyEvent) -> Result<(), WriterError> {
+    match event {
+        CustodyEvent::WithdrawalCompleted {
+            id,
+            attempt,
+            block,
+            network_fee,
+            txid,
+            ..
+        } => book.complete(
+            tx,
+            *id,
+            Landing {
+                attempt: *attempt,
+                txid: *txid,
+                block: *block,
+                network_fee: *network_fee,
+            },
+        ),
+        CustodyEvent::WithdrawalPaidTwice {
+            id,
+            attempt,
+            amount,
+            block,
+            network_fee,
+            txid,
+            ..
+        } => book.pay_twice(
+            tx,
+            *id,
+            Landing {
+                attempt: *attempt,
+                txid: *txid,
+                block: *block,
+                network_fee: *network_fee,
+            },
+            *amount,
+        ),
+        CustodyEvent::WithdrawalReopened {
+            id,
+            attempt,
+            occurrence,
+        } => book.reopen(tx, *id, *attempt, *occurrence),
+        CustodyEvent::WithdrawalPaidTwiceReversed {
+            id,
+            attempt,
+            occurrence,
+        } => book.unpay(tx, *id, *attempt, *occurrence),
+        _ => Err(WriterError::unexpected("not a withdrawal outcome")),
+    }
+    .map(|_| ())
 }
 
 fn other_kind(event: &CustodyEvent) -> String {

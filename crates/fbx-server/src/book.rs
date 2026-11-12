@@ -12,7 +12,9 @@ use fbx_journal::{
 };
 
 use crate::error::WriterError;
-use crate::ledgers::{Cancel, Classified, Kind, Ledgers, Step, rail_asset, units, utc_day};
+use crate::ledgers::{
+    Cancel, Classified, Kind, Landing, Ledgers, Outcomes, Settles, Step, rail_asset, units, utc_day,
+};
 use crate::writer::{RULE_VERSION, Request};
 
 /// The final answer to a request that waited for an outcome (spec 1 rule 4).
@@ -702,6 +704,205 @@ impl Book {
             .as_mut()
             .ok_or_else(|| WriterError::unexpected("no custody state"))?
             .broadcast(id, attempt, result, reason)?;
+        Ok(position)
+    }
+
+    fn ledgers_mut(&mut self) -> Result<&mut Ledgers, WriterError> {
+        self.ledgers
+            .as_mut()
+            .ok_or_else(|| WriterError::unexpected("no custody state"))
+    }
+
+    /// Writes the fee coin's house balance after an outcome moved its network fee.
+    fn house_block(&mut self, tx: &mut Tx, s: Settles) -> Result<(), WriterError> {
+        let house = self.ledgers_mut()?.house(s.coin);
+        tx.push(
+            Some(ledger_id(Ledger::House, s.coin)),
+            house_balance(s.coin, house),
+        )?;
+        Ok(())
+    }
+
+    /// Writes `withdrawal_completed` for an attempt final on chain, with the account's balance
+    /// (the hold gone) and the fee coin's house balance (record format 2, sections 4 and 5); a
+    /// repeat answers its record. A refusal changes nothing.
+    pub(crate) fn complete(
+        &mut self,
+        tx: &mut Tx,
+        id: u64,
+        landing: Landing,
+    ) -> Result<Position, WriterError> {
+        match self.custody()?.complete_check(id, landing)? {
+            Outcomes::Repeat(first) => Ok(first),
+            Outcomes::New(account, occurrence) => {
+                self.write_completion(tx, id, account, occurrence, landing)
+            }
+        }
+    }
+
+    fn write_completion(
+        &mut self,
+        tx: &mut Tx,
+        id: u64,
+        account: AccountId,
+        occurrence: u64,
+        landing: Landing,
+    ) -> Result<Position, WriterError> {
+        let position = tx
+            .push(
+                Some(account),
+                Body::Custody(CustodyEvent::WithdrawalCompleted {
+                    id,
+                    attempt: landing.attempt,
+                    occurrence,
+                    block: landing.block,
+                    network_fee: landing.network_fee,
+                    txid: landing.txid,
+                }),
+            )
+            .map_err(WriterError::refused)?;
+        let before = self.funds([account]);
+        let settles = self
+            .ledgers_mut()?
+            .completed(id, occurrence, landing, position)?;
+        self.balances(&before, tx, false)?;
+        self.house_block(tx, settles)?;
+        Ok(position)
+    }
+
+    /// Writes `withdrawal_paid_twice`: a second attempt final after the live completion. The
+    /// amount leaves the account again, into debt if need be, and the house pays the network
+    /// fee; a repeat answers its record. A refusal changes nothing.
+    pub(crate) fn pay_twice(
+        &mut self,
+        tx: &mut Tx,
+        id: u64,
+        landing: Landing,
+        amount: u128,
+    ) -> Result<Position, WriterError> {
+        let (account, occurrence) = match self.custody()?.paid_twice_check(id, landing, amount)? {
+            Outcomes::Repeat(first) => return Ok(first),
+            Outcomes::New(account, occurrence) => (account, occurrence),
+        };
+        let position = tx
+            .push(
+                Some(account),
+                Body::Custody(CustodyEvent::WithdrawalPaidTwice {
+                    id,
+                    attempt: landing.attempt,
+                    occurrence,
+                    amount,
+                    block: landing.block,
+                    network_fee: landing.network_fee,
+                    txid: landing.txid,
+                }),
+            )
+            .map_err(WriterError::refused)?;
+        let before = self.funds([account]);
+        let settles = self
+            .ledgers_mut()?
+            .paid(id, occurrence, landing, position)?;
+        let taken = match settles.asset {
+            Asset::Btc => self.engine.take_btc(account, amount),
+            _ => self.engine.take_usdt(account, amount),
+        }
+        .map_err(|r| WriterError::unexpected(format!("a paid-twice the engine refused: {r:?}")))?;
+        let ledgers = self.ledgers_mut()?;
+        let owed = ledgers
+            .debt(account, settles.asset)
+            .saturating_add(amount.saturating_sub(taken));
+        ledgers.set_debt(account, settles.asset, owed);
+        self.balances(&before, tx, false)?;
+        self.house_block(tx, settles)?;
+        Ok(position)
+    }
+
+    /// Writes `withdrawal_reopened` for a live completion whose block left the chain, the
+    /// reverse of its completion; while another attempt's paid-twice record is live it also
+    /// writes that record's reversal and its completion, in that order, in the same transaction
+    /// (record format 2, section 4). A repeat answers the reopening record. A refusal changes
+    /// nothing.
+    pub(crate) fn reopen(
+        &mut self,
+        tx: &mut Tx,
+        id: u64,
+        attempt: u64,
+        occurrence: u64,
+    ) -> Result<Position, WriterError> {
+        let (account, other) = match self.custody()?.reopen_check(id, attempt, occurrence)? {
+            (Outcomes::Repeat(first), _) => return Ok(first),
+            (Outcomes::New(account, _), other) => (account, other),
+        };
+        let position = tx
+            .push(
+                Some(account),
+                Body::Custody(CustodyEvent::WithdrawalReopened {
+                    id,
+                    attempt,
+                    occurrence,
+                }),
+            )
+            .map_err(WriterError::refused)?;
+        let before = self.funds([account]);
+        let settles = self
+            .ledgers_mut()?
+            .reopened(id, attempt, occurrence, position)?;
+        self.balances(&before, tx, false)?;
+        self.house_block(tx, settles)?;
+        if let Some((paid, paid_occurrence)) = other {
+            let landing = self.custody()?.paid_final(id, paid, paid_occurrence)?;
+            self.write_reversal(tx, id, account, paid, paid_occurrence)?;
+            let next = self.custody()?.occurrence(id, paid)?;
+            self.write_completion(tx, id, account, next, landing)?;
+        }
+        Ok(position)
+    }
+
+    /// Writes `withdrawal_paid_twice_reversed` for a live paid-twice record whose block left the
+    /// chain, returning its amount (paying any debt first) and its network fee; a repeat answers
+    /// the reversal. A refusal changes nothing.
+    pub(crate) fn unpay(
+        &mut self,
+        tx: &mut Tx,
+        id: u64,
+        attempt: u64,
+        occurrence: u64,
+    ) -> Result<Position, WriterError> {
+        match self.custody()?.unpay_check(id, attempt, occurrence)? {
+            Outcomes::Repeat(first) => Ok(first),
+            Outcomes::New(account, _) => self.write_reversal(tx, id, account, attempt, occurrence),
+        }
+    }
+
+    fn write_reversal(
+        &mut self,
+        tx: &mut Tx,
+        id: u64,
+        account: AccountId,
+        attempt: u64,
+        occurrence: u64,
+    ) -> Result<Position, WriterError> {
+        let position = tx
+            .push(
+                Some(account),
+                Body::Custody(CustodyEvent::WithdrawalPaidTwiceReversed {
+                    id,
+                    attempt,
+                    occurrence,
+                }),
+            )
+            .map_err(WriterError::refused)?;
+        let before = self.funds([account]);
+        let settles = self
+            .ledgers_mut()?
+            .unpaid(id, attempt, occurrence, position)?;
+        match settles.asset {
+            Asset::Btc => self.engine.credit_btc(account, settles.amount),
+            _ => self.engine.credit_usdt(account, settles.amount),
+        }
+        .map_err(|r| WriterError::unexpected(format!("a reversal the engine refused: {r:?}")))?;
+        self.balances(&before, tx, false)?;
+        self.house_block(tx, settles)?;
         Ok(position)
     }
 

@@ -19,7 +19,8 @@ use fbx_journal::{
     SuspenseReason, UtcMicros, ledger_id, walk,
 };
 use fbx_server::{
-    AddressAsk, AttemptView, Request, Resume, SNAPSHOT_FORMAT, WithdrawalState, Writer, WriterError,
+    AddressAsk, AttemptView, Landing, Request, Resume, SNAPSHOT_FORMAT, WithdrawalState, Writer,
+    WriterError,
 };
 use fbx_test_db::Dropped;
 use rand::Rng;
@@ -5807,4 +5808,681 @@ async fn withdrawals_lists_a_rails_open_withdrawals_by_id_and_no_others() {
         vec![ids[2]],
         "watch holds the attempted withdrawal alone"
     );
+}
+
+fn landing(attempt: u64, byte: u8, height: u64) -> Landing {
+    Landing {
+        attempt,
+        txid: [byte; 32],
+        block: block(height),
+        network_fee: 1_410,
+    }
+}
+
+async fn complete(
+    w: &mut Writer,
+    id: u64,
+    attempt: u64,
+    byte: u8,
+    height: u64,
+) -> Result<Position, WriterError> {
+    w.completed(
+        id,
+        landing(attempt, byte, height),
+        UtcMicros::new(T0 + 5_000),
+    )
+    .await
+}
+
+async fn pay_twice(
+    w: &mut Writer,
+    id: u64,
+    attempt: u64,
+    byte: u8,
+    height: u64,
+) -> Result<Position, WriterError> {
+    w.paid_twice(
+        id,
+        landing(attempt, byte, height),
+        30_000,
+        UtcMicros::new(T0 + 5_000),
+    )
+    .await
+}
+
+async fn reopen(
+    w: &mut Writer,
+    id: u64,
+    attempt: u64,
+    occurrence: u64,
+) -> Result<Position, WriterError> {
+    w.reopened(id, attempt, occurrence, UtcMicros::new(T0 + 6_000))
+        .await
+}
+
+async fn unpay(
+    w: &mut Writer,
+    id: u64,
+    attempt: u64,
+    occurrence: u64,
+) -> Result<Position, WriterError> {
+    w.paid_twice_reversed(id, attempt, occurrence, UtcMicros::new(T0 + 6_000))
+        .await
+}
+
+/// A BTC withdrawal of 30,000 satoshis by A, which holds 50,000, with two sent attempts: a send
+/// (txid 1) and a bump (txid 2).
+async fn two_attempts(w: &World) -> (Writer, u64) {
+    let mut writer = funded_writer(w, 50_000).await;
+    let id = withdraw(&mut writer, A, 30_000, 1, T0 + 3_000)
+        .await
+        .expect("a request")
+        .seq();
+    prepare(&mut writer, attempt(id, 1, AttemptKind::Send, 1))
+        .await
+        .expect("attempt 1");
+    send(&mut writer, id, 1, 1).await.expect("sent");
+    prepare(&mut writer, attempt(id, 2, AttemptKind::Bump, 2))
+        .await
+        .expect("a bump");
+    send(&mut writer, id, 2, 2).await.expect("sent");
+    (writer, id)
+}
+
+fn completed_body(id: u64, attempt: u64, occurrence: u64, height: u64) -> Body {
+    Body::Custody(CustodyEvent::WithdrawalCompleted {
+        id,
+        attempt,
+        occurrence,
+        block: block(height),
+        network_fee: 1_410,
+        txid: [u8::try_from(attempt).expect("a byte"); 32],
+    })
+}
+
+#[tokio::test]
+async fn a_completion_takes_the_hold_books_the_fee_and_pays_the_network_fee_from_the_fee_coins_house()
+ {
+    let w = world().await;
+    let (mut writer, id) = two_attempts(&w).await;
+    for (name, result) in [
+        (
+            "a network_fee other than the attempt's",
+            writer
+                .completed(
+                    id,
+                    Landing {
+                        network_fee: 1_411,
+                        ..landing(1, 1, 210)
+                    },
+                    UtcMicros::new(T0 + 5_000),
+                )
+                .await,
+        ),
+        (
+            "a txid other than the attempt's",
+            complete(&mut writer, id, 1, 9, 210).await,
+        ),
+        (
+            "an attempt never prepared",
+            complete(&mut writer, id, 3, 3, 210).await,
+        ),
+    ] {
+        refused(name, result);
+    }
+    let count = writer.records().await.expect("records").len();
+    let first = complete(&mut writer, id, 1, 1, 210)
+        .await
+        .expect("attempt 1 is final");
+    let records = writer.records().await.expect("records");
+    assert_eq!(
+        new_records(&records, count),
+        vec![
+            (Some(A), completed_body(id, 1, 1, 210)),
+            btc_balance(20_000, 0),
+            ledger_balance(Ledger::House, Asset::Btc, -1_410),
+        ],
+        "the hold leaves, the fee (0) is booked, the BTC house pays the network fee"
+    );
+    let count = records.len();
+    assert_eq!(
+        complete(&mut writer, id, 1, 1, 210)
+            .await
+            .expect("a repeat"),
+        first
+    );
+    refused(
+        "attempt 1 in another block while its completion is live",
+        complete(&mut writer, id, 1, 1, 211).await,
+    );
+    refused(
+        "attempt 2 while attempt 1 has the live completion",
+        complete(&mut writer, id, 2, 2, 210).await,
+    );
+    assert_eq!(writer.records().await.expect("records").len(), count);
+    assert!(
+        writer.withdrawals(BTC_RAIL).is_empty(),
+        "a completed withdrawal is not open"
+    );
+    let mut writer = restarted(&w, writer).await;
+    assert_eq!(
+        complete(&mut writer, id, 1, 1, 210)
+            .await
+            .expect("a repeat after a restart"),
+        first
+    );
+    restarted(&w, writer).await;
+}
+
+#[tokio::test]
+async fn a_usdt_completion_pays_its_network_fee_from_the_eth_house() {
+    let w = world().await;
+    let mut writer = usdt_writer(&w).await;
+    credit(&mut writer, USDT_RAIL, usdt(5_000_000, 1), block(301))
+        .await
+        .expect("USDT");
+    let id = writer
+        .request_withdrawal(
+            A,
+            USDT_RAIL,
+            USDT_TO.to_owned(),
+            1_000_000,
+            1,
+            UtcMicros::new(T0 + 3_000),
+        )
+        .await
+        .expect("a request")
+        .seq();
+    prepare(&mut writer, attempt(id, 1, AttemptKind::Send, 1))
+        .await
+        .expect("attempt 1");
+    complete(&mut writer, id, 1, 1, 320)
+        .await
+        .expect("final, from sending");
+    let written = lines(&writer).await;
+    assert_eq!(
+        last_balance(&written, ledger_id(Ledger::House, Asset::Eth), "ETH").0,
+        "-1410",
+        "gas on an ethereum rail is ETH"
+    );
+    assert_eq!(last_balance(&written, A, "USDT").0, "4000000");
+    restarted(&w, writer).await;
+}
+
+#[tokio::test]
+async fn a_paid_twice_takes_the_amount_into_debt_and_a_plain_reopening_reverses_a_completion() {
+    let w = world().await;
+    let (mut writer, id) = two_attempts(&w).await;
+    complete(&mut writer, id, 1, 1, 210)
+        .await
+        .expect("attempt 1 final");
+    refused(
+        "a paid_twice of the completed attempt",
+        pay_twice(&mut writer, id, 1, 1, 210).await,
+    );
+    refused(
+        "a paid_twice whose amount is not the withdrawal's",
+        writer
+            .paid_twice(id, landing(2, 2, 211), 29_999, UtcMicros::new(T0 + 5_000))
+            .await,
+    );
+    let count = writer.records().await.expect("records").len();
+    let paid = pay_twice(&mut writer, id, 2, 2, 211)
+        .await
+        .expect("attempt 2 landed too");
+    let records = writer.records().await.expect("records");
+    assert_eq!(
+        new_records(&records, count)[1..],
+        [
+            btc_balance(-10_000, 0),
+            ledger_balance(Ledger::House, Asset::Btc, -2_820),
+        ],
+        "the amount again, from 20,000 free into 10,000 of debt, and a second network fee"
+    );
+    assert_eq!(
+        pay_twice(&mut writer, id, 2, 2, 211)
+            .await
+            .expect("a repeat"),
+        paid
+    );
+    refused(
+        "another block while the paid-twice is live",
+        pay_twice(&mut writer, id, 2, 2, 212).await,
+    );
+    let refused_while_frozen = withdraw(&mut writer, A, 10_000, 2, T0 + 3_000)
+        .await
+        .expect_err("frozen by the debt");
+    assert!(refused_while_frozen.is_refused());
+    let reversal = unpay(&mut writer, id, 2, 1)
+        .await
+        .expect("its block left the chain");
+    assert_eq!(
+        unpay(&mut writer, id, 2, 1).await.expect("a repeat"),
+        reversal
+    );
+    refused(
+        "a reversal of a reversed record",
+        unpay(&mut writer, id, 2, 2).await,
+    );
+    assert_eq!(
+        last_balance(&lines(&writer).await, A, "BTC").0,
+        "20000",
+        "the reversal returned the amount and lifted the freeze"
+    );
+    pay_twice(&mut writer, id, 2, 2, 213)
+        .await
+        .expect("paid twice again, occurrence 2");
+    unpay(&mut writer, id, 2, 2).await.expect("reversed again");
+    let reopening = reopen(&mut writer, id, 1, 1)
+        .await
+        .expect("attempt 1's block left the chain");
+    assert_eq!(
+        reopen(&mut writer, id, 1, 1).await.expect("a repeat"),
+        reopening
+    );
+    let written = lines(&writer).await;
+    assert_eq!(last_balance(&written, A, "BTC").0, "20000");
+    assert_eq!(
+        last_balance(&written, ledger_id(Ledger::House, Asset::Btc), "BTC").0,
+        "0",
+        "every network fee returned"
+    );
+    let count = writer.records().await.expect("records").len();
+    complete(&mut writer, id, 1, 1, 210)
+        .await
+        .expect("final again, in the same block");
+    let records = writer.records().await.expect("records");
+    assert_eq!(
+        records[count].body,
+        completed_body(id, 1, 2, 210),
+        "a new occurrence after the reopening"
+    );
+    restarted(&w, writer).await;
+}
+
+#[tokio::test]
+async fn a_paid_twice_attempt_completes_only_through_a_three_record_reopening() {
+    let w = world().await;
+    let (mut writer, id) = two_attempts(&w).await;
+    complete(&mut writer, id, 1, 1, 210)
+        .await
+        .expect("attempt 1 final");
+    pay_twice(&mut writer, id, 2, 2, 211)
+        .await
+        .expect("attempt 2 paid twice");
+    refused(
+        "a completion of attempt 2 while its paid-twice record is live",
+        complete(&mut writer, id, 2, 2, 211).await,
+    );
+    let count = writer.records().await.expect("records").len();
+    let reopening = reopen(&mut writer, id, 1, 1)
+        .await
+        .expect("attempt 1's block left the chain");
+    let records = writer.records().await.expect("records");
+    let written: Vec<_> = new_records(&records, count);
+    let kinds: Vec<String> = records[count..]
+        .iter()
+        .map(|r| {
+            let v: serde_json::Value =
+                serde_json::from_str(&r.to_line().expect("a line")).expect("json");
+            v["kind"].as_str().expect("a kind").to_owned()
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        vec![
+            "withdrawal_reopened",
+            "balance",
+            "balance",
+            "withdrawal_paid_twice_reversed",
+            "balance",
+            "balance",
+            "withdrawal_completed",
+            "balance",
+            "balance",
+        ],
+        "three records in one transaction, a block after each"
+    );
+    assert_eq!(
+        written[6].1,
+        Body::Custody(CustodyEvent::WithdrawalCompleted {
+            id,
+            attempt: 2,
+            occurrence: 2,
+            block: block(211),
+            network_fee: 1_410,
+            txid: [2; 32],
+        }),
+        "attempt 2's paid-twice record becomes its completion"
+    );
+    let after = lines(&writer).await;
+    assert_eq!(
+        last_balance(&after, A, "BTC").0,
+        "20000",
+        "the hold taken once, the debt paid, the freeze lifted"
+    );
+    assert_eq!(
+        last_balance(&after, ledger_id(Ledger::House, Asset::Btc), "BTC").0,
+        "-1410",
+        "attempt 2's network fee alone"
+    );
+    let count = records.len();
+    assert_eq!(
+        reopen(&mut writer, id, 1, 1).await.expect("a repeat"),
+        reopening
+    );
+    unpay(&mut writer, id, 2, 1)
+        .await
+        .expect("the reversal the reopening wrote answers its key");
+    refused(
+        "the old paid_twice call for attempt 2, now the live completion",
+        pay_twice(&mut writer, id, 2, 2, 211).await,
+    );
+    assert_eq!(writer.records().await.expect("records").len(), count);
+    let mut writer = restarted(&w, writer).await;
+    assert_eq!(
+        reopen(&mut writer, id, 1, 1)
+            .await
+            .expect("a repeat after a restart"),
+        reopening
+    );
+    restarted(&w, writer).await;
+}
+
+#[tokio::test]
+async fn completions_and_paid_twice_records_move_net_deposits_and_n_can_go_negative() {
+    for (amount, disposition) in [
+        (1_000_000, "deposit_credited"),
+        (1_000_001, "deposit_suspense over_limit"),
+    ] {
+        let w = world().await;
+        let mut writer = pilot_writer(&w).await;
+        for (asset, amount, nonce) in [
+            (Asset::Btc, btc_faucet(), 3),
+            (Asset::Usdt, usdt_faucet(), 4),
+        ] {
+            adjust(
+                &mut writer,
+                adjustment(asset, amount, AdjustReason::Gain, nonce),
+            )
+            .await
+            .expect("the houses can pay the faucet");
+        }
+        assert_eq!(
+            handle(&mut writer, Request::Faucet(A, 0)).await,
+            Reply::Done
+        );
+        let id = writer
+            .request_withdrawal(
+                A,
+                USDT_RAIL,
+                USDT_TO.to_owned(),
+                1_000_000,
+                1,
+                UtcMicros::new(T0 + 3_000),
+            )
+            .await
+            .expect("a withdrawal of faucet USDT")
+            .seq();
+        prepare(&mut writer, attempt(id, 1, AttemptKind::Send, 1))
+            .await
+            .expect("attempt 1");
+        complete(&mut writer, id, 1, 1, 320)
+            .await
+            .expect("N is -1,000,000");
+        change(&mut writer, &usdt_net(Some(0)), 1)
+            .await
+            .expect("a net of 0");
+        assert_eq!(
+            arrived(&mut writer, usdt(amount, 30)).await,
+            disposition,
+            "{amount} against N -1,000,000 and a net of 0"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_reopening_and_a_paid_twice_reversal_move_n_back_and_may_leave_it_above_net() {
+    let w = world().await;
+    let mut writer = pilot_writer(&w).await;
+    change(&mut writer, &usdt_net(Some(3_000_000)), 1)
+        .await
+        .expect("a net");
+    assert_eq!(
+        arrived(&mut writer, usdt(3_000_000, 1)).await,
+        "deposit_credited"
+    );
+    let id = writer
+        .request_withdrawal(
+            A,
+            USDT_RAIL,
+            USDT_TO.to_owned(),
+            1_000_000,
+            1,
+            UtcMicros::new(T0 + 3_000),
+        )
+        .await
+        .expect("a request")
+        .seq();
+    prepare(&mut writer, attempt(id, 1, AttemptKind::Send, 1))
+        .await
+        .expect("attempt 1");
+    complete(&mut writer, id, 1, 1, 320)
+        .await
+        .expect("N is 2,000,000");
+    assert_eq!(
+        arrived(&mut writer, usdt(1_000_000, 2)).await,
+        "deposit_credited",
+        "the completion made room"
+    );
+    reopen(&mut writer, id, 1, 1)
+        .await
+        .expect("N is back to 4,000,000, above the net, and journaled");
+    assert_eq!(
+        arrived(&mut writer, usdt(1_000_000, 3)).await,
+        "deposit_suspense over_limit"
+    );
+    restarted(&w, writer).await;
+}
+
+#[tokio::test]
+async fn a_forged_completion_or_paid_twice_record_is_refused_on_replay_at_its_own_record() {
+    for name in [
+        "a completion whose network_fee is not its attempt's",
+        "a second completion while one is live",
+        "a paid-twice whose amount is not its withdrawal's",
+        "a second reopening of one completion",
+        "a completion of an occurrence the writer would not allocate",
+    ] {
+        let w = world().await;
+        let (mut writer, id) = two_attempts(&w).await;
+        let forged = match name {
+            "a completion whose network_fee is not its attempt's" => {
+                vec![(
+                    Some(A),
+                    Body::Custody(CustodyEvent::WithdrawalCompleted {
+                        id,
+                        attempt: 1,
+                        occurrence: 1,
+                        block: block(210),
+                        network_fee: 1_411,
+                        txid: [1; 32],
+                    }),
+                )]
+            }
+            "a second completion while one is live" => {
+                complete(&mut writer, id, 1, 1, 210).await.expect("final");
+                vec![(Some(A), completed_body(id, 1, 2, 211))]
+            }
+            "a completion of an occurrence the writer would not allocate" => {
+                vec![(Some(A), completed_body(id, 1, 2, 210))]
+            }
+            "a paid-twice whose amount is not its withdrawal's" => {
+                complete(&mut writer, id, 1, 1, 210).await.expect("final");
+                vec![(
+                    Some(A),
+                    Body::Custody(CustodyEvent::WithdrawalPaidTwice {
+                        id,
+                        attempt: 2,
+                        occurrence: 1,
+                        amount: 29_999,
+                        block: block(211),
+                        network_fee: 1_410,
+                        txid: [2; 32],
+                    }),
+                )]
+            }
+            _ => {
+                complete(&mut writer, id, 1, 1, 210).await.expect("final");
+                reopen(&mut writer, id, 1, 1).await.expect("reopened");
+                vec![(
+                    Some(A),
+                    Body::Custody(CustodyEvent::WithdrawalReopened {
+                        id,
+                        attempt: 1,
+                        occurrence: 1,
+                    }),
+                )]
+            }
+        };
+        let head = writer.head();
+        drop(writer);
+        tokio::time::sleep(PAST_LEASE).await;
+        w.forge_in(RecordFormat::Two, forged).await;
+        tokio::time::sleep(PAST_LEASE).await;
+        let refused = w
+            .start_format_2_with("b", signed_custody(deposit_rails()))
+            .await
+            .expect_err(name);
+        let at = Position::new(head.generation(), head.seq() + 1);
+        assert!(
+            refused.is_replay() && refused.to_string().starts_with(&format!("replay at {at}:")),
+            "{name}: {refused}"
+        );
+    }
+}
+
+/// Shows N is exactly `n`: under a net of `n` + 999,999 a credit of 1,000,000 is held, so N is at
+/// least `n`; under `n` + 1,000,000 the same credit is taken, so N is at most `n`. N ends at `n` +
+/// 1,000,000.
+async fn n_is(w: &mut Writer, n: u128, nonce: u128, txid: u8) {
+    change(w, &usdt_net(Some(n + 999_999)), nonce)
+        .await
+        .expect("a net one under");
+    assert_eq!(
+        arrived(w, usdt(1_000_000, txid)).await,
+        "deposit_suspense over_limit",
+        "N is at least {n}"
+    );
+    change(w, &usdt_net(Some(n + 1_000_000)), nonce + 100)
+        .await
+        .expect("a net at it");
+    assert_eq!(
+        arrived(w, usdt(1_000_000, txid + 1)).await,
+        "deposit_credited",
+        "N is at most {n}"
+    );
+}
+
+#[tokio::test]
+async fn paid_twice_records_their_reversals_and_the_three_record_reopening_move_n() {
+    let w = world().await;
+    let mut writer = pilot_writer(&w).await;
+    assert_eq!(
+        arrived(&mut writer, usdt(3_000_000, 1)).await,
+        "deposit_credited"
+    );
+    let now = UtcMicros::new(T0 + 5_000);
+    let id = writer
+        .request_withdrawal(A, USDT_RAIL, USDT_TO.to_owned(), 1_000_000, 1, now)
+        .await
+        .expect("a request")
+        .seq();
+    for (n, kind) in [(1, AttemptKind::Send), (2, AttemptKind::Bump)] {
+        let byte = u8::try_from(n).expect("a byte");
+        prepare(&mut writer, attempt(id, n, kind, byte))
+            .await
+            .expect("an attempt");
+        send(&mut writer, id, n, byte).await.expect("sent");
+    }
+    let paid = |attempt: u64, height: u64| Landing {
+        attempt,
+        txid: [u8::try_from(attempt).expect("a byte"); 32],
+        block: block(height),
+        network_fee: 1_410,
+    };
+    writer
+        .completed(id, paid(1, 320), now)
+        .await
+        .expect("a completion takes 1,000,000 out");
+    n_is(&mut writer, 2_000_000, 1, 10).await;
+    writer
+        .paid_twice(id, paid(2, 321), 1_000_000, now)
+        .await
+        .expect("a paid-twice takes 1,000,000 out");
+    n_is(&mut writer, 2_000_000, 2, 20).await;
+    unpay(&mut writer, id, 2, 1)
+        .await
+        .expect("its reversal puts 1,000,000 back");
+    n_is(&mut writer, 4_000_000, 3, 30).await;
+    writer
+        .paid_twice(id, paid(2, 322), 1_000_000, now)
+        .await
+        .expect("paid twice again");
+    n_is(&mut writer, 4_000_000, 4, 40).await;
+    reopen(&mut writer, id, 1, 1)
+        .await
+        .expect("three records: +1,000,000, +1,000,000, -1,000,000, each as its own call moves it");
+    n_is(&mut writer, 6_000_000, 5, 50).await;
+    restarted(&w, writer).await;
+}
+
+#[tokio::test]
+async fn with_two_live_paid_twice_records_a_reopening_completes_the_lower_attempt() {
+    let w = world().await;
+    let (mut writer, id) = two_attempts(&w).await;
+    prepare(&mut writer, attempt(id, 3, AttemptKind::Bump, 3))
+        .await
+        .expect("a second bump");
+    send(&mut writer, id, 3, 3).await.expect("sent");
+    complete(&mut writer, id, 1, 1, 210)
+        .await
+        .expect("attempt 1 final");
+    pay_twice(&mut writer, id, 3, 3, 212)
+        .await
+        .expect("attempt 3 landed too");
+    pay_twice(&mut writer, id, 2, 2, 211)
+        .await
+        .expect("and attempt 2");
+    let count = writer.records().await.expect("records").len();
+    reopen(&mut writer, id, 1, 1)
+        .await
+        .expect("attempt 1's block left the chain");
+    let records = writer.records().await.expect("records");
+    let custody: Vec<Body> = records[count..]
+        .iter()
+        .filter(|r| matches!(r.body, Body::Custody(_)))
+        .map(|r| r.body.clone())
+        .collect();
+    assert_eq!(
+        custody,
+        vec![
+            Body::Custody(CustodyEvent::WithdrawalReopened {
+                id,
+                attempt: 1,
+                occurrence: 1,
+            }),
+            Body::Custody(CustodyEvent::WithdrawalPaidTwiceReversed {
+                id,
+                attempt: 2,
+                occurrence: 1,
+            }),
+            completed_body(id, 2, 2, 211),
+        ],
+        "the lower attempt's paid-twice record becomes the completion; attempt 3's stays live"
+    );
+    unpay(&mut writer, id, 3, 1)
+        .await
+        .expect("attempt 3's paid-twice record is still live");
+    restarted(&w, writer).await;
 }

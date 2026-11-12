@@ -13,7 +13,7 @@ use fbx_journal::{
 
 use crate::book::{Book, Final, Resume, Settled, Tx};
 use crate::error::WriterError;
-use crate::ledgers::{WithdrawalState, WithdrawalView, rail_asset};
+use crate::ledgers::{Landing, WithdrawalState, WithdrawalView, rail_asset};
 use crate::replay::{Lease, replay};
 use crate::snapshot;
 
@@ -938,6 +938,86 @@ impl Writer {
         now: UtcMicros,
     ) -> Result<Position, WriterError> {
         self.custody_call(now, |book, tx| book.send(tx, id, attempt, txid))
+            .await
+    }
+
+    /// Writes `withdrawal_completed` for an attempt final on chain, allocating the occurrence
+    /// (record format 2, section 5, `completed`): the hold leaves the account and the fee coin's
+    /// house pays the network fee. A call repeating the live completion answers its record.
+    ///
+    /// # Errors
+    ///
+    /// Refused, writing nothing, when another completion is live (a repeat needs its fields;
+    /// another attempt is a `paid_twice`), from a state other than `sending` or `in_flight`, for
+    /// an attempt that is not a prepared send or bump with this txid and network fee, or one a
+    /// live paid-twice record names; any other failure stops the writer.
+    pub async fn completed(
+        &mut self,
+        id: u64,
+        landing: Landing,
+        now: UtcMicros,
+    ) -> Result<Position, WriterError> {
+        self.custody_call(now, |book, tx| book.complete(tx, id, landing))
+            .await
+    }
+
+    /// Writes `withdrawal_paid_twice` for a second attempt final after the live completion
+    /// (record format 2, section 5, `paid_twice`): the amount leaves the account again, into
+    /// debt if need be, and the house pays the network fee. A call repeating the attempt's live
+    /// paid-twice record answers it.
+    ///
+    /// # Errors
+    ///
+    /// Refused, writing nothing, for the attempt holding the live completion or with no live
+    /// completion of another attempt, other fields while its paid-twice record is live, an
+    /// attempt that is not a prepared send or bump with this txid and network fee, or an amount
+    /// other than the withdrawal's; any other failure stops the writer.
+    pub async fn paid_twice(
+        &mut self,
+        id: u64,
+        landing: Landing,
+        amount: u128,
+        now: UtcMicros,
+    ) -> Result<Position, WriterError> {
+        self.custody_call(now, |book, tx| book.pay_twice(tx, id, landing, amount))
+            .await
+    }
+
+    /// Writes `withdrawal_reopened` for a live completion whose block left the chain (record
+    /// format 2, section 5, `reopened`), with the reversal and completion of another attempt's
+    /// live paid-twice record when there is one. A call whose key a reopening holds answers it.
+    ///
+    /// # Errors
+    ///
+    /// Refused, writing nothing, for no live completion of that attempt and occurrence; any
+    /// other failure stops the writer.
+    pub async fn reopened(
+        &mut self,
+        id: u64,
+        attempt: u64,
+        occurrence: u64,
+        now: UtcMicros,
+    ) -> Result<Position, WriterError> {
+        self.custody_call(now, |book, tx| book.reopen(tx, id, attempt, occurrence))
+            .await
+    }
+
+    /// Writes `withdrawal_paid_twice_reversed` for a live paid-twice record whose block left the
+    /// chain (record format 2, section 5, `paid_twice_reversed`). A call whose key a reversal
+    /// holds answers it.
+    ///
+    /// # Errors
+    ///
+    /// Refused, writing nothing, for no paid-twice record of that attempt and occurrence; any
+    /// other failure stops the writer.
+    pub async fn paid_twice_reversed(
+        &mut self,
+        id: u64,
+        attempt: u64,
+        occurrence: u64,
+        now: UtcMicros,
+    ) -> Result<Position, WriterError> {
+        self.custody_call(now, |book, tx| book.unpay(tx, id, attempt, occurrence))
             .await
     }
 
