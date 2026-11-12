@@ -11,6 +11,7 @@ use crate::error::WriterError;
 use crate::ledgers::Landing;
 use crate::snapshot;
 use crate::writer::{RULE_VERSION, Request};
+use fbx_journal::RULE_VERSION_2;
 
 /// Rebuilds the writer from the journal by writing it again.
 ///
@@ -54,7 +55,12 @@ pub(crate) async fn replay(
             "the journal does not start with its launch",
         ));
     };
-    if rule_version != RULE_VERSION {
+    let expected = if custody.is_some() {
+        RULE_VERSION_2
+    } else {
+        RULE_VERSION
+    };
+    if rule_version != expected {
         return Err(WriterError::replay(
             first.position,
             format!("rule version {rule_version}"),
@@ -73,7 +79,7 @@ pub(crate) async fn replay(
     same(records, 0, &[launch, listed])?;
     let mut book = Book::new();
     if let Some(terms) = custody {
-        book.start_custody(terms.clone())
+        book.start_custody(terms.clone(), true, first.position)
             .map_err(|e| WriterError::replay(first.position, e))?;
     }
     book.launched(first.time);
@@ -193,7 +199,7 @@ fn start_again(book: &mut Book, chain: &Chain, r: &Record) -> Result<Tx, WriterE
         Body::FormatUpgrade {
             parent, custody, ..
         } => {
-            book.start_custody(custody.clone())
+            book.start_custody(custody.clone(), false, r.position)
                 .map_err(|e| WriterError::replay(r.position, e))?;
             (
                 *parent,

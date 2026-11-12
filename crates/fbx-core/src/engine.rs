@@ -25,17 +25,29 @@ pub struct EngineConfig {
     pub max_open_per_account: usize,
     /// The fee an aggressive fill pays, in micro-USDT; passive fills pay nothing (rule 7).
     pub taker_fee: u128,
+    /// The largest order size (record format 2, section 9, `max_lots`).
+    pub max_lots: Lots,
+    /// The lowest limit price (`min_price`).
+    pub min_price: Price,
+    /// The highest limit price (`max_price`).
+    pub max_price: Price,
+    /// The largest order value, price times size, in micro-USDT (`max_value`).
+    pub max_value: u128,
 }
 
 impl EngineConfig {
-    /// Spec 1's settings: a 10% collar, 200 open orders per account and a 0.004 USDT taker
-    /// fee (rule version 1).
+    /// Spec 1's settings, rule version 1: a 10% collar, 200 open orders per account, a 0.004
+    /// USDT taker fee, orders up to 1,000 BTC, and no price range or value limit.
     #[must_use]
     pub const fn spec1() -> Self {
         Self {
             collar: Collar::TEN_PERCENT,
             max_open_per_account: 200,
             taker_fee: 4_000,
+            max_lots: Order::MAX_LOTS,
+            min_price: Price::new(0),
+            max_price: Price::new(u64::MAX),
+            max_value: u128::MAX,
         }
     }
 }
@@ -73,8 +85,13 @@ pub enum Reject {
     NoReference,
     /// The price is outside the collar around the reference (rule 3).
     Collar,
-    /// The size is above 1,000 BTC.
+    /// The size is above the largest order allowed: 1,000 BTC under rule version 1, the
+    /// market's `max_lots` under rule version 2.
     TooLarge,
+    /// The limit price is outside the market's price range (rule version 2).
+    PriceRange,
+    /// The order's value, price times size, is above the market's `max_value` (rule version 2).
+    ValueTooLarge,
     /// The size is zero.
     ZeroSize,
     /// The balance does not cover the reserve (rule 6).
@@ -115,7 +132,9 @@ impl fmt::Display for Reject {
         f.write_str(match self {
             Self::NoReference => "no reference price",
             Self::Collar => "price outside the collar",
-            Self::TooLarge => "size above 1,000 BTC",
+            Self::TooLarge => "size above the largest order",
+            Self::PriceRange => "price outside the market's range",
+            Self::ValueTooLarge => "order value above the market's limit",
             Self::ZeroSize => "size is zero",
             Self::Funds => "insufficient funds",
             Self::SelfTrade => "would cross the account's own order",
@@ -629,7 +648,7 @@ impl Engine {
         let reply = if self.draining() {
             Reply::Rejected(Reject::OutcomePending)
         } else {
-            match self.check_and_open(&place, at, reference) {
+            match self.check_and_open(&place, at, reference, false) {
                 Ok(order) => Reply::Accepted { order },
                 Err(reject) => Reply::Rejected(reject),
             }
@@ -1058,6 +1077,19 @@ impl Engine {
         self.sealed.is_none() && !self.queued.is_empty()
     }
 
+    /// The settings in force.
+    #[must_use]
+    pub const fn config(&self) -> EngineConfig {
+        self.config
+    }
+
+    /// Puts `config` in force for every later request; open orders stay as they are (record
+    /// format 2, section 9: a batch opened under new market limits checks its orders against
+    /// them).
+    pub const fn set_config(&mut self, config: EngineConfig) {
+        self.config = config;
+    }
+
     /// The rotation state (rule 11).
     #[must_use]
     pub const fn rotation(&self) -> &Rotation {
@@ -1083,6 +1115,7 @@ impl Engine {
         place: &Place,
         at: Seq,
         reference: Option<Price>,
+        replacing: bool,
     ) -> Result<OrderId, Reject> {
         if self.frozen.contains(&place.account) {
             return Err(Reject::Frozen);
@@ -1090,8 +1123,14 @@ impl Engine {
         if place.lots.get() == 0 {
             return Err(Reject::ZeroSize);
         }
-        if place.lots > Order::MAX_LOTS {
+        if place.lots > self.config.max_lots {
             return Err(Reject::TooLarge);
+        }
+        if place.price < self.config.min_price || place.price > self.config.max_price {
+            return Err(Reject::PriceRange);
+        }
+        if cost(place.price, place.lots).is_none_or(|v| v > self.config.max_value) {
+            return Err(Reject::ValueTooLarge);
         }
         let reference = reference.ok_or(Reject::NoReference)?;
         if outside_collar(place.side, place.price, reference, self.config.collar)? {
@@ -1108,7 +1147,7 @@ impl Engine {
                 return Err(Reject::SelfTrade);
             }
         }
-        if open >= self.config.max_open_per_account {
+        if !replacing && open >= self.config.max_open_per_account {
             return Err(Reject::TooManyOpen);
         }
         let fee = match place.side {
@@ -1220,7 +1259,7 @@ impl Engine {
             lots,
             tif: l.open.tif,
         };
-        match self.check_and_open(&place, at, reference) {
+        match self.check_and_open(&place, at, reference, true) {
             Ok(new) => {
                 self.gone
                     .insert(order, (l.account, Gone::Cancelled, l.open.batch));

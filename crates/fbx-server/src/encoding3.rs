@@ -107,6 +107,8 @@ impl Named for Reject {
             Self::OutcomePending => "outcome_pending",
             Self::Frozen => "frozen",
             Self::FaucetEmpty => "faucet_empty",
+            Self::PriceRange => "price_range",
+            Self::ValueTooLarge => "value_too_large",
         }
     }
 }
@@ -623,6 +625,8 @@ impl Object {
             recovered_at: wire.recovered_at.map(UtcMicros::new),
             launched_at: wire.launched_at.map(UtcMicros::new),
             ledgers: None,
+            open_version: RULE_VERSION,
+            markets_at: None,
         };
         (head, book)
     }

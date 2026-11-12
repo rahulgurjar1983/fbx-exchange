@@ -15,7 +15,9 @@ mod walk;
 
 pub use chain::Chain;
 pub use commitment::{BOOK_BYTES, Commitment, SEAL_TAG, SealedOrder, SealedState};
-pub use custody::{AssetLimits, Custody, FORMAT_2_RAILS, Limits, OperatorKey, Rail, hard_maximum};
+pub use custody::{
+    AssetLimits, Custody, FORMAT_2_RAILS, Limits, MarketLimits, OperatorKey, Rail, hard_maximum,
+};
 pub use custody_kinds::{
     AMOUNT_BOUND, AdjustReason, AttemptKind, Block, BroadcastResult, CustodyBalance, CustodyEvent,
     Feed, FinalOut, Identity, Ledger, OperatorSignature, ProofAttempt, QuarantineReason,
@@ -26,7 +28,8 @@ pub use hash::{Checkpoint, RecordHash};
 pub use kinds::{Asset, BOOK, Credit, RecordedOutcome, SNAPSHOT_FORMATS, reject_name};
 pub use position::{Generation, Position, UtcMicros};
 pub use record::{
-    Body, MAX_JSON_INT, RECORD_FORMAT, Record, RecordFormat, SkipReason, format_1_listing,
+    Body, MAX_JSON_INT, RECORD_FORMAT, RULE_VERSION_2, Record, RecordFormat, SkipReason,
+    format_1_listing, listing,
 };
 pub use segment::{Segment, SegmentKey};
 pub use walk::{Stop, Walk, walk, walk_from};

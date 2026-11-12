@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::commitment::Commitment;
-use crate::custody::{Custody, LimitWire, RailWire};
+use crate::custody::{Custody, LimitWire, MarketWire, RailWire};
 use crate::custody_kinds::{
     CustodyBalance, CustodyEvent, is_ledger, ledger_of, segment_confirmed_from_value,
     segment_confirmed_value,
@@ -311,6 +311,7 @@ struct LaunchWire {
 struct Launch2Wire {
     assets: Vec<AssetScale>,
     limits: BTreeMap<String, LimitWire>,
+    markets: BTreeMap<String, MarketWire>,
     operators: Vec<String>,
     rails: Vec<RailWire>,
     rule_version: u32,
@@ -322,6 +323,7 @@ struct UpgradeWire {
     assets: Vec<AssetScale>,
     from_format: u64,
     limits: BTreeMap<String, LimitWire>,
+    markets: BTreeMap<String, MarketWire>,
     operators: Vec<String>,
     parent_gen: String,
     parent_hash: String,
@@ -360,7 +362,22 @@ fn format_1_assets() -> Vec<AssetScale> {
     ]
 }
 
-/// The body of record format 1's one `book_listed` record (section 5), as its line carries it.
+/// The body of a journal's one `book_listed` record (record format 1, section 5): format 1's
+/// listing, with rule version 2 under record format 2 (section 9).
+#[must_use]
+pub fn listing(format: RecordFormat) -> Value {
+    let mut value = format_1_listing();
+    if format == RecordFormat::Two {
+        value["rule_version"] = RULE_VERSION_2.into();
+    }
+    value
+}
+
+/// The rule version of record format 2's batches (section 9): rule version 1 with its order
+/// limits read from the journal.
+pub const RULE_VERSION_2: u32 = 2;
+
+/// The listing of record format 1's book, `BTC-USDT` (record format 1, section 5).
 #[must_use]
 pub fn format_1_listing() -> Value {
     serde_json::json!({
@@ -458,8 +475,8 @@ impl Body {
         }
     }
 
-    fn to_value(&self) -> Result<Value, JournalError> {
-        let mut value = self.to_value_without_book()?;
+    fn to_value(&self, format: RecordFormat) -> Result<Value, JournalError> {
+        let mut value = self.to_value_without_book(format)?;
         if kinds::names_the_book(self.kind()) {
             value
                 .as_object_mut()
@@ -469,7 +486,7 @@ impl Body {
         Ok(value)
     }
 
-    fn to_value_without_book(&self) -> Result<Value, JournalError> {
+    fn to_value_without_book(&self, format: RecordFormat) -> Result<Value, JournalError> {
         if let Some(value) = kinds::to_value(self) {
             return Ok(value);
         }
@@ -485,10 +502,11 @@ impl Body {
                 rule_version,
                 custody: Some(custody),
             } => {
-                let (rails, operators, limits) = custody.to_wire();
+                let (rails, operators, limits, markets) = custody.to_wire();
                 to_value(&Launch2Wire {
                     assets: format_2_assets(),
                     limits,
+                    markets,
                     operators,
                     rails,
                     rule_version: *rule_version,
@@ -500,11 +518,12 @@ impl Body {
                 custody,
                 rule_version,
             } => {
-                let (rails, operators, limits) = custody.to_wire();
+                let (rails, operators, limits, markets) = custody.to_wire();
                 to_value(&UpgradeWire {
                     assets: format_2_assets(),
                     from_format: *from_format,
                     limits,
+                    markets,
                     operators,
                     parent_gen: format!("{:032x}", parent.position.generation().get()),
                     parent_hash: parent.hash.to_string(),
@@ -513,7 +532,7 @@ impl Body {
                     rule_version: *rule_version,
                 })
             }
-            Self::BookListed => Ok(format_1_listing()),
+            Self::BookListed => Ok(listing(format)),
             Self::ClockSample {
                 offset_ns,
                 error_ns,
@@ -588,7 +607,12 @@ impl Body {
         }
         Ok(Self::Launch {
             rule_version: w.rule_version,
-            custody: Some(Custody::from_wire(w.rails, &w.operators, &w.limits)?),
+            custody: Some(Custody::from_wire(
+                w.rails,
+                &w.operators,
+                &w.limits,
+                &w.markets,
+            )?),
         })
     }
 
@@ -606,7 +630,7 @@ impl Body {
                 w.parent_hash.parse()?,
             ),
             from_format: w.from_format,
-            custody: Custody::from_wire(w.rails, &w.operators, &w.limits)?,
+            custody: Custody::from_wire(w.rails, &w.operators, &w.limits, &w.markets)?,
             rule_version: w.rule_version,
         })
     }
@@ -644,9 +668,9 @@ impl Body {
         }
         Ok(match kind {
             "book_listed" => {
-                if value != format_1_listing() {
+                if value != listing(format) {
                     return Err(JournalError::new(
-                        "a listing other than record format 1's BTC-USDT",
+                        "a listing other than record format 1's BTC-USDT, with its launch's rule version",
                         value,
                     ));
                 }
@@ -760,7 +784,7 @@ impl Record {
         self.check_custody()?;
         let wire = RecordWire {
             account: self.account.map(|a| format!("{:032x}", a.get())),
-            body: self.body.to_value()?,
+            body: self.body.to_value(self.format)?,
             fmt: self.format.number(),
             generation: format!("{:032x}", self.position.generation().get()),
             kind: self.body.kind().to_owned(),
@@ -840,9 +864,22 @@ impl Record {
                     from_format,
                 ))
             }
-            (Body::FormatUpgrade { rule_version, .. }, _) if *rule_version != 1 => Err(
-                JournalError::new("an upgrade's rule version is not 1", rule_version),
-            ),
+            (Body::FormatUpgrade { rule_version, .. }, _) if *rule_version != RULE_VERSION_2 => {
+                Err(JournalError::new(
+                    "an upgrade's rule version is not 2 (record format 2, section 9)",
+                    rule_version,
+                ))
+            }
+            (
+                Body::Launch {
+                    rule_version,
+                    custody: Some(_),
+                },
+                _,
+            ) if *rule_version != RULE_VERSION_2 => Err(JournalError::new(
+                "a format-2 launch's rule version is not 2 (record format 2, section 9)",
+                rule_version,
+            )),
             _ => Ok(()),
         }
     }

@@ -16,4 +16,4 @@ pub use ledgers::{
     WithdrawalState, WithdrawalView,
 };
 pub use snapshot::FORMAT as SNAPSHOT_FORMAT;
-pub use writer::{AddressAsk, Handled, RULE_VERSION, Request, Writer};
+pub use writer::{AddressAsk, Handled, Markets, RULE_VERSION, Request, Writer};

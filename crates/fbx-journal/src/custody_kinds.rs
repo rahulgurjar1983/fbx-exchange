@@ -4,7 +4,7 @@ use fbx_core::engine::LOT_SATS;
 use num_bigint::BigUint;
 use serde_json::{Map, Value, json};
 
-use crate::custody::{FORMAT_2_RAILS, Limits, OperatorKey, is_address};
+use crate::custody::{FORMAT_2_RAILS, Limits, MarketLimits, OperatorKey, is_address};
 use crate::error::JournalError;
 use crate::hash::parse_hex32;
 use crate::kinds::{Asset, asset_id, decimal, fields, number, text};
@@ -727,6 +727,8 @@ impl CustodyEvent {
             })),
             Self::LimitsChanged { limits, nonce, .. } => Ok(json!({
                 "limits": serde_json::to_value(limits.to_wire())
+                    .map_err(|e| JournalError::new("cannot encode", e))?,
+                "markets": serde_json::to_value(limits.markets().to_wire())
                     .map_err(|e| JournalError::new("cannot encode", e))?,
                 "nonce": format!("{nonce:032x}"),
             })),
@@ -2096,11 +2098,15 @@ fn house_and_feeds(kind: &str, value: &Value) -> Result<CustodyEvent, JournalErr
             }
         }
         "limits_changed" => {
-            let f = fields(value, &["limits", "nonce", "operators"])?;
+            let f = fields(value, &["limits", "markets", "nonce", "operators"])?;
             let wire = serde_json::from_value(field(f, "limits")?.clone())
                 .map_err(|e| JournalError::new("a limits map of other fields", e))?;
+            let markets = serde_json::from_value(field(f, "markets")?.clone())
+                .map_err(|e| JournalError::new("a markets map of other fields", e))?;
             CustodyEvent::LimitsChanged {
-                limits: Box::new(Limits::from_wire(&wire)?),
+                limits: Box::new(
+                    Limits::from_wire(&wire)?.with_markets(MarketLimits::from_wire(&markets)?),
+                ),
                 nonce: parse_hex128(text(f, "nonce")?)?,
                 operators: signers(f)?,
             }

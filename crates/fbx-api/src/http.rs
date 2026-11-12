@@ -14,8 +14,8 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use fbx_core::engine::{EngineConfig, Place, QueuedRequest, Reply, TimeInForce};
 use fbx_core::{AccountId, Lots, OrderId, Price, Side};
-use fbx_journal::{MAX_JSON_INT, Position, reject_name};
-use fbx_server::{Handled, Request, Writer};
+use fbx_journal::{MAX_JSON_INT, MarketLimits, Position, reject_name};
+use fbx_server::{Handled, Markets, Request, Writer};
 use hmac::Mac;
 use ipnet::IpNet;
 use serde_json::{Value, json};
@@ -187,6 +187,7 @@ type Replier = oneshot::Sender<Result<Answer, Fail>>;
 enum Read {
     Balance,
     Open,
+    Markets,
 }
 
 enum Command {
@@ -441,6 +442,13 @@ async fn run<C: Clock, F: Feed>(
                             let _ = reply.send(Err(Fail::Refused(refusal)));
                         }
                     },
+                    Command::Read {
+                        read: Read::Markets,
+                        account,
+                        reply,
+                    } => {
+                        let _ = reply.send(Ok(read_answer(service.writer(), account, &Read::Markets)));
+                    }
                     Command::Read { reply, .. } if service.outage() => {
                         let _ = reply.send(Err(Fail::Refused(Refusal::RecordsUnavailable)));
                     }
@@ -564,6 +572,16 @@ fn read_answer(writer: &Writer, account: AccountId, read: &Read) -> Answer {
                 "fee_reserved": fee.to_string(),
             })
         }
+        Read::Markets => {
+            let markets = writer.markets();
+            return Answer {
+                status: StatusCode::OK,
+                body: markets_json(&markets),
+                watermark: markets
+                    .at
+                    .unwrap_or_else(|| Position::new(writer.head().generation(), 0)),
+            };
+        }
         Read::Open => json!({
             "orders": open.iter().map(|o| json!({
                 "id": id_number(o.id),
@@ -583,6 +601,46 @@ fn read_answer(writer: &Writer, account: AccountId, read: &Read) -> Answer {
         body,
         watermark: writer.head(),
     }
+}
+
+/// `units` of a 10^-`scale` unit as a decimal string with no trailing zeros, so each value has
+/// one form.
+fn decimal(units: u128, scale: usize) -> String {
+    let digits = format!("{units:0>width$}", width = scale.saturating_add(1));
+    let (whole, fraction) = digits.split_at(digits.len().saturating_sub(scale));
+    let fraction = fraction.trim_end_matches('0');
+    if fraction.is_empty() {
+        whole.to_owned()
+    } else {
+        format!("{whole}.{fraction}")
+    }
+}
+
+/// Market limits in CCXT's market `limits` keys, with exact decimal strings (record format 2,
+/// section 9): sizes in BTC (a lot is 0.0001 BTC), prices and values in USDT (a tick is 0.01
+/// USDT, a value counts micro-USDT).
+fn ccxt_limits(markets: Option<&MarketLimits>) -> Value {
+    let max_lots = markets.map_or(fbx_core::Order::MAX_LOTS.get(), |m| m.max_lots);
+    json!({
+        "amount": {"max": decimal(u128::from(max_lots), 4), "min": "0.0001"},
+        "cost": {"max": markets.map(|m| decimal(m.max_value, 6)), "min": null},
+        "leverage": {"max": null, "min": null},
+        "price": {
+            "max": markets.map(|m| decimal(u128::from(m.max_price), 2)),
+            "min": markets.map(|m| decimal(u128::from(m.min_price), 2)),
+        },
+    })
+}
+
+fn markets_json(markets: &Markets) -> Value {
+    let in_force = markets.in_force.as_ref();
+    json!({
+        "max_lots": in_force.map_or(fbx_core::Order::MAX_LOTS.get(), |m| m.max_lots),
+        "limits": ccxt_limits(in_force),
+        "max_open_orders": in_force.map_or(EngineConfig::spec1().max_open_per_account, |m| usize::try_from(m.max_open).unwrap_or(usize::MAX)),
+        "limits_next": markets.next.as_ref().map(|m| ccxt_limits(Some(m))),
+        "max_open_orders_next": markets.next.map(|m| m.max_open),
+    })
 }
 
 fn queued_json(at: u64, request: QueuedRequest) -> Value {
@@ -712,6 +770,21 @@ fn position_json(p: Option<Position>, generation: &str) -> Value {
 impl AppState {
     fn acknowledged(&self) -> Option<Position> {
         *self.acknowledged.borrow()
+    }
+
+    /// Waits, up to the answer wait, until the archive has acknowledged `at` (spec 1 part 2,
+    /// item 1); sequence number 0 needs nothing. Sequence numbers continue across generations,
+    /// so they order positions.
+    async fn acknowledged_to(&self, at: Position) -> Result<(), ApiError> {
+        if at.seq() == 0 {
+            return Ok(());
+        }
+        let mut acknowledged = self.acknowledged.clone();
+        let reached = acknowledged.wait_for(|p| p.is_some_and(|p| p.seq() >= at.seq()));
+        match tokio::time::timeout(ANSWER_WAIT, reached).await {
+            Ok(Ok(_)) => Ok(()),
+            _ => Err(Fail::Refused(Refusal::RecordsUnavailable).into()),
+        }
     }
 
     fn error(&self, e: ApiError) -> Response {
@@ -1339,24 +1412,51 @@ async fn markets(State(st): Shared) -> Response {
     if let Err(e) = st.gate() {
         return st.error(e);
     }
+    let read = st
+        .send(
+            |reply| Command::Read {
+                account: AccountId::new(0),
+                read: Read::Markets,
+                reply,
+            },
+            Fail::Refused(Refusal::RecordsUnavailable),
+        )
+        .await;
+    let mut answer = match read {
+        Ok(a) => a,
+        Err(r) => return st.error(r.into()),
+    };
+    if let Err(e) = st.acknowledged_to(answer.watermark).await {
+        return st.error(e);
+    }
     let listing = fbx_journal::format_1_listing();
-    let body = json!({
-        "book_listed": {
-            "book": listing["book"],
-            "tick": listing["tick"],
-            "lot": listing["lot"],
-            "max_lots": listing["max_lots"],
-        },
-        "market": "BTC/USDT",
-        "tick": "0.01",
-        "lot": "0.0001",
-        "seal_interval_ms": st.seal_interval_ms,
-        "taker_fee_micros": u64::try_from(EngineConfig::spec1().taker_fee).unwrap_or(u64::MAX),
-        "max_lots": fbx_core::Order::MAX_LOTS.get(),
-        "watermark": position_json(st.acknowledged(), &st.generation),
-        "generation": st.generation,
-    });
-    (StatusCode::OK, Json(body)).into_response()
+    if let Value::Object(map) = &mut answer.body {
+        map.extend([
+            (
+                "book_listed".to_owned(),
+                json!({
+                    "book": listing["book"],
+                    "tick": listing["tick"],
+                    "lot": listing["lot"],
+                    "max_lots": listing["max_lots"],
+                }),
+            ),
+            ("market".to_owned(), json!("BTC/USDT")),
+            ("tick".to_owned(), json!("0.01")),
+            ("lot".to_owned(), json!("0.0001")),
+            ("seal_interval_ms".to_owned(), json!(st.seal_interval_ms)),
+            (
+                "taker_fee_micros".to_owned(),
+                json!(u64::try_from(EngineConfig::spec1().taker_fee).unwrap_or(u64::MAX)),
+            ),
+            (
+                "watermark".to_owned(),
+                position_json(st.acknowledged(), &st.generation),
+            ),
+            ("generation".to_owned(), json!(st.generation)),
+        ]);
+    }
+    (answer.status, Json(answer.body)).into_response()
 }
 
 async fn read(st: &AppState, account: AccountId, read: Read) -> Response {
