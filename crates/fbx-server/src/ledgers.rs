@@ -2173,18 +2173,18 @@ impl Ledgers {
         Ok(event)
     }
 
-    /// Checks a journaled `reconciliation` on replay, which holds no pair (section 4): its cut is
-    /// at or after the asset's last reconciliation and before the record at `seq`, its `owed` is
-    /// `owed_at`, the sum replay kept at the cut, and its equation and entries hold.
+    /// Checks a journaled `reconciliation` on replay, which holds no pair (section 4): `owed_at`
+    /// is the sum replay kept at the cut, which it keeps only at a transaction's last record
+    /// already replayed, from the later of the asset's last reconciliation and the newest
+    /// snapshot on, so `None` refuses every cut section 4 refuses; `owed` must be that sum, and
+    /// the equation and entries must hold.
     pub(crate) fn reconciliation_check(
         &self,
         event: &CustodyEvent,
         owed_at: Option<i128>,
-        seq: u64,
     ) -> Result<Asset, WriterError> {
         let CustodyEvent::Reconciliation {
             asset,
-            cut,
             difference: written,
             holdings,
             owed,
@@ -2192,25 +2192,14 @@ impl Ledgers {
             final_unjournaled_in,
             final_unjournaled_out,
             foreign,
+            ..
         } = event
         else {
             return Err(WriterError::unexpected("not a reconciliation"));
         };
-        if cut.seq() >= seq {
-            return Err(WriterError::refused("a cut at or after its reconciliation"));
-        }
-        if self
-            .reconciled
-            .get(asset)
-            .is_some_and(|r| cut.seq() < r.at.seq())
-        {
-            return Err(WriterError::refused(
-                "a cut before the asset's last reconciliation",
-            ));
-        }
         let Some(sum) = owed_at else {
             return Err(WriterError::refused(
-                "a cut replay holds no sum at: before the newest snapshot or record format 2, or off the chain",
+                "a cut replay holds no sum at: not a transaction's last record from the later of the asset's last reconciliation and the newest snapshot on, before this record, on the chain",
             ));
         };
         if signed(*owed)? != sum {
@@ -2289,8 +2278,11 @@ impl Ledgers {
     }
 }
 
-/// `holdings` + the outs - the ins - `owed`: a reconciliation's difference (section 4). An amount
-/// past 2^126, or a sum past what a signed amount holds, is refused.
+/// `holdings` + the outs - the ins - `owed`: a reconciliation's difference (section 4). Each term
+/// is at most 2^126, and a positive term is added while the running total is not above 0 and a
+/// negative one taken off while it is, so the total stays within 2^127 while terms of both signs
+/// remain; past that, an overflow means the difference itself is out of range. An amount past
+/// 2^126, or such a difference, is refused.
 fn difference(reading: &ChainReading, owed: u128) -> Result<i128, WriterError> {
     let past = || WriterError::refused("a reconciliation amount past 2^126");
     let amount = |n: u128| {
@@ -2299,15 +2291,30 @@ fn difference(reading: &ChainReading, owed: u128) -> Result<i128, WriterError> {
             .flatten()
             .ok_or_else(past)
     };
-    let mut total = amount(reading.holdings)?;
+    let mut plus = vec![amount(reading.holdings)?];
     for out in &reading.final_unjournaled_out {
-        total = total.checked_add(amount(out.amount)?).ok_or_else(past)?;
+        plus.push(amount(out.amount)?);
     }
+    let mut minus = vec![amount(owed)?];
     for identity in &reading.final_unjournaled_in {
-        let n = units(identity).ok_or_else(past)?;
-        total = total.checked_sub(amount(n)?).ok_or_else(past)?;
+        minus.push(amount(units(identity).ok_or_else(past)?)?);
     }
-    total.checked_sub(amount(owed)?).ok_or_else(past)
+    let mut total: i128 = 0;
+    loop {
+        total = match (total > 0, plus.last(), minus.last()) {
+            (false, Some(p), _) | (true, Some(p), None) => {
+                let p = *p;
+                plus.pop();
+                total.checked_add(p).ok_or_else(past)?
+            }
+            (_, _, Some(m)) => {
+                let m = *m;
+                minus.pop();
+                total.checked_sub(m).ok_or_else(past)?
+            }
+            (_, None, None) => return Ok(total),
+        };
+    }
 }
 
 #[cfg(test)]

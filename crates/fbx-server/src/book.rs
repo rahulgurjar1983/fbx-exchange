@@ -108,7 +108,7 @@ impl Tx {
         }
     }
 
-    pub(crate) fn next(&self) -> Result<u64, WriterError> {
+    fn next(&self) -> Result<u64, WriterError> {
         self.chain
             .head()
             .position
@@ -522,9 +522,7 @@ impl Book {
             .and_then(|s| s.get(&cut.seq()))
             .filter(|(generation, _)| *generation == cut.generation())
             .map(|(_, sum)| *sum);
-        let asset = self
-            .custody()?
-            .reconciliation_check(event, owed_at, tx.next()?)?;
+        let asset = self.custody()?.reconciliation_check(event, owed_at)?;
         self.write_reconciliation(tx, asset, event.clone())
             .map(|_| ())
     }
