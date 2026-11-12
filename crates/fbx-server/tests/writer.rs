@@ -13,12 +13,14 @@ use fbx_core::engine::{BTC_FAUCET_SATS, Place, Reject, Reply, TimeInForce, USDT_
 use fbx_core::{AccountId, Lots, OrderId, Price, Rotation, Side};
 use fbx_io::{JournalDb, SegmentStore, install};
 use fbx_journal::{
-    AdjustReason, Asset, AssetLimits, Block, Body, Chain, Checkpoint, Custody, CustodyBalance,
-    CustodyEvent, Generation, Identity, Ledger, Limits, OperatorKey, OperatorSignature, Position,
-    Rail, Record, RecordFormat, SealedState, SkipReason, SuspenseReason, UtcMicros, ledger_id,
-    walk,
+    AdjustReason, Asset, AssetLimits, AttemptKind, Block, Body, BroadcastResult, Chain, Checkpoint,
+    Custody, CustodyBalance, CustodyEvent, Generation, Identity, Ledger, Limits, OperatorKey,
+    OperatorSignature, Position, Rail, Record, RecordFormat, SealedState, SkipReason,
+    SuspenseReason, UtcMicros, ledger_id, walk,
 };
-use fbx_server::{AddressAsk, Request, Resume, SNAPSHOT_FORMAT, Writer, WriterError};
+use fbx_server::{
+    AddressAsk, AttemptView, Request, Resume, SNAPSHOT_FORMAT, WithdrawalState, Writer, WriterError,
+};
 use fbx_test_db::Dropped;
 use rand::Rng;
 use tokio_postgres::{Client, NoTls};
@@ -5464,4 +5466,345 @@ async fn removing_a_credited_out_entry_into_debt_takes_its_full_amount_out_of_n_
         "N is 3,000,000: the removal took its amount out once"
     );
     restarted(&w, writer).await;
+}
+
+fn attempt(id: u64, attempt: u64, kind: AttemptKind, byte: u8) -> CustodyEvent {
+    CustodyEvent::WithdrawalPrepared {
+        id,
+        attempt,
+        kind,
+        change: Some(1),
+        expiry: None,
+        network_fee: 1_410,
+        tx: vec![byte; 40],
+        txid: [byte; 32],
+    }
+}
+
+async fn prepare(w: &mut Writer, event: CustodyEvent) -> Result<Position, WriterError> {
+    w.prepared(event, UtcMicros::new(T0 + 4_000)).await
+}
+
+async fn broadcast(
+    w: &mut Writer,
+    id: u64,
+    attempt: u64,
+    result: BroadcastResult,
+) -> Result<Position, WriterError> {
+    let reason = (result == BroadcastResult::Refused).then(|| "fee too low".to_owned());
+    w.broadcast(id, attempt, result, reason, UtcMicros::new(T0 + 4_000))
+        .await
+}
+
+async fn send(w: &mut Writer, id: u64, attempt: u64, byte: u8) -> Result<Position, WriterError> {
+    w.sent(id, attempt, [byte; 32], UtcMicros::new(T0 + 4_000))
+        .await
+}
+
+fn refused<T: std::fmt::Debug>(name: &str, result: Result<T, WriterError>) {
+    let e = result.expect_err(name);
+    assert!(e.is_refused(), "{name}: {e:?}");
+}
+
+/// Every step section 4 refuses before a requested withdrawal's first attempt.
+async fn refuse_steps_before_an_attempt(writer: &mut Writer, id: u64) {
+    for (name, event) in [
+        (
+            "a bump from requested",
+            attempt(id, 1, AttemptKind::Bump, 1),
+        ),
+        (
+            "a cancel from requested",
+            attempt(id, 1, AttemptKind::Cancel, 1),
+        ),
+        (
+            "attempt 2 before attempt 1",
+            attempt(id, 2, AttemptKind::Send, 1),
+        ),
+        (
+            "no such withdrawal",
+            attempt(id + 99, 1, AttemptKind::Send, 1),
+        ),
+    ] {
+        refused(name, prepare(writer, event).await);
+    }
+    refused(
+        "a broadcast before its attempt is prepared",
+        broadcast(writer, id, 1, BroadcastResult::Broadcast).await,
+    );
+    refused(
+        "a sent naming an unprepared attempt",
+        send(writer, id, 1, 1).await,
+    );
+}
+
+#[tokio::test]
+async fn an_attempt_is_prepared_broadcast_and_sent_and_a_restart_shows_it_in_watch() {
+    let w = world().await;
+    let mut writer = funded_writer(&w, 50_000).await;
+    let id = withdraw(&mut writer, A, 30_000, 1, T0 + 3_000)
+        .await
+        .expect("a request")
+        .seq();
+    let listed = writer.withdrawals(BTC_RAIL);
+    assert_eq!(listed.len(), 1);
+    assert_eq!(
+        (listed[0].id, listed[0].state, listed[0].may_prepare),
+        (id, WithdrawalState::Requested, true)
+    );
+    assert_eq!(
+        (
+            listed[0].account,
+            listed[0].to.as_str(),
+            listed[0].amount,
+            listed[0].fee
+        ),
+        (A, TO, 30_000, 0),
+        "the request's fields, for a first attempt"
+    );
+    assert!(listed[0].attempts.is_empty());
+    refuse_steps_before_an_attempt(&mut writer, id).await;
+    let count = writer.records().await.expect("records").len();
+    let first = prepare(&mut writer, attempt(id, 1, AttemptKind::Send, 1))
+        .await
+        .expect("the first attempt");
+    let records = writer.records().await.expect("records");
+    assert_eq!(
+        new_records(&records, count),
+        vec![(Some(A), Body::Custody(attempt(id, 1, AttemptKind::Send, 1)))],
+        "the attempt alone, under the withdrawal's account, moving no money"
+    );
+    assert_eq!(
+        prepare(&mut writer, attempt(id, 1, AttemptKind::Send, 1))
+            .await
+            .expect("a repeat"),
+        first,
+        "a repeat answers the first record"
+    );
+    refused(
+        "a cancel of a withdrawal no longer requested",
+        cancel(&mut writer, A, id).await,
+    );
+    for _ in 0..3 {
+        broadcast(&mut writer, id, 1, BroadcastResult::Broadcast)
+            .await
+            .expect("every broadcast is journaled");
+    }
+    let sent = send(&mut writer, id, 1, 1).await.expect("in flight");
+    let count = writer.records().await.expect("records").len();
+    assert_eq!(
+        send(&mut writer, id, 1, 1).await.expect("a repeat"),
+        sent,
+        "a repeated sent answers the first record"
+    );
+    assert_eq!(writer.records().await.expect("records").len(), count);
+    let writer = restarted(&w, writer).await;
+    let watched = writer.watch(BTC_RAIL);
+    assert_eq!(watched.len(), 1);
+    assert_eq!(
+        (watched[0].id, watched[0].state),
+        (id, WithdrawalState::InFlight)
+    );
+    assert_eq!(
+        watched[0].attempts,
+        vec![AttemptView {
+            attempt: 1,
+            kind: AttemptKind::Send,
+            tx: vec![1; 40],
+            txid: [1; 32],
+            network_fee: 1_410,
+            change: Some(1),
+            expiry: None,
+            sent: true,
+            broadcasts: vec![(BroadcastResult::Broadcast, None); 3],
+        }],
+        "the restart rebuilt the attempt from the journal"
+    );
+    assert!(writer.withdrawals(BTC_RAIL)[0].may_prepare, "in flight");
+}
+
+#[tokio::test]
+async fn sending_takes_a_new_attempt_only_after_a_refused_broadcast() {
+    let w = world().await;
+    let mut writer = funded_writer(&w, 100_000).await;
+    let mut ids = Vec::new();
+    for client_id in 1..=4 {
+        let id = withdraw(&mut writer, A, 20_000, client_id, T0 + 3_000)
+            .await
+            .expect("a request")
+            .seq();
+        prepare(&mut writer, attempt(id, 1, AttemptKind::Send, 1))
+            .await
+            .expect("attempt 1");
+        ids.push(id);
+    }
+    broadcast(&mut writer, ids[0], 1, BroadcastResult::Refused)
+        .await
+        .expect("refused");
+    broadcast(&mut writer, ids[1], 1, BroadcastResult::Broadcast)
+        .await
+        .expect("broadcast");
+    broadcast(&mut writer, ids[2], 1, BroadcastResult::Unknown)
+        .await
+        .expect("unknown");
+    broadcast(&mut writer, ids[3], 1, BroadcastResult::Refused)
+        .await
+        .expect("refused");
+    broadcast(&mut writer, ids[3], 1, BroadcastResult::Unknown)
+        .await
+        .expect("then unknown");
+    let listed = writer.withdrawals(BTC_RAIL);
+    let may: Vec<bool> = ids
+        .iter()
+        .map(|id| {
+            listed
+                .iter()
+                .find(|v| v.id == *id)
+                .expect("listed")
+                .may_prepare
+        })
+        .collect();
+    assert_eq!(may, vec![true, false, false, false]);
+    prepare(&mut writer, attempt(ids[0], 2, AttemptKind::Send, 2))
+        .await
+        .expect("sending is no trap after a refused broadcast");
+    for (name, id) in [
+        ("after a broadcast", ids[1]),
+        ("after an unknown", ids[2]),
+        ("after refused then unknown", ids[3]),
+    ] {
+        refused(
+            name,
+            prepare(&mut writer, attempt(id, 2, AttemptKind::Bump, 2)).await,
+        );
+    }
+    refused(
+        "a sent for attempt 1 while 2 is the newest unsent",
+        send(&mut writer, ids[0], 1, 1).await,
+    );
+    refused(
+        "a sent whose txid is not its attempt's",
+        send(&mut writer, ids[0], 2, 9).await,
+    );
+    send(&mut writer, ids[0], 2, 2)
+        .await
+        .expect("the newest prepared attempt");
+    prepare(&mut writer, attempt(ids[0], 3, AttemptKind::Bump, 3))
+        .await
+        .expect("in flight takes any kind");
+    restarted(&w, writer).await;
+}
+
+#[tokio::test]
+async fn a_forged_attempt_record_is_refused_on_replay_at_its_own_record() {
+    for name in [
+        "a bump prepared from requested",
+        "a broadcast of an unprepared attempt",
+        "a second withdrawal_sent of one attempt",
+    ] {
+        let w = world().await;
+        let mut writer = funded_writer(&w, 50_000).await;
+        let id = withdraw(&mut writer, A, 30_000, 1, T0 + 3_000)
+            .await
+            .expect("a request")
+            .seq();
+        let forged = match name {
+            "a bump prepared from requested" => attempt(id, 1, AttemptKind::Bump, 1),
+            "a broadcast of an unprepared attempt" => CustodyEvent::WithdrawalBroadcast {
+                id,
+                attempt: 1,
+                result: BroadcastResult::Broadcast,
+                reason: None,
+            },
+            _ => {
+                prepare(&mut writer, attempt(id, 1, AttemptKind::Send, 1))
+                    .await
+                    .expect("attempt 1");
+                send(&mut writer, id, 1, 1).await.expect("sent");
+                CustodyEvent::WithdrawalSent {
+                    id,
+                    attempt: 1,
+                    txid: [1; 32],
+                }
+            }
+        };
+        let head = writer.head();
+        drop(writer);
+        tokio::time::sleep(PAST_LEASE).await;
+        w.forge_in(RecordFormat::Two, vec![(Some(A), Body::Custody(forged))])
+            .await;
+        tokio::time::sleep(PAST_LEASE).await;
+        let refused = w
+            .start_format_2_with("b", signed_custody(deposit_rails()))
+            .await
+            .expect_err(name);
+        let at = Position::new(head.generation(), head.seq() + 1);
+        assert!(
+            refused.is_replay() && refused.to_string().starts_with(&format!("replay at {at}:")),
+            "{name}: {refused}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn withdrawals_lists_a_rails_open_withdrawals_by_id_and_no_others() {
+    let w = world().await;
+    let mut writer = funded_writer(&w, 100_000).await;
+    let now = UtcMicros::new(T0 + 3_000);
+    writer.request_address(A, USDT_RAIL).expect("asked");
+    writer
+        .address(A, USDT_RAIL, USDT_ADDRESS_A.to_owned(), now)
+        .await
+        .expect("bound");
+    credit(&mut writer, USDT_RAIL, usdt(5_000_000, 7), block(301))
+        .await
+        .expect("USDT");
+    let mut ids = Vec::new();
+    for client_id in 1..=3 {
+        ids.push(
+            withdraw(&mut writer, A, 20_000, client_id, T0 + 3_000)
+                .await
+                .expect("a request")
+                .seq(),
+        );
+    }
+    let other_rail = writer
+        .request_withdrawal(A, USDT_RAIL, USDT_TO.to_owned(), 1_000_000, 4, now)
+        .await
+        .expect("a USDT request")
+        .seq();
+    cancel(&mut writer, A, ids[0]).await.expect("cancelled");
+    prepare(&mut writer, attempt(ids[2], 1, AttemptKind::Send, 1))
+        .await
+        .expect("an attempt with no broadcast yet");
+    let listed: Vec<(u64, WithdrawalState, bool)> = writer
+        .withdrawals(BTC_RAIL)
+        .iter()
+        .map(|v| (v.id, v.state, v.may_prepare))
+        .collect();
+    assert_eq!(
+        listed,
+        vec![
+            (ids[1], WithdrawalState::Requested, true),
+            (ids[2], WithdrawalState::Sending, false),
+        ],
+        "by id, no cancelled one and none of another rail; no new attempt before a broadcast"
+    );
+    assert_eq!(
+        writer
+            .withdrawals(USDT_RAIL)
+            .iter()
+            .map(|v| v.id)
+            .collect::<Vec<_>>(),
+        vec![other_rail]
+    );
+    assert_eq!(
+        writer
+            .watch(BTC_RAIL)
+            .iter()
+            .map(|v| v.id)
+            .collect::<Vec<_>>(),
+        vec![ids[2]],
+        "watch holds the attempted withdrawal alone"
+    );
 }

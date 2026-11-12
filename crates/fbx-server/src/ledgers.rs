@@ -3,8 +3,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use fbx_core::AccountId;
 use fbx_core::engine::Engine;
 use fbx_journal::{
-    AdjustReason, Asset, Block, Credit, Custody, CustodyEvent, Identity, Limits, MAX_JSON_INT,
-    Position, QuarantineReason, Rail, SuspenseReason, UtcMicros, ledger_of,
+    AdjustReason, Asset, AttemptKind, Block, BroadcastResult, Credit, Custody, CustodyEvent,
+    Identity, Limits, MAX_JSON_INT, Position, QuarantineReason, Rail, SuspenseReason, UtcMicros,
+    ledger_of,
 };
 
 use crate::error::WriterError;
@@ -58,12 +59,16 @@ pub(crate) struct Ledgers {
 
 /// A journaled withdrawal and where its state machine stands (record format 2, section 4, "The
 /// withdrawal state machine").
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Withdrawal {
     account: AccountId,
+    rail: String,
     asset: Asset,
+    to: String,
+    amount: u128,
     held: u128,
     state: State,
+    attempts: BTreeMap<u64, Attempt>,
 }
 
 /// A withdrawal's state.
@@ -72,6 +77,89 @@ enum State {
     Requested,
     /// Cancelled by the record at this position.
     Cancelled(Position),
+    Sending,
+    InFlight,
+}
+
+/// A journaled attempt: its `withdrawal_prepared` and what followed it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Attempt {
+    kind: AttemptKind,
+    tx: Vec<u8>,
+    txid: [u8; 32],
+    network_fee: u128,
+    change: Option<u64>,
+    expiry: Option<UtcMicros>,
+    prepared: Position,
+    sent: Option<Position>,
+    broadcasts: Vec<(BroadcastResult, Option<String>)>,
+}
+
+/// Where a withdrawal's state machine stands, as the custody service reads it (record format 2,
+/// section 5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WithdrawalState {
+    /// Requested, with no attempt yet.
+    Requested,
+    /// Cancelled before any attempt.
+    Cancelled,
+    /// An attempt prepared and not yet sent.
+    Sending,
+    /// An attempt sent.
+    InFlight,
+}
+
+/// A journaled withdrawal with its attempts (record format 2, section 5, `withdrawals` and
+/// `watch`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WithdrawalView {
+    /// The `withdrawal_requested` record's sequence number.
+    pub id: u64,
+    /// The account that asked.
+    pub account: AccountId,
+    /// Where to.
+    pub to: String,
+    /// How much, in the asset's smallest unit.
+    pub amount: u128,
+    /// The exchange's fee: 0 under record format 2.
+    pub fee: u128,
+    /// Its state.
+    pub state: WithdrawalState,
+    /// Whether section 4's state machine takes a new attempt now.
+    pub may_prepare: bool,
+    /// Its journaled attempts, by attempt rising.
+    pub attempts: Vec<AttemptView>,
+}
+
+/// A journaled attempt, as the custody service needs it to relock and re-broadcast (3a-2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttemptView {
+    /// The attempt, from 1.
+    pub attempt: u64,
+    /// What it does.
+    pub kind: AttemptKind,
+    /// The signed transaction.
+    pub tx: Vec<u8>,
+    /// Its id.
+    pub txid: [u8; 32],
+    /// The network fee, in the rail's fee coin.
+    pub network_fee: u128,
+    /// Core's change output index.
+    pub change: Option<u64>,
+    /// When it can no longer be mined, if the network has such a time.
+    pub expiry: Option<UtcMicros>,
+    /// Whether a `withdrawal_sent` names it.
+    pub sent: bool,
+    /// Every broadcast's result and reason, in journal order.
+    pub broadcasts: Vec<(BroadcastResult, Option<String>)>,
+}
+
+/// What a write of a keyed withdrawal record must do: nothing new (a repeat of the journaled
+/// record), or write it under this account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Step {
+    Repeat(Position),
+    New(AccountId),
 }
 
 /// What a cancel must write: nothing new (a repeat of the journaled cancel), or a cancel that
@@ -80,6 +168,52 @@ enum State {
 pub(crate) enum Cancel {
     Repeat(Position),
     New(Asset, u128),
+}
+
+/// Whether section 4's state machine takes a new attempt of `w` now.
+fn may_prepare(w: &Withdrawal) -> bool {
+    match w.state {
+        State::Requested | State::InFlight => true,
+        State::Sending => w
+            .attempts
+            .values()
+            .next_back()
+            .and_then(|a| a.broadcasts.last())
+            .is_some_and(|(result, _)| *result == BroadcastResult::Refused),
+        State::Cancelled(_) => false,
+    }
+}
+
+fn view(id: u64, w: &Withdrawal) -> WithdrawalView {
+    WithdrawalView {
+        id,
+        account: w.account,
+        to: w.to.clone(),
+        amount: w.amount,
+        fee: w.held.saturating_sub(w.amount),
+        state: match w.state {
+            State::Requested => WithdrawalState::Requested,
+            State::Cancelled(_) => WithdrawalState::Cancelled,
+            State::Sending => WithdrawalState::Sending,
+            State::InFlight => WithdrawalState::InFlight,
+        },
+        may_prepare: may_prepare(w),
+        attempts: w
+            .attempts
+            .iter()
+            .map(|(n, a)| AttemptView {
+                attempt: *n,
+                kind: a.kind,
+                tx: a.tx.clone(),
+                txid: a.txid,
+                network_fee: a.network_fee,
+                change: a.change,
+                expiry: a.expiry,
+                sent: a.sent.is_some(),
+                broadcasts: a.broadcasts.clone(),
+            })
+            .collect(),
+    }
 }
 
 /// A day's sum as of `day`: the sum kept if it is that day's, else 0.
@@ -665,12 +799,22 @@ impl Ledgers {
     pub(crate) fn requested(
         &mut self,
         account: AccountId,
-        asset: Asset,
-        amount: u128,
-        client_id: u64,
+        event: &CustodyEvent,
         day: u64,
         position: Position,
     ) -> Result<(), WriterError> {
+        let CustodyEvent::WithdrawalRequested {
+            rail,
+            to,
+            amount,
+            client_id,
+            ..
+        } = event
+        else {
+            return Err(WriterError::unexpected("not a withdrawal_requested"));
+        };
+        let (amount, client_id) = (*amount, *client_id);
+        let asset = rail_asset(rail).ok_or_else(|| WriterError::unexpected("an unknown asset"))?;
         for sum in [
             self.daily.entry((account, asset)).or_insert((day, 0)),
             self.exchange_daily.entry(asset).or_insert((day, 0)),
@@ -692,9 +836,13 @@ impl Ledgers {
             position.seq(),
             Withdrawal {
                 account,
+                rail: rail.clone(),
                 asset,
+                to: to.clone(),
+                amount,
                 held: amount,
                 state: State::Requested,
+                attempts: BTreeMap::new(),
             },
         );
         Ok(())
@@ -712,7 +860,181 @@ impl Ledgers {
         match w.state {
             State::Requested => Ok(Cancel::New(w.asset, w.held)),
             State::Cancelled(first) => Ok(Cancel::Repeat(first)),
+            State::Sending | State::InFlight => Err(WriterError::refused(
+                "a cancel of a withdrawal no longer requested",
+            )),
         }
+    }
+
+    fn withdrawal(&self, id: u64) -> Result<&Withdrawal, WriterError> {
+        self.withdrawals
+            .get(&id)
+            .ok_or_else(|| WriterError::refused("no withdrawal with that id"))
+    }
+
+    fn withdrawal_mut(&mut self, id: u64) -> Result<&mut Withdrawal, WriterError> {
+        self.withdrawals
+            .get_mut(&id)
+            .ok_or_else(|| WriterError::unexpected("a step of no withdrawal"))
+    }
+
+    /// Checks a `withdrawal_prepared` of withdrawal `id` (section 4): one past its last attempt,
+    /// from `requested` only a `send` as attempt 1, from `in_flight` any kind, and from `sending`
+    /// only after the current attempt's newest broadcast was refused. A repeat of a journaled
+    /// (id, attempt) answers it. Changes nothing.
+    pub(crate) fn prepare_check(
+        &self,
+        id: u64,
+        attempt: u64,
+        kind: AttemptKind,
+    ) -> Result<Step, WriterError> {
+        let w = self.withdrawal(id)?;
+        if let Some(a) = w.attempts.get(&attempt) {
+            return Ok(Step::Repeat(a.prepared));
+        }
+        let newest = w.attempts.keys().next_back().copied().unwrap_or(0);
+        if attempt != newest.saturating_add(1) {
+            return Err(WriterError::refused(
+                "an attempt that is not one past the withdrawal's last",
+            ));
+        }
+        let allowed = match w.state {
+            State::Requested => kind == AttemptKind::Send,
+            State::Sending | State::InFlight => may_prepare(w),
+            State::Cancelled(_) => false,
+        };
+        if !allowed {
+            return Err(WriterError::refused(
+                "an attempt the withdrawal's state does not take",
+            ));
+        }
+        Ok(Step::New(w.account))
+    }
+
+    /// Books an attempt [`Self::prepare_check`] checked, journaled at `position`.
+    pub(crate) fn prepared(
+        &mut self,
+        event: &CustodyEvent,
+        position: Position,
+    ) -> Result<(), WriterError> {
+        let CustodyEvent::WithdrawalPrepared {
+            id,
+            attempt,
+            kind,
+            change,
+            expiry,
+            network_fee,
+            tx,
+            txid,
+        } = event
+        else {
+            return Err(WriterError::unexpected("not a withdrawal_prepared"));
+        };
+        let w = self.withdrawal_mut(*id)?;
+        w.attempts.insert(
+            *attempt,
+            Attempt {
+                kind: *kind,
+                tx: tx.clone(),
+                txid: *txid,
+                network_fee: *network_fee,
+                change: *change,
+                expiry: *expiry,
+                prepared: position,
+                sent: None,
+                broadcasts: Vec::new(),
+            },
+        );
+        w.state = State::Sending;
+        Ok(())
+    }
+
+    /// Checks a `withdrawal_sent` (section 4): from `sending`, naming the newest prepared attempt
+    /// not yet sent, with its `txid`. A repeat of a journaled (id, attempt) answers it. Changes
+    /// nothing.
+    pub(crate) fn sent_check(
+        &self,
+        id: u64,
+        attempt: u64,
+        txid: &[u8; 32],
+    ) -> Result<Step, WriterError> {
+        let w = self.withdrawal(id)?;
+        if let Some(first) = w.attempts.get(&attempt).and_then(|a| a.sent) {
+            return Ok(Step::Repeat(first));
+        }
+        let newest_unsent = w
+            .attempts
+            .iter()
+            .rev()
+            .find(|(_, a)| a.sent.is_none())
+            .map(|(n, _)| *n);
+        if w.state != State::Sending || newest_unsent != Some(attempt) {
+            return Err(WriterError::refused(
+                "a sent from sending naming the newest prepared attempt not yet sent",
+            ));
+        }
+        if w.attempts.get(&attempt).is_none_or(|a| a.txid != *txid) {
+            return Err(WriterError::refused(
+                "a sent whose txid is not its attempt's",
+            ));
+        }
+        Ok(Step::New(w.account))
+    }
+
+    /// Books a sent [`Self::sent_check`] checked, journaled at `position`.
+    pub(crate) fn sent(
+        &mut self,
+        id: u64,
+        attempt: u64,
+        position: Position,
+    ) -> Result<(), WriterError> {
+        let w = self.withdrawal_mut(id)?;
+        let a = w
+            .attempts
+            .get_mut(&attempt)
+            .ok_or_else(|| WriterError::unexpected("a sent of no attempt"))?;
+        a.sent = Some(position);
+        w.state = State::InFlight;
+        Ok(())
+    }
+
+    /// Checks a `withdrawal_broadcast` (section 4): after its attempt's `withdrawal_prepared`, in
+    /// any state. Returns the withdrawal's account; changes nothing.
+    pub(crate) fn broadcast_check(&self, id: u64, attempt: u64) -> Result<AccountId, WriterError> {
+        let w = self.withdrawal(id)?;
+        if !w.attempts.contains_key(&attempt) {
+            return Err(WriterError::refused(
+                "a broadcast before its attempt's withdrawal_prepared",
+            ));
+        }
+        Ok(w.account)
+    }
+
+    /// Books a broadcast [`Self::broadcast_check`] checked.
+    pub(crate) fn broadcast(
+        &mut self,
+        id: u64,
+        attempt: u64,
+        result: BroadcastResult,
+        reason: Option<String>,
+    ) -> Result<(), WriterError> {
+        self.withdrawal_mut(id)?
+            .attempts
+            .get_mut(&attempt)
+            .ok_or_else(|| WriterError::unexpected("a broadcast of no attempt"))?
+            .broadcasts
+            .push((result, reason));
+        Ok(())
+    }
+
+    /// Every withdrawal on the rail in one of `states`, by id, as the custody service reads it.
+    pub(crate) fn views(&self, rail: &str, states: &[WithdrawalState]) -> Vec<WithdrawalView> {
+        self.withdrawals
+            .iter()
+            .filter(|(_, w)| w.rail == rail)
+            .map(|(id, w)| view(*id, w))
+            .filter(|v| states.contains(&v.state))
+            .collect()
     }
 
     /// Books a cancel [`Self::cancel_check`] checked, journaled at `position`: the hold

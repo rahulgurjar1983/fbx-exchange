@@ -300,9 +300,11 @@ fn custody_again(
             .map(|_| ())
             .map_err(again)
         }
-        CustodyEvent::WithdrawalRequested { .. } | CustodyEvent::WithdrawalCancelled { .. } => {
-            withdrawal_again(book, tx, r, event)
-        }
+        CustodyEvent::WithdrawalRequested { .. }
+        | CustodyEvent::WithdrawalCancelled { .. }
+        | CustodyEvent::WithdrawalPrepared { .. }
+        | CustodyEvent::WithdrawalSent { .. }
+        | CustodyEvent::WithdrawalBroadcast { .. } => withdrawal_again(book, tx, r, event),
         other => Err(WriterError::replay(
             r.position,
             format!("no writer call yet makes {}", other_kind(other)),
@@ -343,6 +345,22 @@ fn withdrawal_again(
                 .map(|_| ())
                 .map_err(again)
         }
+        CustodyEvent::WithdrawalPrepared { .. } => {
+            book.prepare(tx, event).map(|_| ()).map_err(again)
+        }
+        CustodyEvent::WithdrawalSent { id, attempt, txid } => book
+            .send(tx, *id, *attempt, *txid)
+            .map(|_| ())
+            .map_err(again),
+        CustodyEvent::WithdrawalBroadcast {
+            id,
+            attempt,
+            result,
+            reason,
+        } => book
+            .broadcast(tx, *id, *attempt, *result, reason.clone())
+            .map(|_| ())
+            .map_err(again),
         _ => Err(WriterError::unexpected("not a withdrawal record")),
     }
 }
