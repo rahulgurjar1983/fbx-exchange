@@ -6,13 +6,13 @@ use fbx_core::engine::{
 };
 use fbx_core::{AccountId, BatchId, OrderId, Outcome, Price, Seq, Side, curves};
 use fbx_journal::{
-    Asset, BOOK, Block, Body, Chain, Commitment, Credit, Custody, CustodyBalance, CustodyEvent,
-    Identity, Ledger, OperatorKey, Position, Record, RecordFormat, RecordedOutcome, SealedOrder,
-    SealedState, SkipReason, UtcMicros, ledger_id, ledger_of,
+    Asset, BOOK, Block, Body, BroadcastResult, Chain, Commitment, Credit, Custody, CustodyBalance,
+    CustodyEvent, Identity, Ledger, OperatorKey, Position, Record, RecordFormat, RecordedOutcome,
+    SealedOrder, SealedState, SkipReason, UtcMicros, ledger_id, ledger_of,
 };
 
 use crate::error::WriterError;
-use crate::ledgers::{Cancel, Classified, Kind, Ledgers, rail_asset, units, utc_day};
+use crate::ledgers::{Cancel, Classified, Kind, Ledgers, Step, rail_asset, units, utc_day};
 use crate::writer::{RULE_VERSION, Request};
 
 /// The final answer to a request that waited for an outcome (spec 1 rule 4).
@@ -592,17 +592,15 @@ impl Book {
         let asset = self
             .custody()?
             .request_check(account, rail, amount, client_id, day, available)?;
+        let event = CustodyEvent::WithdrawalRequested {
+            rail: rail.to_owned(),
+            to: to.to_owned(),
+            amount,
+            fee: 0,
+            client_id,
+        };
         let position = tx
-            .push(
-                Some(account),
-                Body::Custody(CustodyEvent::WithdrawalRequested {
-                    rail: rail.to_owned(),
-                    to: to.to_owned(),
-                    amount,
-                    fee: 0,
-                    client_id,
-                }),
-            )
+            .push(Some(account), Body::Custody(event.clone()))
             .map_err(WriterError::refused)?;
         let before = self.funds([account]);
         let taken = match asset {
@@ -618,8 +616,92 @@ impl Book {
         self.ledgers
             .as_mut()
             .ok_or_else(|| WriterError::unexpected("no custody state"))?
-            .requested(account, asset, amount, client_id, day, position)?;
+            .requested(account, &event, day, position)?;
         self.balances(&before, tx, false)?;
+        Ok(position)
+    }
+
+    /// Writes `withdrawal_prepared`, an attempt of a withdrawal, under the withdrawal's account
+    /// (record format 2, section 4); a repeat of its (id, attempt) answers the first record and
+    /// writes nothing. No money moves. A refusal changes nothing.
+    pub(crate) fn prepare(
+        &mut self,
+        tx: &mut Tx,
+        event: &CustodyEvent,
+    ) -> Result<Position, WriterError> {
+        let CustodyEvent::WithdrawalPrepared {
+            id, attempt, kind, ..
+        } = event
+        else {
+            return Err(WriterError::refused("not a withdrawal_prepared"));
+        };
+        let account = match self.custody()?.prepare_check(*id, *attempt, *kind)? {
+            Step::Repeat(first) => return Ok(first),
+            Step::New(account) => account,
+        };
+        let position = tx
+            .push(Some(account), Body::Custody(event.clone()))
+            .map_err(WriterError::refused)?;
+        self.ledgers
+            .as_mut()
+            .ok_or_else(|| WriterError::unexpected("no custody state"))?
+            .prepared(event, position)?;
+        Ok(position)
+    }
+
+    /// Writes `withdrawal_sent` for the newest prepared attempt not yet sent (record format 2,
+    /// section 4); a repeat answers the first record and writes nothing. A refusal changes
+    /// nothing.
+    pub(crate) fn send(
+        &mut self,
+        tx: &mut Tx,
+        id: u64,
+        attempt: u64,
+        txid: [u8; 32],
+    ) -> Result<Position, WriterError> {
+        let account = match self.custody()?.sent_check(id, attempt, &txid)? {
+            Step::Repeat(first) => return Ok(first),
+            Step::New(account) => account,
+        };
+        let position = tx
+            .push(
+                Some(account),
+                Body::Custody(CustodyEvent::WithdrawalSent { id, attempt, txid }),
+            )
+            .map_err(WriterError::refused)?;
+        self.ledgers
+            .as_mut()
+            .ok_or_else(|| WriterError::unexpected("no custody state"))?
+            .sent(id, attempt, position)?;
+        Ok(position)
+    }
+
+    /// Writes `withdrawal_broadcast`, one record per broadcast of a prepared attempt (record
+    /// format 2, section 4). A refusal changes nothing.
+    pub(crate) fn broadcast(
+        &mut self,
+        tx: &mut Tx,
+        id: u64,
+        attempt: u64,
+        result: BroadcastResult,
+        reason: Option<String>,
+    ) -> Result<Position, WriterError> {
+        let account = self.custody()?.broadcast_check(id, attempt)?;
+        let position = tx
+            .push(
+                Some(account),
+                Body::Custody(CustodyEvent::WithdrawalBroadcast {
+                    id,
+                    attempt,
+                    result,
+                    reason: reason.clone(),
+                }),
+            )
+            .map_err(WriterError::refused)?;
+        self.ledgers
+            .as_mut()
+            .ok_or_else(|| WriterError::unexpected("no custody state"))?
+            .broadcast(id, attempt, result, reason)?;
         Ok(position)
     }
 

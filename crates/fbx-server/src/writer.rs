@@ -7,13 +7,13 @@ use fbx_core::engine::{Answer, Engine, Place};
 use fbx_core::{AccountId, Lots, OrderId, Price};
 use fbx_io::{Archiver, JournalDb, SegmentStore};
 use fbx_journal::{
-    Asset, Block, Body, Chain, Checkpoint, Custody, CustodyEvent, Generation, Identity,
-    MAX_JSON_INT, OperatorKey, Position, Record, RecordFormat, SkipReason, UtcMicros,
+    Asset, Block, Body, BroadcastResult, Chain, Checkpoint, Custody, CustodyEvent, Generation,
+    Identity, MAX_JSON_INT, OperatorKey, Position, Record, RecordFormat, SkipReason, UtcMicros,
 };
 
 use crate::book::{Book, Final, Resume, Settled, Tx};
 use crate::error::WriterError;
-use crate::ledgers::rail_asset;
+use crate::ledgers::{WithdrawalState, WithdrawalView, rail_asset};
 use crate::replay::{Lease, replay};
 use crate::snapshot;
 
@@ -884,6 +884,88 @@ impl Writer {
     ) -> Result<Position, WriterError> {
         self.custody_call(now, |book, tx| book.cancel_withdrawal(tx, account, id))
             .await
+    }
+
+    /// Writes `withdrawal_prepared`, a signed attempt of a withdrawal (record format 2, section 5,
+    /// `prepared`); a repeat of its (id, attempt) answers the first record and writes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Refused, writing nothing, for no such withdrawal, an attempt that is not one past its
+    /// last, or one its state does not take (section 4); any other failure stops the writer.
+    pub async fn prepared(
+        &mut self,
+        event: CustodyEvent,
+        now: UtcMicros,
+    ) -> Result<Position, WriterError> {
+        self.custody_call(now, |book, tx| book.prepare(tx, &event))
+            .await
+    }
+
+    /// Writes `withdrawal_broadcast`: what one broadcast of a prepared attempt returned (record
+    /// format 2, section 5, `broadcast`). Every broadcast is its own record.
+    ///
+    /// # Errors
+    ///
+    /// Refused, writing nothing, for an attempt never prepared, or a reason with any result but
+    /// `refused`; any other failure stops the writer.
+    pub async fn broadcast(
+        &mut self,
+        id: u64,
+        attempt: u64,
+        result: BroadcastResult,
+        reason: Option<String>,
+        now: UtcMicros,
+    ) -> Result<Position, WriterError> {
+        self.custody_call(now, |book, tx| {
+            book.broadcast(tx, id, attempt, result, reason)
+        })
+        .await
+    }
+
+    /// Writes `withdrawal_sent`, marking the newest prepared attempt the one in flight (record
+    /// format 2, section 5, `sent`); a repeat answers the first record and writes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Refused, writing nothing, unless the withdrawal is `sending` and `attempt` is its newest
+    /// prepared attempt not yet sent, with that `txid`; any other failure stops the writer.
+    pub async fn sent(
+        &mut self,
+        id: u64,
+        attempt: u64,
+        txid: [u8; 32],
+        now: UtcMicros,
+    ) -> Result<Position, WriterError> {
+        self.custody_call(now, |book, tx| book.send(tx, id, attempt, txid))
+            .await
+    }
+
+    /// Every withdrawal on the rail that is `requested`, `sending` or `in_flight`, by id, with
+    /// its request, its attempts and whether a new attempt may be prepared (record format 2,
+    /// section 5, `withdrawals`).
+    #[must_use]
+    pub fn withdrawals(&self, rail: &str) -> Vec<WithdrawalView> {
+        self.book.ledgers.as_ref().map_or_else(Vec::new, |l| {
+            l.views(
+                rail,
+                &[
+                    WithdrawalState::Requested,
+                    WithdrawalState::Sending,
+                    WithdrawalState::InFlight,
+                ],
+            )
+        })
+    }
+
+    /// Every withdrawal on the rail that is `sending` or `in_flight`, by id, with every journaled
+    /// attempt, so the custody service can relock and re-broadcast (record format 2, section 5,
+    /// `watch`; its dispositions and completions come with step 5c).
+    #[must_use]
+    pub fn watch(&self, rail: &str) -> Vec<WithdrawalView> {
+        self.book.ledgers.as_ref().map_or_else(Vec::new, |l| {
+            l.views(rail, &[WithdrawalState::Sending, WithdrawalState::InFlight])
+        })
     }
 
     /// Writes `deposit_removed` for a transfer whose block left the chain, reversing its live
