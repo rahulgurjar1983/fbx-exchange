@@ -123,7 +123,7 @@ fn the_writer_builds_the_upgrade_and_the_format_2_launch_as_published() {
     let (mut chain, launch) = Chain::launch_format_2(
         generation_of(&k[0].line),
         time_of(&k[0].line),
-        1,
+        2,
         custody_of(&k[0].line),
     )
     .expect("a format-2 launch");
@@ -743,7 +743,7 @@ fn forged_upgrade(parent: Checkpoint, generation: Generation, custody: Custody) 
             parent,
             from_format: 1,
             custody,
-            rule_version: 1,
+            rule_version: 2,
         },
     }
 }

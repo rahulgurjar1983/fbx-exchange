@@ -1488,7 +1488,7 @@ fn a_lowered_limit_leaves_resting_orders_a_cut_passes_and_a_replacement_is_check
     let funds = w.engine.funds(A);
     let before = w.engine.open_orders(A);
     for (price, lots, why) in [
-        (10_000_000, 101, Reject::TooLarge),
+        (10_000_001, 101, Reject::TooLarge),
         (10_500_001, 1, Reject::PriceRange),
         (10_000_001, 100, Reject::ValueTooLarge),
     ] {

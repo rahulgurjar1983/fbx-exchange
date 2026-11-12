@@ -344,7 +344,7 @@ fn scalar_breaches() -> Vec<(&'static str, String)> {
         ),
         ("a client_id of -1", set(27, "/body/client_id", json!(-1))),
         (
-            "a withdrawal fee other than "0"",
+            "a withdrawal fee other than \"0\"",
             set(27, "/body/fee", json!("1")),
         ),
         (
@@ -452,15 +452,15 @@ fn enum_and_text_breaches() -> Vec<(&'static str, String)> {
 fn signed_and_balance_breaches() -> Vec<(&'static str, String)> {
     vec![
         (
-            "a signed decimal "-0"",
+            "a signed decimal \"-0\"",
             set(68, "/body/difference", json!("-0")),
         ),
         (
-            "a signed decimal "+1"",
+            "a signed decimal \"+1\"",
             set(4, "/body/amount", json!("+1")),
         ),
         (
-            "a signed decimal "-01"",
+            "a signed decimal \"-01\"",
             set(10, "/body/available", json!("-01")),
         ),
         (
