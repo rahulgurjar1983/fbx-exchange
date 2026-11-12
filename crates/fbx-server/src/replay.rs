@@ -300,10 +300,50 @@ fn custody_again(
             .map(|_| ())
             .map_err(again)
         }
+        CustodyEvent::WithdrawalRequested { .. } | CustodyEvent::WithdrawalCancelled { .. } => {
+            withdrawal_again(book, tx, r, event)
+        }
         other => Err(WriterError::replay(
             r.position,
             format!("no writer call yet makes {}", other_kind(other)),
         )),
+    }
+}
+
+/// Writes a withdrawal record again through the writer's call for it; a second record of a
+/// key, which the call answers with the first and so writes nothing for, is refused as a record
+/// the writer did not write.
+fn withdrawal_again(
+    book: &mut Book,
+    tx: &mut Tx,
+    r: &Record,
+    event: &CustodyEvent,
+) -> Result<(), WriterError> {
+    let again = |e: WriterError| WriterError::replay(r.position, e);
+    match event {
+        CustodyEvent::WithdrawalRequested {
+            rail,
+            to,
+            amount,
+            client_id,
+            ..
+        } => {
+            let account = r.account.ok_or_else(|| {
+                WriterError::replay(r.position, "a withdrawal_requested of no account")
+            })?;
+            book.request_withdrawal(tx, account, rail, to, *amount, *client_id)
+                .map(|_| ())
+                .map_err(again)
+        }
+        CustodyEvent::WithdrawalCancelled { id } => {
+            let account = r.account.ok_or_else(|| {
+                WriterError::replay(r.position, "a withdrawal_cancelled of no account")
+            })?;
+            book.cancel_withdrawal(tx, account, *id)
+                .map(|_| ())
+                .map_err(again)
+        }
+        _ => Err(WriterError::unexpected("not a withdrawal record")),
     }
 }
 

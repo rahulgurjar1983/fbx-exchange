@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use fbx_core::AccountId;
 use fbx_core::engine::Engine;
 use fbx_journal::{
-    AdjustReason, Asset, Block, Credit, Custody, CustodyEvent, Identity, Limits, Position,
-    QuarantineReason, Rail, SuspenseReason, ledger_of,
+    AdjustReason, Asset, Block, Credit, Custody, CustodyEvent, Identity, Limits, MAX_JSON_INT,
+    Position, QuarantineReason, Rail, SuspenseReason, UtcMicros, ledger_of,
 };
 
 use crate::error::WriterError;
@@ -48,6 +48,41 @@ pub(crate) struct Ledgers {
     debt: BTreeMap<(AccountId, Asset), u128>,
     removals: HashMap<(Identity, u64), Position>,
     credits_out: HashMap<(Identity, u64), Position>,
+    held: BTreeMap<(AccountId, Asset), u128>,
+    withdrawals: BTreeMap<u64, Withdrawal>,
+    client_ids: BTreeMap<(AccountId, u64), Position>,
+    daily: BTreeMap<(AccountId, Asset, u64), u128>,
+}
+
+/// A journaled withdrawal and where its state machine stands (record format 2, section 4, "The
+/// withdrawal state machine").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Withdrawal {
+    account: AccountId,
+    asset: Asset,
+    held: u128,
+    state: State,
+}
+
+/// A withdrawal's state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum State {
+    Requested,
+    /// Cancelled by the record at this position.
+    Cancelled(Position),
+}
+
+/// What a cancel must write: nothing new (a repeat of the journaled cancel), or a cancel that
+/// returns this hold of this asset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Cancel {
+    Repeat(Position),
+    New(Asset, u128),
+}
+
+/// The UTC day of a record's time: the day a withdrawal request counts toward.
+pub(crate) const fn utc_day(time: UtcMicros) -> u64 {
+    time.get() / 86_400_000_000
 }
 
 /// Who an address on a network belongs to.
@@ -174,6 +209,10 @@ impl Ledgers {
             debt: BTreeMap::new(),
             removals: HashMap::new(),
             credits_out: HashMap::new(),
+            held: BTreeMap::new(),
+            withdrawals: BTreeMap::new(),
+            client_ids: BTreeMap::new(),
+            daily: BTreeMap::new(),
         })
     }
 
@@ -277,8 +316,8 @@ impl Ledgers {
         self.limits.get(asset).ceiling
     }
 
-    /// Checks section 4's equation for every asset: U + S + H + F = B + I - O + J. No
-    /// withdrawal is journaled yet, so O is 0.
+    /// Checks section 4's equation for every asset: U + S + H + F = B + I - O + J. A hold
+    /// stays in U, and no withdrawal completes yet, so O is 0.
     pub(crate) fn conserved(&self, fees: u128) -> Result<(), WriterError> {
         let of = |map: &BTreeMap<Asset, i128>, asset| map.get(&asset).copied().unwrap_or(0);
         for asset in ASSETS {
@@ -500,6 +539,131 @@ impl Ledgers {
         }
         if let Some(d) = self.dispositions.get_mut(identity) {
             d.live = false;
+        }
+        Ok(())
+    }
+
+    /// What `account` holds for its withdrawals in `asset` (section 3, "Holds").
+    pub(crate) fn held(&self, account: AccountId, asset: Asset) -> u128 {
+        self.held.get(&(account, asset)).copied().unwrap_or(0)
+    }
+
+    /// The `withdrawal_requested` already journaled for the account's `client_id`, if any: a
+    /// repeat answers it and writes nothing.
+    pub(crate) fn requested_at(&self, account: AccountId, client_id: u64) -> Option<Position> {
+        self.client_ids.get(&(account, client_id)).copied()
+    }
+
+    /// Checks a withdrawal request of `amount` on the rail made on UTC `day` by an account
+    /// whose free funds in the rail's asset are `available` (section 4): a `client_id` the
+    /// journal can hold, the journal's rail of a user asset, an account that owes nothing, an
+    /// amount from the rail's minimum to `available`, and the day's sum of the account's
+    /// requests, cancelled ones included, within the asset's `day` in force; and its completion
+    /// keeping G within [`ADMIT`] (section 3, "Gross flow"). Returns the asset; changes nothing.
+    pub(crate) fn request_check(
+        &self,
+        account: AccountId,
+        rail: &str,
+        amount: u128,
+        client_id: u64,
+        day: u64,
+        available: u128,
+    ) -> Result<Asset, WriterError> {
+        if client_id > MAX_JSON_INT {
+            return Err(WriterError::refused("a client_id past 2^53 - 1"));
+        }
+        let minimum = self.rail(rail)?.minimum;
+        let Some(asset @ (Asset::Btc | Asset::Usdt)) = rail_asset(rail) else {
+            return Err(WriterError::refused(
+                "a gas asset is never withdrawn by an account",
+            ));
+        };
+        if self.owes(account) {
+            return Err(WriterError::refused("frozen: the account owes a debt"));
+        }
+        if amount < minimum {
+            return Err(WriterError::refused("below the rail's minimum"));
+        }
+        if amount > available {
+            return Err(WriterError::refused("above the account's available"));
+        }
+        self.admit(asset, amount)?;
+        let limit = self.limits.get(asset).day.unwrap_or(0);
+        let sum = self
+            .daily
+            .get(&(account, asset, day))
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(amount);
+        if sum > limit {
+            return Err(WriterError::refused(
+                "past the account's withdrawals of the asset for the UTC day",
+            ));
+        }
+        Ok(asset)
+    }
+
+    /// Books a request [`Self::request_check`] checked, journaled at `position`: its id is the
+    /// position's sequence number, `amount` is held and counts toward the day.
+    pub(crate) fn requested(
+        &mut self,
+        account: AccountId,
+        asset: Asset,
+        amount: u128,
+        client_id: u64,
+        day: u64,
+        position: Position,
+    ) -> Result<(), WriterError> {
+        let sum = self.daily.entry((account, asset, day)).or_insert(0);
+        *sum = sum
+            .checked_add(amount)
+            .ok_or_else(|| WriterError::unexpected("a day's sum out of range"))?;
+        let held = self.held.entry((account, asset)).or_insert(0);
+        *held = held
+            .checked_add(amount)
+            .ok_or_else(|| WriterError::unexpected("a hold out of range"))?;
+        self.client_ids.insert((account, client_id), position);
+        self.withdrawals.insert(
+            position.seq(),
+            Withdrawal {
+                account,
+                asset,
+                held: amount,
+                state: State::Requested,
+            },
+        );
+        Ok(())
+    }
+
+    /// Checks a cancel by `account` of withdrawal `id` (section 4): the account's own
+    /// withdrawal, still `requested`, or already cancelled, which a repeat answers. Changes
+    /// nothing.
+    pub(crate) fn cancel_check(&self, account: AccountId, id: u64) -> Result<Cancel, WriterError> {
+        let w = self
+            .withdrawals
+            .get(&id)
+            .filter(|w| w.account == account)
+            .ok_or_else(|| WriterError::refused("no withdrawal of the account with that id"))?;
+        match w.state {
+            State::Requested => Ok(Cancel::New(w.asset, w.held)),
+            State::Cancelled(first) => Ok(Cancel::Repeat(first)),
+        }
+    }
+
+    /// Books a cancel [`Self::cancel_check`] checked, journaled at `position`: the hold
+    /// returns.
+    pub(crate) fn cancelled(&mut self, id: u64, position: Position) -> Result<(), WriterError> {
+        let w = self
+            .withdrawals
+            .get_mut(&id)
+            .ok_or_else(|| WriterError::unexpected("a cancel of no withdrawal"))?;
+        w.state = State::Cancelled(position);
+        let held = self.held.entry((w.account, w.asset)).or_insert(0);
+        *held = held
+            .checked_sub(w.held)
+            .ok_or_else(|| WriterError::unexpected("a hold below zero"))?;
+        if *held == 0 {
+            self.held.remove(&(w.account, w.asset));
         }
         Ok(())
     }
@@ -921,6 +1085,37 @@ mod tests {
             Some(fbx_journal::QuarantineReason::OverFlow)
         );
         assert!(ledgers.admit(Asset::Btc, 11).is_err(), "a loss of 11 too");
+    }
+
+    #[test]
+    fn a_withdrawal_request_that_would_take_the_gross_flow_past_2_125_is_refused() {
+        let mut engine = Engine::new(EngineConfig::spec1());
+        let account = AccountId::new(7);
+        engine
+            .open_account(account, fbx_core::Seq::new(1))
+            .expect("open");
+        let rail = "BTC/bitcoin-regtest";
+        let terms = Custody::new(
+            vec![Rail {
+                id: rail.to_owned(),
+                minimum: 10_000,
+                token: None,
+            }],
+            [
+                OperatorKey::from_bytes([1; 32]),
+                OperatorKey::from_bytes([3; 32]),
+            ],
+        )
+        .expect("terms");
+        let mut ledgers = Ledgers::start(terms, &engine).expect("start");
+        ledgers.flow.insert(Asset::Btc, ADMIT - 10_000);
+        ledgers
+            .request_check(account, rail, 10_000, 1, 0, 20_000)
+            .expect("a completion would take G exactly to 2^125");
+        let refused = ledgers
+            .request_check(account, rail, 10_001, 1, 0, 20_000)
+            .expect_err("a completion would take G past 2^125");
+        assert!(refused.is_refused(), "{refused:?}");
     }
 
     #[test]
