@@ -576,6 +576,12 @@ class Replay:
             over_flow = not over_ceiling and self.flow[asset] + amount > ADMIT
             if kind == "deposit_quarantined" and asset != asset_of(rail):
                 checks["a quarantined wrong_asset paid a deposit address of its rail (section 4)"] = owner is not None and owner[1] == rail
+            elif kind == "deposit_quarantined":
+                house_here = (rail, to, asset) in self.house_addresses
+                house_elsewhere = any(network_of(r) == network and a == to for r, a, _ in self.house_addresses)
+                checks["a quarantined transfer paid an address its rail takes: its own deposit or house address, or one nobody holds (section 4, the classification order)"] = (
+                    house_here or (owner is not None and owner[1] == rail) or (owner is None and not house_elsewhere)
+                )
             if kind == "deposit_quarantined":
                 checks["a quarantine's reason holds: over_ceiling above its asset's ceiling, else over_flow past the gross-flow cap (section 3)"] = (body["reason"] == "over_ceiling" and over_ceiling) or (body["reason"] == "over_flow" and over_flow)
             else:

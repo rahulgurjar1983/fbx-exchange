@@ -522,11 +522,13 @@ def limits_consistent(state):
             need(day is None, f"limits: {asset_id} is a gas asset with a day")
             need(exchange_day is None and net is None, f"limits: {asset_id} is a gas asset with an exchange_day or a net")
     c = state["custody"]
-    for asset_id, kept in c["exchange_daily"]:
+    kept = dict(c["exchange_daily"])
+    need(set(kept) == {a for _, a, _ in c["daily"]}, f"exchange_daily: {sorted(kept)} is not exactly the assets with a daily entry")
+    for asset_id, entry in kept.items():
         days = [d for _, a, d in c["daily"] if a == asset_id]
-        need(all(d["day"] <= kept["day"] for d in days), f"exchange_daily: {asset_id}'s day {kept['day']} is before an account's daily day")
-        same = sum(d["amount"] for d in days if d["day"] == kept["day"])
-        need(kept["amount"] >= same, f"exchange_daily: {asset_id}'s {kept['amount']} is below the accounts' daily sum {same} of its day")
+        latest = max(d["day"] for d in days)
+        same = sum(d["amount"] for d in days if d["day"] == latest)
+        need(entry == {"day": latest, "amount": same}, f"exchange_daily: {asset_id}'s {entry} is not the accounts' latest day {latest} and its sum {same}")
 
 
 def proof(v):
