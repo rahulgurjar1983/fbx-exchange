@@ -741,7 +741,7 @@ class Replay:
 
     def settle(self, checks, w, account, sign, amount_from, nf):
         asset, coin = asset_of(w.rail), fee_coin(w.rail)
-        self.net[asset] -= sign * w.amount
+        self.net[asset] -= sign * amount_from
         self.outflow[asset] += sign * amount_from
         self.outflow[coin] += sign * nf
         self.flowed(checks, asset, amount_from, False)
