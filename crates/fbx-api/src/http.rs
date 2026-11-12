@@ -147,6 +147,7 @@ struct AppState {
     cause: Arc<Mutex<Option<String>>>,
     commands: mpsc::Sender<Command>,
     acknowledged: watch::Receiver<Option<Position>>,
+    markets: watch::Receiver<Markets>,
     gate: watch::Receiver<Gate>,
     beat: watch::Receiver<(Duration, Duration)>,
     mono: Mono,
@@ -187,7 +188,6 @@ type Replier = oneshot::Sender<Result<Answer, Fail>>;
 enum Read {
     Balance,
     Open,
-    Markets,
 }
 
 enum Command {
@@ -254,6 +254,7 @@ impl App {
         let (ack_tx, acknowledged) =
             watch::channel(service.writer().acknowledged().map(|c| c.position));
         let (gate_tx, gate) = watch::channel(gate_of(&service));
+        let (markets_tx, markets) = watch::channel(service.writer().markets());
         let (beat_tx, beat) = watch::channel((
             mono(),
             mono().saturating_add(service.writer().lease_remaining()),
@@ -265,6 +266,7 @@ impl App {
             ack_tx,
             gate_tx,
             (beat_tx, Arc::clone(&mono)),
+            markets_tx,
             Arc::clone(&cause),
         ));
         Ok(Self {
@@ -272,6 +274,7 @@ impl App {
                 cause,
                 commands,
                 acknowledged,
+                markets,
                 gate,
                 beat,
                 mono,
@@ -418,6 +421,7 @@ async fn run<C: Clock, F: Feed>(
     acked: watch::Sender<Option<Position>>,
     gate: watch::Sender<Gate>,
     (beat, mono): (watch::Sender<(Duration, Duration)>, Mono),
+    markets: watch::Sender<Markets>,
     cause: Arc<Mutex<Option<String>>>,
 ) {
     let mut tick = tokio::time::interval(TICK);
@@ -442,13 +446,6 @@ async fn run<C: Clock, F: Feed>(
                             let _ = reply.send(Err(Fail::Refused(refusal)));
                         }
                     },
-                    Command::Read {
-                        read: Read::Markets,
-                        account,
-                        reply,
-                    } => {
-                        let _ = reply.send(Ok(read_answer(service.writer(), account, &Read::Markets)));
-                    }
                     Command::Read { reply, .. } if service.outage() => {
                         let _ = reply.send(Err(Fail::Refused(Refusal::RecordsUnavailable)));
                     }
@@ -466,6 +463,12 @@ async fn run<C: Clock, F: Feed>(
         }
         let now = mono();
         beat.send_replace((now, now.saturating_add(service.writer().lease_remaining())));
+        let latest = service.writer().markets();
+        markets.send_if_modified(|m| {
+            let changed = *m != latest;
+            *m = latest;
+            changed
+        });
         stopped = stopped || service.writer().is_stopped();
         if stopped {
             for (reply, _, _) in pending.drain(..) {
@@ -571,16 +574,6 @@ fn read_answer(writer: &Writer, account: AccountId, read: &Read) -> Answer {
                 "btc_reserved": f.btc_reserved.to_string(),
                 "fee_reserved": fee.to_string(),
             })
-        }
-        Read::Markets => {
-            let markets = writer.markets();
-            return Answer {
-                status: StatusCode::OK,
-                body: markets_json(&markets),
-                watermark: markets
-                    .at
-                    .unwrap_or_else(|| Position::new(writer.head().generation(), 0)),
-            };
         }
         Read::Open => json!({
             "orders": open.iter().map(|o| json!({
@@ -773,12 +766,8 @@ impl AppState {
     }
 
     /// Waits, up to the answer wait, until the archive has acknowledged `at` (spec 1 part 2,
-    /// item 1); sequence number 0 needs nothing. Sequence numbers continue across generations,
-    /// so they order positions.
+    /// item 1). Sequence numbers continue across generations, so they order positions.
     async fn acknowledged_to(&self, at: Position) -> Result<(), ApiError> {
-        if at.seq() == 0 {
-            return Ok(());
-        }
         let mut acknowledged = self.acknowledged.clone();
         let reached = acknowledged.wait_for(|p| p.is_some_and(|p| p.seq() >= at.seq()));
         match tokio::time::timeout(ANSWER_WAIT, reached).await {
@@ -1412,25 +1401,15 @@ async fn markets(State(st): Shared) -> Response {
     if let Err(e) = st.gate() {
         return st.error(e);
     }
-    let read = st
-        .send(
-            |reply| Command::Read {
-                account: AccountId::new(0),
-                read: Read::Markets,
-                reply,
-            },
-            Fail::Refused(Refusal::RecordsUnavailable),
-        )
-        .await;
-    let mut answer = match read {
-        Ok(a) => a,
-        Err(r) => return st.error(r.into()),
-    };
-    if let Err(e) = st.acknowledged_to(answer.watermark).await {
+    let latest = *st.markets.borrow();
+    if let Some(at) = latest.at
+        && let Err(e) = st.acknowledged_to(at).await
+    {
         return st.error(e);
     }
+    let mut body = markets_json(&latest);
     let listing = fbx_journal::format_1_listing();
-    if let Value::Object(map) = &mut answer.body {
+    if let Value::Object(map) = &mut body {
         map.extend([
             (
                 "book_listed".to_owned(),
@@ -1456,7 +1435,7 @@ async fn markets(State(st): Shared) -> Response {
             ("generation".to_owned(), json!(st.generation)),
         ]);
     }
-    (answer.status, Json(answer.body)).into_response()
+    (StatusCode::OK, Json(body)).into_response()
 }
 
 async fn read(st: &AppState, account: AccountId, read: Read) -> Response {
