@@ -473,6 +473,17 @@ def eth_quarantined_on_its_own_rail_to_a_usdt_address(doc):
     ]
 
 
+def failed_again(doc):
+    lines = [json.loads(i["line"]) for i in doc["journals"][0]["lines"]]
+    at = [n for n, r in enumerate(lines) if r["kind"] == "withdrawal_failed"][0]
+    failure, account, house = lines[at], lines[at + 1], lines[at + 2]
+    return [
+        {"account": failure["account"], "body": dict(failure["body"], occurrence=2), "kind": "withdrawal_failed"},
+        {"account": account["account"], "body": account["body"], "kind": "balance"},
+        {"account": house["account"], "body": house["body"], "kind": "balance"},
+    ]
+
+
 def recovered_after_a_change(amount):
     def build(doc):
         launch = [json.loads(i["line"]) for i in doc["journals"][1]["lines"]]
@@ -843,6 +854,7 @@ def main():
             "a BTC transfer past the net, held over_limit": after_the_change(btc_caps_then({"net": "90000"}, btc_over_limit(10_000))),
             "an over_limit entry credited out once a raise makes room": after_the_change(btc_caps_then({"net": "90000"}, btc_over_limit(10_000, credit_out=True, raise_to="100000"))),
             "a BTC withdrawal that brings the exchange's day exactly to exchange_day": after_the_change(btc_caps_then({"exchange_day": "75000"}, btc_request(10_000))),
+            "a second failure, which moves no N, then a transfer past the net held over_limit": after_the_change(btc_caps_then({"net": "99999"}, lambda doc: failed_again(doc) + btc_over_limit(10_000)(doc))),
         }.items():
             path = Path(tmp) / "taken.json"
             path.write_text(json.dumps(build(doc)))

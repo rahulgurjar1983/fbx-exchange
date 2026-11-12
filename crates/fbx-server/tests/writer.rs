@@ -6286,6 +6286,7 @@ async fn a_forged_completion_or_paid_twice_record_is_refused_on_replay_at_its_ow
         "a second completion while one is live",
         "a paid-twice whose amount is not its withdrawal's",
         "a second reopening of one completion",
+        "a completion of an occurrence the writer would not allocate",
     ] {
         let w = world().await;
         let (mut writer, id) = two_attempts(&w).await;
@@ -6306,6 +6307,9 @@ async fn a_forged_completion_or_paid_twice_record_is_refused_on_replay_at_its_ow
             "a second completion while one is live" => {
                 complete(&mut writer, id, 1, 1, 210).await.expect("final");
                 vec![(Some(A), completed_body(id, 1, 2, 211))]
+            }
+            "a completion of an occurrence the writer would not allocate" => {
+                vec![(Some(A), completed_body(id, 1, 2, 210))]
             }
             "a paid-twice whose amount is not its withdrawal's" => {
                 complete(&mut writer, id, 1, 1, 210).await.expect("final");
@@ -6350,4 +6354,73 @@ async fn a_forged_completion_or_paid_twice_record_is_refused_on_replay_at_its_ow
             "{name}: {refused}"
         );
     }
+}
+
+/// Sets USDT's net to `n` + 1,000,000 and shows N is `n`: a credit of 1,000,000 fits exactly
+/// and a second one does not.
+async fn n_is(w: &mut Writer, n: u128, nonce: u128, txid: u8) {
+    change(w, &usdt_net(Some(n + 1_000_000)), nonce)
+        .await
+        .expect("a net");
+    assert_eq!(
+        arrived(w, usdt(1_000_000, txid)).await,
+        "deposit_credited",
+        "N is at most {n}"
+    );
+    assert_eq!(
+        arrived(w, usdt(1_000_000, txid + 1)).await,
+        "deposit_suspense over_limit",
+        "N is at least {n}"
+    );
+}
+
+#[tokio::test]
+async fn paid_twice_records_their_reversals_and_the_three_record_reopening_move_n() {
+    let w = world().await;
+    let mut writer = pilot_writer(&w).await;
+    assert_eq!(
+        arrived(&mut writer, usdt(3_000_000, 1)).await,
+        "deposit_credited"
+    );
+    let now = UtcMicros::new(T0 + 5_000);
+    let id = writer
+        .request_withdrawal(A, USDT_RAIL, USDT_TO.to_owned(), 1_000_000, 1, now)
+        .await
+        .expect("a request")
+        .seq();
+    for (n, kind) in [(1, AttemptKind::Send), (2, AttemptKind::Bump)] {
+        let byte = u8::try_from(n).expect("a byte");
+        prepare(&mut writer, attempt(id, n, kind, byte))
+            .await
+            .expect("an attempt");
+        send(&mut writer, id, n, byte).await.expect("sent");
+    }
+    let paid = |attempt: u64, height: u64| Landing {
+        attempt,
+        txid: [u8::try_from(attempt).expect("a byte"); 32],
+        block: block(height),
+        network_fee: 1_410,
+    };
+    writer
+        .completed(id, paid(1, 320), now)
+        .await
+        .expect("N is 2,000,000");
+    writer
+        .paid_twice(id, paid(2, 321), 1_000_000, now)
+        .await
+        .expect("N is 1,000,000");
+    n_is(&mut writer, 1_000_000, 1, 10).await;
+    unpay(&mut writer, id, 2, 1)
+        .await
+        .expect("the reversal puts the amount back: N is 3,000,000");
+    n_is(&mut writer, 3_000_000, 2, 20).await;
+    writer
+        .paid_twice(id, paid(2, 322), 1_000_000, now)
+        .await
+        .expect("paid twice again: N is 3,000,000");
+    reopen(&mut writer, id, 1, 1)
+        .await
+        .expect("three records: +1,000,000, +1,000,000, -1,000,000");
+    n_is(&mut writer, 4_000_000, 3, 30).await;
+    restarted(&w, writer).await;
 }
