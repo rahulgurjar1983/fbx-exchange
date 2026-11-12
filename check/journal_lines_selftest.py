@@ -318,6 +318,14 @@ def asset_limits(asset, ceiling, day):
     return limits
 
 
+def capped(asset, key):
+    def limits(doc):
+        changed = copy.deepcopy(certification(doc))
+        changed[asset][key] = "1"
+        return changed
+    return limits
+
+
 def usdt_ceiling(ceiling, day):
     def limits(doc):
         changed = copy.deepcopy(certification(doc))
@@ -858,6 +866,8 @@ def main():
             "a limits_changed whose USDT day is above its ceiling": (resigned_change(limits=usdt_ceiling(10**12, 10**12 + 1)), "a limits map follows section 2"),
             "a limits_changed whose BTC day is null": (resigned_change(limits=asset_limits("BTC", 10**8, None)), "a limits map follows section 2"),
             "a limits_changed with a day for ETH": (resigned_change(limits=asset_limits("ETH", 10**18, 1)), "a limits map follows section 2"),
+            "a limits_changed with a net for ETH": (resigned_change(limits=capped("ETH", "net")), "a limits map follows section 2"),
+            "a limits_changed with an exchange_day for TRX": (resigned_change(limits=capped("TRX", "exchange_day")), "a limits map follows section 2"),
             "a limits_changed reusing a house_adjusted nonce": (resigned_change(nonce=first_house_nonce), "a nonce neither signed kind used before"),
             "a house_adjusted reusing a limits_changed nonce": (after_the_change(usdt_gain(5, lambda doc: record_like(doc, "limits_changed")["body"]["nonce"])), "a nonce neither signed kind used before"),
             "a USDT gain above the lowered ceiling": (after_the_change(usdt_gain(LOWERED_USDT + 1, lambda doc: "6c" * 16)), "within its asset's ceiling in force"),
