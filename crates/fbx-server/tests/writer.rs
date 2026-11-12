@@ -5745,3 +5745,66 @@ async fn a_forged_attempt_record_is_refused_on_replay_at_its_own_record() {
         );
     }
 }
+
+#[tokio::test]
+async fn withdrawals_lists_a_rails_open_withdrawals_by_id_and_no_others() {
+    let w = world().await;
+    let mut writer = funded_writer(&w, 100_000).await;
+    let now = UtcMicros::new(T0 + 3_000);
+    writer.request_address(A, USDT_RAIL).expect("asked");
+    writer
+        .address(A, USDT_RAIL, USDT_ADDRESS_A.to_owned(), now)
+        .await
+        .expect("bound");
+    credit(&mut writer, USDT_RAIL, usdt(5_000_000, 7), block(301))
+        .await
+        .expect("USDT");
+    let mut ids = Vec::new();
+    for client_id in 1..=3 {
+        ids.push(
+            withdraw(&mut writer, A, 20_000, client_id, T0 + 3_000)
+                .await
+                .expect("a request")
+                .seq(),
+        );
+    }
+    let other_rail = writer
+        .request_withdrawal(A, USDT_RAIL, USDT_TO.to_owned(), 1_000_000, 4, now)
+        .await
+        .expect("a USDT request")
+        .seq();
+    cancel(&mut writer, A, ids[0]).await.expect("cancelled");
+    prepare(&mut writer, attempt(ids[2], 1, AttemptKind::Send, 1))
+        .await
+        .expect("an attempt with no broadcast yet");
+    let listed: Vec<(u64, WithdrawalState, bool)> = writer
+        .withdrawals(BTC_RAIL)
+        .iter()
+        .map(|v| (v.id, v.state, v.may_prepare))
+        .collect();
+    assert_eq!(
+        listed,
+        vec![
+            (ids[1], WithdrawalState::Requested, true),
+            (ids[2], WithdrawalState::Sending, false),
+        ],
+        "by id, no cancelled one and none of another rail; no new attempt before a broadcast"
+    );
+    assert_eq!(
+        writer
+            .withdrawals(USDT_RAIL)
+            .iter()
+            .map(|v| v.id)
+            .collect::<Vec<_>>(),
+        vec![other_rail]
+    );
+    assert_eq!(
+        writer
+            .watch(BTC_RAIL)
+            .iter()
+            .map(|v| v.id)
+            .collect::<Vec<_>>(),
+        vec![ids[2]],
+        "watch holds the attempted withdrawal alone"
+    );
+}
