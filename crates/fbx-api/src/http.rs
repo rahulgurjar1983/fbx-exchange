@@ -765,13 +765,28 @@ impl AppState {
         *self.acknowledged.borrow()
     }
 
-    /// Waits, up to the answer wait, until the archive has acknowledged `at` (spec 1 part 2,
-    /// item 1). Sequence numbers continue across generations, so they order positions.
-    async fn acknowledged_to(&self, at: Position) -> Result<(), ApiError> {
+    /// The market limits as they stand at the acknowledged watermark, with that watermark: the
+    /// watermark is read first, then the limits, which the service publishes before it moves
+    /// the watermark; limits set by a record past the watermark wait, up to the answer wait,
+    /// for the archive to acknowledge it, and the pair is read again (spec 1 part 2, item 1).
+    /// Sequence numbers continue across generations, so they order positions.
+    async fn markets_at_watermark(&self) -> Result<(Markets, Option<Position>), ApiError> {
         let mut acknowledged = self.acknowledged.clone();
-        let reached = acknowledged.wait_for(|p| p.is_some_and(|p| p.seq() >= at.seq()));
-        match tokio::time::timeout(ANSWER_WAIT, reached).await {
-            Ok(Ok(_)) => Ok(()),
+        let read = async {
+            loop {
+                let watermark = *acknowledged.borrow_and_update();
+                let latest = *self.markets.borrow();
+                if latest
+                    .at
+                    .is_none_or(|at| watermark.is_some_and(|w| w.seq() >= at.seq()))
+                {
+                    return Some((latest, watermark));
+                }
+                acknowledged.changed().await.ok()?;
+            }
+        };
+        match tokio::time::timeout(ANSWER_WAIT, read).await {
+            Ok(Some(pair)) => Ok(pair),
             _ => Err(Fail::Refused(Refusal::RecordsUnavailable).into()),
         }
     }
@@ -1401,12 +1416,10 @@ async fn markets(State(st): Shared) -> Response {
     if let Err(e) = st.gate() {
         return st.error(e);
     }
-    let latest = *st.markets.borrow();
-    if let Some(at) = latest.at
-        && let Err(e) = st.acknowledged_to(at).await
-    {
-        return st.error(e);
-    }
+    let (latest, watermark) = match st.markets_at_watermark().await {
+        Ok(read) => read,
+        Err(e) => return st.error(e),
+    };
     let mut body = markets_json(&latest);
     let listing = fbx_journal::format_1_listing();
     if let Value::Object(map) = &mut body {
@@ -1430,7 +1443,7 @@ async fn markets(State(st): Shared) -> Response {
             ),
             (
                 "watermark".to_owned(),
-                position_json(st.acknowledged(), &st.generation),
+                position_json(watermark, &st.generation),
             ),
             ("generation".to_owned(), json!(st.generation)),
         ]);
