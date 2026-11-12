@@ -814,6 +814,11 @@ fn edges() -> Vec<(&'static str, String)> {
             "a clock_error_ns of 0",
             set(80, "/body/clock_error_ns", json!(0)),
         ),
+    ]
+}
+
+fn limits_edges() -> Vec<(&'static str, String)> {
+    vec![
         ("a day of 0", set(82, "/body/limits/USDT/day", json!("0"))),
         (
             "a day equal to its ceiling",
@@ -860,7 +865,7 @@ fn edges() -> Vec<(&'static str, String)> {
 
 #[test]
 fn values_at_the_edges_of_section_4s_grammars_are_taken_and_re_encode() {
-    for (name, line) in edges() {
+    for (name, line) in edges().into_iter().chain(limits_edges()) {
         let record = Record::parse_line(&line).unwrap_or_else(|e| panic!("{name} refused: {e}"));
         assert_eq!(record.to_line().expect("encodes"), line, "{name}");
     }

@@ -467,6 +467,11 @@ fn custody_limits_follow_section_2() {
     ] {
         custody.clone().with_limits(limits).expect_err(what);
     }
+}
+
+#[test]
+fn certifications_limits_are_spec_3s_with_each_ceiling_at_its_hard_maximum() {
+    let usdt = 10_u128.pow(18);
     assert_eq!(
         Limits::certification().get(Asset::Btc),
         AssetLimits {
