@@ -35,7 +35,7 @@ const B: AccountId = AccountId::new(2);
 const LEASE: Duration = Duration::from_secs(5);
 const PAST_LEASE: Duration = Duration::from_millis(5500);
 
-type Outcome = (bool, u64, u64, u8, Block, u128, bool);
+type Outcome = (bool, u64, u64, [u8; 32], Block, u128, bool);
 
 fn env(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| {
@@ -6530,6 +6530,33 @@ async fn cancelled_attempts(w: &World) -> (Writer, u64) {
     (writer, id)
 }
 
+/// The failures [`a_failure_returns_the_hold_and_the_house_pays_its_network_fee_and_a_reversal_undoes_both`]
+/// refuses before its first, each writing nothing.
+async fn refuse_bad_failures(writer: &mut Writer, id: u64) {
+    let before = writer.records().await.expect("records").len();
+    for (name, result) in [
+        (
+            "a proof missing a prepared send or bump",
+            fail(writer, id, proof(&[1], 3, 215), 1_410).await,
+        ),
+        (
+            "a network_fee that is not our spenders'",
+            fail(writer, id, proof(&[1, 2], 3, 215), 0).await,
+        ),
+        (
+            "a network_fee counting a spender that is not ours",
+            fail(writer, id, proof(&[1, 2], 9, 215), 1_410).await,
+        ),
+    ] {
+        refused(name, result);
+    }
+    assert_eq!(
+        writer.records().await.expect("records").len(),
+        before,
+        "a refused failure writes nothing"
+    );
+}
+
 /// After [`a_failure_returns_the_hold_and_the_house_pays_its_network_fee_and_a_reversal_undoes_both`]'s
 /// first failure and `reversal`: a second failure is occurrence 2, the first reversal still
 /// answers its repeat while the second failure is live, and the second reverses too.
@@ -6568,25 +6595,8 @@ async fn a_failure_returns_the_hold_and_the_house_pays_its_network_fee_and_a_rev
 {
     let w = world().await;
     let (mut writer, id) = cancelled_attempts(&w).await;
-    let before = writer.records().await.expect("records").len();
-    for (name, result) in [
-        (
-            "a proof missing a prepared send or bump",
-            fail(&mut writer, id, proof(&[1], 3, 215), 1_410).await,
-        ),
-        (
-            "a network_fee that is not our spenders'",
-            fail(&mut writer, id, proof(&[1, 2], 3, 215), 0).await,
-        ),
-        (
-            "a network_fee counting a spender that is not ours",
-            fail(&mut writer, id, proof(&[1, 2], 9, 215), 1_410).await,
-        ),
-    ] {
-        refused(name, result);
-    }
+    refuse_bad_failures(&mut writer, id).await;
     let count = writer.records().await.expect("records").len();
-    assert_eq!(count, before, "a refused failure writes nothing");
     let failure = fail(&mut writer, id, proof(&[1, 2], 3, 215), 1_410)
         .await
         .expect("both attempts dead, the cancel ours");
@@ -6609,6 +6619,7 @@ async fn a_failure_returns_the_hold_and_the_house_pays_its_network_fee_and_a_rev
         "the hold returns and the BTC house pays the cancel's fee"
     );
     let count = writer.records().await.expect("records").len();
+    let state = (writer.watch(BTC_RAIL), writer.withdrawals(BTC_RAIL));
     assert_eq!(
         fail(&mut writer, id, proof(&[1, 2], 3, 215), 1_410)
             .await
@@ -6628,6 +6639,11 @@ async fn a_failure_returns_the_hold_and_the_house_pays_its_network_fee_and_a_rev
         count,
         "a repeat and refusals write nothing"
     );
+    assert_eq!(
+        (writer.watch(BTC_RAIL), writer.withdrawals(BTC_RAIL)),
+        state,
+        "and change nothing"
+    );
     let reversal = unfail(&mut writer, id, 1)
         .await
         .expect("the spender's block left the chain");
@@ -6643,6 +6659,7 @@ async fn a_failure_returns_the_hold_and_the_house_pays_its_network_fee_and_a_rev
         "the fee returns"
     );
     let count = writer.records().await.expect("records").len();
+    let state = (writer.watch(BTC_RAIL), writer.withdrawals(BTC_RAIL));
     assert_eq!(
         unfail(&mut writer, id, 1).await.expect("a repeat"),
         reversal
@@ -6652,6 +6669,11 @@ async fn a_failure_returns_the_hold_and_the_house_pays_its_network_fee_and_a_rev
         writer.records().await.expect("records").len(),
         count,
         "a repeated reversal and a refused one write nothing"
+    );
+    assert_eq!(
+        (writer.watch(BTC_RAIL), writer.withdrawals(BTC_RAIL)),
+        state,
+        "and change nothing"
     );
     fail_and_reverse_again(&mut writer, id, reversal).await;
     restarted(&w, writer).await;
@@ -6958,20 +6980,74 @@ async fn watched_journal(writer: &mut Writer) -> Vec<u64> {
     ids
 }
 
+/// The dispositions [`watched_journal`] leaves on the BTC rail, in journal order.
+fn watched_dispositions() -> Vec<(Identity, u64, Disposed, Block, bool)> {
+    vec![
+        (
+            btc(ADDRESS_A, 200_000, 1),
+            1,
+            Disposed::Credited,
+            block(201),
+            true,
+        ),
+        (
+            btc(ADDRESS_A, 10_000, 2),
+            1,
+            Disposed::Credited,
+            block(201),
+            false,
+        ),
+        (
+            btc(ADDRESS_A, 10_000, 4),
+            2,
+            Disposed::Credited,
+            block(203),
+            true,
+        ),
+        (
+            btc(ADDRESS_A, 10_000, 3),
+            1,
+            Disposed::Credited,
+            block(204),
+            true,
+        ),
+        (
+            btc(ADDRESS_A, 9_999, 5),
+            1,
+            Disposed::Suspense(SuspenseReason::BelowMinimum),
+            block(205),
+            true,
+        ),
+        (
+            btc(NOBODY, 70_000, 6),
+            1,
+            Disposed::Suspense(SuspenseReason::UnassignedAddress),
+            block(205),
+            true,
+        ),
+        (
+            btc(HOUSE_BTC, 2_000_000, 7),
+            1,
+            Disposed::House,
+            block(205),
+            true,
+        ),
+        (
+            btc(ADDRESS_A, 2_100_000_000_000_001, 8),
+            1,
+            Disposed::Quarantined(QuarantineReason::OverCeiling),
+            block(205),
+            true,
+        ),
+    ]
+}
+
 /// Each watched disposition as (txid's first byte, occurrence, kind, height, live).
-fn disposition_rows(watch: &Watch) -> Vec<(u8, u64, Disposed, u64, bool)> {
+fn disposition_rows(watch: &Watch) -> Vec<(Identity, u64, Disposed, Block, bool)> {
     watch
         .dispositions
         .iter()
-        .map(|d| {
-            (
-                d.identity.txid[0],
-                d.occurrence,
-                d.kind,
-                d.block.height,
-                d.live,
-            )
-        })
+        .map(|d| (d.identity.clone(), d.occurrence, d.kind, d.block, d.live))
         .collect()
 }
 
@@ -6988,7 +7064,7 @@ fn outcome_rows(watch: &Watch) -> Vec<Vec<Outcome>> {
                         o.paid_twice,
                         o.attempt,
                         o.occurrence,
-                        o.txid[0],
+                        o.txid,
                         o.block,
                         o.network_fee,
                         o.live,
@@ -7008,34 +7084,7 @@ async fn watch_returns_every_disposition_and_withdrawal_of_the_rail_with_its_liv
     let dispositions = disposition_rows(&watched);
     assert_eq!(
         dispositions,
-        vec![
-            (1, 1, Disposed::Credited, 201, true),
-            (2, 1, Disposed::Credited, 201, false),
-            (4, 2, Disposed::Credited, 203, true),
-            (3, 1, Disposed::Credited, 204, true),
-            (
-                5,
-                1,
-                Disposed::Suspense(SuspenseReason::BelowMinimum),
-                205,
-                true
-            ),
-            (
-                6,
-                1,
-                Disposed::Suspense(SuspenseReason::UnassignedAddress),
-                205,
-                true
-            ),
-            (7, 1, Disposed::House, 205, true),
-            (
-                8,
-                1,
-                Disposed::Quarantined(QuarantineReason::OverCeiling),
-                205,
-                true
-            ),
-        ],
+        watched_dispositions(),
         "the latest occurrence of each transfer in journal order, removed ones too, and no other rail's"
     );
     let outcomes = outcome_rows(&watched);
@@ -7043,13 +7092,13 @@ async fn watch_returns_every_disposition_and_withdrawal_of_the_rail_with_its_liv
         outcomes,
         vec![
             vec![
-                (false, 1, 1, 1, block(210), 1_410, false),
-                (false, 1, 2, 1, block(212), 1_410, true),
-                (true, 2, 1, 2, block(211), 1_410, false),
+                (false, 1, 1, [1; 32], block(210), 1_410, false),
+                (false, 1, 2, [1; 32], block(212), 1_410, true),
+                (true, 2, 1, [2; 32], block(211), 1_410, false),
             ],
             vec![
-                (false, 1, 1, 1, block(213), 1_410, true),
-                (true, 2, 1, 2, block(214), 1_410, true)
+                (false, 1, 1, [1; 32], block(213), 1_410, true),
+                (true, 2, 1, [2; 32], block(214), 1_410, true)
             ],
             vec![],
         ],
