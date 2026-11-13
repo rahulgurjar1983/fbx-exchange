@@ -9,6 +9,7 @@ use aws_sdk_s3::types::{
     DefaultRetention, ObjectLockConfiguration, ObjectLockEnabled, ObjectLockRetentionMode,
     ObjectLockRule,
 };
+use ed25519_dalek::SigningKey;
 use fbx_api::{
     Clock, ClockHealth, FixedFeed, ManualClock, Quote, Service, ServiceConfig, check_trust,
 };
@@ -17,7 +18,7 @@ use fbx_core::engine::{Place, TimeInForce};
 use fbx_core::{AccountId, Lots, Price, Side};
 use fbx_io::trace::{Event, Trace};
 use fbx_io::{JournalDb, SegmentStore, install};
-use fbx_journal::{Generation, UtcMicros};
+use fbx_journal::{Custody, Generation, OperatorKey, UtcMicros};
 use fbx_server::{Request, Writer};
 use fbx_test_db::Dropped;
 use rand::RngExt;
@@ -569,4 +570,158 @@ async fn the_start_checks_the_lease_before_its_trust_read() {
     };
     check_trust(&mut db, &clock).await.expect("checked");
     assert_checked(&w.trace.events(), &["start"], &[(U, Op::ChronyRead)]);
+}
+
+/// A format-2 writer launched with no rails (the local environment) and two operator keys.
+async fn format_2_writer(w: &World) -> Writer {
+    let db = JournalDb::connect(&w.writer_url, "budget", LEASE)
+        .await
+        .expect("the lease is free")
+        .traced(w.trace.clone());
+    let store = SegmentStore::new(w.s3.clone(), &w.bucket).traced(w.trace.clone());
+    let mut keys = [7_u8, 8].map(|b| SigningKey::from_bytes(&[b; 32]));
+    keys.sort_by_key(|k| k.verifying_key().to_bytes());
+    let operators = keys.map(|k| OperatorKey::from_bytes(k.verifying_key().to_bytes()));
+    Writer::start_format_2(
+        db,
+        store,
+        G1,
+        UtcMicros::new(T0),
+        TEST_CLOCK_ERROR_NS,
+        Custody::new(Vec::new(), operators).expect("custody terms"),
+    )
+    .await
+    .expect("a format-2 launch")
+}
+
+#[tokio::test]
+async fn an_archive_that_confirms_an_outcome_checks_before_its_clock_read_and_its_commit() {
+    let w = world(true).await;
+    let mut writer = format_2_writer(&w).await;
+    open_two(&mut writer, T0).await;
+    for (account, side) in [(A, Side::Buy), (B, Side::Sell)] {
+        writer
+            .handle(
+                place(account, 1, side, 10_000_000),
+                UtcMicros::new(T0 + SECOND),
+                Some(Price::new(10_000_000)),
+            )
+            .await
+            .expect("a place");
+    }
+    writer
+        .seal(
+            UtcMicros::new(T0 + 2 * SECOND),
+            UtcMicros::new(T0 + 2 * SECOND),
+            Some(Price::new(10_000_000)),
+        )
+        .await
+        .expect("a seal");
+    writer
+        .outcome(UtcMicros::new(T0 + 2 * SECOND + 200), TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("an outcome");
+    writer.set_stamp(|| Some((UtcMicros::new(T0 + 3 * SECOND), TEST_CLOCK_ERROR_NS)));
+    w.trace.clear();
+    writer.archive().await.expect("archived and confirmed");
+    let st = (U, Op::Statement);
+    let put = (U, Op::BucketPut);
+    assert_checked(
+        &w.trace.events(),
+        &["archive"],
+        &[
+            st,
+            st,
+            st,
+            st,
+            st,
+            put,
+            (Threshold::Renewal, Op::ChronyRead),
+            (C, Op::Statement),
+            st,
+            st,
+            st,
+            st,
+            st,
+            st,
+            put,
+        ],
+    );
+}
+
+#[tokio::test]
+async fn a_format_2_start_that_confirms_a_waiting_segment_checks_before_each_read_and_its_commit() {
+    let w = world(true).await;
+    let mut writer = format_2_writer(&w).await;
+    open_two(&mut writer, T0).await;
+    for (account, side) in [(A, Side::Buy), (B, Side::Sell)] {
+        writer
+            .handle(
+                place(account, 1, side, 10_000_000),
+                UtcMicros::new(T0 + SECOND),
+                Some(Price::new(10_000_000)),
+            )
+            .await
+            .expect("a place");
+    }
+    writer
+        .seal(
+            UtcMicros::new(T0 + 2 * SECOND),
+            UtcMicros::new(T0 + 2 * SECOND),
+            Some(Price::new(10_000_000)),
+        )
+        .await
+        .expect("a seal");
+    writer
+        .outcome(UtcMicros::new(T0 + 2 * SECOND + 200), TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("an outcome");
+    writer.set_stamp(|| None);
+    writer
+        .archive()
+        .await
+        .expect_err("put, its confirmation waiting for a trusted clock");
+    drop(writer);
+    tokio::time::sleep(LEASE + Duration::from_millis(500)).await;
+    w.trace.clear();
+    let db = JournalDb::connect(&w.writer_url, "budget2", LEASE)
+        .await
+        .expect("the lease is free")
+        .traced(w.trace.clone());
+    let store = SegmentStore::new(w.s3.clone(), &w.bucket).traced(w.trace.clone());
+    let mut keys = [7_u8, 8].map(|b| SigningKey::from_bytes(&[b; 32]));
+    keys.sort_by_key(|k| k.verifying_key().to_bytes());
+    let operators = keys.map(|k| OperatorKey::from_bytes(k.verifying_key().to_bytes()));
+    let _writer = Writer::start_format_2_stamped(
+        db,
+        store,
+        G1,
+        UtcMicros::new(T0 + 3 * SECOND),
+        TEST_CLOCK_ERROR_NS,
+        Custody::new(Vec::new(), operators).expect("custody terms"),
+        || Some((UtcMicros::new(T0 + 3 * SECOND), TEST_CLOCK_ERROR_NS)),
+    )
+    .await
+    .expect("a start that confirms");
+    let st = (U, Op::Statement);
+    assert_checked(
+        &w.trace.events(),
+        &["start", "reconcile"],
+        &[
+            st,
+            st,
+            (U, Op::ReplayChunk),
+            st,
+            st,
+            (U, Op::BucketGet),
+            st,
+            st,
+            st,
+            st,
+            (Threshold::Renewal, Op::ChronyRead),
+            (C, Op::Statement),
+            st,
+            st,
+        ],
+    );
 }

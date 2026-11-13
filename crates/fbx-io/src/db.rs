@@ -2,7 +2,9 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use fbx_core::AccountId;
-use fbx_journal::{Checkpoint, Generation, Position, Record, RecordHash, Segment, SegmentKey};
+use fbx_journal::{
+    Body, Checkpoint, Generation, Position, Record, RecordHash, Segment, SegmentKey, UtcMicros,
+};
 use tokio_postgres::{Client, GenericClient, NoTls};
 
 use fbx_budget::Op;
@@ -280,6 +282,71 @@ impl JournalDb {
         .await
     }
 
+    /// [`JournalDb::append`] committed by `deadline`, or not at all: the records are serialised
+    /// first, then the session's `transaction_timeout` is set to the time left, keeping `margin`
+    /// back for setting it and for the append request's own transmission, and the append's own
+    /// transaction, its commit included, runs under it; the setting is then put back (record
+    /// format 2, section 2: a confirmation commits within 2 s of its stamp). If setting it took
+    /// more than half of `margin`, leaving less than the other half for the append request's
+    /// transmission, or the bound is under 1 ms (`0ms` would switch the timeout off), nothing is
+    /// appended and `Ok(false)` comes back. A stall in transmission past that half is outside
+    /// any client-side bound (issue #121). A timeout ends
+    /// the session and is an unknown result.
+    ///
+    /// # Errors
+    ///
+    /// As [`JournalDb::append`], and fails when the bound runs out during the append.
+    pub async fn append_by(
+        &mut self,
+        records: &[Record],
+        deadline: std::time::Instant,
+        margin: Duration,
+    ) -> Result<bool, IoError> {
+        self.statement();
+        let epoch = self.epoch;
+        let lines = records
+            .iter()
+            .map(Record::to_line)
+            .collect::<Result<Vec<_>, _>>()?;
+        let Some(bound) = deadline
+            .checked_duration_since(std::time::Instant::now())
+            .and_then(|left| left.checked_sub(margin))
+            .filter(|bound| bound.as_millis() >= 1)
+        else {
+            return Ok(false);
+        };
+        let restore = format!("SET transaction_timeout = '{}'", transaction_timeout());
+        bounded(async {
+            self.client
+                .batch_execute(&format!(
+                    "SET transaction_timeout = '{}ms'",
+                    bound.as_millis()
+                ))
+                .await?;
+            let still = deadline
+                .checked_duration_since(std::time::Instant::now())
+                .and_then(|left| {
+                    margin
+                        .checked_div(2)
+                        .and_then(|half| left.checked_sub(half))
+                })
+                .is_some_and(|left| left >= bound);
+            if !still {
+                self.client.batch_execute(&restore).await?;
+                return Ok(false);
+            }
+            let appended = self
+                .client
+                .execute("SELECT fbx_append($1, $2)", &[&epoch, &lines])
+                .await
+                .map_err(IoError::from_database);
+            self.client.batch_execute(&restore).await?;
+            appended?;
+            Ok(true)
+        })
+        .await
+    }
+
     /// The journal's last record, or `None` if it is empty.
     ///
     /// # Errors
@@ -497,6 +564,94 @@ impl JournalDb {
             .pop())
     }
 
+    /// The outcomes made public by their segment's `segment_confirmed`, after `after` (a
+    /// confirmation's and an outcome's sequence numbers), at most `limit`, in confirmation then
+    /// outcome order (record format 2, section 2): an outcome pending when an earlier page was
+    /// read appears once its confirmation commits, after that page's cursor, so none is skipped.
+    /// `limit` is 1 to 1,000.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error or a confirmation line that is not a record.
+    pub async fn published_page(
+        &self,
+        after: (u64, u64),
+        limit: i64,
+    ) -> Result<Vec<Published>, IoError> {
+        if !(1..=MAX_PUBLISHED_PAGE).contains(&limit) {
+            return Err(IoError::invalid("a published page of 1 to 1,000 outcomes"));
+        }
+        self.statement();
+        bounded(async {
+            self.client
+                .query(
+                    PUBLISHED_PAGE,
+                    &[&seq_param(after.0)?, &seq_param(after.1)?, &limit],
+                )
+                .await?
+                .iter()
+                .map(|row| {
+                    let confirmation = Record::parse_line(row.get(0))?;
+                    let Body::SegmentConfirmed { clock_error_ns, .. } = confirmation.body else {
+                        return Err(IoError::invalid("a published row of another kind"));
+                    };
+                    Ok(Published {
+                        outcome: Position::new(generation(row.get(2))?, seq_value(row.get(1))?),
+                        watermark: confirmation.position,
+                        time: confirmation.time,
+                        clock_error_ns,
+                        uncertain: u128::from(clock_error_ns)
+                            > fbx_budget::UNCERTAIN_ABOVE.as_nanos(),
+                        earlier: row.get(3),
+                    })
+                })
+                .collect()
+        })
+        .await
+    }
+
+    /// The record at `seq`, if the journal holds one (record format 2, section 4: a
+    /// `segment_confirmed` range's first record).
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error or a line that is not a record.
+    pub async fn record_at(&self, seq: u64) -> Result<Option<Record>, IoError> {
+        Ok(self.lines(RECORD_AT, &[&seq_param(seq)?]).await?.pop())
+    }
+
+    /// How many records from `first` through `last` are of a generation other than
+    /// `generation`: one indexed range read (record format 2, section 4: every position of a
+    /// `segment_confirmed` range is of the key's generation).
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error.
+    pub async fn others_in_range(
+        &self,
+        first: u64,
+        last: u64,
+        generation: Generation,
+    ) -> Result<i64, IoError> {
+        self.statement();
+        let generation = generation.get().to_be_bytes();
+        bounded(async {
+            Ok(self
+                .client
+                .query_one(
+                    OTHERS_IN_RANGE,
+                    &[
+                        &seq_param(first)?,
+                        &seq_param(last)?,
+                        &generation.as_slice(),
+                    ],
+                )
+                .await?
+                .get(0))
+        })
+        .await
+    }
+
     async fn lines(
         &self,
         sql: &str,
@@ -544,6 +699,51 @@ impl JournalDb {
     pub async fn segments(&self) -> Result<Vec<SegmentKey>, IoError> {
         self.statement();
         self.segment_keys(1).await
+    }
+
+    /// The keys of the defined segments whose first record is at or after `first`, at most
+    /// [`fbx_budget::REPLAY_CHUNK`] of them, rising: one page of a start's catch-up (record
+    /// format 2, section 2).
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error.
+    pub async fn segments_page(&self, first: u64) -> Result<Vec<SegmentKey>, IoError> {
+        self.statement();
+        let limit = i64::try_from(fbx_budget::REPLAY_CHUNK)
+            .map_err(|_e| IoError::invalid("a page past i64::MAX"))?;
+        bounded(async {
+            self.client
+                .query(
+                    "SELECT generation, first FROM segment WHERE first >= $1 ORDER BY first LIMIT $2",
+                    &[&seq_param(first)?, &limit],
+                )
+                .await?
+                .iter()
+                .map(|r| Ok(SegmentKey::new(generation(r.get(0))?, seq_value(r.get(1))?)))
+                .collect()
+        })
+        .await
+    }
+
+    /// The generation and last record of the defined segment whose first record is `first`.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error.
+    pub async fn segment_row(&self, first: u64) -> Result<Option<(Generation, u64)>, IoError> {
+        self.statement();
+        bounded(async {
+            self.client
+                .query_opt(
+                    "SELECT generation, last FROM segment WHERE first = $1",
+                    &[&seq_param(first)?],
+                )
+                .await?
+                .map(|r| Ok((generation(r.get(0))?, seq_value(r.get(1))?)))
+                .transpose()
+        })
+        .await
     }
 
     /// The keys of every defined segment that starts at `first` or later, in order.
@@ -649,6 +849,19 @@ const KIND_PAGE: &str = "SELECT line FROM journal WHERE kind = $1 AND seq > $2 A
                          ORDER BY seq LIMIT $4";
 const NEWEST_OF_KIND: &str = "SELECT line FROM journal WHERE kind = $1 AND seq > $2 \
                               AND seq <= $3 ORDER BY seq DESC LIMIT 1";
+const RECORD_AT: &str = "SELECT line FROM journal WHERE seq = $1";
+/// The most outcomes one published page may hold.
+const MAX_PUBLISHED_PAGE: i64 = 1_000;
+const PUBLISHED_PAGE: &str = "SELECT c.line, o.seq, o.generation, EXISTS (\
+       SELECT 1 FROM journal r WHERE r.kind = 'region_loss_recovery' \
+       AND r.seq > (c.line::jsonb -> 'body' -> 'last' ->> 'seq')::bigint AND r.seq < c.seq) \
+     FROM journal c JOIN journal o ON o.kind = 'outcome' \
+       AND o.seq >= split_part(c.line::jsonb -> 'body' ->> 'segment', '/', 2)::bigint \
+       AND o.seq <= (c.line::jsonb -> 'body' -> 'last' ->> 'seq')::bigint \
+     WHERE c.kind = 'segment_confirmed' AND (c.seq, o.seq) > ($1, $2) \
+     ORDER BY c.seq, o.seq LIMIT $3";
+const OTHERS_IN_RANGE: &str = "SELECT count(*) FROM journal WHERE seq >= $1 AND seq <= $2 \
+                               AND generation <> $3";
 const OLDEST_OF_KIND: &str = "SELECT line FROM journal WHERE kind = $1 AND seq > $2 \
                               AND seq <= $3 ORDER BY seq LIMIT 1";
 const NEWEST_BALANCE: &str = "SELECT line FROM journal WHERE kind = 'balance' \
@@ -698,4 +911,22 @@ fn generation(bytes: &[u8]) -> Result<Generation, IoError> {
         .try_into()
         .map_err(|_e| IoError::invalid("a generation is not 16 bytes"))?;
     Ok(Generation::new(u128::from_be_bytes(raw)))
+}
+
+/// An outcome made public by its segment's confirmation (record format 2, section 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Published {
+    /// The outcome.
+    pub outcome: Position,
+    /// The confirmation's position: the watermark of an answer that shows the outcome.
+    pub watermark: Position,
+    /// The publication time: the confirmation's time.
+    pub time: UtcMicros,
+    /// The error of the reading that stamped it.
+    pub clock_error_ns: u64,
+    /// Whether that error is above 1 ms, so the time is uncertain.
+    pub uncertain: bool,
+    /// Whether a recovery on the active chain lies between the segment and its confirmation:
+    /// the report "may have been published earlier".
+    pub earlier: bool,
 }

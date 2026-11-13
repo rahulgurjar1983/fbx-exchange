@@ -405,7 +405,7 @@ fn gate_answer(
     }
 }
 
-fn gate_of<C: Clock, F: Feed>(service: &Service<C, F>) -> Gate {
+fn gate_of<C: Clock + 'static, F: Feed>(service: &Service<C, F>) -> Gate {
     if service.writer().is_stopped() || !service.writer().lease_valid() {
         Gate::Stopped
     } else if service.outage() {
@@ -415,7 +415,7 @@ fn gate_of<C: Clock, F: Feed>(service: &Service<C, F>) -> Gate {
     }
 }
 
-async fn run<C: Clock, F: Feed>(
+async fn run<C: Clock + 'static, F: Feed>(
     mut service: Service<C, F>,
     mut rx: mpsc::Receiver<Command>,
     acked: watch::Sender<Option<Position>>,

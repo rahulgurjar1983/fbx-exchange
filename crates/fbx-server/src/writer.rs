@@ -2,17 +2,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::time::Duration;
 
-use fbx_budget::Threshold;
+use fbx_budget::{Op, Threshold};
 use fbx_core::engine::{Answer, Engine, Place};
 use fbx_core::{AccountId, Lots, OrderId, Price};
-use fbx_io::{Archiver, JournalDb, SegmentStore};
+use fbx_io::{Archiver, JournalDb, Published, SegmentStore, Stopped};
 use fbx_journal::{
     Asset, Block, Body, BroadcastResult, Chain, Checkpoint, Custody, CustodyEvent, Feed,
     Generation, Identity, MAX_JSON_INT, MarketLimits, OperatorKey, Position, ProofAttempt,
-    RULE_VERSION_2, Record, RecordFormat, SNAPSHOT_FORMAT_2, SkipReason, UtcMicros,
+    RULE_VERSION_2, Record, RecordFormat, SNAPSHOT_FORMAT_2, Segment, SkipReason, UtcMicros,
 };
 
-use crate::book::{Book, Final, Resume, Settled, Tx};
+use crate::book::{Book, Confirmed, Final, Resume, Settled, Tx};
 use crate::error::WriterError;
 use crate::ledgers::{
     ChainReading, Cut, Landing, Watch, WithdrawalState, WithdrawalView, rail_asset,
@@ -106,7 +106,24 @@ pub struct Writer {
     launched: bool,
     found: Position,
     asks: BTreeMap<String, BTreeSet<AccountId>>,
+    pending: Option<Stopped>,
+    stamp: Option<Box<Stamp>>,
 }
+
+/// A trusted clock reading for a `segment_confirmed`: its time and error, or `None` while the
+/// clock is not trusted (spec 1 Records 7).
+type Stamp = dyn FnMut() -> Option<(UtcMicros, u64)> + Send;
+
+/// How a start begins: from snapshots or from the launch, with format 2's custody terms, and
+/// with the clock its confirmations are stamped by.
+struct Begin {
+    use_snapshots: bool,
+    custody: Option<Custody>,
+    stamp: Option<Box<Stamp>>,
+}
+
+/// The most outcomes one [`Writer::published`] call returns.
+pub const PUBLISHED_PAGE: i64 = 100;
 
 /// The answer to an account's request for its deposit address on a rail (record format 2,
 /// section 5).
@@ -150,8 +167,11 @@ impl Writer {
             generation,
             now,
             clock_error_ns,
-            true,
-            None,
+            Begin {
+                use_snapshots: true,
+                custody: None,
+                stamp: None,
+            },
         ))
         .await
     }
@@ -179,8 +199,45 @@ impl Writer {
             generation,
             now,
             clock_error_ns,
-            true,
-            Some(custody),
+            Begin {
+                use_snapshots: true,
+                custody: Some(custody),
+                stamp: None,
+            },
+        ))
+        .await
+    }
+
+    /// [`Writer::start_format_2`] with `stamp`, the server's trusted clock, set before the start
+    /// confirms what it must (record format 2, section 2): every archived segment of a format-2
+    /// generation that holds an outcome and has no `segment_confirmed`, oldest first, each with
+    /// its own fresh reading, before the start commits a restored batch's outcome.
+    ///
+    /// # Errors
+    ///
+    /// As [`Writer::start_format_2`], and fails if a segment waits for its confirmation while
+    /// `stamp` answers `None`, or if a confirmation names no defined segment or another last
+    /// record than its segment's row, naming the segment.
+    pub async fn start_format_2_stamped(
+        db: JournalDb,
+        store: SegmentStore,
+        generation: Generation,
+        now: UtcMicros,
+        clock_error_ns: u64,
+        custody: Custody,
+        stamp: impl FnMut() -> Option<(UtcMicros, u64)> + Send + 'static,
+    ) -> Result<Self, WriterError> {
+        Box::pin(Self::begin(
+            db,
+            store,
+            generation,
+            now,
+            clock_error_ns,
+            Begin {
+                use_snapshots: true,
+                custody: Some(custody),
+                stamp: Some(Box::new(stamp)),
+            },
         ))
         .await
     }
@@ -206,8 +263,72 @@ impl Writer {
             generation,
             now,
             clock_error_ns,
-            false,
-            None,
+            Begin {
+                use_snapshots: false,
+                custody: None,
+                stamp: None,
+            },
+        ))
+        .await
+    }
+
+    /// [`Writer::start`] with `stamp`, the server's trusted clock, so a start over a journal that
+    /// holds a segment put but unconfirmed confirms it first, as
+    /// [`Writer::start_format_2_stamped`] does.
+    ///
+    /// # Errors
+    ///
+    /// As [`Writer::start`], and as [`Writer::start_format_2_stamped`] for a confirmation.
+    pub async fn start_stamped(
+        db: JournalDb,
+        store: SegmentStore,
+        generation: Generation,
+        now: UtcMicros,
+        clock_error_ns: u64,
+        stamp: impl FnMut() -> Option<(UtcMicros, u64)> + Send + 'static,
+    ) -> Result<Self, WriterError> {
+        Box::pin(Self::begin(
+            db,
+            store,
+            generation,
+            now,
+            clock_error_ns,
+            Begin {
+                use_snapshots: true,
+                custody: None,
+                stamp: Some(Box::new(stamp)),
+            },
+        ))
+        .await
+    }
+
+    /// [`Writer::start_from_launch`] with `stamp`, the server's trusted clock, so the restore
+    /// drill can confirm a segment the journal holds put but unconfirmed, as
+    /// [`Writer::start_format_2_stamped`] does.
+    ///
+    /// # Errors
+    ///
+    /// As [`Writer::start_from_launch`], and as [`Writer::start_format_2_stamped`] for a
+    /// confirmation.
+    pub async fn start_from_launch_stamped(
+        db: JournalDb,
+        store: SegmentStore,
+        generation: Generation,
+        now: UtcMicros,
+        clock_error_ns: u64,
+        stamp: impl FnMut() -> Option<(UtcMicros, u64)> + Send + 'static,
+    ) -> Result<Self, WriterError> {
+        Box::pin(Self::begin(
+            db,
+            store,
+            generation,
+            now,
+            clock_error_ns,
+            Begin {
+                use_snapshots: false,
+                custody: None,
+                stamp: Some(Box::new(stamp)),
+            },
         ))
         .await
     }
@@ -218,9 +339,13 @@ impl Writer {
         generation: Generation,
         now: UtcMicros,
         clock_error_ns: u64,
-        use_snapshots: bool,
-        custody: Option<Custody>,
+        options: Begin,
     ) -> Result<Self, WriterError> {
+        let Begin {
+            use_snapshots,
+            custody,
+            stamp,
+        } = options;
         db.renew().await?;
         let restored = if use_snapshots {
             Box::pin(snapshot::restore(&mut db, &store)).await?
@@ -286,9 +411,15 @@ impl Writer {
             launched,
             found: Position::new(generation, 0),
             asks: BTreeMap::new(),
+            pending: None,
+            stamp,
         };
         writer.renew_now().await?;
         writer.found = writer.head();
+        if writer.chain.format() == RecordFormat::Two {
+            writer.check_confirmations().await?;
+            writer.catch_up().await?;
+        }
         if writer.book.is_sealed() {
             writer.outcome(now, clock_error_ns).await?;
         }
@@ -410,20 +541,183 @@ impl Writer {
         mut acked: impl FnMut(u64) + Send,
     ) -> Result<Option<Checkpoint>, WriterError> {
         self.running()?;
-        let result = self
-            .archiver
-            .step_noting(&mut self.db, &self.store, &mut acked)
-            .await;
-        if let Err(e) = &result
-            && (e.is_fenced() || e.is_integrity_breach())
-        {
-            self.stopped = true;
+        if let Some(pending) = self.pending {
+            self.confirm(pending).await?;
         }
-        let acknowledged = result?;
+        let mut stops = |segment: &Segment| holds_a_format_2_outcome(segment);
+        loop {
+            let result = self
+                .archiver
+                .step_until(&mut self.db, &self.store, &mut stops, &mut acked)
+                .await;
+            if let Err(e) = &result
+                && (e.is_fenced() || e.is_integrity_breach())
+            {
+                self.stopped = true;
+            }
+            let Some(stopped) = result? else { break };
+            self.pending = Some(stopped);
+            self.confirm(stopped).await?;
+        }
         self.stopped = true;
         self.renew_now().await?;
         self.stopped = false;
-        Ok(acknowledged)
+        Ok(self.archiver.acknowledged())
+    }
+
+    /// Sets where confirmations get their trusted readings (record format 2, section 2): the
+    /// server's clock. Until one is set, or while it answers `None`, an outcome's segment is put
+    /// but not confirmed, and no further segment is defined.
+    pub fn set_stamp(&mut self, stamp: impl FnMut() -> Option<(UtcMicros, u64)> + Send + 'static) {
+        self.stamp = Some(Box::new(stamp));
+    }
+
+    /// Checks every `segment_confirmed` on the active chain against its segment's row, a page at
+    /// a time with a lease check before each read (record format 2, section 2): one that names
+    /// no defined segment, or another last record than the row's, refuses the start, naming the
+    /// segment.
+    async fn check_confirmations(&mut self) -> Result<(), WriterError> {
+        let through = self.chain.head().position.seq();
+        let mut after = 0;
+        loop {
+            check(&mut self.db, Threshold::Unit).await?;
+            let page = self
+                .db
+                .kind_page("segment_confirmed", after, through)
+                .await?;
+            let Some(newest) = page.last() else {
+                return Ok(());
+            };
+            after = newest.position.seq();
+            for r in &page {
+                let Body::SegmentConfirmed { segment, last, .. } = r.body else {
+                    continue;
+                };
+                check(&mut self.db, Threshold::Unit).await?;
+                let row = self.db.segment_row(segment.first()).await?;
+                if row != Some((segment.generation(), last.seq())) {
+                    return Err(WriterError::unexpected(format!(
+                        "the segment_confirmed at {} names segment {segment} ending at {last}, which is not its row's",
+                        r.position
+                    )));
+                }
+            }
+        }
+    }
+
+    /// Confirms every archived segment of a format-2 generation that holds an outcome and has
+    /// no confirmation, oldest first, each in its own transaction with its own fresh reading:
+    /// only segments inside the unbroken run the bucket holds, so a segment defined but not put
+    /// is never confirmed (record format 2, section 2).
+    async fn catch_up(&mut self) -> Result<(), WriterError> {
+        let Some(acknowledged) = self.archiver.acknowledged().map(|c| c.position.seq()) else {
+            return Ok(());
+        };
+        let mut from = self
+            .book
+            .confirmed
+            .last
+            .map_or(1, |last| last.seq().saturating_add(1));
+        loop {
+            check(&mut self.db, Threshold::Unit).await?;
+            let keys = self.db.segments_page(from).await?;
+            if keys.is_empty() {
+                return Ok(());
+            }
+            for key in keys {
+                if key.first() > acknowledged {
+                    return Ok(());
+                }
+                check(&mut self.db, Threshold::Unit).await?;
+                let Some((_, last)) = self.db.segment_row(key.first()).await? else {
+                    return Err(WriterError::unexpected(format!(
+                        "segment {key} is listed but has no row"
+                    )));
+                };
+                if last > acknowledged {
+                    return Ok(());
+                }
+                check(&mut self.db, Threshold::Unit).await?;
+                let outcome = self
+                    .db
+                    .oldest_of_kind("outcome", key.first().saturating_sub(1), last)
+                    .await?;
+                if outcome.is_some_and(|r| r.format == RecordFormat::Two) {
+                    let segment = Stopped {
+                        key,
+                        last: Position::new(key.generation(), last),
+                    };
+                    self.pending = Some(segment);
+                    self.confirm(segment).await?;
+                }
+                from = last.saturating_add(1);
+            }
+        }
+    }
+
+    /// Journals `segment_confirmed` for the segment just put, alone in its own transaction,
+    /// stamped by a trusted reading taken right before it. Without one it changes nothing and
+    /// keeps the confirmation pending; a failed commit stops the writer, and the next start
+    /// confirms the segment.
+    async fn confirm(&mut self, segment: Stopped) -> Result<(), WriterError> {
+        self.stopped = true;
+        self.db.renew().await?;
+        self.db.note(Op::ChronyRead);
+        let read = std::time::Instant::now();
+        let Some((now, clock_error_ns)) = self.stamp.as_mut().and_then(|stamp| stamp()) else {
+            self.stopped = false;
+            return Err(WriterError::refused(
+                "the clock is not trusted, so the archived outcome waits for its confirmation",
+            ));
+        };
+        let mut tx = Tx::new(self.chain.clone(), now);
+        tx.push(
+            None,
+            Body::SegmentConfirmed {
+                segment: segment.key,
+                last: segment.last,
+                clock_error_ns,
+            },
+        )?;
+        self.book.conserved()?;
+        check(&mut self.db, Threshold::Commit).await?;
+        let stale = || {
+            WriterError::refused(
+                "the stamp aged past its bound before its commit, so the confirmation waits for a fresh one",
+            )
+        };
+        if read.elapsed() > fbx_budget::CHRONY_READ_BOUND {
+            self.stopped = false;
+            return Err(stale());
+        }
+        if !self
+            .db
+            .append_by(
+                &tx.records,
+                read.checked_add(fbx_budget::CONFIRMED_WITHIN)
+                    .ok_or_else(stale)?,
+                fbx_budget::COMMIT_MARGIN,
+            )
+            .await?
+        {
+            self.stopped = false;
+            return Err(stale());
+        }
+        self.chain = tx.chain;
+        check(&mut self.db, Threshold::Unit).await?;
+        let tail = self.chain.head().position.seq();
+        let next = self
+            .db
+            .oldest_of_kind("outcome", segment.last.seq(), tail)
+            .await?
+            .map(|r| r.position);
+        self.book.confirmed = Confirmed {
+            last: Some(segment.last),
+            unconfirmed: next,
+        };
+        self.pending = None;
+        self.stopped = false;
+        Ok(())
     }
 
     /// Extends the lease.
@@ -446,6 +740,40 @@ impl Writer {
     /// Fails on a database error.
     pub async fn records(&self) -> Result<Vec<Record>, WriterError> {
         Ok(self.db.records(1).await?)
+    }
+
+    /// The outcomes made public by their segment's confirmation, after `after` (a confirmation's
+    /// and an outcome's sequence numbers), at most [`PUBLISHED_PAGE`]: what spec 1 part 2's
+    /// `batches` and `trades` rows serve under record format 2 (section 2).
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error.
+    pub async fn published(&self, after: (u64, u64)) -> Result<Vec<Published>, WriterError> {
+        self.published_page(after, PUBLISHED_PAGE).await
+    }
+
+    /// The last record of the newest confirmed segment and the oldest outcome of a format-2
+    /// generation after it, the unconfirmed front (record format 2, section 2).
+    #[must_use]
+    pub const fn confirmed(&self) -> (Option<Position>, Option<Position>) {
+        (self.book.confirmed.last, self.book.confirmed.unconfirmed)
+    }
+
+    /// [`Writer::published`] with at most `limit` outcomes, from 1 to [`PUBLISHED_PAGE`].
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error.
+    pub async fn published_page(
+        &self,
+        after: (u64, u64),
+        limit: i64,
+    ) -> Result<Vec<Published>, WriterError> {
+        if !(1..=PUBLISHED_PAGE).contains(&limit) {
+            return Err(WriterError::input("a published page's size"));
+        }
+        Ok(self.db.published_page(after, limit).await?)
     }
 
     /// The final answers to queued requests recorded from sequence number `first` on that the
@@ -1347,4 +1675,14 @@ fn in_range(request: &Request, reference: Option<Price>) -> Result<(), WriterErr
             check_number(expected.get(), "the expected size")
         }
     }
+}
+
+/// Whether `segment` holds an `outcome` of record format 2: the segments that get a
+/// `segment_confirmed` (record format 2, section 2).
+fn holds_a_format_2_outcome(segment: &Segment) -> bool {
+    Segment::parse(&segment.key(), segment.bytes()).is_ok_and(|records| {
+        records
+            .iter()
+            .any(|r| r.format == RecordFormat::Two && matches!(r.body, Body::Outcome { .. }))
+    })
 }

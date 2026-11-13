@@ -137,6 +137,14 @@ pub const BUCKET_ATTEMPT_MAX: Duration = ms(3_000);
 /// The writer role's server-side `transaction_timeout`, a little under [`STATEMENT_BOUND`] so the
 /// server ends a stalled writer transaction before the client gives up on it.
 pub const WRITER_TRANSACTION_BOUND: Duration = ms(2_000);
+/// A segment's confirmation commits within this of its stamp (record format 2, section 2;
+/// spec 1 rule 13).
+pub const CONFIRMED_WITHIN: Duration = ms(2_000);
+/// Kept back from [`CONFIRMED_WITHIN`] for the append request's own transmission to the
+/// database.
+pub const COMMIT_MARGIN: Duration = ms(100);
+/// A clock error above this makes a trade report's time uncertain (record format 2, section 4).
+pub const UNCERTAIN_ABOVE: Duration = ms(1);
 /// The server-side bound on the one transaction that takes the lease.
 pub const LEASE_ACQUIRE_BOUND: Duration = ms(8_000);
 /// The server-side statement, lock and transaction bound on the API's database sessions.
@@ -181,6 +189,10 @@ pub enum Threshold {
     /// Before every bucket call, every statement of the archive and the reconcile, and every
     /// other statement of the start: once a tenth has passed.
     Unit,
+    /// Before a confirmation's clock read: always, so the read and the commit after it fit
+    /// inside one fresh renewal and the commit lands within 2 s of its stamp (record format 2,
+    /// section 2).
+    Renewal,
 }
 
 /// How long after the last renewal a check of `kind` renews.
@@ -189,6 +201,7 @@ pub const fn threshold(kind: Threshold, lease: Duration) -> Duration {
     match kind {
         Threshold::Commit => div(lease, 3),
         Threshold::Unit => div(lease, 10),
+        Threshold::Renewal => Duration::ZERO,
     }
 }
 
@@ -250,20 +263,24 @@ const UNIT: Step = step(Threshold::Unit, Op::Statement);
 const GET: Step = step(Threshold::Unit, Op::BucketGet);
 const PUT: Step = step(Threshold::Unit, Op::BucketPut);
 const TRUST: Step = step(Threshold::Unit, Op::ChronyRead);
+const STAMP: Step = step(Threshold::Renewal, Op::ChronyRead);
 const DECODE: Step = step(Threshold::Unit, Op::Decode);
 const REPLAY: Step = step(Threshold::Unit, Op::ReplayChunk);
 
 /// Every path that runs under the writer's lease and can lead to a write.
 ///
 /// A request can seal a passed time and archive its outcome first, so its steps include the
-/// seal's and the archive's; a start that restores a sealed batch commits its outcome. The writer's
+/// seal's and the archive's; a start that restores a sealed batch commits its outcome. Under
+/// record format 2 an archive that puts a segment holding an outcome reads the clock and commits
+/// the segment's confirmation, and a start confirms each waiting segment the same way, a page of
+/// confirmations, a segment row and an outcome probe before each (record format 2, section 2). The writer's
 /// read-only calls (the whole-journal read and the snapshot drill's checks) are not paths here:
 /// their results go to no client and a takeover fences the next write, so a read that outlasts the
 /// lease cannot cause a double write (fbx-exchange spec 2).
 pub const PATHS: &[Path] = &[
     Path {
         name: "request",
-        steps: &[COMMIT, CHRONY, UNIT, PUT],
+        steps: &[COMMIT, CHRONY, UNIT, PUT, STAMP, COMMIT],
     },
     Path {
         name: "seal",
@@ -279,7 +296,7 @@ pub const PATHS: &[Path] = &[
     },
     Path {
         name: "archive",
-        steps: &[UNIT, PUT],
+        steps: &[UNIT, PUT, STAMP, COMMIT],
     },
     Path {
         name: "reconcile",
@@ -287,7 +304,9 @@ pub const PATHS: &[Path] = &[
     },
     Path {
         name: "start",
-        steps: &[UNIT, GET, DECODE, REPLAY, COMMIT, TRUST],
+        steps: &[
+            UNIT, GET, DECODE, REPLAY, COMMIT, TRUST, UNIT, STAMP, COMMIT,
+        ],
     },
 ];
 

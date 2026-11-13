@@ -990,9 +990,13 @@ async fn run() -> Result<(), String> {
     let generation = Generation::new(rand::rng().random());
     let (now, health) = clock.reading();
     let error_ns = health.outcome_error_ns();
-    let writer = Writer::start(db, store, generation, now, error_ns)
-        .await
-        .map_err(|e| format!("the writer: {e}"))?;
+    let stamps = Arc::clone(&clock);
+    let writer = Writer::start_stamped(db, store, generation, now, error_ns, move || {
+        let (now, health) = stamps.reading();
+        health.synced.then_some((now, health.error_ns))
+    })
+    .await
+    .map_err(|e| format!("the writer: {e}"))?;
     let config = app_config(&s);
     let app = App::start(
         writer,

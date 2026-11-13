@@ -1744,7 +1744,10 @@ async fn a_request_whose_seal_archive_stalls_past_5_seconds_is_refused_as_record
 
 /// Hands `request` to `service`, stepping and asking again while it answers `Opening`: a
 /// request that crosses a scheduled seal time is refused so the next batch takes it.
-async fn taken_once_open<C: Clock, F: Feed>(service: &mut Service<C, F>, request: Request) {
+async fn taken_once_open<C: Clock + 'static, F: Feed>(
+    service: &mut Service<C, F>,
+    request: Request,
+) {
     for _ in 0..20 {
         match service.handle(request).await {
             Err(Refusal::Opening) => service.step().await.expect("step"),
