@@ -296,7 +296,9 @@ impl Writer {
     /// # Errors
     ///
     /// Fails with [`WriterError::is_input`], changing nothing, if a number in the request is
-    /// above 2^53 - 1. Any other failure stops the writer.
+    /// above 2^53 - 1, and with [`WriterError::is_refused`], changing nothing, if it opens an
+    /// account starting with `ff`, the ledgers' prefix, under record format 2. Any other failure
+    /// stops the writer.
     pub async fn handle(
         &mut self,
         request: Request,
@@ -305,6 +307,14 @@ impl Writer {
     ) -> Result<Handled, WriterError> {
         self.running()?;
         in_range(&request, reference)?;
+        if let Request::OpenAccount(account) = request
+            && self.chain.format() == RecordFormat::Two
+            && fbx_journal::is_ledger(account)
+        {
+            return Err(WriterError::refused(
+                "an account starting with ff, the ledgers' prefix, under record format 2",
+            ));
+        }
         self.stopped = true;
         let mut tx = Tx::new(self.chain.clone(), now);
         let answer = self.book.request(&mut tx, request, reference)?;

@@ -420,7 +420,7 @@ impl Keys {
         )))
     }
 
-    /// The account of a Kratos identity, made in state `opening` with a random id if it has
+    /// The account of a Kratos identity, made in state `opening` with a random id outside `ff` if it has
     /// none; two callers racing for one identity get the same row (spec 1 part 2, "Opening an
     /// account"). The flag is `true` once the account is open.
     ///
@@ -428,7 +428,7 @@ impl Keys {
     ///
     /// Fails on a database error or an identity that is not a lowercase UUID.
     pub async fn account_for(&self, identity: &str) -> Result<(AccountId, bool), KeyError> {
-        let drawn: u128 = rand::rng().random();
+        let drawn = outside_ledgers(|| rand::rng().random());
         self.client
             .execute(
                 "INSERT INTO account (identity, account, state) VALUES ($1, $2, 'opening') \
@@ -621,6 +621,17 @@ impl Keys {
             )
             .await?;
         Ok(n == 1)
+    }
+}
+
+/// The first id `draw` gives that does not start with `ff`, the ledgers' prefix under record
+/// format 2 (spec 1c section 3).
+fn outside_ledgers(mut draw: impl FnMut() -> u128) -> u128 {
+    loop {
+        let id = draw();
+        if !fbx_journal::is_ledger(AccountId::new(id)) {
+            return id;
+        }
     }
 }
 
