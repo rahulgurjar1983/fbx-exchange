@@ -195,6 +195,11 @@ enum Read {
     Open,
 }
 
+enum CreationError {
+    Refused,
+    Failed,
+}
+
 enum Command {
     ChangeScopes {
         change: crate::keys::PendingChange,
@@ -207,7 +212,7 @@ enum Command {
     },
     CreateKey {
         creation: crate::keys::PendingCreation,
-        reply: oneshot::Sender<Result<Position, String>>,
+        reply: oneshot::Sender<Result<Position, CreationError>>,
     },
     Write {
         request: Request,
@@ -228,7 +233,8 @@ impl App {
     ///
     /// # Errors
     ///
-    /// Fails if the journal cannot say how this generation began, or the sweep fails.
+    /// Fails if the journal cannot say how this generation began, the sweep or catch-up fails,
+    /// or a catch-up revocation cannot be journaled.
     ///
     /// # Panics
     ///
@@ -268,13 +274,24 @@ impl App {
                 .await
                 .map_err(|e| format!("the recovery's key sweep: {e}"))?;
         }
+        let journal_keys = writer.keys();
+        let revocations = keys
+            .catch_up(&journal_keys)
+            .await
+            .map_err(|e| format!("key catch-up: {e}"))?;
         let generation = format!("{current:032x}");
         let (commands, rx) = mpsc::channel(1_024);
         let ticks = Arc::clone(&clock);
         let mono: Mono = Arc::new(move || ticks.monotonic());
         let seal_interval_ms =
             u64::try_from(service.seal_interval.as_millis()).expect("a seal interval in range");
-        let service = Service::new(writer, clock, feed, service);
+        let mut service = Service::new(writer, clock, feed, service);
+        for (id, account) in revocations {
+            service
+                .revoke_key(account, id)
+                .await
+                .map_err(|e| format!("key catch-up revocation: {e}"))?;
+        }
         let (ack_tx, acknowledged) =
             watch::channel(service.writer().acknowledged().map(|c| c.position));
         let (gate_tx, gate) = watch::channel(gate_of(&service));
@@ -439,8 +456,13 @@ impl AppState {
             {
                 return;
             }
-            let Ok(Ok(position)) = result.await else {
-                return;
+            let position = match result.await {
+                Ok(Ok(position)) => position,
+                Ok(Err(CreationError::Refused)) => {
+                    let _ = state.keys.revoke(id).await;
+                    return;
+                }
+                Ok(Err(CreationError::Failed)) | Err(_) => return,
             };
             let mut acknowledged = state.acknowledged.clone();
             loop {
@@ -642,7 +664,9 @@ async fn run<C: Clock + 'static, F: Feed>(
                         let _ = reply.send(result);
                     }
                     Command::CreateKey { creation, reply } => {
-                        let result = service.create_key(creation).await.map_err(|e| e.to_string());
+                        let result = service.create_key(creation).await.map_err(|e| {
+                            if e.is_refused() { CreationError::Refused } else { CreationError::Failed }
+                        });
                         let _ = reply.send(result);
                     }
                     Command::Write { request, reply } => match service.handle(request).await {
@@ -720,9 +744,11 @@ async fn run<C: Clock + 'static, F: Feed>(
 impl Command {
     fn reply(self, outcome: Result<Answer, Fail>) {
         let reply = match self {
-            Self::CreateKey { reply, .. }
-            | Self::RevokeKey { reply, .. }
-            | Self::ChangeScopes { reply, .. } => {
+            Self::CreateKey { reply, .. } => {
+                let _ = reply.send(Err(CreationError::Failed));
+                return;
+            }
+            Self::RevokeKey { reply, .. } | Self::ChangeScopes { reply, .. } => {
                 let _ = reply.send(Err("the writer has stopped".to_owned()));
                 return;
             }
