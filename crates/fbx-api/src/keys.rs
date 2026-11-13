@@ -9,6 +9,7 @@ use std::sync::Arc;
 use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use fbx_core::AccountId;
+use fbx_journal::{Generation, Position};
 use ipnet::IpNet;
 use rand::{Rng, RngExt};
 use tokio::sync::Mutex;
@@ -175,6 +176,12 @@ pub struct PendingChange {
     pub account: AccountId,
     /// The change kind.
     pub kind: String,
+    /// The requested permissions.
+    pub permissions: Vec<String>,
+    /// The requested IP ranges.
+    pub ranges: Vec<String>,
+    /// The journal position, once recorded.
+    pub position: Option<Position>,
 }
 
 /// A key as the API checks it. Printing it never shows the secret.
@@ -238,6 +245,10 @@ pub enum KeyError {
     InvalidRange(String),
     /// The operation id names a different request.
     Conflict,
+    /// The key is revoked.
+    Revoked,
+    /// A key change is already pending.
+    Pending,
     /// A key store error.
     Other(String),
 }
@@ -245,6 +256,8 @@ pub enum KeyError {
 impl fmt::Display for KeyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Revoked => f.write_str("keys: key is revoked"),
+            Self::Pending => f.write_str("keys: change is pending"),
             Self::Stopped => f.write_str("keys: key fence moved"),
             Self::Conflict => f.write_str("keys: operation conflicts with its original request"),
             Self::WithdrawNeedsRange => f.write_str("keys: withdraw requires an IP range"),
@@ -775,7 +788,9 @@ impl Keys {
         Ok(n == 1)
     }
 
-    /// Starts an owned key's revocation, returning whether it changed, or none if absent.
+    /// Revokes an owned key at once: `Some(true)` when a production key's revocation is now
+    /// pending and must be journaled, `Some(false)` when nothing is to be journaled (a
+    /// certification key, which no record names, or a key already revoked), `None` when absent.
     ///
     /// # Errors
     /// Fails if the fence moved or the database fails.
@@ -788,23 +803,109 @@ impl Keys {
         let tx = client.transaction().await?;
         let row = tx
             .query_opt(
-                "SELECT state FROM api_key WHERE id = $1 AND account = $2 FOR UPDATE",
+                "SELECT state, origin FROM api_key WHERE id = $1 AND account = $2 FOR UPDATE",
                 &[&id.as_slice(), &account.get().to_be_bytes().as_slice()],
             )
             .await?;
         let changed = if let Some(row) = row {
             let state: String = row.get(0);
+            let origin: String = row.get(1);
             if state == "revoked" {
                 Some(false)
-            } else {
-                tx.execute("UPDATE api_key SET state = 'revoked', pending_kind = 'revoke', pending_permissions = NULL, pending_ranges = NULL WHERE id = $1", &[&id.as_slice()]).await?;
+            } else if origin == "production" {
+                tx.execute("UPDATE api_key SET state = 'revoked', pending_kind = 'revoke', pending_permissions = NULL, pending_ranges = NULL, pending_generation = NULL, pending_seq = NULL WHERE id = $1", &[&id.as_slice()]).await?;
                 Some(true)
+            } else {
+                tx.execute(
+                    "UPDATE api_key SET state = 'revoked' WHERE id = $1",
+                    &[&id.as_slice()],
+                )
+                .await?;
+                Some(false)
             }
         } else {
             None
         };
         self.finish(tx).await?;
         Ok(changed)
+    }
+
+    /// Starts a scope change, applying restrictions immediately.
+    ///
+    /// # Errors
+    /// Fails for invalid ranges, revoked or pending keys, a moved fence, or a database error.
+    pub async fn begin_scopes(
+        &self,
+        id: [u8; 16],
+        account: AccountId,
+        permissions: Permissions,
+        ranges: &[IpNet],
+    ) -> Result<bool, KeyError> {
+        permissions.validate_ranges(ranges)?;
+        let mut target: Vec<String> = ranges.iter().map(ToString::to_string).collect();
+        target.sort_unstable();
+        target.dedup();
+        let mut client = self.client.lock().await;
+        let tx = client.transaction().await?;
+        let row = tx.query_opt(
+            "SELECT state, pending_kind, permissions, ranges FROM api_key WHERE id = $1 AND account = $2 FOR UPDATE",
+            &[&id.as_slice(), &account.get().to_be_bytes().as_slice()],
+        ).await?;
+        let Some(row) = row else {
+            self.finish(tx).await?;
+            return Ok(false);
+        };
+        let state: String = row.get(0);
+        let pending: Option<String> = row.get(1);
+        if state == "revoked" {
+            return Err(KeyError::Revoked);
+        }
+        if pending.is_some() {
+            return Err(KeyError::Pending);
+        }
+        let old: Vec<String> = row.get(2);
+        let old_ranges: Vec<String> = row.get(3);
+        let effective: Vec<&str> = permissions
+            .names()
+            .iter()
+            .copied()
+            .filter(|name| old.iter().any(|v| v == name))
+            .collect();
+        let effective_ranges = if old_ranges.is_empty()
+            || (!target.is_empty() && old_ranges.iter().any(|r| !target.contains(r)))
+        {
+            &target
+        } else {
+            &old_ranges
+        };
+        tx.execute(
+            "UPDATE api_key SET permissions = $2, ranges = $3, pending_kind = 'scopes', pending_permissions = $4, pending_ranges = $5 WHERE id = $1",
+            &[&id.as_slice(), &effective, &effective_ranges, &permissions.names(), &target],
+        ).await?;
+        self.finish(tx).await?;
+        Ok(true)
+    }
+
+    /// Stores the position of a pending change under the current fence.
+    /// A crash between append and this update can repeat an identical scope record;
+    /// replay accepts the repeated record.
+    ///
+    /// # Errors
+    /// Fails if the position cannot be stored, the fence moved, or the database fails.
+    pub async fn mark_journaled(
+        &self,
+        id: [u8; 16],
+        kind: &str,
+        position: Position,
+    ) -> Result<bool, KeyError> {
+        let seq = i64::try_from(position.seq())
+            .map_err(|_error| KeyError::Other("invalid change sequence".into()))?;
+        let generation = position.generation().get().to_be_bytes();
+        let mut client = self.client.lock().await;
+        let tx = client.transaction().await?;
+        let count = tx.execute("UPDATE api_key SET pending_generation = $3, pending_seq = $4 WHERE id = $1 AND pending_kind = $2 AND pending_generation IS NULL", &[&id.as_slice(), &kind, &generation.as_slice(), &seq]).await?;
+        self.finish(tx).await?;
+        Ok(count == 1)
     }
 
     /// Clears an archived pending change.
@@ -814,7 +915,18 @@ impl Keys {
     pub async fn finish_change(&self, id: [u8; 16]) -> Result<(), KeyError> {
         let mut client = self.client.lock().await;
         let tx = client.transaction().await?;
-        tx.execute("UPDATE api_key SET pending_kind = NULL, pending_permissions = NULL, pending_ranges = NULL WHERE id = $1 AND pending_kind = 'revoke'", &[&id.as_slice()]).await?;
+        tx.execute("UPDATE api_key SET permissions = CASE WHEN pending_kind = 'scopes' THEN pending_permissions ELSE permissions END, ranges = CASE WHEN pending_kind = 'scopes' THEN pending_ranges ELSE ranges END, pending_kind = NULL, pending_permissions = NULL, pending_ranges = NULL, pending_generation = NULL, pending_seq = NULL WHERE id = $1 AND pending_kind IN ('revoke', 'scopes')", &[&id.as_slice()]).await?;
+        self.finish(tx).await
+    }
+
+    /// Installs an archived scope change if it is still pending.
+    ///
+    /// # Errors
+    /// Fails if the fence moved or the database fails.
+    pub async fn finish_scopes(&self, id: [u8; 16]) -> Result<(), KeyError> {
+        let mut client = self.client.lock().await;
+        let tx = client.transaction().await?;
+        tx.execute("UPDATE api_key SET permissions = pending_permissions, ranges = pending_ranges, pending_kind = NULL, pending_permissions = NULL, pending_ranges = NULL, pending_generation = NULL, pending_seq = NULL WHERE id = $1 AND pending_kind = 'scopes'", &[&id.as_slice()]).await?;
         self.finish(tx).await
     }
 
@@ -826,7 +938,7 @@ impl Keys {
         let client = self.client.lock().await;
         let rows = client
             .query(
-                "SELECT id, account, pending_kind FROM api_key WHERE pending_kind IS NOT NULL",
+                "SELECT id, account, pending_kind, pending_permissions, pending_ranges, pending_generation, pending_seq FROM api_key WHERE pending_kind IS NOT NULL",
                 &[],
             )
             .await?;
@@ -838,10 +950,30 @@ impl Keys {
                         .try_into()
                         .map_err(|_value| KeyError::Other("invalid change identifier".into()))
                 };
+                let generation: Option<Vec<u8>> = row.get(5);
+                let seq: Option<i64> = row.get(6);
+                let position = match (generation, seq) {
+                    (None, None) => None,
+                    (Some(generation), Some(seq)) => {
+                        let generation: [u8; 16] = generation.try_into().map_err(|_error| {
+                            KeyError::Other("invalid change generation".into())
+                        })?;
+                        let seq = u64::try_from(seq)
+                            .map_err(|_error| KeyError::Other("invalid change sequence".into()))?;
+                        Some(Position::new(
+                            Generation::new(u128::from_be_bytes(generation)),
+                            seq,
+                        ))
+                    }
+                    _ => return Err(KeyError::Other("invalid change position".into())),
+                };
                 Ok(PendingChange {
                     id: bytes(0)?,
                     account: AccountId::new(u128::from_be_bytes(bytes(1)?)),
                     kind: row.get(2),
+                    permissions: row.get::<_, Option<Vec<String>>>(3).unwrap_or_default(),
+                    ranges: row.get::<_, Option<Vec<String>>>(4).unwrap_or_default(),
+                    position,
                 })
             })
             .collect()

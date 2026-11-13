@@ -191,6 +191,10 @@ enum Read {
 }
 
 enum Command {
+    ChangeScopes {
+        change: crate::keys::PendingChange,
+        reply: oneshot::Sender<Result<Position, String>>,
+    },
     RevokeKey {
         account: AccountId,
         id: [u8; 16],
@@ -317,35 +321,85 @@ impl App {
 }
 
 impl AppState {
-    fn revoke(self: &Arc<Self>, id: [u8; 16], account: AccountId) {
+    fn revoke(self: &Arc<Self>, id: [u8; 16], account: AccountId, position: Option<Position>) {
         let state = Arc::clone(self);
         tokio::spawn(async move {
-            let (reply, result) = oneshot::channel();
-            if state
-                .commands
-                .send(Command::RevokeKey { account, id, reply })
-                .await
-                .is_err()
-            {
-                return;
-            }
-            let Ok(Ok(position)) = result.await else {
-                return;
-            };
-            let mut acknowledged = state.acknowledged.clone();
-            loop {
-                if acknowledged
-                    .borrow_and_update()
-                    .is_some_and(|p| p.seq() >= position.seq())
+            let position = if let Some(position) = position {
+                position
+            } else {
+                let (reply, result) = oneshot::channel();
+                if state
+                    .commands
+                    .send(Command::RevokeKey { account, id, reply })
+                    .await
+                    .is_err()
                 {
-                    let _ = state.keys.finish_change(id).await;
                     return;
                 }
-                if acknowledged.changed().await.is_err() {
+                let Ok(Ok(position)) = result.await else {
+                    return;
+                };
+                if !matches!(
+                    state.keys.mark_journaled(id, "revoke", position).await,
+                    Ok(true)
+                ) {
                     return;
                 }
-            }
+                position
+            };
+            state.wait_for_change(id, position, false).await;
         });
+    }
+
+    fn change_scopes(self: &Arc<Self>, change: crate::keys::PendingChange) {
+        let state = Arc::clone(self);
+        tokio::spawn(async move {
+            let id = change.id;
+            let position = if let Some(position) = change.position {
+                position
+            } else {
+                let (reply, result) = oneshot::channel();
+                if state
+                    .commands
+                    .send(Command::ChangeScopes { change, reply })
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let Ok(Ok(position)) = result.await else {
+                    return;
+                };
+                if !matches!(
+                    state.keys.mark_journaled(id, "scopes", position).await,
+                    Ok(true)
+                ) {
+                    return;
+                }
+                position
+            };
+            state.wait_for_change(id, position, true).await;
+        });
+    }
+
+    async fn wait_for_change(&self, id: [u8; 16], position: Position, scopes: bool) {
+        let mut acknowledged = self.acknowledged.clone();
+        loop {
+            if acknowledged
+                .borrow_and_update()
+                .is_some_and(|p| p.seq() >= position.seq())
+            {
+                if scopes {
+                    let _ = self.keys.finish_scopes(id).await;
+                } else {
+                    let _ = self.keys.finish_change(id).await;
+                }
+                return;
+            }
+            if acknowledged.changed().await.is_err() {
+                return;
+            }
+        }
     }
 
     fn provision(self: &Arc<Self>, id: [u8; 16]) {
@@ -405,7 +459,9 @@ impl App {
     pub async fn resume_changes(&self) -> Result<(), crate::keys::KeyError> {
         for row in self.state.keys.pending_changes().await? {
             if row.kind == "revoke" {
-                self.state.revoke(row.id, row.account);
+                self.state.revoke(row.id, row.account, row.position);
+            } else if row.kind == "scopes" {
+                self.state.change_scopes(row);
             }
         }
         Ok(())
@@ -484,7 +540,10 @@ impl App {
                         .post(keys_make)
                         .layer(axum::middleware::map_response(uncached_response)),
                 )
-                .route("/v1/keys/{id}", axum::routing::delete(key_revoke))
+                .route(
+                    "/v1/keys/{id}",
+                    axum::routing::delete(key_revoke).patch(key_scopes),
+                )
                 .route("/v1/keys/{id}/confirm", post(key_confirm))
                 .route(
                     "/v1/keys/{id}/addresses",
@@ -555,6 +614,10 @@ async fn run<C: Clock + 'static, F: Feed>(
                 let Some(command) = command else { break };
                 match command {
                     _ if stopped => command.reply(Err(Fail::Stopped)),
+                    Command::ChangeScopes { change, reply } => {
+                        let result = service.change_key_scopes(change).await.map_err(|e| e.to_string());
+                        let _ = reply.send(result);
+                    }
                     Command::RevokeKey { account, id, reply } => {
                         let result = service.revoke_key(account, id).await.map_err(|e| e.to_string());
                         let _ = reply.send(result);
@@ -638,7 +701,9 @@ async fn run<C: Clock + 'static, F: Feed>(
 impl Command {
     fn reply(self, outcome: Result<Answer, Fail>) {
         let reply = match self {
-            Self::CreateKey { reply, .. } | Self::RevokeKey { reply, .. } => {
+            Self::CreateKey { reply, .. }
+            | Self::RevokeKey { reply, .. }
+            | Self::ChangeScopes { reply, .. } => {
                 let _ = reply.send(Err("the writer has stopped".to_owned()));
                 return;
             }
@@ -2280,6 +2345,114 @@ async fn production_make(st: &Arc<AppState>, account: AccountId, body: &[u8]) ->
         .into_response()
 }
 
+fn scopes_form(body: &[u8]) -> Result<(Permissions, Vec<IpNet>), ApiError> {
+    let bad = || ApiError::new(StatusCode::BAD_REQUEST, "body", "invalid key request");
+    let mut form: Value = serde_json::from_slice(body).map_err(|_error| bad())?;
+    let fields = form.as_object_mut().ok_or_else(bad)?;
+    if fields.contains_key("operation_id") {
+        return Err(bad());
+    }
+    fields.insert(
+        "operation_id".into(),
+        json!("00000000000000000000000000000000"),
+    );
+    let encoded = serde_json::to_vec(&form).map_err(|_error| bad())?;
+    let (_, permissions, mut ranges) = production_form(&encoded)?;
+    ranges.sort_unstable_by_key(ToString::to_string);
+    ranges.dedup();
+    Ok((permissions, ranges))
+}
+
+async fn key_scopes(
+    State(st): Shared,
+    ConnectInfo(peer): Peer,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    uncached(key_scopes_inner(st, peer, id, headers, body).await)
+}
+
+async fn key_scopes_inner(
+    st: Arc<AppState>,
+    peer: SocketAddr,
+    id: String,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let account = match st.page_account(&headers, peer, Scope::Trade).await {
+        Ok(a) => a,
+        Err(e) => return st.error(e),
+    };
+    let Some(key) = key_id(&id) else {
+        return st.error(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "no such key",
+        ));
+    };
+    if let Err(e) = st.gate() {
+        return st.error(e);
+    }
+    let (permissions, ranges) = match scopes_form(&body) {
+        Ok(v) => v,
+        Err(e) => return st.error(e),
+    };
+    match st
+        .bounded(
+            "the key store is unavailable",
+            st.keys.begin_scopes(key, account, permissions, &ranges),
+        )
+        .await
+    {
+        Ok(true) => (),
+        Ok(false) => {
+            return st.error(ApiError::new(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "no such key",
+            ));
+        }
+        Err(e) => return st.error(e),
+    }
+    st.change_scopes(crate::keys::PendingChange {
+        id: key,
+        account,
+        kind: "scopes".into(),
+        position: None,
+        permissions: permissions
+            .names()
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect(),
+        ranges: ranges.iter().map(ToString::to_string).collect(),
+    });
+    let delivery = async {
+        loop {
+            if !st
+                .keys
+                .pending_changes()
+                .await?
+                .iter()
+                .any(|row| row.id == key && row.kind == "scopes")
+            {
+                return Ok::<_, KeyError>(());
+            }
+            tokio::time::sleep(fbx_budget::TICK).await;
+        }
+    };
+    let archived = matches!(
+        tokio::time::timeout(fbx_budget::KEY_DELIVERY_WAIT, Box::pin(delivery)).await,
+        Ok(Ok(()))
+    );
+    let status = if archived {
+        StatusCode::OK
+    } else {
+        StatusCode::ACCEPTED
+    };
+    (status, Json(json!({"key_id": id, "permissions": permissions.names(), "ip_ranges": ranges.iter().map(ToString::to_string).collect::<Vec<_>>(), "withdraw": permissions.can_withdraw()}))).into_response()
+}
+
 async fn key_revoke(
     State(st): Shared,
     ConnectInfo(peer): Peer,
@@ -2307,7 +2480,8 @@ async fn key_revoke(
         )
         .await
     {
-        Ok(Some(_)) => (),
+        Ok(Some(true)) => st.revoke(key, account, None),
+        Ok(Some(false)) => (),
         Ok(None) => {
             return st.error(ApiError::new(
                 StatusCode::NOT_FOUND,
@@ -2317,7 +2491,6 @@ async fn key_revoke(
         }
         Err(e) => return st.error(e),
     }
-    st.revoke(key, account);
     let delivery = async {
         loop {
             if !st
@@ -2502,6 +2675,18 @@ impl AppState {
                         StatusCode::BAD_REQUEST,
                         "permissions",
                         "invalid key permissions or ranges",
+                    ))
+                } else if matches!(error.downcast_ref::<KeyError>(), Some(KeyError::Revoked)) {
+                    Err(ApiError::new(
+                        StatusCode::CONFLICT,
+                        "revoked",
+                        "key is revoked",
+                    ))
+                } else if matches!(error.downcast_ref::<KeyError>(), Some(KeyError::Pending)) {
+                    Err(ApiError::new(
+                        StatusCode::CONFLICT,
+                        "pending",
+                        "key change is pending",
                     ))
                 } else if matches!(error.downcast_ref::<KeyError>(), Some(KeyError::Conflict)) {
                     Err(ApiError::new(

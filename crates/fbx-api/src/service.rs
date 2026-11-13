@@ -364,6 +364,30 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
         }
     }
 
+    /// Journals a scope change.
+    ///
+    /// # Errors
+    /// Fails if the writer refuses the change.
+    pub async fn change_key_scopes(
+        &mut self,
+        change: crate::keys::PendingChange,
+    ) -> Result<Position, WriterError> {
+        let reading = self.read();
+        let (now, _) = self.stamp(&reading);
+        let position = self
+            .writer
+            .change_key_scopes(
+                change.account,
+                change.id,
+                change.permissions,
+                change.ranges,
+                now,
+            )
+            .await?;
+        self.wrote();
+        Ok(position)
+    }
+
     /// The next scheduled time to seal or skip, once the clock has placed the schedule.
     #[must_use]
     pub fn next_seal(&self) -> Option<UtcMicros> {
