@@ -24,7 +24,7 @@ use tokio_postgres::Client;
 
 use crate::clock::Clock;
 use crate::feed::Feed;
-use crate::keys::{KeyError, KeyState, Keys, Permissions, Scope};
+use crate::keys::{Admission, KeyError, KeyState, Keys, Permissions, Scope};
 use crate::service::{Refusal, Service, ServiceConfig};
 use crate::signing::{self, Headers, SignError};
 
@@ -1338,35 +1338,36 @@ impl AppState {
                 format!("over {} requests a second", self.config.requests_per_second),
             ));
         }
-        let admitted = self
+        match self
             .bounded(
                 "the key store is unavailable",
-                self.keys.admit(signed.key, signed.nonce),
+                self.keys.admit(signed.key, signed.nonce, need, ip),
             )
-            .await?;
-        if !admitted {
-            return Err(ApiError::new(
-                StatusCode::UNAUTHORIZED,
-                "nonce",
-                "a nonce not above the key's last one, or a key that is not active",
-            ));
-        }
-        if need == Scope::Trade && !key.permissions.can_trade() {
-            return Err(ApiError::new(
-                StatusCode::FORBIDDEN,
-                "scope",
-                "a read key cannot trade",
-            ));
-        }
-        if !key.ranges.is_empty() && !key.ranges.iter().any(|r| r.contains(&ip)) {
-            return Err(ApiError::new(
-                StatusCode::FORBIDDEN,
-                "address",
-                "this key does not work from here",
-            ));
-        }
-        if key.ranges.is_empty() {
-            self.remembered(key.id, ip).await?;
+            .await?
+        {
+            Admission::Refused => {
+                return Err(ApiError::new(
+                    StatusCode::UNAUTHORIZED,
+                    "nonce",
+                    "a nonce not above the key's last one, or a key that is not active",
+                ));
+            }
+            Admission::Permission => {
+                return Err(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "scope",
+                    format!("this key lacks the {} permission", scope_name(need)),
+                ));
+            }
+            Admission::Address => {
+                return Err(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "address",
+                    "this key does not work from here",
+                ));
+            }
+            Admission::Admitted { open: true } => self.remembered(key.id, ip).await?,
+            Admission::Admitted { open: false } => (),
         }
         Ok(key.account)
     }
@@ -2139,6 +2140,7 @@ const fn scope_name(scope: Scope) -> &'static str {
     match scope {
         Scope::Read => "read",
         Scope::Trade => "trade",
+        Scope::Withdraw => "withdraw",
     }
 }
 

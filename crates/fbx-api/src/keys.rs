@@ -26,6 +26,8 @@ pub enum Scope {
     Read,
     /// Read and trade.
     Trade,
+    /// Withdraw funds.
+    Withdraw,
 }
 
 /// A canonical set of permissions, always including read.
@@ -67,6 +69,16 @@ impl Permissions {
     #[must_use]
     pub const fn can_withdraw(self) -> bool {
         self.withdraw
+    }
+
+    /// Whether this set permits the requested scope.
+    #[must_use]
+    pub const fn allows(self, need: Scope) -> bool {
+        match need {
+            Scope::Read => true,
+            Scope::Trade => self.can_trade(),
+            Scope::Withdraw => self.can_withdraw(),
+        }
     }
 
     /// Permission names in canonical sorted order.
@@ -294,6 +306,24 @@ pub enum FencePoint {
     Before,
     /// After acquiring the fence lock.
     Locked,
+    /// Before an admission reads its key.
+    Admit,
+}
+
+/// The outcome of checking a signed request against the current key row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Admission {
+    /// The request is admitted; open keys have no IP ranges.
+    Admitted {
+        /// Whether the key has no IP ranges.
+        open: bool,
+    },
+    /// The key is absent, inactive, or the nonce was already spent.
+    Refused,
+    /// The key lacks the requested permission.
+    Permission,
+    /// The address is outside the key's ranges.
+    Address,
 }
 
 /// An asynchronous test hook for fence ordering.
@@ -1306,26 +1336,63 @@ impl Keys {
         Ok(())
     }
 
-    /// Admits a request: in one statement, sets the key's last nonce to `nonce` if the key is
-    /// active and `nonce` is above its last one. `false` means a replay, a stale nonce, or a key
-    /// that is not active.
+    /// Checks current key state and spends the nonce before checking permission and address.
     ///
     /// # Errors
     ///
-    /// Fails on a database error.
-    pub async fn admit(&self, id: [u8; 16], nonce: u64) -> Result<bool, KeyError> {
+    /// Fails on a database error or an invalid stored permission or range.
+    pub async fn admit(
+        &self,
+        id: [u8; 16],
+        nonce: u64,
+        need: Scope,
+        ip: IpAddr,
+    ) -> Result<Admission, KeyError> {
+        if let Some(hook) = &self.hook {
+            hook(FencePoint::Admit).await;
+        }
         let mut client = self.client.lock().await;
         let tx = client.transaction().await?;
         let nonce = i64::try_from(nonce).map_err(|e| KeyError::Other(e.to_string()))?;
-        let n = tx
-            .execute(
-                "UPDATE api_key SET last_nonce = $2 WHERE id = $1 AND state = 'active' \
-                 AND last_nonce < $2",
-                &[&id.as_slice(), &nonce],
-            )
-            .await?;
+        let row = tx.query_opt(
+            "SELECT state, permissions, ranges, last_nonce FROM api_key WHERE id = $1 FOR UPDATE",
+            &[&id.as_slice()],
+        ).await?;
+        let result = if let Some(row) = row {
+            let state: String = row.get(0);
+            let last_nonce: i64 = row.get(3);
+            if state != "active" || nonce <= last_nonce {
+                Admission::Refused
+            } else {
+                tx.execute(
+                    "UPDATE api_key SET last_nonce = $2 WHERE id = $1",
+                    &[&id.as_slice(), &nonce],
+                )
+                .await?;
+                let permissions: Vec<String> = row.get(1);
+                let ranges: Vec<String> = row.get(2);
+                let ranges: Vec<IpNet> = ranges
+                    .iter()
+                    .map(|r| {
+                        r.parse()
+                            .map_err(|_e| KeyError::Other(format!("a bad range {r}")))
+                    })
+                    .collect::<Result<_, _>>()?;
+                if !read_permissions(&permissions)?.allows(need) {
+                    Admission::Permission
+                } else if !ranges.is_empty() && !ranges.iter().any(|r| r.contains(&ip)) {
+                    Admission::Address
+                } else {
+                    Admission::Admitted {
+                        open: ranges.is_empty(),
+                    }
+                }
+            }
+        } else {
+            Admission::Refused
+        };
         self.finish(tx).await?;
-        Ok(n == 1)
+        Ok(result)
     }
 }
 
