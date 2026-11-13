@@ -5,7 +5,7 @@ use std::time::Duration;
 use fbx_budget::Threshold;
 use fbx_core::engine::{Answer, Engine, Place};
 use fbx_core::{AccountId, Lots, OrderId, Price};
-use fbx_io::{Archiver, JournalDb, SegmentStore, Stopped};
+use fbx_io::{Archiver, JournalDb, Published, SegmentStore, Stopped};
 use fbx_journal::{
     Asset, Block, Body, BroadcastResult, Chain, Checkpoint, Custody, CustodyEvent, Feed,
     Generation, Identity, MAX_JSON_INT, MarketLimits, OperatorKey, Position, ProofAttempt,
@@ -113,6 +113,9 @@ pub struct Writer {
 /// A trusted clock reading for a `segment_confirmed`: its time and error, or `None` while the
 /// clock is not trusted (spec 1 Records 7).
 type Stamp = dyn FnMut() -> Option<(UtcMicros, u64)> + Send;
+
+/// The most outcomes one [`Writer::published`] call returns.
+pub const PUBLISHED_PAGE: i64 = 100;
 
 /// The answer to an account's request for its deposit address on a rail (record format 2,
 /// section 5).
@@ -628,6 +631,30 @@ impl Writer {
     /// Fails on a database error.
     pub async fn records(&self) -> Result<Vec<Record>, WriterError> {
         Ok(self.db.records(1).await?)
+    }
+
+    /// The outcomes made public by their segment's confirmation, after `after` (a confirmation's
+    /// and an outcome's sequence numbers), at most [`PUBLISHED_PAGE`]: what spec 1 part 2's
+    /// `batches` and `trades` rows serve under record format 2 (section 2).
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error.
+    pub async fn published(&self, after: (u64, u64)) -> Result<Vec<Published>, WriterError> {
+        self.published_page(after, PUBLISHED_PAGE).await
+    }
+
+    /// [`Writer::published`] with at most `limit` outcomes.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error.
+    pub async fn published_page(
+        &self,
+        after: (u64, u64),
+        limit: i64,
+    ) -> Result<Vec<Published>, WriterError> {
+        Ok(self.db.published_page(after, limit).await?)
     }
 
     /// The final answers to queued requests recorded from sequence number `first` on that the

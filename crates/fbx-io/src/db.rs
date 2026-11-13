@@ -2,7 +2,9 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use fbx_core::AccountId;
-use fbx_journal::{Checkpoint, Generation, Position, Record, RecordHash, Segment, SegmentKey};
+use fbx_journal::{
+    Body, Checkpoint, Generation, Position, Record, RecordHash, Segment, SegmentKey, UtcMicros,
+};
 use tokio_postgres::{Client, GenericClient, NoTls};
 
 use fbx_budget::Op;
@@ -497,6 +499,47 @@ impl JournalDb {
             .pop())
     }
 
+    /// The outcomes made public by their segment's `segment_confirmed`, after `after` (a
+    /// confirmation's and an outcome's sequence numbers), at most `limit`, in confirmation then
+    /// outcome order (record format 2, section 2): an outcome pending when an earlier page was
+    /// read appears once its confirmation commits, after that page's cursor, so none is skipped.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error or a confirmation line that is not a record.
+    pub async fn published_page(
+        &self,
+        after: (u64, u64),
+        limit: i64,
+    ) -> Result<Vec<Published>, IoError> {
+        self.statement();
+        bounded(async {
+            self.client
+                .query(
+                    PUBLISHED_PAGE,
+                    &[&seq_param(after.0)?, &seq_param(after.1)?, &limit],
+                )
+                .await?
+                .iter()
+                .map(|row| {
+                    let confirmation = Record::parse_line(row.get(0))?;
+                    let Body::SegmentConfirmed { clock_error_ns, .. } = confirmation.body else {
+                        return Err(IoError::invalid("a published row of another kind"));
+                    };
+                    Ok(Published {
+                        outcome: Position::new(generation(row.get(2))?, seq_value(row.get(1))?),
+                        watermark: confirmation.position,
+                        time: confirmation.time,
+                        clock_error_ns,
+                        uncertain: clock_error_ns > UNCERTAIN_ABOVE_NS,
+                        earlier: row.get(3),
+                    })
+                })
+                .collect()
+        })
+        .await
+    }
+
     /// The record at `seq`, if the journal holds one (record format 2, section 4: a
     /// `segment_confirmed` range's first record).
     ///
@@ -737,6 +780,16 @@ const KIND_PAGE: &str = "SELECT line FROM journal WHERE kind = $1 AND seq > $2 A
 const NEWEST_OF_KIND: &str = "SELECT line FROM journal WHERE kind = $1 AND seq > $2 \
                               AND seq <= $3 ORDER BY seq DESC LIMIT 1";
 const RECORD_AT: &str = "SELECT line FROM journal WHERE seq = $1";
+/// A clock error above 1 ms makes a trade report's time uncertain (record format 2, section 4).
+const UNCERTAIN_ABOVE_NS: u64 = 1_000_000;
+const PUBLISHED_PAGE: &str = "SELECT c.line, o.seq, o.generation, EXISTS (\
+       SELECT 1 FROM journal r WHERE r.kind = 'region_loss_recovery' \
+       AND r.seq > (c.line::jsonb -> 'body' -> 'last' ->> 'seq')::bigint AND r.seq < c.seq) \
+     FROM journal c JOIN journal o ON o.kind = 'outcome' \
+       AND o.seq >= split_part(c.line::jsonb -> 'body' ->> 'segment', '/', 2)::bigint \
+       AND o.seq <= (c.line::jsonb -> 'body' -> 'last' ->> 'seq')::bigint \
+     WHERE c.kind = 'segment_confirmed' AND (c.seq, o.seq) > ($1, $2) \
+     ORDER BY c.seq, o.seq LIMIT $3";
 const OTHERS_IN_RANGE: &str = "SELECT count(*) FROM journal WHERE seq >= $1 AND seq <= $2 \
                                AND generation <> $3";
 const OLDEST_OF_KIND: &str = "SELECT line FROM journal WHERE kind = $1 AND seq > $2 \
@@ -788,4 +841,22 @@ fn generation(bytes: &[u8]) -> Result<Generation, IoError> {
         .try_into()
         .map_err(|_e| IoError::invalid("a generation is not 16 bytes"))?;
     Ok(Generation::new(u128::from_be_bytes(raw)))
+}
+
+/// An outcome made public by its segment's confirmation (record format 2, section 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Published {
+    /// The outcome.
+    pub outcome: Position,
+    /// The confirmation's position: the watermark of an answer that shows the outcome.
+    pub watermark: Position,
+    /// The publication time: the confirmation's time.
+    pub time: UtcMicros,
+    /// The error of the reading that stamped it.
+    pub clock_error_ns: u64,
+    /// Whether that error is above 1 ms, so the time is uncertain.
+    pub uncertain: bool,
+    /// Whether a recovery on the active chain lies between the segment and its confirmation:
+    /// the report "may have been published earlier".
+    pub earlier: bool,
 }
