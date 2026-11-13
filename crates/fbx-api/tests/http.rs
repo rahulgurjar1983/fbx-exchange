@@ -4985,3 +4985,92 @@ async fn production_creation_requires_aal2_and_csrf() {
         "the same form with AAL2 and CSRF is taken: {status} {v}"
     );
 }
+
+#[tokio::test]
+async fn a_revoked_key_cannot_change_scopes() {
+    let p = Box::pin(production_page()).await;
+    let (status, made) = p.make(&production_form()).await;
+    assert_eq!(status, 201, "{made}");
+    let target = format!("/v1/keys/{}", made["key_id"].as_str().expect("id"));
+    assert_eq!(p.delete(&target).await.0, 200);
+    let (status, body, _) =
+        p.s.with_cookie(
+            &p.cookie,
+            "PATCH",
+            &target,
+            &p.write,
+            &json!({"permissions": ["read"], "ip_ranges": [], "withdraw": false}),
+        )
+        .await;
+    assert_eq!(status, 409, "{body}");
+}
+
+#[tokio::test]
+async fn a_repeated_revocation_writes_one_record() {
+    let p = Box::pin(production_page()).await;
+    let (status, made) = p.make(&production_form()).await;
+    assert_eq!(status, 201, "{made}");
+    let id = made["key_id"].as_str().expect("id");
+    let target = format!("/v1/keys/{id}");
+    assert_eq!(p.delete(&target).await.0, 200);
+    assert_eq!(p.delete(&target).await.0, 200);
+    let count: i64 = connect(&p.s.parts.journal_admin).await.query_one(
+        "SELECT count(*) FROM journal WHERE line::jsonb ->> 'kind' = 'key_revoked' AND line::jsonb -> 'body' ->> 'key_id' = $1",
+        &[&id],
+    ).await.expect("revocation count").get(0);
+    assert_eq!(count, 1);
+}
+
+#[tokio::test]
+async fn revocation_refuses_signed_requests_before_archival() {
+    let p = Box::pin(production_page()).await;
+    let (status, made) = p.make(&production_form()).await;
+    assert_eq!(status, 201, "{made}");
+    let id = made["key_id"].as_str().expect("id");
+    let key = Key {
+        id: unhex(id),
+        secret: unhex(made["secret"].as_str().expect("secret")),
+    };
+    until_archived(&p.s).await;
+    p.s.parts.cut.cut();
+    let (status, body) = p.delete(&format!("/v1/keys/{id}")).await;
+    assert_eq!(status, 202, "{body}");
+    assert_eq!(
+        p.s.call(&key, "GET", "/v1/balance", Value::Null).await.0,
+        401
+    );
+    p.s.parts.cut.mend();
+}
+
+#[tokio::test]
+async fn removing_trade_blocks_signed_orders_before_archival() {
+    let p = Box::pin(production_page()).await;
+    let mut form = production_form();
+    form["permissions"] = json!(["read", "trade"]);
+    let (status, made) = p.make(&form).await;
+    assert_eq!(status, 201, "{made}");
+    let id = made["key_id"].as_str().expect("id");
+    let key = Key {
+        id: unhex(id),
+        secret: unhex(made["secret"].as_str().expect("secret")),
+    };
+    until_archived(&p.s).await;
+    p.s.parts.cut.cut();
+    let (status, body, _) =
+        p.s.with_cookie(
+            &p.cookie,
+            "PATCH",
+            &format!("/v1/keys/{id}"),
+            &p.write,
+            &json!({"permissions": ["read"], "ip_ranges": [], "withdraw": false}),
+        )
+        .await;
+    assert_eq!(status, 202, "{body}");
+    assert_eq!(
+        p.s.call(&key, "POST", "/v1/orders", order(1, "buy", 10_000_000, 1))
+            .await
+            .0,
+        403
+    );
+    p.s.parts.cut.mend();
+}
