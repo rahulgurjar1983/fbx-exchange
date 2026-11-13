@@ -684,6 +684,8 @@ impl Writer {
                 clock_error_ns,
             },
         )?;
+        self.book.conserved()?;
+        check(&mut self.db, Threshold::Commit).await?;
         let age = read.elapsed();
         let Some(left) = CONFIRMED_WITHIN
             .checked_sub(age)
@@ -695,8 +697,6 @@ impl Writer {
                 "the stamp aged past the clock read's bound before its commit, so the confirmation waits for a fresh one",
             ));
         };
-        self.book.conserved()?;
-        check(&mut self.db, Threshold::Commit).await?;
         self.db.append_within(&tx.records, left).await?;
         self.chain = tx.chain;
         check(&mut self.db, Threshold::Unit).await?;
