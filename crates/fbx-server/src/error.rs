@@ -51,6 +51,14 @@ impl WriterError {
         }
     }
 
+    /// A replay error with `note` after its detail; any other error as it is.
+    pub(crate) fn noting(self, note: &str) -> Self {
+        match self.kind {
+            Kind::Replay(at, detail) => Self::replay(at, format!("{detail}; {note}")),
+            _ => self,
+        }
+    }
+
     pub(crate) fn replay(at: Position, detail: impl fmt::Display) -> Self {
         Self {
             kind: Kind::Replay(at, detail.to_string()),
