@@ -4108,7 +4108,7 @@ async fn after_a_region_loss_recovery_every_active_key_is_suspended_until_its_ac
     let made: [u8; 16] = unhex(made["id"].as_str().expect("an id"));
     assert_eq!(
         r.keys
-            .suspend_for(r.g2.get())
+            .recover(r.g2.get(), &[])
             .await
             .expect("the sweep again"),
         0,
@@ -4147,7 +4147,7 @@ async fn a_key_suspended_for_one_recovery_and_never_confirmed_is_suspended_again
         .expect("a key");
     assert!(keys.revoke(revoked).await.expect("revoked"));
     assert_eq!(
-        keys.suspend_for(g2).await.expect("G2's sweep"),
+        keys.recover(g2, &[]).await.expect("G2's sweep"),
         1,
         "the one active key"
     );
@@ -4156,7 +4156,7 @@ async fn a_key_suspended_for_one_recovery_and_never_confirmed_is_suspended_again
         ("suspended".to_owned(), Some(g2.to_be_bytes().to_vec()))
     );
     assert_eq!(
-        keys.suspend_for(g3).await.expect("G3's sweep"),
+        keys.recover(g3, &[]).await.expect("G3's sweep"),
         1,
         "the key G2 suspended, never confirmed"
     );
@@ -4182,7 +4182,7 @@ async fn a_key_suspended_for_one_recovery_and_never_confirmed_is_suspended_again
         "confirmed during G3"
     );
     assert_eq!(
-        keys.suspend_for(g3).await.expect("G3's sweep again"),
+        keys.recover(g3, &[]).await.expect("G3's sweep again"),
         0,
         "a restart mid-G3"
     );
@@ -4232,13 +4232,13 @@ async fn a_key_the_command_makes_after_the_sweep_is_not_swept_again() {
         .create_active(A, Scope::Read, &[])
         .await
         .expect("a key");
-    assert_eq!(keys.suspend_for(g2).await.expect("G2's sweep"), 1);
+    assert_eq!(keys.recover(g2, &[]).await.expect("G2's sweep"), 1);
     let (after, _) = keys
         .create_active(A, Scope::Read, &[])
         .await
         .expect("a key made in G2");
     assert_eq!(
-        keys.suspend_for(g2).await.expect("G2's sweep again"),
+        keys.recover(g2, &[]).await.expect("G2's sweep again"),
         0,
         "a restart mid-G2"
     );
