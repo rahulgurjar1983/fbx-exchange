@@ -9363,6 +9363,11 @@ async fn answers(writer: &mut Writer, h: &History) -> Vec<String> {
     );
     add("sent", send(writer, h.w2, 2, 3).await);
     add("reopened", reopen(writer, h.w1, 1, 1).await);
+    add("completed", complete(writer, h.w2, 1, 2, 211).await);
+    add(
+        "a cancel attempt prepared",
+        prepare(writer, attempt(h.w3, 2, AttemptKind::Cancel, 5)).await,
+    );
     add("paid twice", pay_twice(writer, h.w2, 2, 3, 212).await);
     add(
         "failed",
@@ -9426,6 +9431,26 @@ async fn a_writer_restored_from_encoding_4_answers_as_a_writer_replayed_from_the
     .await
     .expect("a replay from the launch");
     let from_launch = answers(&mut replayed, &h).await;
+    for repeat in [
+        "credit, latest occurrence",
+        "request",
+        "prepared",
+        "sent",
+        "reopened",
+        "completed",
+        "a cancel attempt prepared",
+        "paid twice",
+        "failed",
+    ] {
+        let answer = from_snapshot
+            .iter()
+            .find(|a| a.starts_with(&format!("{repeat}: ")))
+            .unwrap_or_else(|| panic!("{repeat}: answered"));
+        assert!(
+            answer.starts_with(&format!("{repeat}: Ok(")),
+            "a repeat answers its first record: {answer}"
+        );
+    }
     for (restored, replayed) in from_snapshot.iter().zip(&from_launch) {
         assert_eq!(
             restored, replayed,
@@ -9564,6 +9589,35 @@ fn encoding_4_plants() -> Vec<(&'static str, Plant, &'static str)> {
                     ciborium::Value::Text("bcrt1qanotherwithdrawaladdressxxxxxxxxx".to_owned());
             },
             "withdrawals differ",
+        ),
+        (
+            "a debt for an account the engine does not hold, another's BTC raised to match",
+            |v| {
+                let ciborium::Value::Array(debts) = field(field(v, "custody"), "debt") else {
+                    panic!("debt")
+                };
+                let mut absent = vec![0_u8; 16];
+                absent[15] = 3;
+                debts.push(ciborium::Value::Array(vec![
+                    ciborium::Value::Bytes(absent),
+                    ciborium::Value::Text("BTC".to_owned()),
+                    int(1_000),
+                ]));
+                let b = item(
+                    item(field(field(field(v, "book"), "engine"), "accounts"), 1),
+                    1,
+                );
+                let available = field(field(b, "funds"), "btc_available");
+                let now =
+                    u64::try_from(available.as_integer().expect("an integer")).expect("a u64");
+                *available = int(now + 1_000);
+            },
+            "hold or debt of account 00000000000000000000000000000003",
+        ),
+        (
+            "a listing of rule version 1 after a format-2 launch",
+            |v| *field(field(v, "terms"), "rule_version") = int(1),
+            "its listing's rule version",
         ),
     ]
 }
@@ -9891,4 +9945,57 @@ async fn a_writer_restored_from_encoding_4_holds_no_cut_and_reconciles_a_fresh_o
         .await
         .expect("a reconciliation of the fresh cut");
     restarted(&w, writer).await;
+}
+
+#[tokio::test]
+async fn a_restore_books_a_limits_change_so_a_credit_out_under_a_raised_cap_is_taken() {
+    let w = world().await;
+    let custody = || {
+        signed_custody(deposit_rails())
+            .with_limits(usdt_net(Some(0)))
+            .expect("limits")
+    };
+    let mut writer = w
+        .start_format_2_with("a", custody())
+        .await
+        .expect("a launch with a net of 0");
+    handle(&mut writer, Request::OpenAccount(A)).await;
+    writer.request_address(A, USDT_RAIL).expect("asked");
+    writer
+        .address(
+            A,
+            USDT_RAIL,
+            USDT_ADDRESS_A.to_owned(),
+            UtcMicros::new(T0 + 2_000),
+        )
+        .await
+        .expect("bound");
+    let held = usdt(1_000_000, 1);
+    assert_eq!(
+        arrived(&mut writer, held.clone()).await,
+        "deposit_suspense over_limit"
+    );
+    change(&mut writer, &usdt_net(Some(50_000_000)), 1)
+        .await
+        .expect("the cap raised");
+    credit_out(&mut writer, &held, 1, A)
+        .await
+        .expect("room under the raised cap");
+    let covers = writer
+        .snapshot(UtcMicros::new(NOW))
+        .await
+        .expect("an encoding-4 snapshot");
+    drop(writer);
+    tokio::time::sleep(PAST_LEASE).await;
+    let restored = w
+        .start_format_2_with("b", custody())
+        .await
+        .expect("a start");
+    assert_eq!(
+        restored.restored_from(),
+        Some(covers),
+        "taken: {:?}",
+        restored.passed_over()
+    );
+    assert_eq!(restored.engine().funds(A).usdt_available, 1_000_000);
 }
