@@ -9719,6 +9719,22 @@ fn restore_rule_plants() -> Vec<(&'static str, Plant, &'static str)> {
             },
             "dispositions differ",
         ),
+        (
+            "an in-flight withdrawal named sending",
+            |v| {
+                let ciborium::Value::Array(withdrawals) = field(field(v, "custody"), "withdrawals")
+                else {
+                    panic!("withdrawals")
+                };
+                let state = withdrawals
+                    .iter_mut()
+                    .map(|w| field(item(w, 1), "state"))
+                    .find(|s| s.as_text() == Some("in_flight"))
+                    .expect("an in-flight withdrawal");
+                *state = ciborium::Value::Text("sending".to_owned());
+            },
+            "sending, but its newest attempt is sent",
+        ),
     ]
 }
 
@@ -9906,8 +9922,8 @@ async fn a_replay_from_the_launch_refuses_a_named_encoding_4_object_whose_flow_n
             };
             assert!(e.is_replay(), "{name}: {e}");
             assert!(
-                e.to_string().contains("Snapshot {"),
-                "{name}: the replay names the snapshot record: {e}"
+                e.to_string().contains("but the writer writes Snapshot {"),
+                "{name}: the replayed state's snapshot is not the one named: {e}"
             );
         }
     }
@@ -11677,15 +11693,45 @@ fn holds_every_kind(lines: &[String]) {
     }
 }
 
+/// Records a repeat's answer after checking it wrote nothing and is what a repeat must be: the
+/// position of a record of `kind`, or a refusal when `kind` is empty.
 fn kept(
     out: &mut Vec<String>,
+    kinds: &[(Position, String)],
     what: &str,
-    answer: impl std::fmt::Debug,
+    kind: &str,
+    answer: &Result<Position, WriterError>,
     before: Position,
     after: Position,
 ) {
     assert_eq!(before, after, "{what}: a repeat writes nothing");
+    match answer {
+        Ok(at) => assert_eq!(
+            kinds.iter().find(|(p, _)| p == at).map(|(_, k)| k.as_str()),
+            Some(kind),
+            "{what}: answers a {kind} record"
+        ),
+        Err(e) => assert!(kind.is_empty(), "{what}: refused: {e}"),
+    }
     out.push(format!("{what}: {answer:?}"));
+}
+
+/// Each record's kind by position.
+async fn kinds_of(writer: &Writer) -> Vec<(Position, String)> {
+    writer
+        .records()
+        .await
+        .expect("records")
+        .iter()
+        .map(|r| {
+            let line: serde_json::Value =
+                serde_json::from_str(&r.to_line().expect("a line")).expect("JSON");
+            (
+                r.position,
+                line["kind"].as_str().expect("a kind").to_owned(),
+            )
+        })
+        .collect()
 }
 
 /// What a writer answers about [`every_kind_history`]: its views and every repeatable call,
@@ -11706,17 +11752,42 @@ async fn every_answers(writer: &mut Writer, e: &Every) -> Vec<String> {
         format!("{:?}", writer.confirmed()),
         format!("{:?}", writer.published_page((0, 0), 100).await),
     ];
+    let kinds = &kinds_of(writer).await;
     let b = head(writer).await;
     let r = writer.address(A, BTC_RAIL, ADDRESS_A.to_owned(), now).await;
-    kept(&mut out, "address", r, b, head(writer).await);
+    kept(
+        &mut out,
+        kinds,
+        "address",
+        "deposit_address",
+        &r,
+        b,
+        head(writer).await,
+    );
     let r = writer
         .house_address(BTC_RAIL, HOUSE_BTC.to_owned(), now)
         .await;
-    kept(&mut out, "house address", r, b, head(writer).await);
+    kept(
+        &mut out,
+        kinds,
+        "house address",
+        "house_address",
+        &r,
+        b,
+        head(writer).await,
+    );
     let r = credit(writer, BTC_RAIL, btc(ADDRESS_A, 200_000, 1), block(201)).await;
-    kept(&mut out, "credit", r, b, head(writer).await);
-    repeats_of_the_history(writer, e, b, &mut out).await;
-    repeats_after_s4(writer, e, b, &mut out).await;
+    kept(
+        &mut out,
+        kinds,
+        "credit",
+        "deposit_credited",
+        &r,
+        b,
+        head(writer).await,
+    );
+    repeats_of_the_history(writer, e, kinds, b, &mut out).await;
+    repeats_after_s4(writer, e, kinds, b, &mut out).await;
     out
 }
 
@@ -11724,76 +11795,269 @@ async fn every_answers(writer: &mut Writer, e: &Every) -> Vec<String> {
 async fn repeats_of_the_history(
     writer: &mut Writer,
     e: &Every,
+    kinds: &[(Position, String)],
     b: Position,
     out: &mut Vec<String>,
 ) {
     let h = &e.h;
     let r = credit(writer, BTC_RAIL, h.again.clone(), block(215)).await;
-    kept(out, "credit, latest occurrence", r, b, head(writer).await);
+    kept(
+        out,
+        kinds,
+        "credit, latest occurrence",
+        "deposit_credited",
+        &r,
+        b,
+        head(writer).await,
+    );
     let r = remove(writer, &h.again, 1).await;
     kept(
         out,
+        kinds,
         "removal of an older occurrence",
-        r,
+        "deposit_removed",
+        &r,
         b,
         head(writer).await,
     );
     let r = remove(writer, &h.removed, 1).await;
-    kept(out, "removal into debt", r, b, head(writer).await);
+    kept(
+        out,
+        kinds,
+        "removal into debt",
+        "deposit_removed",
+        &r,
+        b,
+        head(writer).await,
+    );
     let r = credit_out(writer, &e.suspense, 1, B).await;
-    kept(out, "suspense credited", r, b, head(writer).await);
+    kept(
+        out,
+        kinds,
+        "suspense credited",
+        "suspense_credited",
+        &r,
+        b,
+        head(writer).await,
+    );
+    repeats_of_the_withdrawals(writer, e, kinds, b, out).await;
+}
+
+/// The repeats of [`every_kind_before_s4`]'s withdrawals.
+async fn repeats_of_the_withdrawals(
+    writer: &mut Writer,
+    e: &Every,
+    kinds: &[(Position, String)],
+    b: Position,
+    out: &mut Vec<String>,
+) {
+    let h = &e.h;
     let r = withdraw(writer, A, 30_000, 1, T0 + 3_000).await;
-    kept(out, "request", r, b, head(writer).await);
+    kept(
+        out,
+        kinds,
+        "request",
+        "withdrawal_requested",
+        &r,
+        b,
+        head(writer).await,
+    );
     let r = cancel(writer, B, e.b1).await;
-    kept(out, "cancel", r, b, head(writer).await);
+    kept(
+        out,
+        kinds,
+        "cancel",
+        "withdrawal_cancelled",
+        &r,
+        b,
+        head(writer).await,
+    );
     let r = prepare(writer, attempt(h.w2, 2, AttemptKind::Bump, 3)).await;
-    kept(out, "prepared", r, b, head(writer).await);
+    kept(
+        out,
+        kinds,
+        "prepared",
+        "withdrawal_prepared",
+        &r,
+        b,
+        head(writer).await,
+    );
     let r = send(writer, h.w2, 2, 3).await;
-    kept(out, "sent", r, b, head(writer).await);
+    kept(
+        out,
+        kinds,
+        "sent",
+        "withdrawal_sent",
+        &r,
+        b,
+        head(writer).await,
+    );
     let r = reopen(writer, h.w1, 1, 1).await;
-    kept(out, "reopened", r, b, head(writer).await);
+    kept(
+        out,
+        kinds,
+        "reopened",
+        "withdrawal_reopened",
+        &r,
+        b,
+        head(writer).await,
+    );
+    repeats_of_the_settlements(writer, e, kinds, b, out).await;
+}
+
+/// The repeats of the completions, paid-twice reversal, failure reversal and cursor.
+async fn repeats_of_the_settlements(
+    writer: &mut Writer,
+    e: &Every,
+    kinds: &[(Position, String)],
+    b: Position,
+    out: &mut Vec<String>,
+) {
+    let h = &e.h;
     let r = complete(writer, h.w2, 1, 2, 211).await;
-    kept(out, "completed", r, b, head(writer).await);
+    kept(
+        out,
+        kinds,
+        "completed",
+        "withdrawal_completed",
+        &r,
+        b,
+        head(writer).await,
+    );
     let r = prepare(writer, attempt(h.w3, 2, AttemptKind::Cancel, 5)).await;
-    kept(out, "a cancel attempt prepared", r, b, head(writer).await);
+    kept(
+        out,
+        kinds,
+        "a cancel attempt prepared",
+        "withdrawal_prepared",
+        &r,
+        b,
+        head(writer).await,
+    );
     let r = unpay(writer, h.w2, 2, 1).await;
-    kept(out, "paid twice reversed", r, b, head(writer).await);
+    kept(
+        out,
+        kinds,
+        "paid twice reversed",
+        "withdrawal_paid_twice_reversed",
+        &r,
+        b,
+        head(writer).await,
+    );
     let r = unfail(writer, h.w3, 1).await;
-    kept(out, "failure reversed", r, b, head(writer).await);
+    kept(
+        out,
+        kinds,
+        "failure reversed",
+        "withdrawal_failure_reversed",
+        &r,
+        b,
+        head(writer).await,
+    );
     let r = cursor(writer, BTC_RAIL, block(240)).await;
-    kept(out, "cursor", r, b, head(writer).await);
+    kept(
+        out,
+        kinds,
+        "cursor",
+        "custody_cursor",
+        &r,
+        b,
+        head(writer).await,
+    );
 }
 
 /// The repeats of the records after S4, of the used nonces, of the old cut and of a credit
 /// while paused.
-async fn repeats_after_s4(writer: &mut Writer, e: &Every, b: Position, out: &mut Vec<String>) {
+async fn repeats_after_s4(
+    writer: &mut Writer,
+    e: &Every,
+    kinds: &[(Position, String)],
+    b: Position,
+    out: &mut Vec<String>,
+) {
     let now = UtcMicros::new(NOW);
     let h = &e.h;
     let r = credit(writer, USDT_RAIL, e.b_deposit.clone(), block(241)).await;
-    kept(out, "credit after S4", r, b, head(writer).await);
+    kept(
+        out,
+        kinds,
+        "credit after S4",
+        "deposit_credited",
+        &r,
+        b,
+        head(writer).await,
+    );
     let r = writer
         .request_withdrawal(B, USDT_RAIL, USDT_TO.to_owned(), 20_000_000, 2, now)
         .await;
-    kept(out, "request after S4", r, b, head(writer).await);
+    kept(
+        out,
+        kinds,
+        "request after S4",
+        "withdrawal_requested",
+        &r,
+        b,
+        head(writer).await,
+    );
     let r = unfail(writer, e.b2, 1).await;
-    kept(out, "failure reversed after S4", r, b, head(writer).await);
+    kept(
+        out,
+        kinds,
+        "failure reversed after S4",
+        "withdrawal_failure_reversed",
+        &r,
+        b,
+        head(writer).await,
+    );
     let r = adjust(
         writer,
         adjustment(Asset::Btc, 1_000_000_000, AdjustReason::Gain, 1),
     )
     .await;
-    kept(out, "a used house nonce", r, b, head(writer).await);
+    kept(
+        out,
+        kinds,
+        "a used house nonce",
+        "",
+        &r,
+        b,
+        head(writer).await,
+    );
     let r = change(
         writer,
         &markets(10_000, 200, (9_500_000, 10_500_000), 1_000_000_000_000),
         3,
     )
     .await;
-    kept(out, "a used limits nonce", r, b, head(writer).await);
+    kept(
+        out,
+        kinds,
+        "a used limits nonce",
+        "",
+        &r,
+        b,
+        head(writer).await,
+    );
     let r = reconcile(writer, Asset::Btc, h.cut, reading(0, vec![])).await;
-    kept(out, "the cut before S4", r, b, head(writer).await);
+    kept(
+        out,
+        kinds,
+        "the cut before S4",
+        "",
+        &r,
+        b,
+        head(writer).await,
+    );
     let r = credit(writer, BTC_RAIL, btc(ADDRESS_A, 20_000, 12), block(260)).await;
-    kept(out, "a credit while paused", r, b, head(writer).await);
+    kept(
+        out,
+        kinds,
+        "a credit while paused",
+        "",
+        &r,
+        b,
+        head(writer).await,
+    );
 }
 
 /// Builds [`every_kind_history`] in three worlds, the second without S4's object, checks they
