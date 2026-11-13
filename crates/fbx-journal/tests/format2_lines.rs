@@ -1259,3 +1259,30 @@ fn a_format_1_balance_of_a_gas_asset_is_refused_when_written() {
             .expect_err("a format-1 balance of a gas asset is not written");
     }
 }
+
+#[test]
+fn key_records_require_canonical_scopes_and_networks() {
+    let line = upgraded()
+        .into_iter()
+        .find(|line| kind_of(line) == "key_created")
+        .expect("a key creation vector");
+    Record::parse_line(&line).expect("the canonical key creation parses");
+    for (field, bad) in [
+        ("permissions", json!(["trade"])),
+        ("permissions", json!(["trade", "read"])),
+        ("permissions", json!(["read", "read"])),
+        ("permissions", json!(["read", "unknown"])),
+        ("permissions", json!(["read", "withdraw"])),
+        ("ip_ranges", json!(["192.0.2.1/24"])),
+        ("ip_ranges", json!(["2001:0db8::/32"])),
+        ("ip_ranges", json!(["192.0.2.0/24", "192.0.2.0/24"])),
+    ] {
+        let bad_line = planted(&line, |v| {
+            v["body"][field] = bad;
+            if field == "permissions" {
+                v["body"]["ip_ranges"] = json!([]);
+            }
+        });
+        assert!(Record::parse_line(&bad_line).is_err(), "{bad_line}");
+    }
+}

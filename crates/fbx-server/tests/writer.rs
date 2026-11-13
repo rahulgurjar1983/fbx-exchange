@@ -11304,7 +11304,10 @@ const T_S4: u64 = T0 + 400_000_000;
 const T_END: u64 = T0 + 900_000_000;
 
 /// The kinds spec 1c section 4 adds in format 2, typed from its table.
-const SECTION_4_KINDS: [&str; 26] = [
+const SECTION_4_KINDS: [&str; 29] = [
+    "key_created",
+    "key_scopes_changed",
+    "key_revoked",
     "format_upgrade",
     "deposit_address",
     "house_address",

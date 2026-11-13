@@ -1607,7 +1607,10 @@ async fn an_append_with_under_a_millisecond_left_after_its_margin_is_not_sent() 
 }
 
 /// The kinds spec 1c section 4 adds in format 2, typed from its table.
-const SECTION_4_KINDS: [&str; 26] = [
+const SECTION_4_KINDS: [&str; 29] = [
+    "key_created",
+    "key_scopes_changed",
+    "key_revoked",
     "format_upgrade",
     "deposit_address",
     "house_address",
