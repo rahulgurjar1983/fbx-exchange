@@ -135,6 +135,7 @@ PLANTS = {
         lambda s: custody(s).update(daily=[[A, "BTC", {"day": 20397, "amount": 2**126}], [B, "BTC", {"day": 20397, "amount": 2**126}], custody(s)["daily"][1]]),
         "and its sum 170141183460469231731687303715884105728",
     ),
+    "a signed ledger entry of [true, false], which Python reads as negative zero": (lambda s: custody(s)["ledgers"][0].__setitem__(1, [True, False]), "ledgers: negative zero"),
     "a hold of 2^200": (lambda s: custody(s)["held"][0].__setitem__(2, 2**200), "held: 1606938044258990275541962092341162602522202993782792835301376 is above 2^126"),
     "a gross flow below the baseline, deposits and adjustments it covers": (lambda s: custody(s)["flow"][0].__setitem__(1, 1), "flow"),
     "a gross flow above 2^126": (lambda s: custody(s)["flow"][0].__setitem__(1, 2**126 + 1), "flow"),
