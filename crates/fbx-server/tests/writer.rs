@@ -9232,25 +9232,47 @@ async fn custody_history(w: &World) -> (Writer, History) {
 /// [`history_to`]'s BTC records on a writer whose A holds 200,000 satoshis at [`ADDRESS_A`]:
 /// withdrawals 1 to 3, a hold, an occurrence removed and credited again, and a removal into
 /// debt; returns the three withdrawals' ids and the two identities.
-async fn history_steps(writer: &mut Writer) -> (u64, u64, u64, Identity, Identity) {
+async fn history_steps(writer: &mut Writer) -> (u64, u64, u64, Identity, Identity, Firsts) {
+    let mut firsts = Firsts::new();
     let at = T0 + 3_000;
-    let w1 = withdraw(writer, A, 30_000, 1, at).await.expect("w1").seq();
+    let w1 = first(
+        &mut firsts,
+        "request",
+        withdraw(writer, A, 30_000, 1, at).await.expect("w1"),
+    )
+    .seq();
     prepare(writer, attempt(w1, 1, AttemptKind::Send, 1))
         .await
         .expect("w1 send");
     send(writer, w1, 1, 1).await.expect("w1 sent");
     complete(writer, w1, 1, 1, 210).await.expect("w1 completed");
-    reopen(writer, w1, 1, 1).await.expect("w1 reopened");
+    first(
+        &mut firsts,
+        "reopened",
+        reopen(writer, w1, 1, 1).await.expect("w1 reopened"),
+    );
     let w2 = withdraw(writer, A, 30_000, 2, at).await.expect("w2").seq();
     prepare(writer, attempt(w2, 1, AttemptKind::Send, 2))
         .await
         .expect("w2 send");
     send(writer, w2, 1, 2).await.expect("w2 sent");
-    prepare(writer, attempt(w2, 2, AttemptKind::Bump, 3))
-        .await
-        .expect("w2 bump");
-    send(writer, w2, 2, 3).await.expect("w2 bump sent");
-    complete(writer, w2, 1, 2, 211).await.expect("w2 completed");
+    first(
+        &mut firsts,
+        "prepared",
+        prepare(writer, attempt(w2, 2, AttemptKind::Bump, 3))
+            .await
+            .expect("w2 bump"),
+    );
+    first(
+        &mut firsts,
+        "sent",
+        send(writer, w2, 2, 3).await.expect("w2 bump sent"),
+    );
+    first(
+        &mut firsts,
+        "completed",
+        complete(writer, w2, 1, 2, 211).await.expect("w2 completed"),
+    );
     pay_twice(writer, w2, 2, 3, 212)
         .await
         .expect("w2 paid twice");
@@ -9259,9 +9281,13 @@ async fn history_steps(writer: &mut Writer) -> (u64, u64, u64, Identity, Identit
         .await
         .expect("w3 send");
     send(writer, w3, 1, 4).await.expect("w3 sent");
-    prepare(writer, attempt(w3, 2, AttemptKind::Cancel, 5))
-        .await
-        .expect("w3 cancel");
+    first(
+        &mut firsts,
+        "a cancel attempt prepared",
+        prepare(writer, attempt(w3, 2, AttemptKind::Cancel, 5))
+            .await
+            .expect("w3 cancel"),
+    );
     fail(writer, w3, proof(&[1], 5, 213), 1_410)
         .await
         .expect("w3 failed");
@@ -9270,12 +9296,20 @@ async fn history_steps(writer: &mut Writer) -> (u64, u64, u64, Identity, Identit
     credit(writer, BTC_RAIL, again.clone(), block(214))
         .await
         .expect("occurrence 1");
-    remove(writer, &again, 1)
-        .await
-        .expect("occurrence 1 removed");
-    credit(writer, BTC_RAIL, again.clone(), block(215))
-        .await
-        .expect("occurrence 2");
+    first(
+        &mut firsts,
+        "removal of an older occurrence",
+        remove(writer, &again, 1)
+            .await
+            .expect("occurrence 1 removed"),
+    );
+    first(
+        &mut firsts,
+        "credit, latest occurrence",
+        credit(writer, BTC_RAIL, again.clone(), block(215))
+            .await
+            .expect("occurrence 2"),
+    );
     let removed = btc(ADDRESS_A, 50_000, 9);
     credit(writer, BTC_RAIL, removed.clone(), block(216))
         .await
@@ -9283,17 +9317,30 @@ async fn history_steps(writer: &mut Writer) -> (u64, u64, u64, Identity, Identit
     withdraw(writer, A, 150_000, 5, at)
         .await
         .expect("a hold taking it");
-    remove(writer, &removed, 1)
-        .await
-        .expect("removed into debt");
-    (w1, w2, w3, again, removed)
+    first(
+        &mut firsts,
+        "removal into debt",
+        remove(writer, &removed, 1)
+            .await
+            .expect("removed into debt"),
+    );
+    (w1, w2, w3, again, removed, firsts)
+}
+
+/// The position each original call of a history wrote, by the name its repeat goes by.
+type Firsts = Vec<(&'static str, Position)>;
+
+/// Notes `at` as the record `what`'s repeat must answer, and returns it.
+fn first(firsts: &mut Firsts, what: &'static str, at: Position) -> Position {
+    firsts.push((what, at));
+    at
 }
 
 /// [`custody_history`], or with `snapshot` false the same records with no snapshot after them,
 /// `covers` the head.
 async fn history_to(w: &World, snapshot: bool) -> (Writer, History) {
     let mut writer = funded_writer(w, 200_000).await;
-    let (w1, w2, w3, again, removed) = history_steps(&mut writer).await;
+    let (w1, w2, w3, again, removed, _) = history_steps(&mut writer).await;
     reconciled(&mut writer, 0).await;
     cursor(&mut writer, BTC_RAIL, block(240))
         .await
@@ -11304,6 +11351,7 @@ struct BeforeS4 {
     cut: Position,
     suspense: Identity,
     b1: u64,
+    firsts: Firsts,
 }
 
 /// What [`every_kind_history`] wrote that its repeats name.
@@ -11315,6 +11363,7 @@ struct Every {
     b1: u64,
     b2: u64,
     b_deposit: Identity,
+    firsts: Firsts,
 }
 
 impl World {
@@ -11387,7 +11436,7 @@ async fn upgraded_after_s3(w: &World) -> (Writer, Position) {
 /// Bindings for A and B, A's 200,000 satoshis, house gains and funding, a format-2 faucet
 /// claim, a foreign transfer, a quarantine, a suspense entry credited out to B, and a USDT
 /// withdrawal by B cancelled; returns the suspense entry and the withdrawal's id.
-async fn deposits_of_every_kind(writer: &mut Writer) -> (Identity, u64) {
+async fn deposits_of_every_kind(writer: &mut Writer, firsts: &mut Firsts) -> (Identity, u64) {
     let now = UtcMicros::new(T0 + 2_000);
     for account in [A, B] {
         handle(writer, Request::OpenAccount(account)).await;
@@ -11398,18 +11447,29 @@ async fn deposits_of_every_kind(writer: &mut Writer) -> (Identity, u64) {
         (B, USDT_RAIL, USDT_ADDRESS_B),
     ] {
         writer.request_address(account, rail).expect("asked");
-        writer
+        let bound = writer
             .address(account, rail, address.to_owned(), now)
             .await
             .expect("bound");
+        if rail == BTC_RAIL {
+            first(firsts, "address", bound);
+        }
     }
-    writer
-        .house_address(BTC_RAIL, HOUSE_BTC.to_owned(), now)
-        .await
-        .expect("a house address");
-    credit(writer, BTC_RAIL, btc(ADDRESS_A, 200_000, 1), block(201))
-        .await
-        .expect("A's funds");
+    first(
+        firsts,
+        "house address",
+        writer
+            .house_address(BTC_RAIL, HOUSE_BTC.to_owned(), now)
+            .await
+            .expect("a house address"),
+    );
+    first(
+        firsts,
+        "credit",
+        credit(writer, BTC_RAIL, btc(ADDRESS_A, 200_000, 1), block(201))
+            .await
+            .expect("A's funds"),
+    );
     for gain in [
         adjustment(Asset::Btc, 1_000_000_000, AdjustReason::Gain, 1),
         adjustment(Asset::Usdt, 1_000_000_000_000, AdjustReason::Gain, 2),
@@ -11446,9 +11506,13 @@ async fn deposits_of_every_kind(writer: &mut Writer) -> (Identity, u64) {
     credit(writer, BTC_RAIL, suspense.clone(), block(204))
         .await
         .expect("suspense");
-    credit_out(writer, &suspense, 1, B)
-        .await
-        .expect("credited out of suspense");
+    first(
+        firsts,
+        "suspense credited",
+        credit_out(writer, &suspense, 1, B)
+            .await
+            .expect("credited out of suspense"),
+    );
     credit(
         writer,
         USDT_RAIL,
@@ -11462,22 +11526,36 @@ async fn deposits_of_every_kind(writer: &mut Writer) -> (Identity, u64) {
         .await
         .expect("B's request")
         .seq();
-    cancel(writer, B, b1).await.expect("cancelled");
+    first(
+        firsts,
+        "cancel",
+        cancel(writer, B, b1).await.expect("cancelled"),
+    );
     (suspense, b1)
 }
 
 /// Every kind of [`SECTION_4_KINDS`] and every changed format-1 kind, BTC left paused by a
 /// shortage with an outstanding cut; returns what the repeats name.
 async fn every_kind_before_s4(writer: &mut Writer) -> BeforeS4 {
-    let (suspense, b1) = Box::pin(deposits_of_every_kind(writer)).await;
-    let (w1, w2, w3, again, removed) = history_steps(writer).await;
+    let mut firsts = Firsts::new();
+    let (suspense, b1) = Box::pin(deposits_of_every_kind(writer, &mut firsts)).await;
+    let (w1, w2, w3, again, removed, steps) = history_steps(writer).await;
+    firsts.extend(steps);
     broadcast(writer, w2, 2, BroadcastResult::Broadcast)
         .await
         .expect("a broadcast");
-    unpay(writer, w2, 2, 1)
-        .await
-        .expect("the paid-twice reversed");
-    unfail(writer, w3, 1).await.expect("the failure reversed");
+    first(
+        &mut firsts,
+        "paid twice reversed",
+        unpay(writer, w2, 2, 1)
+            .await
+            .expect("the paid-twice reversed"),
+    );
+    first(
+        &mut firsts,
+        "failure reversed",
+        unfail(writer, w3, 1).await.expect("the failure reversed"),
+    );
     assert_eq!(
         handle(writer, place(A, 9, Side::Sell, 10_000_000, 1)).await,
         Reply::Rejected(Reject::Frozen)
@@ -11509,9 +11587,13 @@ async fn every_kind_before_s4(writer: &mut Writer) -> BeforeS4 {
         Reply::Rejected(Reject::PriceRange)
     );
     reconciled(writer, 0).await;
-    cursor(writer, BTC_RAIL, block(240))
-        .await
-        .expect("a cursor");
+    first(
+        &mut firsts,
+        "cursor",
+        cursor(writer, BTC_RAIL, block(240))
+            .await
+            .expect("a cursor"),
+    );
     let cut = writer.cut(Asset::Btc).expect("an outstanding cut").at;
     BeforeS4 {
         w1,
@@ -11522,23 +11604,32 @@ async fn every_kind_before_s4(writer: &mut Writer) -> BeforeS4 {
         cut,
         suspense,
         b1,
+        firsts,
     }
 }
 
 /// USDT records after S4, BTC being paused: a credit, a withdrawal that fails and whose
 /// failure is reversed, a limits change, and a confirmed outcome; returns the withdrawal's id and
 /// the credit.
-async fn usdt_after_s4(writer: &mut Writer) -> (u64, Identity) {
+async fn usdt_after_s4(writer: &mut Writer, firsts: &mut Firsts) -> (u64, Identity) {
     let now = UtcMicros::new(T0 + 2_000);
     let b_deposit = usdt_to(USDT_ADDRESS_B, 30_000_000, 45);
-    credit(writer, USDT_RAIL, b_deposit.clone(), block(241))
-        .await
-        .expect("a credit after S4");
-    let b2 = writer
-        .request_withdrawal(B, USDT_RAIL, USDT_TO.to_owned(), 20_000_000, 2, now)
-        .await
-        .expect("a request after S4")
-        .seq();
+    first(
+        firsts,
+        "credit after S4",
+        credit(writer, USDT_RAIL, b_deposit.clone(), block(241))
+            .await
+            .expect("a credit after S4"),
+    );
+    let b2 = first(
+        firsts,
+        "request after S4",
+        writer
+            .request_withdrawal(B, USDT_RAIL, USDT_TO.to_owned(), 20_000_000, 2, now)
+            .await
+            .expect("a request after S4"),
+    )
+    .seq();
     prepare(writer, attempt(b2, 1, AttemptKind::Send, 46))
         .await
         .expect("a send");
@@ -11549,9 +11640,13 @@ async fn usdt_after_s4(writer: &mut Writer) -> (u64, Identity) {
     fail(writer, b2, proof(&[1], 47, 242), 1_410)
         .await
         .expect("failed after S4");
-    unfail(writer, b2, 1)
-        .await
-        .expect("its failure reversed after S4");
+    first(
+        firsts,
+        "failure reversed after S4",
+        unfail(writer, b2, 1)
+            .await
+            .expect("its failure reversed after S4"),
+    );
     change(writer, &usdt_limits(MILLION_USDT, MILLION_USDT / 2), 4)
         .await
         .expect("a limits change after S4");
@@ -11578,7 +11673,7 @@ async fn usdt_after_s4(writer: &mut Writer) -> (u64, Identity) {
 /// paused by a shortage, S4, and USDT records after S4. The same in every world.
 async fn every_kind_history(w: &World, s4: S4) -> (Writer, Every) {
     let (mut writer, s3) = Box::pin(upgraded_after_s3(w)).await;
-    let before = Box::pin(every_kind_before_s4(&mut writer)).await;
+    let mut before = Box::pin(every_kind_before_s4(&mut writer)).await;
     let s4 = match s4 {
         S4::Kept => writer
             .snapshot(UtcMicros::new(T_S4))
@@ -11602,7 +11697,7 @@ async fn every_kind_history(w: &World, s4: S4) -> (Writer, Every) {
         .start_format_2_with("c", signed_custody(deposit_rails()))
         .await
         .expect("a restart after S4");
-    let (b2, b_deposit) = Box::pin(usdt_after_s4(&mut writer)).await;
+    let (b2, b_deposit) = Box::pin(usdt_after_s4(&mut writer, &mut before.firsts)).await;
     (
         writer,
         Every {
@@ -11621,6 +11716,7 @@ async fn every_kind_history(w: &World, s4: S4) -> (Writer, Every) {
             b1: before.b1,
             b2,
             b_deposit,
+            firsts: before.firsts,
         },
     )
 }
@@ -11693,45 +11789,26 @@ fn holds_every_kind(lines: &[String]) {
     }
 }
 
-/// Records a repeat's answer after checking it wrote nothing and is what a repeat must be: the
-/// position of a record of `kind`, or a refusal when `kind` is empty.
+/// Records a repeat's answer after checking it wrote nothing and answers the position of the
+/// record its original call wrote, or, for a call `firsts` does not name, is refused.
 fn kept(
     out: &mut Vec<String>,
-    kinds: &[(Position, String)],
+    firsts: &Firsts,
     what: &str,
-    kind: &str,
     answer: &Result<Position, WriterError>,
     before: Position,
     after: Position,
 ) {
     assert_eq!(before, after, "{what}: a repeat writes nothing");
-    match answer {
-        Ok(at) => assert_eq!(
-            kinds.iter().find(|(p, _)| p == at).map(|(_, k)| k.as_str()),
-            Some(kind),
-            "{what}: answers a {kind} record"
+    match firsts.iter().find(|(name, _)| *name == what) {
+        Some((_, at)) => assert_eq!(
+            answer.as_ref().ok(),
+            Some(at),
+            "{what}: answers its first record"
         ),
-        Err(e) => assert!(kind.is_empty(), "{what}: refused: {e}"),
+        None => assert!(answer.is_err(), "{what}: refused: {answer:?}"),
     }
     out.push(format!("{what}: {answer:?}"));
-}
-
-/// Each record's kind by position.
-async fn kinds_of(writer: &Writer) -> Vec<(Position, String)> {
-    writer
-        .records()
-        .await
-        .expect("records")
-        .iter()
-        .map(|r| {
-            let line: serde_json::Value =
-                serde_json::from_str(&r.to_line().expect("a line")).expect("JSON");
-            (
-                r.position,
-                line["kind"].as_str().expect("a kind").to_owned(),
-            )
-        })
-        .collect()
 }
 
 /// What a writer answers about [`every_kind_history`]: its views and every repeatable call,
@@ -11752,42 +11829,24 @@ async fn every_answers(writer: &mut Writer, e: &Every) -> Vec<String> {
         format!("{:?}", writer.confirmed()),
         format!("{:?}", writer.published_page((0, 0), 100).await),
     ];
-    let kinds = &kinds_of(writer).await;
     let b = head(writer).await;
     let r = writer.address(A, BTC_RAIL, ADDRESS_A.to_owned(), now).await;
-    kept(
-        &mut out,
-        kinds,
-        "address",
-        "deposit_address",
-        &r,
-        b,
-        head(writer).await,
-    );
+    kept(&mut out, &e.firsts, "address", &r, b, head(writer).await);
     let r = writer
         .house_address(BTC_RAIL, HOUSE_BTC.to_owned(), now)
         .await;
     kept(
         &mut out,
-        kinds,
+        &e.firsts,
         "house address",
-        "house_address",
         &r,
         b,
         head(writer).await,
     );
     let r = credit(writer, BTC_RAIL, btc(ADDRESS_A, 200_000, 1), block(201)).await;
-    kept(
-        &mut out,
-        kinds,
-        "credit",
-        "deposit_credited",
-        &r,
-        b,
-        head(writer).await,
-    );
-    repeats_of_the_history(writer, e, kinds, b, &mut out).await;
-    repeats_after_s4(writer, e, kinds, b, &mut out).await;
+    kept(&mut out, &e.firsts, "credit", &r, b, head(writer).await);
+    repeats_of_the_history(writer, e, b, &mut out).await;
+    repeats_after_s4(writer, e, b, &mut out).await;
     out
 }
 
@@ -11795,7 +11854,6 @@ async fn every_answers(writer: &mut Writer, e: &Every) -> Vec<String> {
 async fn repeats_of_the_history(
     writer: &mut Writer,
     e: &Every,
-    kinds: &[(Position, String)],
     b: Position,
     out: &mut Vec<String>,
 ) {
@@ -11803,9 +11861,8 @@ async fn repeats_of_the_history(
     let r = credit(writer, BTC_RAIL, h.again.clone(), block(215)).await;
     kept(
         out,
-        kinds,
+        &e.firsts,
         "credit, latest occurrence",
-        "deposit_credited",
         &r,
         b,
         head(writer).await,
@@ -11813,9 +11870,8 @@ async fn repeats_of_the_history(
     let r = remove(writer, &h.again, 1).await;
     kept(
         out,
-        kinds,
+        &e.firsts,
         "removal of an older occurrence",
-        "deposit_removed",
         &r,
         b,
         head(writer).await,
@@ -11823,9 +11879,8 @@ async fn repeats_of_the_history(
     let r = remove(writer, &h.removed, 1).await;
     kept(
         out,
-        kinds,
+        &e.firsts,
         "removal into debt",
-        "deposit_removed",
         &r,
         b,
         head(writer).await,
@@ -11833,103 +11888,51 @@ async fn repeats_of_the_history(
     let r = credit_out(writer, &e.suspense, 1, B).await;
     kept(
         out,
-        kinds,
+        &e.firsts,
         "suspense credited",
-        "suspense_credited",
         &r,
         b,
         head(writer).await,
     );
-    repeats_of_the_withdrawals(writer, e, kinds, b, out).await;
+    repeats_of_the_withdrawals(writer, e, b, out).await;
 }
 
 /// The repeats of [`every_kind_before_s4`]'s withdrawals.
 async fn repeats_of_the_withdrawals(
     writer: &mut Writer,
     e: &Every,
-    kinds: &[(Position, String)],
     b: Position,
     out: &mut Vec<String>,
 ) {
     let h = &e.h;
     let r = withdraw(writer, A, 30_000, 1, T0 + 3_000).await;
-    kept(
-        out,
-        kinds,
-        "request",
-        "withdrawal_requested",
-        &r,
-        b,
-        head(writer).await,
-    );
+    kept(out, &e.firsts, "request", &r, b, head(writer).await);
     let r = cancel(writer, B, e.b1).await;
-    kept(
-        out,
-        kinds,
-        "cancel",
-        "withdrawal_cancelled",
-        &r,
-        b,
-        head(writer).await,
-    );
+    kept(out, &e.firsts, "cancel", &r, b, head(writer).await);
     let r = prepare(writer, attempt(h.w2, 2, AttemptKind::Bump, 3)).await;
-    kept(
-        out,
-        kinds,
-        "prepared",
-        "withdrawal_prepared",
-        &r,
-        b,
-        head(writer).await,
-    );
+    kept(out, &e.firsts, "prepared", &r, b, head(writer).await);
     let r = send(writer, h.w2, 2, 3).await;
-    kept(
-        out,
-        kinds,
-        "sent",
-        "withdrawal_sent",
-        &r,
-        b,
-        head(writer).await,
-    );
+    kept(out, &e.firsts, "sent", &r, b, head(writer).await);
     let r = reopen(writer, h.w1, 1, 1).await;
-    kept(
-        out,
-        kinds,
-        "reopened",
-        "withdrawal_reopened",
-        &r,
-        b,
-        head(writer).await,
-    );
-    repeats_of_the_settlements(writer, e, kinds, b, out).await;
+    kept(out, &e.firsts, "reopened", &r, b, head(writer).await);
+    repeats_of_the_settlements(writer, e, b, out).await;
 }
 
 /// The repeats of the completions, paid-twice reversal, failure reversal and cursor.
 async fn repeats_of_the_settlements(
     writer: &mut Writer,
     e: &Every,
-    kinds: &[(Position, String)],
     b: Position,
     out: &mut Vec<String>,
 ) {
     let h = &e.h;
     let r = complete(writer, h.w2, 1, 2, 211).await;
-    kept(
-        out,
-        kinds,
-        "completed",
-        "withdrawal_completed",
-        &r,
-        b,
-        head(writer).await,
-    );
+    kept(out, &e.firsts, "completed", &r, b, head(writer).await);
     let r = prepare(writer, attempt(h.w3, 2, AttemptKind::Cancel, 5)).await;
     kept(
         out,
-        kinds,
+        &e.firsts,
         "a cancel attempt prepared",
-        "withdrawal_prepared",
         &r,
         b,
         head(writer).await,
@@ -11937,9 +11940,8 @@ async fn repeats_of_the_settlements(
     let r = unpay(writer, h.w2, 2, 1).await;
     kept(
         out,
-        kinds,
+        &e.firsts,
         "paid twice reversed",
-        "withdrawal_paid_twice_reversed",
         &r,
         b,
         head(writer).await,
@@ -11947,54 +11949,30 @@ async fn repeats_of_the_settlements(
     let r = unfail(writer, h.w3, 1).await;
     kept(
         out,
-        kinds,
+        &e.firsts,
         "failure reversed",
-        "withdrawal_failure_reversed",
         &r,
         b,
         head(writer).await,
     );
     let r = cursor(writer, BTC_RAIL, block(240)).await;
-    kept(
-        out,
-        kinds,
-        "cursor",
-        "custody_cursor",
-        &r,
-        b,
-        head(writer).await,
-    );
+    kept(out, &e.firsts, "cursor", &r, b, head(writer).await);
 }
 
 /// The repeats of the records after S4, of the used nonces, of the old cut and of a credit
 /// while paused.
-async fn repeats_after_s4(
-    writer: &mut Writer,
-    e: &Every,
-    kinds: &[(Position, String)],
-    b: Position,
-    out: &mut Vec<String>,
-) {
+async fn repeats_after_s4(writer: &mut Writer, e: &Every, b: Position, out: &mut Vec<String>) {
     let now = UtcMicros::new(NOW);
     let h = &e.h;
     let r = credit(writer, USDT_RAIL, e.b_deposit.clone(), block(241)).await;
-    kept(
-        out,
-        kinds,
-        "credit after S4",
-        "deposit_credited",
-        &r,
-        b,
-        head(writer).await,
-    );
+    kept(out, &e.firsts, "credit after S4", &r, b, head(writer).await);
     let r = writer
         .request_withdrawal(B, USDT_RAIL, USDT_TO.to_owned(), 20_000_000, 2, now)
         .await;
     kept(
         out,
-        kinds,
+        &e.firsts,
         "request after S4",
-        "withdrawal_requested",
         &r,
         b,
         head(writer).await,
@@ -12002,9 +11980,8 @@ async fn repeats_after_s4(
     let r = unfail(writer, e.b2, 1).await;
     kept(
         out,
-        kinds,
+        &e.firsts,
         "failure reversed after S4",
-        "withdrawal_failure_reversed",
         &r,
         b,
         head(writer).await,
@@ -12016,9 +11993,8 @@ async fn repeats_after_s4(
     .await;
     kept(
         out,
-        kinds,
+        &e.firsts,
         "a used house nonce",
-        "",
         &r,
         b,
         head(writer).await,
@@ -12031,9 +12007,8 @@ async fn repeats_after_s4(
     .await;
     kept(
         out,
-        kinds,
+        &e.firsts,
         "a used limits nonce",
-        "",
         &r,
         b,
         head(writer).await,
@@ -12041,9 +12016,8 @@ async fn repeats_after_s4(
     let r = reconcile(writer, Asset::Btc, h.cut, reading(0, vec![])).await;
     kept(
         out,
-        kinds,
+        &e.firsts,
         "the cut before S4",
-        "",
         &r,
         b,
         head(writer).await,
@@ -12051,9 +12025,8 @@ async fn repeats_after_s4(
     let r = credit(writer, BTC_RAIL, btc(ADDRESS_A, 20_000, 12), block(260)).await;
     kept(
         out,
-        kinds,
+        &e.firsts,
         "a credit while paused",
-        "",
         &r,
         b,
         head(writer).await,
