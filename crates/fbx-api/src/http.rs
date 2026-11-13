@@ -748,6 +748,11 @@ impl From<Refusal> for ApiError {
             Refusal::Invalid => {
                 Self::new(StatusCode::BAD_REQUEST, "range", "a number above 2^53 - 1")
             }
+            Refusal::LedgerId => Self::new(
+                StatusCode::CONFLICT,
+                "ledger_id",
+                "an account id starting with ff, the ledgers' prefix",
+            ),
             Refusal::Failed(_) => Self::stopped(),
         }
     }
@@ -1233,7 +1238,7 @@ async fn open_account(
 ) -> Result<AccountId, ApiError> {
     let state = &held.state;
     let identity = held.identity.as_str();
-    let (account, open) = match found {
+    let (mut account, open) = match found {
         Some(row) => row,
         None => {
             state
@@ -1244,28 +1249,37 @@ async fn open_account(
     if open {
         return Ok(account);
     }
-    let request = Request::OpenAccount(account);
-    let written = state
-        .send_within(
-            |reply| Command::Write { request, reply },
-            Fail::Pending,
-            wait,
-        )
-        .await;
-    match written {
-        Ok(a) if a.status == StatusCode::OK => {}
-        Ok(a) if a.status == StatusCode::CONFLICT && a.body["code"] == "account_exists" => {}
-        Ok(_) => {
-            return Err(ApiError::new(
-                StatusCode::CONFLICT,
-                "state",
-                "the account could not be opened",
-            ));
+    loop {
+        let request = Request::OpenAccount(account);
+        let written = state
+            .send_within(
+                |reply| Command::Write { request, reply },
+                Fail::Pending,
+                wait,
+            )
+            .await;
+        match written {
+            Ok(a) if a.status == StatusCode::OK => break,
+            Ok(a) if a.status == StatusCode::CONFLICT && a.body["code"] == "account_exists" => {
+                break;
+            }
+            Ok(_) => {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "state",
+                    "the account could not be opened",
+                ));
+            }
+            Err(Fail::Refused(Refusal::LedgerId)) => {
+                account = state
+                    .bounded(STORE, state.keys.redraw(identity, account))
+                    .await?;
+            }
+            Err(Fail::Stopped | Fail::Refused(Refusal::Failed(_))) => {
+                return Err(ApiError::stopped());
+            }
+            Err(Fail::Pending | Fail::Refused(_)) => return Err(opening_refusal()),
         }
-        Err(Fail::Stopped | Fail::Refused(Refusal::Failed(_))) => {
-            return Err(ApiError::stopped());
-        }
-        Err(Fail::Pending | Fail::Refused(_)) => return Err(opening_refusal()),
     }
     state.bounded(STORE, state.keys.mark_open(identity)).await?;
     Ok(account)

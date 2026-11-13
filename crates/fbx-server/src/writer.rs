@@ -297,8 +297,8 @@ impl Writer {
     ///
     /// Fails with [`WriterError::is_input`], changing nothing, if a number in the request is
     /// above 2^53 - 1, and with [`WriterError::is_refused`], changing nothing, if it opens an
-    /// account starting with `ff`, the ledgers' prefix, under record format 2. Any other failure
-    /// stops the writer.
+    /// account starting with `ff`, the ledgers' prefix, that no account holds, under record
+    /// format 2. Any other failure stops the writer.
     pub async fn handle(
         &mut self,
         request: Request,
@@ -310,6 +310,7 @@ impl Writer {
         if let Request::OpenAccount(account) = request
             && self.chain.format() == RecordFormat::Two
             && fbx_journal::is_ledger(account)
+            && !self.engine().has_account(account)
         {
             return Err(WriterError::refused(
                 "an account starting with ff, the ledgers' prefix, under record format 2",

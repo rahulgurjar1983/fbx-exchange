@@ -454,6 +454,40 @@ impl Keys {
         ))
     }
 
+    /// Gives the `opening` account of `identity` a new random id outside `ff` in place of
+    /// `refused`, an `ff` id the record format 2 writer refused because no account holds it
+    /// (spec 1c section 3). A racing caller's new id wins; the id the row holds is returned.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error.
+    pub async fn redraw(&self, identity: &str, refused: AccountId) -> Result<AccountId, KeyError> {
+        let drawn = outside_ledgers(|| rand::rng().random());
+        self.client
+            .execute(
+                "UPDATE account SET account = $3 WHERE identity = $1 AND account = $2 \
+                 AND state = 'opening'",
+                &[
+                    &identity,
+                    &refused.get().to_be_bytes().as_slice(),
+                    &drawn.to_be_bytes().as_slice(),
+                ],
+            )
+            .await?;
+        let row = self
+            .client
+            .query_one(
+                "SELECT account FROM account WHERE identity = $1",
+                &[&identity],
+            )
+            .await?;
+        let account: Vec<u8> = row.get(0);
+        let account: [u8; 16] = account
+            .try_into()
+            .map_err(|_e| KeyError("an account of the wrong length".into()))?;
+        Ok(AccountId::new(u128::from_be_bytes(account)))
+    }
+
     /// Marks an identity's account open, once its `account_opened` record is in the bucket.
     ///
     /// # Errors
