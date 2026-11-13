@@ -520,7 +520,7 @@ class Replay:
         checks["a balance block is by user accounts, then ledger accounts, each rising, then asset (section 3)"] = self.last_key is None or order > self.last_key
         self.last_key = order
         if LEDGERS.get(account, ("",))[0] == "03":
-            checks["a fee-ledger balance is in an outcome's block (section 3, amended 2026-11-14)"] = self.cause == "outcome"
+            checks["a fee-ledger balance is in an outcome's block (section 3, amended 2026-11-13)"] = self.cause == "outcome"
             checks["a fee-ledger balance is USDT, not negative, with held and reserved 0 and no book (section 3)"] = (
                 body["asset"] == "USDT" and signed_value(body["available"]) >= 0 and body["held"] == "0" and body["reserved"] == "0" and body["book"] is None
             )
@@ -1163,7 +1163,7 @@ def upgrade_checks(j, record, body, fmt):
         and all(body[m][a] == "0" for a in (gas if m == "baseline" else gas | {"BTC"}))
         for m in ("baseline", "fees")
     )
-    checks["format_upgrade's baseline and fees hold the four assets, as section 4's amounts, gas assets 0 and fees only USDT (section 4, amended 2026-11-14)"] = grammar
+    checks["format_upgrade's baseline and fees hold the four assets, as section 4's amounts, gas assets 0 and fees only USDT (section 4, amended 2026-11-13)"] = grammar
     if grammar:
         checks["format_upgrade's baseline is U + F of each asset at its parent (section 4)"] = all(int(body["baseline"][a]) == j.replay.base[a] for a in ASSET_IDS)
         checks["format_upgrade's fees is F of each asset at its parent (section 3)"] = all(int(body["fees"][a]) == j.replay.fees[a] for a in ASSET_IDS)
