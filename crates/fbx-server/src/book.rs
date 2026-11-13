@@ -1615,6 +1615,22 @@ impl Book {
         })
     }
 
+    /// Writes the USDT fee ledger's balance at the end of a block whose cause changed the fee
+    /// account from `before` (record format 2, section 3; amended 2026-11-14).
+    fn fee_ledger(&self, tx: &mut Tx, before: u128) -> Result<(), WriterError> {
+        let fees = self.engine.fee_account();
+        if tx.chain.format() != RecordFormat::Two || fees == before {
+            return Ok(());
+        }
+        let available = i128::try_from(fees)
+            .map_err(|_e| WriterError::unexpected("a fee account past 2^127"))?;
+        tx.push(
+            Some(ledger_id(Ledger::Fees, Asset::Usdt)),
+            house_balance(Asset::Usdt, available),
+        )?;
+        Ok(())
+    }
+
     /// Applies an outcome and writes its transaction: the outcome with its curves, fills,
     /// rotation changes, expiries and balances, then the queued requests in writer order
     /// (Records 4).
@@ -1669,6 +1685,7 @@ impl Book {
             }
         }
         let before = self.funds(sealed.values().map(|(account, _)| *account));
+        let fees_before = self.engine.fee_account();
         let effects = self.engine.apply_outcome(fills)?;
         let outcome = tx.push(
             None,
@@ -1710,6 +1727,7 @@ impl Book {
         }
         expiries_and_releases(tx, &effects, owner)?;
         self.balances(&before, tx, true)?;
+        self.fee_ledger(tx, fees_before)?;
         self.sealed = None;
         if let RecordedOutcome::Clear { price, .. } = recorded {
             self.last_clear = Some((price, tx.time));

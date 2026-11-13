@@ -258,7 +258,9 @@ impl Writer {
         let mut book = book;
         let chain = match custody {
             Some(terms) if chain.format() == RecordFormat::One => {
-                let (upgraded, record) = chain.upgrade(generation, now, terms.clone())?;
+                let opening = crate::ledgers::opening(&book.engine)?;
+                let (upgraded, record) =
+                    chain.upgrade_with(generation, now, terms.clone(), opening)?;
                 book.start_custody(terms, false, record.position)?;
                 check(&mut db, Threshold::Unit).await?;
                 db.append(&[record]).await?;
