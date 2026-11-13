@@ -905,6 +905,11 @@ impl Ledgers {
         self.debt.keys().any(|(a, _)| *a == account)
     }
 
+    /// Every account that owes a debt in some asset, once each, by id.
+    pub(crate) fn debtors(&self) -> BTreeSet<AccountId> {
+        self.debt.keys().map(|(account, _)| *account).collect()
+    }
+
     /// Sets what `account` owes in `asset`; 0 clears it.
     pub(crate) fn set_debt(&mut self, account: AccountId, asset: Asset, amount: u128) {
         if amount == 0 {

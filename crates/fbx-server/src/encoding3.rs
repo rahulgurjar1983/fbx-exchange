@@ -58,11 +58,18 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Object, String> {
 trait Named: Copy + PartialEq + 'static {
     const WHAT: &'static str;
     const ALL: &'static [Self];
+    /// The values encoding 4 adds, which its book (this encoding's map) reads and encoding 3
+    /// refuses.
+    const LATER: &'static [Self] = &[];
 
     fn text(self) -> &'static str;
 
     fn from_text(text: &str) -> Option<Self> {
-        Self::ALL.iter().copied().find(|v| v.text() == text)
+        Self::ALL
+            .iter()
+            .chain(Self::LATER)
+            .copied()
+            .find(|v| v.text() == text)
     }
 }
 
@@ -86,6 +93,7 @@ impl Named for Reject {
         Self::FaucetUsed,
         Self::OutcomePending,
     ];
+    const LATER: &'static [Self] = &[Self::Frozen, Self::PriceRange, Self::ValueTooLarge];
 
     fn text(self) -> &'static str {
         match self {
@@ -610,6 +618,18 @@ impl Object {
             return Err("its terms are not the journal's".to_owned());
         }
         seq("position.seq", self.position.seq)?;
+        for (_, account) in &self.book.engine.accounts {
+            for (_, answer) in &account.answers {
+                if let ReplyWire::Rejected { reason } = &answer.reply
+                    && Reject::LATER.contains(&reason.0)
+                {
+                    return Err(format!(
+                        "an answer's reject {} is not one of encoding 3's",
+                        reason.0.text()
+                    ));
+                }
+            }
+        }
         self.book.check()
     }
 }
