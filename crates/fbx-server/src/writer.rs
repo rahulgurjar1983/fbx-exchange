@@ -5,14 +5,14 @@ use std::time::Duration;
 use fbx_budget::Threshold;
 use fbx_core::engine::{Answer, Engine, Place};
 use fbx_core::{AccountId, Lots, OrderId, Price};
-use fbx_io::{Archiver, JournalDb, SegmentStore};
+use fbx_io::{Archiver, JournalDb, SegmentStore, Stopped};
 use fbx_journal::{
     Asset, Block, Body, BroadcastResult, Chain, Checkpoint, Custody, CustodyEvent, Feed,
     Generation, Identity, MAX_JSON_INT, MarketLimits, OperatorKey, Position, ProofAttempt,
-    RULE_VERSION_2, Record, RecordFormat, SNAPSHOT_FORMAT_2, SkipReason, UtcMicros,
+    RULE_VERSION_2, Record, RecordFormat, SNAPSHOT_FORMAT_2, Segment, SkipReason, UtcMicros,
 };
 
-use crate::book::{Book, Final, Resume, Settled, Tx};
+use crate::book::{Book, Confirmed, Final, Resume, Settled, Tx};
 use crate::error::WriterError;
 use crate::ledgers::{
     ChainReading, Cut, Landing, Watch, WithdrawalState, WithdrawalView, rail_asset,
@@ -106,7 +106,13 @@ pub struct Writer {
     launched: bool,
     found: Position,
     asks: BTreeMap<String, BTreeSet<AccountId>>,
+    pending: Option<Stopped>,
+    stamp: Option<Box<Stamp>>,
 }
+
+/// A trusted clock reading for a `segment_confirmed`: its time and error, or `None` while the
+/// clock is not trusted (spec 1 Records 7).
+type Stamp = dyn FnMut() -> Option<(UtcMicros, u64)> + Send;
 
 /// The answer to an account's request for its deposit address on a rail (record format 2,
 /// section 5).
@@ -286,6 +292,8 @@ impl Writer {
             launched,
             found: Position::new(generation, 0),
             asks: BTreeMap::new(),
+            pending: None,
+            stamp: None,
         };
         writer.renew_now().await?;
         writer.found = writer.head();
@@ -410,20 +418,73 @@ impl Writer {
         mut acked: impl FnMut(u64) + Send,
     ) -> Result<Option<Checkpoint>, WriterError> {
         self.running()?;
-        let result = self
-            .archiver
-            .step_noting(&mut self.db, &self.store, &mut acked)
-            .await;
-        if let Err(e) = &result
-            && (e.is_fenced() || e.is_integrity_breach())
-        {
-            self.stopped = true;
+        if let Some(pending) = self.pending {
+            self.confirm(pending).await?;
         }
-        let acknowledged = result?;
+        let mut stops = |segment: &Segment| holds_a_format_2_outcome(segment);
+        loop {
+            let result = self
+                .archiver
+                .step_until(&mut self.db, &self.store, &mut stops, &mut acked)
+                .await;
+            if let Err(e) = &result
+                && (e.is_fenced() || e.is_integrity_breach())
+            {
+                self.stopped = true;
+            }
+            let Some(stopped) = result? else { break };
+            self.pending = Some(stopped);
+            self.confirm(stopped).await?;
+        }
         self.stopped = true;
         self.renew_now().await?;
         self.stopped = false;
-        Ok(acknowledged)
+        Ok(self.archiver.acknowledged())
+    }
+
+    /// Sets where confirmations get their trusted readings (record format 2, section 2): the
+    /// server's clock. Until one is set, or while it answers `None`, an outcome's segment is put
+    /// but not confirmed, and no further segment is defined.
+    pub fn set_stamp(&mut self, stamp: impl FnMut() -> Option<(UtcMicros, u64)> + Send + 'static) {
+        self.stamp = Some(Box::new(stamp));
+    }
+
+    /// Journals `segment_confirmed` for the segment just put, alone in its own transaction,
+    /// stamped by a trusted reading taken right before it. Without one it changes nothing and
+    /// keeps the confirmation pending; a failed commit stops the writer, and the next start
+    /// confirms the segment.
+    async fn confirm(&mut self, segment: Stopped) -> Result<(), WriterError> {
+        check(&mut self.db, Threshold::Unit).await?;
+        let Some((now, clock_error_ns)) = self.stamp.as_mut().and_then(|stamp| stamp()) else {
+            return Err(WriterError::refused(
+                "the clock is not trusted, so the archived outcome waits for its confirmation",
+            ));
+        };
+        self.stopped = true;
+        let mut tx = Tx::new(self.chain.clone(), now);
+        tx.push(
+            None,
+            Body::SegmentConfirmed {
+                segment: segment.key,
+                last: segment.last,
+                clock_error_ns,
+            },
+        )?;
+        self.commit(tx).await?;
+        check(&mut self.db, Threshold::Unit).await?;
+        let tail = self.chain.head().position.seq();
+        let next = self
+            .db
+            .oldest_of_kind("outcome", segment.last.seq(), tail)
+            .await?
+            .map(|r| r.position);
+        self.book.confirmed = Confirmed {
+            last: Some(segment.last),
+            unconfirmed: next,
+        };
+        self.pending = None;
+        self.stopped = false;
+        Ok(())
     }
 
     /// Extends the lease.
@@ -1347,4 +1408,14 @@ fn in_range(request: &Request, reference: Option<Price>) -> Result<(), WriterErr
             check_number(expected.get(), "the expected size")
         }
     }
+}
+
+/// Whether `segment` holds an `outcome` of record format 2: the segments that get a
+/// `segment_confirmed` (record format 2, section 2).
+fn holds_a_format_2_outcome(segment: &Segment) -> bool {
+    Segment::parse(&segment.key(), segment.bytes()).is_ok_and(|records| {
+        records
+            .iter()
+            .any(|r| r.format == RecordFormat::Two && matches!(r.body, Body::Outcome { .. }))
+    })
 }

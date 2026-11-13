@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::time::Duration;
 
 use fbx_core::Price;
@@ -126,7 +127,7 @@ enum Progress {
 #[derive(Debug)]
 pub struct Service<C, F> {
     writer: Writer,
-    clock: C,
+    clock: Arc<C>,
     feed: F,
     config: ServiceConfig,
     started: Duration,
@@ -146,7 +147,7 @@ pub struct Service<C, F> {
     last_stamp_health: ClockHealth,
 }
 
-impl<C: Clock, F: Feed> Service<C, F> {
+impl<C: Clock + 'static, F: Feed> Service<C, F> {
     /// Takes over a started writer. The first time to seal or skip is the next on the schedule
     /// after the last one the journal shows; after a region-loss recovery it is the first at or
     /// after the recovery's time, and never at or before that last one; on a new journal it is
@@ -160,11 +161,17 @@ impl<C: Clock, F: Feed> Service<C, F> {
     ///
     /// Panics if the seal interval is not one spec 1 rule 1 allows ([`ServiceConfig::check`]).
     #[must_use]
-    pub fn new(writer: Writer, clock: C, feed: F, config: ServiceConfig) -> Self {
+    pub fn new(mut writer: Writer, clock: C, feed: F, config: ServiceConfig) -> Self {
         if let Err(why) = config.check() {
             panic!("seal interval: {why}");
         }
         let interval = interval_micros(config);
+        let clock = Arc::new(clock);
+        let stamps = Arc::clone(&clock);
+        writer.set_stamp(move || {
+            let (now, health) = stamps.reading();
+            health.synced.then_some((now, health.error_ns))
+        });
         let mono = clock.monotonic();
         let mut unarchived = VecDeque::new();
         let mut inherited = None;

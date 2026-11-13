@@ -10,7 +10,7 @@ pub mod trace;
 #[cfg(not(feature = "test-util"))]
 mod trace;
 
-pub use archive::Archiver;
+pub use archive::{Archiver, Stopped};
 pub use db::{BLOCKER_GRACE, JournalDb, RESTORE_READS, install};
 pub use error::IoError;
 pub use store::{Put, SegmentStore};

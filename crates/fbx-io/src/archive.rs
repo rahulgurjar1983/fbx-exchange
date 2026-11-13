@@ -1,5 +1,14 @@
 use fbx_journal::{Checkpoint, Position, Segment, SegmentKey};
 
+/// Where [`Archiver::step_until`] stopped: the segment its `stops` asked for, just put.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stopped {
+    /// The segment's key.
+    pub key: SegmentKey,
+    /// Its last record.
+    pub last: Position,
+}
+
 use crate::db::JournalDb;
 use crate::error::IoError;
 use crate::store::SegmentStore;
@@ -72,6 +81,24 @@ impl Archiver {
         store: &SegmentStore,
         acked: &mut (dyn FnMut(u64) + Send),
     ) -> Result<Option<Checkpoint>, IoError> {
+        self.step_until(db, store, &mut |_| false, acked).await?;
+        Ok(self.acknowledged)
+    }
+
+    /// [`Archiver::step_noting`], returning at once after the put of a segment for which
+    /// `stops` is true, before another segment is defined (record format 2, section 2: a
+    /// segment holding an outcome is confirmed before the next one is defined).
+    ///
+    /// # Errors
+    ///
+    /// As [`Archiver::step`].
+    pub async fn step_until(
+        &mut self,
+        db: &mut JournalDb,
+        store: &SegmentStore,
+        stops: &mut (dyn FnMut(&Segment) -> bool + Send),
+        acked: &mut (dyn FnMut(u64) + Send),
+    ) -> Result<Option<Stopped>, IoError> {
         let done = self.acknowledged.map_or(0, |c| c.position.seq());
         unit(db).await?;
         for key in db.segments_from(done.saturating_add(1)).await? {
@@ -81,6 +108,9 @@ impl Archiver {
             store.put(&segment).await?;
             self.acknowledged = Some(end(&segment));
             acked(segment.last());
+            if stops(&segment) {
+                return Ok(Some(stopped(&segment)));
+            }
         }
         unit(db).await?;
         let mut last_defined = db.last_defined().await?;
@@ -97,8 +127,18 @@ impl Archiver {
             self.acknowledged = Some(end(&segment));
             acked(segment.last());
             last_defined = last;
+            if stops(&segment) {
+                return Ok(Some(stopped(&segment)));
+            }
         }
-        Ok(self.acknowledged)
+        Ok(None)
+    }
+}
+
+fn stopped(segment: &Segment) -> Stopped {
+    Stopped {
+        key: segment.key(),
+        last: end(segment).position,
     }
 }
 
