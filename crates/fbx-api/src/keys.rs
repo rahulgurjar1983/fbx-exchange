@@ -27,13 +27,78 @@ pub enum Scope {
     Trade,
 }
 
-impl Scope {
-    const fn permissions(self) -> &'static [&'static str] {
-        match self {
-            Self::Read => &["read"],
-            Self::Trade => &["read", "trade"],
+/// A canonical set of permissions, always including read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Permissions {
+    trade: bool,
+    withdraw: bool,
+}
+
+impl Permissions {
+    /// Builds a set, refusing unknown names and adding read.
+    ///
+    /// # Errors
+    ///
+    /// Fails if a permission name is unknown.
+    pub fn new(names: &[&str]) -> Result<Self, KeyError> {
+        let mut permissions = Self {
+            trade: false,
+            withdraw: false,
+        };
+        for name in names {
+            match *name {
+                "read" => (),
+                "trade" => permissions.trade = true,
+                "withdraw" => permissions.withdraw = true,
+                other => return Err(KeyError::InvalidPermission(other.to_owned())),
+            }
+        }
+        Ok(permissions)
+    }
+
+    /// Whether trading is permitted.
+    #[must_use]
+    pub const fn can_trade(self) -> bool {
+        self.trade
+    }
+
+    /// Whether withdrawals are permitted.
+    #[must_use]
+    pub const fn can_withdraw(self) -> bool {
+        self.withdraw
+    }
+
+    /// Permission names in canonical sorted order.
+    #[must_use]
+    pub const fn names(self) -> &'static [&'static str] {
+        match (self.trade, self.withdraw) {
+            (false, false) => &["read"],
+            (true, false) => &["read", "trade"],
+            (false, true) => &["read", "withdraw"],
+            (true, true) => &["read", "trade", "withdraw"],
         }
     }
+
+    fn validate_ranges(self, ranges: &[IpNet]) -> Result<(), KeyError> {
+        if self.withdraw && ranges.is_empty() {
+            return Err(KeyError::WithdrawNeedsRange);
+        }
+        Ok(())
+    }
+}
+
+impl From<Scope> for Permissions {
+    fn from(scope: Scope) -> Self {
+        Self {
+            trade: scope == Scope::Trade,
+            withdraw: false,
+        }
+    }
+}
+
+fn read_permissions(names: &[String]) -> Result<Permissions, KeyError> {
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    Permissions::new(&names)
 }
 
 /// One key as its account's page lists it.
@@ -42,7 +107,7 @@ pub struct Listed {
     /// Its id.
     pub id: [u8; 16],
     /// What it may do.
-    pub scope: Scope,
+    pub permissions: Permissions,
     /// The addresses it works from; empty means any.
     pub ranges: Vec<IpNet>,
     /// Its state.
@@ -87,7 +152,7 @@ pub struct Key {
     /// Its account.
     pub account: AccountId,
     /// What it may do.
-    pub scope: Scope,
+    pub permissions: Permissions,
     /// The addresses it works from; empty means any.
     pub ranges: Vec<IpNet>,
     /// Its state.
@@ -101,7 +166,7 @@ impl fmt::Debug for Key {
         f.debug_struct("Key")
             .field("id", &self.id)
             .field("account", &self.account)
-            .field("scope", &self.scope)
+            .field("permissions", &self.permissions)
             .field("ranges", &self.ranges)
             .field("state", &self.state)
             .finish_non_exhaustive()
@@ -132,6 +197,10 @@ impl MasterKey {
 pub enum KeyError {
     /// The writer's key fence has moved.
     Stopped,
+    /// Withdraw permission requires an IP range.
+    WithdrawNeedsRange,
+    /// An unknown permission name.
+    InvalidPermission(String),
     /// A key store error.
     Other(String),
 }
@@ -140,6 +209,8 @@ impl fmt::Display for KeyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Stopped => f.write_str("keys: key fence moved"),
+            Self::WithdrawNeedsRange => f.write_str("keys: withdraw requires an IP range"),
+            Self::InvalidPermission(name) => write!(f, "keys: unknown permission {name}"),
             Self::Other(message) => write!(f, "keys: {message}"),
         }
     }
@@ -332,10 +403,11 @@ impl Keys {
     pub async fn create(
         &self,
         account: AccountId,
-        scope: Scope,
+        permissions: impl Into<Permissions>,
         ranges: &[IpNet],
     ) -> Result<([u8; 16], [u8; 32]), KeyError> {
-        self.insert(account, scope, ranges, Made::Creating).await
+        self.insert(account, permissions.into(), ranges, Made::Creating)
+            .await
     }
 
     /// Makes a key already `active`, in one statement, for `fbx-exchange key` outside
@@ -347,10 +419,11 @@ impl Keys {
     pub async fn create_active(
         &self,
         account: AccountId,
-        scope: Scope,
+        permissions: impl Into<Permissions>,
         ranges: &[IpNet],
     ) -> Result<([u8; 16], [u8; 32]), KeyError> {
-        self.insert(account, scope, ranges, Made::Active).await
+        self.insert(account, permissions.into(), ranges, Made::Active)
+            .await
     }
 
     /// The region-loss recovery's sweep for `generation`, once: in one statement it records the
@@ -403,10 +476,11 @@ impl Keys {
     async fn insert(
         &self,
         account: AccountId,
-        scope: Scope,
+        permissions: Permissions,
         ranges: &[IpNet],
         state: Made,
     ) -> Result<([u8; 16], [u8; 32]), KeyError> {
+        permissions.validate_ranges(ranges)?;
         let mut client = self.client.lock().await;
         let tx = client.transaction().await?;
         let mut id = [0u8; 16];
@@ -424,7 +498,7 @@ impl Keys {
             &[
                 &id.as_slice(),
                 &account.get().to_be_bytes().as_slice(),
-                &scope.permissions(),
+                &permissions.names(),
                 &ranges,
                 &wrap_nonce.as_slice(),
                 &wrapped,
@@ -462,6 +536,40 @@ impl Keys {
         } else {
             Err(KeyError::Other("not a key being created".into()))
         }
+    }
+
+    /// Replaces the permissions and ranges of an owned, non-revoked key.
+    ///
+    /// Returns false if the key does not exist, belongs to another account, or is revoked.
+    ///
+    /// # Errors
+    ///
+    /// Fails if withdraw has no range, the fence moved, or the database fails.
+    pub async fn change_permissions(
+        &self,
+        id: [u8; 16],
+        account: AccountId,
+        permissions: Permissions,
+        ranges: &[IpNet],
+    ) -> Result<bool, KeyError> {
+        permissions.validate_ranges(ranges)?;
+        let ranges: Vec<String> = ranges.iter().map(ToString::to_string).collect();
+        let mut client = self.client.lock().await;
+        let tx = client.transaction().await?;
+        let n = tx
+            .execute(
+                "UPDATE api_key SET permissions = $3, ranges = $4 \
+             WHERE id = $1 AND account = $2 AND state <> 'revoked'",
+                &[
+                    &id.as_slice(),
+                    &account.get().to_be_bytes().as_slice(),
+                    &permissions.names(),
+                    &ranges,
+                ],
+            )
+            .await?;
+        self.finish(tx).await?;
+        Ok(n == 1)
     }
 
     /// Ends a key for good, without decrypting it; says whether a key had this id.
@@ -511,11 +619,7 @@ impl Keys {
         Ok(Some(Key {
             id,
             account: AccountId::new(u128::from_be_bytes(account)),
-            scope: if permissions.iter().any(|permission| permission == "trade") {
-                Scope::Trade
-            } else {
-                Scope::Read
-            },
+            permissions: read_permissions(&permissions)?,
             ranges: ranges
                 .iter()
                 .map(|r| {
@@ -719,11 +823,7 @@ impl Keys {
                     id: id
                         .try_into()
                         .map_err(|_e| KeyError::Other("an id of the wrong length".into()))?,
-                    scope: if permissions.iter().any(|permission| permission == "trade") {
-                        Scope::Trade
-                    } else {
-                        Scope::Read
-                    },
+                    permissions: read_permissions(&permissions)?,
                     ranges: ranges
                         .iter()
                         .map(|r| {

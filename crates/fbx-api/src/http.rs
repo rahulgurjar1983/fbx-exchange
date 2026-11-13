@@ -1152,7 +1152,7 @@ impl AppState {
                 "a nonce not above the key's last one, or a key that is not active",
             ));
         }
-        if need == Scope::Trade && key.scope != Scope::Trade {
+        if need == Scope::Trade && !key.permissions.can_trade() {
             return Err(ApiError::new(
                 StatusCode::FORBIDDEN,
                 "scope",
@@ -1963,7 +1963,7 @@ async fn keys_list(State(st): Shared, ConnectInfo(peer): Peer, headers: HeaderMa
                 .map(|k| {
                     json!({
                         "id": signing::hex(&k.id),
-                        "scope": scope_name(k.scope),
+                        "scope": scope_name(if k.permissions.can_trade() { Scope::Trade } else { Scope::Read }),
                         "ranges": k.ranges.iter().map(ToString::to_string).collect::<Vec<_>>(),
                         "state": state_name(k.state),
                         "addresses": k.addresses.iter().map(ToString::to_string).collect::<Vec<_>>(),
@@ -2208,7 +2208,16 @@ impl AppState {
             Ok(Ok(value)) => Ok(value),
             Ok(Err(error)) => {
                 let error: &dyn std::any::Any = &error;
-                if error
+                if matches!(
+                    error.downcast_ref::<KeyError>(),
+                    Some(KeyError::WithdrawNeedsRange | KeyError::InvalidPermission(_))
+                ) {
+                    Err(ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        "permissions",
+                        "invalid key permissions or ranges",
+                    ))
+                } else if error
                     .downcast_ref::<KeyError>()
                     .is_some_and(KeyError::is_stopped)
                 {
