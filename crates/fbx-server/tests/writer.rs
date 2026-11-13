@@ -10665,6 +10665,7 @@ async fn a_snapshot_between_a_confirmed_and_an_unconfirmed_outcome_restores_as_r
     let o2 = newest_outcome(&records);
     drop(writer);
     let (same, _) = confirmed_unconfirmed_snapshot(&twin).await;
+    let head = same.head();
     drop(same);
     tokio::time::sleep(PAST_LEASE).await;
     let mut restored = w
@@ -10694,9 +10695,20 @@ async fn a_snapshot_between_a_confirmed_and_an_unconfirmed_outcome_restores_as_r
         replayed.confirmed(),
         "restore and replay agree"
     );
+    restored
+        .archive()
+        .await
+        .expect("O2's segment put and confirmed");
+    let found = confirmations(&restored.records().await.expect("records"));
+    assert_eq!(
+        found.len(),
+        2,
+        "the confirmation naming O2's segment is taken"
+    );
+    assert!(found[1].0.first() <= o2.seq() && o2.seq() <= found[1].1.seq());
+    drop(restored);
     drop(replayed);
     tokio::time::sleep(PAST_LEASE).await;
-    let head = twin.records_head().await;
     twin.forge_in(
         RecordFormat::Two,
         vec![(
@@ -10715,24 +10727,4 @@ async fn a_snapshot_between_a_confirmed_and_an_unconfirmed_outcome_restores_as_r
         .await
         .expect_err("a confirmation skipping O2's segment");
     assert!(refused.is_replay(), "{refused}");
-    restored
-        .archive()
-        .await
-        .expect("O2's segment put and confirmed");
-    let found = confirmations(&restored.records().await.expect("records"));
-    assert_eq!(
-        found.len(),
-        2,
-        "the confirmation naming O2's segment is taken"
-    );
-    assert!(found[1].0.first() <= o2.seq() && o2.seq() <= found[1].1.seq());
-}
-
-impl World {
-    async fn records_head(&self) -> Position {
-        let db = JournalDb::connect(&self.writer_url, "reader", LEASE)
-            .await
-            .expect("the lease is free");
-        db.tail().await.expect("tail").expect("a journal").position
-    }
 }
