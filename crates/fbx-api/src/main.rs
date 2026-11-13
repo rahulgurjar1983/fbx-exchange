@@ -83,7 +83,7 @@ use std::time::Duration;
 use aws_sdk_s3::config::BehaviorVersion;
 use fbx_api::auth::{Kratos, Proxy};
 use fbx_api::http::{App, AppConfig, CsrfKeys, SessionConfig, TrustedHop};
-use fbx_api::keys::{Keys, MasterKey, Scope};
+use fbx_api::keys::{Fence, Keys, MasterKey, Scope};
 use fbx_api::signing::hex;
 use fbx_api::{
     COINBASE_BOOK, ChronyError, Clock, ClockHealth, Coinbase, FeedError, FixedFeed, Quote,
@@ -116,7 +116,7 @@ async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args.as_slice() {
-        [] => run().await.map(|()| ExitCode::SUCCESS),
+        [] => Box::pin(run()).await.map(|()| ExitCode::SUCCESS),
         ["install"] => install().await.map(|()| ExitCode::SUCCESS),
         ["check-feed"] => check_feed().await,
         ["key", rest @ ..] => key(rest).await.map(|()| ExitCode::SUCCESS),
@@ -987,6 +987,7 @@ async fn run() -> Result<(), String> {
     if clock.health().is_fault() {
         return Err("the clock lost its trust while the lease was taken".to_owned());
     }
+    let epoch = db.epoch();
     let generation = Generation::new(rand::rng().random());
     let (now, health) = clock.reading();
     let error_ns = health.outcome_error_ns();
@@ -998,16 +999,14 @@ async fn run() -> Result<(), String> {
     .await
     .map_err(|e| format!("the writer: {e}"))?;
     let config = app_config(&s);
-    let app = App::start(
-        writer,
-        clock,
-        feed,
-        service,
-        Keys::new(keys_db, s.master),
-        api_journal,
-        config,
-    )
+    let keys = Box::pin(fenced_keys(
+        keys_db,
+        s.master,
+        writer.head().generation().get(),
+        epoch,
+    ))
     .await?;
+    let app = App::start(writer, clock, feed, service, keys, api_journal, config).await?;
     let mut routes = app.router();
     if let Some((kratos, _)) = s.kratos {
         let proxy = Proxy::new(kratos, Arc::new(app.clone()))
@@ -1027,6 +1026,19 @@ async fn run() -> Result<(), String> {
             None => "no watched task is left".to_owned(),
         }),
     }
+}
+
+async fn fenced_keys(
+    client: tokio_postgres::Client,
+    master: MasterKey,
+    generation: u128,
+    epoch: i64,
+) -> Result<Keys, String> {
+    let keys = Keys::with_fence(client, master, Fence { generation, epoch });
+    keys.advance_fence()
+        .await
+        .map_err(|e| format!("the key fence: {e}"))?;
+    Ok(keys)
 }
 
 fn database_limits() -> String {

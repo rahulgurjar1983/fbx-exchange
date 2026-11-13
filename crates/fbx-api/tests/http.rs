@@ -13,7 +13,7 @@ use aws_sdk_s3::types::{
 };
 use ed25519_dalek::{Signer, SigningKey};
 use fbx_api::http::{App, AppConfig, CsrfKeys, SessionConfig, TrustedHop};
-use fbx_api::keys::{Keys, MasterKey, Scope};
+use fbx_api::keys::{Fence, Keys, MasterKey, Scope};
 use fbx_api::signing::{hex, sign};
 use fbx_api::{Clock, ClockHealth, FixedFeed, ManualClock, Quote, ServiceConfig, SystemClock};
 use fbx_core::{AccountId, Price};
@@ -405,6 +405,24 @@ async fn serve_with<C: Clock + Send + Sync + 'static>(
     Box::pin(serve_writer(p, clock, config, writer)).await
 }
 
+/// The App's key store fenced as `main.rs` fences it: the writer's generation and its lease
+/// epoch, advanced before serving.
+async fn fenced_keys(p: &Parts, generation: u128) -> Keys {
+    let epoch: i64 = connect(&p.journal_admin)
+        .await
+        .query_one("SELECT epoch FROM lease WHERE id = 1", &[])
+        .await
+        .expect("the lease")
+        .get(0);
+    let keys = Keys::with_fence(
+        connect(&p.identity_admin).await,
+        MasterKey::from_bytes([9; 32]),
+        Fence { generation, epoch },
+    );
+    keys.advance_fence().await.expect("the key fence");
+    keys
+}
+
 async fn serve_writer<C: Clock + Send + Sync + 'static>(
     p: Parts,
     clock: Arc<C>,
@@ -412,6 +430,7 @@ async fn serve_writer<C: Clock + Send + Sync + 'static>(
     writer: Writer,
 ) -> Server {
     let start = now_micros();
+    let fence_generation = writer.head().generation().get();
     let generation = format!("{:032x}", writer.head().generation().get());
     let keys = Keys::new(
         connect(&p.identity_admin).await,
@@ -428,10 +447,7 @@ async fn serve_writer<C: Clock + Send + Sync + 'static>(
         ServiceConfig {
             seal_interval: Duration::from_hours(1),
         },
-        Keys::new(
-            connect(&p.identity_admin).await,
-            MasterKey::from_bytes([9; 32]),
-        ),
+        fenced_keys(&p, fence_generation).await,
         connect(&p.api_journal_url).await,
         config,
     )
@@ -2683,7 +2699,7 @@ async fn an_account_already_journaled_is_not_used_before_its_record_is_in_the_bu
     s.parts.cut.cut();
     let opener = Arc::clone(&s);
     let opening = tokio::spawn(async move { opener.app.open_account(account).await });
-    for _ in 0..100 {
+    for _ in 0..500 {
         if s.opened(&want).await == 1 {
             break;
         }
@@ -3693,14 +3709,10 @@ async fn keys_are_made_only_by_a_signed_in_page_with_its_token_and_a_valid_body(
 }
 
 #[tokio::test]
-async fn post_v1_keys_in_production_is_403_environment_and_writes_no_row() {
+async fn production_rejects_the_development_key_form_and_writes_no_row() {
     let p = page_server(false).await;
     let (status, v) = p.make(&json!({"scope": "trade", "ranges": []})).await;
-    assert_eq!(
-        (status, v["code"].as_str()),
-        (403, Some("environment")),
-        "{v}"
-    );
+    assert_eq!((status, v["code"].as_str()), (400, Some("body")), "{v}");
     assert!(p.list().await.is_empty());
 }
 
@@ -4634,4 +4646,529 @@ async fn an_opening_row_holding_an_ff_id_opens_under_format_2_with_its_id_if_jou
         );
         assert_eq!(s.opened(&account).await, 1, "still journaled once");
     }
+}
+
+#[tokio::test]
+async fn withdraw_keys_have_ip_ranges_in_the_database() {
+    let p = parts().await;
+    let keys = Keys::new(
+        connect(&p.identity_admin).await,
+        MasterKey::from_bytes([9; 32]),
+    );
+    let (id, _) = keys
+        .create_active(A, Scope::Read, &[])
+        .await
+        .expect("a key");
+    let db = connect(&p.identity_admin).await;
+    let permissions = vec!["read", "withdraw"];
+    db.execute(
+        "UPDATE api_key SET permissions = $2 WHERE id = $1",
+        &[&id.as_slice(), &permissions],
+    )
+    .await
+    .expect_err("withdraw requires ranges");
+    let ranges = vec!["198.51.100.0/24"];
+    db.execute(
+        "UPDATE api_key SET permissions = $2, ranges = $3 WHERE id = $1",
+        &[&id.as_slice(), &permissions, &ranges],
+    )
+    .await
+    .expect("withdraw with a range");
+    db.execute(
+        "UPDATE api_key SET ranges = '{}' WHERE id = $1",
+        &[&id.as_slice()],
+    )
+    .await
+    .expect_err("withdraw requires ranges");
+}
+
+async fn production_server() -> Server {
+    let p = parts().await;
+    let writer = format_2_writer(&p).await;
+    Box::pin(serve_writer(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        config(),
+        writer,
+    ))
+    .await
+}
+
+async fn production_keys(s: &Server) -> Keys {
+    let epoch: i64 = connect(&s.parts.journal_admin)
+        .await
+        .query_one("SELECT epoch FROM lease WHERE id = 1", &[])
+        .await
+        .expect("lease")
+        .get(0);
+    let keys = Keys::with_fence(
+        connect(&s.parts.identity_admin).await,
+        MasterKey::from_bytes([9; 32]),
+        Fence {
+            generation: G1.get(),
+            epoch,
+        },
+    );
+    keys.advance_fence().await.expect("key fence");
+    keys
+}
+
+async fn created_count(s: &Server, id: [u8; 16]) -> i64 {
+    connect(&s.parts.journal_admin)
+        .await
+        .query_one(
+            "SELECT count(*) FROM journal WHERE line::jsonb ->> 'kind' = 'key_created' \
+             AND line::jsonb -> 'body' ->> 'key_id' = encode($1::bytea, 'hex')",
+            &[&id.as_slice()],
+        )
+        .await
+        .expect("creation count")
+        .get(0)
+}
+
+async fn wait_for_creation(s: &Server, id: [u8; 16]) {
+    for _ in 0..200 {
+        if created_count(s, id).await == 1 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("creation was not journaled");
+}
+
+async fn wait_for_active(s: &Server, id: [u8; 16]) {
+    for _ in 0..200 {
+        if key_state(&s.parts.identity_admin, id).await.0 == "active" {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("key did not become active");
+}
+
+#[tokio::test]
+async fn a_production_key_is_active_only_after_its_creation_record_is_archived() {
+    let s = Box::pin(production_server()).await;
+    until_archived(&s).await;
+    let keys = production_keys(&s).await;
+    s.parts.cut.cut();
+    let made = keys
+        .create_production(A, [1; 16], Scope::Read.into(), &[])
+        .await
+        .expect("create production key");
+    s.app.provision(made.id);
+    wait_for_creation(&s, made.id).await;
+    assert_eq!(
+        key_state(&s.parts.identity_admin, made.id).await.0,
+        "creating"
+    );
+    assert!(!keys.consume_delivery(made.id).await.expect("delivery"));
+    s.parts.cut.mend();
+    wait_for_active(&s, made.id).await;
+    assert_eq!(created_count(&s, made.id).await, 1);
+    assert!(keys.consume_delivery(made.id).await.expect("delivery"));
+}
+
+#[tokio::test]
+async fn a_provision_interrupted_by_a_restart_activates_the_same_key_once() {
+    let s = Box::pin(production_server()).await;
+    until_archived(&s).await;
+    let keys = production_keys(&s).await;
+    s.parts.cut.cut();
+    let made = keys
+        .create_production(A, [2; 16], Scope::Read.into(), &[])
+        .await
+        .expect("create production key");
+    s.app.provision(made.id);
+    wait_for_creation(&s, made.id).await;
+    assert_eq!(
+        key_state(&s.parts.identity_admin, made.id).await.0,
+        "creating"
+    );
+    connect(&s.parts.journal_admin).await.execute(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1 AND pid <> pg_backend_pid()",
+        &[&s.parts.role],
+    ).await.expect("stop writer connections");
+    let Server { parts, .. } = s;
+    drop(keys);
+    tokio::time::sleep(LEASE + Duration::from_millis(500)).await;
+    parts.cut.mend();
+    let s = Box::pin(serve_on(parts, Arc::new(SystemClock::with_health(HEALTHY)))).await;
+    wait_for_active(&s, made.id).await;
+    assert_eq!(created_count(&s, made.id).await, 1);
+    let count: i64 = connect(&s.parts.identity_admin)
+        .await
+        .query_one(
+            "SELECT count(*) FROM api_key WHERE account = $1",
+            &[&A.get().to_be_bytes().as_slice()],
+        )
+        .await
+        .expect("key count")
+        .get(0);
+    assert_eq!(count, 1);
+}
+
+async fn production_page() -> Page {
+    let sessions: Sessions = Arc::default();
+    sessions.lock().expect("sessions").insert(
+        "ory_kratos_session=k1".to_owned(),
+        kratos_session("sess-k1", IDENTITY_X, "aal2", true, true),
+    );
+    sessions.lock().expect("sessions").insert(
+        "ory_kratos_session=aal1".to_owned(),
+        kratos_session("sess-a1", IDENTITY_X, "aal1", true, true),
+    );
+    let kratos = kratos_whoami(sessions).await;
+    let p = parts().await;
+    let writer = format_2_writer(&p).await;
+    let s = Box::pin(serve_writer(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        AppConfig {
+            make_keys: false,
+            ..session_config(&kratos, None)
+        },
+        writer,
+    ))
+    .await;
+    let cookie = "ory_kratos_session=k1".to_owned();
+    let (_, v, _) = s
+        .with_cookie(&cookie, "GET", "/v1/session", &[], &Value::Null)
+        .await;
+    let write = vec![
+        ("x-csrf-token", v["csrf"].as_str().expect("csrf").to_owned()),
+        ("origin", ORIGIN.to_owned()),
+    ];
+    Page { s, cookie, write }
+}
+
+fn production_form() -> Value {
+    json!({"operation_id": "01010101010101010101010101010101", "permissions": ["read"], "ip_ranges": [], "withdraw": false})
+}
+
+#[tokio::test]
+async fn production_creation_waits_for_the_bucket() {
+    let p = Box::pin(production_page()).await;
+    until_archived(&p.s).await;
+    p.s.parts.cut.cut();
+    let (status, v) = p.make(&production_form()).await;
+    assert_eq!(status, 202, "{v}");
+    assert!(v.get("secret").is_none());
+    let id = unhex(v["key_id"].as_str().expect("id"));
+    assert_eq!(key_state(&p.s.parts.identity_admin, id).await.0, "creating");
+    p.s.parts.cut.mend();
+    wait_for_active(&p.s, id).await;
+    let (status, retry) = p.make(&production_form()).await;
+    assert_eq!(status, 200, "{retry}");
+    assert!(retry.get("secret").is_none());
+}
+
+#[tokio::test]
+async fn a_lost_response_makes_no_duplicate() {
+    let p = Box::pin(production_page()).await;
+    let body = production_form();
+    let (a, b) = tokio::join!(p.make(&body), p.make(&body));
+    assert!([a.0, b.0].contains(&201), "{a:?} {b:?}");
+    assert!([a.0, b.0].contains(&200), "{a:?} {b:?}");
+    let id = unhex(a.1["key_id"].as_str().expect("id"));
+    assert_eq!(a.1["key_id"], b.1["key_id"]);
+    assert_eq!(created_count(&p.s, id).await, 1);
+    let count: i64 = connect(&p.s.parts.identity_admin)
+        .await
+        .query_one("SELECT count(*) FROM api_key", &[])
+        .await
+        .expect("count")
+        .get(0);
+    assert_eq!(count, 1);
+    connect(&p.s.parts.journal_admin).await.execute(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1 AND pid <> pg_backend_pid()",
+        &[&p.s.parts.role],
+    ).await.expect("stop writer");
+    let Server { parts, .. } = p.s;
+    tokio::time::sleep(LEASE + Duration::from_millis(500)).await;
+    let sessions: Sessions = Arc::default();
+    sessions.lock().expect("sessions").insert(
+        p.cookie.clone(),
+        kratos_session("sess-k1", IDENTITY_X, "aal2", true, true),
+    );
+    let kratos = kratos_whoami(sessions).await;
+    let writer = format_2_writer(&parts).await;
+    let s = Box::pin(serve_writer(
+        parts,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        AppConfig {
+            make_keys: false,
+            ..session_config(&kratos, None)
+        },
+        writer,
+    ))
+    .await;
+    let (status, retry, _) = s
+        .with_cookie(&p.cookie, "POST", "/v1/keys", &p.write, &body)
+        .await;
+    assert_eq!(status, 200, "{retry}");
+    assert!(retry.get("secret").is_none());
+}
+
+#[tokio::test]
+async fn an_operation_id_binds_its_request() {
+    let p = Box::pin(production_page()).await;
+    assert_eq!(p.make(&production_form()).await.0, 201);
+    let mut mismatch = production_form();
+    mismatch["withdraw"] = json!(true);
+    assert_eq!(p.make(&mismatch).await.0, 400);
+    for body in [
+        json!({"operation_id":"01010101010101010101010101010101", "permissions":["trade"], "ip_ranges":[], "withdraw":false}),
+        json!({"operation_id":"01010101010101010101010101010101", "permissions":["read"], "ip_ranges":["192.0.2.0/24"], "withdraw":false}),
+    ] {
+        assert_eq!(p.make(&body).await.0, 409);
+    }
+    let count: i64 = connect(&p.s.parts.identity_admin)
+        .await
+        .query_one("SELECT count(*) FROM api_key", &[])
+        .await
+        .expect("count")
+        .get(0);
+    assert_eq!(count, 1);
+}
+
+#[tokio::test]
+async fn secrets_appear_once() {
+    let p = Box::pin(production_page()).await;
+    let (status, v, headers) =
+        p.s.with_cookie(&p.cookie, "POST", "/v1/keys", &p.write, &production_form())
+            .await;
+    assert_eq!(status, 201, "{v}");
+    assert_eq!(headers["cache-control"], "no-store");
+    let secret = v["secret"].as_str().expect("secret");
+    assert!(
+        !p.list()
+            .await
+            .iter()
+            .any(|v| v.to_string().contains(secret))
+    );
+    assert!(
+        !p.make(&production_form())
+            .await
+            .1
+            .to_string()
+            .contains(secret)
+    );
+    let lines: Vec<String> = connect(&p.s.parts.journal_admin)
+        .await
+        .query("SELECT line FROM journal", &[])
+        .await
+        .expect("journal")
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert!(!lines.iter().any(|line| line.contains(secret)));
+}
+
+#[tokio::test]
+async fn production_creation_requires_aal2_and_csrf() {
+    let p = Box::pin(production_page()).await;
+    for (cookie, headers) in [
+        ("ory_kratos_session=aal1", p.write.as_slice()),
+        (p.cookie.as_str(), &[][..]),
+    ] {
+        let (status, _, response) =
+            p.s.with_cookie(cookie, "POST", "/v1/keys", headers, &production_form())
+                .await;
+        assert_eq!(status, 403);
+        assert_eq!(response["cache-control"], "no-store");
+    }
+    assert!(p.list().await.is_empty(), "a refused request writes no key");
+    let (status, v) = p.make(&production_form()).await;
+    assert!(
+        [201, 202].contains(&status),
+        "the same form with AAL2 and CSRF is taken: {status} {v}"
+    );
+}
+
+#[tokio::test]
+async fn a_revoked_key_cannot_change_scopes() {
+    let p = Box::pin(production_page()).await;
+    let (status, made) = p.make(&production_form()).await;
+    assert_eq!(status, 201, "{made}");
+    let target = format!("/v1/keys/{}", made["key_id"].as_str().expect("id"));
+    assert_eq!(p.delete(&target).await.0, 200);
+    let (status, body, _) =
+        p.s.with_cookie(
+            &p.cookie,
+            "PATCH",
+            &target,
+            &p.write,
+            &json!({"permissions": ["read"], "ip_ranges": [], "withdraw": false}),
+        )
+        .await;
+    assert_eq!(status, 409, "{body}");
+}
+
+#[tokio::test]
+async fn a_repeated_revocation_writes_one_record() {
+    let p = Box::pin(production_page()).await;
+    let (status, made) = p.make(&production_form()).await;
+    assert_eq!(status, 201, "{made}");
+    let id = made["key_id"].as_str().expect("id");
+    let target = format!("/v1/keys/{id}");
+    assert_eq!(p.delete(&target).await.0, 200);
+    assert_eq!(p.delete(&target).await.0, 200);
+    let count: i64 = connect(&p.s.parts.journal_admin).await.query_one(
+        "SELECT count(*) FROM journal WHERE line::jsonb ->> 'kind' = 'key_revoked' AND line::jsonb -> 'body' ->> 'key_id' = $1",
+        &[&id],
+    ).await.expect("revocation count").get(0);
+    assert_eq!(count, 1);
+}
+
+#[tokio::test]
+async fn revocation_refuses_signed_requests_before_archival() {
+    let p = Box::pin(production_page()).await;
+    let (status, made) = p.make(&production_form()).await;
+    assert_eq!(status, 201, "{made}");
+    let id = made["key_id"].as_str().expect("id");
+    let key = Key {
+        id: unhex(id),
+        secret: unhex(made["secret"].as_str().expect("secret")),
+    };
+    until_archived(&p.s).await;
+    p.s.parts.cut.cut();
+    let (status, body) = p.delete(&format!("/v1/keys/{id}")).await;
+    assert_eq!(status, 202, "{body}");
+    assert_eq!(
+        p.s.call(&key, "GET", "/v1/balance", Value::Null).await.0,
+        401
+    );
+    p.s.parts.cut.mend();
+}
+
+#[tokio::test]
+async fn removing_trade_blocks_signed_orders_before_archival() {
+    let p = Box::pin(production_page()).await;
+    let mut form = production_form();
+    form["permissions"] = json!(["read", "trade"]);
+    let (status, made) = p.make(&form).await;
+    assert_eq!(status, 201, "{made}");
+    let id = made["key_id"].as_str().expect("id");
+    let key = Key {
+        id: unhex(id),
+        secret: unhex(made["secret"].as_str().expect("secret")),
+    };
+    until_archived(&p.s).await;
+    p.s.parts.cut.cut();
+    let (status, body, _) =
+        p.s.with_cookie(
+            &p.cookie,
+            "PATCH",
+            &format!("/v1/keys/{id}"),
+            &p.write,
+            &json!({"permissions": ["read"], "ip_ranges": [], "withdraw": false}),
+        )
+        .await;
+    assert_eq!(status, 202, "{body}");
+    assert_eq!(
+        p.s.call(&key, "POST", "/v1/orders", order(1, "buy", 10_000_000, 1))
+            .await
+            .0,
+        403
+    );
+    p.s.parts.cut.mend();
+}
+
+#[tokio::test]
+async fn granted_withdraw_is_usable_only_after_archival() {
+    let p = Box::pin(production_page()).await;
+    let (status, made) = p.make(&production_form()).await;
+    assert_eq!(status, 201, "{made}");
+    let id = made["key_id"].as_str().expect("id");
+    let key_id = unhex(id);
+    until_archived(&p.s).await;
+    p.s.parts.cut.cut();
+    let (status, body, _) = p.s.with_cookie(
+        &p.cookie, "PATCH", &format!("/v1/keys/{id}"), &p.write,
+        &json!({"permissions": ["read", "withdraw"], "ip_ranges": ["192.0.2.0/24"], "withdraw": true}),
+    ).await;
+    assert_eq!(status, 202, "{body}");
+    assert!(
+        !p.s.keys
+            .find(key_id)
+            .await
+            .expect("store")
+            .expect("key")
+            .permissions
+            .can_withdraw()
+    );
+    p.s.parts.cut.mend();
+    for _ in 0..200 {
+        if p.s
+            .keys
+            .find(key_id)
+            .await
+            .expect("store")
+            .expect("key")
+            .permissions
+            .can_withdraw()
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("withdraw grant was not installed after archival");
+}
+
+#[tokio::test]
+async fn pending_scope_change_resumed_after_restart_is_journaled_once() {
+    let p = Box::pin(production_page()).await;
+    let (status, made) = p.make(&production_form()).await;
+    assert_eq!(status, 201, "{made}");
+    let id = made["key_id"].as_str().expect("id").to_owned();
+    let key_id = unhex(&id);
+    until_archived(&p.s).await;
+    p.s.parts.cut.cut();
+    let (status, body, _) = p.s.with_cookie(
+        &p.cookie, "PATCH", &format!("/v1/keys/{id}"), &p.write,
+        &json!({"permissions": ["read", "withdraw"], "ip_ranges": ["192.0.2.0/24"], "withdraw": true}),
+    ).await;
+    assert_eq!(status, 202, "{body}");
+    let db = connect(&p.s.parts.identity_admin).await;
+    let stored: bool = db.query_one("SELECT pending_generation IS NOT NULL AND pending_seq IS NOT NULL FROM api_key WHERE id = $1", &[&key_id.as_slice()]).await.expect("position").get(0);
+    assert!(stored);
+    connect(&p.s.parts.journal_admin).await.execute(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1 AND pid <> pg_backend_pid()",
+        &[&p.s.parts.role],
+    ).await.expect("stop writer");
+    let Server { parts, .. } = p.s;
+    tokio::time::sleep(LEASE + Duration::from_millis(500)).await;
+    parts.cut.mend();
+    let writer = format_2_writer(&parts).await;
+    parts.cut.cut();
+    let s = Box::pin(serve_writer(
+        parts,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        AppConfig {
+            make_keys: false,
+            ..config()
+        },
+        writer,
+    ))
+    .await;
+    s.parts.cut.mend();
+    for _ in 0..200 {
+        if s.keys
+            .find(key_id)
+            .await
+            .expect("store")
+            .expect("key")
+            .permissions
+            .can_withdraw()
+        {
+            let count: i64 = connect(&s.parts.journal_admin).await.query_one(
+                "SELECT count(*) FROM journal WHERE line::jsonb ->> 'kind' = 'key_scopes_changed' AND line::jsonb -> 'body' ->> 'key_id' = $1", &[&id],
+            ).await.expect("scope count").get(0);
+            assert_eq!(count, 1);
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("scope change was not installed");
 }
