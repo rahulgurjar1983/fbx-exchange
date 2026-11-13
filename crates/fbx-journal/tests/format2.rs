@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use fbx_core::AccountId;
 use fbx_journal::{
     Asset, AssetLimits, Body, Chain, Checkpoint, Custody, Generation, Limits, MarketLimits,
-    OperatorKey, Rail, Record, RecordFormat, Segment, SegmentKey, Stop, UtcMicros, hard_maximum,
-    walk,
+    Opening, OperatorKey, Rail, Record, RecordFormat, Segment, SegmentKey, Stop, UtcMicros,
+    hard_maximum, walk,
 };
 use serde_json::Value;
 
@@ -559,6 +559,7 @@ fn an_upgrade_or_a_launch_comes_only_from_its_constructor_and_upgrades_only_a_fo
                 from_format: 1,
                 custody: custody.clone(),
                 rule_version: 1,
+                opening: Opening::default(),
             },
         )
         .expect_err("an upgrade appended as an ordinary record");
@@ -744,6 +745,7 @@ fn forged_upgrade(parent: Checkpoint, generation: Generation, custody: Custody) 
             from_format: 1,
             custody,
             rule_version: 2,
+            opening: Opening::default(),
         },
     }
 }
