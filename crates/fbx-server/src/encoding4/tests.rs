@@ -2,10 +2,11 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Command;
 
+use ed25519_dalek::{Signer, SigningKey};
 use fbx_core::AccountId;
 use fbx_journal::{
-    AttemptKind, Block, Body, Chain, Custody, CustodyEvent, Feed, Generation, Identity,
-    OperatorKey, Rail, RailHeight, UtcMicros,
+    AdjustReason, AttemptKind, Block, Body, BroadcastResult, Chain, Custody, CustodyEvent, Feed,
+    Generation, Identity, OperatorKey, OperatorSignature, Rail, RailHeight, UtcMicros,
 };
 
 use super::{Value, decode, encode_state, state};
@@ -275,16 +276,20 @@ struct Driven {
 
 impl Driven {
     fn launch() -> Self {
+        Self::launch_with([
+            OperatorKey::from_bytes([1; 32]),
+            OperatorKey::from_bytes([3; 32]),
+        ])
+    }
+
+    fn launch_with(operators: [OperatorKey; 2]) -> Self {
         let terms = Custody::new(
             vec![Rail {
                 id: BTC_RAIL.to_owned(),
                 minimum: 10_000,
                 token: None,
             }],
-            [
-                OperatorKey::from_bytes([1; 32]),
-                OperatorKey::from_bytes([3; 32]),
-            ],
+            operators,
         )
         .expect("custody terms");
         let (mut chain, launch) = Chain::launch_format_2(
@@ -487,4 +492,184 @@ fn a_book_holding_past_2_64_micro_usdt_snapshots_and_reads_back() {
         field(field(&entry[1], "funds"), "usdt_available"),
         &Value::Int(19_000_000_000_000_000_000)
     );
+}
+
+fn operator_keys() -> [SigningKey; 2] {
+    let mut keys = [
+        SigningKey::from_bytes(&[5; 32]),
+        SigningKey::from_bytes(&[6; 32]),
+    ];
+    keys.sort_by_key(|k| k.verifying_key().to_bytes());
+    keys
+}
+
+/// A `house_adjusted` of +5 BTC both operators signed.
+fn gain() -> CustodyEvent {
+    let blank = OperatorSignature {
+        operator: OperatorKey::from_bytes([0; 32]),
+        signature: [0; 64],
+    };
+    let unsigned = CustodyEvent::HouseAdjusted {
+        asset: fbx_journal::Asset::Btc,
+        amount: 5,
+        reason: AdjustReason::Gain,
+        nonce: 1,
+        evidence: "a test gain".to_owned(),
+        operators: [blank; 2],
+    };
+    let message = unsigned.signed_message().expect("a house_adjusted");
+    let operators = operator_keys().map(|k| OperatorSignature {
+        operator: OperatorKey::from_bytes(k.verifying_key().to_bytes()),
+        signature: k.sign(&message).to_bytes(),
+    });
+    CustodyEvent::HouseAdjusted {
+        asset: fbx_journal::Asset::Btc,
+        amount: 5,
+        reason: AdjustReason::Gain,
+        nonce: 1,
+        evidence: "a test gain".to_owned(),
+        operators,
+    }
+}
+
+/// A book with a withdrawal broadcast twice, a reconciliation, a gain after it, and a seal and
+/// its outcome; with the outcome's position.
+fn adjusted_and_settled() -> (Driven, fbx_journal::Position) {
+    let [a, b] = operator_keys().map(|k| OperatorKey::from_bytes(k.verifying_key().to_bytes()));
+    let mut d = Driven::launch_with([a, b]);
+    d.step(|b, tx| b.request(tx, Request::OpenAccount(A), None))
+        .expect("an account");
+    d.step(|b, tx| b.address(tx, A, BTC_RAIL, ADDRESS_A))
+        .expect("an address");
+    let at = Block {
+        hash: [9; 32],
+        height: 201,
+    };
+    let arrived = Identity {
+        amount: 100_000_u128.into(),
+        k: 0,
+        network: "bitcoin-regtest".to_owned(),
+        to: ADDRESS_A.to_owned(),
+        token: None,
+        txid: [7; 32],
+    };
+    d.step(|b, tx| b.credit(tx, BTC_RAIL, arrived, at))
+        .expect("a credit");
+    let id = d
+        .step(|b, tx| {
+            b.request_withdrawal(
+                tx,
+                A,
+                BTC_RAIL,
+                "bcrt1qtesterwithdrawaladdressxxxxxxxxxxx",
+                30_000,
+                1,
+            )
+        })
+        .expect("a request")
+        .seq();
+    d.step(|b, tx| {
+        b.prepare(
+            tx,
+            &CustodyEvent::WithdrawalPrepared {
+                id,
+                attempt: 1,
+                kind: AttemptKind::Send,
+                change: Some(1),
+                expiry: None,
+                network_fee: 1_410,
+                tx: vec![2; 40],
+                txid: [4; 32],
+            },
+        )
+    })
+    .expect("an attempt");
+    d.step(|b, tx| {
+        b.broadcast(
+            tx,
+            id,
+            1,
+            BroadcastResult::Refused,
+            Some("fee too low".to_owned()),
+        )
+    })
+    .expect("a refused broadcast");
+    d.step(|b, tx| b.broadcast(tx, id, 1, BroadcastResult::Unknown, None))
+        .expect("an unknown broadcast");
+    let head = d.chain.head().position;
+    let cut = d.book.cut(fbx_journal::Asset::Btc, head).expect("a cut");
+    d.step(|b, tx| {
+        b.reconcile(
+            tx,
+            fbx_journal::Asset::Btc,
+            cut.at,
+            ChainReading {
+                heights: vec![RailHeight {
+                    block: at,
+                    rail: BTC_RAIL.to_owned(),
+                }],
+                holdings: 100_000,
+                final_unjournaled_in: Vec::new(),
+                final_unjournaled_out: Vec::new(),
+                foreign: Vec::new(),
+            },
+        )
+    })
+    .expect("a reconciliation");
+    d.step(|b, tx| b.adjust_house(tx, gain())).expect("a gain");
+    d.step(|b, tx| b.seal(tx, UtcMicros::new(T0 + 60_000_000), None))
+        .expect("a seal");
+    let outcome = d
+        .step(|b, tx| {
+            let (outcome, fills) = b.compute()?;
+            b.settle(tx, outcome, fills.as_ref(), 1_000)?;
+            Ok::<_, crate::error::WriterError>(tx.first())
+        })
+        .expect("an outcome")
+        .expect("its record");
+    (d, outcome)
+}
+
+#[test]
+fn a_books_state_carries_its_broadcasts_in_order_an_adjustment_since_and_its_first_outcome() {
+    let (d, outcome) = adjusted_and_settled();
+    let written = state(d.chain.head(), &d.book).expect("the state");
+    assert_eq!(
+        decode(&encode_state(&written).expect("encodes")),
+        Ok(written.clone())
+    );
+    let custody = field(&written, "custody");
+    let Value::Array(withdrawals) = field(custody, "withdrawals") else {
+        panic!("withdrawals")
+    };
+    let Value::Array(entry) = &withdrawals[0] else {
+        panic!("a pair")
+    };
+    let broadcast = |result: &str, reason: Value| {
+        Value::Map(BTreeMap::from([
+            ("attempt".to_owned(), Value::Int(1)),
+            ("result".to_owned(), Value::Text(result.to_owned())),
+            ("reason".to_owned(), reason),
+        ]))
+    };
+    assert_eq!(
+        field(&entry[1], "broadcasts"),
+        &Value::Array(vec![
+            broadcast("refused", Value::Text("fee too low".to_owned())),
+            broadcast("unknown", Value::Null),
+        ]),
+        "every broadcast, in journal order"
+    );
+    let Value::Array(reconciled) = field(custody, "reconciled") else {
+        panic!("reconciled")
+    };
+    let Value::Array(btc) = &reconciled[0] else {
+        panic!("a pair")
+    };
+    assert_eq!(field(&btc[1], "adjusted_since"), &Value::Bool(true));
+    assert_eq!(
+        field(field(&written, "confirmed"), "unconfirmed"),
+        &crate::encoding4::build::position(outcome)
+    );
+    assert_eq!(field(field(&written, "confirmed"), "last"), &Value::Null);
 }
