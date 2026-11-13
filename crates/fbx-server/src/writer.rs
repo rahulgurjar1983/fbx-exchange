@@ -644,6 +644,13 @@ impl Writer {
         self.published_page(after, PUBLISHED_PAGE).await
     }
 
+    /// The last record of the newest confirmed segment and the oldest outcome of a format-2
+    /// generation after it, the unconfirmed front (record format 2, section 2).
+    #[must_use]
+    pub const fn confirmed(&self) -> (Option<Position>, Option<Position>) {
+        (self.book.confirmed.last, self.book.confirmed.unconfirmed)
+    }
+
     /// [`Writer::published`] with at most `limit` outcomes.
     ///
     /// # Errors
