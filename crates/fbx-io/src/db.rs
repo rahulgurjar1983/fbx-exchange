@@ -497,6 +497,48 @@ impl JournalDb {
             .pop())
     }
 
+    /// The record at `seq`, if the journal holds one (record format 2, section 4: a
+    /// `segment_confirmed` range's first record).
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error or a line that is not a record.
+    pub async fn record_at(&self, seq: u64) -> Result<Option<Record>, IoError> {
+        Ok(self.lines(RECORD_AT, &[&seq_param(seq)?]).await?.pop())
+    }
+
+    /// How many records from `first` through `last` are of a generation other than
+    /// `generation`: one indexed range read (record format 2, section 4: every position of a
+    /// `segment_confirmed` range is of the key's generation).
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error.
+    pub async fn others_in_range(
+        &self,
+        first: u64,
+        last: u64,
+        generation: Generation,
+    ) -> Result<i64, IoError> {
+        self.statement();
+        let generation = generation.get().to_be_bytes();
+        bounded(async {
+            Ok(self
+                .client
+                .query_one(
+                    OTHERS_IN_RANGE,
+                    &[
+                        &seq_param(first)?,
+                        &seq_param(last)?,
+                        &generation.as_slice(),
+                    ],
+                )
+                .await?
+                .get(0))
+        })
+        .await
+    }
+
     async fn lines(
         &self,
         sql: &str,
@@ -649,6 +691,9 @@ const KIND_PAGE: &str = "SELECT line FROM journal WHERE kind = $1 AND seq > $2 A
                          ORDER BY seq LIMIT $4";
 const NEWEST_OF_KIND: &str = "SELECT line FROM journal WHERE kind = $1 AND seq > $2 \
                               AND seq <= $3 ORDER BY seq DESC LIMIT 1";
+const RECORD_AT: &str = "SELECT line FROM journal WHERE seq = $1";
+const OTHERS_IN_RANGE: &str = "SELECT count(*) FROM journal WHERE seq >= $1 AND seq <= $2 \
+                               AND generation <> $3";
 const OLDEST_OF_KIND: &str = "SELECT line FROM journal WHERE kind = $1 AND seq > $2 \
                               AND seq <= $3 ORDER BY seq LIMIT 1";
 const NEWEST_BALANCE: &str = "SELECT line FROM journal WHERE kind = 'balance' \

@@ -5,10 +5,11 @@ use fbx_core::engine::{Fills, Place, QueuedRequest};
 use fbx_core::{AccountId, OrderId, Price};
 use fbx_io::JournalDb;
 use fbx_journal::{
-    Body, Chain, CustodyEvent, Generation, Record, RecordFormat, RecordedOutcome, SNAPSHOT_FORMAT_2,
+    Body, Chain, CustodyEvent, Generation, Position, Record, RecordFormat, RecordedOutcome,
+    SNAPSHOT_FORMAT_2, SegmentKey,
 };
 
-use crate::book::{Book, Tx};
+use crate::book::{Book, Confirmed, Tx};
 use crate::error::WriterError;
 use crate::ledgers::Landing;
 use crate::snapshot;
@@ -26,6 +27,9 @@ use fbx_journal::RULE_VERSION_2;
 pub(crate) trait Pace {
     /// Runs before `op`; an error stops the replay.
     fn pace(&mut self, op: Op) -> impl Future<Output = Result<(), WriterError>> + Send;
+    /// The journal, for the bounded reads a `segment_confirmed` needs; `None` where there is
+    /// none to read, so a confirmation cannot be checked and is refused.
+    fn journal(&mut self) -> Option<&mut JournalDb>;
 }
 
 /// Paces a replay by the journal's lease: a check at the unit threshold, then `op` noted in
@@ -37,6 +41,10 @@ impl Pace for Lease<'_> {
         crate::writer::check(self.0, Threshold::Unit).await?;
         self.0.note(op);
         Ok(())
+    }
+
+    fn journal(&mut self) -> Option<&mut JournalDb> {
+        Some(self.0)
     }
 }
 
@@ -139,6 +147,9 @@ pub(crate) async fn replay_after(
             in_chunk = REPLAY_CHUNK;
         }
         let rest = records.get(i.saturating_add(1)..).unwrap_or_default();
+        if let Body::SegmentConfirmed { segment, last, .. } = r.body {
+            confirm_again(&mut book, &chain, r.position, segment, last, pace).await?;
+        }
         let tx = again(&mut book, &chain, r, rest).map_err(|e| {
             if e.is_replay() {
                 e
@@ -457,6 +468,90 @@ fn outcome_again(book: &mut Book, tx: &mut Tx, event: &CustodyEvent) -> Result<(
     .map(|_| ())
 }
 
+/// Checks a `segment_confirmed` at `at` against section 4's rules before replay writes it again,
+/// and moves `confirmed` on: the range is of one record format 2 generation on the active
+/// chain, after the previous confirmed segment and before the confirmation itself, and holds the
+/// oldest unconfirmed outcome. Three bounded reads, each paced: the range's first record, a count
+/// of records of another generation in it, and the next unconfirmed outcome below `at`.
+async fn confirm_again(
+    book: &mut Book,
+    chain: &Chain,
+    at: Position,
+    segment: SegmentKey,
+    last: Position,
+    pace: &mut impl Pace,
+) -> Result<(), WriterError> {
+    let refuse = |why: &str| WriterError::replay(at, why.to_owned());
+    if chain.format() != RecordFormat::Two {
+        return Err(refuse("a segment_confirmed outside record format 2"));
+    }
+    if last.generation() != segment.generation() {
+        return Err(refuse(
+            "its last is of another generation than its segment's key",
+        ));
+    }
+    if last.seq() < segment.first() {
+        return Err(refuse("its last is before its segment's first record"));
+    }
+    if last.seq() >= at.seq() {
+        return Err(refuse("its range reaches the confirmation itself or later"));
+    }
+    if book
+        .confirmed
+        .last
+        .is_some_and(|previous| segment.first() <= previous.seq())
+    {
+        return Err(refuse(
+            "its segment starts at or before the previous confirmation's last record",
+        ));
+    }
+    let holds_front = book
+        .confirmed
+        .unconfirmed
+        .is_some_and(|o| segment.first() <= o.seq() && o.seq() <= last.seq());
+    if !holds_front {
+        return Err(refuse(
+            "its range does not hold the oldest unconfirmed outcome: it holds none, or skips one",
+        ));
+    }
+    pace.pace(Op::Statement).await?;
+    let db = pace
+        .journal()
+        .ok_or_else(|| refuse("no journal to check its range against"))?;
+    let first = db.record_at(segment.first()).await?;
+    if !first.is_some_and(|f| {
+        f.position.generation() == segment.generation() && f.format == RecordFormat::Two
+    }) {
+        return Err(refuse(
+            "its segment's first record is not of a record format 2 generation on the active chain",
+        ));
+    }
+    pace.pace(Op::Statement).await?;
+    let db = pace
+        .journal()
+        .ok_or_else(|| refuse("no journal to check its range against"))?;
+    if db
+        .others_in_range(segment.first(), last.seq(), segment.generation())
+        .await?
+        != 0
+    {
+        return Err(refuse("its range holds records of another generation"));
+    }
+    pace.pace(Op::Statement).await?;
+    let db = pace
+        .journal()
+        .ok_or_else(|| refuse("no journal to check its range against"))?;
+    let next = db
+        .oldest_of_kind("outcome", last.seq(), at.seq().saturating_sub(1))
+        .await?
+        .map(|r| r.position);
+    book.confirmed = Confirmed {
+        last: Some(last),
+        unconfirmed: next,
+    };
+    Ok(())
+}
+
 fn again(book: &mut Book, chain: &Chain, r: &Record, rest: &[Record]) -> Result<Tx, WriterError> {
     let mut tx = Tx::new(chain.clone(), r.time);
     match &r.body {
@@ -468,6 +563,9 @@ fn again(book: &mut Book, chain: &Chain, r: &Record, rest: &[Record]) -> Result<
         }
         Body::RegionLossRecovery { .. } | Body::FormatUpgrade { .. } => {
             tx = start_again(book, chain, r)?;
+        }
+        Body::SegmentConfirmed { .. } => {
+            tx.push(None, r.body.clone())?;
         }
         Body::Snapshot { format, .. }
             if chain.format() == RecordFormat::Two && *format != SNAPSHOT_FORMAT_2 =>
@@ -832,6 +930,10 @@ mod tests {
     impl Pace for Free {
         async fn pace(&mut self, _op: fbx_budget::Op) -> Result<(), crate::error::WriterError> {
             Ok(())
+        }
+
+        fn journal(&mut self) -> Option<&mut fbx_io::JournalDb> {
+            None
         }
     }
 
