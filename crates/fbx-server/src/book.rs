@@ -428,6 +428,29 @@ impl Book {
         Ok(position)
     }
 
+    pub(crate) fn key_event(
+        &mut self,
+        tx: &mut Tx,
+        account: AccountId,
+        event: CustodyEvent,
+    ) -> Result<Position, WriterError> {
+        let mut next = self
+            .ledgers
+            .clone()
+            .ok_or_else(|| WriterError::refused("a key record before record format 2"))?;
+        let mut probe = Tx::new(tx.chain.clone(), tx.time);
+        let at = probe
+            .push(Some(account), Body::Custody(event.clone()))
+            .map_err(WriterError::refused)?;
+        if let Some(first) = next.key_event(account, &event, at)? {
+            return Ok(first);
+        }
+        tx.push(Some(account), Body::Custody(event))
+            .map_err(WriterError::refused)?;
+        self.ledgers = Some(next);
+        Ok(at)
+    }
+
     /// Writes a `house_adjusted` and the house's balance (record format 2, section 4). A
     /// refusal changes nothing and writes nothing.
     pub(crate) fn adjust_house(

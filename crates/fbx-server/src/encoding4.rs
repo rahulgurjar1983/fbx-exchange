@@ -1492,6 +1492,69 @@ fn confirmed(v: &Value) -> Enc {
     )
 }
 
+fn key_entry(value: &Value) -> Enc {
+    let permissions = get(value, "permissions");
+    let scopes = list(permissions);
+    need(
+        matches!(scopes, [Value::Text(a)] if a == "read")
+            || matches!(scopes, [Value::Text(a), Value::Text(b)] if a == "read" && (b == "trade" || b == "withdraw"))
+            || matches!(scopes, [Value::Text(a), Value::Text(b), Value::Text(c)] if a == "read" && b == "trade" && c == "withdraw"),
+        || "key permissions".to_owned(),
+    )?;
+    let ranges = get(value, "ip_ranges");
+    let r = list(ranges);
+    need(
+        matches!(ranges, Value::Array(_))
+            && strictly_rising(r)
+            && r.iter()
+                .all(|x| matches!(x, Value::Text(s) if fbx_journal::canonical_ip_range(s))),
+        || "canonical key IP ranges".to_owned(),
+    )?;
+    need(
+        !scopes.iter().any(|x| text_str(x) == "withdraw") || !r.is_empty(),
+        || "withdraw permission requires an IP range".to_owned(),
+    )?;
+    cmap(
+        value,
+        &[
+            ("account", &account),
+            ("permissions", &|x| array(x, text)),
+            ("ip_ranges", &|x| array(x, text)),
+            ("state", &|x| {
+                text_of(x, Some(&["created", "revoked"]), "state")
+            }),
+        ],
+        "key",
+    )
+}
+
+fn key_map(v: &Value) -> Enc {
+    cmap(
+        v,
+        &[
+            ("entries", &|x| {
+                pairs(x, &[&|k| hexbytes(k, 16, "key id")], &key_entry, "keys")
+            }),
+            ("creation_operations", &|x| {
+                let ops = items(x).ok_or("creation operations")?;
+                need(strictly_rising(ops), || {
+                    "creation operations sorted and unique".to_owned()
+                })?;
+                array(x, |op| {
+                    let values = items(op)
+                        .filter(|a| a.len() == 2)
+                        .ok_or("creation operations")?;
+                    let mut out = len_head(4, 2)?;
+                    out.extend(account(&values[0])?);
+                    out.extend(hexbytes(&values[1], 16, "operation id")?);
+                    Ok(out)
+                })
+            }),
+        ],
+        "keys",
+    )
+}
+
 /// Encodes a state, every check of the schema's types applied, as the oracle's `snapshot`.
 fn snapshot(v: &Value) -> Enc {
     cmap(
@@ -1515,6 +1578,7 @@ fn snapshot(v: &Value) -> Enc {
             ("terms", &terms),
             ("book", &book),
             ("custody", &custody),
+            ("keys", &key_map),
             ("confirmed", &confirmed),
         ],
         "snapshot",

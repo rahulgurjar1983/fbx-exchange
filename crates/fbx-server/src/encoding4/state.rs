@@ -53,6 +53,7 @@ pub(crate) fn state(head: Checkpoint, book: &Book) -> Result<Value, String> {
         ),
         ("book", book_value),
         ("custody", parts.custody),
+        ("keys", parts.keys),
         (
             "confirmed",
             map([

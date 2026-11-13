@@ -951,5 +951,45 @@
       "gen": "5f0c2b9e7a1d4c3b8e6f0a9d2c7b1e45",
       "seq": 33
     }
+  },
+  "keys": {
+    "entries": [
+      [
+        "11111111111111111111111111111111",
+        {
+          "account": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+          "permissions": [
+            "read",
+            "trade",
+            "withdraw"
+          ],
+          "ip_ranges": [
+            "192.0.2.0/24"
+          ],
+          "state": "created"
+        }
+      ],
+      [
+        "22222222222222222222222222222222",
+        {
+          "account": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+          "permissions": [
+            "read"
+          ],
+          "ip_ranges": [],
+          "state": "revoked"
+        }
+      ]
+    ],
+    "creation_operations": [
+      [
+        "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+        "33333333333333333333333333333333"
+      ],
+      [
+        "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+        "44444444444444444444444444444444"
+      ]
+    ]
   }
 }

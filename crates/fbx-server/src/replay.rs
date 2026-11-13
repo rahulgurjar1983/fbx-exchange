@@ -253,6 +253,9 @@ fn custody_again(
 ) -> Result<(), WriterError> {
     let again = |e: WriterError| WriterError::replay(r.position, e);
     match event {
+        CustodyEvent::KeyCreated { .. }
+        | CustodyEvent::KeyScopesChanged { .. }
+        | CustodyEvent::KeyRevoked { .. } => key_again(book, tx, r, event),
         CustodyEvent::HouseAdjusted { .. } => book.adjust_house(tx, event.clone()).map_err(again),
         CustodyEvent::LimitsChanged { .. } => book.change_limits(tx, event.clone()).map_err(again),
         CustodyEvent::CustodyCursor {
@@ -348,6 +351,27 @@ fn custody_again(
         | CustodyEvent::WithdrawalFailed { .. }
         | CustodyEvent::WithdrawalFailureReversed { .. } => withdrawal_again(book, tx, r, event),
     }
+}
+
+fn key_again(
+    book: &mut Book,
+    tx: &mut Tx,
+    r: &Record,
+    event: &CustodyEvent,
+) -> Result<(), WriterError> {
+    let account = r
+        .account
+        .ok_or_else(|| WriterError::replay(r.position, "a key record of no account"))?;
+    let at = book
+        .key_event(tx, account, event.clone())
+        .map_err(|e| WriterError::replay(r.position, e))?;
+    if at != r.position {
+        return Err(WriterError::replay(
+            r.position,
+            "a reused creation operation id",
+        ));
+    }
+    Ok(())
 }
 
 /// Writes a withdrawal record again through the writer's call for it; a second record of a

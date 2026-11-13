@@ -1482,24 +1482,25 @@ async fn a_second_install_applies_a_new_writer_password_and_a_missing_migration(
     let admin = connect(&admin_url).await;
     admin
         .batch_execute(
-            "DROP INDEX public.journal_balance_account_asset_seq; \
-             DELETE FROM refinery_schema_history WHERE version = 12",
+            "DELETE FROM public.record_kind \
+             WHERE kind IN ('key_created', 'key_scopes_changed', 'key_revoked'); \
+             DELETE FROM refinery_schema_history WHERE version = 13",
         )
         .await
         .expect("the newest migration undone, as on a shard installed before it");
     let rotated = write(dir.path(), "rotated.password", "rotated-password\n");
     let out = install_command(&admin_url, &role, &rotated, &bucket).await;
     assert!(out.status.success(), "{}", stderr(&out));
-    let index: bool = admin
+    let kinds: i64 = admin
         .query_one(
-            "SELECT EXISTS (SELECT 1 FROM pg_indexes \
-             WHERE indexname = 'journal_balance_account_asset_seq')",
+            "SELECT count(*) FROM public.record_kind \
+             WHERE kind IN ('key_created', 'key_scopes_changed', 'key_revoked')",
             &[],
         )
         .await
         .expect("a lookup")
         .get(0);
-    assert!(index, "the second install ran the missing migration");
+    assert_eq!(kinds, 3, "the second install ran the missing migration");
     let writer =
         tokio_postgres::connect(&with_role(&admin_url, &role, "rotated-password"), NoTls).await;
     assert!(writer.is_ok(), "the writer signs in with the new password");

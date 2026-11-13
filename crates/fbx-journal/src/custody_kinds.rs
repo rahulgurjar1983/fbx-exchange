@@ -3,6 +3,7 @@ use fbx_core::AccountId;
 use fbx_core::engine::LOT_SATS;
 use num_bigint::BigUint;
 use serde_json::{Map, Value, json};
+use std::net::IpAddr;
 
 use crate::custody::{FORMAT_2_RAILS, Limits, MarketLimits, OperatorKey, is_address};
 use crate::error::JournalError;
@@ -478,6 +479,31 @@ pub enum CustodyEvent {
         /// The block read to.
         position: Block,
     },
+    /// A production key created for its owner.
+    KeyCreated {
+        /// The permitted networks.
+        ip_ranges: Vec<String>,
+        /// The key identifier.
+        key_id: [u8; 16],
+        /// The creation operation identifier.
+        operation_id: [u8; 16],
+        /// The permissions granted to the key.
+        permissions: Vec<String>,
+    },
+    /// A production key's scopes replaced.
+    KeyScopesChanged {
+        /// The permitted networks.
+        ip_ranges: Vec<String>,
+        /// The key identifier.
+        key_id: [u8; 16],
+        /// The permissions granted to the key.
+        permissions: Vec<String>,
+    },
+    /// A production key revoked.
+    KeyRevoked {
+        /// The key identifier.
+        key_id: [u8; 16],
+    },
     /// The on-chain holdings of an asset against what the journal owes at a cut. Key: (asset,
     /// cut).
     Reconciliation {
@@ -529,6 +555,9 @@ impl CustodyEvent {
             Self::HouseAdjusted { .. } => "house_adjusted",
             Self::LimitsChanged { .. } => "limits_changed",
             Self::CustodyCursor { .. } => "custody_cursor",
+            Self::KeyCreated { .. } => "key_created",
+            Self::KeyScopesChanged { .. } => "key_scopes_changed",
+            Self::KeyRevoked { .. } => "key_revoked",
             Self::Reconciliation { .. } => "reconciliation",
         }
     }
@@ -669,6 +698,20 @@ impl CustodyEvent {
                 feed: Feed::Deposits,
                 position,
             } => json!({"feed": "deposits", "position": block_value(position), "rail": rail}),
+            Self::KeyCreated {
+                ip_ranges,
+                key_id,
+                operation_id,
+                permissions,
+            } => {
+                json!({"ip_ranges": ip_ranges, "key_id": hex(key_id), "operation_id": hex(operation_id), "permissions": permissions})
+            }
+            Self::KeyScopesChanged {
+                ip_ranges,
+                key_id,
+                permissions,
+            } => json!({"ip_ranges": ip_ranges, "key_id": hex(key_id), "permissions": permissions}),
+            Self::KeyRevoked { key_id } => json!({"key_id": hex(key_id)}),
             Self::Reconciliation { .. } => reconciliation_value(self)?,
             _ => withdrawal_value(self)?,
         })
@@ -813,6 +856,7 @@ impl CustodyEvent {
             | "withdrawal_completed"
             | "withdrawal_paid_twice"
             | "withdrawal_failed" => attempt_money,
+            "key_created" | "key_scopes_changed" | "key_revoked" => key_event,
             "house_adjusted" | "limits_changed" | "custody_cursor" | "reconciliation" => {
                 house_and_feeds
             }
@@ -958,7 +1002,17 @@ impl CustodyEvent {
                 check_signers(operators)?;
                 limits.check(&[])
             }
-            Self::CustodyCursor { .. } => Ok(()),
+            Self::CustodyCursor { .. } | Self::KeyRevoked { .. } => Ok(()),
+            Self::KeyCreated {
+                ip_ranges,
+                permissions,
+                ..
+            }
+            | Self::KeyScopesChanged {
+                ip_ranges,
+                permissions,
+                ..
+            } => check_key_scopes(ip_ranges, permissions),
             Self::Reconciliation { .. } => self.check_reconciliation(),
             _ => self.check_withdrawal_steps(),
         }
@@ -2209,4 +2263,85 @@ fn reconciliation(value: &Value) -> Result<CustodyEvent, JournalError> {
             .map(identity)
             .collect::<Result<_, _>>()?,
     })
+}
+
+fn key_event(kind: &str, value: &Value) -> Result<CustodyEvent, JournalError> {
+    let names: &[&str] = match kind {
+        "key_created" => &["ip_ranges", "key_id", "operation_id", "permissions"],
+        "key_scopes_changed" => &["ip_ranges", "key_id", "permissions"],
+        _ => &["key_id"],
+    };
+    let f = fields(value, names)?;
+    let key_id = hex_bytes::<16>(text(f, "key_id")?)?;
+    if kind == "key_revoked" {
+        return Ok(CustodyEvent::KeyRevoked { key_id });
+    }
+    let strings = |name| -> Result<Vec<String>, JournalError> {
+        list(f, name)?
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| JournalError::new("a key scope is not text", name))
+            })
+            .collect()
+    };
+    let ip_ranges = strings("ip_ranges")?;
+    let permissions = strings("permissions")?;
+    if kind == "key_created" {
+        Ok(CustodyEvent::KeyCreated {
+            ip_ranges,
+            key_id,
+            operation_id: hex_bytes::<16>(text(f, "operation_id")?)?,
+            permissions,
+        })
+    } else {
+        Ok(CustodyEvent::KeyScopesChanged {
+            ip_ranges,
+            key_id,
+            permissions,
+        })
+    }
+}
+
+fn check_key_scopes(ranges: &[String], permissions: &[String]) -> Result<(), JournalError> {
+    let valid_permissions = permissions.first().is_some_and(|p| p == "read")
+        && permissions.windows(2).all(|w| w[0] < w[1])
+        && permissions
+            .iter()
+            .all(|p| matches!(p.as_str(), "read" | "trade" | "withdraw"));
+    let valid_ranges =
+        ranges.windows(2).all(|w| w[0] < w[1]) && ranges.iter().all(|s| canonical_ip_range(s));
+    if valid_permissions
+        && valid_ranges
+        && (!permissions.iter().any(|p| p == "withdraw") || !ranges.is_empty())
+    {
+        Ok(())
+    } else {
+        Err(JournalError::new("invalid key scopes or networks", "key"))
+    }
+}
+
+/// Whether `s` is a key's IP range in canonical form (spec 1k section 1).
+///
+/// An IPv4 or IPv6 network in CIDR notation with host bits zero, written exactly as the
+/// address and prefix format: an IPv4-mapped IPv6 address in dotted form, as the line oracle's
+/// `ipaddress` writes it.
+#[must_use]
+pub fn canonical_ip_range(s: &str) -> bool {
+    let Some((address, prefix)) = s.split_once('/') else {
+        return false;
+    };
+    let Ok(ip) = address.parse::<IpAddr>() else {
+        return false;
+    };
+    let Ok(bits) = prefix.parse::<u32>() else {
+        return false;
+    };
+    let host_zero = match ip {
+        IpAddr::V4(ip) if bits <= 32 => u32::from(ip).checked_shl(bits).unwrap_or(0) == 0,
+        IpAddr::V6(ip) if bits <= 128 => u128::from(ip).checked_shl(bits).unwrap_or(0) == 0,
+        _ => false,
+    };
+    host_zero && s == format!("{ip}/{bits}")
 }

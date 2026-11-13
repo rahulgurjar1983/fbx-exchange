@@ -1531,6 +1531,76 @@ impl Writer {
             .await
     }
 
+    /// Creates a production key, or returns the first creation for the operation.
+    ///
+    /// # Errors
+    /// Refuses invalid fields, conflicting operations and duplicate key identifiers.
+    pub async fn create_key(
+        &mut self,
+        account: AccountId,
+        key_id: [u8; 16],
+        operation_id: [u8; 16],
+        permissions: Vec<String>,
+        ip_ranges: Vec<String>,
+        now: UtcMicros,
+    ) -> Result<Position, WriterError> {
+        self.custody_call(now, |book, tx| {
+            book.key_event(
+                tx,
+                account,
+                CustodyEvent::KeyCreated {
+                    key_id,
+                    operation_id,
+                    permissions,
+                    ip_ranges,
+                },
+            )
+        })
+        .await
+    }
+
+    /// Replaces a production key's scopes.
+    ///
+    /// # Errors
+    /// Refuses invalid fields, unknown keys and invalid transitions.
+    pub async fn change_key_scopes(
+        &mut self,
+        account: AccountId,
+        key_id: [u8; 16],
+        permissions: Vec<String>,
+        ip_ranges: Vec<String>,
+        now: UtcMicros,
+    ) -> Result<Position, WriterError> {
+        self.custody_call(now, |book, tx| {
+            book.key_event(
+                tx,
+                account,
+                CustodyEvent::KeyScopesChanged {
+                    key_id,
+                    permissions,
+                    ip_ranges,
+                },
+            )
+        })
+        .await
+    }
+
+    /// Revokes a production key.
+    ///
+    /// # Errors
+    /// Refuses unknown keys and invalid transitions.
+    pub async fn revoke_key(
+        &mut self,
+        account: AccountId,
+        key_id: [u8; 16],
+        now: UtcMicros,
+    ) -> Result<Position, WriterError> {
+        self.custody_call(now, |book, tx| {
+            book.key_event(tx, account, CustodyEvent::KeyRevoked { key_id })
+        })
+        .await
+    }
+
     async fn custody_call(
         &mut self,
         now: UtcMicros,

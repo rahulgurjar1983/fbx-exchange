@@ -947,6 +947,15 @@ def main():
         "a limits_changed whose markets has a second book": (0, "limits_changed", lambda r: r["body"]["markets"].update({"ETH-USDT": r["body"]["markets"]["BTC-USDT"]}), "limits_changed.markets has its type and grammar", 1),
         "a limits_changed whose markets has no BTC-USDT": (0, "limits_changed", lambda r: r["body"].update(markets={"ETH-USDT": r["body"]["markets"]["BTC-USDT"]}), "limits_changed.markets has its type and grammar", 1),
     })
+    plants.update({
+        "key with unknown permission": (0, "key_created", body(permissions=["admin", "read"]), "key_created.permissions has its type and grammar"),
+        "key with unsorted permissions": (0, "key_created", body(permissions=["trade", "read"]), "key_created.permissions has its type and grammar"),
+        "withdraw without a range at creation": (0, "key_created", body(permissions=["read", "withdraw"]), "withdraw permission requires an IP range"),
+        "withdraw without a range at scope change": (0, "key_scopes_changed", body(ip_ranges=[]), "withdraw permission requires an IP range"),
+        "noncanonical IP range": (0, "key_scopes_changed", body(ip_ranges=["192.0.2.1/24"]), "key_scopes_changed.ip_ranges has its type and grammar"),
+        "unknown key": (0, "key_scopes_changed", body(key_id="77" * 16), "a key change names an existing key owned by the account"),
+        "wrong key owner": (0, "key_revoked", setter(["account"], "77" * 16), "a key change names an existing key owned by the account"),
+    })
     fmt1 = json.loads(LINES.read_text())
     rejected = [i for i, item in enumerate(fmt1) if json.loads(item["line"])["kind"] == "order_rejected"][0]
     fails = 0
@@ -968,6 +977,17 @@ def main():
         if outcome:
             fails += 1
             print(f"FAIL a frozen rejection in a format-1 journal: {outcome}")
+        for kind in ("key_created", "key_scopes_changed", "key_revoked"):
+            named = copy.deepcopy(fmt1)
+            source = json.loads(upgrade[first(upgrade, kind)]["line"])
+            last = json.loads(named[-1]["line"])
+            source.update(fmt=1, gen=last["gen"], seq=last["seq"] + 1)
+            named.append({"line": canonical(source), "hash": ""})
+            path_1.write_text(json.dumps(rechain(named, len(named) - 1)))
+            outcome = refused(path_1, LINES_FORMAT_2, f"{kind} exists only in format 2")
+            if outcome:
+                fails += 1
+                print(f"FAIL {kind} in format 1: {outcome}")
         for reason in ("price_range", "value_too_large"):
             named = copy.deepcopy(fmt1)
             record = json.loads(named[rejected]["line"])
@@ -1065,6 +1085,38 @@ def main():
             if outcome:
                 fails += 1
                 print(f"FAIL {what}: {outcome}")
+        for what, kind, changes, fragment in [
+            ("reused creation operation", "key_created", {"key_id": "88" * 16, "permissions": ["read"]}, "a creation operation id is used once per account"),
+            ("duplicate key", "key_created", {"operation_id": "88" * 16}, "a key id is created once"),
+            ("scope change after revocation", "key_scopes_changed", {}, "a revoked key cannot change scopes"),
+            ("second revocation", "key_revoked", {}, "a revoked key cannot change scopes"),
+        ]:
+            planted = copy.deepcopy(doc)
+            lines = planted["journals"][0]["lines"]
+            rec = json.loads(lines[first(lines, kind)]["line"])
+            rec["body"].update(changes)
+            rec["seq"] = json.loads(lines[-1]["line"])["seq"] + 1
+            lines.append({"line": canonical(rec), "hash": ""})
+            planted["journals"][0]["lines"] = rechain(lines, len(lines) - 1)
+            path = Path(tmp) / "key-plant.json"
+            path.write_text(json.dumps(planted))
+            outcome = refused(LINES, path, fragment)
+            if outcome:
+                fails += 1
+                print(f"FAIL {what}: {outcome}")
+        for what, change in {
+            "a read-only creation": body(permissions=["read"]),
+            "a canonical IPv6 withdrawal range": body(ip_ranges=["2001:db8::/32"]),
+        }.items():
+            kind = "key_created" if what == "a read-only creation" else "key_scopes_changed"
+            path = Path(tmp) / "key-good.json"
+            path.write_text(json.dumps(plant(doc, 0, kind, change)))
+            result = subprocess.run([sys.executable, "-I", str(CHECK), str(LINES), str(path)], capture_output=True, text=True)
+            if result.returncode:
+                fails += 1
+                print(f"FAIL {what}: {result.stdout[-1000:]}")
+            else:
+                CONFIRMED["taken"] += 1
         for what, spec in plants.items():
             journal, kind, change, fragment = spec[:4]
             nth = spec[4] if len(spec) > 4 else 0

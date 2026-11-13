@@ -203,6 +203,7 @@ pub(crate) struct Parts {
     pub(crate) markets: Value,
     pub(crate) markets_next: Value,
     pub(crate) custody: Value,
+    pub(crate) keys: Value,
 }
 
 type Built = Result<Value, String>;
@@ -249,7 +250,85 @@ impl Ledgers {
             markets: null_or(self.markets, market)?,
             markets_next: null_or(self.markets_next(), market)?,
             custody: self.custody_value()?,
+            keys: self.key_value(),
         })
+    }
+
+    pub(super) fn key_value(&self) -> Value {
+        map([
+            (
+                "entries",
+                pairs(
+                    self.key_state
+                        .keys
+                        .iter()
+                        .map(|(id, key)| {
+                            (
+                                vec![hex(id)],
+                                map([
+                                    ("account", account(key.account)),
+                                    (
+                                        "permissions",
+                                        Value::Array(
+                                            key.permissions.iter().map(|s| text(s)).collect(),
+                                        ),
+                                    ),
+                                    (
+                                        "ip_ranges",
+                                        Value::Array(
+                                            key.ip_ranges.iter().map(|s| text(s)).collect(),
+                                        ),
+                                    ),
+                                    (
+                                        "state",
+                                        text(if key.revoked { "revoked" } else { "created" }),
+                                    ),
+                                ]),
+                            )
+                        })
+                        .collect(),
+                ),
+            ),
+            (
+                "creation_operations",
+                Value::Array(
+                    self.key_state
+                        .creations
+                        .keys()
+                        .map(|(a, op)| Value::Array(vec![account(*a), hex(op)]))
+                        .collect(),
+                ),
+            ),
+        ])
+    }
+
+    fn restore_key_map(&mut self, v: &Value) -> Result<(), String> {
+        for e in list(get(v, "entries")) {
+            let (id, k) = pair(e);
+            self.key_state.keys.insert(
+                bytes::<16>(&id[0], "key id")?,
+                super::Key {
+                    account: account_of(get(k, "account"))?,
+                    permissions: list(get(k, "permissions"))
+                        .iter()
+                        .map(|x| text_str(x).to_owned())
+                        .collect(),
+                    ip_ranges: list(get(k, "ip_ranges"))
+                        .iter()
+                        .map(|x| text_str(x).to_owned())
+                        .collect(),
+                    revoked: text_str(get(k, "state")) == "revoked",
+                },
+            );
+        }
+        for op in list(get(v, "creation_operations")) {
+            let op = list(op);
+            self.key_state.creations.insert(
+                (account_of(&op[0])?, bytes::<16>(&op[1], "operation id")?),
+                (Vec::new(), Vec::new(), UNPLACED),
+            );
+        }
+        Ok(())
     }
 
     fn rails_value(&self) -> Built {
@@ -859,6 +938,7 @@ impl Ledgers {
             })
             .collect::<Result<_, String>>()?;
         ledgers.restore_keys(c)?;
+        ledgers.restore_key_map(get(v, "keys"))?;
         ledgers.baseline = amount_map(get(c, "baseline"))?;
         ledgers.adjusted = signed_map(get(c, "adjusted"))?;
         ledgers.flow = amount_map(get(c, "flow"))?

@@ -43,6 +43,7 @@ pub(crate) struct Ledgers {
     adjusted: BTreeMap<Asset, i128>,
     flow: BTreeMap<Asset, u128>,
     nonces: BTreeSet<u128>,
+    key_state: Box<KeyState>,
     bindings: BTreeMap<(String, AccountId), (String, Position)>,
     owners: BTreeMap<(String, String), Owner>,
     houses: BTreeMap<(String, String), Position>,
@@ -63,6 +64,22 @@ pub(crate) struct Ledgers {
     /// The rule version of the journal's listing: 2 after a format-2 launch, 1 after an upgrade
     /// (section 9).
     pub(crate) listed: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct KeyState {
+    keys: BTreeMap<[u8; 16], Key>,
+    creations: BTreeMap<(AccountId, [u8; 16]), KeyCreation>,
+}
+
+type KeyCreation = (Vec<String>, Vec<String>, Position);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Key {
+    account: AccountId,
+    permissions: Vec<String>,
+    ip_ranges: Vec<String>,
+    revoked: bool,
 }
 
 /// A cut (record format 2, section 5, `cut`): the journal's head when the call came, W, and what
@@ -585,6 +602,80 @@ pub(crate) fn opening(engine: &Engine) -> Result<Opening, WriterError> {
 }
 
 impl Ledgers {
+    pub(crate) fn key_event(
+        &mut self,
+        account: AccountId,
+        event: &CustodyEvent,
+        at: Position,
+    ) -> Result<Option<Position>, WriterError> {
+        match event {
+            CustodyEvent::KeyCreated {
+                key_id,
+                operation_id,
+                permissions,
+                ip_ranges,
+            } => {
+                if let Some((old_permissions, old_ranges, position)) =
+                    self.key_state.creations.get(&(account, *operation_id))
+                {
+                    if old_permissions == permissions && old_ranges == ip_ranges {
+                        return Ok(Some(*position));
+                    }
+                    return Err(WriterError::refused("a conflicting creation operation id"));
+                }
+                if self.key_state.keys.contains_key(key_id) {
+                    return Err(WriterError::refused("a duplicate key id"));
+                }
+                self.key_state.keys.insert(
+                    *key_id,
+                    Key {
+                        account,
+                        permissions: permissions.clone(),
+                        ip_ranges: ip_ranges.clone(),
+                        revoked: false,
+                    },
+                );
+                self.key_state.creations.insert(
+                    (account, *operation_id),
+                    (permissions.clone(), ip_ranges.clone(), at),
+                );
+            }
+            CustodyEvent::KeyScopesChanged {
+                key_id,
+                permissions,
+                ip_ranges,
+            } => {
+                let key = self.key_owned(account, key_id)?;
+                if key.revoked {
+                    return Err(WriterError::refused("a scope change after revocation"));
+                }
+                key.permissions.clone_from(permissions);
+                key.ip_ranges.clone_from(ip_ranges);
+            }
+            CustodyEvent::KeyRevoked { key_id } => {
+                let key = self.key_owned(account, key_id)?;
+                if key.revoked {
+                    return Err(WriterError::refused("a second key revocation"));
+                }
+                key.revoked = true;
+            }
+            _ => return Err(WriterError::refused("not a key record")),
+        }
+        Ok(None)
+    }
+
+    fn key_owned(&mut self, account: AccountId, id: &[u8; 16]) -> Result<&mut Key, WriterError> {
+        let key = self
+            .key_state
+            .keys
+            .get_mut(id)
+            .ok_or_else(|| WriterError::refused("an unknown key"))?;
+        if key.account != account {
+            return Err(WriterError::refused("another account's key"));
+        }
+        Ok(key)
+    }
+
     /// Starts format 2 on the engine as it stands: the houses empty, and B each asset's user
     /// holdings and fee account, the money record format 1 made (section 4, the term B).
     ///
@@ -628,6 +719,7 @@ impl Ledgers {
             adjusted: zero(),
             flow,
             nonces: BTreeSet::new(),
+            key_state: Box::default(),
             bindings: BTreeMap::new(),
             owners: BTreeMap::new(),
             houses: BTreeMap::new(),

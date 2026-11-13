@@ -81,7 +81,22 @@ The top level is a map, in this order:
 | `terms` | encoding 3's map, except `rule_version`: 1 or 2, its listing's (1 for a journal that upgraded, 2 for a format-2 launch; section 9) |
 | `book` | encoding 3's map, with the changes above |
 | `custody` | map, below |
+| `keys` | map, below (spec 1k section 1) |
 | `confirmed` | map `last` (`position` or null), `unconfirmed` (`position` or null): section 6's |
+
+## `keys`
+
+A map in order `entries`, `creation_operations` (spec 1k section 1). `entries` is pairs
+[`key_id`, map], sorted by unique 16-byte key id. The map has, in order, `account`
+(16 bytes), `permissions` (array of text, sorted and unique, containing `read` and
+optionally `trade` and `withdraw`), `ip_ranges` (array of unique canonical CIDR text,
+sorted lexically, host bits zero), and `state` (text `created` or `revoked`). Withdraw
+requires at least one range. The ranges are retained to validate later scope changes.
+`creation_operations` is an array of `[account, operation_id]`, each 16 bytes, sorted
+by account then operation id bytewise, unique. It includes operations for revoked keys.
+The journal, including its pre-snapshot history, is authoritative; restore checks both
+collections against it at the snapshot position. Delivery states creating, active and
+suspended live in the key store, not this map.
 
 ## `custody`
 
