@@ -2311,7 +2311,7 @@ fn check_key_scopes(ranges: &[String], permissions: &[String]) -> Result<(), Jou
             .iter()
             .all(|p| matches!(p.as_str(), "read" | "trade" | "withdraw"));
     let valid_ranges =
-        ranges.windows(2).all(|w| w[0] < w[1]) && ranges.iter().all(|s| canonical_cidr(s));
+        ranges.windows(2).all(|w| w[0] < w[1]) && ranges.iter().all(|s| canonical_ip_range(s));
     if valid_permissions
         && valid_ranges
         && (!permissions.iter().any(|p| p == "withdraw") || !ranges.is_empty())
@@ -2322,7 +2322,13 @@ fn check_key_scopes(ranges: &[String], permissions: &[String]) -> Result<(), Jou
     }
 }
 
-fn canonical_cidr(s: &str) -> bool {
+/// Whether `s` is a key's IP range in canonical form (spec 1k section 1).
+///
+/// An IPv4 or IPv6 network in CIDR notation with host bits zero, written exactly as the
+/// address and prefix format: an IPv4-mapped IPv6 address in dotted form, as the line oracle's
+/// `ipaddress` writes it.
+#[must_use]
+pub fn canonical_ip_range(s: &str) -> bool {
     let Some((address, prefix)) = s.split_once('/') else {
         return false;
     };

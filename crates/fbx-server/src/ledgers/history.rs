@@ -291,6 +291,9 @@ impl Ledgers {
                 "its adjusted differs from the journal's house_adjusted amounts".to_owned(),
             );
         }
+        if self.key_value() != history.key_value() {
+            return Err("its keys differ from what the journal records give".to_owned());
+        }
         self.key_state = history.key_state;
         self.bindings = history.bindings;
         self.owners = history.owners;
