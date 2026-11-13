@@ -13,7 +13,7 @@ use aws_sdk_s3::types::{
 };
 use ed25519_dalek::{Signer, SigningKey};
 use fbx_api::http::{App, AppConfig, CsrfKeys, SessionConfig, TrustedHop};
-use fbx_api::keys::{Keys, MasterKey, Scope};
+use fbx_api::keys::{Fence, Keys, MasterKey, Scope};
 use fbx_api::signing::{hex, sign};
 use fbx_api::{Clock, ClockHealth, FixedFeed, ManualClock, Quote, ServiceConfig, SystemClock};
 use fbx_core::{AccountId, Price};
@@ -4668,4 +4668,130 @@ async fn withdraw_keys_have_ip_ranges_in_the_database() {
     )
     .await
     .expect_err("withdraw requires ranges");
+}
+
+async fn production_server() -> Server {
+    let p = parts().await;
+    let writer = format_2_writer(&p).await;
+    Box::pin(serve_writer(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        config(),
+        writer,
+    ))
+    .await
+}
+
+async fn production_keys(s: &Server) -> Keys {
+    let epoch: i64 = connect(&s.parts.journal_admin)
+        .await
+        .query_one("SELECT epoch FROM lease WHERE id = 1", &[])
+        .await
+        .expect("lease")
+        .get(0);
+    let keys = Keys::with_fence(
+        connect(&s.parts.identity_admin).await,
+        MasterKey::from_bytes([9; 32]),
+        Fence {
+            generation: G1.get(),
+            epoch,
+        },
+    );
+    keys.advance_fence().await.expect("key fence");
+    keys
+}
+
+async fn created_count(s: &Server, id: [u8; 16]) -> i64 {
+    connect(&s.parts.journal_admin)
+        .await
+        .query_one(
+            "SELECT count(*) FROM journal WHERE line::jsonb ->> 'kind' = 'key_created' \
+             AND line::jsonb -> 'body' ->> 'key_id' = encode($1::bytea, 'hex')",
+            &[&id.as_slice()],
+        )
+        .await
+        .expect("creation count")
+        .get(0)
+}
+
+async fn wait_for_creation(s: &Server, id: [u8; 16]) {
+    for _ in 0..200 {
+        if created_count(s, id).await == 1 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("creation was not journaled");
+}
+
+async fn wait_for_active(s: &Server, id: [u8; 16]) {
+    for _ in 0..200 {
+        if key_state(&s.parts.identity_admin, id).await.0 == "active" {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("key did not become active");
+}
+
+#[tokio::test]
+async fn a_production_key_is_active_only_after_its_creation_record_is_archived() {
+    let s = Box::pin(production_server()).await;
+    until_archived(&s).await;
+    let keys = production_keys(&s).await;
+    s.parts.cut.cut();
+    let made = keys
+        .create_production(A, [1; 16], Scope::Read.into(), &[])
+        .await
+        .expect("create production key");
+    s.app.provision(made.id);
+    wait_for_creation(&s, made.id).await;
+    assert_eq!(
+        key_state(&s.parts.identity_admin, made.id).await.0,
+        "creating"
+    );
+    assert!(!keys.consume_delivery(made.id).await.expect("delivery"));
+    s.parts.cut.mend();
+    wait_for_active(&s, made.id).await;
+    assert_eq!(created_count(&s, made.id).await, 1);
+    assert!(keys.consume_delivery(made.id).await.expect("delivery"));
+}
+
+#[tokio::test]
+async fn a_provision_interrupted_by_a_restart_activates_the_same_key_once() {
+    let s = Box::pin(production_server()).await;
+    until_archived(&s).await;
+    let keys = production_keys(&s).await;
+    s.parts.cut.cut();
+    let made = keys
+        .create_production(A, [2; 16], Scope::Read.into(), &[])
+        .await
+        .expect("create production key");
+    s.app.provision(made.id);
+    wait_for_creation(&s, made.id).await;
+    assert_eq!(
+        key_state(&s.parts.identity_admin, made.id).await.0,
+        "creating"
+    );
+    connect(&s.parts.journal_admin).await.execute(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1 AND pid <> pg_backend_pid()",
+        &[&s.parts.role],
+    ).await.expect("stop writer connections");
+    let Server { parts, .. } = s;
+    drop(keys);
+    tokio::time::sleep(LEASE + Duration::from_millis(500)).await;
+    parts.cut.mend();
+    let s = Box::pin(serve_on(parts, Arc::new(SystemClock::with_health(HEALTHY)))).await;
+    wait_for_active(&s, made.id).await;
+    assert_eq!(created_count(&s, made.id).await, 1);
+    let count: i64 = connect(&s.parts.identity_admin)
+        .await
+        .query_one(
+            "SELECT count(*) FROM api_key WHERE account = $1",
+            &[&A.get().to_be_bytes().as_slice()],
+        )
+        .await
+        .expect("key count")
+        .get(0);
+    assert_eq!(count, 1);
 }
