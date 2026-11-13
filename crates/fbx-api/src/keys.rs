@@ -10,10 +10,11 @@ use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use fbx_core::AccountId;
 use fbx_journal::{Generation, Position};
+use fbx_server::KeyView;
 use ipnet::IpNet;
 use rand::{Rng, RngExt};
 use tokio::sync::Mutex;
-use tokio_postgres::{Client, Transaction};
+use tokio_postgres::{Client, Row, Transaction};
 
 mod embedded {
     refinery::embed_migrations!("migrations");
@@ -398,6 +399,39 @@ fn open(key: &[u8], nonce: &[u8], aad: &[u8], sealed: &[u8]) -> Result<Vec<u8>, 
         .map_err(|_e| KeyError::Other("a ciphertext that does not open".into()))
 }
 
+fn open_secret(master: &[u8; 32], id: &[u8], row: &Row) -> Result<[u8; 32], KeyError> {
+    let data_key = open(master, row.get("wrap_nonce"), id, row.get("wrapped_key"))?;
+    open(&data_key, row.get("secret_nonce"), id, row.get("secret"))?
+        .try_into()
+        .map_err(|_error| KeyError::Other("a secret of the wrong length".into()))
+}
+
+fn matches_journal(row: &Row, journal: &[KeyView], master: &[u8; 32]) -> bool {
+    let id: Vec<u8> = row.get("id");
+    let account: Vec<u8> = row.get("account");
+    let state: &str = row.get("state");
+    let permissions: Vec<String> = row.get(if state == "creating" {
+        "creation_permissions"
+    } else {
+        "permissions"
+    });
+    let ranges: Vec<String> = row.get(if state == "creating" {
+        "creation_ranges"
+    } else {
+        "ranges"
+    });
+    let pending: Option<String> = row.get("pending_kind");
+    (state == "creating" || pending.is_none())
+        && journal.iter().any(|key| {
+            key.id.as_slice() == id
+                && !key.revoked
+                && key.account.get().to_be_bytes().as_slice() == account
+                && key.permissions == permissions
+                && key.ip_ranges == ranges
+        })
+        && open_secret(master, &id, row).is_ok()
+}
+
 impl Keys {
     /// Creates the key table in an identity database.
     ///
@@ -618,30 +652,99 @@ impl Keys {
             .await
     }
 
-    /// The region-loss recovery's sweep for `generation`, once: in one statement it records the
-    /// generation as swept and, only if it was not already, suspends for it every key `active`,
-    /// or still `suspended` from an earlier recovery. A restart mid-recovery therefore suspends
-    /// nothing, and a key made after the sweep, by the page or the command, is never swept for
-    /// that generation. Returns the keys it suspended (spec 1 part 2, API keys, item 1).
+    /// Sweeps once per generation and returns the number of keys suspended or creating keys
+    /// marked for that generation. A repeated sweep returns zero.
     ///
     /// # Errors
-    ///
-    /// Fails on a database error.
-    pub async fn suspend_for(&self, generation: u128) -> Result<u64, KeyError> {
+    /// Fails if the fence moved or the database fails.
+    pub async fn recover(&self, generation: u128, journal: &[KeyView]) -> Result<u64, KeyError> {
         let mut client = self.client.lock().await;
         let tx = client.transaction().await?;
-        let n = tx
+        let generation = generation.to_be_bytes();
+        let first = tx
             .execute(
-                "WITH first AS (INSERT INTO key_sweep (generation) VALUES ($1) \
-                 ON CONFLICT DO NOTHING RETURNING generation) \
-                 UPDATE api_key SET state = 'suspended', suspended_for = $1 \
-                 WHERE EXISTS (SELECT 1 FROM first) AND state IN ('active', 'suspended') \
-                 AND suspended_for IS DISTINCT FROM $1",
-                &[&generation.to_be_bytes().as_slice()],
+                "INSERT INTO key_sweep (generation) VALUES ($1) ON CONFLICT DO NOTHING",
+                &[&generation.as_slice()],
             )
             .await?;
+        let mut count = 0_u64;
+        if first == 1 {
+            let rows = tx.query("SELECT * FROM api_key FOR UPDATE", &[]).await?;
+            for row in &rows {
+                let id: Vec<u8> = row.get("id");
+                let origin: &str = row.get("origin");
+                let state: &str = row.get("state");
+                if origin == "certification" {
+                    if state == "active" || state == "suspended" {
+                        tx.execute("UPDATE api_key SET state = 'suspended', suspended_for = $2 WHERE id = $1", &[&id, &generation.as_slice()]).await?;
+                        count = count
+                            .checked_add(1)
+                            .ok_or_else(|| KeyError::Other("sweep count overflow".into()))?;
+                    }
+                } else {
+                    let keep = state != "revoked" && matches_journal(row, journal, &self.master.0);
+                    let next = if keep {
+                        if state == "creating" {
+                            "creating"
+                        } else {
+                            "suspended"
+                        }
+                    } else {
+                        "revoked"
+                    };
+                    tx.execute("UPDATE api_key SET state = $2, suspended_for = CASE WHEN $3 THEN $4 ELSE suspended_for END, pending_kind = NULL, pending_permissions = NULL, pending_ranges = NULL, pending_generation = NULL, pending_seq = NULL WHERE id = $1", &[&id, &next, &keep, &generation.as_slice()]).await?;
+                    if keep {
+                        count = count
+                            .checked_add(1)
+                            .ok_or_else(|| KeyError::Other("sweep count overflow".into()))?;
+                    }
+                }
+            }
+        }
         self.finish(tx).await?;
-        Ok(n)
+        Ok(count)
+    }
+
+    /// Clears pending revocations absent from the journal. Returns live journal keys whose rows
+    /// are missing or revoked without a pending revocation, ordered by id. Pending revocations
+    /// for keys present in the journal are left alone and omitted.
+    ///
+    /// # Errors
+    /// Fails if the fence moved or the database fails.
+    pub async fn catch_up(
+        &self,
+        journal: &[KeyView],
+    ) -> Result<Vec<([u8; 16], AccountId)>, KeyError> {
+        let mut client = self.client.lock().await;
+        let tx = client.transaction().await?;
+        let rows = tx
+            .query(
+                "SELECT id, state, pending_kind FROM api_key FOR UPDATE",
+                &[],
+            )
+            .await?;
+        for row in &rows {
+            let id: Vec<u8> = row.get(0);
+            let pending: Option<String> = row.get(2);
+            if pending.as_deref() == Some("revoke")
+                && !journal.iter().any(|key| key.id.as_slice() == id)
+            {
+                tx.execute("UPDATE api_key SET pending_kind = NULL, pending_generation = NULL, pending_seq = NULL WHERE id = $1", &[&id]).await?;
+            }
+        }
+        let mut result = Vec::new();
+        for key in journal.iter().filter(|key| !key.revoked) {
+            let row = rows.iter().find(|row| row.get::<_, Vec<u8>>(0) == key.id);
+            if row.is_none_or(|row| {
+                row.get::<_, &str>(1) == "revoked"
+                    && row.get::<_, Option<String>>(2).as_deref() != Some("revoke")
+            }) {
+                result.push((key.id, key.account));
+            }
+        }
+        result.sort_unstable_by_key(|entry| entry.0);
+        self.finish(tx).await?;
+        Ok(result)
     }
 
     /// Confirms a key `suspended` for `generation`: `active` again. `false` if the key is in any
@@ -750,7 +853,7 @@ impl Keys {
         let tx = client.transaction().await?;
         let n = tx
             .execute(
-                "UPDATE api_key SET state = 'active' WHERE id = $1 AND state = 'creating'",
+                "UPDATE api_key SET state = CASE WHEN suspended_for IS NULL THEN 'active' ELSE 'suspended' END WHERE id = $1 AND state = 'creating'",
                 &[&id.as_slice()],
             )
             .await?;
@@ -890,7 +993,7 @@ impl Keys {
         if state == "revoked" {
             return Err(KeyError::Revoked);
         }
-        if pending.is_some() {
+        if pending.is_some() || state == "creating" {
             return Err(KeyError::Pending);
         }
         let old: Vec<String> = row.get(2);
@@ -1050,8 +1153,7 @@ impl Keys {
             .map_err(|_e| KeyError::Other("an account of the wrong length".into()))?;
         let permissions: Vec<String> = row.get(1);
         let ranges: Vec<String> = row.get(2);
-        let data_key = open(&self.master.0, row.get(3), &id, row.get(4))?;
-        let secret = open(&data_key, row.get(5), &id, row.get(6))?;
+        let secret = open_secret(&self.master.0, &id, &row)?;
         let state: String = row.get(7);
         Ok(Some(Key {
             id,
@@ -1065,9 +1167,7 @@ impl Keys {
                 })
                 .collect::<Result<_, _>>()?,
             state: state.parse()?,
-            secret: secret
-                .try_into()
-                .map_err(|_e| KeyError::Other("a secret of the wrong length".into()))?,
+            secret,
         }))
     }
 

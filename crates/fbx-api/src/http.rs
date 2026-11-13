@@ -264,7 +264,7 @@ impl App {
             .map_err(|e| format!("the journal's first record of this generation: {e}"))?
             .and_then(|row| row.get::<_, Option<String>>(0));
         if first.as_deref() == Some("region_loss_recovery") {
-            keys.suspend_for(current)
+            keys.recover(current, &writer.keys())
                 .await
                 .map_err(|e| format!("the recovery's key sweep: {e}"))?;
         }
