@@ -11,6 +11,6 @@ pub mod trace;
 mod trace;
 
 pub use archive::Archiver;
-pub use db::{BLOCKER_GRACE, JournalDb, install};
+pub use db::{BLOCKER_GRACE, JournalDb, RESTORE_READS, install};
 pub use error::IoError;
 pub use store::{Put, SegmentStore};
