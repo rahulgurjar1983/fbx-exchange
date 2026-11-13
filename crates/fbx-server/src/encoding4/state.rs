@@ -1,11 +1,13 @@
 //! The writer's state in encoding 4's JSON form.
 
-use fbx_journal::Checkpoint;
+use fbx_core::engine::EngineConfig;
+use fbx_journal::{Checkpoint, Generation, Position, RecordHash};
 
 use super::build::{hex, int, map, position, text};
-use super::{FORMAT, Value, asset_list, read};
-use crate::book::Book;
+use super::{FORMAT, Value, asset_list, book as book_bytes, get, number, read, text_str};
+use crate::book::{Book, Confirmed};
 use crate::encoding3;
+use crate::ledgers::Ledgers;
 
 /// The writer's whole state at `head` as an encoding-4 state: refused before record format 2.
 pub(crate) fn state(head: Checkpoint, book: &Book) -> Result<Value, String> {
@@ -59,4 +61,50 @@ pub(crate) fn state(head: Checkpoint, book: &Book) -> Result<Value, String> {
             ]),
         ),
     ]))
+}
+
+fn bytes<const N: usize>(v: &Value, what: &str) -> Result<[u8; N], String> {
+    let s = text_str(v);
+    let raw: Vec<u8> = (0..s.len())
+        .step_by(2)
+        .map(|i| {
+            s.get(i..i.saturating_add(2))
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+                .ok_or_else(|| format!("{what}: not hex"))
+        })
+        .collect::<Result<_, _>>()?;
+    raw.try_into()
+        .map_err(|_e| format!("{what}: not {N} bytes"))
+}
+
+fn position_of(v: &Value) -> Result<Option<Position>, String> {
+    if *v == Value::Null {
+        return Ok(None);
+    }
+    let seq = u64::try_from(number(get(v, "seq"))).map_err(|_e| "a negative seq")?;
+    let generation = u128::from_be_bytes(bytes::<16>(get(v, "gen"), "generation")?);
+    Ok(Some(Position::new(Generation::new(generation), seq)))
+}
+
+/// A writer's state from an encoding-4 state the decoder took: the head it covers and the book,
+/// its ledgers as [`Ledgers::from_encoding_4`] makes them (record format 2, section 6).
+pub(crate) fn parts(v: &Value) -> Result<(Checkpoint, Book), String> {
+    let at = position_of(get(v, "position"))?.ok_or("no position")?;
+    let head = Checkpoint::new(
+        at,
+        RecordHash::from_bytes(bytes::<32>(get(v, "hash"), "hash")?),
+    );
+    let mut book = encoding3::book_from_bytes(&book_bytes(get(v, "book"))?, EngineConfig::spec1())?;
+    let ledgers = Ledgers::from_encoding_4(v, &book.engine)?;
+    book.engine.set_config(ledgers.config());
+    book.ledgers = Some(ledgers);
+    book.open_version =
+        u32::try_from(number(get(v, "rule_version"))).map_err(|_e| "a rule version")?;
+    book.markets_at = Some(at);
+    let confirmed = get(v, "confirmed");
+    book.confirmed = Confirmed {
+        last: position_of(get(confirmed, "last"))?,
+        unconfirmed: position_of(get(confirmed, "unconfirmed"))?,
+    };
+    Ok((head, book))
 }

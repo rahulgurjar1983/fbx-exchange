@@ -35,7 +35,9 @@ pub struct Markets {
     /// force.
     pub next: Option<MarketLimits>,
     /// The record that last changed any of the above; `None` while they are format 1's from
-    /// the launch on. An answer that shows them is at or after it.
+    /// the launch on. An answer that shows them is at or after it. After a restore from an
+    /// encoding-4 snapshot, which does not hold it, it is the snapshot's position: at or after
+    /// the record that changed them, so that rule still holds.
     pub at: Option<Position>,
 }
 
@@ -221,7 +223,7 @@ impl Writer {
     ) -> Result<Self, WriterError> {
         db.renew().await?;
         let restored = if use_snapshots {
-            snapshot::restore(&mut db, &store).await?
+            Box::pin(snapshot::restore(&mut db, &store)).await?
         } else {
             snapshot::Restored {
                 from: None,
@@ -251,7 +253,9 @@ impl Writer {
                 book.launched(launch.time);
                 (None, chain, book)
             } else {
-                let (chain, book) = replay(&records, &mut Lease(&mut db)).await?;
+                let (chain, book) = replay(&records, &mut Lease(&mut db))
+                    .await
+                    .map_err(|e| e.noting(&passed(&passed_over)))?;
                 (None, chain, book)
             }
         };
@@ -1284,6 +1288,18 @@ impl Writer {
         self.chain = tx.chain;
         Ok(())
     }
+}
+
+/// The snapshots a start passed over and why, for the page a failed replay raises.
+fn passed(passed_over: &[(Position, String)]) -> String {
+    if passed_over.is_empty() {
+        return "no snapshot was passed over".to_owned();
+    }
+    let each: Vec<String> = passed_over
+        .iter()
+        .map(|(at, why)| format!("{at}: {why}"))
+        .collect();
+    format!("snapshots passed over: {}", each.join("; "))
 }
 
 pub(crate) async fn check(db: &mut JournalDb, kind: Threshold) -> Result<(), WriterError> {

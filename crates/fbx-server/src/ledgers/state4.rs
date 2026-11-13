@@ -4,13 +4,18 @@
 use std::collections::BTreeMap;
 
 use fbx_core::AccountId;
+use fbx_core::engine::Engine;
 use fbx_journal::{
-    Asset, AttemptKind, BroadcastResult, Feed, Identity, Ledger, MarketLimits, ledger_id,
+    Asset, AssetLimits, AttemptKind, Block, BroadcastResult, Custody, Feed, Generation, Identity,
+    Ledger, Limits, MarketLimits, OperatorKey, Position, ProofAttempt, QuarantineReason, Rail,
+    Spender, SuspenseReason, UtcMicros, ledger_id,
 };
 
-use super::{Kind, Ledgers, Outcome, State, Withdrawal};
+use super::{
+    Attempt, Disposition, Failure, Kind, Ledgers, Outcome, Reconciled, State, Withdrawal, units,
+};
 use crate::encoding4::build::{amount, asset, block, hex, int, map, pairs, position, signed, text};
-use crate::encoding4::{Value, order};
+use crate::encoding4::{self, Value, get, list, number, order, pair, signed_value, text_str};
 
 const ASSETS: [Asset; 4] = [Asset::Btc, Asset::Eth, Asset::Trx, Asset::Usdt];
 
@@ -306,7 +311,7 @@ impl Ledgers {
         pairs(ledgers)
     }
 
-    fn addresses_value(&self) -> (Value, Value) {
+    pub(super) fn addresses_value(&self) -> (Value, Value) {
         let addresses = pairs(
             self.bindings
                 .iter()
@@ -325,7 +330,7 @@ impl Ledgers {
         (addresses, Value::Array(houses))
     }
 
-    fn dispositions_value(&self) -> Built {
+    pub(super) fn dispositions_value(&self) -> Built {
         Ok(pairs(
             self.dispositions
                 .iter()
@@ -356,7 +361,7 @@ impl Ledgers {
         ))
     }
 
-    fn withdrawals_value(&self) -> Result<(Value, Value), String> {
+    pub(super) fn withdrawals_value(&self) -> Result<(Value, Value), String> {
         let client_of: BTreeMap<u64, u64> = self
             .client_ids
             .iter()
@@ -380,7 +385,7 @@ impl Ledgers {
         Ok((withdrawals, client_ids))
     }
 
-    fn reconciliation_value(&self) -> (Value, Value, Value, Value) {
+    pub(super) fn reconciliation_value(&self) -> (Value, Value, Value, Value) {
         let cursors = pairs(
             self.cursors
                 .iter()
@@ -462,5 +467,528 @@ impl Ledgers {
             ("flow", flow),
             ("net", nonzero(&self.net)),
         ]))
+    }
+}
+
+/// Where a restored entry's record is, until the restore's read of the journal fills it in.
+pub(crate) const UNPLACED: Position = Position::new(Generation::new(0), 0);
+
+fn bytes<const N: usize>(v: &Value, what: &str) -> Result<[u8; N], String> {
+    let s = text_str(v);
+    let raw: Vec<u8> = (0..s.len())
+        .step_by(2)
+        .map(|i| {
+            s.get(i..i.saturating_add(2))
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+                .ok_or_else(|| format!("{what}: not hex"))
+        })
+        .collect::<Result<_, _>>()?;
+    raw.try_into()
+        .map_err(|_e| format!("{what}: not {N} bytes"))
+}
+
+fn account_of(v: &Value) -> Result<AccountId, String> {
+    Ok(AccountId::new(u128::from_be_bytes(bytes::<16>(
+        v, "account",
+    )?)))
+}
+
+fn asset_of(v: &Value) -> Result<Asset, String> {
+    match text_str(v) {
+        "BTC" => Ok(Asset::Btc),
+        "ETH" => Ok(Asset::Eth),
+        "TRX" => Ok(Asset::Trx),
+        "USDT" => Ok(Asset::Usdt),
+        other => Err(format!("asset {other}")),
+    }
+}
+
+fn unsigned(v: &Value) -> Result<u128, String> {
+    u128::try_from(number(v)).map_err(|_e| "a negative amount".to_owned())
+}
+
+fn u64_of(v: &Value) -> Result<u64, String> {
+    u64::try_from(number(v)).map_err(|_e| "a number past 2^64".to_owned())
+}
+
+fn block_of(v: &Value) -> Result<Block, String> {
+    Ok(Block {
+        hash: bytes::<32>(get(v, "hash"), "block hash")?,
+        height: u64_of(get(v, "height"))?,
+    })
+}
+
+fn position_of(v: &Value) -> Result<Position, String> {
+    Ok(Position::new(
+        Generation::new(u128::from_be_bytes(bytes::<16>(
+            get(v, "gen"),
+            "generation",
+        )?)),
+        u64_of(get(v, "seq"))?,
+    ))
+}
+
+fn identity_from(v: &Value) -> Result<Identity, String> {
+    let m = encoding4::identity_of(v)?;
+    let txid = bytes::<32>(
+        &Value::Text(m["txid"].as_str().unwrap_or("").to_owned()),
+        "txid",
+    )?;
+    Ok(Identity {
+        amount: m["amount"]
+            .as_str()
+            .and_then(|a| a.parse().ok())
+            .ok_or("identity amount")?,
+        k: m["k"].as_u64().ok_or("identity k")?,
+        network: m["network"].as_str().unwrap_or("").to_owned(),
+        to: m["to"].as_str().unwrap_or("").to_owned(),
+        token: m["token"].as_str().map(str::to_owned),
+        txid,
+    })
+}
+
+fn market_of(v: &Value) -> Result<Option<MarketLimits>, String> {
+    let Some(entry) = list(v).first() else {
+        return Ok(None);
+    };
+    let [_, max_lots, max_open, max_price, max_value, min_price] = list(entry) else {
+        return Err("markets: an entry of six".to_owned());
+    };
+    Ok(Some(MarketLimits {
+        max_lots: u64_of(max_lots)?,
+        max_open: u32::try_from(number(max_open)).map_err(|_e| "max_open")?,
+        max_price: u64_of(max_price)?,
+        max_value: unsigned(max_value)?,
+        min_price: u64_of(min_price)?,
+    }))
+}
+
+fn limits_of(v: &Value, waiting: MarketLimits) -> Result<Limits, String> {
+    let mut limits = Limits::certification().with_markets(waiting);
+    for entry in list(v) {
+        let [a, ceiling, day, exchange, net] = list(entry) else {
+            return Err("limits: an entry of five".to_owned());
+        };
+        let maybe = |x: &Value| -> Result<Option<u128>, String> {
+            if *x == Value::Null {
+                Ok(None)
+            } else {
+                unsigned(x).map(Some)
+            }
+        };
+        limits = limits.with(
+            asset_of(a)?,
+            AssetLimits {
+                ceiling: unsigned(ceiling)?,
+                day: maybe(day)?,
+                exchange_day: maybe(exchange)?,
+                net: maybe(net)?,
+            },
+        );
+    }
+    Ok(limits)
+}
+
+fn attempt_kind(v: &Value) -> Result<AttemptKind, String> {
+    match text_str(v) {
+        "send" => Ok(AttemptKind::Send),
+        "bump" => Ok(AttemptKind::Bump),
+        "cancel" => Ok(AttemptKind::Cancel),
+        other => Err(format!("attempt kind {other}")),
+    }
+}
+
+fn result_of(v: &Value) -> Result<BroadcastResult, String> {
+    match text_str(v) {
+        "broadcast" => Ok(BroadcastResult::Broadcast),
+        "refused" => Ok(BroadcastResult::Refused),
+        "unknown" => Ok(BroadcastResult::Unknown),
+        other => Err(format!("result {other}")),
+    }
+}
+
+fn state_of(v: &Value) -> Result<State, String> {
+    Ok(match text_str(v) {
+        "requested" => State::Requested,
+        "cancelled" => State::Cancelled(UNPLACED),
+        "sending" => State::Sending,
+        "in_flight" => State::InFlight,
+        "completed" => State::Completed,
+        "failed" => State::Failed,
+        other => return Err(format!("state {other}")),
+    })
+}
+
+fn live_end(e: &Value) -> Option<Position> {
+    (*get(e, "live") != Value::Bool(true)).then_some(UNPLACED)
+}
+
+fn outcomes_of(v: &Value) -> Result<Vec<Outcome>, String> {
+    list(v)
+        .iter()
+        .map(|e| {
+            Ok(Outcome {
+                attempt: u64_of(get(e, "attempt"))?,
+                occurrence: u64_of(get(e, "occurrence"))?,
+                txid: bytes::<32>(get(e, "txid"), "txid")?,
+                block: block_of(get(e, "block"))?,
+                network_fee: unsigned(get(e, "network_fee"))?,
+                position: UNPLACED,
+                ended: live_end(e),
+            })
+        })
+        .collect()
+}
+
+fn withdrawal_of(v: &Value) -> Result<Withdrawal, String> {
+    let rail = text_str(get(v, "rail")).to_owned();
+    let broadcasts: Vec<(u64, BroadcastResult, Option<String>)> = list(get(v, "broadcasts"))
+        .iter()
+        .map(|b| {
+            let reason = get(b, "reason");
+            Ok((
+                u64_of(get(b, "attempt"))?,
+                result_of(get(b, "result"))?,
+                (*reason != Value::Null).then(|| text_str(reason).to_owned()),
+            ))
+        })
+        .collect::<Result<_, String>>()?;
+    let mut attempts = BTreeMap::new();
+    for (n, a) in (1_u64..).zip(list(get(v, "attempts"))) {
+        let expiry = get(a, "expiry");
+        let change = get(a, "change");
+        attempts.insert(
+            n,
+            Attempt {
+                kind: attempt_kind(get(a, "kind"))?,
+                tx: hex_bytes(get(a, "tx"))?,
+                txid: bytes::<32>(get(a, "txid"), "txid")?,
+                network_fee: unsigned(get(a, "network_fee"))?,
+                change: (*change != Value::Null)
+                    .then(|| u64_of(change))
+                    .transpose()?,
+                expiry: (*expiry != Value::Null)
+                    .then(|| u64_of(expiry).map(UtcMicros::new))
+                    .transpose()?,
+                prepared: UNPLACED,
+                sent: (*get(a, "sent") == Value::Bool(true)).then_some(UNPLACED),
+                broadcasts: broadcasts
+                    .iter()
+                    .filter(|(at, ..)| *at == n)
+                    .map(|(_, r, reason)| (*r, reason.clone()))
+                    .collect(),
+            },
+        );
+    }
+    let failures = list(get(v, "failures"))
+        .iter()
+        .map(|f| {
+            Ok(Failure {
+                occurrence: u64_of(get(f, "occurrence"))?,
+                proof: list(get(f, "proof"))
+                    .iter()
+                    .map(|p| {
+                        Ok(ProofAttempt {
+                            attempt: u64_of(get(p, "attempt"))?,
+                            spenders: list(get(p, "spenders"))
+                                .iter()
+                                .map(|s| {
+                                    Ok(Spender {
+                                        block: block_of(get(s, "block"))?,
+                                        txid: bytes::<32>(get(s, "txid"), "txid")?,
+                                    })
+                                })
+                                .collect::<Result<_, String>>()?,
+                        })
+                    })
+                    .collect::<Result<_, String>>()?,
+                network_fee: unsigned(get(f, "network_fee"))?,
+                position: UNPLACED,
+                ended: live_end(f),
+            })
+        })
+        .collect::<Result<_, String>>()?;
+    let amount = unsigned(get(v, "amount"))?;
+    Ok(Withdrawal {
+        account: account_of(get(v, "account"))?,
+        asset: super::rail_asset(&rail).ok_or("a withdrawal of no asset")?,
+        rail,
+        to: text_str(get(v, "to")).to_owned(),
+        amount,
+        held: amount
+            .checked_add(unsigned(get(v, "fee"))?)
+            .ok_or("a hold past 2^128")?,
+        state: state_of(get(v, "state"))?,
+        attempts,
+        broadcasts,
+        completions: outcomes_of(get(v, "completions"))?,
+        paid_twice: outcomes_of(get(v, "paid_twice"))?,
+        failures,
+    })
+}
+
+fn hex_bytes(v: &Value) -> Result<Vec<u8>, String> {
+    let s = text_str(v);
+    (0..s.len())
+        .step_by(2)
+        .map(|i| {
+            s.get(i..i.saturating_add(2))
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+                .ok_or_else(|| "tx: not hex".to_owned())
+        })
+        .collect()
+}
+
+fn disposition_of(v: &Value) -> Result<Disposition, String> {
+    let asset = || asset_of(get(v, "asset"));
+    let kind = match text_str(get(v, "kind")) {
+        "credited" => Kind::Credited(account_of(get(v, "account"))?, asset()?),
+        "suspense" => Kind::Suspense(SuspenseReason::UnassignedAddress, asset()?),
+        "house" => Kind::House(asset()?),
+        "quarantined" => Kind::Quarantined(QuarantineReason::OverCeiling, asset()?),
+        _ => Kind::Foreign,
+    };
+    let credited_to = get(v, "credited_to");
+    Ok(Disposition {
+        rail: String::new(),
+        kind,
+        occurrence: u64_of(get(v, "occurrence"))?,
+        block: block_of(get(v, "block"))?,
+        position: UNPLACED,
+        live: *get(v, "live") == Value::Bool(true),
+        credited_to: (*credited_to != Value::Null)
+            .then(|| account_of(credited_to))
+            .transpose()?,
+    })
+}
+
+fn signed_map(v: &Value) -> Result<BTreeMap<Asset, i128>, String> {
+    list(v)
+        .iter()
+        .map(|e| Ok((asset_of(&pair(e).0[0])?, signed_value(pair(e).1))))
+        .collect()
+}
+
+fn amount_map(v: &Value) -> Result<BTreeMap<Asset, i128>, String> {
+    list(v)
+        .iter()
+        .map(|e| Ok((asset_of(&pair(e).0[0])?, number(pair(e).1))))
+        .collect()
+}
+
+fn by_account_of(v: &Value) -> Result<BTreeMap<(AccountId, Asset), u128>, String> {
+    list(v)
+        .iter()
+        .map(|e| {
+            let (keys, value) = pair(e);
+            Ok((
+                (account_of(&keys[0])?, asset_of(&keys[1])?),
+                unsigned(value)?,
+            ))
+        })
+        .collect()
+}
+
+impl Ledgers {
+    /// Ledgers as an encoding-4 object holds them: every record position [`UNPLACED`], each
+    /// disposition's rail empty and every reason a placeholder, the removals and credits out of
+    /// earlier occurrences absent. The restore's read of the journal fills these in and checks
+    /// the rest against it (record format 2, section 6).
+    pub(crate) fn from_encoding_4(v: &Value, engine: &Engine) -> Result<Self, String> {
+        let c = get(v, "custody");
+        let rails = list(get(v, "rails"))
+            .iter()
+            .map(|r| {
+                Ok(Rail {
+                    id: text_str(get(r, "rail")).to_owned(),
+                    minimum: unsigned(get(r, "minimum"))?,
+                    token: (*get(r, "token") != Value::Null)
+                        .then(|| text_str(get(r, "token")).to_owned()),
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let keys = list(get(v, "operators"))
+            .iter()
+            .map(|k| bytes::<32>(k, "operator").map(OperatorKey::from_bytes))
+            .collect::<Result<Vec<_>, String>>()?;
+        let operators: [OperatorKey; 2] = keys.try_into().map_err(|_e| "two operators")?;
+        let markets = market_of(get(v, "markets"))?;
+        let next = market_of(get(v, "markets_next"))?
+            .or(markets)
+            .unwrap_or_else(MarketLimits::certification);
+        let limits = limits_of(get(v, "limits"), next)?;
+        let terms = Custody::new(rails, operators)
+            .and_then(|t| t.with_limits(limits))
+            .map_err(|e| e.to_string())?;
+        let mut ledgers = Self::start(terms, engine).map_err(|e| e.to_string())?;
+        ledgers.limits = limits;
+        ledgers.markets = markets;
+        ledgers.listed = u32::try_from(number(get(get(v, "terms"), "rule_version")))
+            .map_err(|_e| "rule version")?;
+        for e in list(get(c, "ledgers")) {
+            let (keys, value) = pair(e);
+            let (role, asset) = encoding4::ledger_of(text_str(&keys[0])).ok_or("a ledger id")?;
+            let asset = asset_of(&Value::Text(asset.to_owned()))?;
+            let map = if role == "01" {
+                &mut ledgers.house
+            } else {
+                &mut ledgers.suspense
+            };
+            map.insert(asset, signed_value(value));
+        }
+        ledgers.held = by_account_of(get(c, "held"))?;
+        ledgers.debt = by_account_of(get(c, "debt"))?;
+        ledgers.daily = list(get(c, "daily"))
+            .iter()
+            .map(|e| {
+                let (keys, d) = pair(e);
+                Ok((
+                    (account_of(&keys[0])?, asset_of(&keys[1])?),
+                    (u64_of(get(d, "day"))?, unsigned(get(d, "amount"))?),
+                ))
+            })
+            .collect::<Result<_, String>>()?;
+        ledgers.exchange_daily = list(get(c, "exchange_daily"))
+            .iter()
+            .map(|e| {
+                let (keys, d) = pair(e);
+                Ok((
+                    asset_of(&keys[0])?,
+                    (u64_of(get(d, "day"))?, unsigned(get(d, "amount"))?),
+                ))
+            })
+            .collect::<Result<_, String>>()?;
+        ledgers.restore_keys(c)?;
+        ledgers.baseline = amount_map(get(c, "baseline"))?;
+        ledgers.adjusted = signed_map(get(c, "adjusted"))?;
+        ledgers.flow = amount_map(get(c, "flow"))?
+            .into_iter()
+            .map(|(a, n)| (a, n.unsigned_abs()))
+            .collect();
+        ledgers.net = signed_map(get(c, "net"))?;
+        ledgers.rebuild_sums(engine)?;
+        Ok(ledgers)
+    }
+
+    /// The custody keys an encoding-4 object holds: addresses, dispositions, withdrawals, client
+    /// ids, cursors, nonces and reconciliations, every position [`UNPLACED`].
+    fn restore_keys(&mut self, c: &Value) -> Result<(), String> {
+        let ledgers = self;
+        for e in list(get(c, "addresses")) {
+            let (keys, address) = pair(e);
+            ledgers.bind(
+                account_of(&keys[0])?,
+                text_str(&keys[1]),
+                text_str(address),
+                UNPLACED,
+            );
+        }
+        for h in list(get(c, "house_addresses")) {
+            let [rail, address, _] = list(h) else {
+                return Err("house_addresses: an entry of three".to_owned());
+            };
+            ledgers.add_house_address(text_str(rail), text_str(address), UNPLACED);
+        }
+        for e in list(get(c, "dispositions")) {
+            let (keys, d) = pair(e);
+            let identity = identity_from(&keys[0])?;
+            let disposition = disposition_of(d)?;
+            ledgers.dispositions.insert(identity, disposition);
+        }
+        for e in list(get(c, "withdrawals")) {
+            let (keys, w) = pair(e);
+            ledgers
+                .withdrawals
+                .insert(u64_of(&keys[0])?, withdrawal_of(w)?);
+        }
+        for e in list(get(c, "client_ids")) {
+            let (keys, id) = pair(e);
+            ledgers.client_ids.insert(
+                (account_of(&keys[0])?, u64_of(&keys[1])?),
+                Position::new(Generation::new(0), u64_of(id)?),
+            );
+        }
+        for e in list(get(c, "cursors")) {
+            let (keys, b) = pair(e);
+            ledgers.cursors.insert(
+                (text_str(&keys[0]).to_owned(), Feed::Deposits),
+                (block_of(b)?, UNPLACED),
+            );
+        }
+        ledgers.nonces = list(get(c, "nonces"))
+            .iter()
+            .map(|n| bytes::<16>(n, "nonce").map(u128::from_be_bytes))
+            .collect::<Result<_, String>>()?;
+        for e in list(get(c, "reconciled")) {
+            let (keys, r) = pair(e);
+            ledgers.reconciled.insert(
+                asset_of(&keys[0])?,
+                Reconciled {
+                    at: UNPLACED,
+                    cut: position_of(get(r, "cut"))?,
+                    difference: signed_value(get(r, "difference")),
+                    adjusted_since: *get(r, "adjusted_since") == Value::Bool(true),
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// U, I and O of section 4's equation, from what the ledgers hold: U the engine's accounts
+    /// plus holds less debt, I the live dispositions that move money in, O the live outcomes.
+    fn rebuild_sums(&mut self, engine: &Engine) -> Result<(), String> {
+        let state = engine.state();
+        let mut users: BTreeMap<Asset, i128> = BTreeMap::new();
+        let add = |m: &mut BTreeMap<Asset, i128>, a: Asset, n: i128| -> Result<(), String> {
+            let e = m.entry(a).or_insert(0);
+            *e = e.checked_add(n).ok_or("a sum past 2^127")?;
+            Ok(())
+        };
+        let signed = |n: u128| i128::try_from(n).map_err(|_e| "an amount past 2^127".to_owned());
+        for account in state.accounts.values() {
+            let f = account.funds;
+            add(&mut users, Asset::Btc, signed(f.btc_available)?)?;
+            add(&mut users, Asset::Btc, signed(f.btc_reserved)?)?;
+            add(&mut users, Asset::Usdt, signed(f.usdt_available)?)?;
+            add(&mut users, Asset::Usdt, signed(f.usdt_reserved)?)?;
+        }
+        for ((_, a), n) in &self.held {
+            add(&mut users, *a, signed(*n)?)?;
+        }
+        for ((_, a), n) in &self.debt {
+            add(&mut users, *a, signed(*n)?.saturating_neg())?;
+        }
+        let mut inflow = BTreeMap::new();
+        for (identity, d) in &self.dispositions {
+            let asset = match d.kind {
+                Kind::Credited(_, a) | Kind::Suspense(_, a) | Kind::House(a) if d.live => a,
+                _ => continue,
+            };
+            add(
+                &mut inflow,
+                asset,
+                signed(units(identity).ok_or("a disposition past 2^126")?)?,
+            )?;
+        }
+        let mut outflow = BTreeMap::new();
+        for w in self.withdrawals.values() {
+            let coin = super::fee_coin(&w.rail).map_err(|e| e.to_string())?;
+            for o in w
+                .completions
+                .iter()
+                .chain(&w.paid_twice)
+                .filter(|o| o.ended.is_none())
+            {
+                add(&mut outflow, w.asset, signed(w.amount)?)?;
+                add(&mut outflow, coin, signed(o.network_fee)?)?;
+            }
+            for f in w.failures.iter().filter(|f| f.ended.is_none()) {
+                add(&mut outflow, coin, signed(f.network_fee)?)?;
+            }
+        }
+        self.users = users;
+        self.inflow = inflow;
+        self.outflow = outflow;
+        Ok(())
     }
 }

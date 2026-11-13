@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
+use fbx_core::AccountId;
 use fbx_journal::{Checkpoint, Generation, Position, Record, RecordHash, Segment, SegmentKey};
 use tokio_postgres::{Client, GenericClient, NoTls};
 
@@ -415,6 +416,104 @@ impl JournalDb {
         .await
     }
 
+    /// The records of `kind` after sequence number `after` and at or before `through`, at most
+    /// [`fbx_budget::REPLAY_CHUNK`] of them, by sequence number: one page of a restore's read of a
+    /// kind (record format 2, section 6), a range of `journal_kind_seq`.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error or a line that is not a record.
+    pub async fn kind_page(
+        &self,
+        kind: &str,
+        after: u64,
+        through: u64,
+    ) -> Result<Vec<Record>, IoError> {
+        let limit = i64::try_from(fbx_budget::REPLAY_CHUNK)
+            .map_err(|_e| IoError::invalid("a page past i64::MAX"))?;
+        self.lines(
+            KIND_PAGE,
+            &[&kind, &seq_param(after)?, &seq_param(through)?, &limit],
+        )
+        .await
+    }
+
+    /// The newest record of `kind` after `after` and at or before `through`, if any.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error or a line that is not a record.
+    pub async fn newest_of_kind(
+        &self,
+        kind: &str,
+        after: u64,
+        through: u64,
+    ) -> Result<Option<Record>, IoError> {
+        Ok(self
+            .lines(
+                NEWEST_OF_KIND,
+                &[&kind, &seq_param(after)?, &seq_param(through)?],
+            )
+            .await?
+            .pop())
+    }
+
+    /// The oldest record of `kind` after `after` and at or before `through`, if any.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error or a line that is not a record.
+    pub async fn oldest_of_kind(
+        &self,
+        kind: &str,
+        after: u64,
+        through: u64,
+    ) -> Result<Option<Record>, IoError> {
+        Ok(self
+            .lines(
+                OLDEST_OF_KIND,
+                &[&kind, &seq_param(after)?, &seq_param(through)?],
+            )
+            .await?
+            .pop())
+    }
+
+    /// The account's newest `balance` record in `asset` at or before `through`, if any (record
+    /// format 2, section 6's restore check of `held`, debt and the ledgers).
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error or a line that is not a record.
+    pub async fn newest_balance(
+        &self,
+        account: AccountId,
+        asset: &str,
+        through: u64,
+    ) -> Result<Option<Record>, IoError> {
+        let account = format!("{:032x}", account.get());
+        Ok(self
+            .lines(NEWEST_BALANCE, &[&account, &asset, &seq_param(through)?])
+            .await?
+            .pop())
+    }
+
+    async fn lines(
+        &self,
+        sql: &str,
+        params: &[&(dyn tokio_postgres::types::ToSql + Sync)],
+    ) -> Result<Vec<Record>, IoError> {
+        self.statement();
+        bounded(async {
+            self.client
+                .query(sql, params)
+                .await?
+                .iter()
+                .map(|r| Ok(Record::parse_line(r.get(0))?))
+                .collect()
+        })
+        .await
+    }
+
     /// Every snapshot record in the journal, newest first (spec 1 Records 6).
     ///
     /// # Errors
@@ -545,6 +644,46 @@ async fn build(client: &impl GenericClient, first: u64, last: u64) -> Result<Seg
     }
     Ok(Segment::cut(&records)?)
 }
+
+const KIND_PAGE: &str = "SELECT line FROM journal WHERE kind = $1 AND seq > $2 AND seq <= $3 \
+                         ORDER BY seq LIMIT $4";
+const NEWEST_OF_KIND: &str = "SELECT line FROM journal WHERE kind = $1 AND seq > $2 \
+                              AND seq <= $3 ORDER BY seq DESC LIMIT 1";
+const OLDEST_OF_KIND: &str = "SELECT line FROM journal WHERE kind = $1 AND seq > $2 \
+                              AND seq <= $3 ORDER BY seq LIMIT 1";
+const NEWEST_BALANCE: &str = "SELECT line FROM journal WHERE kind = 'balance' \
+                              AND (line::jsonb ->> 'account') = $1 \
+                              AND (line::jsonb -> 'body' ->> 'asset') = $2 AND seq <= $3 \
+                              ORDER BY seq DESC LIMIT 1";
+
+/// Every read a restore makes beyond the replay, as (name, SQL, sample arguments, the index it
+/// ranges over), so a test can check each has an index path.
+pub const RESTORE_READS: [(&str, &str, &str, &str); 4] = [
+    (
+        "kind_page",
+        KIND_PAGE,
+        "'seal', 0, 100, 1000",
+        "journal_kind_seq",
+    ),
+    (
+        "newest_of_kind",
+        NEWEST_OF_KIND,
+        "'seal', 0, 100",
+        "journal_kind_seq",
+    ),
+    (
+        "oldest_of_kind",
+        OLDEST_OF_KIND,
+        "'seal', 0, 100",
+        "journal_kind_seq",
+    ),
+    (
+        "newest_balance",
+        NEWEST_BALANCE,
+        "'00000000000000000000000000000001', 'BTC', 100",
+        "journal_balance_account_asset_seq",
+    ),
+];
 
 fn seq_param(seq: u64) -> Result<i64, IoError> {
     i64::try_from(seq).map_err(|_e| IoError::invalid("a sequence number above i64::MAX"))

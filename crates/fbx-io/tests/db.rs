@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 use fbx_core::AccountId;
 use fbx_io::{JournalDb, install};
 use fbx_journal::{
-    Body, Chain, Custody, Generation, OperatorKey, Rail, Record, RecordFormat, Segment, UtcMicros,
+    Asset, Body, Chain, Custody, CustodyBalance, Generation, OperatorKey, Rail, Record,
+    RecordFormat, Segment, UtcMicros,
 };
 use fbx_test_db::Dropped;
 use rand::Rng;
@@ -1364,4 +1365,209 @@ async fn the_database_lists_every_generation_it_holds() {
         std::collections::BTreeSet::from([G1]),
         "only the generations at or before the position"
     );
+}
+
+fn balance(asset: Asset, available: i128) -> Body {
+    Body::CustodyBalance(CustodyBalance {
+        asset,
+        available,
+        held: 0,
+        reserved: 0,
+        book: false,
+    })
+}
+
+/// A format-2 journal of 2,500 clock samples, then balances of two accounts in BTC and USDT,
+/// interleaved, each sample's `error_ns` its sequence number.
+async fn restore_journal(db: &Db) -> (JournalDb, Vec<Record>) {
+    let (mut chain, launch) =
+        Chain::launch_format_2(G1, UtcMicros::new(T0), 2, custody()).expect("launch");
+    let mut all = vec![launch];
+    for i in 1..2_500_u64 {
+        all.push(
+            chain
+                .append(
+                    UtcMicros::new(T0 + i),
+                    None,
+                    Body::ClockSample {
+                        offset_ns: 0,
+                        error_ns: i + 1,
+                    },
+                )
+                .expect("a sample"),
+        );
+    }
+    for (account, asset, available) in [
+        (1_u128, Asset::Btc, 10),
+        (2, Asset::Btc, 20),
+        (1, Asset::Usdt, 30),
+        (1, Asset::Btc, 11),
+        (2, Asset::Usdt, 40),
+    ] {
+        all.push(
+            chain
+                .append(
+                    UtcMicros::new(T0 + 3_000),
+                    Some(AccountId::new(account)),
+                    balance(asset, available),
+                )
+                .expect("a balance"),
+        );
+    }
+    let mut w = writer(db, "w", SHORT).await;
+    for chunk in all.chunks(500) {
+        w.append(chunk).await.expect("appended");
+    }
+    (w, all)
+}
+
+fn seqs(records: &[Record]) -> Vec<u64> {
+    records.iter().map(|r| r.position.seq()).collect()
+}
+
+#[tokio::test]
+async fn a_restore_reads_a_kind_in_pages_of_at_most_a_chunk_within_its_bounds() {
+    let db = fresh().await;
+    let (w, _) = restore_journal(&db).await;
+    let first = w.kind_page("clock_sample", 0, 2_400).await.expect("a page");
+    assert_eq!(
+        seqs(&first),
+        (2..=1_001).collect::<Vec<_>>(),
+        "at most 1,000, by seq"
+    );
+    let second = w
+        .kind_page("clock_sample", 1_001, 2_400)
+        .await
+        .expect("a page");
+    assert_eq!(seqs(&second), (1_002..=2_001).collect::<Vec<_>>());
+    let last = w
+        .kind_page("clock_sample", 2_001, 2_400)
+        .await
+        .expect("a page");
+    assert_eq!(
+        seqs(&last),
+        (2_002..=2_400).collect::<Vec<_>>(),
+        "never past the bound"
+    );
+    assert!(
+        w.kind_page("clock_sample", 2_400, 2_400)
+            .await
+            .expect("a page")
+            .is_empty()
+    );
+    assert!(
+        w.kind_page("seal", 0, 2_505)
+            .await
+            .expect("a page")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn a_restore_reads_the_newest_and_oldest_of_a_kind_between_two_positions() {
+    let db = fresh().await;
+    let (w, _) = restore_journal(&db).await;
+    let newest = w
+        .newest_of_kind("clock_sample", 10, 1_500)
+        .await
+        .expect("read")
+        .expect("one");
+    assert_eq!(
+        newest.position.seq(),
+        1_500,
+        "at the upper bound, inclusive"
+    );
+    let oldest = w
+        .oldest_of_kind("clock_sample", 10, 1_500)
+        .await
+        .expect("read")
+        .expect("one");
+    assert_eq!(
+        oldest.position.seq(),
+        11,
+        "after the lower bound, exclusive"
+    );
+    assert!(
+        w.newest_of_kind("clock_sample", 2_500, 2_505)
+            .await
+            .expect("read")
+            .is_none(),
+        "none of the kind in range"
+    );
+    assert!(
+        w.oldest_of_kind("seal", 0, 2_505)
+            .await
+            .expect("read")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn a_restore_reads_an_accounts_newest_balance_in_one_asset_up_to_a_position() {
+    let db = fresh().await;
+    let (w, all) = restore_journal(&db).await;
+    let at = |n: usize| all[n].position.seq();
+    let one = AccountId::new(1);
+    let newest = w
+        .newest_balance(one, "BTC", at(2_504))
+        .await
+        .expect("read")
+        .expect("one");
+    assert_eq!(
+        newest.body,
+        balance(Asset::Btc, 11),
+        "the newest, not the USDT after it"
+    );
+    let earlier = w
+        .newest_balance(one, "BTC", at(2_502))
+        .await
+        .expect("read")
+        .expect("one");
+    assert_eq!(
+        earlier.body,
+        balance(Asset::Btc, 10),
+        "up to the position only"
+    );
+    assert!(
+        w.newest_balance(AccountId::new(3), "BTC", at(2_504))
+            .await
+            .expect("read")
+            .is_none()
+    );
+    assert!(
+        w.newest_balance(AccountId::new(2), "USDT", at(2_503))
+            .await
+            .expect("read")
+            .is_none(),
+        "before its first USDT balance"
+    );
+}
+
+#[tokio::test]
+async fn every_restore_read_has_an_index_path() {
+    let db = fresh().await;
+    let (_w, _) = restore_journal(&db).await;
+    let admin = connect(&db.admin_url).await;
+    admin
+        .batch_execute("SET enable_seqscan = off; ANALYZE journal")
+        .await
+        .expect("planner settings");
+    for (n, (name, sql, args, index)) in fbx_io::RESTORE_READS.iter().enumerate() {
+        admin
+            .batch_execute(&format!("PREPARE restore_read_{n} AS {sql}"))
+            .await
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let plan: String = admin
+            .query(&format!("EXPLAIN EXECUTE restore_read_{n}({args})"), &[])
+            .await
+            .unwrap_or_else(|e| panic!("{name}: {e}"))
+            .iter()
+            .map(|r| r.get::<_, String>(0))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            plan.contains(index) && !plan.contains("Seq Scan"),
+            "{name} has no path through {index}:\n{plan}"
+        );
+    }
 }

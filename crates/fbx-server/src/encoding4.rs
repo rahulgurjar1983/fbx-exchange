@@ -16,7 +16,7 @@ mod state;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use state::state;
+pub(crate) use state::{parts, state};
 
 /// The encoding's number in `snapshot.format`.
 pub(crate) const FORMAT: u32 = 4;
@@ -164,7 +164,7 @@ fn len_head(major: u8, n: usize) -> Enc {
     head(major, u128::try_from(n).map_err(|e| e.to_string())?)
 }
 
-fn int(v: &Value) -> Option<i128> {
+pub(crate) fn int(v: &Value) -> Option<i128> {
     match v {
         Value::Int(n) => Some(*n),
         _ => None,
@@ -253,7 +253,7 @@ fn null_or(v: &Value, enc: impl FnOnce(&Value) -> Enc) -> Enc {
     }
 }
 
-fn items(v: &Value) -> Option<&Vec<Value>> {
+pub(crate) fn items(v: &Value) -> Option<&Vec<Value>> {
     match v {
         Value::Array(items) => Some(items),
         _ => None,
@@ -292,7 +292,7 @@ fn cmap(v: &Value, fields: &[Field<'_>], what: &str) -> Enc {
     Ok(out)
 }
 
-fn get<'a>(v: &'a Value, key: &str) -> &'a Value {
+pub(crate) fn get<'a>(v: &'a Value, key: &str) -> &'a Value {
     match v {
         Value::Map(map) => map.get(key).unwrap_or(&Value::Null),
         _ => &Value::Null,
@@ -899,7 +899,7 @@ fn nonzero_signed(v: &Value, what: &str) -> Enc {
     Ok(encoded)
 }
 
-fn signed_value(v: &Value) -> i128 {
+pub(crate) fn signed_value(v: &Value) -> i128 {
     match items(v).map(Vec::as_slice) {
         Some([Value::Bool(true), Value::Int(n)]) => n.saturating_neg(),
         Some([_, Value::Int(n)]) => *n,
@@ -942,7 +942,7 @@ fn is_network(s: &str) -> bool {
 
 /// The identity a disposition's key names, held to section 4's grammar; its key must be the
 /// identity's canonical JSON.
-fn identity_of(v: &Value) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+pub(crate) fn identity_of(v: &Value) -> Result<serde_json::Map<String, serde_json::Value>, String> {
     let Value::Text(s) = v else {
         return Err(format!("identity: {} is not text", repr(v)));
     };
@@ -1054,7 +1054,7 @@ fn ledger_id(role: &str, asset: &str) -> String {
 }
 
 /// The role and asset of a ledger id, or `None` for any other account.
-fn ledger_of(id: &str) -> Option<(&'static str, &'static str)> {
+pub(crate) fn ledger_of(id: &str) -> Option<(&'static str, &'static str)> {
     ["01", "02"].into_iter().find_map(|role| {
         ASSET_IDS
             .iter()
@@ -1519,18 +1519,18 @@ fn snapshot(v: &Value) -> Enc {
     )
 }
 
-fn list(v: &Value) -> &[Value] {
+pub(crate) fn list(v: &Value) -> &[Value] {
     items(v).map_or(&[], Vec::as_slice)
 }
 
-fn text_str(v: &Value) -> &str {
+pub(crate) fn text_str(v: &Value) -> &str {
     match v {
         Value::Text(s) => s,
         _ => "",
     }
 }
 
-fn number(v: &Value) -> i128 {
+pub(crate) fn number(v: &Value) -> i128 {
     int(v).unwrap_or(0)
 }
 
@@ -1701,14 +1701,14 @@ fn hard_maximum(asset: &str) -> i128 {
     }
 }
 
-fn pair(entry: &Value) -> (&[Value], &Value) {
+pub(crate) fn pair(entry: &Value) -> (&[Value], &Value) {
     match list(entry).split_last() {
         Some((value, keys)) => (keys, value),
         None => (&[], &Value::Null),
     }
 }
 
-fn key_text(entry: &Value, i: usize) -> &str {
+pub(crate) fn key_text(entry: &Value, i: usize) -> &str {
     text_str(pair(entry).0.get(i).unwrap_or(&Value::Null))
 }
 

@@ -9,7 +9,7 @@ use fbx_journal::{
     Generation, Identity, OperatorKey, OperatorSignature, Rail, RailHeight, UtcMicros,
 };
 
-use super::{Value, decode, encode_state, state};
+use super::{Value, decode, encode_state, parts, state};
 use crate::book::{Book, Tx};
 use crate::ledgers::ChainReading;
 use crate::writer::Request;
@@ -672,4 +672,26 @@ fn a_books_state_carries_its_broadcasts_in_order_an_adjustment_since_and_its_fir
         &crate::encoding4::build::position(outcome)
     );
     assert_eq!(field(field(&written, "confirmed"), "last"), &Value::Null);
+}
+
+#[test]
+fn every_valid_oracle_state_restores_to_a_book_that_gives_it_back() {
+    let mut restored = 0;
+    for case in oracle_cases() {
+        if field(&case, "taken") != &Value::Bool(true) {
+            continue;
+        }
+        let Value::Text(name) = field(&case, "name") else {
+            panic!("a taken case has no name")
+        };
+        let given = field(&case, "state");
+        let (head, book) = parts(given).unwrap_or_else(|e| panic!("{name}: restore: {e}"));
+        assert_eq!(
+            &state(head, &book).unwrap_or_else(|e| panic!("{name}: state: {e}")),
+            given,
+            "{name}: the book restored from it gives it back"
+        );
+        restored += 1;
+    }
+    assert!(restored > 10, "only {restored} restored");
 }

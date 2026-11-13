@@ -360,8 +360,8 @@ graph LR
   c0 -.->|tests| c3
   c0 -.->|tests| c6
   c3 --> c1
+  c3 --> c2
   c3 --> c4
-  c3 -.->|tests| c2
   c3 -.->|tests| c6
   c4 --> c2
   c5 --> c1

@@ -20,7 +20,7 @@ use fbx_journal::{
     SuspenseReason, UtcMicros, ledger_id, walk,
 };
 use fbx_server::{
-    AddressAsk, AttemptView, ChainReading, Cut, Disposed, Landing, Request, Resume,
+    AddressAsk, AttemptView, ChainReading, Cut, Disposed, Landing, Markets, Request, Resume,
     SNAPSHOT_FORMAT, Watch, WithdrawalState, Writer, WriterError,
 };
 use fbx_test_db::Dropped;
@@ -9206,4 +9206,803 @@ async fn an_ff_account_opened_under_format_1_answers_account_exists_after_the_up
     );
     handle(&mut writer, Request::OpenAccount(B)).await;
     assert!(writer.engine().has_account(B), "the writer runs on");
+}
+
+/// What a custody history before a snapshot left to repeat.
+struct History {
+    w1: u64,
+    w2: u64,
+    w3: u64,
+    again: Identity,
+    removed: Identity,
+    cut: Position,
+    covers: Position,
+}
+
+/// A BTC history: a completion reopened, a paid-twice record, a failure, holds, a debt, an older
+/// occurrence removed and credited again, a shortage pausing BTC, a cursor and an outstanding
+/// cut; then an encoding-4 snapshot and a cursor after it.
+async fn custody_history(w: &World) -> (Writer, History) {
+    history_to(w, true).await
+}
+
+/// [`custody_history`], or with `snapshot` false the same records with no snapshot after them,
+/// `covers` the head.
+async fn history_to(w: &World, snapshot: bool) -> (Writer, History) {
+    let mut writer = funded_writer(w, 200_000).await;
+    let at = T0 + 3_000;
+    let w1 = withdraw(&mut writer, A, 30_000, 1, at)
+        .await
+        .expect("w1")
+        .seq();
+    prepare(&mut writer, attempt(w1, 1, AttemptKind::Send, 1))
+        .await
+        .expect("w1 send");
+    send(&mut writer, w1, 1, 1).await.expect("w1 sent");
+    complete(&mut writer, w1, 1, 1, 210)
+        .await
+        .expect("w1 completed");
+    reopen(&mut writer, w1, 1, 1).await.expect("w1 reopened");
+    let w2 = withdraw(&mut writer, A, 30_000, 2, at)
+        .await
+        .expect("w2")
+        .seq();
+    prepare(&mut writer, attempt(w2, 1, AttemptKind::Send, 2))
+        .await
+        .expect("w2 send");
+    send(&mut writer, w2, 1, 2).await.expect("w2 sent");
+    prepare(&mut writer, attempt(w2, 2, AttemptKind::Bump, 3))
+        .await
+        .expect("w2 bump");
+    send(&mut writer, w2, 2, 3).await.expect("w2 bump sent");
+    complete(&mut writer, w2, 1, 2, 211)
+        .await
+        .expect("w2 completed");
+    pay_twice(&mut writer, w2, 2, 3, 212)
+        .await
+        .expect("w2 paid twice");
+    let w3 = withdraw(&mut writer, A, 30_000, 3, at)
+        .await
+        .expect("w3")
+        .seq();
+    prepare(&mut writer, attempt(w3, 1, AttemptKind::Send, 4))
+        .await
+        .expect("w3 send");
+    send(&mut writer, w3, 1, 4).await.expect("w3 sent");
+    prepare(&mut writer, attempt(w3, 2, AttemptKind::Cancel, 5))
+        .await
+        .expect("w3 cancel");
+    fail(&mut writer, w3, proof(&[1], 5, 213), 1_410)
+        .await
+        .expect("w3 failed");
+    withdraw(&mut writer, A, 10_000, 4, at)
+        .await
+        .expect("a hold");
+    let again = btc(ADDRESS_A, 20_000, 11);
+    credit(&mut writer, BTC_RAIL, again.clone(), block(214))
+        .await
+        .expect("occurrence 1");
+    remove(&mut writer, &again, 1)
+        .await
+        .expect("occurrence 1 removed");
+    credit(&mut writer, BTC_RAIL, again.clone(), block(215))
+        .await
+        .expect("occurrence 2");
+    let removed = btc(ADDRESS_A, 50_000, 9);
+    credit(&mut writer, BTC_RAIL, removed.clone(), block(216))
+        .await
+        .expect("a deposit");
+    withdraw(&mut writer, A, 150_000, 5, at)
+        .await
+        .expect("a hold taking it");
+    remove(&mut writer, &removed, 1)
+        .await
+        .expect("removed into debt");
+    reconciled(&mut writer, 0).await;
+    cursor(&mut writer, BTC_RAIL, block(240))
+        .await
+        .expect("a cursor");
+    let cut = writer.cut(Asset::Btc).expect("an outstanding cut").at;
+    let covers = if snapshot {
+        let covers = writer
+            .snapshot(UtcMicros::new(NOW))
+            .await
+            .expect("an encoding-4 snapshot");
+        cursor(&mut writer, BTC_RAIL, block(250))
+            .await
+            .expect("a cursor after it");
+        covers
+    } else {
+        head(&writer).await
+    };
+    (
+        writer,
+        History {
+            w1,
+            w2,
+            w3,
+            again,
+            removed,
+            cut,
+            covers,
+        },
+    )
+}
+
+/// What a writer answers about the history: its watch and withdrawals, and every repeat.
+async fn answers(writer: &mut Writer, h: &History) -> Vec<String> {
+    let now = UtcMicros::new(NOW);
+    let mut out = vec![
+        format!("{:?}", writer.watch(BTC_RAIL)),
+        format!("{:?}", writer.withdrawals(BTC_RAIL)),
+    ];
+    let mut add = |what: &str, r: Result<Position, WriterError>| {
+        out.push(format!("{what}: {r:?}"));
+    };
+    add(
+        "address",
+        writer.address(A, BTC_RAIL, ADDRESS_A.to_owned(), now).await,
+    );
+    add(
+        "credit",
+        credit(writer, BTC_RAIL, btc(ADDRESS_A, 200_000, 1), block(201)).await,
+    );
+    add(
+        "credit, latest occurrence",
+        credit(writer, BTC_RAIL, h.again.clone(), block(215)).await,
+    );
+    add(
+        "removal of an older occurrence",
+        remove(writer, &h.again, 1).await,
+    );
+    add("removal into debt", remove(writer, &h.removed, 1).await);
+    add("request", withdraw(writer, A, 30_000, 1, T0 + 3_000).await);
+    add(
+        "prepared",
+        prepare(writer, attempt(h.w2, 2, AttemptKind::Bump, 3)).await,
+    );
+    add("sent", send(writer, h.w2, 2, 3).await);
+    add("reopened", reopen(writer, h.w1, 1, 1).await);
+    add("completed", complete(writer, h.w2, 1, 2, 211).await);
+    add(
+        "a cancel attempt prepared",
+        prepare(writer, attempt(h.w3, 2, AttemptKind::Cancel, 5)).await,
+    );
+    add("paid twice", pay_twice(writer, h.w2, 2, 3, 212).await);
+    add(
+        "failed",
+        fail(writer, h.w3, proof(&[1], 5, 213), 1_410).await,
+    );
+    add(
+        "cursor before the last",
+        cursor(writer, BTC_RAIL, block(240)).await,
+    );
+    add("cursor", cursor(writer, BTC_RAIL, block(250)).await);
+    add(
+        "the cut before the snapshot",
+        reconcile(writer, Asset::Btc, h.cut, reading(0, vec![])).await,
+    );
+    add(
+        "a credit while paused",
+        credit(writer, BTC_RAIL, btc(ADDRESS_A, 20_000, 12), block(260)).await,
+    );
+    out
+}
+
+#[tokio::test]
+async fn a_writer_restored_from_encoding_4_answers_as_a_writer_replayed_from_the_launch() {
+    let w = world().await;
+    let (writer, h) = custody_history(&w).await;
+    let count = writer.records().await.expect("records").len();
+    drop(writer);
+    tokio::time::sleep(PAST_LEASE).await;
+    let mut restored = w
+        .start_format_2_with("b", signed_custody(deposit_rails()))
+        .await
+        .expect("a restore from encoding 4");
+    assert_eq!(
+        restored.restored_from(),
+        Some(h.covers),
+        "it used the encoding-4 snapshot"
+    );
+    assert!(
+        restored.passed_over().is_empty(),
+        "{:?}",
+        restored.passed_over()
+    );
+    let from_snapshot = answers(&mut restored, &h).await;
+    assert_eq!(
+        restored.records().await.expect("records").len(),
+        count,
+        "answers write nothing"
+    );
+    drop(restored);
+    tokio::time::sleep(PAST_LEASE).await;
+    let db = JournalDb::connect(&w.writer_url, "c", LEASE)
+        .await
+        .expect("the lease is free");
+    let mut replayed = Writer::start_from_launch(
+        db,
+        w.store.clone(),
+        G2,
+        UtcMicros::new(T0 + 100_000_000),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("a replay from the launch");
+    let from_launch = answers(&mut replayed, &h).await;
+    for repeat in [
+        "address",
+        "credit",
+        "removal of an older occurrence",
+        "removal into debt",
+        "credit, latest occurrence",
+        "request",
+        "prepared",
+        "sent",
+        "reopened",
+        "completed",
+        "a cancel attempt prepared",
+        "paid twice",
+        "failed",
+    ] {
+        let answer = from_snapshot
+            .iter()
+            .find(|a| a.starts_with(&format!("{repeat}: ")))
+            .unwrap_or_else(|| panic!("{repeat}: answered"));
+        assert!(
+            answer.starts_with(&format!("{repeat}: Ok(")),
+            "a repeat answers its first record: {answer}"
+        );
+    }
+    for (restored, replayed) in from_snapshot.iter().zip(&from_launch) {
+        assert_eq!(
+            restored, replayed,
+            "the restored writer answers as the replayed one"
+        );
+    }
+    assert_eq!(from_snapshot.len(), from_launch.len());
+}
+
+impl World {
+    /// Puts `bytes` as a snapshot object at the head of a format-2 journal and appends a
+    /// `snapshot` record naming them in encoding 4.
+    async fn forge_snapshot_4(&self, bytes: &[u8]) -> Position {
+        let mut db = JournalDb::connect(&self.writer_url, "forger", LEASE)
+            .await
+            .expect("the lease is free");
+        let mut chain = Chain::resume(
+            db.tail().await.expect("tail").expect("a journal"),
+            RecordFormat::Two,
+        );
+        let head = chain.head().position;
+        self.store.put_snapshot(head, bytes).await.expect("put");
+        let record = chain
+            .append(
+                UtcMicros::new(NOW),
+                None,
+                Body::Snapshot {
+                    covers: head,
+                    digest: digest(bytes),
+                    format: 4,
+                },
+            )
+            .expect("a chained record");
+        db.append(&[record])
+            .await
+            .expect("the database takes any chained record");
+        head
+    }
+}
+
+fn signed_entry(negative: bool, magnitude: u64) -> ciborium::Value {
+    ciborium::Value::Array(vec![ciborium::Value::Bool(negative), int(magnitude)])
+}
+
+fn magnitude(v: &ciborium::Value) -> u64 {
+    let ciborium::Value::Array(pair) = v else {
+        panic!("a signed amount")
+    };
+    u64::try_from(pair[1].as_integer().expect("an integer")).expect("a u64")
+}
+
+type Plant = fn(&mut ciborium::Value);
+
+/// Changes to an encoding-4 object of [`custody_history`], each with the reason a restore
+/// passes it over for; the first changes nothing and is taken. A journal naming a changed object
+/// cannot start: the replay that follows refuses the snapshot record, and the error names the
+/// object passed over and why.
+/// A debt for account 3, which the engine does not hold, with B's BTC raised by the same amount,
+/// so the equation still holds.
+fn debt_for_an_absent_account(v: &mut ciborium::Value) {
+    let ciborium::Value::Array(debts) = field(field(v, "custody"), "debt") else {
+        panic!("debt")
+    };
+    let mut absent = vec![0_u8; 16];
+    absent[15] = 3;
+    debts.push(ciborium::Value::Array(vec![
+        ciborium::Value::Bytes(absent),
+        ciborium::Value::Text("BTC".to_owned()),
+        int(1_000),
+    ]));
+    let b = item(
+        item(field(field(field(v, "book"), "engine"), "accounts"), 1),
+        1,
+    );
+    let available = field(field(b, "funds"), "btc_available");
+    let now = u64::try_from(available.as_integer().expect("an integer")).expect("a u64");
+    *available = int(now + 1_000);
+}
+
+fn encoding_4_plants() -> Vec<(&'static str, Plant, &'static str)> {
+    vec![
+        ("nothing", |_| {}, ""),
+        (
+            "a cursor at another height",
+            |v| {
+                let cursor = item(item(field(field(v, "custody"), "cursors"), 0), 2);
+                *field(cursor, "height") = int(241);
+            },
+            "cursors differ",
+        ),
+        (
+            "an extra nonce",
+            |v| {
+                let ciborium::Value::Array(nonces) = field(field(v, "custody"), "nonces") else {
+                    panic!("nonces")
+                };
+                nonces.push(ciborium::Value::Bytes(vec![9; 16]));
+            },
+            "nonces differ",
+        ),
+        (
+            "BTC's house one higher, with the baseline one higher",
+            |v| {
+                let custody = field(v, "custody");
+                let house = item(item(field(custody, "ledgers"), 0), 1);
+                let fees = magnitude(house);
+                *house = signed_entry(true, fees - 1);
+                let ciborium::Value::Array(baseline) = field(custody, "baseline") else {
+                    panic!("baseline")
+                };
+                baseline.insert(
+                    0,
+                    ciborium::Value::Array(vec![ciborium::Value::Text("BTC".to_owned()), int(1)]),
+                );
+                let flow = item(item(field(custody, "flow"), 0), 1);
+                let total = u64::try_from(flow.as_integer().expect("an integer")).expect("a u64");
+                *flow = int(total + 1);
+            },
+            "House of Btc is not the journal's last balance",
+        ),
+        (
+            "market limits waiting that no limits_changed set",
+            |v| {
+                let mut next = field(v, "markets").clone();
+                *item(item(&mut next, 0), 2) = int(100);
+                *field(v, "markets_next") = next;
+            },
+            "markets or markets_next",
+        ),
+        (
+            "an outcome named unconfirmed that is not one",
+            |v| {
+                let at = field(v, "position").clone();
+                *field(field(v, "confirmed"), "unconfirmed") = at;
+            },
+            "confirmed is not",
+        ),
+        (
+            "other operators",
+            |v| {
+                *field(v, "operators") = ciborium::Value::Array(vec![
+                    ciborium::Value::Bytes(vec![1; 32]),
+                    ciborium::Value::Bytes(vec![3; 32]),
+                ]);
+            },
+            "operators are not",
+        ),
+        (
+            "BTC's day lowered",
+            |v| *item(item(field(v, "limits"), 0), 2) = int(4_000_000),
+            "limits of Btc",
+        ),
+        (
+            "a withdrawal to another address",
+            |v| {
+                let w = item(item(field(field(v, "custody"), "withdrawals"), 0), 1);
+                *field(w, "to") =
+                    ciborium::Value::Text("bcrt1qanotherwithdrawaladdressxxxxxxxxx".to_owned());
+            },
+            "withdrawals differ",
+        ),
+        (
+            "a debt for an account the engine does not hold, another's BTC raised to match",
+            debt_for_an_absent_account,
+            "hold or debt of account 00000000000000000000000000000003",
+        ),
+        (
+            "a listing of rule version 1 after a format-2 launch",
+            |v| *field(field(v, "terms"), "rule_version") = int(1),
+            "its listing's rule version",
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn a_restore_passes_over_an_encoding_4_object_the_journal_does_not_give_and_says_why() {
+    for (name, plant, reason) in encoding_4_plants() {
+        let w = world().await;
+        let twin = world().await;
+        let (writer, h) = Box::pin(history_to(&w, false)).await;
+        let (same, h_twin) = Box::pin(history_to(&twin, true)).await;
+        assert_eq!(
+            h_twin.covers, h.covers,
+            "{name}: the twin covers the same head"
+        );
+        drop(same);
+        let real = twin
+            .store
+            .snapshot(h.covers)
+            .await
+            .expect("get")
+            .expect("the twin's object");
+        let mut object = cbor(&real);
+        plant(&mut object);
+        drop(writer);
+        tokio::time::sleep(PAST_LEASE).await;
+        let covers = w.forge_snapshot_4(&cbor_bytes(&object)).await;
+        tokio::time::sleep(PAST_LEASE).await;
+        let started = w
+            .start_format_2_with("b", signed_custody(deposit_rails()))
+            .await;
+        if reason.is_empty() {
+            let restored = started.unwrap_or_else(|e| panic!("{name}: taken: {e}"));
+            assert_eq!(restored.restored_from(), Some(covers), "{name}: taken");
+            assert!(
+                restored.passed_over().is_empty(),
+                "{name}: {:?}",
+                restored.passed_over()
+            );
+        } else {
+            let Err(e) = started else {
+                panic!("{name}: a journal naming a wrong object starts")
+            };
+            assert!(e.is_replay(), "{name}: {e}");
+            assert!(
+                e.to_string().contains(reason),
+                "{name}: the start names the object passed over and why: {e}"
+            );
+        }
+    }
+}
+
+/// Takes an encoding-4 snapshot, restarts, and checks the restart used it.
+async fn snapshot_and_restore(w: &World, mut writer: Writer, holder: &str) -> Writer {
+    let covers = writer
+        .snapshot(UtcMicros::new(NOW))
+        .await
+        .expect("an encoding-4 snapshot");
+    drop(writer);
+    tokio::time::sleep(PAST_LEASE).await;
+    let restored = w
+        .start_format_2_with(holder, signed_custody(deposit_rails()))
+        .await
+        .expect("a restore");
+    assert_eq!(
+        restored.restored_from(),
+        Some(covers),
+        "{holder}: restored from the snapshot"
+    );
+    restored
+}
+
+fn rules(m: &Markets) -> (u32, Option<MarketLimits>, Option<MarketLimits>) {
+    (m.rule_version, m.in_force, m.next)
+}
+
+#[tokio::test]
+async fn limits_market_limits_and_nonces_survive_encoding_4_restores_either_side_of_a_change() {
+    let w = world().await;
+    let writer = deposit_writer(&w, &[A]).await;
+    let launched = rules(&writer.markets());
+    let mut writer = Box::pin(snapshot_and_restore(&w, writer, "b")).await;
+    assert_eq!(rules(&writer.markets()), launched, "before any change");
+    change(&mut writer, &max_lots(100), 7)
+        .await
+        .expect("a change");
+    let pending = rules(&writer.markets());
+    assert!(pending.2.is_some(), "the change waits for the next batch");
+    let mut writer = Box::pin(snapshot_and_restore(&w, writer, "c")).await;
+    assert_eq!(
+        rules(&writer.markets()),
+        pending,
+        "the change still waiting"
+    );
+    refused(
+        "a reused nonce",
+        change(&mut writer, &max_lots(50), 7).await,
+    );
+    next_batch(&mut writer, 1).await;
+    let in_force = rules(&writer.markets());
+    assert_eq!(in_force.1, pending.2, "the seal put the change in force");
+    let mut writer = Box::pin(snapshot_and_restore(&w, writer, "d")).await;
+    assert_eq!(rules(&writer.markets()), in_force, "the change in force");
+    refused(
+        "a reused nonce after the change",
+        change(&mut writer, &max_lots(50), 7).await,
+    );
+    change(&mut writer, &max_lots(50), 8)
+        .await
+        .expect("a fresh nonce");
+}
+
+/// Where F comes from at a snapshot (section 6): 0 after a format-2 launch, the upgrade's
+/// `fees` before any fee-ledger balance, the newest fee-ledger balance, or one from before a
+/// recovery.
+#[derive(Clone, Copy, Debug)]
+enum FeeSource {
+    Launch,
+    Upgrade,
+    FeeLedger,
+    Recovery,
+}
+
+/// A format-2 history whose F has `source`, and the custody terms to start it again with.
+async fn fee_source_history(w: &World, source: FeeSource) -> (Writer, Custody) {
+    match source {
+        FeeSource::Launch => {
+            let mut writer = usdt_writer(w).await;
+            credit(&mut writer, USDT_RAIL, usdt(10_000_000, 1), block(201))
+                .await
+                .expect("a credit");
+            (writer, signed_custody(deposit_rails()))
+        }
+        FeeSource::Upgrade => {
+            let (first, _) = fees_charged(w).await;
+            drop(first);
+            tokio::time::sleep(PAST_LEASE).await;
+            let writer = w
+                .start_format_2_with("b", signed_custody(regtest()))
+                .await
+                .expect("the upgrade");
+            (writer, signed_custody(regtest()))
+        }
+        FeeSource::FeeLedger | FeeSource::Recovery => {
+            let mut writer = fee_writer(w).await;
+            crossing(&mut writer, 11, T0 + 180_000_000).await;
+            writer
+                .outcome(UtcMicros::new(T0 + 180_000_200), TEST_CLOCK_ERROR_NS)
+                .await
+                .expect("outcome");
+            if matches!(source, FeeSource::FeeLedger) {
+                return (writer, signed_custody(regtest()));
+            }
+            let parent = Checkpoint::new(
+                writer.head(),
+                writer
+                    .records()
+                    .await
+                    .expect("records")
+                    .last()
+                    .expect("a record")
+                    .hash()
+                    .expect("a hash"),
+            );
+            drop(writer);
+            tokio::time::sleep(PAST_LEASE).await;
+            let mut db = JournalDb::connect(&w.writer_url, "recovery", LEASE)
+                .await
+                .expect("the lease is free");
+            let (_, record) = Chain::recover(
+                G3,
+                parent,
+                RecordFormat::Two,
+                Vec::new(),
+                UtcMicros::new(T0 + 200_000_000),
+            )
+            .expect("a recovery record");
+            db.append(&[record]).await.expect("append");
+            drop(db);
+            tokio::time::sleep(PAST_LEASE).await;
+            let writer = w
+                .start_format_2_with("c", signed_custody(regtest()))
+                .await
+                .expect("the recovered journal replays");
+            (writer, signed_custody(regtest()))
+        }
+    }
+}
+
+/// Moves the first engine account's available USDT by `by` micro-USDT.
+fn first_account_usdt(v: &mut ciborium::Value, by: i128) {
+    let account = item(
+        item(field(field(field(v, "book"), "engine"), "accounts"), 0),
+        1,
+    );
+    let available = field(field(account, "funds"), "usdt_available");
+    let now = i128::from(available.as_integer().expect("an integer"));
+    *available = ciborium::Value::Integer((now + by).try_into().expect("fits"));
+}
+
+/// Raises the `asset` entry of a pairs list by `by`, adding the entry when it is absent.
+fn raise_pair(list: &mut ciborium::Value, asset: &str, by: u64) {
+    let ciborium::Value::Array(pairs) = list else {
+        panic!("pairs")
+    };
+    for p in pairs.iter_mut() {
+        if let ciborium::Value::Array(entry) = p
+            && entry[0].as_text() == Some(asset)
+        {
+            let now = u64::try_from(entry[1].as_integer().expect("an integer")).expect("a u64");
+            entry[1] = int(now + by);
+            return;
+        }
+    }
+    pairs.push(ciborium::Value::Array(vec![
+        ciborium::Value::Text(asset.to_owned()),
+        int(by),
+    ]));
+}
+
+#[tokio::test]
+async fn a_restore_checks_baseline_and_fees_on_their_own_even_when_the_equation_balances() {
+    type Plant = fn(&mut ciborium::Value);
+    let plants: [(&str, Plant, &str); 3] = [
+        ("as written", |_| {}, ""),
+        (
+            "a baseline one higher, an account's USDT one higher",
+            |v| {
+                let custody = field(v, "custody");
+                raise_pair(field(custody, "baseline"), "USDT", 1);
+                raise_pair(field(custody, "flow"), "USDT", 1);
+                first_account_usdt(v, 1);
+            },
+            "baseline of Usdt",
+        ),
+        (
+            "a fee account one higher, an account's USDT one lower",
+            |v| {
+                let fees = field(field(field(v, "book"), "engine"), "fee_account");
+                let now = u64::try_from(fees.as_integer().expect("an integer")).expect("a u64");
+                *fees = int(now + 1);
+                first_account_usdt(v, -1);
+            },
+            "fee account of Usdt",
+        ),
+    ];
+    for source in [
+        FeeSource::Launch,
+        FeeSource::Upgrade,
+        FeeSource::FeeLedger,
+        FeeSource::Recovery,
+    ] {
+        for (name, plant, reason) in plants {
+            let w = world().await;
+            let twin = world().await;
+            let (writer, custody) = Box::pin(fee_source_history(&w, source)).await;
+            let (mut same, _) = Box::pin(fee_source_history(&twin, source)).await;
+            let head = writer.head();
+            let covers = same
+                .snapshot(UtcMicros::new(NOW))
+                .await
+                .expect("the twin's snapshot");
+            assert_eq!(covers, head, "{source:?}: the twin covers the same head");
+            drop(same);
+            let real = twin
+                .store
+                .snapshot(covers)
+                .await
+                .expect("get")
+                .expect("the twin's object");
+            let mut object = cbor(&real);
+            plant(&mut object);
+            drop(writer);
+            tokio::time::sleep(PAST_LEASE).await;
+            let forged = w.forge_snapshot_4(&cbor_bytes(&object)).await;
+            tokio::time::sleep(PAST_LEASE).await;
+            let started = w.start_format_2_with("d", custody).await;
+            if reason.is_empty() {
+                let restored = started.unwrap_or_else(|e| panic!("{source:?} {name}: taken: {e}"));
+                assert_eq!(restored.restored_from(), Some(forged), "{source:?} {name}");
+            } else {
+                let Err(e) = started else {
+                    panic!("{source:?} {name}: a journal naming a wrong object starts")
+                };
+                assert!(e.is_replay(), "{source:?} {name}: {e}");
+                assert!(
+                    e.to_string().contains(reason),
+                    "{source:?} {name}: the start names why: {e}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_writer_restored_from_encoding_4_holds_no_cut_and_reconciles_a_fresh_one() {
+    let w = world().await;
+    let mut writer = funded_writer(&w, 100_000).await;
+    let old = writer.cut(Asset::Btc).expect("a cut left outstanding");
+    let covers = writer
+        .snapshot(UtcMicros::new(NOW))
+        .await
+        .expect("an encoding-4 snapshot");
+    drop(writer);
+    tokio::time::sleep(PAST_LEASE).await;
+    let mut writer = w
+        .start_format_2_with("b", signed_custody(deposit_rails()))
+        .await
+        .expect("a restore");
+    assert_eq!(
+        writer.restored_from(),
+        Some(covers),
+        "restored from encoding 4"
+    );
+    no_cut(
+        "the cut from before the snapshot",
+        reconcile(&mut writer, Asset::Btc, old.at, reading(100_000, vec![])).await,
+    );
+    let fresh = writer.cut(Asset::Btc).expect("a fresh cut");
+    assert!(
+        fresh.at.seq() >= covers.seq(),
+        "the fresh cut is at or after the snapshot"
+    );
+    reconcile(&mut writer, Asset::Btc, fresh.at, reading(100_000, vec![]))
+        .await
+        .expect("a reconciliation of the fresh cut");
+    restarted(&w, writer).await;
+}
+
+#[tokio::test]
+async fn a_restore_books_a_limits_change_so_a_credit_out_under_a_raised_cap_is_taken() {
+    let w = world().await;
+    let custody = || {
+        signed_custody(deposit_rails())
+            .with_limits(usdt_net(Some(0)))
+            .expect("limits")
+    };
+    let mut writer = w
+        .start_format_2_with("a", custody())
+        .await
+        .expect("a launch with a net of 0");
+    handle(&mut writer, Request::OpenAccount(A)).await;
+    writer.request_address(A, USDT_RAIL).expect("asked");
+    writer
+        .address(
+            A,
+            USDT_RAIL,
+            USDT_ADDRESS_A.to_owned(),
+            UtcMicros::new(T0 + 2_000),
+        )
+        .await
+        .expect("bound");
+    let held = usdt(1_000_000, 1);
+    assert_eq!(
+        arrived(&mut writer, held.clone()).await,
+        "deposit_suspense over_limit"
+    );
+    change(&mut writer, &usdt_net(Some(50_000_000)), 1)
+        .await
+        .expect("the cap raised");
+    credit_out(&mut writer, &held, 1, A)
+        .await
+        .expect("room under the raised cap");
+    let covers = writer
+        .snapshot(UtcMicros::new(NOW))
+        .await
+        .expect("an encoding-4 snapshot");
+    drop(writer);
+    tokio::time::sleep(PAST_LEASE).await;
+    let restored = w
+        .start_format_2_with("b", custody())
+        .await
+        .expect("a start");
+    assert_eq!(
+        restored.restored_from(),
+        Some(covers),
+        "taken: {:?}",
+        restored.passed_over()
+    );
+    assert_eq!(restored.engine().funds(A).usdt_available, 1_000_000);
 }

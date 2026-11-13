@@ -1,6 +1,6 @@
 use fbx_budget::{Op, Threshold};
 use fbx_io::{JournalDb, SegmentStore};
-use fbx_journal::{Body, Chain, Checkpoint, Position, Record, SNAPSHOT_FORMATS};
+use fbx_journal::{Body, Chain, Checkpoint, Position, Record, SNAPSHOT_FORMAT_2, SNAPSHOT_FORMATS};
 use sha2::{Digest, Sha256};
 
 use crate::book::Book;
@@ -8,6 +8,7 @@ use crate::encoding3;
 use crate::encoding4;
 use crate::error::WriterError;
 use crate::replay::{Lease, replay_after};
+use crate::restore4;
 
 /// The snapshot encoding this writer makes and can check (record format 1, section 8).
 pub const FORMAT: u32 = encoding3::FORMAT;
@@ -53,7 +54,7 @@ pub(crate) async fn restore(
         else {
             continue;
         };
-        if format != FORMAT {
+        if format != FORMAT && format != SNAPSHOT_FORMAT_2 {
             let why = if SNAPSHOT_FORMATS.contains(&format) {
                 format!(
                     "encoding {format} is passed over: this writer decodes only encoding {FORMAT}"
@@ -74,7 +75,7 @@ pub(crate) async fn restore(
             continue;
         }
         db.renew().await?;
-        match load(db, store, covers, named_digest).await? {
+        match load(db, store, covers, named_digest, format).await? {
             Ok(from) => {
                 return Ok(Restored {
                     from: Some(from),
@@ -95,6 +96,7 @@ async fn load(
     store: &SegmentStore,
     covers: Position,
     named: [u8; 32],
+    format: u32,
 ) -> Result<Result<(Position, Chain, Book), String>, WriterError> {
     crate::writer::check(db, Threshold::Unit).await?;
     let Some(bytes) = store.snapshot(covers).await? else {
@@ -105,8 +107,16 @@ async fn load(
     if digest(&bytes) != named {
         return Ok(Err("the object's digest is not the one named".to_owned()));
     }
-    let object = match encoding3::decode(&bytes) {
-        Ok(object) => object,
+    let restored = if format == SNAPSHOT_FORMAT_2 {
+        match encoding4::decode(&bytes) {
+            Ok(state) => restore4::restore(db, &state).await?,
+            Err(why) => Err(why),
+        }
+    } else {
+        encoding3::decode(&bytes).and_then(encoding3::Object::into_parts)
+    };
+    let (head, book) = match restored {
+        Ok(parts) => parts,
         Err(why) => return Ok(Err(why)),
     };
     crate::writer::check(db, Threshold::Unit).await?;
@@ -115,10 +125,6 @@ async fn load(
         return Ok(Err("its position is not in the journal".to_owned()));
     };
     let hash = first.hash()?;
-    let (head, book) = match object.into_parts() {
-        Ok(parts) => parts,
-        Err(why) => return Ok(Err(why)),
-    };
     if let Err(why) = placed(head, covers, hash) {
         return Ok(Err(why));
     }
