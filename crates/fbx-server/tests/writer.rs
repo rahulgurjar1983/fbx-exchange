@@ -10124,3 +10124,128 @@ async fn while_the_clock_is_untrusted_no_segment_is_defined_after_an_outcome_unt
         "archiving went on once confirmed"
     );
 }
+
+/// [`settled_writer`] with O1's segment archived and confirmed, then a second outcome O2 settled
+/// and not yet archived.
+async fn confirmed_then_settled(w: &World) -> Writer {
+    let mut writer = settled_writer(w, 300_000).await;
+    writer.archive().await.expect("O1 archived and confirmed");
+    crossing(&mut writer, 12, T0 + 240_000_000).await;
+    writer
+        .outcome(UtcMicros::new(T0 + 240_000_200), TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("O2");
+    writer
+}
+
+#[tokio::test]
+async fn a_journal_with_confirmations_restarts_and_the_next_segment_is_confirmed_after_it() {
+    let w = world().await;
+    let writer = confirmed_then_settled(&w).await;
+    drop(writer);
+    tokio::time::sleep(PAST_LEASE).await;
+    let mut again = w
+        .start_format_2_with("c", signed_custody(regtest()))
+        .await
+        .expect("a journal holding a confirmation replays");
+    again.set_stamp(|| Some((UtcMicros::new(T0 + 300_000_000), 300_000)));
+    again.archive().await.expect("O2 archived and confirmed");
+    let records = again.records().await.expect("records");
+    let found = confirmations(&records);
+    assert_eq!(found.len(), 2, "{found:?}");
+    let o2 = newest_outcome(&records);
+    assert!(found[1].0.first() <= o2.seq() && o2.seq() <= found[1].1.seq());
+    assert!(
+        found[1].0.first() > found[0].1.seq(),
+        "after the first confirmed segment"
+    );
+    drop(again);
+    tokio::time::sleep(PAST_LEASE).await;
+    w.start_format_2_with("d", signed_custody(regtest()))
+        .await
+        .expect("two confirmations replay");
+}
+
+#[tokio::test]
+async fn replay_refuses_a_segment_confirmed_that_breaks_section_4() {
+    type Forge = fn(&[Record]) -> (SegmentKey, Position);
+    let cases: [(&str, Forge); 8] = [
+        ("the next segment, as written", |r| {
+            let (_, _, _, c1) = confirmations(r)[0];
+            let head = r.last().expect("a record").position;
+            (SegmentKey::new(head.generation(), c1.seq() + 1), head)
+        }),
+        ("last in another generation", |r| {
+            let (_, _, _, c1) = confirmations(r)[0];
+            let head = r.last().expect("a record").position;
+            (
+                SegmentKey::new(head.generation(), c1.seq() + 1),
+                Position::new(G3, head.seq()),
+            )
+        }),
+        ("last before the key's first", |r| {
+            let (_, _, _, c1) = confirmations(r)[0];
+            let head = r.last().expect("a record").position;
+            (
+                SegmentKey::new(head.generation(), head.seq()),
+                Position::new(head.generation(), c1.seq() + 1),
+            )
+        }),
+        ("a range reaching the confirmation itself", |r| {
+            let (_, _, _, c1) = confirmations(r)[0];
+            let head = r.last().expect("a record").position;
+            (
+                SegmentKey::new(head.generation(), c1.seq() + 1),
+                Position::new(head.generation(), head.seq() + 1),
+            )
+        }),
+        ("a range holding no outcome", |r| {
+            let o2 = newest_outcome(r);
+            let head = r.last().expect("a record").position;
+            (SegmentKey::new(head.generation(), o2.seq() + 1), head)
+        }),
+        ("a range overlapping the previous confirmed segment", |r| {
+            let (key, _, _, _) = confirmations(r)[0];
+            let head = r.last().expect("a record").position;
+            (SegmentKey::new(head.generation(), key.first()), head)
+        }),
+        ("a range in the format-1 generation", |r| {
+            let first = r.first().expect("a record").position;
+            (SegmentKey::new(first.generation(), first.seq()), first)
+        }),
+        ("a second confirmation of the confirmed key", |r| {
+            let (key, last, _, _) = confirmations(r)[0];
+            (key, last)
+        }),
+    ];
+    for (name, forge) in cases {
+        let w = world().await;
+        let writer = confirmed_then_settled(&w).await;
+        let records = writer.records().await.expect("records");
+        let (segment, last) = forge(&records);
+        drop(writer);
+        tokio::time::sleep(PAST_LEASE).await;
+        w.forge_in(
+            RecordFormat::Two,
+            vec![(
+                None,
+                Body::SegmentConfirmed {
+                    segment,
+                    last,
+                    clock_error_ns: 300_000,
+                },
+            )],
+        )
+        .await;
+        tokio::time::sleep(PAST_LEASE).await;
+        let started = w.start_format_2_with("c", signed_custody(regtest())).await;
+        if name.ends_with("as written") {
+            started.unwrap_or_else(|e| panic!("{name}: taken: {e}"));
+        } else {
+            let Err(e) = started else {
+                panic!("{name}: replay takes it")
+            };
+            assert!(e.is_replay(), "{name}: {e}");
+        }
+    }
+}
