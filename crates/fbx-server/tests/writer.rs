@@ -9207,3 +9207,219 @@ async fn an_ff_account_opened_under_format_1_answers_account_exists_after_the_up
     handle(&mut writer, Request::OpenAccount(B)).await;
     assert!(writer.engine().has_account(B), "the writer runs on");
 }
+
+/// What a custody history before a snapshot left to repeat.
+struct History {
+    w1: u64,
+    w2: u64,
+    w3: u64,
+    again: Identity,
+    removed: Identity,
+    cut: Position,
+    covers: Position,
+}
+
+/// A BTC history: a completion reopened, a paid-twice record, a failure, holds, a debt, an older
+/// occurrence removed and credited again, a shortage pausing BTC, a cursor and an outstanding
+/// cut; then an encoding-4 snapshot and a cursor after it.
+async fn custody_history(w: &World) -> (Writer, History) {
+    let mut writer = funded_writer(w, 200_000).await;
+    let at = T0 + 3_000;
+    let w1 = withdraw(&mut writer, A, 30_000, 1, at)
+        .await
+        .expect("w1")
+        .seq();
+    prepare(&mut writer, attempt(w1, 1, AttemptKind::Send, 1))
+        .await
+        .expect("w1 send");
+    send(&mut writer, w1, 1, 1).await.expect("w1 sent");
+    complete(&mut writer, w1, 1, 1, 210)
+        .await
+        .expect("w1 completed");
+    reopen(&mut writer, w1, 1, 1).await.expect("w1 reopened");
+    let w2 = withdraw(&mut writer, A, 30_000, 2, at)
+        .await
+        .expect("w2")
+        .seq();
+    prepare(&mut writer, attempt(w2, 1, AttemptKind::Send, 2))
+        .await
+        .expect("w2 send");
+    send(&mut writer, w2, 1, 2).await.expect("w2 sent");
+    prepare(&mut writer, attempt(w2, 2, AttemptKind::Bump, 3))
+        .await
+        .expect("w2 bump");
+    send(&mut writer, w2, 2, 3).await.expect("w2 bump sent");
+    complete(&mut writer, w2, 1, 2, 211)
+        .await
+        .expect("w2 completed");
+    pay_twice(&mut writer, w2, 2, 3, 212)
+        .await
+        .expect("w2 paid twice");
+    let w3 = withdraw(&mut writer, A, 30_000, 3, at)
+        .await
+        .expect("w3")
+        .seq();
+    prepare(&mut writer, attempt(w3, 1, AttemptKind::Send, 4))
+        .await
+        .expect("w3 send");
+    send(&mut writer, w3, 1, 4).await.expect("w3 sent");
+    prepare(&mut writer, attempt(w3, 2, AttemptKind::Cancel, 5))
+        .await
+        .expect("w3 cancel");
+    fail(&mut writer, w3, proof(&[1], 5, 213), 1_410)
+        .await
+        .expect("w3 failed");
+    withdraw(&mut writer, A, 10_000, 4, at)
+        .await
+        .expect("a hold");
+    let again = btc(ADDRESS_A, 20_000, 11);
+    credit(&mut writer, BTC_RAIL, again.clone(), block(214))
+        .await
+        .expect("occurrence 1");
+    remove(&mut writer, &again, 1)
+        .await
+        .expect("occurrence 1 removed");
+    credit(&mut writer, BTC_RAIL, again.clone(), block(215))
+        .await
+        .expect("occurrence 2");
+    let removed = btc(ADDRESS_A, 50_000, 9);
+    credit(&mut writer, BTC_RAIL, removed.clone(), block(216))
+        .await
+        .expect("a deposit");
+    withdraw(&mut writer, A, 150_000, 5, at)
+        .await
+        .expect("a hold taking it");
+    remove(&mut writer, &removed, 1)
+        .await
+        .expect("removed into debt");
+    reconciled(&mut writer, 0).await;
+    cursor(&mut writer, BTC_RAIL, block(240))
+        .await
+        .expect("a cursor");
+    let cut = writer.cut(Asset::Btc).expect("an outstanding cut").at;
+    let covers = writer
+        .snapshot(UtcMicros::new(NOW))
+        .await
+        .expect("an encoding-4 snapshot");
+    cursor(&mut writer, BTC_RAIL, block(250))
+        .await
+        .expect("a cursor after it");
+    (
+        writer,
+        History {
+            w1,
+            w2,
+            w3,
+            again,
+            removed,
+            cut,
+            covers,
+        },
+    )
+}
+
+/// What a writer answers about the history: its watch and withdrawals, and every repeat.
+async fn answers(writer: &mut Writer, h: &History) -> Vec<String> {
+    let now = UtcMicros::new(NOW);
+    let mut out = vec![
+        format!("{:?}", writer.watch(BTC_RAIL)),
+        format!("{:?}", writer.withdrawals(BTC_RAIL)),
+    ];
+    let mut add = |what: &str, r: Result<Position, WriterError>| {
+        out.push(format!("{what}: {r:?}"));
+    };
+    add(
+        "address",
+        writer.address(A, BTC_RAIL, ADDRESS_A.to_owned(), now).await,
+    );
+    add(
+        "credit",
+        credit(writer, BTC_RAIL, btc(ADDRESS_A, 200_000, 1), block(201)).await,
+    );
+    add(
+        "credit, latest occurrence",
+        credit(writer, BTC_RAIL, h.again.clone(), block(215)).await,
+    );
+    add(
+        "removal of an older occurrence",
+        remove(writer, &h.again, 1).await,
+    );
+    add("removal into debt", remove(writer, &h.removed, 1).await);
+    add("request", withdraw(writer, A, 30_000, 1, T0 + 3_000).await);
+    add(
+        "prepared",
+        prepare(writer, attempt(h.w2, 2, AttemptKind::Bump, 3)).await,
+    );
+    add("sent", send(writer, h.w2, 2, 3).await);
+    add("reopened", reopen(writer, h.w1, 1, 1).await);
+    add("paid twice", pay_twice(writer, h.w2, 2, 3, 212).await);
+    add(
+        "failed",
+        fail(writer, h.w3, proof(&[1], 5, 213), 1_410).await,
+    );
+    add(
+        "cursor before the last",
+        cursor(writer, BTC_RAIL, block(240)).await,
+    );
+    add("cursor", cursor(writer, BTC_RAIL, block(250)).await);
+    add(
+        "the cut before the snapshot",
+        reconcile(writer, Asset::Btc, h.cut, reading(0, vec![])).await,
+    );
+    add(
+        "a credit while paused",
+        credit(writer, BTC_RAIL, btc(ADDRESS_A, 20_000, 12), block(260)).await,
+    );
+    out
+}
+
+#[tokio::test]
+async fn a_writer_restored_from_encoding_4_answers_as_a_writer_replayed_from_the_launch() {
+    let w = world().await;
+    let (writer, h) = custody_history(&w).await;
+    let count = writer.records().await.expect("records").len();
+    drop(writer);
+    tokio::time::sleep(PAST_LEASE).await;
+    let mut restored = w
+        .start_format_2_with("b", signed_custody(deposit_rails()))
+        .await
+        .expect("a restore from encoding 4");
+    assert_eq!(
+        restored.restored_from(),
+        Some(h.covers),
+        "it used the encoding-4 snapshot"
+    );
+    assert!(
+        restored.passed_over().is_empty(),
+        "{:?}",
+        restored.passed_over()
+    );
+    let from_snapshot = answers(&mut restored, &h).await;
+    assert_eq!(
+        restored.records().await.expect("records").len(),
+        count,
+        "answers write nothing"
+    );
+    drop(restored);
+    tokio::time::sleep(PAST_LEASE).await;
+    let db = JournalDb::connect(&w.writer_url, "c", LEASE)
+        .await
+        .expect("the lease is free");
+    let mut replayed = Writer::start_from_launch(
+        db,
+        w.store.clone(),
+        G2,
+        UtcMicros::new(T0 + 100_000_000),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("a replay from the launch");
+    let from_launch = answers(&mut replayed, &h).await;
+    for (restored, replayed) in from_snapshot.iter().zip(&from_launch) {
+        assert_eq!(
+            restored, replayed,
+            "the restored writer answers as the replayed one"
+        );
+    }
+    assert_eq!(from_snapshot.len(), from_launch.len());
+}
