@@ -10778,7 +10778,10 @@ async fn a_published_page_outside_one_to_the_page_size_is_refused() {
             "a page of {limit}"
         );
     }
-    assert!(writer.published_page((0, 0), 1).await.is_ok());
+    writer
+        .published_page((0, 0), 1)
+        .await
+        .expect("a page of one");
 }
 
 #[tokio::test]
