@@ -503,6 +503,7 @@ impl JournalDb {
     /// confirmation's and an outcome's sequence numbers), at most `limit`, in confirmation then
     /// outcome order (record format 2, section 2): an outcome pending when an earlier page was
     /// read appears once its confirmation commits, after that page's cursor, so none is skipped.
+    /// `limit` is 1 to 1,000.
     ///
     /// # Errors
     ///
@@ -512,6 +513,9 @@ impl JournalDb {
         after: (u64, u64),
         limit: i64,
     ) -> Result<Vec<Published>, IoError> {
+        if !(1..=MAX_PUBLISHED_PAGE).contains(&limit) {
+            return Err(IoError::invalid("a published page of 1 to 1,000 outcomes"));
+        }
         self.statement();
         bounded(async {
             self.client
@@ -780,6 +784,8 @@ const KIND_PAGE: &str = "SELECT line FROM journal WHERE kind = $1 AND seq > $2 A
 const NEWEST_OF_KIND: &str = "SELECT line FROM journal WHERE kind = $1 AND seq > $2 \
                               AND seq <= $3 ORDER BY seq DESC LIMIT 1";
 const RECORD_AT: &str = "SELECT line FROM journal WHERE seq = $1";
+/// The most outcomes one published page may hold.
+const MAX_PUBLISHED_PAGE: i64 = 1_000;
 /// A clock error above 1 ms makes a trade report's time uncertain (record format 2, section 4).
 const UNCERTAIN_ABOVE_NS: u64 = 1_000_000;
 const PUBLISHED_PAGE: &str = "SELECT c.line, o.seq, o.generation, EXISTS (\

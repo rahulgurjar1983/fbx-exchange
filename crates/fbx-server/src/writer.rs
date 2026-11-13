@@ -609,12 +609,6 @@ impl Writer {
                 "the clock is not trusted, so the archived outcome waits for its confirmation",
             ));
         };
-        if read.elapsed() > fbx_budget::CHRONY_READ_BOUND {
-            self.stopped = false;
-            return Err(WriterError::refused(
-                "the clock read outlasted its bound, so the confirmation waits for a fresh one",
-            ));
-        }
         let mut tx = Tx::new(self.chain.clone(), now);
         tx.push(
             None,
@@ -624,6 +618,12 @@ impl Writer {
                 clock_error_ns,
             },
         )?;
+        if read.elapsed() > fbx_budget::CHRONY_READ_BOUND {
+            self.stopped = false;
+            return Err(WriterError::refused(
+                "the stamp aged past the clock read's bound before its commit, so the confirmation waits for a fresh one",
+            ));
+        }
         self.commit(tx).await?;
         check(&mut self.db, Threshold::Unit).await?;
         let tail = self.chain.head().position.seq();
