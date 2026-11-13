@@ -68,6 +68,10 @@ const MODIFY_REJECTS: [Reject; 12] = [
 /// are passed over on a restart, 3 is the one this format's writer makes and reads.
 pub const SNAPSHOT_FORMATS: std::ops::RangeInclusive<u32> = 1..=3;
 
+/// Record format 2's snapshot encoding, which a `snapshot` record may name only under record
+/// format 2 (record format 2, section 6).
+pub const SNAPSHOT_FORMAT_2: u32 = 4;
+
 /// Whether `items` strictly rise, so an array in a line has one order (record format 1,
 /// section 4, "Arrays").
 fn rising<T: PartialOrd>(items: impl Iterator<Item = T>) -> bool {
@@ -226,9 +230,16 @@ pub(crate) fn check_kinds(body: &Body, format: RecordFormat) -> Result<(), Journ
             "a hold with a curve point",
             format!("{curves:?}"),
         )),
-        Body::Snapshot { format, .. } if !SNAPSHOT_FORMATS.contains(format) => Err(
-            JournalError::new("a snapshot encoding that never was", format),
-        ),
+        Body::Snapshot {
+            format: encoding, ..
+        } if !(SNAPSHOT_FORMATS.contains(encoding)
+            || (format == RecordFormat::Two && *encoding == SNAPSHOT_FORMAT_2)) =>
+        {
+            Err(JournalError::new(
+                "a snapshot encoding that never was",
+                encoding,
+            ))
+        }
         Body::Outcome { curves, .. } if !rising(curves.iter().map(|(price, ..)| *price)) => Err(
             JournalError::new("curves not by price rising", format!("{curves:?}")),
         ),

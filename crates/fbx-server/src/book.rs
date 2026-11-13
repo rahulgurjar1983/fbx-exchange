@@ -184,6 +184,18 @@ pub(crate) struct Book {
     /// the newest snapshot record on, so a journaled cut is checked against it (record format 2,
     /// section 4). `None` outside a replay.
     pub(crate) sums: Option<BTreeMap<Asset, Sums>>,
+    /// The `last` of the newest `segment_confirmed` and the oldest outcome of a format-2
+    /// generation after it (record format 2, section 6).
+    pub(crate) confirmed: Confirmed,
+}
+
+/// What `segment_confirmed`'s checks need from before a snapshot (record format 2, section 6).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Confirmed {
+    /// The `last` of the newest `segment_confirmed`, if any.
+    pub(crate) last: Option<Position>,
+    /// The oldest outcome of a format-2 generation after it, if any.
+    pub(crate) unconfirmed: Option<Position>,
 }
 
 impl Book {
@@ -202,6 +214,7 @@ impl Book {
             open_version: RULE_VERSION,
             markets_at: None,
             sums: None,
+            confirmed: Confirmed::default(),
         }
     }
 
@@ -214,6 +227,7 @@ impl Book {
         at: Position,
     ) -> Result<(), WriterError> {
         let mut ledgers = Ledgers::start(terms, &self.engine)?;
+        ledgers.listed = if launch { RULE_VERSION_2 } else { RULE_VERSION };
         if launch {
             self.open_version = RULE_VERSION_2;
             self.engine.set_config(ledgers.open_batch());
@@ -533,17 +547,31 @@ impl Book {
         asset: Asset,
         event: CustodyEvent,
     ) -> Result<Position, WriterError> {
-        let CustodyEvent::Reconciliation { difference, .. } = event else {
+        let CustodyEvent::Reconciliation {
+            cut, difference, ..
+        } = event
+        else {
             return Err(WriterError::unexpected("not a reconciliation"));
         };
         let at = tx
             .push(None, Body::Custody(event))
             .map_err(WriterError::refused)?;
-        self.ledgers_mut()?.reconciled(asset, difference, at);
+        self.ledgers_mut()?.reconciled(asset, cut, difference, at);
         if let Some(sums) = self.sums.as_mut() {
             sums.remove(&asset);
         }
         Ok(at)
+    }
+
+    /// A `snapshot` record ends every outstanding cut (record format 2, section 4); a replay
+    /// keeps its sums only from it on.
+    pub(crate) fn snapshotted(&mut self) {
+        if let Some(ledgers) = self.ledgers.as_mut() {
+            ledgers.end_cuts();
+        }
+        if self.sums.is_some() {
+            self.sums = Some(BTreeMap::new());
+        }
     }
 
     /// Keeps each asset's U + S + H + F at `at`, the last record of a transaction a replay wrote
@@ -1651,6 +1679,9 @@ impl Book {
                 clock_error_ns,
             },
         )?;
+        if tx.chain.format() == RecordFormat::Two && self.confirmed.unconfirmed.is_none() {
+            self.confirmed.unconfirmed = Some(outcome);
+        }
         if let Some(f) = fills {
             for (id, lots) in &f.lots {
                 let fee = effects

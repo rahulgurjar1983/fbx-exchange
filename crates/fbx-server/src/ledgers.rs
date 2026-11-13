@@ -60,6 +60,9 @@ pub(crate) struct Ledgers {
     cursors: HashMap<(String, Feed), (Block, Position)>,
     cuts: BTreeMap<Asset, Cut>,
     reconciled: BTreeMap<Asset, Reconciled>,
+    /// The rule version of the journal's listing: 2 after a format-2 launch, 1 after an upgrade
+    /// (section 9).
+    pub(crate) listed: u32,
 }
 
 /// A cut (record format 2, section 5, `cut`): the journal's head when the call came, W, and what
@@ -89,11 +92,14 @@ pub struct ChainReading {
     pub foreign: Vec<Identity>,
 }
 
-/// An asset's latest `reconciliation`: where it is and its difference.
+/// An asset's latest `reconciliation`: where it is, its cut and difference, and whether a
+/// `house_adjusted` of the asset came after it (section 6, information only).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Reconciled {
     at: Position,
+    cut: Position,
     difference: i128,
+    adjusted_since: bool,
 }
 
 /// A journaled withdrawal and where its state machine stands (record format 2, section 4, "The
@@ -108,6 +114,8 @@ struct Withdrawal {
     held: u128,
     state: State,
     attempts: BTreeMap<u64, Attempt>,
+    /// Every broadcast of every attempt, in journal order.
+    broadcasts: Vec<(u64, BroadcastResult, Option<String>)>,
     completions: Vec<Outcome>,
     paid_twice: Vec<Outcome>,
     failures: Vec<Failure>,
@@ -614,6 +622,7 @@ impl Ledgers {
             cursors: HashMap::new(),
             cuts: BTreeMap::new(),
             reconciled: BTreeMap::new(),
+            listed: 1,
         })
     }
 
@@ -683,6 +692,9 @@ impl Ledgers {
         self.adjusted.insert(*asset, adjusted);
         self.nonces.insert(*nonce);
         self.flow_by(*asset, amount.unsigned_abs())?;
+        if let Some(r) = self.reconciled.get_mut(asset) {
+            r.adjusted_since = true;
+        }
         Ok(*asset)
     }
 
@@ -1131,6 +1143,7 @@ impl Ledgers {
                 held: amount,
                 state: State::Requested,
                 attempts: BTreeMap::new(),
+                broadcasts: Vec::new(),
                 completions: Vec::new(),
                 paid_twice: Vec::new(),
                 failures: Vec::new(),
@@ -1312,8 +1325,9 @@ impl Ledgers {
         result: BroadcastResult,
         reason: Option<String>,
     ) -> Result<(), WriterError> {
-        self.withdrawal_mut(id)?
-            .attempts
+        let w = self.withdrawal_mut(id)?;
+        w.broadcasts.push((attempt, result, reason.clone()));
+        w.attempts
             .get_mut(&attempt)
             .ok_or_else(|| WriterError::unexpected("a broadcast of no attempt"))?
             .broadcasts
@@ -2133,6 +2147,11 @@ impl Ledgers {
         Ok(cut)
     }
 
+    /// Ends every outstanding cut, as a `snapshot` record does (section 4).
+    pub(crate) fn end_cuts(&mut self) {
+        self.cuts.clear();
+    }
+
     /// Whether the asset's latest `reconciliation` showed a shortage (section 4, "Pause and
     /// page").
     pub(crate) fn paused(&self, asset: Asset) -> bool {
@@ -2274,9 +2293,23 @@ impl Ledgers {
 
     /// Books a `reconciliation` journaled at `at`: it names the asset's outstanding pair, which
     /// ends, and a negative difference pauses the asset until a later one shows none.
-    pub(crate) fn reconciled(&mut self, asset: Asset, difference: i128, at: Position) {
+    pub(crate) fn reconciled(
+        &mut self,
+        asset: Asset,
+        cut: Position,
+        difference: i128,
+        at: Position,
+    ) {
         self.cuts.remove(&asset);
-        self.reconciled.insert(asset, Reconciled { at, difference });
+        self.reconciled.insert(
+            asset,
+            Reconciled {
+                at,
+                cut,
+                difference,
+                adjusted_since: false,
+            },
+        );
     }
 }
 
@@ -2323,6 +2356,8 @@ fn difference(reading: &ChainReading, owed: i128) -> Result<i128, WriterError> {
         };
     }
 }
+
+mod state4;
 
 #[cfg(test)]
 mod tests {

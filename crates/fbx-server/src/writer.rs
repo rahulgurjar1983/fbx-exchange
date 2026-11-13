@@ -9,7 +9,7 @@ use fbx_io::{Archiver, JournalDb, SegmentStore};
 use fbx_journal::{
     Asset, Block, Body, BroadcastResult, Chain, Checkpoint, Custody, CustodyEvent, Feed,
     Generation, Identity, MAX_JSON_INT, MarketLimits, OperatorKey, Position, ProofAttempt,
-    RULE_VERSION_2, Record, RecordFormat, SkipReason, UtcMicros,
+    RULE_VERSION_2, Record, RecordFormat, SNAPSHOT_FORMAT_2, SkipReason, UtcMicros,
 };
 
 use crate::book::{Book, Final, Resume, Settled, Tx};
@@ -468,20 +468,19 @@ impl Writer {
     /// integrity breach, and any failure after the put, stop the writer.
     pub async fn snapshot(&mut self, now: UtcMicros) -> Result<Position, WriterError> {
         self.running()?;
-        if self.book.ledgers.is_some() {
-            return Err(WriterError::refused(
-                "encoding 3 holds no custody state; a format-2 snapshot is encoding 4's",
-            ));
-        }
         let head = self.chain.head();
-        let bytes = snapshot::encode(head, &self.book)?;
+        let (bytes, format) = if self.book.ledgers.is_some() {
+            (snapshot::encode_4(head, &self.book)?, SNAPSHOT_FORMAT_2)
+        } else {
+            (snapshot::encode(head, &self.book)?, snapshot::FORMAT)
+        };
         let mut tx = Tx::new(self.chain.clone(), now);
         tx.push(
             None,
             Body::Snapshot {
                 covers: head.position,
                 digest: snapshot::digest(&bytes),
-                format: snapshot::FORMAT,
+                format,
             },
         )?;
         self.check_at(Threshold::Unit).await?;
@@ -493,6 +492,7 @@ impl Writer {
         }
         self.stopped = true;
         self.commit(tx).await?;
+        self.book.snapshotted();
         self.stopped = false;
         Ok(head.position)
     }

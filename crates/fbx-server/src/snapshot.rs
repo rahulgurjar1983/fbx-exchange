@@ -5,6 +5,7 @@ use sha2::{Digest, Sha256};
 
 use crate::book::Book;
 use crate::encoding3;
+use crate::encoding4;
 use crate::error::WriterError;
 use crate::replay::{Lease, replay_after};
 
@@ -13,6 +14,12 @@ pub const FORMAT: u32 = encoding3::FORMAT;
 
 pub(crate) fn encode(head: Checkpoint, book: &Book) -> Result<Vec<u8>, WriterError> {
     encoding3::encode(head, book)
+}
+
+/// Encodes a record format 2 writer's state in encoding 4 (record format 2, section 6).
+pub(crate) fn encode_4(head: Checkpoint, book: &Book) -> Result<Vec<u8>, WriterError> {
+    let state = encoding4::state(head, book).map_err(WriterError::unexpected)?;
+    encoding4::encode_state(&state).map_err(WriterError::unexpected)
 }
 
 /// The SHA-256 a snapshot record names its bytes by.
@@ -167,6 +174,11 @@ pub(crate) async fn check(
             }
             Some(bytes) if format == FORMAT => {
                 if let Err(why) = encoding3::decode(&bytes) {
+                    found.push((covers, why));
+                }
+            }
+            Some(bytes) if format == encoding4::FORMAT => {
+                if let Err(why) = encoding4::decode(&bytes) {
                     found.push((covers, why));
                 }
             }

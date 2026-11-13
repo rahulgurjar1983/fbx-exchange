@@ -573,25 +573,7 @@ impl Object {
             record_format: RECORD_FORMAT,
             assets: format_1_assets(),
             terms: Terms::format_1(),
-            book: BookWire {
-                engine: EngineWire::from_state(book.engine.state())?,
-                batches: book
-                    .batches
-                    .iter()
-                    .map(|(b, p)| (*b, Pos::of(*p)))
-                    .collect(),
-                sealed: book.sealed.map(Pos::of),
-                reference: book.reference.map(Price::ticks),
-                placed: book
-                    .placed
-                    .iter()
-                    .map(|((a, c), p)| (account(*a), *c, Pos::of(*p)))
-                    .collect(),
-                last_clear: book.last_clear.map(|(p, t)| (p.ticks(), micros(t))),
-                last_scheduled: book.last_scheduled.map(micros),
-                recovered_at: book.recovered_at.map(micros),
-                launched_at: book.launched_at.map(micros),
-            },
+            book: BookWire::from_book(book)?,
         })
     }
 
@@ -628,6 +610,7 @@ impl Object {
             open_version: RULE_VERSION,
             markets_at: None,
             sums: None,
+            confirmed: crate::book::Confirmed::default(),
         };
         (head, book)
     }
@@ -696,7 +679,37 @@ fn rising<T: PartialOrd>(what: &str, keys: impl Iterator<Item = T>) -> Result<()
     Ok(())
 }
 
+/// The book's map as encoding 3 writes it, which encoding 4 holds as its `book` (record format
+/// 2, section 6).
+pub(crate) fn book_bytes(book: &Book) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    ciborium::into_writer(&BookWire::from_book(book)?, &mut bytes).map_err(|e| e.to_string())?;
+    Ok(bytes)
+}
+
 impl BookWire {
+    fn from_book(book: &Book) -> Result<Self, String> {
+        Ok(Self {
+            engine: EngineWire::from_state(book.engine.state())?,
+            batches: book
+                .batches
+                .iter()
+                .map(|(b, p)| (*b, Pos::of(*p)))
+                .collect(),
+            sealed: book.sealed.map(Pos::of),
+            reference: book.reference.map(Price::ticks),
+            placed: book
+                .placed
+                .iter()
+                .map(|((a, c), p)| (account(*a), *c, Pos::of(*p)))
+                .collect(),
+            last_clear: book.last_clear.map(|(p, t)| (p.ticks(), micros(t))),
+            last_scheduled: book.last_scheduled.map(micros),
+            recovered_at: book.recovered_at.map(micros),
+            launched_at: book.launched_at.map(micros),
+        })
+    }
+
     fn check(&self) -> Result<(), String> {
         let e = &self.engine;
         e.check()?;

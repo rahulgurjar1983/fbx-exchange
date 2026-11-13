@@ -3,6 +3,7 @@
 
 mod book;
 mod encoding3;
+mod encoding4;
 mod error;
 mod ledgers;
 mod replay;
