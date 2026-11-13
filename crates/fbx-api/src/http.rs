@@ -88,6 +88,10 @@ impl std::fmt::Debug for CsrfKeys {
 pub struct AppConfig {
     /// Requests a second allowed per account over all its keys and sessions.
     pub requests_per_second: u32,
+    /// Key management requests a single account may make in a burst.
+    pub key_management_burst: u32,
+    /// Key management requests replenished per minute for an account.
+    pub key_management_per_minute: u32,
     /// Requests a second allowed from one address before its key is looked up.
     pub peer_requests_per_second: u32,
     /// The one hop whose `X-Forwarded-For` names the client.
@@ -157,6 +161,7 @@ struct AppState {
     generation: String,
     seal_interval_ms: u64,
     rate: Mutex<Buckets<AccountId>>,
+    key_management: Mutex<crate::sign_in::Keyed<AccountId>>,
     config: AppConfig,
     kratos: reqwest::Client,
     opening: Mutex<std::collections::HashSet<String>>,
@@ -242,6 +247,12 @@ impl App {
         C: Clock + Send + Sync + 'static,
         F: Feed + Send + 'static,
     {
+        if config.key_management_burst == 0 {
+            return Err("key_management_burst must be above 0".to_owned());
+        }
+        if config.key_management_per_minute == 0 {
+            return Err("key_management_per_minute must be above 0".to_owned());
+        }
         let current = writer.head().generation().get();
         let first = journal
             .query_opt(
@@ -297,6 +308,14 @@ impl App {
                 generation,
                 seal_interval_ms,
                 rate: Mutex::new(Buckets::default()),
+                key_management: Mutex::new(governor::RateLimiter::hashmap_with_clock(
+                    crate::sign_in::quota(
+                        config.key_management_per_minute,
+                        config.key_management_burst,
+                        fbx_budget::KEY_MANAGEMENT_WINDOW,
+                    ),
+                    crate::sign_in::TokioClock,
+                )),
                 config,
                 kratos: reqwest::Client::builder()
                     .redirect(reqwest::redirect::Policy::none())
@@ -2073,6 +2092,22 @@ impl AppState {
             .map(|(account, _)| account)
     }
 
+    fn take_key_management(&self, account: AccountId) -> Result<(), ApiError> {
+        let limiter = self
+            .key_management
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if crate::sign_in::admitted(&limiter, &account) {
+            Ok(())
+        } else {
+            Err(ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate",
+                "over the key_management limit",
+            ))
+        }
+    }
+
     async fn owned_key(
         self: &Arc<Self>,
         headers: &HeaderMap,
@@ -2224,6 +2259,9 @@ async fn keys_make_inner(
         Ok(a) => a,
         Err(e) => return st.error(e),
     };
+    if let Err(e) = st.take_key_management(account) {
+        return st.error(e);
+    }
     if let Err(e) = st.gate() {
         return st.error(e);
     }
@@ -2386,6 +2424,9 @@ async fn key_scopes_inner(
         Ok(a) => a,
         Err(e) => return st.error(e),
     };
+    if let Err(e) = st.take_key_management(account) {
+        return st.error(e);
+    }
     let Some(key) = key_id(&id) else {
         return st.error(ApiError::new(
             StatusCode::NOT_FOUND,
@@ -2465,6 +2506,9 @@ async fn key_revoke(
         Ok(account) => account,
         Err(e) => return st.error(e),
     };
+    if let Err(e) = st.take_key_management(account) {
+        return st.error(e);
+    }
     let Some(key) = key_id(&id) else {
         return st.error(ApiError::new(
             StatusCode::NOT_FOUND,
@@ -2523,10 +2567,34 @@ async fn key_confirm(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let key = match st.owned_key(&headers, peer, &id).await {
-        Ok(k) => k,
+    let account = match st.page_account(&headers, peer, Scope::Trade).await {
+        Ok(account) => account,
         Err(e) => return st.error(e),
     };
+    if let Err(e) = st.take_key_management(account) {
+        return st.error(e);
+    }
+    let Some(key) = key_id(&id) else {
+        return st.error(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "no such key",
+        ));
+    };
+    match st
+        .bounded("the key store is unavailable", st.keys.owner(key))
+        .await
+    {
+        Ok(Some(owner)) if owner == account => (),
+        Ok(_) => {
+            return st.error(ApiError::new(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "no such key",
+            ));
+        }
+        Err(e) => return st.error(e),
+    }
     if let Err(e) = st.gate() {
         return st.error(e);
     }

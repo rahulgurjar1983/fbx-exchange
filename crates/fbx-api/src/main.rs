@@ -14,6 +14,7 @@
 //!   HTTP and a front on the same machine terminates TLS (spec 1 part 2, Transport).
 //! - `FBX_SEAL_INTERVAL_MS`: the seal interval (spec 1 rule 1).
 //! - Optional: `FBX_HOLDER` (lease holder name), `FBX_LEASE_MS` (default 15000, from 15000 to 3600000),
+//!   `FBX_KEY_MANAGEMENT_BURST` (default 5), `FBX_KEY_MANAGEMENT_PER_MINUTE` (default 5),
 //!   `FBX_RATE` (requests a second per account, default 20), `FBX_PEER_RATE` (signed requests
 //!   a second per client address before the key lookup, default 100), `FBX_FEED_URL` (default
 //!   Coinbase's level-1 book), `FBX_FEED_CA` (a PEM file to trust instead of the system's
@@ -147,6 +148,8 @@ struct Settings {
     holder: String,
     lease: Duration,
     rate: u32,
+    key_management_burst: u32,
+    key_management_per_minute: u32,
     peer_rate: u32,
     feed_url: String,
     feed_ca: Option<Vec<u8>>,
@@ -371,6 +374,16 @@ impl Settings {
             )?)?),
             rate: u32::try_from(positive("FBX_RATE", &optional("FBX_RATE", "20")?)?)
                 .map_err(|_e| "FBX_RATE is too large".to_owned())?,
+            key_management_burst: u32::try_from(positive(
+                "FBX_KEY_MANAGEMENT_BURST",
+                &optional("FBX_KEY_MANAGEMENT_BURST", "5")?,
+            )?)
+            .map_err(|_e| "FBX_KEY_MANAGEMENT_BURST is too large".to_owned())?,
+            key_management_per_minute: u32::try_from(positive(
+                "FBX_KEY_MANAGEMENT_PER_MINUTE",
+                &optional("FBX_KEY_MANAGEMENT_PER_MINUTE", "5")?,
+            )?)
+            .map_err(|_e| "FBX_KEY_MANAGEMENT_PER_MINUTE is too large".to_owned())?,
             peer_rate: u32::try_from(positive(
                 "FBX_PEER_RATE",
                 &optional("FBX_PEER_RATE", "100")?,
@@ -921,6 +934,8 @@ fn app_config(s: &Settings) -> AppConfig {
     AppConfig {
         trusted_hop: TrustedHop::Loopback,
         requests_per_second: s.rate,
+        key_management_burst: s.key_management_burst,
+        key_management_per_minute: s.key_management_per_minute,
         peer_requests_per_second: s.peer_rate,
         faucet: s.faucet,
         make_keys: s.make_keys,
