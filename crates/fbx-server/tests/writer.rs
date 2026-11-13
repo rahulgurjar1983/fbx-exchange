@@ -3062,13 +3062,14 @@ impl World {
         let db = JournalDb::connect(&self.writer_url, holder, LEASE)
             .await
             .expect("the lease is free");
-        Writer::start_format_2(
+        Writer::start_format_2_stamped(
             db,
             self.store.clone(),
             G2,
             UtcMicros::new(T0 + 100_000_000),
             TEST_CLOCK_ERROR_NS,
             custody,
+            || Some((UtcMicros::new(T0 + 100_000_000), TEST_CLOCK_ERROR_NS)),
         )
         .await
     }
