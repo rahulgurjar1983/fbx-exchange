@@ -902,3 +902,45 @@ fn an_upgrade_and_a_launch_carry_rule_version_2_and_certifications_markets_and_t
         }
     }
 }
+
+#[test]
+fn a_snapshot_record_names_encoding_4_only_under_format_2() {
+    let terms = Custody::new(
+        vec![Rail {
+            id: "BTC/bitcoin-regtest".to_owned(),
+            minimum: 10_000,
+            token: None,
+        }],
+        [
+            OperatorKey::from_bytes([1; 32]),
+            OperatorKey::from_bytes([3; 32]),
+        ],
+    )
+    .expect("custody terms");
+    let snapshot = |chain: &Chain, format: u32| Body::Snapshot {
+        covers: chain.head().position,
+        digest: [7; 32],
+        format,
+    };
+    let (two, _) = Chain::launch_format_2(Generation::new(2), UtcMicros::new(1), 2, terms)
+        .expect("a format-2 launch");
+    for (format, taken) in [(4, true), (5, false), (0, false)] {
+        assert_eq!(
+            two.clone()
+                .append(UtcMicros::new(2), None, snapshot(&two, format))
+                .is_ok(),
+            taken,
+            "snapshot.format {format} under format 2"
+        );
+    }
+    let (one, _) = Chain::launch(Generation::new(1), UtcMicros::new(1), 1).expect("launch");
+    for (format, taken) in [(3, true), (4, false)] {
+        assert_eq!(
+            one.clone()
+                .append(UtcMicros::new(2), None, snapshot(&one, format))
+                .is_ok(),
+            taken,
+            "snapshot.format {format} under format 1"
+        );
+    }
+}

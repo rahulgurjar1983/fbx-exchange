@@ -8679,3 +8679,68 @@ async fn an_eth_reconciliation_after_gas_took_the_house_below_zero_carries_a_neg
     assert_eq!((owed, difference), (-1_410, 1_410));
     restarted(&w, writer).await;
 }
+
+#[tokio::test]
+async fn a_format_2_writer_snapshots_in_encoding_4_and_the_snapshot_ends_an_outstanding_cut() {
+    let w = world().await;
+    let mut writer = funded_writer(&w, 100_000).await;
+    let cut = writer.cut(Asset::Btc).expect("a cut");
+    let covers = writer
+        .snapshot(UtcMicros::new(NOW))
+        .await
+        .expect("a format-2 writer writes an encoding-4 snapshot");
+    assert_eq!(covers, cut.at, "the snapshot covers the head");
+    let Body::Snapshot { format, .. } = last_body(&writer).await else {
+        panic!("a snapshot record")
+    };
+    assert_eq!(format, 4);
+    assert_eq!(
+        writer.check_snapshots().await.expect("checked"),
+        Vec::new(),
+        "the object is stored under its digest and decodes"
+    );
+    no_cut(
+        "a snapshot ends the outstanding cut",
+        reconcile(&mut writer, Asset::Btc, cut.at, reading(100_000, vec![])).await,
+    );
+    let mut writer = restarted(&w, writer).await;
+    let fresh = writer.cut(Asset::Btc).expect("a cut after the snapshot");
+    reconcile(&mut writer, Asset::Btc, fresh.at, reading(100_000, vec![]))
+        .await
+        .expect("a reconciliation of a cut after the snapshot replays");
+    restarted(&w, writer).await;
+}
+
+#[tokio::test]
+async fn replay_refuses_a_format_2_snapshot_record_of_an_older_encoding_or_other_bytes() {
+    for (format, digest) in [(4, [0; 32]), (2, [0; 32]), (1, [0; 32])] {
+        let w = world().await;
+        let mut writer = funded_writer(&w, 100_000).await;
+        writer
+            .snapshot(UtcMicros::new(NOW))
+            .await
+            .expect("an encoding-4 snapshot");
+        let covers = head(&writer).await;
+        drop(writer);
+        tokio::time::sleep(PAST_LEASE).await;
+        w.forge_in(
+            RecordFormat::Two,
+            vec![(
+                None,
+                Body::Snapshot {
+                    covers,
+                    digest,
+                    format,
+                },
+            )],
+        )
+        .await;
+        tokio::time::sleep(PAST_LEASE).await;
+        assert!(
+            w.start_format_2_with("b", signed_custody(deposit_rails()))
+                .await
+                .is_err(),
+            "a format-2 snapshot record of encoding {format} naming other bytes"
+        );
+    }
+}
