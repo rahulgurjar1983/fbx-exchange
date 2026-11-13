@@ -24,7 +24,7 @@ use tokio_postgres::Client;
 
 use crate::clock::Clock;
 use crate::feed::Feed;
-use crate::keys::{KeyState, Keys, Scope};
+use crate::keys::{KeyError, KeyState, Keys, Scope};
 use crate::service::{Refusal, Service, ServiceConfig};
 use crate::signing::{self, Headers, SignError};
 
@@ -2199,16 +2199,26 @@ fn query_number(q: &HashMap<String, String>, name: &str) -> Result<Option<u64>, 
 impl AppState {
     /// Runs one database call under the config's lookup bound, answering `what` as unavailable
     /// if it fails or runs out.
-    async fn bounded<T, E>(
+    async fn bounded<T, E: 'static>(
         &self,
         what: &'static str,
         call: impl Future<Output = Result<T, E>>,
     ) -> Result<T, ApiError> {
-        tokio::time::timeout(self.config.lookup_bound, call)
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .ok_or_else(|| ApiError::unavailable(what))
+        match tokio::time::timeout(self.config.lookup_bound, call).await {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(error)) => {
+                let error: &dyn std::any::Any = &error;
+                if error
+                    .downcast_ref::<KeyError>()
+                    .is_some_and(KeyError::is_stopped)
+                {
+                    Err(ApiError::stopped())
+                } else {
+                    Err(ApiError::unavailable(what))
+                }
+            }
+            _ => Err(ApiError::unavailable(what)),
+        }
     }
 }
 

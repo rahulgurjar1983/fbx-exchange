@@ -2,14 +2,17 @@
 
 use std::fmt;
 use std::net::IpAddr;
+use std::pin::Pin;
 use std::str::FromStr;
+use std::sync::Arc;
 
 use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use fbx_core::AccountId;
 use ipnet::IpNet;
 use rand::{Rng, RngExt};
-use tokio_postgres::Client;
+use tokio::sync::Mutex;
+use tokio_postgres::{Client, Transaction};
 
 mod embedded {
     refinery::embed_migrations!("migrations");
@@ -25,10 +28,10 @@ pub enum Scope {
 }
 
 impl Scope {
-    const fn name(self) -> &'static str {
+    const fn permissions(self) -> &'static [&'static str] {
         match self {
-            Self::Read => "read",
-            Self::Trade => "trade",
+            Self::Read => &["read"],
+            Self::Trade => &["read", "trade"],
         }
     }
 }
@@ -71,7 +74,7 @@ impl FromStr for KeyState {
             "active" => Self::Active,
             "suspended" => Self::Suspended,
             "revoked" => Self::Revoked,
-            other => return Err(KeyError(format!("unknown key state {other}"))),
+            other => return Err(KeyError::Other(format!("unknown key state {other}"))),
         })
     }
 }
@@ -126,19 +129,57 @@ impl MasterKey {
 
 /// Why a key operation failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct KeyError(String);
+pub enum KeyError {
+    /// The writer's key fence has moved.
+    Stopped,
+    /// A key store error.
+    Other(String),
+}
 
 impl fmt::Display for KeyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "keys: {}", self.0)
+        match self {
+            Self::Stopped => f.write_str("keys: key fence moved"),
+            Self::Other(message) => write!(f, "keys: {message}"),
+        }
     }
 }
 
 impl std::error::Error for KeyError {}
 
+impl KeyError {
+    /// Whether the writer's fence has moved.
+    #[must_use]
+    pub fn is_stopped(&self) -> bool {
+        matches!(self, Self::Stopped)
+    }
+}
+
+/// Identity of the writer holding the key store fence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fence {
+    /// Writer generation.
+    pub generation: u128,
+    /// Journal lease epoch.
+    pub epoch: i64,
+}
+
+/// A test hook's position relative to the fence lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FencePoint {
+    /// Before checking the fence.
+    Before,
+    /// After acquiring the fence lock.
+    Locked,
+}
+
+/// An asynchronous test hook for fence ordering.
+pub type FenceHook =
+    Arc<dyn Fn(FencePoint) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
 impl From<tokio_postgres::Error> for KeyError {
     fn from(e: tokio_postgres::Error) -> Self {
-        Self(e.to_string())
+        Self::Other(e.to_string())
     }
 }
 
@@ -150,8 +191,10 @@ enum Made {
 
 /// The identity database's key table.
 pub struct Keys {
-    client: Client,
+    client: Mutex<Client>,
     master: MasterKey,
+    fence: Option<Fence>,
+    hook: Option<FenceHook>,
 }
 
 impl fmt::Debug for Keys {
@@ -163,21 +206,21 @@ impl fmt::Debug for Keys {
 fn seal(key: &[u8; 32], aad: &[u8], plain: &[u8]) -> Result<([u8; 12], Vec<u8>), KeyError> {
     let mut nonce = [0u8; 12];
     rand::rng().fill_bytes(&mut nonce);
-    let cipher = Aes256Gcm::new_from_slice(key).map_err(|e| KeyError(e.to_string()))?;
+    let cipher = Aes256Gcm::new_from_slice(key).map_err(|e| KeyError::Other(e.to_string()))?;
     let sealed = cipher
         .encrypt(&Nonce::from(nonce), Payload { msg: plain, aad })
-        .map_err(|e| KeyError(e.to_string()))?;
+        .map_err(|e| KeyError::Other(e.to_string()))?;
     Ok((nonce, sealed))
 }
 
 fn open(key: &[u8], nonce: &[u8], aad: &[u8], sealed: &[u8]) -> Result<Vec<u8>, KeyError> {
-    let cipher = Aes256Gcm::new_from_slice(key).map_err(|e| KeyError(e.to_string()))?;
+    let cipher = Aes256Gcm::new_from_slice(key).map_err(|e| KeyError::Other(e.to_string()))?;
     let nonce: [u8; 12] = nonce
         .try_into()
-        .map_err(|_e| KeyError("a nonce of the wrong length".into()))?;
+        .map_err(|_e| KeyError::Other("a nonce of the wrong length".into()))?;
     cipher
         .decrypt(&Nonce::from(nonce), Payload { msg: sealed, aad })
-        .map_err(|_e| KeyError("a ciphertext that does not open".into()))
+        .map_err(|_e| KeyError::Other("a ciphertext that does not open".into()))
 }
 
 impl Keys {
@@ -190,14 +233,94 @@ impl Keys {
         embedded::migrations::runner()
             .run_async(admin)
             .await
-            .map_err(|e| KeyError(e.to_string()))?;
+            .map_err(|e| KeyError::Other(e.to_string()))?;
         Ok(())
     }
 
     /// Uses `client` with `master` to wrap and unwrap data keys.
     #[must_use]
-    pub const fn new(client: Client, master: MasterKey) -> Self {
-        Self { client, master }
+    pub fn new(client: Client, master: MasterKey) -> Self {
+        Self {
+            client: Mutex::new(client),
+            master,
+            fence: None,
+            hook: None,
+        }
+    }
+
+    /// Uses a writer fence for all key mutations.
+    #[must_use]
+    pub fn with_fence(client: Client, master: MasterKey, fence: Fence) -> Self {
+        Self {
+            client: Mutex::new(client),
+            master,
+            fence: Some(fence),
+            hook: None,
+        }
+    }
+
+    /// Uses a fence and an asynchronous hook for ordering tests.
+    #[must_use]
+    pub fn with_fence_hook(
+        client: Client,
+        master: MasterKey,
+        fence: Fence,
+        hook: FenceHook,
+    ) -> Self {
+        Self {
+            client: Mutex::new(client),
+            master,
+            fence: Some(fence),
+            hook: Some(hook),
+        }
+    }
+
+    /// Advances the fence to this writer's identity.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error, if this store has no fence, and with [`KeyError::Stopped`]
+    /// when the fence already names a newer lease: it never moves back.
+    pub async fn advance_fence(&self) -> Result<(), KeyError> {
+        let fence = self
+            .fence
+            .ok_or_else(|| KeyError::Other("no key fence".into()))?;
+        let updated = self
+            .client
+            .lock()
+            .await
+            .execute(
+                "UPDATE key_fence SET generation = $1, epoch = $2 \
+                 WHERE id = true AND (epoch < $2 OR (epoch = $2 AND generation = $1))",
+                &[&fence.generation.to_be_bytes().as_slice(), &fence.epoch],
+            )
+            .await?;
+        if updated != 1 {
+            return Err(KeyError::Stopped);
+        }
+        Ok(())
+    }
+
+    async fn finish(&self, tx: Transaction<'_>) -> Result<(), KeyError> {
+        if let Some(fence) = self.fence {
+            if let Some(hook) = &self.hook {
+                hook(FencePoint::Before).await;
+            }
+            let row = tx
+                .query_opt(
+                    "SELECT 1 FROM key_fence WHERE generation = $1 AND epoch = $2 FOR SHARE",
+                    &[&fence.generation.to_be_bytes().as_slice(), &fence.epoch],
+                )
+                .await?;
+            if row.is_none() {
+                return Err(KeyError::Stopped);
+            }
+            if let Some(hook) = &self.hook {
+                hook(FencePoint::Locked).await;
+            }
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
     /// Makes a key in state `creating` and returns its id and secret; the secret is never
@@ -240,8 +363,9 @@ impl Keys {
     ///
     /// Fails on a database error.
     pub async fn suspend_for(&self, generation: u128) -> Result<u64, KeyError> {
-        Ok(self
-            .client
+        let mut client = self.client.lock().await;
+        let tx = client.transaction().await?;
+        let n = tx
             .execute(
                 "WITH first AS (INSERT INTO key_sweep (generation) VALUES ($1) \
                  ON CONFLICT DO NOTHING RETURNING generation) \
@@ -250,7 +374,9 @@ impl Keys {
                  AND suspended_for IS DISTINCT FROM $1",
                 &[&generation.to_be_bytes().as_slice()],
             )
-            .await?)
+            .await?;
+        self.finish(tx).await?;
+        Ok(n)
     }
 
     /// Confirms a key `suspended` for `generation`: `active` again. `false` if the key is in any
@@ -261,14 +387,16 @@ impl Keys {
     ///
     /// Fails on a database error.
     pub async fn confirm(&self, id: [u8; 16], generation: u128) -> Result<bool, KeyError> {
-        let n = self
-            .client
+        let mut client = self.client.lock().await;
+        let tx = client.transaction().await?;
+        let n = tx
             .execute(
                 "UPDATE api_key SET state = 'active' \
                  WHERE id = $1 AND state = 'suspended' AND suspended_for = $2",
                 &[&id.as_slice(), &generation.to_be_bytes().as_slice()],
             )
             .await?;
+        self.finish(tx).await?;
         Ok(n == 1)
     }
 
@@ -279,6 +407,8 @@ impl Keys {
         ranges: &[IpNet],
         state: Made,
     ) -> Result<([u8; 16], [u8; 32]), KeyError> {
+        let mut client = self.client.lock().await;
+        let tx = client.transaction().await?;
         let mut id = [0u8; 16];
         let mut secret = [0u8; 32];
         let mut data_key = [0u8; 32];
@@ -288,26 +418,26 @@ impl Keys {
         let (wrap_nonce, wrapped) = seal(&self.master.0, &id, &data_key)?;
         let (secret_nonce, sealed) = seal(&data_key, &id, &secret)?;
         let ranges: Vec<String> = ranges.iter().map(ToString::to_string).collect();
-        self.client
-            .execute(
-                "INSERT INTO api_key (id, account, scope, ranges, wrap_nonce, wrapped_key, \
+        tx.execute(
+            "INSERT INTO api_key (id, account, permissions, ranges, wrap_nonce, wrapped_key, \
                  secret_nonce, secret, state) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
-                &[
-                    &id.as_slice(),
-                    &account.get().to_be_bytes().as_slice(),
-                    &scope.name(),
-                    &ranges,
-                    &wrap_nonce.as_slice(),
-                    &wrapped,
-                    &secret_nonce.as_slice(),
-                    &sealed,
-                    &match state {
-                        Made::Creating => "creating",
-                        Made::Active => "active",
-                    },
-                ],
-            )
-            .await?;
+            &[
+                &id.as_slice(),
+                &account.get().to_be_bytes().as_slice(),
+                &scope.permissions(),
+                &ranges,
+                &wrap_nonce.as_slice(),
+                &wrapped,
+                &secret_nonce.as_slice(),
+                &sealed,
+                &match state {
+                    Made::Creating => "creating",
+                    Made::Active => "active",
+                },
+            ],
+        )
+        .await?;
+        self.finish(tx).await?;
         Ok((id, secret))
     }
 
@@ -318,17 +448,19 @@ impl Keys {
     ///
     /// Fails on a database error or a key that is not `creating`.
     pub async fn activate(&self, id: [u8; 16]) -> Result<(), KeyError> {
-        let n = self
-            .client
+        let mut client = self.client.lock().await;
+        let tx = client.transaction().await?;
+        let n = tx
             .execute(
                 "UPDATE api_key SET state = 'active' WHERE id = $1 AND state = 'creating'",
                 &[&id.as_slice()],
             )
             .await?;
+        self.finish(tx).await?;
         if n == 1 {
             Ok(())
         } else {
-            Err(KeyError("not a key being created".into()))
+            Err(KeyError::Other("not a key being created".into()))
         }
     }
 
@@ -338,13 +470,15 @@ impl Keys {
     ///
     /// Fails on a database error.
     pub async fn revoke(&self, id: [u8; 16]) -> Result<bool, KeyError> {
-        let n = self
-            .client
+        let mut client = self.client.lock().await;
+        let tx = client.transaction().await?;
+        let n = tx
             .execute(
                 "UPDATE api_key SET state = 'revoked' WHERE id = $1",
                 &[&id.as_slice()],
             )
             .await?;
+        self.finish(tx).await?;
         Ok(n == 1)
     }
 
@@ -355,9 +489,9 @@ impl Keys {
     /// Fails on a database error or a row that does not decrypt.
     pub async fn find(&self, id: [u8; 16]) -> Result<Option<Key>, KeyError> {
         let Some(row) = self
-            .client
+            .client.lock().await
             .query_opt(
-                "SELECT account, scope, ranges, wrap_nonce, wrapped_key, secret_nonce, secret, \
+                "SELECT account, permissions, ranges, wrap_nonce, wrapped_key, secret_nonce, secret, \
                  state FROM api_key WHERE id = $1",
                 &[&id.as_slice()],
             )
@@ -368,8 +502,8 @@ impl Keys {
         let account: Vec<u8> = row.get(0);
         let account: [u8; 16] = account
             .try_into()
-            .map_err(|_e| KeyError("an account of the wrong length".into()))?;
-        let scope: String = row.get(1);
+            .map_err(|_e| KeyError::Other("an account of the wrong length".into()))?;
+        let permissions: Vec<String> = row.get(1);
         let ranges: Vec<String> = row.get(2);
         let data_key = open(&self.master.0, row.get(3), &id, row.get(4))?;
         let secret = open(&data_key, row.get(5), &id, row.get(6))?;
@@ -377,19 +511,22 @@ impl Keys {
         Ok(Some(Key {
             id,
             account: AccountId::new(u128::from_be_bytes(account)),
-            scope: if scope == "trade" {
+            scope: if permissions.iter().any(|permission| permission == "trade") {
                 Scope::Trade
             } else {
                 Scope::Read
             },
             ranges: ranges
                 .iter()
-                .map(|r| r.parse().map_err(|_e| KeyError(format!("a bad range {r}"))))
+                .map(|r| {
+                    r.parse()
+                        .map_err(|_e| KeyError::Other(format!("a bad range {r}")))
+                })
                 .collect::<Result<_, _>>()?,
             state: state.parse()?,
             secret: secret
                 .try_into()
-                .map_err(|_e| KeyError("a secret of the wrong length".into()))?,
+                .map_err(|_e| KeyError::Other("a secret of the wrong length".into()))?,
         }))
     }
 
@@ -401,6 +538,8 @@ impl Keys {
     pub async fn account_of(&self, identity: &str) -> Result<Option<(AccountId, bool)>, KeyError> {
         let Some(row) = self
             .client
+            .lock()
+            .await
             .query_opt(
                 "SELECT account, state FROM account WHERE identity = $1",
                 &[&identity],
@@ -412,7 +551,7 @@ impl Keys {
         let account: Vec<u8> = row.get(0);
         let account: [u8; 16] = account
             .try_into()
-            .map_err(|_e| KeyError("an account of the wrong length".into()))?;
+            .map_err(|_e| KeyError::Other("an account of the wrong length".into()))?;
         let state: String = row.get(1);
         Ok(Some((
             AccountId::new(u128::from_be_bytes(account)),
@@ -430,6 +569,8 @@ impl Keys {
     pub async fn account_for(&self, identity: &str) -> Result<(AccountId, bool), KeyError> {
         let drawn = outside_ledgers(|| rand::rng().random());
         self.client
+            .lock()
+            .await
             .execute(
                 "INSERT INTO account (identity, account, state) VALUES ($1, $2, 'opening') \
                  ON CONFLICT (identity) DO NOTHING",
@@ -438,6 +579,8 @@ impl Keys {
             .await?;
         let row = self
             .client
+            .lock()
+            .await
             .query_one(
                 "SELECT account, state FROM account WHERE identity = $1",
                 &[&identity],
@@ -446,7 +589,7 @@ impl Keys {
         let account: Vec<u8> = row.get(0);
         let account: [u8; 16] = account
             .try_into()
-            .map_err(|_e| KeyError("an account of the wrong length".into()))?;
+            .map_err(|_e| KeyError::Other("an account of the wrong length".into()))?;
         let state: String = row.get(1);
         Ok((
             AccountId::new(u128::from_be_bytes(account)),
@@ -464,6 +607,8 @@ impl Keys {
     pub async fn redraw(&self, identity: &str, refused: AccountId) -> Result<AccountId, KeyError> {
         let drawn = outside_ledgers(|| rand::rng().random());
         self.client
+            .lock()
+            .await
             .execute(
                 "UPDATE account SET account = $3 WHERE identity = $1 AND account = $2 \
                  AND state = 'opening'",
@@ -476,6 +621,8 @@ impl Keys {
             .await?;
         let row = self
             .client
+            .lock()
+            .await
             .query_one(
                 "SELECT account FROM account WHERE identity = $1",
                 &[&identity],
@@ -484,7 +631,7 @@ impl Keys {
         let account: Vec<u8> = row.get(0);
         let account: [u8; 16] = account
             .try_into()
-            .map_err(|_e| KeyError("an account of the wrong length".into()))?;
+            .map_err(|_e| KeyError::Other("an account of the wrong length".into()))?;
         Ok(AccountId::new(u128::from_be_bytes(account)))
     }
 
@@ -495,6 +642,8 @@ impl Keys {
     /// Fails on a database error.
     pub async fn mark_open(&self, identity: &str) -> Result<(), KeyError> {
         self.client
+            .lock()
+            .await
             .execute(
                 "UPDATE account SET state = 'open' WHERE identity = $1",
                 &[&identity],
@@ -511,6 +660,8 @@ impl Keys {
     pub async fn holds_account(&self, identity: &str) -> Result<bool, KeyError> {
         Ok(self
             .client
+            .lock()
+            .await
             .query_opt("SELECT 1 FROM account WHERE identity = $1", &[&identity])
             .await?
             .is_some())
@@ -524,6 +675,8 @@ impl Keys {
     pub async fn owner(&self, id: [u8; 16]) -> Result<Option<AccountId>, KeyError> {
         let Some(row) = self
             .client
+            .lock()
+            .await
             .query_opt(
                 "SELECT account FROM api_key WHERE id = $1",
                 &[&id.as_slice()],
@@ -535,7 +688,7 @@ impl Keys {
         let account: Vec<u8> = row.get(0);
         let account: [u8; 16] = account
             .try_into()
-            .map_err(|_e| KeyError("an account of the wrong length".into()))?;
+            .map_err(|_e| KeyError::Other("an account of the wrong length".into()))?;
         Ok(Some(AccountId::new(u128::from_be_bytes(account))))
     }
 
@@ -547,9 +700,9 @@ impl Keys {
     /// Fails on a database error.
     pub async fn list(&self, account: AccountId) -> Result<Vec<Listed>, KeyError> {
         let rows = self
-            .client
+            .client.lock().await
             .query(
-                "SELECT k.id, k.scope, k.ranges, k.state, \
+                "SELECT k.id, k.permissions, k.ranges, k.state, \
                  coalesce(array_agg(a.address ORDER BY a.slot) FILTER (WHERE a.address IS NOT NULL), '{}') \
                  FROM api_key k LEFT JOIN api_key_address a ON a.key = k.id \
                  WHERE k.account = $1 GROUP BY k.id ORDER BY k.id",
@@ -559,21 +712,24 @@ impl Keys {
         rows.iter()
             .map(|row| {
                 let id: Vec<u8> = row.get(0);
-                let scope: String = row.get(1);
+                let permissions: Vec<String> = row.get(1);
                 let ranges: Vec<String> = row.get(2);
                 let state: String = row.get(3);
                 Ok(Listed {
                     id: id
                         .try_into()
-                        .map_err(|_e| KeyError("an id of the wrong length".into()))?,
-                    scope: if scope == "trade" {
+                        .map_err(|_e| KeyError::Other("an id of the wrong length".into()))?,
+                    scope: if permissions.iter().any(|permission| permission == "trade") {
                         Scope::Trade
                     } else {
                         Scope::Read
                     },
                     ranges: ranges
                         .iter()
-                        .map(|r| r.parse().map_err(|_e| KeyError(format!("a bad range {r}"))))
+                        .map(|r| {
+                            r.parse()
+                                .map_err(|_e| KeyError::Other(format!("a bad range {r}")))
+                        })
                         .collect::<Result<_, _>>()?,
                     state: state.parse()?,
                     addresses: row.get(4),
@@ -591,8 +747,10 @@ impl Keys {
     ///
     /// Fails on a database error.
     pub async fn remember(&self, id: [u8; 16], unit: IpAddr) -> Result<bool, KeyError> {
+        let mut client = self.client.lock().await;
+        let tx = client.transaction().await?;
         for _ in 0..=64 {
-            self.client
+            tx
                 .execute(
                     "INSERT INTO api_key_address (key, slot, address) \
                      SELECT $1, s::smallint, $2 FROM generate_series(1, 64) AS s \
@@ -602,8 +760,7 @@ impl Keys {
                     &[&id.as_slice(), &unit],
                 )
                 .await?;
-            let row = self
-                .client
+            let row = tx
                 .query_one(
                     "SELECT EXISTS (SELECT 1 FROM api_key_address WHERE key = $1 AND address = $2), \
                      (SELECT count(*) FROM api_key_address WHERE key = $1)",
@@ -613,12 +770,15 @@ impl Keys {
             let present: bool = row.get(0);
             let taken: i64 = row.get(1);
             if present {
+                self.finish(tx).await?;
                 return Ok(true);
             }
             if taken >= 64 {
+                self.finish(tx).await?;
                 return Ok(false);
             }
         }
+        self.finish(tx).await?;
         Ok(false)
     }
 
@@ -628,12 +788,14 @@ impl Keys {
     ///
     /// Fails on a database error.
     pub async fn clear_addresses(&self, id: [u8; 16]) -> Result<(), KeyError> {
-        self.client
-            .execute(
-                "DELETE FROM api_key_address WHERE key = $1",
-                &[&id.as_slice()],
-            )
-            .await?;
+        let mut client = self.client.lock().await;
+        let tx = client.transaction().await?;
+        tx.execute(
+            "DELETE FROM api_key_address WHERE key = $1",
+            &[&id.as_slice()],
+        )
+        .await?;
+        self.finish(tx).await?;
         Ok(())
     }
 
@@ -645,15 +807,17 @@ impl Keys {
     ///
     /// Fails on a database error.
     pub async fn admit(&self, id: [u8; 16], nonce: u64) -> Result<bool, KeyError> {
-        let nonce = i64::try_from(nonce).map_err(|e| KeyError(e.to_string()))?;
-        let n = self
-            .client
+        let mut client = self.client.lock().await;
+        let tx = client.transaction().await?;
+        let nonce = i64::try_from(nonce).map_err(|e| KeyError::Other(e.to_string()))?;
+        let n = tx
             .execute(
                 "UPDATE api_key SET last_nonce = $2 WHERE id = $1 AND state = 'active' \
                  AND last_nonce < $2",
                 &[&id.as_slice(), &nonce],
             )
             .await?;
+        self.finish(tx).await?;
         Ok(n == 1)
     }
 }
