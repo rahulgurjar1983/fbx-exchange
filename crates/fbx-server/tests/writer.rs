@@ -9224,7 +9224,7 @@ struct History {
 /// occurrence removed and credited again, a shortage pausing BTC, a cursor and an outstanding
 /// cut; then an encoding-4 snapshot and a cursor after it.
 async fn custody_history(w: &World) -> (Writer, History) {
-    history_to(w, true).await
+    Box::pin(history_to(w, true)).await
 }
 
 /// [`custody_history`], or with `snapshot` false the same records with no snapshot after them,
@@ -9393,7 +9393,7 @@ async fn answers(writer: &mut Writer, h: &History) -> Vec<String> {
 #[tokio::test]
 async fn a_writer_restored_from_encoding_4_answers_as_a_writer_replayed_from_the_launch() {
     let w = world().await;
-    let (writer, h) = custody_history(&w).await;
+    let (writer, h) = Box::pin(custody_history(&w)).await;
     let count = writer.records().await.expect("records").len();
     drop(writer);
     tokio::time::sleep(PAST_LEASE).await;
@@ -10147,7 +10147,7 @@ async fn confirmed_then_settled(w: &World) -> Writer {
 #[tokio::test]
 async fn a_journal_with_confirmations_restarts_and_the_next_segment_is_confirmed_after_it() {
     let w = world().await;
-    let writer = confirmed_then_settled(&w).await;
+    let writer = Box::pin(confirmed_then_settled(&w)).await;
     drop(writer);
     tokio::time::sleep(PAST_LEASE).await;
     let mut again = w
@@ -10185,7 +10185,7 @@ enum Before {
 
 async fn journal_before(w: &World, before: Before) -> Writer {
     match before {
-        Before::Confirmed => confirmed_then_settled(w).await,
+        Before::Confirmed => Box::pin(confirmed_then_settled(w)).await,
         Before::Unconfirmed => settled_writer(w, 300_000).await,
         Before::AcrossRecovery => {
             let mut writer = settled_writer(w, 300_000).await;
@@ -10232,10 +10232,13 @@ async fn journal_before(w: &World, before: Before) -> Writer {
     }
 }
 
-#[tokio::test]
-async fn replay_refuses_a_segment_confirmed_that_breaks_section_4() {
-    type Forge = fn(&[Record]) -> (SegmentKey, Position);
-    let cases: [(&str, Before, Forge, &str); 10] = [
+/// A forged `segment_confirmed`: the position and segment it names, from the journal.
+type ForgeConfirmation = fn(&[Record]) -> (SegmentKey, Position);
+
+/// Each forged confirmation of [`replay_refuses_a_segment_confirmed_that_breaks_section_4`], with
+/// the journal before it and the reason replay gives, empty for the one taken.
+fn segment_confirmed_breaks() -> Vec<(&'static str, Before, ForgeConfirmation, &'static str)> {
+    vec![
         (
             "the next segment, as written",
             Before::Confirmed,
@@ -10317,6 +10320,13 @@ async fn replay_refuses_a_segment_confirmed_that_breaks_section_4() {
             },
             "at or before the previous confirmation's last record",
         ),
+    ]
+}
+
+/// The forged confirmations of [`segment_confirmed_breaks`] on the other journals.
+fn segment_confirmed_breaks_elsewhere()
+-> Vec<(&'static str, Before, ForgeConfirmation, &'static str)> {
+    vec![
         (
             "a range starting in the format-1 generation",
             Before::Unconfirmed,
@@ -10349,10 +10359,17 @@ async fn replay_refuses_a_segment_confirmed_that_breaks_section_4() {
             },
             "does not hold the oldest unconfirmed outcome",
         ),
-    ];
+    ]
+}
+
+#[tokio::test]
+async fn replay_refuses_a_segment_confirmed_that_breaks_section_4() {
+    let cases = segment_confirmed_breaks()
+        .into_iter()
+        .chain(segment_confirmed_breaks_elsewhere());
     for (name, before, forge, reason) in cases {
         let w = world().await;
-        let writer = journal_before(&w, before).await;
+        let writer = Box::pin(journal_before(&w, before)).await;
         let records = writer.records().await.expect("records");
         let (segment, last) = forge(&records);
         drop(writer);
@@ -10659,12 +10676,12 @@ async fn confirmed_unconfirmed_snapshot(w: &World) -> (Writer, Position) {
 async fn a_snapshot_between_a_confirmed_and_an_unconfirmed_outcome_restores_as_replay_does() {
     let w = world().await;
     let twin = world().await;
-    let (writer, covers) = confirmed_unconfirmed_snapshot(&w).await;
+    let (writer, covers) = Box::pin(confirmed_unconfirmed_snapshot(&w)).await;
     let records = writer.records().await.expect("records");
     let (_, c1_last, _, _) = confirmations(&records)[0];
     let o2 = newest_outcome(&records);
     drop(writer);
-    let (same, _) = confirmed_unconfirmed_snapshot(&twin).await;
+    let (same, _) = Box::pin(confirmed_unconfirmed_snapshot(&twin)).await;
     let head = same.head();
     drop(same);
     tokio::time::sleep(PAST_LEASE).await;
