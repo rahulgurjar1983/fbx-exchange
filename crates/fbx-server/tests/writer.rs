@@ -8971,3 +8971,22 @@ async fn restarted_2(w: &World, writer: Writer) {
         .expect("the journal with its fee ledger replays");
     assert_eq!(again.records().await.expect("records").len(), count);
 }
+
+#[tokio::test]
+async fn opening_an_account_in_the_ledger_range_under_format_2_is_refused_and_the_writer_runs_on() {
+    let w = world().await;
+    let mut writer = deposit_writer(&w, &[A]).await;
+    for id in [
+        ledger_id(Ledger::Fees, Asset::Usdt),
+        ledger_id(Ledger::House, Asset::Btc),
+        FF,
+    ] {
+        let refused = writer
+            .handle(Request::OpenAccount(id), UtcMicros::new(NOW), REF)
+            .await
+            .expect_err("an id starting with ff");
+        assert!(refused.is_refused(), "{refused:?}");
+    }
+    handle(&mut writer, Request::OpenAccount(B)).await;
+    assert!(writer.engine().has_account(B), "the writer runs on");
+}
