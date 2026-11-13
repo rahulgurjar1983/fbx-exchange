@@ -13,7 +13,7 @@ use aws_sdk_s3::types::{
 };
 use ed25519_dalek::{Signer, SigningKey};
 use fbx_api::http::{App, AppConfig, CsrfKeys, SessionConfig, TrustedHop};
-use fbx_api::keys::{Fence, Keys, MasterKey, Scope};
+use fbx_api::keys::{Fence, FenceHook, FencePoint, Keys, MasterKey, Scope};
 use fbx_api::signing::{hex, sign};
 use fbx_api::{Clock, ClockHealth, FixedFeed, ManualClock, Quote, ServiceConfig, SystemClock};
 use fbx_core::{AccountId, Price};
@@ -252,6 +252,7 @@ async fn forward(
 }
 
 struct Parts {
+    hook: Option<FenceHook>,
     lease: Duration,
     journal_admin: String,
     journal_url: String,
@@ -286,6 +287,7 @@ async fn parts() -> Parts {
         .await
         .expect("the identity schema");
     Parts {
+        hook: None,
         lease: LEASE,
         journal_admin,
         api_journal_url: journal_url.clone(),
@@ -414,11 +416,14 @@ async fn fenced_keys(p: &Parts, generation: u128) -> Keys {
         .await
         .expect("the lease")
         .get(0);
-    let keys = Keys::with_fence(
-        connect(&p.identity_admin).await,
-        MasterKey::from_bytes([9; 32]),
-        Fence { generation, epoch },
-    );
+    let client = connect(&p.identity_admin).await;
+    let master = MasterKey::from_bytes([9; 32]);
+    let fence = Fence { generation, epoch };
+    let keys = if let Some(hook) = &p.hook {
+        Keys::with_fence_hook(client, master, fence, Arc::clone(hook))
+    } else {
+        Keys::with_fence(client, master, fence)
+    };
     keys.advance_fence().await.expect("the key fence");
     keys
 }
@@ -4809,6 +4814,10 @@ async fn a_provision_interrupted_by_a_restart_activates_the_same_key_once() {
 }
 
 async fn production_page() -> Page {
+    production_page_with_hook(None).await
+}
+
+async fn production_page_with_hook(hook: Option<FenceHook>) -> Page {
     let sessions: Sessions = Arc::default();
     sessions.lock().expect("sessions").insert(
         "ory_kratos_session=k1".to_owned(),
@@ -4819,7 +4828,8 @@ async fn production_page() -> Page {
         kratos_session("sess-a1", IDENTITY_X, "aal1", true, true),
     );
     let kratos = kratos_whoami(sessions).await;
-    let p = parts().await;
+    let mut p = parts().await;
+    p.hook = hook;
     let writer = format_2_writer(&p).await;
     let s = Box::pin(serve_writer(
         p,
@@ -5171,4 +5181,63 @@ async fn pending_scope_change_resumed_after_restart_is_journaled_once() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     panic!("scope change was not installed");
+}
+
+#[tokio::test]
+async fn a_signed_order_waiting_at_admission_is_refused_once_trade_is_removed() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let resume = Arc::new(tokio::sync::Notify::new());
+    let armed = Arc::new(AtomicBool::new(false));
+    let hook: FenceHook = {
+        let (entered, resume, armed) = (
+            Arc::clone(&entered),
+            Arc::clone(&resume),
+            Arc::clone(&armed),
+        );
+        Arc::new(move |point| {
+            let (entered, resume, armed) = (
+                Arc::clone(&entered),
+                Arc::clone(&resume),
+                Arc::clone(&armed),
+            );
+            Box::pin(async move {
+                if point == FencePoint::Admit && armed.load(Ordering::SeqCst) {
+                    entered.notify_one();
+                    resume.notified().await;
+                }
+            })
+        })
+    };
+    let p = Arc::new(Box::pin(production_page_with_hook(Some(hook))).await);
+    let mut form = production_form();
+    form["permissions"] = json!(["read", "trade"]);
+    let (status, made) = p.make(&form).await;
+    assert_eq!(status, 201, "{made}");
+    let id = made["key_id"].as_str().expect("id").to_owned();
+    let key = Key {
+        id: unhex(&id),
+        secret: unhex(made["secret"].as_str().expect("secret")),
+    };
+    until_archived(&p.s).await;
+    armed.store(true, Ordering::SeqCst);
+    let order = {
+        let p = Arc::clone(&p);
+        tokio::spawn(async move {
+            p.s.call(&key, "POST", "/v1/orders", order(1, "buy", 10_000_000, 1))
+                .await
+        })
+    };
+    entered.notified().await;
+    let (status, body, _) =
+        p.s.with_cookie(
+            &p.cookie,
+            "PATCH",
+            &format!("/v1/keys/{id}"),
+            &p.write,
+            &json!({"permissions": ["read"], "ip_ranges": [], "withdraw": false}),
+        )
+        .await;
+    assert!([200, 202].contains(&status), "{body}");
+    resume.notify_one();
+    assert_eq!(order.await.expect("task").0, 403);
 }

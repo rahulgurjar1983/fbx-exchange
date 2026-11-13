@@ -429,3 +429,120 @@ async fn a_production_key_takes_only_ranges_the_journal_takes() {
         .await
         .expect("a canonical range is taken");
 }
+
+#[tokio::test]
+async fn an_admission_checks_the_state_permission_and_ranges_the_row_holds_now() {
+    use fbx_api::keys::{Admission, Permissions};
+    let (url, _db) = database().await;
+    let keys = Keys::new(connect(&url).await, MasterKey::from_bytes([1; 32]));
+    let account = AccountId::new(1);
+    let (id, _) = keys
+        .create(account, Scope::Trade, &[])
+        .await
+        .expect("create");
+    keys.activate(id).await.expect("activate");
+    let read = Permissions::new(&["read"]).expect("read");
+    let outside = "198.51.100.1".parse().expect("address");
+    let inside = "192.0.2.1".parse().expect("address");
+    assert!(
+        keys.change_permissions(id, account, read, &[])
+            .await
+            .expect("restrict")
+    );
+    assert_eq!(
+        keys.admit(id, 1, Scope::Trade, outside)
+            .await
+            .expect("admit"),
+        Admission::Permission
+    );
+    assert_eq!(
+        keys.admit(id, 1, Scope::Read, outside)
+            .await
+            .expect("admit"),
+        Admission::Refused
+    );
+    assert_eq!(
+        keys.admit(id, 2, Scope::Read, outside)
+            .await
+            .expect("admit"),
+        Admission::Admitted { open: true }
+    );
+    let range = "192.0.2.0/24".parse().expect("range");
+    assert!(
+        keys.change_permissions(id, account, read, &[range])
+            .await
+            .expect("restrict")
+    );
+    assert_eq!(
+        keys.admit(id, 3, Scope::Read, outside)
+            .await
+            .expect("admit"),
+        Admission::Address
+    );
+    assert_eq!(
+        keys.admit(id, 4, Scope::Read, inside).await.expect("admit"),
+        Admission::Admitted { open: false }
+    );
+    assert!(keys.revoke(id).await.expect("revoke"));
+    assert_eq!(
+        keys.admit(id, 5, Scope::Read, inside).await.expect("admit"),
+        Admission::Refused
+    );
+}
+
+#[tokio::test]
+async fn a_restriction_committed_while_an_admission_waits_refuses_it() {
+    use fbx_api::keys::{Admission, Permissions};
+    let (url, _db) = database().await;
+    let fence = Fence {
+        generation: 1,
+        epoch: 1,
+    };
+    let entered = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    let hook = {
+        let (entered, resume) = (Arc::clone(&entered), Arc::clone(&resume));
+        Arc::new(
+            move |point| -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> {
+                let (entered, resume) = (Arc::clone(&entered), Arc::clone(&resume));
+                Box::pin(async move {
+                    if point == FencePoint::Admit {
+                        entered.notify_one();
+                        resume.notified().await;
+                    }
+                })
+            },
+        )
+    };
+    let waiting = Keys::with_fence_hook(
+        connect(&url).await,
+        MasterKey::from_bytes([1; 32]),
+        fence,
+        hook,
+    );
+    waiting.advance_fence().await.expect("fence");
+    let current = Keys::with_fence(connect(&url).await, MasterKey::from_bytes([1; 32]), fence);
+    let account = AccountId::new(1);
+    let (id, _) = current
+        .create(account, Scope::Trade, &[])
+        .await
+        .expect("create");
+    current.activate(id).await.expect("activate");
+    let admission = tokio::spawn(async move {
+        waiting
+            .admit(id, 1, Scope::Trade, "127.0.0.1".parse().expect("ip"))
+            .await
+    });
+    entered.notified().await;
+    assert!(
+        current
+            .change_permissions(id, account, Permissions::new(&["read"]).expect("read"), &[])
+            .await
+            .expect("restrict")
+    );
+    resume.notify_one();
+    assert_eq!(
+        admission.await.expect("task").expect("admit"),
+        Admission::Permission
+    );
+}
