@@ -2560,4 +2560,23 @@ mod tests {
         let refused = Ledgers::start(terms(), &engine).expect_err("a ledger id in use");
         assert!(refused.is_refused(), "{refused:?}");
     }
+
+    #[test]
+    fn an_empty_account_holding_a_fee_ledger_id_stops_format_2_and_another_ff_account_does_not() {
+        for asset in [Asset::Btc, Asset::Eth, Asset::Trx, Asset::Usdt] {
+            let mut engine = Engine::new(EngineConfig::spec1());
+            let fees = fbx_journal::ledger_id(fbx_journal::Ledger::Fees, asset);
+            engine
+                .open_account(fees, fbx_core::Seq::new(1))
+                .expect("format 1 takes any id");
+            let refused = Ledgers::start(terms(), &engine).expect_err("a fee ledger id in use");
+            assert!(refused.is_refused(), "{asset:?}: {refused:?}");
+        }
+        let mut engine = Engine::new(EngineConfig::spec1());
+        engine
+            .open_account(AccountId::new(u128::MAX), fbx_core::Seq::new(1))
+            .expect("format 1 takes any id");
+        Ledgers::start(terms(), &engine)
+            .expect("an ff account outside the twelve ids stays a user");
+    }
 }

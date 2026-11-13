@@ -15,9 +15,9 @@ use fbx_io::{JournalDb, SegmentStore, install};
 use fbx_journal::{
     AdjustReason, Asset, AssetLimits, AttemptKind, Block, Body, BroadcastResult, Chain, Checkpoint,
     Custody, CustodyBalance, CustodyEvent, Feed, FinalOut, Generation, Identity, Ledger, Limits,
-    MarketLimits, OperatorKey, OperatorSignature, Position, ProofAttempt, QuarantineReason, Rail,
-    RailHeight, Record, RecordFormat, SealedState, SkipReason, Spender, SuspenseReason, UtcMicros,
-    ledger_id, walk,
+    MarketLimits, Opening, OperatorKey, OperatorSignature, PerAsset, Position, ProofAttempt,
+    QuarantineReason, Rail, RailHeight, Record, RecordFormat, SealedState, SkipReason, Spender,
+    SuspenseReason, UtcMicros, ledger_id, walk,
 };
 use fbx_server::{
     AddressAsk, AttemptView, ChainReading, Cut, Disposed, Landing, Request, Resume,
@@ -8743,4 +8743,231 @@ async fn replay_refuses_a_format_2_snapshot_record_of_an_older_encoding_or_other
             "a format-2 snapshot record of encoding {format} naming other bytes"
         );
     }
+}
+
+const FF: AccountId = AccountId::new(u128::MAX);
+
+/// A format-1 journal whose fills charged fees: [`session`], then its B and F per asset.
+async fn fees_charged(w: &World) -> (Writer, Opening) {
+    let mut first = w.start("a").await;
+    session(&mut first).await;
+    let fees = first.engine().fee_account();
+    assert!(fees > 0, "the session's fills charged fees");
+    let held = |asset: Asset| -> u128 {
+        [A, B]
+            .into_iter()
+            .map(|a| {
+                let f = first.engine().funds(a);
+                match asset {
+                    Asset::Btc => f.btc_available + f.btc_reserved,
+                    _ => f.usdt_available + f.usdt_reserved,
+                }
+            })
+            .sum()
+    };
+    let opening = Opening {
+        baseline: PerAsset {
+            btc: held(Asset::Btc),
+            usdt: held(Asset::Usdt) + fees,
+            ..PerAsset::default()
+        },
+        fees: PerAsset {
+            usdt: fees,
+            ..PerAsset::default()
+        },
+    };
+    (first, opening)
+}
+
+#[tokio::test]
+async fn an_upgrade_states_its_parents_baseline_and_fees_and_a_restart_replays_it() {
+    let w = world().await;
+    let (first, opening) = fees_charged(&w).await;
+    drop(first);
+    tokio::time::sleep(PAST_LEASE).await;
+    let upgraded = w
+        .start_format_2_with("b", signed_custody(regtest()))
+        .await
+        .expect("the upgrade");
+    let stated = upgraded
+        .records()
+        .await
+        .expect("records")
+        .into_iter()
+        .find_map(|r| match r.body {
+            Body::FormatUpgrade { opening, .. } => Some(opening),
+            _ => None,
+        })
+        .expect("the upgrade record");
+    assert_eq!(stated, opening, "B and F of the parent");
+    drop(upgraded);
+    tokio::time::sleep(PAST_LEASE).await;
+    w.start_format_2_with("c", signed_custody(regtest()))
+        .await
+        .expect("replay takes the upgrade it would write");
+}
+
+#[tokio::test]
+async fn replay_refuses_an_upgrade_whose_baseline_or_fees_is_not_its_parents() {
+    for (what, change) in [
+        ("as written", (0, 0)),
+        ("a baseline one higher", (1, 0)),
+        ("fees one higher", (0, 1)),
+    ] {
+        let w = world().await;
+        let (first, mut opening) = fees_charged(&w).await;
+        drop(first);
+        tokio::time::sleep(PAST_LEASE).await;
+        opening.baseline.usdt += change.0;
+        opening.fees.usdt += change.1;
+        let mut db = JournalDb::connect(&w.writer_url, "forger", LEASE)
+            .await
+            .expect("the lease is free");
+        let chain = Chain::resume(
+            db.tail().await.expect("tail").expect("a journal"),
+            RecordFormat::One,
+        );
+        let (_, record) = chain
+            .upgrade_with(
+                G2,
+                UtcMicros::new(T0 + 100_000_000),
+                signed_custody(regtest()),
+                opening,
+            )
+            .expect("an upgrade");
+        db.append(&[record]).await.expect("appended");
+        drop(db);
+        tokio::time::sleep(PAST_LEASE).await;
+        let started = w.start_format_2_with("b", signed_custody(regtest())).await;
+        assert_eq!(started.is_ok(), change == (0, 0), "an upgrade {what}");
+    }
+}
+
+/// The balances of the block that follows the record at `at` in `records`.
+fn block_after(records: &[Record], at: Position) -> Vec<(Option<AccountId>, Body)> {
+    records
+        .iter()
+        .skip_while(|r| r.position != at)
+        .skip(1)
+        .take_while(|r| {
+            matches!(
+                r.body,
+                Body::Balance { .. } | Body::CustodyBalance(_) | Body::Fill { .. }
+            )
+        })
+        .filter(|r| !matches!(r.body, Body::Fill { .. }))
+        .map(|r| (r.account, r.body.clone()))
+        .collect()
+}
+
+#[tokio::test]
+async fn an_outcome_charging_fees_writes_the_fee_ledgers_balance_last_in_its_block() {
+    let w = world().await;
+    let mut first = w.start("a").await;
+    for account in [A, FF] {
+        handle(&mut first, Request::OpenAccount(account)).await;
+        handle(&mut first, Request::Faucet(account, 0)).await;
+    }
+    drop(first);
+    tokio::time::sleep(PAST_LEASE).await;
+    let mut writer = w
+        .start_format_2_with("b", signed_custody(regtest()))
+        .await
+        .expect("the upgrade");
+    let houses = [
+        adjustment(Asset::Btc, 1_000_000_000, AdjustReason::Gain, 1),
+        adjustment(Asset::Usdt, 1_000_000_000_000, AdjustReason::Gain, 2),
+    ];
+    for gain in houses {
+        adjust(&mut writer, gain).await.expect("a gain");
+    }
+    for (account, side, client) in [(A, Side::Buy, 11), (FF, Side::Sell, 12)] {
+        accepted(&mut writer, place(account, client, side, 10_000_000, 2)).await;
+    }
+    writer
+        .seal(
+            UtcMicros::new(T0 + 180_000_000),
+            UtcMicros::new(T0 + 180_000_100),
+            REF,
+        )
+        .await
+        .expect("seal");
+    writer
+        .outcome(UtcMicros::new(T0 + 180_000_200), TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("outcome");
+    let records = writer.records().await.expect("records");
+    let outcome = records
+        .iter()
+        .rev()
+        .find(|r| matches!(r.body, Body::Outcome { .. }))
+        .expect("an outcome")
+        .position;
+    let block = block_after(&records, outcome);
+    let fees = writer.engine().fee_account();
+    assert!(fees > 0);
+    let last = block.last().cloned().expect("a block");
+    assert_eq!(
+        last,
+        ledger_balance(
+            Ledger::Fees,
+            Asset::Usdt,
+            i128::try_from(fees).expect("fits")
+        ),
+        "the fee ledger's balance, last"
+    );
+    let accounts: Vec<Option<AccountId>> = block.iter().map(|(a, _)| *a).collect();
+    let ff = accounts
+        .iter()
+        .position(|a| *a == Some(FF))
+        .expect("FF's balance");
+    assert!(
+        ff < accounts.len() - 1,
+        "a user whose id starts with ff comes before the ledger"
+    );
+    assert_eq!(
+        accounts
+            .iter()
+            .filter(|a| **a == Some(ledger_id(Ledger::Fees, Asset::Usdt)))
+            .count(),
+        1,
+        "once"
+    );
+    writer
+        .seal(
+            UtcMicros::new(T0 + 240_000_000),
+            UtcMicros::new(T0 + 240_000_100),
+            REF,
+        )
+        .await
+        .expect("seal");
+    writer
+        .outcome(UtcMicros::new(T0 + 240_000_200), TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("an outcome with no fill");
+    let records = writer.records().await.expect("records");
+    let quiet = records
+        .iter()
+        .rev()
+        .find(|r| matches!(r.body, Body::Outcome { .. }))
+        .expect("an outcome")
+        .position;
+    assert!(
+        block_after(&records, quiet)
+            .iter()
+            .all(|(a, _)| *a != Some(ledger_id(Ledger::Fees, Asset::Usdt))),
+        "an outcome charging no fee writes no fee-ledger balance"
+    );
+    restarted_2(&w, writer).await;
+}
+
+async fn restarted_2(w: &World, writer: Writer) {
+    let count = writer.records().await.expect("records").len();
+    drop(writer);
+    tokio::time::sleep(PAST_LEASE).await;
+    let again = w
+        .start_format_2_with("c", signed_custody(regtest()))
+        .await
+        .expect("the journal with its fee ledger replays");
+    assert_eq!(again.records().await.expect("records").len(), count);
 }
