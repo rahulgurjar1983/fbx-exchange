@@ -35,7 +35,9 @@ pub struct Markets {
     /// force.
     pub next: Option<MarketLimits>,
     /// The record that last changed any of the above; `None` while they are format 1's from
-    /// the launch on. An answer that shows them is at or after it.
+    /// the launch on. An answer that shows them is at or after it. After a restore from an
+    /// encoding-4 snapshot, which does not hold it, it is the snapshot's position: at or after
+    /// the record that changed them, so that rule still holds.
     pub at: Option<Position>,
 }
 

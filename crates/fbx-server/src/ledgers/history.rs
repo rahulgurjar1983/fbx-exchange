@@ -243,7 +243,8 @@ impl Ledgers {
                     rec.adjusted_since = true;
                 }
             }
-            CustodyEvent::LimitsChanged { nonce, .. } => {
+            CustodyEvent::LimitsChanged { limits, nonce, .. } => {
+                self.limits = **limits;
                 self.nonces.insert(*nonce);
             }
             _ => {}

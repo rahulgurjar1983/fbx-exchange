@@ -649,6 +649,15 @@ impl Ledgers {
         })
     }
 
+    /// Every account a withdrawal hold or a debt names.
+    pub(crate) fn custody_accounts(&self) -> BTreeSet<AccountId> {
+        self.held
+            .keys()
+            .chain(self.debt.keys())
+            .map(|(account, _)| *account)
+            .collect()
+    }
+
     /// B of the asset (section 4): U + F at the upgrade's parent, 0 after a format-2 launch.
     pub(crate) fn baseline(&self, asset: Asset) -> i128 {
         self.baseline.get(&asset).copied().unwrap_or(0)

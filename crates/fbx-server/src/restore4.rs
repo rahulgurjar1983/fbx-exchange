@@ -2,7 +2,7 @@
 //! state, its custody keys filled in and checked against the journal's custody records read in
 //! bounded pages, and the rest of section 6's restore checks by bounded reads.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 
 use fbx_budget::{Op, REPLAY_CHUNK, Threshold};
 use fbx_core::AccountId;
@@ -76,6 +76,17 @@ pub(crate) async fn restore(db: &mut JournalDb, v: &Value) -> Restored {
     };
     if let Err(why) = same_terms(&terms, ledgers.terms()) {
         return Ok(Err(why));
+    }
+    let listed = if upgraded {
+        RULE_VERSION
+    } else {
+        RULE_VERSION_2
+    };
+    if ledgers.listed != listed {
+        return Ok(Err(format!(
+            "its listing's rule version {} is not {listed}, the generation's",
+            ledgers.listed
+        )));
     }
     let mut scratch = Ledgers::start(terms.clone(), &Engine::new(EngineConfig::spec1()))
         .map_err(|e| WriterError::unexpected(e.to_string()))?;
@@ -294,8 +305,9 @@ async fn confirmed_at(
     Ok(Ok(()))
 }
 
-/// Every house and suspense entry, and every engine account's withdrawal hold and debt, against
-/// the newest `balance` for it at `through` (one bounded read each).
+/// Every house and suspense entry, and the withdrawal hold and debt of every account the engine or
+/// the custody state names, against the newest `balance` for it at `through` (one bounded read
+/// each), so a hold or debt for an account the engine does not hold is checked too.
 async fn balances_at(
     db: &mut JournalDb,
     through: u64,
@@ -317,7 +329,8 @@ async fn balances_at(
             }
         }
     }
-    let accounts: Vec<AccountId> = book.engine.state().accounts.keys().copied().collect();
+    let mut accounts: BTreeSet<AccountId> = book.engine.state().accounts.keys().copied().collect();
+    accounts.extend(ledgers.custody_accounts());
     for account in accounts {
         for asset in [Asset::Btc, Asset::Usdt] {
             let (available, hold) = newest(db, account, asset, through).await?;
