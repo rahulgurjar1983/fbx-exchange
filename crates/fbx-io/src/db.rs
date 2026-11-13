@@ -588,6 +588,51 @@ impl JournalDb {
         self.segment_keys(1).await
     }
 
+    /// The keys of the defined segments whose first record is at or after `first`, at most
+    /// [`fbx_budget::REPLAY_CHUNK`] of them, rising: one page of a start's catch-up (record
+    /// format 2, section 2).
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error.
+    pub async fn segments_page(&self, first: u64) -> Result<Vec<SegmentKey>, IoError> {
+        self.statement();
+        let limit = i64::try_from(fbx_budget::REPLAY_CHUNK)
+            .map_err(|_e| IoError::invalid("a page past i64::MAX"))?;
+        bounded(async {
+            self.client
+                .query(
+                    "SELECT generation, first FROM segment WHERE first >= $1 ORDER BY first LIMIT $2",
+                    &[&seq_param(first)?, &limit],
+                )
+                .await?
+                .iter()
+                .map(|r| Ok(SegmentKey::new(generation(r.get(0))?, seq_value(r.get(1))?)))
+                .collect()
+        })
+        .await
+    }
+
+    /// The generation and last record of the defined segment whose first record is `first`.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error.
+    pub async fn segment_row(&self, first: u64) -> Result<Option<(Generation, u64)>, IoError> {
+        self.statement();
+        bounded(async {
+            self.client
+                .query_opt(
+                    "SELECT generation, last FROM segment WHERE first = $1",
+                    &[&seq_param(first)?],
+                )
+                .await?
+                .map(|r| Ok((generation(r.get(0))?, seq_value(r.get(1))?)))
+                .transpose()
+        })
+        .await
+    }
+
     /// The keys of every defined segment that starts at `first` or later, in order.
     ///
     /// # Errors

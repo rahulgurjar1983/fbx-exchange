@@ -158,6 +158,7 @@ impl Writer {
             clock_error_ns,
             true,
             None,
+            None,
         ))
         .await
     }
@@ -187,6 +188,39 @@ impl Writer {
             clock_error_ns,
             true,
             Some(custody),
+            None,
+        ))
+        .await
+    }
+
+    /// [`Writer::start_format_2`] with `stamp`, the server's trusted clock, set before the start
+    /// confirms what it must (record format 2, section 2): every archived segment of a format-2
+    /// generation that holds an outcome and has no `segment_confirmed`, oldest first, each with
+    /// its own fresh reading, before the start commits a restored batch's outcome.
+    ///
+    /// # Errors
+    ///
+    /// As [`Writer::start_format_2`], and fails if a segment waits for its confirmation while
+    /// `stamp` answers `None`, or if a confirmation names no defined segment or another last
+    /// record than its segment's row, naming the segment.
+    pub async fn start_format_2_stamped(
+        db: JournalDb,
+        store: SegmentStore,
+        generation: Generation,
+        now: UtcMicros,
+        clock_error_ns: u64,
+        custody: Custody,
+        stamp: impl FnMut() -> Option<(UtcMicros, u64)> + Send + 'static,
+    ) -> Result<Self, WriterError> {
+        Box::pin(Self::begin(
+            db,
+            store,
+            generation,
+            now,
+            clock_error_ns,
+            true,
+            Some(custody),
+            Some(Box::new(stamp)),
         ))
         .await
     }
@@ -214,6 +248,7 @@ impl Writer {
             clock_error_ns,
             false,
             None,
+            None,
         ))
         .await
     }
@@ -226,6 +261,7 @@ impl Writer {
         clock_error_ns: u64,
         use_snapshots: bool,
         custody: Option<Custody>,
+        stamp: Option<Box<Stamp>>,
     ) -> Result<Self, WriterError> {
         db.renew().await?;
         let restored = if use_snapshots {
@@ -293,10 +329,12 @@ impl Writer {
             found: Position::new(generation, 0),
             asks: BTreeMap::new(),
             pending: None,
-            stamp: None,
+            stamp,
         };
         writer.renew_now().await?;
         writer.found = writer.head();
+        writer.check_confirmations().await?;
+        writer.catch_up().await?;
         if writer.book.is_sealed() {
             writer.outcome(now, clock_error_ns).await?;
         }
@@ -447,6 +485,89 @@ impl Writer {
     /// but not confirmed, and no further segment is defined.
     pub fn set_stamp(&mut self, stamp: impl FnMut() -> Option<(UtcMicros, u64)> + Send + 'static) {
         self.stamp = Some(Box::new(stamp));
+    }
+
+    /// Checks every `segment_confirmed` on the active chain against its segment's row, a page at
+    /// a time with a lease check before each read (record format 2, section 2): one that names
+    /// no defined segment, or another last record than the row's, refuses the start, naming the
+    /// segment.
+    async fn check_confirmations(&mut self) -> Result<(), WriterError> {
+        let through = self.chain.head().position.seq();
+        let mut after = 0;
+        loop {
+            check(&mut self.db, Threshold::Unit).await?;
+            let page = self
+                .db
+                .kind_page("segment_confirmed", after, through)
+                .await?;
+            let Some(newest) = page.last() else {
+                return Ok(());
+            };
+            after = newest.position.seq();
+            for r in &page {
+                let Body::SegmentConfirmed { segment, last, .. } = r.body else {
+                    continue;
+                };
+                check(&mut self.db, Threshold::Unit).await?;
+                let row = self.db.segment_row(segment.first()).await?;
+                if row != Some((segment.generation(), last.seq())) {
+                    return Err(WriterError::unexpected(format!(
+                        "the segment_confirmed at {} names segment {segment} ending at {last}, which is not its row's",
+                        r.position
+                    )));
+                }
+            }
+        }
+    }
+
+    /// Confirms every archived segment of a format-2 generation that holds an outcome and has
+    /// no confirmation, oldest first, each in its own transaction with its own fresh reading:
+    /// only segments inside the unbroken run the bucket holds, so a segment defined but not put
+    /// is never confirmed (record format 2, section 2).
+    async fn catch_up(&mut self) -> Result<(), WriterError> {
+        let Some(acknowledged) = self.archiver.acknowledged().map(|c| c.position.seq()) else {
+            return Ok(());
+        };
+        let mut from = self
+            .book
+            .confirmed
+            .last
+            .map_or(1, |last| last.seq().saturating_add(1));
+        loop {
+            check(&mut self.db, Threshold::Unit).await?;
+            let keys = self.db.segments_page(from).await?;
+            if keys.is_empty() {
+                return Ok(());
+            }
+            for key in keys {
+                if key.first() > acknowledged {
+                    return Ok(());
+                }
+                check(&mut self.db, Threshold::Unit).await?;
+                let Some((_, last)) = self.db.segment_row(key.first()).await? else {
+                    return Err(WriterError::unexpected(format!(
+                        "segment {key} is listed but has no row"
+                    )));
+                };
+                if last > acknowledged {
+                    return Ok(());
+                }
+                check(&mut self.db, Threshold::Unit).await?;
+                let outcome = self
+                    .db
+                    .oldest_of_kind("outcome", key.first().saturating_sub(1), last)
+                    .await?;
+                if outcome.is_some_and(|r| r.format == RecordFormat::Two) {
+                    let segment = Stopped {
+                        key,
+                        last: Position::new(key.generation(), last),
+                    };
+                    self.pending = Some(segment);
+                    self.confirm(segment).await?;
+                }
+                from = last.saturating_add(1);
+            }
+        }
     }
 
     /// Journals `segment_confirmed` for the segment just put, alone in its own transaction,
