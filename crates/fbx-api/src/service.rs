@@ -341,6 +341,29 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
         Ok(position)
     }
 
+    /// Journals a revocation, returning a position that includes it.
+    ///
+    /// # Errors
+    /// Fails if the writer refuses the revocation or stops.
+    pub async fn revoke_key(
+        &mut self,
+        account: fbx_core::AccountId,
+        id: [u8; 16],
+    ) -> Result<Position, WriterError> {
+        let reading = self.read();
+        let (now, _) = self.stamp(&reading);
+        match self.writer.revoke_key(account, id, now).await {
+            Ok(position) => {
+                self.wrote();
+                Ok(position)
+            }
+            Err(error) if error.to_string() == "refused: a second key revocation" => {
+                Ok(self.writer.head())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// The next scheduled time to seal or skip, once the clock has placed the schedule.
     #[must_use]
     pub fn next_seal(&self) -> Option<UtcMicros> {

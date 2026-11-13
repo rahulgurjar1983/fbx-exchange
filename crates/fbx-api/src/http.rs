@@ -191,6 +191,11 @@ enum Read {
 }
 
 enum Command {
+    RevokeKey {
+        account: AccountId,
+        id: [u8; 16],
+        reply: oneshot::Sender<Result<Position, String>>,
+    },
     CreateKey {
         creation: crate::keys::PendingCreation,
         reply: oneshot::Sender<Result<Position, String>>,
@@ -299,6 +304,9 @@ impl App {
         app.resume_provisioning()
             .await
             .map_err(|e| format!("key provisioning: {e}"))?;
+        app.resume_changes()
+            .await
+            .map_err(|e| format!("key changes: {e}"))?;
         Ok(app)
     }
 
@@ -309,6 +317,37 @@ impl App {
 }
 
 impl AppState {
+    fn revoke(self: &Arc<Self>, id: [u8; 16], account: AccountId) {
+        let state = Arc::clone(self);
+        tokio::spawn(async move {
+            let (reply, result) = oneshot::channel();
+            if state
+                .commands
+                .send(Command::RevokeKey { account, id, reply })
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let Ok(Ok(position)) = result.await else {
+                return;
+            };
+            let mut acknowledged = state.acknowledged.clone();
+            loop {
+                if acknowledged
+                    .borrow_and_update()
+                    .is_some_and(|p| p.seq() >= position.seq())
+                {
+                    let _ = state.keys.finish_change(id).await;
+                    return;
+                }
+                if acknowledged.changed().await.is_err() {
+                    return;
+                }
+            }
+        });
+    }
+
     fn provision(self: &Arc<Self>, id: [u8; 16]) {
         let state = Arc::clone(self);
         tokio::spawn(async move {
@@ -355,6 +394,19 @@ impl App {
     pub async fn resume_provisioning(&self) -> Result<(), crate::keys::KeyError> {
         for row in self.state.keys.pending_creations().await? {
             self.provision(row.id);
+        }
+        Ok(())
+    }
+
+    /// Resumes unfinished revocations.
+    ///
+    /// # Errors
+    /// Fails if unfinished changes cannot be read.
+    pub async fn resume_changes(&self) -> Result<(), crate::keys::KeyError> {
+        for row in self.state.keys.pending_changes().await? {
+            if row.kind == "revoke" {
+                self.state.revoke(row.id, row.account);
+            }
         }
         Ok(())
     }
@@ -503,6 +555,10 @@ async fn run<C: Clock + 'static, F: Feed>(
                 let Some(command) = command else { break };
                 match command {
                     _ if stopped => command.reply(Err(Fail::Stopped)),
+                    Command::RevokeKey { account, id, reply } => {
+                        let result = service.revoke_key(account, id).await.map_err(|e| e.to_string());
+                        let _ = reply.send(result);
+                    }
                     Command::CreateKey { creation, reply } => {
                         let result = service.create_key(creation).await.map_err(|e| e.to_string());
                         let _ = reply.send(result);
@@ -582,7 +638,7 @@ async fn run<C: Clock + 'static, F: Feed>(
 impl Command {
     fn reply(self, outcome: Result<Answer, Fail>) {
         let reply = match self {
-            Self::CreateKey { reply, .. } => {
+            Self::CreateKey { reply, .. } | Self::RevokeKey { reply, .. } => {
                 let _ = reply.send(Err("the writer has stopped".to_owned()));
                 return;
             }
@@ -2230,19 +2286,59 @@ async fn key_revoke(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let key = match st.owned_key(&headers, peer, &id).await {
-        Ok(k) => k,
+    let account = match st.page_account(&headers, peer, Scope::Trade).await {
+        Ok(account) => account,
         Err(e) => return st.error(e),
+    };
+    let Some(key) = key_id(&id) else {
+        return st.error(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "no such key",
+        ));
     };
     if let Err(e) = st.gate() {
         return st.error(e);
     }
     match st
-        .bounded("the key store is unavailable", st.keys.revoke(key))
+        .bounded(
+            "the key store is unavailable",
+            st.keys.begin_revoke(key, account),
+        )
         .await
     {
-        Ok(_) => st.keys_answer(json!({"done": true})),
-        Err(e) => st.error(e),
+        Ok(Some(_)) => (),
+        Ok(None) => {
+            return st.error(ApiError::new(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "no such key",
+            ));
+        }
+        Err(e) => return st.error(e),
+    }
+    st.revoke(key, account);
+    let delivery = async {
+        loop {
+            if !st
+                .keys
+                .pending_changes()
+                .await?
+                .iter()
+                .any(|row| row.id == key && row.kind == "revoke")
+            {
+                return Ok::<_, KeyError>(());
+            }
+            tokio::time::sleep(fbx_budget::TICK).await;
+        }
+    };
+    if matches!(
+        tokio::time::timeout(fbx_budget::KEY_DELIVERY_WAIT, Box::pin(delivery)).await,
+        Ok(Ok(()))
+    ) {
+        st.keys_answer(json!({"done": true}))
+    } else {
+        (StatusCode::ACCEPTED, Json(json!({"done": false}))).into_response()
     }
 }
 

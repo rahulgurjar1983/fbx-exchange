@@ -166,6 +166,17 @@ pub struct PendingCreation {
     pub ranges: Vec<String>,
 }
 
+/// A key change awaiting archival.
+#[derive(Debug, Clone)]
+pub struct PendingChange {
+    /// The key identifier.
+    pub id: [u8; 16],
+    /// The account identifier.
+    pub account: AccountId,
+    /// The change kind.
+    pub kind: String,
+}
+
 /// A key as the API checks it. Printing it never shows the secret.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Key {
@@ -762,6 +773,78 @@ impl Keys {
             .await?;
         self.finish(tx).await?;
         Ok(n == 1)
+    }
+
+    /// Starts an owned key's revocation, returning whether it changed, or none if absent.
+    ///
+    /// # Errors
+    /// Fails if the fence moved or the database fails.
+    pub async fn begin_revoke(
+        &self,
+        id: [u8; 16],
+        account: AccountId,
+    ) -> Result<Option<bool>, KeyError> {
+        let mut client = self.client.lock().await;
+        let tx = client.transaction().await?;
+        let row = tx
+            .query_opt(
+                "SELECT state FROM api_key WHERE id = $1 AND account = $2 FOR UPDATE",
+                &[&id.as_slice(), &account.get().to_be_bytes().as_slice()],
+            )
+            .await?;
+        let changed = if let Some(row) = row {
+            let state: String = row.get(0);
+            if state == "revoked" {
+                Some(false)
+            } else {
+                tx.execute("UPDATE api_key SET state = 'revoked', pending_kind = 'revoke', pending_permissions = NULL, pending_ranges = NULL WHERE id = $1", &[&id.as_slice()]).await?;
+                Some(true)
+            }
+        } else {
+            None
+        };
+        self.finish(tx).await?;
+        Ok(changed)
+    }
+
+    /// Clears an archived pending change.
+    ///
+    /// # Errors
+    /// Fails if the fence moved or the database fails.
+    pub async fn finish_change(&self, id: [u8; 16]) -> Result<(), KeyError> {
+        let mut client = self.client.lock().await;
+        let tx = client.transaction().await?;
+        tx.execute("UPDATE api_key SET pending_kind = NULL, pending_permissions = NULL, pending_ranges = NULL WHERE id = $1 AND pending_kind = 'revoke'", &[&id.as_slice()]).await?;
+        self.finish(tx).await
+    }
+
+    /// Lists changes awaiting archival.
+    ///
+    /// # Errors
+    /// Fails if the database or stored identifiers are invalid.
+    pub async fn pending_changes(&self) -> Result<Vec<PendingChange>, KeyError> {
+        let client = self.client.lock().await;
+        let rows = client
+            .query(
+                "SELECT id, account, pending_kind FROM api_key WHERE pending_kind IS NOT NULL",
+                &[],
+            )
+            .await?;
+        rows.into_iter()
+            .map(|row| {
+                let bytes = |index| -> Result<[u8; 16], KeyError> {
+                    let value: Vec<u8> = row.get(index);
+                    value
+                        .try_into()
+                        .map_err(|_value| KeyError::Other("invalid change identifier".into()))
+                };
+                Ok(PendingChange {
+                    id: bytes(0)?,
+                    account: AccountId::new(u128::from_be_bytes(bytes(1)?)),
+                    kind: row.get(2),
+                })
+            })
+            .collect()
     }
 
     /// Ends a key for good, without decrypting it; says whether a key had this id.
