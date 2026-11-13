@@ -10745,3 +10745,103 @@ async fn a_snapshot_between_a_confirmed_and_an_unconfirmed_outcome_restores_as_r
         .expect_err("a confirmation skipping O2's segment");
     assert!(refused.is_replay(), "{refused}");
 }
+
+#[tokio::test]
+async fn a_clock_read_slower_than_its_bound_leaves_the_confirmation_waiting() {
+    let w = world().await;
+    let mut writer = settled_writer(&w, 300_000).await;
+    writer.set_stamp(|| {
+        std::thread::sleep(Duration::from_millis(600));
+        Some((UtcMicros::new(T0 + 300_000_000), 300_000))
+    });
+    let refused = writer.archive().await.expect_err("a stale stamp");
+    assert!(refused.is_refused(), "{refused}");
+    assert!(
+        confirmations(&writer.records().await.expect("records")).is_empty(),
+        "nothing committed on a stale stamp"
+    );
+    writer.set_stamp(|| Some((UtcMicros::new(T0 + 300_000_000), 300_000)));
+    writer.archive().await.expect("a fresh stamp confirms it");
+    assert_eq!(
+        confirmations(&writer.records().await.expect("records")).len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_published_page_outside_one_to_the_page_size_is_refused() {
+    let w = world().await;
+    let writer = settled_writer(&w, 300_000).await;
+    for limit in [0, -1, fbx_server::PUBLISHED_PAGE + 1] {
+        assert!(
+            writer.published_page((0, 0), limit).await.is_err(),
+            "a page of {limit}"
+        );
+    }
+    assert!(writer.published_page((0, 0), 1).await.is_ok());
+}
+
+#[tokio::test]
+async fn a_cursor_saved_while_an_outcome_waits_sees_it_once_it_is_confirmed() {
+    let w = world().await;
+    let mut writer = settled_writer(&w, 300_000).await;
+    writer.archive().await.expect("O1 confirmed");
+    let first = writer.published((0, 0)).await.expect("a page");
+    assert_eq!(first.len(), 1);
+    let cursor = (first[0].watermark.seq(), first[0].outcome.seq());
+    crossing(&mut writer, 12, T0 + 240_000_000).await;
+    writer
+        .outcome(UtcMicros::new(T0 + 240_000_200), TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("O2");
+    writer.set_stamp(|| None);
+    assert!(writer.archive().await.is_err(), "O2 put, unconfirmed");
+    assert!(
+        writer.published(cursor).await.expect("a page").is_empty(),
+        "O2 not yet public"
+    );
+    writer.set_stamp(|| Some((UtcMicros::new(T0 + 300_000_000), 300_000)));
+    writer.archive().await.expect("O2 confirmed");
+    let next = writer.published(cursor).await.expect("a page");
+    assert_eq!(
+        next.iter().map(|p| p.outcome).collect::<Vec<_>>(),
+        vec![newest_outcome(&writer.records().await.expect("records"))],
+        "the saved cursor reaches O2 once it is confirmed"
+    );
+}
+
+#[tokio::test]
+async fn a_confirmation_that_fails_after_its_put_stops_the_writer_and_the_next_start_confirms_once()
+{
+    let w = world().await;
+    let mut writer = settled_writer(&w, 300_000).await;
+    writer.set_stamp(|| None);
+    assert!(writer.archive().await.is_err(), "put, unconfirmed");
+    tokio::time::sleep(PAST_LEASE).await;
+    let taker = JournalDb::connect(&w.writer_url, "taker", LEASE)
+        .await
+        .expect("the lease ran out, so another writer takes it");
+    drop(taker);
+    writer.set_stamp(|| Some((UtcMicros::new(T0 + 300_000_000), 300_000)));
+    assert!(
+        writer.archive().await.is_err(),
+        "the confirmation cannot commit without the lease"
+    );
+    assert!(
+        writer.is_stopped(),
+        "a failed confirmation stops the writer"
+    );
+    drop(writer);
+    tokio::time::sleep(PAST_LEASE).await;
+    let mut started = w
+        .start_format_2_with("c", signed_custody(regtest()))
+        .await
+        .expect("a start");
+    started.archive().await.expect("archived on");
+    let found = confirmations(&started.records().await.expect("records"));
+    assert_eq!(
+        found.len(),
+        1,
+        "one confirmation, none lost or doubled: {found:?}"
+    );
+}
