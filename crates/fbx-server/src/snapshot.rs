@@ -341,6 +341,18 @@ mod tests {
     }
 
     #[test]
+    fn an_encoding_3_answer_rejected_by_a_format_2_name_is_refused() {
+        for name in ["frozen", "price_range", "value_too_large", "faucet_empty"] {
+            let why = refused(|v| {
+                let accounts = field(field(field(v, "book"), "engine"), "accounts");
+                let answer = item(item(field(item(item(accounts, 0), 1), "answers"), 3), 1);
+                *field(field(answer, "reply"), "reason") = ciborium::Value::Text(name.to_owned());
+            });
+            assert!(why.contains(name), "{name}: {why}");
+        }
+    }
+
+    #[test]
     fn an_encoding_3_amount_past_2_64_is_refused_by_its_range() {
         let past = ciborium::Value::Tag(
             2,

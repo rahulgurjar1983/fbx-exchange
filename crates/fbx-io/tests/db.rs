@@ -1605,3 +1605,110 @@ async fn an_append_with_under_a_millisecond_left_after_its_margin_is_not_sent() 
     assert!(w.tail().await.expect("tail").is_none());
     w.append(&r).await.expect("the same records still append");
 }
+
+/// The kinds spec 1c section 4 adds in format 2, typed from its table.
+const SECTION_4_KINDS: [&str; 26] = [
+    "format_upgrade",
+    "deposit_address",
+    "house_address",
+    "house_funded",
+    "foreign_received",
+    "deposit_quarantined",
+    "deposit_credited",
+    "deposit_suspense",
+    "deposit_removed",
+    "suspense_credited",
+    "withdrawal_requested",
+    "withdrawal_cancelled",
+    "withdrawal_prepared",
+    "withdrawal_sent",
+    "withdrawal_broadcast",
+    "withdrawal_completed",
+    "withdrawal_reopened",
+    "withdrawal_paid_twice",
+    "withdrawal_paid_twice_reversed",
+    "withdrawal_failed",
+    "withdrawal_failure_reversed",
+    "house_adjusted",
+    "limits_changed",
+    "custody_cursor",
+    "reconciliation",
+    "segment_confirmed",
+];
+
+#[tokio::test]
+async fn the_database_refuses_every_format_2_kind_in_a_format_1_generation() {
+    #[derive(serde::Deserialize)]
+    struct Line {
+        line: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct Journal {
+        lines: Vec<Line>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Vectors {
+        journals: Vec<Journal>,
+    }
+    let format_2: Vectors = serde_json::from_str(include_str!(
+        "../../fbx-journal/tests/record_lines_format2.json"
+    ))
+    .expect("the format-2 lines");
+    let kind = |line: &str| -> String {
+        let v: serde_json::Value = serde_json::from_str(line).expect("JSON");
+        v["kind"].as_str().expect("a kind").to_owned()
+    };
+    let firsts: Vec<(&str, String)> = SECTION_4_KINDS
+        .iter()
+        .map(|k| {
+            let line = format_2.journals[0]
+                .lines
+                .iter()
+                .find(|l| kind(&l.line) == *k)
+                .unwrap_or_else(|| panic!("{k}: a vector"));
+            (*k, line.line.clone())
+        })
+        .collect();
+    let db = fresh().await;
+    let r = records(3);
+    let mut w = writer(&db, "a", Duration::from_secs(30)).await;
+    w.append(&r).await.expect("format 1");
+    let tail: serde_json::Value =
+        serde_json::from_str(&r[2].to_line().expect("line")).expect("JSON");
+    let prev = r[2].hash().expect("hash").to_string();
+    let raw = connect(&db.writer_url).await;
+    for (k, line) in &firsts {
+        let mut v: serde_json::Value = serde_json::from_str(line).expect("JSON");
+        v["fmt"] = json!(1);
+        v["gen"] = tail["gen"].clone();
+        v["seq"] = json!(4);
+        v["prev"] = json!(prev);
+        let err = raw
+            .execute(
+                "SELECT fbx_append($1, $2)",
+                &[&w.epoch(), &vec![v.to_string()]],
+            )
+            .await
+            .expect_err(k);
+        assert_eq!(
+            err.code().map(tokio_postgres::error::SqlState::code),
+            Some("FB003"),
+            "{k}: {err}"
+        );
+        assert!(
+            err.as_db_error().is_some_and(|e| e
+                .message()
+                .contains(&format!("a {k} record is a format-2 kind"))),
+            "{k}: refused by the kind check, not another: {err}"
+        );
+    }
+    assert_eq!(
+        w.tail()
+            .await
+            .expect("tail")
+            .expect("a tail")
+            .position
+            .seq(),
+        3
+    );
+}
