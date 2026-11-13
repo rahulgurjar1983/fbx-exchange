@@ -20,7 +20,10 @@ use crate::ledgers::Ledgers;
 use crate::writer::{RULE_VERSION, check};
 
 /// Every custody kind of section 4's table: the records a restore reads back.
-const CUSTODY_KINDS: [&str; 24] = [
+const CUSTODY_KINDS: [&str; 27] = [
+    "key_created",
+    "key_scopes_changed",
+    "key_revoked",
     "deposit_address",
     "house_address",
     "house_funded",

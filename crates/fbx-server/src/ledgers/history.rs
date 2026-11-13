@@ -176,6 +176,16 @@ impl Ledgers {
     fn book_other(&mut self, r: &Record, event: &CustodyEvent) -> Result<(), WriterError> {
         let at = r.position;
         match event {
+            CustodyEvent::KeyCreated { .. }
+            | CustodyEvent::KeyScopesChanged { .. }
+            | CustodyEvent::KeyRevoked { .. } => {
+                let account = r
+                    .account
+                    .ok_or_else(|| WriterError::refused("a key record of no account"))?;
+                if self.key_event(account, event, at)?.is_some() {
+                    return Err(WriterError::refused("a reused creation operation id"));
+                }
+            }
             CustodyEvent::WithdrawalRequested { .. } => {
                 let account = r
                     .account
@@ -281,6 +291,7 @@ impl Ledgers {
                 "its adjusted differs from the journal's house_adjusted amounts".to_owned(),
             );
         }
+        self.key_state = history.key_state;
         self.bindings = history.bindings;
         self.owners = history.owners;
         self.houses = history.houses;
