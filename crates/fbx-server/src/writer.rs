@@ -599,20 +599,22 @@ impl Writer {
     /// keeps the confirmation pending; a failed commit stops the writer, and the next start
     /// confirms the segment.
     async fn confirm(&mut self, segment: Stopped) -> Result<(), WriterError> {
+        self.stopped = true;
         self.db.renew().await?;
         self.db.note(Op::ChronyRead);
         let read = std::time::Instant::now();
         let Some((now, clock_error_ns)) = self.stamp.as_mut().and_then(|stamp| stamp()) else {
+            self.stopped = false;
             return Err(WriterError::refused(
                 "the clock is not trusted, so the archived outcome waits for its confirmation",
             ));
         };
         if read.elapsed() > fbx_budget::CHRONY_READ_BOUND {
+            self.stopped = false;
             return Err(WriterError::refused(
                 "the clock read outlasted its bound, so the confirmation waits for a fresh one",
             ));
         }
-        self.stopped = true;
         let mut tx = Tx::new(self.chain.clone(), now);
         tx.push(
             None,
