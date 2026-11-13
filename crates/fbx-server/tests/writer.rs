@@ -9675,3 +9675,185 @@ async fn limits_market_limits_and_nonces_survive_encoding_4_restores_either_side
         .await
         .expect("a fresh nonce");
 }
+
+/// Where F comes from at a snapshot (section 6): 0 after a format-2 launch, the upgrade's
+/// `fees` before any fee-ledger balance, the newest fee-ledger balance, or one from before a
+/// recovery.
+#[derive(Clone, Copy, Debug)]
+enum FeeSource {
+    Launch,
+    Upgrade,
+    FeeLedger,
+    Recovery,
+}
+
+/// A format-2 history whose F has `source`, and the custody terms to start it again with.
+async fn fee_source_history(w: &World, source: FeeSource) -> (Writer, Custody) {
+    match source {
+        FeeSource::Launch => {
+            let mut writer = usdt_writer(w).await;
+            credit(&mut writer, USDT_RAIL, usdt(10_000_000, 1), block(201))
+                .await
+                .expect("a credit");
+            (writer, signed_custody(deposit_rails()))
+        }
+        FeeSource::Upgrade => {
+            let (first, _) = fees_charged(w).await;
+            drop(first);
+            tokio::time::sleep(PAST_LEASE).await;
+            let writer = w
+                .start_format_2_with("b", signed_custody(regtest()))
+                .await
+                .expect("the upgrade");
+            (writer, signed_custody(regtest()))
+        }
+        FeeSource::FeeLedger | FeeSource::Recovery => {
+            let mut writer = fee_writer(w).await;
+            crossing(&mut writer, 11, T0 + 180_000_000).await;
+            writer
+                .outcome(UtcMicros::new(T0 + 180_000_200), TEST_CLOCK_ERROR_NS)
+                .await
+                .expect("outcome");
+            if matches!(source, FeeSource::FeeLedger) {
+                return (writer, signed_custody(regtest()));
+            }
+            let parent = Checkpoint::new(
+                writer.head(),
+                writer
+                    .records()
+                    .await
+                    .expect("records")
+                    .last()
+                    .expect("a record")
+                    .hash()
+                    .expect("a hash"),
+            );
+            drop(writer);
+            tokio::time::sleep(PAST_LEASE).await;
+            let mut db = JournalDb::connect(&w.writer_url, "recovery", LEASE)
+                .await
+                .expect("the lease is free");
+            let (_, record) = Chain::recover(
+                G3,
+                parent,
+                RecordFormat::Two,
+                Vec::new(),
+                UtcMicros::new(T0 + 200_000_000),
+            )
+            .expect("a recovery record");
+            db.append(&[record]).await.expect("append");
+            drop(db);
+            tokio::time::sleep(PAST_LEASE).await;
+            let writer = w
+                .start_format_2_with("c", signed_custody(regtest()))
+                .await
+                .expect("the recovered journal replays");
+            (writer, signed_custody(regtest()))
+        }
+    }
+}
+
+/// Moves the first engine account's available USDT by `by` micro-USDT.
+fn first_account_usdt(v: &mut ciborium::Value, by: i128) {
+    let account = item(
+        item(field(field(field(v, "book"), "engine"), "accounts"), 0),
+        1,
+    );
+    let available = field(field(account, "funds"), "usdt_available");
+    let now = i128::from(available.as_integer().expect("an integer"));
+    *available = ciborium::Value::Integer((now + by).try_into().expect("fits"));
+}
+
+/// Raises the `asset` entry of a pairs list by `by`, adding the entry when it is absent.
+fn raise_pair(list: &mut ciborium::Value, asset: &str, by: u64) {
+    let ciborium::Value::Array(pairs) = list else {
+        panic!("pairs")
+    };
+    for p in pairs.iter_mut() {
+        if let ciborium::Value::Array(entry) = p
+            && entry[0].as_text() == Some(asset)
+        {
+            let now = u64::try_from(entry[1].as_integer().expect("an integer")).expect("a u64");
+            entry[1] = int(now + by);
+            return;
+        }
+    }
+    pairs.push(ciborium::Value::Array(vec![
+        ciborium::Value::Text(asset.to_owned()),
+        int(by),
+    ]));
+}
+
+#[tokio::test]
+async fn a_restore_checks_baseline_and_fees_on_their_own_even_when_the_equation_balances() {
+    type Plant = fn(&mut ciborium::Value);
+    let plants: [(&str, Plant, &str); 3] = [
+        ("as written", |_| {}, ""),
+        (
+            "a baseline one higher, an account's USDT one higher",
+            |v| {
+                let custody = field(v, "custody");
+                raise_pair(field(custody, "baseline"), "USDT", 1);
+                raise_pair(field(custody, "flow"), "USDT", 1);
+                first_account_usdt(v, 1);
+            },
+            "baseline of Usdt",
+        ),
+        (
+            "a fee account one higher, an account's USDT one lower",
+            |v| {
+                let fees = field(field(field(v, "book"), "engine"), "fee_account");
+                let now = u64::try_from(fees.as_integer().expect("an integer")).expect("a u64");
+                *fees = int(now + 1);
+                first_account_usdt(v, -1);
+            },
+            "fee account of Usdt",
+        ),
+    ];
+    for source in [
+        FeeSource::Launch,
+        FeeSource::Upgrade,
+        FeeSource::FeeLedger,
+        FeeSource::Recovery,
+    ] {
+        for (name, plant, reason) in plants {
+            let w = world().await;
+            let twin = world().await;
+            let (writer, custody) = Box::pin(fee_source_history(&w, source)).await;
+            let (mut same, _) = Box::pin(fee_source_history(&twin, source)).await;
+            let head = writer.head();
+            let covers = same
+                .snapshot(UtcMicros::new(NOW))
+                .await
+                .expect("the twin's snapshot");
+            assert_eq!(covers, head, "{source:?}: the twin covers the same head");
+            drop(same);
+            let real = twin
+                .store
+                .snapshot(covers)
+                .await
+                .expect("get")
+                .expect("the twin's object");
+            let mut object = cbor(&real);
+            plant(&mut object);
+            drop(writer);
+            tokio::time::sleep(PAST_LEASE).await;
+            let forged = w.forge_snapshot_4(&cbor_bytes(&object)).await;
+            tokio::time::sleep(PAST_LEASE).await;
+            let started = w.start_format_2_with("d", custody).await;
+            if reason.is_empty() {
+                let restored = started.unwrap_or_else(|e| panic!("{source:?} {name}: taken: {e}"));
+                assert_eq!(restored.restored_from(), Some(forged), "{source:?} {name}");
+            } else {
+                let Err(e) = started else {
+                    panic!("{source:?} {name}: a journal naming a wrong object starts")
+                };
+                assert!(e.is_replay(), "{source:?} {name}: {e}");
+                assert!(
+                    e.to_string().contains(reason),
+                    "{source:?} {name}: the start names why: {e}"
+                );
+            }
+        }
+    }
+}
