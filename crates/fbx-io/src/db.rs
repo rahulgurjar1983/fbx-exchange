@@ -287,8 +287,10 @@ impl JournalDb {
     /// back for setting it and for the append request's own transmission, and the append's own
     /// transaction, its commit included, runs under it; the setting is then put back (record
     /// format 2, section 2: a confirmation commits within 2 s of its stamp). If setting it took
-    /// more than `margin`, so the bound would end past `deadline`, nothing is appended and
-    /// `Ok(false)` comes back. A timeout ends
+    /// more than half of `margin`, leaving less than the other half for the append request's
+    /// transmission, or the bound is under 1 ms (`0ms` would switch the timeout off), nothing is
+    /// appended and `Ok(false)` comes back. A stall in transmission past that half is outside
+    /// any client-side bound (issue #121). A timeout ends
     /// the session and is an unknown result.
     ///
     /// # Errors
@@ -309,7 +311,7 @@ impl JournalDb {
         let Some(bound) = deadline
             .checked_duration_since(std::time::Instant::now())
             .and_then(|left| left.checked_sub(margin))
-            .filter(|bound| !bound.is_zero())
+            .filter(|bound| bound.as_millis() >= 1)
         else {
             return Ok(false);
         };
@@ -323,6 +325,11 @@ impl JournalDb {
                 .await?;
             let still = deadline
                 .checked_duration_since(std::time::Instant::now())
+                .and_then(|left| {
+                    margin
+                        .checked_div(2)
+                        .and_then(|half| left.checked_sub(half))
+                })
                 .is_some_and(|left| left >= bound);
             if !still {
                 self.client.batch_execute(&restore).await?;
