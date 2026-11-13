@@ -405,6 +405,24 @@ async fn serve_with<C: Clock + Send + Sync + 'static>(
     Box::pin(serve_writer(p, clock, config, writer)).await
 }
 
+/// The App's key store fenced as `main.rs` fences it: the writer's generation and its lease
+/// epoch, advanced before serving.
+async fn fenced_keys(p: &Parts, generation: u128) -> Keys {
+    let epoch: i64 = connect(&p.journal_admin)
+        .await
+        .query_one("SELECT epoch FROM lease WHERE id = 1", &[])
+        .await
+        .expect("the lease")
+        .get(0);
+    let keys = Keys::with_fence(
+        connect(&p.identity_admin).await,
+        MasterKey::from_bytes([9; 32]),
+        Fence { generation, epoch },
+    );
+    keys.advance_fence().await.expect("the key fence");
+    keys
+}
+
 async fn serve_writer<C: Clock + Send + Sync + 'static>(
     p: Parts,
     clock: Arc<C>,
@@ -412,6 +430,7 @@ async fn serve_writer<C: Clock + Send + Sync + 'static>(
     writer: Writer,
 ) -> Server {
     let start = now_micros();
+    let fence_generation = writer.head().generation().get();
     let generation = format!("{:032x}", writer.head().generation().get());
     let keys = Keys::new(
         connect(&p.identity_admin).await,
@@ -428,10 +447,7 @@ async fn serve_writer<C: Clock + Send + Sync + 'static>(
         ServiceConfig {
             seal_interval: Duration::from_hours(1),
         },
-        Keys::new(
-            connect(&p.identity_admin).await,
-            MasterKey::from_bytes([9; 32]),
-        ),
+        fenced_keys(&p, fence_generation).await,
         connect(&p.api_journal_url).await,
         config,
     )
@@ -3693,14 +3709,10 @@ async fn keys_are_made_only_by_a_signed_in_page_with_its_token_and_a_valid_body(
 }
 
 #[tokio::test]
-async fn post_v1_keys_in_production_is_403_environment_and_writes_no_row() {
+async fn production_rejects_the_development_key_form_and_writes_no_row() {
     let p = page_server(false).await;
     let (status, v) = p.make(&json!({"scope": "trade", "ranges": []})).await;
-    assert_eq!(
-        (status, v["code"].as_str()),
-        (403, Some("environment")),
-        "{v}"
-    );
+    assert_eq!((status, v["code"].as_str()), (400, Some("body")), "{v}");
     assert!(p.list().await.is_empty());
 }
 
@@ -4794,4 +4806,182 @@ async fn a_provision_interrupted_by_a_restart_activates_the_same_key_once() {
         .expect("key count")
         .get(0);
     assert_eq!(count, 1);
+}
+
+async fn production_page() -> Page {
+    let sessions: Sessions = Arc::default();
+    sessions.lock().expect("sessions").insert(
+        "ory_kratos_session=k1".to_owned(),
+        kratos_session("sess-k1", IDENTITY_X, "aal2", true, true),
+    );
+    sessions.lock().expect("sessions").insert(
+        "ory_kratos_session=aal1".to_owned(),
+        kratos_session("sess-a1", IDENTITY_X, "aal1", true, true),
+    );
+    let kratos = kratos_whoami(sessions).await;
+    let p = parts().await;
+    let writer = format_2_writer(&p).await;
+    let s = Box::pin(serve_writer(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        AppConfig {
+            make_keys: false,
+            ..session_config(&kratos, None)
+        },
+        writer,
+    ))
+    .await;
+    let cookie = "ory_kratos_session=k1".to_owned();
+    let (_, v, _) = s
+        .with_cookie(&cookie, "GET", "/v1/session", &[], &Value::Null)
+        .await;
+    let write = vec![
+        ("x-csrf-token", v["csrf"].as_str().expect("csrf").to_owned()),
+        ("origin", ORIGIN.to_owned()),
+    ];
+    Page { s, cookie, write }
+}
+
+fn production_form() -> Value {
+    json!({"operation_id": "01010101010101010101010101010101", "permissions": ["read"], "ip_ranges": [], "withdraw": false})
+}
+
+#[tokio::test]
+async fn production_creation_waits_for_the_bucket() {
+    let p = Box::pin(production_page()).await;
+    until_archived(&p.s).await;
+    p.s.parts.cut.cut();
+    let (status, v) = p.make(&production_form()).await;
+    assert_eq!(status, 202, "{v}");
+    assert!(v.get("secret").is_none());
+    let id = unhex(v["key_id"].as_str().expect("id"));
+    assert_eq!(key_state(&p.s.parts.identity_admin, id).await.0, "creating");
+    p.s.parts.cut.mend();
+    wait_for_active(&p.s, id).await;
+    let (status, retry) = p.make(&production_form()).await;
+    assert_eq!(status, 200, "{retry}");
+    assert!(retry.get("secret").is_none());
+}
+
+#[tokio::test]
+async fn a_lost_response_makes_no_duplicate() {
+    let p = Box::pin(production_page()).await;
+    let body = production_form();
+    let (a, b) = tokio::join!(p.make(&body), p.make(&body));
+    assert!([a.0, b.0].contains(&201), "{a:?} {b:?}");
+    assert!([a.0, b.0].contains(&200), "{a:?} {b:?}");
+    let id = unhex(a.1["key_id"].as_str().expect("id"));
+    assert_eq!(a.1["key_id"], b.1["key_id"]);
+    assert_eq!(created_count(&p.s, id).await, 1);
+    let count: i64 = connect(&p.s.parts.identity_admin)
+        .await
+        .query_one("SELECT count(*) FROM api_key", &[])
+        .await
+        .expect("count")
+        .get(0);
+    assert_eq!(count, 1);
+    connect(&p.s.parts.journal_admin).await.execute(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1 AND pid <> pg_backend_pid()",
+        &[&p.s.parts.role],
+    ).await.expect("stop writer");
+    let Server { parts, .. } = p.s;
+    tokio::time::sleep(LEASE + Duration::from_millis(500)).await;
+    let sessions: Sessions = Arc::default();
+    sessions.lock().expect("sessions").insert(
+        p.cookie.clone(),
+        kratos_session("sess-k1", IDENTITY_X, "aal2", true, true),
+    );
+    let kratos = kratos_whoami(sessions).await;
+    let writer = format_2_writer(&parts).await;
+    let s = Box::pin(serve_writer(
+        parts,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        AppConfig {
+            make_keys: false,
+            ..session_config(&kratos, None)
+        },
+        writer,
+    ))
+    .await;
+    let (status, retry, _) = s
+        .with_cookie(&p.cookie, "POST", "/v1/keys", &p.write, &body)
+        .await;
+    assert_eq!(status, 200, "{retry}");
+    assert!(retry.get("secret").is_none());
+}
+
+#[tokio::test]
+async fn an_operation_id_binds_its_request() {
+    let p = Box::pin(production_page()).await;
+    assert_eq!(p.make(&production_form()).await.0, 201);
+    let mut mismatch = production_form();
+    mismatch["withdraw"] = json!(true);
+    assert_eq!(p.make(&mismatch).await.0, 400);
+    for body in [
+        json!({"operation_id":"01010101010101010101010101010101", "permissions":["trade"], "ip_ranges":[], "withdraw":false}),
+        json!({"operation_id":"01010101010101010101010101010101", "permissions":["read"], "ip_ranges":["192.0.2.0/24"], "withdraw":false}),
+    ] {
+        assert_eq!(p.make(&body).await.0, 409);
+    }
+    let count: i64 = connect(&p.s.parts.identity_admin)
+        .await
+        .query_one("SELECT count(*) FROM api_key", &[])
+        .await
+        .expect("count")
+        .get(0);
+    assert_eq!(count, 1);
+}
+
+#[tokio::test]
+async fn secrets_appear_once() {
+    let p = Box::pin(production_page()).await;
+    let (status, v, headers) =
+        p.s.with_cookie(&p.cookie, "POST", "/v1/keys", &p.write, &production_form())
+            .await;
+    assert_eq!(status, 201, "{v}");
+    assert_eq!(headers["cache-control"], "no-store");
+    let secret = v["secret"].as_str().expect("secret");
+    assert!(
+        !p.list()
+            .await
+            .iter()
+            .any(|v| v.to_string().contains(secret))
+    );
+    assert!(
+        !p.make(&production_form())
+            .await
+            .1
+            .to_string()
+            .contains(secret)
+    );
+    let lines: Vec<String> = connect(&p.s.parts.journal_admin)
+        .await
+        .query("SELECT line FROM journal", &[])
+        .await
+        .expect("journal")
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert!(!lines.iter().any(|line| line.contains(secret)));
+}
+
+#[tokio::test]
+async fn production_creation_requires_aal2_and_csrf() {
+    let p = Box::pin(production_page()).await;
+    for (cookie, headers) in [
+        ("ory_kratos_session=aal1", p.write.as_slice()),
+        (p.cookie.as_str(), &[][..]),
+    ] {
+        let (status, _, response) =
+            p.s.with_cookie(cookie, "POST", "/v1/keys", headers, &production_form())
+                .await;
+        assert_eq!(status, 403);
+        assert_eq!(response["cache-control"], "no-store");
+    }
+    assert!(p.list().await.is_empty(), "a refused request writes no key");
+    let (status, v) = p.make(&production_form()).await;
+    assert!(
+        [201, 202].contains(&status),
+        "the same form with AAL2 and CSRF is taken: {status} {v}"
+    );
 }
