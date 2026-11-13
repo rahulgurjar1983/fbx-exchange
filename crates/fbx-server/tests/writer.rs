@@ -20,7 +20,7 @@ use fbx_journal::{
     SuspenseReason, UtcMicros, ledger_id, walk,
 };
 use fbx_server::{
-    AddressAsk, AttemptView, ChainReading, Cut, Disposed, Landing, Request, Resume,
+    AddressAsk, AttemptView, ChainReading, Cut, Disposed, Landing, Markets, Request, Resume,
     SNAPSHOT_FORMAT, Watch, WithdrawalState, Writer, WriterError,
 };
 use fbx_test_db::Dropped;
@@ -9614,4 +9614,64 @@ async fn a_restore_passes_over_an_encoding_4_object_the_journal_does_not_give_an
             );
         }
     }
+}
+
+/// Takes an encoding-4 snapshot, restarts, and checks the restart used it.
+async fn snapshot_and_restore(w: &World, mut writer: Writer, holder: &str) -> Writer {
+    let covers = writer
+        .snapshot(UtcMicros::new(NOW))
+        .await
+        .expect("an encoding-4 snapshot");
+    drop(writer);
+    tokio::time::sleep(PAST_LEASE).await;
+    let restored = w
+        .start_format_2_with(holder, signed_custody(deposit_rails()))
+        .await
+        .expect("a restore");
+    assert_eq!(
+        restored.restored_from(),
+        Some(covers),
+        "{holder}: restored from the snapshot"
+    );
+    restored
+}
+
+fn rules(m: &Markets) -> (u32, Option<MarketLimits>, Option<MarketLimits>) {
+    (m.rule_version, m.in_force, m.next)
+}
+
+#[tokio::test]
+async fn limits_market_limits_and_nonces_survive_encoding_4_restores_either_side_of_a_change() {
+    let w = world().await;
+    let writer = deposit_writer(&w, &[A]).await;
+    let launched = rules(&writer.markets());
+    let mut writer = snapshot_and_restore(&w, writer, "b").await;
+    assert_eq!(rules(&writer.markets()), launched, "before any change");
+    change(&mut writer, &max_lots(100), 7)
+        .await
+        .expect("a change");
+    let pending = rules(&writer.markets());
+    assert!(pending.2.is_some(), "the change waits for the next batch");
+    let mut writer = snapshot_and_restore(&w, writer, "c").await;
+    assert_eq!(
+        rules(&writer.markets()),
+        pending,
+        "the change still waiting"
+    );
+    refused(
+        "a reused nonce",
+        change(&mut writer, &max_lots(50), 7).await,
+    );
+    next_batch(&mut writer, 1).await;
+    let in_force = rules(&writer.markets());
+    assert_eq!(in_force.1, pending.2, "the seal put the change in force");
+    let mut writer = snapshot_and_restore(&w, writer, "d").await;
+    assert_eq!(rules(&writer.markets()), in_force, "the change in force");
+    refused(
+        "a reused nonce after the change",
+        change(&mut writer, &max_lots(50), 7).await,
+    );
+    change(&mut writer, &max_lots(50), 8)
+        .await
+        .expect("a fresh nonce");
 }
