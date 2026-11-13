@@ -16,8 +16,8 @@ use fbx_journal::{
     AdjustReason, Asset, AssetLimits, AttemptKind, Block, Body, BroadcastResult, Chain, Checkpoint,
     Custody, CustodyBalance, CustodyEvent, Feed, FinalOut, Generation, Identity, Ledger, Limits,
     MarketLimits, Opening, OperatorKey, OperatorSignature, PerAsset, Position, ProofAttempt,
-    QuarantineReason, Rail, RailHeight, Record, RecordFormat, SealedState, SkipReason, Spender,
-    SuspenseReason, UtcMicros, ledger_id, walk,
+    QuarantineReason, Rail, RailHeight, Record, RecordFormat, SealedState, SegmentKey, SkipReason,
+    Spender, SuspenseReason, UtcMicros, ledger_id, walk,
 };
 use fbx_server::{
     AddressAsk, AttemptView, ChainReading, Cut, Disposed, Landing, Markets, Request, Resume,
@@ -10005,4 +10005,122 @@ async fn a_restore_books_a_limits_change_so_a_credit_out_under_a_raised_cap_is_t
         restored.passed_over()
     );
     assert_eq!(restored.engine().funds(A).usdt_available, 1_000_000);
+}
+
+/// A format-2 writer that has settled one fee-charging outcome, stamping each confirmation with
+/// a trusted reading whose error is `error_ns`.
+async fn settled_writer(w: &World, error_ns: u64) -> Writer {
+    let mut writer = fee_writer(w).await;
+    writer.set_stamp(move || Some((UtcMicros::new(T0 + 200_000_000), error_ns)));
+    crossing(&mut writer, 11, T0 + 180_000_000).await;
+    writer
+        .outcome(UtcMicros::new(T0 + 180_000_200), TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("outcome");
+    writer
+}
+
+/// Every `segment_confirmed` in `records`: its key, `last`, error and own position.
+fn confirmations(records: &[Record]) -> Vec<(SegmentKey, Position, u64, Position)> {
+    records
+        .iter()
+        .filter_map(|r| match r.body {
+            Body::SegmentConfirmed {
+                segment,
+                last,
+                clock_error_ns,
+            } => Some((segment, last, clock_error_ns, r.position)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The newest outcome's position in `records`.
+fn newest_outcome(records: &[Record]) -> Position {
+    records
+        .iter()
+        .rev()
+        .find(|r| matches!(r.body, Body::Outcome { .. }))
+        .expect("an outcome")
+        .position
+}
+
+async fn segment_rows(w: &World) -> i64 {
+    let (client, connection) = tokio_postgres::connect(&w.writer_url, NoTls)
+        .await
+        .expect("a connection");
+    tokio::spawn(connection);
+    client
+        .query_one("SELECT count(*) FROM segment", &[])
+        .await
+        .expect("a count")
+        .get(0)
+}
+
+#[tokio::test]
+async fn an_outcome_segment_is_confirmed_once_right_after_its_put_and_an_idle_writer_writes_no_more()
+ {
+    let w = world().await;
+    let mut writer = settled_writer(&w, 2_000_000).await;
+    let outcome = newest_outcome(&writer.records().await.expect("records"));
+    for _ in 0..4 {
+        writer.archive().await.expect("archive");
+    }
+    let found = confirmations(&writer.records().await.expect("records"));
+    assert_eq!(
+        found.len(),
+        1,
+        "one confirmation, none for later segments: {found:?}"
+    );
+    let (key, last, error_ns, at) = found[0];
+    assert_eq!(
+        key.generation(),
+        outcome.generation(),
+        "the outcome's generation"
+    );
+    assert!(
+        key.first() <= outcome.seq() && outcome.seq() <= last.seq(),
+        "it names the segment holding the outcome"
+    );
+    assert_eq!(
+        at.seq(),
+        last.seq() + 1,
+        "it is the next record, in its own transaction"
+    );
+    assert_eq!(error_ns, 2_000_000, "it carries its reading's error");
+}
+
+#[tokio::test]
+async fn while_the_clock_is_untrusted_no_segment_is_defined_after_an_outcome_until_it_is_confirmed()
+{
+    let w = world().await;
+    let mut writer = settled_writer(&w, 300_000).await;
+    writer.set_stamp(|| None);
+    assert!(
+        writer.archive().await.is_err(),
+        "the put happens, the confirmation waits for a trusted reading"
+    );
+    let rows = segment_rows(&w).await;
+    handle(&mut writer, Request::OpenAccount(B)).await;
+    assert!(writer.archive().await.is_err(), "still untrusted");
+    assert_eq!(
+        segment_rows(&w).await,
+        rows,
+        "no segment defined while one is pending"
+    );
+    assert!(
+        confirmations(&writer.records().await.expect("records")).is_empty(),
+        "nothing confirmed yet"
+    );
+    writer.set_stamp(|| Some((UtcMicros::new(T0 + 300_000_000), 300_000)));
+    writer.archive().await.expect("confirmed, then archived on");
+    let records = writer.records().await.expect("records");
+    let found = confirmations(&records);
+    assert_eq!(found.len(), 1, "{found:?}");
+    let outcome = newest_outcome(&records);
+    assert!(found[0].0.first() <= outcome.seq() && outcome.seq() <= found[0].1.seq());
+    assert!(
+        segment_rows(&w).await > rows,
+        "archiving went on once confirmed"
+    );
 }
