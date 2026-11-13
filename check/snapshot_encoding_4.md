@@ -47,7 +47,7 @@ Encoding 3's enums stand, and:
 
 | Enum | Values |
 | --- | --- |
-| `reject` | encoding 3's sixteen, and `frozen` (record format 2, section 2) |
+| `reject` | encoding 3's sixteen, `frozen` (record format 2, section 2), and `price_range` and `value_too_large` (section 9; amended 2026-11-13: an account's answers keep a version-2 rejection, so encoding 4 must hold it) |
 | `disposition` | `credited`, `suspense`, `house`, `foreign`, `quarantined` |
 | `state` | `requested`, `cancelled`, `sending`, `in_flight`, `completed`, `failed` |
 | `attempt_kind` | `send`, `bump`, `cancel` |

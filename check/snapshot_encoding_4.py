@@ -18,6 +18,7 @@ REJECT = [
     "no_reference", "collar", "too_large", "zero_size", "funds", "self_trade", "too_many_open",
     "unknown_account", "account_exists", "unknown_order", "already_filled", "already_cancelled",
     "already_expired", "changed_by_fill", "faucet_used", "outcome_pending", "frozen",
+    "price_range", "value_too_large",
 ]
 GONE = ["filled", "cancelled", "expired"]
 HELD = ["BTC", "USDT"]

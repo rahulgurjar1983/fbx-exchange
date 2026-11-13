@@ -45,6 +45,8 @@ const REJECT: &[&str] = &[
     "faucet_used",
     "outcome_pending",
     "frozen",
+    "price_range",
+    "value_too_large",
 ];
 const GONE: &[&str] = &["filled", "cancelled", "expired"];
 const HELD: &[&str] = &["BTC", "USDT"];
