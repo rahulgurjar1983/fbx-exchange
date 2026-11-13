@@ -648,3 +648,80 @@ async fn an_archive_that_confirms_an_outcome_checks_before_its_clock_read_and_it
         ],
     );
 }
+
+#[tokio::test]
+async fn a_format_2_start_that_confirms_a_waiting_segment_checks_before_each_read_and_its_commit() {
+    let w = world(true).await;
+    let mut writer = format_2_writer(&w).await;
+    open_two(&mut writer, T0).await;
+    for (account, side) in [(A, Side::Buy), (B, Side::Sell)] {
+        writer
+            .handle(
+                place(account, 1, side, 10_000_000),
+                UtcMicros::new(T0 + SECOND),
+                Some(Price::new(10_000_000)),
+            )
+            .await
+            .expect("a place");
+    }
+    writer
+        .seal(
+            UtcMicros::new(T0 + 2 * SECOND),
+            UtcMicros::new(T0 + 2 * SECOND),
+            Some(Price::new(10_000_000)),
+        )
+        .await
+        .expect("a seal");
+    writer
+        .outcome(UtcMicros::new(T0 + 2 * SECOND + 200), TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("an outcome");
+    writer.set_stamp(|| None);
+    writer
+        .archive()
+        .await
+        .expect_err("put, its confirmation waiting for a trusted clock");
+    drop(writer);
+    tokio::time::sleep(LEASE + Duration::from_millis(500)).await;
+    w.trace.clear();
+    let db = JournalDb::connect(&w.writer_url, "budget2", LEASE)
+        .await
+        .expect("the lease is free")
+        .traced(w.trace.clone());
+    let store = SegmentStore::new(w.s3.clone(), &w.bucket).traced(w.trace.clone());
+    let mut keys = [7_u8, 8].map(|b| SigningKey::from_bytes(&[b; 32]));
+    keys.sort_by_key(|k| k.verifying_key().to_bytes());
+    let operators = keys.map(|k| OperatorKey::from_bytes(k.verifying_key().to_bytes()));
+    let _writer = Writer::start_format_2_stamped(
+        db,
+        store,
+        G1,
+        UtcMicros::new(T0 + 3 * SECOND),
+        TEST_CLOCK_ERROR_NS,
+        Custody::new(Vec::new(), operators).expect("custody terms"),
+        || Some((UtcMicros::new(T0 + 3 * SECOND), TEST_CLOCK_ERROR_NS)),
+    )
+    .await
+    .expect("a start that confirms");
+    let st = (U, Op::Statement);
+    assert_checked(
+        &w.trace.events(),
+        &["start", "reconcile"],
+        &[
+            st,
+            st,
+            (U, Op::ReplayChunk),
+            st,
+            st,
+            (U, Op::BucketGet),
+            st,
+            st,
+            st,
+            st,
+            (Threshold::Renewal, Op::ChronyRead),
+            (C, Op::Statement),
+            st,
+            st,
+        ],
+    );
+}
