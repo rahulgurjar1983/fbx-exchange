@@ -8860,9 +8860,8 @@ fn block_after(records: &[Record], at: Position) -> Vec<(Option<AccountId>, Body
         .collect()
 }
 
-#[tokio::test]
-async fn an_outcome_charging_fees_writes_the_fee_ledgers_balance_last_in_its_block() {
-    let w = world().await;
+/// A format-2 writer whose A and FF opened with faucet money under format 1, its houses funded.
+async fn fee_writer(w: &World) -> Writer {
     let mut first = w.start("a").await;
     for account in [A, FF] {
         handle(&mut first, Request::OpenAccount(account)).await;
@@ -8881,17 +8880,35 @@ async fn an_outcome_charging_fees_writes_the_fee_ledgers_balance_last_in_its_blo
     for gain in houses {
         adjust(&mut writer, gain).await.expect("a gain");
     }
-    for (account, side, client) in [(A, Side::Buy, 11), (FF, Side::Sell, 12)] {
-        accepted(&mut writer, place(account, client, side, 10_000_000, 2)).await;
-    }
+    writer
+}
+
+/// A buys two lots from FF in the batch sealed for `scheduled`; returns A's order.
+async fn crossing(writer: &mut Writer, client: u64, scheduled: u64) -> OrderId {
+    let buy = accepted(writer, place(A, client, Side::Buy, 10_000_000, 2)).await;
+    accepted(writer, place(FF, client, Side::Sell, 10_000_000, 2)).await;
     writer
         .seal(
-            UtcMicros::new(T0 + 180_000_000),
-            UtcMicros::new(T0 + 180_000_100),
+            UtcMicros::new(scheduled),
+            UtcMicros::new(scheduled + 100),
             REF,
         )
         .await
         .expect("seal");
+    buy
+}
+
+/// The fee ledger's balance at the engine's fee account.
+fn fee_balance(writer: &Writer) -> (Option<AccountId>, Body) {
+    let fees = i128::try_from(writer.engine().fee_account()).expect("fits");
+    ledger_balance(Ledger::Fees, Asset::Usdt, fees)
+}
+
+#[tokio::test]
+async fn an_outcome_charging_fees_writes_the_fee_ledgers_balance_last_in_its_block() {
+    let w = world().await;
+    let mut writer = fee_writer(&w).await;
+    crossing(&mut writer, 11, T0 + 180_000_000).await;
     writer
         .outcome(UtcMicros::new(T0 + 180_000_200), TEST_CLOCK_ERROR_NS)
         .await
@@ -8989,4 +9006,185 @@ async fn opening_an_account_in_the_ledger_range_under_format_2_is_refused_and_th
     }
     handle(&mut writer, Request::OpenAccount(B)).await;
     assert!(writer.engine().has_account(B), "the writer runs on");
+}
+
+/// The records from the last outcome of `records` to its end.
+fn from_last_outcome(records: &[Record]) -> Vec<(Option<AccountId>, Body)> {
+    let at = records
+        .iter()
+        .rposition(|r| matches!(r.body, Body::Outcome { .. }))
+        .expect("an outcome");
+    records[at..]
+        .iter()
+        .map(|r| (r.account, r.body.clone()))
+        .collect()
+}
+
+/// A sealed batch charging fees, with a modify queued that succeeds and one the fill refuses.
+async fn sealed_with_queued(w: &World) -> Writer {
+    let mut writer = fee_writer(w).await;
+    let resting = accepted(&mut writer, place(A, 10, Side::Buy, 9_950_000, 1)).await;
+    let buy = crossing(&mut writer, 11, T0 + 180_000_000).await;
+    for (order, price, expected) in [(resting, 9_960_000, 1), (buy, 10_000_000, 2)] {
+        let queued = writer
+            .handle(
+                Request::Modify {
+                    account: A,
+                    order,
+                    price: Price::new(price),
+                    lots: Lots::new(1),
+                    expected: Lots::new(expected),
+                },
+                UtcMicros::new(T0 + 180_000_150),
+                REF,
+            )
+            .await
+            .expect("queued");
+        assert_eq!(queued.answer.reply, Reply::Queued { order });
+    }
+    writer
+}
+
+#[tokio::test]
+async fn replay_takes_the_fee_ledgers_balance_only_once_at_the_fee_account_before_the_drained_requests()
+ {
+    let twin = world().await;
+    let mut writer = sealed_with_queued(&twin).await;
+    let settled = writer
+        .outcome(UtcMicros::new(T0 + 180_000_200), TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("outcome");
+    let records = writer.records().await.expect("records");
+    let written = from_last_outcome(&records);
+    let start = records.len() - written.len();
+    let fee = fee_balance(&writer);
+    let at = written
+        .iter()
+        .position(|r| *r == fee)
+        .expect("the fee ledger's balance");
+    assert_eq!(settled.answers.len(), 2, "both queued requests drained");
+    for answer in &settled.answers {
+        let drained = records
+            .iter()
+            .position(|r| r.position == answer.position)
+            .expect("the answer's record");
+        assert!(
+            start + at < drained,
+            "the fee ledger's balance before {answer:?}"
+        );
+    }
+    let fees = i128::try_from(writer.engine().fee_account()).expect("fits");
+    drop(writer);
+    let first = written
+        .iter()
+        .position(|(_, b)| matches!(b, Body::Balance { .. } | Body::CustodyBalance(_)))
+        .expect("a balance block");
+    let without: Vec<_> = written.iter().filter(|r| **r != fee).cloned().collect();
+    let with_at = |i: usize, record: (Option<AccountId>, Body)| {
+        let mut forged = without.clone();
+        forged.insert(i, record);
+        forged
+    };
+    let mut doubled = written.clone();
+    doubled.insert(at, fee.clone());
+    for (what, forged) in [
+        ("as written", written.clone()),
+        ("missing", without.clone()),
+        ("doubled", doubled),
+        (
+            "one past the fee account",
+            with_at(at, ledger_balance(Ledger::Fees, Asset::Usdt, fees + 1)),
+        ),
+        ("first in its block", with_at(first, fee.clone())),
+        (
+            "after the drained requests",
+            with_at(without.len(), fee.clone()),
+        ),
+    ] {
+        let w = world().await;
+        let writer = sealed_with_queued(&w).await;
+        drop(writer);
+        tokio::time::sleep(PAST_LEASE).await;
+        w.forge_in(RecordFormat::Two, forged).await;
+        tokio::time::sleep(PAST_LEASE).await;
+        let started = w.start_format_2_with("c", signed_custody(regtest())).await;
+        match started {
+            Ok(_) => assert_eq!(what, "as written", "replay took a fee balance {what}"),
+            Err(e) => assert!(
+                what != "as written" && e.is_replay(),
+                "a fee balance {what}: {e}"
+            ),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_recovery_before_or_after_the_first_fee_charge_keeps_the_fee_ledger_at_the_fee_account() {
+    for charged_before in [false, true] {
+        let w = world().await;
+        let mut writer = fee_writer(&w).await;
+        let mut first_fees = 0;
+        if charged_before {
+            crossing(&mut writer, 11, T0 + 180_000_000).await;
+            writer
+                .outcome(UtcMicros::new(T0 + 180_000_200), TEST_CLOCK_ERROR_NS)
+                .await
+                .expect("outcome");
+            first_fees = writer.engine().fee_account();
+            assert!(first_fees > 0, "the first outcome charged fees");
+        }
+        let parent = Checkpoint::new(
+            writer.head(),
+            writer
+                .records()
+                .await
+                .expect("records")
+                .last()
+                .expect("a record")
+                .hash()
+                .expect("a hash"),
+        );
+        drop(writer);
+        tokio::time::sleep(PAST_LEASE).await;
+        let mut db = JournalDb::connect(&w.writer_url, "recovery", LEASE)
+            .await
+            .expect("the lease is free");
+        let (_, record) = Chain::recover(
+            G3,
+            parent,
+            RecordFormat::Two,
+            Vec::new(),
+            UtcMicros::new(T0 + 200_000_000),
+        )
+        .expect("a recovery record");
+        db.append(&[record]).await.expect("append");
+        drop(db);
+        tokio::time::sleep(PAST_LEASE).await;
+        let mut writer = w
+            .start_format_2_with("c", signed_custody(regtest()))
+            .await
+            .expect("the recovered journal replays");
+        crossing(&mut writer, 13, T0 + 240_000_000).await;
+        writer
+            .outcome(UtcMicros::new(T0 + 240_000_200), TEST_CLOCK_ERROR_NS)
+            .await
+            .expect("outcome");
+        assert!(
+            writer.engine().fee_account() > first_fees,
+            "the second outcome charged fees on top"
+        );
+        let records = writer.records().await.expect("records");
+        let outcome = records
+            .iter()
+            .rev()
+            .find(|r| matches!(r.body, Body::Outcome { .. }))
+            .expect("an outcome")
+            .position;
+        assert_eq!(
+            block_after(&records, outcome).last(),
+            Some(&fee_balance(&writer)),
+            "the fee ledger's balance at the whole fee account, charged before: {charged_before}"
+        );
+        restarted_2(&w, writer).await;
+    }
 }
