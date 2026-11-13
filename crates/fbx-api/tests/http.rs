@@ -4598,5 +4598,40 @@ async fn an_opening_row_holding_an_ff_id_opens_under_format_2_with_its_id_if_jou
             assert!(!account.starts_with("ff"), "a new id outside ff: {account}");
         }
         assert_eq!(s.opened(&account).await, 1, "journaled {journaled}");
+        let row = connect(&s.parts.identity_admin)
+            .await
+            .query_one(
+                "SELECT account, state FROM account WHERE identity = $1",
+                &[&IDENTITY_X],
+            )
+            .await
+            .expect("the row");
+        let stored: Vec<u8> = row.get(0);
+        let state: String = row.get(1);
+        assert_eq!(
+            (hex(&stored), state.as_str()),
+            (account.clone(), "open"),
+            "the row holds the opened id, open"
+        );
+        sessions.lock().expect("sessions").insert(
+            "ory_kratos_session=s2".to_owned(),
+            kratos_session("sess-2", IDENTITY_X, "aal2", true, true),
+        );
+        let (status, again, _) = s
+            .with_cookie(
+                "ory_kratos_session=s2",
+                "GET",
+                "/v1/session",
+                &[],
+                &Value::Null,
+            )
+            .await;
+        assert_eq!(status, 200, "{again}");
+        assert_eq!(
+            again["account"],
+            account.as_str(),
+            "a later session reads the one account"
+        );
+        assert_eq!(s.opened(&account).await, 1, "still journaled once");
     }
 }
