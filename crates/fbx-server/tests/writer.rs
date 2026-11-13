@@ -9188,3 +9188,22 @@ async fn a_recovery_before_or_after_the_first_fee_charge_keeps_the_fee_ledger_at
         restarted_2(&w, writer).await;
     }
 }
+
+#[tokio::test]
+async fn an_ff_account_opened_under_format_1_answers_account_exists_after_the_upgrade() {
+    let w = world().await;
+    let mut first = w.start("a").await;
+    handle(&mut first, Request::OpenAccount(FF)).await;
+    drop(first);
+    tokio::time::sleep(PAST_LEASE).await;
+    let mut writer = w
+        .start_format_2_with("b", signed_custody(regtest()))
+        .await
+        .expect("the upgrade");
+    assert_eq!(
+        handle(&mut writer, Request::OpenAccount(FF)).await,
+        Reply::Rejected(Reject::AccountExists)
+    );
+    handle(&mut writer, Request::OpenAccount(B)).await;
+    assert!(writer.engine().has_account(B), "the writer runs on");
+}
