@@ -11697,7 +11697,10 @@ async fn every_answers(writer: &mut Writer, e: &Every) -> Vec<String> {
         format!("{:?}", writer.watch(USDT_RAIL)),
         format!("{:?}", writer.withdrawals(BTC_RAIL)),
         format!("{:?}", writer.withdrawals(USDT_RAIL)),
-        format!("{:?}", writer.markets()),
+        format!("{:?}", {
+            let m = writer.markets();
+            (m.rule_version, m.in_force, m.next)
+        }),
         format!("{:?}", writer.address_requests(BTC_RAIL)),
         format!("{:?}", writer.address_requests(USDT_RAIL)),
         format!("{:?}", writer.confirmed()),
@@ -11973,4 +11976,129 @@ async fn an_encoding_4_snapshot_after_frozen_price_range_and_value_rejections_is
         Reply::Rejected(Reject::Frozen),
         "the restored writer keeps A frozen"
     );
+}
+
+/// The paths at which two encoding-4 states of one writer state differ, `"a.b.3.c"`-style.
+fn differing(a: &ciborium::Value, b: &ciborium::Value, at: &str, out: &mut Vec<String>) {
+    match (a, b) {
+        (ciborium::Value::Map(x), ciborium::Value::Map(y)) if x.len() == y.len() => {
+            for ((kx, vx), (ky, vy)) in x.iter().zip(y) {
+                if kx == ky {
+                    let key = kx
+                        .as_text()
+                        .map_or_else(|| format!("{kx:?}"), str::to_owned);
+                    differing(vx, vy, &format!("{at}.{key}"), out);
+                } else {
+                    out.push(at.to_owned());
+                    return;
+                }
+            }
+        }
+        (ciborium::Value::Array(x), ciborium::Value::Array(y)) if x.len() == y.len() => {
+            for (i, (vx, vy)) in x.iter().zip(y).enumerate() {
+                differing(vx, vy, &format!("{at}.{i}"), out);
+            }
+        }
+        _ if a == b => {}
+        _ => out.push(at.to_owned()),
+    }
+}
+
+#[tokio::test]
+async fn a_recovery_after_the_upgrade_keeps_format_2_and_the_whole_custody_state() {
+    let w = world().await;
+    let (mut writer, e) = Box::pin(every_kind_history(&w, S4::Kept)).await;
+    let before = every_answers(&mut writer, &e).await;
+    let engine = writer.engine().clone();
+    let changed = writer.markets().at.expect("market limits changed").seq();
+    let sa = writer
+        .snapshot(UtcMicros::new(T_END))
+        .await
+        .expect("SA, the state before the recovery");
+    let parent = Checkpoint::new(
+        writer.head(),
+        writer
+            .records()
+            .await
+            .expect("records")
+            .last()
+            .expect("a record")
+            .hash()
+            .expect("a hash"),
+    );
+    drop(writer);
+    tokio::time::sleep(PAST_LEASE).await;
+    let recovered_at = UtcMicros::new(T_END + 60_000_000);
+    let (_, recovery) = Chain::recover(G3, parent, RecordFormat::Two, Vec::new(), recovered_at)
+        .expect("a format-2 recovery record");
+    assert!(
+        recovery.to_line().expect("a line").contains("\"fmt\":2"),
+        "the recovery is format 2"
+    );
+    let mut db = JournalDb::connect(&w.writer_url, "recovery", LEASE)
+        .await
+        .expect("the lease is free");
+    db.append(&[recovery]).await.expect("the recovery");
+    drop(db);
+    tokio::time::sleep(PAST_LEASE).await;
+    let mut recovered = w
+        .start_format_2_with("r", signed_custody(deposit_rails()))
+        .await
+        .expect("a start after the recovery");
+    assert_eq!(recovered.resume(), Resume::Recovered(recovered_at));
+    assert_eq!(recovered.restored_from(), Some(sa));
+    let after = every_answers(&mut recovered, &e).await;
+    assert_eq!(after.len(), before.len());
+    for (now, then) in after.iter().zip(&before) {
+        assert_eq!(now, then, "the recovered writer answers as before");
+    }
+    assert_eq!(recovered.engine(), &engine);
+    assert!(
+        recovered.markets().at.is_some_and(|at| at.seq() >= changed),
+        "the markets' position is at or after the record that changed them"
+    );
+    let sb = recovered
+        .snapshot(UtcMicros::new(T_END + 120_000_000))
+        .await
+        .expect("SB, the state after the recovery");
+    let mut a = cbor(&w.store.snapshot(sa).await.expect("get").expect("SA"));
+    let mut b = cbor(&w.store.snapshot(sb).await.expect("get").expect("SB"));
+    for state in [&mut a, &mut b] {
+        for key in ["position", "hash"] {
+            *field(state, key) = ciborium::Value::Null;
+        }
+        *field(field(state, "book"), "recovered_at") = ciborium::Value::Null;
+    }
+    let mut paths = Vec::new();
+    differing(&a, &b, "", &mut paths);
+    assert!(
+        paths.is_empty(),
+        "every field but the head and the recovery time is kept: {paths:?}"
+    );
+    let cut = recovered.cut(Asset::Btc).expect("a fresh cut");
+    reconcile(&mut recovered, Asset::Btc, cut.at, reading(0, vec![]))
+        .await
+        .expect("a reconciliation after the recovery");
+    credit(
+        &mut recovered,
+        USDT_RAIL,
+        usdt_to(USDT_ADDRESS_B, 4_000_000, 48),
+        block(243),
+    )
+    .await
+    .expect("a credit after the recovery");
+    drop(recovered);
+    tokio::time::sleep(PAST_LEASE).await;
+    let db = JournalDb::connect(&w.writer_url, "drill", LEASE)
+        .await
+        .expect("the lease is free");
+    Writer::start_from_launch(
+        db,
+        w.store.clone(),
+        G2,
+        UtcMicros::new(T0 + 100_000_000),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("a replay from the launch through the recovery checks SA and SB");
 }
