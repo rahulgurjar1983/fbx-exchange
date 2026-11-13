@@ -649,6 +649,11 @@ impl Ledgers {
         })
     }
 
+    /// B of the asset (section 4): U + F at the upgrade's parent, 0 after a format-2 launch.
+    pub(crate) fn baseline(&self, asset: Asset) -> i128 {
+        self.baseline.get(&asset).copied().unwrap_or(0)
+    }
+
     /// The asset's house.
     pub(crate) fn house(&self, asset: Asset) -> i128 {
         self.house.get(&asset).copied().unwrap_or(0)

@@ -9,8 +9,8 @@ use fbx_core::AccountId;
 use fbx_core::engine::{Engine, EngineConfig};
 use fbx_io::JournalDb;
 use fbx_journal::{
-    Asset, Body, Checkpoint, Custody, CustodyEvent, Ledger, MarketLimits, Position, RULE_VERSION_2,
-    Record, ledger_id,
+    Asset, Body, Checkpoint, Custody, CustodyEvent, Ledger, MarketLimits, Opening, Position,
+    RULE_VERSION_2, Record, ledger_id,
 };
 
 use crate::book::Book;
@@ -94,6 +94,9 @@ pub(crate) async fn restore(db: &mut JournalDb, v: &Value) -> Restored {
         return Ok(Err(why));
     }
     if let Err(why) = balances_at(db, through, &book).await? {
+        return Ok(Err(why));
+    }
+    if let Err(why) = baseline_and_fees(db, &first, through, &book).await? {
         return Ok(Err(why));
     }
     Ok(Ok((head, book)))
@@ -326,6 +329,51 @@ async fn balances_at(
                 )));
             }
         }
+    }
+    Ok(Ok(()))
+}
+
+/// B of each asset against the generation's first record (the upgrade's `baseline`, 0 after a
+/// format-2 launch), and F against the newest fee-ledger `balance` at or before `through`, else
+/// the upgrade's `fees`, else 0 (section 6). The equation holds on the object already, so these
+/// catch a B or F that it balances by another wrong number the journal does not check.
+async fn baseline_and_fees(
+    db: &mut JournalDb,
+    first: &Record,
+    through: u64,
+    book: &Book,
+) -> Result<Result<(), String>, WriterError> {
+    let Some(ledgers) = book.ledgers.as_ref() else {
+        return Ok(Err("no custody state".to_owned()));
+    };
+    let opening = match &first.body {
+        Body::FormatUpgrade { opening, .. } => *opening,
+        _ => Opening::default(),
+    };
+    for asset in [Asset::Btc, Asset::Eth, Asset::Trx, Asset::Usdt] {
+        if i128::try_from(opening.baseline.get(asset)).ok() != Some(ledgers.baseline(asset)) {
+            return Ok(Err(format!(
+                "its baseline of {asset:?} is not the generation's format_upgrade's"
+            )));
+        }
+    }
+    check(db, Threshold::Unit).await?;
+    let journal = match db
+        .newest_balance(ledger_id(Ledger::Fees, Asset::Usdt), "USDT", through)
+        .await?
+    {
+        Some(Record {
+            body: Body::CustodyBalance(b),
+            ..
+        }) => u128::try_from(b.available).ok(),
+        Some(_) => None,
+        None => Some(opening.fees.get(Asset::Usdt)),
+    };
+    if journal != Some(book.engine.fee_account()) {
+        return Ok(Err(
+            "its fee account of Usdt is not the journal's newest fee-ledger balance, the upgrade's fees or 0"
+                .to_owned(),
+        ));
     }
     Ok(Ok(()))
 }
