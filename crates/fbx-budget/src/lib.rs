@@ -137,6 +137,14 @@ pub const BUCKET_ATTEMPT_MAX: Duration = ms(3_000);
 /// The writer role's server-side `transaction_timeout`, a little under [`STATEMENT_BOUND`] so the
 /// server ends a stalled writer transaction before the client gives up on it.
 pub const WRITER_TRANSACTION_BOUND: Duration = ms(2_000);
+/// A segment's confirmation commits within this of its stamp (record format 2, section 2;
+/// spec 1 rule 13).
+pub const CONFIRMED_WITHIN: Duration = ms(2_000);
+/// Kept back from [`CONFIRMED_WITHIN`] for the append request's own transmission to the
+/// database.
+pub const COMMIT_MARGIN: Duration = ms(100);
+/// A clock error above this makes a trade report's time uncertain (record format 2, section 4).
+pub const UNCERTAIN_ABOVE: Duration = ms(1);
 /// The server-side bound on the one transaction that takes the lease.
 pub const LEASE_ACQUIRE_BOUND: Duration = ms(8_000);
 /// The server-side statement, lock and transaction bound on the API's database sessions.

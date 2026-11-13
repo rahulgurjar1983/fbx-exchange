@@ -122,11 +122,6 @@ struct Begin {
     stamp: Option<Box<Stamp>>,
 }
 
-/// A confirmation commits within this of its stamp (record format 2, section 2; spec 1 rule 13).
-const CONFIRMED_WITHIN: Duration = Duration::from_secs(2);
-/// Kept back from that bound for the append request's own transmission to the database.
-const COMMIT_MARGIN: Duration = Duration::from_millis(100);
-
 /// The most outcomes one [`Writer::published`] call returns.
 pub const PUBLISHED_PAGE: i64 = 100;
 
@@ -699,8 +694,9 @@ impl Writer {
             .db
             .append_by(
                 &tx.records,
-                read.checked_add(CONFIRMED_WITHIN).ok_or_else(stale)?,
-                COMMIT_MARGIN,
+                read.checked_add(fbx_budget::CONFIRMED_WITHIN)
+                    .ok_or_else(stale)?,
+                fbx_budget::COMMIT_MARGIN,
             )
             .await?
         {

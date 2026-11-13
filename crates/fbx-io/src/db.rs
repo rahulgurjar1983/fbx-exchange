@@ -600,7 +600,8 @@ impl JournalDb {
                         watermark: confirmation.position,
                         time: confirmation.time,
                         clock_error_ns,
-                        uncertain: clock_error_ns > UNCERTAIN_ABOVE_NS,
+                        uncertain: u128::from(clock_error_ns)
+                            > fbx_budget::UNCERTAIN_ABOVE.as_nanos(),
                         earlier: row.get(3),
                     })
                 })
@@ -851,8 +852,6 @@ const NEWEST_OF_KIND: &str = "SELECT line FROM journal WHERE kind = $1 AND seq >
 const RECORD_AT: &str = "SELECT line FROM journal WHERE seq = $1";
 /// The most outcomes one published page may hold.
 const MAX_PUBLISHED_PAGE: i64 = 1_000;
-/// A clock error above 1 ms makes a trade report's time uncertain (record format 2, section 4).
-const UNCERTAIN_ABOVE_NS: u64 = 1_000_000;
 const PUBLISHED_PAGE: &str = "SELECT c.line, o.seq, o.generation, EXISTS (\
        SELECT 1 FROM journal r WHERE r.kind = 'region_loss_recovery' \
        AND r.seq > (c.line::jsonb -> 'body' -> 'last' ->> 'seq')::bigint AND r.seq < c.seq) \
