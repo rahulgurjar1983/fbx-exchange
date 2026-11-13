@@ -282,6 +282,39 @@ impl JournalDb {
         .await
     }
 
+    /// [`JournalDb::append`] in a transaction whose append statement must finish within
+    /// `within`, so a record stamped `within` before its deadline commits by then or fails
+    /// (record format 2, section 2: a confirmation commits within 2 s of its stamp). A timeout
+    /// is an unknown result.
+    ///
+    /// # Errors
+    ///
+    /// As [`JournalDb::append`], and fails when `within` runs out first.
+    pub async fn append_within(
+        &mut self,
+        records: &[Record],
+        within: Duration,
+    ) -> Result<(), IoError> {
+        self.statement();
+        let epoch = self.epoch;
+        let ms = within.as_millis().max(1);
+        bounded(async {
+            let lines = records
+                .iter()
+                .map(Record::to_line)
+                .collect::<Result<Vec<_>, _>>()?;
+            let txn = self.client.transaction().await?;
+            txn.batch_execute(&format!("SET LOCAL statement_timeout = '{ms}ms'"))
+                .await?;
+            txn.execute("SELECT fbx_append($1, $2)", &[&epoch, &lines])
+                .await
+                .map_err(IoError::from_database)?;
+            txn.commit().await?;
+            Ok(())
+        })
+        .await
+    }
+
     /// The journal's last record, or `None` if it is empty.
     ///
     /// # Errors

@@ -122,6 +122,11 @@ struct Begin {
     stamp: Option<Box<Stamp>>,
 }
 
+/// A confirmation commits within this of its stamp (record format 2, section 2; spec 1 rule 13).
+const CONFIRMED_WITHIN: Duration = Duration::from_secs(2);
+/// Kept back from that bound for the transaction's begin and commit around its append.
+const COMMIT_MARGIN: Duration = Duration::from_millis(100);
+
 /// The most outcomes one [`Writer::published`] call returns.
 pub const PUBLISHED_PAGE: i64 = 100;
 
@@ -267,6 +272,37 @@ impl Writer {
                 use_snapshots: false,
                 custody: None,
                 stamp: None,
+            },
+        ))
+        .await
+    }
+
+    /// [`Writer::start_from_launch`] with `stamp`, the server's trusted clock, so the restore
+    /// drill can confirm a segment the journal holds put but unconfirmed, as
+    /// [`Writer::start_format_2_stamped`] does.
+    ///
+    /// # Errors
+    ///
+    /// As [`Writer::start_from_launch`], and as [`Writer::start_format_2_stamped`] for a
+    /// confirmation.
+    pub async fn start_from_launch_stamped(
+        db: JournalDb,
+        store: SegmentStore,
+        generation: Generation,
+        now: UtcMicros,
+        clock_error_ns: u64,
+        stamp: impl FnMut() -> Option<(UtcMicros, u64)> + Send + 'static,
+    ) -> Result<Self, WriterError> {
+        Box::pin(Self::begin(
+            db,
+            store,
+            generation,
+            now,
+            clock_error_ns,
+            Begin {
+                use_snapshots: false,
+                custody: None,
+                stamp: Some(Box::new(stamp)),
             },
         ))
         .await
@@ -618,13 +654,21 @@ impl Writer {
                 clock_error_ns,
             },
         )?;
-        if read.elapsed() > fbx_budget::CHRONY_READ_BOUND {
+        let age = read.elapsed();
+        let Some(left) = CONFIRMED_WITHIN
+            .checked_sub(age)
+            .and_then(|left| left.checked_sub(COMMIT_MARGIN))
+            .filter(|_| age <= fbx_budget::CHRONY_READ_BOUND)
+        else {
             self.stopped = false;
             return Err(WriterError::refused(
                 "the stamp aged past the clock read's bound before its commit, so the confirmation waits for a fresh one",
             ));
-        }
-        self.commit(tx).await?;
+        };
+        self.book.conserved()?;
+        check(&mut self.db, Threshold::Commit).await?;
+        self.db.append_within(&tx.records, left).await?;
+        self.chain = tx.chain;
         check(&mut self.db, Threshold::Unit).await?;
         let tail = self.chain.head().position.seq();
         let next = self
