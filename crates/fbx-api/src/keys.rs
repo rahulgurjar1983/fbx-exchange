@@ -151,6 +151,21 @@ impl FromStr for KeyState {
     }
 }
 
+/// The immutable fields needed to journal a production key creation.
+#[derive(Debug, Clone)]
+pub struct PendingCreation {
+    /// The key identifier.
+    pub id: [u8; 16],
+    /// The account identifier.
+    pub account: AccountId,
+    /// The idempotency identifier.
+    pub operation_id: [u8; 16],
+    /// The original permissions.
+    pub permissions: Vec<String>,
+    /// The original IP ranges.
+    pub ranges: Vec<String>,
+}
+
 /// A key as the API checks it. Printing it never shows the secret.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Key {
@@ -636,6 +651,38 @@ impl Keys {
         .await?;
         self.finish(tx).await?;
         Ok((id, secret))
+    }
+
+    /// Reads production creations still awaiting archival.
+    ///
+    /// # Errors
+    /// Fails if the database or stored identifiers are invalid.
+    pub async fn pending_creations(&self) -> Result<Vec<PendingCreation>, KeyError> {
+        let client = self.client.lock().await;
+        let rows = client
+            .query(
+                "SELECT id, account, operation_id, creation_permissions, creation_ranges \
+             FROM api_key WHERE origin = 'production' AND state = 'creating'",
+                &[],
+            )
+            .await?;
+        rows.into_iter()
+            .map(|row| {
+                let bytes = |index| -> Result<[u8; 16], KeyError> {
+                    let value: Vec<u8> = row.get(index);
+                    value
+                        .try_into()
+                        .map_err(|_value| KeyError::Other("invalid creation identifier".into()))
+                };
+                Ok(PendingCreation {
+                    id: bytes(0)?,
+                    account: AccountId::new(u128::from_be_bytes(bytes(1)?)),
+                    operation_id: bytes(2)?,
+                    permissions: row.get(3),
+                    ranges: row.get(4),
+                })
+            })
+            .collect()
     }
 
     /// Makes a `creating` key `active`; the capture worker calls it once the key's creation

@@ -191,6 +191,10 @@ enum Read {
 }
 
 enum Command {
+    CreateKey {
+        creation: crate::keys::PendingCreation,
+        reply: oneshot::Sender<Result<Position, String>>,
+    },
     Write {
         request: Request,
         reply: Replier,
@@ -269,7 +273,7 @@ impl App {
             markets_tx,
             Arc::clone(&cause),
         ));
-        Ok(Self {
+        let app = Self {
             state: Arc::new(AppState {
                 cause,
                 commands,
@@ -291,7 +295,60 @@ impl App {
                     .expect("an HTTP client for Kratos"),
                 opening: Mutex::new(std::collections::HashSet::new()),
             }),
-        })
+        };
+        app.resume_provisioning()
+            .await
+            .map_err(|e| format!("key provisioning: {e}"))?;
+        Ok(app)
+    }
+
+    /// Starts detached provisioning for a production key.
+    pub fn provision(&self, id: [u8; 16]) {
+        let state = Arc::clone(&self.state);
+        tokio::spawn(async move {
+            let Ok(rows) = state.keys.pending_creations().await else {
+                return;
+            };
+            let Some(creation) = rows.into_iter().find(|row| row.id == id) else {
+                return;
+            };
+            let (reply, result) = oneshot::channel();
+            if state
+                .commands
+                .send(Command::CreateKey { creation, reply })
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let Ok(Ok(position)) = result.await else {
+                return;
+            };
+            let mut acknowledged = state.acknowledged.clone();
+            loop {
+                if acknowledged
+                    .borrow_and_update()
+                    .is_some_and(|p| p.seq() >= position.seq())
+                {
+                    let _ = state.keys.activate(id).await;
+                    return;
+                }
+                if acknowledged.changed().await.is_err() {
+                    return;
+                }
+            }
+        });
+    }
+
+    /// Resumes every unfinished production key creation.
+    ///
+    /// # Errors
+    /// Fails if unfinished creations cannot be read.
+    pub async fn resume_provisioning(&self) -> Result<(), crate::keys::KeyError> {
+        for row in self.state.keys.pending_creations().await? {
+            self.provision(row.id);
+        }
+        Ok(())
     }
 
     /// Opens an account through the writer, as provisioning does (spec 1 part 2, "Provisioning
@@ -433,6 +490,10 @@ async fn run<C: Clock + 'static, F: Feed>(
                 let Some(command) = command else { break };
                 match command {
                     _ if stopped => command.reply(Err(Fail::Stopped)),
+                    Command::CreateKey { creation, reply } => {
+                        let result = service.create_key(creation).await.map_err(|e| e.to_string());
+                        let _ = reply.send(result);
+                    }
                     Command::Write { request, reply } => match service.handle(request).await {
                         Ok(handled) => pending.push((reply, write_answer(&handled), true)),
                         Err(refusal) => {
@@ -508,6 +569,10 @@ async fn run<C: Clock + 'static, F: Feed>(
 impl Command {
     fn reply(self, outcome: Result<Answer, Fail>) {
         let reply = match self {
+            Self::CreateKey { reply, .. } => {
+                let _ = reply.send(Err("the writer has stopped".to_owned()));
+                return;
+            }
             Self::Write { reply, .. } | Self::Read { reply, .. } => reply,
         };
         let _ = reply.send(outcome);

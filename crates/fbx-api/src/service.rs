@@ -316,6 +316,31 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
         }
     }
 
+    /// Journals a production key creation and returns its first position.
+    ///
+    /// # Errors
+    /// Fails if the writer refuses the creation or stops.
+    pub async fn create_key(
+        &mut self,
+        creation: crate::keys::PendingCreation,
+    ) -> Result<Position, WriterError> {
+        let reading = self.read();
+        let (now, _) = self.stamp(&reading);
+        let position = self
+            .writer
+            .create_key(
+                creation.account,
+                creation.id,
+                creation.operation_id,
+                creation.permissions,
+                creation.ranges,
+                now,
+            )
+            .await?;
+        self.wrote();
+        Ok(position)
+    }
+
     /// The next scheduled time to seal or skip, once the clock has placed the schedule.
     #[must_use]
     pub fn next_seal(&self) -> Option<UtcMicros> {
