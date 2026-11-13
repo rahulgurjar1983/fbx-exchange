@@ -309,7 +309,8 @@ async fn a_production_key_needs_an_operation_id() {
         .expect("create");
     let error = client
         .execute(
-            "UPDATE api_key SET origin = 'production' WHERE id = $1",
+            "UPDATE api_key SET origin = 'production', creation_permissions = permissions, \
+             creation_ranges = ranges WHERE id = $1",
             &[&id.as_slice()],
         )
         .await
@@ -320,7 +321,8 @@ async fn a_production_key_needs_an_operation_id() {
     );
     client
         .execute(
-            "UPDATE api_key SET origin = 'production', operation_id = $2 WHERE id = $1",
+            "UPDATE api_key SET origin = 'production', operation_id = $2, \
+             creation_permissions = permissions, creation_ranges = ranges WHERE id = $1",
             &[&id.as_slice(), &[2_u8; 16].as_slice()],
         )
         .await
@@ -337,4 +339,93 @@ fn permissions_are_sorted_include_read_and_reject_unknown_names() {
         Permissions::new(&["admin"]),
         Err(KeyError::InvalidPermission("admin".into()))
     );
+}
+
+#[tokio::test]
+async fn a_production_operation_binds_its_request_and_returns_the_secret_once() {
+    use fbx_api::keys::{KeyError, KeyState, Permissions};
+    let (url, _db) = database().await;
+    let keys = Keys::with_fence(
+        connect(&url).await,
+        MasterKey::from_bytes([1; 32]),
+        Fence {
+            generation: 1,
+            epoch: 1,
+        },
+    );
+    keys.advance_fence().await.expect("fence");
+    let account = AccountId::new(1);
+    let read = Permissions::new(&["read"]).expect("permissions");
+    let first = keys
+        .create_production(account, [3; 16], read, &[])
+        .await
+        .expect("create");
+    assert!(first.secret.is_some());
+    assert_eq!(first.state, KeyState::Creating);
+    let retry = keys
+        .create_production(account, [3; 16], read, &[])
+        .await
+        .expect("retry");
+    assert_eq!(retry.id, first.id);
+    assert!(retry.secret.is_none());
+    assert!(
+        !keys
+            .consume_delivery(first.id)
+            .await
+            .expect("still creating")
+    );
+    keys.activate(first.id).await.expect("activate");
+    assert!(
+        keys.consume_delivery(first.id)
+            .await
+            .expect("first delivery")
+    );
+    assert!(
+        !keys
+            .consume_delivery(first.id)
+            .await
+            .expect("second delivery")
+    );
+    let trade = Permissions::new(&["trade"]).expect("permissions");
+    assert!(matches!(
+        keys.create_production(account, [3; 16], trade, &[]).await,
+        Err(KeyError::Conflict)
+    ));
+    assert_eq!(keys.list(account).await.expect("list").len(), 1);
+}
+
+#[tokio::test]
+async fn a_production_key_takes_only_ranges_the_journal_takes() {
+    use fbx_api::keys::Permissions;
+    let (url, _db) = database().await;
+    let keys = Keys::with_fence(
+        connect(&url).await,
+        MasterKey::from_bytes([1; 32]),
+        Fence {
+            generation: 1,
+            epoch: 1,
+        },
+    );
+    keys.advance_fence().await.expect("fence");
+    let withdraw = Permissions::new(&["read", "withdraw"]).expect("permissions");
+    for range in ["192.0.2.1/24", "2001:db8::1/32"] {
+        let net = range.parse().expect("a network");
+        keys.create_production(AccountId::new(1), [4; 16], withdraw, &[net])
+            .await
+            .expect_err(range);
+    }
+    let rows: i64 = connect(&url)
+        .await
+        .query_one("SELECT count(*) FROM api_key", &[])
+        .await
+        .expect("a count")
+        .get(0);
+    assert_eq!(
+        rows, 0,
+        "nothing is stored for a range the journal would refuse"
+    );
+    let net = "192.0.2.0/24".parse().expect("a network");
+    keys.create_production(AccountId::new(1), [5; 16], withdraw, &[net])
+        .await
+        .expect("a canonical range is taken");
 }
