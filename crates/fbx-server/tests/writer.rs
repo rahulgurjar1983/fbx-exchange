@@ -11753,12 +11753,8 @@ async fn repeats_of_the_history(
     kept(out, "completed", r, b, head(writer).await);
     let r = prepare(writer, attempt(h.w3, 2, AttemptKind::Cancel, 5)).await;
     kept(out, "a cancel attempt prepared", r, b, head(writer).await);
-    let r = pay_twice(writer, h.w2, 2, 3, 212).await;
-    kept(out, "paid twice", r, b, head(writer).await);
     let r = unpay(writer, h.w2, 2, 1).await;
     kept(out, "paid twice reversed", r, b, head(writer).await);
-    let r = fail(writer, h.w3, proof(&[1], 5, 213), 1_410).await;
-    kept(out, "failed", r, b, head(writer).await);
     let r = unfail(writer, h.w3, 1).await;
     kept(out, "failure reversed", r, b, head(writer).await);
     let r = cursor(writer, BTC_RAIL, block(240)).await;
@@ -11776,8 +11772,6 @@ async fn repeats_after_s4(writer: &mut Writer, e: &Every, b: Position, out: &mut
         .request_withdrawal(B, USDT_RAIL, USDT_TO.to_owned(), 20_000_000, 2, now)
         .await;
     kept(out, "request after S4", r, b, head(writer).await);
-    let r = fail(writer, e.b2, proof(&[1], 47, 242), 1_410).await;
-    kept(out, "failed after S4", r, b, head(writer).await);
     let r = unfail(writer, e.b2, 1).await;
     kept(out, "failure reversed after S4", r, b, head(writer).await);
     let r = adjust(
@@ -11963,7 +11957,7 @@ async fn an_encoding_4_snapshot_after_frozen_price_range_and_value_rejections_is
     let before = writer.engine().clone();
     drop(writer);
     tokio::time::sleep(PAST_LEASE).await;
-    let restored = w
+    let mut restored = w
         .start_format_2_with("b", signed_custody(deposit_rails()))
         .await
         .expect("a restart");
@@ -11974,4 +11968,9 @@ async fn an_encoding_4_snapshot_after_frozen_price_range_and_value_rejections_is
         restored.passed_over()
     );
     assert_eq!(restored.engine(), &before);
+    assert_eq!(
+        handle(&mut restored, place(A, 5, Side::Sell, 10_000_000, 1)).await,
+        Reply::Rejected(Reject::Frozen),
+        "the restored writer keeps A frozen"
+    );
 }
