@@ -642,8 +642,8 @@ mod tests {
     #[test]
     fn an_account_id_is_drawn_again_while_it_starts_with_ff() {
         let mut draws = [u128::MAX, 0xff00_u128 << 112, 0xfe_u128 << 120, 7].into_iter();
-        let drawn = outside_ledgers(|| draws.next().expect("a draw"));
-        assert_eq!(drawn, 0xfe_u128 << 120);
+        let id = outside_ledgers(|| draws.next().expect("a draw"));
+        assert_eq!(id, 0xfe_u128 << 120);
         assert_eq!(draws.next(), Some(7), "the first id outside ff is kept");
     }
 }
