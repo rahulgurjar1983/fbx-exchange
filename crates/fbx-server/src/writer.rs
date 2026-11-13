@@ -221,7 +221,7 @@ impl Writer {
     ) -> Result<Self, WriterError> {
         db.renew().await?;
         let restored = if use_snapshots {
-            snapshot::restore(&mut db, &store).await?
+            Box::pin(snapshot::restore(&mut db, &store)).await?
         } else {
             snapshot::Restored {
                 from: None,

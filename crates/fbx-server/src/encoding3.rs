@@ -584,35 +584,7 @@ impl Object {
             self.position.position(),
             RecordHash::from_bytes(self.hash.0),
         );
-        let wire = self.book;
-        let engine = Engine::from_state(EngineConfig::spec1(), wire.engine.into_state()?);
-        let book = Book {
-            engine,
-            batches: wire
-                .batches
-                .into_iter()
-                .map(|(b, p)| (b, p.position()))
-                .collect(),
-            sealed: wire.sealed.map(Pos::position),
-            reference: wire.reference.map(Price::new),
-            placed: wire
-                .placed
-                .into_iter()
-                .map(|(a, c, p)| ((account_id(a), c), p.position()))
-                .collect(),
-            last_clear: wire
-                .last_clear
-                .map(|(p, t)| (Price::new(p), UtcMicros::new(t))),
-            last_scheduled: wire.last_scheduled.map(UtcMicros::new),
-            recovered_at: wire.recovered_at.map(UtcMicros::new),
-            launched_at: wire.launched_at.map(UtcMicros::new),
-            ledgers: None,
-            open_version: RULE_VERSION,
-            markets_at: None,
-            sums: None,
-            confirmed: crate::book::Confirmed::default(),
-        };
-        Ok((head, book))
+        Ok((head, self.book.into_book(EngineConfig::spec1())?))
     }
 
     /// Every check of the schema's "Consistency" and of record format 1's section 8 that needs
@@ -687,7 +659,43 @@ pub(crate) fn book_bytes(book: &Book) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+/// The book encoding 4 holds as its `book`, read from the bytes of that map, its engine under
+/// `config` (record format 2, section 6).
+pub(crate) fn book_from_bytes(bytes: &[u8], config: EngineConfig) -> Result<Book, String> {
+    let wire: BookWire = ciborium::from_reader(bytes).map_err(|e| format!("unreadable: {e}"))?;
+    wire.into_book(config)
+}
+
 impl BookWire {
+    fn into_book(self, config: EngineConfig) -> Result<Book, String> {
+        Ok(Book {
+            engine: Engine::from_state(config, self.engine.into_state()?),
+            batches: self
+                .batches
+                .into_iter()
+                .map(|(b, p)| (b, p.position()))
+                .collect(),
+            sealed: self.sealed.map(Pos::position),
+            reference: self.reference.map(Price::new),
+            placed: self
+                .placed
+                .into_iter()
+                .map(|(a, c, p)| ((account_id(a), c), p.position()))
+                .collect(),
+            last_clear: self
+                .last_clear
+                .map(|(p, t)| (Price::new(p), UtcMicros::new(t))),
+            last_scheduled: self.last_scheduled.map(UtcMicros::new),
+            recovered_at: self.recovered_at.map(UtcMicros::new),
+            launched_at: self.launched_at.map(UtcMicros::new),
+            ledgers: None,
+            open_version: RULE_VERSION,
+            markets_at: None,
+            sums: None,
+            confirmed: crate::book::Confirmed::default(),
+        })
+    }
+
     fn from_book(book: &Book) -> Result<Self, String> {
         Ok(Self {
             engine: EngineWire::from_state(book.engine.state())?,

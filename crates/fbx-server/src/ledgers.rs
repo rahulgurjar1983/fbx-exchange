@@ -751,16 +751,22 @@ impl Ledgers {
     /// Opens a batch (record format 2, section 9): the market limits the next batch would open
     /// with come into force, and the engine's settings for them are returned.
     pub(crate) fn open_batch(&mut self) -> EngineConfig {
-        let markets = self.limits.markets();
-        self.markets = Some(markets);
-        EngineConfig {
-            max_open_per_account: usize::try_from(markets.max_open).unwrap_or(usize::MAX),
-            max_lots: Lots::new(markets.max_lots),
-            min_price: Price::new(markets.min_price),
-            max_price: Price::new(markets.max_price),
-            max_value: markets.max_value,
-            ..EngineConfig::spec1()
-        }
+        self.markets = Some(self.limits.markets());
+        self.config()
+    }
+
+    /// The engine's configuration under the market limits in force: rule version 1's while none
+    /// are (section 9).
+    pub(crate) fn config(&self) -> EngineConfig {
+        self.markets
+            .map_or_else(EngineConfig::spec1, |markets| EngineConfig {
+                max_open_per_account: usize::try_from(markets.max_open).unwrap_or(usize::MAX),
+                max_lots: Lots::new(markets.max_lots),
+                min_price: Price::new(markets.min_price),
+                max_price: Price::new(markets.max_price),
+                max_value: markets.max_value,
+                ..EngineConfig::spec1()
+            })
     }
 
     /// The market limits in force: none before the first seal after an upgrade, whose open
@@ -2170,6 +2176,16 @@ impl Ledgers {
         Ok(cut)
     }
 
+    /// The generation's custody terms.
+    pub(crate) const fn terms(&self) -> &Custody {
+        &self.terms
+    }
+
+    /// The asset limits in force, with the market limits waiting for the next batch.
+    pub(crate) const fn limits(&self) -> &Limits {
+        &self.limits
+    }
+
     /// Ends every outstanding cut, as a `snapshot` record does (section 4).
     pub(crate) fn end_cuts(&mut self) {
         self.cuts.clear();
@@ -2380,6 +2396,7 @@ fn difference(reading: &ChainReading, owed: i128) -> Result<i128, WriterError> {
     }
 }
 
+mod history;
 mod state4;
 
 #[cfg(test)]

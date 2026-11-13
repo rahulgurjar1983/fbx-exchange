@@ -1,0 +1,312 @@
+//! The custody history a restore reads back from the journal (record format 2, section 6): each
+//! custody record booked on scratch ledgers by the same functions the writer books it with, so the
+//! keys, their positions and the history an encoding-4 object drops come out exactly as a replay
+//! makes them.
+
+use fbx_journal::{Block, CustodyEvent, Identity, Record};
+
+use super::{Kind, Landing, Ledgers, rail_asset, utc_day};
+use crate::encoding4::Value;
+use crate::error::WriterError;
+
+/// The rail, transfer, kind, occurrence and block of a disposition record, if `event` is one.
+fn disposition(
+    event: &CustodyEvent,
+    account: Option<fbx_core::AccountId>,
+) -> Option<(&str, &Identity, Option<Kind>, u64, Block)> {
+    Some(match event {
+        CustodyEvent::DepositCredited {
+            rail,
+            block,
+            identity,
+            occurrence,
+        } => {
+            let kind = account
+                .zip(rail_asset(rail))
+                .map(|(a, asset)| Kind::Credited(a, asset));
+            (rail.as_str(), identity, kind, *occurrence, *block)
+        }
+        CustodyEvent::DepositSuspense {
+            rail,
+            asset,
+            block,
+            identity,
+            occurrence,
+            reason,
+        } => (
+            rail.as_str(),
+            identity,
+            Some(Kind::Suspense(*reason, *asset)),
+            *occurrence,
+            *block,
+        ),
+        CustodyEvent::HouseFunded {
+            rail,
+            asset,
+            block,
+            identity,
+            occurrence,
+        } => (
+            rail.as_str(),
+            identity,
+            Some(Kind::House(*asset)),
+            *occurrence,
+            *block,
+        ),
+        CustodyEvent::DepositQuarantined {
+            rail,
+            asset,
+            block,
+            identity,
+            occurrence,
+            reason,
+        } => (
+            rail.as_str(),
+            identity,
+            Some(Kind::Quarantined(*reason, *asset)),
+            *occurrence,
+            *block,
+        ),
+        CustodyEvent::ForeignReceived {
+            rail,
+            block,
+            identity,
+            occurrence,
+        } => (
+            rail.as_str(),
+            identity,
+            Some(Kind::Foreign),
+            *occurrence,
+            *block,
+        ),
+        _ => return None,
+    })
+}
+
+/// Where a completion or paid-twice record's attempt landed.
+fn landing(event: &CustodyEvent) -> Option<(u64, u64, Landing)> {
+    match event {
+        CustodyEvent::WithdrawalCompleted {
+            id,
+            attempt,
+            occurrence,
+            block,
+            network_fee,
+            txid,
+            ..
+        }
+        | CustodyEvent::WithdrawalPaidTwice {
+            id,
+            attempt,
+            occurrence,
+            block,
+            network_fee,
+            txid,
+            ..
+        } => Some((
+            *id,
+            *occurrence,
+            Landing {
+                attempt: *attempt,
+                txid: *txid,
+                block: *block,
+                network_fee: *network_fee,
+            },
+        )),
+        _ => None,
+    }
+}
+
+impl Ledgers {
+    /// Books the custody record `r` with its `event` on these ledgers' keys and history. Money it
+    /// moves is booked too and means nothing here: scratch ledgers start from the generation's
+    /// terms, not its money. `house_adjusted` and `limits_changed` add their nonce, and an
+    /// adjustment its amount and `adjusted_since`; their signatures were checked when written and
+    /// are checked again by any replay.
+    pub(crate) fn book_history(&mut self, r: &Record, event: &CustodyEvent) -> Result<(), String> {
+        let at = r.position;
+        let text = |e: WriterError| format!("at {at}: {e}");
+        let account = || {
+            r.account
+                .ok_or_else(|| format!("a record of no account at {at}"))
+        };
+        if let Some((rail, identity, kind, occurrence, block)) = disposition(event, r.account) {
+            let kind = kind.ok_or_else(|| format!("a credit of no account at {at}"))?;
+            return self
+                .dispose(rail, identity.clone(), kind, occurrence, block, at)
+                .map_err(text);
+        }
+        if let Some((id, occurrence, f)) = landing(event) {
+            return match event {
+                CustodyEvent::WithdrawalCompleted { .. } => self.completed(id, occurrence, f, at),
+                _ => self.paid(id, occurrence, f, at),
+            }
+            .map(|_| ())
+            .map_err(text);
+        }
+        match event {
+            CustodyEvent::DepositAddress { rail, address } => {
+                self.bind(account()?, rail, address, at);
+            }
+            CustodyEvent::HouseAddress { rail, address, .. } => {
+                self.add_house_address(rail, address, at);
+            }
+            CustodyEvent::DepositRemoved {
+                identity,
+                occurrence,
+            } => {
+                let (kind, amount, to) = self.removal(identity, *occurrence).map_err(text)?;
+                self.removed(identity, *occurrence, kind, amount, at, to.is_some())
+                    .map_err(text)?;
+            }
+            CustodyEvent::SuspenseCredited {
+                identity,
+                occurrence,
+                ..
+            } => {
+                let (asset, amount) = self.credit_out_check(identity, *occurrence).map_err(text)?;
+                self.credited_out(identity, *occurrence, account()?, asset, amount, at)
+                    .map_err(text)?;
+            }
+            _ => self.book_other(r, event).map_err(text)?,
+        }
+        Ok(())
+    }
+
+    fn book_other(&mut self, r: &Record, event: &CustodyEvent) -> Result<(), WriterError> {
+        let at = r.position;
+        match event {
+            CustodyEvent::WithdrawalRequested { .. } => {
+                let account = r
+                    .account
+                    .ok_or_else(|| WriterError::unexpected("a request of no account"))?;
+                self.requested(account, event, utc_day(r.time), at)?;
+            }
+            CustodyEvent::WithdrawalCancelled { id } => self.cancelled(*id, at)?,
+            CustodyEvent::WithdrawalPrepared { .. } => self.prepared(event, at)?,
+            CustodyEvent::WithdrawalSent { id, attempt, .. } => self.sent(*id, *attempt, at)?,
+            CustodyEvent::WithdrawalBroadcast {
+                id,
+                attempt,
+                result,
+                reason,
+            } => self.broadcast(*id, *attempt, *result, reason.clone())?,
+            CustodyEvent::WithdrawalReopened {
+                id,
+                attempt,
+                occurrence,
+            } => {
+                self.reopened(*id, *attempt, *occurrence, at)?;
+            }
+            CustodyEvent::WithdrawalPaidTwiceReversed {
+                id,
+                attempt,
+                occurrence,
+            } => {
+                self.unpaid(*id, *attempt, *occurrence, at)?;
+            }
+            CustodyEvent::WithdrawalFailed {
+                id,
+                occurrence,
+                proof,
+                network_fee,
+                ..
+            } => {
+                self.failed(*id, *occurrence, proof, *network_fee, at)?;
+            }
+            CustodyEvent::WithdrawalFailureReversed { id, occurrence } => {
+                self.unfailed(*id, *occurrence, at)?;
+            }
+            CustodyEvent::CustodyCursor {
+                rail,
+                feed,
+                position,
+            } => self.cursor_moved(rail, *feed, *position, at),
+            CustodyEvent::Reconciliation {
+                asset,
+                cut,
+                difference,
+                ..
+            } => self.reconciled(*asset, *cut, *difference, at),
+            CustodyEvent::HouseAdjusted {
+                asset,
+                amount,
+                nonce,
+                ..
+            } => {
+                self.nonces.insert(*nonce);
+                let total = self.adjusted.entry(*asset).or_insert(0);
+                *total = total
+                    .checked_add(*amount)
+                    .ok_or_else(|| WriterError::unexpected("adjustments past 2^127"))?;
+                if let Some(rec) = self.reconciled.get_mut(asset) {
+                    rec.adjusted_since = true;
+                }
+            }
+            CustodyEvent::LimitsChanged { nonce, .. } => {
+                self.nonces.insert(*nonce);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Checks that `history`, these ledgers' keys as the journal books them, holds exactly what
+    /// the object restored into `self` holds, and then takes from it what the object does not
+    /// carry: every record's position, each disposition's rail and reason, and the removals and
+    /// credits out of earlier occurrences. The error names the first part that differs.
+    pub(crate) fn fill_from(&mut self, history: Self) -> Result<(), String> {
+        let ours = self.history_parts()?;
+        let theirs = history.history_parts()?;
+        for ((name, mine), (_, journal)) in ours.iter().zip(&theirs) {
+            if mine != journal {
+                return Err(format!(
+                    "its custody {name} differ from what the journal's records give"
+                ));
+            }
+        }
+        if self
+            .adjusted
+            .iter()
+            .filter(|(_, v)| **v != 0)
+            .collect::<Vec<_>>()
+            != history
+                .adjusted
+                .iter()
+                .filter(|(_, v)| **v != 0)
+                .collect::<Vec<_>>()
+        {
+            return Err(
+                "its adjusted differs from the journal's house_adjusted amounts".to_owned(),
+            );
+        }
+        self.bindings = history.bindings;
+        self.owners = history.owners;
+        self.houses = history.houses;
+        self.dispositions = history.dispositions;
+        self.removals = history.removals;
+        self.credits_out = history.credits_out;
+        self.withdrawals = history.withdrawals;
+        self.client_ids = history.client_ids;
+        self.cursors = history.cursors;
+        self.reconciled = history.reconciled;
+        Ok(())
+    }
+
+    /// The parts of encoding 4's custody map that hold keys rather than money.
+    fn history_parts(&self) -> Result<Vec<(&'static str, Value)>, String> {
+        let (addresses, houses) = self.addresses_value();
+        let (withdrawals, client_ids) = self.withdrawals_value()?;
+        let (cursors, nonces, reconciled, _) = self.reconciliation_value();
+        Ok(vec![
+            ("addresses", addresses),
+            ("house addresses", houses),
+            ("dispositions", self.dispositions_value()?),
+            ("withdrawals", withdrawals),
+            ("client ids", client_ids),
+            ("cursors", cursors),
+            ("nonces", nonces),
+            ("reconciliations", reconciled),
+        ])
+    }
+}

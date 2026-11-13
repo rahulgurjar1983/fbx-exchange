@@ -7,6 +7,7 @@ mod encoding4;
 mod error;
 mod ledgers;
 mod replay;
+mod restore4;
 mod snapshot;
 mod writer;
 
