@@ -16,146 +16,117 @@ use crate::writer::Request;
 /// Reads JSON text into a [`Value`], keeping integers past 2^64 exact, as the oracle's Python
 /// does.
 fn json(text: &str) -> Value {
-    let mut at = 0_usize;
-    let v = parse(text.as_bytes(), &mut at);
-    skip(text.as_bytes(), &mut at);
-    assert_eq!(at, text.len(), "trailing text after the JSON value");
+    let mut rest = text;
+    let v = parse(&mut rest);
+    assert!(rest.trim().is_empty(), "trailing text after the JSON value");
     v
 }
 
-fn skip(b: &[u8], at: &mut usize) {
-    while b.get(*at).is_some_and(u8::is_ascii_whitespace) {
-        *at += 1;
-    }
+fn expect(rest: &mut &str, c: char) {
+    *rest = rest.trim_start();
+    *rest = rest
+        .strip_prefix(c)
+        .unwrap_or_else(|| panic!("JSON: expected {c}"));
 }
 
-fn expect(b: &[u8], at: &mut usize, c: u8) {
-    skip(b, at);
-    assert_eq!(b.get(*at), Some(&c), "JSON: expected {}", c as char);
-    *at += 1;
+fn hex4(chars: &mut std::str::Chars<'_>) -> u32 {
+    let hex: String = chars.by_ref().take(4).collect();
+    u32::from_str_radix(&hex, 16).expect("a code unit")
 }
 
-fn string(b: &[u8], at: &mut usize) -> String {
-    expect(b, at, b'"');
+fn string(rest: &mut &str) -> String {
+    expect(rest, '"');
+    let mut chars = rest.chars();
     let mut out = String::new();
     loop {
-        let c = *b.get(*at).expect("JSON: an unterminated string");
-        *at += 1;
-        match c {
-            b'"' => return out,
-            b'\\' => {
-                let e = *b.get(*at).expect("JSON: an escape");
-                *at += 1;
-                match e {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
-                    b'n' => out.push('\n'),
-                    b't' => out.push('\t'),
-                    b'r' => out.push('\r'),
-                    b'b' => out.push('\u{8}'),
-                    b'f' => out.push('\u{c}'),
-                    b'u' => {
-                        let hex = std::str::from_utf8(&b[*at..*at + 4]).expect("hex");
-                        *at += 4;
-                        let mut code = u32::from_str_radix(hex, 16).expect("a code unit");
-                        if (0xd800..0xdc00).contains(&code) {
-                            assert_eq!(&b[*at..*at + 2], b"\\u", "a surrogate pair");
-                            let low = std::str::from_utf8(&b[*at + 2..*at + 6]).expect("hex");
-                            *at += 6;
-                            let low = u32::from_str_radix(low, 16).expect("a code unit");
-                            code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
-                        }
-                        out.push(char::from_u32(code).expect("a scalar value"));
+        match chars.next().expect("JSON: an unterminated string") {
+            '"' => break,
+            '\\' => match chars.next().expect("JSON: an escape") {
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                'r' => out.push('\r'),
+                'b' => out.push('\u{8}'),
+                'f' => out.push('\u{c}'),
+                'u' => {
+                    let mut code = hex4(&mut chars);
+                    if (0xd800..0xdc00).contains(&code) {
+                        assert_eq!(chars.next(), Some('\\'), "a surrogate pair");
+                        assert_eq!(chars.next(), Some('u'), "a surrogate pair");
+                        let low = hex4(&mut chars);
+                        let high = code.checked_sub(0xd800).expect("a high surrogate");
+                        let low = low.checked_sub(0xdc00).expect("a low surrogate");
+                        code = 0x10000_u32
+                            .checked_add(high.checked_shl(10).expect("shifted"))
+                            .and_then(|c| c.checked_add(low))
+                            .expect("a scalar value");
                     }
-                    _ => panic!("JSON: a bad escape"),
+                    out.push(char::from_u32(code).expect("a scalar value"));
                 }
-            }
-            _ => {
-                let start = *at - 1;
-                let width = match c {
-                    0..=0x7f => 1,
-                    0xc0..=0xdf => 2,
-                    0xe0..=0xef => 3,
-                    _ => 4,
-                };
-                out.push_str(std::str::from_utf8(&b[start..start + width]).expect("UTF-8"));
-                *at = start + width;
-            }
+                other => out.push(other),
+            },
+            c => out.push(c),
         }
+    }
+    *rest = chars.as_str();
+    out
+}
+
+fn items_until(rest: &mut &str, close: char, mut item: impl FnMut(&mut &str)) {
+    *rest = rest.trim_start();
+    if let Some(after) = rest.strip_prefix(close) {
+        *rest = after;
+        return;
+    }
+    loop {
+        item(rest);
+        *rest = rest.trim_start();
+        if let Some(after) = rest.strip_prefix(close) {
+            *rest = after;
+            return;
+        }
+        expect(rest, ',');
     }
 }
 
-fn parse(b: &[u8], at: &mut usize) -> Value {
-    skip(b, at);
-    match b.get(*at).copied().expect("JSON: a value") {
-        b'{' => {
-            *at += 1;
-            let mut map = BTreeMap::new();
-            skip(b, at);
-            if b.get(*at) == Some(&b'}') {
-                *at += 1;
-                return Value::Map(map);
-            }
-            loop {
-                let key = string(b, at);
-                expect(b, at, b':');
-                map.insert(key, parse(b, at));
-                skip(b, at);
-                let c = b[*at];
-                *at += 1;
-                if c == b'}' {
-                    return Value::Map(map);
-                }
-                assert_eq!(c, b',', "JSON: a map");
-            }
-        }
-        b'[' => {
-            *at += 1;
-            let mut items = Vec::new();
-            skip(b, at);
-            if b.get(*at) == Some(&b']') {
-                *at += 1;
-                return Value::Array(items);
-            }
-            loop {
-                items.push(parse(b, at));
-                skip(b, at);
-                let c = b[*at];
-                *at += 1;
-                if c == b']' {
-                    return Value::Array(items);
-                }
-                assert_eq!(c, b',', "JSON: an array");
-            }
-        }
-        b'"' => Value::Text(string(b, at)),
-        b't' => {
-            *at += 4;
-            Value::Bool(true)
-        }
-        b'f' => {
-            *at += 5;
-            Value::Bool(false)
-        }
-        b'n' => {
-            *at += 4;
-            Value::Null
-        }
-        _ => {
-            let start = *at;
-            while b
-                .get(*at)
-                .is_some_and(|c| c.is_ascii_digit() || b"-+.eE".contains(c))
-            {
-                *at += 1;
-            }
-            let number = std::str::from_utf8(&b[start..*at]).expect("ASCII");
-            number
-                .parse::<i128>()
-                .map_or_else(|_| Value::Other(number.to_owned()), Value::Int)
+fn parse(rest: &mut &str) -> Value {
+    *rest = rest.trim_start();
+    if let Some(after) = rest.strip_prefix('{') {
+        *rest = after;
+        let mut map = BTreeMap::new();
+        items_until(rest, '}', |r| {
+            let key = string(r);
+            expect(r, ':');
+            map.insert(key, parse(r));
+        });
+        return Value::Map(map);
+    }
+    if let Some(after) = rest.strip_prefix('[') {
+        *rest = after;
+        let mut items = Vec::new();
+        items_until(rest, ']', |r| items.push(parse(r)));
+        return Value::Array(items);
+    }
+    if rest.starts_with('"') {
+        return Value::Text(string(rest));
+    }
+    for (word, v) in [
+        ("true", Value::Bool(true)),
+        ("false", Value::Bool(false)),
+        ("null", Value::Null),
+    ] {
+        if let Some(after) = rest.strip_prefix(word) {
+            *rest = after;
+            return v;
         }
     }
+    let end = rest
+        .find(|c: char| !(c.is_ascii_digit() || "-+.eE".contains(c)))
+        .unwrap_or(rest.len());
+    let (number, after) = rest.split_at(end);
+    *rest = after;
+    number
+        .parse::<i128>()
+        .map_or_else(|_| Value::Other(number.to_owned()), Value::Int)
 }
 
 fn field<'a>(v: &'a Value, key: &str) -> &'a Value {
@@ -341,8 +312,9 @@ impl Driven {
     }
 }
 
-#[test]
-fn a_format_2_books_state_encodes_and_reads_back() {
+/// A format-2 book with an account, an address, a credit, a withdrawal with an attempt, a
+/// cursor and a reconciliation showing a shortage of 1.
+fn driven() -> Driven {
     let mut d = Driven::launch();
     d.step(|b, tx| b.request(tx, Request::OpenAccount(A), None))
         .expect("an account");
@@ -413,6 +385,12 @@ fn a_format_2_books_state_encodes_and_reads_back() {
         )
     })
     .expect("a shortage of 1");
+    d
+}
+
+#[test]
+fn a_format_2_books_state_encodes_and_reads_back() {
+    let d = driven();
     let written = state(d.chain.head(), &d.book).expect("the state");
     let bytes = encode_state(&written).expect("the writer's state is one the schema takes");
     assert_eq!(decode(&bytes), Ok(written.clone()));
