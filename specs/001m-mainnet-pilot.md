@@ -1,6 +1,6 @@
 # Spec 1m: the mainnet pilot
 
-Status: draft 5 for gate 1, 2026-11-13, after Codex rounds 1 to 4 (the cap for a money spec). Slice 2 of the pilot plan Rahul
+Status: approved by Rahul at gate 1, 2026-11-13 ("Agree with your recommendations on all decisions"), with every recommendation below; draft 5, after Codex rounds 1 to 4 (the cap for a money spec). Slice 2 of the pilot plan Rahul
 approved on 2026-11-13. It amends spec 1c (record format 2) and fbx-custody's spec 3 (testnet
 custody). Both stay as they are for test journals.
 
