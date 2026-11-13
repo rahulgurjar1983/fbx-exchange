@@ -10848,3 +10848,34 @@ async fn a_confirmation_that_fails_after_its_put_stops_the_writer_and_the_next_s
         "one confirmation, none lost or doubled: {found:?}"
     );
 }
+
+#[tokio::test]
+async fn a_confirmation_committed_by_a_writer_that_lost_the_answer_is_not_written_again() {
+    let w = world().await;
+    let mut writer = settled_writer(&w, 300_000).await;
+    writer.set_stamp(|| None);
+    assert!(writer.archive().await.is_err(), "put, unconfirmed");
+    let (key, last) = newest_segment_row(&w).await;
+    drop(writer);
+    tokio::time::sleep(PAST_LEASE).await;
+    w.forge_in(
+        RecordFormat::Two,
+        vec![(
+            None,
+            Body::SegmentConfirmed {
+                segment: key,
+                last: Position::new(key.generation(), last),
+                clock_error_ns: 300_000,
+            },
+        )],
+    )
+    .await;
+    tokio::time::sleep(PAST_LEASE).await;
+    let mut started = w
+        .start_format_2_with("c", signed_custody(regtest()))
+        .await
+        .expect("a start over the committed confirmation");
+    started.archive().await.expect("archived on");
+    let found = confirmations(&started.records().await.expect("records"));
+    assert_eq!(found.len(), 1, "the committed one only: {found:?}");
+}

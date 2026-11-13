@@ -1571,3 +1571,21 @@ async fn every_restore_read_has_an_index_path() {
         );
     }
 }
+
+#[tokio::test]
+async fn a_published_page_outside_one_to_a_thousand_is_refused_by_the_database_layer() {
+    let db = fresh().await;
+    let w = writer(&db, "a", SHORT).await;
+    for limit in [0, -1, 1_001] {
+        assert!(
+            w.published_page((0, 0), limit).await.is_err(),
+            "a page of {limit}"
+        );
+    }
+    assert!(
+        w.published_page((0, 0), 1_000)
+            .await
+            .expect("a page")
+            .is_empty()
+    );
+}
