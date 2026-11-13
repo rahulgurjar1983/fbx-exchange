@@ -245,7 +245,11 @@ fn the_rust_encoder_makes_the_oracles_bytes_for_every_valid_state_and_reads_them
         };
         let given = field(&case, "state");
         let bytes = encode_state(given).unwrap_or_else(|e| panic!("{name}: refused: {e}"));
-        assert_eq!(&hex(&bytes), want, "{name}: the bytes differ from the oracle's");
+        assert_eq!(
+            &hex(&bytes),
+            want,
+            "{name}: the bytes differ from the oracle's"
+        );
         if name == "the fixed state" {
             assert_eq!(
                 published.lines().next(),
@@ -360,7 +364,14 @@ fn a_format_2_books_state_encodes_and_reads_back() {
         .expect("a credit");
     let id = d
         .step(|b, tx| {
-            b.request_withdrawal(tx, A, BTC_RAIL, "bcrt1qtesterwithdrawaladdressxxxxxxxxxxx", 30_000, 1)
+            b.request_withdrawal(
+                tx,
+                A,
+                BTC_RAIL,
+                "bcrt1qtesterwithdrawaladdressxxxxxxxxxxx",
+                30_000,
+                1,
+            )
         })
         .expect("a request")
         .seq();
@@ -406,7 +417,10 @@ fn a_format_2_books_state_encodes_and_reads_back() {
     let bytes = encode_state(&written).expect("the writer's state is one the schema takes");
     assert_eq!(decode(&bytes), Ok(written.clone()));
     let custody = field(&written, "custody");
-    assert_eq!(field(custody, "paused"), &Value::Array(vec![Value::Text("BTC".to_owned())]));
+    assert_eq!(
+        field(custody, "paused"),
+        &Value::Array(vec![Value::Text("BTC".to_owned())])
+    );
     assert_eq!(
         field(field(&written, "position"), "seq"),
         &Value::Int(i128::from(d.chain.head().position.seq()))
@@ -417,11 +431,17 @@ fn a_format_2_books_state_encodes_and_reads_back() {
     let Value::Array(entry) = &withdrawals[0] else {
         panic!("a pair")
     };
-    assert_eq!(field(&entry[1], "state"), &Value::Text("sending".to_owned()));
+    assert_eq!(
+        field(&entry[1], "state"),
+        &Value::Text("sending".to_owned())
+    );
     let Value::Array(cursors) = field(custody, "cursors") else {
         panic!("cursors")
     };
     assert_eq!(cursors.len(), 1);
     assert_eq!(field(&written, "rule_version"), &Value::Int(2));
-    assert_eq!(field(field(&written, "terms"), "rule_version"), &Value::Int(2));
+    assert_eq!(
+        field(field(&written, "terms"), "rule_version"),
+        &Value::Int(2)
+    );
 }
