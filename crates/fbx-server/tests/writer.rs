@@ -10500,3 +10500,141 @@ async fn a_start_refuses_a_confirmation_whose_last_is_not_its_segments_row() {
         "the start names the segment: {refused}"
     );
 }
+
+#[tokio::test]
+async fn an_outcome_is_published_only_once_its_confirmation_commits() {
+    let w = world().await;
+    let mut writer = settled_writer(&w, 300_000).await;
+    writer.set_stamp(|| None);
+    assert!(writer.archive().await.is_err(), "put, unconfirmed");
+    assert!(
+        writer.published((0, 0)).await.expect("read").is_empty(),
+        "nothing of the outcome before its confirmation"
+    );
+    writer.set_stamp(|| Some((UtcMicros::new(T0 + 300_000_000), 300_000)));
+    writer.archive().await.expect("confirmed");
+    let records = writer.records().await.expect("records");
+    let outcome = newest_outcome(&records);
+    let (_, _, _, confirmation) = confirmations(&records)[0];
+    let published = writer.published((0, 0)).await.expect("read");
+    assert_eq!(published.len(), 1, "{published:?}");
+    let p = &published[0];
+    assert_eq!(p.outcome, outcome);
+    assert_eq!(p.watermark, confirmation, "the confirmation's position");
+    assert_eq!(
+        p.time,
+        UtcMicros::new(T0 + 300_000_000),
+        "the confirmation's time"
+    );
+    assert!(!p.uncertain && !p.earlier);
+}
+
+#[tokio::test]
+async fn the_published_read_pages_one_confirmations_outcomes_and_skips_none_pending() {
+    let w = world().await;
+    let mut writer = settled_writer(&w, 300_000).await;
+    writer.set_stamp(|| None);
+    assert!(writer.archive().await.is_err(), "O1 put, unconfirmed");
+    for (client, at) in [(12, T0 + 240_000_000), (13, T0 + 300_000_000)] {
+        crossing(&mut writer, client, at).await;
+        writer
+            .outcome(UtcMicros::new(at + 200), TEST_CLOCK_ERROR_NS)
+            .await
+            .expect("an outcome while O1 waits");
+    }
+    writer.set_stamp(|| Some((UtcMicros::new(T0 + 400_000_000), 300_000)));
+    writer.archive().await.expect("both segments confirmed");
+    let records = writer.records().await.expect("records");
+    let outcomes: Vec<Position> = records
+        .iter()
+        .filter(|r| matches!(r.body, Body::Outcome { .. }) && r.format == RecordFormat::Two)
+        .map(|r| r.position)
+        .collect();
+    assert_eq!(outcomes.len(), 3);
+    let mut seen = Vec::new();
+    let mut after = (0, 0);
+    loop {
+        let page = writer.published_page(after, 1).await.expect("a page");
+        let Some(p) = page.first() else { break };
+        seen.push(p.outcome);
+        after = (p.watermark.seq(), p.outcome.seq());
+    }
+    assert_eq!(seen, outcomes, "every outcome once, in order, across pages");
+}
+
+#[tokio::test]
+async fn a_confirmation_written_after_a_recovery_for_an_earlier_segment_is_marked_earlier() {
+    let w = world().await;
+    let mut writer = settled_writer(&w, 2_000_000).await;
+    writer.set_stamp(|| None);
+    assert!(
+        writer.archive().await.is_err(),
+        "O1 put, its confirmation lost"
+    );
+    let parent = Checkpoint::new(
+        writer.head(),
+        writer
+            .records()
+            .await
+            .expect("records")
+            .last()
+            .expect("a record")
+            .hash()
+            .expect("a hash"),
+    );
+    drop(writer);
+    tokio::time::sleep(PAST_LEASE).await;
+    let mut db = JournalDb::connect(&w.writer_url, "recovery", LEASE)
+        .await
+        .expect("the lease is free");
+    let (_, record) = Chain::recover(
+        G3,
+        parent,
+        RecordFormat::Two,
+        Vec::new(),
+        UtcMicros::new(T0 + 200_000_000),
+    )
+    .expect("a recovery record");
+    db.append(&[record]).await.expect("append");
+    drop(db);
+    tokio::time::sleep(PAST_LEASE).await;
+    let mut writer = w
+        .start_format_2_with("c", signed_custody(regtest()))
+        .await
+        .expect("the new writer confirms the parent's segment");
+    crossing(&mut writer, 14, T0 + 240_000_000).await;
+    writer
+        .outcome(UtcMicros::new(T0 + 240_000_200), TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("O2 in the new generation");
+    writer.archive().await.expect("O2 confirmed");
+    let published = writer.published((0, 0)).await.expect("read");
+    assert_eq!(published.len(), 2, "{published:?}");
+    assert!(
+        published[0].earlier,
+        "the parent's outcome, confirmed after the recovery"
+    );
+    assert!(!published[1].earlier, "the new generation's own");
+    drop(writer);
+    tokio::time::sleep(PAST_LEASE).await;
+    let again = w
+        .start_format_2_with("d", signed_custody(regtest()))
+        .await
+        .expect("a restart");
+    let read = again.published((0, 0)).await.expect("read");
+    assert_eq!(
+        read.iter().map(|p| p.earlier).collect::<Vec<_>>(),
+        vec![true, false],
+        "the same marks after a restart"
+    );
+}
+
+#[tokio::test]
+async fn a_confirmation_stamped_with_an_error_above_a_millisecond_is_published_as_uncertain() {
+    let w = world().await;
+    let mut writer = settled_writer(&w, 2_000_000).await;
+    writer.archive().await.expect("confirmed");
+    let published = writer.published((0, 0)).await.expect("read");
+    assert_eq!(published[0].clock_error_ns, 2_000_000);
+    assert!(published[0].uncertain, "2 ms is above 1 ms");
+}
