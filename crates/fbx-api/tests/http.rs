@@ -380,6 +380,8 @@ async fn server() -> Server {
 fn config() -> AppConfig {
     AppConfig {
         requests_per_second: 20,
+        key_management_burst: 5,
+        key_management_per_minute: 5,
         peer_requests_per_second: 100,
         trusted_hop: TrustedHop::Loopback,
         faucet: true,
@@ -4818,6 +4820,10 @@ async fn production_page() -> Page {
 }
 
 async fn production_page_with_hook(hook: Option<FenceHook>) -> Page {
+    production_page_with_limit(hook, 5, 5).await
+}
+
+async fn production_page_with_limit(hook: Option<FenceHook>, burst: u32, per_minute: u32) -> Page {
     let sessions: Sessions = Arc::default();
     sessions.lock().expect("sessions").insert(
         "ory_kratos_session=k1".to_owned(),
@@ -4826,6 +4832,10 @@ async fn production_page_with_hook(hook: Option<FenceHook>) -> Page {
     sessions.lock().expect("sessions").insert(
         "ory_kratos_session=aal1".to_owned(),
         kratos_session("sess-a1", IDENTITY_X, "aal1", true, true),
+    );
+    sessions.lock().expect("sessions").insert(
+        "ory_kratos_session=k2".to_owned(),
+        kratos_session("sess-k2", IDENTITY_Y, "aal2", true, true),
     );
     let kratos = kratos_whoami(sessions).await;
     let mut p = parts().await;
@@ -4836,6 +4846,8 @@ async fn production_page_with_hook(hook: Option<FenceHook>) -> Page {
         Arc::new(SystemClock::with_health(HEALTHY)),
         AppConfig {
             make_keys: false,
+            key_management_burst: burst,
+            key_management_per_minute: per_minute,
             ..session_config(&kratos, None)
         },
         writer,
@@ -4854,6 +4866,89 @@ async fn production_page_with_hook(hook: Option<FenceHook>) -> Page {
 
 fn production_form() -> Value {
     json!({"operation_id": "01010101010101010101010101010101", "permissions": ["read"], "ip_ranges": [], "withdraw": false})
+}
+
+#[tokio::test]
+async fn an_account_over_the_key_management_limit_is_refused_429_on_every_key_route() {
+    let p = Box::pin(production_page_with_limit(None, 1, 1)).await;
+    let (status, made) = p.make(&production_form()).await;
+    assert_eq!(status, 201, "{made}");
+    let target = format!("/v1/keys/{}", made["key_id"].as_str().expect("id"));
+    let before = p.list().await;
+    let db = connect(&p.s.parts.journal_admin).await;
+    let head: i64 = db
+        .query_one("SELECT max(seq) FROM journal", &[])
+        .await
+        .expect("head")
+        .get(0);
+    for (method, path, body) in [
+        ("POST", "/v1/keys".to_owned(), production_form()),
+        (
+            "PATCH",
+            target.clone(),
+            json!({"permissions": ["read"], "ip_ranges": [], "withdraw": false}),
+        ),
+        ("DELETE", target.clone(), Value::Null),
+        ("POST", format!("{target}/confirm"), Value::Null),
+    ] {
+        let (status, body, _) =
+            p.s.with_cookie(&p.cookie, method, &path, &p.write, &body)
+                .await;
+        assert_eq!(status, 429, "{body}");
+        assert_eq!(body["code"], "rate");
+        assert_eq!(body["message"], "over the key_management limit");
+    }
+    assert_eq!(p.list().await, before);
+    let after: i64 = db
+        .query_one("SELECT max(seq) FROM journal", &[])
+        .await
+        .expect("head")
+        .get(0);
+    assert_eq!(head, after);
+}
+
+#[tokio::test]
+async fn one_accounts_key_management_limit_leaves_another_account_its_own() {
+    let p = Box::pin(production_page_with_limit(None, 1, 1)).await;
+    assert_eq!(p.make(&production_form()).await.0, 201);
+    assert_eq!(p.make(&production_form()).await.0, 429);
+    let cookie = "ory_kratos_session=k2";
+    let (status, session, _) =
+        p.s.with_cookie(cookie, "GET", "/v1/session", &[], &Value::Null)
+            .await;
+    assert_eq!(status, 200, "{session}");
+    let write = [
+        (
+            "x-csrf-token",
+            session["csrf"].as_str().expect("csrf").to_owned(),
+        ),
+        ("origin", ORIGIN.to_owned()),
+    ];
+    let (status, body, _) =
+        p.s.with_cookie(cookie, "POST", "/v1/keys", &write, &production_form())
+            .await;
+    assert_eq!(status, 201, "{body}");
+}
+
+#[tokio::test]
+#[should_panic(expected = "key_management_burst must be above 0")]
+async fn a_zero_key_management_burst_stops_the_start() {
+    Box::pin(production_page_with_limit(None, 0, 5)).await;
+}
+
+#[tokio::test]
+#[should_panic(expected = "key_management_per_minute must be above 0")]
+async fn a_zero_key_management_refill_stops_the_start() {
+    Box::pin(production_page_with_limit(None, 5, 0)).await;
+}
+
+#[tokio::test]
+async fn the_key_management_limit_refills() {
+    let p = Box::pin(production_page_with_limit(None, 1, 600)).await;
+    assert_eq!(p.make(&Value::Null).await.0, 400);
+    assert_eq!(p.make(&Value::Null).await.0, 429);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(p.make(&Value::Null).await.0, 400);
 }
 
 #[tokio::test]
