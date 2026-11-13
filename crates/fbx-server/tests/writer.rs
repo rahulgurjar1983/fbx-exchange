@@ -10126,7 +10126,7 @@ async fn while_the_clock_is_untrusted_no_segment_is_defined_after_an_outcome_unt
 }
 
 /// [`settled_writer`] with O1's segment archived and confirmed, then a second outcome O2 settled
-/// and not yet archived.
+/// and its segment put, the clock untrusted, so it waits unconfirmed.
 async fn confirmed_then_settled(w: &World) -> Writer {
     let mut writer = settled_writer(w, 300_000).await;
     writer.archive().await.expect("O1 archived and confirmed");
@@ -10135,6 +10135,11 @@ async fn confirmed_then_settled(w: &World) -> Writer {
         .outcome(UtcMicros::new(T0 + 240_000_200), TEST_CLOCK_ERROR_NS)
         .await
         .expect("O2");
+    writer.set_stamp(|| None);
+    assert!(
+        writer.archive().await.is_err(),
+        "O2's segment put, unconfirmed"
+    );
     writer
 }
 
@@ -10377,4 +10382,120 @@ async fn replay_refuses_a_segment_confirmed_that_breaks_section_4() {
             );
         }
     }
+}
+
+/// The newest segment row: its key and last sequence number.
+async fn newest_segment_row(w: &World) -> (SegmentKey, u64) {
+    let (client, connection) = tokio_postgres::connect(&w.writer_url, NoTls)
+        .await
+        .expect("a connection");
+    tokio::spawn(connection);
+    let row = client
+        .query_one(
+            "SELECT generation, first, last FROM segment ORDER BY first DESC LIMIT 1",
+            &[],
+        )
+        .await
+        .expect("a segment");
+    let generation: Vec<u8> = row.get(0);
+    let generation = u128::from_be_bytes(generation.try_into().expect("16 bytes"));
+    let first: i64 = row.get(1);
+    let last: i64 = row.get(2);
+    (
+        SegmentKey::new(
+            Generation::new(generation),
+            u64::try_from(first).expect("a seq"),
+        ),
+        u64::try_from(last).expect("a seq"),
+    )
+}
+
+#[tokio::test]
+async fn an_archived_outcome_segment_left_unconfirmed_is_confirmed_at_start_before_anything_else() {
+    let w = world().await;
+    let mut writer = settled_writer(&w, 300_000).await;
+    writer.set_stamp(|| None);
+    assert!(writer.archive().await.is_err(), "put, unconfirmed");
+    let (key, last) = newest_segment_row(&w).await;
+    assert!(confirmations(&writer.records().await.expect("records")).is_empty());
+    drop(writer);
+    tokio::time::sleep(PAST_LEASE).await;
+    let started = w
+        .start_format_2_with("c", signed_custody(regtest()))
+        .await
+        .expect("a start that confirms it");
+    let records = started.records().await.expect("records");
+    let found = confirmations(&records);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(
+        (found[0].0, found[0].1.seq()),
+        (key, last),
+        "it names the put segment"
+    );
+    assert_eq!(
+        found[0].3,
+        records.last().expect("a record").position,
+        "the start's own last record: nothing came before it"
+    );
+}
+
+#[tokio::test]
+async fn a_start_confirms_a_waiting_segment_before_it_commits_a_restored_batchs_outcome() {
+    let w = world().await;
+    let mut writer = settled_writer(&w, 300_000).await;
+    writer.set_stamp(|| None);
+    assert!(writer.archive().await.is_err(), "put, unconfirmed");
+    writer
+        .seal(
+            UtcMicros::new(T0 + 240_000_000),
+            UtcMicros::new(T0 + 240_000_100),
+            REF,
+        )
+        .await
+        .expect("a seal left without its outcome");
+    drop(writer);
+    tokio::time::sleep(PAST_LEASE).await;
+    let started = w
+        .start_format_2_with("c", signed_custody(regtest()))
+        .await
+        .expect("a start");
+    let records = started.records().await.expect("records");
+    let confirmation = confirmations(&records)[0].3;
+    let restored = newest_outcome(&records);
+    assert!(
+        confirmation.seq() < restored.seq(),
+        "the confirmation before the restored batch's outcome"
+    );
+}
+
+#[tokio::test]
+async fn a_start_refuses_a_confirmation_whose_last_is_not_its_segments_row() {
+    let w = world().await;
+    let mut writer = settled_writer(&w, 300_000).await;
+    writer.set_stamp(|| None);
+    assert!(writer.archive().await.is_err(), "put, unconfirmed");
+    let (key, last) = newest_segment_row(&w).await;
+    drop(writer);
+    tokio::time::sleep(PAST_LEASE).await;
+    w.forge_in(
+        RecordFormat::Two,
+        vec![(
+            None,
+            Body::SegmentConfirmed {
+                segment: key,
+                last: Position::new(key.generation(), last - 1),
+                clock_error_ns: 300_000,
+            },
+        )],
+    )
+    .await;
+    tokio::time::sleep(PAST_LEASE).await;
+    let refused = w
+        .start_format_2_with("c", signed_custody(regtest()))
+        .await
+        .expect_err("a confirmation that is not its row's");
+    assert!(
+        refused.to_string().contains(&key.to_string()),
+        "the start names the segment: {refused}"
+    );
 }
