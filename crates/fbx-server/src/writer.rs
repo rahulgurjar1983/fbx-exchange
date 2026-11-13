@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::time::Duration;
 
-use fbx_budget::Threshold;
+use fbx_budget::{Op, Threshold};
 use fbx_core::engine::{Answer, Engine, Place};
 use fbx_core::{AccountId, Lots, OrderId, Price};
 use fbx_io::{Archiver, JournalDb, Published, SegmentStore, Stopped};
@@ -336,8 +336,10 @@ impl Writer {
         };
         writer.renew_now().await?;
         writer.found = writer.head();
-        writer.check_confirmations().await?;
-        writer.catch_up().await?;
+        if writer.chain.format() == RecordFormat::Two {
+            writer.check_confirmations().await?;
+            writer.catch_up().await?;
+        }
         if writer.book.is_sealed() {
             writer.outcome(now, clock_error_ns).await?;
         }
@@ -579,6 +581,7 @@ impl Writer {
     /// confirms the segment.
     async fn confirm(&mut self, segment: Stopped) -> Result<(), WriterError> {
         check(&mut self.db, Threshold::Unit).await?;
+        self.db.note(Op::ChronyRead);
         let Some((now, clock_error_ns)) = self.stamp.as_mut().and_then(|stamp| stamp()) else {
             return Err(WriterError::refused(
                 "the clock is not trusted, so the archived outcome waits for its confirmation",

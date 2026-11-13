@@ -256,14 +256,17 @@ const REPLAY: Step = step(Threshold::Unit, Op::ReplayChunk);
 /// Every path that runs under the writer's lease and can lead to a write.
 ///
 /// A request can seal a passed time and archive its outcome first, so its steps include the
-/// seal's and the archive's; a start that restores a sealed batch commits its outcome. The writer's
+/// seal's and the archive's; a start that restores a sealed batch commits its outcome. Under
+/// record format 2 an archive that puts a segment holding an outcome reads the clock and commits
+/// the segment's confirmation, and a start confirms each waiting segment the same way, a page of
+/// confirmations, a segment row and an outcome probe before each (record format 2, section 2). The writer's
 /// read-only calls (the whole-journal read and the snapshot drill's checks) are not paths here:
 /// their results go to no client and a takeover fences the next write, so a read that outlasts the
 /// lease cannot cause a double write (fbx-exchange spec 2).
 pub const PATHS: &[Path] = &[
     Path {
         name: "request",
-        steps: &[COMMIT, CHRONY, UNIT, PUT],
+        steps: &[COMMIT, CHRONY, UNIT, PUT, TRUST, COMMIT],
     },
     Path {
         name: "seal",
@@ -279,7 +282,7 @@ pub const PATHS: &[Path] = &[
     },
     Path {
         name: "archive",
-        steps: &[UNIT, PUT],
+        steps: &[UNIT, PUT, TRUST, COMMIT],
     },
     Path {
         name: "reconcile",
@@ -287,7 +290,9 @@ pub const PATHS: &[Path] = &[
     },
     Path {
         name: "start",
-        steps: &[UNIT, GET, DECODE, REPLAY, COMMIT, TRUST],
+        steps: &[
+            UNIT, GET, DECODE, REPLAY, COMMIT, TRUST, UNIT, TRUST, COMMIT,
+        ],
     },
 ];
 
