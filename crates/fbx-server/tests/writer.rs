@@ -10973,3 +10973,30 @@ async fn the_restore_drill_with_a_clock_confirms_a_waiting_segment() {
         1
     );
 }
+
+#[tokio::test]
+async fn a_plain_start_with_a_clock_confirms_a_waiting_segment() {
+    let w = world().await;
+    let mut writer = settled_writer(&w, 300_000).await;
+    writer.set_stamp(|| None);
+    assert!(writer.archive().await.is_err(), "put, unconfirmed");
+    drop(writer);
+    tokio::time::sleep(PAST_LEASE).await;
+    let db = JournalDb::connect(&w.writer_url, "server", LEASE)
+        .await
+        .expect("the lease is free");
+    let started = Writer::start_stamped(
+        db,
+        w.store.clone(),
+        G2,
+        UtcMicros::new(T0 + 100_000_000),
+        TEST_CLOCK_ERROR_NS,
+        || Some((UtcMicros::new(T0 + 100_000_000), TEST_CLOCK_ERROR_NS)),
+    )
+    .await
+    .expect("the server's start confirms it");
+    assert_eq!(
+        confirmations(&started.records().await.expect("records")).len(),
+        1
+    );
+}
