@@ -420,6 +420,7 @@ class Withdrawal:
 class Replay:
     def __init__(self):
         self.bal = {}
+        self.users_1 = set()
         self.inflow = {a: 0 for a in ASSET_IDS}
         self.outflow = {a: 0 for a in ASSET_IDS}
         self.adjusted = {a: 0 for a in ASSET_IDS}
@@ -468,8 +469,9 @@ class Replay:
         d[2] += reserved
 
     def total(self, asset):
-        user = sum(sum(v) for (acct, a), v in self.bal.items() if a == asset and acct not in LEDGERS)
-        ledgers = sum(v[0] for (acct, a), v in self.bal.items() if a == asset and LEDGERS.get(acct, ("",))[0] in ("01", "02"))
+        ledger = lambda acct: acct in LEDGERS and acct not in self.users_1
+        user = sum(sum(v) for (acct, a), v in self.bal.items() if a == asset and not ledger(acct))
+        ledgers = sum(v[0] for (acct, a), v in self.bal.items() if a == asset and ledger(acct) and LEDGERS[acct][0] in ("01", "02"))
         return user + ledgers + self.fees[asset]
 
     def finish(self, checks, seq):
@@ -487,6 +489,8 @@ class Replay:
 
     def format_1(self, record):
         body = record["body"]
+        if record["kind"] == "account_opened" and isinstance(record["account"], str):
+            self.users_1.add(record["account"])
         if record["kind"] == "balance" and isinstance(body, dict):
             self.bal[(record["account"], body["asset"])] = [int(body["available"]), 0, int(body["reserved"])]
         if record["kind"] == "fill" and isinstance(body, dict) and isinstance(body.get("fee"), int):
@@ -1137,6 +1141,7 @@ def upgrade_checks(j, record, body, fmt):
     parent = j.generations.get(body["parent_gen"]) if isinstance(body["parent_gen"], str) else None
     checks["format_upgrade's account is null"] = record["account"] is None
     checks["format_upgrade is a format-2 record"] = fmt == 2
+    checks["format_upgrade is refused while a format-1 account holds one of the twelve ledger ids (section 3)"] = not (j.replay.users_1 & LEDGERS.keys())
     checks["format_upgrade's from_format, parent_seq and rule_version are integers"] = all(type(body[k]) is int for k in ("from_format", "parent_seq", "rule_version"))
     checks["format_upgrade chains from the tail of its parent"] = (
         record["prev"] == body["parent_hash"] == j.hashes.get((body["parent_gen"], body["parent_seq"])) and (body["parent_gen"], body["parent_seq"]) == j.tail
