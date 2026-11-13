@@ -426,7 +426,7 @@ struct EngineWire {
     opened_this_batch: Vec<Id16>,
     sealed: Option<SealedWire>,
     queued: Vec<(u64, Id16, u64, RequestWire)>,
-    fee_account: u64,
+    fee_account: u128,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -440,10 +440,10 @@ struct AccountWire {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FundsWire {
-    btc_available: u64,
-    btc_reserved: u64,
-    usdt_available: u64,
-    usdt_reserved: u64,
+    btc_available: u128,
+    btc_reserved: u128,
+    usdt_available: u128,
+    usdt_reserved: u128,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -501,14 +501,14 @@ struct OpenWire {
     tif: Text<TimeInForce>,
     sealed: bool,
     held: HeldWire,
-    fee_reserved: u64,
+    fee_reserved: u128,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HeldWire {
     asset: Text<HeldAsset>,
-    amount: u64,
+    amount: u128,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -579,13 +579,13 @@ impl Object {
 
     /// The journal position and hash the object covers, and the book it holds, under rule
     /// version 1's configuration.
-    pub(crate) fn into_parts(self) -> (Checkpoint, Book) {
+    pub(crate) fn into_parts(self) -> Result<(Checkpoint, Book), String> {
         let head = Checkpoint::new(
             self.position.position(),
             RecordHash::from_bytes(self.hash.0),
         );
         let wire = self.book;
-        let engine = Engine::from_state(EngineConfig::spec1(), wire.engine.into_state());
+        let engine = Engine::from_state(EngineConfig::spec1(), wire.engine.into_state()?);
         let book = Book {
             engine,
             batches: wire
@@ -612,7 +612,7 @@ impl Object {
             sums: None,
             confirmed: crate::book::Confirmed::default(),
         };
-        (head, book)
+        Ok((head, book))
     }
 
     /// Every check of the schema's "Consistency" and of record format 1's section 8 that needs
@@ -658,8 +658,8 @@ fn count(what: &str, n: u64) -> Result<(), String> {
     }
 }
 
-fn sats(what: &str, n: u64) -> Result<(), String> {
-    if n.checked_rem(LOT_SATS) == Some(0) {
+fn sats(what: &str, n: u128) -> Result<(), String> {
+    if n.checked_rem(u128::from(LOT_SATS)) == Some(0) {
         Ok(())
     } else {
         Err(format!(
@@ -851,17 +851,17 @@ impl EngineWire {
                 .into_iter()
                 .map(|(s, a, o, r)| Ok((s.get(), account(a), order_id(o)?, RequestWire::from(r))))
                 .collect::<Result<_, String>>()?,
-            fee_account: small("fee_account", fee_account)?,
+            fee_account,
         })
     }
 
-    fn into_state(self) -> EngineState {
+    fn into_state(self) -> Result<EngineState, String> {
         let queued: Vec<(Seq, AccountId, OrderId, QueuedRequest)> = self
             .queued
             .into_iter()
             .map(|(s, a, o, r)| (Seq::new(s), account_id(a), OrderId::new(o.into()), r.into()))
             .collect();
-        EngineState {
+        Ok(EngineState {
             accounts: self
                 .accounts
                 .into_iter()
@@ -871,15 +871,15 @@ impl EngineWire {
                 .live
                 .into_iter()
                 .map(|(id, l)| {
-                    (
+                    Ok((
                         OrderId::new(id.into()),
                         Live {
                             account: account_id(l.account),
-                            open: l.open.into_open(),
+                            open: l.open.into_open()?,
                         },
-                    )
+                    ))
                 })
-                .collect(),
+                .collect::<Result<_, String>>()?,
             gone: self
                 .gone
                 .into_iter()
@@ -902,11 +902,12 @@ impl EngineWire {
                 orders: s.orders.into_iter().map(OrderWire::into_order).collect(),
             }),
             queued,
-            fee_account: u128::from(self.fee_account),
-        }
+            fee_account: self.fee_account,
+        })
     }
 
     fn check(&self) -> Result<(), String> {
+        small("fee_account", self.fee_account)?;
         rising("accounts", self.accounts.iter().map(|(a, _)| *a))?;
         for (_, a) in &self.accounts {
             a.check()?;
@@ -993,10 +994,10 @@ impl AccountWire {
     fn from_account(a: Account) -> Result<Self, String> {
         Ok(Self {
             funds: FundsWire {
-                btc_available: small("btc_available", a.funds.btc_available)?,
-                btc_reserved: small("btc_reserved", a.funds.btc_reserved)?,
-                usdt_available: small("usdt_available", a.funds.usdt_available)?,
-                usdt_reserved: small("usdt_reserved", a.funds.usdt_reserved)?,
+                btc_available: a.funds.btc_available,
+                btc_reserved: a.funds.btc_reserved,
+                usdt_available: a.funds.usdt_available,
+                usdt_reserved: a.funds.usdt_reserved,
             },
             faucet_day: a.faucet_day,
             answers: a
@@ -1010,10 +1011,10 @@ impl AccountWire {
     fn into_account(self) -> Account {
         Account {
             funds: Funds {
-                usdt_available: u128::from(self.funds.usdt_available),
-                usdt_reserved: u128::from(self.funds.usdt_reserved),
-                btc_available: u128::from(self.funds.btc_available),
-                btc_reserved: u128::from(self.funds.btc_reserved),
+                usdt_available: self.funds.usdt_available,
+                usdt_reserved: self.funds.usdt_reserved,
+                btc_available: self.funds.btc_available,
+                btc_reserved: self.funds.btc_reserved,
             },
             faucet_day: self.faucet_day,
             answers: self
@@ -1025,8 +1026,17 @@ impl AccountWire {
     }
 
     fn check(&self) -> Result<(), String> {
-        sats("btc_available", self.funds.btc_available)?;
-        sats("btc_reserved", self.funds.btc_reserved)?;
+        let f = &self.funds;
+        for (what, n) in [
+            ("btc_available", f.btc_available),
+            ("btc_reserved", f.btc_reserved),
+            ("usdt_available", f.usdt_available),
+            ("usdt_reserved", f.usdt_reserved),
+        ] {
+            small(what, n)?;
+        }
+        sats("btc_available", f.btc_available)?;
+        sats("btc_reserved", f.btc_reserved)?;
         rising("answers", self.answers.iter().map(|(c, _)| *c))?;
         for (c, a) in &self.answers {
             count("client_id", *c)?;
@@ -1141,8 +1151,8 @@ impl ReplyWire {
 impl OpenWire {
     fn from_open(o: &OpenOrder) -> Result<Self, String> {
         let (asset, amount) = match o.held {
-            Held::Usdt(micros) => (HeldAsset::Usdt, small("held USDT", micros)?),
-            Held::Btc(sats) => (HeldAsset::Btc, sats),
+            Held::Usdt(micros) => (HeldAsset::Usdt, micros),
+            Held::Btc(sats) => (HeldAsset::Btc, u128::from(sats)),
         };
         Ok(Self {
             id: order_id(o.id)?,
@@ -1157,12 +1167,12 @@ impl OpenWire {
                 asset: Text(asset),
                 amount,
             },
-            fee_reserved: small("fee_reserved", o.fee_reserved)?,
+            fee_reserved: o.fee_reserved,
         })
     }
 
-    fn into_open(self) -> OpenOrder {
-        OpenOrder {
+    fn into_open(self) -> Result<OpenOrder, String> {
+        Ok(OpenOrder {
             id: OrderId::new(self.id.into()),
             side: self.side.0,
             price: Price::new(self.price),
@@ -1172,12 +1182,12 @@ impl OpenWire {
             tif: self.tif.0,
             sealed: self.sealed,
             held: match self.held.asset.0 {
-                HeldAsset::Usdt => Held::Usdt(u128::from(self.held.amount)),
-                HeldAsset::Btc => Held::Btc(self.held.amount),
+                HeldAsset::Usdt => Held::Usdt(self.held.amount),
+                HeldAsset::Btc => Held::Btc(small("a held reserve", self.held.amount)?),
             },
-            fee_reserved: u128::from(self.fee_reserved),
+            fee_reserved: self.fee_reserved,
             queued: Vec::new(),
-        }
+        })
     }
 
     fn check(&self) -> Result<(), String> {
@@ -1188,6 +1198,8 @@ impl OpenWire {
             seq("an open order's batch", b)?;
         }
         seq("an open order's seq", self.seq)?;
+        small("a held amount", self.held.amount)?;
+        small("a fee reserve", self.fee_reserved)?;
         if self.held.asset.0 == HeldAsset::Btc {
             sats("a held reserve", self.held.amount)?;
         }

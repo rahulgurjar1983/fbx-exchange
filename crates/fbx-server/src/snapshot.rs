@@ -115,7 +115,10 @@ async fn load(
         return Ok(Err("its position is not in the journal".to_owned()));
     };
     let hash = first.hash()?;
-    let (head, book) = object.into_parts();
+    let (head, book) = match object.into_parts() {
+        Ok(parts) => parts,
+        Err(why) => return Ok(Err(why)),
+    };
     if let Err(why) = placed(head, covers, hash) {
         return Ok(Err(why));
     }
@@ -228,7 +231,7 @@ mod tests {
         let state: serde_json::Value = serde_json::from_str(STATE).expect("the state parses");
         let object: Object =
             serde_json::from_value(state).expect("the state is an encoding-3 object");
-        let (head, book) = object.into_parts();
+        let (head, book) = object.into_parts().expect("the parts");
         let encoded = encode(head, &book).expect("encodes");
         assert_eq!(hex(&encoded), hex(&bytes));
         assert_eq!(hex(&digest(&encoded)), sha);
@@ -354,7 +357,10 @@ mod tests {
     #[test]
     fn an_object_fits_only_the_record_whose_position_and_hash_it_names() {
         let (bytes, _) = published();
-        let (head, _) = decode(&bytes).expect("decodes").into_parts();
+        let (head, _) = decode(&bytes)
+            .expect("decodes")
+            .into_parts()
+            .expect("the parts");
         placed(head, head.position, head.hash).expect("the record it covers");
         let lines: Vec<serde_json::Value> =
             serde_json::from_str(include_str!("../../fbx-journal/tests/record_lines.json"))

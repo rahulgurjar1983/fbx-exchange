@@ -9,6 +9,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
+use num_bigint::{BigInt, Sign};
+
 pub(crate) mod build;
 mod state;
 #[cfg(test)]
@@ -418,7 +420,8 @@ fn sats(v: &Value) -> Enc {
 }
 
 fn lot_sats(v: &Value) -> Enc {
-    need(int(v).is_some_and(|n| n % 10_000 == 0), || {
+    let whole = huge(v).is_some_and(|d| d.ends_with("0000"));
+    need(whole || int(v).is_some_and(|n| n % 10_000 == 0), || {
         format!(
             "lot_sats: {} is not a whole number of lots (10,000 satoshis)",
             repr(v)
@@ -822,7 +825,18 @@ fn terms(v: &Value) -> Enc {
     )
 }
 
+/// The digits of an integer too large for `i128`, which the oracle's Python holds exactly.
+fn huge(v: &Value) -> Option<&str> {
+    match v {
+        Value::Other(s) if !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()) => Some(s),
+        _ => None,
+    }
+}
+
 fn amount(v: &Value, what: &str) -> Enc {
+    if let Some(digits) = huge(v) {
+        return Err(format!("{what}: {digits} is above 2^126"));
+    }
     if let Some(n) = int(v).filter(|n| *n > MAX64) {
         need(n <= AMOUNT, || {
             format!("{what}: {} is above 2^126", repr(v))
@@ -843,7 +857,7 @@ fn any_amount(v: &Value) -> Enc {
 }
 
 fn positive(v: &Value, what: &str) -> Enc {
-    need(int(v).is_some_and(|n| n > 0), || {
+    need(int(v).is_some_and(|n| n > 0) || huge(v).is_some(), || {
         format!("{what}: {} is not above 0", repr(v))
     })?;
     amount(v, what)
@@ -1866,16 +1880,16 @@ fn custody_consistent(state: &Value) -> Result<(), String> {
     positions_consistent(state)?;
     let c = get(state, "custody");
     let withdrawals = list(get(c, "withdrawals"));
-    let mut holds: BTreeMap<(String, String), i128> = BTreeMap::new();
+    let mut holds: BTreeMap<(String, String), BigInt> = BTreeMap::new();
     for w in withdrawals {
         withdrawal_consistent(w, &mut holds)?;
     }
-    let given_held: BTreeMap<(String, String), i128> = list(get(c, "held"))
+    let given_held: BTreeMap<(String, String), BigInt> = list(get(c, "held"))
         .iter()
         .map(|h| {
             (
                 (key_text(h, 0).to_owned(), key_text(h, 1).to_owned()),
-                number(pair(h).1),
+                big(number(pair(h).1)),
             )
         })
         .collect();
@@ -2073,8 +2087,8 @@ fn failures_consistent(id: i128, w: &Value) -> Result<(), String> {
                     .map(|s| text_str(get(s, "txid")))
             })
             .collect();
-        let fee = sum(spent.iter().filter_map(|x| ours.get(x).copied()))?;
-        need(number(get(e, "network_fee")) == fee, || {
+        let fee = sum(spent.iter().filter_map(|x| ours.get(x).copied()));
+        need(big(number(get(e, "network_fee"))) == fee, || {
             format!("withdrawal {id}: a failure's network fee is not its spenders' prepared fees")
         })?;
     }
@@ -2083,7 +2097,7 @@ fn failures_consistent(id: i128, w: &Value) -> Result<(), String> {
 
 fn withdrawal_consistent(
     entry: &Value,
-    holds: &mut BTreeMap<(String, String), i128>,
+    holds: &mut BTreeMap<(String, String), BigInt>,
 ) -> Result<(), String> {
     let (keys, w) = pair(entry);
     let id = number(keys.first().unwrap_or(&Value::Null));
@@ -2093,10 +2107,9 @@ fn withdrawal_consistent(
             text_str(get(w, "account")).to_owned(),
             asset_of(text_str(get(w, "rail"))).to_owned(),
         );
-        let held = holds.entry(key).or_insert(0);
-        *held = held
-            .saturating_add(number(get(w, "amount")))
-            .saturating_add(number(get(w, "fee")));
+        let held = holds.remove(&key).unwrap_or_default();
+        let more = sum([number(get(w, "amount")), number(get(w, "fee"))]);
+        holds.insert(key, [held, more].into_iter().sum());
     }
     attempts_consistent(id, w, state)?;
     settled_consistent(id, w)?;
@@ -2149,13 +2162,24 @@ fn total(entries: &Value, asset: &str) -> i128 {
         .map_or(0, |e| number(pair(e).1))
 }
 
-fn add(a: i128, b: i128) -> Result<i128, String> {
-    a.checked_add(b)
-        .ok_or_else(|| "a sum past 2^127".to_owned())
+fn big(n: i128) -> BigInt {
+    BigInt::from(n)
 }
 
-fn sum(values: impl IntoIterator<Item = i128>) -> Result<i128, String> {
-    values.into_iter().try_fold(0_i128, add)
+fn negated(n: BigInt) -> BigInt {
+    let (sign, magnitude) = n.into_parts();
+    let flipped = match sign {
+        Sign::Minus => Sign::Plus,
+        Sign::Plus => Sign::Minus,
+        Sign::NoSign => Sign::NoSign,
+    };
+    BigInt::from_biguint(flipped, magnitude)
+}
+
+/// A sum as the oracle's Python makes it, with no bound, so a hostile state reaches the check
+/// that names its breach.
+fn sum(values: impl IntoIterator<Item = i128>) -> BigInt {
+    values.into_iter().map(BigInt::from).sum()
 }
 
 fn live(v: &Value) -> bool {
@@ -2163,53 +2187,52 @@ fn live(v: &Value) -> bool {
 }
 
 /// U of section 4's equation: the engine's available and reserved, plus the holds, less debt.
-fn users(state: &Value, a: &str) -> Result<i128, String> {
+fn users(state: &Value, a: &str) -> BigInt {
     let c = get(state, "custody");
     let eng = get(get(state, "book"), "engine");
     let keys = match a {
         "BTC" => ["btc_available", "btc_reserved"],
         "USDT" => ["usdt_available", "usdt_reserved"],
-        _ => return Ok(0),
+        _ => return BigInt::default(),
     };
     let engine = sum(list(get(eng, "accounts")).iter().flat_map(|acc| {
         let f = get(pair(acc).1, "funds");
         keys.map(|k| number(get(f, k)))
-    }))?;
+    }));
     let of_asset = |key: &str| {
         sum(list(get(c, key))
             .iter()
             .filter(|e| key_text(e, 1) == a)
             .map(|e| number(pair(e).1)))
     };
-    add(
-        engine,
-        add(of_asset("held")?, of_asset("debt")?.saturating_neg())?,
-    )
+    [engine, of_asset("held"), negated(of_asset("debt"))]
+        .into_iter()
+        .sum()
 }
 
 /// I: the live credited, suspense and house dispositions of the asset.
-fn inflow(c: &Value, a: &str) -> Result<i128, String> {
-    let mut total: i128 = 0;
+fn inflow(c: &Value, a: &str) -> Result<BigInt, String> {
+    let mut amounts: Vec<BigInt> = Vec::new();
     for d in list(get(c, "dispositions")) {
         let (k, v) = pair(d);
         let kind = text_str(get(v, "kind"));
         if live(v) && !["foreign", "quarantined"].contains(&kind) && text_str(get(v, "asset")) == a
         {
             let ident = identity_of(k.first().unwrap_or(&Value::Null))?;
-            let amount = ident["amount"]
+            let amount: BigInt = ident["amount"]
                 .as_str()
-                .and_then(|s| s.parse::<i128>().ok())
-                .ok_or_else(|| "a disposition amount past 2^127".to_owned())?;
-            total = add(total, amount)?;
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| "identity: amount is not a decimal string".to_owned())?;
+            amounts.push(amount);
         }
     }
-    Ok(total)
+    Ok(amounts.into_iter().sum())
 }
 
 /// O: the live completions' and paid-twice records' amounts, and every live outcome's network
 /// fee in the rail's fee coin.
-fn outflow(c: &Value, a: &str) -> Result<i128, String> {
-    let mut total: i128 = 0;
+fn outflow(c: &Value, a: &str) -> BigInt {
+    let mut total: Vec<i128> = Vec::new();
     for w in list(get(c, "withdrawals")) {
         let w = pair(w).1;
         let r = text_str(get(w, "rail"));
@@ -2218,19 +2241,19 @@ fn outflow(c: &Value, a: &str) -> Result<i128, String> {
             .chain(list(get(w, "paid_twice")))
         {
             if live(e) && asset_of(r) == a {
-                total = add(total, number(get(w, "amount")))?;
+                total.push(number(get(w, "amount")));
             }
             if live(e) && fee_coin(r) == a {
-                total = add(total, number(get(e, "network_fee")))?;
+                total.push(number(get(e, "network_fee")));
             }
         }
         for e in list(get(w, "failures")) {
             if live(e) && fee_coin(r) == a {
-                total = add(total, number(get(e, "network_fee")))?;
+                total.push(number(get(e, "network_fee")));
             }
         }
     }
-    Ok(total)
+    sum(total)
 }
 
 /// Section 4's equation and the gross flow, per asset, on this state.
@@ -2241,26 +2264,40 @@ fn conserved(state: &Value) -> Result<(), String> {
         let ledgers = sum(list(get(c, "ledgers"))
             .iter()
             .filter(|l| ledger_of(key_text(l, 0)).is_some_and(|(_, s)| s == *a))
-            .map(|l| signed_value(pair(l).1)))?;
+            .map(|l| signed_value(pair(l).1)));
         let engine_fees = if *a == "USDT" {
             number(get(eng, "fee_account"))
         } else {
             0
         };
-        let fees = add(total(get(c, "fees"), a), engine_fees)?;
-        let base = total(get(c, "baseline"), a);
-        let adjusted = list(get(c, "adjusted"))
+        let fees = sum([total(get(c, "fees"), a), engine_fees]);
+        let base = big(total(get(c, "baseline"), a));
+        let adjusted = big(list(get(c, "adjusted"))
             .iter()
             .find(|e| key_text(e, 0) == *a)
-            .map_or(0, |e| signed_value(pair(e).1));
-        let (inflow, outflow) = (inflow(c, a)?, outflow(c, a)?);
-        let left = sum([users(state, a)?, ledgers, fees])?;
-        let right = sum([base, inflow, outflow.saturating_neg(), adjusted])?;
+            .map_or(0, |e| signed_value(pair(e).1)));
+        let (inflow, outflow) = (inflow(c, a)?, outflow(c, a));
+        let left: BigInt = [users(state, a), ledgers, fees].into_iter().sum();
+        let right: BigInt = [
+            base.clone(),
+            inflow.clone(),
+            negated(outflow.clone()),
+            adjusted.clone(),
+        ]
+        .into_iter()
+        .sum();
         need(left == right, || {
             format!("{a}: U + S + H + F = {left} is not B + I - O + J = {right}")
         })?;
-        let covered = sum([base, inflow, outflow, adjusted.saturating_abs()])?;
-        let flow = total(get(c, "flow"), a);
+        let covered: BigInt = [
+            base,
+            inflow,
+            outflow,
+            BigInt::from(adjusted.magnitude().clone()),
+        ]
+        .into_iter()
+        .sum();
+        let flow = big(total(get(c, "flow"), a));
         need(flow >= covered, || {
             format!(
                 "{a}: flow {flow} is below B + I + O + |J| = {covered}, which it counts at least"
@@ -2350,9 +2387,9 @@ fn limits_consistent(state: &Value) -> Result<(), String> {
         let same = sum(days
             .iter()
             .filter(|d| number(get(d, "day")) == latest)
-            .map(|d| number(get(d, "amount"))))?;
+            .map(|d| number(get(d, "amount"))));
         need(
-            number(get(entry, "day")) == latest && number(get(entry, "amount")) == same,
+            number(get(entry, "day")) == latest && big(number(get(entry, "amount"))) == same,
             || {
                 format!(
                     "exchange_daily: {asset_id}'s {} is not the accounts' latest day {latest} and its sum {same}",
