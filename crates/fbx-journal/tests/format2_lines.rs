@@ -455,6 +455,7 @@ fn signed_and_balance_breaches() -> Vec<(&'static str, String)> {
             "a signed decimal \"-0\"",
             set(68, "/body/difference", json!("-0")),
         ),
+        ("an owed of \"-0\"", set(68, "/body/owed", json!("-0"))),
         (
             "a signed decimal \"+1\"",
             set(4, "/body/amount", json!("+1")),
@@ -881,6 +882,10 @@ fn edges() -> Vec<(&'static str, String)> {
         (
             "a reconciliation with a negative difference",
             set(68, "/body/difference", json!("-7")),
+        ),
+        (
+            "a reconciliation with a negative owed",
+            set(68, "/body/owed", json!("-7")),
         ),
         (
             "identities by canonical JSON",

@@ -7,14 +7,16 @@ use fbx_core::engine::{Answer, Engine, Place};
 use fbx_core::{AccountId, Lots, OrderId, Price};
 use fbx_io::{Archiver, JournalDb, SegmentStore};
 use fbx_journal::{
-    Asset, Block, Body, BroadcastResult, Chain, Checkpoint, Custody, CustodyEvent, Generation,
-    Identity, MAX_JSON_INT, MarketLimits, OperatorKey, Position, ProofAttempt, RULE_VERSION_2,
-    Record, RecordFormat, SkipReason, UtcMicros,
+    Asset, Block, Body, BroadcastResult, Chain, Checkpoint, Custody, CustodyEvent, Feed,
+    Generation, Identity, MAX_JSON_INT, MarketLimits, OperatorKey, Position, ProofAttempt,
+    RULE_VERSION_2, Record, RecordFormat, SkipReason, UtcMicros,
 };
 
 use crate::book::{Book, Final, Resume, Settled, Tx};
 use crate::error::WriterError;
-use crate::ledgers::{Landing, Watch, WithdrawalState, WithdrawalView, rail_asset};
+use crate::ledgers::{
+    ChainReading, Cut, Landing, Watch, WithdrawalState, WithdrawalView, rail_asset,
+};
 use crate::replay::{Lease, replay};
 use crate::snapshot;
 
@@ -1129,6 +1131,58 @@ impl Writer {
         now: UtcMicros,
     ) -> Result<Position, WriterError> {
         self.custody_call(now, |book, tx| book.remove(tx, &identity, occurrence))
+            .await
+    }
+
+    /// Writes `custody_cursor`: how far the custody service has read the rail's feed (record
+    /// format 2, section 5, `cursor`). The same block again answers the first record and writes
+    /// nothing.
+    ///
+    /// # Errors
+    ///
+    /// Refused, writing nothing, for a rail that is not the journal's, a height below the last
+    /// one, or the last height with another hash; any other failure stops the writer.
+    pub async fn cursor(
+        &mut self,
+        rail: &str,
+        feed: Feed,
+        position: Block,
+        now: UtcMicros,
+    ) -> Result<Position, WriterError> {
+        self.custody_call(now, |book, tx| book.cursor(tx, rail, feed, position))
+            .await
+    }
+
+    /// Allocates the asset's cut (record format 2, section 5, `cut`): W, the head's position, and
+    /// what the journal owes in the asset there, kept as the asset's outstanding cut until a
+    /// `reconciliation` names it or another cut replaces it. It writes no record.
+    ///
+    /// # Errors
+    ///
+    /// Refused before record format 2; fails when the writer has stopped.
+    pub fn cut(&mut self, asset: Asset) -> Result<Cut, WriterError> {
+        self.running()?;
+        self.book.cut(asset, self.chain.head().position)
+    }
+
+    /// Writes `reconciliation`: what the chain holds against what the journal owes at the
+    /// asset's outstanding cut, `owed` from the cut and the difference computed (record format 2,
+    /// section 5, `reconcile`). A shortage pauses the asset's credits and attempts until a later
+    /// reconciliation shows none.
+    ///
+    /// # Errors
+    ///
+    /// Refused `no_cut`, writing nothing, when no cut is outstanding for the asset; refused for a
+    /// cut other than the outstanding one, `heights` that do not name every rail of the asset
+    /// once, or an out entry section 4 refuses. Any other failure stops the writer.
+    pub async fn reconcile(
+        &mut self,
+        asset: Asset,
+        cut: Position,
+        reading: ChainReading,
+        now: UtcMicros,
+    ) -> Result<Position, WriterError> {
+        self.custody_call(now, |book, tx| book.reconcile(tx, asset, cut, reading))
             .await
     }
 

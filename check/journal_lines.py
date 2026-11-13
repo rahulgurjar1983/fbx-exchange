@@ -386,7 +386,7 @@ SCHEMAS = {
     "custody_cursor": {"feed": lambda v: v == "deposits", "position": is_block, "rail": is_rail_id},
     "reconciliation": {
         "asset": ASSET, "cut": is_position, "difference": is_signed, "final_unjournaled_in": identities, "final_unjournaled_out": out_entries,
-        "foreign": identities, "heights": heights_shape, "holdings": is_decimal, "owed": is_decimal,
+        "foreign": identities, "heights": heights_shape, "holdings": is_decimal, "owed": is_signed,
     },
     "segment_confirmed": {"clock_error_ns": lambda v: is_int(v, 0, LIMIT), "last": is_position, "segment": lambda v: is_str(v, SEGMENT)},
 }
@@ -948,7 +948,7 @@ class Replay:
         checks["the cut is at or after the asset's last reconciliation, at or after the newest snapshot record, and before the record (section 4)"] = (
             self.on_chain(cut["gen"], cut["seq"]) and last <= cut["seq"] >= self.snapshot_seq and cut["seq"] < record["seq"]
         )
-        checks["owed is U + S + H + F of the asset at the cut (section 4)"] = int(body["owed"]) == self.sums.get(cut["seq"], {}).get(asset)
+        checks["owed is U + S + H + F of the asset at the cut (section 4)"] = signed_value(body["owed"]) == self.sums.get(cut["seq"], {}).get(asset)
         checks["heights names every rail of the asset once, and no other"] = [x["rail"] for x in body["heights"]] == sorted(r for r in gen.rails if asset_of(r) == asset)
         outs_ok = True
         for o in body["final_unjournaled_out"]:
@@ -959,7 +959,8 @@ class Replay:
             elif a["kind"] == "cancel" and (fee_coin(w.rail) != asset or int(o["amount"]) != a["network_fee"]):
                 outs_ok = False
         checks["every out entry names a prepared attempt on the asset's rails or whose fee coin it is; a cancel's is its network fee, in the fee coin's record"] = outs_ok
-        total = int(body["holdings"]) + sum(int(o["amount"]) for o in body["final_unjournaled_out"]) - sum(int(x["amount"]) for x in body["final_unjournaled_in"]) - int(body["owed"])
+        checks["every final_unjournaled_in amount is at most 2^126, since the holdings include it (section 4)"] = all(int(x["amount"]) <= AMOUNT for x in body["final_unjournaled_in"])
+        total = int(body["holdings"]) + sum(int(o["amount"]) for o in body["final_unjournaled_out"]) - sum(int(x["amount"]) for x in body["final_unjournaled_in"]) - signed_value(body["owed"])
         checks["holdings + out - in - owed = difference (section 4)"] = total == signed_value(body["difference"])
         self.reconciled[asset] = record["seq"]
         if signed_value(body["difference"]) < 0:

@@ -217,6 +217,37 @@ def signed_adjustment(doc, body):
     return dict(body, operators=[{"operator": k, "signature": ed.sign(s, message).hex()} for k, s in keys])
 
 
+def in_past_2_126(r, identity):
+    b = r["body"]
+    entry = dict(identity, amount=str(2**126 + 1))
+    outs = sum(int(o["amount"]) for o in b["final_unjournaled_out"])
+    holdings = 2**126
+    difference = holdings + outs - (2**126 + 1) - int(b["owed"])
+    b.update(final_unjournaled_in=[entry], holdings=str(holdings), difference=str(difference))
+
+
+def negative_eth_owed(doc):
+    lines = doc["journals"][0]["lines"]
+    end = len(lines) - 1
+    tail = json.loads(lines[end]["line"])
+    records = [json.loads(i["line"]) for i in lines]
+    rails = next(r["body"]["rails"] for r in records if r["kind"] == "format_upgrade")
+    latest = {}
+    for r in records:
+        if r["kind"] == "balance" and r["body"]["asset"] == "ETH":
+            latest[r["account"]] = r["body"]
+    total = sum(int(b["available"]) + int(b["held"]) + int(b["reserved"]) for b in latest.values())
+    house = "ff010000000000000000000000455448"
+    held = latest.get(house, {"asset": "ETH", "available": "0", "book": None, "held": "0", "reserved": "0"})
+    loss = -(total + 5)
+    body = signed_adjustment(doc, {"amount": str(loss), "asset": "ETH", "evidence": "gas paid before the house was funded", "nonce": "6c" * 16, "reason": "loss"})
+    adjusted = {"account": house, "body": body, "fmt": 2, "gen": tail["gen"], "kind": "house_adjusted", "prev": "", "time": tail["time"]}
+    balance = {"account": house, "body": dict(held, available=str(int(held["available"]) + loss)), "fmt": 2, "gen": tail["gen"], "kind": "balance", "prev": "", "time": tail["time"]}
+    heights = [{"block": {"hash": "e" * 64, "height": 400}, "rail": r["rail"]} for r in sorted(rails, key=lambda r: r["rail"]) if r["rail"].startswith("ETH/")]
+    recon = {"account": None, "body": {"asset": "ETH", "cut": {"gen": tail["gen"], "seq": tail["seq"] + 2}, "difference": "5", "final_unjournaled_in": [], "final_unjournaled_out": [], "foreign": [], "heights": heights, "holdings": "0", "owed": "-5"}, "fmt": 2, "gen": tail["gen"], "kind": "reconciliation", "prev": "", "time": tail["time"]}
+    return insert_after(doc, end, [adjusted, balance, recon])
+
+
 def partial_repayment(doc):
     lines = doc["journals"][0]["lines"]
     removal = first(lines, "deposit_removed", 1)
@@ -798,6 +829,8 @@ def main():
         "a reconciliation naming a rail twice in heights": (0, "reconciliation", lambda r: r["body"].update(heights=r["body"]["heights"] * 2), "reconciliation.heights " + G),
         "a reconciliation naming a foreign transfer twice": (0, "reconciliation", lambda r: r["body"].update(foreign=[foreign, foreign]), "reconciliation.foreign " + G),
         "a reconciliation whose equation is off by 1": (0, "reconciliation", body(difference="1"), "holdings + out - in - owed = difference"),
+        "a reconciliation whose owed is -0": (0, "reconciliation", body(owed="-0"), "reconciliation.owed " + G),
+        "a reconciliation with an in entry of 2^126 + 1": (0, "reconciliation", lambda r: in_past_2_126(r, foreign), "every final_unjournaled_in amount is at most 2^126"),
         "a reconciliation whose owed is not the sum at its cut": (0, "reconciliation", lambda r: r["body"].update(owed=str(int(r["body"]["owed"]) + 1), holdings=str(int(r["body"]["holdings"]) + 1)), "owed is U + S + H + F"),
         "a reconciliation whose cut is not before it": (0, "reconciliation", lambda r: r["body"]["cut"].update(seq=r["seq"]), "the cut is at or after"),
         "a reconciliation with a cancel entry that is not its network fee": (0, "reconciliation", lambda r: r["body"].update(final_unjournaled_out=[r["body"]["final_unjournaled_out"][0], dict(r["body"]["final_unjournaled_out"][1], amount="1501")], holdings=str(int(r["body"]["holdings"]) - 1)), "a cancel's is its network fee"),
@@ -927,6 +960,7 @@ def main():
         for what, build in {
             "a credit that pays only part of a debt": partial_repayment,
             "a house a booked loss takes below zero, then an unrelated cursor": house_below_zero_then_cursor,
+            "an ETH reconciliation whose owed is below zero, after a loss took ETH's house below zero": negative_eth_owed,
             "a deposit orphaned by a recovery and journaled again after it": recovery_restores_the_replay,
             "a journal whose format-1 faucet money carries into format 2 (B in the equation)": with_format_1_money,
             "a reconciliation whose cut is in the format-1 generation, on the active chain": cut_in_format_1,

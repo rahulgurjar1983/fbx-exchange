@@ -3,9 +3,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use fbx_core::engine::{Engine, EngineConfig};
 use fbx_core::{AccountId, Lots, Price};
 use fbx_journal::{
-    AdjustReason, Asset, AttemptKind, Block, BroadcastResult, Credit, Custody, CustodyEvent,
-    Identity, Limits, MAX_JSON_INT, MarketLimits, Position, ProofAttempt, QuarantineReason, Rail,
-    SuspenseReason, UtcMicros, ledger_of,
+    AdjustReason, Asset, AttemptKind, Block, BroadcastResult, Credit, Custody, CustodyEvent, Feed,
+    FinalOut, Identity, Limits, MAX_JSON_INT, MarketLimits, Position, ProofAttempt,
+    QuarantineReason, Rail, RailHeight, SuspenseReason, UtcMicros, ledger_of,
 };
 
 use crate::error::WriterError;
@@ -57,6 +57,43 @@ pub(crate) struct Ledgers {
     exchange_daily: BTreeMap<Asset, (u64, u128)>,
     net: BTreeMap<Asset, i128>,
     outflow: BTreeMap<Asset, i128>,
+    cursors: HashMap<(String, Feed), (Block, Position)>,
+    cuts: BTreeMap<Asset, Cut>,
+    reconciled: BTreeMap<Asset, Reconciled>,
+}
+
+/// A cut (record format 2, section 5, `cut`): the journal's head when the call came, W, and what
+/// the journal owed in the asset there, U + S + H + F.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cut {
+    /// W, the head's position.
+    pub at: Position,
+    /// What the journal owed in the asset at W: below zero when a house's network fees or
+    /// booked losses pass what the asset's other ledgers hold.
+    pub owed: i128,
+}
+
+/// What the custody service read on chain for a `reconciliation` (record format 2, section 5,
+/// `reconcile`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChainReading {
+    /// Every rail of the asset with the block its holdings were read at, by rail.
+    pub heights: Vec<RailHeight>,
+    /// What the chain holds at `heights`.
+    pub holdings: u128,
+    /// Deposits the chain shows final that the journal does not yet hold, by canonical JSON.
+    pub final_unjournaled_in: Vec<Identity>,
+    /// Final attempts the journal does not yet hold as final, by id then attempt.
+    pub final_unjournaled_out: Vec<FinalOut>,
+    /// Foreign transfers to our addresses, by canonical JSON.
+    pub foreign: Vec<Identity>,
+}
+
+/// An asset's latest `reconciliation`: where it is and its difference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Reconciled {
+    at: Position,
+    difference: i128,
 }
 
 /// A journaled withdrawal and where its state machine stands (record format 2, section 4, "The
@@ -574,6 +611,9 @@ impl Ledgers {
             exchange_daily: BTreeMap::new(),
             net: BTreeMap::new(),
             outflow: BTreeMap::new(),
+            cursors: HashMap::new(),
+            cuts: BTreeMap::new(),
+            reconciled: BTreeMap::new(),
         })
     }
 
@@ -1142,6 +1182,9 @@ impl Ledgers {
         let w = self.withdrawal(id)?;
         if let Some(a) = w.attempts.get(&attempt) {
             return Ok(Step::Repeat(a.prepared));
+        }
+        if self.paused(w.asset) {
+            return Err(WriterError::refused("an attempt on a paused asset's rail"));
         }
         let newest = w.attempts.keys().next_back().copied().unwrap_or(0);
         if attempt != newest.saturating_add(1) {
@@ -2036,6 +2079,248 @@ impl Ledgers {
             },
         );
         Ok(())
+    }
+}
+
+impl Ledgers {
+    /// Checks a `custody_cursor` (section 4): the rail is the journal's and the cursor is monotone
+    /// per (rail, feed), one hash per height. The same block again answers the first record.
+    pub(crate) fn cursor_check(
+        &self,
+        rail: &str,
+        feed: Feed,
+        position: Block,
+    ) -> Result<Option<Position>, WriterError> {
+        self.rail(rail)?;
+        match self.cursors.get(&(rail.to_owned(), feed)) {
+            Some((last, at)) if *last == position => Ok(Some(*at)),
+            Some((last, _)) if position.height < last.height => {
+                Err(WriterError::refused("a cursor below the rail's last"))
+            }
+            Some((last, _)) if position.height == last.height => Err(WriterError::refused(
+                "a cursor at the rail's last height with another hash",
+            )),
+            _ => Ok(None),
+        }
+    }
+
+    /// Books a cursor [`Self::cursor_check`] took, journaled at `at`.
+    pub(crate) fn cursor_moved(&mut self, rail: &str, feed: Feed, position: Block, at: Position) {
+        self.cursors.insert((rail.to_owned(), feed), (position, at));
+    }
+
+    /// What the journal owes in `asset`: U + S + H + F, which conservation holds equal to
+    /// B + I - O + J.
+    pub(crate) fn owed(&self, asset: Asset) -> Result<i128, WriterError> {
+        let of = |map: &BTreeMap<Asset, i128>| map.get(&asset).copied().unwrap_or(0);
+        add(
+            add(
+                add(of(&self.baseline), of(&self.inflow))?,
+                of(&self.adjusted),
+            )?,
+            of(&self.outflow).saturating_neg(),
+        )
+    }
+
+    /// Allocates the asset's cut at the head `at` and keeps it as the outstanding pair, replacing
+    /// any before it (section 4).
+    pub(crate) fn cut(&mut self, asset: Asset, at: Position) -> Result<Cut, WriterError> {
+        let cut = Cut {
+            at,
+            owed: self.owed(asset)?,
+        };
+        self.cuts.insert(asset, cut);
+        Ok(cut)
+    }
+
+    /// Whether the asset's latest `reconciliation` showed a shortage (section 4, "Pause and
+    /// page").
+    pub(crate) fn paused(&self, asset: Asset) -> bool {
+        self.reconciled
+            .get(&asset)
+            .is_some_and(|r| r.difference < 0)
+    }
+
+    /// The `reconciliation` the writer writes for `reading` against the asset's outstanding cut:
+    /// `owed` from the pair, the difference computed. Refused `no_cut` with no pair outstanding,
+    /// and for a cut other than the pair's or entries section 4 refuses.
+    pub(crate) fn reconcile_check(
+        &self,
+        asset: Asset,
+        cut: Position,
+        reading: ChainReading,
+    ) -> Result<CustodyEvent, WriterError> {
+        let pair = self
+            .cuts
+            .get(&asset)
+            .ok_or_else(|| WriterError::refused("no_cut: no cut is outstanding for the asset"))?;
+        if pair.at != cut {
+            return Err(WriterError::refused(
+                "a cut other than the asset's outstanding one",
+            ));
+        }
+        let difference = difference(&reading, pair.owed)?;
+        let event = CustodyEvent::Reconciliation {
+            asset,
+            cut,
+            difference,
+            holdings: reading.holdings,
+            owed: pair.owed,
+            heights: reading.heights,
+            final_unjournaled_in: reading.final_unjournaled_in,
+            final_unjournaled_out: reading.final_unjournaled_out,
+            foreign: reading.foreign,
+        };
+        self.entries_check(&event)?;
+        Ok(event)
+    }
+
+    /// Checks a journaled `reconciliation` on replay, which holds no pair (section 4): `owed_at`
+    /// is the sum replay kept at the cut, which it keeps only at a transaction's last record
+    /// already replayed, from the later of the asset's last reconciliation and the newest
+    /// snapshot on, so `None` refuses every cut section 4 refuses; `owed` must be that sum, and
+    /// the equation and entries must hold.
+    pub(crate) fn reconciliation_check(
+        &self,
+        event: &CustodyEvent,
+        owed_at: Option<i128>,
+    ) -> Result<Asset, WriterError> {
+        let CustodyEvent::Reconciliation {
+            asset,
+            difference: written,
+            holdings,
+            owed,
+            heights,
+            final_unjournaled_in,
+            final_unjournaled_out,
+            foreign,
+            ..
+        } = event
+        else {
+            return Err(WriterError::unexpected("not a reconciliation"));
+        };
+        let Some(sum) = owed_at else {
+            return Err(WriterError::refused(
+                "a cut replay holds no sum at: not a transaction's last record from the later of the asset's last reconciliation and the newest snapshot on, before this record, on the chain",
+            ));
+        };
+        if *owed != sum {
+            return Err(WriterError::refused(
+                "owed is not U + S + H + F of the asset at the cut",
+            ));
+        }
+        let reading = ChainReading {
+            heights: heights.clone(),
+            holdings: *holdings,
+            final_unjournaled_in: final_unjournaled_in.clone(),
+            final_unjournaled_out: final_unjournaled_out.clone(),
+            foreign: foreign.clone(),
+        };
+        if difference(&reading, *owed)? != *written {
+            return Err(WriterError::refused(
+                "holdings + out - in - owed is not the difference",
+            ));
+        }
+        self.entries_check(event)?;
+        Ok(*asset)
+    }
+
+    /// Checks a reconciliation's `heights` and `final_unjournaled_out` (section 4): every rail of
+    /// the asset once and no other; every entry a prepared attempt of a withdrawal on a rail of
+    /// the asset or whose fee coin it is, and a `cancel` only in the fee coin's record, with its
+    /// prepared network fee.
+    fn entries_check(&self, event: &CustodyEvent) -> Result<(), WriterError> {
+        let CustodyEvent::Reconciliation {
+            asset,
+            heights,
+            final_unjournaled_out,
+            ..
+        } = event
+        else {
+            return Err(WriterError::unexpected("not a reconciliation"));
+        };
+        let mut rails: Vec<&str> = self
+            .terms
+            .rails()
+            .iter()
+            .filter(|r| rail_asset(&r.id) == Some(*asset))
+            .map(|r| r.id.as_str())
+            .collect();
+        rails.sort_unstable();
+        if heights.iter().map(|h| h.rail.as_str()).ne(rails) {
+            return Err(WriterError::refused(
+                "heights that do not name every rail of the asset once and no other",
+            ));
+        }
+        for out in final_unjournaled_out {
+            let w = self.withdrawals.get(&out.id);
+            let (w, a) = w
+                .and_then(|w| w.attempts.get(&out.attempt).map(|a| (w, a)))
+                .ok_or_else(|| WriterError::refused("an out entry naming no prepared attempt"))?;
+            let coin = fee_coin(&w.rail)?;
+            if w.asset != *asset && coin != *asset {
+                return Err(WriterError::refused(
+                    "an out entry of a rail neither of the asset nor paying its fees in it",
+                ));
+            }
+            if a.kind == AttemptKind::Cancel && (coin != *asset || a.network_fee != out.amount) {
+                return Err(WriterError::refused(
+                    "a cancel entry outside its fee coin's record or other than its network fee",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Books a `reconciliation` journaled at `at`: it names the asset's outstanding pair, which
+    /// ends, and a negative difference pauses the asset until a later one shows none.
+    pub(crate) fn reconciled(&mut self, asset: Asset, difference: i128, at: Position) {
+        self.cuts.remove(&asset);
+        self.reconciled.insert(asset, Reconciled { at, difference });
+    }
+}
+
+/// `holdings` + the outs - the ins - `owed`: a reconciliation's difference (section 4). Each term
+/// is at most 2^126, and a positive term is added while the running total is not above 0 and a
+/// negative one taken off while it is, so the total stays within 2^127 while terms of both signs
+/// remain; past that, an overflow means the difference itself is out of range. An amount past
+/// 2^126, or such a difference, is refused.
+fn difference(reading: &ChainReading, owed: i128) -> Result<i128, WriterError> {
+    let past = || WriterError::refused("a reconciliation amount past 2^126");
+    let amount = |n: u128| {
+        (n <= fbx_journal::AMOUNT_BOUND)
+            .then(|| i128::try_from(n).ok())
+            .flatten()
+            .ok_or_else(past)
+    };
+    let mut plus = vec![amount(reading.holdings)?];
+    for out in &reading.final_unjournaled_out {
+        plus.push(amount(out.amount)?);
+    }
+    let mut minus = Vec::new();
+    if owed < 0 {
+        plus.push(amount(owed.unsigned_abs())?);
+    } else {
+        minus.push(amount(owed.unsigned_abs())?);
+    }
+    for identity in &reading.final_unjournaled_in {
+        minus.push(amount(units(identity).ok_or_else(past)?)?);
+    }
+    let mut total: i128 = 0;
+    loop {
+        total = match (total > 0, plus.last(), minus.last()) {
+            (false, Some(p), _) | (true, Some(p), None) => {
+                let p = *p;
+                plus.pop();
+                total.checked_add(p).ok_or_else(past)?
+            }
+            (_, _, Some(m)) => {
+                let m = *m;
+                minus.pop();
+                total.checked_sub(m).ok_or_else(past)?
+            }
+            (_, None, None) => return Ok(total),
+        };
     }
 }
 
