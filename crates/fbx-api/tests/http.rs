@@ -1098,12 +1098,24 @@ async fn recovered() -> Recovered {
 }
 
 async fn journal_recovered(p: &Parts) -> (Generation, usize, u64) {
-    let db = JournalDb::connect(&p.journal_url, "first", LEASE)
-        .await
-        .expect("the lease is free");
-    let mut first = Writer::start(db, p.store.clone(), G1, now_micros(), TEST_CLOCK_ERROR_NS)
-        .await
-        .expect("start");
+    let (generation, count, seq, _) = journal_recovered_with_creation(p, 0).await;
+    (generation, count, seq)
+}
+
+async fn journal_recovered_with_creation(
+    p: &Parts,
+    create: u8,
+) -> (Generation, usize, u64, Option<Key>) {
+    let mut first = if create > 0 {
+        format_2_writer(p).await
+    } else {
+        let db = JournalDb::connect(&p.journal_url, "first", LEASE)
+            .await
+            .expect("the lease is free");
+        Writer::start(db, p.store.clone(), G1, now_micros(), TEST_CLOCK_ERROR_NS)
+            .await
+            .expect("start")
+    };
     first
         .handle(fbx_server::Request::OpenAccount(A), now_micros(), None)
         .await
@@ -1112,6 +1124,41 @@ async fn journal_recovered(p: &Parts) -> (Generation, usize, u64) {
         .handle(fbx_server::Request::Faucet(A, 0), now_micros(), None)
         .await
         .expect("faucet");
+    let creation = if create == 2 {
+        let keys = fenced_keys(p, G1.get()).await;
+        let ranges = [
+            "127.0.0.1/32".parse().expect("range"),
+            "10.0.0.0/8".parse().expect("range"),
+        ];
+        let made = keys
+            .create_production(A, [95; 16], Scope::Read.into(), &ranges)
+            .await
+            .expect("creation");
+        let pending = keys
+            .pending_creations()
+            .await
+            .expect("pending")
+            .into_iter()
+            .find(|row| row.id == made.id)
+            .expect("creation");
+        first
+            .create_key(
+                A,
+                made.id,
+                pending.operation_id,
+                pending.permissions,
+                pending.ranges,
+                now_micros(),
+            )
+            .await
+            .expect("journal creation");
+        Some(Key {
+            id: made.id,
+            secret: made.secret.expect("secret"),
+        })
+    } else {
+        None
+    };
     while first.acknowledged().map(|c| c.position) != Some(first.head()) {
         first.archive().await.expect("archive");
     }
@@ -1125,13 +1172,18 @@ async fn journal_recovered(p: &Parts) -> (Generation, usize, u64) {
         .await
         .expect("the lease is free");
     let g2 = Generation::new(0x7a2c_4f3b_0c9e_5a8f_1b2c_3d4e_5f60_7182);
-    let (_, recovery) = Chain::recover(g2, parent, RecordFormat::One, Vec::new(), now_micros())
-        .expect("a recovery record");
+    let format = if create > 0 {
+        RecordFormat::Two
+    } else {
+        RecordFormat::One
+    };
+    let (_, recovery) =
+        Chain::recover(g2, parent, format, Vec::new(), now_micros()).expect("a recovery record");
     let recovery_seq = recovery.position.seq();
     db.append(&[recovery]).await.expect("append");
     drop(db);
     tokio::time::sleep(LEASE + Duration::from_millis(500)).await;
-    (g2, in_g1, recovery_seq)
+    (g2, in_g1, recovery_seq, creation)
 }
 
 #[tokio::test]
@@ -3915,15 +3967,33 @@ struct RecoveredKeys {
     trade: Key,
     ranged: [u8; 16],
     revoked: [u8; 16],
+    creation: Option<Key>,
 }
 
 async fn recovered_keys() -> RecoveredKeys {
+    recovered_keys_with_creation(0).await
+}
+
+async fn recovered_keys_with_creation(create: u8) -> RecoveredKeys {
     let p = parts().await;
     let keys = Keys::new(
         connect(&p.identity_admin).await,
         MasterKey::from_bytes([9; 32]),
     );
-    let (g2, _, _) = journal_recovered(&p).await;
+    let (g2, _, _, surviving) = journal_recovered_with_creation(&p, create).await;
+    let creation = if create == 1 {
+        let fenced = fenced_keys(&p, g2.get()).await;
+        let made = fenced
+            .create_production(A, [94; 16], Scope::Read.into(), &[])
+            .await
+            .expect("creation");
+        Some(Key {
+            id: made.id,
+            secret: made.secret.expect("secret"),
+        })
+    } else {
+        surviving
+    };
     let (trade, secret) = keys
         .create_active(A, Scope::Trade, &[])
         .await
@@ -3975,6 +4045,7 @@ async fn recovered_keys() -> RecoveredKeys {
         trade: Key { id: trade, secret },
         ranged,
         revoked,
+        creation,
     }
 }
 
@@ -4744,13 +4815,17 @@ async fn wait_for_creation(s: &Server, id: [u8; 16]) {
 }
 
 async fn wait_for_active(s: &Server, id: [u8; 16]) {
+    wait_for_key_state(s, id, "active").await;
+}
+
+async fn wait_for_key_state(s: &Server, id: [u8; 16], state: &str) {
     for _ in 0..200 {
-        if key_state(&s.parts.identity_admin, id).await.0 == "active" {
+        if key_state(&s.parts.identity_admin, id).await.0 == state {
             return;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    panic!("key did not become active");
+    panic!("key did not become {state}");
 }
 
 #[tokio::test]
@@ -4798,7 +4873,7 @@ async fn a_provision_interrupted_by_a_restart_activates_the_same_key_once() {
     ).await.expect("stop writer connections");
     let Server { parts, .. } = s;
     drop(keys);
-    tokio::time::sleep(LEASE + Duration::from_millis(500)).await;
+    wait_for_lease().await;
     parts.cut.mend();
     let s = Box::pin(serve_on(parts, Arc::new(SystemClock::with_health(HEALTHY)))).await;
     wait_for_active(&s, made.id).await;
@@ -5335,4 +5410,168 @@ async fn a_signed_order_waiting_at_admission_is_refused_once_trade_is_removed() 
     assert!([200, 202].contains(&status), "{body}");
     resume.notify_one();
     assert_eq!(order.await.expect("task").0, 403);
+}
+
+#[tokio::test]
+async fn a_key_revoked_before_its_creation_was_journaled_leaves_nothing_pending() {
+    let p = parts().await;
+    let writer = format_2_writer(&p).await;
+    let keys = fenced_keys(&p, writer.head().generation().get()).await;
+    let made = keys
+        .create_production(A, [91; 16], Scope::Read.into(), &[])
+        .await
+        .expect("creation");
+    assert_eq!(
+        keys.begin_revoke(made.id, A).await.expect("revoke"),
+        Some(true)
+    );
+    let s = Box::pin(serve_writer(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        config(),
+        writer,
+    ))
+    .await;
+    assert!(
+        keys.pending_changes()
+            .await
+            .expect("pending changes")
+            .is_empty()
+    );
+    assert_eq!(created_count(&s, made.id).await, 0);
+    assert_eq!(revoked_count(&s, made.id).await, 0);
+}
+
+async fn journal_key(
+    p: &Parts,
+    operation: [u8; 16],
+) -> (Writer, Keys, fbx_api::keys::ProductionCreation) {
+    let mut writer = format_2_writer(p).await;
+    writer
+        .handle(fbx_server::Request::OpenAccount(A), now_micros(), None)
+        .await
+        .expect("account");
+    let keys = fenced_keys(p, writer.head().generation().get()).await;
+    let made = keys
+        .create_production(A, operation, Scope::Read.into(), &[])
+        .await
+        .expect("creation");
+    writer
+        .create_key(
+            A,
+            made.id,
+            operation,
+            vec!["read".into()],
+            vec![],
+            now_micros(),
+        )
+        .await
+        .expect("journal creation");
+    (writer, keys, made)
+}
+
+async fn revoked_count(s: &Server, id: [u8; 16]) -> i64 {
+    connect(&s.parts.journal_admin).await.query_one("SELECT count(*) FROM journal WHERE line::jsonb ->> 'kind' = 'key_revoked' AND line::jsonb -> 'body' ->> 'key_id' = encode($1::bytea, 'hex')", &[&id.as_slice()]).await.expect("revocations").get(0)
+}
+
+#[tokio::test]
+async fn at_a_start_a_key_the_store_revoked_is_revoked_in_the_journal_too() {
+    let p = parts().await;
+    let (writer, keys, made) = journal_key(&p, [92; 16]).await;
+    assert!(keys.revoke(made.id).await.expect("revoke"));
+    let s = Box::pin(serve_writer(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        config(),
+        writer,
+    ))
+    .await;
+    assert_eq!(revoked_count(&s, made.id).await, 1);
+    connect(&s.parts.journal_admin).await.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1 AND pid <> pg_backend_pid()", &[&s.parts.role]).await.expect("stop writer");
+    let Server { parts, .. } = s;
+    drop(keys);
+    wait_for_lease().await;
+    let s = Box::pin(serve_on(parts, Arc::new(SystemClock::with_health(HEALTHY)))).await;
+    assert_eq!(revoked_count(&s, made.id).await, 1);
+}
+
+#[tokio::test]
+async fn a_creation_repeated_after_its_row_was_lost_is_revoked_and_never_signs() {
+    let p = parts().await;
+    let operation = [93; 16];
+    let (writer, keys, made) = journal_key(&p, operation).await;
+    connect(&p.identity_admin)
+        .await
+        .execute("DELETE FROM api_key WHERE id = $1", &[&made.id.as_slice()])
+        .await
+        .expect("lose row");
+    let s = Box::pin(serve_writer(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        config(),
+        writer,
+    ))
+    .await;
+    assert_eq!(revoked_count(&s, made.id).await, 1);
+    let repeated = keys
+        .create_production(A, operation, Scope::Read.into(), &[])
+        .await
+        .expect("repeat");
+    s.app.provision(repeated.id);
+    wait_for_key_state(&s, repeated.id, "revoked").await;
+    assert_eq!(
+        key_state(&s.parts.identity_admin, repeated.id).await.0,
+        "revoked"
+    );
+    assert_eq!(created_count(&s, repeated.id).await, 0);
+    let key = Key {
+        id: repeated.id,
+        secret: repeated.secret.expect("secret"),
+    };
+    let (status, _) = s.call(&key, "GET", "/v1/balance", Value::Null).await;
+    assert_eq!(status, 401);
+}
+
+#[tokio::test]
+async fn after_a_recovery_an_orphaned_creation_is_revoked_and_no_record_is_written_for_it() {
+    let r = recovered_keys_with_creation(1).await;
+    let key = r.creation.as_ref().expect("creation");
+    until_archived(&r.s).await;
+    assert_eq!(key_state(&r.identity_admin, key.id).await.0, "revoked");
+    assert_eq!(created_count(&r.s, key.id).await, 0);
+    let (status, _) = r.s.call(key, "GET", "/v1/balance", Value::Null).await;
+    assert_eq!(status, 401);
+}
+
+#[tokio::test]
+async fn after_a_recovery_a_surviving_creation_needs_confirmation_before_it_signs() {
+    let r = recovered_keys_with_creation(2).await;
+    let key = r.creation.as_ref().expect("creation");
+    until_archived(&r.s).await;
+    wait_for_key_state(&r.s, key.id, "suspended").await;
+    let state = key_state(&r.identity_admin, key.id).await;
+    assert_eq!(
+        state,
+        (
+            "suspended".to_owned(),
+            Some(r.g2.get().to_be_bytes().to_vec())
+        )
+    );
+    let (status, _) = r.s.call(key, "GET", "/v1/balance", Value::Null).await;
+    assert_eq!(status, 401);
+    let write = r.write().await;
+    let (status, answer) = r
+        .post(
+            &format!("/v1/keys/{}/confirm", hex(&key.id)),
+            &write,
+            &Value::Null,
+        )
+        .await;
+    assert_eq!(status, 200, "{answer}");
+    let (status, answer) = r.s.call(key, "GET", "/v1/balance", Value::Null).await;
+    assert_eq!(status, 200, "{answer}");
+}
+
+async fn wait_for_lease() {
+    tokio::time::sleep(LEASE + Duration::from_millis(500)).await;
 }
