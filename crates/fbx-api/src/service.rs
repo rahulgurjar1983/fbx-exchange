@@ -74,6 +74,9 @@ pub enum Refusal {
     Opening,
     /// The request held a number the journal cannot record.
     Invalid,
+    /// The request opened an account whose id starts with `ff`, the ledgers' prefix, under
+    /// record format 2 (spec 1c section 3).
+    LedgerId,
     /// The writer failed and has stopped.
     Failed(String),
 }
@@ -301,6 +304,7 @@ impl<C: Clock, F: Feed> Service<C, F> {
                 Ok(handled)
             }
             Err(e) if e.is_input() => Err(Refusal::Invalid),
+            Err(e) if e.is_refused() => Err(Refusal::LedgerId),
             Err(e) => Err(failed(e)),
         }
     }

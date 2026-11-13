@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use fbx_core::AccountId;
 use fbx_journal::{
     Asset, AssetLimits, Body, Chain, Checkpoint, Custody, Generation, Limits, MarketLimits,
-    OperatorKey, Rail, Record, RecordFormat, Segment, SegmentKey, Stop, UtcMicros, hard_maximum,
-    walk,
+    Opening, OperatorKey, Rail, Record, RecordFormat, Segment, SegmentKey, Stop, UtcMicros,
+    hard_maximum, walk,
 };
 use serde_json::Value;
 
@@ -559,6 +559,7 @@ fn an_upgrade_or_a_launch_comes_only_from_its_constructor_and_upgrades_only_a_fo
                 from_format: 1,
                 custody: custody.clone(),
                 rule_version: 1,
+                opening: Opening::default(),
             },
         )
         .expect_err("an upgrade appended as an ordinary record");
@@ -744,6 +745,7 @@ fn forged_upgrade(parent: Checkpoint, generation: Generation, custody: Custody) 
             from_format: 1,
             custody,
             rule_version: 2,
+            opening: Opening::default(),
         },
     }
 }
@@ -941,6 +943,100 @@ fn a_snapshot_record_names_encoding_4_only_under_format_2() {
                 .is_ok(),
             taken,
             "snapshot.format {format} under format 1"
+        );
+    }
+}
+
+#[test]
+fn an_upgrades_baseline_and_fees_hold_the_four_assets_with_gas_assets_at_zero() {
+    let j = journals();
+    let up = &j[0][2].line;
+    let funded = planted(up, |v| {
+        v["body"]["baseline"]["USDT"] = "5000".into();
+        v["body"]["fees"]["USDT"] = "3000".into();
+        v["body"]["baseline"]["BTC"] = "70000".into();
+    });
+    for line in [up, &funded] {
+        let record = Record::parse_line(line).expect("an upgrade with its baseline and fees");
+        assert_eq!(
+            &record.to_line().expect("a line"),
+            line,
+            "it re-encodes as written"
+        );
+    }
+    let past = "85070591730234615865843651857942052865";
+    let cases: Vec<(&str, String)> = vec![
+        (
+            "with no baseline",
+            planted(up, |v| {
+                v["body"]
+                    .as_object_mut()
+                    .expect("a body")
+                    .remove("baseline");
+            }),
+        ),
+        (
+            "with no fees",
+            planted(up, |v| {
+                v["body"].as_object_mut().expect("a body").remove("fees");
+            }),
+        ),
+        (
+            "with a baseline missing BTC",
+            planted(up, |v| {
+                v["body"]["baseline"]
+                    .as_object_mut()
+                    .expect("a map")
+                    .remove("BTC");
+            }),
+        ),
+        (
+            "with a baseline naming a fifth asset",
+            planted(up, |v| {
+                v["body"]["baseline"]["DOGE"] = "0".into();
+            }),
+        ),
+        (
+            "with a baseline amount as a number",
+            planted(up, |v| {
+                v["body"]["baseline"]["USDT"] = 5.into();
+            }),
+        ),
+        (
+            "with a baseline amount with a leading zero",
+            planted(up, |v| {
+                v["body"]["baseline"]["USDT"] = "05".into();
+            }),
+        ),
+        (
+            "with a baseline amount past 2^126",
+            planted(up, |v| {
+                v["body"]["baseline"]["USDT"] = past.into();
+            }),
+        ),
+        (
+            "with ETH in the baseline",
+            planted(up, |v| {
+                v["body"]["baseline"]["ETH"] = "1".into();
+            }),
+        ),
+        (
+            "with TRX in the baseline",
+            planted(up, |v| {
+                v["body"]["baseline"]["TRX"] = "1".into();
+            }),
+        ),
+        (
+            "with a BTC fee",
+            planted(up, |v| {
+                v["body"]["fees"]["BTC"] = "1".into();
+            }),
+        ),
+    ];
+    for (what, line) in cases {
+        assert!(
+            Record::parse_line(&line).is_err(),
+            "an upgrade {what} is taken"
         );
     }
 }

@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::commitment::Commitment;
-use crate::custody::{Custody, LimitWire, MarketWire, RailWire};
+use crate::custody::{Custody, LimitWire, MarketWire, Opening, PerAsset, RailWire};
 use crate::custody_kinds::{
     CustodyBalance, CustodyEvent, is_ledger, ledger_of, segment_confirmed_from_value,
     segment_confirmed_value,
@@ -83,6 +83,8 @@ pub enum Body {
         custody: Custody,
         /// The market rules' version: 1.
         rule_version: u32,
+        /// B and F per asset at the parent (sections 3 and 4).
+        opening: Opening,
     },
     /// The book the launch lists, right after the launch in the same transaction: under record
     /// format 1 always BTC-USDT with section 5's terms, which its line carries.
@@ -321,6 +323,8 @@ struct Launch2Wire {
 #[serde(deny_unknown_fields)]
 struct UpgradeWire {
     assets: Vec<AssetScale>,
+    baseline: BTreeMap<String, String>,
+    fees: BTreeMap<String, String>,
     from_format: u64,
     limits: BTreeMap<String, LimitWire>,
     markets: BTreeMap<String, MarketWire>,
@@ -517,10 +521,13 @@ impl Body {
                 from_format,
                 custody,
                 rule_version,
+                opening,
             } => {
                 let (rails, operators, limits, markets) = custody.to_wire();
                 to_value(&UpgradeWire {
                     assets: format_2_assets(),
+                    baseline: opening.baseline.to_wire(),
+                    fees: opening.fees.to_wire(),
                     from_format: *from_format,
                     limits,
                     markets,
@@ -632,6 +639,10 @@ impl Body {
             from_format: w.from_format,
             custody: Custody::from_wire(w.rails, &w.operators, &w.limits, &w.markets)?,
             rule_version: w.rule_version,
+            opening: Opening {
+                baseline: PerAsset::from_wire(&w.baseline, "baseline", &[Asset::Eth, Asset::Trx])?,
+                fees: PerAsset::from_wire(&w.fees, "fees", &[Asset::Btc, Asset::Eth, Asset::Trx])?,
+            },
         })
     }
 

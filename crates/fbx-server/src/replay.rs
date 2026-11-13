@@ -206,11 +206,13 @@ fn start_again(book: &mut Book, chain: &Chain, r: &Record) -> Result<Tx, WriterE
         Body::FormatUpgrade {
             parent, custody, ..
         } => {
+            let opening = crate::ledgers::opening(&book.engine)
+                .map_err(|e| WriterError::replay(r.position, e))?;
             book.start_custody(custody.clone(), false, r.position)
                 .map_err(|e| WriterError::replay(r.position, e))?;
             (
                 *parent,
-                chain.upgrade(r.position.generation(), r.time, custody.clone()),
+                chain.upgrade_with(r.position.generation(), r.time, custody.clone(), opening),
             )
         }
         _ => return Err(WriterError::unexpected("not a generation's first record")),

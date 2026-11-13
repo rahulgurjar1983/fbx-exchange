@@ -1,6 +1,6 @@
 use fbx_core::AccountId;
 
-use crate::custody::Custody;
+use crate::custody::{Custody, Opening};
 use crate::error::JournalError;
 use crate::hash::{Checkpoint, RecordHash};
 use crate::position::{Generation, Position, UtcMicros};
@@ -82,6 +82,22 @@ impl Chain {
         time: UtcMicros,
         custody: Custody,
     ) -> Result<(Self, Record), JournalError> {
+        self.upgrade_with(generation, time, custody, Opening::default())
+    }
+
+    /// As [`Chain::upgrade`], the record stating `opening`, B and F per asset at the parent
+    /// (record format 2, sections 3 and 4).
+    ///
+    /// # Errors
+    ///
+    /// As [`Chain::upgrade`].
+    pub fn upgrade_with(
+        &self,
+        generation: Generation,
+        time: UtcMicros,
+        custody: Custody,
+        opening: Opening,
+    ) -> Result<(Self, Record), JournalError> {
         if self.format != RecordFormat::One {
             return Err(JournalError::new(
                 "only a format-1 journal upgrades to format 2",
@@ -110,6 +126,7 @@ impl Chain {
                 from_format: RecordFormat::One.number(),
                 custody,
                 rule_version: crate::record::RULE_VERSION_2,
+                opening,
             },
         )?;
         Ok((chain, record))

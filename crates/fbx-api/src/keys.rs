@@ -420,7 +420,7 @@ impl Keys {
         )))
     }
 
-    /// The account of a Kratos identity, made in state `opening` with a random id if it has
+    /// The account of a Kratos identity, made in state `opening` with a random id outside `ff` if it has
     /// none; two callers racing for one identity get the same row (spec 1 part 2, "Opening an
     /// account"). The flag is `true` once the account is open.
     ///
@@ -428,7 +428,7 @@ impl Keys {
     ///
     /// Fails on a database error or an identity that is not a lowercase UUID.
     pub async fn account_for(&self, identity: &str) -> Result<(AccountId, bool), KeyError> {
-        let drawn: u128 = rand::rng().random();
+        let drawn = outside_ledgers(|| rand::rng().random());
         self.client
             .execute(
                 "INSERT INTO account (identity, account, state) VALUES ($1, $2, 'opening') \
@@ -452,6 +452,40 @@ impl Keys {
             AccountId::new(u128::from_be_bytes(account)),
             state == "open",
         ))
+    }
+
+    /// Gives the `opening` account of `identity` a new random id outside `ff` in place of
+    /// `refused`, an `ff` id the record format 2 writer refused because no account holds it
+    /// (spec 1c section 3). A racing caller's new id wins; the id the row holds is returned.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error.
+    pub async fn redraw(&self, identity: &str, refused: AccountId) -> Result<AccountId, KeyError> {
+        let drawn = outside_ledgers(|| rand::rng().random());
+        self.client
+            .execute(
+                "UPDATE account SET account = $3 WHERE identity = $1 AND account = $2 \
+                 AND state = 'opening'",
+                &[
+                    &identity,
+                    &refused.get().to_be_bytes().as_slice(),
+                    &drawn.to_be_bytes().as_slice(),
+                ],
+            )
+            .await?;
+        let row = self
+            .client
+            .query_one(
+                "SELECT account FROM account WHERE identity = $1",
+                &[&identity],
+            )
+            .await?;
+        let account: Vec<u8> = row.get(0);
+        let account: [u8; 16] = account
+            .try_into()
+            .map_err(|_e| KeyError("an account of the wrong length".into()))?;
+        Ok(AccountId::new(u128::from_be_bytes(account)))
     }
 
     /// Marks an identity's account open, once its `account_opened` record is in the bucket.
@@ -621,5 +655,29 @@ impl Keys {
             )
             .await?;
         Ok(n == 1)
+    }
+}
+
+/// The first id `draw` gives that does not start with `ff`, the ledgers' prefix under record
+/// format 2 (spec 1c section 3).
+fn outside_ledgers(mut draw: impl FnMut() -> u128) -> u128 {
+    loop {
+        let id = draw();
+        if !fbx_journal::is_ledger(AccountId::new(id)) {
+            return id;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_account_id_is_drawn_again_while_it_starts_with_ff() {
+        let mut draws = [u128::MAX, 0xff00_u128 << 112, 0xfe_u128 << 120, 7].into_iter();
+        let id = outside_ledgers(|| draws.next().expect("a draw"));
+        assert_eq!(id, 0xfe_u128 << 120);
+        assert_eq!(draws.next(), Some(7), "the first id outside ff is kept");
     }
 }

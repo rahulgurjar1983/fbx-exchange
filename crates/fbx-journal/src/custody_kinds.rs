@@ -174,6 +174,8 @@ pub enum Ledger {
     House,
     /// The asset's suspense: deposits not yet credited to an account.
     Suspense,
+    /// The asset's fee account (amended 2026-11-14).
+    Fees,
 }
 
 const ASSETS_2: [Asset; 4] = [Asset::Btc, Asset::Eth, Asset::Trx, Asset::Usdt];
@@ -187,6 +189,7 @@ pub fn ledger_id(ledger: Ledger, asset: Asset) -> AccountId {
     bytes[1] = match ledger {
         Ledger::House => 1,
         Ledger::Suspense => 2,
+        Ledger::Fees => 3,
     };
     let id = asset_id(asset).as_bytes();
     let at = bytes.len().saturating_sub(id.len());
@@ -197,7 +200,7 @@ pub fn ledger_id(ledger: Ledger, asset: Asset) -> AccountId {
 /// The ledger an account id names, if it is one of section 3's.
 #[must_use]
 pub fn ledger_of(account: AccountId) -> Option<(Ledger, Asset)> {
-    [Ledger::House, Ledger::Suspense]
+    [Ledger::House, Ledger::Suspense, Ledger::Fees]
         .into_iter()
         .flat_map(|l| ASSETS_2.map(|a| (l, a)))
         .find(|(l, a)| ledger_id(*l, *a) == account)

@@ -4,8 +4,8 @@ use fbx_core::engine::{Engine, EngineConfig};
 use fbx_core::{AccountId, Lots, Price};
 use fbx_journal::{
     AdjustReason, Asset, AttemptKind, Block, BroadcastResult, Credit, Custody, CustodyEvent, Feed,
-    FinalOut, Identity, Limits, MAX_JSON_INT, MarketLimits, Position, ProofAttempt,
-    QuarantineReason, Rail, RailHeight, SuspenseReason, UtcMicros, ledger_of,
+    FinalOut, Identity, Limits, MAX_JSON_INT, MarketLimits, Opening, PerAsset, Position,
+    ProofAttempt, QuarantineReason, Rail, RailHeight, SuspenseReason, UtcMicros, ledger_of,
 };
 
 use crate::error::WriterError;
@@ -552,6 +552,38 @@ fn signed(n: u128) -> Result<i128, WriterError> {
     i128::try_from(n).map_err(WriterError::unexpected)
 }
 
+/// What record format 1 hands record format 2 on the engine as it stands (sections 3 and 4): B per
+/// asset, the users' available and reserved plus the fee account, and F, the fee account.
+pub(crate) fn opening(engine: &Engine) -> Result<Opening, WriterError> {
+    let state = engine.state();
+    let mut btc: u128 = 0;
+    let mut usdt: u128 = 0;
+    let past = || WriterError::refused("format 1 holds more than an amount carries");
+    for account in state.accounts.values() {
+        let f = account.funds;
+        btc = btc
+            .checked_add(f.btc_available)
+            .and_then(|n| n.checked_add(f.btc_reserved))
+            .ok_or_else(past)?;
+        usdt = usdt
+            .checked_add(f.usdt_available)
+            .and_then(|n| n.checked_add(f.usdt_reserved))
+            .ok_or_else(past)?;
+    }
+    let fees = state.fee_account;
+    Ok(Opening {
+        baseline: PerAsset {
+            btc,
+            usdt: usdt.checked_add(fees).ok_or_else(past)?,
+            ..PerAsset::default()
+        },
+        fees: PerAsset {
+            usdt: fees,
+            ..PerAsset::default()
+        },
+    })
+}
+
 impl Ledgers {
     /// Starts format 2 on the engine as it stands: the houses empty, and B each asset's user
     /// holdings and fee account, the money record format 1 made (section 4, the term B).
@@ -566,23 +598,14 @@ impl Ledgers {
                 account.get()
             )));
         }
-        let mut users: BTreeMap<Asset, i128> = ASSETS.iter().map(|a| (*a, 0)).collect();
-        for account in state.accounts.values() {
-            let f = account.funds;
-            for (asset, held) in [
-                (Asset::Btc, f.btc_available.saturating_add(f.btc_reserved)),
-                (
-                    Asset::Usdt,
-                    f.usdt_available.saturating_add(f.usdt_reserved),
-                ),
-            ] {
-                let total = users.entry(asset).or_insert(0);
-                *total = add(*total, signed(held)?)?;
-            }
+        let given = opening(engine)?;
+        let mut baseline: BTreeMap<Asset, i128> = BTreeMap::new();
+        for asset in ASSETS {
+            baseline.insert(asset, signed(given.baseline.get(asset))?);
         }
-        let mut baseline = users.clone();
-        let fees = baseline.entry(Asset::Usdt).or_insert(0);
-        *fees = add(*fees, signed(state.fee_account)?)?;
+        let mut users = baseline.clone();
+        let fees = users.entry(Asset::Usdt).or_insert(0);
+        *fees = add(*fees, signed(given.fees.usdt)?.saturating_neg())?;
         let flow: BTreeMap<Asset, u128> = baseline
             .iter()
             .map(|(asset, b)| (*asset, b.unsigned_abs()))
@@ -2559,5 +2582,24 @@ mod tests {
             .expect("format 1 takes any id");
         let refused = Ledgers::start(terms(), &engine).expect_err("a ledger id in use");
         assert!(refused.is_refused(), "{refused:?}");
+    }
+
+    #[test]
+    fn an_empty_account_holding_a_fee_ledger_id_stops_format_2_and_another_ff_account_does_not() {
+        for asset in [Asset::Btc, Asset::Eth, Asset::Trx, Asset::Usdt] {
+            let mut engine = Engine::new(EngineConfig::spec1());
+            let fees = fbx_journal::ledger_id(fbx_journal::Ledger::Fees, asset);
+            engine
+                .open_account(fees, fbx_core::Seq::new(1))
+                .expect("format 1 takes any id");
+            let refused = Ledgers::start(terms(), &engine).expect_err("a fee ledger id in use");
+            assert!(refused.is_refused(), "{asset:?}: {refused:?}");
+        }
+        let mut engine = Engine::new(EngineConfig::spec1());
+        engine
+            .open_account(AccountId::new(u128::MAX), fbx_core::Seq::new(1))
+            .expect("format 1 takes any id");
+        Ledgers::start(terms(), &engine)
+            .expect("an ff account outside the twelve ids stays a user");
     }
 }

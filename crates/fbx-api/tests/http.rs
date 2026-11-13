@@ -22,7 +22,7 @@ use fbx_journal::{
     Body, Chain, Checkpoint, Custody, CustodyEvent, Generation, Limits, MarketLimits, OperatorKey,
     OperatorSignature, Record, RecordFormat, UtcMicros,
 };
-use fbx_server::Writer;
+use fbx_server::{Request, Writer};
 use fbx_test_db::Dropped;
 use rand::RngExt;
 use serde_json::{Value, json};
@@ -4507,4 +4507,131 @@ async fn markets_never_shows_a_change_the_archive_has_not_taken() {
         (503, json!("records_unavailable")),
         "a change the archive has not taken is never shown: {v}"
     );
+}
+
+const FF_OPENING: u128 = 0xff00_0000_0000_0000_0000_0000_0000_ab01;
+
+/// A format-2 session server whose identity X has an `opening` row holding an `ff` id, which
+/// the format-1 writer journaled before the upgrade when `journaled`.
+async fn ff_opening_server(sessions: &Sessions, journaled: bool) -> Server {
+    let p = parts().await;
+    connect(&p.identity_admin)
+        .await
+        .execute(
+            "INSERT INTO account (identity, account, state) VALUES ($1, $2, 'opening')",
+            &[&IDENTITY_X, &FF_OPENING.to_be_bytes().as_slice()],
+        )
+        .await
+        .expect("an opening row");
+    let writer = if journaled {
+        let db = JournalDb::connect(&p.journal_url, "http", p.lease)
+            .await
+            .expect("the lease is free");
+        let mut first = Writer::start(db, p.store.clone(), G1, now_micros(), TEST_CLOCK_ERROR_NS)
+            .await
+            .expect("start");
+        first
+            .handle(
+                Request::OpenAccount(AccountId::new(FF_OPENING)),
+                now_micros(),
+                None,
+            )
+            .await
+            .expect("opened under format 1");
+        drop(first);
+        tokio::time::sleep(LEASE + Duration::from_millis(500)).await;
+        let db = JournalDb::connect(&p.journal_url, "http", p.lease)
+            .await
+            .expect("the lease is free");
+        let keys = operator_keys().map(|k| OperatorKey::from_bytes(k.verifying_key().to_bytes()));
+        Writer::start_format_2(
+            db,
+            p.store.clone(),
+            Generation::new(0x2222_2222_2222_2222_2222_2222_2222_2222),
+            now_micros(),
+            TEST_CLOCK_ERROR_NS,
+            Custody::new(Vec::new(), keys).expect("custody terms"),
+        )
+        .await
+        .expect("the upgrade")
+    } else {
+        format_2_writer(&p).await
+    };
+    let kratos = kratos_whoami(Arc::clone(sessions)).await;
+    Box::pin(serve_writer(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        session_config(&kratos, None),
+        writer,
+    ))
+    .await
+}
+
+#[tokio::test]
+async fn an_opening_row_holding_an_ff_id_opens_under_format_2_with_its_id_if_journaled_else_a_new_one()
+ {
+    for journaled in [true, false] {
+        let sessions: Sessions = Arc::default();
+        sessions.lock().expect("sessions").insert(
+            "ory_kratos_session=s1".to_owned(),
+            kratos_session("sess-1", IDENTITY_X, "aal2", true, true),
+        );
+        let s = ff_opening_server(&sessions, journaled).await;
+        let (status, v, _) = s
+            .with_cookie(
+                "ory_kratos_session=s1",
+                "GET",
+                "/v1/session",
+                &[],
+                &Value::Null,
+            )
+            .await;
+        assert_eq!(status, 200, "journaled {journaled}: {v}");
+        let account = v["account"].as_str().expect("an account").to_owned();
+        let old = format!("{FF_OPENING:032x}");
+        if journaled {
+            assert_eq!(
+                account, old,
+                "the account opened under format 1 keeps its id"
+            );
+        } else {
+            assert!(!account.starts_with("ff"), "a new id outside ff: {account}");
+        }
+        assert_eq!(s.opened(&account).await, 1, "journaled {journaled}");
+        let row = connect(&s.parts.identity_admin)
+            .await
+            .query_one(
+                "SELECT account, state FROM account WHERE identity = $1",
+                &[&IDENTITY_X],
+            )
+            .await
+            .expect("the row");
+        let stored: Vec<u8> = row.get(0);
+        let state: String = row.get(1);
+        assert_eq!(
+            (hex(&stored), state.as_str()),
+            (account.clone(), "open"),
+            "the row holds the opened id, open"
+        );
+        sessions.lock().expect("sessions").insert(
+            "ory_kratos_session=s2".to_owned(),
+            kratos_session("sess-2", IDENTITY_X, "aal2", true, true),
+        );
+        let (status, again, _) = s
+            .with_cookie(
+                "ory_kratos_session=s2",
+                "GET",
+                "/v1/session",
+                &[],
+                &Value::Null,
+            )
+            .await;
+        assert_eq!(status, 200, "{again}");
+        assert_eq!(
+            again["account"],
+            account.as_str(),
+            "a later session reads the one account"
+        );
+        assert_eq!(s.opened(&account).await, 1, "still journaled once");
+    }
 }
