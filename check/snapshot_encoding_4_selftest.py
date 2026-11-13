@@ -131,6 +131,11 @@ CARRIED = {
 
 PLANTS = {
     "a dead credit of our asset past 2^126": (dead_credit_past_2_126, "at most 2^126"),
+    "two daily entries of 2^126 on one day, whose sum passes 2^127": (
+        lambda s: custody(s).update(daily=[[A, "BTC", {"day": 20397, "amount": 2**126}], [B, "BTC", {"day": 20397, "amount": 2**126}], custody(s)["daily"][1]]),
+        "and its sum 170141183460469231731687303715884105728",
+    ),
+    "a hold of 2^200": (lambda s: custody(s)["held"][0].__setitem__(2, 2**200), "held: 1606938044258990275541962092341162602522202993782792835301376 is above 2^126"),
     "a gross flow below the baseline, deposits and adjustments it covers": (lambda s: custody(s)["flow"][0].__setitem__(1, 1), "flow"),
     "a gross flow above 2^126": (lambda s: custody(s)["flow"][0].__setitem__(1, 2**126 + 1), "flow"),
     "format 3": (lambda s: s.update(format=3), "format"),

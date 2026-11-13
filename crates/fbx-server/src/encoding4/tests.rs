@@ -423,3 +423,68 @@ fn a_format_2_books_state_encodes_and_reads_back() {
         &Value::Int(2)
     );
 }
+
+#[test]
+fn a_book_holding_past_2_64_micro_usdt_snapshots_and_reads_back() {
+    const USDT_RAIL: &str = "USDT/ethereum-anvil";
+    const USDT_ADDRESS: &str = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8";
+    let terms = Custody::new(
+        vec![Rail {
+            id: USDT_RAIL.to_owned(),
+            minimum: 1_000_000,
+            token: Some("0x5FbDB2315678afecb367f032d93F642f64180aa3".to_owned()),
+        }],
+        [
+            OperatorKey::from_bytes([1; 32]),
+            OperatorKey::from_bytes([3; 32]),
+        ],
+    )
+    .expect("custody terms");
+    let (mut chain, launch) = Chain::launch_format_2(
+        Generation::new(0x5f0c_2b9e_7a1d_4c3b_8e6f_0a9d_2c7b_1e45),
+        UtcMicros::new(T0),
+        2,
+        terms.clone(),
+    )
+    .expect("a launch");
+    chain
+        .append(UtcMicros::new(T0), None, Body::BookListed)
+        .expect("the listing");
+    let mut book = Book::new();
+    book.start_custody(terms, true, launch.position)
+        .expect("custody starts");
+    let mut d = Driven { book, chain };
+    d.step(|b, tx| b.request(tx, Request::OpenAccount(A), None))
+        .expect("an account");
+    d.step(|b, tx| b.address(tx, A, USDT_RAIL, USDT_ADDRESS))
+        .expect("an address");
+    for txid in 1..=19_u8 {
+        let arrived = Identity {
+            amount: 1_000_000_000_000_000_000_u128.into(),
+            k: 0,
+            network: "ethereum-anvil".to_owned(),
+            to: USDT_ADDRESS.to_owned(),
+            token: Some("0x5FbDB2315678afecb367f032d93F642f64180aa3".to_owned()),
+            txid: [txid; 32],
+        };
+        let at = Block {
+            hash: [txid; 32],
+            height: u64::from(txid),
+        };
+        d.step(|b, tx| b.credit(tx, USDT_RAIL, arrived, at))
+            .expect("a credit at the ceiling");
+    }
+    let written = state(d.chain.head(), &d.book).expect("a state past 2^64 micro-USDT");
+    let bytes = encode_state(&written).expect("encoding 4 holds amounts to 2^126");
+    assert_eq!(decode(&bytes), Ok(written.clone()));
+    let Value::Array(accounts) = field(field(field(&written, "book"), "engine"), "accounts") else {
+        panic!("accounts")
+    };
+    let Value::Array(entry) = &accounts[0] else {
+        panic!("a pair")
+    };
+    assert_eq!(
+        field(field(&entry[1], "funds"), "usdt_available"),
+        &Value::Int(19_000_000_000_000_000_000)
+    );
+}
