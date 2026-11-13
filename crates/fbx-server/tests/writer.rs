@@ -9341,6 +9341,12 @@ fn first(firsts: &mut Firsts, what: &'static str, at: Position) -> Position {
 async fn history_to(w: &World, snapshot: bool) -> (Writer, History) {
     let mut writer = funded_writer(w, 200_000).await;
     let (w1, w2, w3, again, removed, _) = history_steps(&mut writer).await;
+    keys_of_every_kind(
+        &mut writer,
+        &mut Firsts::default(),
+        UtcMicros::new(T0 + 2_000),
+    )
+    .await;
     reconciled(&mut writer, 0).await;
     cursor(&mut writer, BTC_RAIL, block(240))
         .await
@@ -9736,6 +9742,50 @@ fn encoding_4_plants() -> Vec<(&'static str, Plant, &'static str)> {
 /// liveness of completions and paid-twice entries, the holds and the dispositions.
 fn restore_rule_plants() -> Vec<(&'static str, Plant, &'static str)> {
     vec![
+        (
+            "key permissions changed",
+            |v| {
+                *field(
+                    item(item(field(field(v, "keys"), "entries"), 0), 1),
+                    "permissions",
+                ) = ciborium::Value::Array(vec![ciborium::Value::Text("read".into())]);
+            },
+            "keys",
+        ),
+        (
+            "key marked revoked",
+            |v| {
+                *field(
+                    item(item(field(field(v, "keys"), "entries"), 0), 1),
+                    "state",
+                ) = ciborium::Value::Text("revoked".into());
+            },
+            "keys",
+        ),
+        (
+            "creation operation removed",
+            |v| {
+                let ciborium::Value::Array(ops) = field(field(v, "keys"), "creation_operations")
+                else {
+                    panic!("operations")
+                };
+                ops.remove(0);
+            },
+            "keys",
+        ),
+        (
+            "extra creation operation",
+            |v| {
+                let ciborium::Value::Array(ops) = field(field(v, "keys"), "creation_operations")
+                else {
+                    panic!("operations")
+                };
+                let mut extra = ops.last().expect("operation").clone();
+                *item(&mut extra, 1) = ciborium::Value::Bytes(vec![255; 16]);
+                ops.push(extra);
+            },
+            "keys",
+        ),
         (
             "BTC named paused or not against its reconciliations",
             paused_toggled,
@@ -12554,4 +12604,31 @@ async fn illegal_key_records_are_refused_on_replay() {
             .expect_err(name);
         assert!(error.is_replay(), "{name}: {error}");
     }
+}
+
+#[tokio::test]
+async fn keys_survive_an_encoding_4_restore() {
+    let w = world().await;
+    let mut writer = funded_writer(&w, 200_000).await;
+    let now = UtcMicros::new(T0 + 2_000);
+    let first = writer
+        .create_key(A, [71; 16], [72; 16], vec!["read".into()], vec![], now)
+        .await
+        .expect("created");
+    writer.revoke_key(A, [71; 16], now).await.expect("revoked");
+    let mut writer = Box::pin(snapshot_and_restore(&w, writer, "b")).await;
+    assert_eq!(
+        writer
+            .create_key(A, [71; 16], [72; 16], vec!["read".into()], vec![], now)
+            .await
+            .expect("retry"),
+        first
+    );
+    assert!(
+        writer
+            .change_key_scopes(A, [71; 16], vec!["read".into()], vec![], now)
+            .await
+            .expect_err("revoked")
+            .is_refused()
+    );
 }

@@ -1286,3 +1286,20 @@ fn key_records_require_canonical_scopes_and_networks() {
         assert!(Record::parse_line(&bad_line).is_err(), "{bad_line}");
     }
 }
+
+#[test]
+fn an_ipv4_mapped_key_range_is_canonical_only_in_dotted_form_as_the_oracle_writes_it() {
+    let line = upgraded()
+        .into_iter()
+        .find(|line| kind_of(line) == "key_created")
+        .expect("a key creation vector");
+    let with = |range: &str| {
+        planted(&line, |v| {
+            v["body"]["ip_ranges"] = json!([range]);
+        })
+    };
+    Record::parse_line(&with("::ffff:1.2.3.4/128")).expect("the dotted form is canonical");
+    Record::parse_line(&with("::ffff:102:304/128")).expect_err("the hex form is not canonical");
+    assert!(fbx_journal::canonical_ip_range("::ffff:1.2.3.4/128"));
+    assert!(!fbx_journal::canonical_ip_range("::ffff:102:304/128"));
+}
