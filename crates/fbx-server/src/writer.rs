@@ -277,6 +277,36 @@ impl Writer {
         .await
     }
 
+    /// [`Writer::start`] with `stamp`, the server's trusted clock, so a start over a journal that
+    /// holds a segment put but unconfirmed confirms it first, as
+    /// [`Writer::start_format_2_stamped`] does.
+    ///
+    /// # Errors
+    ///
+    /// As [`Writer::start`], and as [`Writer::start_format_2_stamped`] for a confirmation.
+    pub async fn start_stamped(
+        db: JournalDb,
+        store: SegmentStore,
+        generation: Generation,
+        now: UtcMicros,
+        clock_error_ns: u64,
+        stamp: impl FnMut() -> Option<(UtcMicros, u64)> + Send + 'static,
+    ) -> Result<Self, WriterError> {
+        Box::pin(Self::begin(
+            db,
+            store,
+            generation,
+            now,
+            clock_error_ns,
+            Begin {
+                use_snapshots: true,
+                custody: None,
+                stamp: Some(Box::new(stamp)),
+            },
+        ))
+        .await
+    }
+
     /// [`Writer::start_from_launch`] with `stamp`, the server's trusted clock, so the restore
     /// drill can confirm a segment the journal holds put but unconfirmed, as
     /// [`Writer::start_format_2_stamped`] does.

@@ -282,10 +282,11 @@ impl JournalDb {
         .await
     }
 
-    /// [`JournalDb::append`] in a transaction whose append statement must finish within
-    /// `within`, so a record stamped `within` before its deadline commits by then or fails
-    /// (record format 2, section 2: a confirmation commits within 2 s of its stamp). A timeout
-    /// is an unknown result.
+    /// [`JournalDb::append`] with the session's `transaction_timeout` set to `within` for the
+    /// append's own transaction, its commit included, so a record stamped `within` before its
+    /// deadline commits by then or fails (record format 2, section 2: a confirmation commits
+    /// within 2 s of its stamp); the setting is then put back. A timeout ends the session and is
+    /// an unknown result.
     ///
     /// # Errors
     ///
@@ -303,13 +304,21 @@ impl JournalDb {
                 .iter()
                 .map(Record::to_line)
                 .collect::<Result<Vec<_>, _>>()?;
-            let txn = self.client.transaction().await?;
-            txn.batch_execute(&format!("SET LOCAL statement_timeout = '{ms}ms'"))
+            self.client
+                .batch_execute(&format!("SET transaction_timeout = '{ms}ms'"))
                 .await?;
-            txn.execute("SELECT fbx_append($1, $2)", &[&epoch, &lines])
+            let appended = self
+                .client
+                .execute("SELECT fbx_append($1, $2)", &[&epoch, &lines])
                 .await
-                .map_err(IoError::from_database)?;
-            txn.commit().await?;
+                .map_err(IoError::from_database);
+            self.client
+                .batch_execute(&format!(
+                    "SET transaction_timeout = '{}'",
+                    transaction_timeout()
+                ))
+                .await?;
+            appended?;
             Ok(())
         })
         .await
