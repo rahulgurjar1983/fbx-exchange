@@ -10638,3 +10638,101 @@ async fn a_confirmation_stamped_with_an_error_above_a_millisecond_is_published_a
     assert_eq!(published[0].clock_error_ns, 2_000_000);
     assert!(published[0].uncertain, "2 ms is above 1 ms");
 }
+
+/// O1 confirmed, O2 settled with its segment not yet archived, then an encoding-4 snapshot.
+async fn confirmed_unconfirmed_snapshot(w: &World) -> (Writer, Position) {
+    let mut writer = settled_writer(w, 300_000).await;
+    writer.archive().await.expect("O1 confirmed");
+    crossing(&mut writer, 12, T0 + 240_000_000).await;
+    writer
+        .outcome(UtcMicros::new(T0 + 240_000_200), TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("O2, unconfirmed");
+    let covers = writer
+        .snapshot(UtcMicros::new(NOW))
+        .await
+        .expect("an encoding-4 snapshot");
+    (writer, covers)
+}
+
+#[tokio::test]
+async fn a_snapshot_between_a_confirmed_and_an_unconfirmed_outcome_restores_as_replay_does() {
+    let w = world().await;
+    let twin = world().await;
+    let (writer, covers) = confirmed_unconfirmed_snapshot(&w).await;
+    let records = writer.records().await.expect("records");
+    let (_, c1_last, _, _) = confirmations(&records)[0];
+    let o2 = newest_outcome(&records);
+    drop(writer);
+    let (same, _) = confirmed_unconfirmed_snapshot(&twin).await;
+    drop(same);
+    tokio::time::sleep(PAST_LEASE).await;
+    let mut restored = w
+        .start_format_2_with("c", signed_custody(regtest()))
+        .await
+        .expect("a restore");
+    assert_eq!(restored.restored_from(), Some(covers), "from the snapshot");
+    let db = JournalDb::connect(&twin.writer_url, "c", LEASE)
+        .await
+        .expect("the lease is free");
+    let replayed = Writer::start_from_launch(
+        db,
+        twin.store.clone(),
+        G2,
+        UtcMicros::new(T0 + 100_000_000),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("a replay from the launch");
+    assert_eq!(
+        restored.confirmed(),
+        (Some(c1_last), Some(o2)),
+        "O1's segment confirmed, O2 not"
+    );
+    assert_eq!(
+        restored.confirmed(),
+        replayed.confirmed(),
+        "restore and replay agree"
+    );
+    drop(replayed);
+    tokio::time::sleep(PAST_LEASE).await;
+    let head = twin.records_head().await;
+    twin.forge_in(
+        RecordFormat::Two,
+        vec![(
+            None,
+            Body::SegmentConfirmed {
+                segment: SegmentKey::new(head.generation(), o2.seq() + 1),
+                last: head,
+                clock_error_ns: 300_000,
+            },
+        )],
+    )
+    .await;
+    tokio::time::sleep(PAST_LEASE).await;
+    let refused = twin
+        .start_format_2_with("d", signed_custody(regtest()))
+        .await
+        .expect_err("a confirmation skipping O2's segment");
+    assert!(refused.is_replay(), "{refused}");
+    restored
+        .archive()
+        .await
+        .expect("O2's segment put and confirmed");
+    let found = confirmations(&restored.records().await.expect("records"));
+    assert_eq!(
+        found.len(),
+        2,
+        "the confirmation naming O2's segment is taken"
+    );
+    assert!(found[1].0.first() <= o2.seq() && o2.seq() <= found[1].1.seq());
+}
+
+impl World {
+    async fn records_head(&self) -> Position {
+        let db = JournalDb::connect(&self.writer_url, "reader", LEASE)
+            .await
+            .expect("the lease is free");
+        db.tail().await.expect("tail").expect("a journal").position
+    }
+}
