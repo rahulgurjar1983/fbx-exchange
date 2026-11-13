@@ -124,7 +124,7 @@ struct Begin {
 
 /// A confirmation commits within this of its stamp (record format 2, section 2; spec 1 rule 13).
 const CONFIRMED_WITHIN: Duration = Duration::from_secs(2);
-/// Kept back from that bound for the transaction's begin and commit around its append.
+/// Kept back from that bound for the append request's own transmission to the database.
 const COMMIT_MARGIN: Duration = Duration::from_millis(100);
 
 /// The most outcomes one [`Writer::published`] call returns.
@@ -686,18 +686,27 @@ impl Writer {
         )?;
         self.book.conserved()?;
         check(&mut self.db, Threshold::Commit).await?;
-        let age = read.elapsed();
-        let Some(left) = CONFIRMED_WITHIN
-            .checked_sub(age)
-            .and_then(|left| left.checked_sub(COMMIT_MARGIN))
-            .filter(|_| age <= fbx_budget::CHRONY_READ_BOUND)
-        else {
-            self.stopped = false;
-            return Err(WriterError::refused(
-                "the stamp aged past the clock read's bound before its commit, so the confirmation waits for a fresh one",
-            ));
+        let stale = || {
+            WriterError::refused(
+                "the stamp aged past its bound before its commit, so the confirmation waits for a fresh one",
+            )
         };
-        self.db.append_within(&tx.records, left).await?;
+        if read.elapsed() > fbx_budget::CHRONY_READ_BOUND {
+            self.stopped = false;
+            return Err(stale());
+        }
+        if !self
+            .db
+            .append_by(
+                &tx.records,
+                read.checked_add(CONFIRMED_WITHIN).ok_or_else(stale)?,
+                COMMIT_MARGIN,
+            )
+            .await?
+        {
+            self.stopped = false;
+            return Err(stale());
+        }
         self.chain = tx.chain;
         check(&mut self.db, Threshold::Unit).await?;
         let tail = self.chain.head().position.seq();

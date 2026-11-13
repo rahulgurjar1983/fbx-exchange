@@ -282,44 +282,60 @@ impl JournalDb {
         .await
     }
 
-    /// [`JournalDb::append`] with the session's `transaction_timeout` set to `within` for the
-    /// append's own transaction, its commit included, so a record stamped `within` before its
-    /// deadline commits by then or fails (record format 2, section 2: a confirmation commits
-    /// within 2 s of its stamp); the setting is then put back. A timeout ends the session and is
-    /// an unknown result.
+    /// [`JournalDb::append`] committed by `deadline`, or not at all: the records are serialised
+    /// first, then the session's `transaction_timeout` is set to the time left, keeping `margin`
+    /// back for setting it and for the append request's own transmission, and the append's own
+    /// transaction, its commit included, runs under it; the setting is then put back (record
+    /// format 2, section 2: a confirmation commits within 2 s of its stamp). If setting it took
+    /// more than `margin`, so the bound would end past `deadline`, nothing is appended and
+    /// `Ok(false)` comes back. A timeout ends
+    /// the session and is an unknown result.
     ///
     /// # Errors
     ///
-    /// As [`JournalDb::append`], and fails when `within` runs out first.
-    pub async fn append_within(
+    /// As [`JournalDb::append`], and fails when the bound runs out during the append.
+    pub async fn append_by(
         &mut self,
         records: &[Record],
-        within: Duration,
-    ) -> Result<(), IoError> {
+        deadline: std::time::Instant,
+        margin: Duration,
+    ) -> Result<bool, IoError> {
         self.statement();
         let epoch = self.epoch;
-        let ms = within.as_millis().max(1);
+        let lines = records
+            .iter()
+            .map(Record::to_line)
+            .collect::<Result<Vec<_>, _>>()?;
+        let Some(bound) = deadline
+            .checked_duration_since(std::time::Instant::now())
+            .and_then(|left| left.checked_sub(margin))
+            .filter(|bound| !bound.is_zero())
+        else {
+            return Ok(false);
+        };
+        let restore = format!("SET transaction_timeout = '{}'", transaction_timeout());
         bounded(async {
-            let lines = records
-                .iter()
-                .map(Record::to_line)
-                .collect::<Result<Vec<_>, _>>()?;
             self.client
-                .batch_execute(&format!("SET transaction_timeout = '{ms}ms'"))
+                .batch_execute(&format!(
+                    "SET transaction_timeout = '{}ms'",
+                    bound.as_millis()
+                ))
                 .await?;
+            let still = deadline
+                .checked_duration_since(std::time::Instant::now())
+                .is_some_and(|left| left >= bound);
+            if !still {
+                self.client.batch_execute(&restore).await?;
+                return Ok(false);
+            }
             let appended = self
                 .client
                 .execute("SELECT fbx_append($1, $2)", &[&epoch, &lines])
                 .await
                 .map_err(IoError::from_database);
-            self.client
-                .batch_execute(&format!(
-                    "SET transaction_timeout = '{}'",
-                    transaction_timeout()
-                ))
-                .await?;
+            self.client.batch_execute(&restore).await?;
             appended?;
-            Ok(())
+            Ok(true)
         })
         .await
     }
