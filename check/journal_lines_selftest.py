@@ -549,6 +549,18 @@ def recovered_after_a_change(amount):
     return build
 
 
+def fee_ledger_after(kind, nth=0, held="0"):
+    def build(doc):
+        lines = doc["journals"][0]["lines"]
+        at = first(lines, kind, nth)
+        while at + 1 < len(lines) and json.loads(lines[at + 1]["line"])["kind"] == "balance":
+            at += 1
+        tail = json.loads(lines[at]["line"])
+        fee = {"account": "ff030000000000000000000055534454", "body": {"asset": "USDT", "available": "0", "book": None, "held": held, "reserved": "0"}, "fmt": 2, "gen": tail["gen"], "kind": "balance", "prev": "", "time": tail["time"]}
+        return insert_after(doc, at, [fee])
+    return build
+
+
 def reconciliation_cut_before_the_last(doc):
     lines = doc["journals"][0]["lines"]
     rec = first(lines, "reconciliation")
@@ -852,6 +864,12 @@ def main():
         "a format-1 record in a format-2 generation": (0, "deposit_address", setter(["fmt"], 1), "the record's fmt is its generation's first record's"),
         "a format-2 record in a format-1 generation": (0, "book_listed", setter(["fmt"], 2), "the record's fmt is its generation's first record's"),
         "a record of format 3": (0, "deposit_address", setter(["fmt"], 3), "record format 1 or 2"),
+        "an upgrade whose USDT baseline is not U + F at its parent": (0, "format_upgrade", lambda r: r["body"]["baseline"].update(USDT="1"), "baseline is U + F of each asset at its parent"),
+        "an upgrade whose USDT fees is not its parent's fee account": (0, "format_upgrade", lambda r: r["body"]["fees"].update(USDT="1"), "fees is F of each asset at its parent"),
+        "an upgrade with a BTC fee": (0, "format_upgrade", lambda r: r["body"]["fees"].update(BTC="1"), "baseline and fees hold the four assets"),
+        "an upgrade with ETH in its baseline": (0, "format_upgrade", lambda r: r["body"]["baseline"].update(ETH="1"), "baseline and fees hold the four assets"),
+        "an upgrade whose baseline lacks BTC": (0, "format_upgrade", lambda r: r["body"]["baseline"].pop("BTC"), "baseline and fees hold the four assets"),
+        "an upgrade whose baseline has a leading zero": (0, "format_upgrade", lambda r: r["body"]["baseline"].update(USDT="00"), "baseline and fees hold the four assets"),
         "a format_upgrade from format 2": (0, "format_upgrade", body(from_format=2), "from_format is its parent's format"),
         "a format_upgrade from format 0": (0, "format_upgrade", body(from_format=0), "from_format is its parent's format"),
         "a format_upgrade from format true": (0, "format_upgrade", body(from_format=True), "are integers"),
@@ -995,6 +1013,8 @@ def main():
         for what, (build, fragment) in {
             "a house loss that takes the gross flow past 2^125": (loss_past_the_gross_flow_cap, "gross flow within 2^125"),
             "a reconciliation whose cut is before the last reconciliation record": (reconciliation_cut_before_the_last, "the cut is at or after the asset's last reconciliation"),
+            "a fee-ledger balance in a faucet credit's block": (fee_ledger_after("faucet_credit"), "a fee-ledger balance is in an outcome's block"),
+            "a fee-ledger balance in an outcome's block with a hold": (fee_ledger_after("outcome", held="1"), "a fee-ledger balance is USDT"),
             "a modify refused frozen for an account with no debt": (reconciliation_cut_before_the_last, "frozen names an account with debt"),
             "a reconciliation whose cut is before a format-1 snapshot": (lambda doc: with_format_1_snapshot(doc, 2), "the cut is at or after"),
             "a recovery whose parent an earlier recovery orphaned": (recovery_to_an_orphaned_parent, "a recovery's parent is on the active chain"),
