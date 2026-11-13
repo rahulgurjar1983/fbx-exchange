@@ -1,6 +1,6 @@
 # Spec 1k: production API keys
 
-Status: draft. Slice 3 of Rahul's real-money pilot plan, approved 2026-11-13.
+Status: approved by Rahul at gate 1, 2026-11-13 (decision 10): record format 2 is amended with the three key kinds. Slice 3 of the real-money pilot plan.
 
 ## Why
 
