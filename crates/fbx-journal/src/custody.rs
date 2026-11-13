@@ -597,3 +597,87 @@ fn parse_decimal(s: &str) -> Result<u128, JournalError> {
     }
     Ok(value)
 }
+
+/// An amount of each of record format 2's four assets.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct PerAsset {
+    /// Satoshis.
+    pub btc: u128,
+    /// Wei.
+    pub eth: u128,
+    /// Sun.
+    pub trx: u128,
+    /// Micro-USDT.
+    pub usdt: u128,
+}
+
+impl PerAsset {
+    /// The amount of `asset`.
+    #[must_use]
+    pub const fn get(&self, asset: Asset) -> u128 {
+        match asset {
+            Asset::Btc => self.btc,
+            Asset::Eth => self.eth,
+            Asset::Trx => self.trx,
+            Asset::Usdt => self.usdt,
+        }
+    }
+
+    pub(crate) fn to_wire(self) -> BTreeMap<String, String> {
+        [Asset::Btc, Asset::Eth, Asset::Trx, Asset::Usdt]
+            .into_iter()
+            .map(|a| (asset_id(a).to_owned(), self.get(a).to_string()))
+            .collect()
+    }
+
+    /// Reads exactly the four assets' decimal strings of section 4's amount grammar, refusing
+    /// any of `zero` not `"0"`.
+    pub(crate) fn from_wire(
+        wire: &BTreeMap<String, String>,
+        what: &'static str,
+        zero: &[Asset],
+    ) -> Result<Self, JournalError> {
+        let keys: Vec<&str> = wire.keys().map(String::as_str).collect();
+        if keys != ["BTC", "ETH", "TRX", "USDT"] {
+            return Err(JournalError::new(
+                "baseline and fees hold the four assets, each once",
+                what,
+            ));
+        }
+        let amount = |asset: Asset| -> Result<u128, JournalError> {
+            let text = wire.get(asset_id(asset)).map_or("", String::as_str);
+            let n: u128 = text
+                .parse()
+                .map_err(|e| JournalError::new("not a decimal amount", e))?;
+            if n.to_string() != text || n > crate::custody_kinds::AMOUNT_BOUND {
+                return Err(JournalError::new(
+                    "not a canonical amount up to 2^126",
+                    what,
+                ));
+            }
+            if zero.contains(&asset) && n != 0 {
+                return Err(JournalError::new(
+                    "baseline and fees hold no gas asset, and fees no BTC",
+                    what,
+                ));
+            }
+            Ok(n)
+        };
+        Ok(Self {
+            btc: amount(Asset::Btc)?,
+            eth: amount(Asset::Eth)?,
+            trx: amount(Asset::Trx)?,
+            usdt: amount(Asset::Usdt)?,
+        })
+    }
+}
+
+/// What record format 1 hands record format 2 at an upgrade (sections 3 and 4): B per asset, the
+/// users' money and the fee account at the parent, and F, the fee account there.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct Opening {
+    /// B(A).
+    pub baseline: PerAsset,
+    /// F(A).
+    pub fees: PerAsset,
+}
