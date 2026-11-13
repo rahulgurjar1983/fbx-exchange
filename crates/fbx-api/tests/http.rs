@@ -4635,3 +4635,37 @@ async fn an_opening_row_holding_an_ff_id_opens_under_format_2_with_its_id_if_jou
         assert_eq!(s.opened(&account).await, 1, "still journaled once");
     }
 }
+
+#[tokio::test]
+async fn withdraw_keys_have_ip_ranges_in_the_database() {
+    let p = parts().await;
+    let keys = Keys::new(
+        connect(&p.identity_admin).await,
+        MasterKey::from_bytes([9; 32]),
+    );
+    let (id, _) = keys
+        .create_active(A, Scope::Read, &[])
+        .await
+        .expect("a key");
+    let db = connect(&p.identity_admin).await;
+    let permissions = vec!["read", "withdraw"];
+    db.execute(
+        "UPDATE api_key SET permissions = $2 WHERE id = $1",
+        &[&id.as_slice(), &permissions],
+    )
+    .await
+    .expect_err("withdraw requires ranges");
+    let ranges = vec!["198.51.100.0/24"];
+    db.execute(
+        "UPDATE api_key SET permissions = $2, ranges = $3 WHERE id = $1",
+        &[&id.as_slice(), &permissions, &ranges],
+    )
+    .await
+    .expect("withdraw with a range");
+    db.execute(
+        "UPDATE api_key SET ranges = '{}' WHERE id = $1",
+        &[&id.as_slice()],
+    )
+    .await
+    .expect_err("withdraw requires ranges");
+}
