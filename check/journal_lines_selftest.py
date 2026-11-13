@@ -617,7 +617,7 @@ def with_format_1_money(doc):
         {"account": account, "body": {"credits": [{"amount": "10000000", "asset": "BTC"}, {"amount": "10000000000", "asset": "USDT"}], "day": 20397}, "kind": "faucet_credit"},
         {"account": account, "body": {"asset": "BTC", "available": "10000000", "book": None, "reserved": "0"}, "kind": "balance"},
         {"account": account, "body": {"asset": "USDT", "available": "10000000000", "book": None, "reserved": "0"}, "kind": "balance"},
-    ], 10000000)
+    ], 10000000, {"BTC": "10000000", "USDT": "10000000000"})
 
 
 def with_format_1_snapshot(doc, cut):
@@ -635,7 +635,7 @@ def with_format_1_snapshot(doc, cut):
     return built
 
 
-def with_format_1_records(doc, extra, owed_delta):
+def with_format_1_records(doc, extra, owed_delta, baseline=None):
     doc = copy.deepcopy(doc)
     lines = doc["journals"][0]["lines"]
     records = [json.loads(i["line"]) for i in lines]
@@ -664,6 +664,7 @@ def with_format_1_records(doc, extra, owed_delta):
             b["holdings"] = str(int(b["holdings"]) + owed_delta)
     head = rechain([{"line": canonical(r), "hash": ""} for r in records[:2] + extra], 0)
     upgrade = records[2]
+    upgrade["body"]["baseline"].update(baseline or {})
     upgrade["body"]["parent_seq"] = 2 + shift
     upgrade["body"]["parent_hash"] = head[-1]["hash"]
     upgrade["prev"] = head[-1]["hash"]
