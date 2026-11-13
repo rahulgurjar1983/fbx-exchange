@@ -9223,6 +9223,12 @@ struct History {
 /// occurrence removed and credited again, a shortage pausing BTC, a cursor and an outstanding
 /// cut; then an encoding-4 snapshot and a cursor after it.
 async fn custody_history(w: &World) -> (Writer, History) {
+    history_to(w, true).await
+}
+
+/// [`custody_history`], or with `snapshot` false the same records with no snapshot after them,
+/// `covers` the head.
+async fn history_to(w: &World, snapshot: bool) -> (Writer, History) {
     let mut writer = funded_writer(w, 200_000).await;
     let at = T0 + 3_000;
     let w1 = withdraw(&mut writer, A, 30_000, 1, at)
@@ -9297,13 +9303,18 @@ async fn custody_history(w: &World) -> (Writer, History) {
         .await
         .expect("a cursor");
     let cut = writer.cut(Asset::Btc).expect("an outstanding cut").at;
-    let covers = writer
-        .snapshot(UtcMicros::new(NOW))
-        .await
-        .expect("an encoding-4 snapshot");
-    cursor(&mut writer, BTC_RAIL, block(250))
-        .await
-        .expect("a cursor after it");
+    let covers = if snapshot {
+        let covers = writer
+            .snapshot(UtcMicros::new(NOW))
+            .await
+            .expect("an encoding-4 snapshot");
+        cursor(&mut writer, BTC_RAIL, block(250))
+            .await
+            .expect("a cursor after it");
+        covers
+    } else {
+        head(&writer).await
+    };
     (
         writer,
         History {
@@ -9422,4 +9433,185 @@ async fn a_writer_restored_from_encoding_4_answers_as_a_writer_replayed_from_the
         );
     }
     assert_eq!(from_snapshot.len(), from_launch.len());
+}
+
+impl World {
+    /// Puts `bytes` as a snapshot object at the head of a format-2 journal and appends a
+    /// `snapshot` record naming them in encoding 4.
+    async fn forge_snapshot_4(&self, bytes: &[u8]) -> Position {
+        let mut db = JournalDb::connect(&self.writer_url, "forger", LEASE)
+            .await
+            .expect("the lease is free");
+        let mut chain = Chain::resume(
+            db.tail().await.expect("tail").expect("a journal"),
+            RecordFormat::Two,
+        );
+        let head = chain.head().position;
+        self.store.put_snapshot(head, bytes).await.expect("put");
+        let record = chain
+            .append(
+                UtcMicros::new(NOW),
+                None,
+                Body::Snapshot {
+                    covers: head,
+                    digest: digest(bytes),
+                    format: 4,
+                },
+            )
+            .expect("a chained record");
+        db.append(&[record])
+            .await
+            .expect("the database takes any chained record");
+        head
+    }
+}
+
+fn signed_entry(negative: bool, magnitude: u64) -> ciborium::Value {
+    ciborium::Value::Array(vec![ciborium::Value::Bool(negative), int(magnitude)])
+}
+
+fn magnitude(v: &ciborium::Value) -> u64 {
+    let ciborium::Value::Array(pair) = v else {
+        panic!("a signed amount")
+    };
+    u64::try_from(pair[1].as_integer().expect("an integer")).expect("a u64")
+}
+
+type Plant = fn(&mut ciborium::Value);
+
+/// Changes to an encoding-4 object of [`custody_history`], each with the reason a restore
+/// passes it over for; the first changes nothing and is taken. A journal naming a changed object
+/// cannot start: the replay that follows refuses the snapshot record, and the error names the
+/// object passed over and why.
+fn encoding_4_plants() -> Vec<(&'static str, Plant, &'static str)> {
+    vec![
+        ("nothing", |_| {}, ""),
+        (
+            "a cursor at another height",
+            |v| {
+                let cursor = item(item(field(field(v, "custody"), "cursors"), 0), 2);
+                *field(cursor, "height") = int(241);
+            },
+            "cursors differ",
+        ),
+        (
+            "an extra nonce",
+            |v| {
+                let ciborium::Value::Array(nonces) = field(field(v, "custody"), "nonces") else {
+                    panic!("nonces")
+                };
+                nonces.push(ciborium::Value::Bytes(vec![9; 16]));
+            },
+            "nonces differ",
+        ),
+        (
+            "BTC's house one higher, with the baseline one higher",
+            |v| {
+                let custody = field(v, "custody");
+                let house = item(item(field(custody, "ledgers"), 0), 1);
+                let fees = magnitude(house);
+                *house = signed_entry(true, fees - 1);
+                let ciborium::Value::Array(baseline) = field(custody, "baseline") else {
+                    panic!("baseline")
+                };
+                baseline.insert(
+                    0,
+                    ciborium::Value::Array(vec![ciborium::Value::Text("BTC".to_owned()), int(1)]),
+                );
+                let flow = item(item(field(custody, "flow"), 0), 1);
+                let total = u64::try_from(flow.as_integer().expect("an integer")).expect("a u64");
+                *flow = int(total + 1);
+            },
+            "House of Btc is not the journal's last balance",
+        ),
+        (
+            "market limits waiting that no limits_changed set",
+            |v| {
+                let mut next = field(v, "markets").clone();
+                *item(item(&mut next, 0), 2) = int(100);
+                *field(v, "markets_next") = next;
+            },
+            "markets or markets_next",
+        ),
+        (
+            "an outcome named unconfirmed that is not one",
+            |v| {
+                let at = field(v, "position").clone();
+                *field(field(v, "confirmed"), "unconfirmed") = at;
+            },
+            "confirmed is not",
+        ),
+        (
+            "other operators",
+            |v| {
+                *field(v, "operators") = ciborium::Value::Array(vec![
+                    ciborium::Value::Bytes(vec![1; 32]),
+                    ciborium::Value::Bytes(vec![3; 32]),
+                ]);
+            },
+            "operators are not",
+        ),
+        (
+            "BTC's day lowered",
+            |v| *item(item(field(v, "limits"), 0), 2) = int(4_000_000),
+            "limits of Btc",
+        ),
+        (
+            "a withdrawal to another address",
+            |v| {
+                let w = item(item(field(field(v, "custody"), "withdrawals"), 0), 1);
+                *field(w, "to") =
+                    ciborium::Value::Text("bcrt1qanotherwithdrawaladdressxxxxxxxxx".to_owned());
+            },
+            "withdrawals differ",
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn a_restore_passes_over_an_encoding_4_object_the_journal_does_not_give_and_says_why() {
+    for (name, plant, reason) in encoding_4_plants() {
+        let w = world().await;
+        let twin = world().await;
+        let (writer, h) = Box::pin(history_to(&w, false)).await;
+        let (same, h_twin) = Box::pin(history_to(&twin, true)).await;
+        assert_eq!(
+            h_twin.covers, h.covers,
+            "{name}: the twin covers the same head"
+        );
+        drop(same);
+        let real = twin
+            .store
+            .snapshot(h.covers)
+            .await
+            .expect("get")
+            .expect("the twin's object");
+        let mut object = cbor(&real);
+        plant(&mut object);
+        drop(writer);
+        tokio::time::sleep(PAST_LEASE).await;
+        let covers = w.forge_snapshot_4(&cbor_bytes(&object)).await;
+        tokio::time::sleep(PAST_LEASE).await;
+        let started = w
+            .start_format_2_with("b", signed_custody(deposit_rails()))
+            .await;
+        if reason.is_empty() {
+            let restored = started.unwrap_or_else(|e| panic!("{name}: taken: {e}"));
+            assert_eq!(restored.restored_from(), Some(covers), "{name}: taken");
+            assert!(
+                restored.passed_over().is_empty(),
+                "{name}: {:?}",
+                restored.passed_over()
+            );
+        } else {
+            let Err(e) = started else {
+                panic!("{name}: a journal naming a wrong object starts")
+            };
+            assert!(e.is_replay(), "{name}: {e}");
+            assert!(
+                e.to_string().contains(reason),
+                "{name}: the start names the object passed over and why: {e}"
+            );
+        }
+    }
 }
