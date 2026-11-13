@@ -205,3 +205,136 @@ async fn a_fence_never_moves_back_to_an_older_lease() {
         "the fence stays at the newer lease"
     );
 }
+
+#[tokio::test]
+async fn withdraw_keys_have_ip_ranges() {
+    use fbx_api::keys::{KeyError, Permissions};
+    let (url, _db) = database().await;
+    let keys = Keys::new(connect(&url).await, MasterKey::from_bytes([1; 32]));
+    let account = AccountId::new(1);
+    let withdraw = Permissions::new(&["withdraw"]).expect("permissions");
+    assert_eq!(
+        keys.create(account, withdraw, &[]).await,
+        Err(KeyError::WithdrawNeedsRange)
+    );
+    let range = "192.0.2.0/24".parse().expect("range");
+    let (id, _) = keys
+        .create(account, withdraw, &[range])
+        .await
+        .expect("create");
+    assert_eq!(
+        keys.change_permissions(id, account, withdraw, &[]).await,
+        Err(KeyError::WithdrawNeedsRange)
+    );
+    assert_eq!(
+        keys.find(id).await.expect("find").expect("key").ranges,
+        vec![range]
+    );
+    let (read_id, _) = keys
+        .create(account, Scope::Read, &[])
+        .await
+        .expect("read key");
+    assert_eq!(
+        keys.change_permissions(read_id, account, withdraw, &[])
+            .await,
+        Err(KeyError::WithdrawNeedsRange)
+    );
+}
+
+#[tokio::test]
+async fn only_the_owner_changes_a_keys_permissions() {
+    use fbx_api::keys::Permissions;
+    let (url, _db) = database().await;
+    let keys = Keys::new(connect(&url).await, MasterKey::from_bytes([1; 32]));
+    let owner = AccountId::new(1);
+    let (id, _) = keys.create(owner, Scope::Read, &[]).await.expect("create");
+    let trade = Permissions::new(&["trade"]).expect("permissions");
+    assert!(
+        !keys
+            .change_permissions(id, AccountId::new(2), trade, &[])
+            .await
+            .expect("change")
+    );
+    assert_eq!(
+        keys.find(id).await.expect("find").expect("key").permissions,
+        Permissions::new(&["read"]).expect("read")
+    );
+    assert!(
+        keys.change_permissions(id, owner, trade, &[])
+            .await
+            .expect("change")
+    );
+    assert_eq!(
+        keys.find(id).await.expect("find").expect("key").permissions,
+        trade
+    );
+}
+
+#[tokio::test]
+async fn a_revoked_keys_permissions_cannot_change() {
+    use fbx_api::keys::Permissions;
+    let (url, _db) = database().await;
+    let keys = Keys::new(connect(&url).await, MasterKey::from_bytes([1; 32]));
+    let account = AccountId::new(1);
+    let (id, _) = keys
+        .create(account, Scope::Read, &[])
+        .await
+        .expect("create");
+    assert!(keys.revoke(id).await.expect("revoke"));
+    assert!(
+        !keys
+            .change_permissions(
+                id,
+                account,
+                Permissions::new(&["trade"]).expect("permissions"),
+                &[]
+            )
+            .await
+            .expect("change")
+    );
+    assert_eq!(
+        keys.find(id).await.expect("find").expect("key").permissions,
+        Permissions::new(&["read"]).expect("read")
+    );
+}
+
+#[tokio::test]
+async fn a_production_key_needs_an_operation_id() {
+    let (url, _db) = database().await;
+    let client = connect(&url).await;
+    let keys = Keys::new(connect(&url).await, MasterKey::from_bytes([1; 32]));
+    let (id, _) = keys
+        .create(AccountId::new(1), Scope::Read, &[])
+        .await
+        .expect("create");
+    let error = client
+        .execute(
+            "UPDATE api_key SET origin = 'production' WHERE id = $1",
+            &[&id.as_slice()],
+        )
+        .await
+        .expect_err("operation id required");
+    assert_eq!(
+        error.code(),
+        Some(&tokio_postgres::error::SqlState::CHECK_VIOLATION)
+    );
+    client
+        .execute(
+            "UPDATE api_key SET origin = 'production', operation_id = $2 WHERE id = $1",
+            &[&id.as_slice(), &[2_u8; 16].as_slice()],
+        )
+        .await
+        .expect("operation id accepted");
+}
+
+#[test]
+fn permissions_are_sorted_include_read_and_reject_unknown_names() {
+    use fbx_api::keys::{KeyError, Permissions};
+    let permissions = Permissions::new(&["withdraw", "trade", "withdraw"]).expect("permissions");
+    assert_eq!(permissions.names(), &["read", "trade", "withdraw"]);
+    assert_eq!(Permissions::new(&[]).expect("read").names(), &["read"]);
+    assert_eq!(
+        Permissions::new(&["admin"]),
+        Err(KeyError::InvalidPermission("admin".into()))
+    );
+}
