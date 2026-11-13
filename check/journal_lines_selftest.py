@@ -610,8 +610,7 @@ def recovery_restores_the_replay(doc):
     return doc
 
 
-def with_format_1_money(doc):
-    account = "00000000000000000000000000000099"
+def with_format_1_money(doc, account="00000000000000000000000000000099"):
     return with_format_1_records(doc, [
         {"account": account, "body": {}, "kind": "account_opened"},
         {"account": account, "body": {"credits": [{"amount": "10000000", "asset": "BTC"}, {"amount": "10000000000", "asset": "USDT"}], "day": 20397}, "kind": "faucet_credit"},
@@ -764,6 +763,15 @@ def refused(path_1, path_2, fragment):
         return f"refused, but not by the check naming {fragment!r}: {named}"
     CONFIRMED["refused"] += 1
     return None
+
+
+def refused_only(path_1, path_2, fragment):
+    outcome = refused(path_1, path_2, fragment)
+    if outcome:
+        return outcome
+    r = subprocess.run([sys.executable, "-I", str(CHECK), str(path_1), str(path_2)], capture_output=True, text=True)
+    others = [line for line in r.stdout.splitlines() if line.startswith("FAIL") and fragment not in line]
+    return f"refused by other checks too: {others[:2]}" if others else None
 
 
 def main():
@@ -970,6 +978,12 @@ def main():
             if outcome:
                 fails += 1
                 print(f"FAIL a {reason} rejection in a format-1 journal: {outcome}")
+        path = Path(tmp) / "fee-ledger-id.json"
+        path.write_text(json.dumps(with_format_1_money(doc, "ff030000000000000000000055534454")))
+        outcome = refused_only(LINES, path, "while a format-1 account holds one of the twelve ledger ids")
+        if outcome:
+            fails += 1
+            print(f"FAIL an upgrade while a format-1 account holding money has the USDT fee ledger's id: {outcome}")
         path = Path(tmp) / "skip.json"
         path.write_text(json.dumps(skipping(doc)))
         outcome = refused(LINES, path, "the oldest unconfirmed outcome of a format-2 generation is in this segment")
