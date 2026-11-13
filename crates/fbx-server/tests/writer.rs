@@ -9508,6 +9508,28 @@ type Plant = fn(&mut ciborium::Value);
 /// passes it over for; the first changes nothing and is taken. A journal naming a changed object
 /// cannot start: the replay that follows refuses the snapshot record, and the error names the
 /// object passed over and why.
+/// A debt for account 3, which the engine does not hold, with B's BTC raised by the same amount,
+/// so the equation still holds.
+fn debt_for_an_absent_account(v: &mut ciborium::Value) {
+    let ciborium::Value::Array(debts) = field(field(v, "custody"), "debt") else {
+        panic!("debt")
+    };
+    let mut absent = vec![0_u8; 16];
+    absent[15] = 3;
+    debts.push(ciborium::Value::Array(vec![
+        ciborium::Value::Bytes(absent),
+        ciborium::Value::Text("BTC".to_owned()),
+        int(1_000),
+    ]));
+    let b = item(
+        item(field(field(field(v, "book"), "engine"), "accounts"), 1),
+        1,
+    );
+    let available = field(field(b, "funds"), "btc_available");
+    let now = u64::try_from(available.as_integer().expect("an integer")).expect("a u64");
+    *available = int(now + 1_000);
+}
+
 fn encoding_4_plants() -> Vec<(&'static str, Plant, &'static str)> {
     vec![
         ("nothing", |_| {}, ""),
@@ -9592,26 +9614,7 @@ fn encoding_4_plants() -> Vec<(&'static str, Plant, &'static str)> {
         ),
         (
             "a debt for an account the engine does not hold, another's BTC raised to match",
-            |v| {
-                let ciborium::Value::Array(debts) = field(field(v, "custody"), "debt") else {
-                    panic!("debt")
-                };
-                let mut absent = vec![0_u8; 16];
-                absent[15] = 3;
-                debts.push(ciborium::Value::Array(vec![
-                    ciborium::Value::Bytes(absent),
-                    ciborium::Value::Text("BTC".to_owned()),
-                    int(1_000),
-                ]));
-                let b = item(
-                    item(field(field(field(v, "book"), "engine"), "accounts"), 1),
-                    1,
-                );
-                let available = field(field(b, "funds"), "btc_available");
-                let now =
-                    u64::try_from(available.as_integer().expect("an integer")).expect("a u64");
-                *available = int(now + 1_000);
-            },
+            debt_for_an_absent_account,
             "hold or debt of account 00000000000000000000000000000003",
         ),
         (
