@@ -9432,6 +9432,10 @@ async fn a_writer_restored_from_encoding_4_answers_as_a_writer_replayed_from_the
     .expect("a replay from the launch");
     let from_launch = answers(&mut replayed, &h).await;
     for repeat in [
+        "address",
+        "credit",
+        "removal of an older occurrence",
+        "removal into debt",
         "credit, latest occurrence",
         "request",
         "prepared",
