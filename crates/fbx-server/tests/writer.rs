@@ -11439,11 +11439,46 @@ async fn upgraded_after_s3(w: &World) -> (Writer, Position) {
 /// Bindings for A and B, A's 200,000 satoshis, house gains and funding, a format-2 faucet
 /// claim, a foreign transfer, a quarantine, a suspense entry credited out to B, and a USDT
 /// withdrawal by B cancelled; returns the suspense entry and the withdrawal's id.
+async fn keys_of_every_kind(writer: &mut Writer, firsts: &mut Firsts, now: UtcMicros) {
+    first(
+        firsts,
+        "key creation",
+        writer
+            .create_key(A, [71; 16], [72; 16], vec!["read".into()], vec![], now)
+            .await
+            .expect("key"),
+    );
+    first(
+        firsts,
+        "key scopes",
+        writer
+            .change_key_scopes(
+                A,
+                [71; 16],
+                vec!["read".into(), "trade".into()],
+                vec![],
+                now,
+            )
+            .await
+            .expect("scopes"),
+    );
+    first(
+        firsts,
+        "second key creation",
+        writer
+            .create_key(A, [73; 16], [74; 16], vec!["read".into()], vec![], now)
+            .await
+            .expect("second key"),
+    );
+    writer.revoke_key(A, [73; 16], now).await.expect("revoked");
+}
+
 async fn deposits_of_every_kind(writer: &mut Writer, firsts: &mut Firsts) -> (Identity, u64) {
     let now = UtcMicros::new(T0 + 2_000);
     for account in [A, B] {
         handle(writer, Request::OpenAccount(account)).await;
     }
+    keys_of_every_kind(writer, firsts, now).await;
     for (account, rail, address) in [
         (A, BTC_RAIL, ADDRESS_A),
         (A, USDT_RAIL, USDT_ADDRESS_A),
@@ -11860,6 +11895,22 @@ async fn repeats_of_the_history(
     b: Position,
     out: &mut Vec<String>,
 ) {
+    let now = UtcMicros::new(T0 + 2_000);
+    let r = writer
+        .create_key(A, [71; 16], [72; 16], vec!["read".into()], vec![], now)
+        .await;
+    kept(out, &e.firsts, "key creation", &r, b, head(writer).await);
+    let r = writer
+        .create_key(A, [73; 16], [74; 16], vec!["read".into()], vec![], now)
+        .await;
+    kept(
+        out,
+        &e.firsts,
+        "second key creation",
+        &r,
+        b,
+        head(writer).await,
+    );
     let h = &e.h;
     let r = credit(writer, BTC_RAIL, h.again.clone(), block(215)).await;
     kept(
@@ -12341,4 +12392,166 @@ async fn a_recovery_after_the_upgrade_keeps_format_2_and_the_whole_custody_state
     )
     .await
     .expect("a replay from the launch through the recovery checks SA and SB");
+}
+
+#[tokio::test]
+async fn key_creation_retries_survive_replay_and_conflicts_are_refused() {
+    let w = world().await;
+    let mut writer = w
+        .start_format_2_with("a", signed_custody(deposit_rails()))
+        .await
+        .expect("started");
+    let now = UtcMicros::new(T0 + 2_000);
+    let permissions = vec!["read".to_owned()];
+    let first = writer
+        .create_key(A, [1; 16], [2; 16], permissions.clone(), vec![], now)
+        .await
+        .expect("created");
+    let before = writer.head();
+    for (permissions, ranges) in [
+        (vec!["read".into(), "withdraw".into()], vec![]),
+        (vec!["unknown".into()], vec![]),
+        (vec!["read".into()], vec!["not a network".into()]),
+    ] {
+        assert!(
+            writer
+                .create_key(A, [8; 16], [9; 16], permissions, ranges, now)
+                .await
+                .expect_err("invalid scopes")
+                .is_refused()
+        );
+        assert_eq!(writer.head(), before);
+    }
+    assert_eq!(
+        writer
+            .create_key(A, [3; 16], [2; 16], permissions.clone(), vec![], now)
+            .await
+            .expect("retry"),
+        first
+    );
+    assert_eq!(writer.head(), before);
+    assert!(
+        writer
+            .create_key(
+                A,
+                [3; 16],
+                [2; 16],
+                vec!["read".into(), "trade".into()],
+                vec![],
+                now
+            )
+            .await
+            .expect_err("conflict")
+            .is_refused()
+    );
+    writer
+        .change_key_scopes(A, [1; 16], vec!["read".into(), "trade".into()], vec![], now)
+        .await
+        .expect("changed");
+    drop(writer);
+    tokio::time::sleep(PAST_LEASE).await;
+    let mut writer = w
+        .start_format_2_with("b", signed_custody(deposit_rails()))
+        .await
+        .expect("replayed");
+    assert_eq!(
+        writer
+            .create_key(A, [3; 16], [2; 16], permissions, vec![], now)
+            .await
+            .expect("retry"),
+        first
+    );
+    writer.revoke_key(A, [1; 16], now).await.expect("revoked");
+    assert!(
+        writer
+            .revoke_key(A, [1; 16], now)
+            .await
+            .expect_err("second revoke")
+            .is_refused()
+    );
+}
+
+#[tokio::test]
+async fn format_one_refuses_production_key_calls() {
+    let w = world().await;
+    let mut writer = w.start("a").await;
+    let now = UtcMicros::new(T0 + 2_000);
+    let before = writer.head();
+    assert!(
+        writer
+            .create_key(A, [1; 16], [2; 16], vec!["read".into()], vec![], now)
+            .await
+            .expect_err("format one")
+            .is_refused()
+    );
+    assert!(
+        writer
+            .change_key_scopes(A, [1; 16], vec!["read".into()], vec![], now)
+            .await
+            .expect_err("format one")
+            .is_refused()
+    );
+    assert!(
+        writer
+            .revoke_key(A, [1; 16], now)
+            .await
+            .expect_err("format one")
+            .is_refused()
+    );
+    assert_eq!(writer.head(), before);
+}
+
+#[tokio::test]
+async fn illegal_key_records_are_refused_on_replay() {
+    let create = |key_id, operation_id| CustodyEvent::KeyCreated {
+        key_id,
+        operation_id,
+        permissions: vec!["read".into()],
+        ip_ranges: vec![],
+    };
+    let scopes = |key_id| CustodyEvent::KeyScopesChanged {
+        key_id,
+        permissions: vec!["read".into()],
+        ip_ranges: vec![],
+    };
+    for (name, account, event, revoke) in [
+        ("duplicate key", A, create([1; 16], [3; 16]), false),
+        ("reused operation", A, create([3; 16], [2; 16]), false),
+        ("unknown key", A, scopes([3; 16]), false),
+        ("another account", B, scopes([1; 16]), false),
+        ("scope after revocation", A, scopes([1; 16]), true),
+        (
+            "second revocation",
+            A,
+            CustodyEvent::KeyRevoked { key_id: [1; 16] },
+            true,
+        ),
+    ] {
+        let w = world().await;
+        let mut writer = w
+            .start_format_2_with("a", signed_custody(deposit_rails()))
+            .await
+            .expect("started");
+        let now = UtcMicros::new(T0 + 2_000);
+        writer
+            .create_key(A, [1; 16], [2; 16], vec!["read".into()], vec![], now)
+            .await
+            .expect("created");
+        if revoke {
+            writer.revoke_key(A, [1; 16], now).await.expect("revoked");
+        }
+        drop(writer);
+        tokio::time::sleep(PAST_LEASE).await;
+        w.forge_in(
+            RecordFormat::Two,
+            vec![(Some(account), Body::Custody(event))],
+        )
+        .await;
+        tokio::time::sleep(PAST_LEASE).await;
+        let error = w
+            .start_format_2_with("b", signed_custody(deposit_rails()))
+            .await
+            .expect_err(name);
+        assert!(error.is_replay(), "{name}: {error}");
+    }
 }
