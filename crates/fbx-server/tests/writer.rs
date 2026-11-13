@@ -9645,14 +9645,14 @@ async fn limits_market_limits_and_nonces_survive_encoding_4_restores_either_side
     let w = world().await;
     let writer = deposit_writer(&w, &[A]).await;
     let launched = rules(&writer.markets());
-    let mut writer = snapshot_and_restore(&w, writer, "b").await;
+    let mut writer = Box::pin(snapshot_and_restore(&w, writer, "b")).await;
     assert_eq!(rules(&writer.markets()), launched, "before any change");
     change(&mut writer, &max_lots(100), 7)
         .await
         .expect("a change");
     let pending = rules(&writer.markets());
     assert!(pending.2.is_some(), "the change waits for the next batch");
-    let mut writer = snapshot_and_restore(&w, writer, "c").await;
+    let mut writer = Box::pin(snapshot_and_restore(&w, writer, "c")).await;
     assert_eq!(
         rules(&writer.markets()),
         pending,
@@ -9665,7 +9665,7 @@ async fn limits_market_limits_and_nonces_survive_encoding_4_restores_either_side
     next_batch(&mut writer, 1).await;
     let in_force = rules(&writer.markets());
     assert_eq!(in_force.1, pending.2, "the seal put the change in force");
-    let mut writer = snapshot_and_restore(&w, writer, "d").await;
+    let mut writer = Box::pin(snapshot_and_restore(&w, writer, "d")).await;
     assert_eq!(rules(&writer.markets()), in_force, "the change in force");
     refused(
         "a reused nonce after the change",
