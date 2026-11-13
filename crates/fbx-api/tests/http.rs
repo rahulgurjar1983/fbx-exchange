@@ -5074,3 +5074,101 @@ async fn removing_trade_blocks_signed_orders_before_archival() {
     );
     p.s.parts.cut.mend();
 }
+
+#[tokio::test]
+async fn granted_withdraw_is_usable_only_after_archival() {
+    let p = Box::pin(production_page()).await;
+    let (status, made) = p.make(&production_form()).await;
+    assert_eq!(status, 201, "{made}");
+    let id = made["key_id"].as_str().expect("id");
+    let key_id = unhex(id);
+    until_archived(&p.s).await;
+    p.s.parts.cut.cut();
+    let (status, body, _) = p.s.with_cookie(
+        &p.cookie, "PATCH", &format!("/v1/keys/{id}"), &p.write,
+        &json!({"permissions": ["read", "withdraw"], "ip_ranges": ["192.0.2.0/24"], "withdraw": true}),
+    ).await;
+    assert_eq!(status, 202, "{body}");
+    assert!(
+        !p.s.keys
+            .find(key_id)
+            .await
+            .expect("store")
+            .expect("key")
+            .permissions
+            .can_withdraw()
+    );
+    p.s.parts.cut.mend();
+    for _ in 0..200 {
+        if p.s
+            .keys
+            .find(key_id)
+            .await
+            .expect("store")
+            .expect("key")
+            .permissions
+            .can_withdraw()
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("withdraw grant was not installed after archival");
+}
+
+#[tokio::test]
+async fn pending_scope_change_resumed_after_restart_is_journaled_once() {
+    let p = Box::pin(production_page()).await;
+    let (status, made) = p.make(&production_form()).await;
+    assert_eq!(status, 201, "{made}");
+    let id = made["key_id"].as_str().expect("id").to_owned();
+    let key_id = unhex(&id);
+    until_archived(&p.s).await;
+    p.s.parts.cut.cut();
+    let (status, body, _) = p.s.with_cookie(
+        &p.cookie, "PATCH", &format!("/v1/keys/{id}"), &p.write,
+        &json!({"permissions": ["read", "withdraw"], "ip_ranges": ["192.0.2.0/24"], "withdraw": true}),
+    ).await;
+    assert_eq!(status, 202, "{body}");
+    let db = connect(&p.s.parts.identity_admin).await;
+    let stored: bool = db.query_one("SELECT pending_generation IS NOT NULL AND pending_seq IS NOT NULL FROM api_key WHERE id = $1", &[&key_id.as_slice()]).await.expect("position").get(0);
+    assert!(stored);
+    connect(&p.s.parts.journal_admin).await.execute(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1 AND pid <> pg_backend_pid()",
+        &[&p.s.parts.role],
+    ).await.expect("stop writer");
+    let Server { parts, .. } = p.s;
+    tokio::time::sleep(LEASE + Duration::from_millis(500)).await;
+    parts.cut.mend();
+    let writer = format_2_writer(&parts).await;
+    parts.cut.cut();
+    let s = Box::pin(serve_writer(
+        parts,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        AppConfig {
+            make_keys: false,
+            ..config()
+        },
+        writer,
+    ))
+    .await;
+    s.parts.cut.mend();
+    for _ in 0..200 {
+        if s.keys
+            .find(key_id)
+            .await
+            .expect("store")
+            .expect("key")
+            .permissions
+            .can_withdraw()
+        {
+            let count: i64 = connect(&s.parts.journal_admin).await.query_one(
+                "SELECT count(*) FROM journal WHERE line::jsonb ->> 'kind' = 'key_scopes_changed' AND line::jsonb -> 'body' ->> 'key_id' = $1", &[&id],
+            ).await.expect("scope count").get(0);
+            assert_eq!(count, 1);
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("scope change was not installed");
+}
