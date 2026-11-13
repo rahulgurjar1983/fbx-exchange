@@ -863,6 +863,16 @@ fn positive(v: &Value, what: &str) -> Enc {
     amount(v, what)
 }
 
+/// Whether Python's `v == 0` holds: an integer 0, `false`, or a number that reads as zero.
+fn equals_zero(v: &Value) -> bool {
+    match v {
+        Value::Int(n) => *n == 0,
+        Value::Bool(b) => !b,
+        Value::Other(s) => s.parse::<f64>().is_ok_and(|f| f == 0.0),
+        _ => false,
+    }
+}
+
 fn signed(v: &Value, what: &str) -> Enc {
     let Some([negative, magnitude]) = items(v)
         .map(Vec::as_slice)
@@ -871,7 +881,7 @@ fn signed(v: &Value, what: &str) -> Enc {
         return Err(format!("{what}: {} is not [negative, magnitude]", repr(v)));
     };
     need(
-        !(*negative == Value::Bool(true) && *magnitude == Value::Int(0)),
+        !(*negative == Value::Bool(true) && equals_zero(magnitude)),
         || format!("{what}: negative zero"),
     )?;
     let mut out = len_head(4, 2)?;
