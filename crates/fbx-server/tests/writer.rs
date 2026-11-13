@@ -10166,61 +10166,187 @@ async fn a_journal_with_confirmations_restarts_and_the_next_segment_is_confirmed
         .expect("two confirmations replay");
 }
 
+/// The journal a forged `segment_confirmed` is appended to.
+#[derive(Clone, Copy, Debug)]
+enum Before {
+    /// O1 confirmed, O2 settled and unconfirmed.
+    Confirmed,
+    /// O1 settled and unconfirmed, no confirmation yet.
+    Unconfirmed,
+    /// O1 confirmed, an order in its generation, a recovery, then O2 in the new generation.
+    AcrossRecovery,
+}
+
+async fn journal_before(w: &World, before: Before) -> Writer {
+    match before {
+        Before::Confirmed => confirmed_then_settled(w).await,
+        Before::Unconfirmed => settled_writer(w, 300_000).await,
+        Before::AcrossRecovery => {
+            let mut writer = settled_writer(w, 300_000).await;
+            writer.archive().await.expect("O1 archived and confirmed");
+            accepted(&mut writer, place(A, 20, Side::Buy, 9_950_000, 1)).await;
+            let parent = Checkpoint::new(
+                writer.head(),
+                writer
+                    .records()
+                    .await
+                    .expect("records")
+                    .last()
+                    .expect("a record")
+                    .hash()
+                    .expect("a hash"),
+            );
+            drop(writer);
+            tokio::time::sleep(PAST_LEASE).await;
+            let mut db = JournalDb::connect(&w.writer_url, "recovery", LEASE)
+                .await
+                .expect("the lease is free");
+            let (_, record) = Chain::recover(
+                G3,
+                parent,
+                RecordFormat::Two,
+                Vec::new(),
+                UtcMicros::new(T0 + 200_000_000),
+            )
+            .expect("a recovery record");
+            db.append(&[record]).await.expect("append");
+            drop(db);
+            tokio::time::sleep(PAST_LEASE).await;
+            let mut writer = w
+                .start_format_2_with("b2", signed_custody(regtest()))
+                .await
+                .expect("the recovered journal replays");
+            crossing(&mut writer, 13, T0 + 240_000_000).await;
+            writer
+                .outcome(UtcMicros::new(T0 + 240_000_200), TEST_CLOCK_ERROR_NS)
+                .await
+                .expect("O2 in the new generation");
+            writer
+        }
+    }
+}
+
 #[tokio::test]
 async fn replay_refuses_a_segment_confirmed_that_breaks_section_4() {
     type Forge = fn(&[Record]) -> (SegmentKey, Position);
-    let cases: [(&str, Forge); 8] = [
-        ("the next segment, as written", |r| {
-            let (_, _, _, c1) = confirmations(r)[0];
-            let head = r.last().expect("a record").position;
-            (SegmentKey::new(head.generation(), c1.seq() + 1), head)
-        }),
-        ("last in another generation", |r| {
-            let (_, _, _, c1) = confirmations(r)[0];
-            let head = r.last().expect("a record").position;
-            (
-                SegmentKey::new(head.generation(), c1.seq() + 1),
-                Position::new(G3, head.seq()),
-            )
-        }),
-        ("last before the key's first", |r| {
-            let (_, _, _, c1) = confirmations(r)[0];
-            let head = r.last().expect("a record").position;
-            (
-                SegmentKey::new(head.generation(), head.seq()),
-                Position::new(head.generation(), c1.seq() + 1),
-            )
-        }),
-        ("a range reaching the confirmation itself", |r| {
-            let (_, _, _, c1) = confirmations(r)[0];
-            let head = r.last().expect("a record").position;
-            (
-                SegmentKey::new(head.generation(), c1.seq() + 1),
-                Position::new(head.generation(), head.seq() + 1),
-            )
-        }),
-        ("a range holding no outcome", |r| {
-            let o2 = newest_outcome(r);
-            let head = r.last().expect("a record").position;
-            (SegmentKey::new(head.generation(), o2.seq() + 1), head)
-        }),
-        ("a range overlapping the previous confirmed segment", |r| {
-            let (key, _, _, _) = confirmations(r)[0];
-            let head = r.last().expect("a record").position;
-            (SegmentKey::new(head.generation(), key.first()), head)
-        }),
-        ("a range in the format-1 generation", |r| {
-            let first = r.first().expect("a record").position;
-            (SegmentKey::new(first.generation(), first.seq()), first)
-        }),
-        ("a second confirmation of the confirmed key", |r| {
-            let (key, last, _, _) = confirmations(r)[0];
-            (key, last)
-        }),
+    let cases: [(&str, Before, Forge, &str); 10] = [
+        (
+            "the next segment, as written",
+            Before::Confirmed,
+            |r| {
+                let at = r.last().expect("a record").position;
+                (
+                    SegmentKey::new(at.generation(), confirmations(r)[0].3.seq() + 1),
+                    at,
+                )
+            },
+            "",
+        ),
+        (
+            "last in another generation",
+            Before::Confirmed,
+            |r| {
+                let at = r.last().expect("a record").position;
+                (
+                    SegmentKey::new(at.generation(), confirmations(r)[0].3.seq() + 1),
+                    Position::new(G3, at.seq()),
+                )
+            },
+            "another generation than its segment's key",
+        ),
+        (
+            "last before the key's first",
+            Before::Confirmed,
+            |r| {
+                let at = r.last().expect("a record").position;
+                (
+                    SegmentKey::new(at.generation(), at.seq()),
+                    Position::new(at.generation(), confirmations(r)[0].3.seq() + 1),
+                )
+            },
+            "before its segment's first record",
+        ),
+        (
+            "a range reaching the confirmation itself",
+            Before::Confirmed,
+            |r| {
+                let at = r.last().expect("a record").position;
+                (
+                    SegmentKey::new(at.generation(), confirmations(r)[0].3.seq() + 1),
+                    Position::new(at.generation(), at.seq() + 1),
+                )
+            },
+            "reaches the confirmation itself",
+        ),
+        (
+            "a range holding no outcome",
+            Before::Confirmed,
+            |r| {
+                let at = r.last().expect("a record").position;
+                (
+                    SegmentKey::new(at.generation(), newest_outcome(r).seq() + 1),
+                    at,
+                )
+            },
+            "does not hold the oldest unconfirmed outcome",
+        ),
+        (
+            "a range overlapping the previous confirmed segment",
+            Before::Confirmed,
+            |r| {
+                let at = r.last().expect("a record").position;
+                (
+                    SegmentKey::new(at.generation(), confirmations(r)[0].0.first()),
+                    at,
+                )
+            },
+            "at or before the previous confirmation's last record",
+        ),
+        (
+            "a second confirmation of the confirmed key",
+            Before::Confirmed,
+            |r| {
+                let (key, last, _, _) = confirmations(r)[0];
+                (key, last)
+            },
+            "at or before the previous confirmation's last record",
+        ),
+        (
+            "a range starting in the format-1 generation",
+            Before::Unconfirmed,
+            |r| {
+                let at = r.last().expect("a record").position;
+                let first = r.first().expect("a record").position;
+                (SegmentKey::new(at.generation(), first.seq()), at)
+            },
+            "not of a record format 2 generation",
+        ),
+        (
+            "a range claiming one generation while holding the next",
+            Before::AcrossRecovery,
+            |r| {
+                let (_, _, _, confirmed) = confirmations(r)[0];
+                let at = r.last().expect("a record").position;
+                (
+                    SegmentKey::new(confirmed.generation(), confirmed.seq() + 1),
+                    Position::new(confirmed.generation(), at.seq()),
+                )
+            },
+            "records of another generation",
+        ),
+        (
+            "a confirmation where none is due",
+            Before::Unconfirmed,
+            |r| {
+                let at = r.last().expect("a record").position;
+                (SegmentKey::new(at.generation(), at.seq()), at)
+            },
+            "does not hold the oldest unconfirmed outcome",
+        ),
     ];
-    for (name, forge) in cases {
+    for (name, before, forge, reason) in cases {
         let w = world().await;
-        let writer = confirmed_then_settled(&w).await;
+        let writer = journal_before(&w, before).await;
         let records = writer.records().await.expect("records");
         let (segment, last) = forge(&records);
         drop(writer);
@@ -10239,13 +10365,16 @@ async fn replay_refuses_a_segment_confirmed_that_breaks_section_4() {
         .await;
         tokio::time::sleep(PAST_LEASE).await;
         let started = w.start_format_2_with("c", signed_custody(regtest())).await;
-        if name.ends_with("as written") {
+        if reason.is_empty() {
             started.unwrap_or_else(|e| panic!("{name}: taken: {e}"));
         } else {
             let Err(e) = started else {
                 panic!("{name}: replay takes it")
             };
-            assert!(e.is_replay(), "{name}: {e}");
+            assert!(
+                e.is_replay() && e.to_string().contains(reason),
+                "{name}: refused for its own reason: {e}"
+            );
         }
     }
 }
