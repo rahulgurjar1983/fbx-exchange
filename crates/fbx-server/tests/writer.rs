@@ -9857,3 +9857,38 @@ async fn a_restore_checks_baseline_and_fees_on_their_own_even_when_the_equation_
         }
     }
 }
+
+#[tokio::test]
+async fn a_writer_restored_from_encoding_4_holds_no_cut_and_reconciles_a_fresh_one() {
+    let w = world().await;
+    let mut writer = funded_writer(&w, 100_000).await;
+    let old = writer.cut(Asset::Btc).expect("a cut left outstanding");
+    let covers = writer
+        .snapshot(UtcMicros::new(NOW))
+        .await
+        .expect("an encoding-4 snapshot");
+    drop(writer);
+    tokio::time::sleep(PAST_LEASE).await;
+    let mut writer = w
+        .start_format_2_with("b", signed_custody(deposit_rails()))
+        .await
+        .expect("a restore");
+    assert_eq!(
+        writer.restored_from(),
+        Some(covers),
+        "restored from encoding 4"
+    );
+    no_cut(
+        "the cut from before the snapshot",
+        reconcile(&mut writer, Asset::Btc, old.at, reading(100_000, vec![])).await,
+    );
+    let fresh = writer.cut(Asset::Btc).expect("a fresh cut");
+    assert!(
+        fresh.at.seq() >= covers.seq(),
+        "the fresh cut is at or after the snapshot"
+    );
+    reconcile(&mut writer, Asset::Btc, fresh.at, reading(100_000, vec![]))
+        .await
+        .expect("a reconciliation of the fresh cut");
+    restarted(&w, writer).await;
+}
