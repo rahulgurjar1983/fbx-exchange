@@ -114,6 +114,14 @@ pub struct Writer {
 /// clock is not trusted (spec 1 Records 7).
 type Stamp = dyn FnMut() -> Option<(UtcMicros, u64)> + Send;
 
+/// How a start begins: from snapshots or from the launch, with format 2's custody terms, and
+/// with the clock its confirmations are stamped by.
+struct Begin {
+    use_snapshots: bool,
+    custody: Option<Custody>,
+    stamp: Option<Box<Stamp>>,
+}
+
 /// The most outcomes one [`Writer::published`] call returns.
 pub const PUBLISHED_PAGE: i64 = 100;
 
@@ -159,9 +167,11 @@ impl Writer {
             generation,
             now,
             clock_error_ns,
-            true,
-            None,
-            None,
+            Begin {
+                use_snapshots: true,
+                custody: None,
+                stamp: None,
+            },
         ))
         .await
     }
@@ -189,9 +199,11 @@ impl Writer {
             generation,
             now,
             clock_error_ns,
-            true,
-            Some(custody),
-            None,
+            Begin {
+                use_snapshots: true,
+                custody: Some(custody),
+                stamp: None,
+            },
         ))
         .await
     }
@@ -221,9 +233,11 @@ impl Writer {
             generation,
             now,
             clock_error_ns,
-            true,
-            Some(custody),
-            Some(Box::new(stamp)),
+            Begin {
+                use_snapshots: true,
+                custody: Some(custody),
+                stamp: Some(Box::new(stamp)),
+            },
         ))
         .await
     }
@@ -249,9 +263,11 @@ impl Writer {
             generation,
             now,
             clock_error_ns,
-            false,
-            None,
-            None,
+            Begin {
+                use_snapshots: false,
+                custody: None,
+                stamp: None,
+            },
         ))
         .await
     }
@@ -262,10 +278,13 @@ impl Writer {
         generation: Generation,
         now: UtcMicros,
         clock_error_ns: u64,
-        use_snapshots: bool,
-        custody: Option<Custody>,
-        stamp: Option<Box<Stamp>>,
+        options: Begin,
     ) -> Result<Self, WriterError> {
+        let Begin {
+            use_snapshots,
+            custody,
+            stamp,
+        } = options;
         db.renew().await?;
         let restored = if use_snapshots {
             Box::pin(snapshot::restore(&mut db, &store)).await?
