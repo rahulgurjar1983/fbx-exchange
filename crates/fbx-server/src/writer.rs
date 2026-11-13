@@ -599,13 +599,19 @@ impl Writer {
     /// keeps the confirmation pending; a failed commit stops the writer, and the next start
     /// confirms the segment.
     async fn confirm(&mut self, segment: Stopped) -> Result<(), WriterError> {
-        check(&mut self.db, Threshold::Unit).await?;
+        self.db.renew().await?;
         self.db.note(Op::ChronyRead);
+        let read = std::time::Instant::now();
         let Some((now, clock_error_ns)) = self.stamp.as_mut().and_then(|stamp| stamp()) else {
             return Err(WriterError::refused(
                 "the clock is not trusted, so the archived outcome waits for its confirmation",
             ));
         };
+        if read.elapsed() > fbx_budget::CHRONY_READ_BOUND {
+            return Err(WriterError::refused(
+                "the clock read outlasted its bound, so the confirmation waits for a fresh one",
+            ));
+        }
         self.stopped = true;
         let mut tx = Tx::new(self.chain.clone(), now);
         tx.push(
@@ -673,7 +679,7 @@ impl Writer {
         (self.book.confirmed.last, self.book.confirmed.unconfirmed)
     }
 
-    /// [`Writer::published`] with at most `limit` outcomes.
+    /// [`Writer::published`] with at most `limit` outcomes, from 1 to [`PUBLISHED_PAGE`].
     ///
     /// # Errors
     ///
@@ -683,6 +689,9 @@ impl Writer {
         after: (u64, u64),
         limit: i64,
     ) -> Result<Vec<Published>, WriterError> {
+        if !(1..=PUBLISHED_PAGE).contains(&limit) {
+            return Err(WriterError::input("a published page's size"));
+        }
         Ok(self.db.published_page(after, limit).await?)
     }
 

@@ -181,6 +181,10 @@ pub enum Threshold {
     /// Before every bucket call, every statement of the archive and the reconcile, and every
     /// other statement of the start: once a tenth has passed.
     Unit,
+    /// Before a confirmation's clock read: always, so the read and the commit after it fit
+    /// inside one fresh renewal and the commit lands within 2 s of its stamp (record format 2,
+    /// section 2).
+    Renewal,
 }
 
 /// How long after the last renewal a check of `kind` renews.
@@ -189,6 +193,7 @@ pub const fn threshold(kind: Threshold, lease: Duration) -> Duration {
     match kind {
         Threshold::Commit => div(lease, 3),
         Threshold::Unit => div(lease, 10),
+        Threshold::Renewal => Duration::ZERO,
     }
 }
 
@@ -250,6 +255,7 @@ const UNIT: Step = step(Threshold::Unit, Op::Statement);
 const GET: Step = step(Threshold::Unit, Op::BucketGet);
 const PUT: Step = step(Threshold::Unit, Op::BucketPut);
 const TRUST: Step = step(Threshold::Unit, Op::ChronyRead);
+const STAMP: Step = step(Threshold::Renewal, Op::ChronyRead);
 const DECODE: Step = step(Threshold::Unit, Op::Decode);
 const REPLAY: Step = step(Threshold::Unit, Op::ReplayChunk);
 
@@ -266,7 +272,7 @@ const REPLAY: Step = step(Threshold::Unit, Op::ReplayChunk);
 pub const PATHS: &[Path] = &[
     Path {
         name: "request",
-        steps: &[COMMIT, CHRONY, UNIT, PUT, TRUST, COMMIT],
+        steps: &[COMMIT, CHRONY, UNIT, PUT, STAMP, COMMIT],
     },
     Path {
         name: "seal",
@@ -282,7 +288,7 @@ pub const PATHS: &[Path] = &[
     },
     Path {
         name: "archive",
-        steps: &[UNIT, PUT, TRUST, COMMIT],
+        steps: &[UNIT, PUT, STAMP, COMMIT],
     },
     Path {
         name: "reconcile",
@@ -291,7 +297,7 @@ pub const PATHS: &[Path] = &[
     Path {
         name: "start",
         steps: &[
-            UNIT, GET, DECODE, REPLAY, COMMIT, TRUST, UNIT, TRUST, COMMIT,
+            UNIT, GET, DECODE, REPLAY, COMMIT, TRUST, UNIT, STAMP, COMMIT,
         ],
     },
 ];

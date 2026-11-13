@@ -471,8 +471,9 @@ fn outcome_again(book: &mut Book, tx: &mut Tx, event: &CustodyEvent) -> Result<(
 /// Checks a `segment_confirmed` at `at` against section 4's rules before replay writes it again,
 /// and moves `confirmed` on: the range is of one record format 2 generation on the active
 /// chain, after the previous confirmed segment and before the confirmation itself, and holds the
-/// oldest unconfirmed outcome. Three bounded reads, each paced: the range's first record, a count
-/// of records of another generation in it, and the next unconfirmed outcome below `at`.
+/// oldest unconfirmed outcome. Three bounded reads, each paced: the range's first record, its
+/// last (a generation is one unbroken run of sequence numbers, so both ends being the key's
+/// generation makes every record between them its), and the next unconfirmed outcome below `at`.
 async fn confirm_again(
     book: &mut Book,
     chain: &Chain,
@@ -530,11 +531,8 @@ async fn confirm_again(
     let db = pace
         .journal()
         .ok_or_else(|| refuse("no journal to check its range against"))?;
-    if db
-        .others_in_range(segment.first(), last.seq(), segment.generation())
-        .await?
-        != 0
-    {
+    let end = db.record_at(last.seq()).await?;
+    if end.is_none_or(|e| e.position.generation() != segment.generation()) {
         return Err(refuse("its range holds records of another generation"));
     }
     pace.pace(Op::Statement).await?;
