@@ -97,6 +97,9 @@ pub(crate) fn parts(v: &Value) -> Result<(Checkpoint, Book), String> {
     let mut book = encoding3::book_from_bytes(&book_bytes(get(v, "book"))?, EngineConfig::spec1())?;
     let ledgers = Ledgers::from_encoding_4(v, &book.engine)?;
     book.engine.set_config(ledgers.config());
+    for account in ledgers.debtors() {
+        book.engine.set_frozen(account, true);
+    }
     book.ledgers = Some(ledgers);
     book.open_version =
         u32::try_from(number(get(v, "rule_version"))).map_err(|_e| "a rule version")?;
