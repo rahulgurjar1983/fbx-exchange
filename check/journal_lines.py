@@ -153,7 +153,7 @@ def ledger_id(role, asset):
     return "ff" + role + asset.encode().hex().rjust(28, "0")
 
 
-LEDGERS = {ledger_id(role, a): (role, a) for role in ("01", "02") for a in ASSET_IDS}
+LEDGERS = {ledger_id(role, a): (role, a) for role in ("01", "02", "03") for a in ASSET_IDS}
 
 
 def network_of(rail):
@@ -469,7 +469,7 @@ class Replay:
 
     def total(self, asset):
         user = sum(sum(v) for (acct, a), v in self.bal.items() if a == asset and acct not in LEDGERS)
-        ledgers = sum(v[0] for (acct, a), v in self.bal.items() if a == asset and acct in LEDGERS)
+        ledgers = sum(v[0] for (acct, a), v in self.bal.items() if a == asset and LEDGERS.get(acct, ("",))[0] in ("01", "02"))
         return user + ledgers + self.fees[asset]
 
     def finish(self, checks, seq):
@@ -512,9 +512,17 @@ class Replay:
     def balance(self, checks, record):
         body, account = record["body"], record["account"]
         key = (account, body["asset"])
+        order = (account in LEDGERS, account, body["asset"])
+        checks["a balance block is by user accounts, then ledger accounts, each rising, then asset (section 3)"] = self.last_key is None or order > self.last_key
+        self.last_key = order
+        if LEDGERS.get(account, ("",))[0] == "03":
+            checks["a fee-ledger balance is in an outcome's block (section 3, amended 2026-11-14)"] = self.cause == "outcome"
+            checks["a fee-ledger balance is USDT, not negative, with held and reserved 0 and no book (section 3)"] = (
+                body["asset"] == "USDT" and signed_value(body["available"]) >= 0 and body["held"] == "0" and body["reserved"] == "0" and body["book"] is None
+            )
+            self.bal[key] = [signed_value(body["available"]), 0, 0]
+            return
         checks["a format-2 balance record is caused by the record before it, and moves what that record moves (section 4, money moves)"] = key in self.pending
-        checks["a balance block is by account, then asset, rising (section 3)"] = self.last_key is None or key > self.last_key
-        self.last_key = key
         if self.cause in CUSTODY_KINDS or self.cause == "faucet_credit":
             checks["a custody record's balance block names no book (section 3)"] = body["book"] is None
         else:
@@ -1122,7 +1130,7 @@ class Journal:
 
 def upgrade_checks(j, record, body, fmt):
     checks = {}
-    fields = isinstance(body, dict) and set(body) == {"assets", "from_format", "limits", "markets", "operators", "parent_gen", "parent_hash", "parent_seq", "rails", "rule_version"}
+    fields = isinstance(body, dict) and set(body) == {"assets", "baseline", "fees", "from_format", "limits", "markets", "operators", "parent_gen", "parent_hash", "parent_seq", "rails", "rule_version"}
     checks["format_upgrade has exactly its fields (record format 2, section 4)"] = fields
     if not fields:
         return checks
@@ -1144,6 +1152,16 @@ def upgrade_checks(j, record, body, fmt):
         j.replay.limits = limits_of(body["limits"])
     if markets_check(checks, body["markets"]):
         j.replay.markets_next = body["markets"]
+    gas = {"ETH", "TRX"}
+    grammar = all(
+        isinstance(body[m], dict) and sorted(body[m]) == ASSET_IDS and all(is_decimal(body[m][a]) for a in ASSET_IDS)
+        and all(body[m][a] == "0" for a in (gas if m == "baseline" else gas | {"BTC"}))
+        for m in ("baseline", "fees")
+    )
+    checks["format_upgrade's baseline and fees hold the four assets, as section 4's amounts, gas assets 0 and fees only USDT (section 4, amended 2026-11-14)"] = grammar
+    if grammar:
+        checks["format_upgrade's baseline is U + F of each asset at its parent (section 4)"] = all(int(body["baseline"][a]) == j.replay.base[a] for a in ASSET_IDS)
+        checks["format_upgrade's fees is F of each asset at its parent (section 3)"] = all(int(body["fees"][a]) == j.replay.fees[a] for a in ASSET_IDS)
     return checks
 
 
