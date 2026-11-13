@@ -2,6 +2,7 @@ import copy
 import datetime
 import hashlib
 import json
+import ipaddress
 import re
 import sys
 from pathlib import Path
@@ -52,7 +53,8 @@ CUSTODY_KINDS = {
     "withdrawal_paid_twice", "withdrawal_paid_twice_reversed", "withdrawal_failed", "withdrawal_failure_reversed",
     "house_adjusted", "limits_changed", "custody_cursor", "reconciliation", "segment_confirmed",
 }
-NO_BOOK = {"launch", "clock_sample", "region_loss_recovery", "account_opened", "faucet_credit", "cancel_all", "rotation", "snapshot"} | CUSTODY_KINDS
+KEY_KINDS = {"key_created", "key_scopes_changed", "key_revoked"}
+NO_BOOK = KEY_KINDS | {"launch", "clock_sample", "region_loss_recovery", "account_opened", "faucet_credit", "cancel_all", "rotation", "snapshot"} | CUSTODY_KINDS
 LISTING = {
     "base": "BTC",
     "book": "BTC-USDT",
@@ -421,6 +423,8 @@ class Replay:
     def __init__(self):
         self.bal = {}
         self.users_1 = set()
+        self.production_keys = {}
+        self.creation_ops = set()
         self.inflow = {a: 0 for a in ASSET_IDS}
         self.outflow = {a: 0 for a in ASSET_IDS}
         self.adjusted = {a: 0 for a in ASSET_IDS}
@@ -1072,6 +1076,51 @@ def custody_checks(j, record, gen):
 LEDGER_KINDS = HOUSE_ACCOUNT | {"deposit_suspense", "deposit_removed", "balance"}
 
 
+def key_checks(record, replay, fmt):
+    kind, body, account = record["kind"], record["body"], record["account"]
+    checks = {f"{kind} exists only in format 2": fmt == 2}
+    fields = {"key_id"} | ({"permissions", "ip_ranges"} if kind != "key_revoked" else set()) | ({"operation_id"} if kind == "key_created" else set())
+    checks[f"{kind} has exactly its fields"] = set(body) == fields
+    if set(body) != fields:
+        return checks
+    def hex_id(v):
+        return isinstance(v, str) and re.fullmatch(r"[0-9a-f]{32}", v) is not None
+    checks["a key record names a user account"] = hex_id(account) and account not in LEDGERS
+    for field in fields:
+        v = body[field]
+        if field in ("key_id", "operation_id"):
+            valid = hex_id(v)
+        elif field == "permissions":
+            valid = isinstance(v, list) and all(isinstance(x, str) for x in v) and v in (["read"], ["read", "trade"], ["read", "withdraw"], ["read", "trade", "withdraw"])
+        else:
+            valid = isinstance(v, list) and all(isinstance(x, str) for x in v)
+            if valid:
+                try:
+                    valid = all(str(ipaddress.ip_network(x, strict=True)) == x for x in v) and v == sorted(set(v))
+                except ValueError:
+                    valid = False
+        checks[f"{kind}.{field} has its type and grammar"] = valid
+    if not all(checks.values()):
+        return checks
+    if kind != "key_revoked":
+        checks["withdraw permission requires an IP range"] = "withdraw" not in body["permissions"] or bool(body["ip_ranges"])
+    key = body["key_id"]
+    prior = replay.production_keys.get(key)
+    if kind == "key_created":
+        op = (account, body["operation_id"])
+        checks["a key id is created once"] = prior is None
+        checks["a creation operation id is used once per account; reuse conflicts"] = op not in replay.creation_ops
+        if all(checks.values()):
+            replay.creation_ops.add(op)
+            replay.production_keys[key] = (account, body["permissions"], body["ip_ranges"], "created")
+    else:
+        checks["a key change names an existing key owned by the account"] = prior is not None and prior[0] == account
+        checks["a revoked key cannot change scopes or be revoked again"] = prior is not None and prior[3] == "created"
+        if all(checks.values()):
+            replay.production_keys[key] = (account, body.get("permissions", prior[1]), body.get("ip_ranges", prior[2]), "revoked" if kind == "key_revoked" else "created")
+    return checks
+
+
 def account_opened_checks(record, fmt):
     account = record["account"]
     return {
@@ -1269,6 +1318,8 @@ def journal_checks(j, record, item):
         checks.update(more)
         if fmt == 2 and replayable:
             r.balance(checks, record)
+    if kind in KEY_KINDS:
+        checks.update(key_checks(record, r, fmt))
     if kind in CUSTODY_KINDS:
         checks[f"{kind} exists only in format 2"] = fmt == 2
         if kind != "format_upgrade" and fmt == 2:

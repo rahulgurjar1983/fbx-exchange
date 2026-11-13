@@ -1,5 +1,6 @@
 import hashlib
 import json
+import ipaddress
 import re
 import sys
 from pathlib import Path
@@ -682,6 +683,28 @@ def confirmed(v):
     return cmap(v, [("last", lambda p: null_or(p, position)), ("unconfirmed", lambda p: null_or(p, position))], "confirmed")
 
 
+def keys(v):
+    def permissions(p):
+        need(p in (["read"], ["read", "trade"], ["read", "withdraw"], ["read", "trade", "withdraw"]), "key permissions")
+        return array(p, text)
+    def ranges(r):
+        need(isinstance(r, list) and all(isinstance(x, str) for x in r), "key IP ranges")
+        try:
+            need(r == sorted(set(r)) and all(str(ipaddress.ip_network(x, strict=True)) == x for x in r), "canonical key IP ranges")
+        except ValueError:
+            raise Refused("canonical key IP ranges")
+        return array(r, text)
+    def entry(e):
+        out = cmap(e, [("account", account), ("permissions", permissions), ("ip_ranges", ranges), ("state", lambda x: text(x, ["created", "revoked"]))], "key")
+        need("withdraw" not in e["permissions"] or bool(e["ip_ranges"]), "withdraw permission requires an IP range")
+        return out
+    def operations(ops):
+        need(isinstance(ops, list) and all(isinstance(x, list) and len(x) == 2 for x in ops), "creation operations")
+        need(ops == sorted(ops) and all(ops[i] != ops[i-1] for i in range(1, len(ops))), "creation operations sorted and unique")
+        return array(ops, lambda x: head(4, 2) + account(x[0]) + hexbytes(x[1], 16, "operation id"))
+    return cmap(v, [("entries", lambda x: pairs(x, [lambda k: hexbytes(k, 16, "key id")], entry, "keys")), ("creation_operations", operations)], "keys")
+
+
 def snapshot(v):
     return cmap(
         v,
@@ -700,6 +723,7 @@ def snapshot(v):
             ("terms", terms),
             ("book", book),
             ("custody", custody),
+            ("keys", keys),
             ("confirmed", confirmed),
         ],
         "snapshot",

@@ -382,6 +382,15 @@ def dump(directory):
     return 0
 
 
+PLANTS.update({
+    "key unknown permission": (lambda s: s["keys"]["entries"][0][1].update(permissions=["read", "write"]), "key permissions"),
+    "withdraw without range": (lambda s: s["keys"]["entries"][0][1].update(ip_ranges=[]), "withdraw permission requires an IP range"),
+    "key noncanonical range": (lambda s: s["keys"]["entries"][0][1].update(ip_ranges=["192.0.2.1/24"]), "canonical key IP ranges"),
+    "key bad state": (lambda s: s["keys"]["entries"][0][1].update(state="active"), "not one of"),
+    "duplicate creation operation": (lambda s: s["keys"]["creation_operations"].append(s["keys"]["creation_operations"][-1]), "creation operations sorted and unique"),
+})
+TAKEN["empty keys"] = lambda s: s.update(keys={"entries": [], "creation_operations": []})
+
 def main():
     if len(sys.argv) == 3 and sys.argv[1] == "--dump":
         return dump(sys.argv[2])
