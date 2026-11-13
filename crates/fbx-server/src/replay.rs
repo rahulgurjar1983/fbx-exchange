@@ -4,7 +4,9 @@ use fbx_budget::{Op, REPLAY_CHUNK, Threshold};
 use fbx_core::engine::{Fills, Place, QueuedRequest};
 use fbx_core::{AccountId, OrderId, Price};
 use fbx_io::JournalDb;
-use fbx_journal::{Body, Chain, CustodyEvent, Generation, Record, RecordedOutcome};
+use fbx_journal::{
+    Body, Chain, CustodyEvent, Generation, Record, RecordFormat, RecordedOutcome, SNAPSHOT_FORMAT_2,
+};
 
 use crate::book::{Book, Tx};
 use crate::error::WriterError;
@@ -131,7 +133,8 @@ pub(crate) async fn replay_after(
             pace.pace(Op::ReplayChunk).await?;
             in_chunk = 0;
         }
-        if matches!(r.body, Body::Snapshot { format, .. } if format == snapshot::FORMAT) {
+        if matches!(r.body, Body::Snapshot { format, .. } if format == snapshot::FORMAT || format == SNAPSHOT_FORMAT_2)
+        {
             pace.pace(Op::Decode).await?;
             in_chunk = REPLAY_CHUNK;
         }
@@ -464,6 +467,16 @@ fn again(book: &mut Book, chain: &Chain, r: &Record, rest: &[Record]) -> Result<
         Body::RegionLossRecovery { .. } | Body::FormatUpgrade { .. } => {
             tx = start_again(book, chain, r)?;
         }
+        Body::Snapshot { format, .. }
+            if chain.format() == RecordFormat::Two && *format != SNAPSHOT_FORMAT_2 =>
+        {
+            return Err(WriterError::replay(
+                r.position,
+                format!(
+                    "a snapshot record of encoding {format} inside a record format 2 generation"
+                ),
+            ));
+        }
         Body::Snapshot { covers, format, .. } if (1..snapshot::FORMAT).contains(format) => {
             if *covers != chain.head().position {
                 return Err(WriterError::replay(
@@ -471,25 +484,28 @@ fn again(book: &mut Book, chain: &Chain, r: &Record, rest: &[Record]) -> Result<
                     "a snapshot record that does not follow the record it covers",
                 ));
             }
-            book.sums = Some(BTreeMap::new());
+            book.snapshotted();
             tx.push(None, r.body.clone())?;
         }
         Body::Snapshot { format, .. } => {
-            if *format != snapshot::FORMAT {
-                return Err(WriterError::replay(
-                    r.position,
-                    format!("no encoder for snapshot format {format}"),
-                ));
-            }
             let head = chain.head();
-            let digest = snapshot::digest(&snapshot::encode(head, book)?);
-            book.sums = Some(BTreeMap::new());
+            let bytes = match *format {
+                snapshot::FORMAT => snapshot::encode(head, book)?,
+                SNAPSHOT_FORMAT_2 => snapshot::encode_4(head, book)?,
+                other => {
+                    return Err(WriterError::replay(
+                        r.position,
+                        format!("no encoder for snapshot format {other}"),
+                    ));
+                }
+            };
+            book.snapshotted();
             tx.push(
                 None,
                 Body::Snapshot {
                     covers: head.position,
-                    digest,
-                    format: snapshot::FORMAT,
+                    digest: snapshot::digest(&bytes),
+                    format: *format,
                 },
             )?;
         }

@@ -131,6 +131,12 @@ CARRIED = {
 
 PLANTS = {
     "a dead credit of our asset past 2^126": (dead_credit_past_2_126, "at most 2^126"),
+    "two daily entries of 2^126 on one day, whose sum passes 2^127": (
+        lambda s: custody(s).update(daily=[[A, "BTC", {"day": 20397, "amount": 2**126}], [B, "BTC", {"day": 20397, "amount": 2**126}], custody(s)["daily"][1]]),
+        "and its sum 170141183460469231731687303715884105728",
+    ),
+    "a signed ledger entry of [true, false], which Python reads as negative zero": (lambda s: custody(s)["ledgers"][0].__setitem__(1, [True, False]), "ledgers: negative zero"),
+    "a hold of 2^200": (lambda s: custody(s)["held"][0].__setitem__(2, 2**200), "held: 1606938044258990275541962092341162602522202993782792835301376 is above 2^126"),
     "a gross flow below the baseline, deposits and adjustments it covers": (lambda s: custody(s)["flow"][0].__setitem__(1, 1), "flow"),
     "a gross flow above 2^126": (lambda s: custody(s)["flow"][0].__setitem__(1, 2**126 + 1), "flow"),
     "format 3": (lambda s: s.update(format=3), "format"),
@@ -347,7 +353,35 @@ def run(state, out):
     return subprocess.run([sys.executable, "-I", str(ENCODER), f.name, str(out)], capture_output=True, text=True)
 
 
+def dump(directory):
+    """Writes every case to `directory/cases.json` for the Rust decoder's test: each state with
+    `taken`, the fragment its refusal must name (or null), and, for a taken state, the oracle's
+    bytes in hex."""
+    cases = []
+    with tempfile.TemporaryDirectory() as work:
+        out = Path(work) / "out.hex"
+        named = {name: (plant, None) for name, plant in CARRIED.items()}
+        named.update(PLANTS)
+        for name, (plant, fragment) in named.items():
+            state = copy.deepcopy(STATE)
+            plant(state)
+            cases.append({"name": name, "state": state, "taken": False, "fragment": fragment, "hex": None})
+        for name, change in [("the fixed state", lambda s: None), *TAKEN.items()]:
+            state = copy.deepcopy(STATE)
+            change(state)
+            r = run(state, out)
+            if r.returncode != 0:
+                print(f"FAIL: the encoder refused {name}: {r.stdout.strip()}")
+                return 1
+            cases.append({"name": name, "state": state, "taken": True, "fragment": None, "hex": out.read_text().splitlines()[0]})
+    (Path(directory) / "cases.json").write_text(json.dumps(cases))
+    print(f"PASS: {len(cases)} cases written to {directory}/cases.json")
+    return 0
+
+
 def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "--dump":
+        return dump(sys.argv[2])
     failures = amount_bytes_problems()
     with tempfile.TemporaryDirectory() as work:
         out = Path(work) / "out.hex"

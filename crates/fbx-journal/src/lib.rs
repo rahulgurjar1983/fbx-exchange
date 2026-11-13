@@ -25,7 +25,9 @@ pub use custody_kinds::{
 };
 pub use error::{CommitError, JournalError};
 pub use hash::{Checkpoint, RecordHash};
-pub use kinds::{Asset, BOOK, Credit, RecordedOutcome, SNAPSHOT_FORMATS, reject_name};
+pub use kinds::{
+    Asset, BOOK, Credit, RecordedOutcome, SNAPSHOT_FORMAT_2, SNAPSHOT_FORMATS, reject_name,
+};
 pub use position::{Generation, Position, UtcMicros};
 pub use record::{
     Body, MAX_JSON_INT, RECORD_FORMAT, RULE_VERSION_2, Record, RecordFormat, SkipReason,

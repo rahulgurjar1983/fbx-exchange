@@ -5,6 +5,7 @@ use sha2::{Digest, Sha256};
 
 use crate::book::Book;
 use crate::encoding3;
+use crate::encoding4;
 use crate::error::WriterError;
 use crate::replay::{Lease, replay_after};
 
@@ -13,6 +14,12 @@ pub const FORMAT: u32 = encoding3::FORMAT;
 
 pub(crate) fn encode(head: Checkpoint, book: &Book) -> Result<Vec<u8>, WriterError> {
     encoding3::encode(head, book)
+}
+
+/// Encodes a record format 2 writer's state in encoding 4 (record format 2, section 6).
+pub(crate) fn encode_4(head: Checkpoint, book: &Book) -> Result<Vec<u8>, WriterError> {
+    let state = encoding4::state(head, book).map_err(WriterError::unexpected)?;
+    encoding4::encode_state(&state).map_err(WriterError::unexpected)
 }
 
 /// The SHA-256 a snapshot record names its bytes by.
@@ -108,7 +115,10 @@ async fn load(
         return Ok(Err("its position is not in the journal".to_owned()));
     };
     let hash = first.hash()?;
-    let (head, book) = object.into_parts();
+    let (head, book) = match object.into_parts() {
+        Ok(parts) => parts,
+        Err(why) => return Ok(Err(why)),
+    };
     if let Err(why) = placed(head, covers, hash) {
         return Ok(Err(why));
     }
@@ -170,6 +180,11 @@ pub(crate) async fn check(
                     found.push((covers, why));
                 }
             }
+            Some(bytes) if format == encoding4::FORMAT => {
+                if let Err(why) = encoding4::decode(&bytes) {
+                    found.push((covers, why));
+                }
+            }
             Some(_) => {}
         }
     }
@@ -216,7 +231,7 @@ mod tests {
         let state: serde_json::Value = serde_json::from_str(STATE).expect("the state parses");
         let object: Object =
             serde_json::from_value(state).expect("the state is an encoding-3 object");
-        let (head, book) = object.into_parts();
+        let (head, book) = object.into_parts().expect("the parts");
         let encoded = encode(head, &book).expect("encodes");
         assert_eq!(hex(&encoded), hex(&bytes));
         assert_eq!(hex(&digest(&encoded)), sha);
@@ -320,9 +335,32 @@ mod tests {
     }
 
     #[test]
+    fn an_encoding_3_amount_past_2_64_is_refused_by_its_range() {
+        let past = ciborium::Value::Tag(
+            2,
+            Box::new(ciborium::Value::Bytes(vec![1, 0, 0, 0, 0, 0, 0, 0, 0])),
+        );
+        let funds = refused(|v| {
+            let accounts = field(field(field(v, "book"), "engine"), "accounts");
+            let ciborium::Value::Array(entry) = item(accounts, 0) else {
+                panic!("an account pair")
+            };
+            *field(field(&mut entry[1], "funds"), "usdt_available") = past.clone();
+        });
+        assert!(funds.contains("over 2^64 - 1"), "{funds}");
+        let fee = refused(|v| {
+            *field(field(field(v, "book"), "engine"), "fee_account") = past.clone();
+        });
+        assert!(fee.contains("over 2^64 - 1"), "{fee}");
+    }
+
+    #[test]
     fn an_object_fits_only_the_record_whose_position_and_hash_it_names() {
         let (bytes, _) = published();
-        let (head, _) = decode(&bytes).expect("decodes").into_parts();
+        let (head, _) = decode(&bytes)
+            .expect("decodes")
+            .into_parts()
+            .expect("the parts");
         placed(head, head.position, head.hash).expect("the record it covers");
         let lines: Vec<serde_json::Value> =
             serde_json::from_str(include_str!("../../fbx-journal/tests/record_lines.json"))

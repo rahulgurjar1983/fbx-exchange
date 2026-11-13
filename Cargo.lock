@@ -1116,6 +1116,7 @@ dependencies = [
  "fbx-io",
  "fbx-journal",
  "fbx-test-db",
+ "num-bigint",
  "rand 0.9.5",
  "serde",
  "serde_json",

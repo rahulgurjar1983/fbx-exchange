@@ -1,0 +1,2561 @@
+//! Snapshot encoding 4 (record format 2, section 6; the schema is `check/snapshot_encoding_4.md`):
+//! the writer's whole state, record format 2's custody state included, as one CBOR object.
+//!
+//! The encoder works on a [`Value`] tree in the schema's JSON form, function for function as
+//! `check/snapshot_encoding_4.py` does, so the two make the same bytes and refuse the same states
+//! for the same reasons. The decoder reads CBOR back into that tree, encodes it again and refuses
+//! bytes that are not exactly what it reads.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+
+use num_bigint::{BigInt, Sign};
+
+pub(crate) mod build;
+mod state;
+#[cfg(test)]
+mod tests;
+
+pub(crate) use state::state;
+
+/// The encoding's number in `snapshot.format`.
+pub(crate) const FORMAT: u32 = 4;
+
+const MAX53: i128 = (1 << 53) - 1;
+const MAX64: i128 = 18_446_744_073_709_551_615;
+const AMOUNT: i128 = 1 << 126;
+
+const SIDE: &[&str] = &["buy", "sell"];
+const TIF: &[&str] = &["gtc", "ioc"];
+const REJECT: &[&str] = &[
+    "no_reference",
+    "collar",
+    "too_large",
+    "zero_size",
+    "funds",
+    "self_trade",
+    "too_many_open",
+    "unknown_account",
+    "account_exists",
+    "unknown_order",
+    "already_filled",
+    "already_cancelled",
+    "already_expired",
+    "changed_by_fill",
+    "faucet_used",
+    "outcome_pending",
+    "frozen",
+];
+const GONE: &[&str] = &["filled", "cancelled", "expired"];
+const HELD: &[&str] = &["BTC", "USDT"];
+const ASSET_IDS: &[&str] = &["BTC", "ETH", "TRX", "USDT"];
+const SCALES: &[i128] = &[8, 18, 6, 6];
+const USER_ASSETS: &[&str] = &["BTC", "USDT"];
+const RAILS: &[&str] = &[
+    "BTC/bitcoin-regtest",
+    "BTC/bitcoin-testnet4",
+    "ETH/ethereum-anvil",
+    "ETH/ethereum-sepolia",
+    "TRX/tron-nile",
+    "TRX/tron-tre",
+    "USDT/ethereum-anvil",
+    "USDT/ethereum-sepolia",
+    "USDT/tron-nile",
+    "USDT/tron-tre",
+];
+const DISPOSITION: &[&str] = &["credited", "suspense", "house", "foreign", "quarantined"];
+const STATES: &[&str] = &[
+    "requested",
+    "cancelled",
+    "sending",
+    "in_flight",
+    "completed",
+    "failed",
+];
+const ATTEMPT_KIND: &[&str] = &["send", "bump", "cancel"];
+const RESULT: &[&str] = &["broadcast", "refused", "unknown"];
+const FEED: &[&str] = &["deposits"];
+
+/// A value of the schema's JSON form: what `check/snapshot_encoding_4_state.json` holds. Byte
+/// strings are lower-case hex text, as there; a map's keys are unordered, since the encoder writes
+/// them in the schema's order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Value {
+    Null,
+    Bool(bool),
+    Int(i128),
+    Text(String),
+    Array(Vec<Value>),
+    Map(BTreeMap<String, Value>),
+    /// A number no field takes: past `i128`, or not an integer.
+    Other(String),
+}
+
+type Enc = Result<Vec<u8>, String>;
+
+fn need(cond: bool, what: impl FnOnce() -> String) -> Result<(), String> {
+    if cond { Ok(()) } else { Err(what()) }
+}
+
+/// Python's `repr` of the value, for the messages the oracle writes.
+fn repr(v: &Value) -> String {
+    match v {
+        Value::Null => "None".to_owned(),
+        Value::Bool(true) => "True".to_owned(),
+        Value::Bool(false) => "False".to_owned(),
+        Value::Int(n) => n.to_string(),
+        Value::Other(s) => s.clone(),
+        Value::Text(s) => quoted(s),
+        Value::Array(items) => format!(
+            "[{}]",
+            items.iter().map(repr).collect::<Vec<_>>().join(", ")
+        ),
+        Value::Map(map) => format!(
+            "{{{}}}",
+            map.iter()
+                .map(|(k, v)| format!("{}: {}", quoted(k), repr(v)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+fn quoted(s: &str) -> String {
+    if s.contains('\'') && !s.contains('"') {
+        format!("\"{s}\"")
+    } else {
+        format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"))
+    }
+}
+
+fn names(list: &[&str]) -> String {
+    format!(
+        "[{}]",
+        list.iter()
+            .map(|s| quoted(s))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
+fn head(major: u8, n: u128) -> Enc {
+    let top = major << 5;
+    let mut out = Vec::new();
+    if n < 24 {
+        out.push(top | u8::try_from(n).map_err(|e| e.to_string())?);
+        return Ok(out);
+    }
+    for (extra, bits, from) in [
+        (24_u8, 8_u32, 15_usize),
+        (25, 16, 14),
+        (26, 32, 12),
+        (27, 64, 8),
+    ] {
+        if n.checked_shr(bits) == Some(0) {
+            out.push(top | extra);
+            out.extend_from_slice(n.to_be_bytes().get(from..).unwrap_or_default());
+            return Ok(out);
+        }
+    }
+    Err(format!("{n} does not fit a CBOR head"))
+}
+
+fn len_head(major: u8, n: usize) -> Enc {
+    head(major, u128::try_from(n).map_err(|e| e.to_string())?)
+}
+
+fn int(v: &Value) -> Option<i128> {
+    match v {
+        Value::Int(n) => Some(*n),
+        _ => None,
+    }
+}
+
+fn uint(v: &Value, low: i128, high: i128, what: &str) -> Enc {
+    match int(v) {
+        Some(n) if low <= n && n <= high => head(0, n.unsigned_abs()),
+        _ => Err(format!(
+            "{what}: {} is not an integer from {low} to {high}",
+            repr(v)
+        )),
+    }
+}
+
+fn plain(v: &Value) -> Enc {
+    uint(v, 0, MAX64, "uint")
+}
+
+fn text_of(v: &Value, allowed: Option<&[&str]>, what: &str) -> Enc {
+    let Value::Text(s) = v else {
+        return Err(format!("{what}: {} is not ASCII text", repr(v)));
+    };
+    need(s.is_ascii(), || {
+        format!("{what}: {} is not ASCII text", repr(v))
+    })?;
+    if let Some(allowed) = allowed {
+        need(allowed.contains(&s.as_str()), || {
+            format!("{what}: {} is not one of {}", repr(v), names(allowed))
+        })?;
+    }
+    let mut out = len_head(3, s.len())?;
+    out.extend_from_slice(s.as_bytes());
+    Ok(out)
+}
+
+fn text(v: &Value) -> Enc {
+    text_of(v, None, "text")
+}
+
+fn is_hex(s: &str) -> bool {
+    s.bytes()
+        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+
+fn unhex(s: &str) -> Vec<u8> {
+    s.as_bytes()
+        .chunks(2)
+        .filter_map(|p| {
+            std::str::from_utf8(p)
+                .ok()
+                .and_then(|p| u8::from_str_radix(p, 16).ok())
+        })
+        .collect()
+}
+
+fn hexbytes(v: &Value, n: usize, what: &str) -> Enc {
+    match v {
+        Value::Text(s) if s.len() == n.saturating_mul(2) && is_hex(s) => {
+            let mut out = len_head(2, n)?;
+            out.extend(unhex(s));
+            Ok(out)
+        }
+        _ => Err(format!(
+            "{what}: {} is not {} lower-case hex",
+            repr(v),
+            n.saturating_mul(2)
+        )),
+    }
+}
+
+fn boolean(v: &Value, what: &str) -> Enc {
+    match v {
+        Value::Bool(true) => Ok(vec![0xf5]),
+        Value::Bool(false) => Ok(vec![0xf4]),
+        _ => Err(format!("{what}: {} is not a bool", repr(v))),
+    }
+}
+
+fn null_or(v: &Value, enc: impl FnOnce(&Value) -> Enc) -> Enc {
+    if *v == Value::Null {
+        Ok(vec![0xf6])
+    } else {
+        enc(v)
+    }
+}
+
+fn items(v: &Value) -> Option<&Vec<Value>> {
+    match v {
+        Value::Array(items) => Some(items),
+        _ => None,
+    }
+}
+
+fn array(v: &Value, mut enc: impl FnMut(&Value) -> Enc) -> Enc {
+    let list = items(v).ok_or_else(|| format!("{} is not an array", repr(v)))?;
+    let mut out = len_head(4, list.len())?;
+    for item in list {
+        out.extend(enc(item)?);
+    }
+    Ok(out)
+}
+
+type Field<'a> = (&'a str, &'a dyn Fn(&Value) -> Enc);
+
+fn cmap(v: &Value, fields: &[Field<'_>], what: &str) -> Enc {
+    let Value::Map(map) = v else {
+        return Err(format!("{what}: {} is not a map", repr(v)));
+    };
+    let want: Vec<&str> = fields.iter().map(|(k, _)| *k).collect();
+    let have: BTreeSet<&str> = map.keys().map(String::as_str).collect();
+    need(have == want.iter().copied().collect(), || {
+        format!(
+            "{what}: keys {} are not {}",
+            names(&have.iter().copied().collect::<Vec<_>>()),
+            names(&want)
+        )
+    })?;
+    let mut out = len_head(5, fields.len())?;
+    for (k, enc) in fields {
+        out.extend(text(&Value::Text((*k).to_owned()))?);
+        out.extend(enc(map.get(*k).unwrap_or(&Value::Null))?);
+    }
+    Ok(out)
+}
+
+fn get<'a>(v: &'a Value, key: &str) -> &'a Value {
+    match v {
+        Value::Map(map) => map.get(key).unwrap_or(&Value::Null),
+        _ => &Value::Null,
+    }
+}
+
+/// Orders values as Python orders the keys the schema sorts: integers by value, texts by code
+/// point, arrays item by item.
+pub(crate) fn order(a: &Value, b: &Value) -> std::cmp::Ordering {
+    match (a, b) {
+        (Value::Int(x), Value::Int(y)) => x.cmp(y),
+        (Value::Text(x), Value::Text(y)) => x.cmp(y),
+        (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
+        (Value::Array(x), Value::Array(y)) => x
+            .iter()
+            .zip(y)
+            .map(|(p, q)| order(p, q))
+            .find(|o| o.is_ne())
+            .unwrap_or_else(|| x.len().cmp(&y.len())),
+        _ => rank(a).cmp(&rank(b)),
+    }
+}
+
+const fn rank(v: &Value) -> u8 {
+    match v {
+        Value::Null => 0,
+        Value::Bool(_) => 1,
+        Value::Int(_) => 2,
+        Value::Text(_) => 3,
+        Value::Array(_) => 4,
+        Value::Map(_) => 5,
+        Value::Other(_) => 6,
+    }
+}
+
+fn strictly_rising(keys: &[Value]) -> bool {
+    keys.windows(2)
+        .all(|w| order(&w[0], &w[1]) == std::cmp::Ordering::Less)
+}
+
+type Key<'a> = &'a dyn Fn(&Value) -> Enc;
+
+fn pairs(v: &Value, keys: &[Key<'_>], value: &dyn Fn(&Value) -> Enc, what: &str) -> Enc {
+    let list = items(v).ok_or_else(|| format!("{what}: {} is not an array of pairs", repr(v)))?;
+    let mut seen = Vec::new();
+    let mut out = len_head(4, list.len())?;
+    for item in list {
+        let parts = items(item)
+            .filter(|p| p.len() == keys.len().saturating_add(1))
+            .ok_or_else(|| format!("{what}: {} is not a pair", repr(item)))?;
+        seen.push(Value::Array(parts[..keys.len()].to_vec()));
+        out.extend(len_head(4, parts.len())?);
+        for (enc, k) in keys.iter().zip(parts) {
+            out.extend(enc(k)?);
+        }
+        out.extend(value(&parts[keys.len()])?);
+    }
+    need(strictly_rising(&seen), || {
+        format!("{what}: keys are not sorted rising and unique")
+    })?;
+    Ok(out)
+}
+
+fn keyed_pairs(
+    v: &Value,
+    key: &dyn Fn(&Value) -> Enc,
+    value: &dyn Fn(&Value, &Value) -> Enc,
+    what: &str,
+) -> Enc {
+    let list = items(v).ok_or_else(|| format!("{what}: {} is not an array of pairs", repr(v)))?;
+    for item in list {
+        need(items(item).is_some_and(|p| p.len() == 2), || {
+            format!("{what}: {} is not a pair", repr(item))
+        })?;
+    }
+    let keys: Vec<Value> = list
+        .iter()
+        .filter_map(|i| items(i).and_then(|p| p.first()).cloned())
+        .collect();
+    need(strictly_rising(&keys), || {
+        format!("{what}: keys are not sorted rising and unique")
+    })?;
+    let mut out = len_head(4, list.len())?;
+    for item in list {
+        let Some([k, x]) = items(item).map(Vec::as_slice) else {
+            continue;
+        };
+        out.extend(len_head(4, 2)?);
+        out.extend(key(k)?);
+        out.extend(value(k, x)?);
+    }
+    Ok(out)
+}
+
+fn account(v: &Value) -> Enc {
+    hexbytes(v, 16, "account")
+}
+
+fn generation(v: &Value) -> Enc {
+    hexbytes(v, 16, "generation")
+}
+
+fn seq(v: &Value) -> Enc {
+    uint(v, 1, MAX53, "seq")
+}
+
+fn order_id(v: &Value) -> Enc {
+    uint(v, 1, MAX53, "order_id")
+}
+
+fn batch(v: &Value) -> Enc {
+    uint(v, 1, MAX53, "batch")
+}
+
+fn price(v: &Value) -> Enc {
+    uint(v, 0, MAX53, "price")
+}
+
+fn lots(v: &Value) -> Enc {
+    uint(v, 0, MAX53, "lots")
+}
+
+fn sats(v: &Value) -> Enc {
+    amount(v, "sats")
+}
+
+fn lot_sats(v: &Value) -> Enc {
+    let whole = huge(v).is_some_and(|d| d.ends_with("0000"));
+    need(whole || int(v).is_some_and(|n| n % 10_000 == 0), || {
+        format!(
+            "lot_sats: {} is not a whole number of lots (10,000 satoshis)",
+            repr(v)
+        )
+    })?;
+    amount(v, "lot_sats")
+}
+
+fn micros(v: &Value) -> Enc {
+    amount(v, "micros")
+}
+
+fn time(v: &Value) -> Enc {
+    uint(v, 0, MAX64, "time")
+}
+
+fn day(v: &Value) -> Enc {
+    uint(v, 0, (1 << 32) - 1, "day")
+}
+
+fn client_id(v: &Value) -> Enc {
+    uint(v, 0, MAX53, "client_id")
+}
+
+fn position(v: &Value) -> Enc {
+    cmap(v, &[("gen", &generation), ("seq", &seq)], "position")
+}
+
+fn request(v: &Value) -> Enc {
+    let kind = get(v, "kind");
+    need(matches!(v, Value::Map(m) if m.contains_key("kind")), || {
+        format!("request: {} has no kind", repr(v))
+    })?;
+    if *kind == Value::Text("cancel".to_owned()) {
+        return cmap(v, &[("kind", &text)], "request");
+    }
+    need(*kind == Value::Text("modify".to_owned()), || {
+        format!("request: kind {} is not cancel or modify", repr(kind))
+    })?;
+    cmap(
+        v,
+        &[
+            ("kind", &text),
+            ("price", &price),
+            ("lots", &lots),
+            ("expected", &lots),
+        ],
+        "request",
+    )
+}
+
+fn rising_ids(v: &Value) -> Enc {
+    need(
+        items(v).is_some_and(|l| l.iter().all(|i| int(i).is_some()) && strictly_rising(l)),
+        || format!("{} is not rising and unique", repr(v)),
+    )?;
+    array(v, order_id)
+}
+
+fn reply(v: &Value) -> Enc {
+    let kind = match get(v, "kind") {
+        Value::Text(k) => k.as_str(),
+        _ => "",
+    };
+    let reason = |r: &Value| text_of(r, Some(REJECT), "reject");
+    let fields: Vec<Field<'_>> = match kind {
+        "accepted" | "cancelled" | "modified" | "queued" => {
+            vec![("kind", &text), ("order", &order_id)]
+        }
+        "rejected" => vec![("kind", &text), ("reason", &reason)],
+        "replaced" => vec![("kind", &text), ("old", &order_id), ("new", &order_id)],
+        "done" => vec![("kind", &text)],
+        "cancel_all" => vec![
+            ("kind", &text),
+            ("cancelled", &rising_ids),
+            ("queued", &rising_ids),
+        ],
+        _ => return Err(format!("reply: {} has no known kind", repr(v))),
+    };
+    cmap(v, &fields, "reply")
+}
+
+fn answer(v: &Value) -> Enc {
+    cmap(
+        v,
+        &[("reply", &reply), ("batch", &|b: &Value| null_or(b, batch))],
+        "answer",
+    )
+}
+
+fn funds(v: &Value) -> Enc {
+    cmap(
+        v,
+        &[
+            ("btc_available", &sats),
+            ("btc_reserved", &lot_sats),
+            ("usdt_available", &micros),
+            ("usdt_reserved", &micros),
+        ],
+        "funds",
+    )
+}
+
+fn held(v: &Value) -> Enc {
+    let asset = get(v, "asset");
+    need(
+        matches!(asset, Value::Text(a) if HELD.contains(&a.as_str())),
+        || format!("held: {} has no known asset", repr(v)),
+    )?;
+    let amount_of: &dyn Fn(&Value) -> Enc = if *asset == Value::Text("BTC".to_owned()) {
+        &lot_sats
+    } else {
+        &micros
+    };
+    cmap(v, &[("asset", &text), ("amount", amount_of)], "held")
+}
+
+fn open_order(v: &Value) -> Enc {
+    cmap(
+        v,
+        &[
+            ("id", &order_id),
+            ("side", &|s: &Value| text_of(s, Some(SIDE), "side")),
+            ("price", &price),
+            ("lots", &lots),
+            ("batch", &|b: &Value| null_or(b, batch)),
+            ("seq", &seq),
+            ("tif", &|t: &Value| text_of(t, Some(TIF), "tif")),
+            ("sealed", &|b: &Value| boolean(b, "sealed")),
+            ("held", &held),
+            ("fee_reserved", &micros),
+        ],
+        "open_order",
+    )
+}
+
+fn sealed_order(v: &Value) -> Enc {
+    cmap(
+        v,
+        &[
+            ("id", &order_id),
+            ("account", &account),
+            ("side", &|s: &Value| text_of(s, Some(SIDE), "side")),
+            ("price", &price),
+            ("lots", &lots),
+            ("batch", &batch),
+            ("seq", &seq),
+        ],
+        "order",
+    )
+}
+
+fn account_state(v: &Value) -> Enc {
+    cmap(
+        v,
+        &[
+            ("funds", &funds),
+            ("faucet_day", &|d: &Value| null_or(d, day)),
+            ("answers", &|a: &Value| {
+                pairs(a, &[&client_id], &answer, "answers")
+            }),
+        ],
+        "account",
+    )
+}
+
+fn gone_entry(v: &Value) -> Enc {
+    let Some([a, g, b]) = items(v).map(Vec::as_slice) else {
+        return Err(format!("gone: {} is not [account, gone, batch]", repr(v)));
+    };
+    let mut out = len_head(4, 3)?;
+    out.extend(account(a)?);
+    out.extend(text_of(g, Some(GONE), "gone")?);
+    out.extend(null_or(b, batch)?);
+    Ok(out)
+}
+
+fn by_id(v: &Value) -> Enc {
+    let list = items(v).ok_or_else(|| format!("orders: {} is not an array", repr(v)))?;
+    let ids: Vec<Value> = list.iter().map(|o| get(o, "id").clone()).collect();
+    need(
+        ids.iter().all(|i| int(i).is_some()) && strictly_rising(&ids),
+        || "sealed orders are not by order id rising".to_owned(),
+    )?;
+    array(v, sealed_order)
+}
+
+fn sealed_batch(v: &Value) -> Enc {
+    cmap(
+        v,
+        &[
+            ("batch", &batch),
+            ("reference", &|r: &Value| null_or(r, price)),
+            ("orders", &by_id),
+        ],
+        "sealed",
+    )
+}
+
+fn engine_queued(v: &Value) -> Enc {
+    let Some([at, owner, id, change]) = items(v).map(Vec::as_slice) else {
+        return Err(format!(
+            "queued: {} is not [seq, account, order, request]",
+            repr(v)
+        ));
+    };
+    let mut out = len_head(4, 4)?;
+    out.extend(seq(at)?);
+    out.extend(account(owner)?);
+    out.extend(order_id(id)?);
+    out.extend(request(change)?);
+    Ok(out)
+}
+
+fn engine_queue(v: &Value) -> Enc {
+    let list = items(v).ok_or_else(|| format!("queued: {} is not an array", repr(v)))?;
+    let seqs: Vec<Option<i128>> = list
+        .iter()
+        .map(|q| items(q).and_then(|q| q.first()).and_then(int))
+        .collect();
+    need(
+        seqs.iter().all(Option::is_some) && seqs.windows(2).all(|w| w[0] <= w[1]),
+        || "the engine queue's seq falls".to_owned(),
+    )?;
+    array(v, engine_queued)
+}
+
+fn live_entry(key: &Value, v: &Value) -> Enc {
+    need(matches!(get(v, "open"), Value::Map(_)), || {
+        format!("live: {} has no open order", repr(v))
+    })?;
+    let id = get(get(v, "open"), "id");
+    need(id == key, || {
+        format!("live: open.id {} is not its key {}", repr(id), repr(key))
+    })?;
+    cmap(v, &[("account", &account), ("open", &open_order)], "live")
+}
+
+fn batch_entry(key: &Value, v: &Value) -> Enc {
+    need(matches!(v, Value::Map(_)) && get(v, "seq") == key, || {
+        format!("batches: position {} is not at seq {}", repr(v), repr(key))
+    })?;
+    position(v)
+}
+
+fn opened(v: &Value) -> Enc {
+    need(items(v).is_some_and(|l| strictly_rising(l)), || {
+        "opened_this_batch is not rising".to_owned()
+    })?;
+    array(v, account)
+}
+
+fn engine(v: &Value) -> Enc {
+    cmap(
+        v,
+        &[
+            ("accounts", &|a: &Value| {
+                pairs(a, &[&account], &account_state, "accounts")
+            }),
+            ("live", &|l: &Value| {
+                keyed_pairs(l, &order_id, &live_entry, "live")
+            }),
+            ("gone", &|g: &Value| {
+                pairs(g, &[&order_id], &gone_entry, "gone")
+            }),
+            ("rotation", &|r: &Value| {
+                pairs(r, &[&account], &batch, "rotation")
+            }),
+            ("opened_this_batch", &opened),
+            ("sealed", &|s: &Value| null_or(s, sealed_batch)),
+            ("queued", &engine_queue),
+            ("fee_account", &micros),
+        ],
+        "engine",
+    )
+}
+
+fn last_clear(v: &Value) -> Enc {
+    let Some([p, t]) = items(v).map(Vec::as_slice) else {
+        return Err(format!("last_clear: {} is not [price, time]", repr(v)));
+    };
+    let mut out = len_head(4, 2)?;
+    out.extend(price(p)?);
+    out.extend(time(t)?);
+    Ok(out)
+}
+
+fn book(v: &Value) -> Enc {
+    cmap(
+        v,
+        &[
+            ("engine", &engine),
+            ("batches", &|b: &Value| {
+                keyed_pairs(b, &batch, &batch_entry, "batches")
+            }),
+            ("sealed", &|s: &Value| null_or(s, position)),
+            ("reference", &|r: &Value| null_or(r, price)),
+            ("placed", &|p: &Value| {
+                pairs(p, &[&account, &client_id], &position, "placed")
+            }),
+            ("last_clear", &|c: &Value| null_or(c, last_clear)),
+            ("last_scheduled", &|t: &Value| null_or(t, time)),
+            ("recovered_at", &|t: &Value| null_or(t, time)),
+            ("launched_at", &|t: &Value| null_or(t, time)),
+        ],
+        "book",
+    )
+}
+
+fn fixed_int(v: &Value, expected: i128, what: &str) -> Enc {
+    need(int(v) == Some(expected), || {
+        format!("{what}: {} is not {expected}", repr(v))
+    })?;
+    plain(v)
+}
+
+fn fixed_text(v: &Value, expected: &str, what: &str) -> Enc {
+    need(*v == Value::Text(expected.to_owned()), || {
+        format!("{what}: {} is not {}", repr(v), quoted(expected))
+    })?;
+    text(v)
+}
+
+fn fixed_null(v: &Value, what: &str) -> Enc {
+    need(*v == Value::Null, || {
+        format!("{what}: {} is not None", repr(v))
+    })?;
+    Ok(vec![0xf6])
+}
+
+fn one_of(v: &Value, expected: &[i128], what: &str) -> Enc {
+    need(int(v).is_some_and(|n| expected.contains(&n)), || {
+        format!(
+            "{what}: {} is not one of ({})",
+            repr(v),
+            expected
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    })?;
+    plain(v)
+}
+
+fn asset_list() -> Value {
+    Value::Array(
+        ASSET_IDS
+            .iter()
+            .zip(SCALES)
+            .map(|(a, s)| {
+                Value::Map(BTreeMap::from([
+                    ("asset".to_owned(), Value::Text((*a).to_owned())),
+                    ("scale".to_owned(), Value::Int(*s)),
+                ]))
+            })
+            .collect(),
+    )
+}
+
+fn assets(v: &Value) -> Enc {
+    let want = asset_list();
+    need(*v == want, || {
+        format!("assets: {} is not {}", repr(v), repr(&want))
+    })?;
+    array(v, |a| {
+        cmap(a, &[("asset", &text), ("scale", &plain)], "asset")
+    })
+}
+
+fn terms(v: &Value) -> Enc {
+    cmap(
+        v,
+        &[
+            ("product", &|x: &Value| fixed_text(x, "spot", "product")),
+            ("base", &|x: &Value| fixed_text(x, "BTC", "base")),
+            ("quote", &|x: &Value| fixed_text(x, "USDT", "quote")),
+            ("settlement", &|x: &Value| {
+                fixed_text(x, "USDT", "settlement")
+            }),
+            ("tick", &|x: &Value| fixed_int(x, 10_000, "tick")),
+            ("lot", &|x: &Value| fixed_int(x, 10_000, "lot")),
+            ("max_lots", &|x: &Value| {
+                fixed_int(x, 10_000_000, "max_lots")
+            }),
+            ("rule_version", &|x: &Value| {
+                one_of(x, &[1, 2], "rule_version")
+            }),
+            ("expiry", &|x: &Value| fixed_null(x, "expiry")),
+            ("strike", &|x: &Value| fixed_null(x, "strike")),
+            ("option_type", &|x: &Value| fixed_null(x, "option_type")),
+            ("exercise_style", &|x: &Value| {
+                fixed_null(x, "exercise_style")
+            }),
+            ("settlement_style", &|x: &Value| {
+                fixed_null(x, "settlement_style")
+            }),
+            ("instrument_id", &|x: &Value| fixed_null(x, "instrument_id")),
+        ],
+        "terms",
+    )
+}
+
+/// The digits of an integer too large for `i128`, which the oracle's Python holds exactly.
+fn huge(v: &Value) -> Option<&str> {
+    match v {
+        Value::Other(s) if !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()) => Some(s),
+        _ => None,
+    }
+}
+
+fn amount(v: &Value, what: &str) -> Enc {
+    if let Some(digits) = huge(v) {
+        return Err(format!("{what}: {digits} is above 2^126"));
+    }
+    if let Some(n) = int(v).filter(|n| *n > MAX64) {
+        need(n <= AMOUNT, || {
+            format!("{what}: {} is above 2^126", repr(v))
+        })?;
+        let bytes = n.unsigned_abs().to_be_bytes();
+        let start = bytes.iter().position(|b| *b != 0).unwrap_or(bytes.len());
+        let magnitude = &bytes[start..];
+        let mut out = head(6, 2)?;
+        out.extend(len_head(2, magnitude.len())?);
+        out.extend_from_slice(magnitude);
+        return Ok(out);
+    }
+    uint(v, 0, MAX64, what)
+}
+
+fn any_amount(v: &Value) -> Enc {
+    amount(v, "amount")
+}
+
+fn positive(v: &Value, what: &str) -> Enc {
+    need(int(v).is_some_and(|n| n > 0) || huge(v).is_some(), || {
+        format!("{what}: {} is not above 0", repr(v))
+    })?;
+    amount(v, what)
+}
+
+/// Whether Python's `v == 0` holds: an integer 0, `false`, or a number that reads as zero.
+fn equals_zero(v: &Value) -> bool {
+    match v {
+        Value::Int(n) => *n == 0,
+        Value::Bool(b) => !b,
+        Value::Other(s) => s.parse::<f64>().is_ok_and(|f| f == 0.0),
+        _ => false,
+    }
+}
+
+fn signed(v: &Value, what: &str) -> Enc {
+    let Some([negative, magnitude]) = items(v)
+        .map(Vec::as_slice)
+        .filter(|p| matches!(p.first(), Some(Value::Bool(_))))
+    else {
+        return Err(format!("{what}: {} is not [negative, magnitude]", repr(v)));
+    };
+    need(
+        !(*negative == Value::Bool(true) && equals_zero(magnitude)),
+        || format!("{what}: negative zero"),
+    )?;
+    let mut out = len_head(4, 2)?;
+    out.extend(boolean(negative, what)?);
+    out.extend(amount(magnitude, what)?);
+    Ok(out)
+}
+
+fn nonzero_signed(v: &Value, what: &str) -> Enc {
+    let encoded = signed(v, what)?;
+    need(
+        items(v).and_then(|p| p.get(1)) != Some(&Value::Int(0)),
+        || format!("{what}: {} is a zero entry", repr(v)),
+    )?;
+    Ok(encoded)
+}
+
+fn signed_value(v: &Value) -> i128 {
+    match items(v).map(Vec::as_slice) {
+        Some([Value::Bool(true), Value::Int(n)]) => n.saturating_neg(),
+        Some([_, Value::Int(n)]) => *n,
+        _ => 0,
+    }
+}
+
+fn asset(v: &Value) -> Enc {
+    text_of(v, Some(ASSET_IDS), "asset")
+}
+
+fn user_asset(v: &Value) -> Enc {
+    text_of(v, Some(USER_ASSETS), "user_asset")
+}
+
+fn rail(v: &Value) -> Enc {
+    text_of(v, Some(RAILS), "rail")
+}
+
+fn is_address(s: &str) -> bool {
+    (20..=128).contains(&s.len()) && s.bytes().all(|c| c.is_ascii_alphanumeric())
+}
+
+fn address(v: &Value) -> Enc {
+    need(matches!(v, Value::Text(s) if is_address(s)), || {
+        format!("address: {} is not 20 to 128 letters and digits", repr(v))
+    })?;
+    text(v)
+}
+
+fn is_network(s: &str) -> bool {
+    !s.is_empty()
+        && s.split('-').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        })
+}
+
+/// The identity a disposition's key names, held to section 4's grammar; its key must be the
+/// identity's canonical JSON.
+fn identity_of(v: &Value) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    let Value::Text(s) = v else {
+        return Err(format!("identity: {} is not text", repr(v)));
+    };
+    let parsed: serde_json::Value =
+        serde_json::from_str(s).map_err(|_e| format!("identity: {} is not JSON", repr(v)))?;
+    let fields = ["amount", "k", "network", "to", "token", "txid"];
+    let ident = match parsed {
+        serde_json::Value::Object(m)
+            if m.len() == fields.len() && fields.iter().all(|f| m.contains_key(*f)) =>
+        {
+            m
+        }
+        _ => {
+            return Err(format!(
+                "identity: {} does not have section 4's fields",
+                repr(v)
+            ));
+        }
+    };
+    let canonical = serde_json::to_string(&ident).map_err(|e| e.to_string())?;
+    need(canonical == *s, || {
+        format!("identity: {} is not canonical JSON", repr(v))
+    })?;
+    let amount_ok = ident["amount"].as_str().is_some_and(|a| {
+        (a == "0" || (a.starts_with(|c: char| ('1'..='9').contains(&c)) && a.bytes().all(|c| c.is_ascii_digit())))
+            && a.len() <= 78
+            && (a.len() < 78 || a <= "115792089237316195423570985008687907853269984665640564039457584007913129639935")
+    });
+    need(amount_ok, || {
+        "identity: amount is not a decimal string up to 2^256 - 1".to_owned()
+    })?;
+    need(
+        ident["k"].as_u64().is_some_and(|k| i128::from(k) <= MAX53),
+        || "identity: k is not 0 to 2^53 - 1".to_owned(),
+    )?;
+    need(ident["network"].as_str().is_some_and(is_network), || {
+        "identity: network is not a network id".to_owned()
+    })?;
+    need(ident["to"].as_str().is_some_and(is_address), || {
+        "identity: to is not an address".to_owned()
+    })?;
+    need(
+        ident["token"].is_null() || ident["token"].as_str().is_some_and(is_address),
+        || "identity: token is not an address or null".to_owned(),
+    )?;
+    need(
+        ident["txid"]
+            .as_str()
+            .is_some_and(|t| t.len() == 64 && is_hex(t)),
+        || "identity: txid is not 64 hex".to_owned(),
+    )?;
+    Ok(ident)
+}
+
+fn identity(v: &Value) -> Enc {
+    identity_of(v)?;
+    match v {
+        Value::Text(s) => {
+            let mut out = len_head(3, s.len())?;
+            out.extend_from_slice(s.as_bytes());
+            Ok(out)
+        }
+        _ => Err(format!("identity: {} is not text", repr(v))),
+    }
+}
+
+fn block(v: &Value) -> Enc {
+    cmap(
+        v,
+        &[
+            ("hash", &|h: &Value| hexbytes(h, 32, "block hash")),
+            ("height", &|n: &Value| uint(n, 0, MAX53, "height")),
+        ],
+        "block",
+    )
+}
+
+fn txid(v: &Value) -> Enc {
+    hexbytes(v, 32, "txid")
+}
+
+fn tx(v: &Value) -> Enc {
+    match v {
+        Value::Text(s) if s.len() % 2 == 0 && (2..=1 << 20).contains(&s.len()) && is_hex(s) => {
+            let mut out = len_head(2, s.len() / 2)?;
+            out.extend(unhex(s));
+            Ok(out)
+        }
+        _ => {
+            let shown: String = match v {
+                Value::Text(s) => s.chars().take(40).collect(),
+                other => repr(other).chars().take(40).collect(),
+            };
+            Err(format!(
+                "tx: {} is not 1 to 2^19 bytes of lower-case hex",
+                quoted(&shown)
+            ))
+        }
+    }
+}
+
+/// The ledger id of `role` (`01` house, `02` suspense) for the asset (section 3).
+fn ledger_id(role: &str, asset: &str) -> String {
+    let hex = asset.bytes().fold(String::new(), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    });
+    format!("ff{role}{hex:0>28}")
+}
+
+/// The role and asset of a ledger id, or `None` for any other account.
+fn ledger_of(id: &str) -> Option<(&'static str, &'static str)> {
+    ["01", "02"].into_iter().find_map(|role| {
+        ASSET_IDS
+            .iter()
+            .find(|a| ledger_id(role, a) == id)
+            .map(|a| (role, *a))
+    })
+}
+
+fn ledger(v: &Value) -> Enc {
+    need(
+        matches!(v, Value::Text(s) if ledger_of(s).is_some()),
+        || format!("ledger: {} is not a house or suspense id", repr(v)),
+    )?;
+    account(v)
+}
+
+fn occurrence(v: &Value) -> Enc {
+    uint(v, 1, MAX53, "occurrence")
+}
+
+fn attempt_number(v: &Value) -> Enc {
+    uint(v, 1, MAX53, "attempt")
+}
+
+fn short_text(v: &Value, what: &str) -> Enc {
+    match v {
+        Value::Text(s)
+            if (1..=1024).contains(&s.chars().count())
+                && !s
+                    .chars()
+                    .any(|c| u32::from(c) < 32 || (127..160).contains(&u32::from(c))) =>
+        {
+            let mut out = len_head(3, s.len())?;
+            out.extend_from_slice(s.as_bytes());
+            Ok(out)
+        }
+        _ => Err(format!(
+            "{what}: {} is not 1 to 1,024 code points without control characters",
+            repr(v)
+        )),
+    }
+}
+
+fn rising(v: &Value, key: impl Fn(&Value) -> Value, what: &str) -> Result<(), String> {
+    let list = items(v).ok_or_else(|| format!("{what}: {} is not an array", repr(v)))?;
+    let keys: Vec<Value> = list.iter().map(key).collect();
+    need(strictly_rising(&keys), || {
+        format!("{what}: entries are not rising and unique")
+    })
+}
+
+fn rails(v: &Value) -> Enc {
+    let list = items(v).ok_or_else(|| format!("rails: {} is not an array", repr(v)))?;
+    for r in list {
+        need(matches!(get(r, "rail"), Value::Text(_)), || {
+            format!("rails: {} has no rail", repr(r))
+        })?;
+    }
+    rising(v, |r| get(r, "rail").clone(), "rails")?;
+    array(v, |r| {
+        cmap(
+            r,
+            &[
+                ("rail", &rail),
+                ("minimum", &any_amount),
+                ("token", &|t: &Value| null_or(t, address)),
+            ],
+            "rail",
+        )
+    })
+}
+
+fn operators(v: &Value) -> Enc {
+    need(
+        matches!(items(v).map(Vec::as_slice), Some([a, b]) if order(a, b) == std::cmp::Ordering::Less),
+        || {
+            format!(
+                "operators: {} is not two keys rising and differing",
+                repr(v)
+            )
+        },
+    )?;
+    array(v, |k| hexbytes(k, 32, "operator_key"))
+}
+
+fn limits(v: &Value) -> Enc {
+    need(
+        items(v).is_some_and(|l| {
+            l.len() == 4 && l.iter().all(|e| items(e).is_some_and(|e| e.len() == 5))
+        }),
+        || {
+            format!(
+                "limits: {} is not four [asset, ceiling, day, exchange_day, net]",
+                repr(v)
+            )
+        },
+    )?;
+    let named: Vec<Value> = items(v)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| items(e).and_then(|e| e.first()).cloned())
+        .collect();
+    need(
+        named
+            == ASSET_IDS
+                .iter()
+                .map(|a| Value::Text((*a).to_owned()))
+                .collect::<Vec<_>>(),
+        || "limits: not one entry per asset, by asset rising".to_owned(),
+    )?;
+    array(v, |e| {
+        let Some([a, ceiling, rest @ ..]) = items(e).map(Vec::as_slice) else {
+            return Err("limits: an entry is not an array".to_owned());
+        };
+        let mut out = len_head(4, 5)?;
+        out.extend(asset(a)?);
+        out.extend(amount(ceiling, "ceiling")?);
+        for (x, w) in rest.iter().zip(["day", "exchange_day", "net"]) {
+            out.extend(null_or(x, |d| amount(d, w))?);
+        }
+        Ok(out)
+    })
+}
+
+fn markets(v: &Value) -> Enc {
+    need(items(v).is_some_and(|l| l.len() == 1), || {
+        format!("markets: {} is not one entry, BTC-USDT", repr(v))
+    })?;
+    array(v, |e| {
+        let Some([book_id, max_lots, max_open, max_price, max_value, min_price]) =
+            items(e).map(Vec::as_slice)
+        else {
+            return Err(format!(
+                "markets: {} is not [book, max_lots, max_open, max_price, max_value, min_price]",
+                repr(e)
+            ));
+        };
+        need(
+            matches!((int(min_price), int(max_price)), (Some(lo), Some(hi)) if lo <= hi),
+            || {
+                format!(
+                    "markets: min_price {} is above max_price {}",
+                    repr(min_price),
+                    repr(max_price)
+                )
+            },
+        )?;
+        need(
+            int(max_value).is_some_and(|n| (1..=100_000_000_000_000).contains(&n)),
+            || {
+                format!(
+                    "markets: max_value {} is not from 1 to 10^14",
+                    repr(max_value)
+                )
+            },
+        )?;
+        let mut out = len_head(4, 6)?;
+        out.extend(text_of(book_id, Some(&["BTC-USDT"]), "book")?);
+        out.extend(uint(max_lots, 1, 10_000_000, "max_lots")?);
+        out.extend(uint(max_open, 1, 200, "max_open")?);
+        out.extend(uint(max_price, 1, 10_000_000_000, "max_price")?);
+        out.extend(amount(max_value, "max_value")?);
+        out.extend(uint(min_price, 1, 10_000_000_000, "min_price")?);
+        Ok(out)
+    })
+}
+
+fn proof(v: &Value) -> Enc {
+    need(items(v).is_some_and(|l| !l.is_empty()), || {
+        "proof: not a non-empty array".to_owned()
+    })?;
+    rising(v, |e| get(e, "attempt").clone(), "proof")?;
+    let spenders = |s: &Value| {
+        need(items(s).is_some_and(|l| !l.is_empty()), || {
+            "proof: spenders is empty".to_owned()
+        })?;
+        rising(s, |x| get(x, "txid").clone(), "spenders")?;
+        array(s, |x| {
+            cmap(x, &[("block", &block), ("txid", &txid)], "spender")
+        })
+    };
+    array(v, |e| {
+        cmap(
+            e,
+            &[("attempt", &attempt_number), ("spenders", &spenders)],
+            "proof entry",
+        )
+    })
+}
+
+fn attempt(v: &Value) -> Enc {
+    cmap(
+        v,
+        &[
+            ("kind", &|k: &Value| {
+                text_of(k, Some(ATTEMPT_KIND), "attempt_kind")
+            }),
+            ("tx", &tx),
+            ("txid", &txid),
+            ("network_fee", &any_amount),
+            ("change", &|c: &Value| {
+                null_or(c, |n| uint(n, 0, MAX53, "change"))
+            }),
+            ("expiry", &|t: &Value| null_or(t, time)),
+            ("sent", &|b: &Value| boolean(b, "sent")),
+        ],
+        "attempt",
+    )
+}
+
+fn broadcast(v: &Value) -> Enc {
+    need(matches!(v, Value::Map(_)), || {
+        format!("broadcast: {} is not a map", repr(v))
+    })?;
+    need(
+        *get(v, "reason") == Value::Null || *get(v, "result") == Value::Text("refused".to_owned()),
+        || "broadcast: a reason without refused".to_owned(),
+    )?;
+    cmap(
+        v,
+        &[
+            ("attempt", &attempt_number),
+            ("result", &|r: &Value| text_of(r, Some(RESULT), "result")),
+            ("reason", &|r: &Value| {
+                null_or(r, |x| short_text(x, "reason"))
+            }),
+        ],
+        "broadcast",
+    )
+}
+
+fn settled(v: &Value, what: &str) -> Enc {
+    rising(
+        v,
+        |e| {
+            Value::Array(vec![
+                get(e, "attempt").clone(),
+                get(e, "occurrence").clone(),
+            ])
+        },
+        what,
+    )?;
+    array(v, |e| {
+        cmap(
+            e,
+            &[
+                ("attempt", &attempt_number),
+                ("occurrence", &occurrence),
+                ("txid", &txid),
+                ("block", &block),
+                ("network_fee", &any_amount),
+                ("live", &|b: &Value| boolean(b, "live")),
+            ],
+            what,
+        )
+    })
+}
+
+fn failures(v: &Value) -> Enc {
+    rising(v, |e| get(e, "occurrence").clone(), "failures")?;
+    array(v, |e| {
+        cmap(
+            e,
+            &[
+                ("occurrence", &occurrence),
+                ("live", &|b: &Value| boolean(b, "live")),
+                ("proof", &proof),
+                ("network_fee", &any_amount),
+            ],
+            "failure",
+        )
+    })
+}
+
+fn withdrawal(v: &Value) -> Enc {
+    cmap(
+        v,
+        &[
+            ("account", &account),
+            ("rail", &rail),
+            ("to", &address),
+            ("amount", &any_amount),
+            ("fee", &any_amount),
+            ("client_id", &client_id),
+            ("state", &|s: &Value| text_of(s, Some(STATES), "state")),
+            ("attempts", &|a: &Value| array(a, attempt)),
+            ("broadcasts", &|b: &Value| array(b, broadcast)),
+            ("completions", &|c: &Value| settled(c, "completions")),
+            ("paid_twice", &|p: &Value| settled(p, "paid_twice")),
+            ("failures", &failures),
+        ],
+        "withdrawal",
+    )
+}
+
+fn disposition(v: &Value) -> Enc {
+    cmap(
+        v,
+        &[
+            ("occurrence", &occurrence),
+            ("kind", &|k: &Value| {
+                text_of(k, Some(DISPOSITION), "disposition")
+            }),
+            ("account", &|a: &Value| null_or(a, account)),
+            ("asset", &|a: &Value| null_or(a, asset)),
+            ("block", &block),
+            ("live", &|b: &Value| boolean(b, "live")),
+            ("credited_to", &|a: &Value| null_or(a, account)),
+        ],
+        "disposition",
+    )
+}
+
+fn house_addresses(v: &Value) -> Enc {
+    need(
+        items(v).is_some_and(|l| l.iter().all(|x| items(x).is_some_and(|x| x.len() == 3))),
+        || "house_addresses: not an array of [rail, address, asset]".to_owned(),
+    )?;
+    rising(v, Clone::clone, "house_addresses")?;
+    array(v, |x| {
+        let Some([r, a, s]) = items(x).map(Vec::as_slice) else {
+            return Err("house_addresses: not an array of [rail, address, asset]".to_owned());
+        };
+        let mut out = len_head(4, 3)?;
+        out.extend(rail(r)?);
+        out.extend(address(a)?);
+        out.extend(asset(s)?);
+        Ok(out)
+    })
+}
+
+fn nonces(v: &Value) -> Enc {
+    rising(v, Clone::clone, "nonces")?;
+    array(v, |n| hexbytes(n, 16, "nonce"))
+}
+
+fn paused(v: &Value) -> Enc {
+    rising(v, Clone::clone, "paused")?;
+    array(v, asset)
+}
+
+fn day_amount(what: &'static str) -> impl Fn(&Value) -> Enc {
+    move |d| cmap(d, &[("day", &day), ("amount", &any_amount)], what)
+}
+
+fn feed(f: &Value) -> Enc {
+    text_of(f, Some(FEED), "feed")
+}
+
+fn reconciled_entry(r: &Value) -> Enc {
+    cmap(
+        r,
+        &[
+            ("cut", &position),
+            ("difference", &|d: &Value| signed(d, "signed")),
+            ("adjusted_since", &|b: &Value| boolean(b, "adjusted_since")),
+        ],
+        "reconciled",
+    )
+}
+
+fn positive_by(v: &Value, keys: &[Key<'_>], what: &str) -> Enc {
+    pairs(v, keys, &|a: &Value| positive(a, what), what)
+}
+
+fn signed_by(v: &Value, keys: &[Key<'_>], what: &str) -> Enc {
+    pairs(v, keys, &|s: &Value| nonzero_signed(s, what), what)
+}
+
+fn custody(v: &Value) -> Enc {
+    cmap(
+        v,
+        &[
+            ("ledgers", &|x: &Value| signed_by(x, &[&ledger], "ledgers")),
+            ("held", &|x: &Value| {
+                positive_by(x, &[&account, &user_asset], "held")
+            }),
+            ("debt", &|x: &Value| {
+                positive_by(x, &[&account, &user_asset], "debt")
+            }),
+            ("fees", &|x: &Value| positive_by(x, &[&asset], "fees")),
+            ("daily", &|x: &Value| {
+                pairs(x, &[&account, &user_asset], &day_amount("daily"), "daily")
+            }),
+            ("exchange_daily", &|x: &Value| {
+                pairs(
+                    x,
+                    &[&user_asset],
+                    &day_amount("exchange_daily"),
+                    "exchange_daily",
+                )
+            }),
+            ("addresses", &|x: &Value| {
+                pairs(x, &[&account, &rail], &address, "addresses")
+            }),
+            ("house_addresses", &house_addresses),
+            ("dispositions", &|x: &Value| {
+                pairs(x, &[&identity], &disposition, "dispositions")
+            }),
+            ("withdrawals", &|x: &Value| {
+                pairs(x, &[&seq], &withdrawal, "withdrawals")
+            }),
+            ("client_ids", &|x: &Value| {
+                pairs(x, &[&account, &client_id], &seq, "client_ids")
+            }),
+            ("cursors", &|x: &Value| {
+                pairs(x, &[&rail, &feed], &block, "cursors")
+            }),
+            ("nonces", &nonces),
+            ("reconciled", &|x: &Value| {
+                pairs(x, &[&asset], &reconciled_entry, "reconciled")
+            }),
+            ("paused", &paused),
+            ("baseline", &|x: &Value| {
+                positive_by(x, &[&asset], "baseline")
+            }),
+            ("adjusted", &|x: &Value| signed_by(x, &[&asset], "adjusted")),
+            ("flow", &|x: &Value| positive_by(x, &[&asset], "flow")),
+            ("net", &|x: &Value| signed_by(x, &[&user_asset], "net")),
+        ],
+        "custody",
+    )
+}
+
+fn confirmed(v: &Value) -> Enc {
+    cmap(
+        v,
+        &[
+            ("last", &|p: &Value| null_or(p, position)),
+            ("unconfirmed", &|p: &Value| null_or(p, position)),
+        ],
+        "confirmed",
+    )
+}
+
+/// Encodes a state, every check of the schema's types applied, as the oracle's `snapshot`.
+fn snapshot(v: &Value) -> Enc {
+    cmap(
+        v,
+        &[
+            ("format", &|x: &Value| fixed_int(x, 4, "format")),
+            ("position", &position),
+            ("hash", &|h: &Value| hexbytes(h, 32, "hash")),
+            ("rule_version", &|x: &Value| {
+                one_of(x, &[1, 2], "rule_version")
+            }),
+            ("record_format", &|x: &Value| {
+                fixed_int(x, 2, "record_format")
+            }),
+            ("assets", &assets),
+            ("rails", &rails),
+            ("operators", &operators),
+            ("limits", &limits),
+            ("markets", &|m: &Value| null_or(m, markets)),
+            ("markets_next", &|m: &Value| null_or(m, markets)),
+            ("terms", &terms),
+            ("book", &book),
+            ("custody", &custody),
+            ("confirmed", &confirmed),
+        ],
+        "snapshot",
+    )
+}
+
+fn list(v: &Value) -> &[Value] {
+    items(v).map_or(&[], Vec::as_slice)
+}
+
+fn text_str(v: &Value) -> &str {
+    match v {
+        Value::Text(s) => s,
+        _ => "",
+    }
+}
+
+fn number(v: &Value) -> i128 {
+    int(v).unwrap_or(0)
+}
+
+/// Every batch the book names has a `batches` entry.
+fn batches_named(bk: &Value) -> Result<(), String> {
+    let eng = get(bk, "engine");
+    let known: Vec<Value> = list(get(bk, "batches"))
+        .iter()
+        .filter_map(|p| list(p).first().cloned())
+        .collect();
+    let mut named: Vec<Value> = Vec::new();
+    for l in list(get(eng, "live")) {
+        named.push(get(get(list(l).get(1).unwrap_or(&Value::Null), "open"), "batch").clone());
+    }
+    for g in list(get(eng, "gone")) {
+        named.push(
+            list(list(g).get(1).unwrap_or(&Value::Null))
+                .get(2)
+                .cloned()
+                .unwrap_or(Value::Null),
+        );
+    }
+    for r in list(get(eng, "rotation")) {
+        named.push(list(r).get(1).cloned().unwrap_or(Value::Null));
+    }
+    for acc in list(get(eng, "accounts")) {
+        for a in list(get(list(acc).get(1).unwrap_or(&Value::Null), "answers")) {
+            named.push(get(list(a).get(1).unwrap_or(&Value::Null), "batch").clone());
+        }
+    }
+    let sealed = get(eng, "sealed");
+    if *sealed != Value::Null {
+        named.push(get(sealed, "batch").clone());
+        named.extend(
+            list(get(sealed, "orders"))
+                .iter()
+                .map(|o| get(o, "batch").clone()),
+        );
+    }
+    for b in &named {
+        need(*b == Value::Null || known.contains(b), || {
+            format!("batch {} has no batches entry", repr(b))
+        })?;
+    }
+    Ok(())
+}
+
+/// The sealed batch agrees between the book and the engine and with its live orders.
+fn sealed_consistent(bk: &Value) -> Result<(), String> {
+    let eng = get(bk, "engine");
+    let sealed = get(eng, "sealed");
+    need(
+        (*get(bk, "sealed") == Value::Null) == (*sealed == Value::Null),
+        || "book.sealed and engine.sealed disagree on whether a batch is sealed".to_owned(),
+    )?;
+    let live_sealed: BTreeMap<i128, &Value> = list(get(eng, "live"))
+        .iter()
+        .filter_map(|l| match list(l) {
+            [k, o] if *get(get(o, "open"), "sealed") == Value::Bool(true) => Some((number(k), o)),
+            _ => None,
+        })
+        .collect();
+    if *sealed == Value::Null {
+        need(live_sealed.is_empty(), || {
+            "a live order is sealed but no batch is".to_owned()
+        })?;
+    } else {
+        let at = list(get(bk, "batches"))
+            .iter()
+            .find(|p| list(p).first() == Some(get(sealed, "batch")))
+            .and_then(|p| list(p).get(1));
+        need(Some(get(bk, "sealed")) == at, || {
+            "book.sealed is not the sealed batch's position".to_owned()
+        })?;
+        need(get(bk, "reference") == get(sealed, "reference"), || {
+            "book.reference is not the sealed batch's frozen reference".to_owned()
+        })?;
+        let ids: Vec<i128> = list(get(sealed, "orders"))
+            .iter()
+            .map(|o| number(get(o, "id")))
+            .collect();
+        need(
+            ids == live_sealed.keys().copied().collect::<Vec<_>>(),
+            || "the sealed orders are not the sealed live orders".to_owned(),
+        )?;
+        for o in list(get(sealed, "orders")) {
+            let id = number(get(o, "id"));
+            let lo = live_sealed.get(&id).copied().unwrap_or(&Value::Null);
+            let open = get(lo, "open");
+            let same = get(o, "account") == get(lo, "account")
+                && ["side", "price", "lots", "batch", "seq"]
+                    .iter()
+                    .all(|k| get(o, k) == get(open, k));
+            need(same, || {
+                format!("sealed order {id} differs from its live order")
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// `placed` holds exactly the answered client order ids.
+fn placed_consistent(bk: &Value) -> Result<(), String> {
+    let eng = get(bk, "engine");
+    let mut answered: Vec<(String, i128)> = list(get(eng, "accounts"))
+        .iter()
+        .flat_map(|acc| {
+            let a = text_str(list(acc).first().unwrap_or(&Value::Null)).to_owned();
+            list(get(list(acc).get(1).unwrap_or(&Value::Null), "answers"))
+                .iter()
+                .map(move |c| (a.clone(), number(list(c).first().unwrap_or(&Value::Null))))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    answered.sort();
+    let mut placed: Vec<(String, i128)> = list(get(bk, "placed"))
+        .iter()
+        .map(|p| {
+            (
+                text_str(list(p).first().unwrap_or(&Value::Null)).to_owned(),
+                number(list(p).get(1).unwrap_or(&Value::Null)),
+            )
+        })
+        .collect();
+    placed.sort();
+    need(placed == answered, || {
+        "placed does not match the answers".to_owned()
+    })
+}
+
+/// The book's own rules, as encoding 3 holds them (the oracle's `consistent`).
+fn consistent(state: &Value) -> Result<(), String> {
+    let bk = get(state, "book");
+    batches_named(bk)?;
+    sealed_consistent(bk)?;
+    placed_consistent(bk)
+}
+
+fn asset_of(rail: &str) -> &str {
+    rail.split_once('/').map_or("", |(a, _)| a)
+}
+
+fn network_of(rail: &str) -> &str {
+    rail.split_once('/').map_or("", |(_, n)| n)
+}
+
+fn fee_coin(rail: &str) -> &'static str {
+    match network_of(rail).split('-').next() {
+        Some("bitcoin") => "BTC",
+        Some("ethereum") => "ETH",
+        _ => "TRX",
+    }
+}
+
+fn minimum(asset: &str) -> i128 {
+    match asset {
+        "BTC" => 10_000,
+        "USDT" => 1_000_000,
+        _ => 0,
+    }
+}
+
+fn hard_maximum(asset: &str) -> i128 {
+    match asset {
+        "BTC" => 2_100_000_000_000_000,
+        "ETH" => 1_000_000_000_000_000_000_000_000_000,
+        _ => 1_000_000_000_000_000_000,
+    }
+}
+
+fn pair(entry: &Value) -> (&[Value], &Value) {
+    match list(entry).split_last() {
+        Some((value, keys)) => (keys, value),
+        None => (&[], &Value::Null),
+    }
+}
+
+fn key_text(entry: &Value, i: usize) -> &str {
+    text_str(pair(entry).0.get(i).unwrap_or(&Value::Null))
+}
+
+/// The rails follow section 2 and every rail the custody state names is one of them.
+fn rails_consistent(state: &Value) -> Result<(), String> {
+    let c = get(state, "custody");
+    let rails_given = list(get(state, "rails"));
+    for r in rails_given {
+        let id = text_str(get(r, "rail"));
+        need(number(get(r, "minimum")) == minimum(asset_of(id)), || {
+            format!(
+                "rails: {id} has minimum {}, not its asset's",
+                repr(get(r, "minimum"))
+            )
+        })?;
+        need(
+            (*get(r, "token") != Value::Null) == (asset_of(id) == "USDT"),
+            || format!("rails: {id} names a token only if it is a USDT rail"),
+        )?;
+    }
+    let tokens: Vec<(String, String)> = rails_given
+        .iter()
+        .filter(|r| *get(r, "token") != Value::Null)
+        .map(|r| {
+            (
+                network_of(text_str(get(r, "rail"))).to_owned(),
+                text_str(get(r, "token")).to_owned(),
+            )
+        })
+        .collect();
+    need(
+        tokens.len() == tokens.iter().collect::<BTreeSet<_>>().len(),
+        || "rails: two rails on one network share a token".to_owned(),
+    )?;
+    let known: BTreeSet<&str> = rails_given
+        .iter()
+        .map(|r| text_str(get(r, "rail")))
+        .collect();
+    let mut named: Vec<&str> = list(get(c, "addresses"))
+        .iter()
+        .map(|k| key_text(k, 1))
+        .collect();
+    named.extend(
+        list(get(c, "house_addresses"))
+            .iter()
+            .map(|h| text_str(list(h).first().unwrap_or(&Value::Null))),
+    );
+    named.extend(
+        list(get(c, "withdrawals"))
+            .iter()
+            .map(|w| text_str(get(pair(w).1, "rail"))),
+    );
+    named.extend(list(get(c, "cursors")).iter().map(|k| key_text(k, 0)));
+    for r in named {
+        need(known.contains(r), || {
+            format!("rail {r} is not one of the snapshot's rails")
+        })?;
+    }
+    Ok(())
+}
+
+/// No user account is a ledger id; debt, suspense, fees and the pause follow section 3.
+fn accounts_consistent(state: &Value) -> Result<(), String> {
+    let c = get(state, "custody");
+    let eng = get(get(state, "book"), "engine");
+    let accounts = list(get(eng, "accounts"));
+    let mut users: Vec<&str> = Vec::new();
+    for key in ["held", "debt", "daily", "addresses", "client_ids"] {
+        users.extend(list(get(c, key)).iter().map(|k| key_text(k, 0)));
+    }
+    users.extend(accounts.iter().map(|a| key_text(a, 0)));
+    for a in users {
+        need(ledger_of(a).is_none(), || {
+            format!("account {a} is a ledger id outside ledgers")
+        })?;
+    }
+    for d in list(get(c, "debt")) {
+        let (a, asset_id) = (key_text(d, 0), key_text(d, 1));
+        let funds = accounts
+            .iter()
+            .find(|e| key_text(e, 0) == a)
+            .map_or(&Value::Null, |e| get(pair(e).1, "funds"));
+        let key = if asset_id == "BTC" {
+            "btc_available"
+        } else {
+            "usdt_available"
+        };
+        need(number(get(funds, key)) == 0, || {
+            format!("account {a} has debt in {asset_id} but available in the engine")
+        })?;
+    }
+    for l in list(get(c, "ledgers")) {
+        let lid = key_text(l, 0);
+        if ledger_of(lid).is_some_and(|(role, _)| role == "02") {
+            let v = list(pair(l).1);
+            need(
+                v.first() != Some(&Value::Bool(true)) || v.get(1) == Some(&Value::Int(0)),
+                || format!("suspense {lid} is negative"),
+            )?;
+        }
+    }
+    need(list(get(c, "fees")).is_empty(), || {
+        "fees: not empty, but every format-2 withdrawal fee is 0".to_owned()
+    })?;
+    let mut want_paused: Vec<&str> = list(get(c, "reconciled"))
+        .iter()
+        .filter(|r| list(get(pair(r).1, "difference")).first() == Some(&Value::Bool(true)))
+        .map(|r| key_text(r, 0))
+        .collect();
+    want_paused.sort_unstable();
+    let have_paused: Vec<&str> = list(get(c, "paused")).iter().map(text_str).collect();
+    need(have_paused == want_paused, || {
+        format!(
+            "paused {} is not the assets with a negative difference {}",
+            names(&have_paused),
+            names(&want_paused)
+        )
+    })?;
+    Ok(())
+}
+
+/// Client ids name their withdrawals and every position is at or before the snapshot's.
+fn positions_consistent(state: &Value) -> Result<(), String> {
+    let c = get(state, "custody");
+    let withdrawals = list(get(c, "withdrawals"));
+    let mut ids: Vec<(String, i128, i128)> = withdrawals
+        .iter()
+        .map(|w| {
+            let (k, v) = pair(w);
+            (
+                text_str(get(v, "account")).to_owned(),
+                number(get(v, "client_id")),
+                number(k.first().unwrap_or(&Value::Null)),
+            )
+        })
+        .collect();
+    ids.sort();
+    let mut given: Vec<(String, i128, i128)> = list(get(c, "client_ids"))
+        .iter()
+        .map(|x| {
+            let l = list(x);
+            (
+                text_str(l.first().unwrap_or(&Value::Null)).to_owned(),
+                number(l.get(1).unwrap_or(&Value::Null)),
+                number(l.get(2).unwrap_or(&Value::Null)),
+            )
+        })
+        .collect();
+    given.sort();
+    need(given == ids, || {
+        "client_ids is not each withdrawal's account and client id".to_owned()
+    })?;
+    let at = number(get(get(state, "position"), "seq"));
+    for w in withdrawals {
+        let i = number(pair(w).0.first().unwrap_or(&Value::Null));
+        need(i < at, || {
+            format!("withdrawal {i} is not before the snapshot's position {at}")
+        })?;
+    }
+    for r in list(get(c, "reconciled")) {
+        let a = key_text(r, 0);
+        need(number(get(get(pair(r).1, "cut"), "seq")) <= at, || {
+            format!("the {a} cut is after the snapshot's position")
+        })?;
+    }
+    for key in ["last", "unconfirmed"] {
+        let p = get(get(state, "confirmed"), key);
+        need(*p == Value::Null || number(get(p, "seq")) <= at, || {
+            "a confirmed position is after the snapshot's position".to_owned()
+        })?;
+    }
+    Ok(())
+}
+
+/// The custody state's rules (the oracle's `custody_consistent`).
+fn custody_consistent(state: &Value) -> Result<(), String> {
+    rails_consistent(state)?;
+    accounts_consistent(state)?;
+    positions_consistent(state)?;
+    let c = get(state, "custody");
+    let withdrawals = list(get(c, "withdrawals"));
+    let mut holds: BTreeMap<(String, String), BigInt> = BTreeMap::new();
+    for w in withdrawals {
+        withdrawal_consistent(w, &mut holds)?;
+    }
+    let given_held: BTreeMap<(String, String), BigInt> = list(get(c, "held"))
+        .iter()
+        .map(|h| {
+            (
+                (key_text(h, 0).to_owned(), key_text(h, 1).to_owned()),
+                big(number(pair(h).1)),
+            )
+        })
+        .collect();
+    need(given_held == holds, || {
+        "held is not the open withdrawals' amount plus fee per account and asset".to_owned()
+    })?;
+    for d in list(get(c, "dispositions")) {
+        disposition_consistent(d)?;
+    }
+    conserved(state)
+}
+
+/// A withdrawal's attempts and the broadcasts and settlements naming them.
+fn attempts_consistent(id: i128, w: &Value, state: &str) -> Result<(), String> {
+    let attempts = list(get(w, "attempts"));
+    let count = attempts.len();
+    let attempt_at = |e: &Value| {
+        usize::try_from(number(get(e, "attempt")))
+            .ok()
+            .and_then(|a| a.checked_sub(1))
+            .and_then(|a| attempts.get(a))
+    };
+    if ["requested", "cancelled"].contains(&state) {
+        need(count == 0, || {
+            format!("withdrawal {id} is {state} with attempts")
+        })?;
+    }
+    for b in list(get(w, "broadcasts")) {
+        need(attempt_at(b).is_some(), || {
+            format!(
+                "withdrawal {id}: a broadcast names attempt {} it does not have",
+                repr(get(b, "attempt"))
+            )
+        })?;
+    }
+    let settlements: Vec<&Value> = list(get(w, "completions"))
+        .iter()
+        .chain(list(get(w, "paid_twice")))
+        .collect();
+    for e in &settlements {
+        let a = attempt_at(e).ok_or_else(|| {
+            format!(
+                "withdrawal {id}: a settlement names attempt {} it does not have",
+                repr(get(e, "attempt"))
+            )
+        })?;
+        need(
+            get(a, "txid") == get(e, "txid") && get(a, "network_fee") == get(e, "network_fee"),
+            || format!("withdrawal {id}: a settlement's txid or network fee is not its attempt's"),
+        )?;
+    }
+    if let Some(first) = attempts.first() {
+        need(text_str(get(first, "kind")) == "send", || {
+            format!("withdrawal {id}: its first attempt is not a send")
+        })?;
+    }
+    if state == "sending" {
+        need(
+            attempts
+                .last()
+                .is_some_and(|a| *get(a, "sent") == Value::Bool(false)),
+            || format!("withdrawal {id}: sending, but its newest attempt is sent"),
+        )?;
+    }
+    for e in &settlements {
+        let kind = attempt_at(e).map_or("", |a| text_str(get(a, "kind")));
+        need(["send", "bump"].contains(&kind), || {
+            format!("withdrawal {id}: a cancel attempt is settled")
+        })?;
+    }
+    Ok(())
+}
+
+/// Each attempt's completion and paid-twice occurrences are 1 to n.
+fn settled_consistent(id: i128, w: &Value) -> Result<(), String> {
+    let mut per_attempt: BTreeMap<i128, Vec<i128>> = BTreeMap::new();
+    for e in list(get(w, "completions"))
+        .iter()
+        .chain(list(get(w, "paid_twice")))
+    {
+        per_attempt
+            .entry(number(get(e, "attempt")))
+            .or_default()
+            .push(number(get(e, "occurrence")));
+    }
+    for (a, mut occ) in per_attempt {
+        occ.sort_unstable();
+        let len = occ.len();
+        need(
+            occ.iter().copied().eq(1..=i128::try_from(len).unwrap_or(0)),
+            || format!("withdrawal {id}: attempt {a}'s occurrences are not 1 to {len}"),
+        )?;
+    }
+    Ok(())
+}
+
+/// Which completions, paid-twice records and failures are live, by the state.
+fn liveness_consistent(id: i128, w: &Value, state: &str) -> Result<(), String> {
+    let failures = list(get(w, "failures"));
+    need(
+        failures
+            .iter()
+            .map(|e| number(get(e, "occurrence")))
+            .eq(1..=i128::try_from(failures.len()).unwrap_or(0)),
+        || format!("withdrawal {id}: failure occurrences are not 1 to n"),
+    )?;
+    let live_c: Vec<&Value> = list(get(w, "completions"))
+        .iter()
+        .filter(|e| *get(e, "live") == Value::Bool(true))
+        .collect();
+    need(live_c.len() == usize::from(state == "completed"), || {
+        format!(
+            "withdrawal {id}: {} live completions in {state}",
+            live_c.len()
+        )
+    })?;
+    let live_p: Vec<i128> = list(get(w, "paid_twice"))
+        .iter()
+        .filter(|e| *get(e, "live") == Value::Bool(true))
+        .map(|e| number(get(e, "attempt")))
+        .collect();
+    need(
+        live_p.len() == live_p.iter().collect::<BTreeSet<_>>().len()
+            && live_p.iter().all(|a| {
+                live_c
+                    .first()
+                    .is_none_or(|c| *a != number(get(c, "attempt")))
+            }),
+        || {
+            format!(
+                "withdrawal {id}: a live paid-twice record on the completed attempt, or two on one attempt"
+            )
+        },
+    )?;
+    need(live_p.is_empty() || state == "completed", || {
+        format!("withdrawal {id}: a live paid-twice record outside completed")
+    })?;
+    need(number(get(w, "fee")) == 0, || {
+        format!("withdrawal {id}: a fee other than 0 (format 2)")
+    })?;
+    let live_f = failures
+        .iter()
+        .filter(|e| *get(e, "live") == Value::Bool(true))
+        .count();
+    need(live_f == usize::from(state == "failed"), || {
+        format!("withdrawal {id}: {live_f} live failures in {state}")
+    })?;
+    Ok(())
+}
+
+/// Each failure's proof names the send and bump attempts of its time and its fee is theirs.
+fn failures_consistent(id: i128, w: &Value) -> Result<(), String> {
+    let attempts = list(get(w, "attempts"));
+    let failures = list(get(w, "failures"));
+    let sends: Vec<i128> = attempts
+        .iter()
+        .zip(1_i128..)
+        .filter(|(a, _)| ["send", "bump"].contains(&text_str(get(a, "kind"))))
+        .map(|(_, n)| n)
+        .collect();
+    let ours: BTreeMap<&str, i128> = attempts
+        .iter()
+        .map(|a| (text_str(get(a, "txid")), number(get(a, "network_fee"))))
+        .collect();
+    let lengths: Vec<usize> = failures
+        .iter()
+        .map(|e| list(get(e, "proof")).len())
+        .collect();
+    need(lengths.windows(2).all(|w| w[0] <= w[1]), || {
+        format!(
+            "withdrawal {id}: a later failure's proof names fewer attempts than an earlier one's"
+        )
+    })?;
+    for e in failures {
+        let proof = list(get(e, "proof"));
+        let named: Vec<i128> = proof.iter().map(|p| number(get(p, "attempt"))).collect();
+        if *get(e, "live") == Value::Bool(true) {
+            need(named == sends, || {
+                format!(
+                    "withdrawal {id}: the live failure's proof does not name every send and bump"
+                )
+            })?;
+        } else {
+            need(sends.starts_with(&named), || {
+                format!(
+                    "withdrawal {id}: a reversed failure's proof is not the send and bump attempts of its time"
+                )
+            })?;
+        }
+        let spent: BTreeSet<&str> = proof
+            .iter()
+            .flat_map(|p| {
+                list(get(p, "spenders"))
+                    .iter()
+                    .map(|s| text_str(get(s, "txid")))
+            })
+            .collect();
+        let fee = sum(spent.iter().filter_map(|x| ours.get(x).copied()));
+        need(big(number(get(e, "network_fee"))) == fee, || {
+            format!("withdrawal {id}: a failure's network fee is not its spenders' prepared fees")
+        })?;
+    }
+    Ok(())
+}
+
+fn withdrawal_consistent(
+    entry: &Value,
+    holds: &mut BTreeMap<(String, String), BigInt>,
+) -> Result<(), String> {
+    let (keys, w) = pair(entry);
+    let id = number(keys.first().unwrap_or(&Value::Null));
+    let state = text_str(get(w, "state"));
+    if ["requested", "sending", "in_flight"].contains(&state) {
+        let key = (
+            text_str(get(w, "account")).to_owned(),
+            asset_of(text_str(get(w, "rail"))).to_owned(),
+        );
+        let held = holds.remove(&key).unwrap_or_default();
+        let more = sum([number(get(w, "amount")), number(get(w, "fee"))]);
+        holds.insert(key, [held, more].into_iter().sum());
+    }
+    attempts_consistent(id, w, state)?;
+    settled_consistent(id, w)?;
+    liveness_consistent(id, w, state)?;
+    failures_consistent(id, w)
+}
+
+fn disposition_consistent(entry: &Value) -> Result<(), String> {
+    let (k, d) = pair(entry);
+    let ident = identity_of(k.first().unwrap_or(&Value::Null))?;
+    let kind = text_str(get(d, "kind"));
+    let claimed = ident["amount"].as_str().unwrap_or("");
+    let within = claimed.len() < 39 && claimed.parse::<i128>().is_ok_and(|n| n <= AMOUNT);
+    need(["foreign", "quarantined"].contains(&kind) || within, || {
+        "a disposition of our asset, live or not, is at most 2^126; only a foreign or quarantined one may claim up to 2^256 - 1".to_owned()
+    })?;
+    let account = get(d, "account");
+    let asset = get(d, "asset");
+    match kind {
+        "credited" => need(
+            matches!(account, Value::Text(a) if ledger_of(a).is_none())
+                && matches!(asset, Value::Text(s) if USER_ASSETS.contains(&s.as_str())),
+            || "a credited disposition names its user and a user asset".to_owned(),
+        )?,
+        "suspense" => need(
+            *asset != Value::Null && *account == Value::Text(ledger_id("02", text_str(asset))),
+            || "a suspense disposition names its asset's suspense".to_owned(),
+        )?,
+        "house" => need(
+            *asset != Value::Null && *account == Value::Text(ledger_id("01", text_str(asset))),
+            || "a house disposition names its asset's house".to_owned(),
+        )?,
+        "quarantined" => need(*account == Value::Null && *asset != Value::Null, || {
+            "a quarantined disposition names its asset and no account".to_owned()
+        })?,
+        _ => need(*account == Value::Null && *asset == Value::Null, || {
+            "a foreign disposition names no account or asset".to_owned()
+        })?,
+    }
+    need(
+        *get(d, "credited_to") == Value::Null || kind == "suspense",
+        || "credited_to is set only for a suspense entry".to_owned(),
+    )
+}
+
+fn total(entries: &Value, asset: &str) -> i128 {
+    list(entries)
+        .iter()
+        .find(|e| key_text(e, 0) == asset)
+        .map_or(0, |e| number(pair(e).1))
+}
+
+fn big(n: i128) -> BigInt {
+    BigInt::from(n)
+}
+
+fn negated(n: BigInt) -> BigInt {
+    let (sign, magnitude) = n.into_parts();
+    let flipped = match sign {
+        Sign::Minus => Sign::Plus,
+        Sign::Plus => Sign::Minus,
+        Sign::NoSign => Sign::NoSign,
+    };
+    BigInt::from_biguint(flipped, magnitude)
+}
+
+/// A sum as the oracle's Python makes it, with no bound, so a hostile state reaches the check
+/// that names its breach.
+fn sum(values: impl IntoIterator<Item = i128>) -> BigInt {
+    values.into_iter().map(BigInt::from).sum()
+}
+
+fn live(v: &Value) -> bool {
+    *get(v, "live") == Value::Bool(true)
+}
+
+/// U of section 4's equation: the engine's available and reserved, plus the holds, less debt.
+fn users(state: &Value, a: &str) -> BigInt {
+    let c = get(state, "custody");
+    let eng = get(get(state, "book"), "engine");
+    let keys = match a {
+        "BTC" => ["btc_available", "btc_reserved"],
+        "USDT" => ["usdt_available", "usdt_reserved"],
+        _ => return BigInt::default(),
+    };
+    let engine = sum(list(get(eng, "accounts")).iter().flat_map(|acc| {
+        let f = get(pair(acc).1, "funds");
+        keys.map(|k| number(get(f, k)))
+    }));
+    let of_asset = |key: &str| {
+        sum(list(get(c, key))
+            .iter()
+            .filter(|e| key_text(e, 1) == a)
+            .map(|e| number(pair(e).1)))
+    };
+    [engine, of_asset("held"), negated(of_asset("debt"))]
+        .into_iter()
+        .sum()
+}
+
+/// I: the live credited, suspense and house dispositions of the asset.
+fn inflow(c: &Value, a: &str) -> Result<BigInt, String> {
+    let mut amounts: Vec<BigInt> = Vec::new();
+    for d in list(get(c, "dispositions")) {
+        let (k, v) = pair(d);
+        let kind = text_str(get(v, "kind"));
+        if live(v) && !["foreign", "quarantined"].contains(&kind) && text_str(get(v, "asset")) == a
+        {
+            let ident = identity_of(k.first().unwrap_or(&Value::Null))?;
+            let amount: BigInt = ident["amount"]
+                .as_str()
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| "identity: amount is not a decimal string".to_owned())?;
+            amounts.push(amount);
+        }
+    }
+    Ok(amounts.into_iter().sum())
+}
+
+/// O: the live completions' and paid-twice records' amounts, and every live outcome's network
+/// fee in the rail's fee coin.
+fn outflow(c: &Value, a: &str) -> BigInt {
+    let mut total: Vec<i128> = Vec::new();
+    for w in list(get(c, "withdrawals")) {
+        let w = pair(w).1;
+        let r = text_str(get(w, "rail"));
+        for e in list(get(w, "completions"))
+            .iter()
+            .chain(list(get(w, "paid_twice")))
+        {
+            if live(e) && asset_of(r) == a {
+                total.push(number(get(w, "amount")));
+            }
+            if live(e) && fee_coin(r) == a {
+                total.push(number(get(e, "network_fee")));
+            }
+        }
+        for e in list(get(w, "failures")) {
+            if live(e) && fee_coin(r) == a {
+                total.push(number(get(e, "network_fee")));
+            }
+        }
+    }
+    sum(total)
+}
+
+/// Section 4's equation and the gross flow, per asset, on this state.
+fn conserved(state: &Value) -> Result<(), String> {
+    let c = get(state, "custody");
+    let eng = get(get(state, "book"), "engine");
+    for a in ASSET_IDS {
+        let ledgers = sum(list(get(c, "ledgers"))
+            .iter()
+            .filter(|l| ledger_of(key_text(l, 0)).is_some_and(|(_, s)| s == *a))
+            .map(|l| signed_value(pair(l).1)));
+        let engine_fees = if *a == "USDT" {
+            number(get(eng, "fee_account"))
+        } else {
+            0
+        };
+        let fees = sum([total(get(c, "fees"), a), engine_fees]);
+        let base = big(total(get(c, "baseline"), a));
+        let adjusted = big(list(get(c, "adjusted"))
+            .iter()
+            .find(|e| key_text(e, 0) == *a)
+            .map_or(0, |e| signed_value(pair(e).1)));
+        let (inflow, outflow) = (inflow(c, a)?, outflow(c, a));
+        let left: BigInt = [users(state, a), ledgers, fees].into_iter().sum();
+        let right: BigInt = [
+            base.clone(),
+            inflow.clone(),
+            negated(outflow.clone()),
+            adjusted.clone(),
+        ]
+        .into_iter()
+        .sum();
+        need(left == right, || {
+            format!("{a}: U + S + H + F = {left} is not B + I - O + J = {right}")
+        })?;
+        let covered: BigInt = [
+            base,
+            inflow,
+            outflow,
+            BigInt::from(adjusted.magnitude().clone()),
+        ]
+        .into_iter()
+        .sum();
+        let flow = big(total(get(c, "flow"), a));
+        need(flow >= covered, || {
+            format!(
+                "{a}: flow {flow} is below B + I + O + |J| = {covered}, which it counts at least"
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// The limits' rules (the oracle's `limits_consistent`).
+fn limits_consistent(state: &Value) -> Result<(), String> {
+    for e in list(get(state, "limits")) {
+        let [a, ceiling, day, exchange_day, net] = list(e) else {
+            continue;
+        };
+        let asset_id = text_str(a);
+        let ceiling = number(ceiling);
+        let floor = list(get(state, "rails"))
+            .iter()
+            .filter(|r| asset_of(text_str(get(r, "rail"))) == asset_id)
+            .map(|r| number(get(r, "minimum")))
+            .max()
+            .unwrap_or(0);
+        need(1 <= ceiling, || {
+            format!("limits: {asset_id}'s ceiling {ceiling} is below 1")
+        })?;
+        need(ceiling <= hard_maximum(asset_id), || {
+            format!("limits: {asset_id}'s ceiling {ceiling} is above its hard maximum")
+        })?;
+        need(ceiling >= floor, || {
+            format!("limits: {asset_id}'s ceiling {ceiling} is below its rails' minimum {floor}")
+        })?;
+        if USER_ASSETS.contains(&asset_id) {
+            need(*day != Value::Null && number(day) <= ceiling, || {
+                format!(
+                    "limits: {asset_id}'s day {} is not at most its ceiling",
+                    repr(day)
+                )
+            })?;
+            for (name, cap) in [("exchange_day", exchange_day), ("net", net)] {
+                need(
+                    *cap == Value::Null || number(cap) <= hard_maximum(asset_id),
+                    || {
+                        format!(
+                            "limits: {asset_id}'s {name} {} is above its hard maximum",
+                            repr(cap)
+                        )
+                    },
+                )?;
+            }
+        } else {
+            need(*day == Value::Null, || {
+                format!("limits: {asset_id} is a gas asset with a day")
+            })?;
+            need(*exchange_day == Value::Null && *net == Value::Null, || {
+                format!("limits: {asset_id} is a gas asset with an exchange_day or a net")
+            })?;
+        }
+    }
+    let c = get(state, "custody");
+    let daily = list(get(c, "daily"));
+    let kept: BTreeMap<&str, &Value> = list(get(c, "exchange_daily"))
+        .iter()
+        .map(|e| (key_text(e, 0), pair(e).1))
+        .collect();
+    let with_daily: BTreeSet<&str> = daily.iter().map(|d| key_text(d, 1)).collect();
+    need(
+        kept.keys().copied().collect::<BTreeSet<_>>() == with_daily,
+        || {
+            format!(
+                "exchange_daily: {} is not exactly the assets with a daily entry",
+                names(&kept.keys().copied().collect::<Vec<_>>())
+            )
+        },
+    )?;
+    for (asset_id, entry) in kept {
+        let days: Vec<&Value> = daily
+            .iter()
+            .filter(|d| key_text(d, 1) == asset_id)
+            .map(|d| pair(d).1)
+            .collect();
+        let latest = days
+            .iter()
+            .map(|d| number(get(d, "day")))
+            .max()
+            .unwrap_or(0);
+        let same = sum(days
+            .iter()
+            .filter(|d| number(get(d, "day")) == latest)
+            .map(|d| number(get(d, "amount"))));
+        need(
+            number(get(entry, "day")) == latest && big(number(get(entry, "amount"))) == same,
+            || {
+                format!(
+                    "exchange_daily: {asset_id}'s {} is not the accounts' latest day {latest} and its sum {same}",
+                    repr(entry)
+                )
+            },
+        )?;
+    }
+    Ok(())
+}
+
+/// The market limits' rules (the oracle's `markets_consistent`).
+fn markets_consistent(state: &Value) -> Result<(), String> {
+    let now = get(state, "markets");
+    let upcoming = get(state, "markets_next");
+    if number(get(state, "rule_version")) == 2 {
+        need(*now != Value::Null, || {
+            "markets: a version-2 open batch has no market limits in force".to_owned()
+        })?;
+    } else {
+        need(*now == Value::Null, || {
+            "markets: a version-1 open batch, between an upgrade and its first seal, has market limits in force".to_owned()
+        })?;
+        need(*upcoming != Value::Null, || {
+            "markets_next: a version-1 open batch after an upgrade has no market limits waiting"
+                .to_owned()
+        })?;
+    }
+    need(*upcoming == Value::Null || upcoming != now, || {
+        "markets_next: equal to markets, which clears it (section 9)".to_owned()
+    })
+}
+
+/// Encodes a state, refusing one that breaks any rule of the schema, as the oracle does: the
+/// types first, then the book's, the custody state's, the limits' and the market limits' rules.
+pub(crate) fn encode_state(v: &Value) -> Enc {
+    let bytes = snapshot(v)?;
+    consistent(v)?;
+    custody_consistent(v)?;
+    limits_consistent(v)?;
+    markets_consistent(v)?;
+    Ok(bytes)
+}
+
+/// Reads an encoding-4 object back into its state: the bytes must be CBOR of the schema's
+/// shapes, exactly the bytes [`encode_state`] makes of what they hold, and the state must pass
+/// every rule. The error names the first check failed, for the page.
+pub(crate) fn decode(bytes: &[u8]) -> Result<Value, String> {
+    let mut at = 0_usize;
+    let v = read(bytes, &mut at, 0)?;
+    need(at == bytes.len(), || {
+        "unreadable: bytes after the object".to_owned()
+    })?;
+    let again = snapshot(&v)?;
+    need(again == bytes, || {
+        "not encoding 4's canonical bytes for the state it holds".to_owned()
+    })?;
+    encode_state(&v)?;
+    Ok(v)
+}
+
+fn byte(bytes: &[u8], at: &mut usize) -> Result<u8, String> {
+    let b = *bytes.get(*at).ok_or("unreadable: the bytes end early")?;
+    *at = at.checked_add(1).ok_or("unreadable: past the end")?;
+    Ok(b)
+}
+
+/// The next `len` bytes, the cursor moved past them.
+fn take<'a>(bytes: &'a [u8], at: &mut usize, len: u128) -> Result<&'a [u8], String> {
+    let end = usize::try_from(len)
+        .ok()
+        .and_then(|len| at.checked_add(len))
+        .ok_or("unreadable: a length past the bytes")?;
+    let out = bytes
+        .get(*at..end)
+        .ok_or("unreadable: a length past the bytes")?;
+    *at = end;
+    Ok(out)
+}
+
+fn argument(bytes: &[u8], at: &mut usize, info: u8) -> Result<u128, String> {
+    let width = match info {
+        0..=23 => return Ok(u128::from(info)),
+        24 => 1,
+        25 => 2,
+        26 => 4,
+        27 => 8,
+        _ => return Err("unreadable: an indefinite length or a reserved head".to_owned()),
+    };
+    Ok(take(bytes, at, width)?
+        .iter()
+        .fold(0_u128, |n, b| (n << 8) | u128::from(*b)))
+}
+
+fn count(n: u128) -> Result<usize, String> {
+    usize::try_from(n).map_err(|_e| "unreadable: a count past the bytes".to_owned())
+}
+
+fn read(bytes: &[u8], at: &mut usize, depth: u8) -> Result<Value, String> {
+    need(depth < 32, || "unreadable: nested too deep".to_owned())?;
+    let deeper = depth.saturating_add(1);
+    let initial = byte(bytes, at)?;
+    let (major, info) = (initial >> 5, initial & 0x1f);
+    if major == 7 {
+        return match info {
+            20 => Ok(Value::Bool(false)),
+            21 => Ok(Value::Bool(true)),
+            22 => Ok(Value::Null),
+            _ => Err("unreadable: a float or simple value".to_owned()),
+        };
+    }
+    let n = argument(bytes, at, info)?;
+    match major {
+        0 => Ok(i128::try_from(n).map_or_else(|_e| Value::Other(n.to_string()), Value::Int)),
+        2 => {
+            let mut hex = String::new();
+            for b in take(bytes, at, n)? {
+                let _ = write!(hex, "{b:02x}");
+            }
+            Ok(Value::Text(hex))
+        }
+        3 => std::str::from_utf8(take(bytes, at, n)?)
+            .map(|s| Value::Text(s.to_owned()))
+            .map_err(|_e| "unreadable: text that is not UTF-8".to_owned()),
+        4 => {
+            let mut out = Vec::new();
+            for _ in 0..count(n)? {
+                out.push(read(bytes, at, deeper)?);
+            }
+            Ok(Value::Array(out))
+        }
+        5 => {
+            let mut out = BTreeMap::new();
+            for _ in 0..count(n)? {
+                let Value::Text(k) = read(bytes, at, deeper)? else {
+                    return Err("unreadable: a map key that is not text".to_owned());
+                };
+                let v = read(bytes, at, deeper)?;
+                need(out.insert(k, v).is_none(), || {
+                    "unreadable: a map key twice".to_owned()
+                })?;
+            }
+            Ok(Value::Map(out))
+        }
+        6 if n == 2 => {
+            let initial = byte(bytes, at)?;
+            need(initial >> 5 == 2, || {
+                "unreadable: a bignum that is not a byte string".to_owned()
+            })?;
+            let len = argument(bytes, at, initial & 0x1f)?;
+            need(len <= 16, || "unreadable: a bignum past 2^128".to_owned())?;
+            let n = take(bytes, at, len)?
+                .iter()
+                .fold(0_u128, |n, b| (n << 8) | u128::from(*b));
+            Ok(i128::try_from(n).map_or_else(|_e| Value::Other(n.to_string()), Value::Int))
+        }
+        _ => Err(format!("unreadable: major type {major}")),
+    }
+}
