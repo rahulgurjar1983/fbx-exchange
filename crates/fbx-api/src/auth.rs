@@ -4,6 +4,7 @@
 //! allows, and only JSON it has parsed and written again itself.
 
 use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -20,6 +21,7 @@ use crate::sign_in::{self, Login, Refusal, Tables, Ticket};
 
 const FLOWS: [&str; 3] = ["registration", "login", "verification"];
 const BODY_LIMIT: usize = 65_536;
+const INVITE_FILE_LIMIT: usize = 65_536;
 const SETTINGS_METHODS: [(&str, &[&str]); 3] = [
     ("password", &["password"]),
     ("profile", &["traits"]),
@@ -129,6 +131,7 @@ struct Inner {
     transport: Arc<dyn Transport>,
     holdings: Arc<dyn Holdings>,
     tables: Tables,
+    invites: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -206,8 +209,22 @@ impl Proxy {
                 transport,
                 holdings,
                 tables: Tables::new(limits, secret),
+                invites: None,
             }),
         }
+    }
+
+    /// Enables invitation checks using a file that must be readable and well formed.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the file cannot be read or parsed, or if the proxy is already shared.
+    pub fn with_invites(mut self, path: PathBuf) -> Result<Self, ProxyError> {
+        validate_invites(&path)?;
+        let inner = Arc::get_mut(&mut self.inner)
+            .ok_or_else(|| ProxyError("the proxy is already shared".to_owned()))?;
+        inner.invites = Some(path);
+        Ok(self)
     }
 
     /// The `/auth/` routes; everything else under `/auth/` is 404 and reaches nothing.
@@ -218,6 +235,39 @@ impl Proxy {
             .route("/auth/{*rest}", axum::routing::any(proxy))
             .with_state(Arc::clone(&self.inner))
     }
+}
+
+fn parse_invites(bytes: &[u8]) -> Result<Vec<String>, ProxyError> {
+    if bytes.len() > INVITE_FILE_LIMIT {
+        return Err(ProxyError("invite file is too large".to_owned()));
+    }
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_invalid| ProxyError("invite file is not UTF-8".to_owned()))?;
+    let mut addresses = Vec::new();
+    for line in text.split('\n') {
+        let address = line.trim_matches(|c: char| c.is_ascii_whitespace());
+        if address.is_empty() {
+            continue;
+        }
+        if !address.contains('@') || address.chars().any(char::is_whitespace) {
+            return Err(ProxyError(
+                "invite file contains a malformed address".to_owned(),
+            ));
+        }
+        addresses.push(address.to_ascii_lowercase());
+    }
+    Ok(addresses)
+}
+
+/// Checks that an invite file can be read and contains valid entries.
+///
+/// # Errors
+///
+/// Fails if the file cannot be read or parsed.
+pub fn validate_invites(path: &Path) -> Result<(), ProxyError> {
+    let bytes =
+        std::fs::read(path).map_err(|e| ProxyError(format!("cannot read invite file: {e}")))?;
+    parse_invites(&bytes).map(|_| ())
 }
 
 fn route(method: &Method, path: &str) -> Option<Route> {
@@ -703,6 +753,28 @@ impl Inner {
         }
     }
 
+    async fn check_invite(&self, email: Option<&Value>) -> Result<(), Halt> {
+        let Some(path) = &self.invites else {
+            return Ok(());
+        };
+        let bytes = tokio::fs::read(path)
+            .await
+            .map_err(|_unread| unavailable())?;
+        let addresses = parse_invites(&bytes).map_err(|_invalid| unavailable())?;
+        if email
+            .and_then(Value::as_str)
+            .is_some_and(|value| addresses.contains(&value.to_ascii_lowercase()))
+        {
+            Ok(())
+        } else {
+            Err(halt(
+                StatusCode::FORBIDDEN,
+                "invite",
+                "registration is by invitation",
+            ))
+        }
+    }
+
     async fn serve(
         self: &Arc<Self>,
         method: Method,
@@ -745,6 +817,20 @@ impl Inner {
             if !self.tables.join(client) {
                 return Err(rate());
             }
+            if self.invites.is_some() {
+                let parsed: Value = form
+                    .as_deref()
+                    .and_then(|b| serde_json::from_slice(b).ok())
+                    .unwrap_or(Value::Null);
+                if path == "/self-service/registration" {
+                    self.check_invite(parsed.get("traits").and_then(|traits| traits.get("email")))
+                        .await?;
+                } else if path == "/self-service/verification"
+                    && let Some(email) = parsed.get("email")
+                {
+                    self.check_invite(Some(email)).await?;
+                }
+            }
         }
         match kind {
             Route::Flow | Route::Logout => {}
@@ -759,6 +845,11 @@ impl Inner {
                     .unwrap_or(Value::Null);
                 let named = settings_method(&parsed)?;
                 let session = self.session(cookie).await?;
+                if named == "profile"
+                    && let Some(email) = parsed.get("traits").and_then(|traits| traits.get("email"))
+                {
+                    self.check_invite(Some(email)).await?;
+                }
                 if let Err(refused) = self.settings_allowed(&session, named, &parsed).await {
                     if matches!(session, Session::Aal1(_))
                         && refused.0.status() == StatusCode::FORBIDDEN

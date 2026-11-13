@@ -29,7 +29,10 @@ alarms that page the operator (spec 1, later milestones).
 - **Identity (spec 1 part 2):** `-f deploy/compose.identity.yaml` added to the Compose command
   runs Ory Kratos and Mailpit beside the shard; verification codes land in Mailpit at
   `http://127.0.0.1:8025`. Kratos is reached only through the exchange's `/auth/` proxy, on the
-  stack's own port. The try host does not run Kratos until spec 2.
+  stack's own port. The try host does not run Kratos until spec 2. For invite-only registration, add
+  `-f deploy/compose.invites.yaml` after the identity overlay and set `FBX_INVITES_DIR` to a host
+  directory containing `invites`, one email per line; the overlay sets `FBX_REGISTRATION_INVITES`
+  and changes to the file take effect without a restart.
 - **Use the web page:** with the identity overlay, open the stack's port in a browser
   (`http://127.0.0.1:8080/` by default): sign up, enter the emailed code from Mailpit, sign in,
   add the shown key to an authenticator app, then claim the faucet and trade. The page lives in
