@@ -1589,3 +1589,19 @@ async fn a_published_page_outside_one_to_a_thousand_is_refused_by_the_database_l
             .is_empty()
     );
 }
+
+#[tokio::test]
+async fn an_append_with_under_a_millisecond_left_after_its_margin_is_not_sent() {
+    let db = fresh().await;
+    let r = records(5);
+    let mut w = writer(&db, "a", Duration::from_secs(30)).await;
+    let margin = Duration::from_millis(100);
+    let deadline = Instant::now() + margin + Duration::from_micros(900);
+    assert!(
+        !w.append_by(&r, deadline, margin)
+            .await
+            .expect("a refusal, not an error")
+    );
+    assert!(w.tail().await.expect("tail").is_none());
+    w.append(&r).await.expect("the same records still append");
+}
