@@ -58,6 +58,7 @@ async fn connect(url: &str) -> Client {
 
 struct World {
     writer_url: String,
+    admin_url: String,
     store: SegmentStore,
     bucket: String,
     _database: Dropped,
@@ -126,6 +127,7 @@ async fn world() -> World {
         .expect("compliance-mode retention");
     World {
         writer_url: format!("{scheme}://{role}:{password}@{host}"),
+        admin_url: admin_url.clone(),
         store: SegmentStore::new(s3, &bucket),
         bucket,
         _database: database,
@@ -10878,4 +10880,96 @@ async fn a_confirmation_committed_by_a_writer_that_lost_the_answer_is_not_writte
     started.archive().await.expect("archived on");
     let found = confirmations(&started.records().await.expect("records"));
     assert_eq!(found.len(), 1, "the committed one only: {found:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_confirmation_that_cannot_commit_within_two_seconds_of_its_stamp_gives_up_by_then() {
+    let w = world().await;
+    let mut writer = settled_writer(&w, 300_000).await;
+    writer.set_stamp(|| None);
+    assert!(writer.archive().await.is_err(), "put, unconfirmed");
+    let admin_url = w.admin_url.clone();
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut release_rx = Some(release_rx);
+    let stamped = std::sync::Arc::new(std::sync::Mutex::new(None::<std::time::Instant>));
+    let stamped_in = std::sync::Arc::clone(&stamped);
+    let handle = tokio::runtime::Handle::current();
+    writer.set_stamp(move || {
+        if let Some(release) = release_rx.take() {
+            let url = admin_url.clone();
+            let locked = locked_tx.clone();
+            handle.spawn(async move {
+                let (mut client, connection) =
+                    tokio_postgres::connect(&url, NoTls).await.expect("admin");
+                tokio::spawn(connection);
+                let txn = client.transaction().await.expect("begin");
+                txn.execute("SELECT 1 FROM public.lease WHERE id = 1 FOR UPDATE", &[])
+                    .await
+                    .expect("the lease row locked");
+                locked.send(()).expect("signal");
+                let _ = release.await;
+                txn.rollback().await.expect("released");
+            });
+            locked_rx.recv().expect("the lock is held");
+        }
+        *stamped_in.lock().expect("stamp") = Some(std::time::Instant::now());
+        std::thread::sleep(Duration::from_millis(400));
+        Some((UtcMicros::new(T0 + 300_000_000), 300_000))
+    });
+    let failed = writer.archive().await;
+    let since = stamped
+        .lock()
+        .expect("stamp")
+        .expect("a reading was taken")
+        .elapsed();
+    release_tx.send(()).expect("release the lock");
+    assert!(
+        failed.is_err(),
+        "the append could not take the lease row in time"
+    );
+    assert!(
+        since < Duration::from_millis(2_100),
+        "it gave up within 2 s of its stamp, not 2 s after its start: {since:?}"
+    );
+    assert!(writer.is_stopped(), "an unknown result stops the writer");
+    drop(writer);
+    tokio::time::sleep(PAST_LEASE).await;
+    let mut started = w
+        .start_format_2_with("c", signed_custody(regtest()))
+        .await
+        .expect("a start");
+    started.archive().await.expect("archived on");
+    assert_eq!(
+        confirmations(&started.records().await.expect("records")).len(),
+        1,
+        "confirmed once"
+    );
+}
+
+#[tokio::test]
+async fn the_restore_drill_with_a_clock_confirms_a_waiting_segment() {
+    let w = world().await;
+    let mut writer = settled_writer(&w, 300_000).await;
+    writer.set_stamp(|| None);
+    assert!(writer.archive().await.is_err(), "put, unconfirmed");
+    drop(writer);
+    tokio::time::sleep(PAST_LEASE).await;
+    let db = JournalDb::connect(&w.writer_url, "drill", LEASE)
+        .await
+        .expect("the lease is free");
+    let drilled = Writer::start_from_launch_stamped(
+        db,
+        w.store.clone(),
+        G2,
+        UtcMicros::new(T0 + 100_000_000),
+        TEST_CLOCK_ERROR_NS,
+        || Some((UtcMicros::new(T0 + 100_000_000), TEST_CLOCK_ERROR_NS)),
+    )
+    .await
+    .expect("the drill replays from the launch and confirms");
+    assert_eq!(
+        confirmations(&drilled.records().await.expect("records")).len(),
+        1
+    );
 }
