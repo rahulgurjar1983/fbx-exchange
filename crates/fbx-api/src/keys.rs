@@ -83,6 +83,13 @@ impl Permissions {
         if self.withdraw && ranges.is_empty() {
             return Err(KeyError::WithdrawNeedsRange);
         }
+        if let Some(range) = ranges
+            .iter()
+            .map(ToString::to_string)
+            .find(|r| !fbx_journal::canonical_ip_range(r))
+        {
+            return Err(KeyError::InvalidRange(range));
+        }
         Ok(())
     }
 }
@@ -201,6 +208,10 @@ pub enum KeyError {
     WithdrawNeedsRange,
     /// An unknown permission name.
     InvalidPermission(String),
+    /// An IP range not in the canonical form the journal takes: host bits set.
+    InvalidRange(String),
+    /// The operation id names a different request.
+    Conflict,
     /// A key store error.
     Other(String),
 }
@@ -209,8 +220,10 @@ impl fmt::Display for KeyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Stopped => f.write_str("keys: key fence moved"),
+            Self::Conflict => f.write_str("keys: operation conflicts with its original request"),
             Self::WithdrawNeedsRange => f.write_str("keys: withdraw requires an IP range"),
             Self::InvalidPermission(name) => write!(f, "keys: unknown permission {name}"),
+            Self::InvalidRange(range) => write!(f, "keys: {range} is not a canonical IP range"),
             Self::Other(message) => write!(f, "keys: {message}"),
         }
     }
@@ -258,6 +271,28 @@ impl From<tokio_postgres::Error> for KeyError {
 enum Made {
     Creating,
     Active,
+}
+
+/// Result of a production creation. Only the inserting call receives a secret.
+pub struct ProductionCreation {
+    /// The key id.
+    pub id: [u8; 16],
+    /// The current state.
+    pub state: KeyState,
+    /// Whether this call inserted the row.
+    pub inserted: bool,
+    /// The secret, only when inserted.
+    pub secret: Option<[u8; 32]>,
+}
+
+impl fmt::Debug for ProductionCreation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProductionCreation")
+            .field("id", &self.id)
+            .field("state", &self.state)
+            .field("inserted", &self.inserted)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The identity database's key table.
@@ -410,6 +445,94 @@ impl Keys {
             .await
     }
 
+    /// Inserts a production creation or returns the matching existing operation.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the request conflicts, the fence moved, or the database fails.
+    pub async fn create_production(
+        &self,
+        account: AccountId,
+        operation_id: [u8; 16],
+        permissions: Permissions,
+        ranges: &[IpNet],
+    ) -> Result<ProductionCreation, KeyError> {
+        permissions.validate_ranges(ranges)?;
+        if self.fence.is_none() {
+            return Err(KeyError::Other("no key fence".into()));
+        }
+        let mut id = [0u8; 16];
+        let mut secret = [0u8; 32];
+        let mut data_key = [0u8; 32];
+        rand::rng().fill_bytes(&mut id);
+        rand::rng().fill_bytes(&mut secret);
+        rand::rng().fill_bytes(&mut data_key);
+        let (wrap_nonce, wrapped) = seal(&self.master.0, &id, &data_key)?;
+        let (secret_nonce, sealed) = seal(&data_key, &id, &secret)?;
+        let mut ranges: Vec<String> = ranges.iter().map(ToString::to_string).collect();
+        ranges.sort_unstable();
+        ranges.dedup();
+        let mut client = self.client.lock().await;
+        let tx = client.transaction().await?;
+        let inserted = tx
+            .execute(
+                "INSERT INTO api_key (id, account, operation_id, permissions, ranges, wrap_nonce, \
+             wrapped_key, secret_nonce, secret, state, origin, creation_permissions, creation_ranges) \
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'creating','production',$4,$5) \
+             ON CONFLICT (account, operation_id) DO NOTHING",
+                &[
+                    &id.as_slice(),
+                    &account.get().to_be_bytes().as_slice(),
+                    &operation_id.as_slice(),
+                    &permissions.names(),
+                    &ranges,
+                    &wrap_nonce.as_slice(),
+                    &wrapped,
+                    &secret_nonce.as_slice(),
+                    &sealed,
+                ],
+            )
+            .await?
+            == 1;
+        let result = if inserted {
+            ProductionCreation {
+                id,
+                state: KeyState::Creating,
+                inserted: true,
+                secret: Some(secret),
+            }
+        } else {
+            let row = tx
+                .query_one(
+                    "SELECT id, state, creation_permissions, creation_ranges FROM api_key \
+                 WHERE account = $1 AND operation_id = $2 FOR UPDATE",
+                    &[
+                        &account.get().to_be_bytes().as_slice(),
+                        &operation_id.as_slice(),
+                    ],
+                )
+                .await?;
+            let existing_permissions: Vec<String> = row.get(2);
+            let existing_ranges: Vec<String> = row.get(3);
+            if read_permissions(&existing_permissions)? != permissions || existing_ranges != ranges
+            {
+                return Err(KeyError::Conflict);
+            }
+            let existing_id: Vec<u8> = row.get(0);
+            let state: String = row.get(1);
+            ProductionCreation {
+                id: existing_id
+                    .try_into()
+                    .map_err(|_e| KeyError::Other("an id of the wrong length".into()))?,
+                state: state.parse()?,
+                inserted: false,
+                secret: None,
+            }
+        };
+        self.finish(tx).await?;
+        Ok(result)
+    }
+
     /// Makes a key already `active`, in one statement, for `fbx-exchange key` outside
     /// production, where no creation record comes first (spec 1b, section 1).
     ///
@@ -536,6 +659,28 @@ impl Keys {
         } else {
             Err(KeyError::Other("not a key being created".into()))
         }
+    }
+
+    /// Consumes the single delivery opportunity for an active production key.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the fence moved or the database fails.
+    pub async fn consume_delivery(&self, id: [u8; 16]) -> Result<bool, KeyError> {
+        if self.fence.is_none() {
+            return Err(KeyError::Other("no key fence".into()));
+        }
+        let mut client = self.client.lock().await;
+        let tx = client.transaction().await?;
+        let n = tx
+            .execute(
+                "UPDATE api_key SET delivery_consumed = true WHERE id = $1 \
+             AND origin = 'production' AND state = 'active' AND NOT delivery_consumed",
+                &[&id.as_slice()],
+            )
+            .await?;
+        self.finish(tx).await?;
+        Ok(n == 1)
     }
 
     /// Replaces the permissions and ranges of an owned, non-revoked key.

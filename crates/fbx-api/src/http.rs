@@ -2210,7 +2210,11 @@ impl AppState {
                 let error: &dyn std::any::Any = &error;
                 if matches!(
                     error.downcast_ref::<KeyError>(),
-                    Some(KeyError::WithdrawNeedsRange | KeyError::InvalidPermission(_))
+                    Some(
+                        KeyError::WithdrawNeedsRange
+                            | KeyError::InvalidPermission(_)
+                            | KeyError::InvalidRange(_),
+                    )
                 ) {
                     Err(ApiError::new(
                         StatusCode::BAD_REQUEST,
