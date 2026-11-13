@@ -10914,7 +10914,7 @@ async fn a_confirmation_that_cannot_commit_within_two_seconds_of_its_stamp_gives
             locked_rx.recv().expect("the lock is held");
         }
         *stamped_in.lock().expect("stamp") = Some(std::time::Instant::now());
-        std::thread::sleep(Duration::from_millis(400));
+        std::thread::sleep(Duration::from_millis(300));
         Some((UtcMicros::new(T0 + 300_000_000), 300_000))
     });
     let failed = writer.archive().await;
