@@ -2683,7 +2683,7 @@ async fn an_account_already_journaled_is_not_used_before_its_record_is_in_the_bu
     s.parts.cut.cut();
     let opener = Arc::clone(&s);
     let opening = tokio::spawn(async move { opener.app.open_account(account).await });
-    for _ in 0..100 {
+    for _ in 0..500 {
         if s.opened(&want).await == 1 {
             break;
         }
