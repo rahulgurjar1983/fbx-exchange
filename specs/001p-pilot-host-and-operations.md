@@ -1,0 +1,625 @@
+# Spec 1p: the pilot host and its operations
+
+Status: draft 1, 2026-11-14. Pilot slice 9 of the plan Rahul approved on 2026-11-13: "Pilot host
+and operations: the format-2 launch with the pilot's rails, operator keys and every cap; Bitcoin
+Core mainnet synced and checked; key ceremony; wallet backup with a tested restore; paging;
+runbook." Risk tier A: it decides whether real money is safe on the day. Decisions already made and
+not reopened here (pilot plan, 2026-11-13): the pilot host, its node and wallet and the archive run
+on AWS; both operator keys are Rahul's, on two devices (key separation, not two-person approval; a
+lost key means a new journal); counsel's advice is recorded before funding (gate 3); Rahul's own
+servers are upside, not planned on.
+
+## 1. Why, and what is in and out
+
+Every other pilot slice builds software and hands something to "slice 9", "the host", "the
+runbook" or "the operator" without saying how. This spec collects each hand-off (section 3) and
+turns it into something built, checked and written down.
+
+- **In.** The AWS accounts, networks and instances; secrets and keys; the key ceremony; Bitcoin
+  Core on mainnet; the wallet's backups and restore drill; the launch's first records; the clock;
+  paging; the runbook; stopping the pilot and what is kept.
+- **Out.** The software the other slices build (1c, 1k, 1l, 1m, 1n, 1o, 3a-3, 3b); the rehearsal
+  (slice 10) and the signing of the go/no-go checklist (slice 11), though this spec supplies their
+  inputs (section 15); production custody (spec 3e).
+
+## 2. Build or buy
+
+Searched 2026-11-14. "Read" means the page was read that day; anything not read is in section 19.
+
+| Capability | What exists | Choice and why |
+|---|---|---|
+| Provisioning and drift | Terraform with `plan -detailed-exitcode`; Ansible with `--check --diff` (Rahul's named preference; the try host uses both, spec 1b) | **Reuse the try host's pattern** (`deploy/aws/`): Terraform for the cloud, Ansible for each instance, a pinned commit, images by digest. Drift is `plan -detailed-exitcode` exit 0 and a playbook `--check` with `changed=0` |
+| Secrets on the host | AWS SSM Parameter Store `SecureString` (KMS; standard tier free); AWS Secrets Manager (rotation, per-secret price); sops; age; Vault | **SSM SecureString for the hot secrets**, as approved in 1m ("Build or buy"). AWS's page now recommends Secrets Manager for credentials ([Parameter Store](https://docs.aws.amazon.com/systems-manager/latest/userguide/systems-manager-parameter-store.html), read); its gains (rotation, replication) do not apply to a wallet passphrase or a seed. Host-made secrets stay as `deploy/make-secrets.sh` makes them (1b) |
+| Verifying Bitcoin Core | The project's `SHA256SUMS` signed by builders whose keys are in `bitcoin-core/guix.sigs`; `contrib/verify-binaries/verify.py` (`bin`, `--trusted-keys`, `--min-good-sigs`; exit 0 only when signatures and hashes pass) ([verify-binaries](https://github.com/bitcoin/bitcoin/blob/master/contrib/verify-binaries/README.md), [download](https://bitcoincore.org/en/download/), read) | **`verify.py bin`** with a pinned list of builder fingerprints and `--min-good-sigs`, run by Ansible; the playbook fails on any exit but 0 |
+| "Synced and checked" | `getblockchaininfo` (`chain`, `blocks`, `headers`, `verificationprogress`, `initialblockdownload`, `pruned`, `warnings`); `getindexinfo` (`synced`, `best_block_height`); Esplora routes at two explorers (3a-3) | **A check script over those fields** plus the two explorers' hash at the node's height (section 7). Pruning is ruled out: Core refuses `-prune` with `-txindex`, which 3a-2 requires (its functional test, found by search); assumeutxo is ruled out because indexes build from genesis anyway ([assumeutxo](https://github.com/bitcoin/bitcoin/blob/master/doc/assumeutxo.md), read) |
+| Wallet backup and restore | `backupwallet` ("safely copies the current wallet file"), `restorewallet`, `listdescriptors` with `private`, `importdescriptors` ([managing wallets](https://github.com/bitcoin/bitcoin/blob/master/doc/managing-wallets.md), RPC pages, read) | **Both forms:** the `backupwallet` file (keeps labels, which 3a-1 uses to find an account's address) and the private descriptors (keeps the keys independent of Core's file format) |
+| Backup encryption | age: several recipients, any one decrypts; v1.3.2; `age-plugin-yubikey` ([age](https://github.com/FiloSottile/age), read) | **age**, as 1m section 7 already chose, to two of Rahul's age keys |
+| Key ceremony practice | Glacier Protocol: two quarantined machines, paper keys, about US$600 and 8 hours ([overview](https://bitcoinfacts.github.io/glacierprotocol.github.io/docs/overview/overview/), read); CCSS: written key generation procedure, key compromise policy, grant and revoke (aspect summaries found by search; the standard's own text not read) | **Take the parts that fit** (section 6): written steps, recorded evidence, verification on a second reading, a compromise procedure. Left out on purpose: quarantined hardware, dice, paper keys, multisig. The hot wallet signs online by design (1m), so cold-storage steps would protect nothing under a US$100 cap |
+| Paging one person | CloudWatch alarms with `TreatMissingData` `breaching` ("missing data points are treated as bad") ([missing data](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/alarms-and-missing-data.html), read); SNS SMS via AWS End User Messaging (Australia: long codes, sender ID registration required) ([countries](https://docs.aws.amazon.com/sms-voice/latest/userguide/phone-numbers-sms-by-country.html), read); healthchecks.io dead-man checks, free plan 20 checks ([docs](https://healthchecks.io/docs/), [pricing](https://healthchecks.io/pricing/), read); Alertmanager; PagerDuty | **CloudWatch and SNS in the backup region, plus healthchecks.io outside AWS** (section 11). Alertmanager runs on a host we watch, so it dies with it. A pager service adds a vendor for one person; Telegram (which Rahul already reads) and SMS through his existing Twilio account cover it |
+| Clock | chrony on the Amazon Time Sync endpoint, which smears leap seconds ([EC2 time](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/set-time.html), read); the repo's `deploy/aws/chrony.host.conf` and `crates/fbx-api/src/chrony.rs` | **The try host's host chrony, unchanged,** on every pilot instance |
+| Runbook form | Wiki pages; PagerDuty-style runbooks; a Markdown file in the repo | **One Markdown file with fixed fields per entry** and a check that the page list and the runbook match (section 12). Hand-rolled check: no tool links a page catalogue to runbook headings |
+| Mutual TLS certificates | `step-ca`; OpenSSL | **OpenSSL with a pinned configuration**: three CAs and four leaf certificates do not need a CA server |
+| Operator keys | OpenSSL Ed25519 (`genpkey`, `pkeyutl -rawin`); YubiKey PIV; `ssh-keygen -Y sign` | **OpenSSL Ed25519 key files**, passphrase-encrypted, one per device (owner decision 4). `ssh-keygen -Y` signs a wrapped message, not the raw RFC 8032 message 1c defines |
+
+Hand-rolled here, and why: the runbook check (no tool fits); the ceremony evidence check
+(`check/ceremony.py`, which reads our own evidence file); the node check (a few RPC fields and two
+HTTP reads, no tool combines them); the pager relay (one small function between SNS and Telegram).
+
+## 3. The hand-off table
+
+Every sentence found in the sources that gives work to slice 9, the host, the operator, the runbook,
+a page or an alarm. "Gap" means no section here can answer it alone; section 16 names who must.
+
+| # | Source | The sentence (quoted or closely cut) | Answered in |
+|---|---|---|---|
+| 1 | 1b, sections 2 and Setup | the try host: Terraform state in its own bucket, Ansible, pinned host key, "no secret goes into Terraform state, Ansible variables, the override or git" | 4, 5 |
+| 2 | 1b, Open | the budget's tag counts nothing until activated, "about a day after first use" | 14 (long lead) |
+| 3 | 1l, 1 | "Terraform and Ansible deploy the same stack to the existing certification host and the new AWS pilot host" | 4 |
+| 4 | 1l, 1 | invite list: "Only email addresses the operator lists may register"; `FBX_INVITES_DIR` | 5, 12 |
+| 5 | 1l, 1 | "back up the Kratos database daily to S3 with encryption ... Test a restore and sign-in before funding ... Monitor backup failures and document restoration" | 8, 11, 12 |
+| 6 | 1l, 1 | "The operator removes an account through Kratos's admin API" | 12 |
+| 7 | 1l, 2 | "Request SES production access ... Record the region and approval in the runbook"; bounce and complaint "to an operator-monitored destination. Alert on failures" | 11, 14, 17 (decision 10) |
+| 8 | 1l, 2 | SMTP credentials "through a protected host-only secret file"; "Document credential rotation, revocation and restart" | 5, 12 |
+| 9 | 1n, 1 | "Record their names and regions in deployment configuration and the runbook" | 4, 12 |
+| 10 | 1n, 1 | "A separate operator role applies and releases legal holds"; "Deployment roles, operator roles and replication roles are distinct from the host role" | 5 |
+| 11 | 1n, 2 | "Run the verifier as a separate process on a small instance in the backup region" with read-only journal access | 4; gap on the journal source (16.6) |
+| 12 | 1n, 3 | "Custody can reach that endpoint over a private cross-region connection" | 4 |
+| 13 | 1n, 3 | "The verifier's clock must be trusted" | 10 |
+| 14 | 1n, 4 | page on pending over 60 s, failures, heartbeats, breaches, stale positions, RTC and S3 events, "missing alarm data treated as actionable" | 11 |
+| 15 | 1n, 4 | the runbook "covers backup loss, replacement and primary-region loss" | 12 |
+| 16 | 1n, 4 | "Before funding, perform a restore drill using the backup bucket in its region" | 8, 15 |
+| 17 | 1n, 4 | "Ansible configures the pilot host to use the primary S3 bucket and its instance role" | 4 |
+| 18 | 1n, Open | "Record the selected primary and backup regions, operator paging destination and measured cost inputs" | 17 (decisions 2, 5), 18 |
+| 19 | 1o, 3 | "the operator CA's key stays offline (slice 9)"; listener settings "files owner-only" | 5, 6 |
+| 20 | spec 3, The custody service | "mutual TLS on a private network in AWS" | 4 |
+| 21 | spec 3 | "the operator is paged to fund the rail" (liquidity); "a negative balance freezes it ... and pages"; "Any difference pages" | 11; gap on who emits the first two (16.7) |
+| 22 | 3a-3, 1 | "Host setup, secrets and the failover procedure (slice 9)" | 4, 5, 12 |
+| 23 | 3a-3, 3 | "A page is one line on standard error ... carrying it to a person is slice 9's" | 11 |
+| 24 | 3a-3, 3 and decided 8 | `FBX_BITCOIN_PASSPHRASE_FILE`: "slice 9 fills it", "from SSM, so the service holds no cloud credential" | 5 |
+| 25 | 3a-3, 3 | at start it "prints that address for the operator's `house_address` call" | 9 |
+| 26 | 3a-3, owner points 1 to 3 | the fee cap and fee rate; the explorers; the price sources | 7, 17 |
+| 27 | 3a-3, owner point 12 | "never run `invalidateblock`, `reconsiderblock` or `preciousblock` on the service's node while the service runs" | 7, 12 |
+| 28 | 3a-3, owner point 13 | "slice 9 disciplines and watches" the host's clock; the service reads the exchange's clock-health signal | 10; gap on the service's read (16.8) |
+| 29 | 3a-3, needs 17 | "a recovery's cut is never before the verified run" | 12 |
+| 30 | 1m, 1 | "The deployment names the one authorised pilot journal by its launch hash" | 9 |
+| 31 | 1m, 1 | "The hot secrets' SSM policy names one instance id (`ec2:SourceInstanceARN`)" | 5, 19 |
+| 32 | 1m, 1 | "Failover: the old instance is isolated (its security group emptied, then stopped) before the policy moves" | 12 (unsafe as written: section 12) |
+| 33 | 1m, 1 | production configuration: no faucet, no certification liquidity, no key command | 9 |
+| 34 | 1m, 1 and 1c, 2 | caps always on at launch; enrolment signed by both operators | 9 |
+| 35 | 1m, 2 | "The operators check the proof before they sign" | 12 |
+| 36 | 1m, 4 | the wallet passphrase "is an AWS SSM SecureString (KMS) that only the instance role reads"; "One BIP-39 seed in SSM like the passphrase" | 5, 6 |
+| 37 | 1m, 4 | "A full node with `txindex`"; compare with "two public explorers" | 7 |
+| 38 | 1m, 5 | "Any one operator may pause by hand ... resuming needs both" | 12 |
+| 39 | 1m, 6 | "SSH only from the operator's address, keys readable only by one instance" | 4, 5 |
+| 40 | 1m, 7 | operator keys "made on Rahul's two devices"; backups "encrypted with `age` to two of Rahul's `age` keys"; "Copies go to S3 (versioned, Object Lock) and to one offline device" | 6, 8 |
+| 41 | 1m, 7 | the restore drill "before funding and again whenever the wallet's descriptor range grows"; "once a quarter Rahul also opens each `age` key" | 8 |
+| 42 | 1m, 9 | closing; "The runbook therefore says: never send more than the cap in one transfer" | 12, 13 |
+| 43 | 1c, 4 | "Left to hands: ... the operators close it by hand with `house_adjusted`" | 12 |
+| 44 | 1c, 5 | operator calls "from the operator command line" | 12; gap: no spec builds the command line (16.1) |
+| 45 | spec 1, Records 7; 1 part 2, server loop | clock fault: "the on-call is paged" | 10, 11 |
+| 46 | 1 part 2, server loop | records outage: "the on-call is paged" | 11 |
+| 47 | spec 1, rule 13 | "monitoring reads the oldest executed but unconfirmed batch from the database and pages the on-call"; "API uptime has its own alarm" | 11; gap on the 30-second query (16.9) |
+| 48 | spec 1 | integrity breaches "recorded and paged" | 11 |
+| 49 | README, Roles | the operator "watches the clock, the records outage and the writer's lease, and answers pages" | 11 |
+| 50 | 3b, Providers | "Reject a stale or unsynced provider and page"; a nonce gap "pauses and pages" | 11 |
+| 51 | 3b, Keys | "Back up and restore the seed under 1m before funding" | 8 |
+| 52 | 1k, 4 | "Restored keys still need their encrypted secrets from protected backups" | 8 |
+| 53 | 1k, Open | "approve the maker's secure secret transfer channel" | 17 (decision 11) |
+| 54 | prod-requirements, Operator | "Restore from snapshots plus the journal, tested every week" | 8; conflict listed in 16.4 |
+
+## 4. The hosts
+
+All pilot resources live apart from the try host and from the instances `dev-aws` and `fbx-demo`,
+which nothing here may read, change or reference: their own AWS account (owner decision 1; if no,
+the same account with the rules of this paragraph alone), their own Terraform state bucket and lock
+table (`fbx-pilot-tfstate-<account>`, `fbx-pilot-tflock`), every name prefixed `fbx-pilot-`, and the
+default tag `fbx-env = pilot`. Code lives in `deploy/pilot/` beside `deploy/aws/`.
+
+| Instance | Region, network | Runs | Disks |
+|---|---|---|---|
+| **Pilot host** | primary region; VPC `10.81.0.0/16`, public subnet, Elastic IP | the Compose stack of 1b and 1l: PostgreSQL (journal, key store, Kratos), Kratos, the exchange, the front, the namespace holder; host chrony | root 20 GB gp3; data volume for PostgreSQL (size to spike) |
+| **Custody instance** | primary region, same VPC, public IP for egress only | Bitcoin Core (native, from the verified release); the custody service (fbx-custody image by digest, host network so the node's RPC stays on loopback, 3a-3 section 3); host chrony | root 20 GB; node volume 1 TB gp3 (measured cost input, pilot plan) |
+| **Verifier** | backup region; VPC `10.82.0.0/16`; peered with the primary VPC | 1n's verifier and its private HTTPS endpoint; host chrony | root 20 GB |
+| **Drill instance** | backup region, made only for a drill, then destroyed | a restored Bitcoin Core and wallet (section 8) | from the node volume's snapshot |
+
+**The trust boundary.** Only the custody instance can sign: its role alone may read the hot
+parameters (the wallet passphrase and the Ethereum seed) and decrypt with their KMS key, and the
+wallet file lives only on its node volume. Only the pilot host is reachable from the internet (80
+and 443). They differ on purpose: a break-in through the public front reaches no key. What is
+left: the custody instance reaches the internet outbound (peers, explorers, prices, providers), and
+anyone who can change IAM in the pilot account can open the hot parameters (1m section 1, "Anyone
+with AWS administrator rights can change the policy").
+
+**Reachable ports** (security groups, IPv4 only, nothing by prefix list; egress open):
+
+| Port | On | From |
+|---|---|---|
+| 80, 443 | pilot host | anywhere |
+| 22 | each instance | the operator's one address (`/32`), as 1b |
+| 9443, custody listener (1o) | pilot host | the custody instance's private address |
+| 9444, operator listener (1o) | pilot host, bound to `127.0.0.1` | nobody over the network; the operator reaches it by SSH port forwarding |
+| verifier's endpoint (1n) | verifier | the custody instance's private address, over the peering |
+| checkpoint route (1n) | pilot host | the verifier's private address, over the peering |
+
+**Users and modes.** As 1b on the pilot host: the `fbx` system user owns `/opt/fbx/state` (0700)
+and every secret file (0600); containers run unprivileged, read-only, all capabilities dropped. On
+the custody instance: `bitcoin` owns the datadir `/srv/bitcoin` (0700) on the node volume, the
+wallet directory inside it; `fbx-custody` runs the service, reads the RPC cookie through a group,
+and reads `/run/fbx-custody/` (tmpfs, 0700, files 0400) where the start fills the hot secrets.
+
+**Start order and restarts.** Pilot host: chrony, Docker, then the stack's unit (1b's
+`fbx-try.service` pattern, renamed `fbx-pilot.service`), whose Compose order is PostgreSQL, the
+setup jobs, the Kratos migration, Kratos, the exchange, the front. Compose restarts a stopped
+container (`unless-stopped`); systemd restarts the unit on failure. Custody instance: chrony, then
+`bitcoind.service` (restart on failure), then `fbx-custody.service`, whose `ExecStartPre` reads the
+hot parameters with the instance role into `/run/fbx-custody/`, and whose `ExecStopPost` removes
+them. The custody service waits for the exchange by itself (3a-3 section 3). The verifier: chrony,
+then its unit.
+
+**Drift.** `deploy/pilot/tf.sh plan -detailed-exitcode` exits 0; `deploy/pilot/play.sh <commit>
+--check` ends `changed=0`; a second real run ends `changed=0` (1b's checks, per instance).
+
+## 5. Secrets and keys
+
+No secret goes into Terraform state, Ansible variables, logs, the evidence file or git (1b). Hot
+parameters live under `/fbx-pilot/hot/` with one customer-managed KMS key, `fbx-pilot-hot`.
+
+| Secret | Made by, where | Lives | Read by | Lost | Stolen | Replaced |
+|---|---|---|---|---|---|---|
+| Operator key A, B (Ed25519) | Rahul, one per device, at the ceremony | each device, passphrase-encrypted; one offline encrypted copy each, kept apart (decision 4) | Rahul, signing | no two-operator record can be made: no resume, no new wallet, no closing. Withdrawals to active wallets still work while the rail is open (1m). New journal (1m section 6) | one key can pause (one signature). Both keys can add a wallet: the 24-hour delay and its page (section 11) are the defence | never in this journal (key rotation is format 3's, 1c section 8) |
+| Bitcoin wallet passphrase | ceremony, on the custody instance | SSM `hot/bitcoin-passphrase`; the age backup | custody role, by `ExecStartPre` | the wallet file is unopenable; the descriptor backup still restores the keys | with the wallet file, every Bitcoin key: close the pilot (section 13) | `walletpassphrasechange` and a new backup; theft means closing |
+| Wallet descriptors (private) | Core, at `createwallet` | the wallet file on the node volume; the age backups | Core only | restore from backup (section 8) | as above | a new wallet is a new house address: a new journal |
+| Ethereum seed (BIP-39) | ceremony, on the custody instance | SSM `hot/ethereum-seed`; the age backup | custody role | restore from backup | every Ethereum address: close the pilot | as above |
+| Key store master key (1k) | `make-secrets.sh` on the pilot host | `/opt/fbx/state/secrets/master_key`; the age backup | the exchange | API key secrets unreadable: revoke and make new keys (1k section 4) | with the identity database, API key secrets: revoke them all | new keys |
+| Server, custody and operator CA keys (1o) | Rahul's offline device, OpenSSL | offline only | nobody online | reissue that CA and its leaves, redeploy | custody CA: a forged custody client (it cannot sign coins). Operator CA: `suspense_credit` (1o section 3) | reissue; the old CA leaves the trust files |
+| Leaf keys: `internal_key`, the custody client key, the operator client key | the offline device, then copied once | pilot host secrets dir; custody instance `/etc/fbx-custody/tls` (0600); Rahul's two devices | the exchange; the service; the operator command line | reissue | as their CA | reissue from the CA |
+| Database, writer, Kratos cookie and cipher, CSRF | `make-secrets.sh` on the pilot host (1b) | the secrets dir; Kratos's cipher and cookie also in the age backup (1l: never rotated on deploy) | their containers | identity restore fails without the cipher secret | Kratos sessions forged | the 1l rotation procedure |
+| SES SMTP credentials (1l) | Rahul, an SMTP identity limited to the sender | `smtp.env` in the secrets dir | Kratos | mail stops; a page | mail sent as us | new credentials, restart Kratos (runbook) |
+| Alchemy and Infura keys (1m decision 4) | Rahul's provider accounts | SSM `custody/` (not hot) | custody role | the rail pauses (providers disagree or fail, 1m) | quota abuse | provider console, then restart the service |
+| Backup age keys (two) | Rahul, `age-keygen`, on two devices | offline; their recipients in `deploy/pilot/age-recipients` | Rahul, at a restore | one lost: the other decrypts. Both lost: backups are useless | one stolen plus an S3 read: every key | new pair, re-encrypt every backup |
+| Pager credentials (Telegram bot token, Twilio token, healthchecks ping URLs) | Rahul | SSM `pager/` in the backup region | the pager function | pages stop: healthchecks.io notices (section 11) | false or noisy pages | provider console |
+| SSH key, pinned host keys | as 1b | as 1b | as 1b | as 1b | as 1b | as 1b |
+| AWS deploy credentials | Rahul | not on the build machine between deploys (decision 1) | Terraform, Ansible | none | IAM changes, so the hot keys | IAM |
+
+**One instance.** The custody role's policy grants `ssm:GetParameter` on `hot/*` and `kms:Decrypt`
+on `fbx-pilot-hot` only with the condition 1m names on the custody instance's ARN (to spike, 19.4).
+Any read of a hot parameter by another principal pages (CloudTrail through EventBridge; 19.13).
+
+## 6. The key ceremony
+
+Once, before the launch, Rahul and the builder over SSH; the steps live in `deploy/pilot/ceremony.md`
+and write `deploy/pilot/evidence/ceremony.json` (public values only; it is committed).
+
+1. On device A and device B separately, Rahul runs `openssl genpkey -algorithm ed25519 -aes256`
+   and writes the public half (64 hex); he makes one offline encrypted copy of each, stored apart.
+2. He signs the RFC 8032 test message with each key, and `check/ceremony.py` verifies both
+   signatures with `check/ed25519_rfc8032.py`, so each key is known to sign in the form 1c defines.
+3. On two devices he runs `age-keygen`; the two recipients go into `deploy/pilot/age-recipients`.
+4. On the offline device he makes the three CAs and four leaf certificates with the pinned
+   OpenSSL configuration (validity one year), copies each leaf key to its one place, and records
+   each certificate's SHA-256.
+5. On the custody instance, with the node synced (section 7), the ceremony script draws the wallet
+   passphrase (32 random bytes, hex) and the BIP-39 seed in memory, writes both to SSM as version
+   1 through a policy that exists only for the ceremony (Terraform then removes it; step 10
+   proves it gone), and runs `createwallet "fbx-pilot" false true <passphrase> false true` (a
+   blank-free, encrypted descriptor wallet), never printing either value.
+6. It records: SSM parameter names, versions and last-modified times; the wallet's public
+   descriptors (`listdescriptors false`) and their checksums; the house address of each rail
+   (Bitcoin: the wallet's `house()`; Ethereum: index 0); the Ethereum index-0 address.
+7. It makes the first backup (section 8) and records each ciphertext's SHA-256 and S3 version.
+8. Rahul decrypts that backup on his own device with one age key, and `check/ceremony.py`
+   confirms the descriptors and the seed's index-0 address equal step 6's; then with the other key.
+9. Nothing secret is in the shell history, the playbook log or the evidence file: the check greps
+   each for the passphrase and every word of the seed and fails on a match.
+10. `deploy/pilot/tf.sh plan -detailed-exitcode` exits 0, proving the ceremony policy is gone.
+
+**The second reading.** `python3 -I check/ceremony.py verify` reads the evidence and the live
+state, and passes only when: each hot parameter is still at version 1 (a later version means it
+was overwritten); the node's public descriptors equal the recorded ones; the two operator keys are
+the launch's `operators`; the age recipients file is unchanged; every backup ciphertext's hash is
+in the bucket at the recorded version. It runs daily and pages on failure.
+
+## 7. Bitcoin Core on mainnet
+
+- **Version.** 30.2, the release CI tests against (3a-2, 3a-3); 30.x receives security fixes until
+  after v33.0 ([lifecycle](https://bitcoincore.org/en/lifecycle/), read; the newest release is 32.1).
+  Moving the pilot moves CI first. Owner decision 7.
+- **Install.** Ansible downloads the release tarball, `SHA256SUMS` and `SHA256SUMS.asc`, runs
+  `verify.py bin` with `--trusted-keys` (the pinned fingerprints in `deploy/pilot/bitcoin-builders`)
+  and `--min-good-sigs 3`, and installs only on exit 0. The tarball's SHA-256 goes in the evidence.
+- **Configuration** (`/srv/bitcoin/bitcoin.conf`, owned by root, read by `bitcoin`): `chain=main`,
+  `txindex=1`, `blockfilterindex=1` (faster `restorewallet` rescans, per its RPC page), `server=1`,
+  `rpcbind=127.0.0.1`, `rpcallowip=127.0.0.1`, cookie authentication, `disablewallet=0`, no
+  `prune`, `assumevalid` left at its default (owner decision 8), `dbcache` sized during the first
+  sync and lowered after (to spike). No inbound P2P rule exists in the security group.
+- **The sync** is the long-lead item: it starts on day one of slice 9b (section 14). Its time and
+  disk are measured, not assumed (19.1). The node volume is snapshotted weekly; the snapshot holds
+  no wallet secret beyond the encrypted wallet file, whose passphrase is only in SSM and the backups.
+- **"Synced and checked"** is `python3 -I check/bitcoin_synced.py`, run on the custody instance,
+  passing only when all hold at one reading: `chain` is `main`; `initialblockdownload` false;
+  `blocks` equals `headers`; `verificationprogress` at least 0.9999; `pruned` false; `warnings`
+  empty; `getindexinfo` says `txindex` and `basic block filter index` are `synced` at `blocks`;
+  `getnetworkinfo` gives the pinned version and at least 8 connections; the hash at the node's
+  height equals the hash both explorers (mempool.space and blockstream.info, 3a-3 owner point 2)
+  give for that height; each explorer's tip is within 2 blocks; the tip's header time is under 90
+  minutes old (the 1m section 4 rules, checked once). It exits 1 naming the first failure, and 2
+  when a tool or an explorer cannot be reached.
+- **The wallet** is made only by the ceremony (section 6); the backend never creates one (1m).
+- **Rules the custody spec hands over.** The service's settings are written by Ansible from owner
+  points 1 to 3 of 3a-3: `FBX_BITCOIN_FEE_CAP` and the fee rate (owner), `FBX_CUSTODY_EXPLORERS`
+  (mempool.space, blockstream.info), `FBX_CUSTODY_PRICES` (Kraken, Coinbase Exchange),
+  `FBX_CUSTODY_WATCH_BLOCKS` 144. **Never run `invalidateblock`, `reconsiderblock` or
+  `preciousblock` on this node while the service runs** (owner point 12): the operator's shell has
+  a wrapper that refuses the three calls while `fbx-custody.service` is active, and the runbook
+  entry stops the service first.
+
+## 8. Wallet backup and the tested restore
+
+**What.** One age file per kind, each encrypted to both recipients: the `backupwallet` file; the
+private descriptors (`listdescriptors true`, taken while the wallet is unlocked for that call); the
+wallet passphrase; the Ethereum seed; the key store master key; Kratos's cipher and cookie secrets;
+a daily `pg_dump` of the Kratos and identity databases (1l, 1k). The journal itself is not backed
+up here: it is the archive (1n).
+
+**When.** The wallet files at the ceremony and whenever a descriptor's `range` end grows (a timer
+compares `listdescriptors` with the last backup each hour and pages "backup due"); the databases
+daily. A failed or late backup pages.
+
+**Where.** A versioned, Object Lock (compliance, 7 years) bucket `fbx-pilot-keys` in the backup
+region, written by the custody and pilot host roles with create-only conditions and read by nobody
+but the drill role; and one offline device Rahul keeps (1m section 7). Never only on the host.
+
+**The drill** (1m section 7, Done-when 19; 1l; 1n section 4), `deploy/pilot/drill.sh`:
+
+1. A drill instance in the backup region from the node volume's latest snapshot, with no wallet
+   loaded and `walletbroadcast=0`; it syncs from the snapshot's height to the tip.
+2. Rahul types one age identity into a tmpfs file for the session (alternately each key).
+3. `restorewallet "drill"` from the backup file; separately, a second wallet from `importdescriptors`
+   of the private descriptors.
+4. **Proves:** each wallet's public descriptors equal the ceremony's; every journaled
+   `deposit_address` and `house_address` on `BTC/bitcoin` is `ismine` with the same label the live
+   wallet gives; the change addresses of every journaled attempt derive; `getbalances` equals the
+   live wallet's at the same height; a PSBT spending one owned coin to an owned address is signed
+   by `walletprocesspsbt` and never sent. For Ethereum: the seed derives every journaled address at
+   its journaled index and signs an EIP-1559 transaction that is not sent. For the archive, 1n's
+   drill (restore the newest snapshot and replay to the recovery point; compare position, hash and
+   balances). For identity, restore the Kratos dump and sign in with a seat's account (1l).
+5. The instance and its tmpfs are destroyed; `check/drill.py` writes `evidence/drill-<date>.json`
+   (results, times, hashes; never a secret).
+
+**How often.** Before funding; again when a descriptor range grows (1m); the archive part weekly
+during the pilot (spec 1 Records and prod-requirements say weekly; 1n says before funding: 16.4);
+each quarter Rahul opens each age key (1m) and `check/ceremony.py age-opened <date>` records it.
+With four seats the default range (about 1,000 addresses) should not grow during the pilot.
+
+## 9. The launch
+
+**Checks before it** (`python3 -I check/pilot_prelaunch.py`, all must pass): section 15 rows 1 to
+14; the custody service's settings name no journal yet; the buckets are locked and the replication
+rule is installed before the first write (1n section 2); the server's settings are production with
+no faucet, no certification liquidity and no key command (1m section 1); both operators have
+checked the rendered launch line byte for byte (below).
+
+**The first records, in order** (1m section 1; 1c sections 2 and 4):
+
+1. `launch` (seq 1), format 2, `rule_version` 2: `rails` exactly `BTC/bitcoin` (minimum
+   `"10000"`, token null), `ETH/ethereum` (`"0"`, null), `USDT/ethereum` (`"1000000"`, Tether's
+   `0xdac17f958d2ee523a2206206994597c13d831ec7`); `operators`, the two keys of the ceremony;
+   `limits` with BTC and USDT `day`, `exchange_day` and `net` at exactly 50,000 satoshis and
+   50,000,000 micro-USDT and the ceilings at their hard maxima; `markets` (owner decision 12).
+2. `book_listed` for BTC-USDT (rule version 2).
+3. The launch hash (SHA-256 of record 1's line) goes into `FBX_CUSTODY_JOURNAL` by a playbook run;
+   the custody service starts and prints its Bitcoin house address (3a-3 section 3).
+4. `house_address`, signed by both operators: `BTC/bitcoin`; `USDT/ethereum` and `ETH/ethereum`
+   for the Ethereum index-0 address (two records, 1c section 4).
+5. Rahul registers the four seats' accounts through the page (`account_opened` each); then
+   `pilot_account_enrolled` for `retail-1`, `retail-2`, `maker` and `auditor`, each signed by both.
+6. `owner_wallet_added` for each of Rahul's wallets, after he signs the BIP-322 or EIP-191 proof and
+   both operators check it (1m section 2); each is active 24 hours later.
+7. The maker's production key (1k section 5), and then the drill of section 8 before funding.
+
+The renderer prints the exact launch line and its SHA-256 before anything is written; each
+operator checks it on his own device against the evidence file and signs nothing until it matches.
+
+**Never changed after it:** the rails and token, the two operator keys, the caps' upper bound, the
+launch hash the custody service and deployment pin. A wrong one of these means a new journal.
+
+**Throwing a wrong launch away** is allowed only before any `deposit_address` record. The archive's
+objects are under 7-year compliance retention (1n) and `check-records` refuses a bucket with two
+launch segments (1b section 4), so the old journal cannot be deleted or relaunched in place: stop
+both services, record the abandoned launch hash in the runbook, create a new bucket pair with a
+new suffix by Terraform, wipe the journal database, and launch again. The abandoned buckets stay
+locked (cents a month). After a `deposit_address` exists, a wrong journal is closed (section 13).
+
+## 10. Clock
+
+Every pilot instance runs host chrony exactly as the try host (`deploy/aws/chrony.host.conf`: the
+Amazon Time Sync endpoint as the only source, `systemd-timesyncd` masked), checked by row 6 of
+1b's `try_host.py` ported to each instance. **The health signal** is the one the exchange already
+reads: chrony's tracking through its monitoring port, judged by the formula of
+`crates/fbx-api/src/chrony.rs` (error at most 1 ms, leap status Normal, synchronised).
+
+| Reader | Bad clock stops |
+|---|---|
+| The exchange (spec 1 Records 7) | new orders and modifies; seals are journaled as skipped; pages |
+| The custody service (3a-3 owner point 13) | pricing, so the funding stop turns on (1m section 3); needs the service to read the same signal (16.8) |
+| The verifier (1n section 3) | its checkpoint is unusable, so custody actions stop at 5 minutes |
+| Every instance's timer | publishes `ClockErrorNs` and `ClockSynced` each minute; the alarm fires above 1 ms for 2 minutes or on missing data |
+
+## 11. Paging
+
+**The routes.** Every page reaches Rahul through at least two paths, one of them outside AWS.
+
+- **Lines.** Each component writes one line, `page source=<component> cause=<token> detail=<text>`
+  (3a-3's form, `source` added by the shipper from the unit or container name), to standard error.
+  Containers use Docker's journald driver; Fluent Bit ships journald to a CloudWatch Logs group in
+  the backup region (19.6, 19.7); a subscription filter on `page` runs `fbx-pilot-pager`, which
+  sends the line to Telegram and, for causes marked urgent, an SMS through Twilio (decision 5).
+- **Metrics and events.** Heartbeats, the clock, disk, node tip age and backup age are CloudWatch
+  metrics whose alarms treat missing data as breaching; S3 replication events, RTC alarms, SES
+  bounce and complaint notifications and the budget go to the SNS topic `fbx-pilot-page`, which
+  feeds the same function and an email subscription.
+- **Outside AWS.** Each instance pings its own healthchecks.io check every minute (grace 5
+  minutes); the pager function pings `pager-daily` after it delivers the daily test page.
+
+**Silence.** A host that is down stops its heartbeat line (alarm at 3 minutes) and its
+healthchecks.io ping (alert at 6 minutes, without AWS). A dead shipper stops the heartbeat line
+too. A dead pager (SNS, the function, Telegram) misses the daily 09:00 test page, which Rahul sees
+as no message, and healthchecks.io alerts at 25 hours. The primary region's loss leaves the pager
+in the backup region running.
+
+**Every page any spec names:**
+
+| Page | Source | Raised by | Stops by itself |
+|---|---|---|---|
+| clock fault | spec 1 Records 7 | exchange | orders, seals |
+| records outage | 1 part 2, server loop | exchange | requests, seals |
+| writer stopped (lease lost) | README Roles | exchange | everything |
+| integrity breach (replay, two objects one key) | spec 1 | exchange, verifier | trading |
+| batch unconfirmed 30 s | spec 1 rule 13 | monitoring query (16.9) | nothing |
+| API down | spec 1 | external check of `/v1/markets` (healthchecks) | nothing |
+| two-operator record journaled (wallet, enrolment, resume, limits, house) | this spec | exchange | nothing: Rahul confirms each within 24 hours |
+| replication pending over 60 s, failed, RTC threshold, S3 event | spec 1, 1n | AWS | nothing (trading continues) |
+| verifier heartbeat missing, stale position, breach, inventory finding, report missing | 1n | verifier, alarms | custody actions at 5 minutes |
+| every `page rail=… cause=…` of the custody service (removals, stranger's spend, paid twice, refused broadcasts, reconciliation difference, funding stop, node rules, safety cancel waiting, fee cap, unbuildable cancel, authorized-only withdrawal, repeated refusals, decode errors, input without address) | 3a-3 | custody service | the rail pauses where 3a-3 says |
+| provider stale, disagreeing or down; USDT check; nonce gap | 1m section 4, 3b | custody service | the rail pauses |
+| liquidity wait; negative balance freeze | spec 3 | exchange or service (16.7) | the withdrawal waits; the account freezes |
+| SES bounce or complaint | 1l | SES | nothing |
+| Kratos or key backup failed or late; "backup due"; ceremony check failed | 1l, 1m, this spec | timers | nothing |
+| hot parameter read by another principal | this spec | CloudTrail rule | nothing |
+| host heartbeat; disk above 80 %; node tip over 30 minutes old; clock | this spec | alarms | the custody service pauses on node rules itself |
+| budget over its amount | 1b | AWS Budgets | nothing |
+| daily test page | this spec | scheduler | nothing |
+
+**What one person can do, honestly.** Rahul sleeps and travels; nobody else is on call. So every
+page that touches money already stops something by itself (the last column), and his target is to
+read each page within 12 hours. The one place a bound binds is the 24-hour wallet delay: an
+`owner_wallet_added` he did not make must be removed before it becomes active. Before being out of
+reach for more than 12 hours, he pauses each rail with one key (runbook "planned absence").
+
+**The test page.** `deploy/pilot/page-test.sh` writes one line of each route from each instance and
+publishes one SNS message; `check/pages.py live` passes only when each arrives at Telegram (read
+back through the bot's own chat) within 2 minutes and each healthchecks.io check reports up.
+
+## 12. The runbook
+
+`deploy/pilot/runbook.md`, one `##` entry per page cause and per procedure, each with the same
+fields: **Signal** (the page line or alarm), **Stops by itself**, **Check** (commands), **Do**
+(numbered), **Done when**, **Evidence** (what to commit under `deploy/pilot/evidence/`). The
+regions, bucket names, SES region and approval (1l), and the paging destinations are its header.
+
+Entries: one per page of section 11's table, and these procedures:
+
+- **Start and stop** each instance and stack; **deploy** a commit.
+- **Pause a rail** (one key, `rail_paused` cause `operator`) and **resume** (both keys, only once
+  `rail_state` shows the cause clear; 1m section 5).
+- **Add a wallet:** Rahul signs the proof from that wallet, both operators verify it (1m: "the
+  operators check the proof before they sign"), then sign `owner_wallet_added`; **remove** one.
+- **Add or remove an invitee** (the invite file, 1l) and **remove an account** (Kratos's admin API).
+- **Rotate** SMTP credentials, provider keys, pager credentials and a leaf certificate.
+- **Restore from the second region** (spec 1 Records 3 failover, 1n section 4): the recovery's cut
+  is never before the verified run (3a-3 needs 17); every rail is paused after it (1m section 5).
+- **Replace the backup region** (1n section 2; spec 1 "Losing a region").
+- **Lose the pilot host:** a new instance by Terraform and Ansible, the journal restored from the
+  archive, the identity database from its dump.
+- **Lose the custody instance** (1m "Failover"). **Unsafe as written in 1m:** emptying a security
+  group does not cut connections already tracked ("its tracked connections are not immediately
+  interrupted", [connection tracking](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/security-group-connection-tracking.html),
+  read). So the order is: stop (or force-stop) the old instance and wait for `stopped`; deny the
+  subnet with a network ACL if it cannot be stopped; only then change the policy's instance ARN and
+  start the new instance from the node snapshot, with the wallet restored from backup.
+- **Lose an operator key:** use the offline copy if it exists (decision 4); otherwise stop new
+  funding, withdraw what the open rails allow, and close the pilot (section 13); a new journal is
+  the only way back (1m section 6).
+- **Suspected key theft** (CCSS's compromise policy): pause every rail, withdraw to Rahul's wallets
+  whatever the rails allow, close the pilot.
+- **Uncertain receipt with two nonces live** (1c, "Left to hands"): keep the rail paused; both
+  operators book it with `house_adjusted`.
+- **Node maintenance:** stop `fbx-custody.service` before any `invalidateblock`,
+  `reconsiderblock` or `preciousblock` (3a-3 owner point 12).
+- **Planned absence**; **restore drill**; **quarterly age key check**.
+- **Stop the pilot and return what is left** (section 13), including 1m's rule: never send more
+  than the cap in one transfer.
+
+**The check that keeps it complete.** `deploy/pilot/pages.yaml` lists every page (id, source,
+cause, route, urgent, stops by itself); `python3 -I check/runbook.py` fails unless every page id
+and every procedure above has exactly one runbook entry with all six fields, every CloudWatch alarm
+and SNS rule in the Terraform code names a page id in the list, and every custody cause in 3a-3's
+pinned list is in the list. It runs in CI.
+
+## 13. Stopping the pilot
+
+1. 1m section 9 in full: both operators sign `rail_closing` on each rail; each seat cancels all;
+   over-limit suspense is credited as room frees; each seat withdraws to Rahul's wallets, under
+   the daily caps; the last reconciliation shows only 1m's listed remainders; every rail is paused.
+2. **Holdings and suspense left** (1m section 9, step 4): suspense above the cap, balances below a
+   rail's minimum, the ETH house's gas, dust, and `unknown_origin` entries wait for spec 3e.
+   Because coins remain at our addresses, **the keys are kept**: the SSM parameters, the KMS key
+   (no deletion scheduled) and every age backup stay until spec 3e returns them.
+3. **Torn down** (`deploy/pilot/teardown.sh`, then `tf.sh plan` showing only kept resources): the
+   three instances, after a final node snapshot; the Elastic IP; the public DNS record; the pager
+   after one last test page.
+4. **Kept:** the archive buckets and their replicas (seven years, 1n); the keys bucket; the
+   evidence directory; the final reconciliation records; the Kratos dump under the identity
+   retention of spec 1 (linked to trade records as long as they are kept, prod-requirements).
+
+## 14. Slices
+
+| Slice | Builds | Needs | Only Rahul | Days |
+|---|---|---|---|---|
+| 9a | account, state bucket, VPCs and peering, tags, budget, SSH | nothing | create the account (decision 1), the operator address | 0.5 |
+| 9b | custody instance, verified Core, **the first sync (long lead: start day one)** | 9a | | 0.5, then days of sync |
+| 9c | pager: shipper, log group, function, SNS, alarms, healthchecks, test page, `pages.yaml`, `runbook.py` | 9a | Telegram chat, Twilio number, healthchecks account | 1 |
+| 9d | pilot host (1b and 1l stack), clock checks, S3 wiring of 1n | 9a; images of slices 3, 6, 8 | SES identity; **SES production access only if decision 10 is no (long lead, initial answer within 96 hours)** | 1 |
+| 9e | SSM, KMS, IAM conditions, `ExecStartPre`, CA tooling | 9b | | 0.5 |
+| 9f | ceremony, backups, drill, `ceremony.py`, `drill.py` | 9b synced, 9e; slice 5 | devices, keys, attendance | 1 |
+| 9g | `bitcoin_synced.py`, `pilot_prelaunch.py`, the launch renderer | 9f; the operator command line (16.1) | signatures | 0.5 |
+| 9h | runbook entries, teardown script, a game day firing every page | 9c to 9g | read every page | 0.5 |
+
+That is 5.5 working days, above the plan's 3 to 4; the sync and the external accounts run in
+parallel. Also long lead: the budget tag's activation (1b, a day); SMS origination registration if
+SNS is used for Australia (sender ID "registration required"); Alchemy and Infura accounts.
+
+## 15. Done when
+
+Each check fails hard when a tool is missing or cannot run, and never skips. Infrastructure checks
+use the real tools against the real account. Rows marked CI run on the fleet (`fbx-heavy`); the
+others need the pilot account (state: Terraform applied at the commit) and run from the operator's
+machine or the host.
+
+| # | Claim | Command | Outcome | Where |
+|---|---|---|---|---|
+| 1 | The cloud matches the code | `deploy/pilot/tf.sh plan -detailed-exitcode` | exit 0 | account |
+| 2 | Each instance matches the code | `deploy/pilot/play.sh <commit> --check`, then a real run twice | `changed=0` each time | account |
+| 3 | Pilot resources are apart | `python3 -I check/pilot_host.py apart` | every resource tagged `fbx-env=pilot` and named `fbx-pilot-*`; the state holds no other; no policy names `dev-aws` or `fbx-demo` | account |
+| 4 | The hosts are what section 4 says | `python3 -I check/pilot_host.py live <commit>` | ports, users, modes, start order, the trust boundary (the pilot host's role cannot read `hot/*`), 1b's checks 1 to 10 ported | account |
+| 5 | Only the custody instance opens hot secrets | `python3 -I check/pilot_host.py hot` | `GetParameter` on `hot/*` succeeds from the custody instance, fails from the pilot host and from a second instance given the same role | account |
+| 6 | The clock is good everywhere | `python3 -I check/pilot_host.py clock` | 1b row 6 on each instance; error under 1 ms | account |
+| 7 | Core is verified | `python3 -I check/pilot_host.py core` | the installed binary's hash equals the tarball's in `SHA256SUMS`, which `verify.py bin` accepted | account |
+| 8 | The node is synced and checked | `python3 -I check/bitcoin_synced.py` | every condition of section 7 | custody instance |
+| 9 | The ceremony holds | `python3 -I check/ceremony.py verify` | every condition of section 6 | account |
+| 10 | The backups restore | `deploy/pilot/drill.sh`, then `python3 -I check/drill.py <evidence>` | every condition of section 8 step 4 | account |
+| 11 | Every page reaches Rahul | `python3 -I check/pages.py live` | every route within 2 minutes; healthchecks up | account |
+| 12 | Silence is noticed | `python3 -I check/pages.py silence` | stopping an instance's shipper and then the instance raises both alarms and the healthchecks alert | account |
+| 13 | Secrets never leak | `python3 -I check/pilot_host.py secrets` | no secret value in state versions, git, logs, evidence or shell history | account |
+| 14 | The runbook is complete | `python3 -I check/runbook.py && python3 -I check/runbook_selftest.py` | two `PASS` lines; the self-test plants a page with no entry and an alarm with no page id, each refused | CI |
+| 15 | The ceremony and drill checkers are right | `python3 -I check/ceremony_selftest.py && python3 -I check/drill_selftest.py` | planted mismatches refused | CI |
+| 16 | The launch is the one checked | `python3 -I check/pilot_prelaunch.py --launch <hash>` | the journal's seq 1 hashes to the rendered line; caps, rails, operators as section 9 | account |
+| 17 | The node checker is right | `python3 -I check/bitcoin_synced_selftest.py` | against recorded RPC and Esplora bodies, each failing field is named | CI |
+
+Inputs supplied to slice 10 (rehearsal) and slice 11 (checklist): rows 1 to 17, the evidence
+directory, the runbook, and the game day's record.
+
+## 16. Needs another spec
+
+1. **The operator command line** (1c section 5, 1o section 3): no spec builds the tool that renders
+   a pilot record's canonical bytes, collects two Ed25519 signatures and calls the operator
+   listener, nor the operator calls for the eight signed pilot kinds; 1o's operator table has
+   only four calls. Without it there is no launch (section 9).
+2. **`house_address` on the operator listener.** 1o: "`POST house_address` `{rail, address}`";
+   1c: "in a mainnet journal `house_address(rail, address, asset, nonce, operators)`, signed by
+   both operators". 1o must take 1c's mainnet form.
+3. **Caps at the launch.** 1m: "The launch carries the pilot's values"; 1c section 2 (mainnet rails)
+   agrees, but 1c section 2 (`limits`) says "The US$100 pilot's ... are set by a `limits_changed`".
+   This spec follows 1m; 1c should drop the second sentence for mainnet.
+4. **Restore drill cadence.** Spec 1 Records: "every week, a restore ... runs automatically";
+   prod-requirements: "tested every week"; 1n: "Before funding, perform a restore drill". This spec
+   does both for the pilot (section 8); 1n should say which binds.
+5. **Gas top-ups.** 1m section 3: "a gas top-up ... is 1.5 times the sweep's estimated fee"; 3b:
+   "the checked shortfall plus a configured bounded margin". 3b must take 1m's figure or 1m changes.
+6. **The verifier's journal source** (1n: "a database replica or the exchange's authenticated read
+   API") and the checkpoint route's listener and port: 1n must choose before 9d.
+7. **Who emits** spec 3's "operator is paged to fund the rail" and the negative-balance page: 3a-3's
+   cause list has neither.
+8. **The custody service's clock read** (3a-3 owner point 13): 3a-3 must add reading chrony with
+   the exchange's formula and add `clock` to its causes.
+9. **The 30-second unconfirmed-batch alarm** (spec 1 rule 13) needs its query on format 2's
+   `segment_confirmed`; 1c section 8 leaves `trade_report_late` to a later format.
+10. 3b's status line still calls 1m "a draft at gate 1"; 1m was approved on 2026-11-13.
+
+## 17. For the owner
+
+**Decisions** (recommendation first; then what happens if the answer is no):
+
+1. A separate AWS account for the pilot, with deploy credentials issued per session and not kept
+   on the build machine. No: the same account with names, tags and state apart; then the build
+   machine's standing administrator credentials can open the hot keys, a named risk.
+2. Regions: primary `ap-southeast-2` (the try host's, Amazon Time Sync verified there by 1b);
+   backup region to price (19.16). No: 1n's example pair, `us-east-1` and `us-west-2`.
+3. The pilot's origin `https://pilot.fbatchex.com`. No: another name, no other change.
+4. Operator keys as OpenSSL Ed25519 files on two of Rahul's machines, each with one offline
+   encrypted copy kept apart from the other key. No copies: a lost key ends the journal (1m).
+5. Pages to Telegram for all, SMS through Twilio for urgent ones and host down, email third, and
+   healthchecks.io's free plan outside AWS. No SMS: Telegram and email only.
+6. Read each page within 12 hours; confirm each two-operator record within 24 hours; pause every
+   rail before being out of reach for more than 12 hours. No: section 11's honesty claim fails.
+7. Bitcoin Core 30.2 for the pilot, as CI. No: CI moves first to the chosen version.
+8. `assumevalid` at its default. No: full script checks from genesis, a longer first sync.
+9. Restore drills: before funding, on range growth, the archive part weekly. No: before funding only.
+10. Keep SES in its sandbox for the pilot: every recipient is one of Rahul's verified addresses
+    (the sandbox sends only to verified addresses, [SES](https://docs.aws.amazon.com/ses/latest/dg/request-production-access.html),
+    read). No: request production access now (initial answer within 96 hours).
+11. The maker's key secret (1k Open) moves only on Rahul's own device: every seat is his.
+12. The pilot's `markets` values at launch: certification's (1c section 9), since the caps bind
+    first. No: Rahul sets each value before the launch.
+13. Keep the keys and backups after the pilot until spec 3e returns what is left. No: those
+    remainders are lost.
+
+**Only Rahul can physically:** create the account and its MFA; make the two operator keys and two
+age keys and their offline copies; attend the ceremony; sign the launch, the house addresses, the
+enrolments and each wallet; sign each wallet's proof from that wallet; open the Telegram chat,
+Twilio number, healthchecks.io, Alchemy and Infura accounts; type an age identity at each drill;
+open each age key quarterly; record counsel's advice (gate 3).
+
+## 18. Costs
+
+Monthly, US$. Measured total so far about US$160 a month (pilot plan, owner-approved,
+2026-11-13); the lines below say where each number comes from.
+
+| Item | Amount | Source |
+|---|---|---|
+| Pilot host, `t3.small`, 20 GB, public IPv4 | about 25 | 1b, Cost (ap-southeast-2) |
+| Custody instance; 1 TB gp3 node volume | to price (most of the 160) | pilot plan measured total |
+| Verifier `t4g.small` | 12.10 | 1n section 5 (us-west-2 example) |
+| Archive, both regions, first month | 26.40, rising | 1n section 5 |
+| Public IPv4 per extra instance | 3.65 each | 1b, Cost |
+| CloudWatch alarms | 0.10 each | 1n section 5 |
+| Logs ingestion, Fluent Bit traffic, inter-region peering transfer | to price | |
+| Weekly node snapshots; drill instance hours | to price | |
+| KMS key; SSM standard parameters | to price; standard tier free | SSM page, 2026-11-14 |
+| healthchecks.io | 0 (free plan, 20 checks) | pricing page, 2026-11-14 |
+| Twilio SMS; Alchemy and Infura free tiers | to price | |
+
+## 19. To spike before the slice builds
+
+Each is a fact this spec needs and did not read in the third party's own documentation.
+
+1. First-sync time and disk with `txindex` and `blockfilterindex` on the chosen instance type, and
+   the `dbcache` to use: run `bitcoind` on it and log `getblockchaininfo` and `du -sb` hourly.
+2. Whether `listdescriptors true` needs the wallet unlocked: on regtest, `bitcoin-cli
+   -rpcwallet=w listdescriptors true` on a locked encrypted wallet.
+3. Whether a `backupwallet` file of an encrypted wallet restores with its labels, and whether 3a-1's
+   label lookup works after an `importdescriptors`-only restore: a regtest test in fbx-custody.
+4. Whether `ec2:SourceInstanceARN` with `StringEquals` on one instance ARN limits `ssm:GetParameter`
+   and `kms:Decrypt`: two instances with one role, `aws ssm get-parameter --with-decryption` from each.
+5. Whether `getrawtransaction <txid> 2 <block>` gives `prevout` on 30.2 (3a-3 cites 31.0's page):
+   regtest call on 30.2.
+6. Fluent Bit's systemd input and CloudWatch Logs output to another region, and that a stalled
+   output never blocks journald: `fluent-bit -c` with the output region set, then block egress.
+7. That Docker's journald log driver never blocks a container's writes when journald is slow:
+   `docker run --log-driver journald` under a throttled journald.
+8. SNS in one region invoking a function in another: `aws sns subscribe --protocol lambda` across
+   regions, then publish.
+9. healthchecks.io's Telegram integration on the free plan: add it and send a test.
+10. Telegram's `sendMessage` from the function, and reading the chat back for row 11: one call with
+    the bot token.
+11. SES SMTP credentials from an IAM key limited to one identity: create, derive, send one message.
+12. OpenSSL `pkeyutl -sign -rawin` with an Ed25519 key matches RFC 8032 test vector 1: sign it and
+    compare with `check/ed25519_rfc8032.py`.
+13. CloudTrail records `ssm:GetParameter` on `hot/*` and an EventBridge rule can match the caller:
+    read a parameter, then `aws cloudtrail lookup-events`.
+14. bitcoind's option to make the RPC cookie group-readable: `bitcoind -help | grep -i cookie` on 30.2.
+15. Weekly EBS snapshots of the node volume by Data Lifecycle Manager: a policy on a test volume.
+16. Instance and gp3 prices in the chosen regions: the AWS pricing pages or `aws pricing get-products`.
+17. Kratos's admin API identity deletion on v26.2.0: `DELETE /admin/identities/{id}` against the
+    local stack.
