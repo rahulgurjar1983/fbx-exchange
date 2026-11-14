@@ -2982,9 +2982,9 @@ mod tests {
                 "BTC/bitcoin",
                 "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
             )
-            .expect_err("address before pilot state exists");
-        assert!(error.to_string().contains("not implemented"), "{error}");
-        assert!(tx.records.is_empty(), "no premature custody record");
+            .expect_err("address from an unenrolled account");
+        assert!(error.to_string().contains("enrolled"), "{error}");
+        assert_eq!(tx.records.len(), written, "no record for a refused address");
 
         let btc = terms.limits().get(Asset::Btc);
         let limits = terms.limits().with(
@@ -3178,6 +3178,13 @@ mod tests {
             .expect_err("seat already occupied");
     }
 
+        book.request(
+            &mut tx,
+            crate::writer::Request::OpenAccount(AccountId::new(1)),
+            None,
+        )
+        .expect("account opens on mainnet");
+        let written = tx.records.len();
     #[test]
     fn wallet_activates_at_its_deadline() {
         let (record, event) = inventory_fixture("owner_wallet_added");
@@ -3635,6 +3642,502 @@ mod tests {
             engine
                 .open_account(fees, fbx_core::Seq::new(1))
                 .expect("format 1 takes any id");
+    const BTC_ADDRESS: &str = "bc1qgrpwwpudufy6ed46ysxcgcy6njtc4jukq3s3ca";
+    const USDT_ADDRESS: &str = "0x9a58d281102771885551eaa6647100d934e3f8d7";
+    const OTHER_USDT_ADDRESS: &str = "0x0000000000000000000000000000000000000002";
+
+    fn record_at(index: usize) -> Record {
+        pilot_records().into_iter().nth(index).expect("record")
+    }
+
+    fn apply_pilot(ledgers: &mut Ledgers, record: &Record) -> Result<(), WriterError> {
+        let Body::Custody(event) = &record.body else {
+            panic!("custody")
+        };
+        ledgers.inventory_transition(event, record.position, record.time)
+    }
+
+    fn enrol_a001(ledgers: &mut Ledgers) {
+        let record = record_at(3);
+        apply_pilot(ledgers, &record).expect("enrolment");
+    }
+
+    fn insert_withdrawal(
+        ledgers: &mut Ledgers,
+        id: u64,
+        rail: &str,
+        asset: Asset,
+        kind: AttemptKind,
+        broadcasts: &[BroadcastResult],
+    ) {
+        let at = Position::new(Generation::new(0), 0);
+        let attempt = Attempt {
+            kind,
+            tx: Vec::new(),
+            txid: [0; 32],
+            network_fee: 0,
+            change: None,
+            expiry: None,
+            prepared: at,
+            sent: Some(at),
+            broadcasts: broadcasts.iter().map(|result| (*result, None)).collect(),
+        };
+        ledgers.withdrawals.insert(
+            id,
+            Withdrawal {
+                account: AccountId::new(0xa001),
+                rail: rail.to_owned(),
+                asset,
+                to: String::new(),
+                amount: 1,
+                held: 1,
+                state: State::InFlight,
+                attempts: std::collections::BTreeMap::from([(1, attempt)]),
+                broadcasts: Vec::new(),
+                completions: Vec::new(),
+                paid_twice: Vec::new(),
+                failures: Vec::new(),
+            },
+        );
+    }
+
+    #[test]
+    fn unenrolled_accounts_cannot_act() {
+        let mut ledgers = pilot_ledgers();
+        let unenrolled = AccountId::new(2);
+        let enrolled = AccountId::new(0xa001);
+        let minimum = ledgers.rail("USDT/ethereum").expect("rail").minimum;
+        let checks = [
+            (
+                "deposit_address",
+                ledgers
+                    .check_address(unenrolled, "BTC/bitcoin", BTC_ADDRESS)
+                    .map(|_| ()),
+            ),
+            (
+                "deposit_credited",
+                ledgers.credit_gate(unenrolled, "BTC/bitcoin"),
+            ),
+            (
+                "suspense_credited",
+                ledgers.suspense_credit_gate(
+                    unenrolled,
+                    "BTC/bitcoin",
+                    SuspenseReason::BelowMinimum,
+                ),
+            ),
+            ("order_accepted", ledgers.order_accepted_check(unenrolled)),
+            (
+                "withdrawal_requested",
+                ledgers
+                    .request_check(unenrolled, "USDT/ethereum", minimum, 0, 0, u128::MAX)
+                    .map(|_| ()),
+            ),
+        ];
+        for (kind, result) in checks {
+            let error = result.expect_err(kind);
+            assert!(error.to_string().contains("enrolled"), "{kind}: {error}");
+        }
+        enrol_a001(&mut ledgers);
+        assert!(
+            ledgers
+                .check_address(enrolled, "BTC/bitcoin", BTC_ADDRESS)
+                .expect("address")
+                .is_none()
+        );
+        ledgers
+            .credit_gate(enrolled, "BTC/bitcoin")
+            .expect("credited");
+        ledgers
+            .suspense_credit_gate(enrolled, "BTC/bitcoin", SuspenseReason::BelowMinimum)
+            .expect("suspense credited");
+        ledgers
+            .order_accepted_check(enrolled)
+            .expect("order accepted");
+        ledgers
+            .request_check(enrolled, "USDT/ethereum", minimum, 0, 0, u128::MAX)
+            .expect("withdrawal requested");
+        let error = ledgers
+            .check_address(AccountId::new(0xa002), "BTC/bitcoin", BTC_ADDRESS)
+            .expect_err("another unenrolled account");
+        assert!(error.to_string().contains("enrolled"), "{error}");
+    }
+
+    fn assert_refused(result: Result<(), WriterError>, needle: &str, what: &str) {
+        let error = result.expect_err(what);
+        assert!(error.to_string().contains(needle), "{what}: {error}");
+    }
+
+    fn funding_stop_blocks_only_addresses(ledgers: &mut Ledgers, account: AccountId) {
+        let minimum = ledgers.rail("USDT/ethereum").expect("rail").minimum;
+        apply_pilot(ledgers, &record_at(24)).expect("funding stop on");
+        assert!(ledgers.flagged("USDT/ethereum", RailFlag::FundingStop));
+        ledgers
+            .credit_gate(account, "USDT/ethereum")
+            .expect("funding stop leaves credits");
+        ledgers
+            .suspense_credit_gate(account, "USDT/ethereum", SuspenseReason::BelowMinimum)
+            .expect("funding stop leaves suspense credits");
+        ledgers
+            .request_check(account, "USDT/ethereum", minimum, 0, 0, u128::MAX)
+            .expect("funding stop leaves withdrawal requests");
+        assert_refused(
+            ledgers
+                .check_address(account, "USDT/ethereum", USDT_ADDRESS)
+                .map(|_| ()),
+            "funding stop",
+            "funding stop stops address display",
+        );
+        apply_pilot(ledgers, &record_at(25)).expect("funding stop off");
+        assert!(!ledgers.flagged("USDT/ethereum", RailFlag::FundingStop));
+        ledgers
+            .check_address(account, "USDT/ethereum", USDT_ADDRESS)
+            .expect("open rail takes an address");
+    }
+
+    fn pause_blocks_credits_addresses_and_prepares(ledgers: &mut Ledgers, account: AccountId) {
+        let minimum = ledgers.rail("USDT/ethereum").expect("rail").minimum;
+        apply_pilot(ledgers, &record_at(42)).expect("pause");
+        assert!(ledgers.flagged("USDT/ethereum", RailFlag::Paused));
+        assert_refused(
+            ledgers.credit_gate(account, "USDT/ethereum"),
+            "paused",
+            "paused rail refuses credits",
+        );
+        assert_refused(
+            ledgers.suspense_credit_gate(account, "USDT/ethereum", SuspenseReason::BelowMinimum),
+            "paused",
+            "paused rail refuses suspense credits",
+        );
+        assert_refused(
+            ledgers.suspense_credit_gate(account, "USDT/ethereum", SuspenseReason::RailStopped),
+            "paused",
+            "paused rail refuses a rail_stopped entry",
+        );
+        assert_refused(
+            ledgers
+                .check_address(account, "USDT/ethereum", OTHER_USDT_ADDRESS)
+                .map(|_| ()),
+            "paused",
+            "paused rail stops address display",
+        );
+        ledgers
+            .request_check(account, "USDT/ethereum", minimum, 0, 0, u128::MAX)
+            .expect("paused rail leaves withdrawal requests");
+        ledgers
+            .order_accepted_check(account)
+            .expect("pause does not stop orders");
+        insert_withdrawal(
+            ledgers,
+            1,
+            "USDT/ethereum",
+            Asset::Usdt,
+            AttemptKind::Send,
+            &[],
+        );
+        assert_refused(
+            ledgers.prepare_check(1, 2, AttemptKind::Send).map(|_| ()),
+            "paused",
+            "paused rail refuses a send",
+        );
+        ledgers
+            .prepare_check(1, 2, AttemptKind::Cancel)
+            .expect("paused rail takes a cancel");
+    }
+
+    fn pause_blocks_broadcasts_and_the_asset(ledgers: &mut Ledgers) {
+        assert_refused(
+            ledgers.broadcast_check(1, 1).map(|_| ()),
+            "paused",
+            "paused rail refuses a first broadcast",
+        );
+        insert_withdrawal(
+            ledgers,
+            2,
+            "USDT/ethereum",
+            Asset::Usdt,
+            AttemptKind::Send,
+            &[BroadcastResult::Broadcast],
+        );
+        ledgers
+            .broadcast_check(2, 1)
+            .expect("paused rail takes a rebroadcast");
+        insert_withdrawal(
+            ledgers,
+            5,
+            "USDT/ethereum",
+            Asset::Usdt,
+            AttemptKind::Send,
+            &[BroadcastResult::Refused],
+        );
+        assert_refused(
+            ledgers.broadcast_check(5, 1).map(|_| ()),
+            "paused",
+            "paused rail refuses a broadcast after only a refusal",
+        );
+        insert_withdrawal(
+            ledgers,
+            6,
+            "USDT/ethereum",
+            Asset::Usdt,
+            AttemptKind::Send,
+            &[BroadcastResult::Unknown],
+        );
+        assert_refused(
+            ledgers.broadcast_check(6, 1).map(|_| ()),
+            "paused",
+            "paused rail refuses a broadcast after only an unknown result",
+        );
+        insert_withdrawal(
+            ledgers,
+            3,
+            "USDT/ethereum",
+            Asset::Usdt,
+            AttemptKind::Cancel,
+            &[],
+        );
+        ledgers
+            .broadcast_check(3, 1)
+            .expect("paused rail takes a cancel's broadcast");
+        let at = Position::new(Generation::new(0), 0);
+        ledgers.reconciled(Asset::Usdt, at, -1, at);
+        assert_refused(
+            ledgers.prepare_check(1, 2, AttemptKind::Send).map(|_| ()),
+            "paused",
+            "paused asset's rail refuses a send",
+        );
+        ledgers
+            .prepare_check(1, 2, AttemptKind::Cancel)
+            .expect("mainnet cancel despite the paused asset");
+    }
+
+    fn closing_blocks_orders_credits_and_addresses(ledgers: &mut Ledgers, account: AccountId) {
+        apply_pilot(ledgers, &record_at(63)).expect("closing");
+        assert!(ledgers.flagged("BTC/bitcoin", RailFlag::Closing));
+        assert_refused(
+            ledgers.order_accepted_check(account),
+            "closing",
+            "closing rail refuses orders",
+        );
+        assert_refused(
+            ledgers.credit_gate(account, "BTC/bitcoin"),
+            "closing",
+            "closing rail refuses credits",
+        );
+        assert_refused(
+            ledgers
+                .check_address(account, "BTC/bitcoin", BTC_ADDRESS)
+                .map(|_| ()),
+            "closing",
+            "closing rail stops address display",
+        );
+        ledgers
+            .suspense_credit_gate(account, "BTC/bitcoin", SuspenseReason::BelowMinimum)
+            .expect("closing rail takes other suspense");
+        assert_refused(
+            ledgers.suspense_credit_gate(account, "BTC/bitcoin", SuspenseReason::RailStopped),
+            "rail_stopped",
+            "closing rail refuses a rail_stopped entry",
+        );
+        ledgers
+            .credit_gate(account, "ETH/ethereum")
+            .expect("another rail's credits");
+        ledgers
+            .request_check(account, "BTC/bitcoin", 10_000, 1, 0, u128::MAX)
+            .expect("closing rail leaves withdrawal requests");
+        insert_withdrawal(
+            ledgers,
+            4,
+            "BTC/bitcoin",
+            Asset::Btc,
+            AttemptKind::Send,
+            &[],
+        );
+        ledgers
+            .prepare_check(4, 2, AttemptKind::Send)
+            .expect("closing rail leaves preparations");
+    }
+
+    #[test]
+    fn rail_flags_block_only_their_specified_operations() {
+        let mut ledgers = pilot_ledgers();
+        let account = AccountId::new(0xa001);
+        enrol_a001(&mut ledgers);
+        funding_stop_blocks_only_addresses(&mut ledgers, account);
+        pause_blocks_credits_addresses_and_prepares(&mut ledgers, account);
+        pause_blocks_broadcasts_and_the_asset(&mut ledgers);
+        closing_blocks_orders_credits_and_addresses(&mut ledgers, account);
+    }
+
+    #[tokio::test]
+    async fn resume_clears_only_pause() {
+        let mut ledgers = pilot_ledgers();
+        apply_pilot(&mut ledgers, &record_at(24)).expect("funding stop");
+        apply_pilot(&mut ledgers, &record_at(42)).expect("pause");
+        apply_pilot(&mut ledgers, &record_at(48)).expect("resume");
+        assert!(!ledgers.flagged("USDT/ethereum", RailFlag::Paused));
+        assert!(ledgers.flagged("USDT/ethereum", RailFlag::FundingStop));
+        let error =
+            apply_pilot(&mut ledgers, &record_at(48)).expect_err("resume of a rail not paused");
+        assert!(error.to_string().contains("not paused"), "{error}");
+        apply_pilot(&mut ledgers, &record_at(63)).expect("closing");
+        let error = apply_pilot(&mut ledgers, &record_at(65))
+            .expect_err("resume of a closing rail that is not paused");
+        assert!(error.to_string().contains("not paused"), "{error}");
+        assert!(ledgers.flagged("BTC/bitcoin", RailFlag::Closing));
+        apply_pilot(&mut ledgers, &record_at(64)).expect("pause");
+        apply_pilot(&mut ledgers, &record_at(65)).expect("resume");
+        assert!(!ledgers.flagged("BTC/bitcoin", RailFlag::Paused));
+        assert!(ledgers.flagged("BTC/bitcoin", RailFlag::Closing));
+        let error =
+            apply_pilot(&mut ledgers, &record_at(63)).expect_err("closing a rail already closing");
+        assert!(error.to_string().contains("already"), "{error}");
+        let error = apply_pilot(&mut ledgers, &record_at(24))
+            .expect_err("funding stop that changes nothing");
+        assert!(error.to_string().contains("does not change"), "{error}");
+        apply_pilot(&mut ledgers, &record_at(25)).expect("funding stop off");
+        assert!(!ledgers.flagged("USDT/ethereum", RailFlag::FundingStop));
+        let error = apply_pilot(&mut ledgers, &record_at(25))
+            .expect_err("funding stop off that changes nothing");
+        assert!(error.to_string().contains("does not change"), "{error}");
+        let (chain, mut book) = replay_flag_journal().await;
+        let account = AccountId::new(0xa001);
+        let at = record_at(65).time;
+        let mut tx = crate::book::Tx::new(chain, at);
+        let error = book
+            .address(&mut tx, account, "BTC/bitcoin", BTC_ADDRESS)
+            .expect_err("closing survives resume");
+        assert!(error.to_string().contains("closing"), "{error}");
+        assert!(tx.records.is_empty(), "no record for a refused address");
+        book.address(&mut tx, account, "USDT/ethereum", USDT_ADDRESS)
+            .expect("resume cleared the pause and funding stop is off");
+    }
+
+    async fn replay_flag_journal() -> (fbx_journal::Chain, crate::book::Book) {
+        let records = pilot_records();
+        let Body::Launch {
+            custody: Some(terms),
+            ..
+        } = &records[0].body
+        else {
+            panic!("launch")
+        };
+        let (mut chain, launch) = fbx_journal::Chain::launch_format_2(
+            records[0].position.generation(),
+            records[0].time,
+            2,
+            terms.clone(),
+        )
+        .expect("chain");
+        assert_eq!(launch, records[0]);
+        let listed = chain
+            .append(records[0].time, None, Body::BookListed)
+            .expect("listed");
+        assert_eq!(listed, records[1]);
+        let mut journal = vec![launch, listed];
+        for index in [2, 3, 24, 25, 42, 48] {
+            let record = &records[index];
+            journal.push(
+                chain
+                    .append(record.time, record.account, record.body.clone())
+                    .expect("record"),
+            );
+        }
+        let (recovered, recovery) = fbx_journal::Chain::recover(
+            records[58].position.generation(),
+            chain.head(),
+            fbx_journal::RecordFormat::Two,
+            Vec::new(),
+            records[58].time,
+        )
+        .expect("recovery");
+        journal.push(recovery);
+        chain = recovered;
+        for index in [60, 61, 62, 63, 64, 65] {
+            let record = &records[index];
+            journal.push(
+                chain
+                    .append(record.time, record.account, record.body.clone())
+                    .expect("record"),
+            );
+        }
+        crate::replay::replay(&journal, &mut Free)
+            .await
+            .expect("flag journal replays")
+    }
+
+    #[tokio::test]
+    async fn reconciliation_and_recovery_pause_the_affected_rails() {
+        let mut ledgers = pilot_ledgers();
+        let at = Position::new(Generation::new(0), 0);
+        ledgers.reconciled(Asset::Eth, at, -1, at);
+        assert!(ledgers.flagged("ETH/ethereum", RailFlag::Paused));
+        assert!(ledgers.flagged("USDT/ethereum", RailFlag::Paused));
+        assert!(!ledgers.flagged("BTC/bitcoin", RailFlag::Paused));
+        assert!(ledgers.paused(Asset::Eth));
+        ledgers.reconciled(Asset::Eth, at, 1, at);
+        assert!(ledgers.flagged("ETH/ethereum", RailFlag::Paused));
+        assert!(ledgers.flagged("USDT/ethereum", RailFlag::Paused));
+        assert!(!ledgers.paused(Asset::Eth));
+        ledgers.reconciled(Asset::Btc, at, -1, at);
+        assert!(ledgers.flagged("BTC/bitcoin", RailFlag::Paused));
+        assert!(!ledgers.flagged("ETH/ethereum", RailFlag::FundingStop));
+        ledgers.inventory_recovery(record_at(58).time, Generation::new(7));
+        for rail in ["BTC/bitcoin", "ETH/ethereum", "USDT/ethereum"] {
+            assert!(ledgers.flagged(rail, RailFlag::Paused), "{rail}");
+        }
+        let records = pilot_records();
+        let Body::Launch {
+            custody: Some(terms),
+            ..
+        } = &records[0].body
+        else {
+            panic!("launch")
+        };
+        let (mut chain, launch) = fbx_journal::Chain::launch_format_2(
+            records[0].position.generation(),
+            records[0].time,
+            2,
+            terms.clone(),
+        )
+        .expect("chain");
+        let listed = chain
+            .append(records[0].time, None, Body::BookListed)
+            .expect("listed");
+        let mut journal = vec![launch, listed];
+        for index in [2, 3] {
+            let record = &records[index];
+            journal.push(
+                chain
+                    .append(record.time, record.account, record.body.clone())
+                    .expect("record"),
+            );
+        }
+        let (_, recovery) = fbx_journal::Chain::recover(
+            records[58].position.generation(),
+            chain.head(),
+            fbx_journal::RecordFormat::Two,
+            Vec::new(),
+            records[58].time,
+        )
+        .expect("recovery");
+        journal.push(recovery);
+        let (chain, mut book) = crate::replay::replay(&journal, &mut Free)
+            .await
+            .expect("recovery journal replays");
+        let account = AccountId::new(0xa001);
+        let mut tx = crate::book::Tx::new(chain, records[58].time);
+        for (rail, address) in [
+            ("BTC/bitcoin", BTC_ADDRESS),
+            ("USDT/ethereum", USDT_ADDRESS),
+        ] {
+            let error = book
+                .address(&mut tx, account, rail, address)
+                .expect_err("recovery pauses the rail");
+            assert!(error.to_string().contains("paused"), "{rail}: {error}");
+        }
+    }
+
             let refused = Ledgers::start(terms(), &engine).expect_err("a fee ledger id in use");
             assert!(refused.is_refused(), "{asset:?}: {refused:?}");
         }
