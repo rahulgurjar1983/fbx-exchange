@@ -16,8 +16,8 @@ mod walk;
 pub use chain::Chain;
 pub use commitment::{BOOK_BYTES, Commitment, SEAL_TAG, SealedOrder, SealedState};
 pub use custody::{
-    AssetLimits, Custody, FORMAT_2_RAILS, Limits, MarketLimits, Opening, OperatorKey, PerAsset,
-    Rail, hard_maximum,
+    AssetLimits, Custody, FORMAT_2_RAILS, Limits, MAINNET_RAILS, MarketLimits, Opening,
+    OperatorKey, PerAsset, Rail, TETHER_CONTRACT, canonical_address, hard_maximum,
 };
 pub use custody_kinds::{
     AMOUNT_BOUND, AdjustReason, AttemptKind, Block, BroadcastResult, CustodyBalance, CustodyEvent,
