@@ -11,6 +11,7 @@ mod kinds;
 mod position;
 mod record;
 mod segment;
+mod transaction;
 mod walk;
 
 pub use chain::Chain;
@@ -36,4 +37,8 @@ pub use record::{
     format_1_listing, listing,
 };
 pub use segment::{Segment, SegmentKey};
+pub use transaction::{
+    BitcoinInput, BitcoinOutput, BitcoinTransaction, EthereumTransaction, bitcoin_transaction,
+    ethereum_transaction,
+};
 pub use walk::{Stop, Walk, walk, walk_from};
