@@ -39,14 +39,19 @@ submission already passes through it:
   stranger. A submission with a code alone passes.
 - A settings `profile` change to an unlisted address is 403 `invite`. The session is checked
   first, so a caller with no session learns nothing about the list.
-- Addresses are trimmed and compared in ASCII lower case. The file is at most 65,536 bytes.
+- File lines are trimmed; submitted addresses are compared as sent in ASCII lower case, so spaces
+  around a submitted address result in 403. Entries are printable ASCII with exactly one `@` and
+  non-empty parts on both sides; internationalised addresses cannot be invited in the pilot. Every
+  line ends in a newline and the file is at most 65,536 bytes.
 - The file is read again at each such submission: the operator adds an address without a restart.
   A file that cannot be read or holds a malformed line answers 503, never an open registration.
 - The exchange refuses to start with the setting and no Kratos, or with a file it cannot read.
 - Sign-in is not checked: an address taken off the list keeps its account. The operator removes
   an account through Kratos's admin API.
 - `deploy/compose.invites.yaml` mounts the host directory `FBX_INVITES_DIR` (file `invites`) read
-  only and sets the variable.
+  only and sets the variable. Write the new list to a second file in that directory and rename it
+  over `invites`; the directory mount permits this. A cut-off read then returns 503 or a shorter
+  list, never a longer one.
 
 The host's namespace holder joins `identity-admin`, since the exchange shares its network
 namespace. Kratos and the holder alone join that network. Neither Kratos port is published.
@@ -204,7 +209,9 @@ Browser tests run against the applicable deployed host unless the item names ano
     Verify an unlisted email is refused, including a direct registration request. Verify certification
     registration remains open. Proved by the `with_invites_*` and invite-file tests in
     `crates/fbx-api/tests/auth.rs`, the start refusal in `tests/binary.rs`, and against real
-    Kratos by `python3 -I check/kratos_flows.py`.
+    Kratos by `python3 -I check/kratos_flows.py`. Open registration without the list is proved
+    against real Kratos by `python3 -I check/page_e2e.py`, which runs the stack with no invite
+    overlay.
 
 ## Open
 

@@ -32,7 +32,8 @@ alarms that page the operator (spec 1, later milestones).
   stack's own port. The try host does not run Kratos until spec 2. For invite-only registration, add
   `-f deploy/compose.invites.yaml` after the identity overlay and set `FBX_INVITES_DIR` to a host
   directory containing `invites`, one email per line; the overlay sets `FBX_REGISTRATION_INVITES`
-  and changes to the file take effect without a restart.
+  and changes to the file take effect without a restart. Write the new list to a second file in the
+  same directory and rename it over `invites`; the overlay mounts the directory for this purpose.
 - **Use the web page:** with the identity overlay, open the stack's port in a browser
   (`http://127.0.0.1:8080/` by default): sign up, enter the emailed code from Mailpit, sign in,
   add the shown key to an authenticator app, then claim the faucet and trade. The page lives in
