@@ -954,6 +954,8 @@ class Replay:
     def on_house_address(self, checks, record, body, account, gen):
         if gen.mainnet:
             self.fresh(checks, body["nonce"])
+            if network_of(body["rail"]) == "ethereum":
+                checks["one house address per Ethereum network (spec 1m section 2)"] = all(a == body["address"] for r, a, _ in self.house_addresses if network_of(r) == "ethereum")
         self.key(checks, "house_address", (body["rail"], body["address"], body["asset"]))
         self.not_inventory(checks, body["rail"], body["address"], gen)
         self.house_addresses.add((body["rail"], body["address"], body["asset"]))
@@ -1232,6 +1234,7 @@ class Replay:
         if failed:
             entry = failed[0]
             entry["live"] = False
+            entry["ended_at"] = record["seq"]
             if w.touched == entry["touched"] + 1:
                 w.state = entry["before"]
             self.settle(checks, w, account, -1, 0, entry["network_fee"])
@@ -1239,6 +1242,8 @@ class Replay:
         if not live:
             return
         live[0]["live"] = False
+        if "outcome" in live[0]:
+            live[0]["ended_at"] = record["seq"]
         w.state = live[0]["before"] if "outcome" in live[0] and w.touched == live[0]["touched"] + 1 else "in_flight"
         total = w.amount + w.fee
         self.move(account, asset_of(w.rail), held=total)
@@ -1375,7 +1380,7 @@ class Replay:
         checks["every out entry names a prepared attempt on the asset's rails or whose fee coin it is; a cancel's is its network fee, in the fee coin's record"] = outs_ok
         if gen.mainnet:
             checks["no out entry names an attempt a live resolution names: its outflow is booked (spec 1m section 4)"] = not any(
-                self.withdrawals[o["id"]].live(self.withdrawals[o["id"]].resolutions, attempt=o["attempt"]) for o in body["final_unjournaled_out"] if o["id"] in self.withdrawals
+                any(r["attempt"] == o["attempt"] and r["started_at"] <= cut["seq"] and (r["ended_at"] is None or cut["seq"] < r["ended_at"]) for r in self.withdrawals[o["id"]].resolutions) for o in body["final_unjournaled_out"] if o["id"] in self.withdrawals
             )
         checks["every final_unjournaled_in amount is at most 2^126, since the holdings include it (section 4)"] = all(int(x["amount"]) <= AMOUNT for x in body["final_unjournaled_in"])
         total = int(body["holdings"]) + sum(int(o["amount"]) for o in body["final_unjournaled_out"]) - sum(int(x["amount"]) for x in body["final_unjournaled_in"]) - signed_value(body["owed"])
@@ -1535,12 +1540,13 @@ class Replay:
             mine = {canonical(o) for o in body["inputs_or_nonce"]} if bitcoin else {canonical(body["inputs_or_nonce"])}
             taken = set()
             for other in self.withdrawals.values():
-                if other is w or other.rail != w.rail or other.state in ("completed", "failed", "cancelled"):
+                same_scope = other.rail == w.rail if bitcoin else (network_of(other.rail) == network_of(w.rail) and bool({a for r, a, _ in self.house_addresses if r == w.rail} & {a for r, a, _ in self.house_addresses if r == other.rail}))
+                if other is w or not same_scope or other.state in ("completed", "failed", "cancelled"):
                     continue
                 for n in self.live_attempts(other):
                     held = other.authorized[n]["inputs_or_nonce"]
                     taken |= {canonical(o) for o in held} if isinstance(held, list) else {canonical(held)}
-            checks["an authorized attempt reserves no outpoint or nonce that a live attempt of another unended withdrawal on the rail holds (spec 1m section 4, nonces)"] = not (mine & taken)
+            checks["an authorized attempt reserves no outpoint or nonce that a live attempt of another unended withdrawal on the network from the same sender holds (spec 1m section 4, nonces)"] = not (mine & taken)
         w.authorized[attempt] = body
 
     def on_attempt_resolved(self, checks, record, body, account, gen):
@@ -1565,7 +1571,7 @@ class Replay:
         checks["a resolution's occurrence is one past its attempt's last completion, paid-twice or resolution (spec 1m section 4)"] = body["occurrence"] == max(w.occurrences(attempt), default=0) + 1
         if not ok:
             return
-        entry = {"attempt": attempt, "occurrence": body["occurrence"], "live": True, "network_fee": a["network_fee"], "outcome": body["outcome"], "before": w.state, "touched": w.touched}
+        entry = {"attempt": attempt, "occurrence": body["occurrence"], "live": True, "network_fee": a["network_fee"], "outcome": body["outcome"], "before": w.state, "touched": w.touched, "started_at": record["seq"], "ended_at": None}
         w.resolutions.append(entry)
         if body["outcome"] == "paid":
             entry["after"] = "completed"
