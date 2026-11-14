@@ -262,7 +262,7 @@ strictest flag that is set: paused, then closing, then funding stop; with none s
 
 | Threat | Stops it | What is left |
 | --- | --- | --- |
-| The custody host is broken into | Small hot balances (section 3), SSH only from the operator's address, keys readable only by one instance | Loss up to the holdings at that moment; accepted |
+| The custody host is broken into | Small hot balances (section 3), no inbound SSH (administration through Session Manager with MFA, spec 1p), keys readable only by one instance | Loss up to the holdings at that moment; accepted |
 | A hosted provider lies, lags or fails | Both must agree at a fresh finalized cut; fail closed | Both wrong in the same way |
 | Wrong chain or token | Chain id, contract, code hash pinned and checked every minute | None known |
 | Tether pauses, blacklists, charges a fee or deprecates | Checked every minute; a failed send is booked as failed | Funds frozen by Tether; accepted |
@@ -436,4 +436,5 @@ is in the line checker, its self-test and the vectors before any Rust.
    (recommended), rather than building partial credits now.
 10. Fencing guarantees one signer *in the journal*; a stalled old signing call can still return a
     signature that is never journaled or broadcast by a correct service (recommended to accept, as
-    with host compromise).
+    with host compromise). Spec 1p's failover starts a replacement signer only after the EC2 API
+    shows the old instance stopped or terminated; otherwise it escalates.
