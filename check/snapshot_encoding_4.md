@@ -8,8 +8,13 @@ place. `snapshot_encoding_4_state.json` holds one fixed writer state in the JSON
 SHA-256 to `snapshot_encoding_4.hex`. The Rust encoder must make exactly those bytes from the same
 state, and the Rust decoder must read them back to it.
 
-The mainnet fixture `snapshot_encoding_4_mainnet_state.json` is the mainnet journal at record 29,
-after an authorization and before its preparation. Its bytes are in `snapshot_encoding_4_mainnet.hex`.
+The mainnet fixture `snapshot_encoding_4_mainnet_state.json` is the mainnet journal at record 48,
+after a paid resolution and a `rail_stopped` disposition. Its bytes are in
+`snapshot_encoding_4_mainnet.hex`. `snapshot_encoding_4_mainnet_early_state.json` is the same
+journal at record 29 and is used to test unprepared authorizations.
+`snapshot_encoding_4_mainnet_edge_state.json` and its hex are a synthetic continuation of the
+record-48 state: they include an ended resolution, a later live resolution, and a Bitcoin null
+origin. Its hash is a fixed synthetic value, not a claim that the continuation is in the journal.
 
 ## Rules
 
@@ -101,6 +106,7 @@ times are microseconds since the epoch, as in encoding 3.
 | `house_records` | arrays [`rail`, `address`, `asset`, `position`], by the first three fields, exactly the entries in `custody.house_addresses` and the position of each signed `house_address`. |
 | `authorizations` | arrays [`withdrawal_id`, `attempt`, map], by id then attempt, with every authorized attempt, including live unprepared attempts and dead attempts. The map has `kind`, `destination` (`address`), `amount`, `inputs_or_nonce`, `fence`, `position`, `live`, in that order. `inputs_or_nonce` is a nonempty array of maps `txid` (32 bytes), `vout` (uint up to 2^32 − 1), sorted by txid then vout and unique, for Bitcoin; for Ethereum it is a uint from 0 to 2^53 − 1. `fence` is a uint from 1 to 2^53 − 1. `live` is bool, false for an ended withdrawal. |
 | `highest_fence` | null before any authorization or preparation, otherwise the highest fence journaled by either kind, a uint from 1 to 2^53 − 1. It can exceed every authorization's fence. |
+| `launch_hash` | 32 bytes, the launch record's hash, retained for mainnet signature verification. |
 
 Mainnet inventory and house addresses use the canonical mainnet address rules of spec 1c section 2;
 Ethereum house entries share one address. Inventory is on user rails, its activation is at least
@@ -116,13 +122,10 @@ it has no prepared attempts. A cancelled withdrawal has no authorizations. This 
 section 2: "prepared attempts may have gaps (an authorized attempt never prepared" and section 4:
 "Once a withdrawal has any `attempt_authorized` (prepared or not, of any kind), its
 `withdrawal_cancelled` is refused". Failure proofs name live authorized sends and bumps, including
-unprepared attempts, per spec 1c section 4's mainnet failure rule. Full resolution history and the
-origin verdict are not yet encoded by this part and remain required before restoring arbitrary
-mainnet snapshots. Until resolution history is available, the encoder checks that a mainnet failure
-proof names authorized sends or bumps, but cannot establish which were live at the failure's position.
-For the same reason it checks only that a failure's network fee does not exceed the fees of prepared
-transactions among its proof's spenders. It also cannot check whether gaps in settlement occurrence
-numbers are filled by resolutions.
+unprepared attempts, per spec 1c section 4's mainnet failure rule. The failure record's own position
+is not carried; determining exactly which authorizations were live at that earlier position requires
+the authoritative journal. The encoder checks that proof entries name authorized sends or bumps and
+that the network fee cannot exceed the fees of the prepared spenders.
 
 ## `keys`
 
@@ -152,7 +155,7 @@ A map, in this order:
 | `exchange_daily` | pairs of `user_asset` → map `day` (`day`), `amount` (`amount`): every account's withdrawals of the asset on the UTC day of the asset's last request |
 | `addresses` | pairs of `account`, `rail` → `address`: each deposit address |
 | `house_addresses` | array of `[rail, address, asset]`, rising by all three, unique |
-| `dispositions` | pairs of `identity` → map, in this order: `occurrence` (`occurrence`), `kind` (`disposition`), `account` (`account` or null: the user for `credited`, the suspense ledger for `suspense`, the house ledger for `house`, null for `foreign` and `quarantined`), `asset` (`asset`, or null for `foreign`), `block` (`block`), `live` (bool), `credited_to` (`account` or null: set only for a `suspense` entry an operator credited out). The latest occurrence per identity |
+| `dispositions` | pairs of `identity` → map, in this order: `occurrence` (`occurrence`), `kind` (`disposition`), `account` (`account` or null: the user for `credited`, the suspense ledger for `suspense`, the house ledger for `house`, null for `foreign` and `quarantined`), `asset` (`asset`, or null for `foreign`), `block` (`block`), `live` (bool), `credited_to` (`account` or null: set only for a `suspense` entry an operator credited out). The latest occurrence per identity. In a mainnet journal append `rail` (`rail`), `reason` (text or null), `origin` (array or null), and `inventory_origin` (bool or null), as below. |
 | `withdrawals` | pairs of `withdrawal_id` → map, below |
 | `client_ids` | pairs of `account`, `client_id` → `withdrawal_id` |
 | `cursors` | pairs of `rail`, `feed` → `cursor` |
@@ -183,6 +186,37 @@ A **withdrawal** is a map, in this order:
 | `completions` | array of maps `attempt`, `occurrence`, `txid`, `block`, `network_fee` (`amount`), `live` (bool), by attempt then occurrence rising, unique |
 | `paid_twice` | array of maps with the same keys as `completions`, by attempt then occurrence rising, unique |
 | `failures` | array of maps `occurrence`, `live` (bool), `proof`, `network_fee` (`amount`), by occurrence rising, unique |
+
+In mainnet withdrawals append `newest_broadcast`, pairs [`attempt`, `result`] sorted by attempt,
+exactly the newest result of each attempt with a broadcast. `broadcasts` retains all results in
+journal order: whether an attempt has *ever* broadcast is also needed when a rail is paused. Append
+`resolutions`, maps sorted by attempt then occurrence, with `attempt`, `occurrence`, `outcome`
+(text `paid` or `not_paid`), `block`, `network_fee`, `before` (text `sending` or `in_flight`),
+`started_at` (`position`), `ended_at` (`position` or null), and `untouched` (bool, whether no later
+record naming this withdrawal has been journaled). A null end means the resolution is live. An
+ended resolution has `untouched` false. A paid resolution has a matching completion with the same
+attempt, occurrence, block, fee and liveness; it is counted only once in conservation. A live
+`not_paid` resolution contributes its network fee to outflow. Occurrences are shared across
+completions, paid-twice records and resolutions, and are contiguous per attempt.
+
+For a mainnet disposition `rail` is the disposition's rail, even for `wrong_asset`; `reason` is
+the journal's reason for suspense or quarantine and null for a credit, house or foreign entry.
+`origin` is the journal's origin array for a credit or suspense entry, null for other kinds. It is
+nonempty, addresses sorted and distinct, with at most one null first (a Bitcoin input with no
+address); Ethereum has exactly one non-null address. `inventory_origin` is the verdict at the
+disposition's position, not a recomputation from today's inventory; it is null exactly when `origin`
+is null. An origin array containing null has a false verdict. `unknown_origin` requires false;
+`over_limit` and `rail_stopped` require true. Only those latter two suspense reasons may have
+`credited_to` set in a mainnet journal.
+
+The journal's generic record-key sets and historical balance sums are reconstructed from its
+pre-snapshot records, which remain authoritative. The prepared transaction-id set is derived from
+all retained prepared attempts; account-to-seat, address ownership, effective rail state and latest
+broadcast are derived from the stored arrays. Pending balance blocks and reopening transactions are
+empty at a valid snapshot boundary. A resolution's `untouched` replaces replay's numerical touch
+counter for its one future use. The journal must also supply its generation ancestry and the
+record-key history to verify positions and old reconciliation cuts; these cannot be inferred from
+the snapshot object alone.
 
 A **proof** is a non-empty array of maps `attempt` (`attempt`), `spenders` (a non-empty array of maps `block`
 (`block`), `txid` (`txid`), by txid rising, unique), by attempt rising, unique: section 4's proof.

@@ -625,28 +625,41 @@ def failures(v):
 
 
 def withdrawal(v, mainnet=False):
-    return cmap(
-        v,
-        [
+    fields = [
             ("account", account), ("rail", rail), ("to", address), ("amount", amount), ("fee", amount), ("client_id", client_id),
             ("state", lambda s: text(s, STATES, "state")), ("attempts", lambda a: pairs(a, [attempt_number], attempt, "prepared attempts") if mainnet else array(a, attempt)),
             ("broadcasts", lambda b: array(b, broadcast)), ("completions", lambda c: settled(c, "completions")),
             ("paid_twice", lambda p: settled(p, "paid_twice")), ("failures", failures),
-        ],
-        "withdrawal",
-    )
+        ]
+    if mainnet:
+        fields += [("newest_broadcast", lambda x: pairs(x, [attempt_number], lambda r: text(r, RESULT, "newest broadcast result"), "newest broadcast")), ("resolutions", resolutions)]
+    return cmap(v, fields, "withdrawal")
 
 
-def disposition(v):
-    return cmap(
-        v,
-        [
+def disposition(v, mainnet=False):
+    fields = [
             ("occurrence", occurrence), ("kind", lambda k: text(k, DISPOSITION, "disposition")), ("account", lambda a: null_or(a, account)),
             ("asset", lambda a: null_or(a, asset)), ("block", block), ("live", lambda b: boolean(b, "live")),
             ("credited_to", lambda a: null_or(a, account)),
-        ],
-        "disposition",
-    )
+        ]
+    if mainnet:
+        fields += [("rail", rail), ("reason", lambda x: null_or(x, lambda y: text(y, ["below_minimum", "over_limit", "unknown_origin", "rail_stopped", "unassigned_address", "wrong_asset", "over_ceiling", "over_flow"], "disposition reason"))), ("origin", lambda x: null_or(x, origin)), ("inventory_origin", lambda x: null_or(x, lambda y: boolean(y, "inventory origin")))]
+    return cmap(v, fields, "disposition")
+
+
+def origin(v):
+    need(isinstance(v, list) and v, "origin: empty or not an array")
+    out = array(v, lambda x: null_or(x, address))
+    need(v.count(None) <= 1 and (None not in v or v[0] is None), "origin: null must be unique and first")
+    addresses = [x for x in v if x is not None]
+    need(addresses == sorted(set(addresses)), "origin: addresses not sorted and unique")
+    return out
+
+
+def resolutions(v):
+    out = array(v, lambda e: cmap(e, [("attempt", attempt_number), ("occurrence", occurrence), ("outcome", lambda x: text(x, ["paid", "not_paid"], "resolution outcome")), ("block", block), ("network_fee", amount), ("before", lambda x: text(x, ["sending", "in_flight"], "resolution before")), ("started_at", position), ("ended_at", lambda x: null_or(x, position)), ("untouched", lambda x: boolean(x, "resolution untouched"))], "resolution"))
+    rising(v, lambda e: (e["attempt"], e["occurrence"]), "resolutions")
+    return out
 
 
 def house_addresses(v):
@@ -701,7 +714,7 @@ def pilot(v):
         return out
     def authorization(a):
         return cmap(a, [("kind", lambda x: text(x, ATTEMPT_KIND, "authorization kind")), ("destination", address), ("amount", amount), ("inputs_or_nonce", inputs), ("fence", lambda x: uint(x, 1, MAX53, "authorization fence")), ("position", position), ("live", lambda x: boolean(x, "authorization live"))], "authorization")
-    return cmap(v, [("owner_wallets", wallets), ("enrolled", enrolled), ("rail_flags", flags), ("house_records", houses), ("authorizations", lambda x: pairs(x, [seq, attempt_number], authorization, "authorizations")), ("highest_fence", lambda x: null_or(x, lambda n: uint(n, 1, MAX53, "highest fence")))], "pilot")
+    return cmap(v, [("owner_wallets", wallets), ("enrolled", enrolled), ("rail_flags", flags), ("house_records", houses), ("authorizations", lambda x: pairs(x, [seq, attempt_number], authorization, "authorizations")), ("highest_fence", lambda x: null_or(x, lambda n: uint(n, 1, MAX53, "highest fence"))), ("launch_hash", lambda h: hexbytes(h, 32, "launch hash"))], "pilot")
 
 
 def nonces(v):
@@ -726,7 +739,7 @@ def custody(v, mainnet=False):
             ("exchange_daily", lambda x: pairs(x, [user_asset], lambda d: cmap(d, [("day", day), ("amount", amount)], "exchange_daily"), "exchange_daily")),
             ("addresses", lambda x: pairs(x, [account, rail], address, "addresses")),
             ("house_addresses", house_addresses),
-            ("dispositions", lambda x: pairs(x, [identity], disposition, "dispositions")),
+            ("dispositions", lambda x: pairs(x, [identity], lambda d: disposition(d, mainnet), "dispositions")),
             ("withdrawals", lambda x: pairs(x, [seq], lambda w: withdrawal(w, mainnet), "withdrawals")),
             ("client_ids", lambda x: pairs(x, [account, client_id], seq, "client_ids")),
             ("cursors", lambda x: pairs(x, [rail, lambda f: text(f, FEED, "feed")], block, "cursors")),
@@ -923,6 +936,16 @@ def pilot_consistent(state):
             need(n in auths.get(wid, {}) and a["kind"] == auths[wid][n]["kind"], "prepared attempts: no matching authorization and kind")
         if w["state"] == "requested":
             need(not prepared, "prepared attempts: requested has a prepared attempt")
+        if w["state"] not in ("completed", "failed", "cancelled"):
+            dead_nonces = set()
+            if network_of(w["rail"]) == "ethereum":
+                for r in w["resolutions"]:
+                    need(r["attempt"] in auths.get(wid, {}), "resolutions: attempt has no authorization")
+                    if r["outcome"] == "not_paid" and r["ended_at"] is None:
+                        dead_nonces.add(auths[wid][r["attempt"]]["inputs_or_nonce"])
+            for a in auths.get(wid, {}).values():
+                expected = network_of(w["rail"]) == "bitcoin" or a["inputs_or_nonce"] not in dead_nonces
+                need(a["live"] == expected, "authorizations: live flag differs from live resolutions")
 
 
 def custody_consistent(state):
@@ -975,6 +998,31 @@ def custody_consistent(state):
             need(n == 0, f"withdrawal {i} is {w['state']} with attempts")
         for b in w["broadcasts"]:
             need(b["attempt"] in attempts, f"withdrawal {i}: a broadcast names attempt {b['attempt']} it does not have")
+        if is_mainnet:
+            newest = {}
+            for b in w["broadcasts"]:
+                need(newest.get(b["attempt"]) != b["result"], f"withdrawal {i}: broadcast result did not change")
+                newest[b["attempt"]] = b["result"]
+            need(w["newest_broadcast"] == [[n, newest[n]] for n in sorted(newest)], f"withdrawal {i}: newest broadcast does not match broadcast history")
+            for res in w["resolutions"]:
+                n_ = res["attempt"]
+                need(w["rail"] == "USDT/ethereum" and n_ in attempts and attempts[n_]["kind"] in ("send", "bump"), f"withdrawal {i}: resolution requires a prepared Ethereum send or bump")
+                need(res["network_fee"] == attempts[n_]["network_fee"], f"withdrawal {i}: resolution fee differs from prepared attempt")
+                start = res["started_at"]["seq"]
+                end = None if res["ended_at"] is None else res["ended_at"]["seq"]
+                need(i < start <= at and (end is None or start < end <= at), f"withdrawal {i}: resolution positions outside snapshot or out of order")
+                need(end is None or not res["untouched"], f"withdrawal {i}: ended resolution cannot be untouched")
+                matches = [e for e in w["completions"] if e["attempt"] == n_ and e["occurrence"] == res["occurrence"]]
+                if res["outcome"] == "paid":
+                    need(len(matches) == 1 and matches[0]["block"] == res["block"] and matches[0]["live"] == (end is None), f"withdrawal {i}: paid resolution must match its completion")
+                else:
+                    need(not matches, f"withdrawal {i}: not-paid resolution overlaps a completion")
+                if end is None:
+                    need(not any(e["attempt"] == n_ and e["live"] for e in w["paid_twice"]), f"withdrawal {i}: live resolution overlaps a live paid-twice record")
+                    need(not any(e["attempt"] == n_ and e["live"] and e["occurrence"] != res["occurrence"] for e in w["completions"]), f"withdrawal {i}: live resolution overlaps another live completion")
+            for n_ in attempts:
+                live_res = [r for r in w["resolutions"] if r["attempt"] == n_ and r["ended_at"] is None]
+                need(len(live_res) <= 1, f"withdrawal {i}: multiple live resolutions for an attempt")
         for e in w["completions"] + w["paid_twice"]:
             need(e["attempt"] in attempts, f"withdrawal {i}: a settlement names attempt {e['attempt']} it does not have")
             a = attempts[e["attempt"]]
@@ -988,11 +1036,15 @@ def custody_consistent(state):
         per_attempt = {}
         for e in w["completions"] + w["paid_twice"]:
             per_attempt.setdefault(e["attempt"], []).append(e["occurrence"])
+        if is_mainnet:
+            for res in w["resolutions"]:
+                if res["outcome"] == "not_paid":
+                    per_attempt.setdefault(res["attempt"], []).append(res["occurrence"])
         for n_, occ in per_attempt.items():
             if not is_mainnet:
                 need(sorted(occ) == list(range(1, len(occ) + 1)), f"withdrawal {i}: attempt {n_}'s occurrences are not 1 to {len(occ)}")
             else:
-                need(len(occ) == len(set(occ)), f"withdrawal {i}: attempt {n_} has repeated settlement occurrences")
+                need(sorted(occ) == list(range(1, len(occ) + 1)), f"withdrawal {i}: attempt {n_} settlement and resolution occurrences not contiguous")
         need([e["occurrence"] for e in w["failures"]] == list(range(1, len(w["failures"]) + 1)), f"withdrawal {i}: failure occurrences are not 1 to n")
         live_c = [e for e in w["completions"] if e["live"]]
         need(len(live_c) == (1 if w["state"] == "completed" else 0), f"withdrawal {i}: {len(live_c)} live completions in {w['state']}")
@@ -1026,6 +1078,28 @@ def custody_consistent(state):
     need({(a, s): v for a, s, v in c["held"]} == holds, "held is not the open withdrawals' amount plus fee per account and asset")
     for name, d in c["dispositions"]:
         ident = identity_of(name)
+        if is_mainnet:
+            need(d["rail"] in known and network_of(d["rail"]) == ident["network"], "disposition: rail does not match identity network")
+            need((d["origin"] is None) == (d["inventory_origin"] is None), "disposition: origin verdict must accompany origin")
+            if d["origin"] is not None:
+                need(d["kind"] in ("credited", "suspense"), "disposition: origin only for credit or suspense")
+                need(network_of(d["rail"]) == "bitcoin" or len(d["origin"]) == 1 and d["origin"][0] is not None, "disposition: Ethereum origin must be one address")
+                need(None not in d["origin"] or not d["inventory_origin"], "disposition: null origin cannot be inventory")
+            if d["kind"] in ("credited", "suspense"):
+                need(d["origin"] is not None, "disposition: credit or suspense missing origin")
+            if d["kind"] == "credited":
+                need(d["reason"] is None and d["inventory_origin"], "disposition: credited requires inventory origin and no reason")
+            elif d["kind"] == "suspense":
+                need(d["reason"] in ("below_minimum", "over_limit", "unknown_origin", "rail_stopped", "unassigned_address", "wrong_asset"), "disposition: suspense reason")
+                if d["reason"] in ("over_limit", "rail_stopped"):
+                    need(d["inventory_origin"], "disposition: over-limit or rail-stopped requires inventory origin")
+                if d["reason"] == "unknown_origin":
+                    need(not d["inventory_origin"], "disposition: unknown origin cannot be inventory")
+                need(d["credited_to"] is None or d["reason"] in ("over_limit", "rail_stopped") and d["inventory_origin"], "disposition: suspense origin is not creditable")
+            elif d["kind"] == "quarantined":
+                need(d["reason"] in ("over_ceiling", "over_flow"), "disposition: quarantine reason")
+            else:
+                need(d["reason"] is None, "disposition: reason only for suspense or quarantine")
         need(d["kind"] in ("foreign", "quarantined") or int(ident["amount"]) <= AMOUNT, "a disposition of our asset, live or not, is at most 2^126; only a foreign or quarantined one may claim up to 2^256 - 1")
         if d["kind"] == "credited":
             need(d["account"] is not None and d["account"] not in LEDGERS and d["asset"] in USER_ASSETS, "a credited disposition names its user and a user asset")
@@ -1061,6 +1135,8 @@ def custody_consistent(state):
             for e in w["failures"]:
                 if e["live"] and fee_coin(w["rail"]) == a:
                     outflow += e["network_fee"]
+            if is_mainnet and fee_coin(w["rail"]) == a:
+                outflow += sum(r["network_fee"] for r in w["resolutions"] if r["outcome"] == "not_paid" and r["ended_at"] is None)
         need(u + ledgers + fees == base + inflow - outflow + adjusted, f"{a}: U + S + H + F = {u + ledgers + fees} is not B + I - O + J = {base + inflow - outflow + adjusted}")
         covered = base + inflow + outflow + abs(adjusted)
         need(dict(c["flow"]).get(a, 0) >= covered, f"{a}: flow {dict(c['flow']).get(a, 0)} is below B + I + O + |J| = {covered}, which it counts at least")
