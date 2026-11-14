@@ -535,3 +535,34 @@ fn stream(client: S3, bucket: String, page: i32) -> mpsc::Receiver<Event> {
     });
     rx
 }
+
+#[cfg(test)]
+mod incomplete_tests {
+    use super::*;
+    use crate::Config;
+    use crate::verifier::bounded_tests::{bucket, response};
+
+    async fn incomplete(pages: Vec<Vec<u8>>) {
+        let primary = bucket(pages, false);
+        let backup = bucket(
+            vec![response(
+                b"<ListVersionsResult><IsTruncated>false</IsTruncated></ListVersionsResult>",
+            )],
+            false,
+        );
+        let backup = crate::Bucket::new(backup.client(), "backup-bucket");
+        let verifier = Verifier::new(primary, backup, Config::default()).expect("verifier");
+        let report = verifier.audit(Some(UtcMicros::new(1))).await;
+        assert!(!report.completed);
+    }
+
+    #[tokio::test]
+    async fn a_later_truncated_page_without_a_marker_does_not_complete_the_audit() {
+        incomplete(vec![response(b"<ListVersionsResult><IsTruncated>true</IsTruncated><NextKeyMarker>a</NextKeyMarker></ListVersionsResult>"), response(b"<ListVersionsResult><IsTruncated>true</IsTruncated></ListVersionsResult>"), response(b"<ListVersionsResult><IsTruncated>false</IsTruncated></ListVersionsResult>")]).await;
+    }
+
+    #[tokio::test]
+    async fn a_page_missing_is_truncated_does_not_complete_the_audit() {
+        incomplete(vec![response(b"<ListVersionsResult></ListVersionsResult>")]).await;
+    }
+}

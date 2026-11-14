@@ -169,14 +169,19 @@ impl Storage {
 }
 
 fn retain_until() -> i64 {
-    let now: u64 = u64::try_from(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("after the epoch")
-            .as_millis(),
-    )
-    .expect("milliseconds fit");
-    let until = now.checked_add(86_400_000).expect("a day fits");
+    let pinned_last = T0.checked_add(60_000).expect("record time fits");
+    let millis = pinned_last.checked_div(1_000).expect("milliseconds");
+    let until = millis
+        .checked_add(
+            u64::try_from(
+                fbx_budget::RECORD_RETENTION
+                    .checked_sub(DAY)
+                    .expect("retention exceeds a day")
+                    .as_millis(),
+            )
+            .expect("retention fits"),
+        )
+        .expect("retention fits");
     i64::try_from(until).expect("a representable time")
 }
 

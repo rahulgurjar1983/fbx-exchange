@@ -2,12 +2,6 @@
 
 use std::time::Duration;
 
-use aws_sdk_s3::Client as S3;
-use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region};
-use aws_sdk_s3::types::{
-    DefaultRetention, ObjectLockConfiguration, ObjectLockEnabled, ObjectLockRetentionMode,
-    ObjectLockRule,
-};
 use fbx_core::AccountId;
 use fbx_io::{JournalDb, install};
 use fbx_journal::{Body, Chain, Checkpoint, Generation, Record, RecordFormat, UtcMicros};
@@ -20,13 +14,8 @@ const G2: Generation = Generation::new(0xc0ff_ee00_1122_3344_5566_7788_99aa_bbcc
 const T0: u64 = 1_793_836_800_000_000;
 
 fn env(name: &str) -> String {
-    std::env::var(name).unwrap_or_else(|_| {
-        panic!(
-            "{name} must be set: FBX_TEST_DATABASE_URL to a PostgreSQL 17 superuser URL, and \
-             FBX_TEST_S3_ENDPOINT, FBX_TEST_S3_ACCESS_KEY and FBX_TEST_S3_SECRET_KEY to a MinIO \
-             server (see crates/fbx-io/README.md)"
-        )
-    })
+    std::env::var(name)
+        .unwrap_or_else(|_| panic!("{name} must be set to a PostgreSQL 17 superuser URL"))
 }
 
 async fn connect(url: &str) -> Client {
@@ -39,8 +28,6 @@ async fn connect(url: &str) -> Client {
 
 struct World {
     writer_url: String,
-    _s3: S3,
-    _bucket: String,
     _database: Dropped,
 }
 
@@ -63,52 +50,8 @@ async fn world() -> World {
         .expect("install");
     let (scheme, rest) = admin_url.split_once("://").expect("a URL");
     let (_, host) = rest.split_once('@').expect("credentials");
-    let s3 = S3::from_conf(
-        aws_sdk_s3::Config::builder()
-            .behavior_version(BehaviorVersion::latest())
-            .endpoint_url(env("FBX_TEST_S3_ENDPOINT"))
-            .region(Region::new("us-east-1"))
-            .credentials_provider(Credentials::new(
-                env("FBX_TEST_S3_ACCESS_KEY"),
-                env("FBX_TEST_S3_SECRET_KEY"),
-                None,
-                None,
-                "test",
-            ))
-            .force_path_style(true)
-            .build(),
-    );
-    let bucket = format!("fbx-test-{tag:016x}");
-    s3.create_bucket()
-        .bucket(&bucket)
-        .object_lock_enabled_for_bucket(true)
-        .send()
-        .await
-        .expect("a bucket with Object Lock");
-    s3.put_object_lock_configuration()
-        .bucket(&bucket)
-        .object_lock_configuration(
-            ObjectLockConfiguration::builder()
-                .object_lock_enabled(ObjectLockEnabled::Enabled)
-                .rule(
-                    ObjectLockRule::builder()
-                        .default_retention(
-                            DefaultRetention::builder()
-                                .mode(ObjectLockRetentionMode::Compliance)
-                                .days(1)
-                                .build(),
-                        )
-                        .build(),
-                )
-                .build(),
-        )
-        .send()
-        .await
-        .expect("compliance-mode retention");
     World {
         writer_url: format!("{scheme}://{role}:{password}@{host}"),
-        _s3: s3,
-        _bucket: bucket,
         _database: database,
     }
 }

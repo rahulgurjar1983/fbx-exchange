@@ -184,6 +184,36 @@ async fn weak_compliance_retention_stops_the_segment() {
 }
 
 #[tokio::test]
+async fn a_changed_primary_legal_hold_stops_an_idle_pass() {
+    let (w, records, dir) = ready().await;
+    let key = support::cut(&records, 21, 30).key();
+    w.storage
+        .s3
+        .put_object_legal_hold()
+        .bucket(&w.storage.primary)
+        .key(key.to_string())
+        .legal_hold(
+            aws_sdk_s3::types::ObjectLockLegalHold::builder()
+                .status(aws_sdk_s3::types::ObjectLockLegalHoldStatus::On)
+                .build(),
+        )
+        .send()
+        .await
+        .expect("hold placed");
+    let pass = w
+        .storage
+        .verifier(config())
+        .pass(&Source::new(&w.db), &path(&dir), Some(now()))
+        .await
+        .expect("pass");
+    assert!(matches!(
+        pass.verdict,
+        Verdict::Stopped(Stop::Retention { .. })
+    ));
+    assert!(pass.verified_at.is_none());
+}
+
+#[tokio::test]
 async fn a_second_version_in_the_backup_stops_the_pass() {
     let mut w = world().await;
     let records = g1(10);

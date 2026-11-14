@@ -1039,3 +1039,101 @@ impl Bucket {
         }
     }
 }
+
+#[cfg(test)]
+pub(crate) mod bounded_tests {
+    use super::*;
+    use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    pub(crate) fn bucket(responses: Vec<Vec<u8>>, stall: bool) -> Bucket {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let address = listener.local_addr().expect("address");
+        std::thread::spawn(move || {
+            for response in responses {
+                let (mut socket, _) = listener.accept().expect("request");
+                let mut request = [0; 8192];
+                let _ = socket.read(&mut request);
+                let _ = socket.write_all(&response);
+                if stall {
+                    std::thread::sleep(BUCKET_ATTEMPT_MAX.saturating_add(BUCKET_ATTEMPT_MAX));
+                }
+            }
+        });
+        let client = S3::from_conf(
+            aws_sdk_s3::Config::builder()
+                .behavior_version(BehaviorVersion::latest())
+                .endpoint_url(format!("http://{address}"))
+                .region(Region::new("us-east-1"))
+                .credentials_provider(Credentials::new("test", "test", None, None, "test"))
+                .force_path_style(true)
+                .build(),
+        );
+        Bucket::new(client, "test-bucket")
+    }
+
+    pub(crate) fn response(body: &[u8]) -> Vec<u8> {
+        let mut result = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        result.extend_from_slice(body);
+        result
+    }
+
+    fn key() -> SegmentKey {
+        SegmentKey::new(Generation::new(1), 1)
+    }
+
+    #[tokio::test]
+    async fn an_oversized_object_fails_the_body_read() {
+        let bytes = vec![b'x'; SEGMENT_BODY_MAX.checked_add(1).expect("size")];
+        let bucket = bucket(vec![response(&bytes)], false);
+        assert!(matches!(bucket.get(key()).await, Err(Failure::Storage(_))));
+    }
+
+    #[tokio::test]
+    async fn a_stalled_object_body_fails_the_body_read() {
+        let bucket = bucket(
+            vec![b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nx".to_vec()],
+            true,
+        );
+        assert!(
+            matches!(bucket.get(key()).await, Err(Failure::Storage(detail)) if detail.contains("timed out"))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_later_truncated_page_without_a_marker_fails_version_listing() {
+        let first = b"<ListVersionsResult><IsTruncated>true</IsTruncated><NextKeyMarker>a</NextKeyMarker></ListVersionsResult>";
+        let second = b"<ListVersionsResult><IsTruncated>true</IsTruncated></ListVersionsResult>";
+        let bucket = bucket(
+            vec![
+                response(first),
+                response(second),
+                response(
+                    b"<ListVersionsResult><IsTruncated>false</IsTruncated></ListVersionsResult>",
+                ),
+            ],
+            false,
+        );
+        assert!(matches!(
+            bucket.versions(key()).await,
+            Err(Failure::Storage(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn missing_is_truncated_fails_version_listing() {
+        let bucket = bucket(
+            vec![response(b"<ListVersionsResult></ListVersionsResult>")],
+            false,
+        );
+        assert!(matches!(
+            bucket.versions(key()).await,
+            Err(Failure::Storage(_))
+        ));
+    }
+}
