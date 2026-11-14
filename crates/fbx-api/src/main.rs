@@ -8,6 +8,12 @@
 //! - `FBX_KEYS_URL`: the API key database, as a role that may create its tables.
 //! - `FBX_MASTER_KEY_FILE`: a file holding the 32-byte key-wrapping key as 64 hex digits.
 //! - `FBX_BUCKET`: the write-once bucket; the AWS SDK's own settings say where it is.
+//! - `FBX_BACKUP_POSITION`: `verifier` (the default) or `primary`, where the verified run's
+//!   position comes from (spec 1o section 1). `verifier` needs `FBX_BACKUP_BUCKET`; `primary`
+//!   reads the archive's acknowledged checkpoint and needs no bucket. Certification, CI and
+//!   local runs name `primary`; production names `verifier`.
+//! - `FBX_BACKUP_BUCKET`: the bucket a verifier's checkpoint must name, required with
+//!   `FBX_BACKUP_POSITION=verifier`.
 //! - `FBX_ENVIRONMENT`: `local` (a developer's or a PR's stack), `certification` or
 //!   `production`. Only production lacks the faucet (spec 1 rule 16).
 //! - `FBX_LISTEN`: the address to serve on. It must be a loopback address: the API is plain
@@ -83,12 +89,12 @@ use std::time::Duration;
 
 use aws_sdk_s3::config::BehaviorVersion;
 use fbx_api::auth::{Kratos, Proxy};
-use fbx_api::http::{App, AppConfig, CsrfKeys, SessionConfig, TrustedHop};
+use fbx_api::http::{App, AppConfig, CsrfKeys, SessionConfig, Startup, TrustedHop};
 use fbx_api::keys::{Fence, Keys, MasterKey, Scope};
 use fbx_api::signing::hex;
 use fbx_api::{
-    COINBASE_BOOK, ChronyError, Clock, ClockHealth, Coinbase, FeedError, FixedFeed, Quote,
-    ServiceConfig, SystemClock, check_trust, read_chronyc,
+    BackupSource, COINBASE_BOOK, ChronyError, Clock, ClockHealth, Coinbase, FeedError, FixedFeed,
+    Quote, ServiceConfig, SystemClock, check_trust, read_chronyc,
 };
 use fbx_core::AccountId;
 use fbx_io::{JournalDb, SegmentStore};
@@ -944,16 +950,17 @@ fn app_config(s: &Settings) -> AppConfig {
     }
 }
 
-async fn configure_backup(app: &App) -> Result<(), String> {
+fn backup_source() -> Result<BackupSource, String> {
     match optional("FBX_BACKUP_POSITION", "verifier")?.as_str() {
-        "primary" => app.configure_primary().await,
-        "verifier" => app.configure_backup(required("FBX_BACKUP_BUCKET")?).await,
+        "primary" => Ok(BackupSource::Primary),
+        "verifier" => Ok(BackupSource::Verifier(required("FBX_BACKUP_BUCKET")?)),
         _ => Err("FBX_BACKUP_POSITION must be primary or verifier".to_owned()),
     }
 }
 
 async fn run() -> Result<(), String> {
     let s = Settings::from_env()?;
+    let backup = backup_source()?;
     if !s.listen.ip().is_loopback() {
         return Err(format!(
             "FBX_LISTEN {} is not a loopback address: the API is plain HTTP, served only to a \
@@ -1029,10 +1036,30 @@ async fn run() -> Result<(), String> {
         epoch,
     ))
     .await?;
-    let app = App::start(writer, clock, feed, service, keys, api_journal, config).await?;
-    configure_backup(&app).await?;
+    let app = App::start(
+        writer,
+        clock,
+        feed,
+        service,
+        Startup {
+            keys,
+            journal: api_journal,
+            config,
+            backup,
+        },
+    )
+    .await?;
+    serve(s.kratos, listener, app, watched).await
+}
+
+async fn serve(
+    kratos: Option<(Kratos, SessionConfig)>,
+    listener: tokio::net::TcpListener,
+    app: App,
+    mut watched: tokio::task::JoinSet<String>,
+) -> Result<(), String> {
     let mut routes = app.router();
-    if let Some((kratos, _)) = s.kratos {
+    if let Some((kratos, _)) = kratos {
         let proxy = Proxy::new(kratos, Arc::new(app.clone()))
             .map_err(|e| format!("FBX_KRATOS_PUBLIC_URL: {e}"))?;
         routes = routes.merge(proxy.router());

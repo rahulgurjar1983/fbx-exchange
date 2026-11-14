@@ -114,6 +114,18 @@ enum Progress {
     Behind,
 }
 
+/// Where the verified run's position comes from, fixed when the service starts (spec 1o
+/// section 1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackupSource {
+    /// No position source yet.
+    None,
+    /// The archive's acknowledged checkpoint.
+    Primary,
+    /// A verifier's checkpoint naming this bucket.
+    Verifier(String),
+}
+
 /// The writer driven on its own clock (spec 1 part 2, "The server loop").
 ///
 /// It seals on the UTC schedule with the outcome right after, puts records in the bucket every
@@ -463,6 +475,14 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
     pub(crate) fn configure_primary(&mut self) {
         self.backup = None;
         self.primary_backup = true;
+    }
+
+    pub(crate) fn configure(&mut self, source: BackupSource) {
+        match source {
+            BackupSource::None => {}
+            BackupSource::Primary => self.configure_primary(),
+            BackupSource::Verifier(bucket) => self.configure_backup(bucket),
+        }
     }
 
     pub(crate) fn verified_run(

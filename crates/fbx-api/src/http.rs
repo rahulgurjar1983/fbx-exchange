@@ -25,7 +25,7 @@ use tokio_postgres::Client;
 use crate::clock::Clock;
 use crate::feed::Feed;
 use crate::keys::{Admission, KeyError, KeyState, Keys, Permissions, Scope};
-use crate::service::{Refusal, Service, ServiceConfig};
+use crate::service::{BackupSource, Refusal, Service, ServiceConfig};
 use crate::signing::{self, Headers, SignError};
 
 const TICK: Duration = fbx_budget::TICK;
@@ -118,6 +118,20 @@ pub enum TrustedHop {
     Loopback,
     /// AWS: the load balancer, from these ranges, always sends the header.
     Ranges(Vec<IpNet>),
+}
+
+/// What the API is given to start: its keys, its own journal connection, its settings, and where
+/// the verified run's position comes from (spec 1o section 1).
+#[derive(Debug)]
+pub struct Startup {
+    /// The signing keys, fenced to this writer's generation.
+    pub keys: Keys,
+    /// The API's journal connection.
+    pub journal: Client,
+    /// The API's settings.
+    pub config: AppConfig,
+    /// Where the verified run's position comes from.
+    pub backup: BackupSource,
 }
 
 /// The running API: the service task and the state its handlers share.
@@ -260,6 +274,18 @@ enum Command {
         read: Read,
         reply: Replier,
     },
+}
+
+async fn generation_first(journal: &Client, generation: u128) -> Result<Option<String>, String> {
+    Ok(journal
+        .query_opt(
+            "SELECT (line::jsonb ->> 'kind') FROM journal WHERE generation = $1 \
+             ORDER BY seq LIMIT 1",
+            &[&generation.to_be_bytes().as_slice()],
+        )
+        .await
+        .map_err(|e| format!("the journal's first record of this generation: {e}"))?
+        .and_then(|row| row.get::<_, Option<String>>(0)))
 }
 
 impl App {
@@ -444,14 +470,18 @@ impl App {
         clock: Arc<C>,
         feed: F,
         service: ServiceConfig,
-        keys: Keys,
-        journal: Client,
-        config: AppConfig,
+        startup: Startup,
     ) -> Result<Self, String>
     where
         C: Clock + Send + Sync + 'static,
         F: Feed + Send + 'static,
     {
+        let Startup {
+            keys,
+            journal,
+            config,
+            backup,
+        } = startup;
         if config.key_management_burst == 0 {
             return Err("key_management_burst must be above 0".to_owned());
         }
@@ -459,15 +489,7 @@ impl App {
             return Err("key_management_per_minute must be above 0".to_owned());
         }
         let current = writer.head().generation().get();
-        let first = journal
-            .query_opt(
-                "SELECT (line::jsonb ->> 'kind') FROM journal WHERE generation = $1 \
-                 ORDER BY seq LIMIT 1",
-                &[&current.to_be_bytes().as_slice()],
-            )
-            .await
-            .map_err(|e| format!("the journal's first record of this generation: {e}"))?
-            .and_then(|row| row.get::<_, Option<String>>(0));
+        let first = generation_first(&journal, current).await?;
         if first.as_deref() == Some("region_loss_recovery") {
             keys.recover(current, &writer.keys())
                 .await
@@ -485,6 +507,7 @@ impl App {
         let seal_interval_ms =
             u64::try_from(service.seal_interval.as_millis()).expect("a seal interval in range");
         let mut service = Service::new(writer, clock, feed, service);
+        service.configure(backup);
         for (id, account) in revocations {
             service
                 .revoke_key(account, id)
@@ -981,9 +1004,11 @@ fn release_ready<C: Clock + 'static, F: Feed>(
     service: &mut Service<C, F>,
     pending: Vec<PendingAnswer>,
 ) -> Vec<PendingAnswer> {
-    let (ready, waiting): (Vec<_>, Vec<_>) = pending
-        .into_iter()
-        .partition(|(_, answer, _)| service.is_acknowledged(answer.watermark));
+    let active = service.writer().head().generation();
+    let (ready, waiting): (Vec<_>, Vec<_>) = pending.into_iter().partition(|(_, answer, _)| {
+        service.is_acknowledged(answer.watermark)
+            || (answer.deposit.is_some() && answer.watermark.generation() != active)
+    });
     for (reply, mut answer, _) in ready {
         if let Some((account, rail)) = answer.deposit.take()
             && let Some((address, position)) = service.writer().deposit_address(account, &rail)
