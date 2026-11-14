@@ -1,0 +1,651 @@
+#![doc = "Verification passes over the active chain, against `PostgreSQL` 17 and `MinIO` with Object Lock (spec 1n sections 2 and 3)."]
+
+mod support;
+
+#[path = "verifier/audit.rs"]
+mod audit;
+
+use fbx_journal::{Generation, RecordHash};
+use fbx_verifier::{Checkpoint, Failure, PageRequest, Stop, Verdict, VersionProblem};
+use support::{G1, G2, G3, Source, config, g1, g1_at, head, now, recover, weak_config, world};
+
+fn path(dir: &tempfile::TempDir) -> std::path::PathBuf {
+    dir.path().join("checkpoint.json")
+}
+
+async fn ready() -> (support::World, Vec<fbx_journal::Record>, tempfile::TempDir) {
+    let mut w = world().await;
+    let records = g1(30);
+    w.append_and_define(&records, &[(1, 10), (11, 20), (21, 30)])
+        .await;
+    for (first, last) in [(1, 10), (11, 20), (21, 30)] {
+        w.upload(&records, first, last).await;
+    }
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let pass = {
+        let source = Source::new(&w.db);
+        w.storage
+            .verifier(config())
+            .pass(&source, &path(&dir), Some(now()))
+            .await
+            .expect("a pass")
+    };
+    assert_eq!(pass.verdict, Verdict::Complete { advanced: true });
+    (w, records, dir)
+}
+
+#[tokio::test]
+async fn a_gap_stops_at_the_first_missing_segment_then_advances_when_it_is_filled() {
+    let mut w = world().await;
+    let records = g1(30);
+    w.append_and_define(&records, &[(1, 10), (11, 20), (21, 30)])
+        .await;
+    w.upload(&records, 1, 10).await;
+    w.upload(&records, 21, 30).await;
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let checkpoint = path(&dir);
+    let verifier = w.storage.verifier(config());
+    let source = Source::new(&w.db);
+    let first = verifier
+        .pass(&source, &checkpoint, Some(now()))
+        .await
+        .expect("a pass");
+    assert!(first.run.is_none());
+    assert!(first.verified_at.is_none());
+    assert_eq!(
+        first.verdict,
+        Verdict::Stopped(Stop::Missing(support::cut(&records, 11, 20).key()))
+    );
+    let held = Checkpoint::read(&checkpoint).expect("the checkpoint after the launch segment");
+    assert_eq!(held.last.last_seq, 10);
+    assert_eq!(held.last.key, support::cut(&records, 1, 10).key());
+
+    w.upload(&records, 11, 20).await;
+    let second = verifier
+        .pass(&source, &checkpoint, Some(now()))
+        .await
+        .expect("a pass");
+    assert_eq!(second.verdict, Verdict::Complete { advanced: true });
+    let run = second.run.expect("a run");
+    assert_eq!(run.seq, 30);
+    assert_eq!(run.hash, head(&records).hash);
+    assert!(second.verified_at.is_some());
+    let held = Checkpoint::read(&checkpoint).expect("the checkpoint at the head");
+    assert_eq!(held.last.last_seq, 30);
+}
+
+#[tokio::test]
+async fn corrupt_backup_bytes_stop_at_the_segment_and_leave_the_run_before_it() {
+    let mut w = world().await;
+    let records = g1(30);
+    w.append_and_define(&records, &[(1, 10), (11, 20), (21, 30)])
+        .await;
+    w.upload(&records, 1, 10).await;
+    let broken = support::cut(&records, 11, 20);
+    let mut bytes = broken.bytes().to_vec();
+    bytes[0] = b'!';
+    w.storage.put_both(&broken.key().to_string(), &bytes).await;
+    w.upload(&records, 21, 30).await;
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let checkpoint = path(&dir);
+    let pass = {
+        let source = Source::new(&w.db);
+        w.storage
+            .verifier(config())
+            .pass(&source, &checkpoint, Some(now()))
+            .await
+            .expect("a pass")
+    };
+    assert_eq!(pass.verdict, Verdict::Stopped(Stop::Mismatch(broken.key())));
+    assert!(pass.run.is_none());
+    assert!(pass.verified_at.is_none());
+    let held = Checkpoint::read(&checkpoint).expect("the checkpoint before the corrupt segment");
+    assert_eq!(held.last.last_seq, 10);
+}
+
+#[tokio::test]
+async fn a_definition_mismatch_stops_the_pass_and_no_position_exists() {
+    let mut w = world().await;
+    let records = g1(10);
+    w.append_and_define(&records, &[(1, 10)]).await;
+    let forged = g1_at(support::T0 + 1, 10);
+    let allowed = support::cut(&records, 1, 10);
+    let wrong = support::cut(&forged, 1, 10);
+    assert_eq!(wrong.key(), allowed.key());
+    w.storage
+        .put_both(&allowed.key().to_string(), wrong.bytes())
+        .await;
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let checkpoint = path(&dir);
+    let pass = {
+        let source = Source::new(&w.db);
+        w.storage
+            .verifier(config())
+            .pass(&source, &checkpoint, Some(now()))
+            .await
+            .expect("a pass")
+    };
+    assert_eq!(
+        pass.verdict,
+        Verdict::Stopped(Stop::Mismatch(allowed.key()))
+    );
+    assert!(!checkpoint.exists(), "no checkpoint before launch verifies");
+    assert!(Checkpoint::read(&checkpoint).is_none());
+}
+
+#[tokio::test]
+async fn no_position_exists_before_the_launch_segment_verifies() {
+    let mut w = world().await;
+    let records = g1(30);
+    w.append_and_define(&records, &[(1, 10), (11, 20), (21, 30)])
+        .await;
+    w.upload(&records, 11, 20).await;
+    w.upload(&records, 21, 30).await;
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let checkpoint = path(&dir);
+    let pass = {
+        let source = Source::new(&w.db);
+        w.storage
+            .verifier(config())
+            .pass(&source, &checkpoint, Some(now()))
+            .await
+            .expect("a pass")
+    };
+    assert_eq!(
+        pass.verdict,
+        Verdict::Stopped(Stop::Missing(support::cut(&records, 1, 10).key()))
+    );
+    assert!(!checkpoint.exists());
+}
+
+#[tokio::test]
+async fn weak_compliance_retention_stops_the_segment() {
+    let mut w = world().await;
+    let records = g1(10);
+    w.append_and_define(&records, &[(1, 10)]).await;
+    let segment = w.upload(&records, 1, 10).await;
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let pass = {
+        let source = Source::new(&w.db);
+        w.storage
+            .verifier(weak_config())
+            .pass(&source, &path(&dir), Some(now()))
+            .await
+            .expect("a pass")
+    };
+    match pass.verdict {
+        Verdict::Stopped(Stop::Retention { bucket, key, .. }) => {
+            assert_eq!(bucket, w.storage.primary);
+            assert_eq!(key, segment.key());
+        }
+        other => panic!("expected weak retention, got {other:?}"),
+    }
+    assert!(pass.verified_at.is_none());
+}
+
+#[tokio::test]
+async fn a_second_version_in_the_backup_stops_the_pass() {
+    let mut w = world().await;
+    let records = g1(10);
+    w.append_and_define(&records, &[(1, 10)]).await;
+    let segment = w.upload(&records, 1, 10).await;
+    w.storage
+        .put(
+            &w.storage.backup,
+            &segment.key().to_string(),
+            b"another version",
+        )
+        .await;
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let checkpoint = path(&dir);
+    let pass = {
+        let source = Source::new(&w.db);
+        w.storage
+            .verifier(config())
+            .pass(&source, &checkpoint, Some(now()))
+            .await
+            .expect("a pass")
+    };
+    assert_eq!(
+        pass.verdict,
+        Verdict::Stopped(Stop::Versions {
+            bucket: w.storage.backup.clone(),
+            key: segment.key(),
+            problem: VersionProblem::Second,
+        })
+    );
+    assert!(!checkpoint.exists());
+}
+
+#[tokio::test]
+async fn a_delete_marker_in_the_backup_stops_the_pass() {
+    let mut w = world().await;
+    let records = g1(10);
+    w.append_and_define(&records, &[(1, 10)]).await;
+    let segment = w.upload(&records, 1, 10).await;
+    w.storage
+        .delete_marker(&w.storage.backup, &segment.key().to_string())
+        .await;
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let pass = {
+        let source = Source::new(&w.db);
+        w.storage
+            .verifier(config())
+            .pass(&source, &path(&dir), Some(now()))
+            .await
+            .expect("a pass")
+    };
+    assert_eq!(
+        pass.verdict,
+        Verdict::Stopped(Stop::Versions {
+            bucket: w.storage.backup.clone(),
+            key: segment.key(),
+            problem: VersionProblem::DeleteMarker,
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_second_version_in_the_primary_stops_the_pass() {
+    let mut w = world().await;
+    let records = g1(10);
+    w.append_and_define(&records, &[(1, 10)]).await;
+    let segment = w.upload(&records, 1, 10).await;
+    w.storage
+        .put(
+            &w.storage.primary,
+            &segment.key().to_string(),
+            b"another version",
+        )
+        .await;
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let pass = {
+        let source = Source::new(&w.db);
+        w.storage
+            .verifier(config())
+            .pass(&source, &path(&dir), Some(now()))
+            .await
+            .expect("a pass")
+    };
+    assert_eq!(
+        pass.verdict,
+        Verdict::Stopped(Stop::Versions {
+            bucket: w.storage.primary.clone(),
+            key: segment.key(),
+            problem: VersionProblem::Second,
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_checkpoint_names_the_active_generation_while_its_last_segment_is_inherited() {
+    let mut w = world().await;
+    let first = g1(20);
+    let second = recover(&first, G2, 20);
+    let all: Vec<_> = first.iter().chain(second.iter()).cloned().collect();
+    w.append(&first).await;
+    w.append(&second).await;
+    for (a, b) in [(1, 10), (11, 20), (21, 30), (31, 40)] {
+        w.define(a, b).await;
+    }
+    w.upload(&all, 1, 10).await;
+    w.upload(&all, 11, 20).await;
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let checkpoint = path(&dir);
+    let pass = {
+        let source = Source::new(&w.db);
+        w.storage
+            .verifier(config())
+            .pass(&source, &checkpoint, Some(now()))
+            .await
+            .expect("a pass")
+    };
+    assert_eq!(
+        pass.verdict,
+        Verdict::Stopped(Stop::Missing(support::cut(&all, 21, 30).key()))
+    );
+    let held = Checkpoint::read(&checkpoint).expect("a checkpoint");
+    assert_eq!(held.generation, G2);
+    assert_eq!(held.last.key.generation(), G1);
+    assert_eq!(held.last.last_seq, 20);
+}
+
+#[tokio::test]
+async fn a_generation_change_restarts_the_walk_from_launch() {
+    let mut w = world().await;
+    let first = g1(20);
+    let second = recover(&first, G2, 20);
+    let mut all: Vec<_> = first.iter().chain(second.iter()).cloned().collect();
+    w.append(&first).await;
+    w.append(&second).await;
+    for (a, b) in [(1, 10), (11, 20), (21, 30), (31, 40)] {
+        w.define(a, b).await;
+    }
+    w.upload(&all, 1, 10).await;
+    w.upload(&all, 11, 20).await;
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let checkpoint = path(&dir);
+    let verifier = w.storage.verifier(config());
+    let source = Source::new(&w.db);
+    let pass = verifier
+        .pass(&source, &checkpoint, Some(now()))
+        .await
+        .expect("a pass");
+    drop(source);
+    assert_eq!(
+        pass.verdict,
+        Verdict::Stopped(Stop::Missing(support::cut(&all, 21, 30).key()))
+    );
+    let third = recover(&all, G3, 10);
+    all.extend(third.iter().cloned());
+    w.append(&third).await;
+    w.define(41, 50).await;
+    for (a, b) in [(21, 30), (31, 40), (41, 50)] {
+        w.upload(&all, a, b).await;
+    }
+    let source = Source::new(&w.db);
+    let pass = verifier
+        .pass(&source, &checkpoint, Some(now()))
+        .await
+        .expect("a restarted pass");
+    assert_eq!(pass.verdict, Verdict::Complete { advanced: true });
+    let run = pass.run.expect("a run");
+    assert_eq!(run.generation, G3);
+    assert_eq!(run.seq, 50);
+    assert_eq!(run.hash, head(&all).hash);
+    let asked = source.asked();
+    assert_eq!(asked[0].generation, Some(G2));
+    assert_eq!(asked[0].after, 20);
+    assert_eq!(asked[1].generation, None);
+    assert_eq!(asked[1].after, 0);
+}
+
+#[tokio::test]
+async fn a_restarted_verifier_resumes_at_the_checkpoint_and_submits_the_same_position_and_hash() {
+    let mut w = world().await;
+    let records = g1(30);
+    w.append_and_define(&records[..20], &[(1, 10), (11, 20)])
+        .await;
+    w.upload(&records, 1, 10).await;
+    w.upload(&records, 11, 20).await;
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let checkpoint = path(&dir);
+    let first = {
+        let source = Source::new(&w.db);
+        w.storage
+            .verifier(config())
+            .pass(&source, &checkpoint, Some(now()))
+            .await
+            .expect("a pass")
+    };
+    assert_eq!(first.verdict, Verdict::Complete { advanced: true });
+    let run = first.run.clone().expect("a run");
+    assert_eq!(run.seq, 20);
+    let asked = {
+        let source = Source::new(&w.db);
+        let second = w
+            .storage
+            .verifier(config())
+            .pass(&source, &checkpoint, Some(now()))
+            .await
+            .expect("a second pass");
+        assert_eq!(second.verdict, Verdict::Complete { advanced: false });
+        assert_eq!(second.run.as_ref(), Some(&run));
+        assert!(second.verified_at.is_some());
+        source.asked()
+    };
+    assert_eq!(
+        asked[0],
+        PageRequest {
+            generation: Some(G1),
+            after: 20,
+            through: None,
+            limit: 100,
+        }
+    );
+
+    w.append(&records[20..]).await;
+    w.define(21, 30).await;
+    w.upload(&records, 21, 30).await;
+    let third = {
+        let source = Source::new(&w.db);
+        w.storage
+            .verifier(config())
+            .pass(&source, &checkpoint, Some(now()))
+            .await
+            .expect("a third pass")
+    };
+    assert_eq!(third.verdict, Verdict::Complete { advanced: true });
+    assert_eq!(third.run.expect("a run").seq, 30);
+}
+
+#[tokio::test]
+async fn a_clock_fault_fails_the_pass_and_refreshes_nothing() {
+    let mut w = world().await;
+    let records = g1(10);
+    w.append_and_define(&records, &[(1, 10)]).await;
+    w.upload(&records, 1, 10).await;
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let checkpoint = path(&dir);
+    let verifier = w.storage.verifier(config());
+    let source = Source::new(&w.db);
+    let first = verifier
+        .pass(&source, &checkpoint, Some(now()))
+        .await
+        .expect("a pass");
+    assert_eq!(first.verdict, Verdict::Complete { advanced: true });
+    let before = std::fs::read(&checkpoint).expect("a checkpoint file");
+    let fault = verifier
+        .pass(&source, &checkpoint, None)
+        .await
+        .expect("a clock fault is not an error");
+    assert_eq!(fault.verdict, Verdict::Failed(Failure::Clock));
+    assert!(fault.run.is_none());
+    assert!(fault.verified_at.is_none());
+    assert_eq!(
+        std::fs::read(&checkpoint).expect("the checkpoint file"),
+        before
+    );
+    let third = verifier
+        .pass(&source, &checkpoint, Some(now()))
+        .await
+        .expect("a pass");
+    assert_eq!(third.verdict, Verdict::Complete { advanced: false });
+    assert!(third.verified_at.is_some());
+}
+
+#[tokio::test]
+async fn an_idle_pass_rechecks_the_last_object_versions_before_refreshing_time() {
+    let (w, records, dir) = ready().await;
+    let last = support::cut(&records, 21, 30);
+    w.storage
+        .delete_marker(&w.storage.backup, &last.key().to_string())
+        .await;
+    let source = Source::new(&w.db);
+    let pass = w
+        .storage
+        .verifier(config())
+        .pass(&source, &path(&dir), Some(now()))
+        .await
+        .expect("a pass");
+    assert_eq!(
+        pass.verdict,
+        Verdict::Stopped(Stop::Versions {
+            bucket: w.storage.backup.clone(),
+            key: last.key(),
+            problem: VersionProblem::DeleteMarker,
+        })
+    );
+    assert!(pass.verified_at.is_none());
+    assert!(pass.run.is_none());
+}
+
+#[tokio::test]
+async fn a_failed_source_stops_the_pass_and_keeps_the_verified_prefix() {
+    let mut w = world().await;
+    let records = g1(30);
+    w.append_and_define(&records, &[(1, 10), (11, 20), (21, 30)])
+        .await;
+    for (a, b) in [(1, 10), (11, 20), (21, 30)] {
+        w.upload(&records, a, b).await;
+    }
+    let mut bounded = config();
+    bounded.page = 1;
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let checkpoint = path(&dir);
+    let source = Source::failing(&w.db, 2);
+    let pass = w
+        .storage
+        .verifier(bounded)
+        .pass(&source, &checkpoint, Some(now()))
+        .await
+        .expect("a pass");
+    match pass.verdict {
+        Verdict::Failed(Failure::Source(fbx_verifier::SourceError::Unavailable(_))) => {}
+        other => panic!("expected an unavailable source, got {other:?}"),
+    }
+    assert!(pass.run.is_none());
+    assert!(pass.verified_at.is_none());
+    let held = Checkpoint::read(&checkpoint).expect("the verified prefix");
+    assert_eq!(held.last.last_seq, 20);
+    let asked = source.asked();
+    assert_eq!(asked.len(), 3);
+    assert_eq!(asked[0].limit, 1);
+}
+
+#[tokio::test]
+async fn a_missing_checkpoint_file_walks_again_from_launch() {
+    let (w, records, dir) = ready().await;
+    let second = support::cut(&records, 11, 20);
+    w.storage
+        .delete_marker(&w.storage.backup, &second.key().to_string())
+        .await;
+    std::fs::remove_file(path(&dir)).expect("the checkpoint is gone");
+    let source = Source::new(&w.db);
+    let pass = w
+        .storage
+        .verifier(config())
+        .pass(&source, &path(&dir), Some(now()))
+        .await
+        .expect("a pass");
+    assert_eq!(
+        pass.verdict,
+        Verdict::Stopped(Stop::Versions {
+            bucket: w.storage.backup.clone(),
+            key: second.key(),
+            problem: VersionProblem::DeleteMarker,
+        })
+    );
+    assert!(pass.run.is_none());
+}
+
+#[tokio::test]
+async fn an_unreadable_checkpoint_file_walks_again_from_launch() {
+    let (w, records, dir) = ready().await;
+    let second = support::cut(&records, 11, 20);
+    w.storage
+        .delete_marker(&w.storage.backup, &second.key().to_string())
+        .await;
+    let checkpoint = path(&dir);
+    std::fs::remove_file(&checkpoint).expect("the checkpoint is gone");
+    std::os::unix::fs::symlink(dir.path(), &checkpoint).expect("an unreadable file");
+    let source = Source::new(&w.db);
+    let pass = w
+        .storage
+        .verifier(config())
+        .pass(&source, &checkpoint, Some(now()))
+        .await
+        .expect("a pass");
+    assert_eq!(
+        pass.verdict,
+        Verdict::Stopped(Stop::Versions {
+            bucket: w.storage.backup.clone(),
+            key: second.key(),
+            problem: VersionProblem::DeleteMarker,
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_checkpoint_for_another_bucket_walks_again_from_launch() {
+    let (w, records, dir) = ready().await;
+    let second = support::cut(&records, 11, 20);
+    w.storage
+        .delete_marker(&w.storage.backup, &second.key().to_string())
+        .await;
+    let checkpoint = path(&dir);
+    let mut held = Checkpoint::read(&checkpoint).expect("a checkpoint");
+    held.bucket = "another backup".to_owned();
+    held.write(&checkpoint).expect("a written checkpoint");
+    let source = Source::new(&w.db);
+    let pass = w
+        .storage
+        .verifier(config())
+        .pass(&source, &checkpoint, Some(now()))
+        .await
+        .expect("a pass");
+    assert_eq!(
+        pass.verdict,
+        Verdict::Stopped(Stop::Versions {
+            bucket: w.storage.backup.clone(),
+            key: second.key(),
+            problem: VersionProblem::DeleteMarker,
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_checkpoint_for_another_launch_walks_again_from_launch() {
+    let (w, records, dir) = ready().await;
+    let second = support::cut(&records, 11, 20);
+    w.storage
+        .delete_marker(&w.storage.backup, &second.key().to_string())
+        .await;
+    let checkpoint = path(&dir);
+    let mut held = Checkpoint::read(&checkpoint).expect("a checkpoint");
+    held.launch.hash = RecordHash::ZERO;
+    held.write(&checkpoint).expect("a written checkpoint");
+    let source = Source::new(&w.db);
+    let pass = w
+        .storage
+        .verifier(config())
+        .pass(&source, &checkpoint, Some(now()))
+        .await
+        .expect("a pass");
+    assert_eq!(
+        pass.verdict,
+        Verdict::Stopped(Stop::Versions {
+            bucket: w.storage.backup.clone(),
+            key: second.key(),
+            problem: VersionProblem::DeleteMarker,
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_checkpoint_for_another_generation_walks_again_from_launch() {
+    let (w, records, dir) = ready().await;
+    let second = support::cut(&records, 11, 20);
+    w.storage
+        .delete_marker(&w.storage.backup, &second.key().to_string())
+        .await;
+    let checkpoint = path(&dir);
+    let mut held = Checkpoint::read(&checkpoint).expect("a checkpoint");
+    held.generation = Generation::new(0xdead);
+    held.write(&checkpoint).expect("a written checkpoint");
+    let source = Source::new(&w.db);
+    let pass = w
+        .storage
+        .verifier(config())
+        .pass(&source, &checkpoint, Some(now()))
+        .await
+        .expect("a pass");
+    assert_eq!(
+        pass.verdict,
+        Verdict::Stopped(Stop::Versions {
+            bucket: w.storage.backup.clone(),
+            key: second.key(),
+            problem: VersionProblem::DeleteMarker,
+        })
+    );
+}
