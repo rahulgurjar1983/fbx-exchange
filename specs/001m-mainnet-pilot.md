@@ -162,10 +162,14 @@ These amend fbx-custody's spec 3.
 - **Bitcoin wallet.** On mainnet the backend never creates a wallet. It refuses a wallet that is
   missing, unencrypted or not a descriptor wallet. It unlocks the wallet for one signing call and
   locks it again at once. The passphrase is an AWS SSM SecureString (KMS) that only the instance
-  role reads.
+  role reads. Change pays the rail's journaled house address (Bitcoin Core's `changeAddress`
+  option), never a fresh internal address, so replay can hold every output of a signed
+  transaction to an active owner wallet or the house. In a mainnet journal `house_address` carries
+  both operators' signatures (spec 1c).
 - **Ethereum keys.** One BIP-39 seed in SSM like the passphrase. Account `i`'s address is
   `m/44'/60'/0'/0/<i>`, and `i` is journaled with its `deposit_address`. The house address is index
-  0. Signing uses the `alloy` crate.
+  0. Signing follows spec 3b: Alloy's primitives and RLP, and an EIP-1559 envelope proved against
+  anvil and the step-0 parser.
 - **Sweeps.** USDT at a deposit address must reach the house address before it can pay a
   withdrawal, and the deposit address first needs gas. Spec 3b (slice 7) designs their records and
   state machine: authorisation, nonce ownership, the backup gate, fees from the ETH house,
@@ -281,8 +285,8 @@ strictest flag that is set: paused, then closing, then funding stop; with none s
   decrypts:** this is for recovery, not two-person control. Copies go to S3 (versioned, Object
   Lock) and to one offline device.
 - **The restore drill**, before funding and again whenever the wallet's descriptor range grows: load
-  each backup into a fresh instance, check every journaled deposit address and the Bitcoin change
-  addresses derive the same, check the Bitcoin wallet sees the same coins, and sign a test
+  each backup into a fresh instance, check every journaled deposit address and the rail's journaled
+  house address (which takes all Bitcoin change) derive the same, check the Bitcoin wallet sees the same coins, and sign a test
   transaction without broadcasting it. A drill is evidence that the backups worked on that day, not
   a guarantee for later; so once a quarter Rahul also opens each `age` key.
 
@@ -368,7 +372,7 @@ is in the line checker, its self-test and the vectors before any Rust.
 17. **A region loss is safe.** After recovery every rail is paused and recent inventory additions are
     suspended until confirmed.
 18. **The wallet fails closed.** A missing, unencrypted or non-descriptor wallet stops the backend.
-19. **The keys restore.** After addresses and change are made, the backups restore to a fresh
+19. **The keys restore.** After deposit addresses and a transaction with change are made, the backups restore to a fresh
     instance that derives every journaled address and signs a test transaction.
 20. **Only enrolled accounts act.** In a mainnet journal an order, an address, a credit and a
     withdrawal for an account not enrolled are each refused by the writer and replay; a second
