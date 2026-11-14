@@ -515,12 +515,18 @@ fn stream(client: S3, bucket: String, page: i32) -> mpsc::Receiver<Event> {
                     return;
                 }
             }
-            if listed.is_truncated() != Some(true) {
+            if listed.is_truncated() == Some(false) {
                 break;
+            }
+            if listed.is_truncated() != Some(true) {
+                let _ = tx
+                    .send(Event::Failed("listing lacks IsTruncated".to_owned()))
+                    .await;
+                return;
             }
             let next_key = listed.next_key_marker().map(str::to_owned);
             let next_version = listed.next_version_id_marker().map(str::to_owned);
-            if next_key == key_marker && next_version == version_marker {
+            if next_key.is_none() || (next_key == key_marker && next_version == version_marker) {
                 let _ = tx
                     .send(Event::Failed(
                         "a truncated listing page has no next marker".to_owned(),

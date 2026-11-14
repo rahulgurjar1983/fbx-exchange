@@ -4,7 +4,7 @@ use std::path::Path;
 use aws_sdk_s3::Client as S3;
 use aws_sdk_s3::primitives::DateTime;
 use aws_sdk_s3::types::ObjectLockMode;
-use fbx_budget::RECORD_RETENTION;
+use fbx_budget::{BUCKET_ATTEMPT_MAX, RECORD_RETENTION};
 use fbx_journal::{
     Body, Checkpoint as JournalCheckpoint, Generation, Position, Record, RecordHash, Segment,
     SegmentKey, Stop as JournalStop, UtcMicros, walk,
@@ -14,6 +14,8 @@ use crate::checkpoint::{Checkpoint, SegmentEnd};
 use crate::error::VerifierError;
 use crate::source::{Definitions, PageRequest, SegmentDefinition, SegmentSource, SourceError};
 
+/// The most bytes one segment body may hold.
+const SEGMENT_BODY_MAX: usize = 16 * 1024 * 1024;
 /// The most segments one definition page may hold (spec 1n section 3).
 const MAX_DEFINITION_PAGE: u32 = 100;
 /// The most entries one audit listing page may hold (spec 1n section 2).
@@ -444,6 +446,11 @@ impl Verifier {
         if last.position.seq() != saved.last.last_seq || hash != saved.last.hash {
             return Binding::Restart;
         }
+        match self.retention_both(saved.last.key, last.time).await {
+            Ok(Some(stop)) => return Binding::Stopped(stop),
+            Ok(None) => {}
+            Err(failure) => return Binding::Failed(failure),
+        }
         Binding::Ready(Previous {
             key: saved.last.key,
             bytes,
@@ -520,12 +527,10 @@ impl Verifier {
             Err(_e) => return SegmentCheck::Stopped(Stop::Mismatch(key)),
         };
         let found_launch = JournalCheckpoint::new(first.position, launch_hash);
-        for bucket in [&self.primary, &self.backup] {
-            match self.retention(bucket, key, last.time).await {
-                Ok(Some(stop)) => return SegmentCheck::Stopped(stop),
-                Ok(None) => {}
-                Err(failure) => return SegmentCheck::Failed(failure),
-            }
+        match self.retention_both(key, last.time).await {
+            Ok(Some(stop)) => return SegmentCheck::Stopped(stop),
+            Ok(None) => {}
+            Err(failure) => return SegmentCheck::Failed(failure),
         }
         SegmentCheck::Verified((
             Previous {
@@ -564,12 +569,30 @@ impl Verifier {
         }
     }
 
+    async fn retention_both(
+        &self,
+        key: SegmentKey,
+        last: UtcMicros,
+    ) -> Result<Option<Stop>, Failure> {
+        let primary = self.retention(&self.primary, key, last).await?;
+        let backup = self.retention(&self.backup, key, last).await?;
+        match (primary, backup) {
+            (Err(stop), _) | (_, Err(stop)) => Ok(Some(stop)),
+            (Ok(primary), Ok(backup)) if primary != backup => Ok(Some(Stop::Retention {
+                bucket: self.backup.name.clone(),
+                key,
+                detail: "legal hold differs from primary".to_owned(),
+            })),
+            _ => Ok(None),
+        }
+    }
+
     async fn retention(
         &self,
         bucket: &Bucket,
         key: SegmentKey,
         last: UtcMicros,
-    ) -> Result<Option<Stop>, Failure> {
+    ) -> Result<Result<Option<aws_sdk_s3::types::ObjectLockLegalHoldStatus>, Stop>, Failure> {
         let required = self
             .config
             .retention
@@ -579,7 +602,7 @@ impl Verifier {
             .map(|micros| micros.div_ceil(1_000))
             .and_then(|millis| i64::try_from(millis).ok());
         let Some(required) = required else {
-            return Ok(Some(Stop::Retention {
+            return Ok(Err(Stop::Retention {
                 bucket: bucket.name.clone(),
                 key,
                 detail: "the required retention is out of range".to_owned(),
@@ -596,7 +619,7 @@ impl Verifier {
         let head = match got {
             Ok(head) => head,
             Err(e) if e.raw_response().map(|r| r.status().as_u16()) == Some(404) => {
-                return Ok(Some(Stop::Missing(key)));
+                return Ok(Err(Stop::Missing(key)));
             }
             Err(e) => {
                 return Err(Failure::Storage(format!(
@@ -605,27 +628,27 @@ impl Verifier {
             }
         };
         if head.object_lock_mode() != Some(&ObjectLockMode::Compliance) {
-            return Ok(Some(Stop::Retention {
+            return Ok(Err(Stop::Retention {
                 bucket: bucket.name.clone(),
                 key,
                 detail: "no compliance retention".to_owned(),
             }));
         }
         let Some(until) = head.object_lock_retain_until_date() else {
-            return Ok(Some(Stop::Retention {
+            return Ok(Err(Stop::Retention {
                 bucket: bucket.name.clone(),
                 key,
                 detail: "no retention date".to_owned(),
             }));
         };
         if until < &DateTime::from_millis(required) {
-            return Ok(Some(Stop::Retention {
+            return Ok(Err(Stop::Retention {
                 bucket: bucket.name.clone(),
                 key,
                 detail: format!("retention ends before {required} ms after the epoch"),
             }));
         }
-        Ok(None)
+        Ok(Ok(head.object_lock_legal_hold_status().cloned()))
     }
 
     pub(crate) fn parts(&self) -> (&Bucket, &Bucket, &Config) {
@@ -912,9 +935,9 @@ pub enum Stop {
         /// What was unexpected.
         problem: VersionProblem,
     },
-    /// A bucket's compliance retention does not meet the required bound.
+    /// A bucket's compliance retention or legal hold does not meet the requirement.
     Retention {
-        /// The bucket with the weak retention.
+        /// The bucket with the weak retention or the differing hold.
         bucket: String,
         /// The key read.
         key: SegmentKey,
@@ -993,12 +1016,17 @@ impl Bucket {
                     marker = true;
                 }
             }
-            if page.is_truncated() != Some(true) {
+            if page.is_truncated() == Some(false) {
                 break;
+            }
+            if page.is_truncated() != Some(true) {
+                return Err(Failure::Storage(format!(
+                    "listing {text} lacks IsTruncated"
+                )));
             }
             let next_key = page.next_key_marker().map(str::to_owned);
             let next_version = page.next_version_id_marker().map(str::to_owned);
-            if next_key == key_marker && next_version == version_marker {
+            if next_key.is_none() || (next_key == key_marker && next_version == version_marker) {
                 return Err(Failure::Storage(format!(
                     "a truncated listing of {text} has no next marker"
                 )));
@@ -1028,11 +1056,31 @@ impl Bucket {
             .await;
         match got {
             Ok(object) => {
-                let body =
-                    object.body.collect().await.map_err(|e| {
-                        Failure::Storage(format!("reading the body of {text}: {e}"))
-                    })?;
-                Ok(Some(body.into_bytes().to_vec()))
+                let read = async {
+                    let mut stream = object.body;
+                    let mut bytes = Vec::new();
+                    while let Some(chunk) = stream.next().await {
+                        let chunk = chunk.map_err(|e| {
+                            Failure::Storage(format!("reading the body of {text}: {e}"))
+                        })?;
+                        if bytes
+                            .len()
+                            .checked_add(chunk.len())
+                            .is_none_or(|len| len > SEGMENT_BODY_MAX)
+                        {
+                            return Err(Failure::Storage(format!(
+                                "body of {text} exceeds the limit"
+                            )));
+                        }
+                        bytes.extend_from_slice(&chunk);
+                    }
+                    Ok(Some(bytes))
+                };
+                tokio::time::timeout(BUCKET_ATTEMPT_MAX, read)
+                    .await
+                    .map_err(|_e| {
+                        Failure::Storage(format!("reading the body of {text} timed out"))
+                    })?
             }
             Err(e) if e.raw_response().map(|r| r.status().as_u16()) == Some(404) => Ok(None),
             Err(e) => Err(Failure::Storage(format!("getting {text}: {e}"))),
