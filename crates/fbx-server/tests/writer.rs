@@ -13559,3 +13559,103 @@ async fn the_hold_and_the_pause_can_be_read() {
     reconciled_over(&mut writer, 0).await;
     assert!(!writer.paused(Asset::Btc), "no shortage lifts the pause");
 }
+
+#[tokio::test]
+async fn a_removed_unassigned_transfer_stays_out_of_the_later_owners_list() {
+    let w = world().await;
+    let mut writer = deposit_writer(&w, &[A]).await;
+    let identity = btc(ADDRESS_A, 50_000, 19);
+    credit(&mut writer, BTC_RAIL, identity.clone(), block(201))
+        .await
+        .expect("suspense");
+    remove(&mut writer, &identity, 1).await.expect("removed");
+    writer.request_address(A, BTC_RAIL).expect("asked");
+    writer
+        .address(A, BTC_RAIL, ADDRESS_A.to_owned(), UtcMicros::new(NOW))
+        .await
+        .expect("bound");
+    assert!(writer.deposits(A).is_empty());
+    let writer = Box::pin(snapshot_and_restore(&w, writer, "b")).await;
+    assert!(writer.deposits(A).is_empty());
+    let writer = recovered_writer(&w, writer).await;
+    assert!(writer.deposits(A).is_empty());
+}
+
+#[tokio::test]
+async fn a_usdt_shortage_refuses_withdrawals_on_both_rails() {
+    let w = world().await;
+    let second = "USDT/tron-nile";
+    let mut rails = deposit_rails();
+    rails.push(Rail {
+        id: second.to_owned(),
+        minimum: 1_000_000,
+        token: Some(USDT_TOKEN.to_owned()),
+    });
+    let mut writer = w
+        .start_format_2_with("a", signed_custody(rails))
+        .await
+        .expect("started");
+    handle(&mut writer, Request::OpenAccount(A)).await;
+    writer.request_address(A, USDT_RAIL).expect("asked");
+    writer
+        .address(A, USDT_RAIL, USDT_ADDRESS_A.to_owned(), UtcMicros::new(NOW))
+        .await
+        .expect("bound");
+    credit(&mut writer, USDT_RAIL, usdt(5_000_000, 1), block(301))
+        .await
+        .expect("credited");
+    let cut = writer.cut(Asset::Usdt).expect("cut");
+    let mut chain = eth_reading(USDT_RAIL, vec![]);
+    chain.heights.push(RailHeight {
+        block: block(320),
+        rail: second.to_owned(),
+    });
+    reconcile(&mut writer, Asset::Usdt, cut.at, chain)
+        .await
+        .expect("shortage");
+    let at = head(&writer).await;
+    for rail in [USDT_RAIL, second] {
+        let result = writer
+            .request_withdrawal(
+                A,
+                rail,
+                USDT_TO.to_owned(),
+                1_000_000,
+                1,
+                UtcMicros::new(NOW),
+            )
+            .await;
+        assert_eq!(reason_of(rail, result), Some(Reason::Paused), "{rail}");
+    }
+    assert_eq!(head(&writer).await, at);
+}
+
+#[tokio::test]
+async fn repeated_terms_keep_the_first_position_after_restore_and_recovery() {
+    let w = world().await;
+    let mut writer = funded_writer(&w, 50_000).await;
+    let first = withdraw(&mut writer, A, 30_000, 1, NOW)
+        .await
+        .expect("requested");
+    let mut writer = Box::pin(snapshot_and_restore(&w, writer, "b")).await;
+    for recovery in [false, true] {
+        if recovery {
+            writer = recovered_writer(&w, writer).await;
+        }
+        let at = head(&writer).await;
+        assert_eq!(
+            withdraw(&mut writer, A, 30_000, 1, NOW)
+                .await
+                .expect("repeat"),
+            first
+        );
+        assert_eq!(
+            reason_of(
+                "changed terms",
+                withdraw(&mut writer, A, 20_000, 1, NOW).await
+            ),
+            Some(Reason::ClientId)
+        );
+        assert_eq!(head(&writer).await, at);
+    }
+}
