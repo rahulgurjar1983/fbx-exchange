@@ -84,6 +84,15 @@ impl UtcMicros {
         Self(micros)
     }
 
+    /// Parses the canonical record timestamp.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the timestamp is not a canonical UTC record time.
+    pub fn parse(value: &str) -> Result<Self, crate::JournalError> {
+        crate::record::parse_time(value)
+    }
+
     /// Returns the count of microseconds since the Unix epoch.
     #[must_use]
     pub const fn get(self) -> u64 {

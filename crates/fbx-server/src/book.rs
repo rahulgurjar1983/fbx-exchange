@@ -244,17 +244,55 @@ impl Book {
         }
     }
 
-    pub(crate) fn check_pilot_signature(
-        &self,
-        event: &CustodyEvent,
-        generation: fbx_journal::Generation,
-    ) -> Result<(), WriterError> {
-        let mut ledgers = self.custody()?.clone();
-        let hash = ledgers.pilot_hash()?;
-        if event.mainnet_nonce().is_ok() {
-            ledgers.consume_pilot_signature(event, hash, generation)?;
+    pub(crate) fn pilot_inventory(
+        &mut self,
+        tx: &mut Tx,
+        event: CustodyEvent,
+    ) -> Result<Position, WriterError> {
+        use fbx_journal::{PilotEvent, PilotKind};
+        let CustodyEvent::Pilot(pilot) = &event else {
+            return Err(WriterError::refused("not a pilot inventory record"));
+        };
+        let account = match pilot.as_ref() {
+            PilotEvent::Kind(
+                PilotKind::PilotAccountEnrolled { .. }
+                | PilotKind::OwnerWalletAdded { .. }
+                | PilotKind::OwnerWalletRemoved { .. }
+                | PilotKind::OwnerWalletConfirmed { .. },
+            ) => None,
+            PilotEvent::HouseAddress { base, .. } => match base.as_ref() {
+                CustodyEvent::HouseAddress { asset, .. } => Some(ledger_id(Ledger::House, *asset)),
+                _ => return Err(WriterError::refused("not a house address")),
+            },
+            _ => return Err(WriterError::refused("pilot transition is not implemented")),
+        };
+        let mut next = self
+            .ledgers
+            .clone()
+            .ok_or_else(|| WriterError::refused("pilot record before custody"))?;
+        let hash = next.pilot_hash()?;
+        next.consume_pilot_signature(&event, hash, tx.chain.head().position.generation())?;
+        let mut probe = Tx::new(tx.chain.clone(), tx.time);
+        let at = probe
+            .push(account, Body::Custody(event.clone()))
+            .map_err(WriterError::refused)?;
+        next.inventory_transition(&event, at, tx.time)?;
+        tx.push(account, Body::Custody(event))
+            .map_err(WriterError::refused)?;
+        self.ledgers = Some(next);
+        Ok(at)
+    }
+
+    pub(crate) fn note_record_time(&mut self, time: UtcMicros) {
+        if let Some(ledgers) = self.ledgers.as_mut() {
+            ledgers.inventory_tick(time);
         }
-        Ok(())
+    }
+
+    pub(crate) fn owner_wallet_active(&self, rail: &str, address: &str, time: UtcMicros) -> bool {
+        self.ledgers
+            .as_ref()
+            .is_some_and(|ledgers| ledgers.active_wallet(rail, address, time))
     }
 
     /// The open batch's rule version, the market limits in force, and those waiting for the
@@ -694,12 +732,21 @@ impl Book {
         }
     }
 
-    pub(crate) const fn launched(&mut self, at: UtcMicros) {
+    pub(crate) fn launched(&mut self, at: UtcMicros) {
         self.launched_at = Some(at);
+        self.note_record_time(at);
     }
 
-    pub(crate) const fn recovered(&mut self, at: UtcMicros) {
+    pub(crate) fn recovered(
+        &mut self,
+        at: UtcMicros,
+        generation: fbx_journal::Generation,
+    ) -> Result<(), WriterError> {
+        if let Some(ledgers) = self.ledgers.as_mut() {
+            ledgers.recover_inventory(generation)?;
+        }
         self.recovered_at = Some(at);
+        Ok(())
     }
 
     pub(crate) fn skipped(

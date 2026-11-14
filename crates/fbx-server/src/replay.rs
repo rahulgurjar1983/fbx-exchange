@@ -161,6 +161,9 @@ pub(crate) async fn replay_after(
         same(records, i, &tx.records)?;
         book.conserved()
             .map_err(|e| WriterError::replay(r.position, e))?;
+        if let Some(last) = tx.records.last() {
+            book.note_record_time(last.time);
+        }
         used.extend(tx.records.iter().map(|w| w.position.generation()));
         i = i.saturating_add(tx.records.len());
         in_chunk = in_chunk.saturating_add(tx.records.len());
@@ -239,7 +242,8 @@ fn start_again(book: &mut Book, chain: &Chain, r: &Record) -> Result<Tx, WriterE
     let mut tx = Tx::new(started, r.time);
     tx.records.push(record);
     if matches!(r.body, Body::RegionLossRecovery { .. }) {
-        book.recovered(r.time);
+        book.recovered(r.time, r.position.generation())
+            .map_err(|e| WriterError::replay(r.position, e))?;
     }
     Ok(tx)
 }
@@ -254,14 +258,10 @@ fn custody_again(
 ) -> Result<(), WriterError> {
     let again = |e: WriterError| WriterError::replay(r.position, e);
     match event {
-        CustodyEvent::Pilot(_) => {
-            book.check_pilot_signature(event, r.position.generation())
-                .map_err(again)?;
-            Err(WriterError::replay(
-                r.position,
-                "mainnet pilot replay is not implemented",
-            ))
-        }
+        CustodyEvent::Pilot(_) => book
+            .pilot_inventory(tx, event.clone())
+            .map(|_| ())
+            .map_err(again),
         CustodyEvent::KeyCreated { .. }
         | CustodyEvent::KeyScopesChanged { .. }
         | CustodyEvent::KeyRevoked { .. } => key_again(book, tx, r, event),

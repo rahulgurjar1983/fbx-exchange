@@ -1116,6 +1116,7 @@ name = "fbx-server"
 version = "0.1.0"
 dependencies = [
  "aws-sdk-s3",
+ "base64 0.22.1",
  "ciborium",
  "ed25519-dalek",
  "fbx-budget",
