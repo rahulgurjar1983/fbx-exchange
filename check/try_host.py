@@ -163,7 +163,7 @@ def images(host, commit):
 
 
 def environment(host):
-    wanted = ["FBX_ENVIRONMENT=certification", f"FBX_SEAL_INTERVAL_MS={INTERVAL_US // 1000}"]
+    wanted = ["FBX_ENVIRONMENT=certification", f"FBX_SEAL_INTERVAL_MS={INTERVAL_US // 1000}", "FBX_BACKUP_POSITION=primary"]
     for line in wanted:
         count = ssh(host, f"sudo docker inspect --format '{{{{range .Config.Env}}}}{{{{println .}}}}{{{{end}}}}' fbx-exchange-1 | grep -cxF {json.dumps(line)} || true").strip()
         if count != "1":
