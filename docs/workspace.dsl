@@ -68,6 +68,12 @@ workspace "fbx-exchange" "A frequent batch auction exchange: matching, API, reco
                         "patterns" "Timing budget: every timing lives in one table, and a gap model proves each lease-held path's worst gap is under the lease for every allowed lease"
                     }
                 }
+                verifier = component "fbx-verifier" "The records verifier: walks the active chain, checks the backup segments' bytes, records, hashes, versions and retention, and lists both buckets hourly" "Rust" {
+                    properties {
+                        "crate" "fbx-verifier"
+                        "patterns" "Bounded pages: segment definitions and version listings are read a bounded page at a time; Contiguous advance: the checkpoint moves only through a matching run, and stops at the first gap or mismatch"
+                    }
+                }
             }
             setup = container "Shard setup" "One-shot jobs: the databases and key-store role, the journal, writer role and bucket, the exchange's bucket user, and in the local stack the Kratos role and database" "Rust, psql, mc" {
                 properties {
@@ -128,6 +134,9 @@ workspace "fbx-exchange" "A frequent batch auction exchange: matching, API, reco
         io -> journal "Encodes records and segments" "Rust"
         api -> budget "Reads its timings and the lease range from" "Rust"
         io -> budget "Reads its statement, bucket and lease bounds from" "Rust"
+        verifier -> journal "Parses records and segments and walks the chain" "Rust"
+        verifier -> budget "Reads its timing bounds from" "Rust"
+        verifier -> bucket "Reads segments and their versions for its checks" "S3"
         io -> db "Appends records and renews the lease" "SQL"
         io -> bucket "Puts segments and snapshots create-only" "S3"
         journal -> core "Uses the order and outcome types" "Rust"
