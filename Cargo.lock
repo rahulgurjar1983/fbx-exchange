@@ -1031,6 +1031,7 @@ dependencies = [
  "axum",
  "axum-server",
  "ed25519-dalek",
+ "fbx-api",
  "fbx-budget",
  "fbx-core",
  "fbx-io",

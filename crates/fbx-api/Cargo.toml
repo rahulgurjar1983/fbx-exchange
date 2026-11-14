@@ -13,6 +13,9 @@ workspace = true
 name = "fbx-exchange"
 path = "src/main.rs"
 
+[features]
+test-util = []
+
 [dependencies]
 fbx-budget = { path = "../fbx-budget" }
 aes-gcm = "0.11"
@@ -38,6 +41,7 @@ governor = { version = "0.10", default-features = false, features = ["std"] }
 hex = "0.4"
 
 [dev-dependencies]
+fbx-api = { path = ".", features = ["test-util"] }
 ed25519-dalek = "3"
 fbx-test-db = { path = "../fbx-test-db" }
 axum-server = { version = "0.8", features = ["tls-rustls"] }

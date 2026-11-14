@@ -204,6 +204,11 @@ enum CreationError {
 }
 
 enum Command {
+    #[cfg(feature = "test-util")]
+    ReplaceWriterForTest {
+        writer: Box<Writer>,
+        reply: oneshot::Sender<()>,
+    },
     PendingDepositAnswers {
         reply: oneshot::Sender<usize>,
     },
@@ -251,6 +256,25 @@ enum Command {
 }
 
 impl App {
+    /// Replaces the service writer in a recovery test.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the service task has stopped.
+    #[cfg(feature = "test-util")]
+    pub async fn replace_writer_for_test(&self, writer: Writer) -> Result<(), String> {
+        let (reply, receive) = oneshot::channel();
+        self.state
+            .commands
+            .send(Command::ReplaceWriterForTest {
+                writer: Box::new(writer),
+                reply,
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        receive.await.map_err(|e| e.to_string())
+    }
+
     /// Returns the number of bound-address replies waiting for the archive.
     ///
     /// # Errors
@@ -798,6 +822,8 @@ async fn run<C: Clock + 'static, F: Feed>(
                 let Some(command) = command else { break };
                 match command {
                     _ if stopped => command.reply(Err(Fail::Stopped)),
+                    #[cfg(feature = "test-util")]
+                    Command::ReplaceWriterForTest { writer, reply } => { service.replace_writer_for_test(*writer); let _ = reply.send(()); }
                     Command::PendingDepositAnswers { reply } => { let _ = reply.send(pending.iter().filter(|(_, answer, _)| answer.deposit.is_some()).count()); }
                     Command::AddressRequests { rail, reply } => { let _ = reply.send(service.writer().address_requests(&rail)); }
                     Command::JournalHead { reply } => { let _ = reply.send(service.writer().head()); }
@@ -921,6 +947,11 @@ fn release_ready<C: Clock + 'static, F: Feed>(
 impl Command {
     fn reply(self, outcome: Result<Answer, Fail>) {
         let reply = match self {
+            #[cfg(feature = "test-util")]
+            Self::ReplaceWriterForTest { reply, .. } => {
+                drop(reply);
+                return;
+            }
             Self::PendingDepositAnswers { reply } => {
                 drop(reply);
                 return;

@@ -445,6 +445,16 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
         &self.writer
     }
 
+    #[cfg(feature = "test-util")]
+    pub(crate) fn replace_writer_for_test(&mut self, mut writer: Writer) {
+        let clock = Arc::clone(&self.clock);
+        writer.set_stamp(move || {
+            let (now, health) = clock.reading();
+            health.synced.then_some((now, health.error_ns))
+        });
+        self.writer = writer;
+    }
+
     pub(crate) fn configure_backup(&mut self, bucket: String) {
         self.backup = Some(crate::VerifiedRun::new(bucket));
         self.primary_backup = false;
