@@ -20,7 +20,7 @@ use fbx_core::{AccountId, Price};
 use fbx_io::{JournalDb, SegmentStore, install};
 use fbx_journal::{
     Body, Chain, Checkpoint, Custody, CustodyEvent, Generation, Limits, MarketLimits, OperatorKey,
-    OperatorSignature, Record, RecordFormat, UtcMicros,
+    OperatorSignature, Record, RecordFormat, Segment, SegmentKey, Stop, UtcMicros, walk,
 };
 use fbx_server::{Request, Writer};
 use fbx_test_db::Dropped;
@@ -1124,50 +1124,45 @@ async fn journal_recovered_with_creation(
         .handle(fbx_server::Request::Faucet(A, 0), now_micros(), None)
         .await
         .expect("faucet");
-    let creation = if create == 2 {
-        let keys = fenced_keys(p, G1.get()).await;
-        let ranges = [
-            "127.0.0.1/32".parse().expect("range"),
-            "10.0.0.0/8".parse().expect("range"),
-        ];
-        let made = keys
-            .create_production(A, [95; 16], Scope::Read.into(), &ranges)
-            .await
-            .expect("creation");
-        let pending = keys
-            .pending_creations()
-            .await
-            .expect("pending")
-            .into_iter()
-            .find(|row| row.id == made.id)
-            .expect("creation");
-        first
-            .create_key(
-                A,
-                made.id,
-                pending.operation_id,
-                pending.permissions,
-                pending.ranges,
-                now_micros(),
-            )
-            .await
-            .expect("journal creation");
-        Some(Key {
-            id: made.id,
-            secret: made.secret.expect("secret"),
-        })
+    if create == 3 {
+        archive_all(&mut first).await;
+    }
+    let creation = if matches!(create, 2 | 3) {
+        Some(journal_creation(p, &mut first, [95; 16], &["127.0.0.1/32", "10.0.0.0/8"]).await)
     } else {
         None
     };
-    while first.acknowledged().map(|c| c.position) != Some(first.head()) {
-        first.archive().await.expect("archive");
+    if create != 3 {
+        archive_all(&mut first).await;
     }
     let records: Vec<Record> = first.records().await.expect("records");
     let last = records.last().expect("a record");
     let parent = Checkpoint::new(last.position, last.hash().expect("a hash"));
     let in_g1 = records.iter().filter(|r| r.account == Some(A)).count();
+    let (creation, orphaned) = if create == 1 {
+        let orphan = journal_creation(p, &mut first, [94; 16], &[]).await;
+        archive_all(&mut first).await;
+        (
+            Some(orphan),
+            vec![SegmentKey::new(G1, parent.position.seq() + 1)],
+        )
+    } else {
+        (creation, Vec::new())
+    };
     drop(first);
     tokio::time::sleep(LEASE + Duration::from_millis(500)).await;
+    if create == 1 {
+        let admin = connect(&p.journal_admin).await;
+        let tail = i64::try_from(parent.position.seq()).expect("a sequence in range");
+        admin
+            .execute("DELETE FROM segment WHERE first > $1", &[&tail])
+            .await
+            .expect("the lost region's segment rows");
+        admin
+            .execute("DELETE FROM journal WHERE seq > $1", &[&tail])
+            .await
+            .expect("the lost region's tail");
+    }
     let mut db = JournalDb::connect(&p.journal_url, "recovery", LEASE)
         .await
         .expect("the lease is free");
@@ -1178,12 +1173,54 @@ async fn journal_recovered_with_creation(
         RecordFormat::One
     };
     let (_, recovery) =
-        Chain::recover(g2, parent, format, Vec::new(), now_micros()).expect("a recovery record");
+        Chain::recover(g2, parent, format, orphaned, now_micros()).expect("a recovery record");
     let recovery_seq = recovery.position.seq();
     db.append(&[recovery]).await.expect("append");
     drop(db);
     tokio::time::sleep(LEASE + Duration::from_millis(500)).await;
     (g2, in_g1, recovery_seq, creation)
+}
+
+async fn archive_all(writer: &mut Writer) {
+    while writer.acknowledged().map(|c| c.position) != Some(writer.head()) {
+        writer.archive().await.expect("archive");
+    }
+}
+
+async fn journal_creation(
+    p: &Parts,
+    writer: &mut Writer,
+    operation_id: [u8; 16],
+    ranges: &[&str],
+) -> Key {
+    let keys = fenced_keys(p, G1.get()).await;
+    let ranges: Vec<_> = ranges.iter().map(|r| r.parse().expect("a range")).collect();
+    let made = keys
+        .create_production(A, operation_id, Scope::Read.into(), &ranges)
+        .await
+        .expect("creation");
+    let pending = keys
+        .pending_creations()
+        .await
+        .expect("pending")
+        .into_iter()
+        .find(|row| row.id == made.id)
+        .expect("creation");
+    writer
+        .create_key(
+            A,
+            made.id,
+            pending.operation_id,
+            pending.permissions,
+            pending.ranges,
+            now_micros(),
+        )
+        .await
+        .expect("journal creation");
+    Key {
+        id: made.id,
+        secret: made.secret.expect("secret"),
+    }
 }
 
 #[tokio::test]
@@ -3980,20 +4017,7 @@ async fn recovered_keys_with_creation(create: u8) -> RecoveredKeys {
         connect(&p.identity_admin).await,
         MasterKey::from_bytes([9; 32]),
     );
-    let (g2, _, _, surviving) = journal_recovered_with_creation(&p, create).await;
-    let creation = if create == 1 {
-        let fenced = fenced_keys(&p, g2.get()).await;
-        let made = fenced
-            .create_production(A, [94; 16], Scope::Read.into(), &[])
-            .await
-            .expect("creation");
-        Some(Key {
-            id: made.id,
-            secret: made.secret.expect("secret"),
-        })
-    } else {
-        surviving
-    };
+    let (g2, _, _, creation) = journal_recovered_with_creation(&p, create).await;
     let (trade, secret) = keys
         .create_active(A, Scope::Trade, &[])
         .await
@@ -4030,12 +4054,25 @@ async fn recovered_keys_with_creation(create: u8) -> RecoveredKeys {
         kratos_session("sess-r2", IDENTITY_Y, "aal2", true, true),
     );
     let kratos = kratos_whoami(Arc::clone(&sessions)).await;
-    let s = serve_with(
-        p,
-        Arc::new(SystemClock::with_health(HEALTHY)),
-        session_config(&kratos, None),
-    )
-    .await;
+    let clock = Arc::new(SystemClock::with_health(HEALTHY));
+    let s = if create == 3 {
+        let db = JournalDb::connect(&p.journal_url, "http", p.lease)
+            .await
+            .expect("the lease is free");
+        let writer = Writer::start(db, p.store.clone(), G1, now_micros(), TEST_CLOCK_ERROR_NS)
+            .await
+            .expect("start");
+        p.cut.cut();
+        Box::pin(serve_writer(
+            p,
+            clock,
+            session_config(&kratos, None),
+            writer,
+        ))
+        .await
+    } else {
+        serve_with(p, clock, session_config(&kratos, None)).await
+    };
     assert_eq!(s.generation, format!("{:032x}", g2.get()));
     RecoveredKeys {
         s,
@@ -5537,6 +5574,51 @@ async fn after_a_recovery_an_orphaned_creation_is_revoked_and_no_record_is_writt
     let r = recovered_keys_with_creation(1).await;
     let key = r.creation.as_ref().expect("creation");
     until_archived(&r.s).await;
+    let line: String = connect(&r.s.parts.journal_admin)
+        .await
+        .query_one(
+            "SELECT line FROM journal WHERE kind = 'region_loss_recovery'",
+            &[],
+        )
+        .await
+        .expect("one recovery record")
+        .get(0);
+    let Body::RegionLossRecovery { parent, orphaned } =
+        Record::parse_line(&line).expect("a record").body
+    else {
+        panic!("not a recovery: {line}");
+    };
+    let orphan = SegmentKey::new(G1, parent.position.seq() + 1);
+    assert_eq!(
+        orphaned,
+        vec![orphan],
+        "the recovery names the discarded segment"
+    );
+    let bytes =
+        r.s.parts
+            .store
+            .get(orphan)
+            .await
+            .expect("the bucket answers")
+            .expect("the discarded segment is in the bucket");
+    let discarded = Segment::parse(&orphan, &bytes).expect("a segment");
+    assert!(
+        discarded.iter().any(|record| matches!(
+            &record.body,
+            Body::Custody(CustodyEvent::KeyCreated { key_id, .. }) if *key_id == key.id
+        )),
+        "the discarded segment holds the key's creation record"
+    );
+    let archive = walk(
+        &r.s.parts.store.list().await.expect("the bucket"),
+        Checkpoint::before_launch(G1),
+    );
+    assert_eq!(archive.stop, Stop::End);
+    assert_eq!(
+        archive.unreached,
+        vec![orphan],
+        "the active chain passes the discarded segment by"
+    );
     assert_eq!(key_state(&r.identity_admin, key.id).await.0, "revoked");
     assert_eq!(created_count(&r.s, key.id).await, 0);
     let (status, _) = r.s.call(key, "GET", "/v1/balance", Value::Null).await;
@@ -5556,6 +5638,47 @@ async fn after_a_recovery_a_surviving_creation_needs_confirmation_before_it_sign
             "suspended".to_owned(),
             Some(r.g2.get().to_be_bytes().to_vec())
         )
+    );
+    let (status, _) = r.s.call(key, "GET", "/v1/balance", Value::Null).await;
+    assert_eq!(status, 401);
+    let write = r.write().await;
+    let (status, answer) = r
+        .post(
+            &format!("/v1/keys/{}/confirm", hex(&key.id)),
+            &write,
+            &Value::Null,
+        )
+        .await;
+    assert_eq!(status, 200, "{answer}");
+    let (status, answer) = r.s.call(key, "GET", "/v1/balance", Value::Null).await;
+    assert_eq!(status, 200, "{answer}");
+}
+
+#[tokio::test]
+async fn after_a_recovery_a_surviving_creation_stays_creating_until_its_record_is_in_the_bucket() {
+    let r = recovered_keys_with_creation(3).await;
+    let key = r.creation.as_ref().expect("creation");
+    let marked = Some(r.g2.get().to_be_bytes().to_vec());
+    let later = fenced_keys(&r.s.parts, r.g2.get())
+        .await
+        .create_production(A, [96; 16], Scope::Read.into(), &[])
+        .await
+        .expect("a later creation");
+    r.s.app.provision(later.id);
+    wait_for_creation(&r.s, later.id).await;
+    let (status, _) = r.s.call(key, "GET", "/v1/balance", Value::Null).await;
+    assert_eq!(status, 401);
+    assert_eq!(
+        key_state(&r.identity_admin, key.id).await,
+        ("creating".to_owned(), marked.clone()),
+        "the record is not in the bucket"
+    );
+    r.s.parts.cut.mend();
+    until_archived(&r.s).await;
+    wait_for_key_state(&r.s, key.id, "suspended").await;
+    assert_eq!(
+        key_state(&r.identity_admin, key.id).await,
+        ("suspended".to_owned(), marked)
     );
     let (status, _) = r.s.call(key, "GET", "/v1/balance", Value::Null).await;
     assert_eq!(status, 401);
