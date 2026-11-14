@@ -177,10 +177,84 @@ fn oracle_cases() -> Vec<Value> {
     cases
 }
 
+fn rail_plant(rails: &str, fragment: &str) {
+    let mut state = json(include_str!(
+        "../../../../check/snapshot_encoding_4_state.json"
+    ));
+    let Value::Map(ref mut map) = state else {
+        panic!("snapshot map")
+    };
+    map.insert("rails".to_owned(), json(rails));
+    let error = encode_state(&state).expect_err("plant must be refused");
+    assert!(
+        error.contains(fragment),
+        "{error:?} does not contain {fragment:?}"
+    );
+}
+
+#[test]
+fn mixed_mainnet_and_test_rails_are_refused() {
+    let mut state = json(include_str!(
+        "../../../../check/snapshot_encoding_4_state.json"
+    ));
+    let Value::Map(ref mut map) = state else {
+        panic!("snapshot map")
+    };
+    let Some(Value::Array(rails)) = map.get_mut("rails") else {
+        panic!("rails")
+    };
+    rails.insert(
+        0,
+        json(r#"{"rail":"BTC/bitcoin","minimum":10000,"token":null}"#),
+    );
+    let error = encode_state(&state).expect_err("mixed rails must be refused");
+    assert!(
+        error.contains("mainnet and test rails cannot be mixed"),
+        "{error}"
+    );
+}
+
+#[test]
+fn mainnet_tether_contract_is_pinned() {
+    rail_plant(
+        r#"[{"rail":"USDT/ethereum","minimum":1000000,"token":"0x1111111111111111111111111111111111111111"}]"#,
+        "Tether's pinned contract",
+    );
+}
+
+#[test]
+fn mainnet_rails_require_pilot_state() {
+    rail_plant(
+        r#"[{"rail":"BTC/bitcoin","minimum":10000,"token":null}]"#,
+        "pilot: present exactly for mainnet rails",
+    );
+}
+
+fn needs_later_slice(case: &Value) -> bool {
+    const DEFERRED_SLICES: &[&str] = &["13"];
+    let Value::Map(map) = case else {
+        panic!("case map")
+    };
+    match map.get("needs") {
+        None => false,
+        Some(Value::Text(slice)) => {
+            assert!(
+                DEFERRED_SLICES.contains(&slice.as_str()),
+                "unknown deferred slice {slice}"
+            );
+            true
+        }
+        Some(_) => panic!("invalid deferred slice"),
+    }
+}
+
 #[test]
 fn the_rust_encoder_refuses_every_state_the_oracle_refuses_for_the_same_reason() {
     let mut refused = 0;
     for case in oracle_cases() {
+        if needs_later_slice(&case) {
+            continue;
+        }
         if field(&case, "taken") != &Value::Bool(false) {
             continue;
         }
@@ -208,6 +282,9 @@ fn the_rust_encoder_makes_the_oracles_bytes_for_every_valid_state_and_reads_them
     let published = include_str!("../../../../check/snapshot_encoding_4.hex");
     let mut taken = 0;
     for case in oracle_cases() {
+        if needs_later_slice(&case) {
+            continue;
+        }
         if field(&case, "taken") != &Value::Bool(true) {
             continue;
         }
@@ -678,6 +755,9 @@ fn a_books_state_carries_its_broadcasts_in_order_an_adjustment_since_and_its_fir
 fn every_valid_oracle_state_restores_to_a_book_that_gives_it_back() {
     let mut restored = 0;
     for case in oracle_cases() {
+        if needs_later_slice(&case) {
+            continue;
+        }
         if field(&case, "taken") != &Value::Bool(true) {
             continue;
         }

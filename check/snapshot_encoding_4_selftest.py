@@ -385,6 +385,12 @@ def dump(directory):
                 print(f"FAIL: the encoder refused {name}: {r.stdout.strip()}")
                 return 1
             cases.append({"name": name, "state": state, "taken": True, "fragment": None, "hex": out.read_text().splitlines()[0]})
+    with tempfile.TemporaryDirectory() as work:
+        failures = mainnet_tests(Path(work) / "out.hex", cases)
+        if failures:
+            for failure in failures:
+                print(f"FAIL: {failure}")
+            return 1
     (Path(directory) / "cases.json").write_text(json.dumps(cases))
     print(f"PASS: {len(cases)} cases written to {directory}/cases.json")
     return 0
@@ -494,9 +500,25 @@ def decode_snapshot(data):
     return state
 
 
-def mainnet_tests(out):
+def mainnet_tests(out, cases=None):
     failures = []
-    r = run(EXTENDED, out)
+    def json_state(value):
+        if isinstance(value, bytes):
+            return value.hex()
+        if isinstance(value, list):
+            return [json_state(x) for x in value]
+        if isinstance(value, dict):
+            return {k: json_state(v) for k, v in value.items()}
+        return value
+    def taken(name, state):
+        result = run(state, out)
+        if cases is not None and result.returncode == 0:
+            cases.append({"name": "mainnet " + name, "state": copy.deepcopy(state), "taken": True, "fragment": None, "hex": out.read_text().splitlines()[0], "needs": "13"})
+        return result
+    def planted(name, state, fragment):
+        if cases is not None:
+            cases.append({"name": "mainnet " + name, "state": json_state(state), "taken": False, "fragment": fragment, "hex": None, "needs": "13"})
+    r = taken("extended fixture", EXTENDED)
     expected = (HERE / "snapshot_encoding_4_mainnet.hex").read_text()
     if r.returncode != 0 or out.read_text() != expected:
         return [f"mainnet fixture: {r.stdout.strip()}"]
@@ -508,7 +530,7 @@ def mainnet_tests(out):
         failures.append(f"mainnet round trip: {e}")
     extended_data = data
     edge_expected = (HERE / "snapshot_encoding_4_mainnet_edge.hex").read_text()
-    r = run(EDGE, out)
+    r = taken("edge fixture", EDGE)
     if r.returncode != 0 or out.read_text() != edge_expected:
         failures.append(f"edge fixture: {r.stdout.strip()}")
     else:
@@ -521,14 +543,14 @@ def mainnet_tests(out):
                 failures.append("edge fixture has no null origin")
         except (ValueError, ENC.Refused) as e:
             failures.append(f"edge fixture round trip: {e}")
-    r = run(MAINNET, out)
+    r = taken("early fixture", MAINNET)
     if r.returncode != 0:
         return failures + [f"early mainnet fixture: {r.stdout.strip()}"]
     data = bytes.fromhex(out.read_text().splitlines()[0])
     for flag in ("paused", "closing", "funding_stop"):
         changed = copy.deepcopy(MAINNET)
         changed["pilot"]["rail_flags"][0][1][flag] = True
-        r = run(changed, out)
+        r = taken(f"flag {flag}", changed)
         if r.returncode != 0:
             failures.append(f"set {flag} refused: {r.stdout.strip()}")
         elif decode_snapshot(bytes.fromhex(out.read_text().splitlines()[0])) != changed:
@@ -592,6 +614,7 @@ def mainnet_tests(out):
     for name, (plant, check) in plants.items():
         raw = read_cbor(data)
         plant(raw["pilot"])
+        planted(name, raw, check)
         try:
             decode_snapshot(raw_cbor(raw))
             failures.append(f"mainnet bytes: {name} accepted")
@@ -638,6 +661,7 @@ def mainnet_tests(out):
     for name, (plant, check) in new_plants.items():
         raw = read_cbor(extended_data)
         plant(raw)
+        planted(name, raw, check)
         try:
             decode_snapshot(raw_cbor(raw))
             failures.append(f"group 3 bytes: {name} accepted")
@@ -667,7 +691,7 @@ def mainnet_tests(out):
     next(x for x in reopened["custody"]["net"] if x[0] == "USDT")[1][1] += rw["amount"]
     next(x for x in reopened["custody"]["flow"] if x[0] == "USDT")[1] += rw["amount"]
     next(x for x in reopened["custody"]["flow"] if x[0] == "ETH")[1] *= 2
-    r = run(reopened, out)
+    r = taken("ended resolution", reopened)
     if r.returncode != 0:
         failures.append(f"ended resolution refused: {r.stdout.strip()}")
     elif decode_snapshot(bytes.fromhex(out.read_text().splitlines()[0])) != reopened:
@@ -680,7 +704,7 @@ def mainnet_tests(out):
     not_paid["custody"]["held"] = [[nw["account"], "USDT", nw["amount"]]]
     next(x for x in not_paid["custody"]["net"] if x[0] == "USDT")[1][1] += nw["amount"]
     next(x for x in not_paid["custody"]["flow"] if x[0] == "USDT")[1] -= nw["amount"]
-    r = run(not_paid, out)
+    r = taken("not-paid resolution", not_paid)
     if r.returncode != 0:
         failures.append(f"not-paid resolution refused: {r.stdout.strip()}")
     elif decode_snapshot(bytes.fromhex(out.read_text().splitlines()[0])) != not_paid:
@@ -693,7 +717,7 @@ def mainnet_tests(out):
     aw["resolutions"].insert(0, old)
     aw["completions"][0]["occurrence"] = 2
     next(x for x in resolved_again["custody"]["flow"] if x[0] == "ETH")[1] *= 3
-    r = run(resolved_again, out)
+    r = taken("repeated resolution", resolved_again)
     if r.returncode != 0:
         failures.append(f"resolved, reopened and resolved again refused: {r.stdout.strip()}")
     elif decode_snapshot(bytes.fromhex(out.read_text().splitlines()[0])) != resolved_again:
@@ -710,7 +734,7 @@ def mainnet_tests(out):
     null_origin["custody"]["ledgers"].append(["ff020000000000000000000000425443", [False, 10000]])
     null_origin["custody"]["ledgers"].sort()
     next(x for x in null_origin["custody"]["flow"] if x[0] == "BTC")[1] += 10000
-    r = run(null_origin, out)
+    r = taken("null origin", null_origin)
     if r.returncode != 0:
         failures.append(f"null origin refused: {r.stdout.strip()}")
     elif decode_snapshot(bytes.fromhex(out.read_text().splitlines()[0])) != null_origin:
@@ -719,6 +743,7 @@ def mainnet_tests(out):
         raw = read_cbor(bytes.fromhex(out.read_text().splitlines()[0]))
         unknown = next(d for _, d in raw["custody"]["dispositions"] if d["rail"] == "BTC/bitcoin" and d["reason"] == "unknown_origin")
         unknown["origin"] = [None, None]
+        planted("duplicate null origin", raw, "null must be unique")
         try:
             decode_snapshot(raw_cbor(raw))
             failures.append("duplicate null origin accepted")
@@ -771,7 +796,7 @@ def mainnet_tests(out):
     transaction = bytes.fromhex("0200000001") + bytes.fromhex(outpoint["txid"])[::-1] + outpoint["vout"].to_bytes(4, "little") + bytes.fromhex("00fdffffff01") + (28000).to_bytes(8, "little") + bytes([len(script)]) + script + bytes(4)
     tx_hash = hashlib.sha256(hashlib.sha256(transaction).digest()).digest()[::-1].hex()
     w["attempts"] = [[2, {"kind": "cancel", "tx": transaction.hex(), "txid": tx_hash, "network_fee": 2000, "change": None, "expiry": None, "sent": False}]]
-    r = run(gap, out)
+    r = taken("gapped prepared attempts", gap)
     if r.returncode != 0:
         failures.append(f"unprepared authorization followed by prepared cancel refused: {r.stdout.strip()}")
     else:
@@ -788,7 +813,7 @@ def mainnet_tests(out):
     w["failures"] = [{"occurrence": 1, "live": True, "proof": [{"attempt": 1, "spenders": [{"block": {"hash": "22" * 32, "height": 870002}, "txid": "33" * 32}]}], "network_fee": 0}]
     failed["custody"]["held"] = []
     next(a for key, a in failed["book"]["engine"]["accounts"] if key == w["account"])["funds"]["btc_available"] = 30000
-    r = run(failed, out)
+    r = taken("unprepared attempt failure", failed)
     if r.returncode != 0:
         failures.append(f"failure of an unprepared authorized attempt refused: {r.stdout.strip()}")
     else:
@@ -812,7 +837,7 @@ def mainnet_tests(out):
     next(a for key, a in ethereum["book"]["engine"]["accounts"] if key == acct)["funds"]["usdt_available"] -= 1000000
     ethereum["pilot"]["authorizations"].append([30, 1, {"kind": "send", "destination": dest, "amount": 1000000, "inputs_or_nonce": 7, "fence": 3, "position": {"gen": ethereum["position"]["gen"], "seq": 31}, "live": True}])
     ethereum["pilot"]["highest_fence"] = 3
-    r = run(ethereum, out)
+    r = taken("Ethereum authorization", ethereum)
     if r.returncode != 0:
         failures.append(f"Ethereum authorization refused: {r.stdout.strip()}")
     else:
@@ -824,6 +849,7 @@ def mainnet_tests(out):
             failures.append(f"Ethereum authorization round trip: {e}")
         raw = read_cbor(eth_data)
         raw["pilot"]["authorizations"][1][2]["inputs_or_nonce"] = []
+        planted("Ethereum authorization outpoints", raw, "authorization outpoints")
         try:
             decode_snapshot(raw_cbor(raw))
             failures.append("Ethereum authorization with outpoints accepted")
