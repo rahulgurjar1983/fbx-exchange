@@ -2513,7 +2513,7 @@ mod state4;
 #[cfg(test)]
 mod tests {
     use fbx_core::engine::BTC_FAUCET_SATS;
-    use fbx_journal::OperatorKey;
+    use fbx_journal::{Body, OperatorKey, Record};
 
     use super::*;
 
@@ -2618,6 +2618,188 @@ mod tests {
         let mut state = engine.state();
         state
             .accounts
+    fn pilot_records() -> Vec<Record> {
+        let doc: serde_json::Value = serde_json::from_str(include_str!(
+            "../../fbx-journal/tests/record_lines_mainnet.json"
+        ))
+        .expect("fixture");
+        doc["journals"][0]["lines"]
+            .as_array()
+            .expect("lines")
+            .iter()
+            .map(|line| Record::parse_line(line["line"].as_str().expect("line")).expect("record"))
+            .collect()
+    }
+
+    #[test]
+    fn mainnet_launch_enforces_rails_and_caps() {
+        let records = pilot_records();
+        let Body::Launch {
+            custody: Some(terms),
+            ..
+        } = &records[0].body
+        else {
+            panic!("launch")
+        };
+        check_pilot_launch(terms, true).expect("mainnet launch");
+        check_pilot_launch(terms, false).expect_err("mainnet upgrade");
+        let mut book = crate::book::Book::new();
+        book.start_custody(terms.clone(), false, records[0].position)
+            .expect_err("no mainnet upgrade");
+        book.start_custody(terms.clone(), true, records[0].position)
+            .expect("mainnet launch");
+        let (chain, _) = fbx_journal::Chain::launch_format_2(
+            records[0].position.generation(),
+            records[0].time,
+            2,
+            terms.clone(),
+        )
+        .expect("chain");
+        let mut tx = crate::book::Tx::new(chain, records[0].time);
+        book.request(
+            &mut tx,
+            crate::writer::Request::Faucet(AccountId::new(1), 0),
+            None,
+        )
+        .expect_err("no mainnet faucet");
+        assert!(tx.records.is_empty(), "no faucet record");
+        book.house_address(
+            &mut tx,
+            "BTC/bitcoin",
+            "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+        )
+        .expect_err("unsigned mainnet house address");
+        assert!(tx.records.is_empty(), "no unsigned house address");
+        let error = book
+            .address(
+                &mut tx,
+                AccountId::new(1),
+                "BTC/bitcoin",
+                "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+            )
+            .expect_err("address before pilot state exists");
+        assert!(error.to_string().contains("not implemented"), "{error}");
+        assert!(tx.records.is_empty(), "no premature custody record");
+
+        let btc = terms.limits().get(Asset::Btc);
+        let limits = terms.limits().with(
+            Asset::Btc,
+            fbx_journal::AssetLimits {
+                day: Some(50_001),
+                ..btc
+            },
+        );
+        let changed = terms
+            .clone()
+            .with_limits(limits)
+            .expect("valid format-2 limits");
+        check_pilot_launch(&changed, true).expect_err("excess pilot cap");
+        check_pilot_caps(changed.limits(), false).expect_err("subsequent caps bounded");
+        let lower = terms.limits().with(
+            Asset::Btc,
+            fbx_journal::AssetLimits {
+                day: Some(49_999),
+                ..btc
+            },
+        );
+        check_pilot_caps(&lower, false).expect("lower subsequent cap");
+        check_pilot_launch(&terms.clone().with_limits(lower).expect("limits"), true)
+            .expect_err("launch caps exact");
+
+        let changed = terms
+            .limits()
+            .with(Asset::Btc, fbx_journal::AssetLimits { net: None, ..btc });
+        check_pilot_launch(
+            &terms.clone().with_limits(changed).expect("format-2 limits"),
+            true,
+        )
+        .expect_err("missing pilot cap");
+    }
+
+    #[test]
+    fn signed_kinds_share_nonce_space() {
+        let records = pilot_records();
+        let Body::Launch {
+            custody: Some(terms),
+            ..
+        } = &records[0].body
+        else {
+            panic!("launch")
+        };
+        let hash = records[0].hash().expect("hash");
+        let enrolled = records
+            .iter()
+            .find(|r| {
+                r.to_line()
+                    .expect("line")
+                    .contains("\"kind\":\"pilot_account_enrolled\"")
+            })
+            .expect("enrolled");
+        let pause = records
+            .iter()
+            .find(|r| {
+                r.to_line()
+                    .expect("line")
+                    .contains("\"kind\":\"rail_paused\"")
+            })
+            .expect("pause");
+        let Body::Custody(event) = &enrolled.body else {
+            panic!("event")
+        };
+        let Body::Custody(pause_event) = &pause.body else {
+            panic!("pause")
+        };
+
+        let engine = Engine::new(EngineConfig::spec1());
+        let mut ledgers = Ledgers::start(terms.clone(), &engine).expect("ledgers");
+        ledgers.set_pilot_launch_hash(hash);
+        for kind in ["limits_changed", "house_adjusted"] {
+            let record = records
+                .iter()
+                .find(|r| {
+                    r.to_line()
+                        .expect("line")
+                        .contains(&format!("\"kind\":\"{kind}\""))
+                })
+                .expect("signed record");
+            let Body::Custody(event) = &record.body else {
+                panic!("event")
+            };
+            if kind == "limits_changed" {
+                ledgers
+                    .change_limits(event, record.position.generation())
+                    .expect("signed mainnet limit change");
+            } else {
+                ledgers
+                    .adjust(event, record.position.generation())
+                    .expect("signed mainnet adjustment");
+            }
+        }
+        ledgers
+            .consume_pilot_signature(event, hash, enrolled.position.generation())
+            .expect("signed enrollment");
+        ledgers
+            .consume_pilot_signature(pause_event, hash, pause.position.generation())
+            .expect("service nonce consumed");
+        ledgers
+            .consume_pilot_signature(pause_event, hash, pause.position.generation())
+            .expect_err("service nonce cannot recur");
+
+        let source: serde_json::Value =
+            serde_json::from_str(&enrolled.to_line().expect("line")).expect("json");
+        let mut duplicate: serde_json::Value =
+            serde_json::from_str(&pause.to_line().expect("line")).expect("json");
+        duplicate["body"]["nonce"] = source["body"]["nonce"].clone();
+        let duplicate = Record::parse_line(&duplicate.to_string()).expect("shape");
+        let Body::Custody(event) = &duplicate.body else {
+            panic!("event")
+        };
+        let error = ledgers
+            .consume_pilot_signature(event, hash, duplicate.position.generation())
+            .expect_err("nonce reused by service pause");
+        assert!(error.to_string().contains("nonce"), "{error}");
+    }
+
             .get_mut(&AccountId::new(7))
             .expect("the account")
             .funds
