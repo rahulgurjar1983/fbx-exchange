@@ -5698,3 +5698,617 @@ async fn after_a_recovery_a_surviving_creation_stays_creating_until_its_record_i
 async fn wait_for_lease() {
     tokio::time::sleep(LEASE + Duration::from_millis(500)).await;
 }
+
+#[tokio::test]
+async fn withdrawal_writes_require_withdraw_permission_and_spend_nonces() {
+    let s = server().await;
+    s.app.open_account(A).await.expect("provisioned");
+    let read = s.key(A, Scope::Read, &[]).await;
+    let trade = s.key(A, Scope::Trade, &[]).await;
+    let body = json!({"client_id": 1, "asset": "BTC", "network": "bitcoin-regtest", "to": "invalid", "amount": "1"});
+    for key in [&read, &trade] {
+        for (nonce, method, target, payload) in [
+            (10, "POST", "/v1/withdrawals", &body),
+            (11, "DELETE", "/v1/withdrawals/1", &Value::Null),
+        ] {
+            let (status, answer) = s.signed(key, nonce, method, target, payload).await;
+            assert_eq!((status, answer["code"].clone()), (403, json!("scope")));
+            let (status, answer) = s.signed(key, nonce, method, target, payload).await;
+            assert_eq!((status, answer["code"].clone()), (401, json!("nonce")));
+        }
+    }
+}
+
+#[tokio::test]
+async fn deposit_address_refuses_unknown_and_gas_rails() {
+    let p = parts().await;
+    let db = JournalDb::connect(&p.journal_url, "http", p.lease)
+        .await
+        .expect("lease");
+    let keys = operator_keys().map(|k| OperatorKey::from_bytes(k.verifying_key().to_bytes()));
+    let custody = Custody::new(
+        vec![fbx_journal::Rail {
+            id: "ETH/ethereum-anvil".to_owned(),
+            minimum: 0,
+            token: None,
+        }],
+        keys,
+    )
+    .expect("custody terms");
+    let writer = Writer::start_format_2(
+        db,
+        p.store.clone(),
+        G1,
+        now_micros(),
+        TEST_CLOCK_ERROR_NS,
+        custody,
+    )
+    .await
+    .expect("launch");
+    let s = Box::pin(serve_writer(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        config(),
+        writer,
+    ))
+    .await;
+    s.app.open_account(A).await.expect("provisioned");
+    let key = s.key(A, Scope::Read, &[]).await;
+    for (nonce, target) in [
+        (1, "/v1/deposit-address?asset=UNKNOWN&network=unknown"),
+        (2, "/v1/deposit-address?asset=ETH&network=ethereum-anvil"),
+    ] {
+        let (status, answer) = s.signed(&key, nonce, "GET", target, &Value::Null).await;
+        assert_eq!((status, answer["code"].as_str()), (400, Some("rail")));
+    }
+}
+
+async fn custody_address_writer(p: &Parts) -> Writer {
+    let db = JournalDb::connect(&p.journal_url, "http", p.lease)
+        .await
+        .expect("lease");
+    let keys = operator_keys().map(|k| OperatorKey::from_bytes(k.verifying_key().to_bytes()));
+    let custody = Custody::new(
+        vec![fbx_journal::Rail {
+            id: "BTC/bitcoin-regtest".to_owned(),
+            minimum: 10_000,
+            token: None,
+        }],
+        keys,
+    )
+    .expect("custody terms");
+    let mut writer = Writer::start_format_2(
+        db,
+        p.store.clone(),
+        G1,
+        now_micros(),
+        TEST_CLOCK_ERROR_NS,
+        custody,
+    )
+    .await
+    .expect("launch");
+    writer
+        .handle(Request::OpenAccount(A), now_micros(), None)
+        .await
+        .expect("account");
+    writer
+}
+
+#[tokio::test]
+async fn deposit_address_is_pending_until_its_record_is_verified() {
+    let p = parts().await;
+    let mut writer = custody_address_writer(&p).await;
+    let before = writer
+        .records()
+        .await
+        .expect("records")
+        .last()
+        .expect("record")
+        .clone();
+    writer
+        .request_address(A, "BTC/bitcoin-regtest")
+        .expect("ask");
+    writer
+        .address(
+            A,
+            "BTC/bitcoin-regtest",
+            "bcrt1qdepositaddressforaccountaaaaaaaaaa".to_owned(),
+            now_micros(),
+        )
+        .await
+        .expect("address");
+    let address = writer
+        .records()
+        .await
+        .expect("records")
+        .last()
+        .expect("record")
+        .clone();
+    archive_all(&mut writer).await;
+    let clock = Arc::new(SystemClock::with_health(HEALTHY));
+    let s = Box::pin(serve_writer(p, Arc::clone(&clock), config(), writer)).await;
+    let key = s.key(A, Scope::Read, &[]).await;
+    let target = "/v1/deposit-address?asset=BTC&network=bitcoin-regtest";
+    let checkpoint = |r: &Record| fbx_api::BackupPosition {
+        bucket: "backup".to_owned(),
+        checkpoint: Checkpoint::new(r.position, r.hash().expect("hash")),
+        verified_at: clock.now(),
+    };
+    s.app
+        .configure_backup("backup".to_owned())
+        .await
+        .expect("configuration");
+    assert!(
+        s.app
+            .verified_run(checkpoint(&before))
+            .await
+            .expect("submission")
+    );
+    let (_, answer) = s.signed(&key, 1, "GET", target, &Value::Null).await;
+    assert_eq!(answer["state"], "pending");
+    assert!(
+        s.app
+            .verified_run(checkpoint(&address))
+            .await
+            .expect("submission")
+    );
+    let (_, answer) = s.signed(&key, 2, "GET", target, &Value::Null).await;
+    assert_eq!(
+        (answer["state"].as_str(), answer["address"].as_str()),
+        (
+            Some("ready"),
+            Some("bcrt1qdepositaddressforaccountaaaaaaaaaa")
+        )
+    );
+}
+
+#[tokio::test]
+async fn primary_backup_uses_the_archived_checkpoint() {
+    let p = parts().await;
+    let mut writer = custody_address_writer(&p).await;
+    writer
+        .request_address(A, "BTC/bitcoin-regtest")
+        .expect("ask");
+    writer
+        .address(
+            A,
+            "BTC/bitcoin-regtest",
+            "bcrt1qdepositaddressforaccountaaaaaaaaaa".to_owned(),
+            now_micros(),
+        )
+        .await
+        .expect("address");
+    archive_all(&mut writer).await;
+    let s = Box::pin(serve_writer(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        config(),
+        writer,
+    ))
+    .await;
+    s.app.configure_primary().await.expect("primary");
+    let key = s.key(A, Scope::Read, &[]).await;
+    let (status, answer) = s
+        .signed(
+            &key,
+            1,
+            "GET",
+            "/v1/deposit-address?asset=BTC&network=bitcoin-regtest",
+            &Value::Null,
+        )
+        .await;
+    assert_eq!((status, answer["state"].as_str()), (200, Some("ready")));
+}
+
+#[tokio::test]
+async fn address_waiting_for_archive_is_rechecked_after_checkpoint_stales() {
+    Box::pin(tokio::time::timeout(Duration::from_mins(1), async {
+        let p = parts().await;
+        let mut writer = custody_address_writer(&p).await;
+        writer
+            .request_address(A, "BTC/bitcoin-regtest")
+            .expect("ask");
+        writer
+            .address(
+                A,
+                "BTC/bitcoin-regtest",
+                "bcrt1qdepositaddressforaccountaaaaaaaaaa".to_owned(),
+                now_micros(),
+            )
+            .await
+            .expect("address");
+        let record = writer
+            .records()
+            .await
+            .expect("records")
+            .last()
+            .expect("record")
+            .clone();
+        archive_all(&mut writer).await;
+        writer
+            .handle(Request::OpenAccount(B), now_micros(), None)
+            .await
+            .expect("another account");
+        p.cut.cut();
+        let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+        let s = Box::pin(serve_writer(p, Arc::clone(&clock), config(), writer)).await;
+        s.app
+            .configure_backup("backup".to_owned())
+            .await
+            .expect("configuration");
+        assert!(
+            s.app
+                .verified_run(fbx_api::BackupPosition {
+                    bucket: "backup".to_owned(),
+                    checkpoint: Checkpoint::new(record.position, record.hash().expect("hash")),
+                    verified_at: clock.now()
+                })
+                .await
+                .expect("submission")
+        );
+        let key = s.key(A, Scope::Read, &[]).await;
+        let answer = s.signed(
+            &key,
+            1,
+            "GET",
+            "/v1/deposit-address?asset=BTC&network=bitcoin-regtest",
+            &Value::Null,
+        );
+        tokio::pin!(answer);
+        let waiting = async {
+            loop {
+                if s.app
+                    .pending_deposit_answers()
+                    .await
+                    .expect("pending replies")
+                    > 0
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            result = &mut answer => panic!("answer escaped the archive wait: {result:?}"),
+            () = waiting => {}
+        }
+        clock.set_now(UtcMicros::new(
+            clock.now().get().checked_add(300_000_001).expect("time"),
+        ));
+        s.parts.cut.mend();
+        let (status, answer) =
+            tokio::time::timeout(Duration::from_secs(20), ticking(&clock, &mut answer))
+                .await
+                .expect("the archive retry releases the answer");
+        assert_eq!((status, answer["state"].as_str()), (200, Some("pending")));
+    }))
+    .await
+    .expect("the test completes within its bound");
+}
+
+#[tokio::test]
+async fn restored_deposit_address_stays_pending_until_verified() {
+    let p = parts().await;
+    let mut writer = custody_address_writer(&p).await;
+    writer
+        .request_address(A, "BTC/bitcoin-regtest")
+        .expect("ask");
+    writer
+        .address(
+            A,
+            "BTC/bitcoin-regtest",
+            "bcrt1qdepositaddressforaccountaaaaaaaaaa".to_owned(),
+            now_micros(),
+        )
+        .await
+        .expect("address");
+    let record = writer
+        .records()
+        .await
+        .expect("records")
+        .last()
+        .expect("record")
+        .clone();
+    archive_all(&mut writer).await;
+    writer.snapshot(now_micros()).await.expect("snapshot");
+    archive_all(&mut writer).await;
+    drop(writer);
+    wait_for_lease().await;
+    let db = JournalDb::connect(&p.journal_url, "restored", p.lease)
+        .await
+        .expect("lease");
+    let writer = Writer::start(db, p.store.clone(), G1, now_micros(), TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("restore");
+    let clock = Arc::new(SystemClock::with_health(HEALTHY));
+    let s = Box::pin(serve_writer(p, Arc::clone(&clock), config(), writer)).await;
+    let key = s.key(A, Scope::Read, &[]).await;
+    let target = "/v1/deposit-address?asset=BTC&network=bitcoin-regtest";
+    let (_, pending) = s.signed(&key, 1, "GET", target, &Value::Null).await;
+    assert_eq!(pending["state"], "pending");
+    s.app
+        .configure_backup("backup".to_owned())
+        .await
+        .expect("configuration");
+    assert!(
+        s.app
+            .verified_run(fbx_api::BackupPosition {
+                bucket: "backup".to_owned(),
+                checkpoint: Checkpoint::new(record.position, record.hash().expect("hash")),
+                verified_at: clock.now()
+            })
+            .await
+            .expect("submission")
+    );
+    let (_, ready) = s.signed(&key, 2, "GET", target, &Value::Null).await;
+    assert_eq!(ready["state"], "ready");
+}
+
+#[tokio::test]
+async fn recovered_deposit_address_stays_pending_until_new_generation_is_verified() {
+    let p = parts().await;
+    let mut writer = custody_address_writer(&p).await;
+    writer
+        .request_address(A, "BTC/bitcoin-regtest")
+        .expect("ask");
+    writer
+        .address(
+            A,
+            "BTC/bitcoin-regtest",
+            "bcrt1qdepositaddressforaccountaaaaaaaaaa".to_owned(),
+            now_micros(),
+        )
+        .await
+        .expect("address");
+    archive_all(&mut writer).await;
+    let parent_record = writer
+        .records()
+        .await
+        .expect("records")
+        .last()
+        .expect("record")
+        .clone();
+    let parent = Checkpoint::new(parent_record.position, parent_record.hash().expect("hash"));
+    drop(writer);
+    wait_for_lease().await;
+    let mut db = JournalDb::connect(&p.journal_url, "recovery", p.lease)
+        .await
+        .expect("lease");
+    let generation = Generation::new(0x7a2c_4f3b_0c9e_5a8f_1b2c_3d4e_5f60_7182);
+    let (_, recovery) = Chain::recover(
+        generation,
+        parent,
+        RecordFormat::Two,
+        Vec::new(),
+        now_micros(),
+    )
+    .expect("recovery");
+    let checkpoint = Checkpoint::new(recovery.position, recovery.hash().expect("hash"));
+    db.append(&[recovery]).await.expect("append");
+    drop(db);
+    wait_for_lease().await;
+    let db = JournalDb::connect(&p.journal_url, "restored", p.lease)
+        .await
+        .expect("lease");
+    let mut writer = Writer::start(db, p.store.clone(), G1, now_micros(), TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("recovery");
+    archive_all(&mut writer).await;
+    let clock = Arc::new(SystemClock::with_health(HEALTHY));
+    let s = Box::pin(serve_writer(p, Arc::clone(&clock), config(), writer)).await;
+    let key = s.key(A, Scope::Read, &[]).await;
+    let target = "/v1/deposit-address?asset=BTC&network=bitcoin-regtest";
+    let (_, pending) = s.signed(&key, 1, "GET", target, &Value::Null).await;
+    assert_eq!(pending["state"], "pending");
+    s.app
+        .configure_backup("backup".to_owned())
+        .await
+        .expect("configuration");
+    assert!(
+        !s.app
+            .verified_run(fbx_api::BackupPosition {
+                bucket: "backup".to_owned(),
+                checkpoint: Checkpoint::new(
+                    fbx_journal::Position::new(generation, parent.position.seq()),
+                    parent.hash
+                ),
+                verified_at: clock.now(),
+            })
+            .await
+            .expect("submission")
+    );
+    assert!(
+        s.app
+            .verified_run(fbx_api::BackupPosition {
+                bucket: "backup".to_owned(),
+                checkpoint,
+                verified_at: clock.now()
+            })
+            .await
+            .expect("submission")
+    );
+    let (_, ready) = s.signed(&key, 2, "GET", target, &Value::Null).await;
+    assert_eq!(ready["state"], "ready");
+}
+
+#[tokio::test]
+async fn deposit_address_fails_closed_when_time_is_stale_future_or_untrusted() {
+    let p = parts().await;
+    let mut writer = custody_address_writer(&p).await;
+    writer
+        .request_address(A, "BTC/bitcoin-regtest")
+        .expect("ask");
+    writer
+        .address(
+            A,
+            "BTC/bitcoin-regtest",
+            "bcrt1qdepositaddressforaccountaaaaaaaaaa".to_owned(),
+            now_micros(),
+        )
+        .await
+        .expect("address");
+    let record = writer
+        .records()
+        .await
+        .expect("records")
+        .last()
+        .expect("record")
+        .clone();
+    archive_all(&mut writer).await;
+    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+    let s = Box::pin(serve_writer(p, Arc::clone(&clock), config(), writer)).await;
+    let key = s.key(A, Scope::Read, &[]).await;
+    let target = "/v1/deposit-address?asset=BTC&network=bitcoin-regtest";
+    let (_, pending) = s.signed(&key, 1, "GET", target, &Value::Null).await;
+    assert_eq!(pending["state"], "pending");
+    s.app
+        .configure_backup("backup".to_owned())
+        .await
+        .expect("configuration");
+    let now = clock.now();
+    assert!(
+        s.app
+            .verified_run(fbx_api::BackupPosition {
+                bucket: "backup".to_owned(),
+                checkpoint: Checkpoint::new(record.position, record.hash().expect("hash")),
+                verified_at: now
+            })
+            .await
+            .expect("submission")
+    );
+    clock.set_now(UtcMicros::new(now.get().checked_sub(1).expect("time")));
+    let (_, future) = s.signed(&key, 2, "GET", target, &Value::Null).await;
+    assert_eq!(future["state"], "pending");
+    clock.set_now(UtcMicros::new(
+        now.get().checked_add(300_000_001).expect("time"),
+    ));
+    let (_, stale) = s.signed(&key, 3, "GET", target, &Value::Null).await;
+    assert_eq!(stale["state"], "pending");
+    clock.set_now(now);
+    clock.set_health(ClockHealth {
+        synced: false,
+        ..HEALTHY
+    });
+    let (_, untrusted) = s.signed(&key, 4, "GET", target, &Value::Null).await;
+    assert_eq!(untrusted["state"], "pending");
+}
+
+#[tokio::test]
+async fn deposit_address_reports_records_during_archive_outage() {
+    Box::pin(tokio::time::timeout(Duration::from_mins(1), async {
+        let p = parts().await;
+        let mut writer = custody_address_writer(&p).await;
+        archive_all(&mut writer).await;
+        writer
+            .handle(Request::OpenAccount(B), now_micros(), None)
+            .await
+            .expect("another account");
+        p.cut.cut();
+        let s = Box::pin(serve_writer(
+            p,
+            Arc::new(SystemClock::with_health(HEALTHY)),
+            config(),
+            writer,
+        ))
+        .await;
+        let key = s.key(A, Scope::Read, &[]).await;
+        let (status, answer) = until("a deposit address during a records outage", || async {
+            let result = s
+                .call(
+                    &key,
+                    "GET",
+                    "/v1/deposit-address?asset=BTC&network=bitcoin-regtest",
+                    Value::Null,
+                )
+                .await;
+            (result.0 == 503).then_some(result)
+        })
+        .await;
+        assert_eq!((status, answer["code"].as_str()), (503, Some("records")));
+    }))
+    .await
+    .expect("the test completes within its bound");
+}
+
+#[tokio::test]
+async fn verifier_submissions_are_checked_against_the_journal_and_keep_the_latest() {
+    let p = parts().await;
+    let mut writer = custody_address_writer(&p).await;
+    let earlier = writer
+        .records()
+        .await
+        .expect("records")
+        .last()
+        .expect("record")
+        .clone();
+    writer
+        .request_address(A, "BTC/bitcoin-regtest")
+        .expect("ask");
+    writer
+        .address(
+            A,
+            "BTC/bitcoin-regtest",
+            "bcrt1qdepositaddressforaccountaaaaaaaaaa".to_owned(),
+            now_micros(),
+        )
+        .await
+        .expect("address");
+    let latest = writer
+        .records()
+        .await
+        .expect("records")
+        .last()
+        .expect("record")
+        .clone();
+    archive_all(&mut writer).await;
+    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+    let s = Box::pin(serve_writer(p, Arc::clone(&clock), config(), writer)).await;
+    s.app
+        .configure_backup("backup".to_owned())
+        .await
+        .expect("configuration");
+    let now = clock.now();
+    let valid = fbx_api::BackupPosition {
+        bucket: "backup".to_owned(),
+        checkpoint: Checkpoint::new(latest.position, latest.hash().expect("hash")),
+        verified_at: now,
+    };
+    assert!(s.app.verified_run(valid.clone()).await.expect("submit"));
+    let wrong_bucket = fbx_api::BackupPosition {
+        bucket: "other".to_owned(),
+        ..valid.clone()
+    };
+    let wrong_generation = fbx_api::BackupPosition {
+        checkpoint: Checkpoint::new(
+            fbx_journal::Position::new(Generation::new(99), latest.position.seq()),
+            valid.checkpoint.hash,
+        ),
+        ..valid.clone()
+    };
+    let wrong_hash = fbx_api::BackupPosition {
+        checkpoint: Checkpoint::new(latest.position, fbx_journal::RecordHash::ZERO),
+        ..valid.clone()
+    };
+    let behind = fbx_api::BackupPosition {
+        checkpoint: Checkpoint::new(earlier.position, earlier.hash().expect("hash")),
+        ..valid.clone()
+    };
+    let future = fbx_api::BackupPosition {
+        verified_at: UtcMicros::new(now.get().checked_add(1).expect("time")),
+        ..valid
+    };
+    for candidate in [wrong_bucket, wrong_generation, wrong_hash, behind, future] {
+        assert!(!s.app.verified_run(candidate).await.expect("submit"));
+    }
+    let key = s.key(A, Scope::Read, &[]).await;
+    let (status, answer) = s
+        .signed(
+            &key,
+            1,
+            "GET",
+            "/v1/deposit-address?asset=BTC&network=bitcoin-regtest",
+            &Value::Null,
+        )
+        .await;
+    assert_eq!((status, answer["state"].as_str()), (200, Some("ready")));
+}
