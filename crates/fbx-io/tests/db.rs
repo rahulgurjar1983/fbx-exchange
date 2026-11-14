@@ -1715,3 +1715,103 @@ async fn the_database_refuses_every_format_2_kind_in_a_format_1_generation() {
         3
     );
 }
+
+const PILOT_KINDS: [&str; 10] = [
+    "pilot_account_enrolled",
+    "owner_wallet_added",
+    "owner_wallet_removed",
+    "owner_wallet_confirmed",
+    "attempt_authorized",
+    "attempt_resolved",
+    "rail_paused",
+    "rail_resumed",
+    "rail_closing",
+    "funding_stop",
+];
+
+fn pilot_lines() -> Vec<serde_json::Value> {
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../fbx-journal/tests/record_lines_mainnet.json"
+    ))
+    .expect("mainnet fixture");
+    let lines: Vec<serde_json::Value> = fixture["journals"]
+        .as_array()
+        .expect("journals")
+        .iter()
+        .flat_map(|journal| journal["lines"].as_array().expect("lines"))
+        .map(|line| serde_json::from_str(line["line"].as_str().expect("line")).expect("record"))
+        .collect();
+    PILOT_KINDS
+        .iter()
+        .map(|kind| {
+            lines
+                .iter()
+                .find(|line| line["kind"] == *kind)
+                .unwrap_or_else(|| panic!("missing {kind}"))
+                .clone()
+        })
+        .collect()
+}
+
+fn pilot_line(mut value: serde_json::Value, tail: fbx_journal::Checkpoint, fmt: u8) -> String {
+    value["fmt"] = json!(fmt);
+    value["gen"] = json!(format!("{:032x}", tail.position.generation().get()));
+    value["seq"] = json!(tail.position.seq().checked_add(1).expect("next sequence"));
+    value["prev"] = json!(tail.hash.to_string());
+    value.to_string()
+}
+
+#[tokio::test]
+async fn database_accepts_pilot_kinds_in_format_two() {
+    let db = fresh().await;
+    let mut w = writer(&db, "pilot", Duration::from_secs(30)).await;
+    let (_, launch) = Chain::launch_format_2(G1, UtcMicros::new(T0), 2, custody()).expect("launch");
+    w.append(&[launch]).await.expect("format-2 launch");
+    let raw = connect(&db.writer_url).await;
+    for value in pilot_lines() {
+        let kind = value["kind"].as_str().expect("kind").to_owned();
+        let tail = w.tail().await.expect("tail").expect("a tail");
+        let line = pilot_line(value, tail, 2);
+        raw.execute("SELECT fbx_append($1, $2)", &[&w.epoch(), &vec![line]])
+            .await
+            .unwrap_or_else(|e| panic!("{kind}: {e}"));
+    }
+    assert_eq!(
+        w.tail()
+            .await
+            .expect("tail")
+            .expect("a tail")
+            .position
+            .seq(),
+        11
+    );
+}
+
+#[tokio::test]
+async fn database_refuses_pilot_kinds_in_format_one() {
+    let db = fresh().await;
+    let mut w = writer(&db, "pilot", Duration::from_secs(30)).await;
+    w.append(&records(3)).await.expect("format-1 records");
+    let tail = w.tail().await.expect("tail").expect("a tail");
+    let raw = connect(&db.writer_url).await;
+    for value in pilot_lines() {
+        let kind = value["kind"].as_str().expect("kind").to_owned();
+        let line = pilot_line(value, tail, 1);
+        let err = raw
+            .execute("SELECT fbx_append($1, $2)", &[&w.epoch(), &vec![line]])
+            .await
+            .expect_err(&kind);
+        assert_eq!(
+            err.code().map(tokio_postgres::error::SqlState::code),
+            Some("FB003"),
+            "{kind}: {err}"
+        );
+        assert!(
+            err.as_db_error().is_some_and(|e| e
+                .message()
+                .contains(&format!("a {kind} record is a format-2 kind"))),
+            "{kind}: {err}"
+        );
+    }
+    assert_eq!(w.tail().await.expect("tail").expect("a tail"), tail);
+}
