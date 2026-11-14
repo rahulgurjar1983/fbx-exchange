@@ -12,15 +12,17 @@ use aws_sdk_s3::types::{
     ObjectLockRule,
 };
 use ed25519_dalek::{Signer, SigningKey};
-use fbx_api::http::{App, AppConfig, CsrfKeys, SessionConfig, TrustedHop};
+use fbx_api::http::{App, AppConfig, CsrfKeys, SessionConfig, Startup, TrustedHop};
 use fbx_api::keys::{Fence, FenceHook, FencePoint, Keys, MasterKey, Scope};
 use fbx_api::signing::{hex, sign};
-use fbx_api::{Clock, ClockHealth, FixedFeed, ManualClock, Quote, ServiceConfig, SystemClock};
+use fbx_api::{
+    BackupSource, Clock, ClockHealth, FixedFeed, ManualClock, Quote, ServiceConfig, SystemClock,
+};
 use fbx_core::{AccountId, Price};
 use fbx_io::{JournalDb, SegmentStore, install};
 use fbx_journal::{
     Body, Chain, Checkpoint, Custody, CustodyEvent, Generation, Limits, MarketLimits, OperatorKey,
-    OperatorSignature, Record, RecordFormat, Segment, SegmentKey, Stop, UtcMicros, walk,
+    OperatorSignature, Position, Record, RecordFormat, Segment, SegmentKey, Stop, UtcMicros, walk,
 };
 use fbx_server::{Request, Writer};
 use fbx_test_db::Dropped;
@@ -436,6 +438,23 @@ async fn serve_writer<C: Clock + Send + Sync + 'static>(
     config: AppConfig,
     writer: Writer,
 ) -> Server {
+    Box::pin(serve_writer_with(
+        p,
+        clock,
+        config,
+        writer,
+        BackupSource::None,
+    ))
+    .await
+}
+
+async fn serve_writer_with<C: Clock + Send + Sync + 'static>(
+    p: Parts,
+    clock: Arc<C>,
+    config: AppConfig,
+    writer: Writer,
+    backup: BackupSource,
+) -> Server {
     let start = now_micros();
     let fence_generation = writer.head().generation().get();
     let generation = format!("{:032x}", writer.head().generation().get());
@@ -454,9 +473,12 @@ async fn serve_writer<C: Clock + Send + Sync + 'static>(
         ServiceConfig {
             seal_interval: Duration::from_hours(1),
         },
-        fenced_keys(&p, fence_generation).await,
-        connect(&p.api_journal_url).await,
-        config,
+        Startup {
+            keys: fenced_keys(&p, fence_generation).await,
+            journal: connect(&p.api_journal_url).await,
+            config,
+            backup,
+        },
     )
     .await
     .expect("the app starts");
@@ -1742,12 +1764,15 @@ async fn markets_states_the_acknowledged_position_before_the_first_step() {
         ServiceConfig {
             seal_interval: Duration::from_hours(1),
         },
-        Keys::new(
-            connect(&p.identity_admin).await,
-            MasterKey::from_bytes([9; 32]),
-        ),
-        connect(&p.journal_url).await,
-        config(),
+        Startup {
+            keys: Keys::new(
+                connect(&p.identity_admin).await,
+                MasterKey::from_bytes([9; 32]),
+            ),
+            journal: connect(&p.journal_url).await,
+            config: config(),
+            backup: BackupSource::None,
+        },
     )
     .await
     .expect("the app starts");
@@ -5863,6 +5888,77 @@ async fn deposit_address_is_pending_until_its_record_is_verified() {
 }
 
 #[tokio::test]
+async fn deposit_address_uses_the_configured_backup_position_from_start() {
+    let p = parts().await;
+    let mut writer = custody_address_writer(&p).await;
+    let before = writer
+        .records()
+        .await
+        .expect("records")
+        .last()
+        .expect("record")
+        .clone();
+    writer
+        .request_address(A, "BTC/bitcoin-regtest")
+        .expect("ask");
+    writer
+        .address(
+            A,
+            "BTC/bitcoin-regtest",
+            "bcrt1qdepositaddressforaccountaaaaaaaaaa".to_owned(),
+            now_micros(),
+        )
+        .await
+        .expect("address");
+    let address = writer
+        .records()
+        .await
+        .expect("records")
+        .last()
+        .expect("record")
+        .clone();
+    archive_all(&mut writer).await;
+    let clock = Arc::new(SystemClock::with_health(HEALTHY));
+    let s = Box::pin(serve_writer_with(
+        p,
+        Arc::clone(&clock),
+        config(),
+        writer,
+        BackupSource::Verifier("backup".to_owned()),
+    ))
+    .await;
+    let key = s.key(A, Scope::Read, &[]).await;
+    let target = "/v1/deposit-address?asset=BTC&network=bitcoin-regtest";
+    let checkpoint = |r: &Record| fbx_api::BackupPosition {
+        bucket: "backup".to_owned(),
+        checkpoint: Checkpoint::new(r.position, r.hash().expect("hash")),
+        verified_at: clock.now(),
+    };
+    assert!(
+        s.app
+            .verified_run(checkpoint(&before))
+            .await
+            .expect("submission")
+    );
+    let (_, answer) = s.signed(&key, 1, "GET", target, &Value::Null).await;
+    assert_eq!(answer["state"], "pending");
+    assert!(
+        s.app
+            .verified_run(checkpoint(&address))
+            .await
+            .expect("submission")
+    );
+    let (_, answer) = s.signed(&key, 2, "GET", target, &Value::Null).await;
+    assert_eq!(
+        (answer["state"].as_str(), answer["address"].as_str()),
+        (
+            Some("ready"),
+            Some("bcrt1qdepositaddressforaccountaaaaaaaaaa")
+        )
+    );
+}
+
+#[tokio::test]
 async fn primary_backup_uses_the_archived_checkpoint() {
     let p = parts().await;
     let mut writer = custody_address_writer(&p).await;
@@ -6465,7 +6561,7 @@ async fn recovery_wait_fixture(survives: bool) -> (Parts, Writer, Record, Checkp
 async fn recover_waiting_journal(
     s: &Server,
     parent: Checkpoint,
-    waiting_head: fbx_journal::Position,
+    archived: bool,
 ) -> (Writer, Checkpoint) {
     let admin = connect(&s.parts.journal_admin).await;
     admin
@@ -6518,21 +6614,102 @@ async fn recover_waiting_journal(
     )
     .await
     .expect("recovered writer");
-    let mut id = 10_u128;
-    while replacement.head().seq() < waiting_head.seq() {
-        replacement
-            .handle(Request::OpenAccount(AccountId::new(id)), now_micros(), None)
-            .await
-            .expect("padding account");
-        id = id.checked_add(1).expect("account id");
+    if archived {
+        archive_all(&mut replacement).await;
     }
-    archive_all(&mut replacement).await;
-    let checkpoint = replacement.acknowledged().expect("archived recovery");
-    assert!(checkpoint.position.seq() >= waiting_head.seq());
+    let checkpoint = replacement.acknowledged().expect("acknowledged recovery");
     (replacement, checkpoint)
 }
 
-async fn recovery_wait_binding_case(primary: bool, survives: bool) {
+#[derive(Clone, Copy)]
+enum Bind {
+    Survives,
+    Discarded,
+    Fresh,
+}
+
+struct RecoveryWait {
+    primary: bool,
+    archived: bool,
+    bind: Bind,
+}
+
+impl RecoveryWait {
+    const fn ordinary(primary: bool, survives: bool) -> Self {
+        Self {
+            primary,
+            archived: true,
+            bind: if survives {
+                Bind::Survives
+            } else {
+                Bind::Discarded
+            },
+        }
+    }
+}
+
+async fn recovered_writer(
+    s: &Server,
+    parent: Checkpoint,
+    waiting_head: Position,
+    archived: bool,
+    bind: Bind,
+) -> (Writer, Checkpoint) {
+    let (mut replacement, checkpoint) = recover_waiting_journal(s, parent, archived).await;
+    assert_eq!(
+        replacement
+            .deposit_address(A, "BTC/bitcoin-regtest")
+            .is_some(),
+        matches!(bind, Bind::Survives)
+    );
+    if matches!(bind, Bind::Survives) {
+        assert!(checkpoint.position.seq() <= waiting_head.seq());
+    } else {
+        assert!(
+            checkpoint.position.seq() < waiting_head.seq(),
+            "the recovered chain is shorter than the wait's head"
+        );
+    }
+    if matches!(bind, Bind::Fresh) {
+        write_fresh_binding(&mut replacement, checkpoint).await;
+    }
+    (replacement, checkpoint)
+}
+
+async fn write_fresh_binding(replacement: &mut Writer, checkpoint: Checkpoint) {
+    replacement
+        .request_address(A, "BTC/bitcoin-regtest")
+        .expect("fresh ask");
+    let position = replacement
+        .address(
+            A,
+            "BTC/bitcoin-regtest",
+            "bcrt1qfreshaddressforaccountaaaaaaaaaaaa".to_owned(),
+            now_micros(),
+        )
+        .await
+        .expect("fresh address");
+    assert!(
+        checkpoint.position.seq() < position.seq(),
+        "the fresh binding is outside the acknowledged checkpoint"
+    );
+    assert_eq!(
+        replacement
+            .deposit_address(A, "BTC/bitcoin-regtest")
+            .map(|(address, _)| address)
+            .as_deref(),
+        Some("bcrt1qfreshaddressforaccountaaaaaaaaaaaa")
+    );
+}
+
+async fn recovery_wait_binding_case(wait: RecoveryWait) {
+    let RecoveryWait {
+        primary,
+        archived,
+        bind,
+    } = wait;
+    let survives = matches!(bind, Bind::Survives);
+    let fresh = matches!(bind, Bind::Fresh);
     let mut standby_parts = parts().await;
     standby_parts.lease = Duration::from_secs(30);
     let standby = custody_address_writer(&standby_parts).await;
@@ -6585,13 +6762,8 @@ async fn recovery_wait_binding_case(primary: bool, survives: bool) {
         .replace_writer_for_test(standby)
         .await
         .expect("release old writer");
-    let (replacement, checkpoint) = recover_waiting_journal(&s, parent, waiting_head).await;
-    assert_eq!(
-        replacement
-            .deposit_address(A, "BTC/bitcoin-regtest")
-            .is_some(),
-        survives
-    );
+    let (replacement, checkpoint) =
+        recovered_writer(&s, parent, waiting_head, archived, bind).await;
     s.app
         .replace_writer_for_test(replacement)
         .await
@@ -6612,10 +6784,17 @@ async fn recovery_wait_binding_case(primary: bool, survives: bool) {
     let (status, body) = tokio::time::timeout(Duration::from_secs(20), &mut answer)
         .await
         .expect("answer");
+    let ready = survives && archived;
     assert_eq!(status, 200, "{body}");
-    assert_eq!(body["state"], if survives { "ready" } else { "pending" });
-    if survives {
+    assert_eq!(body["state"], if ready { "ready" } else { "pending" });
+    if ready {
         assert_eq!(body["address"], "bcrt1qdepositaddressforaccountaaaaaaaaaa");
+    }
+    if fresh {
+        assert!(
+            body.get("address").is_none(),
+            "an unacknowledged binding is not shown: {body}"
+        );
     }
     drop(standby_parts);
 }
@@ -6624,7 +6803,7 @@ async fn recovery_wait_binding_case(primary: bool, survives: bool) {
 async fn primary_waiting_address_discarded_by_same_journal_recovery_is_pending() {
     Box::pin(tokio::time::timeout(
         Duration::from_mins(1),
-        recovery_wait_binding_case(true, false),
+        recovery_wait_binding_case(RecoveryWait::ordinary(true, false)),
     ))
     .await
     .expect("test completes");
@@ -6634,7 +6813,7 @@ async fn primary_waiting_address_discarded_by_same_journal_recovery_is_pending()
 async fn verifier_waiting_address_discarded_by_same_journal_recovery_is_pending() {
     Box::pin(tokio::time::timeout(
         Duration::from_mins(1),
-        recovery_wait_binding_case(false, false),
+        recovery_wait_binding_case(RecoveryWait::ordinary(false, false)),
     ))
     .await
     .expect("test completes");
@@ -6644,7 +6823,7 @@ async fn verifier_waiting_address_discarded_by_same_journal_recovery_is_pending(
 async fn primary_waiting_address_surviving_same_journal_recovery_is_ready() {
     Box::pin(tokio::time::timeout(
         Duration::from_mins(1),
-        recovery_wait_binding_case(true, true),
+        recovery_wait_binding_case(RecoveryWait::ordinary(true, true)),
     ))
     .await
     .expect("test completes");
@@ -6654,7 +6833,35 @@ async fn primary_waiting_address_surviving_same_journal_recovery_is_ready() {
 async fn verifier_waiting_address_surviving_same_journal_recovery_is_ready() {
     Box::pin(tokio::time::timeout(
         Duration::from_mins(1),
-        recovery_wait_binding_case(false, true),
+        recovery_wait_binding_case(RecoveryWait::ordinary(false, true)),
+    ))
+    .await
+    .expect("test completes");
+}
+
+#[tokio::test]
+async fn primary_waiting_address_with_a_fresh_binding_after_same_journal_recovery_is_pending() {
+    Box::pin(tokio::time::timeout(
+        Duration::from_mins(1),
+        recovery_wait_binding_case(RecoveryWait {
+            primary: true,
+            archived: true,
+            bind: Bind::Fresh,
+        }),
+    ))
+    .await
+    .expect("test completes");
+}
+
+#[tokio::test]
+async fn primary_waiting_address_with_an_unarchived_same_journal_recovery_is_pending() {
+    Box::pin(tokio::time::timeout(
+        Duration::from_mins(1),
+        recovery_wait_binding_case(RecoveryWait {
+            primary: true,
+            archived: false,
+            bind: Bind::Survives,
+        }),
     ))
     .await
     .expect("test completes");

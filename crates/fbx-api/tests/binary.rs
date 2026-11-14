@@ -272,6 +272,7 @@ async fn exchange_on(
         ("FBX_ENVIRONMENT", "certification".to_owned()),
         ("FBX_LISTEN", addr.to_string()),
         ("FBX_SEAL_INTERVAL_MS", "1000".to_owned()),
+        ("FBX_BACKUP_POSITION", "primary".to_owned()),
         ("FBX_FEED_URL", feed_url),
         ("FBX_FEED_CA", path(&ca)),
         ("FBX_CHRONYC", path(&chronyc)),
@@ -487,6 +488,19 @@ async fn the_binary_seals_on_its_clock_with_coinbase_as_the_reference() {
         )),
         "nothing skipped for the clock or records on a synced clock"
     );
+}
+
+#[tokio::test]
+async fn the_deployed_settings_with_primary_backup_serve_markets() {
+    let mut x = exchange(SYNCED).await;
+    assert!(
+        x.settings
+            .iter()
+            .any(|(name, value)| name.as_str() == "FBX_BACKUP_POSITION"
+                && value.as_str() == "primary"),
+        "the deployed settings name the primary backup position"
+    );
+    x.serving().await;
 }
 
 #[tokio::test]
@@ -750,6 +764,49 @@ async fn a_setting_that_cannot_work_is_refused_at_start() {
             .await
             .expect("stderr reads");
         assert!(stderr.contains(name), "{name}: {stderr}");
+    }
+}
+
+#[tokio::test]
+async fn bad_backup_settings_are_refused_before_the_lease() {
+    for (overrides, named) in [
+        (
+            &[("FBX_BACKUP_POSITION", "nonsense")][..],
+            "FBX_BACKUP_POSITION",
+        ),
+        (
+            &[("FBX_BACKUP_POSITION", "verifier")][..],
+            "FBX_BACKUP_BUCKET",
+        ),
+    ] {
+        let mut x = exchange_with(SYNCED, overrides).await;
+        let exit = tokio::time::timeout(Duration::from_secs(10), x.child.wait())
+            .await
+            .expect("it exits")
+            .expect("an exit status");
+        assert!(!exit.success(), "{named}");
+        let mut stderr = String::new();
+        x.child
+            .stderr
+            .take()
+            .expect("stderr")
+            .read_to_string(&mut stderr)
+            .await
+            .expect("stderr reads");
+        assert!(stderr.contains(named), "{named}: {stderr}");
+        let base = env("FBX_TEST_DATABASE_URL");
+        let (prefix, _) = base.rsplit_once('/').expect("a URL with a database");
+        let (_, name) = x
+            .journal_url
+            .rsplit_once('/')
+            .expect("a URL with a database");
+        let epoch: i64 = connect(&format!("{prefix}/{name}"))
+            .await
+            .query_one("SELECT epoch FROM public.lease WHERE id = 1", &[])
+            .await
+            .expect("the lease row")
+            .get(0);
+        assert_eq!(epoch, 0, "{named}: no lease is taken");
     }
 }
 
