@@ -1,7 +1,9 @@
 import base64
 import copy
 import datetime
+import contextlib
 import hashlib
+import io
 import json
 import subprocess
 import sys
@@ -1639,6 +1641,40 @@ def cross_rail_nonce_checks():
     return failures
 
 
+def snapshot_pilot_problems():
+    jl, _, _ = modules()
+    journal = jl.Journal("snapshot plant")
+    lines = json.loads(MAINNET.read_text())["journals"][0]["lines"]
+    with contextlib.redirect_stdout(io.StringIO()):
+        failed = jl.run(journal, lines)
+    if failed:
+        return ["mainnet replay failed before snapshot plants"]
+    state = json.loads((HERE / "snapshot_encoding_4_mainnet_state.json").read_text())
+    plants = {
+        "snapshot owner wallets match replay": lambda s: s["pilot"]["owner_wallets"][0][2].update(state="active"),
+        "snapshot enrolment matches replay": lambda s: s["pilot"]["enrolled"][0].__setitem__(1, "f1" * 16),
+        "snapshot rail flags match replay": lambda s: s["pilot"]["rail_flags"][0][1].update(paused=True),
+        "snapshot house records match replay": lambda s: s["pilot"]["house_records"][0][3].update(seq=7),
+        "snapshot authorizations match replay": lambda s: s["pilot"]["authorizations"][0][2].update(fence=1),
+        "snapshot fence matches replay": lambda s: s["pilot"].update(highest_fence=4),
+        "snapshot resolutions match replay": lambda s: s["custody"]["withdrawals"][1][1]["resolutions"][0].update(untouched=False),
+        "snapshot broadcasts match replay": lambda s: s["custody"]["withdrawals"][0][1]["newest_broadcast"][0].__setitem__(1, "unknown"),
+        "snapshot origins match replay": lambda s: s["custody"]["dispositions"][0][1].update(inventory_origin=False),
+    }
+    failures = []
+    baseline = jl.snapshot_pilot_checks(journal, state)
+    if not all(baseline.values()):
+        failures.append(f"snapshot baseline: {[k for k, v in baseline.items() if not v]}")
+    for expected, plant in plants.items():
+        changed = copy.deepcopy(state)
+        plant(changed)
+        checks = jl.snapshot_pilot_checks(journal, changed)
+        refused = {name for name, ok in checks.items() if not ok}
+        if refused != {expected}:
+            failures.append(f"snapshot plant {expected}: refused by {refused}")
+    return failures
+
+
 def main():
     doc = json.loads(LINES_FORMAT_2.read_text())
     upgrade = doc["journals"][0]["lines"]
@@ -1823,7 +1859,10 @@ def main():
     })
     fmt1 = json.loads(LINES.read_text())
     rejected = [i for i, item in enumerate(fmt1) if json.loads(item["line"])["kind"] == "order_rejected"][0]
-    fails = 0
+    problems = snapshot_pilot_problems()
+    for problem in problems:
+        print(f"FAIL {problem}")
+    fails = len(problems)
     for problem in ed25519_problems() + carried_account_problems() + amount_bound_problems() + gross_flow_problems() + codec_problems():
         fails += 1
         print(f"FAIL {problem}")
