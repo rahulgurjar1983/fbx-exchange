@@ -258,7 +258,11 @@ impl Book {
                 PilotKind::PilotAccountEnrolled { .. }
                 | PilotKind::OwnerWalletAdded { .. }
                 | PilotKind::OwnerWalletRemoved { .. }
-                | PilotKind::OwnerWalletConfirmed { .. },
+                | PilotKind::OwnerWalletConfirmed { .. }
+                | PilotKind::RailPaused { .. }
+                | PilotKind::RailResumed { .. }
+                | PilotKind::RailClosing { .. }
+                | PilotKind::FundingStop { .. },
             ) => None,
             PilotEvent::HouseAddress { base, .. } => match base.as_ref() {
                 CustodyEvent::HouseAddress { asset, .. } => Some(ledger_id(Ledger::House, *asset)),
@@ -270,8 +274,13 @@ impl Book {
             .ledgers
             .clone()
             .ok_or_else(|| WriterError::refused("pilot record before custody"))?;
-        let hash = next.pilot_hash()?;
-        next.consume_pilot_signature(&event, hash, tx.chain.head().position.generation())?;
+        if !matches!(
+            pilot.as_ref(),
+            PilotEvent::Kind(PilotKind::FundingStop { .. })
+        ) {
+            let hash = next.pilot_hash()?;
+            next.consume_pilot_signature(&event, hash, tx.chain.head().position.generation())?;
+        }
         let mut probe = Tx::new(tx.chain.clone(), tx.time);
         let at = probe
             .push(account, Body::Custody(event.clone()))
@@ -337,7 +346,6 @@ impl Book {
         rail: &str,
         address: &str,
     ) -> Result<Position, WriterError> {
-        self.require_pilot_state()?;
         if !self.engine.has_account(account) {
             return Err(WriterError::refused("no such account"));
         }
@@ -391,6 +399,20 @@ impl Book {
         Ok(position)
     }
 
+    /// Checks a credit's policy before it is written: no credit on a paused asset's rail, and
+    /// none on a paused or closing rail (spec 1m section 5).
+    fn credit_policy(&self, rail: &str, kind: Kind) -> Result<(), WriterError> {
+        if matches!(kind, Kind::Credited(..))
+            && rail_asset(rail).is_some_and(|a| self.custody().is_ok_and(|l| l.paused(a)))
+        {
+            return Err(WriterError::refused("a credit on a paused asset's rail"));
+        }
+        if let Kind::Credited(account, _) = kind {
+            self.custody()?.credit_gate(account, rail)?;
+        }
+        Ok(())
+    }
+
     /// Journals where a transfer on the rail went, with the balance it moves (record format 2,
     /// section 4, "Deposits"), or answers the first record of a repeat. A refusal changes
     /// nothing.
@@ -406,11 +428,7 @@ impl Book {
             Classified::Repeat(first) => return Ok(first),
             Classified::New(kind, occurrence) => (kind, occurrence),
         };
-        if matches!(kind, Kind::Credited(..))
-            && rail_asset(rail).is_some_and(|a| self.custody().is_ok_and(|l| l.paused(a)))
-        {
-            return Err(WriterError::refused("a credit on a paused asset's rail"));
-        }
+        self.credit_policy(rail, kind)?;
         let rail_id = rail.to_owned();
         let (account, event) = match kind {
             Kind::Credited(account, _) => (
@@ -1336,6 +1354,8 @@ impl Book {
         if let Some(first) = self.custody()?.credited_out_at(identity, occurrence) {
             return Ok(first);
         }
+        self.custody()?
+            .credit_out_gate(identity, occurrence, account)?;
         let (asset, amount) = self.custody()?.credit_out_check(identity, occurrence)?;
         if ledger_of(account).is_some() || !self.engine.has_account(account) {
             return Err(WriterError::refused(
@@ -1465,7 +1485,7 @@ impl Book {
         request: Request,
         reference: Option<Price>,
     ) -> Result<Answer, WriterError> {
-        if !matches!(&request, Request::OpenAccount(_)) {
+        if !matches!(&request, Request::OpenAccount(_) | Request::Place(_)) {
             self.require_pilot_state()?;
         }
         let seq = Seq::new(tx.next()?);
@@ -1591,6 +1611,15 @@ impl Book {
     ) -> Result<Answer, WriterError> {
         if let Some(first) = self.engine.remembered(place.account, place.client_id) {
             return Ok(first.clone());
+        }
+        if self.ledgers.as_ref().is_some_and(Ledgers::is_mainnet) {
+            let mut probe = self.engine.clone();
+            if matches!(
+                probe.place(place, seq, reference).reply,
+                Reply::Accepted { .. }
+            ) {
+                self.custody()?.order_accepted_check(place.account)?;
+            }
         }
         let before = self.funds([place.account]);
         let answer = self.engine.place(place, seq, reference);
