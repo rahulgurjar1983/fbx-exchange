@@ -253,6 +253,10 @@ fn custody_again(
 ) -> Result<(), WriterError> {
     let again = |e: WriterError| WriterError::replay(r.position, e);
     match event {
+        CustodyEvent::Pilot(_) => Err(WriterError::replay(
+            r.position,
+            "mainnet pilot replay is not implemented",
+        )),
         CustodyEvent::KeyCreated { .. }
         | CustodyEvent::KeyScopesChanged { .. }
         | CustodyEvent::KeyRevoked { .. } => key_again(book, tx, r, event),
@@ -319,26 +323,7 @@ fn custody_again(
             .remove(tx, identity, *occurrence)
             .map(|_| ())
             .map_err(again),
-        CustodyEvent::SuspenseCredited {
-            identity,
-            occurrence,
-            operator,
-            evidence,
-        } => {
-            let account = r.account.ok_or_else(|| {
-                WriterError::replay(r.position, "a suspense_credited of no account")
-            })?;
-            book.credit_out(
-                tx,
-                identity,
-                *occurrence,
-                account,
-                *operator,
-                evidence.clone(),
-            )
-            .map(|_| ())
-            .map_err(again)
-        }
+        CustodyEvent::SuspenseCredited { .. } => suspense_again(book, tx, r, event),
         CustodyEvent::WithdrawalRequested { .. }
         | CustodyEvent::WithdrawalCancelled { .. }
         | CustodyEvent::WithdrawalPrepared { .. }
@@ -351,6 +336,36 @@ fn custody_again(
         | CustodyEvent::WithdrawalFailed { .. }
         | CustodyEvent::WithdrawalFailureReversed { .. } => withdrawal_again(book, tx, r, event),
     }
+}
+
+fn suspense_again(
+    book: &mut Book,
+    tx: &mut Tx,
+    r: &Record,
+    event: &CustodyEvent,
+) -> Result<(), WriterError> {
+    let CustodyEvent::SuspenseCredited {
+        identity,
+        occurrence,
+        operator,
+        evidence,
+    } = event
+    else {
+        return Err(WriterError::replay(r.position, "not suspense_credited"));
+    };
+    let account = r
+        .account
+        .ok_or_else(|| WriterError::replay(r.position, "a suspense_credited of no account"))?;
+    book.credit_out(
+        tx,
+        identity,
+        *occurrence,
+        account,
+        *operator,
+        evidence.clone(),
+    )
+    .map(|_| ())
+    .map_err(|e| WriterError::replay(r.position, e))
 }
 
 fn key_again(

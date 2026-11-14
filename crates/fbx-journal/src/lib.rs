@@ -21,8 +21,9 @@ pub use custody::{
 };
 pub use custody_kinds::{
     AMOUNT_BOUND, AdjustReason, AttemptKind, Block, BroadcastResult, CustodyBalance, CustodyEvent,
-    Feed, FinalOut, Identity, Ledger, OperatorSignature, ProofAttempt, QuarantineReason,
-    RailHeight, Spender, SuspenseReason, canonical_ip_range, is_ledger, ledger_id, ledger_of,
+    Feed, FinalOut, Identity, InputsOrNonce, Ledger, OperatorSignature, Outpoint, PilotBlock,
+    PilotEvent, PilotKind, PilotSignature, ProofAttempt, QuarantineReason, RailHeight, Spender,
+    SuspenseReason, canonical_ip_range, is_ledger, ledger_id, ledger_of,
 };
 pub use error::{CommitError, JournalError};
 pub use hash::{Checkpoint, RecordHash};

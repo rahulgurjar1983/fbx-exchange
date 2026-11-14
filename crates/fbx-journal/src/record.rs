@@ -460,7 +460,7 @@ impl Body {
         }
     }
 
-    const fn kind(&self) -> &'static str {
+    fn kind(&self) -> &'static str {
         if let Some(kind) = kinds::kind(self) {
             return kind;
         }

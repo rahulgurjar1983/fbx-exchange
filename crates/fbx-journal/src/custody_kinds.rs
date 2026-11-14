@@ -1,3 +1,7 @@
+mod pilot;
+
+pub use pilot::{InputsOrNonce, Outpoint, PilotBlock, PilotEvent, PilotKind, PilotSignature};
+
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use fbx_core::AccountId;
 use fbx_core::engine::LOT_SATS;
@@ -117,6 +121,10 @@ pub enum SuspenseReason {
     /// A credit that would take the asset's net deposits past its cap in force (section 3, "Net
     /// deposits").
     OverLimit,
+    /// Origin is not all active inventory.
+    UnknownOrigin,
+    /// The rail is stopped.
+    RailStopped,
 }
 
 /// Why an arrived transfer of one of our assets is quarantined (section 3, "Quarantine").
@@ -219,6 +227,8 @@ pub fn is_ledger(account: AccountId) -> bool {
 /// What a custody record of record format 2 says (section 4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CustodyEvent {
+    /// A mainnet pilot record or amended body.
+    Pilot(Box<PilotEvent>),
     /// An account's deposit address on a rail. Key: (account, rail).
     DepositAddress {
         /// The rail.
@@ -530,8 +540,9 @@ pub enum CustodyEvent {
 }
 
 impl CustodyEvent {
-    pub(crate) const fn kind(&self) -> &'static str {
+    pub(crate) fn kind(&self) -> &'static str {
         match self {
+            Self::Pilot(event) => event.kind(),
             Self::DepositAddress { .. } => "deposit_address",
             Self::HouseAddress { .. } => "house_address",
             Self::HouseFunded { .. } => "house_funded",
@@ -566,6 +577,7 @@ impl CustodyEvent {
     #[must_use]
     pub fn rails(&self) -> Vec<&str> {
         match self {
+            Self::Pilot(event) => event.rails(),
             Self::DepositAddress { rail, .. }
             | Self::HouseAddress { rail, .. }
             | Self::HouseFunded { rail, .. }
@@ -627,6 +639,7 @@ impl CustodyEvent {
 
     pub(crate) fn to_value(&self) -> Result<Value, JournalError> {
         Ok(match self {
+            Self::Pilot(event) => event.value()?,
             Self::DepositAddress { rail, address } => json!({"address": address, "rail": rail}),
             Self::HouseAddress {
                 rail,
@@ -838,6 +851,20 @@ impl CustodyEvent {
     }
 
     pub(crate) fn from_value(kind: &str, value: &Value) -> Option<Result<Self, JournalError>> {
+        if let Some(event) = PilotEvent::parse(kind, value) {
+            return Some(event.map(|event| Self::Pilot(Box::new(event))));
+        }
+        if kind == "deposit_suspense"
+            && matches!(
+                value.get("reason").and_then(Value::as_str),
+                Some("unknown_origin" | "rail_stopped")
+            )
+        {
+            return Some(Err(JournalError::new(
+                "mainnet suspense requires origin",
+                kind,
+            )));
+        }
         let parse = match kind {
             "deposit_address" | "house_address" | "withdrawal_requested" => addressed,
             "house_funded"
@@ -868,6 +895,21 @@ impl CustodyEvent {
     /// Checks what section 4 holds of the record alone: grammars, ranges, orders and the
     /// account it concerns.
     pub(crate) fn check(&self, account: Option<AccountId>) -> Result<(), JournalError> {
+        if let Self::Pilot(event) = self {
+            return event.check(account);
+        }
+        if matches!(
+            self,
+            Self::DepositSuspense {
+                reason: SuspenseReason::UnknownOrigin | SuspenseReason::RailStopped,
+                ..
+            }
+        ) {
+            return Err(JournalError::new(
+                "mainnet suspense requires origin",
+                self.kind(),
+            ));
+        }
         self.check_account(account)?;
         for rail in self.rails() {
             check_rail(rail)?;
@@ -1646,6 +1688,8 @@ const fn suspense_name(r: SuspenseReason) -> &'static str {
         SuspenseReason::UnassignedAddress => "unassigned_address",
         SuspenseReason::WrongAsset => "wrong_asset",
         SuspenseReason::OverLimit => "over_limit",
+        SuspenseReason::UnknownOrigin => "unknown_origin",
+        SuspenseReason::RailStopped => "rail_stopped",
     }
 }
 
@@ -1887,6 +1931,8 @@ fn disposition(kind: &str, value: &Value) -> Result<CustodyEvent, JournalError> 
                     SuspenseReason::UnassignedAddress,
                     SuspenseReason::WrongAsset,
                     SuspenseReason::OverLimit,
+                    SuspenseReason::UnknownOrigin,
+                    SuspenseReason::RailStopped,
                 ],
                 suspense_name,
                 "unknown suspense reason",
