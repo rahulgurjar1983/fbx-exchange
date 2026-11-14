@@ -53,7 +53,11 @@ const HELD: &[&str] = &["BTC", "USDT"];
 const ASSET_IDS: &[&str] = &["BTC", "ETH", "TRX", "USDT"];
 const SCALES: &[i128] = &[8, 18, 6, 6];
 const USER_ASSETS: &[&str] = &["BTC", "USDT"];
+const MAINNET_RAILS: &[&str] = &["BTC/bitcoin", "ETH/ethereum", "USDT/ethereum"];
 const RAILS: &[&str] = &[
+    "BTC/bitcoin",
+    "ETH/ethereum",
+    "USDT/ethereum",
     "BTC/bitcoin-regtest",
     "BTC/bitcoin-testnet4",
     "ETH/ethereum-anvil",
@@ -1116,6 +1120,19 @@ fn rails(v: &Value) -> Enc {
         })?;
     }
     rising(v, |r| get(r, "rail").clone(), "rails")?;
+    let mainnet = |r: &Value| MAINNET_RAILS.contains(&text_str(get(r, "rail")));
+    need(
+        !list.iter().any(mainnet) || list.iter().all(mainnet),
+        || "rails: mainnet and test rails cannot be mixed".to_owned(),
+    )?;
+    for r in list {
+        if text_str(get(r, "rail")) == "USDT/ethereum" {
+            need(
+                text_str(get(r, "token")) == "0xdac17f958d2ee523a2206206994597c13d831ec7",
+                || "rails: USDT/ethereum token is not Tether's pinned contract".to_owned(),
+            )?;
+        }
+    }
     array(v, |r| {
         cmap(
             r,
@@ -1782,6 +1799,13 @@ pub(crate) fn key_text(entry: &Value, i: usize) -> &str {
 fn rails_consistent(state: &Value) -> Result<(), String> {
     let c = get(state, "custody");
     let rails_given = list(get(state, "rails"));
+    let is_mainnet = rails_given
+        .iter()
+        .any(|r| MAINNET_RAILS.contains(&text_str(get(r, "rail"))));
+    let has_pilot = matches!(state, Value::Map(map) if map.contains_key("pilot"));
+    need(has_pilot == is_mainnet, || {
+        "pilot: present exactly for mainnet rails".to_owned()
+    })?;
     for r in rails_given {
         let id = text_str(get(r, "rail"));
         need(number(get(r, "minimum")) == minimum(asset_of(id)), || {
