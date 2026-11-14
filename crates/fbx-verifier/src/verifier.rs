@@ -6,8 +6,8 @@ use aws_sdk_s3::primitives::DateTime;
 use aws_sdk_s3::types::ObjectLockMode;
 use fbx_budget::RECORD_RETENTION;
 use fbx_journal::{
-    Checkpoint as JournalCheckpoint, Generation, Position, RecordHash, Segment, SegmentKey,
-    Stop as JournalStop, UtcMicros, walk,
+    Body, Checkpoint as JournalCheckpoint, Generation, Position, Record, RecordHash, Segment,
+    SegmentKey, Stop as JournalStop, UtcMicros, walk,
 };
 
 use crate::checkpoint::{Checkpoint, SegmentEnd};
@@ -301,7 +301,7 @@ impl Verifier {
             return Step::Finish(Outcome::malformed("the page passed the pinned head"));
         }
         if last == head.position.seq() {
-            if page.next.is_some() {
+            if page.head.position.seq() == head.position.seq() && page.next.is_some() {
                 return Step::Finish(Outcome::malformed(
                     "a completed page still names a next segment",
                 ));
@@ -368,6 +368,9 @@ impl Verifier {
         if saved.bucket != self.backup.name || saved.generation != page.generation {
             return Binding::Restart;
         }
+        let Some(rails) = saved.rails.clone() else {
+            return Binding::Restart;
+        };
         let held = JournalCheckpoint::new(
             Position::new(saved.last.key.generation(), saved.last.last_seq),
             saved.last.hash,
@@ -445,6 +448,7 @@ impl Verifier {
             key: saved.last.key,
             bytes,
             end: held,
+            rails,
         })
     }
 
@@ -505,6 +509,9 @@ impl Verifier {
         {
             return SegmentCheck::Stopped(Stop::Mismatch(key));
         }
+        let Some(rails) = verified_rails(previous, &walked.records) else {
+            return SegmentCheck::Stopped(Stop::Mismatch(key));
+        };
         let Some(first) = walked.records.first() else {
             return SegmentCheck::Stopped(Stop::Mismatch(key));
         };
@@ -520,7 +527,15 @@ impl Verifier {
                 Err(failure) => return SegmentCheck::Failed(failure),
             }
         }
-        SegmentCheck::Verified((Previous { key, bytes, end }, found_launch))
+        SegmentCheck::Verified((
+            Previous {
+                key,
+                bytes,
+                end,
+                rails,
+            },
+            found_launch,
+        ))
     }
 
     async fn versions_both(&self, key: SegmentKey) -> Result<(), VersionStop> {
@@ -785,6 +800,7 @@ impl WalkState {
                 bucket: bucket.to_owned(),
                 launch,
                 generation: active,
+                rails: Some(held.rails.clone()),
                 last: SegmentEnd {
                     key: held.key,
                     last_seq: definition.last_seq,
@@ -796,11 +812,40 @@ impl WalkState {
     }
 }
 
+fn verified_rails(previous: Option<&Previous>, records: &[Record]) -> Option<Vec<String>> {
+    let mut rails = previous.map(|held| held.rails.clone()).unwrap_or_default();
+    for record in records {
+        match &record.body {
+            Body::Launch { custody, .. } => {
+                rails = custody
+                    .iter()
+                    .flat_map(|terms| terms.rails().iter().map(|rail| rail.id.clone()))
+                    .collect();
+            }
+            Body::FormatUpgrade { custody, .. } => {
+                rails = custody.rails().iter().map(|rail| rail.id.clone()).collect();
+            }
+            _ => {
+                if record
+                    .body
+                    .rails()
+                    .iter()
+                    .any(|rail| !rails.iter().any(|known| known == rail))
+                {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(rails)
+}
+
 #[derive(Clone)]
 struct Previous {
     key: SegmentKey,
     bytes: Vec<u8>,
     end: JournalCheckpoint,
+    rails: Vec<String>,
 }
 
 /// What a pass found (spec 1n sections 2 and 3).

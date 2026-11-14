@@ -796,8 +796,8 @@ impl JournalDb {
             let first = rows
                 .first()
                 .ok_or_else(|| IoError::unavailable("the journal has no defined segment"))?;
-            let defined: i64 = first.get(0);
-            if defined == 0 {
+            let defined: bool = first.get(0);
+            if !defined {
                 return Err(IoError::unavailable("the journal has no defined segment"));
             }
             let head_generation = generation(first.get(1))?;
@@ -806,8 +806,9 @@ impl JournalDb {
                 Position::new(head_generation, head_seq),
                 hash(first.get(3))?,
             );
-            if asked_generation.is_some_and(|asked| asked != head_generation) {
-                return Err(IoError::generation_changed(head_generation));
+            let active_generation = generation(first.get(10))?;
+            if asked_generation.is_some_and(|asked| asked != active_generation) {
+                return Err(IoError::generation_changed(active_generation));
             }
             if after_seq != 0 && !first.get::<_, bool>(4) {
                 return Err(IoError::invalid("the cursor is not a segment end"));
@@ -850,7 +851,7 @@ impl JournalDb {
                 .last()
                 .and_then(|s| (s.last_seq < head_seq).then_some(s.last_seq));
             Ok(SegmentDefinitions {
-                generation: head_generation,
+                generation: active_generation,
                 head,
                 segments,
                 next,
@@ -958,12 +959,13 @@ WITH head AS (
   WHERE first > $1 AND ($2::bigint IS NULL OR last <= $2)
   ORDER BY first LIMIT $3
 )
-SELECT (SELECT count(*) FROM segment),
+SELECT EXISTS (SELECT 1 FROM head),
        (SELECT generation FROM head), (SELECT last FROM head),
        (SELECT end_hash FROM head),
        EXISTS (SELECT 1 FROM segment WHERE last = $1),
        EXISTS (SELECT 1 FROM segment WHERE last = $2),
-       p.generation, p.first, p.last, p.end_hash
+       p.generation, p.first, p.last, p.end_hash,
+       (SELECT generation FROM journal ORDER BY seq DESC LIMIT 1)
 FROM (SELECT 1) AS one LEFT JOIN page p ON true ORDER BY p.first";
 const KIND_PAGE: &str = "SELECT line FROM journal WHERE kind = $1 AND seq > $2 AND seq <= $3 \
                          ORDER BY seq LIMIT $4";
