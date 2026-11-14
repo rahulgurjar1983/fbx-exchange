@@ -11,6 +11,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bech32_bip350
 import ed25519_rfc8032
+import snapshot_encoding_4
 
 TESTS = Path(__file__).resolve().parent.parent / "crates" / "fbx-journal" / "tests"
 LINES = TESTS / "record_lines.json"
@@ -2003,7 +2004,96 @@ def run(journal, items):
     return fails
 
 
-def run_doc(doc, names):
+def snapshot_pilot_checks(journal, state):
+    position = state["position"]
+    saved = journal.states.get((position["gen"], position["seq"]))
+    if saved is None:
+        return {"snapshot position exists in replay": False}
+    replay = saved[0]
+    records = sorted((r for (g, n), r in journal.records.items() if n <= position["seq"] and (g, n) not in journal.orphaned), key=lambda r: r["seq"])
+    seqs = {r["seq"]: r for r in records}
+    def pos(n):
+        return {"gen": seqs[n]["gen"], "seq": n}
+    def micros(t):
+        return int((instant(t) - datetime.datetime(1970, 1, 1)).total_seconds() * 1000000)
+    wallets = []
+    for (rail, addr), w in sorted(replay.wallets.items()):
+        events = []
+        for r in records:
+            b = r["body"]
+            if r["kind"] in ("owner_wallet_added", "owner_wallet_removed", "owner_wallet_confirmed") and (b["rail"], b["address"]) == (rail, addr):
+                kind = r["kind"].removeprefix("owner_wallet_")
+                events.append({"kind": kind, "position": pos(r["seq"]), "recovery": b.get("recovery")})
+        wallets.append([rail, addr, {"state": w["state"], "active_at": micros(w["active_at"]), "added_time": micros(w["added"]), "recovery": w["recovery"] if w["state"] == "suspended" else None, "events": events}])
+    houses = []
+    for r in records:
+        if r["kind"] == "house_address":
+            b = r["body"]
+            houses.append([b["rail"], b["address"], b["asset"], pos(r["seq"])])
+    flags = [[rail, {flag: flag in replay.flags_of(rail) for flag in ("paused", "closing", "funding_stop")}] for rail in sorted(journal.generations[position["gen"]].rails)]
+    auths = []
+    resolutions = {}
+    broadcasts = {}
+    for wid, w in sorted(replay.withdrawals.items()):
+        live = replay.live_attempts(w) if w.state not in ("completed", "failed", "cancelled") else set()
+        for n, a in sorted(w.authorized.items()):
+            entry = next(r for r in records if r["kind"] == "attempt_authorized" and r["body"]["id"] == wid and r["body"]["attempt"] == n)
+            auths.append([wid, n, {"kind": a["kind"], "destination": a["destination"], "amount": int(a["amount"]), "inputs_or_nonce": a["inputs_or_nonce"], "fence": a["fence"], "position": pos(entry["seq"]), "live": n in live}])
+        res = []
+        for e in w.resolutions:
+            original = seqs[e["started_at"]]
+            res.append({"attempt": e["attempt"], "occurrence": e["occurrence"], "outcome": e["outcome"], "block": original["body"]["block"], "network_fee": e["network_fee"], "before": e["before"], "started_at": pos(e["started_at"]), "ended_at": None if e["ended_at"] is None else pos(e["ended_at"]), "untouched": e["live"] and w.touched == e["touched"]})
+        resolutions[wid] = sorted(res, key=lambda x: (x["attempt"], x["occurrence"]))
+        history = [{"attempt": r["body"]["attempt"], "result": r["body"]["result"], "reason": r["body"]["reason"]} for r in records if r["kind"] == "withdrawal_broadcast" and r["body"]["id"] == wid]
+        broadcasts[wid] = (history, [[n, values[-1]] for n, values in sorted(w.broadcasts.items())])
+    origins = []
+    for identity, d in sorted(replay.dispositions.items()):
+        original = next(r for r in reversed(records) if r["kind"] in DISPOSITIONS and canonical(r["body"]["identity"]) == identity and r["body"]["occurrence"] == d["occurrence"])
+        body = original["body"]
+        origins.append((identity, d["rail"], d["reason"], body.get("origin"), d["inventory_origin"] if "origin" in body else None))
+    p = state["pilot"]
+    c = state["custody"]
+    withdrawals = dict(c["withdrawals"])
+    expected_origins = [(identity, d["rail"], d["reason"], d["origin"], d["inventory_origin"]) for identity, d in c["dispositions"]]
+    signed = lambda n: [n < 0, abs(n)]
+    ledger_balances = [[a, signed(v[0])] for (a, asset), v in sorted(replay.bal.items()) if a in LEDGERS and LEDGERS[a][0] in ("01", "02") and v[0]]
+    held = [[a, asset, v[1]] for (a, asset), v in sorted(replay.bal.items()) if a not in LEDGERS and v[1]]
+    debt = [[a, asset, -v[0]] for (a, asset), v in sorted(replay.bal.items()) if a not in LEDGERS and v[0] < 0]
+    balances_ok = True
+    for account, data in state["book"]["engine"]["accounts"]:
+        btc = replay.balance_of(account, "BTC")
+        usdt = replay.balance_of(account, "USDT")
+        balances_ok &= data["funds"] == {"btc_available": max(btc[0], 0), "btc_reserved": btc[2], "usdt_available": max(usdt[0], 0), "usdt_reserved": usdt[2]}
+    withdrawal_values = {}
+    for wid, w in replay.withdrawals.items():
+        request = seqs[wid]["body"]
+        attempts = []
+        for n, a in sorted(w.attempts.items()):
+            body = next(r["body"] for r in records if r["kind"] == "withdrawal_prepared" and r["body"]["id"] == wid and r["body"]["attempt"] == n)
+            attempts.append([n, {"kind": a["kind"], "tx": body["tx"], "txid": a["txid"], "network_fee": a["network_fee"], "change": body["change"], "expiry": None if body["expiry"] is None else micros(body["expiry"]), "sent": a["sent"]}])
+        withdrawal_values[wid] = {"account": w.account, "rail": w.rail, "to": w.to, "amount": w.amount, "fee": w.fee, "client_id": request["client_id"], "state": w.state, "attempts": attempts}
+    withdrawal_ok = set(withdrawal_values) == set(withdrawals) and all(all(withdrawals[k][field] == value for field, value in values.items()) for k, values in withdrawal_values.items())
+    return {
+        "snapshot position and hash match replay": journal.hashes.get((position["gen"], position["seq"])) == state["hash"],
+        "snapshot launch hash matches replay": p["launch_hash"] == journal.launch_hash,
+        "snapshot owner wallets match replay": p["owner_wallets"] == wallets,
+        "snapshot enrolment matches replay": p["enrolled"] == sorted([[seat, account] for account, seat in replay.enrolled.items()]),
+        "snapshot rail flags match replay": p["rail_flags"] == flags,
+        "snapshot house records match replay": p["house_records"] == sorted(houses),
+        "snapshot authorizations match replay": p["authorizations"] == auths,
+        "snapshot fence matches replay": p["highest_fence"] == (replay.fence or None),
+        "snapshot resolutions match replay": set(withdrawals) == set(resolutions) and all(withdrawals[k]["resolutions"] == v for k, v in resolutions.items()),
+        "snapshot broadcasts match replay": set(withdrawals) == set(broadcasts) and all((withdrawals[k]["broadcasts"], withdrawals[k]["newest_broadcast"]) == v for k, v in broadcasts.items()),
+        "snapshot origins match replay": expected_origins == origins,
+        "snapshot ledger, hold and debt balances match replay": (c["ledgers"], c["held"], c["debt"]) == (ledger_balances, held, debt),
+        "snapshot book account balances match replay": balances_ok,
+        "snapshot withdrawals and prepared attempts match replay": withdrawal_ok,
+        "snapshot nonces match replay": c["nonces"] == sorted(replay.nonces),
+        "snapshot flow and net match replay": (c["flow"], c["net"]) == ([[a, v] for a, v in sorted(replay.flow.items()) if v], [[a, signed(v)] for a, v in sorted(replay.net.items()) if v]),
+    }
+
+
+def run_doc(doc, names, snapshot_states=()):
     fails = 0
     keys = sorted(ed25519_rfc8032.secret_to_public(bytes.fromhex(s)).hex() for s in doc["operator_secrets"])
     for name, journal in zip(names, doc["journals"]):
@@ -2013,7 +2103,13 @@ def run_doc(doc, names):
         ok = named == keys
         fails += not ok
         print(f"{'PASS' if ok else 'FAIL'} {name}: its operator keys are the file's two test keys")
-        fails += run(Journal(name), journal["lines"])
+        replayed = Journal(name)
+        fails += run(replayed, journal["lines"])
+        for label, state in snapshot_states:
+            checks = snapshot_pilot_checks(replayed, state)
+            for check, valid in checks.items():
+                fails += not valid
+                print(f"{'PASS' if valid else 'FAIL'} {name} snapshot {label}: {check}")
     return fails
 
 
@@ -2026,7 +2122,19 @@ def main():
     doc = json.loads(lines_2.read_text())
     fails += run_doc(doc, [f"journal {n}" for n in range(2, 2 + len(doc["journals"]))])
     mainnet = json.loads(lines_mainnet.read_text())
-    fails += run_doc(mainnet, [f"mainnet journal {n}" for n in range(1, 1 + len(mainnet["journals"]))])
+    fixtures = []
+    if lines_mainnet == LINES_MAINNET:
+        here = Path(__file__).resolve().parent
+        for name in ("snapshot_encoding_4_mainnet_early_state.json", "snapshot_encoding_4_mainnet_state.json"):
+            state = json.loads((here / name).read_text())
+            encoded = snapshot_encoding_4.snapshot(state)
+            if name == "snapshot_encoding_4_mainnet_state.json":
+                lines = (here / "snapshot_encoding_4_mainnet.hex").read_text().splitlines()
+                valid = lines == [encoded.hex(), "sha256 " + hashlib.sha256(encoded).hexdigest()]
+                print(f"{'PASS' if valid else 'FAIL'} mainnet snapshot fixture: encoded bytes and digest match")
+                fails += not valid
+            fixtures.append((name, state))
+    fails += run_doc(mainnet, [f"mainnet journal {n}" for n in range(1, 1 + len(mainnet["journals"]))], fixtures)
     if fails:
         sys.exit(f"{fails} failed")
 
