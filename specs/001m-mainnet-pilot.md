@@ -130,7 +130,9 @@ active.
   reason `unknown_origin`. It counts in holdings and waits for spec 3e's on-chain return. **It is
   never credited:** in a mainnet journal the writer and replay refuse `suspense_credited` for an
   `unknown_origin` entry, forever, whatever the inventory later holds. Of the other suspense
-  reasons, only `over_limit` from an inventory origin is credited, once there is room (spec 1c);
+  reasons, only `over_limit` from an inventory origin is credited, once there is room (spec 1c),
+  and `rail_stopped` from an inventory origin, once its rail is open again (spec 1c's mainnet
+  amendment; on a closing rail it waits for the hand return);
   `below_minimum`, `unassigned` and `wrong_asset` stay in suspense for spec 3e like
   `unknown_origin`.
 - **The snapshot.** Encoding 4 gains `owner_wallets` (with each entry's state and `active_at`),
