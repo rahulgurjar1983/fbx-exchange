@@ -154,7 +154,7 @@ bucket holds about 36.35 million objects and 3,689 GB. Counts and data are decim
 Listing cost grows with retained objects; request rounding and real traffic change these estimates.
 Budget separately for instance disk, internal listener and private networking, cross-region traffic,
 retries, Batch Replication, drills, CloudWatch API calls and logs, events, paging, taxes and growth.
-Measure requests at gate 1 and review actual spend monthly. The US$100 funds limit is not an AWS
+Measure requests before funding (gate 2) and review actual spend monthly. The US$100 funds limit is not an AWS
 spend cap; the owner must approve operating costs and monitor them.
 
 ## Left for production
@@ -243,6 +243,8 @@ otherwise run locally. Each row names the slice that proves it.
 1. Approve the pilot-only AWS scope, distinct primary and backup regions, expected operating spend
    and funding limit; record them in deployment configuration and the runbook.
 2. Choose and configure the operator paging destination, and prove a page reaches it.
-3. Accept for this pilot the file checkpoint instead of a journaled checkpoint (ruling 1), hourly
-   listings rather than Inventory (2), no independent custody fallback (4), and the three drill
-   occasions instead of the weekly drill and status-page line (10). Record the acceptance.
+3. Accept for this pilot four deviations from spec 1: the verifier's checkpoint is a file on its
+   instance, not a journaled record; an hourly listing of both buckets instead of S3 Inventory;
+   no backup endpoint, so custody follows only the exchange's published position; and restore
+   drills before funding, after a backup replacement and at close, instead of weekly with a
+   status-page line. Record the acceptance.
