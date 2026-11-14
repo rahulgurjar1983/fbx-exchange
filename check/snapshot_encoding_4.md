@@ -8,6 +8,9 @@ place. `snapshot_encoding_4_state.json` holds one fixed writer state in the JSON
 SHA-256 to `snapshot_encoding_4.hex`. The Rust encoder must make exactly those bytes from the same
 state, and the Rust decoder must read them back to it.
 
+The mainnet fixture `snapshot_encoding_4_mainnet_state.json` is the mainnet journal at record 29,
+after an authorization and before its preparation. Its bytes are in `snapshot_encoding_4_mainnet.hex`.
+
 ## Rules
 
 Encoding 3's rules stand: CBOR (RFC 8949), definite lengths only, no tags or floats; maps in the
@@ -83,6 +86,43 @@ The top level is a map, in this order:
 | `custody` | map, below |
 | `keys` | map, below (spec 1k section 1) |
 | `confirmed` | map `last` (`position` or null), `unconfirmed` (`position` or null): section 6's |
+| `pilot` | mainnet only: the map below, appended after `confirmed`. A test journal omits this key entirely, preserving the existing fifteen-key snapshot and its bytes. A mainnet snapshot must include it. |
+
+## `pilot`
+
+The map has these keys in order. A `position` is the generation and sequence of the named record;
+times are microseconds since the epoch, as in encoding 3.
+
+| Key | Type |
+| --- | --- |
+| `owner_wallets` | pairs [`rail`, `address`, wallet], sorted by rail then address. Each wallet map has `state` (text: `pending`, `active`, `suspended`, `removed`), `active_at` (`time`), `added_time` (`time` of its current add), `recovery` (generation bytes or null), and `events` (array of signed-record maps). Each event map has `kind` (text `added`, `removed`, or `confirmed`), `position` and `recovery` (generation bytes for a confirmation, null otherwise); events are ordered by sequence and retain all signed add, removal and confirmation positions. Recovery is set on the wallet exactly when suspended. |
+| `enrolled` | pairs [`seat`, `account`] by seat, seats and accounts unique. Seats are `auditor`, `maker`, `retail-1`, `retail-2`. |
+| `rail_flags` | pairs [`rail`, map], one per rail sorted by rail. The map has `paused`, `closing`, `funding_stop`, all bool, in that order. |
+| `house_records` | arrays [`rail`, `address`, `asset`, `position`], by the first three fields, exactly the entries in `custody.house_addresses` and the position of each signed `house_address`. |
+| `authorizations` | arrays [`withdrawal_id`, `attempt`, map], by id then attempt, with every authorized attempt, including live unprepared attempts and dead attempts. The map has `kind`, `destination` (`address`), `amount`, `inputs_or_nonce`, `fence`, `position`, `live`, in that order. `inputs_or_nonce` is a nonempty array of maps `txid` (32 bytes), `vout` (uint up to 2^32 − 1), sorted by txid then vout and unique, for Bitcoin; for Ethereum it is a uint from 0 to 2^53 − 1. `fence` is a uint from 1 to 2^53 − 1. `live` is bool, false for an ended withdrawal. |
+| `highest_fence` | null before any authorization or preparation, otherwise the highest fence journaled by either kind, a uint from 1 to 2^53 − 1. It can exceed every authorization's fence. |
+
+Mainnet inventory and house addresses use the canonical mainnet address rules of spec 1c section 2;
+Ethereum house entries share one address. Inventory is on user rails, its activation is at least
+24 hours after the current add, and non-removed inventory cannot overlap deposit or house addresses
+on the network. Signed positions are no later than the snapshot. Restoring verifies the positions
+and signed history against the journal.
+
+For a mainnet withdrawal `attempts` is pairs [`attempt`, prepared-attempt map], sorted by attempt;
+the map is unchanged. Attempt numbers can have gaps, because authorization numbers attempts and a
+preparation names an authorized attempt not yet prepared. A test withdrawal retains the original
+array of prepared-attempt maps. A mainnet `requested` withdrawal can have unprepared authorizations;
+it has no prepared attempts. A cancelled withdrawal has no authorizations. This follows spec 1c
+section 2: "prepared attempts may have gaps (an authorized attempt never prepared" and section 4:
+"Once a withdrawal has any `attempt_authorized` (prepared or not, of any kind), its
+`withdrawal_cancelled` is refused". Failure proofs name live authorized sends and bumps, including
+unprepared attempts, per spec 1c section 4's mainnet failure rule. Full resolution history and the
+origin verdict are not yet encoded by this part and remain required before restoring arbitrary
+mainnet snapshots. Until resolution history is available, the encoder checks that a mainnet failure
+proof names authorized sends or bumps, but cannot establish which were live at the failure's position.
+For the same reason it checks only that a failure's network fee does not exceed the fees of prepared
+transactions among its proof's spenders. It also cannot check whether gaps in settlement occurrence
+numbers are filled by resolutions.
 
 ## `keys`
 
@@ -169,7 +209,9 @@ and these, and the encoder refuses a state that breaks one:
 - Every position the custody state names is at or before the snapshot's `position`: each
   withdrawal id is below its `seq`, and each reconciled `cut` and `confirmed` position at or below it.
 - A withdrawal is one section 4's state machine makes: a `requested` or `cancelled` withdrawal has
-  no attempts; attempt 1 is a `send`; in `sending` the newest attempt is not sent (only
+  no prepared attempts; in a test journal prepared attempt 1 is a `send`, while in a mainnet journal
+  authorized attempt 1 is a `send`, preparation names an authorization and prepared numbers may
+  have gaps; in `sending` the newest prepared attempt is not sent (only
   `withdrawal_prepared` enters `sending`, and `withdrawal_sent` leaves it; `in_flight` may hold an
   unsent attempt, after a reopening); a broadcast, completion or paid-twice record names an attempt it has; a completion or
   paid-twice record names a `send` or `bump` attempt, with that attempt's `txid` and `network_fee`;
@@ -177,11 +219,12 @@ and these, and the encoder refuses a state that breaks one:
   occurrences 1 to n; exactly one completion is live in `completed` and none otherwise; exactly
   one failure is live in `failed` and none otherwise; a live paid-twice record exists only in `completed`
   (a reopening resolves one in its own transaction), names no live completion's attempt, and no
-  attempt has two; the live failure's proof names exactly the `send` and `bump` attempts, rising,
+  attempt has two; in a test journal the live failure's proof names exactly the `send` and `bump` attempts, rising,
   and a reversed failure's names those of its time (the first k of them, since a reversal returns
   to `in_flight`, where more may be prepared), and no failure's proof names fewer attempts than an
-  earlier failure's; each failure's `network_fee` is the sum of the prepared `network_fee` of the
-  attempts whose `txid` is among its spenders.
+  earlier failure's; in a mainnet journal proof entries name authorized sends or bumps, with the
+  additional history-dependent checks described under `pilot`; each test-journal failure's
+  `network_fee` is the sum of the prepared `network_fee` of the attempts whose `txid` is among its spenders.
 - A disposition's `account` and `asset` are what its `kind` says above; `credited_to` is set only
   for a `suspense` entry.
 - **Conservation**, per asset A, on this state (section 4): U + S + H + F = B + I − O + J, where U
