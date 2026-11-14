@@ -226,6 +226,7 @@ impl Book {
         launch: bool,
         at: Position,
     ) -> Result<(), WriterError> {
+        crate::ledgers::check_pilot_launch(&terms, launch)?;
         let mut ledgers = Ledgers::start(terms, &self.engine)?;
         ledgers.listed = if launch { RULE_VERSION_2 } else { RULE_VERSION };
         if launch {
@@ -234,6 +235,25 @@ impl Book {
         }
         self.ledgers = Some(ledgers);
         self.markets_at = Some(at);
+        Ok(())
+    }
+
+    pub(crate) fn set_pilot_launch_hash(&mut self, hash: fbx_journal::RecordHash) {
+        if let Some(ledgers) = self.ledgers.as_mut() {
+            ledgers.set_pilot_launch_hash(hash);
+        }
+    }
+
+    pub(crate) fn check_pilot_signature(
+        &self,
+        event: &CustodyEvent,
+        generation: fbx_journal::Generation,
+    ) -> Result<(), WriterError> {
+        let mut ledgers = self.custody()?.clone();
+        let hash = ledgers.pilot_hash()?;
+        if event.mainnet_nonce().is_ok() {
+            ledgers.consume_pilot_signature(event, hash, generation)?;
+        }
         Ok(())
     }
 
@@ -261,6 +281,15 @@ impl Book {
             .ok_or_else(|| WriterError::refused("a custody record before record format 2"))
     }
 
+    fn require_pilot_state(&self) -> Result<(), WriterError> {
+        if self.ledgers.as_ref().is_some_and(Ledgers::is_mainnet) {
+            return Err(WriterError::refused(
+                "mainnet custody state is not implemented",
+            ));
+        }
+        Ok(())
+    }
+
     /// Writes `deposit_address` binding the address to the account on the rail (record format
     /// 2, section 4), or answers the first record of a repeat. A refusal changes nothing.
     pub(crate) fn address(
@@ -270,6 +299,7 @@ impl Book {
         rail: &str,
         address: &str,
     ) -> Result<Position, WriterError> {
+        self.require_pilot_state()?;
         if !self.engine.has_account(account) {
             return Err(WriterError::refused("no such account"));
         }
@@ -298,6 +328,11 @@ impl Book {
         rail: &str,
         address: &str,
     ) -> Result<Position, WriterError> {
+        if self.custody()?.is_mainnet() {
+            return Err(WriterError::refused(
+                "mainnet house addresses require operator signatures",
+            ));
+        }
         if let Some(first) = self.custody()?.check_house_address(rail, address)? {
             return Ok(first);
         }
@@ -328,6 +363,7 @@ impl Book {
         identity: Identity,
         block: Block,
     ) -> Result<Position, WriterError> {
+        self.require_pilot_state()?;
         let (kind, occurrence) = match self.custody()?.classify(rail, &identity, block)? {
             Classified::Repeat(first) => return Ok(first),
             Classified::New(kind, occurrence) => (kind, occurrence),
@@ -462,7 +498,7 @@ impl Book {
             .ledgers
             .clone()
             .ok_or_else(|| WriterError::refused("a house_adjusted before record format 2"))?;
-        let asset = next.adjust(&event)?;
+        let asset = next.adjust(&event, tx.chain.head().position.generation())?;
         let house = Some(ledger_id(Ledger::House, asset));
         tx.push(house, Body::Custody(event))
             .map_err(WriterError::refused)?;
@@ -483,7 +519,7 @@ impl Book {
             .ledgers
             .clone()
             .ok_or_else(|| WriterError::refused("a limits_changed before record format 2"))?;
-        next.change_limits(&event)?;
+        next.change_limits(&event, tx.chain.head().position.generation())?;
         let at = tx
             .push(None, Body::Custody(event))
             .map_err(WriterError::refused)?;
@@ -538,6 +574,7 @@ impl Book {
         cut: Position,
         reading: ChainReading,
     ) -> Result<Position, WriterError> {
+        self.require_pilot_state()?;
         let event = self.custody()?.reconcile_check(asset, cut, reading)?;
         self.write_reconciliation(tx, asset, event)
     }
@@ -549,6 +586,7 @@ impl Book {
         tx: &mut Tx,
         event: &CustodyEvent,
     ) -> Result<(), WriterError> {
+        self.require_pilot_state()?;
         let CustodyEvent::Reconciliation { asset, cut, .. } = event else {
             return Err(WriterError::unexpected("not a reconciliation"));
         };
@@ -785,6 +823,7 @@ impl Book {
         amount: u128,
         client_id: u64,
     ) -> Result<Position, WriterError> {
+        self.require_pilot_state()?;
         if let Some(first) = self.custody()?.requested_at(account, client_id) {
             return Ok(first);
         }
@@ -837,6 +876,7 @@ impl Book {
         tx: &mut Tx,
         event: &CustodyEvent,
     ) -> Result<Position, WriterError> {
+        self.require_pilot_state()?;
         let CustodyEvent::WithdrawalPrepared {
             id, attempt, kind, ..
         } = event
@@ -867,6 +907,7 @@ impl Book {
         attempt: u64,
         txid: [u8; 32],
     ) -> Result<Position, WriterError> {
+        self.require_pilot_state()?;
         let account = match self.custody()?.sent_check(id, attempt, &txid)? {
             Step::Repeat(first) => return Ok(first),
             Step::New(account) => account,
@@ -894,6 +935,7 @@ impl Book {
         result: BroadcastResult,
         reason: Option<String>,
     ) -> Result<Position, WriterError> {
+        self.require_pilot_state()?;
         let account = self.custody()?.broadcast_check(id, attempt)?;
         let position = tx
             .push(
@@ -938,6 +980,7 @@ impl Book {
         id: u64,
         landing: Landing,
     ) -> Result<Position, WriterError> {
+        self.require_pilot_state()?;
         match self.custody()?.complete_check(id, landing)? {
             Outcomes::Repeat(first) => Ok(first),
             Outcomes::New(account, occurrence) => {
@@ -986,6 +1029,7 @@ impl Book {
         landing: Landing,
         amount: u128,
     ) -> Result<Position, WriterError> {
+        self.require_pilot_state()?;
         let (account, occurrence) = match self.custody()?.paid_twice_check(id, landing, amount)? {
             Outcomes::Repeat(first) => return Ok(first),
             Outcomes::New(account, occurrence) => (account, occurrence),
@@ -1035,6 +1079,7 @@ impl Book {
         attempt: u64,
         occurrence: u64,
     ) -> Result<Position, WriterError> {
+        self.require_pilot_state()?;
         let (account, other) = match self.custody()?.reopen_check(id, attempt, occurrence)? {
             (Outcomes::Repeat(first), _) => return Ok(first),
             (Outcomes::New(account, _), other) => (account, other),
@@ -1074,6 +1119,7 @@ impl Book {
         attempt: u64,
         occurrence: u64,
     ) -> Result<Position, WriterError> {
+        self.require_pilot_state()?;
         match self.custody()?.unpay_check(id, attempt, occurrence)? {
             Outcomes::Repeat(first) => Ok(first),
             Outcomes::New(account, _) => self.write_reversal(tx, id, account, attempt, occurrence),
@@ -1123,6 +1169,7 @@ impl Book {
         proof: &[ProofAttempt],
         network_fee: u128,
     ) -> Result<Position, WriterError> {
+        self.require_pilot_state()?;
         let (account, occurrence) = match self.custody()?.fail_check(id, proof, network_fee)? {
             Outcomes::Repeat(first) => return Ok(first),
             Outcomes::New(account, occurrence) => (account, occurrence),
@@ -1163,6 +1210,7 @@ impl Book {
         id: u64,
         occurrence: u64,
     ) -> Result<Position, WriterError> {
+        self.require_pilot_state()?;
         let account = match self.custody()?.unfail_check(id, occurrence)? {
             Outcomes::Repeat(first) => return Ok(first),
             Outcomes::New(account, _) => account,
@@ -1199,6 +1247,7 @@ impl Book {
         account: AccountId,
         id: u64,
     ) -> Result<Position, WriterError> {
+        self.require_pilot_state()?;
         let (asset, amount) = match self.custody()?.cancel_check(account, id)? {
             Cancel::Repeat(first) => return Ok(first),
             Cancel::New(asset, amount) => (asset, amount),
@@ -1236,6 +1285,7 @@ impl Book {
         operator: OperatorKey,
         evidence: String,
     ) -> Result<Position, WriterError> {
+        self.require_pilot_state()?;
         if let Some(first) = self.custody()?.credited_out_at(identity, occurrence) {
             return Ok(first);
         }
@@ -1285,6 +1335,7 @@ impl Book {
         identity: &Identity,
         occurrence: u64,
     ) -> Result<Position, WriterError> {
+        self.require_pilot_state()?;
         if let Some(first) = self.custody()?.removed_at(identity, occurrence) {
             return Ok(first);
         }
@@ -1367,6 +1418,9 @@ impl Book {
         request: Request,
         reference: Option<Price>,
     ) -> Result<Answer, WriterError> {
+        if !matches!(&request, Request::OpenAccount(_)) {
+            self.require_pilot_state()?;
+        }
         let seq = Seq::new(tx.next()?);
         match request {
             Request::OpenAccount(account) => Ok(match self.engine.open_account(account, seq) {
@@ -1441,6 +1495,9 @@ impl Book {
     /// writes nothing, and a credit writes the houses' balances after the claimant's (record
     /// format 2, section 3).
     fn faucet(&mut self, tx: &mut Tx, account: AccountId, day: u32) -> Result<Answer, WriterError> {
+        if self.ledgers.as_ref().is_some_and(Ledgers::is_mainnet) {
+            return Err(WriterError::refused("the faucet is unavailable on mainnet"));
+        }
         let credits = vec![
             Credit {
                 asset: Asset::Btc,

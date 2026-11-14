@@ -91,6 +91,7 @@ pub(crate) async fn replay(
     if let Some(terms) = custody {
         book.start_custody(terms.clone(), true, first.position)
             .map_err(|e| WriterError::replay(first.position, e))?;
+        book.set_pilot_launch_hash(first.hash()?);
     }
     book.launched(first.time);
     let used = BTreeSet::from([first.position.generation()]);
@@ -253,10 +254,14 @@ fn custody_again(
 ) -> Result<(), WriterError> {
     let again = |e: WriterError| WriterError::replay(r.position, e);
     match event {
-        CustodyEvent::Pilot(_) => Err(WriterError::replay(
-            r.position,
-            "mainnet pilot replay is not implemented",
-        )),
+        CustodyEvent::Pilot(_) => {
+            book.check_pilot_signature(event, r.position.generation())
+                .map_err(again)?;
+            Err(WriterError::replay(
+                r.position,
+                "mainnet pilot replay is not implemented",
+            ))
+        }
         CustodyEvent::KeyCreated { .. }
         | CustodyEvent::KeyScopesChanged { .. }
         | CustodyEvent::KeyRevoked { .. } => key_again(book, tx, r, event),

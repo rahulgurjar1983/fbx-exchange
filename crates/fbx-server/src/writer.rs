@@ -371,6 +371,7 @@ impl Writer {
                 let mut book = Book::new();
                 if let Some(terms) = custody.clone() {
                     book.start_custody(terms, true, launch.position)?;
+                    book.set_pilot_launch_hash(launch.hash()?);
                 }
                 check(&mut db, Threshold::Unit).await?;
                 db.append(&[launch.clone(), listed]).await?;

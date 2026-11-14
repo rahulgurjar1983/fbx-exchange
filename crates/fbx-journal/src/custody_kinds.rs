@@ -850,6 +850,113 @@ impl CustodyEvent {
         Ok(())
     }
 
+    /// The nonce of a signed mainnet record, including a service-caused pause.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the record is not a signed mainnet kind or its nonce is invalid.
+    pub fn mainnet_nonce(&self) -> Result<u128, JournalError> {
+        let value = self.to_value()?;
+        parse_hex128(value.get("nonce").and_then(Value::as_str).ok_or_else(|| {
+            JournalError::new("a signed mainnet record needs a nonce", self.kind())
+        })?)
+    }
+
+    /// The bytes signed by mainnet operators, bound to launch and generation.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the record is not a signed mainnet kind.
+    pub fn mainnet_signed_message(
+        &self,
+        launch_hash: crate::RecordHash,
+        generation: Generation,
+    ) -> Result<Vec<u8>, JournalError> {
+        let kind = self.kind();
+        if ![
+            "pilot_account_enrolled",
+            "owner_wallet_added",
+            "owner_wallet_removed",
+            "owner_wallet_confirmed",
+            "attempt_resolved",
+            "rail_paused",
+            "rail_resumed",
+            "rail_closing",
+            "house_address",
+            "house_adjusted",
+            "limits_changed",
+        ]
+        .contains(&kind)
+        {
+            return Err(JournalError::new("not a signed mainnet kind", kind));
+        }
+        let mut body = self.to_value()?;
+        let fields = body
+            .as_object_mut()
+            .ok_or_else(|| JournalError::new("not a signed body", kind))?;
+        fields
+            .remove("operators")
+            .ok_or_else(|| JournalError::new("missing operators", kind))?;
+        self.mainnet_nonce()?;
+        let tag = format!("fbx-{}-v1", kind.replace('_', "-"));
+        let mut message = format!("{tag}{launch_hash}{:032x}", generation.get()).into_bytes();
+        message.extend_from_slice(canonical_text(&body)?.as_bytes());
+        Ok(message)
+    }
+
+    /// Checks the mainnet signatures and the special pause signer rule.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the signer set, cause, keys, or signature is invalid.
+    pub fn verify_mainnet_operators(
+        &self,
+        keys: &[OperatorKey; 2],
+        launch_hash: crate::RecordHash,
+        generation: Generation,
+    ) -> Result<(), JournalError> {
+        let message = self.mainnet_signed_message(launch_hash, generation)?;
+        let value = self.to_value()?;
+        let signatures = value
+            .get("operators")
+            .and_then(Value::as_array)
+            .ok_or_else(|| JournalError::new("missing signatures", self.kind()))?;
+        let pause = self.kind() == "rail_paused";
+        if pause {
+            let operator = match value.get("cause").and_then(Value::as_str) {
+                Some("operator") => true,
+                Some("node" | "provider" | "uncertain_send" | "usdt_check") => false,
+                _ => return Err(JournalError::new("invalid pause cause", self.kind())),
+            };
+            if signatures.len() != usize::from(operator) {
+                return Err(JournalError::new(
+                    "pause cause and signer count differ",
+                    self.kind(),
+                ));
+            }
+        } else if signatures.len() != 2 {
+            return Err(JournalError::new("both operators must sign", self.kind()));
+        }
+        let mut given = Vec::new();
+        for signature in signatures {
+            let f = fields(signature, &["operator", "signature"])?;
+            let operator: OperatorKey = text(f, "operator")?.parse()?;
+            let signature = hex_bytes::<64>(text(f, "signature")?)?;
+            if !keys.contains(&operator) || !operator.is_point() {
+                return Err(JournalError::new("unknown or invalid operator", operator));
+            }
+            let key = VerifyingKey::from_bytes(operator.as_bytes())
+                .map_err(|e| JournalError::new("invalid operator", e))?;
+            key.verify(&message, &Signature::from_bytes(&signature))
+                .map_err(|e| JournalError::new("invalid operator signature", e))?;
+            given.push(operator);
+        }
+        if !pause && given.as_slice() != keys {
+            return Err(JournalError::new("both operators must sign", self.kind()));
+        }
+        Ok(())
+    }
+
     pub(crate) fn from_value(kind: &str, value: &Value) -> Option<Result<Self, JournalError>> {
         if let Some(event) = PilotEvent::parse(kind, value) {
             return Some(event.map(|event| Self::Pilot(Box::new(event))));
