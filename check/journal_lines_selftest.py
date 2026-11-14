@@ -1249,7 +1249,21 @@ def mainnet_plants():
         mk("deposit_removed", {"identity": identity(amount, 2, "bitcoin", a["deposit A btc"], None, "no address " + reason[1]), "occurrence": 1}, at(1501), account),
         balance(account, "BTC", owner, at(1501)),
     ]
+    early_request = [
+        mk("withdrawal_requested", {"amount": "1000000", "client_id": 3, "fee": "0", "rail": "USDT/ethereum", "to": a["W2"]}, at(1541), SEAT_A, "early request"),
+        balance(SEAT_A, "USDT", 34000000, at(1541), held=11000000),
+    ]
+    early_auth = lambda nonce: mk("attempt_authorized", {"amount": "1000000", "attempt": 1, "destination": a["W2"], "fence": 3, "id": Seq("early request"), "inputs_or_nonce": nonce, "kind": "send"}, at(1541), SEAT_A)
+    early_house = house_address("USDT/ethereum", a["eth house"], at(1541), "early house")
+    def end_at(name):
+        def step(specs):
+            del specs[find(specs, name) + 1:]
+        return step
+    no_early_house = drop("house usdt", "house eth")
+    house_check = "an Ethereum authorization has a journaled house address on its network"
     refused = {
+        "an Ethereum authorization before any network house address": (mutated(no_early_house, after("usdt authorized", early_house), end_at("early house")), house_check),
+        "two Ethereum authorizations at the same nonce before any network house address": (mutated(no_early_house, before("usdt authorized", *early_request), after("usdt authorized", early_auth(0), early_house), end_at("early house")), house_check),
         "a mainnet launch that also names a test rail": (mutated(edit("launch", lambda s: s["body"]["rails"].insert(1, {"minimum": "10000", "rail": "BTC/bitcoin-regtest", "token": None}))), "rails are all mainnet or none"),
         "a faucet credit in a mainnet journal": (mutated(after("enrol A", mk("faucet_credit", {"credits": [{"amount": "10000000", "asset": "BTC"}, {"amount": "10000000000", "asset": "USDT"}], "day": 20412}, at(1), SEAT_A))), "no faucet_credit in a mainnet journal", ["covers the faucet's credit", "the block of faucet_credit has a balance"]),
         "a house address with no signature": (mutated(put("house eth", signers=[])), "house_address.operators has its type and grammar"),
@@ -1439,6 +1453,8 @@ def mainnet_plants():
         "an enrolment for an unknown seat": (mutated(fields("enrol B", seat="retail-3")), "pilot_account_enrolled.seat has its type and grammar"),
     }
     taken = {
+        "an Ethereum authorization after the other rail journals the network house": mutated(drop("house usdt")),
+        "two Ethereum authorizations at consecutive nonces after the network house address": mutated(before("usdt authorized", *early_request), end_at("usdt authorized"), after("usdt authorized", early_auth(1))),
         "an unknown_origin entry with an input of no address and one from an active owner wallet": mutated(after("credit btc", *no_address(("deposit_suspense", "unknown", {"asset": "BTC", "reason": "unknown_origin"}), 10000, 0, btc_suspense))),
         "a coin reused after the other withdrawal failed with its proof": mutated(btc_without_completion, after("btc sent", *btc_failed([1]), *btc_request_2(at(1508), 20000, 10000), btc_auth_2(at(1508)))),
         "a withdrawal only authorized, failed from requested with its proof": mutated(*only_authorized, after("btc authorized", *btc_failed([1]))),
