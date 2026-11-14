@@ -6988,10 +6988,42 @@ async fn withdrawal_repeat_returns_the_same_id_and_conflict_writes_nothing() {
 async fn withdrawal_answer_waits_until_the_balance_is_archived() {
     let s = funded_withdrawal_server().await;
     let key = s.withdraw_key(A, &["127.0.0.1/32"]).await;
+    let db = connect(&s.parts.journal_admin).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let sample: i64 = loop {
+            let sample: Option<i64> = db
+                .query_one(
+                    "SELECT max(seq) FROM journal WHERE kind = 'clock_sample'",
+                    &[],
+                )
+                .await
+                .expect("the startup sample")
+                .get(0);
+            if let Some(sample) = sample {
+                break sample;
+            }
+            tokio::time::sleep(fbx_budget::TICK).await;
+        };
+        loop {
+            let (status, body) = reqwest_lite::Client::new()
+                .send(s.addr, "GET", "/v1/markets", &[], Vec::new())
+                .await;
+            let v: Value = serde_json::from_slice(&body).expect("json");
+            let archived = status == 200
+                && v["watermark"]["seq"]
+                    .as_u64()
+                    .is_some_and(|seq| i64::try_from(seq).is_ok_and(|seq| seq >= sample));
+            if archived {
+                break;
+            }
+            tokio::time::sleep(fbx_budget::TICK).await;
+        }
+    })
+    .await
+    .expect("the startup step is archived before the bucket is held");
     s.parts.cut.hold(true);
     let answer = s.call(&key, "POST", "/v1/withdrawals", withdrawal("0.001"));
     tokio::pin!(answer);
-    let db = connect(&s.parts.journal_admin).await;
     loop {
         tokio::select! {
             result = &mut answer => panic!("answer escaped archive wait: {result:?}"),
@@ -7050,4 +7082,184 @@ async fn concurrent_withdrawals_with_conflicting_terms_create_one_record() {
         .expect("count")
         .get(0);
     assert_eq!(count, 1);
+}
+
+#[tokio::test]
+async fn withdrawal_cancel_is_private_and_returns_the_hold() {
+    let s = funded_withdrawal_server().await;
+    s.app.open_account(B).await.expect("account");
+    let owner = s.withdraw_key(A, &["127.0.0.1/32"]).await;
+    let other = s.withdraw_key(B, &["127.0.0.1/32"]).await;
+    let (status, created) = s
+        .call(&owner, "POST", "/v1/withdrawals", withdrawal("0.001"))
+        .await;
+    assert_eq!(status, 201, "{created}");
+    let target = format!("/v1/withdrawals/{}", created["id"]);
+    let (status, denied) = s.call(&other, "DELETE", &target, Value::Null).await;
+    assert_eq!((status, denied["code"].as_str()), (404, Some("withdrawal")));
+    let (status, list) = s.call(&owner, "GET", "/v1/withdrawals", Value::Null).await;
+    assert_eq!(status, 200, "{list}");
+    assert_eq!(list["withdrawals"][0]["state"], "requested");
+    let (status, cancelled) = s.call(&owner, "DELETE", &target, Value::Null).await;
+    assert_eq!(
+        (status, &cancelled["id"], cancelled["state"].as_str()),
+        (200, &created["id"], Some("cancelled"))
+    );
+    let (status, repeat) = s.call(&owner, "DELETE", &target, Value::Null).await;
+    assert_eq!(status, 200, "{repeat}");
+    let (status, balance) = s.call(&owner, "GET", "/v1/balance", Value::Null).await;
+    assert_eq!(status, 200, "{balance}");
+    assert_eq!(balance["btc_held"], "0");
+}
+
+#[tokio::test]
+async fn withdrawal_list_pages_in_descending_order() {
+    let s = funded_withdrawal_server().await;
+    let key = s.withdraw_key(A, &["127.0.0.1/32"]).await;
+    let (_, first) = s
+        .call(&key, "POST", "/v1/withdrawals", withdrawal("0.001"))
+        .await;
+    let mut next = withdrawal("0.002");
+    next["client_id"] = json!(2);
+    let (_, second) = s.call(&key, "POST", "/v1/withdrawals", next).await;
+    let (status, page) = s
+        .call(&key, "GET", "/v1/withdrawals?limit=1", Value::Null)
+        .await;
+    assert_eq!(status, 200, "{page}");
+    assert_eq!(page["withdrawals"][0]["id"], second["id"]);
+    assert_eq!(page["next"], second["id"]);
+    let path = format!("/v1/withdrawals?limit=1&before={}", page["next"]);
+    let (_, page) = s.call(&key, "GET", &path, Value::Null).await;
+    assert_eq!(page["withdrawals"][0]["id"], first["id"]);
+    assert!(page["next"].is_null());
+}
+
+#[tokio::test]
+async fn custody_routes_apply_session_assurance_and_csrf() {
+    let sessions: Sessions = Arc::default();
+    for (cookie, level) in [("aal1", "aal1"), ("aal2", "aal2")] {
+        sessions.lock().expect("sessions").insert(
+            format!("ory_kratos_session={cookie}"),
+            kratos_session(cookie, IDENTITY_X, level, true, true),
+        );
+    }
+    let kratos = kratos_whoami(Arc::clone(&sessions)).await;
+    let p = parts().await;
+    let writer = custody_address_writer(&p).await;
+    let s = Box::pin(serve_writer(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        session_config(&kratos, None),
+        writer,
+    ))
+    .await;
+    for (method, target) in [
+        (
+            "GET",
+            "/v1/deposit-address?asset=BTC&network=bitcoin-regtest",
+        ),
+        ("GET", "/v1/deposits"),
+        ("GET", "/v1/withdrawals"),
+        ("POST", "/v1/withdrawals"),
+        ("DELETE", "/v1/withdrawals/1"),
+    ] {
+        let (status, v, _) = s
+            .with_cookie("ory_kratos_session=aal1", method, target, &[], &Value::Null)
+            .await;
+        assert_eq!(
+            (status, v["code"].as_str()),
+            (403, Some("aal")),
+            "{target}: {v}"
+        );
+        let (status, v, _) = s
+            .with_cookie("ory_kratos_session=aal2", method, target, &[], &Value::Null)
+            .await;
+        if method == "GET" {
+            assert_eq!(status, 200, "{target}: {v}");
+        } else {
+            assert_eq!(
+                (status, v["code"].as_str()),
+                (403, Some("csrf")),
+                "{target}: {v}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn withdrawal_cancel_after_preparation_is_refused() {
+    let p = parts().await;
+    let mut writer = custody_address_writer(&p).await;
+    let rail = "BTC/bitcoin-regtest";
+    let address = "bcrt1qdepositaddressforaccountaaaaaaaaaa";
+    writer.request_address(A, rail).expect("ask");
+    writer
+        .address(A, rail, address.to_owned(), now_micros())
+        .await
+        .expect("address");
+    writer
+        .credit(
+            rail,
+            fbx_journal::Identity {
+                amount: 100_000_000_u128.into(),
+                k: 0,
+                network: "bitcoin-regtest".to_owned(),
+                to: address.to_owned(),
+                token: None,
+                txid: [1; 32],
+            },
+            fbx_journal::Block {
+                hash: [2; 32],
+                height: 1,
+            },
+            now_micros(),
+        )
+        .await
+        .expect("credit");
+    let id = writer
+        .request_withdrawal(
+            A,
+            rail,
+            "bcrt1qqypqxpq9qcrsszg2pvxq6rs0zqg3yyc5phstwt".to_owned(),
+            100_000,
+            1,
+            now_micros(),
+        )
+        .await
+        .expect("request")
+        .seq();
+    writer
+        .prepared(
+            fbx_journal::CustodyEvent::WithdrawalPrepared {
+                id,
+                attempt: 1,
+                kind: fbx_journal::AttemptKind::Send,
+                change: Some(1),
+                expiry: None,
+                network_fee: 1_410,
+                tx: vec![1; 40],
+                txid: [1; 32],
+            },
+            now_micros(),
+        )
+        .await
+        .expect("prepared");
+    archive_all(&mut writer).await;
+    let s = Box::pin(serve_writer(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        config(),
+        writer,
+    ))
+    .await;
+    let key = s.withdraw_key(A, &["127.0.0.1/32"]).await;
+    let (status, answer) = s
+        .call(
+            &key,
+            "DELETE",
+            &format!("/v1/withdrawals/{id}"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!((status, answer["code"].as_str()), (409, Some("state")));
 }
