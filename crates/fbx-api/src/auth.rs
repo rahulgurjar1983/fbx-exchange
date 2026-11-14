@@ -5,6 +5,7 @@
 
 use std::io::Read;
 use std::net::{IpAddr, SocketAddr};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -264,8 +265,18 @@ fn parse_invites(bytes: &[u8]) -> Result<Vec<String>, ProxyError> {
 }
 
 fn read_invites(path: &Path) -> Result<Vec<String>, ProxyError> {
-    let file = std::fs::File::open(path)
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
         .map_err(|e| ProxyError(format!("cannot read invite file: {e}")))?;
+    if !file
+        .metadata()
+        .map_err(|e| ProxyError(format!("cannot read invite file: {e}")))?
+        .is_file()
+    {
+        return Err(ProxyError("invite file is not a regular file".to_owned()));
+    }
     let mut bytes = Vec::new();
     file.take(
         u64::try_from(INVITE_FILE_LIMIT)
@@ -813,7 +824,9 @@ impl Inner {
             || (method == Method::POST
                 && matches!(
                     path,
-                    "/self-service/registration" | "/self-service/verification"
+                    "/self-service/registration"
+                        | "/self-service/verification"
+                        | "/self-service/login"
                 )) {
             settings_target(path, uri.query())?
         } else {
