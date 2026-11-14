@@ -14,7 +14,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use fbx_core::engine::{EngineConfig, Place, QueuedRequest, Reply, TimeInForce};
 use fbx_core::{AccountId, Lots, OrderId, Price, Side};
-use fbx_journal::{MAX_JSON_INT, MarketLimits, Position, reject_name};
+use fbx_journal::{Asset, MAX_JSON_INT, MarketLimits, Position, reject_name};
 use fbx_server::{Handled, Markets, Request, Writer};
 use hmac::Mac;
 use ipnet::IpNet;
@@ -92,6 +92,10 @@ pub struct AppConfig {
     pub key_management_burst: u32,
     /// Key management requests replenished per minute for an account.
     pub key_management_per_minute: u32,
+    /// Withdrawal requests an account may make in a burst.
+    pub withdrawal_burst: u32,
+    /// Withdrawal requests replenished per minute for an account.
+    pub withdrawal_per_minute: u32,
     /// Requests a second allowed from one address before its key is looked up.
     pub peer_requests_per_second: u32,
     /// The one hop whose `X-Forwarded-For` names the client.
@@ -178,6 +182,8 @@ struct AppState {
     seal_interval_ms: u64,
     rate: Mutex<Buckets<AccountId>>,
     key_management: Mutex<crate::sign_in::Keyed<AccountId>>,
+    withdrawal: Mutex<crate::sign_in::Keyed<AccountId>>,
+    rails: Vec<fbx_journal::Rail>,
     config: AppConfig,
     kratos: reqwest::Client,
     opening: Mutex<std::collections::HashSet<String>>,
@@ -265,6 +271,14 @@ enum Command {
         creation: crate::keys::PendingCreation,
         reply: oneshot::Sender<Result<Position, CreationError>>,
     },
+    Withdrawal {
+        account: AccountId,
+        rail: String,
+        to: String,
+        amount: u128,
+        client_id: u64,
+        reply: Replier,
+    },
     Write {
         request: Request,
         reply: Replier,
@@ -286,6 +300,33 @@ async fn generation_first(journal: &Client, generation: u128) -> Result<Option<S
         .await
         .map_err(|e| format!("the journal's first record of this generation: {e}"))?
         .and_then(|row| row.get::<_, Option<String>>(0)))
+}
+
+fn withdrawal_limiter(config: &AppConfig) -> Mutex<crate::sign_in::Keyed<AccountId>> {
+    Mutex::new(governor::RateLimiter::hashmap_with_clock(
+        crate::sign_in::quota(
+            config.withdrawal_per_minute,
+            config.withdrawal_burst,
+            fbx_budget::WITHDRAWAL_WINDOW,
+        ),
+        crate::sign_in::TokioClock,
+    ))
+}
+
+fn check_rate_config(config: &AppConfig) -> Result<(), String> {
+    if config.key_management_burst == 0 {
+        return Err("key_management_burst must be above 0".to_owned());
+    }
+    if config.key_management_per_minute == 0 {
+        return Err("key_management_per_minute must be above 0".to_owned());
+    }
+    if config.withdrawal_burst == 0 {
+        return Err("withdrawal_burst must be above 0".to_owned());
+    }
+    if config.withdrawal_per_minute == 0 {
+        return Err("withdrawal_per_minute must be above 0".to_owned());
+    }
+    Ok(())
 }
 
 impl App {
@@ -482,12 +523,8 @@ impl App {
             config,
             backup,
         } = startup;
-        if config.key_management_burst == 0 {
-            return Err("key_management_burst must be above 0".to_owned());
-        }
-        if config.key_management_per_minute == 0 {
-            return Err("key_management_per_minute must be above 0".to_owned());
-        }
+        check_rate_config(&config)?;
+        let rails = writer.custody_rails();
         let current = writer.head().generation().get();
         let first = generation_first(&journal, current).await?;
         if first.as_deref() == Some("region_loss_recovery") {
@@ -557,6 +594,8 @@ impl App {
                     ),
                     crate::sign_in::TokioClock,
                 )),
+                withdrawal: withdrawal_limiter(&config),
+                rails,
                 config,
                 kratos: reqwest::Client::builder()
                     .redirect(reqwest::redirect::Policy::none())
@@ -785,6 +824,7 @@ impl App {
             .route("/v1/markets", get(markets))
             .route("/v1/balance", get(balance))
             .route("/v1/deposit-address", get(deposit_address))
+            .route("/v1/withdrawals", post(withdrawal))
             .route("/v1/orders/open", get(open_orders))
             .route("/v1/orders", post(place).delete(cancel_all))
             .route(
@@ -901,16 +941,14 @@ async fn run<C: Clock + 'static, F: Feed>(
                         let result = service.change_key_scopes(change).await.map_err(|e| e.to_string());
                         let _ = reply.send(result);
                     }
-                    Command::RevokeKey { account, id, reply } => {
-                        let result = service.revoke_key(account, id).await.map_err(|e| e.to_string());
-                        let _ = reply.send(result);
-                    }
+                    Command::RevokeKey { account, id, reply } => { let _ = reply.send(service.revoke_key(account, id).await.map_err(|e| e.to_string())); }
                     Command::CreateKey { creation, reply } => {
                         let result = service.create_key(creation).await.map_err(|e| {
                             if e.is_refused() { CreationError::Refused } else { CreationError::Failed }
                         });
                         let _ = reply.send(result);
                     }
+                    Command::Withdrawal { account, rail, to, amount, client_id, reply } => withdrawal_result(&mut pending, reply, service.withdrawal(account, &rail, to, amount, client_id).await, service.writer().head()),
                     Command::Write { request, reply } => match service.handle(request).await {
                         Ok(handled) => pending.push((reply, write_answer(&handled), true)),
                         Err(refusal) => {
@@ -968,6 +1006,46 @@ async fn run<C: Clock + 'static, F: Feed>(
             continue;
         }
         pending = release_ready(&mut service, pending);
+    }
+}
+
+fn withdrawal_result(
+    pending: &mut Vec<PendingAnswer>,
+    reply: Replier,
+    result: Result<(Position, Position, bool), Refusal>,
+    head: Position,
+) {
+    match result {
+        Ok((id, watermark, new)) => pending.push((
+            reply,
+            Answer {
+                status: if new {
+                    StatusCode::CREATED
+                } else {
+                    StatusCode::OK
+                },
+                body: json!({"id": id.seq()}),
+                watermark,
+                deposit: None,
+            },
+            true,
+        )),
+        Err(Refusal::Withdrawal(reason)) => {
+            let error = ApiError::from(Refusal::Withdrawal(reason));
+            pending.push((
+                reply,
+                Answer {
+                    status: error.status,
+                    body: json!({"code": error.code, "message": error.message}),
+                    watermark: head,
+                    deposit: None,
+                },
+                false,
+            ));
+        }
+        Err(refusal) => {
+            let _ = reply.send(Err(Fail::Refused(refusal)));
+        }
     }
 }
 
@@ -1057,7 +1135,9 @@ impl Command {
                 let _ = reply.send(Err("the writer has stopped".to_owned()));
                 return;
             }
-            Self::Write { reply, .. } | Self::Read { reply, .. } => reply,
+            Self::Withdrawal { reply, .. }
+            | Self::Write { reply, .. }
+            | Self::Read { reply, .. } => reply,
         };
         let _ = reply.send(outcome);
     }
@@ -1122,6 +1202,8 @@ fn read_answer(writer: &Writer, account: AccountId, read: &Read) -> Answer {
                 "usdt_reserved": f.usdt_reserved.to_string(),
                 "btc_available": f.btc_available.to_string(),
                 "btc_reserved": f.btc_reserved.to_string(),
+                "btc_held": decimal(writer.held(account, Asset::Btc), 8),
+                "usdt_held": decimal(writer.held(account, Asset::Usdt), 6),
                 "fee_reserved": fee.to_string(),
             })
         }
@@ -1305,6 +1387,19 @@ impl From<Refusal> for ApiError {
                 "ledger_id",
                 "an account id starting with ff, the ledgers' prefix",
             ),
+            Refusal::Withdrawal(reason) => {
+                let (status, code) = match reason {
+                    fbx_server::Reason::ClientId => (StatusCode::CONFLICT, "client_id"),
+                    fbx_server::Reason::Paused => (StatusCode::SERVICE_UNAVAILABLE, "paused"),
+                    fbx_server::Reason::Frozen => (StatusCode::FORBIDDEN, "frozen"),
+                    fbx_server::Reason::Insufficient => (StatusCode::CONFLICT, "insufficient"),
+                    fbx_server::Reason::Limit => (StatusCode::CONFLICT, "limit"),
+                    fbx_server::Reason::Clock => (StatusCode::SERVICE_UNAVAILABLE, "clock"),
+                    fbx_server::Reason::NoWithdrawal => (StatusCode::NOT_FOUND, "withdrawal"),
+                    fbx_server::Reason::NotRequested => (StatusCode::CONFLICT, "state"),
+                };
+                Self::new(status, code, code)
+            }
             Refusal::Failed(_) => Self::stopped(),
         }
     }
@@ -2319,6 +2414,120 @@ fn order_id(raw: &str) -> Result<OrderId, ApiError> {
             "range",
             "an order id is from 0 to 2^53 - 1",
         )),
+    }
+}
+
+fn withdrawal_error(code: &'static str) -> ApiError {
+    ApiError::new(StatusCode::BAD_REQUEST, code, format!("invalid {code}"))
+}
+
+fn withdrawal_amount(raw: &str, precision: u32) -> Option<u128> {
+    let (whole, fraction) = raw.split_once('.').unwrap_or((raw, ""));
+    if whole.is_empty()
+        || !whole.bytes().all(|b| b.is_ascii_digit())
+        || !fraction.bytes().all(|b| b.is_ascii_digit())
+        || (raw.contains('.') && fraction.is_empty())
+        || fraction.len() > usize::try_from(precision).ok()?
+    {
+        return None;
+    }
+    let scale = 10_u128.checked_pow(precision)?;
+    let units = whole.parse::<u128>().ok()?.checked_mul(scale)?;
+    let fractional = if fraction.is_empty() {
+        0
+    } else {
+        fraction.parse::<u128>().ok()?.checked_mul(
+            10_u128.checked_pow(precision.checked_sub(u32::try_from(fraction.len()).ok()?)?)?,
+        )?
+    };
+    units
+        .checked_add(fractional)
+        .filter(|n| *n <= fbx_journal::AMOUNT_BOUND)
+}
+
+async fn withdrawal(
+    State(st): Shared,
+    ConnectInfo(peer): Peer,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let account = match st
+        .auth(&method, &uri, &headers, &body, peer, Scope::Withdraw)
+        .await
+    {
+        Ok(account) => account,
+        Err(e) => return st.error(e),
+    };
+    let admitted = {
+        let limiter = st.withdrawal.lock().unwrap_or_else(PoisonError::into_inner);
+        crate::sign_in::admitted(&limiter, &account)
+    };
+    if !admitted {
+        return st.error(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate",
+            "over the withdrawal limit",
+        ));
+    }
+    let parsed = (|| {
+        let v = parse_json(&body)?;
+        let asset = v
+            .get("asset")
+            .and_then(Value::as_str)
+            .ok_or_else(|| withdrawal_error("rail"))?;
+        let network = v
+            .get("network")
+            .and_then(Value::as_str)
+            .ok_or_else(|| withdrawal_error("rail"))?;
+        let rail = format!("{asset}/{network}");
+        let terms = st
+            .rails
+            .iter()
+            .find(|r| r.id == rail && matches!(asset, "BTC" | "USDT"))
+            .ok_or_else(|| withdrawal_error("rail"))?;
+        let to = v
+            .get("to")
+            .and_then(Value::as_str)
+            .and_then(|a| fbx_journal::withdrawal_address(network, a))
+            .ok_or_else(|| withdrawal_error("address"))?;
+        let amount = v
+            .get("amount")
+            .and_then(Value::as_str)
+            .and_then(|a| withdrawal_amount(a, if asset == "BTC" { 8 } else { 6 }))
+            .filter(|a| *a >= terms.minimum)
+            .ok_or_else(|| withdrawal_error("amount"))?;
+        let client_id = v
+            .get("client_id")
+            .and_then(Value::as_u64)
+            .filter(|id| *id > 0 && *id <= MAX_JSON_INT)
+            .ok_or_else(|| withdrawal_error("client_id"))?;
+        Ok::<_, ApiError>((rail, to, amount, client_id))
+    })();
+    let (rail, to, amount, client_id) = match parsed {
+        Ok(parsed) => parsed,
+        Err(e) => return st.error(e),
+    };
+    if let Err(e) = st.gate() {
+        return st.error(e);
+    }
+    match st
+        .send(
+            |reply| Command::Withdrawal {
+                account,
+                rail,
+                to,
+                amount,
+                client_id,
+                reply,
+            },
+            Fail::Pending,
+        )
+        .await
+    {
+        Ok(answer) => st.answer(answer),
+        Err(e) => st.error(e.into()),
     }
 }
 

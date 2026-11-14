@@ -99,6 +99,9 @@ pub const SIGN_IN_WINDOW: Duration = ms(60_000);
 
 /// The key management rate limit window (spec 1k).
 pub const KEY_MANAGEMENT_WINDOW: Duration = ms(60_000);
+
+/// The refill window for an account's withdrawal requests.
+pub const WITHDRAWAL_WINDOW: Duration = ms(60_000);
 /// Login submissions per address unit (an IPv4 address or IPv6 /64), a minute (spec 1i).
 pub const SIGN_IN_LOGINS_PER_UNIT: u32 = 60;
 /// Login submissions per IPv6 /48, a minute (spec 1i).

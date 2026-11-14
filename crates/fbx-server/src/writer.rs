@@ -1112,6 +1112,15 @@ impl Writer {
         Ok(AddressAsk::Queued)
     }
 
+    /// The immutable custody rails for the current journal.
+    #[must_use]
+    pub fn custody_rails(&self) -> Vec<fbx_journal::Rail> {
+        self.book
+            .ledgers
+            .as_ref()
+            .map_or_else(Vec::new, |l| l.terms().rails().to_vec())
+    }
+
     /// The accounts waiting for a deposit address on the rail, by id.
     #[must_use]
     pub fn address_requests(&self, rail: &str) -> Vec<AccountId> {

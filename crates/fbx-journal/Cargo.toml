@@ -10,6 +10,9 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+bech32 = "0.11"
+bs58 = { version = "0.5", features = ["check"] }
+sha3 = "0.12"
 ed25519-dalek = "3"
 fbx-core = { path = "../fbx-core" }
 num-bigint = "0.4"

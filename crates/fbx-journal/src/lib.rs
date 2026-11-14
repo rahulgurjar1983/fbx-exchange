@@ -1,6 +1,7 @@
 #![doc = include_str!("../README.md")]
 #![deny(clippy::arithmetic_side_effects)]
 
+mod address;
 mod chain;
 mod commitment;
 mod custody;
@@ -13,6 +14,7 @@ mod record;
 mod segment;
 mod walk;
 
+pub use address::withdrawal_address;
 pub use chain::Chain;
 pub use commitment::{BOOK_BYTES, Commitment, SEAL_TAG, SealedOrder, SealedState};
 pub use custody::{
