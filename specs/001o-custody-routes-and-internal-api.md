@@ -1,0 +1,473 @@
+# Spec 1o: custody routes and the internal API
+
+Status: draft, after four Codex review rounds. Pilot slice 4. Builds what spec 3 ("The API", "The
+custody service"), spec 1c (section 5) and spec 1k (section 2) already decided; it designs only the
+parts they left open: the transport, the custody lease, the verified-run holder, the answers and
+the errors.
+
+## Why
+
+The writer can already journal every custody record (record format 2, steps 1 to 10). Nothing
+outside a test can reach those calls: there is no route for a user to see a deposit address or ask
+for a withdrawal, and no way for the custody service (fbx-custody, pilot slice 5) to call the
+exchange. This spec is that surface. No new record kind, no change to replay.
+
+## 1. The verified run
+
+Three rules wait on "the backup's verified run" (spec 3, "The backup rule"): an address is shown, an
+attempt is broadcast and a cursor is advanced only when the record is inside it.
+
+- The API process holds one **backup position** or none:
+  `{bucket, generation, seq, hash, verified_at}` (spec 1n section 3's five values).
+- **Source `verifier`** (production). Spec 1n builds the verifier and the route it submits to; this
+  spec builds the holder that route calls. The holder takes a checkpoint only when all of these
+  hold, and otherwise refuses it and keeps what it held:
+  1. `bucket` equals the configured `backup_bucket`;
+  2. `generation` is the active chain's;
+  3. the journal's record at `seq` on the active chain has exactly `hash`;
+  4. it is not behind the held position: on the same generation `seq` is at or above the held
+     `seq`, and an equal `seq` carries the same `hash`;
+  5. the API has a trusted time (spec 1's clock rule) and `verified_at` is not after it.
+
+  A change of the active chain's generation (a recovery) drops the held position at once. Until
+  spec 1n lands, a server configured with `verifier` holds no position and so shows no address.
+- **Source `primary`** (certification, CI and local runs, which have one region): the position is
+  the archive's acknowledged checkpoint (Records 3), read at each use: its generation, sequence
+  number and hash, the primary bucket's name, and `verified_at` the trusted time of the read. The
+  setting is `backup_position = "primary"`. It is refused at start for a mainnet journal (spec 1m,
+  "Production rules"), which must name `verifier`.
+- **Inside** means, at the moment of the check: the API has a trusted time; the position's
+  generation is the active chain's; the record's `seq` is at or below the position's; and
+  `verified_at` is at most 5 minutes before the trusted time and not after it (spec 1n section 3;
+  the bound lives in `fbx-budget`). With no position, no trusted time, a stale or future position,
+  or one of another generation, nothing is inside.
+- **When it is checked.** Never cached. For an answer that depends on it, the check is the last
+  step before the answer is released, after the wait for the archive (section 2): an answer that
+  waited while the position went stale, or while a recovery changed the chain, is given as if the
+  record were outside.
+
+## 2. User routes
+
+Authentication is spec 1 part 2's: a signed key request or an account session. The account always
+comes from authentication, never from the request. Admission of a key is spec 1k's (part B4a): the
+key's current state, permission and ranges, checked with the nonce in one transaction. A session is
+checked as every existing route checks it: the API accepts only a verified, active AAL2 session
+(spec 1i), for reads too. That is stricter than spec 1k's matrix asks of the three `GET` routes and
+never looser. `POST` and `DELETE` also need the CSRF token and origin; the `GET` routes do not.
+
+Each answer is held until the archive acknowledges the journal's head as it stood when the service
+task finished the call: the last record of the call's transaction (a request writes its
+`withdrawal_requested` and then a `balance`), not only its first. This is the watermark every
+existing answer waits on (Records 3). During a records outage each route answers 503 `records`.
+
+Amounts in requests and answers are decimal strings in the asset's unit (`"0.00015"` BTC, `"12.5"`
+USDT), exact to the base unit, with no exponent, sign or leading `+`; anything else is refused
+(spec 3, "Units"). `asset` and `network` together name the rail `<asset>/<network>`.
+
+| Route | Permission | Answer |
+| --- | --- | --- |
+| `GET /v1/deposit-address?asset=&network=` | read | 200 `{"state":"ready","address":…}` or `{"state":"pending"}` |
+| `GET /v1/deposits?before=&limit=` | read | 200 `{"pending":[…],"deposits":[…],"next":cursor or null}` |
+| `GET /v1/withdrawals?before=&limit=` | read | 200 `{"withdrawals":[…],"next":cursor or null}` |
+| `POST /v1/withdrawals` `{client_id, asset, network, to, amount}` | withdraw | 201 `{"id":…}`; a repeat of `client_id` with the same terms answers 200 with the first id |
+| `DELETE /v1/withdrawals/{id}` | withdraw | 200 `{"id":…,"state":"cancelled"}` |
+
+### Deposit address
+
+`ready` only when the account's `deposit_address` record on the rail exists and is inside the
+verified run (section 1). Otherwise `pending`; if no record exists the account is queued once
+(`Writer::request_address`). A `GET` never writes a record. Refused: 400 `rail` for a rail the
+journal does not have or a gas asset's rail.
+
+The record's position comes from the writer, which keeps it with the binding: replay rebuilds it,
+and a writer restored from an encoding-4 snapshot reads it from the journal by the record's key
+(spec 1c section 5, "Repeats are calls, not records"). A new writer call returns the bound address
+with that position.
+
+### Deposits
+
+One entry per transfer (per identity, spec 1c section 4): the state of its **latest occurrence**.
+An earlier occurrence that was removed before the transfer was included again is not listed apart;
+the journal keeps it. This is what the writer and the snapshot retain, so the list is the same
+after a restart, a snapshot restore and a recovery. An encoding-4 snapshot holds neither an entry's
+`reason` nor its rail: the restore's read of the journal fills them in, as it does every record
+position (spec 1c section 6; `Ledgers::from_encoding_4` and `fill_from`). The writer's view of a
+disposition gains the account it was credited out to (`credited_to`), which the snapshot holds.
+
+- **Whose.** A `deposit_credited` entry belongs to the account credited. A `deposit_suspense`
+  entry belongs to the account its identity's `to` address is bound to, if any, until it is
+  credited out; once `suspense_credited` names an account, the entry belongs to that account only
+  and shows as `credited`. A removed entry stays with whoever it belonged to when it was removed.
+  House, foreign and quarantined transfers are nobody's and are never listed.
+- **Each entry:** `asset`, `network`, `txid`, `k`, `amount`, `state` (`credited`, `suspense`,
+  `removed`), `reason` (while `suspense`), `block` (`hash` and `height`).
+- **Order and paging.** By block height, highest first, then by the identity's canonical JSON:
+  a complete key, so no two entries tie. `limit` is 1 to 100 (default 50). `next` is an opaque
+  cursor holding the last entry's whole key; `before` takes it and the page holds the entries
+  strictly after that key. A cursor that does not parse is 400 `cursor`. Each page is computed
+  from the state at its own call. An entry whose block changes between two pages (removed and
+  included again) can show on both or on neither; a client that needs an exact view reads to
+  `next` null and reads again.
+- **Pending** is apart and not paged: the deposits the custody service last reported (section 3,
+  `pending`) whose `to` is an address bound to the account on the report's rail's network, whose
+  `token` is that rail's, and whose identity has no **live** journaled disposition. A transfer
+  that was removed and is seen again before its new inclusion is final therefore shows twice: its
+  `removed` entry in the list and its new inclusion here. Each: `asset`, `network`, `txid`, `k`,
+  `amount`, `confirmations`. At most 100, fewest confirmations first, then
+  by the identity's canonical JSON; `"pending_more": true` is added when there were more. Given on
+  the first page only (no `before`). It is display only and can lag or vanish (section 3).
+
+### Withdrawals
+
+The account's withdrawals, highest id first: `id`, `client_id`, `asset`, `network`, `to`,
+`amount`, `fee`, `state` (`requested`, `sending`, `in_flight`, `completed`, `cancelled`, `failed`),
+and its attempts, each with `attempt`, `txid` (null until sent), `block` (once completed) and
+`confirmations` (from the custody service's last report, else null). `limit` as above; `next` is
+the last id of the page and `before` takes it. Ids only grow, so a withdrawal requested between
+two pages never moves a later page.
+
+### Request
+
+`client_id` is an integer from 1 to 2^53 − 1.
+
+- **Checks on the request alone run at the route,** against the journal's rails, which never
+  change while a writer runs: the rail, the address (below), the amount's grammar and the rail's
+  minimum, and the `client_id`'s range. The writer checks the rail, the minimum and the range
+  again as replay does; neither answer can differ.
+- **Every check that reads changing state runs inside the writer's one request call, with the
+  write,** in this order: the repeat, the conflict, the pause, then the writer's `request_check`
+  (spec 1c section 4: the freeze, the funds, the gross flow, the day, the daily limits). The
+  service task runs one command at a time and a reconciliation is one of its commands, so nothing
+  can change between a check and the write. The route decides none of them.
+- **Repeat and conflict come first.** Today the writer answers any reuse of a `client_id` with the
+  first record. It is changed to compare terms: the same `rail`, `to` and `amount` is a repeat
+  (the first id, nothing written); anything else is refused `client_id`, nothing written. A repeat
+  is answered whatever the state is now: a request that was taken and is sent again while the
+  asset is paused, the account frozen or the day's limit spent answers 200 with the first id. A
+  conflict is refused `client_id` in those states too. These are rules of the call, not of replay.
+- **Pause.** Spec 3's API refuses a request while the asset is paused; record format 2 itself
+  takes the record (spec 1c section 4). So the pause is a rule of the call too: the writer's
+  request call applies it after the repeat and the conflict and before `request_check`; replay
+  does not apply it.
+- **Typed outcomes.** A refusal of the writer's request and cancel calls carries a typed reason
+  (an enum), and the service's calls return a typed result (new, repeat, or the refusal's
+  reason), so the route never matches on message text. The service task runs one command at a
+  time, so it tells new from repeat by whether the journal's head moved in the call.
+
+Outcomes in the order they are decided; the first that applies answers, and a refusal writes
+nothing. The first four rows are the route's; the rest are the writer's call:
+
+| Status, code | When |
+| --- | --- |
+| 400 `rail` | no such rail in the journal, or a gas asset's rail |
+| 400 `address` | `to` is not a valid address of the rail's network |
+| 400 `amount` | not a decimal of the asset's unit, finer than the base unit, or below the rail's minimum |
+| 400 `client_id` | out of range |
+| 200, the first id | the account used this `client_id` for the same `rail`, `to` and `amount` (a repeat) |
+| 409 `client_id` | the account used this `client_id` for different terms |
+| 503 `paused` | withdrawals on the asset are paused (a shortage is unreconciled) |
+| 403 `frozen` | the account is frozen (it owes a debt) |
+| 409 `insufficient` | above the account's `available`, or the account holds nothing yet |
+| 409 `limit` | it would pass the asset's gross-flow bound |
+| 503 `clock` | the request's UTC day is before the asset's newest request's |
+| 409 `limit` | it would pass the account's daily limit in force, or else the exchange's |
+| 201, a new id | otherwise |
+
+### Cancel
+
+Only the owner's withdrawal, only while `requested`. 404 `withdrawal` for an id that is not a
+withdrawal of this account (another account's id answers the same 404, so ids leak nothing); 409
+`state` once it is `sending` or later; a repeat of a cancel answers 200. Checked and written in one
+turn of the service task, as a request is.
+
+### Balance
+
+`GET /v1/balance` gains `btc_held` and `usdt_held` (the amounts held for withdrawals), so a user
+sees where a requested withdrawal's money is.
+
+### Address validity
+
+Decided by the network part of the rail id, with maintained crates, not hand-written parsers:
+
+- `bitcoin*`: the `bitcoin` crate's `Address` parse, then `require_network` for the rail's network
+  (`bitcoin` mainnet, `bitcoin-testnet4` testnet4, `bitcoin-regtest` regtest);
+- `ethereum*`: `0x` and 40 hex digits; all lower case is taken, mixed case must pass the EIP-55
+  checksum (`alloy-primitives`' `Address::parse_checksummed`); the journaled `to` is the lower
+  case form; the zero address is refused;
+- `tron*`: base58check with version byte `0x41` and 21 bytes (`bs58` with its `check` feature).
+
+The address must also match record format 2's address grammar. An address that passes here and
+that the network still refuses is failed later by the custody service (spec 3, step 3).
+
+### Not here
+
+Rate limits are spec 1k part B6's (`withdrawal`). Enrolment, the owner inventory and rail states
+are spec 1m's and attach to these routes there.
+
+## 3. The internal API
+
+Two more listeners, apart from the public one and from each other. The **custody listener**
+serves `/internal/v1/…` to the custody service. The **operator listener** serves `/operator/v1/…`
+to the operator's command line. No listener routes another's prefix. A role is its listener: no
+call is authorised by reading a field of a certificate.
+
+- **Transport.** HTTP/1.1 and JSON over mutual TLS (rustls through `axum-server`, already used by
+  the tests). Each listener requires a client certificate that chains to **its own** CA
+  (`WebPkiClientVerifier`, no anonymous clients): `custody_ca` for the custody listener,
+  `operator_ca` for the operator listener. **The two trust sets must not overlap:** the start
+  reads every certificate of both files as a trust anchor (`rustls-webpki`'s
+  `anchor_from_trusted_cert`) and refuses, naming both settings, if any anchor of one has the same
+  subject public key as an anchor of the other. Two files holding one CA, a bundle that shares one
+  CA, and one CA key under two certificates are all refused: comparing file paths or bytes would
+  let each of them through. **A client certificate is issued by the listener's CA itself:** the
+  verifier (a thin wrapper that hands everything else to `WebPkiClientVerifier`) refuses a
+  handshake whose client sends any intermediate certificate. So an intermediate CA that both roots
+  have signed admits nobody. What is left is the CA's own act: whoever holds a role's CA key can
+  issue that role a certificate for any key, the custody service's included; that is what holding
+  the key means, and the operator CA's key stays offline (slice 9). The server presents
+  `internal_cert` with `internal_key`. Settings: `custody_listen`, `custody_ca`,
+  `operator_listen`, `operator_ca`, `internal_cert`, `internal_key` (files owner-only, checked at
+  start). A listener not configured is not served. **There is no plain mode.** Spec 3 allowed
+  plain HTTP on loopback; this spec does not, on any address or journal: a plain listener cannot
+  tell the custody service from the operator or from any other local process, so it would open
+  `suspense_credit` and `house_address` to all of them. A listener configured without its CA, the
+  certificate or the key stops the start. Tests and the local stack make their certificates with
+  `rcgen`, already a test dependency. The start refuses two listeners on one address.
+- **Why the roles are apart.** `house_adjust` and `limits_change` carry two operator signatures
+  that replay verifies. `house_address` and `suspense_credit` do not, so only the transport
+  stands between the custody service's certificate and those two calls. A custody certificate
+  cannot connect to the operator listener.
+- **Shape.** Reads are `GET` with query parameters; writes are `POST` with a JSON body: one
+  object whose fields are exactly the call's own (the table's) and, on every custody write that
+  section 4 fences, `holder` (32 lower-case hex) and `token` (an integer) beside them at the top
+  level. `lease` carries `holder` alone. Operator calls carry neither. Any other field, a missing
+  field and a value outside its grammar are 400 `malformed`. Where a request
+  field is also a record field it has that record field's grammar (spec 1c section 4): amounts are
+  base-unit decimal strings, `identity`, `block`, `proof` and `position` are the objects defined
+  there. A stopped writer or a records outage is 503. A refusal by the writer is 409
+  `{"code":"refused","reason":…}` and writes nothing.
+- **A write's answer** is 200 `{"position":{"generation":…,"seq":…},"first":bool,…}`, held until
+  the archive acknowledges the head the call left (as in section 2). `position` is the record the
+  call answers; `first` is true when this call wrote it.
+
+Each call, its own request fields (`holder` and `token` are not repeated in each row), and what a
+second identical call does:
+
+| Call | Request | A second call | Extra in the answer |
+| --- | --- | --- | --- |
+| `POST lease` | `{holder}` | section 4 | `token`, `lease_ms` |
+| `GET verified_run` | | read | `bucket`, `generation`, `seq`, `hash`, `verified_at`; 503 `backup` when section 1 holds no position inside the freshness bound |
+| `GET address_requests?rail=` | | read | `accounts` |
+| `POST address` | `{account, rail, address}` | answers the first record | |
+| `POST credit` | `{rail, identity, block}` | answers the live record (spec 1c section 5) | `kind` (`credited`, `suspense`, `house_funded`, `foreign`, `quarantined`), `reason` when it has one, `occurrence` |
+| `POST removed` | `{identity, occurrence}` | answers the first record | |
+| `POST pending` | `{rail, deposits, attempts}` | replaces the rail's report | none: 200 `{}`; no record, no `position` |
+| `GET watch?rail=` | | read | spec 1c section 5's `watch` |
+| `GET withdrawals?rail=` | | read | spec 1c section 5's `withdrawals` |
+| `POST prepared` | `{id, attempt, kind, tx, txid, network_fee, change, expiry}` | answers the first record | |
+| `POST broadcast` | `{id, attempt, result, reason}` | **writes another record** (one per broadcast, spec 1c section 4); `first` is always true | |
+| `POST sent` | `{id, attempt, txid}` | answers the first record | |
+| `POST completed` | `{id, attempt, txid, block, network_fee}` | answers the live record, in spec 1c section 5's order | `occurrence` |
+| `POST reopened` | `{id, attempt, occurrence}` | answers the reopening record | `records` (1, or 3 for the three-record form) |
+| `POST paid_twice` | `{id, attempt, txid, block, amount, network_fee}` | answers the live record | `occurrence` |
+| `POST paid_twice_reversed` | `{id, attempt, occurrence}` | answers the first record | |
+| `POST failed` | `{id, proof, network_fee}` | answers the live record | `occurrence` |
+| `POST failure_reversed` | `{id, occurrence}` | answers the first record | |
+| `POST cursor` | `{rail, feed, position}` | answers the first record | |
+| `GET cursors?rail=` | | read | the newest journaled `position` of each feed on the rail, which the service needs after a restart |
+| `POST cut` | `{asset}` | **allocates again**: the new pair replaces the outstanding one | `cut` (`generation`, `seq`), `owed`; no record, no `first` |
+| `POST reconcile` | `{asset, cut, heights, holdings, final_unjournaled_in, final_unjournaled_out, foreign}` | **refused** (a second `reconciliation` of a cut is refused, not answered); `no_cut` when no pair is outstanding | `difference` |
+
+On the operator listener:
+
+| Call | Request | A second call |
+| --- | --- | --- |
+| `POST house_address` | `{rail, address}` | answers the first record |
+| `POST suspense_credit` | `{identity, occurrence, account, operator, evidence}` | answers the first record |
+| `POST house_adjust` | `{asset, amount, reason, evidence, nonce, operators}` | **refused**: the nonce is used |
+| `POST limits_change` | `{limits, markets, nonce, operators}` | **refused**: the nonce is used |
+
+`final_unjournaled_in` and `final_unjournaled_out` are spec 1c section 5's `in` and `out`, under
+their record names. A service that lost the answer to a `broadcast` reads `watch` before it calls
+again, so it does not write a second record for one broadcast.
+
+- **`pending`** replaces the rail's display-only report. `deposits` is an array of
+  `{identity, confirmations}` with the full identity of spec 1c section 4, so two equal transfers
+  in one transaction differ by `k` and the token names the asset. `attempts` is an array of
+  `{id, attempt, confirmations}`. At most 1,000 entries of each; more is 400. The report is held
+  in memory, never journaled, dropped at a restart and when 5 minutes old (`fbx-budget`). An entry
+  whose identity has a live journaled disposition is not shown as pending; one whose latest
+  disposition was removed is.
+
+## 4. The custody lease
+
+One custody service writes at a time (spec 3, "One custody service runs at a time"; spec 1m
+"Fencing").
+
+- **State.** One row in the journal database: `custody_lease(token bigint, holder uuid)`. It is
+  written only through a database function that first checks the writer's own lease `FOR SHARE`,
+  as every journal write does. **Every** `lease` call that succeeds, a renewal too, runs that
+  function. So a writer that lost its own lease can neither grant nor renew: it cannot keep an old
+  holder alive from memory while its successor grants a new one. The expiry is held in the service
+  task's memory on its monotonic clock.
+- **`lease {holder}`.** `holder` is a random 128-bit id the service picks at its start.
+  - The row's holder asks, at any time: granted, the token unchanged, the expiry set to the lease
+    length from now.
+  - Another holder asks while the lease is live: 409 `held`, nothing changed.
+  - Another holder asks, and the lease has expired or there was never one: the token rises by
+    one, the row takes the new holder, the expiry is set.
+  - **After a start.** The service task starts with no expiry in memory. Until one lease length
+    has passed since this writer took its own lease, it treats the row's holder's lease as live:
+    another holder is 409 `held`. Every grant and renewal an earlier writer gave was committed
+    before this writer took over, so by then the earlier holder's lease has ended by its own
+    clock too.
+
+  The lease length is 30 seconds and lives in `fbx-budget`; the service's configuration carries it
+  so a test can shorten it, and the server binary always passes the constant.
+- **The answer and the caller's clock.** The answer is `{token, lease_ms}`, `lease_ms` the full
+  lease length. The exchange starts the lease when its service task handles the call. The caller
+  must count `lease_ms` from its own monotonic time **before it sent the request**, and must drop
+  an answer that arrives after that deadline. The caller's deadline is then never later than the
+  exchange's expiry, whatever the delay either way. The exchange never tells a caller how long is
+  left. (The custody service's side of this rule is tested in slice 5.)
+- **Fencing.** Every custody write (`address`, `credit`, `removed`, `prepared`, `broadcast`,
+  `sent`, `completed`, `reopened`, `paid_twice`, `paid_twice_reversed`, `failed`,
+  `failure_reversed`, `cursor`, `cut`, `reconcile`, `pending`) carries `holder` and `token` in its
+  body (section 3, "Shape"). The
+  service task checks them against the row and the unexpired lease and then runs the write,
+  without taking another command in between: the task is the only place leases are granted and
+  custody writes run, so a grant can never fall between a write's check and its commit. A write
+  with a stale or expired pair is 409 `lease` and writes nothing. Reads need no lease. Operator
+  calls need no lease.
+- **A stale exchange.** A writer that lost its own lease cannot commit (spec 1), so it can neither
+  grant or renew a custody lease nor journal a custody write.
+- **What this does not stop** is spec 1m's to handle: a transaction signed inside a lease and
+  broadcast after it (the 10-second margin, the 5-second signing bound, `attempt_authorized` and
+  the fence token inside records there).
+
+## 5. Build or buy
+
+| Need | Existing tool | Choice |
+| --- | --- | --- |
+| Mutual TLS | `rustls` `WebPkiClientVerifier` with `axum-server` (in the tree) | use it; a TLS sidecar (stunnel, ghostunnel, Caddy) was the alternative, refused because the process then cannot tell an authenticated peer from a local one |
+| Roles | one CA and listener per role | use it; reading a role from a certificate field needs an X.509 parser in the request path for a two-client pilot |
+| Bitcoin address validity | `bitcoin` crate (`Address::require_network`) | use it |
+| Ethereum checksum | `alloy-primitives` (`parse_checksummed`) | use it |
+| Tron address | `bs58` with `check` | use it |
+| Lease | the writer's lease pattern in `fbx-io` | reuse the pattern; a separate lock service (etcd, Consul) adds a system for one row |
+
+## Done when
+
+Each is a test named for its outcome, and each fails without its code.
+
+1. **An address appears only inside the verified run.** With the `deposit_address` record
+   journaled but past the backup position, the route says `pending`; once the position passes it,
+   `ready` with the address; with a position older than 5 minutes, after it, of another
+   generation, or missing, or with no trusted time, `pending` again.
+2. **The check is the last step.** An answer held for the archive while the position goes stale,
+   and one held while a recovery changes the chain, are each released as `pending`.
+3. **The holder takes only a checkpoint of this chain and this bucket.** A checkpoint naming
+   another bucket, another generation, a hash that is not the record's at that position, a
+   position behind the held one, or a time after the trusted time is refused and the held position
+   stays; a recovery drops the held position.
+4. **The address is still gated after a restore.** After a snapshot restore and after a recovery,
+   the bound address is shown only once its record's position on the active chain is inside the
+   run.
+5. **Asking twice queues once, and writes nothing.** Two asks before an address exists leave one
+   queue entry and the journal's head unchanged.
+6. **Bad rails are refused:** an unknown rail and a gas rail answer 400 `rail` on each route that
+   takes one.
+7. **A withdrawal is requested once.** A valid request answers 201 and its id; the balance shows
+   the hold; the same `client_id` with the same terms answers 200 with the same id and writes
+   nothing; with a different `to`, `amount` or rail, 409 `client_id` and nothing written.
+8. **The answer waits for the whole transaction.** With the archive stopped after the
+   `withdrawal_requested` record and before its `balance`, the request's answer is not given; it
+   is given once the `balance` is acknowledged.
+9. **Each refusal of the table** answers its status and code and leaves the journal's head where
+   it was, one test row per table row, with the address cases per network: a mainnet address on a
+   testnet rail, a bad checksum, a mixed-case Ethereum address with a wrong EIP-55 checksum, the
+   zero address, a Tron address with a wrong version byte. A request made after a shortage is
+   reconciled is 503 `paused`; after the shortage clears it is taken.
+   **The order holds,** one test case for each of these pairs, which are the ones that can hold
+   together (a repeat is never a conflict, and the last row never joins a refusal): an unknown
+   rail with a bad amount answers `rail`; a bad address with a bad amount, `address`; a bad amount
+   with a `client_id` out of range, `amount`; a taken request sent again while the asset is
+   paused, while the account is frozen and while the day's limit is spent answers 200 with the
+   first id each time; a conflicting reuse while paused, and while frozen, answers 409
+   `client_id`; a paused asset with a frozen account, `paused`; a frozen account asking above its
+   `available`, `frozen`; above `available` and past the gross-flow bound, `insufficient`; past
+   the gross-flow bound on an earlier UTC day, `limit`; an earlier UTC day and past the daily
+   limit, `clock`. The two gross-flow cases are proven on the writer's state, where a flow near
+   the bound can be set (as its own tests do); the rest over HTTP.
+10. **Two conflicting requests cannot both land.** Two requests sent together with one
+    `client_id` and different terms: one is 201, the other 409, and the journal holds one
+    `withdrawal_requested`.
+11. **Withdraw needs the withdraw permission:** a read key and a trade key are refused 403 `scope`
+    on `POST` and `DELETE`, and their nonces are spent; a session without CSRF is refused on
+    `POST` and `DELETE` and served on the three `GET` routes; a session below AAL2 is refused on
+    all five.
+12. **Only the owner cancels:** another account's id answers 404 and the withdrawal stays
+    `requested`; the owner's cancel returns the hold; a cancel after `withdrawal_prepared` is 409.
+13. **The lists tell the truth.** After a credit, a removal, the same transfer included again, a
+    suspense entry at the account's address, that entry credited to another account, a pending
+    report holding two equal transfers of one transaction, a request, a prepared and sent attempt
+    and a completion: `GET /v1/deposits` and `GET /v1/withdrawals` show exactly the entries and
+    states above; the suspense entry credited away shows to the credited account and not to the
+    address's owner; the re-included transfer shows once; both pending transfers show; a pending
+    transfer disappears when its disposition is journaled; a removed transfer reported
+    again shows as pending beside its `removed` entry. The same answers come back after a snapshot
+    restore, each suspense entry's `reason` and a `wrong_asset` entry's `asset` included.
+14. **Paging neither repeats nor skips a settled entry.** With entries sharing a block height and
+    a transaction, reading by `next` gives each entry once, in order; a withdrawal requested
+    between two pages changes no later page; a bad cursor is 400.
+15. **Each listener serves only its own routes:** the public, custody and operator listeners
+    each answer 404 for the other two's routes.
+16. **Only a role's own clients connect.** No client certificate, a
+    self-signed one, and one from the other role's CA each fail the handshake on each listener; a
+    certificate from the listener's CA is served. One CA file given for both roles, two
+    different files holding the same CA, a bundle sharing one CA with the other file, and two
+    certificates of one CA key each stop the start, naming both settings. A client whose
+    certificate comes from an intermediate CA that both roots signed, sending that intermediate,
+    fails the handshake on both listeners. A listener configured without its CA, the certificate
+    or the key stops the start, on a loopback address too: no listener ever answers plain HTTP.
+17. **One holder at a time.** A second holder's `lease` is 409 while the first is live; after the
+    first expires the second gets a higher token; the first's next write is 409 `lease` and the
+    journal's head is unchanged; the same holder renewing keeps its token.
+18. **A restart does not shorten a lease.** After the exchange restarts, another holder is 409
+    `held` until one lease length after the start, and then gets a token above every earlier one;
+    the earlier holder may renew at once and keeps its token.
+19. **A fenced writer neither grants nor renews.** With the writer's own lease taken by another
+    writer, a renewal by the row's holder and a grant to a new holder both fail, and the row is
+    unchanged.
+20. **The lease answer is the whole length:** `lease_ms` equals the lease length, and a write sent
+    with the pair just after the exchange's expiry is 409 `lease`.
+21. **A grant cannot split a write.** With a write paused between its lease check and its commit,
+    a `lease` call from another holder waits; the write commits; then the grant happens.
+22. **Every call round-trips, by its own repeat rule.** For each call of section 3, one test drives
+    it over its listener. A call that journals a record (every `POST` but `lease`, `pending` and
+    `cut`) writes the record the writer's own test expects and answers its position and extras; a
+    second identical call does what its row says (answers the same position with `first` false and
+    writes nothing; or writes another record; or is refused). The three that journal nothing are
+    checked by their own answers: `lease` as items 17 to 21 say; `pending` answers 200 `{}`, leaves
+    the journal's head where it was, and a second report replaces the first in `GET /v1/deposits`;
+    `cut` answers a position and `owed` with no `first`, leaves the head where it was, and after a
+    second `cut` a `reconcile` naming the first pair is refused and writes nothing. Each `GET`
+    answers what its row says. Without the lease a custody write is 409 and writes nothing; a body
+    with an unknown field, a missing field and a value outside its grammar is 400 each, and so is a
+    custody write without `holder` or `token` and an operator call that carries them.
+23. **A repeat after a restore answers the same position:** for one call of each "answers the
+    first record" row, after a snapshot restore.
+24. **`verified_run` fails closed:** 503 with no position, a stale one, or one of another
+    generation; under `primary` it follows the acknowledged position.
+25. **A pending report is display only:** it changes no balance and no record, it shows in
+    `GET /v1/deposits`, and it is gone after 5 minutes and after a restart; a report of 1,001
+    entries is 400.
+26. **A mainnet journal refuses `backup_position = "primary"`** at start. (Built with spec 1m's
+    mainnet rails; until then the test is listed as waiting.)
+
+## Left to other specs
+
+Rate limits (1k B6). The verifier and the route it submits to (1n). Enrolment, the owner
+inventory, rail states, `attempt_authorized` and the fence token inside records (1m). The custody
+service itself, with its side of the lease clock rule (spec 3, slice 5). Bounding `watch` (spec 1c
+section 8).
