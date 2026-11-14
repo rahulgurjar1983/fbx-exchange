@@ -1270,6 +1270,8 @@ def mainnet_plants():
         "a resolution of a revived attempt while a later nonce is live": (mutated(*not_paid, after("stopped out", *send_2, *reopened_1, pause("USDT/ethereum", "pause k", "uncertain_send"), *resolve(1, 2, -fee))), "the resolved attempt is live and every other live attempt of the withdrawal has its nonce"),
         "a resolution of the later attempt while a revived nonce is live": (mutated(*not_paid, after("stopped out", *send_2, *reopened_1, pause("USDT/ethereum", "pause k", "uncertain_send"), *resolve(2, 1, -fee))), "the resolved attempt is live and every other live attempt of the withdrawal has its nonce"),
         "a resolution of a revived attempt after a recovery between the send and the reopening": (mutated(*not_paid, after("stopped out", *send_2, mk("region_loss_recovery", {}, at(1587), gen=label_hex("mainnet generation 3", 32)), *reopened_1, *resolve(1, 2, -fee))), "the resolved attempt is live and every other live attempt of the withdrawal has its nonce"),
+        "a reconciliation listing an attempt resolved at its cut but reopened afterward": (mutated(*not_paid, after("resolved house", reopen_usdt(1), paid_house(0, "reopened house"), eth_reconciliation("resolved house", -fee))), "no out entry names an attempt a live resolution names"),
+        "different Ethereum house addresses across rails": (mutated(fields("house eth", address=eth_address("another house"))), "one house address per Ethereum network"),
         "a reconciliation listing an attempt a live paid resolution names": (mutated(after("resolved", eth_reconciliation("resolved house", -fee))), "no out entry names an attempt a live resolution names"),
         "a reconciliation listing an attempt a live not_paid resolution names": (mutated(*not_paid, after("resolved", eth_reconciliation("resolved house", -fee))), "no out entry names an attempt a live resolution names"),
         "a paid resolution's balance off by one": (mutated(fields("resolved balance", available="35000001")), "the balance is the one before plus its cause's move"),
@@ -1336,7 +1338,7 @@ def mainnet_plants():
         "a house address that is a pending owner wallet": (mutated(after("add W5", house_address("BTC/bitcoin", a["W5"], at(1813)))), "a deposit or house address is no owner wallet on its network"),
         "a deposit address that is an active owner wallet": (mutated(after("address A btc", mk("deposit_address", {"address": a["W1"], "rail": "BTC/bitcoin"}, at(1500), SEAT_B))), "a deposit or house address is no owner wallet on its network"),
         "a deposit address that is a suspended owner wallet": (mutated(drop("confirm W4"), after("resume usdt 2", mk("deposit_address", {"address": a["W4"], "rail": "USDT/ethereum"}, at(1801), SEAT_B))), "a deposit or house address is no owner wallet on its network"),
-        "an ETH house address that is a USDT owner wallet": (mutated(after("add W2", house_address("ETH/ethereum", a["W2"], at(2)))), "a deposit or house address is no owner wallet on its network"),
+        "an ETH house address that is a USDT owner wallet": (mutated(after("add W2", house_address("ETH/ethereum", a["W2"], at(2)))), "a deposit or house address is no owner wallet on its network", ["one house address per Ethereum network"]),
         "an owner wallet that is already a deposit address": (mutated(after("address A btc", wallet("owner_wallet_added", "BTC/bitcoin", a["deposit A btc"], "add DA1", at(1500), active_at=at(2940)))), "not one of our own addresses"),
         "a Bitcoin preparation with the witness marker and empty witnesses": (mutated(btc_rebuilt([(DEPOSIT_BTC["txid"], 0)], [(a["W1"], 20000), (a["btc house"], 8590)], empty_witness=True)), "authorization's terms (spec 1m section 2) (tx is not one whole"),
         "a Bitcoin preparation with an output above 21,000,000 BTC": (mutated(btc_rebuilt([(DEPOSIT_BTC["txid"], 0)], [(a["W1"], 20000), (a["btc house"], 21_000_000 * 10**8 + 1)])), "authorization's terms (spec 1m section 2) (tx is not one whole"),
@@ -1453,6 +1455,7 @@ def mainnet_plants():
             balance(SEAT_A, "USDT", 36000000, at(1589)), paid_house(-fee),
             mk("withdrawal_paid_twice", {"amount": "10000000", "attempt": 1, "block": block("eth 12", 26403797), "id": Seq("usdt request"), "network_fee": str(fee), "occurrence": 2, "txid": ethereum_tx(0, TETHER, usdt_transfer(a["W2"], 10000000))[1]}, at(1589), SEAT_A),
             balance(SEAT_A, "USDT", 26000000, at(1589)), paid_house(-2 * fee))),
+        "a reconciliation listing an attempt resolved after its cut": mutated(*not_paid, after("resolved house", eth_reconciliation("usdt sent", 0))),
         "a reconciliation listing a reopened resolution's attempt": mutated(*not_paid, after("resolved", reopen_usdt(1), paid_house(0, "reopened house"), eth_reconciliation("reopened house", 0))),
         "a paid resolution reopened": mutated(*paid_reopened),
         "a credit at exactly its origin's active_at": mutated(fields("add W1", active_at=at(1501))),
@@ -1595,6 +1598,29 @@ def refused_only(path_1, path_2, fragment):
     r = subprocess.run([sys.executable, "-I", str(CHECK), str(path_1), str(path_2)], capture_output=True, text=True)
     others = [line for line in r.stdout.splitlines() if line.startswith("FAIL") and fragment not in line]
     return f"refused by other checks too: {others[:2]}" if others else None
+
+
+def cross_rail_nonce_checks():
+    jl, _, _ = modules()
+    failures = []
+    for first, second, nonce in [("USDT/ethereum", "ETH/ethereum", 7), ("ETH/ethereum", "USDT/ethereum", 7), ("USDT/ethereum", "ETH/ethereum", 8)]:
+        replay = jl.Replay()
+        address = ADDRESSES["eth house"]
+        destination = ADDRESSES["W2"]
+        for rail in (first, second):
+            replay.house_addresses.add((rail, address, rail.split("/")[0]))
+            replay.wallets[(rail, destination)] = {"state": "active"}
+        for ident, rail, number in [(1, first, 7), (2, second, nonce)]:
+            body = {"rail": rail, "to": destination, "amount": "1", "fee": "0"}
+            replay.withdrawals[ident] = jl.Withdrawal(SEAT_A, body)
+            terms = {"amount": "1", "attempt": 1, "destination": destination, "fence": 1, "id": ident, "inputs_or_nonce": number, "kind": "send"}
+            checks = {}
+            replay.on_attempt_authorized(checks, {"seq": ident}, terms, SEAT_A, None)
+            bad = {name for name, ok in checks.items() if not ok}
+            expected = {name for name in checks if "an authorized attempt reserves no outpoint or nonce" in name} if ident == 2 and nonce == 7 else set()
+            if bad != expected:
+                failures.append((first, second, nonce, bad, expected))
+    return failures
 
 
 def main():
@@ -1977,6 +2003,9 @@ def main():
             if outcome:
                 fails += 1
                 print(f"FAIL {what}: {outcome}")
+        for failure in cross_rail_nonce_checks():
+            fails += 1
+            print(f"FAIL cross-rail nonce reservation: {failure}")
         refusing, taking = mainnet_plants()
         refusing.update(mainnet_generic_plants())
         for what, (build, fragment, *also) in refusing.items():
