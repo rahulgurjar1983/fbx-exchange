@@ -6312,3 +6312,112 @@ async fn verifier_submissions_are_checked_against_the_journal_and_keep_the_lates
         .await;
     assert_eq!((status, answer["state"].as_str()), (200, Some("ready")));
 }
+
+#[tokio::test]
+async fn asking_twice_queues_once_without_journaling() {
+    let p = parts().await;
+    let mut writer = custody_address_writer(&p).await;
+    archive_all(&mut writer).await;
+    let s = Box::pin(serve_writer(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        config(),
+        writer,
+    ))
+    .await;
+    let key = s.key(A, Scope::Read, &[]).await;
+    let journal = connect(&s.parts.journal_admin).await;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let sampled: bool = journal
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM journal WHERE kind = 'clock_sample')",
+                    &[],
+                )
+                .await
+                .expect("sample")
+                .get(0);
+            if sampled {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the service starts");
+    until_archived(&s).await;
+    let before = s.app.journal_head().await.expect("head");
+    for nonce in 1..=2 {
+        let (status, answer) = s
+            .signed(
+                &key,
+                nonce,
+                "GET",
+                "/v1/deposit-address?asset=BTC&network=bitcoin-regtest",
+                &Value::Null,
+            )
+            .await;
+        assert_eq!((status, answer["state"].as_str()), (200, Some("pending")));
+    }
+    assert_eq!(
+        s.app
+            .address_requests("BTC/bitcoin-regtest".to_owned())
+            .await
+            .expect("requests"),
+        vec![A]
+    );
+    assert_eq!(s.app.journal_head().await.expect("head"), before);
+}
+
+#[tokio::test]
+async fn address_waiting_for_archive_is_pending_after_recovery() {
+    Box::pin(tokio::time::timeout(Duration::from_mins(1), async {
+        let mut recovered = parts().await;
+        let mut replacement = custody_address_writer(&recovered).await;
+        replacement.request_address(A, "BTC/bitcoin-regtest").expect("ask");
+        replacement.address(A, "BTC/bitcoin-regtest", "bcrt1qdepositaddressforaccountaaaaaaaaaa".to_owned(), now_micros()).await.expect("address");
+        replacement.handle(Request::OpenAccount(B), now_micros(), None).await.expect("second account");
+        for id in 10..20 {
+            replacement.handle(Request::OpenAccount(AccountId::new(id)), now_micros(), None).await.expect("additional account");
+        }
+        archive_all(&mut replacement).await;
+        let record = replacement.records().await.expect("records").last().expect("record").clone();
+        let parent = Checkpoint::new(record.position, record.hash().expect("hash"));
+        drop(replacement);
+        wait_for_lease().await;
+        let mut db = JournalDb::connect(&recovered.journal_url, "recovery", recovered.lease).await.expect("lease");
+        let generation = Generation::new(0x7a2c_4f3b_0c9e_5a8f_1b2c_3d4e_5f60_7182);
+        let (_, recovery) = Chain::recover(generation, parent, RecordFormat::Two, Vec::new(), now_micros()).expect("recovery");
+        db.append(&[recovery]).await.expect("append");
+        drop(db);
+        wait_for_lease().await;
+        recovered.lease = Duration::from_secs(30);
+        let db = JournalDb::connect(&recovered.journal_url, "replacement", recovered.lease).await.expect("lease");
+        let mut replacement = Writer::start(db, recovered.store.clone(), G1, now_micros(), TEST_CLOCK_ERROR_NS).await.expect("recovered writer");
+        archive_all(&mut replacement).await;
+
+        let p = parts().await;
+        let mut writer = custody_address_writer(&p).await;
+        writer.request_address(A, "BTC/bitcoin-regtest").expect("ask");
+        writer.address(A, "BTC/bitcoin-regtest", "bcrt1qdepositaddressforaccountaaaaaaaaaa".to_owned(), now_micros()).await.expect("address");
+        let record = writer.records().await.expect("records").last().expect("record").clone();
+        archive_all(&mut writer).await;
+        writer.handle(Request::OpenAccount(B), now_micros(), None).await.expect("second account");
+        assert!(replacement.acknowledged().expect("archive").position.seq() >= writer.head().seq());
+        p.cut.cut();
+        let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+        let s = Box::pin(serve_writer(p, Arc::clone(&clock), config(), writer)).await;
+        s.app.configure_backup("backup".to_owned()).await.expect("configuration");
+        assert!(s.app.verified_run(fbx_api::BackupPosition { bucket: "backup".to_owned(), checkpoint: Checkpoint::new(record.position, record.hash().expect("hash")), verified_at: clock.now() }).await.expect("checkpoint"));
+        let key = s.key(A, Scope::Read, &[]).await;
+        let answer = s.signed(&key, 1, "GET", "/v1/deposit-address?asset=BTC&network=bitcoin-regtest", &Value::Null);
+        tokio::pin!(answer);
+        let waiting = async { loop { if s.app.pending_deposit_answers().await.expect("pending") > 0 { break; } tokio::time::sleep(Duration::from_millis(10)).await; } };
+        tokio::select! { result = &mut answer => panic!("answer escaped archive wait: {result:?}"), () = waiting => {} }
+        assert!(replacement.acknowledged().expect("archive").position.seq() >= s.app.journal_head().await.expect("head").seq());
+        s.app.replace_writer_for_test(replacement).await.expect("replace writer");
+        let (status, answer) = tokio::time::timeout(Duration::from_secs(20), &mut answer).await.expect("answer");
+        assert_eq!((status, answer["state"].as_str()), (200, Some("pending")));
+        drop(recovered);
+    })).await.expect("test completes");
+}
