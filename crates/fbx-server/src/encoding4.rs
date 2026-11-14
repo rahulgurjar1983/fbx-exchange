@@ -1348,43 +1348,309 @@ fn failures(v: &Value) -> Enc {
     })
 }
 
-fn withdrawal(v: &Value) -> Enc {
-    cmap(
+fn newest_broadcast(v: &Value) -> Enc {
+    pairs(
         v,
-        &[
-            ("account", &account),
-            ("rail", &rail),
-            ("to", &address),
-            ("amount", &any_amount),
-            ("fee", &any_amount),
-            ("client_id", &client_id),
-            ("state", &|s: &Value| text_of(s, Some(STATES), "state")),
-            ("attempts", &|a: &Value| array(a, attempt)),
-            ("broadcasts", &|b: &Value| array(b, broadcast)),
-            ("completions", &|c: &Value| settled(c, "completions")),
-            ("paid_twice", &|p: &Value| settled(p, "paid_twice")),
-            ("failures", &failures),
-        ],
-        "withdrawal",
+        &[&attempt_number],
+        &|x| text_of(x, Some(RESULT), "newest broadcast result"),
+        "newest broadcast",
     )
 }
 
-fn disposition(v: &Value) -> Enc {
+fn origin(v: &Value) -> Enc {
+    let values = items(v)
+        .filter(|x| !x.is_empty())
+        .ok_or("origin: empty or not an array")?;
+    let out = array(v, |x| null_or(x, address))?;
+    need(
+        values.iter().filter(|x| **x == Value::Null).count() <= 1
+            && (!values.contains(&Value::Null) || values[0] == Value::Null),
+        || "origin: null must be unique and first".to_owned(),
+    )?;
+    let addresses: Vec<Value> = values
+        .iter()
+        .filter(|x| **x != Value::Null)
+        .cloned()
+        .collect();
+    need(strictly_rising(&addresses), || {
+        "origin: addresses not sorted and unique".to_owned()
+    })?;
+    Ok(out)
+}
+fn optional_origin(v: &Value) -> Enc {
+    null_or(v, origin)
+}
+fn optional_inventory_origin(v: &Value) -> Enc {
+    null_or(v, |x| boolean(x, "inventory origin"))
+}
+fn disposition_reason(v: &Value) -> Enc {
+    null_or(v, |x| {
+        text_of(
+            x,
+            Some(&[
+                "below_minimum",
+                "over_limit",
+                "unknown_origin",
+                "rail_stopped",
+                "unassigned_address",
+                "wrong_asset",
+                "over_ceiling",
+                "over_flow",
+            ]),
+            "disposition reason",
+        )
+    })
+}
+fn resolutions(v: &Value) -> Enc {
+    let out = array(v, |e| {
+        cmap(
+            e,
+            &[
+                ("attempt", &attempt_number),
+                ("occurrence", &occurrence),
+                ("outcome", &|x| {
+                    text_of(x, Some(&["paid", "not_paid"]), "resolution outcome")
+                }),
+                ("block", &block),
+                ("network_fee", &any_amount),
+                ("before", &|x| {
+                    text_of(x, Some(&["sending", "in_flight"]), "resolution before")
+                }),
+                ("started_at", &position),
+                ("ended_at", &|x| null_or(x, position)),
+                ("untouched", &|x| boolean(x, "resolution untouched")),
+            ],
+            "resolution",
+        )
+    })?;
+    rising(
+        v,
+        |e| {
+            Value::Array(vec![
+                get(e, "attempt").clone(),
+                get(e, "occurrence").clone(),
+            ])
+        },
+        "resolutions",
+    )?;
+    Ok(out)
+}
+fn wallet_event(v: &Value) -> Enc {
+    let out = cmap(
+        v,
+        &[
+            ("kind", &|x| {
+                text_of(
+                    x,
+                    Some(&["added", "removed", "confirmed"]),
+                    "wallet event kind",
+                )
+            }),
+            ("position", &position),
+            ("recovery", &|x| null_or(x, generation)),
+        ],
+        "wallet event",
+    )?;
+    need(
+        (text_str(get(v, "kind")) == "confirmed") == (*get(v, "recovery") != Value::Null),
+        || "wallet event: recovery only for a confirmation".to_owned(),
+    )?;
+    Ok(out)
+}
+fn wallet_events(v: &Value) -> Enc {
+    let es = items(v)
+        .filter(|x| !x.is_empty())
+        .ok_or("wallet events: empty")?;
+    let out = array(v, wallet_event)?;
+    let positions: Vec<Value> = es
+        .iter()
+        .map(|e| get(get(e, "position"), "seq").clone())
+        .collect();
+    need(strictly_rising(&positions), || {
+        "wallet events: positions not rising and unique".to_owned()
+    })?;
+    need(text_str(get(&es[0], "kind")) == "added", || {
+        "wallet events: first is not added".to_owned()
+    })?;
+    Ok(out)
+}
+fn wallet(v: &Value) -> Enc {
     cmap(
         v,
         &[
-            ("occurrence", &occurrence),
-            ("kind", &|k: &Value| {
-                text_of(k, Some(DISPOSITION), "disposition")
+            ("state", &|x| {
+                text_of(
+                    x,
+                    Some(&["pending", "active", "suspended", "removed"]),
+                    "wallet state",
+                )
             }),
-            ("account", &|a: &Value| null_or(a, account)),
-            ("asset", &|a: &Value| null_or(a, asset)),
-            ("block", &block),
-            ("live", &|b: &Value| boolean(b, "live")),
-            ("credited_to", &|a: &Value| null_or(a, account)),
+            ("active_at", &time),
+            ("added_time", &time),
+            ("recovery", &|x| null_or(x, generation)),
+            ("events", &wallet_events),
         ],
-        "disposition",
+        "owner wallet",
     )
+}
+fn authorization_inputs(v: &Value) -> Enc {
+    if matches!(v, Value::Int(_)) {
+        return uint(v, 0, MAX53, "authorization nonce");
+    }
+    need(items(v).is_some_and(|x| !x.is_empty()), || {
+        "authorization outpoints: empty or not an array".to_owned()
+    })?;
+    let out = array(v, |x| {
+        cmap(
+            x,
+            &[
+                ("txid", &txid),
+                ("vout", &|n| uint(n, 0, u32::MAX.into(), "vout")),
+            ],
+            "outpoint",
+        )
+    })?;
+    rising(
+        v,
+        |x| Value::Array(vec![get(x, "txid").clone(), get(x, "vout").clone()]),
+        "authorization outpoints",
+    )?;
+    Ok(out)
+}
+fn authorization(v: &Value) -> Enc {
+    cmap(
+        v,
+        &[
+            ("kind", &|x| {
+                text_of(x, Some(ATTEMPT_KIND), "authorization kind")
+            }),
+            ("destination", &address),
+            ("amount", &any_amount),
+            ("inputs_or_nonce", &authorization_inputs),
+            ("fence", &|x| uint(x, 1, MAX53, "authorization fence")),
+            ("position", &position),
+            ("live", &|x| boolean(x, "authorization live")),
+        ],
+        "authorization",
+    )
+}
+fn enrolled(v: &Value) -> Enc {
+    let out = pairs(
+        v,
+        &[&|x| {
+            text_of(
+                x,
+                Some(&["auditor", "maker", "retail-1", "retail-2"]),
+                "seat",
+            )
+        }],
+        &account,
+        "enrolled",
+    )?;
+    let mut seen = BTreeSet::new();
+    for e in list(v) {
+        let (_, a) = pair(e);
+        need(
+            seen.insert(text_str(a)) && ledger_of(text_str(a)).is_none(),
+            || "enrolled: account repeated or ledger".to_owned(),
+        )?;
+    }
+    Ok(out)
+}
+fn pilot(v: &Value) -> Enc {
+    cmap(
+        v,
+        &[
+            ("owner_wallets", &|x| {
+                pairs(x, &[&rail, &address], &wallet, "owner_wallets")
+            }),
+            ("enrolled", &enrolled),
+            ("rail_flags", &|x| {
+                pairs(
+                    x,
+                    &[&rail],
+                    &|f| {
+                        cmap(
+                            f,
+                            &[
+                                ("paused", &|b| boolean(b, "rail paused")),
+                                ("closing", &|b| boolean(b, "rail closing")),
+                                ("funding_stop", &|b| boolean(b, "rail funding_stop")),
+                            ],
+                            "rail flags",
+                        )
+                    },
+                    "rail flags",
+                )
+            }),
+            ("house_records", &|x| {
+                pairs(x, &[&rail, &address, &asset], &position, "house records")
+            }),
+            ("authorizations", &|x| {
+                pairs(
+                    x,
+                    &[&seq, &attempt_number],
+                    &authorization,
+                    "authorizations",
+                )
+            }),
+            ("highest_fence", &|x| {
+                null_or(x, |n| uint(n, 1, MAX53, "highest fence"))
+            }),
+            ("launch_hash", &|x| hexbytes(x, 32, "launch hash")),
+        ],
+        "pilot",
+    )
+}
+
+fn withdrawal(v: &Value, mainnet: bool) -> Enc {
+    let attempts = |a: &Value| {
+        if mainnet {
+            pairs(a, &[&attempt_number], &attempt, "prepared attempts")
+        } else {
+            array(a, attempt)
+        }
+    };
+    let mut fields: Vec<Field<'_>> = vec![
+        ("account", &account),
+        ("rail", &rail),
+        ("to", &address),
+        ("amount", &any_amount),
+        ("fee", &any_amount),
+        ("client_id", &client_id),
+        ("state", &|s: &Value| text_of(s, Some(STATES), "state")),
+        ("attempts", &attempts),
+        ("broadcasts", &|b: &Value| array(b, broadcast)),
+        ("completions", &|c: &Value| settled(c, "completions")),
+        ("paid_twice", &|p: &Value| settled(p, "paid_twice")),
+        ("failures", &failures),
+    ];
+    if mainnet {
+        fields.push(("newest_broadcast", &newest_broadcast));
+        fields.push(("resolutions", &resolutions));
+    }
+    cmap(v, &fields, "withdrawal")
+}
+
+fn disposition(v: &Value, mainnet: bool) -> Enc {
+    let mut fields: Vec<Field<'_>> = vec![
+        ("occurrence", &occurrence),
+        ("kind", &|k: &Value| {
+            text_of(k, Some(DISPOSITION), "disposition")
+        }),
+        ("account", &|a: &Value| null_or(a, account)),
+        ("asset", &|a: &Value| null_or(a, asset)),
+        ("block", &block),
+        ("live", &|b: &Value| boolean(b, "live")),
+        ("credited_to", &|a: &Value| null_or(a, account)),
+    ];
+    if mainnet {
+        fields.push(("rail", &rail));
+        fields.push(("reason", &disposition_reason));
+        fields.push(("origin", &optional_origin));
+        fields.push(("inventory_origin", &optional_inventory_origin));
+    }
+    cmap(v, &fields, "disposition")
 }
 
 fn house_addresses(v: &Value) -> Enc {
@@ -1443,7 +1709,7 @@ fn signed_by(v: &Value, keys: &[Key<'_>], what: &str) -> Enc {
     pairs(v, keys, &|s: &Value| nonzero_signed(s, what), what)
 }
 
-fn custody(v: &Value) -> Enc {
+fn custody(v: &Value, mainnet: bool) -> Enc {
     cmap(
         v,
         &[
@@ -1471,10 +1737,15 @@ fn custody(v: &Value) -> Enc {
             }),
             ("house_addresses", &house_addresses),
             ("dispositions", &|x: &Value| {
-                pairs(x, &[&identity], &disposition, "dispositions")
+                pairs(
+                    x,
+                    &[&identity],
+                    &|d| disposition(d, mainnet),
+                    "dispositions",
+                )
             }),
             ("withdrawals", &|x: &Value| {
-                pairs(x, &[&seq], &withdrawal, "withdrawals")
+                pairs(x, &[&seq], &|w| withdrawal(w, mainnet), "withdrawals")
             }),
             ("client_ids", &|x: &Value| {
                 pairs(x, &[&account, &client_id], &seq, "client_ids")
@@ -1574,32 +1845,34 @@ fn key_map(v: &Value) -> Enc {
 
 /// Encodes a state, every check of the schema's types applied, as the oracle's `snapshot`.
 fn snapshot(v: &Value) -> Enc {
-    cmap(
-        v,
-        &[
-            ("format", &|x: &Value| fixed_int(x, 4, "format")),
-            ("position", &position),
-            ("hash", &|h: &Value| hexbytes(h, 32, "hash")),
-            ("rule_version", &|x: &Value| {
-                one_of(x, &[1, 2], "rule_version")
-            }),
-            ("record_format", &|x: &Value| {
-                fixed_int(x, 2, "record_format")
-            }),
-            ("assets", &assets),
-            ("rails", &rails),
-            ("operators", &operators),
-            ("limits", &limits),
-            ("markets", &|m: &Value| null_or(m, markets)),
-            ("markets_next", &|m: &Value| null_or(m, markets)),
-            ("terms", &terms),
-            ("book", &book),
-            ("custody", &custody),
-            ("keys", &key_map),
-            ("confirmed", &confirmed),
-        ],
-        "snapshot",
-    )
+    let mainnet = matches!(v, Value::Map(m) if m.contains_key("pilot"));
+    let custody_field = |x: &Value| custody(x, mainnet);
+    let mut fields: Vec<Field<'_>> = vec![
+        ("format", &|x: &Value| fixed_int(x, 4, "format")),
+        ("position", &position),
+        ("hash", &|h: &Value| hexbytes(h, 32, "hash")),
+        ("rule_version", &|x: &Value| {
+            one_of(x, &[1, 2], "rule_version")
+        }),
+        ("record_format", &|x: &Value| {
+            fixed_int(x, 2, "record_format")
+        }),
+        ("assets", &assets),
+        ("rails", &rails),
+        ("operators", &operators),
+        ("limits", &limits),
+        ("markets", &|m: &Value| null_or(m, markets)),
+        ("markets_next", &|m: &Value| null_or(m, markets)),
+        ("terms", &terms),
+        ("book", &book),
+        ("custody", &custody_field),
+        ("keys", &key_map),
+        ("confirmed", &confirmed),
+    ];
+    if mainnet {
+        fields.push(("pilot", &pilot));
+    }
+    cmap(v, &fields, "snapshot")
 }
 
 pub(crate) fn list(v: &Value) -> &[Value] {
