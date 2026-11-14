@@ -11,6 +11,7 @@ mod reference;
 mod service;
 mod sign_in;
 pub mod signing;
+mod verified_run;
 
 pub use chrony::{
     CHRONY_READ_TIMEOUT, ChronyError, TrackingError, parse_tracking, read_chronyc,
@@ -20,3 +21,4 @@ pub use clock::{Clock, ClockHealth, ManualClock, SystemClock, check_trust};
 pub use feed::{COINBASE_BOOK, Coinbase, Feed, FeedError, FixedFeed, Quote, parse_book};
 pub use reference::reference;
 pub use service::{Refusal, Service, ServiceConfig, Status};
+pub use verified_run::{BackupPosition, VerifiedRun};

@@ -127,6 +127,8 @@ enum Progress {
 #[derive(Debug)]
 pub struct Service<C, F> {
     writer: Writer,
+    backup: Option<crate::VerifiedRun>,
+    primary_backup: bool,
     clock: Arc<C>,
     feed: F,
     config: ServiceConfig,
@@ -194,6 +196,8 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
         };
         Self {
             writer,
+            backup: None,
+            primary_backup: false,
             clock,
             feed,
             config,
@@ -439,6 +443,53 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
     #[must_use]
     pub const fn writer(&self) -> &Writer {
         &self.writer
+    }
+
+    pub(crate) fn configure_backup(&mut self, bucket: String) {
+        self.backup = Some(crate::VerifiedRun::new(bucket));
+        self.primary_backup = false;
+    }
+
+    pub(crate) fn configure_primary(&mut self) {
+        self.backup = None;
+        self.primary_backup = true;
+    }
+
+    pub(crate) fn verified_run(
+        &mut self,
+        position: crate::BackupPosition,
+        hash: Option<fbx_journal::RecordHash>,
+    ) -> bool {
+        let active = self.writer.head().generation();
+        let reading = self.read();
+        let now = (!reading.fault()).then_some(reading.wall);
+        self.backup
+            .as_mut()
+            .is_some_and(|holder| holder.accept(position, active, now, |_| hash))
+    }
+
+    pub(crate) fn address_inside(&mut self, position: Position) -> bool {
+        let active = self.writer.head().generation();
+        let reading = self.read();
+        let now = (!reading.fault()).then_some(reading.wall);
+        if self.primary_backup {
+            return now.is_some()
+                && self.writer.acknowledged().is_some_and(|checkpoint| {
+                    checkpoint.position.generation() == active
+                        && position.seq() <= checkpoint.position.seq()
+                });
+        }
+        self.backup
+            .as_mut()
+            .is_some_and(|holder| holder.inside(position, active, now))
+    }
+
+    pub(crate) fn request_address(
+        &mut self,
+        account: fbx_core::AccountId,
+        rail: &str,
+    ) -> Result<fbx_server::AddressAsk, WriterError> {
+        self.writer.request_address(account, rail)
     }
 
     /// The settings.

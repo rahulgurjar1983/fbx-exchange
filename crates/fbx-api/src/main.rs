@@ -944,6 +944,14 @@ fn app_config(s: &Settings) -> AppConfig {
     }
 }
 
+async fn configure_backup(app: &App) -> Result<(), String> {
+    match optional("FBX_BACKUP_POSITION", "verifier")?.as_str() {
+        "primary" => app.configure_primary().await,
+        "verifier" => app.configure_backup(required("FBX_BACKUP_BUCKET")?).await,
+        _ => Err("FBX_BACKUP_POSITION must be primary or verifier".to_owned()),
+    }
+}
+
 async fn run() -> Result<(), String> {
     let s = Settings::from_env()?;
     if !s.listen.ip().is_loopback() {
@@ -1022,6 +1030,7 @@ async fn run() -> Result<(), String> {
     ))
     .await?;
     let app = App::start(writer, clock, feed, service, keys, api_journal, config).await?;
+    configure_backup(&app).await?;
     let mut routes = app.router();
     if let Some((kratos, _)) = s.kratos {
         let proxy = Proxy::new(kratos, Arc::new(app.clone()))

@@ -186,13 +186,16 @@ struct Answer {
     status: StatusCode,
     body: Value,
     watermark: Position,
+    deposit: Option<(String, Position)>,
 }
 
 type Replier = oneshot::Sender<Result<Answer, Fail>>;
+type PendingAnswer = (Replier, Answer, bool);
 
 enum Read {
     Balance,
     Open,
+    DepositAddress(String),
 }
 
 enum CreationError {
@@ -201,6 +204,28 @@ enum CreationError {
 }
 
 enum Command {
+    PendingDepositAnswers {
+        reply: oneshot::Sender<usize>,
+    },
+    ConfigurePrimary {
+        reply: oneshot::Sender<()>,
+    },
+    AddressRequests {
+        rail: String,
+        reply: oneshot::Sender<Vec<AccountId>>,
+    },
+    JournalHead {
+        reply: oneshot::Sender<Position>,
+    },
+    ConfigureBackup {
+        bucket: String,
+        reply: oneshot::Sender<()>,
+    },
+    VerifiedRun {
+        position: crate::BackupPosition,
+        hash: Option<fbx_journal::RecordHash>,
+        reply: oneshot::Sender<Result<bool, String>>,
+    },
     ChangeScopes {
         change: crate::keys::PendingChange,
         reply: oneshot::Sender<Result<Position, String>>,
@@ -226,6 +251,123 @@ enum Command {
 }
 
 impl App {
+    /// Returns the number of bound-address replies waiting for the archive.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the service task has stopped.
+    pub async fn pending_deposit_answers(&self) -> Result<usize, String> {
+        let (reply, receive) = oneshot::channel();
+        self.state
+            .commands
+            .send(Command::PendingDepositAnswers { reply })
+            .await
+            .map_err(|e| e.to_string())?;
+        receive.await.map_err(|e| e.to_string())
+    }
+
+    /// Returns the queued accounts for a custody rail.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the service task has stopped.
+    pub async fn address_requests(&self, rail: String) -> Result<Vec<AccountId>, String> {
+        let (reply, receive) = oneshot::channel();
+        self.state
+            .commands
+            .send(Command::AddressRequests { rail, reply })
+            .await
+            .map_err(|e| e.to_string())?;
+        receive.await.map_err(|e| e.to_string())
+    }
+
+    /// Returns the writer's current head.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the service task has stopped.
+    pub async fn journal_head(&self) -> Result<Position, String> {
+        let (reply, receive) = oneshot::channel();
+        self.state
+            .commands
+            .send(Command::JournalHead { reply })
+            .await
+            .map_err(|e| e.to_string())?;
+        receive.await.map_err(|e| e.to_string())
+    }
+
+    /// Selects the primary archive as the backup position source.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the service task has stopped.
+    pub async fn configure_primary(&self) -> Result<(), String> {
+        let (reply, receive) = oneshot::channel();
+        self.state
+            .commands
+            .send(Command::ConfigurePrimary { reply })
+            .await
+            .map_err(|e| e.to_string())?;
+        receive.await.map_err(|e| e.to_string())
+    }
+
+    /// Configures the verifier's backup bucket and clears any previously held checkpoint.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the service task has stopped.
+    pub async fn configure_backup(&self, bucket: String) -> Result<(), String> {
+        let (reply, receive) = oneshot::channel();
+        self.state
+            .commands
+            .send(Command::ConfigureBackup { bucket, reply })
+            .await
+            .map_err(|e| e.to_string())?;
+        receive.await.map_err(|e| e.to_string())
+    }
+
+    /// Submits a verifier checkpoint for validation against the active journal.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the sequence is out of range, the journal cannot be read, or the service stops.
+    pub async fn verified_run(&self, position: crate::BackupPosition) -> Result<bool, String> {
+        let seq = i64::try_from(position.checkpoint.position.seq()).map_err(|e| e.to_string())?;
+        let row = tokio::time::timeout(
+            self.state.config.lookup_bound,
+            self.state.journal.query_opt(
+                "SELECT generation, hash FROM journal WHERE seq = $1",
+                &[&seq],
+            ),
+        )
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+        let hash = row
+            .filter(|row| {
+                row.get::<_, Vec<u8>>(0)
+                    == position
+                        .checkpoint
+                        .position
+                        .generation()
+                        .get()
+                        .to_be_bytes()
+            })
+            .and_then(|row| <Vec<u8> as TryInto<[u8; 32]>>::try_into(row.get(1)).ok())
+            .map(fbx_journal::RecordHash::from_bytes);
+        let (reply, receive) = oneshot::channel();
+        self.state
+            .commands
+            .send(Command::VerifiedRun {
+                position,
+                hash,
+                reply,
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        receive.await.map_err(|e| e.to_string())?
+    }
+
     /// Starts the service task, which owns the writer and drives it on `clock`, and returns the
     /// API around it. When this generation began with a region-loss recovery, the recovery's
     /// key sweep runs first, so no key from before the recovery signs in the new generation
@@ -560,6 +702,7 @@ impl App {
         let routes = Router::new()
             .route("/v1/markets", get(markets))
             .route("/v1/balance", get(balance))
+            .route("/v1/deposit-address", get(deposit_address))
             .route("/v1/orders/open", get(open_orders))
             .route("/v1/orders", post(place).delete(cancel_all))
             .route(
@@ -647,7 +790,7 @@ async fn run<C: Clock + 'static, F: Feed>(
     cause: Arc<Mutex<Option<String>>>,
 ) {
     let mut tick = tokio::time::interval(TICK);
-    let mut pending: Vec<(Replier, Answer, bool)> = Vec::new();
+    let mut pending: Vec<PendingAnswer> = Vec::new();
     let mut stopped = false;
     loop {
         tokio::select! {
@@ -655,6 +798,17 @@ async fn run<C: Clock + 'static, F: Feed>(
                 let Some(command) = command else { break };
                 match command {
                     _ if stopped => command.reply(Err(Fail::Stopped)),
+                    Command::PendingDepositAnswers { reply } => { let _ = reply.send(pending.iter().filter(|(_, answer, _)| answer.deposit.is_some()).count()); }
+                    Command::AddressRequests { rail, reply } => { let _ = reply.send(service.writer().address_requests(&rail)); }
+                    Command::JournalHead { reply } => { let _ = reply.send(service.writer().head()); }
+                    Command::ConfigurePrimary { reply } => { service.configure_primary(); let _ = reply.send(()); }
+                    Command::ConfigureBackup { bucket, reply } => {
+                        service.configure_backup(bucket);
+                        let _ = reply.send(());
+                    }
+                    Command::VerifiedRun { position, hash, reply } => {
+                        let _ = reply.send(Ok(service.verified_run(position, hash)));
+                    }
                     Command::ChangeScopes { change, reply } => {
                         let result = service.change_key_scopes(change).await.map_err(|e| e.to_string());
                         let _ = reply.send(result);
@@ -685,6 +839,12 @@ async fn run<C: Clock + 'static, F: Feed>(
                     Command::Read { reply, .. } if service.outage() => {
                         let _ = reply.send(Err(Fail::Refused(Refusal::RecordsUnavailable)));
                     }
+                    Command::Read { account, read: Read::DepositAddress(rail), reply } => {
+                        let status = if service.request_address(account, &rail).is_ok() { StatusCode::OK } else { StatusCode::BAD_REQUEST };
+                        let deposit = service.writer().deposit_address(account, &rail);
+                        let body = if status == StatusCode::OK { json!({"state": "pending"}) } else { json!({"code": "rail"}) };
+                        pending.push((reply, Answer { status, body, watermark: service.writer().head(), deposit }, false));
+                    }
                     Command::Read { account, read, reply } => {
                         pending.push((reply, read_answer(service.writer(), account, &read), false));
                     }
@@ -707,22 +867,14 @@ async fn run<C: Clock + 'static, F: Feed>(
         });
         stopped = stopped || service.writer().is_stopped();
         if stopped {
-            for (reply, _, _) in pending.drain(..) {
-                let _ = reply.send(Err(Fail::Stopped));
-            }
+            fail_pending(&mut pending, true);
             gate.send_replace(Gate::Stopped);
             continue;
         }
         let acknowledged = service.writer().acknowledged().map(|c| c.position);
         acked.send_replace(acknowledged);
         if service.outage() {
-            for (reply, _, wrote) in pending.drain(..) {
-                let _ = reply.send(Err(if wrote {
-                    Fail::Pending
-                } else {
-                    Fail::Refused(Refusal::RecordsUnavailable)
-                }));
-            }
+            fail_pending(&mut pending, false);
             gate.send_replace(Gate::Outage);
             continue;
         }
@@ -731,19 +883,64 @@ async fn run<C: Clock + 'static, F: Feed>(
             continue;
         }
         gate.send_replace(Gate::Open);
-        let (ready, waiting): (Vec<_>, Vec<_>) = pending
-            .into_iter()
-            .partition(|(_, a, _)| service.is_acknowledged(a.watermark));
-        pending = waiting;
-        for (reply, answer, _) in ready {
-            let _ = reply.send(Ok(answer));
-        }
+        pending = release_ready(&mut service, pending);
     }
+}
+
+fn fail_pending(pending: &mut Vec<PendingAnswer>, stopped: bool) {
+    for (reply, _, wrote) in pending.drain(..) {
+        let failure = if stopped {
+            Fail::Stopped
+        } else if wrote {
+            Fail::Pending
+        } else {
+            Fail::Refused(Refusal::RecordsUnavailable)
+        };
+        let _ = reply.send(Err(failure));
+    }
+}
+
+fn release_ready<C: Clock + 'static, F: Feed>(
+    service: &mut Service<C, F>,
+    pending: Vec<PendingAnswer>,
+) -> Vec<PendingAnswer> {
+    let (ready, waiting): (Vec<_>, Vec<_>) = pending
+        .into_iter()
+        .partition(|(_, answer, _)| service.is_acknowledged(answer.watermark));
+    for (reply, mut answer, _) in ready {
+        if let Some((address, position)) = answer.deposit.take()
+            && service.address_inside(position)
+        {
+            answer.body = json!({"state": "ready", "address": address});
+        }
+        let _ = reply.send(Ok(answer));
+    }
+    waiting
 }
 
 impl Command {
     fn reply(self, outcome: Result<Answer, Fail>) {
         let reply = match self {
+            Self::PendingDepositAnswers { reply } => {
+                drop(reply);
+                return;
+            }
+            Self::AddressRequests { reply, .. } => {
+                drop(reply);
+                return;
+            }
+            Self::JournalHead { reply } => {
+                drop(reply);
+                return;
+            }
+            Self::ConfigurePrimary { reply } | Self::ConfigureBackup { reply, .. } => {
+                drop(reply);
+                return;
+            }
+            Self::VerifiedRun { reply, .. } => {
+                let _ = reply.send(Err("the writer has stopped".to_owned()));
+                return;
+            }
             Self::CreateKey { reply, .. } => {
                 let _ = reply.send(Err(CreationError::Failed));
                 return;
@@ -801,6 +998,7 @@ fn write_answer(handled: &Handled) -> Answer {
         status,
         body,
         watermark: handled.position,
+        deposit: None,
     }
 }
 
@@ -819,6 +1017,7 @@ fn read_answer(writer: &Writer, account: AccountId, read: &Read) -> Answer {
                 "fee_reserved": fee.to_string(),
             })
         }
+        Read::DepositAddress(_) => unreachable!(),
         Read::Open => json!({
             "orders": open.iter().map(|o| json!({
                 "id": id_number(o.id),
@@ -837,6 +1036,7 @@ fn read_answer(writer: &Writer, account: AccountId, read: &Read) -> Answer {
         status: StatusCode::OK,
         body,
         watermark: writer.head(),
+        deposit: None,
     }
 }
 
@@ -1711,8 +1911,17 @@ async fn markets(State(st): Shared) -> Response {
 }
 
 async fn read(st: &AppState, account: AccountId, read: Read) -> Response {
+    let deposit = matches!(&read, Read::DepositAddress(_));
     if let Err(e) = st.gate() {
-        return st.error(e);
+        return st.error(if deposit && e.code == "records_unavailable" {
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "records",
+                "the archive is unavailable",
+            )
+        } else {
+            e
+        });
     }
     match st
         .send(
@@ -1726,6 +1935,11 @@ async fn read(st: &AppState, account: AccountId, read: Read) -> Response {
         .await
     {
         Ok(a) => st.answer(a),
+        Err(Fail::Refused(Refusal::RecordsUnavailable)) if deposit => st.error(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "records",
+            "the archive is unavailable",
+        )),
         Err(r) => st.error(r.into()),
     }
 }
@@ -1797,6 +2011,44 @@ impl crate::auth::Holdings for App {
                 .map_err(|e| e.to_string())
         })
     }
+}
+
+async fn deposit_address(
+    State(st): Shared,
+    ConnectInfo(peer): Peer,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let account = match st
+        .auth(&method, &uri, &headers, &body, peer, Scope::Read)
+        .await
+    {
+        Ok(account) => account,
+        Err(e) => return st.error(e),
+    };
+    let query = Query::<HashMap<String, String>>::try_from_uri(&uri);
+    let Ok(Query(query)) = query else {
+        return st.error(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "rail",
+            "invalid rail",
+        ));
+    };
+    let (Some(asset), Some(network)) = (query.get("asset"), query.get("network")) else {
+        return st.error(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "rail",
+            "invalid rail",
+        ));
+    };
+    read(
+        &st,
+        account,
+        Read::DepositAddress(format!("{asset}/{network}")),
+    )
+    .await
 }
 
 async fn balance(
