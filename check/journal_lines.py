@@ -1515,6 +1515,8 @@ class Replay:
         checks["attempt_authorized follows the withdrawal_prepared state machine: a send first from requested, any kind from in_flight, after a refused broadcast from sending, and a cancel from sending or over an earlier authorized attempt (spec 1m section 2)"] = self.may_prepare(w, kind, attempt, True)
         checks["while a rail is paused only a cancel is authorized or prepared (spec 1m section 5)"] = kind == "cancel" or "paused" not in self.flags_of(w.rail)
         bitcoin = network_of(w.rail) == "bitcoin"
+        if not bitcoin:
+            checks["an Ethereum authorization has a journaled house address on its network (spec 1m section 4, nonces)"] = any(network_of(r) == network_of(w.rail) for r, _, _ in self.house_addresses)
         shaped = is_outpoints(body["inputs_or_nonce"]) if bitcoin else is_int(body["inputs_or_nonce"], 0, LIMIT)
         checks["inputs_or_nonce is the spent outpoints on a Bitcoin rail and the nonce on an Ethereum rail (spec 1m section 2)"] = shaped
         if kind == "cancel":
@@ -1536,11 +1538,11 @@ class Replay:
                 conflicts = any(t["inputs_or_nonce"] == body["inputs_or_nonce"] for t in live)
             checks["an authorized attempt conflicts with every live earlier attempt: on Bitcoin it shares an outpoint with each earlier attempt; on Ethereum a bump or cancel takes a live nonce, and a send comes only when no attempt is live, at a new nonce (spec 1m section 2)"] = conflicts
         self.fenced(checks, body["fence"])
-        if shaped:
+        if shaped and (bitcoin or any(network_of(r) == network_of(w.rail) for r, _, _ in self.house_addresses)):
             mine = {canonical(o) for o in body["inputs_or_nonce"]} if bitcoin else {canonical(body["inputs_or_nonce"])}
             taken = set()
             for other in self.withdrawals.values():
-                same_scope = other.rail == w.rail if bitcoin else (network_of(other.rail) == network_of(w.rail) and bool({a for r, a, _ in self.house_addresses if r == w.rail} & {a for r, a, _ in self.house_addresses if r == other.rail}))
+                same_scope = other.rail == w.rail if bitcoin else network_of(other.rail) == network_of(w.rail)
                 if other is w or not same_scope or other.state in ("completed", "failed", "cancelled"):
                     continue
                 for n in self.live_attempts(other):
