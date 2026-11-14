@@ -11,10 +11,33 @@ pub struct WriterError {
     kind: Kind,
 }
 
+/// Why the writer's request or cancel call refused a withdrawal (spec 1o section 2, "Typed
+/// outcomes"): what a route answers by, so it never reads a refusal's text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reason {
+    /// The account used the `client_id` before with another rail, `to` or amount.
+    ClientId,
+    /// Withdrawals of the asset are paused: a shortage is unreconciled.
+    Paused,
+    /// The account owes a debt, so it is frozen.
+    Frozen,
+    /// The amount is above the account's `available`, or the account holds nothing yet.
+    Insufficient,
+    /// The request would pass the asset's gross-flow bound, the account's daily limit in force
+    /// or the exchange's.
+    Limit,
+    /// The request's UTC day is before the asset's newest request's.
+    Clock,
+    /// The id is not a withdrawal of the account.
+    NoWithdrawal,
+    /// The withdrawal is `sending` or later, so no longer `requested`.
+    NotRequested,
+}
+
 #[derive(Debug)]
 enum Kind {
     Input(&'static str),
-    Refused(String),
+    Refused(String, Option<Reason>),
     OutOfOrder(&'static str),
     Stopped,
     Replay(Position, String),
@@ -35,7 +58,22 @@ impl WriterError {
 
     pub(crate) fn refused(detail: impl fmt::Display) -> Self {
         Self {
-            kind: Kind::Refused(detail.to_string()),
+            kind: Kind::Refused(detail.to_string(), None),
+        }
+    }
+
+    /// A refusal with the typed reason a route answers by.
+    pub(crate) fn refused_as(reason: Reason, detail: impl fmt::Display) -> Self {
+        Self::refused(detail).because(reason)
+    }
+
+    /// A refusal with `reason` as its typed reason; any other error as it is.
+    pub(crate) fn because(self, reason: Reason) -> Self {
+        match self.kind {
+            Kind::Refused(detail, _) => Self {
+                kind: Kind::Refused(detail, Some(reason)),
+            },
+            kind => Self { kind },
         }
     }
 
@@ -82,7 +120,17 @@ impl WriterError {
     /// 4); nothing changed and nothing was written.
     #[must_use]
     pub const fn is_refused(&self) -> bool {
-        matches!(self.kind, Kind::Refused(_))
+        matches!(self.kind, Kind::Refused(..))
+    }
+
+    /// The typed reason of a refusal of the writer's withdrawal request or cancel call, if it
+    /// has one: any other refusal, and any other error, has none.
+    #[must_use]
+    pub const fn reason(&self) -> Option<Reason> {
+        match self.kind {
+            Kind::Refused(_, reason) => reason,
+            _ => None,
+        }
     }
 
     /// A scheduled time was refused because it does not come after the schedule so far: the
@@ -115,7 +163,7 @@ impl fmt::Display for WriterError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.kind {
             Kind::Input(what) => write!(f, "{what} is above 2^53 - 1"),
-            Kind::Refused(detail) => write!(f, "refused: {detail}"),
+            Kind::Refused(detail, _) => write!(f, "refused: {detail}"),
             Kind::OutOfOrder(what) => write!(f, "out of order: {what}"),
             Kind::Stopped => f.write_str("the writer has stopped"),
             Kind::Replay(at, detail) => write!(f, "replay at {at}: {detail}"),

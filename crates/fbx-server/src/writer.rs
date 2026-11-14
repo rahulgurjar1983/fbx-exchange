@@ -15,8 +15,8 @@ use fbx_journal::{
 use crate::book::{Book, Confirmed, Final, Resume, Settled, Tx};
 use crate::error::WriterError;
 use crate::ledgers::{
-    ChainReading, Cut, KeyView, Landing, Ledgers, Watch, WithdrawalState, WithdrawalView,
-    rail_asset,
+    ChainReading, Cut, DepositView, KeyView, Landing, Ledgers, Watch, WithdrawalState,
+    WithdrawalView, rail_asset,
 };
 use crate::replay::{Lease, replay};
 use crate::snapshot;
@@ -1216,15 +1216,20 @@ impl Writer {
 
     /// Writes `withdrawal_requested` and the account's balance with the hold (record format
     /// 2, section 4; spec 3's `POST /v1/withdrawals`). The withdrawal's id is the returned
-    /// position's sequence number; a repeated `client_id` answers the first record and writes
-    /// nothing.
+    /// position's sequence number; a `client_id` the account used before with the same `rail`,
+    /// `to` and `amount` answers the first record and writes nothing, whatever the state is now
+    /// (spec 1o section 2, "Request").
     ///
     /// # Errors
     ///
-    /// Refused, writing nothing, for a rail that is not the journal's or carries a gas asset, a
-    /// `client_id` past 2^53 - 1, a frozen account, an amount below the rail's minimum or above
-    /// the account's `available`, or one that would take the account's sum for the UTC day past
-    /// the asset's `day` in force; any other failure stops the writer.
+    /// Refused, writing nothing, in this order, with the [`crate::Reason`] named: a `client_id` the
+    /// account used with other terms (`ClientId`); withdrawals of the asset paused (`Paused`); a
+    /// `client_id` past 2^53 - 1, a rail that is not the journal's or carries a gas asset; a
+    /// frozen account (`Frozen`); an amount below the rail's minimum; one above the account's
+    /// `available`, or an account that holds nothing yet (`Insufficient`); one that would pass
+    /// the asset's gross-flow bound (`Limit`); a UTC day before the asset's newest request's
+    /// (`Clock`); or a sum for the UTC day past the account's `day` in force, else the
+    /// exchange's (`Limit`). Any other failure stops the writer.
     pub async fn request_withdrawal(
         &mut self,
         account: AccountId,
@@ -1235,7 +1240,7 @@ impl Writer {
         now: UtcMicros,
     ) -> Result<Position, WriterError> {
         self.custody_call(now, |book, tx| {
-            book.request_withdrawal(tx, account, rail, &to, amount, client_id)
+            book.ask_withdrawal(tx, account, rail, &to, amount, client_id)
         })
         .await
     }
@@ -1246,8 +1251,9 @@ impl Writer {
     ///
     /// # Errors
     ///
-    /// Refused, writing nothing, for an id that is not a withdrawal of the account or one no
-    /// longer `requested`; any other failure stops the writer.
+    /// Refused, writing nothing, for an id that is not a withdrawal of the account, another
+    /// account's included ([`crate::Reason::NoWithdrawal`]), or one no longer `requested`
+    /// ([`crate::Reason::NotRequested`]); any other failure stops the writer.
     pub async fn cancel_withdrawal(
         &mut self,
         account: AccountId,
@@ -1417,6 +1423,56 @@ impl Writer {
                 ],
             )
         })
+    }
+
+    /// Every withdrawal of the account in any state, highest id first, each with its rail, its
+    /// `client_id` and its attempts (spec 1o section 2, "Withdrawals").
+    #[must_use]
+    pub fn account_withdrawals(&self, account: AccountId) -> Vec<WithdrawalView> {
+        self.book
+            .ledgers
+            .as_ref()
+            .map_or_else(Vec::new, |l| l.account_views(account))
+    }
+
+    /// The account's deposit list (spec 1o section 2, "Deposits"): the latest occurrence of
+    /// every transfer credited to it, held in suspense at an address bound to it, or credited
+    /// out of suspense to it, removed ones included; by block height, highest first, then by
+    /// the identity's canonical JSON. The house's, foreign and quarantined transfers are never
+    /// listed.
+    #[must_use]
+    pub fn deposits(&self, account: AccountId) -> Vec<DepositView> {
+        self.book
+            .ledgers
+            .as_ref()
+            .map_or_else(Vec::new, |l| l.deposits(account))
+    }
+
+    /// The address bound to the account on the rail and its `deposit_address` record's position
+    /// on the active chain, if one is bound (spec 1o section 2, "Deposit address").
+    #[must_use]
+    pub fn deposit_address(&self, account: AccountId, rail: &str) -> Option<(String, Position)> {
+        self.book
+            .ledgers
+            .as_ref()
+            .and_then(|l| l.bound(account, rail).cloned())
+    }
+
+    /// What the account holds for its withdrawals in the asset (record format 2, section 3,
+    /// "Holds").
+    #[must_use]
+    pub fn held(&self, account: AccountId, asset: Asset) -> u128 {
+        self.book
+            .ledgers
+            .as_ref()
+            .map_or(0, |l| l.held(account, asset))
+    }
+
+    /// Whether withdrawals and credits of the asset are paused: its latest reconciliation
+    /// showed a shortage (record format 2, section 4, "Pause and page").
+    #[must_use]
+    pub fn paused(&self, asset: Asset) -> bool {
+        self.book.ledgers.as_ref().is_some_and(|l| l.paused(asset))
     }
 
     /// Everything the custody service watches on the rail (record format 2, section 5, `watch`):

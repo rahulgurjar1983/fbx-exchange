@@ -12,10 +12,10 @@ mod snapshot;
 mod writer;
 
 pub use book::{Final, Resume, Settled};
-pub use error::WriterError;
+pub use error::{Reason, WriterError};
 pub use ledgers::{
-    AttemptView, ChainReading, Cut, Disposed, DispositionView, FailureView, KeyView, Landing,
-    OutcomeView, Watch, WithdrawalState, WithdrawalView,
+    AttemptView, ChainReading, Cut, DepositState, DepositView, Disposed, DispositionView,
+    FailureView, KeyView, Landing, OutcomeView, Watch, WithdrawalState, WithdrawalView,
 };
 pub use snapshot::FORMAT as SNAPSHOT_FORMAT;
 pub use writer::{AddressAsk, Handled, Markets, PUBLISHED_PAGE, RULE_VERSION, Request, Writer};
