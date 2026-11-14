@@ -24,7 +24,7 @@ use tokio_postgres::Client;
 
 use crate::clock::Clock;
 use crate::feed::Feed;
-use crate::keys::{KeyError, KeyState, Keys, Permissions, Scope};
+use crate::keys::{Admission, KeyError, KeyState, Keys, Permissions, Scope};
 use crate::service::{Refusal, Service, ServiceConfig};
 use crate::signing::{self, Headers, SignError};
 
@@ -88,6 +88,10 @@ impl std::fmt::Debug for CsrfKeys {
 pub struct AppConfig {
     /// Requests a second allowed per account over all its keys and sessions.
     pub requests_per_second: u32,
+    /// Key management requests a single account may make in a burst.
+    pub key_management_burst: u32,
+    /// Key management requests replenished per minute for an account.
+    pub key_management_per_minute: u32,
     /// Requests a second allowed from one address before its key is looked up.
     pub peer_requests_per_second: u32,
     /// The one hop whose `X-Forwarded-For` names the client.
@@ -157,6 +161,7 @@ struct AppState {
     generation: String,
     seal_interval_ms: u64,
     rate: Mutex<Buckets<AccountId>>,
+    key_management: Mutex<crate::sign_in::Keyed<AccountId>>,
     config: AppConfig,
     kratos: reqwest::Client,
     opening: Mutex<std::collections::HashSet<String>>,
@@ -190,6 +195,11 @@ enum Read {
     Open,
 }
 
+enum CreationError {
+    Refused,
+    Failed,
+}
+
 enum Command {
     ChangeScopes {
         change: crate::keys::PendingChange,
@@ -202,7 +212,7 @@ enum Command {
     },
     CreateKey {
         creation: crate::keys::PendingCreation,
-        reply: oneshot::Sender<Result<Position, String>>,
+        reply: oneshot::Sender<Result<Position, CreationError>>,
     },
     Write {
         request: Request,
@@ -223,7 +233,8 @@ impl App {
     ///
     /// # Errors
     ///
-    /// Fails if the journal cannot say how this generation began, or the sweep fails.
+    /// Fails if the journal cannot say how this generation began, the sweep or catch-up fails,
+    /// or a catch-up revocation cannot be journaled.
     ///
     /// # Panics
     ///
@@ -242,6 +253,12 @@ impl App {
         C: Clock + Send + Sync + 'static,
         F: Feed + Send + 'static,
     {
+        if config.key_management_burst == 0 {
+            return Err("key_management_burst must be above 0".to_owned());
+        }
+        if config.key_management_per_minute == 0 {
+            return Err("key_management_per_minute must be above 0".to_owned());
+        }
         let current = writer.head().generation().get();
         let first = journal
             .query_opt(
@@ -253,17 +270,28 @@ impl App {
             .map_err(|e| format!("the journal's first record of this generation: {e}"))?
             .and_then(|row| row.get::<_, Option<String>>(0));
         if first.as_deref() == Some("region_loss_recovery") {
-            keys.suspend_for(current)
+            keys.recover(current, &writer.keys())
                 .await
                 .map_err(|e| format!("the recovery's key sweep: {e}"))?;
         }
+        let journal_keys = writer.keys();
+        let revocations = keys
+            .catch_up(&journal_keys)
+            .await
+            .map_err(|e| format!("key catch-up: {e}"))?;
         let generation = format!("{current:032x}");
         let (commands, rx) = mpsc::channel(1_024);
         let ticks = Arc::clone(&clock);
         let mono: Mono = Arc::new(move || ticks.monotonic());
         let seal_interval_ms =
             u64::try_from(service.seal_interval.as_millis()).expect("a seal interval in range");
-        let service = Service::new(writer, clock, feed, service);
+        let mut service = Service::new(writer, clock, feed, service);
+        for (id, account) in revocations {
+            service
+                .revoke_key(account, id)
+                .await
+                .map_err(|e| format!("key catch-up revocation: {e}"))?;
+        }
         let (ack_tx, acknowledged) =
             watch::channel(service.writer().acknowledged().map(|c| c.position));
         let (gate_tx, gate) = watch::channel(gate_of(&service));
@@ -297,6 +325,14 @@ impl App {
                 generation,
                 seal_interval_ms,
                 rate: Mutex::new(Buckets::default()),
+                key_management: Mutex::new(governor::RateLimiter::hashmap_with_clock(
+                    crate::sign_in::quota(
+                        config.key_management_per_minute,
+                        config.key_management_burst,
+                        fbx_budget::KEY_MANAGEMENT_WINDOW,
+                    ),
+                    crate::sign_in::TokioClock,
+                )),
                 config,
                 kratos: reqwest::Client::builder()
                     .redirect(reqwest::redirect::Policy::none())
@@ -420,8 +456,13 @@ impl AppState {
             {
                 return;
             }
-            let Ok(Ok(position)) = result.await else {
-                return;
+            let position = match result.await {
+                Ok(Ok(position)) => position,
+                Ok(Err(CreationError::Refused)) => {
+                    let _ = state.keys.revoke(id).await;
+                    return;
+                }
+                Ok(Err(CreationError::Failed)) | Err(_) => return,
             };
             let mut acknowledged = state.acknowledged.clone();
             loop {
@@ -623,7 +664,9 @@ async fn run<C: Clock + 'static, F: Feed>(
                         let _ = reply.send(result);
                     }
                     Command::CreateKey { creation, reply } => {
-                        let result = service.create_key(creation).await.map_err(|e| e.to_string());
+                        let result = service.create_key(creation).await.map_err(|e| {
+                            if e.is_refused() { CreationError::Refused } else { CreationError::Failed }
+                        });
                         let _ = reply.send(result);
                     }
                     Command::Write { request, reply } => match service.handle(request).await {
@@ -701,9 +744,11 @@ async fn run<C: Clock + 'static, F: Feed>(
 impl Command {
     fn reply(self, outcome: Result<Answer, Fail>) {
         let reply = match self {
-            Self::CreateKey { reply, .. }
-            | Self::RevokeKey { reply, .. }
-            | Self::ChangeScopes { reply, .. } => {
+            Self::CreateKey { reply, .. } => {
+                let _ = reply.send(Err(CreationError::Failed));
+                return;
+            }
+            Self::RevokeKey { reply, .. } | Self::ChangeScopes { reply, .. } => {
                 let _ = reply.send(Err("the writer has stopped".to_owned()));
                 return;
             }
@@ -1338,35 +1383,36 @@ impl AppState {
                 format!("over {} requests a second", self.config.requests_per_second),
             ));
         }
-        let admitted = self
+        match self
             .bounded(
                 "the key store is unavailable",
-                self.keys.admit(signed.key, signed.nonce),
+                self.keys.admit(signed.key, signed.nonce, need, ip),
             )
-            .await?;
-        if !admitted {
-            return Err(ApiError::new(
-                StatusCode::UNAUTHORIZED,
-                "nonce",
-                "a nonce not above the key's last one, or a key that is not active",
-            ));
-        }
-        if need == Scope::Trade && !key.permissions.can_trade() {
-            return Err(ApiError::new(
-                StatusCode::FORBIDDEN,
-                "scope",
-                "a read key cannot trade",
-            ));
-        }
-        if !key.ranges.is_empty() && !key.ranges.iter().any(|r| r.contains(&ip)) {
-            return Err(ApiError::new(
-                StatusCode::FORBIDDEN,
-                "address",
-                "this key does not work from here",
-            ));
-        }
-        if key.ranges.is_empty() {
-            self.remembered(key.id, ip).await?;
+            .await?
+        {
+            Admission::Refused => {
+                return Err(ApiError::new(
+                    StatusCode::UNAUTHORIZED,
+                    "nonce",
+                    "a nonce not above the key's last one, or a key that is not active",
+                ));
+            }
+            Admission::Permission => {
+                return Err(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "scope",
+                    format!("this key lacks the {} permission", scope_name(need)),
+                ));
+            }
+            Admission::Address => {
+                return Err(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "address",
+                    "this key does not work from here",
+                ));
+            }
+            Admission::Admitted { open: true } => self.remembered(key.id, ip).await?,
+            Admission::Admitted { open: false } => (),
         }
         Ok(key.account)
     }
@@ -2072,6 +2118,22 @@ impl AppState {
             .map(|(account, _)| account)
     }
 
+    fn take_key_management(&self, account: AccountId) -> Result<(), ApiError> {
+        let limiter = self
+            .key_management
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if crate::sign_in::admitted(&limiter, &account) {
+            Ok(())
+        } else {
+            Err(ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate",
+                "over the key_management limit",
+            ))
+        }
+    }
+
     async fn owned_key(
         self: &Arc<Self>,
         headers: &HeaderMap,
@@ -2139,6 +2201,7 @@ const fn scope_name(scope: Scope) -> &'static str {
     match scope {
         Scope::Read => "read",
         Scope::Trade => "trade",
+        Scope::Withdraw => "withdraw",
     }
 }
 
@@ -2222,6 +2285,9 @@ async fn keys_make_inner(
         Ok(a) => a,
         Err(e) => return st.error(e),
     };
+    if let Err(e) = st.take_key_management(account) {
+        return st.error(e);
+    }
     if let Err(e) = st.gate() {
         return st.error(e);
     }
@@ -2384,6 +2450,9 @@ async fn key_scopes_inner(
         Ok(a) => a,
         Err(e) => return st.error(e),
     };
+    if let Err(e) = st.take_key_management(account) {
+        return st.error(e);
+    }
     let Some(key) = key_id(&id) else {
         return st.error(ApiError::new(
             StatusCode::NOT_FOUND,
@@ -2463,6 +2532,9 @@ async fn key_revoke(
         Ok(account) => account,
         Err(e) => return st.error(e),
     };
+    if let Err(e) = st.take_key_management(account) {
+        return st.error(e);
+    }
     let Some(key) = key_id(&id) else {
         return st.error(ApiError::new(
             StatusCode::NOT_FOUND,
@@ -2521,10 +2593,34 @@ async fn key_confirm(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let key = match st.owned_key(&headers, peer, &id).await {
-        Ok(k) => k,
+    let account = match st.page_account(&headers, peer, Scope::Trade).await {
+        Ok(account) => account,
         Err(e) => return st.error(e),
     };
+    if let Err(e) = st.take_key_management(account) {
+        return st.error(e);
+    }
+    let Some(key) = key_id(&id) else {
+        return st.error(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "no such key",
+        ));
+    };
+    match st
+        .bounded("the key store is unavailable", st.keys.owner(key))
+        .await
+    {
+        Ok(Some(owner)) if owner == account => (),
+        Ok(_) => {
+            return st.error(ApiError::new(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "no such key",
+            ));
+        }
+        Err(e) => return st.error(e),
+    }
     if let Err(e) = st.gate() {
         return st.error(e);
     }

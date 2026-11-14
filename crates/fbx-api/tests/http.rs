@@ -13,14 +13,14 @@ use aws_sdk_s3::types::{
 };
 use ed25519_dalek::{Signer, SigningKey};
 use fbx_api::http::{App, AppConfig, CsrfKeys, SessionConfig, TrustedHop};
-use fbx_api::keys::{Fence, Keys, MasterKey, Scope};
+use fbx_api::keys::{Fence, FenceHook, FencePoint, Keys, MasterKey, Scope};
 use fbx_api::signing::{hex, sign};
 use fbx_api::{Clock, ClockHealth, FixedFeed, ManualClock, Quote, ServiceConfig, SystemClock};
 use fbx_core::{AccountId, Price};
 use fbx_io::{JournalDb, SegmentStore, install};
 use fbx_journal::{
     Body, Chain, Checkpoint, Custody, CustodyEvent, Generation, Limits, MarketLimits, OperatorKey,
-    OperatorSignature, Record, RecordFormat, UtcMicros,
+    OperatorSignature, Record, RecordFormat, Segment, SegmentKey, Stop, UtcMicros, walk,
 };
 use fbx_server::{Request, Writer};
 use fbx_test_db::Dropped;
@@ -252,6 +252,7 @@ async fn forward(
 }
 
 struct Parts {
+    hook: Option<FenceHook>,
     lease: Duration,
     journal_admin: String,
     journal_url: String,
@@ -286,6 +287,7 @@ async fn parts() -> Parts {
         .await
         .expect("the identity schema");
     Parts {
+        hook: None,
         lease: LEASE,
         journal_admin,
         api_journal_url: journal_url.clone(),
@@ -378,6 +380,8 @@ async fn server() -> Server {
 fn config() -> AppConfig {
     AppConfig {
         requests_per_second: 20,
+        key_management_burst: 5,
+        key_management_per_minute: 5,
         peer_requests_per_second: 100,
         trusted_hop: TrustedHop::Loopback,
         faucet: true,
@@ -414,11 +418,14 @@ async fn fenced_keys(p: &Parts, generation: u128) -> Keys {
         .await
         .expect("the lease")
         .get(0);
-    let keys = Keys::with_fence(
-        connect(&p.identity_admin).await,
-        MasterKey::from_bytes([9; 32]),
-        Fence { generation, epoch },
-    );
+    let client = connect(&p.identity_admin).await;
+    let master = MasterKey::from_bytes([9; 32]);
+    let fence = Fence { generation, epoch };
+    let keys = if let Some(hook) = &p.hook {
+        Keys::with_fence_hook(client, master, fence, Arc::clone(hook))
+    } else {
+        Keys::with_fence(client, master, fence)
+    };
     keys.advance_fence().await.expect("the key fence");
     keys
 }
@@ -1091,12 +1098,24 @@ async fn recovered() -> Recovered {
 }
 
 async fn journal_recovered(p: &Parts) -> (Generation, usize, u64) {
-    let db = JournalDb::connect(&p.journal_url, "first", LEASE)
-        .await
-        .expect("the lease is free");
-    let mut first = Writer::start(db, p.store.clone(), G1, now_micros(), TEST_CLOCK_ERROR_NS)
-        .await
-        .expect("start");
+    let (generation, count, seq, _) = journal_recovered_with_creation(p, 0).await;
+    (generation, count, seq)
+}
+
+async fn journal_recovered_with_creation(
+    p: &Parts,
+    create: u8,
+) -> (Generation, usize, u64, Option<Key>) {
+    let mut first = if create > 0 {
+        format_2_writer(p).await
+    } else {
+        let db = JournalDb::connect(&p.journal_url, "first", LEASE)
+            .await
+            .expect("the lease is free");
+        Writer::start(db, p.store.clone(), G1, now_micros(), TEST_CLOCK_ERROR_NS)
+            .await
+            .expect("start")
+    };
     first
         .handle(fbx_server::Request::OpenAccount(A), now_micros(), None)
         .await
@@ -1105,26 +1124,103 @@ async fn journal_recovered(p: &Parts) -> (Generation, usize, u64) {
         .handle(fbx_server::Request::Faucet(A, 0), now_micros(), None)
         .await
         .expect("faucet");
-    while first.acknowledged().map(|c| c.position) != Some(first.head()) {
-        first.archive().await.expect("archive");
+    if create == 3 {
+        archive_all(&mut first).await;
+    }
+    let creation = if matches!(create, 2 | 3) {
+        Some(journal_creation(p, &mut first, [95; 16], &["127.0.0.1/32", "10.0.0.0/8"]).await)
+    } else {
+        None
+    };
+    if create != 3 {
+        archive_all(&mut first).await;
     }
     let records: Vec<Record> = first.records().await.expect("records");
     let last = records.last().expect("a record");
     let parent = Checkpoint::new(last.position, last.hash().expect("a hash"));
     let in_g1 = records.iter().filter(|r| r.account == Some(A)).count();
+    let (creation, orphaned) = if create == 1 {
+        let orphan = journal_creation(p, &mut first, [94; 16], &[]).await;
+        archive_all(&mut first).await;
+        (
+            Some(orphan),
+            vec![SegmentKey::new(G1, parent.position.seq() + 1)],
+        )
+    } else {
+        (creation, Vec::new())
+    };
     drop(first);
     tokio::time::sleep(LEASE + Duration::from_millis(500)).await;
+    if create == 1 {
+        let admin = connect(&p.journal_admin).await;
+        let tail = i64::try_from(parent.position.seq()).expect("a sequence in range");
+        admin
+            .execute("DELETE FROM segment WHERE first > $1", &[&tail])
+            .await
+            .expect("the lost region's segment rows");
+        admin
+            .execute("DELETE FROM journal WHERE seq > $1", &[&tail])
+            .await
+            .expect("the lost region's tail");
+    }
     let mut db = JournalDb::connect(&p.journal_url, "recovery", LEASE)
         .await
         .expect("the lease is free");
     let g2 = Generation::new(0x7a2c_4f3b_0c9e_5a8f_1b2c_3d4e_5f60_7182);
-    let (_, recovery) = Chain::recover(g2, parent, RecordFormat::One, Vec::new(), now_micros())
-        .expect("a recovery record");
+    let format = if create > 0 {
+        RecordFormat::Two
+    } else {
+        RecordFormat::One
+    };
+    let (_, recovery) =
+        Chain::recover(g2, parent, format, orphaned, now_micros()).expect("a recovery record");
     let recovery_seq = recovery.position.seq();
     db.append(&[recovery]).await.expect("append");
     drop(db);
     tokio::time::sleep(LEASE + Duration::from_millis(500)).await;
-    (g2, in_g1, recovery_seq)
+    (g2, in_g1, recovery_seq, creation)
+}
+
+async fn archive_all(writer: &mut Writer) {
+    while writer.acknowledged().map(|c| c.position) != Some(writer.head()) {
+        writer.archive().await.expect("archive");
+    }
+}
+
+async fn journal_creation(
+    p: &Parts,
+    writer: &mut Writer,
+    operation_id: [u8; 16],
+    ranges: &[&str],
+) -> Key {
+    let keys = fenced_keys(p, G1.get()).await;
+    let ranges: Vec<_> = ranges.iter().map(|r| r.parse().expect("a range")).collect();
+    let made = keys
+        .create_production(A, operation_id, Scope::Read.into(), &ranges)
+        .await
+        .expect("creation");
+    let pending = keys
+        .pending_creations()
+        .await
+        .expect("pending")
+        .into_iter()
+        .find(|row| row.id == made.id)
+        .expect("creation");
+    writer
+        .create_key(
+            A,
+            made.id,
+            pending.operation_id,
+            pending.permissions,
+            pending.ranges,
+            now_micros(),
+        )
+        .await
+        .expect("journal creation");
+    Key {
+        id: made.id,
+        secret: made.secret.expect("secret"),
+    }
 }
 
 #[tokio::test]
@@ -3908,15 +4004,20 @@ struct RecoveredKeys {
     trade: Key,
     ranged: [u8; 16],
     revoked: [u8; 16],
+    creation: Option<Key>,
 }
 
 async fn recovered_keys() -> RecoveredKeys {
+    recovered_keys_with_creation(0).await
+}
+
+async fn recovered_keys_with_creation(create: u8) -> RecoveredKeys {
     let p = parts().await;
     let keys = Keys::new(
         connect(&p.identity_admin).await,
         MasterKey::from_bytes([9; 32]),
     );
-    let (g2, _, _) = journal_recovered(&p).await;
+    let (g2, _, _, creation) = journal_recovered_with_creation(&p, create).await;
     let (trade, secret) = keys
         .create_active(A, Scope::Trade, &[])
         .await
@@ -3953,12 +4054,25 @@ async fn recovered_keys() -> RecoveredKeys {
         kratos_session("sess-r2", IDENTITY_Y, "aal2", true, true),
     );
     let kratos = kratos_whoami(Arc::clone(&sessions)).await;
-    let s = serve_with(
-        p,
-        Arc::new(SystemClock::with_health(HEALTHY)),
-        session_config(&kratos, None),
-    )
-    .await;
+    let clock = Arc::new(SystemClock::with_health(HEALTHY));
+    let s = if create == 3 {
+        let db = JournalDb::connect(&p.journal_url, "http", p.lease)
+            .await
+            .expect("the lease is free");
+        let writer = Writer::start(db, p.store.clone(), G1, now_micros(), TEST_CLOCK_ERROR_NS)
+            .await
+            .expect("start");
+        p.cut.cut();
+        Box::pin(serve_writer(
+            p,
+            clock,
+            session_config(&kratos, None),
+            writer,
+        ))
+        .await
+    } else {
+        serve_with(p, clock, session_config(&kratos, None)).await
+    };
     assert_eq!(s.generation, format!("{:032x}", g2.get()));
     RecoveredKeys {
         s,
@@ -3968,6 +4082,7 @@ async fn recovered_keys() -> RecoveredKeys {
         trade: Key { id: trade, secret },
         ranged,
         revoked,
+        creation,
     }
 }
 
@@ -4101,7 +4216,7 @@ async fn after_a_region_loss_recovery_every_active_key_is_suspended_until_its_ac
     let made: [u8; 16] = unhex(made["id"].as_str().expect("an id"));
     assert_eq!(
         r.keys
-            .suspend_for(r.g2.get())
+            .recover(r.g2.get(), &[])
             .await
             .expect("the sweep again"),
         0,
@@ -4140,7 +4255,7 @@ async fn a_key_suspended_for_one_recovery_and_never_confirmed_is_suspended_again
         .expect("a key");
     assert!(keys.revoke(revoked).await.expect("revoked"));
     assert_eq!(
-        keys.suspend_for(g2).await.expect("G2's sweep"),
+        keys.recover(g2, &[]).await.expect("G2's sweep"),
         1,
         "the one active key"
     );
@@ -4149,7 +4264,7 @@ async fn a_key_suspended_for_one_recovery_and_never_confirmed_is_suspended_again
         ("suspended".to_owned(), Some(g2.to_be_bytes().to_vec()))
     );
     assert_eq!(
-        keys.suspend_for(g3).await.expect("G3's sweep"),
+        keys.recover(g3, &[]).await.expect("G3's sweep"),
         1,
         "the key G2 suspended, never confirmed"
     );
@@ -4175,7 +4290,7 @@ async fn a_key_suspended_for_one_recovery_and_never_confirmed_is_suspended_again
         "confirmed during G3"
     );
     assert_eq!(
-        keys.suspend_for(g3).await.expect("G3's sweep again"),
+        keys.recover(g3, &[]).await.expect("G3's sweep again"),
         0,
         "a restart mid-G3"
     );
@@ -4225,13 +4340,13 @@ async fn a_key_the_command_makes_after_the_sweep_is_not_swept_again() {
         .create_active(A, Scope::Read, &[])
         .await
         .expect("a key");
-    assert_eq!(keys.suspend_for(g2).await.expect("G2's sweep"), 1);
+    assert_eq!(keys.recover(g2, &[]).await.expect("G2's sweep"), 1);
     let (after, _) = keys
         .create_active(A, Scope::Read, &[])
         .await
         .expect("a key made in G2");
     assert_eq!(
-        keys.suspend_for(g2).await.expect("G2's sweep again"),
+        keys.recover(g2, &[]).await.expect("G2's sweep again"),
         0,
         "a restart mid-G2"
     );
@@ -4737,13 +4852,17 @@ async fn wait_for_creation(s: &Server, id: [u8; 16]) {
 }
 
 async fn wait_for_active(s: &Server, id: [u8; 16]) {
+    wait_for_key_state(s, id, "active").await;
+}
+
+async fn wait_for_key_state(s: &Server, id: [u8; 16], state: &str) {
     for _ in 0..200 {
-        if key_state(&s.parts.identity_admin, id).await.0 == "active" {
+        if key_state(&s.parts.identity_admin, id).await.0 == state {
             return;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    panic!("key did not become active");
+    panic!("key did not become {state}");
 }
 
 #[tokio::test]
@@ -4791,7 +4910,7 @@ async fn a_provision_interrupted_by_a_restart_activates_the_same_key_once() {
     ).await.expect("stop writer connections");
     let Server { parts, .. } = s;
     drop(keys);
-    tokio::time::sleep(LEASE + Duration::from_millis(500)).await;
+    wait_for_lease().await;
     parts.cut.mend();
     let s = Box::pin(serve_on(parts, Arc::new(SystemClock::with_health(HEALTHY)))).await;
     wait_for_active(&s, made.id).await;
@@ -4809,6 +4928,14 @@ async fn a_provision_interrupted_by_a_restart_activates_the_same_key_once() {
 }
 
 async fn production_page() -> Page {
+    production_page_with_hook(None).await
+}
+
+async fn production_page_with_hook(hook: Option<FenceHook>) -> Page {
+    production_page_with_limit(hook, 5, 5).await
+}
+
+async fn production_page_with_limit(hook: Option<FenceHook>, burst: u32, per_minute: u32) -> Page {
     let sessions: Sessions = Arc::default();
     sessions.lock().expect("sessions").insert(
         "ory_kratos_session=k1".to_owned(),
@@ -4818,14 +4945,21 @@ async fn production_page() -> Page {
         "ory_kratos_session=aal1".to_owned(),
         kratos_session("sess-a1", IDENTITY_X, "aal1", true, true),
     );
+    sessions.lock().expect("sessions").insert(
+        "ory_kratos_session=k2".to_owned(),
+        kratos_session("sess-k2", IDENTITY_Y, "aal2", true, true),
+    );
     let kratos = kratos_whoami(sessions).await;
-    let p = parts().await;
+    let mut p = parts().await;
+    p.hook = hook;
     let writer = format_2_writer(&p).await;
     let s = Box::pin(serve_writer(
         p,
         Arc::new(SystemClock::with_health(HEALTHY)),
         AppConfig {
             make_keys: false,
+            key_management_burst: burst,
+            key_management_per_minute: per_minute,
             ..session_config(&kratos, None)
         },
         writer,
@@ -4844,6 +4978,89 @@ async fn production_page() -> Page {
 
 fn production_form() -> Value {
     json!({"operation_id": "01010101010101010101010101010101", "permissions": ["read"], "ip_ranges": [], "withdraw": false})
+}
+
+#[tokio::test]
+async fn an_account_over_the_key_management_limit_is_refused_429_on_every_key_route() {
+    let p = Box::pin(production_page_with_limit(None, 1, 1)).await;
+    let (status, made) = p.make(&production_form()).await;
+    assert_eq!(status, 201, "{made}");
+    let target = format!("/v1/keys/{}", made["key_id"].as_str().expect("id"));
+    let before = p.list().await;
+    let db = connect(&p.s.parts.journal_admin).await;
+    let head: i64 = db
+        .query_one("SELECT max(seq) FROM journal", &[])
+        .await
+        .expect("head")
+        .get(0);
+    for (method, path, body) in [
+        ("POST", "/v1/keys".to_owned(), production_form()),
+        (
+            "PATCH",
+            target.clone(),
+            json!({"permissions": ["read"], "ip_ranges": [], "withdraw": false}),
+        ),
+        ("DELETE", target.clone(), Value::Null),
+        ("POST", format!("{target}/confirm"), Value::Null),
+    ] {
+        let (status, body, _) =
+            p.s.with_cookie(&p.cookie, method, &path, &p.write, &body)
+                .await;
+        assert_eq!(status, 429, "{body}");
+        assert_eq!(body["code"], "rate");
+        assert_eq!(body["message"], "over the key_management limit");
+    }
+    assert_eq!(p.list().await, before);
+    let after: i64 = db
+        .query_one("SELECT max(seq) FROM journal", &[])
+        .await
+        .expect("head")
+        .get(0);
+    assert_eq!(head, after);
+}
+
+#[tokio::test]
+async fn one_accounts_key_management_limit_leaves_another_account_its_own() {
+    let p = Box::pin(production_page_with_limit(None, 1, 1)).await;
+    assert_eq!(p.make(&production_form()).await.0, 201);
+    assert_eq!(p.make(&production_form()).await.0, 429);
+    let cookie = "ory_kratos_session=k2";
+    let (status, session, _) =
+        p.s.with_cookie(cookie, "GET", "/v1/session", &[], &Value::Null)
+            .await;
+    assert_eq!(status, 200, "{session}");
+    let write = [
+        (
+            "x-csrf-token",
+            session["csrf"].as_str().expect("csrf").to_owned(),
+        ),
+        ("origin", ORIGIN.to_owned()),
+    ];
+    let (status, body, _) =
+        p.s.with_cookie(cookie, "POST", "/v1/keys", &write, &production_form())
+            .await;
+    assert_eq!(status, 201, "{body}");
+}
+
+#[tokio::test]
+#[should_panic(expected = "key_management_burst must be above 0")]
+async fn a_zero_key_management_burst_stops_the_start() {
+    Box::pin(production_page_with_limit(None, 0, 5)).await;
+}
+
+#[tokio::test]
+#[should_panic(expected = "key_management_per_minute must be above 0")]
+async fn a_zero_key_management_refill_stops_the_start() {
+    Box::pin(production_page_with_limit(None, 5, 0)).await;
+}
+
+#[tokio::test]
+async fn the_key_management_limit_refills() {
+    let p = Box::pin(production_page_with_limit(None, 1, 600)).await;
+    assert_eq!(p.make(&Value::Null).await.0, 400);
+    assert_eq!(p.make(&Value::Null).await.0, 429);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(p.make(&Value::Null).await.0, 400);
 }
 
 #[tokio::test]
@@ -5171,4 +5388,313 @@ async fn pending_scope_change_resumed_after_restart_is_journaled_once() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     panic!("scope change was not installed");
+}
+
+#[tokio::test]
+async fn a_signed_order_waiting_at_admission_is_refused_once_trade_is_removed() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let resume = Arc::new(tokio::sync::Notify::new());
+    let armed = Arc::new(AtomicBool::new(false));
+    let hook: FenceHook = {
+        let (entered, resume, armed) = (
+            Arc::clone(&entered),
+            Arc::clone(&resume),
+            Arc::clone(&armed),
+        );
+        Arc::new(move |point| {
+            let (entered, resume, armed) = (
+                Arc::clone(&entered),
+                Arc::clone(&resume),
+                Arc::clone(&armed),
+            );
+            Box::pin(async move {
+                if point == FencePoint::Admit && armed.load(Ordering::SeqCst) {
+                    entered.notify_one();
+                    resume.notified().await;
+                }
+            })
+        })
+    };
+    let p = Arc::new(Box::pin(production_page_with_hook(Some(hook))).await);
+    let mut form = production_form();
+    form["permissions"] = json!(["read", "trade"]);
+    let (status, made) = p.make(&form).await;
+    assert_eq!(status, 201, "{made}");
+    let id = made["key_id"].as_str().expect("id").to_owned();
+    let key = Key {
+        id: unhex(&id),
+        secret: unhex(made["secret"].as_str().expect("secret")),
+    };
+    until_archived(&p.s).await;
+    armed.store(true, Ordering::SeqCst);
+    let order = {
+        let p = Arc::clone(&p);
+        tokio::spawn(async move {
+            p.s.call(&key, "POST", "/v1/orders", order(1, "buy", 10_000_000, 1))
+                .await
+        })
+    };
+    entered.notified().await;
+    let (status, body, _) =
+        p.s.with_cookie(
+            &p.cookie,
+            "PATCH",
+            &format!("/v1/keys/{id}"),
+            &p.write,
+            &json!({"permissions": ["read"], "ip_ranges": [], "withdraw": false}),
+        )
+        .await;
+    assert!([200, 202].contains(&status), "{body}");
+    resume.notify_one();
+    assert_eq!(order.await.expect("task").0, 403);
+}
+
+#[tokio::test]
+async fn a_key_revoked_before_its_creation_was_journaled_leaves_nothing_pending() {
+    let p = parts().await;
+    let writer = format_2_writer(&p).await;
+    let keys = fenced_keys(&p, writer.head().generation().get()).await;
+    let made = keys
+        .create_production(A, [91; 16], Scope::Read.into(), &[])
+        .await
+        .expect("creation");
+    assert_eq!(
+        keys.begin_revoke(made.id, A).await.expect("revoke"),
+        Some(true)
+    );
+    let s = Box::pin(serve_writer(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        config(),
+        writer,
+    ))
+    .await;
+    assert!(
+        keys.pending_changes()
+            .await
+            .expect("pending changes")
+            .is_empty()
+    );
+    assert_eq!(created_count(&s, made.id).await, 0);
+    assert_eq!(revoked_count(&s, made.id).await, 0);
+}
+
+async fn journal_key(
+    p: &Parts,
+    operation: [u8; 16],
+) -> (Writer, Keys, fbx_api::keys::ProductionCreation) {
+    let mut writer = format_2_writer(p).await;
+    writer
+        .handle(fbx_server::Request::OpenAccount(A), now_micros(), None)
+        .await
+        .expect("account");
+    let keys = fenced_keys(p, writer.head().generation().get()).await;
+    let made = keys
+        .create_production(A, operation, Scope::Read.into(), &[])
+        .await
+        .expect("creation");
+    writer
+        .create_key(
+            A,
+            made.id,
+            operation,
+            vec!["read".into()],
+            vec![],
+            now_micros(),
+        )
+        .await
+        .expect("journal creation");
+    (writer, keys, made)
+}
+
+async fn revoked_count(s: &Server, id: [u8; 16]) -> i64 {
+    connect(&s.parts.journal_admin).await.query_one("SELECT count(*) FROM journal WHERE line::jsonb ->> 'kind' = 'key_revoked' AND line::jsonb -> 'body' ->> 'key_id' = encode($1::bytea, 'hex')", &[&id.as_slice()]).await.expect("revocations").get(0)
+}
+
+#[tokio::test]
+async fn at_a_start_a_key_the_store_revoked_is_revoked_in_the_journal_too() {
+    let p = parts().await;
+    let (writer, keys, made) = journal_key(&p, [92; 16]).await;
+    assert!(keys.revoke(made.id).await.expect("revoke"));
+    let s = Box::pin(serve_writer(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        config(),
+        writer,
+    ))
+    .await;
+    assert_eq!(revoked_count(&s, made.id).await, 1);
+    connect(&s.parts.journal_admin).await.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1 AND pid <> pg_backend_pid()", &[&s.parts.role]).await.expect("stop writer");
+    let Server { parts, .. } = s;
+    drop(keys);
+    wait_for_lease().await;
+    let s = Box::pin(serve_on(parts, Arc::new(SystemClock::with_health(HEALTHY)))).await;
+    assert_eq!(revoked_count(&s, made.id).await, 1);
+}
+
+#[tokio::test]
+async fn a_creation_repeated_after_its_row_was_lost_is_revoked_and_never_signs() {
+    let p = parts().await;
+    let operation = [93; 16];
+    let (writer, keys, made) = journal_key(&p, operation).await;
+    connect(&p.identity_admin)
+        .await
+        .execute("DELETE FROM api_key WHERE id = $1", &[&made.id.as_slice()])
+        .await
+        .expect("lose row");
+    let s = Box::pin(serve_writer(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        config(),
+        writer,
+    ))
+    .await;
+    assert_eq!(revoked_count(&s, made.id).await, 1);
+    let repeated = keys
+        .create_production(A, operation, Scope::Read.into(), &[])
+        .await
+        .expect("repeat");
+    s.app.provision(repeated.id);
+    wait_for_key_state(&s, repeated.id, "revoked").await;
+    assert_eq!(
+        key_state(&s.parts.identity_admin, repeated.id).await.0,
+        "revoked"
+    );
+    assert_eq!(created_count(&s, repeated.id).await, 0);
+    let key = Key {
+        id: repeated.id,
+        secret: repeated.secret.expect("secret"),
+    };
+    let (status, _) = s.call(&key, "GET", "/v1/balance", Value::Null).await;
+    assert_eq!(status, 401);
+}
+
+#[tokio::test]
+async fn after_a_recovery_an_orphaned_creation_is_revoked_and_no_record_is_written_for_it() {
+    let r = recovered_keys_with_creation(1).await;
+    let key = r.creation.as_ref().expect("creation");
+    until_archived(&r.s).await;
+    let line: String = connect(&r.s.parts.journal_admin)
+        .await
+        .query_one(
+            "SELECT line FROM journal WHERE kind = 'region_loss_recovery'",
+            &[],
+        )
+        .await
+        .expect("one recovery record")
+        .get(0);
+    let Body::RegionLossRecovery { parent, orphaned } =
+        Record::parse_line(&line).expect("a record").body
+    else {
+        panic!("not a recovery: {line}");
+    };
+    let orphan = SegmentKey::new(G1, parent.position.seq() + 1);
+    assert_eq!(
+        orphaned,
+        vec![orphan],
+        "the recovery names the discarded segment"
+    );
+    let bytes =
+        r.s.parts
+            .store
+            .get(orphan)
+            .await
+            .expect("the bucket answers")
+            .expect("the discarded segment is in the bucket");
+    let discarded = Segment::parse(&orphan, &bytes).expect("a segment");
+    assert!(
+        discarded.iter().any(|record| matches!(
+            &record.body,
+            Body::Custody(CustodyEvent::KeyCreated { key_id, .. }) if *key_id == key.id
+        )),
+        "the discarded segment holds the key's creation record"
+    );
+    let archive = walk(
+        &r.s.parts.store.list().await.expect("the bucket"),
+        Checkpoint::before_launch(G1),
+    );
+    assert_eq!(archive.stop, Stop::End);
+    assert_eq!(
+        archive.unreached,
+        vec![orphan],
+        "the active chain passes the discarded segment by"
+    );
+    assert_eq!(key_state(&r.identity_admin, key.id).await.0, "revoked");
+    assert_eq!(created_count(&r.s, key.id).await, 0);
+    let (status, _) = r.s.call(key, "GET", "/v1/balance", Value::Null).await;
+    assert_eq!(status, 401);
+}
+
+#[tokio::test]
+async fn after_a_recovery_a_surviving_creation_needs_confirmation_before_it_signs() {
+    let r = recovered_keys_with_creation(2).await;
+    let key = r.creation.as_ref().expect("creation");
+    until_archived(&r.s).await;
+    wait_for_key_state(&r.s, key.id, "suspended").await;
+    let state = key_state(&r.identity_admin, key.id).await;
+    assert_eq!(
+        state,
+        (
+            "suspended".to_owned(),
+            Some(r.g2.get().to_be_bytes().to_vec())
+        )
+    );
+    let (status, _) = r.s.call(key, "GET", "/v1/balance", Value::Null).await;
+    assert_eq!(status, 401);
+    let write = r.write().await;
+    let (status, answer) = r
+        .post(
+            &format!("/v1/keys/{}/confirm", hex(&key.id)),
+            &write,
+            &Value::Null,
+        )
+        .await;
+    assert_eq!(status, 200, "{answer}");
+    let (status, answer) = r.s.call(key, "GET", "/v1/balance", Value::Null).await;
+    assert_eq!(status, 200, "{answer}");
+}
+
+#[tokio::test]
+async fn after_a_recovery_a_surviving_creation_stays_creating_until_its_record_is_in_the_bucket() {
+    let r = recovered_keys_with_creation(3).await;
+    let key = r.creation.as_ref().expect("creation");
+    let marked = Some(r.g2.get().to_be_bytes().to_vec());
+    let later = fenced_keys(&r.s.parts, r.g2.get())
+        .await
+        .create_production(A, [96; 16], Scope::Read.into(), &[])
+        .await
+        .expect("a later creation");
+    r.s.app.provision(later.id);
+    wait_for_creation(&r.s, later.id).await;
+    let (status, _) = r.s.call(key, "GET", "/v1/balance", Value::Null).await;
+    assert_eq!(status, 401);
+    assert_eq!(
+        key_state(&r.identity_admin, key.id).await,
+        ("creating".to_owned(), marked.clone()),
+        "the record is not in the bucket"
+    );
+    r.s.parts.cut.mend();
+    until_archived(&r.s).await;
+    wait_for_key_state(&r.s, key.id, "suspended").await;
+    assert_eq!(
+        key_state(&r.identity_admin, key.id).await,
+        ("suspended".to_owned(), marked)
+    );
+    let (status, _) = r.s.call(key, "GET", "/v1/balance", Value::Null).await;
+    assert_eq!(status, 401);
+    let write = r.write().await;
+    let (status, answer) = r
+        .post(
+            &format!("/v1/keys/{}/confirm", hex(&key.id)),
+            &write,
+            &Value::Null,
+        )
+        .await;
+    assert_eq!(status, 200, "{answer}");
+    let (status, answer) = r.s.call(key, "GET", "/v1/balance", Value::Null).await;
+    assert_eq!(status, 200, "{answer}");
+}
+
+async fn wait_for_lease() {
+    tokio::time::sleep(LEASE + Duration::from_millis(500)).await;
 }

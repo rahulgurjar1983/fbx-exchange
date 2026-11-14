@@ -20,8 +20,8 @@ use fbx_journal::{
     Spender, SuspenseReason, UtcMicros, ledger_id, walk,
 };
 use fbx_server::{
-    AddressAsk, AttemptView, ChainReading, Cut, Disposed, Landing, Markets, Request, Resume,
-    SNAPSHOT_FORMAT, Watch, WithdrawalState, Writer, WriterError,
+    AddressAsk, AttemptView, ChainReading, Cut, Disposed, KeyView, Landing, Markets, Request,
+    Resume, SNAPSHOT_FORMAT, Watch, WithdrawalState, Writer, WriterError,
 };
 use fbx_test_db::Dropped;
 use rand::Rng;
@@ -12452,9 +12452,8 @@ async fn key_creation_retries_survive_replay_and_conflicts_are_refused() {
         .await
         .expect("started");
     let now = UtcMicros::new(T0 + 2_000);
-    let permissions = vec!["read".to_owned()];
     let first = writer
-        .create_key(A, [1; 16], [2; 16], permissions.clone(), vec![], now)
+        .create_key(A, [1; 16], [2; 16], vec!["read".into()], vec![], now)
         .await
         .expect("created");
     let before = writer.head();
@@ -12472,14 +12471,7 @@ async fn key_creation_retries_survive_replay_and_conflicts_are_refused() {
         );
         assert_eq!(writer.head(), before);
     }
-    assert_eq!(
-        writer
-            .create_key(A, [3; 16], [2; 16], permissions.clone(), vec![], now)
-            .await
-            .expect("retry"),
-        first
-    );
-    assert_eq!(writer.head(), before);
+    assert_creation_binding(&mut writer, first, now).await;
     assert!(
         writer
             .create_key(
@@ -12504,13 +12496,7 @@ async fn key_creation_retries_survive_replay_and_conflicts_are_refused() {
         .start_format_2_with("b", signed_custody(deposit_rails()))
         .await
         .expect("replayed");
-    assert_eq!(
-        writer
-            .create_key(A, [3; 16], [2; 16], permissions, vec![], now)
-            .await
-            .expect("retry"),
-        first
-    );
+    assert_creation_binding(&mut writer, first, now).await;
     writer.revoke_key(A, [1; 16], now).await.expect("revoked");
     assert!(
         writer
@@ -12519,6 +12505,115 @@ async fn key_creation_retries_survive_replay_and_conflicts_are_refused() {
             .expect_err("second revoke")
             .is_refused()
     );
+}
+
+async fn assert_creation_binding(writer: &mut Writer, first: Position, now: UtcMicros) {
+    let before = writer.head();
+    assert_eq!(
+        writer
+            .create_key(A, [1; 16], [2; 16], vec!["read".into()], vec![], now)
+            .await
+            .expect("retry"),
+        first
+    );
+    assert_eq!(writer.head(), before);
+    assert!(
+        writer
+            .create_key(A, [3; 16], [2; 16], vec!["read".into()], vec![], now)
+            .await
+            .expect_err("another key id")
+            .is_refused()
+    );
+    assert_eq!(writer.head(), before);
+}
+
+#[tokio::test]
+async fn a_used_creation_operation_with_another_key_id_is_refused_and_writes_nothing() {
+    let w = world().await;
+    let mut writer = w
+        .start_format_2_with("a", signed_custody(deposit_rails()))
+        .await
+        .expect("started");
+    let now = UtcMicros::new(T0 + 2_000);
+    let first = writer
+        .create_key(A, [1; 16], [2; 16], vec!["read".into()], vec![], now)
+        .await
+        .expect("created");
+    assert_creation_binding(&mut writer, first, now).await;
+    drop(writer);
+    tokio::time::sleep(PAST_LEASE).await;
+    let mut writer = w
+        .start_format_2_with("b", signed_custody(deposit_rails()))
+        .await
+        .expect("replayed");
+    assert_creation_binding(&mut writer, first, now).await;
+}
+
+#[tokio::test]
+async fn a_used_creation_operation_with_another_key_id_is_refused_and_writes_nothing_after_an_encoding_4_restore()
+ {
+    let w = world().await;
+    let mut writer = funded_writer(&w, 200_000).await;
+    let now = UtcMicros::new(T0 + 2_000);
+    let first = writer
+        .create_key(A, [1; 16], [2; 16], vec!["read".into()], vec![], now)
+        .await
+        .expect("created");
+    let mut writer = Box::pin(snapshot_and_restore(&w, writer, "b")).await;
+    assert_creation_binding(&mut writer, first, now).await;
+}
+
+#[tokio::test]
+async fn the_writer_lists_each_key_as_the_journal_holds_it() {
+    let w = world().await;
+    let mut writer = w
+        .start_format_2_with("a", signed_custody(deposit_rails()))
+        .await
+        .expect("started");
+    let now = UtcMicros::new(T0 + 2_000);
+    writer
+        .create_key(A, [3; 16], [4; 16], vec!["read".into()], vec![], now)
+        .await
+        .expect("created");
+    writer
+        .create_key(B, [1; 16], [2; 16], vec!["read".into()], vec![], now)
+        .await
+        .expect("created");
+    writer
+        .change_key_scopes(
+            A,
+            [3; 16],
+            vec!["read".into(), "trade".into()],
+            vec!["192.0.2.0/24".into()],
+            now,
+        )
+        .await
+        .expect("changed");
+    writer.revoke_key(B, [1; 16], now).await.expect("revoked");
+    let expected = vec![
+        KeyView {
+            id: [1; 16],
+            account: B,
+            permissions: vec!["read".into()],
+            ip_ranges: vec![],
+            revoked: true,
+        },
+        KeyView {
+            id: [3; 16],
+            account: A,
+            permissions: vec!["read".into(), "trade".into()],
+            ip_ranges: vec!["192.0.2.0/24".into()],
+            revoked: false,
+        },
+    ];
+    assert_eq!(writer.keys(), expected);
+    drop(writer);
+    tokio::time::sleep(PAST_LEASE).await;
+    let writer = w
+        .start_format_2_with("b", signed_custody(deposit_rails()))
+        .await
+        .expect("replayed");
+    assert_eq!(writer.keys(), expected);
 }
 
 #[tokio::test]
