@@ -1,0 +1,525 @@
+{
+  "format": 4,
+  "position": {
+    "gen": "4b8c7c5799043a999d058e36513fc1a7",
+    "seq": 29
+  },
+  "hash": "85a177e7fe05ff67e5f7ea15668ec9f1892e7869a29efbb5eb2c196a319ef19b",
+  "rule_version": 2,
+  "record_format": 2,
+  "assets": [
+    {
+      "asset": "BTC",
+      "scale": 8
+    },
+    {
+      "asset": "ETH",
+      "scale": 18
+    },
+    {
+      "asset": "TRX",
+      "scale": 6
+    },
+    {
+      "asset": "USDT",
+      "scale": 6
+    }
+  ],
+  "terms": {
+    "product": "spot",
+    "base": "BTC",
+    "quote": "USDT",
+    "settlement": "USDT",
+    "tick": 10000,
+    "lot": 10000,
+    "max_lots": 10000000,
+    "rule_version": 2,
+    "expiry": null,
+    "strike": null,
+    "option_type": null,
+    "exercise_style": null,
+    "settlement_style": null,
+    "instrument_id": null
+  },
+  "book": {
+    "engine": {
+      "accounts": [
+        [
+          "0000000000000000000000000000a001",
+          {
+            "funds": {
+              "btc_available": 10000,
+              "btc_reserved": 0,
+              "usdt_available": 45000000,
+              "usdt_reserved": 0
+            },
+            "faucet_day": null,
+            "answers": []
+          }
+        ],
+        [
+          "0000000000000000000000000000a002",
+          {
+            "funds": {
+              "btc_available": 0,
+              "btc_reserved": 0,
+              "usdt_available": 0,
+              "usdt_reserved": 0
+            },
+            "faucet_day": null,
+            "answers": []
+          }
+        ],
+        [
+          "0000000000000000000000000000a003",
+          {
+            "funds": {
+              "btc_available": 0,
+              "btc_reserved": 0,
+              "usdt_available": 0,
+              "usdt_reserved": 0
+            },
+            "faucet_day": null,
+            "answers": []
+          }
+        ]
+      ],
+      "live": [],
+      "gone": [],
+      "rotation": [],
+      "opened_this_batch": [],
+      "sealed": null,
+      "queued": [],
+      "fee_account": 0
+    },
+    "batches": [],
+    "sealed": null,
+    "reference": null,
+    "placed": [],
+    "last_clear": null,
+    "last_scheduled": null,
+    "recovered_at": null,
+    "launched_at": 1795132800000000
+  },
+  "rails": [
+    {
+      "minimum": 10000,
+      "rail": "BTC/bitcoin",
+      "token": null
+    },
+    {
+      "minimum": 0,
+      "rail": "ETH/ethereum",
+      "token": null
+    },
+    {
+      "minimum": 1000000,
+      "rail": "USDT/ethereum",
+      "token": "0xdac17f958d2ee523a2206206994597c13d831ec7"
+    }
+  ],
+  "operators": [
+    "792b2c4a97c91106cd7e61d38978e3a634b340d0cfdf97cd116f28f90ff06964",
+    "e7854856b004a426f694186fd7f7f0595a0a32b0d6296c3f2de6dbf669d69683"
+  ],
+  "limits": [
+    [
+      "BTC",
+      2100000000000000,
+      50000,
+      40000,
+      50000
+    ],
+    [
+      "ETH",
+      1000000000000000000000000000,
+      null,
+      null,
+      null
+    ],
+    [
+      "TRX",
+      1000000000000000000,
+      null,
+      null,
+      null
+    ],
+    [
+      "USDT",
+      1000000000000000000,
+      50000000,
+      50000000,
+      50000000
+    ]
+  ],
+  "markets": [
+    [
+      "BTC-USDT",
+      10000,
+      200,
+      10000000000,
+      1000000000000,
+      1
+    ]
+  ],
+  "markets_next": null,
+  "custody": {
+    "ledgers": [
+      [
+        "ff020000000000000000000055534454",
+        [
+          false,
+          15000000
+        ]
+      ]
+    ],
+    "held": [
+      [
+        "0000000000000000000000000000a001",
+        "BTC",
+        20000
+      ]
+    ],
+    "debt": [],
+    "fees": [],
+    "daily": [
+      [
+        "0000000000000000000000000000a001",
+        "BTC",
+        {
+          "day": 20778,
+          "amount": 20000
+        }
+      ]
+    ],
+    "exchange_daily": [
+      [
+        "BTC",
+        {
+          "day": 20778,
+          "amount": 20000
+        }
+      ]
+    ],
+    "addresses": [
+      [
+        "0000000000000000000000000000a001",
+        "BTC/bitcoin",
+        "bc1qgrpwwpudufy6ed46ysxcgcy6njtc4jukq3s3ca"
+      ],
+      [
+        "0000000000000000000000000000a001",
+        "USDT/ethereum",
+        "0x9a58d281102771885551eaa6647100d934e3f8d7"
+      ]
+    ],
+    "house_addresses": [
+      [
+        "BTC/bitcoin",
+        "bc1q7qjvwcn0ae943qldvawkmhaatfvtgxes7mym2g",
+        "BTC"
+      ],
+      [
+        "ETH/ethereum",
+        "0x1996b6b0a9a4326aa783d0cbe950adcc87c5bd35",
+        "ETH"
+      ],
+      [
+        "USDT/ethereum",
+        "0x1996b6b0a9a4326aa783d0cbe950adcc87c5bd35",
+        "USDT"
+      ]
+    ],
+    "dispositions": [
+      [
+        "{\"amount\":\"10000000\",\"k\":2,\"network\":\"ethereum\",\"to\":\"0x9a58d281102771885551eaa6647100d934e3f8d7\",\"token\":\"0xdac17f958d2ee523a2206206994597c13d831ec7\",\"txid\":\"8dd5934f72dc936dcdbb2135e43c9738c12803096c43f20d3dac8b0863a07dbc\"}",
+        {
+          "occurrence": 1,
+          "kind": "suspense",
+          "account": "ff020000000000000000000055534454",
+          "asset": "USDT",
+          "block": {
+            "hash": "edef741c1124ce777b68e2117b99eddfaa3e09899534b532d52df811d46011d9",
+            "height": 26403702
+          },
+          "live": true,
+          "credited_to": null
+        }
+      ],
+      [
+        "{\"amount\":\"30000\",\"k\":0,\"network\":\"bitcoin\",\"to\":\"bc1qgrpwwpudufy6ed46ysxcgcy6njtc4jukq3s3ca\",\"token\":null,\"txid\":\"276af67889ad6bca21a584cf9795bff67f58e383ab06bc2c06b1f58f6f068ad3\"}",
+        {
+          "occurrence": 1,
+          "kind": "credited",
+          "account": "0000000000000000000000000000a001",
+          "asset": "BTC",
+          "block": {
+            "hash": "249e007dcd7aac648e70ddbbe5356343f0211aa71072af6ea8a464cb52335e41",
+            "height": 870001
+          },
+          "live": true,
+          "credited_to": null
+        }
+      ],
+      [
+        "{\"amount\":\"45000000\",\"k\":7,\"network\":\"ethereum\",\"to\":\"0x9a58d281102771885551eaa6647100d934e3f8d7\",\"token\":\"0xdac17f958d2ee523a2206206994597c13d831ec7\",\"txid\":\"25f6b7163b20c01944c0d9c2bf022027e9507f313dc1b49b7dc1c7bbaccddbeb\"}",
+        {
+          "occurrence": 1,
+          "kind": "credited",
+          "account": "0000000000000000000000000000a001",
+          "asset": "USDT",
+          "block": {
+            "hash": "b53459a2c0afd7a8af8209105b4ae09a519b2d14f03486489645623c0852f411",
+            "height": 26403701
+          },
+          "live": true,
+          "credited_to": null
+        }
+      ],
+      [
+        "{\"amount\":\"5000000\",\"k\":3,\"network\":\"ethereum\",\"to\":\"0x9a58d281102771885551eaa6647100d934e3f8d7\",\"token\":\"0xdac17f958d2ee523a2206206994597c13d831ec7\",\"txid\":\"b120de0473d75cce8998091c1a6366a7fb0de5e0b97826d280a8f18dc9ebbce9\"}",
+        {
+          "occurrence": 1,
+          "kind": "suspense",
+          "account": "ff020000000000000000000055534454",
+          "asset": "USDT",
+          "block": {
+            "hash": "367c70f60936ab99edafddd6f6cc8b0a31b8a4f291a0b3dce2e91379bc5b8594",
+            "height": 26403700
+          },
+          "live": true,
+          "credited_to": null
+        }
+      ]
+    ],
+    "withdrawals": [
+      [
+        27,
+        {
+          "account": "0000000000000000000000000000a001",
+          "rail": "BTC/bitcoin",
+          "to": "bc1qjs22q3axflnc3p46jayf92vp7ejtr4mr0yyxme",
+          "amount": 20000,
+          "fee": 0,
+          "client_id": 1,
+          "state": "requested",
+          "attempts": [],
+          "broadcasts": [],
+          "completions": [],
+          "paid_twice": [],
+          "failures": []
+        }
+      ]
+    ],
+    "client_ids": [
+      [
+        "0000000000000000000000000000a001",
+        1,
+        27
+      ]
+    ],
+    "cursors": [],
+    "nonces": [
+      "2a9faea831aef867e1baf89973454053",
+      "3e26cf5acaa2e5850b3f58d325322062",
+      "85a7d81e6389726b02ea6cf151ed2348",
+      "939b3afdc3120e09bd7ff7d5fe1dc6ff",
+      "991a95de512a86090a535eea916d7fb8",
+      "994d06aa65de824bec97e74de010229d",
+      "c722b0c938cc2c46b380ff778760cdb6",
+      "caf9b5aa9bbca4443f6f945ccb98606d",
+      "f7384c86deb52606b73760b6c4ed0fa8"
+    ],
+    "reconciled": [],
+    "paused": [],
+    "baseline": [],
+    "adjusted": [],
+    "flow": [
+      [
+        "BTC",
+        30000
+      ],
+      [
+        "USDT",
+        60000000
+      ]
+    ],
+    "net": [
+      [
+        "BTC",
+        [
+          false,
+          30000
+        ]
+      ],
+      [
+        "USDT",
+        [
+          false,
+          45000000
+        ]
+      ]
+    ]
+  },
+  "confirmed": {
+    "last": null,
+    "unconfirmed": null
+  },
+  "keys": {
+    "entries": [],
+    "creation_operations": []
+  },
+  "pilot": {
+    "owner_wallets": [
+      [
+        "BTC/bitcoin",
+        "bc1pxh6r2k282lvg2fcxtmtf0na0tuedcv63y9uxs6qfujxrq5xgt9gs8zw48j",
+        {
+          "state": "active",
+          "active_at": 1795219380000000,
+          "added_time": 1795132980000000,
+          "recovery": null,
+          "events": [
+            {
+              "kind": "added",
+              "position": {
+                "gen": "4b8c7c5799043a999d058e36513fc1a7",
+                "seq": 13
+              },
+              "recovery": null
+            }
+          ]
+        }
+      ],
+      [
+        "BTC/bitcoin",
+        "bc1qjs22q3axflnc3p46jayf92vp7ejtr4mr0yyxme",
+        {
+          "state": "active",
+          "active_at": 1795219320000000,
+          "added_time": 1795132920000000,
+          "recovery": null,
+          "events": [
+            {
+              "kind": "added",
+              "position": {
+                "gen": "4b8c7c5799043a999d058e36513fc1a7",
+                "seq": 11
+              },
+              "recovery": null
+            }
+          ]
+        }
+      ],
+      [
+        "USDT/ethereum",
+        "0x2dab38adbaa3000ba2e16914e86cb6b30445cb6b",
+        {
+          "state": "active",
+          "active_at": 1795219320000000,
+          "added_time": 1795132920000000,
+          "recovery": null,
+          "events": [
+            {
+              "kind": "added",
+              "position": {
+                "gen": "4b8c7c5799043a999d058e36513fc1a7",
+                "seq": 12
+              },
+              "recovery": null
+            }
+          ]
+        }
+      ]
+    ],
+    "enrolled": [
+      [
+        "retail-1",
+        "0000000000000000000000000000a001"
+      ],
+      [
+        "retail-2",
+        "0000000000000000000000000000a002"
+      ]
+    ],
+    "rail_flags": [
+      [
+        "BTC/bitcoin",
+        {
+          "paused": false,
+          "closing": false,
+          "funding_stop": false
+        }
+      ],
+      [
+        "ETH/ethereum",
+        {
+          "paused": false,
+          "closing": false,
+          "funding_stop": false
+        }
+      ],
+      [
+        "USDT/ethereum",
+        {
+          "paused": false,
+          "closing": false,
+          "funding_stop": false
+        }
+      ]
+    ],
+    "house_records": [
+      [
+        "BTC/bitcoin",
+        "bc1q7qjvwcn0ae943qldvawkmhaatfvtgxes7mym2g",
+        "BTC",
+        {
+          "gen": "4b8c7c5799043a999d058e36513fc1a7",
+          "seq": 8
+        }
+      ],
+      [
+        "ETH/ethereum",
+        "0x1996b6b0a9a4326aa783d0cbe950adcc87c5bd35",
+        "ETH",
+        {
+          "gen": "4b8c7c5799043a999d058e36513fc1a7",
+          "seq": 10
+        }
+      ],
+      [
+        "USDT/ethereum",
+        "0x1996b6b0a9a4326aa783d0cbe950adcc87c5bd35",
+        "USDT",
+        {
+          "gen": "4b8c7c5799043a999d058e36513fc1a7",
+          "seq": 9
+        }
+      ]
+    ],
+    "authorizations": [
+      [
+        27,
+        1,
+        {
+          "kind": "send",
+          "destination": "bc1qjs22q3axflnc3p46jayf92vp7ejtr4mr0yyxme",
+          "amount": 20000,
+          "inputs_or_nonce": [
+            {
+              "txid": "276af67889ad6bca21a584cf9795bff67f58e383ab06bc2c06b1f58f6f068ad3",
+              "vout": 0
+            }
+          ],
+          "fence": 2,
+          "position": {
+            "gen": "4b8c7c5799043a999d058e36513fc1a7",
+            "seq": 29
+          },
+          "live": true
+        }
+      ]
+    ],
+    "highest_fence": 2
+  }
+}
