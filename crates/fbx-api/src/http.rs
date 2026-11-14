@@ -148,6 +148,8 @@ enum Fail {
 type Mono = Arc<dyn Fn() -> Duration + Send + Sync>;
 
 struct AppState {
+    #[cfg(feature = "test-util")]
+    answer_wait_for_test: Mutex<Option<Duration>>,
     cause: Arc<Mutex<Option<String>>>,
     commands: mpsc::Sender<Command>,
     acknowledged: watch::Receiver<Option<Position>>,
@@ -186,7 +188,7 @@ struct Answer {
     status: StatusCode,
     body: Value,
     watermark: Position,
-    deposit: Option<(String, Position)>,
+    deposit: Option<(AccountId, String)>,
 }
 
 type Replier = oneshot::Sender<Result<Answer, Fail>>;
@@ -204,6 +206,11 @@ enum CreationError {
 }
 
 enum Command {
+    #[cfg(feature = "test-util")]
+    PauseRepliesForTest {
+        paused: bool,
+        reply: oneshot::Sender<()>,
+    },
     #[cfg(feature = "test-util")]
     ReplaceWriterForTest {
         writer: Box<Writer>,
@@ -256,6 +263,32 @@ enum Command {
 }
 
 impl App {
+    /// Sets the response wait bound for a recovery test.
+    #[cfg(feature = "test-util")]
+    pub fn set_answer_wait_for_test(&self, wait: Duration) {
+        *self
+            .state
+            .answer_wait_for_test
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(wait);
+    }
+
+    /// Pauses or resumes releasing queued answers in a recovery test.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the service task has stopped.
+    #[cfg(feature = "test-util")]
+    pub async fn pause_replies_for_test(&self, paused: bool) -> Result<(), String> {
+        let (reply, receive) = oneshot::channel();
+        self.state
+            .commands
+            .send(Command::PauseRepliesForTest { paused, reply })
+            .await
+            .map_err(|e| e.to_string())?;
+        receive.await.map_err(|e| e.to_string())
+    }
+
     /// Replaces the service writer in a recovery test.
     ///
     /// # Errors
@@ -478,6 +511,8 @@ impl App {
         ));
         let app = Self {
             state: Arc::new(AppState {
+                #[cfg(feature = "test-util")]
+                answer_wait_for_test: Mutex::new(None),
                 cause,
                 commands,
                 acknowledged,
@@ -816,12 +851,16 @@ async fn run<C: Clock + 'static, F: Feed>(
     let mut tick = tokio::time::interval(TICK);
     let mut pending: Vec<PendingAnswer> = Vec::new();
     let mut stopped = false;
+    #[cfg(feature = "test-util")]
+    let mut replies_paused = false;
     loop {
         tokio::select! {
             command = rx.recv() => {
                 let Some(command) = command else { break };
                 match command {
                     _ if stopped => command.reply(Err(Fail::Stopped)),
+                    #[cfg(feature = "test-util")]
+                    Command::PauseRepliesForTest { paused, reply } => { replies_paused = paused; let _ = reply.send(()); }
                     #[cfg(feature = "test-util")]
                     Command::ReplaceWriterForTest { writer, reply } => { service.replace_writer_for_test(*writer); let _ = reply.send(()); }
                     Command::PendingDepositAnswers { reply } => { let _ = reply.send(pending.iter().filter(|(_, answer, _)| answer.deposit.is_some()).count()); }
@@ -867,7 +906,7 @@ async fn run<C: Clock + 'static, F: Feed>(
                     }
                     Command::Read { account, read: Read::DepositAddress(rail), reply } => {
                         let status = if service.request_address(account, &rail).is_ok() { StatusCode::OK } else { StatusCode::BAD_REQUEST };
-                        let deposit = service.writer().deposit_address(account, &rail);
+                        let deposit = (status == StatusCode::OK).then_some((account, rail));
                         let body = if status == StatusCode::OK { json!({"state": "pending"}) } else { json!({"code": "rail"}) };
                         pending.push((reply, Answer { status, body, watermark: service.writer().head(), deposit }, false));
                     }
@@ -883,22 +922,14 @@ async fn run<C: Clock + 'static, F: Feed>(
                 }
             }
         }
-        let now = mono();
-        beat.send_replace((now, now.saturating_add(service.writer().lease_remaining())));
-        let latest = service.writer().markets();
-        markets.send_if_modified(|m| {
-            let changed = *m != latest;
-            *m = latest;
-            changed
-        });
+        publish_service(&service, &mono, &beat, &markets);
         stopped = stopped || service.writer().is_stopped();
         if stopped {
             fail_pending(&mut pending, true);
             gate.send_replace(Gate::Stopped);
             continue;
         }
-        let acknowledged = service.writer().acknowledged().map(|c| c.position);
-        acked.send_replace(acknowledged);
+        acked.send_replace(service.writer().acknowledged().map(|c| c.position));
         if service.outage() {
             fail_pending(&mut pending, false);
             gate.send_replace(Gate::Outage);
@@ -909,8 +940,28 @@ async fn run<C: Clock + 'static, F: Feed>(
             continue;
         }
         gate.send_replace(Gate::Open);
+        #[cfg(feature = "test-util")]
+        if replies_paused {
+            continue;
+        }
         pending = release_ready(&mut service, pending);
     }
+}
+
+fn publish_service<C: Clock + 'static, F: Feed>(
+    service: &Service<C, F>,
+    mono: &Mono,
+    beat: &watch::Sender<(Duration, Duration)>,
+    markets: &watch::Sender<Markets>,
+) {
+    let now = mono();
+    beat.send_replace((now, now.saturating_add(service.writer().lease_remaining())));
+    let latest = service.writer().markets();
+    markets.send_if_modified(|m| {
+        let changed = *m != latest;
+        *m = latest;
+        changed
+    });
 }
 
 fn fail_pending(pending: &mut Vec<PendingAnswer>, stopped: bool) {
@@ -934,7 +985,8 @@ fn release_ready<C: Clock + 'static, F: Feed>(
         .into_iter()
         .partition(|(_, answer, _)| service.is_acknowledged(answer.watermark));
     for (reply, mut answer, _) in ready {
-        if let Some((address, position)) = answer.deposit.take()
+        if let Some((account, rail)) = answer.deposit.take()
+            && let Some((address, position)) = service.writer().deposit_address(account, &rail)
             && service.address_inside(position)
         {
             answer.body = json!({"state": "ready", "address": address});
@@ -948,7 +1000,7 @@ impl Command {
     fn reply(self, outcome: Result<Answer, Fail>) {
         let reply = match self {
             #[cfg(feature = "test-util")]
-            Self::ReplaceWriterForTest { reply, .. } => {
+            Self::PauseRepliesForTest { reply, .. } | Self::ReplaceWriterForTest { reply, .. } => {
                 drop(reply);
                 return;
             }
@@ -1307,7 +1359,15 @@ impl AppState {
         command: impl FnOnce(Replier) -> Command,
         late: Fail,
     ) -> Result<Answer, Fail> {
-        self.send_within(command, late, ANSWER_WAIT).await
+        #[cfg(feature = "test-util")]
+        let wait = self
+            .answer_wait_for_test
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .unwrap_or(ANSWER_WAIT);
+        #[cfg(not(feature = "test-util"))]
+        let wait = ANSWER_WAIT;
+        self.send_within(command, late, wait).await
     }
 
     async fn send_within(
