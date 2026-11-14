@@ -237,7 +237,7 @@ Every pilot instance runs host chrony exactly as the try host (`deploy/aws/chron
 
 ## 11. Paging
 
-**The routes.** Every page is sent independently to Telegram and Twilio SMS. Delivery depends on the shared upstream shipper and pager function; their failure can lose the original cause. Independent heartbeat and daily-test alerts detect silence with the delays below, not the lost cause.
+**The routes.** Every page is sent independently to Telegram and Twilio SMS, except the external alerts listed below as owner-accepted single-path exceptions. Delivery depends on the shared upstream shipper and pager function; their failure can lose the original cause. Independent heartbeat and daily-test alerts detect silence with the delays below, not the lost cause.
 
 - **Lines.** Each component writes one line, `page source=<component> cause=<token> detail=<text>` (3a-3's form, `source` added by the shipper from the unit or container name), to standard error. Containers use Docker's journald driver; Fluent Bit ships journald to a CloudWatch Logs group in the backup region (19.6, 19.7); a subscription filter on `page` runs `fbx-pilot-pager`, which sends each line independently to Telegram and SMS through Twilio (decision 5).
 - **Metrics and events.** Heartbeats, the clock, disk, node tip age and backup age are CloudWatch metrics whose alarms treat missing data as breaching; S3 replication events, RTC alarms, SES bounce and complaint notifications and the budget go to the SNS topic `fbx-pilot-page`, which feeds the same function, which sends both destinations.
