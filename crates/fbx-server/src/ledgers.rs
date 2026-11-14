@@ -2912,6 +2912,17 @@ mod tests {
             .get_mut(&AccountId::new(7))
             .expect("the account")
             .funds
+    struct Free;
+
+    impl crate::replay::Pace for Free {
+        async fn pace(&mut self, _op: fbx_budget::Op) -> Result<(), WriterError> {
+            Ok(())
+        }
+        fn journal(&mut self) -> Option<&mut fbx_io::JournalDb> {
+            None
+        }
+    }
+
             .usdt_available = (1 << 125) + 1;
         let big = Engine::from_state(EngineConfig::spec1(), state);
         let refused = Ledgers::start(terms(), &big).expect_err("a baseline past 2^125");
@@ -3014,3 +3025,330 @@ mod tests {
             .expect("an ff account outside the twelve ids stays a user");
     }
 }
+    fn inventory_fixture(kind: &str) -> (Record, CustodyEvent) {
+        let record = pilot_records()
+            .into_iter()
+            .find(|r| {
+                r.to_line()
+                    .expect("line")
+                    .contains(&format!("\"kind\":\"{kind}\""))
+            })
+            .expect("fixture");
+        let Body::Custody(event) = &record.body else {
+            panic!("custody")
+        };
+        (record.clone(), event.clone())
+    }
+
+    fn pilot_ledgers() -> Ledgers {
+        let records = pilot_records();
+        let Body::Launch {
+            custody: Some(terms),
+            ..
+        } = &records[0].body
+        else {
+            panic!("launch")
+        };
+        let mut ledgers =
+            Ledgers::start(terms.clone(), &Engine::new(EngineConfig::spec1())).expect("ledgers");
+        ledgers.set_pilot_launch_hash(records[0].hash().expect("hash"));
+        ledgers
+    }
+
+    #[test]
+    fn seats_and_accounts_enrol_once() {
+        let (record, event) = inventory_fixture("pilot_account_enrolled");
+        let mut ledgers = pilot_ledgers();
+        ledgers
+            .inventory_transition(&event, record.position, record.time)
+            .expect("enrol");
+        ledgers
+            .inventory_transition(&event, record.position, record.time)
+            .expect_err("seat and account already enrolled");
+        let mut changed = event.clone();
+        let CustodyEvent::Pilot(pilot) = &mut changed else {
+            panic!("pilot")
+        };
+        let fbx_journal::PilotEvent::Kind(fbx_journal::PilotKind::PilotAccountEnrolled {
+            seat,
+            ..
+        }) = pilot.as_mut()
+        else {
+            panic!("enrol")
+        };
+        *seat = "maker".to_owned();
+        ledgers
+            .inventory_transition(&changed, record.position, record.time)
+            .expect_err("account already enrolled");
+        let CustodyEvent::Pilot(pilot) = &mut changed else {
+            panic!("pilot")
+        };
+        let fbx_journal::PilotEvent::Kind(fbx_journal::PilotKind::PilotAccountEnrolled {
+            seat,
+            account,
+            ..
+        }) = pilot.as_mut()
+        else {
+            panic!("enrol")
+        };
+        *seat = "retail-1".to_owned();
+        *account = "0000000000000000000000000000a002".to_owned();
+        ledgers
+            .inventory_transition(&changed, record.position, record.time)
+            .expect_err("seat already occupied");
+    }
+
+    #[test]
+    fn wallet_activates_at_its_deadline() {
+        let (record, event) = inventory_fixture("owner_wallet_added");
+        let CustodyEvent::Pilot(pilot) = &event else {
+            panic!("pilot")
+        };
+        let fbx_journal::PilotEvent::Kind(fbx_journal::PilotKind::OwnerWalletAdded {
+            rail,
+            address,
+            active_at,
+            ..
+        }) = pilot.as_ref()
+        else {
+            panic!("wallet")
+        };
+        let active_at = UtcMicros::parse(active_at).expect("time");
+        let before = UtcMicros::new(active_at.get().checked_sub(1).expect("before"));
+        let mut ledgers = pilot_ledgers();
+        ledgers
+            .inventory_transition(&event, record.position, record.time)
+            .expect("add");
+        assert!(!ledgers.active_wallet(rail, address, before));
+        assert!(ledgers.active_wallet(rail, address, active_at));
+        ledgers
+            .inventory_transition(&event, record.position, record.time)
+            .expect_err("wallet already present");
+    }
+
+    #[test]
+    fn wallet_and_exchange_addresses_cannot_overlap_on_a_network() {
+        let record = pilot_records()
+            .into_iter()
+            .find(|r| {
+                r.to_line()
+                    .expect("line")
+                    .contains("\"kind\":\"owner_wallet_added\"")
+                    && r.to_line().expect("line").contains("USDT/ethereum")
+            })
+            .expect("ethereum wallet");
+        let Body::Custody(event) = &record.body else {
+            panic!("custody")
+        };
+        let CustodyEvent::Pilot(pilot) = event else {
+            panic!("pilot")
+        };
+        let fbx_journal::PilotEvent::Kind(fbx_journal::PilotKind::OwnerWalletAdded {
+            address, ..
+        }) = pilot.as_ref()
+        else {
+            panic!("wallet")
+        };
+        let mut ledgers = pilot_ledgers();
+        ledgers.add_house_address("ETH/ethereum", address, record.position);
+        ledgers
+            .inventory_transition(event, record.position, record.time)
+            .expect_err("house on the same network");
+        let mut ledgers = pilot_ledgers();
+        ledgers.bind(AccountId::new(1), "USDT/ethereum", address, record.position);
+        ledgers
+            .inventory_transition(event, record.position, record.time)
+            .expect_err("deposit on the same network");
+        let mut ledgers = pilot_ledgers();
+        ledgers
+            .inventory_transition(event, record.position, record.time)
+            .expect("wallet");
+        ledgers
+            .check_house_address("ETH/ethereum", address)
+            .expect_err("wallet conflicts with house on ETH rail");
+        ledgers
+            .check_address(AccountId::new(1), "USDT/ethereum", address)
+            .expect_err("wallet conflicts with deposit");
+    }
+
+    #[tokio::test]
+    async fn recovery_suspends_recent_wallets_until_confirmed() {
+        let (record, event) = inventory_fixture("owner_wallet_added");
+        let CustodyEvent::Pilot(pilot) = &event else {
+            panic!("pilot")
+        };
+        let fbx_journal::PilotEvent::Kind(fbx_journal::PilotKind::OwnerWalletAdded {
+            rail,
+            address,
+            active_at,
+            ..
+        }) = pilot.as_ref()
+        else {
+            panic!("wallet")
+        };
+        let deadline = UtcMicros::parse(active_at).expect("deadline");
+        let generation = Generation::new(5);
+        let mut ledgers = pilot_ledgers();
+        ledgers
+            .inventory_transition(&event, record.position, record.time)
+            .expect("add");
+        ledgers.inventory_recovery(record.time, generation);
+        assert!(!ledgers.active_wallet(rail, address, deadline));
+        let (_, mut confirmation) = inventory_fixture("owner_wallet_confirmed");
+        let CustodyEvent::Pilot(pilot) = &mut confirmation else {
+            panic!("pilot")
+        };
+        let fbx_journal::PilotEvent::Kind(fbx_journal::PilotKind::OwnerWalletConfirmed {
+            rail: r,
+            address: a,
+            recovery,
+            ..
+        }) = pilot.as_mut()
+        else {
+            panic!("confirm")
+        };
+        *r = rail.clone();
+        *a = address.clone();
+        *recovery = format!("{:032x}", 6);
+        ledgers
+            .inventory_transition(&confirmation, record.position, deadline)
+            .expect_err("wrong recovery");
+        let CustodyEvent::Pilot(pilot) = &mut confirmation else {
+            panic!("pilot")
+        };
+        let fbx_journal::PilotEvent::Kind(fbx_journal::PilotKind::OwnerWalletConfirmed {
+            recovery,
+            ..
+        }) = pilot.as_mut()
+        else {
+            panic!("confirm")
+        };
+        *recovery = format!("{:032x}", generation.get());
+        ledgers
+            .inventory_transition(&confirmation, record.position, deadline)
+            .expect("confirm");
+        assert!(ledgers.active_wallet(rail, address, deadline));
+        replay_inventory_recovery(rail, address, deadline, confirmation).await;
+    }
+
+    fn resign_confirmation(event: &mut CustodyEvent, launch: RecordHash, generation: Generation) {
+        use ed25519_dalek::{Signer, SigningKey};
+        use std::fmt::Write;
+        let doc: serde_json::Value = serde_json::from_str(include_str!(
+            "../../fbx-journal/tests/record_lines_mainnet.json"
+        ))
+        .expect("fixture");
+        let message = event
+            .mainnet_signed_message(launch, generation)
+            .expect("signed message");
+        let mut signatures = Vec::new();
+        for secret in doc["operator_secrets"].as_array().expect("secrets") {
+            let secret = secret.as_str().expect("secret");
+            let mut bytes = [0_u8; 32];
+            for (i, byte) in bytes.iter_mut().enumerate() {
+                let start = i.checked_mul(2).expect("offset");
+                *byte = u8::from_str_radix(
+                    secret
+                        .get(start..start.checked_add(2).expect("end"))
+                        .expect("hex"),
+                    16,
+                )
+                .expect("byte");
+            }
+            let key = SigningKey::from_bytes(&bytes);
+            let signature =
+                key.sign(&message)
+                    .to_bytes()
+                    .iter()
+                    .fold(String::new(), |mut output, byte| {
+                        write!(output, "{byte:02x}").expect("write");
+                        output
+                    });
+            signatures.push(fbx_journal::PilotSignature {
+                operator: OperatorKey::from_bytes(key.verifying_key().to_bytes()).to_string(),
+                signature,
+            });
+        }
+        signatures.sort_by(|a, b| a.operator.cmp(&b.operator));
+        let CustodyEvent::Pilot(pilot) = event else {
+            panic!("pilot")
+        };
+        let fbx_journal::PilotEvent::Kind(fbx_journal::PilotKind::OwnerWalletConfirmed {
+            operators,
+            ..
+        }) = pilot.as_mut()
+        else {
+            panic!("confirmation")
+        };
+        *operators = signatures;
+    }
+
+    async fn replay_inventory_recovery(
+        rail: &str,
+        address: &str,
+        deadline: UtcMicros,
+        mut confirmation: CustodyEvent,
+    ) {
+        let records = pilot_records();
+        let (chain, book) = crate::replay::replay(&records[..14], &mut Free)
+            .await
+            .expect("published enrollment and inventory prefix replays");
+        let next_generation = Generation::new(99);
+        let (_, recovery) = fbx_journal::Chain::recover(
+            next_generation,
+            chain.head(),
+            fbx_journal::RecordFormat::Two,
+            vec![],
+            deadline,
+        )
+        .expect("recovery");
+        let (mut chain, recovered) = crate::replay::replay_after(
+            chain,
+            book,
+            &[recovery],
+            &mut Free,
+            [records[0].position.generation()].into_iter().collect(),
+        )
+        .await
+        .expect("recovery replays");
+        assert!(
+            !recovered.owner_wallet_active(rail, address, deadline),
+            "recent wallet suspended on replay"
+        );
+        let CustodyEvent::Pilot(pilot) = &mut confirmation else {
+            panic!("pilot")
+        };
+        let fbx_journal::PilotEvent::Kind(fbx_journal::PilotKind::OwnerWalletConfirmed {
+            recovery,
+            ..
+        }) = pilot.as_mut()
+        else {
+            panic!("confirmation")
+        };
+        *recovery = format!("{:032x}", next_generation.get());
+        resign_confirmation(
+            &mut confirmation,
+            records[0].hash().expect("launch hash"),
+            next_generation,
+        );
+        let before = chain.clone();
+        let confirmation = chain
+            .append(deadline, None, Body::Custody(confirmation))
+            .expect("confirmation record");
+        let (_, confirmed) = crate::replay::replay_after(
+            before,
+            recovered,
+            &[confirmation],
+            &mut Free,
+            [records[0].position.generation(), next_generation]
+                .into_iter()
+                .collect(),
+        )
+        .await
+        .expect("signed confirmation replays");
+        assert!(
+            confirmed.owner_wallet_active(rail, address, deadline),
+            "confirmed wallet activates"
+        );
+    }
+

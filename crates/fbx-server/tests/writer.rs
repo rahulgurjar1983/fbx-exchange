@@ -12632,3 +12632,100 @@ async fn keys_survive_an_encoding_4_restore() {
             .is_refused()
     );
 }
+
+#[tokio::test]
+async fn pilot_inventory_writes_and_survives_restart_by_replay() {
+    let doc: serde_json::Value = serde_json::from_str(include_str!(
+        "../../fbx-journal/tests/record_lines_mainnet.json"
+    ))
+    .expect("fixture");
+    let records: Vec<Record> = doc["journals"][0]["lines"]
+        .as_array()
+        .expect("lines")
+        .iter()
+        .take(14)
+        .map(|line| Record::parse_line(line["line"].as_str().expect("line")).expect("record"))
+        .collect();
+    let launch = &records[0];
+    let Body::Launch {
+        custody: Some(terms),
+        ..
+    } = &launch.body
+    else {
+        panic!("launch")
+    };
+    let w = world().await;
+    let db = JournalDb::connect(&w.writer_url, "pilot", LEASE)
+        .await
+        .expect("lease");
+    let mut writer = Writer::start_format_2(
+        db,
+        w.store.clone(),
+        launch.position.generation(),
+        launch.time,
+        TEST_CLOCK_ERROR_NS,
+        terms.clone(),
+    )
+    .await
+    .expect("launch");
+    for record in records.iter().skip(2) {
+        match &record.body {
+            Body::AccountOpened => {
+                writer
+                    .handle(
+                        Request::OpenAccount(record.account.expect("account")),
+                        record.time,
+                        None,
+                    )
+                    .await
+                    .expect("open");
+            }
+            Body::Custody(event @ CustodyEvent::Pilot(_)) => {
+                writer
+                    .pilot_inventory(event.clone(), record.time)
+                    .await
+                    .expect("inventory");
+            }
+            Body::Custody(event @ CustodyEvent::LimitsChanged { .. }) => {
+                writer
+                    .change_limits(event.clone(), record.time)
+                    .await
+                    .expect("limits");
+            }
+            _ => panic!("unexpected fixture record"),
+        }
+    }
+    assert_eq!(writer.head().seq(), 14);
+    let Body::Custody(CustodyEvent::Pilot(pilot)) = &records[10].body else {
+        panic!("wallet")
+    };
+    let fbx_journal::PilotEvent::Kind(fbx_journal::PilotKind::OwnerWalletAdded {
+        rail,
+        address,
+        active_at,
+        ..
+    }) = pilot.as_ref()
+    else {
+        panic!("wallet")
+    };
+    let deadline = UtcMicros::parse(active_at).expect("deadline");
+    let before = UtcMicros::new(deadline.get().checked_sub(1).expect("before"));
+    assert!(!writer.owner_wallet_active(rail, address, before));
+    assert!(writer.owner_wallet_active(rail, address, deadline));
+    drop(writer);
+    tokio::time::sleep(PAST_LEASE).await;
+    let db = JournalDb::connect(&w.writer_url, "replay", LEASE)
+        .await
+        .expect("lease");
+    let writer = Writer::start_from_launch(
+        db,
+        w.store.clone(),
+        launch.position.generation(),
+        deadline,
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("replay");
+    assert!(!writer.owner_wallet_active(rail, address, before));
+    assert!(writer.owner_wallet_active(rail, address, deadline));
+}
