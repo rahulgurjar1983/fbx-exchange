@@ -3,6 +3,7 @@
 //! It is the only way to Kratos's public API. It forwards only the routes the assurance table
 //! allows, and only JSON it has parsed and written again itself.
 
+use std::io::Read;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -238,8 +239,8 @@ impl Proxy {
 }
 
 fn parse_invites(bytes: &[u8]) -> Result<Vec<String>, ProxyError> {
-    if bytes.len() > INVITE_FILE_LIMIT {
-        return Err(ProxyError("invite file is too large".to_owned()));
+    if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+        return Err(ProxyError("invite file lacks a final newline".to_owned()));
     }
     let text = std::str::from_utf8(bytes)
         .map_err(|_invalid| ProxyError("invite file is not UTF-8".to_owned()))?;
@@ -249,7 +250,10 @@ fn parse_invites(bytes: &[u8]) -> Result<Vec<String>, ProxyError> {
         if address.is_empty() {
             continue;
         }
-        if !address.contains('@') || address.chars().any(char::is_whitespace) {
+        let mut parts = address.split('@');
+        let valid_parts = matches!((parts.next(), parts.next(), parts.next()),
+            (Some(left), Some(right), None) if !left.is_empty() && !right.is_empty());
+        if !valid_parts || !address.bytes().all(|byte| (0x21..=0x7e).contains(&byte)) {
             return Err(ProxyError(
                 "invite file contains a malformed address".to_owned(),
             ));
@@ -259,15 +263,31 @@ fn parse_invites(bytes: &[u8]) -> Result<Vec<String>, ProxyError> {
     Ok(addresses)
 }
 
+fn read_invites(path: &Path) -> Result<Vec<String>, ProxyError> {
+    let file = std::fs::File::open(path)
+        .map_err(|e| ProxyError(format!("cannot read invite file: {e}")))?;
+    let mut bytes = Vec::new();
+    file.take(
+        u64::try_from(INVITE_FILE_LIMIT)
+            .expect("limit fits")
+            .checked_add(1)
+            .expect("limit fits"),
+    )
+    .read_to_end(&mut bytes)
+    .map_err(|e| ProxyError(format!("cannot read invite file: {e}")))?;
+    if bytes.len() > INVITE_FILE_LIMIT {
+        return Err(ProxyError("invite file is too large".to_owned()));
+    }
+    parse_invites(&bytes)
+}
+
 /// Checks that an invite file can be read and contains valid entries.
 ///
 /// # Errors
 ///
 /// Fails if the file cannot be read or parsed.
 pub fn validate_invites(path: &Path) -> Result<(), ProxyError> {
-    let bytes =
-        std::fs::read(path).map_err(|e| ProxyError(format!("cannot read invite file: {e}")))?;
-    parse_invites(&bytes).map(|_| ())
+    read_invites(path).map(|_| ())
 }
 
 fn route(method: &Method, path: &str) -> Option<Route> {
@@ -358,7 +378,7 @@ fn settings_method(form: &Value) -> Result<&'static str, Halt> {
     Ok(method)
 }
 
-fn settings_target(query: Option<&str>) -> Result<String, Halt> {
+fn settings_target(path: &str, query: Option<&str>) -> Result<String, Halt> {
     let bad = || {
         halt(
             StatusCode::BAD_REQUEST,
@@ -367,7 +387,7 @@ fn settings_target(query: Option<&str>) -> Result<String, Halt> {
         )
     };
     let mut url =
-        reqwest::Url::parse("http://kratos/self-service/settings").map_err(|_unparsed| bad())?;
+        reqwest::Url::parse(&format!("http://kratos{path}")).map_err(|_unparsed| bad())?;
     let flow = reqwest::Url::parse(&format!("http://kratos/?{}", query.unwrap_or_default()))
         .map_err(|_unparsed| bad())?
         .query_pairs()
@@ -757,10 +777,11 @@ impl Inner {
         let Some(path) = &self.invites else {
             return Ok(());
         };
-        let bytes = tokio::fs::read(path)
+        let path = path.clone();
+        let addresses = tokio::task::spawn_blocking(move || read_invites(&path))
             .await
-            .map_err(|_unread| unavailable())?;
-        let addresses = parse_invites(&bytes).map_err(|_invalid| unavailable())?;
+            .map_err(|_stopped| unavailable())?
+            .map_err(|_invalid| unavailable())?;
         if email
             .and_then(Value::as_str)
             .is_some_and(|value| addresses.contains(&value.to_ascii_lowercase()))
@@ -788,8 +809,13 @@ impl Inner {
             return Err(not_found());
         }
         let kind = route(&method, path).ok_or_else(not_found)?;
-        let target = if kind == Route::SettingsSubmit {
-            settings_target(uri.query())?
+        let target = if kind == Route::SettingsSubmit
+            || (method == Method::POST
+                && matches!(
+                    path,
+                    "/self-service/registration" | "/self-service/verification"
+                )) {
+            settings_target(path, uri.query())?
         } else {
             uri.query()
                 .map_or_else(|| path.to_owned(), |q| format!("{path}?{q}"))
