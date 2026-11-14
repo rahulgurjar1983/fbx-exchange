@@ -2625,3 +2625,32 @@ async fn an_invite_file_that_cannot_work_refuses_the_start_naming_the_setting() 
         assert!(!stderr.contains("not-an-address"), "{stderr}");
     }
 }
+
+#[tokio::test]
+async fn a_fifo_invite_file_refuses_the_start() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let csrf = write(dir.path(), "csrf.key", &"cd".repeat(32));
+    let csrf = csrf.display().to_string();
+    let fifo = dir.path().join("invites");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo")
+            .success()
+    );
+    let fifo = fifo.display().to_string();
+    let mut x = exchange_with(
+        SYNCED,
+        &[
+            ("FBX_REGISTRATION_INVITES", fifo.as_str()),
+            ("FBX_KRATOS_PUBLIC_URL", "http://127.0.0.1:1/"),
+            ("FBX_KRATOS_ADMIN_URL", "http://127.0.0.1:1/"),
+            ("FBX_CSRF_KEY_FILE", csrf.as_str()),
+            ("FBX_PAGE_ORIGIN", "http://127.0.0.1:8080"),
+        ],
+    )
+    .await;
+    let stderr = x.exit().await;
+    assert!(stderr.contains("FBX_REGISTRATION_INVITES"), "{stderr}");
+}

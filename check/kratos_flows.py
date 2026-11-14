@@ -254,6 +254,17 @@ def flows(kratos, admin, mailpit, restart, invites):
     passed("refused registration leaves its flow unchanged")
 
     invite(invites, email)
+    control = Client(kratos)
+    control_flow = start(control, "registration")
+    control_status, control_answer = submit(control, "registration", control_flow,
+                                            {"method": "password", "traits": {"email": email}, "password": "x"})
+    read_status, read_flow = control.call("GET", f"/self-service/registration/flows?id={control_flow['id']}")
+    nodes = [n for n in read_flow.get("ui", {}).get("nodes", []) if n.get("attributes", {}).get("name") == "traits.email"]
+    if control_status != 400 or read_status != 200 or len(nodes) != 1 \
+            or not (nodes[0]["attributes"].get("value") == email or nodes[0].get("messages") or read_flow.get("ui", {}).get("messages")):
+        fail(f"invalid listed registration must leave a trace in its flow: {control_status} {control_answer}; {read_status} {read_flow}")
+    passed("an invalid listed registration leaves a trace in its flow")
+
     status, answer = submit(c, "registration", flow, {"method": "password", "traits": {"email": email}, "password": password})
     if status != 200 or answer.get("session") or c.session_cookie():
         fail(f"a registration must answer 200 with no session: {status} {answer}")

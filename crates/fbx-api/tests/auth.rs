@@ -1595,3 +1595,64 @@ async fn malformed_entries_and_oversized_files_refuse_registration() {
         StatusCode::SERVICE_UNAVAILABLE
     );
 }
+
+#[tokio::test]
+async fn fifo_invite_files_refuse_registration() {
+    let dir = tempfile::tempdir().expect("directory");
+    let path = dir.path().join("invites");
+    std::fs::write(&path, "listed@example.test\n").expect("invites");
+    let public = Stub::start(ok_flow()).await;
+    let admin = Stub::start(identity(&[])).await;
+    let front = invited_front(&public, &admin, &path).await;
+    std::fs::remove_file(&path).expect("remove invites");
+    let fifo = dir.path().join("fifo");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo")
+            .success()
+    );
+    for symlink in [false, true] {
+        if symlink {
+            std::os::unix::fs::symlink(&fifo, &path).expect("symlink");
+        } else {
+            std::fs::rename(&fifo, &path).expect("rename fifo");
+        }
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            front.post_json(
+                "/auth/self-service/registration?flow=f",
+                r#"{"traits":{"email":"listed@example.test"}}"#,
+            ),
+        )
+        .await
+        .expect("registration answers promptly");
+        assert_eq!(response.0, StatusCode::SERVICE_UNAVAILABLE);
+        if !symlink {
+            std::fs::rename(&path, &fifo).expect("restore fifo");
+        }
+    }
+    assert!(public.seen().is_empty());
+}
+
+#[tokio::test]
+async fn login_submissions_forward_only_the_flow() {
+    let public = Stub::start(ok_flow()).await;
+    let admin = Stub::start(identity(&[])).await;
+    let front = Front::start(&public, &admin).await;
+    let body = r#"{"method":"password","identifier":"x","password":"secret"}"#;
+    assert_eq!(
+        front
+            .post_json("/auth/self-service/login?flow=f&identifier=x", body)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(public.targets(), ["POST /self-service/login?flow=f"]);
+    assert_eq!(
+        front.post_json("/auth/self-service/login", body).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(public.targets(), ["POST /self-service/login?flow=f"]);
+}
