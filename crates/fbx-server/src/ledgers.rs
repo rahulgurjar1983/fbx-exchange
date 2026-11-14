@@ -2761,3 +2761,71 @@ mod tests {
             .expect("an ff account outside the twelve ids stays a user");
     }
 }
+    /// An account with a BTC rail whose gross flow is one minimum request short of the bound.
+    fn near_the_bound() -> (AccountId, &'static str, Ledgers) {
+        let mut engine = Engine::new(EngineConfig::spec1());
+        let account = AccountId::new(7);
+        engine
+            .open_account(account, fbx_core::Seq::new(1))
+            .expect("open");
+        let rail = "BTC/bitcoin-regtest";
+        let terms = Custody::new(
+            vec![Rail {
+                id: rail.to_owned(),
+                minimum: 10_000,
+                token: None,
+            }],
+            [
+                OperatorKey::from_bytes([1; 32]),
+                OperatorKey::from_bytes([3; 32]),
+            ],
+        )
+        .expect("terms");
+        let mut ledgers = Ledgers::start(terms, &engine).expect("start");
+        ledgers.flow.insert(Asset::Btc, ADMIT - 10_000);
+        (account, rail, ledgers)
+    }
+
+    #[test]
+    fn a_request_above_available_and_past_the_gross_flow_bound_is_refused_as_insufficient() {
+        let (account, rail, ledgers) = near_the_bound();
+        let refused = ledgers
+            .request_check(account, rail, 20_001, 1, 0, 20_000)
+            .expect_err("above available and past the bound");
+        assert_eq!(
+            refused.reason(),
+            Some(Reason::Insufficient),
+            "the funds are decided before the gross flow: {refused:?}"
+        );
+        let refused = ledgers
+            .request_check(account, rail, 10_001, 1, 0, 20_000)
+            .expect_err("within available and past the bound");
+        assert_eq!(
+            refused.reason(),
+            Some(Reason::Limit),
+            "the gross-flow bound on its own: {refused:?}"
+        );
+    }
+
+    #[test]
+    fn a_request_past_the_gross_flow_bound_on_an_earlier_utc_day_is_refused_as_a_limit() {
+        let (account, rail, mut ledgers) = near_the_bound();
+        ledgers.exchange_daily.insert(Asset::Btc, (2, 0));
+        let refused = ledgers
+            .request_check(account, rail, 10_001, 1, 1, 20_000)
+            .expect_err("past the bound on the day before the newest request's");
+        assert_eq!(
+            refused.reason(),
+            Some(Reason::Limit),
+            "the gross flow is decided before the clock: {refused:?}"
+        );
+        let refused = ledgers
+            .request_check(account, rail, 10_000, 1, 1, 20_000)
+            .expect_err("within the bound on the day before the newest request's");
+        assert_eq!(
+            refused.reason(),
+            Some(Reason::Clock),
+            "the clock on its own: {refused:?}"
+        );
+    }
+
