@@ -227,8 +227,9 @@ def port(project, env, service, inner):
 
 
 def invite(path, email):
-    with path.open("a") as f:
-        f.write(email + "\n")
+    replacement = path.with_name("invites.new")
+    replacement.write_text(path.read_text() + email + "\n")
+    os.replace(replacement, path)
 
 
 def flows(kratos, admin, mailpit, restart, invites):
@@ -244,6 +245,13 @@ def flows(kratos, admin, mailpit, restart, invites):
             or any(identity.get("traits", {}).get("email", "").lower() == email.lower() for identity in identities):
         fail(f"an unlisted registration must be 403 invite and absent from Kratos: {status} {answer}; {admin_status} {identities}")
     passed("an unlisted registration is 403 invite and Kratos has no identity for the address")
+
+    read_status, read_flow = c.call("GET", f"/self-service/registration/flows?id={flow['id']}")
+    nodes = [n for n in read_flow.get("ui", {}).get("nodes", []) if n.get("attributes", {}).get("name") == "traits.email"]
+    if read_status != 200 or read_flow.get("ui", {}).get("messages") or len(nodes) != 1 \
+            or "value" in nodes[0]["attributes"] or nodes[0].get("messages"):
+        fail(f"refused registration changed its flow: {read_status} {read_flow}")
+    passed("refused registration leaves its flow unchanged")
 
     invite(invites, email)
     status, answer = submit(c, "registration", flow, {"method": "password", "traits": {"email": email}, "password": password})
@@ -301,6 +309,10 @@ def flows(kratos, admin, mailpit, restart, invites):
     status, answer = submit(c, "verification", flow, {"method": "code", "email": unlisted})
     if status != 403 or not isinstance(answer, dict) or answer.get("code") != "invite":
         fail(f"verification for an unlisted address must be 403 invite: {status} {answer}")
+    read_status, read_flow = c.call("GET", f"/self-service/verification/flows?id={flow['id']}")
+    if read_status != 200 or read_flow.get("state") != "choose_method":
+        fail(f"refused verification changed its flow: {read_status} {read_flow}")
+    passed("refused verification leaves its flow at choose_method")
     settled_mail(admin, mailpit, unlisted, 0)
     passed("verification for an unlisted address is 403 invite and Mailpit has no message for it")
 

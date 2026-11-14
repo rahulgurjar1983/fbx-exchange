@@ -2595,6 +2595,12 @@ async fn an_invite_file_that_cannot_work_refuses_the_start_naming_the_setting() 
     let missing = dir.path().join("missing").display().to_string();
     let malformed = write(dir.path(), "malformed", "not-an-address\n");
     let malformed = malformed.display().to_string();
+    let cutoff = write(
+        dir.path(),
+        "cutoff",
+        "other@example.test\nlisted@example.test",
+    );
+    let cutoff = cutoff.display().to_string();
     let listed = write(dir.path(), "listed", "listed@example.test\n");
     let listed = listed.display().to_string();
     let kratos = [
@@ -2606,6 +2612,7 @@ async fn an_invite_file_that_cannot_work_refuses_the_start_naming_the_setting() 
     for (invites, with_kratos) in [
         (missing.as_str(), true),
         (malformed.as_str(), true),
+        (cutoff.as_str(), true),
         (listed.as_str(), false),
     ] {
         let mut overrides = vec![("FBX_REGISTRATION_INVITES", invites)];
