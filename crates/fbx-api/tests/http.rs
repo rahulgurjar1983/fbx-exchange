@@ -13,7 +13,7 @@ use aws_sdk_s3::types::{
 };
 use ed25519_dalek::{Signer, SigningKey};
 use fbx_api::http::{App, AppConfig, CsrfKeys, SessionConfig, Startup, TrustedHop};
-use fbx_api::keys::{Fence, FenceHook, FencePoint, Keys, MasterKey, Scope};
+use fbx_api::keys::{Fence, FenceHook, FencePoint, Keys, MasterKey, Permissions, Scope};
 use fbx_api::signing::{hex, sign};
 use fbx_api::{
     BackupSource, Clock, ClockHealth, FixedFeed, ManualClock, Quote, ServiceConfig, SystemClock,
@@ -384,6 +384,8 @@ fn config() -> AppConfig {
         requests_per_second: 20,
         key_management_burst: 5,
         key_management_per_minute: 5,
+        withdrawal_burst: 5,
+        withdrawal_per_minute: 5,
         peer_requests_per_second: 100,
         trusted_hop: TrustedHop::Loopback,
         faucet: true,
@@ -522,6 +524,18 @@ impl Server {
         let (id, secret) = self
             .keys
             .create(account, scope, &ranges)
+            .await
+            .expect("create");
+        self.keys.activate(id).await.expect("activate");
+        Key { id, secret }
+    }
+
+    async fn withdraw_key(&self, account: AccountId, ranges: &[&str]) -> Key {
+        let ranges: Vec<_> = ranges.iter().map(|r| r.parse().expect("a range")).collect();
+        let permissions = Permissions::new(&["read", "withdraw"]).expect("permissions");
+        let (id, secret) = self
+            .keys
+            .create(account, permissions, &ranges)
             .await
             .expect("create");
         self.keys.activate(id).await.expect("activate");
@@ -5089,6 +5103,28 @@ async fn the_key_management_limit_refills() {
 }
 
 #[tokio::test]
+#[should_panic(expected = "withdrawal_burst must be above 0")]
+async fn a_zero_withdrawal_burst_stops_the_start() {
+    let p = parts().await;
+    let settings = AppConfig {
+        withdrawal_burst: 0,
+        ..config()
+    };
+    serve_with(p, Arc::new(SystemClock::with_health(HEALTHY)), settings).await;
+}
+
+#[tokio::test]
+#[should_panic(expected = "withdrawal_per_minute must be above 0")]
+async fn a_zero_withdrawal_refill_stops_the_start() {
+    let p = parts().await;
+    let settings = AppConfig {
+        withdrawal_per_minute: 0,
+        ..config()
+    };
+    serve_with(p, Arc::new(SystemClock::with_health(HEALTHY)), settings).await;
+}
+
+#[tokio::test]
 async fn production_creation_waits_for_the_bucket() {
     let p = Box::pin(production_page()).await;
     until_archived(&p.s).await;
@@ -5742,6 +5778,17 @@ async fn withdrawal_writes_require_withdraw_permission_and_spend_nonces() {
             assert_eq!((status, answer["code"].clone()), (401, json!("nonce")));
         }
     }
+}
+
+#[tokio::test]
+async fn balance_shows_zero_withdrawal_holds_for_a_new_account() {
+    let s = server().await;
+    s.app.open_account(A).await.expect("provisioned");
+    let key = s.key(A, Scope::Read, &[]).await;
+    let (status, balance) = s.call(&key, "GET", "/v1/balance", Value::Null).await;
+    assert_eq!(status, 200, "{balance}");
+    assert_eq!(balance["btc_held"], "0");
+    assert_eq!(balance["usdt_held"], "0");
 }
 
 #[tokio::test]
@@ -6865,4 +6912,142 @@ async fn primary_waiting_address_with_an_unarchived_same_journal_recovery_is_pen
     ))
     .await
     .expect("test completes");
+}
+
+async fn funded_withdrawal_server() -> Server {
+    let p = parts().await;
+    let mut writer = custody_address_writer(&p).await;
+    let rail = "BTC/bitcoin-regtest";
+    let address = "bcrt1qdepositaddressforaccountaaaaaaaaaa";
+    writer.request_address(A, rail).expect("ask");
+    writer
+        .address(A, rail, address.to_owned(), now_micros())
+        .await
+        .expect("address");
+    writer
+        .credit(
+            rail,
+            fbx_journal::Identity {
+                amount: 100_000_000_u128.into(),
+                k: 0,
+                network: "bitcoin-regtest".to_owned(),
+                to: address.to_owned(),
+                token: None,
+                txid: [1; 32],
+            },
+            fbx_journal::Block {
+                hash: [2; 32],
+                height: 1,
+            },
+            now_micros(),
+        )
+        .await
+        .expect("credit");
+    archive_all(&mut writer).await;
+    Box::pin(serve_writer(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        config(),
+        writer,
+    ))
+    .await
+}
+
+fn withdrawal(amount: &str) -> Value {
+    json!({"client_id": 1, "asset": "BTC", "network": "bitcoin-regtest", "to": "bcrt1qqypqxpq9qcrsszg2pvxq6rs0zqg3yyc5phstwt", "amount": amount})
+}
+
+#[tokio::test]
+async fn withdrawal_repeat_returns_the_same_id_and_conflict_writes_nothing() {
+    let s = funded_withdrawal_server().await;
+    let key = s.withdraw_key(A, &["127.0.0.1/32"]).await;
+    let read = s.key(A, Scope::Read, &[]).await;
+    let (status, first) = s
+        .call(&key, "POST", "/v1/withdrawals", withdrawal("0.001"))
+        .await;
+    assert_eq!(status, 201, "{first}");
+    let before = s.app.journal_head().await.expect("head");
+    let (status, repeat) = s
+        .call(&key, "POST", "/v1/withdrawals", withdrawal("0.001"))
+        .await;
+    assert_eq!((status, &repeat["id"]), (200, &first["id"]));
+    let (status, conflict) = s
+        .call(&key, "POST", "/v1/withdrawals", withdrawal("0.002"))
+        .await;
+    assert_eq!(
+        (status, conflict["code"].as_str()),
+        (409, Some("client_id"))
+    );
+    assert_eq!(s.app.journal_head().await.expect("head"), before);
+    let (status, balance) = s.call(&read, "GET", "/v1/balance", Value::Null).await;
+    assert_eq!(status, 200, "{balance}");
+    assert_eq!(balance["btc_held"], "0.001");
+}
+
+#[tokio::test]
+async fn withdrawal_answer_waits_until_the_balance_is_archived() {
+    let s = funded_withdrawal_server().await;
+    let key = s.withdraw_key(A, &["127.0.0.1/32"]).await;
+    s.parts.cut.hold(true);
+    let answer = s.call(&key, "POST", "/v1/withdrawals", withdrawal("0.001"));
+    tokio::pin!(answer);
+    let db = connect(&s.parts.journal_admin).await;
+    loop {
+        tokio::select! {
+            result = &mut answer => panic!("answer escaped archive wait: {result:?}"),
+            () = tokio::time::sleep(fbx_budget::TICK) => {}
+        }
+        let count: i64 = db
+            .query_one(
+                "SELECT count(*) FROM journal WHERE kind = 'withdrawal_requested'",
+                &[],
+            )
+            .await
+            .expect("count")
+            .get(0);
+        if count == 1 {
+            break;
+        }
+    }
+    s.parts.cut.hold(false);
+    let (status, body) = answer.await;
+    assert_eq!(status, 201, "{body}");
+    let id = body["id"].as_u64().expect("withdrawal id");
+    let balance_seq = id.checked_add(1).expect("balance sequence");
+    assert_eq!(body["watermark"]["seq"].as_u64(), Some(balance_seq));
+    let kind: String = db
+        .query_one(
+            "SELECT kind FROM journal WHERE seq = $1",
+            &[&i64::try_from(balance_seq).expect("sequence")],
+        )
+        .await
+        .expect("balance record")
+        .get(0);
+    assert_eq!(kind, "balance");
+}
+
+#[tokio::test]
+async fn concurrent_withdrawals_with_conflicting_terms_create_one_record() {
+    let s = funded_withdrawal_server().await;
+    let first = s.withdraw_key(A, &["127.0.0.1/32"]).await;
+    let second = s.withdraw_key(A, &["127.0.0.1/32"]).await;
+    let (a, b) = tokio::join!(
+        s.call(&first, "POST", "/v1/withdrawals", withdrawal("0.001")),
+        s.call(&second, "POST", "/v1/withdrawals", withdrawal("0.002")),
+    );
+    let mut statuses = [a.0, b.0];
+    statuses.sort_unstable();
+    assert_eq!(statuses, [201, 409]);
+    let conflict = if a.0 == 409 { a.1 } else { b.1 };
+    assert_eq!(conflict["code"], "client_id");
+    let count: i64 = connect(&s.parts.journal_admin)
+        .await
+        .query_one(
+            "SELECT count(*) FROM journal WHERE kind = 'withdrawal_requested'",
+            &[],
+        )
+        .await
+        .expect("count")
+        .get(0);
+    assert_eq!(count, 1);
 }
