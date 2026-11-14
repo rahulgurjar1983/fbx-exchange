@@ -216,6 +216,8 @@ type PendingAnswer = (Replier, Answer, bool);
 
 enum Read {
     Balance,
+    Withdrawals(Option<u64>, usize),
+    Deposits(Option<(u64, String)>, usize),
     Open,
     DepositAddress(String),
 }
@@ -270,6 +272,11 @@ enum Command {
     CreateKey {
         creation: crate::keys::PendingCreation,
         reply: oneshot::Sender<Result<Position, CreationError>>,
+    },
+    CancelWithdrawal {
+        account: AccountId,
+        id: u64,
+        reply: Replier,
     },
     Withdrawal {
         account: AccountId,
@@ -824,7 +831,12 @@ impl App {
             .route("/v1/markets", get(markets))
             .route("/v1/balance", get(balance))
             .route("/v1/deposit-address", get(deposit_address))
-            .route("/v1/withdrawals", post(withdrawal))
+            .route("/v1/deposits", get(list_deposits))
+            .route("/v1/withdrawals", post(withdrawal).get(list_withdrawals))
+            .route(
+                "/v1/withdrawals/{id}",
+                axum::routing::delete(cancel_withdrawal),
+            )
             .route("/v1/orders/open", get(open_orders))
             .route("/v1/orders", post(place).delete(cancel_all))
             .route(
@@ -948,6 +960,7 @@ async fn run<C: Clock + 'static, F: Feed>(
                         });
                         let _ = reply.send(result);
                     }
+                    Command::CancelWithdrawal { account, id, reply } => cancel_withdrawal_result(&mut pending, reply, service.cancel_withdrawal(account, id).await, service.writer().head(), id),
                     Command::Withdrawal { account, rail, to, amount, client_id, reply } => withdrawal_result(&mut pending, reply, service.withdrawal(account, &rail, to, amount, client_id).await, service.writer().head()),
                     Command::Write { request, reply } => match service.handle(request).await {
                         Ok(handled) => pending.push((reply, write_answer(&handled), true)),
@@ -1049,6 +1062,28 @@ fn withdrawal_result(
     }
 }
 
+fn cancel_withdrawal_result(
+    pending: &mut Vec<PendingAnswer>,
+    reply: Replier,
+    result: Result<(Position, Position, bool), Refusal>,
+    head: Position,
+    id: u64,
+) {
+    match result {
+        Ok((_, watermark, _)) => pending.push((
+            reply,
+            Answer {
+                status: StatusCode::OK,
+                body: json!({"id": id, "state": "cancelled"}),
+                watermark,
+                deposit: None,
+            },
+            true,
+        )),
+        Err(refusal) => withdrawal_result(pending, reply, Err(refusal), head),
+    }
+}
+
 fn publish_service<C: Clock + 'static, F: Feed>(
     service: &Service<C, F>,
     mono: &Mono,
@@ -1135,7 +1170,8 @@ impl Command {
                 let _ = reply.send(Err("the writer has stopped".to_owned()));
                 return;
             }
-            Self::Withdrawal { reply, .. }
+            Self::CancelWithdrawal { reply, .. }
+            | Self::Withdrawal { reply, .. }
             | Self::Write { reply, .. }
             | Self::Read { reply, .. } => reply,
         };
@@ -1208,6 +1244,37 @@ fn read_answer(writer: &Writer, account: AccountId, read: &Read) -> Answer {
             })
         }
         Read::DepositAddress(_) => unreachable!(),
+        Read::Deposits(before, limit) => deposit_list(writer, account, before.as_ref(), *limit),
+        Read::Withdrawals(before, limit) => {
+            let mut items = writer.account_withdrawals(account);
+            items.sort_by_key(|item| std::cmp::Reverse(item.id));
+            items.retain(|item| before.is_none_or(|id| item.id < id));
+            let more = items.len() > *limit;
+            items.truncate(*limit);
+            let next = if more {
+                items.last().map(|item| item.id)
+            } else {
+                None
+            };
+            let withdrawals: Vec<_> = items.into_iter().map(|item| {
+                let (asset, network) = item.rail.split_once('/').unwrap_or(("", ""));
+                let scale = if asset == "BTC" { 8 } else { 6 };
+                let state = match item.state {
+                    fbx_server::WithdrawalState::Requested => "requested",
+                    fbx_server::WithdrawalState::Sending => "sending",
+                    fbx_server::WithdrawalState::InFlight => "in_flight",
+                    fbx_server::WithdrawalState::Completed => "completed",
+                    fbx_server::WithdrawalState::Cancelled => "cancelled",
+                    fbx_server::WithdrawalState::Failed => "failed",
+                };
+                let attempts: Vec<_> = item.attempts.iter().map(|attempt| {
+                    let block = item.outcomes.iter().find(|outcome| outcome.attempt == attempt.attempt && outcome.live && !outcome.paid_twice).map(|outcome| json!({"hash": hex_bytes(&outcome.block.hash), "height": outcome.block.height}));
+                    json!({"attempt": attempt.attempt, "txid": attempt.sent.then(|| hex_bytes(&attempt.txid)), "block": block, "confirmations": null})
+                }).collect();
+                json!({"id": item.id, "client_id": item.client_id, "asset": asset, "network": network, "to": item.to, "amount": decimal(item.amount, scale), "fee": decimal(item.fee, scale), "state": state, "attempts": attempts})
+            }).collect();
+            json!({"withdrawals": withdrawals, "next": next})
+        }
         Read::Open => json!({
             "orders": open.iter().map(|o| json!({
                 "id": id_number(o.id),
@@ -1227,6 +1294,49 @@ fn read_answer(writer: &Writer, account: AccountId, read: &Read) -> Answer {
         body,
         watermark: writer.head(),
         deposit: None,
+    }
+}
+
+fn deposit_list(
+    writer: &Writer,
+    account: AccountId,
+    before: Option<&(u64, String)>,
+    limit: usize,
+) -> Value {
+    let mut entries = writer.deposits(account);
+    entries.retain(|entry| {
+        before.is_none_or(|(height, key)| {
+            entry.block.height < *height || (entry.block.height == *height && entry.key > *key)
+        })
+    });
+    let more = entries.len() > limit;
+    entries.truncate(limit);
+    let next = if more {
+        entries
+            .last()
+            .and_then(|entry| serde_json::to_vec(&(entry.block.height, &entry.key)).ok())
+            .map(|v| hex_bytes(&v))
+    } else {
+        None
+    };
+    let deposits: Vec<_> = entries.iter().map(|entry| {
+                let (asset, scale) = match entry.asset { Asset::Btc => ("BTC", 8), Asset::Usdt => ("USDT", 6), Asset::Eth => ("ETH", 18), Asset::Trx => ("TRX", 6) };
+                let (state, reason) = match entry.state {
+                    fbx_server::DepositState::Credited => ("credited", None),
+                    fbx_server::DepositState::Removed => ("removed", None),
+                    fbx_server::DepositState::Suspense(reason) => ("suspense", Some(match reason {
+                        fbx_journal::SuspenseReason::BelowMinimum => "below_minimum",
+                        fbx_journal::SuspenseReason::UnassignedAddress => "unassigned_address",
+                        fbx_journal::SuspenseReason::WrongAsset => "wrong_asset",
+                        fbx_journal::SuspenseReason::OverLimit => "over_limit",
+                    })),
+                };
+                json!({"asset": asset, "network": entry.identity.network, "txid": hex_bytes(&entry.identity.txid), "k": entry.identity.k, "amount": decimal(entry.amount, scale), "state": state, "reason": reason, "block": {"hash": hex_bytes(&entry.block.hash), "height": entry.block.height}})
+            }).collect();
+    if before.is_none() {
+        json!({"pending": [], "deposits": deposits, "next": next})
+    } else {
+        json!({"deposits": deposits, "next": next})
     }
 }
 
@@ -1588,7 +1698,7 @@ impl AppState {
         let opening = std::sync::atomic::AtomicBool::new(false);
         let signing_in = async {
             let (session, identity) = self.session(sessions, headers).await?;
-            if need == Scope::Trade {
+            if need != Scope::Read {
                 csrf_ok(sessions, headers, &session, now_millis())?;
             }
             let account = self
@@ -2122,7 +2232,10 @@ async fn markets(State(st): Shared) -> Response {
 }
 
 async fn read(st: &AppState, account: AccountId, read: Read) -> Response {
-    let deposit = matches!(&read, Read::DepositAddress(_));
+    let deposit = matches!(
+        &read,
+        Read::DepositAddress(_) | Read::Deposits(..) | Read::Withdrawals(..)
+    );
     if let Err(e) = st.gate() {
         return st.error(if deposit && e.code == "records_unavailable" {
             ApiError::new(
@@ -2445,6 +2558,158 @@ fn withdrawal_amount(raw: &str, precision: u32) -> Option<u128> {
         .filter(|n| *n <= fbx_journal::AMOUNT_BOUND)
 }
 
+fn hex_bytes(bytes: &[u8]) -> String {
+    signing::hex(bytes)
+}
+
+async fn list_deposits(
+    State(st): Shared,
+    ConnectInfo(peer): Peer,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let account = match st
+        .auth(&method, &uri, &headers, &body, peer, Scope::Read)
+        .await
+    {
+        Ok(account) => account,
+        Err(e) => return st.error(e),
+    };
+    let Ok(Query(query)) = Query::<HashMap<String, String>>::try_from_uri(&uri) else {
+        return st.error(withdrawal_error("cursor"));
+    };
+    let before = match query.get("before") {
+        Some(raw) => {
+            let decoded = (|| {
+                if !raw.len().is_multiple_of(2) || !raw.is_ascii() {
+                    return None;
+                }
+                let bytes = raw
+                    .as_bytes()
+                    .chunks_exact(2)
+                    .map(|pair| {
+                        std::str::from_utf8(pair)
+                            .ok()
+                            .and_then(|s| u8::from_str_radix(s, 16).ok())
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                serde_json::from_slice::<(u64, String)>(&bytes).ok()
+            })();
+            match decoded {
+                Some(value) => Some(value),
+                None => return st.error(withdrawal_error("cursor")),
+            }
+        }
+        None => None,
+    };
+    let limit = match query.get("limit") {
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(n @ 1..=100) => n,
+            _ => return st.error(withdrawal_error("limit")),
+        },
+        None => 50,
+    };
+    read(&st, account, Read::Deposits(before, limit)).await
+}
+
+async fn list_withdrawals(
+    State(st): Shared,
+    ConnectInfo(peer): Peer,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let account = match st
+        .auth(&method, &uri, &headers, &body, peer, Scope::Read)
+        .await
+    {
+        Ok(account) => account,
+        Err(e) => return st.error(e),
+    };
+    let Ok(Query(query)) = Query::<HashMap<String, String>>::try_from_uri(&uri) else {
+        return st.error(withdrawal_error("cursor"));
+    };
+    let before = match query.get("before") {
+        Some(raw) => match raw.parse::<u64>() {
+            Ok(id) if id > 0 && id <= MAX_JSON_INT => Some(id),
+            _ => return st.error(withdrawal_error("cursor")),
+        },
+        None => None,
+    };
+    let limit = match query.get("limit") {
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(n @ 1..=100) => n,
+            _ => return st.error(withdrawal_error("limit")),
+        },
+        None => 50,
+    };
+    read(&st, account, Read::Withdrawals(before, limit)).await
+}
+
+fn custody_records_error(error: ApiError) -> ApiError {
+    if error.code == "records_unavailable" {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "records",
+            "the archive is unavailable",
+        )
+    } else {
+        error
+    }
+}
+
+async fn cancel_withdrawal(
+    State(st): Shared,
+    ConnectInfo(peer): Peer,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    path: Result<Path<String>, PathRejection>,
+    body: Bytes,
+) -> Response {
+    let account = match st
+        .auth(&method, &uri, &headers, &body, peer, Scope::Withdraw)
+        .await
+    {
+        Ok(account) => account,
+        Err(e) => return st.error(e),
+    };
+    let admitted = {
+        let limiter = st.withdrawal.lock().unwrap_or_else(PoisonError::into_inner);
+        crate::sign_in::admitted(&limiter, &account)
+    };
+    if !admitted {
+        return st.error(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate",
+            "over the withdrawal limit",
+        ));
+    }
+    let Some(id) = path
+        .ok()
+        .and_then(|Path(raw)| raw.parse::<u64>().ok())
+        .filter(|id| *id > 0 && *id <= MAX_JSON_INT)
+    else {
+        return st.error(withdrawal_error("withdrawal"));
+    };
+    if let Err(e) = st.gate() {
+        return st.error(custody_records_error(e));
+    }
+    match st
+        .send(
+            |reply| Command::CancelWithdrawal { account, id, reply },
+            Fail::Pending,
+        )
+        .await
+    {
+        Ok(answer) => st.answer(answer),
+        Err(e) => st.error(custody_records_error(e.into())),
+    }
+}
+
 async fn withdrawal(
     State(st): Shared,
     ConnectInfo(peer): Peer,
@@ -2510,7 +2775,7 @@ async fn withdrawal(
         Err(e) => return st.error(e),
     };
     if let Err(e) = st.gate() {
-        return st.error(e);
+        return st.error(custody_records_error(e));
     }
     match st
         .send(
@@ -2527,7 +2792,7 @@ async fn withdrawal(
         .await
     {
         Ok(answer) => st.answer(answer),
-        Err(e) => st.error(e.into()),
+        Err(e) => st.error(custody_records_error(e.into())),
     }
 }
 

@@ -405,6 +405,70 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
         }
     }
 
+    /// Cancels a withdrawal in the service task's serialized writer turn.
+    ///
+    /// # Errors
+    /// Returns the writer's typed refusal or a service failure.
+    pub async fn cancel_withdrawal(
+        &mut self,
+        account: fbx_core::AccountId,
+        id: u64,
+    ) -> Result<(Position, Position, bool), Refusal> {
+        let failed = |e: WriterError| Refusal::Failed(e.to_string());
+        self.last_stamp = UtcMicros::new(0);
+        let reading = self.read();
+        self.observe(&reading);
+        self.sample(&reading, false).await.map_err(failed)?;
+        if self.outage_at(reading.mono) {
+            return Err(Refusal::RecordsUnavailable);
+        }
+        if reading.fault() {
+            return Err(Refusal::Clock);
+        }
+        let mut passed = false;
+        let now = match self.seal(&reading, false).await.map_err(failed)? {
+            Progress::Done(now) => {
+                if acknowledges(&self.writer, self.writer.head()) {
+                    now
+                } else {
+                    self.archive().await.map_err(failed)?;
+                    let fresh = self.read();
+                    self.observe(&fresh);
+                    self.sample(&fresh, false).await.map_err(failed)?;
+                    passed = self
+                        .wall_now(fresh.mono)
+                        .zip(self.next_seal)
+                        .is_some_and(|(due, next)| due >= next);
+                    fresh
+                }
+            }
+            Progress::Behind => return Err(Refusal::Opening),
+            Progress::Idle => reading,
+        };
+        if self.outage_at(now.mono) {
+            return Err(Refusal::RecordsUnavailable);
+        }
+        if now.fault() {
+            return Err(Refusal::Clock);
+        }
+        if passed {
+            return Err(Refusal::Opening);
+        }
+        let (at, _) = self.stamp(&now);
+        let before = self.writer.head();
+        match self.writer.cancel_withdrawal(account, id, at).await {
+            Ok(id) => {
+                let head = self.writer.head();
+                self.wrote();
+                Ok((id, head, before != head))
+            }
+            Err(e) => match e.reason() {
+                Some(reason) => Err(Refusal::Withdrawal(reason)),
+                None => Err(failed(e)),
+            },
+        }
+    }
+
     /// Journals a production key creation and returns its first position.
     ///
     /// # Errors
