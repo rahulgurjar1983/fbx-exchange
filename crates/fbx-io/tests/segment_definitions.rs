@@ -303,3 +303,32 @@ async fn the_page_after_the_head_is_empty_and_ends_the_walk() {
     assert!(page.segments.is_empty());
     assert_eq!(page.next, None);
 }
+
+#[tokio::test]
+async fn an_undefined_recovery_is_the_active_generation() {
+    let w = world().await;
+    let mut db = w.writer().await;
+    let records = records();
+    db.append(&records[..30]).await.expect("first generation");
+    db.define_segment(1, 30).await.expect("defined head");
+    db.append(&records[30..31]).await.expect("recovery");
+    let page = db
+        .segment_definitions(Some(G2), 0, None, 100)
+        .await
+        .expect("active generation");
+    assert_eq!(page.generation, G2);
+    assert_eq!(page.head.position.generation(), G1);
+    let error = db
+        .segment_definitions(Some(G1), 0, None, 100)
+        .await
+        .expect_err("old generation");
+    assert!(error.is_generation_changed());
+}
+
+#[tokio::test]
+async fn segment_ends_have_an_index_for_definition_paging() {
+    let w = world().await;
+    let client = connect(&w.writer_url).await;
+    let row = client.query_one("SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname = 'public' AND tablename = 'segment' AND indexdef LIKE '%(last)%')", &[]).await.expect("index catalog");
+    assert!(row.get::<_, bool>(0));
+}

@@ -649,3 +649,116 @@ async fn a_checkpoint_for_another_generation_walks_again_from_launch() {
         })
     );
 }
+
+struct GrowingSource(tokio::sync::Mutex<fbx_io::JournalDb>);
+
+impl fbx_verifier::SegmentSource for GrowingSource {
+    async fn page(
+        &self,
+        request: PageRequest,
+    ) -> Result<fbx_verifier::Definitions, fbx_verifier::SourceError> {
+        let mut db = self.0.lock().await;
+        if request.after == 10 {
+            db.define_segment(21, 30)
+                .await
+                .expect("definition between pages");
+        }
+        fbx_verifier::SegmentSource::page(&Source::new(&db), request).await
+    }
+}
+
+#[tokio::test]
+async fn a_definition_added_between_pages_does_not_prevent_reaching_the_pinned_head() {
+    let mut w = world().await;
+    let records = g1(30);
+    w.append_and_define(&records, &[(1, 10), (11, 20)]).await;
+    for (first, last) in [(1, 10), (11, 20), (21, 30)] {
+        w.upload(&records, first, last).await;
+    }
+    let mut bounded = config();
+    bounded.page = 1;
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let source = GrowingSource(tokio::sync::Mutex::new(w.db));
+    let pass = w
+        .storage
+        .verifier(bounded)
+        .pass(&source, &path(&dir), Some(now()))
+        .await
+        .expect("pass");
+    assert_eq!(pass.verdict, Verdict::Complete { advanced: true });
+    assert_eq!(pass.run.expect("run").seq, 20);
+    assert!(pass.verified_at.is_some());
+}
+
+#[tokio::test]
+async fn a_foreign_rail_in_a_later_segment_stops_the_pass() {
+    use fbx_journal::{Body, Chain, Custody, Record, UtcMicros};
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../fbx-journal/tests/record_lines_format2.json"
+    ))
+    .expect("fixture");
+    let lines = fixture["journals"][0]["lines"].as_array().expect("lines");
+    let upgrade = Record::parse_line(lines[2]["line"].as_str().expect("upgrade")).expect("record");
+    let Body::FormatUpgrade { custody, .. } = upgrade.body else {
+        panic!("upgrade")
+    };
+    let custody = Custody::new(vec![], *custody.operators()).expect("empty rails");
+    let (mut chain, launch) =
+        Chain::launch_format_2(G1, UtcMicros::new(support::T0), 2, custody).expect("launch");
+    let foreign = lines
+        .iter()
+        .map(|line| Record::parse_line(line["line"].as_str().expect("line")).expect("record"))
+        .find(|record| !record.body.rails().is_empty())
+        .expect("rail record");
+    let mut records = vec![launch];
+    for i in 1..20_u64 {
+        records.push(
+            chain
+                .append(
+                    UtcMicros::new(support::T0.checked_add(i).expect("time")),
+                    None,
+                    Body::ClockSample {
+                        offset_ns: 0,
+                        error_ns: 0,
+                    },
+                )
+                .expect("sample"),
+        );
+    }
+    records.push(
+        chain
+            .append(
+                UtcMicros::new(support::T0.checked_add(20).expect("time")),
+                foreign.account,
+                foreign.body,
+            )
+            .expect("foreign rail"),
+    );
+    let mut w = world().await;
+    w.append_and_define(&records[..20], &[(1, 10), (11, 20)])
+        .await;
+    for (first, last) in [(1, 10), (11, 20), (21, 21)] {
+        w.upload(&records, first, last).await;
+    }
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let initial = w
+        .storage
+        .verifier(config())
+        .pass(&Source::new(&w.db), &path(&dir), Some(now()))
+        .await
+        .expect("initial pass");
+    assert_eq!(initial.verdict, Verdict::Complete { advanced: true });
+    w.append(&records[20..]).await;
+    w.define(21, 21).await;
+    let pass = w
+        .storage
+        .verifier(config())
+        .pass(&Source::new(&w.db), &path(&dir), Some(now()))
+        .await
+        .expect("pass");
+    assert_eq!(
+        pass.verdict,
+        Verdict::Stopped(Stop::Mismatch(support::cut(&records, 21, 21).key()))
+    );
+    assert!(pass.verified_at.is_none());
+}
