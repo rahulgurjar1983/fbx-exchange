@@ -398,15 +398,25 @@ impl Book {
                 | PilotKind::RailClosing { .. }
                 | PilotKind::FundingStop { .. },
             ) => None,
-            PilotEvent::Kind(PilotKind::AttemptAuthorized { id, .. }) => {
-                Some(self.custody()?.withdrawal_account(*id)?)
-            }
+            PilotEvent::Kind(
+                PilotKind::AttemptAuthorized { id, .. } | PilotKind::AttemptResolved { id, .. },
+            ) => Some(self.custody()?.withdrawal_account(*id)?),
             PilotEvent::HouseAddress { base, .. } => match base.as_ref() {
                 CustodyEvent::HouseAddress { asset, .. } => Some(ledger_id(Ledger::House, *asset)),
                 _ => return Err(WriterError::refused("not a house address")),
             },
             _ => return Err(WriterError::refused("pilot transition is not implemented")),
         };
+        let resolution = match pilot.as_ref() {
+            PilotEvent::Kind(PilotKind::AttemptResolved {
+                id,
+                attempt,
+                occurrence,
+                ..
+            }) => Some((*id, *attempt, *occurrence)),
+            _ => None,
+        };
+        let before = account.map(|account| self.funds([account]));
         let mut next = self
             .ledgers
             .clone()
@@ -426,6 +436,17 @@ impl Book {
         tx.push(account, Body::Custody(event))
             .map_err(WriterError::refused)?;
         self.ledgers = Some(next);
+        if let Some((id, attempt, occurrence)) = resolution {
+            let settles = self
+                .custody()?
+                .resolution_settles(id, attempt, occurrence)?;
+            if settles.amount != 0
+                && let Some(before) = before
+            {
+                self.balances(&before, tx, false)?;
+            }
+            self.house_block(tx, settles)?;
+        }
         Ok(at)
     }
 
@@ -750,7 +771,6 @@ impl Book {
         cut: Position,
         reading: ChainReading,
     ) -> Result<Position, WriterError> {
-        self.require_pilot_state()?;
         let event = self.custody()?.reconcile_check(asset, cut, reading)?;
         self.write_reconciliation(tx, asset, event)
     }
@@ -762,7 +782,6 @@ impl Book {
         tx: &mut Tx,
         event: &CustodyEvent,
     ) -> Result<(), WriterError> {
-        self.require_pilot_state()?;
         let CustodyEvent::Reconciliation { asset, cut, .. } = event else {
             return Err(WriterError::unexpected("not a reconciliation"));
         };
@@ -1008,12 +1027,16 @@ impl Book {
         amount: u128,
         client_id: u64,
     ) -> Result<Position, WriterError> {
-        self.require_pilot_state()?;
         if let Some(first) = self.custody()?.requested_at(account, client_id) {
             return Ok(first);
         }
         if ledger_of(account).is_some() || !self.engine.has_account(account) {
             return Err(WriterError::refused("a withdrawal by no user's account"));
+        }
+        if self.custody()?.is_mainnet() && !self.custody()?.active_wallet(rail, to, tx.time) {
+            return Err(WriterError::refused(
+                "a withdrawal to an inactive owner wallet",
+            ));
         }
         let funds = self.engine.funds(account);
         let available = match rail_asset(rail) {
@@ -1061,7 +1084,6 @@ impl Book {
         tx: &mut Tx,
         event: &CustodyEvent,
     ) -> Result<Position, WriterError> {
-        self.require_pilot_state()?;
         let base = match event {
             CustodyEvent::Pilot(pilot) => match pilot.as_ref() {
                 fbx_journal::PilotEvent::Prepared { base, fence } => {
@@ -1106,7 +1128,6 @@ impl Book {
         attempt: u64,
         txid: [u8; 32],
     ) -> Result<Position, WriterError> {
-        self.require_pilot_state()?;
         let account = match self.custody()?.sent_check(id, attempt, &txid)? {
             Step::Repeat(first) => return Ok(first),
             Step::New(account) => account,
@@ -1135,7 +1156,6 @@ impl Book {
         result: BroadcastResult,
         reason: Option<String>,
     ) -> Result<Position, WriterError> {
-        self.require_pilot_state()?;
         let account = self.custody()?.broadcast_check(id, attempt)?;
         if let Some(position) = self.custody()?.broadcast_retry(id, attempt, result) {
             return Ok(position);
@@ -1183,7 +1203,6 @@ impl Book {
         id: u64,
         landing: Landing,
     ) -> Result<Position, WriterError> {
-        self.require_pilot_state()?;
         match self.custody()?.complete_check(id, landing)? {
             Outcomes::Repeat(first) => Ok(first),
             Outcomes::New(account, occurrence) => {
@@ -1232,7 +1251,6 @@ impl Book {
         landing: Landing,
         amount: u128,
     ) -> Result<Position, WriterError> {
-        self.require_pilot_state()?;
         let (account, occurrence) = match self.custody()?.paid_twice_check(id, landing, amount)? {
             Outcomes::Repeat(first) => return Ok(first),
             Outcomes::New(account, occurrence) => (account, occurrence),
@@ -1282,7 +1300,6 @@ impl Book {
         attempt: u64,
         occurrence: u64,
     ) -> Result<Position, WriterError> {
-        self.require_pilot_state()?;
         let (account, other) = match self.custody()?.reopen_check(id, attempt, occurrence)? {
             (Outcomes::Repeat(first), _) => return Ok(first),
             (Outcomes::New(account, _), other) => (account, other),
@@ -1301,7 +1318,9 @@ impl Book {
         let settles = self
             .ledgers_mut()?
             .reopened(id, attempt, occurrence, position)?;
-        self.balances(&before, tx, false)?;
+        if settles.amount != 0 {
+            self.balances(&before, tx, false)?;
+        }
         self.house_block(tx, settles)?;
         if let Some((paid, paid_occurrence)) = other {
             let landing = self.custody()?.paid_final(id, paid, paid_occurrence)?;
@@ -1322,7 +1341,6 @@ impl Book {
         attempt: u64,
         occurrence: u64,
     ) -> Result<Position, WriterError> {
-        self.require_pilot_state()?;
         match self.custody()?.unpay_check(id, attempt, occurrence)? {
             Outcomes::Repeat(first) => Ok(first),
             Outcomes::New(account, _) => self.write_reversal(tx, id, account, attempt, occurrence),
@@ -1372,7 +1390,6 @@ impl Book {
         proof: &[ProofAttempt],
         network_fee: u128,
     ) -> Result<Position, WriterError> {
-        self.require_pilot_state()?;
         let (account, occurrence) = match self.custody()?.fail_check(id, proof, network_fee)? {
             Outcomes::Repeat(first) => return Ok(first),
             Outcomes::New(account, occurrence) => (account, occurrence),
@@ -1413,7 +1430,6 @@ impl Book {
         id: u64,
         occurrence: u64,
     ) -> Result<Position, WriterError> {
-        self.require_pilot_state()?;
         let account = match self.custody()?.unfail_check(id, occurrence)? {
             Outcomes::Repeat(first) => return Ok(first),
             Outcomes::New(account, _) => account,
@@ -1450,7 +1466,6 @@ impl Book {
         account: AccountId,
         id: u64,
     ) -> Result<Position, WriterError> {
-        self.require_pilot_state()?;
         let (asset, amount) = match self.custody()?.cancel_check(account, id)? {
             Cancel::Repeat(first) => return Ok(first),
             Cancel::New(asset, amount) => (asset, amount),

@@ -804,6 +804,8 @@ fn withdrawal_of(v: &Value) -> Result<Withdrawal, String> {
         completions: outcomes_of(get(v, "completions"))?,
         paid_twice: outcomes_of(get(v, "paid_twice"))?,
         failures,
+        resolutions: Vec::new(),
+        touched: 0,
     })
 }
 
