@@ -9,6 +9,7 @@ http://cert.fbatchex.com {
 }
 
 https://cert.fbatchex.com {
+	header Strict-Transport-Security "max-age=31536000"
 	redir /try /try/ 308
 	handle_path /try/* {
 		header {

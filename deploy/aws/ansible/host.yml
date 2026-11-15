@@ -157,11 +157,9 @@
         mode: "0755"
 
     - name: The key page (spec 1q)
-      ansible.builtin.copy:
-        src: "{{ aws }}/try/{{ item }}"
-        dest: "/opt/fbx/deploy/try/{{ item }}"
-        mode: "0644"
-      loop: [index.html, try.css, try.js, sign.js]
+      ansible.builtin.include_tasks: try-page.yml
+      vars:
+        page_dir: /opt/fbx/deploy/try
 
     - name: The stack's unit
       ansible.builtin.copy:

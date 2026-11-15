@@ -9,8 +9,9 @@ const SEATS = [
 const LOG_KEPT = 50;
 const TICK_MS = 250;
 const RETRY_CODES = new Set(["timestamp", "generation"]);
+const TRADE_ACTIONS = ["faucet", "place", "cancel", "cancel-all"];
 const HINTS = {
-  nonce: "the key was used elsewhere with a later nonce: wait a moment or use a fresh key",
+  nonce: "the key was used elsewhere with a later nonce, or the key was revoked: wait a moment or use a fresh key",
   timestamp: "the server refused the time: read markets to set the clock offset",
   generation: "the generation changed: read markets again",
 };
@@ -75,29 +76,41 @@ function enqueue(job) {
   return run;
 }
 
-function renderSeats() {
-  const box = $("seats");
-  box.replaceChildren(...SEATS.map(([slot, label]) => {
-    const seat = s.seats.get(slot);
-    const status = seat.key ? `account ${short(seat.key.account)} · ${seat.key.scope}` : "empty";
-    return el("fieldset", {},
-      el("legend", { text: label }),
-      el("label", { for: `key-${slot}`, text: "Paste a key line" }),
-      el("textarea", { id: `key-${slot}`, autocomplete: "off", autocapitalize: "off", spellcheck: "false" }),
-      el("p", { id: `seat-status-${slot}`, text: status }),
-      el("div", { class: "row" },
-        el("button", { type: "button", id: `take-${slot}`, text: "Take key", on: { click: () => take(slot) } }),
-        el("button", { type: "button", id: `use-${slot}`, class: s.active === slot ? "on" : "", text: `Sign as ${label}`, on: { click: () => use(slot) } }),
-        el("button", { type: "button", id: `forget-${slot}`, text: "Forget", on: { click: () => forget(slot) } })));
-  }));
+function pasteBox(slot) {
+  return el("textarea", { id: `key-${slot}`, autocomplete: "off", autocapitalize: "off", spellcheck: "false" });
+}
+
+function buildSeats() {
+  $("seats").replaceChildren(...SEATS.map(([slot, label]) => el("fieldset", {},
+    el("legend", { text: label }),
+    el("label", { for: `key-${slot}`, text: "Paste a key line" }),
+    pasteBox(slot),
+    el("p", { id: `seat-status-${slot}` }),
+    el("div", { class: "row" },
+      el("button", { type: "button", id: `take-${slot}`, text: "Take key", on: { click: () => take(slot) } }),
+      el("button", { type: "button", id: `use-${slot}`, text: `Sign as ${label}`, on: { click: () => use(slot) } }),
+      el("button", { type: "button", id: `forget-${slot}`, text: "Forget", on: { click: () => forget(slot) } })))));
+  for (const [slot] of SEATS) renderSeat(slot);
+  renderActive();
+}
+
+function renderSeat(slot) {
+  const seat = s.seats.get(slot);
+  $(`seat-status-${slot}`).textContent = seat.key ? `account ${short(seat.key.account)} · ${seat.key.scope}` : "empty";
+  $(`use-${slot}`).classList.toggle("on", s.active === slot);
+}
+
+function renderActive() {
   const seat = s.active && s.seats.get(s.active);
   $("active").textContent = seat && seat.key ? `Signing as ${seat.label} (account ${short(seat.key.account)}, ${seat.key.scope})` : "No seat chosen";
+  const readOnly = Boolean(seat && seat.key && seat.key.scope !== "trade");
+  for (const id of TRADE_ACTIONS) $(id).disabled = readOnly;
 }
 
 function take(slot) {
   const box = $(`key-${slot}`);
   const text = box.value;
-  box.value = "";
+  box.replaceWith(pasteBox(slot));
   let key;
   try {
     key = parseKey(text);
@@ -114,7 +127,8 @@ function take(slot) {
   s.seats.get(slot).key = key;
   if (s.active === null) s.active = slot;
   say(`${s.seats.get(slot).label} holds account ${short(key.account)}`);
-  renderSeats();
+  renderSeat(slot);
+  renderActive();
 }
 
 function use(slot) {
@@ -122,15 +136,19 @@ function use(slot) {
     say(`${s.seats.get(slot).label} has no key`);
     return;
   }
+  const was = s.active;
   s.active = slot;
   say("");
-  renderSeats();
+  if (was !== null && was !== slot) renderSeat(was);
+  renderSeat(slot);
+  renderActive();
 }
 
 function forget(slot) {
   s.seats.get(slot).key = null;
   if (s.active === slot) s.active = null;
-  renderSeats();
+  renderSeat(slot);
+  renderActive();
 }
 
 function renderOffset(sampled) {
@@ -182,13 +200,7 @@ async function attempt(key, method, target, body) {
   const signature = await sign(key.secret, generation, timestamp, nonce, method, target, body);
   const headers = { "fbx-key": key.id, "fbx-generation": generation, "fbx-timestamp": String(timestamp), "fbx-nonce": String(nonce), "fbx-signature": signature };
   if (body !== "") headers["content-type"] = "application/json";
-  let response;
-  try {
-    response = await fetch(target, { method, headers, body: body === "" ? undefined : body, cache: "no-store", credentials: "omit" });
-  } catch (e) {
-    log(method, target, "failed", String(e && e.message));
-    return { status: 0, answer: null };
-  }
+  const response = await fetch(target, { method, headers, body: body === "" ? undefined : body, cache: "no-store", credentials: "omit" });
   const answer = await readAnswer(response);
   log(method, target, response.status, answer);
   return { status: response.status, answer };
@@ -203,18 +215,25 @@ function signed(method, target, payload) {
   const key = seat.key;
   const body = payload === undefined ? "" : JSON.stringify(payload);
   return enqueue(async () => {
-    if (!s.market && !(await readMarkets())) {
-      say("markets did not answer, so there is no generation to sign for");
+    try {
+      if (!s.market && !(await readMarkets())) {
+        say("markets did not answer, so there is no generation to sign for");
+        return null;
+      }
+      let r = await attempt(key, method, target, body);
+      const code = r.answer && r.answer.code;
+      if (r.status === 401 && RETRY_CODES.has(code)) {
+        if (await readMarkets()) r = await attempt(key, method, target, body);
+      }
+      const last = r.answer && r.answer.code;
+      say(r.status === 401 && HINTS[last] ? HINTS[last] : `${method} ${target}: ${r.status}`);
+      return r;
+    } catch (e) {
+      const why = String(e && e.message);
+      log(method, target, "failed", why);
+      say(why);
       return null;
     }
-    let r = await attempt(key, method, target, body);
-    const code = r.answer && r.answer.code;
-    if (r.status === 401 && RETRY_CODES.has(code)) {
-      if (await readMarkets()) r = await attempt(key, method, target, body);
-    }
-    const last = r.answer && r.answer.code;
-    say(r.status === 401 && HINTS[last] ? HINTS[last] : `${method} ${target}: ${r.status}`);
-    return r;
   });
 }
 
@@ -257,5 +276,5 @@ $("place").addEventListener("click", guarded(place));
 $("cancel").addEventListener("click", guarded(() => signed("DELETE", orderTarget($("cancel-id").value.trim()))));
 $("history").addEventListener("click", guarded(() => history(historyTarget($("from-gen").value.trim(), $("from-seq").value.trim(), $("limit").value.trim()))));
 $("history-next").addEventListener("click", guarded(() => history(historyTarget(s.historyNext.gen, String(s.historyNext.seq), $("limit").value.trim()))));
-renderSeats();
+buildSeats();
 setInterval(tick, TICK_MS);
