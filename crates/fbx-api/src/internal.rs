@@ -60,14 +60,19 @@ pub fn custody_api(service: crate::http::ServiceHandle) -> Router {
             "/internal/v1/address_requests",
             axum::routing::get(address_requests),
         )
+        .route("/internal/v1/broadcast", axum::routing::post(broadcast))
         .route("/internal/v1/credit", axum::routing::post(credit))
         .route("/internal/v1/lease", axum::routing::post(lease))
         .route("/internal/v1/pending", axum::routing::post(pending))
+        .route("/internal/v1/prepared", axum::routing::post(prepared))
         .route("/internal/v1/removed", axum::routing::post(removed))
+        .route("/internal/v1/sent", axum::routing::post(sent))
         .route(
             "/internal/v1/verified_run",
             axum::routing::get(verified_run),
         )
+        .route("/internal/v1/watch", axum::routing::get(watch))
+        .route("/internal/v1/withdrawals", axum::routing::get(withdrawals))
         .with_state(service)
 }
 
@@ -221,6 +226,109 @@ async fn removed(
         .await
     {
         Ok(answer) => answered(answer.position, answer.first),
+        Err(error) => failed(&error),
+    }
+}
+
+async fn prepared(
+    State(service): State<crate::http::ServiceHandle>,
+    request: Result<axum::Json<crate::internal_protocol::Prepared>, JsonRejection>,
+) -> Reply {
+    let Ok(axum::Json(request)) = request else {
+        return malformed();
+    };
+    let event = fbx_journal::CustodyEvent::WithdrawalPrepared {
+        id: request.id.0,
+        attempt: request.attempt.0,
+        kind: request.kind.0,
+        change: request.change.0,
+        expiry: request.expiry.0,
+        network_fee: request.network_fee.0,
+        tx: request.tx.0,
+        txid: request.txid.0,
+    };
+    match service
+        .custody_prepared_answer(request.holder.0, request.token, event)
+        .await
+    {
+        Ok(answer) => answered(answer.position, answer.first),
+        Err(error) => failed(&error),
+    }
+}
+
+async fn broadcast(
+    State(service): State<crate::http::ServiceHandle>,
+    request: Result<axum::Json<crate::internal_protocol::Broadcast>, JsonRejection>,
+) -> Reply {
+    let Ok(axum::Json(request)) = request else {
+        return malformed();
+    };
+    match service
+        .custody_broadcast_answer(
+            request.holder.0,
+            request.token,
+            request.id.0,
+            request.attempt.0,
+            request.result.0,
+            request.reason.0,
+        )
+        .await
+    {
+        Ok(answer) => answered(answer.position, answer.first),
+        Err(error) => failed(&error),
+    }
+}
+
+async fn sent(
+    State(service): State<crate::http::ServiceHandle>,
+    request: Result<axum::Json<crate::internal_protocol::Sent>, JsonRejection>,
+) -> Reply {
+    let Ok(axum::Json(request)) = request else {
+        return malformed();
+    };
+    match service
+        .custody_sent_answer(
+            request.holder.0,
+            request.token,
+            request.id.0,
+            request.attempt.0,
+            request.txid.0,
+        )
+        .await
+    {
+        Ok(answer) => answered(answer.position, answer.first),
+        Err(error) => failed(&error),
+    }
+}
+
+async fn watch(
+    State(service): State<crate::http::ServiceHandle>,
+    query: Result<axum::extract::Query<crate::internal_protocol::RailQuery>, QueryRejection>,
+) -> Reply {
+    let Ok(axum::extract::Query(query)) = query else {
+        return malformed();
+    };
+    match service.watch(query.rail.0).await {
+        Ok(watch) => (
+            StatusCode::OK,
+            axum::Json(crate::internal_protocol::watch_answer(&watch)),
+        ),
+        Err(error) => failed(&error),
+    }
+}
+
+async fn withdrawals(
+    State(service): State<crate::http::ServiceHandle>,
+    query: Result<axum::extract::Query<crate::internal_protocol::RailQuery>, QueryRejection>,
+) -> Reply {
+    let Ok(axum::extract::Query(query)) = query else {
+        return malformed();
+    };
+    match service.withdrawals(query.rail.0).await {
+        Ok(listed) => (
+            StatusCode::OK,
+            axum::Json(crate::internal_protocol::withdrawals_answer(&listed)),
+        ),
         Err(error) => failed(&error),
     }
 }

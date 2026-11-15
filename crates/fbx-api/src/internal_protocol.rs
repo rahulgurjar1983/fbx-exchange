@@ -1202,6 +1202,177 @@ const fn quarantine_name(reason: fbx_journal::QuarantineReason) -> &'static str 
     }
 }
 
+const fn attempt_name(kind: AttemptKind) -> &'static str {
+    match kind {
+        AttemptKind::Send => "send",
+        AttemptKind::Bump => "bump",
+        AttemptKind::Cancel => "cancel",
+    }
+}
+
+const fn broadcast_name(result: BroadcastResult) -> &'static str {
+    match result {
+        BroadcastResult::Broadcast => "broadcast",
+        BroadcastResult::Refused => "refused",
+        BroadcastResult::Unknown => "unknown",
+    }
+}
+
+const fn state_name(state: fbx_server::WithdrawalState) -> &'static str {
+    match state {
+        fbx_server::WithdrawalState::Requested => "requested",
+        fbx_server::WithdrawalState::Cancelled => "cancelled",
+        fbx_server::WithdrawalState::Sending => "sending",
+        fbx_server::WithdrawalState::InFlight => "in_flight",
+        fbx_server::WithdrawalState::Completed => "completed",
+        fbx_server::WithdrawalState::Failed => "failed",
+    }
+}
+
+fn account_text(account: fbx_core::AccountId) -> String {
+    format!("{:032x}", account.get())
+}
+
+fn block_json(block: Block) -> Value {
+    serde_json::json!({
+        "hash": crate::signing::hex(&block.hash),
+        "height": block.height,
+    })
+}
+
+fn identity_json(identity: &Identity) -> Value {
+    serde_json::json!({
+        "amount": identity.amount.to_string(),
+        "k": identity.k,
+        "network": identity.network,
+        "to": identity.to,
+        "token": identity.token,
+        "txid": crate::signing::hex(&identity.txid),
+    })
+}
+
+fn disposition_json(view: &fbx_server::DispositionView) -> Value {
+    serde_json::json!({
+        "identity": identity_json(&view.identity),
+        "occurrence": view.occurrence,
+        "kind": DispositionAnswer::new(view).kind,
+        "block": block_json(view.block),
+        "live": view.live,
+        "credited_to": view.credited_to.map(account_text),
+    })
+}
+
+fn attempts_json(view: &fbx_server::WithdrawalView) -> Value {
+    Value::Array(
+        view.attempts
+            .iter()
+            .map(|attempt| {
+                serde_json::json!({
+                    "attempt": attempt.attempt,
+                    "kind": attempt_name(attempt.kind),
+                    "tx": crate::signing::hex(&attempt.tx),
+                    "txid": crate::signing::hex(&attempt.txid),
+                    "network_fee": attempt.network_fee.to_string(),
+                    "change": attempt.change,
+                    "expiry": attempt.expiry.map(time_text),
+                    "sent": attempt.sent,
+                    "broadcasts": attempt.broadcasts.iter().map(|(result, reason)| {
+                        serde_json::json!({
+                            "result": broadcast_name(*result),
+                            "reason": reason,
+                        })
+                    }).collect::<Vec<Value>>(),
+                })
+            })
+            .collect(),
+    )
+}
+
+fn outcomes_json(view: &fbx_server::WithdrawalView) -> Value {
+    Value::Array(
+        view.outcomes
+            .iter()
+            .map(|outcome| {
+                serde_json::json!({
+                    "paid_twice": outcome.paid_twice,
+                    "attempt": outcome.attempt,
+                    "occurrence": outcome.occurrence,
+                    "txid": crate::signing::hex(&outcome.txid),
+                    "block": block_json(outcome.block),
+                    "network_fee": outcome.network_fee.to_string(),
+                    "live": outcome.live,
+                })
+            })
+            .collect(),
+    )
+}
+
+fn failures_json(view: &fbx_server::WithdrawalView) -> Value {
+    Value::Array(
+        view.failures
+            .iter()
+            .map(|failure| {
+                serde_json::json!({
+                    "occurrence": failure.occurrence,
+                    "proof": failure.proof.iter().map(|attempt| {
+                        serde_json::json!({
+                            "attempt": attempt.attempt,
+                            "spenders": attempt.spenders.iter().map(|spender| {
+                                serde_json::json!({
+                                    "block": block_json(spender.block),
+                                    "txid": crate::signing::hex(&spender.txid),
+                                })
+                            }).collect::<Vec<Value>>(),
+                        })
+                    }).collect::<Vec<Value>>(),
+                    "network_fee": failure.network_fee.to_string(),
+                    "live": failure.live,
+                })
+            })
+            .collect(),
+    )
+}
+
+/// A watch read's answer: every disposition the rail saw, latest occurrence first by journal
+/// position, and every withdrawal on it (spec 1c section 5, `watch`).
+#[must_use]
+pub fn watch_answer(watch: &fbx_server::Watch) -> Value {
+    serde_json::json!({
+        "dispositions": watch.dispositions.iter().map(disposition_json).collect::<Vec<Value>>(),
+        "withdrawals": watch.withdrawals.iter().map(|view| {
+            serde_json::json!({
+                "id": view.id,
+                "state": state_name(view.state),
+                "attempts": attempts_json(view),
+                "outcomes": outcomes_json(view),
+                "failures": failures_json(view),
+            })
+        }).collect::<Vec<Value>>(),
+    })
+}
+
+/// A withdrawals read's answer: every withdrawal the state machine takes a new attempt of, with
+/// its terms and its journaled attempts (spec 1c section 5, `withdrawals`).
+#[must_use]
+pub fn withdrawals_answer(views: &[fbx_server::WithdrawalView]) -> Value {
+    serde_json::json!({
+        "withdrawals": views.iter().map(|view| {
+            serde_json::json!({
+                "id": view.id,
+                "account": account_text(view.account),
+                "to": view.to,
+                "amount": view.amount.to_string(),
+                "fee": view.fee.to_string(),
+                "state": state_name(view.state),
+                "may_prepare": view.may_prepare,
+                "attempts": attempts_json(view),
+                "outcomes": outcomes_json(view),
+                "failures": failures_json(view),
+            })
+        }).collect::<Vec<Value>>(),
+    })
+}
+
 /// A verified-run read's answer: the backup position the service holds and the trusted time it
 /// read it at.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

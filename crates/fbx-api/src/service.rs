@@ -3,7 +3,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fbx_core::Price;
-use fbx_journal::{Block, Identity, MAX_JSON_INT, Position, SkipReason, UtcMicros};
+use fbx_journal::{
+    Block, BroadcastResult, CustodyEvent, Identity, MAX_JSON_INT, Position, SkipReason, UtcMicros,
+};
 use fbx_server::{DispositionView, Handled, Request, Resume, Writer, WriterError, identity_json};
 
 use crate::clock::{Clock, ClockHealth};
@@ -534,6 +536,77 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
         let position = self
             .writer
             .removed(identity, occurrence, now)
+            .await
+            .map_err(|e| custody_failure(&e))?;
+        self.wrote();
+        Ok(position)
+    }
+
+    /// Checks a custody lease and writes a withdrawal preparation in one service turn.
+    ///
+    /// # Errors
+    /// Refuses a stale lease or a failed write.
+    pub async fn custody_prepared(
+        &mut self,
+        holder: u128,
+        token: i64,
+        event: CustodyEvent,
+    ) -> Result<Position, CustodyError> {
+        self.check_custody(holder, token)?;
+        let reading = self.read();
+        let (now, _) = self.stamp(&reading);
+        let position = self
+            .writer
+            .prepared(event, now)
+            .await
+            .map_err(|e| custody_failure(&e))?;
+        self.wrote();
+        Ok(position)
+    }
+
+    /// Checks a custody lease and writes one broadcast's result in one service turn.
+    ///
+    /// # Errors
+    /// Refuses a stale lease or a failed write.
+    pub async fn custody_broadcast(
+        &mut self,
+        holder: u128,
+        token: i64,
+        id: u64,
+        attempt: u64,
+        result: BroadcastResult,
+        reason: Option<String>,
+    ) -> Result<Position, CustodyError> {
+        self.check_custody(holder, token)?;
+        let reading = self.read();
+        let (now, _) = self.stamp(&reading);
+        let position = self
+            .writer
+            .broadcast(id, attempt, result, reason, now)
+            .await
+            .map_err(|e| custody_failure(&e))?;
+        self.wrote();
+        Ok(position)
+    }
+
+    /// Checks a custody lease and marks a prepared attempt in flight in one service turn.
+    ///
+    /// # Errors
+    /// Refuses a stale lease or a failed write.
+    pub async fn custody_sent(
+        &mut self,
+        holder: u128,
+        token: i64,
+        id: u64,
+        attempt: u64,
+        txid: [u8; 32],
+    ) -> Result<Position, CustodyError> {
+        self.check_custody(holder, token)?;
+        let reading = self.read();
+        let (now, _) = self.stamp(&reading);
+        let position = self
+            .writer
+            .sent(id, attempt, txid, now)
             .await
             .map_err(|e| custody_failure(&e))?;
         self.wrote();
