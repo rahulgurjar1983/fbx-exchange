@@ -22,8 +22,9 @@ use fbx_api::{
 use fbx_core::{AccountId, Price};
 use fbx_io::{JournalDb, SegmentStore, install};
 use fbx_journal::{
-    Body, Chain, Checkpoint, Custody, CustodyEvent, Generation, Limits, MarketLimits, OperatorKey,
-    OperatorSignature, Position, Record, RecordFormat, Segment, SegmentKey, Stop, UtcMicros, walk,
+    AttemptKind, Block, Body, BroadcastResult, Chain, Checkpoint, Custody, CustodyEvent,
+    Generation, Identity, Limits, MarketLimits, OperatorKey, OperatorSignature, Position, Record,
+    RecordFormat, Segment, SegmentKey, Stop, UtcMicros, walk,
 };
 use fbx_server::{Request, Writer};
 use fbx_test_db::Dropped;
@@ -9589,4 +9590,722 @@ async fn pending_display_excludes_live_dispositions_and_includes_removed_again()
     );
     assert_eq!(page["deposits"][0]["state"], "credited", "{page}");
     assert_eq!(page["deposits"][0]["block"]["height"], 401, "{page}");
+}
+
+fn hex32(byte: u8) -> String {
+    format!("{byte:02x}").repeat(32)
+}
+
+fn writer_identity(amount: u128, txid: u8, to: &str, token: Option<&str>) -> Identity {
+    Identity {
+        amount: amount.into(),
+        k: 0,
+        network: "bitcoin-regtest".to_owned(),
+        to: to.to_owned(),
+        token: token.map(str::to_owned),
+        txid: [txid; 32],
+    }
+}
+
+fn watch_identity(amount: &str, txid: u8, to: &str, token: Option<&str>) -> Value {
+    json!({
+        "amount": amount,
+        "k": 0,
+        "network": "bitcoin-regtest",
+        "to": to,
+        "token": token,
+        "txid": hex32(txid),
+    })
+}
+
+fn watch_block(hash: u8, height: u64) -> Value {
+    json!({"hash": hex32(hash), "height": height})
+}
+
+async fn withdrawal_writer(p: &Parts) -> (Writer, u64) {
+    let mut writer = custody_address_writer(p).await;
+    let rail = "BTC/bitcoin-regtest";
+    let address = "bcrt1qdepositaddressforaccountaaaaaaaaaa";
+    writer.request_address(A, rail).expect("ask");
+    writer
+        .address(A, rail, address.to_owned(), now_micros())
+        .await
+        .expect("address");
+    writer
+        .credit(
+            rail,
+            writer_identity(100_000_000, 1, address, None),
+            Block {
+                hash: [2; 32],
+                height: 1,
+            },
+            now_micros(),
+        )
+        .await
+        .expect("credit");
+    let id = writer
+        .request_withdrawal(
+            A,
+            rail,
+            "bcrt1qqypqxpq9qcrsszg2pvxq6rs0zqg3yyc5phstwt".to_owned(),
+            100_000,
+            1,
+            now_micros(),
+        )
+        .await
+        .expect("request")
+        .seq();
+    archive_all(&mut writer).await;
+    (writer, id)
+}
+
+fn prepared_call(holder: &str, token: i64, id: u64) -> Value {
+    json!({
+        "holder": holder,
+        "token": token,
+        "id": id,
+        "attempt": 1,
+        "kind": "send",
+        "tx": "aa",
+        "txid": hex32(4),
+        "network_fee": "1410",
+        "change": 1,
+        "expiry": time_text(now_micros()),
+    })
+}
+
+fn broadcast_call(
+    holder: &str,
+    token: i64,
+    id: u64,
+    attempt: u64,
+    result: &str,
+    reason: &Value,
+) -> Value {
+    json!({
+        "holder": holder,
+        "token": token,
+        "id": id,
+        "attempt": attempt,
+        "result": result,
+        "reason": reason,
+    })
+}
+
+fn sent_call(holder: &str, token: i64, id: u64) -> Value {
+    json!({
+        "holder": holder,
+        "token": token,
+        "id": id,
+        "attempt": 1,
+        "txid": hex32(4),
+    })
+}
+
+async fn watch_fixture_deposits(writer: &mut Writer, bound: &str) {
+    let rail = "BTC/bitcoin-regtest";
+    writer.request_address(A, rail).expect("ask");
+    writer
+        .address(A, rail, bound.to_owned(), now_micros())
+        .await
+        .expect("address");
+    writer
+        .credit(
+            rail,
+            writer_identity(100_000_000, 1, bound, None),
+            Block {
+                hash: [2; 32],
+                height: 1,
+            },
+            now_micros(),
+        )
+        .await
+        .expect("credit");
+    let disputed = writer_identity(10_000, 2, bound, None);
+    writer
+        .credit(
+            rail,
+            disputed.clone(),
+            Block {
+                hash: [3; 32],
+                height: 2,
+            },
+            now_micros(),
+        )
+        .await
+        .expect("credit disputed");
+    writer
+        .removed(disputed, 1, now_micros())
+        .await
+        .expect("removed");
+    writer
+        .credit(
+            rail,
+            writer_identity(70_000, 6, "bcrt1qunassignedaddressfornobodyaaaaaaaa", None),
+            Block {
+                hash: [4; 32],
+                height: 2,
+            },
+            now_micros(),
+        )
+        .await
+        .expect("suspense");
+}
+
+async fn watch_fixture_other_deposits(writer: &mut Writer, bound: &str, house: &str) {
+    let rail = "BTC/bitcoin-regtest";
+    writer
+        .house_address(rail, house.to_owned(), now_micros())
+        .await
+        .expect("house address");
+    writer
+        .credit(
+            rail,
+            writer_identity(2_000_000, 7, house, None),
+            Block {
+                hash: [5; 32],
+                height: 2,
+            },
+            now_micros(),
+        )
+        .await
+        .expect("house funded");
+    writer
+        .credit(
+            rail,
+            writer_identity(2_100_000_000_000_001, 8, bound, None),
+            Block {
+                hash: [6; 32],
+                height: 3,
+            },
+            now_micros(),
+        )
+        .await
+        .expect("quarantined");
+    writer
+        .credit(
+            rail,
+            writer_identity(
+                5_000_000,
+                9,
+                bound,
+                Some("0x5FbDB2315678afecb367f032d93F642f64180aa3"),
+            ),
+            Block {
+                hash: [7; 32],
+                height: 3,
+            },
+            now_micros(),
+        )
+        .await
+        .expect("foreign");
+}
+
+async fn watch_fixture_withdrawals(writer: &mut Writer, to: &str) -> (u64, u64, UtcMicros) {
+    let rail = "BTC/bitcoin-regtest";
+    let expiry = now_micros();
+    let id = writer
+        .request_withdrawal(A, rail, to.to_owned(), 50_000, 1, now_micros())
+        .await
+        .expect("withdrawal")
+        .seq();
+    writer
+        .prepared(
+            CustodyEvent::WithdrawalPrepared {
+                id,
+                attempt: 1,
+                kind: AttemptKind::Send,
+                change: Some(1),
+                expiry: Some(expiry),
+                network_fee: 1_410,
+                tx: vec![0xaa],
+                txid: [4; 32],
+            },
+            now_micros(),
+        )
+        .await
+        .expect("prepared");
+    writer
+        .broadcast(id, 1, BroadcastResult::Broadcast, None, now_micros())
+        .await
+        .expect("broadcast");
+    writer
+        .sent(id, 1, [4; 32], now_micros())
+        .await
+        .expect("sent");
+    let cancelled = writer
+        .request_withdrawal(A, rail, to.to_owned(), 10_000, 2, now_micros())
+        .await
+        .expect("second withdrawal")
+        .seq();
+    writer
+        .cancel_withdrawal(A, cancelled, now_micros())
+        .await
+        .expect("cancel");
+    archive_all(writer).await;
+    (id, cancelled, expiry)
+}
+
+fn watch_attempt(expiry: UtcMicros) -> Value {
+    json!({
+        "attempt": 1,
+        "kind": "send",
+        "tx": "aa",
+        "txid": hex32(4),
+        "network_fee": "1410",
+        "change": 1,
+        "expiry": time_text(expiry),
+        "sent": true,
+        "broadcasts": [{"result": "broadcast", "reason": null}],
+    })
+}
+
+fn expected_disposition(identity: &Value, kind: &str, block: &Value, live: bool) -> Value {
+    json!({
+        "identity": identity,
+        "occurrence": 1,
+        "kind": kind,
+        "block": block,
+        "live": live,
+        "credited_to": null,
+    })
+}
+
+fn expected_dispositions(bound: &str, house: &str) -> Value {
+    json!([
+        expected_disposition(
+            &watch_identity("100000000", 1, bound, None),
+            "credited",
+            &watch_block(2, 1),
+            true,
+        ),
+        expected_disposition(
+            &watch_identity("10000", 2, bound, None),
+            "credited",
+            &watch_block(3, 2),
+            false,
+        ),
+        expected_disposition(
+            &watch_identity("70000", 6, "bcrt1qunassignedaddressfornobodyaaaaaaaa", None),
+            "suspense",
+            &watch_block(4, 2),
+            true,
+        ),
+        expected_disposition(
+            &watch_identity("2000000", 7, house, None),
+            "house_funded",
+            &watch_block(5, 2),
+            true,
+        ),
+        expected_disposition(
+            &watch_identity("2100000000000001", 8, bound, None),
+            "quarantined",
+            &watch_block(6, 3),
+            true,
+        ),
+        expected_disposition(
+            &watch_identity(
+                "5000000",
+                9,
+                bound,
+                Some("0x5FbDB2315678afecb367f032d93F642f64180aa3")
+            ),
+            "foreign",
+            &watch_block(7, 3),
+            true,
+        ),
+    ])
+}
+
+fn expected_watch_body(
+    bound: &str,
+    house: &str,
+    id: u64,
+    cancelled: u64,
+    attempt: &Value,
+) -> Value {
+    json!({
+        "dispositions": expected_dispositions(bound, house),
+        "withdrawals": [
+            {"id": id, "state": "in_flight", "attempts": [attempt.clone()], "outcomes": [], "failures": []},
+            {"id": cancelled, "state": "cancelled", "attempts": [], "outcomes": [], "failures": []},
+        ],
+    })
+}
+
+fn expected_listed_body(to: &str, id: u64, attempt: &Value) -> Value {
+    json!({
+        "withdrawals": [{
+            "id": id,
+            "account": format!("{:032x}", A.get()),
+            "to": to,
+            "amount": "50000",
+            "fee": "0",
+            "state": "in_flight",
+            "may_prepare": true,
+            "attempts": [attempt],
+            "outcomes": [],
+            "failures": [],
+        }],
+    })
+}
+
+async fn assert_first_write(s: &Server, answer: &Value) {
+    assert_eq!(answer["first"], true, "{answer}");
+    assert_eq!(
+        answer["position"]["generation"].as_str(),
+        Some(s.generation.as_str()),
+        "{answer}"
+    );
+    assert_eq!(
+        answer["position"]["seq"],
+        json!(s.app.journal_head().await.expect("head").seq()),
+        "{answer}"
+    );
+    assert_eq!(
+        answer.as_object().map(serde_json::Map::len),
+        Some(2),
+        "the write answer is position and first alone: {answer}"
+    );
+    assert_eq!(
+        answer["position"].as_object().map(serde_json::Map::len),
+        Some(2),
+        "{answer}"
+    );
+}
+
+async fn recorded_broadcasts(db: &Client, id: u64) -> Vec<(String, Option<String>)> {
+    let rows = db
+        .query(
+            "SELECT (line::jsonb -> 'body' ->> 'result')::text, \
+             (line::jsonb -> 'body' ->> 'reason')::text FROM journal \
+             WHERE kind = 'withdrawal_broadcast' \
+             AND ((line::jsonb -> 'body' ->> 'id'))::bigint = $1 ORDER BY seq",
+            &[&i64::try_from(id).expect("id")],
+        )
+        .await
+        .expect("broadcast records");
+    rows.iter().map(|row| (row.get(0), row.get(1))).collect()
+}
+
+async fn broadcast_count(db: &Client, id: u64) -> i64 {
+    db.query_one(
+        "SELECT count(*) FROM journal WHERE kind = 'withdrawal_broadcast' \
+         AND ((line::jsonb -> 'body' ->> 'id'))::bigint = $1",
+        &[&i64::try_from(id).expect("id")],
+    )
+    .await
+    .expect("count")
+    .get(0)
+}
+
+#[tokio::test]
+async fn withdrawals_and_watch_expose_the_writer_views() {
+    let p = parts().await;
+    let mut writer = custody_address_writer(&p).await;
+    let bound = "bcrt1qdepositaddressforaccountaaaaaaaaaa";
+    let house = "bcrt1qhouseaddressforoperatoraaaaaaaaaaaa";
+    watch_fixture_deposits(&mut writer, bound).await;
+    watch_fixture_other_deposits(&mut writer, bound, house).await;
+    let to = "bcrt1qqypqxpq9qcrsszg2pvxq6rs0zqg3yyc5phstwt";
+    let (id, cancelled, expiry) = watch_fixture_withdrawals(&mut writer, to).await;
+    let s = Box::pin(serve_writer(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        config(),
+        writer,
+    ))
+    .await;
+    tokio::time::sleep(fbx_budget::TICK * 2).await;
+    let custody = || fbx_api::internal::custody_api(s.app.service_handle());
+    let attempt = watch_attempt(expiry);
+    let watch_body = expected_watch_body(bound, house, id, cancelled, &attempt);
+    let listed_body = expected_listed_body(to, id, &attempt);
+    let head = s.app.journal_head().await.expect("head");
+    let (status, watch) = get_json(custody(), "/internal/v1/watch?rail=BTC/bitcoin-regtest").await;
+    assert_eq!(status, 200, "{watch}");
+    assert_eq!(watch, watch_body);
+    let (status, listed) = get_json(
+        custody(),
+        "/internal/v1/withdrawals?rail=BTC/bitcoin-regtest",
+    )
+    .await;
+    assert_eq!(status, 200, "{listed}");
+    assert_eq!(listed, listed_body);
+    for (target, label) in [
+        ("/internal/v1/watch", "a watch without its rail"),
+        (
+            "/internal/v1/watch?rail=BTC/bitcoin-regtest&extra=1",
+            "a watch with another field",
+        ),
+        (
+            "/internal/v1/withdrawals?rail=DOGE/mainnet",
+            "a withdrawals read off the format's rails",
+        ),
+    ] {
+        let (status, answer) = get_json(custody(), target).await;
+        assert_eq!(
+            (status, answer["code"].as_str()),
+            (400, Some("malformed")),
+            "{label}: {answer}"
+        );
+    }
+    assert_eq!(
+        s.app.journal_head().await.expect("head"),
+        head,
+        "reads write nothing"
+    );
+}
+
+#[tokio::test]
+async fn prepared_and_sent_repeat_their_first_positions() {
+    let p = parts().await;
+    let (writer, id) = withdrawal_writer(&p).await;
+    let s = Box::pin(serve_writer(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        config(),
+        writer,
+    ))
+    .await;
+    tokio::time::sleep(fbx_budget::TICK * 2).await;
+    let custody = || fbx_api::internal::custody_api(s.app.service_handle());
+    let (holder, token) = leased_holder(&s).await;
+    let prepared = prepared_call(holder, token, id);
+    let (status, first) = post_json(custody(), "/internal/v1/prepared", prepared.clone()).await;
+    assert_eq!(status, 200, "{first}");
+    assert_first_write(&s, &first).await;
+    let written = s.app.journal_head().await.expect("head");
+    let (status, repeat) = post_json(custody(), "/internal/v1/prepared", prepared).await;
+    assert_eq!(status, 200, "{repeat}");
+    assert_eq!(
+        repeat,
+        json!({"position": first["position"].clone(), "first": false}),
+        "{repeat}"
+    );
+    assert_eq!(
+        s.app.journal_head().await.expect("head"),
+        written,
+        "a prepared repeat writes nothing"
+    );
+    let sent = sent_call(holder, token, id);
+    let (status, first_sent) = post_json(custody(), "/internal/v1/sent", sent.clone()).await;
+    assert_eq!(status, 200, "{first_sent}");
+    assert_first_write(&s, &first_sent).await;
+    let written = s.app.journal_head().await.expect("head");
+    let (status, repeat) = post_json(custody(), "/internal/v1/sent", sent.clone()).await;
+    assert_eq!(status, 200, "{repeat}");
+    assert_eq!(
+        repeat,
+        json!({"position": first_sent["position"].clone(), "first": false}),
+        "{repeat}"
+    );
+    assert_eq!(
+        s.app.journal_head().await.expect("head"),
+        written,
+        "a sent repeat writes nothing"
+    );
+    let mut extra = prepared_call(holder, token, id);
+    extra["tx"] = json!("bb");
+    extra["txid"] = json!(hex32(5));
+    extra["extra"] = json!(1);
+    let (status, malformed) = post_json(custody(), "/internal/v1/prepared", extra).await;
+    assert_eq!(
+        (status, malformed["code"].as_str()),
+        (400, Some("malformed")),
+        "{malformed}"
+    );
+    let mut missing = sent;
+    missing.as_object_mut().expect("object").remove("txid");
+    let (status, malformed) = post_json(custody(), "/internal/v1/sent", missing).await;
+    assert_eq!(
+        (status, malformed["code"].as_str()),
+        (400, Some("malformed")),
+        "{malformed}"
+    );
+    assert_eq!(
+        s.app.journal_head().await.expect("head"),
+        written,
+        "malformed calls write nothing"
+    );
+}
+
+#[tokio::test]
+async fn each_broadcast_writes_a_record_and_reports_first() {
+    let p = parts().await;
+    let (writer, id) = withdrawal_writer(&p).await;
+    let s = Box::pin(serve_writer(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        config(),
+        writer,
+    ))
+    .await;
+    tokio::time::sleep(fbx_budget::TICK * 2).await;
+    let custody = || fbx_api::internal::custody_api(s.app.service_handle());
+    let (holder, token) = leased_holder(&s).await;
+    let (status, prepared) = post_json(
+        custody(),
+        "/internal/v1/prepared",
+        prepared_call(holder, token, id),
+    )
+    .await;
+    assert_eq!(status, 200, "{prepared}");
+    let db = connect(&s.parts.journal_admin).await;
+    let mut head = s.app.journal_head().await.expect("head");
+    for (result, reason) in [
+        ("broadcast", Value::Null),
+        ("broadcast", Value::Null),
+        ("unknown", Value::Null),
+        ("refused", json!("mempool full")),
+    ] {
+        let (status, answer) = post_json(
+            custody(),
+            "/internal/v1/broadcast",
+            broadcast_call(holder, token, id, 1, result, &reason),
+        )
+        .await;
+        assert_eq!(status, 200, "{result}: {answer}");
+        assert_eq!(
+            answer["first"], true,
+            "every broadcast is a first: {answer}"
+        );
+        let seq = answer["position"]["seq"].as_u64().expect("seq");
+        assert!(seq > head.seq(), "each broadcast writes a record: {answer}");
+        let after = s.app.journal_head().await.expect("head");
+        assert_eq!(seq, after.seq(), "the answer is the head it left: {answer}");
+        head = after;
+    }
+    assert_eq!(
+        recorded_broadcasts(&db, id).await,
+        vec![
+            ("broadcast".to_owned(), None),
+            ("broadcast".to_owned(), None),
+            ("unknown".to_owned(), None),
+            ("refused".to_owned(), Some("mempool full".to_owned())),
+        ],
+        "one record per broadcast, in order"
+    );
+    assert_eq!(broadcast_count(&db, id).await, 4);
+    let (status, refused) = post_json(
+        custody(),
+        "/internal/v1/broadcast",
+        broadcast_call(holder, token, id, 2, "broadcast", &Value::Null),
+    )
+    .await;
+    assert_eq!(
+        (status, refused["code"].as_str()),
+        (409, Some("refused")),
+        "{refused}"
+    );
+    assert_eq!(
+        s.app.journal_head().await.expect("head"),
+        head,
+        "a refused broadcast writes nothing"
+    );
+    let mut extra = broadcast_call(holder, token, id, 1, "broadcast", &Value::Null);
+    extra["extra"] = json!(1);
+    let (status, malformed) = post_json(custody(), "/internal/v1/broadcast", extra).await;
+    assert_eq!(
+        (status, malformed["code"].as_str()),
+        (400, Some("malformed")),
+        "{malformed}"
+    );
+    assert_eq!(s.app.journal_head().await.expect("head"), head);
+}
+
+#[tokio::test]
+async fn withdrawal_writes_are_fenced_and_archive_gated() {
+    let p = parts().await;
+    let (writer, id) = withdrawal_writer(&p).await;
+    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+    let s = Box::pin(serve_writer_with_service(
+        p,
+        Arc::clone(&clock),
+        config(),
+        writer,
+        BackupSource::None,
+        ServiceConfig {
+            seal_interval: Duration::from_hours(1),
+            custody_lease: Duration::from_secs(2),
+        },
+    ))
+    .await;
+    tokio::time::sleep(fbx_budget::TICK * 2).await;
+    let custody = || fbx_api::internal::custody_api(s.app.service_handle());
+    let holder = "00000000000000000000000000000001";
+    let (status, granted) =
+        post_json(custody(), "/internal/v1/lease", json!({"holder": holder})).await;
+    assert_eq!(status, 200, "{granted}");
+    let token = granted["token"].as_i64().expect("token");
+    let prepared = prepared_call(holder, token, id);
+    let broadcast = broadcast_call(holder, token, id, 1, "broadcast", &Value::Null);
+    let sent = sent_call(holder, token, id);
+    let unheld = token.checked_add(1).expect("token");
+    let head = s.app.journal_head().await.expect("head");
+    for (route, body) in [
+        ("prepared", &prepared),
+        ("broadcast", &broadcast),
+        ("sent", &sent),
+    ] {
+        let mut stale = body.clone();
+        stale["token"] = json!(unheld);
+        let (status, answer) = post_json(custody(), &format!("/internal/v1/{route}"), stale).await;
+        assert_eq!(
+            (status, answer["code"].as_str()),
+            (409, Some("lease")),
+            "{route} without the lease: {answer}"
+        );
+    }
+    assert_eq!(
+        s.app.journal_head().await.expect("head"),
+        head,
+        "an unheld lease writes nothing"
+    );
+    let mut extra = prepared.clone();
+    extra["extra"] = json!(1);
+    let (status, malformed) = post_json(custody(), "/internal/v1/prepared", extra).await;
+    assert_eq!(
+        (status, malformed["code"].as_str()),
+        (400, Some("malformed")),
+        "{malformed}"
+    );
+    assert_eq!(s.app.journal_head().await.expect("head"), head);
+    s.parts.cut.cut();
+    let before_write = s.app.journal_head().await.expect("head");
+    let write = tokio::spawn({
+        let service = s.app.service_handle();
+        let body = prepared.clone();
+        async move {
+            post_json(
+                fbx_api::internal::custody_api(service),
+                "/internal/v1/prepared",
+                body,
+            )
+            .await
+        }
+    });
+    until("the prepared attempt is written", || async {
+        (s.app.journal_head().await.ok()?.seq() > before_write.seq()).then_some((200, Value::Null))
+    })
+    .await;
+    assert!(!write.is_finished(), "the answer waited for the archive");
+    s.parts.cut.mend();
+    clock.advance(fbx_budget::ARCHIVE_EVERY);
+    let (status, first) = write.await.expect("task");
+    assert_eq!(status, 200, "{first}");
+    assert_first_write(&s, &first).await;
+    clock.advance(Duration::from_secs(2));
+    let head = s.app.journal_head().await.expect("head");
+    let (status, expired) = post_json(custody(), "/internal/v1/sent", sent).await;
+    assert_eq!(
+        (status, expired["code"].as_str()),
+        (409, Some("lease")),
+        "{expired}"
+    );
+    assert_eq!(
+        s.app.journal_head().await.expect("head"),
+        head,
+        "an expired pair writes nothing"
+    );
 }
