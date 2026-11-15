@@ -1901,6 +1901,16 @@ impl Ledgers {
             .map(|o| o.occurrence))
     }
 
+    /// The live failure's occurrence of the withdrawal, if it has one.
+    pub(crate) fn failure_occurrence(&self, id: u64) -> Result<Option<u64>, WriterError> {
+        Ok(self
+            .withdrawal(id)?
+            .failures
+            .iter()
+            .find(|f| f.ended.is_none())
+            .map(|f| f.occurrence))
+    }
+
     /// How many records the journaled reopening of (attempt, occurrence) wrote, if any.
     pub(crate) fn reopened_records(&self, id: u64, attempt: u64, occurrence: u64) -> Option<u64> {
         self.withdrawals
@@ -2535,6 +2545,23 @@ impl Ledgers {
             )?,
             of(&self.outflow).saturating_neg(),
         )
+    }
+
+    /// Every feed's newest cursor on the rail, as the `cursors` read answers them.
+    pub(crate) fn cursors(&self, rail: &str) -> Vec<(Feed, Block)> {
+        self.cursors
+            .iter()
+            .filter(|((on, _), (_, _))| on.as_str() == rail)
+            .map(|((_, feed), (position, _))| (*feed, *position))
+            .collect()
+    }
+
+    /// The difference the asset's latest reconciliation recorded, if it named `cut`.
+    pub(crate) fn reconciliation_difference(&self, asset: Asset, cut: Position) -> Option<i128> {
+        self.reconciled
+            .get(&asset)
+            .filter(|r| r.cut == cut)
+            .map(|r| r.difference)
     }
 
     /// Allocates the asset's cut at the head `at` and keeps it as the outstanding pair, replacing

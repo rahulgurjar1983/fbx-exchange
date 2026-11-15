@@ -1029,8 +1029,8 @@ pub struct Cursor {
     pub rail: Rail,
     /// The feed the cursor follows.
     pub feed: FeedName,
-    /// The newest journaled position of the feed.
-    pub position: PositionText,
+    /// The newest block the feed saw.
+    pub position: BlockText,
 }
 
 /// A fenced custody cut.
@@ -1200,6 +1200,13 @@ pub struct RecordsAnswer {
     pub records: u64,
 }
 
+/// A reconciliation's answer: holdings + outs - ins - owed at the cut.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DifferenceAnswer {
+    /// The difference the reconciliation recorded, negative for a shortage.
+    pub difference: i128,
+}
+
 const fn suspense_name(reason: fbx_journal::SuspenseReason) -> &'static str {
     match reason {
         fbx_journal::SuspenseReason::BelowMinimum => "below_minimum",
@@ -1252,6 +1259,39 @@ fn block_json(block: Block) -> Value {
         "hash": crate::signing::hex(&block.hash),
         "height": block.height,
     })
+}
+
+/// A cut's answer: W, the head the pair was allocated at, and what the journal owed there. The
+/// call writes no record, so there is no position and no first flag (spec 1c section 5, `cut`).
+#[must_use]
+pub fn cut_answer(cut: &fbx_server::Cut) -> Value {
+    serde_json::json!({
+        "cut": {
+            "generation": format!("{:032x}", cut.at.generation().get()),
+            "seq": cut.at.seq(),
+        },
+        "owed": cut.owed.to_string(),
+    })
+}
+
+/// A cursors read's answer: the newest journaled block of each feed on the rail (spec 1c section
+/// 5, `cursors`).
+#[must_use]
+pub fn cursors_answer(cursors: &[(Feed, Block)]) -> Value {
+    serde_json::json!({
+        "cursors": cursors.iter().map(|(feed, position)| {
+            serde_json::json!({
+                "feed": feed_name(*feed),
+                "position": block_json(*position),
+            })
+        }).collect::<Vec<Value>>(),
+    })
+}
+
+const fn feed_name(feed: Feed) -> &'static str {
+    match feed {
+        Feed::Deposits => "deposits",
+    }
 }
 
 fn identity_json(identity: &Identity) -> Value {

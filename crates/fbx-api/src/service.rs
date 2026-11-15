@@ -733,6 +733,129 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
         Ok(position)
     }
 
+    /// Checks a custody lease and writes a failure in one service turn, answering its live
+    /// occurrence.
+    ///
+    /// # Errors
+    /// Refuses a stale lease or a failed write.
+    pub async fn custody_failed(
+        &mut self,
+        holder: u128,
+        token: i64,
+        id: u64,
+        proof: Vec<fbx_journal::ProofAttempt>,
+        network_fee: u128,
+    ) -> Result<(Position, u64), CustodyError> {
+        self.check_custody(holder, token)?;
+        let reading = self.read();
+        let (now, _) = self.stamp(&reading);
+        let position = self
+            .writer
+            .failed(id, proof, network_fee, now)
+            .await
+            .map_err(|e| custody_failure(&e))?;
+        self.wrote();
+        let occurrence = self
+            .writer
+            .failure_occurrence(id)
+            .map_err(|e| custody_failure(&e))?
+            .ok_or_else(|| CustodyError::Failed("a failure without its live record".to_owned()))?;
+        Ok((position, occurrence))
+    }
+
+    /// Checks a custody lease and writes a failure's reversal in one service turn.
+    ///
+    /// # Errors
+    /// Refuses a stale lease or a failed write.
+    pub async fn custody_failure_reversed(
+        &mut self,
+        holder: u128,
+        token: i64,
+        id: u64,
+        occurrence: u64,
+    ) -> Result<Position, CustodyError> {
+        self.check_custody(holder, token)?;
+        let reading = self.read();
+        let (now, _) = self.stamp(&reading);
+        let position = self
+            .writer
+            .failure_reversed(id, occurrence, now)
+            .await
+            .map_err(|e| custody_failure(&e))?;
+        self.wrote();
+        Ok(position)
+    }
+
+    /// Checks a custody lease and writes a cursor in one service turn.
+    ///
+    /// # Errors
+    /// Refuses a stale lease or a failed write.
+    pub async fn custody_cursor(
+        &mut self,
+        holder: u128,
+        token: i64,
+        rail: &str,
+        feed: fbx_journal::Feed,
+        position: Block,
+    ) -> Result<Position, CustodyError> {
+        self.check_custody(holder, token)?;
+        let reading = self.read();
+        let (now, _) = self.stamp(&reading);
+        let position = self
+            .writer
+            .cursor(rail, feed, position, now)
+            .await
+            .map_err(|e| custody_failure(&e))?;
+        self.wrote();
+        Ok(position)
+    }
+
+    /// Checks a custody lease and allocates the asset's cut in one service turn. The call writes
+    /// no record.
+    ///
+    /// # Errors
+    /// Refuses a stale lease or a failed writer.
+    pub fn custody_cut(
+        &mut self,
+        holder: u128,
+        token: i64,
+        asset: fbx_journal::Asset,
+    ) -> Result<fbx_server::Cut, CustodyError> {
+        self.check_custody(holder, token)?;
+        self.writer.cut(asset).map_err(|e| custody_failure(&e))
+    }
+
+    /// Checks a custody lease and writes a reconciliation in one service turn, answering its
+    /// recorded difference.
+    ///
+    /// # Errors
+    /// Refuses a stale lease or a failed write.
+    pub async fn custody_reconcile(
+        &mut self,
+        holder: u128,
+        token: i64,
+        asset: fbx_journal::Asset,
+        cut: Position,
+        reading: fbx_server::ChainReading,
+    ) -> Result<(Position, i128), CustodyError> {
+        self.check_custody(holder, token)?;
+        let live = self.read();
+        let (now, _) = self.stamp(&live);
+        let position = self
+            .writer
+            .reconcile(asset, cut, reading, now)
+            .await
+            .map_err(|e| custody_failure(&e))?;
+        self.wrote();
+        let difference = self
+            .writer
+            .reconciliation_difference(asset, cut)
+            .ok_or_else(|| {
+                CustodyError::Failed("a reconciliation without its difference".to_owned())
+            })?;
+        Ok((position, difference))
+    }
+
     /// Writes an operator's house address in one service turn.
     ///
     /// # Errors

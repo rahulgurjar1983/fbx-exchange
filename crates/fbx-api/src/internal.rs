@@ -65,6 +65,20 @@ fn records_answered(position: fbx_journal::Position, first: bool, records: u64) 
     )
 }
 
+fn difference_answered(position: fbx_journal::Position, first: bool, difference: i128) -> Reply {
+    (
+        StatusCode::OK,
+        axum::Json(json!({
+            "position": {
+                "generation": format!("{:032x}", position.generation().get()),
+                "seq": position.seq(),
+            },
+            "first": first,
+            "difference": difference.to_string(),
+        })),
+    )
+}
+
 /// The custody listener's routes.
 pub fn custody<S: Clone + Send + Sync + 'static>(service: S) -> Router {
     Router::<S>::new().with_state(service)
@@ -91,6 +105,14 @@ pub fn custody_api(service: crate::http::ServiceHandle) -> Router {
         .route("/internal/v1/broadcast", axum::routing::post(broadcast))
         .route("/internal/v1/completed", axum::routing::post(completed))
         .route("/internal/v1/credit", axum::routing::post(credit))
+        .route("/internal/v1/cursor", axum::routing::post(cursor))
+        .route("/internal/v1/cursors", axum::routing::get(cursors))
+        .route("/internal/v1/cut", axum::routing::post(cut))
+        .route("/internal/v1/failed", axum::routing::post(failed_write))
+        .route(
+            "/internal/v1/failure_reversed",
+            axum::routing::post(failure_reversed),
+        )
         .route("/internal/v1/lease", axum::routing::post(lease))
         .route("/internal/v1/paid_twice", axum::routing::post(paid_twice))
         .route(
@@ -99,6 +121,7 @@ pub fn custody_api(service: crate::http::ServiceHandle) -> Router {
         )
         .route("/internal/v1/pending", axum::routing::post(pending))
         .route("/internal/v1/prepared", axum::routing::post(prepared))
+        .route("/internal/v1/reconcile", axum::routing::post(reconcile))
         .route("/internal/v1/removed", axum::routing::post(removed))
         .route("/internal/v1/reopened", axum::routing::post(reopened))
         .route("/internal/v1/sent", axum::routing::post(sent))
@@ -202,6 +225,158 @@ async fn credit(
         .await
     {
         Ok(answer) => credit_answered(answer.position, answer.first, &answer.extras),
+        Err(error) => failed(&error),
+    }
+}
+
+async fn failed_write(
+    State(service): State<crate::http::ServiceHandle>,
+    request: Result<axum::Json<crate::internal_protocol::Failed>, JsonRejection>,
+) -> Reply {
+    let Ok(axum::Json(request)) = request else {
+        return malformed();
+    };
+    match service
+        .custody_failed_answer(
+            request.holder.0,
+            request.token,
+            request.id.0,
+            request.proof.0,
+            request.network_fee.0,
+        )
+        .await
+    {
+        Ok(answer) => occurrence_answered(answer.position, answer.first, answer.extras.occurrence),
+        Err(error) => failed(&error),
+    }
+}
+
+async fn failure_reversed(
+    State(service): State<crate::http::ServiceHandle>,
+    request: Result<axum::Json<crate::internal_protocol::FailureReversed>, JsonRejection>,
+) -> Reply {
+    let Ok(axum::Json(request)) = request else {
+        return malformed();
+    };
+    match service
+        .custody_failure_reversed_answer(
+            request.holder.0,
+            request.token,
+            request.id.0,
+            request.occurrence.0,
+        )
+        .await
+    {
+        Ok(answer) => answered(answer.position, answer.first),
+        Err(error) => failed(&error),
+    }
+}
+
+async fn cursor(
+    State(service): State<crate::http::ServiceHandle>,
+    request: Result<axum::Json<crate::internal_protocol::Cursor>, JsonRejection>,
+) -> Reply {
+    let Ok(axum::Json(request)) = request else {
+        return malformed();
+    };
+    match service
+        .custody_cursor_answer(
+            request.holder.0,
+            request.token,
+            request.rail.0,
+            request.feed.0,
+            request.position.0,
+        )
+        .await
+    {
+        Ok(answer) => answered(answer.position, answer.first),
+        Err(error) => failed(&error),
+    }
+}
+
+async fn cursors(
+    State(service): State<crate::http::ServiceHandle>,
+    query: Result<axum::extract::Query<crate::internal_protocol::RailQuery>, QueryRejection>,
+) -> Reply {
+    let Ok(axum::extract::Query(query)) = query else {
+        return malformed();
+    };
+    match service.cursors(query.rail.0).await {
+        Ok(listed) => (
+            StatusCode::OK,
+            axum::Json(crate::internal_protocol::cursors_answer(&listed)),
+        ),
+        Err(error) => failed(&error),
+    }
+}
+
+async fn cut(
+    State(service): State<crate::http::ServiceHandle>,
+    request: Result<axum::Json<crate::internal_protocol::Cut>, JsonRejection>,
+) -> Reply {
+    let Ok(axum::Json(request)) = request else {
+        return malformed();
+    };
+    match service
+        .custody_cut_answer(request.holder.0, request.token, request.asset.0)
+        .await
+    {
+        Ok(cut) => (
+            StatusCode::OK,
+            axum::Json(crate::internal_protocol::cut_answer(&cut)),
+        ),
+        Err(error) => failed(&error),
+    }
+}
+
+async fn reconcile(
+    State(service): State<crate::http::ServiceHandle>,
+    request: Result<axum::Json<crate::internal_protocol::Reconcile>, JsonRejection>,
+) -> Reply {
+    let Ok(axum::Json(request)) = request else {
+        return malformed();
+    };
+    let reading = fbx_server::ChainReading {
+        heights: request
+            .heights
+            .into_iter()
+            .map(|height| fbx_journal::RailHeight {
+                block: height.block.0,
+                rail: height.rail.0,
+            })
+            .collect(),
+        holdings: request.holdings.0,
+        final_unjournaled_in: request
+            .final_unjournaled_in
+            .into_iter()
+            .map(|identity| identity.0)
+            .collect(),
+        final_unjournaled_out: request
+            .final_unjournaled_out
+            .into_iter()
+            .map(|out| fbx_journal::FinalOut {
+                amount: out.amount.0,
+                attempt: out.attempt.0,
+                id: out.id.0,
+            })
+            .collect(),
+        foreign: request
+            .foreign
+            .into_iter()
+            .map(|identity| identity.0)
+            .collect(),
+    };
+    match service
+        .custody_reconcile_answer(
+            request.holder.0,
+            request.token,
+            request.asset.0,
+            request.cut.0,
+            reading,
+        )
+        .await
+    {
+        Ok(answer) => difference_answered(answer.position, answer.first, answer.extras.difference),
         Err(error) => failed(&error),
     }
 }

@@ -1460,6 +1460,18 @@ impl Writer {
         })
     }
 
+    /// The live failure's occurrence of the withdrawal, if it has one.
+    ///
+    /// # Errors
+    ///
+    /// Refused when no withdrawal has that id.
+    pub fn failure_occurrence(&self, id: u64) -> Result<Option<u64>, WriterError> {
+        self.book
+            .ledgers
+            .as_ref()
+            .map_or(Ok(None), |ledgers| ledgers.failure_occurrence(id))
+    }
+
     /// How many records the journaled reopening of (attempt, occurrence) wrote, if any.
     #[must_use]
     pub fn reopened_records(&self, id: u64, attempt: u64, occurrence: u64) -> Option<u64> {
@@ -1557,6 +1569,24 @@ impl Writer {
             },
             |l| l.watch(rail),
         )
+    }
+
+    /// Every feed's newest cursor on the rail (record format 2, section 5, `cursors`).
+    #[must_use]
+    pub fn cursors(&self, rail: &str) -> Vec<(Feed, Block)> {
+        self.book
+            .ledgers
+            .as_ref()
+            .map_or_else(Vec::new, |ledgers| ledgers.cursors(rail))
+    }
+
+    /// The difference the asset's latest reconciliation recorded, if it named `cut`.
+    #[must_use]
+    pub fn reconciliation_difference(&self, asset: Asset, cut: Position) -> Option<i128> {
+        self.book
+            .ledgers
+            .as_ref()
+            .and_then(|ledgers| ledgers.reconciliation_difference(asset, cut))
     }
 
     /// Writes `withdrawal_failed`: every attempt is dead, the hold returns and the fee coin's
