@@ -3809,6 +3809,12 @@ mod tests {
             "paused",
             "paused rail refuses suspense credits",
         );
+    const BTC_WALLET: &str = "bc1qjs22q3axflnc3p46jayf92vp7ejtr4mr0yyxme";
+    const BTC_HOUSE: &str = "bc1q7qjvwcn0ae943qldvawkmhaatfvtgxes7mym2g";
+    const USDT_WALLET: &str = "0x2dab38adbaa3000ba2e16914e86cb6b30445cb6b";
+    const USDT_STRANGER: &str = "0x3be124f372021865d8e1c19cc2c721baf7aa25ed";
+    const TETHER: &str = "0xdac17f958d2ee523a2206206994597c13d831ec7";
+    const WALLET_PROOF: &str = "0xababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab";
         assert_refused(
             ledgers.suspense_credit_gate(account, "USDT/ethereum", SuspenseReason::RailStopped),
             "paused",
@@ -4302,6 +4308,653 @@ mod tests {
         let terms = Custody::new(
             vec![Rail {
                 id: rail.to_owned(),
+    fn deposit_fixture() -> (Ledgers, AccountId) {
+        let mut ledgers = pilot_ledgers();
+        let account = AccountId::new(0xa001);
+        enrol_a001(&mut ledgers);
+        for index in [7, 8, 9, 10, 11, 12] {
+            apply_pilot(&mut ledgers, &record_at(index)).expect("inventory");
+        }
+        for (index, rail, address) in [
+            (14, "BTC/bitcoin", BTC_ADDRESS),
+            (15, "USDT/ethereum", USDT_ADDRESS),
+        ] {
+            let record = record_at(index);
+            ledgers.bind(account, rail, address, record.position);
+        }
+        (ledgers, account)
+    }
+
+    fn origin(addresses: &[Option<&str>]) -> Vec<Option<String>> {
+        addresses
+            .iter()
+            .map(|address| address.map(str::to_owned))
+            .collect()
+    }
+
+    fn transfer(
+        amount: u128,
+        network: &str,
+        to: &str,
+        token: Option<&str>,
+        txid: [u8; 32],
+    ) -> Identity {
+        Identity {
+            amount: amount.into(),
+            k: 0,
+            network: network.to_owned(),
+            to: to.to_owned(),
+            token: token.map(str::to_owned),
+            txid,
+        }
+    }
+
+    fn vector_deposit(record: &Record) -> (Identity, Block) {
+        let Body::Custody(CustodyEvent::Pilot(pilot)) = &record.body else {
+            panic!("pilot deposit")
+        };
+        let fbx_journal::PilotEvent::Deposit { base, .. } = pilot.as_ref() else {
+            panic!("deposit")
+        };
+        match base.as_ref() {
+            CustodyEvent::DepositCredited {
+                block, identity, ..
+            }
+            | CustodyEvent::DepositSuspense {
+                block, identity, ..
+            } => (identity.clone(), *block),
+            _ => panic!("deposit"),
+        }
+    }
+
+    fn classified(
+        ledgers: &Ledgers,
+        rail: &str,
+        identity: &Identity,
+        block: Block,
+        addresses: &[Option<&str>],
+        time: UtcMicros,
+    ) -> NewDisposition {
+        let origin = origin(addresses);
+        match ledgers
+            .classify(rail, identity, block, Some(&origin), time)
+            .expect("classified")
+        {
+            Classified::New(plan) => plan,
+            Classified::Repeat(_) => panic!("a fresh transfer"),
+        }
+    }
+
+    #[test]
+    fn unknown_origin_precedes_limit_and_rail_stop() {
+        let (mut ledgers, _) = deposit_fixture();
+        ledgers.net_by(Asset::Usdt, 45_000_000).expect("net room");
+        apply_pilot(&mut ledgers, &record_at(42)).expect("pause");
+        let paused = record_at(42).time;
+
+        let (over, block) = vector_deposit(&record_at(20));
+        let plan = classified(
+            &ledgers,
+            "USDT/ethereum",
+            &over,
+            block,
+            &[Some(USDT_STRANGER)],
+            paused,
+        );
+        assert_eq!(
+            plan.kind,
+            Kind::Suspense(SuspenseReason::UnknownOrigin, Asset::Usdt)
+        );
+        assert_eq!(plan.inventory_origin, Some(false));
+        assert!(ledgers.over_net(Asset::Usdt, units(&over)));
+        assert!(ledgers.flagged("USDT/ethereum", RailFlag::Paused));
+
+        let small = transfer(
+            1_000_000,
+            "ethereum",
+            USDT_ADDRESS,
+            Some(TETHER),
+            [0x11; 32],
+        );
+        let plan = classified(
+            &ledgers,
+            "USDT/ethereum",
+            &small,
+            block,
+            &[Some(USDT_STRANGER)],
+            paused,
+        );
+        assert_eq!(
+            plan.kind,
+            Kind::Suspense(SuspenseReason::UnknownOrigin, Asset::Usdt)
+        );
+
+        let below = transfer(999_999, "ethereum", USDT_ADDRESS, Some(TETHER), [0x12; 32]);
+        let plan = classified(
+            &ledgers,
+            "USDT/ethereum",
+            &below,
+            block,
+            &[Some(USDT_STRANGER)],
+            paused,
+        );
+        assert_eq!(
+            plan.kind,
+            Kind::Suspense(SuspenseReason::BelowMinimum, Asset::Usdt)
+        );
+
+        ledgers.net_by(Asset::Btc, 45_000).expect("btc net room");
+        let (bitcoin, bitcoin_block) = vector_deposit(&record_at(16));
+        let plan = classified(
+            &ledgers,
+            "BTC/bitcoin",
+            &bitcoin,
+            bitcoin_block,
+            &[None, Some(BTC_WALLET)],
+            paused,
+        );
+        assert_eq!(
+            plan.kind,
+            Kind::Suspense(SuspenseReason::UnknownOrigin, Asset::Btc)
+        );
+        assert_eq!(plan.inventory_origin, Some(false));
+
+        let ethereum = classified(
+            &ledgers,
+            "USDT/ethereum",
+            &small,
+            block,
+            &[Some(USDT_WALLET)],
+            paused,
+        );
+        assert_eq!(
+            ethereum.kind,
+            Kind::Suspense(SuspenseReason::RailStopped, Asset::Usdt)
+        );
+        assert_eq!(ethereum.inventory_origin, Some(true));
+
+        for bad in [
+            origin(&[None]),
+            origin(&[Some(USDT_WALLET), Some(USDT_STRANGER)]),
+        ] {
+            let error = ledgers
+                .classify("USDT/ethereum", &small, block, Some(&bad), paused)
+                .expect_err("an Ethereum deposit's origin is one address");
+            assert!(error.to_string().contains("Transfer log's from"), "{error}");
+        }
+        let error = ledgers
+            .classify("USDT/ethereum", &small, block, None, paused)
+            .expect_err("a mainnet deposit carries an origin");
+        assert!(error.to_string().contains("origin"), "{error}");
+    }
+
+    #[test]
+    fn rail_stopped_requires_an_inventory_origin() {
+        let (mut ledgers, _) = deposit_fixture();
+        let block = Block {
+            hash: [0x21; 32],
+            height: 26_403_750,
+        };
+        let deposit = transfer(
+            1_000_000,
+            "ethereum",
+            USDT_ADDRESS,
+            Some(TETHER),
+            [0x22; 32],
+        );
+        let plan = classified(
+            &ledgers,
+            "USDT/ethereum",
+            &deposit,
+            block,
+            &[Some(USDT_WALLET)],
+            record_at(20).time,
+        );
+        assert_eq!(
+            plan.kind,
+            Kind::Credited(AccountId::new(0xa001), Asset::Usdt)
+        );
+        assert_eq!(plan.inventory_origin, Some(true));
+
+        apply_pilot(&mut ledgers, &record_at(42)).expect("pause");
+        let paused = record_at(42).time;
+        let stopped = classified(
+            &ledgers,
+            "USDT/ethereum",
+            &deposit,
+            block,
+            &[Some(USDT_WALLET)],
+            paused,
+        );
+        assert_eq!(
+            stopped.kind,
+            Kind::Suspense(SuspenseReason::RailStopped, Asset::Usdt)
+        );
+        assert_eq!(stopped.inventory_origin, Some(true));
+
+        let stranger = classified(
+            &ledgers,
+            "USDT/ethereum",
+            &deposit,
+            block,
+            &[Some(USDT_STRANGER)],
+            paused,
+        );
+        assert_eq!(
+            stranger.kind,
+            Kind::Suspense(SuspenseReason::UnknownOrigin, Asset::Usdt)
+        );
+        assert_eq!(stranger.inventory_origin, Some(false));
+
+        ledgers.net_by(Asset::Usdt, 45_000_000).expect("net room");
+        let big = transfer(
+            10_000_000,
+            "ethereum",
+            USDT_ADDRESS,
+            Some(TETHER),
+            [0x23; 32],
+        );
+        let over = classified(
+            &ledgers,
+            "USDT/ethereum",
+            &big,
+            block,
+            &[Some(USDT_WALLET)],
+            paused,
+        );
+        assert_eq!(
+            over.kind,
+            Kind::Suspense(SuspenseReason::OverLimit, Asset::Usdt)
+        );
+        assert_eq!(over.inventory_origin, Some(true));
+
+        apply_pilot(&mut ledgers, &record_at(48)).expect("resume");
+        let resumed = classified(
+            &ledgers,
+            "USDT/ethereum",
+            &deposit,
+            block,
+            &[Some(USDT_WALLET)],
+            record_at(48).time,
+        );
+        assert_eq!(
+            resumed.kind,
+            Kind::Credited(AccountId::new(0xa001), Asset::Usdt)
+        );
+
+        closing_rail_suspends_inventory_only(&mut ledgers, &deposit, block);
+    }
+
+    fn closing_rail_suspends_inventory_only(
+        ledgers: &mut Ledgers,
+        deposit: &Identity,
+        block: Block,
+    ) {
+        ledgers.set_flag("USDT/ethereum", RailFlag::Closing, true);
+        let at = record_at(48).time;
+        let closing = classified(
+            ledgers,
+            "USDT/ethereum",
+            deposit,
+            block,
+            &[Some(USDT_WALLET)],
+            at,
+        );
+        assert_eq!(
+            closing.kind,
+            Kind::Suspense(SuspenseReason::RailStopped, Asset::Usdt)
+        );
+        let closing_stranger = classified(
+            ledgers,
+            "USDT/ethereum",
+            deposit,
+            block,
+            &[Some(USDT_STRANGER)],
+            at,
+        );
+        assert_eq!(
+            closing_stranger.kind,
+            Kind::Suspense(SuspenseReason::UnknownOrigin, Asset::Usdt)
+        );
+    }
+
+    #[test]
+    fn suspense_credit_uses_the_original_inventory_verdict() {
+        let (mut ledgers, _) = deposit_fixture();
+        let block = Block {
+            hash: [0x31; 32],
+            height: 26_403_760,
+        };
+        historical_verdict_survives_removal(&mut ledgers, block);
+        later_activation_does_not_make_a_stranger_inventory(&mut ledgers, block);
+        only_over_limit_and_rail_stopped_are_credited_out(&mut ledgers, block);
+    }
+
+    fn historical_verdict_survives_removal(ledgers: &mut Ledgers, block: Block) {
+        ledgers.net_by(Asset::Usdt, 45_000_000).expect("net room");
+        let over = transfer(
+            10_000_000,
+            "ethereum",
+            USDT_ADDRESS,
+            Some(TETHER),
+            [0x32; 32],
+        );
+        let plan = classified(
+            ledgers,
+            "USDT/ethereum",
+            &over,
+            block,
+            &[Some(USDT_WALLET)],
+            record_at(22).time,
+        );
+        assert_eq!(
+            plan.kind,
+            Kind::Suspense(SuspenseReason::OverLimit, Asset::Usdt)
+        );
+        assert_eq!(plan.inventory_origin, Some(true));
+        book_disposition(ledgers, &over, plan.clone(), block, 22);
+
+        apply_pilot(ledgers, &record_at(42)).expect("pause");
+        let stopped = transfer(
+            1_000_000,
+            "ethereum",
+            USDT_ADDRESS,
+            Some(TETHER),
+            [0x33; 32],
+        );
+        let stopped_plan = classified(
+            ledgers,
+            "USDT/ethereum",
+            &stopped,
+            block,
+            &[Some(USDT_WALLET)],
+            record_at(46).time,
+        );
+        assert_eq!(
+            stopped_plan.kind,
+            Kind::Suspense(SuspenseReason::RailStopped, Asset::Usdt)
+        );
+        assert_eq!(stopped_plan.inventory_origin, Some(true));
+        book_disposition(ledgers, &stopped, stopped_plan.clone(), block, 46);
+
+        apply_pilot(ledgers, &record_at(48)).expect("resume");
+        ledgers.net_by(Asset::Usdt, -10_000_000).expect("net room");
+        ledgers
+            .remove_inventory_wallet("USDT/ethereum", USDT_WALLET)
+            .expect("removed");
+        assert!(!ledgers.active_wallet("USDT/ethereum", USDT_WALLET, record_at(48).time));
+        ledgers
+            .credit_out_check(&over, plan.occurrence)
+            .expect("the verdict at disposition survives the wallet's removal");
+        ledgers
+            .credit_out_check(&stopped, stopped_plan.occurrence)
+            .expect("the verdict survives the pause that ended");
+    }
+
+    fn later_activation_does_not_make_a_stranger_inventory(ledgers: &mut Ledgers, block: Block) {
+        let stranger = transfer(
+            10_000_000,
+            "ethereum",
+            USDT_ADDRESS,
+            Some(TETHER),
+            [0x34; 32],
+        );
+        let new = NewDisposition {
+            kind: Kind::Suspense(SuspenseReason::OverLimit, Asset::Usdt),
+            occurrence: 1,
+            origin: Some(origin(&[Some(USDT_STRANGER)])),
+            inventory_origin: Some(false),
+        };
+        book_disposition(ledgers, &stranger, new, block, 22);
+        let added = "2026-11-22T04:00:00.000000Z";
+        ledgers
+            .add_inventory_wallet(
+                "USDT/ethereum",
+                USDT_STRANGER,
+                added,
+                WALLET_PROOF,
+                record_at(57).time,
+            )
+            .expect("added");
+        let active = UtcMicros::parse(added).expect("active");
+        ledgers.inventory_tick(active);
+        assert!(ledgers.active_wallet("USDT/ethereum", USDT_STRANGER, active));
+        let error = ledgers
+            .credit_out_check(&stranger, 1)
+            .expect_err("a stranger's entry stays a stranger's");
+        assert!(
+            error.to_string().contains("active owner inventory"),
+            "{error}"
+        );
+    }
+
+    fn only_over_limit_and_rail_stopped_are_credited_out(ledgers: &mut Ledgers, block: Block) {
+        let unknown = transfer(
+            5_000_000,
+            "ethereum",
+            USDT_ADDRESS,
+            Some(TETHER),
+            [0x35; 32],
+        );
+        let new = NewDisposition {
+            kind: Kind::Suspense(SuspenseReason::UnknownOrigin, Asset::Usdt),
+            occurrence: 1,
+            origin: Some(origin(&[Some(USDT_WALLET)])),
+            inventory_origin: Some(true),
+        };
+        book_disposition(ledgers, &unknown, new, block, 18);
+        let error = ledgers
+            .credit_out_check(&unknown, 1)
+            .expect_err("unknown origin is never credited");
+        assert!(error.to_string().contains("never credited"), "{error}");
+
+        for (amount, txid, reason, asset) in [
+            (
+                999_999,
+                [0x36; 32],
+                SuspenseReason::BelowMinimum,
+                Asset::Usdt,
+            ),
+            (
+                1_000_000,
+                [0x37; 32],
+                SuspenseReason::UnassignedAddress,
+                Asset::Usdt,
+            ),
+            (
+                1_000_000,
+                [0x38; 32],
+                SuspenseReason::WrongAsset,
+                Asset::Btc,
+            ),
+        ] {
+            let identity = transfer(amount, "ethereum", USDT_ADDRESS, Some(TETHER), txid);
+            let new = NewDisposition {
+                kind: Kind::Suspense(reason, asset),
+                occurrence: 1,
+                origin: Some(origin(&[Some(USDT_WALLET)])),
+                inventory_origin: Some(true),
+            };
+            book_disposition(ledgers, &identity, new, block, 18);
+            let error = ledgers
+                .credit_out_check(&identity, 1)
+                .expect_err("only over_limit and rail_stopped are credited out");
+            let needle = if reason == SuspenseReason::WrongAsset {
+                "wrong_asset"
+            } else {
+                "active owner inventory"
+            };
+            assert!(error.to_string().contains(needle), "{reason:?}: {error}");
+        }
+    }
+
+    fn book_disposition(
+        ledgers: &mut Ledgers,
+        identity: &Identity,
+        new: NewDisposition,
+        block: Block,
+        at: usize,
+    ) {
+        ledgers
+            .dispose(
+                "USDT/ethereum",
+                identity.clone(),
+                new,
+                block,
+                record_at(at).position,
+            )
+            .expect("booked");
+    }
+
+    #[test]
+    fn our_prepared_change_is_not_a_deposit() {
+        let (mut ledgers, _) = deposit_fixture();
+        let prepared = record_at(29);
+        let Body::Custody(event) = &prepared.body else {
+            panic!("custody")
+        };
+        let CustodyEvent::Pilot(pilot) = event else {
+            panic!("pilot")
+        };
+        let fbx_journal::PilotEvent::Prepared { base, .. } = pilot.as_ref() else {
+            panic!("prepared")
+        };
+        let CustodyEvent::WithdrawalPrepared { id, txid, .. } = base.as_ref() else {
+            panic!("withdrawal_prepared")
+        };
+        let txid = *txid;
+        insert_withdrawal(
+            &mut ledgers,
+            *id,
+            "BTC/bitcoin",
+            Asset::Btc,
+            AttemptKind::Send,
+            &[],
+        );
+        ledgers
+            .prepared(event, prepared.position)
+            .expect("prepared");
+
+        let block = Block {
+            hash: [0x41; 32],
+            height: 870_010,
+        };
+        let (credited, _) = vector_deposit(&record_at(16));
+        let change = Identity { txid, ..credited };
+        let error = ledgers
+            .classify(
+                "BTC/bitcoin",
+                &change,
+                block,
+                Some(&origin(&[Some(BTC_WALLET)])),
+                record_at(16).time,
+            )
+            .expect_err("our own change is not a deposit");
+        assert!(error.to_string().contains("our own change"), "{error}");
+
+        let suspense = transfer(5_000_000, "ethereum", USDT_ADDRESS, Some(TETHER), txid);
+        let error = ledgers
+            .classify(
+                "USDT/ethereum",
+                &suspense,
+                block,
+                Some(&origin(&[Some(USDT_STRANGER)])),
+                record_at(18).time,
+            )
+            .expect_err("our own change is no suspense entry");
+        assert!(error.to_string().contains("our own change"), "{error}");
+
+        let house = transfer(10_000, "bitcoin", BTC_HOUSE, None, txid);
+        let error = ledgers
+            .classify("BTC/bitcoin", &house, block, None, record_at(16).time)
+            .expect_err("our own change is no house funding");
+        assert!(error.to_string().contains("our own change"), "{error}");
+
+        let other = transfer(10_000, "bitcoin", BTC_ADDRESS, None, [0x99; 32]);
+        let plan = classified(
+            &ledgers,
+            "BTC/bitcoin",
+            &other,
+            block,
+            &[Some(BTC_WALLET)],
+            record_at(16).time,
+        );
+        assert_eq!(
+            plan.kind,
+            Kind::Credited(AccountId::new(0xa001), Asset::Btc)
+        );
+
+        let error = ledgers
+            .classify(
+                "BTC/bitcoin",
+                &change,
+                block,
+                Some(&origin(&[Some(BTC_WALLET)])),
+                record_at(16).time,
+            )
+            .expect_err("still our own change");
+        assert!(error.to_string().contains("our own change"), "{error}");
+    }
+
+    #[test]
+    fn the_vectors_deposits_and_suspense_entries_replay() {
+        let (mut ledgers, _) = deposit_fixture();
+        for index in [16, 18, 20, 22] {
+            let record = record_at(index);
+            let Body::Custody(CustodyEvent::Pilot(pilot)) = &record.body else {
+                panic!("record {index} is a pilot record")
+            };
+            let fbx_journal::PilotEvent::Deposit { base, origin } = pilot.as_ref() else {
+                panic!("record {index} is a deposit")
+            };
+            let (rail, identity, block) = match base.as_ref() {
+                CustodyEvent::DepositCredited {
+                    rail,
+                    block,
+                    identity,
+                    ..
+                }
+                | CustodyEvent::DepositSuspense {
+                    rail,
+                    block,
+                    identity,
+                    ..
+                } => (rail.as_str(), identity, *block),
+                _ => panic!("record {index} is a deposit"),
+            };
+            let Classified::New(new) = ledgers
+                .classify(rail, identity, block, Some(origin.as_slice()), record.time)
+                .expect("the vector's deposit classifies")
+            else {
+                panic!("record {index} is a fresh transfer")
+            };
+            let (kind, occurrence) = match base.as_ref() {
+                CustodyEvent::DepositCredited { occurrence, .. } => (
+                    Kind::Credited(AccountId::new(0xa001), rail_asset(rail).expect("asset")),
+                    *occurrence,
+                ),
+                CustodyEvent::DepositSuspense {
+                    asset,
+                    occurrence,
+                    reason,
+                    ..
+                } => (Kind::Suspense(*reason, *asset), *occurrence),
+                _ => panic!("record {index} is a deposit"),
+            };
+            assert_eq!(new.kind, kind, "record {index}");
+            assert_eq!(new.occurrence, occurrence, "record {index}");
+            assert_eq!(
+                new.origin.as_deref(),
+                Some(origin.as_slice()),
+                "record {index}"
+            );
+            assert_eq!(new.inventory_origin, Some(index != 18), "record {index}");
+            ledgers
+                .dispose(rail, identity.clone(), new, block, record.position)
+                .expect("record {index} books");
+        }
+    }
+
                 minimum: 10_000,
                 token: None,
             }],
