@@ -6,6 +6,8 @@ mod chrony;
 mod clock;
 mod feed;
 pub mod http;
+/// The isolated internal listener routers.
+pub mod internal;
 pub mod keys;
 mod reference;
 mod service;

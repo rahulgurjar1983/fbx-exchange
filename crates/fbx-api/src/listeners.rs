@@ -1,3 +1,159 @@
+use std::{net::SocketAddr, sync::Arc};
+
+use axum::Router;
+
+#[derive(Clone)]
+struct Peer(SocketAddr);
+
+impl axum::extract::connect_info::Connected<Peer> for SocketAddr {
+    fn connect_info(stream: Peer) -> Self {
+        stream.0
+    }
+}
+
+struct ObservedListener {
+    socket: tokio::net::TcpListener,
+    name: &'static str,
+    failure: tokio::sync::mpsc::UnboundedSender<String>,
+}
+
+impl axum_server::Address for Peer {
+    type Stream = tokio::net::TcpStream;
+    type Listener = ObservedListener;
+}
+
+impl axum_server::AddrListener<tokio::net::TcpStream, Peer> for ObservedListener {
+    async fn bind_to(_address: Peer) -> std::io::Result<Self> {
+        Err(std::io::Error::other(
+            "listeners must be bound before serving",
+        ))
+    }
+
+    async fn accept_stream(&self) -> std::io::Result<(tokio::net::TcpStream, Peer)> {
+        match self.socket.accept().await {
+            Ok((stream, address)) => Ok((stream, Peer(address))),
+            Err(error) => {
+                let _ = self.failure.send(format!("{}: {error}", self.name));
+                Err(error)
+            }
+        }
+    }
+
+    fn get_local_addr(&self) -> std::io::Result<Peer> {
+        self.socket.local_addr().map(Peer)
+    }
+}
+
+pub(crate) struct Bound {
+    name: &'static str,
+    socket: std::net::TcpListener,
+    tls: Option<Arc<rustls::ServerConfig>>,
+}
+
+pub(crate) fn routers(
+    public: Router,
+    roles: impl IntoIterator<Item = &'static str>,
+    custody: &Router,
+    operator: &Router,
+    verifier: &Router,
+) -> Result<Vec<Router>, String> {
+    let mut routers = vec![public];
+    for role in roles {
+        routers.push(match role {
+            "CUSTODY" => custody.clone(),
+            "OPERATOR" => operator.clone(),
+            "VERIFIER" => verifier.clone(),
+            name => return Err(format!("unknown listener role {name}")),
+        });
+    }
+    Ok(routers)
+}
+
+pub(crate) async fn bind(
+    settings: Vec<(&'static str, SocketAddr, Option<Arc<rustls::ServerConfig>>)>,
+) -> Result<Vec<Bound>, String> {
+    let mut listeners = Vec::new();
+    for (name, address, tls) in settings {
+        let socket = tokio::net::TcpListener::bind(address)
+            .await
+            .map_err(|error| format!("{name} {address}: {error}"))?
+            .into_std()
+            .map_err(|error| format!("{name} {address}: {error}"))?;
+        listeners.push(Bound { name, socket, tls });
+    }
+    Ok(listeners)
+}
+
+pub(crate) async fn serve<F>(
+    listeners: Vec<Bound>,
+    routers: Vec<Router>,
+    shutdown: F,
+) -> Result<(), String>
+where
+    F: Future<Output = Result<(), String>>,
+{
+    if listeners.len() != routers.len() {
+        return Err("listener and router counts differ".to_owned());
+    }
+    let (failure, mut failures) = tokio::sync::mpsc::unbounded_channel();
+    let mut prepared = Vec::new();
+    for (listener, router) in listeners.into_iter().zip(routers) {
+        let name = listener.name;
+        let socket = tokio::net::TcpListener::from_std(listener.socket)
+            .map_err(|error| format!("{name}: {error}"))?;
+        let observed = ObservedListener {
+            socket,
+            name,
+            failure: failure.clone(),
+        };
+        prepared.push((observed, listener.tls, router));
+    }
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut handles = Vec::new();
+    for (observed, tls, router) in prepared {
+        let handle = axum_server::Handle::<Peer>::new();
+        handles.push(handle.clone());
+        let name = observed.name;
+        tasks.spawn(async move {
+            let service = router.into_make_service_with_connect_info::<SocketAddr>();
+            let result = match tls {
+                Some(config) => {
+                    axum_server::Server::<Peer>::from_listener(observed)
+                        .acceptor(axum_server::tls_rustls::RustlsAcceptor::new(
+                            axum_server::tls_rustls::RustlsConfig::from_config(config),
+                        ))
+                        .handle(handle)
+                        .serve(service)
+                        .await
+                }
+                None => {
+                    axum_server::Server::<Peer>::from_listener(observed)
+                        .handle(handle)
+                        .serve(service)
+                        .await
+                }
+            };
+            result.map_err(|error| format!("{name}: {error}"))?;
+            Err::<(), String>(format!("{name} listener stopped"))
+        });
+    }
+    let result = tokio::select! {
+        result = shutdown => result,
+        Some(error) = failures.recv() => Err(error),
+        ended = tasks.join_next() => match ended {
+            Some(Ok(result)) => result,
+            Some(Err(error)) => Err(format!("listener task failed: {error}")),
+            None => Err("no listeners configured".to_owned()),
+        },
+    };
+    for handle in handles {
+        handle.shutdown();
+    }
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -144,6 +144,58 @@ pub struct App {
     state: Arc<AppState>,
 }
 
+/// A handle to the serialized exchange service shared by internal listeners.
+#[derive(Debug, Clone)]
+pub struct ServiceHandle {
+    commands: mpsc::Sender<Command>,
+}
+
+impl ServiceHandle {
+    /// Grants or renews a custody lease in the service task.
+    ///
+    /// # Errors
+    /// Refuses a competing holder or a stopped writer.
+    pub async fn custody_lease(&self, holder: u128) -> Result<i64, crate::CustodyError> {
+        let (reply, receive) = oneshot::channel();
+        self.commands
+            .send(Command::CustodyLease { holder, reply })
+            .await
+            .map_err(|e| crate::CustodyError::Failed(e.to_string()))?;
+        receive
+            .await
+            .map_err(|e| crate::CustodyError::Failed(e.to_string()))?
+    }
+
+    /// Dispatches an address write after checking its custody lease.
+    ///
+    /// # Errors
+    /// Refuses a stale lease or a failed write.
+    pub async fn custody_address(
+        &self,
+        holder: u128,
+        token: i64,
+        account: AccountId,
+        rail: String,
+        address: String,
+    ) -> Result<Position, crate::CustodyError> {
+        let (reply, receive) = oneshot::channel();
+        self.commands
+            .send(Command::CustodyAddress {
+                holder,
+                token,
+                account,
+                rail,
+                address,
+                reply,
+            })
+            .await
+            .map_err(|e| crate::CustodyError::Failed(e.to_string()))?;
+        receive
+            .await
+            .map_err(|e| crate::CustodyError::Failed(e.to_string()))?
+    }
+}
+
 impl std::fmt::Debug for App {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("App").finish_non_exhaustive()
@@ -360,6 +412,14 @@ fn check_rate_config(config: &AppConfig) -> Result<(), String> {
 }
 
 impl App {
+    /// Returns the service handle shared with internal listeners.
+    #[must_use]
+    pub fn service_handle(&self) -> ServiceHandle {
+        ServiceHandle {
+            commands: self.state.commands.clone(),
+        }
+    }
+
     /// Queues a lease request without waiting for its answer.
     ///
     /// # Errors
@@ -423,15 +483,7 @@ impl App {
     /// # Errors
     /// Refuses a competing holder or a stopped writer.
     pub async fn custody_lease(&self, holder: u128) -> Result<i64, crate::CustodyError> {
-        let (reply, receive) = oneshot::channel();
-        self.state
-            .commands
-            .send(Command::CustodyLease { holder, reply })
-            .await
-            .map_err(|e| crate::CustodyError::Failed(e.to_string()))?;
-        receive
-            .await
-            .map_err(|e| crate::CustodyError::Failed(e.to_string()))?
+        self.service_handle().custody_lease(holder).await
     }
 
     /// Dispatches a custody address write in the same turn as its lease check.
@@ -446,22 +498,9 @@ impl App {
         rail: String,
         address: String,
     ) -> Result<Position, crate::CustodyError> {
-        let (reply, receive) = oneshot::channel();
-        self.state
-            .commands
-            .send(Command::CustodyAddress {
-                holder,
-                token,
-                account,
-                rail,
-                address,
-                reply,
-            })
+        self.service_handle()
+            .custody_address(holder, token, account, rail, address)
             .await
-            .map_err(|e| crate::CustodyError::Failed(e.to_string()))?;
-        receive
-            .await
-            .map_err(|e| crate::CustodyError::Failed(e.to_string()))?
     }
 
     /// Sets the response wait bound for a recovery test.

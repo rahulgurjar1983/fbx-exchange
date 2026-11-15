@@ -158,7 +158,7 @@ struct Settings {
     faucet: bool,
     make_keys: bool,
     listen: SocketAddr,
-    _listeners: ListenerSettings,
+    listeners: ListenerSettings,
     seal_interval: Duration,
     holder: String,
     lease: Duration,
@@ -351,10 +351,8 @@ fn hex_bytes<const N: usize>(name: &str, s: &str) -> Result<[u8; N], String> {
 }
 
 struct ListenerSettings {
-    _roles: Vec<internal_tls::Listener>,
-    _tls: Vec<std::sync::Arc<rustls::ServerConfig>>,
-    _cert: Option<String>,
-    _key: Option<String>,
+    roles: Vec<internal_tls::Listener>,
+    tls: Vec<std::sync::Arc<rustls::ServerConfig>>,
 }
 
 fn listener_settings(public: SocketAddr) -> Result<ListenerSettings, String> {
@@ -414,12 +412,7 @@ fn listener_settings(public: SocketAddr) -> Result<ListenerSettings, String> {
             )
         })
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(ListenerSettings {
-        _tls: tls,
-        _roles: roles,
-        _cert: cert,
-        _key: key,
-    })
+    Ok(ListenerSettings { roles, tls })
 }
 
 impl Settings {
@@ -457,7 +450,7 @@ impl Settings {
             faucet: !production,
             make_keys: !production,
             listen: public,
-            _listeners: listeners,
+            listeners,
             seal_interval: Duration::from_millis(number("FBX_SEAL_INTERVAL_MS", &interval)?),
             holder: optional("FBX_HOLDER", "fbx-exchange")?,
             lease: Duration::from_millis(lease_ms(&optional(
@@ -1066,6 +1059,11 @@ async fn run() -> Result<(), String> {
             s.listen
         ));
     }
+    let mut addresses = vec![("FBX_LISTEN", s.listen, None)];
+    for (role, tls) in s.listeners.roles.iter().zip(&s.listeners.tls) {
+        addresses.push((role.name, role.address, Some(Arc::clone(tls))));
+    }
+    let listeners = listeners::bind(addresses).await?;
     let service = ServiceConfig {
         seal_interval: s.seal_interval,
         custody_lease: fbx_budget::CUSTODY_LEASE,
@@ -1100,9 +1098,6 @@ async fn run() -> Result<(), String> {
     wait_for_trusted_clock(&clock).await;
     let keys_db = key_store(&s.keys_url, &mut watched).await?;
     let api_journal = connect(&s.journal_url, "FBX_JOURNAL_URL", &mut watched).await?;
-    let listener = tokio::net::TcpListener::bind(s.listen)
-        .await
-        .map_err(|e| format!("FBX_LISTEN {}: {e}", s.listen))?;
     let mut db = tokio::time::timeout(
         LEASE_CONNECT_TIMEOUT,
         JournalDb::connect(&s.journal_url, &s.holder, s.lease),
@@ -1148,34 +1143,41 @@ async fn run() -> Result<(), String> {
         },
     )
     .await?;
-    serve(s.kratos, listener, app, watched).await
+    serve(s.kratos, s.listeners, listeners, app, watched).await
 }
 
 async fn serve(
     kratos: Option<(Kratos, SessionConfig)>,
-    listener: tokio::net::TcpListener,
+    settings: ListenerSettings,
+    listeners: Vec<listeners::Bound>,
     app: App,
     mut watched: tokio::task::JoinSet<String>,
 ) -> Result<(), String> {
-    let mut routes = app.router();
+    let mut public = app.router();
     if let Some((kratos, _)) = kratos {
         let proxy = Proxy::new(kratos, Arc::new(app.clone()))
             .map_err(|e| format!("FBX_KRATOS_PUBLIC_URL: {e}"))?;
-        routes = routes.merge(proxy.router());
+        public = public.merge(proxy.router());
     }
-    let serving = axum::serve(
-        listener,
-        routes.into_make_service_with_connect_info::<SocketAddr>(),
-    );
-    tokio::select! {
-        served = serving => served.map_err(|e| format!("serving: {e}")),
-        cause = app.stopped() => Err(format!("the writer stopped: {cause}")),
-        ended = watched.join_next() => Err(match ended {
-            Some(Ok(why)) => why,
-            Some(Err(e)) => format!("a watched task failed: {e}"),
-            None => "no watched task is left".to_owned(),
-        }),
-    }
+    let routers = listeners::routers(
+        public,
+        settings.roles.into_iter().map(|role| role.name),
+        &fbx_api::internal::custody(app.service_handle()),
+        &fbx_api::internal::operator(app.service_handle()),
+        &fbx_api::internal::verifier(app.service_handle()),
+    )?;
+    listeners::serve(listeners, routers, async {
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result.map_err(|e| format!("shutdown signal: {e}")),
+            cause = app.stopped() => Err(format!("the writer stopped: {cause}")),
+            ended = watched.join_next() => Err(match ended {
+                Some(Ok(why)) => why,
+                Some(Err(e)) => format!("a watched task failed: {e}"),
+                None => "no watched task is left".to_owned(),
+            }),
+        }
+    })
+    .await
 }
 
 async fn fenced_keys(
