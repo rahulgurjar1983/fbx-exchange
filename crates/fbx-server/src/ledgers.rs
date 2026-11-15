@@ -4481,6 +4481,8 @@ mod tests {
             .withdrawals
             .get(&27)
             .expect("withdrawal")
+                resolutions: Vec::new(),
+                touched: 0,
             .authorized
             .get(&1)
             .expect("authorization")
@@ -4534,6 +4536,211 @@ mod tests {
         )
         .expect("send");
         authorize(
+    fn resolution_fixture() -> Ledgers {
+        let mut l = authorization_fixture("USDT/ethereum", Asset::Usdt, 1);
+        authorize(
+            &mut l,
+            1,
+            1,
+            1,
+            "send",
+            fbx_journal::InputsOrNonce::Nonce(7),
+        )
+        .expect("authorization");
+        let w = l.withdrawals.get_mut(&1).expect("withdrawal");
+        w.state = State::Sending;
+        w.attempts.insert(
+            1,
+            Attempt {
+                kind: AttemptKind::Send,
+                tx: Vec::new(),
+                txid: [3; 32],
+                network_fee: 2,
+                change: None,
+                expiry: None,
+                prepared: Position::new(Generation::new(0), 2),
+                sent: None,
+                broadcasts: Vec::new(),
+            },
+        );
+        l.held.insert((AccountId::new(0xa001), Asset::Usdt), 1);
+        l.set_flag("USDT/ethereum", RailFlag::Paused, true);
+        l
+    }
+
+    fn resolve_fixture(
+        l: &mut Ledgers,
+        outcome: &str,
+        occurrence: u64,
+        seq: u64,
+    ) -> Result<(), WriterError> {
+        let mut record = record_at(43);
+        let Body::Custody(CustodyEvent::Pilot(pilot)) = &mut record.body else {
+            panic!("pilot")
+        };
+        let fbx_journal::PilotEvent::Kind(fbx_journal::PilotKind::AttemptResolved {
+            id,
+            outcome: value,
+            occurrence: n,
+            ..
+        }) = pilot.as_mut()
+        else {
+            panic!("resolution")
+        };
+        *id = 1;
+        *value = outcome.to_owned();
+        *n = occurrence;
+        let Body::Custody(event) = &record.body else {
+            panic!("custody")
+        };
+        l.inventory_transition(event, Position::new(Generation::new(0), seq), record.time)
+    }
+
+    #[tokio::test]
+    async fn paid_resolution_books_and_reopens_like_completion() {
+        let mut l = resolution_fixture();
+        resolve_fixture(&mut l, "paid", 1, 3).expect("paid resolution");
+        assert_eq!(l.withdrawals[&1].state, State::Completed);
+        assert_eq!(l.held.get(&(AccountId::new(0xa001), Asset::Usdt)), None);
+        assert_eq!(l.house.get(&Asset::Eth), Some(&-2));
+        l.reopen_check(1, 1, 1).expect("reopen check");
+        l.reopened(1, 1, 1, Position::new(Generation::new(0), 4))
+            .expect("reopen");
+        assert_eq!(l.withdrawals[&1].state, State::Sending);
+        assert_eq!(l.held.get(&(AccountId::new(0xa001), Asset::Usdt)), Some(&1));
+        assert_eq!(l.house.get(&Asset::Eth), Some(&0));
+        assert_eq!(l.occurrence(1, 1).expect("occurrence"), 2);
+        let records = pilot_records();
+        crate::replay::replay(&records[..46], &mut Free)
+            .await
+            .expect("mainnet resolution and balance blocks replay");
+    }
+
+    #[test]
+    fn not_paid_resolution_books_and_reverses_only_the_fee() {
+        let mut l = resolution_fixture();
+        resolve_fixture(&mut l, "not_paid", 1, 3).expect("not paid resolution");
+        assert_eq!(l.withdrawals[&1].state, State::InFlight);
+        assert_eq!(l.held.get(&(AccountId::new(0xa001), Asset::Usdt)), Some(&1));
+        assert_eq!(l.house.get(&Asset::Eth), Some(&-2));
+        l.fail_check(1, &[], 0)
+            .expect("dead attempt needs no failure proof");
+        let landing = Landing {
+            attempt: 1,
+            txid: [3; 32],
+            block: Block {
+                hash: [0; 32],
+                height: 1,
+            },
+            network_fee: 2,
+        };
+        l.complete_check(1, landing)
+            .expect_err("a live resolution forbids completion");
+        let w = l.withdrawals.get_mut(&1).expect("withdrawal");
+        w.completions.push(outcome(
+            Landing {
+                attempt: 2,
+                ..landing
+            },
+            1,
+            Position::new(Generation::new(0), 3),
+        ));
+        l.paid_twice_check(1, landing, 1)
+            .expect_err("a live resolution forbids paid twice");
+        l.withdrawals
+            .get_mut(&1)
+            .expect("withdrawal")
+            .completions
+            .clear();
+        let heights = l
+            .terms
+            .rails()
+            .iter()
+            .filter(|rail| rail_asset(&rail.id) == Some(Asset::Usdt))
+            .map(|rail| RailHeight {
+                rail: rail.id.clone(),
+                block: Block {
+                    hash: [0; 32],
+                    height: 1,
+                },
+            })
+            .collect();
+        let mut reconciliation = CustodyEvent::Reconciliation {
+            asset: Asset::Usdt,
+            cut: Position::new(Generation::new(0), 3),
+            difference: 0,
+            holdings: 0,
+            owed: 0,
+            heights,
+            final_unjournaled_in: Vec::new(),
+            final_unjournaled_out: vec![FinalOut {
+                id: 1,
+                attempt: 1,
+                amount: 1,
+            }],
+            foreign: Vec::new(),
+        };
+        l.entries_check(&reconciliation)
+            .expect_err("live resolution at cut");
+        if let CustodyEvent::Reconciliation { cut, .. } = &mut reconciliation {
+            *cut = Position::new(Generation::new(0), 2);
+        }
+        l.entries_check(&reconciliation)
+            .expect("cut precedes resolution");
+        l.reopen_check(1, 1, 1).expect("reopen check");
+        l.reopened(1, 1, 1, Position::new(Generation::new(0), 4))
+            .expect("reopen");
+        assert_eq!(l.withdrawals[&1].state, State::Sending);
+        assert_eq!(l.house.get(&Asset::Eth), Some(&0));
+        assert_eq!(l.occurrence(1, 1).expect("occurrence"), 2);
+        if let CustodyEvent::Reconciliation { cut, .. } = &mut reconciliation {
+            *cut = Position::new(Generation::new(0), 3);
+        }
+        l.entries_check(&reconciliation)
+            .expect_err("resolution was live at the earlier cut");
+        if let CustodyEvent::Reconciliation { cut, .. } = &mut reconciliation {
+            *cut = Position::new(Generation::new(0), 4);
+        }
+        l.entries_check(&reconciliation)
+            .expect("resolution ended at the cut");
+    }
+
+    #[test]
+    fn resolution_requires_pause_and_one_live_nonce() {
+        let mut l = resolution_fixture();
+        l.set_flag("USDT/ethereum", RailFlag::Paused, false);
+        resolve_fixture(&mut l, "not_paid", 1, 3).expect_err("unpaused rail");
+        l.set_flag("USDT/ethereum", RailFlag::Paused, true);
+        let w = l.withdrawals.get_mut(&1).expect("withdrawal");
+        let mut other = w.authorized[&1].clone();
+        other.input = fbx_journal::InputsOrNonce::Nonce(8);
+        w.authorized.insert(2, other);
+        resolve_fixture(&mut l, "not_paid", 1, 3).expect_err("two live nonces");
+    }
+
+    #[test]
+    fn reopened_resolution_revives_its_nonce() {
+        let mut l = resolution_fixture();
+        resolve_fixture(&mut l, "not_paid", 1, 3).expect("resolution");
+        assert!(!live_authorization(&l.withdrawals[&1], 1));
+        l.set_flag("USDT/ethereum", RailFlag::Paused, false);
+        authorize(
+            &mut l,
+            1,
+            2,
+            2,
+            "send",
+            fbx_journal::InputsOrNonce::Nonce(8),
+        )
+        .expect("new nonce");
+        l.reopened(1, 1, 1, Position::new(Generation::new(0), 4))
+            .expect("reopen");
+        assert_eq!(l.withdrawals[&1].state, State::InFlight);
+        assert!(live_authorization(&l.withdrawals[&1], 1));
+        l.set_flag("USDT/ethereum", RailFlag::Paused, true);
+        resolve_fixture(&mut l, "not_paid", 2, 5).expect_err("revived nonce alongside new nonce");
+    }
+
             &mut l,
             1,
             2,
