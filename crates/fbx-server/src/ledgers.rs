@@ -85,6 +85,7 @@ struct KeyState {
     wallets: BTreeMap<(String, String), InventoryWallet>,
     flags: BTreeMap<String, BTreeSet<RailFlag>>,
     last_record_time: Option<UtcMicros>,
+    highest_fence: u64,
     pilot_launch_hash: Option<RecordHash>,
     keys: BTreeMap<[u8; 16], Key>,
     creations: BTreeMap<(AccountId, [u8; 16]), KeyCreation>,
@@ -167,11 +168,21 @@ struct Withdrawal {
     held: u128,
     state: State,
     attempts: BTreeMap<u64, Attempt>,
+    authorized: BTreeMap<u64, Authorization>,
     /// Every broadcast of every attempt, in journal order.
     broadcasts: Vec<(u64, BroadcastResult, Option<String>)>,
     completions: Vec<Outcome>,
     paid_twice: Vec<Outcome>,
     failures: Vec<Failure>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Authorization {
+    kind: String,
+    destination: String,
+    amount: String,
+    input: fbx_journal::InputsOrNonce,
+    fence: u64,
 }
 
 /// A journaled failure: live until its reversal.
@@ -457,6 +468,26 @@ pub(crate) fn fee_coin(rail: &str) -> Result<Asset, WriterError> {
 }
 
 /// Whether section 4's state machine takes a new attempt of `w` now.
+fn resources_overlap(a: &fbx_journal::InputsOrNonce, b: &fbx_journal::InputsOrNonce) -> bool {
+    use fbx_journal::InputsOrNonce;
+    match (a, b) {
+        (InputsOrNonce::Outpoints(a), InputsOrNonce::Outpoints(b)) => {
+            a.iter().any(|x| b.contains(x))
+        }
+        (InputsOrNonce::Nonce(a), InputsOrNonce::Nonce(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn may_authorize(w: &Withdrawal, kind: &str, attempt: u64) -> bool {
+    match w.state {
+        State::Requested => (kind == "send" && attempt == 1) || (kind == "cancel" && attempt > 1),
+        State::InFlight => true,
+        State::Sending => kind == "cancel" || may_prepare(w),
+        _ => false,
+    }
+}
+
 fn may_prepare(w: &Withdrawal) -> bool {
     match w.state {
         State::Requested | State::InFlight => true,
@@ -1111,6 +1142,114 @@ impl Ledgers {
         Ok(())
     }
 
+    fn authorize(
+        &mut self,
+        id: u64,
+        attempt: u64,
+        authorization: Authorization,
+        time: UtcMicros,
+    ) -> Result<(), WriterError> {
+        use fbx_journal::InputsOrNonce;
+        let Authorization {
+            kind,
+            destination,
+            amount,
+            input,
+            fence,
+        } = &authorization;
+        let fence = *fence;
+        let w = self.withdrawal(id)?;
+        let newest = w.authorized.keys().next_back().copied().unwrap_or(0);
+        if newest.checked_add(1) != Some(attempt) {
+            return Err(WriterError::refused(
+                "authorization number is not contiguous",
+            ));
+        }
+        if !may_authorize(w, kind, attempt) {
+            return Err(WriterError::refused("authorization state"));
+        }
+        if kind != "cancel" && self.flagged(&w.rail, RailFlag::Paused) {
+            return Err(WriterError::refused("authorization on paused rail"));
+        }
+        let bitcoin = network(&w.rail) == "bitcoin";
+        match (bitcoin, input) {
+            (true, InputsOrNonce::Outpoints(points)) if !points.is_empty() => {}
+            (false, InputsOrNonce::Nonce(_))
+                if self
+                    .houses
+                    .keys()
+                    .any(|(rail, _)| network(rail) == network(&w.rail)) => {}
+            _ => {
+                return Err(WriterError::refused(
+                    "authorization resource or house address",
+                ));
+            }
+        }
+        if kind == "cancel" {
+            if amount != "0"
+                || !self
+                    .houses
+                    .contains_key(&(w.rail.clone(), destination.to_owned()))
+            {
+                return Err(WriterError::refused(
+                    "authorization cancel destination or amount",
+                ));
+            }
+        } else if amount.parse::<u128>().ok() != Some(w.amount)
+            || destination != &w.to
+            || !self.active_wallet(&w.rail, destination, time)
+        {
+            return Err(WriterError::refused("authorization destination or amount"));
+        }
+        if !w.authorized.is_empty() {
+            let conflicts = if bitcoin {
+                w.authorized
+                    .values()
+                    .all(|old| resources_overlap(input, &old.input))
+            } else if kind == "send" {
+                false
+            } else {
+                w.authorized
+                    .values()
+                    .any(|old| resources_overlap(input, &old.input))
+            };
+            if !conflicts {
+                return Err(WriterError::refused("authorization does not conflict"));
+            }
+        }
+        if fence < self.key_state.highest_fence {
+            return Err(WriterError::refused("stale fence"));
+        }
+        for (other_id, other) in &self.withdrawals {
+            if *other_id == id
+                || matches!(
+                    other.state,
+                    State::Completed | State::Failed | State::Cancelled(_)
+                )
+            {
+                continue;
+            }
+            let scope = if bitcoin {
+                other.rail == w.rail
+            } else {
+                network(&other.rail) == network(&w.rail)
+            };
+            if scope
+                && other
+                    .authorized
+                    .values()
+                    .any(|old| resources_overlap(input, &old.input))
+            {
+                return Err(WriterError::refused("authorization resource reserved"));
+            }
+        }
+        self.key_state.highest_fence = fence;
+        self.withdrawal_mut(id)?
+            .authorized
+            .insert(attempt, authorization);
+        Ok(())
+    }
+
     pub(crate) fn inventory_transition(
         &mut self,
         event: &CustodyEvent,
@@ -1126,6 +1265,26 @@ impl Ledgers {
         };
         self.inventory_tick(time);
         match pilot.as_ref() {
+            PilotEvent::Kind(PilotKind::AttemptAuthorized {
+                id,
+                attempt,
+                kind,
+                destination,
+                amount,
+                inputs_or_nonce,
+                fence,
+            }) => self.authorize(
+                *id,
+                *attempt,
+                Authorization {
+                    kind: kind.clone(),
+                    destination: destination.clone(),
+                    amount: amount.clone(),
+                    input: inputs_or_nonce.clone(),
+                    fence: *fence,
+                },
+                time,
+            ),
             PilotEvent::Kind(PilotKind::PilotAccountEnrolled { account, seat, .. }) => {
                 self.enrol_pilot_seat(account, seat)
             }
@@ -1888,6 +2047,7 @@ impl Ledgers {
                 held: amount,
                 state: State::Requested,
                 attempts: BTreeMap::new(),
+                authorized: BTreeMap::new(),
                 broadcasts: Vec::new(),
                 completions: Vec::new(),
                 paid_twice: Vec::new(),
@@ -1907,12 +2067,24 @@ impl Ledgers {
             .filter(|w| w.account == account)
             .ok_or_else(|| WriterError::refused("no withdrawal of the account with that id"))?;
         match w.state {
-            State::Requested => Ok(Cancel::New(w.asset, w.held)),
+            State::Requested if w.authorized.is_empty() => Ok(Cancel::New(w.asset, w.held)),
+            State::Requested => Err(WriterError::refused("a cancel after an authorization")),
             State::Cancelled(first) => Ok(Cancel::Repeat(first)),
             State::Sending | State::InFlight | State::Completed | State::Failed => Err(
                 WriterError::refused("a cancel of a withdrawal no longer requested"),
             ),
         }
+    }
+
+    pub(crate) fn withdrawal_account(&self, id: u64) -> Result<AccountId, WriterError> {
+        Ok(self.withdrawal(id)?.account)
+    }
+
+    pub(crate) fn check_fence(&self, fence: u64) -> Result<(), WriterError> {
+        if fence < self.key_state.highest_fence {
+            return Err(WriterError::refused("stale fence"));
+        }
+        Ok(())
     }
 
     fn withdrawal(&self, id: u64) -> Result<&Withdrawal, WriterError> {
@@ -1994,6 +2166,12 @@ impl Ledgers {
         else {
             return Err(WriterError::unexpected("not a withdrawal_prepared"));
         };
+        if let CustodyEvent::Pilot(pilot) = event
+            && let fbx_journal::PilotEvent::Prepared { fence, .. } = pilot.as_ref()
+        {
+            self.check_fence(*fence)?;
+            self.key_state.highest_fence = *fence;
+        }
         let w = self.withdrawal_mut(*id)?;
         w.attempts.insert(
             *attempt,
@@ -3863,6 +4041,7 @@ mod tests {
                 held: 1,
                 state: State::InFlight,
                 attempts: std::collections::BTreeMap::from([(1, attempt)]),
+                authorized: BTreeMap::new(),
                 broadcasts: Vec::new(),
                 completions: Vec::new(),
                 paid_twice: Vec::new(),
@@ -3871,185 +4050,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn unenrolled_accounts_cannot_act() {
-        let mut ledgers = pilot_ledgers();
-        let unenrolled = AccountId::new(2);
-        let enrolled = AccountId::new(0xa001);
-        let minimum = ledgers.rail("USDT/ethereum").expect("rail").minimum;
-        let checks = [
-            (
-                "deposit_address",
-                ledgers
-                    .check_address(unenrolled, "BTC/bitcoin", BTC_ADDRESS)
-                    .map(|_| ()),
-            ),
-            (
-                "deposit_credited",
-                ledgers.credit_gate(unenrolled, "BTC/bitcoin"),
-            ),
-            (
-                "suspense_credited",
-                ledgers.suspense_credit_gate(
-                    unenrolled,
-                    "BTC/bitcoin",
-                    SuspenseReason::BelowMinimum,
-                ),
-            ),
-            ("order_accepted", ledgers.order_accepted_check(unenrolled)),
-            (
-                "withdrawal_requested",
-                ledgers
-                    .request_check(unenrolled, "USDT/ethereum", minimum, 0, 0, u128::MAX)
-                    .map(|_| ()),
-            ),
-        ];
-        for (kind, result) in checks {
-            let error = result.expect_err(kind);
-            assert!(error.to_string().contains("enrolled"), "{kind}: {error}");
-        }
-        enrol_a001(&mut ledgers);
-        assert!(
-            ledgers
-                .check_address(enrolled, "BTC/bitcoin", BTC_ADDRESS)
-                .expect("address")
-                .is_none()
-        );
-        ledgers
-            .credit_gate(enrolled, "BTC/bitcoin")
-            .expect("credited");
-        ledgers
-            .suspense_credit_gate(enrolled, "BTC/bitcoin", SuspenseReason::BelowMinimum)
-            .expect("suspense credited");
-        ledgers
-            .order_accepted_check(enrolled)
-            .expect("order accepted");
-        ledgers
-            .request_check(enrolled, "USDT/ethereum", minimum, 0, 0, u128::MAX)
-            .expect("withdrawal requested");
-        let error = ledgers
-            .check_address(AccountId::new(0xa002), "BTC/bitcoin", BTC_ADDRESS)
-            .expect_err("another unenrolled account");
-        assert!(error.to_string().contains("enrolled"), "{error}");
-    }
-
-    fn assert_refused(result: Result<(), WriterError>, needle: &str, what: &str) {
-        let error = result.expect_err(what);
-        assert!(error.to_string().contains(needle), "{what}: {error}");
-    }
-
-    fn funding_stop_blocks_only_addresses(ledgers: &mut Ledgers, account: AccountId) {
-        let minimum = ledgers.rail("USDT/ethereum").expect("rail").minimum;
-        apply_pilot(ledgers, &record_at(24)).expect("funding stop on");
-        assert!(ledgers.flagged("USDT/ethereum", RailFlag::FundingStop));
-        ledgers
-            .credit_gate(account, "USDT/ethereum")
-            .expect("funding stop leaves credits");
-        ledgers
-            .suspense_credit_gate(account, "USDT/ethereum", SuspenseReason::BelowMinimum)
-            .expect("funding stop leaves suspense credits");
-        ledgers
-            .request_check(account, "USDT/ethereum", minimum, 0, 0, u128::MAX)
-            .expect("funding stop leaves withdrawal requests");
-        assert_refused(
-            ledgers
-                .check_address(account, "USDT/ethereum", USDT_ADDRESS)
-                .map(|_| ()),
-            "funding stop",
-            "funding stop stops address display",
-        );
-        apply_pilot(ledgers, &record_at(25)).expect("funding stop off");
-        assert!(!ledgers.flagged("USDT/ethereum", RailFlag::FundingStop));
-        ledgers
-            .check_address(account, "USDT/ethereum", USDT_ADDRESS)
-            .expect("open rail takes an address");
-    }
-
-    fn pause_blocks_credits_addresses_and_prepares(ledgers: &mut Ledgers, account: AccountId) {
-        let minimum = ledgers.rail("USDT/ethereum").expect("rail").minimum;
-        apply_pilot(ledgers, &record_at(42)).expect("pause");
-        assert!(ledgers.flagged("USDT/ethereum", RailFlag::Paused));
-        assert_refused(
-            ledgers.credit_gate(account, "USDT/ethereum"),
-            "paused",
-            "paused rail refuses credits",
-        );
-        assert_refused(
-            ledgers.suspense_credit_gate(account, "USDT/ethereum", SuspenseReason::BelowMinimum),
-            "paused",
-            "paused rail refuses suspense credits",
-        );
-        assert_refused(
-            ledgers.suspense_credit_gate(account, "USDT/ethereum", SuspenseReason::RailStopped),
-            "paused",
-            "paused rail refuses a rail_stopped entry",
-        );
-        assert_refused(
-            ledgers
-                .check_address(account, "USDT/ethereum", OTHER_USDT_ADDRESS)
-                .map(|_| ()),
-            "paused",
-            "paused rail stops address display",
-        );
-        ledgers
-            .request_check(account, "USDT/ethereum", minimum, 0, 0, u128::MAX)
-            .expect("paused rail leaves withdrawal requests");
-        ledgers
-            .order_accepted_check(account)
-            .expect("pause does not stop orders");
-        insert_withdrawal(
-            ledgers,
-            1,
-            "USDT/ethereum",
-            Asset::Usdt,
-            AttemptKind::Send,
-            &[],
-        );
-        assert_refused(
-            ledgers.prepare_check(1, 2, AttemptKind::Send).map(|_| ()),
-            "paused",
-            "paused rail refuses a send",
-        );
-        ledgers
-            .prepare_check(1, 2, AttemptKind::Cancel)
-            .expect("paused rail takes a cancel");
-    }
-
-    fn pause_blocks_broadcasts_and_the_asset(ledgers: &mut Ledgers) {
-        assert_refused(
-            ledgers.broadcast_check(1, 1).map(|_| ()),
-            "paused",
-            "paused rail refuses a first broadcast",
-        );
-        insert_withdrawal(
-            ledgers,
-            2,
-            "USDT/ethereum",
-            Asset::Usdt,
-            AttemptKind::Send,
-            &[BroadcastResult::Broadcast],
-        );
-        ledgers
-            .broadcast_check(2, 1)
-            .expect("paused rail takes a rebroadcast");
-        insert_withdrawal(
-            ledgers,
-            5,
-            "USDT/ethereum",
-            Asset::Usdt,
-            AttemptKind::Send,
-            &[BroadcastResult::Refused],
-        );
-        assert_refused(
-                authorized: BTreeMap::new(),
-            ledgers.broadcast_check(5, 1).map(|_| ()),
-            "paused",
-            "paused rail refuses a broadcast after only a refusal",
-        );
-        insert_withdrawal(
-            ledgers,
-            6,
-            "USDT/ethereum",
     fn authorization_fixture(rail: &str, asset: Asset, id: u64) -> Ledgers {
         let mut ledgers = pilot_ledgers();
         insert_withdrawal(&mut ledgers, id, rail, asset, AttemptKind::Send, &[]);
@@ -4229,6 +4229,184 @@ mod tests {
             .expect_err("authorized");
     }
 
+    #[test]
+    fn unenrolled_accounts_cannot_act() {
+        let mut ledgers = pilot_ledgers();
+        let unenrolled = AccountId::new(2);
+        let enrolled = AccountId::new(0xa001);
+        let minimum = ledgers.rail("USDT/ethereum").expect("rail").minimum;
+        let checks = [
+            (
+                "deposit_address",
+                ledgers
+                    .check_address(unenrolled, "BTC/bitcoin", BTC_ADDRESS)
+                    .map(|_| ()),
+            ),
+            (
+                "deposit_credited",
+                ledgers.credit_gate(unenrolled, "BTC/bitcoin"),
+            ),
+            (
+                "suspense_credited",
+                ledgers.suspense_credit_gate(
+                    unenrolled,
+                    "BTC/bitcoin",
+                    SuspenseReason::BelowMinimum,
+                ),
+            ),
+            ("order_accepted", ledgers.order_accepted_check(unenrolled)),
+            (
+                "withdrawal_requested",
+                ledgers
+                    .request_check(unenrolled, "USDT/ethereum", minimum, 0, 0, u128::MAX)
+                    .map(|_| ()),
+            ),
+        ];
+        for (kind, result) in checks {
+            let error = result.expect_err(kind);
+            assert!(error.to_string().contains("enrolled"), "{kind}: {error}");
+        }
+        enrol_a001(&mut ledgers);
+        assert!(
+            ledgers
+                .check_address(enrolled, "BTC/bitcoin", BTC_ADDRESS)
+                .expect("address")
+                .is_none()
+        );
+        ledgers
+            .credit_gate(enrolled, "BTC/bitcoin")
+            .expect("credited");
+        ledgers
+            .suspense_credit_gate(enrolled, "BTC/bitcoin", SuspenseReason::BelowMinimum)
+            .expect("suspense credited");
+        ledgers
+            .order_accepted_check(enrolled)
+            .expect("order accepted");
+        ledgers
+            .request_check(enrolled, "USDT/ethereum", minimum, 0, 0, u128::MAX)
+            .expect("withdrawal requested");
+        let error = ledgers
+            .check_address(AccountId::new(0xa002), "BTC/bitcoin", BTC_ADDRESS)
+            .expect_err("another unenrolled account");
+        assert!(error.to_string().contains("enrolled"), "{error}");
+    }
+
+    fn assert_refused(result: Result<(), WriterError>, needle: &str, what: &str) {
+        let error = result.expect_err(what);
+        assert!(error.to_string().contains(needle), "{what}: {error}");
+    }
+
+    fn funding_stop_blocks_only_addresses(ledgers: &mut Ledgers, account: AccountId) {
+        let minimum = ledgers.rail("USDT/ethereum").expect("rail").minimum;
+        apply_pilot(ledgers, &record_at(24)).expect("funding stop on");
+        assert!(ledgers.flagged("USDT/ethereum", RailFlag::FundingStop));
+        ledgers
+            .credit_gate(account, "USDT/ethereum")
+            .expect("funding stop leaves credits");
+        ledgers
+            .suspense_credit_gate(account, "USDT/ethereum", SuspenseReason::BelowMinimum)
+            .expect("funding stop leaves suspense credits");
+        ledgers
+            .request_check(account, "USDT/ethereum", minimum, 0, 0, u128::MAX)
+            .expect("funding stop leaves withdrawal requests");
+        assert_refused(
+            ledgers
+                .check_address(account, "USDT/ethereum", USDT_ADDRESS)
+                .map(|_| ()),
+            "funding stop",
+            "funding stop stops address display",
+        );
+        apply_pilot(ledgers, &record_at(25)).expect("funding stop off");
+        assert!(!ledgers.flagged("USDT/ethereum", RailFlag::FundingStop));
+        ledgers
+            .check_address(account, "USDT/ethereum", USDT_ADDRESS)
+            .expect("open rail takes an address");
+    }
+
+    fn pause_blocks_credits_addresses_and_prepares(ledgers: &mut Ledgers, account: AccountId) {
+        let minimum = ledgers.rail("USDT/ethereum").expect("rail").minimum;
+        apply_pilot(ledgers, &record_at(42)).expect("pause");
+        assert!(ledgers.flagged("USDT/ethereum", RailFlag::Paused));
+        assert_refused(
+            ledgers.credit_gate(account, "USDT/ethereum"),
+            "paused",
+            "paused rail refuses credits",
+        );
+        assert_refused(
+            ledgers.suspense_credit_gate(account, "USDT/ethereum", SuspenseReason::BelowMinimum),
+            "paused",
+            "paused rail refuses suspense credits",
+        );
+        assert_refused(
+            ledgers.suspense_credit_gate(account, "USDT/ethereum", SuspenseReason::RailStopped),
+            "paused",
+            "paused rail refuses a rail_stopped entry",
+        );
+        assert_refused(
+            ledgers
+                .check_address(account, "USDT/ethereum", OTHER_USDT_ADDRESS)
+                .map(|_| ()),
+            "paused",
+            "paused rail stops address display",
+        );
+        ledgers
+            .request_check(account, "USDT/ethereum", minimum, 0, 0, u128::MAX)
+            .expect("paused rail leaves withdrawal requests");
+        ledgers
+            .order_accepted_check(account)
+            .expect("pause does not stop orders");
+        insert_withdrawal(
+            ledgers,
+            1,
+            "USDT/ethereum",
+            Asset::Usdt,
+            AttemptKind::Send,
+            &[],
+        );
+        assert_refused(
+            ledgers.prepare_check(1, 2, AttemptKind::Send).map(|_| ()),
+            "paused",
+            "paused rail refuses a send",
+        );
+        ledgers
+            .prepare_check(1, 2, AttemptKind::Cancel)
+            .expect("paused rail takes a cancel");
+    }
+
+    fn pause_blocks_broadcasts_and_the_asset(ledgers: &mut Ledgers) {
+        assert_refused(
+            ledgers.broadcast_check(1, 1).map(|_| ()),
+            "paused",
+            "paused rail refuses a first broadcast",
+        );
+        insert_withdrawal(
+            ledgers,
+            2,
+            "USDT/ethereum",
+            Asset::Usdt,
+            AttemptKind::Send,
+            &[BroadcastResult::Broadcast],
+        );
+        ledgers
+            .broadcast_check(2, 1)
+            .expect("paused rail takes a rebroadcast");
+        insert_withdrawal(
+            ledgers,
+            5,
+            "USDT/ethereum",
+            Asset::Usdt,
+            AttemptKind::Send,
+            &[BroadcastResult::Refused],
+        );
+        assert_refused(
+            ledgers.broadcast_check(5, 1).map(|_| ()),
+            "paused",
+            "paused rail refuses a broadcast after only a refusal",
+        );
+        insert_withdrawal(
+            ledgers,
+            6,
+            "USDT/ethereum",
             Asset::Usdt,
             AttemptKind::Send,
             &[BroadcastResult::Unknown],

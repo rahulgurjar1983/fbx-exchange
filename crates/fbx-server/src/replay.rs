@@ -258,6 +258,11 @@ fn custody_again(
 ) -> Result<(), WriterError> {
     let again = |e: WriterError| WriterError::replay(r.position, e);
     match event {
+        CustodyEvent::Pilot(pilot)
+            if matches!(pilot.as_ref(), fbx_journal::PilotEvent::Prepared { .. }) =>
+        {
+            book.prepare(tx, event).map(|_| ()).map_err(again)
+        }
         CustodyEvent::Pilot(_) => book
             .pilot_inventory(tx, event.clone())
             .map(|_| ())

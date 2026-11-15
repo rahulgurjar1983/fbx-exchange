@@ -799,6 +799,7 @@ fn withdrawal_of(v: &Value) -> Result<Withdrawal, String> {
             .ok_or("a hold past 2^128")?,
         state: state_of(get(v, "state"))?,
         attempts,
+        authorized: BTreeMap::new(),
         broadcasts,
         completions: outcomes_of(get(v, "completions"))?,
         paid_twice: outcomes_of(get(v, "paid_twice"))?,

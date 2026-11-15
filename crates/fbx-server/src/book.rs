@@ -398,6 +398,9 @@ impl Book {
                 | PilotKind::RailClosing { .. }
                 | PilotKind::FundingStop { .. },
             ) => None,
+            PilotEvent::Kind(PilotKind::AttemptAuthorized { id, .. }) => {
+                Some(self.custody()?.withdrawal_account(*id)?)
+            }
             PilotEvent::HouseAddress { base, .. } => match base.as_ref() {
                 CustodyEvent::HouseAddress { asset, .. } => Some(ledger_id(Ledger::House, *asset)),
                 _ => return Err(WriterError::refused("not a house address")),
@@ -410,7 +413,7 @@ impl Book {
             .ok_or_else(|| WriterError::refused("pilot record before custody"))?;
         if !matches!(
             pilot.as_ref(),
-            PilotEvent::Kind(PilotKind::FundingStop { .. })
+            PilotEvent::Kind(PilotKind::FundingStop { .. } | PilotKind::AttemptAuthorized { .. })
         ) {
             let hash = next.pilot_hash()?;
             next.consume_pilot_signature(&event, hash, tx.chain.head().position.generation())?;
@@ -1059,9 +1062,22 @@ impl Book {
         event: &CustodyEvent,
     ) -> Result<Position, WriterError> {
         self.require_pilot_state()?;
+        let base = match event {
+            CustodyEvent::Pilot(pilot) => match pilot.as_ref() {
+                fbx_journal::PilotEvent::Prepared { base, fence } => {
+                    self.custody()?.check_fence(*fence)?;
+                    base.as_ref()
+                }
+                _ => return Err(WriterError::refused("not a withdrawal_prepared")),
+            },
+            _ if self.custody()?.is_mainnet() => {
+                return Err(WriterError::refused("mainnet preparation requires a fence"));
+            }
+            _ => event,
+        };
         let CustodyEvent::WithdrawalPrepared {
             id, attempt, kind, ..
-        } = event
+        } = base
         else {
             return Err(WriterError::refused("not a withdrawal_prepared"));
         };
