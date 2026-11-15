@@ -1715,3 +1715,101 @@ async fn the_database_refuses_every_format_2_kind_in_a_format_1_generation() {
         3
     );
 }
+
+#[tokio::test]
+async fn custody_lease_row_starts_without_a_holder() {
+    let db = fresh().await;
+    let mut w = writer(&db, "a", Duration::from_secs(30)).await;
+    assert_eq!(w.custody_lease(None, false).await.expect("read"), (0, None));
+    let raw = connect(&db.writer_url).await;
+    for sql in [
+        "SELECT * FROM custody_lease",
+        "UPDATE custody_lease SET token = 9",
+        "DELETE FROM custody_lease",
+        "INSERT INTO custody_lease VALUES (1, 0, NULL)",
+    ] {
+        assert_eq!(
+            raw.batch_execute(sql).await.expect_err(sql).code(),
+            Some(&tokio_postgres::error::SqlState::INSUFFICIENT_PRIVILEGE)
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_grant_advances_the_persisted_token() {
+    let db = fresh().await;
+    let mut w = writer(&db, "a", Duration::from_secs(30)).await;
+    assert_eq!(
+        w.custody_lease(Some(1), true).await.expect("grant"),
+        (1, Some(1))
+    );
+    assert_eq!(
+        w.custody_lease(Some(2), true).await.expect("grant"),
+        (2, Some(2))
+    );
+    assert_eq!(
+        w.custody_lease(None, false).await.expect("read"),
+        (2, Some(2))
+    );
+    let admin = connect(&db.admin_url).await;
+    admin
+        .execute("UPDATE custody_lease SET token = 9223372036854775807", &[])
+        .await
+        .expect("set maximum");
+    w.custody_lease(Some(3), true).await.unwrap_err();
+    assert_eq!(
+        w.custody_lease(None, false).await.expect("unchanged"),
+        (i64::MAX, Some(2))
+    );
+}
+
+#[tokio::test]
+async fn a_renewal_keeps_the_persisted_token() {
+    let db = fresh().await;
+    let mut w = writer(&db, "a", Duration::from_secs(30)).await;
+    w.custody_lease(Some(42), true).await.expect("grant");
+    assert_eq!(
+        w.custody_lease(Some(42), false).await.expect("renew"),
+        (1, Some(42))
+    );
+    w.custody_lease(Some(43), false).await.unwrap_err();
+    assert_eq!(
+        w.custody_lease(None, false).await.expect("read"),
+        (1, Some(42))
+    );
+}
+
+#[tokio::test]
+async fn a_fenced_writer_cannot_change_the_custody_row() {
+    let db = fresh().await;
+    let mut a = writer(&db, "a", SHORT).await;
+    a.custody_lease(Some(1), true).await.expect("grant");
+    let admin = connect(&db.admin_url).await;
+    admin
+        .execute("UPDATE lease SET expires_at = '-infinity'", &[])
+        .await
+        .expect("expire");
+    let mut b = writer(&db, "b", Duration::from_secs(30)).await;
+    assert!(
+        a.custody_lease(Some(2), true)
+            .await
+            .expect_err("grant fenced")
+            .is_fenced()
+    );
+    assert!(
+        a.custody_lease(Some(1), false)
+            .await
+            .expect_err("renew fenced")
+            .is_fenced()
+    );
+    assert!(
+        a.custody_lease(None, false)
+            .await
+            .expect_err("read fenced")
+            .is_fenced()
+    );
+    assert_eq!(
+        b.custody_lease(None, false).await.expect("unchanged"),
+        (1, Some(1))
+    );
+}
