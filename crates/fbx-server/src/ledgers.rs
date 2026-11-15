@@ -4041,6 +4041,7 @@ mod tests {
             &[BroadcastResult::Refused],
         );
         assert_refused(
+                authorized: BTreeMap::new(),
             ledgers.broadcast_check(5, 1).map(|_| ()),
             "paused",
             "paused rail refuses a broadcast after only a refusal",
@@ -4049,6 +4050,185 @@ mod tests {
             ledgers,
             6,
             "USDT/ethereum",
+    fn authorization_fixture(rail: &str, asset: Asset, id: u64) -> Ledgers {
+        let mut ledgers = pilot_ledgers();
+        insert_withdrawal(&mut ledgers, id, rail, asset, AttemptKind::Send, &[]);
+        let w = ledgers.withdrawals.get_mut(&id).expect("withdrawal");
+        w.state = State::Requested;
+        w.attempts.clear();
+        let time = record_at(28).time;
+        ledgers.key_state.wallets.insert(
+            (rail.to_owned(), String::new()),
+            InventoryWallet {
+                state: WalletStatus::Active,
+                added: time,
+                active_at: time,
+                recovery: None,
+            },
+        );
+        ledgers.houses.insert(
+            (rail.to_owned(), "house".to_owned()),
+            Position::new(Generation::new(0), 0),
+        );
+        ledgers
+    }
+
+    fn authorize(
+        ledgers: &mut Ledgers,
+        id: u64,
+        attempt: u64,
+        fence: u64,
+        kind: &str,
+        input: fbx_journal::InputsOrNonce,
+    ) -> Result<(), WriterError> {
+        let event = CustodyEvent::Pilot(Box::new(fbx_journal::PilotEvent::Kind(
+            fbx_journal::PilotKind::AttemptAuthorized {
+                amount: if kind == "cancel" { "0" } else { "1" }.to_owned(),
+                attempt,
+                destination: if kind == "cancel" { "house" } else { "" }.to_owned(),
+                fence,
+                id,
+                inputs_or_nonce: input,
+                kind: kind.to_owned(),
+            },
+        )));
+        ledgers.inventory_transition(
+            &event,
+            Position::new(Generation::new(0), 1),
+            record_at(28).time,
+        )
+    }
+
+    #[test]
+    fn authorization_numbers_and_fences_never_go_backwards() {
+        let mut l = authorization_fixture("USDT/ethereum", Asset::Usdt, 1);
+        assert!(
+            authorize(
+                &mut l,
+                1,
+                2,
+                2,
+                "send",
+                fbx_journal::InputsOrNonce::Nonce(1)
+            )
+            .is_err()
+        );
+        authorize(
+            &mut l,
+            1,
+            1,
+            2,
+            "send",
+            fbx_journal::InputsOrNonce::Nonce(1),
+        )
+        .expect("first");
+        assert!(
+            authorize(
+                &mut l,
+                1,
+                2,
+                1,
+                "cancel",
+                fbx_journal::InputsOrNonce::Nonce(1)
+            )
+            .is_err()
+        );
+        authorize(
+            &mut l,
+            1,
+            2,
+            2,
+            "cancel",
+            fbx_journal::InputsOrNonce::Nonce(1),
+        )
+        .expect("cancel");
+    }
+
+    #[test]
+    fn bitcoin_replacements_conflict_with_every_live_attempt() {
+        let mut l = authorization_fixture("BTC/bitcoin", Asset::Btc, 1);
+        let input = |vout| {
+            fbx_journal::InputsOrNonce::Outpoints(vec![fbx_journal::Outpoint {
+                txid: "00".repeat(32),
+                vout,
+            }])
+        };
+        authorize(&mut l, 1, 1, 1, "send", input(0)).expect("first");
+        assert!(authorize(&mut l, 1, 2, 1, "cancel", input(1)).is_err());
+        authorize(&mut l, 1, 2, 1, "cancel", input(0)).expect("conflict");
+    }
+
+    #[test]
+    fn ethereum_reservations_are_shared_across_rails() {
+        let mut l = authorization_fixture("USDT/ethereum", Asset::Usdt, 1);
+        authorize(
+            &mut l,
+            1,
+            1,
+            1,
+            "send",
+            fbx_journal::InputsOrNonce::Nonce(4),
+        )
+        .expect("first");
+        insert_withdrawal(
+            &mut l,
+            2,
+            "ETH/ethereum",
+            Asset::Eth,
+            AttemptKind::Send,
+            &[],
+        );
+        let w = l.withdrawals.get_mut(&2).expect("withdrawal");
+        w.state = State::Requested;
+        w.attempts.clear();
+        let time = record_at(28).time;
+        l.key_state.wallets.insert(
+            ("ETH/ethereum".to_owned(), String::new()),
+            InventoryWallet {
+                state: WalletStatus::Active,
+                added: time,
+                active_at: time,
+                recovery: None,
+            },
+        );
+        assert!(
+            authorize(
+                &mut l,
+                2,
+                1,
+                1,
+                "send",
+                fbx_journal::InputsOrNonce::Nonce(4)
+            )
+            .is_err()
+        );
+        authorize(
+            &mut l,
+            2,
+            1,
+            1,
+            "send",
+            fbx_journal::InputsOrNonce::Nonce(5),
+        )
+        .expect("new nonce");
+    }
+
+    #[test]
+    fn authorized_withdrawal_cannot_be_cancelled() {
+        let mut l = authorization_fixture("USDT/ethereum", Asset::Usdt, 1);
+        authorize(
+            &mut l,
+            1,
+            1,
+            1,
+            "send",
+            fbx_journal::InputsOrNonce::Nonce(1),
+        )
+        .expect("first");
+        l.cancel_check(AccountId::new(0xa001), 1)
+            .expect_err("authorized");
+    }
+
             Asset::Usdt,
             AttemptKind::Send,
             &[BroadcastResult::Unknown],
