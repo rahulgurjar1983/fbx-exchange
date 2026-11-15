@@ -4710,6 +4710,7 @@ async fn a_recovery_after_a_limits_change_keeps_the_changed_limits() {
 }
 
 const TO: &str = "bcrt1qtesterwithdrawaladdressxxxxxxxxxxx";
+const OTHER_TO: &str = "bcrt1qtesterwithdrawaladdressyyyyyyyyyyy";
 const USDT_TO: &str = "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC";
 const DAY: u64 = 86_400_000_000;
 
@@ -4734,6 +4735,20 @@ async fn withdraw(
 async fn cancel(w: &mut Writer, account: AccountId, id: u64) -> Result<Position, WriterError> {
     w.cancel_withdrawal(account, id, UtcMicros::new(T0 + 3_000))
         .await
+}
+
+async fn off_terms(w: &mut Writer, rail: &str, to: &str, amount: u128) -> Option<Reason> {
+    w.request_withdrawal(
+        A,
+        rail,
+        to.to_owned(),
+        amount,
+        1,
+        UtcMicros::new(T0 + 3_000),
+    )
+    .await
+    .expect_err("a client_id reused with other terms")
+    .reason()
 }
 
 fn btc_balance(available: i128, held: u128) -> (Option<AccountId>, Body) {
@@ -4800,13 +4815,23 @@ async fn a_withdrawal_request_holds_its_amount_and_its_cancel_returns_it_once() 
     let id = requested.seq();
     let count = records.len();
     assert_eq!(
-        withdraw(&mut writer, A, 20_000, 1, T0 + 3_000)
+        withdraw(&mut writer, A, 30_000, 1, T0 + 3_000)
             .await
-            .expect_err("a client_id reused with another amount")
-            .reason(),
-        Some(Reason::ClientId),
-        "a client_id reused with other terms is refused"
+            .expect("repeat"),
+        requested
     );
+    assert_eq!(writer.records().await.expect("records").len(), count);
+    for (name, rail, to, amount) in [
+        ("another amount", BTC_RAIL, TO, 20_000),
+        ("another address", BTC_RAIL, OTHER_TO, 30_000),
+        ("another rail", USDT_RAIL, TO, 30_000),
+    ] {
+        assert_eq!(
+            off_terms(&mut writer, rail, to, amount).await,
+            Some(Reason::ClientId),
+            "a client_id reused with {name} is refused"
+        );
+    }
     for (name, refused) in [
         ("an unknown id", cancel(&mut writer, A, 1).await),
         (
@@ -4842,6 +4867,7 @@ async fn a_withdrawal_request_holds_its_amount_and_its_cancel_returns_it_once() 
         cancelled,
         "a repeated cancel answers the first after a restart"
     );
+    assert_eq!(writer.engine().funds(A).btc_available, 50_000);
     assert_eq!(
         withdraw(&mut writer, A, 20_000, 1, T0 + 3_000)
             .await
@@ -8569,7 +8595,7 @@ async fn replay_refuses_a_reconciliation_whose_equation_owed_cut_or_entries_brea
     let cases = reconciliation_forgeries();
     for (name, forge, taken) in cases {
         let w = world().await;
-        let (cut, at, owed) = reconciled_journal(&w).await;
+        let (cut, at, owed) = Box::pin(reconciled_journal(&w)).await;
         w.forge_in(RecordFormat::Two, vec![(None, forge(cut, at, owed))])
             .await;
         tokio::time::sleep(PAST_LEASE).await;

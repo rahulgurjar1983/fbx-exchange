@@ -1541,10 +1541,12 @@ async fn a_second_install_applies_a_new_writer_password_and_a_missing_migration(
         .batch_execute(
             "DELETE FROM public.record_kind \
              WHERE kind IN ('key_created', 'key_scopes_changed', 'key_revoked'); \
-             DELETE FROM refinery_schema_history WHERE version = 13",
+             DROP FUNCTION public.fbx_custody_lease(bigint, uuid, boolean); \
+             DROP TABLE public.custody_lease; \
+             DELETE FROM refinery_schema_history WHERE version >= 13",
         )
         .await
-        .expect("the newest migration undone, as on a shard installed before it");
+        .expect("the newest migrations undone, as on a shard installed before them");
     let rotated = write(dir.path(), "rotated.password", "rotated-password\n");
     let out = install_command(&admin_url, &role, &rotated, &bucket).await;
     assert!(out.status.success(), "{}", stderr(&out));

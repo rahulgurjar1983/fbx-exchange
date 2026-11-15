@@ -91,3 +91,49 @@ fn tron_version_and_checksum() {
     assert_eq!(withdrawal_address("tron", &wrong), None);
     assert_eq!(withdrawal_address("tron", &bad), None);
 }
+
+#[test]
+fn bitcoin_legacy_networks() {
+    for (network, addresses) in [
+        (
+            "bitcoin",
+            [
+                "1BoatSLRHtKNngkdXEeobR76b53LETtpyT",
+                "3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy",
+            ],
+        ),
+        (
+            "bitcoin-testnet4",
+            [
+                "mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn",
+                "2N2JD6wb56AfK4tfmM6PwdVmoYk2dCKf4Br",
+            ],
+        ),
+        (
+            "bitcoin-regtest",
+            [
+                "mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn",
+                "2N2JD6wb56AfK4tfmM6PwdVmoYk2dCKf4Br",
+            ],
+        ),
+    ] {
+        for address in addresses {
+            assert_eq!(
+                withdrawal_address(network, address),
+                Some(address.to_owned())
+            );
+            let wrong = if network == "bitcoin" {
+                "bitcoin-testnet4"
+            } else {
+                "bitcoin"
+            };
+            assert_eq!(withdrawal_address(wrong, address), None);
+        }
+    }
+    let regtest = bech32::segwit::encode_v0(bech32::Hrp::parse("bcrt").unwrap(), &[1; 20]).unwrap();
+    assert_eq!(
+        withdrawal_address("bitcoin-regtest", &regtest),
+        Some(regtest.clone())
+    );
+    assert_eq!(withdrawal_address("bitcoin-testnet4", &regtest), None);
+}

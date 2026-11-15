@@ -16,7 +16,8 @@ use fbx_api::http::{App, AppConfig, CsrfKeys, SessionConfig, Startup, TrustedHop
 use fbx_api::keys::{Fence, FenceHook, FencePoint, Keys, MasterKey, Permissions, Scope};
 use fbx_api::signing::{hex, sign};
 use fbx_api::{
-    BackupSource, Clock, ClockHealth, FixedFeed, ManualClock, Quote, ServiceConfig, SystemClock,
+    BackupSource, Clock, ClockHealth, CustodyError, FixedFeed, ManualClock, Quote, ServiceConfig,
+    SystemClock,
 };
 use fbx_core::{AccountId, Price};
 use fbx_io::{JournalDb, SegmentStore, install};
@@ -474,6 +475,7 @@ async fn serve_writer_with<C: Clock + Send + Sync + 'static>(
         Arc::new(feed),
         ServiceConfig {
             seal_interval: Duration::from_hours(1),
+            custody_lease: fbx_budget::CUSTODY_LEASE,
         },
         Startup {
             keys: fenced_keys(&p, fence_generation).await,
@@ -1777,6 +1779,7 @@ async fn markets_states_the_acknowledged_position_before_the_first_step() {
         Arc::new(FixedFeed::new(None)),
         ServiceConfig {
             seal_interval: Duration::from_hours(1),
+            custody_lease: fbx_budget::CUSTODY_LEASE,
         },
         Startup {
             keys: Keys::new(
@@ -6341,7 +6344,7 @@ async fn deposit_address_fails_closed_when_time_is_stale_future_or_untrusted() {
         synced: false,
         ..HEALTHY
     });
-    let (_, untrusted) = s.signed(&key, 4, "GET", target, &Value::Null).await;
+    let (_, untrusted) = ticking(&clock, s.signed(&key, 4, "GET", target, &Value::Null)).await;
     assert_eq!(untrusted["state"], "pending");
 }
 
@@ -6981,6 +6984,49 @@ async fn funded_withdrawal_fixture<C: Clock + Send + Sync + 'static>(
     clear_shortage: bool,
     clock: Arc<C>,
 ) -> (Server, Option<u64>) {
+    funded_withdrawal_fixture_with_rate(frozen, paused, clear_shortage, clock, 30).await
+}
+
+async fn fund_account_b(writer: &mut Writer, rail: &str) {
+    writer
+        .handle(Request::OpenAccount(B), now_micros(), None)
+        .await
+        .expect("account B");
+    let address = "bcrt1qdepositaddressforaccountbbbbbbbbbb";
+    writer.request_address(B, rail).expect("ask B");
+    writer
+        .address(B, rail, address.to_owned(), now_micros())
+        .await
+        .expect("address B");
+    let identity = fbx_journal::Identity {
+        amount: 100_000_000_u128.into(),
+        k: 0,
+        network: "bitcoin-regtest".to_owned(),
+        to: address.to_owned(),
+        token: None,
+        txid: [9; 32],
+    };
+    writer
+        .credit(
+            rail,
+            identity,
+            fbx_journal::Block {
+                hash: [2; 32],
+                height: 1,
+            },
+            now_micros(),
+        )
+        .await
+        .expect("credit B");
+}
+
+async fn funded_withdrawal_fixture_with_rate<C: Clock + Send + Sync + 'static>(
+    frozen: bool,
+    paused: bool,
+    clear_shortage: bool,
+    clock: Arc<C>,
+    rate: u32,
+) -> (Server, Option<u64>) {
     let p = parts().await;
     let mut writer = custody_writer_with_extra_rails(&p, true).await;
     let rail = "BTC/bitcoin-regtest";
@@ -7010,6 +7056,7 @@ async fn funded_withdrawal_fixture<C: Clock + Send + Sync + 'static>(
         )
         .await
         .expect("credit");
+    fund_account_b(&mut writer, rail).await;
     let first = if frozen || paused {
         let first = writer
             .request_withdrawal(
@@ -7062,8 +7109,8 @@ async fn funded_withdrawal_fixture<C: Clock + Send + Sync + 'static>(
     }
     archive_all(&mut writer).await;
     let mut cfg = config();
-    cfg.withdrawal_burst = 30;
-    cfg.withdrawal_per_minute = 30;
+    cfg.withdrawal_burst = rate;
+    cfg.withdrawal_per_minute = rate;
     let server = Box::pin(serve_writer(p, clock, cfg, writer)).await;
     (server, first)
 }
@@ -7195,6 +7242,77 @@ async fn withdrawal_repeat_and_limit_refusal_after_daily_limit_is_spent() {
 }
 
 #[tokio::test]
+async fn withdrawal_clock_precedes_a_spent_earlier_day_limit() {
+    let (s, _, clock) = funded_withdrawal_server_with_freeze(false, false).await;
+    let a = s.withdraw_key(A, &["127.0.0.1/32"]).await;
+    let b = s.withdraw_key(B, &["127.0.0.1/32"]).await;
+    let day_d = clock.now().get();
+    let earlier = day_d.checked_sub(86_400_000_000).expect("previous day");
+    clock.set_now(UtcMicros::new(earlier));
+    let (status, first) = ticking(
+        &clock,
+        s.call(&a, "POST", "/v1/withdrawals", withdrawal("0.05")),
+    )
+    .await;
+    assert_eq!(status, 201, "{first}");
+    clock.set_now(UtcMicros::new(day_d));
+    let (status, second) = ticking(
+        &clock,
+        s.call(&b, "POST", "/v1/withdrawals", withdrawal("0.001")),
+    )
+    .await;
+    assert_eq!(status, 201, "{second}");
+    let before = s.app.journal_head().await.expect("head");
+    clock.set_now(UtcMicros::new(earlier));
+    let mut body = withdrawal("0.0001");
+    body["client_id"] = json!(2);
+    let (status, answer) = s.call(&a, "POST", "/v1/withdrawals", body).await;
+    assert_eq!(
+        (status, answer["code"].as_str()),
+        (503, Some("clock")),
+        "{answer}"
+    );
+    assert_eq!(s.app.journal_head().await.expect("head"), before);
+}
+
+#[tokio::test]
+async fn withdrawal_rate_limit_is_shared_by_routes_and_isolated_by_account() {
+    let (s, _) = funded_withdrawal_fixture_with_rate(
+        false,
+        false,
+        false,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        1,
+    )
+    .await;
+    let a = s.withdraw_key(A, &["127.0.0.1/32"]).await;
+    let b = s.withdraw_key(B, &["127.0.0.1/32"]).await;
+    let (status, first) = s
+        .call(&a, "POST", "/v1/withdrawals", withdrawal("0.001"))
+        .await;
+    assert_eq!(status, 201, "{first}");
+    let (status, answer) = s
+        .call(&a, "POST", "/v1/withdrawals", withdrawal("0.001"))
+        .await;
+    assert_eq!(
+        (status, answer["code"].as_str()),
+        (429, Some("rate")),
+        "{answer}"
+    );
+    let target = format!("/v1/withdrawals/{}", first["id"]);
+    let (status, answer) = s.call(&a, "DELETE", &target, Value::Null).await;
+    assert_eq!(
+        (status, answer["code"].as_str()),
+        (429, Some("rate")),
+        "{answer}"
+    );
+    let (status, answer) = s
+        .call(&b, "POST", "/v1/withdrawals", withdrawal("0.001"))
+        .await;
+    assert_eq!(status, 201, "{answer}");
+}
+
+#[tokio::test]
 async fn withdrawal_paused_asset_preserves_repeat_and_conflict_order() {
     let (s, first, _) = funded_withdrawal_server_with_freeze(false, true).await;
     let key = s.withdraw_key(A, &["127.0.0.1/32"]).await;
@@ -7307,6 +7425,26 @@ async fn withdrawal_repeat_returns_the_same_id_and_conflict_writes_nothing() {
         (status, conflict["code"].as_str()),
         (409, Some("client_id"))
     );
+    let mut other_to = withdrawal("0.001");
+    other_to["to"] = json!("mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn");
+    let (status, conflict) = s.call(&key, "POST", "/v1/withdrawals", other_to).await;
+    assert_eq!(
+        (status, conflict["code"].as_str()),
+        (409, Some("client_id")),
+        "{conflict}"
+    );
+    let mut other_rail = withdrawal("0.001");
+    other_rail["asset"] = json!("USDT");
+    other_rail["network"] = json!("ethereum-anvil");
+    other_rail["to"] = json!("0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC");
+    other_rail["amount"] = json!("1");
+    let (status, conflict) = s.call(&key, "POST", "/v1/withdrawals", other_rail).await;
+    assert_eq!(
+        (status, conflict["code"].as_str()),
+        (409, Some("client_id")),
+        "{conflict}"
+    );
+
     assert_eq!(s.app.journal_head().await.expect("head"), before);
     let (status, balance) = s.call(&read, "GET", "/v1/balance", Value::Null).await;
     assert_eq!(status, 200, "{balance}");
@@ -7388,6 +7526,95 @@ async fn withdrawal_answer_waits_until_the_balance_is_archived() {
 }
 
 #[tokio::test]
+async fn withdrawal_cancel_answer_waits_until_the_balance_is_archived() {
+    let s = funded_withdrawal_server().await;
+    let key = s.withdraw_key(A, &["127.0.0.1/32"]).await;
+    let (status, created) = s
+        .call(&key, "POST", "/v1/withdrawals", withdrawal("0.001"))
+        .await;
+    assert_eq!(status, 201, "{created}");
+    let target = format!("/v1/withdrawals/{}", created["id"]);
+    let db = connect(&s.parts.journal_admin).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let sample: i64 = loop {
+            let sample: Option<i64> = db
+                .query_one(
+                    "SELECT max(seq) FROM journal WHERE kind = 'clock_sample'",
+                    &[],
+                )
+                .await
+                .expect("the startup sample")
+                .get(0);
+            if let Some(sample) = sample {
+                break sample;
+            }
+            tokio::time::sleep(fbx_budget::TICK).await;
+        };
+        loop {
+            let (status, body) = reqwest_lite::Client::new()
+                .send(s.addr, "GET", "/v1/markets", &[], Vec::new())
+                .await;
+            let v: Value = serde_json::from_slice(&body).expect("json");
+            let archived = status == 200
+                && v["watermark"]["seq"]
+                    .as_u64()
+                    .is_some_and(|seq| i64::try_from(seq).is_ok_and(|seq| seq >= sample));
+            if archived {
+                break;
+            }
+            tokio::time::sleep(fbx_budget::TICK).await;
+        }
+    })
+    .await
+    .expect("the startup step is archived before the bucket is held");
+    s.parts.cut.hold(true);
+    let answer = s.call(&key, "DELETE", &target, Value::Null);
+    tokio::pin!(answer);
+    loop {
+        tokio::select! {
+            result = &mut answer => panic!("answer escaped archive wait: {result:?}"),
+            () = tokio::time::sleep(fbx_budget::TICK) => {}
+        }
+        let count: i64 = db
+            .query_one(
+                "SELECT count(*) FROM journal WHERE kind = 'withdrawal_cancelled'",
+                &[],
+            )
+            .await
+            .expect("count")
+            .get(0);
+        if count == 1 {
+            break;
+        }
+    }
+    s.parts.cut.hold(false);
+    let (status, body) = answer.await;
+    assert_eq!(status, 200, "{body}");
+    let cancelled: i64 = db
+        .query_one(
+            "SELECT max(seq) FROM journal WHERE kind = 'withdrawal_cancelled'",
+            &[],
+        )
+        .await
+        .expect("cancelled")
+        .get(0);
+    let balance_seq = u64::try_from(cancelled)
+        .expect("sequence")
+        .checked_add(1)
+        .expect("balance sequence");
+    assert_eq!(body["watermark"]["seq"].as_u64(), Some(balance_seq));
+    let kind: String = db
+        .query_one(
+            "SELECT kind FROM journal WHERE seq = $1",
+            &[&i64::try_from(balance_seq).expect("sequence")],
+        )
+        .await
+        .expect("balance record")
+        .get(0);
+    assert_eq!(kind, "balance");
+}
+
+#[tokio::test]
 async fn concurrent_withdrawals_with_conflicting_terms_create_one_record() {
     let s = funded_withdrawal_server().await;
     let first = s.withdraw_key(A, &["127.0.0.1/32"]).await;
@@ -7439,6 +7666,7 @@ async fn withdrawal_cancel_is_private_and_returns_the_hold() {
     let (status, balance) = s.call(&owner, "GET", "/v1/balance", Value::Null).await;
     assert_eq!(status, 200, "{balance}");
     assert_eq!(balance["btc_held"], "0");
+    assert_eq!(balance["btc_available"], "100000000");
 }
 
 #[tokio::test]
@@ -7591,4 +7819,71 @@ async fn withdrawal_cancel_after_preparation_is_refused() {
         )
         .await;
     assert_eq!((status, answer["code"].as_str()), (409, Some("state")));
+}
+
+#[tokio::test]
+async fn a_fenced_writer_neither_grants_nor_renews() {
+    let s = server().await;
+    let token = s.app.custody_lease(1).await.expect("grant");
+    connect(&s.parts.journal_admin)
+        .await
+        .execute("UPDATE lease SET epoch = epoch + 1 WHERE id = 1", &[])
+        .await
+        .expect("fence");
+    assert!(matches!(
+        s.app.custody_lease(1).await,
+        Err(CustodyError::Failed(_))
+    ));
+    assert!(matches!(
+        s.app.custody_lease(2).await,
+        Err(CustodyError::Failed(_))
+    ));
+    let row = connect(&s.parts.journal_admin)
+        .await
+        .query_one("SELECT token, holder::text FROM custody_lease", &[])
+        .await
+        .expect("row");
+    assert_eq!(row.get::<_, i64>(0), token);
+    assert_eq!(
+        row.get::<_, String>(1).replace('-', ""),
+        format!("{:032x}", 1)
+    );
+}
+
+#[tokio::test]
+async fn a_grant_waits_until_a_checked_write_commits() {
+    let p = parts().await;
+    let mut writer = custody_address_writer(&p).await;
+    writer
+        .request_address(A, "BTC/bitcoin-regtest")
+        .expect("ask");
+    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+    let s = Box::pin(serve_writer(p, Arc::clone(&clock), config(), writer)).await;
+    let token = s.app.custody_lease(1).await.expect("grant");
+    let (checked, resume, write) = s
+        .app
+        .pause_custody_address_for_test(
+            1,
+            token,
+            A,
+            "BTC/bitcoin-regtest".to_owned(),
+            "bcrt1qdepositaddressforaccountaaaaaaaaaa".to_owned(),
+        )
+        .await
+        .expect("dispatch");
+    checked.await.expect("checked");
+    clock.advance(fbx_budget::CUSTODY_LEASE);
+    let mut grant = s
+        .app
+        .queue_custody_lease_for_test(2)
+        .await
+        .expect("queue grant");
+    assert!(matches!(
+        grant.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+    resume.send(()).expect("resume");
+    let position = write.await.expect("write reply").expect("write");
+    assert!(grant.await.expect("task").expect("grant") > token);
+    assert!(s.app.journal_head().await.expect("head").seq() >= position.seq());
 }
