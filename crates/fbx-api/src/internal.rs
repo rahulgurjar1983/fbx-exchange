@@ -1,7 +1,10 @@
+use std::collections::BTreeMap;
+
 use axum::Router;
 use axum::extract::State;
-use axum::extract::rejection::JsonRejection;
+use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::http::StatusCode;
+use axum::response::IntoResponse;
 use serde_json::{Value, json};
 
 type Reply = (StatusCode, axum::Json<Value>);
@@ -54,6 +57,10 @@ pub fn custody_api(service: crate::http::ServiceHandle) -> Router {
     Router::new()
         .route("/internal/v1/address", axum::routing::post(address))
         .route("/internal/v1/lease", axum::routing::post(lease))
+        .route(
+            "/internal/v1/verified_run",
+            axum::routing::get(verified_run),
+        )
         .with_state(service)
 }
 
@@ -102,6 +109,26 @@ async fn lease(
             axum::Json(serde_json::json!({"token":token, "lease_ms":service.custody_lease_ms()})),
         ),
         Err(error) => failed(&error),
+    }
+}
+
+async fn verified_run(
+    State(service): State<crate::http::ServiceHandle>,
+    query: Result<axum::extract::Query<BTreeMap<String, String>>, QueryRejection>,
+) -> axum::response::Response {
+    let Ok(axum::extract::Query(query)) = query else {
+        return malformed().into_response();
+    };
+    if !query.is_empty() {
+        return malformed().into_response();
+    }
+    match service.verified_run_position().await {
+        Ok(run) => (
+            StatusCode::OK,
+            axum::Json(crate::internal_protocol::VerifiedRunAnswer::new(&run)),
+        )
+            .into_response(),
+        Err(error) => failed(&error).into_response(),
     }
 }
 

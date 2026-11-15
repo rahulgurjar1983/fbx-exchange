@@ -1060,6 +1060,12 @@ impl Writer {
         self.chain.head().position
     }
 
+    /// The bucket this writer archives to.
+    #[must_use]
+    pub fn bucket(&self) -> &str {
+        self.store.bucket()
+    }
+
     /// The last record the bucket has acknowledged, as of the last archive step.
     #[must_use]
     pub const fn acknowledged(&self) -> Option<Checkpoint> {

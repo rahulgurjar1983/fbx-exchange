@@ -4,7 +4,7 @@ use fbx_journal::{
     OperatorSignature, Position, ProofAttempt, Spender, UtcMicros, hard_maximum,
 };
 use num_bigint::BigUint;
-use serde::{Deserialize, Deserializer, de};
+use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::str::FromStr;
@@ -277,6 +277,14 @@ fn time_value(value: &Value) -> Result<UtcMicros, String> {
         return Err("time not as YYYY-MM-DDThh:mm:ss.ffffffZ".to_owned());
     }
     Ok(t)
+}
+
+fn time_text(time: UtcMicros) -> String {
+    let nanos = i128::from(time.get())
+        .checked_mul(1_000)
+        .expect("a time in range");
+    let stamp = time::OffsetDateTime::from_unix_timestamp_nanos(nanos).expect("a time in range");
+    stamp.format(TIME_FORMAT).expect("a time in range")
 }
 
 fn bounded<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
@@ -1145,12 +1153,43 @@ impl<T> WriteAnswer<T> {
     }
 }
 
+/// A verified-run read's answer: the backup position the service holds and the trusted time it
+/// read it at.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct VerifiedRunAnswer {
+    /// The backup bucket.
+    pub bucket: String,
+    /// The active generation, as 32 lower-case hexadecimal digits.
+    pub generation: String,
+    /// The journal sequence number of the verified checkpoint.
+    pub seq: u64,
+    /// The checkpoint record's hash, as 64 lower-case hexadecimal digits.
+    pub hash: String,
+    /// The trusted time of the verification, as YYYY-MM-DDThh:mm:ss.ffffffZ.
+    pub verified_at: String,
+}
+
+impl VerifiedRunAnswer {
+    /// Builds the answer from the position and time the service read at this use.
+    #[must_use]
+    pub fn new(run: &crate::BackupPosition) -> Self {
+        Self {
+            bucket: run.bucket.clone(),
+            generation: format!("{:032x}", run.checkpoint.position.generation().get()),
+            seq: run.checkpoint.position.seq(),
+            hash: run.checkpoint.hash.to_string(),
+            verified_at: time_text(run.verified_at),
+        }
+    }
+}
+
 /// Maps a custody service failure to its internal HTTP status and JSON answer.
 #[must_use]
 pub fn error_answer(error: &crate::CustodyError) -> (u16, serde_json::Value) {
     match error {
         crate::CustodyError::Held => (409, serde_json::json!({"code": "held"})),
         crate::CustodyError::Lease => (409, serde_json::json!({"code": "lease"})),
+        crate::CustodyError::Backup => (503, serde_json::json!({"code": "backup"})),
         crate::CustodyError::Refused(reason) => (
             409,
             serde_json::json!({"code": "refused", "reason": reason}),

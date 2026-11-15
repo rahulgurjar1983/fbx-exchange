@@ -175,6 +175,24 @@ impl ServiceHandle {
             .map_err(|e| crate::CustodyError::Failed(e.to_string()))?
     }
 
+    /// Reads the verified backup position at this use.
+    ///
+    /// # Errors
+    /// Refuses with [`crate::CustodyError::Backup`] when no position is inside the freshness
+    /// bound, or when the writer has stopped.
+    pub async fn verified_run_position(
+        &self,
+    ) -> Result<crate::BackupPosition, crate::CustodyError> {
+        let (reply, receive) = oneshot::channel();
+        self.commands
+            .send(Command::VerifiedRunPosition { reply })
+            .await
+            .map_err(|e| crate::CustodyError::Failed(e.to_string()))?;
+        receive
+            .await
+            .map_err(|e| crate::CustodyError::Failed(e.to_string()))?
+    }
+
     /// Writes an address and waits for the archive to acknowledge the head left by the call.
     ///
     /// # Errors
@@ -444,6 +462,9 @@ enum Command {
         position: crate::BackupPosition,
         hash: Option<fbx_journal::RecordHash>,
         reply: oneshot::Sender<Result<bool, String>>,
+    },
+    VerifiedRunPosition {
+        reply: oneshot::Sender<Result<crate::BackupPosition, crate::CustodyError>>,
     },
     ChangeScopes {
         change: crate::keys::PendingChange,
@@ -1236,6 +1257,7 @@ async fn run<C: Clock + 'static, F: Feed>(
                     Command::ConfigurePrimary { reply } => { service.configure_primary(); let _ = reply.send(()); }
                     Command::ConfigureBackup { bucket, reply } => { service.configure_backup(bucket); let _ = reply.send(()); }
                     Command::VerifiedRun { position, hash, reply } => { let _ = reply.send(Ok(service.verified_run(position, hash))); }
+                    Command::VerifiedRunPosition { reply } => { let _ = reply.send(service.verified_run_position()); }
                     Command::ChangeScopes { change, reply } => {
                         let result = service.change_key_scopes(change).await.map_err(|e| e.to_string());
                         let _ = reply.send(result);
@@ -1567,6 +1589,12 @@ impl Command {
             }
             Self::VerifiedRun { reply, .. } => {
                 let _ = reply.send(Err("the writer has stopped".to_owned()));
+                return;
+            }
+            Self::VerifiedRunPosition { reply } => {
+                let _ = reply.send(Err(crate::CustodyError::Failed(
+                    "the writer has stopped".to_owned(),
+                )));
                 return;
             }
             Self::CreateKey { reply, .. } => {

@@ -65,6 +65,8 @@ pub enum CustodyError {
     Held,
     /// The supplied lease is stale or expired.
     Lease,
+    /// No verified backup position is inside the freshness bound (spec 1o section 1).
+    Backup,
     /// The writer refused the request without writing.
     Refused(String),
     /// The writer failed.
@@ -767,6 +769,38 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
         self.backup
             .as_mut()
             .is_some_and(|holder| holder.accept(position, active, now, |_| hash))
+    }
+
+    pub(crate) fn verified_run_position(&mut self) -> Result<crate::BackupPosition, CustodyError> {
+        let active = self.writer.head().generation();
+        let reading = self.read();
+        let Some(now) = (!reading.fault()).then_some(reading.wall) else {
+            return Err(CustodyError::Backup);
+        };
+        if self.primary_backup {
+            let checkpoint = self
+                .writer
+                .acknowledged()
+                .filter(|checkpoint| checkpoint.position.generation() == active)
+                .ok_or(CustodyError::Backup)?;
+            return Ok(crate::BackupPosition {
+                bucket: self.writer.bucket().to_owned(),
+                checkpoint,
+                verified_at: now,
+            });
+        }
+        let Some(holder) = self.backup.as_mut() else {
+            return Err(CustodyError::Backup);
+        };
+        let held = holder
+            .position(active)
+            .cloned()
+            .ok_or(CustodyError::Backup)?;
+        if holder.inside(held.checkpoint.position, active, Some(now)) {
+            Ok(held)
+        } else {
+            Err(CustodyError::Backup)
+        }
     }
 
     pub(crate) fn address_inside(&mut self, position: Position) -> bool {
