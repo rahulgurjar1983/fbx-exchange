@@ -1543,6 +1543,8 @@ async fn a_second_install_applies_a_new_writer_password_and_a_missing_migration(
              WHERE kind IN ('key_created', 'key_scopes_changed', 'key_revoked'); \
              DROP FUNCTION public.fbx_custody_lease(bigint, uuid, boolean); \
              DROP TABLE public.custody_lease; \
+             DROP INDEX public.segment_last_idx; \
+             DROP FUNCTION public.fbx_generation_end(bigint, bigint); \
              DELETE FROM refinery_schema_history WHERE version >= 13",
         )
         .await

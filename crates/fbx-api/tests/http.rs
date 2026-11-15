@@ -9536,6 +9536,414 @@ async fn backup_position_is_no_store_and_fails_closed() {
     );
 }
 
+const SEGMENT_G2: Generation = Generation::new(0xc0ff_ee00_1122_3344_5566_7788_99aa_bbcc);
+const SEGMENT_G3: Generation = Generation::new(0x7a2c_4f3b_0c9e_5a8f_1b2c_3d4e_5f60_7182);
+
+fn generation_text(generation: Generation) -> String {
+    format!("{:032x}", generation.get())
+}
+
+fn checkpoint_of(record: &Record) -> Checkpoint {
+    Checkpoint::new(record.position, record.hash().expect("a record hash"))
+}
+
+async fn expire_segment_leases(admin: &str) {
+    connect(admin)
+        .await
+        .execute(
+            "UPDATE lease SET expires_at = clock_timestamp() - interval '1 second' WHERE id = 1",
+            &[],
+        )
+        .await
+        .expect("expire the lease");
+}
+
+struct Segmented {
+    records: Vec<Record>,
+}
+
+impl Segmented {
+    fn record(&self, seq: u64) -> &Record {
+        let index = usize::try_from(seq.checked_sub(1).expect("a sequence")).expect("in range");
+        self.records.get(index).expect("a record")
+    }
+
+    fn hash(&self, seq: u64) -> String {
+        self.record(seq).hash().expect("a hash").to_string()
+    }
+
+    fn generation(&self, seq: u64) -> String {
+        generation_text(self.record(seq).position.generation())
+    }
+
+    fn checkpoint(&self, seq: u64) -> Checkpoint {
+        checkpoint_of(self.record(seq))
+    }
+
+    fn head(&self) -> u64 {
+        self.records.last().expect("a record").position.seq()
+    }
+}
+
+async fn segmented_journal(p: &Parts) -> Segmented {
+    let mut writer = custody_address_writer(p).await;
+    writer.archive().await.expect("the launch segment");
+    for account in [B, C] {
+        writer
+            .handle(Request::OpenAccount(account), now_micros(), None)
+            .await
+            .expect("an account");
+    }
+    archive_all(&mut writer).await;
+    let first = writer.records().await.expect("records");
+    assert_eq!(first.len(), 5, "the first generation's records");
+    let parent = checkpoint_of(first.last().expect("a record"));
+    drop(writer);
+    expire_segment_leases(&p.journal_admin).await;
+    let mut db = JournalDb::connect(&p.journal_url, "segment-recovery", p.lease)
+        .await
+        .expect("the lease is free");
+    let (_, recovery) = Chain::recover(
+        SEGMENT_G2,
+        parent,
+        RecordFormat::Two,
+        Vec::new(),
+        now_micros(),
+    )
+    .expect("a recovery record");
+    db.append(&[recovery]).await.expect("append the recovery");
+    drop(db);
+    expire_segment_leases(&p.journal_admin).await;
+    let db = JournalDb::connect(&p.journal_url, "segment-g2", p.lease)
+        .await
+        .expect("the lease is free");
+    let mut writer = Writer::start(db, p.store.clone(), G1, now_micros(), TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("the recovery replays");
+    archive_all(&mut writer).await;
+    for id in 4_u128..=6 {
+        writer
+            .handle(Request::OpenAccount(AccountId::new(id)), now_micros(), None)
+            .await
+            .expect("an account");
+    }
+    archive_all(&mut writer).await;
+    let records = writer.records().await.expect("records");
+    assert_eq!(records.len(), 9, "both generations' records");
+    drop(writer);
+    expire_segment_leases(&p.journal_admin).await;
+    Segmented { records }
+}
+
+async fn segmented_server() -> (Server, Segmented) {
+    let p = parts().await;
+    let segmented = Box::pin(segmented_journal(&p)).await;
+    let db = JournalDb::connect(&p.journal_url, "segment-serve", p.lease)
+        .await
+        .expect("the lease is free");
+    let writer = Writer::start(db, p.store.clone(), G1, now_micros(), TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("the journal replays");
+    let clock = Arc::new(SystemClock::with_health(HEALTHY));
+    let s = Box::pin(serve_writer_with(
+        p,
+        clock,
+        config(),
+        writer,
+        BackupSource::None,
+    ))
+    .await;
+    (s, segmented)
+}
+
+async fn segment_page(s: &Server, query: &str) -> (u16, Value) {
+    get_json(
+        verifier_router(s),
+        &format!("/internal/v1/segment_definitions{query}"),
+    )
+    .await
+}
+
+async fn journal_record_text(s: &Server, seq: u64) -> (String, String) {
+    let seq = i64::try_from(seq).expect("a sequence");
+    let row = connect(&s.parts.journal_admin)
+        .await
+        .query_one(
+            "SELECT generation, hash FROM journal WHERE seq = $1",
+            &[&seq],
+        )
+        .await
+        .expect("the record");
+    let generation: [u8; 16] = row.get::<_, Vec<u8>>(0).try_into().expect("a generation");
+    let hash: [u8; 32] = row.get::<_, Vec<u8>>(1).try_into().expect("a hash");
+    (
+        format!("{:032x}", u128::from_be_bytes(generation)),
+        fbx_journal::RecordHash::from_bytes(hash).to_string(),
+    )
+}
+
+#[tokio::test]
+async fn segment_pages_keep_the_first_head_and_include_inherited_segments() {
+    let (s, segmented) = Box::pin(segmented_server()).await;
+    wait_for_startup_archive(&s).await;
+    let g1 = segmented.generation(1);
+    let g2 = segmented.generation(6);
+    assert_eq!(g1, generation_text(G1));
+    assert_eq!(g2, generation_text(SEGMENT_G2));
+    assert_eq!(segmented.head(), 9);
+    let sample_seq = segmented.head().checked_add(1).expect("a sequence");
+    let (sample_generation, sample_hash) = journal_record_text(&s, sample_seq).await;
+    assert_eq!(
+        sample_generation, g2,
+        "the startup sample is in the active generation"
+    );
+    let head = json!({"seq": sample_seq, "hash": sample_hash});
+    let (status, first) = segment_page(&s, "?limit=2").await;
+    assert_eq!(status, 200, "{first}");
+    assert_eq!(first["generation"], json!(g2), "{first}");
+    assert_eq!(first["head"], head, "{first}");
+    assert_eq!(
+        first["segments"],
+        json!([
+            {"generation": g1, "first_seq": 1, "last_seq": 3, "end_hash": segmented.hash(3)},
+            {"generation": g1, "first_seq": 4, "last_seq": 5, "end_hash": segmented.hash(5)},
+        ]),
+        "the first page holds the first generation's segments: {first}"
+    );
+    assert_eq!(first["next"], json!(5), "{first}");
+    let (status, second) =
+        segment_page(&s, &format!("?generation={g2}&after=5&through=9&limit=1")).await;
+    assert_eq!(status, 200, "{second}");
+    assert_eq!(
+        second["head"], head,
+        "the walk keeps its first head: {second}"
+    );
+    assert_eq!(
+        second["segments"],
+        json!([{"generation": g2, "first_seq": 6, "last_seq": 6, "end_hash": segmented.hash(6)}]),
+        "{second}"
+    );
+    assert_eq!(second["next"], json!(6), "{second}");
+    let (status, third) = segment_page(&s, &format!("?generation={g2}&after=6&through=9")).await;
+    assert_eq!(status, 200, "{third}");
+    assert_eq!(
+        third["head"], head,
+        "the walk keeps its first head: {third}"
+    );
+    assert_eq!(
+        third["segments"],
+        json!([{"generation": g2, "first_seq": 7, "last_seq": 9, "end_hash": segmented.hash(9)}]),
+        "{third}"
+    );
+    assert_eq!(
+        third["next"],
+        json!(9),
+        "the walk continues past the first head's generation: {third}"
+    );
+    let (status, fourth) = segment_page(
+        &s,
+        &format!("?generation={g2}&after=9&through={sample_seq}"),
+    )
+    .await;
+    assert_eq!(status, 200, "{fourth}");
+    assert_eq!(
+        fourth["head"], head,
+        "the walk keeps its first head: {fourth}"
+    );
+    assert_eq!(
+        fourth["segments"],
+        json!([{"generation": sample_generation, "first_seq": sample_seq, "last_seq": sample_seq, "end_hash": sample_hash}]),
+        "{fourth}"
+    );
+    assert_eq!(fourth["next"], Value::Null, "{fourth}");
+    let (status, all) = segment_page(&s, "").await;
+    assert_eq!(status, 200, "{all}");
+    assert_eq!(
+        all["segments"].as_array().map(Vec::len),
+        Some(5),
+        "the default limit serves every segment: {all}"
+    );
+    assert_eq!(all["next"], Value::Null, "{all}");
+    let (status, after_head) = segment_page(
+        &s,
+        &format!("?generation={g2}&after={sample_seq}&through={sample_seq}"),
+    )
+    .await;
+    assert_eq!(status, 200, "{after_head}");
+    assert_eq!(after_head["head"], head, "{after_head}");
+    assert_eq!(after_head["segments"], json!([]), "{after_head}");
+    assert_eq!(after_head["next"], Value::Null, "{after_head}");
+}
+
+#[tokio::test]
+async fn segment_walk_rejects_invalid_cursors_bounds_and_limits() {
+    let (s, segmented) = Box::pin(segmented_server()).await;
+    wait_for_startup_archive(&s).await;
+    let g2 = segmented.generation(6);
+    let malformed = [
+        "?generation=".to_owned(),
+        "?generation=zz".to_owned(),
+        "?generation=6F1C3E2A9B8D4F7E0A1B2C3D4E5F6071".to_owned(),
+        "?generation=6f1c3e2a9b8d4f7e0a1b2c3d4e5f60".to_owned(),
+        "?generation=6f1c3e2a9b8d4f7e0a1b2c3d4e5f60710a".to_owned(),
+        "?after=".to_owned(),
+        "?after=-1".to_owned(),
+        "?after=%2B1".to_owned(),
+        "?after=01".to_owned(),
+        "?after=1.5".to_owned(),
+        "?after=abc".to_owned(),
+        "?after=4".to_owned(),
+        "?after=9223372036854775808".to_owned(),
+        "?through=".to_owned(),
+        "?through=-1".to_owned(),
+        "?through=01".to_owned(),
+        "?through=7".to_owned(),
+        "?through=8".to_owned(),
+        "?through=11".to_owned(),
+        "?after=5&through=3".to_owned(),
+        "?limit=0".to_owned(),
+        "?limit=101".to_owned(),
+        "?limit=0100".to_owned(),
+        "?limit=-1".to_owned(),
+        "?limit=abc".to_owned(),
+        "?limit=".to_owned(),
+        "?limit=1.5".to_owned(),
+        "?limit=9223372036854775808".to_owned(),
+        "?unknown=1".to_owned(),
+        "?limit=1&limit=2".to_owned(),
+        "?after=0&after=0".to_owned(),
+        format!("?generation={g2}&generation={g2}"),
+    ];
+    for query in malformed {
+        let (status, answer) = segment_page(&s, &query).await;
+        assert_eq!(status, 400, "{query}: {answer}");
+        assert_eq!(answer, json!({"code": "malformed"}), "{query}: {answer}");
+    }
+    let served = [
+        "?limit=1".to_owned(),
+        "?limit=100".to_owned(),
+        "?after=0".to_owned(),
+        "?after=3".to_owned(),
+        "?through=10".to_owned(),
+        format!("?generation={g2}&after=5&through=9"),
+        "?after=9&through=9".to_owned(),
+    ];
+    for query in served {
+        let (status, answer) = segment_page(&s, &query).await;
+        assert_eq!(status, 200, "{query}: {answer}");
+    }
+    let (status, one) = segment_page(&s, "?limit=1").await;
+    assert_eq!(status, 200, "{one}");
+    assert_eq!(one["segments"].as_array().map(Vec::len), Some(1), "{one}");
+    assert_eq!(one["next"], json!(3), "{one}");
+}
+
+#[tokio::test]
+async fn a_generation_change_invalidates_a_segment_walk() {
+    let p = parts().await;
+    let segmented = Box::pin(segmented_journal(&p)).await;
+    let db = JournalDb::connect(&p.journal_url, "segment-walk", p.lease)
+        .await
+        .expect("the lease is free");
+    let writer = Writer::start(db, p.store.clone(), G1, now_micros(), TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("the journal replays");
+    let clock = Arc::new(SystemClock::with_health(HEALTHY));
+    let s = Box::pin(serve_writer_with(
+        p,
+        clock,
+        config(),
+        writer,
+        BackupSource::None,
+    ))
+    .await;
+    wait_for_startup_archive(&s).await;
+    let g2 = segmented.generation(6);
+    let (status, first) = segment_page(&s, &format!("?generation={g2}&limit=2")).await;
+    assert_eq!(status, 200, "{first}");
+    assert_eq!(first["next"], json!(5), "{first}");
+    let parent = segmented.checkpoint(9);
+    let mut standby_parts = parts().await;
+    standby_parts.lease = Duration::from_secs(30);
+    let standby = custody_address_writer(&standby_parts).await;
+    s.app
+        .replace_writer_for_test(standby)
+        .await
+        .expect("release the old writer");
+    let (replacement, checkpoint) = recover_waiting_journal(&s, parent, true).await;
+    s.app
+        .replace_writer_for_test(replacement)
+        .await
+        .expect("install the recovered writer");
+    let (status, changed) = segment_page(&s, &format!("?generation={g2}&after=5&through=9")).await;
+    assert_eq!(
+        (status, changed["code"].as_str()),
+        (409, Some("generation")),
+        "the old walk's next page is refused: {changed}"
+    );
+    let g3 = generation_text(SEGMENT_G3);
+    assert_eq!(checkpoint.position.seq(), 10);
+    let (status, fresh) = segment_page(&s, "").await;
+    assert_eq!(status, 200, "{fresh}");
+    assert_eq!(fresh["generation"], json!(g3), "{fresh}");
+    assert_eq!(
+        fresh["head"],
+        json!({"seq": 10, "hash": checkpoint.hash.to_string()}),
+        "{fresh}"
+    );
+    assert_eq!(
+        fresh["segments"],
+        json!([
+            {"generation": segmented.generation(1), "first_seq": 1, "last_seq": 3, "end_hash": segmented.hash(3)},
+            {"generation": segmented.generation(1), "first_seq": 4, "last_seq": 5, "end_hash": segmented.hash(5)},
+            {"generation": g2, "first_seq": 6, "last_seq": 6, "end_hash": segmented.hash(6)},
+            {"generation": g2, "first_seq": 7, "last_seq": 9, "end_hash": segmented.hash(9)},
+            {"generation": g3, "first_seq": 10, "last_seq": 10, "end_hash": checkpoint.hash.to_string()},
+        ]),
+        "the fresh walk keeps every inherited segment's generation: {fresh}"
+    );
+    assert_eq!(fresh["next"], Value::Null, "{fresh}");
+    drop(standby_parts);
+}
+
+#[tokio::test]
+async fn a_source_error_never_returns_a_partial_page() {
+    let mut p = parts().await;
+    let segmented = Box::pin(segmented_journal(&p)).await;
+    let pg = Cut::new(host_port(&p.journal_url)).await;
+    let proxied = through(&p.journal_url, pg.addr);
+    p.api_journal_url = proxied.clone();
+    let db = JournalDb::connect(&proxied, "segment-proxy", p.lease)
+        .await
+        .expect("the lease is free");
+    let writer = Writer::start(db, p.store.clone(), G1, now_micros(), TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("the journal replays");
+    let clock = Arc::new(SystemClock::with_health(HEALTHY));
+    let s = Box::pin(serve_writer_with(
+        p,
+        clock,
+        config(),
+        writer,
+        BackupSource::None,
+    ))
+    .await;
+    wait_for_startup_archive(&s).await;
+    let g2 = segmented.generation(6);
+    let (status, first) = segment_page(&s, "?limit=2").await;
+    assert_eq!(status, 200, "{first}");
+    assert_eq!(first["next"], json!(5), "{first}");
+    pg.silence();
+    let (status, unavailable) =
+        segment_page(&s, &format!("?generation={g2}&after=5&through=9")).await;
+    assert_eq!(status, 503, "{unavailable}");
+    assert_eq!(
+        unavailable,
+        json!({"code": "unavailable"}),
+        "a source failure returns no page: {unavailable}"
+    );
+}
+
 fn transfer_identity(to: &str, amount: u128, txid: u8, token: Option<&str>) -> Value {
     json!({
         "amount": amount.to_string(),

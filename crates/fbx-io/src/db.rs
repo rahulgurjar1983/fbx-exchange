@@ -975,3 +975,17 @@ pub struct Published {
     /// the report "may have been published earlier".
     pub earlier: bool,
 }
+
+#[cfg(test)]
+mod segment_bound_tests {
+    use super::segment_fits;
+
+    #[test]
+    fn segment_size_bound_accepts_under_and_rejects_over() {
+        let limit = fbx_budget::SEGMENT_BODY_MAX;
+        assert!(segment_fits(0, limit));
+        assert!(segment_fits(limit, limit));
+        assert!(segment_fits(limit.checked_sub(1).expect("a size"), limit));
+        assert!(!segment_fits(limit.checked_add(1).expect("a size"), limit));
+    }
+}
