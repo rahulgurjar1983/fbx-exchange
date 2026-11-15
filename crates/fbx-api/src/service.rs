@@ -21,6 +21,8 @@ const SKIPS_PER_STEP: usize = fbx_budget::SKIPS_PER_STEP;
 pub struct ServiceConfig {
     /// The seal interval (spec 1 rule 1): seals fall on its multiples of UTC time.
     pub seal_interval: Duration,
+    /// The custody lease duration.
+    pub custody_lease: Duration,
 }
 
 impl ServiceConfig {
@@ -30,6 +32,9 @@ impl ServiceConfig {
     ///
     /// Says why an interval is not allowed.
     pub fn check(&self) -> Result<(), String> {
+        if self.custody_lease.is_zero() || self.custody_lease.as_millis() > u128::from(u64::MAX) {
+            return Err("invalid custody lease duration".to_owned());
+        }
         let nanos = self.seal_interval.as_nanos();
         let hour = fbx_budget::MAX_SEAL_INTERVAL.as_nanos();
         if !(fbx_budget::MIN_SEAL_INTERVAL..=fbx_budget::MAX_SEAL_INTERVAL)
@@ -51,6 +56,17 @@ impl ServiceConfig {
         }
         Ok(())
     }
+}
+
+/// A custody lease refusal or writer failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CustodyError {
+    /// Another holder has a live lease.
+    Held,
+    /// The supplied lease is stale or expired.
+    Lease,
+    /// The writer failed.
+    Failed(String),
 }
 
 /// What the on-call needs to see: the last archive and snapshot failures, each cleared by the
@@ -147,6 +163,8 @@ pub struct Service<C, F> {
     feed: F,
     config: ServiceConfig,
     started: Duration,
+    custody_grace: Duration,
+    custody: Option<(u128, i64, Duration)>,
     observed: Duration,
     trusted: Option<(u64, Duration)>,
     next_seal: Option<u64>,
@@ -189,6 +207,10 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
             health.synced.then_some((now, health.error_ns))
         });
         let mono = clock.monotonic();
+        let remaining = config
+            .custody_lease
+            .saturating_sub(writer.lease_acquired_elapsed());
+        let custody_grace = mono.checked_add(remaining).expect("custody grace in range");
         let mut unarchived = VecDeque::new();
         let mut inherited = None;
         if !acknowledges(&writer, writer.head()) {
@@ -216,6 +238,8 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
             feed,
             config,
             started: mono,
+            custody_grace,
+            custody: None,
             observed: mono,
             trusted: None,
             next_seal,
@@ -235,6 +259,86 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
                 synced: false,
             },
         }
+    }
+
+    /// Grants or renews the custody lease under the writer's lease.
+    ///
+    /// # Errors
+    /// Refuses a competing holder or a failed writer.
+    pub async fn custody_lease(&mut self, holder: u128) -> Result<i64, CustodyError> {
+        let now = self.clock.monotonic();
+        let (token, persisted) = self
+            .writer
+            .custody_lease(None, false)
+            .await
+            .map_err(|e| CustodyError::Failed(e.to_string()))?;
+        let expiry = self
+            .custody
+            .map_or(self.custody_grace, |(_, _, expiry)| expiry);
+        if persisted != Some(holder) && persisted.is_some() && now < expiry {
+            return Err(CustodyError::Held);
+        }
+        let grant = persisted != Some(holder);
+        let deadline = now
+            .checked_add(self.config.custody_lease)
+            .ok_or_else(|| CustodyError::Failed("custody expiry overflow".to_owned()))?;
+        let (updated, actual) = self
+            .writer
+            .custody_lease(Some(holder), grant)
+            .await
+            .map_err(|e| CustodyError::Failed(e.to_string()))?;
+        if actual != Some(holder) || (!grant && updated != token) {
+            return Err(CustodyError::Failed("custody row changed".to_owned()));
+        }
+        self.custody = Some((holder, updated, deadline));
+        Ok(updated)
+    }
+
+    /// Checks the holder, token and monotonic expiry of a custody write.
+    ///
+    /// # Errors
+    /// Refuses a stale or expired lease.
+    pub fn check_custody(&self, holder: u128, token: i64) -> Result<(), CustodyError> {
+        if self.custody.is_some_and(|(h, t, expiry)| {
+            h == holder && t == token && self.clock.monotonic() < expiry
+        }) {
+            Ok(())
+        } else {
+            Err(CustodyError::Lease)
+        }
+    }
+
+    /// Checks a custody lease and writes an address in one service turn.
+    ///
+    /// # Errors
+    /// Refuses a stale lease or a failed write.
+    pub async fn custody_address(
+        &mut self,
+        holder: u128,
+        token: i64,
+        account: fbx_core::AccountId,
+        rail: &str,
+        address: String,
+    ) -> Result<Position, CustodyError> {
+        self.check_custody(holder, token)?;
+        self.custody_address_checked(account, rail, address).await
+    }
+
+    pub(crate) async fn custody_address_checked(
+        &mut self,
+        account: fbx_core::AccountId,
+        rail: &str,
+        address: String,
+    ) -> Result<Position, CustodyError> {
+        let reading = self.read();
+        let (now, _) = self.stamp(&reading);
+        let position = self
+            .writer
+            .address(account, rail, address, now)
+            .await
+            .map_err(|e| CustodyError::Failed(e.to_string()))?;
+        self.wrote();
+        Ok(position)
     }
 
     /// Does whatever is due now: the clock check, the times due (at most a thousand missed ones

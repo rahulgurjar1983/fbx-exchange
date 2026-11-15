@@ -229,6 +229,29 @@ enum CreationError {
 
 enum Command {
     #[cfg(feature = "test-util")]
+    CustodyAddressPaused {
+        holder: u128,
+        token: i64,
+        account: AccountId,
+        rail: String,
+        address: String,
+        checked: oneshot::Sender<()>,
+        resume: oneshot::Receiver<()>,
+        reply: oneshot::Sender<Result<Position, crate::CustodyError>>,
+    },
+    CustodyLease {
+        holder: u128,
+        reply: oneshot::Sender<Result<i64, crate::CustodyError>>,
+    },
+    CustodyAddress {
+        holder: u128,
+        token: i64,
+        account: AccountId,
+        rail: String,
+        address: String,
+        reply: oneshot::Sender<Result<Position, crate::CustodyError>>,
+    },
+    #[cfg(feature = "test-util")]
     PauseRepliesForTest {
         paused: bool,
         reply: oneshot::Sender<()>,
@@ -337,6 +360,110 @@ fn check_rate_config(config: &AppConfig) -> Result<(), String> {
 }
 
 impl App {
+    /// Queues a lease request without waiting for its answer.
+    ///
+    /// # Errors
+    /// Fails if the service task has stopped.
+    #[cfg(feature = "test-util")]
+    pub async fn queue_custody_lease_for_test(
+        &self,
+        holder: u128,
+    ) -> Result<oneshot::Receiver<Result<i64, crate::CustodyError>>, String> {
+        let (reply, receive) = oneshot::channel();
+        self.state
+            .commands
+            .send(Command::CustodyLease { holder, reply })
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(receive)
+    }
+
+    /// Dispatches a custody address write paused after its lease check.
+    ///
+    /// # Errors
+    /// Fails if the service task has stopped.
+    #[cfg(feature = "test-util")]
+    pub async fn pause_custody_address_for_test(
+        &self,
+        holder: u128,
+        token: i64,
+        account: AccountId,
+        rail: String,
+        address: String,
+    ) -> Result<
+        (
+            oneshot::Receiver<()>,
+            oneshot::Sender<()>,
+            oneshot::Receiver<Result<Position, crate::CustodyError>>,
+        ),
+        String,
+    > {
+        let (checked_tx, checked) = oneshot::channel();
+        let (resume, resume_rx) = oneshot::channel();
+        let (reply, result) = oneshot::channel();
+        self.state
+            .commands
+            .send(Command::CustodyAddressPaused {
+                holder,
+                token,
+                account,
+                rail,
+                address,
+                checked: checked_tx,
+                resume: resume_rx,
+                reply,
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok((checked, resume, result))
+    }
+
+    /// Grants or renews a custody lease in the service task.
+    ///
+    /// # Errors
+    /// Refuses a competing holder or a stopped writer.
+    pub async fn custody_lease(&self, holder: u128) -> Result<i64, crate::CustodyError> {
+        let (reply, receive) = oneshot::channel();
+        self.state
+            .commands
+            .send(Command::CustodyLease { holder, reply })
+            .await
+            .map_err(|e| crate::CustodyError::Failed(e.to_string()))?;
+        receive
+            .await
+            .map_err(|e| crate::CustodyError::Failed(e.to_string()))?
+    }
+
+    /// Dispatches a custody address write in the same turn as its lease check.
+    ///
+    /// # Errors
+    /// Refuses a stale lease or a failed write.
+    pub async fn custody_address(
+        &self,
+        holder: u128,
+        token: i64,
+        account: AccountId,
+        rail: String,
+        address: String,
+    ) -> Result<Position, crate::CustodyError> {
+        let (reply, receive) = oneshot::channel();
+        self.state
+            .commands
+            .send(Command::CustodyAddress {
+                holder,
+                token,
+                account,
+                rail,
+                address,
+                reply,
+            })
+            .await
+            .map_err(|e| crate::CustodyError::Failed(e.to_string()))?;
+        receive
+            .await
+            .map_err(|e| crate::CustodyError::Failed(e.to_string()))?
+    }
+
     /// Sets the response wait bound for a recovery test.
     #[cfg(feature = "test-util")]
     pub fn set_answer_wait_for_test(&self, wait: Duration) {
@@ -938,17 +1065,16 @@ async fn run<C: Clock + 'static, F: Feed>(
                     Command::PauseRepliesForTest { paused, reply } => { replies_paused = paused; let _ = reply.send(()); }
                     #[cfg(feature = "test-util")]
                     Command::ReplaceWriterForTest { writer, reply } => { service.replace_writer_for_test(*writer); let _ = reply.send(()); }
+                    #[cfg(feature = "test-util")]
+                    command @ Command::CustodyAddressPaused { .. } => paused_custody_address(&mut service, command).await,
+                    Command::CustodyLease { holder, reply } => { let _ = reply.send(service.custody_lease(holder).await); }
+                    Command::CustodyAddress { holder, token, account, rail, address, reply } => { let _ = reply.send(service.custody_address(holder, token, account, &rail, address).await); }
                     Command::PendingDepositAnswers { reply } => { let _ = reply.send(pending.iter().filter(|(_, answer, _)| answer.deposit.is_some()).count()); }
                     Command::AddressRequests { rail, reply } => { let _ = reply.send(service.writer().address_requests(&rail)); }
                     Command::JournalHead { reply } => { let _ = reply.send(service.writer().head()); }
                     Command::ConfigurePrimary { reply } => { service.configure_primary(); let _ = reply.send(()); }
-                    Command::ConfigureBackup { bucket, reply } => {
-                        service.configure_backup(bucket);
-                        let _ = reply.send(());
-                    }
-                    Command::VerifiedRun { position, hash, reply } => {
-                        let _ = reply.send(Ok(service.verified_run(position, hash)));
-                    }
+                    Command::ConfigureBackup { bucket, reply } => { service.configure_backup(bucket); let _ = reply.send(()); }
+                    Command::VerifiedRun { position, hash, reply } => { let _ = reply.send(Ok(service.verified_run(position, hash))); }
                     Command::ChangeScopes { change, reply } => {
                         let result = service.change_key_scopes(change).await.map_err(|e| e.to_string());
                         let _ = reply.send(result);
@@ -1019,6 +1145,39 @@ async fn run<C: Clock + 'static, F: Feed>(
             continue;
         }
         pending = release_ready(&mut service, pending);
+    }
+}
+
+#[cfg(feature = "test-util")]
+async fn paused_custody_address<C: Clock + 'static, F: Feed>(
+    service: &mut Service<C, F>,
+    command: Command,
+) {
+    if let Command::CustodyAddressPaused {
+        holder,
+        token,
+        account,
+        rail,
+        address,
+        checked,
+        resume,
+        reply,
+    } = command
+    {
+        let result = match service.check_custody(holder, token) {
+            Ok(()) => {
+                let _ = checked.send(());
+                if resume.await.is_ok() {
+                    service
+                        .custody_address_checked(account, &rail, address)
+                        .await
+                } else {
+                    Err(crate::CustodyError::Failed("pause cancelled".to_owned()))
+                }
+            }
+            Err(error) => Err(error),
+        };
+        let _ = reply.send(result);
     }
 }
 
@@ -1137,6 +1296,25 @@ fn release_ready<C: Clock + 'static, F: Feed>(
 impl Command {
     fn reply(self, outcome: Result<Answer, Fail>) {
         let reply = match self {
+            #[cfg(feature = "test-util")]
+            Self::CustodyAddressPaused { reply, .. } => {
+                let _ = reply.send(Err(crate::CustodyError::Failed(
+                    "the writer has stopped".to_owned(),
+                )));
+                return;
+            }
+            Self::CustodyLease { reply, .. } => {
+                let _ = reply.send(Err(crate::CustodyError::Failed(
+                    "the writer has stopped".to_owned(),
+                )));
+                return;
+            }
+            Self::CustodyAddress { reply, .. } => {
+                let _ = reply.send(Err(crate::CustodyError::Failed(
+                    "the writer has stopped".to_owned(),
+                )));
+                return;
+            }
             #[cfg(feature = "test-util")]
             Self::PauseRepliesForTest { reply, .. } | Self::ReplaceWriterForTest { reply, .. } => {
                 drop(reply);

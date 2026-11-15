@@ -8,16 +8,15 @@ pub fn withdrawal_address(network: &str, raw: &str) -> Option<String> {
     }
     if network.starts_with("bitcoin") {
         let expected = match network {
-            "bitcoin" => "bc",
-            "bitcoin-testnet4" => "tb",
-            "bitcoin-regtest" => "bcrt",
+            "bitcoin" => bitcoin::Network::Bitcoin,
+            "bitcoin-testnet4" => bitcoin::Network::Testnet4,
+            "bitcoin-regtest" => bitcoin::Network::Regtest,
             _ => return None,
         };
-        let (hrp, version, program) = bech32::segwit::decode(raw).ok()?;
-        if hrp.as_str() != expected {
-            return None;
-        }
-        return bech32::segwit::encode(hrp, version, &program).ok();
+        let address = raw
+            .parse::<bitcoin::Address<bitcoin::address::NetworkUnchecked>>()
+            .ok()?;
+        return Some(address.require_network(expected).ok()?.to_string());
     }
     if network.starts_with("ethereum") {
         let hex = raw.strip_prefix("0x")?;

@@ -985,6 +985,7 @@ async fn run() -> Result<(), String> {
     }
     let service = ServiceConfig {
         seal_interval: s.seal_interval,
+        custody_lease: fbx_budget::CUSTODY_LEASE,
     };
     service
         .check()

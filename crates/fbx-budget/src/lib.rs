@@ -346,3 +346,6 @@ const fn div(d: Duration, by: u32) -> Duration {
 
 /// Maximum age of a verified backup position.
 pub const VERIFIED_RUN_MAX_AGE: Duration = Duration::from_mins(5);
+
+/// The length of a custody service lease.
+pub const CUSTODY_LEASE: Duration = Duration::from_secs(30);

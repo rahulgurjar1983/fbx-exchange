@@ -721,6 +721,12 @@ impl Writer {
         Ok(())
     }
 
+    /// Time elapsed since this writer acquired its lease.
+    #[must_use]
+    pub fn lease_acquired_elapsed(&self) -> std::time::Duration {
+        self.db.acquired_elapsed()
+    }
+
     /// Reads, grants, or renews the persisted custody lease under this writer's lease.
     ///
     /// # Errors

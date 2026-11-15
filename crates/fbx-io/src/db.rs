@@ -123,6 +123,7 @@ pub struct JournalDb {
     epoch: i64,
     ttl_ms: i64,
     renewed: Instant,
+    acquired: Instant,
     trace: Option<Trace>,
 }
 
@@ -167,12 +168,14 @@ impl JournalDb {
             row = acquire => row.map_err(IoError::from_database)?.get(0),
             failed = end_blockers => return Err(failed),
         };
+        let acquired = Instant::now();
         client.batch_execute("RESET transaction_timeout").await?;
         Ok(Self {
             client,
             epoch,
             ttl_ms,
             renewed: asked,
+            acquired,
             trace: None,
         })
     }
@@ -191,6 +194,12 @@ impl JournalDb {
     pub fn traced(mut self, trace: Trace) -> Self {
         self.trace = Some(trace);
         self
+    }
+
+    /// Time elapsed since this writer acquired its lease.
+    #[must_use]
+    pub fn acquired_elapsed(&self) -> Duration {
+        self.acquired.elapsed()
     }
 
     /// When the lease was last extended: the moment just before the statement that extended it
