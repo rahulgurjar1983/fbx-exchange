@@ -2645,3 +2645,173 @@ async fn check_records_fails_on_a_gap_in_the_archive() {
     assert_eq!(code, 1, "{out}");
     assert!(out.contains("stop: gap at "), "{out}");
 }
+
+fn owner_file(dir: &Path, name: &str, contents: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = write(dir, name, contents);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+        .expect("an owner-only file");
+    path
+}
+
+#[tokio::test]
+async fn the_custody_listener_answers_lease_and_verified_run_over_mutual_tls() {
+    use rcgen::PublicKeyData;
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().expect("a directory");
+    let ca_key = rcgen::KeyPair::generate().expect("a ca key");
+    let mut ca_params = rcgen::CertificateParams::new(Vec::new()).expect("ca params");
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca_params
+        .key_usages
+        .push(rcgen::KeyUsagePurpose::KeyCertSign);
+    let ca = ca_params.self_signed(&ca_key).expect("a ca");
+    let issuer = rcgen::Issuer::new(ca_params, ca_key);
+    let leaf = |issuer: &rcgen::Issuer<'_, rcgen::KeyPair>| {
+        let key = rcgen::KeyPair::generate().expect("a leaf key");
+        let mut params =
+            rcgen::CertificateParams::new(vec!["localhost".to_owned()]).expect("leaf params");
+        params
+            .extended_key_usages
+            .push(rcgen::ExtendedKeyUsagePurpose::ClientAuth);
+        (params.signed_by(&key, issuer).expect("a leaf"), key)
+    };
+    let (client_cert, client_key) = leaf(&issuer);
+    let (other_cert, other_key) = leaf(&issuer);
+    let server =
+        rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).expect("a server cert");
+    let ca_path = owner_file(dir.path(), "custody-ca.pem", &ca.pem());
+    let cert_path = owner_file(dir.path(), "internal.pem", &server.cert.pem());
+    let key_path = owner_file(
+        dir.path(),
+        "internal-key.pem",
+        &server.signing_key.serialize_pem(),
+    );
+    let allowed = hex::encode(Sha256::digest(client_key.subject_public_key_info()));
+    let custody = free_port();
+    let settings = [
+        ("FBX_CUSTODY_LISTEN".to_owned(), custody.to_string()),
+        ("FBX_CUSTODY_CA".to_owned(), ca_path.display().to_string()),
+        ("FBX_CUSTODY_LEAF_KEYS".to_owned(), allowed),
+        (
+            "FBX_INTERNAL_CERT".to_owned(),
+            cert_path.display().to_string(),
+        ),
+        (
+            "FBX_INTERNAL_KEY".to_owned(),
+            key_path.display().to_string(),
+        ),
+    ];
+    let overrides: Vec<(&str, &str)> = settings
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    let mut x = exchange_with(SYNCED, &overrides).await;
+    x.serving().await;
+    let root = reqwest::Certificate::from_pem(server.cert.pem().as_bytes()).expect("a root");
+    let identity = reqwest::Identity::from_pem(
+        format!("{}{}", client_cert.pem(), client_key.serialize_pem()).as_bytes(),
+    )
+    .expect("an identity");
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .add_root_certificate(root)
+        .identity(identity)
+        .build()
+        .expect("a client");
+    let response = client
+        .post(format!(
+            "https://localhost:{}/internal/v1/lease",
+            custody.port()
+        ))
+        .header("content-type", "application/json")
+        .body(r#"{"holder":"00000000000000000000000000000001"}"#)
+        .send()
+        .await
+        .expect("a lease over mutual tls");
+    assert_eq!(response.status(), 200);
+    let lease: serde_json::Value =
+        serde_json::from_str(&response.text().await.expect("a lease answer"))
+            .expect("a lease answer");
+    assert_eq!(
+        lease["lease_ms"],
+        serde_json::json!(fbx_budget::CUSTODY_LEASE.as_millis())
+    );
+    let url = format!(
+        "https://localhost:{}/internal/v1/verified_run",
+        custody.port()
+    );
+    verified_run_over(&client, &url, &setting(&x, "FBX_BUCKET")).await;
+    clients_off_the_allowlist_are_refused(
+        &server.cert.pem(),
+        &other_cert.pem(),
+        &other_key.serialize_pem(),
+        &url,
+    )
+    .await;
+}
+
+async fn verified_run_over(client: &reqwest::Client, url: &str, bucket: &str) {
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .expect("a verified run over mutual tls");
+    assert_eq!(response.status(), 200);
+    let run: serde_json::Value =
+        serde_json::from_str(&response.text().await.expect("a verified run answer"))
+            .expect("a verified run answer");
+    assert_eq!(run["bucket"].as_str(), Some(bucket));
+    assert!(
+        run["generation"]
+            .as_str()
+            .is_some_and(|g| g.len() == 32 && g.bytes().all(|b| b.is_ascii_hexdigit())),
+        "{run}"
+    );
+    assert!(
+        run["hash"]
+            .as_str()
+            .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())),
+        "{run}"
+    );
+    assert!(run["seq"].as_u64().is_some(), "{run}");
+    assert!(
+        run["verified_at"]
+            .as_str()
+            .is_some_and(|t| t.ends_with('Z')),
+        "{run}"
+    );
+}
+
+async fn clients_off_the_allowlist_are_refused(
+    server_pem: &str,
+    cert_pem: &str,
+    key_pem: &str,
+    url: &str,
+) {
+    let anonymous = reqwest::Client::builder()
+        .no_proxy()
+        .add_root_certificate(
+            reqwest::Certificate::from_pem(server_pem.as_bytes()).expect("a root"),
+        )
+        .build()
+        .expect("a client");
+    assert!(
+        anonymous.get(url).send().await.is_err(),
+        "a client without a certificate is refused"
+    );
+    let unlisted_identity = reqwest::Identity::from_pem(format!("{cert_pem}{key_pem}").as_bytes())
+        .expect("an identity");
+    let unlisted = reqwest::Client::builder()
+        .no_proxy()
+        .add_root_certificate(
+            reqwest::Certificate::from_pem(server_pem.as_bytes()).expect("a root"),
+        )
+        .identity(unlisted_identity)
+        .build()
+        .expect("a client");
+    assert!(
+        unlisted.get(url).send().await.is_err(),
+        "a leaf outside the allowlist is refused"
+    );
+}
