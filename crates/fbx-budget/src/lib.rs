@@ -167,6 +167,12 @@ pub const BACKUP_STALE_AFTER: Duration = ms(900_000);
 /// The pilot's default retention after a segment's last record, seven years of 365 days
 /// (spec 1n section 1).
 pub const RECORD_RETENTION: Duration = ms(220_752_000_000);
+/// A day for interpreting S3 default retention.
+pub const RETENTION_DAY: Duration = ms(86_400_000);
+/// The minimum default retention expressed in S3 years.
+pub const RECORD_RETENTION_YEARS: i32 = 7;
+/// S3 Replication Time Control threshold in minutes.
+pub const REPLICATION_TIME_MINUTES: i32 = 15;
 
 /// One bucket attempt's bound: the lesser of [`BUCKET_ATTEMPT_MAX`] and an eighth of the lease.
 #[must_use]
@@ -306,7 +312,7 @@ pub const PATHS: &[Path] = &[
     },
     Path {
         name: "snapshot",
-        steps: &[PUT, COMMIT],
+        steps: &[UNIT, PUT, COMMIT],
     },
     Path {
         name: "finals",

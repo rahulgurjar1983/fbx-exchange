@@ -156,6 +156,7 @@ struct Settings {
     feed_ca: Option<Vec<u8>>,
     chronyc: String,
     path_style: bool,
+    pilot: Option<(String, String, String, String, String)>,
     kratos: Option<(Kratos, SessionConfig)>,
     registration_invites: Option<std::path::PathBuf>,
 }
@@ -395,6 +396,17 @@ impl Settings {
             feed_ca,
             chronyc: optional("FBX_CHRONYC", "chronyc")?,
             path_style: flag("FBX_S3_PATH_STYLE")?,
+            pilot: if production {
+                Some((
+                    required("FBX_BACKUP_BUCKET")?,
+                    required("FBX_PRIMARY_REGION")?,
+                    required("FBX_BACKUP_REGION")?,
+                    required("FBX_PRIMARY_ACCOUNT_ID")?,
+                    required("FBX_BACKUP_ACCOUNT_ID")?,
+                ))
+            } else {
+                None
+            },
             kratos: kratos()?,
             registration_invites: setting("FBX_REGISTRATION_INVITES")?
                 .map(std::path::PathBuf::from),
@@ -975,6 +987,51 @@ fn auth_proxy(
     }
 }
 
+async fn archive_store(s: &Settings) -> Result<SegmentStore, String> {
+    let s3 = if let Some((backup, primary_region, backup_region, primary_account, backup_account)) =
+        &s.pilot
+    {
+        pilot_identity(
+            &s.bucket,
+            backup,
+            primary_region,
+            backup_region,
+            s.path_style
+                || setting("AWS_ENDPOINT_URL")?.is_some()
+                || setting("AWS_ENDPOINT_URL_S3")?.is_some(),
+        )?;
+        let primary = pilot_s3_client(primary_region, s.lease).await?;
+        let replica = pilot_s3_client(backup_region, s.lease).await?;
+        check_pilot_bucket(&primary, &s.bucket, primary_region, primary_account).await?;
+        check_pilot_bucket(&replica, backup, backup_region, backup_account).await?;
+        check_pilot_replication(&primary, &s.bucket, backup, primary_account).await?;
+        primary
+    } else {
+        s3_client(s.path_style, s.lease).await
+    };
+    Ok(SegmentStore::new(s3, &s.bucket).with_body_limit(bucket_attempt(s.lease)))
+}
+
+fn pilot_identity(
+    primary: &str,
+    backup: &str,
+    primary_region: &str,
+    backup_region: &str,
+    custom_endpoint: bool,
+) -> Result<(), String> {
+    if primary.is_empty()
+        || backup.is_empty()
+        || primary == backup
+        || primary_region.is_empty()
+        || backup_region.is_empty()
+        || primary_region == backup_region
+        || custom_endpoint
+    {
+        return Err("pilot requires distinct AWS buckets in distinct regions".to_owned());
+    }
+    Ok(())
+}
+
 async fn run() -> Result<(), String> {
     let s = Settings::from_env()?;
     if !s.listen.ip().is_loopback() {
@@ -1012,8 +1069,7 @@ async fn run() -> Result<(), String> {
         follow_feed(coinbase, quotes, feed_clock).await;
         "the feed follower stopped".to_owned()
     });
-    let s3 = s3_client(s.path_style, s.lease).await;
-    let store = SegmentStore::new(s3, &s.bucket).with_body_limit(bucket_attempt(s.lease));
+    let store = archive_store(&s).await?;
     wait_for_trusted_clock(&clock).await;
     let keys_db = key_store(&s.keys_url, &mut watched).await?;
     let api_journal = connect(&s.journal_url, "FBX_JOURNAL_URL", &mut watched).await?;
@@ -1098,6 +1154,173 @@ fn bucket_attempt(lease: Duration) -> Duration {
     fbx_budget::bucket_attempt(lease)
 }
 
+async fn pilot_s3_client(region: &str, lease: Duration) -> Result<aws_sdk_s3::Client, String> {
+    if region.is_empty()
+        || !region
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err("invalid AWS region".to_owned());
+    }
+    let sdk = aws_config::defaults(BehaviorVersion::latest()).load().await;
+    let attempt = bucket_attempt(lease);
+    Ok(aws_sdk_s3::Client::from_conf(
+        aws_sdk_s3::config::Builder::from(&sdk)
+            .region(aws_sdk_s3::config::Region::new(region.to_owned()))
+            .endpoint_url(format!("https://s3.{region}.amazonaws.com"))
+            .timeout_config(
+                aws_sdk_s3::config::timeout::TimeoutConfig::builder()
+                    .operation_attempt_timeout(attempt)
+                    .read_timeout(attempt)
+                    .operation_timeout(fbx_budget::bucket_call(lease))
+                    .build(),
+            )
+            .build(),
+    ))
+}
+
+async fn check_pilot_bucket(
+    client: &aws_sdk_s3::Client,
+    bucket: &str,
+    region: &str,
+    account: &str,
+) -> Result<(), String> {
+    if account.len() != 12 || !account.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("invalid AWS bucket account ID".to_owned());
+    }
+    client
+        .head_bucket()
+        .bucket(bucket)
+        .expected_bucket_owner(account)
+        .send()
+        .await
+        .map_err(|e| format!("bucket {bucket}: {e}"))?;
+    let location = client
+        .get_bucket_location()
+        .bucket(bucket)
+        .expected_bucket_owner(account)
+        .send()
+        .await
+        .map_err(|e| format!("bucket {bucket} location: {e}"))?;
+    let actual = location
+        .location_constraint()
+        .map_or("us-east-1", |v| v.as_str());
+    if actual != region {
+        return Err(format!("bucket {bucket} is in {actual}, expected {region}"));
+    }
+    let versioning = client
+        .get_bucket_versioning()
+        .bucket(bucket)
+        .expected_bucket_owner(account)
+        .send()
+        .await
+        .map_err(|e| format!("bucket {bucket} versioning: {e}"))?;
+    if !pilot_versioning_valid(versioning.status()) {
+        return Err(format!("bucket {bucket} versioning is not enabled"));
+    }
+    let lock = client
+        .get_object_lock_configuration()
+        .bucket(bucket)
+        .expected_bucket_owner(account)
+        .send()
+        .await
+        .map_err(|e| format!("bucket {bucket} lock: {e}"))?;
+    if !pilot_lock_valid(lock.object_lock_configuration()) {
+        return Err(format!("bucket {bucket} has inadequate default retention"));
+    }
+    Ok(())
+}
+
+fn pilot_versioning_valid(status: Option<&aws_sdk_s3::types::BucketVersioningStatus>) -> bool {
+    status == Some(&aws_sdk_s3::types::BucketVersioningStatus::Enabled)
+}
+
+fn pilot_lock_valid(config: Option<&aws_sdk_s3::types::ObjectLockConfiguration>) -> bool {
+    use aws_sdk_s3::types::{ObjectLockEnabled, ObjectLockRetentionMode};
+    let Some(config) = config else {
+        return false;
+    };
+    let Some(retention) = config.rule().and_then(|r| r.default_retention()) else {
+        return false;
+    };
+    let days = retention
+        .days()
+        .and_then(|d| u64::try_from(d).ok())
+        .and_then(|d| d.checked_mul(fbx_budget::RETENTION_DAY.as_secs()));
+    let years = retention
+        .years()
+        .is_some_and(|y| y >= fbx_budget::RECORD_RETENTION_YEARS);
+    config.object_lock_enabled() == Some(&ObjectLockEnabled::Enabled)
+        && (retention.days().is_some() != retention.years().is_some())
+        && retention.mode() == Some(&ObjectLockRetentionMode::Compliance)
+        && (days.is_some_and(|d| d >= fbx_budget::RECORD_RETENTION.as_secs()) || years)
+}
+
+async fn check_pilot_replication(
+    client: &aws_sdk_s3::Client,
+    bucket: &str,
+    backup: &str,
+    account: &str,
+) -> Result<(), String> {
+    let result = client
+        .get_bucket_replication()
+        .bucket(bucket)
+        .expected_bucket_owner(account)
+        .send()
+        .await
+        .map_err(|e| format!("bucket {bucket} replication: {e}"))?;
+    if !pilot_replication_valid(result.replication_configuration(), backup) {
+        return Err(format!(
+            "bucket {bucket} has no complete replication rule for {backup}"
+        ));
+    }
+    Ok(())
+}
+
+fn pilot_replication_valid(
+    config: Option<&aws_sdk_s3::types::ReplicationConfiguration>,
+    backup: &str,
+) -> bool {
+    use aws_sdk_s3::types::{MetricsStatus, ReplicationRuleStatus, ReplicationTimeStatus};
+    let arn = format!("arn:aws:s3:::{backup}");
+    config.is_some_and(|config| {
+        !config.role().is_empty()
+            && config
+                .rules()
+                .iter()
+                .filter(|rule| {
+                    rule.status() == &ReplicationRuleStatus::Enabled
+                        && rule
+                            .destination()
+                            .is_some_and(|destination| destination.bucket() == arn)
+                })
+                .count()
+                == 1
+            && config.rules().iter().any(|rule| {
+                let all = rule.filter().is_some_and(|f| {
+                    f.prefix() == Some("") && f.tag().is_none() && f.and().is_none()
+                });
+                rule.status() == &ReplicationRuleStatus::Enabled
+                    && all
+                    && rule.destination().is_some_and(|destination| {
+                        destination.bucket() == arn
+                            && destination.replication_time().is_some_and(|r| {
+                                r.status() == &ReplicationTimeStatus::Enabled
+                                    && r.time()
+                                        .and_then(aws_sdk_s3::types::ReplicationTimeValue::minutes)
+                                        == Some(fbx_budget::REPLICATION_TIME_MINUTES)
+                            })
+                            && destination.metrics().is_some_and(|m| {
+                                m.status() == &MetricsStatus::Enabled
+                                    && m.event_threshold()
+                                        .and_then(aws_sdk_s3::types::ReplicationTimeValue::minutes)
+                                        == Some(fbx_budget::REPLICATION_TIME_MINUTES)
+                            })
+                    })
+            })
+    })
+}
+
 async fn s3_client(path_style: bool, lease: Duration) -> aws_sdk_s3::Client {
     let attempt = bucket_attempt(lease);
     let call = fbx_budget::bucket_call(lease);
@@ -1120,85 +1343,6 @@ async fn s3_client(path_style: bool, lease: Duration) -> aws_sdk_s3::Client {
 mod tests {
     use super::{CHRONY_EVERY, READING_MAX_AGE, connect, lease_ms, take_fetch};
 
-    #[tokio::test]
-    async fn a_session_opened_as_the_writer_role_lives_through_a_statement_past_its_role_bound() {
-        let base = std::env::var("FBX_TEST_DATABASE_URL")
-            .expect("FBX_TEST_DATABASE_URL: run `env=$(check/test_env.sh) && eval \"$env\"` first");
-        let tag: u64 = rand::random();
-        let (admin, connection) = tokio_postgres::connect(&base, tokio_postgres::NoTls)
-            .await
-            .expect("the test database");
-        tokio::spawn(connection);
-        let name = format!("fbx_main_{tag:016x}");
-        admin
-            .batch_execute(&format!("CREATE DATABASE {name}"))
-            .await
-            .expect("a database");
-        let _database = fbx_test_db::Dropped::new(&base, &name);
-        let (prefix, _) = base.rsplit_once('/').expect("a URL with a database");
-        let (mut db, connection) =
-            tokio_postgres::connect(&format!("{prefix}/{name}"), tokio_postgres::NoTls)
-                .await
-                .expect("the new database");
-        tokio::spawn(connection);
-        let role = format!("fbx_writer_{tag:016x}");
-        fbx_io::install(&mut db, &role, "pw")
-            .await
-            .expect("install");
-        let (scheme, rest) = prefix.split_once("://").expect("a URL");
-        let (_, host) = rest.split_once('@').expect("credentials");
-        let url = format!("{scheme}://{role}:pw@{host}/{name}");
-        let mut watched = tokio::task::JoinSet::new();
-        let client = connect(&url, "FBX_JOURNAL_URL", &mut watched)
-            .await
-            .expect("connected");
-        client.batch_execute("SELECT pg_sleep(2.5)").await.expect(
-            "a read the API bounds at 2.5 s is not ended by the role's 2 s transaction bound",
-        );
-        client
-            .batch_execute("SELECT 1")
-            .await
-            .expect("the session is still open");
-        assert!(
-            watched.try_join_next().is_none(),
-            "the connection did not end"
-        );
-    }
-
-    #[test]
-    fn a_book_that_gives_no_quote_leaves_a_usable_held_quote_to_age_out() {
-        use fbx_api::{Feed, FixedFeed, Quote};
-        use fbx_core::Price;
-        use fbx_journal::UtcMicros;
-        let held = Quote {
-            mid: Price::new(7_587_684),
-            time: UtcMicros::new(1_794_025_080_000_000),
-        };
-        let feed = FixedFeed::new(Some(held));
-        let now = UtcMicros::new(1_794_025_083_000_000);
-        let (state, _) = take_fetch(Ok(None), &feed, now);
-        assert_eq!(state, "feed_no_quote");
-        assert_eq!(feed.latest(), Some(held));
-    }
-
-    #[test]
-    fn a_lease_runs_from_15_s_to_an_hour_the_range_fbx_budget_proves() {
-        assert_eq!(lease_ms("9999").ok(), None);
-        assert_eq!(lease_ms("14999").ok(), None);
-        assert_eq!(lease_ms("15000"), Ok(15_000));
-        assert_eq!(lease_ms("3600000"), Ok(3_600_000));
-        assert_eq!(lease_ms("3600001").ok(), None);
-    }
-
-    #[test]
-    fn a_reading_outlives_the_longest_gap_between_two_reads() {
-        let longest = fbx_api::CHRONY_READ_TIMEOUT * 2 + CHRONY_EVERY;
-        assert!(
-            READING_MAX_AGE > longest,
-            "a slow chronyc must not look stale: {READING_MAX_AGE:?} against {longest:?}"
-        );
-    }
-}
     #[test]
     fn pilot_refuses_missing_or_suspended_versioning() {
         use aws_sdk_s3::types::BucketVersioningStatus;
@@ -1332,3 +1476,82 @@ mod tests {
             .expect_err("custom endpoint");
     }
 
+    #[tokio::test]
+    async fn a_session_opened_as_the_writer_role_lives_through_a_statement_past_its_role_bound() {
+        let base = std::env::var("FBX_TEST_DATABASE_URL")
+            .expect("FBX_TEST_DATABASE_URL: run `env=$(check/test_env.sh) && eval \"$env\"` first");
+        let tag: u64 = rand::random();
+        let (admin, connection) = tokio_postgres::connect(&base, tokio_postgres::NoTls)
+            .await
+            .expect("the test database");
+        tokio::spawn(connection);
+        let name = format!("fbx_main_{tag:016x}");
+        admin
+            .batch_execute(&format!("CREATE DATABASE {name}"))
+            .await
+            .expect("a database");
+        let _database = fbx_test_db::Dropped::new(&base, &name);
+        let (prefix, _) = base.rsplit_once('/').expect("a URL with a database");
+        let (mut db, connection) =
+            tokio_postgres::connect(&format!("{prefix}/{name}"), tokio_postgres::NoTls)
+                .await
+                .expect("the new database");
+        tokio::spawn(connection);
+        let role = format!("fbx_writer_{tag:016x}");
+        fbx_io::install(&mut db, &role, "pw")
+            .await
+            .expect("install");
+        let (scheme, rest) = prefix.split_once("://").expect("a URL");
+        let (_, host) = rest.split_once('@').expect("credentials");
+        let url = format!("{scheme}://{role}:pw@{host}/{name}");
+        let mut watched = tokio::task::JoinSet::new();
+        let client = connect(&url, "FBX_JOURNAL_URL", &mut watched)
+            .await
+            .expect("connected");
+        client.batch_execute("SELECT pg_sleep(2.5)").await.expect(
+            "a read the API bounds at 2.5 s is not ended by the role's 2 s transaction bound",
+        );
+        client
+            .batch_execute("SELECT 1")
+            .await
+            .expect("the session is still open");
+        assert!(
+            watched.try_join_next().is_none(),
+            "the connection did not end"
+        );
+    }
+
+    #[test]
+    fn a_book_that_gives_no_quote_leaves_a_usable_held_quote_to_age_out() {
+        use fbx_api::{Feed, FixedFeed, Quote};
+        use fbx_core::Price;
+        use fbx_journal::UtcMicros;
+        let held = Quote {
+            mid: Price::new(7_587_684),
+            time: UtcMicros::new(1_794_025_080_000_000),
+        };
+        let feed = FixedFeed::new(Some(held));
+        let now = UtcMicros::new(1_794_025_083_000_000);
+        let (state, _) = take_fetch(Ok(None), &feed, now);
+        assert_eq!(state, "feed_no_quote");
+        assert_eq!(feed.latest(), Some(held));
+    }
+
+    #[test]
+    fn a_lease_runs_from_15_s_to_an_hour_the_range_fbx_budget_proves() {
+        assert_eq!(lease_ms("9999").ok(), None);
+        assert_eq!(lease_ms("14999").ok(), None);
+        assert_eq!(lease_ms("15000"), Ok(15_000));
+        assert_eq!(lease_ms("3600000"), Ok(3_600_000));
+        assert_eq!(lease_ms("3600001").ok(), None);
+    }
+
+    #[test]
+    fn a_reading_outlives_the_longest_gap_between_two_reads() {
+        let longest = fbx_api::CHRONY_READ_TIMEOUT * 2 + CHRONY_EVERY;
+        assert!(
+            READING_MAX_AGE > longest,
+            "a slow chronyc must not look stale: {READING_MAX_AGE:?} against {longest:?}"
+        );
+    }
+}
