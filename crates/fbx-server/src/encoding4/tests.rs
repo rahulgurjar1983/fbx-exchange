@@ -170,38 +170,10 @@ fn oracle_cases() -> Vec<Value> {
     );
     let text = std::fs::read_to_string(out.join("cases.json")).expect("the cases");
     std::fs::remove_dir_all(&out).expect("the scratch directory goes");
-    let Value::Array(mut cases) = json(&text) else {
+    let Value::Array(cases) = json(&text) else {
         panic!("the cases are not an array")
     };
     assert!(cases.len() > 150, "the oracle wrote {} cases", cases.len());
-    for case in &mut cases {
-        let Value::Map(map) = case else {
-            panic!("case map")
-        };
-        if map.get("needs") != Some(&Value::Text("13".to_owned())) {
-            continue;
-        }
-        let deferred = [
-            "mainnet extended fixture",
-            "mainnet edge fixture",
-            "mainnet authorization above highest",
-            "mainnet resolution end order",
-            "mainnet broadcast wrong newest",
-            "mainnet disposition null origin",
-            "mainnet disposition false verdict",
-            "mainnet ended resolution",
-            "mainnet not-paid resolution",
-            "mainnet repeated resolution",
-            "mainnet null origin",
-            "mainnet gapped prepared attempts",
-            "mainnet unprepared attempt failure",
-        ];
-        if matches!(map.get("name"), Some(Value::Text(name)) if deferred.contains(&name.as_str())) {
-            map.insert("needs".to_owned(), Value::Text("14".to_owned()));
-        } else {
-            map.remove("needs");
-        }
-    }
     cases
 }
 
@@ -327,31 +299,104 @@ fn test_snapshot_keeps_its_existing_bytes() {
     );
 }
 
-fn needs_later_slice(case: &Value) -> bool {
-    const DEFERRED_SLICES: &[&str] = &["14"];
-    let Value::Map(map) = case else {
-        panic!("case map")
-    };
-    match map.get("needs") {
-        None => false,
-        Some(Value::Text(slice)) => {
-            assert!(
-                DEFERRED_SLICES.contains(&slice.as_str()),
-                "unknown deferred slice {slice}"
-            );
-            true
+fn mainnet_cases(names: &[&str]) {
+    let cases = oracle_cases();
+    for name in names {
+        let case = cases
+            .iter()
+            .find(|c| field(c, "name") == &Value::Text(format!("mainnet {name}")))
+            .expect("oracle case");
+        let state = field(case, "state");
+        if field(case, "taken") == &Value::Bool(true) {
+            let bytes = encode_state(state).expect("oracle accepts state");
+            assert_eq!(decode(&bytes).expect("round trip"), *state);
+        } else {
+            let error = encode_state(state).expect_err("oracle refuses state");
+            let Value::Text(fragment) = field(case, "fragment") else {
+                panic!("fragment")
+            };
+            assert!(error.contains(fragment), "{name}: {error}");
         }
-        Some(_) => panic!("invalid deferred slice"),
     }
+}
+
+fn map_mut<'a>(value: &'a mut Value, key: &str) -> &'a mut Value {
+    let Value::Map(map) = value else {
+        panic!("map")
+    };
+    map.get_mut(key).expect("field")
+}
+
+fn array_mut(value: &mut Value) -> &mut Vec<Value> {
+    let Value::Array(array) = value else {
+        panic!("array")
+    };
+    array
+}
+
+fn early_mainnet() -> Value {
+    oracle_cases()
+        .into_iter()
+        .find(|c| field(c, "name") == &Value::Text("mainnet early fixture".to_owned()))
+        .map(|c| field(&c, "state").clone())
+        .expect("fixture")
+}
+
+#[test]
+fn snapshot_refuses_inconsistent_inventory_and_enrolment() {
+    mainnet_cases(&["missing wallet field", "wallet address"]);
+    let mut state = early_mainnet();
+    array_mut(map_mut(map_mut(&mut state, "pilot"), "enrolled")).clear();
+    assert!(
+        encode_state(&state)
+            .expect_err("unenrolled")
+            .contains("acting account is not enrolled")
+    );
+    let mut state = early_mainnet();
+    let wallets = array_mut(map_mut(map_mut(&mut state, "pilot"), "owner_wallets"));
+    let wallet = &mut array_mut(&mut wallets[0])[2];
+    *map_mut(wallet, "active_at") = Value::Int(0);
+    assert!(
+        encode_state(&state)
+            .expect_err("activation delay")
+            .contains("activation delay under 24 hours")
+    );
+}
+
+#[test]
+fn snapshot_refuses_invalid_authorizations_and_fences() {
+    mainnet_cases(&["authorization above highest"]);
+}
+
+#[test]
+fn snapshot_checks_resolution_liveness_and_accounting() {
+    mainnet_cases(&[
+        "resolution end order",
+        "not-paid resolution",
+        "ended resolution",
+        "repeated resolution",
+        "broadcast wrong newest",
+        "unprepared attempt failure",
+        "disposition null origin",
+        "disposition false verdict",
+    ]);
+}
+
+#[test]
+fn snapshot_accepts_unprepared_authorization_and_null_origin() {
+    mainnet_cases(&[
+        "early fixture",
+        "extended fixture",
+        "edge fixture",
+        "null origin",
+        "gapped prepared attempts",
+    ]);
 }
 
 #[test]
 fn the_rust_encoder_refuses_every_state_the_oracle_refuses_for_the_same_reason() {
     let mut refused = 0;
     for case in oracle_cases() {
-        if needs_later_slice(&case) {
-            continue;
-        }
         if field(&case, "taken") != &Value::Bool(false) {
             continue;
         }
@@ -379,9 +424,6 @@ fn the_rust_encoder_makes_the_oracles_bytes_for_every_valid_state_and_reads_them
     let published = include_str!("../../../../check/snapshot_encoding_4.hex");
     let mut taken = 0;
     for case in oracle_cases() {
-        if needs_later_slice(&case) {
-            continue;
-        }
         if field(&case, "taken") != &Value::Bool(true) {
             continue;
         }
@@ -852,9 +894,6 @@ fn a_books_state_carries_its_broadcasts_in_order_an_adjustment_since_and_its_fir
 fn every_valid_oracle_state_restores_to_a_book_that_gives_it_back() {
     let mut restored = 0;
     for case in oracle_cases() {
-        if needs_later_slice(&case) {
-            continue;
-        }
         if field(&case, "taken") != &Value::Bool(true) {
             continue;
         }
