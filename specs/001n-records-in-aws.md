@@ -1,6 +1,6 @@
 # Spec 1n: pilot records in AWS
 
-Status: draft, 2026-11-14. Pilot slice 6 of the real-money plan.
+Status: draft, 2026-11-16. Pilot slice 6 of the real-money plan.
 The pilot uses the owner's money, at most US$100. This implements spec 1 Records 3 and 5
 with the pilot deviations below. It changes no market rule. Spec 1j is not on the pilot path.
 
@@ -21,6 +21,25 @@ condition. An identical retry succeeds only after bytes and retention are checke
 or inadequate retention are an integrity breach. A separate replication role writes only replicas
 to backup. The verifier role reads both buckets and their versions, retention and replication
 metadata, with no archive mutation rights. Use scoped instance roles, not long-lived keys.
+
+The primary bucket policy enforces the writer's retention. It denies `s3:PutObject` and
+`s3:PutObjectRetention` to every principal when `s3:object-lock-mode` is not `COMPLIANCE`. The
+operator is `StringNotEquals`, so an absent key matches and the put is denied. A put with no lock
+headers is refused even though the bucket default would lock it, because this section requires
+explicit retention. A second deny matches when `s3:object-lock-remaining-retention-days` is below
+the floor. It uses `NumericLessThanIfExists`, so an absent key is denied as well. A third deny
+refuses any put that sets an event hold (`s3:object-lock-event-hold` is `ON`).
+
+The floor is one day under the exchange's own retention, not the bucket default. `fbx-io` sets the
+retain-until date to the segment's last record plus `fbx_budget::RECORD_RETENTION`, seven years
+of 365 days (2555 days). A floor at the bucket's 2557 days would refuse every real put. The floor
+is therefore 2554 days. A put up to one day after its last record passes whether S3 rounds the
+remaining days up or down. A later put is refused; the archiver reports a storage error and the
+primary records outage rule applies. A Terraform test reads `RECORD_RETENTION` and fails if the
+floor is not one day under it.
+
+The backup needs no such rule. Its policy denies these writes to everyone but the replication
+role, and that role holds only the replicate actions. A replica keeps the source's lock.
 
 At startup the pilot checks both bucket identities, distinct regions, versioning, compliance lock,
 required default retention and replication configuration. Refuse startup on a failed or unreadable
@@ -108,7 +127,12 @@ subject to spec 1's primary records outage rule.
 
 Poll replication status every 10 seconds; page on failure or pending over 60 seconds, missing
 verifier heartbeat, stale position or integrity breach. CloudWatch RTC latency and failed-operation
-alarms, failure and 15-minute threshold events, and missing alarm data page. The runbook identifies
+alarms, failure and 15-minute threshold events, and missing alarm data page. The S3
+`OperationFailedReplication` event is the primary page for a failed copy. The alarms keep missing
+data as breaching, since this section asks that missing data page. S3 may emit no replication
+metrics on a quiet exchange, and then both alarms stay in ALARM. The runbook therefore watches both
+alarms through a quiet hour after apply. If they stay in ALARM with nothing to replicate, the owner
+rules on this rule before funding. The runbook identifies
 objects, repairs with Batch Replication, checks reports and verifies the resulting run. It covers
 backup loss, replacement and primary-region loss under spec 1 Records 3.
 
@@ -130,32 +154,69 @@ buckets or operate on real funds.
 
 ## 5. Cost estimate
 
-Planning estimate dated 2026-11-13, USD, no free tier, 30 days and 720 hours. Example regions:
-N. Virginia primary and Oregon backup. Recheck region, rates, workload and budget before funding.
-Rates: [S3 pricing](https://aws.amazon.com/s3/pricing/), [CloudWatch pricing](https://aws.amazon.com/cloudwatch/pricing/),
-[EC2 on-demand pricing](https://aws.amazon.com/ec2/pricing/on-demand/). This is not a quote.
+Planning estimate dated 2026-11-16, USD, no free tier, 30 days and 720 hours. Regions: N. Virginia
+primary and Oregon backup. Recheck region, rates, workload and budget before funding. This is not a
+quote. Rates come from the AWS Price List files that the pricing pages load, fetched 2026-11-16:
+[EC2 on-demand](https://aws.amazon.com/ec2/pricing/on-demand/) for both regions;
+[EBS](https://aws.amazon.com/ebs/pricing/) gp3 per GB-month; [VPC](https://aws.amazon.com/vpc/pricing/)
+public IPv4 per hour; [S3](https://aws.amazon.com/s3/pricing/) storage, requests and RTC;
+[data transfer](https://aws.amazon.com/ec2/pricing/on-demand/#Data_Transfer) N. Virginia to Oregon;
+[CloudWatch](https://aws.amazon.com/cloudwatch/pricing/) metrics and alarms;
+[Budgets](https://aws.amazon.com/aws-cost-management/aws-budgets/pricing/) and
+[SNS](https://aws.amazon.com/sns/pricing/) email.
 Assume one 100 KB segment every 250 ms for one busy hour a day, no idle segments, and one 1 MB
 snapshot per hour: 432,720 objects and 43.92 GB a month. At seven years before expiry, each
 bucket holds about 36.35 million objects and 3,689 GB. Counts and data are decimal.
 
-| Item | Rate and calculation | First month | End of year seven / month |
-| --- | --- | ---: | ---: |
-| Storage, two regions | $0.023/GB-month each; first month average 21.96 GB each | $1.01 | $169.69 |
-| Primary and replica PUT | $0.005/1,000, twice per object | $4.33 | $4.33 |
-| Verifier reads | Four GET-class requests/object at $0.0004/1,000 | $0.69 | $0.69 |
-| Per-key version checks | Two LISTs/new object at $0.005/1,000 | $4.33 | $4.33 |
-| Hourly full listings | Two buckets, 24 walks/day, up to 1,000 versions/LIST at $0.005/1,000; first month average | ~$1.56 | ~$261.72 |
-| Cross-region transfer | 43.92 GB at $0.02/GB | $0.88 | $0.88 |
-| RTC data | 43.92 GB at $0.015/GB | $0.66 | $0.66 |
-| CloudWatch | Six metrics at $0.30, six alarms at $0.10 | $2.40 | $2.40 |
-| Verifier EC2 | Oregon Linux `t4g.small`, $0.0168/hour | $12.10 | $12.10 |
-| Listed subtotal | Rounded | ~$27.96 | ~$456.80 |
+Terraform builds the verifier host only when `verifier_host` is true (section 6). The table marks
+the rows that need it.
 
+| Item | Rate and calculation | Verifier | First month | End of year seven / month |
+| --- | --- | --- | ---: | ---: |
+| Exchange EC2 | N. Virginia Linux `t3.small`, $0.0208/hour × 720 | no | $14.98 | $14.98 |
+| Exchange disk | 20 GB gp3 at $0.08/GB-month | no | $1.60 | $1.60 |
+| Exchange public IPv4 | $0.005/hour × 720 | no | $3.60 | $3.60 |
+| Storage, two regions | $0.023/GB-month each; first month average 21.96 GB each | no | $1.01 | $169.69 |
+| Primary and replica PUT | $0.005/1,000, twice per object | no | $4.33 | $4.33 |
+| Cross-region transfer | 43.92 GB at $0.02/GB | no | $0.88 | $0.88 |
+| RTC data | 43.92 GB at $0.015/GB | no | $0.66 | $0.66 |
+| CloudWatch | Four replication metrics for one rule at $0.30, two alarms at $0.10 | no | $1.40 | $1.40 |
+| Budget and email alerts | Budgets without actions $0.00; first 1,000 SNS emails free | no | $0.00 | $0.00 |
+| Subtotal, `verifier_host` false | Rounded | | ~$28.46 | ~$197.14 |
+| Verifier EC2 | Oregon Linux `t4g.small`, $0.0168/hour × 720 | yes | $12.10 | $12.10 |
+| Verifier disk | 20 GB gp3 at $0.08/GB-month | yes | $1.60 | $1.60 |
+| Verifier public IPv4 | $0.005/hour × 720 | yes | $3.60 | $3.60 |
+| Verifier reads | Four GET-class requests/object at $0.004/10,000 | yes | $0.69 | $0.69 |
+| Per-key version checks | Two LISTs/new object at $0.005/1,000 | yes | $4.33 | $4.33 |
+| Hourly full listings | Two buckets, 24 walks/day, up to 1,000 versions/LIST at $0.005/1,000; first month average | yes | ~$1.56 | ~$261.72 |
+| Subtotal, `verifier_host` true | Rounded | | ~$52.34 | ~$481.18 |
+
+The fixed part, before any record, is $21.58 with `verifier_host` false and $38.88 with it true.
 Listing cost grows with retained objects; request rounding and real traffic change these estimates.
-Budget separately for instance disk, internal listener and private networking, cross-region traffic,
-retries, Batch Replication, drills, CloudWatch API calls and logs, events, paging, taxes and growth.
-Measure requests before funding (gate 2) and review actual spend monthly. The US$100 funds limit is not an AWS
-spend cap; the owner must approve operating costs and monitor them.
+Budget separately for internal listener and private networking, retries, Batch Replication, drills,
+CloudWatch API calls and logs, events, taxes and growth. Measure requests before funding (gate 2)
+and review actual spend monthly. The US$100 funds limit is not an AWS spend cap; the owner must
+approve operating costs and monitor them. The pilot's monthly AWS budget alerts at 50, 80 and 100%.
+
+## 6. Deployment settings and accepted risks
+
+The owner supplies `alert_email` and `budget_usd` at apply time in a tfvars file outside the
+repository; neither has a default. The alerts topic sends email to `alert_email`, and the owner
+confirms the subscription mail. The budget covers costs tagged `fbx-env=pilot` and emails
+`alert_email` at 50, 80 and 100% of actual spend.
+
+`verifier_host` defaults to false until slice 6a's verifier binary exists. It gates the verifier
+instance, its disk, Elastic IP, key pair, security group and instance profile. Buckets,
+replication, roles, alarms and the budget are always built.
+
+Both buckets and their policy, Object Lock, versioning, replication and public-access settings
+carry `prevent_destroy`. So does the exchange host, which also ignores AMI changes so a new image
+cannot replace the host and wipe its journal disk. The operator role trusts the account only when
+the caller signed in with MFA.
+
+The owner accepts one risk for the pilot. The hosts keep IMDSv2 with a hop limit of 2 so the
+containers can reach the instance role. Any container on the exchange host can therefore obtain the
+writer role. The host runs only the pilot's own images.
 
 ## Left for production
 
@@ -244,7 +305,7 @@ otherwise run locally. Each row names the slice that proves it.
 
 1. Approve the pilot-only AWS scope, distinct primary and backup regions, expected operating spend
    and funding limit; record them in deployment configuration and the runbook.
-2. Choose and configure the operator paging destination, and prove a page reaches it.
+2. Supply the paging address as `alert_email`, confirm its subscription mail, and prove a page reaches it.
 3. Accept for this pilot four deviations from spec 1: the verifier's checkpoint is a file on its
    instance, not a journaled record; an hourly listing of both buckets instead of S3 Inventory;
    no backup endpoint, so custody follows only the exchange's published position; and restore
