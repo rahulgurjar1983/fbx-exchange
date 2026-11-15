@@ -1,6 +1,7 @@
 # Spec 1q: a phone key page on the certification host
 
-Status: draft 2, 2026-11-16, after Codex review round 1 (7 findings: 5 taken, 2 taken in part).
+Status: draft 3, 2026-11-16, after Codex review round 1 (7 findings: 5 taken, 2 taken in part) and
+the PR's independent review (8 findings, all taken).
 A tooling slice of spec 1b (the try host). It changes no market rule
 and no API route.
 
@@ -25,23 +26,33 @@ page.
   and redirects `/try` to `/try/`. Everything else still goes to the exchange. `compose.cert.yaml`
   mounts `./try` read-only at `/srv/try`, and the playbook copies the directory to the host with
   the other stack files. The local and production front (`deploy/front/Caddyfile`) has no `/try/`
-  route, and the front image does not contain the files.
+  route, and the front image does not contain the files. The play syncs the directory: it removes
+  a file there that the repo's `deploy/aws/try` does not have.
 - **Headers on the page's files:** spec 1h's three headers, with `form-action 'none'`, plus
-  `Cache-Control: no-cache` so a redeploy reaches the phone.
+  `Cache-Control: no-cache` so a redeploy reaches the phone. Every answer from the cert host, the
+  page and the API alike, has `Strict-Transport-Security: max-age=31536000`.
 - **Seats.** Four seats: Retail A, Retail B, Maker and Auditor. Each holds one pasted key line, the
   JSON `fbx-exchange key create` prints (`account`, `id`, `scope`, `secret`). A line with other
   keys, or a field of the wrong form, is refused by name, and so is a key already in another seat.
   One tap switches the seat that signs.
-  This lets one phone make two seats trade with each other.
+  This lets one phone make two seats trade with each other. A refused key line replaces that
+  seat's paste box with a new one, so its undo history does not keep the line. Taking, using or
+  forgetting a key redraws that seat alone, so a half-pasted line in another seat stays.
+- **Read keys.** While a seat with a `read` key signs, the trade actions (faucet, place, cancel
+  and cancel all) are disabled, so the page never sends a read key to a trade route. Markets,
+  balance, open orders and history stay.
 - **Secrets stay in page memory.** Nothing is written to `localStorage`, `sessionStorage`,
   `IndexedDB` or cookies. The secret is never sent, logged or shown; it is used only for the
   signature. A reload forgets every seat. The paste box is cleared once a key is taken.
 - **Signing.** WebCrypto HMAC-SHA256 over spec 1 part 2's message: the generation, timestamp (ms),
   nonce, method, target and the SHA-256 hex of the exact body bytes sent, joined by line feeds.
   The generation is the newest one from `GET /v1/markets`. A key's nonce is the larger of the
-  server time in microseconds and its last nonce plus one. So it rises, after a reload too. Signed
-  requests go one at a time, so they arrive in nonce order. A 401 `nonce` answer says that the
-  key was used elsewhere with a later nonce, so wait or use a fresh key.
+  signing timestamp (the phone's clock plus the offset below, in ms) times 1000 and the key's last
+  nonce plus one. So it rises, after a reload too, while the phone's clock does not step back.
+  Signed requests go one at a time, so they arrive in nonce order. A 401 `nonce` answer says that
+  the key was used elsewhere with a later nonce or the key was revoked, so wait or use a fresh key.
+  A signed request that fails (no answer, or the connection drops mid-answer) is logged as
+  `failed` with its error, and the page says the error.
 - **The phone's clock.** The server refuses a timestamp more than 5 s from its clock
   (`fbx_budget::SIGNED_REQUEST_WINDOW`, `crates/fbx-api/src/signing.rs` `precheck`). Each
   `/v1/markets` answer's `Date` header (whole seconds) gives an offset: the header plus half a
@@ -103,15 +114,28 @@ existing reference.
    markets and balance, claims the faucet, places a buy given in USDT (sent in ticks) and cancels
    it. It reads open orders and two pages of history across a generation boundary, to an empty
    page, and cancels all. Each request must arrive signed by the right seat's key, with the
-   expected target and body. The checks: nonces rise; one key cannot sit in two seats; an HTML and
+   expected target and body. The Maker seat places an order and the Auditor seat, with a `read`
+   key, reads its balance and history while the trade actions are disabled. The recorder answers
+   one request with 401 `timestamp` and the page reads markets and retries it once; it answers
+   another with 401 `nonce` and the page shows the hint; it cuts one answer mid-body and the page
+   shows the failure. Two quick taps arrive in nonce order. After a reload a key pasted again
+   signs with a nonce above its last. A refused key line leaves a new paste box, and a take in one
+   seat keeps another seat's unsent text. The front's answers carry the HSTS header.
+   The checks: nonces rise; one key cannot sit in two seats; an HTML and
    script payload in an answer and in a refused key line shows as text and never runs; no secret
    appears in any URL, header or body; browser storage is empty; there is no sideways scroll; and
    nothing is logged to the console.
 4. **Live.** `check/try_host.py` gains a key-page step. `/try/` and each file served by the host
-   hash to the commit's files, with the headers above. A key made on the host and signed by
+   hash to the commit's files, with the headers above. The files in the host's
+   `/opt/fbx/deploy/try` and in the front container's `/srv/try` are exactly the commit's
+   `deploy/aws/try`. A key made on the host and signed by
    `sign.js` in node gets 200 from `POST /v1/faucet` and `GET /v1/balance`. The key is revoked in
    a `finally`, and is then refused. The key line is held in memory only.
-5. One README Verify row covers 1 to 3. Row "The try host" covers 4.
+5. **The play syncs the page.** `python3 -I check/try_page_sync_selftest.py` runs the play's
+   key-page tasks with `ansible-playbook`, which it requires, on a local directory holding a
+   stale file and an old copy of a page file. After the run the directory holds exactly
+   `deploy/aws/try`'s files, byte for byte.
+6. One README Verify row covers 1 to 3 and 5. Row "The try host" covers 4.
 
 ## Open
 
