@@ -1438,6 +1438,37 @@ impl Writer {
             .await
     }
 
+    /// The live completion's occurrence of `attempt`, if the withdrawal has one.
+    ///
+    /// # Errors
+    ///
+    /// Refused when no withdrawal has that id.
+    pub fn completion_occurrence(&self, id: u64, attempt: u64) -> Result<Option<u64>, WriterError> {
+        self.book.ledgers.as_ref().map_or(Ok(None), |ledgers| {
+            ledgers.completion_occurrence(id, attempt)
+        })
+    }
+
+    /// The live paid-twice record's occurrence of `attempt`, if the withdrawal has one.
+    ///
+    /// # Errors
+    ///
+    /// Refused when no withdrawal has that id.
+    pub fn paid_twice_occurrence(&self, id: u64, attempt: u64) -> Result<Option<u64>, WriterError> {
+        self.book.ledgers.as_ref().map_or(Ok(None), |ledgers| {
+            ledgers.paid_twice_occurrence(id, attempt)
+        })
+    }
+
+    /// How many records the journaled reopening of (attempt, occurrence) wrote, if any.
+    #[must_use]
+    pub fn reopened_records(&self, id: u64, attempt: u64, occurrence: u64) -> Option<u64> {
+        self.book
+            .ledgers
+            .as_ref()
+            .and_then(|ledgers| ledgers.reopened_records(id, attempt, occurrence))
+    }
+
     /// Every journaled key and its current scopes, in key id order.
     #[must_use]
     pub fn keys(&self) -> Vec<KeyView> {

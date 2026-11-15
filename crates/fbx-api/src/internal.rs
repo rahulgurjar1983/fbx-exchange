@@ -37,6 +37,34 @@ fn answered(position: fbx_journal::Position, first: bool) -> Reply {
     )
 }
 
+fn occurrence_answered(position: fbx_journal::Position, first: bool, occurrence: u64) -> Reply {
+    (
+        StatusCode::OK,
+        axum::Json(json!({
+            "position": {
+                "generation": format!("{:032x}", position.generation().get()),
+                "seq": position.seq(),
+            },
+            "first": first,
+            "occurrence": occurrence,
+        })),
+    )
+}
+
+fn records_answered(position: fbx_journal::Position, first: bool, records: u64) -> Reply {
+    (
+        StatusCode::OK,
+        axum::Json(json!({
+            "position": {
+                "generation": format!("{:032x}", position.generation().get()),
+                "seq": position.seq(),
+            },
+            "first": first,
+            "records": records,
+        })),
+    )
+}
+
 /// The custody listener's routes.
 pub fn custody<S: Clone + Send + Sync + 'static>(service: S) -> Router {
     Router::<S>::new().with_state(service)
@@ -61,11 +89,18 @@ pub fn custody_api(service: crate::http::ServiceHandle) -> Router {
             axum::routing::get(address_requests),
         )
         .route("/internal/v1/broadcast", axum::routing::post(broadcast))
+        .route("/internal/v1/completed", axum::routing::post(completed))
         .route("/internal/v1/credit", axum::routing::post(credit))
         .route("/internal/v1/lease", axum::routing::post(lease))
+        .route("/internal/v1/paid_twice", axum::routing::post(paid_twice))
+        .route(
+            "/internal/v1/paid_twice_reversed",
+            axum::routing::post(paid_twice_reversed),
+        )
         .route("/internal/v1/pending", axum::routing::post(pending))
         .route("/internal/v1/prepared", axum::routing::post(prepared))
         .route("/internal/v1/removed", axum::routing::post(removed))
+        .route("/internal/v1/reopened", axum::routing::post(reopened))
         .route("/internal/v1/sent", axum::routing::post(sent))
         .route(
             "/internal/v1/verified_run",
@@ -293,6 +328,100 @@ async fn sent(
             request.id.0,
             request.attempt.0,
             request.txid.0,
+        )
+        .await
+    {
+        Ok(answer) => answered(answer.position, answer.first),
+        Err(error) => failed(&error),
+    }
+}
+
+async fn completed(
+    State(service): State<crate::http::ServiceHandle>,
+    request: Result<axum::Json<crate::internal_protocol::Completed>, JsonRejection>,
+) -> Reply {
+    let Ok(axum::Json(request)) = request else {
+        return malformed();
+    };
+    let landing = fbx_server::Landing {
+        attempt: request.attempt.0,
+        txid: request.txid.0,
+        block: request.block.0,
+        network_fee: request.network_fee.0,
+    };
+    match service
+        .custody_completed_answer(request.holder.0, request.token, request.id.0, landing)
+        .await
+    {
+        Ok(answer) => occurrence_answered(answer.position, answer.first, answer.extras.occurrence),
+        Err(error) => failed(&error),
+    }
+}
+
+async fn reopened(
+    State(service): State<crate::http::ServiceHandle>,
+    request: Result<axum::Json<crate::internal_protocol::Reopened>, JsonRejection>,
+) -> Reply {
+    let Ok(axum::Json(request)) = request else {
+        return malformed();
+    };
+    match service
+        .custody_reopened_answer(
+            request.holder.0,
+            request.token,
+            request.id.0,
+            request.attempt.0,
+            request.occurrence.0,
+        )
+        .await
+    {
+        Ok(answer) => records_answered(answer.position, answer.first, answer.extras.records),
+        Err(error) => failed(&error),
+    }
+}
+
+async fn paid_twice(
+    State(service): State<crate::http::ServiceHandle>,
+    request: Result<axum::Json<crate::internal_protocol::PaidTwice>, JsonRejection>,
+) -> Reply {
+    let Ok(axum::Json(request)) = request else {
+        return malformed();
+    };
+    let landing = fbx_server::Landing {
+        attempt: request.attempt.0,
+        txid: request.txid.0,
+        block: request.block.0,
+        network_fee: request.network_fee.0,
+    };
+    match service
+        .custody_paid_twice_answer(
+            request.holder.0,
+            request.token,
+            request.id.0,
+            landing,
+            request.amount.0,
+        )
+        .await
+    {
+        Ok(answer) => occurrence_answered(answer.position, answer.first, answer.extras.occurrence),
+        Err(error) => failed(&error),
+    }
+}
+
+async fn paid_twice_reversed(
+    State(service): State<crate::http::ServiceHandle>,
+    request: Result<axum::Json<crate::internal_protocol::PaidTwiceReversed>, JsonRejection>,
+) -> Reply {
+    let Ok(axum::Json(request)) = request else {
+        return malformed();
+    };
+    match service
+        .custody_paid_twice_reversed_answer(
+            request.holder.0,
+            request.token,
+            request.id.0,
+            request.attempt.0,
+            request.occurrence.0,
         )
         .await
     {

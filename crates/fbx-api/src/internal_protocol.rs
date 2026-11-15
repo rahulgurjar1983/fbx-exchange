@@ -1186,6 +1186,20 @@ impl DispositionAnswer {
     }
 }
 
+/// A completion's or paid-twice record's answer: the live occurrence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OccurrenceAnswer {
+    /// The live occurrence of the record the call answered.
+    pub occurrence: u64,
+}
+
+/// A reopening's answer: how many records the call wrote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecordsAnswer {
+    /// One, or three for the three-record form.
+    pub records: u64,
+}
+
 const fn suspense_name(reason: fbx_journal::SuspenseReason) -> &'static str {
     match reason {
         fbx_journal::SuspenseReason::BelowMinimum => "below_minimum",

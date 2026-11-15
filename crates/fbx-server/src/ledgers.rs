@@ -137,6 +137,8 @@ struct Withdrawal {
     completions: Vec<Outcome>,
     paid_twice: Vec<Outcome>,
     failures: Vec<Failure>,
+    /// How many records each journaled reopening wrote, by (attempt, occurrence).
+    reopenings: BTreeMap<(u64, u64), u64>,
 }
 
 /// A journaled failure: live until its reversal.
@@ -1400,6 +1402,7 @@ impl Ledgers {
                 completions: Vec::new(),
                 paid_twice: Vec::new(),
                 failures: Vec::new(),
+                reopenings: BTreeMap::new(),
             },
         );
         Ok(())
@@ -1764,7 +1767,8 @@ impl Ledgers {
     }
 
     /// Books a reopening [`Self::reopen_check`] checked, journaled at `position`: the reverse of
-    /// its completion. The withdrawal is `in_flight` again.
+    /// its completion. The withdrawal is `in_flight` again. Records how many records the call
+    /// wrote: three when another attempt's live paid-twice record is reversed and completed too.
     pub(crate) fn reopened(
         &mut self,
         id: u64,
@@ -1773,6 +1777,15 @@ impl Ledgers {
         position: Position,
     ) -> Result<Settles, WriterError> {
         let w = self.withdrawal_mut(id)?;
+        let records = if w
+            .paid_twice
+            .iter()
+            .any(|o| o.ended.is_none() && o.attempt != attempt)
+        {
+            3
+        } else {
+            1
+        };
         let c = w
             .completions
             .iter_mut()
@@ -1781,6 +1794,7 @@ impl Ledgers {
         c.ended = Some(position);
         let network_fee = c.network_fee;
         w.state = State::InFlight;
+        w.reopenings.insert((attempt, occurrence), records);
         let held = w.held;
         let settles = Self::settles(w, network_fee)?;
         self.hold_by(settles.account, settles.asset, held, true)?;
@@ -1857,6 +1871,43 @@ impl Ledgers {
     /// The next occurrence of an attempt's shared completion and paid-twice counter.
     pub(crate) fn occurrence(&self, id: u64, attempt: u64) -> Result<u64, WriterError> {
         Ok(Self::next_occurrence(self.withdrawal(id)?, attempt))
+    }
+
+    /// The live completion's occurrence of `attempt`, if it has one.
+    pub(crate) fn completion_occurrence(
+        &self,
+        id: u64,
+        attempt: u64,
+    ) -> Result<Option<u64>, WriterError> {
+        Ok(self
+            .withdrawal(id)?
+            .completions
+            .iter()
+            .find(|o| o.attempt == attempt && o.ended.is_none())
+            .map(|o| o.occurrence))
+    }
+
+    /// The live paid-twice record's occurrence of `attempt`, if it has one.
+    pub(crate) fn paid_twice_occurrence(
+        &self,
+        id: u64,
+        attempt: u64,
+    ) -> Result<Option<u64>, WriterError> {
+        Ok(self
+            .withdrawal(id)?
+            .paid_twice
+            .iter()
+            .find(|o| o.attempt == attempt && o.ended.is_none())
+            .map(|o| o.occurrence))
+    }
+
+    /// How many records the journaled reopening of (attempt, occurrence) wrote, if any.
+    pub(crate) fn reopened_records(&self, id: u64, attempt: u64, occurrence: u64) -> Option<u64> {
+        self.withdrawals
+            .get(&id)?
+            .reopenings
+            .get(&(attempt, occurrence))
+            .copied()
     }
 
     fn hold_by(

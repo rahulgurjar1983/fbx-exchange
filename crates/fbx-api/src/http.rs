@@ -379,6 +379,135 @@ impl ServiceHandle {
         self.wait_for_head(answer).await
     }
 
+    /// Writes a completion and waits for the archive to acknowledge the head left by the call.
+    ///
+    /// # Errors
+    /// Refuses a stale lease, a rejected write, or an unavailable archive.
+    pub async fn custody_completed_answer(
+        &self,
+        holder: u128,
+        token: i64,
+        id: u64,
+        landing: fbx_server::Landing,
+    ) -> Result<
+        crate::internal_protocol::WriteAnswer<crate::internal_protocol::OccurrenceAnswer>,
+        crate::CustodyError,
+    > {
+        let (reply, receive) = oneshot::channel();
+        self.commands
+            .send(Command::CustodyCompletedAnswer {
+                holder,
+                token,
+                id,
+                landing,
+                reply,
+            })
+            .await
+            .map_err(|e| crate::CustodyError::Failed(e.to_string()))?;
+        let answer = receive
+            .await
+            .map_err(|e| crate::CustodyError::Failed(e.to_string()))??;
+        self.wait_for_head(answer).await
+    }
+
+    /// Writes a reopening and waits for the archive to acknowledge the head left by the call.
+    ///
+    /// # Errors
+    /// Refuses a stale lease, a rejected write, or an unavailable archive.
+    pub async fn custody_reopened_answer(
+        &self,
+        holder: u128,
+        token: i64,
+        id: u64,
+        attempt: u64,
+        occurrence: u64,
+    ) -> Result<
+        crate::internal_protocol::WriteAnswer<crate::internal_protocol::RecordsAnswer>,
+        crate::CustodyError,
+    > {
+        let (reply, receive) = oneshot::channel();
+        self.commands
+            .send(Command::CustodyReopenedAnswer {
+                holder,
+                token,
+                id,
+                attempt,
+                occurrence,
+                reply,
+            })
+            .await
+            .map_err(|e| crate::CustodyError::Failed(e.to_string()))?;
+        let answer = receive
+            .await
+            .map_err(|e| crate::CustodyError::Failed(e.to_string()))??;
+        self.wait_for_head(answer).await
+    }
+
+    /// Writes a paid-twice record and waits for the archive to acknowledge the head left by the
+    /// call.
+    ///
+    /// # Errors
+    /// Refuses a stale lease, a rejected write, or an unavailable archive.
+    pub async fn custody_paid_twice_answer(
+        &self,
+        holder: u128,
+        token: i64,
+        id: u64,
+        landing: fbx_server::Landing,
+        amount: u128,
+    ) -> Result<
+        crate::internal_protocol::WriteAnswer<crate::internal_protocol::OccurrenceAnswer>,
+        crate::CustodyError,
+    > {
+        let (reply, receive) = oneshot::channel();
+        self.commands
+            .send(Command::CustodyPaidTwiceAnswer {
+                holder,
+                token,
+                id,
+                landing,
+                amount,
+                reply,
+            })
+            .await
+            .map_err(|e| crate::CustodyError::Failed(e.to_string()))?;
+        let answer = receive
+            .await
+            .map_err(|e| crate::CustodyError::Failed(e.to_string()))??;
+        self.wait_for_head(answer).await
+    }
+
+    /// Writes a paid-twice reversal and waits for the archive to acknowledge the head left by the
+    /// call.
+    ///
+    /// # Errors
+    /// Refuses a stale lease, a rejected write, or an unavailable archive.
+    pub async fn custody_paid_twice_reversed_answer(
+        &self,
+        holder: u128,
+        token: i64,
+        id: u64,
+        attempt: u64,
+        occurrence: u64,
+    ) -> Result<crate::internal_protocol::WriteAnswer<()>, crate::CustodyError> {
+        let (reply, receive) = oneshot::channel();
+        self.commands
+            .send(Command::CustodyPaidTwiceReversedAnswer {
+                holder,
+                token,
+                id,
+                attempt,
+                occurrence,
+                reply,
+            })
+            .await
+            .map_err(|e| crate::CustodyError::Failed(e.to_string()))?;
+        let answer = receive
+            .await
+            .map_err(|e| crate::CustodyError::Failed(e.to_string()))??;
+        self.wait_for_head(answer).await
+    }
+
     /// Replaces a rail's display-only pending report in the service task.
     ///
     /// # Errors
@@ -705,6 +834,53 @@ enum Command {
         id: u64,
         attempt: u64,
         txid: [u8; 32],
+        reply:
+            oneshot::Sender<Result<crate::internal_protocol::WriteAnswer<()>, crate::CustodyError>>,
+    },
+    CustodyCompletedAnswer {
+        holder: u128,
+        token: i64,
+        id: u64,
+        landing: fbx_server::Landing,
+        reply: oneshot::Sender<
+            Result<
+                crate::internal_protocol::WriteAnswer<crate::internal_protocol::OccurrenceAnswer>,
+                crate::CustodyError,
+            >,
+        >,
+    },
+    CustodyReopenedAnswer {
+        holder: u128,
+        token: i64,
+        id: u64,
+        attempt: u64,
+        occurrence: u64,
+        reply: oneshot::Sender<
+            Result<
+                crate::internal_protocol::WriteAnswer<crate::internal_protocol::RecordsAnswer>,
+                crate::CustodyError,
+            >,
+        >,
+    },
+    CustodyPaidTwiceAnswer {
+        holder: u128,
+        token: i64,
+        id: u64,
+        landing: fbx_server::Landing,
+        amount: u128,
+        reply: oneshot::Sender<
+            Result<
+                crate::internal_protocol::WriteAnswer<crate::internal_protocol::OccurrenceAnswer>,
+                crate::CustodyError,
+            >,
+        >,
+    },
+    CustodyPaidTwiceReversedAnswer {
+        holder: u128,
+        token: i64,
+        id: u64,
+        attempt: u64,
+        occurrence: u64,
         reply:
             oneshot::Sender<Result<crate::internal_protocol::WriteAnswer<()>, crate::CustodyError>>,
     },
@@ -1557,6 +1733,10 @@ async fn run<C: Clock + 'static, F: Feed>(
                     Command::CustodyPreparedAnswer { holder, token, event, reply } => { let _ = reply.send(custody_prepared_answer(&mut service, holder, token, event).await); }
                     Command::CustodyBroadcastAnswer { holder, token, id, attempt, result, reason, reply } => { let _ = reply.send(custody_broadcast_answer(&mut service, holder, token, id, attempt, result, reason).await); }
                     Command::CustodySentAnswer { holder, token, id, attempt, txid, reply } => { let _ = reply.send(custody_sent_answer(&mut service, holder, token, id, attempt, txid).await); }
+                    Command::CustodyCompletedAnswer { holder, token, id, landing, reply } => { let _ = reply.send(custody_completed_answer(&mut service, holder, token, id, landing).await); }
+                    Command::CustodyReopenedAnswer { holder, token, id, attempt, occurrence, reply } => { let _ = reply.send(custody_reopened_answer(&mut service, holder, token, id, attempt, occurrence).await); }
+                    Command::CustodyPaidTwiceAnswer { holder, token, id, landing, amount, reply } => { let _ = reply.send(custody_paid_twice_answer(&mut service, holder, token, id, landing, amount).await); }
+                    Command::CustodyPaidTwiceReversedAnswer { holder, token, id, attempt, occurrence, reply } => { let _ = reply.send(custody_paid_twice_reversed_answer(&mut service, holder, token, id, attempt, occurrence).await); }
                     Command::Watch { rail, reply } => { let _ = reply.send(watch(&service, &rail)); }
                     Command::Withdrawals { rail, reply } => { let _ = reply.send(withdrawals(&service, &rail)); }
                     Command::CustodyPendingAnswer { holder, token, rail, deposits, attempts, reply } => { let _ = reply.send(custody_pending_answer(&mut service, holder, token, &rail, deposits, attempts)); }
@@ -1604,14 +1784,12 @@ async fn run<C: Clock + 'static, F: Feed>(
         publish_service(&service, &mono, &beat, &markets);
         stopped = stopped || service.writer().is_stopped();
         if stopped {
-            fail_pending(&mut pending, true);
-            gate.send_replace(Gate::Stopped);
+            fail_and_gate(&mut pending, &gate, true);
             continue;
         }
         acked.send_replace(service.writer().acknowledged().map(|c| c.position));
         if service.outage() {
-            fail_pending(&mut pending, false);
-            gate.send_replace(Gate::Outage);
+            fail_and_gate(&mut pending, &gate, false);
             continue;
         }
         if !service.writer().lease_valid() {
@@ -1785,6 +1963,118 @@ async fn custody_sent_answer<C: Clock + 'static, F: Feed>(
     let before = service.writer().head();
     let position = service
         .custody_sent(holder, token, id, attempt, txid)
+        .await?;
+    let head = service.writer().head();
+    Ok(crate::internal_protocol::WriteAnswer::new(
+        position,
+        before != head,
+        head,
+        (),
+    ))
+}
+
+async fn custody_completed_answer<C: Clock + 'static, F: Feed>(
+    service: &mut Service<C, F>,
+    holder: u128,
+    token: i64,
+    id: u64,
+    landing: fbx_server::Landing,
+) -> Result<
+    crate::internal_protocol::WriteAnswer<crate::internal_protocol::OccurrenceAnswer>,
+    crate::CustodyError,
+> {
+    if service.outage() || !service.writer().lease_valid() {
+        return Err(crate::CustodyError::Failed(
+            "records unavailable".to_owned(),
+        ));
+    }
+    let before = service.writer().head();
+    let (position, occurrence) = service
+        .custody_completed(holder, token, id, landing)
+        .await?;
+    let head = service.writer().head();
+    Ok(crate::internal_protocol::WriteAnswer::new(
+        position,
+        before != head,
+        head,
+        crate::internal_protocol::OccurrenceAnswer { occurrence },
+    ))
+}
+
+async fn custody_reopened_answer<C: Clock + 'static, F: Feed>(
+    service: &mut Service<C, F>,
+    holder: u128,
+    token: i64,
+    id: u64,
+    attempt: u64,
+    occurrence: u64,
+) -> Result<
+    crate::internal_protocol::WriteAnswer<crate::internal_protocol::RecordsAnswer>,
+    crate::CustodyError,
+> {
+    if service.outage() || !service.writer().lease_valid() {
+        return Err(crate::CustodyError::Failed(
+            "records unavailable".to_owned(),
+        ));
+    }
+    let before = service.writer().head();
+    let (position, records) = service
+        .custody_reopened(holder, token, id, attempt, occurrence)
+        .await?;
+    let head = service.writer().head();
+    Ok(crate::internal_protocol::WriteAnswer::new(
+        position,
+        before != head,
+        head,
+        crate::internal_protocol::RecordsAnswer { records },
+    ))
+}
+
+async fn custody_paid_twice_answer<C: Clock + 'static, F: Feed>(
+    service: &mut Service<C, F>,
+    holder: u128,
+    token: i64,
+    id: u64,
+    landing: fbx_server::Landing,
+    amount: u128,
+) -> Result<
+    crate::internal_protocol::WriteAnswer<crate::internal_protocol::OccurrenceAnswer>,
+    crate::CustodyError,
+> {
+    if service.outage() || !service.writer().lease_valid() {
+        return Err(crate::CustodyError::Failed(
+            "records unavailable".to_owned(),
+        ));
+    }
+    let before = service.writer().head();
+    let (position, occurrence) = service
+        .custody_paid_twice(holder, token, id, landing, amount)
+        .await?;
+    let head = service.writer().head();
+    Ok(crate::internal_protocol::WriteAnswer::new(
+        position,
+        before != head,
+        head,
+        crate::internal_protocol::OccurrenceAnswer { occurrence },
+    ))
+}
+
+async fn custody_paid_twice_reversed_answer<C: Clock + 'static, F: Feed>(
+    service: &mut Service<C, F>,
+    holder: u128,
+    token: i64,
+    id: u64,
+    attempt: u64,
+    occurrence: u64,
+) -> Result<crate::internal_protocol::WriteAnswer<()>, crate::CustodyError> {
+    if service.outage() || !service.writer().lease_valid() {
+        return Err(crate::CustodyError::Failed(
+            "records unavailable".to_owned(),
+        ));
+    }
+    let before = service.writer().head();
+    let position = service
+        .custody_paid_twice_reversed(holder, token, id, attempt, occurrence)
         .await?;
     let head = service.writer().head();
     Ok(crate::internal_protocol::WriteAnswer::new(
@@ -2003,6 +2293,11 @@ fn fail_pending(pending: &mut Vec<PendingAnswer>, stopped: bool) {
     }
 }
 
+fn fail_and_gate(pending: &mut Vec<PendingAnswer>, gate: &watch::Sender<Gate>, stopped: bool) {
+    fail_pending(pending, stopped);
+    gate.send_replace(if stopped { Gate::Stopped } else { Gate::Outage });
+}
+
 fn release_ready<C: Clock + 'static, F: Feed>(
     service: &mut Service<C, F>,
     pending: Vec<PendingAnswer>,
@@ -2043,6 +2338,10 @@ impl Command {
             Self::CustodyPreparedAnswer { reply, .. } => return stopped_custody(reply),
             Self::CustodyBroadcastAnswer { reply, .. } => return stopped_custody(reply),
             Self::CustodySentAnswer { reply, .. } => return stopped_custody(reply),
+            Self::CustodyCompletedAnswer { reply, .. } => return stopped_custody(reply),
+            Self::CustodyReopenedAnswer { reply, .. } => return stopped_custody(reply),
+            Self::CustodyPaidTwiceAnswer { reply, .. } => return stopped_custody(reply),
+            Self::CustodyPaidTwiceReversedAnswer { reply, .. } => return stopped_custody(reply),
             Self::Watch { reply, .. } => return drop(reply),
             Self::Withdrawals { reply, .. } => return drop(reply),
             Self::CustodyPendingAnswer { reply, .. } => return stopped_custody(reply),

@@ -6,7 +6,9 @@ use fbx_core::Price;
 use fbx_journal::{
     Block, BroadcastResult, CustodyEvent, Identity, MAX_JSON_INT, Position, SkipReason, UtcMicros,
 };
-use fbx_server::{DispositionView, Handled, Request, Resume, Writer, WriterError, identity_json};
+use fbx_server::{
+    DispositionView, Handled, Landing, Request, Resume, Writer, WriterError, identity_json,
+};
 
 use crate::clock::{Clock, ClockHealth};
 use crate::feed::Feed;
@@ -607,6 +609,124 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
         let position = self
             .writer
             .sent(id, attempt, txid, now)
+            .await
+            .map_err(|e| custody_failure(&e))?;
+        self.wrote();
+        Ok(position)
+    }
+
+    /// Checks a custody lease and writes a completion in one service turn, answering its live
+    /// occurrence.
+    ///
+    /// # Errors
+    /// Refuses a stale lease or a failed write.
+    pub async fn custody_completed(
+        &mut self,
+        holder: u128,
+        token: i64,
+        id: u64,
+        landing: Landing,
+    ) -> Result<(Position, u64), CustodyError> {
+        self.check_custody(holder, token)?;
+        let reading = self.read();
+        let (now, _) = self.stamp(&reading);
+        let position = self
+            .writer
+            .completed(id, landing, now)
+            .await
+            .map_err(|e| custody_failure(&e))?;
+        self.wrote();
+        let occurrence = self
+            .writer
+            .completion_occurrence(id, landing.attempt)
+            .map_err(|e| custody_failure(&e))?
+            .ok_or_else(|| {
+                CustodyError::Failed("a completion without its live record".to_owned())
+            })?;
+        Ok((position, occurrence))
+    }
+
+    /// Checks a custody lease and writes a reopening in one service turn, answering how many
+    /// records it wrote.
+    ///
+    /// # Errors
+    /// Refuses a stale lease or a failed write.
+    pub async fn custody_reopened(
+        &mut self,
+        holder: u128,
+        token: i64,
+        id: u64,
+        attempt: u64,
+        occurrence: u64,
+    ) -> Result<(Position, u64), CustodyError> {
+        self.check_custody(holder, token)?;
+        let reading = self.read();
+        let (now, _) = self.stamp(&reading);
+        let position = self
+            .writer
+            .reopened(id, attempt, occurrence, now)
+            .await
+            .map_err(|e| custody_failure(&e))?;
+        self.wrote();
+        let records = self
+            .writer
+            .reopened_records(id, attempt, occurrence)
+            .ok_or_else(|| {
+                CustodyError::Failed("a reopening without its record count".to_owned())
+            })?;
+        Ok((position, records))
+    }
+
+    /// Checks a custody lease and writes a paid-twice record in one service turn, answering its
+    /// live occurrence.
+    ///
+    /// # Errors
+    /// Refuses a stale lease or a failed write.
+    pub async fn custody_paid_twice(
+        &mut self,
+        holder: u128,
+        token: i64,
+        id: u64,
+        landing: Landing,
+        amount: u128,
+    ) -> Result<(Position, u64), CustodyError> {
+        self.check_custody(holder, token)?;
+        let reading = self.read();
+        let (now, _) = self.stamp(&reading);
+        let position = self
+            .writer
+            .paid_twice(id, landing, amount, now)
+            .await
+            .map_err(|e| custody_failure(&e))?;
+        self.wrote();
+        let occurrence = self
+            .writer
+            .paid_twice_occurrence(id, landing.attempt)
+            .map_err(|e| custody_failure(&e))?
+            .ok_or_else(|| {
+                CustodyError::Failed("a paid-twice without its live record".to_owned())
+            })?;
+        Ok((position, occurrence))
+    }
+
+    /// Checks a custody lease and writes a paid-twice reversal in one service turn.
+    ///
+    /// # Errors
+    /// Refuses a stale lease or a failed write.
+    pub async fn custody_paid_twice_reversed(
+        &mut self,
+        holder: u128,
+        token: i64,
+        id: u64,
+        attempt: u64,
+        occurrence: u64,
+    ) -> Result<Position, CustodyError> {
+        self.check_custody(holder, token)?;
+        let reading = self.read();
+        let (now, _) = self.stamp(&reading);
+        let position = self
+            .writer
+            .paid_twice_reversed(id, attempt, occurrence, now)
             .await
             .map_err(|e| custody_failure(&e))?;
         self.wrote();
