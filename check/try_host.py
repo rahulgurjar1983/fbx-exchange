@@ -29,8 +29,8 @@ DEPLOYED = ["compose.yaml", "aws/compose.cert.yaml", "aws/Caddyfile.cert"]
 SERVICES = {"exchange": "fbx-exchange", "front": "fbx-front", "minio": "fbx-minio"}
 CONFIG = pathlib.Path(os.environ.get("FBX_TRY_CONFIG", pathlib.Path.home() / ".config/fbx"))
 TOOLS = ["ssh", "aws", "curl", "git", "node"]
-PAGE_FILES = ["index.html", "try.css", "try.js", "sign.js"]
-PAGE_HEADERS = {"x-content-type-options": "nosniff", "referrer-policy": "no-referrer", "cache-control": "no-cache"}
+PAGE_HEADERS = {"x-content-type-options": "nosniff", "referrer-policy": "no-referrer", "cache-control": "no-cache",
+                "strict-transport-security": "max-age=31536000"}
 PAGE_CSP = ["default-src 'self'", "frame-ancestors 'none'", "form-action 'none'", "object-src 'none'", "base-uri 'none'"]
 PAGE_SIGN = r"""
 import { pathToFileURL } from "node:url";
@@ -392,10 +392,24 @@ def page_signed(base, key_line, method, target):
                             "fbx-timestamp": str(vector["timestamp"]), "fbx-nonce": str(now_us), "fbx-signature": signed.stdout})
 
 
+def page_files(commit):
+    listed = subprocess.run(["git", "-C", str(ROOT), "ls-tree", "--name-only", f"{commit}:deploy/aws/try"], capture_output=True, text=True, check=True).stdout
+    names = sorted(listed.split())
+    if "index.html" not in names:
+        fail(f"deploy/aws/try at {commit[:12]} has no index.html")
+    return names
+
+
 def key_page(host, commit):
     base = f"https://{host}"
     context = ssl.create_default_context()
-    for name in PAGE_FILES:
+    files = page_files(commit)
+    for where, command in (("the host's /opt/fbx/deploy/try", "sudo ls -A /opt/fbx/deploy/try"),
+                           ("the front's /srv/try", "sudo docker exec fbx-front-1 ls -A /srv/try")):
+        held = sorted(ssh(host, command).split())
+        if held != files:
+            fail(f"{where} holds {held}, not {commit[:12]}'s deploy/aws/try {files}")
+    for name in files:
         path = "/try/" if name == "index.html" else f"/try/{name}"
         with urllib.request.urlopen(base + path, timeout=30, context=context) as answer:
             served, headers = answer.read(), answer.headers
@@ -417,7 +431,7 @@ def key_page(host, commit):
     status, answer = page_signed(base, line, "GET", "/v1/balance")
     if status != 401:
         fail(f"the page check's revoked key answered {status}: {answer}")
-    print(f"PASS: /try/ and its {len(PAGE_FILES) - 1} files are {commit[:12]}'s with the page's headers, and the host takes a faucet claim and a balance read signed by the page's sign.js, and refuses the key once revoked")
+    print(f"PASS: the host and the front hold exactly {commit[:12]}'s {len(files)} page files, /try/ and its {len(files) - 1} other files are {commit[:12]}'s with the page's headers, and the host takes a faucet claim and a balance read signed by the page's sign.js, and refuses the key once revoked")
 
 
 def operator_cidr():

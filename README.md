@@ -475,5 +475,5 @@ try host's, which needs AWS; its job summary lists each test binary and how many
 | Sign-in flows against Kratos | `python3 -I check/kratos_flows.py` | every line `PASS` |
 | The web page in a browser | `python3 -I check/page_e2e.py && python3 -I check/page_e2e/waits_selftest.py` | every line `PASS` |
 | Request signing and host keys | `python3 -I check/fbx_request_selftest.py && check/host_key_selftest.sh` | two `PASS` lines |
-| The key page on the try host | `python3 -I check/try_page_selftest.py && python3 -I check/try_page.py` | every line `PASS` |
+| The key page on the try host | `python3 -I check/try_page_selftest.py && python3 -I check/try_page_sync_selftest.py && python3 -I check/try_page.py` | every line `PASS` |
 | The try host | `python3 -I check/try_host_selftest.py`, `deploy/aws/tf.sh plan -detailed-exitcode`, `deploy/aws/play.sh <commit>` twice, then `python3 -I check/try_host.py cert.fbatchex.com <commit>` | `PASS`; plan exit 0; the second play `changed=0`; every line `PASS` |
