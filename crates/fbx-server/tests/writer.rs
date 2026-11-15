@@ -9513,6 +9513,111 @@ async fn a_writer_restored_from_encoding_4_answers_as_a_writer_replayed_from_the
     assert_eq!(from_snapshot.len(), from_launch.len());
 }
 
+/// The mainnet journal's 70 records, as the fixture holds them.
+fn mainnet_journal() -> Vec<Record> {
+    let doc: serde_json::Value = serde_json::from_str(include_str!(
+        "../../fbx-journal/tests/record_lines_mainnet.json"
+    ))
+    .expect("the mainnet fixture");
+    doc["journals"][0]["lines"]
+        .as_array()
+        .expect("lines")
+        .iter()
+        .map(|line| Record::parse_line(line["line"].as_str().expect("line")).expect("a record"))
+        .collect()
+}
+
+/// The mainnet journal's public reads: each rail's watch and live withdrawals, and whether each
+/// owner wallet the journal names is active at `now`.
+fn mainnet_reads(writer: &Writer, records: &[Record], now: u64) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut wallets = std::collections::BTreeSet::new();
+    for record in records {
+        if let Body::Custody(CustodyEvent::Pilot(pilot)) = &record.body
+            && let fbx_journal::PilotEvent::Kind(
+                fbx_journal::PilotKind::OwnerWalletAdded { rail, address, .. }
+                | fbx_journal::PilotKind::OwnerWalletRemoved { rail, address, .. }
+                | fbx_journal::PilotKind::OwnerWalletConfirmed { rail, address, .. },
+            ) = pilot.as_ref()
+        {
+            wallets.insert((rail.clone(), address.clone()));
+        }
+    }
+    for rail in ["BTC/bitcoin", "ETH/ethereum", "USDT/ethereum"] {
+        out.push(format!("{rail} watch: {:?}", writer.watch(rail)));
+        out.push(format!(
+            "{rail} withdrawals: {:?}",
+            writer.withdrawals(rail)
+        ));
+    }
+    for (rail, address) in wallets {
+        out.push(format!(
+            "{rail} {address} at {now}: {}",
+            writer.owner_wallet_active(&rail, &address, UtcMicros::new(now))
+        ));
+    }
+    out
+}
+
+#[tokio::test]
+async fn a_writer_restored_from_a_mainnet_snapshot_answers_as_one_replayed_from_the_launch() {
+    const MAINNET_NOW: u64 = 1_795_300_000_000_000;
+    let records = mainnet_journal();
+    let launch = &records[0];
+    let now = UtcMicros::new(MAINNET_NOW);
+    let w = world().await;
+    let mut db = JournalDb::connect(&w.writer_url, "fixture", LEASE)
+        .await
+        .expect("the lease is free");
+    db.append(&records).await.expect("the mainnet journal");
+    drop(db);
+    tokio::time::sleep(PAST_LEASE).await;
+    let db = JournalDb::connect(&w.writer_url, "replay", LEASE)
+        .await
+        .expect("the lease is free");
+    let mut replayed = Writer::start_from_launch(
+        db,
+        w.store.clone(),
+        launch.position.generation(),
+        now,
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("a replay from the launch");
+    let from_launch = mainnet_reads(&replayed, &records, MAINNET_NOW);
+    let count = replayed.records().await.expect("records").len();
+    let covers = replayed
+        .snapshot(now)
+        .await
+        .expect("a mainnet encoding-4 snapshot");
+    drop(replayed);
+    tokio::time::sleep(PAST_LEASE).await;
+    let restored = w
+        .start_format_2_with("b", signed_custody(deposit_rails()))
+        .await
+        .expect("a restore from the mainnet snapshot");
+    assert_eq!(
+        restored.restored_from(),
+        Some(covers),
+        "it used the mainnet encoding-4 snapshot"
+    );
+    assert!(
+        restored.passed_over().is_empty(),
+        "{:?}",
+        restored.passed_over()
+    );
+    assert_eq!(
+        restored.records().await.expect("records").len(),
+        count.checked_add(1).expect("a count"),
+        "the snapshot is the only record written"
+    );
+    let from_snapshot = mainnet_reads(&restored, &records, MAINNET_NOW);
+    assert_eq!(
+        from_snapshot, from_launch,
+        "the restored writer answers as the replayed one"
+    );
+}
+
 impl World {
     /// Puts `bytes` as a snapshot object at the head of a format-2 journal and appends a
     /// `snapshot` record naming them in encoding 4.

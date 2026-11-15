@@ -2051,6 +2051,8 @@ def snapshot_pilot_checks(journal, state):
         original = next(r for r in reversed(records) if r["kind"] in DISPOSITIONS and canonical(r["body"]["identity"]) == identity and r["body"]["occurrence"] == d["occurrence"])
         body = original["body"]
         origins.append((identity, d["rail"], d["reason"], body.get("origin"), d["inventory_origin"] if "origin" in body else None))
+    last_seal = max((r["seq"] for r in records if r["kind"] == "seal"), default=0)
+    opened = sorted(r["account"] for r in records if r["kind"] == "account_opened" and r["seq"] > last_seal)
     p = state["pilot"]
     c = state["custody"]
     withdrawals = dict(c["withdrawals"])
@@ -2075,6 +2077,7 @@ def snapshot_pilot_checks(journal, state):
     withdrawal_ok = set(withdrawal_values) == set(withdrawals) and all(all(withdrawals[k][field] == value for field, value in values.items()) for k, values in withdrawal_values.items())
     return {
         "snapshot position and hash match replay": journal.hashes.get((position["gen"], position["seq"])) == state["hash"],
+        "snapshot opened accounts match replay": state["book"]["engine"]["opened_this_batch"] == opened,
         "snapshot launch hash matches replay": p["launch_hash"] == journal.launch_hash,
         "snapshot owner wallets match replay": p["owner_wallets"] == wallets,
         "snapshot enrolment matches replay": p["enrolled"] == sorted([[seat, account] for account, seat in replay.enrolled.items()]),

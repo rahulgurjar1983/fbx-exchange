@@ -6,12 +6,14 @@ use ed25519_dalek::{Signer, SigningKey};
 use fbx_core::AccountId;
 use fbx_journal::{
     AdjustReason, AttemptKind, Block, Body, BroadcastResult, Chain, Custody, CustodyEvent, Feed,
-    Generation, Identity, OperatorKey, OperatorSignature, Rail, RailHeight, UtcMicros,
+    Generation, Identity, OperatorKey, OperatorSignature, Rail, RailHeight, Record, RecordFormat,
+    UtcMicros,
 };
 
-use super::{Value, decode, encode_state, parts, state};
+use super::{Value, decode, encode_state, parts, snapshot, state};
 use crate::book::{Book, Tx};
 use crate::ledgers::ChainReading;
+use crate::replay::{Pace, replay, replay_after};
 use crate::writer::Request;
 
 /// Reads JSON text into a [`Value`], keeping integers past 2^64 exact, as the oracle's Python
@@ -913,4 +915,348 @@ fn every_valid_oracle_state_restores_to_a_book_that_gives_it_back() {
         restored += 1;
     }
     assert!(restored > 10, "only {restored} restored");
+}
+
+struct Free;
+
+impl Pace for Free {
+    async fn pace(&mut self, _op: fbx_budget::Op) -> Result<(), crate::error::WriterError> {
+        Ok(())
+    }
+
+    fn journal(&mut self) -> Option<&mut fbx_io::JournalDb> {
+        None
+    }
+}
+
+/// The mainnet journal's 70 records, as the fixture holds them.
+fn mainnet_records() -> Vec<Record> {
+    let doc: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../fbx-journal/tests/record_lines_mainnet.json"
+    ))
+    .expect("the mainnet fixture");
+    doc["journals"][0]["lines"]
+        .as_array()
+        .expect("lines")
+        .iter()
+        .map(|line| Record::parse_line(line["line"].as_str().expect("line")).expect("a record"))
+        .collect()
+}
+
+fn wallet<'a>(state: &'a Value, rail: &str, address: &str) -> &'a Value {
+    let Value::Array(wallets) = field(field(state, "pilot"), "owner_wallets") else {
+        panic!("owner wallets")
+    };
+    wallets
+        .iter()
+        .find_map(|w| {
+            let Value::Array(entry) = w else { return None };
+            (entry[0] == Value::Text(rail.to_owned())
+                && entry[1] == Value::Text(address.to_owned()))
+            .then(|| &entry[2])
+        })
+        .expect("the wallet")
+}
+
+fn rail_flags<'a>(state: &'a Value, rail: &str) -> &'a Value {
+    let Value::Array(entries) = field(field(state, "pilot"), "rail_flags") else {
+        panic!("rail flags")
+    };
+    entries
+        .iter()
+        .find_map(|e| {
+            let Value::Array(entry) = e else { return None };
+            (entry[0] == Value::Text(rail.to_owned())).then(|| &entry[1])
+        })
+        .expect("the rail's flags")
+}
+
+#[tokio::test]
+async fn replayed_mainnet_book_matches_snapshot_at_cut() {
+    let records = mainnet_records();
+    let (chain, book) = replay(&records[..29], &mut Free)
+        .await
+        .expect("the journal replays to the early cut");
+    let early = state(chain.head(), &book).expect("the early cut's state");
+    assert_eq!(
+        early,
+        json(include_str!(
+            "../../../../check/snapshot_encoding_4_mainnet_early_state.json"
+        )),
+        "the replay gives the early fixture's state"
+    );
+    let bytes = snapshot(&early).expect("the early state encodes");
+    assert_eq!(
+        decode(&bytes).expect("the early bytes decode"),
+        early,
+        "the early fixture's bytes read back as its state"
+    );
+
+    let (chain, book) = replay(&records[..48], &mut Free)
+        .await
+        .expect("the journal replays to the record-48 cut");
+    let cut = state(chain.head(), &book).expect("the record-48 cut's state");
+    assert_eq!(
+        cut,
+        json(include_str!(
+            "../../../../check/snapshot_encoding_4_mainnet_state.json"
+        )),
+        "the replay gives the record-48 fixture's state"
+    );
+    let bytes = snapshot(&cut).expect("the record-48 state encodes");
+    assert_eq!(
+        hex(&bytes),
+        include_str!("../../../../check/snapshot_encoding_4_mainnet.hex")
+            .lines()
+            .next()
+            .expect("the published bytes"),
+        "the replay's state makes the published bytes"
+    );
+    assert_eq!(
+        decode(&bytes).expect("the record-48 bytes decode"),
+        cut,
+        "the record-48 bytes read back as its state"
+    );
+}
+
+#[tokio::test]
+async fn restored_mainnet_book_replays_the_same_tail() {
+    let records = mainnet_records();
+    let (full_chain, full_book) = replay(&records, &mut Free)
+        .await
+        .expect("the whole journal replays");
+    let full = state(full_chain.head(), &full_book).expect("the whole journal's state");
+    let (cut_chain, cut_book) = replay(&records[..48], &mut Free)
+        .await
+        .expect("the journal replays to the cut");
+    let cut = state(cut_chain.head(), &cut_book).expect("the cut's state");
+    let bytes = snapshot(&cut).expect("the cut state encodes");
+    let (head, mut book) =
+        parts(&decode(&bytes).expect("the snapshot decodes")).expect("the snapshot restores");
+    assert_eq!(head, cut_chain.head(), "the snapshot covers the cut's head");
+    book.ledgers
+        .as_mut()
+        .expect("the restored book holds ledgers")
+        .fill_from(cut_book.ledgers.clone().expect("the cut's ledgers"))
+        .expect("the snapshot agrees with the journal");
+    let used = records[..48]
+        .iter()
+        .map(|r| r.position.generation())
+        .collect();
+    let (chain, book) = replay_after(
+        Chain::resume(head, RecordFormat::Two),
+        book,
+        &records[48..],
+        &mut Free,
+        used,
+    )
+    .await
+    .expect("the tail replays from the snapshot");
+    assert_eq!(
+        state(chain.head(), &book).expect("the replayed state"),
+        full,
+        "restoring from the snapshot and replaying its tail gives the launch replay's state"
+    );
+    assert_eq!(chain.head(), full_chain.head());
+}
+
+#[tokio::test]
+async fn restore_rejects_pilot_state_that_disagrees_with_journal() {
+    let records = mainnet_records();
+    let (chain, book) = replay(&records[..48], &mut Free)
+        .await
+        .expect("the journal replays to the cut");
+    let journal = book.ledgers.clone().expect("the cut's ledgers");
+    let published = json(include_str!(
+        "../../../../check/snapshot_encoding_4_mainnet_state.json"
+    ));
+    let (head, mut restored) = parts(&published).expect("the published snapshot restores");
+    assert_eq!(head, chain.head(), "the snapshot covers the journal's head");
+    restored
+        .ledgers
+        .as_mut()
+        .expect("the restored book holds ledgers")
+        .fill_from(journal.clone())
+        .expect("the published snapshot agrees with the journal");
+
+    let mut switched = published.clone();
+    let Value::Array(wallets) = map_mut(map_mut(&mut switched, "pilot"), "owner_wallets") else {
+        panic!("owner wallets")
+    };
+    let Value::Array(first) = &mut wallets[0] else {
+        panic!("a wallet")
+    };
+    *map_mut(&mut first[2], "state") = Value::Text("active".to_owned());
+    let error = parts(&switched)
+        .expect("the planted wallet parses")
+        .1
+        .ledgers
+        .expect("ledgers")
+        .fill_from(journal.clone())
+        .expect_err("a wallet state the journal's records do not give");
+    assert!(error.contains("owner wallets"), "{error}");
+
+    let mut refenced = published.clone();
+    let Value::Array(auths) = map_mut(map_mut(&mut refenced, "pilot"), "authorizations") else {
+        panic!("authorizations")
+    };
+    let Value::Array(first) = &mut auths[0] else {
+        panic!("an authorization")
+    };
+    *map_mut(&mut first[2], "fence") = Value::Int(1);
+    let error = parts(&refenced)
+        .expect("the planted fence parses")
+        .1
+        .ledgers
+        .expect("ledgers")
+        .fill_from(journal.clone())
+        .expect_err("a fence the journal's records do not give");
+    assert!(error.contains("authorizations"), "{error}");
+
+    let mut unclaimed = published;
+    let Value::Array(dispositions) = map_mut(map_mut(&mut unclaimed, "custody"), "dispositions")
+    else {
+        panic!("dispositions")
+    };
+    let Value::Array(first) = &mut dispositions[0] else {
+        panic!("a disposition")
+    };
+    *map_mut(&mut first[1], "inventory_origin") = Value::Bool(false);
+    let error = parts(&unclaimed)
+        .expect("the planted verdict parses")
+        .1
+        .ledgers
+        .expect("ledgers")
+        .fill_from(journal)
+        .expect_err("a disposition verdict the journal's records do not give");
+    assert!(error.contains("dispositions"), "{error}");
+}
+
+/// The state `records[..cut]` replays to, snapshotted, decoded, checked against its parent's
+/// ledgers, and replayed from with `records[cut..end]`.
+async fn restored_and_replayed(records: &[Record], cut: usize, end: usize) -> (Chain, Book) {
+    let (chain, book) = replay(&records[..cut], &mut Free)
+        .await
+        .expect("the journal replays to the cut");
+    let at = state(chain.head(), &book).expect("the cut's state");
+    let bytes = snapshot(&at).expect("the cut state encodes");
+    let (head, mut restored) =
+        parts(&decode(&bytes).expect("the snapshot decodes")).expect("the snapshot restores");
+    restored
+        .ledgers
+        .as_mut()
+        .expect("the restored book holds ledgers")
+        .fill_from(book.ledgers.clone().expect("the cut's ledgers"))
+        .expect("the snapshot agrees with the journal");
+    let used = records[..cut]
+        .iter()
+        .map(|r| r.position.generation())
+        .collect();
+    replay_after(
+        Chain::resume(head, RecordFormat::Two),
+        restored,
+        &records[cut..end],
+        &mut Free,
+        used,
+    )
+    .await
+    .expect("the tail replays from the snapshot")
+}
+
+#[tokio::test]
+async fn recovery_restores_parent_inventory_and_flags() {
+    const WALLET: &str = "0xdccca9b9bdd7bfe47e827c8354d18752bf7018de";
+    const RECOVERY: &str = "b138fe134010ad1941cee5113e188266";
+    let records = mainnet_records();
+    let (full_chain, full_book) = replay(&records, &mut Free)
+        .await
+        .expect("the whole journal replays");
+    let full = state(full_chain.head(), &full_book).expect("the whole journal's state");
+    let (chain, book) = restored_and_replayed(&records, 58, 59).await;
+    let recovered = state(chain.head(), &book).expect("the recovery's state");
+    let suspended = wallet(&recovered, "USDT/ethereum", WALLET);
+    assert_eq!(
+        field(suspended, "state"),
+        &Value::Text("suspended".to_owned()),
+        "the recovery suspends the wallet added at its parent's time"
+    );
+    assert_eq!(
+        field(suspended, "recovery"),
+        &Value::Text(RECOVERY.to_owned()),
+        "the suspension names the recovery"
+    );
+    for rail in ["BTC/bitcoin", "ETH/ethereum", "USDT/ethereum"] {
+        assert_eq!(
+            field(rail_flags(&recovered, rail), "paused"),
+            &Value::Bool(true),
+            "{rail} pauses at the recovery"
+        );
+    }
+
+    let (chain, book) = replay_after(
+        chain,
+        book,
+        &records[59..60],
+        &mut Free,
+        std::collections::BTreeSet::new(),
+    )
+    .await
+    .expect("the confirmation replays from the recovery");
+    let confirmed = state(chain.head(), &book).expect("the confirmation's state");
+    let restored = wallet(&confirmed, "USDT/ethereum", WALLET);
+    assert_eq!(
+        field(restored, "state"),
+        &Value::Text("pending".to_owned()),
+        "the confirmation revives the wallet as pending"
+    );
+    assert_eq!(field(restored, "recovery"), &Value::Null);
+    let Value::Array(events) = field(restored, "events") else {
+        panic!("wallet events")
+    };
+    let last = events.last().expect("a confirmation event");
+    assert_eq!(field(last, "kind"), &Value::Text("confirmed".to_owned()));
+    assert_eq!(field(last, "recovery"), &Value::Text(RECOVERY.to_owned()));
+
+    let (chain, book) = replay_after(
+        chain,
+        book,
+        &records[60..],
+        &mut Free,
+        std::collections::BTreeSet::new(),
+    )
+    .await
+    .expect("the rest of the journal replays from the confirmation");
+    let end = state(chain.head(), &book).expect("the whole journal's state");
+    let added = wallet(
+        &end,
+        "BTC/bitcoin",
+        "bc1qaszr7lea5eecl0xvr6vlyz926ujlg3raajzva3",
+    );
+    assert_eq!(
+        field(added, "state"),
+        &Value::Text("pending".to_owned()),
+        "a wallet added after the recovery is pending"
+    );
+    let added = wallet(
+        &end,
+        "USDT/ethereum",
+        "0x1bae2e472bf9dd89980d02960ad4048363cd67d5",
+    );
+    assert_eq!(
+        field(added, "state"),
+        &Value::Text("pending".to_owned()),
+        "the other wallet added after the recovery is pending"
+    );
+    let btc = rail_flags(&end, "BTC/bitcoin");
+    assert_eq!(field(btc, "closing"), &Value::Bool(true));
+    assert_eq!(field(btc, "paused"), &Value::Bool(false));
+    for rail in ["ETH/ethereum", "USDT/ethereum"] {
+        let flags = rail_flags(&end, rail);
+        assert_eq!(field(flags, "paused"), &Value::Bool(false), "{rail}");
+        assert_eq!(field(flags, "closing"), &Value::Bool(false), "{rail}");
+    }
+    assert_eq!(
+        end, full,
+        "the restored tail gives the launch replay's state"
+    );
 }

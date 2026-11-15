@@ -87,7 +87,11 @@
       "live": [],
       "gone": [],
       "rotation": [],
-      "opened_this_batch": [],
+      "opened_this_batch": [
+        "0000000000000000000000000000a001",
+        "0000000000000000000000000000a002",
+        "0000000000000000000000000000a003"
+      ],
       "sealed": null,
       "queued": [],
       "fee_account": 0
