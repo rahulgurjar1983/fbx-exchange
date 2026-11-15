@@ -9175,3 +9175,418 @@ async fn deposit_writes_require_a_live_lease_and_wait_for_archive() {
     clock.advance(Duration::from_secs(2));
     an_expired_lease_and_an_unknown_occurrence_leave_the_head(&s, holder, token, &identity).await;
 }
+
+async fn served_pending_writer() -> Server {
+    let p = parts().await;
+    let mut writer = custody_address_writer(&p).await;
+    let rail = "BTC/bitcoin-regtest";
+    writer.request_address(A, rail).expect("ask");
+    writer
+        .address(
+            A,
+            rail,
+            "bcrt1qdepositaddressforaccountaaaaaaaaaa".to_owned(),
+            now_micros(),
+        )
+        .await
+        .expect("address");
+    archive_all(&mut writer).await;
+    let s = Box::pin(serve_writer(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        config(),
+        writer,
+    ))
+    .await;
+    tokio::time::sleep(fbx_budget::TICK * 2).await;
+    s
+}
+
+async fn leased_holder(s: &Server) -> (&'static str, i64) {
+    let holder = "00000000000000000000000000000001";
+    let (status, lease) = post_json(
+        fbx_api::internal::custody_api(s.app.service_handle()),
+        "/internal/v1/lease",
+        json!({"holder": holder}),
+    )
+    .await;
+    assert_eq!(status, 200, "{lease}");
+    (holder, lease["token"].as_i64().expect("token"))
+}
+
+async fn report_pending(
+    s: &Server,
+    holder: &str,
+    token: i64,
+    rail: &str,
+    deposits: Value,
+    attempts: Value,
+) -> (u16, Value) {
+    post_json(
+        fbx_api::internal::custody_api(s.app.service_handle()),
+        "/internal/v1/pending",
+        json!({
+            "holder": holder,
+            "token": token,
+            "rail": rail,
+            "deposits": deposits,
+            "attempts": attempts,
+        }),
+    )
+    .await
+}
+
+async fn pending_page(s: &Server, key: &Key, query: &str) -> (u16, Value) {
+    let target = format!("/v1/deposits{query}");
+    s.call(key, "GET", &target, Value::Null).await
+}
+
+async fn credit_at(
+    s: &Server,
+    holder: &str,
+    token: i64,
+    rail: &str,
+    identity: &Value,
+    block: &Value,
+) -> (u16, Value) {
+    post_json(
+        fbx_api::internal::custody_api(s.app.service_handle()),
+        "/internal/v1/credit",
+        json!({"holder": holder, "token": token, "rail": rail, "identity": identity, "block": block}),
+    )
+    .await
+}
+
+async fn removed_at(
+    s: &Server,
+    holder: &str,
+    token: i64,
+    identity: &Value,
+    occurrence: u64,
+) -> (u16, Value) {
+    post_json(
+        fbx_api::internal::custody_api(s.app.service_handle()),
+        "/internal/v1/removed",
+        json!({"holder": holder, "token": token, "identity": identity, "occurrence": occurrence}),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn pending_replaces_a_report_without_writing_or_changing_balances() {
+    let s = served_pending_writer().await;
+    let key = s.key(A, Scope::Read, &[]).await;
+    let (holder, token) = leased_holder(&s).await;
+    let rail = "BTC/bitcoin-regtest";
+    let bound = "bcrt1qdepositaddressforaccountaaaaaaaaaa";
+    let txid = |n: u8| format!("{n:02x}").repeat(32);
+    let head = s.app.journal_head().await.expect("head");
+    let (status, balance) = s.call(&key, "GET", "/v1/balance", Value::Null).await;
+    assert_eq!(status, 200, "{balance}");
+    let unheld = token.checked_add(1).expect("token");
+    let (status, stale) = report_pending(&s, holder, unheld, rail, json!([]), json!([])).await;
+    assert_eq!(
+        (status, stale["code"].as_str()),
+        (409, Some("lease")),
+        "{stale}"
+    );
+    let mut tie_one = transfer_identity(bound, 20_000_000, 113, None);
+    tie_one["k"] = json!(1);
+    let first = json!([
+        {"identity": transfer_identity(bound, 100_000_000, 111, None), "confirmations": 3},
+        {"identity": transfer_identity(bound, 50_000_000, 112, None), "confirmations": 1},
+        {"identity": transfer_identity(bound, 20_000_000, 113, None), "confirmations": 2},
+        {"identity": tie_one, "confirmations": 2},
+    ]);
+    let expected = json!([
+        {"asset": "BTC", "network": "bitcoin-regtest", "txid": txid(112), "k": 0, "amount": "0.5", "confirmations": 1},
+        {"asset": "BTC", "network": "bitcoin-regtest", "txid": txid(113), "k": 0, "amount": "0.2", "confirmations": 2},
+        {"asset": "BTC", "network": "bitcoin-regtest", "txid": txid(113), "k": 1, "amount": "0.2", "confirmations": 2},
+        {"asset": "BTC", "network": "bitcoin-regtest", "txid": txid(111), "k": 0, "amount": "1", "confirmations": 3},
+    ]);
+    let (status, answer) = report_pending(
+        &s,
+        holder,
+        token,
+        rail,
+        first,
+        json!([{"id": 1, "attempt": 1, "confirmations": 0}]),
+    )
+    .await;
+    assert_eq!((status, &answer), (200, &json!({})), "{answer}");
+    assert_eq!(
+        s.app.journal_head().await.expect("head"),
+        head,
+        "a report journals nothing"
+    );
+    let (status, after) = s.call(&key, "GET", "/v1/balance", Value::Null).await;
+    assert_eq!(status, 200, "{after}");
+    assert_eq!(after, balance, "a report changes no balance");
+    let (status, page) = pending_page(&s, &key, "").await;
+    assert_eq!(status, 200, "{page}");
+    assert_eq!(page["pending"], expected, "{page}");
+    assert!(page.get("pending_more").is_none(), "{page}");
+    assert_eq!(page["deposits"], json!([]), "{page}");
+    let (status, withdrawals) = s.call(&key, "GET", "/v1/withdrawals", Value::Null).await;
+    assert_eq!(status, 200, "{withdrawals}");
+    assert_eq!(withdrawals["withdrawals"], json!([]), "{withdrawals}");
+    assert_eq!(withdrawals["next"], Value::Null, "{withdrawals}");
+    let replacement = json!([
+        {"identity": transfer_identity(bound, 90_000_000, 115, None), "confirmations": 0},
+    ]);
+    let (status, stale) = report_pending(&s, holder, unheld, rail, replacement, json!([])).await;
+    assert_eq!(
+        (status, stale["code"].as_str()),
+        (409, Some("lease")),
+        "{stale}"
+    );
+    let (status, page) = pending_page(&s, &key, "").await;
+    assert_eq!(status, 200, "{page}");
+    assert_eq!(page["pending"], expected, "a stale report replaces nothing");
+    let many: Vec<Value> = (0..=100u8)
+        .map(|n| {
+            json!({"identity": transfer_identity(bound, 10_000_000, n, None), "confirmations": 0})
+        })
+        .collect();
+    let (status, answer) =
+        report_pending(&s, holder, token, rail, Value::Array(many), json!([])).await;
+    assert_eq!((status, &answer), (200, &json!({})), "{answer}");
+    let (status, page) = pending_page(&s, &key, "").await;
+    assert_eq!(status, 200, "{page}");
+    let pending = page["pending"].as_array().expect("pending");
+    assert_eq!(pending.len(), 100, "{page}");
+    assert_eq!(page["pending_more"], json!(true), "{page}");
+    assert_eq!(pending[0]["txid"], json!(txid(0)), "{page}");
+    assert_eq!(pending[99]["txid"], json!(txid(99)), "{page}");
+    assert!(
+        !pending
+            .iter()
+            .any(|entry| entry["txid"] == json!(txid(111))),
+        "the first report is replaced: {page}"
+    );
+    assert_eq!(
+        s.app.journal_head().await.expect("head"),
+        head,
+        "a replacement journals nothing"
+    );
+    let cursor = hex(&serde_json::to_vec(&(0u64, "")).expect("cursor"));
+    let (status, later) = pending_page(&s, &key, &format!("?before={cursor}")).await;
+    assert_eq!(status, 200, "{later}");
+    assert!(later.get("pending").is_none(), "{later}");
+    assert!(later.get("pending_more").is_none(), "{later}");
+}
+
+#[tokio::test]
+async fn pending_expires_and_does_not_survive_restart() {
+    let (s, clock) = served_deposit_writer().await;
+    let key = s.key(A, Scope::Read, &[]).await;
+    let (holder, token) = leased_holder(&s).await;
+    let rail = "BTC/bitcoin-regtest";
+    let bound = "bcrt1qdepositaddressforaccountaaaaaaaaaa";
+    let deposit =
+        json!({"identity": transfer_identity(bound, 10_000_000, 31, None), "confirmations": 2});
+    let (status, answer) =
+        report_pending(&s, holder, token, rail, json!([deposit.clone()]), json!([])).await;
+    assert_eq!((status, &answer), (200, &json!({})), "{answer}");
+    let (status, page) = pending_page(&s, &key, "").await;
+    assert_eq!(status, 200, "{page}");
+    assert_eq!(page["pending"].as_array().map(Vec::len), Some(1), "{page}");
+    clock.advance(
+        fbx_budget::PENDING_REPORT_MAX_AGE
+            .checked_sub(Duration::from_micros(1))
+            .expect("an age above one microsecond"),
+    );
+    tokio::time::sleep(fbx_budget::TICK * 2).await;
+    let (status, page) = pending_page(&s, &key, "").await;
+    assert_eq!(status, 200, "{page}");
+    assert_eq!(
+        page["pending"].as_array().map(Vec::len),
+        Some(1),
+        "shown just short of five minutes: {page}"
+    );
+    clock.advance(Duration::from_micros(1));
+    let (status, page) = pending_page(&s, &key, "").await;
+    assert_eq!(status, 200, "{page}");
+    assert_eq!(page["pending"], json!([]), "gone at five minutes: {page}");
+    let (status, renewed) = post_json(
+        fbx_api::internal::custody_api(s.app.service_handle()),
+        "/internal/v1/lease",
+        json!({"holder": holder}),
+    )
+    .await;
+    assert_eq!(status, 200, "{renewed}");
+    let renewed_token = renewed["token"].as_i64().expect("token");
+    let (status, answer) =
+        report_pending(&s, holder, renewed_token, rail, json!([deposit]), json!([])).await;
+    assert_eq!((status, &answer), (200, &json!({})), "{answer}");
+    let (_, page) = pending_page(&s, &key, "").await;
+    assert_eq!(
+        page["pending"].as_array().map(Vec::len),
+        Some(1),
+        "a new report shows again: {page}"
+    );
+    let Server { app, parts, .. } = s;
+    drop(app);
+    let s =
+        restart_into_a_fresh_writer(parts, Arc::new(ManualClock::new(now_micros(), HEALTHY))).await;
+    let key = s.key(A, Scope::Read, &[]).await;
+    let (status, page) = pending_page(&s, &key, "").await;
+    assert_eq!(status, 200, "{page}");
+    assert_eq!(
+        page["pending"],
+        json!([]),
+        "a report does not survive a restart: {page}"
+    );
+    assert_eq!(page["deposits"], json!([]), "{page}");
+    assert_eq!(page["next"], Value::Null, "{page}");
+}
+
+#[tokio::test]
+async fn pending_rejects_more_than_one_thousand_entries_per_array() {
+    let s = served_pending_writer().await;
+    let (holder, token) = leased_holder(&s).await;
+    let rail = "BTC/bitcoin-regtest";
+    let bound = "bcrt1qdepositaddressforaccountaaaaaaaaaa";
+    let head = s.app.journal_head().await.expect("head");
+    let one = json!({"identity": transfer_identity(bound, 10_000, 1, None), "confirmations": 0});
+    let attempt = json!({"id": 1, "attempt": 1, "confirmations": 0});
+    let (status, answer) = report_pending(
+        &s,
+        holder,
+        token,
+        rail,
+        Value::Array(vec![one.clone(); 1_001]),
+        json!([]),
+    )
+    .await;
+    assert_eq!(
+        (status, answer["code"].as_str()),
+        (400, Some("malformed")),
+        "{answer}"
+    );
+    let (status, answer) = report_pending(
+        &s,
+        holder,
+        token,
+        rail,
+        json!([]),
+        Value::Array(vec![attempt.clone(); 1_001]),
+    )
+    .await;
+    assert_eq!(
+        (status, answer["code"].as_str()),
+        (400, Some("malformed")),
+        "{answer}"
+    );
+    assert_eq!(
+        s.app.journal_head().await.expect("head"),
+        head,
+        "a refused report writes nothing"
+    );
+    let key = s.key(A, Scope::Read, &[]).await;
+    let (status, page) = pending_page(&s, &key, "").await;
+    assert_eq!(status, 200, "{page}");
+    assert_eq!(
+        page["pending"],
+        json!([]),
+        "a refused report is not shown: {page}"
+    );
+    let (status, answer) = report_pending(
+        &s,
+        holder,
+        token,
+        rail,
+        Value::Array(vec![one; 1_000]),
+        Value::Array(vec![attempt; 1_000]),
+    )
+    .await;
+    assert_eq!((status, &answer), (200, &json!({})), "{answer}");
+    assert_eq!(
+        s.app.journal_head().await.expect("head"),
+        head,
+        "an accepted report writes nothing"
+    );
+    let (status, page) = pending_page(&s, &key, "").await;
+    assert_eq!(status, 200, "{page}");
+    assert_eq!(
+        page["pending"].as_array().map(Vec::len),
+        Some(100),
+        "{page}"
+    );
+    assert_eq!(page["pending_more"], json!(true), "{page}");
+}
+
+#[tokio::test]
+async fn pending_display_excludes_live_dispositions_and_includes_removed_again() {
+    let s = served_pending_writer().await;
+    let key = s.key(A, Scope::Read, &[]).await;
+    let (holder, token) = leased_holder(&s).await;
+    let rail = "BTC/bitcoin-regtest";
+    let bound = "bcrt1qdepositaddressforaccountaaaaaaaaaa";
+    let seen = transfer_identity(bound, 30_000_000, 41, None);
+    let other = transfer_identity(bound, 20_000_000, 42, None);
+    let wrong_token = transfer_identity(
+        bound,
+        10_000_000,
+        43,
+        Some("0x5FbDB2315678afecb367f032d93F642f64180aa3"),
+    );
+    let elsewhere = transfer_identity(
+        "bcrt1qunassignedaddressfornobodyaaaaaaaa",
+        10_000_000,
+        44,
+        None,
+    );
+    let mut wrong_network = transfer_identity(bound, 10_000_000, 45, None);
+    wrong_network["network"] = json!("bitcoin-testnet4");
+    let (status, credited) = credit_at(&s, holder, token, rail, &seen, &block_at(400)).await;
+    assert_eq!(status, 200, "{credited}");
+    assert_eq!(credited["kind"], "credited", "{credited}");
+    assert_eq!(credited["occurrence"], 1, "{credited}");
+    let report = json!([
+        {"identity": seen, "confirmations": 0},
+        {"identity": other, "confirmations": 0},
+        {"identity": wrong_token, "confirmations": 0},
+        {"identity": elsewhere, "confirmations": 0},
+        {"identity": wrong_network, "confirmations": 0},
+    ]);
+    let (status, answer) = report_pending(&s, holder, token, rail, report, json!([])).await;
+    assert_eq!((status, &answer), (200, &json!({})), "{answer}");
+    let txid = |n: u8| format!("{n:02x}").repeat(32);
+    let other_entry = json!({"asset": "BTC", "network": "bitcoin-regtest", "txid": txid(42), "k": 0, "amount": "0.2", "confirmations": 0});
+    let seen_entry = json!({"asset": "BTC", "network": "bitcoin-regtest", "txid": txid(41), "k": 0, "amount": "0.3", "confirmations": 0});
+    let (status, page) = pending_page(&s, &key, "").await;
+    assert_eq!(status, 200, "{page}");
+    assert_eq!(
+        page["pending"],
+        json!([other_entry.clone()]),
+        "a live disposition is not pending: {page}"
+    );
+    assert_eq!(page["deposits"].as_array().map(Vec::len), Some(1), "{page}");
+    assert_eq!(page["deposits"][0]["txid"], json!(txid(41)), "{page}");
+    assert_eq!(page["deposits"][0]["state"], "credited", "{page}");
+    let (status, removed) = removed_at(&s, holder, token, &seen, 1).await;
+    assert_eq!(status, 200, "{removed}");
+    assert_eq!(removed["first"], true, "{removed}");
+    let (status, page) = pending_page(&s, &key, "").await;
+    assert_eq!(status, 200, "{page}");
+    assert_eq!(
+        page["pending"],
+        json!([other_entry.clone(), seen_entry.clone()]),
+        "a removed transfer is pending again: {page}"
+    );
+    assert_eq!(page["deposits"][0]["state"], "removed", "{page}");
+    let (status, again) = credit_at(&s, holder, token, rail, &seen, &block_at(401)).await;
+    assert_eq!(status, 200, "{again}");
+    assert_eq!(again["kind"], "credited", "{again}");
+    assert_eq!(again["occurrence"], 2, "{again}");
+    let (status, page) = pending_page(&s, &key, "").await;
+    assert_eq!(status, 200, "{page}");
+    assert_eq!(
+        page["pending"],
+        json!([other_entry]),
+        "an included again transfer is not pending: {page}"
+    );
+    assert_eq!(page["deposits"][0]["state"], "credited", "{page}");
+    assert_eq!(page["deposits"][0]["block"]["height"], 401, "{page}");
+}
