@@ -600,7 +600,10 @@ impl Book {
             Classified::Repeat(first) => return Ok(first),
             Classified::New(new) => new,
         };
-        if claimed.is_some_and(|claimed| !claimed_deposit(claimed, rail, &identity, block, &new)) {
+        if new.origin.is_some()
+            && claimed
+                .is_some_and(|claimed| !claimed_deposit(claimed, rail, &identity, block, &new))
+        {
             return Err(WriterError::refused(
                 "a deposit record that does not carry its classified disposition",
             ));
@@ -615,12 +618,12 @@ impl Book {
                     origin: origin.clone(),
                 }))
             }
-            (None, None) => plain,
-            _ => {
+            (None, Some(_)) => {
                 return Err(WriterError::refused(
                     "a deposit record without the origin its disposition carries",
                 ));
             }
+            (_, None) => plain,
         };
         let position = tx
             .push(account, Body::Custody(event))

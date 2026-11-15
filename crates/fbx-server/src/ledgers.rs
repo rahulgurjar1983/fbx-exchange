@@ -1512,6 +1512,7 @@ impl Ledgers {
         flag: RailFlag,
         on: bool,
     ) -> Result<(), WriterError> {
+        self.rail(rail)?;
         let current = self.flagged(rail, flag);
         match (flag, on) {
             (RailFlag::Paused, true) => {}
@@ -3635,11 +3636,6 @@ impl Ledgers {
             })?;
             (Some(origin.to_vec()), inventory_origin)
         } else {
-            if self.is_mainnet() && origin.is_some() {
-                return Err(WriterError::refused(
-                    "only a mainnet deposit credited or in suspense carries an origin",
-                ));
-            }
             (None, None)
         };
         if self.is_mainnet()

@@ -954,6 +954,8 @@ def custody_consistent(state):
     need(("pilot" in state) == is_mainnet, "pilot: present exactly for mainnet rails")
     if is_mainnet:
         pilot_consistent(state)
+    for rail, _address, asset_id in c["house_addresses"]:
+        need(asset_of(rail) == asset_id, "house addresses: asset differs from rail")
     eng = state["book"]["engine"]
     accounts = dict(eng["accounts"])
     for r in state["rails"]:

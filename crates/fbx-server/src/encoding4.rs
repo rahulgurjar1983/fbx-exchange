@@ -2624,6 +2624,13 @@ fn custody_consistent(state: &Value) -> Result<(), String> {
     if matches!(state, Value::Map(map) if map.contains_key("pilot")) {
         pilot_consistent(state)?;
     }
+    for house in list(get(get(state, "custody"), "house_addresses")) {
+        let fields = list(house);
+        need(
+            asset_of(text_str(&fields[0])) == text_str(&fields[2]),
+            || "house addresses: asset differs from rail".to_owned(),
+        )?;
+    }
     rails_consistent(state)?;
     accounts_consistent(state)?;
     positions_consistent(state)?;

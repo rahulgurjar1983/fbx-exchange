@@ -735,7 +735,15 @@ impl Ledgers {
                         ("inputs_or_nonce", inputs_value(&a.input)),
                         ("fence", int(a.fence)),
                         ("position", position(a.position)),
-                        ("live", Value::Bool(super::live_authorization(w, *n))),
+                        (
+                            "live",
+                            Value::Bool(
+                                !matches!(
+                                    w.state,
+                                    State::Completed | State::Failed | State::Cancelled(_)
+                                ) && super::live_authorization(w, *n),
+                            ),
+                        ),
                     ]),
                 ));
             }

@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::commitment::Commitment;
-use crate::custody::{Custody, LimitWire, MarketWire, Opening, PerAsset, RailWire};
+use crate::custody::{Custody, LimitWire, MAINNET_RAILS, MarketWire, Opening, PerAsset, RailWire};
 use crate::custody_kinds::{
     CustodyBalance, CustodyEvent, is_ledger, ledger_of, segment_confirmed_from_value,
     segment_confirmed_value,
@@ -631,13 +631,24 @@ impl Body {
                 "format_upgrade",
             ));
         }
+        let custody = Custody::from_wire(w.rails, &w.operators, &w.limits, &w.markets)?;
+        if custody
+            .rails()
+            .iter()
+            .any(|rail| MAINNET_RAILS.contains(&rail.id.as_str()))
+        {
+            return Err(JournalError::new(
+                "a format_upgrade names a mainnet rail",
+                "format_upgrade",
+            ));
+        }
         Ok(Self::FormatUpgrade {
             parent: Checkpoint::new(
                 Position::new(Generation::new(parse_hex128(&w.parent_gen)?), w.parent_seq),
                 w.parent_hash.parse()?,
             ),
             from_format: w.from_format,
-            custody: Custody::from_wire(w.rails, &w.operators, &w.limits, &w.markets)?,
+            custody,
             rule_version: w.rule_version,
             opening: Opening {
                 baseline: PerAsset::from_wire(&w.baseline, "baseline", &[Asset::Eth, Asset::Trx])?,

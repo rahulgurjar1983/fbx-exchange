@@ -64,6 +64,30 @@ BEGIN
         pv := decode(j->>'prev', 'hex');
         f := j->>'fmt';
         h := sha256(convert_to(line, 'UTF8'));
+        IF k IN ('launch', 'format_upgrade') AND jsonb_typeof(b->'rails') = 'array' THEN
+            IF EXISTS (SELECT 1 FROM jsonb_array_elements(b->'rails') AS r
+                       WHERE r->>'rail' IN ('BTC/bitcoin', 'ETH/ethereum', 'USDT/ethereum')) THEN
+                IF k = 'format_upgrade' THEN
+                    RAISE EXCEPTION 'chain break at %: a format_upgrade cannot name a mainnet rail', s
+                        USING ERRCODE = 'FB003';
+                END IF;
+                IF f = '1' THEN
+                    RAISE EXCEPTION 'chain break at %: a format-1 launch cannot hold a mainnet rail', s
+                        USING ERRCODE = 'FB003';
+                END IF;
+                IF EXISTS (SELECT 1 FROM jsonb_array_elements(b->'rails') AS r
+                           WHERE r->>'rail' NOT IN ('BTC/bitcoin', 'ETH/ethereum', 'USDT/ethereum')) THEN
+                    RAISE EXCEPTION 'chain break at %: a launch cannot mix mainnet and other rails', s
+                        USING ERRCODE = 'FB003';
+                END IF;
+            END IF;
+            IF EXISTS (SELECT 1 FROM jsonb_array_elements(b->'rails') AS r
+                       WHERE r->>'rail' = 'USDT/ethereum'
+                         AND coalesce(r->>'token', '') <> '0xdac17f958d2ee523a2206206994597c13d831ec7') THEN
+                RAISE EXCEPTION 'chain break at %: USDT/ethereum takes the pinned Tether contract', s
+                    USING ERRCODE = 'FB003';
+            END IF;
+        END IF;
         IF f <> '2' AND k IN (
             'format_upgrade', 'deposit_address', 'house_address', 'house_funded', 'foreign_received',
             'deposit_quarantined',
