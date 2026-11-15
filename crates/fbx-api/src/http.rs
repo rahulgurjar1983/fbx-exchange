@@ -30,6 +30,7 @@ use crate::signing::{self, Headers, SignError};
 
 const TICK: Duration = fbx_budget::TICK;
 const PAGE_MAX: u64 = fbx_budget::HISTORY_PAGE_MAX;
+const PENDING_PAGE: usize = 100;
 const BUCKETS_BEFORE_SWEEP: usize = fbx_budget::ADDRESS_BUCKETS_BEFORE_SWEEP;
 const BUCKETS_MAX: usize = fbx_budget::ADDRESS_BUCKETS_MAX;
 /// The query behind an account's history page: its records in a range of positions.
@@ -285,6 +286,35 @@ impl ServiceHandle {
         self.wait_for_head(answer).await
     }
 
+    /// Replaces a rail's display-only pending report in the service task.
+    ///
+    /// # Errors
+    /// Refuses a stale lease, a stopped writer, or a records outage.
+    pub(crate) async fn custody_pending(
+        &self,
+        holder: u128,
+        token: i64,
+        rail: String,
+        deposits: Vec<crate::service::PendingDeposit>,
+        attempts: Vec<crate::service::PendingAttempt>,
+    ) -> Result<(), crate::CustodyError> {
+        let (reply, receive) = oneshot::channel();
+        self.commands
+            .send(Command::CustodyPendingAnswer {
+                holder,
+                token,
+                rail,
+                deposits,
+                attempts,
+                reply,
+            })
+            .await
+            .map_err(|e| crate::CustodyError::Failed(e.to_string()))?;
+        receive
+            .await
+            .map_err(|e| crate::CustodyError::Failed(e.to_string()))?
+    }
+
     async fn wait_for_head<T>(
         &self,
         answer: crate::internal_protocol::WriteAnswer<T>,
@@ -525,6 +555,14 @@ enum Command {
         occurrence: u64,
         reply:
             oneshot::Sender<Result<crate::internal_protocol::WriteAnswer<()>, crate::CustodyError>>,
+    },
+    CustodyPendingAnswer {
+        holder: u128,
+        token: i64,
+        rail: String,
+        deposits: Vec<crate::service::PendingDeposit>,
+        attempts: Vec<crate::service::PendingAttempt>,
+        reply: oneshot::Sender<Result<(), crate::CustodyError>>,
     },
     OperatorHouseAddressAnswer {
         rail: String,
@@ -1356,6 +1394,7 @@ async fn run<C: Clock + 'static, F: Feed>(
                     Command::CustodyAddress { holder, token, account, rail, address, reply } => { let _ = reply.send(service.custody_address(holder, token, account, &rail, address).await); }
                     Command::CustodyCreditAnswer { holder, token, rail, identity, block, reply } => { let _ = reply.send(custody_credit_answer(&mut service, holder, token, &rail, identity, block).await); }
                     Command::CustodyRemovedAnswer { holder, token, identity, occurrence, reply } => { let _ = reply.send(custody_removed_answer(&mut service, holder, token, identity, occurrence).await); }
+                    Command::CustodyPendingAnswer { holder, token, rail, deposits, attempts, reply } => { let _ = reply.send(custody_pending_answer(&mut service, holder, token, &rail, deposits, attempts)); }
                     Command::OperatorHouseAddressAnswer { rail, address, reply } => {
                         let _ = reply.send(operator_house_address(&mut service, &rail, address).await);
                     }
@@ -1390,7 +1429,8 @@ async fn run<C: Clock + 'static, F: Feed>(
                         pending.push((reply, Answer { status, body, watermark: service.writer().head(), deposit }, false));
                     }
                     Command::Read { account, read, reply } => {
-                        pending.push((reply, read_answer(service.writer(), account, &read), false));
+                        let rows = pending_for_read(&service, account, &read);
+                        pending.push((reply, read_answer(service.writer(), account, &read, &rows), false));
                     }
                 }
             }
@@ -1518,6 +1558,22 @@ async fn custody_removed_answer<C: Clock + 'static, F: Feed>(
         head,
         (),
     ))
+}
+
+fn custody_pending_answer<C: Clock + 'static, F: Feed>(
+    service: &mut Service<C, F>,
+    holder: u128,
+    token: i64,
+    rail: &str,
+    deposits: Vec<crate::service::PendingDeposit>,
+    attempts: Vec<crate::service::PendingAttempt>,
+) -> Result<(), crate::CustodyError> {
+    if service.outage() || !service.writer().lease_valid() {
+        return Err(crate::CustodyError::Failed(
+            "records unavailable".to_owned(),
+        ));
+    }
+    service.custody_pending(holder, token, rail, deposits, attempts)
 }
 
 async fn operator_house_address<C: Clock + 'static, F: Feed>(
@@ -1747,6 +1803,12 @@ impl Command {
                 )));
                 return;
             }
+            Self::CustodyPendingAnswer { reply, .. } => {
+                let _ = reply.send(Err(crate::CustodyError::Failed(
+                    "the writer has stopped".to_owned(),
+                )));
+                return;
+            }
             Self::OperatorHouseAddressAnswer { reply, .. } => {
                 let _ = reply.send(Err(crate::CustodyError::Failed(
                     "the writer has stopped".to_owned(),
@@ -1848,7 +1910,24 @@ fn write_answer(handled: &Handled) -> Answer {
     }
 }
 
-fn read_answer(writer: &Writer, account: AccountId, read: &Read) -> Answer {
+fn pending_for_read<C: Clock + 'static, F: Feed>(
+    service: &Service<C, F>,
+    account: AccountId,
+    read: &Read,
+) -> Vec<crate::service::PendingRow> {
+    if matches!(read, Read::Deposits(None, _)) {
+        service.pending_rows(account)
+    } else {
+        Vec::new()
+    }
+}
+
+fn read_answer(
+    writer: &Writer,
+    account: AccountId,
+    read: &Read,
+    pending: &[crate::service::PendingRow],
+) -> Answer {
     let engine = writer.engine();
     let open = engine.open_orders(account);
     let body = match read {
@@ -1866,7 +1945,9 @@ fn read_answer(writer: &Writer, account: AccountId, read: &Read) -> Answer {
             })
         }
         Read::DepositAddress(_) => unreachable!(),
-        Read::Deposits(before, limit) => deposit_list(writer, account, before.as_ref(), *limit),
+        Read::Deposits(before, limit) => {
+            deposit_list(writer, account, before.as_ref(), *limit, pending)
+        }
         Read::Withdrawals(before, limit) => {
             let mut items = writer.account_withdrawals(account);
             items.sort_by_key(|item| std::cmp::Reverse(item.id));
@@ -1924,6 +2005,7 @@ fn deposit_list(
     account: AccountId,
     before: Option<&(u64, String)>,
     limit: usize,
+    pending: &[crate::service::PendingRow],
 ) -> Value {
     let mut entries = writer.deposits(account);
     entries.retain(|entry| {
@@ -1956,7 +2038,33 @@ fn deposit_list(
                 json!({"asset": asset, "network": entry.identity.network, "txid": hex_bytes(&entry.identity.txid), "k": entry.identity.k, "amount": decimal(entry.amount, scale), "state": state, "reason": reason, "block": {"hash": hex_bytes(&entry.block.hash), "height": entry.block.height}})
             }).collect();
     if before.is_none() {
-        json!({"pending": [], "deposits": deposits, "next": next})
+        let pending_more = pending.len() > PENDING_PAGE;
+        let pending: Vec<_> = pending
+            .iter()
+            .take(PENDING_PAGE)
+            .map(|row| {
+                let (asset, network) = row.rail.split_once('/').unwrap_or(("", ""));
+                let scale = match asset {
+                    "BTC" => 8,
+                    "ETH" => 18,
+                    "TRX" | "USDT" => 6,
+                    _ => 0,
+                };
+                json!({
+                    "asset": asset,
+                    "network": network,
+                    "txid": hex_bytes(&row.identity.txid),
+                    "k": row.identity.k,
+                    "amount": decimal_big(&row.identity.amount, scale),
+                    "confirmations": row.confirmations,
+                })
+            })
+            .collect();
+        let mut body = json!({"pending": pending, "deposits": deposits, "next": next});
+        if pending_more {
+            body["pending_more"] = json!(true);
+        }
+        body
     } else {
         json!({"deposits": deposits, "next": next})
     }
@@ -1965,7 +2073,18 @@ fn deposit_list(
 /// `units` of a 10^-`scale` unit as a decimal string with no trailing zeros, so each value has
 /// one form.
 fn decimal(units: u128, scale: usize) -> String {
-    let digits = format!("{units:0>width$}", width = scale.saturating_add(1));
+    decimal_digits(&units.to_string(), scale)
+}
+
+fn decimal_big(units: &num_bigint::BigUint, scale: usize) -> String {
+    decimal_digits(&units.to_string(), scale)
+}
+
+fn decimal_digits(digits: &str, scale: usize) -> String {
+    let mut digits = digits.to_owned();
+    if digits.len() <= scale {
+        digits = format!("{digits:0>width$}", width = scale.saturating_add(1));
+    }
     let (whole, fraction) = digits.split_at(digits.len().saturating_sub(scale));
     let fraction = fraction.trim_end_matches('0');
     if fraction.is_empty() {

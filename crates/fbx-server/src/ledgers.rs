@@ -2720,6 +2720,8 @@ fn difference(reading: &ChainReading, owed: i128) -> Result<i128, WriterError> {
 mod history;
 mod state4;
 
+pub use state4::identity_json;
+
 #[cfg(test)]
 mod tests {
     use fbx_core::engine::BTC_FAUCET_SATS;

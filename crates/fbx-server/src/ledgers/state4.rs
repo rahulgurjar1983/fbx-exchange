@@ -37,7 +37,10 @@ fn identity(i: &Identity) -> Result<Value, String> {
 }
 
 /// The text of the identity's canonical JSON, as a record writes it (section 4, "Identity").
-pub(super) fn identity_json(i: &Identity) -> Result<String, String> {
+///
+/// # Errors
+/// Returns the serializer's message if the canonical JSON cannot be rendered.
+pub fn identity_json(i: &Identity) -> Result<String, String> {
     let mut m = serde_json::Map::new();
     m.insert("amount".to_owned(), i.amount.to_string().into());
     m.insert("k".to_owned(), i.k.into());

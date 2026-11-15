@@ -1,10 +1,10 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
 use fbx_core::Price;
 use fbx_journal::{Block, Identity, MAX_JSON_INT, Position, SkipReason, UtcMicros};
-use fbx_server::{DispositionView, Handled, Request, Resume, Writer, WriterError};
+use fbx_server::{DispositionView, Handled, Request, Resume, Writer, WriterError, identity_json};
 
 use crate::clock::{Clock, ClockHealth};
 use crate::feed::Feed;
@@ -12,6 +12,7 @@ use crate::reference::reference;
 
 const ARCHIVE_EVERY: Duration = fbx_budget::ARCHIVE_EVERY;
 const OUTAGE_AFTER: Duration = fbx_budget::RECORDS_OUTAGE;
+const PENDING_MAX_AGE: Duration = fbx_budget::PENDING_REPORT_MAX_AGE;
 const SAMPLE_EVERY: Duration = fbx_budget::SAMPLE_EVERY;
 const SNAPSHOT_RETRY: Duration = fbx_budget::SNAPSHOT_RETRY;
 const SKIPS_PER_STEP: usize = fbx_budget::SKIPS_PER_STEP;
@@ -156,6 +157,39 @@ pub enum BackupSource {
     Verifier(String),
 }
 
+/// One transfer a custody service reports as pending (spec 1o section 3, `pending`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PendingDeposit {
+    /// The transfer's identity.
+    pub identity: Identity,
+    /// The confirmations the rail reported.
+    pub confirmations: u64,
+}
+
+/// One withdrawal attempt a custody service reports as pending (spec 1o section 3, `pending`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PendingAttempt {
+    /// The withdrawal's id.
+    pub id: u64,
+    /// The attempt.
+    pub attempt: u64,
+    /// The confirmations the rail reported.
+    pub confirmations: u64,
+}
+
+/// A pending transfer as an account's deposit list shows it (spec 1o section 2, "Pending").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PendingRow {
+    /// The rail whose report named the transfer.
+    pub rail: String,
+    /// The transfer's identity.
+    pub identity: Identity,
+    /// The confirmations the rail reported.
+    pub confirmations: u64,
+}
+
+type PendingReport = (Duration, Vec<PendingDeposit>, Vec<PendingAttempt>);
+
 /// The writer driven on its own clock (spec 1 part 2, "The server loop").
 ///
 /// It seals on the UTC schedule with the outcome right after, puts records in the bucket every
@@ -177,6 +211,7 @@ pub struct Service<C, F> {
     started: Duration,
     custody_grace: Duration,
     custody: Option<(u128, i64, Duration)>,
+    pending: BTreeMap<String, PendingReport>,
     observed: Duration,
     trusted: Option<(u64, Duration)>,
     next_seal: Option<u64>,
@@ -252,6 +287,7 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
             started: mono,
             custody_grace,
             custody: None,
+            pending: BTreeMap::new(),
             observed: mono,
             trusted: None,
             next_seal,
@@ -318,6 +354,85 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
         } else {
             Err(CustodyError::Lease)
         }
+    }
+
+    /// Checks a custody lease and replaces a rail's display-only pending report in one service
+    /// turn.
+    ///
+    /// # Errors
+    /// Refuses a stale lease.
+    pub(crate) fn custody_pending(
+        &mut self,
+        holder: u128,
+        token: i64,
+        rail: &str,
+        deposits: Vec<PendingDeposit>,
+        mut attempts: Vec<PendingAttempt>,
+    ) -> Result<(), CustodyError> {
+        self.check_custody(holder, token)?;
+        self.prune_pending();
+        attempts
+            .sort_unstable_by_key(|attempt| (attempt.id, attempt.attempt, attempt.confirmations));
+        let at = self.clock.monotonic();
+        self.pending
+            .insert(rail.to_owned(), (at, deposits, attempts));
+        Ok(())
+    }
+
+    fn prune_pending(&mut self) {
+        let now = self.clock.monotonic();
+        self.pending
+            .retain(|_, (at, _, _)| now.saturating_sub(*at) < PENDING_MAX_AGE);
+    }
+
+    /// The pending transfers an account's deposit list shows, fewest confirmations first and
+    /// then by the identity's canonical JSON (spec 1o section 2, "Pending").
+    pub(crate) fn pending_rows(&self, account: fbx_core::AccountId) -> Vec<PendingRow> {
+        let now = self.clock.monotonic();
+        let rails = self.writer.custody_rails();
+        let mut rows: Vec<(String, PendingRow)> = Vec::new();
+        for (rail_id, (at, deposits, _)) in &self.pending {
+            if now.saturating_sub(*at) >= PENDING_MAX_AGE {
+                continue;
+            }
+            let Some(rail) = rails.iter().find(|rail| rail.id == *rail_id) else {
+                continue;
+            };
+            let Some((address, _)) = self.writer.deposit_address(account, rail_id) else {
+                continue;
+            };
+            let watch = self.writer.watch(rail_id);
+            for deposit in deposits {
+                let identity = &deposit.identity;
+                if identity.network != rail.network()
+                    || identity.token != rail.token
+                    || identity.to != address
+                    || watch
+                        .dispositions
+                        .iter()
+                        .any(|view| view.live && view.identity == *identity)
+                {
+                    continue;
+                }
+                let Ok(key) = identity_json(identity) else {
+                    continue;
+                };
+                rows.push((
+                    key,
+                    PendingRow {
+                        rail: rail_id.clone(),
+                        identity: identity.clone(),
+                        confirmations: deposit.confirmations,
+                    },
+                ));
+            }
+        }
+        rows.sort_by(|(key_a, a), (key_b, b)| {
+            a.confirmations
+                .cmp(&b.confirmations)
+                .then_with(|| key_a.cmp(key_b))
+        });
+        rows.into_iter().map(|(_, row)| row).collect()
     }
 
     /// Checks a custody lease and writes an address in one service turn.
@@ -454,6 +569,7 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
     /// here, it becomes a records outage.
     pub async fn step(&mut self) -> Result<(), WriterError> {
         self.last_stamp = UtcMicros::new(0);
+        self.prune_pending();
         let r = self.read();
         self.observe(&r);
         self.sample(&r, true).await?;

@@ -62,6 +62,7 @@ pub fn custody_api(service: crate::http::ServiceHandle) -> Router {
         )
         .route("/internal/v1/credit", axum::routing::post(credit))
         .route("/internal/v1/lease", axum::routing::post(lease))
+        .route("/internal/v1/pending", axum::routing::post(pending))
         .route("/internal/v1/removed", axum::routing::post(removed))
         .route(
             "/internal/v1/verified_run",
@@ -161,6 +162,44 @@ async fn credit(
         .await
     {
         Ok(answer) => credit_answered(answer.position, answer.first, &answer.extras),
+        Err(error) => failed(&error),
+    }
+}
+
+async fn pending(
+    State(service): State<crate::http::ServiceHandle>,
+    request: Result<axum::Json<crate::internal_protocol::Pending>, JsonRejection>,
+) -> Reply {
+    let Ok(axum::Json(request)) = request else {
+        return malformed();
+    };
+    let crate::internal_protocol::Pending {
+        holder,
+        token,
+        rail,
+        deposits,
+        attempts,
+    } = request;
+    let deposits = deposits
+        .into_iter()
+        .map(|deposit| crate::service::PendingDeposit {
+            identity: deposit.identity.0,
+            confirmations: deposit.confirmations,
+        })
+        .collect();
+    let attempts = attempts
+        .into_iter()
+        .map(|attempt| crate::service::PendingAttempt {
+            id: attempt.id.0,
+            attempt: attempt.attempt.0,
+            confirmations: attempt.confirmations,
+        })
+        .collect();
+    match service
+        .custody_pending(holder.0, token, rail.0, deposits, attempts)
+        .await
+    {
+        Ok(()) => (StatusCode::OK, axum::Json(json!({}))),
         Err(error) => failed(&error),
     }
 }
