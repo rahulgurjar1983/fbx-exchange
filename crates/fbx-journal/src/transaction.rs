@@ -281,3 +281,14 @@ pub fn ethereum_transaction(raw: &[u8]) -> Option<EthereumTransaction> {
         fee,
     })
 }
+
+/// Returns the mainnet witness address represented by a supported output script.
+#[must_use]
+pub fn bitcoin_script_address(script: &[u8]) -> Option<String> {
+    let (version, program) = match script {
+        [0, 20, rest @ ..] if rest.len() == 20 => (bech32::segwit::VERSION_0, rest),
+        [0x51, 32, rest @ ..] if rest.len() == 32 => (bech32::segwit::VERSION_1, rest),
+        _ => return None,
+    };
+    bech32::segwit::encode(bech32::hrp::BC, version, program).ok()
+}

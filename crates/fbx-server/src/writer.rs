@@ -1278,7 +1278,8 @@ impl Writer {
     }
 
     /// Writes `withdrawal_broadcast`: what one broadcast of a prepared attempt returned (record
-    /// format 2, section 5, `broadcast`). Every broadcast is its own record.
+    /// format 2, section 5, `broadcast`). On mainnet a repeat of the newest result answers the
+    /// first record and writes nothing; on the test rails every broadcast is its own record.
     ///
     /// # Errors
     ///

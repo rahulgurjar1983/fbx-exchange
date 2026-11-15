@@ -206,7 +206,7 @@ impl Ledgers {
                 attempt,
                 result,
                 reason,
-            } => self.broadcast(*id, *attempt, *result, reason.clone())?,
+            } => self.broadcast(*id, *attempt, *result, reason.clone(), at)?,
             CustodyEvent::WithdrawalReopened {
                 id,
                 attempt,

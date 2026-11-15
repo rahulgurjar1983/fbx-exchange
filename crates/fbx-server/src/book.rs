@@ -1085,6 +1085,7 @@ impl Book {
             Step::Repeat(first) => return Ok(first),
             Step::New(account) => account,
         };
+        self.custody()?.prepare_event_check(event)?;
         let position = tx
             .push(Some(account), Body::Custody(event.clone()))
             .map_err(WriterError::refused)?;
@@ -1123,8 +1124,9 @@ impl Book {
         Ok(position)
     }
 
-    /// Writes `withdrawal_broadcast`, one record per broadcast of a prepared attempt (record
-    /// format 2, section 4). A refusal changes nothing.
+    /// Writes `withdrawal_broadcast`, one record per broadcast of a prepared attempt on the test
+    /// rails and per change of the newest result on mainnet (record format 2, section 4). A
+    /// refusal changes nothing.
     pub(crate) fn broadcast(
         &mut self,
         tx: &mut Tx,
@@ -1135,6 +1137,9 @@ impl Book {
     ) -> Result<Position, WriterError> {
         self.require_pilot_state()?;
         let account = self.custody()?.broadcast_check(id, attempt)?;
+        if let Some(position) = self.custody()?.broadcast_retry(id, attempt, result) {
+            return Ok(position);
+        }
         let position = tx
             .push(
                 Some(account),
@@ -1149,7 +1154,7 @@ impl Book {
         self.ledgers
             .as_mut()
             .ok_or_else(|| WriterError::unexpected("no custody state"))?
-            .broadcast(id, attempt, result, reason)?;
+            .broadcast(id, attempt, result, reason, position)?;
         Ok(position)
     }
 

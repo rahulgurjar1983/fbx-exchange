@@ -38,7 +38,7 @@ pub use record::{
 };
 pub use segment::{Segment, SegmentKey};
 pub use transaction::{
-    BitcoinInput, BitcoinOutput, BitcoinTransaction, EthereumTransaction, bitcoin_transaction,
-    ethereum_transaction,
+    BitcoinInput, BitcoinOutput, BitcoinTransaction, EthereumTransaction, bitcoin_script_address,
+    bitcoin_transaction, ethereum_transaction,
 };
 pub use walk::{Stop, Walk, walk, walk_from};
