@@ -10309,3 +10309,536 @@ async fn withdrawal_writes_are_fenced_and_archive_gated() {
         "an expired pair writes nothing"
     );
 }
+
+fn completed_call(
+    holder: &str,
+    token: i64,
+    id: u64,
+    attempt: u64,
+    txid: u8,
+    height: u64,
+    hash: u8,
+) -> Value {
+    json!({
+        "holder": holder,
+        "token": token,
+        "id": id,
+        "attempt": attempt,
+        "txid": hex32(txid),
+        "block": {"hash": hex32(hash), "height": height},
+        "network_fee": "1410",
+    })
+}
+
+fn paid_twice_call(
+    holder: &str,
+    token: i64,
+    id: u64,
+    attempt: u64,
+    txid: u8,
+    height: u64,
+    hash: u8,
+) -> Value {
+    json!({
+        "holder": holder,
+        "token": token,
+        "id": id,
+        "attempt": attempt,
+        "txid": hex32(txid),
+        "block": {"hash": hex32(hash), "height": height},
+        "amount": "100000",
+        "network_fee": "1410",
+    })
+}
+
+fn reopened_call(holder: &str, token: i64, id: u64, attempt: u64, occurrence: u64) -> Value {
+    json!({
+        "holder": holder,
+        "token": token,
+        "id": id,
+        "attempt": attempt,
+        "occurrence": occurrence,
+    })
+}
+
+fn paid_twice_reversed_call(
+    holder: &str,
+    token: i64,
+    id: u64,
+    attempt: u64,
+    occurrence: u64,
+) -> Value {
+    json!({
+        "holder": holder,
+        "token": token,
+        "id": id,
+        "attempt": attempt,
+        "occurrence": occurrence,
+    })
+}
+
+fn attempt_call(holder: &str, token: i64, id: u64, attempt: u64, txid: u8) -> Value {
+    json!({
+        "holder": holder,
+        "token": token,
+        "id": id,
+        "attempt": attempt,
+        "kind": "bump",
+        "tx": "bb",
+        "txid": hex32(txid),
+        "network_fee": "1410",
+        "change": 1,
+        "expiry": time_text(now_micros()),
+    })
+}
+
+async fn recorded_outcomes(db: &Client, kind: &str, id: u64) -> Vec<(u64, i64)> {
+    let rows = db
+        .query(
+            "SELECT seq, ((line::jsonb -> 'body' ->> 'occurrence'))::bigint FROM journal \
+             WHERE kind = $1 AND ((line::jsonb -> 'body' ->> 'id'))::bigint = $2 ORDER BY seq",
+            &[&kind, &i64::try_from(id).expect("id")],
+        )
+        .await
+        .expect("outcome records");
+    rows.iter()
+        .map(|row| {
+            (
+                u64::try_from(row.get::<_, i64>(0)).expect("seq"),
+                row.get(1),
+            )
+        })
+        .collect()
+}
+
+async fn withdrawal_kinds_between(db: &Client, after: u64, through: u64) -> Vec<String> {
+    let rows = db
+        .query(
+            "SELECT kind FROM journal WHERE seq > $1 AND seq <= $2 \
+             AND kind LIKE 'withdrawal_%' ORDER BY seq",
+            &[
+                &i64::try_from(after).expect("seq"),
+                &i64::try_from(through).expect("seq"),
+            ],
+        )
+        .await
+        .expect("records");
+    rows.iter().map(|row| row.get(0)).collect()
+}
+
+fn answered_seq(answer: &Value) -> u64 {
+    answer["position"]["seq"].as_u64().expect("a position seq")
+}
+
+async fn outcome_server() -> (Server, u64, &'static str, i64) {
+    let p = parts().await;
+    let (writer, id) = withdrawal_writer(&p).await;
+    let s = Box::pin(serve_writer(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        config(),
+        writer,
+    ))
+    .await;
+    tokio::time::sleep(fbx_budget::TICK * 2).await;
+    let (holder, token) = leased_holder(&s).await;
+    (s, id, holder, token)
+}
+
+async fn two_attempts(s: &Server, holder: &str, token: i64, id: u64) {
+    let custody = || fbx_api::internal::custody_api(s.app.service_handle());
+    let (status, prepared) = post_json(
+        custody(),
+        "/internal/v1/prepared",
+        prepared_call(holder, token, id),
+    )
+    .await;
+    assert_eq!(status, 200, "{prepared}");
+    let (status, sent) =
+        post_json(custody(), "/internal/v1/sent", sent_call(holder, token, id)).await;
+    assert_eq!(status, 200, "{sent}");
+    let (status, prepared) = post_json(
+        custody(),
+        "/internal/v1/prepared",
+        attempt_call(holder, token, id, 2, 5),
+    )
+    .await;
+    assert_eq!(status, 200, "{prepared}");
+    let (status, sent) = post_json(
+        custody(),
+        "/internal/v1/sent",
+        json!({
+            "holder": holder,
+            "token": token,
+            "id": id,
+            "attempt": 2,
+            "txid": hex32(5),
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{sent}");
+}
+
+async fn answered_call(s: &Server, path: &str, request: Value) -> Value {
+    let custody = fbx_api::internal::custody_api(s.app.service_handle());
+    let (status, answer) = post_json(custody, path, request).await;
+    assert_eq!(status, 200, "{answer}");
+    answer
+}
+
+async fn write_answer(
+    s: &Server,
+    path: &str,
+    request: Value,
+    first: bool,
+    extra: (&str, u64),
+) -> Value {
+    let answer = answered_call(s, path, request).await;
+    assert_eq!(answer["first"], first, "{answer}");
+    assert_eq!(answer[extra.0], json!(extra.1), "{answer}");
+    assert_eq!(
+        answer.as_object().map(serde_json::Map::len),
+        Some(3),
+        "{answer}"
+    );
+    assert_eq!(
+        answer["position"].as_object().map(serde_json::Map::len),
+        Some(2),
+        "{answer}"
+    );
+    answer
+}
+
+async fn plain_answer(s: &Server, path: &str, request: Value, first: bool) -> Value {
+    let answer = answered_call(s, path, request).await;
+    assert_eq!(answer["first"], first, "{answer}");
+    assert_eq!(
+        answer.as_object().map(serde_json::Map::len),
+        Some(2),
+        "{answer}"
+    );
+    assert_eq!(
+        answer["position"].as_object().map(serde_json::Map::len),
+        Some(2),
+        "{answer}"
+    );
+    answer
+}
+
+async fn journal_head(s: &Server) -> fbx_journal::Position {
+    s.app.journal_head().await.expect("head")
+}
+
+async fn assert_head(s: &Server, head: fbx_journal::Position, what: &str) {
+    assert_eq!(journal_head(s).await, head, "{what}");
+}
+
+#[tokio::test]
+async fn completion_answers_the_live_occurrence() {
+    let p = parts().await;
+    let (writer, id) = withdrawal_writer(&p).await;
+    let s = Box::pin(serve_writer(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        config(),
+        writer,
+    ))
+    .await;
+    tokio::time::sleep(fbx_budget::TICK * 2).await;
+    let custody = || fbx_api::internal::custody_api(s.app.service_handle());
+    let (holder, token) = leased_holder(&s).await;
+    let (status, prepared) = post_json(
+        custody(),
+        "/internal/v1/prepared",
+        prepared_call(holder, token, id),
+    )
+    .await;
+    assert_eq!(status, 200, "{prepared}");
+    let (status, sent) =
+        post_json(custody(), "/internal/v1/sent", sent_call(holder, token, id)).await;
+    assert_eq!(status, 200, "{sent}");
+    let db = connect(&s.parts.journal_admin).await;
+    let completion = completed_call(holder, token, id, 1, 4, 300, 7);
+    let (status, first) = post_json(custody(), "/internal/v1/completed", completion.clone()).await;
+    assert_eq!(status, 200, "{first}");
+    assert_eq!(
+        first,
+        json!({
+            "position": first["position"].clone(),
+            "first": true,
+            "occurrence": 1,
+        }),
+        "{first}"
+    );
+    assert_eq!(
+        first["position"].as_object().map(serde_json::Map::len),
+        Some(2),
+        "{first}"
+    );
+    let records = recorded_outcomes(&db, "withdrawal_completed", id).await;
+    assert_eq!(records.len(), 1, "one completion");
+    assert_eq!(answered_seq(&first), records[0].0, "{first}");
+    assert_eq!(records[0].1, 1, "{first}");
+    let head = s.app.journal_head().await.expect("head");
+    let (status, repeat) = post_json(custody(), "/internal/v1/completed", completion.clone()).await;
+    assert_eq!(status, 200, "{repeat}");
+    assert_eq!(
+        repeat,
+        json!({
+            "position": first["position"].clone(),
+            "first": false,
+            "occurrence": 1,
+        }),
+        "{repeat}"
+    );
+    assert_eq!(
+        s.app.journal_head().await.expect("head"),
+        head,
+        "a completion repeat writes nothing"
+    );
+    let (status, reopened) = post_json(
+        custody(),
+        "/internal/v1/reopened",
+        reopened_call(holder, token, id, 1, 1),
+    )
+    .await;
+    assert_eq!(status, 200, "{reopened}");
+    assert_eq!(reopened["first"], true, "{reopened}");
+    assert_eq!(reopened["records"], 1, "{reopened}");
+    let (status, second) = post_json(custody(), "/internal/v1/completed", completion.clone()).await;
+    assert_eq!(status, 200, "{second}");
+    assert_eq!(second["first"], true, "{second}");
+    assert_eq!(second["occurrence"], 2, "{second}");
+    let records = recorded_outcomes(&db, "withdrawal_completed", id).await;
+    assert_eq!(
+        records,
+        vec![(records[0].0, 1), (answered_seq(&second), 2)],
+        "a new occurrence after the reopening, the live one"
+    );
+    let head = s.app.journal_head().await.expect("head");
+    let (status, repeat) = post_json(custody(), "/internal/v1/completed", completion).await;
+    assert_eq!(status, 200, "{repeat}");
+    assert_eq!(
+        repeat,
+        json!({
+            "position": second["position"].clone(),
+            "first": false,
+            "occurrence": 2,
+        }),
+        "{repeat}"
+    );
+    assert_eq!(
+        s.app.journal_head().await.expect("head"),
+        head,
+        "a repeat of the live completion writes nothing"
+    );
+}
+
+#[tokio::test]
+async fn reopening_reports_one_or_three_records_and_repeats_its_record() {
+    let (s, id, holder, token) = outcome_server().await;
+    two_attempts(&s, holder, token, id).await;
+    let completed = answered_call(
+        &s,
+        "/internal/v1/completed",
+        completed_call(holder, token, id, 1, 4, 300, 7),
+    )
+    .await;
+    assert_eq!(completed["occurrence"], 1, "{completed}");
+    let db = connect(&s.parts.journal_admin).await;
+    let before = journal_head(&s).await;
+    let plain = reopened_call(holder, token, id, 1, 1);
+    let reopening = write_answer(
+        &s,
+        "/internal/v1/reopened",
+        plain.clone(),
+        true,
+        ("records", 1),
+    )
+    .await;
+    let after = journal_head(&s).await;
+    assert_eq!(
+        withdrawal_kinds_between(&db, before.seq(), after.seq()).await,
+        vec!["withdrawal_reopened"],
+        "the plain reopening writes one record"
+    );
+    let records = recorded_outcomes(&db, "withdrawal_reopened", id).await;
+    assert_eq!(records.len(), 1, "one reopening");
+    assert_eq!(answered_seq(&reopening), records[0].0, "{reopening}");
+    assert_eq!(records[0].1, 1, "{reopening}");
+    let head = journal_head(&s).await;
+    let repeat = write_answer(&s, "/internal/v1/reopened", plain, false, ("records", 1)).await;
+    assert_eq!(repeat["position"], reopening["position"], "{repeat}");
+    assert_head(&s, head, "a reopening repeat writes nothing").await;
+    let completed = answered_call(
+        &s,
+        "/internal/v1/completed",
+        completed_call(holder, token, id, 1, 4, 300, 7),
+    )
+    .await;
+    assert_eq!(completed["occurrence"], 2, "{completed}");
+    let paid = answered_call(
+        &s,
+        "/internal/v1/paid_twice",
+        paid_twice_call(holder, token, id, 2, 5, 301, 8),
+    )
+    .await;
+    assert_eq!(paid["occurrence"], 1, "{paid}");
+    let before = journal_head(&s).await;
+    let three = reopened_call(holder, token, id, 1, 2);
+    let reopening = write_answer(
+        &s,
+        "/internal/v1/reopened",
+        three.clone(),
+        true,
+        ("records", 3),
+    )
+    .await;
+    let after = journal_head(&s).await;
+    assert_eq!(
+        withdrawal_kinds_between(&db, before.seq(), after.seq()).await,
+        vec![
+            "withdrawal_reopened",
+            "withdrawal_paid_twice_reversed",
+            "withdrawal_completed",
+        ],
+        "the three-record reopening writes three records"
+    );
+    let records = recorded_outcomes(&db, "withdrawal_reopened", id).await;
+    assert_eq!(records.len(), 2, "two reopenings");
+    assert_eq!(answered_seq(&reopening), records[1].0, "{reopening}");
+    assert_eq!(records[1].1, 2, "{reopening}");
+    let head = journal_head(&s).await;
+    let repeat = write_answer(&s, "/internal/v1/reopened", three, false, ("records", 3)).await;
+    assert_eq!(repeat["position"], reopening["position"], "{repeat}");
+    assert_head(&s, head, "a three-record reopening repeat writes nothing").await;
+}
+
+#[tokio::test]
+async fn paid_twice_answers_the_live_occurrence() {
+    let (s, id, holder, token) = outcome_server().await;
+    two_attempts(&s, holder, token, id).await;
+    let completed = answered_call(
+        &s,
+        "/internal/v1/completed",
+        completed_call(holder, token, id, 1, 4, 300, 7),
+    )
+    .await;
+    assert_eq!(completed["occurrence"], 1, "{completed}");
+    let db = connect(&s.parts.journal_admin).await;
+    let paid_twice = paid_twice_call(holder, token, id, 2, 5, 301, 8);
+    let first = write_answer(
+        &s,
+        "/internal/v1/paid_twice",
+        paid_twice.clone(),
+        true,
+        ("occurrence", 1),
+    )
+    .await;
+    let records = recorded_outcomes(&db, "withdrawal_paid_twice", id).await;
+    assert_eq!(records.len(), 1, "one paid-twice record");
+    assert_eq!(answered_seq(&first), records[0].0, "{first}");
+    assert_eq!(records[0].1, 1, "{first}");
+    let head = journal_head(&s).await;
+    let repeat = write_answer(
+        &s,
+        "/internal/v1/paid_twice",
+        paid_twice.clone(),
+        false,
+        ("occurrence", 1),
+    )
+    .await;
+    assert_eq!(repeat["position"], first["position"], "{repeat}");
+    assert_head(&s, head, "a paid-twice repeat writes nothing").await;
+    plain_answer(
+        &s,
+        "/internal/v1/paid_twice_reversed",
+        paid_twice_reversed_call(holder, token, id, 2, 1),
+        true,
+    )
+    .await;
+    let second = write_answer(
+        &s,
+        "/internal/v1/paid_twice",
+        paid_twice.clone(),
+        true,
+        ("occurrence", 2),
+    )
+    .await;
+    let records = recorded_outcomes(&db, "withdrawal_paid_twice", id).await;
+    assert_eq!(
+        records,
+        vec![(records[0].0, 1), (answered_seq(&second), 2)],
+        "a new occurrence after the reversal, the live one"
+    );
+    let head = journal_head(&s).await;
+    let repeat = write_answer(
+        &s,
+        "/internal/v1/paid_twice",
+        paid_twice,
+        false,
+        ("occurrence", 2),
+    )
+    .await;
+    assert_eq!(repeat["position"], second["position"], "{repeat}");
+    assert_head(
+        &s,
+        head,
+        "a repeat of the live paid-twice record writes nothing",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn paid_twice_reversal_repeats_its_first_record() {
+    let (s, id, holder, token) = outcome_server().await;
+    two_attempts(&s, holder, token, id).await;
+    answered_call(
+        &s,
+        "/internal/v1/completed",
+        completed_call(holder, token, id, 1, 4, 300, 7),
+    )
+    .await;
+    answered_call(
+        &s,
+        "/internal/v1/paid_twice",
+        paid_twice_call(holder, token, id, 2, 5, 301, 8),
+    )
+    .await;
+    let db = connect(&s.parts.journal_admin).await;
+    let reversal = paid_twice_reversed_call(holder, token, id, 2, 1);
+    let first = plain_answer(
+        &s,
+        "/internal/v1/paid_twice_reversed",
+        reversal.clone(),
+        true,
+    )
+    .await;
+    let records = recorded_outcomes(&db, "withdrawal_paid_twice_reversed", id).await;
+    assert_eq!(records.len(), 1, "one reversal record");
+    assert_eq!(answered_seq(&first), records[0].0, "{first}");
+    assert_eq!(records[0].1, 1, "{first}");
+    let head = journal_head(&s).await;
+    let repeat = plain_answer(&s, "/internal/v1/paid_twice_reversed", reversal, false).await;
+    assert_eq!(repeat["position"], first["position"], "{repeat}");
+    assert_head(&s, head, "a reversal repeat writes nothing").await;
+    assert_eq!(
+        recorded_outcomes(&db, "withdrawal_paid_twice_reversed", id)
+            .await
+            .len(),
+        1,
+        "a reversal repeat writes no second record"
+    );
+    let (status, refused) = post_json(
+        fbx_api::internal::custody_api(s.app.service_handle()),
+        "/internal/v1/paid_twice_reversed",
+        paid_twice_reversed_call(holder, token, id, 2, 2),
+    )
+    .await;
+    assert_eq!(
+        (status, refused["code"].as_str()),
+        (409, Some("refused")),
+        "{refused}"
+    );
+    assert_head(&s, head, "a refusal writes nothing").await;
+}
