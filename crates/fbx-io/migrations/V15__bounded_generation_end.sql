@@ -1,5 +1,3 @@
--- The primary key provides the ordered scan. Stop fetching as soon as the next
--- record cannot belong to this segment, even if the generation continues.
 CREATE FUNCTION public.fbx_generation_end(p_first bigint, p_max bigint) RETURNS bigint
 LANGUAGE plpgsql STABLE SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
