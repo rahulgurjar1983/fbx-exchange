@@ -1895,6 +1895,36 @@ async fn database_refuses_a_mainnet_launch_that_is_not_the_pilot_launch() {
 }
 
 #[tokio::test]
+async fn database_refuses_a_format_2_launch_or_upgrade_with_malformed_rails() {
+    let rule = "a format-2 launch or an upgrade needs rails as an array of rail objects";
+    let db = fresh().await;
+    let mut w = writer(&db, "pilot", Duration::from_secs(30)).await;
+
+    for rails in [
+        json!("BTC/bitcoin"),
+        json!([["BTC/bitcoin"]]),
+        json!([{ "rail": 5 }]),
+    ] {
+        let mut launch = mainnet_launch();
+        launch["body"]["rails"] = rails;
+        refused_by(&db, &w, launch.to_string(), rule).await;
+    }
+
+    let r = records(3);
+    w.append(&r).await.expect("format 1");
+    let tail = w.tail().await.expect("tail").expect("a tail");
+    let chain = Chain::resume(tail, RecordFormat::One);
+    let (_, upgrade) = chain
+        .upgrade(Generation::new(2), UtcMicros::new(T0 + 10_000), custody())
+        .expect("upgrade");
+    let mut value: serde_json::Value =
+        serde_json::from_str(&upgrade.to_line().expect("line")).expect("JSON");
+    value["body"]["rails"] = json!("BTC/bitcoin");
+    refused_by(&db, &w, value.to_string(), rule).await;
+    assert_eq!(w.tail().await.expect("tail").expect("a tail"), tail);
+}
+
+#[tokio::test]
 async fn database_refuses_a_format_upgrade_naming_mainnet_rails() {
     let db = fresh().await;
     let r = records(3);
