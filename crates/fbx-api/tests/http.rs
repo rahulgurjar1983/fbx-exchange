@@ -23,10 +23,11 @@ use fbx_core::{AccountId, Price};
 use fbx_io::{JournalDb, SegmentStore, install};
 use fbx_journal::{
     AdjustReason, Asset, AttemptKind, Block, Body, BroadcastResult, Chain, Checkpoint, Custody,
-    CustodyEvent, Generation, Identity, Limits, MarketLimits, OperatorKey, OperatorSignature,
-    Position, Record, RecordFormat, Segment, SegmentKey, Stop, UtcMicros, walk,
+    CustodyEvent, Feed, Generation, Identity, Limits, MarketLimits, OperatorKey, OperatorSignature,
+    Position, ProofAttempt, Record, RecordFormat, SNAPSHOT_FORMAT_2, Segment, SegmentKey, Spender,
+    Stop, UtcMicros, walk,
 };
-use fbx_server::{Request, Writer};
+use fbx_server::{Landing, Request, Writer};
 use fbx_test_db::Dropped;
 use rand::RngExt;
 use serde_json::{Value, json};
@@ -11851,4 +11852,497 @@ async fn reconciliation_consumes_its_cut_and_cannot_be_repeated() {
     let db = connect(&s.parts.journal_admin).await;
     let owed = reconciliation_consumes_its_cut(&s, &db, holder, token).await;
     a_stale_pair_is_refused(&s, &db, holder, token, owed).await;
+}
+
+enum Listener {
+    Custody,
+    Operator,
+}
+
+struct FirstRecord {
+    label: &'static str,
+    listener: Listener,
+    path: &'static str,
+    body: Value,
+    position: Position,
+}
+
+fn position_json(position: Position) -> Value {
+    json!({
+        "generation": format!("{:032x}", position.generation().get()),
+        "seq": position.seq(),
+    })
+}
+
+async fn journal_holds(writer: &Writer, positions: &[(&str, Position)]) {
+    let records = writer.records().await.expect("the journal's records");
+    for (label, position) in positions {
+        assert!(
+            records.iter().any(|record| record.position == *position),
+            "{label}: {position} is an actual journal record"
+        );
+    }
+}
+
+async fn restore_from_encoding_4_snapshot(p: &Parts, mut writer: Writer) -> Writer {
+    archive_all(&mut writer).await;
+    let covers = writer.snapshot(now_micros()).await.expect("a snapshot");
+    let record = writer
+        .records()
+        .await
+        .expect("records")
+        .last()
+        .cloned()
+        .expect("the snapshot record");
+    match record.body {
+        Body::Snapshot {
+            covers: at, format, ..
+        } => {
+            assert_eq!(
+                at, covers,
+                "the snapshot record covers the head it snapshots"
+            );
+            assert_eq!(format, SNAPSHOT_FORMAT_2, "an encoding-4 snapshot");
+        }
+        other => panic!("the last record is not a snapshot: {other:?}"),
+    }
+    archive_all(&mut writer).await;
+    let head = writer.head();
+    drop(writer);
+    wait_for_lease().await;
+    let db = JournalDb::connect(&p.journal_url, "restored", p.lease)
+        .await
+        .expect("the lease is free");
+    let restored = Writer::start(db, p.store.clone(), G1, now_micros(), TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("the restore");
+    assert_eq!(
+        restored.restored_from(),
+        Some(covers),
+        "the restore started from the encoding-4 snapshot"
+    );
+    assert_eq!(restored.head(), head, "a restore writes no record");
+    restored
+}
+
+async fn repeats_answer_their_first_records_after_restore(s: &Server, cases: &[FirstRecord]) {
+    let head = journal_head(s).await;
+    for case in cases {
+        let router = match case.listener {
+            Listener::Custody => fbx_api::internal::custody_api(s.app.service_handle()),
+            Listener::Operator => fbx_api::internal::operator_api(s.app.service_handle()),
+        };
+        let (status, answer) = post_json(router, case.path, case.body.clone()).await;
+        assert_eq!(status, 200, "{}: {answer}", case.label);
+        assert_eq!(answer["first"], false, "{}: {answer}", case.label);
+        assert_eq!(
+            answer["position"],
+            position_json(case.position),
+            "{}: a repeat answers its first record: {answer}",
+            case.label
+        );
+        assert_eq!(
+            journal_head(s).await,
+            head,
+            "{}: a repeat writes nothing",
+            case.label
+        );
+    }
+}
+
+#[tokio::test]
+async fn deposit_first_record_repeats_keep_positions_after_restore() {
+    let p = parts().await;
+    let mut writer = custody_address_writer(&p).await;
+    let rail = "BTC/bitcoin-regtest";
+    let address = "bcrt1qdepositaddressforaccountaaaaaaaaaa";
+    writer.request_address(A, rail).expect("ask");
+    let address_position = writer
+        .address(A, rail, address.to_owned(), now_micros())
+        .await
+        .expect("address");
+    let identity = writer_identity(100_000_000, 7, address, None);
+    writer
+        .credit(
+            rail,
+            identity.clone(),
+            Block {
+                hash: [7; 32],
+                height: 7,
+            },
+            now_micros(),
+        )
+        .await
+        .expect("credit");
+    let removed_position = writer
+        .removed(identity, 1, now_micros())
+        .await
+        .expect("removed");
+    journal_holds(
+        &writer,
+        &[("address", address_position), ("removed", removed_position)],
+    )
+    .await;
+    let writer = Box::pin(restore_from_encoding_4_snapshot(&p, writer)).await;
+    let s = Box::pin(serve_writer(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        config(),
+        writer,
+    ))
+    .await;
+    tokio::time::sleep(fbx_budget::TICK * 2).await;
+    let (holder, token) = leased_holder(&s).await;
+    let cases = [
+        FirstRecord {
+            label: "address",
+            listener: Listener::Custody,
+            path: "/internal/v1/address",
+            body: json!({
+                "holder": holder,
+                "token": token,
+                "account": format!("{:032x}", A.get()),
+                "rail": rail,
+                "address": address,
+            }),
+            position: address_position,
+        },
+        FirstRecord {
+            label: "removed",
+            listener: Listener::Custody,
+            path: "/internal/v1/removed",
+            body: json!({
+                "holder": holder,
+                "token": token,
+                "identity": transfer_identity(address, 100_000_000, 7, None),
+                "occurrence": 1,
+            }),
+            position: removed_position,
+        },
+    ];
+    repeats_answer_their_first_records_after_restore(&s, &cases).await;
+}
+
+async fn two_withdrawals_for_repeats(writer: &mut Writer) -> (u64, u64) {
+    let rail = "BTC/bitcoin-regtest";
+    let to = "bcrt1qqypqxpq9qcrsszg2pvxq6rs0zqg3yyc5phstwt";
+    let address = "bcrt1qdepositaddressforaccountaaaaaaaaaa";
+    writer.request_address(A, rail).expect("ask");
+    writer
+        .address(A, rail, address.to_owned(), now_micros())
+        .await
+        .expect("address");
+    writer
+        .credit(
+            rail,
+            writer_identity(100_000_000, 1, address, None),
+            Block {
+                hash: [2; 32],
+                height: 1,
+            },
+            now_micros(),
+        )
+        .await
+        .expect("credit");
+    let failure_id = writer
+        .request_withdrawal(A, rail, to.to_owned(), 100_000, 1, now_micros())
+        .await
+        .expect("the failing withdrawal")
+        .seq();
+    let paid_twice_id = writer
+        .request_withdrawal(A, rail, to.to_owned(), 100_000, 2, now_micros())
+        .await
+        .expect("the paid-twice withdrawal")
+        .seq();
+    (failure_id, paid_twice_id)
+}
+
+async fn prepared_and_sent(writer: &mut Writer, id: u64) -> (Position, Position) {
+    let prepared = writer
+        .prepared(
+            CustodyEvent::WithdrawalPrepared {
+                id,
+                attempt: 1,
+                kind: AttemptKind::Send,
+                change: Some(1),
+                expiry: None,
+                network_fee: 1_410,
+                tx: vec![0xaa],
+                txid: [4; 32],
+            },
+            now_micros(),
+        )
+        .await
+        .expect("prepared");
+    let sent = writer
+        .sent(id, 1, [4; 32], now_micros())
+        .await
+        .expect("sent");
+    (prepared, sent)
+}
+
+async fn paid_twice_then_reversed(writer: &mut Writer, id: u64) -> Position {
+    for (attempt, kind, tx, txid) in [
+        (1, AttemptKind::Send, vec![0xaa], [4; 32]),
+        (2, AttemptKind::Bump, vec![0xbb], [5; 32]),
+    ] {
+        writer
+            .prepared(
+                CustodyEvent::WithdrawalPrepared {
+                    id,
+                    attempt,
+                    kind,
+                    change: Some(1),
+                    expiry: None,
+                    network_fee: 1_410,
+                    tx,
+                    txid,
+                },
+                now_micros(),
+            )
+            .await
+            .expect("prepared");
+        writer
+            .sent(id, attempt, txid, now_micros())
+            .await
+            .expect("sent");
+    }
+    writer
+        .completed(
+            id,
+            Landing {
+                attempt: 1,
+                txid: [4; 32],
+                block: Block {
+                    hash: [7; 32],
+                    height: 300,
+                },
+                network_fee: 1_410,
+            },
+            now_micros(),
+        )
+        .await
+        .expect("completed");
+    writer
+        .paid_twice(
+            id,
+            Landing {
+                attempt: 2,
+                txid: [5; 32],
+                block: Block {
+                    hash: [8; 32],
+                    height: 301,
+                },
+                network_fee: 1_410,
+            },
+            100_000,
+            now_micros(),
+        )
+        .await
+        .expect("paid twice");
+    writer
+        .paid_twice_reversed(id, 2, 1, now_micros())
+        .await
+        .expect("paid twice reversed")
+}
+
+async fn failed_then_reversed(writer: &mut Writer, id: u64) -> Position {
+    writer
+        .failed(
+            id,
+            vec![ProofAttempt {
+                attempt: 1,
+                spenders: vec![Spender {
+                    block: Block {
+                        hash: [2; 32],
+                        height: 1,
+                    },
+                    txid: [4; 32],
+                }],
+            }],
+            1_410,
+            now_micros(),
+        )
+        .await
+        .expect("failed");
+    writer
+        .failure_reversed(id, 1, now_micros())
+        .await
+        .expect("failure reversed")
+}
+
+#[tokio::test]
+async fn withdrawal_first_record_repeats_keep_positions_after_restore() {
+    let p = parts().await;
+    let mut writer = custody_address_writer(&p).await;
+    let (failure_id, paid_twice_id) = two_withdrawals_for_repeats(&mut writer).await;
+    let (prepared_position, sent_position) = prepared_and_sent(&mut writer, failure_id).await;
+    let paid_twice_reversed_position = paid_twice_then_reversed(&mut writer, paid_twice_id).await;
+    let failure_reversed_position = failed_then_reversed(&mut writer, failure_id).await;
+    journal_holds(
+        &writer,
+        &[
+            ("prepared", prepared_position),
+            ("sent", sent_position),
+            ("paid_twice_reversed", paid_twice_reversed_position),
+            ("failure_reversed", failure_reversed_position),
+        ],
+    )
+    .await;
+    let writer = Box::pin(restore_from_encoding_4_snapshot(&p, writer)).await;
+    let s = Box::pin(serve_writer(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        config(),
+        writer,
+    ))
+    .await;
+    tokio::time::sleep(fbx_budget::TICK * 2).await;
+    let (holder, token) = leased_holder(&s).await;
+    let cases = [
+        FirstRecord {
+            label: "prepared",
+            listener: Listener::Custody,
+            path: "/internal/v1/prepared",
+            body: prepared_call(holder, token, failure_id),
+            position: prepared_position,
+        },
+        FirstRecord {
+            label: "sent",
+            listener: Listener::Custody,
+            path: "/internal/v1/sent",
+            body: sent_call(holder, token, failure_id),
+            position: sent_position,
+        },
+        FirstRecord {
+            label: "paid_twice_reversed",
+            listener: Listener::Custody,
+            path: "/internal/v1/paid_twice_reversed",
+            body: paid_twice_reversed_call(holder, token, paid_twice_id, 2, 1),
+            position: paid_twice_reversed_position,
+        },
+        FirstRecord {
+            label: "failure_reversed",
+            listener: Listener::Custody,
+            path: "/internal/v1/failure_reversed",
+            body: failure_reversed_call(holder, token, failure_id, 1),
+            position: failure_reversed_position,
+        },
+    ];
+    repeats_answer_their_first_records_after_restore(&s, &cases).await;
+}
+
+#[tokio::test]
+async fn cursor_repeat_keeps_its_position_after_restore() {
+    let p = parts().await;
+    let mut writer = custody_writer_with_extra_rails(&p, true).await;
+    let rail = "BTC/bitcoin-regtest";
+    let cursor_position = writer
+        .cursor(
+            rail,
+            Feed::Deposits,
+            Block {
+                hash: [3; 32],
+                height: 10,
+            },
+            now_micros(),
+        )
+        .await
+        .expect("cursor");
+    journal_holds(&writer, &[("cursor", cursor_position)]).await;
+    let writer = Box::pin(restore_from_encoding_4_snapshot(&p, writer)).await;
+    let s = Box::pin(serve_writer(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        config(),
+        writer,
+    ))
+    .await;
+    tokio::time::sleep(fbx_budget::TICK * 2).await;
+    let (holder, token) = leased_holder(&s).await;
+    let cases = [FirstRecord {
+        label: "cursor",
+        listener: Listener::Custody,
+        path: "/internal/v1/cursor",
+        body: cursor_call(holder, token, rail, &watch_block(3, 10)),
+        position: cursor_position,
+    }];
+    repeats_answer_their_first_records_after_restore(&s, &cases).await;
+}
+
+#[tokio::test]
+async fn operator_first_record_repeats_keep_positions_after_restore() {
+    let p = parts().await;
+    let mut writer = custody_address_writer(&p).await;
+    let rail = "BTC/bitcoin-regtest";
+    let house = "bcrt1qhouseaddressforoperatoraaaaaaaaaaaa";
+    let house_position = writer
+        .house_address(rail, house.to_owned(), now_micros())
+        .await
+        .expect("house_address");
+    let unassigned = "bcrt1qunassignedaddressfornobodyaaaaaaaa";
+    let identity = writer_identity(100_000_000, 21, unassigned, None);
+    writer
+        .credit(
+            rail,
+            identity.clone(),
+            Block {
+                hash: [21; 32],
+                height: 21,
+            },
+            now_micros(),
+        )
+        .await
+        .expect("a suspense disposition");
+    let suspense_position = writer
+        .suspense_credited(
+            identity,
+            1,
+            A,
+            OperatorKey::from_bytes([0x11; 32]),
+            "the transfer was ours".to_owned(),
+            now_micros(),
+        )
+        .await
+        .expect("suspense_credit");
+    journal_holds(
+        &writer,
+        &[
+            ("house_address", house_position),
+            ("suspense_credit", suspense_position),
+        ],
+    )
+    .await;
+    let writer = Box::pin(restore_from_encoding_4_snapshot(&p, writer)).await;
+    let s = Box::pin(serve_writer(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        config(),
+        writer,
+    ))
+    .await;
+    tokio::time::sleep(fbx_budget::TICK * 2).await;
+    let cases = [
+        FirstRecord {
+            label: "house_address",
+            listener: Listener::Operator,
+            path: "/operator/v1/house_address",
+            body: json!({"rail": rail, "address": house}),
+            position: house_position,
+        },
+        FirstRecord {
+            label: "suspense_credit",
+            listener: Listener::Operator,
+            path: "/operator/v1/suspense_credit",
+            body: json!({
+                "identity": watch_identity("100000000", 21, unassigned, None),
+                "occurrence": 1,
+                "account": format!("{:032x}", A.get()),
+                "operator": "11".repeat(32),
+                "evidence": "the transfer was ours",
+            }),
+            position: suspense_position,
+        },
+    ];
+    repeats_answer_their_first_records_after_restore(&s, &cases).await;
 }
