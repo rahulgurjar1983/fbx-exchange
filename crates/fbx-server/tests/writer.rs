@@ -995,7 +995,10 @@ async fn a_snapshot_object_the_journal_does_not_name_is_never_used() {
     handle(&mut mine, Request::OpenAccount(AccountId::new(3))).await;
     session(&mut mine).await;
     let foreign = other.store.snapshot(at).await.expect("get").expect("there");
-    w.store.put_snapshot(at, &foreign).await.expect("put");
+    w.store
+        .put_snapshot(at, &foreign, UtcMicros::new(T0))
+        .await
+        .expect("put");
     let before = mine.engine().clone();
     drop(mine);
     tokio::time::sleep(PAST_LEASE).await;
@@ -1091,7 +1094,7 @@ async fn a_replay_from_the_launch_checks_every_named_snapshot_against_the_state_
         b
     };
     w.store
-        .put_snapshot(tail.position, &crafted)
+        .put_snapshot(tail.position, &crafted, UtcMicros::new(T0))
         .await
         .expect("put");
     let named = chain
@@ -1496,7 +1499,10 @@ async fn the_drill_check_does_not_decode_a_snapshot_of_an_older_format() {
     let head = first.head();
     drop(first);
     let old = b"a format 1 object".to_vec();
-    w.store.put_snapshot(head, &old).await.expect("put");
+    w.store
+        .put_snapshot(head, &old, UtcMicros::new(T0))
+        .await
+        .expect("put");
     tokio::time::sleep(PAST_LEASE).await;
     w.forge(vec![(
         None,
@@ -2203,7 +2209,10 @@ impl World {
             RecordFormat::One,
         );
         let head = chain.head().position;
-        self.store.put_snapshot(head, bytes).await.expect("put");
+        self.store
+            .put_snapshot(head, bytes, UtcMicros::new(T0))
+            .await
+            .expect("put");
         let record = chain
             .append(
                 UtcMicros::new(T0 + 9_000_000),
@@ -9525,7 +9534,10 @@ impl World {
             RecordFormat::Two,
         );
         let head = chain.head().position;
-        self.store.put_snapshot(head, bytes).await.expect("put");
+        self.store
+            .put_snapshot(head, bytes, UtcMicros::new(T0))
+            .await
+            .expect("put");
         let record = chain
             .append(
                 UtcMicros::new(NOW),

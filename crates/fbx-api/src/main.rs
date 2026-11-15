@@ -1199,3 +1199,136 @@ mod tests {
         );
     }
 }
+    #[test]
+    fn pilot_refuses_missing_or_suspended_versioning() {
+        use aws_sdk_s3::types::BucketVersioningStatus;
+        assert!(super::pilot_versioning_valid(Some(
+            &BucketVersioningStatus::Enabled
+        )));
+        assert!(!super::pilot_versioning_valid(None));
+        assert!(!super::pilot_versioning_valid(Some(
+            &BucketVersioningStatus::Suspended
+        )));
+    }
+
+    #[test]
+    fn pilot_refuses_disabled_lock_or_weak_default_retention() {
+        use aws_sdk_s3::types::{
+            DefaultRetention, ObjectLockConfiguration, ObjectLockEnabled, ObjectLockRetentionMode,
+            ObjectLockRule,
+        };
+        let make = |enabled, mode, days| {
+            ObjectLockConfiguration::builder()
+                .set_object_lock_enabled(enabled)
+                .rule(
+                    ObjectLockRule::builder()
+                        .default_retention(
+                            DefaultRetention::builder().mode(mode).days(days).build(),
+                        )
+                        .build(),
+                )
+                .build()
+        };
+        let good = make(
+            Some(ObjectLockEnabled::Enabled),
+            ObjectLockRetentionMode::Compliance,
+            super::PRODUCTION_RETENTION_DAYS,
+        );
+        assert!(super::pilot_lock_valid(Some(&good)));
+        assert!(!super::pilot_lock_valid(None));
+        assert!(!super::pilot_lock_valid(Some(&make(
+            None,
+            ObjectLockRetentionMode::Compliance,
+            super::PRODUCTION_RETENTION_DAYS
+        ))));
+        assert!(!super::pilot_lock_valid(Some(&make(
+            Some(ObjectLockEnabled::Enabled),
+            ObjectLockRetentionMode::Governance,
+            super::PRODUCTION_RETENTION_DAYS
+        ))));
+        assert!(!super::pilot_lock_valid(Some(&make(
+            Some(ObjectLockEnabled::Enabled),
+            ObjectLockRetentionMode::Compliance,
+            1
+        ))));
+    }
+
+    #[test]
+    fn pilot_refuses_missing_disabled_partial_or_wrong_replication() {
+        use aws_sdk_s3::types::{
+            Destination, Metrics, MetricsStatus, ReplicationConfiguration, ReplicationRule,
+            ReplicationRuleFilter, ReplicationRuleStatus, ReplicationTime, ReplicationTimeStatus,
+            ReplicationTimeValue,
+        };
+        let make = |status, prefix: &str, destination: &str, rtc: bool| {
+            let time = ReplicationTimeValue::builder()
+                .minutes(fbx_budget::REPLICATION_TIME_MINUTES)
+                .build();
+            let mut dest = Destination::builder().bucket(format!("arn:aws:s3:::{destination}"));
+            if rtc {
+                dest = dest
+                    .replication_time(
+                        ReplicationTime::builder()
+                            .status(ReplicationTimeStatus::Enabled)
+                            .time(time.clone())
+                            .build()
+                            .expect("RTC"),
+                    )
+                    .metrics(
+                        Metrics::builder()
+                            .status(MetricsStatus::Enabled)
+                            .event_threshold(time)
+                            .build()
+                            .expect("metrics"),
+                    );
+            }
+            let rule = ReplicationRule::builder()
+                .status(status)
+                .filter(ReplicationRuleFilter::builder().prefix(prefix).build())
+                .destination(dest.build().expect("destination"))
+                .build()
+                .expect("rule");
+            ReplicationConfiguration::builder()
+                .role("arn:aws:iam::123456789012:role/replication")
+                .rules(rule)
+                .build()
+                .expect("configuration")
+        };
+        let good = make(ReplicationRuleStatus::Enabled, "", "backup", true);
+        assert!(super::pilot_replication_valid(Some(&good), "backup"));
+        assert!(!super::pilot_replication_valid(None, "backup"));
+        assert!(!super::pilot_replication_valid(
+            Some(&make(ReplicationRuleStatus::Disabled, "", "backup", true)),
+            "backup"
+        ));
+        assert!(!super::pilot_replication_valid(
+            Some(&make(
+                ReplicationRuleStatus::Enabled,
+                "some/",
+                "backup",
+                true
+            )),
+            "backup"
+        ));
+        assert!(!super::pilot_replication_valid(
+            Some(&make(ReplicationRuleStatus::Enabled, "", "other", true)),
+            "backup"
+        ));
+        assert!(!super::pilot_replication_valid(
+            Some(&make(ReplicationRuleStatus::Enabled, "", "backup", false)),
+            "backup"
+        ));
+    }
+
+    #[test]
+    fn pilot_refuses_same_buckets_regions_or_custom_endpoints() {
+        super::pilot_identity("primary", "backup", "us-east-1", "us-west-2", false)
+            .expect("distinct AWS buckets");
+        super::pilot_identity("primary", "primary", "us-east-1", "us-west-2", false)
+            .expect_err("same bucket");
+        super::pilot_identity("primary", "backup", "us-east-1", "us-east-1", false)
+            .expect_err("same region");
+        super::pilot_identity("primary", "backup", "us-east-1", "us-west-2", true)
+            .expect_err("custom endpoint");
+    }
+
