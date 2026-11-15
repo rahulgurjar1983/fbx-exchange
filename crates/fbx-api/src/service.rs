@@ -3,8 +3,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fbx_core::Price;
-use fbx_journal::{MAX_JSON_INT, Position, SkipReason, UtcMicros};
-use fbx_server::{Handled, Request, Resume, Writer, WriterError};
+use fbx_journal::{Block, Identity, MAX_JSON_INT, Position, SkipReason, UtcMicros};
+use fbx_server::{DispositionView, Handled, Request, Resume, Writer, WriterError};
 
 use crate::clock::{Clock, ClockHealth};
 use crate::feed::Feed;
@@ -347,6 +347,78 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
         let position = self
             .writer
             .address(account, rail, address, now)
+            .await
+            .map_err(|e| custody_failure(&e))?;
+        self.wrote();
+        Ok(position)
+    }
+
+    /// Checks a custody lease and credits a transfer in one service turn, answering the
+    /// disposition the writer watched.
+    ///
+    /// # Errors
+    /// Refuses a stale lease or a failed write.
+    pub async fn custody_credit(
+        &mut self,
+        holder: u128,
+        token: i64,
+        rail: &str,
+        identity: Identity,
+        block: Block,
+    ) -> Result<(Position, DispositionView), CustodyError> {
+        self.check_custody(holder, token)?;
+        self.custody_credit_checked(rail, identity, block).await
+    }
+
+    pub(crate) async fn custody_credit_checked(
+        &mut self,
+        rail: &str,
+        identity: Identity,
+        block: Block,
+    ) -> Result<(Position, DispositionView), CustodyError> {
+        let reading = self.read();
+        let (now, _) = self.stamp(&reading);
+        let position = self
+            .writer
+            .credit(rail, identity.clone(), block, now)
+            .await
+            .map_err(|e| custody_failure(&e))?;
+        self.wrote();
+        let view = self
+            .writer
+            .watch(rail)
+            .dispositions
+            .into_iter()
+            .find(|view| view.identity == identity)
+            .ok_or_else(|| CustodyError::Failed("a credit without its disposition".to_owned()))?;
+        Ok((position, view))
+    }
+
+    /// Checks a custody lease and removes a live disposition in one service turn.
+    ///
+    /// # Errors
+    /// Refuses a stale lease or a failed write.
+    pub async fn custody_removed(
+        &mut self,
+        holder: u128,
+        token: i64,
+        identity: Identity,
+        occurrence: u64,
+    ) -> Result<Position, CustodyError> {
+        self.check_custody(holder, token)?;
+        self.custody_removed_checked(identity, occurrence).await
+    }
+
+    pub(crate) async fn custody_removed_checked(
+        &mut self,
+        identity: Identity,
+        occurrence: u64,
+    ) -> Result<Position, CustodyError> {
+        let reading = self.read();
+        let (now, _) = self.stamp(&reading);
+        let position = self
+            .writer
+            .removed(identity, occurrence, now)
             .await
             .map_err(|e| custody_failure(&e))?;
         self.wrote();

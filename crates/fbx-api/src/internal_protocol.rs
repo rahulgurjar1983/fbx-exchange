@@ -1153,6 +1153,55 @@ impl<T> WriteAnswer<T> {
     }
 }
 
+/// A credit's answer: the disposition the writer watched, its occurrence, and its reason when it
+/// has one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DispositionAnswer {
+    /// The disposition kind.
+    pub kind: &'static str,
+    /// Why the transfer went to suspense or quarantine.
+    pub reason: Option<&'static str>,
+    /// The disposition occurrence.
+    pub occurrence: u64,
+}
+
+impl DispositionAnswer {
+    /// Builds the answer from the disposition the writer watched.
+    #[must_use]
+    pub fn new(view: &fbx_server::DispositionView) -> Self {
+        let (kind, reason) = match view.kind {
+            fbx_server::Disposed::Credited => ("credited", None),
+            fbx_server::Disposed::Suspense(reason) => ("suspense", Some(suspense_name(reason))),
+            fbx_server::Disposed::House => ("house_funded", None),
+            fbx_server::Disposed::Foreign => ("foreign", None),
+            fbx_server::Disposed::Quarantined(reason) => {
+                ("quarantined", Some(quarantine_name(reason)))
+            }
+        };
+        Self {
+            kind,
+            reason,
+            occurrence: view.occurrence,
+        }
+    }
+}
+
+const fn suspense_name(reason: fbx_journal::SuspenseReason) -> &'static str {
+    match reason {
+        fbx_journal::SuspenseReason::BelowMinimum => "below_minimum",
+        fbx_journal::SuspenseReason::UnassignedAddress => "unassigned_address",
+        fbx_journal::SuspenseReason::WrongAsset => "wrong_asset",
+        fbx_journal::SuspenseReason::OverLimit => "over_limit",
+    }
+}
+
+const fn quarantine_name(reason: fbx_journal::QuarantineReason) -> &'static str {
+    match reason {
+        fbx_journal::QuarantineReason::OverCeiling => "over_ceiling",
+        fbx_journal::QuarantineReason::OverFlow => "over_flow",
+    }
+}
+
 /// A verified-run read's answer: the backup position the service holds and the trusted time it
 /// read it at.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
