@@ -141,6 +141,18 @@ pub fn operator_api(service: crate::http::ServiceHandle) -> Router {
             "/operator/v1/house_address",
             axum::routing::post(house_address),
         )
+        .route(
+            "/operator/v1/suspense_credit",
+            axum::routing::post(suspense_credit),
+        )
+        .route(
+            "/operator/v1/house_adjust",
+            axum::routing::post(house_adjust),
+        )
+        .route(
+            "/operator/v1/limits_change",
+            axum::routing::post(limits_change),
+        )
         .with_state(service)
 }
 
@@ -684,6 +696,67 @@ async fn house_address(
         .house_address_answer(request.rail.0, request.address.0)
         .await
     {
+        Ok(answer) => answered(answer.position, answer.first),
+        Err(error) => failed(&error),
+    }
+}
+
+async fn suspense_credit(
+    State(service): State<crate::http::ServiceHandle>,
+    request: Result<axum::Json<crate::internal_protocol::SuspenseCredit>, JsonRejection>,
+) -> Reply {
+    let Ok(axum::Json(request)) = request else {
+        return malformed();
+    };
+    match service
+        .suspense_credit_answer(
+            request.identity.0,
+            request.occurrence.0,
+            fbx_core::AccountId::new(request.account.0),
+            request.operator.0,
+            request.evidence.0,
+        )
+        .await
+    {
+        Ok(answer) => answered(answer.position, answer.first),
+        Err(error) => failed(&error),
+    }
+}
+
+async fn house_adjust(
+    State(service): State<crate::http::ServiceHandle>,
+    request: Result<axum::Json<crate::internal_protocol::HouseAdjust>, JsonRejection>,
+) -> Reply {
+    let Ok(axum::Json(request)) = request else {
+        return malformed();
+    };
+    let event = fbx_journal::CustodyEvent::HouseAdjusted {
+        asset: request.asset.0,
+        amount: request.amount.0,
+        reason: request.reason.0,
+        nonce: request.nonce.0,
+        evidence: request.evidence.0,
+        operators: request.operators.0,
+    };
+    match service.house_adjust_answer(event).await {
+        Ok(answer) => answered(answer.position, answer.first),
+        Err(error) => failed(&error),
+    }
+}
+
+async fn limits_change(
+    State(service): State<crate::http::ServiceHandle>,
+    request: Result<axum::Json<crate::internal_protocol::LimitsChange>, JsonRejection>,
+) -> Reply {
+    let Ok(axum::Json(request)) = request else {
+        return malformed();
+    };
+    let event = fbx_journal::CustodyEvent::LimitsChanged {
+        limits: Box::new(request.limits.0.with_markets(request.markets.0)),
+        nonce: request.nonce.0,
+        operators: request.operators.0,
+    };
+    match service.limits_change_answer(event).await {
         Ok(answer) => answered(answer.position, answer.first),
         Err(error) => failed(&error),
     }

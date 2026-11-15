@@ -876,6 +876,61 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
         Ok(position)
     }
 
+    /// Writes an operator's suspense credit in one service turn.
+    ///
+    /// # Errors
+    /// Refuses a rejected write or a failed writer.
+    pub async fn suspense_credit(
+        &mut self,
+        identity: Identity,
+        occurrence: u64,
+        account: fbx_core::AccountId,
+        operator: fbx_journal::OperatorKey,
+        evidence: String,
+    ) -> Result<Position, CustodyError> {
+        let reading = self.read();
+        let (now, _) = self.stamp(&reading);
+        let position = self
+            .writer
+            .suspense_credited(identity, occurrence, account, operator, evidence, now)
+            .await
+            .map_err(|e| custody_failure(&e))?;
+        self.wrote();
+        Ok(position)
+    }
+
+    /// Writes the operators' house adjustment in one service turn.
+    ///
+    /// # Errors
+    /// Refuses a rejected write or a failed writer.
+    pub async fn house_adjust(&mut self, event: CustodyEvent) -> Result<Position, CustodyError> {
+        let reading = self.read();
+        let (now, _) = self.stamp(&reading);
+        let position = self
+            .writer
+            .adjust_house(event, now)
+            .await
+            .map_err(|e| custody_failure(&e))?;
+        self.wrote();
+        Ok(position)
+    }
+
+    /// Writes the operators' limits change in one service turn.
+    ///
+    /// # Errors
+    /// Refuses a rejected write or a failed writer.
+    pub async fn limits_change(&mut self, event: CustodyEvent) -> Result<Position, CustodyError> {
+        let reading = self.read();
+        let (now, _) = self.stamp(&reading);
+        let position = self
+            .writer
+            .change_limits(event, now)
+            .await
+            .map_err(|e| custody_failure(&e))?;
+        self.wrote();
+        Ok(position)
+    }
+
     /// Does whatever is due now: the clock check, the times due (at most a thousand missed ones
     /// a step), a snapshot, the archive step and the lease.
     ///

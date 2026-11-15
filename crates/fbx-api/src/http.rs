@@ -15,8 +15,8 @@ use axum::{Json, Router};
 use fbx_core::engine::{EngineConfig, Place, QueuedRequest, Reply, TimeInForce};
 use fbx_core::{AccountId, Lots, OrderId, Price, Side};
 use fbx_journal::{
-    Asset, Block, BroadcastResult, CustodyEvent, Identity, MAX_JSON_INT, MarketLimits, Position,
-    reject_name,
+    Asset, Block, BroadcastResult, CustodyEvent, Identity, MAX_JSON_INT, MarketLimits, OperatorKey,
+    Position, reject_name,
 };
 use fbx_server::{Handled, Markets, Request, Writer};
 use hmac::Mac;
@@ -743,6 +743,77 @@ impl ServiceHandle {
         self.wait_for_head(answer).await
     }
 
+    /// Writes an operator's suspense credit and waits for the archive to acknowledge the head
+    /// left by the call.
+    ///
+    /// # Errors
+    /// Refuses a rejected write, a stopped writer, or an unavailable archive.
+    pub async fn suspense_credit_answer(
+        &self,
+        identity: Identity,
+        occurrence: u64,
+        account: AccountId,
+        operator: OperatorKey,
+        evidence: String,
+    ) -> Result<crate::internal_protocol::WriteAnswer<()>, crate::CustodyError> {
+        let (reply, receive) = oneshot::channel();
+        self.commands
+            .send(Command::OperatorSuspenseCreditAnswer {
+                identity,
+                occurrence,
+                account,
+                operator,
+                evidence,
+                reply,
+            })
+            .await
+            .map_err(|e| crate::CustodyError::Failed(e.to_string()))?;
+        let answer = receive
+            .await
+            .map_err(|e| crate::CustodyError::Failed(e.to_string()))??;
+        self.wait_for_head(answer).await
+    }
+
+    /// Writes the operators' house adjustment and waits for the archive to acknowledge the head
+    /// left by the call.
+    ///
+    /// # Errors
+    /// Refuses a rejected write, a stopped writer, or an unavailable archive.
+    pub async fn house_adjust_answer(
+        &self,
+        event: CustodyEvent,
+    ) -> Result<crate::internal_protocol::WriteAnswer<()>, crate::CustodyError> {
+        let (reply, receive) = oneshot::channel();
+        self.commands
+            .send(Command::OperatorHouseAdjustAnswer { event, reply })
+            .await
+            .map_err(|e| crate::CustodyError::Failed(e.to_string()))?;
+        let answer = receive
+            .await
+            .map_err(|e| crate::CustodyError::Failed(e.to_string()))??;
+        self.wait_for_head(answer).await
+    }
+
+    /// Writes the operators' limits change and waits for the archive to acknowledge the head
+    /// left by the call.
+    ///
+    /// # Errors
+    /// Refuses a rejected write, a stopped writer, or an unavailable archive.
+    pub async fn limits_change_answer(
+        &self,
+        event: CustodyEvent,
+    ) -> Result<crate::internal_protocol::WriteAnswer<()>, crate::CustodyError> {
+        let (reply, receive) = oneshot::channel();
+        self.commands
+            .send(Command::OperatorLimitsChangeAnswer { event, reply })
+            .await
+            .map_err(|e| crate::CustodyError::Failed(e.to_string()))?;
+        let answer = receive
+            .await
+            .map_err(|e| crate::CustodyError::Failed(e.to_string()))??;
+        self.wait_for_head(answer).await
+    }
+
     /// Dispatches an address write after checking its custody lease.
     ///
     /// # Errors
@@ -1125,6 +1196,25 @@ enum Command {
     OperatorHouseAddressAnswer {
         rail: String,
         address: String,
+        reply:
+            oneshot::Sender<Result<crate::internal_protocol::WriteAnswer<()>, crate::CustodyError>>,
+    },
+    OperatorSuspenseCreditAnswer {
+        identity: Identity,
+        occurrence: u64,
+        account: AccountId,
+        operator: OperatorKey,
+        evidence: String,
+        reply:
+            oneshot::Sender<Result<crate::internal_protocol::WriteAnswer<()>, crate::CustodyError>>,
+    },
+    OperatorHouseAdjustAnswer {
+        event: CustodyEvent,
+        reply:
+            oneshot::Sender<Result<crate::internal_protocol::WriteAnswer<()>, crate::CustodyError>>,
+    },
+    OperatorLimitsChangeAnswer {
+        event: CustodyEvent,
         reply:
             oneshot::Sender<Result<crate::internal_protocol::WriteAnswer<()>, crate::CustodyError>>,
     },
@@ -1997,6 +2087,9 @@ async fn run<C: Clock + 'static, F: Feed>(
                     Command::Cursors { rail, reply } => { let _ = reply.send(cursors(&service, &rail)); }
                     Command::CustodyPendingAnswer { holder, token, rail, deposits, attempts, reply } => { let _ = reply.send(custody_pending_answer(&mut service, holder, token, &rail, deposits, attempts)); }
                     Command::OperatorHouseAddressAnswer { rail, address, reply } => { let _ = reply.send(operator_house_address(&mut service, &rail, address).await); }
+                    Command::OperatorSuspenseCreditAnswer { identity, occurrence, account, operator, evidence, reply } => { let _ = reply.send(operator_suspense_credit(&mut service, identity, occurrence, account, operator, evidence).await); }
+                    Command::OperatorHouseAdjustAnswer { event, reply } => { let _ = reply.send(operator_house_adjust(&mut service, event).await); }
+                    Command::OperatorLimitsChangeAnswer { event, reply } => { let _ = reply.send(operator_limits_change(&mut service, event).await); }
                     Command::PendingDepositAnswers { reply } => { let _ = reply.send(pending.iter().filter(|(_, answer, _)| answer.deposit.is_some()).count()); }
                     Command::AddressRequests { rail, reply } => { let _ = reply.send(address_requests(&service, &rail)); }
                     Command::JournalHead { reply } => { let _ = reply.send(service.writer().head()); }
@@ -2532,6 +2625,72 @@ async fn operator_house_address<C: Clock + 'static, F: Feed>(
     ))
 }
 
+async fn operator_suspense_credit<C: Clock + 'static, F: Feed>(
+    service: &mut Service<C, F>,
+    identity: Identity,
+    occurrence: u64,
+    account: AccountId,
+    operator: OperatorKey,
+    evidence: String,
+) -> Result<crate::internal_protocol::WriteAnswer<()>, crate::CustodyError> {
+    if service.outage() || !service.writer().lease_valid() {
+        return Err(crate::CustodyError::Failed(
+            "records unavailable".to_owned(),
+        ));
+    }
+    let before = service.writer().head();
+    let position = service
+        .suspense_credit(identity, occurrence, account, operator, evidence)
+        .await?;
+    let head = service.writer().head();
+    Ok(crate::internal_protocol::WriteAnswer::new(
+        position,
+        before != head,
+        head,
+        (),
+    ))
+}
+
+async fn operator_house_adjust<C: Clock + 'static, F: Feed>(
+    service: &mut Service<C, F>,
+    event: CustodyEvent,
+) -> Result<crate::internal_protocol::WriteAnswer<()>, crate::CustodyError> {
+    if service.outage() || !service.writer().lease_valid() {
+        return Err(crate::CustodyError::Failed(
+            "records unavailable".to_owned(),
+        ));
+    }
+    let before = service.writer().head();
+    let position = service.house_adjust(event).await?;
+    let head = service.writer().head();
+    Ok(crate::internal_protocol::WriteAnswer::new(
+        position,
+        before != head,
+        head,
+        (),
+    ))
+}
+
+async fn operator_limits_change<C: Clock + 'static, F: Feed>(
+    service: &mut Service<C, F>,
+    event: CustodyEvent,
+) -> Result<crate::internal_protocol::WriteAnswer<()>, crate::CustodyError> {
+    if service.outage() || !service.writer().lease_valid() {
+        return Err(crate::CustodyError::Failed(
+            "records unavailable".to_owned(),
+        ));
+    }
+    let before = service.writer().head();
+    let position = service.limits_change(event).await?;
+    let head = service.writer().head();
+    Ok(crate::internal_protocol::WriteAnswer::new(
+        position,
+        before != head,
+        head,
+        (),
+    ))
+}
+
 async fn queued_write<C: Clock + 'static, F: Feed>(
     service: &mut Service<C, F>,
     request: Request,
@@ -2736,6 +2895,9 @@ impl Command {
             Self::Cursors { reply, .. } => return drop(reply),
             Self::CustodyPendingAnswer { reply, .. } => return stopped_custody(reply),
             Self::OperatorHouseAddressAnswer { reply, .. } => return stopped_custody(reply),
+            Self::OperatorSuspenseCreditAnswer { reply, .. } => return stopped_custody(reply),
+            Self::OperatorHouseAdjustAnswer { reply, .. } => return stopped_custody(reply),
+            Self::OperatorLimitsChangeAnswer { reply, .. } => return stopped_custody(reply),
             #[cfg(feature = "test-util")]
             Self::PauseRepliesForTest { reply, .. } | Self::ReplaceWriterForTest { reply, .. } => {
                 drop(reply);
