@@ -187,12 +187,12 @@ sees where a requested withdrawal's money is.
 
 ### Address validity
 
-Decided by the network part of the rail id, with maintained crates, not hand-written parsers:
+Decided by the network part of the rail id:
 
 - `bitcoin*`: the `bitcoin` crate's `Address` parse, then `require_network` for the rail's network
   (`bitcoin` mainnet, `bitcoin-testnet4` testnet4, `bitcoin-regtest` regtest);
 - `ethereum*`: `0x` and 40 hex digits; all lower case is taken, mixed case must pass the EIP-55
-  checksum (`alloy-primitives`' `Address::parse_checksummed`); the journaled `to` is the lower
+  checksum (EIP-55 using RustCrypto `sha3`); all upper case is also accepted; the journaled `to` is the lower
   case form; the zero address is refused;
 - `tron*`: base58check with version byte `0x41` and 21 bytes (`bs58` with its `check` feature).
 
@@ -352,7 +352,7 @@ One custody service writes at a time (spec 3, "One custody service runs at a tim
 | Mutual TLS | `rustls` `WebPkiClientVerifier` with `axum-server` (in the tree) | use it; a TLS sidecar (stunnel, ghostunnel, Caddy) was the alternative, refused because the process then cannot tell an authenticated peer from a local one |
 | Roles | one CA and listener per role | use it; reading a role from a certificate field needs an X.509 parser in the request path for a two-client pilot |
 | Bitcoin address validity | `bitcoin` crate (`Address::require_network`) | use it |
-| Ethereum checksum | `alloy-primitives` (`parse_checksummed`) | use it |
+| Ethereum checksum | RustCrypto `sha3` | use it for EIP-55; `alloy-primitives` fails cargo audit through `ruint`'s locked optional dependencies, as in spec 3b |
 | Tron address | `bs58` with `check` | use it |
 | Lease | the writer's lease pattern in `fbx-io` | reuse the pattern; a separate lock service (etcd, Consul) adds a system for one row |
 
