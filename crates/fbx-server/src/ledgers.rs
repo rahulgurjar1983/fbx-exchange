@@ -4407,6 +4407,209 @@ mod tests {
             ledgers,
             6,
             "USDT/ethereum",
+    #[test]
+    fn preparation_matches_authorization_and_house_change() {
+        let mut l = authorization_fixture("BTC/bitcoin", Asset::Btc, 27);
+        let auth_record = record_at(28);
+        let Body::Custody(CustodyEvent::Pilot(pilot)) = &auth_record.body else {
+            panic!("authorization")
+        };
+        let fbx_journal::PilotEvent::Kind(fbx_journal::PilotKind::AttemptAuthorized {
+            kind,
+            destination,
+            amount,
+            inputs_or_nonce,
+            fence,
+            ..
+        }) = pilot.as_ref()
+        else {
+            panic!("authorization")
+        };
+        l.withdrawals
+            .get_mut(&27)
+            .expect("withdrawal")
+            .authorized
+            .insert(
+                1,
+                Authorization {
+                    kind: kind.clone(),
+                    destination: destination.clone(),
+                    amount: amount.clone(),
+                    input: inputs_or_nonce.clone(),
+                    fence: *fence,
+                },
+            );
+        l.houses.insert(
+            ("BTC/bitcoin".to_owned(), BTC_HOUSE.to_owned()),
+            auth_record.position,
+        );
+        let prepared = record_at(29);
+        let Body::Custody(event) = &prepared.body else {
+            panic!("preparation")
+        };
+        l.prepare_event_check(event).expect("vector terms");
+        let mut changed_terms = event.clone();
+        let CustodyEvent::Pilot(pilot) = &mut changed_terms else {
+            panic!("preparation")
+        };
+        let fbx_journal::PilotEvent::Prepared { base, .. } = pilot.as_mut() else {
+            panic!("preparation")
+        };
+        let CustodyEvent::WithdrawalPrepared { change, .. } = base.as_mut() else {
+            panic!("preparation")
+        };
+        *change = None;
+        l.prepare_event_check(&changed_terms)
+            .expect_err("a change output other than the authorized change");
+        l.withdrawals
+            .get_mut(&27)
+            .expect("withdrawal")
+            .authorized
+            .get_mut(&1)
+            .expect("authorization")
+            .amount = "20001".to_owned();
+        l.prepare_event_check(event)
+            .expect_err("an output amount other than the authorized amount");
+        l.withdrawals
+            .get_mut(&27)
+            .expect("withdrawal")
+            .authorized
+            .get_mut(&1)
+            .expect("authorization")
+            .amount = amount.clone();
+        let newest = l
+            .withdrawals
+            .get(&27)
+            .expect("withdrawal")
+            .authorized
+            .get(&1)
+            .expect("authorization")
+            .clone();
+        l.withdrawals
+            .get_mut(&27)
+            .expect("withdrawal")
+            .authorized
+            .insert(2, newest);
+        l.prepare_event_check(event)
+            .expect_err("a preparation of an attempt that is not the newest authorization");
+        l.withdrawals
+            .get_mut(&27)
+            .expect("withdrawal")
+            .authorized
+            .remove(&2);
+        l.key_state.highest_fence = fence.saturating_add(1);
+        l.prepare_event_check(event)
+            .expect_err("a fence below the journal's newest");
+        l.key_state.highest_fence = *fence;
+        l.houses
+            .remove(&("BTC/bitcoin".to_owned(), BTC_HOUSE.to_owned()));
+        l.prepare_event_check(event)
+            .expect_err("a change output that does not pay the rail's house");
+    }
+
+    #[test]
+    fn broadcast_retry_returns_the_previous_result() {
+        let mut l = pilot_ledgers();
+        insert_withdrawal(&mut l, 1, "BTC/bitcoin", Asset::Btc, AttemptKind::Send, &[]);
+        let at = Position::new(Generation::new(0), 5);
+        l.broadcast(1, 1, BroadcastResult::Broadcast, None, at)
+            .expect("broadcast");
+        assert_eq!(
+            l.broadcast_retry(1, 1, BroadcastResult::Broadcast),
+            Some(at)
+        );
+        assert_eq!(l.broadcast_retry(1, 1, BroadcastResult::Refused), None);
+    }
+
+    #[test]
+    fn safety_cancel_can_prepare_before_an_earlier_attempt() {
+        let mut l = authorization_fixture("USDT/ethereum", Asset::Usdt, 1);
+        authorize(
+            &mut l,
+            1,
+            1,
+            1,
+            "send",
+            fbx_journal::InputsOrNonce::Nonce(1),
+        )
+        .expect("send");
+        authorize(
+            &mut l,
+            1,
+            2,
+            1,
+            "cancel",
+            fbx_journal::InputsOrNonce::Nonce(1),
+        )
+        .expect("cancel");
+        l.prepare_check(1, 2, AttemptKind::Cancel)
+            .expect("a safety cancel prepares before an earlier attempt");
+    }
+
+    #[test]
+    fn failure_proves_live_unprepared_attempts() {
+        let mut l = authorization_fixture("USDT/ethereum", Asset::Usdt, 1);
+        authorize(
+            &mut l,
+            1,
+            1,
+            1,
+            "send",
+            fbx_journal::InputsOrNonce::Nonce(1),
+        )
+        .expect("send");
+        l.fail_check(1, &[], 0)
+            .expect_err("a proof that omits an unprepared authorized attempt");
+        l.fail_check(
+            1,
+            &[ProofAttempt {
+                attempt: 1,
+                spenders: vec![fbx_journal::Spender {
+                    block: Block {
+                        hash: [1; 32],
+                        height: 1,
+                    },
+                    txid: [2; 32],
+                }],
+            }],
+            0,
+        )
+        .expect("a proof that names the unprepared authorized attempt");
+        let w = l.withdrawals.get_mut(&1).expect("withdrawal");
+        let auth = w.authorized.get(&1).expect("authorization").clone();
+        w.authorized.insert(2, auth);
+        for (attempt, network_fee) in [(1_u64, 11_u128), (2, 13)] {
+            w.attempts.insert(
+                attempt,
+                Attempt {
+                    kind: AttemptKind::Bump,
+                    tx: Vec::new(),
+                    txid: [9; 32],
+                    network_fee,
+                    change: None,
+                    expiry: None,
+                    prepared: Position::new(Generation::new(0), 30_u64.saturating_add(attempt)),
+                    sent: None,
+                    broadcasts: Vec::new(),
+                },
+            );
+        }
+        let proof = [1, 2].map(|attempt| ProofAttempt {
+            attempt,
+            spenders: vec![fbx_journal::Spender {
+                block: Block {
+                    hash: [1; 32],
+                    height: 1,
+                },
+                txid: [9; 32],
+            }],
+        });
+        l.fail_check(1, &proof, 13)
+            .expect("one fee for two attempts that spent one transaction");
+        l.fail_check(1, &proof, 24)
+            .expect_err("a network fee that counts a shared transaction twice");
+    }
+
             Asset::Usdt,
             AttemptKind::Send,
             &[BroadcastResult::Unknown],
@@ -4557,6 +4760,21 @@ mod tests {
             terms.clone(),
         )
         .expect("chain");
+        ledgers
+            .withdrawals
+            .get_mut(&1)
+            .expect("withdrawal")
+            .authorized
+            .insert(
+                2,
+                Authorization {
+                    kind: "cancel".to_owned(),
+                    destination: String::new(),
+                    amount: "0".to_owned(),
+                    input: fbx_journal::InputsOrNonce::Nonce(1),
+                    fence: 1,
+                },
+            );
         assert_eq!(launch, records[0]);
         let listed = chain
             .append(records[0].time, None, Body::BookListed)
@@ -4675,6 +4893,21 @@ mod tests {
         }
         for (index, rail, address) in [
             (14, "BTC/bitcoin", BTC_ADDRESS),
+        ledgers
+            .withdrawals
+            .get_mut(&4)
+            .expect("withdrawal")
+            .authorized
+            .insert(
+                2,
+                Authorization {
+                    kind: "send".to_owned(),
+                    destination: String::new(),
+                    amount: "1".to_owned(),
+                    input: fbx_journal::InputsOrNonce::Outpoints(vec![]),
+                    fence: 1,
+                },
+            );
             (15, "USDT/ethereum", USDT_ADDRESS),
         ] {
             let record = record_at(index);
