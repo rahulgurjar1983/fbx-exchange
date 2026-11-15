@@ -2586,3 +2586,71 @@ async fn check_records_fails_on_a_gap_in_the_archive() {
     assert_eq!(code, 1, "{out}");
     assert!(out.contains("stop: gap at "), "{out}");
 }
+
+#[tokio::test]
+async fn an_invite_file_that_cannot_work_refuses_the_start_naming_the_setting() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let csrf = write(dir.path(), "csrf.key", &"cd".repeat(32));
+    let csrf = csrf.display().to_string();
+    let missing = dir.path().join("missing").display().to_string();
+    let malformed = write(dir.path(), "malformed", "not-an-address\n");
+    let malformed = malformed.display().to_string();
+    let cutoff = write(
+        dir.path(),
+        "cutoff",
+        "other@example.test\nlisted@example.test",
+    );
+    let cutoff = cutoff.display().to_string();
+    let listed = write(dir.path(), "listed", "listed@example.test\n");
+    let listed = listed.display().to_string();
+    let kratos = [
+        ("FBX_KRATOS_PUBLIC_URL", "http://127.0.0.1:1/"),
+        ("FBX_KRATOS_ADMIN_URL", "http://127.0.0.1:1/"),
+        ("FBX_CSRF_KEY_FILE", csrf.as_str()),
+        ("FBX_PAGE_ORIGIN", "http://127.0.0.1:8080"),
+    ];
+    for (invites, with_kratos) in [
+        (missing.as_str(), true),
+        (malformed.as_str(), true),
+        (cutoff.as_str(), true),
+        (listed.as_str(), false),
+    ] {
+        let mut overrides = vec![("FBX_REGISTRATION_INVITES", invites)];
+        if with_kratos {
+            overrides.extend(kratos);
+        }
+        let mut x = exchange_with(SYNCED, &overrides).await;
+        let stderr = x.exit().await;
+        assert!(stderr.contains("FBX_REGISTRATION_INVITES"), "{stderr}");
+        assert!(!stderr.contains("not-an-address"), "{stderr}");
+    }
+}
+
+#[tokio::test]
+async fn a_fifo_invite_file_refuses_the_start() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let csrf = write(dir.path(), "csrf.key", &"cd".repeat(32));
+    let csrf = csrf.display().to_string();
+    let fifo = dir.path().join("invites");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo")
+            .success()
+    );
+    let fifo = fifo.display().to_string();
+    let mut x = exchange_with(
+        SYNCED,
+        &[
+            ("FBX_REGISTRATION_INVITES", fifo.as_str()),
+            ("FBX_KRATOS_PUBLIC_URL", "http://127.0.0.1:1/"),
+            ("FBX_KRATOS_ADMIN_URL", "http://127.0.0.1:1/"),
+            ("FBX_CSRF_KEY_FILE", csrf.as_str()),
+            ("FBX_PAGE_ORIGIN", "http://127.0.0.1:8080"),
+        ],
+    )
+    .await;
+    let stderr = x.exit().await;
+    assert!(stderr.contains("FBX_REGISTRATION_INVITES"), "{stderr}");
+}

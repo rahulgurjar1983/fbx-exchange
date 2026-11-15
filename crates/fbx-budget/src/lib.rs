@@ -37,6 +37,8 @@ pub const TICK: Duration = ms(50);
 pub const WEDGED: Duration = ms(5_000);
 /// How long a request waits for its answer to be archived (spec 1 rule 15).
 pub const ANSWER_WAIT: Duration = ms(6_000);
+/// How long a key creation waits for delivery (spec 1k section 3).
+pub const KEY_DELIVERY_WAIT: Duration = ms(6_000);
 /// The most missed scheduled times one step journals.
 pub const SKIPS_PER_STEP: usize = 1_000;
 /// The most entries one history page holds (spec 1 rule 15).
@@ -94,6 +96,9 @@ pub const SIGN_IN_BOUND: Duration = ms(6_000);
 /// The window of every before-sign-in limit: a token bucket refills its limit in it, and a
 /// failure is counted for it (spec 1i).
 pub const SIGN_IN_WINDOW: Duration = ms(60_000);
+
+/// The key management rate limit window (spec 1k).
+pub const KEY_MANAGEMENT_WINDOW: Duration = ms(60_000);
 /// Login submissions per address unit (an IPv4 address or IPv6 /64), a minute (spec 1i).
 pub const SIGN_IN_LOGINS_PER_UNIT: u32 = 60;
 /// Login submissions per IPv6 /48, a minute (spec 1i).

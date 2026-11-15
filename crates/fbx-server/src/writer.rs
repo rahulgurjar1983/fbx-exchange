@@ -15,7 +15,8 @@ use fbx_journal::{
 use crate::book::{Book, Confirmed, Final, Resume, Settled, Tx};
 use crate::error::WriterError;
 use crate::ledgers::{
-    ChainReading, Cut, Landing, Watch, WithdrawalState, WithdrawalView, rail_asset,
+    ChainReading, Cut, KeyView, Landing, Ledgers, Watch, WithdrawalState, WithdrawalView,
+    rail_asset,
 };
 use crate::replay::{Lease, replay};
 use crate::snapshot;
@@ -1395,6 +1396,15 @@ impl Writer {
     ) -> Result<Position, WriterError> {
         self.custody_call(now, |book, tx| book.unpay(tx, id, attempt, occurrence))
             .await
+    }
+
+    /// Every journaled key and its current scopes, in key id order.
+    #[must_use]
+    pub fn keys(&self) -> Vec<KeyView> {
+        self.book
+            .ledgers
+            .as_ref()
+            .map_or_else(Vec::new, Ledgers::keys)
     }
 
     /// Every withdrawal on the rail that is `requested`, `sending` or `in_flight`, by id, with

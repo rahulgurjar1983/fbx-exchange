@@ -14,11 +14,13 @@
 //!   HTTP and a front on the same machine terminates TLS (spec 1 part 2, Transport).
 //! - `FBX_SEAL_INTERVAL_MS`: the seal interval (spec 1 rule 1).
 //! - Optional: `FBX_HOLDER` (lease holder name), `FBX_LEASE_MS` (default 15000, from 15000 to 3600000),
+//!   `FBX_KEY_MANAGEMENT_BURST` (default 5), `FBX_KEY_MANAGEMENT_PER_MINUTE` (default 5),
 //!   `FBX_RATE` (requests a second per account, default 20), `FBX_PEER_RATE` (signed requests
 //!   a second per client address before the key lookup, default 100), `FBX_FEED_URL` (default
 //!   Coinbase's level-1 book), `FBX_FEED_CA` (a PEM file to trust instead of the system's
 //!   authorities), `FBX_CHRONYC` (default `chronyc`) and `FBX_S3_PATH_STYLE` (`1` for
 //!   path-style bucket addresses, `0` otherwise).
+//! - Optional: `FBX_REGISTRATION_INVITES`, the path to the registration invite file; requires Kratos.
 //! - Optional, both or neither: `FBX_KRATOS_PUBLIC_URL` and `FBX_KRATOS_ADMIN_URL`, Kratos's
 //!   public and admin APIs (`http` or `https`). With them the server serves the `/auth/` proxy
 //!   in front of Kratos and takes Kratos sessions on `/v1` (spec 1 part 2, "Identity: Ory
@@ -83,7 +85,7 @@ use std::time::Duration;
 use aws_sdk_s3::config::BehaviorVersion;
 use fbx_api::auth::{Kratos, Proxy};
 use fbx_api::http::{App, AppConfig, CsrfKeys, SessionConfig, TrustedHop};
-use fbx_api::keys::{Keys, MasterKey, Scope};
+use fbx_api::keys::{Fence, Keys, MasterKey, Scope};
 use fbx_api::signing::hex;
 use fbx_api::{
     COINBASE_BOOK, ChronyError, Clock, ClockHealth, Coinbase, FeedError, FixedFeed, Quote,
@@ -116,7 +118,7 @@ async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args.as_slice() {
-        [] => run().await.map(|()| ExitCode::SUCCESS),
+        [] => Box::pin(run()).await.map(|()| ExitCode::SUCCESS),
         ["install"] => install().await.map(|()| ExitCode::SUCCESS),
         ["check-feed"] => check_feed().await,
         ["key", rest @ ..] => key(rest).await.map(|()| ExitCode::SUCCESS),
@@ -147,12 +149,15 @@ struct Settings {
     holder: String,
     lease: Duration,
     rate: u32,
+    key_management_burst: u32,
+    key_management_per_minute: u32,
     peer_rate: u32,
     feed_url: String,
     feed_ca: Option<Vec<u8>>,
     chronyc: String,
     path_style: bool,
     kratos: Option<(Kratos, SessionConfig)>,
+    registration_invites: Option<std::path::PathBuf>,
 }
 
 fn setting(name: &str) -> Result<Option<String>, String> {
@@ -353,7 +358,7 @@ impl Settings {
             }
             None => None,
         };
-        Ok(Self {
+        let settings = Self {
             journal_url,
             keys_url,
             master,
@@ -371,6 +376,16 @@ impl Settings {
             )?)?),
             rate: u32::try_from(positive("FBX_RATE", &optional("FBX_RATE", "20")?)?)
                 .map_err(|_e| "FBX_RATE is too large".to_owned())?,
+            key_management_burst: u32::try_from(positive(
+                "FBX_KEY_MANAGEMENT_BURST",
+                &optional("FBX_KEY_MANAGEMENT_BURST", "5")?,
+            )?)
+            .map_err(|_e| "FBX_KEY_MANAGEMENT_BURST is too large".to_owned())?,
+            key_management_per_minute: u32::try_from(positive(
+                "FBX_KEY_MANAGEMENT_PER_MINUTE",
+                &optional("FBX_KEY_MANAGEMENT_PER_MINUTE", "5")?,
+            )?)
+            .map_err(|_e| "FBX_KEY_MANAGEMENT_PER_MINUTE is too large".to_owned())?,
             peer_rate: u32::try_from(positive(
                 "FBX_PEER_RATE",
                 &optional("FBX_PEER_RATE", "100")?,
@@ -381,7 +396,20 @@ impl Settings {
             chronyc: optional("FBX_CHRONYC", "chronyc")?,
             path_style: flag("FBX_S3_PATH_STYLE")?,
             kratos: kratos()?,
-        })
+            registration_invites: setting("FBX_REGISTRATION_INVITES")?
+                .map(std::path::PathBuf::from),
+        };
+        if let Some(path) = &settings.registration_invites {
+            if settings.kratos.is_none() {
+                return Err(
+                    "FBX_REGISTRATION_INVITES needs FBX_KRATOS_PUBLIC_URL and FBX_KRATOS_ADMIN_URL"
+                        .to_owned(),
+                );
+            }
+            fbx_api::auth::validate_invites(path)
+                .map_err(|e| format!("FBX_REGISTRATION_INVITES: {e}"))?;
+        }
+        Ok(settings)
     }
 }
 
@@ -921,11 +949,29 @@ fn app_config(s: &Settings) -> AppConfig {
     AppConfig {
         trusted_hop: TrustedHop::Loopback,
         requests_per_second: s.rate,
+        key_management_burst: s.key_management_burst,
+        key_management_per_minute: s.key_management_per_minute,
         peer_requests_per_second: s.peer_rate,
         faucet: s.faucet,
         make_keys: s.make_keys,
         sessions: s.kratos.as_ref().map(|(_, sessions)| sessions.clone()),
         lookup_bound: fbx_budget::LOOKUP_BOUND,
+    }
+}
+
+fn auth_proxy(
+    kratos: Kratos,
+    app: &App,
+    invites: Option<std::path::PathBuf>,
+) -> Result<Proxy, String> {
+    let proxy = Proxy::new(kratos, Arc::new(app.clone()))
+        .map_err(|e| format!("FBX_KRATOS_PUBLIC_URL: {e}"))?;
+    if let Some(path) = invites {
+        proxy
+            .with_invites(path)
+            .map_err(|e| format!("FBX_REGISTRATION_INVITES: {e}"))
+    } else {
+        Ok(proxy)
     }
 }
 
@@ -987,6 +1033,7 @@ async fn run() -> Result<(), String> {
     if clock.health().is_fault() {
         return Err("the clock lost its trust while the lease was taken".to_owned());
     }
+    let epoch = db.epoch();
     let generation = Generation::new(rand::rng().random());
     let (now, health) = clock.reading();
     let error_ns = health.outcome_error_ns();
@@ -998,20 +1045,17 @@ async fn run() -> Result<(), String> {
     .await
     .map_err(|e| format!("the writer: {e}"))?;
     let config = app_config(&s);
-    let app = App::start(
-        writer,
-        clock,
-        feed,
-        service,
-        Keys::new(keys_db, s.master),
-        api_journal,
-        config,
-    )
+    let keys = Box::pin(fenced_keys(
+        keys_db,
+        s.master,
+        writer.head().generation().get(),
+        epoch,
+    ))
     .await?;
+    let app = App::start(writer, clock, feed, service, keys, api_journal, config).await?;
     let mut routes = app.router();
     if let Some((kratos, _)) = s.kratos {
-        let proxy = Proxy::new(kratos, Arc::new(app.clone()))
-            .map_err(|e| format!("FBX_KRATOS_PUBLIC_URL: {e}"))?;
+        let proxy = auth_proxy(kratos, &app, s.registration_invites)?;
         routes = routes.merge(proxy.router());
     }
     let serving = axum::serve(
@@ -1027,6 +1071,19 @@ async fn run() -> Result<(), String> {
             None => "no watched task is left".to_owned(),
         }),
     }
+}
+
+async fn fenced_keys(
+    client: tokio_postgres::Client,
+    master: MasterKey,
+    generation: u128,
+    epoch: i64,
+) -> Result<Keys, String> {
+    let keys = Keys::with_fence(client, master, Fence { generation, epoch });
+    keys.advance_fence()
+        .await
+        .map_err(|e| format!("the key fence: {e}"))?;
+    Ok(keys)
 }
 
 fn database_limits() -> String {

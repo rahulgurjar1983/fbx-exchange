@@ -316,6 +316,78 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
         }
     }
 
+    /// Journals a production key creation and returns its first position.
+    ///
+    /// # Errors
+    /// Fails if the writer refuses the creation or stops.
+    pub async fn create_key(
+        &mut self,
+        creation: crate::keys::PendingCreation,
+    ) -> Result<Position, WriterError> {
+        let reading = self.read();
+        let (now, _) = self.stamp(&reading);
+        let position = self
+            .writer
+            .create_key(
+                creation.account,
+                creation.id,
+                creation.operation_id,
+                creation.permissions,
+                creation.ranges,
+                now,
+            )
+            .await?;
+        self.wrote();
+        Ok(position)
+    }
+
+    /// Journals a revocation, returning a position that includes it.
+    ///
+    /// # Errors
+    /// Fails if the writer refuses the revocation or stops.
+    pub async fn revoke_key(
+        &mut self,
+        account: fbx_core::AccountId,
+        id: [u8; 16],
+    ) -> Result<Position, WriterError> {
+        let reading = self.read();
+        let (now, _) = self.stamp(&reading);
+        match self.writer.revoke_key(account, id, now).await {
+            Ok(position) => {
+                self.wrote();
+                Ok(position)
+            }
+            Err(error) if error.to_string() == "refused: a second key revocation" => {
+                Ok(self.writer.head())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Journals a scope change.
+    ///
+    /// # Errors
+    /// Fails if the writer refuses the change.
+    pub async fn change_key_scopes(
+        &mut self,
+        change: crate::keys::PendingChange,
+    ) -> Result<Position, WriterError> {
+        let reading = self.read();
+        let (now, _) = self.stamp(&reading);
+        let position = self
+            .writer
+            .change_key_scopes(
+                change.account,
+                change.id,
+                change.permissions,
+                change.ranges,
+                now,
+            )
+            .await?;
+        self.wrote();
+        Ok(position)
+    }
+
     /// The next scheduled time to seal or skip, once the clock has placed the schedule.
     #[must_use]
     pub fn next_seal(&self) -> Option<UtcMicros> {

@@ -440,7 +440,7 @@ impl Ledgers {
             let op = list(op);
             self.key_state.creations.insert(
                 (account_of(&op[0])?, bytes::<16>(&op[1], "operation id")?),
-                (Vec::new(), Vec::new(), UNPLACED),
+                ([0; 16], Vec::new(), Vec::new(), UNPLACED),
             );
         }
         Ok(())

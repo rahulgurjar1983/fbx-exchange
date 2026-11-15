@@ -67,6 +67,12 @@ services:
       - |
         set -e
         export MC_HOST_local="http://$$MINIO_ROOT_USER:$$MINIO_ROOT_PASSWORD@minio:9000"
+        mc() {
+          started="$$(date +%s)"
+          if command mc "$$@"; then rc=0; else rc=$$?; fi
+          echo "storage: mc $$1 $$2 $$3 took $$(( $$(date +%s) - started )) s" >&2
+          return "$$rc"
+        }
         grouped() {
           printf '%s' "$$1" | grep -q '"memberOf":\[[^]]'
         }

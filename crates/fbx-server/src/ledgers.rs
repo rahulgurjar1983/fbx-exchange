@@ -125,7 +125,7 @@ struct InventoryWallet {
 
 const INVENTORY_DELAY: u64 = 86_400_000_000;
 
-type KeyCreation = (Vec<String>, Vec<String>, Position);
+type KeyCreation = ([u8; 16], Vec<String>, Vec<String>, Position);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Key {
@@ -423,6 +423,21 @@ pub struct FailureView {
     pub network_fee: u128,
     /// Whether no reversal has ended it.
     pub live: bool,
+}
+
+/// A journaled production key and its current scopes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyView {
+    /// The key id.
+    pub id: [u8; 16],
+    /// The owning account.
+    pub account: AccountId,
+    /// The current permissions.
+    pub permissions: Vec<String>,
+    /// The current IP ranges.
+    pub ip_ranges: Vec<String>,
+    /// Whether the key is revoked.
+    pub revoked: bool,
 }
 
 /// A journaled withdrawal with its attempts (record format 2, section 5, `withdrawals` and
@@ -1542,6 +1557,20 @@ impl Ledgers {
         Ok(())
     }
 
+    pub(crate) fn keys(&self) -> Vec<KeyView> {
+        self.key_state
+            .keys
+            .iter()
+            .map(|(id, key)| KeyView {
+                id: *id,
+                account: key.account,
+                permissions: key.permissions.clone(),
+                ip_ranges: key.ip_ranges.clone(),
+                revoked: key.revoked,
+            })
+            .collect()
+    }
+
     pub(crate) fn key_event(
         &mut self,
         account: AccountId,
@@ -1555,10 +1584,11 @@ impl Ledgers {
                 permissions,
                 ip_ranges,
             } => {
-                if let Some((old_permissions, old_ranges, position)) =
+                if let Some((old_id, old_permissions, old_ranges, position)) =
                     self.key_state.creations.get(&(account, *operation_id))
                 {
-                    if old_permissions == permissions && old_ranges == ip_ranges {
+                    if old_id == key_id && old_permissions == permissions && old_ranges == ip_ranges
+                    {
                         return Ok(Some(*position));
                     }
                     return Err(WriterError::refused("a conflicting creation operation id"));
@@ -1577,7 +1607,7 @@ impl Ledgers {
                 );
                 self.key_state.creations.insert(
                     (account, *operation_id),
-                    (permissions.clone(), ip_ranges.clone(), at),
+                    (*key_id, permissions.clone(), ip_ranges.clone(), at),
                 );
             }
             CustodyEvent::KeyScopesChanged {
