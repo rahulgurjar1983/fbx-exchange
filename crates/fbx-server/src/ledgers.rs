@@ -4388,7 +4388,11 @@ mod tests {
         replay_inventory_recovery(rail, address, deadline, confirmation).await;
     }
 
-    fn resign_confirmation(event: &mut CustodyEvent, launch: RecordHash, generation: Generation) {
+    fn operator_signatures(
+        event: &CustodyEvent,
+        launch: RecordHash,
+        generation: Generation,
+    ) -> Vec<fbx_journal::PilotSignature> {
         use ed25519_dalek::{Signer, SigningKey};
         use std::fmt::Write;
         let doc: serde_json::Value = serde_json::from_str(include_str!(
@@ -4427,6 +4431,11 @@ mod tests {
             });
         }
         signatures.sort_by(|a, b| a.operator.cmp(&b.operator));
+        signatures
+    }
+
+    fn resign_confirmation(event: &mut CustodyEvent, launch: RecordHash, generation: Generation) {
+        let signatures = operator_signatures(event, launch, generation);
         let CustodyEvent::Pilot(pilot) = event else {
             panic!("pilot")
         };
@@ -4687,6 +4696,175 @@ mod tests {
         l.inventory_transition(event, Position::new(Generation::new(0), seq), record.time)
     }
 
+    fn withdrawal_prepared(
+        id: u64,
+        attempt: u64,
+        kind: AttemptKind,
+        txid: [u8; 32],
+        network_fee: u128,
+    ) -> CustodyEvent {
+        CustodyEvent::WithdrawalPrepared {
+            id,
+            attempt,
+            kind,
+            change: None,
+            expiry: None,
+            network_fee,
+            tx: Vec::new(),
+            txid,
+        }
+    }
+
+    fn proof(spenders: &[(u64, [u8; 32])]) -> Vec<ProofAttempt> {
+        spenders
+            .iter()
+            .map(|(attempt, txid)| ProofAttempt {
+                attempt: *attempt,
+                spenders: vec![fbx_journal::Spender {
+                    block: Block {
+                        hash: [1; 32],
+                        height: 1,
+                    },
+                    txid: *txid,
+                }],
+            })
+            .collect()
+    }
+
+    fn live_send_and_bump() -> Ledgers {
+        let mut l = authorization_fixture("USDT/ethereum", Asset::Usdt, 1);
+        authorize(
+            &mut l,
+            1,
+            1,
+            1,
+            "send",
+            fbx_journal::InputsOrNonce::Nonce(7),
+        )
+        .expect("send");
+        l.prepare_check(1, 1, AttemptKind::Send)
+            .expect("preparing the send");
+        l.prepared(
+            &withdrawal_prepared(1, 1, AttemptKind::Send, [3; 32], 11),
+            Position::new(Generation::new(0), 31),
+        )
+        .expect("prepared send");
+        l.sent_check(1, 1, &[3; 32]).expect("sending the send");
+        l.sent(1, 1, Position::new(Generation::new(0), 32))
+            .expect("sent send");
+        authorize(
+            &mut l,
+            1,
+            2,
+            1,
+            "bump",
+            fbx_journal::InputsOrNonce::Nonce(7),
+        )
+        .expect("bump");
+        l.prepare_check(1, 2, AttemptKind::Bump)
+            .expect("preparing the bump");
+        l.prepared(
+            &withdrawal_prepared(1, 2, AttemptKind::Bump, [4; 32], 13),
+            Position::new(Generation::new(0), 33),
+        )
+        .expect("prepared bump");
+        l
+    }
+
+    fn rlp_string(bytes: &[u8]) -> Vec<u8> {
+        if bytes.len() == 1 && bytes[0] < 128 {
+            return bytes.to_vec();
+        }
+        let mut out = if bytes.len() < 56 {
+            vec![
+                u8::try_from(bytes.len())
+                    .expect("short string")
+                    .checked_add(0x80)
+                    .expect("short string header"),
+            ]
+        } else {
+            let length = u32::try_from(bytes.len())
+                .expect("string length")
+                .to_be_bytes();
+            let skip = length.iter().take_while(|byte| **byte == 0).count();
+            let mut head = vec![
+                u8::try_from(4_usize.checked_sub(skip).expect("length bytes"))
+                    .expect("length bytes")
+                    .checked_add(0xb7)
+                    .expect("long string header"),
+            ];
+            head.extend_from_slice(&length[skip..]);
+            head
+        };
+        out.extend_from_slice(bytes);
+        out
+    }
+
+    fn rlp_list(items: &[Vec<u8>]) -> Vec<u8> {
+        let payload: Vec<u8> = items.concat();
+        let mut out = if payload.len() < 56 {
+            vec![
+                u8::try_from(payload.len())
+                    .expect("short list")
+                    .checked_add(0xc0)
+                    .expect("short list header"),
+            ]
+        } else {
+            let length = u32::try_from(payload.len())
+                .expect("list length")
+                .to_be_bytes();
+            let skip = length.iter().take_while(|byte| **byte == 0).count();
+            let mut head = vec![
+                u8::try_from(4_usize.checked_sub(skip).expect("length bytes"))
+                    .expect("length bytes")
+                    .checked_add(0xf7)
+                    .expect("long list header"),
+            ];
+            head.extend_from_slice(&length[skip..]);
+            head
+        };
+        out.extend_from_slice(&payload);
+        out
+    }
+
+    fn uint(value: u128) -> Vec<u8> {
+        let bytes = value.to_be_bytes();
+        let skip = bytes.iter().take_while(|byte| **byte == 0).count();
+        rlp_string(&bytes[skip..])
+    }
+
+    fn ethereum_cancel(
+        nonce: u128,
+        to: [u8; 20],
+        gas: u128,
+        max_fee: u128,
+    ) -> (Vec<u8>, [u8; 32], u128) {
+        let items = [
+            uint(1),
+            uint(nonce),
+            uint(1_000_000_000),
+            uint(max_fee),
+            uint(gas),
+            rlp_string(&to),
+            uint(0),
+            rlp_string(&[]),
+            rlp_list(&[]),
+            uint(0),
+            uint(1),
+            uint(1),
+        ];
+        let mut tx = vec![2];
+        tx.extend_from_slice(&rlp_list(&items));
+        let parsed =
+            fbx_journal::ethereum_transaction(&tx).expect("a canonical type-2 transaction");
+        let mut txid = [0; 32];
+        for (byte, chunk) in txid.iter_mut().zip(parsed.txid.as_bytes().chunks_exact(2)) {
+            *byte = u8::from_str_radix(std::str::from_utf8(chunk).expect("hex"), 16)
+                .expect("hex digit");
+        }
+        (tx, txid, gas.checked_mul(max_fee).expect("network fee"))
+    }
+
     #[tokio::test]
     async fn paid_resolution_books_and_reopens_like_completion() {
         let mut l = resolution_fixture();
@@ -4810,6 +4988,34 @@ mod tests {
     }
 
     #[test]
+    fn a_resolution_takes_one_live_nonce_but_a_dead_attempt_still_uses_its_nonce() {
+        let mut l = resolution_fixture();
+        authorize(
+            &mut l,
+            1,
+            2,
+            1,
+            "cancel",
+            fbx_journal::InputsOrNonce::Nonce(7),
+        )
+        .expect("a cancel at the send's nonce");
+        resolve_fixture(&mut l, "not_paid", 1, 3)
+            .expect("a resolution with a second live attempt at its nonce");
+        assert!(!live_authorization(&l.withdrawals[&1], 1));
+        l.set_flag("USDT/ethereum", RailFlag::Paused, false);
+        let error = authorize(
+            &mut l,
+            1,
+            3,
+            2,
+            "send",
+            fbx_journal::InputsOrNonce::Nonce(7),
+        )
+        .expect_err("a send at a dead attempt's nonce");
+        assert!(error.to_string().contains("conflict"), "{error}");
+    }
+
+    #[test]
     fn reopened_resolution_revives_its_nonce() {
         let mut l = resolution_fixture();
         resolve_fixture(&mut l, "not_paid", 1, 3).expect("resolution");
@@ -4830,6 +5036,135 @@ mod tests {
         assert!(live_authorization(&l.withdrawals[&1], 1));
         l.set_flag("USDT/ethereum", RailFlag::Paused, true);
         resolve_fixture(&mut l, "not_paid", 2, 5).expect_err("revived nonce alongside new nonce");
+    }
+
+    fn another_withdrawal(l: &mut Ledgers, id: u64, rail: &str, asset: Asset) {
+        insert_withdrawal(l, id, rail, asset, AttemptKind::Send, &[]);
+        let w = l.withdrawals.get_mut(&id).expect("withdrawal");
+        w.state = State::Requested;
+        w.attempts.clear();
+        let time = record_at(28).time;
+        l.key_state.wallets.insert(
+            (rail.to_owned(), String::new()),
+            InventoryWallet {
+                state: WalletStatus::Active,
+                added: time,
+                active_at: time,
+                recovery: None,
+                events: Vec::new(),
+            },
+        );
+        l.houses.insert(
+            (rail.to_owned(), "house".to_owned()),
+            Position::new(Generation::new(0), 0),
+        );
+    }
+
+    #[test]
+    fn a_dead_not_paid_nonce_stays_reserved_for_another_withdrawal() {
+        let mut l = resolution_fixture();
+        resolve_fixture(&mut l, "not_paid", 1, 3).expect("a not-paid receipt");
+        assert!(!live_authorization(&l.withdrawals[&1], 1));
+        another_withdrawal(&mut l, 2, "ETH/ethereum", Asset::Eth);
+        let error = authorize(
+            &mut l,
+            2,
+            1,
+            1,
+            "send",
+            fbx_journal::InputsOrNonce::Nonce(7),
+        )
+        .expect_err("a nonce a live not-paid receipt used");
+        assert!(error.to_string().contains("reserved"), "{error}");
+    }
+
+    #[test]
+    fn a_reopened_not_paid_attempt_is_live_after_a_failure() {
+        let mut l = resolution_fixture();
+        resolve_fixture(&mut l, "not_paid", 1, 3).expect("resolution");
+        l.fail_check(1, &[], 0)
+            .expect("a dead attempt needs no proof");
+        l.failed(1, 1, &[], 0, Position::new(Generation::new(0), 4))
+            .expect("failure");
+        assert_eq!(l.withdrawals[&1].state, State::Failed);
+        l.reopen_check(1, 1, 1).expect("reopen check");
+        l.reopened(1, 1, 1, Position::new(Generation::new(0), 5))
+            .expect("reopen");
+        assert_eq!(l.withdrawals[&1].state, State::Failed);
+        assert!(
+            live_authorization(&l.withdrawals[&1], 1),
+            "the reopened attempt is live after a failure"
+        );
+        another_withdrawal(&mut l, 2, "ETH/ethereum", Asset::Eth);
+        let error = authorize(
+            &mut l,
+            2,
+            1,
+            1,
+            "send",
+            fbx_journal::InputsOrNonce::Nonce(7),
+        )
+        .expect_err("a revived nonce");
+        assert!(error.to_string().contains("reserved"), "{error}");
+    }
+
+    #[test]
+    fn a_reopened_not_paid_attempt_is_live_after_a_completion() {
+        let mut l = resolution_fixture();
+        resolve_fixture(&mut l, "not_paid", 1, 3).expect("resolution");
+        let landing = Landing {
+            attempt: 2,
+            txid: [4; 32],
+            block: Block {
+                hash: [0; 32],
+                height: 1,
+            },
+            network_fee: 2,
+        };
+        l.withdrawals
+            .get_mut(&1)
+            .expect("withdrawal")
+            .attempts
+            .insert(
+                2,
+                Attempt {
+                    kind: AttemptKind::Send,
+                    tx: Vec::new(),
+                    txid: [4; 32],
+                    network_fee: 2,
+                    change: None,
+                    expiry: None,
+                    prepared: Position::new(Generation::new(0), 3),
+                    sent: None,
+                    broadcasts: Vec::new(),
+                },
+            );
+        let Outcomes::New(_, occurrence) = l.complete_check(1, landing).expect("completion check")
+        else {
+            panic!("new")
+        };
+        l.completed(1, occurrence, landing, Position::new(Generation::new(0), 4))
+            .expect("completion");
+        assert_eq!(l.withdrawals[&1].state, State::Completed);
+        l.reopen_check(1, 1, 1).expect("reopen check");
+        l.reopened(1, 1, 1, Position::new(Generation::new(0), 5))
+            .expect("reopen");
+        assert_eq!(l.withdrawals[&1].state, State::Completed);
+        assert!(
+            live_authorization(&l.withdrawals[&1], 1),
+            "the reopened attempt is live after a completion"
+        );
+        another_withdrawal(&mut l, 2, "ETH/ethereum", Asset::Eth);
+        let error = authorize(
+            &mut l,
+            2,
+            1,
+            1,
+            "send",
+            fbx_journal::InputsOrNonce::Nonce(7),
+        )
+        .expect_err("a revived nonce");
+        assert!(error.to_string().contains("reserved"), "{error}");
     }
 
     #[test]
@@ -4985,10 +5320,11 @@ mod tests {
             auth_record.position,
         );
         let prepared = record_at(29);
+        let time = prepared.time;
         let Body::Custody(event) = &prepared.body else {
             panic!("preparation")
         };
-        l.prepare_event_check(event).expect("vector terms");
+        l.prepare_event_check(event, time).expect("vector terms");
         let mut changed_terms = event.clone();
         let CustodyEvent::Pilot(pilot) = &mut changed_terms else {
             panic!("preparation")
@@ -5000,7 +5336,7 @@ mod tests {
             panic!("preparation")
         };
         *change = None;
-        l.prepare_event_check(&changed_terms)
+        l.prepare_event_check(&changed_terms, time)
             .expect_err("a change output other than the authorized change");
         l.withdrawals
             .get_mut(&27)
@@ -5009,7 +5345,7 @@ mod tests {
             .get_mut(&1)
             .expect("authorization")
             .amount = "20001".to_owned();
-        l.prepare_event_check(event)
+        l.prepare_event_check(event, time)
             .expect_err("an output amount other than the authorized amount");
         l.withdrawals
             .get_mut(&27)
@@ -5031,7 +5367,7 @@ mod tests {
             .expect("withdrawal")
             .authorized
             .insert(2, newest);
-        l.prepare_event_check(event)
+        l.prepare_event_check(event, time)
             .expect_err("a preparation of an attempt that is not the newest authorization");
         l.withdrawals
             .get_mut(&27)
@@ -5039,13 +5375,220 @@ mod tests {
             .authorized
             .remove(&2);
         l.key_state.highest_fence = fence.saturating_add(1);
-        l.prepare_event_check(event)
+        l.prepare_event_check(event, time)
             .expect_err("a fence below the journal's newest");
         l.key_state.highest_fence = *fence;
         l.houses
             .remove(&("BTC/bitcoin".to_owned(), BTC_HOUSE.to_owned()));
-        l.prepare_event_check(event)
+        l.prepare_event_check(event, time)
             .expect_err("a change output that does not pay the rail's house");
+    }
+
+    fn prepared_base_mut(event: &mut CustodyEvent) -> &mut CustodyEvent {
+        let CustodyEvent::Pilot(pilot) = event else {
+            panic!("pilot")
+        };
+        let fbx_journal::PilotEvent::Prepared { base, .. } = pilot.as_mut() else {
+            panic!("prepared")
+        };
+        base.as_mut()
+    }
+
+    #[test]
+    fn preparation_requires_an_active_owner_wallet_at_its_time() {
+        let mut l = authorization_fixture("BTC/bitcoin", Asset::Btc, 27);
+        let auth_record = record_at(28);
+        let Body::Custody(CustodyEvent::Pilot(pilot)) = &auth_record.body else {
+            panic!("authorization")
+        };
+        let fbx_journal::PilotEvent::Kind(fbx_journal::PilotKind::AttemptAuthorized {
+            kind,
+            destination,
+            amount,
+            inputs_or_nonce,
+            fence,
+            ..
+        }) = pilot.as_ref()
+        else {
+            panic!("authorization")
+        };
+        let withdrawal = l.withdrawals.get_mut(&27).expect("withdrawal");
+        withdrawal.to = BTC_WALLET.to_owned();
+        withdrawal.authorized.insert(
+            1,
+            Authorization {
+                kind: kind.clone(),
+                destination: destination.clone(),
+                amount: amount.clone(),
+                input: inputs_or_nonce.clone(),
+                fence: *fence,
+                position: auth_record.position,
+            },
+        );
+        l.houses.insert(
+            ("BTC/bitcoin".to_owned(), BTC_HOUSE.to_owned()),
+            auth_record.position,
+        );
+        let prepared = record_at(29);
+        let time = prepared.time;
+        let Body::Custody(event) = &prepared.body else {
+            panic!("preparation")
+        };
+        l.key_state.wallets.insert(
+            ("BTC/bitcoin".to_owned(), BTC_WALLET.to_owned()),
+            InventoryWallet {
+                state: WalletStatus::Active,
+                added: time,
+                active_at: time,
+                recovery: None,
+                events: Vec::new(),
+            },
+        );
+        l.prepare_event_check(event, time)
+            .expect("an active destination wallet");
+        let wallet = l
+            .key_state
+            .wallets
+            .get_mut(&("BTC/bitcoin".to_owned(), BTC_WALLET.to_owned()))
+            .expect("wallet");
+        wallet.state = WalletStatus::Pending;
+        wallet.active_at = UtcMicros::new(time.get().saturating_add(1));
+        l.prepare_event_check(event, time)
+            .expect_err("a destination wallet that is not active until later");
+        l.key_state
+            .wallets
+            .get_mut(&("BTC/bitcoin".to_owned(), BTC_WALLET.to_owned()))
+            .expect("wallet")
+            .state = WalletStatus::Removed;
+        l.prepare_event_check(event, time)
+            .expect_err("a preparation after the destination wallet's removal");
+        let mut cancel = event.clone();
+        if let CustodyEvent::WithdrawalPrepared { kind, .. } = prepared_base_mut(&mut cancel) {
+            *kind = AttemptKind::Cancel;
+        }
+        l.withdrawals
+            .get_mut(&27)
+            .expect("withdrawal")
+            .authorized
+            .get_mut(&1)
+            .expect("authorization")
+            .kind = "cancel".to_owned();
+        let error = l
+            .prepare_event_check(&cancel, time)
+            .expect_err("a cancel whose signed terms differ");
+        assert!(
+            !error.to_string().contains("active owner wallet"),
+            "a cancel is exempt from the destination inventory: {error}"
+        );
+        assert!(error.to_string().contains("signed terms"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_preparation_after_the_destination_wallet_s_removal_is_refused_live_and_on_replay() {
+        let records = pilot_records();
+        let generation = records[0].position.generation();
+        let launch = records[0].hash().expect("launch hash");
+        let (chain, book) = crate::replay::replay(&records[..29], &mut Free)
+            .await
+            .expect("the journal through the authorization replays");
+        let mut removal = CustodyEvent::Pilot(Box::new(fbx_journal::PilotEvent::Kind(
+            fbx_journal::PilotKind::OwnerWalletRemoved {
+                address: BTC_WALLET.to_owned(),
+                nonce: format!("{:032x}", 0x5eed_0001_u128),
+                operators: Vec::new(),
+                rail: "BTC/bitcoin".to_owned(),
+            },
+        )));
+        let signatures = operator_signatures(&removal, launch, generation);
+        let CustodyEvent::Pilot(pilot) = &mut removal else {
+            panic!("pilot")
+        };
+        let fbx_journal::PilotEvent::Kind(fbx_journal::PilotKind::OwnerWalletRemoved {
+            operators,
+            ..
+        }) = pilot.as_mut()
+        else {
+            panic!("removal")
+        };
+        *operators = signatures;
+        let time = records[29].time;
+        let before = chain.clone();
+        let mut chain = chain;
+        let removal = chain
+            .append(time, None, Body::Custody(removal))
+            .expect("removal record");
+        let (mut chain, mut book) = crate::replay::replay_after(
+            before,
+            book,
+            &[removal],
+            &mut Free,
+            [generation].into_iter().collect(),
+        )
+        .await
+        .expect("the removal replays");
+        let Body::Custody(event) = &records[29].body else {
+            panic!("preparation")
+        };
+        let mut tx = crate::book::Tx::new(chain.clone(), time);
+        let error = book
+            .prepare(&mut tx, event)
+            .expect_err("a live preparation after the destination wallet's removal");
+        assert!(error.to_string().contains("active owner wallet"), "{error}");
+        assert!(
+            tx.records.is_empty(),
+            "a refused preparation writes no record"
+        );
+        let replayed = chain
+            .append(time, records[29].account, Body::Custody(event.clone()))
+            .expect("preparation record");
+        let error = crate::replay::replay_after(
+            chain,
+            book,
+            &[replayed],
+            &mut Free,
+            [generation].into_iter().collect(),
+        )
+        .await
+        .expect_err("a replayed preparation after the destination wallet's removal");
+        assert!(error.to_string().contains("active owner wallet"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_repeat_preparation_answers_only_the_first_record_s_terms() {
+        let records = pilot_records();
+        let (chain, mut book) = crate::replay::replay(&records[..29], &mut Free)
+            .await
+            .expect("the journal through the authorization replays");
+        let Body::Custody(event) = &records[29].body else {
+            panic!("preparation")
+        };
+        let mut tx = crate::book::Tx::new(chain, records[29].time);
+        let first = book.prepare(&mut tx, event).expect("the first preparation");
+        let written = tx.records.len();
+        assert_eq!(
+            book.prepare(&mut tx, event)
+                .expect("the first record's terms repeat"),
+            first
+        );
+        assert_eq!(tx.records.len(), written, "a repeat writes no record");
+        let mut other_kind = event.clone();
+        if let CustodyEvent::WithdrawalPrepared { kind, .. } = prepared_base_mut(&mut other_kind) {
+            *kind = AttemptKind::Bump;
+        }
+        let error = book
+            .prepare(&mut tx, &other_kind)
+            .expect_err("a repeat preparation with a different kind");
+        assert!(error.to_string().contains("different terms"), "{error}");
+        let mut other_tx = event.clone();
+        if let CustodyEvent::WithdrawalPrepared { tx: bytes, .. } = prepared_base_mut(&mut other_tx)
+        {
+            bytes.push(0);
+        }
+        let error = book
+            .prepare(&mut tx, &other_tx)
+            .expect_err("a repeat preparation with different signed bytes");
+        assert!(error.to_string().contains("different terms"), "{error}");
+        assert_eq!(tx.records.len(), written, "a refusal writes no record");
     }
 
     #[test]
@@ -5060,6 +5603,115 @@ mod tests {
             Some(at)
         );
         assert_eq!(l.broadcast_retry(1, 1, BroadcastResult::Refused), None);
+    }
+
+    #[tokio::test]
+    async fn a_duplicate_broadcast_result_answers_the_first_record_and_writes_none() {
+        let records = pilot_records();
+        let generation = records[0].position.generation();
+        let (chain, mut book) = crate::replay::replay(&records[..30], &mut Free)
+            .await
+            .expect("the journal through the preparation replays");
+        let time = records[29].time;
+        let mut tx = crate::book::Tx::new(chain, time);
+        let first = book
+            .broadcast(&mut tx, 27, 1, BroadcastResult::Broadcast, None)
+            .expect("a broadcast");
+        assert_eq!(tx.records.len(), 1, "the first broadcast writes one record");
+        assert_eq!(
+            book.broadcast(&mut tx, 27, 1, BroadcastResult::Broadcast, None)
+                .expect("a duplicate result"),
+            first
+        );
+        assert_eq!(tx.records.len(), 1, "a duplicate result writes no record");
+        let written = tx.records[0].clone();
+        let (chain, book) = crate::replay::replay(&records[..30], &mut Free)
+            .await
+            .expect("the journal replays again");
+        let before = chain.clone();
+        let mut chain = chain;
+        let replayed = chain
+            .append(written.time, written.account, written.body.clone())
+            .expect("the broadcast record");
+        assert_eq!(replayed, written, "the record appended again");
+        crate::replay::replay_after(
+            before,
+            book,
+            &[replayed],
+            &mut Free,
+            [generation].into_iter().collect(),
+        )
+        .await
+        .expect("replay writes the same broadcast record");
+    }
+
+    #[tokio::test]
+    async fn the_book_refuses_an_authorization_at_a_nonce_another_withdrawal_reserves() {
+        let records = pilot_records();
+        let generation = records[0].position.generation();
+        let account = AccountId::new(0xa001);
+        let to = "0x2dab38adbaa3000ba2e16914e86cb6b30445cb6b";
+        let (chain, mut book) = crate::replay::replay(&records[..39], &mut Free)
+            .await
+            .expect("the journal through the USDT authorization replays");
+        let time = UtcMicros::new(records[38].time.get().saturating_add(60_000_000));
+        let mut tx = crate::book::Tx::new(chain, time);
+        let id = book
+            .request_withdrawal(&mut tx, account, "USDT/ethereum", to, 1_000_000, 3)
+            .expect("a second request")
+            .seq();
+        assert_eq!(
+            tx.records.len(),
+            2,
+            "the request writes its record and the hold's balance"
+        );
+        let written = tx.records.clone();
+        let authorization = CustodyEvent::Pilot(Box::new(fbx_journal::PilotEvent::Kind(
+            fbx_journal::PilotKind::AttemptAuthorized {
+                amount: "1000000".to_owned(),
+                attempt: 1,
+                destination: to.to_owned(),
+                fence: 3,
+                id,
+                inputs_or_nonce: fbx_journal::InputsOrNonce::Nonce(0),
+                kind: "send".to_owned(),
+            },
+        )));
+        let error = book
+            .pilot_inventory(&mut tx, authorization.clone())
+            .expect_err("a nonce a live attempt of another withdrawal took");
+        assert!(error.to_string().contains("reserved"), "{error}");
+        assert_eq!(
+            tx.records.len(),
+            2,
+            "a refused authorization writes no record"
+        );
+        let (chain, book) = crate::replay::replay(&records[..39], &mut Free)
+            .await
+            .expect("the journal replays again");
+        let (mut chain, book) = crate::replay::replay_after(
+            chain,
+            book,
+            &written,
+            &mut Free,
+            [generation].into_iter().collect(),
+        )
+        .await
+        .expect("the second request replays");
+        let before = chain.clone();
+        let record = chain
+            .append(time, Some(account), Body::Custody(authorization))
+            .expect("the authorization record");
+        let error = crate::replay::replay_after(
+            before,
+            book,
+            &[record],
+            &mut Free,
+            [generation].into_iter().collect(),
+        )
+        .await
+        .expect_err("a replayed authorization at a reserved nonce");
+        assert!(error.to_string().contains("reserved"), "{error}");
     }
 
     #[test]
@@ -5088,7 +5740,7 @@ mod tests {
     }
 
     #[test]
-    fn failure_proves_live_unprepared_attempts() {
+    fn a_safety_cancel_prepares_its_signed_terms_without_an_active_destination_wallet() {
         let mut l = authorization_fixture("USDT/ethereum", Asset::Usdt, 1);
         authorize(
             &mut l,
@@ -5096,59 +5748,117 @@ mod tests {
             1,
             1,
             "send",
-            fbx_journal::InputsOrNonce::Nonce(1),
+            fbx_journal::InputsOrNonce::Nonce(7),
         )
         .expect("send");
-        l.fail_check(1, &[], 0)
-            .expect_err("a proof that omits an unprepared authorized attempt");
-        l.fail_check(
-            1,
-            &[ProofAttempt {
-                attempt: 1,
-                spenders: vec![fbx_journal::Spender {
-                    block: Block {
-                        hash: [1; 32],
-                        height: 1,
-                    },
-                    txid: [2; 32],
-                }],
-            }],
-            0,
-        )
-        .expect("a proof that names the unprepared authorized attempt");
-        let w = l.withdrawals.get_mut(&1).expect("withdrawal");
-        let auth = w.authorized.get(&1).expect("authorization").clone();
-        w.authorized.insert(2, auth);
-        for (attempt, network_fee) in [(1_u64, 11_u128), (2, 13)] {
-            w.attempts.insert(
-                attempt,
-                Attempt {
-                    kind: AttemptKind::Bump,
-                    tx: Vec::new(),
-                    txid: [9; 32],
-                    network_fee,
-                    change: None,
-                    expiry: None,
-                    prepared: Position::new(Generation::new(0), 30_u64.saturating_add(attempt)),
-                    sent: None,
-                    broadcasts: Vec::new(),
-                },
-            );
+        let house = "0x1996b6b0a9a4326aa783d0cbe950adcc87c5bd35";
+        let time = record_at(28).time;
+        l.houses.insert(
+            ("USDT/ethereum".to_owned(), house.to_owned()),
+            Position::new(Generation::new(0), 0),
+        );
+        let cancel = CustodyEvent::Pilot(Box::new(fbx_journal::PilotEvent::Kind(
+            fbx_journal::PilotKind::AttemptAuthorized {
+                amount: "0".to_owned(),
+                attempt: 2,
+                destination: house.to_owned(),
+                fence: 1,
+                id: 1,
+                inputs_or_nonce: fbx_journal::InputsOrNonce::Nonce(7),
+                kind: "cancel".to_owned(),
+            },
+        )));
+        l.inventory_transition(&cancel, Position::new(Generation::new(0), 30), time)
+            .expect("a safety cancel over an earlier attempt");
+        l.key_state
+            .wallets
+            .remove(&("USDT/ethereum".to_owned(), String::new()));
+        l.prepare_check(1, 2, AttemptKind::Cancel)
+            .expect("the safety cancel's state");
+        let mut to = [0_u8; 20];
+        for (byte, chunk) in to.iter_mut().zip(
+            house
+                .strip_prefix("0x")
+                .expect("0x")
+                .as_bytes()
+                .chunks_exact(2),
+        ) {
+            *byte = u8::from_str_radix(std::str::from_utf8(chunk).expect("hex"), 16)
+                .expect("hex digit");
         }
-        let proof = [1, 2].map(|attempt| ProofAttempt {
-            attempt,
-            spenders: vec![fbx_journal::Spender {
-                block: Block {
-                    hash: [1; 32],
-                    height: 1,
-                },
-                txid: [9; 32],
-            }],
-        });
-        l.fail_check(1, &proof, 13)
-            .expect("one fee for two attempts that spent one transaction");
-        l.fail_check(1, &proof, 24)
-            .expect_err("a network fee that counts a shared transaction twice");
+        let (tx, txid, network_fee) = ethereum_cancel(7, to, 21_000, 1_000_000_000);
+        let preparation = CustodyEvent::Pilot(Box::new(fbx_journal::PilotEvent::Prepared {
+            base: Box::new(CustodyEvent::WithdrawalPrepared {
+                id: 1,
+                attempt: 2,
+                kind: AttemptKind::Cancel,
+                change: None,
+                expiry: None,
+                network_fee,
+                tx,
+                txid,
+            }),
+            fence: 1,
+        }));
+        l.prepare_event_check(&preparation, time)
+            .expect("a safety cancel with its signed terms and no active destination wallet");
+        let mut send = preparation.clone();
+        if let CustodyEvent::Pilot(pilot) = &mut send {
+            let fbx_journal::PilotEvent::Prepared { base, .. } = pilot.as_mut() else {
+                panic!("prepared")
+            };
+            let CustodyEvent::WithdrawalPrepared { kind, .. } = base.as_mut() else {
+                panic!("preparation")
+            };
+            *kind = AttemptKind::Send;
+        }
+        l.withdrawals
+            .get_mut(&1)
+            .expect("withdrawal")
+            .authorized
+            .get_mut(&2)
+            .expect("authorization")
+            .kind = "send".to_owned();
+        let error = l
+            .prepare_event_check(&send, time)
+            .expect_err("a send with no active destination wallet");
+        assert!(error.to_string().contains("active owner wallet"), "{error}");
+    }
+
+    #[test]
+    fn failure_proofs_name_every_live_send_and_bump_but_the_writer_cannot_check_the_spenders() {
+        let l = live_send_and_bump();
+        l.fail_check(1, &[], 0)
+            .expect_err("a proof that omits both live attempts");
+        l.fail_check(1, &proof(&[(1, [2; 32])]), 0)
+            .expect_err("a proof that omits the bump");
+        l.fail_check(1, &proof(&[(1, [2; 32]), (2, [2; 32])]), 0)
+            .expect("a proof whose spenders the writer cannot relate to the attempts");
+        l.fail_check(1, &proof(&[(1, [3; 32]), (2, [4; 32])]), 24)
+            .expect("the sum of both prepared network fees");
+        l.fail_check(1, &proof(&[(1, [3; 32]), (2, [4; 32])]), 11)
+            .expect_err("a network fee below the sum");
+        l.fail_check(1, &proof(&[(1, [2; 32]), (2, [4; 32])]), 13)
+            .expect("only the bump's fee among the spenders");
+        l.fail_check(1, &proof(&[(1, [2; 32]), (2, [4; 32])]), 24)
+            .expect_err("a network fee for an attempt whose transaction is not among the spenders");
+    }
+
+    #[test]
+    fn a_dead_attempt_is_absent_from_a_failure_s_proof() {
+        let mut l = resolution_fixture();
+        resolve_fixture(&mut l, "not_paid", 1, 3).expect("not-paid resolution");
+        l.fail_check(1, &proof(&[(1, [3; 32])]), 2)
+            .expect_err("a proof naming an attempt its not-paid receipt killed");
+        l.fail_check(1, &[], 0)
+            .expect("a proof of the live attempts, none of which is dead");
+    }
+
+    #[test]
+    fn a_failure_proof_out_of_attempt_order_is_refused() {
+        let l = live_send_and_bump();
+        l.fail_check(1, &proof(&[(2, [4; 32]), (1, [3; 32])]), 24)
+            .expect_err("a proof that does not rise by attempt");
     }
 
     #[test]

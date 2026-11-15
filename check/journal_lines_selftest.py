@@ -1257,6 +1257,11 @@ def mainnet_plants():
     ]
     early_auth = lambda nonce: mk("attempt_authorized", {"amount": "1000000", "attempt": 1, "destination": a["W2"], "fence": 3, "id": Seq("early request"), "inputs_or_nonce": nonce, "kind": "send"}, at(1541), SEAT_A)
     early_house = house_address("USDT/ethereum", a["eth house"], at(1541), "early house")
+    dead_nonce = [
+        mk("withdrawal_requested", {"amount": "1000000", "client_id": 4, "fee": "0", "rail": "USDT/ethereum", "to": a["W2"]}, at(1586), SEAT_A, "dead nonce request"),
+        balance(SEAT_A, "USDT", 35000000, at(1586), held=11000000),
+        mk("attempt_authorized", {"amount": "1000000", "attempt": 1, "destination": a["W2"], "fence": 3, "id": Seq("dead nonce request"), "inputs_or_nonce": 0, "kind": "send"}, at(1586), SEAT_A),
+    ]
     def end_at(name):
         def step(specs):
             del specs[find(specs, name) + 1:]
@@ -1273,6 +1278,7 @@ def mainnet_plants():
         "a house address signed before a recovery, submitted after it": (mutated(after("recovery", dict(btc_house_2, sign_gen=GEN_1))), "each house_address signature verifies"),
         "a house address signed over an owner wallet's tag": (mutated(put("house eth", tag=b"fbx-owner-wallet-added-v1")), "each house_address signature verifies"),
         "a Bitcoin second send on other coins while attempt 1 is sent": (mutated(after("btc sent", btc_auth(2, "send", [{"txid": label_hex("another coin"), "vout": 1}]))), "an authorized attempt conflicts with every live earlier attempt"),
+        "a Bitcoin preparation after its destination wallet's removal": (mutated(after("btc authorized", removal_w1)), "a mainnet withdrawal_prepared's destination is an active owner wallet at its time"),
         "an Ethereum second send at a new nonce while attempt 1 is sent": (mutated(after("usdt sent", usdt_auth(2, "send", 1))), "an authorized attempt conflicts with every live earlier attempt", ["the resolved attempt is live and every other live attempt"]),
         "a Bitcoin send that skips an authorized attempt never prepared": (mutated(
             fields("btc authorized", inputs_or_nonce=spent_two), btc_rebuilt(two_inputs, [(a["W1"], 20000), (a["btc house"], 8590)]),
@@ -1297,10 +1303,25 @@ def mainnet_plants():
         "an EIP-1559 preparation whose priority fee is above its max fee": (mutated(usdt_rebuilt(tip=41 * 10**9)), "authorization's terms (spec 1m section 2) (tx is not one whole"),
         "an EIP-1559 preparation with a gas limit below 21,000": (mutated(usdt_rebuilt(gas=20999)), "authorization's terms (spec 1m section 2) (tx is not one whole"),
         "a second resolution while a not_paid one is live": (mutated(*not_paid, after("resolved", signed("attempt_resolved", "resolved again", at(1571), attempt=1, block=block("eth 4", 26403760), evidence="read again", id=Seq("usdt request"), occurrence=2, outcome="not_paid") | {"account": SEAT_A}, paid_house(-2 * fee))), "no second resolution while one of the attempt is live", ["the resolved attempt is live and every other live attempt"]),
-        "a Bitcoin authorization on a coin a prepared attempt of another withdrawal holds": (mutated(after("btc sent", *btc_request_2(at(1507), 0, 30000), btc_auth_2(at(1507))), fields("btc completed balance", available="0", held="10000"), drop("order", "order balance")), "an authorized attempt reserves no outpoint or nonce that a live attempt of another unended withdrawal"),
-        "a Bitcoin authorization on a coin an authorized, never prepared attempt of another withdrawal holds": (mutated(*only_authorized, after("btc authorized", *btc_request_2(at(1506), 0, 30000), btc_auth_2(at(1506)))), "an authorized attempt reserves no outpoint or nonce that a live attempt of another unended withdrawal"),
-        "an Ethereum authorization at a nonce a prepared attempt of another withdrawal holds": (mutated(after("add W6", *usdt_request_n(2, 3, 45000000, 1000000), usdt_auth_n(2, 1), usdt_prepared_n, *usdt_request_n(3, 4, 44000000, 2000000), usdt_auth_n(3, 1))), "an authorized attempt reserves no outpoint or nonce that a live attempt of another unended withdrawal"),
-        "an Ethereum authorization at a nonce an authorized, never prepared attempt of another withdrawal holds": (mutated(after("add W6", *usdt_request_n(2, 3, 45000000, 1000000), usdt_auth_n(2, 1), *usdt_request_n(3, 4, 44000000, 2000000), usdt_auth_n(3, 1))), "an authorized attempt reserves no outpoint or nonce that a live attempt of another unended withdrawal"),
+        "a Bitcoin authorization on a coin a prepared attempt of another withdrawal holds": (mutated(after("btc sent", *btc_request_2(at(1507), 0, 30000), btc_auth_2(at(1507))), fields("btc completed balance", available="0", held="10000"), drop("order", "order balance")), "an authorized attempt reserves no outpoint or nonce that a live or reserved attempt of another withdrawal"),
+        "a Bitcoin authorization on a coin an authorized, never prepared attempt of another withdrawal holds": (mutated(*only_authorized, after("btc authorized", *btc_request_2(at(1506), 0, 30000), btc_auth_2(at(1506)))), "an authorized attempt reserves no outpoint or nonce that a live or reserved attempt of another withdrawal"),
+        "an Ethereum authorization at a nonce a prepared attempt of another withdrawal holds": (mutated(after("add W6", *usdt_request_n(2, 3, 45000000, 1000000), usdt_auth_n(2, 1), usdt_prepared_n, *usdt_request_n(3, 4, 44000000, 2000000), usdt_auth_n(3, 1))), "an authorized attempt reserves no outpoint or nonce that a live or reserved attempt of another withdrawal"),
+        "an Ethereum authorization at a nonce an authorized, never prepared attempt of another withdrawal holds": (mutated(after("add W6", *usdt_request_n(2, 3, 45000000, 1000000), usdt_auth_n(2, 1), *usdt_request_n(3, 4, 44000000, 2000000), usdt_auth_n(3, 1))), "an authorized attempt reserves no outpoint or nonce that a live or reserved attempt of another withdrawal"),
+        "an Ethereum authorization at a nonce a live not_paid resolution's receipt used": (mutated(*not_paid, after("stopped out balance", *dead_nonce)), "an authorized attempt reserves no outpoint or nonce that a live or reserved attempt of another withdrawal"),
+        "an Ethereum authorization at a nonce a reopened not_paid resolution's receipt used after a failure": (mutated(
+            *not_paid,
+            after("stopped out",
+                *send_2[:2],
+                usdt_failed([eth_proof(2, usdt_send_2_id)], fee),
+                balance(SEAT_A, "USDT", 46000000, at(1589)),
+                paid_house(-2 * fee),
+                reopen_usdt(1),
+                paid_house(-fee, "revived house"),
+                mk("withdrawal_requested", {"amount": "1000000", "client_id": 4, "fee": "0", "rail": "USDT/ethereum", "to": a["W2"]}, at(1586), SEAT_A, "revived nonce request"),
+                balance(SEAT_A, "USDT", 45000000, at(1586), held=1000000),
+                mk("attempt_authorized", {"amount": "1000000", "attempt": 1, "destination": a["W2"], "fence": 3, "id": Seq("revived nonce request"), "inputs_or_nonce": 0, "kind": "send"}, at(1586), SEAT_A),
+            ),
+        ), "an authorized attempt reserves no outpoint or nonce that a live or reserved attempt of another withdrawal"),
         "a failure from requested whose proof does not name its authorized send": (mutated(*only_authorized, after("btc authorized", *btc_failed([2]))), "a mainnet failure's proof names every live authorized send and bump"),
         "a failure from requested whose proof names the cancel, not the authorized send": (mutated(*only_authorized, after("btc authorized", mk("attempt_authorized", cancel_terms, at(1507), SEAT_A), *btc_failed([2]))), "a mainnet failure's proof names every live authorized send and bump"),
         "a send prepared from requested at attempt 2": (mutated(*only_authorized, after("btc authorized", btc_auth(2, "send", SPENT), btc_prepared_2("send", btc_send_2_tx, btc_send_2_txid, 1410))), "withdrawal_prepared from requested (a send, attempt 1, or a cancel over an earlier authorized attempt)", ["attempt_authorized follows the withdrawal_prepared state machine"]),
@@ -1416,12 +1437,12 @@ def mainnet_plants():
         "one account enrolled for a second seat": (mutated(fields("enrol B", account=SEAT_A)), "an account is enrolled once"),
         "a credit from a stranger's wallet": (mutated(fields("credit btc", origin=[a["stranger btc"]])), "every origin address is an active owner-inventory address"),
         "a BTC credit with one input not from the inventory": (mutated(fields("credit btc", origin=sorted([a["W1"], a["stranger btc"]]))), "every origin address is an active owner-inventory address"),
-        "a credit from a wallet removed before it": (mutated(before("credit btc", wallet("owner_wallet_removed", "BTC/bitcoin", a["W1"], "remove W1", at(1500)))), "every origin address is an active owner-inventory address", ["a mainnet withdrawal goes only to an active owner-inventory address", "an authorized send or bump pays the withdrawal's amount to its address"]),
+        "a credit from a wallet removed before it": (mutated(before("credit btc", wallet("owner_wallet_removed", "BTC/bitcoin", a["W1"], "remove W1", at(1500)))), "every origin address is an active owner-inventory address", ["a mainnet withdrawal goes only to an active owner-inventory address", "an authorized send or bump pays the withdrawal's amount to its address", "a mainnet withdrawal_prepared's destination is an active owner wallet at its time"]),
         "an Ethereum credit naming two origins": (mutated(fields("credit usdt", origin=sorted([a["W2"], a["stranger eth"]]))), "an Ethereum deposit's origin is its one Transfer log's from", ["every origin address is an active owner-inventory address"]),
         "an unknown_origin entry whose origin is the inventory": (mutated(fields("unknown", origin=[a["W2"]])), "an unknown_origin entry is a deposit to an account's address"),
         "a suspense credit of an unknown_origin entry": (mutated(after("stopped out", mk("suspense_credited", {"evidence": "a stranger's deposit", "identity": STRANGER_USDT, "occurrence": 1, "operator": operator}, at(1586), SEAT_A), balance(SEAT_A, "USDT", 41000000, at(1586)), balance(suspense, "USDT", 10000000, at(1586))), drop("credit out", "credit out balance", "credit out suspense")), "an unknown_origin entry is never credited", ["only an over_limit or rail_stopped entry"]),
         "a suspense credit of an over_limit entry from a stranger": (mutated(fields("over limit", origin=[a["stranger eth"]])), "only an over_limit or rail_stopped entry whose origin was active owner inventory", ["a mainnet over_limit entry comes from an active owner-inventory origin"]),
-        "an authorization to an address removed before it": (mutated(before("btc authorized", wallet("owner_wallet_removed", "BTC/bitcoin", a["W1"], "remove W1", at(1505)))), "an authorized send or bump pays the withdrawal's amount to its address"),
+        "an authorization to an address removed before it": (mutated(before("btc authorized", wallet("owner_wallet_removed", "BTC/bitcoin", a["W1"], "remove W1", at(1505)))), "an authorized send or bump pays the withdrawal's amount to its address", ["a mainnet withdrawal_prepared's destination is an active owner wallet at its time"]),
         "an authorization for another amount": (mutated(fields("btc authorized", amount="20001"), btc_rebuilt([(DEPOSIT_BTC["txid"], 0)], [(a["W1"], 20001), (a["btc house"], 8589)])), "an authorized send or bump pays the withdrawal's amount to its address"),
         "an authorization that skips an attempt number": (mutated(fields("btc authorized", attempt=2)), "an authorized attempt is one past", ["attempt_authorized follows the withdrawal_prepared state machine", "is its withdrawal's newest authorized attempt", "signed bytes carry exactly its authorization's terms"]),
         "an authorization naming outpoints on an Ethereum rail": (mutated(fields("usdt authorized", inputs_or_nonce=SPENT)), "inputs_or_nonce is the spent outpoints", ["signed bytes carry exactly its authorization's terms"]),
