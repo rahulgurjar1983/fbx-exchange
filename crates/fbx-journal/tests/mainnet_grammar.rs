@@ -1,6 +1,11 @@
 #![doc = "Tests for mainnet rail and address grammar."]
 
-use fbx_journal::{Custody, OperatorKey, Rail, canonical_address};
+use fbx_journal::{
+    Chain, Custody, Generation, OperatorKey, Rail, Record, UtcMicros, canonical_address,
+};
+use serde_json::Value;
+
+const T0: u64 = 1_793_836_800_000_000;
 
 fn rail(id: &str, minimum: u128, token: Option<&str>) -> Rail {
     Rail {
@@ -8,6 +13,55 @@ fn rail(id: &str, minimum: u128, token: Option<&str>) -> Rail {
         minimum,
         token: token.map(str::to_owned),
     }
+}
+
+fn mainnet_custody() -> Custody {
+    let keys = [
+        OperatorKey::from_bytes([1; 32]),
+        OperatorKey::from_bytes([3; 32]),
+    ];
+    let tether = "0xdac17f958d2ee523a2206206994597c13d831ec7";
+    Custody::new(
+        vec![
+            rail("BTC/bitcoin", 10_000, None),
+            rail("ETH/ethereum", 0, None),
+            rail("USDT/ethereum", 1_000_000, Some(tether)),
+        ],
+        keys,
+    )
+    .expect("mainnet rails")
+}
+
+fn row(value: &Value, journal: usize, line: usize) -> Value {
+    serde_json::from_str(
+        value["journals"][journal]["lines"][line]["line"]
+            .as_str()
+            .expect("a line"),
+    )
+    .expect("record JSON")
+}
+
+#[test]
+fn an_upgrade_cannot_name_mainnet_rails() {
+    let (chain, _) = Chain::launch(Generation::new(1), UtcMicros::new(T0), 1).expect("launch");
+    let error = chain
+        .upgrade(
+            Generation::new(2),
+            UtcMicros::new(T0 + 1),
+            mainnet_custody(),
+        )
+        .expect_err("the chain upgrades to mainnet");
+    assert!(error.to_string().contains("mainnet rail"), "{error}");
+
+    let mainnet: Value = serde_json::from_str(include_str!("record_lines_mainnet.json"))
+        .expect("the mainnet fixture");
+    let format2: Value = serde_json::from_str(include_str!("record_lines_format2.json"))
+        .expect("the format-2 fixture");
+    let mut upgrade = row(&format2, 0, 2);
+    upgrade["body"]["rails"] = row(&mainnet, 0, 0)["body"]["rails"].clone();
+    let error = Record::parse_line(&upgrade.to_string())
+        .expect_err("the grammar takes an upgrade naming mainnet rails");
+    assert!(error.to_string().contains("mainnet rail"), "{error}");
 }
 
 #[test]

@@ -159,10 +159,16 @@ fn format_one_rejects_pilot_kinds() {
         .filter(|v| PILOT.contains(&v["kind"].as_str().expect("kind")))
     {
         let kind = value["kind"].as_str().expect("kind").to_owned();
+        Record::parse_line(&encoded(&value))
+            .unwrap_or_else(|e| panic!("{kind}'s format-2 line is refused: {e}"));
         value["fmt"] = json!(1);
+        let error =
+            Record::parse_line(&encoded(&value)).expect_err(&format!("format 1 accepts {kind}"));
         assert!(
-            Record::parse_line(&encoded(&value)).is_err(),
-            "format 1 accepts {kind}"
+            error
+                .to_string()
+                .contains("a format-2 kind in a format-1 record"),
+            "{kind}: the refusal names the format rule: {error}"
         );
     }
 }

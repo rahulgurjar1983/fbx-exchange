@@ -196,6 +196,20 @@ fn rail_plant(rails: &str, fragment: &str) {
 }
 
 #[test]
+fn snapshot_refuses_a_house_address_whose_asset_is_not_its_rails() {
+    let mut state = json(include_str!(
+        "../../../../check/snapshot_encoding_4_state.json"
+    ));
+    let houses = array_mut(map_mut(map_mut(&mut state, "custody"), "house_addresses"));
+    array_mut(&mut houses[0])[2] = Value::Text("ETH".to_owned());
+    let error = encode_state(&state).expect_err("a house address with another asset");
+    assert!(
+        error.contains("house addresses: asset differs from rail"),
+        "{error}"
+    );
+}
+
+#[test]
 fn mixed_mainnet_and_test_rails_are_refused() {
     let mut state = json(include_str!(
         "../../../../check/snapshot_encoding_4_state.json"
@@ -904,9 +918,6 @@ fn every_valid_oracle_state_restores_to_a_book_that_gives_it_back() {
             panic!("a taken case has no name")
         };
         let given = field(&case, "state");
-        if name.starts_with("mainnet ") {
-            continue;
-        }
         let (head, book) = parts(given).unwrap_or_else(|e| panic!("{name}: restore: {e}"));
         assert_eq!(
             &state(head, &book).unwrap_or_else(|e| panic!("{name}: state: {e}")),
@@ -1200,57 +1211,59 @@ async fn restore_rejects_pilot_state_that_disagrees_with_journal() {
         .fill_from(journal.clone())
         .expect("the published snapshot agrees with the journal");
 
+    let refused = |name: &str, planted: &Value, part: &str| {
+        let bytes = snapshot(planted).unwrap_or_else(|e| panic!("{name}: encodes: {e}"));
+        decode(&bytes).unwrap_or_else(|e| panic!("{name}: schema-valid: {e}"));
+        let Err(error) = parts(planted)
+            .unwrap_or_else(|e| panic!("{name}: restores: {e}"))
+            .1
+            .ledgers
+            .expect("ledgers")
+            .fill_from(journal.clone())
+        else {
+            panic!("{name}: the journal agrees");
+        };
+        assert!(error.contains(part), "{name}: {error}");
+    };
+
     let mut switched = published.clone();
-    let Value::Array(wallets) = map_mut(map_mut(&mut switched, "pilot"), "owner_wallets") else {
-        panic!("owner wallets")
-    };
-    let Value::Array(first) = &mut wallets[0] else {
-        panic!("a wallet")
-    };
-    *map_mut(&mut first[2], "state") = Value::Text("active".to_owned());
-    let error = parts(&switched)
-        .expect("the planted wallet parses")
-        .1
-        .ledgers
-        .expect("ledgers")
-        .fill_from(journal.clone())
-        .expect_err("a wallet state the journal's records do not give");
-    assert!(error.contains("owner wallets"), "{error}");
+    let wallets = array_mut(map_mut(map_mut(&mut switched, "pilot"), "owner_wallets"));
+    *map_mut(&mut array_mut(&mut wallets[1])[2], "active_at") = Value::Int(1_795_219_320_000_001);
+    refused("owner wallets", &switched, "owner wallets");
 
     let mut refenced = published.clone();
-    let Value::Array(auths) = map_mut(map_mut(&mut refenced, "pilot"), "authorizations") else {
-        panic!("authorizations")
-    };
-    let Value::Array(first) = &mut auths[0] else {
-        panic!("an authorization")
-    };
-    *map_mut(&mut first[2], "fence") = Value::Int(1);
-    let error = parts(&refenced)
-        .expect("the planted fence parses")
-        .1
-        .ledgers
-        .expect("ledgers")
-        .fill_from(journal.clone())
-        .expect_err("a fence the journal's records do not give");
-    assert!(error.contains("authorizations"), "{error}");
+    let auths = array_mut(map_mut(map_mut(&mut refenced, "pilot"), "authorizations"));
+    *map_mut(&mut array_mut(&mut auths[0])[2], "fence") = Value::Int(1);
+    refused("authorizations", &refenced, "authorizations");
 
-    let mut unclaimed = published;
-    let Value::Array(dispositions) = map_mut(map_mut(&mut unclaimed, "custody"), "dispositions")
-    else {
-        panic!("dispositions")
-    };
-    let Value::Array(first) = &mut dispositions[0] else {
-        panic!("a disposition")
-    };
-    *map_mut(&mut first[1], "inventory_origin") = Value::Bool(false);
-    let error = parts(&unclaimed)
-        .expect("the planted verdict parses")
-        .1
-        .ledgers
-        .expect("ledgers")
-        .fill_from(journal)
-        .expect_err("a disposition verdict the journal's records do not give");
-    assert!(error.contains("dispositions"), "{error}");
+    let mut unclaimed = published.clone();
+    let dispositions = array_mut(map_mut(map_mut(&mut unclaimed, "custody"), "dispositions"));
+    *map_mut(&mut array_mut(&mut dispositions[0])[1], "occurrence") = Value::Int(2);
+    refused("dispositions", &unclaimed, "dispositions");
+
+    let mut reseated = published.clone();
+    let enrolled = array_mut(map_mut(map_mut(&mut reseated, "pilot"), "enrolled"));
+    array_mut(&mut enrolled[0])[0] = Value::Text("auditor".to_owned());
+    refused("enrolled seats", &reseated, "enrolled seats");
+
+    let mut flagged = published.clone();
+    let flags = array_mut(map_mut(map_mut(&mut flagged, "pilot"), "rail_flags"));
+    *map_mut(&mut array_mut(&mut flags[0])[1], "paused") = Value::Bool(true);
+    refused("rail flags", &flagged, "rail flags");
+
+    let mut housed = published.clone();
+    let rows = array_mut(map_mut(map_mut(&mut housed, "pilot"), "house_records"));
+    *map_mut(&mut array_mut(&mut rows[0])[3], "seq") = Value::Int(9);
+    refused("house records", &housed, "house records");
+
+    let mut fenced = published.clone();
+    *map_mut(map_mut(&mut fenced, "pilot"), "highest_fence") = Value::Int(4);
+    refused("highest fence", &fenced, "highest fence");
+
+    let mut launched = published;
+    *map_mut(map_mut(&mut launched, "pilot"), "launch_hash") =
+        Value::Text("d10361ad5e874502edf0fd98427c98812336e3593e3ba06a7e66ab0e12959651".to_owned());
+    refused("launch hash", &launched, "launch hash");
 }
 
 /// The state `records[..cut]` replays to, snapshotted, decoded, checked against its parent's

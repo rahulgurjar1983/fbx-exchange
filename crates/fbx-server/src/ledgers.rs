@@ -4338,7 +4338,35 @@ mod tests {
         ledgers
             .inventory_transition(&event, record.position, record.time)
             .expect("add");
+        let wallet = ledgers
+            .key_state
+            .wallets
+            .get(&(rail.to_owned(), address.to_owned()))
+            .expect("the wallet");
+        assert_eq!(
+            wallet.state,
+            WalletStatus::Pending,
+            "a new wallet starts pending"
+        );
+        ledgers.inventory_tick(before);
+        let wallet = ledgers
+            .key_state
+            .wallets
+            .get(&(rail.to_owned(), address.to_owned()))
+            .expect("the wallet");
+        assert_eq!(wallet.state, WalletStatus::Pending, "before its deadline");
         assert!(!ledgers.active_wallet(rail, address, before));
+        ledgers.inventory_tick(active_at);
+        let wallet = ledgers
+            .key_state
+            .wallets
+            .get(&(rail.to_owned(), address.to_owned()))
+            .expect("the wallet");
+        assert_eq!(
+            wallet.state,
+            WalletStatus::Active,
+            "its deadline activates it"
+        );
         assert!(ledgers.active_wallet(rail, address, active_at));
         ledgers
             .inventory_transition(&event, record.position, record.time)

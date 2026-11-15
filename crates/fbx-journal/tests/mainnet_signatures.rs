@@ -48,13 +48,19 @@ fn setup() -> (Vec<Record>, [OperatorKey; 2]) {
 fn pilot_signatures_bind_kind_launch_and_generation() {
     let (records, keys) = setup();
     let launch = records[0].hash().expect("hash");
-    let mut count = 0_usize;
+    let mut kinds = std::collections::BTreeSet::new();
     for record in &records {
         if let Some(event) = signed(record) {
             event
                 .verify_mainnet_operators(&keys, launch, record.position.generation())
                 .expect("published signature");
-            if !record.to_line().expect("line").contains("\"operators\":[]") {
+            let value: Value =
+                serde_json::from_str(&record.to_line().expect("line")).expect("json");
+            if value["body"]["operators"]
+                .as_array()
+                .is_some_and(|operators| !operators.is_empty())
+            {
+                kinds.insert(value["kind"].as_str().expect("a kind").to_owned());
                 event
                     .verify_mainnet_operators(
                         &keys,
@@ -66,10 +72,28 @@ fn pilot_signatures_bind_kind_launch_and_generation() {
                     .verify_mainnet_operators(&keys, launch, Generation::new(0))
                     .expect_err("generation bound");
             }
-            count = count.checked_add(1).expect("count");
         }
     }
-    assert!(count > 15, "signed records");
+    assert_eq!(
+        kinds,
+        std::collections::BTreeSet::from(
+            [
+                "pilot_account_enrolled",
+                "owner_wallet_added",
+                "owner_wallet_removed",
+                "owner_wallet_confirmed",
+                "attempt_resolved",
+                "rail_paused",
+                "rail_resumed",
+                "rail_closing",
+                "house_address",
+                "house_adjusted",
+                "limits_changed",
+            ]
+            .map(str::to_owned)
+        ),
+        "the signed kinds the fixture carries"
+    );
     let resumed = records
         .iter()
         .find(|r| {

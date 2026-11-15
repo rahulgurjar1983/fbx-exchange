@@ -405,6 +405,7 @@ PLANTS.update({
     "key noncanonical range": (lambda s: s["keys"]["entries"][0][1].update(ip_ranges=["192.0.2.1/24"]), "canonical key IP ranges"),
     "key bad state": (lambda s: s["keys"]["entries"][0][1].update(state="active"), "not one of"),
     "duplicate creation operation": (lambda s: s["keys"]["creation_operations"].append(s["keys"]["creation_operations"][-1]), "creation operations sorted and unique"),
+    "house address asset differs from its rail": (lambda s: custody(s)["house_addresses"][0].__setitem__(2, "ETH"), "house addresses: asset differs from rail"),
 })
 TAKEN["empty keys"] = lambda s: s.update(keys={"entries": [], "creation_operations": []})
 
