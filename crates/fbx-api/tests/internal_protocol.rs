@@ -2,7 +2,7 @@
 use fbx_api::internal_protocol::{
     Address, Broadcast, Completed, Credit, Cursor, Cut, Failed, FailureReversed, HouseAddress,
     HouseAdjust, Lease, LimitsChange, PaidTwice, PaidTwiceReversed, Pending, Prepared, RailQuery,
-    Reconcile, Removed, Reopened, Sent, SuspenseCredit, WriteAnswer,
+    Reconcile, Removed, Reopened, Sent, SuspenseCredit, VerifiedRunSubmission, WriteAnswer,
 };
 use fbx_journal::{Generation, Position};
 use serde::de::DeserializeOwned;
@@ -74,7 +74,13 @@ type Case = (&'static str, Value, Parse);
 type InvalidCase = (&'static str, Parse, Value);
 
 fn calls() -> Vec<Case> {
-    [fenced_calls(), record_calls(), operator_and_read_cases()].concat()
+    [
+        fenced_calls(),
+        record_calls(),
+        operator_and_read_cases(),
+        verifier_calls(),
+    ]
+    .concat()
 }
 
 fn fenced_calls() -> Vec<Case> {
@@ -252,11 +258,32 @@ const OPERATOR_CALLS: [&str; 4] = [
 
 const READS: [&str; 4] = ["address_requests", "watch", "withdrawals", "cursors"];
 
+fn verifier_calls() -> Vec<Case> {
+    vec![(
+        "verified_run",
+        verified_run(),
+        parses::<VerifiedRunSubmission>,
+    )]
+}
+
+fn verified_run() -> Value {
+    json!({
+        "bucket":"backup",
+        "generation":GEN,
+        "seq":1,
+        "hash":HASH,
+        "verified_at":"2026-01-01T00:00:00.000000Z",
+    })
+}
+
 fn custody_writes() -> Vec<Case> {
     calls()
         .into_iter()
         .filter(|(name, _, _)| {
-            *name != "lease" && !OPERATOR_CALLS.contains(name) && !READS.contains(name)
+            *name != "lease"
+                && *name != "verified_run"
+                && !OPERATOR_CALLS.contains(name)
+                && !READS.contains(name)
         })
         .collect()
 }
@@ -325,6 +352,19 @@ fn invalid() -> Vec<InvalidCase> {
         ("limits_change markets max lots zero", parses::<LimitsChange>, limits_change().tap("markets", json!({"BTC-USDT":{"max_lots":0,"max_open":200,"max_price":10_000_000_000i64,"max_value":"1000000000000","min_price":1}}))),
         ("limits_change markets extra entry", parses::<LimitsChange>, limits_change().tap("markets", json!({"BTC-USDT":{"max_lots":10_000,"max_open":200,"max_price":10_000_000_000i64,"max_value":"1000000000000","min_price":1},"ETH-USDT":{"max_lots":10_000,"max_open":200,"max_price":10_000_000_000i64,"max_value":"1000000000000","min_price":1}}))),
         ("limits_change nonce uppercase", parses::<LimitsChange>, limits_change().tap("nonce", json!("0000000000000000000000000000000A"))),
+        ("verified_run seq zero", parses::<VerifiedRunSubmission>, verified_run().tap("seq", json!(0))),
+        ("verified_run seq negative", parses::<VerifiedRunSubmission>, verified_run().tap("seq", json!(-1))),
+        ("verified_run seq fractional", parses::<VerifiedRunSubmission>, verified_run().tap("seq", json!(1.5))),
+        ("verified_run generation uppercase", parses::<VerifiedRunSubmission>, verified_run().tap("generation", json!("0000000000000000000000000000000A"))),
+        ("verified_run generation short", parses::<VerifiedRunSubmission>, verified_run().tap("generation", json!("01"))),
+        ("verified_run hash uppercase", parses::<VerifiedRunSubmission>, verified_run().tap("hash", json!("000000000000000000000000000000000000000000000000000000000000000A"))),
+        ("verified_run hash short", parses::<VerifiedRunSubmission>, verified_run().tap("hash", json!("ff"))),
+        ("verified_run time not canonical", parses::<VerifiedRunSubmission>, verified_run().tap("verified_at", json!("2026-01-01T00:00:00Z"))),
+        ("verified_run time space separator", parses::<VerifiedRunSubmission>, verified_run().tap("verified_at", json!("2026-01-01 00:00:00.000000Z"))),
+        ("verified_run time not text", parses::<VerifiedRunSubmission>, verified_run().tap("verified_at", json!(1))),
+        ("verified_run bucket empty", parses::<VerifiedRunSubmission>, verified_run().tap("bucket", json!(""))),
+        ("verified_run bucket control", parses::<VerifiedRunSubmission>, verified_run().tap("bucket", json!("a\u{0}b"))),
+        ("verified_run bucket not text", parses::<VerifiedRunSubmission>, verified_run().tap("bucket", json!(1))),
     ]
 }
 

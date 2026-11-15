@@ -359,6 +359,20 @@ mod reqwest_lite {
             headers: &[(&str, String)],
             body: Vec<u8>,
         ) -> (u16, Vec<u8>) {
+            let (status, _, body) = self
+                .send_with_headers(addr, method, target, headers, body)
+                .await;
+            (status, body)
+        }
+
+        pub async fn send_with_headers(
+            &self,
+            addr: SocketAddr,
+            method: &str,
+            target: &str,
+            headers: &[(&str, String)],
+            body: Vec<u8>,
+        ) -> (u16, axum::http::HeaderMap, Vec<u8>) {
             let mut b = hyper::Request::builder()
                 .method(method)
                 .uri(format!("http://{addr}{target}"));
@@ -368,6 +382,7 @@ mod reqwest_lite {
             let req = b.body(Full::new(Bytes::from(body))).expect("a request");
             let res = self.0.request(req).await.expect("an answer");
             let status = res.status().as_u16();
+            let headers = res.headers().clone();
             let body = res
                 .into_body()
                 .collect()
@@ -375,7 +390,7 @@ mod reqwest_lite {
                 .expect("a body")
                 .to_bytes()
                 .to_vec();
-            (status, body)
+            (status, headers, body)
         }
     }
 }
@@ -8965,6 +8980,560 @@ async fn primary_verified_run_tracks_the_acknowledged_checkpoint() {
     clock.set_health(HEALTHY);
     let (status, trusted) = get_json(custody(), "/internal/v1/verified_run").await;
     assert_eq!(status, 200, "{trusted}");
+}
+
+fn verified_run_submission(
+    bucket: &str,
+    generation: &str,
+    record: &Record,
+    verified_at: UtcMicros,
+) -> Value {
+    json!({
+        "bucket": bucket,
+        "generation": generation,
+        "seq": record.position.seq(),
+        "hash": record.hash().expect("hash").to_string(),
+        "verified_at": time_text(verified_at),
+    })
+}
+
+async fn post_submission(
+    router: axum::Router,
+    bucket: &str,
+    generation: &str,
+    record: &Record,
+    verified_at: UtcMicros,
+) -> (u16, Value) {
+    post_json(
+        router,
+        "/internal/v1/verified_run",
+        verified_run_submission(bucket, generation, record, verified_at),
+    )
+    .await
+}
+
+async fn post_is_refused_checkpoint(router: axum::Router, body: Value) -> Value {
+    let (status, answer) = post_json(router, "/internal/v1/verified_run", body).await;
+    assert_eq!(
+        (status, answer["code"].as_str(), answer["reason"].as_str()),
+        (409, Some("refused"), Some("checkpoint")),
+        "{answer}"
+    );
+    answer
+}
+
+async fn public_backup_position(s: &Server) -> (u16, Option<String>, Value) {
+    let (status, headers, body) = s
+        .http
+        .send_with_headers(s.addr, "GET", "/v1/backup-position", &[], Vec::new())
+        .await;
+    let cache = headers
+        .get(axum::http::header::CACHE_CONTROL)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    (status, cache, serde_json::from_slice(&body).expect("json"))
+}
+
+fn verifier_router(s: &Server) -> axum::Router {
+    fbx_api::internal::verifier_api(s.app.service_handle())
+}
+
+fn custody_router(s: &Server) -> axum::Router {
+    fbx_api::internal::custody_api(s.app.service_handle())
+}
+
+async fn custody_address_records(writer: &mut Writer) -> Vec<Record> {
+    writer
+        .handle(Request::OpenAccount(A), now_micros(), None)
+        .await
+        .expect("account");
+    writer
+        .request_address(A, "BTC/bitcoin-regtest")
+        .expect("ask");
+    writer
+        .address(
+            A,
+            "BTC/bitcoin-regtest",
+            "bcrt1qdepositaddressforaccountaaaaaaaaaa".to_owned(),
+            now_micros(),
+        )
+        .await
+        .expect("address");
+    archive_all(writer).await;
+    writer.records().await.expect("records")
+}
+
+async fn off_chain_checkpoints_keep_the_first_holder(
+    s: &Server,
+    clock: &Arc<ManualClock>,
+    first: &Record,
+    last: &Record,
+) {
+    let mut wrong_bucket = verified_run_submission("backup", &s.generation, last, clock.now());
+    wrong_bucket["bucket"] = json!("another-bucket");
+    post_is_refused_checkpoint(verifier_router(s), wrong_bucket).await;
+    let mut wrong_generation = verified_run_submission("backup", &s.generation, last, clock.now());
+    wrong_generation["generation"] = json!("11112222333344445555666677778888");
+    post_is_refused_checkpoint(verifier_router(s), wrong_generation).await;
+    let mut beyond_head = verified_run_submission("backup", &s.generation, last, clock.now());
+    beyond_head["seq"] = json!(
+        last.position
+            .seq()
+            .checked_add(1)
+            .expect("a sequence after the head")
+    );
+    post_is_refused_checkpoint(verifier_router(s), beyond_head).await;
+    let zero = "00".repeat(32);
+    assert_ne!(last.hash().expect("hash").to_string(), zero);
+    let mut wrong_hash = verified_run_submission("backup", &s.generation, last, clock.now());
+    wrong_hash["hash"] = json!(zero);
+    post_is_refused_checkpoint(verifier_router(s), wrong_hash).await;
+    let (status, shown) = get_json(custody_router(s), "/internal/v1/verified_run").await;
+    assert_eq!(
+        (status, shown["seq"].as_u64()),
+        (200, Some(first.position.seq())),
+        "refused checkpoints leave the holder: {shown}"
+    );
+}
+
+async fn equal_sequence_repeats_and_future_time_is_refused(
+    s: &Server,
+    clock: &Arc<ManualClock>,
+    last: &Record,
+) {
+    let (status, answer) = post_submission(
+        verifier_router(s),
+        "backup",
+        &s.generation,
+        last,
+        clock.now(),
+    )
+    .await;
+    assert_eq!(status, 200, "{answer}");
+    let (status, answer) = post_submission(
+        verifier_router(s),
+        "backup",
+        &s.generation,
+        last,
+        clock.now(),
+    )
+    .await;
+    assert_eq!(
+        status, 200,
+        "an equal sequence with the held hash repeats: {answer}"
+    );
+    let mut equal_sequence = verified_run_submission("backup", &s.generation, last, clock.now());
+    equal_sequence["hash"] = json!("00".repeat(32));
+    post_is_refused_checkpoint(verifier_router(s), equal_sequence).await;
+    let future = UtcMicros::new(
+        clock
+            .now()
+            .get()
+            .checked_add(1)
+            .expect("a time after the reading"),
+    );
+    let (status, refused) =
+        post_submission(verifier_router(s), "backup", &s.generation, last, future).await;
+    assert_eq!(
+        (status, refused["code"].as_str()),
+        (409, Some("refused")),
+        "a future verification time is an invalid checkpoint: {refused}"
+    );
+    let (status, shown) = get_json(custody_router(s), "/internal/v1/verified_run").await;
+    assert_eq!(
+        (status, shown["seq"].as_u64()),
+        (200, Some(last.position.seq())),
+        "a future time leaves the holder: {shown}"
+    );
+}
+
+async fn malformed_submissions_are_refused(
+    s: &Server,
+    clock: &Arc<ManualClock>,
+    last: &Record,
+    head: Position,
+) {
+    let malformed = [
+        {
+            let mut body = verified_run_submission("backup", &s.generation, last, clock.now());
+            body["holder"] = json!("00000000000000000000000000000001");
+            body
+        },
+        {
+            let mut body = verified_run_submission("backup", &s.generation, last, clock.now());
+            body["seq"] = json!(0);
+            body
+        },
+        {
+            let mut body = verified_run_submission("backup", &s.generation, last, clock.now());
+            body["hash"] = json!(last.hash().expect("hash").to_string().to_uppercase());
+            body
+        },
+        {
+            let mut body = verified_run_submission("backup", &s.generation, last, clock.now());
+            body["generation"] = json!("6F1C3E2A9B8D4F7E0A1B2C3D4E5F6071");
+            body
+        },
+        {
+            let mut body = verified_run_submission("backup", &s.generation, last, clock.now());
+            body["verified_at"] = json!("2026-01-01 00:00:00");
+            body
+        },
+    ];
+    for body in malformed {
+        let (status, answer) = post_json(
+            verifier_router(s),
+            "/internal/v1/verified_run",
+            body.clone(),
+        )
+        .await;
+        assert_eq!(
+            (status, answer["code"].as_str()),
+            (400, Some("malformed")),
+            "{body}: {answer}"
+        );
+    }
+    assert_eq!(
+        s.app.journal_head().await.expect("head"),
+        head,
+        "malformed and refused submissions write no record"
+    );
+}
+
+async fn verifier_fails_closed_without_the_journal_or_trusted_time(
+    s: &Server,
+    clock: &Arc<ManualClock>,
+    last: &Record,
+    head: Position,
+    pg: &Cut,
+) {
+    let (status, answer) = post_submission(
+        verifier_router(s),
+        "backup",
+        &s.generation,
+        last,
+        clock.now(),
+    )
+    .await;
+    assert_eq!(status, 200, "{answer}");
+    pg.silence();
+    let (status, unavailable) = post_submission(
+        verifier_router(s),
+        "backup",
+        &s.generation,
+        last,
+        clock.now(),
+    )
+    .await;
+    assert_eq!(
+        (status, unavailable["code"].as_str()),
+        (503, Some("unavailable")),
+        "a journal that stops answering makes the active-chain lookup unavailable: {unavailable}"
+    );
+    assert_eq!(
+        s.app.journal_head().await.expect("head"),
+        head,
+        "an unavailable lookup writes no record"
+    );
+    clock.set_health(ClockHealth {
+        synced: false,
+        ..HEALTHY
+    });
+    let (status, untrusted) = post_submission(
+        verifier_router(s),
+        "backup",
+        &s.generation,
+        last,
+        clock.now(),
+    )
+    .await;
+    assert_eq!(
+        (status, untrusted["code"].as_str()),
+        (503, Some("unavailable")),
+        "a checkpoint read on an untrusted clock is unavailable: {untrusted}"
+    );
+    clock.set_health(HEALTHY);
+    let (status, shown) = get_json(custody_router(s), "/internal/v1/verified_run").await;
+    assert_eq!(status, 200, "{shown}");
+    assert_eq!(shown["seq"], json!(last.position.seq()), "{shown}");
+}
+
+#[tokio::test]
+async fn verifier_accepts_only_checkpoints_of_the_active_chain_and_bucket() {
+    let mut p = parts().await;
+    let pg = Cut::new(host_port(&p.journal_url)).await;
+    p.api_journal_url = through(&p.journal_url, pg.addr);
+    let mut writer = custody_address_writer(&p).await;
+    let records = custody_address_records(&mut writer).await;
+    let first = records.first().expect("first record").clone();
+    let last = records.last().expect("last record").clone();
+    assert!(
+        first.position.seq() < last.position.seq(),
+        "the fixture holds two records"
+    );
+    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+    let s = Box::pin(serve_writer_with(
+        p,
+        Arc::clone(&clock),
+        AppConfig {
+            lookup_bound: fbx_budget::LOOKUP_BOUND,
+            ..config()
+        },
+        writer,
+        BackupSource::Verifier("backup".to_owned()),
+    ))
+    .await;
+    tokio::time::sleep(fbx_budget::TICK * 2).await;
+    let head = s.app.journal_head().await.expect("head");
+    let (status, answer) = post_submission(
+        verifier_router(&s),
+        "backup",
+        &s.generation,
+        &first,
+        clock.now(),
+    )
+    .await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(
+        answer,
+        json!({}),
+        "acceptance answers an empty object: {answer}"
+    );
+    let (status, answer) = post_submission(
+        verifier_router(&s),
+        "backup",
+        &s.generation,
+        &first,
+        clock.now(),
+    )
+    .await;
+    assert_eq!(status, 200, "the same checkpoint repeats: {answer}");
+    assert_eq!(
+        s.app.journal_head().await.expect("head"),
+        head,
+        "a verifier submission writes no record"
+    );
+    off_chain_checkpoints_keep_the_first_holder(&s, &clock, &first, &last).await;
+    equal_sequence_repeats_and_future_time_is_refused(&s, &clock, &last).await;
+    let (status, answer) = post_submission(
+        verifier_router(&s),
+        "backup",
+        &s.generation,
+        &last,
+        clock.now(),
+    )
+    .await;
+    assert_eq!(status, 200, "{answer}");
+    malformed_submissions_are_refused(&s, &clock, &last, head).await;
+    verifier_fails_closed_without_the_journal_or_trusted_time(&s, &clock, &last, head, &pg).await;
+}
+
+#[tokio::test]
+async fn a_refused_checkpoint_preserves_the_holder_and_recovery_drops_it() {
+    let p = parts().await;
+    let mut writer = custody_address_writer(&p).await;
+    let records = custody_address_records(&mut writer).await;
+    let record = records.last().expect("record").clone();
+    let parent = writer.acknowledged().expect("acknowledged");
+    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+    let s = Box::pin(serve_writer_with(
+        p,
+        Arc::clone(&clock),
+        config(),
+        writer,
+        BackupSource::Verifier("backup".to_owned()),
+    ))
+    .await;
+    let verifier = || verifier_router(&s);
+    let custody = || custody_router(&s);
+    let (status, answer) =
+        post_submission(verifier(), "backup", &s.generation, &record, clock.now()).await;
+    assert_eq!(status, 200, "{answer}");
+    let mut refused = verified_run_submission("backup", &s.generation, &record, clock.now());
+    refused["bucket"] = json!("another-bucket");
+    post_is_refused_checkpoint(verifier(), refused).await;
+    let (status, held) = get_json(custody(), "/internal/v1/verified_run").await;
+    assert_eq!(status, 200, "{held}");
+    assert_eq!(held["seq"], json!(record.position.seq()), "{held}");
+    assert_eq!(
+        held["hash"],
+        record.hash().expect("hash").to_string(),
+        "{held}"
+    );
+    let mut standby_parts = parts().await;
+    standby_parts.lease = Duration::from_secs(30);
+    let standby = custody_address_writer(&standby_parts).await;
+    s.app
+        .replace_writer_for_test(standby)
+        .await
+        .expect("release the old writer");
+    let (replacement, checkpoint) = recover_waiting_journal(&s, parent, true).await;
+    s.app
+        .replace_writer_for_test(replacement)
+        .await
+        .expect("install the recovered writer");
+    let (status, dropped) = get_json(custody(), "/internal/v1/verified_run").await;
+    assert_eq!(
+        (status, dropped["code"].as_str()),
+        (503, Some("backup")),
+        "recovery drops the old generation at once: {dropped}"
+    );
+    let (status, old) =
+        post_submission(verifier(), "backup", &s.generation, &record, clock.now()).await;
+    assert_eq!(
+        (status, old["code"].as_str(), old["reason"].as_str()),
+        (409, Some("refused"), Some("checkpoint")),
+        "an old generation's checkpoint is refused after recovery: {old}"
+    );
+    let (status, still) = get_json(custody(), "/internal/v1/verified_run").await;
+    assert_eq!(
+        (status, still["code"].as_str()),
+        (503, Some("backup")),
+        "a refused old checkpoint publishes nothing: {still}"
+    );
+    let recovered_generation = format!("{:032x}", checkpoint.position.generation().get());
+    let (status, answer) = post_json(
+        verifier(),
+        "/internal/v1/verified_run",
+        json!({
+            "bucket": "backup",
+            "generation": recovered_generation,
+            "seq": checkpoint.position.seq(),
+            "hash": checkpoint.hash.to_string(),
+            "verified_at": time_text(clock.now()),
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{answer}");
+    let (status, published) = get_json(custody(), "/internal/v1/verified_run").await;
+    assert_eq!(status, 200, "{published}");
+    assert_eq!(published["generation"], recovered_generation, "{published}");
+    assert_eq!(
+        published["seq"],
+        json!(checkpoint.position.seq()),
+        "{published}"
+    );
+    assert_eq!(
+        published["hash"],
+        checkpoint.hash.to_string(),
+        "{published}"
+    );
+    drop(standby_parts);
+}
+
+async fn backup_position_follows_the_freshness_bound(
+    s: &Server,
+    clock: &Arc<ManualClock>,
+    verified_at: UtcMicros,
+) {
+    let age = u64::try_from(fbx_budget::VERIFIED_RUN_MAX_AGE.as_micros()).expect("age");
+    clock.set_now(UtcMicros::new(
+        verified_at.get().checked_add(age).expect("time"),
+    ));
+    let (status, cache, bound) = public_backup_position(s).await;
+    assert_eq!(
+        (status, cache.as_deref()),
+        (200, Some("no-store")),
+        "a position exactly at the freshness bound is inside: {bound}"
+    );
+    clock.set_now(UtcMicros::new(
+        verified_at
+            .get()
+            .checked_add(age)
+            .and_then(|time| time.checked_add(1))
+            .expect("time"),
+    ));
+    let (status, cache, stale) = public_backup_position(s).await;
+    assert_eq!(
+        (status, cache.as_deref(), stale["code"].as_str()),
+        (503, Some("no-store"), Some("backup")),
+        "a stale position is no-store and closed: {stale}"
+    );
+    clock.set_now(UtcMicros::new(
+        verified_at.get().checked_sub(1).expect("time"),
+    ));
+    let (status, cache, future) = public_backup_position(s).await;
+    assert_eq!(
+        (status, cache.as_deref(), future["code"].as_str()),
+        (503, Some("no-store"), Some("backup")),
+        "a position verified after the reading is no-store and closed: {future}"
+    );
+}
+
+#[tokio::test]
+async fn backup_position_is_no_store_and_fails_closed() {
+    let p = parts().await;
+    let mut writer = custody_address_writer(&p).await;
+    let records = custody_address_records(&mut writer).await;
+    let record = records.last().expect("record").clone();
+    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+    let s = Box::pin(serve_writer_with(
+        p,
+        Arc::clone(&clock),
+        config(),
+        writer,
+        BackupSource::Verifier("backup".to_owned()),
+    ))
+    .await;
+    let verifier = || fbx_api::internal::verifier_api(s.app.service_handle());
+    let (status, cache, missing) = public_backup_position(&s).await;
+    assert_eq!(
+        (status, cache.as_deref(), missing["code"].as_str()),
+        (503, Some("no-store"), Some("backup")),
+        "no verified position is no-store and closed: {missing}"
+    );
+    let verified_at = clock.now();
+    let (status, answer) =
+        post_submission(verifier(), "backup", &s.generation, &record, verified_at).await;
+    assert_eq!(status, 200, "{answer}");
+    let (status, cache, found) = public_backup_position(&s).await;
+    assert_eq!(status, 200, "{found}");
+    assert_eq!(cache.as_deref(), Some("no-store"), "{found}");
+    assert_eq!(
+        found.as_object().map_or(0, serde_json::Map::len),
+        5,
+        "{found}"
+    );
+    assert_eq!(found["bucket"], "backup", "{found}");
+    assert_eq!(found["generation"], s.generation.as_str(), "{found}");
+    assert_eq!(found["seq"], json!(record.position.seq()), "{found}");
+    assert_eq!(
+        found["hash"],
+        record.hash().expect("hash").to_string(),
+        "{found}"
+    );
+    assert_eq!(found["verified_at"], time_text(verified_at), "{found}");
+    backup_position_follows_the_freshness_bound(&s, &clock, verified_at).await;
+    clock.set_now(verified_at);
+    clock.set_health(ClockHealth {
+        synced: false,
+        ..HEALTHY
+    });
+    let (status, cache, untrusted) = public_backup_position(&s).await;
+    assert_eq!(
+        (status, cache.as_deref(), untrusted["code"].as_str()),
+        (503, Some("no-store"), Some("backup")),
+        "an untrusted clock is no-store and closed: {untrusted}"
+    );
+    let (status, unavailable) =
+        post_submission(verifier(), "backup", &s.generation, &record, verified_at).await;
+    assert_eq!(
+        (status, unavailable["code"].as_str()),
+        (503, Some("unavailable")),
+        "a verifier write needs trusted time: {unavailable}"
+    );
+    clock.set_health(HEALTHY);
+    let (status, cache, restored) = public_backup_position(&s).await;
+    assert_eq!(
+        (status, cache.as_deref()),
+        (200, Some("no-store")),
+        "{restored}"
+    );
+    assert_eq!(
+        restored["verified_at"],
+        time_text(verified_at),
+        "{restored}"
+    );
 }
 
 fn transfer_identity(to: &str, amount: u128, txid: u8, token: Option<&str>) -> Value {

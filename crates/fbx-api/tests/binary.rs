@@ -3089,3 +3089,296 @@ async fn custody_credentials_cannot_reach_operator_writes() {
     )
     .await;
 }
+
+struct VerifierSetup {
+    settings: Vec<(String, String)>,
+    verifier: SocketAddr,
+    custody: SocketAddr,
+    operator: SocketAddr,
+    server_pem: String,
+    verifier_client: reqwest::Client,
+    custody_client: reqwest::Client,
+    operator_client: reqwest::Client,
+}
+
+fn verifier_setup(dir: &Path) -> VerifierSetup {
+    use rcgen::PublicKeyData;
+    use sha2::{Digest, Sha256};
+    let (verifier_issuer, verifier_ca) = authority();
+    let (custody_issuer, custody_ca) = authority();
+    let (operator_issuer, operator_ca) = authority();
+    let (verifier_cert, verifier_key) = client_leaf(&verifier_issuer);
+    let (custody_cert, custody_key) = client_leaf(&custody_issuer);
+    let (operator_cert, operator_key) = client_leaf(&operator_issuer);
+    let server =
+        rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).expect("a server cert");
+    let verifier_ca_path = owner_file(dir, "verifier-ca.pem", &verifier_ca);
+    let custody_ca_path = owner_file(dir, "custody-ca.pem", &custody_ca);
+    let operator_ca_path = owner_file(dir, "operator-ca.pem", &operator_ca);
+    let cert_path = owner_file(dir, "internal.pem", &server.cert.pem());
+    let key_path = owner_file(dir, "internal-key.pem", &server.signing_key.serialize_pem());
+    let verifier = free_port();
+    let custody = free_port();
+    let operator = free_port();
+    let settings = vec![
+        ("FBX_BACKUP_POSITION".to_owned(), "verifier".to_owned()),
+        ("FBX_BACKUP_BUCKET".to_owned(), "backup".to_owned()),
+        ("FBX_VERIFIER_LISTEN".to_owned(), verifier.to_string()),
+        (
+            "FBX_VERIFIER_CA".to_owned(),
+            verifier_ca_path.display().to_string(),
+        ),
+        (
+            "FBX_VERIFIER_LEAF_KEYS".to_owned(),
+            hex::encode(Sha256::digest(verifier_key.subject_public_key_info())),
+        ),
+        ("FBX_CUSTODY_LISTEN".to_owned(), custody.to_string()),
+        (
+            "FBX_CUSTODY_CA".to_owned(),
+            custody_ca_path.display().to_string(),
+        ),
+        (
+            "FBX_CUSTODY_LEAF_KEYS".to_owned(),
+            hex::encode(Sha256::digest(custody_key.subject_public_key_info())),
+        ),
+        ("FBX_OPERATOR_LISTEN".to_owned(), operator.to_string()),
+        (
+            "FBX_OPERATOR_CA".to_owned(),
+            operator_ca_path.display().to_string(),
+        ),
+        (
+            "FBX_OPERATOR_LEAF_KEYS".to_owned(),
+            hex::encode(Sha256::digest(operator_key.subject_public_key_info())),
+        ),
+        (
+            "FBX_INTERNAL_CERT".to_owned(),
+            cert_path.display().to_string(),
+        ),
+        (
+            "FBX_INTERNAL_KEY".to_owned(),
+            key_path.display().to_string(),
+        ),
+    ];
+    let server_pem = server.cert.pem();
+    let verifier_client = mutual_tls_client(
+        &server_pem,
+        &verifier_cert.pem(),
+        &verifier_key.serialize_pem(),
+    );
+    let custody_client = mutual_tls_client(
+        &server_pem,
+        &custody_cert.pem(),
+        &custody_key.serialize_pem(),
+    );
+    let operator_client = mutual_tls_client(
+        &server_pem,
+        &operator_cert.pem(),
+        &operator_key.serialize_pem(),
+    );
+    VerifierSetup {
+        settings,
+        verifier,
+        custody,
+        operator,
+        server_pem,
+        verifier_client,
+        custody_client,
+        operator_client,
+    }
+}
+
+async fn verifier_publication_writes_no_record(
+    x: &Exchange,
+    client: &reqwest::Client,
+    url: &str,
+    body: &str,
+) {
+    let before = x.records().await;
+    for _ in 0..2 {
+        let response = client
+            .post(url)
+            .header("content-type", "application/json")
+            .body(body.to_owned())
+            .send()
+            .await
+            .expect("the verifier listener serves publication");
+        assert_eq!(response.status().as_u16(), 200);
+        let answer: serde_json::Value =
+            serde_json::from_str(&response.text().await.expect("an answer")).expect("an answer");
+        assert_eq!(answer, serde_json::json!({}), "{answer}");
+    }
+    let after = x.records().await;
+    assert!(
+        after.starts_with(&before),
+        "the verifier publication appends nothing but the seals that were already due"
+    );
+    assert!(
+        after.iter().skip(before.len()).all(|record| matches!(
+            &record.body,
+            Body::Seal { .. }
+                | Body::SealSkipped { .. }
+                | Body::ClockSample { .. }
+                | Body::Snapshot { .. }
+        )),
+        "the verifier publication is not a journal write"
+    );
+}
+
+async fn only_the_verifier_listener_serves_publication(
+    setup: &VerifierSetup,
+    public: SocketAddr,
+    body: &str,
+) {
+    let url = internal_url(setup.verifier.port(), "/internal/v1/verified_run");
+    let response = setup
+        .verifier_client
+        .get(url)
+        .send()
+        .await
+        .expect("the verifier listener answers");
+    assert_eq!(
+        response.status().as_u16(),
+        405,
+        "the verifier listener serves publication only by POST"
+    );
+    let response = setup
+        .custody_client
+        .post(internal_url(
+            setup.custody.port(),
+            "/internal/v1/verified_run",
+        ))
+        .header("content-type", "application/json")
+        .body(body.to_owned())
+        .send()
+        .await
+        .expect("the custody listener answers");
+    assert_eq!(
+        response.status().as_u16(),
+        405,
+        "the custody listener's verified_run read does not publish"
+    );
+    let response = setup
+        .operator_client
+        .post(internal_url(
+            setup.operator.port(),
+            "/internal/v1/verified_run",
+        ))
+        .header("content-type", "application/json")
+        .body(body.to_owned())
+        .send()
+        .await
+        .expect("the operator listener answers");
+    assert_eq!(
+        response.status().as_u16(),
+        404,
+        "the operator listener serves only operator routes"
+    );
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("a client")
+        .post(format!("http://{public}/internal/v1/verified_run"))
+        .header("content-type", "application/json")
+        .body(body.to_owned())
+        .send()
+        .await
+        .expect("the public listener answers");
+    assert_eq!(
+        response.status().as_u16(),
+        404,
+        "the public listener is not the verifier"
+    );
+}
+
+async fn credentials_are_refused_across_the_listeners(setup: &VerifierSetup, body: &str) {
+    let url = internal_url(setup.verifier.port(), "/internal/v1/verified_run");
+    assert!(
+        reqwest::Client::builder()
+            .no_proxy()
+            .add_root_certificate(
+                reqwest::Certificate::from_pem(setup.server_pem.as_bytes()).expect("a root")
+            )
+            .build()
+            .expect("a client")
+            .post(url.clone())
+            .header("content-type", "application/json")
+            .body(body.to_owned())
+            .send()
+            .await
+            .is_err(),
+        "a client without a certificate is refused by the verifier listener"
+    );
+    for (what, client) in [
+        ("custody", &setup.custody_client),
+        ("operator", &setup.operator_client),
+    ] {
+        assert!(
+            client
+                .post(url.clone())
+                .header("content-type", "application/json")
+                .body(body.to_owned())
+                .send()
+                .await
+                .is_err(),
+            "{what} credentials are refused by the verifier listener"
+        );
+    }
+    assert!(
+        setup
+            .verifier_client
+            .post(internal_url(setup.custody.port(), "/internal/v1/lease"))
+            .header("content-type", "application/json")
+            .body(r#"{"holder":"00000000000000000000000000000001"}"#)
+            .send()
+            .await
+            .is_err(),
+        "verifier credentials are refused by the custody listener"
+    );
+    assert!(
+        setup
+            .verifier_client
+            .post(internal_url(
+                setup.operator.port(),
+                "/operator/v1/house_address"
+            ))
+            .header("content-type", "application/json")
+            .body(
+                serde_json::json!({
+                    "rail": "BTC/bitcoin-regtest",
+                    "address": "bcrt1qhouseaddressforoperatoraaaaaaaaaaaa",
+                })
+                .to_string()
+            )
+            .send()
+            .await
+            .is_err(),
+        "verifier credentials are refused by the operator listener"
+    );
+}
+
+#[tokio::test]
+async fn verifier_publication_is_not_a_journal_write_and_is_isolated() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let setup = verifier_setup(dir.path());
+    let overrides: Vec<(&str, &str)> = setup
+        .settings
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    let mut x = exchange_with(SYNCED, &overrides).await;
+    x.serving().await;
+    let records = x.wait_for("a record", |records| !records.is_empty()).await;
+    let record = records.last().expect("a record").clone();
+    let body = serde_json::json!({
+        "bucket": "backup",
+        "generation": format!("{:032x}", record.position.generation().get()),
+        "seq": record.position.seq(),
+        "hash": record.hash().expect("hash").to_string(),
+        "verified_at": "2026-01-01T00:00:00.000000Z",
+    })
+    .to_string();
+    let url = internal_url(setup.verifier.port(), "/internal/v1/verified_run");
+    verifier_publication_writes_no_record(&x, &setup.verifier_client, &url, &body).await;
+    only_the_verifier_listener_serves_publication(&setup, x.addr, &body).await;
+    credentials_are_refused_across_the_listeners(&setup, &body).await;
+}
