@@ -1,0 +1,13 @@
+{
+	admin off
+	http_port 8000
+	https_port 8443
+}
+
+http://{{ pilot_domain }} {
+	redir https://{{ pilot_domain }}{uri} 308
+}
+
+https://{{ pilot_domain }} {
+	reverse_proxy 127.0.0.1:8080
+}

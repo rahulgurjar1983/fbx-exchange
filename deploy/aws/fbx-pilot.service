@@ -1,0 +1,19 @@
+[Unit]
+Description=The fbx pilot's Compose stack
+Requires=docker.service
+After=docker.service network-online.target chrony.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/opt/fbx/deploy
+EnvironmentFile=/opt/fbx/host.env
+ExecStart=/usr/bin/docker compose -p fbx -f compose.yaml -f compose.cert.yaml -f compose.pilot.yaml up -d --no-build --remove-orphans
+ExecStop=/usr/bin/docker compose -p fbx -f compose.yaml -f compose.cert.yaml -f compose.pilot.yaml down
+TimeoutStartSec=900
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target

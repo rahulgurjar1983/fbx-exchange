@@ -1,0 +1,120 @@
+- name: The fbx pilot exchange host
+  hosts: pilot
+  become: true
+  force_handlers: true
+  vars:
+    deploy: "{{ playbook_dir }}/../.."
+    aws: "{{ playbook_dir }}/.."
+  tasks:
+    - name: The host's common ground
+      ansible.builtin.import_tasks: pilot-common.yml
+
+    - name: Caddy's directories
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: directory
+        owner: "{{ item.owner }}"
+        group: "{{ item.owner }}"
+        mode: "{{ item.mode }}"
+      loop:
+        - { path: /opt/fbx/caddy, owner: root, mode: "0755" }
+        - { path: /opt/fbx/caddy/data, owner: "65532", mode: "0700" }
+        - { path: /opt/fbx/caddy/config, owner: "65532", mode: "0700" }
+
+    - name: The script that makes the secrets
+      ansible.builtin.copy:
+        src: "{{ deploy }}/make-secrets.sh"
+        dest: /opt/fbx/deploy/make-secrets.sh
+        mode: "0755"
+
+    - name: The secrets, made on the host once
+      ansible.builtin.command:
+        cmd: /opt/fbx/deploy/make-secrets.sh /opt/fbx/state/secrets
+        creates: /opt/fbx/state/secrets/master_key
+      become_user: fbx
+      no_log: true
+
+    - name: The stack's settings
+      ansible.builtin.copy:
+        dest: /opt/fbx/host.env
+        content: |
+          FBX_SECRETS=/opt/fbx/state/secrets
+          FBX_ENVIRONMENT=production
+          FBX_UID={{ fbx_user.uid }}
+          FBX_GID={{ fbx_user.group }}
+          FBX_SEAL_INTERVAL_MS=500
+          FBX_RETENTION_DAYS=2557
+          FBX_EXCHANGE_IMAGE={{ images['fbx-exchange'] }}
+          FBX_MINIO_IMAGE={{ images['fbx-minio'] }}
+          FBX_CHRONY_IMAGE={{ images['fbx-chrony'] }}
+          FBX_FRONT_IMAGE={{ images['fbx-front'] }}
+          FBX_PRIMARY_BUCKET={{ primary_bucket }}
+          FBX_BACKUP_BUCKET={{ backup_bucket }}
+          FBX_PRIMARY_REGION={{ primary_region }}
+          FBX_BACKUP_REGION={{ backup_region }}
+          FBX_PRIMARY_ACCOUNT_ID={{ aws_account_id }}
+          FBX_BACKUP_ACCOUNT_ID={{ aws_account_id }}
+        mode: "0640"
+      notify: Restart the stack
+
+    - name: The stack's files
+      ansible.builtin.copy:
+        src: "{{ item.src }}"
+        dest: "/opt/fbx/deploy/{{ item.dest }}"
+        mode: "{{ item.mode | default('0644') }}"
+      loop:
+        - { src: "{{ deploy }}/compose.yaml", dest: compose.yaml }
+        - { src: "{{ aws }}/compose.cert.yaml", dest: compose.cert.yaml }
+        - { src: "{{ aws }}/compose.pilot.yaml", dest: compose.pilot.yaml }
+      notify: Restart the stack
+
+    - name: The pilot's site file
+      ansible.builtin.template:
+        src: "{{ aws }}/Caddyfile.pilot.j2"
+        dest: /opt/fbx/deploy/Caddyfile.pilot
+        mode: "0644"
+      notify: Restart the stack
+
+    - name: The stack's unit
+      ansible.builtin.copy:
+        src: "{{ aws }}/fbx-pilot.service"
+        dest: /etc/systemd/system/fbx-pilot.service
+        mode: "0644"
+      notify: Restart the stack
+
+    - name: Containers the pilot stack does not run
+      ansible.builtin.shell:
+        cmd: |
+          set -eu
+          removed=""
+          for service in minio storage chrony; do
+            left="$(docker ps -aq --filter label=com.docker.compose.project=fbx --filter label=com.docker.compose.service=$service)"
+            if [ -n "$left" ]; then docker rm -f $left >/dev/null; removed=removed; fi
+          done
+          if [ -n "$removed" ]; then echo removed; fi
+      register: stray
+      changed_when: "'removed' in stray.stdout"
+
+    - name: The stack runs at boot
+      ansible.builtin.systemd_service:
+        name: fbx-pilot
+        enabled: true
+        state: started
+        daemon_reload: true
+
+  handlers:
+    - name: Restart chrony
+      ansible.builtin.systemd_service:
+        name: chrony
+        state: restarted
+
+    - name: Reload ssh
+      ansible.builtin.systemd_service:
+        name: ssh
+        state: reloaded
+
+    - name: Restart the stack
+      ansible.builtin.systemd_service:
+        name: fbx-pilot
+        state: restarted
+        daemon_reload: true

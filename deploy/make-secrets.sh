@@ -37,6 +37,13 @@ FBX_JOURNAL_URL=postgres://fbx_writer:$writer@postgres:5432/journal
 FBX_KEYS_URL=postgres://fbx_keys:$keys@postgres:5432/identity
 AWS_SECRET_ACCESS_KEY=$app
 ENV
+cat > "$tmp/pilot-install.env" <<ENV
+FBX_ADMIN_URL=postgres://postgres:$pg@postgres:5432/journal
+ENV
+cat > "$tmp/pilot-exchange.env" <<ENV
+FBX_JOURNAL_URL=postgres://fbx_writer:$writer@postgres:5432/journal
+FBX_KEYS_URL=postgres://fbx_keys:$keys@postgres:5432/identity
+ENV
 printf 'POSTGRES_PASSWORD=%s\nFBX_KRATOS_PASSWORD=%s\n' "$pg" "$kratos" > "$tmp/kratos-database.env"
 cat > "$tmp/kratos.env" <<ENV
 DSN=postgres://kratos:$kratos@postgres:5432/kratos?sslmode=disable

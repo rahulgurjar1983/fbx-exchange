@@ -1,0 +1,711 @@
+data "aws_vpc" "primary" {
+  provider = aws.primary
+  default  = true
+}
+
+data "aws_vpc" "backup" {
+  provider = aws.backup
+  default  = true
+}
+
+locals {
+  primary_bucket_arn = "arn:aws:s3:::${var.primary_bucket}"
+  backup_bucket_arn  = "arn:aws:s3:::${var.backup_bucket}"
+  primary_objects    = "${local.primary_bucket_arn}/*"
+  backup_objects     = "${local.backup_bucket_arn}/*"
+
+  retention_days      = 2557
+  replication_minutes = 15
+  rule_id             = "pilot-records"
+  replication_events  = ["s3:Replication:OperationFailedReplication", "s3:Replication:OperationMissedThreshold"]
+
+  ec2_assume = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect    = "Allow"
+        Action    = "sts:AssumeRole"
+        Principal = { Service = "ec2.amazonaws.com" }
+      },
+    ]
+  })
+
+  account_assume = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect    = "Allow"
+        Action    = "sts:AssumeRole"
+        Principal = { AWS = "arn:aws:iam::${var.aws_account_id}:root" }
+      },
+    ]
+  })
+
+  replication_assume = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect    = "Allow"
+        Action    = "sts:AssumeRole"
+        Principal = { Service = "s3.amazonaws.com" }
+        Condition = {
+          StringEquals = { "aws:SourceAccount" = var.aws_account_id }
+          ArnLike      = { "aws:SourceArn" = local.primary_bucket_arn }
+        }
+      },
+    ]
+  })
+
+  writer_role_arn      = "arn:aws:iam::${var.aws_account_id}:role/fbx-pilot-writer"
+  verifier_role_arn    = "arn:aws:iam::${var.aws_account_id}:role/fbx-pilot-verifier"
+  replication_role_arn = "arn:aws:iam::${var.aws_account_id}:role/fbx-pilot-replication"
+  operator_role_arn    = "arn:aws:iam::${var.aws_account_id}:role/fbx-pilot-operator"
+
+  alerts_topic_arn = "arn:aws:sns:${var.primary_region}:${var.aws_account_id}:fbx-pilot-alerts"
+
+  writer_policy = {
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid      = "WritePrimary"
+        Effect   = "Allow"
+        Action   = ["s3:PutObject"]
+        Resource = [local.primary_objects]
+      },
+      {
+        Sid       = "RetainAtCreation"
+        Effect    = "Allow"
+        Action    = ["s3:PutObjectRetention"]
+        Resource  = [local.primary_objects]
+        Condition = { Bool = { "s3:ObjectCreationOperation" = "true" } }
+      },
+      {
+        Sid      = "ReadPrimary"
+        Effect   = "Allow"
+        Action   = ["s3:GetObject", "s3:GetObjectVersion", "s3:GetObjectRetention"]
+        Resource = [local.primary_objects]
+      },
+      {
+        Sid      = "ReadPrimaryConfiguration"
+        Effect   = "Allow"
+        Action   = ["s3:ListBucket", "s3:ListBucketVersions", "s3:GetBucketLocation", "s3:GetBucketVersioning", "s3:GetBucketObjectLockConfiguration", "s3:GetReplicationConfiguration"]
+        Resource = [local.primary_bucket_arn]
+      },
+      {
+        Sid      = "ReadBackupConfigurationForStartup"
+        Effect   = "Allow"
+        Action   = ["s3:ListBucket", "s3:GetBucketLocation", "s3:GetBucketVersioning", "s3:GetBucketObjectLockConfiguration"]
+        Resource = [local.backup_bucket_arn]
+      },
+    ]
+  }
+
+  verifier_policy = {
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid      = "ReadBothRecordsBuckets"
+        Effect   = "Allow"
+        Action   = ["s3:GetObject", "s3:GetObjectVersion", "s3:GetObjectRetention", "s3:GetObjectLegalHold", "s3:GetObjectVersionTagging"]
+        Resource = [local.primary_objects, local.backup_objects]
+      },
+      {
+        Sid      = "ReadBothBucketConfigurations"
+        Effect   = "Allow"
+        Action   = ["s3:ListBucket", "s3:ListBucketVersions", "s3:GetBucketLocation", "s3:GetBucketVersioning", "s3:GetBucketObjectLockConfiguration", "s3:GetReplicationConfiguration"]
+        Resource = [local.primary_bucket_arn, local.backup_bucket_arn]
+      },
+    ]
+  }
+
+  operator_policy = {
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid      = "ManageHolds"
+        Effect   = "Allow"
+        Action   = ["s3:PutObjectLegalHold", "s3:GetObjectLegalHold", "s3:GetObjectRetention"]
+        Resource = [local.primary_objects, local.backup_objects]
+      },
+      {
+        Sid      = "FindVersions"
+        Effect   = "Allow"
+        Action   = ["s3:GetObjectVersion", "s3:ListBucket", "s3:ListBucketVersions", "s3:GetBucketLocation", "s3:GetBucketVersioning", "s3:GetBucketObjectLockConfiguration"]
+        Resource = [local.primary_bucket_arn, local.backup_bucket_arn, local.primary_objects, local.backup_objects]
+      },
+    ]
+  }
+
+  replication_policy = {
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid    = "ReadPrimaryForReplication"
+        Effect = "Allow"
+        Action = ["s3:GetReplicationConfiguration", "s3:ListBucket", "s3:GetObjectVersionForReplication", "s3:GetObjectVersionAcl", "s3:GetObjectVersionTagging", "s3:GetObjectRetention", "s3:GetObjectLegalHold"]
+        Resource = [
+          local.primary_bucket_arn,
+          local.primary_objects,
+        ]
+      },
+      {
+        Sid      = "WriteReplicasToBackup"
+        Effect   = "Allow"
+        Action   = ["s3:ReplicateObject", "s3:ReplicateDelete", "s3:ReplicateTags"]
+        Resource = [local.backup_objects]
+      },
+    ]
+  }
+
+  primary_bucket_policy = {
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid       = "DenyInsecureTransport"
+        Effect    = "Deny"
+        Principal = "*"
+        Action    = "s3:*"
+        Resource  = [local.primary_bucket_arn, local.primary_objects]
+        Condition = { Bool = { "aws:SecureTransport" = "false" } }
+      },
+      {
+        Sid       = "DenyDeletes"
+        Effect    = "Deny"
+        Principal = "*"
+        Action    = ["s3:DeleteObject", "s3:DeleteObjectVersion"]
+        Resource  = [local.primary_objects]
+      },
+      {
+        Sid       = "RequireIfNoneMatch"
+        Effect    = "Deny"
+        Principal = "*"
+        Action    = "s3:PutObject"
+        Resource  = [local.primary_objects]
+        Condition = { StringNotEquals = { "s3:if-none-match" = "*" } }
+      },
+      {
+        Sid       = "ReplicationReads"
+        Effect    = "Allow"
+        Principal = { AWS = local.replication_role_arn }
+        Action    = ["s3:GetObjectVersionForReplication", "s3:GetObjectVersionAcl", "s3:GetObjectVersionTagging", "s3:GetObjectRetention", "s3:GetObjectLegalHold", "s3:ListBucket", "s3:GetBucketVersioning"]
+        Resource  = [local.primary_bucket_arn, local.primary_objects]
+      },
+    ]
+  }
+
+  backup_bucket_policy = {
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid       = "DenyInsecureTransport"
+        Effect    = "Deny"
+        Principal = "*"
+        Action    = "s3:*"
+        Resource  = [local.backup_bucket_arn, local.backup_objects]
+        Condition = { Bool = { "aws:SecureTransport" = "false" } }
+      },
+      {
+        Sid       = "DenyDeletes"
+        Effect    = "Deny"
+        Principal = "*"
+        Action    = ["s3:DeleteObject", "s3:DeleteObjectVersion"]
+        Resource  = [local.backup_objects]
+      },
+      {
+        Sid       = "OnlyReplicasWrite"
+        Effect    = "Deny"
+        Principal = "*"
+        Action    = ["s3:PutObject", "s3:PutObjectRetention", "s3:PutObjectTagging", "s3:PutObjectAcl"]
+        Resource  = [local.backup_objects]
+        Condition = { ArnNotEquals = { "aws:PrincipalArn" = local.replication_role_arn } }
+      },
+      {
+        Sid       = "ReplicationWrites"
+        Effect    = "Allow"
+        Principal = { AWS = local.replication_role_arn }
+        Action    = ["s3:ReplicateObject", "s3:ReplicateDelete", "s3:ReplicateTags"]
+        Resource  = [local.backup_objects]
+      },
+    ]
+  }
+
+  alerts_topic_policy = {
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid       = "CloudWatchAlarms"
+        Effect    = "Allow"
+        Principal = { Service = "cloudwatch.amazonaws.com" }
+        Action    = "sns:Publish"
+        Resource  = local.alerts_topic_arn
+        Condition = { StringEquals = { "aws:SourceAccount" = var.aws_account_id } }
+      },
+      {
+        Sid       = "ReplicationEvents"
+        Effect    = "Allow"
+        Principal = { Service = "s3.amazonaws.com" }
+        Action    = "sns:Publish"
+        Resource  = local.alerts_topic_arn
+        Condition = {
+          StringEquals = { "aws:SourceAccount" = var.aws_account_id }
+          ArnLike      = { "aws:SourceArn" = local.primary_bucket_arn }
+        }
+      },
+    ]
+  }
+}
+
+resource "aws_s3_bucket" "primary" {
+  provider            = aws.primary
+  bucket              = var.primary_bucket
+  object_lock_enabled = true
+  tags = {
+    Name = var.primary_bucket
+  }
+}
+
+resource "aws_s3_bucket" "backup" {
+  provider            = aws.backup
+  bucket              = var.backup_bucket
+  object_lock_enabled = true
+  tags = {
+    Name = var.backup_bucket
+  }
+}
+
+resource "aws_s3_bucket_versioning" "primary" {
+  provider = aws.primary
+  bucket   = aws_s3_bucket.primary.id
+  versioning_configuration {
+    status = "Enabled"
+  }
+}
+
+resource "aws_s3_bucket_versioning" "backup" {
+  provider = aws.backup
+  bucket   = aws_s3_bucket.backup.id
+  versioning_configuration {
+    status = "Enabled"
+  }
+}
+
+resource "aws_s3_bucket_object_lock_configuration" "primary" {
+  provider = aws.primary
+  bucket   = aws_s3_bucket.primary.id
+  rule {
+    default_retention {
+      mode = "COMPLIANCE"
+      days = local.retention_days
+    }
+  }
+  depends_on = [aws_s3_bucket_versioning.primary]
+}
+
+resource "aws_s3_bucket_object_lock_configuration" "backup" {
+  provider = aws.backup
+  bucket   = aws_s3_bucket.backup.id
+  rule {
+    default_retention {
+      mode = "COMPLIANCE"
+      days = local.retention_days
+    }
+  }
+  depends_on = [aws_s3_bucket_versioning.backup]
+}
+
+resource "aws_s3_bucket_public_access_block" "primary" {
+  provider                = aws.primary
+  bucket                  = aws_s3_bucket.primary.id
+  block_public_acls       = true
+  block_public_policy     = true
+  ignore_public_acls      = true
+  restrict_public_buckets = true
+}
+
+resource "aws_s3_bucket_public_access_block" "backup" {
+  provider                = aws.backup
+  bucket                  = aws_s3_bucket.backup.id
+  block_public_acls       = true
+  block_public_policy     = true
+  ignore_public_acls      = true
+  restrict_public_buckets = true
+}
+
+resource "aws_s3_bucket_ownership_controls" "primary" {
+  provider = aws.primary
+  bucket   = aws_s3_bucket.primary.id
+  rule {
+    object_ownership = "BucketOwnerEnforced"
+  }
+}
+
+resource "aws_s3_bucket_ownership_controls" "backup" {
+  provider = aws.backup
+  bucket   = aws_s3_bucket.backup.id
+  rule {
+    object_ownership = "BucketOwnerEnforced"
+  }
+}
+
+resource "aws_s3_bucket_server_side_encryption_configuration" "primary" {
+  provider = aws.primary
+  bucket   = aws_s3_bucket.primary.id
+  rule {
+    apply_server_side_encryption_by_default {
+      sse_algorithm = "AES256"
+    }
+    bucket_key_enabled = true
+  }
+}
+
+resource "aws_s3_bucket_server_side_encryption_configuration" "backup" {
+  provider = aws.backup
+  bucket   = aws_s3_bucket.backup.id
+  rule {
+    apply_server_side_encryption_by_default {
+      sse_algorithm = "AES256"
+    }
+    bucket_key_enabled = true
+  }
+}
+
+resource "aws_iam_role" "writer" {
+  provider           = aws.primary
+  name               = "fbx-pilot-writer"
+  assume_role_policy = local.ec2_assume
+  tags = {
+    Name = "fbx-pilot-writer"
+  }
+}
+
+resource "aws_iam_role" "verifier" {
+  provider           = aws.primary
+  name               = "fbx-pilot-verifier"
+  assume_role_policy = local.ec2_assume
+  tags = {
+    Name = "fbx-pilot-verifier"
+  }
+}
+
+resource "aws_iam_role" "replication" {
+  provider           = aws.primary
+  name               = "fbx-pilot-replication"
+  assume_role_policy = local.replication_assume
+  tags = {
+    Name = "fbx-pilot-replication"
+  }
+}
+
+resource "aws_iam_role" "operator" {
+  provider           = aws.primary
+  name               = "fbx-pilot-operator"
+  assume_role_policy = local.account_assume
+  tags = {
+    Name = "fbx-pilot-operator"
+  }
+}
+
+resource "aws_iam_role_policy" "writer" {
+  provider = aws.primary
+  name     = "fbx-pilot-writer-primary"
+  role     = aws_iam_role.writer.name
+  policy   = jsonencode(local.writer_policy)
+}
+
+resource "aws_iam_role_policy" "verifier" {
+  provider = aws.primary
+  name     = "fbx-pilot-verifier-records"
+  role     = aws_iam_role.verifier.name
+  policy   = jsonencode(local.verifier_policy)
+}
+
+resource "aws_iam_role_policy" "replication" {
+  provider = aws.primary
+  name     = "fbx-pilot-replication-records"
+  role     = aws_iam_role.replication.name
+  policy   = jsonencode(local.replication_policy)
+}
+
+resource "aws_iam_role_policy" "operator" {
+  provider = aws.primary
+  name     = "fbx-pilot-operator-holds"
+  role     = aws_iam_role.operator.name
+  policy   = jsonencode(local.operator_policy)
+}
+
+resource "aws_iam_instance_profile" "writer" {
+  provider = aws.primary
+  name     = "fbx-pilot-writer"
+  role     = aws_iam_role.writer.name
+}
+
+resource "aws_iam_instance_profile" "verifier" {
+  provider = aws.primary
+  name     = "fbx-pilot-verifier"
+  role     = aws_iam_role.verifier.name
+}
+
+resource "aws_iam_role_policy_attachment" "writer_ecr" {
+  provider   = aws.primary
+  role       = aws_iam_role.writer.name
+  policy_arn = "arn:aws:iam::aws:policy/AmazonEC2ContainerRegistryReadOnly"
+}
+
+resource "aws_iam_role_policy_attachment" "verifier_ecr" {
+  provider   = aws.primary
+  role       = aws_iam_role.verifier.name
+  policy_arn = "arn:aws:iam::aws:policy/AmazonEC2ContainerRegistryReadOnly"
+}
+
+resource "aws_s3_bucket_policy" "primary" {
+  provider = aws.primary
+  bucket   = aws_s3_bucket.primary.id
+  policy   = jsonencode(local.primary_bucket_policy)
+}
+
+resource "aws_s3_bucket_policy" "backup" {
+  provider = aws.backup
+  bucket   = aws_s3_bucket.backup.id
+  policy   = jsonencode(local.backup_bucket_policy)
+}
+
+resource "aws_s3_bucket_replication_configuration" "primary" {
+  provider = aws.primary
+  bucket   = aws_s3_bucket.primary.id
+  role     = local.replication_role_arn
+  rule {
+    id     = local.rule_id
+    status = "Enabled"
+    filter {
+      prefix = ""
+    }
+    delete_marker_replication {
+      status = "Enabled"
+    }
+    destination {
+      bucket        = local.backup_bucket_arn
+      storage_class = "STANDARD"
+      replication_time {
+        status = "Enabled"
+        time {
+          minutes = local.replication_minutes
+        }
+      }
+      metrics {
+        status = "Enabled"
+        event_threshold {
+          minutes = local.replication_minutes
+        }
+      }
+    }
+  }
+  depends_on = [
+    aws_s3_bucket_versioning.primary,
+    aws_s3_bucket_versioning.backup,
+    aws_s3_bucket_object_lock_configuration.backup,
+    aws_s3_bucket_policy.primary,
+    aws_s3_bucket_policy.backup,
+    aws_iam_role_policy.replication,
+  ]
+}
+
+resource "aws_sns_topic" "alerts" {
+  provider = aws.primary
+  name     = "fbx-pilot-alerts"
+}
+
+resource "aws_sns_topic_policy" "alerts" {
+  provider = aws.primary
+  arn      = aws_sns_topic.alerts.arn
+  policy   = jsonencode(local.alerts_topic_policy)
+}
+
+resource "aws_s3_bucket_notification" "replication" {
+  provider = aws.primary
+  bucket   = aws_s3_bucket.primary.bucket
+  topic {
+    topic_arn = local.alerts_topic_arn
+    events    = local.replication_events
+  }
+  depends_on = [aws_sns_topic_policy.alerts]
+}
+
+resource "aws_cloudwatch_metric_alarm" "replication_failure" {
+  provider          = aws.primary
+  alarm_name        = "fbx-pilot-replication-failure"
+  alarm_description = "S3 replication failed a copy to the backup bucket"
+  namespace         = "AWS/S3"
+  metric_name       = "OperationsFailedReplication"
+  dimensions = {
+    SourceBucket      = var.primary_bucket
+    DestinationBucket = var.backup_bucket
+    RuleId            = local.rule_id
+  }
+  statistic           = "Sum"
+  period              = 300
+  evaluation_periods  = 1
+  threshold           = 1
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  treat_missing_data  = "breaching"
+  alarm_actions       = [local.alerts_topic_arn]
+  ok_actions          = [local.alerts_topic_arn]
+  depends_on          = [aws_sns_topic_policy.alerts]
+}
+
+resource "aws_cloudwatch_metric_alarm" "replication_latency" {
+  provider          = aws.primary
+  alarm_name        = "fbx-pilot-replication-latency"
+  alarm_description = "S3 replication is behind the Replication Time Control threshold"
+  namespace         = "AWS/S3"
+  metric_name       = "ReplicationLatency"
+  dimensions = {
+    SourceBucket      = var.primary_bucket
+    DestinationBucket = var.backup_bucket
+    RuleId            = local.rule_id
+  }
+  statistic           = "Maximum"
+  period              = 300
+  evaluation_periods  = 1
+  threshold           = 900
+  comparison_operator = "GreaterThanThreshold"
+  treat_missing_data  = "breaching"
+  alarm_actions       = [local.alerts_topic_arn]
+  ok_actions          = [local.alerts_topic_arn]
+  depends_on          = [aws_sns_topic_policy.alerts]
+}
+
+resource "aws_security_group" "exchange" {
+  provider    = aws.primary
+  name        = "fbx-pilot-exchange"
+  description = "fbx pilot exchange: HTTPS and the ACME challenge to all, SSH from the operator"
+  vpc_id      = data.aws_vpc.primary.id
+}
+
+resource "aws_vpc_security_group_ingress_rule" "exchange_http" {
+  provider          = aws.primary
+  security_group_id = aws_security_group.exchange.id
+  ip_protocol       = "tcp"
+  from_port         = 80
+  to_port           = 80
+  cidr_ipv4         = "0.0.0.0/0"
+}
+
+resource "aws_vpc_security_group_ingress_rule" "exchange_https" {
+  provider          = aws.primary
+  security_group_id = aws_security_group.exchange.id
+  ip_protocol       = "tcp"
+  from_port         = 443
+  to_port           = 443
+  cidr_ipv4         = "0.0.0.0/0"
+}
+
+resource "aws_vpc_security_group_ingress_rule" "exchange_ssh" {
+  provider          = aws.primary
+  security_group_id = aws_security_group.exchange.id
+  ip_protocol       = "tcp"
+  from_port         = 22
+  to_port           = 22
+  cidr_ipv4         = var.operator_cidr
+}
+
+resource "aws_vpc_security_group_egress_rule" "exchange_all" {
+  provider          = aws.primary
+  security_group_id = aws_security_group.exchange.id
+  ip_protocol       = "-1"
+  cidr_ipv4         = "0.0.0.0/0"
+}
+
+resource "aws_security_group" "verifier" {
+  provider    = aws.backup
+  name        = "fbx-pilot-verifier"
+  description = "fbx pilot verifier: SSH from the operator alone"
+  vpc_id      = data.aws_vpc.backup.id
+}
+
+resource "aws_vpc_security_group_ingress_rule" "verifier_ssh" {
+  provider          = aws.backup
+  security_group_id = aws_security_group.verifier.id
+  ip_protocol       = "tcp"
+  from_port         = 22
+  to_port           = 22
+  cidr_ipv4         = var.operator_cidr
+}
+
+resource "aws_vpc_security_group_egress_rule" "verifier_all" {
+  provider          = aws.backup
+  security_group_id = aws_security_group.verifier.id
+  ip_protocol       = "-1"
+  cidr_ipv4         = "0.0.0.0/0"
+}
+
+resource "aws_key_pair" "exchange" {
+  provider   = aws.primary
+  key_name   = "fbx-pilot-exchange-operator"
+  public_key = var.ssh_public_key
+}
+
+resource "aws_key_pair" "verifier" {
+  provider   = aws.backup
+  key_name   = "fbx-pilot-verifier-operator"
+  public_key = var.ssh_public_key
+}
+
+resource "aws_instance" "exchange" {
+  provider               = aws.primary
+  ami                    = var.exchange_ami
+  instance_type          = var.exchange_instance_type
+  key_name               = aws_key_pair.exchange.key_name
+  vpc_security_group_ids = [aws_security_group.exchange.id]
+  iam_instance_profile   = aws_iam_instance_profile.writer.name
+
+  metadata_options {
+    http_tokens                 = "required"
+    http_put_response_hop_limit = 2
+  }
+
+  root_block_device {
+    volume_type = "gp3"
+    volume_size = 20
+    encrypted   = true
+  }
+
+  tags = {
+    Name = "fbx-pilot-exchange"
+  }
+}
+
+resource "aws_instance" "verifier" {
+  provider               = aws.backup
+  ami                    = var.verifier_ami
+  instance_type          = var.verifier_instance_type
+  key_name               = aws_key_pair.verifier.key_name
+  vpc_security_group_ids = [aws_security_group.verifier.id]
+  iam_instance_profile   = aws_iam_instance_profile.verifier.name
+
+  metadata_options {
+    http_tokens                 = "required"
+    http_put_response_hop_limit = 2
+  }
+
+  root_block_device {
+    volume_type = "gp3"
+    volume_size = 20
+    encrypted   = true
+  }
+
+  tags = {
+    Name = "fbx-pilot-verifier"
+  }
+}
+
+resource "aws_eip" "exchange" {
+  provider = aws.primary
+  domain   = "vpc"
+  instance = aws_instance.exchange.id
+}
+
+resource "aws_eip" "verifier" {
+  provider = aws.backup
+  domain   = "vpc"
+  instance = aws_instance.verifier.id
+}

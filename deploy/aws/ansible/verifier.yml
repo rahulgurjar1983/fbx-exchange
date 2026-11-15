@@ -1,0 +1,29 @@
+- name: The fbx pilot verifier host
+  hosts: verifier
+  become: true
+  force_handlers: true
+  vars:
+    deploy: "{{ playbook_dir }}/../.."
+    aws: "{{ playbook_dir }}/.."
+  tasks:
+    - name: The host's common ground
+      ansible.builtin.import_tasks: pilot-common.yml
+
+    - name: The verifier's state directory
+      ansible.builtin.file:
+        path: /opt/fbx/state/verifier
+        state: directory
+        owner: fbx
+        group: fbx
+        mode: "0700"
+
+  handlers:
+    - name: Restart chrony
+      ansible.builtin.systemd_service:
+        name: chrony
+        state: restarted
+
+    - name: Reload ssh
+      ansible.builtin.systemd_service:
+        name: ssh
+        state: reloaded
