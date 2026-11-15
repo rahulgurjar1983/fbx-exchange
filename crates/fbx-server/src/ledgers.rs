@@ -217,24 +217,41 @@ struct Resolution {
     ended: Option<Position>,
 }
 
+fn resolution_overlaps(w: &Withdrawal, auth: &Authorization, live: bool) -> bool {
+    w.resolutions.iter().any(|r| {
+        !r.paid
+            && (r.ended.is_none() == live)
+            && w.authorized
+                .get(&r.attempt)
+                .is_some_and(|spent| resources_overlap(&spent.input, &auth.input))
+    })
+}
+
 fn live_authorization(w: &Withdrawal, number: u64) -> bool {
     let Some(auth) = w.authorized.get(&number) else {
         return false;
     };
-    if matches!(
-        w.state,
-        State::Completed | State::Failed | State::Cancelled(_)
-    ) {
+    if matches!(w.state, State::Cancelled(_)) {
         return false;
     }
-    network(&w.rail) == "bitcoin"
-        || !w.resolutions.iter().any(|r| {
-            !r.paid
-                && r.ended.is_none()
-                && w.authorized
-                    .get(&r.attempt)
-                    .is_some_and(|spent| resources_overlap(&spent.input, &auth.input))
-        })
+    if network(&w.rail) == "bitcoin" {
+        return !matches!(w.state, State::Completed | State::Failed);
+    }
+    if resolution_overlaps(w, auth, true) {
+        return false;
+    }
+    if matches!(w.state, State::Completed | State::Failed) {
+        return resolution_overlaps(w, auth, false);
+    }
+    true
+}
+
+fn reserved_authorization(w: &Withdrawal, number: u64) -> bool {
+    let Some(auth) = w.authorized.get(&number) else {
+        return false;
+    };
+    live_authorization(w, number)
+        || (network(&w.rail) != "bitcoin" && resolution_overlaps(w, auth, true))
 }
 
 /// A journaled failure: live until its reversal.
@@ -1380,17 +1397,13 @@ impl Ledgers {
     ) -> bool {
         self.withdrawals.iter().any(|(other_id, other)| {
             *other_id != id
-                && !matches!(
-                    other.state,
-                    State::Completed | State::Failed | State::Cancelled(_)
-                )
                 && if bitcoin {
                     other.rail == w.rail
                 } else {
                     network(&other.rail) == network(&w.rail)
                 }
                 && other.authorized.iter().any(|(n, old)| {
-                    live_authorization(other, *n) && resources_overlap(input, &old.input)
+                    reserved_authorization(other, *n) && resources_overlap(input, &old.input)
                 })
         })
     }
@@ -2338,9 +2351,53 @@ impl Ledgers {
         Ok(Step::New(w.account))
     }
 
-    /// Checks a mainnet `withdrawal_prepared`'s current fence, newest authorization and signed
-    /// terms (section 4, "Preparation"). Changes nothing.
-    pub(crate) fn prepare_event_check(&self, event: &CustodyEvent) -> Result<(), WriterError> {
+    /// Checks that a mainnet repeat of a journaled (id, attempt) preparation carries the first
+    /// record's terms (section 4, "Preparation"); a repeat with different terms is refused.
+    /// Changes nothing.
+    pub(crate) fn prepare_repeat_check(&self, event: &CustodyEvent) -> Result<(), WriterError> {
+        if !self.is_mainnet() {
+            return Ok(());
+        }
+        let (base, _) = mainnet_preparation(event)?;
+        let CustodyEvent::WithdrawalPrepared {
+            id,
+            attempt,
+            kind,
+            change,
+            expiry,
+            network_fee,
+            tx,
+            txid,
+        } = base
+        else {
+            return Err(WriterError::refused("not a preparation"));
+        };
+        let w = self.withdrawal(*id)?;
+        let first = w
+            .attempts
+            .get(attempt)
+            .ok_or_else(|| WriterError::refused("no such preparation"))?;
+        if first.kind != *kind
+            || first.tx != *tx
+            || first.txid != *txid
+            || first.change != *change
+            || first.network_fee != *network_fee
+            || first.expiry != *expiry
+        {
+            return Err(WriterError::refused(
+                "a repeat preparation with different terms",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Checks a mainnet `withdrawal_prepared`'s current fence, newest authorization, destination
+    /// inventory and signed terms (section 4, "Preparation"). Changes nothing.
+    pub(crate) fn prepare_event_check(
+        &self,
+        event: &CustodyEvent,
+        time: UtcMicros,
+    ) -> Result<(), WriterError> {
         if !self.is_mainnet() {
             return Ok(());
         }
@@ -2372,6 +2429,11 @@ impl Ledgers {
         };
         if auth.kind != kind_name {
             return Err(WriterError::refused("authorization kind differs"));
+        }
+        if *kind != AttemptKind::Cancel && !self.active_wallet(&w.rail, &w.to, time) {
+            return Err(WriterError::refused(
+                "preparation destination is not an active owner wallet",
+            ));
         }
         if network(&w.rail) == "bitcoin" {
             self.bitcoin_terms(w, auth, *kind, *change, tx, txid)

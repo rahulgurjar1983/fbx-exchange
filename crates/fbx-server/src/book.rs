@@ -1104,10 +1104,13 @@ impl Book {
             return Err(WriterError::refused("not a withdrawal_prepared"));
         };
         let account = match self.custody()?.prepare_check(*id, *attempt, *kind)? {
-            Step::Repeat(first) => return Ok(first),
+            Step::Repeat(first) => {
+                self.custody()?.prepare_repeat_check(event)?;
+                return Ok(first);
+            }
             Step::New(account) => account,
         };
-        self.custody()?.prepare_event_check(event)?;
+        self.custody()?.prepare_event_check(event, tx.time)?;
         let position = tx
             .push(Some(account), Body::Custody(event.clone()))
             .map_err(WriterError::refused)?;

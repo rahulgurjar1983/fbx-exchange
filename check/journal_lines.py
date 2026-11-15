@@ -1147,6 +1147,7 @@ class Replay:
             houses = {a for r, a, _ in self.house_addresses if r == w.rail}
             problems = ["no authorization"] if terms is None else (["its kind is not its authorization's"] if terms["kind"] != body["kind"] else terms_problems(w.rail, body["tx"], terms, body["change"], houses))
             checks[f"a withdrawal_prepared's signed bytes carry exactly its authorization's terms (spec 1m section 2) ({'; '.join(problems) or 'ok'})"] = not problems
+            checks["a mainnet withdrawal_prepared's destination is an active owner wallet at its time, except a cancel (spec 1m section 5)"] = body["kind"] == "cancel" or self.active_wallet(w.rail, w.to)
             parsed = parsed_tx(w.rail, body["tx"])
             checks["a mainnet withdrawal_prepared's txid is computed from its tx: Bitcoin's double SHA-256 without witnesses, Ethereum's Keccak-256 (spec 1m section 2)"] = parsed is None or parsed["txid"] == body["txid"]
             if network_of(w.rail) == "ethereum":
@@ -1506,6 +1507,22 @@ class Replay:
         spent = {canonical(w.authorized[r["attempt"]]["inputs_or_nonce"]) for r in w.resolutions if r["live"] and r["outcome"] == "not_paid" and r["attempt"] in w.authorized}
         return {n for n, t in w.authorized.items() if canonical(t["inputs_or_nonce"]) not in spent}
 
+    def not_paid_inputs(self, w, live):
+        return {canonical(w.authorized[r["attempt"]]["inputs_or_nonce"]) for r in w.resolutions if r["outcome"] == "not_paid" and r["live"] == live and r["attempt"] in w.authorized}
+
+    def reserved_attempts(self, w):
+        if w.state == "cancelled":
+            return set()
+        if network_of(w.rail) == "bitcoin":
+            return set() if w.state in ("completed", "failed") else set(w.authorized)
+        dead = self.not_paid_inputs(w, True)
+        if w.state in ("completed", "failed"):
+            revived = self.not_paid_inputs(w, False)
+            live = {n for n, t in w.authorized.items() if canonical(t["inputs_or_nonce"]) in revived and canonical(t["inputs_or_nonce"]) not in dead}
+        else:
+            live = {n for n, t in w.authorized.items() if canonical(t["inputs_or_nonce"]) not in dead}
+        return live | {n for n, t in w.authorized.items() if canonical(t["inputs_or_nonce"]) in dead}
+
     def on_attempt_authorized(self, checks, record, body, account, gen):
         self.key(checks, "attempt_authorized", (body["id"], body["attempt"]))
         w = self.withdrawal(checks, body, account)
@@ -1544,12 +1561,12 @@ class Replay:
             taken = set()
             for other in self.withdrawals.values():
                 same_scope = other.rail == w.rail if bitcoin else network_of(other.rail) == network_of(w.rail)
-                if other is w or not same_scope or other.state in ("completed", "failed", "cancelled"):
+                if other is w or not same_scope:
                     continue
-                for n in self.live_attempts(other):
+                for n in self.reserved_attempts(other):
                     held = other.authorized[n]["inputs_or_nonce"]
                     taken |= {canonical(o) for o in held} if isinstance(held, list) else {canonical(held)}
-            checks["an authorized attempt reserves no outpoint or nonce that a live attempt of another unended withdrawal on the network from the same sender holds (spec 1m section 4, nonces)"] = not (mine & taken)
+            checks["an authorized attempt reserves no outpoint or nonce that a live or reserved attempt of another withdrawal on the network from the same sender holds (spec 1m section 4, nonces)"] = not (mine & taken)
         w.authorized[attempt] = body
 
     def on_attempt_resolved(self, checks, record, body, account, gen):
