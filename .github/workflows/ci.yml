@@ -41,6 +41,8 @@ jobs:
       PYTHON_VERSION: 3.14.9
       GO_VERSION: 1.24.13
       GO_SHA256: 1fc94b57134d51669c72173ad5d49fd62afb0f1db9bf3f798fd98ee423f8d730
+      TERRAFORM_VERSION: 1.9.8
+      TERRAFORM_SHA256: 186e0145f5e5f2eb97cbd785bc78f21bae4ef15119349f6ad4fa535b83b10df8
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
@@ -120,6 +122,8 @@ jobs:
         run: cargo deny check
       - name: the README is current and the model covers the repo (fbx-common spec 2)
         run: python3 check/repodocs.py check
+      - name: the pilot's AWS records deployment, offline (spec 1n slice 6c)
+        run: check/pilot_deploy.sh
       - name: two checkouts' test environments run side by side
         run: check/test_env_parallel.sh
       - name: spec checks
