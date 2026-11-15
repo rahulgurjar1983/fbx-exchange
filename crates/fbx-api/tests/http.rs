@@ -2834,12 +2834,7 @@ async fn an_account_already_journaled_is_not_used_before_its_record_is_in_the_bu
     s.parts.cut.cut();
     let opener = Arc::clone(&s);
     let opening = tokio::spawn(async move { opener.app.open_account(account).await });
-    for _ in 0..500 {
-        if s.opened(&want).await == 1 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    let _ = opening.await.expect("opening task completes");
     assert_eq!(
         s.opened(&want).await,
         1,
@@ -2868,7 +2863,6 @@ async fn an_account_already_journaled_is_not_used_before_its_record_is_in_the_bu
         "account_exists must wait for the record to reach the bucket: {v}"
     );
     assert_eq!(row_state(&s, IDENTITY_Y).await.as_deref(), Some("opening"));
-    let _ = opening.await;
     s.parts.cut.mend();
     let v = until_session(&s, "ory_kratos_session=j").await;
     assert_eq!(v["account"].as_str(), Some(want.as_str()));
@@ -5836,19 +5830,34 @@ async fn deposit_address_refuses_unknown_and_gas_rails() {
 }
 
 async fn custody_address_writer(p: &Parts) -> Writer {
+    custody_writer_with_extra_rails(p, false).await
+}
+
+async fn custody_writer_with_extra_rails(p: &Parts, extra: bool) -> Writer {
     let db = JournalDb::connect(&p.journal_url, "http", p.lease)
         .await
         .expect("lease");
     let keys = operator_keys().map(|k| OperatorKey::from_bytes(k.verifying_key().to_bytes()));
-    let custody = Custody::new(
-        vec![fbx_journal::Rail {
-            id: "BTC/bitcoin-regtest".to_owned(),
-            minimum: 10_000,
+    let mut rails = vec![fbx_journal::Rail {
+        id: "BTC/bitcoin-regtest".to_owned(),
+        minimum: 10_000,
+        token: None,
+    }];
+    if extra {
+        rails.push(fbx_journal::Rail {
+            id: "ETH/ethereum-anvil".to_owned(),
+            minimum: 0,
             token: None,
-        }],
-        keys,
-    )
-    .expect("custody terms");
+        });
+        rails.extend(
+            ["USDT/ethereum-anvil", "USDT/tron-nile"].map(|id| fbx_journal::Rail {
+                id: id.to_owned(),
+                minimum: 1_000_000,
+                token: Some("0x5FbDB2315678afecb367f032d93F642f64180aa3".to_owned()),
+            }),
+        );
+    }
+    let custody = Custody::new(rails, keys).expect("custody terms");
     let mut writer = Writer::start_format_2(
         db,
         p.store.clone(),
@@ -6915,8 +6924,65 @@ async fn primary_waiting_address_with_an_unarchived_same_journal_recovery_is_pen
 }
 
 async fn funded_withdrawal_server() -> Server {
+    funded_withdrawal_fixture(
+        false,
+        false,
+        false,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+    )
+    .await
+    .0
+}
+
+async fn reconcile_withdrawal(writer: &mut Writer, rail: &str, shortage: bool) {
+    let cut = writer.cut(fbx_journal::Asset::Btc).expect("cut");
+    let owed = if shortage {
+        cut.owed.checked_sub(1).expect("shortage")
+    } else {
+        cut.owed
+    };
+    let holdings = u128::try_from(owed).expect("holdings");
+    writer
+        .reconcile(
+            fbx_journal::Asset::Btc,
+            cut.at,
+            fbx_server::ChainReading {
+                heights: vec![fbx_journal::RailHeight {
+                    rail: rail.to_owned(),
+                    block: fbx_journal::Block {
+                        hash: [4; 32],
+                        height: 2,
+                    },
+                }],
+                holdings,
+                final_unjournaled_in: Vec::new(),
+                final_unjournaled_out: Vec::new(),
+                foreign: Vec::new(),
+            },
+            now_micros(),
+        )
+        .await
+        .expect("reconcile shortage");
+}
+
+async fn funded_withdrawal_server_with_freeze(
+    frozen: bool,
+    paused: bool,
+) -> (Server, Option<u64>, Arc<ManualClock>) {
+    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+    let (server, first) =
+        funded_withdrawal_fixture(frozen, paused, false, Arc::clone(&clock)).await;
+    (server, first, clock)
+}
+
+async fn funded_withdrawal_fixture<C: Clock + Send + Sync + 'static>(
+    frozen: bool,
+    paused: bool,
+    clear_shortage: bool,
+    clock: Arc<C>,
+) -> (Server, Option<u64>) {
     let p = parts().await;
-    let mut writer = custody_address_writer(&p).await;
+    let mut writer = custody_writer_with_extra_rails(&p, true).await;
     let rail = "BTC/bitcoin-regtest";
     let address = "bcrt1qdepositaddressforaccountaaaaaaaaaa";
     writer.request_address(A, rail).expect("ask");
@@ -6924,17 +6990,18 @@ async fn funded_withdrawal_server() -> Server {
         .address(A, rail, address.to_owned(), now_micros())
         .await
         .expect("address");
+    let identity = fbx_journal::Identity {
+        amount: 100_000_000_u128.into(),
+        k: 0,
+        network: "bitcoin-regtest".to_owned(),
+        to: address.to_owned(),
+        token: None,
+        txid: [1; 32],
+    };
     writer
         .credit(
             rail,
-            fbx_journal::Identity {
-                amount: 100_000_000_u128.into(),
-                k: 0,
-                network: "bitcoin-regtest".to_owned(),
-                to: address.to_owned(),
-                token: None,
-                txid: [1; 32],
-            },
+            identity.clone(),
             fbx_journal::Block {
                 hash: [2; 32],
                 height: 1,
@@ -6943,18 +7010,280 @@ async fn funded_withdrawal_server() -> Server {
         )
         .await
         .expect("credit");
+    let first = if frozen || paused {
+        let first = writer
+            .request_withdrawal(
+                A,
+                rail,
+                "bcrt1qqypqxpq9qcrsszg2pvxq6rs0zqg3yyc5phstwt".to_owned(),
+                100_000,
+                1,
+                now_micros(),
+            )
+            .await
+            .expect("first withdrawal");
+        if frozen {
+            writer
+                .removed(identity, 1, now_micros())
+                .await
+                .expect("remove credit into debt");
+        }
+        Some(first.seq())
+    } else {
+        None
+    };
+    if paused && frozen {
+        let second = fbx_journal::Identity {
+            amount: 50_000_u128.into(),
+            k: 0,
+            network: "bitcoin-regtest".to_owned(),
+            to: address.to_owned(),
+            token: None,
+            txid: [3; 32],
+        };
+        writer
+            .credit(
+                rail,
+                second,
+                fbx_journal::Block {
+                    hash: [4; 32],
+                    height: 2,
+                },
+                now_micros(),
+            )
+            .await
+            .expect("partly repay debt");
+    }
+    if paused {
+        reconcile_withdrawal(&mut writer, rail, true).await;
+        if clear_shortage {
+            reconcile_withdrawal(&mut writer, rail, false).await;
+        }
+    }
     archive_all(&mut writer).await;
-    Box::pin(serve_writer(
-        p,
-        Arc::new(SystemClock::with_health(HEALTHY)),
-        config(),
-        writer,
-    ))
-    .await
+    let mut cfg = config();
+    cfg.withdrawal_burst = 30;
+    cfg.withdrawal_per_minute = 30;
+    let server = Box::pin(serve_writer(p, clock, cfg, writer)).await;
+    (server, first)
 }
 
 fn withdrawal(amount: &str) -> Value {
     json!({"client_id": 1, "asset": "BTC", "network": "bitcoin-regtest", "to": "bcrt1qqypqxpq9qcrsszg2pvxq6rs0zqg3yyc5phstwt", "amount": amount})
+}
+
+#[tokio::test]
+async fn withdrawal_request_route_refusals_leave_the_journal_unchanged() {
+    let s = funded_withdrawal_server().await;
+    let key = s.withdraw_key(A, &["127.0.0.1/32"]).await;
+    let mut cases = Vec::new();
+    let mut rail = withdrawal("0.001");
+    rail["network"] = json!("unknown");
+    cases.push(("unknown rail", rail, "rail"));
+    let mut gas = withdrawal("0.001");
+    gas["asset"] = json!("ETH");
+    gas["network"] = json!("ethereum-anvil");
+    cases.push(("gas rail", gas, "rail"));
+    let mut address = withdrawal("0.001");
+    address["to"] = json!("bcrt1qqypqxpq9qcrsszg2pvxq6rs0zqg3yyc5phstwu");
+    cases.push(("bad checksum", address, "address"));
+    let mut mainnet = withdrawal("0.001");
+    mainnet["to"] = json!("bc1qqyqszqgpqyqszqgpqyqszqgpqyqszqgpyfl4f3");
+    cases.push(("mainnet address on regtest", mainnet, "address"));
+    for (name, network, to) in [
+        (
+            "wrong EIP-55 checksum",
+            "ethereum-anvil",
+            "0x5FbDB2315678afecb367f032d93F642f64180Aa3",
+        ),
+        (
+            "zero address",
+            "ethereum-anvil",
+            "0x0000000000000000000000000000000000000000",
+        ),
+        (
+            "wrong Tron version",
+            "tron-nile",
+            "TZJozAg1ruapycCicgz31GxvYJ1G1qELV7",
+        ),
+    ] {
+        let mut body = withdrawal("1");
+        body["asset"] = json!("USDT");
+        body["network"] = json!(network);
+        body["to"] = json!(to);
+        cases.push((name, body, "address"));
+    }
+    cases.push(("invalid amount", withdrawal("0.000000001"), "amount"));
+    cases.push(("below minimum", withdrawal("0.00001"), "amount"));
+    let mut client = withdrawal("0.001");
+    client["client_id"] = json!(0);
+    cases.push(("client id out of range", client, "client_id"));
+    let mut rail_amount = withdrawal("bad");
+    rail_amount["network"] = json!("unknown");
+    cases.push(("rail before amount", rail_amount, "rail"));
+    let mut address_amount = withdrawal("bad");
+    address_amount["to"] = json!("bad");
+    cases.push(("address before amount", address_amount, "address"));
+    let mut amount_client = withdrawal("bad");
+    amount_client["client_id"] = json!(0);
+    cases.push(("amount before client id", amount_client, "amount"));
+    for (name, body, code) in cases {
+        let before = s.app.journal_head().await.expect("head");
+        let (status, answer) = s.call(&key, "POST", "/v1/withdrawals", body).await;
+        assert_eq!(
+            (status, answer["code"].as_str()),
+            (400, Some(code)),
+            "{name}: {answer}"
+        );
+        assert_eq!(s.app.journal_head().await.expect("head"), before, "{name}");
+    }
+    let before = s.app.journal_head().await.expect("head");
+    let (status, answer) = s
+        .call(&key, "POST", "/v1/withdrawals", withdrawal("2"))
+        .await;
+    assert_eq!(
+        (status, answer["code"].as_str()),
+        (409, Some("insufficient")),
+        "insufficient: {answer}"
+    );
+    assert_eq!(
+        s.app.journal_head().await.expect("head"),
+        before,
+        "insufficient"
+    );
+}
+
+#[tokio::test]
+async fn withdrawal_repeat_and_limit_refusal_after_daily_limit_is_spent() {
+    let (s, _, clock) = funded_withdrawal_server_with_freeze(false, false).await;
+    let key = s.withdraw_key(A, &["127.0.0.1/32"]).await;
+    let first_body = withdrawal("0.05");
+    let (status, first) = ticking(
+        &clock,
+        s.call(&key, "POST", "/v1/withdrawals", first_body.clone()),
+    )
+    .await;
+    assert_eq!(status, 201, "{first}");
+    let before = s.app.journal_head().await.expect("head");
+    let (status, repeat) = s.call(&key, "POST", "/v1/withdrawals", first_body).await;
+    assert_eq!((status, &repeat["id"]), (200, &first["id"]));
+    assert_eq!(s.app.journal_head().await.expect("head"), before);
+    let mut next = withdrawal("0.001");
+    next["client_id"] = json!(2);
+    let (status, answer) = s.call(&key, "POST", "/v1/withdrawals", next).await;
+    assert_eq!(
+        (status, answer["code"].as_str()),
+        (409, Some("limit")),
+        "{answer}"
+    );
+    assert_eq!(s.app.journal_head().await.expect("head"), before);
+    let earlier = clock
+        .now()
+        .get()
+        .checked_sub(86_400_000_000)
+        .expect("previous day");
+    clock.set_now(UtcMicros::new(earlier));
+    let mut past = withdrawal("0.001");
+    past["client_id"] = json!(3);
+    let (status, answer) = s.call(&key, "POST", "/v1/withdrawals", past).await;
+    assert_eq!(
+        (status, answer["code"].as_str()),
+        (503, Some("clock")),
+        "{answer}"
+    );
+    assert_eq!(s.app.journal_head().await.expect("head"), before);
+}
+
+#[tokio::test]
+async fn withdrawal_paused_asset_preserves_repeat_and_conflict_order() {
+    let (s, first, _) = funded_withdrawal_server_with_freeze(false, true).await;
+    let key = s.withdraw_key(A, &["127.0.0.1/32"]).await;
+    let before = s.app.journal_head().await.expect("head");
+    let (status, repeat) = s
+        .call(&key, "POST", "/v1/withdrawals", withdrawal("0.001"))
+        .await;
+    assert_eq!((status, repeat["id"].as_u64()), (200, first), "{repeat}");
+    assert_eq!(s.app.journal_head().await.expect("head"), before);
+    let (status, conflict) = s
+        .call(&key, "POST", "/v1/withdrawals", withdrawal("0.002"))
+        .await;
+    assert_eq!(
+        (status, conflict["code"].as_str()),
+        (409, Some("client_id")),
+        "{conflict}"
+    );
+    assert_eq!(s.app.journal_head().await.expect("head"), before);
+    let mut body = withdrawal("0.001");
+    body["client_id"] = json!(2);
+    let (status, answer) = s.call(&key, "POST", "/v1/withdrawals", body).await;
+    assert_eq!(
+        (status, answer["code"].as_str()),
+        (503, Some("paused")),
+        "{answer}"
+    );
+    assert_eq!(s.app.journal_head().await.expect("head"), before);
+}
+
+#[tokio::test]
+async fn withdrawal_request_is_taken_after_reconciled_shortage_clears() {
+    let (s, _) = funded_withdrawal_fixture(
+        false,
+        true,
+        true,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+    )
+    .await;
+    let key = s.withdraw_key(A, &["127.0.0.1/32"]).await;
+    let mut body = withdrawal("0.001");
+    body["client_id"] = json!(2);
+    let (status, answer) = s.call(&key, "POST", "/v1/withdrawals", body).await;
+    assert_eq!(status, 201, "{answer}");
+}
+
+#[tokio::test]
+async fn withdrawal_paused_precedes_frozen() {
+    let (s, _, _) = funded_withdrawal_server_with_freeze(true, true).await;
+    let key = s.withdraw_key(A, &["127.0.0.1/32"]).await;
+    let before = s.app.journal_head().await.expect("head");
+    let mut body = withdrawal("0.001");
+    body["client_id"] = json!(2);
+    let (status, answer) = s.call(&key, "POST", "/v1/withdrawals", body).await;
+    assert_eq!(
+        (status, answer["code"].as_str()),
+        (503, Some("paused")),
+        "{answer}"
+    );
+    assert_eq!(s.app.journal_head().await.expect("head"), before);
+}
+
+#[tokio::test]
+async fn withdrawal_frozen_account_preserves_repeat_and_conflict_order() {
+    let (s, first, _) = funded_withdrawal_server_with_freeze(true, false).await;
+    let key = s.withdraw_key(A, &["127.0.0.1/32"]).await;
+    let before = s.app.journal_head().await.expect("head");
+    let (status, repeat) = s
+        .call(&key, "POST", "/v1/withdrawals", withdrawal("0.001"))
+        .await;
+    assert_eq!((status, repeat["id"].as_u64()), (200, first), "{repeat}");
+    assert_eq!(s.app.journal_head().await.expect("head"), before);
+    let (status, conflict) = s
+        .call(&key, "POST", "/v1/withdrawals", withdrawal("0.002"))
+        .await;
+    assert_eq!(
+        (status, conflict["code"].as_str()),
+        (409, Some("client_id")),
+        "{conflict}"
+    );
+    assert_eq!(s.app.journal_head().await.expect("head"), before);
+    let mut body = withdrawal("2");
+    body["client_id"] = json!(2);
+    let (status, answer) = s.call(&key, "POST", "/v1/withdrawals", body).await;
+    assert_eq!(
+        (status, answer["code"].as_str()),
+        (403, Some("frozen")),
+        "{answer}"
+    );
+    assert_eq!(s.app.journal_head().await.expect("head"), before);
 }
 
 #[tokio::test]
