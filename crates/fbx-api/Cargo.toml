@@ -22,6 +22,7 @@ aes-gcm = "0.11"
 aws-config = { version = "1", default-features = false, features = ["rt-tokio", "default-https-client", "behavior-version-latest"] }
 aws-sdk-s3 = { version = "1.157.0", default-features = false, features = ["rt-tokio", "default-https-client", "http-1x", "behavior-version-latest"] }
 axum = "0.8"
+axum-server = { version = "0.8", features = ["tls-rustls"] }
 fbx-io = { path = "../fbx-io" }
 fbx-core = { path = "../fbx-core" }
 fbx-journal = { path = "../fbx-journal" }
@@ -47,7 +48,6 @@ hex = "0.4"
 fbx-api = { path = ".", features = ["test-util"] }
 ed25519-dalek = "3"
 fbx-test-db = { path = "../fbx-test-db" }
-axum-server = { version = "0.8", features = ["tls-rustls"] }
 http-body = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }

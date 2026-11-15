@@ -102,16 +102,7 @@ pub(crate) fn validate(
     let mut anchors: Vec<(&str, Vec<Vec<u8>>)> = Vec::new();
     for role in roles {
         let setting = format!("FBX_{}_CA", role.name);
-        if role
-            .leaf_keys
-            .split(',')
-            .any(|s| s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()))
-        {
-            return Err(format!(
-                "FBX_{}_LEAF_KEYS must contain comma-separated SHA-256 hex keys",
-                role.name
-            ));
-        }
+        leaf_keys(role)?;
         let certs = certificates(&setting, &private_file(&setting, &role.ca)?)?;
         let keys: Vec<Vec<u8>> = certs
             .iter()
@@ -134,6 +125,118 @@ pub(crate) fn validate(
         anchors.push((role.name, keys));
     }
     Ok(())
+}
+
+use rustls::client::danger::HandshakeSignatureValid;
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use rustls::{DigitallySignedStruct, DistinguishedName, Error, SignatureScheme};
+use rustls_pki_types::UnixTime;
+use sha2::{Digest, Sha256};
+use std::sync::Arc;
+
+#[derive(Debug)]
+struct LeafVerifier {
+    inner: Arc<dyn ClientCertVerifier>,
+    keys: Vec<[u8; 32]>,
+}
+
+impl ClientCertVerifier for LeafVerifier {
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        self.inner.root_hint_subjects()
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> Result<ClientCertVerified, Error> {
+        if !intermediates.is_empty() {
+            return Err(Error::InvalidCertificate(
+                rustls::CertificateError::UnknownIssuer,
+            ));
+        }
+        let verified = self
+            .inner
+            .verify_client_cert(end_entity, intermediates, now)?;
+        let cert = webpki::EndEntityCert::try_from(end_entity)
+            .map_err(|_e| Error::InvalidCertificate(rustls::CertificateError::BadEncoding))?;
+        let digest: [u8; 32] = Sha256::digest(cert.subject_public_key_info().as_ref()).into();
+        if !self.keys.contains(&digest) {
+            return Err(Error::InvalidCertificate(
+                rustls::CertificateError::ApplicationVerificationFailure,
+            ));
+        }
+        Ok(verified)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
+fn leaf_keys(role: &Listener) -> Result<Vec<[u8; 32]>, String> {
+    role.leaf_keys
+        .split(',')
+        .map(|entry| {
+            let mut key = [0; 32];
+            if entry.len() != 64 || hex::decode_to_slice(entry, &mut key).is_err() {
+                return Err(format!(
+                    "FBX_{}_LEAF_KEYS must contain comma-separated SHA-256 hex keys",
+                    role.name
+                ));
+            }
+            Ok(key)
+        })
+        .collect()
+}
+
+pub(crate) fn server_config(
+    role: &Listener,
+    cert: &str,
+    key: &str,
+) -> Result<Arc<rustls::ServerConfig>, String> {
+    let setting = format!("FBX_{}_CA", role.name);
+    let mut roots = rustls::RootCertStore::empty();
+    for ca in certificates(&setting, &private_file(&setting, &role.ca)?)? {
+        roots.add(ca).map_err(|e| format!("{setting}: {e}"))?;
+    }
+    let inner = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
+        .build()
+        .map_err(|e| format!("{setting}: {e}"))?;
+    let verifier = LeafVerifier {
+        inner,
+        keys: leaf_keys(role)?,
+    };
+    let certs = certificates(
+        "FBX_INTERNAL_CERT",
+        &private_file("FBX_INTERNAL_CERT", cert)?,
+    )?;
+    let key = PrivateKeyDer::from_pem_slice(&private_file("FBX_INTERNAL_KEY", key)?)
+        .map_err(|e| format!("FBX_INTERNAL_KEY: {e}"))?;
+    let config = rustls::ServerConfig::builder()
+        .with_client_cert_verifier(Arc::new(verifier))
+        .with_single_cert(certs, key)
+        .map_err(|e| format!("internal TLS: {e}"))?;
+    Ok(Arc::new(config))
 }
 
 #[cfg(test)]

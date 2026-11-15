@@ -351,6 +351,7 @@ fn hex_bytes<const N: usize>(name: &str, s: &str) -> Result<[u8; N], String> {
 
 struct ListenerSettings {
     _roles: Vec<internal_tls::Listener>,
+    _tls: Vec<std::sync::Arc<rustls::ServerConfig>>,
     _cert: Option<String>,
     _key: Option<String>,
 }
@@ -402,7 +403,18 @@ fn listener_settings(public: SocketAddr) -> Result<ListenerSettings, String> {
     let cert = setting("FBX_INTERNAL_CERT")?;
     let key = setting("FBX_INTERNAL_KEY")?;
     internal_tls::validate(public, &roles, cert.as_deref(), key.as_deref())?;
+    let tls = roles
+        .iter()
+        .map(|role| {
+            internal_tls::server_config(
+                role,
+                cert.as_deref().expect("validated certificate"),
+                key.as_deref().expect("validated key"),
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(ListenerSettings {
+        _tls: tls,
         _roles: roles,
         _cert: cert,
         _key: key,
