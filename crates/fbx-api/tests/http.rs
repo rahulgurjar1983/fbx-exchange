@@ -35,6 +35,7 @@ const TEST_CLOCK_ERROR_NS: u64 = 1_000;
 const G1: Generation = Generation::new(0x6f1c_3e2a_9b8d_4f7e_0a1b_2c3d_4e5f_6071);
 const A: AccountId = AccountId::new(1);
 const B: AccountId = AccountId::new(2);
+const C: AccountId = AccountId::new(3);
 const LEASE: Duration = Duration::from_secs(5);
 const HEALTHY: ClockHealth = ClockHealth {
     offset_ns: 0,
@@ -7867,4 +7868,263 @@ async fn a_grant_waits_until_a_checked_write_commits() {
     let position = write.await.expect("write reply").expect("write");
     assert!(grant.await.expect("task").expect("grant") > token);
     assert!(s.app.journal_head().await.expect("head").seq() >= position.seq());
+}
+
+#[tokio::test]
+async fn a_write_waits_for_the_head_left_by_its_whole_call() {
+    let p = parts().await;
+    let mut writer = custody_address_writer(&p).await;
+    let rail = "BTC/bitcoin-regtest";
+    for account in [B, C] {
+        writer
+            .handle(Request::OpenAccount(account), now_micros(), None)
+            .await
+            .expect("account");
+        writer.request_address(account, rail).expect("ask");
+    }
+    writer.request_address(A, rail).expect("ask A");
+    archive_all(&mut writer).await;
+    let s = Box::pin(serve_writer(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        config(),
+        writer,
+    ))
+    .await;
+    let token = s.app.custody_lease(1).await.expect("grant");
+    s.parts.cut.cut();
+    let old_head = s.app.journal_head().await.expect("head");
+    let handle = s.app.service_handle();
+    let first = tokio::spawn(async move {
+        handle
+            .custody_address_answer(
+                1,
+                token,
+                A,
+                rail.to_owned(),
+                "bcrt1qdepositaddressforaccountaaaaaaaaaa".to_owned(),
+            )
+            .await
+    });
+    until("address written", || async {
+        (s.app.journal_head().await.ok()?.seq() > old_head.seq()).then_some((200, Value::Null))
+    })
+    .await;
+    assert!(!first.is_finished());
+    s.parts.cut.mend();
+    let first = first.await.expect("task").expect("answer");
+    assert!(first.first);
+    let second = s
+        .app
+        .service_handle()
+        .custody_address_answer(
+            1,
+            token,
+            B,
+            rail.to_owned(),
+            "bcrt1qdepositaddressforaccountbbbbbbbbbb".to_owned(),
+        )
+        .await
+        .expect("second");
+    assert!(second.first);
+    s.parts.cut.cut();
+    let third = s
+        .app
+        .custody_address(
+            1,
+            token,
+            C,
+            rail.to_owned(),
+            "bcrt1qdepositaddressforaccountcccccccccc".to_owned(),
+        )
+        .await
+        .expect("third");
+    assert!(third.seq() > second.head.seq());
+    let repeat = tokio::spawn({
+        let handle = s.app.service_handle();
+        async move {
+            handle
+                .custody_address_answer(
+                    1,
+                    token,
+                    A,
+                    rail.to_owned(),
+                    "bcrt1qdepositaddressforaccountaaaaaaaaaa".to_owned(),
+                )
+                .await
+        }
+    });
+    tokio::time::sleep(fbx_budget::TICK).await;
+    assert!(!repeat.is_finished());
+    s.parts.cut.mend();
+    let repeat = repeat.await.expect("task").expect("repeat");
+    assert!(!repeat.first);
+    assert_eq!(repeat.position, first.position);
+    assert_eq!(repeat.head, third);
+    assert_ne!(repeat.position, repeat.head);
+}
+
+#[tokio::test]
+async fn internal_address_rejects_malformed_and_stale_lease() {
+    use axum::body::Body as HttpBody;
+    use tower::ServiceExt;
+    let s = server().await;
+    let router = fbx_api::internal::custody_api(s.app.service_handle());
+    let request = |body: &str| {
+        axum::http::Request::builder()
+            .method("POST")
+            .uri("/internal/v1/address")
+            .header("content-type", "application/json")
+            .body(HttpBody::from(body.to_owned()))
+            .expect("request")
+    };
+    let malformed = router
+        .clone()
+        .oneshot(request("{}"))
+        .await
+        .expect("response");
+    assert_eq!(malformed.status(), 400);
+    let stale = router.oneshot(request(r#"{"holder":"00000000000000000000000000000001","token":1,"account":"00000000000000000000000000000001","rail":"BTC/bitcoin-regtest","address":"bcrt1qdepositaddressforaccountaaaaaaaaaa"}"#)).await.expect("response");
+    assert_eq!(stale.status(), 409);
+}
+
+#[tokio::test]
+async fn internal_lease_reports_the_configured_duration() {
+    use axum::body::Body as HttpBody;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+    let s = server().await;
+    let router = fbx_api::internal::custody_api(s.app.service_handle());
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri("/internal/v1/lease")
+        .header("content-type", "application/json")
+        .body(HttpBody::from(
+            r#"{"holder":"00000000000000000000000000000001"}"#,
+        ))
+        .expect("request");
+    let response = router.oneshot(request).await.expect("response");
+    assert_eq!(response.status(), 200);
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .expect("body")
+        .to_bytes();
+    let body: Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(
+        body["lease_ms"],
+        json!(fbx_budget::CUSTODY_LEASE.as_millis())
+    );
+    assert!(body["token"].is_i64());
+}
+
+async fn post_json(router: axum::Router, uri: &str, body: Value) -> (u16, Value) {
+    use axum::body::Body as HttpBody;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("content-type", "application/json")
+        .body(HttpBody::from(body.to_string()))
+        .expect("request");
+    let response = router.oneshot(request).await.expect("response");
+    let status = response.status().as_u16();
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .expect("body")
+        .to_bytes();
+    (status, serde_json::from_slice(&body).expect("json"))
+}
+
+#[tokio::test]
+async fn writer_refusals_and_unavailable_records_have_distinct_answers() {
+    let p = parts().await;
+    let mut writer = custody_address_writer(&p).await;
+    let rail = "BTC/bitcoin-regtest";
+    writer
+        .handle(Request::OpenAccount(B), now_micros(), None)
+        .await
+        .expect("account B");
+    writer.request_address(B, rail).expect("ask B");
+    archive_all(&mut writer).await;
+    let s = Box::pin(serve_writer(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        config(),
+        writer,
+    ))
+    .await;
+    let custody = || fbx_api::internal::custody_api(s.app.service_handle());
+    let operator = || fbx_api::internal::operator_api(s.app.service_handle());
+    let holder = "00000000000000000000000000000001";
+    let (status, lease) =
+        post_json(custody(), "/internal/v1/lease", json!({"holder": holder})).await;
+    assert_eq!(status, 200, "{lease}");
+    let token = lease["token"].as_i64().expect("token");
+    let refused_head = s.app.journal_head().await.expect("head");
+    let (status, refused) = post_json(
+        custody(),
+        "/internal/v1/address",
+        json!({
+            "holder": holder,
+            "token": token,
+            "account": format!("{:032x}", A.get()),
+            "rail": rail,
+            "address": "bcrt1qdepositaddressforaccountaaaaaaaaaa",
+        }),
+    )
+    .await;
+    assert_eq!(status, 409, "{refused}");
+    assert_eq!(refused["code"], "refused", "{refused}");
+    assert!(refused["reason"].is_string(), "{refused}");
+    assert_eq!(
+        s.app.journal_head().await.expect("head"),
+        refused_head,
+        "a refusal writes nothing"
+    );
+    let (status, house) = post_json(
+        operator(),
+        "/operator/v1/house_address",
+        json!({"rail": rail, "address": "bcrt1qhouseaddressforoperatoraaaaaaaaaaaa"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{house}");
+    assert_eq!(house["first"], true, "{house}");
+    assert!(
+        house["position"]["seq"].as_u64().expect("seq") > refused_head.seq(),
+        "{house}"
+    );
+    let (status, rejected) = post_json(
+        operator(),
+        "/operator/v1/house_address",
+        json!({
+            "holder": holder,
+            "token": token,
+            "rail": rail,
+            "address": "bcrt1qhouseaddressforoperatorbbbbbbbbbbbb",
+        }),
+    )
+    .await;
+    assert_eq!(status, 400, "{rejected}");
+    assert_eq!(rejected["code"], "malformed", "{rejected}");
+    s.parts.cut.cut();
+    let (status, unavailable) = post_json(
+        custody(),
+        "/internal/v1/address",
+        json!({
+            "holder": holder,
+            "token": token,
+            "account": format!("{:032x}", B.get()),
+            "rail": rail,
+            "address": "bcrt1qdepositaddressforaccountbbbbbbbbbb",
+        }),
+    )
+    .await;
+    assert_eq!(status, 503, "{unavailable}");
+    assert_eq!(unavailable["code"], "unavailable", "{unavailable}");
+    s.parts.cut.mend();
 }

@@ -2449,3 +2449,23 @@ async fn restart_preserves_the_old_holders_full_lease_window() {
     restarted.clock.advance(fbx_budget::CUSTODY_LEASE);
     assert!(restarted.service.custody_lease(2).await.expect("takeover") > token);
 }
+
+#[tokio::test]
+async fn custody_address_preserves_writer_refusal() {
+    let w = world(true).await;
+    let mut run = run(&w, 1_000_000).await;
+    let token = run.service.custody_lease(1).await.expect("grant");
+    let head = run.service.writer().head();
+    let result = run
+        .service
+        .custody_address(
+            1,
+            token,
+            A,
+            "BTC/bitcoin-regtest",
+            "bcrt1qdepositaddressforaccountaaaaaaaaaa".to_owned(),
+        )
+        .await;
+    assert!(matches!(result, Err(CustodyError::Refused(_))));
+    assert_eq!(run.service.writer().head(), head);
+}

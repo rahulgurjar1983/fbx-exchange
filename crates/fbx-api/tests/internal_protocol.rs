@@ -1,0 +1,447 @@
+#![doc = "Internal protocol contract tests."]
+use fbx_api::internal_protocol::{
+    Address, Broadcast, Completed, Credit, Cursor, Cut, Failed, FailureReversed, HouseAddress,
+    HouseAdjust, Lease, LimitsChange, PaidTwice, PaidTwiceReversed, Pending, Prepared, RailQuery,
+    Reconcile, Removed, Reopened, Sent, SuspenseCredit, WriteAnswer,
+};
+use fbx_journal::{Generation, Position};
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+
+const HOLDER: &str = "00000000000000000000000000000001";
+const ACCOUNT: &str = "00000000000000000000000000000002";
+const RAIL: &str = "BTC/bitcoin-regtest";
+const ADDRESS: &str = "bcrt1qdepositaddressforaccountaaaaaaaaaa";
+const TXID: &str = "0000000000000000000000000000000000000000000000000000000000000001";
+const HASH: &str = "0000000000000000000000000000000000000000000000000000000000000002";
+const GEN: &str = "00000000000000000000000000000001";
+const NONCE: &str = "00000000000000000000000000000003";
+const OPERATOR_1: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+const OPERATOR_2: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+const SIGNATURE: &str = "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000";
+
+fn parses<T: DeserializeOwned>(value: Value) -> bool {
+    serde_json::from_value::<T>(value).is_ok()
+}
+
+fn identity() -> Value {
+    json!({"amount":"1","k":0,"network":"bitcoin-regtest","to":ADDRESS,"token":null,"txid":TXID})
+}
+
+fn block() -> Value {
+    json!({"hash":HASH,"height":1})
+}
+
+fn position() -> Value {
+    json!({"gen":GEN,"seq":1})
+}
+
+fn proof() -> Value {
+    json!([{"attempt":1,"spenders":[{"block":block(),"txid":TXID}]}])
+}
+
+fn operators() -> Value {
+    json!([
+        {"operator":OPERATOR_1,"signature":SIGNATURE},
+        {"operator":OPERATOR_2,"signature":SIGNATURE},
+    ])
+}
+
+fn limits() -> Value {
+    json!({
+        "BTC":{"ceiling":"2100000000000000","day":"5000000","exchange_day":null,"net":null},
+        "ETH":{"ceiling":"1000000000000000000000000000","day":null,"exchange_day":null,"net":null},
+        "TRX":{"ceiling":"1000000000000000000","day":null,"exchange_day":null,"net":null},
+        "USDT":{"ceiling":"1000000000000000000","day":"5000000000","exchange_day":null,"net":null},
+    })
+}
+
+fn markets() -> Value {
+    json!({"BTC-USDT":{"max_lots":10_000,"max_open":200,"max_price":10_000_000_000i64,"max_value":"1000000000000","min_price":1}})
+}
+
+fn with_lease(fields: Value) -> Value {
+    let Value::Object(mut fields) = fields else {
+        panic!("an object");
+    };
+    fields.insert("holder".to_owned(), json!(HOLDER));
+    fields.insert("token".to_owned(), json!(1));
+    Value::Object(fields)
+}
+
+type Parse = fn(Value) -> bool;
+type Case = (&'static str, Value, Parse);
+type InvalidCase = (&'static str, Parse, Value);
+
+fn calls() -> Vec<Case> {
+    [fenced_calls(), record_calls(), operator_and_read_cases()].concat()
+}
+
+fn fenced_calls() -> Vec<Case> {
+    vec![
+        ("lease", json!({"holder":HOLDER}), parses::<Lease>),
+        (
+            "address",
+            with_lease(json!({"account":ACCOUNT,"rail":RAIL,"address":ADDRESS})),
+            parses::<Address>,
+        ),
+        (
+            "credit",
+            with_lease(json!({"rail":RAIL,"identity":identity(),"block":block()})),
+            parses::<Credit>,
+        ),
+        (
+            "removed",
+            with_lease(json!({"identity":identity(),"occurrence":1})),
+            parses::<Removed>,
+        ),
+        (
+            "pending",
+            with_lease(json!({
+                "rail":RAIL,
+                "deposits":[{"identity":identity(),"confirmations":3}],
+                "attempts":[{"id":1,"attempt":1,"confirmations":3}],
+            })),
+            parses::<Pending>,
+        ),
+        (
+            "prepared",
+            with_lease(json!({
+                "id":1,
+                "attempt":1,
+                "kind":"send",
+                "tx":"00",
+                "txid":TXID,
+                "network_fee":"1",
+                "change":null,
+                "expiry":"2026-01-01T00:00:00.000000Z",
+            })),
+            parses::<Prepared>,
+        ),
+        (
+            "broadcast",
+            with_lease(json!({"id":1,"attempt":1,"result":"broadcast","reason":null})),
+            parses::<Broadcast>,
+        ),
+        (
+            "sent",
+            with_lease(json!({"id":1,"attempt":1,"txid":TXID})),
+            parses::<Sent>,
+        ),
+    ]
+}
+
+fn record_calls() -> Vec<Case> {
+    vec![
+        (
+            "completed",
+            with_lease(json!({"id":1,"attempt":1,"txid":TXID,"block":block(),"network_fee":"1"})),
+            parses::<Completed>,
+        ),
+        (
+            "reopened",
+            with_lease(json!({"id":1,"attempt":1,"occurrence":1})),
+            parses::<Reopened>,
+        ),
+        (
+            "paid_twice",
+            with_lease(json!({
+                "id":1,
+                "attempt":1,
+                "txid":TXID,
+                "block":block(),
+                "amount":"1",
+                "network_fee":"1",
+            })),
+            parses::<PaidTwice>,
+        ),
+        (
+            "paid_twice_reversed",
+            with_lease(json!({"id":1,"attempt":1,"occurrence":1})),
+            parses::<PaidTwiceReversed>,
+        ),
+        (
+            "failed",
+            with_lease(json!({"id":1,"proof":proof(),"network_fee":"1"})),
+            parses::<Failed>,
+        ),
+        (
+            "failure_reversed",
+            with_lease(json!({"id":1,"occurrence":1})),
+            parses::<FailureReversed>,
+        ),
+        (
+            "cursor",
+            with_lease(json!({"rail":RAIL,"feed":"deposits","position":position()})),
+            parses::<Cursor>,
+        ),
+        ("cut", with_lease(json!({"asset":"BTC"})), parses::<Cut>),
+        (
+            "reconcile",
+            with_lease(json!({
+                "asset":"BTC",
+                "cut":position(),
+                "heights":[{"block":block(),"rail":RAIL}],
+                "holdings":"1",
+                "final_unjournaled_in":[identity()],
+                "final_unjournaled_out":[{"amount":"1","attempt":1,"id":1}],
+                "foreign":[identity()],
+            })),
+            parses::<Reconcile>,
+        ),
+    ]
+}
+
+fn operator_and_read_cases() -> Vec<Case> {
+    vec![
+        (
+            "house_address",
+            json!({"rail":RAIL,"address":ADDRESS}),
+            parses::<HouseAddress>,
+        ),
+        (
+            "suspense_credit",
+            json!({
+                "identity":identity(),
+                "occurrence":1,
+                "account":ACCOUNT,
+                "operator":OPERATOR_1,
+                "evidence":"suspense",
+            }),
+            parses::<SuspenseCredit>,
+        ),
+        (
+            "house_adjust",
+            json!({
+                "asset":"BTC",
+                "amount":"-1",
+                "reason":"loss",
+                "evidence":"transfer reversed",
+                "nonce":NONCE,
+                "operators":operators(),
+            }),
+            parses::<HouseAdjust>,
+        ),
+        (
+            "limits_change",
+            json!({
+                "limits":limits(),
+                "markets":markets(),
+                "nonce":NONCE,
+                "operators":operators(),
+            }),
+            parses::<LimitsChange>,
+        ),
+        (
+            "address_requests",
+            json!({"rail":RAIL}),
+            parses::<RailQuery>,
+        ),
+        ("watch", json!({"rail":RAIL}), parses::<RailQuery>),
+        ("withdrawals", json!({"rail":RAIL}), parses::<RailQuery>),
+        ("cursors", json!({"rail":RAIL}), parses::<RailQuery>),
+    ]
+}
+
+const OPERATOR_CALLS: [&str; 4] = [
+    "house_address",
+    "suspense_credit",
+    "house_adjust",
+    "limits_change",
+];
+
+const READS: [&str; 4] = ["address_requests", "watch", "withdrawals", "cursors"];
+
+fn custody_writes() -> Vec<Case> {
+    calls()
+        .into_iter()
+        .filter(|(name, _, _)| {
+            *name != "lease" && !OPERATOR_CALLS.contains(name) && !READS.contains(name)
+        })
+        .collect()
+}
+
+fn operator_calls() -> Vec<Case> {
+    calls()
+        .into_iter()
+        .filter(|(name, _, _)| OPERATOR_CALLS.contains(name))
+        .collect()
+}
+
+fn invalid() -> Vec<InvalidCase> {
+    vec![
+        ("holder uppercase", parses::<Lease>, json!({"holder":"0000000000000000000000000000000A"})),
+        ("holder not text", parses::<Lease>, json!({"holder":1})),
+        ("rail unknown", parses::<RailQuery>, json!({"rail":"DOGE/mainnet"})),
+        ("token fractional", parses::<Address>, with_lease(json!({"account":ACCOUNT,"rail":RAIL,"address":ADDRESS})).tap_token(json!(1.5))),
+        ("account not hex", parses::<Address>, with_lease(json!({"account":"zz","rail":RAIL,"address":ADDRESS}))),
+        ("address short", parses::<Address>, with_lease(json!({"account":ACCOUNT,"rail":RAIL,"address":"abc"}))),
+        ("identity token not text", parses::<Credit>, with_lease(json!({"rail":RAIL,"identity":identity().tap("token", json!(1)),"block":block()}))),
+        ("identity amount leading zero", parses::<Credit>, with_lease(json!({"rail":RAIL,"identity":identity().tap("amount", json!("01")),"block":block()}))),
+        ("identity network upper", parses::<Credit>, with_lease(json!({"rail":RAIL,"identity":identity().tap("network", json!("Bitcoin-Regtest")),"block":block()}))),
+        ("identity to not an address", parses::<Credit>, with_lease(json!({"rail":RAIL,"identity":identity().tap("to", json!("x")),"block":block()}))),
+        ("block height negative", parses::<Credit>, with_lease(json!({"rail":RAIL,"identity":identity(),"block":json!({"hash":HASH,"height":-1})}))),
+        ("block extra", parses::<Credit>, with_lease(json!({"rail":RAIL,"identity":identity(),"block":json!({"hash":HASH,"height":1,"extra":1})}))),
+        ("occurrence zero", parses::<Removed>, with_lease(json!({"identity":identity(),"occurrence":0}))),
+        ("pending deposits above bound", parses::<Pending>, with_lease(json!({"rail":RAIL,"deposits":vec![json!({"identity":identity(),"confirmations":1});1001],"attempts":[]}))),
+        ("pending confirmations fractional", parses::<Pending>, with_lease(json!({"rail":RAIL,"deposits":[{"identity":identity(),"confirmations":1.5}],"attempts":[]}))),
+        ("prepared tx odd", parses::<Prepared>, with_lease(json!({"id":1,"attempt":1,"kind":"send","tx":"0","txid":TXID,"network_fee":"1","change":null,"expiry":null}))),
+        ("prepared tx uppercase", parses::<Prepared>, with_lease(json!({"id":1,"attempt":1,"kind":"send","tx":"AB","txid":TXID,"network_fee":"1","change":null,"expiry":null}))),
+        ("prepared kind unknown", parses::<Prepared>, with_lease(json!({"id":1,"attempt":1,"kind":"swap","tx":"00","txid":TXID,"network_fee":"1","change":null,"expiry":null}))),
+        ("prepared change fractional", parses::<Prepared>, with_lease(json!({"id":1,"attempt":1,"kind":"send","tx":"00","txid":TXID,"network_fee":"1","change":1.5,"expiry":null}))),
+        ("prepared expiry ungrammatical", parses::<Prepared>, with_lease(json!({"id":1,"attempt":1,"kind":"send","tx":"00","txid":TXID,"network_fee":"1","change":null,"expiry":"2026-01-01"})),),
+        ("prepared fee not canonical", parses::<Prepared>, with_lease(json!({"id":1,"attempt":1,"kind":"send","tx":"00","txid":TXID,"network_fee":"01","change":null,"expiry":null}))),
+        ("broadcast result unknown", parses::<Broadcast>, with_lease(json!({"id":1,"attempt":1,"result":"maybe","reason":null}))),
+        ("broadcast reason not text", parses::<Broadcast>, with_lease(json!({"id":1,"attempt":1,"result":"refused","reason":1}))),
+        ("broadcast reason control", parses::<Broadcast>, with_lease(json!({"id":1,"attempt":1,"result":"refused","reason":"a\u{0}b"}))),
+        ("sent txid short", parses::<Sent>, with_lease(json!({"id":1,"attempt":1,"txid":"00"}))),
+        ("completed block missing height", parses::<Completed>, with_lease(json!({"id":1,"attempt":1,"txid":TXID,"block":json!({"hash":HASH}),"network_fee":"1"}))),
+        ("reopened attempt zero", parses::<Reopened>, with_lease(json!({"id":1,"attempt":0,"occurrence":1}))),
+        ("paid_twice amount not canonical", parses::<PaidTwice>, with_lease(json!({"id":1,"attempt":1,"txid":TXID,"block":block(),"amount":"01","network_fee":"1"}))),
+        ("failed proof empty", parses::<Failed>, with_lease(json!({"id":1,"proof":[],"network_fee":"1"}))),
+        ("failed spenders empty", parses::<Failed>, with_lease(json!({"id":1,"proof":[{"attempt":1,"spenders":[]}],"network_fee":"1"}))),
+        ("failed spenders unrising", parses::<Failed>, with_lease(json!({"id":1,"proof":[{"attempt":2,"spenders":[{"block":block(),"txid":TXID}]},{"attempt":1,"spenders":[{"block":block(),"txid":TXID}]}],"network_fee":"1"}))),
+        ("failure_reversed id zero", parses::<FailureReversed>, with_lease(json!({"id":0,"occurrence":1}))),
+        ("cursor feed unknown", parses::<Cursor>, with_lease(json!({"rail":RAIL,"feed":"withdrawals","position":position()}))),
+        ("cursor position sequence zero", parses::<Cursor>, with_lease(json!({"rail":RAIL,"feed":"deposits","position":json!({"gen":GEN,"seq":0})}))),
+        ("cursor position generation short", parses::<Cursor>, with_lease(json!({"rail":RAIL,"feed":"deposits","position":json!({"gen":"ff","seq":1})}))),
+        ("cut asset unknown", parses::<Cut>, with_lease(json!({"asset":"DOGE"}))),
+        ("reconcile holdings not canonical", parses::<Reconcile>, reconcile().tap("holdings", json!("01"))),
+        ("reconcile heights rail unknown", parses::<Reconcile>, reconcile().tap("heights", json!([{"block":block(),"rail":"DOGE/mainnet"}]))),
+        ("reconcile final out attempt zero", parses::<Reconcile>, reconcile().tap("final_unjournaled_out", json!([{"amount":"1","attempt":0,"id":1}]))),
+        ("reconcile foreign amount leading zero", parses::<Reconcile>, reconcile().tap("foreign", json!([identity().tap("amount", json!("01"))]))),
+        ("house_address rail unknown", parses::<HouseAddress>, json!({"rail":"DOGE/mainnet","address":ADDRESS})),
+        ("suspense_credit operator short", parses::<SuspenseCredit>, json!({"identity":identity(),"occurrence":1,"account":ACCOUNT,"operator":"11","evidence":"suspense"})),
+        ("suspense_credit evidence empty", parses::<SuspenseCredit>, json!({"identity":identity(),"occurrence":1,"account":ACCOUNT,"operator":OPERATOR_1,"evidence":""})),
+        ("house_adjust reason unknown", parses::<HouseAdjust>, json!({"asset":"BTC","amount":"-1","reason":"fees","evidence":"x","nonce":NONCE,"operators":operators()})),
+        ("house_adjust signed zero", parses::<HouseAdjust>, json!({"asset":"BTC","amount":"-0","reason":"loss","evidence":"x","nonce":NONCE,"operators":operators()})),
+        ("house_adjust nonce short", parses::<HouseAdjust>, json!({"asset":"BTC","amount":"-1","reason":"loss","evidence":"x","nonce":"00","operators":operators()})),
+        ("house_adjust operators one", parses::<HouseAdjust>, json!({"asset":"BTC","amount":"-1","reason":"loss","evidence":"x","nonce":NONCE,"operators":[{"operator":OPERATOR_1,"signature":SIGNATURE}]})),
+        ("house_adjust signature short", parses::<HouseAdjust>, json!({"asset":"BTC","amount":"-1","reason":"loss","evidence":"x","nonce":NONCE,"operators":[{"operator":OPERATOR_1,"signature":"00"},{"operator":OPERATOR_2,"signature":SIGNATURE}]})),
+        ("house_adjust operators unrising", parses::<HouseAdjust>, json!({"asset":"BTC","amount":"-1","reason":"loss","evidence":"x","nonce":NONCE,"operators":[{"operator":OPERATOR_2,"signature":SIGNATURE},{"operator":OPERATOR_1,"signature":SIGNATURE}]})),
+        ("limits_change limits missing asset", parses::<LimitsChange>, limits_change().tap("limits", json!({"BTC":{"ceiling":"1","day":null,"exchange_day":null,"net":null}}))),
+        ("limits_change gas day", parses::<LimitsChange>, limits_change().tap("limits", limits().tap("ETH", json!({"ceiling":"1000000000000000000","day":"1","exchange_day":null,"net":null})))),
+        ("limits_change btc without day", parses::<LimitsChange>, limits_change().tap("limits", limits().tap("BTC", json!({"ceiling":"2100000000000000","day":null,"exchange_day":null,"net":null})))),
+        ("limits_change markets max lots zero", parses::<LimitsChange>, limits_change().tap("markets", json!({"BTC-USDT":{"max_lots":0,"max_open":200,"max_price":10_000_000_000i64,"max_value":"1000000000000","min_price":1}}))),
+        ("limits_change markets extra entry", parses::<LimitsChange>, limits_change().tap("markets", json!({"BTC-USDT":{"max_lots":10_000,"max_open":200,"max_price":10_000_000_000i64,"max_value":"1000000000000","min_price":1},"ETH-USDT":{"max_lots":10_000,"max_open":200,"max_price":10_000_000_000i64,"max_value":"1000000000000","min_price":1}}))),
+        ("limits_change nonce uppercase", parses::<LimitsChange>, limits_change().tap("nonce", json!("0000000000000000000000000000000A"))),
+    ]
+}
+
+fn reconcile() -> Value {
+    with_lease(json!({
+        "asset":"BTC",
+        "cut":position(),
+        "heights":[{"block":block(),"rail":RAIL}],
+        "holdings":"1",
+        "final_unjournaled_in":[identity()],
+        "final_unjournaled_out":[{"amount":"1","attempt":1,"id":1}],
+        "foreign":[identity()],
+    }))
+}
+
+fn limits_change() -> Value {
+    json!({
+        "limits":limits(),
+        "markets":markets(),
+        "nonce":NONCE,
+        "operators":operators(),
+    })
+}
+
+trait Tap {
+    fn tap(self, key: &str, value: Value) -> Value;
+    fn tap_token(self, value: Value) -> Value;
+}
+
+impl Tap for Value {
+    fn tap(mut self, key: &str, value: Value) -> Value {
+        self.as_object_mut()
+            .expect("object")
+            .insert(key.to_owned(), value);
+        self
+    }
+
+    fn tap_token(mut self, value: Value) -> Value {
+        self.as_object_mut()
+            .expect("object")
+            .insert("token".to_owned(), value);
+        self
+    }
+}
+
+#[test]
+fn unknown_missing_and_invalid_fields_are_malformed() {
+    for (name, valid, parse) in calls() {
+        assert!(parse(valid.clone()), "{name}: a valid call is refused");
+        let unknown = valid.clone().tap("extra", json!(1));
+        assert!(!parse(unknown), "{name}: an unknown field is accepted");
+        for field in valid.as_object().expect("object").keys() {
+            let mut missing = valid.clone();
+            missing.as_object_mut().expect("object").remove(field);
+            assert!(!parse(missing), "{name}: a missing {field} is accepted");
+        }
+    }
+    for (name, parse, invalid) in invalid() {
+        assert!(!parse(invalid), "{name}: an invalid value is accepted");
+    }
+}
+
+#[test]
+fn custody_writes_require_holder_and_token_and_operator_calls_reject_them() {
+    for (name, valid, parse) in custody_writes() {
+        assert!(parse(valid.clone()), "{name}: a valid call is refused");
+        for field in ["holder", "token"] {
+            let mut missing = valid.clone();
+            missing.as_object_mut().expect("object").remove(field);
+            assert!(
+                !parse(missing),
+                "{name}: a write without {field} is accepted"
+            );
+        }
+        let fractional = valid.clone().tap_token(json!(1.5));
+        assert!(!parse(fractional), "{name}: a fractional token is accepted");
+    }
+    for (name, valid, parse) in operator_calls() {
+        assert!(parse(valid.clone()), "{name}: a valid call is refused");
+        for field in ["holder", "token"] {
+            let carrying = valid.clone().tap(field, json!(HOLDER));
+            assert!(
+                !parse(carrying),
+                "{name}: an operator call carrying {field} is accepted"
+            );
+        }
+    }
+}
+
+#[test]
+fn write_answer_keeps_the_record_and_call_head_separate() {
+    let record = Position::new(Generation::new(1), 2);
+    let head = Position::new(Generation::new(1), 4);
+    let answer = WriteAnswer::new(record, false, head, ());
+    assert_eq!(answer.position, record);
+    assert_eq!(answer.head, head);
+    assert!(!answer.first);
+}
+
+#[test]
+fn custody_errors_have_distinct_wire_answers() {
+    use fbx_api::CustodyError;
+    use fbx_api::internal_protocol::error_answer;
+    assert_eq!(
+        error_answer(&CustodyError::Lease),
+        (409, json!({"code":"lease"}))
+    );
+    assert_eq!(
+        error_answer(&CustodyError::Held),
+        (409, json!({"code":"held"}))
+    );
+    assert_eq!(
+        error_answer(&CustodyError::Refused("state".to_owned())),
+        (409, json!({"code":"refused", "reason":"state"}))
+    );
+    assert_eq!(
+        error_answer(&CustodyError::Failed("offline".to_owned())),
+        (503, json!({"code":"unavailable"}))
+    );
+}
