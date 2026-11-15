@@ -51,8 +51,8 @@ impl Archiver {
     }
 
     /// Puts every defined segment not yet in the bucket, then defines and puts the records
-    /// after the last defined one, one segment per generation, and returns the new acknowledged
-    /// point. A put
+    /// after the last defined one, bounded by generation and size, and returns the new
+    /// acknowledged point. A put
     /// that fails is retried with the same bytes on the next step; no later segment is put
     /// before it.
     ///

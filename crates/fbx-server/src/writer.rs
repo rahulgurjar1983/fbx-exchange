@@ -5,7 +5,7 @@ use std::time::Duration;
 use fbx_budget::{Op, Threshold};
 use fbx_core::engine::{Answer, Engine, Place};
 use fbx_core::{AccountId, Lots, OrderId, Price};
-use fbx_io::{Archiver, JournalDb, Published, SegmentStore, Stopped};
+use fbx_io::{Archiver, JournalDb, Published, SegmentDefinitions, SegmentStore, Stopped};
 use fbx_journal::{
     Asset, Block, Body, BroadcastResult, Chain, Checkpoint, Custody, CustodyEvent, Feed,
     Generation, Identity, MAX_JSON_INT, MarketLimits, OperatorKey, Position, ProofAttempt,
@@ -765,6 +765,26 @@ impl Writer {
     /// Fails on a database error.
     pub async fn records(&self) -> Result<Vec<Record>, WriterError> {
         Ok(self.db.records(1).await?)
+    }
+
+    /// One bounded page of the active chain's segment definitions (spec 1n section 3): the
+    /// database statement fixes the active generation and the head, and the page rises from
+    /// `after`, whose segment ends the walk has already read.
+    ///
+    /// # Errors
+    ///
+    /// As [`JournalDb::segment_definitions`].
+    pub async fn segment_definitions(
+        &mut self,
+        generation: Option<Generation>,
+        after: u64,
+        through: Option<u64>,
+        limit: i64,
+    ) -> Result<SegmentDefinitions, WriterError> {
+        Ok(self
+            .db
+            .segment_definitions(generation, after, through, limit)
+            .await?)
     }
 
     /// The outcomes made public by their segment's confirmation, after `after` (a confirmation's

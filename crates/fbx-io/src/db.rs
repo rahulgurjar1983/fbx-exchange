@@ -125,6 +125,7 @@ pub struct JournalDb {
     renewed: Instant,
     acquired: Instant,
     trace: Option<Trace>,
+    segment_body_max: usize,
 }
 
 impl JournalDb {
@@ -177,7 +178,27 @@ impl JournalDb {
             renewed: asked,
             acquired,
             trace: None,
+            segment_body_max: Self::default_segment_body_max(),
         })
+    }
+
+    /// The production maximum size of a segment body, in bytes.
+    #[must_use]
+    pub const fn default_segment_body_max() -> usize {
+        fbx_budget::SEGMENT_BODY_MAX
+    }
+
+    /// Sets a smaller segment body limit for this writer and its archiver.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the limit is zero or exceeds the production maximum.
+    pub fn with_segment_body_max(mut self, max: usize) -> Result<Self, IoError> {
+        if max == 0 || max > Self::default_segment_body_max() {
+            return Err(IoError::invalid("invalid segment body limit"));
+        }
+        self.segment_body_max = max;
+        Ok(self)
     }
 
     /// Notes an operation that is not a statement (a decode, a replay chunk) in the trace, so a
@@ -447,6 +468,9 @@ impl JournalDb {
             .await
             .map_err(IoError::from_database)?;
             let segment = build(&txn, first, last).await?;
+            if !segment_fits(segment.bytes().len(), self.segment_body_max) {
+                return Err(IoError::invalid("segment exceeds the body limit"));
+            }
             txn.commit().await?;
             Ok(segment)
         })
@@ -485,7 +509,7 @@ impl JournalDb {
         .await
     }
 
-    /// The last record, from `first` on, of the generation that record `first` belongs to.
+    /// The last record from `first` that fits in one bounded segment of its generation.
     ///
     /// # Errors
     ///
@@ -493,16 +517,19 @@ impl JournalDb {
     pub async fn generation_end(&self, first: u64) -> Result<u64, IoError> {
         self.statement();
         bounded(async {
+            let max = i64::try_from(self.segment_body_max)
+                .map_err(|_e| IoError::invalid("segment limit out of range"))?;
             let last: Option<i64> = self
                 .client
                 .query_one(
-                    "SELECT max(seq) FROM journal
-                     WHERE seq >= $1 AND generation = (SELECT generation FROM journal WHERE seq = $1)",
-                    &[&seq_param(first)?],
+                    "SELECT public.fbx_generation_end($1, $2)",
+                    &[&seq_param(first)?, &max],
                 )
                 .await?
                 .get(0);
-            seq_value(last.ok_or_else(|| IoError::chain_break(format!("no record {first}")))?)
+            seq_value(last.ok_or_else(|| {
+                IoError::invalid("first record is missing or exceeds the segment body limit")
+            })?)
         })
         .await
     }
@@ -801,6 +828,110 @@ impl JournalDb {
         self.segment_keys(first).await
     }
 
+    /// One bounded page of the active chain's segment definitions, for the verifier's source
+    /// call (spec 1n section 3).
+    ///
+    /// Every row read and the head come from one statement, so they are one snapshot. `after` is
+    /// 0 or a segment end on the chain; `through`, when given, is a segment end at or below the
+    /// head and at or after `after`. The page rises by `first_seq`, and `next` is its last
+    /// `last_seq` unless the page ends at the head.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`IoError::is_invalid`] for a limit outside 1 to 100 or a cursor or `through`
+    /// that is not a segment end, with [`IoError::is_generation_changed`] if `generation` is not
+    /// the active one, with [`IoError::is_unavailable`] if no segment is defined, and on a
+    /// database error or a page that does not rise through the chain.
+    pub async fn segment_definitions(
+        &self,
+        asked_generation: Option<Generation>,
+        after: u64,
+        through: Option<u64>,
+        limit: i64,
+    ) -> Result<SegmentDefinitions, IoError> {
+        if !(1..=MAX_DEFINITION_PAGE).contains(&limit) {
+            return Err(IoError::invalid("a definition page of 1 to 100 segments"));
+        }
+        self.statement();
+        let after_seq = after;
+        let after = seq_param(after)?;
+        let through_seq = through;
+        let through = through.map(seq_param).transpose()?;
+        let page = limit
+            .checked_add(1)
+            .ok_or_else(|| IoError::invalid("a page limit above i64::MAX"))?;
+        bounded(async {
+            let rows = self
+                .client
+                .query(SEGMENT_DEFINITIONS, &[&after, &through, &page])
+                .await?;
+            let first = rows
+                .first()
+                .ok_or_else(|| IoError::unavailable("the journal has no defined segment"))?;
+            let defined: bool = first.get(0);
+            if !defined {
+                return Err(IoError::unavailable("the journal has no defined segment"));
+            }
+            let head_generation = generation(first.get(1))?;
+            let head_seq = seq_value(first.get(2))?;
+            let head = Checkpoint::new(
+                Position::new(head_generation, head_seq),
+                hash(first.get(3))?,
+            );
+            let active_generation = generation(first.get(10))?;
+            if asked_generation.is_some_and(|asked| asked != active_generation) {
+                return Err(IoError::generation_changed(active_generation));
+            }
+            if after_seq != 0 && !first.get::<_, bool>(4) {
+                return Err(IoError::invalid("the cursor is not a segment end"));
+            }
+            if let Some(through_seq) = through_seq {
+                let end: bool = first.get(5);
+                if !end || through_seq > head_seq || through_seq < after_seq {
+                    return Err(IoError::invalid(
+                        "through is not a segment end between the cursor and the head",
+                    ));
+                }
+            }
+            let mut segments = Vec::new();
+            let mut expected = after_seq.checked_add(1);
+            for row in &rows {
+                let Some(first_seq) = row.get::<_, Option<i64>>(7) else {
+                    continue;
+                };
+                let first_seq = seq_value(first_seq)?;
+                let last_seq = seq_value(row.get(8))?;
+                if expected != Some(first_seq) || last_seq < first_seq {
+                    return Err(IoError::chain_break(
+                        "the definition page does not rise through the chain",
+                    ));
+                }
+                segments.push(SegmentDefinition {
+                    generation: generation(row.get(6))?,
+                    first_seq,
+                    last_seq,
+                    end_hash: hash(row.get(9))?,
+                });
+                expected = last_seq.checked_add(1);
+            }
+            let limit = usize::try_from(limit)
+                .map_err(|_e| IoError::invalid("a page limit above usize::MAX"))?;
+            if segments.len() > limit {
+                segments.truncate(limit);
+            }
+            let next = segments
+                .last()
+                .and_then(|s| (s.last_seq < head_seq).then_some(s.last_seq));
+            Ok(SegmentDefinitions {
+                generation: active_generation,
+                head,
+                segments,
+                next,
+            })
+        })
+        .await
+    }
+
     async fn segment_keys(&self, first: u64) -> Result<Vec<SegmentKey>, IoError> {
         bounded(async {
             self.client
@@ -890,6 +1021,25 @@ async fn build(client: &impl GenericClient, first: u64, last: u64) -> Result<Seg
     Ok(Segment::cut(&records)?)
 }
 
+/// The most segments one definition page may hold (spec 1n section 3).
+const MAX_DEFINITION_PAGE: i64 = 100;
+/// The query used to page segment definitions.
+pub const SEGMENT_DEFINITIONS: &str = "
+WITH head AS (
+  SELECT generation, last, end_hash FROM segment ORDER BY first DESC LIMIT 1
+), page AS (
+  SELECT generation, first, last, end_hash FROM segment
+  WHERE first > $1 AND ($2::bigint IS NULL OR last <= $2)
+  ORDER BY first LIMIT $3
+)
+SELECT EXISTS (SELECT 1 FROM head),
+       (SELECT generation FROM head), (SELECT last FROM head),
+       (SELECT end_hash FROM head),
+       EXISTS (SELECT 1 FROM segment WHERE last = $1),
+       EXISTS (SELECT 1 FROM segment WHERE last = $2),
+       p.generation, p.first, p.last, p.end_hash,
+       (SELECT generation FROM journal ORDER BY seq DESC LIMIT 1)
+FROM (SELECT 1) AS one LEFT JOIN page p ON true ORDER BY p.first";
 const KIND_PAGE: &str = "SELECT line FROM journal WHERE kind = $1 AND seq > $2 AND seq <= $3 \
                          ORDER BY seq LIMIT $4";
 const NEWEST_OF_KIND: &str = "SELECT line FROM journal WHERE kind = $1 AND seq > $2 \
@@ -958,6 +1108,39 @@ fn generation(bytes: &[u8]) -> Result<Generation, IoError> {
     Ok(Generation::new(u128::from_be_bytes(raw)))
 }
 
+fn hash(bytes: &[u8]) -> Result<RecordHash, IoError> {
+    let raw: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_e| IoError::invalid("a hash is not 32 bytes"))?;
+    Ok(RecordHash::from_bytes(raw))
+}
+
+/// One segment of the active chain, as the verifier's source call serves it (spec 1n section 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SegmentDefinition {
+    /// The segment's generation, which an inherited segment keeps.
+    pub generation: Generation,
+    /// The first record's sequence number.
+    pub first_seq: u64,
+    /// The last record's sequence number.
+    pub last_seq: u64,
+    /// The hash of the record at `last_seq`.
+    pub end_hash: RecordHash,
+}
+
+/// One bounded page of active-chain segment definitions (spec 1n section 3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SegmentDefinitions {
+    /// The active generation.
+    pub generation: Generation,
+    /// The chain's last defined record and its hash.
+    pub head: Checkpoint,
+    /// The page's segments, in active-chain order.
+    pub segments: Vec<SegmentDefinition>,
+    /// The last `last_seq`, or `None` when the page ends at the head.
+    pub next: Option<u64>,
+}
+
 /// An outcome made public by its segment's confirmation (record format 2, section 2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Published {
@@ -974,6 +1157,10 @@ pub struct Published {
     /// Whether a recovery on the active chain lies between the segment and its confirmation:
     /// the report "may have been published earlier".
     pub earlier: bool,
+}
+
+fn segment_fits(size: usize, limit: usize) -> bool {
+    size <= limit
 }
 
 #[cfg(test)]

@@ -160,6 +160,10 @@ pub fn operator_api(service: crate::http::ServiceHandle) -> Router {
 pub fn verifier_api(service: crate::http::ServiceHandle) -> Router {
     Router::new()
         .route(
+            "/internal/v1/segment_definitions",
+            axum::routing::get(segment_definitions),
+        )
+        .route(
             "/internal/v1/verified_run",
             axum::routing::post(publish_verified_run),
         )
@@ -670,6 +674,33 @@ async fn lease(
         Ok(token) => (
             StatusCode::OK,
             axum::Json(serde_json::json!({"token":token, "lease_ms":service.custody_lease_ms()})),
+        ),
+        Err(error) => failed(&error),
+    }
+}
+
+async fn segment_definitions(
+    State(service): State<crate::http::ServiceHandle>,
+    query: Result<
+        axum::extract::Query<crate::internal_protocol::SegmentDefinitionsQuery>,
+        QueryRejection,
+    >,
+) -> Reply {
+    let Ok(axum::extract::Query(query)) = query else {
+        return malformed();
+    };
+    match service
+        .segment_definitions(
+            query.generation.map(|generation| generation.0),
+            query.after.map_or(0, |after| after.0),
+            query.through.map(|through| through.0),
+            query.limit.map_or(100, |limit| limit.0),
+        )
+        .await
+    {
+        Ok(page) => (
+            StatusCode::OK,
+            axum::Json(crate::internal_protocol::segment_definitions_answer(&page)),
         ),
         Err(error) => failed(&error),
     }

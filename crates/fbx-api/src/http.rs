@@ -15,8 +15,8 @@ use axum::{Json, Router};
 use fbx_core::engine::{EngineConfig, Place, QueuedRequest, Reply, TimeInForce};
 use fbx_core::{AccountId, Lots, OrderId, Price, Side};
 use fbx_journal::{
-    Asset, Block, BroadcastResult, CustodyEvent, Identity, MAX_JSON_INT, MarketLimits, OperatorKey,
-    Position, reject_name,
+    Asset, Block, BroadcastResult, CustodyEvent, Generation, Identity, MAX_JSON_INT, MarketLimits,
+    OperatorKey, Position, reject_name,
 };
 use fbx_server::{Handled, Markets, Request, Writer};
 use hmac::Mac;
@@ -197,6 +197,34 @@ impl ServiceHandle {
         let (reply, receive) = oneshot::channel();
         self.commands
             .send(Command::VerifiedRunPosition { reply })
+            .await
+            .map_err(|e| crate::CustodyError::Failed(e.to_string()))?;
+        receive
+            .await
+            .map_err(|e| crate::CustodyError::Failed(e.to_string()))?
+    }
+
+    /// Reads one page of the active chain's segment definitions (spec 1n section 3).
+    ///
+    /// # Errors
+    /// Refuses a generation that is no longer active, a cursor, bound or limit the chain does
+    /// not allow, and fails when the journal cannot be read or the service has stopped.
+    pub async fn segment_definitions(
+        &self,
+        generation: Option<Generation>,
+        after: u64,
+        through: Option<u64>,
+        limit: i64,
+    ) -> Result<fbx_io::SegmentDefinitions, crate::CustodyError> {
+        let (reply, receive) = oneshot::channel();
+        self.commands
+            .send(Command::SegmentDefinitions {
+                generation,
+                after,
+                through,
+                limit,
+                reply,
+            })
             .await
             .map_err(|e| crate::CustodyError::Failed(e.to_string()))?;
         receive
@@ -1313,6 +1341,13 @@ enum Command {
     VerifiedRunPosition {
         reply: oneshot::Sender<Result<crate::BackupPosition, crate::CustodyError>>,
     },
+    SegmentDefinitions {
+        generation: Option<Generation>,
+        after: u64,
+        through: Option<u64>,
+        limit: i64,
+        reply: oneshot::Sender<Result<fbx_io::SegmentDefinitions, crate::CustodyError>>,
+    },
     ChangeScopes {
         change: crate::keys::PendingChange,
         reply: oneshot::Sender<Result<Position, String>>,
@@ -2164,6 +2199,7 @@ async fn run<C: Clock + 'static, F: Feed>(
                     Command::VerifiedRun { position, hash, reply } => { let _ = reply.send(Ok(service.verified_run(position, hash))); }
                     Command::PublishVerifiedRun { position, hash, reply } => { let _ = reply.send(service.publish_verified_run(position, hash)); }
                     Command::VerifiedRunPosition { reply } => { let _ = reply.send(service.verified_run_position()); }
+                    Command::SegmentDefinitions { generation, after, through, limit, reply } => { let _ = reply.send(service.segment_definitions(generation, after, through, limit).await); }
                     Command::ChangeScopes { change, reply } => { let _ = reply.send(service.change_key_scopes(change).await.map_err(|e| e.to_string())); }
                     Command::RevokeKey { account, id, reply } => { let _ = reply.send(service.revoke_key(account, id).await.map_err(|e| e.to_string())); }
                     Command::CreateKey { creation, reply } => { let _ = reply.send(create_key_answer(&mut service, creation).await); }
@@ -3004,6 +3040,7 @@ impl Command {
                 )));
                 return;
             }
+            Self::SegmentDefinitions { reply, .. } => return stopped_custody(reply),
             Self::CreateKey { reply, .. } => {
                 let _ = reply.send(Err(CreationError::Failed));
                 return;

@@ -375,6 +375,34 @@ impl<'de> Deserialize<'de> for GenerationText {
     }
 }
 
+/// A canonical decimal query value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Decimal(pub u64);
+
+impl<'de> Deserialize<'de> for Decimal {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        canonical_decimal(&text)
+            .and_then(|n| u64::try_from(n).ok())
+            .map(Self)
+            .ok_or_else(|| de::Error::custom("expected a canonical decimal"))
+    }
+}
+
+/// A page limit: a canonical decimal that fits an `i64`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageLimit(pub i64);
+
+impl<'de> Deserialize<'de> for PageLimit {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        canonical_decimal(&text)
+            .and_then(|n| i64::try_from(n).ok())
+            .map(Self)
+            .ok_or_else(|| de::Error::custom("expected a canonical decimal"))
+    }
+}
+
 /// A trusted time, as YYYY-MM-DDThh:mm:ss.ffffffZ.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TimeText(pub UtcMicros);
@@ -811,6 +839,20 @@ pub struct Lease {
 pub struct RailQuery {
     /// The requested rail.
     pub rail: Rail,
+}
+
+/// A verifier's segment-definition page request (spec 1n section 3).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SegmentDefinitionsQuery {
+    /// The walk's generation; when given, it must be the active one.
+    pub generation: Option<GenerationText>,
+    /// The segment end the page follows, 0 for the first page.
+    pub after: Option<Decimal>,
+    /// The segment end the page stops at.
+    pub through: Option<Decimal>,
+    /// A page of 1 to 100 segments; 100 when not given.
+    pub limit: Option<PageLimit>,
 }
 
 /// A fenced address assignment.
@@ -1512,6 +1554,28 @@ impl VerifiedRunAnswer {
     }
 }
 
+/// A segment-definition page's answer: the active generation, the head the walk keeps, the
+/// page's segments with their original generations, and the next cursor (spec 1n section 3).
+#[must_use]
+pub fn segment_definitions_answer(page: &fbx_io::SegmentDefinitions) -> Value {
+    serde_json::json!({
+        "generation": format!("{:032x}", page.generation.get()),
+        "head": {
+            "seq": page.head.position.seq(),
+            "hash": page.head.hash.to_string(),
+        },
+        "segments": page.segments.iter().map(|segment| {
+            serde_json::json!({
+                "generation": format!("{:032x}", segment.generation.get()),
+                "first_seq": segment.first_seq,
+                "last_seq": segment.last_seq,
+                "end_hash": segment.end_hash.to_string(),
+            })
+        }).collect::<Vec<Value>>(),
+        "next": page.next,
+    })
+}
+
 /// Maps a custody service failure to its internal HTTP status and JSON answer.
 #[must_use]
 pub fn error_answer(error: &crate::CustodyError) -> (u16, serde_json::Value) {
@@ -1519,6 +1583,8 @@ pub fn error_answer(error: &crate::CustodyError) -> (u16, serde_json::Value) {
         crate::CustodyError::Held => (409, serde_json::json!({"code": "held"})),
         crate::CustodyError::Lease => (409, serde_json::json!({"code": "lease"})),
         crate::CustodyError::Backup => (503, serde_json::json!({"code": "backup"})),
+        crate::CustodyError::Generation => (409, serde_json::json!({"code": "generation"})),
+        crate::CustodyError::Malformed => (400, serde_json::json!({"code": "malformed"})),
         crate::CustodyError::Refused(reason) => (
             409,
             serde_json::json!({"code": "refused", "reason": reason}),

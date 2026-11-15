@@ -76,6 +76,8 @@ pub const FEED_EVERY: Duration = ms(1_000);
 pub const FEED_FETCH_BOUND: Duration = ms(2_000);
 /// The largest feed body read, in bytes.
 pub const FEED_BODY_MAX: usize = 64 * 1024;
+/// The largest segment body, in bytes.
+pub const SEGMENT_BODY_MAX: usize = 4 * 1024 * 1024;
 /// The shortest lease the exchange runs with: the shortest for which every path's worst gap
 /// fits, a bucket put being the longest step.
 pub const MIN_LEASE: Duration = ms(15_000);

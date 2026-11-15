@@ -166,6 +166,18 @@ impl WriterError {
     pub const fn is_fenced(&self) -> bool {
         matches!(&self.kind, Kind::Io(e) if e.is_fenced())
     }
+
+    /// A reader asked for another generation than the active one (spec 1n section 3).
+    #[must_use]
+    pub const fn is_generation_changed(&self) -> bool {
+        matches!(&self.kind, Kind::Io(e) if e.is_generation_changed())
+    }
+
+    /// A paging request is not one the active chain allows (spec 1n section 3).
+    #[must_use]
+    pub const fn is_invalid(&self) -> bool {
+        matches!(&self.kind, Kind::Io(e) if e.is_invalid())
+    }
 }
 
 impl fmt::Display for WriterError {

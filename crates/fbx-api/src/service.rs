@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use fbx_core::Price;
 use fbx_journal::{
-    Block, BroadcastResult, CustodyEvent, Identity, MAX_JSON_INT, Position, SkipReason, UtcMicros,
+    Block, BroadcastResult, CustodyEvent, Generation, Identity, MAX_JSON_INT, Position, SkipReason,
+    UtcMicros,
 };
 use fbx_server::{
     DispositionView, Handled, Landing, Request, Resume, Writer, WriterError, identity_json,
@@ -72,6 +73,10 @@ pub enum CustodyError {
     Lease,
     /// No verified backup position is inside the freshness bound (spec 1o section 1).
     Backup,
+    /// The walk's generation is no longer the active one (spec 1n section 3).
+    Generation,
+    /// The page request is not a valid cursor, bound or limit (spec 1n section 3).
+    Malformed,
     /// The writer refused the request without writing.
     Refused(String),
     /// The writer failed.
@@ -1382,6 +1387,34 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
         } else {
             Err(CustodyError::Backup)
         }
+    }
+
+    /// Reads one bounded page of the active chain's segment definitions (spec 1n section 3).
+    ///
+    /// # Errors
+    ///
+    /// [`CustodyError::Generation`] if `generation` is not the active one,
+    /// [`CustodyError::Malformed`] for a cursor, bound or limit the chain does not allow, and
+    /// [`CustodyError::Failed`] if the journal cannot answer.
+    pub async fn segment_definitions(
+        &mut self,
+        generation: Option<Generation>,
+        after: u64,
+        through: Option<u64>,
+        limit: i64,
+    ) -> Result<fbx_io::SegmentDefinitions, CustodyError> {
+        self.writer
+            .segment_definitions(generation, after, through, limit)
+            .await
+            .map_err(|error| {
+                if error.is_generation_changed() {
+                    CustodyError::Generation
+                } else if error.is_invalid() {
+                    CustodyError::Malformed
+                } else {
+                    CustodyError::Failed(error.to_string())
+                }
+            })
     }
 
     pub(crate) fn address_inside(&mut self, position: Position) -> bool {
