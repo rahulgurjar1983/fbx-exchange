@@ -2831,3 +2831,261 @@ async fn clients_off_the_allowlist_are_refused(
         "a leaf outside the allowlist is refused"
     );
 }
+
+fn authority() -> (rcgen::Issuer<'static, rcgen::KeyPair>, String) {
+    let key = rcgen::KeyPair::generate().expect("a ca key");
+    let mut params = rcgen::CertificateParams::new(Vec::new()).expect("ca params");
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    params.key_usages.push(rcgen::KeyUsagePurpose::KeyCertSign);
+    let cert = params.self_signed(&key).expect("a ca");
+    let pem = cert.pem();
+    (rcgen::Issuer::new(params, key), pem)
+}
+
+fn client_leaf(issuer: &rcgen::Issuer<'_, rcgen::KeyPair>) -> (rcgen::Certificate, rcgen::KeyPair) {
+    let key = rcgen::KeyPair::generate().expect("a leaf key");
+    let mut params =
+        rcgen::CertificateParams::new(vec!["localhost".to_owned()]).expect("leaf params");
+    params
+        .extended_key_usages
+        .push(rcgen::ExtendedKeyUsagePurpose::ClientAuth);
+    (params.signed_by(&key, issuer).expect("a leaf"), key)
+}
+
+fn limits_change_with_blank_signatures() -> String {
+    serde_json::json!({
+        "limits": {
+            "BTC": {"ceiling": "2100000000000000", "day": "5000000", "exchange_day": null, "net": null},
+            "ETH": {"ceiling": "1000000000000000000000000000", "day": null, "exchange_day": null, "net": null},
+            "TRX": {"ceiling": "1000000000000000000", "day": null, "exchange_day": null, "net": null},
+            "USDT": {"ceiling": "1000000000000000000", "day": "5000000000", "exchange_day": null, "net": null},
+        },
+        "markets": {
+            "BTC-USDT": {
+                "max_lots": 100,
+                "max_open": 50,
+                "max_price": 11_000_000,
+                "max_value": "500000000",
+                "min_price": 9_000_000,
+            },
+        },
+        "nonce": "05".repeat(16),
+        "operators": [
+            {"operator": "11".repeat(32), "signature": "00".repeat(64)},
+            {"operator": "22".repeat(32), "signature": "00".repeat(64)},
+        ],
+    })
+    .to_string()
+}
+
+fn internal_url(port: u16, path: &str) -> String {
+    format!("https://localhost:{port}{path}")
+}
+
+fn mutual_tls_client(server_pem: &str, cert_pem: &str, key_pem: &str) -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .add_root_certificate(
+            reqwest::Certificate::from_pem(server_pem.as_bytes()).expect("a root"),
+        )
+        .identity(
+            reqwest::Identity::from_pem(format!("{cert_pem}{key_pem}").as_bytes())
+                .expect("an identity"),
+        )
+        .build()
+        .expect("a client")
+}
+
+async fn operator_post_is_refused(client: &reqwest::Client, url: String, body: String) {
+    let response = client
+        .post(url)
+        .header("content-type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .expect("the operator listener serves its writes");
+    let status = response.status().as_u16();
+    let answer: serde_json::Value =
+        serde_json::from_str(&response.text().await.expect("an answer")).expect("an answer");
+    assert_eq!(
+        (status, answer["code"].as_str()),
+        (409, Some("refused")),
+        "{answer}"
+    );
+}
+
+async fn listeners_serve_only_their_own_routes(
+    operator_client: &reqwest::Client,
+    custody_client: &reqwest::Client,
+    operator_port: u16,
+    custody_port: u16,
+    house: &str,
+) {
+    let response = operator_client
+        .get(internal_url(operator_port, "/internal/v1/lease"))
+        .send()
+        .await
+        .expect("the operator listener answers");
+    assert_eq!(
+        response.status().as_u16(),
+        404,
+        "the operator listener serves only operator routes"
+    );
+    let response = custody_client
+        .post(internal_url(custody_port, "/operator/v1/house_address"))
+        .header("content-type", "application/json")
+        .body(house.to_owned())
+        .send()
+        .await
+        .expect("the custody listener answers");
+    assert_eq!(
+        response.status().as_u16(),
+        404,
+        "the custody listener serves only custody routes"
+    );
+}
+
+async fn cross_role_credentials_are_refused(
+    operator_client: &reqwest::Client,
+    custody_client: &reqwest::Client,
+    operator_port: u16,
+    custody_port: u16,
+    server_pem: &str,
+    house: &str,
+) {
+    assert!(
+        custody_client
+            .get(internal_url(operator_port, "/internal/v1/lease"))
+            .send()
+            .await
+            .is_err(),
+        "custody credentials are refused by the operator listener"
+    );
+    assert!(
+        operator_client
+            .get(internal_url(custody_port, "/internal/v1/lease"))
+            .send()
+            .await
+            .is_err(),
+        "operator credentials are refused by the custody listener"
+    );
+    let anonymous = reqwest::Client::builder()
+        .no_proxy()
+        .add_root_certificate(
+            reqwest::Certificate::from_pem(server_pem.as_bytes()).expect("a root"),
+        )
+        .build()
+        .expect("a client");
+    assert!(
+        anonymous
+            .post(internal_url(operator_port, "/operator/v1/house_address"))
+            .header("content-type", "application/json")
+            .body(house.to_owned())
+            .send()
+            .await
+            .is_err(),
+        "a client without a certificate is refused by the operator listener"
+    );
+}
+
+#[tokio::test]
+async fn custody_credentials_cannot_reach_operator_writes() {
+    use rcgen::PublicKeyData;
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().expect("a directory");
+    let (custody_issuer, custody_ca) = authority();
+    let (operator_issuer, operator_ca) = authority();
+    let (custody_cert, custody_key) = client_leaf(&custody_issuer);
+    let (operator_cert, operator_key) = client_leaf(&operator_issuer);
+    let server =
+        rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).expect("a server cert");
+    let custody_ca_path = owner_file(dir.path(), "custody-ca.pem", &custody_ca);
+    let operator_ca_path = owner_file(dir.path(), "operator-ca.pem", &operator_ca);
+    let cert_path = owner_file(dir.path(), "internal.pem", &server.cert.pem());
+    let key_path = owner_file(
+        dir.path(),
+        "internal-key.pem",
+        &server.signing_key.serialize_pem(),
+    );
+    let custody = free_port();
+    let operator = free_port();
+    let settings = [
+        ("FBX_CUSTODY_LISTEN".to_owned(), custody.to_string()),
+        (
+            "FBX_CUSTODY_CA".to_owned(),
+            custody_ca_path.display().to_string(),
+        ),
+        (
+            "FBX_CUSTODY_LEAF_KEYS".to_owned(),
+            hex::encode(Sha256::digest(custody_key.subject_public_key_info())),
+        ),
+        ("FBX_OPERATOR_LISTEN".to_owned(), operator.to_string()),
+        (
+            "FBX_OPERATOR_CA".to_owned(),
+            operator_ca_path.display().to_string(),
+        ),
+        (
+            "FBX_OPERATOR_LEAF_KEYS".to_owned(),
+            hex::encode(Sha256::digest(operator_key.subject_public_key_info())),
+        ),
+        (
+            "FBX_INTERNAL_CERT".to_owned(),
+            cert_path.display().to_string(),
+        ),
+        (
+            "FBX_INTERNAL_KEY".to_owned(),
+            key_path.display().to_string(),
+        ),
+    ];
+    let overrides: Vec<(&str, &str)> = settings
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    let mut x = exchange_with(SYNCED, &overrides).await;
+    x.serving().await;
+    let server_pem = server.cert.pem();
+    let operator_client = mutual_tls_client(
+        &server_pem,
+        &operator_cert.pem(),
+        &operator_key.serialize_pem(),
+    );
+    let custody_client = mutual_tls_client(
+        &server_pem,
+        &custody_cert.pem(),
+        &custody_key.serialize_pem(),
+    );
+    let house = serde_json::json!({
+        "rail": "BTC/bitcoin-regtest",
+        "address": "bcrt1qhouseaddressforoperatoraaaaaaaaaaaa",
+    })
+    .to_string();
+    operator_post_is_refused(
+        &operator_client,
+        internal_url(operator.port(), "/operator/v1/house_address"),
+        house.clone(),
+    )
+    .await;
+    operator_post_is_refused(
+        &operator_client,
+        internal_url(operator.port(), "/operator/v1/limits_change"),
+        limits_change_with_blank_signatures(),
+    )
+    .await;
+    listeners_serve_only_their_own_routes(
+        &operator_client,
+        &custody_client,
+        operator.port(),
+        custody.port(),
+        &house,
+    )
+    .await;
+    cross_role_credentials_are_refused(
+        &operator_client,
+        &custody_client,
+        operator.port(),
+        custody.port(),
+        &server_pem,
+        &house,
+    )
+    .await;
+}

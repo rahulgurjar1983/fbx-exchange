@@ -22,9 +22,9 @@ use fbx_api::{
 use fbx_core::{AccountId, Price};
 use fbx_io::{JournalDb, SegmentStore, install};
 use fbx_journal::{
-    AttemptKind, Block, Body, BroadcastResult, Chain, Checkpoint, Custody, CustodyEvent,
-    Generation, Identity, Limits, MarketLimits, OperatorKey, OperatorSignature, Position, Record,
-    RecordFormat, Segment, SegmentKey, Stop, UtcMicros, walk,
+    AdjustReason, Asset, AttemptKind, Block, Body, BroadcastResult, Chain, Checkpoint, Custody,
+    CustodyEvent, Generation, Identity, Limits, MarketLimits, OperatorKey, OperatorSignature,
+    Position, Record, RecordFormat, Segment, SegmentKey, Stop, UtcMicros, walk,
 };
 use fbx_server::{Request, Writer};
 use fbx_test_db::Dropped;
@@ -8149,6 +8149,302 @@ async fn writer_refusals_and_unavailable_records_have_distinct_answers() {
     assert_eq!(status, 503, "{unavailable}");
     assert_eq!(unavailable["code"], "unavailable", "{unavailable}");
     s.parts.cut.mend();
+}
+
+const BLANK_OPERATOR_SIGNATURE: OperatorSignature = OperatorSignature {
+    operator: OperatorKey::from_bytes([0; 32]),
+    signature: [0; 64],
+};
+
+fn signed_operators(event: &CustodyEvent) -> Value {
+    let message = event.signed_message().expect("a signed call");
+    let mut operators = operator_keys().map(|key| OperatorSignature {
+        operator: OperatorKey::from_bytes(key.verifying_key().to_bytes()),
+        signature: key.sign(&message).to_bytes(),
+    });
+    operators.sort_by_key(|signature| signature.operator);
+    Value::Array(
+        operators
+            .iter()
+            .map(|signature| {
+                json!({
+                    "operator": hex(signature.operator.as_bytes()),
+                    "signature": hex(&signature.signature),
+                })
+            })
+            .collect(),
+    )
+}
+
+fn house_adjust_call(amount: i128, nonce: u128) -> Value {
+    let event = CustodyEvent::HouseAdjusted {
+        asset: Asset::Btc,
+        amount,
+        reason: AdjustReason::Loss,
+        nonce,
+        evidence: "a reversed transfer".to_owned(),
+        operators: [BLANK_OPERATOR_SIGNATURE; 2],
+    };
+    let operators = signed_operators(&event);
+    json!({
+        "asset": "BTC",
+        "amount": amount.to_string(),
+        "reason": "loss",
+        "evidence": "a reversed transfer",
+        "nonce": format!("{nonce:032x}"),
+        "operators": operators,
+    })
+}
+
+fn limits_change_call(nonce: u128) -> Value {
+    let event = CustodyEvent::LimitsChanged {
+        limits: Box::new(Limits::certification().with_markets(LOWERED)),
+        nonce,
+        operators: [BLANK_OPERATOR_SIGNATURE; 2],
+    };
+    let operators = signed_operators(&event);
+    json!({
+        "limits": {
+            "BTC": {"ceiling": "2100000000000000", "day": "5000000", "exchange_day": null, "net": null},
+            "ETH": {"ceiling": "1000000000000000000000000000", "day": null, "exchange_day": null, "net": null},
+            "TRX": {"ceiling": "1000000000000000000", "day": null, "exchange_day": null, "net": null},
+            "USDT": {"ceiling": "1000000000000000000", "day": "5000000000", "exchange_day": null, "net": null},
+        },
+        "markets": {
+            "BTC-USDT": {
+                "max_lots": LOWERED.max_lots,
+                "max_open": LOWERED.max_open,
+                "max_price": LOWERED.max_price,
+                "max_value": LOWERED.max_value.to_string(),
+                "min_price": LOWERED.min_price,
+            },
+        },
+        "nonce": format!("{nonce:032x}"),
+        "operators": operators,
+    })
+}
+
+fn with_field(mut body: Value, name: &str, value: Value) -> Value {
+    body.as_object_mut()
+        .expect("an object")
+        .insert(name.to_owned(), value);
+    body
+}
+
+fn without_field(mut body: Value, name: &str) -> Value {
+    body.as_object_mut().expect("an object").remove(name);
+    body
+}
+
+#[tokio::test]
+async fn house_address_and_suspense_credit_repeat_their_first_positions() {
+    let p = parts().await;
+    let mut writer = custody_address_writer(&p).await;
+    let rail = "BTC/bitcoin-regtest";
+    let unassigned = "bcrt1qunassignedaddressfornobodyaaaaaaaa";
+    writer
+        .credit(
+            rail,
+            writer_identity(100_000_000, 21, unassigned, None),
+            Block {
+                hash: [21; 32],
+                height: 21,
+            },
+            now_micros(),
+        )
+        .await
+        .expect("a suspense disposition");
+    archive_all(&mut writer).await;
+    let s = Box::pin(serve_writer(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        config(),
+        writer,
+    ))
+    .await;
+    let operator = || fbx_api::internal::operator_api(s.app.service_handle());
+    let house = json!({
+        "rail": rail,
+        "address": "bcrt1qhouseaddressforoperatoraaaaaaaaaaaa",
+    });
+    let (status, first) = post_json(operator(), "/operator/v1/house_address", house.clone()).await;
+    assert_eq!(status, 200, "{first}");
+    assert_eq!(first["first"], true, "{first}");
+    let head = s.app.journal_head().await.expect("head");
+    let (status, repeat) = post_json(operator(), "/operator/v1/house_address", house).await;
+    assert_eq!(status, 200, "{repeat}");
+    assert_eq!(repeat["first"], false, "{repeat}");
+    assert_eq!(repeat["position"], first["position"], "{repeat}");
+    assert_eq!(
+        s.app.journal_head().await.expect("head"),
+        head,
+        "a house_address repeat writes nothing"
+    );
+    let credit = json!({
+        "identity": watch_identity("100000000", 21, unassigned, None),
+        "occurrence": 1,
+        "account": format!("{:032x}", A.get()),
+        "operator": "11".repeat(32),
+        "evidence": "the transfer was ours",
+    });
+    let (status, first) =
+        post_json(operator(), "/operator/v1/suspense_credit", credit.clone()).await;
+    assert_eq!(status, 200, "{first}");
+    assert_eq!(first["first"], true, "{first}");
+    let head = s.app.journal_head().await.expect("head");
+    let (status, repeat) = post_json(operator(), "/operator/v1/suspense_credit", credit).await;
+    assert_eq!(status, 200, "{repeat}");
+    assert_eq!(repeat["first"], false, "{repeat}");
+    assert_eq!(repeat["position"], first["position"], "{repeat}");
+    assert_eq!(
+        s.app.journal_head().await.expect("head"),
+        head,
+        "a suspense_credit repeat writes nothing"
+    );
+}
+
+#[tokio::test]
+async fn house_adjust_and_limits_change_refuse_reused_nonces() {
+    let p = parts().await;
+    let mut writer = custody_address_writer(&p).await;
+    archive_all(&mut writer).await;
+    let s = Box::pin(serve_writer(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        config(),
+        writer,
+    ))
+    .await;
+    let operator = || fbx_api::internal::operator_api(s.app.service_handle());
+    let adjust = house_adjust_call(-1_000_000, 1);
+    let (status, first) = post_json(operator(), "/operator/v1/house_adjust", adjust.clone()).await;
+    assert_eq!(status, 200, "{first}");
+    assert_eq!(first["first"], true, "{first}");
+    let head = s.app.journal_head().await.expect("head");
+    let (status, reused) = post_json(operator(), "/operator/v1/house_adjust", adjust).await;
+    assert_eq!(status, 409, "{reused}");
+    assert_eq!(reused["code"], "refused", "{reused}");
+    assert!(
+        reused["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("nonce")),
+        "{reused}"
+    );
+    assert_eq!(
+        s.app.journal_head().await.expect("head"),
+        head,
+        "a reused nonce writes nothing"
+    );
+    let change = limits_change_call(2);
+    let (status, first) = post_json(operator(), "/operator/v1/limits_change", change.clone()).await;
+    assert_eq!(status, 200, "{first}");
+    assert_eq!(first["first"], true, "{first}");
+    let head = s.app.journal_head().await.expect("head");
+    let (status, reused) = post_json(operator(), "/operator/v1/limits_change", change).await;
+    assert_eq!(status, 409, "{reused}");
+    assert_eq!(reused["code"], "refused", "{reused}");
+    assert!(
+        reused["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("nonce")),
+        "{reused}"
+    );
+    assert_eq!(
+        s.app.journal_head().await.expect("head"),
+        head,
+        "a reused nonce writes nothing"
+    );
+}
+
+#[tokio::test]
+async fn operator_calls_reject_bad_fields_and_do_not_require_a_custody_lease() {
+    let p = parts().await;
+    let mut writer = custody_address_writer(&p).await;
+    let rail = "BTC/bitcoin-regtest";
+    let unassigned = "bcrt1qunassignedaddressfornobodyaaaaaaaa";
+    writer
+        .credit(
+            rail,
+            writer_identity(100_000_000, 22, unassigned, None),
+            Block {
+                hash: [22; 32],
+                height: 22,
+            },
+            now_micros(),
+        )
+        .await
+        .expect("a suspense disposition");
+    archive_all(&mut writer).await;
+    let s = Box::pin(serve_writer(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        config(),
+        writer,
+    ))
+    .await;
+    let operator = || fbx_api::internal::operator_api(s.app.service_handle());
+    let holder = "00000000000000000000000000000001";
+    let calls = [
+        (
+            "/operator/v1/house_address",
+            json!({
+                "rail": rail,
+                "address": "bcrt1qhouseaddressforoperatoraaaaaaaaaaaa",
+            }),
+            "rail",
+        ),
+        (
+            "/operator/v1/suspense_credit",
+            json!({
+                "identity": watch_identity("100000000", 22, unassigned, None),
+                "occurrence": 1,
+                "account": format!("{:032x}", A.get()),
+                "operator": "11".repeat(32),
+                "evidence": "the transfer was ours",
+            }),
+            "identity",
+        ),
+        (
+            "/operator/v1/house_adjust",
+            house_adjust_call(-1_000_000, 3),
+            "operators",
+        ),
+        ("/operator/v1/limits_change", limits_change_call(4), "nonce"),
+    ];
+    let head = s.app.journal_head().await.expect("head");
+    for (route, body, required) in &calls {
+        for field in ["holder", "token", "extra"] {
+            let value = if field == "holder" {
+                json!(holder)
+            } else {
+                json!(1)
+            };
+            let (status, answer) =
+                post_json(operator(), route, with_field(body.clone(), field, value)).await;
+            assert_eq!(status, 400, "{route} with {field}: {answer}");
+            assert_eq!(
+                answer["code"], "malformed",
+                "{route} with {field}: {answer}"
+            );
+        }
+        let (status, answer) =
+            post_json(operator(), route, without_field(body.clone(), required)).await;
+        assert_eq!(status, 400, "{route} without {required}: {answer}");
+        assert_eq!(
+            answer["code"], "malformed",
+            "{route} without {required}: {answer}"
+        );
+    }
+    assert_eq!(
+        s.app.journal_head().await.expect("head"),
+        head,
+        "malformed operator calls write nothing"
+    );
+    for (route, body, _) in calls {
+        let (status, answer) = post_json(operator(), route, body).await;
+        assert_eq!(status, 200, "{route} without a lease: {answer}");
+        assert_eq!(answer["first"], true, "{route}: {answer}");
+    }
 }
 
 async fn get_json(router: axum::Router, uri: &str) -> (u16, Value) {
