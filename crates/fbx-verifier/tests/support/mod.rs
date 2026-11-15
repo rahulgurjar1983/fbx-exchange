@@ -353,6 +353,7 @@ pub fn config() -> Config {
         retention: DAY,
         page: 100,
         audit_page: 1,
+        segment_body_max: fbx_budget::SEGMENT_BODY_MAX,
         replacement: None,
     }
 }

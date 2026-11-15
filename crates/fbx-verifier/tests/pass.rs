@@ -214,6 +214,101 @@ async fn a_changed_primary_legal_hold_stops_an_idle_pass() {
 }
 
 #[tokio::test]
+async fn a_matching_hold_on_both_copies_does_not_stop_an_idle_pass() {
+    let (w, records, dir) = ready().await;
+    let key = support::cut(&records, 21, 30).key().to_string();
+    for bucket in [&w.storage.primary, &w.storage.backup] {
+        w.storage
+            .s3
+            .put_object_legal_hold()
+            .bucket(bucket)
+            .key(&key)
+            .legal_hold(
+                aws_sdk_s3::types::ObjectLockLegalHold::builder()
+                    .status(aws_sdk_s3::types::ObjectLockLegalHoldStatus::On)
+                    .build(),
+            )
+            .send()
+            .await
+            .expect("hold");
+    }
+    let pass = w
+        .storage
+        .verifier(config())
+        .pass(&Source::new(&w.db), &path(&dir), Some(now()))
+        .await
+        .expect("pass");
+    assert!(matches!(pass.verdict, Verdict::Complete { .. }));
+    assert!(pass.verified_at.is_some());
+}
+
+#[tokio::test]
+async fn a_backup_only_hold_stops_an_idle_pass() {
+    let (w, records, dir) = ready().await;
+    let key = support::cut(&records, 21, 30).key().to_string();
+    w.storage
+        .s3
+        .put_object_legal_hold()
+        .bucket(&w.storage.backup)
+        .key(&key)
+        .legal_hold(
+            aws_sdk_s3::types::ObjectLockLegalHold::builder()
+                .status(aws_sdk_s3::types::ObjectLockLegalHoldStatus::On)
+                .build(),
+        )
+        .send()
+        .await
+        .expect("hold");
+    let pass = w
+        .storage
+        .verifier(config())
+        .pass(&Source::new(&w.db), &path(&dir), Some(now()))
+        .await
+        .expect("pass");
+    assert!(matches!(
+        pass.verdict,
+        Verdict::Stopped(Stop::Retention { .. })
+    ));
+}
+
+#[tokio::test]
+async fn uploaded_retention_is_derived_from_the_pinned_time() {
+    let w = world().await;
+    w.storage.put_primary("retention-test", b"test").await;
+    let head = w
+        .storage
+        .s3
+        .head_object()
+        .bucket(&w.storage.primary)
+        .key("retention-test")
+        .send()
+        .await
+        .expect("head");
+    let expected = support::T0
+        .checked_add(60_000)
+        .expect("time")
+        .checked_div(1_000)
+        .expect("millis")
+        .checked_add(
+            u64::try_from(
+                fbx_budget::RECORD_RETENTION
+                    .checked_sub(support::DAY)
+                    .expect("duration")
+                    .as_millis(),
+            )
+            .expect("millis"),
+        )
+        .expect("time");
+    assert_eq!(
+        head.object_lock_retain_until_date()
+            .expect("retention")
+            .to_millis()
+            .expect("millis"),
+        i64::try_from(expected).expect("time")
+    );
+}
+
+#[tokio::test]
 async fn a_second_version_in_the_backup_stops_the_pass() {
     let mut w = world().await;
     let records = g1(10);
@@ -780,12 +875,15 @@ async fn a_foreign_rail_in_a_later_segment_stops_the_pass() {
     assert_eq!(initial.verdict, Verdict::Complete { advanced: true });
     w.append(&records[20..]).await;
     w.define(21, 21).await;
+    let source = Source::new(&w.db);
     let pass = w
         .storage
         .verifier(config())
-        .pass(&Source::new(&w.db), &path(&dir), Some(now()))
+        .pass(&source, &path(&dir), Some(now()))
         .await
         .expect("pass");
+    assert_eq!(source.asked()[0].after, 20);
+    assert_eq!(source.asked()[0].generation, Some(G1));
     assert_eq!(
         pass.verdict,
         Verdict::Stopped(Stop::Mismatch(support::cut(&records, 21, 21).key()))

@@ -1139,7 +1139,53 @@ pub(crate) mod bounded_tests {
     async fn an_oversized_object_fails_the_body_read() {
         let bytes = vec![b'x'; SEGMENT_BODY_MAX.checked_add(1).expect("size")];
         let bucket = bucket(vec![response(&bytes)], false);
-        assert!(matches!(bucket.get(key()).await, Err(Failure::Storage(_))));
+        assert!(matches!(
+            bucket.get(key(), SEGMENT_BODY_MAX).await,
+            Err(Failure::Storage(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_object_just_under_the_limit_is_read() {
+        let bytes = vec![b'x'; fbx_budget::SEGMENT_BODY_MAX.checked_sub(1).expect("size")];
+        let bucket = bucket(vec![response(&bytes)], false);
+        assert_eq!(
+            bucket.get(key(), SEGMENT_BODY_MAX).await.expect("read"),
+            Some(bytes)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cycle_of_version_markers_fails() {
+        let a = b"<ListVersionsResult><IsTruncated>true</IsTruncated><NextKeyMarker>a</NextKeyMarker><NextVersionIdMarker>v</NextVersionIdMarker></ListVersionsResult>";
+        let b = b"<ListVersionsResult><IsTruncated>true</IsTruncated><NextKeyMarker>a</NextKeyMarker></ListVersionsResult>";
+        let bucket = bucket(vec![response(a), response(b), response(a)], false);
+        assert!(
+            matches!(bucket.versions(key()).await, Err(Failure::Storage(detail)) if detail.contains("marker"))
+        );
+    }
+
+    #[test]
+    fn absent_and_off_holds_match() {
+        use aws_sdk_s3::types::ObjectLockLegalHoldStatus::{Off, On};
+        assert_eq!(held(None), held(Some(&Off)));
+        assert_ne!(held(None), held(Some(&On)));
+    }
+
+    #[tokio::test]
+    async fn a_stalled_version_request_fails() {
+        let bucket = bucket(vec![vec![]], true);
+        assert!(
+            matches!(bucket.versions(key()).await, Err(Failure::Storage(detail)) if detail.contains("timed out"))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stalled_request_fails() {
+        let bucket = bucket(vec![vec![]], true);
+        assert!(
+            matches!(bucket.get(key(), SEGMENT_BODY_MAX).await, Err(Failure::Storage(detail)) if detail.contains("timed out"))
+        );
     }
 
     #[tokio::test]
@@ -1149,7 +1195,7 @@ pub(crate) mod bounded_tests {
             true,
         );
         assert!(
-            matches!(bucket.get(key()).await, Err(Failure::Storage(detail)) if detail.contains("timed out"))
+            matches!(bucket.get(key(), SEGMENT_BODY_MAX).await, Err(Failure::Storage(detail)) if detail.contains("timed out"))
         );
     }
 
@@ -1167,6 +1213,16 @@ pub(crate) mod bounded_tests {
             ],
             false,
         );
+    #[tokio::test]
+    async fn configured_body_limit_is_enforced() {
+        let bytes = vec![b'x'; 17];
+        let bucket = bucket(vec![response(&bytes)], false);
+        assert!(matches!(
+            bucket.get(key(), 16).await,
+            Err(Failure::Storage(_))
+        ));
+    }
+
         assert!(matches!(
             bucket.versions(key()).await,
             Err(Failure::Storage(_))

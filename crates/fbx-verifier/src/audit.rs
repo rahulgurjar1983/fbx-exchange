@@ -548,7 +548,7 @@ mod incomplete_tests {
     use crate::Config;
     use crate::verifier::bounded_tests::{bucket, response};
 
-    async fn incomplete(pages: Vec<Vec<u8>>) {
+    async fn incomplete(pages: Vec<Vec<u8>>, detail: &str) {
         let primary = bucket(pages, false);
         let backup = bucket(
             vec![response(
@@ -561,14 +561,57 @@ mod incomplete_tests {
         let report = verifier.audit(Some(UtcMicros::new(1))).await;
         assert!(!report.completed);
     }
+        assert!(report.findings.iter().any(|f| f.bucket == "test-bucket"
+            && matches!(&f.kind, FindingKind::ListingFailed(found) if found == detail)));
 
     #[tokio::test]
     async fn a_later_truncated_page_without_a_marker_does_not_complete_the_audit() {
-        incomplete(vec![response(b"<ListVersionsResult><IsTruncated>true</IsTruncated><NextKeyMarker>a</NextKeyMarker></ListVersionsResult>"), response(b"<ListVersionsResult><IsTruncated>true</IsTruncated></ListVersionsResult>"), response(b"<ListVersionsResult><IsTruncated>false</IsTruncated></ListVersionsResult>")]).await;
+        incomplete(vec![response(b"<ListVersionsResult><IsTruncated>true</IsTruncated><NextKeyMarker>a</NextKeyMarker></ListVersionsResult>"), response(b"<ListVersionsResult><IsTruncated>true</IsTruncated></ListVersionsResult>"), response(b"<ListVersionsResult><IsTruncated>false</IsTruncated></ListVersionsResult>")], "a truncated listing page has no next marker").await;
     }
 
     #[tokio::test]
     async fn a_page_missing_is_truncated_does_not_complete_the_audit() {
-        incomplete(vec![response(b"<ListVersionsResult></ListVersionsResult>")]).await;
+        incomplete(
+            vec![response(b"<ListVersionsResult></ListVersionsResult>")],
+            "listing lacks IsTruncated",
+        )
+        .await;
+    }
+    #[tokio::test]
+    async fn a_stalled_audit_request_fails() {
+        let primary = bucket(vec![vec![]], true);
+        let backup = bucket(
+            vec![response(
+                b"<ListVersionsResult><IsTruncated>false</IsTruncated></ListVersionsResult>",
+            )],
+            false,
+        );
+        let backup = crate::Bucket::new(backup.client(), "backup-bucket");
+        let verifier = Verifier::new(primary, backup, Config::default()).expect("verifier");
+        let report = verifier.audit(Some(UtcMicros::new(1))).await;
+        assert!(!report.completed);
+        assert!(report.findings.iter().any(|f| f.bucket == "test-bucket" && matches!(&f.kind, FindingKind::ListingFailed(detail) if detail.contains("listing the versions"))));
+    }
+
+    #[tokio::test]
+    async fn complete_listings_complete_the_audit() {
+        let page =
+            response(b"<ListVersionsResult><IsTruncated>false</IsTruncated></ListVersionsResult>");
+        let primary = bucket(vec![page.clone()], false);
+        let backup = bucket(vec![page], false);
+        let backup = crate::Bucket::new(backup.client(), "backup-bucket");
+        let verifier = Verifier::new(primary, backup, Config::default()).expect("verifier");
+        assert!(verifier.audit(Some(UtcMicros::new(1))).await.completed);
+    }
+
+    #[tokio::test]
+    async fn a_cycle_of_audit_markers_fails() {
+        let a = b"<ListVersionsResult><IsTruncated>true</IsTruncated><NextKeyMarker>a</NextKeyMarker><NextVersionIdMarker>v</NextVersionIdMarker></ListVersionsResult>";
+        let b = b"<ListVersionsResult><IsTruncated>true</IsTruncated><NextKeyMarker>a</NextKeyMarker></ListVersionsResult>";
+        incomplete(
+            vec![response(a), response(b), response(a)],
+            "a truncated listing page has no next marker",
+        )
+        .await;
     }
 }

@@ -272,6 +272,99 @@ async fn an_undefined_recovery_is_the_active_generation() {
 async fn segment_ends_have_an_index_for_definition_paging() {
     let w = world().await;
     let client = connect(&w.writer_url).await;
-    let row = client.query_one("SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname = 'public' AND tablename = 'segment' AND indexdef LIKE '%(last)%')", &[]).await.expect("index catalog");
-    assert!(row.get::<_, bool>(0));
+    client
+        .batch_execute("SET enable_seqscan = off; ANALYZE segment")
+        .await
+        .expect("settings");
+    client
+        .batch_execute(&format!(
+            "PREPARE definitions AS {}",
+            fbx_io::SEGMENT_DEFINITIONS
+        ))
+        .await
+        .expect("prepare");
+    let plan = client
+        .query("EXPLAIN EXECUTE definitions(10, 20, 100)", &[])
+        .await
+        .expect("plan")
+        .iter()
+        .map(|row| row.get::<_, String>(0))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        plan.contains("segment_last_idx") && !plan.contains("Seq Scan on segment"),
+        "{plan}"
+    );
+}
+
+#[tokio::test]
+async fn generation_end_walk_uses_the_journal_sequence_index() {
+    let w = world().await;
+    let client = connect(&w.writer_url).await;
+    client
+        .batch_execute("SET enable_seqscan = off; ANALYZE journal")
+        .await
+        .expect("settings");
+    // This is the ordered cursor query in fbx_generation_end.
+    let plan = client
+        .query("EXPLAIN SELECT seq, generation, octet_length(line) AS line_bytes FROM public.journal WHERE seq >= 1 ORDER BY seq", &[])
+        .await
+        .expect("plan")
+        .iter()
+        .map(|row| row.get::<_, String>(0))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        plan.contains("journal_pkey") && !plan.contains("Seq Scan on journal"),
+        "{plan}"
+    );
+}
+
+#[tokio::test]
+async fn generation_end_cuts_before_a_segment_exceeds_the_body_limit() {
+    const LIMIT: usize = 16 * 1024;
+    let w = world().await;
+    let (mut chain, launch) = Chain::launch(G1, UtcMicros::new(T0), 1).expect("launch");
+    let mut bytes = launch.to_line().expect("line").len();
+    let mut records = vec![launch];
+    while bytes <= LIMIT.checked_add(512).expect("size") {
+        let record = chain
+            .append(
+                UtcMicros::new(T0),
+                None,
+                Body::ClockSample {
+                    offset_ns: 0,
+                    error_ns: 0,
+                },
+            )
+            .expect("record");
+        bytes = bytes
+            .checked_add(record.to_line().expect("line").len())
+            .and_then(|n| n.checked_add(1))
+            .expect("size");
+        records.push(record);
+    }
+    let mut db = w
+        .writer()
+        .await
+        .with_segment_body_max(LIMIT)
+        .expect("limit");
+    for chunk in records.chunks(500) {
+        db.renew().await.expect("renew");
+        db.append(chunk).await.expect("append");
+    }
+    let last = db.generation_end(1).await.expect("end");
+    let count = usize::try_from(last).expect("count");
+    let under = fbx_journal::Segment::cut(&records[..count]).expect("segment");
+    let over = fbx_journal::Segment::cut(&records[..count.checked_add(1).expect("count")])
+        .expect("segment");
+    assert!(under.bytes().len() <= LIMIT);
+    assert!(over.bytes().len() > LIMIT);
+    db.define_segment(1, last.checked_add(1).expect("next"))
+        .await
+        .expect_err("oversized segment");
+    let defined = db.define_segment(1, last).await.expect("define");
+    assert_eq!(defined.bytes(), under.bytes());
+    let next = last.checked_add(1).expect("next");
+    assert!(db.generation_end(next).await.expect("second segment") >= next);
 }
