@@ -100,12 +100,27 @@ enum WalletStatus {
     Removed,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WalletEventKind {
+    Added,
+    Removed,
+    Confirmed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WalletEvent {
+    kind: WalletEventKind,
+    position: Position,
+    recovery: Option<Generation>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct InventoryWallet {
     state: WalletStatus,
     added: UtcMicros,
     active_at: UtcMicros,
     recovery: Option<Generation>,
+    events: Vec<WalletEvent>,
 }
 
 const INVENTORY_DELAY: u64 = 86_400_000_000;
@@ -186,6 +201,7 @@ struct Authorization {
     amount: String,
     input: fbx_journal::InputsOrNonce,
     fence: u64,
+    position: Position,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -196,6 +212,7 @@ struct Resolution {
     network_fee: u128,
     before: State,
     touched: u64,
+    block: Block,
     position: Position,
     ended: Option<Position>,
 }
@@ -204,6 +221,12 @@ fn live_authorization(w: &Withdrawal, number: u64) -> bool {
     let Some(auth) = w.authorized.get(&number) else {
         return false;
     };
+    if matches!(
+        w.state,
+        State::Completed | State::Failed | State::Cancelled(_)
+    ) {
+        return false;
+    }
     network(&w.rail) == "bitcoin"
         || !w.resolutions.iter().any(|r| {
             !r.paid
@@ -1126,6 +1149,11 @@ impl Ledgers {
         {
             return Err(WriterError::refused("wallet already present"));
         }
+        let events = self
+            .key_state
+            .wallets
+            .get(&key)
+            .map_or_else(Vec::new, |w| w.events.clone());
         self.key_state.wallets.insert(
             key,
             InventoryWallet {
@@ -1133,6 +1161,7 @@ impl Ledgers {
                 added: time,
                 active_at,
                 recovery: None,
+                events,
             },
         );
         Ok(())
@@ -1175,7 +1204,7 @@ impl Ledgers {
         address: &str,
         recovery: &str,
         time: UtcMicros,
-    ) -> Result<(), WriterError> {
+    ) -> Result<Generation, WriterError> {
         self.rail(rail)?;
         if !fbx_journal::canonical_address(rail, address) {
             return Err(WriterError::refused("invalid inventory address"));
@@ -1199,7 +1228,28 @@ impl Ledgers {
             WalletStatus::Pending
         };
         wallet.recovery = None;
-        Ok(())
+        Ok(recovery)
+    }
+
+    fn wallet_event(
+        &mut self,
+        rail: &str,
+        address: &str,
+        kind: WalletEventKind,
+        at: Position,
+        recovery: Option<Generation>,
+    ) {
+        if let Some(wallet) = self
+            .key_state
+            .wallets
+            .get_mut(&(rail.to_owned(), address.to_owned()))
+        {
+            wallet.events.push(WalletEvent {
+                kind,
+                position: at,
+                recovery,
+            });
+        }
     }
 
     fn add_mainnet_house_address(
@@ -1244,6 +1294,7 @@ impl Ledgers {
             amount,
             input,
             fence,
+            ..
         } = &authorization;
         let w = self.withdrawal(id)?;
         let newest = w.authorized.keys().next_back().copied().unwrap_or(0);
@@ -1310,33 +1361,38 @@ impl Ledgers {
         if *fence < self.key_state.highest_fence {
             return Err(WriterError::refused("stale fence"));
         }
-        for (other_id, other) in &self.withdrawals {
-            if *other_id == id
-                || matches!(
-                    other.state,
-                    State::Completed | State::Failed | State::Cancelled(_)
-                )
-            {
-                continue;
-            }
-            let scope = if bitcoin {
-                other.rail == w.rail
-            } else {
-                network(&other.rail) == network(&w.rail)
-            };
-            if scope
-                && other.authorized.iter().any(|(n, old)| {
-                    live_authorization(other, *n) && resources_overlap(input, &old.input)
-                })
-            {
-                return Err(WriterError::refused("authorization resource reserved"));
-            }
+        if self.reservation_elsewhere(id, w, input, bitcoin) {
+            return Err(WriterError::refused("authorization resource reserved"));
         }
         self.key_state.highest_fence = *fence;
         self.withdrawal_mut(id)?
             .authorized
             .insert(attempt, authorization);
         Ok(())
+    }
+
+    fn reservation_elsewhere(
+        &self,
+        id: u64,
+        w: &Withdrawal,
+        input: &fbx_journal::InputsOrNonce,
+        bitcoin: bool,
+    ) -> bool {
+        self.withdrawals.iter().any(|(other_id, other)| {
+            *other_id != id
+                && !matches!(
+                    other.state,
+                    State::Completed | State::Failed | State::Cancelled(_)
+                )
+                && if bitcoin {
+                    other.rail == w.rail
+                } else {
+                    network(&other.rail) == network(&w.rail)
+                }
+                && other.authorized.iter().any(|(n, old)| {
+                    live_authorization(other, *n) && resources_overlap(input, &old.input)
+                })
+        })
     }
 
     pub(crate) fn inventory_transition(
@@ -1371,6 +1427,7 @@ impl Ledgers {
                     amount: amount.clone(),
                     input: inputs_or_nonce.clone(),
                     fence: *fence,
+                    position: at,
                 },
                 time,
             ),
@@ -1391,52 +1448,84 @@ impl Ledgers {
                 active_at,
                 evidence,
                 ..
-            }) => self.add_inventory_wallet(rail, address, active_at, evidence, time),
+            }) => {
+                self.add_inventory_wallet(rail, address, active_at, evidence, time)?;
+                self.wallet_event(rail, address, WalletEventKind::Added, at, None);
+                Ok(())
+            }
             PilotEvent::Kind(PilotKind::OwnerWalletRemoved { rail, address, .. }) => {
-                self.remove_inventory_wallet(rail, address)
+                self.remove_inventory_wallet(rail, address)?;
+                self.wallet_event(rail, address, WalletEventKind::Removed, at, None);
+                Ok(())
             }
             PilotEvent::Kind(PilotKind::OwnerWalletConfirmed {
                 rail,
                 address,
                 recovery,
                 ..
-            }) => self.confirm_inventory_wallet(rail, address, recovery, time),
+            }) => {
+                let recovery = self.confirm_inventory_wallet(rail, address, recovery, time)?;
+                self.wallet_event(
+                    rail,
+                    address,
+                    WalletEventKind::Confirmed,
+                    at,
+                    Some(recovery),
+                );
+                Ok(())
+            }
             PilotEvent::HouseAddress { base, .. } => {
                 self.add_mainnet_house_address(base.as_ref(), at)
             }
             PilotEvent::Kind(PilotKind::RailPaused { rail, .. }) => {
-                self.set_flag(rail, RailFlag::Paused, true);
-                Ok(())
+                self.rail_flag_transition(rail, RailFlag::Paused, true)
             }
             PilotEvent::Kind(PilotKind::RailResumed { rail, .. }) => {
-                if !self.flagged(rail, RailFlag::Paused) {
-                    return Err(WriterError::refused(
-                        "a rail_resumed of a rail that is not paused",
-                    ));
-                }
-                self.set_flag(rail, RailFlag::Paused, false);
-                Ok(())
+                self.rail_flag_transition(rail, RailFlag::Paused, false)
             }
             PilotEvent::Kind(PilotKind::RailClosing { rail, .. }) => {
-                if self.flagged(rail, RailFlag::Closing) {
-                    return Err(WriterError::refused(
-                        "a rail_closing of a rail already closing",
-                    ));
-                }
-                self.set_flag(rail, RailFlag::Closing, true);
-                Ok(())
+                self.rail_flag_transition(rail, RailFlag::Closing, true)
             }
             PilotEvent::Kind(PilotKind::FundingStop { on, rail }) => {
-                if *on == self.flagged(rail, RailFlag::FundingStop) {
-                    return Err(WriterError::refused(
-                        "a funding_stop that does not change the rail's flag",
-                    ));
-                }
-                self.set_flag(rail, RailFlag::FundingStop, *on);
-                Ok(())
+                self.rail_flag_transition(rail, RailFlag::FundingStop, *on)
             }
             _ => Err(WriterError::refused("pilot transition is not implemented")),
         }
+    }
+
+    fn rail_flag_transition(
+        &mut self,
+        rail: &str,
+        flag: RailFlag,
+        on: bool,
+    ) -> Result<(), WriterError> {
+        let current = self.flagged(rail, flag);
+        match (flag, on) {
+            (RailFlag::Paused, true) => {}
+            (RailFlag::Paused, false) if current => {}
+            (RailFlag::Paused, false) => {
+                return Err(WriterError::refused(
+                    "a rail_resumed of a rail that is not paused",
+                ));
+            }
+            (RailFlag::Closing, true) if !current => {}
+            (RailFlag::Closing, true) => {
+                return Err(WriterError::refused(
+                    "a rail_closing of a rail already closing",
+                ));
+            }
+            (RailFlag::Closing, false) => {
+                return Err(WriterError::refused("no record lifts a rail's closing"));
+            }
+            (RailFlag::FundingStop, on) if on != current => {}
+            (RailFlag::FundingStop, _) => {
+                return Err(WriterError::refused(
+                    "a funding_stop that does not change the rail's flag",
+                ));
+            }
+        }
+        self.set_flag(rail, flag, on);
+        Ok(())
     }
 
     pub(crate) fn key_event(
@@ -2601,6 +2690,7 @@ impl Ledgers {
             network_fee: landing.network_fee,
             before,
             touched,
+            block: landing.block,
             position,
             ended: None,
         });
@@ -4501,6 +4591,7 @@ mod tests {
                 added: time,
                 active_at: time,
                 recovery: None,
+                events: Vec::new(),
             },
         );
         ledgers.houses.insert(
@@ -4831,6 +4922,7 @@ mod tests {
                 added: time,
                 active_at: time,
                 recovery: None,
+                events: Vec::new(),
             },
         );
         assert!(
@@ -4885,6 +4977,7 @@ mod tests {
                     amount: amount.clone(),
                     input: inputs_or_nonce.clone(),
                     fence: *fence,
+                    position: Position::new(Generation::new(0), 0),
                 },
             );
         l.houses.insert(
@@ -5221,6 +5314,7 @@ mod tests {
                     amount: "0".to_owned(),
                     input: fbx_journal::InputsOrNonce::Nonce(1),
                     fence: 1,
+                    position: Position::new(Generation::new(0), 0),
                 },
             );
         assert_refused(
@@ -5354,6 +5448,7 @@ mod tests {
                     amount: "1".to_owned(),
                     input: fbx_journal::InputsOrNonce::Outpoints(vec![]),
                     fence: 1,
+                    position: Position::new(Generation::new(0), 0),
                 },
             );
         ledgers
