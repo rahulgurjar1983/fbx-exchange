@@ -12,8 +12,8 @@ mod trace;
 
 pub use archive::{Archiver, Stopped};
 pub use db::{
-    BLOCKER_GRACE, JournalDb, Published, RESTORE_READS, SegmentDefinition, SegmentDefinitions,
-    install,
+    BLOCKER_GRACE, JournalDb, Published, RESTORE_READS, SEGMENT_DEFINITIONS, SegmentDefinition,
+    SegmentDefinitions, install,
 };
 pub use error::IoError;
 pub use store::{Put, SegmentStore};

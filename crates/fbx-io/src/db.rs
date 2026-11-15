@@ -123,6 +123,7 @@ pub struct JournalDb {
     ttl_ms: i64,
     renewed: Instant,
     trace: Option<Trace>,
+    segment_body_max: usize,
 }
 
 impl JournalDb {
@@ -173,7 +174,27 @@ impl JournalDb {
             ttl_ms,
             renewed: asked,
             trace: None,
+            segment_body_max: Self::default_segment_body_max(),
         })
+    }
+
+    /// The production maximum size of a segment body, in bytes.
+    #[must_use]
+    pub const fn default_segment_body_max() -> usize {
+        fbx_budget::SEGMENT_BODY_MAX
+    }
+
+    /// Sets a smaller segment body limit for this writer and its archiver.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the limit is zero or exceeds the production maximum.
+    pub fn with_segment_body_max(mut self, max: usize) -> Result<Self, IoError> {
+        if max == 0 || max > Self::default_segment_body_max() {
+            return Err(IoError::invalid("invalid segment body limit"));
+        }
+        self.segment_body_max = max;
+        Ok(self)
     }
 
     /// Notes an operation that is not a statement (a decode, a replay chunk) in the trace, so a
@@ -402,6 +423,9 @@ impl JournalDb {
             .await
             .map_err(IoError::from_database)?;
             let segment = build(&txn, first, last).await?;
+            if !segment_fits(segment.bytes().len(), self.segment_body_max) {
+                return Err(IoError::invalid("segment exceeds the body limit"));
+            }
             txn.commit().await?;
             Ok(segment)
         })
@@ -440,7 +464,7 @@ impl JournalDb {
         .await
     }
 
-    /// The last record, from `first` on, of the generation that record `first` belongs to.
+    /// The last record from `first` that fits in one bounded segment of its generation.
     ///
     /// # Errors
     ///
@@ -448,16 +472,19 @@ impl JournalDb {
     pub async fn generation_end(&self, first: u64) -> Result<u64, IoError> {
         self.statement();
         bounded(async {
+            let max = i64::try_from(self.segment_body_max)
+                .map_err(|_e| IoError::invalid("segment limit out of range"))?;
             let last: Option<i64> = self
                 .client
                 .query_one(
-                    "SELECT max(seq) FROM journal
-                     WHERE seq >= $1 AND generation = (SELECT generation FROM journal WHERE seq = $1)",
-                    &[&seq_param(first)?],
+                    "SELECT public.fbx_generation_end($1, $2)",
+                    &[&seq_param(first)?, &max],
                 )
                 .await?
                 .get(0);
-            seq_value(last.ok_or_else(|| IoError::chain_break(format!("no record {first}")))?)
+            seq_value(last.ok_or_else(|| {
+                IoError::invalid("first record is missing or exceeds the segment body limit")
+            })?)
         })
         .await
     }
@@ -951,7 +978,8 @@ async fn build(client: &impl GenericClient, first: u64, last: u64) -> Result<Seg
 
 /// The most segments one definition page may hold (spec 1n section 3).
 const MAX_DEFINITION_PAGE: i64 = 100;
-const SEGMENT_DEFINITIONS: &str = "
+/// The query used to page segment definitions.
+pub const SEGMENT_DEFINITIONS: &str = "
 WITH head AS (
   SELECT generation, last, end_hash FROM segment ORDER BY first DESC LIMIT 1
 ), page AS (
@@ -1084,4 +1112,24 @@ pub struct Published {
     /// Whether a recovery on the active chain lies between the segment and its confirmation:
     /// the report "may have been published earlier".
     pub earlier: bool,
+}
+
+fn segment_fits(size: usize, limit: usize) -> bool {
+    size <= limit
+}
+
+#[cfg(test)]
+mod segment_bound_tests {
+    #[test]
+    fn segment_size_bound_accepts_under_and_rejects_over() {
+        let limit = fbx_budget::SEGMENT_BODY_MAX;
+        assert!(super::segment_fits(
+            limit.checked_sub(1).expect("size"),
+            limit
+        ));
+        assert!(!super::segment_fits(
+            limit.checked_add(1).expect("size"),
+            limit
+        ));
+    }
 }

@@ -159,6 +159,8 @@ spend cap; the owner must approve operating costs and monitor them.
 
 ## Left for production
 
+The `segment(last)` index is built in the pilot migration on a fresh database; on a large production table it must be built CONCURRENTLY in a separate step before the code that uses it.
+
 - Spec 1's journaled checkpoint needs a later record format before production; 1c section 8 defers it.
 - Amend spec 1 to replace hourly listing with S3 Inventory when listing cost matters. At the cited
   $0.005 per 1,000 LIST requests, two buckets with the same count pass $1/day above 4,166,000

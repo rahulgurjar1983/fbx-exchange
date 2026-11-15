@@ -1,10 +1,10 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use aws_sdk_s3::Client as S3;
 use aws_sdk_s3::primitives::DateTime;
 use aws_sdk_s3::types::ObjectLockMode;
-use fbx_budget::{BUCKET_ATTEMPT_MAX, RECORD_RETENTION};
+use fbx_budget::{BUCKET_ATTEMPT_MAX, RECORD_RETENTION, SEGMENT_BODY_MAX};
 use fbx_journal::{
     Body, Checkpoint as JournalCheckpoint, Generation, Position, Record, RecordHash, Segment,
     SegmentKey, Stop as JournalStop, UtcMicros, walk,
@@ -14,8 +14,6 @@ use crate::checkpoint::{Checkpoint, SegmentEnd};
 use crate::error::VerifierError;
 use crate::source::{Definitions, PageRequest, SegmentDefinition, SegmentSource, SourceError};
 
-/// The most bytes one segment body may hold.
-const SEGMENT_BODY_MAX: usize = 16 * 1024 * 1024;
 /// The most segments one definition page may hold (spec 1n section 3).
 const MAX_DEFINITION_PAGE: u32 = 100;
 /// The most entries one audit listing page may hold (spec 1n section 2).
@@ -69,6 +67,8 @@ pub struct Config {
     pub page: u32,
     /// The most entries one audit listing page may hold, 1 to 1000.
     pub audit_page: i32,
+    /// Maximum segment body size in bytes.
+    pub segment_body_max: usize,
     /// The backup replacement, when the audit must apply its exception.
     pub replacement: Option<Replacement>,
 }
@@ -79,6 +79,7 @@ impl Default for Config {
             retention: RECORD_RETENTION,
             page: MAX_DEFINITION_PAGE,
             audit_page: MAX_AUDIT_PAGE,
+            segment_body_max: SEGMENT_BODY_MAX,
             replacement: None,
         }
     }
@@ -113,6 +114,9 @@ impl Verifier {
         }
         if !(1..=MAX_AUDIT_PAGE).contains(&config.audit_page) {
             return Err(VerifierError::config("an audit page of 1 to 1000"));
+        }
+        if config.segment_body_max == 0 || config.segment_body_max > SEGMENT_BODY_MAX {
+            return Err(VerifierError::config("invalid segment body limit"));
         }
         if config.retention.is_zero() {
             return Err(VerifierError::config("a non-zero retention"));
@@ -400,7 +404,11 @@ impl Verifier {
                 VersionStop::Failed(failure) => Binding::Failed(failure),
             };
         }
-        let launch_bytes = match self.backup.get(launch_key).await {
+        let launch_bytes = match self
+            .backup
+            .get(launch_key, self.config.segment_body_max)
+            .await
+        {
             Ok(Some(bytes)) => bytes,
             Ok(None) => return Binding::Restart,
             Err(failure) => return Binding::Failed(failure),
@@ -427,7 +435,11 @@ impl Verifier {
                 VersionStop::Failed(failure) => Binding::Failed(failure),
             };
         }
-        let bytes = match self.backup.get(saved.last.key).await {
+        let bytes = match self
+            .backup
+            .get(saved.last.key, self.config.segment_body_max)
+            .await
+        {
             Ok(Some(bytes)) => bytes,
             Ok(None) => return Binding::Restart,
             Err(failure) => return Binding::Failed(failure),
@@ -471,7 +483,7 @@ impl Verifier {
             Err(VersionStop::Stop(stop)) => return SegmentCheck::Stopped(stop),
             Err(VersionStop::Failed(failure)) => return SegmentCheck::Failed(failure),
         }
-        let bytes = match self.backup.get(key).await {
+        let bytes = match self.backup.get(key, self.config.segment_body_max).await {
             Ok(Some(bytes)) => bytes,
             Ok(None) => return SegmentCheck::Stopped(Stop::Missing(key)),
             Err(failure) => return SegmentCheck::Failed(failure),
@@ -578,11 +590,13 @@ impl Verifier {
         let backup = self.retention(&self.backup, key, last).await?;
         match (primary, backup) {
             (Err(stop), _) | (_, Err(stop)) => Ok(Some(stop)),
-            (Ok(primary), Ok(backup)) if primary != backup => Ok(Some(Stop::Retention {
-                bucket: self.backup.name.clone(),
-                key,
-                detail: "legal hold differs from primary".to_owned(),
-            })),
+            (Ok(primary), Ok(backup)) if held(primary.as_ref()) != held(backup.as_ref()) => {
+                Ok(Some(Stop::Retention {
+                    bucket: self.backup.name.clone(),
+                    key,
+                    detail: format!("legal hold differs: primary {primary:?}, backup {backup:?}"),
+                }))
+            }
             _ => Ok(None),
         }
     }
@@ -609,13 +623,17 @@ impl Verifier {
             }));
         };
         let text = key.to_string();
-        let got = bucket
-            .client
-            .head_object()
-            .bucket(&bucket.name)
-            .key(&text)
-            .send()
-            .await;
+        let got = tokio::time::timeout(
+            BUCKET_ATTEMPT_MAX,
+            bucket
+                .client
+                .head_object()
+                .bucket(&bucket.name)
+                .key(&text)
+                .send(),
+        )
+        .await
+        .map_err(|_e| Failure::Storage(format!("reading the retention of {text} timed out")))?;
         let head = match got {
             Ok(head) => head,
             Err(e) if e.raw_response().map(|r| r.status().as_u16()) == Some(404) => {
@@ -982,6 +1000,10 @@ pub enum Failure {
     Clock,
 }
 
+fn held(status: Option<&aws_sdk_s3::types::ObjectLockLegalHoldStatus>) -> bool {
+    status == Some(&aws_sdk_s3::types::ObjectLockLegalHoldStatus::On)
+}
+
 impl Bucket {
     async fn versions(&self, key: SegmentKey) -> Result<VersionState, Failure> {
         let text = key.to_string();
@@ -989,6 +1011,7 @@ impl Bucket {
         let mut marker = false;
         let mut key_marker: Option<String> = None;
         let mut version_marker: Option<String> = None;
+        let mut markers = BTreeSet::new();
         loop {
             let mut request = self
                 .client
@@ -1002,9 +1025,11 @@ impl Bucket {
             if let Some(held) = &version_marker {
                 request = request.version_id_marker(held);
             }
-            let page = request
-                .send()
+            let page = tokio::time::timeout(BUCKET_ATTEMPT_MAX, request.send())
                 .await
+                .map_err(|_e| {
+                    Failure::Storage(format!("listing the versions of {text} timed out"))
+                })?
                 .map_err(|e| Failure::Storage(format!("listing the versions of {text}: {e}")))?;
             for version in page.versions() {
                 if version.key() == Some(text.as_str()) {
@@ -1026,7 +1051,7 @@ impl Bucket {
             }
             let next_key = page.next_key_marker().map(str::to_owned);
             let next_version = page.next_version_id_marker().map(str::to_owned);
-            if next_key.is_none() || (next_key == key_marker && next_version == version_marker) {
+            if next_key.is_none() || !markers.insert((next_key.clone(), next_version.clone())) {
                 return Err(Failure::Storage(format!(
                     "a truncated listing of {text} has no next marker"
                 )));
@@ -1045,15 +1070,22 @@ impl Bucket {
         })
     }
 
-    async fn get(&self, key: SegmentKey) -> Result<Option<Vec<u8>>, Failure> {
+    async fn get(
+        &self,
+        key: SegmentKey,
+        segment_body_max: usize,
+    ) -> Result<Option<Vec<u8>>, Failure> {
         let text = key.to_string();
-        let got = self
-            .client
-            .get_object()
-            .bucket(&self.name)
-            .key(&text)
-            .send()
-            .await;
+        let got = tokio::time::timeout(
+            BUCKET_ATTEMPT_MAX,
+            self.client
+                .get_object()
+                .bucket(&self.name)
+                .key(&text)
+                .send(),
+        )
+        .await
+        .map_err(|_e| Failure::Storage(format!("getting {text} timed out")))?;
         match got {
             Ok(object) => {
                 let read = async {
@@ -1066,7 +1098,7 @@ impl Bucket {
                         if bytes
                             .len()
                             .checked_add(chunk.len())
-                            .is_none_or(|len| len > SEGMENT_BODY_MAX)
+                            .is_none_or(|len| len > segment_body_max)
                         {
                             return Err(Failure::Storage(format!(
                                 "body of {text} exceeds the limit"
@@ -1133,6 +1165,16 @@ pub(crate) mod bounded_tests {
 
     fn key() -> SegmentKey {
         SegmentKey::new(Generation::new(1), 1)
+    }
+
+    #[tokio::test]
+    async fn configured_body_limit_is_enforced() {
+        let bytes = vec![b'x'; 17];
+        let bucket = bucket(vec![response(&bytes)], false);
+        assert!(matches!(
+            bucket.get(key(), 16).await,
+            Err(Failure::Storage(_))
+        ));
     }
 
     #[tokio::test]
@@ -1213,16 +1255,6 @@ pub(crate) mod bounded_tests {
             ],
             false,
         );
-    #[tokio::test]
-    async fn configured_body_limit_is_enforced() {
-        let bytes = vec![b'x'; 17];
-        let bucket = bucket(vec![response(&bytes)], false);
-        assert!(matches!(
-            bucket.get(key(), 16).await,
-            Err(Failure::Storage(_))
-        ));
-    }
-
         assert!(matches!(
             bucket.versions(key()).await,
             Err(Failure::Storage(_))

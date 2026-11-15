@@ -137,6 +137,8 @@ pub const LEASE_CONNECT_BOUND: Duration = ms(15_000);
 pub const INSTALL_BOUND: Duration = ms(15_000);
 /// The lease the install holds.
 pub const INSTALL_LEASE: Duration = ms(15_000);
+/// The maximum bytes in an archived segment body.
+pub const SEGMENT_BODY_MAX: usize = 4 * 1024 * 1024;
 /// The longest one bucket attempt may take, whatever the lease.
 pub const BUCKET_ATTEMPT_MAX: Duration = ms(3_000);
 /// The writer role's server-side `transaction_timeout`, a little under [`STATEMENT_BOUND`] so the

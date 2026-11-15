@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use aws_sdk_s3::Client as S3;
 use aws_sdk_s3::primitives::DateTime;
-use fbx_budget::BACKUP_STALE_AFTER;
+use fbx_budget::{BACKUP_STALE_AFTER, BUCKET_ATTEMPT_MAX};
 use fbx_journal::UtcMicros;
 use tokio::sync::mpsc;
 
@@ -459,6 +459,7 @@ fn stream(client: S3, bucket: String, page: i32) -> mpsc::Receiver<Event> {
     tokio::spawn(async move {
         let mut key_marker: Option<String> = None;
         let mut version_marker: Option<String> = None;
+        let mut markers = BTreeSet::new();
         loop {
             let mut request = client.list_object_versions().bucket(&bucket).max_keys(page);
             if let Some(held) = &key_marker {
@@ -467,12 +468,12 @@ fn stream(client: S3, bucket: String, page: i32) -> mpsc::Receiver<Event> {
             if let Some(held) = &version_marker {
                 request = request.version_id_marker(held);
             }
-            let listed = match request.send().await {
-                Ok(listed) => listed,
-                Err(e) => {
+            let listed = match tokio::time::timeout(BUCKET_ATTEMPT_MAX, request.send()).await {
+                Ok(Ok(listed)) => listed,
+                result => {
                     let _ = tx
                         .send(Event::Failed(format!(
-                            "listing the versions of {bucket}: {e}"
+                            "listing the versions of {bucket}: {result:?}"
                         )))
                         .await;
                     return;
@@ -526,7 +527,7 @@ fn stream(client: S3, bucket: String, page: i32) -> mpsc::Receiver<Event> {
             }
             let next_key = listed.next_key_marker().map(str::to_owned);
             let next_version = listed.next_version_id_marker().map(str::to_owned);
-            if next_key.is_none() || (next_key == key_marker && next_version == version_marker) {
+            if next_key.is_none() || !markers.insert((next_key.clone(), next_version.clone())) {
                 let _ = tx
                     .send(Event::Failed(
                         "a truncated listing page has no next marker".to_owned(),
@@ -560,9 +561,9 @@ mod incomplete_tests {
         let verifier = Verifier::new(primary, backup, Config::default()).expect("verifier");
         let report = verifier.audit(Some(UtcMicros::new(1))).await;
         assert!(!report.completed);
-    }
         assert!(report.findings.iter().any(|f| f.bucket == "test-bucket"
             && matches!(&f.kind, FindingKind::ListingFailed(found) if found == detail)));
+    }
 
     #[tokio::test]
     async fn a_later_truncated_page_without_a_marker_does_not_complete_the_audit() {
