@@ -10842,3 +10842,717 @@ async fn paid_twice_reversal_repeats_its_first_record() {
     );
     assert_head(&s, head, "a refusal writes nothing").await;
 }
+
+fn failed_call(holder: &str, token: i64, id: u64, proof: &Value, network_fee: &str) -> Value {
+    json!({
+        "holder": holder,
+        "token": token,
+        "id": id,
+        "proof": proof,
+        "network_fee": network_fee,
+    })
+}
+
+fn failure_reversed_call(holder: &str, token: i64, id: u64, occurrence: u64) -> Value {
+    json!({
+        "holder": holder,
+        "token": token,
+        "id": id,
+        "occurrence": occurrence,
+    })
+}
+
+fn one_attempt_proof(hash: u8) -> Value {
+    json!([{
+        "attempt": 1,
+        "spenders": [{"block": {"hash": hex32(hash), "height": 1}, "txid": hex32(4)}],
+    }])
+}
+
+fn cursor_call(holder: &str, token: i64, rail: &str, position: &Value) -> Value {
+    json!({
+        "holder": holder,
+        "token": token,
+        "rail": rail,
+        "feed": "deposits",
+        "position": position,
+    })
+}
+
+fn cut_call(holder: &str, token: i64, asset: &str) -> Value {
+    json!({"holder": holder, "token": token, "asset": asset})
+}
+
+fn reconcile_call(
+    holder: &str,
+    token: i64,
+    asset: &str,
+    generation: &str,
+    seq: u64,
+    holdings: &str,
+) -> Value {
+    json!({
+        "holder": holder,
+        "token": token,
+        "asset": asset,
+        "cut": {"gen": generation, "seq": seq},
+        "heights": [{
+            "block": {"hash": hex32(4), "height": 2},
+            "rail": "BTC/bitcoin-regtest",
+        }],
+        "holdings": holdings,
+        "final_unjournaled_in": [],
+        "final_unjournaled_out": [],
+        "foreign": [],
+    })
+}
+
+fn cut_seq(answer: &Value) -> u64 {
+    answer["cut"]["seq"].as_u64().expect("a cut seq")
+}
+
+fn owed_of(answer: &Value) -> i128 {
+    answer["owed"]
+        .as_str()
+        .expect("owed as a signed decimal string")
+        .parse()
+        .expect("a signed decimal")
+}
+
+async fn recorded_cursors(db: &Client, rail: &str) -> Vec<(u64, String, String, i64)> {
+    let rows = db
+        .query(
+            "SELECT seq, (line::jsonb -> 'body' ->> 'feed'), \
+             (line::jsonb -> 'body' -> 'position' ->> 'hash'), \
+             ((line::jsonb -> 'body' -> 'position' ->> 'height'))::bigint \
+             FROM journal WHERE kind = 'custody_cursor' \
+             AND (line::jsonb -> 'body' ->> 'rail') = $1 ORDER BY seq",
+            &[&rail],
+        )
+        .await
+        .expect("cursor records");
+    rows.iter()
+        .map(|row| {
+            (
+                u64::try_from(row.get::<_, i64>(0)).expect("seq"),
+                row.get(1),
+                row.get(2),
+                row.get(3),
+            )
+        })
+        .collect()
+}
+
+async fn recorded_reconciliations(db: &Client) -> Vec<(u64, String, String, String, i64)> {
+    let rows = db
+        .query(
+            "SELECT seq, (line::jsonb -> 'body' ->> 'difference'), \
+             (line::jsonb -> 'body' ->> 'owed'), \
+             (line::jsonb -> 'body' -> 'cut' ->> 'gen'), \
+             ((line::jsonb -> 'body' -> 'cut' ->> 'seq'))::bigint \
+             FROM journal WHERE kind = 'reconciliation' ORDER BY seq",
+            &[],
+        )
+        .await
+        .expect("reconciliation records");
+    rows.iter()
+        .map(|row| {
+            (
+                u64::try_from(row.get::<_, i64>(0)).expect("seq"),
+                row.get(1),
+                row.get(2),
+                row.get(3),
+                row.get(4),
+            )
+        })
+        .collect()
+}
+
+async fn failure_answers_its_live_occurrence(
+    s: &Server,
+    db: &Client,
+    holder: &str,
+    token: i64,
+    id: u64,
+    failed: &Value,
+) {
+    let custody = || fbx_api::internal::custody_api(s.app.service_handle());
+    let first = write_answer(
+        s,
+        "/internal/v1/failed",
+        failed.clone(),
+        true,
+        ("occurrence", 1),
+    )
+    .await;
+    let records = recorded_outcomes(db, "withdrawal_failed", id).await;
+    assert_eq!(records.len(), 1, "one failure record");
+    assert_eq!(answered_seq(&first), records[0].0, "{first}");
+    assert_eq!(records[0].1, 1, "{first}");
+    let head = journal_head(s).await;
+    let repeat = write_answer(
+        s,
+        "/internal/v1/failed",
+        failed.clone(),
+        false,
+        ("occurrence", 1),
+    )
+    .await;
+    assert_eq!(repeat["position"], first["position"], "{repeat}");
+    assert_head(s, head, "a failed repeat writes nothing").await;
+    for (label, other) in [
+        (
+            "a failure with another fee while one is live",
+            failed_call(holder, token, id, &one_attempt_proof(2), "1411"),
+        ),
+        (
+            "a failure with another proof while one is live",
+            failed_call(holder, token, id, &one_attempt_proof(3), "1410"),
+        ),
+    ] {
+        let (status, refused) = post_json(custody(), "/internal/v1/failed", other).await;
+        assert_eq!(
+            (status, refused["code"].as_str()),
+            (409, Some("refused")),
+            "{label}: {refused}"
+        );
+        assert_head(s, head, "a refused failure writes nothing").await;
+    }
+    let unheld = token.checked_add(1).expect("token");
+    let (status, stale) = post_json(
+        custody(),
+        "/internal/v1/failed",
+        failed_call(holder, unheld, id, &one_attempt_proof(2), "1410"),
+    )
+    .await;
+    assert_eq!(
+        (status, stale["code"].as_str()),
+        (409, Some("lease")),
+        "{stale}"
+    );
+    assert_head(s, head, "a failure without the lease writes nothing").await;
+}
+
+async fn reversal_repeats_and_the_failure_returns(
+    s: &Server,
+    db: &Client,
+    holder: &str,
+    token: i64,
+    id: u64,
+    failed: &Value,
+) {
+    let custody = || fbx_api::internal::custody_api(s.app.service_handle());
+    let reversal = failure_reversed_call(holder, token, id, 1);
+    let first_reversal =
+        plain_answer(s, "/internal/v1/failure_reversed", reversal.clone(), true).await;
+    let records = recorded_outcomes(db, "withdrawal_failure_reversed", id).await;
+    assert_eq!(records.len(), 1, "one reversal record");
+    assert_eq!(
+        answered_seq(&first_reversal),
+        records[0].0,
+        "{first_reversal}"
+    );
+    let head = journal_head(s).await;
+    let repeat = plain_answer(s, "/internal/v1/failure_reversed", reversal.clone(), false).await;
+    assert_eq!(repeat["position"], first_reversal["position"], "{repeat}");
+    assert_head(s, head, "a failure_reversed repeat writes nothing").await;
+    let second = write_answer(
+        s,
+        "/internal/v1/failed",
+        failed.clone(),
+        true,
+        ("occurrence", 2),
+    )
+    .await;
+    let records = recorded_outcomes(db, "withdrawal_failed", id).await;
+    assert_eq!(
+        records,
+        vec![(records[0].0, 1), (answered_seq(&second), 2)],
+        "a new occurrence after the reversal, the live one"
+    );
+    let head = journal_head(s).await;
+    let repeat = write_answer(
+        s,
+        "/internal/v1/failed",
+        failed.clone(),
+        false,
+        ("occurrence", 2),
+    )
+    .await;
+    assert_eq!(repeat["position"], second["position"], "{repeat}");
+    assert_head(s, head, "a repeat of the live failure writes nothing").await;
+    let again = plain_answer(s, "/internal/v1/failure_reversed", reversal, false).await;
+    assert_eq!(
+        again["position"], first_reversal["position"],
+        "a reversal of a reversed failure answers its first record"
+    );
+    assert_head(s, head, "a reversal repeat writes nothing").await;
+    let second_reversal = plain_answer(
+        s,
+        "/internal/v1/failure_reversed",
+        failure_reversed_call(holder, token, id, 2),
+        true,
+    )
+    .await;
+    let records = recorded_outcomes(db, "withdrawal_failure_reversed", id).await;
+    assert_eq!(records.len(), 2, "two reversal records");
+    assert_eq!(
+        answered_seq(&second_reversal),
+        records[1].0,
+        "{second_reversal}"
+    );
+    let head = journal_head(s).await;
+    plain_answer(
+        s,
+        "/internal/v1/failure_reversed",
+        failure_reversed_call(holder, token, id, 2),
+        false,
+    )
+    .await;
+    assert_head(s, head, "the second reversal repeat writes nothing").await;
+    let mut extra = failed_call(holder, token, id, &one_attempt_proof(2), "1410");
+    extra["extra"] = json!(1);
+    let (status, malformed) = post_json(custody(), "/internal/v1/failed", extra).await;
+    assert_eq!(
+        (status, malformed["code"].as_str()),
+        (400, Some("malformed")),
+        "{malformed}"
+    );
+    assert_head(s, head, "a malformed failure writes nothing").await;
+}
+
+#[tokio::test]
+async fn failure_and_reversal_follow_their_repeat_rules() {
+    let (s, id, holder, token) = outcome_server().await;
+    let custody = || fbx_api::internal::custody_api(s.app.service_handle());
+    let (status, prepared) = post_json(
+        custody(),
+        "/internal/v1/prepared",
+        prepared_call(holder, token, id),
+    )
+    .await;
+    assert_eq!(status, 200, "{prepared}");
+    let (status, sent) =
+        post_json(custody(), "/internal/v1/sent", sent_call(holder, token, id)).await;
+    assert_eq!(status, 200, "{sent}");
+    let db = connect(&s.parts.journal_admin).await;
+    let failed = failed_call(holder, token, id, &one_attempt_proof(2), "1410");
+    failure_answers_its_live_occurrence(&s, &db, holder, token, id, &failed).await;
+    reversal_repeats_and_the_failure_returns(&s, &db, holder, token, id, &failed).await;
+}
+
+async fn cursor_advances_once(s: &Server, db: &Client, holder: &str, token: i64) {
+    let custody = || fbx_api::internal::custody_api(s.app.service_handle());
+    let btc = "BTC/bitcoin-regtest";
+    let first = plain_answer(
+        s,
+        "/internal/v1/cursor",
+        cursor_call(holder, token, btc, &watch_block(2, 10)),
+        true,
+    )
+    .await;
+    let records = recorded_cursors(db, btc).await;
+    assert_eq!(
+        records,
+        vec![(answered_seq(&first), "deposits".to_owned(), hex32(2), 10)],
+        "the cursor is journaled at its block"
+    );
+    let head = journal_head(s).await;
+    let repeat = plain_answer(
+        s,
+        "/internal/v1/cursor",
+        cursor_call(holder, token, btc, &watch_block(2, 10)),
+        false,
+    )
+    .await;
+    assert_eq!(repeat["position"], first["position"], "{repeat}");
+    assert_head(s, head, "a cursor repeat writes nothing").await;
+    for (label, position) in [
+        ("a cursor below the rail's last", watch_block(3, 9)),
+        (
+            "the rail's last height with another hash",
+            watch_block(3, 10),
+        ),
+    ] {
+        let (status, refused) = post_json(
+            custody(),
+            "/internal/v1/cursor",
+            cursor_call(holder, token, btc, &position),
+        )
+        .await;
+        assert_eq!(
+            (status, refused["code"].as_str()),
+            (409, Some("refused")),
+            "{label}: {refused}"
+        );
+    }
+    assert_head(s, head, "refused cursors write nothing").await;
+    let second = plain_answer(
+        s,
+        "/internal/v1/cursor",
+        cursor_call(holder, token, btc, &watch_block(3, 11)),
+        true,
+    )
+    .await;
+    let records = recorded_cursors(db, btc).await;
+    assert_eq!(
+        records,
+        vec![
+            (answered_seq(&first), "deposits".to_owned(), hex32(2), 10),
+            (answered_seq(&second), "deposits".to_owned(), hex32(3), 11),
+        ],
+        "each advance writes its block"
+    );
+}
+
+async fn cursors_answers_rail_by_rail(s: &Server, db: &Client, holder: &str, token: i64) {
+    let custody = || fbx_api::internal::custody_api(s.app.service_handle());
+    let btc = "BTC/bitcoin-regtest";
+    let head = journal_head(s).await;
+    let (status, latest) = get_json(custody(), &format!("/internal/v1/cursors?rail={btc}")).await;
+    assert_eq!(status, 200, "{latest}");
+    assert_eq!(
+        latest,
+        json!({"cursors":[{"feed":"deposits","position":{"hash":hex32(3),"height":11}}]}),
+        "{latest}"
+    );
+    assert_head(s, head, "a cursors read writes nothing").await;
+    let eth = "ETH/ethereum-anvil";
+    let eth_cursor = plain_answer(
+        s,
+        "/internal/v1/cursor",
+        cursor_call(holder, token, eth, &watch_block(5, 7)),
+        true,
+    )
+    .await;
+    let head = journal_head(s).await;
+    let (status, btc_page) = get_json(custody(), &format!("/internal/v1/cursors?rail={btc}")).await;
+    assert_eq!(status, 200, "{btc_page}");
+    assert_eq!(
+        btc_page,
+        json!({"cursors":[{"feed":"deposits","position":{"hash":hex32(3),"height":11}}]}),
+        "one rail's cursor does not move another's: {btc_page}"
+    );
+    let (status, eth_page) = get_json(custody(), &format!("/internal/v1/cursors?rail={eth}")).await;
+    assert_eq!(status, 200, "{eth_page}");
+    assert_eq!(
+        eth_page,
+        json!({"cursors":[{"feed":"deposits","position":{"hash":hex32(5),"height":7}}]}),
+        "{eth_page}"
+    );
+    assert_head(s, head, "cursors reads write nothing").await;
+    let records = recorded_cursors(db, eth).await;
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0].0, answered_seq(&eth_cursor), "{records:?}");
+    for target in [
+        "/internal/v1/cursors".to_owned(),
+        "/internal/v1/cursors?rail=DOGE/mainnet".to_owned(),
+        format!("/internal/v1/cursors?rail={btc}&extra=1"),
+    ] {
+        let (status, answer) = get_json(custody(), &target).await;
+        assert_eq!(
+            (status, answer["code"].as_str()),
+            (400, Some("malformed")),
+            "{target}: {answer}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn cursor_round_trips_and_cursors_returns_latest_per_feed() {
+    let p = parts().await;
+    let writer = custody_writer_with_extra_rails(&p, true).await;
+    let s = Box::pin(serve_writer(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        config(),
+        writer,
+    ))
+    .await;
+    tokio::time::sleep(fbx_budget::TICK * 2).await;
+    let (holder, token) = leased_holder(&s).await;
+    let db = connect(&s.parts.journal_admin).await;
+    cursor_advances_once(&s, &db, holder, token).await;
+    cursors_answers_rail_by_rail(&s, &db, holder, token).await;
+}
+
+async fn a_cut_answers_its_pair(s: &Server, holder: &str, token: i64) -> (Value, i128) {
+    let custody = || fbx_api::internal::custody_api(s.app.service_handle());
+    let head = journal_head(s).await;
+    let (status, first) = post_json(
+        custody(),
+        "/internal/v1/cut",
+        cut_call(holder, token, "BTC"),
+    )
+    .await;
+    assert_eq!(status, 200, "{first}");
+    assert_eq!(
+        first.as_object().map(serde_json::Map::len),
+        Some(2),
+        "the cut answer is its pair and owed alone: {first}"
+    );
+    assert_eq!(
+        first["cut"],
+        json!({"generation": s.generation.as_str(), "seq": head.seq()}),
+        "{first}"
+    );
+    let owed = owed_of(&first);
+    assert_head(s, head, "a cut writes no record").await;
+    let unheld = token.checked_add(1).expect("token");
+    let (status, stale) = post_json(
+        custody(),
+        "/internal/v1/cut",
+        cut_call(holder, unheld, "BTC"),
+    )
+    .await;
+    assert_eq!(
+        (status, stale["code"].as_str()),
+        (409, Some("lease")),
+        "{stale}"
+    );
+    assert_head(s, head, "a cut without the lease writes nothing").await;
+    (first, owed)
+}
+
+async fn a_second_cut_replaces_the_first(
+    s: &Server,
+    holder: &str,
+    token: i64,
+    first: &Value,
+    owed: i128,
+) {
+    let custody = || fbx_api::internal::custody_api(s.app.service_handle());
+    plain_answer(
+        s,
+        "/internal/v1/cursor",
+        cursor_call(holder, token, "BTC/bitcoin-regtest", &watch_block(2, 1)),
+        true,
+    )
+    .await;
+    let head = journal_head(s).await;
+    let (status, second) = post_json(
+        custody(),
+        "/internal/v1/cut",
+        cut_call(holder, token, "BTC"),
+    )
+    .await;
+    assert_eq!(status, 200, "{second}");
+    assert_eq!(
+        second["cut"],
+        json!({"generation": s.generation.as_str(), "seq": head.seq()}),
+        "{second}"
+    );
+    assert_ne!(
+        second["cut"], first["cut"],
+        "the second pair replaces the first: {second}"
+    );
+    assert_eq!(owed_of(&second), owed, "no money moved between the cuts");
+    assert_head(s, head, "a second cut writes no record").await;
+    let stale_pair = reconcile_call(
+        holder,
+        token,
+        "BTC",
+        s.generation.as_str(),
+        cut_seq(first),
+        &owed.to_string(),
+    );
+    let (status, refused) = post_json(custody(), "/internal/v1/reconcile", stale_pair).await;
+    assert_eq!(
+        (status, refused["code"].as_str()),
+        (409, Some("refused")),
+        "{refused}"
+    );
+    assert_eq!(
+        refused["reason"], "a cut other than the asset's outstanding one",
+        "{refused}"
+    );
+    assert_head(
+        s,
+        head,
+        "a reconciliation of the replaced pair writes nothing",
+    )
+    .await;
+    let current = reconcile_call(
+        holder,
+        token,
+        "BTC",
+        s.generation.as_str(),
+        cut_seq(&second),
+        &owed.to_string(),
+    );
+    let done = answered_call(s, "/internal/v1/reconcile", current).await;
+    assert_eq!(done["first"], true, "{done}");
+    assert_eq!(done["difference"], "0", "{done}");
+    assert_eq!(
+        done["position"]["seq"],
+        json!(journal_head(s).await.seq()),
+        "{done}"
+    );
+}
+
+#[tokio::test]
+async fn a_second_cut_replaces_the_first_without_journaling() {
+    let p = parts().await;
+    let writer = custody_address_writer(&p).await;
+    let s = Box::pin(serve_writer(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        config(),
+        writer,
+    ))
+    .await;
+    tokio::time::sleep(fbx_budget::TICK * 2).await;
+    let (holder, token) = leased_holder(&s).await;
+    let (first, owed) = a_cut_answers_its_pair(&s, holder, token).await;
+    a_second_cut_replaces_the_first(&s, holder, token, &first, owed).await;
+}
+
+async fn reconciliation_consumes_its_cut(
+    s: &Server,
+    db: &Client,
+    holder: &str,
+    token: i64,
+) -> i128 {
+    let custody = || fbx_api::internal::custody_api(s.app.service_handle());
+    let head = journal_head(s).await;
+    let missing = reconcile_call(holder, token, "BTC", s.generation.as_str(), head.seq(), "0");
+    let (status, refused) = post_json(custody(), "/internal/v1/reconcile", missing).await;
+    assert_eq!(status, 409, "{refused}");
+    assert_eq!(refused["code"], "refused", "{refused}");
+    assert!(
+        refused["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.starts_with("no_cut")),
+        "a reconciliation without a pair is no_cut: {refused}"
+    );
+    assert_head(s, head, "a reconciliation without a cut writes nothing").await;
+    let (status, cut) = post_json(
+        custody(),
+        "/internal/v1/cut",
+        cut_call(holder, token, "BTC"),
+    )
+    .await;
+    assert_eq!(status, 200, "{cut}");
+    let owed = owed_of(&cut);
+    let holdings = owed.checked_add(7).expect("holdings").to_string();
+    let request = reconcile_call(
+        holder,
+        token,
+        "BTC",
+        s.generation.as_str(),
+        cut_seq(&cut),
+        &holdings,
+    );
+    let first = answered_call(s, "/internal/v1/reconcile", request.clone()).await;
+    assert_eq!(first["first"], true, "{first}");
+    assert_eq!(first["difference"], "7", "{first}");
+    assert_eq!(
+        first.as_object().map(serde_json::Map::len),
+        Some(3),
+        "{first}"
+    );
+    assert_eq!(
+        first["position"].as_object().map(serde_json::Map::len),
+        Some(2),
+        "{first}"
+    );
+    let records = recorded_reconciliations(db).await;
+    assert_eq!(records.len(), 1, "one reconciliation record");
+    assert_eq!(records[0].0, answered_seq(&first), "{first}");
+    assert_eq!(records[0].1, "7", "{first}");
+    assert_eq!(records[0].2, owed.to_string(), "{first}");
+    assert_eq!(records[0].3, s.generation, "{first}");
+    assert_eq!(
+        records[0].4,
+        i64::try_from(cut_seq(&cut)).expect("seq"),
+        "{first}"
+    );
+    let head = journal_head(s).await;
+    let (status, consumed) = post_json(custody(), "/internal/v1/reconcile", request).await;
+    assert_eq!(status, 409, "{consumed}");
+    assert_eq!(consumed["code"], "refused", "{consumed}");
+    assert!(
+        consumed["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.starts_with("no_cut")),
+        "a consumed cut is missing: {consumed}"
+    );
+    assert_head(s, head, "a repeated reconciliation writes nothing").await;
+    owed
+}
+
+async fn a_stale_pair_is_refused(s: &Server, db: &Client, holder: &str, token: i64, owed: i128) {
+    let custody = || fbx_api::internal::custody_api(s.app.service_handle());
+    let (status, second) = post_json(
+        custody(),
+        "/internal/v1/cut",
+        cut_call(holder, token, "BTC"),
+    )
+    .await;
+    assert_eq!(status, 200, "{second}");
+    plain_answer(
+        s,
+        "/internal/v1/cursor",
+        cursor_call(holder, token, "BTC/bitcoin-regtest", &watch_block(2, 1)),
+        true,
+    )
+    .await;
+    let (status, third) = post_json(
+        custody(),
+        "/internal/v1/cut",
+        cut_call(holder, token, "BTC"),
+    )
+    .await;
+    assert_eq!(status, 200, "{third}");
+    let head = journal_head(s).await;
+    let stale = reconcile_call(
+        holder,
+        token,
+        "BTC",
+        s.generation.as_str(),
+        cut_seq(&second),
+        &owed.to_string(),
+    );
+    let (status, refused) = post_json(custody(), "/internal/v1/reconcile", stale).await;
+    assert_eq!(status, 409, "{refused}");
+    assert_eq!(refused["code"], "refused", "{refused}");
+    assert_eq!(
+        refused["reason"], "a cut other than the asset's outstanding one",
+        "{refused}"
+    );
+    assert_head(s, head, "a stale cut writes nothing").await;
+    let fresh = reconcile_call(
+        holder,
+        token,
+        "BTC",
+        s.generation.as_str(),
+        cut_seq(&third),
+        &owed_of(&third).to_string(),
+    );
+    let done = answered_call(s, "/internal/v1/reconcile", fresh).await;
+    assert_eq!(done["first"], true, "{done}");
+    assert_eq!(done["difference"], "0", "{done}");
+    assert_eq!(
+        recorded_reconciliations(db).await.len(),
+        2,
+        "the newest pair reconciles"
+    );
+}
+
+#[tokio::test]
+async fn reconciliation_consumes_its_cut_and_cannot_be_repeated() {
+    let p = parts().await;
+    let writer = custody_address_writer(&p).await;
+    let s = Box::pin(serve_writer(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        config(),
+        writer,
+    ))
+    .await;
+    tokio::time::sleep(fbx_budget::TICK * 2).await;
+    let (holder, token) = leased_holder(&s).await;
+    let db = connect(&s.parts.journal_admin).await;
+    let owed = reconciliation_consumes_its_cut(&s, &db, holder, token).await;
+    a_stale_pair_is_refused(&s, &db, holder, token, owed).await;
+}
