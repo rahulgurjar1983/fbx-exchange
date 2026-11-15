@@ -29,6 +29,9 @@ fbx-server = { path = "../fbx-server" }
 hmac = "0.13"
 ipnet = "2"
 rand = "0.10"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+rustls-pki-types = { version = "1", features = ["std"] }
+rustls-webpki = { version = "0.103", features = ["std"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 refinery = { version = "0.8", features = ["tokio-postgres"] }
 serde = { version = "1", features = ["derive"] }

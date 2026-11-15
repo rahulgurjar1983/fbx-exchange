@@ -83,6 +83,8 @@
 //! and are refused in production before they connect: production keys come from the page, which
 //! journals a key's creation first (spec 1b, section 1).
 
+mod internal_tls;
+
 use std::net::SocketAddr;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -143,6 +145,10 @@ async fn main() -> ExitCode {
     }
 }
 
+/// Internal listeners use `FBX_CUSTODY_LISTEN`, `FBX_OPERATOR_LISTEN` and `FBX_VERIFIER_LISTEN`.
+/// Each configured listener requires its corresponding `FBX_<ROLE>_CA` and
+/// `FBX_<ROLE>_LEAF_KEYS`, a comma-separated list of SHA-256 SPKI hex digests.
+/// `FBX_INTERNAL_CERT` and `FBX_INTERNAL_KEY` name the shared server certificate and key.
 struct Settings {
     journal_url: String,
     keys_url: String,
@@ -151,6 +157,7 @@ struct Settings {
     faucet: bool,
     make_keys: bool,
     listen: SocketAddr,
+    _listeners: ListenerSettings,
     seal_interval: Duration,
     holder: String,
     lease: Duration,
@@ -342,6 +349,66 @@ fn hex_bytes<const N: usize>(name: &str, s: &str) -> Result<[u8; N], String> {
     Ok(out)
 }
 
+struct ListenerSettings {
+    _roles: Vec<internal_tls::Listener>,
+    _cert: Option<String>,
+    _key: Option<String>,
+}
+
+fn listener_settings(public: SocketAddr) -> Result<ListenerSettings, String> {
+    let mut roles = Vec::new();
+    for (name, address_name, ca_name, keys_name) in [
+        (
+            "CUSTODY",
+            "FBX_CUSTODY_LISTEN",
+            "FBX_CUSTODY_CA",
+            "FBX_CUSTODY_LEAF_KEYS",
+        ),
+        (
+            "OPERATOR",
+            "FBX_OPERATOR_LISTEN",
+            "FBX_OPERATOR_CA",
+            "FBX_OPERATOR_LEAF_KEYS",
+        ),
+        (
+            "VERIFIER",
+            "FBX_VERIFIER_LISTEN",
+            "FBX_VERIFIER_CA",
+            "FBX_VERIFIER_LEAF_KEYS",
+        ),
+    ] {
+        let address = setting(address_name)?;
+        let ca = setting(ca_name)?;
+        let keys = setting(keys_name)?;
+        match (address, ca, keys) {
+            (None, None, None) => (),
+            (Some(address), Some(ca), Some(leaf_keys)) => {
+                roles.push(internal_tls::Listener {
+                    name,
+                    address: address
+                        .parse()
+                        .map_err(|_e| format!("{address_name} is not an address: {address:?}"))?,
+                    ca,
+                    leaf_keys,
+                });
+            }
+            _ => {
+                return Err(format!(
+                    "{address_name}, {ca_name} and {keys_name} must be set together"
+                ));
+            }
+        }
+    }
+    let cert = setting("FBX_INTERNAL_CERT")?;
+    let key = setting("FBX_INTERNAL_KEY")?;
+    internal_tls::validate(public, &roles, cert.as_deref(), key.as_deref())?;
+    Ok(ListenerSettings {
+        _roles: roles,
+        _cert: cert,
+        _key: key,
+    })
+}
+
 impl Settings {
     fn from_env() -> Result<Self, String> {
         let journal_url = required("FBX_JOURNAL_URL")?;
@@ -358,6 +425,10 @@ impl Settings {
         }
         let production = environment()? == "production";
         let listen = required("FBX_LISTEN")?;
+        let public: SocketAddr = listen
+            .parse()
+            .map_err(|_e| format!("FBX_LISTEN is not an address: {listen:?}"))?;
+        let listeners = listener_settings(public)?;
         let interval = required("FBX_SEAL_INTERVAL_MS")?;
         let feed_ca = match setting("FBX_FEED_CA")? {
             Some(path) => {
@@ -372,9 +443,8 @@ impl Settings {
             bucket: required("FBX_BUCKET")?,
             faucet: !production,
             make_keys: !production,
-            listen: listen
-                .parse()
-                .map_err(|_e| format!("FBX_LISTEN is not an address: {listen:?}"))?,
+            listen: public,
+            _listeners: listeners,
             seal_interval: Duration::from_millis(number("FBX_SEAL_INTERVAL_MS", &interval)?),
             holder: optional("FBX_HOLDER", "fbx-exchange")?,
             lease: Duration::from_millis(lease_ms(&optional(

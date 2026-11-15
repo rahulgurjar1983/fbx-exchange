@@ -1,3 +1,141 @@
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+use std::io::Read;
+use std::net::SocketAddr;
+use std::os::unix::fs::PermissionsExt;
+
+pub(crate) struct Listener {
+    pub name: &'static str,
+    pub address: SocketAddr,
+    pub ca: String,
+    pub leaf_keys: String,
+}
+
+fn private_file(name: &str, path: &str) -> Result<Vec<u8>, String> {
+    let file = std::fs::File::open(path).map_err(|e| format!("{name} {path}: {e}"))?;
+    let metadata = file.metadata().map_err(|e| format!("{name} {path}: {e}"))?;
+    if !metadata.is_file() || metadata.permissions().mode() & 0o077 != 0 {
+        return Err(format!("{name} {path} must be an owner-only file"));
+    }
+    if metadata.len() > 1024 * 1024 {
+        return Err(format!("{name} {path} is too large"));
+    }
+    let mut bytes = Vec::new();
+    file.take(1024 * 1024)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("{name} {path}: {e}"))?;
+    Ok(bytes)
+}
+
+fn certificates(name: &str, bytes: &[u8]) -> Result<Vec<CertificateDer<'static>>, String> {
+    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+    const END: &str = "-----END CERTIFICATE-----";
+    let text = std::str::from_utf8(bytes).map_err(|_e| format!("{name}: invalid PEM"))?;
+    let mut rest = text.trim();
+    let mut certs = Vec::new();
+    while !rest.is_empty() {
+        if !rest.starts_with(BEGIN) {
+            return Err(format!("{name}: invalid certificate bundle"));
+        }
+        let end = rest
+            .find(END)
+            .ok_or_else(|| format!("{name}: invalid certificate bundle"))?
+            + END.len();
+        let cert = CertificateDer::from_pem_slice(&rest.as_bytes()[..end])
+            .map_err(|e| format!("{name}: {e}"))?;
+        webpki::anchor_from_trusted_cert(&cert).map_err(|e| format!("{name}: {e}"))?;
+        certs.push(cert);
+        rest = rest[end..].trim();
+    }
+    if certs.is_empty() {
+        return Err(format!("{name}: empty certificate bundle"));
+    }
+    Ok(certs)
+}
+
+pub(crate) fn validate(
+    public: SocketAddr,
+    roles: &[Listener],
+    cert: Option<&str>,
+    key: Option<&str>,
+) -> Result<(), String> {
+    if !public.ip().is_loopback() {
+        return Err("FBX_LISTEN must be a loopback address".into());
+    }
+    for (i, role) in roles.iter().enumerate() {
+        if role.address == public {
+            return Err(format!(
+                "FBX_LISTEN and FBX_{}_LISTEN must be distinct",
+                role.name
+            ));
+        }
+        for other in &roles[..i] {
+            if role.address == other.address {
+                return Err(format!(
+                    "FBX_{}_LISTEN and FBX_{}_LISTEN must be distinct",
+                    role.name, other.name
+                ));
+            }
+        }
+    }
+    if roles.is_empty() {
+        if cert.is_some() || key.is_some() {
+            return Err(
+                "FBX_INTERNAL_CERT and FBX_INTERNAL_KEY require an internal listener".into(),
+            );
+        }
+        return Ok(());
+    }
+    let cert = cert.ok_or("FBX_INTERNAL_CERT must be set")?;
+    let key = key.ok_or("FBX_INTERNAL_KEY must be set")?;
+    let server_certs = certificates(
+        "FBX_INTERNAL_CERT",
+        &private_file("FBX_INTERNAL_CERT", cert)?,
+    )?;
+    let key_bytes = private_file("FBX_INTERNAL_KEY", key)?;
+    let private_key =
+        PrivateKeyDer::from_pem_slice(&key_bytes).map_err(|e| format!("FBX_INTERNAL_KEY: {e}"))?;
+    let signing_key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&private_key)
+        .map_err(|e| format!("FBX_INTERNAL_KEY: {e}"))?;
+    rustls::sign::CertifiedKey::new(server_certs, signing_key)
+        .keys_match()
+        .map_err(|e| format!("FBX_INTERNAL_CERT and FBX_INTERNAL_KEY: {e}"))?;
+    let mut anchors: Vec<(&str, Vec<Vec<u8>>)> = Vec::new();
+    for role in roles {
+        let setting = format!("FBX_{}_CA", role.name);
+        if role
+            .leaf_keys
+            .split(',')
+            .any(|s| s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err(format!(
+                "FBX_{}_LEAF_KEYS must contain comma-separated SHA-256 hex keys",
+                role.name
+            ));
+        }
+        let certs = certificates(&setting, &private_file(&setting, &role.ca)?)?;
+        let keys: Vec<Vec<u8>> = certs
+            .iter()
+            .map(|cert| {
+                webpki::anchor_from_trusted_cert(cert)
+                    .expect("validated certificate")
+                    .subject_public_key_info
+                    .as_ref()
+                    .to_vec()
+            })
+            .collect();
+        for (other, other_keys) in &anchors {
+            if keys.iter().any(|k| other_keys.contains(k)) {
+                return Err(format!(
+                    "FBX_{}_CA and FBX_{}_CA contain the same public key",
+                    role.name, other
+                ));
+            }
+        }
+        anchors.push((role.name, keys));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
