@@ -721,6 +721,24 @@ impl Writer {
         Ok(())
     }
 
+    /// Reads, grants, or renews the persisted custody lease under this writer's lease.
+    ///
+    /// # Errors
+    ///
+    /// A database failure stops the writer.
+    pub async fn custody_lease(
+        &mut self,
+        holder: Option<u128>,
+        grant: bool,
+    ) -> Result<(i64, Option<u128>), WriterError> {
+        self.running()?;
+        self.check_at(Threshold::Commit).await?;
+        self.stopped = true;
+        let row = self.db.custody_lease(holder, grant).await?;
+        self.stopped = false;
+        Ok(row)
+    }
+
     /// Extends the lease.
     ///
     /// # Errors
