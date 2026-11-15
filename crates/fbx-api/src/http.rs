@@ -148,9 +148,18 @@ pub struct App {
 #[derive(Debug, Clone)]
 pub struct ServiceHandle {
     commands: mpsc::Sender<Command>,
+    acknowledged: watch::Receiver<Option<Position>>,
+    gate: watch::Receiver<Gate>,
+    custody_lease_ms: u64,
 }
 
 impl ServiceHandle {
+    /// The full configured custody lease duration in milliseconds.
+    #[must_use]
+    pub const fn custody_lease_ms(&self) -> u64 {
+        self.custody_lease_ms
+    }
+
     /// Grants or renews a custody lease in the service task.
     ///
     /// # Errors
@@ -164,6 +173,91 @@ impl ServiceHandle {
         receive
             .await
             .map_err(|e| crate::CustodyError::Failed(e.to_string()))?
+    }
+
+    /// Writes an address and waits for the archive to acknowledge the head left by the call.
+    ///
+    /// # Errors
+    /// Refuses a stale lease, a rejected write, or an unavailable archive.
+    pub async fn custody_address_answer(
+        &self,
+        holder: u128,
+        token: i64,
+        account: AccountId,
+        rail: String,
+        address: String,
+    ) -> Result<crate::internal_protocol::WriteAnswer<()>, crate::CustodyError> {
+        let (reply, receive) = oneshot::channel();
+        self.commands
+            .send(Command::CustodyAddressAnswer {
+                holder,
+                token,
+                account,
+                rail,
+                address,
+                reply,
+            })
+            .await
+            .map_err(|e| crate::CustodyError::Failed(e.to_string()))?;
+        let answer = receive
+            .await
+            .map_err(|e| crate::CustodyError::Failed(e.to_string()))??;
+        self.wait_for_head(answer).await
+    }
+
+    async fn wait_for_head(
+        &self,
+        answer: crate::internal_protocol::WriteAnswer<()>,
+    ) -> Result<crate::internal_protocol::WriteAnswer<()>, crate::CustodyError> {
+        let mut acknowledged = self.acknowledged.clone();
+        let mut gate = self.gate.clone();
+        let wait = async {
+            loop {
+                if *gate.borrow_and_update() != Gate::Open {
+                    return Err(crate::CustodyError::Failed(
+                        "records unavailable".to_owned(),
+                    ));
+                }
+                if acknowledged
+                    .borrow_and_update()
+                    .is_some_and(|p| p.seq() >= answer.head.seq())
+                {
+                    return Ok(answer);
+                }
+                tokio::select! {
+                    result = acknowledged.changed() => result.map_err(|e| crate::CustodyError::Failed(e.to_string()))?,
+                    result = gate.changed() => result.map_err(|e| crate::CustodyError::Failed(e.to_string()))?,
+                }
+            }
+        };
+        tokio::time::timeout(ANSWER_WAIT, wait)
+            .await
+            .map_err(|_timeout| crate::CustodyError::Failed("archive timed out".to_owned()))?
+    }
+
+    /// Writes an operator's house address and waits for the archive to acknowledge the head left
+    /// by the call.
+    ///
+    /// # Errors
+    /// Refuses a rejected write, a stopped writer, or an unavailable archive.
+    pub async fn house_address_answer(
+        &self,
+        rail: String,
+        address: String,
+    ) -> Result<crate::internal_protocol::WriteAnswer<()>, crate::CustodyError> {
+        let (reply, receive) = oneshot::channel();
+        self.commands
+            .send(Command::OperatorHouseAddressAnswer {
+                rail,
+                address,
+                reply,
+            })
+            .await
+            .map_err(|e| crate::CustodyError::Failed(e.to_string()))?;
+        let answer = receive
+            .await
+            .map_err(|e| crate::CustodyError::Failed(e.to_string()))??;
+        self.wait_for_head(answer).await
     }
 
     /// Dispatches an address write after checking its custody lease.
@@ -232,6 +326,7 @@ struct AppState {
     journal: Client,
     generation: String,
     seal_interval_ms: u64,
+    custody_lease_ms: u64,
     rate: Mutex<Buckets<AccountId>>,
     key_management: Mutex<crate::sign_in::Keyed<AccountId>>,
     withdrawal: Mutex<crate::sign_in::Keyed<AccountId>>,
@@ -295,6 +390,15 @@ enum Command {
         holder: u128,
         reply: oneshot::Sender<Result<i64, crate::CustodyError>>,
     },
+    CustodyAddressAnswer {
+        holder: u128,
+        token: i64,
+        account: AccountId,
+        rail: String,
+        address: String,
+        reply:
+            oneshot::Sender<Result<crate::internal_protocol::WriteAnswer<()>, crate::CustodyError>>,
+    },
     CustodyAddress {
         holder: u128,
         token: i64,
@@ -302,6 +406,12 @@ enum Command {
         rail: String,
         address: String,
         reply: oneshot::Sender<Result<Position, crate::CustodyError>>,
+    },
+    OperatorHouseAddressAnswer {
+        rail: String,
+        address: String,
+        reply:
+            oneshot::Sender<Result<crate::internal_protocol::WriteAnswer<()>, crate::CustodyError>>,
     },
     #[cfg(feature = "test-util")]
     PauseRepliesForTest {
@@ -417,6 +527,9 @@ impl App {
     pub fn service_handle(&self) -> ServiceHandle {
         ServiceHandle {
             commands: self.state.commands.clone(),
+            acknowledged: self.state.acknowledged.clone(),
+            gate: self.state.gate.clone(),
+            custody_lease_ms: self.state.custody_lease_ms,
         }
     }
 
@@ -716,6 +829,8 @@ impl App {
         let mono: Mono = Arc::new(move || ticks.monotonic());
         let seal_interval_ms =
             u64::try_from(service.seal_interval.as_millis()).expect("a seal interval in range");
+        let custody_lease_ms =
+            u64::try_from(service.custody_lease.as_millis()).map_err(|e| e.to_string())?;
         let mut service = Service::new(writer, clock, feed, service);
         service.configure(backup);
         for (id, account) in revocations {
@@ -758,6 +873,7 @@ impl App {
                 journal,
                 generation,
                 seal_interval_ms,
+                custody_lease_ms,
                 rate: Mutex::new(Buckets::default()),
                 key_management: Mutex::new(governor::RateLimiter::hashmap_with_clock(
                     crate::sign_in::quota(
@@ -1107,7 +1223,13 @@ async fn run<C: Clock + 'static, F: Feed>(
                     #[cfg(feature = "test-util")]
                     command @ Command::CustodyAddressPaused { .. } => paused_custody_address(&mut service, command).await,
                     Command::CustodyLease { holder, reply } => { let _ = reply.send(service.custody_lease(holder).await); }
+                    Command::CustodyAddressAnswer { holder, token, account, rail, address, reply } => {
+                        let _ = reply.send(custody_address_answer(&mut service, holder, token, account, &rail, address).await);
+                    }
                     Command::CustodyAddress { holder, token, account, rail, address, reply } => { let _ = reply.send(service.custody_address(holder, token, account, &rail, address).await); }
+                    Command::OperatorHouseAddressAnswer { rail, address, reply } => {
+                        let _ = reply.send(operator_house_address(&mut service, &rail, address).await);
+                    }
                     Command::PendingDepositAnswers { reply } => { let _ = reply.send(pending.iter().filter(|(_, answer, _)| answer.deposit.is_some()).count()); }
                     Command::AddressRequests { rail, reply } => { let _ = reply.send(service.writer().address_requests(&rail)); }
                     Command::JournalHead { reply } => { let _ = reply.send(service.writer().head()); }
@@ -1127,19 +1249,7 @@ async fn run<C: Clock + 'static, F: Feed>(
                     }
                     Command::CancelWithdrawal { account, id, reply } => cancel_withdrawal_result(&mut pending, reply, service.cancel_withdrawal(account, id).await, service.writer().head(), id),
                     Command::Withdrawal { account, rail, to, amount, client_id, reply } => withdrawal_result(&mut pending, reply, service.withdrawal(account, &rail, to, amount, client_id).await, service.writer().head()),
-                    Command::Write { request, reply } => match service.handle(request).await {
-                        Ok(handled) => pending.push((reply, write_answer(&handled), true)),
-                        Err(refusal) => {
-                            if service.writer().is_stopped() {
-                                *cause.lock().unwrap_or_else(PoisonError::into_inner) =
-                                    Some(match &refusal {
-                                        Refusal::Failed(why) => why.clone(),
-                                        other => format!("{other:?}"),
-                                    });
-                            }
-                            let _ = reply.send(Err(Fail::Refused(refusal)));
-                        }
-                    },
+                    Command::Write { request, reply } => queued_write(&mut service, request, reply, &mut pending, &cause).await,
                     Command::Read { reply, .. } if service.outage() => {
                         let _ = reply.send(Err(Fail::Refused(Refusal::RecordsUnavailable)));
                     }
@@ -1184,6 +1294,74 @@ async fn run<C: Clock + 'static, F: Feed>(
             continue;
         }
         pending = release_ready(&mut service, pending);
+    }
+}
+
+async fn custody_address_answer<C: Clock + 'static, F: Feed>(
+    service: &mut Service<C, F>,
+    holder: u128,
+    token: i64,
+    account: AccountId,
+    rail: &str,
+    address: String,
+) -> Result<crate::internal_protocol::WriteAnswer<()>, crate::CustodyError> {
+    if service.outage() || !service.writer().lease_valid() {
+        return Err(crate::CustodyError::Failed(
+            "records unavailable".to_owned(),
+        ));
+    }
+    let before = service.writer().head();
+    let position = service
+        .custody_address(holder, token, account, rail, address)
+        .await?;
+    let head = service.writer().head();
+    Ok(crate::internal_protocol::WriteAnswer::new(
+        position,
+        before != head,
+        head,
+        (),
+    ))
+}
+
+async fn operator_house_address<C: Clock + 'static, F: Feed>(
+    service: &mut Service<C, F>,
+    rail: &str,
+    address: String,
+) -> Result<crate::internal_protocol::WriteAnswer<()>, crate::CustodyError> {
+    if service.outage() || !service.writer().lease_valid() {
+        return Err(crate::CustodyError::Failed(
+            "records unavailable".to_owned(),
+        ));
+    }
+    let before = service.writer().head();
+    let position = service.house_address(rail, address).await?;
+    let head = service.writer().head();
+    Ok(crate::internal_protocol::WriteAnswer::new(
+        position,
+        before != head,
+        head,
+        (),
+    ))
+}
+
+async fn queued_write<C: Clock + 'static, F: Feed>(
+    service: &mut Service<C, F>,
+    request: Request,
+    reply: Replier,
+    pending: &mut Vec<PendingAnswer>,
+    cause: &Arc<Mutex<Option<String>>>,
+) {
+    match service.handle(request).await {
+        Ok(handled) => pending.push((reply, write_answer(&handled), true)),
+        Err(refusal) => {
+            if service.writer().is_stopped() {
+                *cause.lock().unwrap_or_else(PoisonError::into_inner) = Some(match &refusal {
+                    Refusal::Failed(why) => why.clone(),
+                    other => format!("{other:?}"),
+                });
+            }
+            let _ = reply.send(Err(Fail::Refused(refusal)));
+        }
     }
 }
 
@@ -1348,7 +1526,19 @@ impl Command {
                 )));
                 return;
             }
+            Self::CustodyAddressAnswer { reply, .. } => {
+                let _ = reply.send(Err(crate::CustodyError::Failed(
+                    "the writer has stopped".to_owned(),
+                )));
+                return;
+            }
             Self::CustodyAddress { reply, .. } => {
+                let _ = reply.send(Err(crate::CustodyError::Failed(
+                    "the writer has stopped".to_owned(),
+                )));
+                return;
+            }
+            Self::OperatorHouseAddressAnswer { reply, .. } => {
                 let _ = reply.send(Err(crate::CustodyError::Failed(
                     "the writer has stopped".to_owned(),
                 )));

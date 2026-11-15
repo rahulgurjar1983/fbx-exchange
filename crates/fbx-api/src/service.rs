@@ -65,8 +65,18 @@ pub enum CustodyError {
     Held,
     /// The supplied lease is stale or expired.
     Lease,
+    /// The writer refused the request without writing.
+    Refused(String),
     /// The writer failed.
     Failed(String),
+}
+
+fn custody_failure(error: &WriterError) -> CustodyError {
+    if let Some(reason) = error.refusal_detail() {
+        CustodyError::Refused(reason.to_owned())
+    } else {
+        CustodyError::Failed(error.to_string())
+    }
 }
 
 /// What the on-call needs to see: the last archive and snapshot failures, each cleared by the
@@ -336,7 +346,27 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
             .writer
             .address(account, rail, address, now)
             .await
-            .map_err(|e| CustodyError::Failed(e.to_string()))?;
+            .map_err(|e| custody_failure(&e))?;
+        self.wrote();
+        Ok(position)
+    }
+
+    /// Writes an operator's house address in one service turn.
+    ///
+    /// # Errors
+    /// Refuses a rejected write or a failed writer.
+    pub async fn house_address(
+        &mut self,
+        rail: &str,
+        address: String,
+    ) -> Result<Position, CustodyError> {
+        let reading = self.read();
+        let (now, _) = self.stamp(&reading);
+        let position = self
+            .writer
+            .house_address(rail, address, now)
+            .await
+            .map_err(|e| custody_failure(&e))?;
         self.wrote();
         Ok(position)
     }

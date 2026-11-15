@@ -123,6 +123,15 @@ impl WriterError {
         matches!(self.kind, Kind::Refused(..))
     }
 
+    /// The detail of a refusal, without the display prefix.
+    #[must_use]
+    pub fn refusal_detail(&self) -> Option<&str> {
+        match &self.kind {
+            Kind::Refused(detail, _) => Some(detail),
+            _ => None,
+        }
+    }
+
     /// The typed reason of a refusal of the writer's withdrawal request or cancel call, if it
     /// has one: any other refusal, and any other error, has none.
     #[must_use]

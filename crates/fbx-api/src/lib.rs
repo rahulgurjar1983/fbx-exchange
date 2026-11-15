@@ -8,6 +8,8 @@ mod feed;
 pub mod http;
 /// The isolated internal listener routers.
 pub mod internal;
+/// Strict internal protocol types.
+pub mod internal_protocol;
 pub mod keys;
 mod reference;
 mod service;

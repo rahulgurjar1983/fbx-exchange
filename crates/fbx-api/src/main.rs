@@ -1059,11 +1059,6 @@ async fn run() -> Result<(), String> {
             s.listen
         ));
     }
-    let mut addresses = vec![("FBX_LISTEN", s.listen, None)];
-    for (role, tls) in s.listeners.roles.iter().zip(&s.listeners.tls) {
-        addresses.push((role.name, role.address, Some(Arc::clone(tls))));
-    }
-    let listeners = listeners::bind(addresses).await?;
     let service = ServiceConfig {
         seal_interval: s.seal_interval,
         custody_lease: fbx_budget::CUSTODY_LEASE,
@@ -1096,6 +1091,11 @@ async fn run() -> Result<(), String> {
     let s3 = s3_client(s.path_style, s.lease).await;
     let store = SegmentStore::new(s3, &s.bucket).with_body_limit(bucket_attempt(s.lease));
     wait_for_trusted_clock(&clock).await;
+    let mut addresses = vec![("FBX_LISTEN", s.listen, None)];
+    for (role, tls) in s.listeners.roles.iter().zip(&s.listeners.tls) {
+        addresses.push((role.name, role.address, Some(Arc::clone(tls))));
+    }
+    let listeners = listeners::bind(addresses).await?;
     let keys_db = key_store(&s.keys_url, &mut watched).await?;
     let api_journal = connect(&s.journal_url, "FBX_JOURNAL_URL", &mut watched).await?;
     let mut db = tokio::time::timeout(
@@ -1162,7 +1162,7 @@ async fn serve(
     let routers = listeners::routers(
         public,
         settings.roles.into_iter().map(|role| role.name),
-        &fbx_api::internal::custody(app.service_handle()),
+        &fbx_api::internal::custody_api(app.service_handle()),
         &fbx_api::internal::operator(app.service_handle()),
         &fbx_api::internal::verifier(app.service_handle()),
     )?;
