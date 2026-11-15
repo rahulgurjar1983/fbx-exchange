@@ -279,3 +279,212 @@ mod tests {
         assert_eq!(validate(f.public, &[], None, None), Ok(()));
     }
 }
+
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+    use rcgen::PublicKeyData;
+    use std::io::Write;
+
+    fn ca() -> (rcgen::Certificate, rcgen::Issuer<'static, rcgen::KeyPair>) {
+        let mut params = rcgen::CertificateParams::new(Vec::new()).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params.key_usages.push(rcgen::KeyUsagePurpose::KeyCertSign);
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        (cert, rcgen::Issuer::new(params, key))
+    }
+
+    fn leaf(issuer: &rcgen::Issuer<'_, rcgen::KeyPair>) -> (rcgen::Certificate, rcgen::KeyPair) {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap();
+        params
+            .extended_key_usages
+            .push(rcgen::ExtendedKeyUsagePurpose::ClientAuth);
+        (params.signed_by(&key, issuer).unwrap(), key)
+    }
+
+    fn fingerprint(key: &rcgen::KeyPair) -> String {
+        hex::encode(Sha256::digest(key.subject_public_key_info()))
+    }
+
+    fn file(dir: &tempfile::TempDir, name: &str, data: &str) -> String {
+        let path = dir.path().join(name);
+        std::fs::write(&path, data).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    fn connect(
+        role: &Listener,
+        server_cert: &str,
+        server_key: &str,
+        server_der: CertificateDer<'static>,
+        client: Option<(&rcgen::Certificate, &rcgen::KeyPair)>,
+        extra: Vec<CertificateDer<'static>>,
+        plain: bool,
+    ) -> bool {
+        let config = server_config(role, server_cert, server_key).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let thread = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            let mut tls =
+                rustls::StreamOwned::new(rustls::ServerConnection::new(config).unwrap(), socket);
+            let mut request = [0; 1024];
+            if tls.read(&mut request).is_ok() {
+                tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .is_ok()
+            } else {
+                false
+            }
+        });
+        let socket = std::net::TcpStream::connect(address).unwrap();
+        let result = if plain {
+            let mut socket = socket;
+            socket
+                .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .unwrap();
+            let mut response = Vec::new();
+            let _ = socket.read_to_end(&mut response);
+            response.starts_with(b"HTTP/")
+        } else {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(server_der).unwrap();
+            let builder = rustls::ClientConfig::builder().with_root_certificates(roots);
+            let config = if let Some((cert, key)) = client {
+                let mut chain = vec![cert.der().clone()];
+                chain.extend(extra);
+                builder
+                    .with_client_auth_cert(
+                        chain,
+                        PrivateKeyDer::try_from(key.serialize_der()).unwrap(),
+                    )
+                    .unwrap()
+            } else {
+                builder.with_no_client_auth()
+            };
+            let conn =
+                rustls::ClientConnection::new(Arc::new(config), "localhost".try_into().unwrap())
+                    .unwrap();
+            let mut tls = rustls::StreamOwned::new(conn, socket);
+            let mut response = [0; 40];
+            tls.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .is_ok()
+                && tls.read_exact(&mut response).is_ok()
+                && response.ends_with(b"ok")
+        };
+        let reached = thread.join().unwrap_or(false);
+        result && reached
+    }
+
+    fn run_cases(case: usize) {
+        let dir = tempfile::tempdir().unwrap();
+        let server = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert = file(&dir, "server", &server.cert.pem());
+        let key = file(&dir, "key", &server.signing_key.serialize_pem());
+        let (_, other_issuer) = ca();
+        let (wrong, wrong_key) = leaf(&other_issuer);
+        for name in ["CUSTODY", "OPERATOR", "VERIFIER"] {
+            let (root, issuer) = ca();
+            let (first, first_key) = leaf(&issuer);
+            let (second, second_key) = leaf(&issuer);
+            let mut role = Listener {
+                name,
+                address: "127.0.0.1:0".parse().unwrap(),
+                ca: file(&dir, name, &root.pem()),
+                leaf_keys: fingerprint(&first_key),
+            };
+            let call = |role: &Listener, client, extra, plain| {
+                connect(
+                    role,
+                    &cert,
+                    &key,
+                    server.cert.der().clone(),
+                    client,
+                    extra,
+                    plain,
+                )
+            };
+            match case {
+                0 => {
+                    assert!(
+                        call(&role, Some((&first, &first_key)), vec![], false),
+                        "{name}"
+                    );
+                    assert!(!call(&role, None, vec![], false), "{name}");
+                    role.leaf_keys = fingerprint(&server.signing_key);
+                    assert!(
+                        !call(
+                            &role,
+                            Some((&server.cert, &server.signing_key)),
+                            vec![],
+                            false
+                        ),
+                        "{name}"
+                    );
+                    role.leaf_keys = fingerprint(&wrong_key);
+                    assert!(
+                        !call(&role, Some((&wrong, &wrong_key)), vec![], false),
+                        "{name}"
+                    );
+                    let mut params = rcgen::CertificateParams::new(Vec::new()).unwrap();
+                    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+                    params.key_usages.push(rcgen::KeyUsagePurpose::KeyCertSign);
+                    let shared_key = rcgen::KeyPair::generate().unwrap();
+                    let intermediate = params.signed_by(&shared_key, &issuer).unwrap();
+                    let _cross_signed = params.signed_by(&shared_key, &other_issuer).unwrap();
+                    let shared = rcgen::Issuer::new(params, shared_key);
+                    let (indirect, indirect_key) = leaf(&shared);
+                    role.leaf_keys = fingerprint(&indirect_key);
+                    assert!(
+                        !call(
+                            &role,
+                            Some((&indirect, &indirect_key)),
+                            vec![intermediate.der().clone()],
+                            false
+                        ),
+                        "{name}"
+                    );
+                }
+                1 => assert!(
+                    !call(&role, Some((&second, &second_key)), vec![], false),
+                    "{name}"
+                ),
+                2 => {
+                    assert!(
+                        call(&role, Some((&first, &first_key)), vec![], false),
+                        "{name}"
+                    );
+                    role.leaf_keys = fingerprint(&second_key);
+                    assert!(
+                        call(&role, Some((&second, &second_key)), vec![], false),
+                        "{name}"
+                    );
+                    assert!(
+                        !call(&role, Some((&first, &first_key)), vec![], false),
+                        "{name}"
+                    );
+                }
+                _ => assert!(!call(&role, None, vec![], true), "{name}"),
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_direct_leaf_of_the_listeners_ca_can_connect() {
+        run_cases(0);
+    }
+    #[test]
+    fn a_ca_signed_leaf_outside_the_allowlist_cannot_connect() {
+        run_cases(1);
+    }
+    #[test]
+    fn replacing_an_allowlisted_key_accepts_the_new_leaf_and_refuses_the_old() {
+        run_cases(2);
+    }
+    #[test]
+    fn plain_http_never_reaches_an_internal_router() {
+        run_cases(3);
+    }
+}
