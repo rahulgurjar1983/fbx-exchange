@@ -156,6 +156,16 @@ pub fn operator_api(service: crate::http::ServiceHandle) -> Router {
         .with_state(service)
 }
 
+/// The verifier listener's implemented protocol routes.
+pub fn verifier_api(service: crate::http::ServiceHandle) -> Router {
+    Router::new()
+        .route(
+            "/internal/v1/verified_run",
+            axum::routing::post(publish_verified_run),
+        )
+        .with_state(service)
+}
+
 async fn address(
     State(service): State<crate::http::ServiceHandle>,
     request: Result<axum::Json<crate::internal_protocol::Address>, JsonRejection>,
@@ -682,6 +692,19 @@ async fn verified_run(
         )
             .into_response(),
         Err(error) => failed(&error).into_response(),
+    }
+}
+
+async fn publish_verified_run(
+    State(service): State<crate::http::ServiceHandle>,
+    request: Result<axum::Json<crate::internal_protocol::VerifiedRunSubmission>, JsonRejection>,
+) -> Reply {
+    let Ok(axum::Json(request)) = request else {
+        return malformed();
+    };
+    match service.publish_verified_run(request.position()).await {
+        Ok(()) => (StatusCode::OK, axum::Json(json!({}))),
+        Err(error) => failed(&error),
     }
 }
 

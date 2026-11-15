@@ -362,6 +362,30 @@ impl<'de> Deserialize<'de> for PositionText {
     }
 }
 
+/// A generation, as 32 lower-case hexadecimal digits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GenerationText(pub Generation);
+
+impl<'de> Deserialize<'de> for GenerationText {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        hex_array::<16>(&text)
+            .map(|bytes| Self(Generation::new(u128::from_be_bytes(bytes))))
+            .ok_or_else(|| de::Error::custom("expected 32 lower-case hexadecimal digits"))
+    }
+}
+
+/// A trusted time, as YYYY-MM-DDThh:mm:ss.ffffffZ.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimeText(pub UtcMicros);
+
+impl<'de> Deserialize<'de> for TimeText {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        time_value(&value).map(Self).map_err(de::Error::custom)
+    }
+}
+
 /// A transfer identity with its record field grammar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IdentityText(pub Identity);
@@ -1125,6 +1149,37 @@ pub struct LimitsChange {
     pub nonce: Nonce,
     /// The two operators' signatures.
     pub operators: Signatures,
+}
+
+/// A verifier's checkpoint submission.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerifiedRunSubmission {
+    /// The backup bucket the verifier read.
+    pub bucket: Text,
+    /// The active generation the checkpoint is on.
+    pub generation: GenerationText,
+    /// The journal sequence number of the checkpoint.
+    pub seq: Positive,
+    /// The checkpoint record's hash.
+    pub hash: Hash32,
+    /// The trusted time of the verification.
+    pub verified_at: TimeText,
+}
+
+impl VerifiedRunSubmission {
+    /// Builds the position whose acceptance the service decides.
+    #[must_use]
+    pub fn position(&self) -> crate::BackupPosition {
+        crate::BackupPosition {
+            bucket: self.bucket.0.clone(),
+            checkpoint: fbx_journal::Checkpoint::new(
+                Position::new(self.generation.0, self.seq.0),
+                fbx_journal::RecordHash::from_bytes(self.hash.0),
+            ),
+            verified_at: self.verified_at.0,
+        }
+    }
 }
 
 /// A service reply, including the head the entire operation left for archive gating.

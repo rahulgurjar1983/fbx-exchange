@@ -149,12 +149,19 @@ pub struct App {
 }
 
 /// A handle to the serialized exchange service shared by internal listeners.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ServiceHandle {
+    state: Arc<AppState>,
     commands: mpsc::Sender<Command>,
     acknowledged: watch::Receiver<Option<Position>>,
     gate: watch::Receiver<Gate>,
     custody_lease_ms: u64,
+}
+
+impl std::fmt::Debug for ServiceHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServiceHandle").finish_non_exhaustive()
+    }
 }
 
 impl ServiceHandle {
@@ -190,6 +197,54 @@ impl ServiceHandle {
         let (reply, receive) = oneshot::channel();
         self.commands
             .send(Command::VerifiedRunPosition { reply })
+            .await
+            .map_err(|e| crate::CustodyError::Failed(e.to_string()))?;
+        receive
+            .await
+            .map_err(|e| crate::CustodyError::Failed(e.to_string()))?
+    }
+
+    /// Submits a verifier checkpoint, refusing one that is not on the active chain and bucket.
+    ///
+    /// # Errors
+    /// Refuses an invalid checkpoint, and fails when the journal cannot be read or the service
+    /// has stopped.
+    pub async fn publish_verified_run(
+        &self,
+        position: crate::BackupPosition,
+    ) -> Result<(), crate::CustodyError> {
+        let Ok(seq) = i64::try_from(position.checkpoint.position.seq()) else {
+            return Err(crate::CustodyError::Refused("checkpoint".to_owned()));
+        };
+        let row = tokio::time::timeout(
+            self.state.config.lookup_bound,
+            self.state.journal.query_opt(
+                "SELECT generation, hash FROM journal WHERE seq = $1",
+                &[&seq],
+            ),
+        )
+        .await
+        .map_err(|e| crate::CustodyError::Failed(e.to_string()))?
+        .map_err(|e| crate::CustodyError::Failed(e.to_string()))?;
+        let hash = row
+            .filter(|row| {
+                row.get::<_, Vec<u8>>(0)
+                    == position
+                        .checkpoint
+                        .position
+                        .generation()
+                        .get()
+                        .to_be_bytes()
+            })
+            .and_then(|row| <Vec<u8> as TryInto<[u8; 32]>>::try_into(row.get(1)).ok())
+            .map(fbx_journal::RecordHash::from_bytes);
+        let (reply, receive) = oneshot::channel();
+        self.commands
+            .send(Command::PublishVerifiedRun {
+                position,
+                hash,
+                reply,
+            })
             .await
             .map_err(|e| crate::CustodyError::Failed(e.to_string()))?;
         receive
@@ -1250,6 +1305,11 @@ enum Command {
         hash: Option<fbx_journal::RecordHash>,
         reply: oneshot::Sender<Result<bool, String>>,
     },
+    PublishVerifiedRun {
+        position: crate::BackupPosition,
+        hash: Option<fbx_journal::RecordHash>,
+        reply: oneshot::Sender<Result<(), crate::CustodyError>>,
+    },
     VerifiedRunPosition {
         reply: oneshot::Sender<Result<crate::BackupPosition, crate::CustodyError>>,
     },
@@ -1333,12 +1393,7 @@ impl App {
     /// Returns the service handle shared with internal listeners.
     #[must_use]
     pub fn service_handle(&self) -> ServiceHandle {
-        ServiceHandle {
-            commands: self.state.commands.clone(),
-            acknowledged: self.state.acknowledged.clone(),
-            gate: self.state.gate.clone(),
-            custody_lease_ms: self.state.custody_lease_ms,
-        }
+        self.state.service_handle()
     }
 
     /// Queues a lease request without waiting for its answer.
@@ -1722,6 +1777,16 @@ impl App {
 }
 
 impl AppState {
+    fn service_handle(self: &Arc<Self>) -> ServiceHandle {
+        ServiceHandle {
+            state: Arc::clone(self),
+            commands: self.commands.clone(),
+            acknowledged: self.acknowledged.clone(),
+            gate: self.gate.clone(),
+            custody_lease_ms: self.custody_lease_ms,
+        }
+    }
+
     fn revoke(self: &Arc<Self>, id: [u8; 16], account: AccountId, position: Option<Position>) {
         let state = Arc::clone(self);
         tokio::spawn(async move {
@@ -1924,6 +1989,7 @@ impl App {
     pub fn router(&self) -> Router {
         let routes = Router::new()
             .route("/v1/markets", get(markets))
+            .route("/v1/backup-position", get(backup_position))
             .route("/v1/balance", get(balance))
             .route("/v1/deposit-address", get(deposit_address))
             .route("/v1/deposits", get(list_deposits))
@@ -2096,6 +2162,7 @@ async fn run<C: Clock + 'static, F: Feed>(
                     Command::ConfigurePrimary { reply } => { service.configure_primary(); let _ = reply.send(()); }
                     Command::ConfigureBackup { bucket, reply } => { service.configure_backup(bucket); let _ = reply.send(()); }
                     Command::VerifiedRun { position, hash, reply } => { let _ = reply.send(Ok(service.verified_run(position, hash))); }
+                    Command::PublishVerifiedRun { position, hash, reply } => { let _ = reply.send(service.publish_verified_run(position, hash)); }
                     Command::VerifiedRunPosition { reply } => { let _ = reply.send(service.verified_run_position()); }
                     Command::ChangeScopes { change, reply } => { let _ = reply.send(service.change_key_scopes(change).await.map_err(|e| e.to_string())); }
                     Command::RevokeKey { account, id, reply } => { let _ = reply.send(service.revoke_key(account, id).await.map_err(|e| e.to_string())); }
@@ -2103,9 +2170,7 @@ async fn run<C: Clock + 'static, F: Feed>(
                     Command::CancelWithdrawal { account, id, reply } => cancel_withdrawal_result(&mut pending, reply, service.cancel_withdrawal(account, id).await, service.writer().head(), id),
                     Command::Withdrawal { account, rail, to, amount, client_id, reply } => withdrawal_result(&mut pending, reply, service.withdrawal(account, &rail, to, amount, client_id).await, service.writer().head()),
                     Command::Write { request, reply } => queued_write(&mut service, request, reply, &mut pending, &cause).await,
-                    Command::Read { reply, .. } if service.outage() => {
-                        let _ = reply.send(Err(Fail::Refused(Refusal::RecordsUnavailable)));
-                    }
+                    Command::Read { reply, .. } if service.outage() => refuse_outage_read(reply),
                     Command::Read { account, read: Read::DepositAddress(rail), reply } => {
                         let status = if service.request_address(account, &rail).is_ok() { StatusCode::OK } else { StatusCode::BAD_REQUEST };
                         let deposit = (status == StatusCode::OK).then_some((account, rail));
@@ -2841,6 +2906,10 @@ fn fail_and_gate(pending: &mut Vec<PendingAnswer>, gate: &watch::Sender<Gate>, s
     gate.send_replace(if stopped { Gate::Stopped } else { Gate::Outage });
 }
 
+fn refuse_outage_read(reply: Replier) {
+    let _ = reply.send(Err(Fail::Refused(Refusal::RecordsUnavailable)));
+}
+
 fn release_ready<C: Clock + 'static, F: Feed>(
     service: &mut Service<C, F>,
     pending: Vec<PendingAnswer>,
@@ -2921,6 +2990,12 @@ impl Command {
             }
             Self::VerifiedRun { reply, .. } => {
                 let _ = reply.send(Err("the writer has stopped".to_owned()));
+                return;
+            }
+            Self::PublishVerifiedRun { reply, .. } => {
+                let _ = reply.send(Err(crate::CustodyError::Failed(
+                    "the writer has stopped".to_owned(),
+                )));
                 return;
             }
             Self::VerifiedRunPosition { reply } => {
@@ -4015,6 +4090,26 @@ fn now_millis() -> u64 {
 
 type Shared = State<Arc<AppState>>;
 type Peer = ConnectInfo<SocketAddr>;
+
+async fn backup_position(State(st): Shared) -> Response {
+    let (status, body) = match st.service_handle().verified_run_position().await {
+        Ok(run) => (
+            StatusCode::OK,
+            serde_json::to_value(crate::internal_protocol::VerifiedRunAnswer::new(&run))
+                .expect("an answer"),
+        ),
+        Err(error) => {
+            let (status, body) = crate::internal_protocol::error_answer(&error);
+            (StatusCode::from_u16(status).expect("a valid status"), body)
+        }
+    };
+    let mut response = (status, Json(body)).into_response();
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    response
+}
 
 async fn markets(State(st): Shared) -> Response {
     if let Err(e) = st.gate() {

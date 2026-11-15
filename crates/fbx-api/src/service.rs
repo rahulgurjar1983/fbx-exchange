@@ -1330,6 +1330,28 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
             .is_some_and(|holder| holder.accept(position, active, now, |_| hash))
     }
 
+    pub(crate) fn publish_verified_run(
+        &mut self,
+        position: crate::BackupPosition,
+        hash: Option<fbx_journal::RecordHash>,
+    ) -> Result<(), CustodyError> {
+        let active = self.writer.head().generation();
+        let reading = self.read();
+        if reading.fault() {
+            return Err(CustodyError::Failed("the clock is not trusted".to_owned()));
+        }
+        let Some(holder) = self.backup.as_mut() else {
+            return Err(CustodyError::Failed(
+                "no verifier position source".to_owned(),
+            ));
+        };
+        if holder.accept(position, active, Some(reading.wall), |_| hash) {
+            Ok(())
+        } else {
+            Err(CustodyError::Refused("checkpoint".to_owned()))
+        }
+    }
+
     pub(crate) fn verified_run_position(&mut self) -> Result<crate::BackupPosition, CustodyError> {
         let active = self.writer.head().generation();
         let reading = self.read();

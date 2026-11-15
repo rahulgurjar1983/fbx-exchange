@@ -1164,7 +1164,7 @@ async fn serve(
         settings.roles.into_iter().map(|role| role.name),
         &fbx_api::internal::custody_api(app.service_handle()),
         &fbx_api::internal::operator_api(app.service_handle()),
-        &fbx_api::internal::verifier(app.service_handle()),
+        &fbx_api::internal::verifier_api(app.service_handle()),
     )?;
     listeners::serve(listeners, routers, async {
         tokio::select! {
