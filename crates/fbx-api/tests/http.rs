@@ -2824,6 +2824,42 @@ async fn a_first_session_while_the_bucket_is_cut_answers_opening_and_opens_once_
     assert_eq!(row_state(&s, IDENTITY_X).await.as_deref(), Some("open"));
 }
 
+async fn wait_for_startup_archive(s: &Server) {
+    let db = connect(&s.parts.journal_admin).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let sample: i64 = loop {
+            let sample: Option<i64> = db
+                .query_one(
+                    "SELECT max(seq) FROM journal WHERE kind = 'clock_sample'",
+                    &[],
+                )
+                .await
+                .expect("the startup sample")
+                .get(0);
+            if let Some(sample) = sample {
+                break sample;
+            }
+            tokio::time::sleep(fbx_budget::TICK).await;
+        };
+        loop {
+            let (status, body) = reqwest_lite::Client::new()
+                .send(s.addr, "GET", "/v1/markets", &[], Vec::new())
+                .await;
+            let v: Value = serde_json::from_slice(&body).expect("json");
+            let archived = status == 200
+                && v["watermark"]["seq"]
+                    .as_u64()
+                    .is_some_and(|seq| i64::try_from(seq).is_ok_and(|seq| seq >= sample));
+            if archived {
+                break;
+            }
+            tokio::time::sleep(fbx_budget::TICK).await;
+        }
+    })
+    .await
+    .expect("the startup step is archived before the bucket is interrupted");
+}
+
 #[tokio::test]
 async fn an_account_already_journaled_is_not_used_before_its_record_is_in_the_bucket() {
     let sessions: Sessions = Arc::default();
@@ -2834,10 +2870,17 @@ async fn an_account_already_journaled_is_not_used_before_its_record_is_in_the_bu
     let s = Arc::new(session_server(&sessions, None).await);
     let account = AccountId::new(0x3333);
     let want = format!("{account:032x}", account = account.get());
+    wait_for_startup_archive(&s).await;
     s.parts.cut.cut();
     let opener = Arc::clone(&s);
     let opening = tokio::spawn(async move { opener.app.open_account(account).await });
-    let _ = opening.await.expect("opening task completes");
+    assert!(
+        matches!(
+            opening.await.expect("opening task completes"),
+            Err(fbx_api::Refusal::RecordsUnavailable)
+        ),
+        "the open is journaled but cannot be acknowledged while the bucket is cut"
+    );
     assert_eq!(
         s.opened(&want).await,
         1,
@@ -7456,38 +7499,7 @@ async fn withdrawal_answer_waits_until_the_balance_is_archived() {
     let s = funded_withdrawal_server().await;
     let key = s.withdraw_key(A, &["127.0.0.1/32"]).await;
     let db = connect(&s.parts.journal_admin).await;
-    tokio::time::timeout(Duration::from_secs(10), async {
-        let sample: i64 = loop {
-            let sample: Option<i64> = db
-                .query_one(
-                    "SELECT max(seq) FROM journal WHERE kind = 'clock_sample'",
-                    &[],
-                )
-                .await
-                .expect("the startup sample")
-                .get(0);
-            if let Some(sample) = sample {
-                break sample;
-            }
-            tokio::time::sleep(fbx_budget::TICK).await;
-        };
-        loop {
-            let (status, body) = reqwest_lite::Client::new()
-                .send(s.addr, "GET", "/v1/markets", &[], Vec::new())
-                .await;
-            let v: Value = serde_json::from_slice(&body).expect("json");
-            let archived = status == 200
-                && v["watermark"]["seq"]
-                    .as_u64()
-                    .is_some_and(|seq| i64::try_from(seq).is_ok_and(|seq| seq >= sample));
-            if archived {
-                break;
-            }
-            tokio::time::sleep(fbx_budget::TICK).await;
-        }
-    })
-    .await
-    .expect("the startup step is archived before the bucket is held");
+    wait_for_startup_archive(&s).await;
     s.parts.cut.hold(true);
     let answer = s.call(&key, "POST", "/v1/withdrawals", withdrawal("0.001"));
     tokio::pin!(answer);
@@ -7535,38 +7547,7 @@ async fn withdrawal_cancel_answer_waits_until_the_balance_is_archived() {
     assert_eq!(status, 201, "{created}");
     let target = format!("/v1/withdrawals/{}", created["id"]);
     let db = connect(&s.parts.journal_admin).await;
-    tokio::time::timeout(Duration::from_secs(10), async {
-        let sample: i64 = loop {
-            let sample: Option<i64> = db
-                .query_one(
-                    "SELECT max(seq) FROM journal WHERE kind = 'clock_sample'",
-                    &[],
-                )
-                .await
-                .expect("the startup sample")
-                .get(0);
-            if let Some(sample) = sample {
-                break sample;
-            }
-            tokio::time::sleep(fbx_budget::TICK).await;
-        };
-        loop {
-            let (status, body) = reqwest_lite::Client::new()
-                .send(s.addr, "GET", "/v1/markets", &[], Vec::new())
-                .await;
-            let v: Value = serde_json::from_slice(&body).expect("json");
-            let archived = status == 200
-                && v["watermark"]["seq"]
-                    .as_u64()
-                    .is_some_and(|seq| i64::try_from(seq).is_ok_and(|seq| seq >= sample));
-            if archived {
-                break;
-            }
-            tokio::time::sleep(fbx_budget::TICK).await;
-        }
-    })
-    .await
-    .expect("the startup step is archived before the bucket is held");
+    wait_for_startup_archive(&s).await;
     s.parts.cut.hold(true);
     let answer = s.call(&key, "DELETE", &target, Value::Null);
     tokio::pin!(answer);
