@@ -2742,6 +2742,7 @@ async fn the_custody_listener_answers_lease_and_verified_run_over_mutual_tls() {
         custody.port()
     );
     verified_run_over(&client, &url, &setting(&x, "FBX_BUCKET")).await;
+    address_requests_over(&client, custody.port()).await;
     clients_off_the_allowlist_are_refused(
         &server.cert.pem(),
         &other_cert.pem(),
@@ -2781,6 +2782,21 @@ async fn verified_run_over(client: &reqwest::Client, url: &str, bucket: &str) {
             .is_some_and(|t| t.ends_with('Z')),
         "{run}"
     );
+}
+
+async fn address_requests_over(client: &reqwest::Client, port: u16) {
+    let response = client
+        .get(format!(
+            "https://localhost:{port}/internal/v1/address_requests?rail=BTC/bitcoin-regtest"
+        ))
+        .send()
+        .await
+        .expect("address requests over mutual tls");
+    assert_eq!(response.status(), 200);
+    let listed: serde_json::Value =
+        serde_json::from_str(&response.text().await.expect("an address requests answer"))
+            .expect("an address requests answer");
+    assert_eq!(listed, serde_json::json!({"accounts": []}));
 }
 
 async fn clients_off_the_allowlist_are_refused(
