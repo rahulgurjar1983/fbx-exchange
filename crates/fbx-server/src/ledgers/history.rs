@@ -5,7 +5,7 @@
 
 use fbx_journal::{Block, CustodyEvent, Identity, Record};
 
-use super::{Kind, Landing, Ledgers, rail_asset, utc_day};
+use super::{Kind, Landing, Ledgers, NewDisposition, rail_asset, utc_day};
 use crate::encoding4::Value;
 use crate::error::WriterError;
 
@@ -132,8 +132,14 @@ impl Ledgers {
         };
         if let Some((rail, identity, kind, occurrence, block)) = disposition(event, r.account) {
             let kind = kind.ok_or_else(|| format!("a credit of no account at {at}"))?;
+            let new = NewDisposition {
+                kind,
+                occurrence,
+                origin: None,
+                inventory_origin: None,
+            };
             return self
-                .dispose(rail, identity.clone(), kind, occurrence, block, at)
+                .dispose(rail, identity.clone(), new, block, at)
                 .map_err(text);
         }
         if let Some((id, occurrence, f)) = landing(event) {

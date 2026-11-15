@@ -838,6 +838,8 @@ fn disposition_of(v: &Value) -> Result<Disposition, String> {
         credited_to: (*credited_to != Value::Null)
             .then(|| account_of(credited_to))
             .transpose()?,
+        origin: None,
+        inventory_origin: None,
     })
 }
 

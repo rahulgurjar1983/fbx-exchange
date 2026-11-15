@@ -571,18 +571,70 @@ struct Disposition {
     position: Position,
     live: bool,
     credited_to: Option<AccountId>,
+    origin: Option<Vec<Option<String>>>,
+    inventory_origin: Option<bool>,
+}
+
+/// A new disposition and what its record carries about the transfer's origin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NewDisposition {
+    pub(crate) kind: Kind,
+    pub(crate) occurrence: u64,
+    pub(crate) origin: Option<Vec<Option<String>>>,
+    pub(crate) inventory_origin: Option<bool>,
 }
 
 /// What `credit` must write for a transfer: nothing new (a repeat of a live disposition in the
 /// same block), or a disposition of this kind and occurrence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Classified {
     Repeat(Position),
-    New(Kind, u64),
+    New(NewDisposition),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RecordedOrigin {
+    origin: Option<Vec<Option<String>>>,
+    inventory: Option<bool>,
 }
 
 fn network(rail: &str) -> &str {
     rail.split_once('/').map_or("", |(_, n)| n)
+}
+
+fn origin_address(address: &str) -> bool {
+    (20..=128).contains(&address.len()) && address.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+fn check_origin(rail: &str, origin: &[Option<String>]) -> Result<(), WriterError> {
+    if origin.is_empty() {
+        return Err(WriterError::refused("a deposit origin that names no input"));
+    }
+    if origin.iter().skip(1).any(Option::is_none) {
+        return Err(WriterError::refused(
+            "a deposit origin's null is its first input only",
+        ));
+    }
+    let mut last: Option<&str> = None;
+    for address in origin.iter().flatten() {
+        if !origin_address(address) {
+            return Err(WriterError::refused(
+                "a deposit origin address that is not an address",
+            ));
+        }
+        if last.is_some_and(|last| last >= address.as_str()) {
+            return Err(WriterError::refused(
+                "a deposit origin's addresses are sorted and unique",
+            ));
+        }
+        last = Some(address);
+    }
+    if network(rail) == "ethereum" && !(origin.len() == 1 && origin[0].is_some()) {
+        return Err(WriterError::refused(
+            "an Ethereum deposit's origin is its one Transfer log's from, an address, never null",
+        ));
+    }
+    Ok(())
 }
 
 /// The asset a rail carries.
@@ -1616,6 +1668,22 @@ impl Ledgers {
         if d.credited_to.is_some() {
             return Err(WriterError::refused("the entry was credited out already"));
         }
+        if self.is_mainnet() {
+            if reason == SuspenseReason::UnknownOrigin {
+                return Err(WriterError::refused(
+                    "an unknown_origin entry is never credited",
+                ));
+            }
+            if !matches!(
+                reason,
+                SuspenseReason::OverLimit | SuspenseReason::RailStopped
+            ) || d.inventory_origin != Some(true)
+            {
+                return Err(WriterError::refused(
+                    "in a mainnet journal only an over_limit or rail_stopped entry whose origin was active owner inventory at its position is credited out",
+                ));
+            }
+        }
         let amount = units(identity)
             .ok_or_else(|| WriterError::unexpected("a suspense entry past 2^126"))?;
         if self.over_net(asset, Some(amount)) {
@@ -1905,6 +1973,14 @@ impl Ledgers {
         event: &CustodyEvent,
         position: Position,
     ) -> Result<(), WriterError> {
+        let base = match event {
+            CustodyEvent::WithdrawalPrepared { .. } => event,
+            CustodyEvent::Pilot(pilot) => match pilot.as_ref() {
+                fbx_journal::PilotEvent::Prepared { base, .. } => base.as_ref(),
+                _ => return Err(WriterError::unexpected("not a withdrawal_prepared")),
+            },
+            _ => return Err(WriterError::unexpected("not a withdrawal_prepared")),
+        };
         let CustodyEvent::WithdrawalPrepared {
             id,
             attempt,
@@ -1914,7 +1990,7 @@ impl Ledgers {
             network_fee,
             tx,
             txid,
-        } = event
+        } = base
         else {
             return Err(WriterError::unexpected("not a withdrawal_prepared"));
         };
@@ -2651,6 +2727,75 @@ impl Ledgers {
             .insert((network(rail).to_owned(), address.to_owned()), Owner::House);
     }
 
+    fn transfer_kind(
+        &self,
+        rail_id: &str,
+        rail: &Rail,
+        identity: &Identity,
+        asset: Asset,
+        inventory_origin: Option<bool>,
+    ) -> Result<Kind, WriterError> {
+        let other = self.terms.rails().iter().find(|r| {
+            r.id != rail.id && network(&r.id) == network(rail_id) && r.token == identity.token
+        });
+        if identity.token != rail.token {
+            return match other {
+                None => Ok(Kind::Foreign),
+                Some(other) => {
+                    let paid_ours = matches!(
+                        self.owners.get(&(network(rail_id).to_owned(), identity.to.clone())),
+                        Some(Owner::User(account))
+                            if self.bound(*account, rail_id).is_some_and(|(a, _)| *a == identity.to)
+                    );
+                    if !paid_ours {
+                        return Err(WriterError::refused(
+                            "another rail's asset sent to an address that is not this rail's deposit address",
+                        ));
+                    }
+                    let asset = rail_asset(&other.id)
+                        .ok_or_else(|| WriterError::refused("an unknown asset"))?;
+                    Ok(Kind::Suspense(SuspenseReason::WrongAsset, asset))
+                }
+            };
+        }
+        if self
+            .houses
+            .contains_key(&(rail_id.to_owned(), identity.to.clone()))
+        {
+            return Ok(Kind::House(asset));
+        }
+        match self
+            .owners
+            .get(&(network(rail_id).to_owned(), identity.to.clone()))
+        {
+            Some(Owner::User(account)) => match self.bound(*account, rail_id) {
+                Some((address, _)) if *address == identity.to => {
+                    Ok(if units(identity).is_some_and(|a| a < rail.minimum) {
+                        Kind::Suspense(SuspenseReason::BelowMinimum, asset)
+                    } else if inventory_origin == Some(false) {
+                        Kind::Suspense(SuspenseReason::UnknownOrigin, asset)
+                    } else if self.over_net(asset, units(identity)) {
+                        Kind::Suspense(SuspenseReason::OverLimit, asset)
+                    } else if self.is_mainnet()
+                        && (self.flagged(rail_id, RailFlag::Paused)
+                            || self.flagged(rail_id, RailFlag::Closing))
+                    {
+                        Kind::Suspense(SuspenseReason::RailStopped, asset)
+                    } else {
+                        Kind::Credited(*account, asset)
+                    })
+                }
+                _ => Err(WriterError::refused(
+                    "a transfer to another rail's deposit address: wrong_asset is step 4b's",
+                )),
+            },
+            Some(Owner::House) => Err(WriterError::refused(
+                "a transfer to another rail's house address",
+            )),
+            None => Ok(Kind::Suspense(SuspenseReason::UnassignedAddress, asset)),
+        }
+    }
+
     /// Decides where a transfer on the rail went (record format 2, section 4, "Deposits"):
     /// to a house address, the house; to a bound address, the account at or above the rail's
     /// minimum and suspense below it; to an address bound to nobody, suspense; a token none of
@@ -2661,11 +2806,22 @@ impl Ledgers {
         rail_id: &str,
         identity: &Identity,
         block: Block,
+        origin: Option<&[Option<String>]>,
+        time: UtcMicros,
     ) -> Result<Classified, WriterError> {
         let rail = self.rail(rail_id)?;
         if identity.network != network(rail_id) {
             return Err(WriterError::refused(
                 "an identity whose network is not its rail's",
+            ));
+        }
+        if self.is_mainnet() {
+            if let Some(origin) = origin {
+                check_origin(rail_id, origin)?;
+            }
+        } else if origin.is_some() {
+            return Err(WriterError::refused(
+                "a test-journal deposit carries no origin",
             ));
         }
         if let Some(d) = self.dispositions.get(identity).filter(|d| d.live) {
@@ -2681,70 +2837,71 @@ impl Ledgers {
             .dispositions
             .get(identity)
             .map_or(1, |d| d.occurrence.saturating_add(1));
-        let asset = rail_asset(rail_id).ok_or_else(|| WriterError::refused("an unknown asset"))?;
-        let other = self.terms.rails().iter().find(|r| {
-            r.id != rail.id && network(&r.id) == network(rail_id) && r.token == identity.token
+        let inventory_origin = origin.map(|origin| {
+            origin.iter().all(Option::is_some)
+                && origin
+                    .iter()
+                    .flatten()
+                    .all(|address| self.active_wallet(rail_id, address, time))
         });
-        let kind = if identity.token != rail.token {
-            match other {
-                None => Kind::Foreign,
-                Some(other) => {
-                    let paid_ours = matches!(
-                        self.owners.get(&(network(rail_id).to_owned(), identity.to.clone())),
-                        Some(Owner::User(account))
-                            if self.bound(*account, rail_id).is_some_and(|(a, _)| *a == identity.to)
-                    );
-                    if !paid_ours {
-                        return Err(WriterError::refused(
-                            "another rail's asset sent to an address that is not this rail's deposit address",
-                        ));
-                    }
-                    let asset = rail_asset(&other.id)
-                        .ok_or_else(|| WriterError::refused("an unknown asset"))?;
-                    Kind::Suspense(SuspenseReason::WrongAsset, asset)
-                }
-            }
-        } else if self
-            .houses
-            .contains_key(&(rail_id.to_owned(), identity.to.clone()))
-        {
-            Kind::House(asset)
-        } else {
-            match self
-                .owners
-                .get(&(network(rail_id).to_owned(), identity.to.clone()))
-            {
-                Some(Owner::User(account)) => match self.bound(*account, rail_id) {
-                    Some((address, _)) if *address == identity.to => {
-                        if units(identity).is_some_and(|a| a < rail.minimum) {
-                            Kind::Suspense(SuspenseReason::BelowMinimum, asset)
-                        } else if self.over_net(asset, units(identity)) {
-                            Kind::Suspense(SuspenseReason::OverLimit, asset)
-                        } else {
-                            Kind::Credited(*account, asset)
-                        }
-                    }
-                    _ => {
-                        return Err(WriterError::refused(
-                            "a transfer to another rail's deposit address: wrong_asset is step 4b's",
-                        ));
-                    }
-                },
-                Some(Owner::House) => {
-                    return Err(WriterError::refused(
-                        "a transfer to another rail's house address",
-                    ));
-                }
-                None => Kind::Suspense(SuspenseReason::UnassignedAddress, asset),
-            }
-        };
+        let asset = rail_asset(rail_id).ok_or_else(|| WriterError::refused("an unknown asset"))?;
+        let kind = self.transfer_kind(rail_id, rail, identity, asset, inventory_origin)?;
         let kind = match kind {
             Kind::Credited(_, asset) | Kind::Suspense(_, asset) | Kind::House(asset) => self
                 .quarantine(asset, units(identity))
                 .map_or(kind, |reason| Kind::Quarantined(reason, asset)),
             Kind::Foreign | Kind::Quarantined(..) => kind,
         };
-        Ok(Classified::New(kind, occurrence))
+        let recorded = self.disposition_origin(kind, origin, inventory_origin, &identity.txid)?;
+        Ok(Classified::New(NewDisposition {
+            kind,
+            occurrence,
+            origin: recorded.origin,
+            inventory_origin: recorded.inventory,
+        }))
+    }
+
+    fn prepared_txid(&self, txid: &[u8; 32]) -> bool {
+        self.withdrawals
+            .values()
+            .any(|w| w.attempts.values().any(|a| a.txid == *txid))
+    }
+
+    fn disposition_origin(
+        &self,
+        kind: Kind,
+        origin: Option<&[Option<String>]>,
+        inventory_origin: Option<bool>,
+        txid: &[u8; 32],
+    ) -> Result<RecordedOrigin, WriterError> {
+        let (origin, inventory_origin) = if self.is_mainnet()
+            && matches!(kind, Kind::Credited(..) | Kind::Suspense(..))
+        {
+            let origin = origin.ok_or_else(|| {
+                WriterError::refused("a mainnet deposit credited or in suspense carries its origin")
+            })?;
+            (Some(origin.to_vec()), inventory_origin)
+        } else {
+            if self.is_mainnet() && origin.is_some() {
+                return Err(WriterError::refused(
+                    "only a mainnet deposit credited or in suspense carries an origin",
+                ));
+            }
+            (None, None)
+        };
+        if self.is_mainnet()
+            && matches!(
+                kind,
+                Kind::Credited(..) | Kind::Suspense(..) | Kind::House(..)
+            )
+            && self.prepared_txid(txid)
+        {
+            return Err(WriterError::refused("our own change is not a deposit"));
+        }
+        Ok(RecordedOrigin {
+            origin,
+            inventory: inventory_origin,
+        })
     }
 
     /// Why an arrived transfer of `amount` of `asset` is quarantined, if it is: above the
@@ -2771,11 +2928,16 @@ impl Ledgers {
         &mut self,
         rail: &str,
         identity: Identity,
-        kind: Kind,
-        occurrence: u64,
+        new: NewDisposition,
         block: Block,
         position: Position,
     ) -> Result<(), WriterError> {
+        let NewDisposition {
+            kind,
+            occurrence,
+            origin,
+            inventory_origin,
+        } = new;
         let amount = match kind {
             Kind::Foreign | Kind::Quarantined(..) => 0,
             _ => units(&identity)
@@ -2813,6 +2975,8 @@ impl Ledgers {
                 position,
                 live: true,
                 credited_to: None,
+                origin,
+                inventory_origin,
             },
         );
         Ok(())
@@ -3645,6 +3809,12 @@ mod tests {
     const BTC_ADDRESS: &str = "bc1qgrpwwpudufy6ed46ysxcgcy6njtc4jukq3s3ca";
     const USDT_ADDRESS: &str = "0x9a58d281102771885551eaa6647100d934e3f8d7";
     const OTHER_USDT_ADDRESS: &str = "0x0000000000000000000000000000000000000002";
+    const BTC_WALLET: &str = "bc1qjs22q3axflnc3p46jayf92vp7ejtr4mr0yyxme";
+    const BTC_HOUSE: &str = "bc1q7qjvwcn0ae943qldvawkmhaatfvtgxes7mym2g";
+    const USDT_WALLET: &str = "0x2dab38adbaa3000ba2e16914e86cb6b30445cb6b";
+    const USDT_STRANGER: &str = "0x3be124f372021865d8e1c19cc2c721baf7aa25ed";
+    const TETHER: &str = "0xdac17f958d2ee523a2206206994597c13d831ec7";
+    const WALLET_PROOF: &str = "0xababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab";
 
     fn record_at(index: usize) -> Record {
         pilot_records().into_iter().nth(index).expect("record")
@@ -3809,12 +3979,6 @@ mod tests {
             "paused",
             "paused rail refuses suspense credits",
         );
-    const BTC_WALLET: &str = "bc1qjs22q3axflnc3p46jayf92vp7ejtr4mr0yyxme";
-    const BTC_HOUSE: &str = "bc1q7qjvwcn0ae943qldvawkmhaatfvtgxes7mym2g";
-    const USDT_WALLET: &str = "0x2dab38adbaa3000ba2e16914e86cb6b30445cb6b";
-    const USDT_STRANGER: &str = "0x3be124f372021865d8e1c19cc2c721baf7aa25ed";
-    const TETHER: &str = "0xdac17f958d2ee523a2206206994597c13d831ec7";
-    const WALLET_PROOF: &str = "0xababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab";
         assert_refused(
             ledgers.suspense_credit_gate(account, "USDT/ethereum", SuspenseReason::RailStopped),
             "paused",
@@ -4144,170 +4308,6 @@ mod tests {
         }
     }
 
-    fn terms() -> Custody {
-        Custody::new(
-            Vec::<Rail>::new(),
-            [
-                OperatorKey::from_bytes([1; 32]),
-                OperatorKey::from_bytes([3; 32]),
-            ],
-        )
-        .expect("terms")
-    }
-
-    fn started() -> (Engine, Ledgers) {
-        let mut engine = Engine::new(EngineConfig::spec1());
-        engine
-            .open_account(AccountId::new(7), fbx_core::Seq::new(1))
-            .expect("open");
-        engine.faucet(AccountId::new(7), 0).expect("faucet");
-        let ledgers = Ledgers::start(terms(), &engine).expect("start");
-        (engine, ledgers)
-    }
-
-    #[test]
-    fn the_baseline_is_format_1_money_so_the_upgrade_conserves() {
-        let (engine, ledgers) = started();
-        ledgers
-            .conserved(engine.fee_account())
-            .expect("format 1's faucet money is the baseline");
-    }
-
-    #[test]
-    fn a_satoshi_more_or_less_than_b_plus_j_is_not_conserved() {
-        let (engine, mut ledgers) = started();
-        for by in [1, -1] {
-            let mut off = ledgers.clone();
-            off.moved(Asset::Btc, by).expect("in range");
-            off.conserved(engine.fee_account())
-                .expect_err("one satoshi off");
-        }
-        let credit = [Credit {
-            asset: Asset::Btc,
-            amount: BTC_FAUCET_SATS,
-        }];
-        ledgers.draw(&credit).expect("in range");
-        ledgers
-            .conserved(engine.fee_account())
-            .expect_err("a house drawn without a user credited");
-        ledgers
-            .moved(Asset::Btc, i128::from(BTC_FAUCET_SATS))
-            .expect("in range");
-        ledgers
-            .conserved(engine.fee_account())
-            .expect("the house's draw is the user's credit");
-    }
-
-    #[test]
-    fn a_holding_beyond_2_64_stops_format_2_from_starting() {
-        let (engine, _) = started();
-        for reserved in [false, true] {
-            let mut state = engine.state();
-            let funds = &mut state
-                .accounts
-                .get_mut(&AccountId::new(7))
-                .expect("the account")
-                .funds;
-            let beyond = (1 << 125) + 1;
-            if reserved {
-                funds.usdt_reserved = beyond;
-            } else {
-                funds.usdt_available = beyond;
-            }
-            let big = Engine::from_state(EngineConfig::spec1(), state);
-            let refused =
-                Ledgers::start(terms(), &big).expect_err("a holding format 2 cannot write");
-            assert!(refused.is_refused(), "reserved {reserved}: {refused:?}");
-        }
-    }
-
-    #[test]
-    fn a_usdt_holding_whose_parts_fit_but_whose_sum_does_not_stops_format_2_from_starting() {
-        let (engine, _) = started();
-        let mut state = engine.state();
-        let funds = &mut state
-            .accounts
-            .get_mut(&AccountId::new(7))
-            .expect("the account")
-            .funds;
-        funds.usdt_available = 1 << 125;
-        funds.usdt_reserved = 1;
-        let big = Engine::from_state(EngineConfig::spec1(), state);
-        let refused =
-            Ledgers::start(terms(), &big).expect_err("available plus reserved past 2^125");
-        assert!(refused.is_refused(), "{refused:?}");
-    }
-
-    #[test]
-    fn a_baseline_past_2_125_stops_format_2_from_starting_so_its_gross_flow_starts_within_the_cap()
-    {
-        let (engine, _) = started();
-        let mut state = engine.state();
-        state
-            .accounts
-            .get_mut(&AccountId::new(7))
-            .expect("the account")
-            .funds
-            .usdt_available = 1 << 125;
-        let at = Engine::from_state(EngineConfig::spec1(), state.clone());
-        Ledgers::start(terms(), &at).expect("a baseline of exactly 2^125");
-        state
-            .accounts
-            .get_mut(&AccountId::new(7))
-            .expect("the account")
-            .funds
-            .usdt_available = (1 << 125) + 1;
-        let big = Engine::from_state(EngineConfig::spec1(), state);
-        let refused = Ledgers::start(terms(), &big).expect_err("a baseline past 2^125");
-        assert!(refused.is_refused(), "{refused:?}");
-        let (engine, _) = started();
-        let mut state = engine.state();
-        state
-            .accounts
-            .get_mut(&AccountId::new(7))
-            .expect("the account")
-            .funds
-            .usdt_available = 1 << 124;
-        state.fee_account = (1 << 124) + 1;
-        let summed = Engine::from_state(EngineConfig::spec1(), state);
-        let refused = Ledgers::start(terms(), &summed)
-            .expect_err("an account and the fees past 2^125 together");
-        assert!(refused.is_refused(), "{refused:?}");
-    }
-
-    #[test]
-    fn a_deposit_above_its_ceiling_or_past_the_gross_flow_cap_is_quarantined() {
-        let (_, mut ledgers) = started();
-        let ceiling = 2_100_000_000_000_000;
-        assert_eq!(ledgers.quarantine(Asset::Btc, Some(ceiling)), None);
-        assert_eq!(
-            ledgers.quarantine(Asset::Btc, Some(ceiling + 1)),
-            Some(fbx_journal::QuarantineReason::OverCeiling)
-        );
-        assert_eq!(
-            ledgers.quarantine(Asset::Btc, None),
-            Some(fbx_journal::QuarantineReason::OverCeiling)
-        );
-        ledgers.flow.insert(Asset::Btc, ADMIT - 10);
-        assert_eq!(ledgers.quarantine(Asset::Btc, Some(10)), None);
-        assert_eq!(
-            ledgers.quarantine(Asset::Btc, Some(11)),
-            Some(fbx_journal::QuarantineReason::OverFlow)
-        );
-        assert!(ledgers.admit(Asset::Btc, 11).is_err(), "a loss of 11 too");
-    }
-
-    #[test]
-    fn a_withdrawal_request_that_would_take_the_gross_flow_past_2_125_is_refused() {
-        let mut engine = Engine::new(EngineConfig::spec1());
-        let account = AccountId::new(7);
-        engine
-            .open_account(account, fbx_core::Seq::new(1))
-            .expect("open");
-        let rail = "BTC/bitcoin-regtest";
-        let terms = Custody::new(
-            vec![Rail {
-                id: rail.to_owned(),
     fn deposit_fixture() -> (Ledgers, AccountId) {
         let mut ledgers = pilot_ledgers();
         let account = AccountId::new(0xa001);
@@ -4955,6 +4955,170 @@ mod tests {
         }
     }
 
+    fn terms() -> Custody {
+        Custody::new(
+            Vec::<Rail>::new(),
+            [
+                OperatorKey::from_bytes([1; 32]),
+                OperatorKey::from_bytes([3; 32]),
+            ],
+        )
+        .expect("terms")
+    }
+
+    fn started() -> (Engine, Ledgers) {
+        let mut engine = Engine::new(EngineConfig::spec1());
+        engine
+            .open_account(AccountId::new(7), fbx_core::Seq::new(1))
+            .expect("open");
+        engine.faucet(AccountId::new(7), 0).expect("faucet");
+        let ledgers = Ledgers::start(terms(), &engine).expect("start");
+        (engine, ledgers)
+    }
+
+    #[test]
+    fn the_baseline_is_format_1_money_so_the_upgrade_conserves() {
+        let (engine, ledgers) = started();
+        ledgers
+            .conserved(engine.fee_account())
+            .expect("format 1's faucet money is the baseline");
+    }
+
+    #[test]
+    fn a_satoshi_more_or_less_than_b_plus_j_is_not_conserved() {
+        let (engine, mut ledgers) = started();
+        for by in [1, -1] {
+            let mut off = ledgers.clone();
+            off.moved(Asset::Btc, by).expect("in range");
+            off.conserved(engine.fee_account())
+                .expect_err("one satoshi off");
+        }
+        let credit = [Credit {
+            asset: Asset::Btc,
+            amount: BTC_FAUCET_SATS,
+        }];
+        ledgers.draw(&credit).expect("in range");
+        ledgers
+            .conserved(engine.fee_account())
+            .expect_err("a house drawn without a user credited");
+        ledgers
+            .moved(Asset::Btc, i128::from(BTC_FAUCET_SATS))
+            .expect("in range");
+        ledgers
+            .conserved(engine.fee_account())
+            .expect("the house's draw is the user's credit");
+    }
+
+    #[test]
+    fn a_holding_beyond_2_64_stops_format_2_from_starting() {
+        let (engine, _) = started();
+        for reserved in [false, true] {
+            let mut state = engine.state();
+            let funds = &mut state
+                .accounts
+                .get_mut(&AccountId::new(7))
+                .expect("the account")
+                .funds;
+            let beyond = (1 << 125) + 1;
+            if reserved {
+                funds.usdt_reserved = beyond;
+            } else {
+                funds.usdt_available = beyond;
+            }
+            let big = Engine::from_state(EngineConfig::spec1(), state);
+            let refused =
+                Ledgers::start(terms(), &big).expect_err("a holding format 2 cannot write");
+            assert!(refused.is_refused(), "reserved {reserved}: {refused:?}");
+        }
+    }
+
+    #[test]
+    fn a_usdt_holding_whose_parts_fit_but_whose_sum_does_not_stops_format_2_from_starting() {
+        let (engine, _) = started();
+        let mut state = engine.state();
+        let funds = &mut state
+            .accounts
+            .get_mut(&AccountId::new(7))
+            .expect("the account")
+            .funds;
+        funds.usdt_available = 1 << 125;
+        funds.usdt_reserved = 1;
+        let big = Engine::from_state(EngineConfig::spec1(), state);
+        let refused =
+            Ledgers::start(terms(), &big).expect_err("available plus reserved past 2^125");
+        assert!(refused.is_refused(), "{refused:?}");
+    }
+
+    #[test]
+    fn a_baseline_past_2_125_stops_format_2_from_starting_so_its_gross_flow_starts_within_the_cap()
+    {
+        let (engine, _) = started();
+        let mut state = engine.state();
+        state
+            .accounts
+            .get_mut(&AccountId::new(7))
+            .expect("the account")
+            .funds
+            .usdt_available = 1 << 125;
+        let at = Engine::from_state(EngineConfig::spec1(), state.clone());
+        Ledgers::start(terms(), &at).expect("a baseline of exactly 2^125");
+        state
+            .accounts
+            .get_mut(&AccountId::new(7))
+            .expect("the account")
+            .funds
+            .usdt_available = (1 << 125) + 1;
+        let big = Engine::from_state(EngineConfig::spec1(), state);
+        let refused = Ledgers::start(terms(), &big).expect_err("a baseline past 2^125");
+        assert!(refused.is_refused(), "{refused:?}");
+        let (engine, _) = started();
+        let mut state = engine.state();
+        state
+            .accounts
+            .get_mut(&AccountId::new(7))
+            .expect("the account")
+            .funds
+            .usdt_available = 1 << 124;
+        state.fee_account = (1 << 124) + 1;
+        let summed = Engine::from_state(EngineConfig::spec1(), state);
+        let refused = Ledgers::start(terms(), &summed)
+            .expect_err("an account and the fees past 2^125 together");
+        assert!(refused.is_refused(), "{refused:?}");
+    }
+
+    #[test]
+    fn a_deposit_above_its_ceiling_or_past_the_gross_flow_cap_is_quarantined() {
+        let (_, mut ledgers) = started();
+        let ceiling = 2_100_000_000_000_000;
+        assert_eq!(ledgers.quarantine(Asset::Btc, Some(ceiling)), None);
+        assert_eq!(
+            ledgers.quarantine(Asset::Btc, Some(ceiling + 1)),
+            Some(fbx_journal::QuarantineReason::OverCeiling)
+        );
+        assert_eq!(
+            ledgers.quarantine(Asset::Btc, None),
+            Some(fbx_journal::QuarantineReason::OverCeiling)
+        );
+        ledgers.flow.insert(Asset::Btc, ADMIT - 10);
+        assert_eq!(ledgers.quarantine(Asset::Btc, Some(10)), None);
+        assert_eq!(
+            ledgers.quarantine(Asset::Btc, Some(11)),
+            Some(fbx_journal::QuarantineReason::OverFlow)
+        );
+        assert!(ledgers.admit(Asset::Btc, 11).is_err(), "a loss of 11 too");
+    }
+
+    #[test]
+    fn a_withdrawal_request_that_would_take_the_gross_flow_past_2_125_is_refused() {
+        let mut engine = Engine::new(EngineConfig::spec1());
+        let account = AccountId::new(7);
+        engine
+            .open_account(account, fbx_core::Seq::new(1))
+            .expect("open");
+        let rail = "BTC/bitcoin-regtest";
+        let terms = Custody::new(
+            vec![Rail {
+                id: rail.to_owned(),
                 minimum: 10_000,
                 token: None,
             }],

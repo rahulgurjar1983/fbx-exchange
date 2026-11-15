@@ -14,8 +14,8 @@ use fbx_journal::{
 
 use crate::error::WriterError;
 use crate::ledgers::{
-    Cancel, ChainReading, Classified, Cut, Kind, Landing, Ledgers, Outcomes, Settles, Step,
-    rail_asset, units, utc_day,
+    Cancel, ChainReading, Classified, Cut, Kind, Landing, Ledgers, NewDisposition, Outcomes,
+    Settles, Step, rail_asset, units, utc_day,
 };
 use crate::writer::{Markets, RULE_VERSION, Request};
 
@@ -198,6 +198,111 @@ pub(crate) struct Confirmed {
     pub(crate) unconfirmed: Option<Position>,
 }
 
+fn claimed_deposit(
+    claimed: &CustodyEvent,
+    rail: &str,
+    identity: &Identity,
+    block: Block,
+    new: &NewDisposition,
+) -> bool {
+    match (claimed, &new.kind) {
+        (
+            CustodyEvent::DepositCredited {
+                rail: claimed_rail,
+                block: claimed_block,
+                identity: claimed_identity,
+                occurrence,
+            },
+            Kind::Credited(..),
+        ) => {
+            claimed_rail == rail
+                && *claimed_block == block
+                && claimed_identity == identity
+                && *occurrence == new.occurrence
+        }
+        (
+            CustodyEvent::DepositSuspense {
+                rail: claimed_rail,
+                asset: claimed_asset,
+                block: claimed_block,
+                identity: claimed_identity,
+                occurrence,
+                reason,
+            },
+            Kind::Suspense(classified_reason, classified_asset),
+        ) => {
+            claimed_rail == rail
+                && *claimed_block == block
+                && claimed_identity == identity
+                && *occurrence == new.occurrence
+                && claimed_asset == classified_asset
+                && reason == classified_reason
+        }
+        _ => false,
+    }
+}
+
+fn deposit_event(
+    kind: Kind,
+    rail: String,
+    block: Block,
+    identity: &Identity,
+    occurrence: u64,
+) -> (Option<AccountId>, CustodyEvent) {
+    match kind {
+        Kind::Credited(account, _) => (
+            Some(account),
+            CustodyEvent::DepositCredited {
+                rail,
+                block,
+                identity: identity.clone(),
+                occurrence,
+            },
+        ),
+        Kind::Suspense(reason, asset) => (
+            Some(ledger_id(Ledger::Suspense, asset)),
+            CustodyEvent::DepositSuspense {
+                rail,
+                asset,
+                block,
+                identity: identity.clone(),
+                occurrence,
+                reason,
+            },
+        ),
+        Kind::House(asset) => (
+            Some(ledger_id(Ledger::House, asset)),
+            CustodyEvent::HouseFunded {
+                rail,
+                asset,
+                block,
+                identity: identity.clone(),
+                occurrence,
+            },
+        ),
+        Kind::Quarantined(reason, asset) => (
+            None,
+            CustodyEvent::DepositQuarantined {
+                rail,
+                asset,
+                block,
+                identity: identity.clone(),
+                occurrence,
+                reason,
+            },
+        ),
+        Kind::Foreign => (
+            None,
+            CustodyEvent::ForeignReceived {
+                rail,
+                block,
+                identity: identity.clone(),
+                occurrence,
+            },
+        ),
+    }
+}
+
 impl Book {
     pub(crate) fn new() -> Self {
         Self {
@@ -253,6 +358,35 @@ impl Book {
         let CustodyEvent::Pilot(pilot) = &event else {
             return Err(WriterError::refused("not a pilot inventory record"));
         };
+        if let PilotEvent::Deposit { base, origin } = pilot.as_ref() {
+            let (rail, block, identity) = match base.as_ref() {
+                CustodyEvent::DepositCredited {
+                    rail,
+                    block,
+                    identity,
+                    ..
+                }
+                | CustodyEvent::DepositSuspense {
+                    rail,
+                    block,
+                    identity,
+                    ..
+                } => (rail.clone(), *block, identity.clone()),
+                _ => {
+                    return Err(WriterError::refused(
+                        "a pilot deposit that is not a deposit",
+                    ));
+                }
+            };
+            return self.credit_with(
+                tx,
+                &rail,
+                identity,
+                block,
+                Some(base.as_ref()),
+                Some(origin.as_slice()),
+            );
+        }
         let account = match pilot.as_ref() {
             PilotEvent::Kind(
                 PilotKind::PilotAccountEnrolled { .. }
@@ -423,69 +557,51 @@ impl Book {
         identity: Identity,
         block: Block,
     ) -> Result<Position, WriterError> {
-        self.require_pilot_state()?;
-        let (kind, occurrence) = match self.custody()?.classify(rail, &identity, block)? {
+        self.credit_with(tx, rail, identity, block, None, None)
+    }
+
+    fn credit_with(
+        &mut self,
+        tx: &mut Tx,
+        rail: &str,
+        identity: Identity,
+        block: Block,
+        claimed: Option<&CustodyEvent>,
+        origin: Option<&[Option<String>]>,
+    ) -> Result<Position, WriterError> {
+        let new = match self
+            .custody()?
+            .classify(rail, &identity, block, origin, tx.time)?
+        {
             Classified::Repeat(first) => return Ok(first),
-            Classified::New(kind, occurrence) => (kind, occurrence),
+            Classified::New(new) => new,
         };
-        self.credit_policy(rail, kind)?;
-        let rail_id = rail.to_owned();
-        let (account, event) = match kind {
-            Kind::Credited(account, _) => (
-                Some(account),
-                CustodyEvent::DepositCredited {
-                    rail: rail_id,
-                    block,
-                    identity: identity.clone(),
-                    occurrence,
-                },
-            ),
-            Kind::Suspense(reason, asset) => (
-                Some(ledger_id(Ledger::Suspense, asset)),
-                CustodyEvent::DepositSuspense {
-                    rail: rail_id,
-                    asset,
-                    block,
-                    identity: identity.clone(),
-                    occurrence,
-                    reason,
-                },
-            ),
-            Kind::House(asset) => (
-                Some(ledger_id(Ledger::House, asset)),
-                CustodyEvent::HouseFunded {
-                    rail: rail_id,
-                    asset,
-                    block,
-                    identity: identity.clone(),
-                    occurrence,
-                },
-            ),
-            Kind::Quarantined(reason, asset) => (
-                None,
-                CustodyEvent::DepositQuarantined {
-                    rail: rail_id,
-                    asset,
-                    block,
-                    identity: identity.clone(),
-                    occurrence,
-                    reason,
-                },
-            ),
-            Kind::Foreign => (
-                None,
-                CustodyEvent::ForeignReceived {
-                    rail: rail_id,
-                    block,
-                    identity: identity.clone(),
-                    occurrence,
-                },
-            ),
+        if claimed.is_some_and(|claimed| !claimed_deposit(claimed, rail, &identity, block, &new)) {
+            return Err(WriterError::refused(
+                "a deposit record that does not carry its classified disposition",
+            ));
+        }
+        self.credit_policy(rail, new.kind)?;
+        let (account, plain) =
+            deposit_event(new.kind, rail.to_owned(), block, &identity, new.occurrence);
+        let event = match (claimed, new.origin.as_ref()) {
+            (Some(base), Some(origin)) => {
+                CustodyEvent::Pilot(Box::new(fbx_journal::PilotEvent::Deposit {
+                    base: Box::new(base.clone()),
+                    origin: origin.clone(),
+                }))
+            }
+            (None, None) => plain,
+            _ => {
+                return Err(WriterError::refused(
+                    "a deposit record without the origin its disposition carries",
+                ));
+            }
         };
         let position = tx
             .push(account, Body::Custody(event))
             .map_err(WriterError::refused)?;
-        if let Kind::Credited(user, asset) = kind {
+        if let Kind::Credited(user, asset) = new.kind {
             let before = self.funds([user]);
             let amount = units(&identity).ok_or_else(|| {
                 WriterError::unexpected("a credit past 2^126 that admission took")
@@ -497,11 +613,12 @@ impl Book {
             .map_err(|r| WriterError::unexpected(format!("a credit the engine refused: {r:?}")))?;
             self.balances(&before, tx, false)?;
         }
+        let kind = new.kind;
         let ledgers = self
             .ledgers
             .as_mut()
             .ok_or_else(|| WriterError::unexpected("no custody state"))?;
-        ledgers.dispose(rail, identity, kind, occurrence, block, position)?;
+        ledgers.dispose(rail, identity, new, block, position)?;
         match kind {
             Kind::Suspense(_, asset) => {
                 tx.push(
@@ -1350,7 +1467,6 @@ impl Book {
         operator: OperatorKey,
         evidence: String,
     ) -> Result<Position, WriterError> {
-        self.require_pilot_state()?;
         if let Some(first) = self.custody()?.credited_out_at(identity, occurrence) {
             return Ok(first);
         }
@@ -1402,7 +1518,6 @@ impl Book {
         identity: &Identity,
         occurrence: u64,
     ) -> Result<Position, WriterError> {
-        self.require_pilot_state()?;
         if let Some(first) = self.custody()?.removed_at(identity, occurrence) {
             return Ok(first);
         }
