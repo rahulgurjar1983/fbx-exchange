@@ -48,6 +48,7 @@ services:
     tmpfs: !reset []
     volumes:
       - ./Caddyfile.cert:/etc/caddy/Caddyfile:ro
+      - ./try:/srv/try:ro
       - /opt/fbx/caddy/data:/data
       - /opt/fbx/caddy/config:/config
 

@@ -148,6 +148,21 @@
         - { src: "{{ aws }}/Caddyfile.cert", dest: Caddyfile.cert }
       notify: Restart the stack
 
+    - name: The key page's directory
+      ansible.builtin.file:
+        path: /opt/fbx/deploy/try
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: The key page (spec 1q)
+      ansible.builtin.copy:
+        src: "{{ aws }}/try/{{ item }}"
+        dest: "/opt/fbx/deploy/try/{{ item }}"
+        mode: "0644"
+      loop: [index.html, try.css, try.js, sign.js]
+
     - name: The stack's unit
       ansible.builtin.copy:
         src: "{{ aws }}/fbx-try.service"

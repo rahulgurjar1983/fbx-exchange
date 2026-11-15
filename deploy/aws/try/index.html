@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>FBX key page</title>
+<link rel="stylesheet" href="try.css">
+</head>
+<body>
+<header>
+<h1>FBX key page</h1>
+<p>Certification host only. Keys stay in this page's memory; a reload forgets them.</p>
+<p role="status" id="say"></p>
+<p id="active">No seat chosen</p>
+</header>
+<main>
+<section aria-labelledby="seats-h">
+<h2 id="seats-h">Seats</h2>
+<div id="seats"></div>
+</section>
+<section aria-labelledby="market-h">
+<h2 id="market-h">Market</h2>
+<button type="button" id="markets">Read markets</button>
+<pre id="market-info"></pre>
+<p id="offset">Server time not read yet</p>
+<p id="countdown"></p>
+</section>
+<section aria-labelledby="account-h">
+<h2 id="account-h">Account</h2>
+<div class="row">
+<button type="button" id="balance">Balance</button>
+<button type="button" id="faucet">Faucet</button>
+<button type="button" id="open">Open orders</button>
+<button type="button" id="cancel-all">Cancel all</button>
+</div>
+</section>
+<section aria-labelledby="order-h">
+<h2 id="order-h">Place an order</h2>
+<div class="grid">
+<label for="side">Side</label>
+<select id="side"><option value="buy">buy</option><option value="sell">sell</option></select>
+<label for="price">Price</label>
+<input id="price" inputmode="decimal" autocomplete="off" placeholder="105000.25">
+<label for="unit">Price in</label>
+<select id="unit"><option value="usdt">USDT (0.01 a tick)</option><option value="ticks">ticks</option></select>
+<label for="lots">Lots</label>
+<input id="lots" inputmode="numeric" autocomplete="off" placeholder="1 lot = 0.0001 BTC">
+<label for="tif">Time in force</label>
+<select id="tif"><option value="gtc">gtc</option><option value="ioc">ioc</option></select>
+</div>
+<button type="button" id="place">Place</button>
+</section>
+<section aria-labelledby="cancel-h">
+<h2 id="cancel-h">Cancel an order</h2>
+<div class="grid">
+<label for="cancel-id">Order id</label>
+<input id="cancel-id" inputmode="numeric" autocomplete="off">
+</div>
+<button type="button" id="cancel">Cancel</button>
+</section>
+<section aria-labelledby="history-h">
+<h2 id="history-h">History</h2>
+<div class="grid">
+<label for="from-gen">from_gen</label>
+<input id="from-gen" autocomplete="off" spellcheck="false">
+<label for="from-seq">from_seq</label>
+<input id="from-seq" inputmode="numeric" autocomplete="off">
+<label for="limit">limit</label>
+<input id="limit" inputmode="numeric" autocomplete="off" value="100">
+</div>
+<div class="row">
+<button type="button" id="history">Read history</button>
+<button type="button" id="history-next" disabled>Next page</button>
+</div>
+</section>
+<section aria-labelledby="log-h">
+<h2 id="log-h">Requests and answers, newest first</h2>
+<ol id="log"></ol>
+</section>
+</main>
+<script type="module" src="try.js"></script>
+</body>
+</html>
