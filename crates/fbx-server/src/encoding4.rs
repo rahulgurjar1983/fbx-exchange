@@ -2246,8 +2246,384 @@ fn positions_consistent(state: &Value) -> Result<(), String> {
     Ok(())
 }
 
+fn pilot_consistent(state: &Value) -> Result<(), String> {
+    let p = get(state, "pilot");
+    let c = get(state, "custody");
+    let at = number(get(get(state, "position"), "seq"));
+    let known: BTreeSet<&str> = list(get(state, "rails"))
+        .iter()
+        .map(|r| text_str(get(r, "rail")))
+        .collect();
+    need(
+        list(get(p, "rail_flags"))
+            .iter()
+            .map(|r| key_text(r, 0))
+            .eq(known.iter().copied()),
+        || "rail flags: one entry for each rail".to_owned(),
+    )?;
+    need(
+        list(get(p, "house_records"))
+            .iter()
+            .map(|r| &list(r)[..3])
+            .eq(list(get(c, "house_addresses")).iter().map(list)),
+        || "house records: exactly the house addresses".to_owned(),
+    )?;
+    let enrolled: Vec<&Value> = list(get(p, "enrolled")).iter().map(|e| pair(e).1).collect();
+    let actors = list(get(c, "addresses"))
+        .iter()
+        .map(|e| &list(e)[0])
+        .chain(
+            list(get(c, "withdrawals"))
+                .iter()
+                .map(|e| get(pair(e).1, "account")),
+        )
+        .chain(
+            list(get(c, "dispositions"))
+                .iter()
+                .map(|e| pair(e).1)
+                .filter(|d| text_str(get(d, "kind")) == "credited")
+                .map(|d| get(d, "account")),
+        )
+        .chain(
+            list(get(get(get(state, "book"), "engine"), "live"))
+                .iter()
+                .map(|e| get(pair(e).1, "account")),
+        );
+    need(actors.into_iter().all(|a| enrolled.contains(&a)), || {
+        "enrolled: an acting account is not enrolled".to_owned()
+    })?;
+    for h in list(get(p, "house_records")) {
+        let fields = list(h);
+        let rail = text_str(&fields[0]);
+        need(asset_of(rail) == text_str(&fields[2]), || {
+            "house records: asset differs from rail".to_owned()
+        })?;
+        need(
+            fbx_journal::canonical_address(rail, text_str(&fields[1])),
+            || "mainnet address: invalid address".to_owned(),
+        )?;
+        need(number(get(&fields[3], "seq")) <= at, || {
+            "house records: position after snapshot".to_owned()
+        })?;
+    }
+    let eth: BTreeSet<&str> = list(get(p, "house_records"))
+        .iter()
+        .filter(|h| network_of(key_text(h, 0)) == "ethereum")
+        .map(|h| text_str(&list(h)[1]))
+        .collect();
+    need(eth.len() <= 1, || {
+        "house records: Ethereum network has more than one house address".to_owned()
+    })?;
+    let own: BTreeSet<(&str, &str)> = list(get(c, "addresses"))
+        .iter()
+        .map(|e| (network_of(key_text(e, 1)), text_str(pair(e).1)))
+        .chain(
+            list(get(c, "house_addresses"))
+                .iter()
+                .map(|e| (network_of(key_text(e, 0)), key_text(e, 1))),
+        )
+        .collect();
+    for e in list(get(c, "addresses")) {
+        need(
+            fbx_journal::canonical_address(key_text(e, 1), text_str(pair(e).1)),
+            || "mainnet address: invalid address".to_owned(),
+        )?;
+    }
+    owner_wallets_consistent(p, &known, &own, at)?;
+    authorizations_consistent(state, !eth.is_empty())
+}
+
+fn owner_wallets_consistent(
+    p: &Value,
+    known: &BTreeSet<&str>,
+    own: &BTreeSet<(&str, &str)>,
+    at: i128,
+) -> Result<(), String> {
+    for e in list(get(p, "owner_wallets")) {
+        let rail = key_text(e, 0);
+        let addr = key_text(e, 1);
+        let w = pair(e).1;
+        need(
+            known.contains(rail) && USER_ASSETS.contains(&asset_of(rail)),
+            || "owner_wallets: unknown or non-user rail".to_owned(),
+        )?;
+        need(fbx_journal::canonical_address(rail, addr), || {
+            "mainnet address: invalid address".to_owned()
+        })?;
+        need(
+            number(get(w, "added_time"))
+                .checked_add(86_400_000_000)
+                .is_some_and(|t| number(get(w, "active_at")) >= t),
+            || "owner_wallets: activation delay under 24 hours".to_owned(),
+        )?;
+        let state = text_str(get(w, "state"));
+        need(
+            (state == "suspended") == (*get(w, "recovery") != Value::Null),
+            || "owner_wallets: recovery exactly when suspended".to_owned(),
+        )?;
+        need(
+            state == "removed" || !own.contains(&(network_of(rail), addr)),
+            || "owner_wallets: active inventory overlaps our addresses".to_owned(),
+        )?;
+        let events = list(get(w, "events"));
+        need(
+            events
+                .iter()
+                .all(|e| number(get(get(e, "position"), "seq")) <= at),
+            || "owner_wallets: signed position after snapshot".to_owned(),
+        )?;
+        let mut present = false;
+        for e in events {
+            match text_str(get(e, "kind")) {
+                "added" => {
+                    need(!present, || {
+                        "owner_wallets: add without a removal".to_owned()
+                    })?;
+                    present = true;
+                }
+                "removed" => {
+                    need(present, || {
+                        "owner_wallets: removal without an add".to_owned()
+                    })?;
+                    present = false;
+                }
+                _ => need(present, || {
+                    "owner_wallets: confirmation without an add".to_owned()
+                })?,
+            }
+        }
+        need(present == (state != "removed"), || {
+            "owner_wallets: state disagrees with signed events".to_owned()
+        })?;
+    }
+    Ok(())
+}
+
+fn authorizations_consistent(state: &Value, eth_house: bool) -> Result<(), String> {
+    let p = get(state, "pilot");
+    let c = get(state, "custody");
+    let at = number(get(get(state, "position"), "seq"));
+    let withdrawals: BTreeMap<i128, &Value> = list(get(c, "withdrawals"))
+        .iter()
+        .map(|e| (number(&pair(e).0[0]), pair(e).1))
+        .collect();
+    let (auths, all_auths) = collect_authorizations(p, c, at, eth_house, &withdrawals)?;
+    authorization_history(p, &withdrawals, &auths, all_auths)?;
+    prepared_consistent(&withdrawals, &auths)
+}
+
+type Authorizations<'a> = BTreeMap<i128, BTreeMap<i128, &'a Value>>;
+
+fn collect_authorizations<'a>(
+    p: &'a Value,
+    c: &Value,
+    at: i128,
+    eth_house: bool,
+    withdrawals: &BTreeMap<i128, &Value>,
+) -> Result<(Authorizations<'a>, Vec<(i128, i128)>), String> {
+    let mut auths: Authorizations<'a> = BTreeMap::new();
+    let mut reservations: BTreeMap<(String, String), i128> = BTreeMap::new();
+    let mut all_auths = Vec::new();
+    for e in list(get(p, "authorizations")) {
+        let (keys, authorization) = pair(e);
+        let wid = number(&keys[0]);
+        let attempt_no = number(&keys[1]);
+        let withdrawal = withdrawals
+            .get(&wid)
+            .ok_or("authorizations: unknown withdrawal")?;
+        let ws = text_str(get(withdrawal, "state"));
+        need(
+            !live(authorization) || !["completed", "failed", "cancelled"].contains(&ws),
+            || "authorizations: ended withdrawal has a live attempt".to_owned(),
+        )?;
+        let pos = number(get(get(authorization, "position"), "seq"));
+        need(pos > wid && pos <= at, || {
+            "authorizations: position outside withdrawal and snapshot".to_owned()
+        })?;
+        let fence = number(get(authorization, "fence"));
+        need(
+            *get(p, "highest_fence") != Value::Null && fence <= number(get(p, "highest_fence")),
+            || "authorizations: fence exceeds highest fence".to_owned(),
+        )?;
+        let rail = text_str(get(withdrawal, "rail"));
+        need(
+            fbx_journal::canonical_address(rail, text_str(get(authorization, "destination"))),
+            || "mainnet address: invalid address".to_owned(),
+        )?;
+        let bitcoin = network_of(rail) == "bitcoin";
+        let resources = get(authorization, "inputs_or_nonce");
+        need(
+            if bitcoin {
+                matches!(resources, Value::Array(_))
+            } else {
+                matches!(resources, Value::Int(_))
+            },
+            || "authorizations: inputs or nonce does not match network".to_owned(),
+        )?;
+        if !bitcoin {
+            need(eth_house, || {
+                "authorizations: Ethereum house address missing".to_owned()
+            })?;
+        }
+        if text_str(get(authorization, "kind")) == "cancel" {
+            need(
+                number(get(authorization, "amount")) == 0
+                    && list(get(c, "house_addresses")).iter().any(|h| {
+                        key_text(h, 0) == rail
+                            && key_text(h, 1) == text_str(get(authorization, "destination"))
+                            && text_str(pair(h).1) == asset_of(rail)
+                    }),
+                || "authorizations: cancel must pay zero to a house address".to_owned(),
+            )?;
+        } else {
+            need(
+                get(authorization, "amount") == get(withdrawal, "amount")
+                    && get(authorization, "destination") == get(withdrawal, "to"),
+                || "authorizations: send or bump terms differ from withdrawal".to_owned(),
+            )?;
+        }
+        auths
+            .entry(wid)
+            .or_default()
+            .insert(attempt_no, authorization);
+        all_auths.push((pos, fence));
+        if live(authorization) && !["completed", "failed", "cancelled"].contains(&ws) {
+            let rs: Vec<String> = if bitcoin {
+                list(resources)
+                    .iter()
+                    .map(|x| format!("{}:{}", text_str(get(x, "txid")), number(get(x, "vout"))))
+                    .collect()
+            } else {
+                vec![number(resources).to_string()]
+            };
+            for resource in rs {
+                let key = (network_of(rail).to_owned(), resource);
+                need(reservations.get(&key).is_none_or(|v| *v == wid), || {
+                    "authorizations: live resource reserved by another withdrawal".to_owned()
+                })?;
+                reservations.insert(key, wid);
+            }
+        }
+    }
+    Ok((auths, all_auths))
+}
+
+fn authorization_history(
+    p: &Value,
+    withdrawals: &BTreeMap<i128, &Value>,
+    auths: &Authorizations<'_>,
+    mut all_auths: Vec<(i128, i128)>,
+) -> Result<(), String> {
+    for (wid, entries) in auths {
+        need(
+            entries
+                .keys()
+                .copied()
+                .eq(1..=i128::try_from(entries.len()).unwrap_or(0)),
+            || "authorizations: attempt numbers are not contiguous".to_owned(),
+        )?;
+        need(text_str(get(entries[&1], "kind")) == "send", || {
+            "authorizations: first attempt is not send".to_owned()
+        })?;
+        let positions: Vec<i128> = entries
+            .values()
+            .map(|a| number(get(get(a, "position"), "seq")))
+            .collect();
+        need(positions.windows(2).all(|x| x[0] < x[1]), || {
+            "authorizations: positions not rising".to_owned()
+        })?;
+        let fences: Vec<i128> = entries.values().map(|a| number(get(a, "fence"))).collect();
+        need(fences.windows(2).all(|x| x[0] <= x[1]), || {
+            "authorizations: fence fell".to_owned()
+        })?;
+        if network_of(text_str(get(withdrawals[wid], "rail"))) == "bitcoin" {
+            let mut earlier: Vec<BTreeSet<(String, i128)>> = Vec::new();
+            for a in entries.values() {
+                let points: BTreeSet<_> = list(get(a, "inputs_or_nonce"))
+                    .iter()
+                    .map(|x| (text_str(get(x, "txid")).to_owned(), number(get(x, "vout"))))
+                    .collect();
+                need(
+                    earlier.iter().all(|other| !points.is_disjoint(other)),
+                    || {
+                        "authorizations: Bitcoin attempt does not conflict with earlier attempt"
+                            .to_owned()
+                    },
+                )?;
+                earlier.push(points);
+            }
+        }
+        need(
+            text_str(get(withdrawals[wid], "state")) != "cancelled",
+            || "authorizations: cancelled withdrawal has an authorization".to_owned(),
+        )?;
+    }
+    all_auths.sort_unstable();
+    need(
+        all_auths.is_empty() == (*get(p, "highest_fence") == Value::Null),
+        || "highest fence: null exactly before the first fenced record".to_owned(),
+    )?;
+    need(
+        all_auths
+            .windows(2)
+            .all(|x| x[0].0 < x[1].0 && x[0].1 <= x[1].1),
+        || "authorizations: positions or fences not ordered globally".to_owned(),
+    )?;
+    Ok(())
+}
+
+fn prepared_consistent(
+    withdrawals: &BTreeMap<i128, &Value>,
+    auths: &Authorizations<'_>,
+) -> Result<(), String> {
+    for (wid, w) in withdrawals {
+        let entries = auths.get(wid);
+        for e in list(get(w, "attempts")) {
+            let (k, a) = pair(e);
+            need(
+                entries
+                    .and_then(|x| x.get(&number(&k[0])))
+                    .is_some_and(|x| get(a, "kind") == get(x, "kind")),
+                || "prepared attempts: no matching authorization and kind".to_owned(),
+            )?;
+        }
+        let ws = text_str(get(w, "state"));
+        if ws == "requested" {
+            need(list(get(w, "attempts")).is_empty(), || {
+                "prepared attempts: requested has a prepared attempt".to_owned()
+            })?;
+        }
+        if !["completed", "failed", "cancelled"].contains(&ws) {
+            let bitcoin = network_of(text_str(get(w, "rail"))) == "bitcoin";
+            let mut dead = BTreeSet::new();
+            if !bitcoin {
+                for r in list(get(w, "resolutions")) {
+                    let a = entries
+                        .and_then(|x| x.get(&number(get(r, "attempt"))))
+                        .ok_or("resolutions: attempt has no authorization")?;
+                    if text_str(get(r, "outcome")) == "not_paid"
+                        && *get(r, "ended_at") == Value::Null
+                    {
+                        dead.insert(number(get(a, "inputs_or_nonce")));
+                    }
+                }
+            }
+            for a in entries.into_iter().flat_map(|x| x.values()) {
+                need(
+                    live(a) == (bitcoin || !dead.contains(&number(get(a, "inputs_or_nonce")))),
+                    || "authorizations: live flag differs from live resolutions".to_owned(),
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The custody state's rules (the oracle's `custody_consistent`).
 fn custody_consistent(state: &Value) -> Result<(), String> {
+    if matches!(state, Value::Map(map) if map.contains_key("pilot")) {
+        pilot_consistent(state)?;
+    }
     rails_consistent(state)?;
     accounts_consistent(state)?;
     positions_consistent(state)?;
@@ -2255,7 +2631,7 @@ fn custody_consistent(state: &Value) -> Result<(), String> {
     let withdrawals = list(get(c, "withdrawals"));
     let mut holds: BTreeMap<(String, String), BigInt> = BTreeMap::new();
     for w in withdrawals {
-        withdrawal_consistent(w, &mut holds)?;
+        withdrawal_consistent(w, &mut holds, state)?;
     }
     let given_held: BTreeMap<(String, String), BigInt> = list(get(c, "held"))
         .iter()
@@ -2270,16 +2646,28 @@ fn custody_consistent(state: &Value) -> Result<(), String> {
         "held is not the open withdrawals' amount plus fee per account and asset".to_owned()
     })?;
     for d in list(get(c, "dispositions")) {
-        disposition_consistent(d)?;
+        disposition_consistent(d, state)?;
     }
     conserved(state)
 }
 
 /// A withdrawal's attempts and the broadcasts and settlements naming them.
-fn attempts_consistent(id: i128, w: &Value, state: &str) -> Result<(), String> {
+fn attempts_consistent(
+    id: i128,
+    w: &Value,
+    state: &str,
+    mainnet: bool,
+    at: i128,
+) -> Result<(), String> {
     let attempts = list(get(w, "attempts"));
     let count = attempts.len();
     let attempt_at = |e: &Value| {
+        if mainnet {
+            return attempts
+                .iter()
+                .find(|a| number(&pair(a).0[0]) == number(get(e, "attempt")))
+                .map(|a| pair(a).1);
+        }
         usize::try_from(number(get(e, "attempt")))
             .ok()
             .and_then(|a| a.checked_sub(1))
@@ -2298,6 +2686,9 @@ fn attempts_consistent(id: i128, w: &Value, state: &str) -> Result<(), String> {
             )
         })?;
     }
+    if mainnet {
+        mainnet_attempts_consistent(id, w, at)?;
+    }
     let settlements: Vec<&Value> = list(get(w, "completions"))
         .iter()
         .chain(list(get(w, "paid_twice")))
@@ -2314,16 +2705,16 @@ fn attempts_consistent(id: i128, w: &Value, state: &str) -> Result<(), String> {
             || format!("withdrawal {id}: a settlement's txid or network fee is not its attempt's"),
         )?;
     }
-    if let Some(first) = attempts.first() {
+    if let Some(first) = attempts.first().filter(|_| !mainnet) {
         need(text_str(get(first, "kind")) == "send", || {
             format!("withdrawal {id}: its first attempt is not a send")
         })?;
     }
     if state == "sending" {
         need(
-            attempts
-                .last()
-                .is_some_and(|a| *get(a, "sent") == Value::Bool(false)),
+            attempts.last().is_some_and(|a| {
+                *get(if mainnet { pair(a).1 } else { a }, "sent") == Value::Bool(false)
+            }),
             || format!("withdrawal {id}: sending, but its newest attempt is sent"),
         )?;
     }
@@ -2336,8 +2727,105 @@ fn attempts_consistent(id: i128, w: &Value, state: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn mainnet_attempts_consistent(id: i128, w: &Value, at: i128) -> Result<(), String> {
+    let attempts = list(get(w, "attempts"));
+    let attempt_at = |e: &Value| {
+        attempts
+            .iter()
+            .find(|a| number(&pair(a).0[0]) == number(get(e, "attempt")))
+            .map(|a| pair(a).1)
+    };
+    let mut newest = BTreeMap::new();
+    for b in list(get(w, "broadcasts")) {
+        let n = number(get(b, "attempt"));
+        need(newest.get(&n) != Some(&get(b, "result")), || {
+            format!("withdrawal {id}: broadcast result did not change")
+        })?;
+        newest.insert(n, get(b, "result"));
+    }
+    need(
+        list(get(w, "newest_broadcast"))
+            .iter()
+            .map(|e| (number(&pair(e).0[0]), pair(e).1))
+            .eq(newest.iter().map(|(n, v)| (*n, *v))),
+        || format!("withdrawal {id}: newest broadcast does not match broadcast history"),
+    )?;
+    for r in list(get(w, "resolutions")) {
+        let n = number(get(r, "attempt"));
+        let a = attempt_at(r);
+        need(
+            text_str(get(w, "rail")) == "USDT/ethereum"
+                && a.is_some_and(|a| ["send", "bump"].contains(&text_str(get(a, "kind")))),
+            || format!("withdrawal {id}: resolution requires a prepared Ethereum send or bump"),
+        )?;
+        need(
+            a.is_some_and(|a| get(r, "network_fee") == get(a, "network_fee")),
+            || format!("withdrawal {id}: resolution fee differs from prepared attempt"),
+        )?;
+        let start = number(get(get(r, "started_at"), "seq"));
+        let end = get(r, "ended_at");
+        need(
+            id < start
+                && start <= at
+                && (*end == Value::Null
+                    || (start < number(get(end, "seq")) && number(get(end, "seq")) <= at)),
+            || format!("withdrawal {id}: resolution positions outside snapshot or out of order"),
+        )?;
+        need(
+            *end == Value::Null || *get(r, "untouched") == Value::Bool(false),
+            || format!("withdrawal {id}: ended resolution cannot be untouched"),
+        )?;
+        let matches: Vec<_> = list(get(w, "completions"))
+            .iter()
+            .filter(|e| {
+                number(get(e, "attempt")) == n && get(e, "occurrence") == get(r, "occurrence")
+            })
+            .collect();
+        if text_str(get(r, "outcome")) == "paid" {
+            need(
+                matches.len() == 1
+                    && get(matches[0], "block") == get(r, "block")
+                    && live(matches[0]) == (*end == Value::Null),
+                || format!("withdrawal {id}: paid resolution must match its completion"),
+            )?;
+        } else {
+            need(matches.is_empty(), || {
+                format!("withdrawal {id}: not-paid resolution overlaps a completion")
+            })?;
+        }
+        if *end == Value::Null {
+            need(
+                !list(get(w, "paid_twice"))
+                    .iter()
+                    .any(|e| number(get(e, "attempt")) == n && live(e)),
+                || format!("withdrawal {id}: live resolution overlaps a live paid-twice record"),
+            )?;
+            need(
+                !list(get(w, "completions")).iter().any(|e| {
+                    number(get(e, "attempt")) == n
+                        && live(e)
+                        && get(e, "occurrence") != get(r, "occurrence")
+                }),
+                || format!("withdrawal {id}: live resolution overlaps another live completion"),
+            )?;
+        }
+    }
+    for a in attempts {
+        let n = number(&pair(a).0[0]);
+        need(
+            list(get(w, "resolutions"))
+                .iter()
+                .filter(|r| number(get(r, "attempt")) == n && *get(r, "ended_at") == Value::Null)
+                .count()
+                <= 1,
+            || format!("withdrawal {id}: multiple live resolutions for an attempt"),
+        )?;
+    }
+    Ok(())
+}
+
 /// Each attempt's completion and paid-twice occurrences are 1 to n.
-fn settled_consistent(id: i128, w: &Value) -> Result<(), String> {
+fn settled_consistent(id: i128, w: &Value, mainnet: bool) -> Result<(), String> {
     let mut per_attempt: BTreeMap<i128, Vec<i128>> = BTreeMap::new();
     for e in list(get(w, "completions"))
         .iter()
@@ -2348,12 +2836,31 @@ fn settled_consistent(id: i128, w: &Value) -> Result<(), String> {
             .or_default()
             .push(number(get(e, "occurrence")));
     }
+    if mainnet {
+        for e in list(get(w, "resolutions"))
+            .iter()
+            .filter(|e| text_str(get(e, "outcome")) == "not_paid")
+        {
+            per_attempt
+                .entry(number(get(e, "attempt")))
+                .or_default()
+                .push(number(get(e, "occurrence")));
+        }
+    }
     for (a, mut occ) in per_attempt {
         occ.sort_unstable();
         let len = occ.len();
         need(
             occ.iter().copied().eq(1..=i128::try_from(len).unwrap_or(0)),
-            || format!("withdrawal {id}: attempt {a}'s occurrences are not 1 to {len}"),
+            || {
+                if mainnet {
+                    format!(
+                        "withdrawal {id}: attempt {a} settlement and resolution occurrences not contiguous"
+                    )
+                } else {
+                    format!("withdrawal {id}: attempt {a}'s occurrences are not 1 to {len}")
+                }
+            },
         )?;
     }
     Ok(())
@@ -2414,24 +2921,45 @@ fn liveness_consistent(id: i128, w: &Value, state: &str) -> Result<(), String> {
 }
 
 /// Each failure's proof names the send and bump attempts of its time and its fee is theirs.
-fn failures_consistent(id: i128, w: &Value) -> Result<(), String> {
+fn failures_consistent(id: i128, w: &Value, state: &Value, mainnet: bool) -> Result<(), String> {
     let attempts = list(get(w, "attempts"));
     let failures = list(get(w, "failures"));
     let sends: Vec<i128> = attempts
         .iter()
+        .map(|a| {
+            if mainnet {
+                (pair(a).1, number(&pair(a).0[0]))
+            } else {
+                (a, 0)
+            }
+        })
         .zip(1_i128..)
+        .map(|((a, n), i)| (a, if mainnet { n } else { i }))
         .filter(|(a, _)| ["send", "bump"].contains(&text_str(get(a, "kind"))))
         .map(|(_, n)| n)
         .collect();
+    let sends: Vec<i128> = if mainnet {
+        list(get(get(state, "pilot"), "authorizations"))
+            .iter()
+            .filter_map(|e| {
+                let (k, a) = pair(e);
+                (number(&k[0]) == id && ["send", "bump"].contains(&text_str(get(a, "kind"))))
+                    .then(|| number(&k[1]))
+            })
+            .collect()
+    } else {
+        sends
+    };
     let ours: BTreeMap<&str, i128> = attempts
         .iter()
+        .map(|a| if mainnet { pair(a).1 } else { a })
         .map(|a| (text_str(get(a, "txid")), number(get(a, "network_fee"))))
         .collect();
     let lengths: Vec<usize> = failures
         .iter()
         .map(|e| list(get(e, "proof")).len())
         .collect();
-    need(lengths.windows(2).all(|w| w[0] <= w[1]), || {
+    need(mainnet || lengths.windows(2).all(|w| w[0] <= w[1]), || {
         format!(
             "withdrawal {id}: a later failure's proof names fewer attempts than an earlier one's"
         )
@@ -2439,7 +2967,11 @@ fn failures_consistent(id: i128, w: &Value) -> Result<(), String> {
     for e in failures {
         let proof = list(get(e, "proof"));
         let named: Vec<i128> = proof.iter().map(|p| number(get(p, "attempt"))).collect();
-        if *get(e, "live") == Value::Bool(true) {
+        if mainnet {
+            need(named.iter().all(|n| sends.contains(n)), || {
+                format!("withdrawal {id}: a failure's proof names an unauthorized send or bump")
+            })?;
+        } else if *get(e, "live") == Value::Bool(true) {
             need(named == sends, || {
                 format!(
                     "withdrawal {id}: the live failure's proof does not name every send and bump"
@@ -2461,9 +2993,24 @@ fn failures_consistent(id: i128, w: &Value) -> Result<(), String> {
             })
             .collect();
         let fee = sum(spent.iter().filter_map(|x| ours.get(x).copied()));
-        need(big(number(get(e, "network_fee"))) == fee, || {
-            format!("withdrawal {id}: a failure's network fee is not its spenders' prepared fees")
-        })?;
+        need(
+            if mainnet {
+                big(number(get(e, "network_fee"))) <= fee
+            } else {
+                big(number(get(e, "network_fee"))) == fee
+            },
+            || {
+                if mainnet {
+                    format!(
+                        "withdrawal {id}: a failure's network fee exceeds its spenders' prepared fees"
+                    )
+                } else {
+                    format!(
+                        "withdrawal {id}: a failure's network fee is not its spenders' prepared fees"
+                    )
+                }
+            },
+        )?;
     }
     Ok(())
 }
@@ -2471,6 +3018,7 @@ fn failures_consistent(id: i128, w: &Value) -> Result<(), String> {
 fn withdrawal_consistent(
     entry: &Value,
     holds: &mut BTreeMap<(String, String), BigInt>,
+    snapshot: &Value,
 ) -> Result<(), String> {
     let (keys, w) = pair(entry);
     let id = number(keys.first().unwrap_or(&Value::Null));
@@ -2484,16 +3032,26 @@ fn withdrawal_consistent(
         let more = sum([number(get(w, "amount")), number(get(w, "fee"))]);
         holds.insert(key, [held, more].into_iter().sum());
     }
-    attempts_consistent(id, w, state)?;
-    settled_consistent(id, w)?;
+    let mainnet = matches!(snapshot, Value::Map(m) if m.contains_key("pilot"));
+    attempts_consistent(
+        id,
+        w,
+        state,
+        mainnet,
+        number(get(get(snapshot, "position"), "seq")),
+    )?;
+    settled_consistent(id, w, mainnet)?;
     liveness_consistent(id, w, state)?;
-    failures_consistent(id, w)
+    failures_consistent(id, w, snapshot, mainnet)
 }
 
-fn disposition_consistent(entry: &Value) -> Result<(), String> {
+fn disposition_consistent(entry: &Value, state: &Value) -> Result<(), String> {
     let (k, d) = pair(entry);
     let ident = identity_of(k.first().unwrap_or(&Value::Null))?;
     let kind = text_str(get(d, "kind"));
+    if matches!(state, Value::Map(map) if map.contains_key("pilot")) {
+        mainnet_disposition_consistent(d, state, &ident, kind)?;
+    }
     let claimed = ident["amount"].as_str().unwrap_or("");
     let within = claimed.len() < 39 && claimed.parse::<i128>().is_ok_and(|n| n <= AMOUNT);
     need(["foreign", "quarantined"].contains(&kind) || within, || {
@@ -2526,6 +3084,92 @@ fn disposition_consistent(entry: &Value) -> Result<(), String> {
         *get(d, "credited_to") == Value::Null || kind == "suspense",
         || "credited_to is set only for a suspense entry".to_owned(),
     )
+}
+
+fn mainnet_disposition_consistent(
+    d: &Value,
+    state: &Value,
+    ident: &serde_json::Map<String, serde_json::Value>,
+    kind: &str,
+) -> Result<(), String> {
+    let rail = text_str(get(d, "rail"));
+    need(
+        list(get(state, "rails"))
+            .iter()
+            .any(|r| text_str(get(r, "rail")) == rail)
+            && ident["network"].as_str() == Some(network_of(rail)),
+        || "disposition: rail does not match identity network".to_owned(),
+    )?;
+    let origin = get(d, "origin");
+    let verdict = get(d, "inventory_origin");
+    let inventory = *verdict == Value::Bool(true);
+    need(
+        (*origin == Value::Null) == (*verdict == Value::Null),
+        || "disposition: origin verdict must accompany origin".to_owned(),
+    )?;
+    if *origin != Value::Null {
+        need(["credited", "suspense"].contains(&kind), || {
+            "disposition: origin only for credit or suspense".to_owned()
+        })?;
+        need(
+            network_of(rail) == "bitcoin"
+                || (list(origin).len() == 1 && list(origin)[0] != Value::Null),
+            || "disposition: Ethereum origin must be one address".to_owned(),
+        )?;
+        need(!list(origin).contains(&Value::Null) || !inventory, || {
+            "disposition: null origin cannot be inventory".to_owned()
+        })?;
+    }
+    if ["credited", "suspense"].contains(&kind) {
+        need(*origin != Value::Null, || {
+            "disposition: credit or suspense missing origin".to_owned()
+        })?;
+    }
+    let reason = get(d, "reason");
+    if kind == "credited" {
+        need(*reason == Value::Null && inventory, || {
+            "disposition: credited requires inventory origin and no reason".to_owned()
+        })?;
+    } else if kind == "suspense" {
+        let r = text_str(reason);
+        need(
+            [
+                "below_minimum",
+                "over_limit",
+                "unknown_origin",
+                "rail_stopped",
+                "unassigned_address",
+                "wrong_asset",
+            ]
+            .contains(&r),
+            || "disposition: suspense reason".to_owned(),
+        )?;
+        if ["over_limit", "rail_stopped"].contains(&r) {
+            need(inventory, || {
+                "disposition: over-limit or rail-stopped requires inventory origin".to_owned()
+            })?;
+        }
+        if r == "unknown_origin" {
+            need(!inventory, || {
+                "disposition: unknown origin cannot be inventory".to_owned()
+            })?;
+        }
+        need(
+            *get(d, "credited_to") == Value::Null
+                || (["over_limit", "rail_stopped"].contains(&r) && inventory),
+            || "disposition: suspense origin is not creditable".to_owned(),
+        )?;
+    } else if kind == "quarantined" {
+        need(
+            ["over_ceiling", "over_flow"].contains(&text_str(reason)),
+            || "disposition: quarantine reason".to_owned(),
+        )?;
+    } else {
+        need(*reason == Value::Null, || {
+            "disposition: reason only for suspense or quarantine".to_owned()
+        })?;
+    }
+    Ok(())
 }
 
 fn total(entries: &Value, asset: &str) -> i128 {
@@ -2625,6 +3269,13 @@ fn outflow(c: &Value, a: &str) -> BigInt {
                 total.push(number(get(e, "network_fee")));
             }
         }
+        if fee_coin(r) == a && matches!(w, Value::Map(map) if map.contains_key("resolutions")) {
+            for e in list(get(w, "resolutions")) {
+                if text_str(get(e, "outcome")) == "not_paid" && *get(e, "ended_at") == Value::Null {
+                    total.push(number(get(e, "network_fee")));
+                }
+            }
+        }
     }
     sum(total)
 }
@@ -2721,6 +3372,19 @@ fn limits_consistent(state: &Value) -> Result<(), String> {
                     },
                 )?;
             }
+            if matches!(state, Value::Map(map) if map.contains_key("pilot")) {
+                let cap = if asset_id == "BTC" {
+                    50_000
+                } else {
+                    50_000_000
+                };
+                need(
+                    [day, exchange_day, net]
+                        .iter()
+                        .all(|v| **v != Value::Null && number(v) <= cap),
+                    || format!("limits: {asset_id} pilot caps"),
+                )?;
+            }
         } else {
             need(*day == Value::Null, || {
                 format!("limits: {asset_id} is a gas asset with a day")
@@ -2730,6 +3394,10 @@ fn limits_consistent(state: &Value) -> Result<(), String> {
             })?;
         }
     }
+    exchange_daily_consistent(state)
+}
+
+fn exchange_daily_consistent(state: &Value) -> Result<(), String> {
     let c = get(state, "custody");
     let daily = list(get(c, "daily"));
     let kept: BTreeMap<&str, &Value> = list(get(c, "exchange_daily"))
