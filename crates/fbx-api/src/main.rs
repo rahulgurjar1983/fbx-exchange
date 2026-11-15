@@ -84,6 +84,7 @@
 //! journals a key's creation first (spec 1b, section 1).
 
 mod internal_tls;
+mod listeners;
 
 use std::net::SocketAddr;
 use std::process::ExitCode;
