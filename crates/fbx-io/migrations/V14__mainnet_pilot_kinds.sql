@@ -64,6 +64,18 @@ BEGIN
         pv := decode(j->>'prev', 'hex');
         f := j->>'fmt';
         h := sha256(convert_to(line, 'UTF8'));
+        IF k = 'format_upgrade' OR (k = 'launch' AND f = '2') THEN
+            IF jsonb_typeof(b->'rails') IS DISTINCT FROM 'array' THEN
+                RAISE EXCEPTION 'chain break at %: a format-2 launch or an upgrade needs rails as an array of rail objects', s
+                    USING ERRCODE = 'FB003';
+            END IF;
+            IF EXISTS (SELECT 1 FROM jsonb_array_elements(b->'rails') AS r
+                       WHERE jsonb_typeof(r) IS DISTINCT FROM 'object'
+                          OR jsonb_typeof(r->'rail') IS DISTINCT FROM 'string') THEN
+                RAISE EXCEPTION 'chain break at %: a format-2 launch or an upgrade needs rails as an array of rail objects', s
+                    USING ERRCODE = 'FB003';
+            END IF;
+        END IF;
         IF k IN ('launch', 'format_upgrade') AND jsonb_typeof(b->'rails') = 'array' THEN
             IF EXISTS (SELECT 1 FROM jsonb_array_elements(b->'rails') AS r
                        WHERE r->>'rail' IN ('BTC/bitcoin', 'ETH/ethereum', 'USDT/ethereum')) THEN
