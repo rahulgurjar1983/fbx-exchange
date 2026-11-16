@@ -130,6 +130,16 @@ fn fenced_calls() -> Vec<Case> {
             parses::<Broadcast>,
         ),
         (
+            "broadcast refused",
+            with_lease(json!({"id":1,"attempt":1,"result":"refused","reason":"mempool full"})),
+            parses::<Broadcast>,
+        ),
+        (
+            "broadcast refused without a reason",
+            with_lease(json!({"id":1,"attempt":1,"result":"refused","reason":null})),
+            parses::<Broadcast>,
+        ),
+        (
             "sent",
             with_lease(json!({"id":1,"attempt":1,"txid":TXID})),
             parses::<Sent>,
@@ -308,8 +318,13 @@ fn invalid() -> Vec<InvalidCase> {
         ("identity network upper", parses::<Credit>, with_lease(json!({"rail":RAIL,"identity":identity().tap("network", json!("Bitcoin-Regtest")),"block":block()}))),
         ("identity to not an address", parses::<Credit>, with_lease(json!({"rail":RAIL,"identity":identity().tap("to", json!("x")),"block":block()}))),
         ("block height negative", parses::<Credit>, with_lease(json!({"rail":RAIL,"identity":identity(),"block":json!({"hash":HASH,"height":-1})}))),
+        ("block height above 2^53 - 1", parses::<Credit>, with_lease(json!({"rail":RAIL,"identity":identity(),"block":json!({"hash":HASH,"height":9_007_199_254_740_992_u64})}))),
+        ("identity k above 2^53 - 1", parses::<Credit>, with_lease(json!({"rail":RAIL,"identity":identity().tap("k", json!(9_007_199_254_740_992_u64)),"block":block()}))),
         ("block extra", parses::<Credit>, with_lease(json!({"rail":RAIL,"identity":identity(),"block":json!({"hash":HASH,"height":1,"extra":1})}))),
         ("occurrence zero", parses::<Removed>, with_lease(json!({"identity":identity(),"occurrence":0}))),
+        ("occurrence above 2^53 - 1", parses::<Removed>, with_lease(json!({"identity":identity(),"occurrence":9_007_199_254_740_992_u64}))),
+        ("pending attempt id above 2^53 - 1", parses::<Pending>, with_lease(json!({"rail":RAIL,"deposits":[],"attempts":[{"id":9_007_199_254_740_992_u64,"attempt":1,"confirmations":0}]}))),
+        ("pending attempt above 2^53 - 1", parses::<Pending>, with_lease(json!({"rail":RAIL,"deposits":[],"attempts":[{"id":1,"attempt":9_007_199_254_740_992_u64,"confirmations":0}]}))),
         ("pending deposits above bound", parses::<Pending>, with_lease(json!({"rail":RAIL,"deposits":vec![json!({"identity":identity(),"confirmations":1});1001],"attempts":[]}))),
         ("pending confirmations fractional", parses::<Pending>, with_lease(json!({"rail":RAIL,"deposits":[{"identity":identity(),"confirmations":1.5}],"attempts":[]}))),
         ("prepared tx odd", parses::<Prepared>, with_lease(json!({"id":1,"attempt":1,"kind":"send","tx":"0","txid":TXID,"network_fee":"1","change":null,"expiry":null}))),
@@ -321,6 +336,8 @@ fn invalid() -> Vec<InvalidCase> {
         ("broadcast result unknown", parses::<Broadcast>, with_lease(json!({"id":1,"attempt":1,"result":"maybe","reason":null}))),
         ("broadcast reason not text", parses::<Broadcast>, with_lease(json!({"id":1,"attempt":1,"result":"refused","reason":1}))),
         ("broadcast reason control", parses::<Broadcast>, with_lease(json!({"id":1,"attempt":1,"result":"refused","reason":"a\u{0}b"}))),
+        ("broadcast reason with a broadcast result", parses::<Broadcast>, with_lease(json!({"id":1,"attempt":1,"result":"broadcast","reason":"mempool full"}))),
+        ("broadcast reason with an unknown result", parses::<Broadcast>, with_lease(json!({"id":1,"attempt":1,"result":"unknown","reason":"mempool full"}))),
         ("sent txid short", parses::<Sent>, with_lease(json!({"id":1,"attempt":1,"txid":"00"}))),
         ("completed block missing height", parses::<Completed>, with_lease(json!({"id":1,"attempt":1,"txid":TXID,"block":json!({"hash":HASH}),"network_fee":"1"}))),
         ("reopened attempt zero", parses::<Reopened>, with_lease(json!({"id":1,"attempt":0,"occurrence":1}))),
@@ -337,6 +354,10 @@ fn invalid() -> Vec<InvalidCase> {
         ("reconcile heights rail unknown", parses::<Reconcile>, reconcile().tap("heights", json!([{"block":block(),"rail":"DOGE/mainnet"}]))),
         ("reconcile final out attempt zero", parses::<Reconcile>, reconcile().tap("final_unjournaled_out", json!([{"amount":"1","attempt":0,"id":1}]))),
         ("reconcile foreign amount leading zero", parses::<Reconcile>, reconcile().tap("foreign", json!([identity().tap("amount", json!("01"))]))),
+        ("reconcile heights unrising", parses::<Reconcile>, reconcile().tap("heights", json!([{"block":block(),"rail":"USDT/tron-nile"},{"block":block(),"rail":"BTC/bitcoin-regtest"}]))),
+        ("reconcile final in unrising", parses::<Reconcile>, reconcile().tap("final_unjournaled_in", json!([identity().tap("amount", json!("2")),identity()]))),
+        ("reconcile final out unrising", parses::<Reconcile>, reconcile().tap("final_unjournaled_out", json!([{"amount":"1","attempt":1,"id":2},{"amount":"1","attempt":1,"id":1}]))),
+        ("reconcile foreign unrising", parses::<Reconcile>, reconcile().tap("foreign", json!([identity().tap("amount", json!("2")),identity()]))),
         ("house_address rail unknown", parses::<HouseAddress>, json!({"rail":"DOGE/mainnet","address":ADDRESS})),
         ("suspense_credit operator short", parses::<SuspenseCredit>, json!({"identity":identity(),"occurrence":1,"account":ACCOUNT,"operator":"11","evidence":"suspense"})),
         ("suspense_credit evidence empty", parses::<SuspenseCredit>, json!({"identity":identity(),"occurrence":1,"account":ACCOUNT,"operator":OPERATOR_1,"evidence":""})),
@@ -355,6 +376,8 @@ fn invalid() -> Vec<InvalidCase> {
         ("verified_run seq zero", parses::<VerifiedRunSubmission>, verified_run().tap("seq", json!(0))),
         ("verified_run seq negative", parses::<VerifiedRunSubmission>, verified_run().tap("seq", json!(-1))),
         ("verified_run seq fractional", parses::<VerifiedRunSubmission>, verified_run().tap("seq", json!(1.5))),
+        ("verified_run seq above 2^53 - 1", parses::<VerifiedRunSubmission>, verified_run().tap("seq", json!(9_007_199_254_740_992_u64))),
+        ("reconcile cut seq above 2^53 - 1", parses::<Reconcile>, reconcile().tap("cut", json!({"gen":GEN,"seq":9_007_199_254_740_992_u64}))),
         ("verified_run generation uppercase", parses::<VerifiedRunSubmission>, verified_run().tap("generation", json!("0000000000000000000000000000000A"))),
         ("verified_run generation short", parses::<VerifiedRunSubmission>, verified_run().tap("generation", json!("01"))),
         ("verified_run hash uppercase", parses::<VerifiedRunSubmission>, verified_run().tap("hash", json!("000000000000000000000000000000000000000000000000000000000000000A"))),
@@ -425,6 +448,41 @@ fn unknown_missing_and_invalid_fields_are_malformed() {
     for (name, parse, invalid) in invalid() {
         assert!(!parse(invalid), "{name}: an invalid value is accepted");
     }
+}
+
+#[test]
+fn record_numbers_at_two_to_the_fifty_three_minus_one_parse() {
+    let max = 9_007_199_254_740_991_u64;
+    assert!(
+        parses::<Credit>(with_lease(
+            json!({"rail":RAIL,"identity":identity(),"block":json!({"hash":HASH,"height":max})})
+        )),
+        "a block height of 2^53 - 1"
+    );
+    assert!(
+        parses::<Credit>(with_lease(
+            json!({"rail":RAIL,"identity":identity().tap("k", json!(max)),"block":block()})
+        )),
+        "an identity k of 2^53 - 1"
+    );
+    assert!(
+        parses::<Removed>(with_lease(json!({"identity":identity(),"occurrence":max}))),
+        "an occurrence of 2^53 - 1"
+    );
+    assert!(
+        parses::<Pending>(with_lease(
+            json!({"rail":RAIL,"deposits":[],"attempts":[{"id":max,"attempt":max,"confirmations":0}]})
+        )),
+        "an attempt id and attempt of 2^53 - 1"
+    );
+    assert!(
+        parses::<Reconcile>(reconcile().tap("cut", json!({"gen":GEN,"seq":max}))),
+        "a cut seq of 2^53 - 1"
+    );
+    assert!(
+        parses::<VerifiedRunSubmission>(verified_run().tap("seq", json!(max))),
+        "a verified run seq of 2^53 - 1"
+    );
 }
 
 #[test]

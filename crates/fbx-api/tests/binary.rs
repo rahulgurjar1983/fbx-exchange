@@ -894,6 +894,24 @@ async fn a_chronyc_that_cannot_run_is_refused_at_start() {
 }
 
 #[tokio::test]
+async fn an_internal_role_configured_in_part_is_refused_at_start() {
+    for (name, value) in [
+        ("FBX_CUSTODY_LISTEN", free_port().to_string()),
+        ("FBX_CUSTODY_CA", "/nonexistent/custody-ca.pem".to_owned()),
+        ("FBX_CUSTODY_LEAF_KEYS", "00".repeat(32)),
+    ] {
+        let mut x = exchange_with(SYNCED, &[(name, value.as_str())]).await;
+        let stderr = x.exit().await;
+        assert!(
+            stderr.contains(
+                "FBX_CUSTODY_LISTEN, FBX_CUSTODY_CA and FBX_CUSTODY_LEAF_KEYS must be set together"
+            ),
+            "{name}: {stderr}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn the_environment_must_be_named_and_production_has_no_faucet() {
     for (removed, value) in [(true, ""), (false, "staging")] {
         let mut x = if removed {
@@ -2669,17 +2687,21 @@ async fn the_custody_listener_answers_lease_and_verified_run_over_mutual_tls() {
         .push(rcgen::KeyUsagePurpose::KeyCertSign);
     let ca = ca_params.self_signed(&ca_key).expect("a ca");
     let issuer = rcgen::Issuer::new(ca_params, ca_key);
-    let leaf = |issuer: &rcgen::Issuer<'_, rcgen::KeyPair>| {
-        let key = rcgen::KeyPair::generate().expect("a leaf key");
-        let mut params =
-            rcgen::CertificateParams::new(vec!["localhost".to_owned()]).expect("leaf params");
-        params
-            .extended_key_usages
-            .push(rcgen::ExtendedKeyUsagePurpose::ClientAuth);
-        (params.signed_by(&key, issuer).expect("a leaf"), key)
-    };
-    let (client_cert, client_key) = leaf(&issuer);
-    let (other_cert, other_key) = leaf(&issuer);
+    let (client_cert, client_key) =
+        leaf_with_eku(&issuer, rcgen::ExtendedKeyUsagePurpose::ClientAuth, None);
+    let (other_cert, other_key) =
+        leaf_with_eku(&issuer, rcgen::ExtendedKeyUsagePurpose::ClientAuth, None);
+    let expired = (
+        time::OffsetDateTime::now_utc() - time::Duration::days(2),
+        time::OffsetDateTime::now_utc() - time::Duration::days(1),
+    );
+    let (expired_cert, expired_key) = leaf_with_eku(
+        &issuer,
+        rcgen::ExtendedKeyUsagePurpose::ClientAuth,
+        Some(expired),
+    );
+    let (wrong_eku_cert, wrong_eku_key) =
+        leaf_with_eku(&issuer, rcgen::ExtendedKeyUsagePurpose::ServerAuth, None);
     let server =
         rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).expect("a server cert");
     let ca_path = owner_file(dir.path(), "custody-ca.pem", &ca.pem());
@@ -2689,7 +2711,12 @@ async fn the_custody_listener_answers_lease_and_verified_run_over_mutual_tls() {
         "internal-key.pem",
         &server.signing_key.serialize_pem(),
     );
-    let allowed = hex::encode(Sha256::digest(client_key.subject_public_key_info()));
+    let allowed = format!(
+        "{},{},{}",
+        hex::encode(Sha256::digest(client_key.subject_public_key_info())),
+        hex::encode(Sha256::digest(expired_key.subject_public_key_info())),
+        hex::encode(Sha256::digest(wrong_eku_key.subject_public_key_info())),
+    );
     let custody = free_port();
     let settings = [
         ("FBX_CUSTODY_LISTEN".to_owned(), custody.to_string()),
@@ -2710,35 +2737,12 @@ async fn the_custody_listener_answers_lease_and_verified_run_over_mutual_tls() {
         .collect();
     let mut x = exchange_with(SYNCED, &overrides).await;
     x.serving().await;
-    let root = reqwest::Certificate::from_pem(server.cert.pem().as_bytes()).expect("a root");
-    let identity = reqwest::Identity::from_pem(
-        format!("{}{}", client_cert.pem(), client_key.serialize_pem()).as_bytes(),
-    )
-    .expect("an identity");
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .add_root_certificate(root)
-        .identity(identity)
-        .build()
-        .expect("a client");
-    let response = client
-        .post(format!(
-            "https://localhost:{}/internal/v1/lease",
-            custody.port()
-        ))
-        .header("content-type", "application/json")
-        .body(r#"{"holder":"00000000000000000000000000000001"}"#)
-        .send()
-        .await
-        .expect("a lease over mutual tls");
-    assert_eq!(response.status(), 200);
-    let lease: serde_json::Value =
-        serde_json::from_str(&response.text().await.expect("a lease answer"))
-            .expect("a lease answer");
-    assert_eq!(
-        lease["lease_ms"],
-        serde_json::json!(fbx_budget::CUSTODY_LEASE.as_millis())
+    let client = mutual_tls_client(
+        &server.cert.pem(),
+        &client_cert.pem(),
+        &client_key.serialize_pem(),
     );
+    lease_over(&client, custody.port()).await;
     let url = format!(
         "https://localhost:{}/internal/v1/verified_run",
         custody.port()
@@ -2749,6 +2753,20 @@ async fn the_custody_listener_answers_lease_and_verified_run_over_mutual_tls() {
         &server.cert.pem(),
         &other_cert.pem(),
         &other_key.serialize_pem(),
+        &url,
+    )
+    .await;
+    clients_failing_webpki_checks_are_refused(
+        &server.cert.pem(),
+        &expired_cert.pem(),
+        &expired_key.serialize_pem(),
+        &url,
+    )
+    .await;
+    clients_failing_webpki_checks_are_refused(
+        &server.cert.pem(),
+        &wrong_eku_cert.pem(),
+        &wrong_eku_key.serialize_pem(),
         &url,
     )
     .await;
@@ -2831,6 +2849,62 @@ async fn clients_off_the_allowlist_are_refused(
     assert!(
         unlisted.get(url).send().await.is_err(),
         "a leaf outside the allowlist is refused"
+    );
+}
+
+async fn clients_failing_webpki_checks_are_refused(
+    server_pem: &str,
+    cert_pem: &str,
+    key_pem: &str,
+    url: &str,
+) {
+    let identity = reqwest::Identity::from_pem(format!("{cert_pem}{key_pem}").as_bytes())
+        .expect("an identity");
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .add_root_certificate(
+            reqwest::Certificate::from_pem(server_pem.as_bytes()).expect("a root"),
+        )
+        .identity(identity)
+        .build()
+        .expect("a client");
+    assert!(
+        client.get(url).send().await.is_err(),
+        "an allowlisted leaf that fails the webpki checks is refused"
+    );
+}
+
+fn leaf_with_eku(
+    issuer: &rcgen::Issuer<'_, rcgen::KeyPair>,
+    eku: rcgen::ExtendedKeyUsagePurpose,
+    bounds: Option<(time::OffsetDateTime, time::OffsetDateTime)>,
+) -> (rcgen::Certificate, rcgen::KeyPair) {
+    let key = rcgen::KeyPair::generate().expect("a leaf key");
+    let mut params =
+        rcgen::CertificateParams::new(vec!["localhost".to_owned()]).expect("leaf params");
+    params.extended_key_usages.push(eku);
+    if let Some((not_before, not_after)) = bounds {
+        params.not_before = not_before;
+        params.not_after = not_after;
+    }
+    (params.signed_by(&key, issuer).expect("a leaf"), key)
+}
+
+async fn lease_over(client: &reqwest::Client, port: u16) {
+    let response = client
+        .post(format!("https://localhost:{port}/internal/v1/lease"))
+        .header("content-type", "application/json")
+        .body(r#"{"holder":"00000000000000000000000000000001"}"#)
+        .send()
+        .await
+        .expect("a lease over mutual tls");
+    assert_eq!(response.status(), 200);
+    let lease: serde_json::Value =
+        serde_json::from_str(&response.text().await.expect("a lease answer"))
+            .expect("a lease answer");
+    assert_eq!(
+        lease["lease_ms"],
+        serde_json::json!(fbx_budget::CUSTODY_LEASE.as_millis())
     );
 }
 
@@ -2921,6 +2995,7 @@ async fn listeners_serve_only_their_own_routes(
     custody_client: &reqwest::Client,
     operator_port: u16,
     custody_port: u16,
+    public: SocketAddr,
     house: &str,
 ) {
     let response = operator_client
@@ -2945,6 +3020,22 @@ async fn listeners_serve_only_their_own_routes(
         404,
         "the custody listener serves only custody routes"
     );
+    let public_client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("a client");
+    for path in ["/internal/v1/lease", "/operator/v1/house_address"] {
+        let response = public_client
+            .get(format!("http://{public}{path}"))
+            .send()
+            .await
+            .expect("the public listener answers");
+        assert_eq!(
+            response.status().as_u16(),
+            404,
+            "the public listener serves no role route: {path}"
+        );
+    }
 }
 
 async fn cross_role_credentials_are_refused(
@@ -3078,6 +3169,7 @@ async fn custody_credentials_cannot_reach_operator_writes() {
         &custody_client,
         operator.port(),
         custody.port(),
+        x.addr,
         &house,
     )
     .await;

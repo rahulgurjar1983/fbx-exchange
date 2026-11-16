@@ -207,28 +207,6 @@ mod tests {
                 );
             }
         }
-        let routers = [
-            fbx_api::internal::custody(()),
-            fbx_api::internal::operator(()),
-            fbx_api::internal::verifier(()),
-        ];
-        for (index, router) in routers.into_iter().enumerate() {
-            for path in [
-                "/v1/markets",
-                "/internal/v1/lease",
-                "/operator/v1/house_address",
-                "/internal/v1/verified_run",
-                "/operator/v1/lease",
-                "/v1/verified_run",
-            ] {
-                let response = router
-                    .clone()
-                    .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
-                    .await
-                    .unwrap();
-                assert_eq!(response.status(), StatusCode::NOT_FOUND, "{index}: {path}");
-            }
-        }
     }
 
     async fn wrong_clients_fail(
@@ -352,6 +330,43 @@ mod tests {
         let bound = bind(vec![("public", address(), None)]).await.unwrap();
         assert_eq!(bound.len(), 1);
         assert_eq!(bound[0].name, "public");
+        let public = bound[0].socket.local_addr().unwrap();
+        let marked = |path| {
+            Router::new().route(
+                path,
+                axum::routing::get(|| async { StatusCode::NO_CONTENT }),
+            )
+        };
+        let routers = routers(
+            marked("/v1/markets"),
+            std::iter::empty(),
+            &marked("/internal/v1/lease"),
+            &marked("/operator/v1/house_address"),
+            &marked("/internal/v1/verified_run"),
+        )
+        .unwrap();
+        assert_eq!(routers.len(), 1);
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(serve(bound, routers, async {
+            let _ = stopped.await;
+            Ok(())
+        }));
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for (path, expected) in [
+            ("/v1/markets", StatusCode::NO_CONTENT),
+            ("/internal/v1/lease", StatusCode::NOT_FOUND),
+            ("/operator/v1/house_address", StatusCode::NOT_FOUND),
+            ("/internal/v1/verified_run", StatusCode::NOT_FOUND),
+        ] {
+            let response = client
+                .get(format!("http://{public}{path}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected, "{path}");
+        }
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
     }
 
     #[tokio::test]

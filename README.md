@@ -357,6 +357,7 @@ graph LR
   c0 --> c3
   c0 --> c4
   c0 --> c5
+  c0 -.->|tests| c0
   c0 -.->|tests| c3
   c0 -.->|tests| c6
   c3 --> c1

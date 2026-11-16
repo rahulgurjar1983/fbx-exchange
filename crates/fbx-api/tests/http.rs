@@ -6347,6 +6347,19 @@ async fn recovered_deposit_address_stays_pending_until_new_generation_is_verifie
                 bucket: "backup".to_owned(),
                 checkpoint: Checkpoint::new(
                     fbx_journal::Position::new(generation, parent.position.seq()),
+                    fbx_journal::RecordHash::ZERO
+                ),
+                verified_at: clock.now(),
+            })
+            .await
+            .expect("submission")
+    );
+    assert!(
+        s.app
+            .verified_run(fbx_api::BackupPosition {
+                bucket: "backup".to_owned(),
+                checkpoint: Checkpoint::new(
+                    fbx_journal::Position::new(generation, parent.position.seq()),
                     parent.hash
                 ),
                 verified_at: clock.now(),
@@ -7867,6 +7880,44 @@ async fn a_fenced_writer_neither_grants_nor_renews() {
     assert_eq!(
         row.get::<_, String>(1).replace('-', ""),
         format!("{:032x}", 1)
+    );
+}
+
+#[tokio::test]
+async fn a_lease_is_refused_during_a_records_outage() {
+    let p = parts().await;
+    let writer = custody_address_writer(&p).await;
+    p.cut.cut();
+    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+    let s = Box::pin(serve_writer(p, Arc::clone(&clock), config(), writer)).await;
+    let (holder, token) = leased_holder(&s).await;
+    clock.advance(fbx_budget::CUSTODY_LEASE + Duration::from_micros(1));
+    let other = "00000000000000000000000000000002";
+    let (status, refused) = post_json(
+        fbx_api::internal::custody_api(s.app.service_handle()),
+        "/internal/v1/lease",
+        json!({"holder": other}),
+    )
+    .await;
+    assert_eq!(
+        (status, refused["code"].as_str()),
+        (503, Some("unavailable")),
+        "{refused}"
+    );
+    let row = connect(&s.parts.journal_admin)
+        .await
+        .query_one("SELECT token, holder::text FROM custody_lease", &[])
+        .await
+        .expect("row");
+    assert_eq!(
+        row.get::<_, i64>(0),
+        token,
+        "an outage grants or renews nothing"
+    );
+    assert_eq!(
+        row.get::<_, String>(1).replace('-', ""),
+        holder,
+        "an outage leaves the holder"
     );
 }
 
@@ -9421,6 +9472,86 @@ async fn a_refused_checkpoint_preserves_the_holder_and_recovery_drops_it() {
     drop(standby_parts);
 }
 
+#[tokio::test]
+async fn a_survivor_checkpoint_naming_the_active_generation_is_accepted_after_recovery() {
+    let p = parts().await;
+    let mut writer = custody_address_writer(&p).await;
+    let records = custody_address_records(&mut writer).await;
+    let survivor = records.first().expect("a record").clone();
+    let last = records.last().expect("a record").clone();
+    assert!(
+        survivor.position.seq() < last.position.seq(),
+        "the fixture holds two records"
+    );
+    let parent = writer.acknowledged().expect("acknowledged");
+    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+    let s = Box::pin(serve_writer_with(
+        p,
+        Arc::clone(&clock),
+        config(),
+        writer,
+        BackupSource::Verifier("backup".to_owned()),
+    ))
+    .await;
+    tokio::time::sleep(fbx_budget::TICK * 2).await;
+    let verifier = || verifier_router(&s);
+    let (status, cache, missing) = public_backup_position(&s).await;
+    assert_eq!(
+        (status, cache.as_deref(), missing["code"].as_str()),
+        (503, Some("no-store"), Some("backup")),
+        "no verified position is no-store and closed: {missing}"
+    );
+    let mut standby_parts = parts().await;
+    standby_parts.lease = Duration::from_secs(30);
+    let standby = custody_address_writer(&standby_parts).await;
+    s.app
+        .replace_writer_for_test(standby)
+        .await
+        .expect("release the old writer");
+    let (replacement, checkpoint) = recover_waiting_journal(&s, parent, true).await;
+    assert_ne!(
+        checkpoint.position.generation(),
+        survivor.position.generation(),
+        "the survivor keeps the old generation"
+    );
+    s.app
+        .replace_writer_for_test(replacement)
+        .await
+        .expect("install the recovered writer");
+    let recovered_generation = generation_text(checkpoint.position.generation());
+    let survivor_hash = survivor.hash().expect("hash").to_string();
+    let (status, answer) = post_json(
+        verifier(),
+        "/internal/v1/verified_run",
+        json!({
+            "bucket": "backup",
+            "generation": recovered_generation,
+            "seq": survivor.position.seq(),
+            "hash": survivor_hash,
+            "verified_at": time_text(clock.now()),
+        }),
+    )
+    .await;
+    assert_eq!(
+        status, 200,
+        "a survivor's checkpoint names the active generation: {answer}"
+    );
+    let (status, cache, published) = public_backup_position(&s).await;
+    assert_eq!(
+        (status, cache.as_deref()),
+        (200, Some("no-store")),
+        "the published survivor position is served: {published}"
+    );
+    assert_eq!(published["generation"], recovered_generation, "{published}");
+    assert_eq!(
+        published["seq"],
+        json!(survivor.position.seq()),
+        "{published}"
+    );
+    assert_eq!(published["hash"], survivor_hash, "{published}");
+    drop(standby_parts);
+}
+
 async fn backup_position_follows_the_freshness_bound(
     s: &Server,
     clock: &Arc<ManualClock>,
@@ -9664,6 +9795,29 @@ async fn segment_page(s: &Server, query: &str) -> (u16, Value) {
     .await
 }
 
+async fn advance_segment_head(s: &Server, g2: &str, sample_seq: u64) -> Value {
+    let (holder, token) = leased_holder(s).await;
+    let written = plain_answer(
+        s,
+        "/internal/v1/cursor",
+        cursor_call(holder, token, "BTC/bitcoin-regtest", &watch_block(2, 1)),
+        true,
+    )
+    .await;
+    let advanced_seq = written["position"]["seq"].as_u64().expect("a sequence");
+    assert_eq!(
+        advanced_seq,
+        sample_seq.checked_add(1).expect("a sequence"),
+        "the cursor follows the startup sample: {written}"
+    );
+    let (advanced_generation, advanced_hash) = journal_record_text(s, advanced_seq).await;
+    assert_eq!(
+        advanced_generation, g2,
+        "the new segment is the active generation's"
+    );
+    json!({"seq": advanced_seq, "hash": advanced_hash})
+}
+
 async fn journal_record_text(s: &Server, seq: u64) -> (String, String) {
     let seq = i64::try_from(seq).expect("a sequence");
     let row = connect(&s.parts.journal_admin)
@@ -9683,7 +9837,7 @@ async fn journal_record_text(s: &Server, seq: u64) -> (String, String) {
 }
 
 #[tokio::test]
-async fn segment_pages_keep_the_first_head_and_include_inherited_segments() {
+async fn segment_pages_report_the_latest_defined_head_and_include_inherited_segments() {
     let (s, segmented) = Box::pin(segmented_server()).await;
     wait_for_startup_archive(&s).await;
     let g1 = segmented.generation(1);
@@ -9711,12 +9865,13 @@ async fn segment_pages_keep_the_first_head_and_include_inherited_segments() {
         "the first page holds the first generation's segments: {first}"
     );
     assert_eq!(first["next"], json!(5), "{first}");
+    let advanced = advance_segment_head(&s, &g2, sample_seq).await;
     let (status, second) =
         segment_page(&s, &format!("?generation={g2}&after=5&through=9&limit=1")).await;
     assert_eq!(status, 200, "{second}");
     assert_eq!(
-        second["head"], head,
-        "the walk keeps its first head: {second}"
+        second["head"], advanced,
+        "a page reports the latest defined segment end: {second}"
     );
     assert_eq!(
         second["segments"],
@@ -9727,8 +9882,8 @@ async fn segment_pages_keep_the_first_head_and_include_inherited_segments() {
     let (status, third) = segment_page(&s, &format!("?generation={g2}&after=6&through=9")).await;
     assert_eq!(status, 200, "{third}");
     assert_eq!(
-        third["head"], head,
-        "the walk keeps its first head: {third}"
+        third["head"], advanced,
+        "a page reports the latest defined segment end: {third}"
     );
     assert_eq!(
         third["segments"],
@@ -9747,20 +9902,24 @@ async fn segment_pages_keep_the_first_head_and_include_inherited_segments() {
     .await;
     assert_eq!(status, 200, "{fourth}");
     assert_eq!(
-        fourth["head"], head,
-        "the walk keeps its first head: {fourth}"
+        fourth["head"], advanced,
+        "a page reports the latest defined segment end: {fourth}"
     );
     assert_eq!(
         fourth["segments"],
         json!([{"generation": sample_generation, "first_seq": sample_seq, "last_seq": sample_seq, "end_hash": sample_hash}]),
         "{fourth}"
     );
-    assert_eq!(fourth["next"], Value::Null, "{fourth}");
+    assert_eq!(
+        fourth["next"],
+        json!(sample_seq),
+        "a page pinned at an older through still names its cursor: {fourth}"
+    );
     let (status, all) = segment_page(&s, "").await;
     assert_eq!(status, 200, "{all}");
     assert_eq!(
         all["segments"].as_array().map(Vec::len),
-        Some(5),
+        Some(6),
         "the default limit serves every segment: {all}"
     );
     assert_eq!(all["next"], Value::Null, "{all}");
@@ -9770,7 +9929,7 @@ async fn segment_pages_keep_the_first_head_and_include_inherited_segments() {
     )
     .await;
     assert_eq!(status, 200, "{after_head}");
-    assert_eq!(after_head["head"], head, "{after_head}");
+    assert_eq!(after_head["head"], advanced, "{after_head}");
     assert_eq!(after_head["segments"], json!([]), "{after_head}");
     assert_eq!(after_head["next"], Value::Null, "{after_head}");
 }
@@ -10864,6 +11023,506 @@ async fn pending_display_excludes_live_dispositions_and_includes_removed_again()
     );
     assert_eq!(page["deposits"][0]["state"], "credited", "{page}");
     assert_eq!(page["deposits"][0]["block"]["height"], 401, "{page}");
+}
+
+async fn served_extra_rail_pending_writer() -> Server {
+    let p = parts().await;
+    let mut writer = custody_writer_with_extra_rails(&p, true).await;
+    writer
+        .request_address(A, "USDT/ethereum-anvil")
+        .expect("ask");
+    writer
+        .address(
+            A,
+            "USDT/ethereum-anvil",
+            "0xdepositaddressforaccountaaaaaaaaaaaaaaaa".to_owned(),
+            now_micros(),
+        )
+        .await
+        .expect("address");
+    archive_all(&mut writer).await;
+    let s = Box::pin(serve_writer(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        config(),
+        writer,
+    ))
+    .await;
+    tokio::time::sleep(fbx_budget::TICK * 2).await;
+    s
+}
+
+#[tokio::test]
+async fn pending_binds_the_address_on_the_rails_network_and_excludes_any_live_disposition() {
+    let s = served_extra_rail_pending_writer().await;
+    let key = s.key(A, Scope::Read, &[]).await;
+    let (holder, token) = leased_holder(&s).await;
+    let report_rail = "ETH/ethereum-anvil";
+    let spent_rail = "USDT/ethereum-anvil";
+    let bound = "0xdepositaddressforaccountaaaaaaaaaaaaaaaa";
+    let mut identity = transfer_identity(bound, 1_000_000_000_000_000_000, 81, None);
+    identity["network"] = json!("ethereum-anvil");
+    let entry = json!({
+        "asset": "ETH",
+        "network": "ethereum-anvil",
+        "txid": format!("{:02x}", 81).repeat(32),
+        "k": 0,
+        "amount": "1",
+        "confirmations": 0,
+    });
+    let report = json!([{"identity": identity.clone(), "confirmations": 0}]);
+    let (status, answer) = report_pending(&s, holder, token, report_rail, report, json!([])).await;
+    assert_eq!((status, &answer), (200, &json!({})), "{answer}");
+    let (status, page) = pending_page(&s, &key, "").await;
+    assert_eq!(status, 200, "{page}");
+    assert_eq!(
+        page["pending"],
+        json!([entry]),
+        "an address bound on the report rail's network is pending: {page}"
+    );
+    let (status, credited) =
+        credit_at(&s, holder, token, spent_rail, &identity, &block_at(500)).await;
+    assert_eq!(status, 200, "{credited}");
+    assert_eq!(credited["kind"], "suspense", "{credited}");
+    let (status, page) = pending_page(&s, &key, "").await;
+    assert_eq!(status, 200, "{page}");
+    assert_eq!(
+        page["pending"],
+        json!([]),
+        "a live disposition on another rail excludes the identity: {page}"
+    );
+}
+
+async fn served_custody_writer_with_lease(lease: Duration) -> Server {
+    let mut p = parts().await;
+    p.lease = lease;
+    let writer = custody_address_writer(&p).await;
+    let s = Box::pin(serve_writer(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        config(),
+        writer,
+    ))
+    .await;
+    tokio::time::sleep(fbx_budget::TICK * 2).await;
+    s
+}
+
+async fn fence_the_writer(s: &Server) {
+    connect(&s.parts.journal_admin)
+        .await
+        .execute("UPDATE lease SET epoch = epoch + 1 WHERE id = 1", &[])
+        .await
+        .expect("the writer is fenced");
+}
+
+fn holder_hex(holder: u128) -> String {
+    format!("{holder:032x}")
+}
+
+#[tokio::test]
+async fn pending_and_cut_refuse_a_row_that_names_another_holder() {
+    let s = served_pending_writer().await;
+    let key = s.key(A, Scope::Read, &[]).await;
+    let (holder, token) = leased_holder(&s).await;
+    let custody = || fbx_api::internal::custody_api(s.app.service_handle());
+    let rail = "BTC/bitcoin-regtest";
+    let bound = "bcrt1qdepositaddressforaccountaaaaaaaaaa";
+    let txid = |n: u8| format!("{n:02x}").repeat(32);
+    let first = json!([
+        {"identity": transfer_identity(bound, 10_000_000, 51, None), "confirmations": 0},
+    ]);
+    let (status, answer) = report_pending(&s, holder, token, rail, first, json!([])).await;
+    assert_eq!((status, &answer), (200, &json!({})), "{answer}");
+    let (status, pair) = post_json(
+        custody(),
+        "/internal/v1/cut",
+        cut_call(holder, token, "BTC"),
+    )
+    .await;
+    assert_eq!(status, 200, "{pair}");
+    let owed = owed_of(&pair);
+    let (status, cursor) = post_json(
+        custody(),
+        "/internal/v1/cursor",
+        cursor_call(holder, token, rail, &watch_block(2, 1)),
+    )
+    .await;
+    assert_eq!(status, 200, "{cursor}");
+    let head = journal_head(&s).await;
+    connect(&s.parts.journal_admin)
+        .await
+        .execute(
+            "UPDATE custody_lease SET holder = '00000000000000000000000000000002'::uuid",
+            &[],
+        )
+        .await
+        .expect("the row names another holder");
+    let replacement = json!([
+        {"identity": transfer_identity(bound, 20_000_000, 52, None), "confirmations": 1},
+    ]);
+    let (status, refused) = report_pending(&s, holder, token, rail, replacement, json!([])).await;
+    assert_eq!(
+        (status, refused["code"].as_str()),
+        (409, Some("lease")),
+        "{refused}"
+    );
+    let (status, page) = pending_page(&s, &key, "").await;
+    assert_eq!(status, 200, "{page}");
+    assert_eq!(
+        page["pending"],
+        json!([{"asset": "BTC", "network": "bitcoin-regtest", "txid": txid(51), "k": 0, "amount": "0.1", "confirmations": 0}]),
+        "a refused report replaces nothing: {page}"
+    );
+    let (status, refused) = post_json(
+        custody(),
+        "/internal/v1/cut",
+        cut_call(holder, token, "BTC"),
+    )
+    .await;
+    assert_eq!(
+        (status, refused["code"].as_str()),
+        (409, Some("lease")),
+        "{refused}"
+    );
+    assert_head(&s, head, "refusals write nothing").await;
+    connect(&s.parts.journal_admin)
+        .await
+        .execute(
+            &format!(
+                "UPDATE custody_lease SET holder = '{}'::uuid",
+                holder_hex(1)
+            ),
+            &[],
+        )
+        .await
+        .expect("the row names the holder again");
+    let (status, done) = post_json(
+        custody(),
+        "/internal/v1/reconcile",
+        reconcile_call(
+            holder,
+            token,
+            "BTC",
+            s.generation.as_str(),
+            cut_seq(&pair),
+            &owed.to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(
+        status, 200,
+        "a refused cut replaces no pair, so the first still reconciles: {done}"
+    );
+    assert_eq!(done["difference"], "0", "{done}");
+}
+
+#[tokio::test]
+async fn pending_refuses_a_fenced_writer() {
+    let s = served_custody_writer_with_lease(Duration::from_mins(1)).await;
+    let (holder, token) = leased_holder(&s).await;
+    fence_the_writer(&s).await;
+    let (status, refused) = report_pending(
+        &s,
+        holder,
+        token,
+        "BTC/bitcoin-regtest",
+        json!([]),
+        json!([]),
+    )
+    .await;
+    assert_eq!(
+        (status, refused["code"].as_str()),
+        (503, Some("unavailable")),
+        "{refused}"
+    );
+}
+
+#[tokio::test]
+async fn cut_refuses_a_fenced_writer() {
+    let s = served_custody_writer_with_lease(Duration::from_mins(1)).await;
+    let (holder, token) = leased_holder(&s).await;
+    fence_the_writer(&s).await;
+    let (status, refused) = post_json(
+        fbx_api::internal::custody_api(s.app.service_handle()),
+        "/internal/v1/cut",
+        cut_call(holder, token, "BTC"),
+    )
+    .await;
+    assert_eq!(
+        (status, refused["code"].as_str()),
+        (503, Some("unavailable")),
+        "{refused}"
+    );
+}
+
+#[tokio::test]
+async fn address_requests_answers_503_once_the_writer_stops() {
+    let s = served_custody_writer_with_lease(Duration::from_mins(1)).await;
+    let (holder, token) = leased_holder(&s).await;
+    fence_the_writer(&s).await;
+    let identity = transfer_identity("bcrt1qdepositaddressforaccountaaaaaaaaaa", 10_000, 71, None);
+    let (status, refused) = credit_at(
+        &s,
+        holder,
+        token,
+        "BTC/bitcoin-regtest",
+        &identity,
+        &block_at(1),
+    )
+    .await;
+    assert_eq!(
+        (status, refused["code"].as_str()),
+        (503, Some("unavailable")),
+        "{refused}"
+    );
+    let (status, answer) = get_json(
+        fbx_api::internal::custody_api(s.app.service_handle()),
+        "/internal/v1/address_requests?rail=BTC/bitcoin-regtest",
+    )
+    .await;
+    assert_eq!(
+        (status, answer["code"].as_str()),
+        (503, Some("unavailable")),
+        "a stopped writer's queue is not served: {answer}"
+    );
+}
+
+#[tokio::test]
+async fn record_numbers_above_two_to_the_fifty_three_minus_one_are_malformed() {
+    let s = served_pending_writer().await;
+    let (holder, token) = leased_holder(&s).await;
+    let custody = || fbx_api::internal::custody_api(s.app.service_handle());
+    let rail = "BTC/bitcoin-regtest";
+    let bound = "bcrt1qdepositaddressforaccountaaaaaaaaaa";
+    let head = journal_head(&s).await;
+    let above = 9_007_199_254_740_992u64;
+    let mut high_k = transfer_identity(bound, 10_000_000, 61, None);
+    high_k["k"] = json!(above);
+    let mut high_block = block_at(1);
+    high_block["height"] = json!(above);
+    for (label, path, call) in [
+        (
+            "credit identity k",
+            "/internal/v1/credit",
+            json!({"holder":holder,"token":token,"rail":rail,"identity":high_k.clone(),"block":block_at(1)}),
+        ),
+        (
+            "credit block height",
+            "/internal/v1/credit",
+            json!({"holder":holder,"token":token,"rail":rail,"identity":transfer_identity(bound,10_000_000,62,None),"block":high_block}),
+        ),
+        (
+            "removed occurrence",
+            "/internal/v1/removed",
+            json!({"holder":holder,"token":token,"identity":transfer_identity(bound,10_000_000,63,None),"occurrence":above}),
+        ),
+        (
+            "pending identity k",
+            "/internal/v1/pending",
+            json!({"holder":holder,"token":token,"rail":rail,"deposits":[{"identity":high_k,"confirmations":0}],"attempts":[]}),
+        ),
+        (
+            "pending attempt id",
+            "/internal/v1/pending",
+            json!({"holder":holder,"token":token,"rail":rail,"deposits":[],"attempts":[{"id":above,"attempt":1,"confirmations":0}]}),
+        ),
+        (
+            "pending attempt",
+            "/internal/v1/pending",
+            json!({"holder":holder,"token":token,"rail":rail,"deposits":[],"attempts":[{"id":1,"attempt":above,"confirmations":0}]}),
+        ),
+    ] {
+        let (status, answer) = post_json(custody(), path, call).await;
+        assert_eq!(
+            (status, answer["code"].as_str()),
+            (400, Some("malformed")),
+            "{label}: {answer}"
+        );
+    }
+    assert_head(&s, head, "out-of-grammar numbers write nothing").await;
+    let max = 9_007_199_254_740_991u64;
+    let mut max_k = transfer_identity(bound, 10_000_000, 64, None);
+    max_k["k"] = json!(max);
+    let mut max_block = block_at(2);
+    max_block["height"] = json!(max);
+    let (status, credited) = credit_at(&s, holder, token, rail, &max_k, &max_block).await;
+    assert_eq!(
+        status, 200,
+        "the bounds themselves are in the grammar: {credited}"
+    );
+}
+
+#[tokio::test]
+async fn a_broadcast_reason_must_match_its_result() {
+    let p = parts().await;
+    let (writer, id) = withdrawal_writer(&p).await;
+    let s = Box::pin(serve_writer(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        config(),
+        writer,
+    ))
+    .await;
+    tokio::time::sleep(fbx_budget::TICK * 2).await;
+    let custody = || fbx_api::internal::custody_api(s.app.service_handle());
+    let (holder, token) = leased_holder(&s).await;
+    let (status, prepared) = post_json(
+        custody(),
+        "/internal/v1/prepared",
+        prepared_call(holder, token, id),
+    )
+    .await;
+    assert_eq!(status, 200, "{prepared}");
+    let head = journal_head(&s).await;
+    for (label, call) in [
+        (
+            "a reason with a broadcast result",
+            broadcast_call(holder, token, id, 1, "broadcast", &json!("mempool full")),
+        ),
+        (
+            "a reason with an unknown result",
+            broadcast_call(holder, token, id, 1, "unknown", &json!("mempool full")),
+        ),
+    ] {
+        let (status, answer) = post_json(custody(), "/internal/v1/broadcast", call).await;
+        assert_eq!(
+            (status, answer["code"].as_str()),
+            (400, Some("malformed")),
+            "{label}: {answer}"
+        );
+    }
+    assert_head(&s, head, "out-of-grammar broadcasts write nothing").await;
+}
+
+#[tokio::test]
+async fn withdrawals_show_the_confirmations_of_the_rails_last_report() {
+    let p = parts().await;
+    let (writer, id) = withdrawal_writer(&p).await;
+    let s = Box::pin(serve_writer(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        config(),
+        writer,
+    ))
+    .await;
+    tokio::time::sleep(fbx_budget::TICK * 2).await;
+    let key = s.key(A, Scope::Read, &[]).await;
+    let (holder, token) = leased_holder(&s).await;
+    let (status, prepared) = post_json(
+        fbx_api::internal::custody_api(s.app.service_handle()),
+        "/internal/v1/prepared",
+        prepared_call(holder, token, id),
+    )
+    .await;
+    assert_eq!(status, 200, "{prepared}");
+    let rail = "BTC/bitcoin-regtest";
+    let confirmations =
+        |list: &Value| list["withdrawals"][0]["attempts"][0]["confirmations"].clone();
+    let (status, list) = s.call(&key, "GET", "/v1/withdrawals", Value::Null).await;
+    assert_eq!(status, 200, "{list}");
+    assert_eq!(confirmations(&list), Value::Null, "no report yet: {list}");
+    let (status, answer) = report_pending(
+        &s,
+        holder,
+        token,
+        rail,
+        json!([]),
+        json!([{"id": id, "attempt": 1, "confirmations": 4}]),
+    )
+    .await;
+    assert_eq!((status, &answer), (200, &json!({})), "{answer}");
+    let (status, list) = s.call(&key, "GET", "/v1/withdrawals", Value::Null).await;
+    assert_eq!(status, 200, "{list}");
+    assert_eq!(
+        confirmations(&list),
+        json!(4),
+        "the report's confirmations: {list}"
+    );
+    let (status, answer) = report_pending(&s, holder, token, rail, json!([]), json!([])).await;
+    assert_eq!((status, &answer), (200, &json!({})), "{answer}");
+    let (status, list) = s.call(&key, "GET", "/v1/withdrawals", Value::Null).await;
+    assert_eq!(status, 200, "{list}");
+    assert_eq!(
+        confirmations(&list),
+        Value::Null,
+        "a report without the attempt replaces it: {list}"
+    );
+}
+
+#[tokio::test]
+async fn reconcile_arrays_must_be_in_canonical_order() {
+    let p = parts().await;
+    let writer = custody_address_writer(&p).await;
+    let s = Box::pin(serve_writer(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        config(),
+        writer,
+    ))
+    .await;
+    tokio::time::sleep(fbx_budget::TICK * 2).await;
+    let custody = || fbx_api::internal::custody_api(s.app.service_handle());
+    let (holder, token) = leased_holder(&s).await;
+    let (status, cut) = post_json(
+        custody(),
+        "/internal/v1/cut",
+        cut_call(holder, token, "BTC"),
+    )
+    .await;
+    assert_eq!(status, 200, "{cut}");
+    let owed = owed_of(&cut).to_string();
+    let pair = reconcile_call(
+        holder,
+        token,
+        "BTC",
+        s.generation.as_str(),
+        cut_seq(&cut),
+        &owed,
+    );
+    let address = "bcrt1qdepositaddressforaccountaaaaaaaaaa";
+    let low = json!({"amount":"1","k":0,"network":"bitcoin-regtest","to":address,"token":null,"txid":hex32(1)});
+    let high = json!({"amount":"2","k":0,"network":"bitcoin-regtest","to":address,"token":null,"txid":hex32(2)});
+    let head = journal_head(&s).await;
+    let with = |key: &str, value: Value| {
+        let mut call = pair.clone();
+        call.as_object_mut()
+            .expect("object")
+            .insert(key.to_owned(), value);
+        call
+    };
+    for (label, call) in [
+        (
+            "heights by rail",
+            with(
+                "heights",
+                json!([
+                    {"block": block_at(2), "rail": "USDT/tron-nile"},
+                    {"block": block_at(1), "rail": "BTC/bitcoin-regtest"},
+                ]),
+            ),
+        ),
+        (
+            "final_unjournaled_in",
+            with("final_unjournaled_in", json!([high.clone(), low.clone()])),
+        ),
+        (
+            "final_unjournaled_out",
+            with(
+                "final_unjournaled_out",
+                json!([{"amount":"1","attempt":1,"id":2},{"amount":"1","attempt":1,"id":1}]),
+            ),
+        ),
+        ("foreign", with("foreign", json!([high, low]))),
+    ] {
+        let (status, answer) = post_json(custody(), "/internal/v1/reconcile", call).await;
+        assert_eq!(
+            (status, answer["code"].as_str()),
+            (400, Some("malformed")),
+            "{label}: {answer}"
+        );
+    }
+    assert_head(&s, head, "out-of-order reconciliations write nothing").await;
 }
 
 fn hex32(byte: u8) -> String {
