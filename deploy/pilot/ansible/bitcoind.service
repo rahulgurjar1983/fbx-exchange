@@ -1,0 +1,24 @@
+[Unit]
+Description=Bitcoin Core, the fbx pilot's pruned mainnet node
+Requires=srv-bitcoin.mount
+After=srv-bitcoin.mount network-online.target chrony.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=bitcoin
+Group=bitcoin
+ExecStart=/usr/local/bin/bitcoind -datadir=/srv/bitcoin -conf=/srv/bitcoin/bitcoin.conf
+Restart=on-failure
+RestartSec=30
+TimeoutStopSec=600
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=full
+ProtectHome=true
+MemoryDenyWriteExecute=true
+
+[Install]
+WantedBy=multi-user.target

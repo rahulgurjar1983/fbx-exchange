@@ -1,0 +1,20 @@
+- name: The key page's files
+  ansible.builtin.copy:
+    src: "{{ aws }}/try/"
+    dest: "{{ page_dir }}/"
+    mode: "0644"
+
+- name: The files now in the key page's directory
+  ansible.builtin.find:
+    paths: "{{ page_dir }}"
+    file_type: any
+    hidden: true
+  register: page_found
+
+- name: Files the repo's key page does not have are removed
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop: "{{ page_found.files | map(attribute='path') | reject('in', page_wanted) | list }}"
+  vars:
+    page_wanted: "{{ lookup('ansible.builtin.fileglob', aws ~ '/try/*', wantlist=True) | map('basename') | map('regex_replace', '^', page_dir ~ '/') | list }}"

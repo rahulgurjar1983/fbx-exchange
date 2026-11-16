@@ -1,4 +1,6 @@
 import copy
+import hashlib
+import importlib.util
 import json
 import subprocess
 import sys
@@ -8,6 +10,12 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ENCODER = HERE / "snapshot_encoding_4.py"
 STATE = json.loads((HERE / "snapshot_encoding_4_state.json").read_text())
+MAINNET = json.loads((HERE / "snapshot_encoding_4_mainnet_early_state.json").read_text())
+EXTENDED = json.loads((HERE / "snapshot_encoding_4_mainnet_state.json").read_text())
+EDGE = json.loads((HERE / "snapshot_encoding_4_mainnet_edge_state.json").read_text())
+SPEC = importlib.util.spec_from_file_location("snapshot_encoding_4", ENCODER)
+ENC = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(ENC)
 A = "a1" * 16
 B = "b2" * 16
 C = "c3" * 16
@@ -377,19 +385,480 @@ def dump(directory):
                 print(f"FAIL: the encoder refused {name}: {r.stdout.strip()}")
                 return 1
             cases.append({"name": name, "state": state, "taken": True, "fragment": None, "hex": out.read_text().splitlines()[0]})
+    with tempfile.TemporaryDirectory() as work:
+        failures = mainnet_tests(Path(work) / "out.hex", cases)
+        if failures:
+            for failure in failures:
+                print(f"FAIL: {failure}")
+            return 1
     (Path(directory) / "cases.json").write_text(json.dumps(cases))
     print(f"PASS: {len(cases)} cases written to {directory}/cases.json")
     return 0
 
 
 PLANTS.update({
+    "mixed mainnet and test rails": (lambda s: s["rails"].insert(0, {"rail": "BTC/bitcoin", "minimum": 10000, "token": None}), "mainnet and test rails cannot be mixed"),
+    "wrong mainnet Tether contract": (lambda s: s.update(rails=[{"rail": "USDT/ethereum", "minimum": 1000000, "token": "0x" + "1" * 40}]), "Tether's pinned contract"),
+    "missing mainnet pilot": (lambda s: s.update(rails=[{"rail": "BTC/bitcoin", "minimum": 10000, "token": None}]), "pilot: present exactly for mainnet rails"),
     "key unknown permission": (lambda s: s["keys"]["entries"][0][1].update(permissions=["read", "write"]), "key permissions"),
     "withdraw without range": (lambda s: s["keys"]["entries"][0][1].update(ip_ranges=[]), "withdraw permission requires an IP range"),
     "key noncanonical range": (lambda s: s["keys"]["entries"][0][1].update(ip_ranges=["192.0.2.1/24"]), "canonical key IP ranges"),
     "key bad state": (lambda s: s["keys"]["entries"][0][1].update(state="active"), "not one of"),
     "duplicate creation operation": (lambda s: s["keys"]["creation_operations"].append(s["keys"]["creation_operations"][-1]), "creation operations sorted and unique"),
+    "house address asset differs from its rail": (lambda s: custody(s)["house_addresses"][0].__setitem__(2, "ETH"), "house addresses: asset differs from rail"),
 })
 TAKEN["empty keys"] = lambda s: s.update(keys={"entries": [], "creation_operations": []})
+
+
+def read_cbor(data):
+    def one(i):
+        if i >= len(data):
+            raise ValueError("CBOR length")
+        b = data[i]
+        i += 1
+        major, extra = b >> 5, b & 31
+        if major == 7 and extra in (20, 21, 22):
+            return ({20: False, 21: True, 22: None}[extra], i)
+        if extra < 24:
+            n = extra
+        elif extra in (24, 25, 26, 27):
+            width = 1 << (extra - 24)
+            if i + width > len(data):
+                raise ValueError("CBOR length")
+            n = int.from_bytes(data[i:i + width], "big")
+            i += width
+        else:
+            raise ValueError("CBOR head")
+        if major == 0:
+            return n, i
+        if major in (2, 3):
+            if i + n > len(data):
+                raise ValueError("CBOR length")
+            part = data[i:i + n]
+            return (part if major == 2 else part.decode("utf-8")), i + n
+        if major == 4:
+            items = []
+            for _ in range(n):
+                item, i = one(i)
+                items.append(item)
+            return items, i
+        if major == 5:
+            items = {}
+            for _ in range(n):
+                key, i = one(i)
+                val, i = one(i)
+                if key in items:
+                    raise ValueError("CBOR duplicate key")
+                items[key] = val
+            return items, i
+        if major == 6 and n == 2:
+            val, i = one(i)
+            if not isinstance(val, bytes):
+                raise ValueError("CBOR bignum")
+            return int.from_bytes(val, "big"), i
+        raise ValueError("CBOR type")
+    result, end = one(0)
+    if end != len(data):
+        raise ValueError("CBOR trailing bytes")
+    return result
+
+
+def raw_cbor(v):
+    if v is None:
+        return b"\xf6"
+    if type(v) is bool:
+        return b"\xf5" if v else b"\xf4"
+    if type(v) is int:
+        return ENC.amount(v)
+    if isinstance(v, bytes):
+        return ENC.head(2, len(v)) + v
+    if isinstance(v, str):
+        b = v.encode()
+        return ENC.head(3, len(b)) + b
+    if isinstance(v, list):
+        return ENC.head(4, len(v)) + b"".join(raw_cbor(x) for x in v)
+    return ENC.head(5, len(v)) + b"".join(raw_cbor(k) + raw_cbor(x) for k, x in v.items())
+
+
+def json_value(v):
+    if isinstance(v, bytes):
+        return v.hex()
+    if isinstance(v, list):
+        return [json_value(x) for x in v]
+    if isinstance(v, dict):
+        return {k: json_value(x) for k, x in v.items()}
+    return v
+
+
+def decode_snapshot(data):
+    state = json_value(read_cbor(data))
+    encoded = ENC.snapshot(state)
+    ENC.consistent(state)
+    ENC.custody_consistent(state)
+    ENC.limits_consistent(state)
+    ENC.markets_consistent(state)
+    ENC.need(encoded == data, "CBOR canonical order and shortest lengths")
+    return state
+
+
+def mainnet_tests(out, cases=None):
+    failures = []
+    def json_state(value):
+        if isinstance(value, bytes):
+            return value.hex()
+        if isinstance(value, list):
+            return [json_state(x) for x in value]
+        if isinstance(value, dict):
+            return {k: json_state(v) for k, v in value.items()}
+        return value
+    def taken(name, state):
+        result = run(state, out)
+        if cases is not None and result.returncode == 0:
+            cases.append({"name": "mainnet " + name, "state": copy.deepcopy(state), "taken": True, "fragment": None, "hex": out.read_text().splitlines()[0], "needs": "13"})
+        return result
+    def planted(name, state, fragment):
+        if cases is not None:
+            cases.append({"name": "mainnet " + name, "state": json_state(state), "taken": False, "fragment": fragment, "hex": None, "needs": "13"})
+    r = taken("extended fixture", EXTENDED)
+    expected = (HERE / "snapshot_encoding_4_mainnet.hex").read_text()
+    if r.returncode != 0 or out.read_text() != expected:
+        return [f"mainnet fixture: {r.stdout.strip()}"]
+    data = bytes.fromhex(expected.splitlines()[0])
+    try:
+        if decode_snapshot(data) != EXTENDED:
+            failures.append("mainnet round trip differs")
+    except (ValueError, ENC.Refused) as e:
+        failures.append(f"mainnet round trip: {e}")
+    extended_data = data
+    edge_expected = (HERE / "snapshot_encoding_4_mainnet_edge.hex").read_text()
+    r = taken("edge fixture", EDGE)
+    if r.returncode != 0 or out.read_text() != edge_expected:
+        failures.append(f"edge fixture: {r.stdout.strip()}")
+    else:
+        try:
+            if decode_snapshot(bytes.fromhex(edge_expected.splitlines()[0])) != EDGE:
+                failures.append("edge fixture round trip differs")
+            if not any(r["ended_at"] is not None for _, w in EDGE["custody"]["withdrawals"] for r in w["resolutions"]):
+                failures.append("edge fixture has no ended resolution")
+            if not any(d["origin"] is not None and None in d["origin"] for _, d in EDGE["custody"]["dispositions"]):
+                failures.append("edge fixture has no null origin")
+        except (ValueError, ENC.Refused) as e:
+            failures.append(f"edge fixture round trip: {e}")
+    r = taken("early fixture", MAINNET)
+    if r.returncode != 0:
+        return failures + [f"early mainnet fixture: {r.stdout.strip()}"]
+    data = bytes.fromhex(out.read_text().splitlines()[0])
+    for flag in ("paused", "closing", "funding_stop"):
+        changed = copy.deepcopy(MAINNET)
+        changed["pilot"]["rail_flags"][0][1][flag] = True
+        r = taken(f"flag {flag}", changed)
+        if r.returncode != 0:
+            failures.append(f"set {flag} refused: {r.stdout.strip()}")
+        elif decode_snapshot(bytes.fromhex(out.read_text().splitlines()[0])) != changed:
+            failures.append(f"set {flag} round trip differs")
+    plants = {
+        "missing wallet field": (lambda p: p["owner_wallets"][0][2].pop("state"), "owner wallet: keys"),
+        "missing owner wallets": (lambda p: p.pop("owner_wallets"), "pilot: keys"),
+        "wallet pair length": (lambda p: p["owner_wallets"][0].pop(), "owner_wallets:"),
+        "wallet order": (lambda p: p["owner_wallets"].reverse(), "owner_wallets: keys are not sorted"),
+        "wallet state": (lambda p: p["owner_wallets"][0][2].update(state="lost"), "wallet state"),
+        "wallet recovery length": (lambda p: p["owner_wallets"][0][2].update(recovery=b"x"), "generation"),
+        "wallet time": (lambda p: p["owner_wallets"][0][2].update(active_at="tomorrow"), "time"),
+        "wallet event missing": (lambda p: p["owner_wallets"][0][2]["events"][0].pop("position"), "wallet event: keys"),
+        "wallet event kind": (lambda p: p["owner_wallets"][0][2]["events"][0].update(kind="other"), "wallet event kind"),
+        "wallet event position length": (lambda p: p["owner_wallets"][0][2]["events"][0]["position"].update(gen=b"x"), "generation"),
+        "wallet address": (lambda p: p["owner_wallets"][0].__setitem__(1, "invalid"), "address"),
+        "missing enrolled": (lambda p: p.pop("enrolled"), "pilot: keys"),
+        "enrolled order": (lambda p: p["enrolled"].reverse(), "enrolled: keys are not sorted"),
+        "enrolled seat": (lambda p: p["enrolled"][0].__setitem__(0, "guest"), "seat"),
+        "enrolled account length": (lambda p: p["enrolled"][0].__setitem__(1, b"x"), "account"),
+        "enrolled pair length": (lambda p: p["enrolled"][0].pop(), "enrolled:"),
+        "missing flags": (lambda p: p.pop("rail_flags"), "pilot: keys"),
+        "flags order": (lambda p: p["rail_flags"].reverse(), "rail flags: keys are not sorted"),
+        "flags pair length": (lambda p: p["rail_flags"][0].pop(), "rail flags:"),
+        "missing paused": (lambda p: p["rail_flags"][0][1].pop("paused"), "rail flags: keys"),
+        "bad paused": (lambda p: p["rail_flags"][0][1].update(paused=1), "rail paused"),
+        "missing closing": (lambda p: p["rail_flags"][0][1].pop("closing"), "rail flags: keys"),
+        "bad closing": (lambda p: p["rail_flags"][0][1].update(closing=1), "rail closing"),
+        "missing funding stop": (lambda p: p["rail_flags"][0][1].pop("funding_stop"), "rail flags: keys"),
+        "bad funding stop": (lambda p: p["rail_flags"][0][1].update(funding_stop=1), "rail funding_stop"),
+        "missing house records": (lambda p: p.pop("house_records"), "pilot: keys"),
+        "house order": (lambda p: p["house_records"].reverse(), "house records: keys are not sorted"),
+        "house pair length": (lambda p: p["house_records"][0].pop(), "house records:"),
+        "house position length": (lambda p: p["house_records"][0][3].update(gen=b"x"), "generation"),
+        "house address": (lambda p: p["house_records"][0].__setitem__(1, "invalid"), "address"),
+        "missing authorizations": (lambda p: p.pop("authorizations"), "pilot: keys"),
+        "authorization duplicate": (lambda p: p["authorizations"].append(copy.deepcopy(p["authorizations"][0])), "authorizations: keys are not sorted"),
+        "authorization pair length": (lambda p: p["authorizations"][0].pop(), "authorizations:"),
+        "authorization id": (lambda p: p["authorizations"][0].__setitem__(0, 0), "seq"),
+        "authorization attempt": (lambda p: p["authorizations"][0].__setitem__(1, 0), "attempt"),
+        "authorization missing kind": (lambda p: p["authorizations"][0][2].pop("kind"), "authorization: keys"),
+        "authorization kind": (lambda p: p["authorizations"][0][2].update(kind="sweep"), "authorization kind"),
+        "authorization destination": (lambda p: p["authorizations"][0][2].update(destination="invalid"), "address"),
+        "authorization amount": (lambda p: p["authorizations"][0][2].update(amount="20"), "amount"),
+        "authorization inputs": (lambda p: p["authorizations"][0][2].update(inputs_or_nonce=[]), "authorization outpoints"),
+        "authorization outpoint length": (lambda p: p["authorizations"][0][2]["inputs_or_nonce"][0].update(txid=b"x"), "txid"),
+        "authorization vout": (lambda p: p["authorizations"][0][2]["inputs_or_nonce"][0].update(vout=2**32), "vout"),
+        "authorization fence": (lambda p: p["authorizations"][0][2].update(fence=0), "authorization fence"),
+        "authorization position": (lambda p: p["authorizations"][0][2]["position"].update(gen=b"x"), "generation"),
+        "authorization live": (lambda p: p["authorizations"][0][2].update(live=1), "authorization live"),
+        "missing highest fence": (lambda p: p.pop("highest_fence"), "pilot: keys"),
+        "highest fence": (lambda p: p.update(highest_fence=0), "highest fence"),
+        "authorization above highest": (lambda p: p.update(highest_fence=1), "fence exceeds highest fence"),
+    }
+    for key in ("state", "active_at", "added_time", "recovery", "events"):
+        plants[f"missing wallet {key}"] = (lambda p, key=key: p["owner_wallets"][0][2].pop(key), "owner wallet: keys")
+    for key in ("kind", "position", "recovery"):
+        plants[f"missing wallet event {key}"] = (lambda p, key=key: p["owner_wallets"][0][2]["events"][0].pop(key), "wallet event: keys")
+    for key in ("kind", "destination", "amount", "inputs_or_nonce", "fence", "position", "live"):
+        plants[f"missing authorization {key}"] = (lambda p, key=key: p["authorizations"][0][2].pop(key), "authorization: keys")
+    for name, (plant, check) in plants.items():
+        raw = read_cbor(data)
+        plant(raw["pilot"])
+        planted(name, raw, check)
+        try:
+            decode_snapshot(raw_cbor(raw))
+            failures.append(f"mainnet bytes: {name} accepted")
+        except (ValueError, ENC.Refused) as e:
+            if check not in str(e):
+                failures.append(f"mainnet bytes: {name} refused by {e}, expected {check}")
+    new_plants = {
+        "missing resolution": (lambda s: s["custody"]["withdrawals"][1][1].pop("resolutions"), "withdrawal: keys"),
+        "duplicate resolution": (lambda s: s["custody"]["withdrawals"][1][1]["resolutions"].append(copy.deepcopy(s["custody"]["withdrawals"][1][1]["resolutions"][0])), "resolutions: entries are not rising"),
+        "resolution outcome": (lambda s: s["custody"]["withdrawals"][1][1]["resolutions"][0].update(outcome="unknown"), "resolution outcome"),
+        "resolution occurrence": (lambda s: s["custody"]["withdrawals"][1][1]["resolutions"][0].update(occurrence=0), "occurrence"),
+        "resolution attempt": (lambda s: s["custody"]["withdrawals"][1][1]["resolutions"][0].update(attempt=0), "attempt"),
+        "resolution block length": (lambda s: s["custody"]["withdrawals"][1][1]["resolutions"][0]["block"].update(hash=b"x"), "block hash"),
+        "resolution fee": (lambda s: s["custody"]["withdrawals"][1][1]["resolutions"][0].update(network_fee="bad"), "amount"),
+        "resolution before": (lambda s: s["custody"]["withdrawals"][1][1]["resolutions"][0].update(before="requested"), "resolution before"),
+        "resolution start length": (lambda s: s["custody"]["withdrawals"][1][1]["resolutions"][0]["started_at"].update(gen=b"x"), "generation"),
+        "resolution end length": (lambda s: s["custody"]["withdrawals"][1][1]["resolutions"][0].update(ended_at={"gen":b"x", "seq":45}), "generation"),
+        "resolution untouched": (lambda s: s["custody"]["withdrawals"][1][1]["resolutions"][0].update(untouched=1), "resolution untouched"),
+        "resolution end order": (lambda s: s["custody"]["withdrawals"][1][1]["resolutions"][0].update(ended_at={"gen": bytes.fromhex(EXTENDED["position"]["gen"]), "seq":43}), "resolution positions"),
+        "missing newest broadcast": (lambda s: s["custody"]["withdrawals"][0][1].pop("newest_broadcast"), "withdrawal: keys"),
+        "broadcast pair length": (lambda s: s["custody"]["withdrawals"][0][1]["newest_broadcast"][0].pop(), "newest broadcast"),
+        "broadcast newest result": (lambda s: s["custody"]["withdrawals"][0][1]["newest_broadcast"][0].__setitem__(1, "pending"), "newest broadcast result"),
+        "broadcast wrong newest": (lambda s: s["custody"]["withdrawals"][0][1]["newest_broadcast"][0].__setitem__(1, "unknown"), "newest broadcast does not match"),
+        "duplicate newest broadcast": (lambda s: s["custody"]["withdrawals"][0][1]["newest_broadcast"].append(copy.deepcopy(s["custody"]["withdrawals"][0][1]["newest_broadcast"][0])), "newest broadcast: keys are not sorted"),
+        "missing launch hash": (lambda s: s["pilot"].pop("launch_hash"), "pilot: keys"),
+        "launch hash length": (lambda s: s["pilot"].update(launch_hash=b"x"), "launch hash"),
+    }
+    for key in ("attempt", "occurrence", "outcome", "block", "network_fee", "before", "started_at", "ended_at", "untouched"):
+        new_plants[f"missing resolution {key}"] = (lambda s, key=key: s["custody"]["withdrawals"][1][1]["resolutions"][0].pop(key), "resolution: keys")
+    for key in ("rail", "reason", "origin", "inventory_origin"):
+        new_plants[f"missing disposition {key}"] = (lambda s, key=key: s["custody"]["dispositions"][0][1].pop(key), "disposition: keys")
+    def suspense(s, reason):
+        return next(d for _, d in s["custody"]["dispositions"] if d["reason"] == reason)
+    new_plants.update({
+        "disposition rail": (lambda s: suspense(s, "rail_stopped").update(rail="BAD"), "rail:"),
+        "disposition reason": (lambda s: suspense(s, "rail_stopped").update(reason="bad"), "disposition reason"),
+        "disposition origin length": (lambda s: suspense(s, "rail_stopped").update(origin=[]), "origin: empty"),
+        "disposition origin address": (lambda s: suspense(s, "rail_stopped").update(origin=["bad"]), "address:"),
+        "disposition origin order": (lambda s: suspense(s, "rail_stopped").update(origin=["0x" + "f" * 40, "0x" + "1" * 40]), "origin: addresses not sorted"),
+        "disposition verdict": (lambda s: suspense(s, "rail_stopped").update(inventory_origin=1), "inventory origin"),
+        "disposition null origin": (lambda s: suspense(s, "rail_stopped").update(origin=[None]), "Ethereum origin"),
+        "disposition false verdict": (lambda s: suspense(s, "rail_stopped").update(inventory_origin=False), "requires inventory origin"),
+    })
+    for name, (plant, check) in new_plants.items():
+        raw = read_cbor(extended_data)
+        plant(raw)
+        planted(name, raw, check)
+        try:
+            decode_snapshot(raw_cbor(raw))
+            failures.append(f"group 3 bytes: {name} accepted")
+        except (ValueError, ENC.Refused) as e:
+            if check not in str(e):
+                failures.append(f"group 3 bytes: {name} refused by {e}, expected {check}")
+    for name, target in [("resolution", lambda x: x["custody"]["withdrawals"][1][1]["resolutions"]), ("disposition", lambda x: x["custody"]["dispositions"][0])]:
+        raw = read_cbor(extended_data)
+        container = target(raw)
+        index = 0 if name == "resolution" else 1
+        container[index] = dict(reversed(list(container[index].items())))
+        try:
+            decode_snapshot(raw_cbor(raw))
+            failures.append(f"reordered {name} bytes accepted")
+        except ENC.Refused as e:
+            if "CBOR canonical order" not in str(e):
+                failures.append(f"reordered {name} bytes refused by {e}")
+    reopened = copy.deepcopy(EXTENDED)
+    reopened["position"]["seq"] = 49
+    rw = reopened["custody"]["withdrawals"][1][1]
+    rw["state"] = "in_flight"
+    rw["completions"][0]["live"] = False
+    rw["resolutions"][0].update(ended_at={"gen": reopened["position"]["gen"], "seq": 49}, untouched=False)
+    reopened["pilot"]["authorizations"][1][2]["live"] = True
+    reopened["custody"]["held"] = [[rw["account"], "USDT", rw["amount"]]]
+    reopened["custody"]["ledgers"] = [x for x in reopened["custody"]["ledgers"] if not x[0].endswith("455448")]
+    next(x for x in reopened["custody"]["net"] if x[0] == "USDT")[1][1] += rw["amount"]
+    next(x for x in reopened["custody"]["flow"] if x[0] == "USDT")[1] += rw["amount"]
+    next(x for x in reopened["custody"]["flow"] if x[0] == "ETH")[1] *= 2
+    r = taken("ended resolution", reopened)
+    if r.returncode != 0:
+        failures.append(f"ended resolution refused: {r.stdout.strip()}")
+    elif decode_snapshot(bytes.fromhex(out.read_text().splitlines()[0])) != reopened:
+        failures.append("ended resolution round trip differs")
+    not_paid = copy.deepcopy(EXTENDED)
+    nw = not_paid["custody"]["withdrawals"][1][1]
+    nw["state"] = "in_flight"
+    nw["completions"] = []
+    nw["resolutions"][0]["outcome"] = "not_paid"
+    not_paid["custody"]["held"] = [[nw["account"], "USDT", nw["amount"]]]
+    next(x for x in not_paid["custody"]["net"] if x[0] == "USDT")[1][1] += nw["amount"]
+    next(x for x in not_paid["custody"]["flow"] if x[0] == "USDT")[1] -= nw["amount"]
+    r = taken("not-paid resolution", not_paid)
+    if r.returncode != 0:
+        failures.append(f"not-paid resolution refused: {r.stdout.strip()}")
+    elif decode_snapshot(bytes.fromhex(out.read_text().splitlines()[0])) != not_paid:
+        failures.append("not-paid resolution round trip differs")
+    resolved_again = copy.deepcopy(EXTENDED)
+    aw = resolved_again["custody"]["withdrawals"][1][1]
+    old = copy.deepcopy(aw["resolutions"][0])
+    old.update(outcome="not_paid", started_at={"gen": resolved_again["position"]["gen"], "seq": 42}, ended_at={"gen": resolved_again["position"]["gen"], "seq": 43}, untouched=False)
+    aw["resolutions"][0]["occurrence"] = 2
+    aw["resolutions"].insert(0, old)
+    aw["completions"][0]["occurrence"] = 2
+    next(x for x in resolved_again["custody"]["flow"] if x[0] == "ETH")[1] *= 3
+    r = taken("repeated resolution", resolved_again)
+    if r.returncode != 0:
+        failures.append(f"resolved, reopened and resolved again refused: {r.stdout.strip()}")
+    elif decode_snapshot(bytes.fromhex(out.read_text().splitlines()[0])) != resolved_again:
+        failures.append("repeated resolution round trip differs")
+    null_origin = copy.deepcopy(EXTENDED)
+    null_origin["position"]["seq"] = 49
+    name, entry = next((n, d) for n, d in null_origin["custody"]["dispositions"] if d["rail"] == "BTC/bitcoin")
+    ident = json.loads(name)
+    ident.update(amount="10000", txid="44" * 32)
+    entry = copy.deepcopy(entry)
+    entry.update(kind="suspense", account="ff020000000000000000000000425443", reason="unknown_origin", origin=[None], inventory_origin=False)
+    null_origin["custody"]["dispositions"].append([json.dumps(ident, sort_keys=True, separators=(",", ":")), entry])
+    null_origin["custody"]["dispositions"].sort(key=lambda x: x[0])
+    null_origin["custody"]["ledgers"].append(["ff020000000000000000000000425443", [False, 10000]])
+    null_origin["custody"]["ledgers"].sort()
+    next(x for x in null_origin["custody"]["flow"] if x[0] == "BTC")[1] += 10000
+    r = taken("null origin", null_origin)
+    if r.returncode != 0:
+        failures.append(f"null origin refused: {r.stdout.strip()}")
+    elif decode_snapshot(bytes.fromhex(out.read_text().splitlines()[0])) != null_origin:
+        failures.append("null origin round trip differs")
+    else:
+        raw = read_cbor(bytes.fromhex(out.read_text().splitlines()[0]))
+        unknown = next(d for _, d in raw["custody"]["dispositions"] if d["rail"] == "BTC/bitcoin" and d["reason"] == "unknown_origin")
+        unknown["origin"] = [None, None]
+        planted("duplicate null origin", raw, "null must be unique")
+        try:
+            decode_snapshot(raw_cbor(raw))
+            failures.append("duplicate null origin accepted")
+        except ENC.Refused as e:
+            if "null must be unique" not in str(e):
+                failures.append(f"duplicate null origin refused by {e}")
+    try:
+        decode_snapshot(data[:-1])
+        failures.append("truncated mainnet bytes accepted")
+    except ValueError as e:
+        if "CBOR length" not in str(e):
+            failures.append(f"truncated bytes refused by {e}")
+    reordered = read_cbor(data)
+    reordered["pilot"] = dict(reversed(list(reordered["pilot"].items())))
+    try:
+        decode_snapshot(raw_cbor(reordered))
+        failures.append("reordered pilot map bytes accepted")
+    except ENC.Refused as e:
+        if "CBOR canonical order" not in str(e):
+            failures.append(f"reordered pilot map refused by {e}")
+    for name, path in [
+        ("wallet", ["owner_wallets", 0, 2]),
+        ("wallet event", ["owner_wallets", 0, 2, "events", 0]),
+        ("rail flags", ["rail_flags", 0, 1]),
+        ("authorization", ["authorizations", 0, 2]),
+        ("outpoint", ["authorizations", 0, 2, "inputs_or_nonce", 0]),
+    ]:
+        reordered = read_cbor(data)
+        parent = reordered["pilot"]
+        for key in path[:-1]:
+            parent = parent[key]
+        parent[path[-1]] = dict(reversed(list(parent[path[-1]].items())))
+        try:
+            decode_snapshot(raw_cbor(reordered))
+            failures.append(f"reordered {name} bytes accepted")
+        except ENC.Refused as e:
+            if "CBOR canonical order" not in str(e):
+                failures.append(f"reordered {name} refused by {e}")
+    gap = copy.deepcopy(MAINNET)
+    w = gap["custody"]["withdrawals"][0][1]
+    first = gap["pilot"]["authorizations"][0][2]
+    second = copy.deepcopy(first)
+    second.update(kind="cancel", destination=gap["custody"]["house_addresses"][0][1], amount=0, position={"gen": gap["position"]["gen"], "seq": 30})
+    gap["position"]["seq"] = 31
+    gap["pilot"]["authorizations"].append([27, 2, second])
+    w["state"] = "sending"
+    _, program = ENC.BECH32.decode("bc", second["destination"])
+    script = bytes([0, len(program)]) + bytes(program)
+    outpoint = second["inputs_or_nonce"][0]
+    transaction = bytes.fromhex("0200000001") + bytes.fromhex(outpoint["txid"])[::-1] + outpoint["vout"].to_bytes(4, "little") + bytes.fromhex("00fdffffff01") + (28000).to_bytes(8, "little") + bytes([len(script)]) + script + bytes(4)
+    tx_hash = hashlib.sha256(hashlib.sha256(transaction).digest()).digest()[::-1].hex()
+    w["attempts"] = [[2, {"kind": "cancel", "tx": transaction.hex(), "txid": tx_hash, "network_fee": 2000, "change": None, "expiry": None, "sent": False}]]
+    r = taken("gapped prepared attempts", gap)
+    if r.returncode != 0:
+        failures.append(f"unprepared authorization followed by prepared cancel refused: {r.stdout.strip()}")
+    else:
+        try:
+            if decode_snapshot(bytes.fromhex(out.read_text().splitlines()[0])) != gap:
+                failures.append("gapped prepared attempts round trip differs")
+        except (ValueError, ENC.Refused) as e:
+            failures.append(f"gapped prepared attempts round trip: {e}")
+    failed = copy.deepcopy(MAINNET)
+    failed["position"]["seq"] = 31
+    failed["pilot"]["authorizations"][0][2]["live"] = False
+    w = failed["custody"]["withdrawals"][0][1]
+    w["state"] = "failed"
+    w["failures"] = [{"occurrence": 1, "live": True, "proof": [{"attempt": 1, "spenders": [{"block": {"hash": "22" * 32, "height": 870002}, "txid": "33" * 32}]}], "network_fee": 0}]
+    failed["custody"]["held"] = []
+    next(a for key, a in failed["book"]["engine"]["accounts"] if key == w["account"])["funds"]["btc_available"] = 30000
+    r = taken("unprepared attempt failure", failed)
+    if r.returncode != 0:
+        failures.append(f"failure of an unprepared authorized attempt refused: {r.stdout.strip()}")
+    else:
+        try:
+            if decode_snapshot(bytes.fromhex(out.read_text().splitlines()[0])) != failed:
+                failures.append("failure of unprepared attempt round trip differs")
+        except (ValueError, ENC.Refused) as e:
+            failures.append(f"failure of unprepared attempt round trip: {e}")
+    ethereum = copy.deepcopy(MAINNET)
+    ethereum["position"]["seq"] = 32
+    btc_w = ethereum["custody"]["withdrawals"][0][1]
+    acct = btc_w["account"]
+    dest = next(a for r, a, _ in ethereum["pilot"]["owner_wallets"] if r == "USDT/ethereum")
+    ew = {"account": acct, "rail": "USDT/ethereum", "to": dest, "amount": 1000000, "fee": 0, "client_id": 2, "state": "requested", "attempts": [], "broadcasts": [], "completions": [], "paid_twice": [], "failures": [], "newest_broadcast": [], "resolutions": []}
+    ethereum["custody"]["withdrawals"].append([30, ew])
+    ethereum["custody"]["client_ids"].append([acct, 2, 30])
+    ethereum["custody"]["held"].append([acct, "USDT", 1000000])
+    day = ethereum["custody"]["daily"][0][2]["day"]
+    ethereum["custody"]["daily"].append([acct, "USDT", {"day": day, "amount": 1000000}])
+    ethereum["custody"]["exchange_daily"].append(["USDT", {"day": day, "amount": 1000000}])
+    next(a for key, a in ethereum["book"]["engine"]["accounts"] if key == acct)["funds"]["usdt_available"] -= 1000000
+    ethereum["pilot"]["authorizations"].append([30, 1, {"kind": "send", "destination": dest, "amount": 1000000, "inputs_or_nonce": 7, "fence": 3, "position": {"gen": ethereum["position"]["gen"], "seq": 31}, "live": True}])
+    ethereum["pilot"]["highest_fence"] = 3
+    r = taken("Ethereum authorization", ethereum)
+    if r.returncode != 0:
+        failures.append(f"Ethereum authorization refused: {r.stdout.strip()}")
+    else:
+        eth_data = bytes.fromhex(out.read_text().splitlines()[0])
+        try:
+            if decode_snapshot(eth_data) != ethereum:
+                failures.append("Ethereum authorization round trip differs")
+        except (ValueError, ENC.Refused) as e:
+            failures.append(f"Ethereum authorization round trip: {e}")
+        raw = read_cbor(eth_data)
+        raw["pilot"]["authorizations"][1][2]["inputs_or_nonce"] = []
+        planted("Ethereum authorization outpoints", raw, "authorization outpoints")
+        try:
+            decode_snapshot(raw_cbor(raw))
+            failures.append("Ethereum authorization with outpoints accepted")
+        except ENC.Refused as e:
+            if "authorization outpoints" not in str(e):
+                failures.append(f"Ethereum authorization outpoints refused by {e}")
+    return failures
+
 
 def main():
     if len(sys.argv) == 3 and sys.argv[1] == "--dump":
@@ -397,9 +866,16 @@ def main():
     failures = amount_bytes_problems()
     with tempfile.TemporaryDirectory() as work:
         out = Path(work) / "out.hex"
+        failures.extend(mainnet_tests(out))
         r = run(STATE, out)
         if r.returncode != 0 or out.read_text() != (HERE / "snapshot_encoding_4.hex").read_text():
             failures.append(f"the fixed state does not encode to the committed snapshot_encoding_4.hex: {r.stdout.strip()}")
+        else:
+            try:
+                if decode_snapshot(bytes.fromhex(out.read_text().splitlines()[0])) != STATE:
+                    failures.append("test-journal round trip differs")
+            except (ValueError, ENC.Refused) as e:
+                failures.append(f"test-journal round trip: {e}")
         cases = {name: (plant, None) for name, plant in CARRIED.items()}
         cases.update(PLANTS)
         for name, (plant, fragment) in cases.items():
@@ -422,7 +898,7 @@ def main():
         print(f"FAIL: {f}")
     if failures:
         return 1
-    print(f"PASS: the fixed state encodes to the committed bytes; {len(CARRIED) + len(PLANTS)} planted states refused ({len(PLANTS)} by the rule they break); {len(TAKEN)} other valid states taken")
+    print(f"PASS: test and mainnet snapshots round trip; mainnet byte plants refused; {len(CARRIED) + len(PLANTS)} planted states refused ({len(PLANTS)} by the rule they break); {len(TAKEN)} other valid states taken")
     return 0
 
 

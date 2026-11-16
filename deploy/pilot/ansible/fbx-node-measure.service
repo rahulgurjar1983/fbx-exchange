@@ -1,0 +1,10 @@
+[Unit]
+Description=Measure the fbx pilot node's sync and disk
+After=bitcoind.service
+
+[Service]
+Type=oneshot
+User=bitcoin
+Group=bitcoin
+UMask=0022
+ExecStart=/usr/bin/python3 -I /usr/local/lib/fbx/node_measure.py --datadir /srv/bitcoin --out /var/log/fbx-node/measure.jsonl --cli /usr/local/bin/bitcoin-cli

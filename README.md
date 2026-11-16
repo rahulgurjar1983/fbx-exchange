@@ -29,7 +29,11 @@ alarms that page the operator (spec 1, later milestones).
 - **Identity (spec 1 part 2):** `-f deploy/compose.identity.yaml` added to the Compose command
   runs Ory Kratos and Mailpit beside the shard; verification codes land in Mailpit at
   `http://127.0.0.1:8025`. Kratos is reached only through the exchange's `/auth/` proxy, on the
-  stack's own port. The try host does not run Kratos until spec 2.
+  stack's own port. The try host does not run Kratos until spec 2. For invite-only registration, add
+  `-f deploy/compose.invites.yaml` after the identity overlay and set `FBX_INVITES_DIR` to a host
+  directory containing `invites`, one email per line; the overlay sets `FBX_REGISTRATION_INVITES`
+  and changes to the file take effect without a restart. Write the new list to a second file in the
+  same directory and rename it over `invites`; the overlay mounts the directory for this purpose.
 - **Use the web page:** with the identity overlay, open the stack's port in a browser
   (`http://127.0.0.1:8080/` by default): sign up, enter the emailed code from Mailpit, sign in,
   add the shown key to an authenticator app, then claim the faucet and trade. The page lives in
@@ -357,6 +361,7 @@ graph LR
   c0 --> c3
   c0 --> c4
   c0 --> c5
+  c0 -.->|tests| c0
   c0 -.->|tests| c3
   c0 -.->|tests| c6
   c3 --> c1
@@ -448,7 +453,7 @@ R does the work, A answers for it (one per activity), C is asked first, I is tol
 ## Verify
 
 Each check fails hard when a tool it needs is missing. CI runs every row on the fleet except the
-try host's, which needs AWS; its job summary lists each test binary and how many tests passed.
+try host's and the pilot plan's, which need AWS; its job summary lists each test binary and how many tests passed.
 
 | What | Command | Expected |
 | --- | --- | --- |
@@ -471,4 +476,13 @@ try host's, which needs AWS; its job summary lists each test binary and how many
 | Sign-in flows against Kratos | `python3 -I check/kratos_flows.py` | every line `PASS` |
 | The web page in a browser | `python3 -I check/page_e2e.py && python3 -I check/page_e2e/waits_selftest.py` | every line `PASS` |
 | Request signing and host keys | `python3 -I check/fbx_request_selftest.py && check/host_key_selftest.sh` | two `PASS` lines |
+| The key page on the try host | `python3 -I check/try_page_selftest.py && python3 -I check/try_page_sync_selftest.py && python3 -I check/try_page.py` | every line `PASS` |
+| The pilot's network and custody node, offline, with a real Bitcoin Core | `check/pilot_node.sh` | every line `PASS` |
+| The pilot node's plan, in the pilot account | `AWS_PROFILE=fbx-pilot deploy/pilot/tf.sh plan`, then `AWS_PROFILE=fbx-pilot deploy/pilot/tf.sh show -json \| python3 -I check/pilot_node_plan.py` | `PASS`, with the resource count |
 | The try host | `python3 -I check/try_host_selftest.py`, `deploy/aws/tf.sh plan -detailed-exitcode`, `deploy/aws/play.sh <commit>` twice, then `python3 -I check/try_host.py cert.fbatchex.com <commit>` | `PASS`; plan exit 0; the second play `changed=0`; every line `PASS` |
+
+Internal listener client keys are configured with `FBX_CUSTODY_LEAF_KEYS`,
+`FBX_OPERATOR_LEAF_KEYS`, and `FBX_VERIFIER_LEAF_KEYS`. Each setting is a
+nonempty comma-separated list of 64-digit hexadecimal SHA-256 digests of the
+DER-encoded SubjectPublicKeyInfo of an authorized client leaf certificate.
+Replace the setting and restart the service to rotate keys.
