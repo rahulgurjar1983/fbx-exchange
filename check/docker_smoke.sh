@@ -165,9 +165,9 @@ assert r.get("enabled") == "Enabled" and r.get("mode") == "COMPLIANCE" and r.get
 PY
 app_mc cp /etc/hostname app/fbx-journal/probe >/dev/null \
   || { echo "FAIL: the exchange's storage user cannot write the journal bucket" >&2; exit 1; }
-app_mc cp --retention-mode COMPLIANCE --retention-duration 1d /etc/hostname app/fbx-journal/probe-retained >/dev/null \
+app_mc cp --retention-mode COMPLIANCE --retention-duration 1d /etc/hostname app/fbx-journal/retained-probe >/dev/null \
   || { echo "FAIL: the exchange's storage user cannot put an object with compliance retention, as each segment and snapshot put does (spec 1n section 1)" >&2; exit 1; }
-held="$(app_mc stat --json app/fbx-journal/probe-retained)"
+held="$(app_mc stat --json app/fbx-journal/retained-probe)"
 python3 - "$held" <<'PY' || { echo "FAIL: the exchange's storage user cannot read back the retention it set, which a retry checks (spec 1n section 1): $held" >&2; exit 1; }
 import json, sys
 m = json.loads(sys.argv[1]).get("metadata", {})
