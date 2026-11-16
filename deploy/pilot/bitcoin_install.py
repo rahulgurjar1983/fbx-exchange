@@ -14,7 +14,6 @@ from pathlib import Path
 INTEGRITY = 1
 TOOLING = 2
 FINGERPRINT = re.compile(r"[0-9A-F]{40}")
-SIGDATA = re.compile(r"^SigData\('([0-9A-F]{16,40})', '(.*)', trusted=(True|False), status='([a-z]*)'\)$")
 
 
 def refuse(code, message):
@@ -46,6 +45,31 @@ def pinned_fingerprints(builders):
     return set(pins)
 
 
+class Refused(Exception):
+    pass
+
+
+def key_owners(listing, pins):
+    owners, ids, primaries, kind, primary = {}, {}, set(), None, None
+    for line in listing.splitlines():
+        fields = line.split(":")
+        if fields[0] in ("pub", "sub"):
+            kind = fields[0]
+        elif fields[0] == "fpr" and kind:
+            fpr = fields[9]
+            if kind == "pub":
+                primary = fpr
+                primaries.add(fpr)
+            if owners.get(fpr, primary) != primary or ids.get(fpr[-16:], fpr) != fpr:
+                raise Refused(f"ambiguous builder keys: {fpr} clashes with {ids.get(fpr[-16:])} under {owners.get(fpr)}")
+            owners[fpr] = primary
+            ids[fpr[-16:]] = fpr
+            kind = None
+    if primaries != pins:
+        raise Refused(f"the builder keys are not the pinned ones: extra {sorted(primaries - pins)}, missing {sorted(pins - primaries)}")
+    return owners
+
+
 def keyring(home, builders, pins):
     keys = sorted(builders.glob("*.gpg"))
     if not keys:
@@ -57,38 +81,53 @@ def keyring(home, builders, pins):
     listing = gpg(home, "--with-colons", "--fixed-list-mode", "--list-keys")
     if listing.returncode != 0:
         refuse(TOOLING, f"gpg could not list the builder keys: {listing.stderr.strip()}")
-    primaries, owner, kind, primary = set(), {}, None, None
-    for line in listing.stdout.splitlines():
-        fields = line.split(":")
-        if fields[0] in ("pub", "sub"):
-            kind = fields[0]
-        elif fields[0] == "fpr" and kind:
-            if kind == "pub":
-                primary = fields[9]
-                primaries.add(primary)
-            owner[fields[9][-16:]] = primary
-            kind = None
-    if primaries != pins:
-        refuse(INTEGRITY, f"the builder keys are not the pinned ones: extra {sorted(primaries - pins)}, missing {sorted(pins - primaries)}")
-    return owner
+    try:
+        return key_owners(listing.stdout, pins)
+    except Refused as e:
+        refuse(INTEGRITY, str(e))
 
 
-def signers(report, owner, min_good):
+def good_builders(status, owners):
+    prefix = "[GNUPG:] "
+    sigs = []
+    for line in status.splitlines():
+        if not line.startswith(prefix):
+            continue
+        word, *rest = line[len(prefix):].split()
+        if word == "NEWSIG" or not sigs:
+            sigs.append({})
+        sig = sigs[-1]
+        if word in ("GOODSIG", "EXPSIG", "EXPKEYSIG", "REVKEYSIG", "BADSIG", "ERRSIG") and rest:
+            sig["status"], sig["key"] = word, rest[0]
+        elif word == "VALIDSIG" and len(rest) >= 10:
+            sig["fpr"], sig["primary"] = rest[0], rest[9]
+    builders = {}
+    for sig in sigs:
+        if sig.get("status") != "GOODSIG":
+            continue
+        fpr, primary = sig.get("fpr"), sig.get("primary")
+        if fpr is None:
+            raise Refused(f"ambiguous signature: GnuPG called key {sig['key']} good but gave no VALIDSIG fingerprint")
+        if sig["key"] != fpr and sig["key"][-16:] != fpr[-16:]:
+            raise Refused(f"ambiguous signature: GOODSIG names key {sig['key']}, VALIDSIG names {fpr}")
+        if owners.get(fpr) != primary:
+            raise Refused(f"ambiguous signature: VALIDSIG says {fpr} belongs to {primary}, the pinned keyring says {owners.get(fpr)}")
+        builders.setdefault(primary, fpr)
+    return builders
+
+
+def signers(report, home, asc, sums, owners, min_good):
     untrusted = report.get("good_untrusted_sigs") or []
     if untrusted:
         refuse(INTEGRITY, f"good signatures from keys outside the pinned list: {untrusted}")
-    builders = {}
-    for text in report.get("good_trusted_sigs") or []:
-        m = SIGDATA.match(text)
-        if not m:
-            refuse(INTEGRITY, f"verify.py reported a signature this installer cannot read: {text}")
-        key, name, _, status = m.groups()
-        primary = owner.get(key[-16:])
-        if primary is not None and status == "":
-            builders.setdefault(primary, {"builder": primary, "key": key, "name": name})
+    status = gpg(home, "--status-fd", "1", "--verify", str(asc), str(sums))
+    try:
+        builders = good_builders(status.stdout, owners)
+    except Refused as e:
+        refuse(INTEGRITY, str(e))
     if len(builders) < min_good:
         refuse(INTEGRITY, f"{len(builders)} distinct pinned builders signed with good keys (not expired or revoked); at least {min_good} are required")
-    return sorted(builders.values(), key=lambda b: b["builder"])
+    return [{"builder": primary, "key": fpr} for primary, fpr in sorted(builders.items())]
 
 
 def unsafe(member):
@@ -181,10 +220,10 @@ def main():
         tarball, sums, asc, verify_py = (copies / p.name for p in (tarball, sums, asc, args.verify_py))
         if sha256(verify_py) != args.verify_py_sha256:
             refuse(INTEGRITY, f"{args.verify_py} is not the pinned verify.py")
-        owner = keyring(home, args.builders, pins)
+        owners = keyring(home, args.builders, pins)
         run = subprocess.run(
             [sys.executable, "-I", str(verify_py), "--json", "--min-good-sigs", str(args.min_good_sigs),
-             "--trusted-keys", ",".join(sorted(owner)), "bin", "--sums-sig-file", str(asc), str(sums), str(tarball)],
+             "--trusted-keys", ",".join(sorted({fpr[-16:] for fpr in owners})), "bin", "--sums-sig-file", str(asc), str(sums), str(tarball)],
             capture_output=True, text=True, cwd=work, env={**os.environ, "GNUPGHOME": str(home), "LANGUAGE": "en"})
         if run.returncode != 0:
             last = (run.stderr.strip().splitlines() or ["no output"])[-1]
@@ -196,7 +235,7 @@ def main():
         digest = sha256(tarball)
         if report.get("verified_binaries") != {str(tarball): digest}:
             refuse(INTEGRITY, f"verify.py did not verify exactly {tarball.name} at {digest}: {report.get('verified_binaries')}")
-        counted = signers(report, owner, args.min_good_sigs)
+        counted = signers(report, home, asc, sums, owners, args.min_good_sigs)
         found = unpack(tarball, args.version, work)
         changed = install(found, args.prefix)
     finally:
