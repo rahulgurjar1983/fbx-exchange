@@ -15165,3 +15165,31 @@ async fn funding_stop_changes_once_and_refuses_a_repeat() {
     ))
     .await;
 }
+
+#[tokio::test]
+async fn reference_price_is_unavailable_while_the_clock_is_in_a_fault() {
+    let (s, clock, feed) = price_server().await;
+    feed.set(Some(quote_at(6_543_210, clock.now_utc())));
+    assert_eq!(
+        reference_price(&s, "BTC").await,
+        (200, json!({"price": "65432.10", "age_ms": 0})),
+        "a fresh quote on a trusted clock"
+    );
+    clock.set_health(ClockHealth {
+        synced: false,
+        ..HEALTHY
+    });
+    feed.set(Some(quote_at(6_543_210, clock.now_utc())));
+    assert_eq!(
+        reference_price(&s, "BTC").await,
+        (503, json!({"code": "price"})),
+        "no price while the clock is in a fault"
+    );
+    clock.set_health(HEALTHY);
+    feed.set(Some(quote_at(6_543_210, clock.now_utc())));
+    assert_eq!(
+        reference_price(&s, "BTC").await,
+        (200, json!({"price": "65432.10", "age_ms": 0})),
+        "the fresh price once the fault clears"
+    );
+}
