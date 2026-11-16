@@ -25,6 +25,19 @@ runs="$(grep -c '^  run "[a-z0-9_]*"\.\.\. pass$' <<<"$log" || true)"
 [ "$declared" -gt 0 ] && [ "$runs" = "$declared" ] || { echo "FAIL: terraform test passed $runs of $declared declared runs" >&2; exit 1; }
 echo "PASS: terraform test, every one of $runs runs passed offline on mock providers"
 
+rendered="$(mktemp -d)"
+trap 'rm -rf "$rendered"' EXIT
+ANSIBLE_LOCALHOST_WARNING=False ANSIBLE_INVENTORY_UNPARSED_WARNING=False ansible localhost -i localhost, -c local -m ansible.builtin.template \
+  -a "src=$pilot/ansible/cloudwatch-agent.json.j2 dest=$rendered/cloudwatch-agent.json" -e "@$pilot/ansible/pins.json" \
+  -e "ansible_python_interpreter=$(command -v python3)" >/dev/null
+grep -q 'src: cloudwatch-agent.json.j2' "$pilot/ansible/node.yml" || { echo "FAIL: node.yml does not write cloudwatch-agent.json.j2" >&2; exit 1; }
+log="$("${offline[@]}" terraform -chdir="$module" test -test-directory=agent -var "agent_config=\"$rendered/cloudwatch-agent.json\"" -no-color 2>&1)" || { printf '%s\n' "$log"; echo "FAIL: terraform test agent" >&2; exit 1; }
+grep '\.\.\. \(pass\|fail\|skip\)$' <<<"$log"
+declared="$(cat "$module"/agent/*.tftest.hcl | grep -c '^run "' || true)"
+runs="$(grep -c '^  run "[a-z0-9_]*"\.\.\. pass$' <<<"$log" || true)"
+[ "$declared" -gt 0 ] && [ "$runs" = "$declared" ] || { echo "FAIL: terraform test agent passed $runs of $declared declared runs" >&2; exit 1; }
+echo "PASS: terraform test agent, the disk alarm's namespace, metric and dimensions and the measurement log group are the ones the CloudWatch agent configuration rendered by Ansible publishes"
+
 if log="$("${offline[@]}" terraform -chdir="$module" test -test-directory=guards -no-color 2>&1)"; then
   printf '%s\n' "$log"; echo "FAIL: terraform test guards tore down the node volume; prevent_destroy did not hold" >&2; exit 1
 fi
@@ -39,7 +52,7 @@ if [ "$(cat "$module"/*.tf | grep -c '^provider "aws"')" != 1 ] || grep -q '^\s*
   echo "FAIL: the module has another aws provider configuration than the one with allowed_account_ids and default_tags" >&2; exit 1
 fi
 plain="$(mktemp -d)"
-trap 'rm -rf "$plain"' EXIT
+trap 'rm -rf "$rendered" "$plain"' EXIT
 mkdir "$plain/.terraform"
 cp "$module"/*.tf "$module/.terraform.lock.hcl" "$plain/"
 ln -s "$module/.terraform/providers" "$plain/.terraform/providers"
@@ -92,9 +105,9 @@ python3 -I "$root/check/bitcoin_conf_selftest.py"
 python3 -I "$root/check/pilot_node_plan_selftest.py"
 
 fake="$(mktemp -d)"
-trap 'rm -rf "$plain" "$fake"' EXIT
+trap 'rm -rf "$rendered" "$plain" "$fake"' EXIT
 mkdir -p "$fake/bin" "$fake/config"
-for tool in terraform ansible-playbook session-manager-plugin ssh; do
+for tool in terraform ansible-playbook ssh; do
   cat > "$fake/bin/$tool" <<'FAKE'
 #!/usr/bin/env bash
 printf '%s data=%s umask=%s %s\n' "$(basename "$0")" "${TF_DATA_DIR:-}" "$(umask)" "$*" >> "$FAKE_LOG"
@@ -107,6 +120,7 @@ case "$*" in
   "sts get-caller-identity --query Account --output text") echo "$FAKE_ACCOUNT" ;;
 esac
 FAKE
+printf '#!/usr/bin/env bash\n[ "$*" = --version ] && echo 1.2.896.0\n' > "$fake/bin/session-manager-plugin"
 chmod +x "$fake/bin/"*
 echo "alert_email = \"alerts@example.invalid\"" > "$fake/config/pilot-node.tfvars"
 echo "ssh-ed25519 AAAA test" > "$fake/config/pilot-node-ssh.pub"
@@ -120,6 +134,25 @@ for script in tf.sh state-bucket.sh play.sh; do
   if grep -v '^aws sts get-caller-identity ' "$fake/log" | grep -q .; then cat "$fake/log"; echo "FAIL: $script acted before it refused another account" >&2; exit 1; fi
 done
 echo "PASS: tf.sh, state-bucket.sh and play.sh refuse credentials of any account but 688090942172 before they call anything else"
+
+smp_url=https://s3.amazonaws.com/session-manager-downloads/plugin/1.2.896.0/ubuntu_64bit/session-manager-plugin.deb
+smp_sha=53f51fcc67314a4bf85888a38a3967cd41f8d0f28a60a9469a63acf935ba713e
+mkdir -p "$fake/old" "$fake/none"
+printf '#!/usr/bin/env bash\n[ "$*" = --version ] && echo 1.2.835.0\n' > "$fake/old/session-manager-plugin"
+cp "$fake/bin/aws" "$fake/bin/terraform" "$fake/bin/ansible-playbook" "$fake/bin/ssh" "$fake/none/"
+cp "$fake/none/"* "$fake/old/"
+chmod +x "$fake/old/"* "$fake/none/"*
+for case in old none; do
+  : > "$fake/log"
+  if env PATH="$fake/$case:/usr/bin:/bin" FAKE_LOG="$fake/log" FAKE_ACCOUNT=688090942172 FBX_PILOT_CONFIG="$fake/config" bash "$pilot/play.sh" "$(git -C "$root" rev-parse HEAD)" 2>"$fake/err"; then
+    echo "FAIL: play.sh ran without session-manager-plugin 1.2.896.0 ($case)" >&2; exit 1
+  fi
+  for needle in "session-manager-plugin 1.2.896.0 is required" "$smp_url" "$smp_sha"; do
+    grep -qF "$needle" "$fake/err" || { cat "$fake/err"; echo "FAIL: play.sh did not name the pinned session-manager-plugin install ($case): $needle" >&2; exit 1; }
+  done
+  if grep -q . "$fake/log"; then cat "$fake/log"; echo "FAIL: play.sh acted before it refused a missing or other session-manager-plugin ($case)" >&2; exit 1; fi
+done
+echo "PASS: play.sh refuses a missing or other session-manager-plugin before it calls anything, and names AWS's .deb with its pinned SHA-256"
 
 : > "$fake/log"
 as 688090942172 bash "$pilot/tf.sh" plan

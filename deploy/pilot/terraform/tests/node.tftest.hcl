@@ -200,11 +200,11 @@ run "the_custody_instance_requires_imdsv2" {
   }
 }
 
-run "the_node_volume_is_250_gb_of_encrypted_gp3_in_the_custody_zone" {
+run "the_node_volume_is_300_gib_of_encrypted_gp3_in_the_custody_zone" {
   command = plan
   assert {
-    condition     = aws_ebs_volume.node.size == 250 && aws_ebs_volume.node.type == "gp3" && aws_ebs_volume.node.encrypted
-    error_message = "the node volume is not 250 GB of encrypted gp3."
+    condition     = aws_ebs_volume.node.size == 300 && aws_ebs_volume.node.type == "gp3" && aws_ebs_volume.node.encrypted
+    error_message = "the node volume is not 300 GiB of encrypted gp3."
   }
   assert {
     condition     = aws_ebs_volume.node.availability_zone == aws_subnet.private.availability_zone

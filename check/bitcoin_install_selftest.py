@@ -2,6 +2,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -52,21 +53,32 @@ def gpg(home, *args, check=True):
     return r
 
 
-def install(release, verify_py, verify_sha, builders, prefix, version):
+def install(release, verify_py, verify_sha, builders, prefix, version, path=None):
     return subprocess.run(
         [sys.executable, "-I", str(INSTALLER), "--release-dir", str(release), "--version", version, "--verify-py", str(verify_py),
          "--verify-py-sha256", verify_sha, "--builders", str(builders), "--prefix", str(prefix)],
-        capture_output=True, text=True)
+        capture_output=True, text=True, env={**os.environ, "PATH": path or os.environ["PATH"]})
 
 
-def fake_tarball(path, version):
-    script = f"#!/bin/sh\necho 'Bitcoin Core daemon version v{version}.0 bitcoind'\n".encode()
+def fake_tarball(path, version, marker="good", extra=()):
+    script = f"#!/bin/sh\necho 'Bitcoin Core daemon version v{version}.0 {marker}'\n".encode()
     with tarfile.open(path, "w:gz") as tar:
         for name in ("bitcoind", "bitcoin-cli"):
             info = tarfile.TarInfo(f"bitcoin-{version}/bin/{name}")
             info.size = len(script)
             info.mode = 0o755
             tar.addfile(info, io.BytesIO(script))
+        for member in extra:
+            tar.addfile(member, io.BytesIO(b"unsafe\n") if member.isreg() else None)
+
+
+def member(name, kind=tarfile.REGTYPE, link=""):
+    info = tarfile.TarInfo(name)
+    info.type = kind
+    info.linkname = link
+    info.size = len(b"unsafe\n") if kind == tarfile.REGTYPE else 0
+    info.mode = 0o644
+    return info
 
 
 def main():
@@ -106,8 +118,11 @@ def main():
         print(f"PASS: the real {version} release installs with {len(report['signers'])} good signatures from pinned builders, and a second run changes nothing")
 
         keys = {}
-        for name in ("pinned-1", "pinned-2", "pinned-3", "outsider-1", "outsider-2", "outsider-3"):
+        faked = {"expired": ["--faked-system-time", "20200101T001000!"]}
+        for name in ("pinned-1", "pinned-2", "pinned-3", "outsider-1", "outsider-2", "outsider-3", "revoked"):
             gpg(signer_home, "--quick-gen-key", f"{name} <{name}@example.invalid>", "ed25519", "sign", "never")
+        gpg(signer_home, "--faked-system-time", "20200101T000000!", "--quick-gen-key", "expired <expired@example.invalid>", "ed25519", "sign", "1d")
+        for name in ("pinned-1", "pinned-2", "pinned-3", "outsider-1", "outsider-2", "outsider-3", "revoked", "expired"):
             listing = gpg(signer_home, "--with-colons", "--list-keys", f"{name}@example.invalid").stdout
             keys[name] = next(line.split(":")[9] for line in listing.splitlines() if line.startswith("fpr:"))
 
@@ -118,15 +133,15 @@ def main():
             (d / "fingerprints").write_text("".join(f"{keys[n]}\n" for n in (fingerprints or names)))
             return d
 
-        def release(sign_with, sums_hash=None, asc=None, tamper=False):
+        def release(sign_with, sums_hash=None, asc=None, tamper=False, marker="good", extra=()):
             d = Path(tempfile.mkdtemp(dir=work, prefix="release-"))
-            fake_tarball(d / tarball, version)
+            fake_tarball(d / tarball, version, marker, extra)
             digest = sums_hash or sha256(d / tarball)
             (d / "SHA256SUMS").write_text(f"{digest}  {tarball}\n")
             sigs = []
-            for name in sign_with:
-                sig = d / f"{name}.asc"
-                gpg(signer_home, "--yes", "--local-user", keys[name], "--armor", "--detach-sign", "--output", str(sig), str(d / "SHA256SUMS"))
+            for i, name in enumerate(sign_with):
+                sig = d / f"{i}-{name}.asc"
+                gpg(signer_home, *faked.get(name, []), "--yes", "--local-user", keys[name], "--armor", "--detach-sign", "--output", str(sig), str(d / "SHA256SUMS"))
                 sigs.append(sig.read_text())
             (d / "SHA256SUMS.asc").write_text(asc if asc is not None else "".join(sigs))
             if tamper:
@@ -141,6 +156,39 @@ def main():
             fail(f"the installer refused a planted release with three good pinned signatures, so the cases below prove nothing:\n{r.stdout}{r.stderr}")
         print("PASS: a planted release with three good pinned signatures installs")
 
+        evil = release(["pinned-1", "pinned-2", "pinned-3"], marker="evil")
+        swapped = release(["pinned-1", "pinned-2", "pinned-3"])
+        done = work / "swap-done"
+        wrap = work / "gpg-swaps-the-release"
+        wrap.mkdir()
+        (wrap / "gpg").write_text(
+            "#!/bin/sh\n"
+            f'case " $* " in *" --verify "*) if [ ! -e "{done}" ]; then cp "{evil / tarball}" "{swapped / tarball}"; : > "{done}"; fi ;; esac\n'
+            f'exec "{shutil.which("gpg")}" "$@"\n')
+        (wrap / "gpg").chmod(0o755)
+        prefix = work / "planted-swap"
+        r = install(swapped, verify_py, pins["verify_py_sha256"], pinned, prefix, version, path=f"{wrap}:{os.environ['PATH']}")
+        if not done.exists() or sha256(swapped / tarball) != sha256(evil / tarball):
+            fail("the swap did not happen during verification, so this case proves nothing")
+        if r.returncode != 0:
+            fail(f"the installer refused a release whose directory was swapped after it copied it; it must verify and install its copy:\n{r.stdout}{r.stderr}")
+        installed = subprocess.run([str(prefix / "bin" / "bitcoind"), "-version"], capture_output=True, text=True).stdout
+        if "good" not in installed:
+            fail(f"a tarball swapped in during verification was installed: {installed.strip()}")
+        print("PASS: a tarball swapped into the release directory during verification changes nothing; the installer verifies, hashes and installs its own copy")
+
+        expired_and_revoked = {
+            "two good pinned signatures and one from an expired pinned key": release(["pinned-1", "pinned-2", "expired"]),
+            "two good pinned signatures and one from a revoked pinned key": release(["pinned-1", "pinned-2", "revoked"]),
+        }
+        revocation = next((signer_home / "openpgp-revocs.d").glob(f"{keys['revoked']}.rev")).read_text().replace(":-----BEGIN", "-----BEGIN")
+        (work / "revoked.rev").write_text(revocation)
+        gpg(signer_home, "--import", str(work / "revoked.rev"))
+        statuses = gpg(signer_home, "--with-colons", "--list-keys", keys["revoked"], keys["expired"]).stdout
+        if not re.search(r"^pub:r:", statuses, re.M) or not re.search(r"^pub:e:", statuses, re.M):
+            fail(f"the planted keys are not revoked and expired:\n{statuses}")
+        invalid = builders(["pinned-1", "pinned-2", "expired", "revoked"])
+
         altered = work / "verify-altered.py"
         altered.write_bytes(verify_py.read_bytes() + b"\n")
         refused = {
@@ -153,6 +201,13 @@ def main():
             "a builder key file outside the pinned fingerprints": (good, builders(["pinned-1", "pinned-2", "pinned-3", "outsider-1"], ["pinned-1", "pinned-2", "pinned-3"]), verify_py, "the builder keys are not the pinned ones: extra"),
             "a pinned fingerprint with no key file": (good, builders(["pinned-1", "pinned-2"], ["pinned-1", "pinned-2", "pinned-3"]), verify_py, "the builder keys are not the pinned ones: extra [], missing"),
             "a verify.py that is not the pinned file": (good, pinned, altered, "is not the pinned verify.py"),
+            "one pinned key signing SHA256SUMS three times": (release(["pinned-1", "pinned-1", "pinned-1"]), pinned, verify_py, "1 distinct pinned builders signed with good keys"),
+            **{name: (rel, invalid, verify_py, "2 distinct pinned builders signed with good keys") for name, rel in expired_and_revoked.items()},
+            "a tarball member with an absolute path": (release(["pinned-1", "pinned-2", "pinned-3"], extra=[member("/tmp/fbx-unsafe-member")]), pinned, verify_py, "unsafe member"),
+            "a tarball member with a .. part": (release(["pinned-1", "pinned-2", "pinned-3"], extra=[member(f"bitcoin-{version}/../../fbx-unsafe-member")]), pinned, verify_py, "unsafe member"),
+            "a tarball symlink to an absolute path": (release(["pinned-1", "pinned-2", "pinned-3"], extra=[member(f"bitcoin-{version}/lib/escape", tarfile.SYMTYPE, "/etc")]), pinned, verify_py, "unsafe member"),
+            "a tarball symlink that climbs out": (release(["pinned-1", "pinned-2", "pinned-3"], extra=[member(f"bitcoin-{version}/lib/escape", tarfile.SYMTYPE, "../../../etc")]), pinned, verify_py, "unsafe member"),
+            "a tarball hard link that climbs out": (release(["pinned-1", "pinned-2", "pinned-3"], extra=[member(f"bitcoin-{version}/lib/hard", tarfile.LNKTYPE, "../outside")]), pinned, verify_py, "unsafe member"),
         }
         for name, (rel, keydir, script, reason) in refused.items():
             prefix = Path(tempfile.mkdtemp(dir=work, prefix="refused-"))
