@@ -526,9 +526,24 @@ impl<'de> Deserialize<'de> for Nonce {
     }
 }
 
-/// An optional whole-number change.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+/// An optional whole-number change, at most 2^53 - 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Change(pub Option<u64>);
+
+impl<'de> Deserialize<'de> for Change {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match Value::deserialize(deserializer)? {
+            Value::Null => Ok(Self(None)),
+            value => value
+                .as_u64()
+                .filter(|index| *index <= MAX_JSON_INT)
+                .map(|index| Self(Some(index)))
+                .ok_or_else(|| {
+                    de::Error::custom("a change that is not an integer up to 2^53 - 1 or null")
+                }),
+        }
+    }
+}
 
 /// An optional record time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

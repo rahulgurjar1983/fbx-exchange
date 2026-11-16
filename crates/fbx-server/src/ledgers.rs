@@ -3110,7 +3110,8 @@ impl Ledgers {
 
     /// Books a reopening [`Self::reopen_check`] checked, journaled at `position`: the reverse of
     /// its completion. The withdrawal is `in_flight` again. Records how many records the call
-    /// wrote: three when another attempt's live paid-twice record is reversed and completed too.
+    /// wrote: three when another attempt's live paid-twice record is reversed and completed too,
+    /// which a not-paid resolution's reopening never does ([`Self::reopen_check`]).
     pub(crate) fn reopened(
         &mut self,
         id: u64,
@@ -3119,15 +3120,6 @@ impl Ledgers {
         position: Position,
     ) -> Result<Settles, WriterError> {
         let w = self.withdrawal_mut(id)?;
-        let records = if w
-            .paid_twice
-            .iter()
-            .any(|o| o.ended.is_none() && o.attempt != attempt)
-        {
-            3
-        } else {
-            1
-        };
         let resolution = w
             .resolutions
             .iter_mut()
@@ -3142,6 +3134,15 @@ impl Ledgers {
             )
         } else {
             (true, State::InFlight, false, 0)
+        };
+        let records = if paid
+            && w.paid_twice
+                .iter()
+                .any(|o| o.ended.is_none() && o.attempt != attempt)
+        {
+            3
+        } else {
+            1
         };
         let fee = if paid {
             let c = w

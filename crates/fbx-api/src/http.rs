@@ -2275,11 +2275,12 @@ fn address_requests<C: Clock + 'static, F: Feed>(
     service: &Service<C, F>,
     rail: &str,
 ) -> Result<Vec<AccountId>, crate::CustodyError> {
-    if service.outage() {
+    if service.outage() || !service.writer().lease_valid() {
         Err(crate::CustodyError::Failed(
             "records unavailable".to_owned(),
         ))
     } else {
+        service.journal_rail(rail)?;
         Ok(service.writer().address_requests(rail))
     }
 }
@@ -2657,6 +2658,7 @@ fn watch<C: Clock + 'static, F: Feed>(
             "records unavailable".to_owned(),
         ))
     } else {
+        service.journal_rail(rail)?;
         Ok(service.writer().watch(rail))
     }
 }
@@ -2670,6 +2672,7 @@ fn withdrawals<C: Clock + 'static, F: Feed>(
             "records unavailable".to_owned(),
         ))
     } else {
+        service.journal_rail(rail)?;
         Ok(service.writer().withdrawals(rail))
     }
 }
@@ -2683,6 +2686,7 @@ fn cursors<C: Clock + 'static, F: Feed>(
             "records unavailable".to_owned(),
         ))
     } else {
+        service.journal_rail(rail)?;
         Ok(service.writer().cursors(rail))
     }
 }

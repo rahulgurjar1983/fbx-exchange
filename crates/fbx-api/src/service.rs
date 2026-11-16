@@ -395,6 +395,7 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
         deposits: Vec<PendingDeposit>,
         mut attempts: Vec<PendingAttempt>,
     ) -> Result<(), CustodyError> {
+        self.journal_rail(rail)?;
         self.check_custody_row(holder, token).await?;
         self.prune_pending();
         attempts
@@ -484,6 +485,7 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
         rail: &str,
         address: String,
     ) -> Result<Position, CustodyError> {
+        self.journal_rail(rail)?;
         self.check_custody(holder, token)?;
         self.custody_address_checked(account, rail, address).await
     }
@@ -518,6 +520,7 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
         identity: Identity,
         block: Block,
     ) -> Result<(Position, DispositionView), CustodyError> {
+        self.journal_rail(rail)?;
         self.check_custody(holder, token)?;
         self.custody_credit_checked(rail, identity, block).await
     }
@@ -831,6 +834,7 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
         feed: fbx_journal::Feed,
         position: Block,
     ) -> Result<Position, CustodyError> {
+        self.journal_rail(rail)?;
         self.check_custody(holder, token)?;
         let reading = self.read();
         let (now, _) = self.stamp(&reading);
@@ -871,6 +875,9 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
         cut: Position,
         reading: fbx_server::ChainReading,
     ) -> Result<(Position, i128), CustodyError> {
+        for height in &reading.heights {
+            self.journal_rail(&height.rail)?;
+        }
         self.check_custody(holder, token)?;
         let live = self.read();
         let (now, _) = self.stamp(&live);
@@ -898,6 +905,7 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
         rail: &str,
         address: String,
     ) -> Result<Position, CustodyError> {
+        self.journal_rail(rail)?;
         let reading = self.read();
         let (now, _) = self.stamp(&reading);
         let position = self
@@ -1314,6 +1322,21 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
     #[must_use]
     pub fn status(&self) -> Status {
         self.status.clone()
+    }
+
+    /// Checks that `rail` is one of the journal's rails: a request names only those (record
+    /// format 2, section 4, "Rail id"; spec 1o section 3, "Shape"). A journal with no rails, a
+    /// format-1 one, has no rail grammar to hold a request to, and its writer refuses the call.
+    ///
+    /// # Errors
+    /// A rail outside a journal's rails is malformed.
+    pub fn journal_rail(&self, rail: &str) -> Result<(), CustodyError> {
+        let rails = self.writer.custody_rails();
+        if rails.is_empty() || rails.iter().any(|r| r.id == rail) {
+            Ok(())
+        } else {
+            Err(CustodyError::Malformed)
+        }
     }
 
     /// The writer.
