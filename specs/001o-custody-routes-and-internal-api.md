@@ -285,7 +285,7 @@ second identical call does:
 | `POST cut` | `{asset}` | **allocates again**: the new pair replaces the outstanding one | `cut` (`generation`, `seq`), `owed`; no record, no `first` |
 | `POST reconcile` | `{asset, cut, heights, holdings, final_unjournaled_in, final_unjournaled_out, foreign}` | **refused** (a second `reconciliation` of a cut is refused, not answered); `no_cut` when no pair is outstanding | `difference` |
 | `GET journal` | | read | `launch`, `mainnet`, `rails` |
-| `GET reference_price?asset=` | | read | `price`; 503 `price` when the exchange has none |
+| `GET reference_price?asset=` | | read | `price`, `age_ms`; 503 `price` when no exchange price counts |
 | `GET rail_state?rail=` | | read | `paused`, `closing`, `funding_stop`, `house`, `wallets` |
 | `POST rail_pause` | `{rail, cause}` | answers the record of its cause while that cause is live; once a `rail_resumed` ends it, a call **writes a new record** | |
 | `POST funding_stop` | `{rail, on}` | **refused**: spec 1c takes a `funding_stop` only when `on` changes the flag | |
@@ -327,13 +327,20 @@ record kind, no change to replay or to encoding 4.
   service checks `FBX_CUSTODY_JOURNAL` and `FBX_CUSTODY_RAILS` against this answer before its first
   `lease`.
 - **`reference_price`** takes `asset`, one of `BTC`, `ETH`, `TRX` and `USDT`; any other value, a
-  missing `asset` or another parameter is 400. `price` is spec 1's reference price (rule 3: the
-  last clearing price while under 10 minutes old, else the feed's mid while under 10 seconds old
-  and at most 1 second ahead), read when the service task takes the call, with the clock the order
-  path uses; no other source and no other freshness rule. Its tick is 0.01 USDT for one whole BTC,
-  so `price` is a decimal with two places (6,543,210 ticks is `"65432.10"`), and it is US dollars
-  because spec 1m section 3 values a USDT at 1. Only `BTC` has a market, so every other asset, and
-  `BTC` with no reference price, is 503 `{"code":"price"}`.
+  missing `asset` or another parameter is 400. Its candidates are spec 1 rule 3's two exchange
+  prices: the last clearing price and the feed's mid. A candidate **counts** only while its own
+  time is at most 5 minutes before now, spec 1m section 3's bound ("A price older than 5 minutes
+  ... counts as no price"; `fbx-budget`), and at most 1 second after it, rule 3's bound for the
+  feed. Now is the clock the order path reads, when the service task takes the call. `price` is
+  the **highest** candidate that counts, and `age_ms` its age in whole milliseconds (0 when it is
+  dated ahead); with none counting the answer is 503 `{"code":"price"}`. The highest is the safe
+  choice: the service values holdings at this price, so a higher price raises the valuation and
+  the funding stop comes on earlier, never later, and an older or lower candidate never hides a
+  higher current one. This rule is the custody call's alone; the reference that orders and seals
+  use stays rule 3's (the last clear while under 10 minutes old, else the feed's mid while under 10
+  seconds old). The tick is 0.01 USDT for one whole BTC, so `price` is a decimal with two places
+  (6,543,210 ticks is `"65432.10"`), and it is US dollars because spec 1m section 3 values a USDT
+  at 1. Only `BTC` has a market, so every other asset is 503 `{"code":"price"}`.
 - **`rail_state`** takes `rail`. On every journal: `house` is `{address, position}` for the rail's
   first journaled `house_address` (the lowest `seq` on the active chain), or `null` when it has
   none. Every journal but a mainnet one answers `paused` `[]`, `closing` and `funding_stop` false,
@@ -366,10 +373,10 @@ Where spec 3a-3 section 6 and this spec differ, this spec's rule holds: `paused`
 their record's `position` (3a-3 lists causes only), so the service can tell a cause's record from
 another; `house` names the first house address when a rail has several and `null` when it has
 none (3a-3 assumes exactly one); `rail_pause` refuses `operator` as malformed (3a-3 does not
-restrict the cause); and the reference price keeps spec 1 rule 3's 10-minute bound for the last
-clear, where spec 1m section 3 counts a price older than 5 minutes as none. The service takes the
-highest of this price and two fresh sources (3a-3 section 6g), so an older reference can only
-raise the valuation and move the funding stop earlier, never later.
+restrict the cause); and `reference_price` answers its price's age beside the price (3a-3 asks
+for the price alone), while counting no candidate older than spec 1m's 5 minutes, so a stale
+exchange price is no price and the funding stop comes on, as spec 1m section 3 and 3a-3 section
+6g require.
 
 ## 4. The custody lease
 
@@ -540,12 +547,18 @@ Each is a test named for its outcome, and each fails without its code.
     `mainnet` and the rails in force: false and the launch's rails on a test journal after a
     snapshot restore, true and the three mainnet rails on spec 1c section 7's mainnet journal after
     a replay; a query parameter is 400 (`journal_returns_launch_hash_mainnet_and_rails`).
-28. **The reference price is spec 1's, per whole BTC, or 503.** With the feed's mid at 6,543,210
-    ticks the price is `"65432.10"`, at 7 ticks `"0.07"`; with no quote, a quote 10 seconds old,
-    one more than 1 second ahead, and for `ETH`, `TRX` and `USDT`, it is 503 `price`; a fresh quote
-    serves again; a bad or missing `asset` is 400
+28. **The custody price is the highest exchange price that counts, per whole BTC, or 503.** With
+    the feed's mid at 6,543,210 ticks the price is `"65432.10"`, at 7 ticks `"0.07"`, each with its
+    age; a quote 10 seconds old still counts; with no quote, a quote 5 minutes and 1 microsecond
+    old, one more than 1 second ahead, and for `ETH`, `TRX` and `USDT`, it is 503 `price`; a fresh
+    quote serves again; a bad or missing `asset` is 400
     (`reference_price_is_in_dollars_per_whole_asset`,
-    `reference_price_fails_when_no_usable_price_exists`).
+    `reference_price_fails_when_no_usable_price_exists`). On the service, with an injected clock
+    and feed: a clear exactly 5 minutes old counts and one 5 minutes and 1 microsecond old does
+    not (`custody_price_counts_a_clear_only_while_it_is_at_most_five_minutes_old`); a stale low
+    clear beside a fresh higher feed answers the feed, a fresh low clear beside a fresh higher feed
+    answers the feed, a fresh higher clear beside a fresh lower feed answers the clear, and both
+    stale is no price (`custody_price_is_the_highest_candidate_that_counts`).
 29. **Reads need no custody lease.** With no lease granted, and while another holder's lease is
     live, `journal` and `reference_price` answer 200 and the journal's head and the lease's token
     stay where they were (`journal_and_price_reads_need_no_custody_lease`).
