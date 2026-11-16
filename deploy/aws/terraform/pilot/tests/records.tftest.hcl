@@ -12,6 +12,8 @@ variables {
   ssh_public_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEexampleexampleexampleexampleexampleexample test"
   exchange_ami   = "ami-0123456789abcdef0"
   verifier_ami   = "ami-0fedcba9876543210"
+  alert_email    = "alerts@example.invalid"
+  budget_usd     = "60"
 }
 
 run "buckets_are_private" {
@@ -243,9 +245,23 @@ run "the_operator_alone_manages_holds" {
       ]), "s3:GetObjectLegalHold") &&
       alltrue([
         for bucket in [var.primary_bucket, var.backup_bucket] : strcontains(aws_iam_role_policy.operator.policy, bucket)
-      ])
+      ]) &&
+      alltrue(flatten([
+        for policy in [
+          aws_iam_role_policy.writer.policy,
+          aws_iam_role_policy.verifier.policy,
+          aws_iam_role_policy.replication.policy,
+          aws_s3_bucket_policy.primary.policy,
+          aws_s3_bucket_policy.backup.policy,
+          ] : [
+          for statement in jsondecode(policy).Statement : [
+            for action in(can(tolist(statement.Action)) ? tolist(statement.Action) : [tostring(statement.Action)]) :
+            !contains(["s3:PutObjectLegalHold", "s3:*", "*"], action) && !(endswith(action, "*") && startswith("s3:PutObjectLegalHold", trimsuffix(action, "*")))
+          ] if statement.Effect == "Allow"
+        ]
+      ]))
     )
-    error_message = "the operator role does not apply and release holds in both buckets."
+    error_message = "the operator role does not apply and release holds in both buckets, or another role can."
   }
 }
 
@@ -307,6 +323,7 @@ run "the_replication_latency_alarm_watches_rtc" {
       aws_cloudwatch_metric_alarm.replication_latency.threshold == 900 &&
       aws_cloudwatch_metric_alarm.replication_latency.dimensions["SourceBucket"] == var.primary_bucket &&
       aws_cloudwatch_metric_alarm.replication_latency.dimensions["DestinationBucket"] == var.backup_bucket &&
+      aws_cloudwatch_metric_alarm.replication_latency.dimensions["RuleId"] == aws_s3_bucket_replication_configuration.primary.rule[0].id &&
       contains(aws_cloudwatch_metric_alarm.replication_latency.alarm_actions, "arn:aws:sns:${var.primary_region}:${var.aws_account_id}:fbx-pilot-alerts")
     )
     error_message = "the replication latency alarm does not watch the RTC threshold and page."
@@ -315,12 +332,15 @@ run "the_replication_latency_alarm_watches_rtc" {
 
 run "the_verifier_runs_on_the_spec_instance" {
   command = plan
+  variables {
+    verifier_host = true
+  }
   assert {
     condition = (
-      aws_instance.verifier.instance_type == "t4g.small" &&
-      aws_instance.verifier.iam_instance_profile == "fbx-pilot-verifier" &&
-      aws_instance.verifier.metadata_options[0].http_tokens == "required" &&
-      aws_instance.verifier.root_block_device[0].encrypted &&
+      aws_instance.verifier[0].instance_type == "t4g.small" &&
+      aws_instance.verifier[0].iam_instance_profile == "fbx-pilot-verifier" &&
+      aws_instance.verifier[0].metadata_options[0].http_tokens == "required" &&
+      aws_instance.verifier[0].root_block_device[0].encrypted &&
       aws_instance.exchange.iam_instance_profile == "fbx-pilot-writer" &&
       aws_instance.exchange.metadata_options[0].http_tokens == "required" &&
       aws_instance.exchange.root_block_device[0].encrypted
@@ -406,3 +426,205 @@ run "the_backup_takes_only_replicas" {
   }
 }
 
+
+run "the_primary_takes_only_seven_year_compliance_locks" {
+  command = plan
+  assert {
+    condition = (
+      anytrue([
+        for statement in jsondecode(aws_s3_bucket_policy.primary.policy).Statement :
+        try(
+          statement.Effect == "Deny" && statement.Principal == "*" &&
+          contains(tolist(statement.Action), "s3:PutObject") && contains(tolist(statement.Action), "s3:PutObjectRetention") &&
+          contains(can(tolist(statement.Resource)) ? tolist(statement.Resource) : [tostring(statement.Resource)], "arn:aws:s3:::${var.primary_bucket}/*") &&
+          jsonencode(keys(statement.Condition)) == jsonencode(["StringNotEquals"]) &&
+          statement.Condition.StringNotEquals == { "s3:object-lock-mode" = "COMPLIANCE" }
+        , false)
+      ]) &&
+      anytrue([
+        for statement in jsondecode(aws_s3_bucket_policy.primary.policy).Statement :
+        try(
+          statement.Effect == "Deny" && statement.Principal == "*" &&
+          contains(tolist(statement.Action), "s3:PutObject") && contains(tolist(statement.Action), "s3:PutObjectRetention") &&
+          contains(can(tolist(statement.Resource)) ? tolist(statement.Resource) : [tostring(statement.Resource)], "arn:aws:s3:::${var.primary_bucket}/*") &&
+          jsonencode(keys(statement.Condition)) == jsonencode(["NumericLessThanIfExists"]) &&
+          jsonencode(keys(statement.Condition.NumericLessThanIfExists)) == jsonencode(["s3:object-lock-remaining-retention-days"]) &&
+          tonumber(statement.Condition.NumericLessThanIfExists["s3:object-lock-remaining-retention-days"]) == floor(tonumber(replace(regex("pub const RECORD_RETENTION: Duration = ms\\(([0-9_]+)\\);", file("../../../../crates/fbx-budget/src/lib.rs"))[0], "_", "")) / 86400000) - 1 &&
+          tonumber(statement.Condition.NumericLessThanIfExists["s3:object-lock-remaining-retention-days"]) <= aws_s3_bucket_object_lock_configuration.primary.rule[0].default_retention[0].days
+        , false)
+      ]) &&
+      anytrue([
+        for statement in jsondecode(aws_s3_bucket_policy.primary.policy).Statement :
+        try(
+          statement.Effect == "Deny" && statement.Principal == "*" &&
+          contains(tolist(statement.Action), "s3:PutObject") && contains(tolist(statement.Action), "s3:PutObjectRetention") &&
+          try(statement.Condition.StringEquals["s3:object-lock-event-hold"], null) == "ON"
+        , false)
+      ])
+    )
+    error_message = "the primary takes a put without a compliance lock, with less than the exchange's retention, or with an event hold."
+  }
+}
+
+run "buckets_deny_deletes_of_objects_and_versions" {
+  command = plan
+  assert {
+    condition = alltrue([
+      for pair in [
+        [jsondecode(aws_s3_bucket_policy.primary.policy), "arn:aws:s3:::${var.primary_bucket}/*"],
+        [jsondecode(aws_s3_bucket_policy.backup.policy), "arn:aws:s3:::${var.backup_bucket}/*"],
+        ] : anytrue([
+          for statement in pair[0].Statement :
+          statement.Effect == "Deny" && statement.Principal == "*" && try(statement.Condition, null) == null &&
+          contains(can(tolist(statement.Resource)) ? tolist(statement.Resource) : [tostring(statement.Resource)], pair[1]) &&
+          contains(can(tolist(statement.Action)) ? tolist(statement.Action) : [tostring(statement.Action)], "s3:DeleteObject") &&
+          contains(can(tolist(statement.Action)) ? tolist(statement.Action) : [tostring(statement.Action)], "s3:DeleteObjectVersion")
+      ])
+    ])
+    error_message = "a records bucket does not deny every delete of an object and of a version."
+  }
+}
+
+run "only_this_account_publishes_alerts" {
+  command = plan
+  assert {
+    condition = (
+      anytrue([
+        for statement in jsondecode(aws_sns_topic_policy.alerts.policy).Statement :
+        statement.Effect == "Allow" &&
+        try(statement.Principal.Service, null) == "cloudwatch.amazonaws.com" &&
+        statement.Action == "sns:Publish" &&
+        try(statement.Condition.StringEquals["aws:SourceAccount"], null) == var.aws_account_id
+      ]) &&
+      alltrue([
+        for statement in jsondecode(aws_sns_topic_policy.alerts.policy).Statement :
+        try(statement.Condition.StringEquals["aws:SourceAccount"], null) == var.aws_account_id
+        if statement.Effect == "Allow"
+      ])
+    )
+    error_message = "the alerts topic takes alarms from CloudWatch without this account's condition, or another statement lacks it."
+  }
+}
+
+run "the_exchange_host_is_open_only_to_web_and_operator_ssh" {
+  command = plan
+  assert {
+    condition = (
+      aws_vpc_security_group_ingress_rule.exchange_ssh.cidr_ipv4 == var.operator_cidr &&
+      aws_vpc_security_group_ingress_rule.exchange_ssh.from_port == 22 &&
+      aws_vpc_security_group_ingress_rule.exchange_ssh.to_port == 22 &&
+      aws_vpc_security_group_ingress_rule.exchange_ssh.ip_protocol == "tcp" &&
+      alltrue([
+        for pair in [[aws_vpc_security_group_ingress_rule.exchange_http, 80], [aws_vpc_security_group_ingress_rule.exchange_https, 443]] :
+        pair[0].cidr_ipv4 == "0.0.0.0/0" && pair[0].from_port == pair[1] && pair[0].to_port == pair[1] && pair[0].ip_protocol == "tcp"
+      ]) &&
+      length(aws_instance.exchange.vpc_security_group_ids) == 1
+    )
+    error_message = "the exchange host opens more than 80 and 443 to all, or SSH beyond the operator's /32."
+  }
+}
+
+run "alerts_reach_the_owner_by_email" {
+  command = plan
+  assert {
+    condition = (
+      aws_sns_topic_subscription.alerts.protocol == "email" &&
+      aws_sns_topic_subscription.alerts.endpoint == var.alert_email &&
+      aws_sns_topic_subscription.alerts.topic_arn == "arn:aws:sns:${var.primary_region}:${var.aws_account_id}:fbx-pilot-alerts"
+    )
+    error_message = "no one is subscribed to the alerts topic by email."
+  }
+}
+
+run "an_alert_email_is_required" {
+  command = plan
+  variables {
+    alert_email = ""
+  }
+  expect_failures = [var.alert_email]
+}
+
+run "the_pilot_has_a_monthly_budget_alerting_at_50_80_and_100" {
+  command = plan
+  assert {
+    condition = (
+      aws_budgets_budget.pilot.budget_type == "COST" &&
+      aws_budgets_budget.pilot.limit_amount == var.budget_usd &&
+      aws_budgets_budget.pilot.limit_unit == "USD" &&
+      aws_budgets_budget.pilot.time_unit == "MONTHLY" &&
+      anytrue([for filter in aws_budgets_budget.pilot.cost_filter : filter.name == "TagKeyValue" && tolist(filter.values) == tolist(["user:fbx-env$pilot"])]) &&
+      length(aws_budgets_budget.pilot.notification) == 3 &&
+      sort([for n in aws_budgets_budget.pilot.notification : format("%03d", n.threshold)]) == tolist(["050", "080", "100"]) &&
+      alltrue([
+        for n in aws_budgets_budget.pilot.notification :
+        n.threshold_type == "PERCENTAGE" && n.notification_type == "ACTUAL" && n.comparison_operator == "GREATER_THAN" &&
+        tolist(n.subscriber_email_addresses) == tolist([var.alert_email])
+      ])
+    )
+    error_message = "the pilot has no monthly cost budget alerting the owner at 50, 80 and 100%."
+  }
+}
+
+run "a_budget_is_required" {
+  command = plan
+  variables {
+    budget_usd = "0"
+  }
+  expect_failures = [var.budget_usd]
+}
+
+run "the_operator_role_needs_mfa" {
+  command = plan
+  assert {
+    condition = alltrue([
+      for statement in jsondecode(aws_iam_role.operator.assume_role_policy).Statement :
+      try(statement.Condition.Bool["aws:MultiFactorAuthPresent"], null) == "true"
+      if statement.Effect == "Allow"
+    ])
+    error_message = "the operator role can be assumed without MFA."
+  }
+}
+
+run "the_verifier_host_is_off_by_default" {
+  command = plan
+  assert {
+    condition = (
+      length(aws_instance.verifier) == 0 &&
+      length(aws_eip.verifier) == 0 &&
+      length(aws_key_pair.verifier) == 0 &&
+      length(aws_security_group.verifier) == 0 &&
+      length(aws_vpc_security_group_ingress_rule.verifier_ssh) == 0 &&
+      length(aws_iam_instance_profile.verifier) == 0 &&
+      aws_iam_role.verifier.name == "fbx-pilot-verifier" &&
+      aws_s3_bucket.primary.bucket == var.primary_bucket &&
+      aws_s3_bucket.backup.bucket == var.backup_bucket &&
+      aws_s3_bucket_replication_configuration.primary.rule[0].id == "pilot-records" &&
+      aws_cloudwatch_metric_alarm.replication_failure.alarm_name == "fbx-pilot-replication-failure" &&
+      aws_cloudwatch_metric_alarm.replication_latency.alarm_name == "fbx-pilot-replication-latency" &&
+      aws_instance.exchange.instance_type == "t3.small"
+    )
+    error_message = "the default plan builds a verifier host, or leaves out the buckets, roles, replication or alarms."
+  }
+}
+
+run "the_verifier_host_switch_builds_it" {
+  command = plan
+  variables {
+    verifier_host = true
+  }
+  assert {
+    condition = (
+      length(aws_instance.verifier) == 1 &&
+      length(aws_eip.verifier) == 1 &&
+      length(aws_key_pair.verifier) == 1 &&
+      length(aws_security_group.verifier) == 1 &&
+      length(aws_iam_instance_profile.verifier) == 1 &&
+      aws_instance.verifier[0].root_block_device[0].volume_size == 20 &&
+      aws_vpc_security_group_ingress_rule.verifier_ssh[0].cidr_ipv4 == var.operator_cidr &&
+      aws_vpc_security_group_ingress_rule.verifier_ssh[0].from_port == 22 &&
+      aws_vpc_security_group_ingress_rule.verifier_ssh[0].to_port == 22 &&
+      length(aws_instance.verifier[0].vpc_security_group_ids) == 1
+    )
+    error_message = "verifier_host = true does not build the verifier host with SSH from the operator alone."
+  }
+}
