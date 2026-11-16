@@ -610,3 +610,24 @@ fn custody_errors_have_distinct_wire_answers() {
         (503, json!({"code":"unavailable"}))
     );
 }
+
+#[test]
+fn a_price_age_is_rounded_up_to_the_next_whole_millisecond() {
+    use fbx_api::internal_protocol::reference_price_answer;
+    use std::time::Duration;
+    let price = fbx_core::Price::new(6_543_210);
+    for (age, age_ms) in [
+        (Duration::ZERO, 0),
+        (Duration::from_micros(1), 1),
+        (Duration::from_millis(1), 1),
+        (Duration::from_micros(1_001), 2),
+        (Duration::from_micros(299_999_999), 300_000),
+        (Duration::from_mins(5), 300_000),
+    ] {
+        assert_eq!(
+            reference_price_answer(price, age),
+            json!({"price": "65432.10", "age_ms": age_ms}),
+            "an age of {age:?}"
+        );
+    }
+}

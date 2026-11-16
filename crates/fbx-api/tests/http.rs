@@ -14529,6 +14529,16 @@ async fn reference_price_is_in_dollars_per_whole_asset() {
         (200, json!({"price": "65432.10", "age_ms": 10_000})),
         "a quote 10 seconds old still counts, with its age"
     );
+    let just_under = now
+        .checked_sub(micros_of(fbx_budget::CUSTODY_PRICE_AGE))
+        .and_then(|t| t.checked_add(1))
+        .expect("a time");
+    feed.set(Some(quote_at(6_543_210, UtcMicros::new(just_under))));
+    assert_eq!(
+        reference_price(&s, "BTC").await,
+        (200, json!({"price": "65432.10", "age_ms": 300_000})),
+        "an age a microsecond under 5 minutes is reported rounded up"
+    );
 }
 
 #[tokio::test]
