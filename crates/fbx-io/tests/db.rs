@@ -1813,3 +1813,235 @@ async fn a_fenced_writer_cannot_change_the_custody_row() {
         (1, Some(1))
     );
 }
+
+const PILOT_KINDS: [&str; 10] = [
+    "pilot_account_enrolled",
+    "owner_wallet_added",
+    "owner_wallet_removed",
+    "owner_wallet_confirmed",
+    "attempt_authorized",
+    "attempt_resolved",
+    "rail_paused",
+    "rail_resumed",
+    "rail_closing",
+    "funding_stop",
+];
+
+fn pilot_lines() -> Vec<serde_json::Value> {
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../fbx-journal/tests/record_lines_mainnet.json"
+    ))
+    .expect("mainnet fixture");
+    let lines: Vec<serde_json::Value> = fixture["journals"]
+        .as_array()
+        .expect("journals")
+        .iter()
+        .flat_map(|journal| journal["lines"].as_array().expect("lines"))
+        .map(|line| serde_json::from_str(line["line"].as_str().expect("line")).expect("record"))
+        .collect();
+    PILOT_KINDS
+        .iter()
+        .map(|kind| {
+            lines
+                .iter()
+                .find(|line| line["kind"] == *kind)
+                .unwrap_or_else(|| panic!("missing {kind}"))
+                .clone()
+        })
+        .collect()
+}
+
+fn pilot_line(mut value: serde_json::Value, tail: fbx_journal::Checkpoint, fmt: u8) -> String {
+    value["fmt"] = json!(fmt);
+    value["gen"] = json!(format!("{:032x}", tail.position.generation().get()));
+    value["seq"] = json!(tail.position.seq().checked_add(1).expect("next sequence"));
+    value["prev"] = json!(tail.hash.to_string());
+    value.to_string()
+}
+
+#[tokio::test]
+async fn database_accepts_pilot_kinds_in_format_two() {
+    let db = fresh().await;
+    let mut w = writer(&db, "pilot", Duration::from_secs(30)).await;
+    let (_, launch) = Chain::launch_format_2(G1, UtcMicros::new(T0), 2, custody()).expect("launch");
+    w.append(&[launch]).await.expect("format-2 launch");
+    let raw = connect(&db.writer_url).await;
+    for value in pilot_lines() {
+        let kind = value["kind"].as_str().expect("kind").to_owned();
+        let tail = w.tail().await.expect("tail").expect("a tail");
+        let line = pilot_line(value, tail, 2);
+        raw.execute("SELECT fbx_append($1, $2)", &[&w.epoch(), &vec![line]])
+            .await
+            .unwrap_or_else(|e| panic!("{kind}: {e}"));
+    }
+    assert_eq!(
+        w.tail()
+            .await
+            .expect("tail")
+            .expect("a tail")
+            .position
+            .seq(),
+        11
+    );
+}
+
+#[tokio::test]
+async fn database_refuses_pilot_kinds_in_format_one() {
+    let db = fresh().await;
+    let mut w = writer(&db, "pilot", Duration::from_secs(30)).await;
+    w.append(&records(3)).await.expect("format-1 records");
+    let tail = w.tail().await.expect("tail").expect("a tail");
+    let raw = connect(&db.writer_url).await;
+    for value in pilot_lines() {
+        let kind = value["kind"].as_str().expect("kind").to_owned();
+        let line = pilot_line(value, tail, 1);
+        let err = raw
+            .execute("SELECT fbx_append($1, $2)", &[&w.epoch(), &vec![line]])
+            .await
+            .expect_err(&kind);
+        assert_eq!(
+            err.code().map(tokio_postgres::error::SqlState::code),
+            Some("FB003"),
+            "{kind}: {err}"
+        );
+        assert!(
+            err.as_db_error().is_some_and(|e| e
+                .message()
+                .contains(&format!("a {kind} record is a format-2 kind"))),
+            "{kind}: {err}"
+        );
+    }
+    assert_eq!(w.tail().await.expect("tail").expect("a tail"), tail);
+}
+
+fn mainnet_launch() -> serde_json::Value {
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../fbx-journal/tests/record_lines_mainnet.json"
+    ))
+    .expect("mainnet fixture");
+    serde_json::from_str(
+        fixture["journals"][0]["lines"][0]["line"]
+            .as_str()
+            .expect("the launch line"),
+    )
+    .expect("launch JSON")
+}
+
+async fn refused_by(db: &Db, w: &JournalDb, line: String, rule: &str) {
+    let raw = connect(&db.writer_url).await;
+    let err = raw
+        .execute("SELECT fbx_append($1, $2)", &[&w.epoch(), &vec![line]])
+        .await
+        .expect_err(rule);
+    assert_eq!(
+        err.code().map(tokio_postgres::error::SqlState::code),
+        Some("FB003"),
+        "{rule}: {err}"
+    );
+    assert!(
+        err.as_db_error()
+            .is_some_and(|e| e.message().contains(rule)),
+        "{rule}: refused by another rule: {err}"
+    );
+}
+
+#[tokio::test]
+async fn database_refuses_a_mainnet_launch_that_is_not_the_pilot_launch() {
+    let db = fresh().await;
+    let w = writer(&db, "pilot", Duration::from_secs(30)).await;
+
+    let mut mixed = mainnet_launch();
+    mixed["body"]["rails"]
+        .as_array_mut()
+        .expect("rails")
+        .push(json!({ "minimum": "10000", "rail": "BTC/bitcoin-regtest", "token": null }));
+    refused_by(
+        &db,
+        &w,
+        mixed.to_string(),
+        "a launch cannot mix mainnet and other rails",
+    )
+    .await;
+
+    let mut format_one = mainnet_launch();
+    format_one["fmt"] = json!(1);
+    refused_by(
+        &db,
+        &w,
+        format_one.to_string(),
+        "a format-1 launch cannot hold a mainnet rail",
+    )
+    .await;
+
+    let mut token = mainnet_launch();
+    token["body"]["rails"][2]["token"] = json!("0x1111111111111111111111111111111111111111");
+    refused_by(
+        &db,
+        &w,
+        token.to_string(),
+        "USDT/ethereum takes the pinned Tether contract",
+    )
+    .await;
+
+    let raw = connect(&db.writer_url).await;
+    raw.execute(
+        "SELECT fbx_append($1, $2)",
+        &[&w.epoch(), &vec![mainnet_launch().to_string()]],
+    )
+    .await
+    .expect("the pilot launch itself");
+}
+
+#[tokio::test]
+async fn database_refuses_a_format_2_launch_or_upgrade_with_malformed_rails() {
+    let rule = "a format-2 launch or an upgrade needs rails as an array of rail objects";
+    let db = fresh().await;
+    let mut w = writer(&db, "pilot", Duration::from_secs(30)).await;
+
+    for rails in [
+        json!("BTC/bitcoin"),
+        json!([["BTC/bitcoin"]]),
+        json!([{ "rail": 5 }]),
+    ] {
+        let mut launch = mainnet_launch();
+        launch["body"]["rails"] = rails;
+        refused_by(&db, &w, launch.to_string(), rule).await;
+    }
+
+    let r = records(3);
+    w.append(&r).await.expect("format 1");
+    let tail = w.tail().await.expect("tail").expect("a tail");
+    let chain = Chain::resume(tail, RecordFormat::One);
+    let (_, upgrade) = chain
+        .upgrade(Generation::new(2), UtcMicros::new(T0 + 10_000), custody())
+        .expect("upgrade");
+    let mut value: serde_json::Value =
+        serde_json::from_str(&upgrade.to_line().expect("line")).expect("JSON");
+    value["body"]["rails"] = json!("BTC/bitcoin");
+    refused_by(&db, &w, value.to_string(), rule).await;
+    assert_eq!(w.tail().await.expect("tail").expect("a tail"), tail);
+}
+
+#[tokio::test]
+async fn database_refuses_a_format_upgrade_naming_mainnet_rails() {
+    let db = fresh().await;
+    let r = records(3);
+    let mut w = writer(&db, "pilot", Duration::from_secs(30)).await;
+    w.append(&r).await.expect("format 1");
+    let tail = w.tail().await.expect("tail").expect("a tail");
+    let chain = Chain::resume(tail, RecordFormat::One);
+    let (_, upgrade) = chain
+        .upgrade(Generation::new(2), UtcMicros::new(T0 + 10_000), custody())
+        .expect("upgrade");
+    let mut value: serde_json::Value =
+        serde_json::from_str(&upgrade.to_line().expect("line")).expect("JSON");
+    value["body"]["rails"] = mainnet_launch()["body"]["rails"].clone();
+    refused_by(
+        &db,
+        &w,
+        value.to_string(),
+        "a format_upgrade cannot name a mainnet rail",
+    )
+    .await;
+    assert_eq!(w.tail().await.expect("tail").expect("a tail"), tail);
+}

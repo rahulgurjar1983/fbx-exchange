@@ -1400,6 +1400,8 @@ const fn suspense_name(reason: fbx_journal::SuspenseReason) -> &'static str {
         fbx_journal::SuspenseReason::UnassignedAddress => "unassigned_address",
         fbx_journal::SuspenseReason::WrongAsset => "wrong_asset",
         fbx_journal::SuspenseReason::OverLimit => "over_limit",
+        fbx_journal::SuspenseReason::UnknownOrigin => "unknown_origin",
+        fbx_journal::SuspenseReason::RailStopped => "rail_stopped",
     }
 }
 

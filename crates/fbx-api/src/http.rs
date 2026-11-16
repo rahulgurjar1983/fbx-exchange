@@ -3229,6 +3229,8 @@ fn deposit_list(
                         fbx_journal::SuspenseReason::UnassignedAddress => "unassigned_address",
                         fbx_journal::SuspenseReason::WrongAsset => "wrong_asset",
                         fbx_journal::SuspenseReason::OverLimit => "over_limit",
+                        fbx_journal::SuspenseReason::UnknownOrigin => "unknown_origin",
+                        fbx_journal::SuspenseReason::RailStopped => "rail_stopped",
                     })),
                 };
                 json!({"asset": asset, "network": entry.identity.network, "txid": hex_bytes(&entry.identity.txid), "k": entry.identity.k, "amount": decimal(entry.amount, scale), "state": state, "reason": reason, "block": {"hash": hex_bytes(&entry.block.hash), "height": entry.block.height}})

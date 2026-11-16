@@ -1558,7 +1558,10 @@ async fn a_second_install_applies_a_new_writer_password_and_a_missing_migration(
     admin
         .batch_execute(
             "DELETE FROM public.record_kind \
-             WHERE kind IN ('key_created', 'key_scopes_changed', 'key_revoked'); \
+             WHERE kind IN ('key_created', 'key_scopes_changed', 'key_revoked', \
+             'pilot_account_enrolled', 'owner_wallet_added', 'owner_wallet_removed', \
+             'owner_wallet_confirmed', 'attempt_authorized', 'attempt_resolved', \
+             'rail_paused', 'rail_resumed', 'rail_closing', 'funding_stop'); \
              DROP FUNCTION public.fbx_custody_lease(bigint, uuid, boolean); \
              DROP TABLE public.custody_lease; \
              DROP INDEX public.segment_last_idx; \
@@ -1580,6 +1583,33 @@ async fn a_second_install_applies_a_new_writer_password_and_a_missing_migration(
         .expect("a lookup")
         .get(0);
     assert_eq!(kinds, 3, "the second install ran the missing migration");
+    let pilot_kinds: i64 = admin
+        .query_one(
+            "SELECT count(*) FROM public.record_kind \
+             WHERE kind IN ('pilot_account_enrolled', 'owner_wallet_added', \
+             'owner_wallet_removed', 'owner_wallet_confirmed', 'attempt_authorized', \
+             'attempt_resolved', 'rail_paused', 'rail_resumed', 'rail_closing', 'funding_stop')",
+            &[],
+        )
+        .await
+        .expect("a lookup")
+        .get(0);
+    assert_eq!(
+        pilot_kinds, 10,
+        "the second install ran the newest migration"
+    );
+    let append: String = admin
+        .query_one(
+            "SELECT pg_get_functiondef('public.fbx_append(bigint, text[])'::regprocedure)",
+            &[],
+        )
+        .await
+        .expect("a lookup")
+        .get(0);
+    assert!(
+        append.contains("a format-2 launch or an upgrade needs rails as an array of rail objects"),
+        "the second install brought back the newest migration's rails rule"
+    );
     let writer =
         tokio_postgres::connect(&with_role(&admin_url, &role, "rotated-password"), NoTls).await;
     assert!(writer.is_ok(), "the writer signs in with the new password");
@@ -3475,4 +3505,72 @@ async fn verifier_publication_is_not_a_journal_write_and_is_isolated() {
     verifier_publication_writes_no_record(&x, &setup.verifier_client, &url, &body).await;
     only_the_verifier_listener_serves_publication(&setup, x.addr, &body).await;
     credentials_are_refused_across_the_listeners(&setup, &body).await;
+}
+
+#[tokio::test]
+async fn an_invite_file_that_cannot_work_refuses_the_start_naming_the_setting() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let csrf = write(dir.path(), "csrf.key", &"cd".repeat(32));
+    let csrf = csrf.display().to_string();
+    let missing = dir.path().join("missing").display().to_string();
+    let malformed = write(dir.path(), "malformed", "not-an-address\n");
+    let malformed = malformed.display().to_string();
+    let cutoff = write(
+        dir.path(),
+        "cutoff",
+        "other@example.test\nlisted@example.test",
+    );
+    let cutoff = cutoff.display().to_string();
+    let listed = write(dir.path(), "listed", "listed@example.test\n");
+    let listed = listed.display().to_string();
+    let kratos = [
+        ("FBX_KRATOS_PUBLIC_URL", "http://127.0.0.1:1/"),
+        ("FBX_KRATOS_ADMIN_URL", "http://127.0.0.1:1/"),
+        ("FBX_CSRF_KEY_FILE", csrf.as_str()),
+        ("FBX_PAGE_ORIGIN", "http://127.0.0.1:8080"),
+    ];
+    for (invites, with_kratos) in [
+        (missing.as_str(), true),
+        (malformed.as_str(), true),
+        (cutoff.as_str(), true),
+        (listed.as_str(), false),
+    ] {
+        let mut overrides = vec![("FBX_REGISTRATION_INVITES", invites)];
+        if with_kratos {
+            overrides.extend(kratos);
+        }
+        let mut x = exchange_with(SYNCED, &overrides).await;
+        let stderr = x.exit().await;
+        assert!(stderr.contains("FBX_REGISTRATION_INVITES"), "{stderr}");
+        assert!(!stderr.contains("not-an-address"), "{stderr}");
+    }
+}
+
+#[tokio::test]
+async fn a_fifo_invite_file_refuses_the_start() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let csrf = write(dir.path(), "csrf.key", &"cd".repeat(32));
+    let csrf = csrf.display().to_string();
+    let fifo = dir.path().join("invites");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo")
+            .success()
+    );
+    let fifo = fifo.display().to_string();
+    let mut x = exchange_with(
+        SYNCED,
+        &[
+            ("FBX_REGISTRATION_INVITES", fifo.as_str()),
+            ("FBX_KRATOS_PUBLIC_URL", "http://127.0.0.1:1/"),
+            ("FBX_KRATOS_ADMIN_URL", "http://127.0.0.1:1/"),
+            ("FBX_CSRF_KEY_FILE", csrf.as_str()),
+            ("FBX_PAGE_ORIGIN", "http://127.0.0.1:8080"),
+        ],
+    )
+    .await;
+    let stderr = x.exit().await;
+    assert!(stderr.contains("FBX_REGISTRATION_INVITES"), "{stderr}");
 }

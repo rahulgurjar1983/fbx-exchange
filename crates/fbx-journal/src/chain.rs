@@ -110,6 +110,16 @@ impl Chain {
                 self.head.position,
             ));
         }
+        if custody
+            .rails()
+            .iter()
+            .any(|rail| crate::MAINNET_RAILS.contains(&rail.id.as_str()))
+        {
+            return Err(JournalError::new(
+                "a format_upgrade names a mainnet rail",
+                self.head.position,
+            ));
+        }
         let parent = self.head;
         let mut chain = Self {
             head: Checkpoint::new(

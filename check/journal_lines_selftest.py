@@ -1,5 +1,9 @@
+import base64
 import copy
+import datetime
+import contextlib
 import hashlib
+import io
 import json
 import subprocess
 import sys
@@ -710,7 +714,841 @@ def cut_in_format_1(doc):
     return doc
 
 
-CONFIRMED = {"refused": 0, "taken": 0}
+MAINNET = TESTS / "record_lines_mainnet.json"
+SECRETS = ["14fccbaaa7255c078b5b5e2f9a5ec60c07203b626d43ca0f45b981142b9b00d8", "490f5dbe7691ae36109623d12506fbbd4582b1603ac948d012cd15dbac16104d"]
+TETHER = "0xdac17f958d2ee523a2206206994597c13d831ec7"
+SEAT_A = "0000000000000000000000000000a001"
+SEAT_B = "0000000000000000000000000000a002"
+NOT_ENROLLED = "0000000000000000000000000000a003"
+BIP_350_VALID = [
+    ("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4", 0, "751e76e8199196d454941c45d1b3a323f1433bd6"),
+    ("bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0", 1, "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"),
+]
+BIP_350_INVALID = [
+    "bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqh2y7hd",
+    "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kemeawh",
+    "tc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vq5zuyut",
+    "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t5",
+]
+
+
+def modules():
+    sys.path.insert(0, str(HERE))
+    import bech32_bip350
+    import ed25519_rfc8032
+    import journal_lines
+    return journal_lines, bech32_bip350, ed25519_rfc8032
+
+
+def codec_problems():
+    jl, bech, _ = modules()
+    found = []
+    for address, version, program in BIP_350_VALID:
+        if bech.decode("bc", address) != (version, list(bytes.fromhex(program))) or bech.encode("bc", version, bytes.fromhex(program)) != address:
+            found.append(f"BIP 350's valid address {address} does not decode to its program")
+        if not jl.canonical_address("BTC/bitcoin", address):
+            found.append(f"BIP 350's valid address {address} is not canonical")
+    for address in BIP_350_INVALID + ["BC1QW508D6QEJXTDG4Y5R3ZARVARY0C5XW7KV8F3T4", "bc1zw508d6qejxtdg4y5r3zarvaryvaxxpcs"]:
+        if jl.canonical_address("BTC/bitcoin", address):
+            found.append(f"{address} is taken as a canonical mainnet address")
+    if jl.keccak256(b"").hex() != "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470":
+        found.append("Keccak-256 of the empty string")
+    if jl.keccak256(b"abc").hex() != "4e03657aea45a94fc7d47ba826c8d667c0d1e6e33a64a036ec44f58fa12d6c45":
+        found.append("Keccak-256 of abc")
+    return found
+
+
+def label_hex(label, n=64):
+    return hashlib.sha256(label.encode()).hexdigest()[:n]
+
+
+def label_bytes(label, n):
+    out = b""
+    while len(out) < n:
+        out += hashlib.sha256(f"{label} {len(out)}".encode()).digest()
+    return out[:n]
+
+
+def btc_address(label, taproot=False):
+    _, bech, _ = modules()
+    program = hashlib.sha256(label.encode()).digest()[:32 if taproot else 20]
+    return bech.encode("bc", 1 if taproot else 0, program)
+
+
+def eth_address(label):
+    return "0x" + label_hex(label, 40)
+
+
+def output_script(address):
+    _, bech, _ = modules()
+    version, program = bech.decode("bc", address)
+    return bytes([0x51 if version else 0, len(program)]) + bytes(program)
+
+
+def bitcoin_tx(inputs, outputs, empty_witness=False):
+    def serialise(segwit):
+        out = (2).to_bytes(4, "little") + (b"\x00\x01" if segwit else b"") + bytes([len(inputs)])
+        for txid, vout in inputs:
+            out += bytes.fromhex(txid)[::-1] + vout.to_bytes(4, "little") + b"\x00" + (0xFFFFFFFD).to_bytes(4, "little")
+        out += bytes([len(outputs)])
+        for address, value in outputs:
+            script = output_script(address)
+            out += value.to_bytes(8, "little") + bytes([len(script)]) + script
+        if segwit:
+            for txid, _ in inputs:
+                out += b"\x00" if empty_witness else b"\x02\x47\x30" + label_bytes("signature " + txid, 70) + b"\x21\x02" + label_bytes("key " + txid, 32)
+        return out + (0).to_bytes(4, "little")
+    txid = hashlib.sha256(hashlib.sha256(serialise(False)).digest()).digest()[::-1].hex()
+    return serialise(True).hex(), txid
+
+
+def rlp(value):
+    def prefix(n, base):
+        if n < 56:
+            return bytes([base + n])
+        size = n.to_bytes((n.bit_length() + 7) // 8, "big")
+        return bytes([base + 55 + len(size)]) + size
+    if isinstance(value, list):
+        payload = b"".join(rlp(v) for v in value)
+        return prefix(len(payload), 0xC0) + payload
+    if isinstance(value, int):
+        value = value.to_bytes((value.bit_length() + 7) // 8, "big")
+    if len(value) == 1 and value[0] < 0x80:
+        return value
+    return prefix(len(value), 0x80) + value
+
+
+def ethereum_tx(nonce, to, data, chain=1, tail=b"", **changed):
+    fields = [chain, nonce, 2 * 10**9, 40 * 10**9, 60000, bytes.fromhex(to[2:]), 0, data, [], 1, bytes.fromhex(label_hex(f"r {nonce} {to}")), bytes.fromhex("3" + label_hex(f"s {nonce} {to}")[1:])]
+    names = ["chain", "nonce", "tip", "cap", "gas", "to", "value", "data", "access", "parity", "r", "s"]
+    for name, value in changed.items():
+        fields[names.index(name.removeprefix("raw_"))] = value
+    raw = b"\x02" + rlp(fields) + tail
+    return raw.hex(), modules()[0].keccak256(raw).hex()
+
+
+def usdt_transfer(destination, amount):
+    return bytes.fromhex("a9059cbb") + bytes(12) + bytes.fromhex(destination[2:]) + amount.to_bytes(32, "big")
+
+
+def at(minutes, micro=0):
+    return (datetime.datetime(2026, 11, 20) + datetime.timedelta(minutes=minutes, microseconds=micro)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+class Seq:
+    def __init__(self, name):
+        self.name = name
+
+
+def resolve(value, seqs):
+    if isinstance(value, Seq):
+        return seqs[value.name]
+    if isinstance(value, dict):
+        return {k: resolve(v, seqs) for k, v in value.items()}
+    if isinstance(value, list):
+        return [resolve(v, seqs) for v in value]
+    return value
+
+
+def mk(kind, body, time, account=None, name=None, **extra):
+    return dict(extra, kind=kind, body=body, time=time, account=account, name=name)
+
+
+def balance(account, asset, available, time, held=0, reserved=0, book=None, name=None):
+    return mk("balance", {"asset": asset, "available": str(available), "book": book, "held": str(held), "reserved": str(reserved)}, time, account, name)
+
+
+def identity(amount, k, network, to, token, label):
+    return {"amount": str(amount), "k": k, "network": network, "to": to, "token": token, "txid": label_hex(label)}
+
+
+def block(label, height):
+    return {"hash": label_hex("block " + label), "height": height}
+
+
+def wallet_proof(rail, label):
+    if rail.startswith("BTC/"):
+        return base64.b64encode(b"\x02\x47\x30" + label_bytes("proof " + label, 70) + b"\x21\x02" + label_bytes("proof key " + label, 32)).decode()
+    return "0x" + label_hex("proof r " + label) + label_hex("proof s " + label) + "1b"
+
+
+def wallet(kind, rail, address, label, time, name=None, active_at=None, recovery=None):
+    body = {"address": address, "nonce": label_hex("nonce " + label, 32), "operators": [], "rail": rail}
+    if kind == "owner_wallet_added":
+        body.update(active_at=active_at, evidence=wallet_proof(rail, label))
+    if kind == "owner_wallet_confirmed":
+        body["recovery"] = recovery
+    return mk(kind, body, time, name=name)
+
+
+def house_address(rail, address, time, name=None):
+    jl = modules()[0]
+    asset = rail.split("/")[0]
+    return signed("house_address", f"house {rail} {address}", time, name, address=address, asset=asset, rail=rail) | {"account": jl.ledger_id("01", asset)}
+
+
+def signed(kind, label, time, name=None, **fields):
+    return mk(kind, dict(fields, nonce=label_hex("nonce " + label, 32), operators=[]), time, name=name)
+
+
+ADDRESSES = {
+    "btc house": btc_address("btc house"), "deposit A btc": btc_address("deposit A btc"), "deposit B btc": btc_address("deposit B btc"),
+    "W1": btc_address("rahul wallet 1"), "W3": btc_address("rahul wallet 3", taproot=True), "W5": btc_address("rahul wallet 5"),
+    "stranger btc": btc_address("stranger btc"), "eth house": eth_address("eth house"), "deposit A usdt": eth_address("deposit A usdt"),
+    "W2": eth_address("rahul wallet 2"), "W4": eth_address("rahul wallet 4"), "W6": eth_address("rahul wallet 6"), "stranger eth": eth_address("stranger eth"),
+}
+GEN_1 = label_hex("mainnet generation 1", 32)
+GEN_2 = label_hex("mainnet generation 2", 32)
+PILOT_LIMITS = {
+    "BTC": {"ceiling": "2100000000000000", "day": "50000", "exchange_day": "50000", "net": "50000"},
+    "ETH": {"ceiling": "1000000000000000000000000000", "day": None, "exchange_day": None, "net": None},
+    "TRX": {"ceiling": "1000000000000000000", "day": None, "exchange_day": None, "net": None},
+    "USDT": {"ceiling": "1000000000000000000", "day": "50000000", "exchange_day": "50000000", "net": "50000000"},
+}
+PILOT_MARKETS = {"BTC-USDT": {"max_lots": 10000, "max_open": 200, "max_price": 10000000000, "max_value": "1000000000000", "min_price": 1}}
+DEPOSIT_BTC = identity(30000, 0, "bitcoin", ADDRESSES["deposit A btc"], None, "deposit btc 1")
+STRANGER_USDT = identity(5000000, 3, "ethereum", ADDRESSES["deposit A usdt"], TETHER, "deposit usdt from a stranger")
+CREDIT_USDT = identity(45000000, 7, "ethereum", ADDRESSES["deposit A usdt"], TETHER, "deposit usdt 1")
+OVER_USDT = identity(10000000, 2, "ethereum", ADDRESSES["deposit A usdt"], TETHER, "deposit usdt 2")
+STOPPED_USDT = identity(1000000, 4, "ethereum", ADDRESSES["deposit A usdt"], TETHER, "deposit usdt while paused")
+SPENT = [{"txid": DEPOSIT_BTC["txid"], "vout": 0}]
+
+
+def mainnet_specs():
+    jl, _, ed = modules()
+    a = ADDRESSES
+    house = {asset: jl.ledger_id("01", asset) for asset in ("BTC", "ETH", "USDT")}
+    suspense = jl.ledger_id("02", "USDT")
+    operators = sorted(ed.secret_to_public(bytes.fromhex(s)).hex() for s in SECRETS)
+    rails = [{"minimum": "10000", "rail": "BTC/bitcoin", "token": None}, {"minimum": "0", "rail": "ETH/ethereum", "token": None}, {"minimum": "1000000", "rail": "USDT/ethereum", "token": TETHER}]
+    lowered = copy.deepcopy(PILOT_LIMITS)
+    lowered["BTC"]["exchange_day"] = "40000"
+    btc_tx, btc_txid = bitcoin_tx([(DEPOSIT_BTC["txid"], 0)], [(a["W1"], 20000), (a["btc house"], 8590)])
+    usdt_tx, usdt_txid = ethereum_tx(0, TETHER, usdt_transfer(a["W2"], 10000000))
+    btc_id, usdt_id = Seq("btc request"), Seq("usdt request")
+    return copy.deepcopy([
+        mk("launch", {"assets": jl.ASSETS_2, "limits": PILOT_LIMITS, "markets": PILOT_MARKETS, "operators": operators, "rails": rails, "rule_version": 2}, at(0), name="launch"),
+        mk("book_listed", dict(jl.LISTING, rule_version=2), at(0)),
+        mk("account_opened", {}, at(1), SEAT_A),
+        signed("pilot_account_enrolled", "enrol A", at(1), "enrol A", account=SEAT_A, seat="retail-1"),
+        mk("account_opened", {}, at(1), SEAT_B),
+        signed("pilot_account_enrolled", "enrol B", at(1), "enrol B", account=SEAT_B, seat="retail-2"),
+        mk("account_opened", {}, at(1), NOT_ENROLLED),
+        house_address("BTC/bitcoin", a["btc house"], at(1), "house btc"),
+        house_address("USDT/ethereum", a["eth house"], at(1), "house usdt"),
+        house_address("ETH/ethereum", a["eth house"], at(1), "house eth"),
+        wallet("owner_wallet_added", "BTC/bitcoin", a["W1"], "add W1", at(2), "add W1", active_at=at(1442)),
+        wallet("owner_wallet_added", "USDT/ethereum", a["W2"], "add W2", at(2), "add W2", active_at=at(1442)),
+        wallet("owner_wallet_added", "BTC/bitcoin", a["W3"], "add W3", at(3), "add W3", active_at=at(1443)),
+        mk("limits_changed", {"limits": lowered, "markets": PILOT_MARKETS, "nonce": label_hex("nonce limits", 32), "operators": []}, at(5), name="limits"),
+        mk("deposit_address", {"address": a["deposit A btc"], "rail": "BTC/bitcoin"}, at(1500), SEAT_A, "address A btc"),
+        mk("deposit_address", {"address": a["deposit A usdt"], "rail": "USDT/ethereum"}, at(1500), SEAT_A, "address A usdt"),
+        mk("deposit_credited", {"block": block("btc 1", 870001), "identity": DEPOSIT_BTC, "occurrence": 1, "origin": [a["W1"]], "rail": "BTC/bitcoin"}, at(1501), SEAT_A, "credit btc"),
+        balance(SEAT_A, "BTC", 30000, at(1501), name="credit btc balance"),
+        mk("deposit_suspense", {"asset": "USDT", "block": block("eth 1", 26403700), "identity": STRANGER_USDT, "occurrence": 1, "origin": [a["stranger eth"]], "rail": "USDT/ethereum", "reason": "unknown_origin"}, at(1502), suspense, "unknown"),
+        balance(suspense, "USDT", 5000000, at(1502)),
+        mk("deposit_credited", {"block": block("eth 2", 26403701), "identity": CREDIT_USDT, "occurrence": 1, "origin": [a["W2"]], "rail": "USDT/ethereum"}, at(1502), SEAT_A, "credit usdt"),
+        balance(SEAT_A, "USDT", 45000000, at(1502)),
+        mk("deposit_suspense", {"asset": "USDT", "block": block("eth 3", 26403702), "identity": OVER_USDT, "occurrence": 1, "origin": [a["W2"]], "rail": "USDT/ethereum", "reason": "over_limit"}, at(1502), suspense, "over limit"),
+        balance(suspense, "USDT", 15000000, at(1502)),
+        mk("funding_stop", {"on": True, "rail": "USDT/ethereum"}, at(1503), name="stop on"),
+        mk("funding_stop", {"on": False, "rail": "USDT/ethereum"}, at(1504), name="stop off"),
+        mk("withdrawal_requested", {"amount": "20000", "client_id": 1, "fee": "0", "rail": "BTC/bitcoin", "to": a["W1"]}, at(1505), SEAT_A, "btc request"),
+        balance(SEAT_A, "BTC", 10000, at(1505), held=20000),
+        mk("attempt_authorized", {"amount": "20000", "attempt": 1, "destination": a["W1"], "fence": 2, "id": btc_id, "inputs_or_nonce": SPENT, "kind": "send"}, at(1506), SEAT_A, "btc authorized"),
+        mk("withdrawal_prepared", {"attempt": 1, "change": 1, "expiry": None, "fence": 2, "id": btc_id, "kind": "send", "network_fee": "1410", "tx": btc_tx, "txid": btc_txid}, at(1506), SEAT_A, "btc prepared"),
+        mk("withdrawal_broadcast", {"attempt": 1, "id": btc_id, "reason": None, "result": "broadcast"}, at(1507), SEAT_A, "btc broadcast"),
+        mk("withdrawal_sent", {"attempt": 1, "id": btc_id, "txid": btc_txid}, at(1507), SEAT_A, "btc sent"),
+        mk("withdrawal_completed", {"attempt": 1, "block": block("btc 2", 870007), "id": btc_id, "network_fee": "1410", "occurrence": 1, "txid": btc_txid}, at(1530), SEAT_A, "btc completed"),
+        balance(SEAT_A, "BTC", 10000, at(1530), name="btc completed balance"),
+        balance(house["BTC"], "BTC", -1410, at(1530), name="btc completed house"),
+        wallet("owner_wallet_removed", "BTC/bitcoin", a["W3"], "remove W3", at(1531), "remove W3"),
+        mk("withdrawal_requested", {"amount": "10000000", "client_id": 2, "fee": "0", "rail": "USDT/ethereum", "to": a["W2"]}, at(1540), SEAT_A, "usdt request"),
+        balance(SEAT_A, "USDT", 35000000, at(1540), held=10000000),
+        mk("attempt_authorized", {"amount": "10000000", "attempt": 1, "destination": a["W2"], "fence": 3, "id": usdt_id, "inputs_or_nonce": 0, "kind": "send"}, at(1541), SEAT_A, "usdt authorized"),
+        mk("withdrawal_prepared", {"attempt": 1, "change": None, "expiry": None, "fence": 3, "id": usdt_id, "kind": "send", "network_fee": "2400000000000000", "tx": usdt_tx, "txid": usdt_txid}, at(1541), SEAT_A, "usdt prepared"),
+        mk("withdrawal_broadcast", {"attempt": 1, "id": usdt_id, "reason": None, "result": "broadcast"}, at(1542), SEAT_A, "usdt broadcast"),
+        mk("withdrawal_sent", {"attempt": 1, "id": usdt_id, "txid": usdt_txid}, at(1542), SEAT_A, "usdt sent"),
+        mk("rail_paused", {"cause": "uncertain_send", "nonce": label_hex("nonce pause uncertain", 32), "operators": [], "rail": "USDT/ethereum"}, at(1560), name="pause uncertain"),
+        signed("attempt_resolved", "resolved", at(1570), "resolved", attempt=1, block=block("eth 4", 26403760), evidence="receipt status 1 in block 26403760; Transfer log and the token balances of the house and the destination agree on both providers", id=usdt_id, occurrence=1, outcome="paid") | {"account": SEAT_A},
+        balance(SEAT_A, "USDT", 35000000, at(1570), name="resolved balance"),
+        balance(house["ETH"], "ETH", -2400000000000000, at(1570), name="resolved house"),
+        mk("deposit_suspense", {"asset": "USDT", "block": block("eth 5", 26403765), "identity": STOPPED_USDT, "occurrence": 1, "origin": [a["W2"]], "rail": "USDT/ethereum", "reason": "rail_stopped"}, at(1575), suspense, "stopped"),
+        balance(suspense, "USDT", 16000000, at(1575), name="stopped balance"),
+        signed("rail_resumed", "resume usdt", at(1580), "resume usdt", rail="USDT/ethereum"),
+        mk("suspense_credited", {"evidence": "Rahul's own deposit held while the rail was paused", "identity": STOPPED_USDT, "occurrence": 1, "operator": operators[0]}, at(1585), SEAT_A, "stopped out"),
+        balance(SEAT_A, "USDT", 36000000, at(1585), name="stopped out balance"),
+        balance(suspense, "USDT", 15000000, at(1585), name="stopped out suspense"),
+        mk("suspense_credited", {"evidence": "Rahul's own over-limit deposit, credited once room freed", "identity": OVER_USDT, "occurrence": 1, "operator": operators[0]}, at(1590), SEAT_A, "credit out"),
+        balance(SEAT_A, "USDT", 46000000, at(1590), name="credit out balance"),
+        balance(suspense, "USDT", 5000000, at(1590), name="credit out suspense"),
+        mk("order_accepted", {"book": "BTC-USDT", "client_id": 1, "lots": 1, "price": 10200000, "reference": 10200000, "side": "sell", "tif": "gtc"}, at(1600), SEAT_A, "order"),
+        balance(SEAT_A, "BTC", 0, at(1600), reserved=10000, book="BTC-USDT", name="order balance"),
+        wallet("owner_wallet_added", "USDT/ethereum", a["W4"], "add W4", at(1680), "add W4", active_at=at(3120)),
+        mk("region_loss_recovery", {}, at(1740), name="recovery", gen=GEN_2),
+        wallet("owner_wallet_confirmed", "USDT/ethereum", a["W4"], "confirm W4", at(1800), "confirm W4", recovery=GEN_2),
+        signed("rail_resumed", "resume btc", at(1801), "resume btc", rail="BTC/bitcoin"),
+        signed("rail_resumed", "resume eth", at(1801), "resume eth", rail="ETH/ethereum"),
+        signed("rail_resumed", "resume usdt 2", at(1801), "resume usdt 2", rail="USDT/ethereum"),
+        signed("rail_closing", "closing btc", at(1810), "closing btc", rail="BTC/bitcoin"),
+        mk("rail_paused", {"cause": "operator", "nonce": label_hex("nonce pause btc", 32), "operators": [], "rail": "BTC/bitcoin"}, at(1811), name="pause btc"),
+        signed("rail_resumed", "resume closing btc", at(1812), "resume closing btc", rail="BTC/bitcoin"),
+        wallet("owner_wallet_added", "BTC/bitcoin", a["W5"], "add W5", at(1813), "add W5", active_at=at(3253)),
+        wallet("owner_wallet_added", "USDT/ethereum", a["W6"], "add W6", at(1813), "add W6", active_at=at(3253)),
+        signed("house_adjusted", "gain", at(1814), "gain", amount="1410", asset="BTC", evidence="the BTC house's network fee, funded from Rahul's own wallet", reason="gain") | {"account": house["BTC"]},
+        balance(house["BTC"], "BTC", 0, at(1814), name="gain balance"),
+    ])
+
+
+def mainnet_doc(specs):
+    jl, _, ed = modules()
+    keys = sorted((ed.secret_to_public(bytes.fromhex(s)).hex(), bytes.fromhex(s)) for s in SECRETS)
+    seqs = {s["name"]: n for n, s in enumerate(specs, 1) if s.get("name")}
+    items, gen, launch_hash = [], GEN_1, ""
+    for n, spec in enumerate(specs, 1):
+        kind = spec["kind"]
+        body = resolve(copy.deepcopy(spec["body"]), seqs)
+        if kind == "region_loss_recovery":
+            parent = json.loads(items[-1]["line"])
+            gen = spec["gen"]
+            body = {"orphaned": [], "parent_gen": parent["gen"], "parent_hash": items[-1]["hash"], "parent_seq": parent["seq"]}
+        if kind in jl.MAINNET_TAGS:
+            unsigned = {k: v for k, v in body.items() if k != "operators"}
+            tag = spec.get("tag", jl.MAINNET_TAGS[kind])
+            bound = b"" if spec.get("old_form") else (spec.get("launch", launch_hash) + spec.get("sign_gen", gen)).encode()
+            message = tag + bound + canonical(unsigned).encode()
+            default = ([0] if body.get("cause") == "operator" else []) if kind == "rail_paused" else [0, 1]
+            body["operators"] = [{"operator": keys[i][0], "signature": ed.sign(keys[i][1], message).hex()} for i in spec.get("signers", default)]
+        if "drop_field" in spec:
+            del body[spec["drop_field"]]
+        if spec.get("extra_field"):
+            body["extra"] = 1
+        if "wrong_field" in spec:
+            body[spec["wrong_field"]] = [[]]
+        record = {"account": spec["account"], "body": body, "fmt": 2, "gen": gen, "kind": kind, "prev": items[-1]["hash"] if items else "0" * 64, "seq": n, "time": spec["time"]}
+        line = canonical(record)
+        items.append({"line": line, "hash": hashlib.sha256(line.encode()).hexdigest()})
+        if kind == "launch":
+            launch_hash = items[-1]["hash"]
+    name = "a mainnet pilot journal: three mainnet rails under the pilot caps, every spec 1m record kind, and a region-loss recovery"
+    return {"operator_secrets": SECRETS, "journals": [{"name": name, "lines": items}]}
+
+
+def render(doc):
+    return json.dumps(doc, indent=1, ensure_ascii=False) + "\n"
+
+
+def find(specs, name):
+    return next(i for i, s in enumerate(specs) if s.get("name") == name)
+
+
+def first_of(specs, kind):
+    return next(i for i, s in enumerate(specs) if s["kind"] == kind)
+
+
+def edit(name, change):
+    def step(specs):
+        change(specs[find(specs, name)])
+    return step
+
+
+def fields(name, **values):
+    return edit(name, lambda s: s["body"].update(values))
+
+
+def put(name, **values):
+    return edit(name, lambda s: s.update(values))
+
+
+def before(name, *made):
+    def step(specs):
+        i = find(specs, name)
+        specs[i:i] = [copy.deepcopy(m) for m in made]
+    return step
+
+
+def after(name, *made):
+    def step(specs):
+        i = find(specs, name) + 1
+        while i < len(specs) and specs[i]["kind"] == "balance":
+            i += 1
+        specs[i:i] = [copy.deepcopy(m) for m in made]
+    return step
+
+
+def drop(*names):
+    def step(specs):
+        specs[:] = [s for s in specs if s.get("name") not in names]
+    return step
+
+
+def mutated(*steps):
+    def build():
+        specs = mainnet_specs()
+        for step in steps:
+            step(specs)
+        return mainnet_doc(specs)
+    return build
+
+
+def pause(rail, label, cause="node"):
+    return mk("rail_paused", {"cause": cause, "nonce": label_hex("nonce " + label, 32), "operators": [], "rail": rail}, at(1500))
+
+
+def stamped(spec, time):
+    return dict(spec, time=time)
+
+
+def network_of(rail):
+    return rail.split("/", 1)[1]
+
+
+def mainnet_plants():
+    a = ADDRESSES
+    jl, bech, _ = modules()
+    _, program = bech.decode("bc", a["W1"])
+    w1_testnet = bech.encode("tb", 0, bytes(program))
+    w1_bad = a["W1"][:-1] + ("q" if a["W1"][-1] != "q" else "p")
+    p2wsh = bech.encode("bc", 0, hashlib.sha256(b"a script").digest())
+    suspense = jl.ledger_id("02", "USDT")
+    operator = sorted(modules()[2].secret_to_public(bytes.fromhex(x)).hex() for x in SECRETS)[0]
+    usdt_request = lambda name, to, time: [
+        mk("withdrawal_requested", {"amount": "1000000", "client_id": 3, "fee": "0", "rail": "USDT/ethereum", "to": to}, time, SEAT_A, name),
+        balance(SEAT_A, "USDT", 45000000, time, held=1000000),
+    ]
+    cancel_terms = {"amount": "0", "attempt": 2, "destination": a["btc house"], "fence": 2, "id": Seq("btc request"), "inputs_or_nonce": SPENT, "kind": "cancel"}
+    cancel_tx, cancel_txid = bitcoin_tx([(DEPOSIT_BTC["txid"], 0)], [(a["btc house"], 28000)])
+    cancel_prepared = {"attempt": 2, "change": None, "expiry": None, "fence": 2, "id": Seq("btc request"), "kind": "cancel", "network_fee": "2000", "tx": cancel_tx, "txid": cancel_txid}
+    bump = mk("attempt_authorized", {"amount": "20000", "attempt": 2, "destination": a["W1"], "fence": 2, "id": Seq("btc request"), "inputs_or_nonce": SPENT, "kind": "bump"}, at(1507), SEAT_A)
+    reconciliation = lambda difference: mk("reconciliation", {
+        "asset": "BTC", "cut": {"gen": GEN_1, "seq": Seq("btc completed house")}, "difference": str(difference), "final_unjournaled_in": [], "final_unjournaled_out": [],
+        "foreign": [], "heights": [{"block": block("btc 3", 870010), "rail": "BTC/bitcoin"}], "holdings": str(8590 + difference), "owed": "8590",
+    }, at(1530))
+    address_b = mk("deposit_address", {"address": a["deposit B btc"], "rail": "BTC/bitcoin"}, at(1531), SEAT_B)
+    stranger_tx, _ = bitcoin_tx([(DEPOSIT_BTC["txid"], 0)], [(a["stranger btc"], 20000), (a["btc house"], 8590)])
+    other_input_tx, _ = bitcoin_tx([(label_hex("another coin"), 1)], [(a["W1"], 20000), (a["btc house"], 8590)])
+    usdt_more, _ = ethereum_tx(0, TETHER, usdt_transfer(a["W2"], 10000001))
+    usdt_nonce, _ = ethereum_tx(1, TETHER, usdt_transfer(a["W2"], 10000000))
+    usdt_chain, _ = ethereum_tx(0, TETHER, usdt_transfer(a["W2"], 10000000), chain=5)
+    resolution = lambda label, occurrence, outcome="paid": signed("attempt_resolved", label, at(1571), attempt=1, block=block("eth 4", 26403760), evidence="the receipt read again", id=Seq("usdt request"), occurrence=occurrence, outcome=outcome) | {"account": SEAT_A}
+    reopen_usdt = lambda occurrence: mk("withdrawal_reopened", {"attempt": 1, "id": Seq("usdt request"), "occurrence": occurrence}, at(1571), SEAT_A)
+    eth_house = jl.ledger_id("01", "ETH")
+    fee = 2400000000000000
+    def rebuilt(prepared, others, built):
+        def step(specs):
+            fields(prepared, tx=built[0], txid=built[1])(specs)
+            for name in others:
+                fields(name, txid=built[1])(specs)
+        return step
+    btc_rebuilt = lambda inputs, outputs, **kw: rebuilt("btc prepared", ["btc sent", "btc completed"], bitcoin_tx(inputs, outputs, **kw))
+    usdt_rebuilt = lambda **kw: rebuilt("usdt prepared", ["usdt sent"], ethereum_tx(0, TETHER, usdt_transfer(a["W2"], 10000000), **kw))
+    spent_two = sorted([{"txid": DEPOSIT_BTC["txid"], "vout": 0}, {"txid": label_hex("a second coin"), "vout": 0}], key=lambda o: o["txid"])
+    two_inputs = [(DEPOSIT_BTC["txid"], 0), (label_hex("a second coin"), 0)]
+    btc_auth = lambda attempt, kind, inputs, destination=None, amount="20000": mk("attempt_authorized", {"amount": amount if kind != "cancel" else "0", "attempt": attempt, "destination": destination or (a["btc house"] if kind == "cancel" else a["W1"]), "fence": 2, "id": Seq("btc request"), "inputs_or_nonce": inputs, "kind": kind}, at(1507), SEAT_A)
+    usdt_auth = lambda attempt, kind, nonce: mk("attempt_authorized", {"amount": "0" if kind == "cancel" else "10000000", "attempt": attempt, "destination": a["eth house"] if kind == "cancel" else a["W2"], "fence": 3, "id": Seq("usdt request"), "inputs_or_nonce": nonce, "kind": kind}, at(1543), SEAT_A)
+    usdt_send_2, usdt_send_2_id = ethereum_tx(1, TETHER, usdt_transfer(a["W2"], 10000000))
+    usdt_bump_2, usdt_bump_2_id = ethereum_tx(0, TETHER, usdt_transfer(a["W2"], 10000000), cap=50 * 10**9)
+    usdt_prepared = lambda attempt, kind, tx, txid, network_fee: mk("withdrawal_prepared", {"attempt": attempt, "change": None, "expiry": None, "fence": 3, "id": Seq("usdt request"), "kind": kind, "network_fee": str(network_fee), "tx": tx, "txid": txid}, at(1543), SEAT_A)
+    btc_negative = lambda after_name: mk("reconciliation", {
+        "asset": "BTC", "cut": {"gen": GEN_1, "seq": Seq(after_name)}, "difference": "-1", "final_unjournaled_in": [], "final_unjournaled_out": [],
+        "foreign": [], "heights": [{"block": block("btc 3", 870010), "rail": "BTC/bitcoin"}], "holdings": "29999", "owed": "30000",
+    }, at(1507))
+    lowered_net = copy.deepcopy(PILOT_LIMITS)
+    lowered_net["BTC"]["exchange_day"] = "40000"
+    lowered_net["USDT"]["net"] = "35000000"
+    lower_net = mk("limits_changed", {"limits": lowered_net, "markets": PILOT_MARKETS, "nonce": label_hex("nonce lower net", 32), "operators": []}, at(1584))
+    stopped_on_open = mk("deposit_suspense", {"asset": "USDT", "block": block("eth 6", 26403770), "identity": identity(1000000, 5, "ethereum", a["deposit A usdt"], TETHER, "deposit usdt on an open rail"), "occurrence": 1, "origin": [a["W2"]], "rail": "USDT/ethereum", "reason": "rail_stopped"}, at(1581), suspense)
+    enrol_c = signed("pilot_account_enrolled", "enrol C", at(1741), account=NOT_ENROLLED, seat="maker")
+    add_w6 = wallet("owner_wallet_added", "USDT/ethereum", eth_address("rahul wallet 7"), "add W7", at(1741), active_at=at(3181))
+    w5_testnet = bech.encode("tb", 0, bytes(bech.decode("bc", a["W5"])[1]))
+    w5_bad = a["W5"][:-1] + ("q" if a["W5"][-1] != "q" else "p")
+    address_b_usdt = lambda time: mk("deposit_address", {"address": eth_address("deposit B usdt"), "rail": "USDT/ethereum"}, time, SEAT_B)
+    credit_and_removal = lambda rail_label, account, rail, to, token, origin, amount, before_balance, time, asset, reserved=0: [
+        mk("deposit_credited", {"block": block(rail_label, 26403777), "identity": identity(amount, 9, network_of(rail), to, token, rail_label), "occurrence": 1, "origin": [origin], "rail": rail}, time, account),
+        balance(account, asset, before_balance + amount, time, reserved=reserved),
+        mk("deposit_removed", {"identity": identity(amount, 9, network_of(rail), to, token, rail_label), "occurrence": 1}, time, account),
+        balance(account, asset, before_balance, time, reserved=reserved),
+    ]
+    btc_resolution = [drop("btc completed"), before("btc completed balance", pause("BTC/bitcoin", "pause btc uncertain", "uncertain_send"), signed("attempt_resolved", "resolve btc", at(1530), attempt=1, block=block("btc 2", 870007), evidence="a Bitcoin receipt", id=Seq("btc request"), occurrence=1, outcome="paid") | {"account": SEAT_A})]
+    usdt_bump_tx, usdt_bump_txid = ethereum_tx(0, TETHER, usdt_transfer(a["W2"], 10000000), cap=50 * 10**9)
+    unknown_credit = [
+        mk("suspense_credited", {"evidence": "a stranger's deposit", "identity": STRANGER_USDT, "occurrence": 1, "operator": operator}, at(1591), SEAT_A),
+        balance(SEAT_A, "USDT", 51000000, at(1591)),
+        balance(suspense, "USDT", 0, at(1591)),
+    ]
+    not_paid = [
+        fields("resolved", outcome="not_paid"), drop("resolved balance", "credit out"),
+        lambda specs: specs.__delitem__(find(specs, "credit out suspense") - 1), drop("credit out suspense"),
+        fields("stopped out balance", held="10000000"),
+    ]
+    paid_house = lambda value, name=None: balance(eth_house, "ETH", value, at(1571), name=name)
+    usdt_cancel = lambda nonce: ethereum_tx(nonce, a["eth house"], b"")
+    eth_proof = lambda attempt, txid: {"attempt": attempt, "spenders": [{"block": block(f"eth spend {attempt}", 26403800 + attempt), "txid": txid}]}
+    send_2 = [usdt_auth(2, "send", 1), usdt_prepared(2, "send", usdt_send_2, usdt_send_2_id, fee), mk("withdrawal_broadcast", {"attempt": 2, "id": Seq("usdt request"), "reason": None, "result": "broadcast"}, at(1586), SEAT_A), mk("withdrawal_sent", {"attempt": 2, "id": Seq("usdt request"), "txid": usdt_send_2_id}, at(1586), SEAT_A, "sent 2")]
+    reopened_1 = [reopen_usdt(1), paid_house(0)]
+    resolve = lambda attempt, occurrence, house: [signed("attempt_resolved", f"resolve {attempt} {occurrence}", at(1588), attempt=attempt, block=block("eth 9", 26403790), evidence="read again", id=Seq("usdt request"), occurrence=occurrence, outcome="not_paid") | {"account": SEAT_A}, paid_house(house)]
+    cancel_0, cancel_0_id = usdt_cancel(0)
+    cancel_1, cancel_1_id = usdt_cancel(1)
+    eth_cancels = [usdt_auth(3, "cancel", 0), usdt_prepared(3, "cancel", cancel_0, cancel_0_id, fee), usdt_auth(4, "cancel", 1), usdt_prepared(4, "cancel", cancel_1, cancel_1_id, fee)]
+    usdt_failed = lambda proof, network_fee: mk("withdrawal_failed", {"id": Seq("usdt request"), "network_fee": str(network_fee), "occurrence": 1, "proof": proof}, at(1589), SEAT_A)
+    btc_failed = lambda attempts: [
+        mk("withdrawal_failed", {"id": Seq("btc request"), "network_fee": "0", "occurrence": 1, "proof": [{"attempt": n, "spenders": [{"block": block("btc spend", 870008), "txid": label_hex("a spend not ours")}]} for n in attempts]}, at(1508), SEAT_A),
+        balance(SEAT_A, "BTC", 30000, at(1508)),
+    ]
+    btc_without_completion = drop("btc completed", "btc completed balance", "btc completed house", "order", "order balance", "gain", "gain balance")
+    eth_reconciliation = lambda cut, owed: mk("reconciliation", {
+        "asset": "ETH", "cut": {"gen": GEN_1, "seq": Seq(cut)}, "difference": str(fee - owed), "final_unjournaled_in": [], "final_unjournaled_out": [{"amount": str(fee), "attempt": 1, "id": Seq("usdt request")}],
+        "foreign": [], "heights": [{"block": block("eth 10", 26403795), "rail": "ETH/ethereum"}], "holdings": "0", "owed": str(owed),
+    }, at(1572))
+    reopen_paid = [reopen_usdt(1), balance(SEAT_A, "USDT", 35000000, at(1571), held=10000000), paid_house(0, "reopened house")]
+    paid_reopened = [after("resolved", *reopen_paid), drop("credit out"), lambda specs: specs.__delitem__(find(specs, "credit out suspense") - 1), drop("credit out suspense"), fields("stopped out balance", held="10000000")]
+    btc_house_2 = house_address("BTC/bitcoin", btc_address("btc house 2"), at(1741))
+    btc_txid = bitcoin_tx([(DEPOSIT_BTC["txid"], 0)], [(a["W1"], 20000), (a["btc house"], 8590)])[1]
+    usdt_txid = ethereum_tx(0, TETHER, usdt_transfer(a["W2"], 10000000))[1]
+    btc_request_2 = lambda time, available, held: [
+        mk("withdrawal_requested", {"amount": "10000", "client_id": 3, "fee": "0", "rail": "BTC/bitcoin", "to": a["W1"]}, time, SEAT_A, "btc request 2"),
+        balance(SEAT_A, "BTC", available, time, held=held),
+    ]
+    btc_auth_2 = lambda time: mk("attempt_authorized", {"amount": "10000", "attempt": 1, "destination": a["W1"], "fence": 2, "id": Seq("btc request 2"), "inputs_or_nonce": SPENT, "kind": "send"}, time, SEAT_A)
+    only_authorized = [btc_without_completion, drop("btc prepared", "btc broadcast", "btc sent")]
+    usdt_request_n = lambda n, client, available, held: [
+        mk("withdrawal_requested", {"amount": "1000000", "client_id": client, "fee": "0", "rail": "USDT/ethereum", "to": a["W2"]}, at(1813), SEAT_A, f"usdt request {n}"),
+        balance(SEAT_A, "USDT", available, at(1813), held=held),
+    ]
+    usdt_auth_n = lambda n, nonce: mk("attempt_authorized", {"amount": "1000000", "attempt": 1, "destination": a["W2"], "fence": 3, "id": Seq(f"usdt request {n}"), "inputs_or_nonce": nonce, "kind": "send"}, at(1813), SEAT_A)
+    usdt_tx_2, usdt_txid_2 = ethereum_tx(1, TETHER, usdt_transfer(a["W2"], 1000000))
+    usdt_prepared_n = mk("withdrawal_prepared", {"attempt": 1, "change": None, "expiry": None, "fence": 3, "id": Seq("usdt request 2"), "kind": "send", "network_fee": str(fee), "tx": usdt_tx_2, "txid": usdt_txid_2}, at(1813), SEAT_A)
+    btc_send_2_tx, btc_send_2_txid = bitcoin_tx([(DEPOSIT_BTC["txid"], 0)], [(a["W1"], 20000), (a["btc house"], 8590)])
+    btc_bump_tx, btc_bump_txid = bitcoin_tx([(DEPOSIT_BTC["txid"], 0)], [(a["W1"], 20000), (a["btc house"], 8000)])
+    btc_prepared_2 = lambda kind, tx, txid, network_fee: mk("withdrawal_prepared", {"attempt": 2, "change": 1, "expiry": None, "fence": 2, "id": Seq("btc request"), "kind": kind, "network_fee": str(network_fee), "tx": tx, "txid": txid}, at(1507), SEAT_A)
+    removal_w1 = wallet("owner_wallet_removed", "BTC/bitcoin", a["W1"], "remove W1", at(1506))
+    own_btc = identity(10000, 1, "bitcoin", a["deposit A btc"], None, "unused")
+    own_btc["txid"] = btc_txid
+    own_usdt = identity(1000000, 1, "ethereum", a["deposit A usdt"], TETHER, "unused")
+    own_usdt["txid"] = usdt_txid
+    broadcast_1 = lambda result: mk("withdrawal_broadcast", {"attempt": 1, "id": Seq("btc request"), "reason": None, "result": result}, at(1507), SEAT_A)
+    btc_house_ledger = jl.ledger_id("01", "BTC")
+    btc_suspense = jl.ledger_id("02", "BTC")
+    own_change = identity(8590, 1, "bitcoin", a["btc house"], None, "unused")
+    own_change["txid"] = btc_txid
+    cancel_out = identity(28000, 0, "bitcoin", a["btc house"], None, "unused")
+    cancel_out["txid"] = cancel_txid
+    house_funding = lambda ident, time: [
+        mk("house_funded", {"asset": "BTC", "block": block("btc own house", 870009), "identity": ident, "occurrence": 1, "rail": "BTC/bitcoin"}, time, btc_house_ledger),
+        balance(btc_house_ledger, "BTC", int(ident["amount"]) - 1410, time),
+        mk("deposit_removed", {"identity": ident, "occurrence": 1}, time, btc_house_ledger),
+        balance(btc_house_ledger, "BTC", -1410, time),
+    ]
+    house_funding_before = lambda ident, time: [
+        mk("house_funded", {"asset": "BTC", "block": block("btc own house", 870009), "identity": ident, "occurrence": 1, "rail": "BTC/bitcoin"}, time, btc_house_ledger),
+        balance(btc_house_ledger, "BTC", int(ident["amount"]), time),
+        mk("deposit_removed", {"identity": ident, "occurrence": 1}, time, btc_house_ledger),
+        balance(btc_house_ledger, "BTC", 0, time),
+    ]
+    no_address = lambda reason, amount, owner, account: [
+        mk(reason[0], dict({"block": block("btc no address " + reason[1], 870003), "identity": identity(amount, 2, "bitcoin", a["deposit A btc"], None, "no address " + reason[1]), "occurrence": 1, "origin": [None, a["W1"]], "rail": "BTC/bitcoin"}, **reason[2]), at(1501), account),
+        balance(account, "BTC", owner + amount, at(1501)),
+        mk("deposit_removed", {"identity": identity(amount, 2, "bitcoin", a["deposit A btc"], None, "no address " + reason[1]), "occurrence": 1}, at(1501), account),
+        balance(account, "BTC", owner, at(1501)),
+    ]
+    early_request = [
+        mk("withdrawal_requested", {"amount": "1000000", "client_id": 3, "fee": "0", "rail": "USDT/ethereum", "to": a["W2"]}, at(1541), SEAT_A, "early request"),
+        balance(SEAT_A, "USDT", 34000000, at(1541), held=11000000),
+    ]
+    early_auth = lambda nonce: mk("attempt_authorized", {"amount": "1000000", "attempt": 1, "destination": a["W2"], "fence": 3, "id": Seq("early request"), "inputs_or_nonce": nonce, "kind": "send"}, at(1541), SEAT_A)
+    early_house = house_address("USDT/ethereum", a["eth house"], at(1541), "early house")
+    dead_nonce = [
+        mk("withdrawal_requested", {"amount": "1000000", "client_id": 4, "fee": "0", "rail": "USDT/ethereum", "to": a["W2"]}, at(1586), SEAT_A, "dead nonce request"),
+        balance(SEAT_A, "USDT", 35000000, at(1586), held=11000000),
+        mk("attempt_authorized", {"amount": "1000000", "attempt": 1, "destination": a["W2"], "fence": 3, "id": Seq("dead nonce request"), "inputs_or_nonce": 0, "kind": "send"}, at(1586), SEAT_A),
+    ]
+    def end_at(name):
+        def step(specs):
+            del specs[find(specs, name) + 1:]
+        return step
+    no_early_house = drop("house usdt", "house eth")
+    house_check = "an Ethereum authorization has a journaled house address on its network"
+    refused = {
+        "an Ethereum authorization before any network house address": (mutated(no_early_house, after("usdt authorized", early_house), end_at("early house")), house_check),
+        "two Ethereum authorizations at the same nonce before any network house address": (mutated(no_early_house, before("usdt authorized", *early_request), after("usdt authorized", early_auth(0), early_house), end_at("early house")), house_check),
+        "a mainnet launch that also names a test rail": (mutated(edit("launch", lambda s: s["body"]["rails"].insert(1, {"minimum": "10000", "rail": "BTC/bitcoin-regtest", "token": None}))), "rails are all mainnet or none"),
+        "a faucet credit in a mainnet journal": (mutated(after("enrol A", mk("faucet_credit", {"credits": [{"amount": "10000000", "asset": "BTC"}, {"amount": "10000000000", "asset": "USDT"}], "day": 20412}, at(1), SEAT_A))), "no faucet_credit in a mainnet journal", ["covers the faucet's credit", "the block of faucet_credit has a balance"]),
+        "a house address with no signature": (mutated(put("house eth", signers=[])), "house_address.operators has its type and grammar"),
+        "a house address signed by one operator": (mutated(put("house eth", signers=[1])), "house_address.operators has its type and grammar"),
+        "a house address signed before a recovery, submitted after it": (mutated(after("recovery", dict(btc_house_2, sign_gen=GEN_1))), "each house_address signature verifies"),
+        "a house address signed over an owner wallet's tag": (mutated(put("house eth", tag=b"fbx-owner-wallet-added-v1")), "each house_address signature verifies"),
+        "a Bitcoin second send on other coins while attempt 1 is sent": (mutated(after("btc sent", btc_auth(2, "send", [{"txid": label_hex("another coin"), "vout": 1}]))), "an authorized attempt conflicts with every live earlier attempt"),
+        "a Bitcoin preparation after its destination wallet's removal": (mutated(after("btc authorized", removal_w1)), "a mainnet withdrawal_prepared's destination is an active owner wallet at its time"),
+        "an Ethereum second send at a new nonce while attempt 1 is sent": (mutated(after("usdt sent", usdt_auth(2, "send", 1))), "an authorized attempt conflicts with every live earlier attempt", ["the resolved attempt is live and every other live attempt"]),
+        "a Bitcoin send that skips an authorized attempt never prepared": (mutated(
+            fields("btc authorized", inputs_or_nonce=spent_two), btc_rebuilt(two_inputs, [(a["W1"], 20000), (a["btc house"], 8590)]),
+            after("btc sent", btc_auth(2, "bump", sorted([[o for o in spent_two if o["txid"] != DEPOSIT_BTC["txid"]][0], {"txid": label_hex("a third coin"), "vout": 0}], key=lambda o: o["txid"])), btc_auth(3, "send", SPENT)),
+        ), "an authorized attempt conflicts with every live earlier attempt"),
+        "an Ethereum send while an authorized attempt never prepared is live": (mutated(*not_paid, after("stopped out", usdt_auth(2, "send", 1), usdt_auth(3, "send", 2))), "an authorized attempt conflicts with every live earlier attempt"),
+        "an Ethereum send reusing a dead nonce": (mutated(*not_paid, after("stopped out", usdt_auth(2, "send", 0))), "an authorized attempt conflicts with every live earlier attempt"),
+        "an Ethereum bump at a dead nonce": (mutated(*not_paid, after("stopped out", usdt_auth(2, "bump", 0))), "an authorized attempt conflicts with every live earlier attempt"),
+        "a Bitcoin failure whose proof misses an authorized attempt never prepared": (mutated(btc_without_completion, after("btc sent", btc_auth(2, "bump", SPENT), *btc_failed([1]))), "a mainnet failure's proof names every live authorized send and bump"),
+        "an Ethereum failure whose proof names a dead attempt": (mutated(*not_paid, after("stopped out", *send_2[:2], usdt_auth(3, "cancel", 1), usdt_prepared(3, "cancel", cancel_1, cancel_1_id, fee), usdt_failed([eth_proof(1, cancel_1_id), eth_proof(2, cancel_1_id)], fee), balance(SEAT_A, "USDT", 46000000, at(1589)), paid_house(-2 * fee))), "a mainnet failure's proof names every live authorized send and bump"),
+        "a resolution of a revived attempt while a later nonce is live": (mutated(*not_paid, after("stopped out", *send_2, *reopened_1, pause("USDT/ethereum", "pause k", "uncertain_send"), *resolve(1, 2, -fee))), "the resolved attempt is live and every other live attempt of the withdrawal has its nonce"),
+        "a resolution of the later attempt while a revived nonce is live": (mutated(*not_paid, after("stopped out", *send_2, *reopened_1, pause("USDT/ethereum", "pause k", "uncertain_send"), *resolve(2, 1, -fee))), "the resolved attempt is live and every other live attempt of the withdrawal has its nonce"),
+        "a resolution of a revived attempt after a recovery between the send and the reopening": (mutated(*not_paid, after("stopped out", *send_2, mk("region_loss_recovery", {}, at(1587), gen=label_hex("mainnet generation 3", 32)), *reopened_1, *resolve(1, 2, -fee))), "the resolved attempt is live and every other live attempt of the withdrawal has its nonce"),
+        "a reconciliation listing an attempt resolved at its cut but reopened afterward": (mutated(*not_paid, after("resolved house", reopen_usdt(1), paid_house(0, "reopened house"), eth_reconciliation("resolved house", -fee))), "no out entry names an attempt a live resolution names"),
+        "different Ethereum house addresses across rails": (mutated(fields("house eth", address=eth_address("another house"))), "one house address per Ethereum network"),
+        "a reconciliation listing an attempt a live paid resolution names": (mutated(after("resolved", eth_reconciliation("resolved house", -fee))), "no out entry names an attempt a live resolution names"),
+        "a reconciliation listing an attempt a live not_paid resolution names": (mutated(*not_paid, after("resolved", eth_reconciliation("resolved house", -fee))), "no out entry names an attempt a live resolution names"),
+        "a paid resolution's balance off by one": (mutated(fields("resolved balance", available="35000001")), "the balance is the one before plus its cause's move"),
+        "a not_paid resolution's balance off by one": (mutated(*not_paid, fields("resolved house", available=str(1 - fee))), "the balance is the one before plus its cause's move"),
+        "a reopened not_paid resolution's balance off by one": (mutated(*not_paid, after("resolved", reopen_usdt(1), paid_house(1))), "the balance is the one before plus its cause's move"),
+        "a reopened paid resolution's balance off by one": (mutated(*paid_reopened, fields("reopened house", available="1")), "the balance is the one before plus its cause's move"),
+        "an EIP-1559 preparation whose priority fee is above its max fee": (mutated(usdt_rebuilt(tip=41 * 10**9)), "authorization's terms (spec 1m section 2) (tx is not one whole"),
+        "an EIP-1559 preparation with a gas limit below 21,000": (mutated(usdt_rebuilt(gas=20999)), "authorization's terms (spec 1m section 2) (tx is not one whole"),
+        "a second resolution while a not_paid one is live": (mutated(*not_paid, after("resolved", signed("attempt_resolved", "resolved again", at(1571), attempt=1, block=block("eth 4", 26403760), evidence="read again", id=Seq("usdt request"), occurrence=2, outcome="not_paid") | {"account": SEAT_A}, paid_house(-2 * fee))), "no second resolution while one of the attempt is live", ["the resolved attempt is live and every other live attempt"]),
+        "a Bitcoin authorization on a coin a prepared attempt of another withdrawal holds": (mutated(after("btc sent", *btc_request_2(at(1507), 0, 30000), btc_auth_2(at(1507))), fields("btc completed balance", available="0", held="10000"), drop("order", "order balance")), "an authorized attempt reserves no outpoint or nonce that a live or reserved attempt of another withdrawal"),
+        "a Bitcoin authorization on a coin an authorized, never prepared attempt of another withdrawal holds": (mutated(*only_authorized, after("btc authorized", *btc_request_2(at(1506), 0, 30000), btc_auth_2(at(1506)))), "an authorized attempt reserves no outpoint or nonce that a live or reserved attempt of another withdrawal"),
+        "an Ethereum authorization at a nonce a prepared attempt of another withdrawal holds": (mutated(after("add W6", *usdt_request_n(2, 3, 45000000, 1000000), usdt_auth_n(2, 1), usdt_prepared_n, *usdt_request_n(3, 4, 44000000, 2000000), usdt_auth_n(3, 1))), "an authorized attempt reserves no outpoint or nonce that a live or reserved attempt of another withdrawal"),
+        "an Ethereum authorization at a nonce an authorized, never prepared attempt of another withdrawal holds": (mutated(after("add W6", *usdt_request_n(2, 3, 45000000, 1000000), usdt_auth_n(2, 1), *usdt_request_n(3, 4, 44000000, 2000000), usdt_auth_n(3, 1))), "an authorized attempt reserves no outpoint or nonce that a live or reserved attempt of another withdrawal"),
+        "an Ethereum authorization at a nonce a live not_paid resolution's receipt used": (mutated(*not_paid, after("stopped out balance", *dead_nonce)), "an authorized attempt reserves no outpoint or nonce that a live or reserved attempt of another withdrawal"),
+        "an Ethereum authorization at a nonce a reopened not_paid resolution's receipt used after a failure": (mutated(
+            *not_paid,
+            after("stopped out",
+                *send_2[:2],
+                usdt_failed([eth_proof(2, usdt_send_2_id)], fee),
+                balance(SEAT_A, "USDT", 46000000, at(1589)),
+                paid_house(-2 * fee),
+                reopen_usdt(1),
+                paid_house(-fee, "revived house"),
+                mk("withdrawal_requested", {"amount": "1000000", "client_id": 4, "fee": "0", "rail": "USDT/ethereum", "to": a["W2"]}, at(1586), SEAT_A, "revived nonce request"),
+                balance(SEAT_A, "USDT", 45000000, at(1586), held=1000000),
+                mk("attempt_authorized", {"amount": "1000000", "attempt": 1, "destination": a["W2"], "fence": 3, "id": Seq("revived nonce request"), "inputs_or_nonce": 0, "kind": "send"}, at(1586), SEAT_A),
+            ),
+        ), "an authorized attempt reserves no outpoint or nonce that a live or reserved attempt of another withdrawal"),
+        "a failure from requested whose proof does not name its authorized send": (mutated(*only_authorized, after("btc authorized", *btc_failed([2]))), "a mainnet failure's proof names every live authorized send and bump"),
+        "a failure from requested whose proof names the cancel, not the authorized send": (mutated(*only_authorized, after("btc authorized", mk("attempt_authorized", cancel_terms, at(1507), SEAT_A), *btc_failed([2]))), "a mainnet failure's proof names every live authorized send and bump"),
+        "a send prepared from requested at attempt 2": (mutated(*only_authorized, after("btc authorized", btc_auth(2, "send", SPENT), btc_prepared_2("send", btc_send_2_tx, btc_send_2_txid, 1410))), "withdrawal_prepared from requested (a send, attempt 1, or a cancel over an earlier authorized attempt)", ["attempt_authorized follows the withdrawal_prepared state machine"]),
+        "a bump prepared from sending before any broadcast result": (mutated(after("btc prepared", btc_auth(2, "bump", SPENT), btc_prepared_2("bump", btc_bump_tx, btc_bump_txid, 2000)), drop("btc sent")), "withdrawal_prepared from requested (a send, attempt 1, or a cancel over an earlier authorized attempt)", ["attempt_authorized follows the withdrawal_prepared state machine"]),
+        "a credit of our own prepared transaction's output": (mutated(after("btc completed",
+            mk("deposit_credited", {"block": block("btc own", 870008), "identity": own_btc, "occurrence": 1, "origin": [a["W1"]], "rail": "BTC/bitcoin"}, at(1530), SEAT_A), balance(SEAT_A, "BTC", 20000, at(1530)),
+            mk("deposit_removed", {"identity": own_btc, "occurrence": 1}, at(1530), SEAT_A), balance(SEAT_A, "BTC", 10000, at(1530)))), "our own change is not a deposit"),
+        "a suspense entry of our own prepared transaction's output": (mutated(after("credit out",
+            mk("deposit_suspense", {"asset": "USDT", "block": block("eth own", 26403799), "identity": own_usdt, "occurrence": 1, "origin": [a["stranger eth"]], "rail": "USDT/ethereum", "reason": "unknown_origin"}, at(1591), suspense), balance(suspense, "USDT", 6000000, at(1591)),
+            mk("deposit_removed", {"identity": own_usdt, "occurrence": 1}, at(1591), suspense), balance(suspense, "USDT", 5000000, at(1591)))), "our own change is not a deposit"),
+        "a second withdrawal_broadcast with the attempt's newest result": (mutated(after("btc broadcast", broadcast_1("broadcast"))), "a mainnet withdrawal_broadcast changes its attempt's result"),
+        "own Bitcoin change journaled as house funding": (mutated(after("btc completed", *house_funding(own_change, at(1530)))), "our own change is not a deposit"),
+        "a cancel's output to the house journaled as house funding": (mutated(*only_authorized, after("btc authorized", removal_w1, mk("attempt_authorized", cancel_terms, at(1507), SEAT_A), mk("withdrawal_prepared", cancel_prepared, at(1507), SEAT_A), *house_funding_before(cancel_out, at(1508)))), "our own change is not a deposit"),
+        "a credit whose origin holds an input with no address": (mutated(after("credit btc", *no_address(("deposit_credited", "credit", {}), 10000, 30000, SEAT_A))), "a mainnet deposit whose origin holds null, an input that pays from no address, is never credited"),
+        "an over_limit entry whose origin holds an input with no address": (mutated(after("credit btc", *no_address(("deposit_suspense", "over", {"asset": "BTC", "reason": "over_limit"}), 30000, 0, btc_suspense))), "a mainnet over_limit entry comes from an active owner-inventory origin"),
+        "a null origin on an Ethereum rail": (mutated(fields("unknown", origin=[None])), "an Ethereum deposit's origin is its one Transfer log's from, an address, never null"),
+        "a launch whose USDT net is null": (mutated(edit("launch", lambda s: s["body"]["limits"]["USDT"].update(net=None))), "a mainnet launch's BTC and USDT day, exchange_day and net are exactly"),
+        "a launch whose BTC day is above the pilot's 50,000 satoshis": (mutated(edit("launch", lambda s: s["body"]["limits"]["BTC"].update(day="50001"))), "a mainnet launch's BTC and USDT day, exchange_day and net are exactly"),
+        "a launch whose BTC net is below the pilot's 50,000 satoshis": (mutated(edit("launch", lambda s: s["body"]["limits"]["BTC"].update(net="49999"))), "a mainnet launch's BTC and USDT day, exchange_day and net are exactly"),
+        "a Bitcoin change output paying a stranger": (mutated(btc_rebuilt([(DEPOSIT_BTC["txid"], 0)], [(a["W1"], 20000), (a["stranger btc"], 8590)])), "the change output does not pay a house address of the rail"),
+        "a Bitcoin change output paying an inventory address": (mutated(btc_rebuilt([(DEPOSIT_BTC["txid"], 0)], [(a["W1"], 20000), (a["W3"], 8590)])), "the change output does not pay a house address of the rail"),
+        "a withdrawal cancelled after an authorization": (mutated(after("btc authorized", mk("withdrawal_cancelled", {"id": Seq("btc request")}, at(1506), SEAT_A), balance(SEAT_A, "BTC", 30000, at(1506))), drop("btc prepared", "btc broadcast", "btc sent", "btc completed", "btc completed balance", "btc completed house", "gain", "gain balance"), fields("order balance", available="20000")), "a mainnet withdrawal with an authorized attempt is never cancelled"),
+        "an Ethereum cancel at another nonce": (mutated(after("usdt sent", usdt_auth(2, "cancel", 1))), "an authorized attempt conflicts with every live earlier attempt", ["the resolved attempt is live and every other live attempt"]),
+        "an Ethereum bump at another nonce": (mutated(after("usdt sent", usdt_auth(2, "bump", 1))), "an authorized attempt conflicts with every live earlier attempt", ["the resolved attempt is live and every other live attempt"]),
+        "a Bitcoin cancel spending other coins": (mutated(after("btc sent", btc_auth(2, "cancel", [{"txid": label_hex("another coin"), "vout": 1}]))), "an authorized attempt conflicts with every live earlier attempt"),
+        "a Bitcoin bump spending other coins": (mutated(after("btc sent", btc_auth(2, "bump", [{"txid": label_hex("another coin"), "vout": 1}]))), "an authorized attempt conflicts with every live earlier attempt"),
+        "a Bitcoin cancel that conflicts with the send but not with a bump between them": (mutated(
+            fields("btc authorized", inputs_or_nonce=spent_two), btc_rebuilt(two_inputs, [(a["W1"], 20000), (a["btc house"], 8590)]),
+            after("btc sent", btc_auth(2, "bump", [o for o in spent_two if o["txid"] != DEPOSIT_BTC["txid"]]), btc_auth(3, "cancel", SPENT)),
+        ), "an authorized attempt conflicts with every live earlier attempt"),
+        "a Bitcoin preparation with another txid": (mutated(fields("btc prepared", txid=label_hex("not this transaction")), fields("btc sent", txid=label_hex("not this transaction")), fields("btc completed", txid=label_hex("not this transaction"))), "txid is computed from its tx"),
+        "an Ethereum preparation with another txid": (mutated(fields("usdt prepared", txid=label_hex("not this transaction")), fields("usdt sent", txid=label_hex("not this transaction"))), "txid is computed from its tx"),
+        "an Ethereum preparation whose network_fee is off by one wei": (mutated(fields("usdt prepared", network_fee=str(fee + 1)), fields("resolved house", available=str(-fee - 1))), "network_fee is its tx's gas limit times its max fee per gas"),
+        "a resolution on a rail that is not paused": (mutated(drop("pause uncertain", "stopped", "stopped balance", "stopped out", "stopped out balance", "stopped out suspense", "resume usdt"), fields("credit out balance", available="45000000")), "an attempt is resolved only while its rail is paused"),
+        "a reopening that names no resolution": (mutated(before("pause uncertain", reopen_usdt(1))), "withdrawal_reopened names a live completion from completed, or a live resolution"),
+        "a reopening of a resolution with the wrong occurrence": (mutated(after("resolved", reopen_usdt(2))), "withdrawal_reopened names a live completion from completed, or a live resolution"),
+        "a re-resolution after a reopening that reuses the occurrence": (mutated(
+            fields("resolved", outcome="not_paid"), drop("resolved balance"),
+            after("resolved", reopen_usdt(1), balance(eth_house, "ETH", 0, at(1571)), resolution("resolved again", 1), balance(SEAT_A, "USDT", 35000000, at(1571)), balance(eth_house, "ETH", -fee, at(1571))),
+        ), "a resolution's occurrence is one past its attempt's last completion, paid-twice or resolution", ["a attempt_resolved key is once per journal"]),
+        "a rail_stopped entry on an open rail": (mutated(after("resume usdt", stopped_on_open, balance(suspense, "USDT", 17000000, at(1581)), mk("deposit_removed", {"identity": stopped_on_open["body"]["identity"], "occurrence": 1}, at(1581), suspense), balance(suspense, "USDT", 16000000, at(1581)))), "a rail_stopped entry is a transfer every other rule would credit"),
+        "a rail_stopped entry credited out while its rail is paused": (mutated(before("stopped out", pause("USDT/ethereum", "pause j"))), "a rail_stopped entry is credited out only on a rail neither paused nor closing", ["no credit on a paused rail"]),
+        "a rail_stopped entry credited out while its rail is closing": (mutated(before("stopped out", signed("rail_closing", "closing usdt", at(1584), rail="USDT/ethereum")), drop("order", "order balance")), "a rail_stopped entry is credited out only on a rail neither paused nor closing"),
+        "a rail_stopped entry credited out past the net cap": (mutated(before("stopped out", lower_net)), "a suspense_credited keeps the asset's net deposits within its net in force"),
+        "an enrolment signed before a recovery, submitted after it": (mutated(after("recovery", dict(enrol_c, sign_gen=GEN_1))), "each pilot_account_enrolled signature verifies"),
+        "a wallet add signed before a recovery, submitted after it": (mutated(after("recovery", dict(add_w6, sign_gen=GEN_1))), "each owner_wallet_added signature verifies"),
+        "a rail_resumed signed before a recovery, submitted after it": (mutated(put("resume btc", sign_gen=GEN_1)), "each rail_resumed signature verifies"),
+        "a mainnet limits_changed signed in format 2's test-journal form": (mutated(put("limits", old_form=True)), "each limits_changed signature verifies"),
+        "a mainnet house_adjusted signed in format 2's test-journal form": (mutated(put("gain", old_form=True)), "each house_adjusted signature verifies"),
+        "a send prepared while the asset is paused by a shortage": (mutated(after("btc authorized", btc_negative("btc authorized")), drop("btc broadcast")), "no attempt on a paused asset's rails", ["while a rail is paused only a cancel is authorized or prepared"]),
+        "a house address that is a pending owner wallet": (mutated(after("add W5", house_address("BTC/bitcoin", a["W5"], at(1813)))), "a deposit or house address is no owner wallet on its network"),
+        "a deposit address that is an active owner wallet": (mutated(after("address A btc", mk("deposit_address", {"address": a["W1"], "rail": "BTC/bitcoin"}, at(1500), SEAT_B))), "a deposit or house address is no owner wallet on its network"),
+        "a deposit address that is a suspended owner wallet": (mutated(drop("confirm W4"), after("resume usdt 2", mk("deposit_address", {"address": a["W4"], "rail": "USDT/ethereum"}, at(1801), SEAT_B))), "a deposit or house address is no owner wallet on its network"),
+        "an ETH house address that is a USDT owner wallet": (mutated(after("add W2", house_address("ETH/ethereum", a["W2"], at(2)))), "a deposit or house address is no owner wallet on its network", ["one house address per Ethereum network"]),
+        "an owner wallet that is already a deposit address": (mutated(after("address A btc", wallet("owner_wallet_added", "BTC/bitcoin", a["deposit A btc"], "add DA1", at(1500), active_at=at(2940)))), "not one of our own addresses"),
+        "a Bitcoin preparation with the witness marker and empty witnesses": (mutated(btc_rebuilt([(DEPOSIT_BTC["txid"], 0)], [(a["W1"], 20000), (a["btc house"], 8590)], empty_witness=True)), "authorization's terms (spec 1m section 2) (tx is not one whole"),
+        "a Bitcoin preparation with an output above 21,000,000 BTC": (mutated(btc_rebuilt([(DEPOSIT_BTC["txid"], 0)], [(a["W1"], 20000), (a["btc house"], 21_000_000 * 10**8 + 1)])), "authorization's terms (spec 1m section 2) (tx is not one whole"),
+        "a Bitcoin preparation whose outputs sum above 21,000,000 BTC": (mutated(btc_rebuilt([(DEPOSIT_BTC["txid"], 0)], [(a["W1"], 20000), (a["btc house"], 21_000_000 * 10**8 - 10000)])), "authorization's terms (spec 1m section 2) (tx is not one whole"),
+        "an EIP-1559 preparation with an access list": (mutated(usdt_rebuilt(access=[[bytes(20), []]])), "authorization's terms (spec 1m section 2) (tx is not one whole"),
+        "an EIP-1559 preparation with y parity 2": (mutated(usdt_rebuilt(parity=2)), "authorization's terms (spec 1m section 2) (tx is not one whole"),
+        "an EIP-1559 preparation with r 0": (mutated(usdt_rebuilt(r=0)), "authorization's terms (spec 1m section 2) (tx is not one whole"),
+        "an EIP-1559 preparation with s in the upper half": (mutated(usdt_rebuilt(s=jl.SECP256K1_ORDER - 1)), "authorization's terms (spec 1m section 2) (tx is not one whole"),
+        "an EIP-1559 preparation with a leading zero byte in its nonce": (mutated(usdt_rebuilt(raw_nonce=b"\x00\x01")), "authorization's terms (spec 1m section 2) (tx is not one whole"),
+        "an EIP-1559 preparation with a trailing byte": (mutated(usdt_rebuilt(tail=b"\x00")), "authorization's terms (spec 1m section 2) (tx is not one whole"),
+        "a limits_changed whose BTC net is null": (mutated(edit("limits", lambda s: s["body"]["limits"]["BTC"].update(net=None))), "are never null and at most 50,000 satoshis"),
+        "a limits_changed whose USDT exchange_day is above the pilot's 50 USDT": (mutated(edit("limits", lambda s: s["body"]["limits"]["USDT"].update(exchange_day="50000001"))), "are never null and at most 50,000 satoshis"),
+        "a launch whose USDT/ethereum token is not Tether's contract": (mutated(edit("launch", lambda s: s["body"]["rails"][2].update(token="0xdac17f958d2ee523a2206206994597c13d831ec8"))), "Tether's pinned contract", ["deposit_credited's token is its rail's token", "deposit_suspense's token is its rail's token"]),
+        "an owner wallet in upper case": (mutated(fields("add W5", address=a["W5"].upper())), "an address on a mainnet rail is canonical"),
+        "an owner wallet with the testnet hrp tb": (mutated(fields("add W5", address=w5_testnet)), "an address on a mainnet rail is canonical"),
+        "an owner wallet with a bad bech32 checksum": (mutated(fields("add W5", address=w5_bad)), "an address on a mainnet rail is canonical"),
+        "an owner wallet that is a P2WSH script address": (mutated(fields("add W5", address=p2wsh)), "an address on a mainnet rail is canonical"),
+        "an owner wallet that is the zero address": (mutated(fields("add W6", address="0x" + "0" * 40)), "an address on a mainnet rail is canonical"),
+        "an owner wallet that is Tether's contract": (mutated(fields("add W6", address=TETHER)), "an address on a mainnet rail is canonical"),
+        "an Ethereum owner wallet in upper-case hex": (mutated(fields("add W6", address="0x" + a["W6"][2:].upper())), "an address on a mainnet rail is canonical"),
+        "a mainnet deposit address in upper case": (mutated(after("address A usdt", mk("deposit_address", {"address": a["deposit B btc"].upper(), "rail": "BTC/bitcoin"}, at(1500), SEAT_B))), "an address on a mainnet rail is canonical"),
+        "an owner wallet that is the exchange's own house address": (mutated(fields("add W6", address=a["eth house"])), "not one of our own addresses"),
+        "an owner wallet on the ETH gas rail": (mutated(fields("add W6", rail="ETH/ethereum")), "an owner wallet is on a user asset's rail"),
+        "a Bitcoin owner wallet whose evidence is not base64": (mutated(fields("add W1", evidence="not a signature")), "an owner wallet's evidence is its address's signed message"),
+        "an Ethereum owner wallet whose evidence is upper-case hex": (mutated(edit("add W2", lambda s: s["body"].update(evidence=s["body"]["evidence"].upper().replace("0X", "0x")))), "an owner wallet's evidence is its address's signed message"),
+        "active_at one microsecond less than 24 hours after the add": (mutated(fields("add W1", active_at=at(1442, -1))), "active_at is at least 24 hours after"),
+        "an add while the address is pending": (mutated(after("add W1", wallet("owner_wallet_added", "BTC/bitcoin", a["W1"], "add W1 again", at(2), active_at=at(1442)))), "owner_wallet_added moves an address from none or removed to pending"),
+        "an add while the address is active": (mutated(after("address A btc", wallet("owner_wallet_added", "BTC/bitcoin", a["W3"], "add W3 again", at(1500), active_at=at(2940)))), "owner_wallet_added moves an address from none or removed to pending"),
+        "an add while the address is suspended": (mutated(after("recovery", wallet("owner_wallet_added", "USDT/ethereum", a["W4"], "add W4 again", at(1741), active_at=at(3181)))), "owner_wallet_added moves an address from none or removed to pending", ["owner_wallet_confirmed names a suspended address"]),
+        "a removal of an address never added": (mutated(after("add W1", wallet("owner_wallet_removed", "BTC/bitcoin", a["W5"], "remove W5", at(2)))), "owner_wallet_removed moves a pending, active or suspended address"),
+        "a second removal of a removed address": (mutated(after("remove W3", wallet("owner_wallet_removed", "BTC/bitcoin", a["W3"], "remove W3 again", at(1531)))), "owner_wallet_removed moves a pending, active or suspended address"),
+        "a confirmation of an active address": (mutated(after("confirm W4", wallet("owner_wallet_confirmed", "BTC/bitcoin", a["W1"], "confirm W1", at(1800), recovery=GEN_2))), "owner_wallet_confirmed names a suspended address and the recovery"),
+        "a confirmation of a pending address": (mutated(after("add W5", wallet("owner_wallet_confirmed", "BTC/bitcoin", a["W5"], "confirm W5", at(1813), recovery=GEN_2))), "owner_wallet_confirmed names a suspended address and the recovery"),
+        "a confirmation after a removal": (mutated(after("recovery", wallet("owner_wallet_removed", "USDT/ethereum", a["W4"], "remove W4", at(1741)))), "owner_wallet_confirmed names a suspended address and the recovery"),
+        "a confirmation for another recovery": (mutated(fields("confirm W4", recovery=GEN_1)), "owner_wallet_confirmed names a suspended address and the recovery"),
+        "an owner wallet signed over the removal's tag": (mutated(put("add W1", tag=b"fbx-owner-wallet-removed-v1")), "each owner_wallet_added signature verifies"),
+        "an owner wallet signed for another launch hash": (mutated(put("add W1", launch=label_hex("another pilot journal's launch"))), "each owner_wallet_added signature verifies"),
+        "an owner wallet signed without the launch hash": (mutated(put("add W1", launch="")), "each owner_wallet_added signature verifies"),
+        "an owner wallet signed by one operator": (mutated(put("add W5", signers=[0])), "owner_wallet_added.operators has its type and grammar"),
+        "a rail_closing signed over the resume's tag": (mutated(put("closing btc", tag=b"fbx-rail-resumed-v1")), "each rail_closing signature verifies"),
+        "an enrolment signed by one operator": (mutated(put("enrol B", signers=[1])), "pilot_account_enrolled.operators has its type and grammar"),
+        "a removal reusing an enrolment's nonce": (mutated(fields("remove W3", nonce=label_hex("nonce enrol A", 32))), "new to the journal's one nonce set"),
+        "an owner wallet reusing a limits_changed nonce": (mutated(fields("add W4", nonce=label_hex("nonce limits", 32))), "new to the journal's one nonce set"),
+        "a service pause reusing a resolution's nonce": (mutated(fields("pause btc", nonce=label_hex("nonce resolved", 32))), "new to the journal's one nonce set"),
+        "a service pause carrying a signature": (mutated(put("pause uncertain", signers=[0])), "a rail_paused by an operator carries that operator's one signature"),
+        "an operator pause with no signature": (mutated(put("pause btc", signers=[])), "a rail_paused by an operator carries that operator's one signature"),
+        "an operator pause signed by both operators": (mutated(put("pause btc", signers=[0, 1])), "rail_paused.operators has its type and grammar", ["rail_resumed names a paused rail"]),
+        "a withdrawal to an address never added": (mutated(after("add W6", *usdt_request("to a stranger", a["stranger eth"], at(1813)))), "a mainnet withdrawal goes only to an active owner-inventory address"),
+        "a withdrawal to a removed address": (mutated(after("remove W3", mk("withdrawal_requested", {"amount": "10000", "client_id": 3, "fee": "0", "rail": "BTC/bitcoin", "to": a["W3"]}, at(1531), SEAT_A), balance(SEAT_A, "BTC", 0, at(1531), held=10000)), drop("order", "order balance")), "a mainnet withdrawal goes only to an active owner-inventory address"),
+        "a withdrawal to a suspended address": (mutated(after("recovery", *usdt_request("to W4", a["W4"], at(1741)))), "a mainnet withdrawal goes only to an active owner-inventory address"),
+        "a withdrawal to a pending address": (mutated(after("confirm W4", *usdt_request("to W4", a["W4"], at(1800)))), "a mainnet withdrawal goes only to an active owner-inventory address"),
+        "a credit one microsecond before its origin's active_at": (mutated(fields("add W1", active_at=at(1501, 1))), "every origin address is an active owner-inventory address"),
+        "an order by an account not enrolled": (mutated(after("order", mk("order_accepted", {"book": "BTC-USDT", "client_id": 1, "lots": 1, "price": 10200000, "reference": 10200000, "side": "sell", "tif": "gtc"}, at(1600), NOT_ENROLLED), balance(NOT_ENROLLED, "BTC", -10000, at(1600), reserved=10000, book="BTC-USDT"))), "order_accepted names an enrolled account", ["a user goes below zero only through"]),
+        "a deposit address for an account not enrolled": (mutated(after("address A btc", mk("deposit_address", {"address": btc_address("deposit C btc"), "rail": "BTC/bitcoin"}, at(1500), NOT_ENROLLED))), "deposit_address names an enrolled account"),
+        "a credit to an account not enrolled": (mutated(after("address A usdt", mk("deposit_address", {"address": btc_address("deposit C btc"), "rail": "BTC/bitcoin"}, at(1500), NOT_ENROLLED), *credit_and_removal("credit C", NOT_ENROLLED, "BTC/bitcoin", btc_address("deposit C btc"), None, a["W1"], 10000, 0, at(1501), "BTC"))), "deposit_credited names an enrolled account", ["deposit_address names an enrolled account"]),
+        "a suspense credit to an account not enrolled": (mutated(put("credit out", account=NOT_ENROLLED), edit("credit out balance", lambda s: s.update(account=NOT_ENROLLED, body=dict(s["body"], available="10000000")))), "suspense_credited names an enrolled account"),
+        "a withdrawal by an account not enrolled": (mutated(after("add W6", mk("withdrawal_requested", {"amount": "1000000", "client_id": 1, "fee": "0", "rail": "USDT/ethereum", "to": a["W2"]}, at(1813), NOT_ENROLLED), balance(NOT_ENROLLED, "USDT", -1000000, at(1813), held=1000000))), "withdrawal_requested names an enrolled account", ["at most the account's available", "a user goes below zero only through"]),
+        "a second account for a seat": (mutated(fields("enrol B", seat="retail-1")), "each seat has at most one account"),
+        "one account enrolled for a second seat": (mutated(fields("enrol B", account=SEAT_A)), "an account is enrolled once"),
+        "a credit from a stranger's wallet": (mutated(fields("credit btc", origin=[a["stranger btc"]])), "every origin address is an active owner-inventory address"),
+        "a BTC credit with one input not from the inventory": (mutated(fields("credit btc", origin=sorted([a["W1"], a["stranger btc"]]))), "every origin address is an active owner-inventory address"),
+        "a credit from a wallet removed before it": (mutated(before("credit btc", wallet("owner_wallet_removed", "BTC/bitcoin", a["W1"], "remove W1", at(1500)))), "every origin address is an active owner-inventory address", ["a mainnet withdrawal goes only to an active owner-inventory address", "an authorized send or bump pays the withdrawal's amount to its address", "a mainnet withdrawal_prepared's destination is an active owner wallet at its time"]),
+        "an Ethereum credit naming two origins": (mutated(fields("credit usdt", origin=sorted([a["W2"], a["stranger eth"]]))), "an Ethereum deposit's origin is its one Transfer log's from", ["every origin address is an active owner-inventory address"]),
+        "an unknown_origin entry whose origin is the inventory": (mutated(fields("unknown", origin=[a["W2"]])), "an unknown_origin entry is a deposit to an account's address"),
+        "a suspense credit of an unknown_origin entry": (mutated(after("stopped out", mk("suspense_credited", {"evidence": "a stranger's deposit", "identity": STRANGER_USDT, "occurrence": 1, "operator": operator}, at(1586), SEAT_A), balance(SEAT_A, "USDT", 41000000, at(1586)), balance(suspense, "USDT", 10000000, at(1586))), drop("credit out", "credit out balance", "credit out suspense")), "an unknown_origin entry is never credited", ["only an over_limit or rail_stopped entry"]),
+        "a suspense credit of an over_limit entry from a stranger": (mutated(fields("over limit", origin=[a["stranger eth"]])), "only an over_limit or rail_stopped entry whose origin was active owner inventory", ["a mainnet over_limit entry comes from an active owner-inventory origin"]),
+        "an authorization to an address removed before it": (mutated(before("btc authorized", wallet("owner_wallet_removed", "BTC/bitcoin", a["W1"], "remove W1", at(1505)))), "an authorized send or bump pays the withdrawal's amount to its address", ["a mainnet withdrawal_prepared's destination is an active owner wallet at its time"]),
+        "an authorization for another amount": (mutated(fields("btc authorized", amount="20001"), btc_rebuilt([(DEPOSIT_BTC["txid"], 0)], [(a["W1"], 20001), (a["btc house"], 8589)])), "an authorized send or bump pays the withdrawal's amount to its address"),
+        "an authorization that skips an attempt number": (mutated(fields("btc authorized", attempt=2)), "an authorized attempt is one past", ["attempt_authorized follows the withdrawal_prepared state machine", "is its withdrawal's newest authorized attempt", "signed bytes carry exactly its authorization's terms"]),
+        "an authorization naming outpoints on an Ethereum rail": (mutated(fields("usdt authorized", inputs_or_nonce=SPENT)), "inputs_or_nonce is the spent outpoints", ["signed bytes carry exactly its authorization's terms"]),
+        "an authorization with a stale fence": (mutated(fields("usdt authorized", fence=1)), "a fence token never goes below"),
+        "a preparation with a stale fence": (mutated(fields("usdt prepared", fence=1)), "a fence token never goes below"),
+        "a preparation with no authorization": (mutated(drop("btc authorized")), "is its withdrawal's newest authorized attempt", ["signed bytes carry exactly its authorization's terms"]),
+        "a Bitcoin preparation paying a stranger": (mutated(btc_rebuilt([(DEPOSIT_BTC["txid"], 0)], [(a["stranger btc"], 20000), (a["btc house"], 8590)])), "signed bytes carry exactly its authorization's terms"),
+        "a Bitcoin preparation spending another coin": (mutated(btc_rebuilt([(label_hex("another coin"), 1)], [(a["W1"], 20000), (a["btc house"], 8590)])), "signed bytes carry exactly its authorization's terms"),
+        "a Bitcoin preparation whose change index is not the change": (mutated(fields("btc prepared", change=0)), "signed bytes carry exactly its authorization's terms"),
+        "a USDT preparation sending one micro-USDT more": (mutated(rebuilt("usdt prepared", ["usdt sent"], ethereum_tx(0, TETHER, usdt_transfer(a["W2"], 10000001)))), "signed bytes carry exactly its authorization's terms"),
+        "a USDT preparation at another nonce": (mutated(rebuilt("usdt prepared", ["usdt sent"], ethereum_tx(1, TETHER, usdt_transfer(a["W2"], 10000000)))), "signed bytes carry exactly its authorization's terms"),
+        "a USDT preparation for another chain": (mutated(usdt_rebuilt(chain=5)), "authorization's terms (spec 1m section 2) (tx is not one whole"),
+        "a resolution of a Bitcoin withdrawal": (mutated(*btc_resolution), "only a USDT/ethereum send is resolved"),
+        "a deposit address on a paused rail": (mutated(after("pause uncertain", address_b_usdt(at(1560)))), "a new deposit address only on an open rail"),
+        "a credit on a paused rail": (mutated(before("stopped", *credit_and_removal("credit paused", SEAT_A, "USDT/ethereum", a["deposit A usdt"], TETHER, a["W2"], 1000000, 35000000, at(1574), "USDT"))), "no credit on a paused or closing rail"),
+        "a suspense credit on a paused rail": (mutated(before("credit out", pause("USDT/ethereum", "pause c"))), "no credit on a paused rail"),
+        "an authorization on a paused rail": (mutated(after("pause uncertain", usdt_auth(2, "bump", 0))), "while a rail is paused only a cancel is authorized or prepared"),
+        "a preparation on a paused rail": (mutated(after("usdt sent", usdt_auth(2, "bump", 0)), after("pause uncertain", usdt_prepared(2, "bump", usdt_bump_tx, usdt_bump_txid, 50 * 10**9 * 60000))), "while a rail is paused only a cancel is authorized or prepared"),
+        "a bump on a paused rail": (mutated(after("btc sent", pause("BTC/bitcoin", "pause f"), bump)), "while a rail is paused only a cancel is authorized or prepared"),
+        "a first broadcast on a paused rail": (mutated(before("btc broadcast", pause("BTC/bitcoin", "pause g"))), "while a rail is paused a broadcast is a cancel's or the rebroadcast"),
+        "a deposit address on a closing rail": (mutated(after("closing btc", address_b)), "a new deposit address only on an open rail"),
+        "a credit on a closing rail": (mutated(after("closing btc", *credit_and_removal("credit closing", SEAT_A, "BTC/bitcoin", a["deposit A btc"], None, a["W1"], 10000, 0, at(1810), "BTC", reserved=10000))), "no credit on a paused or closing rail"),
+        "an order while a rail is closing": (mutated(before("order", signed("rail_closing", "closing usdt", at(1600), rail="USDT/ethereum"))), "no new order while any rail is closing"),
+        "a deposit address under a funding stop": (mutated(after("stop on", address_b_usdt(at(1503)))), "a new deposit address only on an open rail"),
+        "a deposit address after a resume of a closing rail": (mutated(after("resume closing btc", address_b)), "a new deposit address only on an open rail"),
+        "a deposit address after a reconciliation surplus": (mutated(after("btc completed", reconciliation(1), address_b)), "a new deposit address only on an open rail"),
+        "a resume signed by one operator": (mutated(put("resume closing btc", signers=[0])), "rail_resumed.operators has its type and grammar"),
+        "a resume of a rail that is closing, not paused": (mutated(drop("pause btc")), "rail_resumed names a paused rail"),
+        "a funding stop turned off while off": (mutated(drop("stop on")), "funding_stop turns the rail's funding stop on when it is off"),
+        "a second rail_closing of one rail": (mutated(after("closing btc", signed("rail_closing", "closing again", at(1810), rail="BTC/bitcoin"))), "a rail_closing key is once per journal"),
+        "an enrolment for an unknown seat": (mutated(fields("enrol B", seat="retail-3")), "pilot_account_enrolled.seat has its type and grammar"),
+    }
+    taken = {
+        "an Ethereum authorization after the other rail journals the network house": mutated(drop("house usdt")),
+        "two Ethereum authorizations at consecutive nonces after the network house address": mutated(before("usdt authorized", *early_request), end_at("usdt authorized"), after("usdt authorized", early_auth(1))),
+        "an unknown_origin entry with an input of no address and one from an active owner wallet": mutated(after("credit btc", *no_address(("deposit_suspense", "unknown", {"asset": "BTC", "reason": "unknown_origin"}), 10000, 0, btc_suspense))),
+        "a coin reused after the other withdrawal failed with its proof": mutated(btc_without_completion, after("btc sent", *btc_failed([1]), *btc_request_2(at(1508), 20000, 10000), btc_auth_2(at(1508)))),
+        "a withdrawal only authorized, failed from requested with its proof": mutated(*only_authorized, after("btc authorized", *btc_failed([1]))),
+        "a removal, then a safety cancel authorized and prepared from requested": mutated(*only_authorized, after("btc authorized", removal_w1, mk("attempt_authorized", cancel_terms, at(1507), SEAT_A), mk("withdrawal_prepared", cancel_prepared, at(1507), SEAT_A))),
+        "a removal, then a safety cancel authorized and prepared from sending before any result": mutated(after("btc prepared", removal_w1, mk("attempt_authorized", cancel_terms, at(1506), SEAT_A), mk("withdrawal_prepared", cancel_prepared, at(1506), SEAT_A)), drop("btc sent")),
+        "the same broadcast result again after a different one": mutated(after("btc broadcast", broadcast_1("unknown"), broadcast_1("broadcast"))),
+        "an Ethereum send at a new nonce after a not_paid resolution": mutated(*not_paid, after("stopped out", *send_2)),
+        "a Bitcoin second send that shares an outpoint": mutated(after("btc sent", btc_auth(2, "send", SPENT))),
+        "a Bitcoin failure proving an authorized attempt never prepared dead too": mutated(btc_without_completion, after("btc sent", btc_auth(2, "bump", SPENT), *btc_failed([1, 2]))),
+        "an Ethereum failure after a not_paid resolution, a new send and a cancel at its nonce": mutated(*not_paid, after("stopped out", *send_2[:2], usdt_auth(3, "cancel", 1), usdt_prepared(3, "cancel", cancel_1, cancel_1_id, fee), usdt_failed([eth_proof(2, cancel_1_id)], fee), balance(SEAT_A, "USDT", 46000000, at(1589)), paid_house(-2 * fee))),
+        "a revived nonce and a later one, each cancelled, then a failure with both proofs": mutated(*not_paid, after("stopped out", *send_2, *reopened_1, *eth_cancels, usdt_failed([eth_proof(1, cancel_0_id), eth_proof(2, cancel_1_id)], 2 * fee), balance(SEAT_A, "USDT", 46000000, at(1589)), paid_house(-2 * fee))),
+        "a revived nonce, the later attempt completed, then the revived one paid twice": mutated(*not_paid, after("stopped out", *send_2, *reopened_1,
+            mk("withdrawal_completed", {"attempt": 2, "block": block("eth 11", 26403796), "id": Seq("usdt request"), "network_fee": str(fee), "occurrence": 1, "txid": usdt_send_2_id}, at(1589), SEAT_A),
+            balance(SEAT_A, "USDT", 36000000, at(1589)), paid_house(-fee),
+            mk("withdrawal_paid_twice", {"amount": "10000000", "attempt": 1, "block": block("eth 12", 26403797), "id": Seq("usdt request"), "network_fee": str(fee), "occurrence": 2, "txid": ethereum_tx(0, TETHER, usdt_transfer(a["W2"], 10000000))[1]}, at(1589), SEAT_A),
+            balance(SEAT_A, "USDT", 26000000, at(1589)), paid_house(-2 * fee))),
+        "a reconciliation listing an attempt resolved after its cut": mutated(*not_paid, after("resolved house", eth_reconciliation("usdt sent", 0))),
+        "a reconciliation listing a reopened resolution's attempt": mutated(*not_paid, after("resolved", reopen_usdt(1), paid_house(0, "reopened house"), eth_reconciliation("reopened house", 0))),
+        "a paid resolution reopened": mutated(*paid_reopened),
+        "a credit at exactly its origin's active_at": mutated(fields("add W1", active_at=at(1501))),
+        "a resolution of attempt 1 while a bump at its nonce is prepared": mutated(before("pause uncertain", usdt_auth(2, "bump", 0), usdt_prepared(2, "bump", usdt_bump_2, usdt_bump_2_id, 50 * 10**9 * 60000))),
+        "a not_paid resolution reopened and resolved again paid": mutated(
+            fields("resolved", outcome="not_paid"), drop("resolved balance"),
+            after("resolved", reopen_usdt(1), balance(eth_house, "ETH", 0, at(1571)), resolution("resolved again", 2), balance(SEAT_A, "USDT", 35000000, at(1571)), balance(eth_house, "ETH", -fee, at(1571))),
+        ),
+        "a safety cancel under a shortage's asset pause, after a removal": mutated(after("btc sent", btc_negative("btc sent"), wallet("owner_wallet_removed", "BTC/bitcoin", a["W1"], "remove W1", at(1507)), mk("attempt_authorized", cancel_terms, at(1508), SEAT_A), mk("withdrawal_prepared", cancel_prepared, at(1508), SEAT_A))),
+        "a withdrawal to a wallet added more than 24 hours before the recovery's cut, after the recovery": mutated(after("recovery", *usdt_request("to W2", a["W2"], at(1741)))),
+        "a rebroadcast of an attempt already broadcast while its rail is paused": mutated(after("btc broadcast", pause("BTC/bitcoin", "pause h"), mk("withdrawal_broadcast", {"attempt": 1, "id": Seq("btc request"), "reason": None, "result": "unknown"}, at(1507), SEAT_A))),
+        "a safety cancel authorized, prepared and broadcast while its rail is paused": mutated(after("btc sent", pause("BTC/bitcoin", "pause i"), mk("attempt_authorized", cancel_terms, at(1508), SEAT_A), mk("withdrawal_prepared", cancel_prepared, at(1508), SEAT_A), mk("withdrawal_broadcast", {"attempt": 2, "id": Seq("btc request"), "reason": None, "result": "broadcast"}, at(1508), SEAT_A))),
+        "a cancel from requested over an authorized attempt never prepared": mutated(
+            drop("btc prepared", "btc broadcast", "btc sent", "btc completed"),
+            lambda specs: specs.__delitem__(find(specs, "btc completed house") - 1),
+            drop("btc completed house", "order", "order balance", "gain", "gain balance"),
+            after("btc authorized", mk("attempt_authorized", dict(cancel_terms, fence=2), at(1507), SEAT_A), mk("withdrawal_prepared", cancel_prepared, at(1507), SEAT_A)),
+        ),
+        "a credit under a funding stop": mutated(before("credit btc", mk("funding_stop", {"on": True, "rail": "BTC/bitcoin"}, at(1500)))),
+        "a withdrawal on a closing rail, with no order and no later closing": mutated(drop("order", "order balance", "closing btc", "pause btc", "resume closing btc"), before("btc request", signed("rail_closing", "closing early", at(1504), rail="BTC/bitcoin"))),
+        "a deposit address after a reconciliation with no difference": mutated(after("btc completed", reconciliation(0), address_b)),
+        "a resolution not_paid, which keeps the hold and books the gas": mutated(drop("resolved balance", "credit out"), lambda specs: specs.__delitem__(find(specs, "credit out suspense") - 1), drop("credit out suspense"), fields("resolved", outcome="not_paid"), fields("stopped out balance", held="10000000")),
+    }
+    return refused, taken
+
+
+GENERIC_ALSO = {
+    "attempt_authorized": ["is its withdrawal's newest authorized attempt", "signed bytes carry exactly its authorization's terms", "the resolved attempt is live and every other live attempt"],
+    "attempt_resolved": ["a format-2 balance record is caused by the record before it", "a suspense_credited keeps the asset's net deposits within its net in force", "the balance is the one before plus its cause's move"],
+    "deposit_credited": ["a format-2 balance record is caused by the record before it", "a user goes below zero only through", "a withdrawal request is at most the account's available", "an over_limit entry's address is bound", "the balance is the one before plus its cause's move"],
+    "deposit_suspense": ["a format-2 balance record is caused by the record before it", "suspense_credited names a live, uncredited suspense entry", "the balance is the one before plus its cause's move"],
+    "rail_paused": ["rail_resumed names a paused rail"],
+    "withdrawal_prepared": ["a broadcast follows its attempt's withdrawal_prepared", "a format-2 balance record is caused by the record before it", "a suspense_credited keeps the asset's net deposits within its net in force", "attempt_resolved names a prepared send or bump", "the balance is the one before plus its cause's move", "withdrawal_sent from sending, naming the newest prepared attempt", "withdrawal_sent's txid is its attempt's"],
+}
+
+
+def mainnet_generic_plants():
+    specs = mainnet_specs()
+    doc = mainnet_doc(specs)
+    records = [json.loads(i["line"]) for i in doc["journals"][0]["lines"]]
+    kinds = modules()[0].PILOT_KINDS | {"deposit_credited", "deposit_suspense", "withdrawal_prepared", "house_address"}
+    plants = {}
+    for kind in sorted(kinds):
+        index = max(i for i, r in enumerate(records) if r["kind"] == kind)
+        names = sorted(records[index]["body"])
+        also = GENERIC_ALSO.get(kind, [])
+        plants[f"a mainnet {kind} without {names[0]}"] = (mutated(lambda specs, i=index, f=names[0]: specs[i].update(drop_field=f)), f"{kind} has exactly its fields", also)
+        plants[f"a mainnet {kind} with an extra field"] = (mutated(lambda specs, i=index: specs[i].update(extra_field=True)), f"{kind} has exactly its fields", also)
+        for field in names:
+            plants[f"a mainnet {kind} with {field} of the wrong type"] = (mutated(lambda specs, i=index, f=field: specs[i].update(wrong_field=f)), f"{kind}.{field} has its type and grammar", also)
+    return plants
+
+
+CONFIRMED = {"refused": 0, "taken": 0, "mainnet refused": 0, "mainnet taken": 0, "more than one check": 0}
 
 
 def market(**changes):
@@ -765,6 +1603,33 @@ def refused(path_1, path_2, fragment):
     return None
 
 
+def failing_checks(paths):
+    r = subprocess.run([sys.executable, "-I", str(CHECK)] + [str(p) for p in paths], capture_output=True, text=True)
+    if "Traceback" in r.stderr:
+        return None, f"the oracle crashed: {r.stderr.strip().splitlines()[-1]}"
+    if r.returncode == 0:
+        return None, "taken"
+    return {line.split(": ", 1)[1] for line in r.stdout.splitlines() if line.startswith("FAIL ")}, None
+
+
+def refused_exactly(paths, fragment, also=()):
+    failing, outcome = failing_checks(paths)
+    if outcome:
+        return outcome
+    names = [fragment, *also]
+    missing = [n for n in names if not any(n in f for f in failing)]
+    others = sorted(f for f in failing if not any(n in f for n in names))
+    if missing or others:
+        return f"refused, but not by exactly the checks named: missing {missing}, also failing {others}"
+    CONFIRMED["mainnet refused"] += 1
+    CONFIRMED["more than one check"] += bool(also)
+    return None
+
+
+def refused_mainnet(path, fragment, also=()):
+    return refused_exactly([LINES, LINES_FORMAT_2, path], fragment, also)
+
+
 def refused_only(path_1, path_2, fragment):
     outcome = refused(path_1, path_2, fragment)
     if outcome:
@@ -772,6 +1637,63 @@ def refused_only(path_1, path_2, fragment):
     r = subprocess.run([sys.executable, "-I", str(CHECK), str(path_1), str(path_2)], capture_output=True, text=True)
     others = [line for line in r.stdout.splitlines() if line.startswith("FAIL") and fragment not in line]
     return f"refused by other checks too: {others[:2]}" if others else None
+
+
+def cross_rail_nonce_checks():
+    jl, _, _ = modules()
+    failures = []
+    for first, second, nonce in [("USDT/ethereum", "ETH/ethereum", 7), ("ETH/ethereum", "USDT/ethereum", 7), ("USDT/ethereum", "ETH/ethereum", 8)]:
+        replay = jl.Replay()
+        address = ADDRESSES["eth house"]
+        destination = ADDRESSES["W2"]
+        for rail in (first, second):
+            replay.house_addresses.add((rail, address, rail.split("/")[0]))
+            replay.wallets[(rail, destination)] = {"state": "active"}
+        for ident, rail, number in [(1, first, 7), (2, second, nonce)]:
+            body = {"rail": rail, "to": destination, "amount": "1", "fee": "0"}
+            replay.withdrawals[ident] = jl.Withdrawal(SEAT_A, body)
+            terms = {"amount": "1", "attempt": 1, "destination": destination, "fence": 1, "id": ident, "inputs_or_nonce": number, "kind": "send"}
+            checks = {}
+            replay.on_attempt_authorized(checks, {"seq": ident}, terms, SEAT_A, None)
+            bad = {name for name, ok in checks.items() if not ok}
+            expected = {name for name in checks if "an authorized attempt reserves no outpoint or nonce" in name} if ident == 2 and nonce == 7 else set()
+            if bad != expected:
+                failures.append((first, second, nonce, bad, expected))
+    return failures
+
+
+def snapshot_pilot_problems():
+    jl, _, _ = modules()
+    journal = jl.Journal("snapshot plant")
+    lines = json.loads(MAINNET.read_text())["journals"][0]["lines"]
+    with contextlib.redirect_stdout(io.StringIO()):
+        failed = jl.run(journal, lines)
+    if failed:
+        return ["mainnet replay failed before snapshot plants"]
+    state = json.loads((HERE / "snapshot_encoding_4_mainnet_state.json").read_text())
+    plants = {
+        "snapshot owner wallets match replay": lambda s: s["pilot"]["owner_wallets"][0][2].update(state="active"),
+        "snapshot enrolment matches replay": lambda s: s["pilot"]["enrolled"][0].__setitem__(1, "f1" * 16),
+        "snapshot rail flags match replay": lambda s: s["pilot"]["rail_flags"][0][1].update(paused=True),
+        "snapshot house records match replay": lambda s: s["pilot"]["house_records"][0][3].update(seq=7),
+        "snapshot authorizations match replay": lambda s: s["pilot"]["authorizations"][0][2].update(fence=1),
+        "snapshot fence matches replay": lambda s: s["pilot"].update(highest_fence=4),
+        "snapshot resolutions match replay": lambda s: s["custody"]["withdrawals"][1][1]["resolutions"][0].update(untouched=False),
+        "snapshot broadcasts match replay": lambda s: s["custody"]["withdrawals"][0][1]["newest_broadcast"][0].__setitem__(1, "unknown"),
+        "snapshot origins match replay": lambda s: s["custody"]["dispositions"][0][1].update(inventory_origin=False),
+    }
+    failures = []
+    baseline = jl.snapshot_pilot_checks(journal, state)
+    if not all(baseline.values()):
+        failures.append(f"snapshot baseline: {[k for k, v in baseline.items() if not v]}")
+    for expected, plant in plants.items():
+        changed = copy.deepcopy(state)
+        plant(changed)
+        checks = jl.snapshot_pilot_checks(journal, changed)
+        refused = {name for name, ok in checks.items() if not ok}
+        if refused != {expected}:
+            failures.append(f"snapshot plant {expected}: refused by {refused}")
+    return failures
 
 
 def main():
@@ -958,8 +1880,11 @@ def main():
     })
     fmt1 = json.loads(LINES.read_text())
     rejected = [i for i, item in enumerate(fmt1) if json.loads(item["line"])["kind"] == "order_rejected"][0]
-    fails = 0
-    for problem in ed25519_problems() + carried_account_problems() + amount_bound_problems() + gross_flow_problems():
+    problems = snapshot_pilot_problems()
+    for problem in problems:
+        print(f"FAIL {problem}")
+    fails = len(problems)
+    for problem in ed25519_problems() + carried_account_problems() + amount_bound_problems() + gross_flow_problems() + codec_problems():
         fails += 1
         print(f"FAIL {problem}")
     with tempfile.TemporaryDirectory() as tmp:
@@ -1127,9 +2052,58 @@ def main():
             if outcome:
                 fails += 1
                 print(f"FAIL {what}: {outcome}")
+        if MAINNET.read_text() != render(mainnet_doc(mainnet_specs())):
+            fails += 1
+            print("FAIL the mainnet vectors are not the generator's output: run python3 -I check/journal_lines_selftest.py --write-mainnet")
+        appended = copy.deepcopy(doc)
+        tail = json.loads(appended["journals"][0]["lines"][-1]["line"])
+        appended["journals"][0]["lines"].append({"line": canonical(dict(tail, kind="funding_stop", account=None, body={"on": True, "rail": "BTC/bitcoin-regtest"}, seq=tail["seq"] + 1)), "hash": ""})
+        appended["journals"][0]["lines"] = rechain(appended["journals"][0]["lines"], len(appended["journals"][0]["lines"]) - 1)
+        mainnet_rails = [{"minimum": "10000", "rail": "BTC/bitcoin", "token": None}, {"minimum": "0", "rail": "ETH/ethereum", "token": None}, {"minimum": "1000000", "rail": "USDT/ethereum", "token": TETHER}]
+        upgraded = plant(doc, 0, "format_upgrade", lambda r: r["body"].update(rails=mainnet_rails))
+        upgraded["journals"][0]["lines"] = upgraded["journals"][0]["lines"][:3]
+        stranger = copy.deepcopy(doc)
+        tail = json.loads(stranger["journals"][0]["lines"][-1]["line"])
+        entry = json.loads(stranger["journals"][0]["lines"][first(stranger["journals"][0]["lines"], "deposit_suspense")]["line"])
+        entry["body"].update(reason="unknown_origin", identity=dict(entry["body"]["identity"], txid="5e" * 32))
+        stranger["journals"][0]["lines"].append({"line": canonical(dict(entry, gen=tail["gen"], seq=tail["seq"] + 1, time=tail["time"])), "hash": ""})
+        stranger["journals"][0]["lines"] = rechain(stranger["journals"][0]["lines"], len(stranger["journals"][0]["lines"]) - 1)
+        for what, (planted, fragment, *also) in {
+            "a format_upgrade to mainnet rails": (upgraded, "never moves a journal to mainnet rails"),
+            "a spec 1m record in a test journal": (appended, "funding_stop exists only in a mainnet journal"),
+            "an unknown_origin suspense entry in a test journal": (stranger, "deposit_suspense.reason has its type and grammar"),
+        }.items():
+            path = Path(tmp) / "fmt2-mainnet.json"
+            path.write_text(json.dumps(planted))
+            outcome = refused_exactly([LINES, path, MAINNET], fragment, also[0] if also else ())
+            if outcome:
+                fails += 1
+                print(f"FAIL {what}: {outcome}")
+        for failure in cross_rail_nonce_checks():
+            fails += 1
+            print(f"FAIL cross-rail nonce reservation: {failure}")
+        refusing, taking = mainnet_plants()
+        refusing.update(mainnet_generic_plants())
+        for what, (build, fragment, *also) in refusing.items():
+            path = Path(tmp) / "mainnet.json"
+            path.write_text(json.dumps(build()))
+            outcome = refused_mainnet(path, fragment, also[0] if also else ())
+            if outcome:
+                fails += 1
+                print(f"FAIL {what}: {outcome}")
+        for what, build in taking.items():
+            path = Path(tmp) / "mainnet-taken.json"
+            path.write_text(json.dumps(build()))
+            r = subprocess.run([sys.executable, "-I", str(CHECK), str(LINES), str(LINES_FORMAT_2), str(path)], capture_output=True, text=True)
+            if r.returncode != 0:
+                fails += 1
+                named = [line for line in r.stdout.splitlines() if line.startswith("FAIL")][:3] or r.stderr.strip().splitlines()[-1:]
+                print(f"FAIL {what} is refused: {named}")
+            else:
+                CONFIRMED["mainnet taken"] += 1
     if fails:
         sys.exit(f"{fails} failed")
-    print(f"PASS: RFC 8032's test vectors 1 and 2 sign and verify; the journal line oracle takes the published vectors and refuses {CONFIRMED['refused']} planted journals, each by the check that names its breach, and takes {CONFIRMED['taken']} journals that bend no rule; a format-1 account whose random id starts with ff stays a user account")
+    print(f"PASS: RFC 8032's test vectors 1 and 2 sign and verify; BIP 350's addresses and Keccak-256 check; the journal line oracle takes the published vectors and refuses {CONFIRMED['refused']} planted journals, each by the check that names its breach, and takes {CONFIRMED['taken']} journals that bend no rule; of the spec 1m mainnet journal it refuses {CONFIRMED['mainnet refused']} planted journals, each by exactly the checks it names ({CONFIRMED['more than one check']} name more than one), and takes {CONFIRMED['mainnet taken']}; a format-1 account whose random id starts with ff stays a user account")
 
 
 def reuse_nonce(doc):
@@ -1151,4 +2125,7 @@ def reuse_nonce(doc):
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:] == ["--write-mainnet"]:
+        MAINNET.write_text(render(mainnet_doc(mainnet_specs())))
+    else:
+        main()

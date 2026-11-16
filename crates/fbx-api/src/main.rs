@@ -27,6 +27,7 @@
 //!   Coinbase's level-1 book), `FBX_FEED_CA` (a PEM file to trust instead of the system's
 //!   authorities), `FBX_CHRONYC` (default `chronyc`) and `FBX_S3_PATH_STYLE` (`1` for
 //!   path-style bucket addresses, `0` otherwise).
+//! - Optional: `FBX_REGISTRATION_INVITES`, the path to the registration invite file; requires Kratos.
 //! - Optional, both or neither: `FBX_KRATOS_PUBLIC_URL` and `FBX_KRATOS_ADMIN_URL`, Kratos's
 //!   public and admin APIs (`http` or `https`). With them the server serves the `/auth/` proxy
 //!   in front of Kratos and takes Kratos sessions on `/v1` (spec 1 part 2, "Identity: Ory
@@ -173,6 +174,7 @@ struct Settings {
     chronyc: String,
     path_style: bool,
     kratos: Option<(Kratos, SessionConfig)>,
+    registration_invites: Option<std::path::PathBuf>,
 }
 
 fn setting(name: &str) -> Result<Option<String>, String> {
@@ -442,7 +444,7 @@ impl Settings {
             }
             None => None,
         };
-        Ok(Self {
+        let settings = Self {
             journal_url,
             keys_url,
             master,
@@ -489,7 +491,20 @@ impl Settings {
             chronyc: optional("FBX_CHRONYC", "chronyc")?,
             path_style: flag("FBX_S3_PATH_STYLE")?,
             kratos: kratos()?,
-        })
+            registration_invites: setting("FBX_REGISTRATION_INVITES")?
+                .map(std::path::PathBuf::from),
+        };
+        if let Some(path) = &settings.registration_invites {
+            if settings.kratos.is_none() {
+                return Err(
+                    "FBX_REGISTRATION_INVITES needs FBX_KRATOS_PUBLIC_URL and FBX_KRATOS_ADMIN_URL"
+                        .to_owned(),
+                );
+            }
+            fbx_api::auth::validate_invites(path)
+                .map_err(|e| format!("FBX_REGISTRATION_INVITES: {e}"))?;
+        }
+        Ok(settings)
     }
 }
 
@@ -1049,6 +1064,22 @@ fn backup_source() -> Result<BackupSource, String> {
     }
 }
 
+fn auth_proxy(
+    kratos: Kratos,
+    app: &App,
+    invites: Option<std::path::PathBuf>,
+) -> Result<Proxy, String> {
+    let proxy = Proxy::new(kratos, Arc::new(app.clone()))
+        .map_err(|e| format!("FBX_KRATOS_PUBLIC_URL: {e}"))?;
+    if let Some(path) = invites {
+        proxy
+            .with_invites(path)
+            .map_err(|e| format!("FBX_REGISTRATION_INVITES: {e}"))
+    } else {
+        Ok(proxy)
+    }
+}
+
 async fn run() -> Result<(), String> {
     let s = Settings::from_env()?;
     let backup = backup_source()?;
@@ -1143,20 +1174,20 @@ async fn run() -> Result<(), String> {
         },
     )
     .await?;
-    serve(s.kratos, s.listeners, listeners, app, watched).await
+    let kratos = s.kratos.map(|(kratos, _)| (kratos, s.registration_invites));
+    serve(kratos, s.listeners, listeners, app, watched).await
 }
 
 async fn serve(
-    kratos: Option<(Kratos, SessionConfig)>,
+    kratos: Option<(Kratos, Option<std::path::PathBuf>)>,
     settings: ListenerSettings,
     listeners: Vec<listeners::Bound>,
     app: App,
     mut watched: tokio::task::JoinSet<String>,
 ) -> Result<(), String> {
     let mut public = app.router();
-    if let Some((kratos, _)) = kratos {
-        let proxy = Proxy::new(kratos, Arc::new(app.clone()))
-            .map_err(|e| format!("FBX_KRATOS_PUBLIC_URL: {e}"))?;
+    if let Some((kratos, invites)) = kratos {
+        let proxy = auth_proxy(kratos, &app, invites)?;
         public = public.merge(proxy.router());
     }
     let routers = listeners::routers(

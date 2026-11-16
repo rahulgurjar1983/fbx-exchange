@@ -1157,6 +1157,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "ipnet",
+ "libc",
  "num-bigint",
  "rand 0.10.3",
  "rcgen",
@@ -1229,6 +1230,7 @@ name = "fbx-server"
 version = "0.1.0"
 dependencies = [
  "aws-sdk-s3",
+ "base64 0.22.1",
  "ciborium",
  "ed25519-dalek",
  "fbx-budget",
