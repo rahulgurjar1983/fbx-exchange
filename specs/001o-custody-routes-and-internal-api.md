@@ -248,9 +248,11 @@ call is authorised by reading a field of a certificate.
   `{"code":"refused","reason":…}` and writes nothing. A rail outside the journal's `rails` is
   400 `malformed` only in a journal that has rails: a journal whose `rails` is empty (format 1,
   or the local faucet journal of spec 1c section 5, `house_adjusted`) has no rail to hold a
-  request to, so there a write naming a rail keeps the writer's 409 and a read answers 200 with
-  nothing in it. Every call that takes a rail checks in one order: the 503 first, then the rail's
-  400, then, on a write that section 4 fences, the custody lease.
+  request to, so there a record write naming a rail keeps the writer's 409, `pending` (which asks the
+  writer nothing) stores its report and answers 200, and a read answers 200 with nothing in it.
+  A rail outside the grammar is 400 when the body is parsed. Every call that takes a rail then
+  checks in one order: the 503 first, then the 400 for a rail the journal lacks, then, on a
+  write that section 4 fences, the custody lease.
 - **A write's answer** is 200 `{"position":{"generation":…,"seq":…},"first":bool,…}`, held until
   the archive acknowledges the head the call left (as in section 2). `position` is the record the
   call answers; `first` is true when this call wrote it.
