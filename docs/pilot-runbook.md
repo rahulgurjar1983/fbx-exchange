@@ -88,8 +88,8 @@ directory `/opt/fbx/state/verifier`:
 ## Apply
 
 `pilot-tf.sh plan` saves the plan to `$HOME/.config/fbx/pilot.plan`, outside the repository,
-because it holds `alert_email`; it refuses an `-out` of its own. `show` and `apply` with no other
-argument read that saved plan. Review it before applying:
+because it holds `alert_email`; it refuses an `-out` of its own. `apply` with no other argument, and
+`show` alone or with `-json`, read that saved plan. Review it before applying:
 
 ```bash
 bash deploy/aws/pilot-tf.sh plan -detailed-exitcode -var-file="$HOME/.config/fbx/pilot.tfvars" -var exchange_ami=AMI_EAST

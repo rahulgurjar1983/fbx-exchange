@@ -18,8 +18,8 @@ for arg in "$@"; do
     -out | -out=*) echo "pilot-tf.sh writes the plan to $saved itself; drop $arg" >&2; exit 1 ;;
   esac
 done
-terraform -chdir="$here/terraform/pilot" init -input=false -reconfigure -backend-config="bucket=$bucket" >/dev/null
 umask 077
+terraform -chdir="$here/terraform/pilot" init -input=false -reconfigure -backend-config="bucket=$bucket" >/dev/null
 case "${1:-}" in
   plan) exec terraform -chdir="$here/terraform/pilot" "$@" -out="$saved" ;;
   apply)
