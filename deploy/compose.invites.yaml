@@ -1,0 +1,6 @@
+services:
+  exchange:
+    environment:
+      FBX_REGISTRATION_INVITES: /run/fbx-invites/invites
+    volumes:
+      - ${FBX_INVITES_DIR:?FBX_INVITES_DIR must be the invite directory}:/run/fbx-invites:ro

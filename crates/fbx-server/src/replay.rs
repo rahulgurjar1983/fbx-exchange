@@ -91,6 +91,7 @@ pub(crate) async fn replay(
     if let Some(terms) = custody {
         book.start_custody(terms.clone(), true, first.position)
             .map_err(|e| WriterError::replay(first.position, e))?;
+        book.set_pilot_launch_hash(first.hash()?);
     }
     book.launched(first.time);
     let used = BTreeSet::from([first.position.generation()]);
@@ -160,6 +161,9 @@ pub(crate) async fn replay_after(
         same(records, i, &tx.records)?;
         book.conserved()
             .map_err(|e| WriterError::replay(r.position, e))?;
+        if let Some(last) = tx.records.last() {
+            book.note_record_time(last.time);
+        }
         used.extend(tx.records.iter().map(|w| w.position.generation()));
         i = i.saturating_add(tx.records.len());
         in_chunk = in_chunk.saturating_add(tx.records.len());
@@ -238,7 +242,8 @@ fn start_again(book: &mut Book, chain: &Chain, r: &Record) -> Result<Tx, WriterE
     let mut tx = Tx::new(started, r.time);
     tx.records.push(record);
     if matches!(r.body, Body::RegionLossRecovery { .. }) {
-        book.recovered(r.time);
+        book.recovered(r.time, r.position.generation())
+            .map_err(|e| WriterError::replay(r.position, e))?;
     }
     Ok(tx)
 }
@@ -253,6 +258,15 @@ fn custody_again(
 ) -> Result<(), WriterError> {
     let again = |e: WriterError| WriterError::replay(r.position, e);
     match event {
+        CustodyEvent::Pilot(pilot)
+            if matches!(pilot.as_ref(), fbx_journal::PilotEvent::Prepared { .. }) =>
+        {
+            book.prepare(tx, event).map(|_| ()).map_err(again)
+        }
+        CustodyEvent::Pilot(_) => book
+            .pilot_inventory(tx, event.clone())
+            .map(|_| ())
+            .map_err(again),
         CustodyEvent::KeyCreated { .. }
         | CustodyEvent::KeyScopesChanged { .. }
         | CustodyEvent::KeyRevoked { .. } => key_again(book, tx, r, event),
@@ -319,26 +333,7 @@ fn custody_again(
             .remove(tx, identity, *occurrence)
             .map(|_| ())
             .map_err(again),
-        CustodyEvent::SuspenseCredited {
-            identity,
-            occurrence,
-            operator,
-            evidence,
-        } => {
-            let account = r.account.ok_or_else(|| {
-                WriterError::replay(r.position, "a suspense_credited of no account")
-            })?;
-            book.credit_out(
-                tx,
-                identity,
-                *occurrence,
-                account,
-                *operator,
-                evidence.clone(),
-            )
-            .map(|_| ())
-            .map_err(again)
-        }
+        CustodyEvent::SuspenseCredited { .. } => suspense_again(book, tx, r, event),
         CustodyEvent::WithdrawalRequested { .. }
         | CustodyEvent::WithdrawalCancelled { .. }
         | CustodyEvent::WithdrawalPrepared { .. }
@@ -351,6 +346,36 @@ fn custody_again(
         | CustodyEvent::WithdrawalFailed { .. }
         | CustodyEvent::WithdrawalFailureReversed { .. } => withdrawal_again(book, tx, r, event),
     }
+}
+
+fn suspense_again(
+    book: &mut Book,
+    tx: &mut Tx,
+    r: &Record,
+    event: &CustodyEvent,
+) -> Result<(), WriterError> {
+    let CustodyEvent::SuspenseCredited {
+        identity,
+        occurrence,
+        operator,
+        evidence,
+    } = event
+    else {
+        return Err(WriterError::replay(r.position, "not suspense_credited"));
+    };
+    let account = r
+        .account
+        .ok_or_else(|| WriterError::replay(r.position, "a suspense_credited of no account"))?;
+    book.credit_out(
+        tx,
+        identity,
+        *occurrence,
+        account,
+        *operator,
+        evidence.clone(),
+    )
+    .map(|_| ())
+    .map_err(|e| WriterError::replay(r.position, e))
 }
 
 fn key_again(

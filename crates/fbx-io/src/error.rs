@@ -1,6 +1,6 @@
 use std::fmt;
 
-use fbx_journal::JournalError;
+use fbx_journal::{Generation, JournalError};
 
 /// Why a journal database or storage call failed.
 #[derive(Debug)]
@@ -13,12 +13,14 @@ enum Kind {
     Held(String),
     Fenced,
     ChainBreak(String),
+    GenerationChanged(Generation),
     Journal(JournalError),
     Database(tokio_postgres::Error),
     Migration(String),
     Invalid(&'static str),
     IntegrityBreach(String),
     Storage(String),
+    Unavailable(String),
 }
 
 impl IoError {
@@ -89,6 +91,37 @@ impl IoError {
         }
     }
 
+    pub(crate) const fn generation_changed(active: Generation) -> Self {
+        Self {
+            kind: Kind::GenerationChanged(active),
+        }
+    }
+
+    pub(crate) fn unavailable(detail: impl fmt::Display) -> Self {
+        Self {
+            kind: Kind::Unavailable(detail.to_string()),
+        }
+    }
+
+    /// The active generation is not the one a reader asked for, so its walk no longer holds
+    /// (spec 1n section 3).
+    #[must_use]
+    pub const fn is_generation_changed(&self) -> bool {
+        matches!(self.kind, Kind::GenerationChanged(_))
+    }
+
+    /// A field, cursor or limit is not one the active chain allows.
+    #[must_use]
+    pub const fn is_invalid(&self) -> bool {
+        matches!(self.kind, Kind::Invalid(_))
+    }
+
+    /// The source cannot answer now: no defined segment, no trusted time, or a failed read.
+    #[must_use]
+    pub const fn is_unavailable(&self) -> bool {
+        matches!(self.kind, Kind::Unavailable(_))
+    }
+
     /// Another writer holds a live lease.
     #[must_use]
     pub const fn is_held(&self) -> bool {
@@ -114,6 +147,9 @@ impl fmt::Display for IoError {
             Kind::Held(detail) => write!(f, "the writer lease is {detail}"),
             Kind::Fenced => f.write_str("this writer's lease has expired or been taken over"),
             Kind::ChainBreak(detail) => write!(f, "does not continue the journal: {detail}"),
+            Kind::GenerationChanged(generation) => {
+                write!(f, "the active generation changed to {generation:?}")
+            }
             Kind::Journal(e) => write!(f, "journal: {e}"),
             Kind::Database(e) => match e.as_db_error() {
                 Some(db) => write!(f, "database: {} ({})", db.message(), db.code().code()),
@@ -123,6 +159,7 @@ impl fmt::Display for IoError {
             Kind::Invalid(reason) => write!(f, "invalid: {reason}"),
             Kind::IntegrityBreach(detail) => write!(f, "integrity breach: {detail}"),
             Kind::Storage(detail) => write!(f, "storage: {detail}"),
+            Kind::Unavailable(detail) => write!(f, "unavailable: {detail}"),
         }
     }
 }

@@ -132,7 +132,7 @@ struct Entry {
 
 /// Tokio's clock, which a test pauses, as the rate limiter's clock.
 #[derive(Debug, Clone, Copy, Default)]
-struct TokioClock;
+pub(crate) struct TokioClock;
 
 impl governor::clock::Clock for TokioClock {
     type Instant = std::time::Instant;
@@ -142,16 +142,16 @@ impl governor::clock::Clock for TokioClock {
     }
 }
 
-type Keyed =
-    RateLimiter<IpAddr, HashMapStateStore<IpAddr>, TokioClock, NoOpMiddleware<std::time::Instant>>;
+pub(crate) type Keyed<K> =
+    RateLimiter<K, HashMapStateStore<K>, TokioClock, NoOpMiddleware<std::time::Instant>>;
 
 /// The address limits: `governor`'s GCRA buckets per address unit and per wide unit, each
 /// holding its minute's limit and refilling it over the minute, as at most
 /// `ADDRESS_BUCKETS_MAX` keys each.
 #[derive(Debug)]
 struct Buckets {
-    units: Keyed,
-    wides: Keyed,
+    units: Keyed<IpAddr>,
+    wides: Keyed<IpAddr>,
 }
 
 #[derive(Debug)]
@@ -206,15 +206,19 @@ pub(crate) struct Tables {
     state: Mutex<State>,
 }
 
-fn quota(limit: u32) -> Quota {
-    let burst = NonZeroU32::new(limit).unwrap_or(NonZeroU32::MIN);
-    fbx_budget::SIGN_IN_WINDOW
-        .checked_div(burst.get())
+pub(crate) fn quota(limit: u32, burst: u32, window: std::time::Duration) -> Quota {
+    let limit = NonZeroU32::new(limit).unwrap_or(NonZeroU32::MIN);
+    let burst = NonZeroU32::new(burst).unwrap_or(NonZeroU32::MIN);
+    window
+        .checked_div(limit.get())
         .and_then(Quota::with_period)
-        .map_or_else(|| Quota::per_minute(burst), |q| q.allow_burst(burst))
+        .map_or_else(
+            || Quota::per_minute(limit).allow_burst(burst),
+            |q| q.allow_burst(burst),
+        )
 }
 
-fn admitted(limiter: &Keyed, key: &IpAddr) -> bool {
+pub(crate) fn admitted<K: Clone + Eq + std::hash::Hash>(limiter: &Keyed<K>, key: &K) -> bool {
     if limiter.len() >= fbx_budget::ADDRESS_BUCKETS_MAX {
         limiter.retain_recent();
         if limiter.len() >= fbx_budget::ADDRESS_BUCKETS_MAX {
@@ -227,8 +231,14 @@ fn admitted(limiter: &Keyed, key: &IpAddr) -> bool {
 impl Buckets {
     fn new(per_unit: u32, per_wide: u32) -> Self {
         Self {
-            units: RateLimiter::hashmap_with_clock(quota(per_unit), TokioClock),
-            wides: RateLimiter::hashmap_with_clock(quota(per_wide), TokioClock),
+            units: RateLimiter::hashmap_with_clock(
+                quota(per_unit, per_unit, fbx_budget::SIGN_IN_WINDOW),
+                TokioClock,
+            ),
+            wides: RateLimiter::hashmap_with_clock(
+                quota(per_wide, per_wide, fbx_budget::SIGN_IN_WINDOW),
+                TokioClock,
+            ),
         }
     }
 

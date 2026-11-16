@@ -13,34 +13,43 @@ workspace = true
 name = "fbx-exchange"
 path = "src/main.rs"
 
+[features]
+test-util = []
+
 [dependencies]
 fbx-budget = { path = "../fbx-budget" }
 aes-gcm = "0.11"
 aws-config = { version = "1", default-features = false, features = ["rt-tokio", "default-https-client", "behavior-version-latest"] }
 aws-sdk-s3 = { version = "1.157.0", default-features = false, features = ["rt-tokio", "default-https-client", "http-1x", "behavior-version-latest"] }
 axum = "0.8"
+axum-server = { version = "0.8", features = ["tls-rustls"] }
 fbx-io = { path = "../fbx-io" }
 fbx-core = { path = "../fbx-core" }
 fbx-journal = { path = "../fbx-journal" }
 fbx-server = { path = "../fbx-server" }
 hmac = "0.13"
 ipnet = "2"
+libc = "0.2"
+num-bigint = "0.4"
 rand = "0.10"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+rustls-pki-types = { version = "1", features = ["std"] }
+rustls-webpki = { version = "0.103", features = ["std"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 refinery = { version = "0.8", features = ["tokio-postgres"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
-time = { version = "0.3", default-features = false, features = ["std", "parsing"] }
-tokio = { version = "1", features = ["macros", "process", "rt-multi-thread", "sync", "time"] }
+time = { version = "0.3", default-features = false, features = ["std", "parsing", "formatting", "macros"] }
+tokio = { version = "1", features = ["macros", "process", "rt-multi-thread", "sync", "time", "signal"] }
 tokio-postgres = "0.7"
 governor = { version = "0.10", default-features = false, features = ["std"] }
 hex = "0.4"
 
 [dev-dependencies]
+fbx-api = { path = ".", features = ["test-util"] }
 ed25519-dalek = "3"
 fbx-test-db = { path = "../fbx-test-db" }
-axum-server = { version = "0.8", features = ["tls-rustls"] }
 http-body = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }

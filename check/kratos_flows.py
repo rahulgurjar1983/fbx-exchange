@@ -20,7 +20,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 KRATOS = "oryd/kratos@sha256:2a13bb8d362c7a7ae33bd7c0f5168aee46921f15c916a06346db91c06dc76643"
 MAILPIT = "axllent/mailpit@sha256:0790692be935ea4420d085694f7985b1f692ca6a8771ab0e0bd8ba75ac180498"
-STACK = ["-f", str(ROOT / "deploy" / "compose.yaml"), "-f", str(ROOT / "deploy" / "compose.identity.yaml")]
+STACK = ["-f", str(ROOT / "deploy" / "compose.yaml"), "-f", str(ROOT / "deploy" / "compose.identity.yaml"),
+         "-f", str(ROOT / "deploy" / "compose.invites.yaml")]
 FILES = [*STACK, "-f", str(ROOT / "check" / "smoke.compose.yaml"), "-f", str(ROOT / "check" / "kratos.compose.yaml")]
 PER_FLOW = {"id", "issued_at", "expires_at", "request_url", "updated_at", "created_at"}
 
@@ -225,16 +226,60 @@ def port(project, env, service, inner):
     return int(m.group(1))
 
 
-def flows(kratos, admin, mailpit, restart):
+def invite(path, email):
+    replacement = path.with_name("invites.new")
+    replacement.write_text(path.read_text() + email + "\n")
+    os.replace(replacement, path)
+
+
+def flows(kratos, admin, mailpit, restart, invites):
     email = f"victim-{secrets.token_hex(6)}@example.test"
     password = secrets.token_urlsafe(18)
 
     c = Client(kratos)
     flow = start(c, "registration")
     status, answer = submit(c, "registration", flow, {"method": "password", "traits": {"email": email}, "password": password})
+    admin_status, identities = Client(admin).call("GET", "/admin/identities")
+    if status != 403 or not isinstance(answer, dict) or answer.get("code") != "invite" \
+            or admin_status != 200 or not isinstance(identities, list) \
+            or any(identity.get("traits", {}).get("email", "").lower() == email.lower() for identity in identities):
+        fail(f"an unlisted registration must be 403 invite and absent from Kratos: {status} {answer}; {admin_status} {identities}")
+    passed("an unlisted registration is 403 invite and Kratos has no identity for the address")
+
+    read_status, read_flow = c.call("GET", f"/self-service/registration/flows?id={flow['id']}")
+    nodes = [n for n in read_flow.get("ui", {}).get("nodes", []) if n.get("attributes", {}).get("name") == "traits.email"]
+    if read_status != 200 or read_flow.get("ui", {}).get("messages") or len(nodes) != 1 \
+            or "value" in nodes[0]["attributes"] or nodes[0].get("messages"):
+        fail(f"refused registration changed its flow: {read_status} {read_flow}")
+    passed("refused registration leaves its flow unchanged")
+
+    invite(invites, email)
+    control = Client(kratos)
+    control_flow = start(control, "registration")
+    control_status, control_answer = submit(control, "registration", control_flow,
+                                            {"method": "password", "traits": {"email": email}, "password": "x"})
+    read_status, read_flow = control.call("GET", f"/self-service/registration/flows?id={control_flow['id']}")
+    nodes = [n for n in read_flow.get("ui", {}).get("nodes", []) if n.get("attributes", {}).get("name") == "traits.email"]
+    if control_status != 400 or read_status != 200 or len(nodes) != 1 \
+            or not (nodes[0]["attributes"].get("value") == email or nodes[0].get("messages") or read_flow.get("ui", {}).get("messages")):
+        fail(f"invalid listed registration must leave a trace in its flow: {control_status} {control_answer}; {read_status} {read_flow}")
+    passed("an invalid listed registration leaves a trace in its flow")
+
+    status, answer = submit(c, "registration", flow, {"method": "password", "traits": {"email": email}, "password": password})
     if status != 200 or answer.get("session") or c.session_cookie():
         fail(f"a registration must answer 200 with no session: {status} {answer}")
     passed("a registration answers with no session and sets no session cookie")
+    passed("the same registration succeeds after its address is listed without restarting the exchange")
+
+    mixed_email = f"case-{secrets.token_hex(6)}@example.test"
+    invite(invites, mixed_email)
+    mixed = Client(kratos)
+    mixed_flow = start(mixed, "registration")
+    status, answer = submit(mixed, "registration", mixed_flow,
+                            {"method": "password", "traits": {"email": mixed_email.upper()}, "password": password})
+    if status != 200 or answer.get("session") or mixed.session_cookie():
+        fail(f"a differently cased listed address must register: {status} {answer}")
+    passed("a listed address registers in a different letter case")
 
     first = settled_mail(admin, mailpit, email, 1)[0]
     words = " ".join([first.get("Subject", ""), first.get("Text", ""), first.get("HTML", "")])
@@ -269,6 +314,18 @@ def flows(kratos, admin, mailpit, restart):
     if answers[0] != answers[1]:
         fail(f"a wrong password for an unverified identity is not the unknown-email answer:\n{answers[0]}\n{answers[1]}")
     passed("a wrong password for that identity answers 4000006, the same as for an unknown email but for per-flow ids and times")
+
+    unlisted = f"unlisted-{secrets.token_hex(6)}@example.test"
+    flow = start(c, "verification")
+    status, answer = submit(c, "verification", flow, {"method": "code", "email": unlisted})
+    if status != 403 or not isinstance(answer, dict) or answer.get("code") != "invite":
+        fail(f"verification for an unlisted address must be 403 invite: {status} {answer}")
+    read_status, read_flow = c.call("GET", f"/self-service/verification/flows?id={flow['id']}")
+    if read_status != 200 or read_flow.get("state") != "choose_method":
+        fail(f"refused verification changed its flow: {read_status} {read_flow}")
+    passed("refused verification leaves its flow at choose_method")
+    settled_mail(admin, mailpit, unlisted, 0)
+    passed("verification for an unlisted address is 403 invite and Mailpit has no message for it")
 
     flow = start(c, "verification")
     lifespan = calendar.timegm(time.strptime(flow["expires_at"][:19], "%Y-%m-%dT%H:%M:%S")) - \
@@ -521,7 +578,11 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         secrets_dir = Path(tmp) / "secrets"
         subprocess.run([str(ROOT / "deploy" / "make-secrets.sh"), str(secrets_dir)], check=True, capture_output=True)
-        env = {**os.environ, "FBX_SECRETS": str(secrets_dir), "FBX_ENVIRONMENT": "local",
+        invites_dir = Path(tmp) / "invites"
+        invites_dir.mkdir(mode=0o700)
+        invites = invites_dir / "invites"
+        invites.touch(mode=0o600)
+        env = {**os.environ, "FBX_SECRETS": str(secrets_dir), "FBX_INVITES_DIR": str(invites_dir), "FBX_ENVIRONMENT": "local",
                "FBX_UID": str(os.getuid()), "FBX_GID": str(os.getgid()), "FBX_PORT": "", "FBX_TAG": project,
                "FBX_SMOKE_CHRONYC": str(ROOT / "check" / "fixtures" / "trusted-chronyc")}
         config = stack_config(env)
@@ -553,7 +614,7 @@ def main():
                     fail(f"Kratos did not restart: {r.stderr[-2000:]}")
                 ready(admin, auth)
 
-            flows(auth, admin, mailpit, restart)
+            flows(auth, admin, mailpit, restart, invites)
         finally:
             down = compose(project, env, "down", "-v", "--remove-orphans", "--timeout", "5", check=False)
         if down.returncode != 0:

@@ -61,7 +61,9 @@ pub(crate) fn state(head: Checkpoint, book: &Book) -> Result<Value, String> {
                 ("unconfirmed", null_or(book.confirmed.unconfirmed)),
             ]),
         ),
-    ]))
+    ]
+    .into_iter()
+    .chain(parts.pilot.map(|pilot| ("pilot", pilot)))))
 }
 
 fn bytes<const N: usize>(v: &Value, what: &str) -> Result<[u8; N], String> {

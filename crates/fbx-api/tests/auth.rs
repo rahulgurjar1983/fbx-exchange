@@ -97,6 +97,15 @@ impl Front {
     }
 
     async fn holding(public: &Stub, admin: &Stub, held: bool) -> Self {
+        Self::configured(public, admin, held, None).await
+    }
+
+    async fn configured(
+        public: &Stub,
+        admin: &Stub,
+        held: bool,
+        invites: Option<&std::path::Path>,
+    ) -> Self {
         let proxy = Proxy::new(
             Kratos {
                 public: public.url.parse().expect("a URL"),
@@ -105,6 +114,11 @@ impl Front {
             Arc::new(Held(held)),
         )
         .expect("the proxy builds");
+        let proxy = if let Some(path) = invites {
+            proxy.with_invites(path.to_owned()).expect("invites load")
+        } else {
+            proxy
+        };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("a port");
@@ -1226,4 +1240,419 @@ async fn an_aal1_session_may_not_add_totp_once_the_identity_holds_an_account() {
         "nothing submitted: {:?}",
         public.targets()
     );
+}
+
+async fn invited_front(public: &Stub, admin: &Stub, path: &std::path::Path) -> Front {
+    Front::configured(public, admin, false, Some(path)).await
+}
+
+#[tokio::test]
+async fn with_invites_an_unlisted_registration_is_403_invite_and_reaches_nothing() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let path = dir.path().join("invites");
+    std::fs::write(&path, "  Listed@example.test \n").expect("invites");
+    let public = Stub::start(ok_flow()).await;
+    let admin = Stub::start(identity(&[])).await;
+    let front = invited_front(&public, &admin, &path).await;
+    for body in [
+        r#"{"traits":{"email":"other@example.test"}}"#,
+        "{}",
+        r#"{"traits":{"email":42}}"#,
+    ] {
+        let (status, _, answer) = front
+            .post_json("/auth/self-service/registration?flow=f", body)
+            .await;
+        assert_eq!(
+            (status, code(&answer).as_str()),
+            (StatusCode::FORBIDDEN, "invite")
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&answer).expect("JSON")["message"],
+            "registration is by invitation"
+        );
+        assert!(public.seen().is_empty());
+    }
+    let body = r#"{ "traits": { "email": "LISTED@EXAMPLE.TEST" }, "method": "password" }"#;
+    assert_eq!(
+        front
+            .post_json("/auth/self-service/registration?flow=f", body)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let rewritten =
+        serde_json::to_vec(&serde_json::from_str::<Value>(body).expect("JSON")).expect("bytes");
+    assert_eq!(public.seen()[0].body, rewritten);
+}
+
+#[tokio::test]
+async fn with_invites_a_verification_naming_an_unlisted_address_reaches_nothing_and_a_code_alone_passes()
+ {
+    let dir = tempfile::tempdir().expect("a directory");
+    let path = dir.path().join("invites");
+    std::fs::write(&path, "listed@example.test\n").expect("invites");
+    let public = Stub::start(ok_flow()).await;
+    let admin = Stub::start(identity(&[])).await;
+    let front = invited_front(&public, &admin, &path).await;
+    for body in [r#"{"email":"other@example.test"}"#, r#"{"email":null}"#] {
+        let (status, _, answer) = front
+            .post_json("/auth/self-service/verification?flow=f", body)
+            .await;
+        assert_eq!(
+            (status, code(&answer).as_str()),
+            (StatusCode::FORBIDDEN, "invite")
+        );
+        assert!(public.seen().is_empty());
+    }
+    for body in [r#"{"code":"123"}"#, r#"{"email":"LISTED@example.test"}"#] {
+        assert_eq!(
+            front
+                .post_json("/auth/self-service/verification?flow=f", body)
+                .await
+                .0,
+            StatusCode::OK
+        );
+    }
+    assert_eq!(public.seen().len(), 2);
+}
+
+#[tokio::test]
+async fn with_invites_a_profile_change_to_an_unlisted_address_is_refused() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let path = dir.path().join("invites");
+    std::fs::write(&path, "listed@example.test\n").expect("invites");
+    let public = Stub::start(whoami("aal2")).await;
+    let admin = Stub::start(identity(&[])).await;
+    let front = invited_front(&public, &admin, &path).await;
+    for email in [json!("other@example.test"), Value::Null] {
+        let body = json!({"method":"profile", "traits":{"email":email}}).to_string();
+        let (status, _, answer) = front
+            .post_json("/auth/self-service/settings?flow=s-1", &body)
+            .await;
+        assert_eq!(
+            (status, code(&answer).as_str()),
+            (StatusCode::FORBIDDEN, "invite")
+        );
+        assert!(!public.targets().iter().any(|t| t.starts_with("POST ")));
+    }
+    assert_eq!(
+        front
+            .post_json(
+                "/auth/self-service/settings?flow=s-1",
+                r#"{"method":"profile","traits":{"email":"listed@example.test"}}"#
+            )
+            .await
+            .0,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn with_invites_a_profile_change_with_no_session_is_answered_as_no_session() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let path = dir.path().join("invites");
+    std::fs::write(&path, "listed@example.test\n").expect("invites");
+    let public = Stub::start(Arc::new(|s| {
+        if s.target.starts_with("/sessions/whoami") {
+            json_answer(
+                StatusCode::UNAUTHORIZED,
+                &json!({"error": {"id": "session_inactive", "code": 401}}),
+            )
+        } else {
+            json_answer(StatusCode::OK, &json!({}))
+        }
+    }))
+    .await;
+    let admin = Stub::start(identity(&[])).await;
+    let front = invited_front(&public, &admin, &path).await;
+    for email in ["other@example.test", "listed@example.test"] {
+        let body = json!({"method":"profile", "traits":{"email":email}}).to_string();
+        let (status, _, _) = front
+            .post_json("/auth/self-service/settings?flow=s-1", &body)
+            .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{email}");
+    }
+}
+
+#[tokio::test]
+async fn an_address_added_to_the_invite_file_registers_without_a_restart() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let path = dir.path().join("invites");
+    std::fs::write(&path, "listed@example.test\n").expect("invites");
+    let public = Stub::start(ok_flow()).await;
+    let admin = Stub::start(identity(&[])).await;
+    let front = invited_front(&public, &admin, &path).await;
+    let body = r#"{"traits":{"email":"new@example.test"}}"#;
+    assert_eq!(
+        front
+            .post_json("/auth/self-service/registration?flow=f", body)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    std::fs::write(&path, "listed@example.test\nnew@example.test\n").expect("invites");
+    assert_eq!(
+        front
+            .post_json("/auth/self-service/registration?flow=f", body)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(public.seen().len(), 1);
+}
+
+#[tokio::test]
+async fn an_unreadable_or_malformed_invite_file_closes_registration_with_503() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let path = dir.path().join("invites");
+    std::fs::write(&path, "listed@example.test\n").expect("invites");
+    let public = Stub::start(ok_flow()).await;
+    let admin = Stub::start(identity(&[])).await;
+    let front = invited_front(&public, &admin, &path).await;
+    std::fs::remove_file(&path).expect("remove");
+    for contents in [
+        None,
+        Some(vec![b'a'; 65_537]),
+        Some(vec![0xff]),
+        Some(b"no-at-sign".to_vec()),
+        Some(b"a b@example.test".to_vec()),
+    ] {
+        if let Some(bytes) = contents {
+            std::fs::write(&path, bytes).expect("invites");
+        }
+        let (status, _, answer) = front
+            .post_json(
+                "/auth/self-service/registration?flow=f",
+                r#"{"traits":{"email":"listed@example.test"}}"#,
+            )
+            .await;
+        assert_eq!(
+            (status, code(&answer).as_str()),
+            (StatusCode::SERVICE_UNAVAILABLE, "unavailable")
+        );
+        assert!(public.seen().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn invite_checks_reload_and_fail_closed_in_memory() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let path = dir.path().join("invites");
+    std::fs::write(&path, "first@example.test\n").expect("invites");
+    let transport = InMemory::new(Some(std::time::Duration::ZERO));
+    let proxy = Proxy::with_transport(
+        Kratos {
+            public: "http://kratos-public/".parse().expect("a URL"),
+            admin: "http://kratos-admin/".parse().expect("a URL"),
+        },
+        Arc::new(Held(false)),
+        Arc::<InMemory>::clone(&transport),
+        Limits::default(),
+    )
+    .with_invites(path.clone())
+    .expect("invites load");
+    let request = || {
+        Request::post("/auth/self-service/registration?flow=f")
+            .header(header::CONTENT_TYPE, "application/json")
+            .extension(axum::extract::ConnectInfo(
+                "127.0.0.1:1234"
+                    .parse::<std::net::SocketAddr>()
+                    .expect("address"),
+            ))
+            .body(Body::from(r#"{"traits":{"email":"NEW@example.test"}}"#))
+            .expect("request")
+    };
+    let send = || proxy.router().oneshot(request());
+    assert_eq!(
+        send().await.expect("answer").status(),
+        StatusCode::FORBIDDEN
+    );
+    assert!(transport.calls().is_empty());
+    std::fs::write(&path, "new@example.test\n").expect("invites");
+    assert_eq!(send().await.expect("answer").status(), StatusCode::OK);
+    assert_eq!(transport.calls().len(), 1);
+    std::fs::write(&path, "invalid").expect("invites");
+    assert_eq!(
+        send().await.expect("answer").status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(transport.calls().len(), 1);
+}
+
+#[tokio::test]
+async fn a_cut_off_invite_file_refuses_registration() {
+    let dir = tempfile::tempdir().expect("directory");
+    let path = dir.path().join("invites");
+    std::fs::write(&path, "listed@example.test\n").expect("invites");
+    let public = Stub::start(ok_flow()).await;
+    let admin = Stub::start(identity(&[])).await;
+    let front = invited_front(&public, &admin, &path).await;
+    std::fs::write(&path, "other@example.test\nlisted@example.test").expect("invites");
+    let (status, _, _) = front
+        .post_json(
+            "/auth/self-service/registration?flow=f",
+            r#"{"traits":{"email":"listed@example.test"}}"#,
+        )
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(public.seen().is_empty());
+}
+
+#[tokio::test]
+async fn submissions_forward_only_the_flow_with_or_without_invites() {
+    let dir = tempfile::tempdir().expect("directory");
+    let path = dir.path().join("invites");
+    std::fs::write(&path, "listed@example.test\n").expect("invites");
+    for enabled in [false, true] {
+        let public = Stub::start(ok_flow()).await;
+        let admin = Stub::start(identity(&[])).await;
+        let front =
+            Front::configured(&public, &admin, false, enabled.then_some(path.as_path())).await;
+        for (kind, body) in [
+            (
+                "registration",
+                r#"{"traits":{"email":"listed@example.test"}}"#,
+            ),
+            ("verification", r#"{"method":"code"}"#),
+        ] {
+            let url = format!("/auth/self-service/{kind}?flow=f&email=unlisted@example.test");
+            assert_eq!(front.post_json(&url, body).await.0, StatusCode::OK);
+            assert_eq!(
+                public.seen().last().expect("submission").target,
+                format!("/self-service/{kind}?flow=f")
+            );
+            assert_eq!(
+                front
+                    .post_json(&format!("/auth/self-service/{kind}"), body)
+                    .await
+                    .0,
+                StatusCode::BAD_REQUEST
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_submitted_address_with_spaces_is_refused() {
+    let dir = tempfile::tempdir().expect("directory");
+    let path = dir.path().join("invites");
+    std::fs::write(&path, "listed@example.test\n").expect("invites");
+    let public = Stub::start(ok_flow()).await;
+    let admin = Stub::start(identity(&[])).await;
+    let front = invited_front(&public, &admin, &path).await;
+    let (status, _, answer) = front
+        .post_json(
+            "/auth/self-service/registration?flow=f",
+            r#"{"traits":{"email":" listed@example.test "}}"#,
+        )
+        .await;
+    assert_eq!(
+        (status, code(&answer).as_str()),
+        (StatusCode::FORBIDDEN, "invite")
+    );
+    assert!(public.seen().is_empty());
+}
+
+#[tokio::test]
+async fn malformed_entries_and_oversized_files_refuse_registration() {
+    let dir = tempfile::tempdir().expect("directory");
+    let path = dir.path().join("invites");
+    std::fs::write(&path, "listed@example.test\n").expect("invites");
+    let public = Stub::start(ok_flow()).await;
+    let admin = Stub::start(identity(&[])).await;
+    let front = invited_front(&public, &admin, &path).await;
+    for entry in ["@", "a@", "@b", "a@@b", "a@b@c", "\u{feff}a@b", "é@b"] {
+        std::fs::write(&path, format!("{entry}\n")).expect("invites");
+        assert_eq!(
+            front
+                .post_json(
+                    "/auth/self-service/registration?flow=f",
+                    r#"{"traits":{"email":"listed@example.test"}}"#
+                )
+                .await
+                .0,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{entry:?}"
+        );
+    }
+    let valid = format!("listed@example.test\n{}", "\n".repeat(65_516));
+    assert_eq!(valid.len(), 65_536);
+    std::fs::write(&path, &valid).expect("invites");
+    let body = r#"{"traits":{"email":"listed@example.test"}}"#;
+    assert_eq!(
+        front
+            .post_json("/auth/self-service/registration?flow=f", body)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    std::fs::write(&path, format!("{valid}\n")).expect("invites");
+    assert_eq!(
+        front
+            .post_json("/auth/self-service/registration?flow=f", body)
+            .await
+            .0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+}
+
+#[tokio::test]
+async fn fifo_invite_files_refuse_registration() {
+    let dir = tempfile::tempdir().expect("directory");
+    let path = dir.path().join("invites");
+    std::fs::write(&path, "listed@example.test\n").expect("invites");
+    let public = Stub::start(ok_flow()).await;
+    let admin = Stub::start(identity(&[])).await;
+    let front = invited_front(&public, &admin, &path).await;
+    std::fs::remove_file(&path).expect("remove invites");
+    let fifo = dir.path().join("fifo");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo")
+            .success()
+    );
+    for symlink in [false, true] {
+        if symlink {
+            std::os::unix::fs::symlink(&fifo, &path).expect("symlink");
+        } else {
+            std::fs::rename(&fifo, &path).expect("rename fifo");
+        }
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            front.post_json(
+                "/auth/self-service/registration?flow=f",
+                r#"{"traits":{"email":"listed@example.test"}}"#,
+            ),
+        )
+        .await
+        .expect("registration answers promptly");
+        assert_eq!(response.0, StatusCode::SERVICE_UNAVAILABLE);
+        if !symlink {
+            std::fs::rename(&path, &fifo).expect("restore fifo");
+        }
+    }
+    assert!(public.seen().is_empty());
+}
+
+#[tokio::test]
+async fn login_submissions_forward_only_the_flow() {
+    let public = Stub::start(ok_flow()).await;
+    let admin = Stub::start(identity(&[])).await;
+    let front = Front::start(&public, &admin).await;
+    let body = r#"{"method":"password","identifier":"x","password":"secret"}"#;
+    assert_eq!(
+        front
+            .post_json("/auth/self-service/login?flow=f&identifier=x", body)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(public.targets(), ["POST /self-service/login?flow=f"]);
+    assert_eq!(
+        front.post_json("/auth/self-service/login", body).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(public.targets(), ["POST /self-service/login?flow=f"]);
 }

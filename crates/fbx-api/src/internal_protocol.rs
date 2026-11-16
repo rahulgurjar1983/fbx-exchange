@@ -1,0 +1,1701 @@
+use fbx_journal::{
+    AMOUNT_BOUND, AdjustReason, Asset, AssetLimits, AttemptKind, Block, BroadcastResult,
+    FORMAT_2_RAILS, Feed, Generation, Identity, Limits, MAX_JSON_INT, MarketLimits, OperatorKey,
+    OperatorSignature, Position, ProofAttempt, Spender, UtcMicros, hard_maximum,
+};
+use num_bigint::BigUint;
+use serde::{Deserialize, Deserializer, Serialize, de};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::str::FromStr;
+
+const MAX_TEXT: usize = 1024;
+const MAX_NETWORK: usize = 40;
+const MAX_TX_HEX: usize = 1 << 20;
+const MAX_PENDING: usize = 1_000;
+const TIME_FORMAT: &[time::format_description::BorrowedFormatItem<'_>] = time::macros::format_description!(
+    "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:6]Z"
+);
+
+fn lowercase_hex(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2)
+        || !text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|i| {
+            text.get(i..i.checked_add(2)?)
+                .and_then(|pair| u8::from_str_radix(pair, 16).ok())
+        })
+        .collect()
+}
+
+fn hex_array<const N: usize>(text: &str) -> Option<[u8; N]> {
+    lowercase_hex(text)?.try_into().ok()
+}
+
+fn fields(value: &Value, names: &[&str]) -> Result<(), String> {
+    let map = value.as_object().ok_or("not an object")?;
+    let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    if keys != names {
+        return Err("wrong fields".to_owned());
+    }
+    Ok(())
+}
+
+fn member<'a>(value: &'a Value, name: &'static str) -> Result<&'a Value, String> {
+    value
+        .get(name)
+        .ok_or_else(|| format!("missing field {name}"))
+}
+
+fn text_value(value: &Value) -> Result<&str, String> {
+    let text = value.as_str().ok_or("not text")?;
+    if text_ok(text) {
+        Ok(text)
+    } else {
+        Err("text that is not 1 to 1,024 code points without control characters".to_owned())
+    }
+}
+
+fn text_ok(text: &str) -> bool {
+    (1..=MAX_TEXT).contains(&text.chars().count()) && !text.chars().any(char::is_control)
+}
+
+fn address_ok(address: &str) -> bool {
+    (20..=128).contains(&address.len()) && address.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+fn network_ok(network: &str) -> bool {
+    !network.is_empty()
+        && network.len() <= MAX_NETWORK
+        && network.split('-').all(|part| {
+            !part.is_empty() && part.bytes().all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9'))
+        })
+}
+
+fn canonical_decimal(text: &str) -> Option<u128> {
+    if text.is_empty()
+        || !text.bytes().all(|b| b.is_ascii_digit())
+        || (text != "0" && text.starts_with('0'))
+    {
+        return None;
+    }
+    text.parse().ok()
+}
+
+fn units_value(value: &Value) -> Result<BigUint, String> {
+    let text = value.as_str().ok_or("not a decimal string")?;
+    if text.is_empty()
+        || !text.bytes().all(|b| b.is_ascii_digit())
+        || (text != "0" && text.starts_with('0'))
+    {
+        return Err("not a canonical decimal string".to_owned());
+    }
+    let amount: BigUint = text
+        .parse()
+        .map_err(|e: num_bigint::ParseBigIntError| e.to_string())?;
+    if amount.bits() > 256 {
+        return Err("an identity amount above 2^256 - 1".to_owned());
+    }
+    Ok(amount)
+}
+
+fn amount_value(value: &Value) -> Result<u128, String> {
+    let text = value.as_str().ok_or("not a decimal string")?;
+    let amount = canonical_decimal(text).ok_or("not a canonical decimal amount")?;
+    if amount > AMOUNT_BOUND {
+        return Err("an amount above 2^126".to_owned());
+    }
+    Ok(amount)
+}
+
+fn signed_value(value: &Value) -> Result<i128, String> {
+    let text = value.as_str().ok_or("not a signed decimal string")?;
+    let (negative, digits) = text.strip_prefix('-').map_or((false, text), |d| (true, d));
+    let magnitude = canonical_decimal(digits).ok_or("not a canonical signed decimal amount")?;
+    if negative && magnitude == 0 {
+        return Err("a signed decimal \"-0\"".to_owned());
+    }
+    if magnitude > AMOUNT_BOUND {
+        return Err("a signed amount beyond 2^126".to_owned());
+    }
+    let magnitude = i128::try_from(magnitude).map_err(|e| e.to_string())?;
+    if negative {
+        magnitude
+            .checked_neg()
+            .ok_or_else(|| "a signed amount beyond 2^126".to_owned())
+    } else {
+        Ok(magnitude)
+    }
+}
+
+fn positive(value: &Value) -> Result<u64, String> {
+    match value.as_u64() {
+        Some(n) if (1..=MAX_JSON_INT).contains(&n) => Ok(n),
+        _ => Err("a count from 1 to 2^53 - 1".to_owned()),
+    }
+}
+
+fn block_value(value: &Value) -> Result<Block, String> {
+    fields(value, &["hash", "height"])?;
+    let hash = member(value, "hash")?
+        .as_str()
+        .and_then(hex_array::<32>)
+        .ok_or("a hash that is not 64 lower-case hex digits")?;
+    let height = member(value, "height")?
+        .as_u64()
+        .filter(|height| *height <= MAX_JSON_INT)
+        .ok_or("a height that is not a whole number up to 2^53 - 1")?;
+    Ok(Block { hash, height })
+}
+
+fn position_value(value: &Value) -> Result<Position, String> {
+    fields(value, &["gen", "seq"])?;
+    let generation = member(value, "gen")?
+        .as_str()
+        .and_then(hex_array::<16>)
+        .map(u128::from_be_bytes)
+        .ok_or("a gen that is not 32 lower-case hex digits")?;
+    let seq = positive(member(value, "seq")?)?;
+    Ok(Position::new(Generation::new(generation), seq))
+}
+
+fn identity_value(value: &Value) -> Result<Identity, String> {
+    fields(value, &["amount", "k", "network", "to", "token", "txid"])?;
+    let network = text_value(member(value, "network")?)?;
+    if !network_ok(network) {
+        return Err("not a network id".to_owned());
+    }
+    let to = member(value, "to")?.as_str().ok_or("not text")?;
+    if !address_ok(to) {
+        return Err("an address that is not 20 to 128 letters and digits".to_owned());
+    }
+    let token = match member(value, "token")? {
+        Value::Null => None,
+        Value::String(token) if address_ok(token) => Some(token.clone()),
+        _ => return Err("a token that is not an address or null".to_owned()),
+    };
+    Ok(Identity {
+        amount: units_value(member(value, "amount")?)?,
+        k: member(value, "k")?
+            .as_u64()
+            .filter(|k| *k <= MAX_JSON_INT)
+            .ok_or("a k that is not a whole number up to 2^53 - 1")?,
+        network: network.to_owned(),
+        to: to.to_owned(),
+        token,
+        txid: member(value, "txid")?
+            .as_str()
+            .and_then(hex_array::<32>)
+            .ok_or("a txid that is not 64 lower-case hex digits")?,
+    })
+}
+
+fn proof_value(value: &Value) -> Result<Vec<ProofAttempt>, String> {
+    let list = value.as_array().ok_or("not a list")?;
+    if list.is_empty() {
+        return Err("a proof that is not empty".to_owned());
+    }
+    let mut attempts: Vec<ProofAttempt> = Vec::with_capacity(list.len());
+    for item in list {
+        fields(item, &["attempt", "spenders"])?;
+        let attempt = positive(member(item, "attempt")?)?;
+        if attempts.last().is_some_and(|p| p.attempt >= attempt) {
+            return Err("a proof that is not by attempt rising, once each".to_owned());
+        }
+        let spenders_value = member(item, "spenders")?;
+        let spenders = spenders_value.as_array().ok_or("not a list")?;
+        if spenders.is_empty() {
+            return Err("spenders that are not empty".to_owned());
+        }
+        let mut spent: Vec<Spender> = Vec::with_capacity(spenders.len());
+        for spender in spenders {
+            fields(spender, &["block", "txid"])?;
+            let txid = member(spender, "txid")?
+                .as_str()
+                .and_then(hex_array::<32>)
+                .ok_or("a txid that is not 64 lower-case hex digits")?;
+            if spent.last().is_some_and(|s| s.txid >= txid) {
+                return Err("spenders that are not by txid rising, once each".to_owned());
+            }
+            spent.push(Spender {
+                block: block_value(member(spender, "block")?)?,
+                txid,
+            });
+        }
+        attempts.push(ProofAttempt {
+            attempt,
+            spenders: spent,
+        });
+    }
+    Ok(attempts)
+}
+
+fn operators_value(value: &Value) -> Result<[OperatorSignature; 2], String> {
+    let list = value.as_array().ok_or("not a list")?;
+    if list.len() != 2 {
+        return Err("operator signatures that are not two".to_owned());
+    }
+    let parse = |item: &Value| -> Result<OperatorSignature, String> {
+        fields(item, &["operator", "signature"])?;
+        let key = member(item, "operator")?.as_str().ok_or("not text")?;
+        let operator = OperatorKey::from_str(key).map_err(|e| e.to_string())?;
+        let signature = member(item, "signature")?
+            .as_str()
+            .and_then(hex_array::<64>)
+            .ok_or("a signature that is not 128 lower-case hex digits")?;
+        Ok(OperatorSignature {
+            operator,
+            signature,
+        })
+    };
+    let first = parse(&list[0])?;
+    let second = parse(&list[1])?;
+    if first.operator >= second.operator {
+        return Err("operator signatures that are not by operator rising and differing".to_owned());
+    }
+    Ok([first, second])
+}
+
+fn time_value(value: &Value) -> Result<UtcMicros, String> {
+    let text = value.as_str().ok_or("not text")?;
+    let time = time::PrimitiveDateTime::parse(text, TIME_FORMAT)
+        .map_err(|e| format!("time not as YYYY-MM-DDThh:mm:ss.ffffffZ: {e}"))?
+        .assume_utc();
+    let nanos = time.unix_timestamp_nanos();
+    let micros = u64::try_from(nanos / 1000).map_err(|e| format!("time before 1970: {e}"))?;
+    let t = UtcMicros::new(micros);
+    if time
+        .format(TIME_FORMAT)
+        .map_err(|e| format!("time out of range: {e}"))?
+        != text
+    {
+        return Err("time not as YYYY-MM-DDThh:mm:ss.ffffffZ".to_owned());
+    }
+    Ok(t)
+}
+
+fn time_text(time: UtcMicros) -> String {
+    let nanos = i128::from(time.get())
+        .checked_mul(1_000)
+        .expect("a time in range");
+    let stamp = time::OffsetDateTime::from_unix_timestamp_nanos(nanos).expect("a time in range");
+    stamp.format(TIME_FORMAT).expect("a time in range")
+}
+
+fn bounded<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    let items = Vec::<T>::deserialize(deserializer)?;
+    if items.len() > MAX_PENDING {
+        return Err(de::Error::custom("more than 1,000 entries"));
+    }
+    Ok(items)
+}
+
+/// A custody service's random 128-bit holder identifier, as 32 lower-case hexadecimal digits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Holder(pub u128);
+
+impl<'de> Deserialize<'de> for Holder {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        let bytes = hex_array::<16>(&text)
+            .ok_or_else(|| de::Error::custom("expected 32 lower-case hexadecimal digits"))?;
+        Ok(Self(u128::from_be_bytes(bytes)))
+    }
+}
+
+/// A rail identifier accepted by record format 2.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rail(pub String);
+
+impl<'de> Deserialize<'de> for Rail {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        if !FORMAT_2_RAILS.contains(&text.as_str()) {
+            return Err(de::Error::custom("invalid rail"));
+        }
+        Ok(Self(text))
+    }
+}
+
+/// A record-format custody address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddressText(pub String);
+
+impl<'de> Deserialize<'de> for AddressText {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        if !address_ok(&text) {
+            return Err(de::Error::custom("invalid address"));
+        }
+        Ok(Self(text))
+    }
+}
+
+/// A block with its record field grammar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockText(pub Block);
+
+impl<'de> Deserialize<'de> for BlockText {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        block_value(&value).map(Self).map_err(de::Error::custom)
+    }
+}
+
+/// A journal position with its record field grammar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PositionText(pub Position);
+
+impl<'de> Deserialize<'de> for PositionText {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        position_value(&value).map(Self).map_err(de::Error::custom)
+    }
+}
+
+/// A generation, as 32 lower-case hexadecimal digits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GenerationText(pub Generation);
+
+impl<'de> Deserialize<'de> for GenerationText {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        hex_array::<16>(&text)
+            .map(|bytes| Self(Generation::new(u128::from_be_bytes(bytes))))
+            .ok_or_else(|| de::Error::custom("expected 32 lower-case hexadecimal digits"))
+    }
+}
+
+/// A canonical decimal query value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Decimal(pub u64);
+
+impl<'de> Deserialize<'de> for Decimal {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        canonical_decimal(&text)
+            .and_then(|n| u64::try_from(n).ok())
+            .map(Self)
+            .ok_or_else(|| de::Error::custom("expected a canonical decimal"))
+    }
+}
+
+/// A page limit: a canonical decimal that fits an `i64`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageLimit(pub i64);
+
+impl<'de> Deserialize<'de> for PageLimit {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        canonical_decimal(&text)
+            .and_then(|n| i64::try_from(n).ok())
+            .map(Self)
+            .ok_or_else(|| de::Error::custom("expected a canonical decimal"))
+    }
+}
+
+/// A trusted time, as YYYY-MM-DDThh:mm:ss.ffffffZ.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimeText(pub UtcMicros);
+
+impl<'de> Deserialize<'de> for TimeText {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        time_value(&value).map(Self).map_err(de::Error::custom)
+    }
+}
+
+/// A transfer identity with its record field grammar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdentityText(pub Identity);
+
+impl<'de> Deserialize<'de> for IdentityText {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        identity_value(&value).map(Self).map_err(de::Error::custom)
+    }
+}
+
+/// A failure proof with its record field grammar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProofText(pub Vec<ProofAttempt>);
+
+impl<'de> Deserialize<'de> for ProofText {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        proof_value(&value).map(Self).map_err(de::Error::custom)
+    }
+}
+
+/// The two operator signatures a signed call carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Signatures(pub [OperatorSignature; 2]);
+
+impl<'de> Deserialize<'de> for Signatures {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        operators_value(&value).map(Self).map_err(de::Error::custom)
+    }
+}
+
+/// A positive call count: an id, an attempt or an occurrence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Positive(pub u64);
+
+impl<'de> Deserialize<'de> for Positive {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        positive(&value).map(Self).map_err(de::Error::custom)
+    }
+}
+
+/// An unsigned base-unit amount in the record amount grammar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Amount(pub u128);
+
+impl<'de> Deserialize<'de> for Amount {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        amount_value(&value).map(Self).map_err(de::Error::custom)
+    }
+}
+
+/// A signed base-unit amount in the record signed-amount grammar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SignedAmount(pub i128);
+
+impl<'de> Deserialize<'de> for SignedAmount {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        signed_value(&value).map(Self).map_err(de::Error::custom)
+    }
+}
+
+/// A 32-byte hash or transaction id, as 64 lower-case hexadecimal digits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Hash32(pub [u8; 32]);
+
+impl<'de> Deserialize<'de> for Hash32 {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        hex_array::<32>(&text)
+            .map(Self)
+            .ok_or_else(|| de::Error::custom("expected 64 lower-case hexadecimal digits"))
+    }
+}
+
+/// A serialized transaction, as lower-case hexadecimal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tx(pub Vec<u8>);
+
+impl<'de> Deserialize<'de> for Tx {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        let bytes = lowercase_hex(&text)
+            .ok_or_else(|| de::Error::custom("expected lower-case hexadecimal of even length"))?;
+        let chars = bytes.len().saturating_mul(2);
+        if bytes.is_empty() || chars > MAX_TX_HEX {
+            return Err(de::Error::custom("a tx of 2 to 2^20 hex characters"));
+        }
+        Ok(Self(bytes))
+    }
+}
+
+/// A nonce, as 32 lower-case hexadecimal digits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Nonce(pub u128);
+
+impl<'de> Deserialize<'de> for Nonce {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        hex_array::<16>(&text)
+            .map(u128::from_be_bytes)
+            .map(Self)
+            .ok_or_else(|| de::Error::custom("expected 32 lower-case hexadecimal digits"))
+    }
+}
+
+/// An optional whole-number change, at most 2^53 - 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Change(pub Option<u64>);
+
+impl<'de> Deserialize<'de> for Change {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match Value::deserialize(deserializer)? {
+            Value::Null => Ok(Self(None)),
+            value => value
+                .as_u64()
+                .filter(|index| *index <= MAX_JSON_INT)
+                .map(|index| Self(Some(index)))
+                .ok_or_else(|| {
+                    de::Error::custom("a change that is not an integer up to 2^53 - 1 or null")
+                }),
+        }
+    }
+}
+
+/// An optional record time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Expiry(pub Option<UtcMicros>);
+
+impl<'de> Deserialize<'de> for Expiry {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match Value::deserialize(deserializer)? {
+            Value::Null => Ok(Self(None)),
+            value @ Value::String(_) => time_value(&value)
+                .map(|time| Self(Some(time)))
+                .map_err(de::Error::custom),
+            _ => Err(de::Error::custom("an expiry that is not a time or null")),
+        }
+    }
+}
+
+/// An optional 1 to 1,024 code point text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reason(pub Option<String>);
+
+impl<'de> Deserialize<'de> for Reason {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match Value::deserialize(deserializer)? {
+            Value::Null => Ok(Self(None)),
+            Value::String(text) if text_ok(&text) => Ok(Self(Some(text))),
+            _ => Err(de::Error::custom(
+                "a reason that is not 1 to 1,024 code points without control characters, or null",
+            )),
+        }
+    }
+}
+
+/// A 1 to 1,024 code point text without control characters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Text(pub String);
+
+impl<'de> Deserialize<'de> for Text {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        if text_ok(&text) {
+            Ok(Self(text))
+        } else {
+            Err(de::Error::custom(
+                "text that is not 1 to 1,024 code points without control characters",
+            ))
+        }
+    }
+}
+
+/// An attempt kind name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Kind(pub AttemptKind);
+
+impl<'de> Deserialize<'de> for Kind {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        match text.as_str() {
+            "send" => Ok(Self(AttemptKind::Send)),
+            "bump" => Ok(Self(AttemptKind::Bump)),
+            "cancel" => Ok(Self(AttemptKind::Cancel)),
+            _ => Err(de::Error::custom("unknown attempt kind")),
+        }
+    }
+}
+
+/// A broadcast result name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Outcome(pub BroadcastResult);
+
+impl<'de> Deserialize<'de> for Outcome {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        match text.as_str() {
+            "broadcast" => Ok(Self(BroadcastResult::Broadcast)),
+            "refused" => Ok(Self(BroadcastResult::Refused)),
+            "unknown" => Ok(Self(BroadcastResult::Unknown)),
+            _ => Err(de::Error::custom("unknown broadcast result")),
+        }
+    }
+}
+
+/// A cursor feed name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FeedName(pub Feed);
+
+impl<'de> Deserialize<'de> for FeedName {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        match text.as_str() {
+            "deposits" => Ok(Self(Feed::Deposits)),
+            _ => Err(de::Error::custom("unknown feed")),
+        }
+    }
+}
+
+/// An asset name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AssetName(pub Asset);
+
+impl<'de> Deserialize<'de> for AssetName {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        match text.as_str() {
+            "BTC" => Ok(Self(Asset::Btc)),
+            "ETH" => Ok(Self(Asset::Eth)),
+            "TRX" => Ok(Self(Asset::Trx)),
+            "USDT" => Ok(Self(Asset::Usdt)),
+            _ => Err(de::Error::custom("unknown asset")),
+        }
+    }
+}
+
+/// An operator's public key, as 64 lower-case hexadecimal digits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OperatorText(pub OperatorKey);
+
+impl<'de> Deserialize<'de> for OperatorText {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        OperatorKey::from_str(&text)
+            .map(Self)
+            .map_err(|e| de::Error::custom(e.to_string()))
+    }
+}
+
+/// A house adjustment's reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdjustReasonText(pub AdjustReason);
+
+impl<'de> Deserialize<'de> for AdjustReasonText {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        match text.as_str() {
+            "loss" => Ok(Self(AdjustReason::Loss)),
+            "gain" => Ok(Self(AdjustReason::Gain)),
+            "seed" => Ok(Self(AdjustReason::Seed)),
+            _ => Err(de::Error::custom("unknown house adjustment reason")),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AssetLimitsWire {
+    ceiling: Value,
+    day: Value,
+    exchange_day: Value,
+    net: Value,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MarketWire {
+    max_lots: Value,
+    max_open: Value,
+    max_price: Value,
+    max_value: Value,
+    min_price: Value,
+}
+
+fn optional_amount(value: &Value) -> Result<Option<u128>, String> {
+    match value {
+        Value::Null => Ok(None),
+        _ => amount_value(value).map(Some),
+    }
+}
+
+fn whole(value: &Value, what: &str) -> Result<u64, String> {
+    value
+        .as_u64()
+        .ok_or_else(|| format!("{what} that is not a whole number"))
+}
+
+fn asset_limits(asset: Asset, wire: &AssetLimitsWire) -> Result<AssetLimits, String> {
+    let ceiling = amount_value(&wire.ceiling)?;
+    if ceiling == 0 || ceiling > hard_maximum(asset) {
+        return Err("a ceiling outside 1 and its hard maximum".to_owned());
+    }
+    Ok(AssetLimits {
+        ceiling,
+        day: optional_amount(&wire.day)?,
+        exchange_day: optional_amount(&wire.exchange_day)?,
+        net: optional_amount(&wire.net)?,
+    })
+}
+
+fn limits_value(value: &Value) -> Result<Limits, String> {
+    let wire: BTreeMap<String, AssetLimitsWire> =
+        serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
+    let keys: Vec<&str> = wire.keys().map(String::as_str).collect();
+    if keys != ["BTC", "ETH", "TRX", "USDT"] {
+        return Err("a limits map other than one entry per asset".to_owned());
+    }
+    let mut limits = Limits::certification();
+    for (name, asset) in [
+        ("BTC", Asset::Btc),
+        ("ETH", Asset::Eth),
+        ("TRX", Asset::Trx),
+        ("USDT", Asset::Usdt),
+    ] {
+        let entry = wire
+            .get(name)
+            .ok_or_else(|| format!("a limits map without {name}"))?;
+        limits = limits.with(asset, asset_limits(asset, entry)?);
+    }
+    limits.check(&[]).map_err(|e| e.to_string())?;
+    Ok(limits)
+}
+
+fn markets_value(value: &Value) -> Result<MarketLimits, String> {
+    let wire: BTreeMap<String, MarketWire> =
+        serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
+    let keys: Vec<&str> = wire.keys().map(String::as_str).collect();
+    if keys != ["BTC-USDT"] {
+        return Err("a markets map other than one entry, BTC-USDT".to_owned());
+    }
+    let entry = wire
+        .get("BTC-USDT")
+        .ok_or("a markets map without BTC-USDT")?;
+    let max_open = u32::try_from(whole(&entry.max_open, "max_open")?).map_err(|e| e.to_string())?;
+    let markets = MarketLimits {
+        max_lots: whole(&entry.max_lots, "max_lots")?,
+        max_open,
+        max_price: whole(&entry.max_price, "max_price")?,
+        max_value: amount_value(&entry.max_value)?,
+        min_price: whole(&entry.min_price, "min_price")?,
+    };
+    markets.check().map_err(|e| e.to_string())?;
+    Ok(markets)
+}
+
+/// The business limits a limits change carries, in the record grammar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LimitsText(pub Limits);
+
+impl<'de> Deserialize<'de> for LimitsText {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        limits_value(&value).map(Self).map_err(de::Error::custom)
+    }
+}
+
+/// The market limits a limits change carries, in the record grammar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MarketsText(pub MarketLimits);
+
+impl<'de> Deserialize<'de> for MarketsText {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        markets_value(&value).map(Self).map_err(de::Error::custom)
+    }
+}
+
+/// One entry of a pending deposit report.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PendingDeposit {
+    /// The full transfer identity.
+    pub identity: IdentityText,
+    /// The confirmations the rail shows.
+    pub confirmations: u64,
+}
+
+/// One entry of a pending withdrawal report.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PendingWithdrawal {
+    /// The withdrawal's id.
+    pub id: Positive,
+    /// The attempt.
+    pub attempt: Positive,
+    /// The confirmations the rail shows.
+    pub confirmations: u64,
+}
+
+/// One rail's height in a reconciliation.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RailHeightText {
+    /// The block.
+    pub block: BlockText,
+    /// The rail.
+    pub rail: Rail,
+}
+
+/// One final attempt the chain shows but the journal does not hold.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FinalOutText {
+    /// What left the holdings.
+    pub amount: Amount,
+    /// The attempt.
+    pub attempt: Positive,
+    /// The withdrawal's id.
+    pub id: Positive,
+}
+
+/// A lease grant or renewal request.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Lease {
+    /// The requesting holder.
+    pub holder: Holder,
+}
+
+/// A read restricted to one rail.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RailQuery {
+    /// The requested rail.
+    pub rail: Rail,
+}
+
+/// A verifier's segment-definition page request (spec 1n section 3).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SegmentDefinitionsQuery {
+    /// The walk's generation; when given, it must be the active one.
+    pub generation: Option<GenerationText>,
+    /// The segment end the page follows, 0 for the first page.
+    pub after: Option<Decimal>,
+    /// The segment end the page stops at.
+    pub through: Option<Decimal>,
+    /// A page of 1 to 100 segments; 100 when not given.
+    pub limit: Option<PageLimit>,
+}
+
+/// A fenced address assignment.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Address {
+    /// The lease holder.
+    pub holder: Holder,
+    /// The persisted fencing token.
+    pub token: i64,
+    /// The account identifier.
+    pub account: Holder,
+    /// The assigned rail.
+    pub rail: Rail,
+    /// The assigned address.
+    pub address: AddressText,
+}
+
+/// A fenced credit of a transfer the custody service saw.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Credit {
+    /// The lease holder.
+    pub holder: Holder,
+    /// The persisted fencing token.
+    pub token: i64,
+    /// The credit's rail.
+    pub rail: Rail,
+    /// The transfer identity.
+    pub identity: IdentityText,
+    /// The block the transfer is in.
+    pub block: BlockText,
+}
+
+/// A fenced removal of a live disposition.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Removed {
+    /// The lease holder.
+    pub holder: Holder,
+    /// The persisted fencing token.
+    pub token: i64,
+    /// The transfer identity.
+    pub identity: IdentityText,
+    /// The disposition occurrence.
+    pub occurrence: Positive,
+}
+
+/// A display-only pending report for one rail.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Pending {
+    /// The lease holder.
+    pub holder: Holder,
+    /// The persisted fencing token.
+    pub token: i64,
+    /// The reported rail.
+    pub rail: Rail,
+    /// The rail's pending deposits, at most 1,000.
+    #[serde(deserialize_with = "bounded")]
+    pub deposits: Vec<PendingDeposit>,
+    /// The rail's pending withdrawals, at most 1,000.
+    #[serde(deserialize_with = "bounded")]
+    pub attempts: Vec<PendingWithdrawal>,
+}
+
+/// A fenced withdrawal preparation.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Prepared {
+    /// The lease holder.
+    pub holder: Holder,
+    /// The persisted fencing token.
+    pub token: i64,
+    /// The withdrawal's id.
+    pub id: Positive,
+    /// The attempt.
+    pub attempt: Positive,
+    /// The attempt's kind.
+    pub kind: Kind,
+    /// The serialized transaction.
+    pub tx: Tx,
+    /// The transaction id.
+    pub txid: Hash32,
+    /// The network fee.
+    pub network_fee: Amount,
+    /// The change output's value, when there is one.
+    pub change: Change,
+    /// The transaction's expiry, when there is one.
+    pub expiry: Expiry,
+}
+
+/// A fenced broadcast result.
+#[derive(Debug, Deserialize)]
+#[serde(try_from = "BroadcastFields")]
+pub struct Broadcast {
+    /// The lease holder.
+    pub holder: Holder,
+    /// The persisted fencing token.
+    pub token: i64,
+    /// The withdrawal's id.
+    pub id: Positive,
+    /// The attempt.
+    pub attempt: Positive,
+    /// What the network answered.
+    pub result: Outcome,
+    /// The network's refusal reason, when it refused.
+    pub reason: Reason,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BroadcastFields {
+    holder: Holder,
+    token: i64,
+    id: Positive,
+    attempt: Positive,
+    result: Outcome,
+    reason: Reason,
+}
+
+impl TryFrom<BroadcastFields> for Broadcast {
+    type Error = String;
+
+    fn try_from(fields: BroadcastFields) -> Result<Self, Self::Error> {
+        if fields.reason.0.is_some() && !matches!(fields.result.0, BroadcastResult::Refused) {
+            return Err("a reason only with a refused result".to_owned());
+        }
+        Ok(Self {
+            holder: fields.holder,
+            token: fields.token,
+            id: fields.id,
+            attempt: fields.attempt,
+            result: fields.result,
+            reason: fields.reason,
+        })
+    }
+}
+
+/// A fenced withdrawal sent record.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Sent {
+    /// The lease holder.
+    pub holder: Holder,
+    /// The persisted fencing token.
+    pub token: i64,
+    /// The withdrawal's id.
+    pub id: Positive,
+    /// The attempt.
+    pub attempt: Positive,
+    /// The transaction id.
+    pub txid: Hash32,
+}
+
+/// A fenced completion of an attempt in a block.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Completed {
+    /// The lease holder.
+    pub holder: Holder,
+    /// The persisted fencing token.
+    pub token: i64,
+    /// The withdrawal's id.
+    pub id: Positive,
+    /// The attempt.
+    pub attempt: Positive,
+    /// The transaction id.
+    pub txid: Hash32,
+    /// The block the attempt landed in.
+    pub block: BlockText,
+    /// The network fee.
+    pub network_fee: Amount,
+}
+
+/// A fenced reopening of a failed attempt.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Reopened {
+    /// The lease holder.
+    pub holder: Holder,
+    /// The persisted fencing token.
+    pub token: i64,
+    /// The withdrawal's id.
+    pub id: Positive,
+    /// The attempt.
+    pub attempt: Positive,
+    /// The completion occurrence being reopened.
+    pub occurrence: Positive,
+}
+
+/// A fenced second payment of a withdrawal.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PaidTwice {
+    /// The lease holder.
+    pub holder: Holder,
+    /// The persisted fencing token.
+    pub token: i64,
+    /// The withdrawal's id.
+    pub id: Positive,
+    /// The attempt.
+    pub attempt: Positive,
+    /// The transaction id.
+    pub txid: Hash32,
+    /// The block the second payment landed in.
+    pub block: BlockText,
+    /// The amount the second payment moved.
+    pub amount: Amount,
+    /// The network fee.
+    pub network_fee: Amount,
+}
+
+/// A fenced reversal of a second payment.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PaidTwiceReversed {
+    /// The lease holder.
+    pub holder: Holder,
+    /// The persisted fencing token.
+    pub token: i64,
+    /// The withdrawal's id.
+    pub id: Positive,
+    /// The attempt.
+    pub attempt: Positive,
+    /// The second payment's occurrence.
+    pub occurrence: Positive,
+}
+
+/// A fenced failure with its spenders' proof.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Failed {
+    /// The lease holder.
+    pub holder: Holder,
+    /// The persisted fencing token.
+    pub token: i64,
+    /// The withdrawal's id.
+    pub id: Positive,
+    /// The proof the attempt can never land.
+    pub proof: ProofText,
+    /// The network fee.
+    pub network_fee: Amount,
+}
+
+/// A fenced reversal of a failure.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FailureReversed {
+    /// The lease holder.
+    pub holder: Holder,
+    /// The persisted fencing token.
+    pub token: i64,
+    /// The withdrawal's id.
+    pub id: Positive,
+    /// The failure occurrence.
+    pub occurrence: Positive,
+}
+
+/// A fenced custody cursor advance.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Cursor {
+    /// The lease holder.
+    pub holder: Holder,
+    /// The persisted fencing token.
+    pub token: i64,
+    /// The cursor's rail.
+    pub rail: Rail,
+    /// The feed the cursor follows.
+    pub feed: FeedName,
+    /// The newest block the feed saw.
+    pub position: BlockText,
+}
+
+/// A fenced custody cut.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Cut {
+    /// The lease holder.
+    pub holder: Holder,
+    /// The persisted fencing token.
+    pub token: i64,
+    /// The cut's asset.
+    pub asset: AssetName,
+}
+
+/// A fenced reconciliation of an outstanding cut.
+#[derive(Debug, Deserialize)]
+#[serde(try_from = "ReconcileFields")]
+pub struct Reconcile {
+    /// The lease holder.
+    pub holder: Holder,
+    /// The persisted fencing token.
+    pub token: i64,
+    /// The reconciled asset.
+    pub asset: AssetName,
+    /// The cut the reconciliation is for.
+    pub cut: PositionText,
+    /// The rails' heights.
+    pub heights: Vec<RailHeightText>,
+    /// What the chain holds.
+    pub holdings: Amount,
+    /// Deposits the chain shows as final that the journal does not hold.
+    pub final_unjournaled_in: Vec<IdentityText>,
+    /// Attempts the chain shows as final that the journal does not hold.
+    pub final_unjournaled_out: Vec<FinalOutText>,
+    /// Transfer identities to accounts that are not ours.
+    pub foreign: Vec<IdentityText>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReconcileFields {
+    holder: Holder,
+    token: i64,
+    asset: AssetName,
+    cut: PositionText,
+    heights: Vec<RailHeightText>,
+    holdings: Amount,
+    final_unjournaled_in: Vec<IdentityText>,
+    final_unjournaled_out: Vec<FinalOutText>,
+    foreign: Vec<IdentityText>,
+}
+
+impl TryFrom<ReconcileFields> for Reconcile {
+    type Error = String;
+
+    fn try_from(fields: ReconcileFields) -> Result<Self, Self::Error> {
+        if !rising(&fields.heights, |height| Ok(height.rail.0.clone()))? {
+            return Err("heights that are not by rail, once each".to_owned());
+        }
+        if !rising(&fields.final_unjournaled_in, |identity| {
+            fbx_server::identity_json(&identity.0)
+        })? {
+            return Err("final_unjournaled_in that is not by canonical identity JSON".to_owned());
+        }
+        if !rising(&fields.foreign, |identity| {
+            fbx_server::identity_json(&identity.0)
+        })? {
+            return Err("foreign that is not by canonical identity JSON".to_owned());
+        }
+        if !fields
+            .final_unjournaled_out
+            .windows(2)
+            .all(|pair| (pair[0].id.0, pair[0].attempt.0) < (pair[1].id.0, pair[1].attempt.0))
+        {
+            return Err(
+                "final_unjournaled_out that is not by id then attempt, once each".to_owned(),
+            );
+        }
+        Ok(Self {
+            holder: fields.holder,
+            token: fields.token,
+            asset: fields.asset,
+            cut: fields.cut,
+            heights: fields.heights,
+            holdings: fields.holdings,
+            final_unjournaled_in: fields.final_unjournaled_in,
+            final_unjournaled_out: fields.final_unjournaled_out,
+            foreign: fields.foreign,
+        })
+    }
+}
+
+fn rising<T>(items: &[T], key: impl Fn(&T) -> Result<String, String>) -> Result<bool, String> {
+    let keys = items.iter().map(key).collect::<Result<Vec<_>, _>>()?;
+    Ok(keys.windows(2).all(|pair| pair[0] < pair[1]))
+}
+
+/// An operator's test-journal house address assignment.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HouseAddress {
+    /// The assigned rail.
+    pub rail: Rail,
+    /// The assigned address.
+    pub address: AddressText,
+}
+
+/// An operator's credit of a suspense account's transfer.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SuspenseCredit {
+    /// The transfer identity.
+    pub identity: IdentityText,
+    /// The suspense disposition occurrence.
+    pub occurrence: Positive,
+    /// The account to credit.
+    pub account: Holder,
+    /// The signing operator's key.
+    pub operator: OperatorText,
+    /// The operator's evidence.
+    pub evidence: Text,
+}
+
+/// An operator's house adjustment.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HouseAdjust {
+    /// The adjusted asset.
+    pub asset: AssetName,
+    /// The signed amount.
+    pub amount: SignedAmount,
+    /// Why the house was adjusted.
+    pub reason: AdjustReasonText,
+    /// The operator's evidence.
+    pub evidence: Text,
+    /// The nonce, used once.
+    pub nonce: Nonce,
+    /// The two operators' signatures.
+    pub operators: Signatures,
+}
+
+/// An operator's limits change.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LimitsChange {
+    /// The business limits.
+    pub limits: LimitsText,
+    /// The market limits.
+    pub markets: MarketsText,
+    /// The nonce, used once.
+    pub nonce: Nonce,
+    /// The two operators' signatures.
+    pub operators: Signatures,
+}
+
+/// A verifier's checkpoint submission.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerifiedRunSubmission {
+    /// The backup bucket the verifier read.
+    pub bucket: Text,
+    /// The active generation the checkpoint is on.
+    pub generation: GenerationText,
+    /// The journal sequence number of the checkpoint.
+    pub seq: Positive,
+    /// The checkpoint record's hash.
+    pub hash: Hash32,
+    /// The trusted time of the verification.
+    pub verified_at: TimeText,
+}
+
+impl VerifiedRunSubmission {
+    /// Builds the position whose acceptance the service decides.
+    #[must_use]
+    pub fn position(&self) -> crate::BackupPosition {
+        crate::BackupPosition {
+            bucket: self.bucket.0.clone(),
+            checkpoint: fbx_journal::Checkpoint::new(
+                Position::new(self.generation.0, self.seq.0),
+                fbx_journal::RecordHash::from_bytes(self.hash.0),
+            ),
+            verified_at: self.verified_at.0,
+        }
+    }
+}
+
+/// A service reply, including the head the entire operation left for archive gating.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriteAnswer<T> {
+    /// The record the operation answers.
+    pub position: Position,
+    /// Whether this operation wrote that record.
+    pub first: bool,
+    /// The journal head after the operation completed.
+    pub head: Position,
+    /// Call-specific response fields.
+    pub extras: T,
+}
+
+impl<T> WriteAnswer<T> {
+    /// Makes a reply with an explicit record, first flag, call head and extras.
+    #[must_use]
+    pub const fn new(position: Position, first: bool, head: Position, extras: T) -> Self {
+        Self {
+            position,
+            first,
+            head,
+            extras,
+        }
+    }
+}
+
+/// A credit's answer: the disposition the writer watched, its occurrence, and its reason when it
+/// has one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DispositionAnswer {
+    /// The disposition kind.
+    pub kind: &'static str,
+    /// Why the transfer went to suspense or quarantine.
+    pub reason: Option<&'static str>,
+    /// The disposition occurrence.
+    pub occurrence: u64,
+}
+
+impl DispositionAnswer {
+    /// Builds the answer from the disposition the writer watched.
+    #[must_use]
+    pub fn new(view: &fbx_server::DispositionView) -> Self {
+        let (kind, reason) = match view.kind {
+            fbx_server::Disposed::Credited => ("credited", None),
+            fbx_server::Disposed::Suspense(reason) => ("suspense", Some(suspense_name(reason))),
+            fbx_server::Disposed::House => ("house_funded", None),
+            fbx_server::Disposed::Foreign => ("foreign", None),
+            fbx_server::Disposed::Quarantined(reason) => {
+                ("quarantined", Some(quarantine_name(reason)))
+            }
+        };
+        Self {
+            kind,
+            reason,
+            occurrence: view.occurrence,
+        }
+    }
+}
+
+/// A completion's or paid-twice record's answer: the live occurrence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OccurrenceAnswer {
+    /// The live occurrence of the record the call answered.
+    pub occurrence: u64,
+}
+
+/// A reopening's answer: how many records the call wrote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecordsAnswer {
+    /// One, or three for the three-record form.
+    pub records: u64,
+}
+
+/// A reconciliation's answer: holdings + outs - ins - owed at the cut.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DifferenceAnswer {
+    /// The difference the reconciliation recorded, negative for a shortage.
+    pub difference: i128,
+}
+
+const fn suspense_name(reason: fbx_journal::SuspenseReason) -> &'static str {
+    match reason {
+        fbx_journal::SuspenseReason::BelowMinimum => "below_minimum",
+        fbx_journal::SuspenseReason::UnassignedAddress => "unassigned_address",
+        fbx_journal::SuspenseReason::WrongAsset => "wrong_asset",
+        fbx_journal::SuspenseReason::OverLimit => "over_limit",
+        fbx_journal::SuspenseReason::UnknownOrigin => "unknown_origin",
+        fbx_journal::SuspenseReason::RailStopped => "rail_stopped",
+    }
+}
+
+const fn quarantine_name(reason: fbx_journal::QuarantineReason) -> &'static str {
+    match reason {
+        fbx_journal::QuarantineReason::OverCeiling => "over_ceiling",
+        fbx_journal::QuarantineReason::OverFlow => "over_flow",
+    }
+}
+
+const fn attempt_name(kind: AttemptKind) -> &'static str {
+    match kind {
+        AttemptKind::Send => "send",
+        AttemptKind::Bump => "bump",
+        AttemptKind::Cancel => "cancel",
+    }
+}
+
+const fn broadcast_name(result: BroadcastResult) -> &'static str {
+    match result {
+        BroadcastResult::Broadcast => "broadcast",
+        BroadcastResult::Refused => "refused",
+        BroadcastResult::Unknown => "unknown",
+    }
+}
+
+const fn state_name(state: fbx_server::WithdrawalState) -> &'static str {
+    match state {
+        fbx_server::WithdrawalState::Requested => "requested",
+        fbx_server::WithdrawalState::Cancelled => "cancelled",
+        fbx_server::WithdrawalState::Sending => "sending",
+        fbx_server::WithdrawalState::InFlight => "in_flight",
+        fbx_server::WithdrawalState::Completed => "completed",
+        fbx_server::WithdrawalState::Failed => "failed",
+    }
+}
+
+fn account_text(account: fbx_core::AccountId) -> String {
+    format!("{:032x}", account.get())
+}
+
+fn block_json(block: Block) -> Value {
+    serde_json::json!({
+        "hash": crate::signing::hex(&block.hash),
+        "height": block.height,
+    })
+}
+
+/// A cut's answer: W, the head the pair was allocated at, and what the journal owed there. The
+/// call writes no record, so there is no position and no first flag (spec 1c section 5, `cut`).
+#[must_use]
+pub fn cut_answer(cut: &fbx_server::Cut) -> Value {
+    serde_json::json!({
+        "cut": {
+            "generation": format!("{:032x}", cut.at.generation().get()),
+            "seq": cut.at.seq(),
+        },
+        "owed": cut.owed.to_string(),
+    })
+}
+
+/// A cursors read's answer: the newest journaled block of each feed on the rail (spec 1c section
+/// 5, `cursors`).
+#[must_use]
+pub fn cursors_answer(cursors: &[(Feed, Block)]) -> Value {
+    serde_json::json!({
+        "cursors": cursors.iter().map(|(feed, position)| {
+            serde_json::json!({
+                "feed": feed_name(*feed),
+                "position": block_json(*position),
+            })
+        }).collect::<Vec<Value>>(),
+    })
+}
+
+const fn feed_name(feed: Feed) -> &'static str {
+    match feed {
+        Feed::Deposits => "deposits",
+    }
+}
+
+fn identity_json(identity: &Identity) -> Value {
+    serde_json::json!({
+        "amount": identity.amount.to_string(),
+        "k": identity.k,
+        "network": identity.network,
+        "to": identity.to,
+        "token": identity.token,
+        "txid": crate::signing::hex(&identity.txid),
+    })
+}
+
+fn disposition_json(view: &fbx_server::DispositionView) -> Value {
+    serde_json::json!({
+        "identity": identity_json(&view.identity),
+        "occurrence": view.occurrence,
+        "kind": DispositionAnswer::new(view).kind,
+        "block": block_json(view.block),
+        "live": view.live,
+        "credited_to": view.credited_to.map(account_text),
+    })
+}
+
+fn attempts_json(view: &fbx_server::WithdrawalView) -> Value {
+    Value::Array(
+        view.attempts
+            .iter()
+            .map(|attempt| {
+                serde_json::json!({
+                    "attempt": attempt.attempt,
+                    "kind": attempt_name(attempt.kind),
+                    "tx": crate::signing::hex(&attempt.tx),
+                    "txid": crate::signing::hex(&attempt.txid),
+                    "network_fee": attempt.network_fee.to_string(),
+                    "change": attempt.change,
+                    "expiry": attempt.expiry.map(time_text),
+                    "sent": attempt.sent,
+                    "broadcasts": attempt.broadcasts.iter().map(|(result, reason)| {
+                        serde_json::json!({
+                            "result": broadcast_name(*result),
+                            "reason": reason,
+                        })
+                    }).collect::<Vec<Value>>(),
+                })
+            })
+            .collect(),
+    )
+}
+
+fn outcomes_json(view: &fbx_server::WithdrawalView) -> Value {
+    Value::Array(
+        view.outcomes
+            .iter()
+            .map(|outcome| {
+                serde_json::json!({
+                    "paid_twice": outcome.paid_twice,
+                    "attempt": outcome.attempt,
+                    "occurrence": outcome.occurrence,
+                    "txid": crate::signing::hex(&outcome.txid),
+                    "block": block_json(outcome.block),
+                    "network_fee": outcome.network_fee.to_string(),
+                    "live": outcome.live,
+                })
+            })
+            .collect(),
+    )
+}
+
+fn failures_json(view: &fbx_server::WithdrawalView) -> Value {
+    Value::Array(
+        view.failures
+            .iter()
+            .map(|failure| {
+                serde_json::json!({
+                    "occurrence": failure.occurrence,
+                    "proof": failure.proof.iter().map(|attempt| {
+                        serde_json::json!({
+                            "attempt": attempt.attempt,
+                            "spenders": attempt.spenders.iter().map(|spender| {
+                                serde_json::json!({
+                                    "block": block_json(spender.block),
+                                    "txid": crate::signing::hex(&spender.txid),
+                                })
+                            }).collect::<Vec<Value>>(),
+                        })
+                    }).collect::<Vec<Value>>(),
+                    "network_fee": failure.network_fee.to_string(),
+                    "live": failure.live,
+                })
+            })
+            .collect(),
+    )
+}
+
+/// A watch read's answer: every disposition the rail saw, latest occurrence first by journal
+/// position, and every withdrawal on it (spec 1c section 5, `watch`).
+#[must_use]
+pub fn watch_answer(watch: &fbx_server::Watch) -> Value {
+    serde_json::json!({
+        "dispositions": watch.dispositions.iter().map(disposition_json).collect::<Vec<Value>>(),
+        "withdrawals": watch.withdrawals.iter().map(|view| {
+            serde_json::json!({
+                "id": view.id,
+                "state": state_name(view.state),
+                "attempts": attempts_json(view),
+                "outcomes": outcomes_json(view),
+                "failures": failures_json(view),
+            })
+        }).collect::<Vec<Value>>(),
+    })
+}
+
+/// A withdrawals read's answer: every withdrawal the state machine takes a new attempt of, with
+/// its terms and its journaled attempts (spec 1c section 5, `withdrawals`).
+#[must_use]
+pub fn withdrawals_answer(views: &[fbx_server::WithdrawalView]) -> Value {
+    serde_json::json!({
+        "withdrawals": views.iter().map(|view| {
+            serde_json::json!({
+                "id": view.id,
+                "account": account_text(view.account),
+                "to": view.to,
+                "amount": view.amount.to_string(),
+                "fee": view.fee.to_string(),
+                "state": state_name(view.state),
+                "may_prepare": view.may_prepare,
+                "attempts": attempts_json(view),
+                "outcomes": outcomes_json(view),
+                "failures": failures_json(view),
+            })
+        }).collect::<Vec<Value>>(),
+    })
+}
+
+/// A verified-run read's answer: the backup position the service holds and the trusted time it
+/// read it at.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct VerifiedRunAnswer {
+    /// The backup bucket.
+    pub bucket: String,
+    /// The active generation, as 32 lower-case hexadecimal digits.
+    pub generation: String,
+    /// The journal sequence number of the verified checkpoint.
+    pub seq: u64,
+    /// The checkpoint record's hash, as 64 lower-case hexadecimal digits.
+    pub hash: String,
+    /// The trusted time of the verification, as YYYY-MM-DDThh:mm:ss.ffffffZ.
+    pub verified_at: String,
+}
+
+impl VerifiedRunAnswer {
+    /// Builds the answer from the position and time the service read at this use.
+    #[must_use]
+    pub fn new(run: &crate::BackupPosition) -> Self {
+        Self {
+            bucket: run.bucket.clone(),
+            generation: format!("{:032x}", run.checkpoint.position.generation().get()),
+            seq: run.checkpoint.position.seq(),
+            hash: run.checkpoint.hash.to_string(),
+            verified_at: time_text(run.verified_at),
+        }
+    }
+}
+
+/// A segment-definition page's answer: the active generation, the head the walk keeps, the
+/// page's segments with their original generations, and the next cursor (spec 1n section 3).
+#[must_use]
+pub fn segment_definitions_answer(page: &fbx_io::SegmentDefinitions) -> Value {
+    serde_json::json!({
+        "generation": format!("{:032x}", page.generation.get()),
+        "head": {
+            "seq": page.head.position.seq(),
+            "hash": page.head.hash.to_string(),
+        },
+        "segments": page.segments.iter().map(|segment| {
+            serde_json::json!({
+                "generation": format!("{:032x}", segment.generation.get()),
+                "first_seq": segment.first_seq,
+                "last_seq": segment.last_seq,
+                "end_hash": segment.end_hash.to_string(),
+            })
+        }).collect::<Vec<Value>>(),
+        "next": page.next,
+    })
+}
+
+/// Maps a custody service failure to its internal HTTP status and JSON answer.
+#[must_use]
+pub fn error_answer(error: &crate::CustodyError) -> (u16, serde_json::Value) {
+    match error {
+        crate::CustodyError::Held => (409, serde_json::json!({"code": "held"})),
+        crate::CustodyError::Lease => (409, serde_json::json!({"code": "lease"})),
+        crate::CustodyError::Backup => (503, serde_json::json!({"code": "backup"})),
+        crate::CustodyError::Generation => (409, serde_json::json!({"code": "generation"})),
+        crate::CustodyError::Malformed => (400, serde_json::json!({"code": "malformed"})),
+        crate::CustodyError::Refused(reason) => (
+            409,
+            serde_json::json!({"code": "refused", "reason": reason}),
+        ),
+        crate::CustodyError::Failed(_) => (503, serde_json::json!({"code": "unavailable"})),
+    }
+}

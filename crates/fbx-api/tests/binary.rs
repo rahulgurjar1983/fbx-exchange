@@ -272,6 +272,7 @@ async fn exchange_on(
         ("FBX_ENVIRONMENT", "certification".to_owned()),
         ("FBX_LISTEN", addr.to_string()),
         ("FBX_SEAL_INTERVAL_MS", "1000".to_owned()),
+        ("FBX_BACKUP_POSITION", "primary".to_owned()),
         ("FBX_FEED_URL", feed_url),
         ("FBX_FEED_CA", path(&ca)),
         ("FBX_CHRONYC", path(&chronyc)),
@@ -487,6 +488,19 @@ async fn the_binary_seals_on_its_clock_with_coinbase_as_the_reference() {
         )),
         "nothing skipped for the clock or records on a synced clock"
     );
+}
+
+#[tokio::test]
+async fn the_deployed_settings_with_primary_backup_serve_markets() {
+    let mut x = exchange(SYNCED).await;
+    assert!(
+        x.settings
+            .iter()
+            .any(|(name, value)| name.as_str() == "FBX_BACKUP_POSITION"
+                && value.as_str() == "primary"),
+        "the deployed settings name the primary backup position"
+    );
+    x.serving().await;
 }
 
 #[tokio::test]
@@ -754,6 +768,49 @@ async fn a_setting_that_cannot_work_is_refused_at_start() {
 }
 
 #[tokio::test]
+async fn bad_backup_settings_are_refused_before_the_lease() {
+    for (overrides, named) in [
+        (
+            &[("FBX_BACKUP_POSITION", "nonsense")][..],
+            "FBX_BACKUP_POSITION",
+        ),
+        (
+            &[("FBX_BACKUP_POSITION", "verifier")][..],
+            "FBX_BACKUP_BUCKET",
+        ),
+    ] {
+        let mut x = exchange_with(SYNCED, overrides).await;
+        let exit = tokio::time::timeout(Duration::from_secs(10), x.child.wait())
+            .await
+            .expect("it exits")
+            .expect("an exit status");
+        assert!(!exit.success(), "{named}");
+        let mut stderr = String::new();
+        x.child
+            .stderr
+            .take()
+            .expect("stderr")
+            .read_to_string(&mut stderr)
+            .await
+            .expect("stderr reads");
+        assert!(stderr.contains(named), "{named}: {stderr}");
+        let base = env("FBX_TEST_DATABASE_URL");
+        let (prefix, _) = base.rsplit_once('/').expect("a URL with a database");
+        let (_, name) = x
+            .journal_url
+            .rsplit_once('/')
+            .expect("a URL with a database");
+        let epoch: i64 = connect(&format!("{prefix}/{name}"))
+            .await
+            .query_one("SELECT epoch FROM public.lease WHERE id = 1", &[])
+            .await
+            .expect("the lease row")
+            .get(0);
+        assert_eq!(epoch, 0, "{named}: no lease is taken");
+    }
+}
+
+#[tokio::test]
 async fn the_binary_fails_without_its_settings() {
     let output = Command::new(env!("CARGO_BIN_EXE_fbx-exchange"))
         .env_clear()
@@ -834,6 +891,24 @@ async fn a_chronyc_that_cannot_run_is_refused_at_start() {
     let mut x = exchange_with(SYNCED, &[("FBX_CHRONYC", "/nonexistent/chronyc")]).await;
     let stderr = x.exit().await;
     assert!(stderr.contains("FBX_CHRONYC"), "{stderr}");
+}
+
+#[tokio::test]
+async fn an_internal_role_configured_in_part_is_refused_at_start() {
+    for (name, value) in [
+        ("FBX_CUSTODY_LISTEN", free_port().to_string()),
+        ("FBX_CUSTODY_CA", "/nonexistent/custody-ca.pem".to_owned()),
+        ("FBX_CUSTODY_LEAF_KEYS", "00".repeat(32)),
+    ] {
+        let mut x = exchange_with(SYNCED, &[(name, value.as_str())]).await;
+        let stderr = x.exit().await;
+        assert!(
+            stderr.contains(
+                "FBX_CUSTODY_LISTEN, FBX_CUSTODY_CA and FBX_CUSTODY_LEAF_KEYS must be set together"
+            ),
+            "{name}: {stderr}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1483,11 +1558,18 @@ async fn a_second_install_applies_a_new_writer_password_and_a_missing_migration(
     admin
         .batch_execute(
             "DELETE FROM public.record_kind \
-             WHERE kind IN ('key_created', 'key_scopes_changed', 'key_revoked'); \
-             DELETE FROM refinery_schema_history WHERE version = 13",
+             WHERE kind IN ('key_created', 'key_scopes_changed', 'key_revoked', \
+             'pilot_account_enrolled', 'owner_wallet_added', 'owner_wallet_removed', \
+             'owner_wallet_confirmed', 'attempt_authorized', 'attempt_resolved', \
+             'rail_paused', 'rail_resumed', 'rail_closing', 'funding_stop'); \
+             DROP FUNCTION public.fbx_custody_lease(bigint, uuid, boolean); \
+             DROP TABLE public.custody_lease; \
+             DROP INDEX public.segment_last_idx; \
+             DROP FUNCTION public.fbx_generation_end(bigint, bigint); \
+             DELETE FROM refinery_schema_history WHERE version >= 13",
         )
         .await
-        .expect("the newest migration undone, as on a shard installed before it");
+        .expect("the newest migrations undone, as on a shard installed before them");
     let rotated = write(dir.path(), "rotated.password", "rotated-password\n");
     let out = install_command(&admin_url, &role, &rotated, &bucket).await;
     assert!(out.status.success(), "{}", stderr(&out));
@@ -1501,6 +1583,33 @@ async fn a_second_install_applies_a_new_writer_password_and_a_missing_migration(
         .expect("a lookup")
         .get(0);
     assert_eq!(kinds, 3, "the second install ran the missing migration");
+    let pilot_kinds: i64 = admin
+        .query_one(
+            "SELECT count(*) FROM public.record_kind \
+             WHERE kind IN ('pilot_account_enrolled', 'owner_wallet_added', \
+             'owner_wallet_removed', 'owner_wallet_confirmed', 'attempt_authorized', \
+             'attempt_resolved', 'rail_paused', 'rail_resumed', 'rail_closing', 'funding_stop')",
+            &[],
+        )
+        .await
+        .expect("a lookup")
+        .get(0);
+    assert_eq!(
+        pilot_kinds, 10,
+        "the second install ran the newest migration"
+    );
+    let append: String = admin
+        .query_one(
+            "SELECT pg_get_functiondef('public.fbx_append(bigint, text[])'::regprocedure)",
+            &[],
+        )
+        .await
+        .expect("a lookup")
+        .get(0);
+    assert!(
+        append.contains("a format-2 launch or an upgrade needs rails as an array of rail objects"),
+        "the second install brought back the newest migration's rails rule"
+    );
     let writer =
         tokio_postgres::connect(&with_role(&admin_url, &role, "rotated-password"), NoTls).await;
     assert!(writer.is_ok(), "the writer signs in with the new password");
@@ -2585,4 +2694,883 @@ async fn check_records_fails_on_a_gap_in_the_archive() {
     let (code, out) = check_records(&x, &copy, &[]).await;
     assert_eq!(code, 1, "{out}");
     assert!(out.contains("stop: gap at "), "{out}");
+}
+
+fn owner_file(dir: &Path, name: &str, contents: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = write(dir, name, contents);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+        .expect("an owner-only file");
+    path
+}
+
+#[tokio::test]
+async fn the_custody_listener_answers_lease_and_verified_run_over_mutual_tls() {
+    use rcgen::PublicKeyData;
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().expect("a directory");
+    let ca_key = rcgen::KeyPair::generate().expect("a ca key");
+    let mut ca_params = rcgen::CertificateParams::new(Vec::new()).expect("ca params");
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca_params
+        .key_usages
+        .push(rcgen::KeyUsagePurpose::KeyCertSign);
+    let ca = ca_params.self_signed(&ca_key).expect("a ca");
+    let issuer = rcgen::Issuer::new(ca_params, ca_key);
+    let (client_cert, client_key) =
+        leaf_with_eku(&issuer, rcgen::ExtendedKeyUsagePurpose::ClientAuth, None);
+    let (other_cert, other_key) =
+        leaf_with_eku(&issuer, rcgen::ExtendedKeyUsagePurpose::ClientAuth, None);
+    let expired = (
+        time::OffsetDateTime::now_utc() - time::Duration::days(2),
+        time::OffsetDateTime::now_utc() - time::Duration::days(1),
+    );
+    let (expired_cert, expired_key) = leaf_with_eku(
+        &issuer,
+        rcgen::ExtendedKeyUsagePurpose::ClientAuth,
+        Some(expired),
+    );
+    let (wrong_eku_cert, wrong_eku_key) =
+        leaf_with_eku(&issuer, rcgen::ExtendedKeyUsagePurpose::ServerAuth, None);
+    let server =
+        rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).expect("a server cert");
+    let ca_path = owner_file(dir.path(), "custody-ca.pem", &ca.pem());
+    let cert_path = owner_file(dir.path(), "internal.pem", &server.cert.pem());
+    let key_path = owner_file(
+        dir.path(),
+        "internal-key.pem",
+        &server.signing_key.serialize_pem(),
+    );
+    let allowed = format!(
+        "{},{},{}",
+        hex::encode(Sha256::digest(client_key.subject_public_key_info())),
+        hex::encode(Sha256::digest(expired_key.subject_public_key_info())),
+        hex::encode(Sha256::digest(wrong_eku_key.subject_public_key_info())),
+    );
+    let custody = free_port();
+    let settings = [
+        ("FBX_CUSTODY_LISTEN".to_owned(), custody.to_string()),
+        ("FBX_CUSTODY_CA".to_owned(), ca_path.display().to_string()),
+        ("FBX_CUSTODY_LEAF_KEYS".to_owned(), allowed),
+        (
+            "FBX_INTERNAL_CERT".to_owned(),
+            cert_path.display().to_string(),
+        ),
+        (
+            "FBX_INTERNAL_KEY".to_owned(),
+            key_path.display().to_string(),
+        ),
+    ];
+    let overrides: Vec<(&str, &str)> = settings
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    let mut x = exchange_with(SYNCED, &overrides).await;
+    x.serving().await;
+    let client = mutual_tls_client(
+        &server.cert.pem(),
+        &client_cert.pem(),
+        &client_key.serialize_pem(),
+    );
+    lease_over(&client, custody.port()).await;
+    let url = format!(
+        "https://localhost:{}/internal/v1/verified_run",
+        custody.port()
+    );
+    verified_run_over(&client, &url, &setting(&x, "FBX_BUCKET")).await;
+    address_requests_over(&client, custody.port()).await;
+    clients_off_the_allowlist_are_refused(
+        &server.cert.pem(),
+        &other_cert.pem(),
+        &other_key.serialize_pem(),
+        &url,
+    )
+    .await;
+    clients_failing_webpki_checks_are_refused(
+        &server.cert.pem(),
+        &expired_cert.pem(),
+        &expired_key.serialize_pem(),
+        &url,
+    )
+    .await;
+    clients_failing_webpki_checks_are_refused(
+        &server.cert.pem(),
+        &wrong_eku_cert.pem(),
+        &wrong_eku_key.serialize_pem(),
+        &url,
+    )
+    .await;
+}
+
+async fn verified_run_over(client: &reqwest::Client, url: &str, bucket: &str) {
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .expect("a verified run over mutual tls");
+    assert_eq!(response.status(), 200);
+    let run: serde_json::Value =
+        serde_json::from_str(&response.text().await.expect("a verified run answer"))
+            .expect("a verified run answer");
+    assert_eq!(run["bucket"].as_str(), Some(bucket));
+    assert!(
+        run["generation"]
+            .as_str()
+            .is_some_and(|g| g.len() == 32 && g.bytes().all(|b| b.is_ascii_hexdigit())),
+        "{run}"
+    );
+    assert!(
+        run["hash"]
+            .as_str()
+            .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())),
+        "{run}"
+    );
+    assert!(run["seq"].as_u64().is_some(), "{run}");
+    assert!(
+        run["verified_at"]
+            .as_str()
+            .is_some_and(|t| t.ends_with('Z')),
+        "{run}"
+    );
+}
+
+async fn address_requests_over(client: &reqwest::Client, port: u16) {
+    let response = client
+        .get(format!(
+            "https://localhost:{port}/internal/v1/address_requests?rail=BTC/bitcoin-regtest"
+        ))
+        .send()
+        .await
+        .expect("address requests over mutual tls");
+    assert_eq!(response.status(), 200);
+    let listed: serde_json::Value =
+        serde_json::from_str(&response.text().await.expect("an address requests answer"))
+            .expect("an address requests answer");
+    assert_eq!(listed, serde_json::json!({"accounts": []}));
+}
+
+async fn clients_off_the_allowlist_are_refused(
+    server_pem: &str,
+    cert_pem: &str,
+    key_pem: &str,
+    url: &str,
+) {
+    let anonymous = reqwest::Client::builder()
+        .no_proxy()
+        .add_root_certificate(
+            reqwest::Certificate::from_pem(server_pem.as_bytes()).expect("a root"),
+        )
+        .build()
+        .expect("a client");
+    assert!(
+        anonymous.get(url).send().await.is_err(),
+        "a client without a certificate is refused"
+    );
+    let unlisted_identity = reqwest::Identity::from_pem(format!("{cert_pem}{key_pem}").as_bytes())
+        .expect("an identity");
+    let unlisted = reqwest::Client::builder()
+        .no_proxy()
+        .add_root_certificate(
+            reqwest::Certificate::from_pem(server_pem.as_bytes()).expect("a root"),
+        )
+        .identity(unlisted_identity)
+        .build()
+        .expect("a client");
+    assert!(
+        unlisted.get(url).send().await.is_err(),
+        "a leaf outside the allowlist is refused"
+    );
+}
+
+async fn clients_failing_webpki_checks_are_refused(
+    server_pem: &str,
+    cert_pem: &str,
+    key_pem: &str,
+    url: &str,
+) {
+    let identity = reqwest::Identity::from_pem(format!("{cert_pem}{key_pem}").as_bytes())
+        .expect("an identity");
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .add_root_certificate(
+            reqwest::Certificate::from_pem(server_pem.as_bytes()).expect("a root"),
+        )
+        .identity(identity)
+        .build()
+        .expect("a client");
+    assert!(
+        client.get(url).send().await.is_err(),
+        "an allowlisted leaf that fails the webpki checks is refused"
+    );
+}
+
+fn leaf_with_eku(
+    issuer: &rcgen::Issuer<'_, rcgen::KeyPair>,
+    eku: rcgen::ExtendedKeyUsagePurpose,
+    bounds: Option<(time::OffsetDateTime, time::OffsetDateTime)>,
+) -> (rcgen::Certificate, rcgen::KeyPair) {
+    let key = rcgen::KeyPair::generate().expect("a leaf key");
+    let mut params =
+        rcgen::CertificateParams::new(vec!["localhost".to_owned()]).expect("leaf params");
+    params.extended_key_usages.push(eku);
+    if let Some((not_before, not_after)) = bounds {
+        params.not_before = not_before;
+        params.not_after = not_after;
+    }
+    (params.signed_by(&key, issuer).expect("a leaf"), key)
+}
+
+async fn lease_over(client: &reqwest::Client, port: u16) {
+    let response = client
+        .post(format!("https://localhost:{port}/internal/v1/lease"))
+        .header("content-type", "application/json")
+        .body(r#"{"holder":"00000000000000000000000000000001"}"#)
+        .send()
+        .await
+        .expect("a lease over mutual tls");
+    assert_eq!(response.status(), 200);
+    let lease: serde_json::Value =
+        serde_json::from_str(&response.text().await.expect("a lease answer"))
+            .expect("a lease answer");
+    assert_eq!(
+        lease["lease_ms"],
+        serde_json::json!(fbx_budget::CUSTODY_LEASE.as_millis())
+    );
+}
+
+fn authority() -> (rcgen::Issuer<'static, rcgen::KeyPair>, String) {
+    let key = rcgen::KeyPair::generate().expect("a ca key");
+    let mut params = rcgen::CertificateParams::new(Vec::new()).expect("ca params");
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    params.key_usages.push(rcgen::KeyUsagePurpose::KeyCertSign);
+    let cert = params.self_signed(&key).expect("a ca");
+    let pem = cert.pem();
+    (rcgen::Issuer::new(params, key), pem)
+}
+
+fn client_leaf(issuer: &rcgen::Issuer<'_, rcgen::KeyPair>) -> (rcgen::Certificate, rcgen::KeyPair) {
+    let key = rcgen::KeyPair::generate().expect("a leaf key");
+    let mut params =
+        rcgen::CertificateParams::new(vec!["localhost".to_owned()]).expect("leaf params");
+    params
+        .extended_key_usages
+        .push(rcgen::ExtendedKeyUsagePurpose::ClientAuth);
+    (params.signed_by(&key, issuer).expect("a leaf"), key)
+}
+
+fn limits_change_with_blank_signatures() -> String {
+    serde_json::json!({
+        "limits": {
+            "BTC": {"ceiling": "2100000000000000", "day": "5000000", "exchange_day": null, "net": null},
+            "ETH": {"ceiling": "1000000000000000000000000000", "day": null, "exchange_day": null, "net": null},
+            "TRX": {"ceiling": "1000000000000000000", "day": null, "exchange_day": null, "net": null},
+            "USDT": {"ceiling": "1000000000000000000", "day": "5000000000", "exchange_day": null, "net": null},
+        },
+        "markets": {
+            "BTC-USDT": {
+                "max_lots": 100,
+                "max_open": 50,
+                "max_price": 11_000_000,
+                "max_value": "500000000",
+                "min_price": 9_000_000,
+            },
+        },
+        "nonce": "05".repeat(16),
+        "operators": [
+            {"operator": "11".repeat(32), "signature": "00".repeat(64)},
+            {"operator": "22".repeat(32), "signature": "00".repeat(64)},
+        ],
+    })
+    .to_string()
+}
+
+fn internal_url(port: u16, path: &str) -> String {
+    format!("https://localhost:{port}{path}")
+}
+
+fn mutual_tls_client(server_pem: &str, cert_pem: &str, key_pem: &str) -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .add_root_certificate(
+            reqwest::Certificate::from_pem(server_pem.as_bytes()).expect("a root"),
+        )
+        .identity(
+            reqwest::Identity::from_pem(format!("{cert_pem}{key_pem}").as_bytes())
+                .expect("an identity"),
+        )
+        .build()
+        .expect("a client")
+}
+
+async fn operator_post_is_refused(client: &reqwest::Client, url: String, body: String) {
+    let response = client
+        .post(url)
+        .header("content-type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .expect("the operator listener serves its writes");
+    let status = response.status().as_u16();
+    let answer: serde_json::Value =
+        serde_json::from_str(&response.text().await.expect("an answer")).expect("an answer");
+    assert_eq!(
+        (status, answer["code"].as_str()),
+        (409, Some("refused")),
+        "{answer}"
+    );
+}
+
+async fn listeners_serve_only_their_own_routes(
+    operator_client: &reqwest::Client,
+    custody_client: &reqwest::Client,
+    operator_port: u16,
+    custody_port: u16,
+    public: SocketAddr,
+    house: &str,
+) {
+    let response = operator_client
+        .get(internal_url(operator_port, "/internal/v1/lease"))
+        .send()
+        .await
+        .expect("the operator listener answers");
+    assert_eq!(
+        response.status().as_u16(),
+        404,
+        "the operator listener serves only operator routes"
+    );
+    let response = custody_client
+        .post(internal_url(custody_port, "/operator/v1/house_address"))
+        .header("content-type", "application/json")
+        .body(house.to_owned())
+        .send()
+        .await
+        .expect("the custody listener answers");
+    assert_eq!(
+        response.status().as_u16(),
+        404,
+        "the custody listener serves only custody routes"
+    );
+    let public_client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("a client");
+    for path in ["/internal/v1/lease", "/operator/v1/house_address"] {
+        let response = public_client
+            .get(format!("http://{public}{path}"))
+            .send()
+            .await
+            .expect("the public listener answers");
+        assert_eq!(
+            response.status().as_u16(),
+            404,
+            "the public listener serves no role route: {path}"
+        );
+    }
+}
+
+async fn cross_role_credentials_are_refused(
+    operator_client: &reqwest::Client,
+    custody_client: &reqwest::Client,
+    operator_port: u16,
+    custody_port: u16,
+    server_pem: &str,
+    house: &str,
+) {
+    assert!(
+        custody_client
+            .get(internal_url(operator_port, "/internal/v1/lease"))
+            .send()
+            .await
+            .is_err(),
+        "custody credentials are refused by the operator listener"
+    );
+    assert!(
+        operator_client
+            .get(internal_url(custody_port, "/internal/v1/lease"))
+            .send()
+            .await
+            .is_err(),
+        "operator credentials are refused by the custody listener"
+    );
+    let anonymous = reqwest::Client::builder()
+        .no_proxy()
+        .add_root_certificate(
+            reqwest::Certificate::from_pem(server_pem.as_bytes()).expect("a root"),
+        )
+        .build()
+        .expect("a client");
+    assert!(
+        anonymous
+            .post(internal_url(operator_port, "/operator/v1/house_address"))
+            .header("content-type", "application/json")
+            .body(house.to_owned())
+            .send()
+            .await
+            .is_err(),
+        "a client without a certificate is refused by the operator listener"
+    );
+}
+
+#[tokio::test]
+async fn custody_credentials_cannot_reach_operator_writes() {
+    use rcgen::PublicKeyData;
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().expect("a directory");
+    let (custody_issuer, custody_ca) = authority();
+    let (operator_issuer, operator_ca) = authority();
+    let (custody_cert, custody_key) = client_leaf(&custody_issuer);
+    let (operator_cert, operator_key) = client_leaf(&operator_issuer);
+    let server =
+        rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).expect("a server cert");
+    let custody_ca_path = owner_file(dir.path(), "custody-ca.pem", &custody_ca);
+    let operator_ca_path = owner_file(dir.path(), "operator-ca.pem", &operator_ca);
+    let cert_path = owner_file(dir.path(), "internal.pem", &server.cert.pem());
+    let key_path = owner_file(
+        dir.path(),
+        "internal-key.pem",
+        &server.signing_key.serialize_pem(),
+    );
+    let custody = free_port();
+    let operator = free_port();
+    let settings = [
+        ("FBX_CUSTODY_LISTEN".to_owned(), custody.to_string()),
+        (
+            "FBX_CUSTODY_CA".to_owned(),
+            custody_ca_path.display().to_string(),
+        ),
+        (
+            "FBX_CUSTODY_LEAF_KEYS".to_owned(),
+            hex::encode(Sha256::digest(custody_key.subject_public_key_info())),
+        ),
+        ("FBX_OPERATOR_LISTEN".to_owned(), operator.to_string()),
+        (
+            "FBX_OPERATOR_CA".to_owned(),
+            operator_ca_path.display().to_string(),
+        ),
+        (
+            "FBX_OPERATOR_LEAF_KEYS".to_owned(),
+            hex::encode(Sha256::digest(operator_key.subject_public_key_info())),
+        ),
+        (
+            "FBX_INTERNAL_CERT".to_owned(),
+            cert_path.display().to_string(),
+        ),
+        (
+            "FBX_INTERNAL_KEY".to_owned(),
+            key_path.display().to_string(),
+        ),
+    ];
+    let overrides: Vec<(&str, &str)> = settings
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    let mut x = exchange_with(SYNCED, &overrides).await;
+    x.serving().await;
+    let server_pem = server.cert.pem();
+    let operator_client = mutual_tls_client(
+        &server_pem,
+        &operator_cert.pem(),
+        &operator_key.serialize_pem(),
+    );
+    let custody_client = mutual_tls_client(
+        &server_pem,
+        &custody_cert.pem(),
+        &custody_key.serialize_pem(),
+    );
+    let house = serde_json::json!({
+        "rail": "BTC/bitcoin-regtest",
+        "address": "bcrt1qhouseaddressforoperatoraaaaaaaaaaaa",
+    })
+    .to_string();
+    operator_post_is_refused(
+        &operator_client,
+        internal_url(operator.port(), "/operator/v1/house_address"),
+        house.clone(),
+    )
+    .await;
+    operator_post_is_refused(
+        &operator_client,
+        internal_url(operator.port(), "/operator/v1/limits_change"),
+        limits_change_with_blank_signatures(),
+    )
+    .await;
+    listeners_serve_only_their_own_routes(
+        &operator_client,
+        &custody_client,
+        operator.port(),
+        custody.port(),
+        x.addr,
+        &house,
+    )
+    .await;
+    cross_role_credentials_are_refused(
+        &operator_client,
+        &custody_client,
+        operator.port(),
+        custody.port(),
+        &server_pem,
+        &house,
+    )
+    .await;
+}
+
+struct VerifierSetup {
+    settings: Vec<(String, String)>,
+    verifier: SocketAddr,
+    custody: SocketAddr,
+    operator: SocketAddr,
+    server_pem: String,
+    verifier_client: reqwest::Client,
+    custody_client: reqwest::Client,
+    operator_client: reqwest::Client,
+}
+
+fn verifier_setup(dir: &Path) -> VerifierSetup {
+    use rcgen::PublicKeyData;
+    use sha2::{Digest, Sha256};
+    let (verifier_issuer, verifier_ca) = authority();
+    let (custody_issuer, custody_ca) = authority();
+    let (operator_issuer, operator_ca) = authority();
+    let (verifier_cert, verifier_key) = client_leaf(&verifier_issuer);
+    let (custody_cert, custody_key) = client_leaf(&custody_issuer);
+    let (operator_cert, operator_key) = client_leaf(&operator_issuer);
+    let server =
+        rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).expect("a server cert");
+    let verifier_ca_path = owner_file(dir, "verifier-ca.pem", &verifier_ca);
+    let custody_ca_path = owner_file(dir, "custody-ca.pem", &custody_ca);
+    let operator_ca_path = owner_file(dir, "operator-ca.pem", &operator_ca);
+    let cert_path = owner_file(dir, "internal.pem", &server.cert.pem());
+    let key_path = owner_file(dir, "internal-key.pem", &server.signing_key.serialize_pem());
+    let verifier = free_port();
+    let custody = free_port();
+    let operator = free_port();
+    let settings = vec![
+        ("FBX_BACKUP_POSITION".to_owned(), "verifier".to_owned()),
+        ("FBX_BACKUP_BUCKET".to_owned(), "backup".to_owned()),
+        ("FBX_VERIFIER_LISTEN".to_owned(), verifier.to_string()),
+        (
+            "FBX_VERIFIER_CA".to_owned(),
+            verifier_ca_path.display().to_string(),
+        ),
+        (
+            "FBX_VERIFIER_LEAF_KEYS".to_owned(),
+            hex::encode(Sha256::digest(verifier_key.subject_public_key_info())),
+        ),
+        ("FBX_CUSTODY_LISTEN".to_owned(), custody.to_string()),
+        (
+            "FBX_CUSTODY_CA".to_owned(),
+            custody_ca_path.display().to_string(),
+        ),
+        (
+            "FBX_CUSTODY_LEAF_KEYS".to_owned(),
+            hex::encode(Sha256::digest(custody_key.subject_public_key_info())),
+        ),
+        ("FBX_OPERATOR_LISTEN".to_owned(), operator.to_string()),
+        (
+            "FBX_OPERATOR_CA".to_owned(),
+            operator_ca_path.display().to_string(),
+        ),
+        (
+            "FBX_OPERATOR_LEAF_KEYS".to_owned(),
+            hex::encode(Sha256::digest(operator_key.subject_public_key_info())),
+        ),
+        (
+            "FBX_INTERNAL_CERT".to_owned(),
+            cert_path.display().to_string(),
+        ),
+        (
+            "FBX_INTERNAL_KEY".to_owned(),
+            key_path.display().to_string(),
+        ),
+    ];
+    let server_pem = server.cert.pem();
+    let verifier_client = mutual_tls_client(
+        &server_pem,
+        &verifier_cert.pem(),
+        &verifier_key.serialize_pem(),
+    );
+    let custody_client = mutual_tls_client(
+        &server_pem,
+        &custody_cert.pem(),
+        &custody_key.serialize_pem(),
+    );
+    let operator_client = mutual_tls_client(
+        &server_pem,
+        &operator_cert.pem(),
+        &operator_key.serialize_pem(),
+    );
+    VerifierSetup {
+        settings,
+        verifier,
+        custody,
+        operator,
+        server_pem,
+        verifier_client,
+        custody_client,
+        operator_client,
+    }
+}
+
+async fn verifier_publication_writes_no_record(
+    x: &Exchange,
+    client: &reqwest::Client,
+    url: &str,
+    body: &str,
+) {
+    let before = x.records().await;
+    for _ in 0..2 {
+        let response = client
+            .post(url)
+            .header("content-type", "application/json")
+            .body(body.to_owned())
+            .send()
+            .await
+            .expect("the verifier listener serves publication");
+        assert_eq!(response.status().as_u16(), 200);
+        let answer: serde_json::Value =
+            serde_json::from_str(&response.text().await.expect("an answer")).expect("an answer");
+        assert_eq!(answer, serde_json::json!({}), "{answer}");
+    }
+    let after = x.records().await;
+    assert!(
+        after.starts_with(&before),
+        "the verifier publication appends nothing but the seals that were already due"
+    );
+    assert!(
+        after.iter().skip(before.len()).all(|record| matches!(
+            &record.body,
+            Body::Seal { .. }
+                | Body::SealSkipped { .. }
+                | Body::ClockSample { .. }
+                | Body::Snapshot { .. }
+        )),
+        "the verifier publication is not a journal write"
+    );
+}
+
+async fn only_the_verifier_listener_serves_publication(
+    setup: &VerifierSetup,
+    public: SocketAddr,
+    body: &str,
+) {
+    let url = internal_url(setup.verifier.port(), "/internal/v1/verified_run");
+    let response = setup
+        .verifier_client
+        .get(url)
+        .send()
+        .await
+        .expect("the verifier listener answers");
+    assert_eq!(
+        response.status().as_u16(),
+        405,
+        "the verifier listener serves publication only by POST"
+    );
+    let response = setup
+        .custody_client
+        .post(internal_url(
+            setup.custody.port(),
+            "/internal/v1/verified_run",
+        ))
+        .header("content-type", "application/json")
+        .body(body.to_owned())
+        .send()
+        .await
+        .expect("the custody listener answers");
+    assert_eq!(
+        response.status().as_u16(),
+        405,
+        "the custody listener's verified_run read does not publish"
+    );
+    let response = setup
+        .operator_client
+        .post(internal_url(
+            setup.operator.port(),
+            "/internal/v1/verified_run",
+        ))
+        .header("content-type", "application/json")
+        .body(body.to_owned())
+        .send()
+        .await
+        .expect("the operator listener answers");
+    assert_eq!(
+        response.status().as_u16(),
+        404,
+        "the operator listener serves only operator routes"
+    );
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("a client")
+        .post(format!("http://{public}/internal/v1/verified_run"))
+        .header("content-type", "application/json")
+        .body(body.to_owned())
+        .send()
+        .await
+        .expect("the public listener answers");
+    assert_eq!(
+        response.status().as_u16(),
+        404,
+        "the public listener is not the verifier"
+    );
+}
+
+async fn credentials_are_refused_across_the_listeners(setup: &VerifierSetup, body: &str) {
+    let url = internal_url(setup.verifier.port(), "/internal/v1/verified_run");
+    assert!(
+        reqwest::Client::builder()
+            .no_proxy()
+            .add_root_certificate(
+                reqwest::Certificate::from_pem(setup.server_pem.as_bytes()).expect("a root")
+            )
+            .build()
+            .expect("a client")
+            .post(url.clone())
+            .header("content-type", "application/json")
+            .body(body.to_owned())
+            .send()
+            .await
+            .is_err(),
+        "a client without a certificate is refused by the verifier listener"
+    );
+    for (what, client) in [
+        ("custody", &setup.custody_client),
+        ("operator", &setup.operator_client),
+    ] {
+        assert!(
+            client
+                .post(url.clone())
+                .header("content-type", "application/json")
+                .body(body.to_owned())
+                .send()
+                .await
+                .is_err(),
+            "{what} credentials are refused by the verifier listener"
+        );
+    }
+    assert!(
+        setup
+            .verifier_client
+            .post(internal_url(setup.custody.port(), "/internal/v1/lease"))
+            .header("content-type", "application/json")
+            .body(r#"{"holder":"00000000000000000000000000000001"}"#)
+            .send()
+            .await
+            .is_err(),
+        "verifier credentials are refused by the custody listener"
+    );
+    assert!(
+        setup
+            .verifier_client
+            .post(internal_url(
+                setup.operator.port(),
+                "/operator/v1/house_address"
+            ))
+            .header("content-type", "application/json")
+            .body(
+                serde_json::json!({
+                    "rail": "BTC/bitcoin-regtest",
+                    "address": "bcrt1qhouseaddressforoperatoraaaaaaaaaaaa",
+                })
+                .to_string()
+            )
+            .send()
+            .await
+            .is_err(),
+        "verifier credentials are refused by the operator listener"
+    );
+}
+
+#[tokio::test]
+async fn verifier_publication_is_not_a_journal_write_and_is_isolated() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let setup = verifier_setup(dir.path());
+    let overrides: Vec<(&str, &str)> = setup
+        .settings
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    let mut x = exchange_with(SYNCED, &overrides).await;
+    x.serving().await;
+    let records = x.wait_for("a record", |records| !records.is_empty()).await;
+    let record = records.last().expect("a record").clone();
+    let body = serde_json::json!({
+        "bucket": "backup",
+        "generation": format!("{:032x}", record.position.generation().get()),
+        "seq": record.position.seq(),
+        "hash": record.hash().expect("hash").to_string(),
+        "verified_at": "2026-01-01T00:00:00.000000Z",
+    })
+    .to_string();
+    let url = internal_url(setup.verifier.port(), "/internal/v1/verified_run");
+    verifier_publication_writes_no_record(&x, &setup.verifier_client, &url, &body).await;
+    only_the_verifier_listener_serves_publication(&setup, x.addr, &body).await;
+    credentials_are_refused_across_the_listeners(&setup, &body).await;
+}
+
+#[tokio::test]
+async fn an_invite_file_that_cannot_work_refuses_the_start_naming_the_setting() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let csrf = write(dir.path(), "csrf.key", &"cd".repeat(32));
+    let csrf = csrf.display().to_string();
+    let missing = dir.path().join("missing").display().to_string();
+    let malformed = write(dir.path(), "malformed", "not-an-address\n");
+    let malformed = malformed.display().to_string();
+    let cutoff = write(
+        dir.path(),
+        "cutoff",
+        "other@example.test\nlisted@example.test",
+    );
+    let cutoff = cutoff.display().to_string();
+    let listed = write(dir.path(), "listed", "listed@example.test\n");
+    let listed = listed.display().to_string();
+    let kratos = [
+        ("FBX_KRATOS_PUBLIC_URL", "http://127.0.0.1:1/"),
+        ("FBX_KRATOS_ADMIN_URL", "http://127.0.0.1:1/"),
+        ("FBX_CSRF_KEY_FILE", csrf.as_str()),
+        ("FBX_PAGE_ORIGIN", "http://127.0.0.1:8080"),
+    ];
+    for (invites, with_kratos) in [
+        (missing.as_str(), true),
+        (malformed.as_str(), true),
+        (cutoff.as_str(), true),
+        (listed.as_str(), false),
+    ] {
+        let mut overrides = vec![("FBX_REGISTRATION_INVITES", invites)];
+        if with_kratos {
+            overrides.extend(kratos);
+        }
+        let mut x = exchange_with(SYNCED, &overrides).await;
+        let stderr = x.exit().await;
+        assert!(stderr.contains("FBX_REGISTRATION_INVITES"), "{stderr}");
+        assert!(!stderr.contains("not-an-address"), "{stderr}");
+    }
+}
+
+#[tokio::test]
+async fn a_fifo_invite_file_refuses_the_start() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let csrf = write(dir.path(), "csrf.key", &"cd".repeat(32));
+    let csrf = csrf.display().to_string();
+    let fifo = dir.path().join("invites");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo")
+            .success()
+    );
+    let fifo = fifo.display().to_string();
+    let mut x = exchange_with(
+        SYNCED,
+        &[
+            ("FBX_REGISTRATION_INVITES", fifo.as_str()),
+            ("FBX_KRATOS_PUBLIC_URL", "http://127.0.0.1:1/"),
+            ("FBX_KRATOS_ADMIN_URL", "http://127.0.0.1:1/"),
+            ("FBX_CSRF_KEY_FILE", csrf.as_str()),
+            ("FBX_PAGE_ORIGIN", "http://127.0.0.1:8080"),
+        ],
+    )
+    .await;
+    let stderr = x.exit().await;
+    assert!(stderr.contains("FBX_REGISTRATION_INVITES"), "{stderr}");
 }

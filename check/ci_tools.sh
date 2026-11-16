@@ -2,7 +2,7 @@
 set -euo pipefail
 shopt -s inherit_errexit
 
-for v in UV_VERSION UV_SHA256 PYTHON_VERSION GO_VERSION GO_SHA256 MINIO_RELEASE MINIO_COMMIT FBX_CI_TARGET; do
+for v in UV_VERSION UV_SHA256 PYTHON_VERSION NODE_VERSION NODE_SHA256 GO_VERSION GO_SHA256 MINIO_RELEASE MINIO_COMMIT FBX_CI_TARGET; do
   [ -n "${!v:-}" ] || { echo "$v is required" >&2; exit 1; }
 done
 case "$FBX_CI_TARGET" in main | pr) ;; *) echo "FBX_CI_TARGET must be main or pr" >&2; exit 1 ;; esac
@@ -41,6 +41,11 @@ venv="$run/venv"
 "$venv/bin/python3" --version | grep -qxF "Python $PYTHON_VERSION" \
   || { echo "$venv/bin/python3 is not Python $PYTHON_VERSION" >&2; exit 1; }
 
+node_tar="$(verified "https://nodejs.org/dist/v$NODE_VERSION/node-v$NODE_VERSION-linux-x64.tar.gz" "$NODE_SHA256" "node-$NODE_VERSION.tar.gz")"
+tar -xzf "$node_tar" -C "$run"
+node_bin="$run/node-v$NODE_VERSION-linux-x64/bin"
+[ "$("$node_bin/node" --version)" = "v$NODE_VERSION" ] || { echo "$node_bin/node is not node v$NODE_VERSION" >&2; exit 1; }
+
 minio="$tools/bin/minio"
 if ! { [ -x "$minio" ] && grep -a -q "vcs.revision=$MINIO_COMMIT" "$minio"; }; then
   go_tar="$(verified "https://go.dev/dl/go$GO_VERSION.linux-amd64.tar.gz" "$GO_SHA256" "go-$GO_VERSION.tar.gz")"
@@ -66,11 +71,9 @@ if [ -d "$target" ] && { [ ! -f "$stamp" ] || [ -n "$(find "$stamp" -mmin +1440)
 fi
 
 if [ -n "${GITHUB_PATH:-}" ]; then
-  echo "$run/uv-x86_64-unknown-linux-gnu" >> "$GITHUB_PATH"
-  echo "$venv/bin" >> "$GITHUB_PATH"
-  echo "$tools/bin" >> "$GITHUB_PATH"
+  printf '%s\n' "$run/uv-x86_64-unknown-linux-gnu" "$venv/bin" "$tools/bin" "$node_bin" >> "$GITHUB_PATH"
 fi
 if [ -n "${GITHUB_ENV:-}" ]; then
   echo "CARGO_TARGET_DIR=$target" >> "$GITHUB_ENV"
 fi
-echo "PASS: uv $UV_VERSION from its checked tarball, Python $PYTHON_VERSION with hash-checked repo-doc tools, MinIO $MINIO_COMMIT, target $target"
+echo "PASS: uv $UV_VERSION from its checked tarball, Python $PYTHON_VERSION with hash-checked repo-doc tools, node v$NODE_VERSION from its checked tarball, MinIO $MINIO_COMMIT, target $target"
