@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 shopt -s inherit_errexit
-for tool in terraform ansible ansible-playbook shellcheck python3 gpg gpgconf; do
+for tool in terraform ansible ansible-playbook shellcheck python3 gpg gpgconf curl dpkg-deb sha256sum; do
   command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }
 done
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -120,7 +120,16 @@ case "$*" in
   "sts get-caller-identity --query Account --output text") echo "$FAKE_ACCOUNT" ;;
 esac
 FAKE
-printf '#!/usr/bin/env bash\n[ "$*" = --version ] && echo 1.2.896.0\n' > "$fake/bin/session-manager-plugin"
+smp_url=https://s3.amazonaws.com/session-manager-downloads/plugin/1.2.896.0/ubuntu_64bit/session-manager-plugin.deb
+smp_sha=53f51fcc67314a4bf85888a38a3967cd41f8d0f28a60a9469a63acf935ba713e
+smp_bin_sha=6f6971b0ea322215cb8b316cd290c09a13c916114149a6b4c65358c232be6130
+downloads="${FBX_CI_TOOLS:-$HOME/.cache/fbx-ci}/downloads"
+mkdir -p "$downloads"
+smp_deb="$downloads/session-manager-plugin-1.2.896.0.deb"
+[ -f "$smp_deb" ] || { curl -sSfL --retry 10 --retry-all-errors -o "$smp_deb.part" "$smp_url" && mv "$smp_deb.part" "$smp_deb"; }
+echo "$smp_sha  $smp_deb" | sha256sum -c --quiet - || { rm -f "$smp_deb"; echo "FAIL: $smp_url does not have the pinned SHA-256" >&2; exit 1; }
+dpkg-deb -x "$smp_deb" "$fake/smp"
+ln -s "$fake/smp/usr/local/sessionmanagerplugin/bin/session-manager-plugin" "$fake/bin/session-manager-plugin"
 chmod +x "$fake/bin/"*
 echo "alert_email = \"alerts@example.invalid\"" > "$fake/config/pilot-node.tfvars"
 echo "ssh-ed25519 AAAA test" > "$fake/config/pilot-node-ssh.pub"
@@ -135,24 +144,24 @@ for script in tf.sh state-bucket.sh play.sh; do
 done
 echo "PASS: tf.sh, state-bucket.sh and play.sh refuse credentials of any account but 688090942172 before they call anything else"
 
-smp_url=https://s3.amazonaws.com/session-manager-downloads/plugin/1.2.896.0/ubuntu_64bit/session-manager-plugin.deb
-smp_sha=53f51fcc67314a4bf85888a38a3967cd41f8d0f28a60a9469a63acf935ba713e
-mkdir -p "$fake/old" "$fake/none"
+mkdir -p "$fake/old" "$fake/none" "$fake/other"
 printf '#!/usr/bin/env bash\n[ "$*" = --version ] && echo 1.2.835.0\n' > "$fake/old/session-manager-plugin"
+printf '#!/usr/bin/env bash\n[ "$*" = --version ] && echo 1.2.896.0\n' > "$fake/other/session-manager-plugin"
 cp "$fake/bin/aws" "$fake/bin/terraform" "$fake/bin/ansible-playbook" "$fake/bin/ssh" "$fake/none/"
 cp "$fake/none/"* "$fake/old/"
-chmod +x "$fake/old/"* "$fake/none/"*
-for case in old none; do
+cp "$fake/none/"* "$fake/other/"
+chmod +x "$fake/old/"* "$fake/none/"* "$fake/other/"*
+for case in old none other; do
   : > "$fake/log"
   if env PATH="$fake/$case:/usr/bin:/bin" FAKE_LOG="$fake/log" FAKE_ACCOUNT=688090942172 FBX_PILOT_CONFIG="$fake/config" bash "$pilot/play.sh" "$(git -C "$root" rev-parse HEAD)" 2>"$fake/err"; then
     echo "FAIL: play.sh ran without session-manager-plugin 1.2.896.0 ($case)" >&2; exit 1
   fi
-  for needle in "session-manager-plugin 1.2.896.0 is required" "$smp_url" "$smp_sha"; do
+  for needle in "session-manager-plugin 1.2.896.0 is required" "$smp_bin_sha" "$smp_url" "$smp_sha"; do
     grep -qF "$needle" "$fake/err" || { cat "$fake/err"; echo "FAIL: play.sh did not name the pinned session-manager-plugin install ($case): $needle" >&2; exit 1; }
   done
   if grep -q . "$fake/log"; then cat "$fake/log"; echo "FAIL: play.sh acted before it refused a missing or other session-manager-plugin ($case)" >&2; exit 1; fi
 done
-echo "PASS: play.sh refuses a missing or other session-manager-plugin before it calls anything, and names AWS's .deb with its pinned SHA-256"
+echo "PASS: play.sh accepts the binary from AWS's pinned .deb and refuses a missing plugin, another version, or another binary that reports 1.2.896.0, before it calls anything, naming the binary's and the .deb's pinned SHA-256"
 
 : > "$fake/log"
 as 688090942172 bash "$pilot/tf.sh" plan

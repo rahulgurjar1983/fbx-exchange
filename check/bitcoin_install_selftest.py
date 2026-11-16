@@ -1,4 +1,5 @@
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -155,6 +156,54 @@ def main():
         if r.returncode != 0 or not (prefix / "bin" / "bitcoind").is_file():
             fail(f"the installer refused a planted release with three good pinned signatures, so the cases below prove nothing:\n{r.stdout}{r.stderr}")
         print("PASS: a planted release with three good pinned signatures installs")
+
+        spec = importlib.util.spec_from_file_location("bitcoin_install", INSTALLER)
+        installer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(installer)
+        for name in ("Refused", "key_owners", "good_builders"):
+            if not hasattr(installer, name):
+                fail(f"the installer has no {name}: it must count builders from GnuPG's VALIDSIG lines and refuse ambiguous key mappings")
+        verify_home = work / "status-home"
+        verify_home.mkdir(mode=0o700)
+        for key in sorted(pinned.glob("*.gpg")):
+            gpg(verify_home, "--import", str(key))
+        listing = gpg(verify_home, "--with-colons", "--fixed-list-mode", "--list-keys").stdout
+        status = gpg(verify_home, "--status-fd", "1", "--verify", str(good / "SHA256SUMS.asc"), str(good / "SHA256SUMS"), check=False).stdout
+        subprocess.run(["gpgconf", "--homedir", str(verify_home), "--kill", "all"], capture_output=True)
+        pin_set = {keys[n] for n in ("pinned-1", "pinned-2", "pinned-3")}
+        owners = installer.key_owners(listing, pin_set)
+        counted = installer.good_builders(status, owners)
+        if set(counted) != pin_set:
+            fail(f"a real GnuPG status stream with three good pinned signatures counts {sorted(counted)}")
+        blocks = re.split(r"(?=^\[GNUPG:\] NEWSIG)", status, flags=re.M)
+        sig_blocks = [b for b in blocks if "VALIDSIG" in b]
+        validsig = re.compile(r"^(\[GNUPG:\] VALIDSIG \S+(?: \S+){8}) (\S+)$", re.M)
+        first_primary = validsig.search(sig_blocks[0]).group(2)
+        other_primary = validsig.search(sig_blocks[1]).group(2)
+        signing_id = re.search(r"^\[GNUPG:\] GOODSIG (\S+)", sig_blocks[0], re.M).group(1)
+        other_id = re.search(r"^\[GNUPG:\] GOODSIG (\S+)", sig_blocks[1], re.M).group(1)
+        claimed = "\n".join(line.replace(" " + signing_id[-16:] + " ", " " + other_id[-16:] + " ") if line.startswith("[GNUPG:] GOODSIG") else line for line in sig_blocks[0].splitlines())
+        twin = next(line for line in listing.splitlines() if line.startswith("fpr:") and line.split(":")[9] == keys["pinned-1"])
+        forged = listing.replace(twin, twin + "\nsub:u:255:22:" + keys["pinned-2"][-16:] + ":::::::s:::::ed25519:\nfpr:::::::::" + "F" * 24 + keys["pinned-2"][-16:] + ":")
+        edited = {
+            "a VALIDSIG whose primary is another pinned builder than the keyring's": (lambda: installer.good_builders(status.replace(sig_blocks[0], validsig.sub(lambda m: f"{m.group(1)} {other_primary}", sig_blocks[0])), owners), "ambiguous"),
+            "a GOODSIG whose key ID is not the VALIDSIG key's": (lambda: installer.good_builders(status.replace(sig_blocks[0], claimed + "\n"), owners), "ambiguous"),
+            "a keyring listing where two fingerprints share one 64-bit key ID": (lambda: installer.key_owners(forged, pin_set), "ambiguous"),
+        }
+        for name, (call, reason) in edited.items():
+            try:
+                call()
+            except installer.Refused as e:
+                if reason not in str(e):
+                    fail(f"the parser refused {name} for another reason: {e}")
+            else:
+                fail(f"the parser accepted {name}")
+            print(f"PASS: refused at the parser, from a real GnuPG status stream or key listing edited by this test: {name}")
+        repeated = installer.good_builders(status + sig_blocks[0] + sig_blocks[0], owners)
+        expired = installer.good_builders(status.replace(sig_blocks[0], sig_blocks[0].replace("[GNUPG:] GOODSIG", "[GNUPG:] EXPKEYSIG")), owners)
+        if set(repeated) != pin_set or set(expired) != pin_set - {first_primary}:
+            fail(f"the parser counted a repeated signature or an expired key: repeated {sorted(repeated)}, expired {sorted(expired)}")
+        print("PASS: the parser counts each pinned primary once from VALIDSIG, however often it signs, and not at all when its key is expired")
 
         evil = release(["pinned-1", "pinned-2", "pinned-3"], marker="evil")
         swapped = release(["pinned-1", "pinned-2", "pinned-3"])
