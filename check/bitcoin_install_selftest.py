@@ -1,0 +1,171 @@
+import hashlib
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+PILOT = ROOT / "deploy" / "pilot"
+INSTALLER = PILOT / "bitcoin_install.py"
+BUILDERS = PILOT / "bitcoin-builders"
+PINS = PILOT / "ansible" / "pins.json"
+CACHE = Path(os.environ.get("FBX_CI_TOOLS", Path.home() / ".cache" / "fbx-ci")) / "downloads"
+
+
+def fail(message):
+    sys.exit(f"FAIL: {message}")
+
+
+def sha256(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def fetch(url, name):
+    CACHE.mkdir(parents=True, exist_ok=True)
+    out = CACHE / name
+    if not out.is_file():
+        part = out.with_suffix(out.suffix + ".part")
+        for attempt in range(5):
+            try:
+                with urllib.request.urlopen(url, timeout=120) as r, open(part, "wb") as f:
+                    shutil.copyfileobj(r, f)
+                break
+            except OSError as e:
+                if attempt == 4:
+                    fail(f"could not download {url}: {e}")
+                time.sleep(10)
+        os.replace(part, out)
+    return out
+
+
+def gpg(home, *args, check=True):
+    r = subprocess.run(["gpg", "--homedir", str(home), "--batch", "--no-tty", "--pinentry-mode", "loopback", "--passphrase", "", *args], capture_output=True, text=True)
+    if check and r.returncode != 0:
+        fail(f"gpg {' '.join(args)}: {r.stderr}")
+    return r
+
+
+def install(release, verify_py, verify_sha, builders, prefix, version):
+    return subprocess.run(
+        [sys.executable, "-I", str(INSTALLER), "--release-dir", str(release), "--version", version, "--verify-py", str(verify_py),
+         "--verify-py-sha256", verify_sha, "--builders", str(builders), "--prefix", str(prefix)],
+        capture_output=True, text=True)
+
+
+def fake_tarball(path, version):
+    script = f"#!/bin/sh\necho 'Bitcoin Core daemon version v{version}.0 bitcoind'\n".encode()
+    with tarfile.open(path, "w:gz") as tar:
+        for name in ("bitcoind", "bitcoin-cli"):
+            info = tarfile.TarInfo(f"bitcoin-{version}/bin/{name}")
+            info.size = len(script)
+            info.mode = 0o755
+            tar.addfile(info, io.BytesIO(script))
+
+
+def main():
+    for tool in ("gpg", "gpgconf"):
+        if shutil.which(tool) is None:
+            fail(f"{tool} is required")
+    if not INSTALLER.is_file():
+        fail(f"{INSTALLER.relative_to(ROOT)} is missing")
+    pins = json.loads(PINS.read_text())
+    version = pins["bitcoin_version"]
+    tarball = f"bitcoin-{version}-{pins['bitcoin_platform']}.tar.gz"
+    verify_py = fetch(pins["verify_py_url"], f"verify-binaries-{pins['verify_py_commit']}.py")
+    if sha256(verify_py) != pins["verify_py_sha256"]:
+        fail(f"{pins['verify_py_url']} is not the pinned verify.py")
+
+    work = Path(tempfile.mkdtemp(prefix="fbx-core-selftest-"))
+    signer_home = work / "signers"
+    signer_home.mkdir(mode=0o700)
+    try:
+        real = work / "real"
+        real.mkdir()
+        os.symlink(fetch(f"{pins['bitcoin_release_url']}/{tarball}", tarball), real / tarball)
+        for name in ("SHA256SUMS", "SHA256SUMS.asc"):
+            os.symlink(fetch(f"{pins['bitcoin_release_url']}/{name}", f"bitcoin-{version}-{name}"), real / name)
+        r = install(real, verify_py, pins["verify_py_sha256"], BUILDERS, work / "real-prefix", version)
+        if r.returncode != 0:
+            fail(f"the installer refused the real {version} release:\n{r.stdout}{r.stderr}")
+        report = json.loads(r.stdout)
+        if len(report["signers"]) < pins["bitcoin_min_good_sigs"]:
+            fail(f"the real release was installed with {len(report['signers'])} signers")
+        out = subprocess.run([str(work / "real-prefix" / "bin" / "bitcoind"), "-version"], capture_output=True, text=True).stdout
+        if f"v{version}.0" not in out.splitlines()[0]:
+            fail(f"the installed bitcoind says {out.splitlines()[:1]}")
+        again = install(real, verify_py, pins["verify_py_sha256"], BUILDERS, work / "real-prefix", version)
+        if again.returncode != 0 or json.loads(again.stdout)["changed"]:
+            fail(f"a second install of the same release changed something:\n{again.stdout}{again.stderr}")
+        print(f"PASS: the real {version} release installs with {len(report['signers'])} good signatures from pinned builders, and a second run changes nothing")
+
+        keys = {}
+        for name in ("pinned-1", "pinned-2", "pinned-3", "outsider-1", "outsider-2", "outsider-3"):
+            gpg(signer_home, "--quick-gen-key", f"{name} <{name}@example.invalid>", "ed25519", "sign", "never")
+            listing = gpg(signer_home, "--with-colons", "--list-keys", f"{name}@example.invalid").stdout
+            keys[name] = next(line.split(":")[9] for line in listing.splitlines() if line.startswith("fpr:"))
+
+        def builders(names, fingerprints=None):
+            d = Path(tempfile.mkdtemp(dir=work, prefix="builders-"))
+            for name in names:
+                (d / f"{name}.gpg").write_bytes(subprocess.run(["gpg", "--homedir", str(signer_home), "--batch", "--export", keys[name]], capture_output=True, check=True).stdout)
+            (d / "fingerprints").write_text("".join(f"{keys[n]}\n" for n in (fingerprints or names)))
+            return d
+
+        def release(sign_with, sums_hash=None, asc=None, tamper=False):
+            d = Path(tempfile.mkdtemp(dir=work, prefix="release-"))
+            fake_tarball(d / tarball, version)
+            digest = sums_hash or sha256(d / tarball)
+            (d / "SHA256SUMS").write_text(f"{digest}  {tarball}\n")
+            sigs = []
+            for name in sign_with:
+                sig = d / f"{name}.asc"
+                gpg(signer_home, "--yes", "--local-user", keys[name], "--armor", "--detach-sign", "--output", str(sig), str(d / "SHA256SUMS"))
+                sigs.append(sig.read_text())
+            (d / "SHA256SUMS.asc").write_text(asc if asc is not None else "".join(sigs))
+            if tamper:
+                (d / tarball).write_bytes((d / tarball).read_bytes() + b"\0")
+            return d
+
+        pinned = builders(["pinned-1", "pinned-2", "pinned-3"])
+        good = release(["pinned-1", "pinned-2", "pinned-3"])
+        prefix = work / "planted-good"
+        r = install(good, verify_py, pins["verify_py_sha256"], pinned, prefix, version)
+        if r.returncode != 0 or not (prefix / "bin" / "bitcoind").is_file():
+            fail(f"the installer refused a planted release with three good pinned signatures, so the cases below prove nothing:\n{r.stdout}{r.stderr}")
+        print("PASS: a planted release with three good pinned signatures installs")
+
+        altered = work / "verify-altered.py"
+        altered.write_bytes(verify_py.read_bytes() + b"\n")
+        refused = {
+            "a planted bad hash in SHA256SUMS": (release(["pinned-1", "pinned-2", "pinned-3"], sums_hash="0" * 64), pinned, verify_py, "verify.py exited 1"),
+            "a tarball changed after signing": (release(["pinned-1", "pinned-2", "pinned-3"], tamper=True), pinned, verify_py, "verify.py exited 1"),
+            "an unsigned SHA256SUMS (empty .asc)": (release([], asc=""), pinned, verify_py, "verify.py exited"),
+            "an unsigned SHA256SUMS (.asc holds the sums, no signature)": (release([], asc=f"{sha256(good / tarball)}  {tarball}\n"), pinned, verify_py, "verify.py exited"),
+            "SHA256SUMS signed only by keys outside the pinned list": (release(["outsider-1", "outsider-2", "outsider-3"]), pinned, verify_py, "verify.py exited 9: [ERROR] not enough trusted sigs to meet threshold (0 vs. 3)"),
+            "two pinned signatures and one outsider's": (release(["pinned-1", "pinned-2", "outsider-1"]), pinned, verify_py, "verify.py exited 9: [ERROR] not enough trusted sigs to meet threshold (2 vs. 3)"),
+            "a builder key file outside the pinned fingerprints": (good, builders(["pinned-1", "pinned-2", "pinned-3", "outsider-1"], ["pinned-1", "pinned-2", "pinned-3"]), verify_py, "the builder keys are not the pinned ones: extra"),
+            "a pinned fingerprint with no key file": (good, builders(["pinned-1", "pinned-2"], ["pinned-1", "pinned-2", "pinned-3"]), verify_py, "the builder keys are not the pinned ones: extra [], missing"),
+            "a verify.py that is not the pinned file": (good, pinned, altered, "is not the pinned verify.py"),
+        }
+        for name, (rel, keydir, script, reason) in refused.items():
+            prefix = Path(tempfile.mkdtemp(dir=work, prefix="refused-"))
+            r = install(rel, script, pins["verify_py_sha256"], keydir, prefix, version)
+            if r.returncode == 0 or "REFUSED: " not in r.stderr or reason not in r.stderr:
+                fail(f"the installer did not refuse {name} for its reason ({reason}):\n{r.stdout}{r.stderr}")
+            if any(prefix.rglob("*")):
+                fail(f"the installer refused {name} but left files in its prefix: {sorted(prefix.rglob('*'))}")
+            print(f"PASS: refused, nothing installed: {name}")
+    finally:
+        subprocess.run(["gpgconf", "--homedir", str(signer_home), "--kill", "all"], capture_output=True)
+        shutil.rmtree(work, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()
