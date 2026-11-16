@@ -11,7 +11,6 @@ variables {
   operator_cidr  = "203.0.113.7/32"
   ssh_public_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEexampleexampleexampleexampleexampleexample test"
   exchange_ami   = "ami-0123456789abcdef0"
-  verifier_ami   = "ami-0fedcba9876543210"
   alert_email    = "alerts@example.invalid"
   budget_usd     = "60"
 }
@@ -334,6 +333,7 @@ run "the_verifier_runs_on_the_spec_instance" {
   command = plan
   variables {
     verifier_host = true
+    verifier_ami  = "ami-0fedcba9876543210"
   }
   assert {
     condition = (
@@ -611,6 +611,7 @@ run "the_verifier_host_switch_builds_it" {
   command = plan
   variables {
     verifier_host = true
+    verifier_ami  = "ami-0fedcba9876543210"
   }
   assert {
     condition = (
@@ -627,4 +628,93 @@ run "the_verifier_host_switch_builds_it" {
     )
     error_message = "verifier_host = true does not build the verifier host with SSH from the operator alone."
   }
+}
+
+run "every_s3_condition_key_is_a_real_s3_key" {
+  command = plan
+  assert {
+    condition = (
+      length([
+        for key in flatten([
+          for policy in [
+            aws_iam_role_policy.writer.policy,
+            aws_iam_role_policy.verifier.policy,
+            aws_iam_role_policy.replication.policy,
+            aws_iam_role_policy.operator.policy,
+            aws_iam_role.writer.assume_role_policy,
+            aws_iam_role.verifier.assume_role_policy,
+            aws_iam_role.replication.assume_role_policy,
+            aws_iam_role.operator.assume_role_policy,
+            aws_s3_bucket_policy.primary.policy,
+            aws_s3_bucket_policy.backup.policy,
+            aws_sns_topic_policy.alerts.policy,
+            ] : [
+            for statement in jsondecode(policy).Statement : [
+              for operator, keys in try(statement.Condition, {}) : [for key, value in keys : key]
+            ]
+          ]
+        ]) : key if startswith(lower(key), "s3:")
+      ]) >= 5 &&
+      alltrue([
+        for key in flatten([
+          for policy in [
+            aws_iam_role_policy.writer.policy,
+            aws_iam_role_policy.verifier.policy,
+            aws_iam_role_policy.replication.policy,
+            aws_iam_role_policy.operator.policy,
+            aws_iam_role.writer.assume_role_policy,
+            aws_iam_role.verifier.assume_role_policy,
+            aws_iam_role.replication.assume_role_policy,
+            aws_iam_role.operator.assume_role_policy,
+            aws_s3_bucket_policy.primary.policy,
+            aws_s3_bucket_policy.backup.policy,
+            aws_sns_topic_policy.alerts.policy,
+            ] : [
+            for statement in jsondecode(policy).Statement : [
+              for operator, keys in try(statement.Condition, {}) : [for key, value in keys : key]
+            ]
+          ]
+        ]) :
+        contains([
+          "s3:AccessGrantScope", "s3:AccessGrantsInstanceArn", "s3:AccessGrantsLocationScope",
+          "s3:AccessPointNetworkOrigin", "s3:AccessPointTag/$${TagKey}", "s3:BucketTag/$${TagKey}",
+          "s3:DataAccessPointAccount", "s3:DataAccessPointArn", "s3:ExistingJobOperation", "s3:ExistingJobPriority",
+          "s3:ExistingObjectTag/<key>", "s3:InventoryAccessibleOptionalFields", "s3:JobSuspendedCause",
+          "s3:ObjectCreationOperation", "s3:RequestJobOperation", "s3:RequestJobPriority", "s3:RequestObjectTag/<key>",
+          "s3:RequestObjectTagKeys", "s3:ResourceAccount", "s3:TlsVersion", "s3:annotation-prefix", "s3:authType",
+          "s3:delimiter", "s3:deliverySourceArn", "s3:destinationRegion", "s3:if-match", "s3:if-none-match",
+          "s3:isReplicationPauseRequest", "s3:locationconstraint", "s3:logType", "s3:max-annotation-results",
+          "s3:max-keys", "s3:object-lock-event-hold", "s3:object-lock-event-hold-duration-days",
+          "s3:object-lock-legal-hold", "s3:object-lock-mode", "s3:object-lock-remaining-retention-days",
+          "s3:object-lock-retain-until-date", "s3:prefix", "s3:resourceArnBeingAuthorized", "s3:signatureAge",
+          "s3:signatureversion", "s3:versionid", "s3:x-amz-acl", "s3:x-amz-bucket-namespace",
+          "s3:x-amz-content-sha256", "s3:x-amz-copy-source", "s3:x-amz-grant-full-control", "s3:x-amz-grant-read",
+          "s3:x-amz-grant-read-acp", "s3:x-amz-grant-write", "s3:x-amz-grant-write-acp", "s3:x-amz-metadata-directive",
+          "s3:x-amz-object-annotation-directive", "s3:x-amz-object-if-match", "s3:x-amz-object-ownership",
+          "s3:x-amz-server-side-encryption", "s3:x-amz-server-side-encryption-aws-kms-key-id",
+          "s3:x-amz-server-side-encryption-customer-algorithm", "s3:x-amz-storage-class",
+          "s3:x-amz-website-redirect-location"
+        ], key)
+        if startswith(lower(key), "s3:")
+      ])
+    )
+    error_message = "a policy uses an s3: condition key that the AWS Service Authorization Reference for Amazon S3 does not list."
+  }
+}
+
+run "the_default_plan_needs_no_verifier_ami" {
+  command = plan
+  assert {
+    condition     = length(aws_instance.verifier) == 0
+    error_message = "the default plan, with no verifier host, needs a verifier AMI."
+  }
+}
+
+run "the_verifier_host_needs_its_ami" {
+  command = plan
+  variables {
+    verifier_host = true
+    verifier_ami  = null
+  }
+  expect_failures = [var.verifier_ami]
 }
