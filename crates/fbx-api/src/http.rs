@@ -1082,6 +1082,13 @@ enum Command {
         resume: oneshot::Receiver<()>,
         reply: oneshot::Sender<Result<Position, crate::CustodyError>>,
     },
+    #[cfg(feature = "test-util")]
+    AddressRequestsPaused {
+        rail: String,
+        held: oneshot::Sender<()>,
+        resume: oneshot::Receiver<()>,
+        reply: oneshot::Sender<Result<Vec<AccountId>, crate::CustodyError>>,
+    },
     CustodyLease {
         holder: u128,
         reply: oneshot::Sender<Result<i64, crate::CustodyError>>,
@@ -1502,6 +1509,38 @@ impl App {
         self.service_handle()
             .custody_address(holder, token, account, rail, address)
             .await
+    }
+
+    /// Dispatches an address-requests read that holds its turn until resumed, then answers.
+    ///
+    /// # Errors
+    /// Fails if the service task has stopped.
+    #[cfg(feature = "test-util")]
+    pub async fn pause_address_requests_for_test(
+        &self,
+        rail: String,
+    ) -> Result<
+        (
+            oneshot::Receiver<()>,
+            oneshot::Sender<()>,
+            oneshot::Receiver<Result<Vec<AccountId>, crate::CustodyError>>,
+        ),
+        String,
+    > {
+        let (held_tx, held) = oneshot::channel();
+        let (resume, resume_rx) = oneshot::channel();
+        let (reply, result) = oneshot::channel();
+        self.state
+            .commands
+            .send(Command::AddressRequestsPaused {
+                rail,
+                held: held_tx,
+                resume: resume_rx,
+                reply,
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok((held, resume, result))
     }
 
     /// Sets the response wait bound for a recovery test.
@@ -2148,7 +2187,7 @@ async fn run<C: Clock + 'static, F: Feed>(
                     #[cfg(feature = "test-util")]
                     Command::ReplaceWriterForTest { writer, reply } => { service.replace_writer_for_test(*writer); let _ = reply.send(()); }
                     #[cfg(feature = "test-util")]
-                    command @ Command::CustodyAddressPaused { .. } => paused_custody_address(&mut service, command).await,
+                    command @ (Command::CustodyAddressPaused { .. } | Command::AddressRequestsPaused { .. }) => paused_for_test(&mut service, command).await,
                     Command::CustodyLease { holder, reply } => { let _ = reply.send(custody_lease_answer(&mut service, holder).await); }
                     Command::CustodyAddressAnswer { holder, token, account, rail, address, reply } => {
                         let _ = reply.send(custody_address_answer(&mut service, holder, token, account, &rail, address).await);
@@ -2818,6 +2857,26 @@ async fn queued_write<C: Clock + 'static, F: Feed>(
 }
 
 #[cfg(feature = "test-util")]
+async fn paused_for_test<C: Clock + 'static, F: Feed>(
+    service: &mut Service<C, F>,
+    command: Command,
+) {
+    if let Command::AddressRequestsPaused {
+        rail,
+        held,
+        resume,
+        reply,
+    } = command
+    {
+        let _ = held.send(());
+        let _ = resume.await;
+        let _ = reply.send(address_requests(service, &rail));
+    } else {
+        paused_custody_address(service, command).await;
+    }
+}
+
+#[cfg(feature = "test-util")]
 async fn paused_custody_address<C: Clock + 'static, F: Feed>(
     service: &mut Service<C, F>,
     command: Command,
@@ -2982,6 +3041,8 @@ impl Command {
         let reply = match self {
             #[cfg(feature = "test-util")]
             Self::CustodyAddressPaused { reply, .. } => return stopped_custody(reply),
+            #[cfg(feature = "test-util")]
+            Self::AddressRequestsPaused { reply, .. } => return stopped_custody(reply),
             Self::CustodyLease { reply, .. } => return stopped_custody(reply),
             Self::CustodyAddressAnswer { reply, .. } => return stopped_custody(reply),
             Self::CustodyAddress { reply, .. } => return stopped_custody(reply),

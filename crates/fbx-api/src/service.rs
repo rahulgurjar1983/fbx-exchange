@@ -1326,7 +1326,8 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
 
     /// Checks that `rail` is one of the journal's rails: a request names only those (record
     /// format 2, section 4, "Rail id"; spec 1o section 3, "Shape"). A journal with no rails, a
-    /// format-1 one, has no rail grammar to hold a request to, and its writer refuses the call.
+    /// format-1 one or a format-2 one whose `rails` is empty (the local faucet journal), has no
+    /// rail to hold a request to: there the writer refuses a write and a read answers nothing.
     ///
     /// # Errors
     /// A rail outside a journal's rails is malformed.
