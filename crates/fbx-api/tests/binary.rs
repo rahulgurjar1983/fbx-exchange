@@ -912,7 +912,7 @@ async fn an_internal_role_configured_in_part_is_refused_at_start() {
 }
 
 #[tokio::test]
-async fn the_environment_must_be_named_and_production_has_no_faucet() {
+async fn the_environment_must_be_named_and_certification_and_local_have_the_faucet() {
     for (removed, value) in [(true, ""), (false, "staging")] {
         let mut x = if removed {
             exchange_without(SYNCED, &[], &["FBX_ENVIRONMENT"]).await
@@ -928,13 +928,60 @@ async fn the_environment_must_be_named_and_production_has_no_faucet() {
     let mut local = exchange_with(SYNCED, &[("FBX_ENVIRONMENT", "local")]).await;
     local.serving().await;
     assert_eq!(local.post_faucet().await, Some(401), "local has the faucet");
-    let mut production = exchange_with(SYNCED, &[("FBX_ENVIRONMENT", "production")]).await;
-    production.serving().await;
-    assert_eq!(
-        production.post_faucet().await,
-        Some(404),
-        "no faucet in production"
-    );
+}
+
+const PILOT: [(&str, &str); 6] = [
+    ("FBX_ENVIRONMENT", "production"),
+    ("FBX_BACKUP_BUCKET", "fbx-pilot-backup"),
+    ("FBX_PRIMARY_REGION", "us-east-1"),
+    ("FBX_BACKUP_REGION", "us-west-2"),
+    ("FBX_PRIMARY_ACCOUNT_ID", "123456789012"),
+    ("FBX_BACKUP_ACCOUNT_ID", "123456789012"),
+];
+
+#[tokio::test]
+async fn production_stops_naming_each_missing_pilot_setting() {
+    for (missing, _) in PILOT.iter().skip(1) {
+        let mut x = exchange_without(SYNCED, &PILOT, &[missing]).await;
+        let stderr = x.exit().await;
+        assert!(
+            stderr.contains(&format!("{missing} must be set")),
+            "production without {missing}: {stderr}"
+        );
+    }
+}
+
+type Case<'a> = (&'a str, Vec<(&'a str, &'a str)>, &'a [&'a str]);
+
+#[tokio::test]
+async fn production_refuses_minio_and_any_custom_s3_endpoint() {
+    let endpoint = env("FBX_TEST_S3_ENDPOINT");
+    let cases: [Case<'_>; 3] = [
+        ("path style and AWS_ENDPOINT_URL", vec![], &[]),
+        (
+            "AWS_ENDPOINT_URL alone",
+            vec![("FBX_S3_PATH_STYLE", "0")],
+            &[],
+        ),
+        (
+            "AWS_ENDPOINT_URL_S3 alone",
+            vec![
+                ("FBX_S3_PATH_STYLE", "0"),
+                ("AWS_ENDPOINT_URL_S3", endpoint.as_str()),
+            ],
+            &["AWS_ENDPOINT_URL"],
+        ),
+    ];
+    for (case, extra, removed) in cases {
+        let mut overrides = PILOT.to_vec();
+        overrides.extend(extra);
+        let mut x = exchange_without(SYNCED, &overrides, removed).await;
+        let stderr = x.exit().await;
+        assert!(
+            stderr.contains("pilot requires distinct AWS buckets in distinct regions"),
+            "production on MinIO, {case}: {stderr}"
+        );
+    }
 }
 
 #[tokio::test]
