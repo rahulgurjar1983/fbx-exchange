@@ -1,8 +1,9 @@
 #![doc = "Internal protocol contract tests."]
 use fbx_api::internal_protocol::{
-    Address, Broadcast, Completed, Credit, Cursor, Cut, Failed, FailureReversed, HouseAddress,
-    HouseAdjust, Lease, LimitsChange, PaidTwice, PaidTwiceReversed, Pending, Prepared, RailQuery,
-    Reconcile, Removed, Reopened, Sent, SuspenseCredit, VerifiedRunSubmission, WriteAnswer,
+    Address, AssetQuery, Broadcast, Completed, Credit, Cursor, Cut, Failed, FailureReversed,
+    FundingStop, HouseAddress, HouseAdjust, Lease, LimitsChange, PaidTwice, PaidTwiceReversed,
+    Pending, Prepared, RailPause, RailQuery, Reconcile, Removed, Reopened, Sent, SuspenseCredit,
+    VerifiedRunSubmission, WriteAnswer,
 };
 use fbx_journal::{Generation, Position};
 use serde::de::DeserializeOwned;
@@ -144,6 +145,16 @@ fn fenced_calls() -> Vec<Case> {
             with_lease(json!({"id":1,"attempt":1,"txid":TXID})),
             parses::<Sent>,
         ),
+        (
+            "rail_pause",
+            with_lease(json!({"rail":RAIL,"cause":"node"})),
+            parses::<RailPause>,
+        ),
+        (
+            "funding_stop",
+            with_lease(json!({"rail":RAIL,"on":true})),
+            parses::<FundingStop>,
+        ),
     ]
 }
 
@@ -256,6 +267,12 @@ fn operator_and_read_cases() -> Vec<Case> {
         ("watch", json!({"rail":RAIL}), parses::<RailQuery>),
         ("withdrawals", json!({"rail":RAIL}), parses::<RailQuery>),
         ("cursors", json!({"rail":RAIL}), parses::<RailQuery>),
+        ("rail_state", json!({"rail":RAIL}), parses::<RailQuery>),
+        (
+            "reference_price",
+            json!({"asset":"BTC"}),
+            parses::<AssetQuery>,
+        ),
     ]
 }
 
@@ -266,7 +283,14 @@ const OPERATOR_CALLS: [&str; 4] = [
     "limits_change",
 ];
 
-const READS: [&str; 4] = ["address_requests", "watch", "withdrawals", "cursors"];
+const READS: [&str; 6] = [
+    "address_requests",
+    "watch",
+    "withdrawals",
+    "cursors",
+    "rail_state",
+    "reference_price",
+];
 
 fn verifier_calls() -> Vec<Case> {
     vec![(
@@ -310,6 +334,15 @@ fn invalid() -> Vec<InvalidCase> {
         ("holder uppercase", parses::<Lease>, json!({"holder":"0000000000000000000000000000000A"})),
         ("holder not text", parses::<Lease>, json!({"holder":1})),
         ("rail unknown", parses::<RailQuery>, json!({"rail":"DOGE/mainnet"})),
+        ("rail_pause cause operator", parses::<RailPause>, with_lease(json!({"rail":RAIL,"cause":"operator"}))),
+        ("rail_pause cause reconciliation", parses::<RailPause>, with_lease(json!({"rail":RAIL,"cause":"reconciliation"}))),
+        ("rail_pause cause region_loss", parses::<RailPause>, with_lease(json!({"rail":RAIL,"cause":"region_loss"}))),
+        ("rail_pause cause unknown", parses::<RailPause>, with_lease(json!({"rail":RAIL,"cause":"stall"}))),
+        ("rail_pause cause not text", parses::<RailPause>, with_lease(json!({"rail":RAIL,"cause":1}))),
+        ("funding_stop on as text", parses::<FundingStop>, with_lease(json!({"rail":RAIL,"on":"true"}))),
+        ("funding_stop on as a number", parses::<FundingStop>, with_lease(json!({"rail":RAIL,"on":1}))),
+        ("reference_price asset lower case", parses::<AssetQuery>, json!({"asset":"btc"})),
+        ("reference_price asset unknown", parses::<AssetQuery>, json!({"asset":"DOGE"})),
         ("token fractional", parses::<Address>, with_lease(json!({"account":ACCOUNT,"rail":RAIL,"address":ADDRESS})).tap_token(json!(1.5))),
         ("account not hex", parses::<Address>, with_lease(json!({"account":"zz","rail":RAIL,"address":ADDRESS}))),
         ("address short", parses::<Address>, with_lease(json!({"account":ACCOUNT,"rail":RAIL,"address":"abc"}))),
