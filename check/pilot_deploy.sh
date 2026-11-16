@@ -22,6 +22,19 @@ runs="$(grep -c '^  run "[a-z0-9_]*"\.\.\. pass$' <<<"$log" || true)"
 [ "$declared" -gt 0 ] && [ "$runs" = "$declared" ] || { echo "FAIL: terraform test passed $runs of $declared declared runs" >&2; exit 1; }
 echo "PASS: terraform test, every one of $runs runs passed offline on mock providers"
 
+plain="$(mktemp -d)"
+trap 'rm -rf "$plain"' EXIT
+mkdir "$plain/.terraform"
+cp "$module"/*.tf "$module/.terraform.lock.hcl" "$plain/"
+ln -s "$module/.terraform/providers" "$plain/.terraform/providers"
+printf 'terraform {\n  backend "local" {}\n}\n' > "$plain/backend_override.tf"
+"${offline[@]}" terraform -chdir="$plain" init -input=false -lockfile=readonly -no-color >/dev/null
+graph="$("${offline[@]}" terraform -chdir="$plain" graph)"
+for user in aws_sns_topic_subscription.alerts aws_cloudwatch_metric_alarm.replication_failure aws_cloudwatch_metric_alarm.replication_latency aws_s3_bucket_notification.replication; do
+  grep -qE "\"$user\" -> \"aws_sns_topic(_policy)?\.alerts\"" <<<"$graph" || { echo "FAIL: $user does not wait for the alerts topic" >&2; exit 1; }
+done
+echo "PASS: the subscription, both alarms and the bucket notification are created after the alerts topic"
+
 kept=(aws_s3_bucket.primary aws_s3_bucket.backup aws_s3_bucket_policy.primary aws_s3_bucket_policy.backup
   aws_s3_bucket_object_lock_configuration.primary aws_s3_bucket_object_lock_configuration.backup
   aws_s3_bucket_versioning.primary aws_s3_bucket_versioning.backup aws_s3_bucket_replication_configuration.primary
@@ -29,7 +42,7 @@ kept=(aws_s3_bucket.primary aws_s3_bucket.backup aws_s3_bucket_policy.primary aw
 guards="$module/guards"
 header="$(sed -n '1,/^run "/p' "$guards/kept.tftest.hcl" | sed '$d')"
 each="$(mktemp -d "$module/kept-each.XXXXXX")"
-trap 'rm -rf "$each"' EXIT
+trap 'rm -rf "$plain" "$each"' EXIT
 for address in "${kept[@]}"; do
   printf '%s\nrun "kept" {\n  command = apply\n  plan_options {\n    target = [%s]\n  }\n}\n' "$header" "$address" > "$each/${address//./-}.tftest.hcl"
 done
@@ -52,7 +65,7 @@ done
 echo "PASS: ansible-playbook --syntax-check pilot-site.yml pilot.yml verifier.yml"
 
 fake="$(mktemp -d)"
-trap 'rm -rf "$each" "$fake"' EXIT
+trap 'rm -rf "$plain" "$each" "$fake"' EXIT
 mkdir -p "$fake/bin" "$fake/config"
 cat > "$fake/bin/terraform" <<'FAKE'
 #!/usr/bin/env bash
@@ -69,14 +82,15 @@ echo ssh-ed25519 > "$fake/config/try-host-ssh.pub"
 wrapper=(env PATH="$fake/bin:$PATH" FAKE_LOG="$fake/log" FBX_PILOT_CONFIG="$fake/config" bash "$aws/pilot-tf.sh")
 "${wrapper[@]}" apply
 "${wrapper[@]}" show
-[ "$(grep -c " \(apply\|show\) $fake/config/pilot.plan\$" "$fake/log")" = 2 ] || { cat "$fake/log"; echo "FAIL: pilot-tf.sh apply and show did not name the saved plan" >&2; exit 1; }
-for extra in "apply -auto-approve" "apply other.plan" "show other.plan" "plan -out=elsewhere"; do
+"${wrapper[@]}" show -json
+[ "$(grep -c " \(apply\|show\|show -json\) $fake/config/pilot.plan\$" "$fake/log")" = 3 ] || { cat "$fake/log"; echo "FAIL: pilot-tf.sh apply and show did not name the saved plan" >&2; exit 1; }
+for extra in "apply -auto-approve" "apply -json" "apply other.plan" "show other.plan" "show -json other.plan" "plan -out=elsewhere"; do
   : > "$fake/log"
   read -r -a words <<<"$extra"
   if "${wrapper[@]}" "${words[@]}" 2>/dev/null; then echo "FAIL: pilot-tf.sh $extra exited 0" >&2; exit 1; fi
   if grep -q " \(apply\|show\|plan\) " "$fake/log"; then cat "$fake/log"; echo "FAIL: pilot-tf.sh $extra reached terraform" >&2; exit 1; fi
 done
-echo "PASS: pilot-tf.sh applies and shows only the plan it saved, and refuses an argument to either and a plan written elsewhere"
+echo "PASS: pilot-tf.sh applies and shows only the plan it saved (show also as -json), and refuses any other argument to either and a plan written elsewhere"
 
 shellcheck "$aws/pilot-tf.sh" "$aws/pilot-play.sh" "$root/check/pilot_deploy.sh"
 echo "PASS: shellcheck pilot-tf.sh pilot-play.sh pilot_deploy.sh"
