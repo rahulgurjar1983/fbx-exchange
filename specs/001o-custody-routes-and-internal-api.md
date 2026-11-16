@@ -265,7 +265,7 @@ second identical call does:
 | `GET watch?rail=` | | read | spec 1c section 5's `watch` |
 | `GET withdrawals?rail=` | | read | spec 1c section 5's `withdrawals` |
 | `POST prepared` | `{id, attempt, kind, tx, txid, network_fee, change, expiry}` | answers the first record | |
-| `POST broadcast` | `{id, attempt, result, reason}` | **writes another record** (one per broadcast, spec 1c section 4); `first` is always true | |
+| `POST broadcast` | `{id, attempt, result, reason}` | on the test rails **writes another record** (one per broadcast, spec 1c section 4), so `first` is always true; in a mainnet journal a call whose `result` equals the attempt's newest journaled `result` answers that record and writes nothing, with `first` false (one record per change of result, spec 1c section 4, "Broadcasts") | |
 | `POST sent` | `{id, attempt, txid}` | answers the first record | |
 | `POST completed` | `{id, attempt, txid, block, network_fee}` | answers the live record, in spec 1c section 5's order | `occurrence` |
 | `POST reopened` | `{id, attempt, occurrence}` | answers the reopening record | `records` (1, or 3 for the three-record form) |
