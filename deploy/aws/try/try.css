@@ -1,0 +1,101 @@
+:root {
+  color-scheme: light dark;
+  --fg: #1d1d1f;
+  --bg: #ffffff;
+  --muted: #5f6368;
+  --line: #d0d4d9;
+  --bad: #b3261e;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --fg: #e8eaed;
+    --bg: #15171a;
+    --muted: #9aa0a6;
+    --line: #3c4043;
+    --bad: #f2b8b5;
+  }
+}
+*, *::before, *::after {
+  box-sizing: border-box;
+}
+body {
+  margin: 0 auto;
+  max-width: 40rem;
+  padding: 0 1rem 2rem;
+  font: 16px/1.5 system-ui, sans-serif;
+  color: var(--fg);
+  background: var(--bg);
+  overflow-wrap: anywhere;
+}
+header {
+  border-bottom: 1px solid var(--line);
+}
+h1 {
+  font-size: 1.4rem;
+}
+h2 {
+  font-size: 1.1rem;
+  margin-top: 1.5rem;
+}
+#say {
+  color: var(--bad);
+  min-height: 1.5em;
+}
+#active, #offset, #countdown {
+  color: var(--muted);
+}
+fieldset {
+  border: 1px solid var(--line);
+  margin: 0 0 0.75rem;
+  padding: 0.5rem;
+  min-width: 0;
+}
+textarea, input, select, button {
+  font: inherit;
+  max-width: 100%;
+}
+textarea {
+  width: 100%;
+  min-height: 4.5rem;
+  font-family: ui-monospace, monospace;
+  font-size: 0.85rem;
+}
+button {
+  min-height: 2.75rem;
+  padding: 0.25rem 0.75rem;
+  margin: 0.25rem 0.25rem 0.25rem 0;
+}
+button.on {
+  font-weight: bold;
+}
+.row {
+  display: flex;
+  flex-wrap: wrap;
+}
+.grid {
+  display: grid;
+  grid-template-columns: minmax(0, 7rem) minmax(0, 1fr);
+  gap: 0.25rem 0.5rem;
+  align-items: center;
+}
+.grid input, .grid select {
+  width: 100%;
+}
+pre {
+  white-space: pre-wrap;
+  word-break: break-all;
+  font-size: 0.8rem;
+  margin: 0.25rem 0 0;
+}
+#log {
+  padding-left: 0;
+  list-style: none;
+}
+#log li {
+  border-top: 1px solid var(--line);
+  padding: 0.5rem 0;
+}
+.req {
+  font-family: ui-monospace, monospace;
+  font-size: 0.85rem;
+}

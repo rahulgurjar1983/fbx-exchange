@@ -44,6 +44,7 @@ are not billed. Both CI jobs move to them.
 | uv | 0.13.5 | the release tarball's SHA-256, `f68d291c…928f`, matched to the release's own `.sha256` file; the kept tarball is checked again and unpacked afresh every job |
 | Python | 3.14.9, installed by uv | uv's own hash for each CPython build; the venv's `python3 --version` |
 | cogapp, PyYAML, markdown-it-py, mdurl | 3.6.0, 6.0.3, 4.0.0, 0.1.2 | every file by SHA-256 in `check/ci-requirements.txt` (made by `uv pip compile --generate-hashes --python-version 3.14 --python-platform x86_64-unknown-linux-gnu`), installed with `--require-hashes` into a fresh venv each job |
+| Node.js | 24.14.0, for `check/try_page_selftest.py`, which runs the page's own ES-module `sign.js` | the linux-x64 tarball's SHA-256 from nodejs.org's `SHASUMS256.txt`, `dbf5b866…d355`; the unpacked `node --version`, and again in the spec checks step, so a runner's own older node is never used |
 | Go | 1.24.13, only to build MinIO | the tarball's SHA-256 from go.dev, `1fc94b57…d730` |
 | MinIO | release 2025-10-15, commit `9e49d5e7…84a`, kept at `~/.cache/fbx-ci/bin/minio` | the clone's `HEAD` equals the commit, and the binary carries `vcs.revision` of it |
 
