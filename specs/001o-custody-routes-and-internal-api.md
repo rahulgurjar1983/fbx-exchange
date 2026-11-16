@@ -335,7 +335,9 @@ record kind, no change to replay or to encoding 4.
   clock is in a fault (spec 1 Records 7: the state in which a seal is skipped with reason
   `clock`), no candidate counts and the answer is 503 `{"code":"price"}`: no price is answered
   with an age placed from the last trusted reading. `price` is the **highest** candidate that
-  counts, and `age_ms` its age in whole milliseconds (0 when it is dated ahead); with none
+  counts, and `age_ms` its age in milliseconds, rounded up to the next whole one, so an age 1
+  microsecond under 5 minutes is `300000` and never reads as younger than it is (0 when it is dated
+  ahead or exactly now); with none
   counting the answer is 503 `{"code":"price"}`. `age_ms` is the age at the service task's
   reading, not when the answer reaches the caller, and it leaves out the time the request waited
   for the service task, which the exchange does not record. So **the custody service must** (its
@@ -569,7 +571,10 @@ Each is a test named for its outcome, and each fails without its code.
     stale is no price (`custody_price_is_the_highest_candidate_that_counts`). Over HTTP, with
     a fresh quote: while the clock is in a fault the answer is 503 `price`, and once the fault
     clears it is the fresh price again
-    (`reference_price_is_unavailable_while_the_clock_is_in_a_fault`).
+    (`reference_price_is_unavailable_while_the_clock_is_in_a_fault`). A quote 5 minutes less 1 microsecond
+    old answers `age_ms` `300000` (`reference_price_is_in_dollars_per_whole_asset`); the answer
+    rounds an age up, 1 microsecond to 1 and 0 to 0
+    (`a_price_age_is_rounded_up_to_the_next_whole_millisecond`).
 29. **Reads need no custody lease.** With no lease granted, and while another holder's lease is
     live, `journal` and `reference_price` answer 200 and the journal's head and the lease's token
     stay where they were (`journal_and_price_reads_need_no_custody_lease`).
