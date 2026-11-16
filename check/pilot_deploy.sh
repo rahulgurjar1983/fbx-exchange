@@ -51,5 +51,32 @@ for playbook in pilot-site.yml pilot.yml verifier.yml; do
 done
 echo "PASS: ansible-playbook --syntax-check pilot-site.yml pilot.yml verifier.yml"
 
+fake="$(mktemp -d)"
+trap 'rm -rf "$each" "$fake"' EXIT
+mkdir -p "$fake/bin" "$fake/config"
+cat > "$fake/bin/terraform" <<'FAKE'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$FAKE_LOG"
+FAKE
+cat > "$fake/bin/aws" <<'FAKE'
+#!/usr/bin/env bash
+echo 000000000000
+FAKE
+chmod +x "$fake/bin/terraform" "$fake/bin/aws"
+echo state > "$fake/config/try-host-state-bucket"
+echo 192.0.2.1/32 > "$fake/config/try-host-operator-cidr"
+echo ssh-ed25519 > "$fake/config/try-host-ssh.pub"
+wrapper=(env PATH="$fake/bin:$PATH" FAKE_LOG="$fake/log" FBX_PILOT_CONFIG="$fake/config" bash "$aws/pilot-tf.sh")
+"${wrapper[@]}" apply
+"${wrapper[@]}" show
+[ "$(grep -c " \(apply\|show\) $fake/config/pilot.plan\$" "$fake/log")" = 2 ] || { cat "$fake/log"; echo "FAIL: pilot-tf.sh apply and show did not name the saved plan" >&2; exit 1; }
+for extra in "apply -auto-approve" "apply other.plan" "show other.plan" "plan -out=elsewhere"; do
+  : > "$fake/log"
+  read -r -a words <<<"$extra"
+  if "${wrapper[@]}" "${words[@]}" 2>/dev/null; then echo "FAIL: pilot-tf.sh $extra exited 0" >&2; exit 1; fi
+  if grep -q " \(apply\|show\|plan\) " "$fake/log"; then cat "$fake/log"; echo "FAIL: pilot-tf.sh $extra reached terraform" >&2; exit 1; fi
+done
+echo "PASS: pilot-tf.sh applies and shows only the plan it saved, and refuses an argument to either and a plan written elsewhere"
+
 shellcheck "$aws/pilot-tf.sh" "$aws/pilot-play.sh" "$root/check/pilot_deploy.sh"
 echo "PASS: shellcheck pilot-tf.sh pilot-play.sh pilot_deploy.sh"
