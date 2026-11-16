@@ -165,6 +165,14 @@ assert r.get("enabled") == "Enabled" and r.get("mode") == "COMPLIANCE" and r.get
 PY
 app_mc cp /etc/hostname app/fbx-journal/probe >/dev/null \
   || { echo "FAIL: the exchange's storage user cannot write the journal bucket" >&2; exit 1; }
+app_mc cp --retention-mode COMPLIANCE --retention-duration 1d /etc/hostname app/fbx-journal/probe-retained >/dev/null \
+  || { echo "FAIL: the exchange's storage user cannot put an object with compliance retention, as each segment and snapshot put does (spec 1n section 1)" >&2; exit 1; }
+held="$(app_mc stat --json app/fbx-journal/probe-retained)"
+python3 - "$held" <<'PY' || { echo "FAIL: the exchange's storage user cannot read back the retention it set, which a retry checks (spec 1n section 1): $held" >&2; exit 1; }
+import json, sys
+m = json.loads(sys.argv[1]).get("metadata", {})
+assert m.get("X-Amz-Object-Lock-Mode") == "COMPLIANCE" and m.get("X-Amz-Object-Lock-Retain-Until-Date"), m
+PY
 vid="$(mc stat --json local/fbx-journal/probe | python3 -c 'import json, sys; print(json.load(sys.stdin)["versionID"])')"
 [ -n "$vid" ] || { echo "FAIL: the probe object has no version" >&2; exit 1; }
 denied() {
@@ -229,7 +237,7 @@ END \$\$;
 DROP ROLE fbx_smoke_probe;
 COMMIT;"
 echo "PASS: only the writer can connect to journal and only fbx_keys can connect to identity among non-superusers; a new role has neither CONNECT nor TEMPORARY on either"
-echo "PASS: the bucket keeps every object in compliance mode for 1 day, so even the storage root cannot delete a version; the exchange's user can use it, and is denied making a bucket or reading another; a second storage setup strips a broader policy without removing the user (its service account survives), and refuses a user in a group before touching its secret; the database setup makes fbx_keys in one transaction, takes any password, and gives identity back to it on a second run"
+echo "PASS: the bucket keeps every object in compliance mode for 1 day, so even the storage root cannot delete a version; the exchange's user can use it, puts with compliance retention and reads that retention back, and is denied making a bucket or reading another; a second storage setup strips a broader policy without removing the user (its service account survives), and refuses a user in a group before touching its secret; the database setup makes fbx_keys in one transaction, takes any password, and gives identity back to it on a second run"
 
 feed_rc=0
 feed="$(timeout 120 "${compose[@]}" run --rm --no-deps -T exchange check-feed 2>"$work/feed.err")" || feed_rc=$?
