@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
-trap 'echo "FAIL: docker_smoke.sh line $LINENO exited $?: $BASH_COMMAND" >&2' ERR
+trap 'echo "FAIL: docker_smoke.sh line $LINENO (called from ${BASH_LINENO[*]}) exited $?: $BASH_COMMAND" >&2' ERR
 
 for tool in docker openssl curl python3 stat find awk grep sed tr wc seq mktemp id timeout ls chmod; do
   command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }
