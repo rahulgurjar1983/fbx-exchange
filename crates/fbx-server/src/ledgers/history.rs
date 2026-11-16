@@ -5,7 +5,7 @@
 
 use fbx_journal::{Block, CustodyEvent, Identity, Record};
 
-use super::{Kind, Landing, Ledgers, rail_asset, utc_day};
+use super::{Classified, Kind, Landing, Ledgers, NewDisposition, rail_asset, utc_day};
 use crate::encoding4::Value;
 use crate::error::WriterError;
 
@@ -126,14 +126,23 @@ impl Ledgers {
     pub(crate) fn book_history(&mut self, r: &Record, event: &CustodyEvent) -> Result<(), String> {
         let at = r.position;
         let text = |e: WriterError| format!("at {at}: {e}");
+        if let CustodyEvent::Pilot(pilot) = event {
+            return self.book_pilot(r, pilot).map_err(text);
+        }
         let account = || {
             r.account
                 .ok_or_else(|| format!("a record of no account at {at}"))
         };
         if let Some((rail, identity, kind, occurrence, block)) = disposition(event, r.account) {
             let kind = kind.ok_or_else(|| format!("a credit of no account at {at}"))?;
+            let new = NewDisposition {
+                kind,
+                occurrence,
+                origin: None,
+                inventory_origin: None,
+            };
             return self
-                .dispose(rail, identity.clone(), kind, occurrence, block, at)
+                .dispose(rail, identity.clone(), new, block, at)
                 .map_err(text);
         }
         if let Some((id, occurrence, f)) = landing(event) {
@@ -173,6 +182,65 @@ impl Ledgers {
         Ok(())
     }
 
+    fn book_pilot(
+        &mut self,
+        r: &Record,
+        pilot: &fbx_journal::PilotEvent,
+    ) -> Result<(), WriterError> {
+        use fbx_journal::{PilotEvent, PilotKind};
+        let at = r.position;
+        match pilot {
+            PilotEvent::Deposit { base, origin } => {
+                let (rail, block, identity) = match base.as_ref() {
+                    CustodyEvent::DepositCredited {
+                        rail,
+                        block,
+                        identity,
+                        ..
+                    }
+                    | CustodyEvent::DepositSuspense {
+                        rail,
+                        block,
+                        identity,
+                        ..
+                    } => (rail.clone(), *block, identity.clone()),
+                    _ => {
+                        return Err(WriterError::refused(
+                            "a pilot deposit that is not a deposit",
+                        ));
+                    }
+                };
+                match self.classify(&rail, &identity, block, Some(origin), r.time)? {
+                    Classified::Repeat(_) => Ok(()),
+                    Classified::New(new) => self.dispose(&rail, identity, new, block, at),
+                }
+            }
+            PilotEvent::Prepared { .. } => {
+                self.prepared(&CustodyEvent::Pilot(Box::new(pilot.clone())), at)
+            }
+            PilotEvent::HouseAddress { base, .. } => {
+                let hash = self.pilot_hash()?;
+                self.consume_pilot_signature(
+                    &CustodyEvent::Pilot(Box::new(pilot.clone())),
+                    hash,
+                    at.generation(),
+                )?;
+                self.add_mainnet_house_address(base.as_ref(), at)
+            }
+            PilotEvent::Kind(kind) => {
+                let event = CustodyEvent::Pilot(Box::new(pilot.clone()));
+                if !matches!(
+                    kind,
+                    PilotKind::FundingStop { .. } | PilotKind::AttemptAuthorized { .. }
+                ) {
+                    let hash = self.pilot_hash()?;
+                    self.consume_pilot_signature(&event, hash, at.generation())?;
+                }
+                self.inventory_transition(&event, at, r.time)
+            }
+        }
+    }
+
     fn book_other(&mut self, r: &Record, event: &CustodyEvent) -> Result<(), WriterError> {
         let at = r.position;
         match event {
@@ -200,7 +268,7 @@ impl Ledgers {
                 attempt,
                 result,
                 reason,
-            } => self.broadcast(*id, *attempt, *result, reason.clone())?,
+            } => self.broadcast(*id, *attempt, *result, reason.clone(), at)?,
             CustodyEvent::WithdrawalReopened {
                 id,
                 attempt,
@@ -269,6 +337,12 @@ impl Ledgers {
     pub(crate) fn fill_from(&mut self, history: Self) -> Result<(), String> {
         let ours = self.history_parts()?;
         let theirs = history.history_parts()?;
+        if ours.len() != theirs.len() {
+            return Err(
+                "its custody history holds a different number of parts than the journal's"
+                    .to_owned(),
+            );
+        }
         for ((name, mine), (_, journal)) in ours.iter().zip(&theirs) {
             if mine != journal {
                 return Err(format!(
@@ -313,7 +387,7 @@ impl Ledgers {
         let (addresses, houses) = self.addresses_value();
         let (withdrawals, client_ids) = self.withdrawals_value()?;
         let (cursors, nonces, reconciled, _) = self.reconciliation_value();
-        Ok(vec![
+        let mut parts = vec![
             ("addresses", addresses),
             ("house addresses", houses),
             ("dispositions", self.dispositions_value()?),
@@ -322,6 +396,16 @@ impl Ledgers {
             ("cursors", cursors),
             ("nonces", nonces),
             ("reconciliations", reconciled),
-        ])
+        ];
+        if self.is_mainnet() {
+            parts.push(("owner wallets", self.owner_wallets_value()?));
+            parts.push(("enrolled seats", self.enrolled_value()));
+            parts.push(("rail flags", self.rail_flags_value()));
+            parts.push(("house records", self.house_records_value()));
+            parts.push(("authorizations", self.authorizations_value()?));
+            parts.push(("highest fence", self.highest_fence_value()));
+            parts.push(("launch hash", self.launch_hash_value()?));
+        }
+        Ok(parts)
     }
 }

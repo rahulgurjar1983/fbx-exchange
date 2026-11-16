@@ -15,9 +15,10 @@ use fbx_io::{JournalDb, SegmentStore, install};
 use fbx_journal::{
     AdjustReason, Asset, AssetLimits, AttemptKind, Block, Body, BroadcastResult, Chain, Checkpoint,
     Custody, CustodyBalance, CustodyEvent, Feed, FinalOut, Generation, Identity, Ledger, Limits,
-    MarketLimits, Opening, OperatorKey, OperatorSignature, PerAsset, Position, ProofAttempt,
-    QuarantineReason, Rail, RailHeight, Record, RecordFormat, SealedState, SegmentKey, SkipReason,
-    Spender, SuspenseReason, UtcMicros, ledger_id, walk,
+    MarketLimits, Opening, OperatorKey, OperatorSignature, PerAsset, PilotEvent, PilotKind,
+    PilotSignature, Position, ProofAttempt, QuarantineReason, Rail, RailHeight, Record,
+    RecordFormat, SealedState, SegmentKey, SkipReason, Spender, SuspenseReason, UtcMicros,
+    ledger_id, walk,
 };
 use fbx_server::{
     AddressAsk, AttemptView, ChainReading, Cut, Disposed, KeyView, Landing, Markets, Request,
@@ -2981,6 +2982,63 @@ fn operator_key(key: &SigningKey) -> OperatorKey {
     OperatorKey::from_bytes(key.verifying_key().to_bytes())
 }
 
+fn signature_hex(signature: [u8; 64]) -> String {
+    use std::fmt::Write;
+    signature.iter().fold(String::new(), |mut out, byte| {
+        write!(&mut out, "{byte:02x}").expect("hex");
+        out
+    })
+}
+
+/// The flag record's event, signed by the operators over the mainnet message bound to `launch`
+/// and `generation`; a service pause and a funding stop carry no signature.
+fn flag_event(
+    kind: PilotKind,
+    launch: fbx_journal::RecordHash,
+    generation: Generation,
+) -> CustodyEvent {
+    let unsigned = CustodyEvent::Pilot(Box::new(PilotEvent::Kind(kind.clone())));
+    let operators = match &kind {
+        PilotKind::RailResumed { .. } | PilotKind::RailClosing { .. } => {
+            let message = unsigned
+                .mainnet_signed_message(launch, generation)
+                .expect("a signed mainnet kind");
+            let mut signatures: Vec<PilotSignature> = operators()
+                .iter()
+                .map(|key| PilotSignature {
+                    operator: operator_key(key).to_string(),
+                    signature: signature_hex(key.sign(&message).to_bytes()),
+                })
+                .collect();
+            signatures.sort_by(|a, b| a.operator.cmp(&b.operator));
+            signatures
+        }
+        _ => Vec::new(),
+    };
+    let pilot = match kind {
+        PilotKind::RailPaused {
+            cause, nonce, rail, ..
+        } => PilotKind::RailPaused {
+            cause,
+            nonce,
+            operators,
+            rail,
+        },
+        PilotKind::RailResumed { nonce, rail, .. } => PilotKind::RailResumed {
+            nonce,
+            operators,
+            rail,
+        },
+        PilotKind::RailClosing { nonce, rail, .. } => PilotKind::RailClosing {
+            nonce,
+            operators,
+            rail,
+        },
+        other => other,
+    };
+    CustodyEvent::Pilot(Box::new(PilotEvent::Kind(pilot)))
+}
+
 fn signed_custody(rails: Vec<Rail>) -> Custody {
     let [a, b] = operators();
     Custody::new(rails, [operator_key(&a), operator_key(&b)]).expect("custody terms")
@@ -4404,6 +4462,36 @@ fn limits_signed_by(keys: &[SigningKey; 2], limits: &Limits, nonce: u128) -> Cus
         operators: [blank; 2],
     }
     .signed_message()
+    .expect("a limits_changed");
+    let mut signatures = keys.each_ref().map(|k| OperatorSignature {
+        operator: operator_key(k),
+        signature: k.sign(&message).to_bytes(),
+    });
+    signatures.sort_by_key(|s| s.operator);
+    CustodyEvent::LimitsChanged {
+        limits: Box::new(*limits),
+        nonce,
+        operators: signatures,
+    }
+}
+
+fn mainnet_limits_signed_by(
+    keys: &[SigningKey; 2],
+    limits: &Limits,
+    nonce: u128,
+    launch: fbx_journal::RecordHash,
+    generation: Generation,
+) -> CustodyEvent {
+    let blank = OperatorSignature {
+        operator: OperatorKey::from_bytes([0; 32]),
+        signature: [0; 64],
+    };
+    let message = CustodyEvent::LimitsChanged {
+        limits: Box::new(*limits),
+        nonce,
+        operators: [blank; 2],
+    }
+    .mainnet_signed_message(launch, generation)
     .expect("a limits_changed");
     let mut signatures = keys.each_ref().map(|k| OperatorSignature {
         operator: operator_key(k),
@@ -9513,6 +9601,431 @@ async fn a_writer_restored_from_encoding_4_answers_as_a_writer_replayed_from_the
     assert_eq!(from_snapshot.len(), from_launch.len());
 }
 
+/// The mainnet journal's 70 records, as the fixture holds them.
+fn mainnet_journal() -> Vec<Record> {
+    let doc: serde_json::Value = serde_json::from_str(include_str!(
+        "../../fbx-journal/tests/record_lines_mainnet.json"
+    ))
+    .expect("the mainnet fixture");
+    doc["journals"][0]["lines"]
+        .as_array()
+        .expect("lines")
+        .iter()
+        .map(|line| Record::parse_line(line["line"].as_str().expect("line")).expect("a record"))
+        .collect()
+}
+
+/// The mainnet journal's public reads: each rail's watch and live withdrawals, and whether each
+/// owner wallet the journal names is active at `now`.
+fn mainnet_reads(writer: &Writer, records: &[Record], now: u64) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut wallets = std::collections::BTreeSet::new();
+    for record in records {
+        if let Body::Custody(CustodyEvent::Pilot(pilot)) = &record.body
+            && let fbx_journal::PilotEvent::Kind(
+                fbx_journal::PilotKind::OwnerWalletAdded { rail, address, .. }
+                | fbx_journal::PilotKind::OwnerWalletRemoved { rail, address, .. }
+                | fbx_journal::PilotKind::OwnerWalletConfirmed { rail, address, .. },
+            ) = pilot.as_ref()
+        {
+            wallets.insert((rail.clone(), address.clone()));
+        }
+    }
+    for rail in ["BTC/bitcoin", "ETH/ethereum", "USDT/ethereum"] {
+        out.push(format!("{rail} watch: {:?}", writer.watch(rail)));
+        out.push(format!(
+            "{rail} withdrawals: {:?}",
+            writer.withdrawals(rail)
+        ));
+    }
+    for (rail, address) in wallets {
+        out.push(format!(
+            "{rail} {address} at {now}: {}",
+            writer.owner_wallet_active(&rail, &address, UtcMicros::new(now))
+        ));
+    }
+    out
+}
+
+#[tokio::test]
+async fn a_writer_restored_from_a_mainnet_snapshot_answers_as_one_replayed_from_the_launch() {
+    const MAINNET_NOW: u64 = 1_795_300_000_000_000;
+    let records = mainnet_journal();
+    let launch = &records[0];
+    let now = UtcMicros::new(MAINNET_NOW);
+    let w = world().await;
+    let mut db = JournalDb::connect(&w.writer_url, "fixture", LEASE)
+        .await
+        .expect("the lease is free");
+    db.append(&records).await.expect("the mainnet journal");
+    drop(db);
+    tokio::time::sleep(PAST_LEASE).await;
+    let db = JournalDb::connect(&w.writer_url, "replay", LEASE)
+        .await
+        .expect("the lease is free");
+    let mut replayed = Writer::start_from_launch(
+        db,
+        w.store.clone(),
+        launch.position.generation(),
+        now,
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("a replay from the launch");
+    let from_launch = mainnet_reads(&replayed, &records, MAINNET_NOW);
+    let count = replayed.records().await.expect("records").len();
+    let covers = replayed
+        .snapshot(now)
+        .await
+        .expect("a mainnet encoding-4 snapshot");
+    drop(replayed);
+    tokio::time::sleep(PAST_LEASE).await;
+    let restored = w
+        .start_format_2_with("b", signed_custody(deposit_rails()))
+        .await
+        .expect("a restore from the mainnet snapshot");
+    assert_eq!(
+        restored.restored_from(),
+        Some(covers),
+        "it used the mainnet encoding-4 snapshot"
+    );
+    assert!(
+        restored.passed_over().is_empty(),
+        "{:?}",
+        restored.passed_over()
+    );
+    assert_eq!(
+        restored.records().await.expect("records").len(),
+        count.checked_add(1).expect("a count"),
+        "the snapshot is the only record written"
+    );
+    let from_snapshot = mainnet_reads(&restored, &records, MAINNET_NOW);
+    assert_eq!(
+        from_snapshot, from_launch,
+        "the restored writer answers as the replayed one"
+    );
+}
+
+fn unhex(text: &str) -> Vec<u8> {
+    text.trim()
+        .as_bytes()
+        .chunks(2)
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).expect("hex"), 16).expect("hex"))
+        .collect()
+}
+
+fn other_launch_hash(v: &mut ciborium::Value) {
+    let hash = field(field(v, "pilot"), "launch_hash");
+    let ciborium::Value::Bytes(bytes) = hash else {
+        panic!("launch hash")
+    };
+    bytes[0] ^= 1;
+}
+
+#[tokio::test]
+async fn a_restore_refuses_a_mainnet_object_the_journal_does_not_give() {
+    let records = mainnet_journal();
+    let bytes = unhex(
+        include_str!("../../../check/snapshot_encoding_4_mainnet.hex")
+            .lines()
+            .next()
+            .expect("the mainnet snapshot line"),
+    );
+
+    let w = world().await;
+    let mut db = JournalDb::connect(&w.writer_url, "fixture", LEASE)
+        .await
+        .expect("the lease is free");
+    db.append(&records[..48])
+        .await
+        .expect("the mainnet journal to the cut");
+    drop(db);
+    tokio::time::sleep(PAST_LEASE).await;
+    let covers = w.forge_snapshot_4(&bytes).await;
+    tokio::time::sleep(PAST_LEASE).await;
+    let restored = w
+        .start_format_2_with("b", signed_custody(deposit_rails()))
+        .await
+        .expect("the published object is the journal's");
+    assert_eq!(
+        restored.restored_from(),
+        Some(covers),
+        "the published object is taken"
+    );
+    assert!(
+        restored.passed_over().is_empty(),
+        "{:?}",
+        restored.passed_over()
+    );
+    drop(restored);
+
+    let w = world().await;
+    let mut db = JournalDb::connect(&w.writer_url, "fixture", LEASE)
+        .await
+        .expect("the lease is free");
+    db.append(&records[..48])
+        .await
+        .expect("the mainnet journal to the cut");
+    drop(db);
+    tokio::time::sleep(PAST_LEASE).await;
+    let mut object = cbor(&bytes);
+    other_launch_hash(&mut object);
+    w.forge_snapshot_4(&cbor_bytes(&object)).await;
+    tokio::time::sleep(PAST_LEASE).await;
+    let Err(e) = w
+        .start_format_2_with("b", signed_custody(deposit_rails()))
+        .await
+    else {
+        panic!("a journal naming a mainnet object with another launch hash starts")
+    };
+    assert!(e.is_replay(), "{e}");
+    assert!(e.to_string().contains("launch hash"), "{e}");
+}
+
+const LACKING_RAIL: &str = "BTC/bitcoin-testnet4";
+
+fn lacking_rail_flags() -> Vec<(&'static str, PilotKind)> {
+    vec![
+        (
+            "rail_paused",
+            PilotKind::RailPaused {
+                cause: "node".to_owned(),
+                nonce: "00000000000000000000000000000001".to_owned(),
+                operators: Vec::new(),
+                rail: LACKING_RAIL.to_owned(),
+            },
+        ),
+        (
+            "rail_resumed",
+            PilotKind::RailResumed {
+                nonce: "00000000000000000000000000000002".to_owned(),
+                operators: Vec::new(),
+                rail: LACKING_RAIL.to_owned(),
+            },
+        ),
+        (
+            "rail_closing",
+            PilotKind::RailClosing {
+                nonce: "00000000000000000000000000000003".to_owned(),
+                operators: Vec::new(),
+                rail: LACKING_RAIL.to_owned(),
+            },
+        ),
+        (
+            "funding_stop",
+            PilotKind::FundingStop {
+                on: true,
+                rail: LACKING_RAIL.to_owned(),
+            },
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn a_pilot_flag_on_a_rail_the_journal_lacks_is_refused() {
+    let records = mainnet_journal();
+    let Body::Launch {
+        custody: Some(terms),
+        ..
+    } = &records[0].body
+    else {
+        panic!("launch")
+    };
+    let generation = records[0].position.generation();
+    let w = world().await;
+    let db = JournalDb::connect(&w.writer_url, "pilot", LEASE)
+        .await
+        .expect("the lease is free");
+    let mut writer = Writer::start_format_2(
+        db,
+        w.store.clone(),
+        generation,
+        records[0].time,
+        TEST_CLOCK_ERROR_NS,
+        terms.clone(),
+    )
+    .await
+    .expect("launch");
+    let launch = writer.records().await.expect("records")[0]
+        .hash()
+        .expect("hash");
+    let now = UtcMicros::new(records[0].time.get().checked_add(1_000_000).expect("now"));
+    for (label, kind) in lacking_rail_flags() {
+        let before = writer.head();
+        let error = writer
+            .pilot_inventory(flag_event(kind, launch, generation), now)
+            .await
+            .expect_err(label);
+        assert!(
+            error.is_refused()
+                && error
+                    .to_string()
+                    .contains("BTC/bitcoin-testnet4 is not one of the journal's rails"),
+            "{label}: {error}"
+        );
+        assert_eq!(writer.head(), before, "{label}: the head does not move");
+    }
+}
+
+#[tokio::test]
+async fn replay_refuses_a_pilot_flag_on_a_rail_the_journal_lacks() {
+    let records = mainnet_journal();
+    let generation = records[0].position.generation();
+    let launch = records[0].hash().expect("hash");
+    for (label, kind) in lacking_rail_flags() {
+        let w = world().await;
+        let mut db = JournalDb::connect(&w.writer_url, "fixture", LEASE)
+            .await
+            .expect("the lease is free");
+        db.append(&records[..2])
+            .await
+            .expect("the launch and its listing");
+        let tail = db.tail().await.expect("tail").expect("a tail");
+        let mut chain = Chain::resume(tail, RecordFormat::Two);
+        let forged = chain
+            .append(
+                UtcMicros::new(records[0].time.get().checked_add(1_000_000).expect("now")),
+                None,
+                Body::Custody(flag_event(kind, launch, generation)),
+            )
+            .expect("a forged flag record");
+        db.append(&[forged]).await.expect("the forged record");
+        drop(db);
+        tokio::time::sleep(PAST_LEASE).await;
+        let db = JournalDb::connect(&w.writer_url, "replay", LEASE)
+            .await
+            .expect("the lease is free");
+        let refused = Writer::start_from_launch(
+            db,
+            w.store.clone(),
+            generation,
+            UtcMicros::new(records[0].time.get().checked_add(2_000_000).expect("now")),
+            TEST_CLOCK_ERROR_NS,
+        )
+        .await
+        .expect_err(label);
+        assert!(
+            refused.is_replay()
+                && refused
+                    .to_string()
+                    .contains("BTC/bitcoin-testnet4 is not one of the journal's rails"),
+            "{label}: {refused}"
+        );
+    }
+}
+
+fn assert_plain_quarantine(record: &Record) {
+    let value: serde_json::Value =
+        serde_json::from_str(&record.to_line().expect("line")).expect("json");
+    assert_eq!(value["kind"], "deposit_quarantined");
+    assert_eq!(value["body"]["reason"], "over_ceiling");
+    assert_eq!(value["body"]["asset"], "BTC");
+    assert!(
+        value["body"].get("origin").is_none(),
+        "a quarantine carries no origin: {value}"
+    );
+    assert_eq!(value["account"], serde_json::Value::Null);
+}
+
+#[tokio::test]
+async fn an_over_ceiling_arrival_after_a_lowered_ceiling_is_a_plain_quarantine() {
+    let records = mainnet_journal();
+    let Body::Launch {
+        custody: Some(terms),
+        ..
+    } = &records[0].body
+    else {
+        panic!("launch")
+    };
+    let generation = records[0].position.generation();
+    let w = world().await;
+    let db = JournalDb::connect(&w.writer_url, "pilot", LEASE)
+        .await
+        .expect("the lease is free");
+    let mut writer = Writer::start_format_2(
+        db,
+        w.store.clone(),
+        generation,
+        records[0].time,
+        TEST_CLOCK_ERROR_NS,
+        terms.clone(),
+    )
+    .await
+    .expect("launch");
+    let launch = writer.records().await.expect("records")[0]
+        .hash()
+        .expect("hash");
+    let now = UtcMicros::new(records[0].time.get().checked_add(1_000_000).expect("now"));
+    let fixture = *terms.limits();
+    let lowered = fixture.with(
+        Asset::Btc,
+        AssetLimits {
+            ceiling: 20_000,
+            day: Some(20_000),
+            ..fixture.get(Asset::Btc)
+        },
+    );
+    writer
+        .change_limits(
+            mainnet_limits_signed_by(&operators(), &lowered, 4, launch, generation),
+            now,
+        )
+        .await
+        .expect("a lowered BTC ceiling");
+    let identity = transfer(
+        "bc1qgrpwwpudufy6ed46ysxcgcy6njtc4jukq3s3ca",
+        25_000,
+        1,
+        None,
+        "bitcoin",
+    );
+    let event = CustodyEvent::Pilot(Box::new(PilotEvent::Deposit {
+        base: Box::new(CustodyEvent::DepositCredited {
+            rail: "BTC/bitcoin".to_owned(),
+            block: block(210),
+            identity,
+            occurrence: 1,
+        }),
+        origin: vec![Some("bc1qjs22qaxflnc3p46jayf92vp7ejtr4mr0yyxme".to_owned())],
+    }));
+    let before = writer.records().await.expect("records").len();
+    let at = writer
+        .pilot_inventory(event, now)
+        .await
+        .expect("an over-ceiling arrival is quarantined, not refused");
+    let written = writer.records().await.expect("records");
+    assert_eq!(
+        written.len(),
+        before.checked_add(1).expect("a count"),
+        "the quarantine and no balance"
+    );
+    let last = written.last().expect("a record");
+    assert_eq!(at, last.position);
+    assert_plain_quarantine(last);
+    let count = written.len();
+    drop(writer);
+    tokio::time::sleep(PAST_LEASE).await;
+    let db = JournalDb::connect(&w.writer_url, "replay", LEASE)
+        .await
+        .expect("the lease is free");
+    let replayed = Writer::start_from_launch(
+        db,
+        w.store.clone(),
+        generation,
+        UtcMicros::new(now.get().checked_add(1_000_000).expect("now")),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("the mainnet journal replays");
+    let again = replayed.records().await.expect("records");
+    assert_eq!(
+        again.len(),
+        count,
+        "replay writes nothing and loses nothing"
+    );
+    assert_eq!(again.last().expect("a record"), last);
+}
+
 impl World {
     /// Puts `bytes` as a snapshot object at the head of a format-2 journal and appends a
     /// `snapshot` record naming them in encoding 4.
@@ -12726,4 +13239,101 @@ async fn keys_survive_an_encoding_4_restore() {
             .expect_err("revoked")
             .is_refused()
     );
+}
+
+#[tokio::test]
+async fn pilot_inventory_writes_and_survives_restart_by_replay() {
+    let doc: serde_json::Value = serde_json::from_str(include_str!(
+        "../../fbx-journal/tests/record_lines_mainnet.json"
+    ))
+    .expect("fixture");
+    let records: Vec<Record> = doc["journals"][0]["lines"]
+        .as_array()
+        .expect("lines")
+        .iter()
+        .take(14)
+        .map(|line| Record::parse_line(line["line"].as_str().expect("line")).expect("record"))
+        .collect();
+    let launch = &records[0];
+    let Body::Launch {
+        custody: Some(terms),
+        ..
+    } = &launch.body
+    else {
+        panic!("launch")
+    };
+    let w = world().await;
+    let db = JournalDb::connect(&w.writer_url, "pilot", LEASE)
+        .await
+        .expect("lease");
+    let mut writer = Writer::start_format_2(
+        db,
+        w.store.clone(),
+        launch.position.generation(),
+        launch.time,
+        TEST_CLOCK_ERROR_NS,
+        terms.clone(),
+    )
+    .await
+    .expect("launch");
+    for record in records.iter().skip(2) {
+        match &record.body {
+            Body::AccountOpened => {
+                writer
+                    .handle(
+                        Request::OpenAccount(record.account.expect("account")),
+                        record.time,
+                        None,
+                    )
+                    .await
+                    .expect("open");
+            }
+            Body::Custody(event @ CustodyEvent::Pilot(_)) => {
+                writer
+                    .pilot_inventory(event.clone(), record.time)
+                    .await
+                    .expect("inventory");
+            }
+            Body::Custody(event @ CustodyEvent::LimitsChanged { .. }) => {
+                writer
+                    .change_limits(event.clone(), record.time)
+                    .await
+                    .expect("limits");
+            }
+            _ => panic!("unexpected fixture record"),
+        }
+    }
+    assert_eq!(writer.head().seq(), 14);
+    let Body::Custody(CustodyEvent::Pilot(pilot)) = &records[10].body else {
+        panic!("wallet")
+    };
+    let fbx_journal::PilotEvent::Kind(fbx_journal::PilotKind::OwnerWalletAdded {
+        rail,
+        address,
+        active_at,
+        ..
+    }) = pilot.as_ref()
+    else {
+        panic!("wallet")
+    };
+    let deadline = UtcMicros::parse(active_at).expect("deadline");
+    let before = UtcMicros::new(deadline.get().checked_sub(1).expect("before"));
+    assert!(!writer.owner_wallet_active(rail, address, before));
+    assert!(writer.owner_wallet_active(rail, address, deadline));
+    drop(writer);
+    tokio::time::sleep(PAST_LEASE).await;
+    let db = JournalDb::connect(&w.writer_url, "replay", LEASE)
+        .await
+        .expect("lease");
+    let writer = Writer::start_from_launch(
+        db,
+        w.store.clone(),
+        launch.position.generation(),
+        deadline,
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("replay");
+    assert!(!writer.owner_wallet_active(rail, address, before));
+    assert!(writer.owner_wallet_active(rail, address, deadline));
 }

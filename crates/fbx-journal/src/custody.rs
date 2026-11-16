@@ -9,15 +9,23 @@ use crate::hash::parse_hex32;
 use crate::kinds::{Asset, asset_id};
 use crate::record::hex;
 
-/// The rail ids record format 2 allows (section 2): the certification testnets and their CI
-/// stand-ins, sorted.
-pub const FORMAT_2_RAILS: [&str; 10] = [
+/// Mainnet rails allowed by the pilot.
+pub const MAINNET_RAILS: [&str; 3] = ["BTC/bitcoin", "ETH/ethereum", "USDT/ethereum"];
+
+/// The pinned Ethereum mainnet Tether contract.
+pub const TETHER_CONTRACT: &str = "0xdac17f958d2ee523a2206206994597c13d831ec7";
+
+/// The rail ids record format 2 allows, sorted.
+pub const FORMAT_2_RAILS: [&str; 13] = [
+    "BTC/bitcoin",
     "BTC/bitcoin-regtest",
     "BTC/bitcoin-testnet4",
+    "ETH/ethereum",
     "ETH/ethereum-anvil",
     "ETH/ethereum-sepolia",
     "TRX/tron-nile",
     "TRX/tron-tre",
+    "USDT/ethereum",
     "USDT/ethereum-anvil",
     "USDT/ethereum-sepolia",
     "USDT/tron-nile",
@@ -423,6 +431,17 @@ impl Custody {
                 rails.len(),
             ));
         }
+        let mainnet = rails.iter().any(|r| MAINNET_RAILS.contains(&r.id.as_str()));
+        if mainnet
+            && rails
+                .iter()
+                .any(|r| !MAINNET_RAILS.contains(&r.id.as_str()))
+        {
+            return Err(JournalError::new(
+                "mainnet and test rails cannot be mixed",
+                rails.len(),
+            ));
+        }
         let mut tokens: Vec<(&str, &str)> = Vec::new();
         for rail in &rails {
             if !FORMAT_2_RAILS.contains(&rail.id.as_str()) {
@@ -439,6 +458,12 @@ impl Custody {
             if rail.minimum != minimum {
                 return Err(JournalError::new(
                     "a rail's minimum is not its asset's",
+                    &rail.id,
+                ));
+            }
+            if rail.id == "USDT/ethereum" && rail.token.as_deref() != Some(TETHER_CONTRACT) {
+                return Err(JournalError::new(
+                    "USDT/ethereum requires Tether's pinned contract",
                     &rail.id,
                 ));
             }
@@ -577,6 +602,28 @@ pub(crate) struct RailWire {
     minimum: String,
     rail: String,
     token: Option<String>,
+}
+
+/// Whether an address has the canonical grammar for a mainnet rail.
+#[must_use]
+pub fn canonical_address(rail: &str, address: &str) -> bool {
+    if rail.split_once('/').map_or("", |(_, network)| network) == "bitcoin" {
+        return bech32::segwit::decode(address).is_ok_and(|(hrp, version, program)| {
+            hrp == bech32::hrp::BC
+                && ((version == bech32::segwit::VERSION_0 && program.len() == 20)
+                    || (version == bech32::segwit::VERSION_1 && program.len() == 32))
+                && bech32::segwit::encode(hrp, version, &program)
+                    .is_ok_and(|encoded| encoded == address)
+        });
+    }
+    address.len() == 42
+        && address.starts_with("0x")
+        && address
+            .bytes()
+            .skip(2)
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        && address != "0x0000000000000000000000000000000000000000"
+        && address != TETHER_CONTRACT
 }
 
 pub(crate) fn is_address(s: &str) -> bool {

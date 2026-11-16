@@ -1,0 +1,521 @@
+use super::{
+    AccountId, CustodyEvent, JournalError, Map, OperatorKey, OperatorSignature, Value, address,
+    addressed, amount_126, attempt_money, block, check_address, check_from_1, check_rail,
+    check_signers, check_text, disposition, field, fields, from_1, hex, hex_bytes, json, ledger_of,
+    list, parse_hex32, parse_hex128, parse_time, rising, signers, text,
+};
+use serde::{Deserialize, Serialize};
+
+/// A typed mainnet pilot value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PilotSignature {
+    /// The operator.
+    pub operator: String,
+    /// The signature.
+    pub signature: String,
+}
+
+/// A typed mainnet pilot value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PilotBlock {
+    /// The hash.
+    pub hash: String,
+    /// The height.
+    pub height: u64,
+}
+
+/// A typed mainnet pilot value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Outpoint {
+    /// The txid.
+    pub txid: String,
+    /// The vout.
+    pub vout: u32,
+}
+
+/// Bitcoin outpoints or an Ethereum nonce in an authorization.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum InputsOrNonce {
+    /// A nonempty set of Bitcoin outpoints.
+    Outpoints(Vec<Outpoint>),
+    /// An Ethereum account nonce.
+    Nonce(u64),
+}
+
+/// A mainnet pilot record body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    content = "body",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum PilotKind {
+    /// A `PilotAccountEnrolled` record.
+    PilotAccountEnrolled {
+        /// The account.
+        account: String,
+        /// The nonce.
+        nonce: String,
+        /// The operators.
+        operators: Vec<PilotSignature>,
+        /// The seat.
+        seat: String,
+    },
+    /// A `OwnerWalletAdded` record.
+    OwnerWalletAdded {
+        /// The active at.
+        active_at: String,
+        /// The address.
+        address: String,
+        /// The evidence.
+        evidence: String,
+        /// The nonce.
+        nonce: String,
+        /// The operators.
+        operators: Vec<PilotSignature>,
+        /// The rail.
+        rail: String,
+    },
+    /// A `OwnerWalletRemoved` record.
+    OwnerWalletRemoved {
+        /// The address.
+        address: String,
+        /// The nonce.
+        nonce: String,
+        /// The operators.
+        operators: Vec<PilotSignature>,
+        /// The rail.
+        rail: String,
+    },
+    /// A `OwnerWalletConfirmed` record.
+    OwnerWalletConfirmed {
+        /// The address.
+        address: String,
+        /// The nonce.
+        nonce: String,
+        /// The operators.
+        operators: Vec<PilotSignature>,
+        /// The rail.
+        rail: String,
+        /// The recovery.
+        recovery: String,
+    },
+    /// A `AttemptAuthorized` record.
+    AttemptAuthorized {
+        /// The amount.
+        amount: String,
+        /// The attempt.
+        attempt: u64,
+        /// The destination.
+        destination: String,
+        /// The fence.
+        fence: u64,
+        /// The id.
+        id: u64,
+        /// The inputs or nonce.
+        inputs_or_nonce: InputsOrNonce,
+        /// The kind.
+        kind: String,
+    },
+    /// A `AttemptResolved` record.
+    AttemptResolved {
+        /// The attempt.
+        attempt: u64,
+        /// The block.
+        block: PilotBlock,
+        /// The evidence.
+        evidence: String,
+        /// The id.
+        id: u64,
+        /// The nonce.
+        nonce: String,
+        /// The occurrence.
+        occurrence: u64,
+        /// The operators.
+        operators: Vec<PilotSignature>,
+        /// The outcome.
+        outcome: String,
+    },
+    /// A `RailPaused` record.
+    RailPaused {
+        /// The cause.
+        cause: String,
+        /// The nonce.
+        nonce: String,
+        /// The operators.
+        operators: Vec<PilotSignature>,
+        /// The rail.
+        rail: String,
+    },
+    /// A `RailResumed` record.
+    RailResumed {
+        /// The nonce.
+        nonce: String,
+        /// The operators.
+        operators: Vec<PilotSignature>,
+        /// The rail.
+        rail: String,
+    },
+    /// A `RailClosing` record.
+    RailClosing {
+        /// The nonce.
+        nonce: String,
+        /// The operators.
+        operators: Vec<PilotSignature>,
+        /// The rail.
+        rail: String,
+    },
+    /// A `FundingStop` record.
+    FundingStop {
+        /// The on.
+        on: bool,
+        /// The rail.
+        rail: String,
+    },
+}
+
+/// A format-2 mainnet pilot body or a mainnet amendment of an existing body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PilotEvent {
+    /// One of the ten new kinds.
+    Kind(PilotKind),
+    /// A mainnet deposit disposition with its origin.
+    Deposit {
+        /// The existing disposition body.
+        base: Box<CustodyEvent>,
+        /// The ordered origin addresses and optional null input.
+        origin: Vec<Option<String>>,
+    },
+    /// A preparation with its lease fence.
+    Prepared {
+        /// The existing preparation body.
+        base: Box<CustodyEvent>,
+        /// The positive fence value.
+        fence: u64,
+    },
+    /// A house address signed by both operators.
+    HouseAddress {
+        /// The existing house address body.
+        base: Box<CustodyEvent>,
+        /// The signature nonce.
+        nonce: u128,
+        /// The two operator signatures.
+        operators: [OperatorSignature; 2],
+    },
+}
+
+const KINDS: &[&str] = &[
+    "pilot_account_enrolled",
+    "owner_wallet_added",
+    "owner_wallet_removed",
+    "owner_wallet_confirmed",
+    "attempt_authorized",
+    "attempt_resolved",
+    "rail_paused",
+    "rail_resumed",
+    "rail_closing",
+    "funding_stop",
+];
+
+impl PilotEvent {
+    pub(super) fn parse(kind: &str, value: &Value) -> Option<Result<Self, JournalError>> {
+        if KINDS.contains(&kind) {
+            return Some(Self::new_kind(kind, value));
+        }
+        let amended = match kind {
+            "deposit_credited" | "deposit_suspense" => value.get("origin").is_some(),
+            "withdrawal_prepared" => value.get("fence").is_some(),
+            "house_address" => value.get("nonce").is_some() || value.get("operators").is_some(),
+            _ => false,
+        };
+        amended.then(|| Self::amendment(kind, value))
+    }
+
+    fn new_kind(kind: &str, value: &Value) -> Result<Self, JournalError> {
+        let wire = json!({"kind": kind, "body": value});
+        let event: PilotKind =
+            serde_json::from_value(wire).map_err(|e| JournalError::new("invalid pilot body", e))?;
+        let f = value
+            .as_object()
+            .ok_or_else(|| JournalError::new("not a pilot body", kind))?;
+        if let Some(rail) = f.get("rail") {
+            check_rail(
+                rail.as_str()
+                    .ok_or_else(|| JournalError::new("invalid rail", kind))?,
+            )?;
+        }
+        for name in ["address", "destination"] {
+            if f.contains_key(name) {
+                address(f, name)?;
+            }
+        }
+        if f.contains_key("nonce") {
+            parse_hex128(text(f, "nonce")?)?;
+        }
+        if f.contains_key("recovery") {
+            parse_hex128(text(f, "recovery")?)?;
+        }
+        if f.contains_key("evidence") {
+            check_text(text(f, "evidence")?)?;
+        }
+        if f.contains_key("active_at") {
+            parse_time(text(f, "active_at")?)?;
+        }
+        for name in ["id", "attempt", "fence", "occurrence"] {
+            if f.contains_key(name) {
+                from_1(f, name)?;
+            }
+        }
+        if f.contains_key("amount") {
+            amount_126(f, "amount")?;
+        }
+        if f.contains_key("block") {
+            block(field(f, "block")?)?;
+        }
+        if f.contains_key("operators") {
+            if kind == "rail_paused" {
+                let signatures = list(f, "operators")?;
+                if signatures.len() > 1 {
+                    return Err(JournalError::new(
+                        "too many pause signatures",
+                        signatures.len(),
+                    ));
+                }
+                for signature in signatures {
+                    let signature = fields(signature, &["operator", "signature"])?;
+                    text(signature, "operator")?.parse::<OperatorKey>()?;
+                    hex_bytes::<64>(text(signature, "signature")?)?;
+                }
+            } else {
+                let signatures = signers(f)?;
+                check_signers(&signatures)?;
+            }
+        }
+        Self::check_specific(&event)?;
+        Ok(Self::Kind(event))
+    }
+
+    fn check_specific(event: &PilotKind) -> Result<(), JournalError> {
+        match event {
+            PilotKind::PilotAccountEnrolled { account, seat, .. } => {
+                let account = AccountId::new(parse_hex128(account)?);
+                if ledger_of(account).is_some()
+                    || !["auditor", "maker", "retail-1", "retail-2"].contains(&seat.as_str())
+                {
+                    return Err(JournalError::new("invalid pilot seat or account", seat));
+                }
+            }
+            PilotKind::AttemptAuthorized {
+                inputs_or_nonce,
+                kind,
+                ..
+            } => {
+                if !["send", "bump", "cancel"].contains(&kind.as_str()) {
+                    return Err(JournalError::new("invalid attempt kind", kind));
+                }
+                match inputs_or_nonce {
+                    InputsOrNonce::Nonce(n) if *n > crate::record::MAX_JSON_INT => {
+                        return Err(JournalError::new("nonce too large", n));
+                    }
+                    InputsOrNonce::Outpoints(points) => {
+                        if points.is_empty() || !rising(points.iter().map(|p| (&p.txid, p.vout))) {
+                            return Err(JournalError::new(
+                                "outpoints not sorted and unique",
+                                points.len(),
+                            ));
+                        }
+                        for point in points {
+                            parse_hex32(&point.txid)?;
+                        }
+                    }
+                    InputsOrNonce::Nonce(_) => {}
+                }
+            }
+            PilotKind::AttemptResolved { outcome, .. }
+                if !["paid", "not_paid"].contains(&outcome.as_str()) =>
+            {
+                return Err(JournalError::new("invalid resolution outcome", outcome));
+            }
+            PilotKind::RailPaused { cause, .. }
+                if ![
+                    "node",
+                    "operator",
+                    "provider",
+                    "uncertain_send",
+                    "usdt_check",
+                ]
+                .contains(&cause.as_str()) =>
+            {
+                return Err(JournalError::new("invalid pause cause", cause));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn amendment(kind: &str, value: &Value) -> Result<Self, JournalError> {
+        let mut raw = value
+            .as_object()
+            .cloned()
+            .ok_or_else(|| JournalError::new("not an amended body", kind))?;
+        let event = match kind {
+            "deposit_credited" | "deposit_suspense" => {
+                let origin: Vec<Option<String>> = serde_json::from_value(
+                    raw.remove("origin")
+                        .ok_or_else(|| JournalError::new("missing origin", kind))?,
+                )
+                .map_err(|e| JournalError::new("invalid origin", e))?;
+                if origin.is_empty() || origin.iter().skip(1).any(Option::is_none) {
+                    return Err(JournalError::new("invalid origin", kind));
+                }
+                let addresses = origin.iter().flatten().collect::<Vec<_>>();
+                if !rising(addresses.iter()) {
+                    return Err(JournalError::new("origin not sorted and unique", kind));
+                }
+                for address in addresses {
+                    check_address(address)?;
+                }
+                let base = disposition(kind, &Value::Object(raw))?;
+                Self::Deposit {
+                    base: Box::new(base),
+                    origin,
+                }
+            }
+            "withdrawal_prepared" => {
+                let fence = raw
+                    .remove("fence")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| JournalError::new("invalid fence", kind))?;
+                check_from_1("fence", fence)?;
+                let base = attempt_money(kind, &Value::Object(raw))?;
+                Self::Prepared {
+                    base: Box::new(base),
+                    fence,
+                }
+            }
+            _ => {
+                let nonce = raw
+                    .remove("nonce")
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .ok_or_else(|| JournalError::new("invalid nonce", kind))?;
+                let operators = raw
+                    .remove("operators")
+                    .ok_or_else(|| JournalError::new("missing operators", kind))?;
+                let signed = Map::from_iter([("operators".to_owned(), operators)]);
+                let operators = signers(&signed)?;
+                check_signers(&operators)?;
+                let base = addressed(kind, &Value::Object(raw))?;
+                Self::HouseAddress {
+                    base: Box::new(base),
+                    nonce: parse_hex128(&nonce)?,
+                    operators,
+                }
+            }
+        };
+        Ok(event)
+    }
+
+    pub(super) fn kind(&self) -> &'static str {
+        match self {
+            Self::Kind(event) => match event {
+                PilotKind::PilotAccountEnrolled { .. } => "pilot_account_enrolled",
+                PilotKind::OwnerWalletAdded { .. } => "owner_wallet_added",
+                PilotKind::OwnerWalletRemoved { .. } => "owner_wallet_removed",
+                PilotKind::OwnerWalletConfirmed { .. } => "owner_wallet_confirmed",
+                PilotKind::AttemptAuthorized { .. } => "attempt_authorized",
+                PilotKind::AttemptResolved { .. } => "attempt_resolved",
+                PilotKind::RailPaused { .. } => "rail_paused",
+                PilotKind::RailResumed { .. } => "rail_resumed",
+                PilotKind::RailClosing { .. } => "rail_closing",
+                PilotKind::FundingStop { .. } => "funding_stop",
+            },
+            Self::Deposit { base, .. }
+            | Self::Prepared { base, .. }
+            | Self::HouseAddress { base, .. } => base.kind(),
+        }
+    }
+
+    pub(super) fn rails(&self) -> Vec<&str> {
+        match self {
+            Self::Kind(
+                PilotKind::OwnerWalletAdded { rail, .. }
+                | PilotKind::OwnerWalletRemoved { rail, .. }
+                | PilotKind::OwnerWalletConfirmed { rail, .. }
+                | PilotKind::RailPaused { rail, .. }
+                | PilotKind::RailResumed { rail, .. }
+                | PilotKind::RailClosing { rail, .. }
+                | PilotKind::FundingStop { rail, .. },
+            ) => vec![rail],
+            Self::Kind(_) => Vec::new(),
+            Self::Deposit { base, .. }
+            | Self::Prepared { base, .. }
+            | Self::HouseAddress { base, .. } => base.rails(),
+        }
+    }
+
+    pub(super) fn value(&self) -> Result<Value, JournalError> {
+        match self {
+            Self::Kind(event) => Ok(serde_json::to_value(event)
+                .map_err(|e| JournalError::new("cannot encode pilot", e))?["body"]
+                .clone()),
+            Self::Deposit { base, origin } => {
+                let mut body = base.to_value()?;
+                body["origin"] = json!(origin);
+                Ok(body)
+            }
+            Self::Prepared { base, fence } => {
+                let mut body = base.to_value()?;
+                body["fence"] = json!(fence);
+                Ok(body)
+            }
+            Self::HouseAddress {
+                base,
+                nonce,
+                operators,
+            } => {
+                let mut body = base.to_value()?;
+                body["nonce"] = json!(format!("{nonce:032x}"));
+                body["operators"] = json!(operators.iter().map(|s| json!({"operator": s.operator.to_string(), "signature": hex(&s.signature)})).collect::<Vec<_>>());
+                Ok(body)
+            }
+        }
+    }
+
+    pub(super) fn check(&self, account: Option<AccountId>) -> Result<(), JournalError> {
+        match self {
+            Self::Kind(event) => {
+                let user = matches!(
+                    event,
+                    PilotKind::AttemptAuthorized { .. } | PilotKind::AttemptResolved { .. }
+                );
+                if if user {
+                    account.is_none_or(|a| ledger_of(a).is_some())
+                } else {
+                    account.is_some()
+                } {
+                    return Err(JournalError::new("wrong pilot record account", self.kind()));
+                }
+                Self::new_kind(self.kind(), &self.value()?)?;
+                Ok(())
+            }
+            Self::Deposit { base, .. }
+            | Self::Prepared { base, .. }
+            | Self::HouseAddress { base, .. } => {
+                base.check_account(account)?;
+                for rail in base.rails() {
+                    check_rail(rail)?;
+                }
+                base.check_fields()?;
+                base.check_amounts()?;
+                base.check_identity()?;
+                Self::amendment(self.kind(), &self.value()?)?;
+                Ok(())
+            }
+        }
+    }
+}

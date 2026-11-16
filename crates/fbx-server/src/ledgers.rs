@@ -4,13 +4,25 @@ use fbx_core::engine::{Engine, EngineConfig};
 use fbx_core::{AccountId, Lots, Price};
 use fbx_journal::{
     AdjustReason, Asset, AttemptKind, Block, BroadcastResult, Credit, Custody, CustodyEvent, Feed,
-    FinalOut, Identity, Limits, MAX_JSON_INT, MarketLimits, Opening, PerAsset, Position,
-    ProofAttempt, QuarantineReason, Rail, RailHeight, SuspenseReason, UtcMicros, ledger_of,
+    FinalOut, Generation, Identity, Limits, MAX_JSON_INT, MarketLimits, Opening, PerAsset,
+    Position, ProofAttempt, QuarantineReason, Rail, RailHeight, RecordHash, SuspenseReason,
+    UtcMicros, ledger_of,
 };
 
 use crate::error::WriterError;
 
 const ASSETS: [Asset; 4] = [Asset::Btc, Asset::Eth, Asset::Trx, Asset::Usdt];
+
+/// A mainnet rail's flags (spec 1m section 5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum RailFlag {
+    /// Credits, addresses, new preparations and first broadcasts stop.
+    Paused,
+    /// Credits and addresses stop, and no new order is accepted.
+    Closing,
+    /// New addresses stop; credits are still taken.
+    FundingStop,
+}
 
 /// The amount of `identity` as one of our assets' amounts, or `None` past 2^126: a token
 /// transfer may claim up to 2^256 - 1, and only one of our assets within the bound enters a sum.
@@ -68,9 +80,50 @@ pub(crate) struct Ledgers {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct KeyState {
+    seats: BTreeMap<String, AccountId>,
+    enrolled: BTreeMap<AccountId, String>,
+    wallets: BTreeMap<(String, String), InventoryWallet>,
+    flags: BTreeMap<String, BTreeSet<RailFlag>>,
+    last_record_time: Option<UtcMicros>,
+    highest_fence: u64,
+    broadcast_positions: BTreeMap<(u64, u64), (BroadcastResult, Position)>,
+    pilot_launch_hash: Option<RecordHash>,
     keys: BTreeMap<[u8; 16], Key>,
     creations: BTreeMap<(AccountId, [u8; 16]), KeyCreation>,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WalletStatus {
+    Pending,
+    Active,
+    Suspended,
+    Removed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WalletEventKind {
+    Added,
+    Removed,
+    Confirmed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WalletEvent {
+    kind: WalletEventKind,
+    position: Position,
+    recovery: Option<Generation>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InventoryWallet {
+    state: WalletStatus,
+    added: UtcMicros,
+    active_at: UtcMicros,
+    recovery: Option<Generation>,
+    events: Vec<WalletEvent>,
+}
+
+const INVENTORY_DELAY: u64 = 86_400_000_000;
 
 type KeyCreation = ([u8; 16], Vec<String>, Vec<String>, Position);
 
@@ -131,11 +184,74 @@ struct Withdrawal {
     held: u128,
     state: State,
     attempts: BTreeMap<u64, Attempt>,
+    authorized: BTreeMap<u64, Authorization>,
     /// Every broadcast of every attempt, in journal order.
     broadcasts: Vec<(u64, BroadcastResult, Option<String>)>,
     completions: Vec<Outcome>,
     paid_twice: Vec<Outcome>,
     failures: Vec<Failure>,
+    resolutions: Vec<Resolution>,
+    touched: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Authorization {
+    kind: String,
+    destination: String,
+    amount: String,
+    input: fbx_journal::InputsOrNonce,
+    fence: u64,
+    position: Position,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Resolution {
+    attempt: u64,
+    occurrence: u64,
+    paid: bool,
+    network_fee: u128,
+    before: State,
+    touched: u64,
+    block: Block,
+    position: Position,
+    ended: Option<Position>,
+}
+
+fn resolution_overlaps(w: &Withdrawal, auth: &Authorization, live: bool) -> bool {
+    w.resolutions.iter().any(|r| {
+        !r.paid
+            && (r.ended.is_none() == live)
+            && w.authorized
+                .get(&r.attempt)
+                .is_some_and(|spent| resources_overlap(&spent.input, &auth.input))
+    })
+}
+
+fn live_authorization(w: &Withdrawal, number: u64) -> bool {
+    let Some(auth) = w.authorized.get(&number) else {
+        return false;
+    };
+    if matches!(w.state, State::Cancelled(_)) {
+        return false;
+    }
+    if network(&w.rail) == "bitcoin" {
+        return !matches!(w.state, State::Completed | State::Failed);
+    }
+    if resolution_overlaps(w, auth, true) {
+        return false;
+    }
+    if matches!(w.state, State::Completed | State::Failed) {
+        return resolution_overlaps(w, auth, false);
+    }
+    true
+}
+
+fn reserved_authorization(w: &Withdrawal, number: u64) -> bool {
+    let Some(auth) = w.authorized.get(&number) else {
+        return false;
+    };
+    live_authorization(w, number)
+        || (network(&w.rail) != "bitcoin" && resolution_overlaps(w, auth, true))
 }
 
 /// A journaled failure: live until its reversal.
@@ -435,6 +551,85 @@ pub(crate) fn fee_coin(rail: &str) -> Result<Asset, WriterError> {
     }
 }
 
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes.iter().fold(String::new(), |mut text, byte| {
+        write!(text, "{byte:02x}").expect("writing to a string succeeds");
+        text
+    })
+}
+
+/// The base preparation and fence of a mainnet `withdrawal_prepared` event.
+fn mainnet_preparation(event: &CustodyEvent) -> Result<(&CustodyEvent, u64), WriterError> {
+    let CustodyEvent::Pilot(pilot) = event else {
+        return Err(WriterError::refused("mainnet preparation requires a fence"));
+    };
+    let fbx_journal::PilotEvent::Prepared { base, fence } = pilot.as_ref() else {
+        return Err(WriterError::refused("not a preparation"));
+    };
+    Ok((base.as_ref(), *fence))
+}
+
+/// Checks the signed bytes of an Ethereum preparation against its authorization's terms
+/// (section 4, "Preparation"). Changes nothing.
+fn ethereum_terms(
+    auth: &Authorization,
+    kind: AttemptKind,
+    network_fee: u128,
+    tx: &[u8],
+    txid: &[u8; 32],
+) -> Result<(), WriterError> {
+    let amount = auth.amount.parse::<u128>().map_err(WriterError::refused)?;
+    let parsed = fbx_journal::ethereum_transaction(tx)
+        .ok_or_else(|| WriterError::refused("invalid Ethereum transaction"))?;
+    let fbx_journal::InputsOrNonce::Nonce(nonce) = auth.input else {
+        return Err(WriterError::refused("wrong authorization nonce"));
+    };
+    let destination = auth
+        .destination
+        .strip_prefix("0x")
+        .ok_or_else(|| WriterError::refused("invalid destination"))?;
+    let (to, data) = if kind == AttemptKind::Cancel {
+        (destination.to_owned(), String::new())
+    } else {
+        (
+            fbx_journal::TETHER_CONTRACT[2..].to_owned(),
+            format!("a9059cbb{destination:0>64}{amount:064x}"),
+        )
+    };
+    if parsed.nonce != nonce.into()
+        || hex(&parsed.to) != to
+        || parsed.value != 0_u8.into()
+        || hex(&parsed.data) != data
+        || parsed.fee != network_fee.into()
+        || parsed.txid != hex(txid)
+    {
+        return Err(WriterError::refused("Ethereum signed terms differ"));
+    }
+    Ok(())
+}
+
+/// Whether two authorizations spend one outpoint or nonce.
+fn resources_overlap(a: &fbx_journal::InputsOrNonce, b: &fbx_journal::InputsOrNonce) -> bool {
+    use fbx_journal::InputsOrNonce;
+    match (a, b) {
+        (InputsOrNonce::Outpoints(a), InputsOrNonce::Outpoints(b)) => {
+            a.iter().any(|x| b.contains(x))
+        }
+        (InputsOrNonce::Nonce(a), InputsOrNonce::Nonce(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn may_authorize(w: &Withdrawal, kind: &str, attempt: u64) -> bool {
+    match w.state {
+        State::Requested => (kind == "send" && attempt == 1) || (kind == "cancel" && attempt > 1),
+        State::InFlight => true,
+        State::Sending => kind == "cancel" || may_prepare(w),
+        _ => false,
+    }
+}
+
 /// Whether section 4's state machine takes a new attempt of `w` now.
 fn may_prepare(w: &Withdrawal) -> bool {
     match w.state {
@@ -550,18 +745,70 @@ struct Disposition {
     position: Position,
     live: bool,
     credited_to: Option<AccountId>,
+    origin: Option<Vec<Option<String>>>,
+    inventory_origin: Option<bool>,
+}
+
+/// A new disposition and what its record carries about the transfer's origin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NewDisposition {
+    pub(crate) kind: Kind,
+    pub(crate) occurrence: u64,
+    pub(crate) origin: Option<Vec<Option<String>>>,
+    pub(crate) inventory_origin: Option<bool>,
 }
 
 /// What `credit` must write for a transfer: nothing new (a repeat of a live disposition in the
 /// same block), or a disposition of this kind and occurrence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Classified {
     Repeat(Position),
-    New(Kind, u64),
+    New(NewDisposition),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RecordedOrigin {
+    origin: Option<Vec<Option<String>>>,
+    inventory: Option<bool>,
 }
 
 fn network(rail: &str) -> &str {
     rail.split_once('/').map_or("", |(_, n)| n)
+}
+
+fn origin_address(address: &str) -> bool {
+    (20..=128).contains(&address.len()) && address.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+fn check_origin(rail: &str, origin: &[Option<String>]) -> Result<(), WriterError> {
+    if origin.is_empty() {
+        return Err(WriterError::refused("a deposit origin that names no input"));
+    }
+    if origin.iter().skip(1).any(Option::is_none) {
+        return Err(WriterError::refused(
+            "a deposit origin's null is its first input only",
+        ));
+    }
+    let mut last: Option<&str> = None;
+    for address in origin.iter().flatten() {
+        if !origin_address(address) {
+            return Err(WriterError::refused(
+                "a deposit origin address that is not an address",
+            ));
+        }
+        if last.is_some_and(|last| last >= address.as_str()) {
+            return Err(WriterError::refused(
+                "a deposit origin's addresses are sorted and unique",
+            ));
+        }
+        last = Some(address);
+    }
+    if network(rail) == "ethereum" && !(origin.len() == 1 && origin[0].is_some()) {
+        return Err(WriterError::refused(
+            "an Ethereum deposit's origin is its one Transfer log's from, an address, never null",
+        ));
+    }
+    Ok(())
 }
 
 /// The asset a rail carries.
@@ -616,7 +863,700 @@ pub(crate) fn opening(engine: &Engine) -> Result<Opening, WriterError> {
     })
 }
 
+fn inventory_proof(rail: &str, evidence: &str) -> bool {
+    if network(rail) == "bitcoin" {
+        if !(4..=1024).contains(&evidence.len()) {
+            return false;
+        }
+        let codec = base64::engine::general_purpose::STANDARD;
+        return base64::Engine::decode(&codec, evidence)
+            .is_ok_and(|bytes| base64::Engine::encode(&codec, bytes) == evidence);
+    }
+    evidence.len() == 132
+        && evidence.starts_with("0x")
+        && evidence
+            .bytes()
+            .skip(2)
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn pilot_rails(terms: &Custody) -> bool {
+    terms
+        .rails()
+        .iter()
+        .any(|rail| fbx_journal::MAINNET_RAILS.contains(&rail.id.as_str()))
+}
+
+fn check_pilot_caps(limits: &Limits, exact: bool) -> Result<(), WriterError> {
+    for (asset, maximum) in [(Asset::Btc, 50_000), (Asset::Usdt, 50_000_000)] {
+        let limits = limits.get(asset);
+        for cap in [limits.day, limits.exchange_day, limits.net] {
+            if cap.is_none_or(|value| value > maximum || (exact && value != maximum)) {
+                return Err(WriterError::refused(
+                    "mainnet pilot caps are missing or outside their allowed bounds",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn check_pilot_launch(terms: &Custody, launch: bool) -> Result<(), WriterError> {
+    if pilot_rails(terms) {
+        if !launch {
+            return Err(WriterError::refused(
+                "a mainnet journal cannot upgrade from format 1",
+            ));
+        }
+        check_pilot_caps(terms.limits(), true)?;
+    }
+    Ok(())
+}
+
 impl Ledgers {
+    pub(crate) fn is_mainnet(&self) -> bool {
+        pilot_rails(&self.terms)
+    }
+
+    pub(crate) fn set_pilot_launch_hash(&mut self, hash: RecordHash) {
+        if self.is_mainnet() {
+            self.key_state.pilot_launch_hash = Some(hash);
+        }
+    }
+
+    pub(crate) fn pilot_hash(&self) -> Result<RecordHash, WriterError> {
+        if !self.is_mainnet() {
+            return Err(WriterError::refused(
+                "pilot records require a mainnet journal",
+            ));
+        }
+        self.key_state
+            .pilot_launch_hash
+            .ok_or_else(|| WriterError::refused("mainnet launch hash is unavailable"))
+    }
+
+    /// Whether `rail` carries `flag`.
+    pub(crate) fn flagged(&self, rail: &str, flag: RailFlag) -> bool {
+        self.key_state
+            .flags
+            .get(rail)
+            .is_some_and(|f| f.contains(&flag))
+    }
+
+    fn set_flag(&mut self, rail: &str, flag: RailFlag, on: bool) {
+        let flags = self.key_state.flags.entry(rail.to_owned()).or_default();
+        if on {
+            flags.insert(flag);
+        } else {
+            flags.remove(&flag);
+        }
+    }
+
+    /// Refuses an action by an account a mainnet journal has not enrolled (spec 1m section 1).
+    pub(crate) fn require_enrolled(&self, account: AccountId) -> Result<(), WriterError> {
+        if self.is_mainnet() && !self.key_state.enrolled.contains_key(&account) {
+            return Err(WriterError::refused(
+                "a mainnet action by an account that is not enrolled",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Checks a `deposit_credited` of `account` on `rail` (spec 1m section 5): the account is
+    /// enrolled; a paused or closing rail refuses the credit, and a funding stop leaves it taken.
+    pub(crate) fn credit_gate(&self, account: AccountId, rail: &str) -> Result<(), WriterError> {
+        self.require_enrolled(account)?;
+        if self.flagged(rail, RailFlag::Paused) {
+            return Err(WriterError::refused("a deposit credited on a paused rail"));
+        }
+        if self.flagged(rail, RailFlag::Closing) {
+            return Err(WriterError::refused("a deposit credited on a closing rail"));
+        }
+        Ok(())
+    }
+
+    /// Checks a `suspense_credited` of an entry on `rail` to `account` (spec 1m section 5): the
+    /// account is enrolled; a paused rail refuses every entry, and a closing rail refuses a
+    /// `rail_stopped` one.
+    pub(crate) fn suspense_credit_gate(
+        &self,
+        account: AccountId,
+        rail: &str,
+        reason: SuspenseReason,
+    ) -> Result<(), WriterError> {
+        self.require_enrolled(account)?;
+        let paused = self.flagged(rail, RailFlag::Paused);
+        if paused {
+            return Err(WriterError::refused("a suspense credited on a paused rail"));
+        }
+        if reason == SuspenseReason::RailStopped && self.flagged(rail, RailFlag::Closing) {
+            return Err(WriterError::refused(
+                "a rail_stopped entry credited out only on a rail neither paused nor closing",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Checks an `order_accepted` by `account` (spec 1m section 9): the account is enrolled and
+    /// no rail is closing.
+    pub(crate) fn order_accepted_check(&self, account: AccountId) -> Result<(), WriterError> {
+        self.require_enrolled(account)?;
+        if self
+            .key_state
+            .flags
+            .values()
+            .any(|f| f.contains(&RailFlag::Closing))
+        {
+            return Err(WriterError::refused(
+                "an order accepted while a rail is closing",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Checks the rail conditions of a `suspense_credited` of the disposition (spec 1m section
+    /// 5); the enrolment of the crediting account is checked too.
+    pub(crate) fn credit_out_gate(
+        &self,
+        identity: &Identity,
+        occurrence: u64,
+        account: AccountId,
+    ) -> Result<(), WriterError> {
+        self.require_enrolled(account)?;
+        let Some(disposition) = self.dispositions.get(identity) else {
+            return Ok(());
+        };
+        if disposition.occurrence != occurrence {
+            return Ok(());
+        }
+        let Kind::Suspense(reason, _) = disposition.kind else {
+            return Ok(());
+        };
+        self.suspense_credit_gate(account, &disposition.rail, reason)
+    }
+
+    fn verify_signed(
+        &self,
+        event: &CustodyEvent,
+        generation: Generation,
+    ) -> Result<(), WriterError> {
+        if self.is_mainnet() {
+            event
+                .verify_mainnet_operators(self.terms.operators(), self.pilot_hash()?, generation)
+                .map_err(WriterError::refused)
+        } else {
+            event
+                .verify_operators(self.terms.operators())
+                .map_err(WriterError::refused)
+        }
+    }
+
+    pub(crate) fn consume_pilot_signature(
+        &mut self,
+        event: &CustodyEvent,
+        hash: RecordHash,
+        generation: Generation,
+    ) -> Result<(), WriterError> {
+        if !self.is_mainnet() {
+            return Err(WriterError::refused(
+                "pilot records require a mainnet journal",
+            ));
+        }
+        event
+            .verify_mainnet_operators(self.terms.operators(), hash, generation)
+            .map_err(WriterError::refused)?;
+        let nonce = event.mainnet_nonce().map_err(WriterError::refused)?;
+        if !self.nonces.insert(nonce) {
+            return Err(WriterError::refused(
+                "a nonce already used by a signed kind",
+            ));
+        }
+        Ok(())
+    }
+    pub(crate) fn inventory_tick(&mut self, time: UtcMicros) {
+        if !self.is_mainnet() {
+            return;
+        }
+        self.key_state.last_record_time = Some(time);
+        for wallet in self.key_state.wallets.values_mut() {
+            if wallet.state == WalletStatus::Pending && wallet.active_at <= time {
+                wallet.state = WalletStatus::Active;
+            }
+        }
+    }
+
+    pub(crate) fn active_wallet(&self, rail: &str, address: &str, time: UtcMicros) -> bool {
+        self.key_state
+            .wallets
+            .get(&(rail.to_owned(), address.to_owned()))
+            .is_some_and(|w| {
+                w.state == WalletStatus::Active
+                    || (w.state == WalletStatus::Pending && w.active_at <= time)
+            })
+    }
+
+    fn inventory_conflict(&self, rail: &str, address: &str) -> bool {
+        self.key_state.wallets.iter().any(|((r, a), w)| {
+            network(r) == network(rail) && a == address && w.state != WalletStatus::Removed
+        })
+    }
+
+    pub(crate) fn inventory_recovery(&mut self, cut: UtcMicros, generation: Generation) {
+        for wallet in self.key_state.wallets.values_mut() {
+            if wallet.state != WalletStatus::Removed
+                && cut
+                    .get()
+                    .checked_sub(wallet.added.get())
+                    .is_none_or(|elapsed| elapsed <= INVENTORY_DELAY)
+            {
+                wallet.state = WalletStatus::Suspended;
+                wallet.recovery = Some(generation);
+            }
+        }
+        if self.is_mainnet() {
+            let rails: Vec<String> = self
+                .terms
+                .rails()
+                .iter()
+                .map(|rail| rail.id.clone())
+                .collect();
+            for rail in rails {
+                self.set_flag(&rail, RailFlag::Paused, true);
+            }
+        }
+    }
+
+    pub(crate) fn recover_inventory(&mut self, generation: Generation) -> Result<(), WriterError> {
+        if self.is_mainnet() {
+            let cut = self
+                .key_state
+                .last_record_time
+                .ok_or_else(|| WriterError::refused("recovery parent time unavailable"))?;
+            self.inventory_recovery(cut, generation);
+        }
+        Ok(())
+    }
+
+    fn add_inventory_wallet(
+        &mut self,
+        rail: &str,
+        address: &str,
+        active_at: &str,
+        evidence: &str,
+        time: UtcMicros,
+    ) -> Result<(), WriterError> {
+        self.rail(rail)?;
+        if !matches!(rail_asset(rail), Some(Asset::Btc | Asset::Usdt))
+            || !fbx_journal::canonical_address(rail, address)
+        {
+            return Err(WriterError::refused("invalid inventory rail or address"));
+        }
+        if !inventory_proof(rail, evidence) {
+            return Err(WriterError::refused("invalid owner wallet evidence"));
+        }
+        if self
+            .owners
+            .contains_key(&(network(rail).to_owned(), address.to_owned()))
+        {
+            return Err(WriterError::refused(
+                "inventory address belongs to the exchange",
+            ));
+        }
+        let active_at = UtcMicros::parse(active_at).map_err(WriterError::refused)?;
+        let earliest = time
+            .get()
+            .checked_add(INVENTORY_DELAY)
+            .ok_or_else(|| WriterError::refused("wallet activation time overflow"))?;
+        if active_at.get() < earliest {
+            return Err(WriterError::refused(
+                "wallet activation is less than 24 hours after addition",
+            ));
+        }
+        let key = (rail.to_owned(), address.to_owned());
+        if self
+            .key_state
+            .wallets
+            .get(&key)
+            .is_some_and(|w| w.state != WalletStatus::Removed)
+        {
+            return Err(WriterError::refused("wallet already present"));
+        }
+        let events = self
+            .key_state
+            .wallets
+            .get(&key)
+            .map_or_else(Vec::new, |w| w.events.clone());
+        self.key_state.wallets.insert(
+            key,
+            InventoryWallet {
+                state: WalletStatus::Pending,
+                added: time,
+                active_at,
+                recovery: None,
+                events,
+            },
+        );
+        Ok(())
+    }
+
+    fn enrol_pilot_seat(&mut self, account: &str, seat: &str) -> Result<(), WriterError> {
+        let account = u128::from_str_radix(account, 16)
+            .map(AccountId::new)
+            .map_err(WriterError::refused)?;
+        if self.key_state.seats.contains_key(seat) || self.key_state.enrolled.contains_key(&account)
+        {
+            return Err(WriterError::refused("seat or account already enrolled"));
+        }
+        self.key_state.seats.insert(seat.to_owned(), account);
+        self.key_state.enrolled.insert(account, seat.to_owned());
+        Ok(())
+    }
+
+    fn remove_inventory_wallet(&mut self, rail: &str, address: &str) -> Result<(), WriterError> {
+        self.rail(rail)?;
+        if !fbx_journal::canonical_address(rail, address) {
+            return Err(WriterError::refused("invalid inventory address"));
+        }
+        let wallet = self
+            .key_state
+            .wallets
+            .get_mut(&(rail.to_owned(), address.to_owned()))
+            .ok_or_else(|| WriterError::refused("wallet not present"))?;
+        if wallet.state == WalletStatus::Removed {
+            return Err(WriterError::refused("wallet already removed"));
+        }
+        wallet.state = WalletStatus::Removed;
+        wallet.recovery = None;
+        Ok(())
+    }
+
+    fn confirm_inventory_wallet(
+        &mut self,
+        rail: &str,
+        address: &str,
+        recovery: &str,
+        time: UtcMicros,
+    ) -> Result<Generation, WriterError> {
+        self.rail(rail)?;
+        if !fbx_journal::canonical_address(rail, address) {
+            return Err(WriterError::refused("invalid inventory address"));
+        }
+        let recovery = u128::from_str_radix(recovery, 16)
+            .map(Generation::new)
+            .map_err(WriterError::refused)?;
+        let wallet = self
+            .key_state
+            .wallets
+            .get_mut(&(rail.to_owned(), address.to_owned()))
+            .ok_or_else(|| WriterError::refused("wallet not present"))?;
+        if wallet.state != WalletStatus::Suspended || wallet.recovery != Some(recovery) {
+            return Err(WriterError::refused(
+                "wallet confirmation names the wrong recovery",
+            ));
+        }
+        wallet.state = if wallet.active_at <= time {
+            WalletStatus::Active
+        } else {
+            WalletStatus::Pending
+        };
+        wallet.recovery = None;
+        Ok(recovery)
+    }
+
+    fn wallet_event(
+        &mut self,
+        rail: &str,
+        address: &str,
+        kind: WalletEventKind,
+        at: Position,
+        recovery: Option<Generation>,
+    ) {
+        if let Some(wallet) = self
+            .key_state
+            .wallets
+            .get_mut(&(rail.to_owned(), address.to_owned()))
+        {
+            wallet.events.push(WalletEvent {
+                kind,
+                position: at,
+                recovery,
+            });
+        }
+    }
+
+    fn add_mainnet_house_address(
+        &mut self,
+        base: &CustodyEvent,
+        at: Position,
+    ) -> Result<(), WriterError> {
+        let CustodyEvent::HouseAddress { rail, address, .. } = base else {
+            return Err(WriterError::refused("not a house address"));
+        };
+        if !fbx_journal::canonical_address(rail, address) {
+            return Err(WriterError::refused("invalid mainnet house address"));
+        }
+        if self.check_house_address(rail, address)?.is_some() {
+            return Err(WriterError::refused("house address already exists"));
+        }
+        if network(rail) == "ethereum"
+            && self
+                .houses
+                .keys()
+                .any(|(r, a)| network(r) == "ethereum" && a != address)
+        {
+            return Err(WriterError::refused(
+                "different house addresses on one Ethereum network",
+            ));
+        }
+        self.add_house_address(rail, address, at);
+        Ok(())
+    }
+
+    fn authorize(
+        &mut self,
+        id: u64,
+        attempt: u64,
+        authorization: Authorization,
+        time: UtcMicros,
+    ) -> Result<(), WriterError> {
+        use fbx_journal::InputsOrNonce;
+        let Authorization {
+            kind,
+            destination,
+            amount,
+            input,
+            fence,
+            ..
+        } = &authorization;
+        let w = self.withdrawal(id)?;
+        let newest = w.authorized.keys().next_back().copied().unwrap_or(0);
+        if newest.checked_add(1) != Some(attempt) {
+            return Err(WriterError::refused(
+                "authorization number is not contiguous",
+            ));
+        }
+        if !may_authorize(w, kind, attempt) {
+            return Err(WriterError::refused("authorization state"));
+        }
+        if kind != "cancel" && self.flagged(&w.rail, RailFlag::Paused) {
+            return Err(WriterError::refused("authorization on paused rail"));
+        }
+        let bitcoin = network(&w.rail) == "bitcoin";
+        match (bitcoin, input) {
+            (true, InputsOrNonce::Outpoints(points)) if !points.is_empty() => {}
+            (false, InputsOrNonce::Nonce(_))
+                if self
+                    .houses
+                    .keys()
+                    .any(|(rail, _)| network(rail) == network(&w.rail)) => {}
+            _ => {
+                return Err(WriterError::refused(
+                    "authorization resource or house address",
+                ));
+            }
+        }
+        if kind == "cancel" {
+            if amount != "0"
+                || !self
+                    .houses
+                    .contains_key(&(w.rail.clone(), destination.to_owned()))
+            {
+                return Err(WriterError::refused(
+                    "authorization cancel destination or amount",
+                ));
+            }
+        } else if amount.parse::<u128>().ok() != Some(w.amount)
+            || destination != &w.to
+            || !self.active_wallet(&w.rail, destination, time)
+        {
+            return Err(WriterError::refused("authorization destination or amount"));
+        }
+        if !w.authorized.is_empty() {
+            let conflicts = if bitcoin {
+                w.authorized
+                    .values()
+                    .all(|old| resources_overlap(input, &old.input))
+            } else if kind == "send" {
+                !w.authorized.keys().any(|n| live_authorization(w, *n))
+                    && w.authorized
+                        .values()
+                        .all(|old| !resources_overlap(input, &old.input))
+            } else {
+                w.authorized.iter().any(|(n, old)| {
+                    live_authorization(w, *n) && resources_overlap(input, &old.input)
+                })
+            };
+            if !conflicts {
+                return Err(WriterError::refused("authorization does not conflict"));
+            }
+        }
+        if *fence < self.key_state.highest_fence {
+            return Err(WriterError::refused("stale fence"));
+        }
+        if self.reservation_elsewhere(id, w, input, bitcoin) {
+            return Err(WriterError::refused("authorization resource reserved"));
+        }
+        self.key_state.highest_fence = *fence;
+        self.withdrawal_mut(id)?
+            .authorized
+            .insert(attempt, authorization);
+        Ok(())
+    }
+
+    fn reservation_elsewhere(
+        &self,
+        id: u64,
+        w: &Withdrawal,
+        input: &fbx_journal::InputsOrNonce,
+        bitcoin: bool,
+    ) -> bool {
+        self.withdrawals.iter().any(|(other_id, other)| {
+            *other_id != id
+                && if bitcoin {
+                    other.rail == w.rail
+                } else {
+                    network(&other.rail) == network(&w.rail)
+                }
+                && other.authorized.iter().any(|(n, old)| {
+                    reserved_authorization(other, *n) && resources_overlap(input, &old.input)
+                })
+        })
+    }
+
+    pub(crate) fn inventory_transition(
+        &mut self,
+        event: &CustodyEvent,
+        at: Position,
+        time: UtcMicros,
+    ) -> Result<(), WriterError> {
+        use fbx_journal::{PilotEvent, PilotKind};
+        if !self.is_mainnet() {
+            return Err(WriterError::refused("pilot records require mainnet"));
+        }
+        let CustodyEvent::Pilot(pilot) = event else {
+            return Err(WriterError::refused("not a pilot record"));
+        };
+        self.inventory_tick(time);
+        match pilot.as_ref() {
+            PilotEvent::Kind(PilotKind::AttemptAuthorized {
+                id,
+                attempt,
+                kind,
+                destination,
+                amount,
+                inputs_or_nonce,
+                fence,
+            }) => self.authorize(
+                *id,
+                *attempt,
+                Authorization {
+                    kind: kind.clone(),
+                    destination: destination.clone(),
+                    amount: amount.clone(),
+                    input: inputs_or_nonce.clone(),
+                    fence: *fence,
+                    position: at,
+                },
+                time,
+            ),
+            PilotEvent::Kind(PilotKind::AttemptResolved {
+                id,
+                attempt,
+                occurrence,
+                outcome,
+                block,
+                ..
+            }) => self.resolve(*id, *attempt, *occurrence, outcome, block, at),
+            PilotEvent::Kind(PilotKind::PilotAccountEnrolled { account, seat, .. }) => {
+                self.enrol_pilot_seat(account, seat)
+            }
+            PilotEvent::Kind(PilotKind::OwnerWalletAdded {
+                rail,
+                address,
+                active_at,
+                evidence,
+                ..
+            }) => {
+                self.add_inventory_wallet(rail, address, active_at, evidence, time)?;
+                self.wallet_event(rail, address, WalletEventKind::Added, at, None);
+                Ok(())
+            }
+            PilotEvent::Kind(PilotKind::OwnerWalletRemoved { rail, address, .. }) => {
+                self.remove_inventory_wallet(rail, address)?;
+                self.wallet_event(rail, address, WalletEventKind::Removed, at, None);
+                Ok(())
+            }
+            PilotEvent::Kind(PilotKind::OwnerWalletConfirmed {
+                rail,
+                address,
+                recovery,
+                ..
+            }) => {
+                let recovery = self.confirm_inventory_wallet(rail, address, recovery, time)?;
+                self.wallet_event(
+                    rail,
+                    address,
+                    WalletEventKind::Confirmed,
+                    at,
+                    Some(recovery),
+                );
+                Ok(())
+            }
+            PilotEvent::HouseAddress { base, .. } => {
+                self.add_mainnet_house_address(base.as_ref(), at)
+            }
+            PilotEvent::Kind(PilotKind::RailPaused { rail, .. }) => {
+                self.rail_flag_transition(rail, RailFlag::Paused, true)
+            }
+            PilotEvent::Kind(PilotKind::RailResumed { rail, .. }) => {
+                self.rail_flag_transition(rail, RailFlag::Paused, false)
+            }
+            PilotEvent::Kind(PilotKind::RailClosing { rail, .. }) => {
+                self.rail_flag_transition(rail, RailFlag::Closing, true)
+            }
+            PilotEvent::Kind(PilotKind::FundingStop { on, rail }) => {
+                self.rail_flag_transition(rail, RailFlag::FundingStop, *on)
+            }
+            _ => Err(WriterError::refused("pilot transition is not implemented")),
+        }
+    }
+
+    fn rail_flag_transition(
+        &mut self,
+        rail: &str,
+        flag: RailFlag,
+        on: bool,
+    ) -> Result<(), WriterError> {
+        self.rail(rail)?;
+        let current = self.flagged(rail, flag);
+        match (flag, on) {
+            (RailFlag::Paused, true) => {}
+            (RailFlag::Paused, false) if current => {}
+            (RailFlag::Paused, false) => {
+                return Err(WriterError::refused(
+                    "a rail_resumed of a rail that is not paused",
+                ));
+            }
+            (RailFlag::Closing, true) if !current => {}
+            (RailFlag::Closing, true) => {
+                return Err(WriterError::refused(
+                    "a rail_closing of a rail already closing",
+                ));
+            }
+            (RailFlag::Closing, false) => {
+                return Err(WriterError::refused("no record lifts a rail's closing"));
+            }
+            (RailFlag::FundingStop, on) if on != current => {}
+            (RailFlag::FundingStop, _) => {
+                return Err(WriterError::refused(
+                    "a funding_stop that does not change the rail's flag",
+                ));
+            }
+        }
+        self.set_flag(rail, flag, on);
+        Ok(())
+    }
+
     pub(crate) fn keys(&self) -> Vec<KeyView> {
         self.key_state
             .keys
@@ -815,7 +1755,11 @@ impl Ledgers {
 
     /// Checks a `house_adjusted` against section 4 and the generation's terms, then moves the
     /// house by its amount. Nothing changes on a refusal.
-    pub(crate) fn adjust(&mut self, event: &CustodyEvent) -> Result<Asset, WriterError> {
+    pub(crate) fn adjust(
+        &mut self,
+        event: &CustodyEvent,
+        generation: Generation,
+    ) -> Result<Asset, WriterError> {
         let CustodyEvent::HouseAdjusted {
             asset,
             amount,
@@ -826,9 +1770,7 @@ impl Ledgers {
         else {
             return Err(WriterError::refused("not a house_adjusted"));
         };
-        event
-            .verify_operators(self.terms.operators())
-            .map_err(WriterError::refused)?;
+        self.verify_signed(event, generation)?;
         if self.nonces.contains(nonce) {
             return Err(WriterError::refused(
                 "a nonce a house_adjusted or a limits_changed used before",
@@ -859,13 +1801,15 @@ impl Ledgers {
 
     /// Checks a `limits_changed` against section 4 and the generation's terms, then puts its
     /// limits in force from the next record on. Nothing changes on a refusal.
-    pub(crate) fn change_limits(&mut self, event: &CustodyEvent) -> Result<(), WriterError> {
+    pub(crate) fn change_limits(
+        &mut self,
+        event: &CustodyEvent,
+        generation: Generation,
+    ) -> Result<(), WriterError> {
         let CustodyEvent::LimitsChanged { limits, nonce, .. } = event else {
             return Err(WriterError::refused("not a limits_changed"));
         };
-        event
-            .verify_operators(self.terms.operators())
-            .map_err(WriterError::refused)?;
+        self.verify_signed(event, generation)?;
         if self.nonces.contains(nonce) {
             return Err(WriterError::refused(
                 "a nonce a house_adjusted or a limits_changed used before",
@@ -874,6 +1818,9 @@ impl Ledgers {
         limits
             .check(self.terms.rails())
             .map_err(WriterError::refused)?;
+        if self.is_mainnet() {
+            check_pilot_caps(limits, false)?;
+        }
         if **limits == self.limits {
             return Err(WriterError::refused(
                 "a limits_changed equal to the limits in force and the next batch's markets",
@@ -1110,6 +2057,22 @@ impl Ledgers {
         if d.credited_to.is_some() {
             return Err(WriterError::refused("the entry was credited out already"));
         }
+        if self.is_mainnet() {
+            if reason == SuspenseReason::UnknownOrigin {
+                return Err(WriterError::refused(
+                    "an unknown_origin entry is never credited",
+                ));
+            }
+            if !matches!(
+                reason,
+                SuspenseReason::OverLimit | SuspenseReason::RailStopped
+            ) || d.inventory_origin != Some(true)
+            {
+                return Err(WriterError::refused(
+                    "in a mainnet journal only an over_limit or rail_stopped entry whose origin was active owner inventory at its position is credited out",
+                ));
+            }
+        }
         let amount = units(identity)
             .ok_or_else(|| WriterError::unexpected("a suspense entry past 2^126"))?;
         if self.over_net(asset, Some(amount)) {
@@ -1223,6 +2186,7 @@ impl Ledgers {
         day: u64,
         available: u128,
     ) -> Result<Asset, WriterError> {
+        self.require_enrolled(account)?;
         if client_id > MAX_JSON_INT {
             return Err(WriterError::refused("a client_id past 2^53 - 1"));
         }
@@ -1313,10 +2277,13 @@ impl Ledgers {
                 held: amount,
                 state: State::Requested,
                 attempts: BTreeMap::new(),
+                authorized: BTreeMap::new(),
                 broadcasts: Vec::new(),
                 completions: Vec::new(),
                 paid_twice: Vec::new(),
                 failures: Vec::new(),
+                resolutions: Vec::new(),
+                touched: 0,
             },
         );
         Ok(())
@@ -1332,12 +2299,24 @@ impl Ledgers {
             .filter(|w| w.account == account)
             .ok_or_else(|| WriterError::refused("no withdrawal of the account with that id"))?;
         match w.state {
-            State::Requested => Ok(Cancel::New(w.asset, w.held)),
+            State::Requested if w.authorized.is_empty() => Ok(Cancel::New(w.asset, w.held)),
+            State::Requested => Err(WriterError::refused("a cancel after an authorization")),
             State::Cancelled(first) => Ok(Cancel::Repeat(first)),
             State::Sending | State::InFlight | State::Completed | State::Failed => Err(
                 WriterError::refused("a cancel of a withdrawal no longer requested"),
             ),
         }
+    }
+
+    pub(crate) fn withdrawal_account(&self, id: u64) -> Result<AccountId, WriterError> {
+        Ok(self.withdrawal(id)?.account)
+    }
+
+    pub(crate) fn check_fence(&self, fence: u64) -> Result<(), WriterError> {
+        if fence < self.key_state.highest_fence {
+            return Err(WriterError::refused("stale fence"));
+        }
+        Ok(())
     }
 
     fn withdrawal(&self, id: u64) -> Result<&Withdrawal, WriterError> {
@@ -1347,9 +2326,15 @@ impl Ledgers {
     }
 
     fn withdrawal_mut(&mut self, id: u64) -> Result<&mut Withdrawal, WriterError> {
-        self.withdrawals
+        let w = self
+            .withdrawals
             .get_mut(&id)
-            .ok_or_else(|| WriterError::unexpected("a step of no withdrawal"))
+            .ok_or_else(|| WriterError::unexpected("a step of no withdrawal"))?;
+        w.touched = w
+            .touched
+            .checked_add(1)
+            .ok_or_else(|| WriterError::unexpected("withdrawal touch count out of range"))?;
+        Ok(w)
     }
 
     /// Checks a `withdrawal_prepared` of withdrawal `id` (section 4): one past its last attempt,
@@ -1366,18 +2351,27 @@ impl Ledgers {
         if let Some(a) = w.attempts.get(&attempt) {
             return Ok(Step::Repeat(a.prepared));
         }
-        if self.paused(w.asset) {
+        let mainnet_cancel = self.is_mainnet() && kind == AttemptKind::Cancel;
+        if self.paused(w.asset) && !mainnet_cancel {
             return Err(WriterError::refused("an attempt on a paused asset's rail"));
         }
+        if !mainnet_cancel && self.flagged(&w.rail, RailFlag::Paused) {
+            return Err(WriterError::refused("an attempt on a paused rail"));
+        }
         let newest = w.attempts.keys().next_back().copied().unwrap_or(0);
-        if attempt != newest.saturating_add(1) {
+        if (!self.is_mainnet() && newest.checked_add(1) != Some(attempt))
+            || (self.is_mainnet() && w.authorized.keys().next_back().copied() != Some(attempt))
+        {
             return Err(WriterError::refused(
                 "an attempt that is not one past the withdrawal's last",
             ));
         }
         let allowed = match w.state {
-            State::Requested => kind == AttemptKind::Send,
-            State::Sending | State::InFlight => may_prepare(w),
+            State::Requested => {
+                (kind == AttemptKind::Send && attempt == 1) || (mainnet_cancel && attempt > 1)
+            }
+            State::Sending => mainnet_cancel || may_prepare(w),
+            State::InFlight => true,
             State::Cancelled(_) | State::Completed | State::Failed => false,
         };
         if !allowed {
@@ -1388,12 +2382,14 @@ impl Ledgers {
         Ok(Step::New(w.account))
     }
 
-    /// Books an attempt [`Self::prepare_check`] checked, journaled at `position`.
-    pub(crate) fn prepared(
-        &mut self,
-        event: &CustodyEvent,
-        position: Position,
-    ) -> Result<(), WriterError> {
+    /// Checks that a mainnet repeat of a journaled (id, attempt) preparation carries the first
+    /// record's terms (section 4, "Preparation"); a repeat with different terms is refused.
+    /// Changes nothing.
+    pub(crate) fn prepare_repeat_check(&self, event: &CustodyEvent) -> Result<(), WriterError> {
+        if !self.is_mainnet() {
+            return Ok(());
+        }
+        let (base, _) = mainnet_preparation(event)?;
         let CustodyEvent::WithdrawalPrepared {
             id,
             attempt,
@@ -1403,10 +2399,170 @@ impl Ledgers {
             network_fee,
             tx,
             txid,
-        } = event
+        } = base
+        else {
+            return Err(WriterError::refused("not a preparation"));
+        };
+        let w = self.withdrawal(*id)?;
+        let first = w
+            .attempts
+            .get(attempt)
+            .ok_or_else(|| WriterError::refused("no such preparation"))?;
+        if first.kind != *kind
+            || first.tx != *tx
+            || first.txid != *txid
+            || first.change != *change
+            || first.network_fee != *network_fee
+            || first.expiry != *expiry
+        {
+            return Err(WriterError::refused(
+                "a repeat preparation with different terms",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Checks a mainnet `withdrawal_prepared`'s current fence, newest authorization, destination
+    /// inventory and signed terms (section 4, "Preparation"). Changes nothing.
+    pub(crate) fn prepare_event_check(
+        &self,
+        event: &CustodyEvent,
+        time: UtcMicros,
+    ) -> Result<(), WriterError> {
+        if !self.is_mainnet() {
+            return Ok(());
+        }
+        let (base, fence) = mainnet_preparation(event)?;
+        self.check_fence(fence)?;
+        let CustodyEvent::WithdrawalPrepared {
+            id,
+            attempt,
+            kind,
+            change,
+            network_fee,
+            tx,
+            txid,
+            ..
+        } = base
+        else {
+            return Err(WriterError::refused("not a preparation"));
+        };
+        let w = self.withdrawal(*id)?;
+        let auth = w
+            .authorized
+            .get(attempt)
+            .filter(|_| w.authorized.keys().next_back() == Some(attempt))
+            .ok_or_else(|| WriterError::refused("not newest authorization"))?;
+        let kind_name = match kind {
+            AttemptKind::Send => "send",
+            AttemptKind::Bump => "bump",
+            AttemptKind::Cancel => "cancel",
+        };
+        if auth.kind != kind_name {
+            return Err(WriterError::refused("authorization kind differs"));
+        }
+        if *kind != AttemptKind::Cancel && !self.active_wallet(&w.rail, &w.to, time) {
+            return Err(WriterError::refused(
+                "preparation destination is not an active owner wallet",
+            ));
+        }
+        if network(&w.rail) == "bitcoin" {
+            self.bitcoin_terms(w, auth, *kind, *change, tx, txid)
+        } else {
+            ethereum_terms(auth, *kind, *network_fee, tx, txid)
+        }
+    }
+
+    fn bitcoin_terms(
+        &self,
+        w: &Withdrawal,
+        auth: &Authorization,
+        kind: AttemptKind,
+        change: Option<u64>,
+        tx: &[u8],
+        txid: &[u8; 32],
+    ) -> Result<(), WriterError> {
+        let amount = auth.amount.parse::<u128>().map_err(WriterError::refused)?;
+        let parsed = fbx_journal::bitcoin_transaction(tx)
+            .ok_or_else(|| WriterError::refused("invalid Bitcoin transaction"))?;
+        let fbx_journal::InputsOrNonce::Outpoints(points) = &auth.input else {
+            return Err(WriterError::refused("wrong authorization input"));
+        };
+        let mut inputs: Vec<_> = parsed
+            .inputs
+            .iter()
+            .map(|i| (i.txid.clone(), i.vout))
+            .collect();
+        inputs.sort();
+        let authorized: Vec<_> = points.iter().map(|i| (i.txid.clone(), i.vout)).collect();
+        let paid: Vec<_> = parsed
+            .outputs
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| {
+                fbx_journal::bitcoin_script_address(&o.script).as_deref()
+                    == Some(auth.destination.as_str())
+            })
+            .map(|(i, _)| i)
+            .collect();
+        let valid_outputs = if kind == AttemptKind::Cancel {
+            paid.len() == parsed.outputs.len() && change.is_none()
+        } else {
+            let others: Vec<_> = (0..parsed.outputs.len())
+                .filter(|i| !paid.contains(i))
+                .collect();
+            let wanted: Vec<_> = change
+                .map(|c| usize::try_from(c).map_err(WriterError::refused))
+                .transpose()?
+                .into_iter()
+                .collect();
+            paid.len() == 1
+                && u128::from(parsed.outputs[paid[0]].value) == amount
+                && others == wanted
+                && wanted.first().is_none_or(|i| {
+                    fbx_journal::bitcoin_script_address(&parsed.outputs[*i].script)
+                        .is_some_and(|a| self.houses.contains_key(&(w.rail.clone(), a)))
+                })
+        };
+        if inputs != authorized || !valid_outputs || parsed.txid != hex(txid) {
+            return Err(WriterError::refused("Bitcoin signed terms differ"));
+        }
+        Ok(())
+    }
+
+    /// Books an attempt [`Self::prepare_check`] checked, journaled at `position`.
+    pub(crate) fn prepared(
+        &mut self,
+        event: &CustodyEvent,
+        position: Position,
+    ) -> Result<(), WriterError> {
+        let base = match event {
+            CustodyEvent::WithdrawalPrepared { .. } => event,
+            CustodyEvent::Pilot(pilot) => match pilot.as_ref() {
+                fbx_journal::PilotEvent::Prepared { base, .. } => base.as_ref(),
+                _ => return Err(WriterError::unexpected("not a withdrawal_prepared")),
+            },
+            _ => return Err(WriterError::unexpected("not a withdrawal_prepared")),
+        };
+        let CustodyEvent::WithdrawalPrepared {
+            id,
+            attempt,
+            kind,
+            change,
+            expiry,
+            network_fee,
+            tx,
+            txid,
+        } = base
         else {
             return Err(WriterError::unexpected("not a withdrawal_prepared"));
         };
+        if let CustodyEvent::Pilot(pilot) = event
+            && let fbx_journal::PilotEvent::Prepared { fence, .. } = pilot.as_ref()
+        {
+            self.check_fence(*fence)?;
+            self.key_state.highest_fence = *fence;
+        }
         let w = self.withdrawal_mut(*id)?;
         w.attempts.insert(
             *attempt,
@@ -1476,15 +2632,41 @@ impl Ledgers {
     }
 
     /// Checks a `withdrawal_broadcast` (section 4): after its attempt's `withdrawal_prepared`, in
-    /// any state. Returns the withdrawal's account; changes nothing.
+    /// any state. A paused rail refuses a broadcast other than a cancel's or one for an attempt
+    /// with an earlier `broadcast` result. Returns the withdrawal's account; changes nothing.
     pub(crate) fn broadcast_check(&self, id: u64, attempt: u64) -> Result<AccountId, WriterError> {
         let w = self.withdrawal(id)?;
-        if !w.attempts.contains_key(&attempt) {
+        let Some(prepared) = w.attempts.get(&attempt) else {
             return Err(WriterError::refused(
                 "a broadcast before its attempt's withdrawal_prepared",
             ));
+        };
+        let broadcast = prepared
+            .broadcasts
+            .iter()
+            .any(|(result, _)| *result == BroadcastResult::Broadcast);
+        if self.flagged(&w.rail, RailFlag::Paused)
+            && prepared.kind != AttemptKind::Cancel
+            && !broadcast
+        {
+            return Err(WriterError::refused(
+                "a broadcast on a paused rail before one was broadcast",
+            ));
         }
         Ok(w.account)
+    }
+
+    pub(crate) fn broadcast_retry(
+        &self,
+        id: u64,
+        attempt: u64,
+        result: BroadcastResult,
+    ) -> Option<Position> {
+        self.is_mainnet()
+            .then(|| self.key_state.broadcast_positions.get(&(id, attempt)))
+            .flatten()
+            .filter(|(old, _)| *old == result)
+            .map(|(_, position)| *position)
     }
 
     /// Books a broadcast [`Self::broadcast_check`] checked.
@@ -1494,7 +2676,11 @@ impl Ledgers {
         attempt: u64,
         result: BroadcastResult,
         reason: Option<String>,
+        position: Position,
     ) -> Result<(), WriterError> {
+        self.key_state
+            .broadcast_positions
+            .insert((id, attempt), (result, position));
         let w = self.withdrawal_mut(id)?;
         w.broadcasts.push((attempt, result, reason.clone()));
         w.attempts
@@ -1515,15 +2701,144 @@ impl Ledgers {
         })
     }
 
-    fn next_occurrence(w: &Withdrawal, attempt: u64) -> u64 {
+    fn resolve(
+        &mut self,
+        id: u64,
+        attempt: u64,
+        occurrence: u64,
+        outcome: &str,
+        block: &fbx_journal::PilotBlock,
+        position: Position,
+    ) -> Result<(), WriterError> {
+        let w = self.withdrawal(id)?;
+        if w.rail != "USDT/ethereum" || !matches!(w.state, State::Sending | State::InFlight) {
+            return Err(WriterError::refused(
+                "resolution requires a sending or in-flight USDT/ethereum withdrawal",
+            ));
+        }
+        let a = w
+            .attempts
+            .get(&attempt)
+            .filter(|a| matches!(a.kind, AttemptKind::Send | AttemptKind::Bump))
+            .ok_or_else(|| WriterError::refused("resolution requires a prepared send or bump"))?;
+        let terms = w
+            .authorized
+            .get(&attempt)
+            .ok_or_else(|| WriterError::refused("resolution has no authorization"))?;
+        if !live_authorization(w, attempt)
+            || w.authorized
+                .iter()
+                .any(|(n, t)| live_authorization(w, *n) && t.input != terms.input)
+        {
+            return Err(WriterError::refused("resolution requires one live nonce"));
+        }
+        if !self.flagged(&w.rail, RailFlag::Paused) {
+            return Err(WriterError::refused("resolution requires a paused rail"));
+        }
+        if w.resolutions
+            .iter()
+            .any(|r| r.attempt == attempt && r.ended.is_none())
+            || w.paid_twice
+                .iter()
+                .any(|r| r.attempt == attempt && r.ended.is_none())
+        {
+            return Err(WriterError::refused(
+                "resolution of an attempt with a live outcome",
+            ));
+        }
+        if occurrence != Self::next_occurrence(w, attempt)? {
+            return Err(WriterError::refused("resolution occurrence is not next"));
+        }
+        let paid = match outcome {
+            "paid" => true,
+            "not_paid" => false,
+            _ => return Err(WriterError::refused("invalid resolution outcome")),
+        };
+        let mut hash = [0; 32];
+        if block.hash.len() != 64 {
+            return Err(WriterError::refused("invalid resolution block"));
+        }
+        for (byte, chunk) in hash.iter_mut().zip(block.hash.as_bytes().chunks_exact(2)) {
+            let chunk = std::str::from_utf8(chunk)
+                .map_err(|_error| WriterError::refused("invalid resolution block"))?;
+            *byte = u8::from_str_radix(chunk, 16)
+                .map_err(|_error| WriterError::refused("invalid resolution block"))?;
+        }
+        let landing = Landing {
+            attempt,
+            txid: a.txid,
+            block: Block {
+                hash,
+                height: block.height,
+            },
+            network_fee: a.network_fee,
+        };
+        let w = self.withdrawal_mut(id)?;
+        let before = w.state;
+        let touched = w.touched;
+        w.resolutions.push(Resolution {
+            attempt,
+            occurrence,
+            paid,
+            network_fee: landing.network_fee,
+            before,
+            touched,
+            block: landing.block,
+            position,
+            ended: None,
+        });
+        if paid {
+            w.completions
+                .push(self::outcome(landing, occurrence, position));
+            w.state = State::Completed;
+        } else {
+            w.state = State::InFlight;
+        }
+        let held = w.held;
+        let mut settles = Self::settles(w, landing.network_fee)?;
+        if paid {
+            self.hold_by(settles.account, settles.asset, held, false)?;
+        } else {
+            settles.amount = 0;
+        }
+        self.settle(settles, 1)
+    }
+
+    pub(crate) fn resolution_settles(
+        &self,
+        id: u64,
+        attempt: u64,
+        occurrence: u64,
+    ) -> Result<Settles, WriterError> {
+        let w = self.withdrawal(id)?;
+        let r = w
+            .resolutions
+            .iter()
+            .find(|r| r.attempt == attempt && r.occurrence == occurrence)
+            .ok_or_else(|| WriterError::unexpected("missing resolution"))?;
+        let mut settles = Self::settles(w, r.network_fee)?;
+        if !r.paid {
+            settles.amount = 0;
+        }
+        Ok(settles)
+    }
+
+    fn next_occurrence(w: &Withdrawal, attempt: u64) -> Result<u64, WriterError> {
         w.completions
             .iter()
             .chain(&w.paid_twice)
             .filter(|o| o.attempt == attempt)
             .map(|o| o.occurrence)
+            .chain(
+                w.resolutions
+                    .iter()
+                    .filter(|r| !r.paid && r.attempt == attempt)
+                    .map(|r| r.occurrence),
+            )
             .max()
             .unwrap_or(0)
-            .saturating_add(1)
+            .checked_add(1)
+            .ok_or_else(|| WriterError::refused("occurrence out of range"))
     }
 
     /// Checks a `completed` call (sections 4 and 5), in the order section 5 gives: the attempt's
@@ -1535,6 +2850,14 @@ impl Ledgers {
     /// Changes nothing.
     pub(crate) fn complete_check(&self, id: u64, f: Landing) -> Result<Outcomes, WriterError> {
         let w = self.withdrawal(id)?;
+        if w.resolutions
+            .iter()
+            .any(|r| r.attempt == f.attempt && r.ended.is_none())
+        {
+            return Err(WriterError::refused(
+                "a completion of a live resolved attempt",
+            ));
+        }
         if let Some(live) = w.completions.iter().find(|o| o.ended.is_none()) {
             return if live.attempt == f.attempt && same(live, f) {
                 Ok(Outcomes::Repeat(live.position))
@@ -1552,7 +2875,7 @@ impl Ledgers {
         prepared_final(w, f)?;
         Ok(Outcomes::New(
             w.account,
-            Self::next_occurrence(w, f.attempt),
+            Self::next_occurrence(w, f.attempt)?,
         ))
     }
 
@@ -1588,6 +2911,14 @@ impl Ledgers {
         amount: u128,
     ) -> Result<Outcomes, WriterError> {
         let w = self.withdrawal(id)?;
+        if w.resolutions
+            .iter()
+            .any(|r| r.attempt == f.attempt && r.ended.is_none())
+        {
+            return Err(WriterError::refused(
+                "a paid-twice of a live resolved attempt",
+            ));
+        }
         if let Some(live) = w
             .paid_twice
             .iter()
@@ -1615,7 +2946,7 @@ impl Ledgers {
         }
         Ok(Outcomes::New(
             w.account,
-            Self::next_occurrence(w, f.attempt),
+            Self::next_occurrence(w, f.attempt)?,
         ))
     }
 
@@ -1648,6 +2979,17 @@ impl Ledgers {
         occurrence: u64,
     ) -> Result<(Outcomes, Option<(u64, u64)>), WriterError> {
         let w = self.withdrawal(id)?;
+        if let Some(r) = w
+            .resolutions
+            .iter()
+            .find(|r| !r.paid && r.attempt == attempt && r.occurrence == occurrence)
+        {
+            return Ok((
+                r.ended
+                    .map_or(Outcomes::New(w.account, occurrence), Outcomes::Repeat),
+                None,
+            ));
+        }
         let named = w
             .completions
             .iter()
@@ -1682,17 +3024,44 @@ impl Ledgers {
         position: Position,
     ) -> Result<Settles, WriterError> {
         let w = self.withdrawal_mut(id)?;
-        let c = w
-            .completions
+        let resolution = w
+            .resolutions
             .iter_mut()
-            .find(|o| o.attempt == attempt && o.occurrence == occurrence)
-            .ok_or_else(|| WriterError::unexpected("a reopening of no completion"))?;
-        c.ended = Some(position);
-        let network_fee = c.network_fee;
-        w.state = State::InFlight;
+            .find(|r| r.attempt == attempt && r.occurrence == occurrence);
+        let (paid, before, untouched, network_fee) = if let Some(r) = resolution {
+            r.ended = Some(position);
+            (
+                r.paid,
+                r.before,
+                r.touched.checked_add(1) == Some(w.touched),
+                r.network_fee,
+            )
+        } else {
+            (true, State::InFlight, false, 0)
+        };
+        let fee = if paid {
+            let c = w
+                .completions
+                .iter_mut()
+                .find(|o| o.attempt == attempt && o.occurrence == occurrence)
+                .ok_or_else(|| WriterError::unexpected("a reopening of no completion"))?;
+            c.ended = Some(position);
+            c.network_fee
+        } else {
+            network_fee
+        };
+        if untouched {
+            w.state = before;
+        } else if paid {
+            w.state = State::InFlight;
+        }
         let held = w.held;
-        let settles = Self::settles(w, network_fee)?;
-        self.hold_by(settles.account, settles.asset, held, true)?;
+        let mut settles = Self::settles(w, fee)?;
+        if paid {
+            self.hold_by(settles.account, settles.asset, held, true)?;
+        } else {
+            settles.amount = 0;
+        }
         self.settle(settles, -1)?;
         Ok(settles)
     }
@@ -1765,7 +3134,7 @@ impl Ledgers {
 
     /// The next occurrence of an attempt's shared completion and paid-twice counter.
     pub(crate) fn occurrence(&self, id: u64, attempt: u64) -> Result<u64, WriterError> {
-        Ok(Self::next_occurrence(self.withdrawal(id)?, attempt))
+        Self::next_occurrence(self.withdrawal(id)?, attempt)
     }
 
     fn hold_by(
@@ -1825,17 +3194,28 @@ impl Ledgers {
                 ))
             };
         }
-        if !matches!(w.state, State::Sending | State::InFlight) {
+        if !(matches!(w.state, State::Sending | State::InFlight)
+            || (self.is_mainnet() && w.state == State::Requested && !w.authorized.is_empty()))
+        {
             return Err(WriterError::refused(
                 "a failure from a state other than sending or in_flight",
             ));
         }
-        let paying: Vec<u64> = w
-            .attempts
-            .iter()
-            .filter(|(_, a)| matches!(a.kind, AttemptKind::Send | AttemptKind::Bump))
-            .map(|(n, _)| *n)
-            .collect();
+        let paying: Vec<u64> = if self.is_mainnet() {
+            w.authorized
+                .iter()
+                .filter(|(n, a)| {
+                    live_authorization(w, **n) && (a.kind == "send" || a.kind == "bump")
+                })
+                .map(|(n, _)| *n)
+                .collect()
+        } else {
+            w.attempts
+                .iter()
+                .filter(|(_, a)| matches!(a.kind, AttemptKind::Send | AttemptKind::Bump))
+                .map(|(n, _)| *n)
+                .collect()
+        };
         if proof.iter().map(|p| p.attempt).collect::<Vec<_>>() != paying {
             return Err(WriterError::refused(
                 "a proof that does not name every prepared send and bump",
@@ -1845,11 +3225,15 @@ impl Ledgers {
             .iter()
             .flat_map(|p| p.spenders.iter().map(|s| s.txid))
             .collect();
-        let ours = w
-            .attempts
-            .values()
-            .filter(|a| spent.contains(&a.txid))
-            .try_fold(0_u128, |sum, a| sum.checked_add(a.network_fee))
+        let mut our_fees = BTreeMap::new();
+        for (n, a) in &w.attempts {
+            if (!self.is_mainnet() || live_authorization(w, *n)) && spent.contains(&a.txid) {
+                our_fees.insert(a.txid, a.network_fee);
+            }
+        }
+        let ours = our_fees
+            .into_values()
+            .try_fold(0_u128, u128::checked_add)
             .ok_or_else(|| WriterError::refused("network fees out of range"))?;
         if ours != network_fee {
             return Err(WriterError::refused(
@@ -2031,6 +3415,15 @@ impl Ledgers {
         address: &str,
     ) -> Result<Option<Position>, WriterError> {
         self.rail(rail)?;
+        self.require_enrolled(account)?;
+        if self.is_mainnet()
+            && (!fbx_journal::canonical_address(rail, address)
+                || self.inventory_conflict(rail, address))
+        {
+            return Err(WriterError::refused(
+                "deposit address conflicts with inventory or is not canonical",
+            ));
+        }
         if !matches!(rail_asset(rail), Some(Asset::Btc | Asset::Usdt)) {
             return Err(WriterError::refused(
                 "a gas asset's rail takes no deposit address",
@@ -2042,6 +3435,21 @@ impl Ledgers {
             } else {
                 Err(WriterError::refused("a second address for (account, rail)"))
             };
+        }
+        if self.flagged(rail, RailFlag::Paused) {
+            return Err(WriterError::refused(
+                "a new deposit address on a paused rail",
+            ));
+        }
+        if self.flagged(rail, RailFlag::Closing) {
+            return Err(WriterError::refused(
+                "a new deposit address on a closing rail",
+            ));
+        }
+        if self.flagged(rail, RailFlag::FundingStop) {
+            return Err(WriterError::refused(
+                "a new deposit address on a rail under funding stop",
+            ));
         }
         if self
             .owners
@@ -2078,6 +3486,11 @@ impl Ledgers {
         address: &str,
     ) -> Result<Option<Position>, WriterError> {
         self.rail(rail)?;
+        if self.is_mainnet() && self.inventory_conflict(rail, address) {
+            return Err(WriterError::refused(
+                "house address conflicts with inventory",
+            ));
+        }
         if let Some(position) = self.houses.get(&(rail.to_owned(), address.to_owned())) {
             return Ok(Some(*position));
         }
@@ -2098,6 +3511,75 @@ impl Ledgers {
             .insert((network(rail).to_owned(), address.to_owned()), Owner::House);
     }
 
+    fn transfer_kind(
+        &self,
+        rail_id: &str,
+        rail: &Rail,
+        identity: &Identity,
+        asset: Asset,
+        inventory_origin: Option<bool>,
+    ) -> Result<Kind, WriterError> {
+        let other = self.terms.rails().iter().find(|r| {
+            r.id != rail.id && network(&r.id) == network(rail_id) && r.token == identity.token
+        });
+        if identity.token != rail.token {
+            return match other {
+                None => Ok(Kind::Foreign),
+                Some(other) => {
+                    let paid_ours = matches!(
+                        self.owners.get(&(network(rail_id).to_owned(), identity.to.clone())),
+                        Some(Owner::User(account))
+                            if self.bound(*account, rail_id).is_some_and(|(a, _)| *a == identity.to)
+                    );
+                    if !paid_ours {
+                        return Err(WriterError::refused(
+                            "another rail's asset sent to an address that is not this rail's deposit address",
+                        ));
+                    }
+                    let asset = rail_asset(&other.id)
+                        .ok_or_else(|| WriterError::refused("an unknown asset"))?;
+                    Ok(Kind::Suspense(SuspenseReason::WrongAsset, asset))
+                }
+            };
+        }
+        if self
+            .houses
+            .contains_key(&(rail_id.to_owned(), identity.to.clone()))
+        {
+            return Ok(Kind::House(asset));
+        }
+        match self
+            .owners
+            .get(&(network(rail_id).to_owned(), identity.to.clone()))
+        {
+            Some(Owner::User(account)) => match self.bound(*account, rail_id) {
+                Some((address, _)) if *address == identity.to => {
+                    Ok(if units(identity).is_some_and(|a| a < rail.minimum) {
+                        Kind::Suspense(SuspenseReason::BelowMinimum, asset)
+                    } else if inventory_origin == Some(false) {
+                        Kind::Suspense(SuspenseReason::UnknownOrigin, asset)
+                    } else if self.over_net(asset, units(identity)) {
+                        Kind::Suspense(SuspenseReason::OverLimit, asset)
+                    } else if self.is_mainnet()
+                        && (self.flagged(rail_id, RailFlag::Paused)
+                            || self.flagged(rail_id, RailFlag::Closing))
+                    {
+                        Kind::Suspense(SuspenseReason::RailStopped, asset)
+                    } else {
+                        Kind::Credited(*account, asset)
+                    })
+                }
+                _ => Err(WriterError::refused(
+                    "a transfer to another rail's deposit address: wrong_asset is step 4b's",
+                )),
+            },
+            Some(Owner::House) => Err(WriterError::refused(
+                "a transfer to another rail's house address",
+            )),
+            None => Ok(Kind::Suspense(SuspenseReason::UnassignedAddress, asset)),
+        }
+    }
+
     /// Decides where a transfer on the rail went (record format 2, section 4, "Deposits"):
     /// to a house address, the house; to a bound address, the account at or above the rail's
     /// minimum and suspense below it; to an address bound to nobody, suspense; a token none of
@@ -2108,11 +3590,22 @@ impl Ledgers {
         rail_id: &str,
         identity: &Identity,
         block: Block,
+        origin: Option<&[Option<String>]>,
+        time: UtcMicros,
     ) -> Result<Classified, WriterError> {
         let rail = self.rail(rail_id)?;
         if identity.network != network(rail_id) {
             return Err(WriterError::refused(
                 "an identity whose network is not its rail's",
+            ));
+        }
+        if self.is_mainnet() {
+            if let Some(origin) = origin {
+                check_origin(rail_id, origin)?;
+            }
+        } else if origin.is_some() {
+            return Err(WriterError::refused(
+                "a test-journal deposit carries no origin",
             ));
         }
         if let Some(d) = self.dispositions.get(identity).filter(|d| d.live) {
@@ -2128,70 +3621,66 @@ impl Ledgers {
             .dispositions
             .get(identity)
             .map_or(1, |d| d.occurrence.saturating_add(1));
-        let asset = rail_asset(rail_id).ok_or_else(|| WriterError::refused("an unknown asset"))?;
-        let other = self.terms.rails().iter().find(|r| {
-            r.id != rail.id && network(&r.id) == network(rail_id) && r.token == identity.token
+        let inventory_origin = origin.map(|origin| {
+            origin.iter().all(Option::is_some)
+                && origin
+                    .iter()
+                    .flatten()
+                    .all(|address| self.active_wallet(rail_id, address, time))
         });
-        let kind = if identity.token != rail.token {
-            match other {
-                None => Kind::Foreign,
-                Some(other) => {
-                    let paid_ours = matches!(
-                        self.owners.get(&(network(rail_id).to_owned(), identity.to.clone())),
-                        Some(Owner::User(account))
-                            if self.bound(*account, rail_id).is_some_and(|(a, _)| *a == identity.to)
-                    );
-                    if !paid_ours {
-                        return Err(WriterError::refused(
-                            "another rail's asset sent to an address that is not this rail's deposit address",
-                        ));
-                    }
-                    let asset = rail_asset(&other.id)
-                        .ok_or_else(|| WriterError::refused("an unknown asset"))?;
-                    Kind::Suspense(SuspenseReason::WrongAsset, asset)
-                }
-            }
-        } else if self
-            .houses
-            .contains_key(&(rail_id.to_owned(), identity.to.clone()))
-        {
-            Kind::House(asset)
-        } else {
-            match self
-                .owners
-                .get(&(network(rail_id).to_owned(), identity.to.clone()))
-            {
-                Some(Owner::User(account)) => match self.bound(*account, rail_id) {
-                    Some((address, _)) if *address == identity.to => {
-                        if units(identity).is_some_and(|a| a < rail.minimum) {
-                            Kind::Suspense(SuspenseReason::BelowMinimum, asset)
-                        } else if self.over_net(asset, units(identity)) {
-                            Kind::Suspense(SuspenseReason::OverLimit, asset)
-                        } else {
-                            Kind::Credited(*account, asset)
-                        }
-                    }
-                    _ => {
-                        return Err(WriterError::refused(
-                            "a transfer to another rail's deposit address: wrong_asset is step 4b's",
-                        ));
-                    }
-                },
-                Some(Owner::House) => {
-                    return Err(WriterError::refused(
-                        "a transfer to another rail's house address",
-                    ));
-                }
-                None => Kind::Suspense(SuspenseReason::UnassignedAddress, asset),
-            }
-        };
+        let asset = rail_asset(rail_id).ok_or_else(|| WriterError::refused("an unknown asset"))?;
+        let kind = self.transfer_kind(rail_id, rail, identity, asset, inventory_origin)?;
         let kind = match kind {
             Kind::Credited(_, asset) | Kind::Suspense(_, asset) | Kind::House(asset) => self
                 .quarantine(asset, units(identity))
                 .map_or(kind, |reason| Kind::Quarantined(reason, asset)),
             Kind::Foreign | Kind::Quarantined(..) => kind,
         };
-        Ok(Classified::New(kind, occurrence))
+        let recorded = self.disposition_origin(kind, origin, inventory_origin, &identity.txid)?;
+        Ok(Classified::New(NewDisposition {
+            kind,
+            occurrence,
+            origin: recorded.origin,
+            inventory_origin: recorded.inventory,
+        }))
+    }
+
+    fn prepared_txid(&self, txid: &[u8; 32]) -> bool {
+        self.withdrawals
+            .values()
+            .any(|w| w.attempts.values().any(|a| a.txid == *txid))
+    }
+
+    fn disposition_origin(
+        &self,
+        kind: Kind,
+        origin: Option<&[Option<String>]>,
+        inventory_origin: Option<bool>,
+        txid: &[u8; 32],
+    ) -> Result<RecordedOrigin, WriterError> {
+        let (origin, inventory_origin) = if self.is_mainnet()
+            && matches!(kind, Kind::Credited(..) | Kind::Suspense(..))
+        {
+            let origin = origin.ok_or_else(|| {
+                WriterError::refused("a mainnet deposit credited or in suspense carries its origin")
+            })?;
+            (Some(origin.to_vec()), inventory_origin)
+        } else {
+            (None, None)
+        };
+        if self.is_mainnet()
+            && matches!(
+                kind,
+                Kind::Credited(..) | Kind::Suspense(..) | Kind::House(..)
+            )
+            && self.prepared_txid(txid)
+        {
+            return Err(WriterError::refused("our own change is not a deposit"));
+        }
+        Ok(RecordedOrigin {
+            origin,
+            inventory: inventory_origin,
+        })
     }
 
     /// Why an arrived transfer of `amount` of `asset` is quarantined, if it is: above the
@@ -2218,11 +3707,16 @@ impl Ledgers {
         &mut self,
         rail: &str,
         identity: Identity,
-        kind: Kind,
-        occurrence: u64,
+        new: NewDisposition,
         block: Block,
         position: Position,
     ) -> Result<(), WriterError> {
+        let NewDisposition {
+            kind,
+            occurrence,
+            origin,
+            inventory_origin,
+        } = new;
         let amount = match kind {
             Kind::Foreign | Kind::Quarantined(..) => 0,
             _ => units(&identity)
@@ -2260,6 +3754,8 @@ impl Ledgers {
                 position,
                 live: true,
                 credited_to: None,
+                origin,
+                inventory_origin,
             },
         );
         Ok(())
@@ -2433,6 +3929,7 @@ impl Ledgers {
             asset,
             heights,
             final_unjournaled_out,
+            cut,
             ..
         } = event
         else {
@@ -2452,6 +3949,17 @@ impl Ledgers {
             ));
         }
         for out in final_unjournaled_out {
+            if self.withdrawals.get(&out.id).is_some_and(|w| {
+                w.resolutions.iter().any(|r| {
+                    r.attempt == out.attempt
+                        && r.position.seq() <= cut.seq()
+                        && r.ended.is_none_or(|end| cut.seq() < end.seq())
+                })
+            }) {
+                return Err(WriterError::refused(
+                    "an out entry names a resolved attempt at the cut",
+                ));
+            }
             let w = self.withdrawals.get(&out.id);
             let (w, a) = w
                 .and_then(|w| w.attempts.get(&out.attempt).map(|a| (w, a)))
@@ -2490,6 +3998,21 @@ impl Ledgers {
                 adjusted_since: false,
             },
         );
+        if self.is_mainnet() && difference != 0 {
+            let rails: Vec<String> = self
+                .terms
+                .rails()
+                .iter()
+                .filter(|rail| {
+                    rail_asset(&rail.id) == Some(asset)
+                        || fee_coin(&rail.id).is_ok_and(|coin| coin == asset)
+                })
+                .map(|rail| rail.id.clone())
+                .collect();
+            for rail in rails {
+                self.set_flag(&rail, RailFlag::Paused, true);
+            }
+        }
     }
 }
 
@@ -2543,9 +4066,3048 @@ mod state4;
 #[cfg(test)]
 mod tests {
     use fbx_core::engine::BTC_FAUCET_SATS;
-    use fbx_journal::OperatorKey;
+    use fbx_journal::{Body, OperatorKey, Record};
 
     use super::*;
+
+    struct Free;
+
+    impl crate::replay::Pace for Free {
+        async fn pace(&mut self, _op: fbx_budget::Op) -> Result<(), WriterError> {
+            Ok(())
+        }
+        fn journal(&mut self) -> Option<&mut fbx_io::JournalDb> {
+            None
+        }
+    }
+
+    fn pilot_records() -> Vec<Record> {
+        let doc: serde_json::Value = serde_json::from_str(include_str!(
+            "../../fbx-journal/tests/record_lines_mainnet.json"
+        ))
+        .expect("fixture");
+        doc["journals"][0]["lines"]
+            .as_array()
+            .expect("lines")
+            .iter()
+            .map(|line| Record::parse_line(line["line"].as_str().expect("line")).expect("record"))
+            .collect()
+    }
+
+    #[test]
+    fn mainnet_launch_enforces_rails_and_caps() {
+        let records = pilot_records();
+        let Body::Launch {
+            custody: Some(terms),
+            ..
+        } = &records[0].body
+        else {
+            panic!("launch")
+        };
+        check_pilot_launch(terms, true).expect("mainnet launch");
+        check_pilot_launch(terms, false).expect_err("mainnet upgrade");
+        let mut book = crate::book::Book::new();
+        book.start_custody(terms.clone(), false, records[0].position)
+            .expect_err("no mainnet upgrade");
+        book.start_custody(terms.clone(), true, records[0].position)
+            .expect("mainnet launch");
+        let (chain, _) = fbx_journal::Chain::launch_format_2(
+            records[0].position.generation(),
+            records[0].time,
+            2,
+            terms.clone(),
+        )
+        .expect("chain");
+        let mut tx = crate::book::Tx::new(chain, records[0].time);
+        book.request(
+            &mut tx,
+            crate::writer::Request::Faucet(AccountId::new(1), 0),
+            None,
+        )
+        .expect_err("no mainnet faucet");
+        assert!(tx.records.is_empty(), "no faucet record");
+        book.house_address(
+            &mut tx,
+            "BTC/bitcoin",
+            "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+        )
+        .expect_err("unsigned mainnet house address");
+        assert!(tx.records.is_empty(), "no unsigned house address");
+        book.request(
+            &mut tx,
+            crate::writer::Request::OpenAccount(AccountId::new(1)),
+            None,
+        )
+        .expect("account opens on mainnet");
+        let written = tx.records.len();
+        let error = book
+            .address(
+                &mut tx,
+                AccountId::new(1),
+                "BTC/bitcoin",
+                "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+            )
+            .expect_err("address from an unenrolled account");
+        assert!(error.to_string().contains("enrolled"), "{error}");
+        assert_eq!(tx.records.len(), written, "no record for a refused address");
+
+        let btc = terms.limits().get(Asset::Btc);
+        let limits = terms.limits().with(
+            Asset::Btc,
+            fbx_journal::AssetLimits {
+                day: Some(50_001),
+                ..btc
+            },
+        );
+        let changed = terms
+            .clone()
+            .with_limits(limits)
+            .expect("valid format-2 limits");
+        check_pilot_launch(&changed, true).expect_err("excess pilot cap");
+        check_pilot_caps(changed.limits(), false).expect_err("subsequent caps bounded");
+        let lower = terms.limits().with(
+            Asset::Btc,
+            fbx_journal::AssetLimits {
+                day: Some(49_999),
+                ..btc
+            },
+        );
+        check_pilot_caps(&lower, false).expect("lower subsequent cap");
+        check_pilot_launch(&terms.clone().with_limits(lower).expect("limits"), true)
+            .expect_err("launch caps exact");
+
+        let changed = terms
+            .limits()
+            .with(Asset::Btc, fbx_journal::AssetLimits { net: None, ..btc });
+        check_pilot_launch(
+            &terms.clone().with_limits(changed).expect("format-2 limits"),
+            true,
+        )
+        .expect_err("missing pilot cap");
+    }
+
+    #[test]
+    fn signed_kinds_share_nonce_space() {
+        let records = pilot_records();
+        let Body::Launch {
+            custody: Some(terms),
+            ..
+        } = &records[0].body
+        else {
+            panic!("launch")
+        };
+        let hash = records[0].hash().expect("hash");
+        let enrolled = records
+            .iter()
+            .find(|r| {
+                r.to_line()
+                    .expect("line")
+                    .contains("\"kind\":\"pilot_account_enrolled\"")
+            })
+            .expect("enrolled");
+        let pause = records
+            .iter()
+            .find(|r| {
+                r.to_line()
+                    .expect("line")
+                    .contains("\"kind\":\"rail_paused\"")
+            })
+            .expect("pause");
+        let Body::Custody(event) = &enrolled.body else {
+            panic!("event")
+        };
+        let Body::Custody(pause_event) = &pause.body else {
+            panic!("pause")
+        };
+
+        let engine = Engine::new(EngineConfig::spec1());
+        let mut ledgers = Ledgers::start(terms.clone(), &engine).expect("ledgers");
+        ledgers.set_pilot_launch_hash(hash);
+        for kind in ["limits_changed", "house_adjusted"] {
+            let record = records
+                .iter()
+                .find(|r| {
+                    r.to_line()
+                        .expect("line")
+                        .contains(&format!("\"kind\":\"{kind}\""))
+                })
+                .expect("signed record");
+            let Body::Custody(event) = &record.body else {
+                panic!("event")
+            };
+            if kind == "limits_changed" {
+                ledgers
+                    .change_limits(event, record.position.generation())
+                    .expect("signed mainnet limit change");
+            } else {
+                ledgers
+                    .adjust(event, record.position.generation())
+                    .expect("signed mainnet adjustment");
+            }
+        }
+        ledgers
+            .consume_pilot_signature(event, hash, enrolled.position.generation())
+            .expect("signed enrollment");
+        ledgers
+            .consume_pilot_signature(pause_event, hash, pause.position.generation())
+            .expect("service nonce consumed");
+        ledgers
+            .consume_pilot_signature(pause_event, hash, pause.position.generation())
+            .expect_err("service nonce cannot recur");
+
+        let source: serde_json::Value =
+            serde_json::from_str(&enrolled.to_line().expect("line")).expect("json");
+        let mut duplicate: serde_json::Value =
+            serde_json::from_str(&pause.to_line().expect("line")).expect("json");
+        duplicate["body"]["nonce"] = source["body"]["nonce"].clone();
+        let duplicate = Record::parse_line(&duplicate.to_string()).expect("shape");
+        let Body::Custody(event) = &duplicate.body else {
+            panic!("event")
+        };
+        let error = ledgers
+            .consume_pilot_signature(event, hash, duplicate.position.generation())
+            .expect_err("nonce reused by service pause");
+        assert!(error.to_string().contains("nonce"), "{error}");
+    }
+
+    fn inventory_fixture(kind: &str) -> (Record, CustodyEvent) {
+        let record = pilot_records()
+            .into_iter()
+            .find(|r| {
+                r.to_line()
+                    .expect("line")
+                    .contains(&format!("\"kind\":\"{kind}\""))
+            })
+            .expect("fixture");
+        let Body::Custody(event) = &record.body else {
+            panic!("custody")
+        };
+        (record.clone(), event.clone())
+    }
+
+    fn pilot_ledgers() -> Ledgers {
+        let records = pilot_records();
+        let Body::Launch {
+            custody: Some(terms),
+            ..
+        } = &records[0].body
+        else {
+            panic!("launch")
+        };
+        let mut ledgers =
+            Ledgers::start(terms.clone(), &Engine::new(EngineConfig::spec1())).expect("ledgers");
+        ledgers.set_pilot_launch_hash(records[0].hash().expect("hash"));
+        ledgers
+    }
+
+    #[test]
+    fn seats_and_accounts_enrol_once() {
+        let (record, event) = inventory_fixture("pilot_account_enrolled");
+        let mut ledgers = pilot_ledgers();
+        ledgers
+            .inventory_transition(&event, record.position, record.time)
+            .expect("enrol");
+        ledgers
+            .inventory_transition(&event, record.position, record.time)
+            .expect_err("seat and account already enrolled");
+        let mut changed = event.clone();
+        let CustodyEvent::Pilot(pilot) = &mut changed else {
+            panic!("pilot")
+        };
+        let fbx_journal::PilotEvent::Kind(fbx_journal::PilotKind::PilotAccountEnrolled {
+            seat,
+            ..
+        }) = pilot.as_mut()
+        else {
+            panic!("enrol")
+        };
+        *seat = "maker".to_owned();
+        ledgers
+            .inventory_transition(&changed, record.position, record.time)
+            .expect_err("account already enrolled");
+        let CustodyEvent::Pilot(pilot) = &mut changed else {
+            panic!("pilot")
+        };
+        let fbx_journal::PilotEvent::Kind(fbx_journal::PilotKind::PilotAccountEnrolled {
+            seat,
+            account,
+            ..
+        }) = pilot.as_mut()
+        else {
+            panic!("enrol")
+        };
+        *seat = "retail-1".to_owned();
+        *account = "0000000000000000000000000000a002".to_owned();
+        ledgers
+            .inventory_transition(&changed, record.position, record.time)
+            .expect_err("seat already occupied");
+    }
+
+    #[test]
+    fn wallet_activates_at_its_deadline() {
+        let (record, event) = inventory_fixture("owner_wallet_added");
+        let CustodyEvent::Pilot(pilot) = &event else {
+            panic!("pilot")
+        };
+        let fbx_journal::PilotEvent::Kind(fbx_journal::PilotKind::OwnerWalletAdded {
+            rail,
+            address,
+            active_at,
+            ..
+        }) = pilot.as_ref()
+        else {
+            panic!("wallet")
+        };
+        let active_at = UtcMicros::parse(active_at).expect("time");
+        let before = UtcMicros::new(active_at.get().checked_sub(1).expect("before"));
+        let mut ledgers = pilot_ledgers();
+        ledgers
+            .inventory_transition(&event, record.position, record.time)
+            .expect("add");
+        let wallet = ledgers
+            .key_state
+            .wallets
+            .get(&(rail.to_owned(), address.to_owned()))
+            .expect("the wallet");
+        assert_eq!(
+            wallet.state,
+            WalletStatus::Pending,
+            "a new wallet starts pending"
+        );
+        ledgers.inventory_tick(before);
+        let wallet = ledgers
+            .key_state
+            .wallets
+            .get(&(rail.to_owned(), address.to_owned()))
+            .expect("the wallet");
+        assert_eq!(wallet.state, WalletStatus::Pending, "before its deadline");
+        assert!(!ledgers.active_wallet(rail, address, before));
+        ledgers.inventory_tick(active_at);
+        let wallet = ledgers
+            .key_state
+            .wallets
+            .get(&(rail.to_owned(), address.to_owned()))
+            .expect("the wallet");
+        assert_eq!(
+            wallet.state,
+            WalletStatus::Active,
+            "its deadline activates it"
+        );
+        assert!(ledgers.active_wallet(rail, address, active_at));
+        ledgers
+            .inventory_transition(&event, record.position, record.time)
+            .expect_err("wallet already present");
+    }
+
+    #[test]
+    fn wallet_and_exchange_addresses_cannot_overlap_on_a_network() {
+        let record = pilot_records()
+            .into_iter()
+            .find(|r| {
+                r.to_line()
+                    .expect("line")
+                    .contains("\"kind\":\"owner_wallet_added\"")
+                    && r.to_line().expect("line").contains("USDT/ethereum")
+            })
+            .expect("ethereum wallet");
+        let Body::Custody(event) = &record.body else {
+            panic!("custody")
+        };
+        let CustodyEvent::Pilot(pilot) = event else {
+            panic!("pilot")
+        };
+        let fbx_journal::PilotEvent::Kind(fbx_journal::PilotKind::OwnerWalletAdded {
+            address, ..
+        }) = pilot.as_ref()
+        else {
+            panic!("wallet")
+        };
+        let mut ledgers = pilot_ledgers();
+        ledgers.add_house_address("ETH/ethereum", address, record.position);
+        ledgers
+            .inventory_transition(event, record.position, record.time)
+            .expect_err("house on the same network");
+        let mut ledgers = pilot_ledgers();
+        ledgers.bind(AccountId::new(1), "USDT/ethereum", address, record.position);
+        ledgers
+            .inventory_transition(event, record.position, record.time)
+            .expect_err("deposit on the same network");
+        let mut ledgers = pilot_ledgers();
+        ledgers
+            .inventory_transition(event, record.position, record.time)
+            .expect("wallet");
+        ledgers
+            .check_house_address("ETH/ethereum", address)
+            .expect_err("wallet conflicts with house on ETH rail");
+        ledgers
+            .check_address(AccountId::new(1), "USDT/ethereum", address)
+            .expect_err("wallet conflicts with deposit");
+    }
+
+    #[tokio::test]
+    async fn recovery_suspends_recent_wallets_until_confirmed() {
+        let (record, event) = inventory_fixture("owner_wallet_added");
+        let CustodyEvent::Pilot(pilot) = &event else {
+            panic!("pilot")
+        };
+        let fbx_journal::PilotEvent::Kind(fbx_journal::PilotKind::OwnerWalletAdded {
+            rail,
+            address,
+            active_at,
+            ..
+        }) = pilot.as_ref()
+        else {
+            panic!("wallet")
+        };
+        let deadline = UtcMicros::parse(active_at).expect("deadline");
+        let generation = Generation::new(5);
+        let mut ledgers = pilot_ledgers();
+        ledgers
+            .inventory_transition(&event, record.position, record.time)
+            .expect("add");
+        ledgers.inventory_recovery(record.time, generation);
+        assert!(!ledgers.active_wallet(rail, address, deadline));
+        let (_, mut confirmation) = inventory_fixture("owner_wallet_confirmed");
+        let CustodyEvent::Pilot(pilot) = &mut confirmation else {
+            panic!("pilot")
+        };
+        let fbx_journal::PilotEvent::Kind(fbx_journal::PilotKind::OwnerWalletConfirmed {
+            rail: r,
+            address: a,
+            recovery,
+            ..
+        }) = pilot.as_mut()
+        else {
+            panic!("confirm")
+        };
+        *r = rail.clone();
+        *a = address.clone();
+        *recovery = format!("{:032x}", 6);
+        ledgers
+            .inventory_transition(&confirmation, record.position, deadline)
+            .expect_err("wrong recovery");
+        let CustodyEvent::Pilot(pilot) = &mut confirmation else {
+            panic!("pilot")
+        };
+        let fbx_journal::PilotEvent::Kind(fbx_journal::PilotKind::OwnerWalletConfirmed {
+            recovery,
+            ..
+        }) = pilot.as_mut()
+        else {
+            panic!("confirm")
+        };
+        *recovery = format!("{:032x}", generation.get());
+        ledgers
+            .inventory_transition(&confirmation, record.position, deadline)
+            .expect("confirm");
+        assert!(ledgers.active_wallet(rail, address, deadline));
+        replay_inventory_recovery(rail, address, deadline, confirmation).await;
+    }
+
+    fn operator_signatures(
+        event: &CustodyEvent,
+        launch: RecordHash,
+        generation: Generation,
+    ) -> Vec<fbx_journal::PilotSignature> {
+        use ed25519_dalek::{Signer, SigningKey};
+        use std::fmt::Write;
+        let doc: serde_json::Value = serde_json::from_str(include_str!(
+            "../../fbx-journal/tests/record_lines_mainnet.json"
+        ))
+        .expect("fixture");
+        let message = event
+            .mainnet_signed_message(launch, generation)
+            .expect("signed message");
+        let mut signatures = Vec::new();
+        for secret in doc["operator_secrets"].as_array().expect("secrets") {
+            let secret = secret.as_str().expect("secret");
+            let mut bytes = [0_u8; 32];
+            for (i, byte) in bytes.iter_mut().enumerate() {
+                let start = i.checked_mul(2).expect("offset");
+                *byte = u8::from_str_radix(
+                    secret
+                        .get(start..start.checked_add(2).expect("end"))
+                        .expect("hex"),
+                    16,
+                )
+                .expect("byte");
+            }
+            let key = SigningKey::from_bytes(&bytes);
+            let signature =
+                key.sign(&message)
+                    .to_bytes()
+                    .iter()
+                    .fold(String::new(), |mut output, byte| {
+                        write!(output, "{byte:02x}").expect("write");
+                        output
+                    });
+            signatures.push(fbx_journal::PilotSignature {
+                operator: OperatorKey::from_bytes(key.verifying_key().to_bytes()).to_string(),
+                signature,
+            });
+        }
+        signatures.sort_by(|a, b| a.operator.cmp(&b.operator));
+        signatures
+    }
+
+    fn resign_confirmation(event: &mut CustodyEvent, launch: RecordHash, generation: Generation) {
+        let signatures = operator_signatures(event, launch, generation);
+        let CustodyEvent::Pilot(pilot) = event else {
+            panic!("pilot")
+        };
+        let fbx_journal::PilotEvent::Kind(fbx_journal::PilotKind::OwnerWalletConfirmed {
+            operators,
+            ..
+        }) = pilot.as_mut()
+        else {
+            panic!("confirmation")
+        };
+        *operators = signatures;
+    }
+
+    async fn replay_inventory_recovery(
+        rail: &str,
+        address: &str,
+        deadline: UtcMicros,
+        mut confirmation: CustodyEvent,
+    ) {
+        let records = pilot_records();
+        let (chain, book) = crate::replay::replay(&records[..14], &mut Free)
+            .await
+            .expect("published enrollment and inventory prefix replays");
+        let next_generation = Generation::new(99);
+        let (_, recovery) = fbx_journal::Chain::recover(
+            next_generation,
+            chain.head(),
+            fbx_journal::RecordFormat::Two,
+            vec![],
+            deadline,
+        )
+        .expect("recovery");
+        let (mut chain, recovered) = crate::replay::replay_after(
+            chain,
+            book,
+            &[recovery],
+            &mut Free,
+            [records[0].position.generation()].into_iter().collect(),
+        )
+        .await
+        .expect("recovery replays");
+        assert!(
+            !recovered.owner_wallet_active(rail, address, deadline),
+            "recent wallet suspended on replay"
+        );
+        let CustodyEvent::Pilot(pilot) = &mut confirmation else {
+            panic!("pilot")
+        };
+        let fbx_journal::PilotEvent::Kind(fbx_journal::PilotKind::OwnerWalletConfirmed {
+            recovery,
+            ..
+        }) = pilot.as_mut()
+        else {
+            panic!("confirmation")
+        };
+        *recovery = format!("{:032x}", next_generation.get());
+        resign_confirmation(
+            &mut confirmation,
+            records[0].hash().expect("launch hash"),
+            next_generation,
+        );
+        let before = chain.clone();
+        let confirmation = chain
+            .append(deadline, None, Body::Custody(confirmation))
+            .expect("confirmation record");
+        let (_, confirmed) = crate::replay::replay_after(
+            before,
+            recovered,
+            &[confirmation],
+            &mut Free,
+            [records[0].position.generation(), next_generation]
+                .into_iter()
+                .collect(),
+        )
+        .await
+        .expect("signed confirmation replays");
+        assert!(
+            confirmed.owner_wallet_active(rail, address, deadline),
+            "confirmed wallet activates"
+        );
+    }
+
+    const BTC_ADDRESS: &str = "bc1qgrpwwpudufy6ed46ysxcgcy6njtc4jukq3s3ca";
+    const USDT_ADDRESS: &str = "0x9a58d281102771885551eaa6647100d934e3f8d7";
+    const OTHER_USDT_ADDRESS: &str = "0x0000000000000000000000000000000000000002";
+    const BTC_WALLET: &str = "bc1qjs22q3axflnc3p46jayf92vp7ejtr4mr0yyxme";
+    const BTC_HOUSE: &str = "bc1q7qjvwcn0ae943qldvawkmhaatfvtgxes7mym2g";
+    const USDT_WALLET: &str = "0x2dab38adbaa3000ba2e16914e86cb6b30445cb6b";
+    const USDT_STRANGER: &str = "0x3be124f372021865d8e1c19cc2c721baf7aa25ed";
+    const TETHER: &str = "0xdac17f958d2ee523a2206206994597c13d831ec7";
+    const WALLET_PROOF: &str = "0xababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab";
+
+    fn record_at(index: usize) -> Record {
+        pilot_records().into_iter().nth(index).expect("record")
+    }
+
+    fn apply_pilot(ledgers: &mut Ledgers, record: &Record) -> Result<(), WriterError> {
+        let Body::Custody(event) = &record.body else {
+            panic!("custody")
+        };
+        ledgers.inventory_transition(event, record.position, record.time)
+    }
+
+    fn enrol_a001(ledgers: &mut Ledgers) {
+        let record = record_at(3);
+        apply_pilot(ledgers, &record).expect("enrolment");
+    }
+
+    fn insert_withdrawal(
+        ledgers: &mut Ledgers,
+        id: u64,
+        rail: &str,
+        asset: Asset,
+        kind: AttemptKind,
+        broadcasts: &[BroadcastResult],
+    ) {
+        let at = Position::new(Generation::new(0), 0);
+        let attempt = Attempt {
+            kind,
+            tx: Vec::new(),
+            txid: [0; 32],
+            network_fee: 0,
+            change: None,
+            expiry: None,
+            prepared: at,
+            sent: Some(at),
+            broadcasts: broadcasts.iter().map(|result| (*result, None)).collect(),
+        };
+        ledgers.withdrawals.insert(
+            id,
+            Withdrawal {
+                account: AccountId::new(0xa001),
+                rail: rail.to_owned(),
+                asset,
+                to: String::new(),
+                amount: 1,
+                held: 1,
+                state: State::InFlight,
+                attempts: std::collections::BTreeMap::from([(1, attempt)]),
+                authorized: BTreeMap::new(),
+                broadcasts: Vec::new(),
+                completions: Vec::new(),
+                paid_twice: Vec::new(),
+                failures: Vec::new(),
+                resolutions: Vec::new(),
+                touched: 0,
+            },
+        );
+    }
+
+    fn authorization_fixture(rail: &str, asset: Asset, id: u64) -> Ledgers {
+        let mut ledgers = pilot_ledgers();
+        insert_withdrawal(&mut ledgers, id, rail, asset, AttemptKind::Send, &[]);
+        let w = ledgers.withdrawals.get_mut(&id).expect("withdrawal");
+        w.state = State::Requested;
+        w.attempts.clear();
+        let time = record_at(28).time;
+        ledgers.key_state.wallets.insert(
+            (rail.to_owned(), String::new()),
+            InventoryWallet {
+                state: WalletStatus::Active,
+                added: time,
+                active_at: time,
+                recovery: None,
+                events: Vec::new(),
+            },
+        );
+        ledgers.houses.insert(
+            (rail.to_owned(), "house".to_owned()),
+            Position::new(Generation::new(0), 0),
+        );
+        ledgers
+    }
+
+    fn authorize(
+        ledgers: &mut Ledgers,
+        id: u64,
+        attempt: u64,
+        fence: u64,
+        kind: &str,
+        input: fbx_journal::InputsOrNonce,
+    ) -> Result<(), WriterError> {
+        let event = CustodyEvent::Pilot(Box::new(fbx_journal::PilotEvent::Kind(
+            fbx_journal::PilotKind::AttemptAuthorized {
+                amount: if kind == "cancel" { "0" } else { "1" }.to_owned(),
+                attempt,
+                destination: if kind == "cancel" { "house" } else { "" }.to_owned(),
+                fence,
+                id,
+                inputs_or_nonce: input,
+                kind: kind.to_owned(),
+            },
+        )));
+        ledgers.inventory_transition(
+            &event,
+            Position::new(Generation::new(0), 1),
+            record_at(28).time,
+        )
+    }
+
+    fn resolution_fixture() -> Ledgers {
+        let mut l = authorization_fixture("USDT/ethereum", Asset::Usdt, 1);
+        authorize(
+            &mut l,
+            1,
+            1,
+            1,
+            "send",
+            fbx_journal::InputsOrNonce::Nonce(7),
+        )
+        .expect("authorization");
+        let w = l.withdrawals.get_mut(&1).expect("withdrawal");
+        w.state = State::Sending;
+        w.attempts.insert(
+            1,
+            Attempt {
+                kind: AttemptKind::Send,
+                tx: Vec::new(),
+                txid: [3; 32],
+                network_fee: 2,
+                change: None,
+                expiry: None,
+                prepared: Position::new(Generation::new(0), 2),
+                sent: None,
+                broadcasts: Vec::new(),
+            },
+        );
+        l.held.insert((AccountId::new(0xa001), Asset::Usdt), 1);
+        l.set_flag("USDT/ethereum", RailFlag::Paused, true);
+        l
+    }
+
+    fn resolve_fixture(
+        l: &mut Ledgers,
+        outcome: &str,
+        occurrence: u64,
+        seq: u64,
+    ) -> Result<(), WriterError> {
+        let mut record = record_at(43);
+        let Body::Custody(CustodyEvent::Pilot(pilot)) = &mut record.body else {
+            panic!("pilot")
+        };
+        let fbx_journal::PilotEvent::Kind(fbx_journal::PilotKind::AttemptResolved {
+            id,
+            outcome: value,
+            occurrence: n,
+            ..
+        }) = pilot.as_mut()
+        else {
+            panic!("resolution")
+        };
+        *id = 1;
+        *value = outcome.to_owned();
+        *n = occurrence;
+        let Body::Custody(event) = &record.body else {
+            panic!("custody")
+        };
+        l.inventory_transition(event, Position::new(Generation::new(0), seq), record.time)
+    }
+
+    fn withdrawal_prepared(
+        id: u64,
+        attempt: u64,
+        kind: AttemptKind,
+        txid: [u8; 32],
+        network_fee: u128,
+    ) -> CustodyEvent {
+        CustodyEvent::WithdrawalPrepared {
+            id,
+            attempt,
+            kind,
+            change: None,
+            expiry: None,
+            network_fee,
+            tx: Vec::new(),
+            txid,
+        }
+    }
+
+    fn proof(spenders: &[(u64, [u8; 32])]) -> Vec<ProofAttempt> {
+        spenders
+            .iter()
+            .map(|(attempt, txid)| ProofAttempt {
+                attempt: *attempt,
+                spenders: vec![fbx_journal::Spender {
+                    block: Block {
+                        hash: [1; 32],
+                        height: 1,
+                    },
+                    txid: *txid,
+                }],
+            })
+            .collect()
+    }
+
+    fn live_send_and_bump() -> Ledgers {
+        let mut l = authorization_fixture("USDT/ethereum", Asset::Usdt, 1);
+        authorize(
+            &mut l,
+            1,
+            1,
+            1,
+            "send",
+            fbx_journal::InputsOrNonce::Nonce(7),
+        )
+        .expect("send");
+        l.prepare_check(1, 1, AttemptKind::Send)
+            .expect("preparing the send");
+        l.prepared(
+            &withdrawal_prepared(1, 1, AttemptKind::Send, [3; 32], 11),
+            Position::new(Generation::new(0), 31),
+        )
+        .expect("prepared send");
+        l.sent_check(1, 1, &[3; 32]).expect("sending the send");
+        l.sent(1, 1, Position::new(Generation::new(0), 32))
+            .expect("sent send");
+        authorize(
+            &mut l,
+            1,
+            2,
+            1,
+            "bump",
+            fbx_journal::InputsOrNonce::Nonce(7),
+        )
+        .expect("bump");
+        l.prepare_check(1, 2, AttemptKind::Bump)
+            .expect("preparing the bump");
+        l.prepared(
+            &withdrawal_prepared(1, 2, AttemptKind::Bump, [4; 32], 13),
+            Position::new(Generation::new(0), 33),
+        )
+        .expect("prepared bump");
+        l
+    }
+
+    fn rlp_string(bytes: &[u8]) -> Vec<u8> {
+        if bytes.len() == 1 && bytes[0] < 128 {
+            return bytes.to_vec();
+        }
+        let mut out = if bytes.len() < 56 {
+            vec![
+                u8::try_from(bytes.len())
+                    .expect("short string")
+                    .checked_add(0x80)
+                    .expect("short string header"),
+            ]
+        } else {
+            let length = u32::try_from(bytes.len())
+                .expect("string length")
+                .to_be_bytes();
+            let skip = length.iter().take_while(|byte| **byte == 0).count();
+            let mut head = vec![
+                u8::try_from(4_usize.checked_sub(skip).expect("length bytes"))
+                    .expect("length bytes")
+                    .checked_add(0xb7)
+                    .expect("long string header"),
+            ];
+            head.extend_from_slice(&length[skip..]);
+            head
+        };
+        out.extend_from_slice(bytes);
+        out
+    }
+
+    fn rlp_list(items: &[Vec<u8>]) -> Vec<u8> {
+        let payload: Vec<u8> = items.concat();
+        let mut out = if payload.len() < 56 {
+            vec![
+                u8::try_from(payload.len())
+                    .expect("short list")
+                    .checked_add(0xc0)
+                    .expect("short list header"),
+            ]
+        } else {
+            let length = u32::try_from(payload.len())
+                .expect("list length")
+                .to_be_bytes();
+            let skip = length.iter().take_while(|byte| **byte == 0).count();
+            let mut head = vec![
+                u8::try_from(4_usize.checked_sub(skip).expect("length bytes"))
+                    .expect("length bytes")
+                    .checked_add(0xf7)
+                    .expect("long list header"),
+            ];
+            head.extend_from_slice(&length[skip..]);
+            head
+        };
+        out.extend_from_slice(&payload);
+        out
+    }
+
+    fn uint(value: u128) -> Vec<u8> {
+        let bytes = value.to_be_bytes();
+        let skip = bytes.iter().take_while(|byte| **byte == 0).count();
+        rlp_string(&bytes[skip..])
+    }
+
+    fn ethereum_cancel(
+        nonce: u128,
+        to: [u8; 20],
+        gas: u128,
+        max_fee: u128,
+    ) -> (Vec<u8>, [u8; 32], u128) {
+        let items = [
+            uint(1),
+            uint(nonce),
+            uint(1_000_000_000),
+            uint(max_fee),
+            uint(gas),
+            rlp_string(&to),
+            uint(0),
+            rlp_string(&[]),
+            rlp_list(&[]),
+            uint(0),
+            uint(1),
+            uint(1),
+        ];
+        let mut tx = vec![2];
+        tx.extend_from_slice(&rlp_list(&items));
+        let parsed =
+            fbx_journal::ethereum_transaction(&tx).expect("a canonical type-2 transaction");
+        let mut txid = [0; 32];
+        for (byte, chunk) in txid.iter_mut().zip(parsed.txid.as_bytes().chunks_exact(2)) {
+            *byte = u8::from_str_radix(std::str::from_utf8(chunk).expect("hex"), 16)
+                .expect("hex digit");
+        }
+        (tx, txid, gas.checked_mul(max_fee).expect("network fee"))
+    }
+
+    #[tokio::test]
+    async fn paid_resolution_books_and_reopens_like_completion() {
+        let mut l = resolution_fixture();
+        resolve_fixture(&mut l, "paid", 1, 3).expect("paid resolution");
+        assert_eq!(l.withdrawals[&1].state, State::Completed);
+        assert_eq!(l.held.get(&(AccountId::new(0xa001), Asset::Usdt)), None);
+        assert_eq!(l.house.get(&Asset::Eth), Some(&-2));
+        l.reopen_check(1, 1, 1).expect("reopen check");
+        l.reopened(1, 1, 1, Position::new(Generation::new(0), 4))
+            .expect("reopen");
+        assert_eq!(l.withdrawals[&1].state, State::Sending);
+        assert_eq!(l.held.get(&(AccountId::new(0xa001), Asset::Usdt)), Some(&1));
+        assert_eq!(l.house.get(&Asset::Eth), Some(&0));
+        assert_eq!(l.occurrence(1, 1).expect("occurrence"), 2);
+        let records = pilot_records();
+        crate::replay::replay(&records[..46], &mut Free)
+            .await
+            .expect("mainnet resolution and balance blocks replay");
+    }
+
+    #[test]
+    fn not_paid_resolution_books_and_reverses_only_the_fee() {
+        let mut l = resolution_fixture();
+        resolve_fixture(&mut l, "not_paid", 1, 3).expect("not paid resolution");
+        assert_eq!(l.withdrawals[&1].state, State::InFlight);
+        assert_eq!(l.held.get(&(AccountId::new(0xa001), Asset::Usdt)), Some(&1));
+        assert_eq!(l.house.get(&Asset::Eth), Some(&-2));
+        l.fail_check(1, &[], 0)
+            .expect("dead attempt needs no failure proof");
+        let landing = Landing {
+            attempt: 1,
+            txid: [3; 32],
+            block: Block {
+                hash: [0; 32],
+                height: 1,
+            },
+            network_fee: 2,
+        };
+        l.complete_check(1, landing)
+            .expect_err("a live resolution forbids completion");
+        let w = l.withdrawals.get_mut(&1).expect("withdrawal");
+        w.completions.push(outcome(
+            Landing {
+                attempt: 2,
+                ..landing
+            },
+            1,
+            Position::new(Generation::new(0), 3),
+        ));
+        l.paid_twice_check(1, landing, 1)
+            .expect_err("a live resolution forbids paid twice");
+        l.withdrawals
+            .get_mut(&1)
+            .expect("withdrawal")
+            .completions
+            .clear();
+        let heights = l
+            .terms
+            .rails()
+            .iter()
+            .filter(|rail| rail_asset(&rail.id) == Some(Asset::Usdt))
+            .map(|rail| RailHeight {
+                rail: rail.id.clone(),
+                block: Block {
+                    hash: [0; 32],
+                    height: 1,
+                },
+            })
+            .collect();
+        let mut reconciliation = CustodyEvent::Reconciliation {
+            asset: Asset::Usdt,
+            cut: Position::new(Generation::new(0), 3),
+            difference: 0,
+            holdings: 0,
+            owed: 0,
+            heights,
+            final_unjournaled_in: Vec::new(),
+            final_unjournaled_out: vec![FinalOut {
+                id: 1,
+                attempt: 1,
+                amount: 1,
+            }],
+            foreign: Vec::new(),
+        };
+        l.entries_check(&reconciliation)
+            .expect_err("live resolution at cut");
+        if let CustodyEvent::Reconciliation { cut, .. } = &mut reconciliation {
+            *cut = Position::new(Generation::new(0), 2);
+        }
+        l.entries_check(&reconciliation)
+            .expect("cut precedes resolution");
+        l.reopen_check(1, 1, 1).expect("reopen check");
+        l.reopened(1, 1, 1, Position::new(Generation::new(0), 4))
+            .expect("reopen");
+        assert_eq!(l.withdrawals[&1].state, State::Sending);
+        assert_eq!(l.house.get(&Asset::Eth), Some(&0));
+        assert_eq!(l.occurrence(1, 1).expect("occurrence"), 2);
+        if let CustodyEvent::Reconciliation { cut, .. } = &mut reconciliation {
+            *cut = Position::new(Generation::new(0), 3);
+        }
+        l.entries_check(&reconciliation)
+            .expect_err("resolution was live at the earlier cut");
+        if let CustodyEvent::Reconciliation { cut, .. } = &mut reconciliation {
+            *cut = Position::new(Generation::new(0), 4);
+        }
+        l.entries_check(&reconciliation)
+            .expect("resolution ended at the cut");
+    }
+
+    #[test]
+    fn resolution_requires_pause_and_one_live_nonce() {
+        let mut l = resolution_fixture();
+        l.set_flag("USDT/ethereum", RailFlag::Paused, false);
+        resolve_fixture(&mut l, "not_paid", 1, 3).expect_err("unpaused rail");
+        l.set_flag("USDT/ethereum", RailFlag::Paused, true);
+        let w = l.withdrawals.get_mut(&1).expect("withdrawal");
+        let mut other = w.authorized[&1].clone();
+        other.input = fbx_journal::InputsOrNonce::Nonce(8);
+        w.authorized.insert(2, other);
+        resolve_fixture(&mut l, "not_paid", 1, 3).expect_err("two live nonces");
+    }
+
+    #[test]
+    fn a_resolution_takes_one_live_nonce_but_a_dead_attempt_still_uses_its_nonce() {
+        let mut l = resolution_fixture();
+        authorize(
+            &mut l,
+            1,
+            2,
+            1,
+            "cancel",
+            fbx_journal::InputsOrNonce::Nonce(7),
+        )
+        .expect("a cancel at the send's nonce");
+        resolve_fixture(&mut l, "not_paid", 1, 3)
+            .expect("a resolution with a second live attempt at its nonce");
+        assert!(!live_authorization(&l.withdrawals[&1], 1));
+        l.set_flag("USDT/ethereum", RailFlag::Paused, false);
+        let error = authorize(
+            &mut l,
+            1,
+            3,
+            2,
+            "send",
+            fbx_journal::InputsOrNonce::Nonce(7),
+        )
+        .expect_err("a send at a dead attempt's nonce");
+        assert!(error.to_string().contains("conflict"), "{error}");
+    }
+
+    #[test]
+    fn reopened_resolution_revives_its_nonce() {
+        let mut l = resolution_fixture();
+        resolve_fixture(&mut l, "not_paid", 1, 3).expect("resolution");
+        assert!(!live_authorization(&l.withdrawals[&1], 1));
+        l.set_flag("USDT/ethereum", RailFlag::Paused, false);
+        authorize(
+            &mut l,
+            1,
+            2,
+            2,
+            "send",
+            fbx_journal::InputsOrNonce::Nonce(8),
+        )
+        .expect("new nonce");
+        l.reopened(1, 1, 1, Position::new(Generation::new(0), 4))
+            .expect("reopen");
+        assert_eq!(l.withdrawals[&1].state, State::InFlight);
+        assert!(live_authorization(&l.withdrawals[&1], 1));
+        l.set_flag("USDT/ethereum", RailFlag::Paused, true);
+        resolve_fixture(&mut l, "not_paid", 2, 5).expect_err("revived nonce alongside new nonce");
+    }
+
+    fn another_withdrawal(l: &mut Ledgers, id: u64, rail: &str, asset: Asset) {
+        insert_withdrawal(l, id, rail, asset, AttemptKind::Send, &[]);
+        let w = l.withdrawals.get_mut(&id).expect("withdrawal");
+        w.state = State::Requested;
+        w.attempts.clear();
+        let time = record_at(28).time;
+        l.key_state.wallets.insert(
+            (rail.to_owned(), String::new()),
+            InventoryWallet {
+                state: WalletStatus::Active,
+                added: time,
+                active_at: time,
+                recovery: None,
+                events: Vec::new(),
+            },
+        );
+        l.houses.insert(
+            (rail.to_owned(), "house".to_owned()),
+            Position::new(Generation::new(0), 0),
+        );
+    }
+
+    #[test]
+    fn a_dead_not_paid_nonce_stays_reserved_for_another_withdrawal() {
+        let mut l = resolution_fixture();
+        resolve_fixture(&mut l, "not_paid", 1, 3).expect("a not-paid receipt");
+        assert!(!live_authorization(&l.withdrawals[&1], 1));
+        another_withdrawal(&mut l, 2, "ETH/ethereum", Asset::Eth);
+        let error = authorize(
+            &mut l,
+            2,
+            1,
+            1,
+            "send",
+            fbx_journal::InputsOrNonce::Nonce(7),
+        )
+        .expect_err("a nonce a live not-paid receipt used");
+        assert!(error.to_string().contains("reserved"), "{error}");
+    }
+
+    #[test]
+    fn a_reopened_not_paid_attempt_is_live_after_a_failure() {
+        let mut l = resolution_fixture();
+        resolve_fixture(&mut l, "not_paid", 1, 3).expect("resolution");
+        l.fail_check(1, &[], 0)
+            .expect("a dead attempt needs no proof");
+        l.failed(1, 1, &[], 0, Position::new(Generation::new(0), 4))
+            .expect("failure");
+        assert_eq!(l.withdrawals[&1].state, State::Failed);
+        l.reopen_check(1, 1, 1).expect("reopen check");
+        l.reopened(1, 1, 1, Position::new(Generation::new(0), 5))
+            .expect("reopen");
+        assert_eq!(l.withdrawals[&1].state, State::Failed);
+        assert!(
+            live_authorization(&l.withdrawals[&1], 1),
+            "the reopened attempt is live after a failure"
+        );
+        another_withdrawal(&mut l, 2, "ETH/ethereum", Asset::Eth);
+        let error = authorize(
+            &mut l,
+            2,
+            1,
+            1,
+            "send",
+            fbx_journal::InputsOrNonce::Nonce(7),
+        )
+        .expect_err("a revived nonce");
+        assert!(error.to_string().contains("reserved"), "{error}");
+    }
+
+    #[test]
+    fn a_reopened_not_paid_attempt_is_live_after_a_completion() {
+        let mut l = resolution_fixture();
+        resolve_fixture(&mut l, "not_paid", 1, 3).expect("resolution");
+        let landing = Landing {
+            attempt: 2,
+            txid: [4; 32],
+            block: Block {
+                hash: [0; 32],
+                height: 1,
+            },
+            network_fee: 2,
+        };
+        l.withdrawals
+            .get_mut(&1)
+            .expect("withdrawal")
+            .attempts
+            .insert(
+                2,
+                Attempt {
+                    kind: AttemptKind::Send,
+                    tx: Vec::new(),
+                    txid: [4; 32],
+                    network_fee: 2,
+                    change: None,
+                    expiry: None,
+                    prepared: Position::new(Generation::new(0), 3),
+                    sent: None,
+                    broadcasts: Vec::new(),
+                },
+            );
+        let Outcomes::New(_, occurrence) = l.complete_check(1, landing).expect("completion check")
+        else {
+            panic!("new")
+        };
+        l.completed(1, occurrence, landing, Position::new(Generation::new(0), 4))
+            .expect("completion");
+        assert_eq!(l.withdrawals[&1].state, State::Completed);
+        l.reopen_check(1, 1, 1).expect("reopen check");
+        l.reopened(1, 1, 1, Position::new(Generation::new(0), 5))
+            .expect("reopen");
+        assert_eq!(l.withdrawals[&1].state, State::Completed);
+        assert!(
+            live_authorization(&l.withdrawals[&1], 1),
+            "the reopened attempt is live after a completion"
+        );
+        another_withdrawal(&mut l, 2, "ETH/ethereum", Asset::Eth);
+        let error = authorize(
+            &mut l,
+            2,
+            1,
+            1,
+            "send",
+            fbx_journal::InputsOrNonce::Nonce(7),
+        )
+        .expect_err("a revived nonce");
+        assert!(error.to_string().contains("reserved"), "{error}");
+    }
+
+    #[test]
+    fn authorization_numbers_and_fences_never_go_backwards() {
+        let mut l = authorization_fixture("USDT/ethereum", Asset::Usdt, 1);
+        assert!(
+            authorize(
+                &mut l,
+                1,
+                2,
+                2,
+                "send",
+                fbx_journal::InputsOrNonce::Nonce(1)
+            )
+            .is_err()
+        );
+        authorize(
+            &mut l,
+            1,
+            1,
+            2,
+            "send",
+            fbx_journal::InputsOrNonce::Nonce(1),
+        )
+        .expect("first");
+        assert!(
+            authorize(
+                &mut l,
+                1,
+                2,
+                1,
+                "cancel",
+                fbx_journal::InputsOrNonce::Nonce(1)
+            )
+            .is_err()
+        );
+        authorize(
+            &mut l,
+            1,
+            2,
+            2,
+            "cancel",
+            fbx_journal::InputsOrNonce::Nonce(1),
+        )
+        .expect("cancel");
+    }
+
+    #[test]
+    fn bitcoin_replacements_conflict_with_every_live_attempt() {
+        let mut l = authorization_fixture("BTC/bitcoin", Asset::Btc, 1);
+        let input = |vout| {
+            fbx_journal::InputsOrNonce::Outpoints(vec![fbx_journal::Outpoint {
+                txid: "00".repeat(32),
+                vout,
+            }])
+        };
+        authorize(&mut l, 1, 1, 1, "send", input(0)).expect("first");
+        assert!(authorize(&mut l, 1, 2, 1, "cancel", input(1)).is_err());
+        authorize(&mut l, 1, 2, 1, "cancel", input(0)).expect("conflict");
+    }
+
+    #[test]
+    fn ethereum_reservations_are_shared_across_rails() {
+        let mut l = authorization_fixture("USDT/ethereum", Asset::Usdt, 1);
+        authorize(
+            &mut l,
+            1,
+            1,
+            1,
+            "send",
+            fbx_journal::InputsOrNonce::Nonce(4),
+        )
+        .expect("first");
+        insert_withdrawal(
+            &mut l,
+            2,
+            "ETH/ethereum",
+            Asset::Eth,
+            AttemptKind::Send,
+            &[],
+        );
+        let w = l.withdrawals.get_mut(&2).expect("withdrawal");
+        w.state = State::Requested;
+        w.attempts.clear();
+        let time = record_at(28).time;
+        l.key_state.wallets.insert(
+            ("ETH/ethereum".to_owned(), String::new()),
+            InventoryWallet {
+                state: WalletStatus::Active,
+                added: time,
+                active_at: time,
+                recovery: None,
+                events: Vec::new(),
+            },
+        );
+        assert!(
+            authorize(
+                &mut l,
+                2,
+                1,
+                1,
+                "send",
+                fbx_journal::InputsOrNonce::Nonce(4)
+            )
+            .is_err()
+        );
+        authorize(
+            &mut l,
+            2,
+            1,
+            1,
+            "send",
+            fbx_journal::InputsOrNonce::Nonce(5),
+        )
+        .expect("new nonce");
+    }
+
+    #[test]
+    fn preparation_matches_authorization_and_house_change() {
+        let mut l = authorization_fixture("BTC/bitcoin", Asset::Btc, 27);
+        let auth_record = record_at(28);
+        let Body::Custody(CustodyEvent::Pilot(pilot)) = &auth_record.body else {
+            panic!("authorization")
+        };
+        let fbx_journal::PilotEvent::Kind(fbx_journal::PilotKind::AttemptAuthorized {
+            kind,
+            destination,
+            amount,
+            inputs_or_nonce,
+            fence,
+            ..
+        }) = pilot.as_ref()
+        else {
+            panic!("authorization")
+        };
+        l.withdrawals
+            .get_mut(&27)
+            .expect("withdrawal")
+            .authorized
+            .insert(
+                1,
+                Authorization {
+                    kind: kind.clone(),
+                    destination: destination.clone(),
+                    amount: amount.clone(),
+                    input: inputs_or_nonce.clone(),
+                    fence: *fence,
+                    position: Position::new(Generation::new(0), 0),
+                },
+            );
+        l.houses.insert(
+            ("BTC/bitcoin".to_owned(), BTC_HOUSE.to_owned()),
+            auth_record.position,
+        );
+        let prepared = record_at(29);
+        let time = prepared.time;
+        let Body::Custody(event) = &prepared.body else {
+            panic!("preparation")
+        };
+        l.prepare_event_check(event, time).expect("vector terms");
+        let mut changed_terms = event.clone();
+        let CustodyEvent::Pilot(pilot) = &mut changed_terms else {
+            panic!("preparation")
+        };
+        let fbx_journal::PilotEvent::Prepared { base, .. } = pilot.as_mut() else {
+            panic!("preparation")
+        };
+        let CustodyEvent::WithdrawalPrepared { change, .. } = base.as_mut() else {
+            panic!("preparation")
+        };
+        *change = None;
+        l.prepare_event_check(&changed_terms, time)
+            .expect_err("a change output other than the authorized change");
+        l.withdrawals
+            .get_mut(&27)
+            .expect("withdrawal")
+            .authorized
+            .get_mut(&1)
+            .expect("authorization")
+            .amount = "20001".to_owned();
+        l.prepare_event_check(event, time)
+            .expect_err("an output amount other than the authorized amount");
+        l.withdrawals
+            .get_mut(&27)
+            .expect("withdrawal")
+            .authorized
+            .get_mut(&1)
+            .expect("authorization")
+            .amount = amount.clone();
+        let newest = l
+            .withdrawals
+            .get(&27)
+            .expect("withdrawal")
+            .authorized
+            .get(&1)
+            .expect("authorization")
+            .clone();
+        l.withdrawals
+            .get_mut(&27)
+            .expect("withdrawal")
+            .authorized
+            .insert(2, newest);
+        l.prepare_event_check(event, time)
+            .expect_err("a preparation of an attempt that is not the newest authorization");
+        l.withdrawals
+            .get_mut(&27)
+            .expect("withdrawal")
+            .authorized
+            .remove(&2);
+        l.key_state.highest_fence = fence.saturating_add(1);
+        l.prepare_event_check(event, time)
+            .expect_err("a fence below the journal's newest");
+        l.key_state.highest_fence = *fence;
+        l.houses
+            .remove(&("BTC/bitcoin".to_owned(), BTC_HOUSE.to_owned()));
+        l.prepare_event_check(event, time)
+            .expect_err("a change output that does not pay the rail's house");
+    }
+
+    fn prepared_base_mut(event: &mut CustodyEvent) -> &mut CustodyEvent {
+        let CustodyEvent::Pilot(pilot) = event else {
+            panic!("pilot")
+        };
+        let fbx_journal::PilotEvent::Prepared { base, .. } = pilot.as_mut() else {
+            panic!("prepared")
+        };
+        base.as_mut()
+    }
+
+    #[test]
+    fn preparation_requires_an_active_owner_wallet_at_its_time() {
+        let mut l = authorization_fixture("BTC/bitcoin", Asset::Btc, 27);
+        let auth_record = record_at(28);
+        let Body::Custody(CustodyEvent::Pilot(pilot)) = &auth_record.body else {
+            panic!("authorization")
+        };
+        let fbx_journal::PilotEvent::Kind(fbx_journal::PilotKind::AttemptAuthorized {
+            kind,
+            destination,
+            amount,
+            inputs_or_nonce,
+            fence,
+            ..
+        }) = pilot.as_ref()
+        else {
+            panic!("authorization")
+        };
+        let withdrawal = l.withdrawals.get_mut(&27).expect("withdrawal");
+        withdrawal.to = BTC_WALLET.to_owned();
+        withdrawal.authorized.insert(
+            1,
+            Authorization {
+                kind: kind.clone(),
+                destination: destination.clone(),
+                amount: amount.clone(),
+                input: inputs_or_nonce.clone(),
+                fence: *fence,
+                position: auth_record.position,
+            },
+        );
+        l.houses.insert(
+            ("BTC/bitcoin".to_owned(), BTC_HOUSE.to_owned()),
+            auth_record.position,
+        );
+        let prepared = record_at(29);
+        let time = prepared.time;
+        let Body::Custody(event) = &prepared.body else {
+            panic!("preparation")
+        };
+        l.key_state.wallets.insert(
+            ("BTC/bitcoin".to_owned(), BTC_WALLET.to_owned()),
+            InventoryWallet {
+                state: WalletStatus::Active,
+                added: time,
+                active_at: time,
+                recovery: None,
+                events: Vec::new(),
+            },
+        );
+        l.prepare_event_check(event, time)
+            .expect("an active destination wallet");
+        let wallet = l
+            .key_state
+            .wallets
+            .get_mut(&("BTC/bitcoin".to_owned(), BTC_WALLET.to_owned()))
+            .expect("wallet");
+        wallet.state = WalletStatus::Pending;
+        wallet.active_at = UtcMicros::new(time.get().saturating_add(1));
+        l.prepare_event_check(event, time)
+            .expect_err("a destination wallet that is not active until later");
+        l.key_state
+            .wallets
+            .get_mut(&("BTC/bitcoin".to_owned(), BTC_WALLET.to_owned()))
+            .expect("wallet")
+            .state = WalletStatus::Removed;
+        l.prepare_event_check(event, time)
+            .expect_err("a preparation after the destination wallet's removal");
+        let mut cancel = event.clone();
+        if let CustodyEvent::WithdrawalPrepared { kind, .. } = prepared_base_mut(&mut cancel) {
+            *kind = AttemptKind::Cancel;
+        }
+        l.withdrawals
+            .get_mut(&27)
+            .expect("withdrawal")
+            .authorized
+            .get_mut(&1)
+            .expect("authorization")
+            .kind = "cancel".to_owned();
+        let error = l
+            .prepare_event_check(&cancel, time)
+            .expect_err("a cancel whose signed terms differ");
+        assert!(
+            !error.to_string().contains("active owner wallet"),
+            "a cancel is exempt from the destination inventory: {error}"
+        );
+        assert!(error.to_string().contains("signed terms"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_preparation_after_the_destination_wallet_s_removal_is_refused_live_and_on_replay() {
+        let records = pilot_records();
+        let generation = records[0].position.generation();
+        let launch = records[0].hash().expect("launch hash");
+        let (chain, book) = crate::replay::replay(&records[..29], &mut Free)
+            .await
+            .expect("the journal through the authorization replays");
+        let mut removal = CustodyEvent::Pilot(Box::new(fbx_journal::PilotEvent::Kind(
+            fbx_journal::PilotKind::OwnerWalletRemoved {
+                address: BTC_WALLET.to_owned(),
+                nonce: format!("{:032x}", 0x5eed_0001_u128),
+                operators: Vec::new(),
+                rail: "BTC/bitcoin".to_owned(),
+            },
+        )));
+        let signatures = operator_signatures(&removal, launch, generation);
+        let CustodyEvent::Pilot(pilot) = &mut removal else {
+            panic!("pilot")
+        };
+        let fbx_journal::PilotEvent::Kind(fbx_journal::PilotKind::OwnerWalletRemoved {
+            operators,
+            ..
+        }) = pilot.as_mut()
+        else {
+            panic!("removal")
+        };
+        *operators = signatures;
+        let time = records[29].time;
+        let before = chain.clone();
+        let mut chain = chain;
+        let removal = chain
+            .append(time, None, Body::Custody(removal))
+            .expect("removal record");
+        let (mut chain, mut book) = crate::replay::replay_after(
+            before,
+            book,
+            &[removal],
+            &mut Free,
+            [generation].into_iter().collect(),
+        )
+        .await
+        .expect("the removal replays");
+        let Body::Custody(event) = &records[29].body else {
+            panic!("preparation")
+        };
+        let mut tx = crate::book::Tx::new(chain.clone(), time);
+        let error = book
+            .prepare(&mut tx, event)
+            .expect_err("a live preparation after the destination wallet's removal");
+        assert!(error.to_string().contains("active owner wallet"), "{error}");
+        assert!(
+            tx.records.is_empty(),
+            "a refused preparation writes no record"
+        );
+        let replayed = chain
+            .append(time, records[29].account, Body::Custody(event.clone()))
+            .expect("preparation record");
+        let error = crate::replay::replay_after(
+            chain,
+            book,
+            &[replayed],
+            &mut Free,
+            [generation].into_iter().collect(),
+        )
+        .await
+        .expect_err("a replayed preparation after the destination wallet's removal");
+        assert!(error.to_string().contains("active owner wallet"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_repeat_preparation_answers_only_the_first_record_s_terms() {
+        let records = pilot_records();
+        let (chain, mut book) = crate::replay::replay(&records[..29], &mut Free)
+            .await
+            .expect("the journal through the authorization replays");
+        let Body::Custody(event) = &records[29].body else {
+            panic!("preparation")
+        };
+        let mut tx = crate::book::Tx::new(chain, records[29].time);
+        let first = book.prepare(&mut tx, event).expect("the first preparation");
+        let written = tx.records.len();
+        assert_eq!(
+            book.prepare(&mut tx, event)
+                .expect("the first record's terms repeat"),
+            first
+        );
+        assert_eq!(tx.records.len(), written, "a repeat writes no record");
+        let mut other_kind = event.clone();
+        if let CustodyEvent::WithdrawalPrepared { kind, .. } = prepared_base_mut(&mut other_kind) {
+            *kind = AttemptKind::Bump;
+        }
+        let error = book
+            .prepare(&mut tx, &other_kind)
+            .expect_err("a repeat preparation with a different kind");
+        assert!(error.to_string().contains("different terms"), "{error}");
+        let mut other_tx = event.clone();
+        if let CustodyEvent::WithdrawalPrepared { tx: bytes, .. } = prepared_base_mut(&mut other_tx)
+        {
+            bytes.push(0);
+        }
+        let error = book
+            .prepare(&mut tx, &other_tx)
+            .expect_err("a repeat preparation with different signed bytes");
+        assert!(error.to_string().contains("different terms"), "{error}");
+        assert_eq!(tx.records.len(), written, "a refusal writes no record");
+    }
+
+    #[test]
+    fn broadcast_retry_returns_the_previous_result() {
+        let mut l = pilot_ledgers();
+        insert_withdrawal(&mut l, 1, "BTC/bitcoin", Asset::Btc, AttemptKind::Send, &[]);
+        let at = Position::new(Generation::new(0), 5);
+        l.broadcast(1, 1, BroadcastResult::Broadcast, None, at)
+            .expect("broadcast");
+        assert_eq!(
+            l.broadcast_retry(1, 1, BroadcastResult::Broadcast),
+            Some(at)
+        );
+        assert_eq!(l.broadcast_retry(1, 1, BroadcastResult::Refused), None);
+    }
+
+    #[tokio::test]
+    async fn a_duplicate_broadcast_result_answers_the_first_record_and_writes_none() {
+        let records = pilot_records();
+        let generation = records[0].position.generation();
+        let (chain, mut book) = crate::replay::replay(&records[..30], &mut Free)
+            .await
+            .expect("the journal through the preparation replays");
+        let time = records[29].time;
+        let mut tx = crate::book::Tx::new(chain, time);
+        let first = book
+            .broadcast(&mut tx, 27, 1, BroadcastResult::Broadcast, None)
+            .expect("a broadcast");
+        assert_eq!(tx.records.len(), 1, "the first broadcast writes one record");
+        assert_eq!(
+            book.broadcast(&mut tx, 27, 1, BroadcastResult::Broadcast, None)
+                .expect("a duplicate result"),
+            first
+        );
+        assert_eq!(tx.records.len(), 1, "a duplicate result writes no record");
+        let written = tx.records[0].clone();
+        let (chain, book) = crate::replay::replay(&records[..30], &mut Free)
+            .await
+            .expect("the journal replays again");
+        let before = chain.clone();
+        let mut chain = chain;
+        let replayed = chain
+            .append(written.time, written.account, written.body.clone())
+            .expect("the broadcast record");
+        assert_eq!(replayed, written, "the record appended again");
+        crate::replay::replay_after(
+            before,
+            book,
+            &[replayed],
+            &mut Free,
+            [generation].into_iter().collect(),
+        )
+        .await
+        .expect("replay writes the same broadcast record");
+    }
+
+    #[tokio::test]
+    async fn the_book_refuses_an_authorization_at_a_nonce_another_withdrawal_reserves() {
+        let records = pilot_records();
+        let generation = records[0].position.generation();
+        let account = AccountId::new(0xa001);
+        let to = "0x2dab38adbaa3000ba2e16914e86cb6b30445cb6b";
+        let (chain, mut book) = crate::replay::replay(&records[..39], &mut Free)
+            .await
+            .expect("the journal through the USDT authorization replays");
+        let time = UtcMicros::new(records[38].time.get().saturating_add(60_000_000));
+        let mut tx = crate::book::Tx::new(chain, time);
+        let id = book
+            .request_withdrawal(&mut tx, account, "USDT/ethereum", to, 1_000_000, 3)
+            .expect("a second request")
+            .seq();
+        assert_eq!(
+            tx.records.len(),
+            2,
+            "the request writes its record and the hold's balance"
+        );
+        let written = tx.records.clone();
+        let authorization = CustodyEvent::Pilot(Box::new(fbx_journal::PilotEvent::Kind(
+            fbx_journal::PilotKind::AttemptAuthorized {
+                amount: "1000000".to_owned(),
+                attempt: 1,
+                destination: to.to_owned(),
+                fence: 3,
+                id,
+                inputs_or_nonce: fbx_journal::InputsOrNonce::Nonce(0),
+                kind: "send".to_owned(),
+            },
+        )));
+        let error = book
+            .pilot_inventory(&mut tx, authorization.clone())
+            .expect_err("a nonce a live attempt of another withdrawal took");
+        assert!(error.to_string().contains("reserved"), "{error}");
+        assert_eq!(
+            tx.records.len(),
+            2,
+            "a refused authorization writes no record"
+        );
+        let (chain, book) = crate::replay::replay(&records[..39], &mut Free)
+            .await
+            .expect("the journal replays again");
+        let (mut chain, book) = crate::replay::replay_after(
+            chain,
+            book,
+            &written,
+            &mut Free,
+            [generation].into_iter().collect(),
+        )
+        .await
+        .expect("the second request replays");
+        let before = chain.clone();
+        let record = chain
+            .append(time, Some(account), Body::Custody(authorization))
+            .expect("the authorization record");
+        let error = crate::replay::replay_after(
+            before,
+            book,
+            &[record],
+            &mut Free,
+            [generation].into_iter().collect(),
+        )
+        .await
+        .expect_err("a replayed authorization at a reserved nonce");
+        assert!(error.to_string().contains("reserved"), "{error}");
+    }
+
+    #[test]
+    fn safety_cancel_can_prepare_before_an_earlier_attempt() {
+        let mut l = authorization_fixture("USDT/ethereum", Asset::Usdt, 1);
+        authorize(
+            &mut l,
+            1,
+            1,
+            1,
+            "send",
+            fbx_journal::InputsOrNonce::Nonce(1),
+        )
+        .expect("send");
+        authorize(
+            &mut l,
+            1,
+            2,
+            1,
+            "cancel",
+            fbx_journal::InputsOrNonce::Nonce(1),
+        )
+        .expect("cancel");
+        l.prepare_check(1, 2, AttemptKind::Cancel)
+            .expect("a safety cancel prepares before an earlier attempt");
+    }
+
+    #[test]
+    fn a_safety_cancel_prepares_its_signed_terms_without_an_active_destination_wallet() {
+        let mut l = authorization_fixture("USDT/ethereum", Asset::Usdt, 1);
+        authorize(
+            &mut l,
+            1,
+            1,
+            1,
+            "send",
+            fbx_journal::InputsOrNonce::Nonce(7),
+        )
+        .expect("send");
+        let house = "0x1996b6b0a9a4326aa783d0cbe950adcc87c5bd35";
+        let time = record_at(28).time;
+        l.houses.insert(
+            ("USDT/ethereum".to_owned(), house.to_owned()),
+            Position::new(Generation::new(0), 0),
+        );
+        let cancel = CustodyEvent::Pilot(Box::new(fbx_journal::PilotEvent::Kind(
+            fbx_journal::PilotKind::AttemptAuthorized {
+                amount: "0".to_owned(),
+                attempt: 2,
+                destination: house.to_owned(),
+                fence: 1,
+                id: 1,
+                inputs_or_nonce: fbx_journal::InputsOrNonce::Nonce(7),
+                kind: "cancel".to_owned(),
+            },
+        )));
+        l.inventory_transition(&cancel, Position::new(Generation::new(0), 30), time)
+            .expect("a safety cancel over an earlier attempt");
+        l.key_state
+            .wallets
+            .remove(&("USDT/ethereum".to_owned(), String::new()));
+        l.prepare_check(1, 2, AttemptKind::Cancel)
+            .expect("the safety cancel's state");
+        let mut to = [0_u8; 20];
+        for (byte, chunk) in to.iter_mut().zip(
+            house
+                .strip_prefix("0x")
+                .expect("0x")
+                .as_bytes()
+                .chunks_exact(2),
+        ) {
+            *byte = u8::from_str_radix(std::str::from_utf8(chunk).expect("hex"), 16)
+                .expect("hex digit");
+        }
+        let (tx, txid, network_fee) = ethereum_cancel(7, to, 21_000, 1_000_000_000);
+        let preparation = CustodyEvent::Pilot(Box::new(fbx_journal::PilotEvent::Prepared {
+            base: Box::new(CustodyEvent::WithdrawalPrepared {
+                id: 1,
+                attempt: 2,
+                kind: AttemptKind::Cancel,
+                change: None,
+                expiry: None,
+                network_fee,
+                tx,
+                txid,
+            }),
+            fence: 1,
+        }));
+        l.prepare_event_check(&preparation, time)
+            .expect("a safety cancel with its signed terms and no active destination wallet");
+        let mut send = preparation.clone();
+        if let CustodyEvent::Pilot(pilot) = &mut send {
+            let fbx_journal::PilotEvent::Prepared { base, .. } = pilot.as_mut() else {
+                panic!("prepared")
+            };
+            let CustodyEvent::WithdrawalPrepared { kind, .. } = base.as_mut() else {
+                panic!("preparation")
+            };
+            *kind = AttemptKind::Send;
+        }
+        l.withdrawals
+            .get_mut(&1)
+            .expect("withdrawal")
+            .authorized
+            .get_mut(&2)
+            .expect("authorization")
+            .kind = "send".to_owned();
+        let error = l
+            .prepare_event_check(&send, time)
+            .expect_err("a send with no active destination wallet");
+        assert!(error.to_string().contains("active owner wallet"), "{error}");
+    }
+
+    #[test]
+    fn failure_proofs_name_every_live_send_and_bump_but_the_writer_cannot_check_the_spenders() {
+        let l = live_send_and_bump();
+        l.fail_check(1, &[], 0)
+            .expect_err("a proof that omits both live attempts");
+        l.fail_check(1, &proof(&[(1, [2; 32])]), 0)
+            .expect_err("a proof that omits the bump");
+        l.fail_check(1, &proof(&[(1, [2; 32]), (2, [2; 32])]), 0)
+            .expect("a proof whose spenders the writer cannot relate to the attempts");
+        l.fail_check(1, &proof(&[(1, [3; 32]), (2, [4; 32])]), 24)
+            .expect("the sum of both prepared network fees");
+        l.fail_check(1, &proof(&[(1, [3; 32]), (2, [4; 32])]), 11)
+            .expect_err("a network fee below the sum");
+        l.fail_check(1, &proof(&[(1, [2; 32]), (2, [4; 32])]), 13)
+            .expect("only the bump's fee among the spenders");
+        l.fail_check(1, &proof(&[(1, [2; 32]), (2, [4; 32])]), 24)
+            .expect_err("a network fee for an attempt whose transaction is not among the spenders");
+    }
+
+    #[test]
+    fn a_dead_attempt_is_absent_from_a_failure_s_proof() {
+        let mut l = resolution_fixture();
+        resolve_fixture(&mut l, "not_paid", 1, 3).expect("not-paid resolution");
+        l.fail_check(1, &proof(&[(1, [3; 32])]), 2)
+            .expect_err("a proof naming an attempt its not-paid receipt killed");
+        l.fail_check(1, &[], 0)
+            .expect("a proof of the live attempts, none of which is dead");
+    }
+
+    #[test]
+    fn a_failure_proof_out_of_attempt_order_is_refused() {
+        let l = live_send_and_bump();
+        l.fail_check(1, &proof(&[(2, [4; 32]), (1, [3; 32])]), 24)
+            .expect_err("a proof that does not rise by attempt");
+    }
+
+    #[test]
+    fn authorized_withdrawal_cannot_be_cancelled() {
+        let mut l = authorization_fixture("USDT/ethereum", Asset::Usdt, 1);
+        authorize(
+            &mut l,
+            1,
+            1,
+            1,
+            "send",
+            fbx_journal::InputsOrNonce::Nonce(1),
+        )
+        .expect("first");
+        l.cancel_check(AccountId::new(0xa001), 1)
+            .expect_err("authorized");
+    }
+
+    #[test]
+    fn unenrolled_accounts_cannot_act() {
+        let mut ledgers = pilot_ledgers();
+        let unenrolled = AccountId::new(2);
+        let enrolled = AccountId::new(0xa001);
+        let minimum = ledgers.rail("USDT/ethereum").expect("rail").minimum;
+        let checks = [
+            (
+                "deposit_address",
+                ledgers
+                    .check_address(unenrolled, "BTC/bitcoin", BTC_ADDRESS)
+                    .map(|_| ()),
+            ),
+            (
+                "deposit_credited",
+                ledgers.credit_gate(unenrolled, "BTC/bitcoin"),
+            ),
+            (
+                "suspense_credited",
+                ledgers.suspense_credit_gate(
+                    unenrolled,
+                    "BTC/bitcoin",
+                    SuspenseReason::BelowMinimum,
+                ),
+            ),
+            ("order_accepted", ledgers.order_accepted_check(unenrolled)),
+            (
+                "withdrawal_requested",
+                ledgers
+                    .request_check(unenrolled, "USDT/ethereum", minimum, 0, 0, u128::MAX)
+                    .map(|_| ()),
+            ),
+        ];
+        for (kind, result) in checks {
+            let error = result.expect_err(kind);
+            assert!(error.to_string().contains("enrolled"), "{kind}: {error}");
+        }
+        enrol_a001(&mut ledgers);
+        assert!(
+            ledgers
+                .check_address(enrolled, "BTC/bitcoin", BTC_ADDRESS)
+                .expect("address")
+                .is_none()
+        );
+        ledgers
+            .credit_gate(enrolled, "BTC/bitcoin")
+            .expect("credited");
+        ledgers
+            .suspense_credit_gate(enrolled, "BTC/bitcoin", SuspenseReason::BelowMinimum)
+            .expect("suspense credited");
+        ledgers
+            .order_accepted_check(enrolled)
+            .expect("order accepted");
+        ledgers
+            .request_check(enrolled, "USDT/ethereum", minimum, 0, 0, u128::MAX)
+            .expect("withdrawal requested");
+        let error = ledgers
+            .check_address(AccountId::new(0xa002), "BTC/bitcoin", BTC_ADDRESS)
+            .expect_err("another unenrolled account");
+        assert!(error.to_string().contains("enrolled"), "{error}");
+    }
+
+    fn assert_refused(result: Result<(), WriterError>, needle: &str, what: &str) {
+        let error = result.expect_err(what);
+        assert!(error.to_string().contains(needle), "{what}: {error}");
+    }
+
+    fn funding_stop_blocks_only_addresses(ledgers: &mut Ledgers, account: AccountId) {
+        let minimum = ledgers.rail("USDT/ethereum").expect("rail").minimum;
+        apply_pilot(ledgers, &record_at(24)).expect("funding stop on");
+        assert!(ledgers.flagged("USDT/ethereum", RailFlag::FundingStop));
+        ledgers
+            .credit_gate(account, "USDT/ethereum")
+            .expect("funding stop leaves credits");
+        ledgers
+            .suspense_credit_gate(account, "USDT/ethereum", SuspenseReason::BelowMinimum)
+            .expect("funding stop leaves suspense credits");
+        ledgers
+            .request_check(account, "USDT/ethereum", minimum, 0, 0, u128::MAX)
+            .expect("funding stop leaves withdrawal requests");
+        assert_refused(
+            ledgers
+                .check_address(account, "USDT/ethereum", USDT_ADDRESS)
+                .map(|_| ()),
+            "funding stop",
+            "funding stop stops address display",
+        );
+        apply_pilot(ledgers, &record_at(25)).expect("funding stop off");
+        assert!(!ledgers.flagged("USDT/ethereum", RailFlag::FundingStop));
+        ledgers
+            .check_address(account, "USDT/ethereum", USDT_ADDRESS)
+            .expect("open rail takes an address");
+    }
+
+    fn pause_blocks_credits_addresses_and_prepares(ledgers: &mut Ledgers, account: AccountId) {
+        let minimum = ledgers.rail("USDT/ethereum").expect("rail").minimum;
+        apply_pilot(ledgers, &record_at(42)).expect("pause");
+        assert!(ledgers.flagged("USDT/ethereum", RailFlag::Paused));
+        assert_refused(
+            ledgers.credit_gate(account, "USDT/ethereum"),
+            "paused",
+            "paused rail refuses credits",
+        );
+        assert_refused(
+            ledgers.suspense_credit_gate(account, "USDT/ethereum", SuspenseReason::BelowMinimum),
+            "paused",
+            "paused rail refuses suspense credits",
+        );
+        assert_refused(
+            ledgers.suspense_credit_gate(account, "USDT/ethereum", SuspenseReason::RailStopped),
+            "paused",
+            "paused rail refuses a rail_stopped entry",
+        );
+        assert_refused(
+            ledgers
+                .check_address(account, "USDT/ethereum", OTHER_USDT_ADDRESS)
+                .map(|_| ()),
+            "paused",
+            "paused rail stops address display",
+        );
+        ledgers
+            .request_check(account, "USDT/ethereum", minimum, 0, 0, u128::MAX)
+            .expect("paused rail leaves withdrawal requests");
+        ledgers
+            .order_accepted_check(account)
+            .expect("pause does not stop orders");
+        insert_withdrawal(
+            ledgers,
+            1,
+            "USDT/ethereum",
+            Asset::Usdt,
+            AttemptKind::Send,
+            &[],
+        );
+        ledgers
+            .withdrawals
+            .get_mut(&1)
+            .expect("withdrawal")
+            .authorized
+            .insert(
+                2,
+                Authorization {
+                    kind: "cancel".to_owned(),
+                    destination: String::new(),
+                    amount: "0".to_owned(),
+                    input: fbx_journal::InputsOrNonce::Nonce(1),
+                    fence: 1,
+                    position: Position::new(Generation::new(0), 0),
+                },
+            );
+        assert_refused(
+            ledgers.prepare_check(1, 2, AttemptKind::Send).map(|_| ()),
+            "paused",
+            "paused rail refuses a send",
+        );
+        ledgers
+            .prepare_check(1, 2, AttemptKind::Cancel)
+            .expect("paused rail takes a cancel");
+    }
+
+    fn pause_blocks_broadcasts_and_the_asset(ledgers: &mut Ledgers) {
+        assert_refused(
+            ledgers.broadcast_check(1, 1).map(|_| ()),
+            "paused",
+            "paused rail refuses a first broadcast",
+        );
+        insert_withdrawal(
+            ledgers,
+            2,
+            "USDT/ethereum",
+            Asset::Usdt,
+            AttemptKind::Send,
+            &[BroadcastResult::Broadcast],
+        );
+        ledgers
+            .broadcast_check(2, 1)
+            .expect("paused rail takes a rebroadcast");
+        insert_withdrawal(
+            ledgers,
+            5,
+            "USDT/ethereum",
+            Asset::Usdt,
+            AttemptKind::Send,
+            &[BroadcastResult::Refused],
+        );
+        assert_refused(
+            ledgers.broadcast_check(5, 1).map(|_| ()),
+            "paused",
+            "paused rail refuses a broadcast after only a refusal",
+        );
+        insert_withdrawal(
+            ledgers,
+            6,
+            "USDT/ethereum",
+            Asset::Usdt,
+            AttemptKind::Send,
+            &[BroadcastResult::Unknown],
+        );
+        assert_refused(
+            ledgers.broadcast_check(6, 1).map(|_| ()),
+            "paused",
+            "paused rail refuses a broadcast after only an unknown result",
+        );
+        insert_withdrawal(
+            ledgers,
+            3,
+            "USDT/ethereum",
+            Asset::Usdt,
+            AttemptKind::Cancel,
+            &[],
+        );
+        ledgers
+            .broadcast_check(3, 1)
+            .expect("paused rail takes a cancel's broadcast");
+        let at = Position::new(Generation::new(0), 0);
+        ledgers.reconciled(Asset::Usdt, at, -1, at);
+        assert_refused(
+            ledgers.prepare_check(1, 2, AttemptKind::Send).map(|_| ()),
+            "paused",
+            "paused asset's rail refuses a send",
+        );
+        ledgers
+            .prepare_check(1, 2, AttemptKind::Cancel)
+            .expect("mainnet cancel despite the paused asset");
+    }
+
+    fn closing_blocks_orders_credits_and_addresses(ledgers: &mut Ledgers, account: AccountId) {
+        apply_pilot(ledgers, &record_at(63)).expect("closing");
+        assert!(ledgers.flagged("BTC/bitcoin", RailFlag::Closing));
+        assert_refused(
+            ledgers.order_accepted_check(account),
+            "closing",
+            "closing rail refuses orders",
+        );
+        assert_refused(
+            ledgers.credit_gate(account, "BTC/bitcoin"),
+            "closing",
+            "closing rail refuses credits",
+        );
+        assert_refused(
+            ledgers
+                .check_address(account, "BTC/bitcoin", BTC_ADDRESS)
+                .map(|_| ()),
+            "closing",
+            "closing rail stops address display",
+        );
+        ledgers
+            .suspense_credit_gate(account, "BTC/bitcoin", SuspenseReason::BelowMinimum)
+            .expect("closing rail takes other suspense");
+        assert_refused(
+            ledgers.suspense_credit_gate(account, "BTC/bitcoin", SuspenseReason::RailStopped),
+            "rail_stopped",
+            "closing rail refuses a rail_stopped entry",
+        );
+        ledgers
+            .credit_gate(account, "ETH/ethereum")
+            .expect("another rail's credits");
+        ledgers
+            .request_check(account, "BTC/bitcoin", 10_000, 1, 0, u128::MAX)
+            .expect("closing rail leaves withdrawal requests");
+        insert_withdrawal(
+            ledgers,
+            4,
+            "BTC/bitcoin",
+            Asset::Btc,
+            AttemptKind::Send,
+            &[],
+        );
+        ledgers
+            .withdrawals
+            .get_mut(&4)
+            .expect("withdrawal")
+            .authorized
+            .insert(
+                2,
+                Authorization {
+                    kind: "send".to_owned(),
+                    destination: String::new(),
+                    amount: "1".to_owned(),
+                    input: fbx_journal::InputsOrNonce::Outpoints(vec![]),
+                    fence: 1,
+                    position: Position::new(Generation::new(0), 0),
+                },
+            );
+        ledgers
+            .prepare_check(4, 2, AttemptKind::Send)
+            .expect("closing rail leaves preparations");
+    }
+
+    #[test]
+    fn rail_flags_block_only_their_specified_operations() {
+        let mut ledgers = pilot_ledgers();
+        let account = AccountId::new(0xa001);
+        enrol_a001(&mut ledgers);
+        funding_stop_blocks_only_addresses(&mut ledgers, account);
+        pause_blocks_credits_addresses_and_prepares(&mut ledgers, account);
+        pause_blocks_broadcasts_and_the_asset(&mut ledgers);
+        closing_blocks_orders_credits_and_addresses(&mut ledgers, account);
+    }
+
+    #[tokio::test]
+    async fn resume_clears_only_pause() {
+        let mut ledgers = pilot_ledgers();
+        apply_pilot(&mut ledgers, &record_at(24)).expect("funding stop");
+        apply_pilot(&mut ledgers, &record_at(42)).expect("pause");
+        apply_pilot(&mut ledgers, &record_at(48)).expect("resume");
+        assert!(!ledgers.flagged("USDT/ethereum", RailFlag::Paused));
+        assert!(ledgers.flagged("USDT/ethereum", RailFlag::FundingStop));
+        let error =
+            apply_pilot(&mut ledgers, &record_at(48)).expect_err("resume of a rail not paused");
+        assert!(error.to_string().contains("not paused"), "{error}");
+        apply_pilot(&mut ledgers, &record_at(63)).expect("closing");
+        let error = apply_pilot(&mut ledgers, &record_at(65))
+            .expect_err("resume of a closing rail that is not paused");
+        assert!(error.to_string().contains("not paused"), "{error}");
+        assert!(ledgers.flagged("BTC/bitcoin", RailFlag::Closing));
+        apply_pilot(&mut ledgers, &record_at(64)).expect("pause");
+        apply_pilot(&mut ledgers, &record_at(65)).expect("resume");
+        assert!(!ledgers.flagged("BTC/bitcoin", RailFlag::Paused));
+        assert!(ledgers.flagged("BTC/bitcoin", RailFlag::Closing));
+        let error =
+            apply_pilot(&mut ledgers, &record_at(63)).expect_err("closing a rail already closing");
+        assert!(error.to_string().contains("already"), "{error}");
+        let error = apply_pilot(&mut ledgers, &record_at(24))
+            .expect_err("funding stop that changes nothing");
+        assert!(error.to_string().contains("does not change"), "{error}");
+        apply_pilot(&mut ledgers, &record_at(25)).expect("funding stop off");
+        assert!(!ledgers.flagged("USDT/ethereum", RailFlag::FundingStop));
+        let error = apply_pilot(&mut ledgers, &record_at(25))
+            .expect_err("funding stop off that changes nothing");
+        assert!(error.to_string().contains("does not change"), "{error}");
+        let (chain, mut book) = replay_flag_journal().await;
+        let account = AccountId::new(0xa001);
+        let at = record_at(65).time;
+        let mut tx = crate::book::Tx::new(chain, at);
+        let error = book
+            .address(&mut tx, account, "BTC/bitcoin", BTC_ADDRESS)
+            .expect_err("closing survives resume");
+        assert!(error.to_string().contains("closing"), "{error}");
+        assert!(tx.records.is_empty(), "no record for a refused address");
+        book.address(&mut tx, account, "USDT/ethereum", USDT_ADDRESS)
+            .expect("resume cleared the pause and funding stop is off");
+    }
+
+    async fn replay_flag_journal() -> (fbx_journal::Chain, crate::book::Book) {
+        let records = pilot_records();
+        let Body::Launch {
+            custody: Some(terms),
+            ..
+        } = &records[0].body
+        else {
+            panic!("launch")
+        };
+        let (mut chain, launch) = fbx_journal::Chain::launch_format_2(
+            records[0].position.generation(),
+            records[0].time,
+            2,
+            terms.clone(),
+        )
+        .expect("chain");
+        assert_eq!(launch, records[0]);
+        let listed = chain
+            .append(records[0].time, None, Body::BookListed)
+            .expect("listed");
+        assert_eq!(listed, records[1]);
+        let mut journal = vec![launch, listed];
+        for index in [2, 3, 24, 25, 42, 48] {
+            let record = &records[index];
+            journal.push(
+                chain
+                    .append(record.time, record.account, record.body.clone())
+                    .expect("record"),
+            );
+        }
+        let (recovered, recovery) = fbx_journal::Chain::recover(
+            records[58].position.generation(),
+            chain.head(),
+            fbx_journal::RecordFormat::Two,
+            Vec::new(),
+            records[58].time,
+        )
+        .expect("recovery");
+        journal.push(recovery);
+        chain = recovered;
+        for index in [60, 61, 62, 63, 64, 65] {
+            let record = &records[index];
+            journal.push(
+                chain
+                    .append(record.time, record.account, record.body.clone())
+                    .expect("record"),
+            );
+        }
+        crate::replay::replay(&journal, &mut Free)
+            .await
+            .expect("flag journal replays")
+    }
+
+    #[tokio::test]
+    async fn reconciliation_and_recovery_pause_the_affected_rails() {
+        let mut ledgers = pilot_ledgers();
+        let at = Position::new(Generation::new(0), 0);
+        ledgers.reconciled(Asset::Eth, at, -1, at);
+        assert!(ledgers.flagged("ETH/ethereum", RailFlag::Paused));
+        assert!(ledgers.flagged("USDT/ethereum", RailFlag::Paused));
+        assert!(!ledgers.flagged("BTC/bitcoin", RailFlag::Paused));
+        assert!(ledgers.paused(Asset::Eth));
+        ledgers.reconciled(Asset::Eth, at, 1, at);
+        assert!(ledgers.flagged("ETH/ethereum", RailFlag::Paused));
+        assert!(ledgers.flagged("USDT/ethereum", RailFlag::Paused));
+        assert!(!ledgers.paused(Asset::Eth));
+        ledgers.reconciled(Asset::Btc, at, -1, at);
+        assert!(ledgers.flagged("BTC/bitcoin", RailFlag::Paused));
+        assert!(!ledgers.flagged("ETH/ethereum", RailFlag::FundingStop));
+        ledgers.inventory_recovery(record_at(58).time, Generation::new(7));
+        for rail in ["BTC/bitcoin", "ETH/ethereum", "USDT/ethereum"] {
+            assert!(ledgers.flagged(rail, RailFlag::Paused), "{rail}");
+        }
+        let records = pilot_records();
+        let Body::Launch {
+            custody: Some(terms),
+            ..
+        } = &records[0].body
+        else {
+            panic!("launch")
+        };
+        let (mut chain, launch) = fbx_journal::Chain::launch_format_2(
+            records[0].position.generation(),
+            records[0].time,
+            2,
+            terms.clone(),
+        )
+        .expect("chain");
+        let listed = chain
+            .append(records[0].time, None, Body::BookListed)
+            .expect("listed");
+        let mut journal = vec![launch, listed];
+        for index in [2, 3] {
+            let record = &records[index];
+            journal.push(
+                chain
+                    .append(record.time, record.account, record.body.clone())
+                    .expect("record"),
+            );
+        }
+        let (_, recovery) = fbx_journal::Chain::recover(
+            records[58].position.generation(),
+            chain.head(),
+            fbx_journal::RecordFormat::Two,
+            Vec::new(),
+            records[58].time,
+        )
+        .expect("recovery");
+        journal.push(recovery);
+        let (chain, mut book) = crate::replay::replay(&journal, &mut Free)
+            .await
+            .expect("recovery journal replays");
+        let account = AccountId::new(0xa001);
+        let mut tx = crate::book::Tx::new(chain, records[58].time);
+        for (rail, address) in [
+            ("BTC/bitcoin", BTC_ADDRESS),
+            ("USDT/ethereum", USDT_ADDRESS),
+        ] {
+            let error = book
+                .address(&mut tx, account, rail, address)
+                .expect_err("recovery pauses the rail");
+            assert!(error.to_string().contains("paused"), "{rail}: {error}");
+        }
+    }
+
+    fn deposit_fixture() -> (Ledgers, AccountId) {
+        let mut ledgers = pilot_ledgers();
+        let account = AccountId::new(0xa001);
+        enrol_a001(&mut ledgers);
+        for index in [7, 8, 9, 10, 11, 12] {
+            apply_pilot(&mut ledgers, &record_at(index)).expect("inventory");
+        }
+        for (index, rail, address) in [
+            (14, "BTC/bitcoin", BTC_ADDRESS),
+            (15, "USDT/ethereum", USDT_ADDRESS),
+        ] {
+            let record = record_at(index);
+            ledgers.bind(account, rail, address, record.position);
+        }
+        (ledgers, account)
+    }
+
+    fn origin(addresses: &[Option<&str>]) -> Vec<Option<String>> {
+        addresses
+            .iter()
+            .map(|address| address.map(str::to_owned))
+            .collect()
+    }
+
+    fn transfer(
+        amount: u128,
+        network: &str,
+        to: &str,
+        token: Option<&str>,
+        txid: [u8; 32],
+    ) -> Identity {
+        Identity {
+            amount: amount.into(),
+            k: 0,
+            network: network.to_owned(),
+            to: to.to_owned(),
+            token: token.map(str::to_owned),
+            txid,
+        }
+    }
+
+    fn vector_deposit(record: &Record) -> (Identity, Block) {
+        let Body::Custody(CustodyEvent::Pilot(pilot)) = &record.body else {
+            panic!("pilot deposit")
+        };
+        let fbx_journal::PilotEvent::Deposit { base, .. } = pilot.as_ref() else {
+            panic!("deposit")
+        };
+        match base.as_ref() {
+            CustodyEvent::DepositCredited {
+                block, identity, ..
+            }
+            | CustodyEvent::DepositSuspense {
+                block, identity, ..
+            } => (identity.clone(), *block),
+            _ => panic!("deposit"),
+        }
+    }
+
+    fn classified(
+        ledgers: &Ledgers,
+        rail: &str,
+        identity: &Identity,
+        block: Block,
+        addresses: &[Option<&str>],
+        time: UtcMicros,
+    ) -> NewDisposition {
+        let origin = origin(addresses);
+        match ledgers
+            .classify(rail, identity, block, Some(&origin), time)
+            .expect("classified")
+        {
+            Classified::New(plan) => plan,
+            Classified::Repeat(_) => panic!("a fresh transfer"),
+        }
+    }
+
+    #[test]
+    fn unknown_origin_precedes_limit_and_rail_stop() {
+        let (mut ledgers, _) = deposit_fixture();
+        ledgers.net_by(Asset::Usdt, 45_000_000).expect("net room");
+        apply_pilot(&mut ledgers, &record_at(42)).expect("pause");
+        let paused = record_at(42).time;
+
+        let (over, block) = vector_deposit(&record_at(20));
+        let plan = classified(
+            &ledgers,
+            "USDT/ethereum",
+            &over,
+            block,
+            &[Some(USDT_STRANGER)],
+            paused,
+        );
+        assert_eq!(
+            plan.kind,
+            Kind::Suspense(SuspenseReason::UnknownOrigin, Asset::Usdt)
+        );
+        assert_eq!(plan.inventory_origin, Some(false));
+        assert!(ledgers.over_net(Asset::Usdt, units(&over)));
+        assert!(ledgers.flagged("USDT/ethereum", RailFlag::Paused));
+
+        let small = transfer(
+            1_000_000,
+            "ethereum",
+            USDT_ADDRESS,
+            Some(TETHER),
+            [0x11; 32],
+        );
+        let plan = classified(
+            &ledgers,
+            "USDT/ethereum",
+            &small,
+            block,
+            &[Some(USDT_STRANGER)],
+            paused,
+        );
+        assert_eq!(
+            plan.kind,
+            Kind::Suspense(SuspenseReason::UnknownOrigin, Asset::Usdt)
+        );
+
+        let below = transfer(999_999, "ethereum", USDT_ADDRESS, Some(TETHER), [0x12; 32]);
+        let plan = classified(
+            &ledgers,
+            "USDT/ethereum",
+            &below,
+            block,
+            &[Some(USDT_STRANGER)],
+            paused,
+        );
+        assert_eq!(
+            plan.kind,
+            Kind::Suspense(SuspenseReason::BelowMinimum, Asset::Usdt)
+        );
+
+        ledgers.net_by(Asset::Btc, 45_000).expect("btc net room");
+        let (bitcoin, bitcoin_block) = vector_deposit(&record_at(16));
+        let plan = classified(
+            &ledgers,
+            "BTC/bitcoin",
+            &bitcoin,
+            bitcoin_block,
+            &[None, Some(BTC_WALLET)],
+            paused,
+        );
+        assert_eq!(
+            plan.kind,
+            Kind::Suspense(SuspenseReason::UnknownOrigin, Asset::Btc)
+        );
+        assert_eq!(plan.inventory_origin, Some(false));
+
+        let ethereum = classified(
+            &ledgers,
+            "USDT/ethereum",
+            &small,
+            block,
+            &[Some(USDT_WALLET)],
+            paused,
+        );
+        assert_eq!(
+            ethereum.kind,
+            Kind::Suspense(SuspenseReason::RailStopped, Asset::Usdt)
+        );
+        assert_eq!(ethereum.inventory_origin, Some(true));
+
+        for bad in [
+            origin(&[None]),
+            origin(&[Some(USDT_WALLET), Some(USDT_STRANGER)]),
+        ] {
+            let error = ledgers
+                .classify("USDT/ethereum", &small, block, Some(&bad), paused)
+                .expect_err("an Ethereum deposit's origin is one address");
+            assert!(error.to_string().contains("Transfer log's from"), "{error}");
+        }
+        let error = ledgers
+            .classify("USDT/ethereum", &small, block, None, paused)
+            .expect_err("a mainnet deposit carries an origin");
+        assert!(error.to_string().contains("origin"), "{error}");
+    }
+
+    #[test]
+    fn rail_stopped_requires_an_inventory_origin() {
+        let (mut ledgers, _) = deposit_fixture();
+        let block = Block {
+            hash: [0x21; 32],
+            height: 26_403_750,
+        };
+        let deposit = transfer(
+            1_000_000,
+            "ethereum",
+            USDT_ADDRESS,
+            Some(TETHER),
+            [0x22; 32],
+        );
+        let plan = classified(
+            &ledgers,
+            "USDT/ethereum",
+            &deposit,
+            block,
+            &[Some(USDT_WALLET)],
+            record_at(20).time,
+        );
+        assert_eq!(
+            plan.kind,
+            Kind::Credited(AccountId::new(0xa001), Asset::Usdt)
+        );
+        assert_eq!(plan.inventory_origin, Some(true));
+
+        apply_pilot(&mut ledgers, &record_at(42)).expect("pause");
+        let paused = record_at(42).time;
+        let stopped = classified(
+            &ledgers,
+            "USDT/ethereum",
+            &deposit,
+            block,
+            &[Some(USDT_WALLET)],
+            paused,
+        );
+        assert_eq!(
+            stopped.kind,
+            Kind::Suspense(SuspenseReason::RailStopped, Asset::Usdt)
+        );
+        assert_eq!(stopped.inventory_origin, Some(true));
+
+        let stranger = classified(
+            &ledgers,
+            "USDT/ethereum",
+            &deposit,
+            block,
+            &[Some(USDT_STRANGER)],
+            paused,
+        );
+        assert_eq!(
+            stranger.kind,
+            Kind::Suspense(SuspenseReason::UnknownOrigin, Asset::Usdt)
+        );
+        assert_eq!(stranger.inventory_origin, Some(false));
+
+        ledgers.net_by(Asset::Usdt, 45_000_000).expect("net room");
+        let big = transfer(
+            10_000_000,
+            "ethereum",
+            USDT_ADDRESS,
+            Some(TETHER),
+            [0x23; 32],
+        );
+        let over = classified(
+            &ledgers,
+            "USDT/ethereum",
+            &big,
+            block,
+            &[Some(USDT_WALLET)],
+            paused,
+        );
+        assert_eq!(
+            over.kind,
+            Kind::Suspense(SuspenseReason::OverLimit, Asset::Usdt)
+        );
+        assert_eq!(over.inventory_origin, Some(true));
+
+        apply_pilot(&mut ledgers, &record_at(48)).expect("resume");
+        let resumed = classified(
+            &ledgers,
+            "USDT/ethereum",
+            &deposit,
+            block,
+            &[Some(USDT_WALLET)],
+            record_at(48).time,
+        );
+        assert_eq!(
+            resumed.kind,
+            Kind::Credited(AccountId::new(0xa001), Asset::Usdt)
+        );
+
+        closing_rail_suspends_inventory_only(&mut ledgers, &deposit, block);
+    }
+
+    fn closing_rail_suspends_inventory_only(
+        ledgers: &mut Ledgers,
+        deposit: &Identity,
+        block: Block,
+    ) {
+        ledgers.set_flag("USDT/ethereum", RailFlag::Closing, true);
+        let at = record_at(48).time;
+        let closing = classified(
+            ledgers,
+            "USDT/ethereum",
+            deposit,
+            block,
+            &[Some(USDT_WALLET)],
+            at,
+        );
+        assert_eq!(
+            closing.kind,
+            Kind::Suspense(SuspenseReason::RailStopped, Asset::Usdt)
+        );
+        let closing_stranger = classified(
+            ledgers,
+            "USDT/ethereum",
+            deposit,
+            block,
+            &[Some(USDT_STRANGER)],
+            at,
+        );
+        assert_eq!(
+            closing_stranger.kind,
+            Kind::Suspense(SuspenseReason::UnknownOrigin, Asset::Usdt)
+        );
+    }
+
+    #[test]
+    fn suspense_credit_uses_the_original_inventory_verdict() {
+        let (mut ledgers, _) = deposit_fixture();
+        let block = Block {
+            hash: [0x31; 32],
+            height: 26_403_760,
+        };
+        historical_verdict_survives_removal(&mut ledgers, block);
+        later_activation_does_not_make_a_stranger_inventory(&mut ledgers, block);
+        only_over_limit_and_rail_stopped_are_credited_out(&mut ledgers, block);
+    }
+
+    fn historical_verdict_survives_removal(ledgers: &mut Ledgers, block: Block) {
+        ledgers.net_by(Asset::Usdt, 45_000_000).expect("net room");
+        let over = transfer(
+            10_000_000,
+            "ethereum",
+            USDT_ADDRESS,
+            Some(TETHER),
+            [0x32; 32],
+        );
+        let plan = classified(
+            ledgers,
+            "USDT/ethereum",
+            &over,
+            block,
+            &[Some(USDT_WALLET)],
+            record_at(22).time,
+        );
+        assert_eq!(
+            plan.kind,
+            Kind::Suspense(SuspenseReason::OverLimit, Asset::Usdt)
+        );
+        assert_eq!(plan.inventory_origin, Some(true));
+        book_disposition(ledgers, &over, plan.clone(), block, 22);
+
+        apply_pilot(ledgers, &record_at(42)).expect("pause");
+        let stopped = transfer(
+            1_000_000,
+            "ethereum",
+            USDT_ADDRESS,
+            Some(TETHER),
+            [0x33; 32],
+        );
+        let stopped_plan = classified(
+            ledgers,
+            "USDT/ethereum",
+            &stopped,
+            block,
+            &[Some(USDT_WALLET)],
+            record_at(46).time,
+        );
+        assert_eq!(
+            stopped_plan.kind,
+            Kind::Suspense(SuspenseReason::RailStopped, Asset::Usdt)
+        );
+        assert_eq!(stopped_plan.inventory_origin, Some(true));
+        book_disposition(ledgers, &stopped, stopped_plan.clone(), block, 46);
+
+        apply_pilot(ledgers, &record_at(48)).expect("resume");
+        ledgers.net_by(Asset::Usdt, -10_000_000).expect("net room");
+        ledgers
+            .remove_inventory_wallet("USDT/ethereum", USDT_WALLET)
+            .expect("removed");
+        assert!(!ledgers.active_wallet("USDT/ethereum", USDT_WALLET, record_at(48).time));
+        ledgers
+            .credit_out_check(&over, plan.occurrence)
+            .expect("the verdict at disposition survives the wallet's removal");
+        ledgers
+            .credit_out_check(&stopped, stopped_plan.occurrence)
+            .expect("the verdict survives the pause that ended");
+    }
+
+    fn later_activation_does_not_make_a_stranger_inventory(ledgers: &mut Ledgers, block: Block) {
+        let stranger = transfer(
+            10_000_000,
+            "ethereum",
+            USDT_ADDRESS,
+            Some(TETHER),
+            [0x34; 32],
+        );
+        let new = NewDisposition {
+            kind: Kind::Suspense(SuspenseReason::OverLimit, Asset::Usdt),
+            occurrence: 1,
+            origin: Some(origin(&[Some(USDT_STRANGER)])),
+            inventory_origin: Some(false),
+        };
+        book_disposition(ledgers, &stranger, new, block, 22);
+        let added = "2026-11-22T04:00:00.000000Z";
+        ledgers
+            .add_inventory_wallet(
+                "USDT/ethereum",
+                USDT_STRANGER,
+                added,
+                WALLET_PROOF,
+                record_at(57).time,
+            )
+            .expect("added");
+        let active = UtcMicros::parse(added).expect("active");
+        ledgers.inventory_tick(active);
+        assert!(ledgers.active_wallet("USDT/ethereum", USDT_STRANGER, active));
+        let error = ledgers
+            .credit_out_check(&stranger, 1)
+            .expect_err("a stranger's entry stays a stranger's");
+        assert!(
+            error.to_string().contains("active owner inventory"),
+            "{error}"
+        );
+    }
+
+    fn only_over_limit_and_rail_stopped_are_credited_out(ledgers: &mut Ledgers, block: Block) {
+        let unknown = transfer(
+            5_000_000,
+            "ethereum",
+            USDT_ADDRESS,
+            Some(TETHER),
+            [0x35; 32],
+        );
+        let new = NewDisposition {
+            kind: Kind::Suspense(SuspenseReason::UnknownOrigin, Asset::Usdt),
+            occurrence: 1,
+            origin: Some(origin(&[Some(USDT_WALLET)])),
+            inventory_origin: Some(true),
+        };
+        book_disposition(ledgers, &unknown, new, block, 18);
+        let error = ledgers
+            .credit_out_check(&unknown, 1)
+            .expect_err("unknown origin is never credited");
+        assert!(error.to_string().contains("never credited"), "{error}");
+
+        for (amount, txid, reason, asset) in [
+            (
+                999_999,
+                [0x36; 32],
+                SuspenseReason::BelowMinimum,
+                Asset::Usdt,
+            ),
+            (
+                1_000_000,
+                [0x37; 32],
+                SuspenseReason::UnassignedAddress,
+                Asset::Usdt,
+            ),
+            (
+                1_000_000,
+                [0x38; 32],
+                SuspenseReason::WrongAsset,
+                Asset::Btc,
+            ),
+        ] {
+            let identity = transfer(amount, "ethereum", USDT_ADDRESS, Some(TETHER), txid);
+            let new = NewDisposition {
+                kind: Kind::Suspense(reason, asset),
+                occurrence: 1,
+                origin: Some(origin(&[Some(USDT_WALLET)])),
+                inventory_origin: Some(true),
+            };
+            book_disposition(ledgers, &identity, new, block, 18);
+            let error = ledgers
+                .credit_out_check(&identity, 1)
+                .expect_err("only over_limit and rail_stopped are credited out");
+            let needle = if reason == SuspenseReason::WrongAsset {
+                "wrong_asset"
+            } else {
+                "active owner inventory"
+            };
+            assert!(error.to_string().contains(needle), "{reason:?}: {error}");
+        }
+    }
+
+    fn book_disposition(
+        ledgers: &mut Ledgers,
+        identity: &Identity,
+        new: NewDisposition,
+        block: Block,
+        at: usize,
+    ) {
+        ledgers
+            .dispose(
+                "USDT/ethereum",
+                identity.clone(),
+                new,
+                block,
+                record_at(at).position,
+            )
+            .expect("booked");
+    }
+
+    #[test]
+    fn our_prepared_change_is_not_a_deposit() {
+        let (mut ledgers, _) = deposit_fixture();
+        let prepared = record_at(29);
+        let Body::Custody(event) = &prepared.body else {
+            panic!("custody")
+        };
+        let CustodyEvent::Pilot(pilot) = event else {
+            panic!("pilot")
+        };
+        let fbx_journal::PilotEvent::Prepared { base, .. } = pilot.as_ref() else {
+            panic!("prepared")
+        };
+        let CustodyEvent::WithdrawalPrepared { id, txid, .. } = base.as_ref() else {
+            panic!("withdrawal_prepared")
+        };
+        let txid = *txid;
+        insert_withdrawal(
+            &mut ledgers,
+            *id,
+            "BTC/bitcoin",
+            Asset::Btc,
+            AttemptKind::Send,
+            &[],
+        );
+        ledgers
+            .prepared(event, prepared.position)
+            .expect("prepared");
+
+        let block = Block {
+            hash: [0x41; 32],
+            height: 870_010,
+        };
+        let (credited, _) = vector_deposit(&record_at(16));
+        let change = Identity { txid, ..credited };
+        let error = ledgers
+            .classify(
+                "BTC/bitcoin",
+                &change,
+                block,
+                Some(&origin(&[Some(BTC_WALLET)])),
+                record_at(16).time,
+            )
+            .expect_err("our own change is not a deposit");
+        assert!(error.to_string().contains("our own change"), "{error}");
+
+        let suspense = transfer(5_000_000, "ethereum", USDT_ADDRESS, Some(TETHER), txid);
+        let error = ledgers
+            .classify(
+                "USDT/ethereum",
+                &suspense,
+                block,
+                Some(&origin(&[Some(USDT_STRANGER)])),
+                record_at(18).time,
+            )
+            .expect_err("our own change is no suspense entry");
+        assert!(error.to_string().contains("our own change"), "{error}");
+
+        let house = transfer(10_000, "bitcoin", BTC_HOUSE, None, txid);
+        let error = ledgers
+            .classify("BTC/bitcoin", &house, block, None, record_at(16).time)
+            .expect_err("our own change is no house funding");
+        assert!(error.to_string().contains("our own change"), "{error}");
+
+        let other = transfer(10_000, "bitcoin", BTC_ADDRESS, None, [0x99; 32]);
+        let plan = classified(
+            &ledgers,
+            "BTC/bitcoin",
+            &other,
+            block,
+            &[Some(BTC_WALLET)],
+            record_at(16).time,
+        );
+        assert_eq!(
+            plan.kind,
+            Kind::Credited(AccountId::new(0xa001), Asset::Btc)
+        );
+
+        let error = ledgers
+            .classify(
+                "BTC/bitcoin",
+                &change,
+                block,
+                Some(&origin(&[Some(BTC_WALLET)])),
+                record_at(16).time,
+            )
+            .expect_err("still our own change");
+        assert!(error.to_string().contains("our own change"), "{error}");
+    }
+
+    #[test]
+    fn the_vectors_deposits_and_suspense_entries_replay() {
+        let (mut ledgers, _) = deposit_fixture();
+        for index in [16, 18, 20, 22] {
+            let record = record_at(index);
+            let Body::Custody(CustodyEvent::Pilot(pilot)) = &record.body else {
+                panic!("record {index} is a pilot record")
+            };
+            let fbx_journal::PilotEvent::Deposit { base, origin } = pilot.as_ref() else {
+                panic!("record {index} is a deposit")
+            };
+            let (rail, identity, block) = match base.as_ref() {
+                CustodyEvent::DepositCredited {
+                    rail,
+                    block,
+                    identity,
+                    ..
+                }
+                | CustodyEvent::DepositSuspense {
+                    rail,
+                    block,
+                    identity,
+                    ..
+                } => (rail.as_str(), identity, *block),
+                _ => panic!("record {index} is a deposit"),
+            };
+            let Classified::New(new) = ledgers
+                .classify(rail, identity, block, Some(origin.as_slice()), record.time)
+                .expect("the vector's deposit classifies")
+            else {
+                panic!("record {index} is a fresh transfer")
+            };
+            let (kind, occurrence) = match base.as_ref() {
+                CustodyEvent::DepositCredited { occurrence, .. } => (
+                    Kind::Credited(AccountId::new(0xa001), rail_asset(rail).expect("asset")),
+                    *occurrence,
+                ),
+                CustodyEvent::DepositSuspense {
+                    asset,
+                    occurrence,
+                    reason,
+                    ..
+                } => (Kind::Suspense(*reason, *asset), *occurrence),
+                _ => panic!("record {index} is a deposit"),
+            };
+            assert_eq!(new.kind, kind, "record {index}");
+            assert_eq!(new.occurrence, occurrence, "record {index}");
+            assert_eq!(
+                new.origin.as_deref(),
+                Some(origin.as_slice()),
+                "record {index}"
+            );
+            assert_eq!(new.inventory_origin, Some(index != 18), "record {index}");
+            ledgers
+                .dispose(rail, identity.clone(), new, block, record.position)
+                .expect("record {index} books");
+        }
+    }
 
     fn terms() -> Custody {
         Custody::new(

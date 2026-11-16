@@ -75,7 +75,7 @@ pub(crate) async fn restore(
             continue;
         }
         db.renew().await?;
-        match load(db, store, covers, named_digest, format).await? {
+        match Box::pin(load(db, store, covers, named_digest, format)).await? {
             Ok(from) => {
                 return Ok(Restored {
                     from: Some(from),
