@@ -284,6 +284,11 @@ second identical call does:
 | `GET cursors?rail=` | | read | the newest journaled `position` of each feed on the rail, which the service needs after a restart |
 | `POST cut` | `{asset}` | **allocates again**: the new pair replaces the outstanding one | `cut` (`generation`, `seq`), `owed`; no record, no `first` |
 | `POST reconcile` | `{asset, cut, heights, holdings, final_unjournaled_in, final_unjournaled_out, foreign}` | **refused** (a second `reconciliation` of a cut is refused, not answered); `no_cut` when no pair is outstanding | `difference` |
+| `GET journal` | | read | `launch`, `mainnet`, `rails` |
+| `GET reference_price?asset=` | | read | `price`; 503 `price` when the exchange has none |
+| `GET rail_state?rail=` | | read | `paused`, `closing`, `funding_stop`, `house`, `wallets` |
+| `POST rail_pause` | `{rail, cause}` | answers the record of its cause while that cause is live; once a `rail_resumed` ends it, a call **writes a new record** | |
+| `POST funding_stop` | `{rail, on}` | **refused**: spec 1c takes a `funding_stop` only when `on` changes the flag | |
 
 On the operator listener:
 
@@ -305,6 +310,66 @@ again, so it does not write a second record for one broadcast.
   in memory, never journaled, dropped at a restart and when 5 minutes old (`fbx-budget`). An entry
   whose identity has a live journaled disposition is not shown as pending; one whose latest
   disposition was removed is.
+
+**The journal, the price and the pilot rail calls** are what fbx-custody's spec 3a-3 needs from
+this API (its section 10, "Needs another spec", items 1, 2, 4, 5 and 6; its section 6 gives their
+first shapes). They read and write only what spec 1c and spec 1m's Rust already keep: no new
+record kind, no change to replay or to encoding 4.
+
+- **`journal`** takes no query parameter; any is 400. `launch` is the SHA-256 of the line of the
+  journal's record at `seq` 1, as 64 lower-case hex: the value the record at `seq` 2 carries as
+  `prev`, and in a mainnet journal spec 1c's launch hash ("Pilot signatures"). Every generation
+  keeps it, and the writer reads that record from the journal for each call, so the answer is
+  the same after a replay and after a snapshot restore. `mainnet` is whether the journal's rails are mainnet rails (spec 1m
+  section 1, "One kind per journal"). `rails` is the rails of the terms in force, as the launch or
+  the newest `format_upgrade` lists them: objects `{rail, minimum, token}` in that record's order,
+  with that record's grammar; `[]` for a format-1 journal and for the faucet journal. The custody
+  service checks `FBX_CUSTODY_JOURNAL` and `FBX_CUSTODY_RAILS` against this answer before its first
+  `lease`.
+- **`reference_price`** takes `asset`, one of `BTC`, `ETH`, `TRX` and `USDT`; any other value, a
+  missing `asset` or another parameter is 400. `price` is spec 1's reference price (rule 3: the
+  last clearing price while under 10 minutes old, else the feed's mid while under 10 seconds old
+  and at most 1 second ahead), read when the service task takes the call, with the clock the order
+  path uses; no other source and no other freshness rule. Its tick is 0.01 USDT for one whole BTC,
+  so `price` is a decimal with two places (6,543,210 ticks is `"65432.10"`), and it is US dollars
+  because spec 1m section 3 values a USDT at 1. Only `BTC` has a market, so every other asset, and
+  `BTC` with no reference price, is 503 `{"code":"price"}`.
+- **`rail_state`** takes `rail`. On every journal: `house` is `{address, position}` for the rail's
+  first journaled `house_address` (the lowest `seq` on the active chain), or `null` when it has
+  none. Every journal but a mainnet one answers `paused` `[]`, `closing` and `funding_stop` false,
+  and `wallets` `[]`: a test journal has no flags (spec 1c), and its pause of an asset is the
+  writer's 409 on the writes it stops. On a mainnet journal the three flags are spec 1m section
+  5's, as replay keeps them: `paused` is every cause of the current pause, in journal order, each
+  `{cause, position}`: a `rail_paused` record's `cause`, `reconciliation` for a `reconciliation`
+  record whose `difference` set the flag, and `region_loss` for a `region_loss_recovery`; each
+  `position` is that record's, and a `rail_resumed` of the rail empties the list. `paused` is empty
+  exactly when the flag is clear. `wallets` is the rail's owner inventory (spec 1m section 2), one
+  `{address, state}` per address the journal names, by address, `state` one of `pending`,
+  `active`, `suspended` and `removed` as replay holds it at the journal's head (a pending address
+  turns active with the first record at or after its `active_at`).
+- **`rail_pause`** takes `rail` and `cause`, one of `node`, `provider`, `uncertain_send` and
+  `usdt_check`. `operator` is 400: that pause carries an operator's signature (spec 1c), and a
+  custody certificate must not stand in for one (section 3, "Why the roles are apart"). The check
+  and the write are one writer operation, in the service task's one turn: while a `paused` entry
+  with this cause is live on the rail, the call answers its record with `first` false and writes
+  nothing; otherwise the writer journals `rail_paused {cause, nonce, operators: [], rail}`, which
+  spec 1c takes while the rail is paused already. The `nonce` is 128 random bits the exchange
+  draws for the record, as it draws a generation id: spec 1c says a service-caused `rail_paused`
+  consumes a nonce of the shared set but not who picks it, and the request carries none (3a-3's
+  shape). Two calls for one cause sent together leave one record, and both answer it. A cause that
+  comes back after a `rail_resumed` is a new record. A test journal refuses it: 409 `refused`.
+- **`funding_stop`** takes `rail` and `on` (a JSON boolean). The writer journals `funding_stop
+  {on, rail}` when `on` changes the rail's flag and refuses it otherwise, 409 `refused` writing
+  nothing; the service reads `rail_state` first. A test journal refuses it too.
+
+Where spec 3a-3 section 6 and this spec differ, this spec's rule holds: `paused` entries carry
+their record's `position` (3a-3 lists causes only), so the service can tell a cause's record from
+another; `house` names the first house address when a rail has several and `null` when it has
+none (3a-3 assumes exactly one); `rail_pause` refuses `operator` as malformed (3a-3 does not
+restrict the cause); and the reference price keeps spec 1 rule 3's 10-minute bound for the last
+clear, where spec 1m section 3 counts a price older than 5 minutes as none. The service takes the
+highest of this price and two fresh sources (3a-3 section 6g), so an older reference can only
+raise the valuation and move the funding stop earlier, never later.
 
 ## 4. The custody lease
 
@@ -339,8 +404,8 @@ One custody service writes at a time (spec 3, "One custody service runs at a tim
   left. (The custody service's side of this rule is tested in slice 5.)
 - **Fencing.** Every custody write (`address`, `credit`, `removed`, `prepared`, `broadcast`,
   `sent`, `completed`, `reopened`, `paid_twice`, `paid_twice_reversed`, `failed`,
-  `failure_reversed`, `cursor`, `cut`, `reconcile`, `pending`) carries `holder` and `token` in its
-  body (section 3, "Shape"). The
+  `failure_reversed`, `cursor`, `cut`, `reconcile`, `pending`, `rail_pause`, `funding_stop`)
+  carries `holder` and `token` in its body (section 3, "Shape"). The
   service task checks them against the row and the unexpired lease and then runs the write,
   without taking another command in between: the task is the only place leases are granted and
   custody writes run, so a grant can never fall between a write's check and its commit. A write
@@ -471,10 +536,46 @@ Each is a test named for its outcome, and each fails without its code.
     entries is 400.
 26. **A mainnet journal refuses `backup_position = "primary"`** at start. (Built with spec 1m's
     mainnet rails; until then the test is listed as waiting.)
+27. **The journal names itself.** `GET journal` answers the hash of the record at `seq` 1,
+    `mainnet` and the rails in force: false and the launch's rails on a test journal after a
+    snapshot restore, true and the three mainnet rails on spec 1c section 7's mainnet journal after
+    a replay; a query parameter is 400 (`journal_returns_launch_hash_mainnet_and_rails`).
+28. **The reference price is spec 1's, per whole BTC, or 503.** With the feed's mid at 6,543,210
+    ticks the price is `"65432.10"`, at 7 ticks `"0.07"`; with no quote, a quote 10 seconds old,
+    one more than 1 second ahead, and for `ETH`, `TRX` and `USDT`, it is 503 `price`; a fresh quote
+    serves again; a bad or missing `asset` is 400
+    (`reference_price_is_in_dollars_per_whole_asset`,
+    `reference_price_fails_when_no_usable_price_exists`).
+29. **Reads need no custody lease.** With no lease granted, and while another holder's lease is
+    live, `journal` and `reference_price` answer 200 and the journal's head and the lease's token
+    stay where they were (`journal_and_price_reads_need_no_custody_lease`).
+30. **`rail_state` tells the rail's flags, causes, house and wallets.** On the mainnet journal
+    through its recovery, then a reconciliation with a difference, after a snapshot restore: every
+    rail paused by `region_loss` at the recovery's position, `BTC/bitcoin` also by
+    `reconciliation` at that record's, `USDT/ethereum`'s earlier `uncertain_send` gone with its
+    resume; each rail's house address at its record's position; the wallets in their states, a
+    removed one and a suspended one included. After the journal's `rail_closing`, replayed,
+    `closing` is true and `paused` empty. On a test journal: no flags, no wallets, the house
+    address and its position, `null` on a rail without one, the first of two house addresses; an
+    unknown rail is 400 (`rail_state_returns_current_causes_house_position_and_wallets`).
+31. **A pause is one record per live cause.** After a snapshot restore a call for a live cause
+    answers its record with `first` false and writes nothing; two calls for a new cause sent
+    together leave one `rail_paused` and both answer it; without the lease, with `operator`, and
+    on a test journal nothing is written (`rail_pause_atomically_repeats_a_live_cause`). After a
+    `rail_resumed`, the same cause writes a new record with a nonce of its own and no operators,
+    and its repeat answers that record (`a_cause_after_resume_creates_a_new_pause`).
+32. **A funding stop changes its flag once.** `on` true writes a `funding_stop` and `rail_state`
+    shows it; the same call again is 409 `refused` and writes nothing; `on` false writes the
+    second record and a repeat is refused; without the lease, and on a test journal, nothing is
+    written (`funding_stop_changes_once_and_refuses_a_repeat`).
+
+The new calls are in the protocol type matrix too: unknown, missing and bad fields are malformed,
+and the two writes need `holder` and `token` (`unknown_missing_and_invalid_fields_are_malformed`,
+`custody_writes_require_holder_and_token_and_operator_calls_reject_them`).
 
 ## Left to other specs
 
 Rate limits (1k B6). The verifier and the route it submits to (1n). Enrolment, the owner
-inventory, rail states, `attempt_authorized` and the fence token inside records (1m). The custody
+inventory, the rail flags' records, `attempt_authorized` and the fence token inside records (1m). The custody
 service itself, with its side of the lease clock rule (spec 3, slice 5). Bounding `watch` (spec 1c
 section 8).
