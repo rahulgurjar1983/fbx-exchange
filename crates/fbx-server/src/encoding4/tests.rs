@@ -5,13 +5,16 @@ use std::process::Command;
 use ed25519_dalek::{Signer, SigningKey};
 use fbx_core::AccountId;
 use fbx_journal::{
-    AdjustReason, AttemptKind, Block, Body, BroadcastResult, Chain, Custody, CustodyEvent, Feed,
-    Generation, Identity, OperatorKey, OperatorSignature, Rail, RailHeight, UtcMicros,
+    AdjustReason, Asset, AttemptKind, Block, Body, BroadcastResult, Chain, Checkpoint, Custody,
+    CustodyEvent, Feed, Generation, Identity, Ledger, OperatorKey, OperatorSignature, PilotEvent,
+    PilotKind, Position, Rail, RailHeight, Record, RecordFormat, RecordHash, Segment, SegmentKey,
+    Stop, UtcMicros, ledger_of, walk,
 };
 
-use super::{Value, decode, encode_state, parts, state};
+use super::{Value, decode, encode_state, parts, snapshot, state};
 use crate::book::{Book, Tx};
 use crate::ledgers::ChainReading;
+use crate::replay::{Pace, replay, replay_after};
 use crate::writer::Request;
 
 /// Reads JSON text into a [`Value`], keeping integers past 2^64 exact, as the oracle's Python
@@ -175,6 +178,236 @@ fn oracle_cases() -> Vec<Value> {
     };
     assert!(cases.len() > 150, "the oracle wrote {} cases", cases.len());
     cases
+}
+
+fn rail_plant(rails: &str, fragment: &str) {
+    let mut state = json(include_str!(
+        "../../../../check/snapshot_encoding_4_state.json"
+    ));
+    let Value::Map(ref mut map) = state else {
+        panic!("snapshot map")
+    };
+    map.insert("rails".to_owned(), json(rails));
+    let error = encode_state(&state).expect_err("plant must be refused");
+    assert!(
+        error.contains(fragment),
+        "{error:?} does not contain {fragment:?}"
+    );
+}
+
+#[test]
+fn snapshot_refuses_a_house_address_whose_asset_is_not_its_rails() {
+    let mut state = json(include_str!(
+        "../../../../check/snapshot_encoding_4_state.json"
+    ));
+    let houses = array_mut(map_mut(map_mut(&mut state, "custody"), "house_addresses"));
+    array_mut(&mut houses[0])[2] = Value::Text("ETH".to_owned());
+    let error = encode_state(&state).expect_err("a house address with another asset");
+    assert!(
+        error.contains("house addresses: asset differs from rail"),
+        "{error}"
+    );
+}
+
+#[test]
+fn mixed_mainnet_and_test_rails_are_refused() {
+    let mut state = json(include_str!(
+        "../../../../check/snapshot_encoding_4_state.json"
+    ));
+    let Value::Map(ref mut map) = state else {
+        panic!("snapshot map")
+    };
+    let Some(Value::Array(rails)) = map.get_mut("rails") else {
+        panic!("rails")
+    };
+    rails.insert(
+        0,
+        json(r#"{"rail":"BTC/bitcoin","minimum":10000,"token":null}"#),
+    );
+    let error = encode_state(&state).expect_err("mixed rails must be refused");
+    assert!(
+        error.contains("mainnet and test rails cannot be mixed"),
+        "{error}"
+    );
+}
+
+#[test]
+fn mainnet_tether_contract_is_pinned() {
+    rail_plant(
+        r#"[{"rail":"USDT/ethereum","minimum":1000000,"token":"0x1111111111111111111111111111111111111111"}]"#,
+        "Tether's pinned contract",
+    );
+}
+
+#[test]
+fn mainnet_rails_require_pilot_state() {
+    rail_plant(
+        r#"[{"rail":"BTC/bitcoin","minimum":10000,"token":null}]"#,
+        "pilot: present exactly for mainnet rails",
+    );
+}
+
+fn fixture_bytes(state: &str, expected: &str) {
+    let value = json(state);
+    let bytes = super::snapshot(&value).expect("fixture encodes");
+    assert_eq!(hex(&bytes), expected.lines().next().expect("fixture hex"));
+}
+
+#[test]
+fn mainnet_snapshot_matches_published_bytes() {
+    fixture_bytes(
+        include_str!("../../../../check/snapshot_encoding_4_mainnet_state.json"),
+        include_str!("../../../../check/snapshot_encoding_4_mainnet.hex"),
+    );
+}
+
+#[test]
+fn edge_snapshot_matches_published_bytes() {
+    fixture_bytes(
+        include_str!("../../../../check/snapshot_encoding_4_mainnet_edge_state.json"),
+        include_str!("../../../../check/snapshot_encoding_4_mainnet_edge.hex"),
+    );
+}
+
+#[test]
+fn mainnet_snapshot_rejects_malformed_pilot_fields() {
+    let original = json(include_str!(
+        "../../../../check/snapshot_encoding_4_mainnet_state.json"
+    ));
+    let mut missing = original.clone();
+    let Value::Map(root) = &mut missing else {
+        panic!("root")
+    };
+    let Some(Value::Map(pilot)) = root.get_mut("pilot") else {
+        panic!("pilot")
+    };
+    let Some(Value::Array(wallets)) = pilot.get_mut("owner_wallets") else {
+        panic!("wallets")
+    };
+    let Value::Array(wallet) = &mut wallets[0] else {
+        panic!("wallet")
+    };
+    let Value::Map(wallet) = &mut wallet[2] else {
+        panic!("wallet map")
+    };
+    wallet.remove("state");
+    super::snapshot(&missing).expect_err("missing wallet field");
+    let mut duplicate = original.clone();
+    let Value::Map(root) = &mut duplicate else {
+        panic!("root")
+    };
+    let Some(Value::Map(pilot)) = root.get_mut("pilot") else {
+        panic!("pilot")
+    };
+    let Some(Value::Array(auth)) = pilot.get_mut("authorizations") else {
+        panic!("authorizations")
+    };
+    auth.push(auth[0].clone());
+    super::snapshot(&duplicate).expect_err("duplicate authorization");
+    super::origin(&json(r#"["zzzzzzzzzzzzzzzzzzzz","aaaaaaaaaaaaaaaaaaaa"]"#))
+        .expect_err("unsorted origin");
+}
+
+#[test]
+fn test_snapshot_keeps_its_existing_bytes() {
+    fixture_bytes(
+        include_str!("../../../../check/snapshot_encoding_4_state.json"),
+        include_str!("../../../../check/snapshot_encoding_4.hex"),
+    );
+}
+
+fn mainnet_cases(names: &[&str]) {
+    let cases = oracle_cases();
+    for name in names {
+        let case = cases
+            .iter()
+            .find(|c| field(c, "name") == &Value::Text(format!("mainnet {name}")))
+            .expect("oracle case");
+        let state = field(case, "state");
+        if field(case, "taken") == &Value::Bool(true) {
+            let bytes = encode_state(state).expect("oracle accepts state");
+            assert_eq!(decode(&bytes).expect("round trip"), *state);
+        } else {
+            let error = encode_state(state).expect_err("oracle refuses state");
+            let Value::Text(fragment) = field(case, "fragment") else {
+                panic!("fragment")
+            };
+            assert!(error.contains(fragment), "{name}: {error}");
+        }
+    }
+}
+
+fn map_mut<'a>(value: &'a mut Value, key: &str) -> &'a mut Value {
+    let Value::Map(map) = value else {
+        panic!("map")
+    };
+    map.get_mut(key).expect("field")
+}
+
+fn array_mut(value: &mut Value) -> &mut Vec<Value> {
+    let Value::Array(array) = value else {
+        panic!("array")
+    };
+    array
+}
+
+fn early_mainnet() -> Value {
+    oracle_cases()
+        .into_iter()
+        .find(|c| field(c, "name") == &Value::Text("mainnet early fixture".to_owned()))
+        .map(|c| field(&c, "state").clone())
+        .expect("fixture")
+}
+
+#[test]
+fn snapshot_refuses_inconsistent_inventory_and_enrolment() {
+    mainnet_cases(&["missing wallet field", "wallet address"]);
+    let mut state = early_mainnet();
+    array_mut(map_mut(map_mut(&mut state, "pilot"), "enrolled")).clear();
+    assert!(
+        encode_state(&state)
+            .expect_err("unenrolled")
+            .contains("acting account is not enrolled")
+    );
+    let mut state = early_mainnet();
+    let wallets = array_mut(map_mut(map_mut(&mut state, "pilot"), "owner_wallets"));
+    let wallet = &mut array_mut(&mut wallets[0])[2];
+    *map_mut(wallet, "active_at") = Value::Int(0);
+    assert!(
+        encode_state(&state)
+            .expect_err("activation delay")
+            .contains("activation delay under 24 hours")
+    );
+}
+
+#[test]
+fn snapshot_refuses_invalid_authorizations_and_fences() {
+    mainnet_cases(&["authorization above highest"]);
+}
+
+#[test]
+fn snapshot_checks_resolution_liveness_and_accounting() {
+    mainnet_cases(&[
+        "resolution end order",
+        "not-paid resolution",
+        "ended resolution",
+        "repeated resolution",
+        "broadcast wrong newest",
+        "unprepared attempt failure",
+        "disposition null origin",
+        "disposition false verdict",
+    ]);
+}
+
+#[test]
+fn snapshot_accepts_unprepared_authorization_and_null_origin() {
+    mainnet_cases(&[
+        "early fixture",
+        "extended fixture",
+        "edge fixture",
+        "null origin",
+        "gapped prepared attempts",
+    ]);
 }
 
 #[test]
@@ -694,4 +927,969 @@ fn every_valid_oracle_state_restores_to_a_book_that_gives_it_back() {
         restored += 1;
     }
     assert!(restored > 10, "only {restored} restored");
+}
+
+struct Free;
+
+impl Pace for Free {
+    async fn pace(&mut self, _op: fbx_budget::Op) -> Result<(), crate::error::WriterError> {
+        Ok(())
+    }
+
+    fn journal(&mut self) -> Option<&mut fbx_io::JournalDb> {
+        None
+    }
+}
+
+/// One line of the mainnet fixture: its record, its canonical line and its published hash.
+struct MainnetSample {
+    record: Record,
+    line: String,
+    hash: String,
+}
+
+/// The mainnet fixture's lines, each read as a record and kept with its line and hash.
+fn mainnet_vector() -> Vec<MainnetSample> {
+    let doc: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../fbx-journal/tests/record_lines_mainnet.json"
+    ))
+    .expect("the mainnet fixture");
+    doc["journals"][0]["lines"]
+        .as_array()
+        .expect("lines")
+        .iter()
+        .map(|line| MainnetSample {
+            record: Record::parse_line(line["line"].as_str().expect("line")).expect("a record"),
+            line: line["line"].as_str().expect("line").to_owned(),
+            hash: line["hash"].as_str().expect("hash").to_owned(),
+        })
+        .collect()
+}
+
+/// The mainnet journal's records, as the fixture holds them.
+fn mainnet_records() -> Vec<Record> {
+    mainnet_vector()
+        .into_iter()
+        .map(|sample| sample.record)
+        .collect()
+}
+
+/// The fixture's records cut into segments at each generation's first record.
+fn mainnet_segments(records: &[Record]) -> BTreeMap<SegmentKey, Vec<u8>> {
+    let mut starts = vec![0_usize];
+    starts.extend(
+        records
+            .iter()
+            .enumerate()
+            .filter(|(_, record)| {
+                matches!(
+                    record.body,
+                    Body::RegionLossRecovery { .. } | Body::FormatUpgrade { .. }
+                )
+            })
+            .map(|(i, _)| i),
+    );
+    starts.push(records.len());
+    let mut segments = BTreeMap::new();
+    for pair in starts.windows(2) {
+        let segment = Segment::cut(&records[pair[0]..pair[1]]).expect("a segment of the journal");
+        segments.insert(segment.key(), segment.bytes().to_vec());
+    }
+    segments
+}
+
+/// Checks one journaled balance against the state its prefix replays to.
+fn check_balance(book: &Book, account: AccountId, balance: &fbx_journal::CustodyBalance) {
+    let ledgers = book.ledgers.as_ref().expect("a mainnet book holds ledgers");
+    let at = format!(
+        "the balance of account {:032x} in {:?}",
+        account.get(),
+        balance.asset
+    );
+    match ledger_of(account) {
+        Some((role @ (Ledger::House | Ledger::Suspense), asset)) => {
+            assert_eq!(balance.asset, asset, "{at}");
+            let expected = match role {
+                Ledger::House => ledgers.house(asset),
+                Ledger::Suspense => ledgers.suspense(asset),
+                Ledger::Fees => unreachable!("the role is a house or a suspense"),
+            };
+            assert_eq!(balance.available, expected, "{at}");
+            assert_eq!(
+                (balance.held, balance.reserved, balance.book),
+                (0, 0, false),
+                "{at}"
+            );
+        }
+        Some((Ledger::Fees, asset)) => {
+            assert_eq!(balance.asset, asset, "{at}");
+            assert_eq!(
+                balance.available,
+                i128::try_from(book.engine.fee_account()).expect("a fee account below 2^127"),
+                "{at}"
+            );
+            assert_eq!(
+                (balance.held, balance.reserved, balance.book),
+                (0, 0, false),
+                "{at}"
+            );
+        }
+        None => {
+            let funds = book.engine.funds(account);
+            let (free, reserved) = match balance.asset {
+                Asset::Btc => (funds.btc_available, funds.btc_reserved),
+                Asset::Usdt => (funds.usdt_available, funds.usdt_reserved),
+                other => panic!("{at}: a user balance in {other:?}"),
+            };
+            let owed = ledgers.debt(account, balance.asset);
+            let expected = i128::try_from(free)
+                .ok()
+                .zip(i128::try_from(owed).ok())
+                .and_then(|(free, owed)| free.checked_sub(owed))
+                .expect("a position below 2^127");
+            assert_eq!(balance.available, expected, "{at}");
+            assert_eq!(balance.reserved, reserved, "{at}");
+            assert_eq!(balance.held, ledgers.held(account, balance.asset), "{at}");
+        }
+    }
+}
+
+/// Rechains every record after the first to its predecessor, and a generation's first record's
+/// parent checkpoint to the same predecessor.
+fn rechain(records: &mut [Record]) -> Result<(), fbx_journal::JournalError> {
+    for i in 1..records.len() {
+        let before = i.checked_sub(1).expect("a record before this one");
+        let position = records[before].position;
+        let hash = records[before].hash()?;
+        if let Body::RegionLossRecovery { parent, .. } | Body::FormatUpgrade { parent, .. } =
+            &mut records[i].body
+        {
+            assert_eq!(
+                parent.position, position,
+                "a generation's first record follows its parent"
+            );
+            parent.hash = hash;
+        }
+        records[i].prev = hash;
+    }
+    Ok(())
+}
+
+fn wallet<'a>(state: &'a Value, rail: &str, address: &str) -> &'a Value {
+    let Value::Array(wallets) = field(field(state, "pilot"), "owner_wallets") else {
+        panic!("owner wallets")
+    };
+    wallets
+        .iter()
+        .find_map(|w| {
+            let Value::Array(entry) = w else { return None };
+            (entry[0] == Value::Text(rail.to_owned())
+                && entry[1] == Value::Text(address.to_owned()))
+            .then(|| &entry[2])
+        })
+        .expect("the wallet")
+}
+
+fn rail_flags<'a>(state: &'a Value, rail: &str) -> &'a Value {
+    let Value::Array(entries) = field(field(state, "pilot"), "rail_flags") else {
+        panic!("rail flags")
+    };
+    entries
+        .iter()
+        .find_map(|e| {
+            let Value::Array(entry) = e else { return None };
+            (entry[0] == Value::Text(rail.to_owned())).then(|| &entry[1])
+        })
+        .expect("the rail's flags")
+}
+
+#[tokio::test]
+async fn replayed_mainnet_book_matches_snapshot_at_cut() {
+    let records = mainnet_records();
+    let (chain, book) = replay(&records[..29], &mut Free)
+        .await
+        .expect("the journal replays to the early cut");
+    let early = state(chain.head(), &book).expect("the early cut's state");
+    assert_eq!(
+        early,
+        json(include_str!(
+            "../../../../check/snapshot_encoding_4_mainnet_early_state.json"
+        )),
+        "the replay gives the early fixture's state"
+    );
+    let bytes = snapshot(&early).expect("the early state encodes");
+    assert_eq!(
+        decode(&bytes).expect("the early bytes decode"),
+        early,
+        "the early fixture's bytes read back as its state"
+    );
+
+    let (chain, book) = replay(&records[..48], &mut Free)
+        .await
+        .expect("the journal replays to the record-48 cut");
+    let cut = state(chain.head(), &book).expect("the record-48 cut's state");
+    assert_eq!(
+        cut,
+        json(include_str!(
+            "../../../../check/snapshot_encoding_4_mainnet_state.json"
+        )),
+        "the replay gives the record-48 fixture's state"
+    );
+    let bytes = snapshot(&cut).expect("the record-48 state encodes");
+    assert_eq!(
+        hex(&bytes),
+        include_str!("../../../../check/snapshot_encoding_4_mainnet.hex")
+            .lines()
+            .next()
+            .expect("the published bytes"),
+        "the replay's state makes the published bytes"
+    );
+    assert_eq!(
+        decode(&bytes).expect("the record-48 bytes decode"),
+        cut,
+        "the record-48 bytes read back as its state"
+    );
+}
+
+#[tokio::test]
+async fn restored_mainnet_book_replays_the_same_tail() {
+    let records = mainnet_records();
+    let (full_chain, full_book) = replay(&records, &mut Free)
+        .await
+        .expect("the whole journal replays");
+    let full = state(full_chain.head(), &full_book).expect("the whole journal's state");
+    let (cut_chain, cut_book) = replay(&records[..48], &mut Free)
+        .await
+        .expect("the journal replays to the cut");
+    let cut = state(cut_chain.head(), &cut_book).expect("the cut's state");
+    let bytes = snapshot(&cut).expect("the cut state encodes");
+    let (head, mut book) =
+        parts(&decode(&bytes).expect("the snapshot decodes")).expect("the snapshot restores");
+    assert_eq!(head, cut_chain.head(), "the snapshot covers the cut's head");
+    book.ledgers
+        .as_mut()
+        .expect("the restored book holds ledgers")
+        .fill_from(cut_book.ledgers.clone().expect("the cut's ledgers"))
+        .expect("the snapshot agrees with the journal");
+    let used = records[..48]
+        .iter()
+        .map(|r| r.position.generation())
+        .collect();
+    let (chain, book) = replay_after(
+        Chain::resume(head, RecordFormat::Two),
+        book,
+        &records[48..],
+        &mut Free,
+        used,
+    )
+    .await
+    .expect("the tail replays from the snapshot");
+    assert_eq!(
+        state(chain.head(), &book).expect("the replayed state"),
+        full,
+        "restoring from the snapshot and replaying its tail gives the launch replay's state"
+    );
+    assert_eq!(chain.head(), full_chain.head());
+}
+
+#[tokio::test]
+async fn restore_rejects_pilot_state_that_disagrees_with_journal() {
+    let records = mainnet_records();
+    let (chain, book) = replay(&records[..48], &mut Free)
+        .await
+        .expect("the journal replays to the cut");
+    let journal = book.ledgers.clone().expect("the cut's ledgers");
+    let published = json(include_str!(
+        "../../../../check/snapshot_encoding_4_mainnet_state.json"
+    ));
+    let (head, mut restored) = parts(&published).expect("the published snapshot restores");
+    assert_eq!(head, chain.head(), "the snapshot covers the journal's head");
+    restored
+        .ledgers
+        .as_mut()
+        .expect("the restored book holds ledgers")
+        .fill_from(journal.clone())
+        .expect("the published snapshot agrees with the journal");
+
+    let refused = |name: &str, planted: &Value, part: &str| {
+        let bytes = snapshot(planted).unwrap_or_else(|e| panic!("{name}: encodes: {e}"));
+        decode(&bytes).unwrap_or_else(|e| panic!("{name}: schema-valid: {e}"));
+        let Err(error) = parts(planted)
+            .unwrap_or_else(|e| panic!("{name}: restores: {e}"))
+            .1
+            .ledgers
+            .expect("ledgers")
+            .fill_from(journal.clone())
+        else {
+            panic!("{name}: the journal agrees");
+        };
+        assert!(error.contains(part), "{name}: {error}");
+    };
+
+    let mut switched = published.clone();
+    let wallets = array_mut(map_mut(map_mut(&mut switched, "pilot"), "owner_wallets"));
+    *map_mut(&mut array_mut(&mut wallets[1])[2], "active_at") = Value::Int(1_795_219_320_000_001);
+    refused("owner wallets", &switched, "owner wallets");
+
+    let mut refenced = published.clone();
+    let auths = array_mut(map_mut(map_mut(&mut refenced, "pilot"), "authorizations"));
+    *map_mut(&mut array_mut(&mut auths[0])[2], "fence") = Value::Int(1);
+    refused("authorizations", &refenced, "authorizations");
+
+    let mut unclaimed = published.clone();
+    let dispositions = array_mut(map_mut(map_mut(&mut unclaimed, "custody"), "dispositions"));
+    *map_mut(&mut array_mut(&mut dispositions[0])[1], "occurrence") = Value::Int(2);
+    refused("dispositions", &unclaimed, "dispositions");
+
+    let mut reseated = published.clone();
+    let enrolled = array_mut(map_mut(map_mut(&mut reseated, "pilot"), "enrolled"));
+    array_mut(&mut enrolled[0])[0] = Value::Text("auditor".to_owned());
+    refused("enrolled seats", &reseated, "enrolled seats");
+
+    let mut flagged = published.clone();
+    let flags = array_mut(map_mut(map_mut(&mut flagged, "pilot"), "rail_flags"));
+    *map_mut(&mut array_mut(&mut flags[0])[1], "paused") = Value::Bool(true);
+    refused("rail flags", &flagged, "rail flags");
+
+    let mut housed = published.clone();
+    let rows = array_mut(map_mut(map_mut(&mut housed, "pilot"), "house_records"));
+    *map_mut(&mut array_mut(&mut rows[0])[3], "seq") = Value::Int(9);
+    refused("house records", &housed, "house records");
+
+    let mut fenced = published.clone();
+    *map_mut(map_mut(&mut fenced, "pilot"), "highest_fence") = Value::Int(4);
+    refused("highest fence", &fenced, "highest fence");
+
+    let mut launched = published;
+    *map_mut(map_mut(&mut launched, "pilot"), "launch_hash") =
+        Value::Text("d10361ad5e874502edf0fd98427c98812336e3593e3ba06a7e66ab0e12959651".to_owned());
+    refused("launch hash", &launched, "launch hash");
+}
+
+/// The state `records[..cut]` replays to, snapshotted, decoded, checked against its parent's
+/// ledgers, and replayed from with `records[cut..end]`.
+async fn restored_and_replayed(records: &[Record], cut: usize, end: usize) -> (Chain, Book) {
+    let (chain, book) = replay(&records[..cut], &mut Free)
+        .await
+        .expect("the journal replays to the cut");
+    let at = state(chain.head(), &book).expect("the cut's state");
+    let bytes = snapshot(&at).expect("the cut state encodes");
+    let (head, mut restored) =
+        parts(&decode(&bytes).expect("the snapshot decodes")).expect("the snapshot restores");
+    restored
+        .ledgers
+        .as_mut()
+        .expect("the restored book holds ledgers")
+        .fill_from(book.ledgers.clone().expect("the cut's ledgers"))
+        .expect("the snapshot agrees with the journal");
+    let used = records[..cut]
+        .iter()
+        .map(|r| r.position.generation())
+        .collect();
+    replay_after(
+        Chain::resume(head, RecordFormat::Two),
+        restored,
+        &records[cut..end],
+        &mut Free,
+        used,
+    )
+    .await
+    .expect("the tail replays from the snapshot")
+}
+
+#[tokio::test]
+async fn recovery_restores_parent_inventory_and_flags() {
+    const WALLET: &str = "0xdccca9b9bdd7bfe47e827c8354d18752bf7018de";
+    const RECOVERY: &str = "b138fe134010ad1941cee5113e188266";
+    let records = mainnet_records();
+    let (full_chain, full_book) = replay(&records, &mut Free)
+        .await
+        .expect("the whole journal replays");
+    let full = state(full_chain.head(), &full_book).expect("the whole journal's state");
+    let (chain, book) = restored_and_replayed(&records, 58, 59).await;
+    let recovered = state(chain.head(), &book).expect("the recovery's state");
+    let suspended = wallet(&recovered, "USDT/ethereum", WALLET);
+    assert_eq!(
+        field(suspended, "state"),
+        &Value::Text("suspended".to_owned()),
+        "the recovery suspends the wallet added at its parent's time"
+    );
+    assert_eq!(
+        field(suspended, "recovery"),
+        &Value::Text(RECOVERY.to_owned()),
+        "the suspension names the recovery"
+    );
+    for rail in ["BTC/bitcoin", "ETH/ethereum", "USDT/ethereum"] {
+        assert_eq!(
+            field(rail_flags(&recovered, rail), "paused"),
+            &Value::Bool(true),
+            "{rail} pauses at the recovery"
+        );
+    }
+
+    let (chain, book) = replay_after(
+        chain,
+        book,
+        &records[59..60],
+        &mut Free,
+        std::collections::BTreeSet::new(),
+    )
+    .await
+    .expect("the confirmation replays from the recovery");
+    let confirmed = state(chain.head(), &book).expect("the confirmation's state");
+    let restored = wallet(&confirmed, "USDT/ethereum", WALLET);
+    assert_eq!(
+        field(restored, "state"),
+        &Value::Text("pending".to_owned()),
+        "the confirmation revives the wallet as pending"
+    );
+    assert_eq!(field(restored, "recovery"), &Value::Null);
+    let Value::Array(events) = field(restored, "events") else {
+        panic!("wallet events")
+    };
+    let last = events.last().expect("a confirmation event");
+    assert_eq!(field(last, "kind"), &Value::Text("confirmed".to_owned()));
+    assert_eq!(field(last, "recovery"), &Value::Text(RECOVERY.to_owned()));
+
+    let (chain, book) = replay_after(
+        chain,
+        book,
+        &records[60..],
+        &mut Free,
+        std::collections::BTreeSet::new(),
+    )
+    .await
+    .expect("the rest of the journal replays from the confirmation");
+    let end = state(chain.head(), &book).expect("the whole journal's state");
+    let added = wallet(
+        &end,
+        "BTC/bitcoin",
+        "bc1qaszr7lea5eecl0xvr6vlyz926ujlg3raajzva3",
+    );
+    assert_eq!(
+        field(added, "state"),
+        &Value::Text("pending".to_owned()),
+        "a wallet added after the recovery is pending"
+    );
+    let added = wallet(
+        &end,
+        "USDT/ethereum",
+        "0x1bae2e472bf9dd89980d02960ad4048363cd67d5",
+    );
+    assert_eq!(
+        field(added, "state"),
+        &Value::Text("pending".to_owned()),
+        "the other wallet added after the recovery is pending"
+    );
+    let btc = rail_flags(&end, "BTC/bitcoin");
+    assert_eq!(field(btc, "closing"), &Value::Bool(true));
+    assert_eq!(field(btc, "paused"), &Value::Bool(false));
+    for rail in ["ETH/ethereum", "USDT/ethereum"] {
+        let flags = rail_flags(&end, rail);
+        assert_eq!(field(flags, "paused"), &Value::Bool(false), "{rail}");
+        assert_eq!(field(flags, "closing"), &Value::Bool(false), "{rail}");
+    }
+    assert_eq!(
+        end, full,
+        "the restored tail gives the launch replay's state"
+    );
+}
+
+/// Checks every line and hash of the vector and its chain, and returns its records.
+fn check_record_chain(vector: &[MainnetSample]) -> Vec<Record> {
+    assert_eq!(
+        vector.len(),
+        70,
+        "the fixture holds the journal's 70 records"
+    );
+    let mut previous: Option<&MainnetSample> = None;
+    for (i, sample) in vector.iter().enumerate() {
+        let seq = u64::try_from(i)
+            .expect("a record index")
+            .checked_add(1)
+            .expect("a sequence number");
+        assert_eq!(
+            sample.record.position.seq(),
+            seq,
+            "record {i}'s sequence number"
+        );
+        assert_eq!(
+            sample.record.format,
+            RecordFormat::Two,
+            "record {i}'s format"
+        );
+        assert_eq!(
+            sample
+                .record
+                .to_line()
+                .expect("record {i}'s canonical line"),
+            sample.line,
+            "record {i}'s line"
+        );
+        assert_eq!(
+            sample.record.hash().expect("record {i}'s hash").to_string(),
+            sample.hash,
+            "record {i}'s published hash"
+        );
+        match previous {
+            Some(before) => assert_eq!(
+                sample.record.prev,
+                before.record.hash().expect("the previous record's hash"),
+                "record {i}'s prev"
+            ),
+            None => assert_eq!(
+                sample.record.prev,
+                RecordHash::ZERO,
+                "the launch's prev is the zero hash"
+            ),
+        }
+        if let Body::RegionLossRecovery { parent, orphaned } = &sample.record.body {
+            let before = previous.expect("a recovery after its parent");
+            assert_eq!(
+                *parent,
+                Checkpoint::new(
+                    before.record.position,
+                    before.record.hash().expect("the parent's hash")
+                ),
+                "the recovery's parent checkpoint"
+            );
+            assert!(
+                orphaned.is_empty(),
+                "the fixture's recovery leaves no segment off its generation"
+            );
+        }
+        previous = Some(sample);
+    }
+    vector.iter().map(|sample| sample.record.clone()).collect()
+}
+
+/// Checks the vector's segments walk as the one active chain, and returns its end.
+fn check_active_chain(records: &[Record]) -> Checkpoint {
+    let segments = mainnet_segments(records);
+    let launch_generation = records.first().expect("the launch").position.generation();
+    let walked = walk(&segments, Checkpoint::before_launch(launch_generation));
+    assert_eq!(
+        walked.stop,
+        Stop::End,
+        "the active chain ends at the journal's end"
+    );
+    assert_eq!(
+        walked.records.as_slice(),
+        records,
+        "the walk reads every record in order"
+    );
+    assert_eq!(
+        walked.active,
+        segments.keys().copied().collect::<Vec<_>>(),
+        "the walk reads every segment"
+    );
+    assert!(
+        walked.unreached.is_empty(),
+        "no segment is off the active chain"
+    );
+    assert!(!walked.ambiguous, "one chain branches at the recovery");
+    let last = records.last().expect("the last record");
+    let end = Checkpoint::new(last.position, last.hash().expect("the last record's hash"));
+    assert_eq!(walked.end, end, "the walk ends at the last record");
+    end
+}
+
+/// Checks the replayed state at each published cut and the record-48 cut's published bytes.
+async fn check_published_cuts(records: &[Record]) {
+    for (end, fixture) in [
+        (
+            29_usize,
+            include_str!("../../../../check/snapshot_encoding_4_mainnet_early_state.json"),
+        ),
+        (
+            48,
+            include_str!("../../../../check/snapshot_encoding_4_mainnet_state.json"),
+        ),
+    ] {
+        let (chain, book) = replay(&records[..end], &mut Free)
+            .await
+            .unwrap_or_else(|e| panic!("the published cut at {end} replays: {e}"));
+        assert_eq!(
+            state(chain.head(), &book).expect("the cut's state"),
+            json(fixture),
+            "the replay gives the state published at record {end}"
+        );
+    }
+
+    let (chain, book) = replay(&records[..48], &mut Free)
+        .await
+        .expect("the record-48 cut replays");
+    let cut = state(chain.head(), &book).expect("the record-48 cut's state");
+    let bytes = snapshot(&cut).expect("the record-48 state encodes");
+    assert_eq!(
+        hex(&bytes),
+        include_str!("../../../../check/snapshot_encoding_4_mainnet.hex")
+            .lines()
+            .next()
+            .expect("the published bytes"),
+        "the replayed cut encodes to the published bytes"
+    );
+    assert_eq!(
+        decode(&bytes).expect("the published bytes decode"),
+        cut,
+        "the published bytes read back as the replayed cut"
+    );
+}
+
+/// Checks every balance record against the state its block-ending prefix replays to.
+async fn check_balance_blocks(records: &[Record]) {
+    let mut checked = 0_usize;
+    let mut i = 0_usize;
+    while i < records.len() {
+        if !matches!(records[i].body, Body::CustodyBalance(_)) {
+            i = i.checked_add(1).expect("a record index");
+            continue;
+        }
+        let start = i;
+        while i.checked_add(1).is_some_and(|next| {
+            next < records.len() && matches!(records[next].body, Body::CustodyBalance(_))
+        }) {
+            i = i.checked_add(1).expect("a record index");
+        }
+        let end = i;
+        let (_, book) = replay(&records[..=end], &mut Free)
+            .await
+            .unwrap_or_else(|e| panic!("the balance block ending at {end} replays: {e}"));
+        for record in &records[start..=end] {
+            let Body::CustodyBalance(balance) = &record.body else {
+                unreachable!("a run of balance records")
+            };
+            let account = record.account.expect("a balance record's account");
+            check_balance(&book, account, balance);
+            checked = checked.checked_add(1).expect("a balance count");
+        }
+        i = i.checked_add(1).expect("a record index");
+    }
+    assert_eq!(checked, 17, "every balance record is checked");
+}
+
+/// Every line and hash of the mainnet vector, its segments as the active chain, its published
+/// cuts, and every balance record against the state its prefix replays to.
+#[tokio::test]
+async fn mainnet_vector_replays_every_record_and_balance() {
+    let vector = mainnet_vector();
+    let records = check_record_chain(&vector);
+    let end = check_active_chain(&records);
+    let (chain, _book) = replay(&records, &mut Free)
+        .await
+        .expect("the whole journal replays");
+    assert_eq!(chain.head(), end, "the replay ends where the walk does");
+
+    check_published_cuts(&records).await;
+    check_balance_blocks(&records).await;
+}
+
+/// The competing continuation of the recovery's parent generation, holding an account the
+/// journal does not.
+fn orphaned_continuation(records: &[Record], parent: usize, recovery: usize) -> Record {
+    let launch_generation = records.first().expect("the launch").position.generation();
+    let orphan_seq = records[parent]
+        .position
+        .seq()
+        .checked_add(1)
+        .expect("a sequence number");
+    assert_eq!(
+        records[recovery].position.seq(),
+        orphan_seq,
+        "the recovery follows its parent"
+    );
+    let orphan_account = AccountId::new(0xb001);
+    assert!(
+        !records
+            .iter()
+            .any(|record| record.account == Some(orphan_account)),
+        "the orphan's account is not the journal's"
+    );
+    let orphan = Record {
+        position: Position::new(launch_generation, orphan_seq),
+        format: RecordFormat::Two,
+        time: UtcMicros::new(records[parent].time.get().checked_add(1).expect("a time")),
+        account: Some(orphan_account),
+        prev: records[parent].hash().expect("the parent's hash"),
+        body: Body::AccountOpened,
+    };
+    orphan.to_line().expect("the orphan's line is canonical");
+    orphan
+}
+
+/// Checks the walk keeps the journal's records, its generation active, and the orphan off it,
+/// and returns the records the active chain holds.
+fn check_recovery_walk(
+    records: &[Record],
+    segments: &BTreeMap<SegmentKey, Vec<u8>>,
+    orphan_key: SegmentKey,
+    recovery_generation: Generation,
+    recovery: usize,
+) -> Vec<Record> {
+    let launch_generation = records.first().expect("the launch").position.generation();
+    let walked = walk(segments, Checkpoint::before_launch(launch_generation));
+    assert_eq!(walked.stop, Stop::End);
+    assert_eq!(
+        walked.records.as_slice(),
+        records,
+        "the recovery keeps the journal's records and does not read the orphan's"
+    );
+    assert_eq!(
+        walked.active,
+        vec![
+            SegmentKey::new(launch_generation, 1),
+            SegmentKey::new(recovery_generation, records[recovery].position.seq()),
+        ],
+        "the recovery's generation is the active chain's latest segment"
+    );
+    assert_eq!(
+        walked.unreached,
+        vec![orphan_key],
+        "the parent generation's continuation is off the active chain"
+    );
+    assert!(
+        !walked.ambiguous,
+        "the recovery is the only branch at its parent"
+    );
+    let last = records.last().expect("the last record");
+    assert_eq!(
+        walked.end,
+        Checkpoint::new(last.position, last.hash().expect("the last record's hash")),
+        "the active chain ends at the journal's end"
+    );
+    walked.records
+}
+
+/// The mainnet recovery makes its generation the active chain's latest and leaves a competing
+/// continuation of its parent's generation off it, with the account only that branch holds.
+#[tokio::test]
+async fn mainnet_recovery_discards_orphaned_state() {
+    let records = mainnet_records();
+    let recovery = records
+        .iter()
+        .position(|record| matches!(record.body, Body::RegionLossRecovery { .. }))
+        .expect("the fixture's recovery");
+    let parent = recovery
+        .checked_sub(1)
+        .expect("a record before the recovery");
+    let launch_generation = records.first().expect("the launch").position.generation();
+    let recovery_generation = records[recovery].position.generation();
+    assert_ne!(
+        recovery_generation, launch_generation,
+        "the recovery starts a new generation"
+    );
+    let orphan = orphaned_continuation(&records, parent, recovery);
+    let orphan_account = orphan.account.expect("the orphan's account");
+
+    let mut segments = mainnet_segments(&records);
+    let orphan_segment = Segment::cut(std::slice::from_ref(&orphan)).expect("the orphan's segment");
+    let orphan_key = orphan_segment.key();
+    segments.insert(orphan_key, orphan_segment.bytes().to_vec());
+    assert_eq!(
+        segments.len(),
+        3,
+        "the journal's two segments and the orphan's"
+    );
+
+    let walked = check_recovery_walk(
+        &records,
+        &segments,
+        orphan_key,
+        recovery_generation,
+        recovery,
+    );
+
+    let (active_chain, active_book) = replay(&walked, &mut Free)
+        .await
+        .expect("the active chain replays");
+    assert!(
+        !active_book
+            .engine
+            .state()
+            .accounts
+            .contains_key(&orphan_account),
+        "the orphan's account is not in the active book"
+    );
+    let (full_chain, full_book) = replay(&records, &mut Free)
+        .await
+        .expect("the journal replays");
+    assert_eq!(
+        state(active_chain.head(), &active_book).expect("the active chain's state"),
+        state(full_chain.head(), &full_book).expect("the journal's state"),
+        "the active chain gives the journal's state"
+    );
+
+    let orphan_position = orphan.position;
+    let mut branch = records[..=parent].to_vec();
+    branch.push(orphan);
+    let (branch_chain, branch_book) = replay(&branch, &mut Free)
+        .await
+        .expect("the orphan's branch replays from the parent");
+    assert_eq!(branch_chain.head().position, orphan_position);
+    assert!(
+        branch_book
+            .engine
+            .state()
+            .accounts
+            .contains_key(&orphan_account),
+        "the branch the recovery discards holds the account"
+    );
+}
+
+/// A change to one record that a replay must refuse by name at a named record.
+struct Plant {
+    name: &'static str,
+    change: fn(&mut [Record]),
+    refuses_at: usize,
+    refusal: &'static str,
+}
+
+fn pilot_event(records: &mut [Record], at: usize) -> &mut PilotEvent {
+    let Body::Custody(CustodyEvent::Pilot(pilot)) = &mut records[at].body else {
+        panic!("record {at} is not a pilot record")
+    };
+    pilot.as_mut()
+}
+
+fn pilot_kind(records: &mut [Record], at: usize) -> &mut PilotKind {
+    let PilotEvent::Kind(kind) = pilot_event(records, at) else {
+        panic!("record {at} is not a pilot kind")
+    };
+    kind
+}
+
+fn custody(records: &mut [Record], at: usize) -> &mut CustodyEvent {
+    let Body::Custody(event) = &mut records[at].body else {
+        panic!("record {at} is not a custody record")
+    };
+    event
+}
+
+fn plant_signature(records: &mut [Record]) {
+    let PilotKind::OwnerWalletAdded { operators, .. } = pilot_kind(records, 10) else {
+        panic!("record 10 is not an owner wallet's addition")
+    };
+    let signature = &mut operators
+        .first_mut()
+        .expect("the first operator's signature")
+        .signature;
+    let last = signature.pop().expect("a signature digit");
+    signature.push(if last == '0' { '1' } else { '0' });
+}
+
+fn plant_inventory(records: &mut [Record]) {
+    let CustodyEvent::WithdrawalRequested { to, .. } = custody(records, 26) else {
+        panic!("record 26 is not a withdrawal request")
+    };
+    *to = "bc1qaszr7lea5eecl0xvr6vlyz926ujlg3raajzva3".to_owned();
+}
+
+fn plant_authorization(records: &mut [Record]) {
+    let PilotKind::AttemptAuthorized { fence, .. } = pilot_kind(records, 38) else {
+        panic!("record 38 is not an authorization")
+    };
+    *fence = 1;
+}
+
+fn plant_terms(records: &mut [Record]) {
+    let PilotEvent::Prepared { base, .. } = pilot_event(records, 39) else {
+        panic!("record 39 is not a preparation")
+    };
+    let CustodyEvent::WithdrawalPrepared { network_fee, .. } = base.as_mut() else {
+        panic!("record 39's preparation is not a withdrawal's")
+    };
+    *network_fee = network_fee.checked_add(1).expect("a fee");
+}
+
+fn plant_resolution(records: &mut [Record]) {
+    let PilotKind::RailPaused { rail, .. } = pilot_kind(records, 42) else {
+        panic!("record 42 is not a pause")
+    };
+    *rail = "BTC/bitcoin".to_owned();
+}
+
+fn plant_flags(records: &mut [Record]) {
+    let PilotKind::FundingStop { on, .. } = pilot_kind(records, 25) else {
+        panic!("record 25 is not a funding stop")
+    };
+    *on = true;
+}
+
+/// Signature, inventory, authorization, transaction-terms, resolution and flag plants each
+/// replay to their own named refusal at their own record, from a journal still canonical.
+#[tokio::test]
+async fn mainnet_replay_refuses_oracle_plants() {
+    replay(&mainnet_records(), &mut Free)
+        .await
+        .expect("the unplanted journal replays");
+    let plants: [Plant; 6] = [
+        Plant {
+            name: "an owner wallet signature",
+            change: plant_signature,
+            refuses_at: 10,
+            refusal: "invalid operator signature",
+        },
+        Plant {
+            name: "a withdrawal to an address never added",
+            change: plant_inventory,
+            refuses_at: 26,
+            refusal: "a withdrawal to an inactive owner wallet",
+        },
+        Plant {
+            name: "an authorization with a stale fence",
+            change: plant_authorization,
+            refuses_at: 38,
+            refusal: "stale fence",
+        },
+        Plant {
+            name: "an Ethereum preparation whose network_fee is off by one wei",
+            change: plant_terms,
+            refuses_at: 39,
+            refusal: "Ethereum signed terms differ",
+        },
+        Plant {
+            name: "a resolution on a rail that is not paused",
+            change: plant_resolution,
+            refuses_at: 43,
+            refusal: "resolution requires a paused rail",
+        },
+        Plant {
+            name: "a funding stop turned on while on",
+            change: plant_flags,
+            refuses_at: 25,
+            refusal: "a funding_stop that does not change the rail's flag",
+        },
+    ];
+    for plant in plants {
+        let mut records = mainnet_records();
+        (plant.change)(&mut records);
+        rechain(&mut records).unwrap_or_else(|e| panic!("{}: the journal chains: {e}", plant.name));
+        for (i, record) in records.iter().enumerate() {
+            let line = record
+                .to_line()
+                .unwrap_or_else(|e| panic!("{}: record {i}: {e}", plant.name));
+            assert_eq!(
+                Record::parse_line(&line)
+                    .unwrap_or_else(|e| panic!("{}: record {i} parses: {e}", plant.name)),
+                *record,
+                "{}: record {i} is canonical JSON",
+                plant.name
+            );
+        }
+        let at = records[plant.refuses_at].position;
+        let error = replay(&records, &mut Free).await.expect_err(plant.name);
+        assert!(error.is_replay(), "{}: {error}", plant.name);
+        let text = error.to_string();
+        assert!(
+            text.contains(&format!("replay at {at}")),
+            "{}: refused at {at}: {text}",
+            plant.name
+        );
+        assert!(
+            text.contains(&format!("refused: {}", plant.refusal)),
+            "{}: names {:?}: {text}",
+            plant.name,
+            plant.refusal
+        );
+    }
 }

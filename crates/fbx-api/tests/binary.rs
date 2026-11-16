@@ -1483,11 +1483,14 @@ async fn a_second_install_applies_a_new_writer_password_and_a_missing_migration(
     admin
         .batch_execute(
             "DELETE FROM public.record_kind \
-             WHERE kind IN ('key_created', 'key_scopes_changed', 'key_revoked'); \
-             DELETE FROM refinery_schema_history WHERE version = 13",
+             WHERE kind IN ('key_created', 'key_scopes_changed', 'key_revoked', \
+             'pilot_account_enrolled', 'owner_wallet_added', 'owner_wallet_removed', \
+             'owner_wallet_confirmed', 'attempt_authorized', 'attempt_resolved', \
+             'rail_paused', 'rail_resumed', 'rail_closing', 'funding_stop'); \
+             DELETE FROM refinery_schema_history WHERE version >= 13",
         )
         .await
-        .expect("the newest migration undone, as on a shard installed before it");
+        .expect("the newest migrations undone, as on a shard installed before them");
     let rotated = write(dir.path(), "rotated.password", "rotated-password\n");
     let out = install_command(&admin_url, &role, &rotated, &bucket).await;
     assert!(out.status.success(), "{}", stderr(&out));
@@ -1501,6 +1504,33 @@ async fn a_second_install_applies_a_new_writer_password_and_a_missing_migration(
         .expect("a lookup")
         .get(0);
     assert_eq!(kinds, 3, "the second install ran the missing migration");
+    let pilot_kinds: i64 = admin
+        .query_one(
+            "SELECT count(*) FROM public.record_kind \
+             WHERE kind IN ('pilot_account_enrolled', 'owner_wallet_added', \
+             'owner_wallet_removed', 'owner_wallet_confirmed', 'attempt_authorized', \
+             'attempt_resolved', 'rail_paused', 'rail_resumed', 'rail_closing', 'funding_stop')",
+            &[],
+        )
+        .await
+        .expect("a lookup")
+        .get(0);
+    assert_eq!(
+        pilot_kinds, 10,
+        "the second install ran the newest migration"
+    );
+    let append: String = admin
+        .query_one(
+            "SELECT pg_get_functiondef('public.fbx_append(bigint, text[])'::regprocedure)",
+            &[],
+        )
+        .await
+        .expect("a lookup")
+        .get(0);
+    assert!(
+        append.contains("a format-2 launch or an upgrade needs rails as an array of rail objects"),
+        "the second install brought back the newest migration's rails rule"
+    );
     let writer =
         tokio_postgres::connect(&with_role(&admin_url, &role, "rotated-password"), NoTls).await;
     assert!(writer.is_ok(), "the writer signs in with the new password");

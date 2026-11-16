@@ -20,7 +20,7 @@ use crate::ledgers::Ledgers;
 use crate::writer::{RULE_VERSION, check};
 
 /// Every custody kind of section 4's table: the records a restore reads back.
-const CUSTODY_KINDS: [&str; 27] = [
+const CUSTODY_KINDS: [&str; 38] = [
     "key_created",
     "key_scopes_changed",
     "key_revoked",
@@ -48,6 +48,17 @@ const CUSTODY_KINDS: [&str; 27] = [
     "limits_changed",
     "custody_cursor",
     "reconciliation",
+    "pilot_account_enrolled",
+    "owner_wallet_added",
+    "owner_wallet_removed",
+    "owner_wallet_confirmed",
+    "attempt_authorized",
+    "attempt_resolved",
+    "rail_paused",
+    "rail_resumed",
+    "rail_closing",
+    "funding_stop",
+    "region_loss_recovery",
 ];
 
 type Restored = Result<Result<(Checkpoint, Book), String>, WriterError>;
@@ -93,9 +104,15 @@ pub(crate) async fn restore(db: &mut JournalDb, v: &Value) -> Restored {
     }
     let mut scratch = Ledgers::start(terms.clone(), &Engine::new(EngineConfig::spec1()))
         .map_err(|e| WriterError::unexpected(e.to_string()))?;
+    scratch.set_pilot_launch_hash(first.hash()?);
     if let Err(why) = scan(db, first.position.seq(), through, &mut scratch).await? {
         return Ok(Err(why));
     }
+    check(db, Threshold::Unit).await?;
+    let Some(head_record) = db.record_at(through).await? else {
+        return Ok(Err("no record at the position it covers".to_owned()));
+    };
+    scratch.inventory_tick(head_record.time);
     if let Err(why) = ledgers.fill_from(scratch) {
         return Ok(Err(why));
     }
@@ -188,15 +205,36 @@ async fn scan(
         let Some(record) = streams.get_mut(i).and_then(|s| s.page.pop_front()) else {
             return Ok(Ok(()));
         };
-        let Body::Custody(event) = &record.body else {
-            return Ok(Err(format!(
-                "a custody kind's record at {} holds no custody event",
-                record.position
-            )));
-        };
-        if let Err(why) = scratch.book_history(&record, event) {
-            return Ok(Err(why));
+        match &record.body {
+            Body::RegionLossRecovery { parent, .. } => {
+                check(db, Threshold::Unit).await?;
+                let Some(at) = db.record_at(parent.position.seq()).await? else {
+                    return Ok(Err(format!(
+                        "the recovery at {} names a parent the journal does not hold",
+                        record.position
+                    )));
+                };
+                if at.position != parent.position {
+                    return Ok(Err(format!(
+                        "the recovery at {} names a parent the journal does not hold",
+                        record.position
+                    )));
+                }
+                scratch.inventory_recovery(at.time, record.position.generation());
+            }
+            Body::Custody(event) => {
+                if let Err(why) = scratch.book_history(&record, event) {
+                    return Ok(Err(why));
+                }
+            }
+            _ => {
+                return Ok(Err(format!(
+                    "a custody kind's record at {} holds no custody event",
+                    record.position
+                )));
+            }
         }
+        scratch.inventory_tick(record.time);
         booked = booked.saturating_add(1);
         if booked.is_multiple_of(REPLAY_CHUNK) {
             check(db, Threshold::Unit).await?;

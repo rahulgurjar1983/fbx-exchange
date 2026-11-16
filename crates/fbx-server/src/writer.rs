@@ -372,6 +372,7 @@ impl Writer {
                 let mut book = Book::new();
                 if let Some(terms) = custody.clone() {
                     book.start_custody(terms, true, launch.position)?;
+                    book.set_pilot_launch_hash(launch.hash()?);
                 }
                 check(&mut db, Threshold::Unit).await?;
                 db.append(&[launch.clone(), listed]).await?;
@@ -703,6 +704,9 @@ impl Writer {
         {
             self.stopped = false;
             return Err(stale());
+        }
+        if let Some(last) = tx.records.last() {
+            self.book.note_record_time(last.time);
         }
         self.chain = tx.chain;
         check(&mut self.db, Threshold::Unit).await?;
@@ -1275,7 +1279,8 @@ impl Writer {
     }
 
     /// Writes `withdrawal_broadcast`: what one broadcast of a prepared attempt returned (record
-    /// format 2, section 5, `broadcast`). Every broadcast is its own record.
+    /// format 2, section 5, `broadcast`). On mainnet a repeat of the newest result answers the
+    /// first record and writes nothing; on the test rails every broadcast is its own record.
     ///
     /// # Errors
     ///
@@ -1541,6 +1546,26 @@ impl Writer {
             .await
     }
 
+    /// Writes a signed enrollment, inventory wallet, or mainnet house address record.
+    ///
+    /// # Errors
+    ///
+    /// Refuses invalid signatures, reused nonces, conflicts and invalid state transitions.
+    pub async fn pilot_inventory(
+        &mut self,
+        event: CustodyEvent,
+        now: UtcMicros,
+    ) -> Result<Position, WriterError> {
+        self.custody_call(now, |book, tx| book.pilot_inventory(tx, event))
+            .await
+    }
+
+    /// Whether an owner wallet is active at the given record time.
+    #[must_use]
+    pub fn owner_wallet_active(&self, rail: &str, address: &str, now: UtcMicros) -> bool {
+        self.book.owner_wallet_active(rail, address, now)
+    }
+
     /// Creates a production key, or returns the first creation for the operation.
     ///
     /// # Errors
@@ -1693,6 +1718,9 @@ impl Writer {
         }
         check(&mut self.db, Threshold::Commit).await?;
         self.db.append(&tx.records).await?;
+        if let Some(last) = tx.records.last() {
+            self.book.note_record_time(last.time);
+        }
         self.chain = tx.chain;
         Ok(())
     }

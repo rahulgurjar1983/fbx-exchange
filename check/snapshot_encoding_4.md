@@ -8,6 +8,14 @@ place. `snapshot_encoding_4_state.json` holds one fixed writer state in the JSON
 SHA-256 to `snapshot_encoding_4.hex`. The Rust encoder must make exactly those bytes from the same
 state, and the Rust decoder must read them back to it.
 
+The mainnet fixture `snapshot_encoding_4_mainnet_state.json` is the mainnet journal at record 48,
+after a paid resolution and a `rail_stopped` disposition. Its bytes are in
+`snapshot_encoding_4_mainnet.hex`. `snapshot_encoding_4_mainnet_early_state.json` is the same
+journal at record 29 and is used to test unprepared authorizations.
+`snapshot_encoding_4_mainnet_edge_state.json` and its hex are a synthetic continuation of the
+record-48 state: they include an ended resolution, a later live resolution, and a Bitcoin null
+origin. Its hash is a fixed synthetic value, not a claim that the continuation is in the journal.
+
 ## Rules
 
 Encoding 3's rules stand: CBOR (RFC 8949), definite lengths only, no tags or floats; maps in the
@@ -83,6 +91,41 @@ The top level is a map, in this order:
 | `custody` | map, below |
 | `keys` | map, below (spec 1k section 1) |
 | `confirmed` | map `last` (`position` or null), `unconfirmed` (`position` or null): section 6's |
+| `pilot` | mainnet only: the map below, appended after `confirmed`. A test journal omits this key entirely, preserving the existing fifteen-key snapshot and its bytes. A mainnet snapshot must include it. |
+
+## `pilot`
+
+The map has these keys in order. A `position` is the generation and sequence of the named record;
+times are microseconds since the epoch, as in encoding 3.
+
+| Key | Type |
+| --- | --- |
+| `owner_wallets` | pairs [`rail`, `address`, wallet], sorted by rail then address. Each wallet map has `state` (text: `pending`, `active`, `suspended`, `removed`), `active_at` (`time`), `added_time` (`time` of its current add), `recovery` (generation bytes or null), and `events` (array of signed-record maps). Each event map has `kind` (text `added`, `removed`, or `confirmed`), `position` and `recovery` (generation bytes for a confirmation, null otherwise); events are ordered by sequence and retain all signed add, removal and confirmation positions. Recovery is set on the wallet exactly when suspended. |
+| `enrolled` | pairs [`seat`, `account`] by seat, seats and accounts unique. Seats are `auditor`, `maker`, `retail-1`, `retail-2`. |
+| `rail_flags` | pairs [`rail`, map], one per rail sorted by rail. The map has `paused`, `closing`, `funding_stop`, all bool, in that order. |
+| `house_records` | arrays [`rail`, `address`, `asset`, `position`], by the first three fields, exactly the entries in `custody.house_addresses` and the position of each signed `house_address`. |
+| `authorizations` | arrays [`withdrawal_id`, `attempt`, map], by id then attempt, with every authorized attempt, including live unprepared attempts and dead attempts. The map has `kind`, `destination` (`address`), `amount`, `inputs_or_nonce`, `fence`, `position`, `live`, in that order. `inputs_or_nonce` is a nonempty array of maps `txid` (32 bytes), `vout` (uint up to 2^32 − 1), sorted by txid then vout and unique, for Bitcoin; for Ethereum it is a uint from 0 to 2^53 − 1. `fence` is a uint from 1 to 2^53 − 1. `live` is bool, false for an ended withdrawal. |
+| `highest_fence` | null before any authorization or preparation, otherwise the highest fence journaled by either kind, a uint from 1 to 2^53 − 1. It can exceed every authorization's fence. |
+| `launch_hash` | 32 bytes, the launch record's hash, retained for mainnet signature verification. |
+
+Mainnet inventory and house addresses use the canonical mainnet address rules of spec 1c section 2;
+Ethereum house entries share one address. Inventory is on user rails, its activation is at least
+24 hours after the current add, and non-removed inventory cannot overlap deposit or house addresses
+on the network. Signed positions are no later than the snapshot. Restoring verifies the positions
+and signed history against the journal.
+
+For a mainnet withdrawal `attempts` is pairs [`attempt`, prepared-attempt map], sorted by attempt;
+the map is unchanged. Attempt numbers can have gaps, because authorization numbers attempts and a
+preparation names an authorized attempt not yet prepared. A test withdrawal retains the original
+array of prepared-attempt maps. A mainnet `requested` withdrawal can have unprepared authorizations;
+it has no prepared attempts. A cancelled withdrawal has no authorizations. This follows spec 1c
+section 2: "prepared attempts may have gaps (an authorized attempt never prepared" and section 4:
+"Once a withdrawal has any `attempt_authorized` (prepared or not, of any kind), its
+`withdrawal_cancelled` is refused". Failure proofs name live authorized sends and bumps, including
+unprepared attempts, per spec 1c section 4's mainnet failure rule. The failure record's own position
+is not carried; determining exactly which authorizations were live at that earlier position requires
+the authoritative journal. The encoder checks that proof entries name authorized sends or bumps and
+that the network fee cannot exceed the fees of the prepared spenders.
 
 ## `keys`
 
@@ -112,7 +155,7 @@ A map, in this order:
 | `exchange_daily` | pairs of `user_asset` → map `day` (`day`), `amount` (`amount`): every account's withdrawals of the asset on the UTC day of the asset's last request |
 | `addresses` | pairs of `account`, `rail` → `address`: each deposit address |
 | `house_addresses` | array of `[rail, address, asset]`, rising by all three, unique |
-| `dispositions` | pairs of `identity` → map, in this order: `occurrence` (`occurrence`), `kind` (`disposition`), `account` (`account` or null: the user for `credited`, the suspense ledger for `suspense`, the house ledger for `house`, null for `foreign` and `quarantined`), `asset` (`asset`, or null for `foreign`), `block` (`block`), `live` (bool), `credited_to` (`account` or null: set only for a `suspense` entry an operator credited out). The latest occurrence per identity |
+| `dispositions` | pairs of `identity` → map, in this order: `occurrence` (`occurrence`), `kind` (`disposition`), `account` (`account` or null: the user for `credited`, the suspense ledger for `suspense`, the house ledger for `house`, null for `foreign` and `quarantined`), `asset` (`asset`, or null for `foreign`), `block` (`block`), `live` (bool), `credited_to` (`account` or null: set only for a `suspense` entry an operator credited out). The latest occurrence per identity. In a mainnet journal append `rail` (`rail`), `reason` (text or null), `origin` (array or null), and `inventory_origin` (bool or null), as below. |
 | `withdrawals` | pairs of `withdrawal_id` → map, below |
 | `client_ids` | pairs of `account`, `client_id` → `withdrawal_id` |
 | `cursors` | pairs of `rail`, `feed` → `cursor` |
@@ -144,6 +187,37 @@ A **withdrawal** is a map, in this order:
 | `paid_twice` | array of maps with the same keys as `completions`, by attempt then occurrence rising, unique |
 | `failures` | array of maps `occurrence`, `live` (bool), `proof`, `network_fee` (`amount`), by occurrence rising, unique |
 
+In mainnet withdrawals append `newest_broadcast`, pairs [`attempt`, `result`] sorted by attempt,
+exactly the newest result of each attempt with a broadcast. `broadcasts` retains all results in
+journal order: whether an attempt has *ever* broadcast is also needed when a rail is paused. Append
+`resolutions`, maps sorted by attempt then occurrence, with `attempt`, `occurrence`, `outcome`
+(text `paid` or `not_paid`), `block`, `network_fee`, `before` (text `sending` or `in_flight`),
+`started_at` (`position`), `ended_at` (`position` or null), and `untouched` (bool, whether no later
+record naming this withdrawal has been journaled). A null end means the resolution is live. An
+ended resolution has `untouched` false. A paid resolution has a matching completion with the same
+attempt, occurrence, block, fee and liveness; it is counted only once in conservation. A live
+`not_paid` resolution contributes its network fee to outflow. Occurrences are shared across
+completions, paid-twice records and resolutions, and are contiguous per attempt.
+
+For a mainnet disposition `rail` is the disposition's rail, even for `wrong_asset`; `reason` is
+the journal's reason for suspense or quarantine and null for a credit, house or foreign entry.
+`origin` is the journal's origin array for a credit or suspense entry, null for other kinds. It is
+nonempty, addresses sorted and distinct, with at most one null first (a Bitcoin input with no
+address); Ethereum has exactly one non-null address. `inventory_origin` is the verdict at the
+disposition's position, not a recomputation from today's inventory; it is null exactly when `origin`
+is null. An origin array containing null has a false verdict. `unknown_origin` requires false;
+`over_limit` and `rail_stopped` require true. Only those latter two suspense reasons may have
+`credited_to` set in a mainnet journal.
+
+The journal's generic record-key sets and historical balance sums are reconstructed from its
+pre-snapshot records, which remain authoritative. The prepared transaction-id set is derived from
+all retained prepared attempts; account-to-seat, address ownership, effective rail state and latest
+broadcast are derived from the stored arrays. Pending balance blocks and reopening transactions are
+empty at a valid snapshot boundary. A resolution's `untouched` replaces replay's numerical touch
+counter for its one future use. The journal must also supply its generation ancestry and the
+record-key history to verify positions and old reconciliation cuts; these cannot be inferred from
+the snapshot object alone.
+
 A **proof** is a non-empty array of maps `attempt` (`attempt`), `spenders` (a non-empty array of maps `block`
 (`block`), `txid` (`txid`), by txid rising, unique), by attempt rising, unique: section 4's proof.
 
@@ -169,7 +243,9 @@ and these, and the encoder refuses a state that breaks one:
 - Every position the custody state names is at or before the snapshot's `position`: each
   withdrawal id is below its `seq`, and each reconciled `cut` and `confirmed` position at or below it.
 - A withdrawal is one section 4's state machine makes: a `requested` or `cancelled` withdrawal has
-  no attempts; attempt 1 is a `send`; in `sending` the newest attempt is not sent (only
+  no prepared attempts; in a test journal prepared attempt 1 is a `send`, while in a mainnet journal
+  authorized attempt 1 is a `send`, preparation names an authorization and prepared numbers may
+  have gaps; in `sending` the newest prepared attempt is not sent (only
   `withdrawal_prepared` enters `sending`, and `withdrawal_sent` leaves it; `in_flight` may hold an
   unsent attempt, after a reopening); a broadcast, completion or paid-twice record names an attempt it has; a completion or
   paid-twice record names a `send` or `bump` attempt, with that attempt's `txid` and `network_fee`;
@@ -177,11 +253,12 @@ and these, and the encoder refuses a state that breaks one:
   occurrences 1 to n; exactly one completion is live in `completed` and none otherwise; exactly
   one failure is live in `failed` and none otherwise; a live paid-twice record exists only in `completed`
   (a reopening resolves one in its own transaction), names no live completion's attempt, and no
-  attempt has two; the live failure's proof names exactly the `send` and `bump` attempts, rising,
+  attempt has two; in a test journal the live failure's proof names exactly the `send` and `bump` attempts, rising,
   and a reversed failure's names those of its time (the first k of them, since a reversal returns
   to `in_flight`, where more may be prepared), and no failure's proof names fewer attempts than an
-  earlier failure's; each failure's `network_fee` is the sum of the prepared `network_fee` of the
-  attempts whose `txid` is among its spenders.
+  earlier failure's; in a mainnet journal proof entries name authorized sends or bumps, with the
+  additional history-dependent checks described under `pilot`; each test-journal failure's
+  `network_fee` is the sum of the prepared `network_fee` of the attempts whose `txid` is among its spenders.
 - A disposition's `account` and `asset` are what its `kind` says above; `credited_to` is set only
   for a `suspense` entry.
 - **Conservation**, per asset A, on this state (section 4): U + S + H + F = B + I − O + J, where U
