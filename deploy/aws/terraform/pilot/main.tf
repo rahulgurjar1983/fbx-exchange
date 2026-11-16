@@ -15,12 +15,12 @@ locals {
   primary_objects    = "${local.primary_bucket_arn}/*"
   backup_objects     = "${local.backup_bucket_arn}/*"
 
-  retention_days      = 2557
-  retention_years     = 7
-  put_retention_floor = local.retention_years * 365 - 1
-  replication_minutes = 15
-  rule_id             = "pilot-records"
-  replication_events  = ["s3:Replication:OperationFailedReplication", "s3:Replication:OperationMissedThreshold"]
+  record_retention_days  = 2555
+  default_retention_days = local.record_retention_days + 2
+  put_retention_floor    = local.record_retention_days - 1
+  replication_minutes    = 15
+  rule_id                = "pilot-records"
+  replication_events     = ["s3:Replication:OperationFailedReplication", "s3:Replication:OperationMissedThreshold"]
 
   ec2_assume = jsonencode({
     Version = "2012-10-17"
@@ -335,7 +335,7 @@ resource "aws_s3_bucket_object_lock_configuration" "primary" {
   rule {
     default_retention {
       mode = "COMPLIANCE"
-      days = local.retention_days
+      days = local.default_retention_days
     }
   }
   depends_on = [aws_s3_bucket_versioning.primary]
@@ -350,7 +350,7 @@ resource "aws_s3_bucket_object_lock_configuration" "backup" {
   rule {
     default_retention {
       mode = "COMPLIANCE"
-      days = local.retention_days
+      days = local.default_retention_days
     }
   }
   depends_on = [aws_s3_bucket_versioning.backup]

@@ -26,15 +26,19 @@ What one apply creates, before any record is written (rates and sources in spec 
 Storage, requests, transfer and RTC then follow spec 1n section 5's workload estimate: about
 $28.46 in the first month with `verifier_host` false and $52.34 with it true. Recheck every rate on
 the AWS pricing pages before applying. The budget `fbx-pilot-monthly` emails `alert_email` at 50,
-80 and 100% of `budget_usd`; it needs the `fbx-env` cost allocation tag active in Billing.
+80 and 100% of `budget_usd`. It filters on the tag `fbx-env=pilot` and counts nothing until
+`fbx-env` is an active cost allocation tag; see "Activate the cost tag" below.
 
 **Terraform keeps the records.** Both buckets and their policy, Object Lock, versioning,
 replication and public-access settings carry `prevent_destroy`, as does the exchange host. A plan
 that would destroy one of them fails. The exchange host ignores AMI changes; to move it to a new
 image, follow a planned migration of its journal, never a replace.
 
-**Object Lock is permanent.** Both buckets lock every version in COMPLIANCE mode for 2557 days. No
-one, the account root included, can shorten that or delete a locked version. `terraform destroy`
+**Object Lock is permanent.** The exchange locks each segment and snapshot in COMPLIANCE mode until
+`fbx_budget::RECORD_RETENTION` (2555 days) after the later of its last record and the put. The
+primary's policy denies a put without lock headers, so the buckets' 2557-day default locks no
+record; it would only cover a put that carried none. No one, the account root included, can
+shorten a lock or delete a locked version. `terraform destroy`
 cannot remove a bucket that holds a locked version. Each test object below stays seven years.
 
 ## Names and regions
@@ -76,20 +80,68 @@ directory `/opt/fbx/state/verifier`:
 - An MFA device on the principal that assumes `fbx-pilot-operator`; the role trusts the account
   only with MFA.
 - A Debian AMI with an `admin` user: `exchange_ami` in us-east-1 (x86_64) and `verifier_ami` in
-  us-west-2 (arm64, for `t4g.small`).
+  us-west-2 (arm64, for `t4g.small`). `verifier_ami` is needed only with `verifier_host = true`;
+  the plan refuses that switch without it.
 - The images `fbx-exchange`, `fbx-minio`, `fbx-chrony` and `fbx-front` at the deployed commit in
   the try host's ECR (ap-southeast-2): `deploy/aws/push-images.sh <commit>`.
 
 ## Apply
 
+`pilot-tf.sh plan` saves the plan to `$HOME/.config/fbx/pilot.plan`, outside the repository,
+because it holds `alert_email`; it refuses an `-out` of its own. `show` and `apply` with no other
+argument read that saved plan. Review it before applying:
+
 ```bash
-bash deploy/aws/pilot-tf.sh plan -detailed-exitcode -var-file="$HOME/.config/fbx/pilot.tfvars" -var exchange_ami=AMI_EAST -var verifier_ami=AMI_WEST -out pilot.plan
-bash deploy/aws/pilot-tf.sh apply pilot.plan
+bash deploy/aws/pilot-tf.sh plan -detailed-exitcode -var-file="$HOME/.config/fbx/pilot.tfvars" -var exchange_ami=AMI_EAST
+bash deploy/aws/pilot-tf.sh show
+```
+
+Expected: the plan exits 2 and lists only `fbx-pilot-*` resources; `show` prints the same plan.
+
+Before the first apply, have IAM Access Analyzer check both bucket policies from the saved plan.
+`validate-policy` only reads the policy text and changes nothing:
+
+```bash
+for r in primary backup; do
+  bash deploy/aws/pilot-tf.sh show -json "$HOME/.config/fbx/pilot.plan" \
+    | jq -r --arg a "aws_s3_bucket_policy.$r" '.planned_values.root_module.resources[] | select(.address == $a) | .values.policy' \
+    > "$HOME/.config/fbx/pilot-$r-policy.json"
+  aws accessanalyzer validate-policy --region us-east-1 --policy-type RESOURCE_POLICY \
+    --validate-policy-resource-type AWS::S3::Bucket --policy-document "file://$HOME/.config/fbx/pilot-$r-policy.json" \
+    --query 'findings[].[findingType,issueCode,findingDetails]' --output text
+done
+```
+
+Expected: no `ERROR` or `SECURITY_WARNING` finding for either bucket. Stop on one and fix the
+module; do not apply. Then:
+
+```bash
+bash deploy/aws/pilot-tf.sh apply
 bash deploy/aws/pilot-tf.sh output
 ```
 
-Expected: the first plan exits 2 and lists only `fbx-pilot-*` resources; `apply` ends
-`Apply complete!`; a second plan exits 0.
+Expected: `apply` ends `Apply complete!`; a second plan exits 0.
+
+### Activate the cost tag
+
+The budget counts only costs tagged `fbx-env=pilot`, and AWS shows a new tag key to Billing up to
+24 hours after the first tagged resource. Once it appears, activate it:
+
+```bash
+aws ce list-cost-allocation-tags --region us-east-1 --tag-keys fbx-env --query 'CostAllocationTags[].[TagKey,Status]'
+aws ce update-cost-allocation-tags-status --region us-east-1 --cost-allocation-tags-status TagKey=fbx-env,Status=Active
+```
+
+Expected: the first call lists `fbx-env`, `Inactive` before activation; after the second, it
+answers `Active`. Until it is listed, wait and retry; the budget reads $0 meanwhile. A day or two
+after activation, confirm the budget sees spend:
+
+```bash
+aws budgets describe-budget --account-id "$(aws sts get-caller-identity --query Account --output text)" --budget-name fbx-pilot-monthly --query 'Budget.CalculatedSpend.ActualSpend'
+```
+
+Expected: an `Amount` above zero. If it stays at zero while Cost Explorer shows pilot spend, the
+tag is not active or a resource is untagged; fix that before relying on the budget alerts.
 
 Point the pilot's DNS name at `exchange_public_ip`, then configure the hosts. The script reads
 the buckets, regions and `verifier_host` from `terraform output`:
@@ -134,8 +186,9 @@ Once slice 6a's verifier image exists, add `verifier_host = true` to
 `$HOME/.config/fbx/pilot.tfvars`, then plan, apply and configure again:
 
 ```bash
-bash deploy/aws/pilot-tf.sh plan -detailed-exitcode -var-file="$HOME/.config/fbx/pilot.tfvars" -var exchange_ami=AMI_EAST -var verifier_ami=AMI_WEST -out pilot.plan
-bash deploy/aws/pilot-tf.sh apply pilot.plan
+bash deploy/aws/pilot-tf.sh plan -detailed-exitcode -var-file="$HOME/.config/fbx/pilot.tfvars" -var exchange_ami=AMI_EAST -var verifier_ami=AMI_WEST
+bash deploy/aws/pilot-tf.sh show
+bash deploy/aws/pilot-tf.sh apply
 bash deploy/aws/pilot-play.sh <commit>
 ```
 
@@ -198,7 +251,7 @@ On the exchange host, write one locked object as the writer:
 ```bash
 KEY="runbook/row-1-$(date -u +%Y%m%dT%H%M%SZ)"
 printf 'row 1\n' > /tmp/row-1
-UNTIL="$(date -u -d '+2557 days' +%Y-%m-%dT%H:%M:%SZ)"
+UNTIL="$(date -u -d '+2555 days' +%Y-%m-%dT%H:%M:%SZ)"
 aws s3api put-object --bucket "$P" --key "$KEY" --body /tmp/row-1 --if-none-match '*' \
   --checksum-algorithm SHA256 --object-lock-mode COMPLIANCE --object-lock-retain-until-date "$UNTIL"
 aws s3api put-object --bucket "$P" --key "$KEY" --body /tmp/row-1 --if-none-match '*' \

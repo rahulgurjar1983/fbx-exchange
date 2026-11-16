@@ -23,7 +23,12 @@ variable "exchange_ami" {
 }
 
 variable "verifier_ami" {
-  type = string
+  type    = string
+  default = null
+  validation {
+    condition     = !var.verifier_host || var.verifier_ami != null
+    error_message = "verifier_ami is required when verifier_host is true."
+  }
 }
 
 variable "exchange_instance_type" {

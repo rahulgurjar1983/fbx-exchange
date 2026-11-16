@@ -26,9 +26,10 @@ pub enum Put {
 #[derive(Debug, Clone)]
 pub struct SegmentStore {
     client: Client,
-    bucket: String,
+    bucket: std::sync::Arc<str>,
     body_limit: Option<std::time::Duration>,
     trace: Option<Trace>,
+    clock: fn() -> UtcMicros,
 }
 
 impl SegmentStore {
@@ -37,10 +38,18 @@ impl SegmentStore {
     pub fn new(client: Client, bucket: &str) -> Self {
         Self {
             client,
-            bucket: bucket.to_owned(),
+            bucket: bucket.into(),
             body_limit: None,
             trace: None,
+            clock: system_now,
         }
+    }
+
+    /// The same store, reading the time of each put from `clock` instead of the system clock.
+    #[must_use]
+    pub const fn with_clock(mut self, clock: fn() -> UtcMicros) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Logs every put and get from now on to `trace`.
@@ -66,7 +75,9 @@ impl SegmentStore {
         self
     }
 
-    /// Creates the segment with compliance retention, or confirms identical bytes and retention.
+    /// Creates the segment with compliance retention until `RECORD_RETENTION` after the later of
+    /// its last record and now, or confirms identical bytes retained at least until
+    /// `RECORD_RETENTION` after its last record.
     ///
     /// # Errors
     ///
@@ -80,7 +91,8 @@ impl SegmentStore {
     }
 
     /// Creates a snapshot at the key its position gives (spec 1 Records 6), or confirms its
-    /// bytes and compliance retention. `last` is the time of its last covered record.
+    /// bytes and compliance retention, with the retention rule of [`SegmentStore::put`]. `last`
+    /// is the time of its last covered record.
     ///
     /// # Errors
     ///
@@ -116,7 +128,7 @@ impl SegmentStore {
         let mut pages = self
             .client
             .list_objects_v2()
-            .bucket(&self.bucket)
+            .bucket(self.bucket.as_ref())
             .prefix(SNAPSHOTS)
             .into_paginator()
             .send();
@@ -133,11 +145,12 @@ impl SegmentStore {
 
     async fn put_once(&self, key: &str, bytes: &[u8], last: UtcMicros) -> Result<Put, IoError> {
         let seconds = retention_deadline(last)?;
-        let deadline = aws_sdk_s3::primitives::DateTime::from_secs(seconds);
+        let requested = retention_deadline(last.max((self.clock)()))?;
+        let deadline = aws_sdk_s3::primitives::DateTime::from_secs(requested);
         let sent = self
             .client
             .put_object()
-            .bucket(&self.bucket)
+            .bucket(self.bucket.as_ref())
             .key(key)
             .if_none_match("*")
             .checksum_algorithm(ChecksumAlgorithm::Sha256)
@@ -224,7 +237,7 @@ impl SegmentStore {
         let got = self
             .client
             .get_object()
-            .bucket(&self.bucket)
+            .bucket(self.bucket.as_ref())
             .key(key)
             .send()
             .await;
@@ -264,7 +277,7 @@ impl SegmentStore {
         let mut pages = self
             .client
             .list_objects_v2()
-            .bucket(&self.bucket)
+            .bucket(self.bucket.as_ref())
             .into_paginator()
             .send();
         while let Some(page) = pages.next().await {
@@ -279,6 +292,15 @@ impl SegmentStore {
         }
         Ok(out)
     }
+}
+
+fn system_now() -> UtcMicros {
+    let micros = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_micros()).unwrap_or(u64::MAX)
+        });
+    UtcMicros::new(micros)
 }
 
 fn retention_deadline(last: UtcMicros) -> Result<i64, IoError> {

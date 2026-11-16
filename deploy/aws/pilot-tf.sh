@@ -11,5 +11,16 @@ export TF_VAR_operator_cidr="$operator_cidr"
 export TF_VAR_ssh_public_key="$ssh_public_key"
 account="$(aws sts get-caller-identity --query Account --output text)"
 export TF_VAR_aws_account_id="$account"
+saved="$config/pilot.plan"
+for arg in "$@"; do
+  case "$arg" in
+    -out | -out=*) echo "pilot-tf.sh writes the plan to $saved itself; drop $arg" >&2; exit 1 ;;
+  esac
+done
 terraform -chdir="$here/terraform/pilot" init -input=false -reconfigure -backend-config="bucket=$bucket" >/dev/null
+umask 077
+case "${1:-}" in
+  plan) exec terraform -chdir="$here/terraform/pilot" "$@" -out="$saved" ;;
+  show | apply) [ "$#" = 1 ] && exec terraform -chdir="$here/terraform/pilot" "$1" "$saved" ;;
+esac
 exec terraform -chdir="$here/terraform/pilot" "$@"
