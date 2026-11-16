@@ -21,6 +21,9 @@ terraform -chdir="$here/terraform/pilot" init -input=false -reconfigure -backend
 umask 077
 case "${1:-}" in
   plan) exec terraform -chdir="$here/terraform/pilot" "$@" -out="$saved" ;;
-  show | apply) [ "$#" = 1 ] && exec terraform -chdir="$here/terraform/pilot" "$1" "$saved" ;;
+  show | apply)
+    [ "$#" = 1 ] || { echo "pilot-tf.sh $1 takes no arguments; it reads $saved" >&2; exit 1; }
+    exec terraform -chdir="$here/terraform/pilot" "$1" "$saved"
+    ;;
 esac
 exec terraform -chdir="$here/terraform/pilot" "$@"
