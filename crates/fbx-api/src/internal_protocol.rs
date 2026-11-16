@@ -1562,13 +1562,18 @@ pub fn journal_answer(
 /// A reference price read's answer (spec 1o section 3, `reference_price`).
 ///
 /// The custody price in US dollars for one whole BTC, its ticks of 0.01 USDT written with two
-/// decimal places, and its age in whole milliseconds.
+/// decimal places, and its age in milliseconds rounded up to the next whole one.
 #[must_use]
 pub fn reference_price_answer(price: fbx_core::Price, age: std::time::Duration) -> Value {
     let ticks = price.ticks();
     let whole = ticks.checked_div(100).unwrap_or(0);
     let cents = ticks.checked_rem(100).unwrap_or(0);
-    let age_ms = u64::try_from(age.as_millis()).unwrap_or(u64::MAX);
+    let part = u128::from(age.subsec_nanos().checked_rem(1_000_000).unwrap_or(0) != 0);
+    let age_ms = age
+        .as_millis()
+        .checked_add(part)
+        .and_then(|ms| u64::try_from(ms).ok())
+        .unwrap_or(u64::MAX);
     serde_json::json!({"price": format!("{whole}.{cents:02}"), "age_ms": age_ms})
 }
 
