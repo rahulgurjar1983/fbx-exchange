@@ -1,7 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 umask 077
-for tool in ansible-playbook aws date git mktemp session-manager-plugin ssh tee terraform; do command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }; done
+for tool in ansible-playbook aws date git mktemp ssh tee terraform; do command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }; done
+smp_version=1.2.896.0
+smp_url="https://s3.amazonaws.com/session-manager-downloads/plugin/$smp_version/ubuntu_64bit/session-manager-plugin.deb"
+smp_sha256=53f51fcc67314a4bf85888a38a3967cd41f8d0f28a60a9469a63acf935ba713e
+if ! command -v session-manager-plugin >/dev/null || [ "$(session-manager-plugin --version 2>/dev/null)" != "$smp_version" ]; then
+  echo "session-manager-plugin $smp_version is required; install AWS's package, checked: curl -fsSLo /tmp/session-manager-plugin.deb $smp_url && echo '$smp_sha256  /tmp/session-manager-plugin.deb' | sha256sum -c - && sudo dpkg -i /tmp/session-manager-plugin.deb" >&2
+  exit 1
+fi
 commit="${1:?usage: deploy/pilot/play.sh <commit> [--check]}"
 shift
 root="$(cd "$(dirname "$0")/../.." && pwd)"

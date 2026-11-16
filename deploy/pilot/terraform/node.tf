@@ -109,7 +109,7 @@ resource "aws_instance" "custody" {
 resource "aws_ebs_volume" "node" {
   availability_zone = var.availability_zone
   type              = "gp3"
-  size              = 250
+  size              = 300
   encrypted         = true
   tags = {
     Name = "fbx-pilot-node"

@@ -2,6 +2,7 @@ import argparse
 import hashlib
 import json
 import os
+import posixpath
 import re
 import shutil
 import subprocess
@@ -56,42 +57,63 @@ def keyring(home, builders, pins):
     listing = gpg(home, "--with-colons", "--fixed-list-mode", "--list-keys")
     if listing.returncode != 0:
         refuse(TOOLING, f"gpg could not list the builder keys: {listing.stderr.strip()}")
-    primaries, key_ids, kind = set(), set(), None
+    primaries, owner, kind, primary = set(), {}, None, None
     for line in listing.stdout.splitlines():
         fields = line.split(":")
         if fields[0] in ("pub", "sub"):
             kind = fields[0]
-        elif fields[0] == "fpr":
-            key_ids.add(fields[9][-16:])
+        elif fields[0] == "fpr" and kind:
             if kind == "pub":
-                primaries.add(fields[9])
+                primary = fields[9]
+                primaries.add(primary)
+            owner[fields[9][-16:]] = primary
             kind = None
     if primaries != pins:
         refuse(INTEGRITY, f"the builder keys are not the pinned ones: extra {sorted(primaries - pins)}, missing {sorted(pins - primaries)}")
-    return key_ids
+    return owner
 
 
-def signers(report, key_ids, min_good):
+def signers(report, owner, min_good):
     untrusted = report.get("good_untrusted_sigs") or []
     if untrusted:
         refuse(INTEGRITY, f"good signatures from keys outside the pinned list: {untrusted}")
-    counted = []
+    builders = {}
     for text in report.get("good_trusted_sigs") or []:
         m = SIGDATA.match(text)
         if not m:
             refuse(INTEGRITY, f"verify.py reported a signature this installer cannot read: {text}")
         key, name, _, status = m.groups()
-        if key[-16:] in key_ids and status != "revoked":
-            counted.append({"key": key, "name": name, "status": status or "good"})
-    if len(counted) < min_good:
-        refuse(INTEGRITY, f"{len(counted)} good signatures from pinned, unrevoked builder keys; at least {min_good} are required")
-    return counted
+        primary = owner.get(key[-16:])
+        if primary is not None and status == "":
+            builders.setdefault(primary, {"builder": primary, "key": key, "name": name})
+    if len(builders) < min_good:
+        refuse(INTEGRITY, f"{len(builders)} distinct pinned builders signed with good keys (not expired or revoked); at least {min_good} are required")
+    return sorted(builders.values(), key=lambda b: b["builder"])
+
+
+def unsafe(member):
+    name = member.name
+    if name.startswith("/") or ".." in name.split("/"):
+        return True
+    if not (member.isreg() or member.isdir() or member.issym() or member.islnk()):
+        return True
+    if member.issym() or member.islnk():
+        base = posixpath.dirname(name) if member.issym() else ""
+        target = posixpath.normpath(posixpath.join(base, member.linkname))
+        if member.linkname.startswith("/") or target == ".." or target.startswith("../"):
+            return True
+    return False
 
 
 def unpack(tarball, version, work):
+    root = work / "unpack"
+    root.mkdir(mode=0o700)
     with tarfile.open(tarball) as tar:
-        tar.extractall(work, filter="data")
-    bindir = work / f"bitcoin-{version}" / "bin"
+        bad = [m.name for m in tar.getmembers() if unsafe(m)]
+        if bad:
+            refuse(INTEGRITY, f"unsafe member in the tarball, an absolute path, a .. part, a link leaving the unpack directory or a special file: {bad}")
+        tar.extractall(root, filter="data")
+    bindir = root / f"bitcoin-{version}" / "bin"
     found = {}
     for name in ("bitcoind", "bitcoin-cli"):
         path = bindir / name
@@ -144,18 +166,25 @@ def main():
     for path in (tarball, sums, asc, args.verify_py):
         if not path.is_file():
             refuse(TOOLING, f"{path} is missing")
-    if sha256(args.verify_py) != args.verify_py_sha256:
-        refuse(INTEGRITY, f"{args.verify_py} is not the pinned verify.py")
 
     pins = pinned_fingerprints(args.builders)
     home = Path(tempfile.mkdtemp(prefix="fbx-gnupg-"))
     work = Path(tempfile.mkdtemp(prefix="fbx-core-"))
     try:
         os.chmod(home, 0o700)
-        key_ids = keyring(home, args.builders, pins)
+        os.chmod(work, 0o700)
+        copies = work / "release"
+        copies.mkdir(mode=0o700)
+        for source in (tarball, sums, asc, args.verify_py):
+            with open(source, "rb") as src, open(copies / source.name, "xb") as dst:
+                shutil.copyfileobj(src, dst)
+        tarball, sums, asc, verify_py = (copies / p.name for p in (tarball, sums, asc, args.verify_py))
+        if sha256(verify_py) != args.verify_py_sha256:
+            refuse(INTEGRITY, f"{args.verify_py} is not the pinned verify.py")
+        owner = keyring(home, args.builders, pins)
         run = subprocess.run(
-            [sys.executable, "-I", str(args.verify_py.resolve()), "--json", "--min-good-sigs", str(args.min_good_sigs),
-             "--trusted-keys", ",".join(sorted(key_ids)), "bin", "--sums-sig-file", str(asc.resolve()), str(sums.resolve()), str(tarball.resolve())],
+            [sys.executable, "-I", str(verify_py), "--json", "--min-good-sigs", str(args.min_good_sigs),
+             "--trusted-keys", ",".join(sorted(owner)), "bin", "--sums-sig-file", str(asc), str(sums), str(tarball)],
             capture_output=True, text=True, cwd=work, env={**os.environ, "GNUPGHOME": str(home), "LANGUAGE": "en"})
         if run.returncode != 0:
             last = (run.stderr.strip().splitlines() or ["no output"])[-1]
@@ -165,9 +194,9 @@ def main():
         except json.JSONDecodeError:
             refuse(INTEGRITY, "verify.py did not print its JSON report")
         digest = sha256(tarball)
-        if report.get("verified_binaries") != {str(tarball.resolve()): digest}:
+        if report.get("verified_binaries") != {str(tarball): digest}:
             refuse(INTEGRITY, f"verify.py did not verify exactly {tarball.name} at {digest}: {report.get('verified_binaries')}")
-        counted = signers(report, key_ids, args.min_good_sigs)
+        counted = signers(report, owner, args.min_good_sigs)
         found = unpack(tarball, args.version, work)
         changed = install(found, args.prefix)
     finally:
