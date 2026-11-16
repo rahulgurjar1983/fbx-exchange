@@ -9,5 +9,19 @@ http://cert.fbatchex.com {
 }
 
 https://cert.fbatchex.com {
-	reverse_proxy 127.0.0.1:8080
+	header Strict-Transport-Security "max-age=31536000"
+	redir /try /try/ 308
+	handle_path /try/* {
+		header {
+			Content-Security-Policy "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; object-src 'none'"
+			X-Content-Type-Options nosniff
+			Referrer-Policy no-referrer
+			Cache-Control no-cache
+		}
+		root * /srv/try
+		file_server
+	}
+	handle {
+		reverse_proxy 127.0.0.1:8080
+	}
 }
