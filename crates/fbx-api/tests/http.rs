@@ -14225,7 +14225,7 @@ async fn pilot_writer(p: &Parts, lines: usize) -> (Writer, Vec<Record>) {
         .await
         .expect("the mainnet journal");
     drop(db);
-    tokio::time::sleep(short * 2).await;
+    until_the_writer_lease_is_free(p).await;
     let db = JournalDb::connect(&p.journal_url, "http", p.lease)
         .await
         .expect("the lease is free");
@@ -14239,6 +14239,25 @@ async fn pilot_writer(p: &Parts, lines: usize) -> (Writer, Vec<Record>) {
     .await
     .expect("a replay from the launch");
     (writer, records)
+}
+
+async fn until_the_writer_lease_is_free(p: &Parts) {
+    let admin = connect(&p.journal_admin).await;
+    for _ in 0..200 {
+        let free: bool = admin
+            .query_one(
+                "SELECT expires_at <= clock_timestamp() FROM lease WHERE id = 1",
+                &[],
+            )
+            .await
+            .expect("the writer lease row")
+            .get(0);
+        if free {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the fixture's writer lease was still held after 200 reads");
 }
 
 async fn pilot_server(p: Parts, writer: Writer) -> (Server, Arc<ManualClock>) {
@@ -14496,10 +14515,20 @@ async fn reference_price_is_in_dollars_per_whole_asset() {
         let (status, answer) = reference_price(&s, "BTC").await;
         assert_eq!(
             (status, answer),
-            (200, json!({"price": price})),
+            (200, json!({"price": price, "age_ms": 0})),
             "a mid of {ticks} ticks of 0.01 USDT per BTC"
         );
     }
+    let now = clock.now_utc().get();
+    let ten_seconds = now
+        .checked_sub(micros_of(fbx_budget::QUOTE_AGE))
+        .expect("a time");
+    feed.set(Some(quote_at(6_543_210, UtcMicros::new(ten_seconds))));
+    assert_eq!(
+        reference_price(&s, "BTC").await,
+        (200, json!({"price": "65432.10", "age_ms": 10_000})),
+        "a quote 10 seconds old still counts, with its age"
+    );
 }
 
 #[tokio::test]
@@ -14510,13 +14539,14 @@ async fn reference_price_fails_when_no_usable_price_exists() {
     assert_eq!(reference_price(&s, "BTC").await, no_price, "no quote");
     let now = clock.now_utc().get();
     let old = now
-        .checked_sub(micros_of(fbx_budget::QUOTE_AGE))
+        .checked_sub(micros_of(fbx_budget::CUSTODY_PRICE_AGE))
+        .and_then(|t| t.checked_sub(1))
         .expect("a time");
     feed.set(Some(quote_at(6_543_210, UtcMicros::new(old))));
     assert_eq!(
         reference_price(&s, "BTC").await,
         no_price,
-        "a quote as old as the bound"
+        "a quote a microsecond past the 5-minute bound"
     );
     let ahead = now
         .checked_add(micros_of(fbx_budget::QUOTE_AHEAD))
@@ -14538,7 +14568,7 @@ async fn reference_price_fails_when_no_usable_price_exists() {
     }
     assert_eq!(
         reference_price(&s, "BTC").await,
-        (200, json!({"price": "65432.10"})),
+        (200, json!({"price": "65432.10", "age_ms": 0})),
         "a fresh quote serves again"
     );
     for query in [
@@ -14575,7 +14605,7 @@ async fn reads_answer(s: &Server, what: &str) {
     let (status, price) = reference_price(s, "BTC").await;
     assert_eq!(
         (status, price),
-        (200, json!({"price": "65432.10"})),
+        (200, json!({"price": "65432.10", "age_ms": 0})),
         "{what}"
     );
     assert_head(s, head, what).await;
