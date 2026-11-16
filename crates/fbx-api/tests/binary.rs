@@ -2551,12 +2551,32 @@ fn bucket_of(x: &Exchange) -> String {
         .expect("a bucket")
 }
 
+async fn launch_archived(x: &Exchange) -> String {
+    for _ in 0..300 {
+        let acknowledged = watermark(x.addr).await;
+        let (generation, seq) = acknowledged.split_once(':').expect("gen:seq");
+        if seq != "0" {
+            let launch = format!("{generation}/{:020}", 1);
+            s3().head_object()
+                .bucket(bucket_of(x))
+                .key(&launch)
+                .send()
+                .await
+                .unwrap_or_else(|e| {
+                    panic!("watermark {acknowledged}, no launch segment {launch}: {e}")
+                });
+            return acknowledged;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the archive did not acknowledge the launch segment within 30 s");
+}
+
 #[tokio::test]
 async fn check_records_walks_the_archive_to_every_acknowledged_position() {
     let mut x = exchange(SYNCED).await;
     x.serving().await;
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    let acknowledged = watermark(x.addr).await;
+    let acknowledged = launch_archived(&x).await;
     let (code, out) = check_records(&x, &bucket_of(&x), std::slice::from_ref(&acknowledged)).await;
     assert_eq!(code, 0, "{out}");
     assert!(out.contains("stop: end"), "{out}");
@@ -2572,7 +2592,7 @@ async fn check_records_walks_the_archive_to_every_acknowledged_position() {
 async fn check_records_fails_when_a_position_is_not_in_the_archive() {
     let mut x = exchange(SYNCED).await;
     x.serving().await;
-    let acknowledged = watermark(x.addr).await;
+    let acknowledged = launch_archived(&x).await;
     let (generation, _) = acknowledged.split_once(':').expect("gen:seq");
     let beyond = format!("{generation}:{MAX_JSON_INT}");
     let (code, out) = check_records(&x, &bucket_of(&x), std::slice::from_ref(&beyond)).await;
