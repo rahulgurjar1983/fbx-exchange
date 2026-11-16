@@ -11,7 +11,8 @@ use aws_sdk_s3::types::{
     ObjectLockRule,
 };
 use fbx_api::{
-    Clock, ClockHealth, Feed, FixedFeed, ManualClock, Quote, Refusal, Service, ServiceConfig,
+    Clock, ClockHealth, CustodyError, Feed, FixedFeed, ManualClock, Quote, Refusal, Service,
+    ServiceConfig,
 };
 use fbx_core::engine::{Place, Reply, TimeInForce};
 use fbx_core::{AccountId, Lots, Price, Side};
@@ -95,6 +96,7 @@ async fn make_bucket(s3: &S3, bucket: &str) {
 }
 
 struct World {
+    admin_url: String,
     writer_url: String,
     s3: S3,
     bucket: String,
@@ -125,8 +127,10 @@ async fn world(with_bucket: bool) -> World {
     if with_bucket {
         make_bucket(&s3, &bucket).await;
     }
+    let writer_url = format!("{scheme}://{role}:{password}@{host}");
     World {
-        writer_url: format!("{scheme}://{role}:{password}@{host}"),
+        admin_url,
+        writer_url,
         s3,
         bucket,
         _database: database,
@@ -166,7 +170,10 @@ async fn run_with(w: &World, start: u64, seal_interval: Duration) -> Run {
         writer,
         Arc::clone(&clock),
         Arc::clone(&feed),
-        ServiceConfig { seal_interval },
+        ServiceConfig {
+            seal_interval,
+            custody_lease: fbx_budget::CUSTODY_LEASE,
+        },
     );
     Run {
         service,
@@ -637,7 +644,10 @@ async fn start_at(w: &World, at: u64, seal_interval: Duration, health: ClockHeal
         writer,
         Arc::clone(&clock),
         Arc::clone(&feed),
-        ServiceConfig { seal_interval },
+        ServiceConfig {
+            seal_interval,
+            custody_lease: fbx_budget::CUSTODY_LEASE,
+        },
     );
     Run {
         service,
@@ -845,7 +855,12 @@ fn only_an_interval_rule_1_allows_is_taken() {
         Duration::from_hours(1),
     ] {
         assert!(
-            ServiceConfig { seal_interval: ok }.check().is_ok(),
+            ServiceConfig {
+                seal_interval: ok,
+                custody_lease: fbx_budget::CUSTODY_LEASE
+            }
+            .check()
+            .is_ok(),
             "{ok:?}"
         );
     }
@@ -860,7 +875,12 @@ fn only_an_interval_rule_1_allows_is_taken() {
         Duration::from_nanos(585_937_500),
     ] {
         assert!(
-            ServiceConfig { seal_interval: bad }.check().is_err(),
+            ServiceConfig {
+                seal_interval: bad,
+                custody_lease: fbx_budget::CUSTODY_LEASE
+            }
+            .check()
+            .is_err(),
             "{bad:?}"
         );
     }
@@ -947,6 +967,7 @@ async fn a_bad_reading_in_a_fault_does_not_date_the_records_after_it() {
 fn an_interval_that_is_not_whole_microseconds_is_named_as_such() {
     let e = ServiceConfig {
         seal_interval: Duration::from_nanos(1_757_812_500),
+        custody_lease: fbx_budget::CUSTODY_LEASE,
     }
     .check()
     .expect_err("not whole microseconds");
@@ -1072,6 +1093,7 @@ async fn outcome_errors_after_a_flip(then: ClockHealth, back_ns: u64) -> Vec<u64
         feed,
         ServiceConfig {
             seal_interval: Duration::from_mins(1),
+            custody_lease: fbx_budget::CUSTODY_LEASE,
         },
     );
     service.step().await.expect("step");
@@ -1153,6 +1175,7 @@ async fn a_fault_that_starts_during_a_catch_up_skips_the_latest_time() {
         feed,
         ServiceConfig {
             seal_interval: Duration::from_mins(1),
+            custody_lease: fbx_budget::CUSTODY_LEASE,
         },
     );
     service.step().await.expect("step");
@@ -1228,6 +1251,7 @@ async fn a_fault_that_starts_between_the_seal_and_the_outcome_is_journaled_befor
         feed,
         ServiceConfig {
             seal_interval: Duration::from_mins(1),
+            custody_lease: fbx_budget::CUSTODY_LEASE,
         },
     );
     service.step().await.expect("step");
@@ -1336,6 +1360,7 @@ async fn ticking(
         Arc::clone(&feed),
         ServiceConfig {
             seal_interval: Duration::from_mins(1),
+            custody_lease: fbx_budget::CUSTODY_LEASE,
         },
     );
     (service, inner, feed)
@@ -1464,6 +1489,7 @@ async fn a_journal_launched_on_an_untrusted_clock_is_scheduled_from_the_first_tr
         feed,
         ServiceConfig {
             seal_interval: Duration::from_mins(1),
+            custody_lease: fbx_budget::CUSTODY_LEASE,
         },
     );
     service.step().await.expect("step");
@@ -1718,6 +1744,7 @@ async fn a_request_whose_seal_archive_stalls_past_5_seconds_is_refused_as_record
         Arc::clone(&feed),
         ServiceConfig {
             seal_interval: Duration::from_secs(2),
+            custody_lease: fbx_budget::CUSTODY_LEASE,
         },
     );
     service.step().await.expect("step");
@@ -1811,6 +1838,7 @@ async fn a_request_whose_seal_archive_outlasts_the_interval_waits_for_the_next_b
         Arc::clone(&feed),
         ServiceConfig {
             seal_interval: Duration::from_millis(500),
+            custody_lease: fbx_budget::CUSTODY_LEASE,
         },
     );
     service.step().await.expect("step");
@@ -2021,6 +2049,7 @@ async fn a_records_outage_ends_when_its_oldest_record_is_put_not_when_the_archiv
         Arc::clone(&feed),
         ServiceConfig {
             seal_interval: Duration::from_secs(1),
+            custody_lease: fbx_budget::CUSTODY_LEASE,
         },
     );
     let fresh = |feed: &FixedFeed, clock: &ManualClock| {
@@ -2091,6 +2120,7 @@ async fn a_clock_that_reports_a_time_no_record_can_hold_keeps_the_service_runnin
         Arc::new(FixedFeed::new(None)),
         ServiceConfig {
             seal_interval: Duration::from_mins(1),
+            custody_lease: fbx_budget::CUSTODY_LEASE,
         },
     );
     service
@@ -2169,6 +2199,7 @@ async fn a_seal_takes_only_a_reference_good_at_the_time_it_is_recorded() {
         feed,
         ServiceConfig {
             seal_interval: Duration::from_secs(1),
+            custody_lease: fbx_budget::CUSTODY_LEASE,
         },
     );
     service.step().await.expect("step");
@@ -2279,6 +2310,7 @@ async fn a_seal_decides_on_a_clock_reading_taken_for_it() {
         feed,
         ServiceConfig {
             seal_interval: Duration::from_mins(1),
+            custody_lease: fbx_budget::CUSTODY_LEASE,
         },
     );
     service.step().await.expect("step");
@@ -2349,4 +2381,91 @@ fn an_outcome_s_clock_error_is_the_reading_s_bound_or_none() {
         (1 << 53) - 1,
         "an unsynchronised clock has no bound"
     );
+}
+
+#[tokio::test]
+async fn one_holder_renews_and_a_new_holder_takes_over_after_expiry() {
+    let w = world(true).await;
+    let mut run = run(&w, 1_000_000).await;
+    let first = run.service.custody_lease(1).await.expect("grant");
+    assert_eq!(run.service.custody_lease(1).await.expect("renew"), first);
+    assert!(matches!(
+        run.service.custody_lease(2).await,
+        Err(CustodyError::Held)
+    ));
+    run.service
+        .check_custody(1, first)
+        .expect("the live lease is accepted");
+    run.clock.advance(fbx_budget::CUSTODY_LEASE);
+    assert_eq!(
+        run.service.check_custody(1, first).unwrap_err(),
+        CustodyError::Lease
+    );
+    let head = run.service.writer().head();
+    assert!(matches!(
+        run.service
+            .custody_address(
+                1,
+                first,
+                A,
+                "BTC/bitcoin-regtest",
+                "bcrt1qdepositaddressforaccountaaaaaaaaaa".to_owned(),
+            )
+            .await,
+        Err(CustodyError::Lease)
+    ));
+    assert_eq!(run.service.writer().head(), head);
+    let next = run.service.custody_lease(2).await.expect("takeover");
+    assert!(next > first);
+    assert_eq!(
+        run.service.check_custody(1, first).unwrap_err(),
+        CustodyError::Lease
+    );
+}
+
+#[tokio::test]
+async fn restart_preserves_the_old_holders_full_lease_window() {
+    let w = world(true).await;
+    let mut first = run(&w, 1_000_000).await;
+    let token = first.service.custody_lease(1).await.expect("grant");
+    drop(first);
+    connect(&w.admin_url)
+        .await
+        .execute(
+            "UPDATE lease SET expires_at = '-infinity' WHERE id = 1",
+            &[],
+        )
+        .await
+        .expect("expire writer lease");
+    let mut restarted = start_at(&w, 2_000_000, Duration::from_mins(1), HEALTHY).await;
+    assert!(matches!(
+        restarted.service.custody_lease(2).await,
+        Err(CustodyError::Held)
+    ));
+    assert_eq!(
+        restarted.service.custody_lease(1).await.expect("renew"),
+        token
+    );
+    restarted.clock.advance(fbx_budget::CUSTODY_LEASE);
+    assert!(restarted.service.custody_lease(2).await.expect("takeover") > token);
+}
+
+#[tokio::test]
+async fn custody_address_preserves_writer_refusal() {
+    let w = world(true).await;
+    let mut run = run(&w, 1_000_000).await;
+    let token = run.service.custody_lease(1).await.expect("grant");
+    let head = run.service.writer().head();
+    let result = run
+        .service
+        .custody_address(
+            1,
+            token,
+            A,
+            "BTC/bitcoin-regtest",
+            "bcrt1qdepositaddressforaccountaaaaaaaaaa".to_owned(),
+        )
+        .await;
+    assert!(matches!(result, Err(CustodyError::Refused(_))));
+    assert_eq!(run.service.writer().head(), head);
 }

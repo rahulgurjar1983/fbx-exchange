@@ -1,0 +1,802 @@
+use std::collections::BTreeMap;
+
+use axum::Router;
+use axum::extract::State;
+use axum::extract::rejection::{JsonRejection, QueryRejection};
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
+use serde_json::{Value, json};
+
+type Reply = (StatusCode, axum::Json<Value>);
+
+fn malformed() -> Reply {
+    (
+        axum::http::StatusCode::BAD_REQUEST,
+        axum::Json(json!({"code":"malformed"})),
+    )
+}
+
+fn failed(error: &crate::CustodyError) -> Reply {
+    let (status, body) = crate::internal_protocol::error_answer(error);
+    (
+        StatusCode::from_u16(status).expect("a valid status"),
+        axum::Json(body),
+    )
+}
+
+fn answered(position: fbx_journal::Position, first: bool) -> Reply {
+    (
+        StatusCode::OK,
+        axum::Json(json!({
+            "position": {
+                "generation": format!("{:032x}", position.generation().get()),
+                "seq": position.seq(),
+            },
+            "first": first,
+        })),
+    )
+}
+
+fn occurrence_answered(position: fbx_journal::Position, first: bool, occurrence: u64) -> Reply {
+    (
+        StatusCode::OK,
+        axum::Json(json!({
+            "position": {
+                "generation": format!("{:032x}", position.generation().get()),
+                "seq": position.seq(),
+            },
+            "first": first,
+            "occurrence": occurrence,
+        })),
+    )
+}
+
+fn records_answered(position: fbx_journal::Position, first: bool, records: u64) -> Reply {
+    (
+        StatusCode::OK,
+        axum::Json(json!({
+            "position": {
+                "generation": format!("{:032x}", position.generation().get()),
+                "seq": position.seq(),
+            },
+            "first": first,
+            "records": records,
+        })),
+    )
+}
+
+fn difference_answered(position: fbx_journal::Position, first: bool, difference: i128) -> Reply {
+    (
+        StatusCode::OK,
+        axum::Json(json!({
+            "position": {
+                "generation": format!("{:032x}", position.generation().get()),
+                "seq": position.seq(),
+            },
+            "first": first,
+            "difference": difference.to_string(),
+        })),
+    )
+}
+
+/// The custody listener's implemented protocol routes.
+pub fn custody_api(service: crate::http::ServiceHandle) -> Router {
+    Router::new()
+        .route("/internal/v1/address", axum::routing::post(address))
+        .route(
+            "/internal/v1/address_requests",
+            axum::routing::get(address_requests),
+        )
+        .route("/internal/v1/broadcast", axum::routing::post(broadcast))
+        .route("/internal/v1/completed", axum::routing::post(completed))
+        .route("/internal/v1/credit", axum::routing::post(credit))
+        .route("/internal/v1/cursor", axum::routing::post(cursor))
+        .route("/internal/v1/cursors", axum::routing::get(cursors))
+        .route("/internal/v1/cut", axum::routing::post(cut))
+        .route("/internal/v1/failed", axum::routing::post(failed_write))
+        .route(
+            "/internal/v1/failure_reversed",
+            axum::routing::post(failure_reversed),
+        )
+        .route("/internal/v1/lease", axum::routing::post(lease))
+        .route("/internal/v1/paid_twice", axum::routing::post(paid_twice))
+        .route(
+            "/internal/v1/paid_twice_reversed",
+            axum::routing::post(paid_twice_reversed),
+        )
+        .route("/internal/v1/pending", axum::routing::post(pending))
+        .route("/internal/v1/prepared", axum::routing::post(prepared))
+        .route("/internal/v1/reconcile", axum::routing::post(reconcile))
+        .route("/internal/v1/removed", axum::routing::post(removed))
+        .route("/internal/v1/reopened", axum::routing::post(reopened))
+        .route("/internal/v1/sent", axum::routing::post(sent))
+        .route(
+            "/internal/v1/verified_run",
+            axum::routing::get(verified_run),
+        )
+        .route("/internal/v1/watch", axum::routing::get(watch))
+        .route("/internal/v1/withdrawals", axum::routing::get(withdrawals))
+        .with_state(service)
+}
+
+/// The operator listener's implemented protocol routes.
+pub fn operator_api(service: crate::http::ServiceHandle) -> Router {
+    Router::new()
+        .route(
+            "/operator/v1/house_address",
+            axum::routing::post(house_address),
+        )
+        .route(
+            "/operator/v1/suspense_credit",
+            axum::routing::post(suspense_credit),
+        )
+        .route(
+            "/operator/v1/house_adjust",
+            axum::routing::post(house_adjust),
+        )
+        .route(
+            "/operator/v1/limits_change",
+            axum::routing::post(limits_change),
+        )
+        .with_state(service)
+}
+
+/// The verifier listener's implemented protocol routes.
+pub fn verifier_api(service: crate::http::ServiceHandle) -> Router {
+    Router::new()
+        .route(
+            "/internal/v1/segment_definitions",
+            axum::routing::get(segment_definitions),
+        )
+        .route(
+            "/internal/v1/verified_run",
+            axum::routing::post(publish_verified_run),
+        )
+        .with_state(service)
+}
+
+async fn address(
+    State(service): State<crate::http::ServiceHandle>,
+    request: Result<axum::Json<crate::internal_protocol::Address>, JsonRejection>,
+) -> Reply {
+    let Ok(axum::Json(request)) = request else {
+        return malformed();
+    };
+    match service
+        .custody_address_answer(
+            request.holder.0,
+            request.token,
+            fbx_core::AccountId::new(request.account.0),
+            request.rail.0,
+            request.address.0,
+        )
+        .await
+    {
+        Ok(answer) => answered(answer.position, answer.first),
+        Err(error) => failed(&error),
+    }
+}
+
+async fn address_requests(
+    State(service): State<crate::http::ServiceHandle>,
+    query: Result<axum::extract::Query<crate::internal_protocol::RailQuery>, QueryRejection>,
+) -> Reply {
+    let Ok(axum::extract::Query(query)) = query else {
+        return malformed();
+    };
+    match service.address_requests(query.rail.0).await {
+        Ok(accounts) => (
+            StatusCode::OK,
+            axum::Json(json!({
+                "accounts": accounts
+                    .iter()
+                    .map(|account| format!("{:032x}", account.get()))
+                    .collect::<Vec<_>>(),
+            })),
+        ),
+        Err(error) => failed(&error),
+    }
+}
+
+fn credit_answered(
+    position: fbx_journal::Position,
+    first: bool,
+    extras: &crate::internal_protocol::DispositionAnswer,
+) -> Reply {
+    let mut body = json!({
+        "position": {
+            "generation": format!("{:032x}", position.generation().get()),
+            "seq": position.seq(),
+        },
+        "first": first,
+        "kind": extras.kind,
+        "occurrence": extras.occurrence,
+    });
+    if let Some(reason) = extras.reason {
+        body["reason"] = json!(reason);
+    }
+    (StatusCode::OK, axum::Json(body))
+}
+
+async fn credit(
+    State(service): State<crate::http::ServiceHandle>,
+    request: Result<axum::Json<crate::internal_protocol::Credit>, JsonRejection>,
+) -> Reply {
+    let Ok(axum::Json(request)) = request else {
+        return malformed();
+    };
+    match service
+        .custody_credit_answer(
+            request.holder.0,
+            request.token,
+            request.rail.0,
+            request.identity.0,
+            request.block.0,
+        )
+        .await
+    {
+        Ok(answer) => credit_answered(answer.position, answer.first, &answer.extras),
+        Err(error) => failed(&error),
+    }
+}
+
+async fn failed_write(
+    State(service): State<crate::http::ServiceHandle>,
+    request: Result<axum::Json<crate::internal_protocol::Failed>, JsonRejection>,
+) -> Reply {
+    let Ok(axum::Json(request)) = request else {
+        return malformed();
+    };
+    match service
+        .custody_failed_answer(
+            request.holder.0,
+            request.token,
+            request.id.0,
+            request.proof.0,
+            request.network_fee.0,
+        )
+        .await
+    {
+        Ok(answer) => occurrence_answered(answer.position, answer.first, answer.extras.occurrence),
+        Err(error) => failed(&error),
+    }
+}
+
+async fn failure_reversed(
+    State(service): State<crate::http::ServiceHandle>,
+    request: Result<axum::Json<crate::internal_protocol::FailureReversed>, JsonRejection>,
+) -> Reply {
+    let Ok(axum::Json(request)) = request else {
+        return malformed();
+    };
+    match service
+        .custody_failure_reversed_answer(
+            request.holder.0,
+            request.token,
+            request.id.0,
+            request.occurrence.0,
+        )
+        .await
+    {
+        Ok(answer) => answered(answer.position, answer.first),
+        Err(error) => failed(&error),
+    }
+}
+
+async fn cursor(
+    State(service): State<crate::http::ServiceHandle>,
+    request: Result<axum::Json<crate::internal_protocol::Cursor>, JsonRejection>,
+) -> Reply {
+    let Ok(axum::Json(request)) = request else {
+        return malformed();
+    };
+    match service
+        .custody_cursor_answer(
+            request.holder.0,
+            request.token,
+            request.rail.0,
+            request.feed.0,
+            request.position.0,
+        )
+        .await
+    {
+        Ok(answer) => answered(answer.position, answer.first),
+        Err(error) => failed(&error),
+    }
+}
+
+async fn cursors(
+    State(service): State<crate::http::ServiceHandle>,
+    query: Result<axum::extract::Query<crate::internal_protocol::RailQuery>, QueryRejection>,
+) -> Reply {
+    let Ok(axum::extract::Query(query)) = query else {
+        return malformed();
+    };
+    match service.cursors(query.rail.0).await {
+        Ok(listed) => (
+            StatusCode::OK,
+            axum::Json(crate::internal_protocol::cursors_answer(&listed)),
+        ),
+        Err(error) => failed(&error),
+    }
+}
+
+async fn cut(
+    State(service): State<crate::http::ServiceHandle>,
+    request: Result<axum::Json<crate::internal_protocol::Cut>, JsonRejection>,
+) -> Reply {
+    let Ok(axum::Json(request)) = request else {
+        return malformed();
+    };
+    match service
+        .custody_cut_answer(request.holder.0, request.token, request.asset.0)
+        .await
+    {
+        Ok(cut) => (
+            StatusCode::OK,
+            axum::Json(crate::internal_protocol::cut_answer(&cut)),
+        ),
+        Err(error) => failed(&error),
+    }
+}
+
+async fn reconcile(
+    State(service): State<crate::http::ServiceHandle>,
+    request: Result<axum::Json<crate::internal_protocol::Reconcile>, JsonRejection>,
+) -> Reply {
+    let Ok(axum::Json(request)) = request else {
+        return malformed();
+    };
+    let reading = fbx_server::ChainReading {
+        heights: request
+            .heights
+            .into_iter()
+            .map(|height| fbx_journal::RailHeight {
+                block: height.block.0,
+                rail: height.rail.0,
+            })
+            .collect(),
+        holdings: request.holdings.0,
+        final_unjournaled_in: request
+            .final_unjournaled_in
+            .into_iter()
+            .map(|identity| identity.0)
+            .collect(),
+        final_unjournaled_out: request
+            .final_unjournaled_out
+            .into_iter()
+            .map(|out| fbx_journal::FinalOut {
+                amount: out.amount.0,
+                attempt: out.attempt.0,
+                id: out.id.0,
+            })
+            .collect(),
+        foreign: request
+            .foreign
+            .into_iter()
+            .map(|identity| identity.0)
+            .collect(),
+    };
+    match service
+        .custody_reconcile_answer(
+            request.holder.0,
+            request.token,
+            request.asset.0,
+            request.cut.0,
+            reading,
+        )
+        .await
+    {
+        Ok(answer) => difference_answered(answer.position, answer.first, answer.extras.difference),
+        Err(error) => failed(&error),
+    }
+}
+
+async fn pending(
+    State(service): State<crate::http::ServiceHandle>,
+    request: Result<axum::Json<crate::internal_protocol::Pending>, JsonRejection>,
+) -> Reply {
+    let Ok(axum::Json(request)) = request else {
+        return malformed();
+    };
+    let crate::internal_protocol::Pending {
+        holder,
+        token,
+        rail,
+        deposits,
+        attempts,
+    } = request;
+    let deposits = deposits
+        .into_iter()
+        .map(|deposit| crate::service::PendingDeposit {
+            identity: deposit.identity.0,
+            confirmations: deposit.confirmations,
+        })
+        .collect();
+    let attempts = attempts
+        .into_iter()
+        .map(|attempt| crate::service::PendingAttempt {
+            id: attempt.id.0,
+            attempt: attempt.attempt.0,
+            confirmations: attempt.confirmations,
+        })
+        .collect();
+    match service
+        .custody_pending(holder.0, token, rail.0, deposits, attempts)
+        .await
+    {
+        Ok(()) => (StatusCode::OK, axum::Json(json!({}))),
+        Err(error) => failed(&error),
+    }
+}
+
+async fn removed(
+    State(service): State<crate::http::ServiceHandle>,
+    request: Result<axum::Json<crate::internal_protocol::Removed>, JsonRejection>,
+) -> Reply {
+    let Ok(axum::Json(request)) = request else {
+        return malformed();
+    };
+    match service
+        .custody_removed_answer(
+            request.holder.0,
+            request.token,
+            request.identity.0,
+            request.occurrence.0,
+        )
+        .await
+    {
+        Ok(answer) => answered(answer.position, answer.first),
+        Err(error) => failed(&error),
+    }
+}
+
+async fn prepared(
+    State(service): State<crate::http::ServiceHandle>,
+    request: Result<axum::Json<crate::internal_protocol::Prepared>, JsonRejection>,
+) -> Reply {
+    let Ok(axum::Json(request)) = request else {
+        return malformed();
+    };
+    let event = fbx_journal::CustodyEvent::WithdrawalPrepared {
+        id: request.id.0,
+        attempt: request.attempt.0,
+        kind: request.kind.0,
+        change: request.change.0,
+        expiry: request.expiry.0,
+        network_fee: request.network_fee.0,
+        tx: request.tx.0,
+        txid: request.txid.0,
+    };
+    match service
+        .custody_prepared_answer(request.holder.0, request.token, event)
+        .await
+    {
+        Ok(answer) => answered(answer.position, answer.first),
+        Err(error) => failed(&error),
+    }
+}
+
+async fn broadcast(
+    State(service): State<crate::http::ServiceHandle>,
+    request: Result<axum::Json<crate::internal_protocol::Broadcast>, JsonRejection>,
+) -> Reply {
+    let Ok(axum::Json(request)) = request else {
+        return malformed();
+    };
+    match service
+        .custody_broadcast_answer(
+            request.holder.0,
+            request.token,
+            request.id.0,
+            request.attempt.0,
+            request.result.0,
+            request.reason.0,
+        )
+        .await
+    {
+        Ok(answer) => answered(answer.position, answer.first),
+        Err(error) => failed(&error),
+    }
+}
+
+async fn sent(
+    State(service): State<crate::http::ServiceHandle>,
+    request: Result<axum::Json<crate::internal_protocol::Sent>, JsonRejection>,
+) -> Reply {
+    let Ok(axum::Json(request)) = request else {
+        return malformed();
+    };
+    match service
+        .custody_sent_answer(
+            request.holder.0,
+            request.token,
+            request.id.0,
+            request.attempt.0,
+            request.txid.0,
+        )
+        .await
+    {
+        Ok(answer) => answered(answer.position, answer.first),
+        Err(error) => failed(&error),
+    }
+}
+
+async fn completed(
+    State(service): State<crate::http::ServiceHandle>,
+    request: Result<axum::Json<crate::internal_protocol::Completed>, JsonRejection>,
+) -> Reply {
+    let Ok(axum::Json(request)) = request else {
+        return malformed();
+    };
+    let landing = fbx_server::Landing {
+        attempt: request.attempt.0,
+        txid: request.txid.0,
+        block: request.block.0,
+        network_fee: request.network_fee.0,
+    };
+    match service
+        .custody_completed_answer(request.holder.0, request.token, request.id.0, landing)
+        .await
+    {
+        Ok(answer) => occurrence_answered(answer.position, answer.first, answer.extras.occurrence),
+        Err(error) => failed(&error),
+    }
+}
+
+async fn reopened(
+    State(service): State<crate::http::ServiceHandle>,
+    request: Result<axum::Json<crate::internal_protocol::Reopened>, JsonRejection>,
+) -> Reply {
+    let Ok(axum::Json(request)) = request else {
+        return malformed();
+    };
+    match service
+        .custody_reopened_answer(
+            request.holder.0,
+            request.token,
+            request.id.0,
+            request.attempt.0,
+            request.occurrence.0,
+        )
+        .await
+    {
+        Ok(answer) => records_answered(answer.position, answer.first, answer.extras.records),
+        Err(error) => failed(&error),
+    }
+}
+
+async fn paid_twice(
+    State(service): State<crate::http::ServiceHandle>,
+    request: Result<axum::Json<crate::internal_protocol::PaidTwice>, JsonRejection>,
+) -> Reply {
+    let Ok(axum::Json(request)) = request else {
+        return malformed();
+    };
+    let landing = fbx_server::Landing {
+        attempt: request.attempt.0,
+        txid: request.txid.0,
+        block: request.block.0,
+        network_fee: request.network_fee.0,
+    };
+    match service
+        .custody_paid_twice_answer(
+            request.holder.0,
+            request.token,
+            request.id.0,
+            landing,
+            request.amount.0,
+        )
+        .await
+    {
+        Ok(answer) => occurrence_answered(answer.position, answer.first, answer.extras.occurrence),
+        Err(error) => failed(&error),
+    }
+}
+
+async fn paid_twice_reversed(
+    State(service): State<crate::http::ServiceHandle>,
+    request: Result<axum::Json<crate::internal_protocol::PaidTwiceReversed>, JsonRejection>,
+) -> Reply {
+    let Ok(axum::Json(request)) = request else {
+        return malformed();
+    };
+    match service
+        .custody_paid_twice_reversed_answer(
+            request.holder.0,
+            request.token,
+            request.id.0,
+            request.attempt.0,
+            request.occurrence.0,
+        )
+        .await
+    {
+        Ok(answer) => answered(answer.position, answer.first),
+        Err(error) => failed(&error),
+    }
+}
+
+async fn watch(
+    State(service): State<crate::http::ServiceHandle>,
+    query: Result<axum::extract::Query<crate::internal_protocol::RailQuery>, QueryRejection>,
+) -> Reply {
+    let Ok(axum::extract::Query(query)) = query else {
+        return malformed();
+    };
+    match service.watch(query.rail.0).await {
+        Ok(watch) => (
+            StatusCode::OK,
+            axum::Json(crate::internal_protocol::watch_answer(&watch)),
+        ),
+        Err(error) => failed(&error),
+    }
+}
+
+async fn withdrawals(
+    State(service): State<crate::http::ServiceHandle>,
+    query: Result<axum::extract::Query<crate::internal_protocol::RailQuery>, QueryRejection>,
+) -> Reply {
+    let Ok(axum::extract::Query(query)) = query else {
+        return malformed();
+    };
+    match service.withdrawals(query.rail.0).await {
+        Ok(listed) => (
+            StatusCode::OK,
+            axum::Json(crate::internal_protocol::withdrawals_answer(&listed)),
+        ),
+        Err(error) => failed(&error),
+    }
+}
+
+async fn lease(
+    State(service): State<crate::http::ServiceHandle>,
+    request: Result<axum::Json<crate::internal_protocol::Lease>, JsonRejection>,
+) -> Reply {
+    let Ok(axum::Json(request)) = request else {
+        return malformed();
+    };
+    match service.custody_lease(request.holder.0).await {
+        Ok(token) => (
+            StatusCode::OK,
+            axum::Json(serde_json::json!({"token":token, "lease_ms":service.custody_lease_ms()})),
+        ),
+        Err(error) => failed(&error),
+    }
+}
+
+async fn segment_definitions(
+    State(service): State<crate::http::ServiceHandle>,
+    query: Result<
+        axum::extract::Query<crate::internal_protocol::SegmentDefinitionsQuery>,
+        QueryRejection,
+    >,
+) -> Reply {
+    let Ok(axum::extract::Query(query)) = query else {
+        return malformed();
+    };
+    match service
+        .segment_definitions(
+            query.generation.map(|generation| generation.0),
+            query.after.map_or(0, |after| after.0),
+            query.through.map(|through| through.0),
+            query.limit.map_or(100, |limit| limit.0),
+        )
+        .await
+    {
+        Ok(page) => (
+            StatusCode::OK,
+            axum::Json(crate::internal_protocol::segment_definitions_answer(&page)),
+        ),
+        Err(error) => failed(&error),
+    }
+}
+
+async fn verified_run(
+    State(service): State<crate::http::ServiceHandle>,
+    query: Result<axum::extract::Query<BTreeMap<String, String>>, QueryRejection>,
+) -> axum::response::Response {
+    let Ok(axum::extract::Query(query)) = query else {
+        return malformed().into_response();
+    };
+    if !query.is_empty() {
+        return malformed().into_response();
+    }
+    match service.verified_run_position().await {
+        Ok(run) => (
+            StatusCode::OK,
+            axum::Json(crate::internal_protocol::VerifiedRunAnswer::new(&run)),
+        )
+            .into_response(),
+        Err(error) => failed(&error).into_response(),
+    }
+}
+
+async fn publish_verified_run(
+    State(service): State<crate::http::ServiceHandle>,
+    request: Result<axum::Json<crate::internal_protocol::VerifiedRunSubmission>, JsonRejection>,
+) -> Reply {
+    let Ok(axum::Json(request)) = request else {
+        return malformed();
+    };
+    match service.publish_verified_run(request.position()).await {
+        Ok(()) => (StatusCode::OK, axum::Json(json!({}))),
+        Err(error) => failed(&error),
+    }
+}
+
+async fn house_address(
+    State(service): State<crate::http::ServiceHandle>,
+    request: Result<axum::Json<crate::internal_protocol::HouseAddress>, JsonRejection>,
+) -> Reply {
+    let Ok(axum::Json(request)) = request else {
+        return malformed();
+    };
+    match service
+        .house_address_answer(request.rail.0, request.address.0)
+        .await
+    {
+        Ok(answer) => answered(answer.position, answer.first),
+        Err(error) => failed(&error),
+    }
+}
+
+async fn suspense_credit(
+    State(service): State<crate::http::ServiceHandle>,
+    request: Result<axum::Json<crate::internal_protocol::SuspenseCredit>, JsonRejection>,
+) -> Reply {
+    let Ok(axum::Json(request)) = request else {
+        return malformed();
+    };
+    match service
+        .suspense_credit_answer(
+            request.identity.0,
+            request.occurrence.0,
+            fbx_core::AccountId::new(request.account.0),
+            request.operator.0,
+            request.evidence.0,
+        )
+        .await
+    {
+        Ok(answer) => answered(answer.position, answer.first),
+        Err(error) => failed(&error),
+    }
+}
+
+async fn house_adjust(
+    State(service): State<crate::http::ServiceHandle>,
+    request: Result<axum::Json<crate::internal_protocol::HouseAdjust>, JsonRejection>,
+) -> Reply {
+    let Ok(axum::Json(request)) = request else {
+        return malformed();
+    };
+    let event = fbx_journal::CustodyEvent::HouseAdjusted {
+        asset: request.asset.0,
+        amount: request.amount.0,
+        reason: request.reason.0,
+        nonce: request.nonce.0,
+        evidence: request.evidence.0,
+        operators: request.operators.0,
+    };
+    match service.house_adjust_answer(event).await {
+        Ok(answer) => answered(answer.position, answer.first),
+        Err(error) => failed(&error),
+    }
+}
+
+async fn limits_change(
+    State(service): State<crate::http::ServiceHandle>,
+    request: Result<axum::Json<crate::internal_protocol::LimitsChange>, JsonRejection>,
+) -> Reply {
+    let Ok(axum::Json(request)) = request else {
+        return malformed();
+    };
+    let event = fbx_journal::CustodyEvent::LimitsChanged {
+        limits: Box::new(request.limits.0.with_markets(request.markets.0)),
+        nonce: request.nonce.0,
+        operators: request.operators.0,
+    };
+    match service.limits_change_answer(event).await {
+        Ok(answer) => answered(answer.position, answer.first),
+        Err(error) => failed(&error),
+    }
+}

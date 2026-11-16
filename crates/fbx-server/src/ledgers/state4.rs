@@ -70,6 +70,14 @@ fn null_or<T>(v: Option<T>, f: impl FnOnce(T) -> Result<Value, String>) -> Resul
 
 /// The identity's canonical JSON, as a record writes it (section 4, "Identity").
 fn identity(i: &Identity) -> Result<Value, String> {
+    identity_json(i).map(Value::Text)
+}
+
+/// The text of the identity's canonical JSON, as a record writes it (section 4, "Identity").
+///
+/// # Errors
+/// Returns the serializer's message if the canonical JSON cannot be rendered.
+pub fn identity_json(i: &Identity) -> Result<String, String> {
     let mut m = serde_json::Map::new();
     m.insert("amount".to_owned(), i.amount.to_string().into());
     m.insert("k".to_owned(), i.k.into());
@@ -86,9 +94,7 @@ fn identity(i: &Identity) -> Result<Value, String> {
         _ => String::new(),
     };
     m.insert("txid".to_owned(), hex_txid.into());
-    serde_json::to_string(&m)
-        .map(Value::Text)
-        .map_err(|e| e.to_string())
+    serde_json::to_string(&m).map_err(|e| e.to_string())
 }
 
 /// A market's limits as `[book, max_lots, max_open, max_price, max_value, min_price]`.
@@ -1223,6 +1229,7 @@ fn withdrawal_of(v: &Value, mainnet: bool) -> Result<Withdrawal, String> {
     let amount = unsigned(get(v, "amount"))?;
     Ok(Withdrawal {
         account: account_of(get(v, "account"))?,
+        client_id: u64_of(get(v, "client_id"))?,
         asset: super::rail_asset(&rail).ok_or("a withdrawal of no asset")?,
         rail,
         to: text_str(get(v, "to")).to_owned(),
@@ -1237,6 +1244,7 @@ fn withdrawal_of(v: &Value, mainnet: bool) -> Result<Withdrawal, String> {
         completions: outcomes_of(get(v, "completions"))?,
         paid_twice: outcomes_of(get(v, "paid_twice"))?,
         failures,
+        reopenings: BTreeMap::new(),
         resolutions,
         touched,
     })

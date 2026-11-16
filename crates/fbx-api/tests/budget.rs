@@ -387,6 +387,7 @@ async fn a_seal_and_a_catch_up_through_the_service_check_the_chrony_read_and_eve
         Arc::clone(&feed),
         ServiceConfig {
             seal_interval: Duration::from_secs(1),
+            custody_lease: fbx_budget::CUSTODY_LEASE,
         },
     );
     service
