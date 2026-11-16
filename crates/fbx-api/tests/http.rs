@@ -11257,7 +11257,7 @@ async fn cut_refuses_a_fenced_writer() {
 }
 
 #[tokio::test]
-async fn credit_and_address_requests_answer_503_once_the_writer_stops() {
+async fn a_fenced_credit_and_a_later_address_requests_answer_503() {
     let s = served_custody_writer_with_lease(Duration::from_mins(1)).await;
     let (holder, token) = leased_holder(&s).await;
     fence_the_writer(&s).await;
