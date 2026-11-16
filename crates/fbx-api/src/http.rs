@@ -1047,7 +1047,7 @@ impl ServiceHandle {
     pub async fn reference_price(
         &self,
         asset: fbx_journal::Asset,
-    ) -> Result<Option<fbx_core::Price>, crate::CustodyError> {
+    ) -> Result<Option<(fbx_core::Price, Duration)>, crate::CustodyError> {
         let (reply, receive) = oneshot::channel();
         self.commands
             .send(Command::ReferencePrice { asset, reply })
@@ -1380,7 +1380,7 @@ enum Command {
     },
     ReferencePrice {
         asset: fbx_journal::Asset,
-        reply: oneshot::Sender<Result<Option<fbx_core::Price>, crate::CustodyError>>,
+        reply: oneshot::Sender<Result<Option<(fbx_core::Price, Duration)>, crate::CustodyError>>,
     },
     RailState {
         rail: String,
@@ -2940,10 +2940,10 @@ async fn journal<C: Clock + 'static, F: Feed>(
 fn reference_price<C: Clock + 'static, F: Feed>(
     service: &Service<C, F>,
     asset: fbx_journal::Asset,
-) -> Result<Option<fbx_core::Price>, crate::CustodyError> {
+) -> Result<Option<(fbx_core::Price, Duration)>, crate::CustodyError> {
     records_open(service)?;
     Ok(match asset {
-        fbx_journal::Asset::Btc => service.reference(),
+        fbx_journal::Asset::Btc => service.custody_price(),
         fbx_journal::Asset::Eth | fbx_journal::Asset::Trx | fbx_journal::Asset::Usdt => None,
     })
 }

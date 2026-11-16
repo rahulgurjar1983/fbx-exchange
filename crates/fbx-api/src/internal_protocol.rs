@@ -1559,15 +1559,17 @@ pub fn journal_answer(
     })
 }
 
-/// A reference price read's answer: spec 1's reference price in US dollars for one whole BTC,
-/// its ticks of 0.01 USDT written with two decimal places (spec 1o section 3,
-/// `reference_price`).
+/// A reference price read's answer (spec 1o section 3, `reference_price`).
+///
+/// The custody price in US dollars for one whole BTC, its ticks of 0.01 USDT written with two
+/// decimal places, and its age in whole milliseconds.
 #[must_use]
-pub fn reference_price_answer(price: fbx_core::Price) -> Value {
+pub fn reference_price_answer(price: fbx_core::Price, age: std::time::Duration) -> Value {
     let ticks = price.ticks();
     let whole = ticks.checked_div(100).unwrap_or(0);
     let cents = ticks.checked_rem(100).unwrap_or(0);
-    serde_json::json!({"price": format!("{whole}.{cents:02}")})
+    let age_ms = u64::try_from(age.as_millis()).unwrap_or(u64::MAX);
+    serde_json::json!({"price": format!("{whole}.{cents:02}"), "age_ms": age_ms})
 }
 
 /// A rail state read's answer (spec 1o section 3, `rail_state`).

@@ -14,7 +14,7 @@ use rand::RngExt;
 
 use crate::clock::{Clock, ClockHealth};
 use crate::feed::Feed;
-use crate::reference::reference;
+use crate::reference::{custody_price, reference};
 
 const ARCHIVE_EVERY: Duration = fbx_budget::ARCHIVE_EVERY;
 const OUTAGE_AFTER: Duration = fbx_budget::RECORDS_OUTAGE;
@@ -1381,6 +1381,20 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
             r.wall
         };
         reference(self.writer.last_clear(), self.feed.latest(), now)
+    }
+
+    /// The custody service's price now (spec 1o section 3, `reference_price`): the highest
+    /// exchange price at most 5 minutes old, with its age. "Now" is placed as for
+    /// [`Self::reference`]; with no trusted reading there is none.
+    #[must_use]
+    pub fn custody_price(&self) -> Option<(Price, Duration)> {
+        let r = self.read();
+        let now = if r.fault() {
+            UtcMicros::new(self.wall_now(r.mono)?)
+        } else {
+            r.wall
+        };
+        custody_price(self.writer.last_clear(), self.feed.latest(), now)
     }
 
     /// The last archive and snapshot failures.

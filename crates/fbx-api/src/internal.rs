@@ -683,9 +683,9 @@ async fn reference_price(
         return malformed();
     };
     match service.reference_price(query.asset.0).await {
-        Ok(Some(price)) => (
+        Ok(Some((price, age))) => (
             StatusCode::OK,
-            axum::Json(crate::internal_protocol::reference_price_answer(price)),
+            axum::Json(crate::internal_protocol::reference_price_answer(price, age)),
         ),
         Ok(None) => (
             StatusCode::SERVICE_UNAVAILABLE,
