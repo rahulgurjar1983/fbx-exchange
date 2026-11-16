@@ -11257,48 +11257,56 @@ async fn cut_refuses_a_fenced_writer() {
 }
 
 #[tokio::test]
-async fn address_requests_answers_503_once_the_lease_lapses_on_a_running_loop() {
-    let rail = "BTC/bitcoin-regtest";
-    let mut paused = Vec::new();
-    for _ in 0..6 {
-        let p = parts().await;
-        let writer = custody_address_writer(&p).await;
-        let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
-        let s = Box::pin(serve_writer(p, clock, config(), writer)).await;
-        let token = s.app.custody_lease(1).await.expect("grant");
-        let (checked, resume, write) = s
-            .app
-            .pause_custody_address_for_test(
-                1,
-                token,
-                A,
-                rail.to_owned(),
-                "bcrt1qdepositaddressforaccountaaaaaaaaaa".to_owned(),
-            )
-            .await
-            .expect("dispatch");
-        checked.await.expect("checked");
-        paused.push((s, resume, write));
-    }
+async fn credit_and_address_requests_answer_503_once_the_writer_stops() {
+    let s = served_custody_writer_with_lease(Duration::from_mins(1)).await;
+    let (holder, token) = leased_holder(&s).await;
+    fence_the_writer(&s).await;
+    let identity = transfer_identity("bcrt1qdepositaddressforaccountaaaaaaaaaa", 10_000, 71, None);
+    let (status, refused) = credit_at(
+        &s,
+        holder,
+        token,
+        "BTC/bitcoin-regtest",
+        &identity,
+        &block_at(1),
+    )
+    .await;
+    assert_eq!(
+        (status, refused["code"].as_str()),
+        (503, Some("unavailable")),
+        "{refused}"
+    );
+    let (status, answer) = get_json(
+        fbx_api::internal::custody_api(s.app.service_handle()),
+        "/internal/v1/address_requests?rail=BTC/bitcoin-regtest",
+    )
+    .await;
+    assert_eq!(
+        (status, answer["code"].as_str()),
+        (503, Some("unavailable")),
+        "a stopped writer's queue is not served: {answer}"
+    );
+}
+
+#[tokio::test]
+async fn address_requests_is_unavailable_once_the_lease_lapses_within_its_turn() {
+    let p = parts().await;
+    let writer = custody_address_writer(&p).await;
+    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+    let s = Box::pin(serve_writer(p, clock, config(), writer)).await;
+    let (held, resume, answer) = s
+        .app
+        .pause_address_requests_for_test("BTC/bitcoin-regtest".to_owned())
+        .await
+        .expect("dispatch");
+    held.await.expect("the read holds its turn");
     tokio::time::sleep(LEASE + fbx_budget::TICK * 10).await;
-    for (server, (s, resume, write)) in paused.into_iter().enumerate() {
-        let read = tokio::spawn(get_json(
-            fbx_api::internal::custody_api(s.app.service_handle()),
-            "/internal/v1/address_requests?rail=BTC/bitcoin-regtest",
-        ));
-        tokio::time::sleep(fbx_budget::TICK * 2).await;
-        drop(resume);
-        assert!(
-            write.await.expect("write reply").is_err(),
-            "server {server}: the cancelled write writes nothing"
-        );
-        let (status, answer) = read.await.expect("read");
-        assert_eq!(
-            (status, answer["code"].as_str()),
-            (503, Some("unavailable")),
-            "server {server}: a lapsed lease's queue is not served: {answer}"
-        );
-    }
+    resume.send(()).expect("the read resumes");
+    let answer = answer.await.expect("the read answers");
+    assert!(
+        matches!(&answer, Err(CustodyError::Failed(why)) if why == "records unavailable"),
+        "a lapsed lease's queue is not served: {answer:?}"
+    );
 }
 
 #[tokio::test]
