@@ -7,7 +7,7 @@ done
 root="$(cd "$(dirname "$0")/.." && pwd)"
 aws="$root/deploy/aws"
 module="$aws/terraform/pilot"
-offline=(env -u AWS_PROFILE -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u AWS_SESSION_TOKEN -u AWS_REGION -u AWS_DEFAULT_REGION
+offline=(env -u TF_DATA_DIR -u AWS_PROFILE -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u AWS_SESSION_TOKEN -u AWS_REGION -u AWS_DEFAULT_REGION
   AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null AWS_EC2_METADATA_DISABLED=true TF_IN_AUTOMATION=1)
 
 terraform fmt -check -recursive "$aws"
@@ -30,10 +30,11 @@ ln -s "$module/.terraform/providers" "$plain/.terraform/providers"
 printf 'terraform {\n  backend "local" {}\n}\n' > "$plain/backend_override.tf"
 "${offline[@]}" terraform -chdir="$plain" init -input=false -lockfile=readonly -no-color >/dev/null
 graph="$("${offline[@]}" terraform -chdir="$plain" graph)"
-for user in aws_sns_topic_subscription.alerts aws_cloudwatch_metric_alarm.replication_failure aws_cloudwatch_metric_alarm.replication_latency aws_s3_bucket_notification.replication; do
-  grep -qE "\"$user\" -> \"aws_sns_topic(_policy)?\.alerts\"" <<<"$graph" || { echo "FAIL: $user does not wait for the alerts topic" >&2; exit 1; }
+grep -qF '"aws_sns_topic_subscription.alerts" -> "aws_sns_topic.alerts"' <<<"$graph" || { echo "FAIL: the subscription does not wait for the alerts topic" >&2; exit 1; }
+for user in aws_cloudwatch_metric_alarm.replication_failure aws_cloudwatch_metric_alarm.replication_latency aws_s3_bucket_notification.replication; do
+  grep -qF "\"$user\" -> \"aws_sns_topic_policy.alerts\"" <<<"$graph" || { echo "FAIL: $user does not wait for the alerts topic's policy" >&2; exit 1; }
 done
-echo "PASS: the subscription, both alarms and the bucket notification are created after the alerts topic"
+echo "PASS: the subscription is created after the alerts topic, and both alarms and the bucket notification after its policy"
 
 kept=(aws_s3_bucket.primary aws_s3_bucket.backup aws_s3_bucket_policy.primary aws_s3_bucket_policy.backup
   aws_s3_bucket_object_lock_configuration.primary aws_s3_bucket_object_lock_configuration.backup
@@ -69,7 +70,7 @@ trap 'rm -rf "$plain" "$each" "$fake"' EXIT
 mkdir -p "$fake/bin" "$fake/config"
 cat > "$fake/bin/terraform" <<'FAKE'
 #!/usr/bin/env bash
-printf '%s\n' "$*" >> "$FAKE_LOG"
+printf 'data=%s umask=%s %s\n' "${TF_DATA_DIR:-}" "$(umask)" "$*" >> "$FAKE_LOG"
 FAKE
 cat > "$fake/bin/aws" <<'FAKE'
 #!/usr/bin/env bash
@@ -83,6 +84,8 @@ wrapper=(env PATH="$fake/bin:$PATH" FAKE_LOG="$fake/log" FBX_PILOT_CONFIG="$fake
 "${wrapper[@]}" apply
 "${wrapper[@]}" show
 "${wrapper[@]}" show -json
+if grep -qv "^data=$fake/config/pilot-terraform " "$fake/log"; then cat "$fake/log"; echo "FAIL: pilot-tf.sh ran terraform with its data outside the config directory" >&2; exit 1; fi
+if grep " init " "$fake/log" | grep -qv " umask=0077 "; then cat "$fake/log"; echo "FAIL: pilot-tf.sh initialised terraform with files others can read" >&2; exit 1; fi
 [ "$(grep -c " \(apply\|show\|show -json\) $fake/config/pilot.plan\$" "$fake/log")" = 3 ] || { cat "$fake/log"; echo "FAIL: pilot-tf.sh apply and show did not name the saved plan" >&2; exit 1; }
 for extra in "apply -auto-approve" "apply -json" "apply other.plan" "show other.plan" "show -json other.plan" "plan -out=elsewhere"; do
   : > "$fake/log"
@@ -90,7 +93,7 @@ for extra in "apply -auto-approve" "apply -json" "apply other.plan" "show other.
   if "${wrapper[@]}" "${words[@]}" 2>/dev/null; then echo "FAIL: pilot-tf.sh $extra exited 0" >&2; exit 1; fi
   if grep -q " \(apply\|show\|plan\) " "$fake/log"; then cat "$fake/log"; echo "FAIL: pilot-tf.sh $extra reached terraform" >&2; exit 1; fi
 done
-echo "PASS: pilot-tf.sh applies and shows only the plan it saved (show also as -json), and refuses any other argument to either and a plan written elsewhere"
+echo "PASS: pilot-tf.sh applies and shows only the plan it saved (show also as -json), and refuses any other argument to either and a plan written elsewhere; its Terraform data stays owner-only in the config directory"
 
 shellcheck "$aws/pilot-tf.sh" "$aws/pilot-play.sh" "$root/check/pilot_deploy.sh"
 echo "PASS: shellcheck pilot-tf.sh pilot-play.sh pilot_deploy.sh"
