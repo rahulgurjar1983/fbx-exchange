@@ -956,8 +956,9 @@ type Case<'a> = (&'a str, Vec<(&'a str, &'a str)>, &'a [&'a str]);
 #[tokio::test]
 async fn production_refuses_minio_and_any_custom_s3_endpoint() {
     let endpoint = env("FBX_TEST_S3_ENDPOINT");
-    let cases: [Case<'_>; 3] = [
+    let cases: [Case<'_>; 4] = [
         ("path style and AWS_ENDPOINT_URL", vec![], &[]),
+        ("path style alone", vec![], &["AWS_ENDPOINT_URL"]),
         (
             "AWS_ENDPOINT_URL alone",
             vec![("FBX_S3_PATH_STYLE", "0")],
