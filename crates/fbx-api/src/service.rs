@@ -1384,17 +1384,15 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
     }
 
     /// The custody service's price now (spec 1o section 3, `reference_price`): the highest
-    /// exchange price at most 5 minutes old, with its age. "Now" is placed as for
-    /// [`Self::reference`]; with no trusted reading there is none.
+    /// exchange price at most 5 minutes old, with its age. While the clock is in a fault there
+    /// is none.
     #[must_use]
     pub fn custody_price(&self) -> Option<(Price, Duration)> {
         let r = self.read();
-        let now = if r.fault() {
-            UtcMicros::new(self.wall_now(r.mono)?)
-        } else {
-            r.wall
-        };
-        custody_price(self.writer.last_clear(), self.feed.latest(), now)
+        if r.fault() {
+            return None;
+        }
+        custody_price(self.writer.last_clear(), self.feed.latest(), r.wall)
     }
 
     /// The last archive and snapshot failures.
