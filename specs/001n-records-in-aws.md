@@ -40,6 +40,11 @@ head, or a retry of an existing key. The floor is 2554 days, so a put passes whe
 the remaining days up or down. A Terraform test reads `RECORD_RETENTION` and fails if the floor
 is not one day under it.
 
+A snapshot's last record is the journal head it covers. The chain keeps only the head's position
+and hash, not its time, so the writer reads the head record from the journal before the put. That
+read is one more journal statement, checked at the unit threshold like the put. The snapshot path
+in `fbx_budget::PATHS` is therefore unit read, put, then commit.
+
 An identical retry and the verifier both check that retention runs at least until the last
 record plus `RECORD_RETENTION`. A later date passes. So a retry whose first attempt read an
 earlier clock still confirms the object.
@@ -56,6 +61,12 @@ At startup the pilot checks both bucket identities, distinct regions, versioning
 required default retention and replication configuration. Refuse startup on a failed or unreadable
 check, or if pilot storage is MinIO. Certification uses resettable MinIO with Object Lock and short
 retention. Both environments use the same build. The try host's archive is not pilot history.
+
+The pilot runs as `FBX_ENVIRONMENT=production`. In production the exchange requires
+`FBX_BACKUP_BUCKET`, `FBX_PRIMARY_REGION`, `FBX_BACKUP_REGION`, `FBX_PRIMARY_ACCOUNT_ID` and
+`FBX_BACKUP_ACCOUNT_ID`. A missing one stops startup and names the setting. A custom S3 endpoint
+(`FBX_S3_PATH_STYLE`, `AWS_ENDPOINT_URL` or `AWS_ENDPOINT_URL_S3`) also stops it, so production
+never runs on MinIO. Production still has no faucet.
 
 ## 2. Replication and verifier
 
@@ -293,6 +304,7 @@ otherwise run locally. Each row names the slice that proves it.
    matching position, hash and balances evidence; repeat after replacement and at close.
 9. **Startup (6b, 6c; AWS for S3 checks).** Certification starts with locked short-retention MinIO.
    Pilot refuses MinIO, same regions, absent or unreadable lock, versioning or replication settings.
+   Production without the five pilot settings, or with MinIO's endpoint settings, does not start.
 10. **Primary loss and cut (6a, 6d; AWS for actual recovery).** Publish a position, isolate primary,
     and recover from backup: the cut is at or after it, including when the checkpoint file survives.
     Custody stops while isolated and resumes only on a fresh new-chain position. A surviving valid
