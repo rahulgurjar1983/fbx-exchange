@@ -9,7 +9,7 @@ use fbx_journal::{
     UtcMicros, ledger_of,
 };
 
-use crate::error::WriterError;
+use crate::error::{Reason, WriterError};
 
 const ASSETS: [Asset; 4] = [Asset::Btc, Asset::Eth, Asset::Trx, Asset::Usdt];
 
@@ -177,6 +177,7 @@ struct Reconciled {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Withdrawal {
     account: AccountId,
+    client_id: u64,
     rail: String,
     asset: Asset,
     to: String,
@@ -192,6 +193,8 @@ struct Withdrawal {
     failures: Vec<Failure>,
     resolutions: Vec<Resolution>,
     touched: u64,
+    /// How many records each journaled reopening wrote, by (attempt, occurrence).
+    reopenings: BTreeMap<(u64, u64), u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -391,6 +394,42 @@ pub struct DispositionView {
     pub block: Block,
     /// Whether no `deposit_removed` has ended it.
     pub live: bool,
+    /// The account a `suspense_credited` credited it out to, if one did.
+    pub credited_to: Option<AccountId>,
+}
+
+/// What became of a transfer in an account's deposit list (spec 1o section 2, "Deposits").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DepositState {
+    /// Credited to the account, by its `deposit_credited` or by a `suspense_credited`.
+    Credited,
+    /// Held in suspense, for this reason.
+    Suspense(SuspenseReason),
+    /// Ended by a `deposit_removed`.
+    Removed,
+}
+
+/// A transfer in an account's deposit list, at its latest occurrence (spec 1o section 2,
+/// "Deposits").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DepositView {
+    /// The rail its record names.
+    pub rail: String,
+    /// The asset it moved: the rail's, or for a `wrong_asset` entry the other rail's.
+    pub asset: Asset,
+    /// The transfer.
+    pub identity: Identity,
+    /// The identity's canonical JSON, as the journal writes it: after the block's height, the
+    /// key the list is ordered by.
+    pub key: String,
+    /// Its occurrence.
+    pub occurrence: u64,
+    /// How much, in the asset's smallest unit.
+    pub amount: u128,
+    /// What became of it.
+    pub state: DepositState,
+    /// The block it was journaled in.
+    pub block: Block,
 }
 
 /// A completion or paid-twice record of an attempt.
@@ -448,6 +487,10 @@ pub struct WithdrawalView {
     pub id: u64,
     /// The account that asked.
     pub account: AccountId,
+    /// The account's own id for the request.
+    pub client_id: u64,
+    /// The rail it leaves on.
+    pub rail: String,
     /// Where to.
     pub to: String,
     /// How much, in the asset's smallest unit.
@@ -648,6 +691,8 @@ fn view(id: u64, w: &Withdrawal) -> WithdrawalView {
     WithdrawalView {
         id,
         account: w.account,
+        client_id: w.client_id,
+        rail: w.rail.clone(),
         to: w.to.clone(),
         amount: w.amount,
         fee: w.held.saturating_sub(w.amount),
@@ -2170,6 +2215,35 @@ impl Ledgers {
         self.client_ids.get(&(account, client_id)).copied()
     }
 
+    /// Checks a reuse of the account's `client_id` by the request call (spec 1o section 2,
+    /// "Request"): the first request's position when its `rail`, `to` and `amount` are the same,
+    /// a refusal when any differs, and `None` for a `client_id` the account has not used. A rule
+    /// of the call, whatever the state is now; replay does not apply it. Changes nothing.
+    pub(crate) fn reuse_check(
+        &self,
+        account: AccountId,
+        client_id: u64,
+        rail: &str,
+        to: &str,
+        amount: u128,
+    ) -> Result<Option<Position>, WriterError> {
+        let Some(first) = self.requested_at(account, client_id) else {
+            return Ok(None);
+        };
+        let same = self
+            .withdrawals
+            .get(&first.seq())
+            .is_some_and(|w| w.rail == rail && w.to == to && w.amount == amount);
+        if same {
+            Ok(Some(first))
+        } else {
+            Err(WriterError::refused_as(
+                Reason::ClientId,
+                "a client_id the account used with another rail, to or amount",
+            ))
+        }
+    }
+
     /// Checks a withdrawal request of `amount` on the rail made on UTC `day` by an account
     /// whose free funds in the rail's asset are `available` (section 4): a `client_id` the
     /// journal can hold, the journal's rail of a user asset, an account that owes nothing, an
@@ -2197,31 +2271,41 @@ impl Ledgers {
             ));
         };
         if self.owes(account) {
-            return Err(WriterError::refused("frozen: the account owes a debt"));
+            return Err(WriterError::refused_as(
+                Reason::Frozen,
+                "frozen: the account owes a debt",
+            ));
         }
         if amount < minimum {
             return Err(WriterError::refused("below the rail's minimum"));
         }
         if amount > available {
-            return Err(WriterError::refused("above the account's available"));
+            return Err(WriterError::refused_as(
+                Reason::Insufficient,
+                "above the account's available",
+            ));
         }
-        self.admit(asset, amount)?;
+        self.admit(asset, amount)
+            .map_err(|e| e.because(Reason::Limit))?;
         let (newest, everyone) = self.exchange_daily.get(&asset).copied().unwrap_or((day, 0));
         if day < newest {
-            return Err(WriterError::refused(
+            return Err(WriterError::refused_as(
+                Reason::Clock,
                 "a request on a UTC day before the asset's newest request's",
             ));
         }
         let limits = self.limits.get(asset);
         let sum = same_day(self.daily.get(&(account, asset)).copied(), day).saturating_add(amount);
         if sum > limits.day.unwrap_or(0) {
-            return Err(WriterError::refused(
+            return Err(WriterError::refused_as(
+                Reason::Limit,
                 "past the account's withdrawals of the asset for the UTC day",
             ));
         }
         let all = same_day(Some((newest, everyone)), day).saturating_add(amount);
         if limits.exchange_day.is_some_and(|cap| all > cap) {
-            return Err(WriterError::refused(
+            return Err(WriterError::refused_as(
+                Reason::Limit,
                 "past the exchange's withdrawals of the asset for the UTC day",
             ));
         }
@@ -2270,6 +2354,7 @@ impl Ledgers {
             position.seq(),
             Withdrawal {
                 account,
+                client_id,
                 rail: rail.clone(),
                 asset,
                 to: to.clone(),
@@ -2284,6 +2369,7 @@ impl Ledgers {
                 failures: Vec::new(),
                 resolutions: Vec::new(),
                 touched: 0,
+                reopenings: BTreeMap::new(),
             },
         );
         Ok(())
@@ -2297,14 +2383,22 @@ impl Ledgers {
             .withdrawals
             .get(&id)
             .filter(|w| w.account == account)
-            .ok_or_else(|| WriterError::refused("no withdrawal of the account with that id"))?;
+            .ok_or_else(|| {
+                WriterError::refused_as(
+                    Reason::NoWithdrawal,
+                    "no withdrawal of the account with that id",
+                )
+            })?;
         match w.state {
             State::Requested if w.authorized.is_empty() => Ok(Cancel::New(w.asset, w.held)),
             State::Requested => Err(WriterError::refused("a cancel after an authorization")),
             State::Cancelled(first) => Ok(Cancel::Repeat(first)),
-            State::Sending | State::InFlight | State::Completed | State::Failed => Err(
-                WriterError::refused("a cancel of a withdrawal no longer requested"),
-            ),
+            State::Sending | State::InFlight | State::Completed | State::Failed => {
+                Err(WriterError::refused_as(
+                    Reason::NotRequested,
+                    "a cancel of a withdrawal no longer requested",
+                ))
+            }
         }
     }
 
@@ -3015,7 +3109,9 @@ impl Ledgers {
     }
 
     /// Books a reopening [`Self::reopen_check`] checked, journaled at `position`: the reverse of
-    /// its completion. The withdrawal is `in_flight` again.
+    /// its completion. The withdrawal is `in_flight` again. Records how many records the call
+    /// wrote: three when another attempt's live paid-twice record is reversed and completed too,
+    /// which a not-paid resolution's reopening never does ([`Self::reopen_check`]).
     pub(crate) fn reopened(
         &mut self,
         id: u64,
@@ -3039,6 +3135,15 @@ impl Ledgers {
         } else {
             (true, State::InFlight, false, 0)
         };
+        let records = if paid
+            && w.paid_twice
+                .iter()
+                .any(|o| o.ended.is_none() && o.attempt != attempt)
+        {
+            3
+        } else {
+            1
+        };
         let fee = if paid {
             let c = w
                 .completions
@@ -3055,6 +3160,7 @@ impl Ledgers {
         } else if paid {
             w.state = State::InFlight;
         }
+        w.reopenings.insert((attempt, occurrence), records);
         let held = w.held;
         let mut settles = Self::settles(w, fee)?;
         if paid {
@@ -3135,6 +3241,53 @@ impl Ledgers {
     /// The next occurrence of an attempt's shared completion and paid-twice counter.
     pub(crate) fn occurrence(&self, id: u64, attempt: u64) -> Result<u64, WriterError> {
         Self::next_occurrence(self.withdrawal(id)?, attempt)
+    }
+
+    /// The live completion's occurrence of `attempt`, if it has one.
+    pub(crate) fn completion_occurrence(
+        &self,
+        id: u64,
+        attempt: u64,
+    ) -> Result<Option<u64>, WriterError> {
+        Ok(self
+            .withdrawal(id)?
+            .completions
+            .iter()
+            .find(|o| o.attempt == attempt && o.ended.is_none())
+            .map(|o| o.occurrence))
+    }
+
+    /// The live paid-twice record's occurrence of `attempt`, if it has one.
+    pub(crate) fn paid_twice_occurrence(
+        &self,
+        id: u64,
+        attempt: u64,
+    ) -> Result<Option<u64>, WriterError> {
+        Ok(self
+            .withdrawal(id)?
+            .paid_twice
+            .iter()
+            .find(|o| o.attempt == attempt && o.ended.is_none())
+            .map(|o| o.occurrence))
+    }
+
+    /// The live failure's occurrence of the withdrawal, if it has one.
+    pub(crate) fn failure_occurrence(&self, id: u64) -> Result<Option<u64>, WriterError> {
+        Ok(self
+            .withdrawal(id)?
+            .failures
+            .iter()
+            .find(|f| f.ended.is_none())
+            .map(|f| f.occurrence))
+    }
+
+    /// How many records the journaled reopening of (attempt, occurrence) wrote, if any.
+    pub(crate) fn reopened_records(&self, id: u64, attempt: u64, occurrence: u64) -> Option<u64> {
+        self.withdrawals
+            .get(&id)?
+            .reopenings
+            .get(&(attempt, occurrence))
+            .copied()
     }
 
     fn hold_by(
@@ -3342,6 +3495,7 @@ impl Ledgers {
                         },
                         block: d.block,
                         live: d.live,
+                        credited_to: d.credited_to,
                     },
                 )
             })
@@ -3366,6 +3520,94 @@ impl Ledgers {
             .map(|(id, w)| view(*id, w))
             .filter(|v| states.contains(&v.state))
             .collect()
+    }
+
+    /// Every withdrawal of the account in any state, highest id first (spec 1o section 2,
+    /// "Withdrawals").
+    pub(crate) fn account_views(&self, account: AccountId) -> Vec<WithdrawalView> {
+        self.withdrawals
+            .iter()
+            .rev()
+            .filter(|(_, w)| w.account == account)
+            .map(|(id, w)| view(*id, w))
+            .collect()
+    }
+
+    /// The account's deposit list (spec 1o section 2, "Deposits"): the latest occurrence of
+    /// every transfer that is the account's, by block height falling, then by the identity's
+    /// canonical JSON rising.
+    pub(crate) fn deposits(&self, account: AccountId) -> Vec<DepositView> {
+        let mut list: Vec<DepositView> = self
+            .dispositions
+            .iter()
+            .filter(|(identity, d)| self.deposit_owner(identity, d) == Some(account))
+            .filter_map(|(identity, d)| {
+                let (Kind::Credited(_, asset) | Kind::Suspense(_, asset)) = d.kind else {
+                    return None;
+                };
+                let state = match d.kind {
+                    _ if !d.live => DepositState::Removed,
+                    Kind::Suspense(reason, _) if d.credited_to.is_none() => {
+                        DepositState::Suspense(reason)
+                    }
+                    _ => DepositState::Credited,
+                };
+                Some(DepositView {
+                    rail: d.rail.clone(),
+                    asset,
+                    identity: identity.clone(),
+                    key: state4::identity_json(identity).ok()?,
+                    occurrence: d.occurrence,
+                    amount: units(identity)?,
+                    state,
+                    block: d.block,
+                })
+            })
+            .collect();
+        list.sort_by(|a, b| {
+            b.block
+                .height
+                .cmp(&a.block.height)
+                .then_with(|| a.key.cmp(&b.key))
+        });
+        list
+    }
+
+    /// The account a transfer's latest disposition belongs to in the deposit list ("Whose"): a
+    /// credit's account; a suspense entry's `credited_to` once it is credited out, and until
+    /// then the account its `to` address is bound to; nobody for the house's, a foreign and a
+    /// quarantined transfer.
+    fn deposit_owner(&self, identity: &Identity, d: &Disposition) -> Option<AccountId> {
+        match d.kind {
+            Kind::Credited(account, _) => Some(account),
+            Kind::Suspense(..) => d.credited_to.or_else(|| self.address_owner(identity, d)),
+            Kind::House(_) | Kind::Foreign | Kind::Quarantined(..) => None,
+        }
+    }
+
+    /// The account the transfer's `to` address is bound to on its network: for a live entry
+    /// the account bound now, for a removed one the account bound before its removal, so a
+    /// removed entry stays with whoever it belonged to when it was removed.
+    fn address_owner(&self, identity: &Identity, d: &Disposition) -> Option<AccountId> {
+        let Some(Owner::User(account)) = self
+            .owners
+            .get(&(identity.network.clone(), identity.to.clone()))
+        else {
+            return None;
+        };
+        if d.live {
+            return Some(*account);
+        }
+        let removed = self.removals.get(&(identity.clone(), d.occurrence))?;
+        self.bindings
+            .iter()
+            .any(|((rail, of), (address, at))| {
+                of == account
+                    && network(rail) == identity.network
+                    && *address == identity.to
+                    && at.seq() < removed.seq()
+            })
+            .then_some(*account)
     }
 
     /// Books a cancel [`Self::cancel_check`] checked, journaled at `position`: the hold
@@ -3403,6 +3645,21 @@ impl Ledgers {
     /// The address bound to the account on the rail, with the record that bound it.
     pub(crate) fn bound(&self, account: AccountId, rail: &str) -> Option<&(String, Position)> {
         self.bindings.get(&(rail.to_owned(), account))
+    }
+
+    /// The account the address is bound to on the network, if a user's.
+    pub(crate) fn address_account(&self, network: &str, address: &str) -> Option<AccountId> {
+        match self.owners.get(&(network.to_owned(), address.to_owned())) {
+            Some(Owner::User(account)) => Some(*account),
+            _ => None,
+        }
+    }
+
+    /// Whether the transfer's latest journaled disposition is live.
+    pub(crate) fn live_disposition(&self, identity: &Identity) -> bool {
+        self.dispositions
+            .get(identity)
+            .is_some_and(|disposition| disposition.live)
     }
 
     /// Checks a `deposit_address` for the account on the rail (record format 2, section 4,
@@ -3802,6 +4059,23 @@ impl Ledgers {
         )
     }
 
+    /// Every feed's newest cursor on the rail, as the `cursors` read answers them.
+    pub(crate) fn cursors(&self, rail: &str) -> Vec<(Feed, Block)> {
+        self.cursors
+            .iter()
+            .filter(|((on, _), (_, _))| on.as_str() == rail)
+            .map(|((_, feed), (position, _))| (*feed, *position))
+            .collect()
+    }
+
+    /// The difference the asset's latest reconciliation recorded, if it named `cut`.
+    pub(crate) fn reconciliation_difference(&self, asset: Asset, cut: Position) -> Option<i128> {
+        self.reconciled
+            .get(&asset)
+            .filter(|r| r.cut == cut)
+            .map(|r| r.difference)
+    }
+
     /// Allocates the asset's cut at the head `at` and keeps it as the outstanding pair, replacing
     /// any before it (section 4).
     pub(crate) fn cut(&mut self, asset: Asset, at: Position) -> Result<Cut, WriterError> {
@@ -4062,6 +4336,8 @@ fn difference(reading: &ChainReading, owed: i128) -> Result<i128, WriterError> {
 
 mod history;
 mod state4;
+
+pub use state4::identity_json;
 
 #[cfg(test)]
 mod tests {
@@ -4684,6 +4960,7 @@ mod tests {
             id,
             Withdrawal {
                 account: AccountId::new(0xa001),
+                client_id: id,
                 rail: rail.to_owned(),
                 asset,
                 to: String::new(),
@@ -4696,6 +4973,7 @@ mod tests {
                 completions: Vec::new(),
                 paid_twice: Vec::new(),
                 failures: Vec::new(),
+                reopenings: BTreeMap::new(),
                 resolutions: Vec::new(),
                 touched: 0,
             },
@@ -5281,6 +5559,48 @@ mod tests {
         )
         .expect_err("a revived nonce");
         assert!(error.to_string().contains("reserved"), "{error}");
+    }
+
+    #[test]
+    fn a_reopened_not_paid_resolution_counts_one_record_beside_a_live_paid_twice() {
+        let mut l = resolution_fixture();
+        l.withdrawals
+            .get_mut(&1)
+            .expect("withdrawal")
+            .paid_twice
+            .push(Outcome {
+                attempt: 2,
+                occurrence: 1,
+                txid: [4; 32],
+                block: Block {
+                    hash: [0; 32],
+                    height: 1,
+                },
+                network_fee: 2,
+                position: Position::new(Generation::new(0), 3),
+                ended: None,
+            });
+        resolve_fixture(&mut l, "not_paid", 1, 4).expect("resolution");
+        let (outcome, other) = l.reopen_check(1, 1, 1).expect("reopen check");
+        assert!(matches!(outcome, Outcomes::New(_, 1)), "a new reopening");
+        assert_eq!(
+            other, None,
+            "a not-paid resolution's reopening reverses no paid-twice record"
+        );
+        l.reopened(1, 1, 1, Position::new(Generation::new(0), 5))
+            .expect("reopen");
+        assert_eq!(
+            l.reopened_records(1, 1, 1),
+            Some(1),
+            "the reopening wrote one record, so a repeat answers one"
+        );
+        assert!(
+            l.withdrawals[&1]
+                .paid_twice
+                .iter()
+                .any(|o| o.attempt == 2 && o.ended.is_none()),
+            "the other attempt's paid-twice record stays live"
+        );
     }
 
     #[test]
@@ -7291,6 +7611,74 @@ mod tests {
             .request_check(account, rail, 10_001, 1, 0, 20_000)
             .expect_err("a completion would take G past 2^125");
         assert!(refused.is_refused(), "{refused:?}");
+    }
+
+    /// An account with a BTC rail whose gross flow is one minimum request short of the bound.
+    fn near_the_bound() -> (AccountId, &'static str, Ledgers) {
+        let mut engine = Engine::new(EngineConfig::spec1());
+        let account = AccountId::new(7);
+        engine
+            .open_account(account, fbx_core::Seq::new(1))
+            .expect("open");
+        let rail = "BTC/bitcoin-regtest";
+        let terms = Custody::new(
+            vec![Rail {
+                id: rail.to_owned(),
+                minimum: 10_000,
+                token: None,
+            }],
+            [
+                OperatorKey::from_bytes([1; 32]),
+                OperatorKey::from_bytes([3; 32]),
+            ],
+        )
+        .expect("terms");
+        let mut ledgers = Ledgers::start(terms, &engine).expect("start");
+        ledgers.flow.insert(Asset::Btc, ADMIT - 10_000);
+        (account, rail, ledgers)
+    }
+
+    #[test]
+    fn a_request_above_available_and_past_the_gross_flow_bound_is_refused_as_insufficient() {
+        let (account, rail, ledgers) = near_the_bound();
+        let refused = ledgers
+            .request_check(account, rail, 20_001, 1, 0, 20_000)
+            .expect_err("above available and past the bound");
+        assert_eq!(
+            refused.reason(),
+            Some(Reason::Insufficient),
+            "the funds are decided before the gross flow: {refused:?}"
+        );
+        let refused = ledgers
+            .request_check(account, rail, 10_001, 1, 0, 20_000)
+            .expect_err("within available and past the bound");
+        assert_eq!(
+            refused.reason(),
+            Some(Reason::Limit),
+            "the gross-flow bound on its own: {refused:?}"
+        );
+    }
+
+    #[test]
+    fn a_request_past_the_gross_flow_bound_on_an_earlier_utc_day_is_refused_as_a_limit() {
+        let (account, rail, mut ledgers) = near_the_bound();
+        ledgers.exchange_daily.insert(Asset::Btc, (2, 0));
+        let refused = ledgers
+            .request_check(account, rail, 10_001, 1, 1, 20_000)
+            .expect_err("past the bound on the day before the newest request's");
+        assert_eq!(
+            refused.reason(),
+            Some(Reason::Limit),
+            "the gross flow is decided before the clock: {refused:?}"
+        );
+        let refused = ledgers
+            .request_check(account, rail, 10_000, 1, 1, 20_000)
+            .expect_err("within the bound on the day before the newest request's");
+        assert_eq!(
+            refused.reason(),
+            Some(Reason::Clock),
+            "the clock on its own: {refused:?}"
+        );
     }
 
     #[test]

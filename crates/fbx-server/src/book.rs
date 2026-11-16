@@ -12,7 +12,7 @@ use fbx_journal::{
     UtcMicros, ledger_id, ledger_of,
 };
 
-use crate::error::WriterError;
+use crate::error::{Reason, WriterError};
 use crate::ledgers::{
     Cancel, ChainReading, Classified, Cut, Kind, Landing, Ledgers, NewDisposition, Outcomes,
     Settles, Step, rail_asset, units, utc_day,
@@ -1017,10 +1017,38 @@ impl Book {
         Ok(())
     }
 
+    /// The writer's request call (spec 1o section 2, "Request"): the rules of the call that
+    /// replay does not apply, then [`Self::request_withdrawal`]. A `client_id` the account used
+    /// with the same `rail`, `to` and `amount` answers the first record and one used with other
+    /// terms is refused, whatever the state is now; then a request on a paused asset is refused.
+    /// A refusal changes nothing.
+    pub(crate) fn ask_withdrawal(
+        &mut self,
+        tx: &mut Tx,
+        account: AccountId,
+        rail: &str,
+        to: &str,
+        amount: u128,
+        client_id: u64,
+    ) -> Result<Position, WriterError> {
+        let ledgers = self.custody()?;
+        if let Some(first) = ledgers.reuse_check(account, client_id, rail, to, amount)? {
+            return Ok(first);
+        }
+        if rail_asset(rail).is_some_and(|a| ledgers.paused(a)) {
+            return Err(WriterError::refused_as(
+                Reason::Paused,
+                "a request while withdrawals of the asset are paused",
+            ));
+        }
+        self.request_withdrawal(tx, account, rail, to, amount, client_id)
+    }
+
     /// Writes `withdrawal_requested` and the account's balance with the hold: `amount` moves
     /// from the account's `available` to its `held` (record format 2, sections 3 and 4). The id
     /// is the record's sequence number; a repeated `client_id` answers the first record and
-    /// writes nothing. A refusal changes nothing.
+    /// writes nothing. An account the engine does not hold has nothing available. A refusal
+    /// changes nothing.
     pub(crate) fn request_withdrawal(
         &mut self,
         tx: &mut Tx,
@@ -1033,7 +1061,7 @@ impl Book {
         if let Some(first) = self.custody()?.requested_at(account, client_id) {
             return Ok(first);
         }
-        if ledger_of(account).is_some() || !self.engine.has_account(account) {
+        if ledger_of(account).is_some() {
             return Err(WriterError::refused("a withdrawal by no user's account"));
         }
         if self.custody()?.is_mainnet() && !self.custody()?.active_wallet(rail, to, tx.time) {
@@ -1041,15 +1069,22 @@ impl Book {
                 "a withdrawal to an inactive owner wallet",
             ));
         }
-        let funds = self.engine.funds(account);
+        let known = self.engine.has_account(account);
         let available = match rail_asset(rail) {
-            Some(Asset::Btc) => funds.btc_available,
-            _ => funds.usdt_available,
+            _ if !known => 0,
+            Some(Asset::Btc) => self.engine.funds(account).btc_available,
+            _ => self.engine.funds(account).usdt_available,
         };
         let day = utc_day(tx.time);
         let asset = self
             .custody()?
             .request_check(account, rail, amount, client_id, day, available)?;
+        if !known {
+            return Err(WriterError::refused_as(
+                Reason::Insufficient,
+                "a withdrawal by an account that holds nothing yet",
+            ));
+        }
         let event = CustodyEvent::WithdrawalRequested {
             rail: rail.to_owned(),
             to: to.to_owned(),

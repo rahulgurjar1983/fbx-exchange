@@ -1,10 +1,15 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
 use fbx_core::Price;
-use fbx_journal::{MAX_JSON_INT, Position, SkipReason, UtcMicros};
-use fbx_server::{Handled, Request, Resume, Writer, WriterError};
+use fbx_journal::{
+    Block, BroadcastResult, CustodyEvent, Generation, Identity, MAX_JSON_INT, Position, SkipReason,
+    UtcMicros,
+};
+use fbx_server::{
+    DispositionView, Handled, Landing, Request, Resume, Writer, WriterError, identity_json,
+};
 
 use crate::clock::{Clock, ClockHealth};
 use crate::feed::Feed;
@@ -12,6 +17,7 @@ use crate::reference::reference;
 
 const ARCHIVE_EVERY: Duration = fbx_budget::ARCHIVE_EVERY;
 const OUTAGE_AFTER: Duration = fbx_budget::RECORDS_OUTAGE;
+const PENDING_MAX_AGE: Duration = fbx_budget::PENDING_REPORT_MAX_AGE;
 const SAMPLE_EVERY: Duration = fbx_budget::SAMPLE_EVERY;
 const SNAPSHOT_RETRY: Duration = fbx_budget::SNAPSHOT_RETRY;
 const SKIPS_PER_STEP: usize = fbx_budget::SKIPS_PER_STEP;
@@ -21,6 +27,8 @@ const SKIPS_PER_STEP: usize = fbx_budget::SKIPS_PER_STEP;
 pub struct ServiceConfig {
     /// The seal interval (spec 1 rule 1): seals fall on its multiples of UTC time.
     pub seal_interval: Duration,
+    /// The custody lease duration.
+    pub custody_lease: Duration,
 }
 
 impl ServiceConfig {
@@ -30,6 +38,9 @@ impl ServiceConfig {
     ///
     /// Says why an interval is not allowed.
     pub fn check(&self) -> Result<(), String> {
+        if self.custody_lease.is_zero() || self.custody_lease.as_millis() > u128::from(u64::MAX) {
+            return Err("invalid custody lease duration".to_owned());
+        }
         let nanos = self.seal_interval.as_nanos();
         let hour = fbx_budget::MAX_SEAL_INTERVAL.as_nanos();
         if !(fbx_budget::MIN_SEAL_INTERVAL..=fbx_budget::MAX_SEAL_INTERVAL)
@@ -50,6 +61,33 @@ impl ServiceConfig {
             return Err(format!("{:?} does not divide an hour", self.seal_interval));
         }
         Ok(())
+    }
+}
+
+/// A custody lease refusal or writer failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CustodyError {
+    /// Another holder has a live lease.
+    Held,
+    /// The supplied lease is stale or expired.
+    Lease,
+    /// No verified backup position is inside the freshness bound (spec 1o section 1).
+    Backup,
+    /// The walk's generation is no longer the active one (spec 1n section 3).
+    Generation,
+    /// The page request is not a valid cursor, bound or limit (spec 1n section 3).
+    Malformed,
+    /// The writer refused the request without writing.
+    Refused(String),
+    /// The writer failed.
+    Failed(String),
+}
+
+fn custody_failure(error: &WriterError) -> CustodyError {
+    if let Some(reason) = error.refusal_detail() {
+        CustodyError::Refused(reason.to_owned())
+    } else {
+        CustodyError::Failed(error.to_string())
     }
 }
 
@@ -78,6 +116,8 @@ pub enum Refusal {
     /// The request opened an account whose id starts with `ff`, the ledgers' prefix, under
     /// record format 2 (spec 1c section 3).
     LedgerId,
+    /// A withdrawal refused by the writer.
+    Withdrawal(fbx_server::Reason),
     /// The writer failed and has stopped.
     Failed(String),
 }
@@ -114,6 +154,51 @@ enum Progress {
     Behind,
 }
 
+/// Where the verified run's position comes from, fixed when the service starts (spec 1o
+/// section 1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackupSource {
+    /// No position source yet.
+    None,
+    /// The archive's acknowledged checkpoint.
+    Primary,
+    /// A verifier's checkpoint naming this bucket.
+    Verifier(String),
+}
+
+/// One transfer a custody service reports as pending (spec 1o section 3, `pending`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PendingDeposit {
+    /// The transfer's identity.
+    pub identity: Identity,
+    /// The confirmations the rail reported.
+    pub confirmations: u64,
+}
+
+/// One withdrawal attempt a custody service reports as pending (spec 1o section 3, `pending`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PendingAttempt {
+    /// The withdrawal's id.
+    pub id: u64,
+    /// The attempt.
+    pub attempt: u64,
+    /// The confirmations the rail reported.
+    pub confirmations: u64,
+}
+
+/// A pending transfer as an account's deposit list shows it (spec 1o section 2, "Pending").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PendingRow {
+    /// The rail whose report named the transfer.
+    pub rail: String,
+    /// The transfer's identity.
+    pub identity: Identity,
+    /// The confirmations the rail reported.
+    pub confirmations: u64,
+}
+
+type PendingReport = (Duration, Vec<PendingDeposit>, Vec<PendingAttempt>);
+
 /// The writer driven on its own clock (spec 1 part 2, "The server loop").
 ///
 /// It seals on the UTC schedule with the outcome right after, puts records in the bucket every
@@ -127,10 +212,15 @@ enum Progress {
 #[derive(Debug)]
 pub struct Service<C, F> {
     writer: Writer,
+    backup: Option<crate::VerifiedRun>,
+    primary_backup: bool,
     clock: Arc<C>,
     feed: F,
     config: ServiceConfig,
     started: Duration,
+    custody_grace: Duration,
+    custody: Option<(u128, i64, Duration)>,
+    pending: BTreeMap<String, PendingReport>,
     observed: Duration,
     trusted: Option<(u64, Duration)>,
     next_seal: Option<u64>,
@@ -173,6 +263,10 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
             health.synced.then_some((now, health.error_ns))
         });
         let mono = clock.monotonic();
+        let remaining = config
+            .custody_lease
+            .saturating_sub(writer.lease_acquired_elapsed());
+        let custody_grace = mono.checked_add(remaining).expect("custody grace in range");
         let mut unarchived = VecDeque::new();
         let mut inherited = None;
         if !acknowledges(&writer, writer.head()) {
@@ -194,10 +288,15 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
         };
         Self {
             writer,
+            backup: None,
+            primary_backup: false,
             clock,
             feed,
             config,
             started: mono,
+            custody_grace,
+            custody: None,
+            pending: BTreeMap::new(),
             observed: mono,
             trusted: None,
             next_seal,
@@ -219,6 +318,660 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
         }
     }
 
+    /// Grants or renews the custody lease under the writer's lease.
+    ///
+    /// # Errors
+    /// Refuses a competing holder or a failed writer.
+    pub async fn custody_lease(&mut self, holder: u128) -> Result<i64, CustodyError> {
+        let now = self.clock.monotonic();
+        let (token, persisted) = self
+            .writer
+            .custody_lease(None, false)
+            .await
+            .map_err(|e| CustodyError::Failed(e.to_string()))?;
+        let expiry = self
+            .custody
+            .map_or(self.custody_grace, |(_, _, expiry)| expiry);
+        if persisted != Some(holder) && persisted.is_some() && now < expiry {
+            return Err(CustodyError::Held);
+        }
+        let grant = persisted != Some(holder);
+        let deadline = now
+            .checked_add(self.config.custody_lease)
+            .ok_or_else(|| CustodyError::Failed("custody expiry overflow".to_owned()))?;
+        let (updated, actual) = self
+            .writer
+            .custody_lease(Some(holder), grant)
+            .await
+            .map_err(|e| CustodyError::Failed(e.to_string()))?;
+        if actual != Some(holder) || (!grant && updated != token) {
+            return Err(CustodyError::Failed("custody row changed".to_owned()));
+        }
+        self.custody = Some((holder, updated, deadline));
+        Ok(updated)
+    }
+
+    /// Checks the holder, token and monotonic expiry of a custody write.
+    ///
+    /// # Errors
+    /// Refuses a stale or expired lease.
+    pub fn check_custody(&self, holder: u128, token: i64) -> Result<(), CustodyError> {
+        if self.custody.is_some_and(|(h, t, expiry)| {
+            h == holder && t == token && self.clock.monotonic() < expiry
+        }) {
+            Ok(())
+        } else {
+            Err(CustodyError::Lease)
+        }
+    }
+
+    /// Checks the custody lease against the service's memory and the persisted row.
+    ///
+    /// # Errors
+    /// Refuses a stale lease, a changed row or a failed writer.
+    async fn check_custody_row(&mut self, holder: u128, token: i64) -> Result<(), CustodyError> {
+        self.check_custody(holder, token)?;
+        let (persisted_token, persisted) = self
+            .writer
+            .custody_lease(None, false)
+            .await
+            .map_err(|e| CustodyError::Failed(e.to_string()))?;
+        if persisted != Some(holder) || persisted_token != token {
+            return Err(CustodyError::Lease);
+        }
+        Ok(())
+    }
+
+    /// Checks a custody lease and replaces a rail's display-only pending report in one service
+    /// turn.
+    ///
+    /// # Errors
+    /// Refuses a stale lease.
+    pub(crate) async fn custody_pending(
+        &mut self,
+        holder: u128,
+        token: i64,
+        rail: &str,
+        deposits: Vec<PendingDeposit>,
+        mut attempts: Vec<PendingAttempt>,
+    ) -> Result<(), CustodyError> {
+        self.journal_rail(rail)?;
+        self.check_custody_row(holder, token).await?;
+        self.prune_pending();
+        attempts
+            .sort_unstable_by_key(|attempt| (attempt.id, attempt.attempt, attempt.confirmations));
+        let at = self.clock.monotonic();
+        self.pending
+            .insert(rail.to_owned(), (at, deposits, attempts));
+        Ok(())
+    }
+
+    fn prune_pending(&mut self) {
+        let now = self.clock.monotonic();
+        self.pending
+            .retain(|_, (at, _, _)| now.saturating_sub(*at) < PENDING_MAX_AGE);
+    }
+
+    /// The confirmations each rail's unexpired report gives its attempts, by rail, withdrawal id
+    /// and attempt (spec 1o section 2, "Withdrawals").
+    pub(crate) fn attempt_confirmations(&self) -> BTreeMap<(String, u64, u64), u64> {
+        let now = self.clock.monotonic();
+        self.pending
+            .iter()
+            .filter(|(_, (at, _, _))| now.saturating_sub(*at) < PENDING_MAX_AGE)
+            .flat_map(|(rail, (_, _, attempts))| {
+                attempts.iter().map(move |attempt| {
+                    (
+                        (rail.clone(), attempt.id, attempt.attempt),
+                        attempt.confirmations,
+                    )
+                })
+            })
+            .collect()
+    }
+
+    /// The pending transfers an account's deposit list shows, fewest confirmations first and
+    /// then by the identity's canonical JSON (spec 1o section 2, "Pending").
+    pub(crate) fn pending_rows(&self, account: fbx_core::AccountId) -> Vec<PendingRow> {
+        let now = self.clock.monotonic();
+        let rails = self.writer.custody_rails();
+        let mut rows: Vec<(String, PendingRow)> = Vec::new();
+        for (rail_id, (at, deposits, _)) in &self.pending {
+            if now.saturating_sub(*at) >= PENDING_MAX_AGE {
+                continue;
+            }
+            let Some(rail) = rails.iter().find(|rail| rail.id == *rail_id) else {
+                continue;
+            };
+            for deposit in deposits {
+                let identity = &deposit.identity;
+                if identity.network != rail.network()
+                    || identity.token != rail.token
+                    || self.writer.address_account(rail.network(), &identity.to) != Some(account)
+                    || self.writer.live_disposition(identity)
+                {
+                    continue;
+                }
+                let Ok(key) = identity_json(identity) else {
+                    continue;
+                };
+                rows.push((
+                    key,
+                    PendingRow {
+                        rail: rail_id.clone(),
+                        identity: identity.clone(),
+                        confirmations: deposit.confirmations,
+                    },
+                ));
+            }
+        }
+        rows.sort_by(|(key_a, a), (key_b, b)| {
+            a.confirmations
+                .cmp(&b.confirmations)
+                .then_with(|| key_a.cmp(key_b))
+        });
+        rows.into_iter().map(|(_, row)| row).collect()
+    }
+
+    /// Checks a custody lease and writes an address in one service turn.
+    ///
+    /// # Errors
+    /// Refuses a stale lease or a failed write.
+    pub async fn custody_address(
+        &mut self,
+        holder: u128,
+        token: i64,
+        account: fbx_core::AccountId,
+        rail: &str,
+        address: String,
+    ) -> Result<Position, CustodyError> {
+        self.journal_rail(rail)?;
+        self.check_custody(holder, token)?;
+        self.custody_address_checked(account, rail, address).await
+    }
+
+    pub(crate) async fn custody_address_checked(
+        &mut self,
+        account: fbx_core::AccountId,
+        rail: &str,
+        address: String,
+    ) -> Result<Position, CustodyError> {
+        let reading = self.read();
+        let (now, _) = self.stamp(&reading);
+        let position = self
+            .writer
+            .address(account, rail, address, now)
+            .await
+            .map_err(|e| custody_failure(&e))?;
+        self.wrote();
+        Ok(position)
+    }
+
+    /// Checks a custody lease and credits a transfer in one service turn, answering the
+    /// disposition the writer watched.
+    ///
+    /// # Errors
+    /// Refuses a stale lease or a failed write.
+    pub async fn custody_credit(
+        &mut self,
+        holder: u128,
+        token: i64,
+        rail: &str,
+        identity: Identity,
+        block: Block,
+    ) -> Result<(Position, DispositionView), CustodyError> {
+        self.journal_rail(rail)?;
+        self.check_custody(holder, token)?;
+        self.custody_credit_checked(rail, identity, block).await
+    }
+
+    pub(crate) async fn custody_credit_checked(
+        &mut self,
+        rail: &str,
+        identity: Identity,
+        block: Block,
+    ) -> Result<(Position, DispositionView), CustodyError> {
+        let reading = self.read();
+        let (now, _) = self.stamp(&reading);
+        let position = self
+            .writer
+            .credit(rail, identity.clone(), block, now)
+            .await
+            .map_err(|e| custody_failure(&e))?;
+        self.wrote();
+        let view = self
+            .writer
+            .watch(rail)
+            .dispositions
+            .into_iter()
+            .find(|view| view.identity == identity)
+            .ok_or_else(|| CustodyError::Failed("a credit without its disposition".to_owned()))?;
+        Ok((position, view))
+    }
+
+    /// Checks a custody lease and removes a live disposition in one service turn.
+    ///
+    /// # Errors
+    /// Refuses a stale lease or a failed write.
+    pub async fn custody_removed(
+        &mut self,
+        holder: u128,
+        token: i64,
+        identity: Identity,
+        occurrence: u64,
+    ) -> Result<Position, CustodyError> {
+        self.check_custody(holder, token)?;
+        self.custody_removed_checked(identity, occurrence).await
+    }
+
+    pub(crate) async fn custody_removed_checked(
+        &mut self,
+        identity: Identity,
+        occurrence: u64,
+    ) -> Result<Position, CustodyError> {
+        let reading = self.read();
+        let (now, _) = self.stamp(&reading);
+        let position = self
+            .writer
+            .removed(identity, occurrence, now)
+            .await
+            .map_err(|e| custody_failure(&e))?;
+        self.wrote();
+        Ok(position)
+    }
+
+    /// Checks a custody lease and writes a withdrawal preparation in one service turn.
+    ///
+    /// # Errors
+    /// Refuses a stale lease or a failed write.
+    pub async fn custody_prepared(
+        &mut self,
+        holder: u128,
+        token: i64,
+        event: CustodyEvent,
+    ) -> Result<Position, CustodyError> {
+        self.check_custody(holder, token)?;
+        let reading = self.read();
+        let (now, _) = self.stamp(&reading);
+        let position = self
+            .writer
+            .prepared(event, now)
+            .await
+            .map_err(|e| custody_failure(&e))?;
+        self.wrote();
+        Ok(position)
+    }
+
+    /// Checks a custody lease and writes one broadcast's result in one service turn.
+    ///
+    /// # Errors
+    /// Refuses a stale lease or a failed write.
+    pub async fn custody_broadcast(
+        &mut self,
+        holder: u128,
+        token: i64,
+        id: u64,
+        attempt: u64,
+        result: BroadcastResult,
+        reason: Option<String>,
+    ) -> Result<Position, CustodyError> {
+        self.check_custody(holder, token)?;
+        let reading = self.read();
+        let (now, _) = self.stamp(&reading);
+        let position = self
+            .writer
+            .broadcast(id, attempt, result, reason, now)
+            .await
+            .map_err(|e| custody_failure(&e))?;
+        self.wrote();
+        Ok(position)
+    }
+
+    /// Checks a custody lease and marks a prepared attempt in flight in one service turn.
+    ///
+    /// # Errors
+    /// Refuses a stale lease or a failed write.
+    pub async fn custody_sent(
+        &mut self,
+        holder: u128,
+        token: i64,
+        id: u64,
+        attempt: u64,
+        txid: [u8; 32],
+    ) -> Result<Position, CustodyError> {
+        self.check_custody(holder, token)?;
+        let reading = self.read();
+        let (now, _) = self.stamp(&reading);
+        let position = self
+            .writer
+            .sent(id, attempt, txid, now)
+            .await
+            .map_err(|e| custody_failure(&e))?;
+        self.wrote();
+        Ok(position)
+    }
+
+    /// Checks a custody lease and writes a completion in one service turn, answering its live
+    /// occurrence.
+    ///
+    /// # Errors
+    /// Refuses a stale lease or a failed write.
+    pub async fn custody_completed(
+        &mut self,
+        holder: u128,
+        token: i64,
+        id: u64,
+        landing: Landing,
+    ) -> Result<(Position, u64), CustodyError> {
+        self.check_custody(holder, token)?;
+        let reading = self.read();
+        let (now, _) = self.stamp(&reading);
+        let position = self
+            .writer
+            .completed(id, landing, now)
+            .await
+            .map_err(|e| custody_failure(&e))?;
+        self.wrote();
+        let occurrence = self
+            .writer
+            .completion_occurrence(id, landing.attempt)
+            .map_err(|e| custody_failure(&e))?
+            .ok_or_else(|| {
+                CustodyError::Failed("a completion without its live record".to_owned())
+            })?;
+        Ok((position, occurrence))
+    }
+
+    /// Checks a custody lease and writes a reopening in one service turn, answering how many
+    /// records it wrote.
+    ///
+    /// # Errors
+    /// Refuses a stale lease or a failed write.
+    pub async fn custody_reopened(
+        &mut self,
+        holder: u128,
+        token: i64,
+        id: u64,
+        attempt: u64,
+        occurrence: u64,
+    ) -> Result<(Position, u64), CustodyError> {
+        self.check_custody(holder, token)?;
+        let reading = self.read();
+        let (now, _) = self.stamp(&reading);
+        let position = self
+            .writer
+            .reopened(id, attempt, occurrence, now)
+            .await
+            .map_err(|e| custody_failure(&e))?;
+        self.wrote();
+        let records = self
+            .writer
+            .reopened_records(id, attempt, occurrence)
+            .ok_or_else(|| {
+                CustodyError::Failed("a reopening without its record count".to_owned())
+            })?;
+        Ok((position, records))
+    }
+
+    /// Checks a custody lease and writes a paid-twice record in one service turn, answering its
+    /// live occurrence.
+    ///
+    /// # Errors
+    /// Refuses a stale lease or a failed write.
+    pub async fn custody_paid_twice(
+        &mut self,
+        holder: u128,
+        token: i64,
+        id: u64,
+        landing: Landing,
+        amount: u128,
+    ) -> Result<(Position, u64), CustodyError> {
+        self.check_custody(holder, token)?;
+        let reading = self.read();
+        let (now, _) = self.stamp(&reading);
+        let position = self
+            .writer
+            .paid_twice(id, landing, amount, now)
+            .await
+            .map_err(|e| custody_failure(&e))?;
+        self.wrote();
+        let occurrence = self
+            .writer
+            .paid_twice_occurrence(id, landing.attempt)
+            .map_err(|e| custody_failure(&e))?
+            .ok_or_else(|| {
+                CustodyError::Failed("a paid-twice without its live record".to_owned())
+            })?;
+        Ok((position, occurrence))
+    }
+
+    /// Checks a custody lease and writes a paid-twice reversal in one service turn.
+    ///
+    /// # Errors
+    /// Refuses a stale lease or a failed write.
+    pub async fn custody_paid_twice_reversed(
+        &mut self,
+        holder: u128,
+        token: i64,
+        id: u64,
+        attempt: u64,
+        occurrence: u64,
+    ) -> Result<Position, CustodyError> {
+        self.check_custody(holder, token)?;
+        let reading = self.read();
+        let (now, _) = self.stamp(&reading);
+        let position = self
+            .writer
+            .paid_twice_reversed(id, attempt, occurrence, now)
+            .await
+            .map_err(|e| custody_failure(&e))?;
+        self.wrote();
+        Ok(position)
+    }
+
+    /// Checks a custody lease and writes a failure in one service turn, answering its live
+    /// occurrence.
+    ///
+    /// # Errors
+    /// Refuses a stale lease or a failed write.
+    pub async fn custody_failed(
+        &mut self,
+        holder: u128,
+        token: i64,
+        id: u64,
+        proof: Vec<fbx_journal::ProofAttempt>,
+        network_fee: u128,
+    ) -> Result<(Position, u64), CustodyError> {
+        self.check_custody(holder, token)?;
+        let reading = self.read();
+        let (now, _) = self.stamp(&reading);
+        let position = self
+            .writer
+            .failed(id, proof, network_fee, now)
+            .await
+            .map_err(|e| custody_failure(&e))?;
+        self.wrote();
+        let occurrence = self
+            .writer
+            .failure_occurrence(id)
+            .map_err(|e| custody_failure(&e))?
+            .ok_or_else(|| CustodyError::Failed("a failure without its live record".to_owned()))?;
+        Ok((position, occurrence))
+    }
+
+    /// Checks a custody lease and writes a failure's reversal in one service turn.
+    ///
+    /// # Errors
+    /// Refuses a stale lease or a failed write.
+    pub async fn custody_failure_reversed(
+        &mut self,
+        holder: u128,
+        token: i64,
+        id: u64,
+        occurrence: u64,
+    ) -> Result<Position, CustodyError> {
+        self.check_custody(holder, token)?;
+        let reading = self.read();
+        let (now, _) = self.stamp(&reading);
+        let position = self
+            .writer
+            .failure_reversed(id, occurrence, now)
+            .await
+            .map_err(|e| custody_failure(&e))?;
+        self.wrote();
+        Ok(position)
+    }
+
+    /// Checks a custody lease and writes a cursor in one service turn.
+    ///
+    /// # Errors
+    /// Refuses a stale lease or a failed write.
+    pub async fn custody_cursor(
+        &mut self,
+        holder: u128,
+        token: i64,
+        rail: &str,
+        feed: fbx_journal::Feed,
+        position: Block,
+    ) -> Result<Position, CustodyError> {
+        self.journal_rail(rail)?;
+        self.check_custody(holder, token)?;
+        let reading = self.read();
+        let (now, _) = self.stamp(&reading);
+        let position = self
+            .writer
+            .cursor(rail, feed, position, now)
+            .await
+            .map_err(|e| custody_failure(&e))?;
+        self.wrote();
+        Ok(position)
+    }
+
+    /// Checks a custody lease and allocates the asset's cut in one service turn. The call writes
+    /// no record.
+    ///
+    /// # Errors
+    /// Refuses a stale lease or a failed writer.
+    pub async fn custody_cut(
+        &mut self,
+        holder: u128,
+        token: i64,
+        asset: fbx_journal::Asset,
+    ) -> Result<fbx_server::Cut, CustodyError> {
+        self.check_custody_row(holder, token).await?;
+        self.writer.cut(asset).map_err(|e| custody_failure(&e))
+    }
+
+    /// Checks a custody lease and writes a reconciliation in one service turn, answering its
+    /// recorded difference.
+    ///
+    /// # Errors
+    /// Refuses a stale lease or a failed write.
+    pub async fn custody_reconcile(
+        &mut self,
+        holder: u128,
+        token: i64,
+        asset: fbx_journal::Asset,
+        cut: Position,
+        reading: fbx_server::ChainReading,
+    ) -> Result<(Position, i128), CustodyError> {
+        for height in &reading.heights {
+            self.journal_rail(&height.rail)?;
+        }
+        self.check_custody(holder, token)?;
+        let live = self.read();
+        let (now, _) = self.stamp(&live);
+        let position = self
+            .writer
+            .reconcile(asset, cut, reading, now)
+            .await
+            .map_err(|e| custody_failure(&e))?;
+        self.wrote();
+        let difference = self
+            .writer
+            .reconciliation_difference(asset, cut)
+            .ok_or_else(|| {
+                CustodyError::Failed("a reconciliation without its difference".to_owned())
+            })?;
+        Ok((position, difference))
+    }
+
+    /// Writes an operator's house address in one service turn.
+    ///
+    /// # Errors
+    /// Refuses a rejected write or a failed writer.
+    pub async fn house_address(
+        &mut self,
+        rail: &str,
+        address: String,
+    ) -> Result<Position, CustodyError> {
+        self.journal_rail(rail)?;
+        let reading = self.read();
+        let (now, _) = self.stamp(&reading);
+        let position = self
+            .writer
+            .house_address(rail, address, now)
+            .await
+            .map_err(|e| custody_failure(&e))?;
+        self.wrote();
+        Ok(position)
+    }
+
+    /// Writes an operator's suspense credit in one service turn.
+    ///
+    /// # Errors
+    /// Refuses a rejected write or a failed writer.
+    pub async fn suspense_credit(
+        &mut self,
+        identity: Identity,
+        occurrence: u64,
+        account: fbx_core::AccountId,
+        operator: fbx_journal::OperatorKey,
+        evidence: String,
+    ) -> Result<Position, CustodyError> {
+        let reading = self.read();
+        let (now, _) = self.stamp(&reading);
+        let position = self
+            .writer
+            .suspense_credited(identity, occurrence, account, operator, evidence, now)
+            .await
+            .map_err(|e| custody_failure(&e))?;
+        self.wrote();
+        Ok(position)
+    }
+
+    /// Writes the operators' house adjustment in one service turn.
+    ///
+    /// # Errors
+    /// Refuses a rejected write or a failed writer.
+    pub async fn house_adjust(&mut self, event: CustodyEvent) -> Result<Position, CustodyError> {
+        let reading = self.read();
+        let (now, _) = self.stamp(&reading);
+        let position = self
+            .writer
+            .adjust_house(event, now)
+            .await
+            .map_err(|e| custody_failure(&e))?;
+        self.wrote();
+        Ok(position)
+    }
+
+    /// Writes the operators' limits change in one service turn.
+    ///
+    /// # Errors
+    /// Refuses a rejected write or a failed writer.
+    pub async fn limits_change(&mut self, event: CustodyEvent) -> Result<Position, CustodyError> {
+        let reading = self.read();
+        let (now, _) = self.stamp(&reading);
+        let position = self
+            .writer
+            .change_limits(event, now)
+            .await
+            .map_err(|e| custody_failure(&e))?;
+        self.wrote();
+        Ok(position)
+    }
+
     /// Does whatever is due now: the clock check, the times due (at most a thousand missed ones
     /// a step), a snapshot, the archive step and the lease.
     ///
@@ -228,6 +981,7 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
     /// here, it becomes a records outage.
     pub async fn step(&mut self) -> Result<(), WriterError> {
         self.last_stamp = UtcMicros::new(0);
+        self.prune_pending();
         let r = self.read();
         self.observe(&r);
         self.sample(&r, true).await?;
@@ -313,6 +1067,141 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
             Err(e) if e.is_input() => Err(Refusal::Invalid),
             Err(e) if e.is_refused() => Err(Refusal::LedgerId),
             Err(e) => Err(failed(e)),
+        }
+    }
+
+    /// Submits a withdrawal in the service task's serialized writer turn.
+    ///
+    /// # Errors
+    /// Returns the writer's typed refusal or a service failure.
+    pub async fn withdrawal(
+        &mut self,
+        account: fbx_core::AccountId,
+        rail: &str,
+        to: String,
+        amount: u128,
+        client_id: u64,
+    ) -> Result<(Position, Position, bool), Refusal> {
+        let failed = |e: WriterError| Refusal::Failed(e.to_string());
+        self.last_stamp = UtcMicros::new(0);
+        let reading = self.read();
+        self.observe(&reading);
+        self.sample(&reading, false).await.map_err(failed)?;
+        if self.outage_at(reading.mono) {
+            return Err(Refusal::RecordsUnavailable);
+        }
+        if reading.fault() {
+            return Err(Refusal::Clock);
+        }
+        let mut passed = false;
+        let now = match self.seal(&reading, false).await.map_err(failed)? {
+            Progress::Done(now) => {
+                if acknowledges(&self.writer, self.writer.head()) {
+                    now
+                } else {
+                    self.archive().await.map_err(failed)?;
+                    let fresh = self.read();
+                    self.observe(&fresh);
+                    self.sample(&fresh, false).await.map_err(failed)?;
+                    passed = self
+                        .wall_now(fresh.mono)
+                        .zip(self.next_seal)
+                        .is_some_and(|(due, next)| due >= next);
+                    fresh
+                }
+            }
+            Progress::Behind => return Err(Refusal::Opening),
+            Progress::Idle => reading,
+        };
+        if self.outage_at(now.mono) {
+            return Err(Refusal::RecordsUnavailable);
+        }
+        if now.fault() {
+            return Err(Refusal::Clock);
+        }
+        if passed {
+            return Err(Refusal::Opening);
+        }
+        let (at, _) = self.stamp(&now);
+        let before = self.writer.head();
+        match self
+            .writer
+            .request_withdrawal(account, rail, to, amount, client_id, at)
+            .await
+        {
+            Ok(id) => {
+                let head = self.writer.head();
+                self.wrote();
+                Ok((id, head, before != head))
+            }
+            Err(e) => match e.reason() {
+                Some(reason) => Err(Refusal::Withdrawal(reason)),
+                None => Err(failed(e)),
+            },
+        }
+    }
+
+    /// Cancels a withdrawal in the service task's serialized writer turn.
+    ///
+    /// # Errors
+    /// Returns the writer's typed refusal or a service failure.
+    pub async fn cancel_withdrawal(
+        &mut self,
+        account: fbx_core::AccountId,
+        id: u64,
+    ) -> Result<(Position, Position, bool), Refusal> {
+        let failed = |e: WriterError| Refusal::Failed(e.to_string());
+        self.last_stamp = UtcMicros::new(0);
+        let reading = self.read();
+        self.observe(&reading);
+        self.sample(&reading, false).await.map_err(failed)?;
+        if self.outage_at(reading.mono) {
+            return Err(Refusal::RecordsUnavailable);
+        }
+        if reading.fault() {
+            return Err(Refusal::Clock);
+        }
+        let mut passed = false;
+        let now = match self.seal(&reading, false).await.map_err(failed)? {
+            Progress::Done(now) => {
+                if acknowledges(&self.writer, self.writer.head()) {
+                    now
+                } else {
+                    self.archive().await.map_err(failed)?;
+                    let fresh = self.read();
+                    self.observe(&fresh);
+                    self.sample(&fresh, false).await.map_err(failed)?;
+                    passed = self
+                        .wall_now(fresh.mono)
+                        .zip(self.next_seal)
+                        .is_some_and(|(due, next)| due >= next);
+                    fresh
+                }
+            }
+            Progress::Behind => return Err(Refusal::Opening),
+            Progress::Idle => reading,
+        };
+        if self.outage_at(now.mono) {
+            return Err(Refusal::RecordsUnavailable);
+        }
+        if now.fault() {
+            return Err(Refusal::Clock);
+        }
+        if passed {
+            return Err(Refusal::Opening);
+        }
+        let (at, _) = self.stamp(&now);
+        let before = self.writer.head();
+        match self.writer.cancel_withdrawal(account, id, at).await {
+            Ok(id) => {
+                let head = self.writer.head();
+                self.wrote();
+                Ok((id, head, before != head))
+            }
+            Err(e) => match e.reason() {
+                Some(reason) => Err(Refusal::Withdrawal(reason)),
+                None => Err(failed(e)),
+            },
         }
     }
 
@@ -435,10 +1324,174 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
         self.status.clone()
     }
 
+    /// Checks that `rail` is one of the journal's rails: a request names only those (record
+    /// format 2, section 4, "Rail id"; spec 1o section 3, "Shape"). A journal with no rails, a
+    /// format-1 one or a format-2 one whose `rails` is empty (the local faucet journal), has no
+    /// rail to hold a request to: there the writer refuses a record write, `pending` stores its
+    /// report, and a read answers nothing.
+    ///
+    /// # Errors
+    /// A rail outside a journal's rails is malformed.
+    pub fn journal_rail(&self, rail: &str) -> Result<(), CustodyError> {
+        let rails = self.writer.custody_rails();
+        if rails.is_empty() || rails.iter().any(|r| r.id == rail) {
+            Ok(())
+        } else {
+            Err(CustodyError::Malformed)
+        }
+    }
+
     /// The writer.
     #[must_use]
     pub const fn writer(&self) -> &Writer {
         &self.writer
+    }
+
+    #[cfg(feature = "test-util")]
+    pub(crate) fn replace_writer_for_test(&mut self, mut writer: Writer) {
+        let clock = Arc::clone(&self.clock);
+        writer.set_stamp(move || {
+            let (now, health) = clock.reading();
+            health.synced.then_some((now, health.error_ns))
+        });
+        self.writer = writer;
+    }
+
+    pub(crate) fn configure_backup(&mut self, bucket: String) {
+        self.backup = Some(crate::VerifiedRun::new(bucket));
+        self.primary_backup = false;
+    }
+
+    pub(crate) fn configure_primary(&mut self) {
+        self.backup = None;
+        self.primary_backup = true;
+    }
+
+    pub(crate) fn configure(&mut self, source: BackupSource) {
+        match source {
+            BackupSource::None => {}
+            BackupSource::Primary => self.configure_primary(),
+            BackupSource::Verifier(bucket) => self.configure_backup(bucket),
+        }
+    }
+
+    pub(crate) fn verified_run(
+        &mut self,
+        position: crate::BackupPosition,
+        hash: Option<fbx_journal::RecordHash>,
+    ) -> bool {
+        let active = self.writer.head().generation();
+        let reading = self.read();
+        let now = (!reading.fault()).then_some(reading.wall);
+        self.backup
+            .as_mut()
+            .is_some_and(|holder| holder.accept(position, active, now, |_| hash))
+    }
+
+    pub(crate) fn publish_verified_run(
+        &mut self,
+        position: crate::BackupPosition,
+        hash: Option<fbx_journal::RecordHash>,
+    ) -> Result<(), CustodyError> {
+        let active = self.writer.head().generation();
+        let reading = self.read();
+        if reading.fault() {
+            return Err(CustodyError::Failed("the clock is not trusted".to_owned()));
+        }
+        let Some(holder) = self.backup.as_mut() else {
+            return Err(CustodyError::Failed(
+                "no verifier position source".to_owned(),
+            ));
+        };
+        if holder.accept(position, active, Some(reading.wall), |_| hash) {
+            Ok(())
+        } else {
+            Err(CustodyError::Refused("checkpoint".to_owned()))
+        }
+    }
+
+    pub(crate) fn verified_run_position(&mut self) -> Result<crate::BackupPosition, CustodyError> {
+        let active = self.writer.head().generation();
+        let reading = self.read();
+        let Some(now) = (!reading.fault()).then_some(reading.wall) else {
+            return Err(CustodyError::Backup);
+        };
+        if self.primary_backup {
+            let checkpoint = self
+                .writer
+                .acknowledged()
+                .filter(|checkpoint| checkpoint.position.generation() == active)
+                .ok_or(CustodyError::Backup)?;
+            return Ok(crate::BackupPosition {
+                bucket: self.writer.bucket().to_owned(),
+                checkpoint,
+                verified_at: now,
+            });
+        }
+        let Some(holder) = self.backup.as_mut() else {
+            return Err(CustodyError::Backup);
+        };
+        let held = holder
+            .position(active)
+            .cloned()
+            .ok_or(CustodyError::Backup)?;
+        if holder.inside(held.checkpoint.position, active, Some(now)) {
+            Ok(held)
+        } else {
+            Err(CustodyError::Backup)
+        }
+    }
+
+    /// Reads one bounded page of the active chain's segment definitions (spec 1n section 3).
+    ///
+    /// # Errors
+    ///
+    /// [`CustodyError::Generation`] if `generation` is not the active one,
+    /// [`CustodyError::Malformed`] for a cursor, bound or limit the chain does not allow, and
+    /// [`CustodyError::Failed`] if the journal cannot answer.
+    pub async fn segment_definitions(
+        &mut self,
+        generation: Option<Generation>,
+        after: u64,
+        through: Option<u64>,
+        limit: i64,
+    ) -> Result<fbx_io::SegmentDefinitions, CustodyError> {
+        self.writer
+            .segment_definitions(generation, after, through, limit)
+            .await
+            .map_err(|error| {
+                if error.is_generation_changed() {
+                    CustodyError::Generation
+                } else if error.is_invalid() {
+                    CustodyError::Malformed
+                } else {
+                    CustodyError::Failed(error.to_string())
+                }
+            })
+    }
+
+    pub(crate) fn address_inside(&mut self, position: Position) -> bool {
+        let active = self.writer.head().generation();
+        let reading = self.read();
+        let now = (!reading.fault()).then_some(reading.wall);
+        if self.primary_backup {
+            return now.is_some()
+                && self.writer.acknowledged().is_some_and(|checkpoint| {
+                    checkpoint.position.generation() == active
+                        && position.seq() <= checkpoint.position.seq()
+                });
+        }
+        self.backup
+            .as_mut()
+            .is_some_and(|holder| holder.inside(position, active, now))
+    }
+
+    pub(crate) fn request_address(
+        &mut self,
+        account: fbx_core::AccountId,
+        rail: &str,
+    ) -> Result<fbx_server::AddressAsk, WriterError> {
+        self.writer.request_address(account, rail)
     }
 
     /// The settings.
