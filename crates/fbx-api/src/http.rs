@@ -246,25 +246,15 @@ impl ServiceHandle {
         };
         let row = tokio::time::timeout(
             self.state.config.lookup_bound,
-            self.state.journal.query_opt(
-                "SELECT generation, hash FROM journal WHERE seq = $1",
-                &[&seq],
-            ),
+            self.state
+                .journal
+                .query_opt("SELECT hash FROM journal WHERE seq = $1", &[&seq]),
         )
         .await
         .map_err(|e| crate::CustodyError::Failed(e.to_string()))?
         .map_err(|e| crate::CustodyError::Failed(e.to_string()))?;
         let hash = row
-            .filter(|row| {
-                row.get::<_, Vec<u8>>(0)
-                    == position
-                        .checkpoint
-                        .position
-                        .generation()
-                        .get()
-                        .to_be_bytes()
-            })
-            .and_then(|row| <Vec<u8> as TryInto<[u8; 32]>>::try_into(row.get(1)).ok())
+            .and_then(|row| <Vec<u8> as TryInto<[u8; 32]>>::try_into(row.get(0)).ok())
             .map(fbx_journal::RecordHash::from_bytes);
         let (reply, receive) = oneshot::channel();
         self.commands
@@ -1648,25 +1638,15 @@ impl App {
         let seq = i64::try_from(position.checkpoint.position.seq()).map_err(|e| e.to_string())?;
         let row = tokio::time::timeout(
             self.state.config.lookup_bound,
-            self.state.journal.query_opt(
-                "SELECT generation, hash FROM journal WHERE seq = $1",
-                &[&seq],
-            ),
+            self.state
+                .journal
+                .query_opt("SELECT hash FROM journal WHERE seq = $1", &[&seq]),
         )
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
         let hash = row
-            .filter(|row| {
-                row.get::<_, Vec<u8>>(0)
-                    == position
-                        .checkpoint
-                        .position
-                        .generation()
-                        .get()
-                        .to_be_bytes()
-            })
-            .and_then(|row| <Vec<u8> as TryInto<[u8; 32]>>::try_into(row.get(1)).ok())
+            .and_then(|row| <Vec<u8> as TryInto<[u8; 32]>>::try_into(row.get(0)).ok())
             .map(fbx_journal::RecordHash::from_bytes);
         let (reply, receive) = oneshot::channel();
         self.state
@@ -2131,9 +2111,14 @@ fn read_command<C: Clock + 'static, F: Feed>(
     pending: &mut Vec<PendingAnswer>,
 ) {
     let rows = pending_for_read(service, account, read);
+    let confirmations = if matches!(read, Read::Withdrawals(..)) {
+        service.attempt_confirmations()
+    } else {
+        std::collections::BTreeMap::new()
+    };
     pending.push((
         reply,
-        read_answer(service.writer(), account, read, &rows),
+        read_answer(service.writer(), account, read, &rows, &confirmations),
         false,
     ));
 }
@@ -2164,7 +2149,7 @@ async fn run<C: Clock + 'static, F: Feed>(
                     Command::ReplaceWriterForTest { writer, reply } => { service.replace_writer_for_test(*writer); let _ = reply.send(()); }
                     #[cfg(feature = "test-util")]
                     command @ Command::CustodyAddressPaused { .. } => paused_custody_address(&mut service, command).await,
-                    Command::CustodyLease { holder, reply } => { let _ = reply.send(service.custody_lease(holder).await); }
+                    Command::CustodyLease { holder, reply } => { let _ = reply.send(custody_lease_answer(&mut service, holder).await); }
                     Command::CustodyAddressAnswer { holder, token, account, rail, address, reply } => {
                         let _ = reply.send(custody_address_answer(&mut service, holder, token, account, &rail, address).await);
                     }
@@ -2181,12 +2166,12 @@ async fn run<C: Clock + 'static, F: Feed>(
                     Command::CustodyFailedAnswer { holder, token, id, proof, network_fee, reply } => { let _ = reply.send(custody_failed_answer(&mut service, holder, token, id, proof, network_fee).await); }
                     Command::CustodyFailureReversedAnswer { holder, token, id, occurrence, reply } => { let _ = reply.send(custody_failure_reversed_answer(&mut service, holder, token, id, occurrence).await); }
                     Command::CustodyCursorAnswer { holder, token, rail, feed, position, reply } => { let _ = reply.send(custody_cursor_answer(&mut service, holder, token, &rail, feed, position).await); }
-                    Command::CustodyCutAnswer { holder, token, asset, reply } => { let _ = reply.send(custody_cut_answer(&mut service, holder, token, asset)); }
+                    Command::CustodyCutAnswer { holder, token, asset, reply } => { let _ = reply.send(custody_cut_answer(&mut service, holder, token, asset).await); }
                     Command::CustodyReconcileAnswer { holder, token, asset, cut, reading, reply } => { let _ = reply.send(custody_reconcile_answer(&mut service, holder, token, asset, cut, reading).await); }
                     Command::Watch { rail, reply } => { let _ = reply.send(watch(&service, &rail)); }
                     Command::Withdrawals { rail, reply } => { let _ = reply.send(withdrawals(&service, &rail)); }
                     Command::Cursors { rail, reply } => { let _ = reply.send(cursors(&service, &rail)); }
-                    Command::CustodyPendingAnswer { holder, token, rail, deposits, attempts, reply } => { let _ = reply.send(custody_pending_answer(&mut service, holder, token, &rail, deposits, attempts)); }
+                    Command::CustodyPendingAnswer { holder, token, rail, deposits, attempts, reply } => { let _ = reply.send(custody_pending_answer(&mut service, holder, token, &rail, deposits, attempts).await); }
                     Command::OperatorHouseAddressAnswer { rail, address, reply } => { let _ = reply.send(operator_house_address(&mut service, &rail, address).await); }
                     Command::OperatorSuspenseCreditAnswer { identity, occurrence, account, operator, evidence, reply } => { let _ = reply.send(operator_suspense_credit(&mut service, identity, occurrence, account, operator, evidence).await); }
                     Command::OperatorHouseAdjustAnswer { event, reply } => { let _ = reply.send(operator_house_adjust(&mut service, event).await); }
@@ -2244,6 +2229,19 @@ async fn run<C: Clock + 'static, F: Feed>(
             continue;
         }
         pending = release_ready(&mut service, pending);
+    }
+}
+
+async fn custody_lease_answer<C: Clock + 'static, F: Feed>(
+    service: &mut Service<C, F>,
+    holder: u128,
+) -> Result<i64, crate::CustodyError> {
+    if service.outage() {
+        Err(crate::CustodyError::Failed(
+            "records unavailable".to_owned(),
+        ))
+    } else {
+        service.custody_lease(holder).await
     }
 }
 
@@ -2607,7 +2605,7 @@ async fn custody_cursor_answer<C: Clock + 'static, F: Feed>(
     ))
 }
 
-fn custody_cut_answer<C: Clock + 'static, F: Feed>(
+async fn custody_cut_answer<C: Clock + 'static, F: Feed>(
     service: &mut Service<C, F>,
     holder: u128,
     token: i64,
@@ -2618,7 +2616,7 @@ fn custody_cut_answer<C: Clock + 'static, F: Feed>(
             "records unavailable".to_owned(),
         ));
     }
-    service.custody_cut(holder, token, asset)
+    service.custody_cut(holder, token, asset).await
 }
 
 async fn custody_reconcile_answer<C: Clock + 'static, F: Feed>(
@@ -2689,7 +2687,7 @@ fn cursors<C: Clock + 'static, F: Feed>(
     }
 }
 
-fn custody_pending_answer<C: Clock + 'static, F: Feed>(
+async fn custody_pending_answer<C: Clock + 'static, F: Feed>(
     service: &mut Service<C, F>,
     holder: u128,
     token: i64,
@@ -2702,7 +2700,9 @@ fn custody_pending_answer<C: Clock + 'static, F: Feed>(
             "records unavailable".to_owned(),
         ));
     }
-    service.custody_pending(holder, token, rail, deposits, attempts)
+    service
+        .custody_pending(holder, token, rail, deposits, attempts)
+        .await
 }
 
 async fn operator_house_address<C: Clock + 'static, F: Feed>(
@@ -3122,6 +3122,7 @@ fn read_answer(
     account: AccountId,
     read: &Read,
     pending: &[crate::service::PendingRow],
+    confirmations: &std::collections::BTreeMap<(String, u64, u64), u64>,
 ) -> Answer {
     let engine = writer.engine();
     let open = engine.open_orders(account);
@@ -3167,7 +3168,7 @@ fn read_answer(
                 };
                 let attempts: Vec<_> = item.attempts.iter().map(|attempt| {
                     let block = item.outcomes.iter().find(|outcome| outcome.attempt == attempt.attempt && outcome.live && !outcome.paid_twice).map(|outcome| json!({"hash": hex_bytes(&outcome.block.hash), "height": outcome.block.height}));
-                    json!({"attempt": attempt.attempt, "txid": attempt.sent.then(|| hex_bytes(&attempt.txid)), "block": block, "confirmations": null})
+                    json!({"attempt": attempt.attempt, "txid": attempt.sent.then(|| hex_bytes(&attempt.txid)), "block": block, "confirmations": confirmations.get(&(item.rail.clone(), item.id, attempt.attempt))})
                 }).collect();
                 json!({"id": item.id, "client_id": item.client_id, "asset": asset, "network": network, "to": item.to, "amount": decimal(item.amount, scale), "fee": decimal(item.fee, scale), "state": state, "attempts": attempts})
             }).collect();

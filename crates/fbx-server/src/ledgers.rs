@@ -2262,6 +2262,21 @@ impl Ledgers {
         self.bindings.get(&(rail.to_owned(), account))
     }
 
+    /// The account the address is bound to on the network, if a user's.
+    pub(crate) fn address_account(&self, network: &str, address: &str) -> Option<AccountId> {
+        match self.owners.get(&(network.to_owned(), address.to_owned())) {
+            Some(Owner::User(account)) => Some(*account),
+            _ => None,
+        }
+    }
+
+    /// Whether the transfer's latest journaled disposition is live.
+    pub(crate) fn live_disposition(&self, identity: &Identity) -> bool {
+        self.dispositions
+            .get(identity)
+            .is_some_and(|disposition| disposition.live)
+    }
+
     /// Checks a `deposit_address` for the account on the rail (record format 2, section 4,
     /// "Keys"): the rail is the journal's and carries a user asset, and the address is
     /// nobody's yet on its network. A repeat of the bound address answers its first record.

@@ -79,21 +79,6 @@ fn difference_answered(position: fbx_journal::Position, first: bool, difference:
     )
 }
 
-/// The custody listener's routes.
-pub fn custody<S: Clone + Send + Sync + 'static>(service: S) -> Router {
-    Router::<S>::new().with_state(service)
-}
-
-/// The operator listener's routes.
-pub fn operator<S: Clone + Send + Sync + 'static>(service: S) -> Router {
-    Router::<S>::new().with_state(service)
-}
-
-/// The verifier listener's routes.
-pub fn verifier<S: Clone + Send + Sync + 'static>(service: S) -> Router {
-    Router::<S>::new().with_state(service)
-}
-
 /// The custody listener's implemented protocol routes.
 pub fn custody_api(service: crate::http::ServiceHandle) -> Router {
     Router::new()

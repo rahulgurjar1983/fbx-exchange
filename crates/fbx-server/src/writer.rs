@@ -1560,6 +1560,25 @@ impl Writer {
             .and_then(|l| l.bound(account, rail).cloned())
     }
 
+    /// The account the address is bound to on the network, if a user's (record format 2,
+    /// section 4, "Keys").
+    #[must_use]
+    pub fn address_account(&self, network: &str, address: &str) -> Option<AccountId> {
+        self.book
+            .ledgers
+            .as_ref()
+            .and_then(|l| l.address_account(network, address))
+    }
+
+    /// Whether the transfer's latest journaled disposition is live.
+    #[must_use]
+    pub fn live_disposition(&self, identity: &Identity) -> bool {
+        self.book
+            .ledgers
+            .as_ref()
+            .is_some_and(|l| l.live_disposition(identity))
+    }
+
     /// What the account holds for its withdrawals in the asset (record format 2, section 3,
     /// "Holds").
     #[must_use]

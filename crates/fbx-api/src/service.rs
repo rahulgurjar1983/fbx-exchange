@@ -365,12 +365,29 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
         }
     }
 
+    /// Checks the custody lease against the service's memory and the persisted row.
+    ///
+    /// # Errors
+    /// Refuses a stale lease, a changed row or a failed writer.
+    async fn check_custody_row(&mut self, holder: u128, token: i64) -> Result<(), CustodyError> {
+        self.check_custody(holder, token)?;
+        let (persisted_token, persisted) = self
+            .writer
+            .custody_lease(None, false)
+            .await
+            .map_err(|e| CustodyError::Failed(e.to_string()))?;
+        if persisted != Some(holder) || persisted_token != token {
+            return Err(CustodyError::Lease);
+        }
+        Ok(())
+    }
+
     /// Checks a custody lease and replaces a rail's display-only pending report in one service
     /// turn.
     ///
     /// # Errors
     /// Refuses a stale lease.
-    pub(crate) fn custody_pending(
+    pub(crate) async fn custody_pending(
         &mut self,
         holder: u128,
         token: i64,
@@ -378,7 +395,7 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
         deposits: Vec<PendingDeposit>,
         mut attempts: Vec<PendingAttempt>,
     ) -> Result<(), CustodyError> {
-        self.check_custody(holder, token)?;
+        self.check_custody_row(holder, token).await?;
         self.prune_pending();
         attempts
             .sort_unstable_by_key(|attempt| (attempt.id, attempt.attempt, attempt.confirmations));
@@ -394,6 +411,24 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
             .retain(|_, (at, _, _)| now.saturating_sub(*at) < PENDING_MAX_AGE);
     }
 
+    /// The confirmations each rail's unexpired report gives its attempts, by rail, withdrawal id
+    /// and attempt (spec 1o section 2, "Withdrawals").
+    pub(crate) fn attempt_confirmations(&self) -> BTreeMap<(String, u64, u64), u64> {
+        let now = self.clock.monotonic();
+        self.pending
+            .iter()
+            .filter(|(_, (at, _, _))| now.saturating_sub(*at) < PENDING_MAX_AGE)
+            .flat_map(|(rail, (_, _, attempts))| {
+                attempts.iter().map(move |attempt| {
+                    (
+                        (rail.clone(), attempt.id, attempt.attempt),
+                        attempt.confirmations,
+                    )
+                })
+            })
+            .collect()
+    }
+
     /// The pending transfers an account's deposit list shows, fewest confirmations first and
     /// then by the identity's canonical JSON (spec 1o section 2, "Pending").
     pub(crate) fn pending_rows(&self, account: fbx_core::AccountId) -> Vec<PendingRow> {
@@ -407,19 +442,12 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
             let Some(rail) = rails.iter().find(|rail| rail.id == *rail_id) else {
                 continue;
             };
-            let Some((address, _)) = self.writer.deposit_address(account, rail_id) else {
-                continue;
-            };
-            let watch = self.writer.watch(rail_id);
             for deposit in deposits {
                 let identity = &deposit.identity;
                 if identity.network != rail.network()
                     || identity.token != rail.token
-                    || identity.to != address
-                    || watch
-                        .dispositions
-                        .iter()
-                        .any(|view| view.live && view.identity == *identity)
+                    || self.writer.address_account(rail.network(), &identity.to) != Some(account)
+                    || self.writer.live_disposition(identity)
                 {
                     continue;
                 }
@@ -820,13 +848,13 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
     ///
     /// # Errors
     /// Refuses a stale lease or a failed writer.
-    pub fn custody_cut(
+    pub async fn custody_cut(
         &mut self,
         holder: u128,
         token: i64,
         asset: fbx_journal::Asset,
     ) -> Result<fbx_server::Cut, CustodyError> {
-        self.check_custody(holder, token)?;
+        self.check_custody_row(holder, token).await?;
         self.writer.cut(asset).map_err(|e| custody_failure(&e))
     }
 

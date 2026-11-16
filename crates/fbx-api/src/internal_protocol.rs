@@ -1,6 +1,6 @@
 use fbx_journal::{
     AMOUNT_BOUND, AdjustReason, Asset, AssetLimits, AttemptKind, Block, BroadcastResult,
-    FORMAT_2_RAILS, Feed, Generation, Identity, Limits, MarketLimits, OperatorKey,
+    FORMAT_2_RAILS, Feed, Generation, Identity, Limits, MAX_JSON_INT, MarketLimits, OperatorKey,
     OperatorSignature, Position, ProofAttempt, Spender, UtcMicros, hard_maximum,
 };
 use num_bigint::BigUint;
@@ -137,8 +137,8 @@ fn signed_value(value: &Value) -> Result<i128, String> {
 
 fn positive(value: &Value) -> Result<u64, String> {
     match value.as_u64() {
-        Some(n) if n >= 1 => Ok(n),
-        _ => Err("a count from 1".to_owned()),
+        Some(n) if (1..=MAX_JSON_INT).contains(&n) => Ok(n),
+        _ => Err("a count from 1 to 2^53 - 1".to_owned()),
     }
 }
 
@@ -150,7 +150,8 @@ fn block_value(value: &Value) -> Result<Block, String> {
         .ok_or("a hash that is not 64 lower-case hex digits")?;
     let height = member(value, "height")?
         .as_u64()
-        .ok_or("a height that is not a whole number")?;
+        .filter(|height| *height <= MAX_JSON_INT)
+        .ok_or("a height that is not a whole number up to 2^53 - 1")?;
     Ok(Block { hash, height })
 }
 
@@ -184,7 +185,8 @@ fn identity_value(value: &Value) -> Result<Identity, String> {
         amount: units_value(member(value, "amount")?)?,
         k: member(value, "k")?
             .as_u64()
-            .ok_or("a k that is not a whole number")?,
+            .filter(|k| *k <= MAX_JSON_INT)
+            .ok_or("a k that is not a whole number up to 2^53 - 1")?,
         network: network.to_owned(),
         to: to.to_owned(),
         token,
@@ -947,7 +949,7 @@ pub struct Prepared {
 
 /// A fenced broadcast result.
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "BroadcastFields")]
 pub struct Broadcast {
     /// The lease holder.
     pub holder: Holder,
@@ -961,6 +963,35 @@ pub struct Broadcast {
     pub result: Outcome,
     /// The network's refusal reason, when it refused.
     pub reason: Reason,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BroadcastFields {
+    holder: Holder,
+    token: i64,
+    id: Positive,
+    attempt: Positive,
+    result: Outcome,
+    reason: Reason,
+}
+
+impl TryFrom<BroadcastFields> for Broadcast {
+    type Error = String;
+
+    fn try_from(fields: BroadcastFields) -> Result<Self, Self::Error> {
+        if fields.reason.0.is_some() && !matches!(fields.result.0, BroadcastResult::Refused) {
+            return Err("a reason only with a refused result".to_owned());
+        }
+        Ok(Self {
+            holder: fields.holder,
+            token: fields.token,
+            id: fields.id,
+            attempt: fields.attempt,
+            result: fields.result,
+            reason: fields.reason,
+        })
+    }
 }
 
 /// A fenced withdrawal sent record.
@@ -1113,7 +1144,7 @@ pub struct Cut {
 
 /// A fenced reconciliation of an outstanding cut.
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "ReconcileFields")]
 pub struct Reconcile {
     /// The lease holder.
     pub holder: Holder,
@@ -1133,6 +1164,65 @@ pub struct Reconcile {
     pub final_unjournaled_out: Vec<FinalOutText>,
     /// Transfer identities to accounts that are not ours.
     pub foreign: Vec<IdentityText>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReconcileFields {
+    holder: Holder,
+    token: i64,
+    asset: AssetName,
+    cut: PositionText,
+    heights: Vec<RailHeightText>,
+    holdings: Amount,
+    final_unjournaled_in: Vec<IdentityText>,
+    final_unjournaled_out: Vec<FinalOutText>,
+    foreign: Vec<IdentityText>,
+}
+
+impl TryFrom<ReconcileFields> for Reconcile {
+    type Error = String;
+
+    fn try_from(fields: ReconcileFields) -> Result<Self, Self::Error> {
+        if !rising(&fields.heights, |height| Ok(height.rail.0.clone()))? {
+            return Err("heights that are not by rail, once each".to_owned());
+        }
+        if !rising(&fields.final_unjournaled_in, |identity| {
+            fbx_server::identity_json(&identity.0)
+        })? {
+            return Err("final_unjournaled_in that is not by canonical identity JSON".to_owned());
+        }
+        if !rising(&fields.foreign, |identity| {
+            fbx_server::identity_json(&identity.0)
+        })? {
+            return Err("foreign that is not by canonical identity JSON".to_owned());
+        }
+        if !fields
+            .final_unjournaled_out
+            .windows(2)
+            .all(|pair| (pair[0].id.0, pair[0].attempt.0) < (pair[1].id.0, pair[1].attempt.0))
+        {
+            return Err(
+                "final_unjournaled_out that is not by id then attempt, once each".to_owned(),
+            );
+        }
+        Ok(Self {
+            holder: fields.holder,
+            token: fields.token,
+            asset: fields.asset,
+            cut: fields.cut,
+            heights: fields.heights,
+            holdings: fields.holdings,
+            final_unjournaled_in: fields.final_unjournaled_in,
+            final_unjournaled_out: fields.final_unjournaled_out,
+            foreign: fields.foreign,
+        })
+    }
+}
+
+fn rising<T>(items: &[T], key: impl Fn(&T) -> Result<String, String>) -> Result<bool, String> {
+    let keys = items.iter().map(key).collect::<Result<Vec<_>, _>>()?;
+    Ok(keys.windows(2).all(|pair| pair[0] < pair[1]))
 }
 
 /// An operator's test-journal house address assignment.
