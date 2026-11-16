@@ -331,9 +331,17 @@ record kind, no change to replay or to encoding 4.
   prices: the last clearing price and the feed's mid. A candidate **counts** only while its own
   time is at most 5 minutes before now, spec 1m section 3's bound ("A price older than 5 minutes
   ... counts as no price"; `fbx-budget`), and at most 1 second after it, rule 3's bound for the
-  feed. Now is the clock the order path reads, when the service task takes the call. `price` is
-  the **highest** candidate that counts, and `age_ms` its age in whole milliseconds (0 when it is
-  dated ahead); with none counting the answer is 503 `{"code":"price"}`. The highest is the safe
+  feed. Now is the clock the order path reads, when the service task takes the call. While that
+  clock is in a fault (spec 1 Records 7: the state in which a seal is skipped with reason
+  `clock`), no candidate counts and the answer is 503 `{"code":"price"}`: no price is answered
+  with an age placed from the last trusted reading. `price` is the **highest** candidate that
+  counts, and `age_ms` its age in whole milliseconds (0 when it is dated ahead); with none
+  counting the answer is 503 `{"code":"price"}`. `age_ms` is the age at the service task's
+  reading, not when the answer reaches the caller, and it leaves out the time the request waited
+  for the service task, which the exchange does not record. So **the custody service must** (its
+  spec 3a-3, slice 7) add the time from sending its request to receiving the answer, on its own
+  monotonic clock, to `age_ms`, compare the sum with the 5 minutes, and count the price as none
+  when the sum is over. The highest is the safe
   choice: the service values holdings at this price, so a higher price raises the valuation and
   the funding stop comes on earlier, never later, and an older or lower candidate never hides a
   higher current one. This rule is the custody call's alone; the reference that orders and seals
@@ -558,7 +566,10 @@ Each is a test named for its outcome, and each fails without its code.
     not (`custody_price_counts_a_clear_only_while_it_is_at_most_five_minutes_old`); a stale low
     clear beside a fresh higher feed answers the feed, a fresh low clear beside a fresh higher feed
     answers the feed, a fresh higher clear beside a fresh lower feed answers the clear, and both
-    stale is no price (`custody_price_is_the_highest_candidate_that_counts`).
+    stale is no price (`custody_price_is_the_highest_candidate_that_counts`). Over HTTP, with
+    a fresh quote: while the clock is in a fault the answer is 503 `price`, and once the fault
+    clears it is the fresh price again
+    (`reference_price_is_unavailable_while_the_clock_is_in_a_fault`).
 29. **Reads need no custody lease.** With no lease granted, and while another holder's lease is
     live, `journal` and `reference_price` answer 200 and the journal's head and the lease's token
     stay where they were (`journal_and_price_reads_need_no_custody_lease`).
