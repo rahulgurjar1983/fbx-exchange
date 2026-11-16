@@ -103,7 +103,7 @@ Before the first apply, have IAM Access Analyzer check both bucket policies from
 
 ```bash
 for r in primary backup; do
-  bash deploy/aws/pilot-tf.sh show -json "$HOME/.config/fbx/pilot.plan" \
+  bash deploy/aws/pilot-tf.sh show -json \
     | jq -r --arg a "aws_s3_bucket_policy.$r" '.planned_values.root_module.resources[] | select(.address == $a) | .values.policy' \
     > "$HOME/.config/fbx/pilot-$r-policy.json"
   aws accessanalyzer validate-policy --region us-east-1 --policy-type RESOURCE_POLICY \

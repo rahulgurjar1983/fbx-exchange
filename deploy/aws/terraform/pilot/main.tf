@@ -581,10 +581,11 @@ resource "aws_sns_topic_policy" "alerts" {
 }
 
 resource "aws_sns_topic_subscription" "alerts" {
-  provider  = aws.primary
-  topic_arn = local.alerts_topic_arn
-  protocol  = "email"
-  endpoint  = var.alert_email
+  provider   = aws.primary
+  topic_arn  = local.alerts_topic_arn
+  protocol   = "email"
+  endpoint   = var.alert_email
+  depends_on = [aws_sns_topic.alerts]
 }
 
 resource "aws_budgets_budget" "pilot" {

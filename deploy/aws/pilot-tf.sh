@@ -12,6 +12,7 @@ export TF_VAR_ssh_public_key="$ssh_public_key"
 account="$(aws sts get-caller-identity --query Account --output text)"
 export TF_VAR_aws_account_id="$account"
 saved="$config/pilot.plan"
+export TF_DATA_DIR="$config/pilot-terraform"
 for arg in "$@"; do
   case "$arg" in
     -out | -out=*) echo "pilot-tf.sh writes the plan to $saved itself; drop $arg" >&2; exit 1 ;;
@@ -21,9 +22,15 @@ terraform -chdir="$here/terraform/pilot" init -input=false -reconfigure -backend
 umask 077
 case "${1:-}" in
   plan) exec terraform -chdir="$here/terraform/pilot" "$@" -out="$saved" ;;
-  show | apply)
-    [ "$#" = 1 ] || { echo "pilot-tf.sh $1 takes no arguments; it reads $saved" >&2; exit 1; }
-    exec terraform -chdir="$here/terraform/pilot" "$1" "$saved"
+  apply)
+    [ "$#" = 1 ] || { echo "pilot-tf.sh apply takes no arguments; it reads $saved" >&2; exit 1; }
+    exec terraform -chdir="$here/terraform/pilot" apply "$saved"
+    ;;
+  show)
+    [ "$#" = 1 ] && exec terraform -chdir="$here/terraform/pilot" show "$saved"
+    [ "$#" = 2 ] && [ "$2" = -json ] && exec terraform -chdir="$here/terraform/pilot" show -json "$saved"
+    echo "pilot-tf.sh show takes only -json; it reads $saved" >&2
+    exit 1
     ;;
 esac
 exec terraform -chdir="$here/terraform/pilot" "$@"
