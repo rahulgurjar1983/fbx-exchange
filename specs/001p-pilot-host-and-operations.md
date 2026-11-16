@@ -98,7 +98,7 @@ All pilot resources live apart from the try host and from the instances `dev-aws
 | Instance | Region, network | Runs | Disks |
 |---|---|---|---|
 | **Pilot host** | primary region; VPC `10.81.0.0/16`, public subnet, Elastic IP | the Compose stack of 1b and 1l: PostgreSQL (journal, key store, Kratos), Kratos, the exchange, the front, the namespace holder; host chrony | root 20 GB gp3; data volume for PostgreSQL (size to spike) |
-| **Custody instance** | primary region, same VPC, private subnet; outbound through NAT | Bitcoin Core (native, from the verified release); the custody service (fbx-custody image by digest, host network so the node's RPC stays on loopback, 3a-3 section 3); host chrony | root 20 GB; node volume 1 TB gp3 (measured cost input, pilot plan) |
+| **Custody instance** | primary region, same VPC, private subnet; outbound through NAT | Bitcoin Core (native, from the verified release); the custody service (fbx-custody image by digest, host network so the node's RPC stays on loopback, 3a-3 section 3); host chrony | root 20 GB; node volume 1.5 TB gp3: Bitcoin's block data alone was 783 GB on 2026-11-16 (`api.blockchain.info/charts/blocks-size`), before undo files, `txindex`, the filter index and growth; the first sync measures the real size (19.1) and an alarm at 70% full grows the volume online |
 | **Verifier** | backup region; VPC `10.82.0.0/16`; peered with the primary VPC | 1n's verifier, calling the exchange's private verifier listener; host chrony | root 20 GB |
 | **Management relay** | primary region, private subnet | Session Manager agent only, for operator port forwarding | root volume |
 | **Drill instance** | backup region, made only for a drill, then destroyed | a restored Bitcoin Core and wallet (section 8) | from the node volume's snapshot |
@@ -397,7 +397,7 @@ Monthly, US$. The owner's approximately US$160 per month is the budget (pilot pl
 | Item | Quantity and region | Rate, source and date |
 |---|---|---|
 | Pilot host, root and data storage, public IPv4 | one; primary ap-southeast-2 | not yet priced |
-| Custody instance, root and 1 TB gp3, NAT and egress | one; primary ap-southeast-2 | not yet priced |
+| Custody instance, root and 1.5 TB gp3, NAT and egress | one; primary ap-southeast-2 | not yet priced |
 | Verifier and storage | one; backup region undecided | not yet priced |
 | Management relay and storage | one; primary ap-southeast-2 | not yet priced |
 | Archive storage, replication, requests and transfer | two regions; volumes and request rates to measure | not yet priced |
