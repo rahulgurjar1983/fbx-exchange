@@ -488,6 +488,7 @@ how many tests passed.
 | The test environment | `check/test_env_parallel.sh && check/test_db_volume_selftest.sh && check/ci_minio_stop_selftest.sh && python3 check/pg_ready.py` | every line `PASS` |
 | README current, model covers the repo | `python3 check/repodocs.py check` | last line starts `PASS` |
 | The image as deployed | `check/docker_smoke.sh`, as a user other than root | every line `PASS` |
+| A smoke step that stops names its line | `check/docker_smoke_selftest.sh` | `PASS` |
 | Sign-in flows against Kratos | `python3 -I check/kratos_flows.py` | every line `PASS` |
 | The web page in a browser | `python3 -I check/page_e2e.py && python3 -I check/page_e2e/waits_selftest.py` | every line `PASS` |
 | Request signing and host keys | `python3 -I check/fbx_request_selftest.py && check/host_key_selftest.sh` | two `PASS` lines |
