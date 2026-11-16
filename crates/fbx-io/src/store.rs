@@ -52,6 +52,12 @@ impl SegmentStore {
         self
     }
 
+    /// The bucket segments are written to and read from.
+    #[must_use]
+    pub fn bucket(&self) -> &str {
+        &self.bucket
+    }
+
     /// Logs every put and get from now on to `trace`.
     #[cfg(feature = "test-util")]
     #[must_use]

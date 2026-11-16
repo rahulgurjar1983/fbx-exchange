@@ -8,6 +8,12 @@
 //! - `FBX_KEYS_URL`: the API key database, as a role that may create its tables.
 //! - `FBX_MASTER_KEY_FILE`: a file holding the 32-byte key-wrapping key as 64 hex digits.
 //! - `FBX_BUCKET`: the write-once bucket; the AWS SDK's own settings say where it is.
+//! - `FBX_BACKUP_POSITION`: `verifier` (the default) or `primary`, where the verified run's
+//!   position comes from (spec 1o section 1). `verifier` needs `FBX_BACKUP_BUCKET`; `primary`
+//!   reads the archive's acknowledged checkpoint and needs no bucket. Certification, CI and
+//!   local runs name `primary`; production names `verifier`.
+//! - `FBX_BACKUP_BUCKET`: the bucket a verifier's checkpoint must name, required with
+//!   `FBX_BACKUP_POSITION=verifier`.
 //! - `FBX_ENVIRONMENT`: `local` (a developer's or a PR's stack), `certification` or
 //!   `production`. Only production lacks the faucet (spec 1 rule 16).
 //! - `FBX_LISTEN`: the address to serve on. It must be a loopback address: the API is plain
@@ -15,6 +21,7 @@
 //! - `FBX_SEAL_INTERVAL_MS`: the seal interval (spec 1 rule 1).
 //! - Optional: `FBX_HOLDER` (lease holder name), `FBX_LEASE_MS` (default 15000, from 15000 to 3600000),
 //!   `FBX_KEY_MANAGEMENT_BURST` (default 5), `FBX_KEY_MANAGEMENT_PER_MINUTE` (default 5),
+//!   `FBX_WITHDRAWAL_BURST` (default 5), `FBX_WITHDRAWAL_PER_MINUTE` (default 5),
 //!   `FBX_RATE` (requests a second per account, default 20), `FBX_PEER_RATE` (signed requests
 //!   a second per client address before the key lookup, default 100), `FBX_FEED_URL` (default
 //!   Coinbase's level-1 book), `FBX_FEED_CA` (a PEM file to trust instead of the system's
@@ -77,6 +84,9 @@
 //! and are refused in production before they connect: production keys come from the page, which
 //! journals a key's creation first (spec 1b, section 1).
 
+mod internal_tls;
+mod listeners;
+
 use std::net::SocketAddr;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -84,12 +94,12 @@ use std::time::Duration;
 
 use aws_sdk_s3::config::BehaviorVersion;
 use fbx_api::auth::{Kratos, Proxy};
-use fbx_api::http::{App, AppConfig, CsrfKeys, SessionConfig, TrustedHop};
+use fbx_api::http::{App, AppConfig, CsrfKeys, SessionConfig, Startup, TrustedHop};
 use fbx_api::keys::{Fence, Keys, MasterKey, Scope};
 use fbx_api::signing::hex;
 use fbx_api::{
-    COINBASE_BOOK, ChronyError, Clock, ClockHealth, Coinbase, FeedError, FixedFeed, Quote,
-    ServiceConfig, SystemClock, check_trust, read_chronyc,
+    BackupSource, COINBASE_BOOK, ChronyError, Clock, ClockHealth, Coinbase, FeedError, FixedFeed,
+    Quote, ServiceConfig, SystemClock, check_trust, read_chronyc,
 };
 use fbx_core::AccountId;
 use fbx_io::{JournalDb, SegmentStore};
@@ -137,6 +147,10 @@ async fn main() -> ExitCode {
     }
 }
 
+/// Internal listeners use `FBX_CUSTODY_LISTEN`, `FBX_OPERATOR_LISTEN` and `FBX_VERIFIER_LISTEN`.
+/// Each configured listener requires its corresponding `FBX_<ROLE>_CA` and
+/// `FBX_<ROLE>_LEAF_KEYS`, a comma-separated list of SHA-256 SPKI hex digests.
+/// `FBX_INTERNAL_CERT` and `FBX_INTERNAL_KEY` name the shared server certificate and key.
 struct Settings {
     journal_url: String,
     keys_url: String,
@@ -145,12 +159,15 @@ struct Settings {
     faucet: bool,
     make_keys: bool,
     listen: SocketAddr,
+    listeners: ListenerSettings,
     seal_interval: Duration,
     holder: String,
     lease: Duration,
     rate: u32,
     key_management_burst: u32,
     key_management_per_minute: u32,
+    withdrawal_burst: u32,
+    withdrawal_per_minute: u32,
     peer_rate: u32,
     feed_url: String,
     feed_ca: Option<Vec<u8>>,
@@ -336,6 +353,71 @@ fn hex_bytes<const N: usize>(name: &str, s: &str) -> Result<[u8; N], String> {
     Ok(out)
 }
 
+struct ListenerSettings {
+    roles: Vec<internal_tls::Listener>,
+    tls: Vec<std::sync::Arc<rustls::ServerConfig>>,
+}
+
+fn listener_settings(public: SocketAddr) -> Result<ListenerSettings, String> {
+    let mut roles = Vec::new();
+    for (name, address_name, ca_name, keys_name) in [
+        (
+            "CUSTODY",
+            "FBX_CUSTODY_LISTEN",
+            "FBX_CUSTODY_CA",
+            "FBX_CUSTODY_LEAF_KEYS",
+        ),
+        (
+            "OPERATOR",
+            "FBX_OPERATOR_LISTEN",
+            "FBX_OPERATOR_CA",
+            "FBX_OPERATOR_LEAF_KEYS",
+        ),
+        (
+            "VERIFIER",
+            "FBX_VERIFIER_LISTEN",
+            "FBX_VERIFIER_CA",
+            "FBX_VERIFIER_LEAF_KEYS",
+        ),
+    ] {
+        let address = setting(address_name)?;
+        let ca = setting(ca_name)?;
+        let keys = setting(keys_name)?;
+        match (address, ca, keys) {
+            (None, None, None) => (),
+            (Some(address), Some(ca), Some(leaf_keys)) => {
+                roles.push(internal_tls::Listener {
+                    name,
+                    address: address
+                        .parse()
+                        .map_err(|_e| format!("{address_name} is not an address: {address:?}"))?,
+                    ca,
+                    leaf_keys,
+                });
+            }
+            _ => {
+                return Err(format!(
+                    "{address_name}, {ca_name} and {keys_name} must be set together"
+                ));
+            }
+        }
+    }
+    let cert = setting("FBX_INTERNAL_CERT")?;
+    let key = setting("FBX_INTERNAL_KEY")?;
+    internal_tls::validate(public, &roles, cert.as_deref(), key.as_deref())?;
+    let tls = roles
+        .iter()
+        .map(|role| {
+            internal_tls::server_config(
+                role,
+                cert.as_deref().expect("validated certificate"),
+                key.as_deref().expect("validated key"),
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(ListenerSettings { roles, tls })
+}
+
 impl Settings {
     fn from_env() -> Result<Self, String> {
         let journal_url = required("FBX_JOURNAL_URL")?;
@@ -352,6 +434,10 @@ impl Settings {
         }
         let production = environment()? == "production";
         let listen = required("FBX_LISTEN")?;
+        let public: SocketAddr = listen
+            .parse()
+            .map_err(|_e| format!("FBX_LISTEN is not an address: {listen:?}"))?;
+        let listeners = listener_settings(public)?;
         let interval = required("FBX_SEAL_INTERVAL_MS")?;
         let feed_ca = match setting("FBX_FEED_CA")? {
             Some(path) => {
@@ -366,9 +452,8 @@ impl Settings {
             bucket: required("FBX_BUCKET")?,
             faucet: !production,
             make_keys: !production,
-            listen: listen
-                .parse()
-                .map_err(|_e| format!("FBX_LISTEN is not an address: {listen:?}"))?,
+            listen: public,
+            listeners,
             seal_interval: Duration::from_millis(number("FBX_SEAL_INTERVAL_MS", &interval)?),
             holder: optional("FBX_HOLDER", "fbx-exchange")?,
             lease: Duration::from_millis(lease_ms(&optional(
@@ -387,6 +472,16 @@ impl Settings {
                 &optional("FBX_KEY_MANAGEMENT_PER_MINUTE", "5")?,
             )?)
             .map_err(|_e| "FBX_KEY_MANAGEMENT_PER_MINUTE is too large".to_owned())?,
+            withdrawal_burst: u32::try_from(positive(
+                "FBX_WITHDRAWAL_BURST",
+                &optional("FBX_WITHDRAWAL_BURST", "5")?,
+            )?)
+            .map_err(|_e| "FBX_WITHDRAWAL_BURST is too large".to_owned())?,
+            withdrawal_per_minute: u32::try_from(positive(
+                "FBX_WITHDRAWAL_PER_MINUTE",
+                &optional("FBX_WITHDRAWAL_PER_MINUTE", "5")?,
+            )?)
+            .map_err(|_e| "FBX_WITHDRAWAL_PER_MINUTE is too large".to_owned())?,
             peer_rate: u32::try_from(positive(
                 "FBX_PEER_RATE",
                 &optional("FBX_PEER_RATE", "100")?,
@@ -963,11 +1058,21 @@ fn app_config(s: &Settings) -> AppConfig {
         requests_per_second: s.rate,
         key_management_burst: s.key_management_burst,
         key_management_per_minute: s.key_management_per_minute,
+        withdrawal_burst: s.withdrawal_burst,
+        withdrawal_per_minute: s.withdrawal_per_minute,
         peer_requests_per_second: s.peer_rate,
         faucet: s.faucet,
         make_keys: s.make_keys,
         sessions: s.kratos.as_ref().map(|(_, sessions)| sessions.clone()),
         lookup_bound: fbx_budget::LOOKUP_BOUND,
+    }
+}
+
+fn backup_source() -> Result<BackupSource, String> {
+    match optional("FBX_BACKUP_POSITION", "verifier")?.as_str() {
+        "primary" => Ok(BackupSource::Primary),
+        "verifier" => Ok(BackupSource::Verifier(required("FBX_BACKUP_BUCKET")?)),
+        _ => Err("FBX_BACKUP_POSITION must be primary or verifier".to_owned()),
     }
 }
 
@@ -1034,6 +1139,7 @@ fn pilot_identity(
 
 async fn run() -> Result<(), String> {
     let s = Settings::from_env()?;
+    let backup = backup_source()?;
     if !s.listen.ip().is_loopback() {
         return Err(format!(
             "FBX_LISTEN {} is not a loopback address: the API is plain HTTP, served only to a \
@@ -1043,6 +1149,7 @@ async fn run() -> Result<(), String> {
     }
     let service = ServiceConfig {
         seal_interval: s.seal_interval,
+        custody_lease: fbx_budget::CUSTODY_LEASE,
     };
     service
         .check()
@@ -1071,11 +1178,13 @@ async fn run() -> Result<(), String> {
     });
     let store = archive_store(&s).await?;
     wait_for_trusted_clock(&clock).await;
+    let mut addresses = vec![("FBX_LISTEN", s.listen, None)];
+    for (role, tls) in s.listeners.roles.iter().zip(&s.listeners.tls) {
+        addresses.push((role.name, role.address, Some(Arc::clone(tls))));
+    }
+    let listeners = listeners::bind(addresses).await?;
     let keys_db = key_store(&s.keys_url, &mut watched).await?;
     let api_journal = connect(&s.journal_url, "FBX_JOURNAL_URL", &mut watched).await?;
-    let listener = tokio::net::TcpListener::bind(s.listen)
-        .await
-        .map_err(|e| format!("FBX_LISTEN {}: {e}", s.listen))?;
     let mut db = tokio::time::timeout(
         LEASE_CONNECT_TIMEOUT,
         JournalDb::connect(&s.journal_url, &s.holder, s.lease),
@@ -1108,25 +1217,54 @@ async fn run() -> Result<(), String> {
         epoch,
     ))
     .await?;
-    let app = App::start(writer, clock, feed, service, keys, api_journal, config).await?;
-    let mut routes = app.router();
-    if let Some((kratos, _)) = s.kratos {
-        let proxy = auth_proxy(kratos, &app, s.registration_invites)?;
-        routes = routes.merge(proxy.router());
+    let app = App::start(
+        writer,
+        clock,
+        feed,
+        service,
+        Startup {
+            keys,
+            journal: api_journal,
+            config,
+            backup,
+        },
+    )
+    .await?;
+    let kratos = s.kratos.map(|(kratos, _)| (kratos, s.registration_invites));
+    serve(kratos, s.listeners, listeners, app, watched).await
+}
+
+async fn serve(
+    kratos: Option<(Kratos, Option<std::path::PathBuf>)>,
+    settings: ListenerSettings,
+    listeners: Vec<listeners::Bound>,
+    app: App,
+    mut watched: tokio::task::JoinSet<String>,
+) -> Result<(), String> {
+    let mut public = app.router();
+    if let Some((kratos, invites)) = kratos {
+        let proxy = auth_proxy(kratos, &app, invites)?;
+        public = public.merge(proxy.router());
     }
-    let serving = axum::serve(
-        listener,
-        routes.into_make_service_with_connect_info::<SocketAddr>(),
-    );
-    tokio::select! {
-        served = serving => served.map_err(|e| format!("serving: {e}")),
-        cause = app.stopped() => Err(format!("the writer stopped: {cause}")),
-        ended = watched.join_next() => Err(match ended {
-            Some(Ok(why)) => why,
-            Some(Err(e)) => format!("a watched task failed: {e}"),
-            None => "no watched task is left".to_owned(),
-        }),
-    }
+    let routers = listeners::routers(
+        public,
+        settings.roles.into_iter().map(|role| role.name),
+        &fbx_api::internal::custody_api(app.service_handle()),
+        &fbx_api::internal::operator_api(app.service_handle()),
+        &fbx_api::internal::verifier_api(app.service_handle()),
+    )?;
+    listeners::serve(listeners, routers, async {
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result.map_err(|e| format!("shutdown signal: {e}")),
+            cause = app.stopped() => Err(format!("the writer stopped: {cause}")),
+            ended = watched.join_next() => Err(match ended {
+                Some(Ok(why)) => why,
+                Some(Err(e)) => format!("a watched task failed: {e}"),
+                None => "no watched task is left".to_owned(),
+            }),
+        }
+    })
+    .await
 }
 
 async fn fenced_keys(

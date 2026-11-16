@@ -35,6 +35,7 @@ ENV
 cat > "$tmp/exchange.env" <<ENV
 FBX_JOURNAL_URL=postgres://fbx_writer:$writer@postgres:5432/journal
 FBX_KEYS_URL=postgres://fbx_keys:$keys@postgres:5432/identity
+FBX_BACKUP_POSITION=primary
 AWS_SECRET_ACCESS_KEY=$app
 ENV
 cat > "$tmp/pilot-install.env" <<ENV

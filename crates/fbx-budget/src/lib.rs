@@ -76,6 +76,8 @@ pub const FEED_EVERY: Duration = ms(1_000);
 pub const FEED_FETCH_BOUND: Duration = ms(2_000);
 /// The largest feed body read, in bytes.
 pub const FEED_BODY_MAX: usize = 64 * 1024;
+/// The largest segment body, in bytes.
+pub const SEGMENT_BODY_MAX: usize = 4 * 1024 * 1024;
 /// The shortest lease the exchange runs with: the shortest for which every path's worst gap
 /// fits, a bucket put being the longest step.
 pub const MIN_LEASE: Duration = ms(15_000);
@@ -99,6 +101,9 @@ pub const SIGN_IN_WINDOW: Duration = ms(60_000);
 
 /// The key management rate limit window (spec 1k).
 pub const KEY_MANAGEMENT_WINDOW: Duration = ms(60_000);
+
+/// The refill window for an account's withdrawal requests.
+pub const WITHDRAWAL_WINDOW: Duration = ms(60_000);
 /// Login submissions per address unit (an IPv4 address or IPv6 /64), a minute (spec 1i).
 pub const SIGN_IN_LOGINS_PER_UNIT: u32 = 60;
 /// Login submissions per IPv6 /48, a minute (spec 1i).
@@ -137,8 +142,6 @@ pub const LEASE_CONNECT_BOUND: Duration = ms(15_000);
 pub const INSTALL_BOUND: Duration = ms(15_000);
 /// The lease the install holds.
 pub const INSTALL_LEASE: Duration = ms(15_000);
-/// The maximum bytes in an archived segment body.
-pub const SEGMENT_BODY_MAX: usize = 4 * 1024 * 1024;
 /// The longest one bucket attempt may take, whatever the lease.
 pub const BUCKET_ATTEMPT_MAX: Duration = ms(3_000);
 /// The writer role's server-side `transaction_timeout`, a little under [`STATEMENT_BOUND`] so the
@@ -359,3 +362,12 @@ const fn div(d: Duration, by: u32) -> Duration {
         None => Duration::ZERO,
     }
 }
+
+/// Maximum age of a verified backup position.
+pub const VERIFIED_RUN_MAX_AGE: Duration = Duration::from_mins(5);
+
+/// The length of a custody service lease.
+pub const CUSTODY_LEASE: Duration = Duration::from_secs(30);
+
+/// How long a custody service's pending report is shown.
+pub const PENDING_REPORT_MAX_AGE: Duration = Duration::from_mins(5);

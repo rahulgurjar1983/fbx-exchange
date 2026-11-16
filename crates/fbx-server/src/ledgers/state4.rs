@@ -1,23 +1,60 @@
 //! Record format 2's custody state in snapshot encoding 4's JSON form (record format 2, section 6;
 //! `check/snapshot_encoding_4.md`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use fbx_core::AccountId;
 use fbx_core::engine::Engine;
 use fbx_journal::{
     Asset, AssetLimits, AttemptKind, Block, BroadcastResult, Custody, Feed, Generation, Identity,
-    Ledger, Limits, MarketLimits, OperatorKey, Position, ProofAttempt, QuarantineReason, Rail,
-    Spender, SuspenseReason, UtcMicros, ledger_id,
+    InputsOrNonce, Ledger, Limits, MarketLimits, OperatorKey, Outpoint, Position, ProofAttempt,
+    QuarantineReason, Rail, RecordHash, Spender, SuspenseReason, UtcMicros, ledger_id,
 };
 
 use super::{
-    Attempt, Disposition, Failure, Kind, Ledgers, Outcome, Reconciled, State, Withdrawal, units,
+    Attempt, Authorization, Disposition, Failure, InventoryWallet, Kind, Ledgers, Outcome,
+    RailFlag, Reconciled, Resolution, State, WalletEvent, WalletEventKind, WalletStatus,
+    Withdrawal, units,
 };
 use crate::encoding4::build::{amount, asset, block, hex, int, map, pairs, position, signed, text};
 use crate::encoding4::{self, Value, get, list, number, order, pair, signed_value, text_str};
 
 const ASSETS: [Asset; 4] = [Asset::Btc, Asset::Eth, Asset::Trx, Asset::Usdt];
+
+const fn suspense_text(r: SuspenseReason) -> &'static str {
+    match r {
+        SuspenseReason::BelowMinimum => "below_minimum",
+        SuspenseReason::UnassignedAddress => "unassigned_address",
+        SuspenseReason::WrongAsset => "wrong_asset",
+        SuspenseReason::OverLimit => "over_limit",
+        SuspenseReason::UnknownOrigin => "unknown_origin",
+        SuspenseReason::RailStopped => "rail_stopped",
+    }
+}
+
+const fn quarantine_text(r: QuarantineReason) -> &'static str {
+    match r {
+        QuarantineReason::OverCeiling => "over_ceiling",
+        QuarantineReason::OverFlow => "over_flow",
+    }
+}
+
+const fn wallet_text(s: WalletStatus) -> &'static str {
+    match s {
+        WalletStatus::Pending => "pending",
+        WalletStatus::Active => "active",
+        WalletStatus::Suspended => "suspended",
+        WalletStatus::Removed => "removed",
+    }
+}
+
+const fn wallet_event_text(k: WalletEventKind) -> &'static str {
+    match k {
+        WalletEventKind::Added => "added",
+        WalletEventKind::Removed => "removed",
+        WalletEventKind::Confirmed => "confirmed",
+    }
+}
 
 fn account(a: AccountId) -> Value {
     hex(&a.get().to_be_bytes())
@@ -33,6 +70,14 @@ fn null_or<T>(v: Option<T>, f: impl FnOnce(T) -> Result<Value, String>) -> Resul
 
 /// The identity's canonical JSON, as a record writes it (section 4, "Identity").
 fn identity(i: &Identity) -> Result<Value, String> {
+    identity_json(i).map(Value::Text)
+}
+
+/// The text of the identity's canonical JSON, as a record writes it (section 4, "Identity").
+///
+/// # Errors
+/// Returns the serializer's message if the canonical JSON cannot be rendered.
+pub fn identity_json(i: &Identity) -> Result<String, String> {
     let mut m = serde_json::Map::new();
     m.insert("amount".to_owned(), i.amount.to_string().into());
     m.insert("k".to_owned(), i.k.into());
@@ -49,9 +94,7 @@ fn identity(i: &Identity) -> Result<Value, String> {
         _ => String::new(),
     };
     m.insert("txid".to_owned(), hex_txid.into());
-    serde_json::to_string(&m)
-        .map(Value::Text)
-        .map_err(|e| e.to_string())
+    serde_json::to_string(&m).map_err(|e| e.to_string())
 }
 
 /// A market's limits as `[book, max_lots, max_open, max_price, max_value, min_price]`.
@@ -112,22 +155,61 @@ fn settled(list: &[Outcome]) -> Result<Value, String> {
         .map(Value::Array)
 }
 
-fn withdrawal(w: &Withdrawal, client_id: u64) -> Result<Value, String> {
-    let attempts = w
-        .attempts
-        .values()
-        .map(|a| {
-            Ok(map([
-                ("kind", text(kind_text(a.kind))),
-                ("tx", hex(&a.tx)),
-                ("txid", hex(&a.txid)),
-                ("network_fee", amount(a.network_fee)?),
-                ("change", a.change.map_or(Value::Null, int)),
-                ("expiry", a.expiry.map_or(Value::Null, |t| int(t.get()))),
-                ("sent", Value::Bool(a.sent.is_some())),
-            ]))
-        })
-        .collect::<Result<Vec<_>, String>>()?;
+fn attempt_value(a: &Attempt) -> Result<Value, String> {
+    Ok(map([
+        ("kind", text(kind_text(a.kind))),
+        ("tx", hex(&a.tx)),
+        ("txid", hex(&a.txid)),
+        ("network_fee", amount(a.network_fee)?),
+        ("change", a.change.map_or(Value::Null, int)),
+        ("expiry", a.expiry.map_or(Value::Null, |t| int(t.get()))),
+        ("sent", Value::Bool(a.sent.is_some())),
+    ]))
+}
+
+fn inputs_value(input: &InputsOrNonce) -> Value {
+    match input {
+        InputsOrNonce::Outpoints(points) => Value::Array(
+            points
+                .iter()
+                .map(|p| map([("txid", text(&p.txid)), ("vout", int(p.vout))]))
+                .collect(),
+        ),
+        InputsOrNonce::Nonce(n) => int(*n),
+    }
+}
+
+fn withdrawal(w: &Withdrawal, client_id: u64, mainnet: bool) -> Result<Value, String> {
+    let resolutions = resolutions_value(w)?;
+    let (attempts, newest_broadcast) = if mainnet {
+        let attempts = pairs(
+            w.attempts
+                .iter()
+                .map(|(n, a)| Ok((vec![int(*n)], attempt_value(a)?)))
+                .collect::<Result<Vec<_>, String>>()?,
+        );
+        let mut newest: BTreeMap<u64, BroadcastResult> = BTreeMap::new();
+        for (attempt, result, _) in &w.broadcasts {
+            newest.insert(*attempt, *result);
+        }
+        let newest = pairs(
+            newest
+                .into_iter()
+                .map(|(attempt, result)| (vec![int(attempt)], text(result_text(result))))
+                .collect(),
+        );
+        (attempts, newest)
+    } else {
+        (
+            Value::Array(
+                w.attempts
+                    .values()
+                    .map(attempt_value)
+                    .collect::<Result<Vec<_>, String>>()?,
+            ),
+            Value::Null,
+        )
+    };
     let broadcasts = w
         .broadcasts
         .iter()
@@ -139,46 +221,8 @@ fn withdrawal(w: &Withdrawal, client_id: u64) -> Result<Value, String> {
             ])
         })
         .collect();
-    let mut failures: Vec<_> = w.failures.iter().collect();
-    failures.sort_by_key(|f| f.occurrence);
-    let failures = failures
-        .into_iter()
-        .map(|f| {
-            Ok(map([
-                ("occurrence", int(f.occurrence)),
-                ("live", Value::Bool(f.ended.is_none())),
-                (
-                    "proof",
-                    Value::Array(
-                        f.proof
-                            .iter()
-                            .map(|p| {
-                                map([
-                                    ("attempt", int(p.attempt)),
-                                    (
-                                        "spenders",
-                                        Value::Array(
-                                            p.spenders
-                                                .iter()
-                                                .map(|s| {
-                                                    map([
-                                                        ("block", block(s.block)),
-                                                        ("txid", hex(&s.txid)),
-                                                    ])
-                                                })
-                                                .collect(),
-                                        ),
-                                    ),
-                                ])
-                            })
-                            .collect(),
-                    ),
-                ),
-                ("network_fee", amount(f.network_fee)?),
-            ]))
-        })
-        .collect::<Result<Vec<_>, String>>()?;
-    Ok(map([
+    let failures = failures_value(w)?;
+    let mut fields = vec![
         ("account", account(w.account)),
         ("rail", text(&w.rail)),
         ("to", text(&w.to)),
@@ -186,12 +230,87 @@ fn withdrawal(w: &Withdrawal, client_id: u64) -> Result<Value, String> {
         ("fee", amount(w.held.saturating_sub(w.amount))?),
         ("client_id", int(client_id)),
         ("state", text(state_text(w.state))),
-        ("attempts", Value::Array(attempts)),
+        ("attempts", attempts),
         ("broadcasts", Value::Array(broadcasts)),
         ("completions", settled(&w.completions)?),
         ("paid_twice", settled(&w.paid_twice)?),
-        ("failures", Value::Array(failures)),
-    ]))
+        ("failures", failures),
+    ];
+    if mainnet {
+        fields.push(("newest_broadcast", newest_broadcast));
+        fields.push(("resolutions", resolutions));
+    }
+    Ok(map(fields))
+}
+
+fn resolutions_value(w: &Withdrawal) -> Result<Value, String> {
+    let mut sorted: Vec<_> = w.resolutions.iter().collect();
+    sorted.sort_by_key(|r| (r.attempt, r.occurrence));
+    Ok(Value::Array(
+        sorted
+            .into_iter()
+            .map(|r| {
+                Ok(map([
+                    ("attempt", int(r.attempt)),
+                    ("occurrence", int(r.occurrence)),
+                    ("outcome", text(if r.paid { "paid" } else { "not_paid" })),
+                    ("block", block(r.block)),
+                    ("network_fee", amount(r.network_fee)?),
+                    ("before", text(state_text(r.before))),
+                    ("started_at", position(r.position)),
+                    ("ended_at", r.ended.map_or(Value::Null, position)),
+                    (
+                        "untouched",
+                        Value::Bool(r.ended.is_none() && r.touched == w.touched),
+                    ),
+                ]))
+            })
+            .collect::<Result<Vec<_>, String>>()?,
+    ))
+}
+
+fn failures_value(w: &Withdrawal) -> Result<Value, String> {
+    let mut failures: Vec<_> = w.failures.iter().collect();
+    failures.sort_by_key(|f| f.occurrence);
+    Ok(Value::Array(
+        failures
+            .into_iter()
+            .map(|f| {
+                Ok(map([
+                    ("occurrence", int(f.occurrence)),
+                    ("live", Value::Bool(f.ended.is_none())),
+                    (
+                        "proof",
+                        Value::Array(
+                            f.proof
+                                .iter()
+                                .map(|p| {
+                                    map([
+                                        ("attempt", int(p.attempt)),
+                                        (
+                                            "spenders",
+                                            Value::Array(
+                                                p.spenders
+                                                    .iter()
+                                                    .map(|s| {
+                                                        map([
+                                                            ("block", block(s.block)),
+                                                            ("txid", hex(&s.txid)),
+                                                        ])
+                                                    })
+                                                    .collect(),
+                                            ),
+                                        ),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("network_fee", amount(f.network_fee)?),
+                ]))
+            })
+            .collect::<Result<Vec<_>, String>>()?,
+    ))
 }
 
 /// What encoding 4 holds of record format 2's custody state.
@@ -204,6 +323,7 @@ pub(crate) struct Parts {
     pub(crate) markets_next: Value,
     pub(crate) custody: Value,
     pub(crate) keys: Value,
+    pub(crate) pilot: Option<Value>,
 }
 
 type Built = Result<Value, String>;
@@ -251,6 +371,7 @@ impl Ledgers {
             markets_next: null_or(self.markets_next(), market)?,
             custody: self.custody_value()?,
             keys: self.key_value(),
+            pilot: self.is_mainnet().then(|| self.pilot_value()).transpose()?,
         })
     }
 
@@ -328,6 +449,106 @@ impl Ledgers {
                 ([0; 16], Vec::new(), Vec::new(), UNPLACED),
             );
         }
+        Ok(())
+    }
+
+    fn restore_pilot(&mut self, p: &Value) -> Result<(), String> {
+        if !self.is_mainnet() {
+            return Ok(());
+        }
+        for e in list(get(p, "owner_wallets")) {
+            let (keys, w) = pair(e);
+            let recovery = get(w, "recovery");
+            let events = list(get(w, "events"))
+                .iter()
+                .map(|e| {
+                    let recovery = get(e, "recovery");
+                    Ok(WalletEvent {
+                        kind: wallet_event_of(get(e, "kind"))?,
+                        position: position_of(get(e, "position"))?,
+                        recovery: (*recovery != Value::Null)
+                            .then(|| generation_of(recovery))
+                            .transpose()?,
+                    })
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            self.key_state.wallets.insert(
+                (text_str(&keys[0]).to_owned(), text_str(&keys[1]).to_owned()),
+                InventoryWallet {
+                    state: wallet_state_of(get(w, "state"))?,
+                    active_at: UtcMicros::new(u64_of(get(w, "active_at"))?),
+                    added: UtcMicros::new(u64_of(get(w, "added_time"))?),
+                    recovery: (*recovery != Value::Null)
+                        .then(|| generation_of(recovery))
+                        .transpose()?,
+                    events,
+                },
+            );
+        }
+        for e in list(get(p, "enrolled")) {
+            let (keys, account) = pair(e);
+            let account = account_of(account)?;
+            self.key_state
+                .seats
+                .insert(text_str(&keys[0]).to_owned(), account);
+            self.key_state
+                .enrolled
+                .insert(account, text_str(&keys[0]).to_owned());
+        }
+        for e in list(get(p, "rail_flags")) {
+            let (keys, f) = pair(e);
+            let mut flags = BTreeSet::new();
+            for (name, flag) in [
+                ("paused", RailFlag::Paused),
+                ("closing", RailFlag::Closing),
+                ("funding_stop", RailFlag::FundingStop),
+            ] {
+                if *get(f, name) == Value::Bool(true) {
+                    flags.insert(flag);
+                }
+            }
+            self.key_state
+                .flags
+                .insert(text_str(&keys[0]).to_owned(), flags);
+        }
+        for h in list(get(p, "house_records")) {
+            let [rail, address, _, at] = list(h) else {
+                return Err("house_records: an entry of four".to_owned());
+            };
+            self.houses.insert(
+                (text_str(rail).to_owned(), text_str(address).to_owned()),
+                position_of(at)?,
+            );
+        }
+        for e in list(get(p, "authorizations")) {
+            let (keys, a) = pair(e);
+            let id = u64_of(&keys[0])?;
+            let n = u64_of(&keys[1])?;
+            let w = self
+                .withdrawals
+                .get_mut(&id)
+                .ok_or_else(|| format!("an authorization of withdrawal {id}"))?;
+            w.authorized.insert(
+                n,
+                Authorization {
+                    kind: text_str(get(a, "kind")).to_owned(),
+                    destination: text_str(get(a, "destination")).to_owned(),
+                    amount: number(get(a, "amount")).to_string(),
+                    input: input_of(get(a, "inputs_or_nonce"))?,
+                    fence: u64_of(get(a, "fence"))?,
+                    position: position_of(get(a, "position"))?,
+                },
+            );
+        }
+        let fence = get(p, "highest_fence");
+        self.key_state.highest_fence = (*fence != Value::Null)
+            .then(|| u64_of(fence))
+            .transpose()?
+            .unwrap_or(0);
+        self.key_state.pilot_launch_hash = Some(RecordHash::from_bytes(bytes::<32>(
+            get(p, "launch_hash"),
+            "launch hash",
+        )?));
         Ok(())
     }
 
@@ -409,7 +630,162 @@ impl Ledgers {
         (addresses, Value::Array(houses))
     }
 
+    pub(super) fn owner_wallets_value(&self) -> Built {
+        Ok(pairs(
+            self.key_state
+                .wallets
+                .iter()
+                .map(|((rail, address), w)| {
+                    Ok((
+                        vec![text(rail), text(address)],
+                        map([
+                            ("state", text(wallet_text(w.state))),
+                            ("active_at", int(w.active_at.get())),
+                            ("added_time", int(w.added.get())),
+                            (
+                                "recovery",
+                                w.recovery
+                                    .map_or(Value::Null, |g| hex(&g.get().to_be_bytes())),
+                            ),
+                            (
+                                "events",
+                                Value::Array(
+                                    w.events
+                                        .iter()
+                                        .map(|e| {
+                                            map([
+                                                ("kind", text(wallet_event_text(e.kind))),
+                                                ("position", position(e.position)),
+                                                (
+                                                    "recovery",
+                                                    e.recovery.map_or(Value::Null, |g| {
+                                                        hex(&g.get().to_be_bytes())
+                                                    }),
+                                                ),
+                                            ])
+                                        })
+                                        .collect(),
+                                ),
+                            ),
+                        ]),
+                    ))
+                })
+                .collect::<Result<_, String>>()?,
+        ))
+    }
+
+    pub(super) fn enrolled_value(&self) -> Value {
+        pairs(
+            self.key_state
+                .seats
+                .iter()
+                .map(|(seat, id)| (vec![text(seat)], account(*id)))
+                .collect(),
+        )
+    }
+
+    pub(super) fn rail_flags_value(&self) -> Value {
+        pairs(
+            self.terms
+                .rails()
+                .iter()
+                .map(|r| {
+                    (
+                        vec![text(&r.id)],
+                        map([
+                            ("paused", Value::Bool(self.flagged(&r.id, RailFlag::Paused))),
+                            (
+                                "closing",
+                                Value::Bool(self.flagged(&r.id, RailFlag::Closing)),
+                            ),
+                            (
+                                "funding_stop",
+                                Value::Bool(self.flagged(&r.id, RailFlag::FundingStop)),
+                            ),
+                        ]),
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    pub(super) fn house_records_value(&self) -> Value {
+        Value::Array(
+            self.houses
+                .iter()
+                .map(|((rail, address), at)| {
+                    let of = super::rail_asset(rail).map_or("", asset);
+                    Value::Array(vec![text(rail), text(address), text(of), position(*at)])
+                })
+                .collect(),
+        )
+    }
+
+    pub(super) fn authorizations_value(&self) -> Built {
+        let mut entries = Vec::new();
+        for (id, w) in &self.withdrawals {
+            for (n, a) in &w.authorized {
+                entries.push((
+                    vec![int(*id), int(*n)],
+                    map([
+                        ("kind", text(&a.kind)),
+                        ("destination", text(&a.destination)),
+                        (
+                            "amount",
+                            amount(
+                                a.amount
+                                    .parse::<u128>()
+                                    .map_err(|_e| format!("authorization amount {}", a.amount))?,
+                            )?,
+                        ),
+                        ("inputs_or_nonce", inputs_value(&a.input)),
+                        ("fence", int(a.fence)),
+                        ("position", position(a.position)),
+                        (
+                            "live",
+                            Value::Bool(
+                                !matches!(
+                                    w.state,
+                                    State::Completed | State::Failed | State::Cancelled(_)
+                                ) && super::live_authorization(w, *n),
+                            ),
+                        ),
+                    ]),
+                ));
+            }
+        }
+        Ok(pairs(entries))
+    }
+
+    pub(super) fn highest_fence_value(&self) -> Value {
+        if self.withdrawals.values().any(|w| !w.authorized.is_empty()) {
+            int(self.key_state.highest_fence)
+        } else {
+            Value::Null
+        }
+    }
+
+    pub(super) fn launch_hash_value(&self) -> Built {
+        self.key_state
+            .pilot_launch_hash
+            .map(|h| hex(h.as_bytes()))
+            .ok_or_else(|| "a mainnet state has no launch hash".to_owned())
+    }
+
+    fn pilot_value(&self) -> Built {
+        Ok(map([
+            ("owner_wallets", self.owner_wallets_value()?),
+            ("enrolled", self.enrolled_value()),
+            ("rail_flags", self.rail_flags_value()),
+            ("house_records", self.house_records_value()),
+            ("authorizations", self.authorizations_value()?),
+            ("highest_fence", self.highest_fence_value()),
+            ("launch_hash", self.launch_hash_value()?),
+        ]))
+    }
+
     pub(super) fn dispositions_value(&self) -> Built {
+        let mainnet = self.is_mainnet();
         Ok(pairs(
             self.dispositions
                 .iter()
@@ -423,18 +799,38 @@ impl Ledgers {
                         Kind::Foreign => ("foreign", Value::Null, Value::Null),
                         Kind::Quarantined(_, a) => ("quarantined", Value::Null, text(asset(a))),
                     };
-                    Ok((
-                        vec![identity(i)?],
-                        map([
-                            ("occurrence", int(d.occurrence)),
-                            ("kind", text(kind)),
-                            ("account", holder),
-                            ("asset", of),
-                            ("block", block(d.block)),
-                            ("live", Value::Bool(d.live)),
-                            ("credited_to", d.credited_to.map_or(Value::Null, account)),
-                        ]),
-                    ))
+                    let mut fields = vec![
+                        ("occurrence", int(d.occurrence)),
+                        ("kind", text(kind)),
+                        ("account", holder),
+                        ("asset", of),
+                        ("block", block(d.block)),
+                        ("live", Value::Bool(d.live)),
+                        ("credited_to", d.credited_to.map_or(Value::Null, account)),
+                    ];
+                    if mainnet {
+                        let reason = match d.kind {
+                            Kind::Suspense(r, _) => text(suspense_text(r)),
+                            Kind::Quarantined(r, _) => text(quarantine_text(r)),
+                            _ => Value::Null,
+                        };
+                        let origin = d.origin.as_ref().map_or(Value::Null, |origin| {
+                            Value::Array(
+                                origin
+                                    .iter()
+                                    .map(|a| a.as_deref().map_or(Value::Null, text))
+                                    .collect(),
+                            )
+                        });
+                        fields.push(("rail", text(&d.rail)));
+                        fields.push(("reason", reason));
+                        fields.push(("origin", origin));
+                        fields.push((
+                            "inventory_origin",
+                            d.inventory_origin.map_or(Value::Null, Value::Bool),
+                        ));
+                    }
+                    Ok((vec![identity(i)?], map(fields)))
                 })
                 .collect::<Result<_, String>>()?,
         ))
@@ -451,7 +847,7 @@ impl Ledgers {
                 .iter()
                 .map(|(id, w)| {
                     let client = client_of.get(id).copied().unwrap_or(0);
-                    Ok((vec![int(*id)], withdrawal(w, client)?))
+                    Ok((vec![int(*id)], withdrawal(w, client, self.is_mainnet())?))
                 })
                 .collect::<Result<_, String>>()?,
         );
@@ -607,6 +1003,50 @@ fn position_of(v: &Value) -> Result<Position, String> {
     ))
 }
 
+fn generation_of(v: &Value) -> Result<Generation, String> {
+    Ok(Generation::new(u128::from_be_bytes(bytes::<16>(
+        v,
+        "generation",
+    )?)))
+}
+
+fn input_of(v: &Value) -> Result<InputsOrNonce, String> {
+    if let Value::Int(_) = v {
+        return Ok(InputsOrNonce::Nonce(u64_of(v)?));
+    }
+    Ok(InputsOrNonce::Outpoints(
+        list(v)
+            .iter()
+            .map(|o| {
+                Ok(Outpoint {
+                    txid: text_str(get(o, "txid")).to_owned(),
+                    vout: u32::try_from(number(get(o, "vout")))
+                        .map_err(|_e| "a vout past 2^32".to_owned())?,
+                })
+            })
+            .collect::<Result<_, String>>()?,
+    ))
+}
+
+fn wallet_state_of(v: &Value) -> Result<WalletStatus, String> {
+    match text_str(v) {
+        "pending" => Ok(WalletStatus::Pending),
+        "active" => Ok(WalletStatus::Active),
+        "suspended" => Ok(WalletStatus::Suspended),
+        "removed" => Ok(WalletStatus::Removed),
+        other => Err(format!("a wallet state {other}")),
+    }
+}
+
+fn wallet_event_of(v: &Value) -> Result<WalletEventKind, String> {
+    match text_str(v) {
+        "added" => Ok(WalletEventKind::Added),
+        "removed" => Ok(WalletEventKind::Removed),
+        "confirmed" => Ok(WalletEventKind::Confirmed),
+        other => Err(format!("a wallet event {other}")),
+    }
+}
+
 fn identity_from(v: &Value) -> Result<Identity, String> {
     let m = encoding4::identity_of(v)?;
     let txid = bytes::<32>(
@@ -719,7 +1159,43 @@ fn outcomes_of(v: &Value) -> Result<Vec<Outcome>, String> {
         .collect()
 }
 
-fn withdrawal_of(v: &Value) -> Result<Withdrawal, String> {
+fn attempt_of(
+    a: &Value,
+    broadcasts: &[(u64, BroadcastResult, Option<String>)],
+    n: u64,
+) -> Result<Attempt, String> {
+    let expiry = get(a, "expiry");
+    let change = get(a, "change");
+    Ok(Attempt {
+        kind: attempt_kind(get(a, "kind"))?,
+        tx: hex_bytes(get(a, "tx"))?,
+        txid: bytes::<32>(get(a, "txid"), "txid")?,
+        network_fee: unsigned(get(a, "network_fee"))?,
+        change: (*change != Value::Null)
+            .then(|| u64_of(change))
+            .transpose()?,
+        expiry: (*expiry != Value::Null)
+            .then(|| u64_of(expiry).map(UtcMicros::new))
+            .transpose()?,
+        prepared: UNPLACED,
+        sent: (*get(a, "sent") == Value::Bool(true)).then_some(UNPLACED),
+        broadcasts: broadcasts
+            .iter()
+            .filter(|(at, ..)| *at == n)
+            .map(|(_, r, reason)| (*r, reason.clone()))
+            .collect(),
+    })
+}
+
+fn before_of(v: &Value) -> Result<State, String> {
+    match text_str(v) {
+        "sending" => Ok(State::Sending),
+        "in_flight" => Ok(State::InFlight),
+        other => Err(format!("a resolution's before state {other}")),
+    }
+}
+
+fn withdrawal_of(v: &Value, mainnet: bool) -> Result<Withdrawal, String> {
     let rail = text_str(get(v, "rail")).to_owned();
     let broadcasts: Vec<(u64, BroadcastResult, Option<String>)> = list(get(v, "broadcasts"))
         .iter()
@@ -733,33 +1209,49 @@ fn withdrawal_of(v: &Value) -> Result<Withdrawal, String> {
         })
         .collect::<Result<_, String>>()?;
     let mut attempts = BTreeMap::new();
-    for (n, a) in (1_u64..).zip(list(get(v, "attempts"))) {
-        let expiry = get(a, "expiry");
-        let change = get(a, "change");
-        attempts.insert(
-            n,
-            Attempt {
-                kind: attempt_kind(get(a, "kind"))?,
-                tx: hex_bytes(get(a, "tx"))?,
-                txid: bytes::<32>(get(a, "txid"), "txid")?,
-                network_fee: unsigned(get(a, "network_fee"))?,
-                change: (*change != Value::Null)
-                    .then(|| u64_of(change))
-                    .transpose()?,
-                expiry: (*expiry != Value::Null)
-                    .then(|| u64_of(expiry).map(UtcMicros::new))
-                    .transpose()?,
-                prepared: UNPLACED,
-                sent: (*get(a, "sent") == Value::Bool(true)).then_some(UNPLACED),
-                broadcasts: broadcasts
-                    .iter()
-                    .filter(|(at, ..)| *at == n)
-                    .map(|(_, r, reason)| (*r, reason.clone()))
-                    .collect(),
-            },
-        );
+    if mainnet {
+        for e in list(get(v, "attempts")) {
+            let (keys, a) = pair(e);
+            let n = u64_of(&keys[0])?;
+            attempts.insert(n, attempt_of(a, &broadcasts, n)?);
+        }
+    } else {
+        for (n, a) in (1_u64..).zip(list(get(v, "attempts"))) {
+            attempts.insert(n, attempt_of(a, &broadcasts, n)?);
+        }
     }
-    let failures = list(get(v, "failures"))
+    let failures = failures_of(v)?;
+    let (resolutions, touched) = if mainnet {
+        resolutions_of(v)?
+    } else {
+        (Vec::new(), 0)
+    };
+    let amount = unsigned(get(v, "amount"))?;
+    Ok(Withdrawal {
+        account: account_of(get(v, "account"))?,
+        client_id: u64_of(get(v, "client_id"))?,
+        asset: super::rail_asset(&rail).ok_or("a withdrawal of no asset")?,
+        rail,
+        to: text_str(get(v, "to")).to_owned(),
+        amount,
+        held: amount
+            .checked_add(unsigned(get(v, "fee"))?)
+            .ok_or("a hold past 2^128")?,
+        state: state_of(get(v, "state"))?,
+        attempts,
+        authorized: BTreeMap::new(),
+        broadcasts,
+        completions: outcomes_of(get(v, "completions"))?,
+        paid_twice: outcomes_of(get(v, "paid_twice"))?,
+        failures,
+        reopenings: BTreeMap::new(),
+        resolutions,
+        touched,
+    })
+}
+
+fn failures_of(v: &Value) -> Result<Vec<Failure>, String> {
+    list(get(v, "failures"))
         .iter()
         .map(|f| {
             Ok(Failure {
@@ -786,24 +1278,41 @@ fn withdrawal_of(v: &Value) -> Result<Withdrawal, String> {
                 ended: live_end(f),
             })
         })
-        .collect::<Result<_, String>>()?;
-    let amount = unsigned(get(v, "amount"))?;
-    Ok(Withdrawal {
-        account: account_of(get(v, "account"))?,
-        asset: super::rail_asset(&rail).ok_or("a withdrawal of no asset")?,
-        rail,
-        to: text_str(get(v, "to")).to_owned(),
-        amount,
-        held: amount
-            .checked_add(unsigned(get(v, "fee"))?)
-            .ok_or("a hold past 2^128")?,
-        state: state_of(get(v, "state"))?,
-        attempts,
-        broadcasts,
-        completions: outcomes_of(get(v, "completions"))?,
-        paid_twice: outcomes_of(get(v, "paid_twice"))?,
-        failures,
-    })
+        .collect()
+}
+
+fn resolutions_of(v: &Value) -> Result<(Vec<Resolution>, u64), String> {
+    let mut parsed = list(get(v, "resolutions"))
+        .iter()
+        .map(|r| {
+            let ended = get(r, "ended_at");
+            Ok((
+                Resolution {
+                    attempt: u64_of(get(r, "attempt"))?,
+                    occurrence: u64_of(get(r, "occurrence"))?,
+                    paid: text_str(get(r, "outcome")) == "paid",
+                    network_fee: unsigned(get(r, "network_fee"))?,
+                    before: before_of(get(r, "before"))?,
+                    touched: 0,
+                    block: block_of(get(r, "block"))?,
+                    position: position_of(get(r, "started_at"))?,
+                    ended: (*ended != Value::Null)
+                        .then(|| position_of(ended))
+                        .transpose()?,
+                },
+                *get(r, "untouched") == Value::Bool(true),
+            ))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let touched = u64::from(parsed.iter().any(|(r, _)| r.ended.is_none()));
+    for (r, untouched) in &mut parsed {
+        r.touched = match (r.ended, *untouched) {
+            (None, true) => touched,
+            (None, false) => touched.saturating_sub(1),
+            (Some(_), _) => 0,
+        };
+    }
+    Ok((parsed.into_iter().map(|(r, _)| r).collect(), touched))
 }
 
 fn hex_bytes(v: &Value) -> Result<Vec<u8>, String> {
@@ -818,18 +1327,68 @@ fn hex_bytes(v: &Value) -> Result<Vec<u8>, String> {
         .collect()
 }
 
-fn disposition_of(v: &Value) -> Result<Disposition, String> {
+fn suspense_of(v: &Value) -> Result<SuspenseReason, String> {
+    match text_str(v) {
+        "below_minimum" => Ok(SuspenseReason::BelowMinimum),
+        "unassigned_address" => Ok(SuspenseReason::UnassignedAddress),
+        "wrong_asset" => Ok(SuspenseReason::WrongAsset),
+        "over_limit" => Ok(SuspenseReason::OverLimit),
+        "unknown_origin" => Ok(SuspenseReason::UnknownOrigin),
+        "rail_stopped" => Ok(SuspenseReason::RailStopped),
+        other => Err(format!("a suspense reason {other}")),
+    }
+}
+
+fn quarantine_of(v: &Value) -> Result<QuarantineReason, String> {
+    match text_str(v) {
+        "over_ceiling" => Ok(QuarantineReason::OverCeiling),
+        "over_flow" => Ok(QuarantineReason::OverFlow),
+        other => Err(format!("a quarantine reason {other}")),
+    }
+}
+
+fn disposition_of(v: &Value, mainnet: bool) -> Result<Disposition, String> {
     let asset = || asset_of(get(v, "asset"));
     let kind = match text_str(get(v, "kind")) {
         "credited" => Kind::Credited(account_of(get(v, "account"))?, asset()?),
-        "suspense" => Kind::Suspense(SuspenseReason::UnassignedAddress, asset()?),
+        "suspense" => Kind::Suspense(
+            if mainnet {
+                suspense_of(get(v, "reason"))?
+            } else {
+                SuspenseReason::UnassignedAddress
+            },
+            asset()?,
+        ),
         "house" => Kind::House(asset()?),
-        "quarantined" => Kind::Quarantined(QuarantineReason::OverCeiling, asset()?),
+        "quarantined" => Kind::Quarantined(
+            if mainnet {
+                quarantine_of(get(v, "reason"))?
+            } else {
+                QuarantineReason::OverCeiling
+            },
+            asset()?,
+        ),
         _ => Kind::Foreign,
     };
     let credited_to = get(v, "credited_to");
+    let (rail, origin, inventory_origin) = if mainnet {
+        let origin = get(v, "origin");
+        let inventory = get(v, "inventory_origin");
+        (
+            text_str(get(v, "rail")).to_owned(),
+            (*origin != Value::Null).then(|| {
+                list(origin)
+                    .iter()
+                    .map(|a| (*a != Value::Null).then(|| text_str(a).to_owned()))
+                    .collect()
+            }),
+            (*inventory != Value::Null).then(|| *inventory == Value::Bool(true)),
+        )
+    } else {
+        (String::new(), None, None)
+    };
     Ok(Disposition {
-        rail: String::new(),
+        rail,
         kind,
         occurrence: u64_of(get(v, "occurrence"))?,
         block: block_of(get(v, "block"))?,
@@ -838,6 +1397,8 @@ fn disposition_of(v: &Value) -> Result<Disposition, String> {
         credited_to: (*credited_to != Value::Null)
             .then(|| account_of(credited_to))
             .transpose()?,
+        origin,
+        inventory_origin,
     })
 }
 
@@ -899,6 +1460,7 @@ impl Ledgers {
         let terms = Custody::new(rails, operators)
             .and_then(|t| t.with_limits(limits))
             .map_err(|e| e.to_string())?;
+        let mainnet = super::pilot_rails(&terms);
         let mut ledgers = Self::start(terms, engine).map_err(|e| e.to_string())?;
         ledgers.limits = limits;
         ledgers.markets = markets;
@@ -937,8 +1499,9 @@ impl Ledgers {
                 ))
             })
             .collect::<Result<_, String>>()?;
-        ledgers.restore_keys(c)?;
+        ledgers.restore_keys(c, mainnet)?;
         ledgers.restore_key_map(get(v, "keys"))?;
+        ledgers.restore_pilot(get(v, "pilot"))?;
         ledgers.baseline = amount_map(get(c, "baseline"))?;
         ledgers.adjusted = signed_map(get(c, "adjusted"))?;
         ledgers.flow = amount_map(get(c, "flow"))?
@@ -952,7 +1515,7 @@ impl Ledgers {
 
     /// The custody keys an encoding-4 object holds: addresses, dispositions, withdrawals, client
     /// ids, cursors, nonces and reconciliations, every position [`UNPLACED`].
-    fn restore_keys(&mut self, c: &Value) -> Result<(), String> {
+    fn restore_keys(&mut self, c: &Value, mainnet: bool) -> Result<(), String> {
         let ledgers = self;
         for e in list(get(c, "addresses")) {
             let (keys, address) = pair(e);
@@ -972,14 +1535,14 @@ impl Ledgers {
         for e in list(get(c, "dispositions")) {
             let (keys, d) = pair(e);
             let identity = identity_from(&keys[0])?;
-            let disposition = disposition_of(d)?;
+            let disposition = disposition_of(d, mainnet)?;
             ledgers.dispositions.insert(identity, disposition);
         }
         for e in list(get(c, "withdrawals")) {
             let (keys, w) = pair(e);
             ledgers
                 .withdrawals
-                .insert(u64_of(&keys[0])?, withdrawal_of(w)?);
+                .insert(u64_of(&keys[0])?, withdrawal_of(w, mainnet)?);
         }
         for e in list(get(c, "client_ids")) {
             let (keys, id) = pair(e);
@@ -1064,6 +1627,13 @@ impl Ledgers {
             }
             for f in w.failures.iter().filter(|f| f.ended.is_none()) {
                 add(&mut outflow, coin, signed(f.network_fee)?)?;
+            }
+            for r in w
+                .resolutions
+                .iter()
+                .filter(|r| !r.paid && r.ended.is_none())
+            {
+                add(&mut outflow, coin, signed(r.network_fee)?)?;
             }
         }
         self.users = users;

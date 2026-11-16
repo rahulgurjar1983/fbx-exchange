@@ -5,7 +5,7 @@ use std::time::Duration;
 use fbx_budget::{Op, Threshold};
 use fbx_core::engine::{Answer, Engine, Place};
 use fbx_core::{AccountId, Lots, OrderId, Price};
-use fbx_io::{Archiver, JournalDb, Published, SegmentStore, Stopped};
+use fbx_io::{Archiver, JournalDb, Published, SegmentDefinitions, SegmentStore, Stopped};
 use fbx_journal::{
     Asset, Block, Body, BroadcastResult, Chain, Checkpoint, Custody, CustodyEvent, Feed,
     Generation, Identity, MAX_JSON_INT, MarketLimits, OperatorKey, Position, ProofAttempt,
@@ -15,8 +15,8 @@ use fbx_journal::{
 use crate::book::{Book, Confirmed, Final, Resume, Settled, Tx};
 use crate::error::WriterError;
 use crate::ledgers::{
-    ChainReading, Cut, KeyView, Landing, Ledgers, Watch, WithdrawalState, WithdrawalView,
-    rail_asset,
+    ChainReading, Cut, DepositView, KeyView, Landing, Ledgers, Watch, WithdrawalState,
+    WithdrawalView, rail_asset,
 };
 use crate::replay::{Lease, replay};
 use crate::snapshot;
@@ -372,6 +372,7 @@ impl Writer {
                 let mut book = Book::new();
                 if let Some(terms) = custody.clone() {
                     book.start_custody(terms, true, launch.position)?;
+                    book.set_pilot_launch_hash(launch.hash()?);
                 }
                 check(&mut db, Threshold::Unit).await?;
                 db.append(&[launch.clone(), listed]).await?;
@@ -704,6 +705,9 @@ impl Writer {
             self.stopped = false;
             return Err(stale());
         }
+        if let Some(last) = tx.records.last() {
+            self.book.note_record_time(last.time);
+        }
         self.chain = tx.chain;
         check(&mut self.db, Threshold::Unit).await?;
         let tail = self.chain.head().position.seq();
@@ -719,6 +723,30 @@ impl Writer {
         self.pending = None;
         self.stopped = false;
         Ok(())
+    }
+
+    /// Time elapsed since this writer acquired its lease.
+    #[must_use]
+    pub fn lease_acquired_elapsed(&self) -> std::time::Duration {
+        self.db.acquired_elapsed()
+    }
+
+    /// Reads, grants, or renews the persisted custody lease under this writer's lease.
+    ///
+    /// # Errors
+    ///
+    /// A database failure stops the writer.
+    pub async fn custody_lease(
+        &mut self,
+        holder: Option<u128>,
+        grant: bool,
+    ) -> Result<(i64, Option<u128>), WriterError> {
+        self.running()?;
+        self.check_at(Threshold::Commit).await?;
+        self.stopped = true;
+        let row = self.db.custody_lease(holder, grant).await?;
+        self.stopped = false;
+        Ok(row)
     }
 
     /// Extends the lease.
@@ -741,6 +769,26 @@ impl Writer {
     /// Fails on a database error.
     pub async fn records(&self) -> Result<Vec<Record>, WriterError> {
         Ok(self.db.records(1).await?)
+    }
+
+    /// One bounded page of the active chain's segment definitions (spec 1n section 3): the
+    /// database statement fixes the active generation and the head, and the page rises from
+    /// `after`, whose segment ends the walk has already read.
+    ///
+    /// # Errors
+    ///
+    /// As [`JournalDb::segment_definitions`].
+    pub async fn segment_definitions(
+        &mut self,
+        generation: Option<Generation>,
+        after: u64,
+        through: Option<u64>,
+        limit: i64,
+    ) -> Result<SegmentDefinitions, WriterError> {
+        Ok(self
+            .db
+            .segment_definitions(generation, after, through, limit)
+            .await?)
     }
 
     /// The outcomes made public by their segment's confirmation, after `after` (a confirmation's
@@ -1046,6 +1094,12 @@ impl Writer {
         self.chain.head().position
     }
 
+    /// The bucket this writer archives to.
+    #[must_use]
+    pub fn bucket(&self) -> &str {
+        self.store.bucket()
+    }
+
     /// The last record the bucket has acknowledged, as of the last archive step.
     #[must_use]
     pub const fn acknowledged(&self) -> Option<Checkpoint> {
@@ -1120,6 +1174,15 @@ impl Writer {
             .or_default()
             .insert(account);
         Ok(AddressAsk::Queued)
+    }
+
+    /// The immutable custody rails for the current journal.
+    #[must_use]
+    pub fn custody_rails(&self) -> Vec<fbx_journal::Rail> {
+        self.book
+            .ledgers
+            .as_ref()
+            .map_or_else(Vec::new, |l| l.terms().rails().to_vec())
     }
 
     /// The accounts waiting for a deposit address on the rail, by id.
@@ -1226,15 +1289,20 @@ impl Writer {
 
     /// Writes `withdrawal_requested` and the account's balance with the hold (record format
     /// 2, section 4; spec 3's `POST /v1/withdrawals`). The withdrawal's id is the returned
-    /// position's sequence number; a repeated `client_id` answers the first record and writes
-    /// nothing.
+    /// position's sequence number; a `client_id` the account used before with the same `rail`,
+    /// `to` and `amount` answers the first record and writes nothing, whatever the state is now
+    /// (spec 1o section 2, "Request").
     ///
     /// # Errors
     ///
-    /// Refused, writing nothing, for a rail that is not the journal's or carries a gas asset, a
-    /// `client_id` past 2^53 - 1, a frozen account, an amount below the rail's minimum or above
-    /// the account's `available`, or one that would take the account's sum for the UTC day past
-    /// the asset's `day` in force; any other failure stops the writer.
+    /// Refused, writing nothing, in this order, with the [`crate::Reason`] named: a `client_id` the
+    /// account used with other terms (`ClientId`); withdrawals of the asset paused (`Paused`); a
+    /// `client_id` past 2^53 - 1, a rail that is not the journal's or carries a gas asset; a
+    /// frozen account (`Frozen`); an amount below the rail's minimum; one above the account's
+    /// `available`, or an account that holds nothing yet (`Insufficient`); one that would pass
+    /// the asset's gross-flow bound (`Limit`); a UTC day before the asset's newest request's
+    /// (`Clock`); or a sum for the UTC day past the account's `day` in force, else the
+    /// exchange's (`Limit`). Any other failure stops the writer.
     pub async fn request_withdrawal(
         &mut self,
         account: AccountId,
@@ -1245,7 +1313,7 @@ impl Writer {
         now: UtcMicros,
     ) -> Result<Position, WriterError> {
         self.custody_call(now, |book, tx| {
-            book.request_withdrawal(tx, account, rail, &to, amount, client_id)
+            book.ask_withdrawal(tx, account, rail, &to, amount, client_id)
         })
         .await
     }
@@ -1256,8 +1324,9 @@ impl Writer {
     ///
     /// # Errors
     ///
-    /// Refused, writing nothing, for an id that is not a withdrawal of the account or one no
-    /// longer `requested`; any other failure stops the writer.
+    /// Refused, writing nothing, for an id that is not a withdrawal of the account, another
+    /// account's included ([`crate::Reason::NoWithdrawal`]), or one no longer `requested`
+    /// ([`crate::Reason::NotRequested`]); any other failure stops the writer.
     pub async fn cancel_withdrawal(
         &mut self,
         account: AccountId,
@@ -1285,7 +1354,8 @@ impl Writer {
     }
 
     /// Writes `withdrawal_broadcast`: what one broadcast of a prepared attempt returned (record
-    /// format 2, section 5, `broadcast`). Every broadcast is its own record.
+    /// format 2, section 5, `broadcast`). On mainnet a repeat of the newest result answers the
+    /// first record and writes nothing; on the test rails every broadcast is its own record.
     ///
     /// # Errors
     ///
@@ -1403,6 +1473,49 @@ impl Writer {
             .await
     }
 
+    /// The live completion's occurrence of `attempt`, if the withdrawal has one.
+    ///
+    /// # Errors
+    ///
+    /// Refused when no withdrawal has that id.
+    pub fn completion_occurrence(&self, id: u64, attempt: u64) -> Result<Option<u64>, WriterError> {
+        self.book.ledgers.as_ref().map_or(Ok(None), |ledgers| {
+            ledgers.completion_occurrence(id, attempt)
+        })
+    }
+
+    /// The live paid-twice record's occurrence of `attempt`, if the withdrawal has one.
+    ///
+    /// # Errors
+    ///
+    /// Refused when no withdrawal has that id.
+    pub fn paid_twice_occurrence(&self, id: u64, attempt: u64) -> Result<Option<u64>, WriterError> {
+        self.book.ledgers.as_ref().map_or(Ok(None), |ledgers| {
+            ledgers.paid_twice_occurrence(id, attempt)
+        })
+    }
+
+    /// The live failure's occurrence of the withdrawal, if it has one.
+    ///
+    /// # Errors
+    ///
+    /// Refused when no withdrawal has that id.
+    pub fn failure_occurrence(&self, id: u64) -> Result<Option<u64>, WriterError> {
+        self.book
+            .ledgers
+            .as_ref()
+            .map_or(Ok(None), |ledgers| ledgers.failure_occurrence(id))
+    }
+
+    /// How many records the journaled reopening of (attempt, occurrence) wrote, if any.
+    #[must_use]
+    pub fn reopened_records(&self, id: u64, attempt: u64, occurrence: u64) -> Option<u64> {
+        self.book
+            .ledgers
+            .as_ref()
+            .and_then(|ledgers| ledgers.reopened_records(id, attempt, occurrence))
+    }
+
     /// Every journaled key and its current scopes, in key id order.
     #[must_use]
     pub fn keys(&self) -> Vec<KeyView> {
@@ -1429,6 +1542,75 @@ impl Writer {
         })
     }
 
+    /// Every withdrawal of the account in any state, highest id first, each with its rail, its
+    /// `client_id` and its attempts (spec 1o section 2, "Withdrawals").
+    #[must_use]
+    pub fn account_withdrawals(&self, account: AccountId) -> Vec<WithdrawalView> {
+        self.book
+            .ledgers
+            .as_ref()
+            .map_or_else(Vec::new, |l| l.account_views(account))
+    }
+
+    /// The account's deposit list (spec 1o section 2, "Deposits"): the latest occurrence of
+    /// every transfer credited to it, held in suspense at an address bound to it, or credited
+    /// out of suspense to it, removed ones included; by block height, highest first, then by
+    /// the identity's canonical JSON. The house's, foreign and quarantined transfers are never
+    /// listed.
+    #[must_use]
+    pub fn deposits(&self, account: AccountId) -> Vec<DepositView> {
+        self.book
+            .ledgers
+            .as_ref()
+            .map_or_else(Vec::new, |l| l.deposits(account))
+    }
+
+    /// The address bound to the account on the rail and its `deposit_address` record's position
+    /// on the active chain, if one is bound (spec 1o section 2, "Deposit address").
+    #[must_use]
+    pub fn deposit_address(&self, account: AccountId, rail: &str) -> Option<(String, Position)> {
+        self.book
+            .ledgers
+            .as_ref()
+            .and_then(|l| l.bound(account, rail).cloned())
+    }
+
+    /// The account the address is bound to on the network, if a user's (record format 2,
+    /// section 4, "Keys").
+    #[must_use]
+    pub fn address_account(&self, network: &str, address: &str) -> Option<AccountId> {
+        self.book
+            .ledgers
+            .as_ref()
+            .and_then(|l| l.address_account(network, address))
+    }
+
+    /// Whether the transfer's latest journaled disposition is live.
+    #[must_use]
+    pub fn live_disposition(&self, identity: &Identity) -> bool {
+        self.book
+            .ledgers
+            .as_ref()
+            .is_some_and(|l| l.live_disposition(identity))
+    }
+
+    /// What the account holds for its withdrawals in the asset (record format 2, section 3,
+    /// "Holds").
+    #[must_use]
+    pub fn held(&self, account: AccountId, asset: Asset) -> u128 {
+        self.book
+            .ledgers
+            .as_ref()
+            .map_or(0, |l| l.held(account, asset))
+    }
+
+    /// Whether withdrawals and credits of the asset are paused: its latest reconciliation
+    /// showed a shortage (record format 2, section 4, "Pause and page").
+    #[must_use]
+    pub fn paused(&self, asset: Asset) -> bool {
+        self.book.ledgers.as_ref().is_some_and(|l| l.paused(asset))
+    }
+
     /// Everything the custody service watches on the rail (record format 2, section 5, `watch`):
     /// the latest disposition of every transfer on it and every withdrawal on it, each with its
     /// liveness, its attempts, outcomes and failures. Nothing is left out for its height or age.
@@ -1441,6 +1623,24 @@ impl Writer {
             },
             |l| l.watch(rail),
         )
+    }
+
+    /// Every feed's newest cursor on the rail (record format 2, section 5, `cursors`).
+    #[must_use]
+    pub fn cursors(&self, rail: &str) -> Vec<(Feed, Block)> {
+        self.book
+            .ledgers
+            .as_ref()
+            .map_or_else(Vec::new, |ledgers| ledgers.cursors(rail))
+    }
+
+    /// The difference the asset's latest reconciliation recorded, if it named `cut`.
+    #[must_use]
+    pub fn reconciliation_difference(&self, asset: Asset, cut: Position) -> Option<i128> {
+        self.book
+            .ledgers
+            .as_ref()
+            .and_then(|ledgers| ledgers.reconciliation_difference(asset, cut))
     }
 
     /// Writes `withdrawal_failed`: every attempt is dead, the hold returns and the fee coin's
@@ -1549,6 +1749,26 @@ impl Writer {
     ) -> Result<Position, WriterError> {
         self.custody_call(now, |book, tx| book.reconcile(tx, asset, cut, reading))
             .await
+    }
+
+    /// Writes a signed enrollment, inventory wallet, or mainnet house address record.
+    ///
+    /// # Errors
+    ///
+    /// Refuses invalid signatures, reused nonces, conflicts and invalid state transitions.
+    pub async fn pilot_inventory(
+        &mut self,
+        event: CustodyEvent,
+        now: UtcMicros,
+    ) -> Result<Position, WriterError> {
+        self.custody_call(now, |book, tx| book.pilot_inventory(tx, event))
+            .await
+    }
+
+    /// Whether an owner wallet is active at the given record time.
+    #[must_use]
+    pub fn owner_wallet_active(&self, rail: &str, address: &str, now: UtcMicros) -> bool {
+        self.book.owner_wallet_active(rail, address, now)
     }
 
     /// Creates a production key, or returns the first creation for the operation.
@@ -1703,6 +1923,9 @@ impl Writer {
         }
         check(&mut self.db, Threshold::Commit).await?;
         self.db.append(&tx.records).await?;
+        if let Some(last) = tx.records.last() {
+            self.book.note_record_time(last.time);
+        }
         self.chain = tx.chain;
         Ok(())
     }

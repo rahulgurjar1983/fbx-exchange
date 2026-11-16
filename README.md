@@ -367,6 +367,7 @@ graph LR
   c0 --> c3
   c0 --> c4
   c0 --> c5
+  c0 -.->|tests| c0
   c0 -.->|tests| c3
   c0 -.->|tests| c6
   c3 --> c1
@@ -490,5 +491,12 @@ how many tests passed.
 | Sign-in flows against Kratos | `python3 -I check/kratos_flows.py` | every line `PASS` |
 | The web page in a browser | `python3 -I check/page_e2e.py && python3 -I check/page_e2e/waits_selftest.py` | every line `PASS` |
 | Request signing and host keys | `python3 -I check/fbx_request_selftest.py && check/host_key_selftest.sh` | two `PASS` lines |
+| The key page on the try host | `python3 -I check/try_page_selftest.py && python3 -I check/try_page_sync_selftest.py && python3 -I check/try_page.py` | every line `PASS` |
 | The try host | `python3 -I check/try_host_selftest.py`, `deploy/aws/tf.sh plan -detailed-exitcode`, `deploy/aws/play.sh <commit>` twice, then `python3 -I check/try_host.py cert.fbatchex.com <commit>` | `PASS`; plan exit 0; the second play `changed=0`; every line `PASS` |
 | The pilot's AWS records deployment, offline | `check/pilot_deploy.sh`; the AWS proofs are in `docs/pilot-runbook.md` | every line `PASS` |
+
+Internal listener client keys are configured with `FBX_CUSTODY_LEAF_KEYS`,
+`FBX_OPERATOR_LEAF_KEYS`, and `FBX_VERIFIER_LEAF_KEYS`. Each setting is a
+nonempty comma-separated list of 64-digit hexadecimal SHA-256 digests of the
+DER-encoded SubjectPublicKeyInfo of an authorized client leaf certificate.
+Replace the setting and restart the service to rotate keys.

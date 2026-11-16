@@ -93,7 +93,8 @@ pub async fn install(admin: &mut Client, role: &str, password: &str) -> Result<(
                     format('GRANT SELECT ON public.journal, public.segment TO %I', $1::text),
                     format('GRANT EXECUTE ON FUNCTION public.fbx_acquire(text, bigint), \
                             public.fbx_renew(bigint, bigint), public.fbx_append(bigint, text[]), \
-                            public.fbx_define_segment(bigint, bigint, bigint) TO %I', $1::text)",
+                            public.fbx_define_segment(bigint, bigint, bigint), \
+                            public.fbx_custody_lease(bigint, uuid, boolean) TO %I', $1::text)",
             &[
                 &role,
                 &password,
@@ -122,6 +123,7 @@ pub struct JournalDb {
     epoch: i64,
     ttl_ms: i64,
     renewed: Instant,
+    acquired: Instant,
     trace: Option<Trace>,
     segment_body_max: usize,
 }
@@ -167,12 +169,14 @@ impl JournalDb {
             row = acquire => row.map_err(IoError::from_database)?.get(0),
             failed = end_blockers => return Err(failed),
         };
+        let acquired = Instant::now();
         client.batch_execute("RESET transaction_timeout").await?;
         Ok(Self {
             client,
             epoch,
             ttl_ms,
             renewed: asked,
+            acquired,
             trace: None,
             segment_body_max: Self::default_segment_body_max(),
         })
@@ -211,6 +215,12 @@ impl JournalDb {
     pub fn traced(mut self, trace: Trace) -> Self {
         self.trace = Some(trace);
         self
+    }
+
+    /// Time elapsed since this writer acquired its lease.
+    #[must_use]
+    pub fn acquired_elapsed(&self) -> Duration {
+        self.acquired.elapsed()
     }
 
     /// When the lease was last extended: the moment just before the statement that extended it
@@ -277,6 +287,41 @@ impl JournalDb {
     /// Fails with [`IoError::is_fenced`] if the lease has expired or been taken over.
     pub async fn renew(&mut self) -> Result<(), IoError> {
         self.check(Duration::ZERO).await.map(|_| ())
+    }
+
+    /// Reads, grants, or renews the persistent custody lease under the writer lease.
+    /// A grant advances the token; a renewal requires the persisted holder. Passing no holder
+    /// reads the row, and cannot be combined with a grant.
+    ///
+    /// # Errors
+    ///
+    /// Fails if fenced, the operation is invalid, the token overflows, or the database fails.
+    pub async fn custody_lease(
+        &mut self,
+        holder: Option<u128>,
+        grant: bool,
+    ) -> Result<(i64, Option<u128>), IoError> {
+        self.statement();
+        let holder = holder.map(|id| format!("{id:032x}"));
+        bounded(async {
+            let row = self
+                .client
+                .query_one(
+                    "SELECT token, holder FROM public.fbx_custody_lease($1, $2::text::uuid, $3)",
+                    &[&self.epoch, &holder, &grant],
+                )
+                .await
+                .map_err(IoError::from_database)?;
+            let value: Option<String> = row.get(1);
+            let parsed = value
+                .map(|s| {
+                    u128::from_str_radix(&s, 16)
+                        .map_err(|_e| IoError::invalid("invalid custody holder"))
+                })
+                .transpose()?;
+            Ok((row.get(0), parsed))
+        })
+        .await
     }
 
     /// Writes records at the end of the journal in one transaction, under the lease.
@@ -1120,16 +1165,14 @@ fn segment_fits(size: usize, limit: usize) -> bool {
 
 #[cfg(test)]
 mod segment_bound_tests {
+    use super::segment_fits;
+
     #[test]
     fn segment_size_bound_accepts_under_and_rejects_over() {
         let limit = fbx_budget::SEGMENT_BODY_MAX;
-        assert!(super::segment_fits(
-            limit.checked_sub(1).expect("size"),
-            limit
-        ));
-        assert!(!super::segment_fits(
-            limit.checked_add(1).expect("size"),
-            limit
-        ));
+        assert!(segment_fits(0, limit));
+        assert!(segment_fits(limit, limit));
+        assert!(segment_fits(limit.checked_sub(1).expect("a size"), limit));
+        assert!(!segment_fits(limit.checked_add(1).expect("a size"), limit));
     }
 }

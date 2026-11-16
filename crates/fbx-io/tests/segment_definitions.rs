@@ -305,7 +305,6 @@ async fn generation_end_walk_uses_the_journal_sequence_index() {
         .batch_execute("SET enable_seqscan = off; ANALYZE journal")
         .await
         .expect("settings");
-    // This is the ordered cursor query in fbx_generation_end.
     let plan = client
         .query("EXPLAIN SELECT seq, generation, octet_length(line) AS line_bytes FROM public.journal WHERE seq >= 1 ORDER BY seq", &[])
         .await

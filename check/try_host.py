@@ -28,7 +28,16 @@ LOT_SATS = 10_000
 DEPLOYED = ["compose.yaml", "aws/compose.cert.yaml", "aws/Caddyfile.cert"]
 SERVICES = {"exchange": "fbx-exchange", "front": "fbx-front", "minio": "fbx-minio"}
 CONFIG = pathlib.Path(os.environ.get("FBX_TRY_CONFIG", pathlib.Path.home() / ".config/fbx"))
-TOOLS = ["ssh", "aws", "curl", "git"]
+TOOLS = ["ssh", "aws", "curl", "git", "node"]
+PAGE_HEADERS = {"x-content-type-options": "nosniff", "referrer-policy": "no-referrer", "cache-control": "no-cache",
+                "strict-transport-security": "max-age=31536000"}
+PAGE_CSP = ["default-src 'self'", "frame-ancestors 'none'", "form-action 'none'", "object-src 'none'", "base-uri 'none'"]
+PAGE_SIGN = r"""
+import { pathToFileURL } from "node:url";
+const v = JSON.parse(await new Promise((done) => { let t = ""; process.stdin.on("data", (c) => { t += c; }); process.stdin.on("end", () => done(t)); }));
+const m = await import(pathToFileURL(v.module).href);
+process.stdout.write(await m.sign(v.secret, v.generation, v.timestamp, v.nonce, v.method, v.target, v.body));
+"""
 HOST_TOOLS = ["python3", "chronyc", "sha256sum", "docker", "sshd", "systemctl"]
 REPOSITORIES = ["fbx-exchange", "fbx-front", "fbx-chrony", "fbx-minio"]
 DOCKER_NETWORKS = ["172.20.0.0/24", "172.20.1.0/24"]
@@ -163,7 +172,7 @@ def images(host, commit):
 
 
 def environment(host):
-    wanted = ["FBX_ENVIRONMENT=certification", f"FBX_SEAL_INTERVAL_MS={INTERVAL_US // 1000}"]
+    wanted = ["FBX_ENVIRONMENT=certification", f"FBX_SEAL_INTERVAL_MS={INTERVAL_US // 1000}", "FBX_BACKUP_POSITION=primary"]
     for line in wanted:
         count = ssh(host, f"sudo docker inspect --format '{{{{range .Config.Env}}}}{{{{println .}}}}{{{{end}}}}' fbx-exchange-1 | grep -cxF {json.dumps(line)} || true").strip()
         if count != "1":
@@ -368,6 +377,63 @@ def trading(host):
     print(f"PASS: two new accounts' keys claim the faucet; a buy and a sell sent in one batch cross each other, the batch's only trade, filling 1 lot each at {cleared} ticks, each paying {TAKER_FEE_MICROS} micro-USDT; each balance is the faucet credit moved by exactly that trade; both revoked keys are refused")
 
 
+def page_signed(base, key_line, method, target):
+    key = json.loads(key_line)
+    status, markets = fbx_request.call(base, "GET", "/v1/markets")
+    if status != 200:
+        fail(f"/v1/markets answered {status}: {markets}")
+    now_us = time.time_ns() // 1000
+    vector = {"module": str(ROOT / "deploy" / "aws" / "try" / "sign.js"), "secret": key["secret"], "generation": markets["generation"],
+              "timestamp": now_us // 1000, "nonce": now_us, "method": method, "target": target, "body": ""}
+    signed = subprocess.run(["node", "--input-type=module", "-e", PAGE_SIGN], input=json.dumps(vector), capture_output=True, text=True, timeout=60, check=False)
+    if signed.returncode != 0 or len(signed.stdout) != 64:
+        fail(f"the page's sign.js did not sign under node: exit {signed.returncode}")
+    return fbx_request.call(base, method, target, b"", {"fbx-key": key["id"], "fbx-generation": markets["generation"],
+                            "fbx-timestamp": str(vector["timestamp"]), "fbx-nonce": str(now_us), "fbx-signature": signed.stdout})
+
+
+def page_files(commit):
+    listed = subprocess.run(["git", "-C", str(ROOT), "ls-tree", "--name-only", f"{commit}:deploy/aws/try"], capture_output=True, text=True, check=True).stdout
+    names = sorted(listed.split())
+    if "index.html" not in names:
+        fail(f"deploy/aws/try at {commit[:12]} has no index.html")
+    return names
+
+
+def key_page(host, commit):
+    base = f"https://{host}"
+    context = ssl.create_default_context()
+    files = page_files(commit)
+    for where, command in (("the host's /opt/fbx/deploy/try", "sudo ls -A /opt/fbx/deploy/try"),
+                           ("the front's /srv/try", "sudo docker exec fbx-front-1 ls -A /srv/try")):
+        held = sorted(ssh(host, command).split())
+        if held != files:
+            fail(f"{where} holds {held}, not {commit[:12]}'s deploy/aws/try {files}")
+    for name in files:
+        path = "/try/" if name == "index.html" else f"/try/{name}"
+        with urllib.request.urlopen(base + path, timeout=30, context=context) as answer:
+            served, headers = answer.read(), answer.headers
+        want = subprocess.run(["git", "-C", str(ROOT), "show", f"{commit}:deploy/aws/try/{name}"], capture_output=True, check=True).stdout
+        if hashlib.sha256(served).digest() != hashlib.sha256(want).digest():
+            fail(f"{path} on the host is not deploy/aws/try/{name} at {commit[:12]}")
+        csp = headers.get("Content-Security-Policy", "")
+        if any(part not in csp for part in PAGE_CSP) or any(headers.get(k) != v for k, v in PAGE_HEADERS.items()):
+            fail(f"{path} lacks the page's headers: {dict(headers)}")
+    line = ssh(host, "sudo docker exec fbx-exchange-1 fbx-exchange key create --account new --scope trade")
+    key_id = json.loads(line)["id"]
+    try:
+        answers = [(target, *page_signed(base, line, method, target)) for method, target in (("POST", "/v1/faucet"), ("GET", "/v1/balance"))]
+    finally:
+        ssh(host, f"sudo docker exec fbx-exchange-1 fbx-exchange key revoke {key_id}")
+    for target, status, answer in answers:
+        if status != 200:
+            fail(f"{target} signed by the page's sign.js answered {status}: {answer}")
+    status, answer = page_signed(base, line, "GET", "/v1/balance")
+    if status != 401:
+        fail(f"the page check's revoked key answered {status}: {answer}")
+    print(f"PASS: the host and the front hold exactly {commit[:12]}'s {len(files)} page files, /try/ and its {len(files) - 1} other files are {commit[:12]}'s with the page's headers, and the host takes a faucet claim and a balance read signed by the page's sign.js, and refuses the key once revoked")
+
+
 def operator_cidr():
     text = (CONFIG / "try-host-operator-cidr").read_text().strip()
     net = ipaddress.ip_network(text, strict=True)
@@ -504,6 +570,7 @@ def main(argv):
     clock(host)
     seals(host)
     trading(host)
+    key_page(host, commit)
     access(host)
     no_secret_leaked(host)
     return 0

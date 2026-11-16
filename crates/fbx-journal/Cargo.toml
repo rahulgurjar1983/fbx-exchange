@@ -10,12 +10,16 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+bech32 = "0.11"
+bitcoin = "0.32"
+bs58 = { version = "0.5", features = ["check"] }
 ed25519-dalek = "3"
 fbx-core = { path = "../fbx-core" }
 num-bigint = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
+sha3 = "0.12"
 time = { version = "0.3", default-features = false, features = ["std", "formatting", "parsing", "macros"] }
 
 [dev-dependencies]
