@@ -213,12 +213,16 @@ These amend fbx-custody's spec 3.
   both at the same cut.
 - **Nonces.** One attempt at a time per sending address. The nonce comes from the journal's prepared
   attempts. A bump reuses the nonce with a higher fee.
-- **The Bitcoin node.** A full node with `txindex`. Every minute the service compares its tip with
-  two public explorers. **At once:** a different block hash at the node's height from any reachable
-  explorer pauses the rail. **After 10 minutes:** the node more than 2 blocks behind the higher
-  explorer tip. **After 30 minutes:** both explorers unreachable. With one explorer down, the other
-  alone is used. A node whose tip has not moved for 90 minutes pauses the rail even when the
-  explorers agree with it (a stalled chain is rare enough to need a person).
+- **The Bitcoin node.** A pruned node with the basic block filter index and no `txindex` (spec 1p,
+  owner decision 15; Bitcoin Core refuses `-prune` with `-txindex`). It keeps every block since the
+  wallet's birth: spec 1p section 7 pages and pauses the rails about a month before pruning reaches
+  it, and a block the custody service needs but no longer has is an error, never "not sent". Every
+  minute the service compares its tip with two public explorers. **At once:** a different block hash
+  at the node's height from any reachable explorer pauses the rail. **After 10 minutes:** the node
+  more than 2 blocks behind the higher explorer tip. **After 30 minutes:** both explorers
+  unreachable. With one explorer down, the other alone is used. A node whose tip has not moved for
+  90 minutes pauses the rail even when the explorers agree with it (a stalled chain is rare enough
+  to need a person).
 
 ## 5. Rail states
 

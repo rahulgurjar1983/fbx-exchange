@@ -75,7 +75,7 @@ Every sentence found in the sources that gives work to slice 9, the host, the op
 | 34 | 1m, 1 and 1c, 2 | caps always on at launch; enrolment signed by both operators | 9 |
 | 35 | 1m, 2 | "The operators check the proof before they sign" | 12 |
 | 36 | 1m, 4 | the wallet passphrase "is an AWS SSM SecureString (KMS) that only the instance role reads"; "One BIP-39 seed in SSM like the passphrase" | 5, 6 |
-| 37 | 1m, 4 | "A full node with `txindex`"; compare with "two public explorers" | 7 (a pruned node without `txindex` instead, owner decision 15; 16.13) |
+| 37 | 1m, 4 | "A full node with `txindex`"; compare with "two public explorers" | 7 (a pruned node without `txindex` instead, owner decision 15; 16.13); 1m section 4 now says so |
 | 38 | 1m, 5 | "Any one operator may pause by hand ... resuming needs both" | 12 |
 | 39 | 1m, 6 | "SSH only from the operator's address, keys readable only by one instance" | 4, 5 |
 | 40 | 1m, 7 | operator keys "made on Rahul's two devices"; backups "encrypted with `age` to two of Rahul's `age` keys"; "Copies go to S3 (versioned, Object Lock) and to one offline device" | 6, 8 |
