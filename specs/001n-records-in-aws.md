@@ -28,15 +28,26 @@ operator is `StringNotEquals`, so an absent key matches and the put is denied. A
 headers is refused even though the bucket default would lock it, because this section requires
 explicit retention. A second deny matches when `s3:object-lock-remaining-retention-days` is below
 the floor. It uses `NumericLessThanIfExists`, so an absent key is denied as well. A third deny
-refuses any put that sets an event hold (`s3:object-lock-event-hold` is `ON`).
+refuses any put that sets an event hold (`s3:object-lock-event-hold` is `ON`). Every `s3:`
+condition key the module uses must appear in the AWS Service Authorization Reference for S3. A
+Terraform test checks each one against an allow-list copied from it, so an invented key fails.
 
 The floor is one day under the exchange's own retention, not the bucket default. `fbx-io` sets the
-retain-until date to the segment's last record plus `fbx_budget::RECORD_RETENTION`, seven years
-of 365 days (2555 days). A floor at the bucket's 2557 days would refuse every real put. The floor
-is therefore 2554 days. A put up to one day after its last record passes whether S3 rounds the
-remaining days up or down. A later put is refused; the archiver reports a storage error and the
-primary records outage rule applies. A Terraform test reads `RECORD_RETENTION` and fails if the
-floor is not one day under it.
+retain-until date to the later of the segment's last record and the writer's clock at the put,
+plus `fbx_budget::RECORD_RETENTION`, seven years of 365 days (2555 days). A put long after its
+last record therefore still passes the floor: a backlog after an outage, a snapshot with an old
+head, or a retry of an existing key. The floor is 2554 days, so a put passes whether S3 rounds
+the remaining days up or down. A Terraform test reads `RECORD_RETENTION` and fails if the floor
+is not one day under it.
+
+An identical retry and the verifier both check that retention runs at least until the last
+record plus `RECORD_RETENTION`. A later date passes. So a retry whose first attempt read an
+earlier clock still confirms the object.
+
+The rule is `RECORD_RETENTION`. The bucket default is 2557 days, seven calendar years with two
+leap days. It locks only a put with no lock headers, and the policy denies those, so it never sets
+a record's lock. A default longer than the rule cannot shorten one. Terraform derives the floor
+and the default from one local holding the rule's 2555 days.
 
 The backup needs no such rule. Its policy denies these writes to everyone but the replication
 role, and that role holds only the replicate actions. A replica keeps the source's lock.
@@ -203,7 +214,11 @@ approve operating costs and monitor them. The pilot's monthly AWS budget alerts 
 The owner supplies `alert_email` and `budget_usd` at apply time in a tfvars file outside the
 repository; neither has a default. The alerts topic sends email to `alert_email`, and the owner
 confirms the subscription mail. The budget covers costs tagged `fbx-env=pilot` and emails
-`alert_email` at 50, 80 and 100% of actual spend.
+`alert_email` at 50, 80 and 100% of actual spend. It counts nothing until `fbx-env` is an active
+cost allocation tag. The runbook activates the tag once it appears, up to 24 hours after apply,
+and then checks that the budget shows spend above zero. A saved plan holds `alert_email`, so it is
+written under `$HOME/.config/fbx/`, never in the repository, and reviewed with `terraform show`
+before apply. Before the first apply, IAM Access Analyzer validates each bucket policy.
 
 `verifier_host` defaults to false until slice 6a's verifier binary exists. It gates the verifier
 instance, its disk, Elastic IP, key pair, security group and instance profile. Buckets,
