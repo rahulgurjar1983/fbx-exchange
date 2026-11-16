@@ -55,9 +55,13 @@ output "exchange_public_ip" {
 }
 
 output "verifier_instance_id" {
-  value = aws_instance.verifier.id
+  value = one(aws_instance.verifier[*].id)
 }
 
 output "verifier_public_ip" {
-  value = aws_eip.verifier.public_ip
+  value = one(aws_eip.verifier[*].public_ip)
+}
+
+output "verifier_host" {
+  value = var.verifier_host
 }

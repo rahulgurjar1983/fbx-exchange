@@ -63,3 +63,24 @@ variable "backup_bucket" {
     error_message = "backup_bucket must differ from primary_bucket."
   }
 }
+
+variable "alert_email" {
+  type = string
+  validation {
+    condition     = can(regex("^[^@[:space:]]+@[^@[:space:]]+\\.[^@[:space:]]+$", var.alert_email))
+    error_message = "alert_email is the owner's paging address; supply it in a tfvars file outside the repository."
+  }
+}
+
+variable "budget_usd" {
+  type = string
+  validation {
+    condition     = can(tonumber(var.budget_usd)) && try(tonumber(var.budget_usd) > 0, false)
+    error_message = "budget_usd is the owner's approved monthly AWS spend in USD, above zero."
+  }
+}
+
+variable "verifier_host" {
+  type    = bool
+  default = false
+}

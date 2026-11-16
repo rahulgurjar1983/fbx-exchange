@@ -9,21 +9,29 @@ checks the same files offline; it proves nothing about AWS itself.
 **Applying this Terraform spends the owner's money. Applying is the owner's decision; this runbook
 does not make it.** The US$100 funding limit is not an AWS spend cap. Review actual spend monthly.
 
-What one apply creates, before any record is written:
+What one apply creates, before any record is written (rates and sources in spec 1n section 5):
 
 | Item | Where | Rate | Per 30 days |
 | --- | --- | --- | ---: |
 | Exchange host `t3.small` | us-east-1 | $0.0208/hour × 720 | $14.98 |
-| Verifier host `t4g.small` | us-west-2 | $0.0168/hour × 720 | $12.10 |
-| Two 20 GB gp3 root disks | both | $0.08/GB-month × 40 GB | $3.20 |
-| Two Elastic IPs (public IPv4) | both | $0.005/hour × 720 × 2 | $7.20 |
+| Exchange 20 GB gp3 root disk | us-east-1 | $0.08/GB-month | $1.60 |
+| Exchange Elastic IP (public IPv4) | us-east-1 | $0.005/hour × 720 | $3.60 |
 | Two CloudWatch alarms | us-east-1 | $0.10 each | $0.20 |
 | Replication metrics for one rule | us-east-1 | four metrics at $0.30 | $1.20 |
-| Fixed subtotal | | | about $38.88 |
+| Budget and alert email | global | $0.00 | $0.00 |
+| Fixed subtotal, `verifier_host` false | | | about $21.58 |
+| Verifier host `t4g.small`, its disk and Elastic IP | us-west-2 | $0.0168/hour × 720, $1.60, $3.60 | $17.30 |
+| Fixed subtotal, `verifier_host` true | | | about $38.88 |
 
-Storage, requests, transfer and RTC then follow spec 1n section 5's workload estimate (about
-$13.46 of the first month's $27.96 is not EC2 or CloudWatch). Recheck every rate on the AWS pricing
-pages before applying.
+Storage, requests, transfer and RTC then follow spec 1n section 5's workload estimate: about
+$28.46 in the first month with `verifier_host` false and $52.34 with it true. Recheck every rate on
+the AWS pricing pages before applying. The budget `fbx-pilot-monthly` emails `alert_email` at 50,
+80 and 100% of `budget_usd`; it needs the `fbx-env` cost allocation tag active in Billing.
+
+**Terraform keeps the records.** Both buckets and their policy, Object Lock, versioning,
+replication and public-access settings carry `prevent_destroy`, as does the exchange host. A plan
+that would destroy one of them fails. The exchange host ignores AMI changes; to move it to a new
+image, follow a planned migration of its journal, never a replace.
 
 **Object Lock is permanent.** Both buckets lock every version in COMPLIANCE mode for 2557 days. No
 one, the account root included, can shorten that or delete a locked version. `terraform destroy`
@@ -38,13 +46,15 @@ cannot remove a bucket that holds a locked version. Each test object below stays
 | Replication rule | `pilot-records`, every key, RTC 15 minutes, metrics, delete markers |
 | Roles | `fbx-pilot-writer` (exchange host), `fbx-pilot-verifier` (verifier host), `fbx-pilot-replication` (S3), `fbx-pilot-operator` (holds) |
 | Alerts | SNS topic `fbx-pilot-alerts`; alarms `fbx-pilot-replication-failure` and `fbx-pilot-replication-latency`; S3 events `s3:Replication:OperationFailedReplication` and `s3:Replication:OperationMissedThreshold` on the primary |
-| Hosts | `fbx-pilot-exchange` (us-east-1), `fbx-pilot-verifier` (us-west-2) |
+| Hosts | `fbx-pilot-exchange` (us-east-1); `fbx-pilot-verifier` (us-west-2) only with `verifier_host = true` |
+| Budget | `fbx-pilot-monthly`, `budget_usd` a month, emails at 50, 80 and 100% |
 
 ## Not yet provable
 
 These parts of the rows wait on spec 1n slice 6a's verifier binary and spec 1o slice 4b's
-verifier listener. No verifier image exists yet, so the verifier host gets only its base setup and
-the checkpoint directory `/opt/fbx/state/verifier`:
+verifier listener. No verifier image exists yet, so `verifier_host` stays false and no verifier
+host is built. When it is turned on, the host gets only its base setup and the checkpoint
+directory `/opt/fbx/state/verifier`:
 
 - row 6: pending over 60 seconds and the missing verifier heartbeat (the verifier pages those);
 - row 6: "verify before advance" after a repair;
@@ -56,6 +66,15 @@ the checkpoint directory `/opt/fbx/state/verifier`:
 - `deploy/aws/state-bucket.sh` run once. The pilot's state key is `fbx-exchange/pilot.tfstate`
   in the try host's state bucket and lock table.
 - `$HOME/.config/fbx/try-host-operator-cidr` and `try-host-ssh.pub`, as for the try host.
+- `$HOME/.config/fbx/pilot.tfvars`, outside the repository, holding the owner's values. Never commit it:
+
+  ```hcl
+  alert_email = "<the owner's paging address>"
+  budget_usd  = "<the approved monthly AWS spend in USD>"
+  ```
+
+- An MFA device on the principal that assumes `fbx-pilot-operator`; the role trusts the account
+  only with MFA.
 - A Debian AMI with an `admin` user: `exchange_ami` in us-east-1 (x86_64) and `verifier_ami` in
   us-west-2 (arm64, for `t4g.small`).
 - The images `fbx-exchange`, `fbx-minio`, `fbx-chrony` and `fbx-front` at the deployed commit in
@@ -64,7 +83,7 @@ the checkpoint directory `/opt/fbx/state/verifier`:
 ## Apply
 
 ```bash
-bash deploy/aws/pilot-tf.sh plan -detailed-exitcode -var exchange_ami=AMI_EAST -var verifier_ami=AMI_WEST -out pilot.plan
+bash deploy/aws/pilot-tf.sh plan -detailed-exitcode -var-file="$HOME/.config/fbx/pilot.tfvars" -var exchange_ami=AMI_EAST -var verifier_ami=AMI_WEST -out pilot.plan
 bash deploy/aws/pilot-tf.sh apply pilot.plan
 bash deploy/aws/pilot-tf.sh output
 ```
@@ -72,27 +91,57 @@ bash deploy/aws/pilot-tf.sh output
 Expected: the first plan exits 2 and lists only `fbx-pilot-*` resources; `apply` ends
 `Apply complete!`; a second plan exits 0.
 
-Point the pilot's DNS name at `exchange_public_ip`, then configure both hosts:
+Point the pilot's DNS name at `exchange_public_ip`, then configure the hosts. The script reads
+the buckets, regions and `verifier_host` from `terraform output`:
 
 ```bash
 export FBX_PILOT_DOMAIN=<pilot hostname>
-export FBX_PRIMARY_BUCKET="$(bash deploy/aws/pilot-tf.sh output -raw primary_bucket)"
-export FBX_BACKUP_BUCKET="$(bash deploy/aws/pilot-tf.sh output -raw backup_bucket)"
 bash deploy/aws/pilot-play.sh <commit>
 bash deploy/aws/pilot-play.sh <commit>
 ```
 
-Expected: both runs end with `failed=0` for both hosts; the second shows `changed=0`.
+Expected: both runs end with `failed=0` for every host; the second shows `changed=0`.
 
-Subscribe the paging destination and prove a page arrives (spec 1n, For the owner item 2):
+Prove a page arrives (spec 1n, For the owner item 2). The apply subscribed `alert_email` to the
+alerts topic. **The owner must click the link in the "AWS Notification - Subscription
+Confirmation" mail**; until then nothing is delivered. Then:
 
 ```bash
 TOPIC="$(bash deploy/aws/pilot-tf.sh output -raw alerts_topic_arn)"
-aws sns subscribe --region us-east-1 --topic-arn "$TOPIC" --protocol email --notification-endpoint <operator address>
+aws sns list-subscriptions-by-topic --region us-east-1 --topic-arn "$TOPIC" --query 'Subscriptions[].[Protocol,SubscriptionArn]'
 aws cloudwatch set-alarm-state --region us-east-1 --alarm-name fbx-pilot-replication-failure --state-value ALARM --state-reason "paging proof"
+aws budgets describe-budget --account-id "$(aws sts get-caller-identity --query Account --output text)" --budget-name fbx-pilot-monthly --query 'Budget.[BudgetLimit,TimeUnit]'
 ```
 
-Expected: after the endpoint confirms, the forced alarm reaches it.
+Expected: one `email` subscription whose ARN is not `PendingConfirmation`; the forced alarm reaches
+the mailbox; the budget shows `budget_usd` USD and `MONTHLY`.
+
+Watch both alarms through a quiet hour after apply, with no records written:
+
+```bash
+aws cloudwatch describe-alarm-history --region us-east-1 --alarm-name fbx-pilot-replication-latency --history-item-type StateUpdate --max-items 10
+aws cloudwatch describe-alarms --region us-east-1 --alarm-names fbx-pilot-replication-failure fbx-pilot-replication-latency --query 'MetricAlarms[].[AlarmName,StateValue]'
+```
+
+Record both states each quarter hour. Both alarms treat missing data as breaching (spec 1n section
+4). If either stays in `ALARM` only because S3 emitted no replication metrics, record it and take it
+to the owner before funding; do not change the rule here. The S3 `OperationFailedReplication`
+event is the primary page for a failed copy either way.
+
+## Turning the verifier host on
+
+Once slice 6a's verifier image exists, add `verifier_host = true` to
+`$HOME/.config/fbx/pilot.tfvars`, then plan, apply and configure again:
+
+```bash
+bash deploy/aws/pilot-tf.sh plan -detailed-exitcode -var-file="$HOME/.config/fbx/pilot.tfvars" -var exchange_ami=AMI_EAST -var verifier_ami=AMI_WEST -out pilot.plan
+bash deploy/aws/pilot-tf.sh apply pilot.plan
+bash deploy/aws/pilot-play.sh <commit>
+```
+
+Expected: the plan adds only the verifier instance, its Elastic IP, key pair, security group with
+its two rules and instance profile, and changes nothing else; `pilot-play.sh` then configures both
+hosts. This adds about $17.30 a month.
 
 ## Shell helpers
 
@@ -101,9 +150,12 @@ The proofs switch roles. Run them from a shell holding the account's own credent
 ```bash
 P=fbx-pilot-records-primary
 B=fbx-pilot-records-backup
+MFA_ARN=<the ARN of your MFA device>
 as_role() {
-  local creds
-  creds="$(aws sts assume-role --role-arn "$(bash deploy/aws/pilot-tf.sh output -raw "$1_role_arn")" --role-session-name "pilot-$1" --query Credentials --output json)"
+  local creds code
+  read -r -p "MFA code: " code
+  creds="$(aws sts assume-role --role-arn "$(bash deploy/aws/pilot-tf.sh output -raw "$1_role_arn")" --role-session-name "pilot-$1" \
+    --serial-number "$MFA_ARN" --token-code "$code" --query Credentials --output json)"
   AWS_ACCESS_KEY_ID="$(jq -r .AccessKeyId <<<"$creds")" \
   AWS_SECRET_ACCESS_KEY="$(jq -r .SecretAccessKey <<<"$creds")" \
   AWS_SESSION_TOKEN="$(jq -r .SessionToken <<<"$creds")" "${@:2}"
@@ -111,7 +163,7 @@ as_role() {
 ```
 
 `as_role operator aws s3api ...` runs one call as the operator; your principal needs
-`sts:AssumeRole` on it. The writer and verifier roles trust EC2 alone, so their calls run on their
+`sts:AssumeRole` on it and an MFA code. The writer and verifier roles trust EC2 alone, so their calls run on their
 hosts with the instance role. The hosts have no AWS CLI; there, use the pinned CLI image:
 
 ```bash
@@ -311,9 +363,20 @@ aws s3api put-object-legal-hold --bucket "$P" --key "$KEY" --version-id "$V" --l
 aws s3api put-bucket-policy --bucket "$P" --policy '{"Version":"2012-10-17","Statement":[]}'
 aws s3api put-object --bucket "$B" --key runbook/writer --body /tmp/row-1 --if-none-match '*'
 aws s3api delete-object --bucket "$P" --key "$KEY" --version-id "$V"
+SHORT="$(date -u -d '+30 days' +%Y-%m-%dT%H:%M:%SZ)"
+aws s3api put-object --bucket "$P" --key "runbook/weak-$(date -u +%s)" --body /tmp/row-1 --if-none-match '*' \
+  --checksum-algorithm SHA256 --object-lock-mode GOVERNANCE --object-lock-retain-until-date "$UNTIL"
+aws s3api put-object --bucket "$P" --key "runbook/short-$(date -u +%s)" --body /tmp/row-1 --if-none-match '*' \
+  --checksum-algorithm SHA256 --object-lock-mode COMPLIANCE --object-lock-retain-until-date "$SHORT"
+aws s3api put-object --bucket "$P" --key "runbook/bare-$(date -u +%s)" --body /tmp/row-1 --if-none-match '*' \
+  --checksum-algorithm SHA256
 ```
 
-On the verifier host (verifier):
+The last three are the primary bucket policy's lock rules: a `GOVERNANCE` lock, a 30-day lock and a
+put with no lock headers. Row 1's put with a seven-year `COMPLIANCE` lock succeeded, so the
+exchange's own put passes them.
+
+On the verifier host (verifier), only with `verifier_host = true`:
 
 ```bash
 aws s3api get-object --bucket "$B" --key "$KEY" /tmp/row-11
@@ -329,5 +392,6 @@ writes fail `AccessDenied`. Row 1 showed the operator alone sets and releases ho
 ## Operating the pilot
 
 - Pages come from the two alarms, the two replication events and, later, the verifier.
-- Never run `terraform destroy` expecting the buckets to go: retention outlives the stack.
+- Never run `terraform destroy` expecting the buckets to go: retention outlives the stack, and
+  `prevent_destroy` refuses the plan.
 - Keep the row evidence (keys, versions, answers, job ID and report) with the pilot records.

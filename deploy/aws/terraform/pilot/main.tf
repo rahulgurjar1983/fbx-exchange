@@ -4,6 +4,7 @@ data "aws_vpc" "primary" {
 }
 
 data "aws_vpc" "backup" {
+  count    = var.verifier_host ? 1 : 0
   provider = aws.backup
   default  = true
 }
@@ -15,6 +16,8 @@ locals {
   backup_objects     = "${local.backup_bucket_arn}/*"
 
   retention_days      = 2557
+  retention_years     = 7
+  put_retention_floor = local.retention_years * 365 - 1
   replication_minutes = 15
   rule_id             = "pilot-records"
   replication_events  = ["s3:Replication:OperationFailedReplication", "s3:Replication:OperationMissedThreshold"]
@@ -37,6 +40,7 @@ locals {
         Effect    = "Allow"
         Action    = "sts:AssumeRole"
         Principal = { AWS = "arn:aws:iam::${var.aws_account_id}:root" }
+        Condition = { Bool = { "aws:MultiFactorAuthPresent" = "true" } }
       },
     ]
   })
@@ -184,6 +188,30 @@ locals {
         Condition = { StringNotEquals = { "s3:if-none-match" = "*" } }
       },
       {
+        Sid       = "RequireComplianceLock"
+        Effect    = "Deny"
+        Principal = "*"
+        Action    = ["s3:PutObject", "s3:PutObjectRetention"]
+        Resource  = [local.primary_objects]
+        Condition = { StringNotEquals = { "s3:object-lock-mode" = "COMPLIANCE" } }
+      },
+      {
+        Sid       = "RequireSevenYearLock"
+        Effect    = "Deny"
+        Principal = "*"
+        Action    = ["s3:PutObject", "s3:PutObjectRetention"]
+        Resource  = [local.primary_objects]
+        Condition = { NumericLessThanIfExists = { "s3:object-lock-remaining-retention-days" = tostring(local.put_retention_floor) } }
+      },
+      {
+        Sid       = "DenyEventHolds"
+        Effect    = "Deny"
+        Principal = "*"
+        Action    = ["s3:PutObject", "s3:PutObjectRetention"]
+        Resource  = [local.primary_objects]
+        Condition = { StringEquals = { "s3:object-lock-event-hold" = "ON" } }
+      },
+      {
         Sid       = "ReplicationReads"
         Effect    = "Allow"
         Principal = { AWS = local.replication_role_arn }
@@ -262,6 +290,9 @@ resource "aws_s3_bucket" "primary" {
   tags = {
     Name = var.primary_bucket
   }
+  lifecycle {
+    prevent_destroy = true
+  }
 }
 
 resource "aws_s3_bucket" "backup" {
@@ -271,6 +302,9 @@ resource "aws_s3_bucket" "backup" {
   tags = {
     Name = var.backup_bucket
   }
+  lifecycle {
+    prevent_destroy = true
+  }
 }
 
 resource "aws_s3_bucket_versioning" "primary" {
@@ -279,6 +313,9 @@ resource "aws_s3_bucket_versioning" "primary" {
   versioning_configuration {
     status = "Enabled"
   }
+  lifecycle {
+    prevent_destroy = true
+  }
 }
 
 resource "aws_s3_bucket_versioning" "backup" {
@@ -286,6 +323,9 @@ resource "aws_s3_bucket_versioning" "backup" {
   bucket   = aws_s3_bucket.backup.id
   versioning_configuration {
     status = "Enabled"
+  }
+  lifecycle {
+    prevent_destroy = true
   }
 }
 
@@ -299,6 +339,9 @@ resource "aws_s3_bucket_object_lock_configuration" "primary" {
     }
   }
   depends_on = [aws_s3_bucket_versioning.primary]
+  lifecycle {
+    prevent_destroy = true
+  }
 }
 
 resource "aws_s3_bucket_object_lock_configuration" "backup" {
@@ -311,6 +354,9 @@ resource "aws_s3_bucket_object_lock_configuration" "backup" {
     }
   }
   depends_on = [aws_s3_bucket_versioning.backup]
+  lifecycle {
+    prevent_destroy = true
+  }
 }
 
 resource "aws_s3_bucket_public_access_block" "primary" {
@@ -320,6 +366,9 @@ resource "aws_s3_bucket_public_access_block" "primary" {
   block_public_policy     = true
   ignore_public_acls      = true
   restrict_public_buckets = true
+  lifecycle {
+    prevent_destroy = true
+  }
 }
 
 resource "aws_s3_bucket_public_access_block" "backup" {
@@ -329,6 +378,9 @@ resource "aws_s3_bucket_public_access_block" "backup" {
   block_public_policy     = true
   ignore_public_acls      = true
   restrict_public_buckets = true
+  lifecycle {
+    prevent_destroy = true
+  }
 }
 
 resource "aws_s3_bucket_ownership_controls" "primary" {
@@ -354,7 +406,6 @@ resource "aws_s3_bucket_server_side_encryption_configuration" "primary" {
     apply_server_side_encryption_by_default {
       sse_algorithm = "AES256"
     }
-    bucket_key_enabled = true
   }
 }
 
@@ -365,7 +416,6 @@ resource "aws_s3_bucket_server_side_encryption_configuration" "backup" {
     apply_server_side_encryption_by_default {
       sse_algorithm = "AES256"
     }
-    bucket_key_enabled = true
   }
 }
 
@@ -440,6 +490,7 @@ resource "aws_iam_instance_profile" "writer" {
 }
 
 resource "aws_iam_instance_profile" "verifier" {
+  count    = var.verifier_host ? 1 : 0
   provider = aws.primary
   name     = "fbx-pilot-verifier"
   role     = aws_iam_role.verifier.name
@@ -461,12 +512,18 @@ resource "aws_s3_bucket_policy" "primary" {
   provider = aws.primary
   bucket   = aws_s3_bucket.primary.id
   policy   = jsonencode(local.primary_bucket_policy)
+  lifecycle {
+    prevent_destroy = true
+  }
 }
 
 resource "aws_s3_bucket_policy" "backup" {
   provider = aws.backup
   bucket   = aws_s3_bucket.backup.id
   policy   = jsonencode(local.backup_bucket_policy)
+  lifecycle {
+    prevent_destroy = true
+  }
 }
 
 resource "aws_s3_bucket_replication_configuration" "primary" {
@@ -507,6 +564,9 @@ resource "aws_s3_bucket_replication_configuration" "primary" {
     aws_s3_bucket_policy.backup,
     aws_iam_role_policy.replication,
   ]
+  lifecycle {
+    prevent_destroy = true
+  }
 }
 
 resource "aws_sns_topic" "alerts" {
@@ -518,6 +578,38 @@ resource "aws_sns_topic_policy" "alerts" {
   provider = aws.primary
   arn      = aws_sns_topic.alerts.arn
   policy   = jsonencode(local.alerts_topic_policy)
+}
+
+resource "aws_sns_topic_subscription" "alerts" {
+  provider  = aws.primary
+  topic_arn = local.alerts_topic_arn
+  protocol  = "email"
+  endpoint  = var.alert_email
+}
+
+resource "aws_budgets_budget" "pilot" {
+  provider     = aws.primary
+  name         = "fbx-pilot-monthly"
+  budget_type  = "COST"
+  limit_amount = var.budget_usd
+  limit_unit   = "USD"
+  time_unit    = "MONTHLY"
+
+  cost_filter {
+    name   = "TagKeyValue"
+    values = ["user:fbx-env$pilot"]
+  }
+
+  dynamic "notification" {
+    for_each = [50, 80, 100]
+    content {
+      comparison_operator        = "GREATER_THAN"
+      threshold                  = notification.value
+      threshold_type             = "PERCENTAGE"
+      notification_type          = "ACTUAL"
+      subscriber_email_addresses = [var.alert_email]
+    }
+  }
 }
 
 resource "aws_s3_bucket_notification" "replication" {
@@ -616,15 +708,17 @@ resource "aws_vpc_security_group_egress_rule" "exchange_all" {
 }
 
 resource "aws_security_group" "verifier" {
+  count       = var.verifier_host ? 1 : 0
   provider    = aws.backup
   name        = "fbx-pilot-verifier"
   description = "fbx pilot verifier: SSH from the operator alone"
-  vpc_id      = data.aws_vpc.backup.id
+  vpc_id      = data.aws_vpc.backup[0].id
 }
 
 resource "aws_vpc_security_group_ingress_rule" "verifier_ssh" {
+  count             = var.verifier_host ? 1 : 0
   provider          = aws.backup
-  security_group_id = aws_security_group.verifier.id
+  security_group_id = aws_security_group.verifier[0].id
   ip_protocol       = "tcp"
   from_port         = 22
   to_port           = 22
@@ -632,8 +726,9 @@ resource "aws_vpc_security_group_ingress_rule" "verifier_ssh" {
 }
 
 resource "aws_vpc_security_group_egress_rule" "verifier_all" {
+  count             = var.verifier_host ? 1 : 0
   provider          = aws.backup
-  security_group_id = aws_security_group.verifier.id
+  security_group_id = aws_security_group.verifier[0].id
   ip_protocol       = "-1"
   cidr_ipv4         = "0.0.0.0/0"
 }
@@ -645,6 +740,7 @@ resource "aws_key_pair" "exchange" {
 }
 
 resource "aws_key_pair" "verifier" {
+  count      = var.verifier_host ? 1 : 0
   provider   = aws.backup
   key_name   = "fbx-pilot-verifier-operator"
   public_key = var.ssh_public_key
@@ -672,15 +768,21 @@ resource "aws_instance" "exchange" {
   tags = {
     Name = "fbx-pilot-exchange"
   }
+
+  lifecycle {
+    prevent_destroy = true
+    ignore_changes  = [ami]
+  }
 }
 
 resource "aws_instance" "verifier" {
+  count                  = var.verifier_host ? 1 : 0
   provider               = aws.backup
   ami                    = var.verifier_ami
   instance_type          = var.verifier_instance_type
-  key_name               = aws_key_pair.verifier.key_name
-  vpc_security_group_ids = [aws_security_group.verifier.id]
-  iam_instance_profile   = aws_iam_instance_profile.verifier.name
+  key_name               = aws_key_pair.verifier[0].key_name
+  vpc_security_group_ids = [aws_security_group.verifier[0].id]
+  iam_instance_profile   = aws_iam_instance_profile.verifier[0].name
 
   metadata_options {
     http_tokens                 = "required"
@@ -705,7 +807,8 @@ resource "aws_eip" "exchange" {
 }
 
 resource "aws_eip" "verifier" {
+  count    = var.verifier_host ? 1 : 0
   provider = aws.backup
   domain   = "vpc"
-  instance = aws_instance.verifier.id
+  instance = aws_instance.verifier[0].id
 }

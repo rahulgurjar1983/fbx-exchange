@@ -22,6 +22,30 @@ runs="$(grep -c '^  run "[a-z0-9_]*"\.\.\. pass$' <<<"$log" || true)"
 [ "$declared" -gt 0 ] && [ "$runs" = "$declared" ] || { echo "FAIL: terraform test passed $runs of $declared declared runs" >&2; exit 1; }
 echo "PASS: terraform test, every one of $runs runs passed offline on mock providers"
 
+kept=(aws_s3_bucket.primary aws_s3_bucket.backup aws_s3_bucket_policy.primary aws_s3_bucket_policy.backup
+  aws_s3_bucket_object_lock_configuration.primary aws_s3_bucket_object_lock_configuration.backup
+  aws_s3_bucket_versioning.primary aws_s3_bucket_versioning.backup aws_s3_bucket_replication_configuration.primary
+  aws_s3_bucket_public_access_block.primary aws_s3_bucket_public_access_block.backup aws_instance.exchange)
+guards="$module/guards"
+header="$(sed -n '1,/^run "/p' "$guards/kept.tftest.hcl" | sed '$d')"
+each="$(mktemp -d "$module/kept-each.XXXXXX")"
+trap 'rm -rf "$each"' EXIT
+for address in "${kept[@]}"; do
+  printf '%s\nrun "kept" {\n  command = apply\n  plan_options {\n    target = [%s]\n  }\n}\n' "$header" "$address" > "$each/${address//./-}.tftest.hcl"
+done
+for dir in guards "$(basename "$each")"; do
+  if log="$("${offline[@]}" terraform -chdir="$module" test -test-directory="$dir" -no-color 2>&1)"; then
+    printf '%s\n' "$log"; echo "FAIL: terraform test $dir tore down every resource; prevent_destroy did not hold" >&2; exit 1
+  fi
+  declared="$(cat "$module/$dir"/*.tftest.hcl | grep -c '^run "' || true)"
+  runs="$(grep -c '^  run "[a-z0-9_]*"\.\.\. pass$' <<<"$log" || true)"
+  [ "$runs" = "$declared" ] || { printf '%s\n' "$log"; echo "FAIL: terraform test $dir passed $runs of $declared declared runs" >&2; exit 1; }
+  printf '%s\n' "$log" | grep '\.\.\. pass$'
+done
+held="$(tr '\n' ' ' <<<"$log" | tr -s ' ' | grep -oE 'Resource [a-z0-9_.]+ has lifecycle.prevent_destroy set' | cut -d' ' -f2 | sort -u)"
+[ "$held" = "$(printf '%s\n' "${kept[@]}" | sort -u)" ] || { printf '%s\n' "$log"; echo "FAIL: prevent_destroy held for: $(tr '\n' ' ' <<<"$held")" >&2; exit 1; }
+echo "PASS: terraform test guards, the exchange host ignores AMI changes and prevent_destroy holds for ${kept[*]}"
+
 for playbook in pilot-site.yml pilot.yml verifier.yml; do
   ansible-playbook --syntax-check -i localhost, "$aws/ansible/$playbook" >/dev/null
 done
