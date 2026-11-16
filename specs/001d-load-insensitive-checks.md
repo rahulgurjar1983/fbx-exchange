@@ -58,14 +58,18 @@ timeout's length after the stack started, with no line saying which of the dozen
 was. A red run must say what failed, or the only next step is a blind rerun.
 
 - The script traps `ERR` with `errtrace` on. A command that stops the script prints
-  `FAIL: docker_smoke.sh line N exited C: <command>` before the cleanup's log dump, where
-  `<command>` is the line's text as written, never its expanded values, and the exit status
-  stays `C`. A failure inside a function prints its own line and then the caller's.
+  `FAIL: docker_smoke.sh line N (called from L…) exited C: <command>` before the cleanup's log
+  dump, where `<command>` is the line's text as written, never its expanded values, `L…` are the
+  lines of the calls that led to it (`BASH_LINENO`, ending in 0 at the top level), and the exit
+  status stays `C`. A function called directly (`mc …`) stops inside it, so its line alone
+  would not say which call failed; the called-from lines do. Inside `$(…)` the caller's
+  assignment prints its own line too.
 - Commands whose failure the script already handles (`|| …`, `if`, `!`, a background job)
   print nothing, so a passing run prints no `FAIL` line.
 - `check/docker_smoke_selftest.sh` proves it without a stack: a stand-in `docker` that answers
   every call but times out (exit 124) on `compose exec`. The smoke must exit 124 and print the
-  `FAIL` line of the `pg` call and of its caller, each with the command unexpanded.
+  `FAIL` line of the `pg` call, called from its caller's line, and the caller's own, each with
+  the command unexpanded.
 
 ## Verify
 
