@@ -11257,35 +11257,217 @@ async fn cut_refuses_a_fenced_writer() {
 }
 
 #[tokio::test]
-async fn address_requests_answers_503_once_the_writer_stops() {
-    let s = served_custody_writer_with_lease(Duration::from_mins(1)).await;
+async fn address_requests_answers_503_once_the_lease_lapses_on_a_running_loop() {
+    let rail = "BTC/bitcoin-regtest";
+    let mut paused = Vec::new();
+    for _ in 0..6 {
+        let p = parts().await;
+        let writer = custody_address_writer(&p).await;
+        let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+        let s = Box::pin(serve_writer(p, clock, config(), writer)).await;
+        let token = s.app.custody_lease(1).await.expect("grant");
+        let (checked, resume, write) = s
+            .app
+            .pause_custody_address_for_test(
+                1,
+                token,
+                A,
+                rail.to_owned(),
+                "bcrt1qdepositaddressforaccountaaaaaaaaaa".to_owned(),
+            )
+            .await
+            .expect("dispatch");
+        checked.await.expect("checked");
+        paused.push((s, resume, write));
+    }
+    tokio::time::sleep(LEASE + fbx_budget::TICK * 10).await;
+    for (server, (s, resume, write)) in paused.into_iter().enumerate() {
+        let read = tokio::spawn(get_json(
+            fbx_api::internal::custody_api(s.app.service_handle()),
+            "/internal/v1/address_requests?rail=BTC/bitcoin-regtest",
+        ));
+        tokio::time::sleep(fbx_budget::TICK * 2).await;
+        drop(resume);
+        assert!(
+            write.await.expect("write reply").is_err(),
+            "server {server}: the cancelled write writes nothing"
+        );
+        let (status, answer) = read.await.expect("read");
+        assert_eq!(
+            (status, answer["code"].as_str()),
+            (503, Some("unavailable")),
+            "server {server}: a lapsed lease's queue is not served: {answer}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_format_2_rail_the_journal_lacks_is_malformed_on_every_route_that_takes_a_rail() {
+    let s = served_pending_writer().await;
     let (holder, token) = leased_holder(&s).await;
-    fence_the_writer(&s).await;
-    let identity = transfer_identity("bcrt1qdepositaddressforaccountaaaaaaaaaa", 10_000, 71, None);
-    let (status, refused) = credit_at(
-        &s,
-        holder,
-        token,
-        "BTC/bitcoin-regtest",
-        &identity,
-        &block_at(1),
-    )
-    .await;
-    assert_eq!(
-        (status, refused["code"].as_str()),
-        (503, Some("unavailable")),
-        "{refused}"
-    );
-    let (status, answer) = get_json(
-        fbx_api::internal::custody_api(s.app.service_handle()),
-        "/internal/v1/address_requests?rail=BTC/bitcoin-regtest",
+    let custody = || fbx_api::internal::custody_api(s.app.service_handle());
+    let operator = || fbx_api::internal::operator_api(s.app.service_handle());
+    let absent = "BTC/bitcoin-testnet4";
+    let bound = "bcrt1qdepositaddressforaccountaaaaaaaaaa";
+    let head = journal_head(&s).await;
+    let mut identity = transfer_identity(bound, 10_000_000, 81, None);
+    identity["network"] = json!("bitcoin-testnet4");
+    let mut reconcile =
+        reconcile_call(holder, token, "BTC", s.generation.as_str(), head.seq(), "0");
+    reconcile["heights"][0]["rail"] = json!(absent);
+    for (path, call) in [
+        (
+            "/internal/v1/address",
+            json!({"holder":holder,"token":token,"account":format!("{:032x}", A.get()),"rail":absent,"address":bound}),
+        ),
+        (
+            "/internal/v1/credit",
+            json!({"holder":holder,"token":token,"rail":absent,"identity":identity.clone(),"block":block_at(1)}),
+        ),
+        (
+            "/internal/v1/cursor",
+            cursor_call(holder, token, absent, &block_at(1)),
+        ),
+        (
+            "/internal/v1/pending",
+            json!({"holder":holder,"token":token,"rail":absent,"deposits":[{"identity":identity,"confirmations":0}],"attempts":[]}),
+        ),
+        ("/internal/v1/reconcile", reconcile),
+    ] {
+        let (status, answer) = post_json(custody(), path, call).await;
+        assert_eq!(
+            (status, answer["code"].as_str()),
+            (400, Some("malformed")),
+            "{path}: {answer}"
+        );
+    }
+    let (status, answer) = post_json(
+        operator(),
+        "/operator/v1/house_address",
+        json!({"rail": absent, "address": "bcrt1qhouseaddressforoperatoraaaaaaaaaaaa"}),
     )
     .await;
     assert_eq!(
         (status, answer["code"].as_str()),
-        (503, Some("unavailable")),
-        "a stopped writer's queue is not served: {answer}"
+        (400, Some("malformed")),
+        "/operator/v1/house_address: {answer}"
     );
+    for path in [
+        "/internal/v1/address_requests",
+        "/internal/v1/cursors",
+        "/internal/v1/watch",
+        "/internal/v1/withdrawals",
+    ] {
+        let (status, answer) = get_json(custody(), &format!("{path}?rail={absent}")).await;
+        assert_eq!(
+            (status, answer["code"].as_str()),
+            (400, Some("malformed")),
+            "{path}: {answer}"
+        );
+    }
+    assert_head(&s, head, "a rail outside the journal writes nothing").await;
+    let (status, listed) = get_json(
+        custody(),
+        "/internal/v1/address_requests?rail=BTC/bitcoin-regtest",
+    )
+    .await;
+    assert_eq!(status, 200, "the journal's own rail is served: {listed}");
+}
+
+#[tokio::test]
+async fn mainnet_suspense_reasons_are_served_under_their_spec_names() {
+    const MAINNET_NOW: u64 = 1_795_300_000_000_000;
+    let doc: Value = serde_json::from_str(include_str!(
+        "../../fbx-journal/tests/record_lines_mainnet.json"
+    ))
+    .expect("the mainnet fixture");
+    let lines: Vec<&str> = doc["journals"][0]["lines"]
+        .as_array()
+        .expect("lines")
+        .iter()
+        .take(48)
+        .map(|line| line["line"].as_str().expect("line"))
+        .collect();
+    let records: Vec<Record> = lines
+        .iter()
+        .map(|line| Record::parse_line(line).expect("a record"))
+        .collect();
+    let suspense: Vec<(String, Value, Value)> = lines
+        .iter()
+        .map(|line| serde_json::from_str::<Value>(line).expect("json"))
+        .filter(|record| record["kind"] == "deposit_suspense")
+        .map(|record| {
+            (
+                record["body"]["reason"]
+                    .as_str()
+                    .expect("reason")
+                    .to_owned(),
+                record["body"]["identity"].clone(),
+                record["body"]["block"].clone(),
+            )
+        })
+        .filter(|(reason, _, _)| reason == "unknown_origin" || reason == "rail_stopped")
+        .collect();
+    assert_eq!(
+        suspense
+            .iter()
+            .map(|(reason, _, _)| reason.as_str())
+            .collect::<Vec<_>>(),
+        ["unknown_origin", "rail_stopped"],
+        "the fixture holds one live entry of each mainnet reason"
+    );
+    let p = parts().await;
+    let short = fbx_budget::TICK * 4;
+    let mut db = JournalDb::connect(&p.journal_url, "fixture", short)
+        .await
+        .expect("the lease is free");
+    db.append(&records).await.expect("the mainnet journal");
+    drop(db);
+    tokio::time::sleep(short * 2).await;
+    let db = JournalDb::connect(&p.journal_url, "http", p.lease)
+        .await
+        .expect("the lease is free");
+    let writer = Writer::start_from_launch(
+        db,
+        p.store.clone(),
+        records[0].position.generation(),
+        UtcMicros::new(MAINNET_NOW),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("a replay from the launch");
+    let clock = Arc::new(ManualClock::new(UtcMicros::new(MAINNET_NOW), HEALTHY));
+    let s = Box::pin(serve_writer(p, clock, config(), writer)).await;
+    let (holder, token) = leased_holder(&s).await;
+    for (reason, identity, block) in &suspense {
+        let (status, answer) = credit_at(&s, holder, token, "USDT/ethereum", identity, block).await;
+        assert_eq!(
+            (
+                status,
+                answer["kind"].as_str(),
+                answer["reason"].as_str(),
+                answer["first"].as_bool()
+            ),
+            (200, Some("suspense"), Some(reason.as_str()), Some(false)),
+            "a repeated credit answers the live {reason} entry: {answer}"
+        );
+    }
+    let key = s.key(AccountId::new(0xa001), Scope::Read, &[]).await;
+    let (status, page) = s.signed(&key, 1, "GET", "/v1/deposits", &Value::Null).await;
+    assert_eq!(status, 200, "{page}");
+    for (reason, identity, _) in &suspense {
+        let shown = page["deposits"]
+            .as_array()
+            .expect("deposits")
+            .iter()
+            .find(|deposit| deposit["txid"] == identity["txid"] && deposit["k"] == identity["k"])
+            .unwrap_or_else(|| panic!("the {reason} deposit is listed: {page}"));
+        assert_eq!(
+            (shown["state"].as_str(), shown["reason"].as_str()),
+            (Some("suspense"), Some(reason.as_str())),
+            "{shown}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -11331,6 +11513,11 @@ async fn record_numbers_above_two_to_the_fifty_three_minus_one_are_malformed() {
             "pending attempt",
             "/internal/v1/pending",
             json!({"holder":holder,"token":token,"rail":rail,"deposits":[],"attempts":[{"id":1,"attempt":above,"confirmations":0}]}),
+        ),
+        (
+            "prepared change",
+            "/internal/v1/prepared",
+            json!({"holder":holder,"token":token,"id":1,"attempt":1,"kind":"send","tx":"00","txid":"0d".repeat(32),"network_fee":"1","change":above,"expiry":null}),
         ),
     ] {
         let (status, answer) = post_json(custody(), path, call).await;

@@ -5561,6 +5561,48 @@ mod tests {
     }
 
     #[test]
+    fn a_reopened_not_paid_resolution_counts_one_record_beside_a_live_paid_twice() {
+        let mut l = resolution_fixture();
+        l.withdrawals
+            .get_mut(&1)
+            .expect("withdrawal")
+            .paid_twice
+            .push(Outcome {
+                attempt: 2,
+                occurrence: 1,
+                txid: [4; 32],
+                block: Block {
+                    hash: [0; 32],
+                    height: 1,
+                },
+                network_fee: 2,
+                position: Position::new(Generation::new(0), 3),
+                ended: None,
+            });
+        resolve_fixture(&mut l, "not_paid", 1, 4).expect("resolution");
+        let (outcome, other) = l.reopen_check(1, 1, 1).expect("reopen check");
+        assert!(matches!(outcome, Outcomes::New(_, 1)), "a new reopening");
+        assert_eq!(
+            other, None,
+            "a not-paid resolution's reopening reverses no paid-twice record"
+        );
+        l.reopened(1, 1, 1, Position::new(Generation::new(0), 5))
+            .expect("reopen");
+        assert_eq!(
+            l.reopened_records(1, 1, 1),
+            Some(1),
+            "the reopening wrote one record, so a repeat answers one"
+        );
+        assert!(
+            l.withdrawals[&1]
+                .paid_twice
+                .iter()
+                .any(|o| o.attempt == 2 && o.ended.is_none()),
+            "the other attempt's paid-twice record stays live"
+        );
+    }
+
+    #[test]
     fn authorization_numbers_and_fences_never_go_backwards() {
         let mut l = authorization_fixture("USDT/ethereum", Asset::Usdt, 1);
         assert!(

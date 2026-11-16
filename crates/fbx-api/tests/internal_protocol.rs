@@ -322,6 +322,10 @@ fn invalid() -> Vec<InvalidCase> {
         ("identity k above 2^53 - 1", parses::<Credit>, with_lease(json!({"rail":RAIL,"identity":identity().tap("k", json!(9_007_199_254_740_992_u64)),"block":block()}))),
         ("block extra", parses::<Credit>, with_lease(json!({"rail":RAIL,"identity":identity(),"block":json!({"hash":HASH,"height":1,"extra":1})}))),
         ("occurrence zero", parses::<Removed>, with_lease(json!({"identity":identity(),"occurrence":0}))),
+        ("prepared change above 2^53 - 1", parses::<Prepared>, prepared().tap("change", json!(9_007_199_254_740_992_u64))),
+        ("prepared change negative", parses::<Prepared>, prepared().tap("change", json!(-1))),
+        ("prepared change fractional", parses::<Prepared>, prepared().tap("change", json!(1.5))),
+        ("prepared change text", parses::<Prepared>, prepared().tap("change", json!("1"))),
         ("occurrence above 2^53 - 1", parses::<Removed>, with_lease(json!({"identity":identity(),"occurrence":9_007_199_254_740_992_u64}))),
         ("pending attempt id above 2^53 - 1", parses::<Pending>, with_lease(json!({"rail":RAIL,"deposits":[],"attempts":[{"id":9_007_199_254_740_992_u64,"attempt":1,"confirmations":0}]}))),
         ("pending attempt above 2^53 - 1", parses::<Pending>, with_lease(json!({"rail":RAIL,"deposits":[],"attempts":[{"id":1,"attempt":9_007_199_254_740_992_u64,"confirmations":0}]}))),
@@ -389,6 +393,19 @@ fn invalid() -> Vec<InvalidCase> {
         ("verified_run bucket control", parses::<VerifiedRunSubmission>, verified_run().tap("bucket", json!("a\u{0}b"))),
         ("verified_run bucket not text", parses::<VerifiedRunSubmission>, verified_run().tap("bucket", json!(1))),
     ]
+}
+
+fn prepared() -> Value {
+    with_lease(json!({
+        "id":1,
+        "attempt":1,
+        "kind":"send",
+        "tx":"00",
+        "txid":TXID,
+        "network_fee":"1",
+        "change":null,
+        "expiry":"2026-01-01T00:00:00.000000Z",
+    }))
 }
 
 fn reconcile() -> Value {
@@ -483,6 +500,23 @@ fn record_numbers_at_two_to_the_fifty_three_minus_one_parse() {
         parses::<VerifiedRunSubmission>(verified_run().tap("seq", json!(max))),
         "a verified run seq of 2^53 - 1"
     );
+}
+
+#[test]
+fn a_prepared_change_is_null_or_a_whole_number_up_to_two_to_the_fifty_three_minus_one() {
+    for (change, taken) in [
+        (json!(null), true),
+        (json!(0), true),
+        (json!(9_007_199_254_740_991_u64), true),
+        (json!(9_007_199_254_740_992_u64), false),
+        (json!(u64::MAX), false),
+    ] {
+        assert_eq!(
+            parses::<Prepared>(prepared().tap("change", change.clone())),
+            taken,
+            "a change of {change}"
+        );
+    }
 }
 
 #[test]
