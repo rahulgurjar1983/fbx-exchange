@@ -1,0 +1,17 @@
+{
+  "bitcoin_version": "30.2",
+  "bitcoin_platform": "x86_64-linux-gnu",
+  "bitcoin_release_url": "https://bitcoincore.org/bin/bitcoin-core-30.2",
+  "bitcoin_min_good_sigs": 3,
+  "verify_py_commit": "4d7d5f6b79d4c11c47e7a828d81296918fd11d4d",
+  "verify_py_url": "https://raw.githubusercontent.com/bitcoin/bitcoin/4d7d5f6b79d4c11c47e7a828d81296918fd11d4d/contrib/verify-binaries/verify.py",
+  "verify_py_sha256": "266cb05256d9300b19bc293c84e05c0c0192bf0a14fd2324d0eb6e24482cf06d",
+  "bitcoin_prune_mib": 150000,
+  "bitcoin_dbcache_mib": 4000,
+  "cloudwatch_agent_url": "https://amazoncloudwatch-agent.s3.amazonaws.com/ubuntu/amd64/1.300074.1b2005/amazon-cloudwatch-agent.deb",
+  "cloudwatch_agent_sha256": "3477032345ce3b325ed21269505f992813ee0508aafc516feb2eaf00f58270de",
+  "node_mount": "/srv/bitcoin",
+  "node_namespace": "fbx-pilot/node",
+  "measure_log_group": "fbx-pilot-node-measure",
+  "measure_log": "/var/log/fbx-node/measure.jsonl"
+}

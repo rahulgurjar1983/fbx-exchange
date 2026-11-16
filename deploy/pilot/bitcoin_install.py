@@ -1,0 +1,181 @@
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+from pathlib import Path
+
+INTEGRITY = 1
+TOOLING = 2
+FINGERPRINT = re.compile(r"[0-9A-F]{40}")
+SIGDATA = re.compile(r"^SigData\('([0-9A-F]{16,40})', '(.*)', trusted=(True|False), status='([a-z]*)'\)$")
+
+
+def refuse(code, message):
+    print(f"REFUSED: {message}", file=sys.stderr)
+    sys.exit(code)
+
+
+def sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def gpg(home, *args):
+    return subprocess.run(["gpg", "--homedir", str(home), "--batch", "--no-tty", *args], capture_output=True, text=True)
+
+
+def pinned_fingerprints(builders):
+    path = builders / "fingerprints"
+    if not path.is_file():
+        refuse(TOOLING, f"{path} is missing")
+    pins = [line.split("#", 1)[0].strip() for line in path.read_text().splitlines()]
+    pins = [p for p in pins if p]
+    bad = [p for p in pins if not FINGERPRINT.fullmatch(p)]
+    if bad or not pins:
+        refuse(TOOLING, f"{path} must list 40-digit upper-case fingerprints, one a line: {bad or 'none'}")
+    return set(pins)
+
+
+def keyring(home, builders, pins):
+    keys = sorted(builders.glob("*.gpg"))
+    if not keys:
+        refuse(TOOLING, f"no builder keys in {builders}")
+    for key in keys:
+        r = gpg(home, "--import", str(key))
+        if r.returncode != 0:
+            refuse(INTEGRITY, f"gpg could not import {key.name}: {r.stderr.strip()}")
+    listing = gpg(home, "--with-colons", "--fixed-list-mode", "--list-keys")
+    if listing.returncode != 0:
+        refuse(TOOLING, f"gpg could not list the builder keys: {listing.stderr.strip()}")
+    primaries, key_ids, kind = set(), set(), None
+    for line in listing.stdout.splitlines():
+        fields = line.split(":")
+        if fields[0] in ("pub", "sub"):
+            kind = fields[0]
+        elif fields[0] == "fpr":
+            key_ids.add(fields[9][-16:])
+            if kind == "pub":
+                primaries.add(fields[9])
+            kind = None
+    if primaries != pins:
+        refuse(INTEGRITY, f"the builder keys are not the pinned ones: extra {sorted(primaries - pins)}, missing {sorted(pins - primaries)}")
+    return key_ids
+
+
+def signers(report, key_ids, min_good):
+    untrusted = report.get("good_untrusted_sigs") or []
+    if untrusted:
+        refuse(INTEGRITY, f"good signatures from keys outside the pinned list: {untrusted}")
+    counted = []
+    for text in report.get("good_trusted_sigs") or []:
+        m = SIGDATA.match(text)
+        if not m:
+            refuse(INTEGRITY, f"verify.py reported a signature this installer cannot read: {text}")
+        key, name, _, status = m.groups()
+        if key[-16:] in key_ids and status != "revoked":
+            counted.append({"key": key, "name": name, "status": status or "good"})
+    if len(counted) < min_good:
+        refuse(INTEGRITY, f"{len(counted)} good signatures from pinned, unrevoked builder keys; at least {min_good} are required")
+    return counted
+
+
+def unpack(tarball, version, work):
+    with tarfile.open(tarball) as tar:
+        tar.extractall(work, filter="data")
+    bindir = work / f"bitcoin-{version}" / "bin"
+    found = {}
+    for name in ("bitcoind", "bitcoin-cli"):
+        path = bindir / name
+        if not path.is_file():
+            refuse(INTEGRITY, f"the tarball has no bitcoin-{version}/bin/{name}")
+        found[name] = path
+    r = subprocess.run([str(found["bitcoind"]), "-version"], capture_output=True, text=True)
+    first = (r.stdout.splitlines() or [""])[0]
+    if r.returncode != 0 or not re.search(rf"(^|\s)v{re.escape(version)}(\.0)?(\s|$)", first):
+        refuse(INTEGRITY, f"bitcoind -version says {first!r}, not v{version}")
+    return found
+
+
+def install(found, prefix):
+    bindir = prefix / "bin"
+    bindir.mkdir(parents=True, exist_ok=True)
+    changed = []
+    for name, source in found.items():
+        target = bindir / name
+        if target.is_file() and sha256(target) == sha256(source):
+            continue
+        part = bindir / f".{name}.part"
+        shutil.copyfile(source, part)
+        os.chmod(part, 0o755)
+        os.replace(part, target)
+        changed.append(str(target))
+    return changed
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Install Bitcoin Core only from a release that verify.py accepts with pinned builder keys.")
+    parser.add_argument("--release-dir", required=True, type=Path, help="holds the tarball, SHA256SUMS and SHA256SUMS.asc")
+    parser.add_argument("--version", required=True)
+    parser.add_argument("--platform", default="x86_64-linux-gnu")
+    parser.add_argument("--verify-py", required=True, type=Path)
+    parser.add_argument("--verify-py-sha256", required=True)
+    parser.add_argument("--builders", required=True, type=Path)
+    parser.add_argument("--min-good-sigs", type=int, default=3)
+    parser.add_argument("--prefix", required=True, type=Path)
+    args = parser.parse_args()
+
+    for tool in ("gpg", "gpgconf"):
+        if shutil.which(tool) is None:
+            refuse(TOOLING, f"{tool} is required")
+    if args.min_good_sigs < 3:
+        refuse(TOOLING, "--min-good-sigs must be at least 3")
+    tarball = args.release_dir / f"bitcoin-{args.version}-{args.platform}.tar.gz"
+    sums = args.release_dir / "SHA256SUMS"
+    asc = args.release_dir / "SHA256SUMS.asc"
+    for path in (tarball, sums, asc, args.verify_py):
+        if not path.is_file():
+            refuse(TOOLING, f"{path} is missing")
+    if sha256(args.verify_py) != args.verify_py_sha256:
+        refuse(INTEGRITY, f"{args.verify_py} is not the pinned verify.py")
+
+    pins = pinned_fingerprints(args.builders)
+    home = Path(tempfile.mkdtemp(prefix="fbx-gnupg-"))
+    work = Path(tempfile.mkdtemp(prefix="fbx-core-"))
+    try:
+        os.chmod(home, 0o700)
+        key_ids = keyring(home, args.builders, pins)
+        run = subprocess.run(
+            [sys.executable, "-I", str(args.verify_py.resolve()), "--json", "--min-good-sigs", str(args.min_good_sigs),
+             "--trusted-keys", ",".join(sorted(key_ids)), "bin", "--sums-sig-file", str(asc.resolve()), str(sums.resolve()), str(tarball.resolve())],
+            capture_output=True, text=True, cwd=work, env={**os.environ, "GNUPGHOME": str(home), "LANGUAGE": "en"})
+        if run.returncode != 0:
+            last = (run.stderr.strip().splitlines() or ["no output"])[-1]
+            refuse(INTEGRITY, f"verify.py exited {run.returncode}: {last}")
+        try:
+            report = json.loads(run.stdout)
+        except json.JSONDecodeError:
+            refuse(INTEGRITY, "verify.py did not print its JSON report")
+        digest = sha256(tarball)
+        if report.get("verified_binaries") != {str(tarball.resolve()): digest}:
+            refuse(INTEGRITY, f"verify.py did not verify exactly {tarball.name} at {digest}: {report.get('verified_binaries')}")
+        counted = signers(report, key_ids, args.min_good_sigs)
+        found = unpack(tarball, args.version, work)
+        changed = install(found, args.prefix)
+    finally:
+        subprocess.run(["gpgconf", "--homedir", str(home), "--kill", "all"], capture_output=True)
+        shutil.rmtree(home, ignore_errors=True)
+        shutil.rmtree(work, ignore_errors=True)
+    print(json.dumps({"tarball": tarball.name, "sha256": digest, "signers": counted, "changed": changed}, sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()
