@@ -15,7 +15,7 @@ pub use book::{Final, Resume, Settled};
 pub use error::{Reason, WriterError};
 pub use ledgers::{
     AttemptView, ChainReading, Cut, DepositState, DepositView, Disposed, DispositionView,
-    FailureView, KeyView, Landing, OutcomeView, Watch, WithdrawalState, WithdrawalView,
+    FailureView, KeyView, Landing, OutcomeView, RailState, Watch, WithdrawalState, WithdrawalView,
     identity_json,
 };
 pub use snapshot::FORMAT as SNAPSHOT_FORMAT;

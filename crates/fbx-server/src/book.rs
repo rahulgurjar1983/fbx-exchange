@@ -900,10 +900,11 @@ impl Book {
     pub(crate) fn recovered(
         &mut self,
         at: UtcMicros,
-        generation: fbx_journal::Generation,
+        position: fbx_journal::Position,
     ) -> Result<(), WriterError> {
         if let Some(ledgers) = self.ledgers.as_mut() {
-            ledgers.recover_inventory(generation)?;
+            ledgers.recover_inventory(position.generation())?;
+            ledgers.region_loss_paused(position);
         }
         self.recovered_at = Some(at);
         Ok(())

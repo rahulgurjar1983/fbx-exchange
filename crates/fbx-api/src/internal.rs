@@ -98,6 +98,11 @@ pub fn custody_api(service: crate::http::ServiceHandle) -> Router {
             "/internal/v1/failure_reversed",
             axum::routing::post(failure_reversed),
         )
+        .route(
+            "/internal/v1/funding_stop",
+            axum::routing::post(funding_stop),
+        )
+        .route("/internal/v1/journal", axum::routing::get(journal))
         .route("/internal/v1/lease", axum::routing::post(lease))
         .route("/internal/v1/paid_twice", axum::routing::post(paid_twice))
         .route(
@@ -106,7 +111,13 @@ pub fn custody_api(service: crate::http::ServiceHandle) -> Router {
         )
         .route("/internal/v1/pending", axum::routing::post(pending))
         .route("/internal/v1/prepared", axum::routing::post(prepared))
+        .route("/internal/v1/rail_pause", axum::routing::post(rail_pause))
+        .route("/internal/v1/rail_state", axum::routing::get(rail_state))
         .route("/internal/v1/reconcile", axum::routing::post(reconcile))
+        .route(
+            "/internal/v1/reference_price",
+            axum::routing::get(reference_price),
+        )
         .route("/internal/v1/removed", axum::routing::post(removed))
         .route("/internal/v1/reopened", axum::routing::post(reopened))
         .route("/internal/v1/sent", axum::routing::post(sent))
@@ -644,6 +655,95 @@ async fn withdrawals(
             StatusCode::OK,
             axum::Json(crate::internal_protocol::withdrawals_answer(&listed)),
         ),
+        Err(error) => failed(&error),
+    }
+}
+
+async fn journal(
+    State(service): State<crate::http::ServiceHandle>,
+    query: Result<axum::extract::Query<BTreeMap<String, String>>, QueryRejection>,
+) -> Reply {
+    let Ok(axum::extract::Query(query)) = query else {
+        return malformed();
+    };
+    if !query.is_empty() {
+        return malformed();
+    }
+    match service.journal().await {
+        Ok(answer) => (StatusCode::OK, axum::Json(answer)),
+        Err(error) => failed(&error),
+    }
+}
+
+async fn reference_price(
+    State(service): State<crate::http::ServiceHandle>,
+    query: Result<axum::extract::Query<crate::internal_protocol::AssetQuery>, QueryRejection>,
+) -> Reply {
+    let Ok(axum::extract::Query(query)) = query else {
+        return malformed();
+    };
+    match service.reference_price(query.asset.0).await {
+        Ok(Some(price)) => (
+            StatusCode::OK,
+            axum::Json(crate::internal_protocol::reference_price_answer(price)),
+        ),
+        Ok(None) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(json!({"code": "price"})),
+        ),
+        Err(error) => failed(&error),
+    }
+}
+
+async fn rail_state(
+    State(service): State<crate::http::ServiceHandle>,
+    query: Result<axum::extract::Query<crate::internal_protocol::RailQuery>, QueryRejection>,
+) -> Reply {
+    let Ok(axum::extract::Query(query)) = query else {
+        return malformed();
+    };
+    match service.rail_state(query.rail.0).await {
+        Ok(state) => (
+            StatusCode::OK,
+            axum::Json(crate::internal_protocol::rail_state_answer(&state)),
+        ),
+        Err(error) => failed(&error),
+    }
+}
+
+async fn rail_pause(
+    State(service): State<crate::http::ServiceHandle>,
+    request: Result<axum::Json<crate::internal_protocol::RailPause>, JsonRejection>,
+) -> Reply {
+    let Ok(axum::Json(request)) = request else {
+        return malformed();
+    };
+    match service
+        .custody_rail_pause_answer(
+            request.holder.0,
+            request.token,
+            request.rail.0,
+            request.cause.0,
+        )
+        .await
+    {
+        Ok(answer) => answered(answer.position, answer.first),
+        Err(error) => failed(&error),
+    }
+}
+
+async fn funding_stop(
+    State(service): State<crate::http::ServiceHandle>,
+    request: Result<axum::Json<crate::internal_protocol::FundingStop>, JsonRejection>,
+) -> Reply {
+    let Ok(axum::Json(request)) = request else {
+        return malformed();
+    };
+    match service
+        .custody_funding_stop_answer(request.holder.0, request.token, request.rail.0, request.on)
+        .await
+    {
+        Ok(answer) => answered(answer.position, answer.first),
         Err(error) => failed(&error),
     }
 }
