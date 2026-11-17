@@ -376,7 +376,7 @@ digits, `_` and `-` only. That is why times are integers and positions are token
   read from the order's own records. So every kept fold has a size bounded by the list
   maximum, whatever the order's history. `GET /v1/fills` pages the same way, by position, by
   `order`, and by outcome time, and folds nothing. The seal fields of `GET /v1/markets` are
-  found by binary search and list at most 100 skips. A read that cannot compute a quantity
+  found by binary search and list at most `fbx_budget::SEAL_SKIPS_SHOWN` (100) skips. A read that cannot compute a quantity
   answers 503 `records_unavailable`. No checked record yields one: a read either repeats, on
   the same records, a sum the record's check already made, or cannot overflow (an average
   divides before it scales to 4 places), and the journal encodes no time past the year 9999,
@@ -412,8 +412,9 @@ digits, `_` and `-` only. That is why times are integers and positions are token
 Who: anyone. `{time, clock}`: `time` is the server's synchronised clock now, as the journal
 writes times; `clock` is `{synced, error_ns}` from the last chrony reading (spec 1 Records 7).
 It reflects no record and waits for nothing. A clock reading that cannot be written as a time
-(after the year 9999) answers 503 `clock`; `seals_at` and `next_at` are then `null`, and the
-seal state shows `paused` with reason `clock`.
+(after the year 9999) answers 503 `clock`; `seals_at` and `next_at` are then `null` whatever
+seal time the schedule last held, and the seal state shows `paused` with reason `clock`. Reads
+of the views still answer while the projection holds.
 
 ### Seal state in `GET /v1/markets`
 
@@ -428,7 +429,7 @@ which is also the answer's watermark; while the projection is `building` or `bro
 | `after_outcome_of` | while a batch awaits its outcome, that batch (spec 1 rule 4) |
 | `last_seal` | `{batch, scheduled, time}` from the newest `seal` |
 | `last_outcome` | `{batch, position, result, time}` from the newest `outcome` |
-| `skipped` | the `seal_skipped` records since the newest seal, newest first, at most 100, each `{position, scheduled, reason}`; reserves stay held through them (spec 1 rule 4) |
+| `skipped` | the `seal_skipped` records since the newest seal, newest first, at most `fbx_budget::SEAL_SKIPS_SHOWN` (100), each `{position, scheduled, reason}`; reserves stay held through them (spec 1 rule 4) |
 
 ### Lost answers: what to resend and what to read
 
@@ -676,7 +677,7 @@ means A and B, each with orders, fills and requests, B's interleaved with A's.
     that each need 999 records folded at its as-of position folds fewer than 1,000, and a
     limit-2 page fewer than 2,000 (`a_page_folds_only_the_orders_it_shows`). After 5,000
     queued cancel-alls against one order, its fold and every kept fold hold at most 2,000
-    entries (`a_kept_fold_has_a_bounded_size`). From a pinned seed, an order's records mixing
+    entries, counted over every collection a fold has (`a_kept_fold_has_a_bounded_size`). From a pinned seed, an order's records mixing
     modifies, queued and refused requests, cancel-alls, fills, fee releases and a replace, across
     a recovery that orphans a suffix, fold from the kept folds to what a full fold gives at
     every multiple of 1,000 records and one either side (`a_fold_from_a_checkpoint_equals_a_full_fold`).
@@ -732,7 +733,13 @@ means A and B, each with orders, fills and requests, B's interleaved with A's.
     listed; nothing past its watermark. In an outage `GET /v1/markets` answers 503
     `records_unavailable`, as today
     (`market_seal_state_shows_faults_and_skips`). `GET /v1/time` answers the clock's time and
-    health, and `synced` false in a fault (`time_answers_the_clock_and_its_health`).
+    health, and `synced` false in a fault (`time_answers_the_clock_and_its_health`). With a
+    scheduled seal held and the clock then past `9999-12-31T23:59:59.999999Z`, `GET /v1/time`
+    is 503 `clock`, `GET /v1/markets` shows `paused` `clock` with `next_at` `null`, and an
+    unsealed order's `seals_at` is `null` in its detail and in the list
+    (`a_clock_past_year_9999_is_a_clock_fault`). With 100 and with 101 skips since the newest
+    seal, the list holds the newest 100, newest first, and as of an older position it holds
+    the 100 before that position (`the_seal_state_lists_the_newest_skips`).
 16. **Resends.** A repeated place answers the first and writes nothing. A cancel resent while
     the order is unsealed is refused `already_cancelled` at once. A cancel resent while it is
     sealed writes a second `request_queued`; after an unfilled outcome the first is `applied`
