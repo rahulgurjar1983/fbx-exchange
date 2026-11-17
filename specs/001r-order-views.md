@@ -444,8 +444,9 @@ Server-Sent Events (section 7). One event per record that changes any of the cal
 - **Where it starts.** At the resume position. With none, at the head, sending only later
   records.
 - **Replay, then live, with no gap.** The server takes the head H (section 2) at connect, sends
-  every record of the caller's after the resume position through H from the journal, then every
-  later record as the head passes it. Each record is sent once per connection, in
+  every event the rules above select for the caller after the resume position through H from the
+  journal (its own records, and each seal or outcome that changed one of its views), then every
+  later such event as the head passes it. Each record is sent once per connection, in
   journal order. Across reconnects delivery is at least once: a client drops an event whose
   position it already has.
 - **A bad position** is checked as a list's `after` is (section 3). One malformed, future or of
@@ -619,10 +620,13 @@ means A and B, each with orders, fills and requests, B's interleaved with A's.
     recovery. After a restart, and after a restore from the bucket alone, every view is the same
     and no orphaned entry appears; until the scan reaches the head each route answers 503
     `building` (`order_views_are_rebuilt_from_the_whole_verified_chain`). A segment the index
-    names, removed from the bucket, and another with a changed byte: each scan stops with
+    names, removed from the bucket, and another with a changed byte, each while the writer runs on
+  a complete local journal it has already restored: each projection scan stops with
     `broken`, `at` the segment's first position token and `segment` its key; `GET /v1/markets`
     still answers, with that `views` and its record fields `null`; a restart with the segment
-    put back serves again (`a_missing_or_invalid_segment_breaks_the_views_but_not_markets`).
+    put back serves again (`a_missing_or_invalid_segment_breaks_the_views_but_not_markets`). A
+    writer restore from a bucket missing that segment does not start the server, as spec 1
+    Records 6 says (`a_restore_missing_a_segment_does_not_start`).
 14. **A broken journal.** A record that breaks the outcome transaction order, planted once before
     a start and once while the server consumes new records: every projection-backed route and
     the stream answer the same 503 `broken` body with `at`, `GET /v1/markets` shows `views`
@@ -652,7 +656,8 @@ means A and B, each with orders, fills and requests, B's interleaved with A's.
     within 5 seconds is refused 401 `nonce`, and after more than 5 seconds 401 `timestamp`; a
     signed request with `Last-Event-ID` is 400 `unsigned_header`. A seal, a no-trade and a hold,
     each with no request of A's between, each reach A's stream as one event carrying A's changed
-    orders, and an account with no open order gets none of them. A browser session
+    orders, and an account with no open order gets none of them. A client disconnected across a
+    seal and an outcome that change its orders gets both events on reconnect. A browser session
     resumes with `Last-Event-ID`. B's records never reach A's stream; an orphaned id gets one
     `off_chain` event and a close; a revoked key's stream closes
     (`the_stream_replays_resumes_and_isolates_accounts`).
