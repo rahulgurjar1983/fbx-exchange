@@ -1007,6 +1007,26 @@ enum Fail {
 
 type Mono = Arc<dyn Fn() -> Duration + Send + Sync>;
 
+/// The service clock's monotonic time, as a `governor` clock, so a limiter refills on the clock
+/// the service runs on (spec 1k section 2).
+#[derive(Clone)]
+struct MonoClock(Mono);
+
+impl governor::clock::Clock for MonoClock {
+    type Instant = Duration;
+
+    fn now(&self) -> Duration {
+        (self.0)()
+    }
+}
+
+type KeyManagement = governor::RateLimiter<
+    AccountId,
+    governor::state::keyed::HashMapStateStore<AccountId>,
+    MonoClock,
+    governor::middleware::NoOpMiddleware<Duration>,
+>;
+
 struct AppState {
     #[cfg(feature = "test-util")]
     answer_wait_for_test: Mutex<Option<Duration>>,
@@ -1024,7 +1044,7 @@ struct AppState {
     seal_interval_ms: u64,
     custody_lease_ms: u64,
     rate: Mutex<Buckets<AccountId>>,
-    key_management: Mutex<crate::sign_in::Keyed<AccountId>>,
+    key_management: Mutex<KeyManagement>,
     withdrawal: Mutex<crate::sign_in::Keyed<AccountId>>,
     rails: Vec<fbx_journal::Rail>,
     config: AppConfig,
@@ -1749,6 +1769,7 @@ impl App {
         let (commands, rx) = mpsc::channel(1_024);
         let ticks = Arc::clone(&clock);
         let mono: Mono = Arc::new(move || ticks.monotonic());
+        let key_clock = MonoClock(Arc::clone(&mono));
         let seal_interval_ms =
             u64::try_from(service.seal_interval.as_millis()).expect("a seal interval in range");
         let custody_lease_ms =
@@ -1803,7 +1824,7 @@ impl App {
                         config.key_management_burst,
                         fbx_budget::KEY_MANAGEMENT_WINDOW,
                     ),
-                    crate::sign_in::TokioClock,
+                    key_clock,
                 )),
                 withdrawal: withdrawal_limiter(&config),
                 rails,
