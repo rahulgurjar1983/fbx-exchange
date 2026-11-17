@@ -154,6 +154,9 @@ segment_count() {
 mc() {
   timeout 60 "${compose[@]}" exec -T minio sh -c 'MC_HOST_local="http://$MINIO_ROOT_USER:$MINIO_ROOT_PASSWORD@127.0.0.1:9000" mc "$@"' mc "$@"
 }
+storage_setup() {
+  timeout 120 "${compose[@]}" exec -T minio sh -c 'set -a; . /dev/stdin; set +a; exec fbx-storage-setup'
+}
 app_mc() {
   timeout 60 "${compose[@]}" exec -T minio sh -c 'MC_HOST_app="http://fbx-exchange:$(cat)@127.0.0.1:9000" mc "$@"' mc "$@" \
     < <(sed -n 's/^AWS_SECRET_ACCESS_KEY=//p' "$FBX_SECRETS/exchange.env")
@@ -185,7 +188,7 @@ app_mc ls app/fbx-journal >/dev/null \
 mc admin policy attach local consoleAdmin --user fbx-exchange >/dev/null
 marker_secret="$(openssl rand -hex 16)"
 mc admin user svcacct add local fbx-exchange --access-key fbx-smoke-marker --secret-key "$marker_secret" >/dev/null
-must "the storage setup does not run a second time" timeout 120 "${compose[@]}" run --rm -T storage
+must "the storage setup does not run a second time" storage_setup <"$FBX_SECRETS/storage.env"
 mc admin user svcacct info local fbx-smoke-marker >/dev/null \
   || { echo "FAIL: the second storage setup removed fbx-exchange (its service account is gone)" >&2; exit 1; }
 mc admin user svcacct rm local fbx-smoke-marker >/dev/null
@@ -195,11 +198,11 @@ denied "the exchange's storage user making a bucket after a second setup" "Acces
 mc admin group add local fbx-admins fbx-exchange >/dev/null
 mc admin policy attach local consoleAdmin --group fbx-admins >/dev/null
 denied "a storage setup with fbx-exchange in a group" "is in a group" \
-  timeout 120 "${compose[@]}" run --rm -T -e "FBX_S3_SECRET=$(openssl rand -hex 24)" storage
+  storage_setup < <(cat "$FBX_SECRETS/storage.env"; echo "FBX_S3_SECRET=$(openssl rand -hex 24)")
 app_mc ls app/fbx-journal >/dev/null \
   || { echo "FAIL: a refused storage setup changed the exchange's storage secret" >&2; exit 1; }
 mc admin group rm local fbx-admins fbx-exchange >/dev/null
-must "the storage setup does not run once fbx-exchange is out of the group" timeout 120 "${compose[@]}" run --rm -T storage
+must "the storage setup does not run once fbx-exchange is out of the group" storage_setup <"$FBX_SECRETS/storage.env"
 app_mc ls app/fbx-journal >/dev/null \
   || { echo "FAIL: after the second setup the exchange's storage user cannot list its bucket" >&2; exit 1; }
 archived_before="$(segment_count)"

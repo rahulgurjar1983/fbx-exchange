@@ -146,6 +146,7 @@ jobs:
           check/host_key_selftest.sh
           check/timing_literals_selftest.sh
           check/docker_smoke_selftest.sh
+          check/storage_setup_selftest.sh
           python3 -I check/page_e2e/waits_selftest.py
           python3 check/timing_literals.py
           python3 check/ci_jobs.py
