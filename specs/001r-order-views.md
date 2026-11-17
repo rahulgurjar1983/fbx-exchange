@@ -152,7 +152,8 @@ times one lot is one micro-USDT, so quote amounts are exact. Sums use 128-bit in
 | `fee_reserved` | micro-USDT the order holds for its fee, a decimal string | a buy holds its joining batch's fee from entry until that batch's outcome, an immediate cancel or a replacement; otherwise `"0"` (below) |
 | `fee_released` | micro-USDT outcomes gave back, a decimal string | the sum of the order's `fee_released.released` |
 
-**Invariant, for every accepted order:** `lots = filled_lots + cut_lots + remaining_lots`. An
+**Invariant, for every accepted order:** `lots = filled_lots + cut_lots + remaining_lots`; a
+record that would break it is a break (section 2). An
 immediate cancel's fee release is inside its balance block, which names no order (record format
 1, "Fee releases"), so `fee_released` counts outcome releases only.
 
@@ -236,7 +237,15 @@ rules of section 1. It never reads the writer's live state.
   - a record that does not parse, does not chain to its `prev`, or breaks the outcome
     transaction order, two fills of one outcome out of ascending order id included (record
     format 1, "Records 4's order");
-  - a journal that ends before the acknowledged head: `at` is the first position missing;
+  - a journal that ends before the acknowledged head: `at` is the first position missing. Its
+    sequence number follows the last record taken (1 for an empty journal); its generation is
+    the one the segment index gives that sequence number, or the acknowledged head's when it is
+    the acknowledged head itself. When neither gives it, as when a recovery's first record is
+    lost with its segment row, no position is invented: `at` names the last record taken
+    (`null` for an empty journal) and the body adds `acknowledged`, the acknowledged head's
+    position token;
+  - a record whose quantities do not fit: a fill or a size cut past the order's remaining lots,
+    or a sum past its integer type. The projection checks every sum and never clamps one;
   - a segment the archive's segment index names (the walk spec 1n's verifier uses) that the
     bucket lacks or whose digest fails.
 
@@ -252,7 +261,8 @@ rules of section 1. It never reads the writer's live state.
   chain. A writer restore that cannot load a segment fails as spec 1 Records 6 says: then the
   server does not start at all, and nothing here is served.
 - **Health in `GET /v1/markets`.** It gains `views`: `{"state":"ready"}`, `{"state":"building"}`,
-  or `{"state":"broken","at":…,"segment":…}` with the two fields of the 503 body. Its static
+  or `{"state":"broken","at":…,"segment":…}` with the two fields of the 503 body, and
+  `acknowledged` when the 503 body has it. Its static
   fields (market, tick, lot, interval, fee, maximum lots, and slice B's rules) are always shown.
   While `building` or `broken`, `seal.last_seal`, `seal.last_outcome`, `seal.after_outcome_of`
   and `seal.skipped` are `null`, and `seal.state` is the live pause if there is one, else
@@ -355,10 +365,14 @@ digits, `_` and `-` only. That is why times are integers and positions are token
   ended after its as-of position, and a `status=closed` page skips them, so a first page does
   neither. A `start` or `end` page is narrowed by a binary search while the account's entry
   times rise with their positions, as the writer stamps them within a run (spec 1 Records 2);
-  after a clock stepped back across a restart it visits every entry of the range. An order's
-  fold through its newest record is kept, so a page as of the head folds nothing; an older
-  as-of position folds that order's records up to it. `GET /v1/fills` pages the same way, by
-  position, by `order`, and by outcome time.
+  after a clock stepped back across a restart it visits every entry of the range. Each order
+  keeps its fold through its newest record, and one after every
+  `fbx_budget::FOLD_CHECKPOINT_EVERY` (1,000) of its records. An answer as of the head folds
+  nothing; one as of an older position starts from the newest kept fold at or before it and
+  folds fewer than 1,000 of the order's records, so a page folds fewer than `limit` × 1,000.
+  `GET /v1/fills` pages the same way, by position, by `order`, and by outcome time. A read
+  that cannot compute a quantity, which a checked record never yields, answers 503
+  `records_unavailable`.
 - Each fill: `id` (the `fill` record's position; a buy's is its trade report's transaction id,
   spec 1 rule 13), `order`, `market`, `side`, `batch`, `outcome` (position), `price`, `lots`,
   `quote` (`price × lots` micro-USDT), `fee`, `liquidity`, and `time`: the execution time, the
@@ -643,7 +657,12 @@ means A and B, each with orders, fills and requests, B's interleaved with A's.
     409 `off_chain` (`a_forged_generation_is_not_an_orphan`). A page with `limit` 1 on an account
     of 2,000 orders, filtered so that none or one matches, visits at most a few entries more than
     its limit, and an order with more fills than the list maximum shows the first 1,000 and
-    `fills_more` (`a_page_visits_about_its_limit_and_nested_lists_are_capped`).
+    `fills_more` (`a_page_visits_about_its_limit_and_nested_lists_are_capped`). A limit-1 page
+    as of a position before most of an order's 5,000 records folds fewer than 1,000 of them
+    (`an_old_as_of_folds_less_than_one_checkpoint_span`). An order with no fills or requests,
+    exactly 1,000 of each, and 1,001 of each shows at most 1,000 of each with the totals in
+    `fill_count` and `request_count`, and `fills_more` only past 1,000
+    (`nested_lists_are_capped_at_none_the_cap_and_one_more`).
 11. **Two accounts.** For A: lists, counts, embedded fills and requests, every filter and every
     cursor show only A's; B's order id read by A, and as A's `order=` filter, is 404 `not_found`,
     the same as an unknown id; a cursor A builds from B's positions returns only A's entries. A's
@@ -677,7 +696,12 @@ means A and B, each with orders, fills and requests, B's interleaved with A's.
     descending order id, in a chain and bucket otherwise whole, break the views at the second
     (`two_fills_out_of_order_break_the_views`); a journal whose rows end before the
     acknowledged head breaks them at the first missing position, and never serves or spins
-    (`a_journal_short_of_the_acknowledged_head_breaks_the_views`). A read held while the
+    (`a_journal_short_of_the_acknowledged_head_breaks_the_views`); that position is in the
+    new generation when the lost record starts it, is the launch position for an empty
+    journal, and when no segment row gives it, `at` is the last record taken with
+    `acknowledged` (`a_short_journal_names_its_first_missing_position`). A fill past an order's
+    remaining lots and a size cut past them are breaks at that record
+    (`a_quantity_that_does_not_fit_is_a_break`). A read held while the
     projection takes a page whose last record is bad answers 503 `broken`, never the page's
     earlier records (`a_read_never_sees_a_page_that_breaks`).
 15. **Seal state.** `GET /v1/markets` shows `scheduled` with `next_at`; `awaiting_outcome` with
