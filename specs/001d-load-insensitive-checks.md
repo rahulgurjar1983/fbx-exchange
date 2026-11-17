@@ -71,6 +71,17 @@ was. A red run must say what failed, or the only next step is a blind rerun.
   `FAIL` line of the `pg` call, called from its caller's line, and the caller's own, each with
   the command unexpanded.
 
+## 7. The key-management refill (issue #142)
+
+`the_key_management_limit_refills` (`crates/fbx-api/tests/http.rs`) sets a burst of 1 and 600
+a minute, a token every 100 ms, and needs its second request refused straight after the first.
+The `key_management` limiter read tokio's clock, wall time in that test, so two requests more
+than 100 ms apart on a loaded runner found the token back (CI run 44006231839, and three runs
+before it). The limiter now reads the service clock's monotonic time, as the per-account
+request limit does, and the test moves a `ManualClock`. With the clock still, the second
+request is refused. At 99 ms past the first request it is still refused; at 100 ms it is
+admitted. Real time does not enter the claim.
+
 ## Verify
 
 | Claim | Command | Pass |
