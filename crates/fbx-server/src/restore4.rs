@@ -221,6 +221,7 @@ async fn scan(
                     )));
                 }
                 scratch.inventory_recovery(at.time, record.position.generation());
+                scratch.region_loss_paused(record.position);
             }
             Body::Custody(event) => {
                 if let Err(why) = scratch.book_history(&record, event) {

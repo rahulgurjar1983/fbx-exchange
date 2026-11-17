@@ -29,6 +29,32 @@ pub fn reference(
     usable(&q, now).then_some(q.mid)
 }
 
+/// The custody service's price at `now` (spec 1o section 3, `reference_price`).
+///
+/// The highest of the last clearing price and the feed's mid, each counted only while it is at
+/// most [`fbx_budget::CUSTODY_PRICE_AGE`] old and at most [`fbx_budget::QUOTE_AHEAD`] ahead of
+/// `now`, with its age; none when neither counts. A price above 2^53 − 1 never counts.
+pub(crate) fn custody_price(
+    last_clear: Option<(Price, UtcMicros)>,
+    quote: Option<Quote>,
+    now: UtcMicros,
+) -> Option<(Price, Duration)> {
+    let counted = |(price, at): (Price, UtcMicros)| {
+        let age = Duration::from_micros(now.get().saturating_sub(at.get()));
+        let ahead = Duration::from_micros(at.get().saturating_sub(now.get()));
+        (age <= fbx_budget::CUSTODY_PRICE_AGE
+            && ahead <= fbx_budget::QUOTE_AHEAD
+            && price.ticks() <= MAX_JSON_INT)
+            .then_some((price, age))
+    };
+    let clear = last_clear.and_then(counted);
+    let feed = quote.map(|q| (q.mid, q.time)).and_then(counted);
+    [clear, feed]
+        .into_iter()
+        .flatten()
+        .max_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)))
+}
+
 pub(crate) fn usable(q: &Quote, now: UtcMicros) -> bool {
     let fresh =
         Duration::from_micros(now.get().saturating_sub(q.time.get())) < fbx_budget::QUOTE_AGE;

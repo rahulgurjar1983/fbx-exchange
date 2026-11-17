@@ -10,10 +10,11 @@ use fbx_journal::{
 use fbx_server::{
     DispositionView, Handled, Landing, Request, Resume, Writer, WriterError, identity_json,
 };
+use rand::RngExt;
 
 use crate::clock::{Clock, ClockHealth};
 use crate::feed::Feed;
-use crate::reference::reference;
+use crate::reference::{custody_price, reference};
 
 const ARCHIVE_EVERY: Duration = fbx_budget::ARCHIVE_EVERY;
 const OUTAGE_AFTER: Duration = fbx_budget::RECORDS_OUTAGE;
@@ -847,6 +848,70 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
         Ok(position)
     }
 
+    /// The hash of the journal's record at `seq` 1, read from the journal (spec 1o section 3,
+    /// `journal`).
+    ///
+    /// # Errors
+    /// Fails if the writer cannot read the journal.
+    pub async fn launch_hash(&mut self) -> Result<fbx_journal::RecordHash, CustodyError> {
+        self.writer
+            .launch_hash()
+            .await
+            .map_err(|e| CustodyError::Failed(e.to_string()))
+    }
+
+    /// Checks a custody lease and pauses the rail for `cause` in one service turn: the writer
+    /// answers the cause's record while it is live and otherwise journals a `rail_paused` with a
+    /// nonce of 128 random bits (spec 1o section 3, `rail_pause`).
+    ///
+    /// # Errors
+    /// Refuses a rail outside the journal's, a stale lease or a failed write.
+    pub async fn custody_rail_pause(
+        &mut self,
+        holder: u128,
+        token: i64,
+        rail: &str,
+        cause: &str,
+    ) -> Result<Position, CustodyError> {
+        self.journal_rail(rail)?;
+        self.check_custody(holder, token)?;
+        let reading = self.read();
+        let (now, _) = self.stamp(&reading);
+        let nonce: u128 = rand::rng().random();
+        let position = self
+            .writer
+            .rail_pause(rail, cause, nonce, now)
+            .await
+            .map_err(|e| custody_failure(&e))?;
+        self.wrote();
+        Ok(position)
+    }
+
+    /// Checks a custody lease and journals the rail's funding stop in one service turn (spec 1o
+    /// section 3, `funding_stop`).
+    ///
+    /// # Errors
+    /// Refuses a rail outside the journal's, a stale lease or a failed write.
+    pub async fn custody_funding_stop(
+        &mut self,
+        holder: u128,
+        token: i64,
+        rail: &str,
+        on: bool,
+    ) -> Result<Position, CustodyError> {
+        self.journal_rail(rail)?;
+        self.check_custody(holder, token)?;
+        let reading = self.read();
+        let (now, _) = self.stamp(&reading);
+        let position = self
+            .writer
+            .funding_stop(rail, on, now)
+            .await
+            .map_err(|e| custody_failure(&e))?;
+        self.wrote();
+        Ok(position)
+    }
+
     /// Checks a custody lease and allocates the asset's cut in one service turn. The call writes
     /// no record.
     ///
@@ -1316,6 +1381,18 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
             r.wall
         };
         reference(self.writer.last_clear(), self.feed.latest(), now)
+    }
+
+    /// The custody service's price now (spec 1o section 3, `reference_price`): the highest
+    /// exchange price at most 5 minutes old, with its age. While the clock is in a fault there
+    /// is none.
+    #[must_use]
+    pub fn custody_price(&self) -> Option<(Price, Duration)> {
+        let r = self.read();
+        if r.fault() {
+            return None;
+        }
+        custody_price(self.writer.last_clear(), self.feed.latest(), r.wall)
     }
 
     /// The last archive and snapshot failures.

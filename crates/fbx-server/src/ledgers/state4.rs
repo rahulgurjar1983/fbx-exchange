@@ -39,7 +39,7 @@ const fn quarantine_text(r: QuarantineReason) -> &'static str {
     }
 }
 
-const fn wallet_text(s: WalletStatus) -> &'static str {
+pub(super) const fn wallet_text(s: WalletStatus) -> &'static str {
     match s {
         WalletStatus::Pending => "pending",
         WalletStatus::Active => "active",

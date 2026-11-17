@@ -673,6 +673,64 @@ impl ServiceHandle {
         self.wait_for_head(answer).await
     }
 
+    /// Pauses a rail for a cause and waits for the archive to acknowledge the head left by the
+    /// call.
+    ///
+    /// # Errors
+    /// Refuses a stale lease, a rejected write, or an unavailable archive.
+    pub async fn custody_rail_pause_answer(
+        &self,
+        holder: u128,
+        token: i64,
+        rail: String,
+        cause: String,
+    ) -> Result<crate::internal_protocol::WriteAnswer<()>, crate::CustodyError> {
+        let (reply, receive) = oneshot::channel();
+        self.commands
+            .send(Command::CustodyRailPauseAnswer {
+                holder,
+                token,
+                rail,
+                cause,
+                reply,
+            })
+            .await
+            .map_err(|e| crate::CustodyError::Failed(e.to_string()))?;
+        let answer = receive
+            .await
+            .map_err(|e| crate::CustodyError::Failed(e.to_string()))??;
+        self.wait_for_head(answer).await
+    }
+
+    /// Changes a rail's funding stop and waits for the archive to acknowledge the head left by
+    /// the call.
+    ///
+    /// # Errors
+    /// Refuses a stale lease, a rejected write, or an unavailable archive.
+    pub async fn custody_funding_stop_answer(
+        &self,
+        holder: u128,
+        token: i64,
+        rail: String,
+        on: bool,
+    ) -> Result<crate::internal_protocol::WriteAnswer<()>, crate::CustodyError> {
+        let (reply, receive) = oneshot::channel();
+        self.commands
+            .send(Command::CustodyFundingStopAnswer {
+                holder,
+                token,
+                rail,
+                on,
+                reply,
+            })
+            .await
+            .map_err(|e| crate::CustodyError::Failed(e.to_string()))?;
+        let answer = receive
+            .await
+            .map_err(|e| crate::CustodyError::Failed(e.to_string()))??;
+        self.wait_for_head(answer).await
+    }
+
     /// Allocates an asset's cut. The call writes no record, so nothing waits for the archive.
     ///
     /// # Errors
@@ -960,6 +1018,58 @@ impl ServiceHandle {
         let (reply, receive) = oneshot::channel();
         self.commands
             .send(Command::Withdrawals { rail, reply })
+            .await
+            .map_err(|e| crate::CustodyError::Failed(e.to_string()))?;
+        receive
+            .await
+            .map_err(|e| crate::CustodyError::Failed(e.to_string()))?
+    }
+
+    /// Returns the journal's launch hash, whether it is mainnet, and its rails.
+    ///
+    /// # Errors
+    /// Refuses while records are out or the writer has stopped.
+    pub async fn journal(&self) -> Result<serde_json::Value, crate::CustodyError> {
+        let (reply, receive) = oneshot::channel();
+        self.commands
+            .send(Command::Journal { reply })
+            .await
+            .map_err(|e| crate::CustodyError::Failed(e.to_string()))?;
+        receive
+            .await
+            .map_err(|e| crate::CustodyError::Failed(e.to_string()))?
+    }
+
+    /// Returns the asset's reference price now, or `None` when the exchange has none.
+    ///
+    /// # Errors
+    /// Refuses while records are out or the writer has stopped.
+    pub async fn reference_price(
+        &self,
+        asset: fbx_journal::Asset,
+    ) -> Result<Option<(fbx_core::Price, Duration)>, crate::CustodyError> {
+        let (reply, receive) = oneshot::channel();
+        self.commands
+            .send(Command::ReferencePrice { asset, reply })
+            .await
+            .map_err(|e| crate::CustodyError::Failed(e.to_string()))?;
+        receive
+            .await
+            .map_err(|e| crate::CustodyError::Failed(e.to_string()))?
+    }
+
+    /// Returns a rail's flags, pause causes, house address and owner inventory.
+    ///
+    /// # Errors
+    /// Refuses a rail outside the journal's, and while records are out or the writer has
+    /// stopped.
+    pub async fn rail_state(
+        &self,
+        rail: String,
+    ) -> Result<fbx_server::RailState, crate::CustodyError> {
+        let (reply, receive) = oneshot::channel();
+        self.commands
+            .send(Command::RailState { rail, reply })
             .await
             .map_err(|e| crate::CustodyError::Failed(e.to_string()))?;
         receive
@@ -1284,6 +1394,33 @@ enum Command {
     Cursors {
         rail: String,
         reply: oneshot::Sender<Result<Vec<(fbx_journal::Feed, Block)>, crate::CustodyError>>,
+    },
+    Journal {
+        reply: oneshot::Sender<Result<serde_json::Value, crate::CustodyError>>,
+    },
+    ReferencePrice {
+        asset: fbx_journal::Asset,
+        reply: oneshot::Sender<Result<Option<(fbx_core::Price, Duration)>, crate::CustodyError>>,
+    },
+    RailState {
+        rail: String,
+        reply: oneshot::Sender<Result<fbx_server::RailState, crate::CustodyError>>,
+    },
+    CustodyRailPauseAnswer {
+        holder: u128,
+        token: i64,
+        rail: String,
+        cause: String,
+        reply:
+            oneshot::Sender<Result<crate::internal_protocol::WriteAnswer<()>, crate::CustodyError>>,
+    },
+    CustodyFundingStopAnswer {
+        holder: u128,
+        token: i64,
+        rail: String,
+        on: bool,
+        reply:
+            oneshot::Sender<Result<crate::internal_protocol::WriteAnswer<()>, crate::CustodyError>>,
     },
     CustodyPendingAnswer {
         holder: u128,
@@ -2228,9 +2365,7 @@ async fn run<C: Clock + 'static, F: Feed>(
                     Command::CustodyCursorAnswer { holder, token, rail, feed, position, reply } => { let _ = reply.send(custody_cursor_answer(&mut service, holder, token, &rail, feed, position).await); }
                     Command::CustodyCutAnswer { holder, token, asset, reply } => { let _ = reply.send(custody_cut_answer(&mut service, holder, token, asset).await); }
                     Command::CustodyReconcileAnswer { holder, token, asset, cut, reading, reply } => { let _ = reply.send(custody_reconcile_answer(&mut service, holder, token, asset, cut, reading).await); }
-                    Command::Watch { rail, reply } => { let _ = reply.send(watch(&service, &rail)); }
-                    Command::Withdrawals { rail, reply } => { let _ = reply.send(withdrawals(&service, &rail)); }
-                    Command::Cursors { rail, reply } => { let _ = reply.send(cursors(&service, &rail)); }
+                    command @ (Command::Watch { .. } | Command::Withdrawals { .. } | Command::Cursors { .. } | Command::Journal { .. } | Command::ReferencePrice { .. } | Command::RailState { .. } | Command::CustodyRailPauseAnswer { .. } | Command::CustodyFundingStopAnswer { .. }) => custody_command(&mut service, command).await,
                     Command::CustodyPendingAnswer { holder, token, rail, deposits, attempts, reply } => { let _ = reply.send(custody_pending_answer(&mut service, holder, token, &rail, deposits, attempts).await); }
                     Command::OperatorHouseAddressAnswer { rail, address, reply } => { let _ = reply.send(operator_house_address(&mut service, &rail, address).await); }
                     Command::OperatorSuspenseCreditAnswer { identity, occurrence, account, operator, evidence, reply } => { let _ = reply.send(operator_suspense_credit(&mut service, identity, occurrence, account, operator, evidence).await); }
@@ -2751,6 +2886,140 @@ fn cursors<C: Clock + 'static, F: Feed>(
     }
 }
 
+fn records_open<C: Clock + 'static, F: Feed>(
+    service: &Service<C, F>,
+) -> Result<(), crate::CustodyError> {
+    if service.outage() || !service.writer().lease_valid() {
+        Err(crate::CustodyError::Failed(
+            "records unavailable".to_owned(),
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+async fn custody_command<C: Clock + 'static, F: Feed>(
+    service: &mut Service<C, F>,
+    command: Command,
+) {
+    match command {
+        Command::Watch { rail, reply } => {
+            let _ = reply.send(watch(service, &rail));
+        }
+        Command::Withdrawals { rail, reply } => {
+            let _ = reply.send(withdrawals(service, &rail));
+        }
+        Command::Cursors { rail, reply } => {
+            let _ = reply.send(cursors(service, &rail));
+        }
+        Command::Journal { reply } => {
+            let _ = reply.send(journal(service).await);
+        }
+        Command::ReferencePrice { asset, reply } => {
+            let _ = reply.send(reference_price(service, asset));
+        }
+        Command::RailState { rail, reply } => {
+            let _ = reply.send(rail_state(service, &rail));
+        }
+        Command::CustodyRailPauseAnswer {
+            holder,
+            token,
+            rail,
+            cause,
+            reply,
+        } => {
+            let _ =
+                reply.send(custody_rail_pause_answer(service, holder, token, &rail, &cause).await);
+        }
+        Command::CustodyFundingStopAnswer {
+            holder,
+            token,
+            rail,
+            on,
+            reply,
+        } => {
+            let _ =
+                reply.send(custody_funding_stop_answer(service, holder, token, &rail, on).await);
+        }
+        other => other.reply(Err(Fail::Stopped)),
+    }
+}
+
+async fn journal<C: Clock + 'static, F: Feed>(
+    service: &mut Service<C, F>,
+) -> Result<serde_json::Value, crate::CustodyError> {
+    records_open(service)?;
+    let launch = service.launch_hash().await?;
+    let writer = service.writer();
+    Ok(crate::internal_protocol::journal_answer(
+        launch,
+        writer.mainnet(),
+        &writer.custody_rails(),
+    ))
+}
+
+fn reference_price<C: Clock + 'static, F: Feed>(
+    service: &Service<C, F>,
+    asset: fbx_journal::Asset,
+) -> Result<Option<(fbx_core::Price, Duration)>, crate::CustodyError> {
+    records_open(service)?;
+    Ok(match asset {
+        fbx_journal::Asset::Btc => service.custody_price(),
+        fbx_journal::Asset::Eth | fbx_journal::Asset::Trx | fbx_journal::Asset::Usdt => None,
+    })
+}
+
+fn rail_state<C: Clock + 'static, F: Feed>(
+    service: &Service<C, F>,
+    rail: &str,
+) -> Result<fbx_server::RailState, crate::CustodyError> {
+    records_open(service)?;
+    service.journal_rail(rail)?;
+    Ok(service.writer().rail_state(rail))
+}
+
+async fn custody_rail_pause_answer<C: Clock + 'static, F: Feed>(
+    service: &mut Service<C, F>,
+    holder: u128,
+    token: i64,
+    rail: &str,
+    cause: &str,
+) -> Result<crate::internal_protocol::WriteAnswer<()>, crate::CustodyError> {
+    records_open(service)?;
+    let before = service.writer().head();
+    let position = service
+        .custody_rail_pause(holder, token, rail, cause)
+        .await?;
+    let head = service.writer().head();
+    Ok(crate::internal_protocol::WriteAnswer::new(
+        position,
+        before != head,
+        head,
+        (),
+    ))
+}
+
+async fn custody_funding_stop_answer<C: Clock + 'static, F: Feed>(
+    service: &mut Service<C, F>,
+    holder: u128,
+    token: i64,
+    rail: &str,
+    on: bool,
+) -> Result<crate::internal_protocol::WriteAnswer<()>, crate::CustodyError> {
+    records_open(service)?;
+    let before = service.writer().head();
+    let position = service
+        .custody_funding_stop(holder, token, rail, on)
+        .await?;
+    let head = service.writer().head();
+    Ok(crate::internal_protocol::WriteAnswer::new(
+        position,
+        before != head,
+        head,
+        (),
+    ))
+}
+
 async fn custody_pending_answer<C: Clock + 'static, F: Feed>(
     service: &mut Service<C, F>,
     holder: u128,
@@ -3084,6 +3353,11 @@ impl Command {
             Self::Watch { reply, .. } => return drop(reply),
             Self::Withdrawals { reply, .. } => return drop(reply),
             Self::Cursors { reply, .. } => return drop(reply),
+            Self::Journal { reply } => return stopped_custody(reply),
+            Self::ReferencePrice { reply, .. } => return stopped_custody(reply),
+            Self::RailState { reply, .. } => return stopped_custody(reply),
+            Self::CustodyRailPauseAnswer { reply, .. } => return stopped_custody(reply),
+            Self::CustodyFundingStopAnswer { reply, .. } => return stopped_custody(reply),
             Self::CustodyPendingAnswer { reply, .. } => return stopped_custody(reply),
             Self::OperatorHouseAddressAnswer { reply, .. } => return stopped_custody(reply),
             Self::OperatorSuspenseCreditAnswer { reply, .. } => return stopped_custody(reply),

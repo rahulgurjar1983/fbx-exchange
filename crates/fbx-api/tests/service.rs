@@ -2469,3 +2469,100 @@ async fn custody_address_preserves_writer_refusal() {
     assert!(matches!(result, Err(CustodyError::Refused(_))));
     assert_eq!(run.service.writer().head(), head);
 }
+
+async fn a_clear_at(r: &mut Run, price: u64) -> UtcMicros {
+    two_accounts(r).await;
+    r.handle(place(A, 1, Side::Buy, price, 2))
+        .await
+        .expect("buy");
+    r.handle(place(B, 1, Side::Sell, price, 2))
+        .await
+        .expect("sell");
+    r.advance(Duration::from_mins(1)).await;
+    let (cleared, at) = r.service.writer().last_clear().expect("a clear");
+    assert_eq!(cleared, Price::new(price), "the batch cleared at its price");
+    at
+}
+
+fn micros(by: Duration) -> u64 {
+    u64::try_from(by.as_micros()).expect("a short span")
+}
+
+const fn quote(mid: u64, time: u64) -> Quote {
+    Quote {
+        mid: Price::new(mid),
+        time: UtcMicros::new(time),
+    }
+}
+
+#[tokio::test]
+async fn custody_price_counts_a_clear_only_while_it_is_at_most_five_minutes_old() {
+    let w = world(true).await;
+    let mut r = run(&w, T0 + SECOND).await;
+    let at = a_clear_at(&mut r, 10_200_000).await;
+    r.feed.set(None);
+    let bound = at
+        .get()
+        .checked_add(micros(fbx_budget::CUSTODY_PRICE_AGE))
+        .expect("a time");
+    r.clock.set_now(UtcMicros::new(bound));
+    assert_eq!(
+        r.service.custody_price(),
+        Some((Price::new(10_200_000), fbx_budget::CUSTODY_PRICE_AGE)),
+        "a clear exactly 5 minutes old counts"
+    );
+    r.clock
+        .set_now(UtcMicros::new(bound.checked_add(1).expect("a time")));
+    assert_eq!(
+        r.service.custody_price(),
+        None,
+        "a clear 5 minutes and a microsecond old does not"
+    );
+    assert_eq!(
+        r.service.reference(),
+        Some(Price::new(10_200_000)),
+        "the order path's reference keeps rule 3's 10 minutes"
+    );
+}
+
+#[tokio::test]
+async fn custody_price_is_the_highest_candidate_that_counts() {
+    let w = world(true).await;
+    let mut r = run(&w, T0 + SECOND).await;
+    let at = a_clear_at(&mut r, 10_200_000).await.get();
+    let one_minute = at
+        .checked_add(micros(Duration::from_mins(1)))
+        .expect("a time");
+    r.clock.set_now(UtcMicros::new(one_minute));
+    r.feed.set(Some(quote(10_300_000, one_minute)));
+    assert_eq!(
+        r.service.custody_price(),
+        Some((Price::new(10_300_000), Duration::ZERO)),
+        "a fresh low clear beside a fresh higher feed answers the feed"
+    );
+    r.feed.set(Some(quote(10_100_000, one_minute)));
+    assert_eq!(
+        r.service.custody_price(),
+        Some((Price::new(10_200_000), Duration::from_mins(1))),
+        "a fresh higher clear beside a fresh lower feed answers the clear"
+    );
+    let stale = at
+        .checked_add(micros(fbx_budget::CUSTODY_PRICE_AGE))
+        .and_then(|t| t.checked_add(1))
+        .expect("a time");
+    r.clock.set_now(UtcMicros::new(stale));
+    r.feed.set(Some(quote(10_300_000, stale)));
+    assert_eq!(
+        r.service.custody_price(),
+        Some((Price::new(10_300_000), Duration::ZERO)),
+        "a stale clear beside a fresh higher feed answers the feed"
+    );
+    r.feed.set(Some(quote(10_100_000, stale)));
+    assert_eq!(
+        r.service.custody_price(),
+        Some((Price::new(10_100_000), Duration::ZERO)),
+        "a stale higher clear never counts, even above a fresh lower feed"
+    );
+    r.feed.set(Some(quote(10_300_000, at)));
+    assert_eq!(r.service.custody_price(), None, "both stale is no price");
+}
