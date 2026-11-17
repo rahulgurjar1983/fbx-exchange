@@ -16751,6 +16751,84 @@ async fn a_journal_short_of_the_acknowledged_head_breaks_the_views() {
     every_route_is_broken_at(&v, id, &at).await;
 }
 
+async fn lose_the_journal_from(v: &Views, first: u64, with_segments: bool) {
+    let start = v.s.app.rebuild_views_for_test();
+    let admin = connect(&v.s.parts.journal_admin).await;
+    let from = i64::try_from(first).expect("seq");
+    if with_segments {
+        admin
+            .execute("DELETE FROM segment WHERE first >= $1", &[&from])
+            .await
+            .expect("lose the segment rows");
+    }
+    admin
+        .execute("DELETE FROM journal WHERE seq >= $1", &[&from])
+        .await
+        .expect("lose the journal's tail");
+    start.send(()).expect("release the scan");
+}
+
+#[tokio::test]
+async fn a_short_journal_names_its_first_missing_position() {
+    let r = Box::pin(recovered_views()).await;
+    let recovery = r.recovery["seq"].as_u64().expect("the recovery");
+    let g2 = r.recovery["gen"]
+        .as_str()
+        .expect("its generation")
+        .to_owned();
+    lose_the_journal_from(&r.v, recovery, false).await;
+    until_views(&r.v, "broken").await;
+    every_route_is_broken_at(&r.v, r.later[0], &position_token(&g2, recovery)).await;
+
+    let v = Box::pin(views_server_manual(Duration::from_hours(1))).await;
+    let id = v.place_id(&v.a, 1, "buy", 9_900_000, 1).await;
+    lose_the_journal_from(&v, 1, false).await;
+    until_views(&v, "broken").await;
+    every_route_is_broken_at(&v, id, &position_token(&v.s.generation, 1)).await;
+
+    let v = Box::pin(views_server_manual(Duration::from_hours(1))).await;
+    let id = v.place_id(&v.a, 1, "buy", 9_900_000, 1).await;
+    for c in 2..=3 {
+        v.place_id(&v.a, c, "buy", 9_900_000, 1).await;
+    }
+    let admin = connect(&v.s.parts.journal_admin).await;
+    let firsts: Vec<i64> = admin
+        .query("SELECT first FROM segment ORDER BY first DESC LIMIT 2", &[])
+        .await
+        .expect("the last segments")
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    let lost = u64::try_from(firsts[1]).expect("seq");
+    let head: i64 = admin
+        .query_one("SELECT max(last) FROM segment", &[])
+        .await
+        .expect("the archived head")
+        .get(0);
+    let acknowledged = position_token(&v.s.generation, u64::try_from(head).expect("seq"));
+    lose_the_journal_from(&v, lost, true).await;
+    let m = until_views(&v, "broken").await;
+    let last_taken = position_token(&v.s.generation, lost - 1);
+    assert_eq!(
+        m["views"],
+        json!({"state": "broken", "at": last_taken, "segment": null, "acknowledged": acknowledged}),
+        "no segment row names the first missing position: {m}"
+    );
+    let (status, answer) = v
+        .call(&v.a, "GET", &format!("/v1/orders/{id}"), Value::Null)
+        .await;
+    assert_eq!(
+        (
+            status,
+            answer["state"].as_str(),
+            answer["at"].clone(),
+            answer["acknowledged"].clone()
+        ),
+        (503, Some("broken"), json!(last_taken), json!(acknowledged)),
+        "{answer}"
+    );
+}
+
 #[tokio::test]
 async fn a_forged_generation_is_not_an_orphan() {
     let r = Box::pin(recovered_views()).await;

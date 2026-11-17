@@ -1916,7 +1916,7 @@ async fn follow(
 
 #[cfg(test)]
 mod tests {
-    use fbx_core::engine::TimeInForce;
+    use fbx_core::engine::{QueuedRequest, TimeInForce};
     use fbx_core::{AccountId, Lots, Price, Side};
     use fbx_journal::{Body, Chain, Generation, Position, RecordedOutcome, UtcMicros};
 
@@ -1967,6 +1967,30 @@ mod tests {
             .seq()
         }
 
+        fn try_write(&mut self, account: Option<AccountId>, body: Body) -> Result<(), String> {
+            self.time = self.time.checked_add(1).expect("a later time");
+            let record = self
+                .chain
+                .append(UtcMicros::new(self.time), account, body)
+                .expect("a record");
+            let hash = record.hash().expect("a hash");
+            self.projection
+                .apply(&record, hash.as_bytes())
+                .map_err(|b| format!("{:?} {}", b.at, b.why))?;
+            self.head = record.position;
+            Ok(())
+        }
+
+        fn queue(&mut self, account: AccountId, order: u64) {
+            self.write(
+                Some(account),
+                Body::RequestQueued {
+                    order,
+                    request: QueuedRequest::Cancel,
+                },
+            );
+        }
+
         fn fill(&mut self, order: u64) {
             let batch = self.head;
             self.write(
@@ -1994,14 +2018,39 @@ mod tests {
 
         fn orders(&self, q: &OrderQuery) -> (usize, u64) {
             self.projection.take_visits();
-            let (page, _) = self.projection.orders_page(A, self.head.seq(), q, None);
+            let (page, _) = self
+                .projection
+                .orders_page(A, self.head.seq(), q, None)
+                .expect("a page");
             (page.len(), self.projection.take_visits())
         }
 
         fn fills(&self, account: AccountId, q: &FillQuery) -> (usize, u64) {
             self.projection.take_visits();
-            let (page, _) = self.projection.fills_page(account, self.head.seq(), q);
+            let (page, _) = self
+                .projection
+                .fills_page(account, self.head.seq(), q)
+                .expect("a page");
             (page.len(), self.projection.take_visits())
+        }
+    }
+
+    fn empty() -> Fixture {
+        let (chain, launch) =
+            Chain::launch(Generation::new(7), UtcMicros::new(1), 1).expect("a launch");
+        let mut projection = Projection::new(4_000);
+        let hash = launch.hash().expect("a hash");
+        projection
+            .apply(&launch, hash.as_bytes())
+            .expect("the launch");
+        Fixture {
+            projection,
+            chain,
+            time: 1,
+            head: launch.position,
+            last_order: 0,
+            last_time: 0,
+            busy: 0,
         }
     }
 
@@ -2124,6 +2173,7 @@ mod tests {
         let view = f
             .projection
             .order_json(f.busy, f.head.seq(), true, None)
+            .expect("a view")
             .expect("the busy order");
         let visits = f.projection.take_visits();
         let cap = fbx_budget::HISTORY_PAGE_MAX;
@@ -2147,5 +2197,121 @@ mod tests {
             Some(cap + 1),
             "the totals count every fill"
         );
+    }
+
+    #[test]
+    fn an_old_as_of_folds_less_than_one_checkpoint_span() {
+        let mut f = empty();
+        let order = f.place(B, 1, 1);
+        let records = 5 * fbx_budget::FOLD_CHECKPOINT_EVERY;
+        let mut as_of = 0;
+        for n in 1..=records {
+            f.queue(B, order);
+            if n == 4 * fbx_budget::FOLD_CHECKPOINT_EVERY - 1 {
+                as_of = f.head.seq();
+            }
+        }
+        let span = u64::try_from(fbx_budget::FOLD_CHECKPOINT_EVERY).expect("a span");
+        f.projection.take_visits();
+        let view = f
+            .projection
+            .order_json(order, as_of, false, None)
+            .expect("a view")
+            .expect("the order");
+        let visits = f.projection.take_visits();
+        assert_eq!(
+            view["request_count"].as_u64(),
+            Some(span * 4 - 1),
+            "the requests as of the old position"
+        );
+        assert!(visits < span, "one order: folded {visits} records");
+        let q = OrderQuery {
+            status: StatusFilter::All,
+            client_id: None,
+            start: None,
+            end: None,
+            limit: 1,
+            after: None,
+        };
+        let (page, _) = f
+            .projection
+            .orders_page(B, as_of, &q, None)
+            .expect("a page");
+        let visits = f.projection.take_visits();
+        assert_eq!(page.len(), 1);
+        assert!(visits < span + SLACK, "a page: folded {visits} records");
+    }
+
+    #[test]
+    fn nested_lists_are_capped_at_none_the_cap_and_one_more() {
+        let mut f = empty();
+        let cap = fbx_budget::HISTORY_PAGE_MAX;
+        let lots = cap.checked_mul(2).expect("lots");
+        for (client_id, n) in [(1, 0), (2, cap), (3, cap + 1)] {
+            let order = f.place(B, client_id, lots);
+            for _ in 0..n {
+                f.queue(B, order);
+                f.fill(order);
+            }
+            let view = f
+                .projection
+                .order_json(order, f.head.seq(), true, None)
+                .expect("a view")
+                .expect("the order");
+            let shown = |name: &str| view[name].as_array().map(Vec::len);
+            let more = (n > cap).then(|| format!("/v1/fills?order={order}"));
+            let expected = usize::try_from(n.min(cap)).expect("a length");
+            assert_eq!(
+                (
+                    shown("fills"),
+                    shown("requests"),
+                    view["fill_count"].as_u64(),
+                    view["request_count"].as_u64(),
+                    view["fills_more"].as_str().map(str::to_owned)
+                ),
+                (Some(expected), Some(expected), Some(n), Some(n), more),
+                "an order with {n} fills and {n} requests"
+            );
+        }
+    }
+
+    #[test]
+    fn a_quantity_that_does_not_fit_is_a_break() {
+        let mut f = empty();
+        let order = f.place(B, 1, 1);
+        let batch = f.head;
+        f.write(
+            None,
+            Body::Outcome {
+                batch,
+                outcome: RecordedOutcome::Clear {
+                    price: Price::new(9_900_000),
+                    volume: Lots::new(2),
+                },
+                curves: vec![(Price::new(9_900_000), Lots::new(2), Lots::new(2))],
+                clock_error_ns: 0,
+            },
+        );
+        let past = f.try_write(
+            Some(B),
+            Body::Fill {
+                order,
+                lots: Lots::new(2),
+                price: Price::new(9_900_000),
+                fee: 0,
+            },
+        );
+        assert!(past.is_err(), "a fill past the order's remaining lots");
+        let mut f = empty();
+        let order = f.place(B, 1, 2);
+        let cut = f.try_write(
+            Some(B),
+            Body::OrderModified {
+                order,
+                lots: Lots::new(3),
+                queued_at: None,
+            },
+        );
+        assert!(cut.is_err(), "a size cut past the order's remaining lots");
     }
 }
