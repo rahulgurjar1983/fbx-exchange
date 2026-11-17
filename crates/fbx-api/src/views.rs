@@ -14,23 +14,52 @@ use sha2::{Digest, Sha256};
 /// Why the projection stopped: the record or segment it could not take.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Break {
-    /// The failing record's position, or the first position of the failing segment.
-    pub at: Position,
+    /// The failing record's position, or the first position of the failing segment; for a
+    /// journal that ends early with no known first missing position, the last record taken.
+    pub at: Option<Position>,
     /// The failing segment's key, or `None` for a bad record.
     pub segment: Option<String>,
     /// What went wrong, for the log.
     pub why: String,
+    /// The acknowledged head, when `at` is the last record taken rather than the failure.
+    pub acknowledged: Option<Box<Position>>,
+    fails: u64,
 }
 
 impl Break {
     pub(crate) fn record(at: Position, why: impl Into<String>) -> Self {
         Self {
-            at,
+            at: Some(at),
             segment: None,
             why: why.into(),
+            acknowledged: None,
+            fails: at.seq(),
+        }
+    }
+
+    fn segment(at: Position, key: String, why: impl Into<String>) -> Self {
+        Self {
+            segment: Some(key),
+            ..Self::record(at, why)
+        }
+    }
+
+    fn unplaced(fails: u64, why: impl Into<String>) -> Self {
+        Self {
+            at: None,
+            segment: None,
+            why: why.into(),
+            acknowledged: None,
+            fails,
         }
     }
 }
+
+/// A quantity a read could not compute, which a checked record never yields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Fault(pub &'static str);
+
+const OVER: &str = "a quantity past its integer type";
 
 #[derive(Debug, Clone, Copy)]
 enum Req {
@@ -115,6 +144,17 @@ struct OrderRec {
     index: usize,
     fills: Vec<usize>,
     fold: Fold,
+    checkpoints: Vec<Fold>,
+}
+
+impl OrderRec {
+    fn queued(&self, seq: u64) -> bool {
+        self.events
+            .binary_search_by_key(&seq, |(at, _)| at.seq)
+            .ok()
+            .and_then(|i| self.events.get(i))
+            .is_some_and(|(_, ev)| matches!(ev, Ev::Queued { .. }))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -193,8 +233,9 @@ impl AccountRec {
         {
             self.fills_fall = true;
         }
+        let index = self.fills.len();
         self.fills.push(fill);
-        self.fills.len().saturating_sub(1)
+        index
     }
 
     /// The entry indices a page may show: after `after`, at or before `p`, and within the times
@@ -248,8 +289,8 @@ fn merged(
 }
 
 /// The most fills or requests one order view holds: the list maximum.
-fn nested_cap() -> usize {
-    usize::try_from(fbx_budget::HISTORY_PAGE_MAX).unwrap_or(usize::MAX)
+fn nested_cap() -> Result<usize, Fault> {
+    usize::try_from(fbx_budget::HISTORY_PAGE_MAX).map_err(|_too_large| Fault("the list maximum"))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -273,7 +314,7 @@ struct SkipRec {
 
 #[derive(Debug, Clone)]
 struct Recovery {
-    seq: u64,
+    at: Position,
     parent: Position,
     orphaned: Vec<Generation>,
 }
@@ -466,26 +507,34 @@ impl Projection {
         }
     }
 
-    fn push(&mut self, id: u64, at: At, ev: Ev, fill: Option<&FillRec>) {
+    fn push(&mut self, id: u64, at: At, ev: Ev, fill: Option<&FillRec>) -> Result<(), String> {
         let Some(o) = self.orders.get_mut(&id) else {
-            return;
+            return Ok(());
         };
         o.events.push((at, ev));
         if let Ev::Fill(i) = ev {
             o.fills.push(i);
         }
-        let mut fold = std::mem::replace(&mut o.fold, Fold::new(o.entry));
+        let mut fold = std::mem::replace(&mut o.fold, Fold::new(o.entry, 0));
         let was_open = fold.status == "open";
-        fold.step(o, at, ev);
+        fold.step(o, at, ev)?;
         if let Some(f) = fill {
-            fold.fill(o, at, f);
+            fold.fill(o, at, f)?;
         }
         let ends = was_open && fold.status != "open";
+        if o.events
+            .len()
+            .checked_rem(fbx_budget::FOLD_CHECKPOINT_EVERY)
+            == Some(0)
+        {
+            o.checkpoints.push(fold.clone());
+        }
         o.fold = fold;
         let (account, index) = (o.account, o.index);
         if ends && let Some(rec) = self.accounts.get_mut(&account) {
             rec.end(index, at.seq);
         }
+        Ok(())
     }
 
     fn account(&mut self, account: Option<AccountId>) -> Result<&mut AccountRec, String> {
@@ -539,7 +588,8 @@ impl Projection {
                     events: Vec::new(),
                     index: 0,
                     fills: Vec::new(),
-                    fold: Fold::new(at),
+                    fold: Fold::new(at, nested_cap().map_err(|f| f.0.to_owned())?),
+                    checkpoints: Vec::new(),
                 })?;
             }
             Body::OrderRejected {
@@ -586,7 +636,7 @@ impl Projection {
                         queued_at: *queued_at,
                     },
                     None,
-                );
+                )?;
                 self.add_order(OrderRec {
                     entry: at,
                     account: owner,
@@ -599,7 +649,8 @@ impl Projection {
                     events: Vec::new(),
                     index: 0,
                     fills: Vec::new(),
-                    fold: Fold::new(at),
+                    fold: Fold::new(at, nested_cap().map_err(|f| f.0.to_owned())?),
+                    checkpoints: Vec::new(),
                 })?;
             }
             _ => return Ok(false),
@@ -683,13 +734,13 @@ impl Projection {
                     batch,
                 };
                 let index = self.account(account)?.add_fill(fill);
-                self.push(*order, at, Ev::Fill(index), Some(&fill));
+                self.push(*order, at, Ev::Fill(index), Some(&fill))?;
                 return Ok(true);
             }
             _ => return Ok(false),
         };
         self.owned(order, account, at.seq)?;
-        self.push(order, at, ev, None);
+        self.push(order, at, ev, None)?;
         Ok(true)
     }
 
@@ -710,7 +761,7 @@ impl Projection {
                     all: true,
                 },
                 None,
-            );
+            )?;
         }
         for id in queued {
             self.owned(*id, account, at.seq)?;
@@ -722,7 +773,7 @@ impl Projection {
                     all: true,
                 },
                 None,
-            );
+            )?;
         }
         Ok(())
     }
@@ -748,7 +799,7 @@ impl Projection {
                 reason: skip_name(*reason),
             }),
             Body::RegionLossRecovery { parent, orphaned } => self.recoveries.push(Recovery {
-                seq: at.seq,
+                at: at.position(),
                 parent: parent.position,
                 orphaned: orphaned.iter().map(|k| k.generation()).collect(),
             }),
@@ -772,7 +823,6 @@ impl Projection {
     /// The recovery that orphaned `p`, with its parent: the newest recovery whose parent `p`
     /// is past, in the parent's generation or one of the orphaned segments'.
     fn orphaned_by(&self, p: Position) -> Option<(Position, Position)> {
-        let generations = &self.generations;
         self.recoveries
             .iter()
             .rev()
@@ -781,13 +831,7 @@ impl Projection {
                     && (r.parent.generation() == p.generation()
                         || r.orphaned.contains(&p.generation()))
             })
-            .map(|r| {
-                let generation = generations
-                    .iter()
-                    .find(|(first, _)| *first == r.seq)
-                    .map_or(Generation::new(0), |(_, g)| *g);
-                (Position::new(generation, r.seq), r.parent)
-            })
+            .map(|r| (r.at, r.parent))
     }
 
     fn seal_after(&self, seq: u64) -> Option<SealRec> {
@@ -811,7 +855,7 @@ impl Projection {
             .is_some_and(|o| o.account == account && o.entry.seq <= p)
     }
 
-    fn fill_json(&self, f: &FillRec) -> Value {
+    fn fill_json(&self, f: &FillRec) -> Result<Value, Fault> {
         let order = self.orders.get(&f.order);
         let joining = order.and_then(|o| self.seal_after(o.entry.seq));
         let liquidity = if joining.is_some_and(|j| j.at.seq == f.batch.seq()) {
@@ -819,8 +863,10 @@ impl Projection {
         } else {
             "passive"
         };
-        let quote = u128::from(f.price).saturating_mul(u128::from(f.lots));
-        json!({
+        let quote = u128::from(f.price)
+            .checked_mul(u128::from(f.lots))
+            .ok_or(Fault(OVER))?;
+        Ok(json!({
             "id": at_json(f.at),
             "order": f.order,
             "market": "BTC/USDT",
@@ -833,7 +879,73 @@ impl Projection {
             "fee": f.fee.to_string(),
             "liquidity": liquidity,
             "time": time_text(f.outcome.time),
-        })
+        }))
+    }
+
+    /// The fold of `o` as of `p` when `p` is before its newest record: from the newest kept
+    /// fold at or before `p`, folding fewer than `FOLD_CHECKPOINT_EVERY` records.
+    fn fold_at(&self, o: &OrderRec, p: u64) -> Result<Option<Fold>, Fault> {
+        let n = o.events.partition_point(|(at, _)| at.seq <= p);
+        if n == o.events.len() {
+            return Ok(None);
+        }
+        let span = fbx_budget::FOLD_CHECKPOINT_EVERY;
+        let kept = n.checked_div(span).ok_or(Fault("the checkpoint span"))?;
+        let (mut fold, from) = match kept.checked_sub(1) {
+            None => (Fold::new(o.entry, nested_cap()?), 0),
+            Some(i) => (
+                o.checkpoints.get(i).cloned().ok_or(Fault("a kept fold"))?,
+                kept.checked_mul(span).ok_or(Fault(OVER))?,
+            ),
+        };
+        let account = self.accounts.get(&o.account);
+        for (at, ev) in o.events.get(from..n).ok_or(Fault("the order's records"))? {
+            self.visit();
+            fold.step(o, *at, *ev).map_err(Fault)?;
+            if let Ev::Fill(i) = ev
+                && let Some(f) = account.and_then(|a| a.fills.get(*i))
+            {
+                fold.fill(o, *at, f).map_err(Fault)?;
+            }
+        }
+        Ok(Some(fold))
+    }
+
+    fn nested_json(
+        &self,
+        o: &OrderRec,
+        fold: &Fold,
+        p: u64,
+        map: &mut serde_json::Map<String, Value>,
+    ) -> Result<(), Fault> {
+        let cap = nested_cap()?;
+        let account = self.accounts.get(&o.account);
+        let fills = o
+            .fills
+            .iter()
+            .filter_map(|i| account.and_then(|a| a.fills.get(*i)))
+            .take_while(|f| f.at.seq <= p)
+            .take(cap)
+            .map(|f| {
+                self.visit();
+                self.fill_json(f)
+            })
+            .collect::<Result<Vec<Value>, Fault>>()?;
+        let more = fold.fill_count > u64::try_from(cap).map_err(|_too_large| Fault(OVER))?;
+        map.insert(
+            "requests".to_owned(),
+            Value::Array(fold.requests.iter().take(cap).cloned().collect()),
+        );
+        map.insert("fills".to_owned(), Value::Array(fills));
+        map.insert(
+            "fills_more".to_owned(),
+            if more {
+                json!(format!("/v1/fills?order={}", o.entry.seq))
+            } else {
+                Value::Null
+            },
+        );
+        Ok(())
     }
 
     /// One order as of `p`, with or without its nested lists; `seals_at` is the market's
@@ -844,28 +956,18 @@ impl Projection {
         p: u64,
         nested: bool,
         seals_at: Option<UtcMicros>,
-    ) -> Option<Value> {
-        let o = self.orders.get(&id).filter(|o| o.entry.seq <= p)?;
-        let account = self.accounts.get(&o.account);
-        let newest = o.events.last().map_or(o.entry.seq, |(at, _)| at.seq);
-        let folded;
-        let fold = if p >= newest {
-            &o.fold
-        } else {
-            let mut fold = Fold::new(o.entry);
-            for (at, ev) in o.events.iter().take_while(|(at, _)| at.seq <= p) {
-                self.visit();
-                fold.step(o, *at, *ev);
-                if let Ev::Fill(i) = ev
-                    && let Some(f) = account.and_then(|a| a.fills.get(*i))
-                {
-                    fold.fill(o, *at, f);
-                }
-            }
-            folded = fold;
-            &folded
+    ) -> Result<Option<Value>, Fault> {
+        let Some(o) = self.orders.get(&id).filter(|o| o.entry.seq <= p) else {
+            return Ok(None);
         };
-        let remaining = o.lots.saturating_sub(fold.cut).saturating_sub(fold.filled);
+        let folded = self.fold_at(o, p)?;
+        let fold = folded.as_ref().unwrap_or(&o.fold);
+        let remaining = fold.remaining(o).map_err(Fault)?;
+        let avg_price = if fold.filled == 0 {
+            None
+        } else {
+            Some(average(fold.quote, u128::from(fold.filled)).ok_or(Fault(OVER))?)
+        };
         let joining = self.seal_after(o.entry.seq).filter(|j| j.at.seq <= p);
         let joined_out = joining.is_some_and(|j| self.outcome_by(j.at.seq, p).is_some());
         let open = fold.status == "open";
@@ -897,7 +999,7 @@ impl Projection {
             "filled_lots": fold.filled,
             "remaining_lots": remaining,
             "filled_quote": fold.quote.to_string(),
-            "avg_price": average(fold.quote, u128::from(fold.filled)),
+            "avg_price": avg_price,
             "fees_paid": fold.fees.to_string(),
             "fee_reserved": fee_reserved.to_string(),
             "fee_released": fold.released.to_string(),
@@ -908,41 +1010,13 @@ impl Projection {
             "updated_position": at_json(fold.updated),
         });
         if let Value::Object(map) = &mut view {
-            map.insert(
-                "request_count".to_owned(),
-                json!(u64::try_from(fold.requests.len()).unwrap_or(u64::MAX)),
-            );
+            map.insert("request_count".to_owned(), json!(fold.request_count));
             map.insert("fill_count".to_owned(), json!(fold.fill_count));
             if nested {
-                let cap = nested_cap();
-                let fills: Vec<Value> = o
-                    .fills
-                    .iter()
-                    .filter_map(|i| account.and_then(|a| a.fills.get(*i)))
-                    .take_while(|f| f.at.seq <= p)
-                    .take(cap)
-                    .map(|f| {
-                        self.visit();
-                        self.fill_json(f)
-                    })
-                    .collect();
-                let more = u64::try_from(cap).is_ok_and(|c| fold.fill_count > c);
-                map.insert(
-                    "requests".to_owned(),
-                    Value::Array(fold.requests.iter().take(cap).cloned().collect()),
-                );
-                map.insert("fills".to_owned(), Value::Array(fills));
-                map.insert(
-                    "fills_more".to_owned(),
-                    if more {
-                        json!(format!("/v1/fills?order={id}"))
-                    } else {
-                        Value::Null
-                    },
-                );
+                self.nested_json(o, fold, p, map)?;
             }
         }
-        Some(view)
+        Ok(Some(view))
     }
 
     fn phase_json(&self, entry: u64, p: u64, seals_at: Option<UtcMicros>) -> Value {
@@ -978,9 +1052,9 @@ impl Projection {
         p: u64,
         q: &OrderQuery,
         seals_at: Option<UtcMicros>,
-    ) -> (Vec<Value>, Option<u64>) {
+    ) -> Result<(Vec<Value>, Option<u64>), Fault> {
         let Some(rec) = self.accounts.get(&account) else {
-            return (Vec::new(), None);
+            return Ok((Vec::new(), None));
         };
         let (lo, hi) = rec.bounds(p, q);
         let candidates: Box<dyn Iterator<Item = usize> + '_> = if let Some(c) = q.client_id {
@@ -1025,7 +1099,7 @@ impl Projection {
             }
             let (view, client_id, time) = match entry {
                 Entry::Order(id) => {
-                    let Some(view) = self.order_json(*id, p, false, seals_at) else {
+                    let Some(view) = self.order_json(*id, p, false, seals_at)? else {
                         continue;
                     };
                     let Some(o) = self.orders.get(id) else {
@@ -1049,12 +1123,12 @@ impl Projection {
                 continue;
             }
             if out.len() >= q.limit {
-                return (out, last);
+                return Ok((out, last));
             }
             out.push(view);
             last = Some(seq);
         }
-        (out, None)
+        Ok((out, None))
     }
 
     /// The account's fills as of `p`, oldest first, after `after`, filtered; up to `limit`, with
@@ -1064,9 +1138,9 @@ impl Projection {
         account: AccountId,
         p: u64,
         q: &FillQuery,
-    ) -> (Vec<Value>, Option<u64>) {
+    ) -> Result<(Vec<Value>, Option<u64>), Fault> {
         let Some(rec) = self.accounts.get(&account) else {
-            return (Vec::new(), None);
+            return Ok((Vec::new(), None));
         };
         let (lo, hi) = rec.fill_bounds(p, q);
         let candidates: Box<dyn Iterator<Item = usize> + '_> = match q.order {
@@ -1103,12 +1177,12 @@ impl Projection {
                 continue;
             }
             if out.len() >= q.limit {
-                return (out, last);
+                return Ok((out, last));
             }
-            out.push(self.fill_json(f));
+            out.push(self.fill_json(f)?);
             last = Some(f.at.seq);
         }
-        (out, None)
+        Ok((out, None))
     }
 
     /// The seal fields of `GET /v1/markets` as of `p` (spec 1r section 3).
@@ -1148,7 +1222,8 @@ impl Projection {
     }
 }
 
-/// An order's records folded by spec 1r section 1, up to the as-of position.
+/// An order's records folded by spec 1r section 1, up to the as-of position. It holds the
+/// first `cap` requests and counts the rest.
 #[derive(Debug, Clone)]
 struct Fold {
     cut: u64,
@@ -1160,9 +1235,12 @@ struct Fold {
     ended: Option<(At, &'static str)>,
     replaced_by: Option<u64>,
     requests: Vec<Value>,
+    shown: HashMap<u64, usize>,
+    request_count: u64,
     from_all: Vec<u64>,
     fill_count: u64,
     updated: At,
+    cap: usize,
 }
 
 /// A modify's price, lots and expected size, or none for a cancel.
@@ -1180,7 +1258,7 @@ const fn terms_of(request: Req) -> (&'static str, Terms) {
 }
 
 impl Fold {
-    const fn new(entry: At) -> Self {
+    fn new(entry: At, cap: usize) -> Self {
         Self {
             cut: 0,
             filled: 0,
@@ -1191,27 +1269,33 @@ impl Fold {
             ended: None,
             replaced_by: None,
             requests: Vec::new(),
+            shown: HashMap::new(),
+            request_count: 0,
             from_all: Vec::new(),
             fill_count: 0,
             updated: entry,
+            cap,
         }
     }
 
-    fn step(&mut self, o: &OrderRec, at: At, ev: Ev) {
+    fn remaining(&self, o: &OrderRec) -> Result<u64, &'static str> {
+        o.lots
+            .checked_sub(self.cut)
+            .and_then(|r| r.checked_sub(self.filled))
+            .ok_or("the order's fills and cuts pass its lots")
+    }
+
+    fn step(&mut self, o: &OrderRec, at: At, ev: Ev) -> Result<(), &'static str> {
         self.updated = at;
         match ev {
             Ev::Modified { lots, queued_at } => {
-                let remaining = o.lots.saturating_sub(self.cut).saturating_sub(self.filled);
-                self.cut = self.cut.saturating_add(remaining.saturating_sub(lots));
+                let cut = self
+                    .remaining(o)?
+                    .checked_sub(lots)
+                    .ok_or("a size cut past the order's remaining lots")?;
+                self.cut = self.cut.checked_add(cut).ok_or(OVER)?;
                 let terms = Some((o.price, lots, None));
-                resolve_or_push(
-                    &mut self.requests,
-                    queued_at,
-                    at,
-                    ("modify", terms),
-                    "applied",
-                    None,
-                );
+                self.resolve_or_push(o, queued_at, at, ("modify", terms), "applied", None)?;
             }
             Ev::Replaced {
                 price,
@@ -1222,14 +1306,7 @@ impl Fold {
                 self.replaced_by = Some(at.seq);
                 self.ended = Some((at, "replace"));
                 let terms = Some((price, lots, None));
-                resolve_or_push(
-                    &mut self.requests,
-                    queued_at,
-                    at,
-                    ("modify", terms),
-                    "applied",
-                    None,
-                );
+                self.resolve_or_push(o, queued_at, at, ("modify", terms), "applied", None)?;
             }
             Ev::Cancelled { queued_at, all } => {
                 self.status = "cancelled";
@@ -1239,28 +1316,27 @@ impl Fold {
                     "cancel"
                 };
                 self.ended = Some((at, by));
-                resolve_or_push(
-                    &mut self.requests,
-                    queued_at,
-                    at,
-                    ("cancel", None),
-                    "applied",
-                    None,
-                );
+                self.resolve_or_push(o, queued_at, at, ("cancel", None), "applied", None)?;
             }
             Ev::Expired => {
                 self.status = "expired";
                 self.ended = Some((at, "expiry"));
             }
             Ev::Fill(_) => {}
-            Ev::FeeReleased(x) => self.released = self.released.saturating_add(u128::from(x)),
+            Ev::FeeReleased(x) => {
+                self.released = self.released.checked_add(u128::from(x)).ok_or(OVER)?;
+            }
             Ev::Queued { request, all } => {
                 if all {
                     self.from_all.push(at.seq);
                 }
-                let (kind, terms) = terms_of(request);
-                self.requests
-                    .push(request_json(at, kind, terms, "queued", None, None));
+                self.request_count = self.request_count.checked_add(1).ok_or(OVER)?;
+                if self.requests.len() < self.cap {
+                    let (kind, terms) = terms_of(request);
+                    self.shown.insert(at.seq, self.requests.len());
+                    self.requests
+                        .push(request_json(at, kind, terms, "queued", None, None));
+                }
             }
             Ev::Refused {
                 request,
@@ -1268,29 +1344,59 @@ impl Fold {
                 queued_at,
             } => {
                 let shown = terms_of(request);
-                resolve_or_push(
-                    &mut self.requests,
-                    queued_at,
-                    at,
-                    shown,
-                    "refused",
-                    Some(reason),
-                );
+                self.resolve_or_push(o, queued_at, at, shown, "refused", Some(reason))?;
             }
         }
+        Ok(())
     }
 
-    fn fill(&mut self, o: &OrderRec, at: At, f: &FillRec) {
-        self.filled = self.filled.saturating_add(f.lots);
-        self.quote = self
-            .quote
-            .saturating_add(u128::from(f.price).saturating_mul(u128::from(f.lots)));
-        self.fees = self.fees.saturating_add(u128::from(f.fee));
-        self.fill_count = self.fill_count.saturating_add(1);
-        if o.lots.saturating_sub(self.cut).saturating_sub(self.filled) == 0 {
+    fn resolve_or_push(
+        &mut self,
+        o: &OrderRec,
+        queued_at: Option<u64>,
+        at: At,
+        (kind, terms): (&str, Terms),
+        state: &str,
+        reason: Option<&str>,
+    ) -> Result<(), &'static str> {
+        if let Some(q) = queued_at {
+            if let Some(r) = self.shown.remove(&q).and_then(|i| self.requests.get_mut(i)) {
+                r["state"] = json!(state);
+                r["reason"] = json!(reason);
+                r["queued_at"] = json!(q);
+                r["resolved_position"] = at_json(at);
+                return Ok(());
+            }
+            if o.queued(q) {
+                return Ok(());
+            }
+        }
+        self.request_count = self.request_count.checked_add(1).ok_or(OVER)?;
+        if self.requests.len() < self.cap {
+            let mut pushed = request_json(at, kind, terms, state, reason, queued_at);
+            pushed["resolved_position"] = at_json(at);
+            self.requests.push(pushed);
+        }
+        Ok(())
+    }
+
+    fn fill(&mut self, o: &OrderRec, at: At, f: &FillRec) -> Result<(), &'static str> {
+        self.filled = self.filled.checked_add(f.lots).ok_or(OVER)?;
+        let value = u128::from(f.price)
+            .checked_mul(u128::from(f.lots))
+            .ok_or(OVER)?;
+        self.quote = self.quote.checked_add(value).ok_or(OVER)?;
+        self.fees = self.fees.checked_add(u128::from(f.fee)).ok_or(OVER)?;
+        self.fill_count = self.fill_count.checked_add(1).ok_or(OVER)?;
+        if self
+            .remaining(o)
+            .map_err(|_past| "a fill past the order's remaining lots")?
+            == 0
+        {
             self.status = "filled";
             self.ended = Some((at, "fill"));
         }
+        Ok(())
     }
 }
 
@@ -1324,30 +1430,6 @@ fn request_json(
         }
     }
     v
-}
-
-fn resolve_or_push(
-    requests: &mut Vec<Value>,
-    queued_at: Option<u64>,
-    at: At,
-    (kind, terms): (&str, Terms),
-    state: &str,
-    reason: Option<&str>,
-) {
-    if let Some(q) = queued_at
-        && let Some(r) = requests
-            .iter_mut()
-            .find(|r| r["position"]["seq"].as_u64() == Some(q) && r["state"] == "queued")
-    {
-        r["state"] = json!(state);
-        r["reason"] = json!(reason);
-        r["queued_at"] = json!(q);
-        r["resolved_position"] = at_json(at);
-        return;
-    }
-    let mut pushed = request_json(at, kind, terms, state, reason, queued_at);
-    pushed["resolved_position"] = at_json(at);
-    requests.push(pushed);
 }
 
 const fn skip_name(reason: fbx_journal::SkipReason) -> &'static str {
@@ -1599,18 +1681,6 @@ impl Views {
         })
     }
 
-    /// The break of a journal that ends after `head`, before the acknowledged head.
-    fn short(&self, head: u64) -> Break {
-        let generation = self.read(|v| {
-            v.head()
-                .map_or(Generation::new(0), |h| h.position.generation())
-        });
-        Break::record(
-            Position::new(generation, head.saturating_add(1)),
-            "the journal ends before the acknowledged head",
-        )
-    }
-
     #[cfg(feature = "test-util")]
     pub(crate) fn restart_for_test(&self) {
         self.reset();
@@ -1658,8 +1728,12 @@ async fn page(
     after: u64,
     through: u64,
 ) -> Result<Result<Vec<Row>, Break>, tokio_postgres::Error> {
-    let after_i = i64::try_from(after).unwrap_or(i64::MAX);
-    let through_i = i64::try_from(through).unwrap_or(i64::MAX);
+    let (Ok(after_i), Ok(through_i)) = (i64::try_from(after), i64::try_from(through)) else {
+        return Ok(Err(Break::unplaced(
+            after,
+            "a sequence number past the journal's range",
+        )));
+    };
     let rows = journal
         .query(
             "SELECT seq, generation, line, hash FROM journal WHERE seq > $1 AND seq <= $2 \
@@ -1669,12 +1743,19 @@ async fn page(
         .await?;
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
-        let seq = u64::try_from(row.get::<_, i64>(0)).unwrap_or(0);
+        let Ok(seq) = u64::try_from(row.get::<_, i64>(0)) else {
+            return Ok(Err(Break::unplaced(
+                after,
+                "a journal row with a negative sequence number",
+            )));
+        };
         let generation_bytes: Vec<u8> = row.get(1);
-        let generation = <[u8; 16]>::try_from(generation_bytes.as_slice())
-            .map_or(Generation::new(0), |b| {
-                Generation::new(u128::from_be_bytes(b))
-            });
+        let Some(generation) = generation_of(&generation_bytes) else {
+            return Ok(Err(Break::unplaced(
+                seq,
+                "a journal row whose generation is not 16 bytes",
+            )));
+        };
         let at = Position::new(generation, seq);
         let line: String = row.get(2);
         let record = match fbx_journal::Record::parse_line(&line) {
@@ -1702,43 +1783,93 @@ struct Indexed {
     generation: Generation,
 }
 
+fn generation_of(bytes: &[u8]) -> Option<Generation> {
+    <[u8; 16]>::try_from(bytes)
+        .ok()
+        .map(|b| Generation::new(u128::from_be_bytes(b)))
+}
+
 async fn index(
     journal: &tokio_postgres::Client,
     through: u64,
-) -> Result<Vec<Indexed>, tokio_postgres::Error> {
-    let through = i64::try_from(through).unwrap_or(i64::MAX);
+) -> Result<Result<Vec<Indexed>, Break>, tokio_postgres::Error> {
+    let Ok(through) = i64::try_from(through) else {
+        return Ok(Err(Break::unplaced(
+            through,
+            "a sequence number past the journal's range",
+        )));
+    };
     let rows = journal
         .query(
             "SELECT first, last, generation FROM segment WHERE last <= $1 ORDER BY first",
             &[&through],
         )
         .await?;
-    Ok(rows
-        .iter()
-        .map(|row| {
-            let generation_bytes: Vec<u8> = row.get(2);
-            Indexed {
-                first: u64::try_from(row.get::<_, i64>(0)).unwrap_or(0),
-                last: u64::try_from(row.get::<_, i64>(1)).unwrap_or(0),
-                generation: <[u8; 16]>::try_from(generation_bytes.as_slice())
-                    .map_or(Generation::new(0), |b| {
-                        Generation::new(u128::from_be_bytes(b))
-                    }),
-            }
-        })
-        .collect())
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let generation_bytes: Vec<u8> = row.get(2);
+        let (Ok(first), Ok(last), Some(generation)) = (
+            u64::try_from(row.get::<_, i64>(0)),
+            u64::try_from(row.get::<_, i64>(1)),
+            generation_of(&generation_bytes),
+        ) else {
+            return Ok(Err(Break::unplaced(
+                0,
+                "a segment row with a negative position or a bad generation",
+            )));
+        };
+        out.push(Indexed {
+            first,
+            last,
+            generation,
+        });
+    }
+    Ok(Ok(out))
+}
+
+/// The break of a journal that ends after the projection's head, before `target`: the first
+/// missing position, with its generation from the segment index or the target; when neither
+/// gives it, the last record taken and the acknowledged head (spec 1r section 2).
+async fn missing(
+    views: &Views,
+    journal: &tokio_postgres::Client,
+    target: Position,
+) -> Result<Break, tokio_postgres::Error> {
+    const WHY: &str = "the journal ends before the acknowledged head";
+    let head = views.read(Projection::head);
+    let Some(seq) = head.map_or(Some(1), |h| h.position.seq().checked_add(1)) else {
+        return Ok(Break::unplaced(
+            u64::MAX,
+            "the head's sequence number cannot grow",
+        ));
+    };
+    let generation = if seq == target.seq() {
+        Some(target.generation())
+    } else if let Ok(at) = i64::try_from(seq) {
+        journal
+            .query_opt(
+                "SELECT generation FROM segment WHERE first <= $1 AND last >= $1",
+                &[&at],
+            )
+            .await?
+            .and_then(|row| generation_of(&row.get::<_, Vec<u8>>(0)))
+    } else {
+        None
+    };
+    Ok(match generation {
+        Some(g) => Break::record(Position::new(g, seq), WHY),
+        None => Break {
+            at: head.map(|h| h.position),
+            acknowledged: Some(Box::new(target)),
+            ..Break::unplaced(seq, WHY)
+        },
+    })
 }
 
 async fn compare(store: fbx_io::SegmentStore, segment: fbx_journal::Segment) -> Option<Break> {
     let key = segment.key();
     let at = Position::new(key.generation(), key.first());
-    let broken = |why: &str| {
-        Some(Break {
-            at,
-            segment: Some(key.to_string()),
-            why: why.to_owned(),
-        })
-    };
+    let broken = |why: &str| Some(Break::segment(at, key.to_string(), why));
     match store.get(key).await {
         Ok(Some(bytes)) if bytes == segment.bytes() => None,
         Ok(Some(_)) => broken("the bucket's segment is not the journal's"),
@@ -1752,6 +1883,7 @@ struct Checker {
     next: usize,
     buffer: Vec<fbx_journal::Record>,
     tasks: tokio::task::JoinSet<Option<Break>>,
+    spawned: HashMap<tokio::task::Id, (Position, String)>,
     failures: Vec<Break>,
     store: fbx_io::SegmentStore,
 }
@@ -1759,8 +1891,9 @@ struct Checker {
 impl Checker {
     fn take(&mut self, record: &fbx_journal::Record) -> Result<(), Break> {
         let seq = record.position.seq();
+        let overflow = || Break::record(record.position, "the segment index cannot grow");
         while self.index.get(self.next).is_some_and(|s| s.last < seq) {
-            self.next = self.next.saturating_add(1);
+            self.next = self.next.checked_add(1).ok_or_else(overflow)?;
             self.buffer.clear();
         }
         let Some(segment) = self.index.get(self.next).copied() else {
@@ -1775,8 +1908,11 @@ impl Checker {
             let cut = fbx_journal::Segment::cut(&self.buffer)
                 .map_err(|e| Break::record(record.position, e.to_string()))?;
             self.buffer.clear();
-            self.next = self.next.saturating_add(1);
-            self.tasks.spawn(compare(self.store.clone(), cut));
+            self.next = self.next.checked_add(1).ok_or_else(overflow)?;
+            let key = cut.key();
+            let first = Position::new(key.generation(), key.first());
+            let task = self.tasks.spawn(compare(self.store.clone(), cut));
+            self.spawned.insert(task.id(), (first, key.to_string()));
         }
         Ok(())
     }
@@ -1786,20 +1922,17 @@ impl Checker {
         self.drain(0).await;
         self.failures
             .drain(..)
-            .chain(std::iter::once(found))
-            .min_by_key(|b| b.at.seq())
-            .unwrap_or_else(|| Break::record(Position::new(Generation::new(0), 0), "no break"))
+            .fold(found, |a, b| if b.fails < a.fails { b } else { a })
     }
 
     async fn drain(&mut self, down_to: usize) {
         while self.tasks.len() > down_to {
-            match self.tasks.join_next().await {
-                Some(Ok(Some(b))) => self.failures.push(b),
-                Some(Ok(None)) | None => {}
-                Some(Err(e)) => self.failures.push(Break {
-                    at: Position::new(Generation::new(0), 0),
-                    segment: None,
-                    why: e.to_string(),
+            match self.tasks.join_next_with_id().await {
+                Some(Ok((_, Some(b)))) => self.failures.push(b),
+                Some(Ok((_, None))) | None => {}
+                Some(Err(e)) => self.failures.push(match self.spawned.get(&e.id()) {
+                    Some((first, key)) => Break::segment(*first, key.clone(), e.to_string()),
+                    None => Break::unplaced(0, e.to_string()),
                 }),
             }
         }
@@ -1815,7 +1948,7 @@ pub(crate) async fn feed(
     mut acknowledged: tokio::sync::watch::Receiver<Option<Position>>,
     store: fbx_io::SegmentStore,
 ) {
-    let target = acknowledged.borrow_and_update().map_or(0, Position::seq);
+    let target = *acknowledged.borrow_and_update();
     let head = loop {
         match rebuild(&views, journal, &store, target).await {
             Ok(Ok(head)) => break head,
@@ -1826,8 +1959,8 @@ pub(crate) async fn feed(
     views.publish(ViewState::Ready, head);
     let mut head = head;
     loop {
-        let target = acknowledged.borrow_and_update().map_or(0, Position::seq);
-        if target > head {
+        let target = *acknowledged.borrow_and_update();
+        if let Some(target) = target.filter(|t| t.seq() > head) {
             match follow(&views, journal, head, target).await {
                 Ok(Ok(h)) => {
                     head = h;
@@ -1851,25 +1984,32 @@ async fn rebuild(
     views: &Views,
     journal: &tokio_postgres::Client,
     store: &fbx_io::SegmentStore,
-    target: u64,
+    target: Option<Position>,
 ) -> Result<Result<u64, Break>, tokio_postgres::Error> {
     views.reset();
+    let through = target.map_or(0, Position::seq);
+    let index = match index(journal, through).await? {
+        Ok(index) => index,
+        Err(b) => return Ok(Err(b)),
+    };
     let mut checker = Checker {
-        index: index(journal, target).await?,
+        index,
         next: 0,
         buffer: Vec::new(),
         tasks: tokio::task::JoinSet::new(),
+        spawned: HashMap::new(),
         failures: Vec::new(),
         store: store.clone(),
     };
     let mut head = 0;
-    while head < target {
-        let rows = match page(journal, head, target).await? {
+    while let Some(target) = target.filter(|t| t.seq() > head) {
+        let rows = match page(journal, head, target.seq()).await? {
             Ok(rows) => rows,
             Err(b) => return Ok(Err(b)),
         };
         if rows.is_empty() {
-            return Ok(Err(checker.first(views.short(head)).await));
+            let short = missing(views, journal, target).await?;
+            return Ok(Err(checker.first(short).await));
         }
         head = match views.apply_page(&rows) {
             Ok(h) => h,
@@ -1883,7 +2023,7 @@ async fn rebuild(
         }
     }
     checker.drain(0).await;
-    if let Some(first) = checker.failures.into_iter().min_by_key(|b| b.at.seq()) {
+    if let Some(first) = checker.failures.into_iter().min_by_key(|b| b.fails) {
         return Ok(Err(first));
     }
     Ok(Ok(head))
@@ -1893,15 +2033,15 @@ async fn follow(
     views: &Views,
     journal: &tokio_postgres::Client,
     mut head: u64,
-    target: u64,
+    target: Position,
 ) -> Result<Result<u64, Break>, tokio_postgres::Error> {
-    while head < target {
-        let rows = match page(journal, head, target).await? {
+    while head < target.seq() {
+        let rows = match page(journal, head, target.seq()).await? {
             Ok(rows) => rows,
             Err(b) => return Ok(Err(b)),
         };
         if rows.is_empty() {
-            return Ok(Err(views.short(head)));
+            return Ok(Err(missing(views, journal, target).await?));
         }
         let applied = views.apply_page(&rows);
         #[cfg(feature = "test-util")]

@@ -43,6 +43,8 @@ pub const KEY_DELIVERY_WAIT: Duration = ms(6_000);
 pub const SKIPS_PER_STEP: usize = 1_000;
 /// The most entries one history page holds (spec 1 rule 15).
 pub const HISTORY_PAGE_MAX: u64 = 1_000;
+/// An order view keeps a fold after every this many of an order's records (spec 1r section 3).
+pub const FOLD_CHECKPOINT_EVERY: usize = 1_000;
 /// The window each address's request count covers (spec 1 rule 15 limits).
 pub const ADDRESS_WINDOW: Duration = ms(1_000);
 /// How often the address counts are swept once there are many (spec 1 rule 15 limits).

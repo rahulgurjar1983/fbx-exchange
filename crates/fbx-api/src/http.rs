@@ -6025,16 +6025,20 @@ fn views_unavailable(state: &crate::views::ViewState) -> Option<ApiError> {
             )
             .with("state", json!("building")),
         ),
-        crate::views::ViewState::Broken(b) => Some(
-            ApiError::new(
+        crate::views::ViewState::Broken(b) => {
+            let e = ApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "records",
                 "the order views stopped at a broken record",
             )
             .with("state", json!("broken"))
-            .with("at", json!(crate::views::position_token(b.at)))
-            .with("segment", json!(b.segment)),
-        ),
+            .with("at", json!(b.at.map(crate::views::position_token)))
+            .with("segment", json!(b.segment));
+            Some(match b.acknowledged.as_deref() {
+                Some(a) => e.with("acknowledged", json!(crate::views::position_token(*a))),
+                None => e,
+            })
+        }
     }
 }
 
@@ -6042,11 +6046,20 @@ fn views_json(state: &crate::views::ViewState) -> Value {
     match state {
         crate::views::ViewState::Ready => json!({"state": "ready"}),
         crate::views::ViewState::Building => json!({"state": "building"}),
-        crate::views::ViewState::Broken(b) => json!({
-            "state": "broken",
-            "at": crate::views::position_token(b.at),
-            "segment": b.segment,
-        }),
+        crate::views::ViewState::Broken(b) => {
+            let mut v = json!({
+                "state": "broken",
+                "at": b.at.map(crate::views::position_token),
+                "segment": b.segment,
+            });
+            if let (Some(a), Value::Object(map)) = (b.acknowledged.as_deref(), &mut v) {
+                map.insert(
+                    "acknowledged".to_owned(),
+                    json!(crate::views::position_token(*a)),
+                );
+            }
+            v
+        }
     }
 }
 
@@ -6139,17 +6152,20 @@ async fn order_one(
     };
     let seals_at = st.live().next_seal;
     let view = st.views.read(|v| {
-        v.owns(account, id, head.seq())
-            .then(|| v.order_json(id, head.seq(), true, seals_at))
-            .flatten()
+        if v.owns(account, id, head.seq()) {
+            v.order_json(id, head.seq(), true, seals_at)
+        } else {
+            Ok(None)
+        }
     });
     match view {
-        Some(v) => view_answer(v, head, &st.generation),
-        None => st.error(ApiError::new(
+        Ok(Some(v)) => view_answer(v, head, &st.generation),
+        Ok(None) => st.error(ApiError::new(
             StatusCode::NOT_FOUND,
             "not_found",
             "no such order",
         )),
+        Err(_) => st.error(Fail::Refused(Refusal::RecordsUnavailable).into()),
     }
 }
 
@@ -6346,10 +6362,13 @@ async fn orders_page(
         limit,
         after: t.after,
     };
-    let (orders, next) = st.views.read(|v| {
-        let (orders, last) = v.orders_page(account, t.as_of.seq(), &query, seals_at);
-        (orders, next_cursor(v, &t, last))
-    });
+    let (orders, next) = st
+        .views
+        .read(|v| {
+            v.orders_page(account, t.as_of.seq(), &query, seals_at)
+                .map(|(orders, last)| (orders, next_cursor(v, &t, last)))
+        })
+        .map_err(|_fault| ApiError::from(Fail::Refused(Refusal::RecordsUnavailable)))?;
     Ok(view_answer(
         json!({"orders": orders, "next": next}),
         t.as_of,
@@ -6416,10 +6435,13 @@ async fn fills_page(
         limit,
         after: t.after,
     };
-    let (fills, next) = st.views.read(|v| {
-        let (fills, last) = v.fills_page(account, t.as_of.seq(), &query);
-        (fills, next_cursor(v, &t, last))
-    });
+    let (fills, next) = st
+        .views
+        .read(|v| {
+            v.fills_page(account, t.as_of.seq(), &query)
+                .map(|(fills, last)| (fills, next_cursor(v, &t, last)))
+        })
+        .map_err(|_fault| ApiError::from(Fail::Refused(Refusal::RecordsUnavailable)))?;
     Ok(view_answer(
         json!({"fills": fills, "next": next}),
         t.as_of,
