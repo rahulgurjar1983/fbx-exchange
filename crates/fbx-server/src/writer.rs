@@ -1166,6 +1166,12 @@ impl Writer {
         Ok(AddressAsk::Queued)
     }
 
+    /// The bucket the writer archives to.
+    #[must_use]
+    pub const fn store(&self) -> &SegmentStore {
+        &self.store
+    }
+
     /// The immutable custody rails for the current journal.
     #[must_use]
     pub fn custody_rails(&self) -> Vec<fbx_journal::Rail> {

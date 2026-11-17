@@ -500,21 +500,35 @@ async fn serve_writer_with_service<C: Clock + Send + Sync + 'static>(
     backup: BackupSource,
     service: ServiceConfig,
 ) -> Server {
-    let start = now_micros();
+    let feed = Arc::new(FixedFeed::new(Some(Quote {
+        mid: Price::new(10_000_000),
+        time: now_micros(),
+    })));
+    Box::pin(serve_writer_with_feed(
+        p, clock, config, writer, backup, service, feed,
+    ))
+    .await
+}
+
+async fn serve_writer_with_feed<C: Clock + Send + Sync + 'static>(
+    p: Parts,
+    clock: Arc<C>,
+    config: AppConfig,
+    writer: Writer,
+    backup: BackupSource,
+    service: ServiceConfig,
+    feed: Arc<FixedFeed>,
+) -> Server {
     let fence_generation = writer.head().generation().get();
     let generation = format!("{:032x}", writer.head().generation().get());
     let keys = Keys::new(
         connect(&p.identity_admin).await,
         MasterKey::from_bytes([9; 32]),
     );
-    let feed = FixedFeed::new(Some(Quote {
-        mid: Price::new(10_000_000),
-        time: start,
-    }));
     let app = App::start(
         writer,
         clock,
-        Arc::new(feed),
+        feed,
         service,
         Startup {
             keys: fenced_keys(&p, fence_generation).await,
@@ -14176,4 +14190,3037 @@ async fn operator_first_record_repeats_keep_positions_after_restore() {
         },
     ];
     repeats_answer_their_first_records_after_restore(&s, &cases).await;
+}
+
+struct Views {
+    s: Server,
+    feed: Arc<FixedFeed>,
+    clock: Option<Arc<ManualClock>>,
+    a: Key,
+    b: Key,
+}
+
+async fn views_server(interval: Duration) -> Views {
+    Box::pin(views_server_on(interval, None)).await
+}
+
+async fn views_server_manual(interval: Duration) -> Views {
+    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+    Box::pin(views_server_on(interval, Some(clock))).await
+}
+
+async fn views_server_on(interval: Duration, clock: Option<Arc<ManualClock>>) -> Views {
+    Box::pin(views_on(parts().await, interval, clock)).await
+}
+
+async fn views_on(p: Parts, interval: Duration, clock: Option<Arc<ManualClock>>) -> Views {
+    let db = JournalDb::connect(&p.journal_url, "http", p.lease)
+        .await
+        .expect("the lease is free");
+    let writer = Writer::start(db, p.store.clone(), G1, now_micros(), TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("start");
+    Box::pin(views_serving(p, writer, interval, clock, true)).await
+}
+
+async fn views_serving(
+    parts: Parts,
+    writer: Writer,
+    interval: Duration,
+    clock: Option<Arc<ManualClock>>,
+    fund: bool,
+) -> Views {
+    let now = clock.as_ref().map_or_else(now_micros, |c| c.now_utc());
+    let feed = Arc::new(FixedFeed::new(Some(Quote {
+        mid: Price::new(10_000_000),
+        time: now,
+    })));
+    let service = ServiceConfig {
+        seal_interval: interval,
+        custody_lease: fbx_budget::CUSTODY_LEASE,
+    };
+    let server = match &clock {
+        Some(c) => {
+            let serving = serve_writer_with_feed(
+                parts,
+                Arc::clone(c),
+                config(),
+                writer,
+                BackupSource::None,
+                service,
+                Arc::clone(&feed),
+            );
+            Box::pin(ticking(c, serving)).await
+        }
+        None => {
+            Box::pin(serve_writer_with_feed(
+                parts,
+                Arc::new(SystemClock::with_health(HEALTHY)),
+                config(),
+                writer,
+                BackupSource::None,
+                service,
+                Arc::clone(&feed),
+            ))
+            .await
+        }
+    };
+    let keys = async {
+        if fund {
+            (trader(&server, A).await, trader(&server, B).await)
+        } else {
+            (
+                server.key(A, Scope::Trade, &[]).await,
+                server.key(B, Scope::Trade, &[]).await,
+            )
+        }
+    };
+    let (a, b) = match &clock {
+        Some(c) => ticking(c, keys).await,
+        None => keys.await,
+    };
+    let v = Views {
+        s: server,
+        feed,
+        clock,
+        a,
+        b,
+    };
+    v.until_built().await;
+    v
+}
+
+impl Views {
+    /// Waits until the views have scanned the chain at start: ready, or broken.
+    async fn until_built(&self) {
+        let mut last = (0, Value::Null);
+        for _ in 0..200 {
+            let (status, m) = self.s.call_unsigned("GET", "/v1/markets").await;
+            if status == 200 && m["views"]["state"] != "building" {
+                return;
+            }
+            last = (status, m);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!(
+            "the views never finished their first scan: {} {}",
+            last.0, last.1
+        );
+    }
+
+    fn now(&self) -> UtcMicros {
+        self.clock.as_ref().map_or_else(now_micros, |c| c.now_utc())
+    }
+
+    fn fresh(&self) {
+        self.feed.set(Some(Quote {
+            mid: Price::new(10_000_000),
+            time: self.now(),
+        }));
+    }
+
+    async fn call(&self, key: &Key, method: &str, target: &str, body: Value) -> (u16, Value) {
+        match &self.clock {
+            Some(c) => ticking(c, self.s.call(key, method, target, body)).await,
+            None => self.s.call(key, method, target, body).await,
+        }
+    }
+
+    async fn place(&self, key: &Key, body: Value) -> Value {
+        self.fresh();
+        let (status, v) = self.call(key, "POST", "/v1/orders", body).await;
+        assert_eq!(status, 200, "{v}");
+        v
+    }
+
+    async fn place_id(&self, key: &Key, client_id: u64, side: &str, price: u64, lots: u64) -> u64 {
+        let v = self.place(key, order(client_id, side, price, lots)).await;
+        v["order"].as_u64().expect("an order id")
+    }
+
+    async fn order(&self, key: &Key, id: u64) -> Value {
+        let (status, v) = self
+            .call(key, "GET", &format!("/v1/orders/{id}"), Value::Null)
+            .await;
+        assert_eq!(status, 200, "{v}");
+        v
+    }
+
+    async fn until_order(
+        &self,
+        key: &Key,
+        id: u64,
+        what: &str,
+        done: impl Fn(&Value) -> bool,
+    ) -> Value {
+        for _ in 0..200 {
+            let (status, v) = self
+                .call(key, "GET", &format!("/v1/orders/{id}"), Value::Null)
+                .await;
+            if status == 200 && done(&v) {
+                return v;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("order {id} never {what}");
+    }
+
+    async fn markets(&self) -> Value {
+        let (status, v) = self.s.call_unsigned("GET", "/v1/markets").await;
+        assert_eq!(status, 200, "{v}");
+        v
+    }
+
+    async fn sealed(&self, key: &Key, id: u64) -> Value {
+        self.until_order(key, id, "sealed", |v| v["phase"]["state"] == "sealed")
+            .await
+    }
+
+    async fn release(&self) {
+        for _ in 0..200 {
+            if self
+                .s
+                .app
+                .release_outcome_for_test()
+                .await
+                .expect("release")
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("no outcome was held");
+    }
+
+    /// Moves a manual clock to just past the next scheduled seal, with the quote fresh then
+    /// unless `quote` is false.
+    async fn to_next_seal(&self, interval: Duration, quote: bool) {
+        let c = self.clock.as_ref().expect("a manual clock");
+        let every = u64::try_from(interval.as_micros()).expect("an interval");
+        let now = c.now_utc().get();
+        let next = now
+            .checked_sub(now % every)
+            .and_then(|t| t.checked_add(every))
+            .expect("a time");
+        c.advance(Duration::from_micros(next - now + 1_000));
+        if quote {
+            self.fresh();
+        }
+        tokio::time::sleep(fbx_budget::TICK * 4).await;
+    }
+}
+
+fn ioc(client_id: u64, side: &str, price: u64, lots: u64) -> Value {
+    json!({"client_id": client_id, "side": side, "price": price, "lots": lots, "tif": "ioc"})
+}
+
+#[tokio::test]
+async fn a_placed_order_reads_back_unsealed_with_its_next_seal() {
+    let v = views_server(Duration::from_hours(1)).await;
+    let placed = v.place(&v.a, order(7, "buy", 9_900_000, 3)).await;
+    let id = placed["order"].as_u64().expect("an id");
+    let read = v.order(&v.a, id).await;
+    let markets = v.markets().await;
+    assert_eq!(
+        (
+            read["status"].as_str(),
+            read["phase"]["state"].as_str(),
+            read["client_id"].as_u64(),
+            read["side"].as_str(),
+            read["price"].as_u64(),
+            read["lots"].as_u64(),
+            read["tif"].as_str(),
+            read["requests"].clone(),
+            read["fills"].clone(),
+        ),
+        (
+            Some("open"),
+            Some("unsealed"),
+            Some(7),
+            Some("buy"),
+            Some(9_900_000),
+            Some(3),
+            Some("gtc"),
+            json!([]),
+            json!([]),
+        ),
+        "{read}"
+    );
+    assert_eq!(
+        read["phase"]["seals_at"], markets["seal"]["next_at"],
+        "the next seal is the market's estimate: {read} {markets}"
+    );
+    assert!(read["phase"]["seals_at"].is_string(), "{read}");
+    let line = journal_line_of(&v.s, id).await;
+    assert_eq!(read["entered_at"], line["time"], "{read}");
+    assert_eq!(
+        read["entered_position"],
+        json!({"gen": v.s.generation, "seq": id})
+    );
+    assert_eq!(
+        (
+            read["remaining_lots"].as_u64(),
+            read["filled_lots"].as_u64(),
+            read["cut_lots"].as_u64()
+        ),
+        (Some(3), Some(0), Some(0)),
+        "{read}"
+    );
+    assert_eq!(read["avg_price"], Value::Null, "{read}");
+    assert_eq!(
+        read["fee_reserved"], "4000",
+        "an unsealed buy holds its fee: {read}"
+    );
+    assert_eq!(
+        read["watermark"]["seq"].as_u64().map(|w| w >= id),
+        Some(true),
+        "{read}"
+    );
+}
+
+async fn journal_line_of(s: &Server, seq: u64) -> Value {
+    let line: String = connect(&s.parts.journal_admin)
+        .await
+        .query_one(
+            "SELECT line FROM journal WHERE seq = $1",
+            &[&i64::try_from(seq).expect("seq")],
+        )
+        .await
+        .expect("a journal line")
+        .get(0);
+    serde_json::from_str(&line).expect("json")
+}
+
+async fn kinds_since(s: &Server, kind: &str, after: u64) -> Vec<Value> {
+    connect(&s.parts.journal_admin)
+        .await
+        .query(
+            "SELECT line FROM journal WHERE (line::jsonb ->> 'kind') = $1 AND seq > $2 ORDER BY seq",
+            &[&kind, &i64::try_from(after).expect("seq")],
+        )
+        .await
+        .expect("lines")
+        .iter()
+        .map(|row| serde_json::from_str(&row.get::<_, String>(0)).expect("json"))
+        .collect()
+}
+
+fn states(order: &Value) -> Vec<(String, Option<String>)> {
+    order["requests"]
+        .as_array()
+        .expect("requests")
+        .iter()
+        .map(|r| {
+            (
+                r["state"].as_str().expect("a state").to_owned(),
+                r["reason"].as_str().map(str::to_owned),
+            )
+        })
+        .collect()
+}
+
+async fn cancel_queued(v: &Views, key: &Key, id: u64) {
+    let (status, answer) = v
+        .call(key, "DELETE", &format!("/v1/orders/{id}"), json!({}))
+        .await;
+    assert_eq!(
+        (status, answer["reply"].as_str()),
+        (200, Some("queued")),
+        "{answer}"
+    );
+}
+
+#[tokio::test]
+async fn a_sealed_order_keeps_its_queued_cancels_until_the_outcome() {
+    let v = views_server_manual(Duration::from_hours(1)).await;
+    v.s.app.hold_outcomes_for_test(true).await.expect("hold");
+    let buy = v.place_id(&v.a, 1, "buy", 10_000_000, 2).await;
+    v.place_id(&v.b, 1, "sell", 10_000_000, 2).await;
+    v.to_next_seal(Duration::from_hours(1), true).await;
+    let sealed = v.sealed(&v.a, buy).await;
+    assert_eq!(sealed["status"], "open", "{sealed}");
+    let batch = sealed["phase"]["batch"].clone();
+    let seal = journal_line_of(&v.s, batch["seq"].as_u64().expect("a seal")).await;
+    assert_eq!(seal["kind"], "seal", "{sealed}");
+    cancel_queued(&v, &v.a, buy).await;
+    cancel_queued(&v, &v.a, buy).await;
+    let queued = v
+        .until_order(&v.a, buy, "shows two queued cancels", |o| {
+            o["requests"].as_array().is_some_and(|r| r.len() == 2)
+        })
+        .await;
+    assert_eq!(
+        states(&queued),
+        vec![("queued".to_owned(), None), ("queued".to_owned(), None)],
+        "{queued}"
+    );
+    assert_eq!(
+        queued["status"], "open",
+        "a queued cancel is not a cancellation: {queued}"
+    );
+    v.s.app
+        .hold_outcomes_for_test(false)
+        .await
+        .expect("stop holding");
+    v.release().await;
+    let filled = v
+        .until_order(&v.a, buy, "filled", |o| o["status"] == "filled")
+        .await;
+    assert_eq!(
+        states(&filled),
+        vec![
+            ("refused".to_owned(), Some("already_filled".to_owned())),
+            ("refused".to_owned(), Some("already_filled".to_owned())),
+        ],
+        "{filled}"
+    );
+    v.s.app
+        .hold_outcomes_for_test(true)
+        .await
+        .expect("hold again");
+    let lone = v.place_id(&v.a, 2, "buy", 9_900_000, 1).await;
+    v.to_next_seal(Duration::from_hours(1), true).await;
+    v.sealed(&v.a, lone).await;
+    cancel_queued(&v, &v.a, lone).await;
+    cancel_queued(&v, &v.a, lone).await;
+    v.s.app
+        .hold_outcomes_for_test(false)
+        .await
+        .expect("stop holding");
+    v.release().await;
+    let cancelled = v
+        .until_order(&v.a, lone, "cancelled", |o| {
+            o["status"] == "cancelled" && o["requests"][1]["state"] == "refused"
+        })
+        .await;
+    assert_eq!(
+        states(&cancelled),
+        vec![
+            ("applied".to_owned(), None),
+            ("refused".to_owned(), Some("already_cancelled".to_owned())),
+        ],
+        "{cancelled}"
+    );
+    assert_eq!(cancelled["ended"]["by"], "cancel", "{cancelled}");
+}
+
+#[tokio::test]
+async fn each_order_end_reads_back_with_its_record() {
+    let v = views_server(Duration::from_millis(500)).await;
+    let filled = v.place_id(&v.a, 1, "buy", 10_000_000, 2).await;
+    v.place_id(&v.b, 1, "sell", 10_000_000, 2).await;
+    let fill_end = v
+        .until_order(&v.a, filled, "filled", |o| o["status"] == "filled")
+        .await;
+    assert_eq!(
+        (
+            fill_end["ended"]["by"].as_str(),
+            fill_end["filled_lots"].as_u64(),
+            fill_end["remaining_lots"].as_u64(),
+            fill_end["fills"].as_array().map(Vec::len)
+        ),
+        (Some("fill"), Some(2), Some(0), Some(1)),
+        "{fill_end}"
+    );
+    ends_by_expiry_and_cancel(&v).await;
+    ends_by_replace_and_rejection(&v).await;
+}
+
+async fn ends_by_expiry_and_cancel(v: &Views) {
+    let partial = v.place_id(&v.a, 2, "buy", 10_000_000, 3).await;
+    let _ = partial;
+    let expiring = v.place(&v.a, ioc(3, "buy", 10_000_000, 3)).await["order"]
+        .as_u64()
+        .expect("an id");
+    v.place_id(&v.b, 2, "sell", 10_000_000, 1).await;
+    let expiry = v
+        .until_order(&v.a, expiring, "expired", |o| o["status"] == "expired")
+        .await;
+    assert_eq!(expiry["ended"]["by"], "expiry", "{expiry}");
+    let (status, cancelled) =
+        v.s.call(&v.a, "DELETE", &format!("/v1/orders/{partial}"), json!({}))
+            .await;
+    assert_eq!(status, 200, "{cancelled}");
+    let cancel_end = v
+        .until_order(&v.a, partial, "cancelled", |o| o["status"] != "open")
+        .await;
+    assert_eq!(
+        (
+            cancel_end["status"].as_str(),
+            cancel_end["ended"]["by"].as_str()
+        ),
+        (Some("cancelled"), Some("cancel")),
+        "{cancel_end}"
+    );
+    let by_all = v.place_id(&v.a, 4, "buy", 9_800_000, 1).await;
+    let (status, all) = v.s.call(&v.a, "DELETE", "/v1/orders", json!({})).await;
+    assert_eq!(status, 200, "{all}");
+    let all_end = v
+        .until_order(&v.a, by_all, "cancelled by cancel-all", |o| {
+            o["status"] != "open"
+        })
+        .await;
+    assert_eq!(
+        (all_end["status"].as_str(), all_end["ended"]["by"].as_str()),
+        (Some("cancelled"), Some("cancel_all")),
+        "{all_end}"
+    );
+}
+
+async fn ends_by_replace_and_rejection(v: &Views) {
+    let old = v.place_id(&v.a, 5, "buy", 9_700_000, 2).await;
+    v.fresh();
+    let (status, replaced) =
+        v.s.call(
+            &v.a,
+            "PATCH",
+            &format!("/v1/orders/{old}"),
+            json!({"price": 9_710_000, "lots": 2, "expected": 2}),
+        )
+        .await;
+    assert_eq!(status, 200, "{replaced}");
+    let new = replaced["new"].as_u64().expect("a new id");
+    let old_view = v.order(&v.a, old).await;
+    assert_eq!(
+        (
+            old_view["status"].as_str(),
+            old_view["replaced_by"].as_u64(),
+            old_view["ended"]["by"].as_str()
+        ),
+        (Some("replaced"), Some(new), Some("replace")),
+        "{old_view}"
+    );
+    let new_view = v.order(&v.a, new).await;
+    assert_eq!(
+        (
+            new_view["replaces"].as_u64(),
+            new_view["client_id"].as_u64(),
+            new_view["price"].as_u64()
+        ),
+        (Some(old), Some(5), Some(9_710_000)),
+        "{new_view}"
+    );
+    v.fresh();
+    let (status, rejected) =
+        v.s.call(&v.a, "POST", "/v1/orders", order(6, "buy", 10_000_000, 0))
+            .await;
+    assert_eq!(
+        (status, rejected["code"].as_str()),
+        (409, Some("zero_size")),
+        "{rejected}"
+    );
+    let (status, chain) =
+        v.s.call(&v.a, "GET", "/v1/orders?client_id=6", Value::Null)
+            .await;
+    assert_eq!(status, 200, "{chain}");
+    let entry = &chain["orders"][0];
+    assert_eq!(
+        (
+            entry["id"].clone(),
+            entry["status"].as_str(),
+            entry["reason"].as_str(),
+            entry["requested_lots"].as_u64()
+        ),
+        (Value::Null, Some("rejected"), Some("zero_size"), Some(0)),
+        "{chain}"
+    );
+    assert!(
+        entry["rejection"]["seq"].is_u64()
+            && entry.get("lots").is_none()
+            && entry.get("requests").is_none(),
+        "{chain}"
+    );
+}
+
+#[tokio::test]
+async fn no_trade_and_hold_leave_gtc_open_and_expire_ioc() {
+    let v = views_server(Duration::from_millis(500)).await;
+    let gtc = v.place_id(&v.a, 1, "buy", 9_900_000, 1).await;
+    let ioc_id = v.place(&v.a, ioc(2, "buy", 9_900_000, 1)).await["order"]
+        .as_u64()
+        .expect("an id");
+    let expired = v
+        .until_order(&v.a, ioc_id, "expired after a no-trade", |o| {
+            o["status"] == "expired"
+        })
+        .await;
+    assert_eq!(expired["fills"], json!([]), "{expired}");
+    let open = v.order(&v.a, gtc).await;
+    assert_eq!(
+        (
+            open["status"].as_str(),
+            open["phase"]["state"].as_str(),
+            open["fee_released"].as_str(),
+            open["fee_reserved"].as_str()
+        ),
+        (Some("open"), Some("unsealed"), Some("4000"), Some("0")),
+        "a no-trade leaves a GTC buy open and passive: {open}"
+    );
+    let outcome = kinds_since(&v.s, "outcome", 0).await;
+    assert!(
+        outcome.iter().any(|o| o["body"]["result"] == "no_trade"),
+        "{outcome:?}"
+    );
+    let h = views_server_manual(Duration::from_hours(1)).await;
+    let gtc = h.place_id(&h.a, 1, "buy", 9_900_000, 1).await;
+    let ioc_id = h.place(&h.a, ioc(2, "buy", 9_900_000, 1)).await["order"]
+        .as_u64()
+        .expect("an id");
+    h.feed.set(None);
+    h.to_next_seal(Duration::from_hours(1), false).await;
+    let expired = h
+        .until_order(&h.a, ioc_id, "expired after a hold", |o| {
+            o["status"] == "expired"
+        })
+        .await;
+    assert_eq!(expired["fills"], json!([]), "{expired}");
+    let outcome = kinds_since(&h.s, "outcome", 0).await;
+    assert_eq!(
+        outcome.last().map(|o| o["body"]["result"].clone()),
+        Some(json!("hold")),
+        "{outcome:?}"
+    );
+    let open = h.order(&h.a, gtc).await;
+    assert_eq!(
+        (
+            open["status"].as_str(),
+            open["phase"]["state"].as_str(),
+            open["fee_released"].as_str()
+        ),
+        (Some("open"), Some("unsealed"), Some("4000")),
+        "a hold leaves a GTC buy open: {open}"
+    );
+}
+
+async fn patch(
+    v: &Views,
+    key: &Key,
+    id: u64,
+    price: u64,
+    lots: u64,
+    expected: u64,
+) -> (u16, Value) {
+    v.fresh();
+    v.call(
+        key,
+        "PATCH",
+        &format!("/v1/orders/{id}"),
+        json!({"price": price, "lots": lots, "expected": expected}),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn queued_modifies_apply_in_order_and_refusals_keep_the_outcomes_order() {
+    let v = views_server_manual(Duration::from_hours(1)).await;
+    v.s.app.hold_outcomes_for_test(true).await.expect("hold");
+    let buy = v.place_id(&v.a, 1, "buy", 10_000_000, 4).await;
+    v.place_id(&v.b, 1, "sell", 10_000_000, 1).await;
+    v.to_next_seal(Duration::from_hours(1), true).await;
+    v.sealed(&v.a, buy).await;
+    for expected in [4, 3] {
+        let (status, answer) = patch(&v, &v.a, buy, 10_000_000, 2, expected).await;
+        assert_eq!(
+            (status, answer["reply"].as_str()),
+            (200, Some("queued")),
+            "{answer}"
+        );
+    }
+    v.s.app
+        .hold_outcomes_for_test(false)
+        .await
+        .expect("stop holding");
+    v.release().await;
+    let after = v
+        .until_order(&v.a, buy, "resolves both modifies", |o| {
+            o["requests"]
+                .as_array()
+                .is_some_and(|r| r.iter().all(|r| r["state"] != "queued"))
+        })
+        .await;
+    assert_eq!(
+        states(&after),
+        vec![
+            ("refused".to_owned(), Some("changed_by_fill".to_owned())),
+            ("applied".to_owned(), None),
+        ],
+        "{after}"
+    );
+    assert_eq!(
+        (
+            after["status"].as_str(),
+            after["filled_lots"].as_u64(),
+            after["remaining_lots"].as_u64(),
+            after["cut_lots"].as_u64(),
+        ),
+        (Some("open"), Some(1), Some(2), Some(1)),
+        "the second modify applies to the size the outcome left: {after}"
+    );
+    let h = views_server(Duration::from_hours(1)).await;
+    h.place_id(&h.a, 1, "sell", 10_500_000, 1).await;
+    let mine = h.place_id(&h.a, 2, "buy", 10_000_000, 1).await;
+    let (status, refused) = patch(&h, &h.a, mine, 10_600_000, 1, 1).await;
+    assert_eq!(
+        (status, refused["code"].as_str()),
+        (409, Some("self_trade")),
+        "{refused}"
+    );
+    let kept = h.order(&h.a, mine).await;
+    assert_eq!(
+        (
+            kept["status"].as_str(),
+            kept["price"].as_u64(),
+            kept["remaining_lots"].as_u64(),
+            states(&kept)
+        ),
+        (
+            Some("open"),
+            Some(10_000_000),
+            Some(1),
+            vec![("refused".to_owned(), Some("self_trade".to_owned()))]
+        ),
+        "{kept}"
+    );
+}
+
+#[tokio::test]
+async fn modify_terms_show_what_the_journal_holds() {
+    let h = views_server(Duration::from_hours(1)).await;
+    let cut = h.place_id(&h.a, 1, "buy", 10_000_000, 3).await;
+    let (status, answer) = patch(&h, &h.a, cut, 10_000_000, 2, 3).await;
+    assert_eq!(
+        (status, answer["reply"].as_str()),
+        (200, Some("modified")),
+        "{answer}"
+    );
+    let read = h.order(&h.a, cut).await;
+    let r = &read["requests"][0];
+    assert_eq!(
+        (
+            r["kind"].as_str(),
+            r["state"].as_str(),
+            r["terms"].clone(),
+            r["terms_missing"].clone()
+        ),
+        (
+            Some("modify"),
+            Some("applied"),
+            json!({"price": 10_000_000, "lots": 2, "expected": null}),
+            json!(["expected"])
+        ),
+        "{read}"
+    );
+    let old = h.place_id(&h.a, 2, "buy", 9_900_000, 1).await;
+    let (status, answer) = patch(&h, &h.a, old, 9_950_000, 1, 1).await;
+    assert_eq!(
+        (status, answer["reply"].as_str()),
+        (200, Some("replaced")),
+        "{answer}"
+    );
+    let read = h.order(&h.a, old).await;
+    let r = &read["requests"][0];
+    assert_eq!(
+        (
+            r["state"].as_str(),
+            r["terms"].clone(),
+            r["terms_missing"].clone()
+        ),
+        (
+            Some("applied"),
+            json!({"price": 9_950_000, "lots": 1, "expected": null}),
+            json!(["expected"])
+        ),
+        "{read}"
+    );
+    h.place_id(&h.a, 3, "sell", 10_500_000, 1).await;
+    let crossing = h.place_id(&h.a, 4, "buy", 9_800_000, 1).await;
+    let (status, _) = patch(&h, &h.a, crossing, 10_600_000, 1, 1).await;
+    assert_eq!(status, 409);
+    let read = h.order(&h.a, crossing).await;
+    let r = &read["requests"][0];
+    assert_eq!(
+        (
+            r["state"].as_str(),
+            r["terms"].clone(),
+            r.get("terms_missing")
+        ),
+        (
+            Some("refused"),
+            json!({"price": 10_600_000, "lots": 1, "expected": 1}),
+            None
+        ),
+        "{read}"
+    );
+    let q = views_server(Duration::from_millis(500)).await;
+    q.s.app.hold_outcomes_for_test(true).await.expect("hold");
+    let sealed = q.place_id(&q.a, 1, "buy", 9_900_000, 2).await;
+    q.sealed(&q.a, sealed).await;
+    let (status, answer) = patch(&q, &q.a, sealed, 9_900_000, 1, 2).await;
+    assert_eq!(
+        (status, answer["reply"].as_str()),
+        (200, Some("queued")),
+        "{answer}"
+    );
+    let read = q
+        .until_order(&q.a, sealed, "shows its queued modify", |o| {
+            o["requests"].as_array().is_some_and(|r| !r.is_empty())
+        })
+        .await;
+    let r = &read["requests"][0];
+    assert_eq!(
+        (
+            r["state"].as_str(),
+            r["terms"].clone(),
+            r.get("terms_missing")
+        ),
+        (
+            Some("queued"),
+            json!({"price": 9_900_000, "lots": 1, "expected": 2}),
+            None
+        ),
+        "{read}"
+    );
+    q.s.app
+        .hold_outcomes_for_test(false)
+        .await
+        .expect("stop holding");
+    q.release().await;
+}
+
+async fn until_filled(v: &Views, key: &Key, id: u64, lots: u64) -> Value {
+    v.until_order(key, id, "filled enough", |o| {
+        o["filled_lots"].as_u64() == Some(lots)
+    })
+    .await
+}
+
+async fn until_passive(v: &Views, key: &Key, id: u64) -> Value {
+    v.until_order(key, id, "rested past its first batch", |o| {
+        o["priority_batch"].is_object()
+            && o["phase"]["state"] == "unsealed"
+            && o["fee_reserved"] == "0"
+    })
+    .await
+}
+
+#[tokio::test]
+async fn order_quantities_equal_the_sums_of_their_records() {
+    let v = views_server(Duration::from_millis(500)).await;
+    let buy = v.place_id(&v.a, 1, "buy", 10_200_000, 10).await;
+    until_passive(&v, &v.a, buy).await;
+    let (status, cut) = patch(&v, &v.a, buy, 10_200_000, 6, 10).await;
+    assert_eq!(
+        (status, cut["reply"].as_str()),
+        (200, Some("modified")),
+        "{cut}"
+    );
+    v.place_id(&v.b, 1, "sell", 9_900_000, 2).await;
+    until_filled(&v, &v.a, buy, 2).await;
+    v.place_id(&v.b, 2, "sell", 10_100_000, 1).await;
+    let read = until_filled(&v, &v.a, buy, 3).await;
+    let prices: Vec<u64> = read["fills"]
+        .as_array()
+        .expect("fills")
+        .iter()
+        .map(|f| f["price"].as_u64().expect("a price"))
+        .collect();
+    assert_eq!(
+        prices,
+        vec![9_900_000, 10_100_000],
+        "a resting buy fills at the aggressive sell's price: {read}"
+    );
+    let fees: u64 = read["fills"]
+        .as_array()
+        .expect("fills")
+        .iter()
+        .map(|f| {
+            f["fee"]
+                .as_str()
+                .expect("a fee")
+                .parse::<u64>()
+                .expect("a number")
+        })
+        .sum();
+    assert_eq!(
+        (
+            read["lots"].as_u64(),
+            read["cut_lots"].as_u64(),
+            read["filled_lots"].as_u64(),
+            read["remaining_lots"].as_u64(),
+            read["filled_quote"].as_str(),
+            read["avg_price"].as_str(),
+            read["fees_paid"].as_str().map(str::to_owned),
+        ),
+        (
+            Some(10),
+            Some(4),
+            Some(3),
+            Some(3),
+            Some("29900000"),
+            Some("9966666.6667"),
+            Some(fees.to_string()),
+        ),
+        "{read}"
+    );
+    let (status, gone) = v
+        .call(&v.a, "DELETE", &format!("/v1/orders/{buy}"), json!({}))
+        .await;
+    assert_eq!(status, 200, "{gone}");
+    let tie = v.place_id(&v.a, 2, "buy", 10_000_000, 32).await;
+    until_passive(&v, &v.a, tie).await;
+    v.place_id(&v.b, 3, "sell", 9_900_000, 31).await;
+    until_filled(&v, &v.a, tie, 31).await;
+    v.place_id(&v.b, 4, "sell", 9_900_001, 1).await;
+    let tied = until_filled(&v, &v.a, tie, 32).await;
+    assert_eq!(
+        (tied["filled_quote"].as_str(), tied["avg_price"].as_str()),
+        (Some("316800001"), Some("9900000.0312")),
+        "9,900,000.03125 rounds half to even at four places: {tied}"
+    );
+}
+
+#[tokio::test]
+async fn an_unsealed_buy_holds_its_fee_across_a_format_upgrade() {
+    let p = parts().await;
+    let db = JournalDb::connect(&p.journal_url, "first", LEASE)
+        .await
+        .expect("the lease is free");
+    let mut first = Writer::start(db, p.store.clone(), G1, now_micros(), TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("start");
+    for request in [
+        fbx_server::Request::OpenAccount(A),
+        fbx_server::Request::Faucet(A, 0),
+    ] {
+        first
+            .handle(request, now_micros(), None)
+            .await
+            .expect("a format-1 account with funds");
+    }
+    archive_all(&mut first).await;
+    drop(first);
+    wait_for_lease().await;
+    let db = JournalDb::connect(&p.journal_url, "upgrade", p.lease)
+        .await
+        .expect("the lease is free");
+    let keys = operator_keys().map(|k| OperatorKey::from_bytes(k.verifying_key().to_bytes()));
+    let upgraded = Writer::start_format_2(
+        db,
+        p.store.clone(),
+        Generation::new(0x2b3c_4d5e_6f70_8192_a3b4_c5d6_e7f8_0912),
+        now_micros(),
+        TEST_CLOCK_ERROR_NS,
+        Custody::new(Vec::new(), keys).expect("custody terms"),
+    )
+    .await
+    .expect("the upgrade");
+    let mut upgraded = upgraded;
+    archive_all(&mut upgraded).await;
+    let feed = Arc::new(FixedFeed::new(Some(Quote {
+        mid: Price::new(10_000_000),
+        time: now_micros(),
+    })));
+    let s = Box::pin(serve_writer_with_feed(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        config(),
+        upgraded,
+        BackupSource::None,
+        ServiceConfig {
+            seal_interval: Duration::from_hours(1),
+            custody_lease: fbx_budget::CUSTODY_LEASE,
+        },
+        feed,
+    ))
+    .await;
+    let upgrade = kinds_since(&s, "format_upgrade", 0).await;
+    assert_eq!(upgrade.len(), 1, "{upgrade:?}");
+    let a = s.key(A, Scope::Trade, &[]).await;
+    let (status, placed) = s
+        .call(&a, "POST", "/v1/orders", order(1, "buy", 9_900_000, 1))
+        .await;
+    assert_eq!(status, 200, "{placed}");
+    let buy = placed["order"].as_u64().expect("an id");
+    let (status, read) = s
+        .call(&a, "GET", &format!("/v1/orders/{buy}"), Value::Null)
+        .await;
+    assert_eq!(status, 200, "{read}");
+    assert_eq!(
+        (
+            read["fee_reserved"].as_str(),
+            read["phase"]["state"].as_str()
+        ),
+        (Some("4000"), Some("unsealed")),
+        "the batch open across the upgrade is version 1, whose fee the buy holds: {read}"
+    );
+    assert!(
+        kinds_since(&s, "seal", 0).await.is_empty(),
+        "no seal is needed to know it"
+    );
+}
+
+fn liquidity(order: &Value) -> Vec<String> {
+    order["fills"]
+        .as_array()
+        .expect("fills")
+        .iter()
+        .map(|f| f["liquidity"].as_str().expect("liquidity").to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_fill_names_its_batch_time_and_liquidity() {
+    let m = views_server_manual(Duration::from_hours(1)).await;
+    let first = m.place_id(&m.a, 1, "buy", 10_000_000, 3).await;
+    let (status, _) = patch(&m, &m.a, first, 10_000_000, 2, 3).await;
+    assert_eq!(status, 200);
+    m.place_id(&m.b, 1, "sell", 10_000_000, 2).await;
+    m.to_next_seal(Duration::from_hours(1), true).await;
+    let read = until_filled(&m, &m.a, first, 2).await;
+    assert_eq!(
+        liquidity(&read),
+        vec!["aggressive"],
+        "entered and cut before the first seal ever: {read}"
+    );
+    let fill = &read["fills"][0];
+    let outcome = journal_line_of(&m.s, fill["outcome"]["seq"].as_u64().expect("an outcome")).await;
+    assert_eq!(outcome["kind"], "outcome", "{fill}");
+    assert_eq!(fill["batch"]["seq"], outcome["body"]["batch_seq"], "{fill}");
+    assert_eq!(
+        fill["time"], outcome["time"],
+        "a fill's time is its outcome's: {fill}"
+    );
+    let v = views_server(Duration::from_millis(500)).await;
+    let rested = v.place_id(&v.a, 1, "buy", 10_000_000, 3).await;
+    until_passive(&v, &v.a, rested).await;
+    let (status, _) = patch(&v, &v.a, rested, 10_000_000, 2, 3).await;
+    assert_eq!(status, 200);
+    let still = v.place_id(&v.a, 2, "buy", 10_000_000, 1).await;
+    until_passive(&v, &v.a, still).await;
+    v.s.app.hold_outcomes_for_test(true).await.expect("hold");
+    let replaced = v.place_id(&v.a, 3, "buy", 9_800_000, 1).await;
+    v.sealed(&v.a, replaced).await;
+    let (status, queued) = patch(&v, &v.a, replaced, 10_000_000, 1, 1).await;
+    assert_eq!(
+        (status, queued["reply"].as_str()),
+        (200, Some("queued")),
+        "{queued}"
+    );
+    let joined = v.place_id(&v.a, 4, "buy", 10_000_000, 1).await;
+    v.place_id(&v.b, 1, "sell", 10_000_000, 5).await;
+    v.s.app
+        .hold_outcomes_for_test(false)
+        .await
+        .expect("stop holding");
+    v.release().await;
+    let gone = v
+        .until_order(&v.a, replaced, "replaced after the outcome", |o| {
+            o["status"] == "replaced"
+        })
+        .await;
+    let new = gone["replaced_by"].as_u64().expect("the new order");
+    for (id, lots, expected, what) in [
+        (rested, 2, "passive", "cut after resting"),
+        (still, 1, "passive", "rested with no cut"),
+        (
+            joined,
+            1,
+            "aggressive",
+            "entered while the previous outcome was held",
+        ),
+        (
+            new,
+            1,
+            "aggressive",
+            "a replacement applied after an outcome",
+        ),
+    ] {
+        let read = until_filled(&v, &v.a, id, lots).await;
+        assert_eq!(liquidity(&read), vec![expected], "{what}: {read}");
+    }
+}
+
+const G2: Generation = Generation::new(0x7a2c_4f3b_0c9e_5a8f_1b2c_3d4e_5f60_7182);
+
+async fn stop_views(v: Views) -> Parts {
+    let Views { s, .. } = v;
+    let Server { app, parts, .. } = s;
+    drop(app);
+    let admin = connect(&parts.journal_admin).await;
+    admin
+        .execute(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1 AND pid <> pg_backend_pid()",
+            &[&parts.role],
+        )
+        .await
+        .expect("stop the writer");
+    for _ in 0..200 {
+        let live: i64 = admin
+            .query_one(
+                "SELECT count(*) FROM pg_stat_activity WHERE usename = $1",
+                &[&parts.role],
+            )
+            .await
+            .expect("connections")
+            .get(0);
+        if live == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    expire_writer_lease(&parts).await;
+    parts
+}
+
+async fn expire_writer_lease(parts: &Parts) {
+    connect(&parts.journal_admin)
+        .await
+        .execute(
+            "UPDATE lease SET expires_at = clock_timestamp() - interval '1 second' WHERE id = 1",
+            &[],
+        )
+        .await
+        .expect("expire the writer lease");
+}
+
+async fn restarted_views(parts: Parts, clock: Option<Arc<ManualClock>>) -> Views {
+    let db = JournalDb::connect(&parts.journal_url, "restarted", parts.lease)
+        .await
+        .expect("the lease is free");
+    let now = clock.as_ref().map_or_else(now_micros, |c| c.now_utc());
+    let writer = Writer::start(db, parts.store.clone(), G1, now, TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("restart");
+    Box::pin(views_serving(
+        parts,
+        writer,
+        Duration::from_hours(1),
+        clock,
+        false,
+    ))
+    .await
+}
+
+fn test_token(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+fn position_bytes(generation: &str, seq: u64) -> Vec<u8> {
+    let mut out = u128::from_str_radix(generation, 16)
+        .expect("a generation")
+        .to_be_bytes()
+        .to_vec();
+    out.extend_from_slice(&seq.to_be_bytes());
+    out
+}
+
+fn position_token(generation: &str, seq: u64) -> String {
+    test_token(&position_bytes(generation, seq))
+}
+
+fn cursor(version: u8, as_of: (&str, u64), after: (&str, u64), filters: &str) -> String {
+    use sha2::Digest as _;
+    let mut bytes = vec![version];
+    bytes.extend(position_bytes(as_of.0, as_of.1));
+    bytes.extend(position_bytes(after.0, after.1));
+    bytes.extend(sha2::Sha256::digest(filters.as_bytes()));
+    test_token(&bytes)
+}
+
+fn ids(page: &Value) -> Vec<Option<u64>> {
+    page["orders"]
+        .as_array()
+        .expect("orders")
+        .iter()
+        .map(|o| o["id"].as_u64())
+        .collect()
+}
+
+struct RecoveredViews {
+    v: Views,
+    g1: String,
+    survivors: Vec<u64>,
+    orphaned: Vec<u64>,
+    later: Vec<u64>,
+    stale: String,
+    reused: u64,
+    recovery: Value,
+    parent: Value,
+}
+
+async fn recovered_views() -> RecoveredViews {
+    let v = views_server_manual(Duration::from_hours(1)).await;
+    let g1 = v.s.generation.clone();
+    let mut survivors = Vec::new();
+    for c in 1..=3 {
+        survivors.push(v.place_id(&v.a, c, "buy", 9_900_000, 1).await);
+    }
+    let (_, open) = v.call(&v.a, "GET", "/v1/orders/open", Value::Null).await;
+    let head = open["watermark"]["seq"].as_u64().expect("a head");
+    let reused = head + 12;
+    let (status, answer) = v
+        .call(&v.a, "DELETE", &format!("/v1/orders/{reused}"), json!({}))
+        .await;
+    assert_eq!(
+        (status, answer["code"].as_str()),
+        (409, Some("unknown_order")),
+        "{answer}"
+    );
+    let refusal = answer["watermark"]["seq"].as_u64().expect("the refusal");
+    assert_eq!(refusal, head + 1, "nothing came between: {answer}");
+    let mut orphaned = Vec::new();
+    for c in 4..=5 {
+        orphaned.push(v.place_id(&v.a, c, "buy", 9_900_000, 1).await);
+    }
+    let (status, page) = v.call(&v.a, "GET", "/v1/orders?limit=4", Value::Null).await;
+    assert_eq!(status, 200, "{page}");
+    let stale = page["next"].as_str().expect("a cursor").to_owned();
+    let clock = v.clock.clone();
+    let parts = stop_views(v).await;
+    let (parent, recovery) = orphan_after(&parts, refusal).await;
+    let v = Box::pin(restarted_views(parts, clock)).await;
+    let mut later = Vec::new();
+    for c in 6..40 {
+        let (_, open) = v.call(&v.a, "GET", "/v1/orders/open", Value::Null).await;
+        let next = open["watermark"]["seq"].as_u64().expect("a head") + 1;
+        assert!(next <= reused, "the new chain passed {reused} at {next}");
+        if (reused - next) % 2 == 1 {
+            let (status, _) = v
+                .call(&v.a, "DELETE", "/v1/orders/900000000", json!({}))
+                .await;
+            assert_eq!(status, 409, "one refusal record moves the head by one");
+            continue;
+        }
+        let id = v.place_id(&v.a, c, "buy", 9_900_000, 1).await;
+        later.push(id);
+        if id == reused {
+            break;
+        }
+    }
+    later.push(v.place_id(&v.a, 40, "buy", 9_900_000, 1).await);
+    RecoveredViews {
+        v,
+        g1,
+        survivors,
+        orphaned,
+        later,
+        stale,
+        reused,
+        recovery: json!({"gen": format!("{:032x}", recovery.position.generation().get()), "seq": recovery.position.seq()}),
+        parent: json!({"gen": format!("{:032x}", parent.position.generation().get()), "seq": parent.position.seq()}),
+    }
+}
+
+/// Loses the region past `tail` and writes a recovery from it in `G2`: the parent record and the
+/// recovery record.
+async fn orphan_after(parts: &Parts, tail: u64) -> (Record, Record) {
+    let admin = connect(&parts.journal_admin).await;
+    let tail = i64::try_from(tail).expect("seq");
+    let line: String = admin
+        .query_one("SELECT line FROM journal WHERE seq = $1", &[&tail])
+        .await
+        .expect("the parent")
+        .get(0);
+    let parent = Record::parse_line(&line).expect("the parent record");
+    let orphan_keys: Vec<SegmentKey> = admin
+        .query(
+            "SELECT first FROM segment WHERE first > $1 ORDER BY first",
+            &[&tail],
+        )
+        .await
+        .expect("segments")
+        .iter()
+        .map(|row| SegmentKey::new(G1, u64::try_from(row.get::<_, i64>(0)).expect("seq")))
+        .collect();
+    admin
+        .execute("DELETE FROM segment WHERE first > $1", &[&tail])
+        .await
+        .expect("the lost region's segment rows");
+    admin
+        .execute("DELETE FROM journal WHERE seq > $1", &[&tail])
+        .await
+        .expect("the lost region's tail");
+    let mut db = JournalDb::connect(&parts.journal_url, "recovery", parts.lease)
+        .await
+        .expect("the lease is free");
+    let checkpoint = Checkpoint::new(parent.position, parent.hash().expect("a hash"));
+    let (_, recovery) =
+        Chain::recover(G2, checkpoint, RecordFormat::One, orphan_keys, now_micros())
+            .expect("a recovery record");
+    db.append(std::slice::from_ref(&recovery))
+        .await
+        .expect("append");
+    drop(db);
+    expire_writer_lease(parts).await;
+    (parent, recovery)
+}
+
+async fn pages(v: &Views, key: &Key, first: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut target = first.to_owned();
+    for _ in 0..50 {
+        let (status, page) = v.call(key, "GET", &target, Value::Null).await;
+        assert_eq!(status, 200, "{target}: {page}");
+        out.push(page.clone());
+        let Some(next) = page["next"].as_str() else {
+            return out;
+        };
+        let base = first.split_once('?').map_or(first, |(path, _)| path);
+        let query = first.split_once('?').map_or("", |(_, q)| q);
+        let kept: Vec<&str> = query
+            .split('&')
+            .filter(|kv| !kv.starts_with("after=") && !kv.is_empty())
+            .collect();
+        target = if kept.is_empty() {
+            format!("{base}?cursor={next}")
+        } else {
+            format!("{base}?{}&cursor={next}", kept.join("&"))
+        };
+    }
+    panic!("the traversal never ended");
+}
+
+#[tokio::test]
+async fn a_traversal_answers_as_of_its_first_page() {
+    let v = views_server(Duration::from_hours(1)).await;
+    let o1 = v.place_id(&v.a, 1, "buy", 9_900_000, 1).await;
+    let o2 = v.place_id(&v.a, 2, "buy", 9_900_000, 1).await;
+    let o3 = v.place_id(&v.a, 3, "buy", 9_900_000, 1).await;
+    let (status, first) = v
+        .call(&v.a, "GET", "/v1/orders?status=open&limit=1", Value::Null)
+        .await;
+    assert_eq!((status, ids(&first)), (200, vec![Some(o1)]), "{first}");
+    let (status, _) = v
+        .call(&v.a, "DELETE", &format!("/v1/orders/{o2}"), json!({}))
+        .await;
+    assert_eq!(status, 200);
+    let o4 = v.place_id(&v.a, 4, "buy", 9_900_000, 1).await;
+    let mut seen = ids(&first);
+    let mut next = first["next"].as_str().map(str::to_owned);
+    while let Some(c) = next {
+        let (status, page) = v
+            .call(
+                &v.a,
+                "GET",
+                &format!("/v1/orders?status=open&limit=1&cursor={c}"),
+                Value::Null,
+            )
+            .await;
+        assert_eq!(status, 200, "{page}");
+        assert_eq!(
+            page["watermark"], first["watermark"],
+            "every page is as of the first: {page}"
+        );
+        for o in page["orders"].as_array().expect("orders") {
+            assert_eq!(
+                o["status"], "open",
+                "membership and status are the first page's: {page}"
+            );
+        }
+        seen.extend(ids(&page));
+        next = page["next"].as_str().map(str::to_owned);
+    }
+    assert_eq!(
+        seen,
+        vec![Some(o1), Some(o2), Some(o3)],
+        "the cancelled order stays, the new one is absent"
+    );
+    let (_, fresh) = v
+        .call(&v.a, "GET", "/v1/orders?status=open", Value::Null)
+        .await;
+    assert_eq!(
+        ids(&fresh),
+        vec![Some(o1), Some(o3), Some(o4)],
+        "a new traversal sees both changes: {fresh}"
+    );
+    a_chain_is_as_of_its_first_page(&v).await;
+    a_traversal_crosses_a_recovery().await;
+}
+
+async fn a_chain_is_as_of_its_first_page(v: &Views) {
+    let chain_first = v.place_id(&v.a, 10, "buy", 9_800_000, 1).await;
+    let (status, replaced) = patch(v, &v.a, chain_first, 9_810_000, 1, 1).await;
+    assert_eq!(status, 200, "{replaced}");
+    let chain_second = replaced["new"].as_u64().expect("the replacement");
+    let (status, chain) = v
+        .call(&v.a, "GET", "/v1/orders?client_id=10&limit=1", Value::Null)
+        .await;
+    assert_eq!(
+        (status, ids(&chain)),
+        (200, vec![Some(chain_first)]),
+        "{chain}"
+    );
+    let (status, again) = patch(v, &v.a, chain_second, 9_820_000, 1, 1).await;
+    assert_eq!(status, 200, "{again}");
+    let chain_third = again["new"].as_u64().expect("the second replacement");
+    let token = chain["next"].as_str().expect("a second page");
+    let (status, page) = v
+        .call(
+            &v.a,
+            "GET",
+            &format!("/v1/orders?client_id=10&limit=1&cursor={token}"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(
+        (status, ids(&page), page["next"].clone()),
+        (200, vec![Some(chain_second)], Value::Null),
+        "{page}"
+    );
+    assert_eq!(
+        page["orders"][0]["status"], "open",
+        "the chain is as of the first page: {page}"
+    );
+    let (_, grown) = v
+        .call(&v.a, "GET", "/v1/orders?client_id=10", Value::Null)
+        .await;
+    assert_eq!(
+        ids(&grown),
+        vec![Some(chain_first), Some(chain_second), Some(chain_third)],
+        "a new traversal sees the chain grow: {grown}"
+    );
+}
+
+async fn a_traversal_crosses_a_recovery() {
+    let r = Box::pin(recovered_views()).await;
+    let all: Vec<Option<u64>> = pages(&r.v, &r.v.a, "/v1/orders?limit=1")
+        .await
+        .iter()
+        .flat_map(ids)
+        .collect();
+    let expected: Vec<Option<u64>> = r
+        .survivors
+        .iter()
+        .chain(&r.later)
+        .map(|id| Some(*id))
+        .collect();
+    assert_eq!(
+        all, expected,
+        "a traversal pages through both generations with no gap"
+    );
+}
+
+async fn cursor_answer(v: &Views, target: &str) -> (u16, Value) {
+    v.call(&v.a, "GET", target, Value::Null).await
+}
+
+#[tokio::test]
+async fn cursors_are_checked_in_full_and_filters_follow_their_grammar() {
+    let v = views_server(Duration::from_hours(1)).await;
+    let o1 = v.place_id(&v.a, 1, "buy", 9_900_000, 1).await;
+    let o2 = v.place_id(&v.a, 2, "buy", 9_900_000, 1).await;
+    let o3 = v.place_id(&v.a, 3, "buy", 9_800_000, 1).await;
+    let (_, page) = cursor_answer(&v, "/v1/orders?limit=1").await;
+    let real = page["next"].as_str().expect("a cursor").to_owned();
+    let g = v.s.generation.clone();
+    let head = page["watermark"]["seq"].as_u64().expect("a head");
+    malformed_cursors_name_their_problem(&v, &real, &g, head).await;
+    let (status, both) = cursor_answer(
+        &v,
+        &format!("/v1/orders?cursor={real}&after={}", position_token(&g, 1)),
+    )
+    .await;
+    assert_eq!(
+        (status, both["code"].as_str()),
+        (400, Some("body")),
+        "{both}"
+    );
+    let (status, unknown) = cursor_answer(&v, "/v1/orders?colour=red").await;
+    assert_eq!(
+        (status, unknown["code"].as_str()),
+        (400, Some("body")),
+        "{unknown}"
+    );
+    let (status, colon) = cursor_answer(&v, "/v1/orders?start=2026-11-17T00:00:00Z").await;
+    assert_eq!(
+        (status, colon["code"].as_str()),
+        (400, Some("target")),
+        "{colon}"
+    );
+    let (status, word) = cursor_answer(&v, "/v1/orders?start=noon").await;
+    assert_eq!(
+        (status, word["code"].as_str()),
+        (400, Some("range")),
+        "{word}"
+    );
+    filters_follow_their_grammar(&v, [o1, o2, o3]).await;
+    fills_filter_by_order().await;
+}
+
+async fn malformed_cursors_name_their_problem(v: &Views, real: &str, g: &str, head: u64) {
+    let mut bad_version = {
+        use base64::Engine as _;
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(real)
+            .expect("base64")
+    };
+    bad_version[0] = 2;
+    let cases: Vec<(&str, String, u16, &str)> = vec![
+        (
+            "not base64url",
+            "/v1/orders?limit=1&cursor=a.b".to_owned(),
+            400,
+            "target",
+        ),
+        (
+            "too short",
+            "/v1/orders?limit=1&cursor=abc".to_owned(),
+            400,
+            "malformed",
+        ),
+        (
+            "an unknown version",
+            format!("/v1/orders?limit=1&cursor={}", test_token(&bad_version)),
+            400,
+            "malformed",
+        ),
+        (
+            "changed filters",
+            format!("/v1/orders?limit=2&cursor={real}"),
+            400,
+            "filters",
+        ),
+        (
+            "after past as_of",
+            format!(
+                "/v1/orders?limit=1&cursor={}",
+                cursor(1, (g, 5), (g, 6), "limit=1")
+            ),
+            400,
+            "order",
+        ),
+        (
+            "a future position",
+            format!(
+                "/v1/orders?limit=1&cursor={}",
+                cursor(1, (g, head + 100), (g, 1), "limit=1")
+            ),
+            400,
+            "future",
+        ),
+        (
+            "a wrong generation",
+            format!(
+                "/v1/orders?limit=1&cursor={}",
+                cursor(
+                    1,
+                    ("0123456789abcdef0123456789abcdef", 3),
+                    (g, 1),
+                    "limit=1"
+                )
+            ),
+            400,
+            "generation",
+        ),
+        (
+            "a malformed after",
+            "/v1/orders?after=abc".to_owned(),
+            400,
+            "malformed",
+        ),
+        (
+            "a future after",
+            format!("/v1/orders?after={}", position_token(g, head + 100)),
+            400,
+            "future",
+        ),
+    ];
+    for (what, target, status, problem) in cases {
+        let (got, answer) = cursor_answer(v, &target).await;
+        let named = if problem == "target" {
+            answer["code"].as_str()
+        } else {
+            answer["problem"].as_str()
+        };
+        assert_eq!((got, named), (status, Some(problem)), "{what}: {answer}");
+    }
+}
+
+async fn filters_follow_their_grammar(v: &Views, [o1, o2, o3]: [u64; 3]) {
+    let second = v.order(&v.a, o2).await;
+    let at = time::OffsetDateTime::parse(
+        second["entered_at"].as_str().expect("a time"),
+        &time::format_description::well_known::Rfc3339,
+    )
+    .expect("an RFC 3339 time");
+    let micros = u64::try_from(at.unix_timestamp_nanos() / 1_000).expect("micros");
+    let (_, from) = cursor_answer(v, &format!("/v1/orders?start={micros}")).await;
+    assert_eq!(
+        ids(&from),
+        vec![Some(o2), Some(o3)],
+        "start is inclusive: {from}"
+    );
+    let (_, until) = cursor_answer(v, &format!("/v1/orders?end={micros}")).await;
+    assert_eq!(ids(&until), vec![Some(o1)], "end is exclusive: {until}");
+    let (_, by_client) = cursor_answer(v, "/v1/orders?client_id=3").await;
+    assert_eq!(ids(&by_client), vec![Some(o3)], "{by_client}");
+    let (status, _) = v
+        .call(&v.a, "DELETE", &format!("/v1/orders/{o3}"), json!({}))
+        .await;
+    assert_eq!(status, 200);
+    let (_, open) = cursor_answer(v, "/v1/orders?status=open").await;
+    assert_eq!(ids(&open), vec![Some(o1), Some(o2)], "{open}");
+    let (_, closed) = cursor_answer(v, "/v1/orders?status=closed").await;
+    assert_eq!(ids(&closed), vec![Some(o3)], "{closed}");
+    let (status, bad) = cursor_answer(v, "/v1/orders?status=done").await;
+    assert_eq!(
+        (status, bad["code"].as_str()),
+        (400, Some("range")),
+        "{bad}"
+    );
+    let (status, big) = cursor_answer(v, "/v1/orders?limit=1001").await;
+    assert_eq!(
+        (status, big["code"].as_str()),
+        (400, Some("range")),
+        "{big}"
+    );
+}
+
+async fn fills_filter_by_order() {
+    let m = views_server(Duration::from_millis(500)).await;
+    let f1 = m.place_id(&m.a, 1, "buy", 10_000_000, 1).await;
+    let f2 = m.place_id(&m.a, 2, "buy", 10_000_000, 1).await;
+    m.place_id(&m.b, 1, "sell", 10_000_000, 2).await;
+    until_filled(&m, &m.a, f2, 1).await;
+    until_filled(&m, &m.a, f1, 1).await;
+    let (_, fills) = m
+        .call(&m.a, "GET", &format!("/v1/fills?order={f2}"), Value::Null)
+        .await;
+    let orders: Vec<u64> = fills["fills"]
+        .as_array()
+        .expect("fills")
+        .iter()
+        .map(|f| f["order"].as_u64().expect("an order"))
+        .collect();
+    assert_eq!(orders, vec![f2], "the order filter: {fills}");
+    let (status, extra) = m
+        .call(&m.a, "GET", "/v1/fills?status=open", Value::Null)
+        .await;
+    assert_eq!(
+        (status, extra["code"].as_str()),
+        (400, Some("body")),
+        "{extra}"
+    );
+}
+
+#[tokio::test]
+async fn each_account_sees_only_its_own_orders_and_fills() {
+    let v = views_server(Duration::from_millis(500)).await;
+    let mine = v.place_id(&v.a, 1, "buy", 10_000_000, 1).await;
+    let theirs = v.place_id(&v.b, 1, "sell", 10_000_000, 1).await;
+    let theirs_open = v.place_id(&v.b, 2, "sell", 10_400_000, 1).await;
+    until_filled(&v, &v.a, mine, 1).await;
+    let (_, unknown) = v.call(&v.a, "GET", "/v1/orders/9000000", Value::Null).await;
+    for id in [theirs, theirs_open] {
+        let (status, other) = v
+            .call(&v.a, "GET", &format!("/v1/orders/{id}"), Value::Null)
+            .await;
+        assert_eq!(
+            (status, other["code"].clone(), other["message"].clone()),
+            (404, unknown["code"].clone(), unknown["message"].clone()),
+            "another account's order is answered as an unknown one: {other}"
+        );
+        let (status, filtered) = v
+            .call(&v.a, "GET", &format!("/v1/fills?order={id}"), Value::Null)
+            .await;
+        assert_eq!(
+            (status, filtered["code"].as_str()),
+            (404, Some("not_found")),
+            "{filtered}"
+        );
+    }
+    let (_, list) = v.call(&v.a, "GET", "/v1/orders", Value::Null).await;
+    assert_eq!(ids(&list), vec![Some(mine)], "{list}");
+    let (_, fills) = v.call(&v.a, "GET", "/v1/fills", Value::Null).await;
+    assert!(
+        fills["fills"]
+            .as_array()
+            .expect("fills")
+            .iter()
+            .all(|f| f["order"] == mine),
+        "{fills}"
+    );
+    let g = v.s.generation.clone();
+    let head = list["watermark"]["seq"].as_u64().expect("a head");
+    let crafted = cursor(1, (&g, head), (&g, theirs), "");
+    let (status, from_theirs) = v
+        .call(
+            &v.a,
+            "GET",
+            &format!("/v1/orders?cursor={crafted}"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(status, 200, "{from_theirs}");
+    assert!(
+        ids(&from_theirs)
+            .iter()
+            .all(|id| *id != Some(theirs) && *id != Some(theirs_open)),
+        "{from_theirs}"
+    );
+    let (status, refused) = v
+        .call(
+            &v.a,
+            "DELETE",
+            &format!("/v1/orders/{theirs_open}"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(
+        (status, refused["code"].as_str()),
+        (409, Some("unknown_order")),
+        "{refused}"
+    );
+    let own = v.order(&v.a, mine).await;
+    assert_eq!(
+        own["requests"],
+        json!([]),
+        "A's refusal is in none of A's views: {own}"
+    );
+    let other = v.order(&v.b, theirs_open).await;
+    assert_eq!(other["requests"], json!([]), "nor in B's: {other}");
+    assert_eq!(list["orders"][0]["fill_count"], 1, "{list}");
+    let r = Box::pin(recovered_views()).await;
+    let renumbered = r
+        .later
+        .iter()
+        .copied()
+        .find(|id| *id == r.reused)
+        .expect("an order reuses the refused number");
+    let read = r.v.order(&r.v.a, renumbered).await;
+    assert_eq!(
+        read["requests"],
+        json!([]),
+        "an unknown_order refusal never joins the order its number later names: {read}"
+    );
+}
+
+#[tokio::test]
+async fn recovery_restarts_from_a_checkpoint_without_gaps_or_repeats() {
+    let r = Box::pin(recovered_views()).await;
+    let (status, stale) =
+        r.v.call(
+            &r.v.a,
+            "GET",
+            &format!("/v1/orders?limit=4&cursor={}", r.stale),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(
+        (
+            status,
+            stale["code"].as_str(),
+            stale["orphaned"].as_str(),
+            stale["recovery"].clone(),
+            stale["parent"].clone()
+        ),
+        (
+            409,
+            Some("off_chain"),
+            Some("as_of"),
+            r.recovery.clone(),
+            r.parent.clone()
+        ),
+        "{stale}"
+    );
+    let (_, now) = r.v.call(&r.v.a, "GET", "/v1/orders", Value::Null).await;
+    let g2 = r.v.s.generation.clone();
+    let head = now["watermark"]["seq"].as_u64().expect("a head");
+    let after_orphaned = cursor(1, (&g2, head), (&r.g1, r.orphaned[0]), "limit=4");
+    let (status, half) =
+        r.v.call(
+            &r.v.a,
+            "GET",
+            &format!("/v1/orders?limit=4&cursor={after_orphaned}"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(
+        (status, half["orphaned"].as_str()),
+        (409, Some("after")),
+        "{half}"
+    );
+    let checkpoint = position_token(&r.g1, r.survivors[0]);
+    let (status, again) =
+        r.v.call(
+            &r.v.a,
+            "GET",
+            &format!("/v1/orders?after={checkpoint}"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(status, 200, "{again}");
+    let expected: Vec<Option<u64>> = r.survivors[1..]
+        .iter()
+        .chain(&r.later)
+        .map(|id| Some(*id))
+        .collect();
+    assert_eq!(
+        ids(&again),
+        expected,
+        "every survivor once, none orphaned: {again}"
+    );
+    let (_, after_parent) =
+        r.v.call(
+            &r.v.a,
+            "GET",
+            &format!("/v1/orders?after={}", position_token(&r.g1, r.orphaned[0])),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(after_parent["code"], "off_chain", "{after_parent}");
+}
+
+fn without_live(mut v: Value) -> Value {
+    if let Value::Object(map) = &mut v {
+        map.remove("watermark");
+        map.remove("generation");
+    }
+    if let Some(orders) = v.get_mut("orders").and_then(Value::as_array_mut) {
+        for o in orders {
+            if let Some(phase) = o.get_mut("phase").and_then(Value::as_object_mut) {
+                phase.remove("seals_at");
+            }
+        }
+    }
+    if let Some(phase) = v.get_mut("phase").and_then(Value::as_object_mut) {
+        phase.remove("seals_at");
+    }
+    v
+}
+
+async fn every_view(v: &Views, key: &Key) -> Vec<Value> {
+    let (_, orders) = v.call(key, "GET", "/v1/orders", Value::Null).await;
+    let (_, fills) = v.call(key, "GET", "/v1/fills", Value::Null).await;
+    let mut out = vec![without_live(orders.clone()), without_live(fills)];
+    for id in ids(&orders).into_iter().flatten() {
+        out.push(without_live(v.order(key, id).await));
+    }
+    out
+}
+
+async fn snapshot_of(parts: &Parts, clock: &Arc<ManualClock>) -> Position {
+    let db = JournalDb::connect(&parts.journal_url, "snapshot", parts.lease)
+        .await
+        .expect("the lease is free");
+    let mut writer = Writer::start(
+        db,
+        parts.store.clone(),
+        G1,
+        clock.now_utc(),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("a replay");
+    archive_all(&mut writer).await;
+    let covers = writer.snapshot(clock.now_utc()).await.expect("a snapshot");
+    archive_all(&mut writer).await;
+    drop(writer);
+    expire_writer_lease(parts).await;
+    covers
+}
+
+#[tokio::test]
+async fn order_views_are_rebuilt_from_the_whole_verified_chain() {
+    let interval = Duration::from_hours(1);
+    let v = views_server_manual(interval).await;
+    let clock = v.clock.clone().expect("a manual clock");
+    let filled = v.place_id(&v.a, 1, "buy", 10_000_000, 2).await;
+    v.place_id(&v.b, 1, "sell", 10_000_000, 1).await;
+    let old = v.place_id(&v.a, 2, "buy", 9_800_000, 1).await;
+    let (status, _) = patch(&v, &v.a, old, 9_810_000, 1, 1).await;
+    assert_eq!(status, 200);
+    v.to_next_seal(interval, true).await;
+    until_filled(&v, &v.a, filled, 1).await;
+    v.s.app.hold_outcomes_for_test(true).await.expect("hold");
+    v.to_next_seal(interval, true).await;
+    v.sealed(&v.a, filled).await;
+    cancel_queued(&v, &v.a, filled).await;
+    v.s.app
+        .hold_outcomes_for_test(false)
+        .await
+        .expect("stop holding");
+    v.release().await;
+    v.until_order(&v.a, filled, "cancelled", |o| o["status"] == "cancelled")
+        .await;
+    let before = every_view(&v, &v.a).await;
+    let parts = stop_views(v).await;
+    let covers = Box::pin(snapshot_of(&parts, &clock)).await;
+    let db = JournalDb::connect(&parts.journal_url, "restored", parts.lease)
+        .await
+        .expect("the lease is free");
+    let restored = Writer::start(
+        db,
+        parts.store.clone(),
+        G1,
+        clock.now_utc(),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("a restore");
+    assert_eq!(
+        restored.restored_from(),
+        Some(covers),
+        "the writer restored from the snapshot"
+    );
+    let v = Box::pin(views_serving(
+        parts,
+        restored,
+        interval,
+        Some(Arc::clone(&clock)),
+        false,
+    ))
+    .await;
+    assert_eq!(
+        every_view(&v, &v.a).await,
+        before,
+        "the views read the whole chain, the part before the snapshot included"
+    );
+    v.place_id(&v.a, 3, "buy", 9_700_000, 1).await;
+    let after = every_view(&v, &v.a).await;
+    let v = Box::pin(restored_past_a_recovery(v, &clock, covers, &after)).await;
+    Box::pin(building_until_the_head(v, &clock, filled, &after)).await;
+}
+
+/// Orphans two orders placed after `after` was read, restores from the snapshot `covers` past
+/// the recovery, and checks the views are `after` and the orphans no orders.
+async fn restored_past_a_recovery(
+    v: Views,
+    clock: &Arc<ManualClock>,
+    covers: Position,
+    after: &[Value],
+) -> Views {
+    let (_, open) = v.call(&v.a, "GET", "/v1/orders/open", Value::Null).await;
+    let tail = open["watermark"]["seq"].as_u64().expect("a head");
+    let mut orphaned = Vec::new();
+    for c in 4..=5 {
+        orphaned.push(v.place_id(&v.a, c, "buy", 9_700_000, 1).await);
+    }
+    let parts = stop_views(v).await;
+    orphan_after(&parts, tail).await;
+    let db = JournalDb::connect(&parts.journal_url, "recovered", parts.lease)
+        .await
+        .expect("the lease is free");
+    let recovered = Writer::start(
+        db,
+        parts.store.clone(),
+        G1,
+        clock.now_utc(),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("a restore past a recovery");
+    assert_eq!(
+        recovered.restored_from(),
+        Some(covers),
+        "the writer restored from the snapshot again"
+    );
+    let v = Box::pin(views_serving(
+        parts,
+        recovered,
+        Duration::from_hours(1),
+        Some(Arc::clone(clock)),
+        false,
+    ))
+    .await;
+    assert_eq!(
+        every_view(&v, &v.a).await,
+        after,
+        "a restore past a recovery gives the same views and no orphaned entry"
+    );
+    for id in &orphaned {
+        let (status, answer) = v
+            .call(&v.a, "GET", &format!("/v1/orders/{id}"), Value::Null)
+            .await;
+        assert_eq!(
+            (status, answer["code"].as_str()),
+            (404, Some("not_found")),
+            "an orphaned order is no order: {answer}"
+        );
+    }
+    v
+}
+
+/// Restarts `v` holding the scan: every projection-backed route answers `building` until it
+/// reaches the head, then the views are `after` again.
+async fn building_until_the_head(v: Views, clock: &Arc<ManualClock>, filled: u64, after: &[Value]) {
+    let parts = stop_views(v).await;
+    let v = Box::pin(restarted_views(parts, Some(Arc::clone(clock)))).await;
+    let start = v.s.app.rebuild_views_for_test();
+    for target in [
+        "/v1/orders".to_owned(),
+        format!("/v1/orders/{filled}"),
+        "/v1/fills".to_owned(),
+    ] {
+        let (status, building) = v.call(&v.a, "GET", &target, Value::Null).await;
+        assert_eq!(
+            (
+                status,
+                building["code"].as_str(),
+                building["state"].as_str()
+            ),
+            (503, Some("records"), Some("building")),
+            "{target}: no view is served before the scan reaches the head: {building}"
+        );
+    }
+    assert_eq!(v.markets().await["views"], json!({"state": "building"}));
+    start.send(()).expect("release the scan");
+    let mut again = Vec::new();
+    let mut last = Value::Null;
+    for _ in 0..200 {
+        let (status, answer) = v.call(&v.a, "GET", "/v1/orders", Value::Null).await;
+        if status == 200 {
+            again = every_view(&v, &v.a).await;
+            break;
+        }
+        last = answer;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!again.is_empty(), "the views never came back: {last}");
+    assert_eq!(again, after, "a restart gives the same views");
+    assert_eq!(v.markets().await["views"], json!({"state": "ready"}));
+}
+
+async fn unlocked_parts() -> Parts {
+    let mut p = parts().await;
+    let name = format!("{}-open", p.bucket);
+    let s3 = s3_at(&env("FBX_TEST_S3_ENDPOINT"));
+    s3.create_bucket()
+        .bucket(&name)
+        .send()
+        .await
+        .expect("a bucket");
+    p.store = SegmentStore::new(s3, &name);
+    p.bucket = name;
+    p
+}
+
+async fn segment_of(parts: &Parts, seq: u64) -> SegmentKey {
+    let row = connect(&parts.journal_admin)
+        .await
+        .query_one(
+            "SELECT first, generation FROM segment WHERE first <= $1 AND last >= $1",
+            &[&i64::try_from(seq).expect("seq")],
+        )
+        .await
+        .expect("the segment holding it");
+    let generation: Vec<u8> = row.get(1);
+    SegmentKey::new(
+        Generation::new(u128::from_be_bytes(
+            generation.try_into().expect("16 bytes"),
+        )),
+        u64::try_from(row.get::<_, i64>(0)).expect("seq"),
+    )
+}
+
+async fn broken_views(
+    parts: Parts,
+    clock: &Arc<ManualClock>,
+    spoil: impl AsyncFnOnce(&Parts),
+) -> Views {
+    let db = JournalDb::connect(&parts.journal_url, "spoiled", parts.lease)
+        .await
+        .expect("the lease is free");
+    let writer = Writer::start(
+        db,
+        parts.store.clone(),
+        G1,
+        clock.now_utc(),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("a writer on its complete local journal");
+    spoil(&parts).await;
+    Box::pin(views_serving(
+        parts,
+        writer,
+        Duration::from_hours(1),
+        Some(Arc::clone(clock)),
+        false,
+    ))
+    .await
+}
+
+async fn until_views(v: &Views, state: &str) -> Value {
+    for _ in 0..200 {
+        let m = v.markets().await;
+        if m["views"]["state"] == state {
+            return m;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the views never became {state}");
+}
+
+#[tokio::test]
+async fn a_missing_or_invalid_segment_breaks_the_views_but_not_markets() {
+    let p = unlocked_parts().await;
+    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+    let db = JournalDb::connect(&p.journal_url, "http", p.lease)
+        .await
+        .expect("the lease is free");
+    let writer = Writer::start(
+        db,
+        p.store.clone(),
+        G1,
+        clock.now_utc(),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("start");
+    let v = Box::pin(views_serving(
+        p,
+        writer,
+        Duration::from_hours(1),
+        Some(Arc::clone(&clock)),
+        true,
+    ))
+    .await;
+    let id = v.place_id(&v.a, 1, "buy", 9_900_000, 1).await;
+    v.place_id(&v.a, 2, "buy", 9_900_000, 1).await;
+    let mut parts = stop_views(v).await;
+    let key = segment_of(&parts, id).await;
+    let held = parts
+        .store
+        .get(key)
+        .await
+        .expect("a read")
+        .expect("the segment");
+    let mut changed = held.clone();
+    changed[0] ^= 1;
+    for (what, replacement) in [("missing", None), ("changed", Some(changed))] {
+        parts = Box::pin(break_and_repair(
+            parts,
+            &clock,
+            key,
+            &held,
+            what,
+            replacement,
+        ))
+        .await;
+    }
+}
+
+async fn break_and_repair(
+    parts: Parts,
+    clock: &Arc<ManualClock>,
+    key: SegmentKey,
+    held: &[u8],
+    what: &str,
+    replacement: Option<Vec<u8>>,
+) -> Parts {
+    let s3 = s3_at(&env("FBX_TEST_S3_ENDPOINT"));
+    let bucket = parts.bucket.clone();
+    let token = position_token(&format!("{:032x}", key.generation().get()), key.first());
+    let (s3c, bucket_c) = (s3.clone(), bucket.clone());
+    let v = Box::pin(broken_views(
+        parts,
+        clock,
+        async move |_| match replacement {
+            None => {
+                s3c.delete_object()
+                    .bucket(&bucket_c)
+                    .key(key.to_string())
+                    .send()
+                    .await
+                    .expect("delete");
+            }
+            Some(bytes) => {
+                s3c.put_object()
+                    .bucket(&bucket_c)
+                    .key(key.to_string())
+                    .body(bytes.into())
+                    .send()
+                    .await
+                    .expect("overwrite");
+            }
+        },
+    ))
+    .await;
+    let m = until_views(&v, "broken").await;
+    assert_eq!(
+        m["views"],
+        json!({"state": "broken", "at": token, "segment": key.to_string()}),
+        "{what}: {m}"
+    );
+    assert_eq!(
+        (
+            m["seal"]["last_seal"].clone(),
+            m["seal"]["last_outcome"].clone(),
+            m["seal"]["state"].as_str()
+        ),
+        (Value::Null, Value::Null, Some("unknown")),
+        "{what}: {m}"
+    );
+    let (status, answer) = v.call(&v.a, "GET", "/v1/orders", Value::Null).await;
+    assert_eq!(
+        (
+            status,
+            answer["code"].as_str(),
+            answer["state"].as_str(),
+            answer["at"].clone(),
+            answer["segment"].clone()
+        ),
+        (
+            503,
+            Some("records"),
+            Some("broken"),
+            json!(token),
+            json!(key.to_string())
+        ),
+        "{what}: {answer}"
+    );
+    let stopped = stop_views(v).await;
+    s3.put_object()
+        .bucket(&bucket)
+        .key(key.to_string())
+        .body(held.to_vec().into())
+        .send()
+        .await
+        .expect("put it back");
+    let v = Box::pin(restarted_views(stopped, Some(Arc::clone(clock)))).await;
+    until_views(&v, "ready").await;
+    let (status, _) = v.call(&v.a, "GET", "/v1/orders", Value::Null).await;
+    assert_eq!(
+        status, 200,
+        "{what}: a restart with the segment back serves again"
+    );
+    stop_views(v).await
+}
+
+async fn plant_a_fill(parts: &Parts, seq: u64, order: u64) -> (String, Vec<u8>) {
+    let admin = connect(&parts.journal_admin).await;
+    let row = admin
+        .query_one(
+            "SELECT line, hash FROM journal WHERE seq = $1",
+            &[&i64::try_from(seq).expect("seq")],
+        )
+        .await
+        .expect("the row");
+    let line: String = row.get(0);
+    let hash: Vec<u8> = row.get(1);
+    let held = Record::parse_line(&line).expect("a record");
+    let planted = Record {
+        position: held.position,
+        format: held.format,
+        time: held.time,
+        account: Some(A),
+        prev: held.prev,
+        body: Body::Fill {
+            order,
+            lots: fbx_core::Lots::new(1),
+            price: Price::new(10_000_000),
+            fee: 0,
+        },
+    };
+    admin
+        .execute(
+            "UPDATE journal SET line = $1, hash = $2 WHERE seq = $3",
+            &[
+                &planted.to_line().expect("a line"),
+                &planted.hash().expect("a hash").as_bytes().to_vec(),
+                &i64::try_from(seq).expect("seq"),
+            ],
+        )
+        .await
+        .expect("plant a fill that follows no outcome");
+    (line, hash)
+}
+
+async fn repair(parts: &Parts, seq: u64, (line, hash): (String, Vec<u8>)) {
+    connect(&parts.journal_admin)
+        .await
+        .execute(
+            "UPDATE journal SET line = $1, hash = $2 WHERE seq = $3",
+            &[&line, &hash, &i64::try_from(seq).expect("seq")],
+        )
+        .await
+        .expect("repair");
+}
+
+async fn every_route_is_broken_at(v: &Views, id: u64, at: &str) {
+    let expected = (503, Some("records"), Some("broken"), json!(at), Value::Null);
+    for target in [
+        "/v1/orders".to_owned(),
+        format!("/v1/orders/{id}"),
+        "/v1/fills".to_owned(),
+        format!("/v1/orders?after={}", position_token(&v.s.generation, 1)),
+    ] {
+        let (status, answer) = v.call(&v.a, "GET", &target, Value::Null).await;
+        assert_eq!(
+            (
+                status,
+                answer["code"].as_str(),
+                answer["state"].as_str(),
+                answer["at"].clone(),
+                answer["segment"].clone()
+            ),
+            expected.clone(),
+            "{target}: {answer}"
+        );
+    }
+    let m = v.markets().await;
+    assert_eq!(
+        m["views"],
+        json!({"state": "broken", "at": at, "segment": null}),
+        "{m}"
+    );
+}
+
+#[tokio::test]
+async fn a_broken_journal_stops_every_view_with_one_answer() {
+    let p = parts().await;
+    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+    let db = JournalDb::connect(&p.journal_url, "http", p.lease)
+        .await
+        .expect("the lease is free");
+    let writer = Writer::start(
+        db,
+        p.store.clone(),
+        G1,
+        clock.now_utc(),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("start");
+    let v = Box::pin(views_serving(
+        p,
+        writer,
+        Duration::from_hours(1),
+        Some(Arc::clone(&clock)),
+        true,
+    ))
+    .await;
+    let id = v.place_id(&v.a, 1, "buy", 9_900_000, 1).await;
+    let next = v.place_id(&v.a, 2, "buy", 9_900_000, 1).await;
+    let parts = stop_views(v).await;
+    let spoiled = Arc::new(Mutex::new(None));
+    let keep = Arc::clone(&spoiled);
+    let v = Box::pin(broken_views(parts, &clock, async move |p: &Parts| {
+        *keep.lock().expect("lock") = Some(plant_a_fill(p, next, id).await);
+    }))
+    .await;
+    let at = position_token(&v.s.generation, next);
+    until_views(&v, "broken").await;
+    every_route_is_broken_at(&v, id, &at).await;
+    let parts = stop_views(v).await;
+    let held = spoiled.lock().expect("lock").take().expect("the held row");
+    repair(&parts, next, held).await;
+    let v = Box::pin(restarted_views(parts, Some(Arc::clone(&clock)))).await;
+    until_views(&v, "ready").await;
+    let read = v.order(&v.a, next).await;
+    assert_eq!(
+        read["status"], "open",
+        "a restart on a repaired chain serves again: {read}"
+    );
+    let c = Arc::clone(&clock);
+    v.fresh();
+    let placing = tokio::time::timeout(
+        Duration::from_secs(20),
+        v.s.call(&v.a, "POST", "/v1/orders", order(3, "buy", 9_900_000, 1)),
+    );
+    let admin = connect(&v.s.parts.journal_admin).await;
+    let watch_head = async {
+        for _ in 0..400 {
+            let accepted: i64 = admin
+                .query_one("SELECT max(seq) FROM journal WHERE (line::jsonb ->> 'kind') = 'order_accepted'", &[])
+                .await
+                .expect("the accepted")
+                .get(0);
+            let accepted = u64::try_from(accepted).expect("seq");
+            if accepted > next {
+                return accepted;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the third order never reached the journal");
+    };
+    let (_, written) = tokio::join!(placing, async {
+        watch_head.await;
+        let tail: i64 = admin
+            .query_one("SELECT max(seq) FROM journal", &[])
+            .await
+            .expect("the tail")
+            .get(0);
+        let written = u64::try_from(tail).expect("seq");
+        plant_a_fill(&v.s.parts, written, id).await;
+        c.advance(fbx_budget::ARCHIVE_EVERY);
+        for _ in 0..40 {
+            c.advance(Duration::from_millis(50));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        written
+    });
+    until_views(&v, "broken").await;
+    every_route_is_broken_at(&v, id, &position_token(&v.s.generation, written)).await;
+}
+
+async fn until_accepted_past(admin: &tokio_postgres::Client, after: u64, count: i64) -> u64 {
+    for _ in 0..400 {
+        let accepted: i64 = admin
+            .query_one(
+                "SELECT count(*) FROM journal WHERE seq > $1 AND (line::jsonb ->> 'kind') = 'order_accepted'",
+                &[&i64::try_from(after).expect("seq")],
+            )
+            .await
+            .expect("the accepted")
+            .get(0);
+        if accepted >= count {
+            let tail: i64 = admin
+                .query_one("SELECT max(seq) FROM journal", &[])
+                .await
+                .expect("the tail")
+                .get(0);
+            return u64::try_from(tail).expect("seq");
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the orders never reached the journal");
+}
+
+#[tokio::test]
+async fn a_read_never_sees_a_page_that_breaks() {
+    let v = Box::pin(views_server_manual(Duration::from_hours(1))).await;
+    let clock = v.clock.clone().expect("a manual clock");
+    let id = v.place_id(&v.a, 1, "buy", 9_900_000, 1).await;
+    let admin = connect(&v.s.parts.journal_admin).await;
+    let (read_held, release_read) = v.s.app.hold_next_read_for_test();
+    let read = v.s.call(&v.a, "GET", "/v1/orders", Value::Null);
+    let drive = async {
+        read_held.await.expect("the read reaches its hold");
+        let (follow_held, release_follow) = v.s.app.hold_next_follow_for_test();
+        v.fresh();
+        let placing = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(
+                v.s.call(&v.a, "POST", "/v1/orders", order(2, "buy", 9_900_000, 1)),
+                v.s.call(&v.a, "POST", "/v1/orders", order(3, "buy", 9_900_000, 1)),
+            )
+        });
+        let planting = async {
+            let tail = until_accepted_past(&admin, id, 2).await;
+            plant_a_fill(&v.s.parts, tail, id).await;
+            ticking(&clock, follow_held)
+                .await
+                .expect("the follow step holds the page it took");
+            tail
+        };
+        let (_, tail) = tokio::join!(placing, planting);
+        release_read.send(()).expect("release the read");
+        (tail, release_follow)
+    };
+    let ((status, answer), (tail, release_follow)) =
+        tokio::time::timeout(Duration::from_mins(1), async { tokio::join!(read, drive) })
+            .await
+            .expect("the race ends");
+    let at = position_token(&v.s.generation, tail);
+    assert_eq!(
+        (
+            status,
+            answer["code"].as_str(),
+            answer["state"].as_str(),
+            answer["at"].clone()
+        ),
+        (503, Some("records"), Some("broken"), json!(at)),
+        "a read racing a page that breaks never sees the page's earlier records: {answer}"
+    );
+    release_follow.send(()).expect("release the follow step");
+    until_views(&v, "broken").await;
+    every_route_is_broken_at(&v, id, &at).await;
+}
+
+/// Swaps the records at `first` and the next, chains every later row again, and writes each
+/// segment holding them to the bucket from the journal, so only the record order is wrong.
+async fn swap_and_reseal(parts: &Parts, first: u64) {
+    rewrite_and_reseal(parts, first, |records| {
+        let (one, two) = (records[0].clone(), records[1].clone());
+        records[0].account = two.account;
+        records[0].body = two.body;
+        records[1].account = one.account;
+        records[1].body = one.body;
+    })
+    .await;
+}
+
+/// Edits the records from `first` on, chains every later row again, and writes each segment
+/// holding them to the bucket from the journal, so only the edit is wrong.
+async fn rewrite_and_reseal(parts: &Parts, first: u64, edit: impl FnOnce(&mut [Record])) {
+    let admin = connect(&parts.journal_admin).await;
+    let from = i64::try_from(first).expect("seq");
+    let rows = admin
+        .query(
+            "SELECT seq, line FROM journal WHERE seq >= $1 ORDER BY seq",
+            &[&from],
+        )
+        .await
+        .expect("the rows");
+    let mut records: Vec<Record> = rows
+        .iter()
+        .map(|row| Record::parse_line(&row.get::<_, String>(1)).expect("a record"))
+        .collect();
+    edit(&mut records);
+    let mut prev = records[0].prev;
+    for record in &mut records {
+        record.prev = prev;
+        prev = record.hash().expect("a hash");
+        admin
+            .execute(
+                "UPDATE journal SET line = $1, hash = $2 WHERE seq = $3",
+                &[
+                    &record.to_line().expect("a line"),
+                    &prev.as_bytes().to_vec(),
+                    &i64::try_from(record.position.seq()).expect("seq"),
+                ],
+            )
+            .await
+            .expect("chain the row again");
+    }
+    let s3 = s3_at(&env("FBX_TEST_S3_ENDPOINT"));
+    let segments = admin
+        .query(
+            "SELECT first, last FROM segment WHERE last >= $1 ORDER BY first",
+            &[&from],
+        )
+        .await
+        .expect("the segments");
+    for segment in segments {
+        let held: Vec<Record> = admin
+            .query(
+                "SELECT line FROM journal WHERE seq >= $1 AND seq <= $2 ORDER BY seq",
+                &[&segment.get::<_, i64>(0), &segment.get::<_, i64>(1)],
+            )
+            .await
+            .expect("the segment's rows")
+            .iter()
+            .map(|row| Record::parse_line(&row.get::<_, String>(0)).expect("a record"))
+            .collect();
+        let cut = Segment::cut(&held).expect("a segment");
+        s3.put_object()
+            .bucket(&parts.bucket)
+            .key(cut.key().to_string())
+            .body(cut.bytes().to_vec().into())
+            .send()
+            .await
+            .expect("the segment as the journal holds it");
+    }
+}
+
+#[tokio::test]
+async fn two_fills_out_of_order_break_the_views() {
+    let interval = Duration::from_hours(1);
+    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+    let v = Box::pin(views_on(
+        unlocked_parts().await,
+        interval,
+        Some(Arc::clone(&clock)),
+    ))
+    .await;
+    let buy = v.place_id(&v.a, 1, "buy", 10_000_000, 1).await;
+    v.place_id(&v.b, 1, "sell", 10_000_000, 1).await;
+    v.to_next_seal(interval, true).await;
+    until_filled(&v, &v.a, buy, 1).await;
+    let first: i64 = connect(&v.s.parts.journal_admin)
+        .await
+        .query_one(
+            "SELECT min(seq) FROM journal WHERE (line::jsonb ->> 'kind') = 'fill'",
+            &[],
+        )
+        .await
+        .expect("the first fill")
+        .get(0);
+    let first = u64::try_from(first).expect("seq");
+    let start = v.s.app.rebuild_views_for_test();
+    swap_and_reseal(&v.s.parts, first).await;
+    start.send(()).expect("release the scan");
+    let at = position_token(&v.s.generation, first + 1);
+    until_views(&v, "broken").await;
+    every_route_is_broken_at(&v, buy, &at).await;
+}
+
+#[tokio::test]
+async fn a_quantity_that_does_not_fit_breaks_every_route() {
+    let interval = Duration::from_hours(1);
+    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+    let v = Box::pin(views_on(
+        unlocked_parts().await,
+        interval,
+        Some(Arc::clone(&clock)),
+    ))
+    .await;
+    let buy = v.place_id(&v.a, 1, "buy", 10_000_000, 1).await;
+    v.place_id(&v.b, 1, "sell", 10_000_000, 1).await;
+    v.to_next_seal(interval, true).await;
+    until_filled(&v, &v.a, buy, 1).await;
+    let first: i64 = connect(&v.s.parts.journal_admin)
+        .await
+        .query_one(
+            "SELECT min(seq) FROM journal WHERE (line::jsonb ->> 'kind') = 'fill'",
+            &[],
+        )
+        .await
+        .expect("the first fill")
+        .get(0);
+    let first = u64::try_from(first).expect("seq");
+    let start = v.s.app.rebuild_views_for_test();
+    rewrite_and_reseal(&v.s.parts, first, |records| {
+        if let Body::Fill { lots, .. } = &mut records[0].body {
+            *lots = fbx_core::Lots::new(2);
+        }
+    })
+    .await;
+    start.send(()).expect("release the scan");
+    let at = position_token(&v.s.generation, first);
+    until_views(&v, "broken").await;
+    every_route_is_broken_at(&v, buy, &at).await;
+}
+
+#[tokio::test]
+async fn a_journal_short_of_the_acknowledged_head_breaks_the_views() {
+    let v = Box::pin(views_server_manual(Duration::from_hours(1))).await;
+    let id = v.place_id(&v.a, 1, "buy", 9_900_000, 1).await;
+    v.place_id(&v.a, 2, "buy", 9_900_000, 1).await;
+    let start = v.s.app.rebuild_views_for_test();
+    let admin = connect(&v.s.parts.journal_admin).await;
+    let last: i64 = admin
+        .query_one("SELECT max(last) FROM segment", &[])
+        .await
+        .expect("the archived head")
+        .get(0);
+    admin
+        .execute("DELETE FROM journal WHERE seq >= $1", &[&last])
+        .await
+        .expect("lose the journal's tail");
+    start.send(()).expect("release the scan");
+    let missing = u64::try_from(last).expect("seq");
+    let at = position_token(&v.s.generation, missing);
+    until_views(&v, "broken").await;
+    every_route_is_broken_at(&v, id, &at).await;
+}
+
+async fn lose_the_journal_from(v: &Views, first: u64, with_segments: bool) {
+    let start = v.s.app.rebuild_views_for_test();
+    let admin = connect(&v.s.parts.journal_admin).await;
+    let from = i64::try_from(first).expect("seq");
+    if with_segments {
+        admin
+            .execute("DELETE FROM segment WHERE first >= $1", &[&from])
+            .await
+            .expect("lose the segment rows");
+    }
+    admin
+        .execute("DELETE FROM journal WHERE seq >= $1", &[&from])
+        .await
+        .expect("lose the journal's tail");
+    start.send(()).expect("release the scan");
+}
+
+#[tokio::test]
+async fn a_short_journal_names_its_first_missing_position() {
+    let r = Box::pin(recovered_views()).await;
+    let recovery = r.recovery["seq"].as_u64().expect("the recovery");
+    let g2 = r.recovery["gen"]
+        .as_str()
+        .expect("its generation")
+        .to_owned();
+    lose_the_journal_from(&r.v, recovery, false).await;
+    until_views(&r.v, "broken").await;
+    every_route_is_broken_at(&r.v, r.later[0], &position_token(&g2, recovery)).await;
+
+    let v = Box::pin(views_server_manual(Duration::from_hours(1))).await;
+    let id = v.place_id(&v.a, 1, "buy", 9_900_000, 1).await;
+    lose_the_journal_from(&v, 1, false).await;
+    until_views(&v, "broken").await;
+    every_route_is_broken_at(&v, id, &position_token(&v.s.generation, 1)).await;
+
+    let v = Box::pin(views_server_manual(Duration::from_hours(1))).await;
+    let id = v.place_id(&v.a, 1, "buy", 9_900_000, 1).await;
+    for c in 2..=3 {
+        v.place_id(&v.a, c, "buy", 9_900_000, 1).await;
+    }
+    let admin = connect(&v.s.parts.journal_admin).await;
+    let firsts: Vec<i64> = admin
+        .query("SELECT first FROM segment ORDER BY first DESC LIMIT 2", &[])
+        .await
+        .expect("the last segments")
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    let lost = u64::try_from(firsts[1]).expect("seq");
+    let head: i64 = admin
+        .query_one("SELECT max(last) FROM segment", &[])
+        .await
+        .expect("the archived head")
+        .get(0);
+    let acknowledged = position_token(&v.s.generation, u64::try_from(head).expect("seq"));
+    lose_the_journal_from(&v, lost, true).await;
+    let m = until_views(&v, "broken").await;
+    let none_taken = Box::pin(views_server_manual(Duration::from_hours(1))).await;
+    let id_none = none_taken
+        .place_id(&none_taken.a, 1, "buy", 9_900_000, 1)
+        .await;
+    let (_, before) = none_taken
+        .call(&none_taken.a, "GET", "/v1/orders", Value::Null)
+        .await;
+    let target = position_token(
+        &none_taken.s.generation,
+        before["watermark"]["seq"].as_u64().expect("a head"),
+    );
+    lose_the_journal_from(&none_taken, 1, true).await;
+    let empty = until_views(&none_taken, "broken").await;
+    assert_eq!(
+        empty["views"],
+        json!({"state": "broken", "at": null, "segment": null, "acknowledged": target}),
+        "an empty journal no segment row names: {empty}"
+    );
+    let (status, answer) = none_taken
+        .call(
+            &none_taken.a,
+            "GET",
+            &format!("/v1/orders/{id_none}"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(
+        (status, answer["at"].clone(), answer["acknowledged"].clone()),
+        (503, Value::Null, json!(target)),
+        "{answer}"
+    );
+    let last_taken = position_token(&v.s.generation, lost - 1);
+    assert_eq!(
+        m["views"],
+        json!({"state": "broken", "at": last_taken, "segment": null, "acknowledged": acknowledged}),
+        "no segment row names the first missing position: {m}"
+    );
+    let (status, answer) = v
+        .call(&v.a, "GET", &format!("/v1/orders/{id}"), Value::Null)
+        .await;
+    assert_eq!(
+        (
+            status,
+            answer["state"].as_str(),
+            answer["at"].clone(),
+            answer["acknowledged"].clone()
+        ),
+        (503, Some("broken"), json!(last_taken), json!(acknowledged)),
+        "{answer}"
+    );
+}
+
+#[tokio::test]
+async fn a_forged_generation_is_not_an_orphan() {
+    let r = Box::pin(recovered_views()).await;
+    let (_, now) = r.v.call(&r.v.a, "GET", "/v1/orders", Value::Null).await;
+    let head = now["watermark"]["seq"].as_u64().expect("a head");
+    let g2 = r.v.s.generation.clone();
+    let forged = "feedfacefeedfacefeedfacefeedface";
+    let cases = [
+        (
+            "a forged generation past the recovery",
+            position_token(forged, r.reused),
+            (400, Some("range"), Some("generation")),
+        ),
+        (
+            "a forged generation past the head",
+            position_token(forged, head + 5),
+            (400, Some("range"), Some("generation")),
+        ),
+        (
+            "the head's generation past the head",
+            position_token(&g2, head + 5),
+            (400, Some("range"), Some("future")),
+        ),
+        (
+            "the orphaned generation",
+            position_token(&r.g1, r.orphaned[0]),
+            (409, Some("off_chain"), Some("after")),
+        ),
+        (
+            "the orphaned generation past the head",
+            position_token(&r.g1, head + 5),
+            (409, Some("off_chain"), Some("after")),
+        ),
+    ];
+    for (what, token, expected) in cases {
+        let (status, answer) =
+            r.v.call(
+                &r.v.a,
+                "GET",
+                &format!("/v1/orders?after={token}"),
+                Value::Null,
+            )
+            .await;
+        let named = if status == 409 {
+            answer["orphaned"].as_str()
+        } else {
+            answer["problem"].as_str()
+        };
+        assert_eq!(
+            (status, answer["code"].as_str(), named),
+            expected,
+            "{what}: {answer}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_clock_past_year_9999_is_a_clock_fault() {
+    let v = Box::pin(views_server_manual(Duration::from_hours(1))).await;
+    let clock = v.clock.clone().expect("a manual clock");
+    let id = v.place_id(&v.a, 1, "buy", 9_900_000, 1).await;
+    let before = v.order(&v.a, id).await;
+    assert!(
+        before["phase"]["seals_at"].is_string(),
+        "a representable seal time first: {before}"
+    );
+    assert!(v.markets().await["seal"]["next_at"].is_string());
+    clock.set_now(UtcMicros::new(253_402_300_800_000_000));
+    let (status, time) = v.s.call_unsigned("GET", "/v1/time").await;
+    assert_eq!(
+        (status, time["code"].as_str()),
+        (503, Some("clock")),
+        "{time}"
+    );
+    let (status, m) = v.s.call_unsigned("GET", "/v1/markets").await;
+    assert_eq!(status, 200, "{m}");
+    assert_eq!(
+        (
+            m["seal"]["state"].as_str(),
+            m["seal"]["reason"].as_str(),
+            m["seal"]["next_at"].clone()
+        ),
+        (Some("paused"), Some("clock"), Value::Null),
+        "{m}"
+    );
+    let (status, one) =
+        v.s.call(&v.a, "GET", &format!("/v1/orders/{id}"), Value::Null)
+            .await;
+    assert_eq!(
+        (status, one["phase"].clone()),
+        (200, json!({"state": "unsealed", "seals_at": null})),
+        "{one}"
+    );
+    let (status, list) = v.s.call(&v.a, "GET", "/v1/orders", Value::Null).await;
+    assert_eq!(
+        (status, list["orders"][0]["phase"].clone()),
+        (200, json!({"state": "unsealed", "seals_at": null})),
+        "{list}"
+    );
+}
+
+#[tokio::test]
+async fn market_seal_state_shows_faults_and_skips() {
+    let v = views_server(Duration::from_hours(1)).await;
+    let m = v.markets().await;
+    let now = now_micros().get();
+    let hour = 3_600_000_000_u64;
+    let next = UtcMicros::new(now - now % hour + hour);
+    assert_eq!(
+        (
+            m["seal"]["state"].as_str(),
+            m["seal"]["next_at"].clone(),
+            m["seal"]["last_seal"].clone(),
+            m["views"].clone()
+        ),
+        (
+            Some("scheduled"),
+            json!(time_text(next)),
+            Value::Null,
+            json!({"state": "ready"})
+        ),
+        "{m}"
+    );
+    let interval = Duration::from_hours(1);
+    let h = views_server_manual(interval).await;
+    h.s.app.hold_outcomes_for_test(true).await.expect("hold");
+    h.to_next_seal(interval, true).await;
+    let mut held = Value::Null;
+    for _ in 0..200 {
+        held = h.markets().await;
+        if held["seal"]["state"] == "awaiting_outcome" {
+            break;
+        }
+        if let Some(c) = &h.clock {
+            c.advance(Duration::from_millis(50));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let seal = kinds_since(&h.s, "seal", 0).await;
+    let batch = json!({"gen": h.s.generation, "seq": seal.last().expect("a seal")["seq"]});
+    assert_eq!(
+        (
+            held["seal"]["state"].as_str(),
+            held["seal"]["batch"].clone(),
+            held["seal"]["after_outcome_of"].clone(),
+            held["seal"]["last_seal"]["batch"].clone()
+        ),
+        (
+            Some("awaiting_outcome"),
+            batch.clone(),
+            batch.clone(),
+            batch.clone()
+        ),
+        "{held}"
+    );
+    assert!(
+        held["seal"]["last_seal"]["batch"]["seq"].as_u64() <= held["watermark"]["seq"].as_u64(),
+        "nothing past the watermark: {held}"
+    );
+    h.s.app
+        .hold_outcomes_for_test(false)
+        .await
+        .expect("stop holding");
+    h.release().await;
+    let f = views_server_manual(Duration::from_mins(1)).await;
+    let clock = f.clock.clone().expect("a manual clock");
+    clock.set_health(ClockHealth {
+        synced: false,
+        ..HEALTHY
+    });
+    for _ in 0..3 {
+        f.to_next_seal(Duration::from_mins(1), true).await;
+        ticking(&clock, tokio::time::sleep(Duration::from_millis(300))).await;
+    }
+    let mut faulted = Value::Null;
+    for _ in 0..100 {
+        faulted = f.markets().await;
+        if faulted["seal"]["skipped"]
+            .as_array()
+            .is_some_and(|s| s.len() >= 2)
+        {
+            break;
+        }
+        ticking(&clock, tokio::time::sleep(Duration::from_millis(50))).await;
+    }
+    let skipped = faulted["seal"]["skipped"].as_array().expect("skipped");
+    assert!(skipped.len() >= 2, "{faulted}");
+    assert!(skipped.iter().all(|s| s["reason"] == "clock"), "{faulted}");
+    assert!(
+        skipped
+            .windows(2)
+            .all(|w| w[0]["position"]["seq"].as_u64() > w[1]["position"]["seq"].as_u64()),
+        "newest first: {faulted}"
+    );
+    assert_eq!(
+        (
+            faulted["seal"]["state"].as_str(),
+            faulted["seal"]["reason"].as_str()
+        ),
+        (Some("paused"), Some("clock")),
+        "{faulted}"
+    );
+}
+
+#[tokio::test]
+async fn time_answers_the_clock_and_its_health() {
+    let v = views_server_manual(Duration::from_hours(1)).await;
+    let clock = v.clock.clone().expect("a manual clock");
+    let (status, t) = v.s.call_unsigned("GET", "/v1/time").await;
+    assert_eq!(
+        (status, t["time"].clone(), t["clock"].clone()),
+        (
+            200,
+            json!(time_text(clock.now_utc())),
+            json!({"synced": true, "error_ns": HEALTHY.error_ns})
+        ),
+        "{t}"
+    );
+    clock.set_health(ClockHealth {
+        synced: false,
+        error_ns: 5_000_000,
+        ..HEALTHY
+    });
+    let (status, t) = v.s.call_unsigned("GET", "/v1/time").await;
+    assert_eq!(
+        (status, t["clock"].clone()),
+        (200, json!({"synced": false, "error_ns": 5_000_000})),
+        "{t}"
+    );
+}
+
+#[tokio::test]
+async fn resends_do_what_the_table_says() {
+    let v = views_server(Duration::from_hours(1)).await;
+    let first = v.place(&v.a, order(7, "buy", 9_900_000, 1)).await;
+    let again = v.place(&v.a, order(7, "buy", 9_900_000, 1)).await;
+    assert_eq!(
+        again["order"], first["order"],
+        "a repeated place answers the first: {again}"
+    );
+    let placed = kinds_since(&v.s, "order_accepted", 0).await;
+    assert_eq!(
+        placed
+            .iter()
+            .filter(|l| l["body"]["client_id"] == 7)
+            .count(),
+        1,
+        "and writes nothing"
+    );
+    let id = first["order"].as_u64().expect("an id");
+    let (status, _) = v
+        .call(&v.a, "DELETE", &format!("/v1/orders/{id}"), json!({}))
+        .await;
+    assert_eq!(status, 200);
+    let (status, resent) = v
+        .call(&v.a, "DELETE", &format!("/v1/orders/{id}"), json!({}))
+        .await;
+    assert_eq!(
+        (status, resent["code"].as_str()),
+        (409, Some("already_cancelled")),
+        "{resent}"
+    );
+    let read = v.order(&v.a, id).await;
+    assert_eq!(
+        states(&read),
+        vec![
+            ("applied".to_owned(), None),
+            ("refused".to_owned(), Some("already_cancelled".to_owned()))
+        ],
+        "{read}"
+    );
+    let interval = Duration::from_hours(1);
+    for (sell, outcome) in [(0, "unfilled"), (1, "filled")] {
+        let m = views_server_manual(interval).await;
+        m.s.app.hold_outcomes_for_test(true).await.expect("hold");
+        let buy = m.place_id(&m.a, 1, "buy", 10_000_000, 1).await;
+        if sell > 0 {
+            m.place_id(&m.b, 1, "sell", 10_000_000, sell).await;
+        }
+        m.to_next_seal(interval, true).await;
+        m.sealed(&m.a, buy).await;
+        let before = m.order(&m.a, buy).await["watermark"]["seq"]
+            .as_u64()
+            .expect("a head");
+        cancel_queued(&m, &m.a, buy).await;
+        cancel_queued(&m, &m.a, buy).await;
+        let queued = kinds_since(&m.s, "request_queued", before).await;
+        assert_eq!(
+            queued.len(),
+            2,
+            "{outcome}: a resend while sealed queues a second request: {queued:?}"
+        );
+        m.s.app
+            .hold_outcomes_for_test(false)
+            .await
+            .expect("stop holding");
+        m.release().await;
+        let done = m
+            .until_order(&m.a, buy, "resolves both cancels", |o| {
+                o["requests"]
+                    .as_array()
+                    .is_some_and(|r| r.iter().all(|r| r["state"] != "queued"))
+            })
+            .await;
+        let expected = if sell > 0 {
+            vec![
+                ("refused".to_owned(), Some("already_filled".to_owned())),
+                ("refused".to_owned(), Some("already_filled".to_owned())),
+            ]
+        } else {
+            vec![
+                ("applied".to_owned(), None),
+                ("refused".to_owned(), Some("already_cancelled".to_owned())),
+            ]
+        };
+        assert_eq!(states(&done), expected, "{outcome}: {done}");
+    }
 }

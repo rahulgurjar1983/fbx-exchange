@@ -235,6 +235,21 @@ pub struct Service<C, F> {
     inherited: Option<u64>,
     last_stamp: UtcMicros,
     last_stamp_health: ClockHealth,
+    #[cfg(feature = "test-util")]
+    hold_outcome: bool,
+    #[cfg(feature = "test-util")]
+    held: bool,
+}
+
+/// What the service holds live, beside its records: the clock, and whether it is journaling the
+/// scheduled times it missed (spec 1r section 3, "Seal state").
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Live {
+    pub now: UtcMicros,
+    pub health: ClockHealth,
+    pub fault: bool,
+    pub resuming: bool,
+    pub next_seal: Option<UtcMicros>,
 }
 
 impl<C: Clock + 'static, F: Feed> Service<C, F> {
@@ -315,7 +330,54 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
                 error_ns: u64::MAX,
                 synced: false,
             },
+            #[cfg(feature = "test-util")]
+            hold_outcome: false,
+            #[cfg(feature = "test-util")]
+            held: false,
         }
+    }
+
+    /// The clock now and the schedule: the next scheduled seal, and whether times already
+    /// passed are still to be journaled.
+    pub(crate) fn live(&self) -> Live {
+        let r = self.read();
+        let resuming = match (self.wall_now(r.mono), self.next_seal) {
+            (Some(due), Some(next)) => last_multiple(due, interval_micros(self.config)) > next,
+            _ => false,
+        };
+        Live {
+            now: r.wall,
+            health: r.health,
+            fault: r.fault(),
+            resuming,
+            next_seal: self.next_seal.map(UtcMicros::new),
+        }
+    }
+
+    /// Holds every later outcome after its seal until released, so a test can see a sealed
+    /// batch (spec 1r Done-when row 2).
+    #[cfg(feature = "test-util")]
+    pub(crate) const fn hold_outcomes_for_test(&mut self, hold: bool) {
+        self.hold_outcome = hold;
+    }
+
+    /// Journals the held outcome, if one is held.
+    ///
+    /// # Errors
+    /// Fails if the writer fails.
+    #[cfg(feature = "test-util")]
+    pub(crate) async fn release_outcome_for_test(&mut self) -> Result<bool, WriterError> {
+        if !self.held {
+            return Ok(false);
+        }
+        self.held = false;
+        let after = self.read();
+        let (executed, stamped_by) = self.stamp(&after);
+        self.writer
+            .outcome(executed, stamped_by.outcome_error_ns())
+            .await?;
+        self.wrote();
+        Ok(true)
     }
 
     /// Grants or renews the custody lease under the writer's lease.
@@ -1645,6 +1707,10 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
     }
 
     async fn seal(&mut self, r: &Reading, catch_up: bool) -> Result<Progress, WriterError> {
+        #[cfg(feature = "test-util")]
+        if self.held {
+            return Ok(Progress::Idle);
+        }
         let interval = interval_micros(self.config);
         let (Some(due), Some(mut next)) = (self.wall_now(r.mono), self.next_seal) else {
             return Ok(Progress::Idle);
@@ -1712,6 +1778,13 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
             let after = self.read();
             self.observe(&after);
             self.sample(&after, false).await?;
+            #[cfg(feature = "test-util")]
+            if self.hold_outcome {
+                self.held = true;
+                self.wrote();
+                self.next_seal = Some(latest.saturating_add(interval));
+                return Ok(Progress::Done(after));
+            }
             let (executed, stamped_by) = self.stamp(&after);
             self.writer
                 .outcome(executed, stamped_by.outcome_error_ns())

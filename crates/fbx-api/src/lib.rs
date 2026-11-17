@@ -16,6 +16,7 @@ mod service;
 mod sign_in;
 pub mod signing;
 mod verified_run;
+mod views;
 
 pub use chrony::{
     CHRONY_READ_TIMEOUT, ChronyError, TrackingError, parse_tracking, read_chronyc,
