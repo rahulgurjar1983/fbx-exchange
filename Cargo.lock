@@ -1141,6 +1141,7 @@ dependencies = [
  "aws-sdk-s3",
  "axum",
  "axum-server",
+ "base64 0.22.1",
  "ed25519-dalek",
  "fbx-api",
  "fbx-budget",

@@ -47,6 +47,7 @@ governor = { version = "0.10", default-features = false, features = ["std"] }
 hex = "0.4"
 
 [dev-dependencies]
+base64 = "0.22"
 fbx-api = { path = ".", features = ["test-util"] }
 ed25519-dalek = "3"
 fbx-test-db = { path = "../fbx-test-db" }
