@@ -5068,6 +5068,21 @@ async fn production_page_with_hook(hook: Option<FenceHook>) -> Page {
 }
 
 async fn production_page_with_limit(hook: Option<FenceHook>, burst: u32, per_minute: u32) -> Page {
+    Box::pin(production_page_with_limit_on(
+        hook,
+        burst,
+        per_minute,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+    ))
+    .await
+}
+
+async fn production_page_with_limit_on<C: Clock + Send + Sync + 'static>(
+    hook: Option<FenceHook>,
+    burst: u32,
+    per_minute: u32,
+    clock: Arc<C>,
+) -> Page {
     let sessions: Sessions = Arc::default();
     sessions.lock().expect("sessions").insert(
         "ory_kratos_session=k1".to_owned(),
@@ -5087,7 +5102,7 @@ async fn production_page_with_limit(hook: Option<FenceHook>, burst: u32, per_min
     let writer = format_2_writer(&p).await;
     let s = Box::pin(serve_writer(
         p,
-        Arc::new(SystemClock::with_health(HEALTHY)),
+        clock,
         AppConfig {
             make_keys: false,
             key_management_burst: burst,
@@ -5188,11 +5203,48 @@ async fn a_zero_key_management_refill_stops_the_start() {
 
 #[tokio::test]
 async fn the_key_management_limit_refills() {
-    let p = Box::pin(production_page_with_limit(None, 1, 600)).await;
+    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+    let setting_up = Arc::new(AtomicBool::new(true));
+    let (ticking, flag) = (Arc::clone(&clock), Arc::clone(&setting_up));
+    let ticker = tokio::spawn(async move {
+        while flag.load(Ordering::SeqCst) {
+            ticking.advance(Duration::from_millis(50));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+    let p = Box::pin(production_page_with_limit_on(
+        None,
+        1,
+        600,
+        Arc::clone(&clock),
+    ))
+    .await;
+    setting_up.store(false, Ordering::SeqCst);
+    ticker.await.expect("the ticker stops");
     assert_eq!(p.make(&Value::Null).await.0, 400);
-    assert_eq!(p.make(&Value::Null).await.0, 429);
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(p.make(&Value::Null).await.0, 400);
+    assert_eq!(
+        p.make(&Value::Null).await.0,
+        429,
+        "on a still clock the burst of one is spent"
+    );
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        p.make(&Value::Null).await.0,
+        429,
+        "150 ms of real time on a still service clock brings no token back"
+    );
+    clock.advance(Duration::from_millis(99));
+    assert_eq!(
+        p.make(&Value::Null).await.0,
+        429,
+        "99 ms after the first request no token is back"
+    );
+    clock.advance(Duration::from_millis(1));
+    assert_eq!(
+        p.make(&Value::Null).await.0,
+        400,
+        "100 ms after the first request, a tenth of a second at 600 a minute, one token is back"
+    );
 }
 
 #[tokio::test]

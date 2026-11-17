@@ -56,6 +56,7 @@ The admission transaction checks current state and permissions together with the
 Apply a named `key_management` rate limit to key creation, scope changes, revocation and confirmation.
 Apply a named `withdrawal` rate limit to withdrawal submission and cancellation.
 Use keyed `governor` GCRA buckets as in spec 1i, keyed by account for these routes.
+The `key_management` buckets read the service clock's monotonic time (`Clock::monotonic`), as the per-account request limit does.
 Set and document their burst and refill rates before production; reject over-limit requests with `429`.
 
 ## 3. Lifecycle and delivery
