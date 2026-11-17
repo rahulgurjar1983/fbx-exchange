@@ -1,6 +1,6 @@
 # Spec 1r: order views
 
-Status: draft, after Codex review round 2. It adds read views over records the journal already
+Status: draft, after Codex review round 3. It adds read views over records the journal already
 holds. No new record kind, no new field, no change to replay or to any snapshot encoding.
 
 ## Why
@@ -19,21 +19,14 @@ and still fail.
 
 ## What exists today
 
-Measured on `https://cert.fbatchex.com` on 2026-11-17, and read from the routes in
-`crates/fbx-api/src/http.rs` on main (8d4be44e):
-
-- **Built:** `GET /v1/markets` (market, tick, lot, seal interval, taker fee, maximum lots);
-  `GET /v1/balance`; `GET /v1/orders/open`; `GET /v1/history` (the account's raw journal lines);
-  place, modify, cancel and cancel-all; the faucet; `GET /v1/session`; deposits and withdrawals
-  (spec 1o); `GET /v1/backup-position`; `POST /v1/keys/{id}/confirm`.
-- **Partly visible already:** `GET /v1/orders/open` shows each open order's priority `batch`,
-  `seq`, `fee_reserved` and its `queued` requests. It does not show whether the order is sealed,
-  and it forgets an order once it closes.
-- **Specified, not built:** `GET /v1/chain`, `GET /v1/batches/{gen}/{seq}` and
-  `GET /v1/trades` (spec 1 part 2, "Endpoints"); `POST /v1/keys`, `GET /v1/keys` and
-  `DELETE /v1/keys/{id}`, which spec 1 part 2 marks "this part builds".
-- **Missing:** a single-order read (`GET /v1/orders/1` is 405), an order history, a fill list,
-  a server time, and any view of the seal schedule or its faults.
+Read from the routes on main (8d4be44e) and measured on `https://cert.fbatchex.com` on
+2026-11-17. Built: markets, balance, `GET /v1/orders/open` (with priority `batch`, `seq`,
+`fee_reserved` and `queued` requests, but not whether an order is sealed, and nothing once it
+closes), `GET /v1/history` (raw journal lines), place, modify, cancel, cancel-all, the faucet,
+session, deposits and withdrawals, and the backup position. Specified, not built: `/v1/chain`,
+`/v1/batches/{gen}/{seq}`, `/v1/trades` and the session key routes (spec 1 part 2). Missing: a
+single-order read (`GET /v1/orders/1` is 405), order and fill history, a server time, and the
+seal schedule with its faults.
 
 ## 1. The order model
 
@@ -229,17 +222,31 @@ rules of section 1. It never reads the writer's live state.
   each start the projection scans the whole active chain from the journal database, from the
   launch through inherited generations, the part before the writer's snapshot included, and
   orphans excluded. After a restore from the bucket, it scans what the restore loaded.
-- **Never partial.** Until the scan reaches the head, every projection-backed route (sections 3
-  and 5, `GET /v1/history` excepted) answers 503 `{"code":"records","state":"building"}` with
-  the error's usual `watermark` and `generation`.
-- **A broken journal.** If a record does not parse, does not chain to its `prev`, or breaks the
-  outcome transaction order, the projection stops there, at rebuild or while consuming new
-  records. Every projection-backed route then answers 503
-  `{"code":"records","state":"broken","at":{gen, seq}}`, the same body each time, `at` the
-  record that failed. Nothing is skipped and nothing is served from the part before it. The
-  on-call is paged. It recovers only at a restart whose scan verifies the whole chain.
-- **Health.** `GET /v1/markets` shows `views`: `ready`, `building` or `broken`, with `at` when
-  broken, so the status page and a tester see it without signing in.
+- **The projection-backed routes** are `GET /v1/orders/{id}`, `GET /v1/orders`,
+  `GET /v1/fills`, `GET /v1/stream`, and slice B's and C's public views. `GET /v1/markets`,
+  `GET /v1/time` and `GET /v1/history` are not: they stay up in every state below.
+- **Never partial.** Until the scan reaches the head, every projection-backed route answers 503
+  `{"code":"records","state":"building"}` with the error's usual `watermark` and `generation`.
+- **A break.** The projection stops at the first of these, at rebuild or while consuming new
+  records, and never skips it:
+  - a record that does not parse, does not chain to its `prev`, or breaks the outcome
+    transaction order;
+  - a segment the archive's segment index names (the walk spec 1n's verifier uses) that the
+    bucket lacks or whose digest fails.
+
+  Every projection-backed route then answers 503
+  `{"code":"records","state":"broken","at":"<position token>","segment":"<key>"}`, the same body
+  each time. `at` is the failing record, or the first position of the missing or invalid segment;
+  `segment` is that segment's key, or `null` for a bad record. Nothing is served from the part
+  before it. The on-call is paged. It recovers only at a restart whose scan verifies the whole
+  chain. A writer restore that cannot load a segment fails as spec 1 Records 6 says: then the
+  server does not start at all, and nothing here is served.
+- **Health in `GET /v1/markets`.** It gains `views`: `{"state":"ready"}`, `{"state":"building"}`,
+  or `{"state":"broken","at":…,"segment":…}` with the two fields of the 503 body. Its static
+  fields (market, tick, lot, interval, fee, maximum lots, and slice B's rules) are always shown.
+  While `building` or `broken`, `seal.last_seal`, `seal.last_outcome`, `seal.after_outcome_of`
+  and `seal.skipped` are `null`, and `seal.state` is the live pause if there is one, else
+  `unknown`.
 - **The rebuild budget.** Slice A's spike measures the scan's time per million records on the
   certification host. If a full scan of the expected pilot journal would push a restore past
   spec 1's one-hour target (Records 6, "Targets"), a projection checkpoint is decision 4.
@@ -359,7 +366,7 @@ which is also the answer's watermark; while the projection is `building` or `bro
 
 | Field | Meaning |
 | --- | --- |
-| `state` | `scheduled`; `awaiting_outcome` (`batch` is sealed, its outcome not yet acknowledged); or `paused` with `reason` `clock` (a clock fault), `records` (a records outage), `resuming` (the writer is journaling missed times) or `stopped` |
+| `state` | `scheduled`; `awaiting_outcome` (`batch` is sealed, its outcome not yet acknowledged); `paused` with `reason` `clock` (a clock fault), `records` (a records outage), `resuming` (the writer is journaling missed times) or `stopped`; or `unknown` while the views are not `ready` (section 2) |
 | `next_at` | the next scheduled seal on the interval's grid (spec 1 rule 1), **an estimate**: the writer seals then only if nothing is paused and the previous batch's outcome and queued requests are done |
 | `after_outcome_of` | while a batch awaits its outcome, that batch (spec 1 rule 4) |
 | `last_seal` | `{batch, scheduled, time}` from the newest `seal` |
@@ -408,18 +415,28 @@ In this order.
 
 ### User stream: `GET /v1/stream`
 
-Server-Sent Events (section 7). One event per record of the caller's account.
+Server-Sent Events (section 7). One event per record that changes any of the caller's views.
 
-- **The event.** Its `id` is the record's position token (section 3). Its data is the record's `kind`
-  and **every view of the caller's it changed**: each order (as `GET /v1/orders/{id}`, without
-  nested lists) and each fill. A `cancel_all` is one event carrying every order it cancelled or
-  queued a cancel for. An outcome transaction gives one event per record of the caller's in it
-  (each fill, release, expiry, balance and queued request). Views are as of that record.
+- **Which records.** Each record of the caller's account. And each record with no account that
+  changes one of the caller's views: a `seal` (its open orders turn `sealed`) and an `outcome`
+  (they turn `unsealed` again, or wait for their fills). An account with no changed view gets no
+  event for it. A `seal_skipped` changes no view: `seals_at` is an estimate made at each read.
+- **The event.** Its `id` is the record's position token (section 3). Its data is the record's
+  `kind` and **every view of the caller's it changed**: each order (as `GET /v1/orders/{id}`,
+  without nested lists) and each fill. A `cancel_all` is one event carrying every order it
+  cancelled or queued a cancel for. A `seal` is one event carrying every order of the caller's it
+  sealed. An outcome transaction gives one event for the `outcome` and one for each record of
+  the caller's in it (each fill, release, expiry, balance and queued request). Views are as of
+  that record. An accountless record's event carries only the caller's views, never the record's
+  own content (no curves).
 - **Key clients.** A key client signs the `GET` as any read. To reconnect it sends a **new**
   signed `GET` with a fresh nonce and its resume position as `after=<position token>` in the
-  signed target. Its old signed request, sent again, is refused 401 `nonce` by admission (spec 1
-  part 2, "Signing a request", item 3). `Last-Event-ID` is not a signed field, so a signed
-  request that carries it is 400 `header`.
+  signed target. Its old signed request, sent again, is refused by the first check it fails, in
+  spec 1's order (part 2, "Signing a request", item 3): 401 `generation` after a recovery, 401
+  `timestamp` once it is more than 5 seconds from the server's clock, otherwise 401 `nonce` at
+  admission. `Last-Event-ID` is not a signed field, so a signed request that carries it is
+  refused 400 `unsigned_header`, a code this spec adds to spec 1 part 2's catalog (Endpoints
+  item 5) for a header that would change a signed request's meaning without being signed.
 - **Browsers.** A browser uses its AAL2 session cookie, which an `EventSource` sends. Its
   automatic reconnect sends `Last-Event-ID`, which is honoured for session requests only; `after`
   and `Last-Event-ID` both present and different is 400 `body`.
@@ -601,8 +618,11 @@ means A and B, each with orders, fills and requests, B's interleaved with A's.
     replacement chain **before** a snapshot, more after it, and an orphaned suffix from a
     recovery. After a restart, and after a restore from the bucket alone, every view is the same
     and no orphaned entry appears; until the scan reaches the head each route answers 503
-    `building`; with a missing or a corrupt segment the restore's views answer 503 `broken`
-    (`order_views_are_rebuilt_from_the_whole_verified_chain`).
+    `building` (`order_views_are_rebuilt_from_the_whole_verified_chain`). A segment the index
+    names, removed from the bucket, and another with a changed byte: each scan stops with
+    `broken`, `at` the segment's first position token and `segment` its key; `GET /v1/markets`
+    still answers, with that `views` and its record fields `null`; a restart with the segment
+    put back serves again (`a_missing_or_invalid_segment_breaks_the_views_but_not_markets`).
 14. **A broken journal.** A record that breaks the outcome transaction order, planted once before
     a start and once while the server consumes new records: every projection-backed route and
     the stream answer the same 503 `broken` body with `at`, `GET /v1/markets` shows `views`
@@ -628,8 +648,11 @@ means A and B, each with orders, fills and requests, B's interleaved with A's.
 18. **Stream.** A cancel-all of three orders is one event with three views. Records written while
     a stream replays arrive once, in order, with none lost between replay and live. No event is
     sent before the archive acknowledges its record. A key client reconnects with a fresh nonce
-    and `after=` its last id and gets every later record; its old signed request sent again is
-    refused 401 `nonce`; a signed request with `Last-Event-ID` is 400 `header`. A browser session
+    and `after=` its last id and gets every later record; its old signed request sent again
+    within 5 seconds is refused 401 `nonce`, and after more than 5 seconds 401 `timestamp`; a
+    signed request with `Last-Event-ID` is 400 `unsigned_header`. A seal, a no-trade and a hold,
+    each with no request of A's between, each reach A's stream as one event carrying A's changed
+    orders, and an account with no open order gets none of them. A browser session
     resumes with `Last-Event-ID`. B's records never reach A's stream; an orphaned id gets one
     `off_chain` event and a close; a revoked key's stream closes
     (`the_stream_replays_resumes_and_isolates_accounts`).
