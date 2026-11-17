@@ -234,9 +234,15 @@ rules of section 1. It never reads the writer's live state.
 - **A break.** The projection stops at the first of these, at rebuild or while consuming new
   records, and never skips it:
   - a record that does not parse, does not chain to its `prev`, or breaks the outcome
-    transaction order;
+    transaction order, two fills of one outcome out of ascending order id included (record
+    format 1, "Records 4's order");
+  - a journal that ends before the acknowledged head: `at` is the first position missing;
   - a segment the archive's segment index names (the walk spec 1n's verifier uses) that the
     bucket lacks or whose digest fails.
+
+  A page of records is taken whole or not at all: its records and the state they leave are
+  published together, and an answer reads them together, so no answer shows a record of a page
+  that breaks.
 
   Every projection-backed route then answers 503
   `{"code":"records","state":"broken","at":"<position token>","segment":"<key>"}`, the same body
@@ -292,7 +298,10 @@ Who: `read`. One order, every field of section 1: `id`, `client_id`, `market`, `
 `priority_batch`, `seq`, the quantities, `replaces`, `replaced_by`, `ended` (`null`, or
 `{position, time, by}`, `by` one of `fill`, `cancel`, `cancel_all`, `expiry`, `replace`),
 `requests`, `fills` (as `GET /v1/fills` shows them), `updated_at` and `updated_position` (the
-newest record about the order). As of the head (section 2).
+newest record about the order). As of the head (section 2). `fills` and `requests` each hold at
+most their first 1,000 entries, the list maximum (`fbx_budget::HISTORY_PAGE_MAX`); `fill_count`
+and `request_count` give the totals. An order with more fills shows `fills_more`, the path
+`/v1/fills?order=<id>` that pages the rest; its further requests are in `GET /v1/history`.
 
 ### Lists: `GET /v1/orders` and `GET /v1/fills`
 
@@ -331,13 +340,25 @@ digits, `_` and `-` only. That is why times are integers and positions are token
 | not base64url, not 81 bytes, or an unknown version byte | 400 `range`, `problem` `malformed` |
 | the filters' digest is not this request's filters | 400 `range`, `problem` `filters` |
 | the last entry's position is after the as-of position | 400 `range`, `problem` `order` |
-| either position is after the head | 400 `range`, `problem` `future` |
-| either position names a generation that is not the one at its sequence number on the active chain, and no recovery explains | 400 `range`, `problem` `generation` |
-| either position was orphaned by a recovery | 409 `off_chain`, `orphaned` `as_of` or `after`, with `recovery` and `parent` |
+| either position is after the head, in the head's generation | 400 `range`, `problem` `future` |
+| either position names a generation that was never on the active chain nor on the part a recovery orphaned, at any sequence number | 400 `range`, `problem` `generation` |
+| either position was orphaned by a recovery: past that recovery's parent, in the parent's generation or one of the generations of the segments it lists as orphaned | 409 `off_chain`, `orphaned` `as_of` or `after`, with `recovery` and `parent` |
 
   A position token in `after` is checked the same way, with `problem` naming it.
 - Each order entry is as `GET /v1/orders/{id}`, without `fills` and `requests`, plus
   `fill_count` and `request_count`.
+- **A page's work is bounded by its limit, not the account's history.** The projection keeps
+  each account's entries indexed by position, by `client_id`, and by whether and where each
+  order ended. A page with no filter, with `client_id`, or with one `status`, visits about its
+  `limit` entries after a logarithmic search; `client_id` with another filter walks that
+  client id's entries and checks the rest. A `status=open` page also visits the orders that
+  ended after its as-of position, and a `status=closed` page skips them, so a first page does
+  neither. A `start` or `end` page is narrowed by a binary search while the account's entry
+  times rise with their positions, as the writer stamps them within a run (spec 1 Records 2);
+  after a clock stepped back across a restart it visits every entry of the range. An order's
+  fold through its newest record is kept, so a page as of the head folds nothing; an older
+  as-of position folds that order's records up to it. `GET /v1/fills` pages the same way, by
+  position, by `order`, and by outcome time.
 - Each fill: `id` (the `fill` record's position; a buy's is its trade report's transaction id,
   spec 1 rule 13), `order`, `market`, `side`, `batch`, `outcome` (position), `price`, `lots`,
   `quote` (`price × lots` micro-USDT), `fee`, `liquidity`, and `time`: the execution time, the
@@ -616,7 +637,13 @@ means A and B, each with orders, fills and requests, B's interleaved with A's.
     status, code and `problem` or `orphaned`. `cursor` with `after` is 400 `body`. `start`
     inclusive, `end` exclusive, `client_id`, `order` and `status` filter as specified; a time with
     a colon is refused by the target grammar
-    (`cursors_are_checked_in_full_and_filters_follow_their_grammar`).
+    (`cursors_are_checked_in_full_and_filters_follow_their_grammar`). On a chain with a
+    recovery, a token whose generation was never on the chain is 400 `generation` at a sequence
+    number past the recovery and at one past the head, and a token of the orphaned generation is
+    409 `off_chain` (`a_forged_generation_is_not_an_orphan`). A page with `limit` 1 on an account
+    of 2,000 orders, filtered so that none or one matches, visits at most a few entries more than
+    its limit, and an order with more fills than the list maximum shows the first 1,000 and
+    `fills_more` (`a_page_visits_about_its_limit_and_nested_lists_are_capped`).
 11. **Two accounts.** For A: lists, counts, embedded fills and requests, every filter and every
     cursor show only A's; B's order id read by A, and as A's `order=` filter, is 404 `not_found`,
     the same as an unknown id; a cursor A builds from B's positions returns only A's entries. A's
@@ -629,21 +656,30 @@ means A and B, each with orders, fills and requests, B's interleaved with A's.
     no orphaned one (`recovery_restarts_from_a_checkpoint_without_gaps_or_repeats`).
 13. **Restart and restore.** A fixture with closed orders, fills, queued requests and a
     replacement chain **before** a snapshot, more after it, and an orphaned suffix from a
-    recovery. After a restart, and after a restore from the bucket alone, every view is the same
-    and no orphaned entry appears; until the scan reaches the head each route answers 503
-    `building` (`order_views_are_rebuilt_from_the_whole_verified_chain`). A segment the index
+    recovery. After a restart, and after a snapshot restore, every view is the same and no
+    orphaned entry appears; until the scan reaches the head `GET /v1/orders/{id}`,
+    `GET /v1/orders` and `GET /v1/fills` each answer 503 `building`
+    (`order_views_are_rebuilt_from_the_whole_verified_chain`). A restore from the bucket alone
+    waits on a restore of the journal from the bucket, which does not exist yet (issue #146);
+    its row is open until that lands. A segment the index
     names, removed from the bucket, and another with a changed byte, each while the writer runs on
   a complete local journal it has already restored: each projection scan stops with
     `broken`, `at` the segment's first position token and `segment` its key; `GET /v1/markets`
     still answers, with that `views` and its record fields `null`; a restart with the segment
     put back serves again (`a_missing_or_invalid_segment_breaks_the_views_but_not_markets`). A
     writer restore from a bucket missing that segment does not start the server, as spec 1
-    Records 6 says (`a_restore_missing_a_segment_does_not_start`).
+    Records 6 says (`a_restore_missing_a_segment_does_not_start`, waiting on issue #146).
 14. **A broken journal.** A record that breaks the outcome transaction order, planted once before
     a start and once while the server consumes new records: every projection-backed route and
     the stream answer the same 503 `broken` body with `at`, `GET /v1/markets` shows `views`
     `broken`, no entry before or after it is served, and a restart on a repaired chain serves
-    again (`a_broken_journal_stops_every_view_with_one_answer`).
+    again (`a_broken_journal_stops_every_view_with_one_answer`). Two fills of one outcome in
+    descending order id, in a chain and bucket otherwise whole, break the views at the second
+    (`two_fills_out_of_order_break_the_views`); a journal whose rows end before the
+    acknowledged head breaks them at the first missing position, and never serves or spins
+    (`a_journal_short_of_the_acknowledged_head_breaks_the_views`). A read held while the
+    projection takes a page whose last record is bad answers 503 `broken`, never the page's
+    earlier records (`a_read_never_sees_a_page_that_breaks`).
 15. **Seal state.** `GET /v1/markets` shows `scheduled` with `next_at`; `awaiting_outcome` with
     the batch while an outcome is held; `paused` `clock` in a clock fault, each `seal_skipped`
     listed; nothing past its watermark. In an outage `GET /v1/markets` answers 503
