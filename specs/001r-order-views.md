@@ -224,7 +224,11 @@ rules of section 1. It never reads the writer's live state.
   orphans excluded. After a restore from the bucket, it scans what the restore loaded.
 - **The projection-backed routes** are `GET /v1/orders/{id}`, `GET /v1/orders`,
   `GET /v1/fills`, `GET /v1/stream`, and slice B's and C's public views. `GET /v1/markets`,
-  `GET /v1/time` and `GET /v1/history` are not: they stay up in every state below.
+  `GET /v1/time` and `GET /v1/history` are not: they stay up in every state below. That
+  exemption is from the projection's `building` and `broken` answers only, not from the records
+  gate: in a records outage, or once the writer has stopped, `GET /v1/markets` still answers 503
+  `records_unavailable` or 503 `stopped` as spec 1 part 2 says, so `views` is shown only when the
+  gate lets it answer.
 - **Never partial.** Until the scan reaches the head, every projection-backed route answers 503
   `{"code":"records","state":"building"}` with the error's usual `watermark` and `generation`.
 - **A break.** The projection stops at the first of these, at rebuild or while consuming new
@@ -256,8 +260,8 @@ rules of section 1. It never reads the writer's live state.
   and comparing every segment, 32 at a time, took 12.2 s for 30,000 segments (about 41 s per
   100,000); listing the bucket took 1.2 s for 30,000 keys. So a million records in segments of
   10 take about 1.5 minutes here, far inside one hour, and decision 4 is not needed at this
-  size. The same measurement on the certification host, against S3, is still due before the
-  pilot: a fetch from S3 takes longer than one from a local MinIO.
+  size. The same measurement on the certification host, against S3, is due before slice A
+  merges: a fetch from S3 takes longer than one from a local MinIO.
 
 No field needs new data, with one gap: an immediate modify's `expected` (section 1). Decision 1
 asks Rahul whether to journal it.
@@ -374,7 +378,7 @@ which is also the answer's watermark; while the projection is `building` or `bro
 
 | Field | Meaning |
 | --- | --- |
-| `state` | `scheduled`; `awaiting_outcome` (`batch` is sealed, its outcome not yet acknowledged); `paused` with `reason` `clock` (a clock fault), `records` (a records outage), `resuming` (the writer is journaling missed times) or `stopped`; or `unknown` while the views are not `ready` (section 2) |
+| `state` | `scheduled`; `awaiting_outcome` (`batch` is sealed, its outcome not yet acknowledged); `paused` with `reason` `clock` (a clock fault) or `resuming` (the writer is journaling missed times); or `unknown` while the views are not `ready` (section 2). A records outage and a stopped writer are not states here: then the whole answer is spec 1 part 2's 503 `records_unavailable` or `stopped` |
 | `next_at` | the next scheduled seal on the interval's grid (spec 1 rule 1), **an estimate**: the writer seals then only if nothing is paused and the previous batch's outcome and queued requests are done |
 | `after_outcome_of` | while a batch awaits its outcome, that batch (spec 1 rule 4) |
 | `last_seal` | `{batch, scheduled, time}` from the newest `seal` |
@@ -641,8 +645,9 @@ means A and B, each with orders, fills and requests, B's interleaved with A's.
     `broken`, no entry before or after it is served, and a restart on a repaired chain serves
     again (`a_broken_journal_stops_every_view_with_one_answer`).
 15. **Seal state.** `GET /v1/markets` shows `scheduled` with `next_at`; `awaiting_outcome` with
-    the batch while an outcome is held; `paused` `clock` in a clock fault and `records` in an
-    outage, each `seal_skipped` listed; nothing past its watermark
+    the batch while an outcome is held; `paused` `clock` in a clock fault, each `seal_skipped`
+    listed; nothing past its watermark. In an outage `GET /v1/markets` answers 503
+    `records_unavailable`, as today
     (`market_seal_state_shows_faults_and_skips`). `GET /v1/time` answers the clock's time and
     health, and `synced` false in a fault (`time_answers_the_clock_and_its_health`).
 16. **Resends.** A repeated place answers the first and writes nothing. A cancel resent while
