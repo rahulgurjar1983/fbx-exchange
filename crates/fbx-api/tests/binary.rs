@@ -1856,6 +1856,108 @@ async fn signed(
 
 const ORDER: &str = r#"{"client_id":1,"lots":1,"price":6000000,"side":"buy","tif":"gtc"}"#;
 
+const RESUMING: &str =
+    r#"{"code":"resuming","message":"journaling the scheduled times missed while down"}"#;
+
+async fn stand_in(
+    answer: fn(usize) -> (u16, &'static str),
+) -> (SocketAddr, std::sync::Arc<std::sync::Mutex<Vec<u64>>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port");
+    let addr = listener.local_addr().expect("an address");
+    let nonces = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = std::sync::Arc::clone(&nonces);
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.expect("a connection");
+            let mut request = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut buf).await.expect("reads");
+                assert!(n > 0, "the request ends before its headers do");
+                request.extend_from_slice(&buf[..n]);
+            }
+            let text = String::from_utf8_lossy(&request).into_owned();
+            let (status, body) = if text.starts_with("GET /v1/markets ") {
+                (
+                    200,
+                    format!(r#"{{"watermark":{{"gen":"{GENERATION}","seq":0}}}}"#),
+                )
+            } else {
+                let nonce: u64 = text
+                    .lines()
+                    .find_map(|l| l.strip_prefix("fbx-nonce: "))
+                    .expect("a nonce")
+                    .parse()
+                    .expect("a decimal nonce");
+                let mut seen = seen.lock().expect("the nonces");
+                let (status, body) = answer(seen.len());
+                seen.push(nonce);
+                (status, body.to_owned())
+            };
+            let reply = format!(
+                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(reply.as_bytes()).await.expect("answers");
+            stream.shutdown().await.expect("closes");
+        }
+    });
+    (addr, nonces)
+}
+
+fn stand_in_key() -> MadeKey {
+    MadeKey {
+        id: "00".repeat(16),
+        secret: [7; 32],
+    }
+}
+
+#[tokio::test]
+async fn a_write_answered_resuming_is_signed_again_with_a_larger_nonce_and_any_other_answer_is_kept()
+ {
+    let (addr, nonces) = stand_in(|n| match n {
+        0 | 1 => (503, RESUMING),
+        2 => (200, r#"{"reply":"done"}"#),
+        _ => (
+            503,
+            r#"{"code":"records_unavailable_pending","message":"the request may have been recorded"}"#,
+        ),
+    })
+    .await;
+    let key = stand_in_key();
+    let (status, v) = signed(addr, &key, 1, ("POST", "/v1/faucet", "")).await;
+    assert_eq!(
+        (status, v["reply"].as_str()),
+        (200, Some("done")),
+        "a write refused twice with resuming, which records nothing, is signed again until it is taken: {v}"
+    );
+    let (status, v) = signed(addr, &key, 2, ("POST", "/v1/faucet", "")).await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (503, Some("records_unavailable_pending")),
+        "an answer that may have been recorded is kept, never sent again: {v}"
+    );
+    let nonces = nonces.lock().expect("the nonces").clone();
+    assert_eq!(
+        nonces.len(),
+        4,
+        "three tries of the first write and one of the second: {nonces:?}"
+    );
+    assert!(
+        nonces.windows(2).all(|w| w[0] < w[1]),
+        "every try signs a larger nonce than the one before, as spec 1 signing item 4 asks: {nonces:?}"
+    );
+}
+
+#[tokio::test]
+#[should_panic(expected = "still answered 503 resuming")]
+async fn a_write_still_answered_resuming_after_every_try_fails_the_test_naming_it() {
+    let (addr, _) = stand_in(|_| (503, RESUMING)).await;
+    let _ = signed(addr, &stand_in_key(), 1, ("POST", "/v1/faucet", "")).await;
+}
+
 fn credits_follow_the_utc_day(
     mine: &[&Body],
     (first_before, first_after): (u64, u64),
