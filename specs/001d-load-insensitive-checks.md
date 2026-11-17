@@ -79,8 +79,9 @@ The `key_management` limiter read tokio's clock, wall time in that test, so two 
 than 100 ms apart on a loaded runner found the token back (CI run 44006231839, and three runs
 before it). The limiter now reads the service clock's monotonic time, as the per-account
 request limit does, and the test moves a `ManualClock`. With the clock still, the second
-request is refused. At 99 ms past the first request it is still refused; at 100 ms it is
-admitted. Real time does not enter the claim.
+request is refused, and still refused after 150 ms of real time: a limiter that reads wall time
+would admit it there, so the old code always fails the test. At 99 ms past the first request on
+the service clock it is still refused; at 100 ms it is admitted.
 
 ## Verify
 
