@@ -6451,10 +6451,13 @@ async fn fills_page(
 
 async fn time_now(State(st): Shared) -> Response {
     let live = st.live();
+    let Some(time) = crate::views::time_text(live.now) else {
+        return st.error(Fail::Refused(Refusal::Clock).into());
+    };
     (
         StatusCode::OK,
         Json(json!({
-            "time": crate::views::time_text(live.now),
+            "time": time,
             "clock": {"synced": live.health.synced, "error_ns": live.health.error_ns},
             "watermark": position_json(st.acknowledged(), &st.generation),
             "generation": st.generation,
@@ -6468,23 +6471,30 @@ async fn seal_and_views(st: &AppState, watermark: Option<Position>) -> (Value, V
     let live = Some(st.live());
     let mut state = st.views.state();
     let mut records = Value::Null;
+    let mut readable = true;
     if state == crate::views::ViewState::Ready {
         match st.view_head().await {
             Ok(_) => {
                 let p = watermark.map_or(0, Position::seq);
-                records = st.views.read(|v| v.seal_records(p));
+                match st.views.read(|v| v.seal_records(p)) {
+                    Ok(r) => records = r,
+                    Err(_fault) => readable = false,
+                }
             }
             Err(_) => state = st.views.state(),
         }
     }
-    let ready = state == crate::views::ViewState::Ready;
+    let ready = readable && state == crate::views::ViewState::Ready;
+    let unwritable = |t: fbx_journal::UtcMicros| crate::views::time_text(t).is_none();
+    let clock_fault =
+        live.is_some_and(|l| l.fault || unwritable(l.now) || l.next_seal.is_some_and(unwritable));
     let awaiting = if ready {
         records["awaiting"].clone()
     } else {
         Value::Null
     };
     let (shown, reason) = match live {
-        Some(l) if l.fault => ("paused", Some("clock")),
+        _ if clock_fault => ("paused", Some("clock")),
         Some(l) if l.resuming => ("paused", Some("resuming")),
         _ if !ready => ("unknown", None),
         _ if !awaiting.is_null() => ("awaiting_outcome", None),
@@ -6501,7 +6511,7 @@ async fn seal_and_views(st: &AppState, watermark: Option<Position>) -> (Value, V
         "state": shown,
         "reason": reason,
         "batch": if shown == "awaiting_outcome" { awaiting.clone() } else { Value::Null },
-        "next_at": live.and_then(|l| l.next_seal).map(crate::views::time_text),
+        "next_at": live.and_then(|l| l.next_seal).and_then(crate::views::time_text),
         "after_outcome_of": awaiting,
         "last_seal": field("last_seal"),
         "last_outcome": field("last_outcome"),

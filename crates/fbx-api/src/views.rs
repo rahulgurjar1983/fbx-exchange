@@ -117,7 +117,7 @@ enum Ev {
     },
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct At {
     seq: u64,
     generation: Generation,
@@ -148,12 +148,16 @@ struct OrderRec {
 }
 
 impl OrderRec {
-    fn queued(&self, seq: u64) -> bool {
+    /// Whether the order's record at `seq` queued a request, and whether a cancel-all did.
+    fn queued(&self, seq: u64) -> Option<bool> {
         self.events
             .binary_search_by_key(&seq, |(at, _)| at.seq)
             .ok()
             .and_then(|i| self.events.get(i))
-            .is_some_and(|(_, ev)| matches!(ev, Ev::Queued { .. }))
+            .and_then(|(_, ev)| match ev {
+                Ev::Queued { all, .. } => Some(*all),
+                _ => None,
+            })
     }
 }
 
@@ -195,6 +199,7 @@ struct AccountRec {
     by_client: HashMap<u64, Vec<usize>>,
     open: BTreeSet<usize>,
     closed: BTreeSet<usize>,
+    ends: Vec<Option<u64>>,
     ended: Vec<(u64, usize)>,
     fills: Vec<FillRec>,
     fills_fall: bool,
@@ -212,9 +217,11 @@ impl AccountRec {
         self.by_client.entry(client_id).or_default().push(index);
         if closed {
             self.closed.insert(index);
+            self.ends.push(Some(at.seq));
             self.ended.push((at.seq, index));
         } else {
             self.open.insert(index);
+            self.ends.push(None);
         }
         index
     }
@@ -222,7 +229,17 @@ impl AccountRec {
     fn end(&mut self, index: usize, seq: u64) {
         self.open.remove(&index);
         self.closed.insert(index);
+        if let Some(end) = self.ends.get_mut(index) {
+            *end = Some(seq);
+        }
         self.ended.push((seq, index));
+    }
+
+    /// Whether the entry at `index` is open as of `p`, from where it ended.
+    fn open_at(&self, index: usize, p: u64) -> bool {
+        self.ends
+            .get(index)
+            .is_some_and(|end| end.is_none_or(|e| e > p))
     }
 
     fn add_fill(&mut self, fill: FillRec) -> usize {
@@ -336,6 +353,7 @@ pub(crate) struct Projection {
     recoveries: Vec<Recovery>,
     seals: Vec<SealRec>,
     outcomes: BTreeMap<u64, OutcomeRec>,
+    outcome_order: Vec<(u64, u64)>,
     skipped: Vec<SkipRec>,
     orders: HashMap<u64, OrderRec>,
     accounts: HashMap<AccountId, AccountRec>,
@@ -362,15 +380,21 @@ const fn tif_name(tif: TimeInForce) -> &'static str {
     }
 }
 
-pub(crate) fn time_text(time: UtcMicros) -> String {
+/// `time` as an answer writes it, or `None` past the year 9999.
+pub(crate) fn time_text(time: UtcMicros) -> Option<String> {
     const FORMAT: &[time::format_description::BorrowedFormatItem<'_>] = time::macros::format_description!(
         "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:6]Z"
     );
     i128::from(time.get())
         .checked_mul(1_000)
         .and_then(|n| time::OffsetDateTime::from_unix_timestamp_nanos(n).ok())
+        .filter(|t| t.year() <= 9_999)
         .and_then(|t| t.format(FORMAT).ok())
-        .unwrap_or_default()
+}
+
+/// A record's time as an answer writes it; the journal encodes no time past the year 9999.
+fn record_time(time: UtcMicros) -> Result<String, Fault> {
+    time_text(time).ok_or(Fault("a record time past the year 9999"))
 }
 
 pub(crate) fn position_json(p: Position) -> Value {
@@ -383,13 +407,19 @@ fn at_json(at: At) -> Value {
 
 /// `quote ÷ lots` in ticks with four places, rounded to nearest, ties to even (spec 1r,
 /// "Quantities").
-pub(crate) fn average(quote: u128, lots: u128) -> Option<String> {
-    let scaled = quote.checked_mul(10_000)?;
-    let whole = scaled.checked_div(lots)?;
-    let rest = scaled.checked_rem(lots)?;
-    let twice = rest.checked_mul(2)?;
-    let up = twice > lots || (twice == lots && whole.checked_rem(2)? == 1);
-    let rounded = if up { whole.checked_add(1)? } else { whole };
+/// It divides before it scales, so it cannot overflow while `quote` is a sum of `lots` parts
+/// each priced within a `u64`.
+pub(crate) fn average(quote: u128, lots: u64) -> Option<String> {
+    let lots = u128::from(lots);
+    let whole = quote.checked_div(lots)?;
+    let scaled = quote.checked_rem(lots)?.checked_mul(10_000)?;
+    let total = whole
+        .checked_mul(10_000)?
+        .checked_add(scaled.checked_div(lots)?)?;
+    let left = scaled.checked_rem(lots)?;
+    let half = lots.checked_sub(left)?;
+    let up = left > half || (left == half && total.checked_rem(2)? == 1);
+    let rounded = if up { total.checked_add(1)? } else { total };
     let units = rounded.checked_div(10_000)?;
     let places = rounded.checked_rem(10_000)?;
     Some(format!("{units}.{places:04}"))
@@ -404,6 +434,7 @@ impl Projection {
             recoveries: Vec::new(),
             seals: Vec::new(),
             outcomes: BTreeMap::new(),
+            outcome_order: Vec::new(),
             skipped: Vec::new(),
             orders: HashMap::new(),
             accounts: HashMap::new(),
@@ -791,6 +822,7 @@ impl Projection {
                     RecordedOutcome::Hold(_) => "hold",
                 };
                 self.outcomes.insert(batch.seq(), OutcomeRec { at, result });
+                self.outcome_order.push((at.seq, batch.seq()));
                 self.run = Some((at, *batch));
             }
             Body::SealSkipped { scheduled, reason } => self.skipped.push(SkipRec {
@@ -878,7 +910,7 @@ impl Projection {
             "quote": quote.to_string(),
             "fee": f.fee.to_string(),
             "liquidity": liquidity,
-            "time": time_text(f.outcome.time),
+            "time": record_time(f.outcome.time)?,
         }))
     }
 
@@ -963,10 +995,16 @@ impl Projection {
         let folded = self.fold_at(o, p)?;
         let fold = folded.as_ref().unwrap_or(&o.fold);
         let remaining = fold.remaining(o).map_err(Fault)?;
+        let ended = match fold.ended {
+            Some((at, by)) => {
+                json!({"position": at_json(at), "time": record_time(at.time)?, "by": by})
+            }
+            None => Value::Null,
+        };
         let avg_price = if fold.filled == 0 {
             None
         } else {
-            Some(average(fold.quote, u128::from(fold.filled)).ok_or(Fault(OVER))?)
+            Some(average(fold.quote, fold.filled).ok_or(Fault(OVER))?)
         };
         let joining = self.seal_after(o.entry.seq).filter(|j| j.at.seq <= p);
         let joined_out = joining.is_some_and(|j| self.outcome_by(j.at.seq, p).is_some());
@@ -989,7 +1027,7 @@ impl Projection {
             "price": o.price,
             "lots": o.lots,
             "tif": tif_name(o.tif),
-            "entered_at": time_text(o.entry.time),
+            "entered_at": record_time(o.entry.time)?,
             "entered_position": at_json(o.entry),
             "status": fold.status,
             "phase": phase,
@@ -1005,8 +1043,8 @@ impl Projection {
             "fee_released": fold.released.to_string(),
             "replaces": o.replaces,
             "replaced_by": fold.replaced_by,
-            "ended": fold.ended.map(|(at, by)| json!({"position": at_json(at), "time": time_text(at.time), "by": by})),
-            "updated_at": time_text(fold.updated.time),
+            "ended": ended,
+            "updated_at": record_time(fold.updated.time)?,
             "updated_position": at_json(fold.updated),
         });
         if let Value::Object(map) = &mut view {
@@ -1024,12 +1062,12 @@ impl Projection {
             Some(s) if s.at.seq > entry && self.outcome_by(s.at.seq, p).is_none() => {
                 json!({"state": "sealed", "batch": at_json(s.at)})
             }
-            _ => json!({"state": "unsealed", "seals_at": seals_at.map(time_text)}),
+            _ => json!({"state": "unsealed", "seals_at": seals_at.and_then(time_text)}),
         }
     }
 
-    fn rejection_json(r: &Rejection) -> Value {
-        json!({
+    fn rejection_json(r: &Rejection) -> Result<Value, Fault> {
+        Ok(json!({
             "id": Value::Null,
             "rejection": at_json(r.at),
             "client_id": r.client_id,
@@ -1039,9 +1077,9 @@ impl Projection {
             "requested_lots": r.lots,
             "tif": tif_name(r.tif),
             "reason": r.reason,
-            "entered_at": time_text(r.at.time),
+            "entered_at": record_time(r.at.time)?,
             "status": "rejected",
-        })
+        }))
     }
 
     /// The account's orders and rejected placements as of `p`, oldest first, after `after`,
@@ -1097,23 +1135,17 @@ impl Projection {
             if seq > p || q.after.is_some_and(|a| seq <= a) {
                 continue;
             }
-            let (view, client_id, time) = match entry {
-                Entry::Order(id) => {
-                    let Some(view) = self.order_json(*id, p, false, seals_at)? else {
-                        continue;
-                    };
-                    let Some(o) = self.orders.get(id) else {
-                        continue;
-                    };
-                    (view, o.client_id, o.entry.time)
-                }
-                Entry::Rejected(r) => (Self::rejection_json(r), r.client_id, r.at.time),
+            let (client_id, time) = match entry {
+                Entry::Order(id) => match self.orders.get(id) {
+                    Some(o) => (o.client_id, o.entry.time),
+                    None => continue,
+                },
+                Entry::Rejected(r) => (r.client_id, r.at.time),
             };
-            let status = view["status"].as_str().unwrap_or_default();
             let wanted = match q.status {
                 StatusFilter::All => true,
-                StatusFilter::Open => status == "open",
-                StatusFilter::Closed => status != "open",
+                StatusFilter::Open => rec.open_at(index, p),
+                StatusFilter::Closed => !rec.open_at(index, p),
             };
             if !wanted
                 || q.client_id.is_some_and(|c| c != client_id)
@@ -1125,6 +1157,13 @@ impl Projection {
             if out.len() >= q.limit {
                 return Ok((out, last));
             }
+            let view = match entry {
+                Entry::Order(id) => match self.order_json(*id, p, false, seals_at)? {
+                    Some(view) => view,
+                    None => continue,
+                },
+                Entry::Rejected(r) => Self::rejection_json(r)?,
+            };
             out.push(view);
             last = Some(seq);
         }
@@ -1185,46 +1224,63 @@ impl Projection {
         Ok((out, None))
     }
 
-    /// The seal fields of `GET /v1/markets` as of `p` (spec 1r section 3).
-    pub(crate) fn seal_records(&self, p: u64) -> Value {
+    /// The seal fields of `GET /v1/markets` as of `p` (spec 1r section 3), found by binary
+    /// search: at most the 100 newest skips since the last seal are read.
+    pub(crate) fn seal_records(&self, p: u64) -> Result<Value, Fault> {
         let last_seal = self.newest_seal(p);
         let last_outcome = self
-            .outcomes
-            .values()
-            .filter(|o| o.at.seq <= p)
-            .max_by_key(|o| o.at.seq)
-            .copied();
+            .outcome_order
+            .partition_point(|(at, _)| *at <= p)
+            .checked_sub(1)
+            .and_then(|i| self.outcome_order.get(i))
+            .and_then(|(_, seal)| self.outcomes.get(seal).map(|o| (*seal, *o)));
         let awaiting = last_seal.filter(|s| self.outcome_by(s.at.seq, p).is_none());
         let since = last_seal.map_or(0, |s| s.at.seq);
-        let skipped: Vec<Value> = self
+        let from = self.skipped.partition_point(|s| s.at.seq <= since);
+        let to = self.skipped.partition_point(|s| s.at.seq <= p).max(from);
+        let skipped = self
             .skipped
+            .get(from..to)
+            .unwrap_or_default()
             .iter()
             .rev()
-            .filter(|s| s.at.seq <= p && s.at.seq > since)
             .take(100)
             .map(|s| {
-                json!({"position": at_json(s.at), "scheduled": time_text(s.scheduled), "reason": s.reason})
+                self.visit();
+                Ok(json!({"position": at_json(s.at), "scheduled": record_time(s.scheduled)?, "reason": s.reason}))
             })
-            .collect();
-        let outcome_batch = |o: OutcomeRec| {
-            self.outcomes
-                .iter()
-                .find(|(_, v)| v.at.seq == o.at.seq)
-                .and_then(|(seal, _)| self.seals.iter().find(|s| s.at.seq == *seal))
+            .collect::<Result<Vec<Value>, Fault>>()?;
+        let batch_of = |seal: u64| {
+            let i = self.seals.partition_point(|s| s.at.seq < seal);
+            self.seals
+                .get(i)
+                .filter(|s| s.at.seq == seal)
                 .map(|s| at_json(s.at))
         };
-        json!({
+        let last_seal = match last_seal {
+            Some(s) => {
+                json!({"batch": at_json(s.at), "scheduled": record_time(s.scheduled)?, "time": record_time(s.at.time)?})
+            }
+            None => Value::Null,
+        };
+        let last_outcome = match last_outcome {
+            Some((seal, o)) => {
+                json!({"batch": batch_of(seal), "position": at_json(o.at), "result": o.result, "time": record_time(o.at.time)?})
+            }
+            None => Value::Null,
+        };
+        Ok(json!({
             "awaiting": awaiting.map(|s| at_json(s.at)),
-            "last_seal": last_seal.map(|s| json!({"batch": at_json(s.at), "scheduled": time_text(s.scheduled), "time": time_text(s.at.time)})),
-            "last_outcome": last_outcome.map(|o| json!({"batch": outcome_batch(o), "position": at_json(o.at), "result": o.result, "time": time_text(o.at.time)})),
+            "last_seal": last_seal,
+            "last_outcome": last_outcome,
             "skipped": skipped,
-        })
+        }))
     }
 }
 
 /// An order's records folded by spec 1r section 1, up to the as-of position. It holds the
-/// first `cap` requests and counts the rest.
-#[derive(Debug, Clone)]
+/// first `cap` requests and counts the rest, so its size is bounded by `cap`.
+#[derive(Debug, Clone, PartialEq)]
 struct Fold {
     cut: u64,
     filled: u64,
@@ -1237,7 +1293,6 @@ struct Fold {
     requests: Vec<Value>,
     shown: HashMap<u64, usize>,
     request_count: u64,
-    from_all: Vec<u64>,
     fill_count: u64,
     updated: At,
     cap: usize,
@@ -1271,11 +1326,16 @@ impl Fold {
             requests: Vec::new(),
             shown: HashMap::new(),
             request_count: 0,
-            from_all: Vec::new(),
             fill_count: 0,
             updated: entry,
             cap,
         }
+    }
+
+    /// The entries the fold's collections hold.
+    #[cfg(test)]
+    fn retained(&self) -> Option<usize> {
+        self.requests.len().checked_add(self.shown.len())
     }
 
     fn remaining(&self, o: &OrderRec) -> Result<u64, &'static str> {
@@ -1310,7 +1370,7 @@ impl Fold {
             }
             Ev::Cancelled { queued_at, all } => {
                 self.status = "cancelled";
-                let by = if all || queued_at.is_some_and(|q| self.from_all.contains(&q)) {
+                let by = if all || queued_at.and_then(|q| o.queued(q)) == Some(true) {
                     "cancel_all"
                 } else {
                     "cancel"
@@ -1326,10 +1386,7 @@ impl Fold {
             Ev::FeeReleased(x) => {
                 self.released = self.released.checked_add(u128::from(x)).ok_or(OVER)?;
             }
-            Ev::Queued { request, all } => {
-                if all {
-                    self.from_all.push(at.seq);
-                }
+            Ev::Queued { request, .. } => {
                 self.request_count = self.request_count.checked_add(1).ok_or(OVER)?;
                 if self.requests.len() < self.cap {
                     let (kind, terms) = terms_of(request);
@@ -1367,7 +1424,7 @@ impl Fold {
                 r["resolved_position"] = at_json(at);
                 return Ok(());
             }
-            if o.queued(q) {
+            if o.queued(q).is_some() {
                 return Ok(());
             }
         }
