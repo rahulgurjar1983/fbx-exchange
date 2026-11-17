@@ -1,7 +1,7 @@
 //! The order views of spec 1r: a projection of the active chain's acknowledged records, folded
 //! by the rules of its section 1, and answered as of one position.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use fbx_core::engine::{QueuedRequest, Reject, TimeInForce};
 use fbx_core::{AccountId, Side};
@@ -112,6 +112,9 @@ struct OrderRec {
     lots: u64,
     replaces: Option<u64>,
     events: Vec<(At, Ev)>,
+    index: usize,
+    fills: Vec<usize>,
+    fold: Fold,
 }
 
 #[derive(Debug, Clone)]
@@ -142,19 +145,111 @@ enum Entry {
     Rejected(Rejection),
 }
 
-impl Entry {
-    fn seq(&self, orders: &HashMap<u64, OrderRec>) -> u64 {
-        match self {
-            Self::Order(id) => orders.get(id).map_or(*id, |o| o.entry.seq),
-            Self::Rejected(r) => r.at.seq,
-        }
-    }
-}
-
+/// An account's entries and fills, indexed by the list filters (spec 1r section 3).
 #[derive(Debug, Clone, Default)]
 struct AccountRec {
     entries: Vec<Entry>,
+    seqs: Vec<u64>,
+    times: Vec<u64>,
+    times_fall: bool,
+    by_client: HashMap<u64, Vec<usize>>,
+    open: BTreeSet<usize>,
+    closed: BTreeSet<usize>,
+    ended: Vec<(u64, usize)>,
     fills: Vec<FillRec>,
+    fills_fall: bool,
+}
+
+impl AccountRec {
+    fn add(&mut self, entry: Entry, at: At, client_id: u64, closed: bool) -> usize {
+        let index = self.entries.len();
+        if self.times.last().is_some_and(|t| *t > at.time.get()) {
+            self.times_fall = true;
+        }
+        self.entries.push(entry);
+        self.seqs.push(at.seq);
+        self.times.push(at.time.get());
+        self.by_client.entry(client_id).or_default().push(index);
+        if closed {
+            self.closed.insert(index);
+            self.ended.push((at.seq, index));
+        } else {
+            self.open.insert(index);
+        }
+        index
+    }
+
+    fn end(&mut self, index: usize, seq: u64) {
+        self.open.remove(&index);
+        self.closed.insert(index);
+        self.ended.push((seq, index));
+    }
+
+    fn add_fill(&mut self, fill: FillRec) -> usize {
+        if self
+            .fills
+            .last()
+            .is_some_and(|f| f.outcome.time > fill.outcome.time)
+        {
+            self.fills_fall = true;
+        }
+        self.fills.push(fill);
+        self.fills.len().saturating_sub(1)
+    }
+
+    /// The entry indices a page may show: after `after`, at or before `p`, and within the times
+    /// while the entries' times rise.
+    fn bounds(&self, p: u64, q: &OrderQuery) -> (usize, usize) {
+        let mut lo = q
+            .after
+            .map_or(0, |a| self.seqs.partition_point(|s| *s <= a));
+        let mut hi = self.seqs.partition_point(|s| *s <= p);
+        if !self.times_fall {
+            if let Some(start) = q.start {
+                lo = lo.max(self.times.partition_point(|t| *t < start));
+            }
+            if let Some(end) = q.end {
+                hi = hi.min(self.times.partition_point(|t| *t < end));
+            }
+        }
+        (lo, hi.max(lo))
+    }
+
+    /// The fill indices a page may show, the same way.
+    fn fill_bounds(&self, p: u64, q: &FillQuery) -> (usize, usize) {
+        let mut lo = q
+            .after
+            .map_or(0, |a| self.fills.partition_point(|f| f.at.seq <= a));
+        let mut hi = self.fills.partition_point(|f| f.at.seq <= p);
+        if !self.fills_fall {
+            if let Some(start) = q.start {
+                lo = lo.max(self.fills.partition_point(|f| f.outcome.time.get() < start));
+            }
+            if let Some(end) = q.end {
+                hi = hi.min(self.fills.partition_point(|f| f.outcome.time.get() < end));
+            }
+        }
+        (lo, hi.max(lo))
+    }
+}
+
+/// Two rising index lists merged into one.
+fn merged(
+    a: impl Iterator<Item = usize>,
+    b: impl Iterator<Item = usize>,
+) -> impl Iterator<Item = usize> {
+    let (mut a, mut b) = (a.peekable(), b.peekable());
+    std::iter::from_fn(move || match (a.peek(), b.peek()) {
+        (Some(x), Some(y)) if x <= y => a.next(),
+        (Some(_) | None, Some(_)) => b.next(),
+        (Some(_), None) => a.next(),
+        (None, None) => None,
+    })
+}
+
+/// The most fills or requests one order view holds: the list maximum.
+fn nested_cap() -> usize {
+    usize::try_from(fbx_budget::HISTORY_PAGE_MAX).unwrap_or(usize::MAX)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -176,10 +271,11 @@ struct SkipRec {
     reason: &'static str,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Recovery {
     seq: u64,
     parent: Position,
+    orphaned: Vec<Generation>,
 }
 
 /// The projection's head: the last record it took.
@@ -192,7 +288,7 @@ pub(crate) struct Head {
 }
 
 /// The projection of spec 1r section 2.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct Projection {
     head: Option<Head>,
     generations: Vec<(u64, Generation)>,
@@ -203,7 +299,12 @@ pub(crate) struct Projection {
     orders: HashMap<u64, OrderRec>,
     accounts: HashMap<AccountId, AccountRec>,
     run: Option<(At, Position)>,
+    last_fill: Option<u64>,
     fee: u64,
+    served: Option<Position>,
+    broken: Option<Break>,
+    #[cfg(feature = "test-util")]
+    visits: std::sync::atomic::AtomicU64,
 }
 
 fn side_name(side: Side) -> &'static str {
@@ -266,8 +367,26 @@ impl Projection {
             orders: HashMap::new(),
             accounts: HashMap::new(),
             run: None,
+            last_fill: None,
             fee,
+            served: None,
+            broken: None,
+            #[cfg(feature = "test-util")]
+            visits: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// Counts one entry or record a read examined, so a test can bound a page's work.
+    fn visit(&self) {
+        #[cfg(feature = "test-util")]
+        self.visits
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The entries and records reads examined since the last call.
+    #[cfg(feature = "test-util")]
+    pub(crate) fn take_visits(&self) -> u64 {
+        self.visits.swap(0, std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The last record taken.
@@ -277,7 +396,8 @@ impl Projection {
 
     /// Takes the next record of the active chain, checked against the head: its sequence
     /// number follows, its `prev` is the head's hash, its stored hash is its own, its generation
-    /// is the head's unless it starts one, and a fill follows its outcome or another fill.
+    /// is the head's unless it starts one, and a fill follows its outcome or another fill of a
+    /// lower order id.
     pub(crate) fn apply(
         &mut self,
         record: &fbx_journal::Record,
@@ -321,7 +441,17 @@ impl Projection {
         if fill && run.is_none() {
             return Err(bad("a fill that does not follow its outcome"));
         }
+        let filled = match &record.body {
+            Body::Fill { order, .. } => Some(*order),
+            _ => None,
+        };
+        if let (Some(order), Some(last)) = (filled, self.last_fill)
+            && order <= last
+        {
+            return Err(bad("two fills of one outcome out of ascending order id"));
+        }
         self.take(record, at, run).map_err(|why| bad(&why))?;
+        self.last_fill = filled;
         if !matches!(record.body, Body::Outcome { .. } | Body::Fill { .. }) {
             self.run = None;
         }
@@ -336,15 +466,40 @@ impl Projection {
         }
     }
 
-    fn push(&mut self, id: u64, at: At, ev: Ev) {
-        if let Some(o) = self.orders.get_mut(&id) {
-            o.events.push((at, ev));
+    fn push(&mut self, id: u64, at: At, ev: Ev, fill: Option<&FillRec>) {
+        let Some(o) = self.orders.get_mut(&id) else {
+            return;
+        };
+        o.events.push((at, ev));
+        if let Ev::Fill(i) = ev {
+            o.fills.push(i);
+        }
+        let mut fold = std::mem::replace(&mut o.fold, Fold::new(o.entry));
+        let was_open = fold.status == "open";
+        fold.step(o, at, ev);
+        if let Some(f) = fill {
+            fold.fill(o, at, f);
+        }
+        let ends = was_open && fold.status != "open";
+        o.fold = fold;
+        let (account, index) = (o.account, o.index);
+        if ends && let Some(rec) = self.accounts.get_mut(&account) {
+            rec.end(index, at.seq);
         }
     }
 
     fn account(&mut self, account: Option<AccountId>) -> Result<&mut AccountRec, String> {
         let account = account.ok_or_else(|| "an order record with no account".to_owned())?;
         Ok(self.accounts.entry(account).or_default())
+    }
+
+    fn add_order(&mut self, rec: OrderRec) -> Result<(), String> {
+        let (at, client_id) = (rec.entry, rec.client_id);
+        let index =
+            self.account(Some(rec.account))?
+                .add(Entry::Order(at.seq), at, client_id, false);
+        self.orders.insert(at.seq, OrderRec { index, ..rec });
+        Ok(())
     }
 
     fn take(
@@ -372,21 +527,20 @@ impl Projection {
                 ..
             } => {
                 let owner = account.ok_or_else(|| "an order with no account".to_owned())?;
-                self.orders.insert(
-                    at.seq,
-                    OrderRec {
-                        entry: at,
-                        account: owner,
-                        client_id: *client_id,
-                        side: *side,
-                        tif: *tif,
-                        price: price.ticks(),
-                        lots: lots.get(),
-                        replaces: None,
-                        events: Vec::new(),
-                    },
-                );
-                self.account(account)?.entries.push(Entry::Order(at.seq));
+                self.add_order(OrderRec {
+                    entry: at,
+                    account: owner,
+                    client_id: *client_id,
+                    side: *side,
+                    tif: *tif,
+                    price: price.ticks(),
+                    lots: lots.get(),
+                    replaces: None,
+                    events: Vec::new(),
+                    index: 0,
+                    fills: Vec::new(),
+                    fold: Fold::new(at),
+                })?;
             }
             Body::OrderRejected {
                 client_id,
@@ -406,9 +560,9 @@ impl Projection {
                     lots: lots.get(),
                     reason: reject_name(*reason),
                 };
+                let client_id = rejection.client_id;
                 self.account(account)?
-                    .entries
-                    .push(Entry::Rejected(rejection));
+                    .add(Entry::Rejected(rejection), at, client_id, true);
             }
             Body::OrderReplaced {
                 order,
@@ -418,10 +572,10 @@ impl Projection {
                 ..
             } => {
                 self.owned(*order, account, at.seq)?;
-                let old = self
+                let (owner, client_id, side, tif) = self
                     .orders
                     .get(order)
-                    .cloned()
+                    .map(|o| (o.account, o.client_id, o.side, o.tif))
                     .ok_or_else(|| "a replacement of no order".to_owned())?;
                 self.push(
                     *order,
@@ -431,22 +585,22 @@ impl Projection {
                         lots: lots.get(),
                         queued_at: *queued_at,
                     },
+                    None,
                 );
-                self.orders.insert(
-                    at.seq,
-                    OrderRec {
-                        entry: at,
-                        account: old.account,
-                        client_id: old.client_id,
-                        side: old.side,
-                        tif: old.tif,
-                        price: price.ticks(),
-                        lots: lots.get(),
-                        replaces: Some(*order),
-                        events: Vec::new(),
-                    },
-                );
-                self.account(account)?.entries.push(Entry::Order(at.seq));
+                self.add_order(OrderRec {
+                    entry: at,
+                    account: owner,
+                    client_id,
+                    side,
+                    tif,
+                    price: price.ticks(),
+                    lots: lots.get(),
+                    replaces: Some(*order),
+                    events: Vec::new(),
+                    index: 0,
+                    fills: Vec::new(),
+                    fold: Fold::new(at),
+                })?;
             }
             _ => return Ok(false),
         }
@@ -519,8 +673,7 @@ impl Projection {
             } => {
                 self.owned(*order, account, at.seq)?;
                 let (outcome, batch) = run.ok_or_else(|| "a fill with no outcome".to_owned())?;
-                let fills = &mut self.account(account)?.fills;
-                fills.push(FillRec {
+                let fill = FillRec {
                     at,
                     order: *order,
                     lots: lots.get(),
@@ -528,15 +681,15 @@ impl Projection {
                     fee: *fee,
                     outcome,
                     batch,
-                });
-                let index = fills.len().saturating_sub(1);
-                self.push(*order, at, Ev::Fill(index));
+                };
+                let index = self.account(account)?.add_fill(fill);
+                self.push(*order, at, Ev::Fill(index), Some(&fill));
                 return Ok(true);
             }
             _ => return Ok(false),
         };
         self.owned(order, account, at.seq)?;
-        self.push(order, at, ev);
+        self.push(order, at, ev, None);
         Ok(true)
     }
 
@@ -556,6 +709,7 @@ impl Projection {
                     queued_at: None,
                     all: true,
                 },
+                None,
             );
         }
         for id in queued {
@@ -567,6 +721,7 @@ impl Projection {
                     request: Req::Cancel,
                     all: true,
                 },
+                None,
             );
         }
         Ok(())
@@ -592,9 +747,10 @@ impl Projection {
                 scheduled: *scheduled,
                 reason: skip_name(*reason),
             }),
-            Body::RegionLossRecovery { parent, .. } => self.recoveries.push(Recovery {
+            Body::RegionLossRecovery { parent, orphaned } => self.recoveries.push(Recovery {
                 seq: at.seq,
                 parent: parent.position,
+                orphaned: orphaned.iter().map(|k| k.generation()).collect(),
             }),
             _ => {}
         }
@@ -613,14 +769,18 @@ impl Projection {
             .map(|(_, g)| *g)
     }
 
-    /// The recovery that orphaned a position of the given sequence number: the newest recovery
-    /// record at or before it.
-    pub(crate) fn recovery_for(&self, seq: u64) -> Option<(Position, Position)> {
+    /// The recovery that orphaned `p`, with its parent: the newest recovery whose parent `p`
+    /// is past, in the parent's generation or one of the orphaned segments'.
+    fn orphaned_by(&self, p: Position) -> Option<(Position, Position)> {
         let generations = &self.generations;
         self.recoveries
             .iter()
             .rev()
-            .find(|r| r.seq <= seq)
+            .find(|r| {
+                p.seq() > r.parent.seq()
+                    && (r.parent.generation() == p.generation()
+                        || r.orphaned.contains(&p.generation()))
+            })
             .map(|r| {
                 let generation = generations
                     .iter()
@@ -686,19 +846,25 @@ impl Projection {
         seals_at: Option<UtcMicros>,
     ) -> Option<Value> {
         let o = self.orders.get(&id).filter(|o| o.entry.seq <= p)?;
-        let mut fold = Fold::new(o.entry);
         let account = self.accounts.get(&o.account);
-        for (at, ev) in o.events.iter().filter(|(at, _)| at.seq <= p) {
-            fold.step(o, *at, *ev);
-            if let Ev::Fill(i) = ev
-                && let Some(f) = account.and_then(|a| a.fills.get(*i))
-            {
-                fold.fill(o, *at, f);
-                if nested {
-                    fold.fills.push(self.fill_json(f));
+        let newest = o.events.last().map_or(o.entry.seq, |(at, _)| at.seq);
+        let folded;
+        let fold = if p >= newest {
+            &o.fold
+        } else {
+            let mut fold = Fold::new(o.entry);
+            for (at, ev) in o.events.iter().take_while(|(at, _)| at.seq <= p) {
+                self.visit();
+                fold.step(o, *at, *ev);
+                if let Ev::Fill(i) = ev
+                    && let Some(f) = account.and_then(|a| a.fills.get(*i))
+                {
+                    fold.fill(o, *at, f);
                 }
             }
-        }
+            folded = fold;
+            &folded
+        };
         let remaining = o.lots.saturating_sub(fold.cut).saturating_sub(fold.filled);
         let joining = self.seal_after(o.entry.seq).filter(|j| j.at.seq <= p);
         let joined_out = joining.is_some_and(|j| self.outcome_by(j.at.seq, p).is_some());
@@ -742,15 +908,38 @@ impl Projection {
             "updated_position": at_json(fold.updated),
         });
         if let Value::Object(map) = &mut view {
+            map.insert(
+                "request_count".to_owned(),
+                json!(u64::try_from(fold.requests.len()).unwrap_or(u64::MAX)),
+            );
+            map.insert("fill_count".to_owned(), json!(fold.fill_count));
             if nested {
-                map.insert("requests".to_owned(), Value::Array(fold.requests));
-                map.insert("fills".to_owned(), Value::Array(fold.fills));
-            } else {
+                let cap = nested_cap();
+                let fills: Vec<Value> = o
+                    .fills
+                    .iter()
+                    .filter_map(|i| account.and_then(|a| a.fills.get(*i)))
+                    .take_while(|f| f.at.seq <= p)
+                    .take(cap)
+                    .map(|f| {
+                        self.visit();
+                        self.fill_json(f)
+                    })
+                    .collect();
+                let more = u64::try_from(cap).is_ok_and(|c| fold.fill_count > c);
                 map.insert(
-                    "request_count".to_owned(),
-                    json!(u64::try_from(fold.requests.len()).unwrap_or(u64::MAX)),
+                    "requests".to_owned(),
+                    Value::Array(fold.requests.iter().take(cap).cloned().collect()),
                 );
-                map.insert("fill_count".to_owned(), json!(fold.fill_count));
+                map.insert("fills".to_owned(), Value::Array(fills));
+                map.insert(
+                    "fills_more".to_owned(),
+                    if more {
+                        json!(format!("/v1/fills?order={id}"))
+                    } else {
+                        Value::Null
+                    },
+                );
             }
         }
         Some(view)
@@ -793,10 +982,44 @@ impl Projection {
         let Some(rec) = self.accounts.get(&account) else {
             return (Vec::new(), None);
         };
+        let (lo, hi) = rec.bounds(p, q);
+        let candidates: Box<dyn Iterator<Item = usize> + '_> = if let Some(c) = q.client_id {
+            let list = rec.by_client.get(&c).map_or(&[][..], Vec::as_slice);
+            let from = list.partition_point(|i| *i < lo);
+            Box::new(
+                list.get(from..)
+                    .unwrap_or_default()
+                    .iter()
+                    .copied()
+                    .take_while(move |i| *i < hi),
+            )
+        } else {
+            match q.status {
+                StatusFilter::All => Box::new(lo..hi),
+                StatusFilter::Open => {
+                    let mut late: Vec<usize> = rec
+                        .ended
+                        .iter()
+                        .rev()
+                        .take_while(|(end, _)| *end > p)
+                        .inspect(|_| self.visit())
+                        .map(|(_, i)| *i)
+                        .filter(|i| (lo..hi).contains(i))
+                        .collect();
+                    late.sort_unstable();
+                    Box::new(merged(rec.open.range(lo..hi).copied(), late.into_iter()))
+                }
+                StatusFilter::Closed => Box::new(rec.closed.range(lo..hi).copied()),
+            }
+        };
         let mut out = Vec::new();
         let mut last = None;
-        for entry in &rec.entries {
-            let seq = entry.seq(&self.orders);
+        for index in candidates {
+            self.visit();
+            let (Some(entry), Some(seq)) = (rec.entries.get(index), rec.seqs.get(index).copied())
+            else {
+                continue;
+            };
             if seq > p || q.after.is_some_and(|a| seq <= a) {
                 continue;
             }
@@ -845,9 +1068,32 @@ impl Projection {
         let Some(rec) = self.accounts.get(&account) else {
             return (Vec::new(), None);
         };
+        let (lo, hi) = rec.fill_bounds(p, q);
+        let candidates: Box<dyn Iterator<Item = usize> + '_> = match q.order {
+            Some(id) => {
+                let list = self
+                    .orders
+                    .get(&id)
+                    .filter(|o| o.account == account)
+                    .map_or(&[][..], |o| o.fills.as_slice());
+                let from = list.partition_point(|i| *i < lo);
+                Box::new(
+                    list.get(from..)
+                        .unwrap_or_default()
+                        .iter()
+                        .copied()
+                        .take_while(move |i| *i < hi),
+                )
+            }
+            None => Box::new(lo..hi),
+        };
         let mut out = Vec::new();
         let mut last = None;
-        for f in &rec.fills {
+        for index in candidates {
+            self.visit();
+            let Some(f) = rec.fills.get(index) else {
+                continue;
+            };
             if f.at.seq > p
                 || q.after.is_some_and(|a| f.at.seq <= a)
                 || q.order.is_some_and(|o| o != f.order)
@@ -903,6 +1149,7 @@ impl Projection {
 }
 
 /// An order's records folded by spec 1r section 1, up to the as-of position.
+#[derive(Debug, Clone)]
 struct Fold {
     cut: u64,
     filled: u64,
@@ -914,7 +1161,6 @@ struct Fold {
     replaced_by: Option<u64>,
     requests: Vec<Value>,
     from_all: Vec<u64>,
-    fills: Vec<Value>,
     fill_count: u64,
     updated: At,
 }
@@ -946,7 +1192,6 @@ impl Fold {
             replaced_by: None,
             requests: Vec::new(),
             from_all: Vec::new(),
-            fills: Vec::new(),
             fill_count: 0,
             updated: entry,
         }
@@ -1223,8 +1468,9 @@ pub(crate) fn read_cursor_token(text: &str) -> Option<(Position, Position, [u8; 
     Some((as_of, after, digest))
 }
 
-/// How a position fares against the active chain: on it, after the head, of another generation
-/// no recovery explains, or orphaned by a recovery.
+/// How a position fares against the active chain: on it, after the head in the head's
+/// generation, orphaned by a recovery, or of a generation neither the chain nor an orphaned part
+/// held.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Check {
     On,
@@ -1242,28 +1488,16 @@ impl Projection {
         let Some(head) = self.head else {
             return Check::Future;
         };
-        if let Some(g) = self.generation_at(p.seq()) {
-            if g == p.generation() {
-                return Check::On;
-            }
-            return self
-                .recovery_for(p.seq())
-                .map_or(Check::Generation, |(recovery, parent)| Check::Orphaned {
-                    recovery,
-                    parent,
-                });
+        if self.generation_at(p.seq()) == Some(p.generation()) {
+            return Check::On;
         }
-        if p.seq() == 0 {
-            return Check::Generation;
+        if let Some((recovery, parent)) = self.orphaned_by(p) {
+            return Check::Orphaned { recovery, parent };
         }
-        if p.generation() == head.position.generation() {
+        if p.seq() > head.position.seq() && p.generation() == head.position.generation() {
             return Check::Future;
         }
-        self.recovery_for(p.seq())
-            .map_or(Check::Generation, |(recovery, parent)| Check::Orphaned {
-                recovery,
-                parent,
-            })
+        Check::Generation
     }
 }
 
@@ -1280,6 +1514,39 @@ pub(crate) enum ViewState {
 pub(crate) struct Views {
     projection: std::sync::RwLock<Projection>,
     state: tokio::sync::watch::Sender<(ViewState, u64)>,
+    #[cfg(feature = "test-util")]
+    pub holds: Holds,
+}
+
+/// Points a test holds the feeder or a read at.
+#[cfg(feature = "test-util")]
+#[derive(Debug, Default)]
+pub(crate) struct Holds {
+    /// The follow step, after it has taken a page and before it publishes its state.
+    pub follow: std::sync::Mutex<Option<Hold>>,
+    /// A read, after it has waited for the head and before it reads the projection.
+    pub read: std::sync::Mutex<Option<Hold>>,
+}
+
+/// One hold: told when reached, waits to be released.
+#[cfg(feature = "test-util")]
+#[derive(Debug)]
+pub(crate) struct Hold {
+    pub held: tokio::sync::oneshot::Sender<()>,
+    pub release: tokio::sync::oneshot::Receiver<()>,
+}
+
+/// Waits at `slot` if a test set a hold there.
+#[cfg(feature = "test-util")]
+pub(crate) async fn pause(slot: &std::sync::Mutex<Option<Hold>>) {
+    let hold = slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if let Some(Hold { held, release }) = hold {
+        let _ = held.send(());
+        let _ = release.await;
+    }
 }
 
 impl Views {
@@ -1287,6 +1554,8 @@ impl Views {
         Self {
             projection: std::sync::RwLock::new(Projection::new(fee)),
             state: tokio::sync::watch::channel((ViewState::Building, 0)).0,
+            #[cfg(feature = "test-util")]
+            holds: Holds::default(),
         }
     }
 
@@ -1313,9 +1582,33 @@ impl Views {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for row in rows {
-            guard.apply(&row.record, &row.hash)?;
+            if let Err(b) = guard.apply(&row.record, &row.hash) {
+                guard.broken = Some(b.clone());
+                return Err(b);
+            }
         }
         Ok(guard.head().map_or(0, |h| h.position.seq()))
+    }
+
+    /// The head an answer reads at: the last one published whole, or why there is none.
+    pub(crate) fn serving(&self) -> Result<Position, ViewState> {
+        self.read(|v| match (&v.broken, v.served) {
+            (Some(b), _) => Err(ViewState::Broken(b.clone())),
+            (None, None) => Err(ViewState::Building),
+            (None, Some(p)) => Ok(p),
+        })
+    }
+
+    /// The break of a journal that ends after `head`, before the acknowledged head.
+    fn short(&self, head: u64) -> Break {
+        let generation = self.read(|v| {
+            v.head()
+                .map_or(Generation::new(0), |h| h.position.generation())
+        });
+        Break::record(
+            Position::new(generation, head.saturating_add(1)),
+            "the journal ends before the acknowledged head",
+        )
     }
 
     #[cfg(feature = "test-util")]
@@ -1333,6 +1626,20 @@ impl Views {
     }
 
     fn publish(&self, state: ViewState, head: u64) {
+        {
+            let mut guard = self
+                .projection
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match &state {
+                ViewState::Building => {
+                    guard.served = None;
+                    guard.broken = None;
+                }
+                ViewState::Ready => guard.served = guard.head.map(|h| h.position),
+                ViewState::Broken(b) => guard.broken = Some(b.clone()),
+            }
+        }
         self.state.send_replace((state, head));
     }
 }
@@ -1562,7 +1869,7 @@ async fn rebuild(
             Err(b) => return Ok(Err(b)),
         };
         if rows.is_empty() {
-            break;
+            return Ok(Err(checker.first(views.short(head)).await));
         }
         head = match views.apply_page(&rows) {
             Ok(h) => h,
@@ -1594,9 +1901,12 @@ async fn follow(
             Err(b) => return Ok(Err(b)),
         };
         if rows.is_empty() {
-            break;
+            return Ok(Err(views.short(head)));
         }
-        head = match views.apply_page(&rows) {
+        let applied = views.apply_page(&rows);
+        #[cfg(feature = "test-util")]
+        pause(&views.holds.follow).await;
+        head = match applied {
             Ok(h) => h,
             Err(b) => return Ok(Err(b)),
         };

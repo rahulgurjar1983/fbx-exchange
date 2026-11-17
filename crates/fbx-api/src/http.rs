@@ -1652,6 +1652,28 @@ impl App {
         start
     }
 
+    /// Holds the views' next follow step after it takes a page and before it publishes its
+    /// state; answers a receiver told when it is held and a sender that releases it.
+    #[cfg(feature = "test-util")]
+    #[must_use]
+    pub fn hold_next_follow_for_test(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        hold_at(&self.state.views.holds.follow)
+    }
+
+    /// Holds the next view read after it has waited for the head and before it reads the
+    /// projection; answers a receiver told when it is held and a sender that releases it.
+    #[cfg(feature = "test-util")]
+    #[must_use]
+    pub fn hold_next_read_for_test(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        hold_at(&self.state.views.holds.read)
+    }
+
+    /// The entries and records the views' reads examined since the last call.
+    #[cfg(feature = "test-util")]
+    pub fn views_visits_for_test(&self) -> u64 {
+        self.state.views.read(crate::views::Projection::take_visits)
+    }
+
     /// Replaces the service writer in a recovery test.
     ///
     /// # Errors
@@ -1904,6 +1926,19 @@ impl App {
     pub fn provision(&self, id: [u8; 16]) {
         self.state.provision(id);
     }
+}
+
+#[cfg(feature = "test-util")]
+fn hold_at(
+    slot: &Mutex<Option<crate::views::Hold>>,
+) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+    let (held, reached) = oneshot::channel();
+    let (release, released) = oneshot::channel();
+    *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(crate::views::Hold {
+        held,
+        release: released,
+    });
+    (reached, release)
 }
 
 fn spec1_fee() -> u64 {
@@ -6040,9 +6075,12 @@ impl AppState {
             Ok(Err(e)) => return Err(e),
             Err(_) => return Err(Fail::Refused(Refusal::RecordsUnavailable).into()),
         }
-        self.views
-            .read(|v| v.head().map(|h| h.position))
-            .ok_or_else(|| Fail::Refused(Refusal::RecordsUnavailable).into())
+        #[cfg(feature = "test-util")]
+        crate::views::pause(&self.views.holds.read).await;
+        self.views.serving().map_err(|state| {
+            views_unavailable(&state)
+                .unwrap_or_else(|| Fail::Refused(Refusal::RecordsUnavailable).into())
+        })
     }
 
     /// The service's schedule as of its last turn, with the clock read now.
