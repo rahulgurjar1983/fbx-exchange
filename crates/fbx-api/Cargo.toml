@@ -19,6 +19,7 @@ test-util = []
 [dependencies]
 fbx-budget = { path = "../fbx-budget" }
 aes-gcm = "0.11"
+base64 = "0.22"
 aws-config = { version = "1", default-features = false, features = ["rt-tokio", "default-https-client", "behavior-version-latest"] }
 aws-sdk-s3 = { version = "1.157.0", default-features = false, features = ["rt-tokio", "default-https-client", "http-1x", "behavior-version-latest"] }
 axum = "0.8"
@@ -47,7 +48,6 @@ governor = { version = "0.10", default-features = false, features = ["std"] }
 hex = "0.4"
 
 [dev-dependencies]
-base64 = "0.22"
 fbx-api = { path = ".", features = ["test-util"] }
 ed25519-dalek = "3"
 fbx-test-db = { path = "../fbx-test-db" }

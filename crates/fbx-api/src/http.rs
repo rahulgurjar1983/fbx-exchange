@@ -1030,6 +1030,29 @@ struct AppState {
     config: AppConfig,
     kratos: reqwest::Client,
     opening: Mutex<std::collections::HashSet<String>>,
+    views: Arc<crate::views::Views>,
+    feeder: Mutex<Option<(tokio::task::JoinHandle<()>, fbx_io::SegmentStore)>>,
+    reading: ClockRead,
+    live: watch::Receiver<crate::service::Live>,
+}
+
+/// The clock's reading, shared with the routes that answer from it alone.
+type ClockRead = Arc<dyn Fn() -> (fbx_journal::UtcMicros, crate::ClockHealth) + Send + Sync>;
+
+fn clock_reads<C: Clock + Send + Sync + 'static>(clock: &Arc<C>) -> (Mono, ClockRead) {
+    let ticks = Arc::clone(clock);
+    let reads = Arc::clone(clock);
+    (
+        Arc::new(move || ticks.monotonic()),
+        Arc::new(move || reads.reading()),
+    )
+}
+
+fn kratos_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("an HTTP client for Kratos")
 }
 
 struct Opening {
@@ -1308,6 +1331,15 @@ enum Command {
         writer: Box<Writer>,
         reply: oneshot::Sender<()>,
     },
+    #[cfg(feature = "test-util")]
+    HoldOutcomesForTest {
+        hold: bool,
+        reply: oneshot::Sender<()>,
+    },
+    #[cfg(feature = "test-util")]
+    ReleaseOutcomeForTest {
+        reply: oneshot::Sender<Result<bool, String>>,
+    },
     PendingDepositAnswers {
         reply: oneshot::Sender<usize>,
     },
@@ -1569,6 +1601,57 @@ impl App {
         receive.await.map_err(|e| e.to_string())
     }
 
+    /// Holds every later outcome after its seal, or stops holding them, in a view test.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the service task has stopped.
+    #[cfg(feature = "test-util")]
+    pub async fn hold_outcomes_for_test(&self, hold: bool) -> Result<(), String> {
+        let (reply, receive) = oneshot::channel();
+        self.state
+            .commands
+            .send(Command::HoldOutcomesForTest { hold, reply })
+            .await
+            .map_err(|e| e.to_string())?;
+        receive.await.map_err(|e| e.to_string())
+    }
+
+    /// Journals a held outcome in a view test; answers whether one was held.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the service task or the writer has stopped.
+    #[cfg(feature = "test-util")]
+    pub async fn release_outcome_for_test(&self) -> Result<bool, String> {
+        let (reply, receive) = oneshot::channel();
+        self.state
+            .commands
+            .send(Command::ReleaseOutcomeForTest { reply })
+            .await
+            .map_err(|e| e.to_string())?;
+        receive.await.map_err(|e| e.to_string())?
+    }
+
+    /// Starts the order views' scan again from the launch, held until the answer is sent or
+    /// dropped, so a test can see them while they build.
+    #[cfg(feature = "test-util")]
+    pub fn rebuild_views_for_test(&self) -> oneshot::Sender<()> {
+        let (start, held) = oneshot::channel();
+        let store = self
+            .state
+            .feeder
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|(_, store)| store.clone());
+        if let Some(store) = store {
+            self.state.views.restart_for_test();
+            self.state.feed_views_after(store, Some(held));
+        }
+        start
+    }
+
     /// Replaces the service writer in a recovery test.
     ///
     /// # Errors
@@ -1734,25 +1817,15 @@ impl App {
         check_rate_config(&config)?;
         let rails = writer.custody_rails();
         let current = writer.head().generation().get();
-        let first = generation_first(&journal, current).await?;
-        if first.as_deref() == Some("region_loss_recovery") {
-            keys.recover(current, &writer.keys())
-                .await
-                .map_err(|e| format!("the recovery's key sweep: {e}"))?;
-        }
-        let journal_keys = writer.keys();
-        let revocations = keys
-            .catch_up(&journal_keys)
-            .await
-            .map_err(|e| format!("key catch-up: {e}"))?;
+        let revocations = key_catch_up(&keys, &journal, &writer.keys(), current).await?;
         let generation = format!("{current:032x}");
         let (commands, rx) = mpsc::channel(1_024);
-        let ticks = Arc::clone(&clock);
-        let mono: Mono = Arc::new(move || ticks.monotonic());
+        let (mono, reading) = clock_reads(&clock);
         let seal_interval_ms =
             u64::try_from(service.seal_interval.as_millis()).expect("a seal interval in range");
         let custody_lease_ms =
             u64::try_from(service.custody_lease.as_millis()).map_err(|e| e.to_string())?;
+        let store = writer.store().clone();
         let mut service = Service::new(writer, clock, feed, service);
         service.configure(backup);
         for (id, account) in revocations {
@@ -1765,6 +1838,7 @@ impl App {
             watch::channel(service.writer().acknowledged().map(|c| c.position));
         let (gate_tx, gate) = watch::channel(gate_of(&service));
         let (markets_tx, markets) = watch::channel(service.writer().markets());
+        let (live_tx, live) = watch::channel(service.live());
         let (beat_tx, beat) = watch::channel((
             mono(),
             mono().saturating_add(service.writer().lease_remaining()),
@@ -1775,7 +1849,7 @@ impl App {
             rx,
             ack_tx,
             gate_tx,
-            (beat_tx, Arc::clone(&mono)),
+            (beat_tx, Arc::clone(&mono), live_tx),
             markets_tx,
             Arc::clone(&cause),
         ));
@@ -1808,13 +1882,15 @@ impl App {
                 withdrawal: withdrawal_limiter(&config),
                 rails,
                 config,
-                kratos: reqwest::Client::builder()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .build()
-                    .expect("an HTTP client for Kratos"),
+                kratos: kratos_client(),
                 opening: Mutex::new(std::collections::HashSet::new()),
+                views: Arc::new(crate::views::Views::new(spec1_fee())),
+                feeder: Mutex::new(None),
+                reading,
+                live,
             }),
         };
+        app.state.feed_views(store);
         app.resume_provisioning()
             .await
             .map_err(|e| format!("key provisioning: {e}"))?;
@@ -1830,7 +1906,63 @@ impl App {
     }
 }
 
+fn spec1_fee() -> u64 {
+    u64::try_from(EngineConfig::spec1().taker_fee).unwrap_or(u64::MAX)
+}
+
+/// Sweeps keys after a region-loss recovery and catches the key store up with the journal,
+/// answering the revocations still to journal.
+async fn key_catch_up(
+    keys: &Keys,
+    journal: &Client,
+    journal_keys: &[fbx_server::KeyView],
+    current: u128,
+) -> Result<Vec<([u8; 16], AccountId)>, String> {
+    let first = generation_first(journal, current).await?;
+    if first.as_deref() == Some("region_loss_recovery") {
+        keys.recover(current, journal_keys)
+            .await
+            .map_err(|e| format!("the recovery's key sweep: {e}"))?;
+    }
+    keys.catch_up(journal_keys)
+        .await
+        .map_err(|e| format!("key catch-up: {e}"))
+}
+
 impl AppState {
+    fn feed_views(self: &Arc<Self>, store: fbx_io::SegmentStore) {
+        self.feed_views_after(store, None);
+    }
+
+    fn feed_views_after(
+        self: &Arc<Self>,
+        store: fbx_io::SegmentStore,
+        start: Option<oneshot::Receiver<()>>,
+    ) {
+        let feeding = Arc::clone(self);
+        let kept = store.clone();
+        let handle = tokio::spawn(async move {
+            if let Some(start) = start {
+                let _ = start.await;
+            }
+            crate::views::feed(
+                Arc::clone(&feeding.views),
+                &feeding.journal,
+                feeding.acknowledged.clone(),
+                store,
+            )
+            .await;
+        });
+        if let Some((old, _)) = self
+            .feeder
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace((handle, kept))
+        {
+            old.abort();
+        }
+    }
+
     fn service_handle(self: &Arc<Self>) -> ServiceHandle {
         ServiceHandle {
             state: Arc::clone(self),
@@ -2053,11 +2185,16 @@ impl App {
                 axum::routing::delete(cancel_withdrawal),
             )
             .route("/v1/orders/open", get(open_orders))
-            .route("/v1/orders", post(place).delete(cancel_all))
+            .route(
+                "/v1/orders",
+                post(place).delete(cancel_all).get(orders_list),
+            )
             .route(
                 "/v1/orders/{id}",
-                axum::routing::patch(modify).delete(cancel),
+                axum::routing::patch(modify).delete(cancel).get(order_one),
             )
+            .route("/v1/fills", get(fills_list))
+            .route("/v1/time", get(time_now))
             .route("/v1/history", get(history));
         let routes = if self.state.config.faucet {
             routes.route("/v1/faucet", post(faucet))
@@ -2167,7 +2304,11 @@ async fn run<C: Clock + 'static, F: Feed>(
     mut rx: mpsc::Receiver<Command>,
     acked: watch::Sender<Option<Position>>,
     gate: watch::Sender<Gate>,
-    (beat, mono): (watch::Sender<(Duration, Duration)>, Mono),
+    (beat, mono, live): (
+        watch::Sender<(Duration, Duration)>,
+        Mono,
+        watch::Sender<crate::service::Live>,
+    ),
     markets: watch::Sender<Markets>,
     cause: Arc<Mutex<Option<String>>>,
 ) {
@@ -2184,6 +2325,8 @@ async fn run<C: Clock + 'static, F: Feed>(
                     _ if stopped => command.reply(Err(Fail::Stopped)),
                     #[cfg(feature = "test-util")]
                     Command::PauseRepliesForTest { paused, reply } => { replies_paused = paused; let _ = reply.send(()); }
+                    #[cfg(feature = "test-util")]
+                    command @ (Command::HoldOutcomesForTest { .. } | Command::ReleaseOutcomeForTest { .. }) => outcomes_for_test(&mut service, command).await,
                     #[cfg(feature = "test-util")]
                     Command::ReplaceWriterForTest { writer, reply } => { service.replace_writer_for_test(*writer); let _ = reply.send(()); }
                     #[cfg(feature = "test-util")]
@@ -2207,9 +2350,7 @@ async fn run<C: Clock + 'static, F: Feed>(
                     Command::CustodyCursorAnswer { holder, token, rail, feed, position, reply } => { let _ = reply.send(custody_cursor_answer(&mut service, holder, token, &rail, feed, position).await); }
                     Command::CustodyCutAnswer { holder, token, asset, reply } => { let _ = reply.send(custody_cut_answer(&mut service, holder, token, asset).await); }
                     Command::CustodyReconcileAnswer { holder, token, asset, cut, reading, reply } => { let _ = reply.send(custody_reconcile_answer(&mut service, holder, token, asset, cut, reading).await); }
-                    Command::Watch { rail, reply } => { let _ = reply.send(watch(&service, &rail)); }
-                    Command::Withdrawals { rail, reply } => { let _ = reply.send(withdrawals(&service, &rail)); }
-                    Command::Cursors { rail, reply } => { let _ = reply.send(cursors(&service, &rail)); }
+                    command @ (Command::Watch { .. } | Command::Withdrawals { .. } | Command::Cursors { .. }) => service_read(&service, command),
                     Command::CustodyPendingAnswer { holder, token, rail, deposits, attempts, reply } => { let _ = reply.send(custody_pending_answer(&mut service, holder, token, &rail, deposits, attempts).await); }
                     Command::OperatorHouseAddressAnswer { rail, address, reply } => { let _ = reply.send(operator_house_address(&mut service, &rail, address).await); }
                     Command::OperatorSuspenseCreditAnswer { identity, occurrence, account, operator, evidence, reply } => { let _ = reply.send(operator_suspense_credit(&mut service, identity, occurrence, account, operator, evidence).await); }
@@ -2247,7 +2388,7 @@ async fn run<C: Clock + 'static, F: Feed>(
                 }
             }
         }
-        publish_service(&service, &mono, &beat, &markets);
+        publish_service(&service, &mono, &beat, (&markets, &live));
         stopped = stopped || service.writer().is_stopped();
         if stopped {
             fail_and_gate(&mut pending, &gate, true);
@@ -2688,6 +2829,43 @@ async fn custody_reconcile_answer<C: Clock + 'static, F: Feed>(
     ))
 }
 
+fn service_read<C: Clock + 'static, F: Feed>(service: &Service<C, F>, command: Command) {
+    match command {
+        Command::Watch { rail, reply } => {
+            let _ = reply.send(watch(service, &rail));
+        }
+        Command::Withdrawals { rail, reply } => {
+            let _ = reply.send(withdrawals(service, &rail));
+        }
+        Command::Cursors { rail, reply } => {
+            let _ = reply.send(cursors(service, &rail));
+        }
+        other => other.reply(Err(Fail::Stopped)),
+    }
+}
+
+#[cfg(feature = "test-util")]
+async fn outcomes_for_test<C: Clock + 'static, F: Feed>(
+    service: &mut Service<C, F>,
+    command: Command,
+) {
+    match command {
+        Command::HoldOutcomesForTest { hold, reply } => {
+            service.hold_outcomes_for_test(hold);
+            let _ = reply.send(());
+        }
+        Command::ReleaseOutcomeForTest { reply } => {
+            let _ = reply.send(
+                service
+                    .release_outcome_for_test()
+                    .await
+                    .map_err(|e| e.to_string()),
+            );
+        }
+        other => other.reply(Err(Fail::Stopped)),
+    }
+}
+
 fn watch<C: Clock + 'static, F: Feed>(
     service: &Service<C, F>,
     rail: &str,
@@ -2975,8 +3153,12 @@ fn publish_service<C: Clock + 'static, F: Feed>(
     service: &Service<C, F>,
     mono: &Mono,
     beat: &watch::Sender<(Duration, Duration)>,
-    markets: &watch::Sender<Markets>,
+    (markets, live): (
+        &watch::Sender<Markets>,
+        &watch::Sender<crate::service::Live>,
+    ),
 ) {
+    live.send_replace(service.live());
     let now = mono();
     beat.send_replace((now, now.saturating_add(service.writer().lease_remaining())));
     let latest = service.writer().markets();
@@ -3071,6 +3253,16 @@ impl Command {
             #[cfg(feature = "test-util")]
             Self::PauseRepliesForTest { reply, .. } | Self::ReplaceWriterForTest { reply, .. } => {
                 drop(reply);
+                return;
+            }
+            #[cfg(feature = "test-util")]
+            Self::HoldOutcomesForTest { reply, .. } => {
+                drop(reply);
+                return;
+            }
+            #[cfg(feature = "test-util")]
+            Self::ReleaseOutcomeForTest { reply } => {
+                let _ = reply.send(Err("the writer has stopped".to_owned()));
                 return;
             }
             Self::PendingDepositAnswers { reply } => {
@@ -3419,7 +3611,7 @@ struct ApiError {
     status: StatusCode,
     code: &'static str,
     message: String,
-    extra: Option<(&'static str, Value)>,
+    extra: Vec<(&'static str, Value)>,
 }
 
 impl ApiError {
@@ -3428,12 +3620,12 @@ impl ApiError {
             status,
             code,
             message: message.into(),
-            extra: None,
+            extra: Vec::new(),
         }
     }
 
     fn with(mut self, name: &'static str, value: Value) -> Self {
-        self.extra = Some((name, value));
+        self.extra.push((name, value));
         self
     }
 
@@ -3570,8 +3762,10 @@ impl AppState {
             "watermark": position_json(self.acknowledged(), &self.generation),
             "generation": self.generation,
         });
-        if let (Some((name, value)), Value::Object(map)) = (extra, &mut body) {
-            map.insert(name.into(), value);
+        if let Value::Object(map) = &mut body {
+            for (name, value) in extra {
+                map.insert(name.into(), value);
+            }
         }
         (status, Json(body)).into_response()
     }
@@ -4225,6 +4419,7 @@ async fn markets(State(st): Shared) -> Response {
         Err(e) => return st.error(e),
     };
     let mut body = markets_json(&latest);
+    let (seal, views) = seal_and_views(&st, watermark).await;
     let listing = fbx_journal::format_1_listing();
     if let Value::Object(map) = &mut body {
         map.extend([
@@ -4237,6 +4432,8 @@ async fn markets(State(st): Shared) -> Response {
                     "max_lots": listing["max_lots"],
                 }),
             ),
+            ("seal".to_owned(), seal),
+            ("views".to_owned(), views),
             ("market".to_owned(), json!("BTC/USDT")),
             ("tick".to_owned(), json!("0.01")),
             ("lot".to_owned(), json!("0.0001")),
@@ -5780,6 +5977,477 @@ async fn history_page(
         "watermark": watermark,
         "generation": st.generation,
     }))
+}
+
+fn views_unavailable(state: &crate::views::ViewState) -> Option<ApiError> {
+    match state {
+        crate::views::ViewState::Ready => None,
+        crate::views::ViewState::Building => Some(
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "records",
+                "the order views are still being built",
+            )
+            .with("state", json!("building")),
+        ),
+        crate::views::ViewState::Broken(b) => Some(
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "records",
+                "the order views stopped at a broken record",
+            )
+            .with("state", json!("broken"))
+            .with("at", json!(crate::views::position_token(b.at)))
+            .with("segment", json!(b.segment)),
+        ),
+    }
+}
+
+fn views_json(state: &crate::views::ViewState) -> Value {
+    match state {
+        crate::views::ViewState::Ready => json!({"state": "ready"}),
+        crate::views::ViewState::Building => json!({"state": "building"}),
+        crate::views::ViewState::Broken(b) => json!({
+            "state": "broken",
+            "at": crate::views::position_token(b.at),
+            "segment": b.segment,
+        }),
+    }
+}
+
+impl AppState {
+    /// The projection's head once it has taken every record acknowledged when the request
+    /// arrived, so an answer shows the caller's own acknowledged writes (spec 1r section 2).
+    async fn view_head(&self) -> Result<Position, ApiError> {
+        let target = self.acknowledged().map_or(0, Position::seq);
+        let mut state = self.views.subscribe();
+        let wait = async {
+            loop {
+                let (current, head) = state.borrow_and_update().clone();
+                if let Some(e) = views_unavailable(&current) {
+                    return Err(e);
+                }
+                if head >= target {
+                    return Ok(());
+                }
+                if state.changed().await.is_err() {
+                    return Err(ApiError::stopped());
+                }
+            }
+        };
+        match tokio::time::timeout(ANSWER_WAIT, wait).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(e),
+            Err(_) => return Err(Fail::Refused(Refusal::RecordsUnavailable).into()),
+        }
+        self.views
+            .read(|v| v.head().map(|h| h.position))
+            .ok_or_else(|| Fail::Refused(Refusal::RecordsUnavailable).into())
+    }
+
+    /// The service's schedule as of its last turn, with the clock read now.
+    fn live(&self) -> crate::service::Live {
+        let (now, health) = (self.reading)();
+        let last = *self.live.borrow();
+        crate::service::Live {
+            now,
+            health,
+            fault: health.is_fault(),
+            ..last
+        }
+    }
+}
+
+fn view_answer(mut v: Value, watermark: Position, generation: &str) -> Response {
+    if let Value::Object(map) = &mut v {
+        map.insert(
+            "watermark".to_owned(),
+            crate::views::position_json(watermark),
+        );
+        map.insert("generation".to_owned(), json!(generation));
+    }
+    (StatusCode::OK, Json(v)).into_response()
+}
+
+async fn order_one(
+    State(st): Shared,
+    ConnectInfo(peer): Peer,
+    id: Result<Path<String>, PathRejection>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let account = match st
+        .auth(&method, &uri, &headers, &body, peer, Scope::Read)
+        .await
+    {
+        Ok(a) => a,
+        Err(e) => return st.error(e),
+    };
+    let Ok(Path(id)) = id else {
+        return st.error(SignError::Target.into());
+    };
+    let id = match order_id(&id) {
+        Ok(order) => u64::try_from(order.get()).unwrap_or(u64::MAX),
+        Err(e) => return st.error(e),
+    };
+    if let Err(e) = st.gate() {
+        return st.error(e);
+    }
+    let head = match st.view_head().await {
+        Ok(h) => h,
+        Err(e) => return st.error(e),
+    };
+    let seals_at = st.live().next_seal;
+    let view = st.views.read(|v| {
+        v.owns(account, id, head.seq())
+            .then(|| v.order_json(id, head.seq(), true, seals_at))
+            .flatten()
+    });
+    match view {
+        Some(v) => view_answer(v, head, &st.generation),
+        None => st.error(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "no such order",
+        )),
+    }
+}
+
+struct Traversal {
+    as_of: Position,
+    after: Option<u64>,
+    digest: [u8; 32],
+}
+
+fn cursor_problem(problem: &str, field: &str) -> ApiError {
+    ApiError::new(
+        StatusCode::BAD_REQUEST,
+        "range",
+        format!("the {field} is not usable: {problem}"),
+    )
+    .with("problem", json!(problem))
+    .with("field", json!(field))
+}
+
+fn check_position(
+    projection: &crate::views::Projection,
+    p: Position,
+    which: &'static str,
+    field: &str,
+) -> Result<(), ApiError> {
+    match projection.check(p) {
+        crate::views::Check::On => Ok(()),
+        crate::views::Check::Future => Err(cursor_problem("future", field)),
+        crate::views::Check::Generation => Err(cursor_problem("generation", field)),
+        crate::views::Check::Orphaned { recovery, parent } => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "off_chain",
+            "that position is not on the active chain",
+        )
+        .with("orphaned", json!(which))
+        .with("recovery", crate::views::position_json(recovery))
+        .with("parent", crate::views::position_json(parent))),
+    }
+}
+
+impl AppState {
+    /// The traversal a list request names: a cursor checked in full, a checkpoint to start
+    /// after, or a first page at the head (spec 1r section 3).
+    async fn traversal(
+        &self,
+        q: &HashMap<String, String>,
+        digest: [u8; 32],
+    ) -> Result<Traversal, ApiError> {
+        if q.contains_key("cursor") && q.contains_key("after") {
+            return Err(bad_body("cursor and after cannot both be given"));
+        }
+        if let Some(raw) = q.get("cursor") {
+            let (as_of, after, carried) = crate::views::read_cursor_token(raw)
+                .ok_or_else(|| cursor_problem("malformed", "cursor"))?;
+            if carried != digest {
+                return Err(cursor_problem("filters", "cursor"));
+            }
+            if after.seq() > as_of.seq() {
+                return Err(cursor_problem("order", "cursor"));
+            }
+            self.view_head().await?;
+            self.views.read(|v| {
+                check_position(v, as_of, "as_of", "cursor")?;
+                check_position(v, after, "after", "cursor")
+            })?;
+            return Ok(Traversal {
+                as_of,
+                after: Some(after.seq()),
+                digest,
+            });
+        }
+        let head = self.view_head().await?;
+        let after = match q.get("after") {
+            Some(raw) => {
+                let p = crate::views::read_position_token(raw)
+                    .ok_or_else(|| cursor_problem("malformed", "after"))?;
+                self.views
+                    .read(|v| check_position(v, p, "after", "after"))?;
+                Some(p.seq())
+            }
+            None => None,
+        };
+        Ok(Traversal {
+            as_of: head,
+            after,
+            digest,
+        })
+    }
+}
+
+fn list_fields(q: &HashMap<String, String>, allowed: &[&str]) -> Result<(), ApiError> {
+    match q.keys().find(|k| !allowed.contains(&k.as_str())) {
+        Some(k) => Err(bad_body(&format!("{k} is not a field of this list"))),
+        None => Ok(()),
+    }
+}
+
+fn list_limit(q: &HashMap<String, String>) -> Result<(usize, Option<String>), ApiError> {
+    match query_number(q, "limit")? {
+        None => Ok((500, None)),
+        Some(n) if (1..=1_000).contains(&n) => {
+            Ok((usize::try_from(n).unwrap_or(1_000), Some(n.to_string())))
+        }
+        Some(_) => Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "range",
+            "limit is from 1 to 1,000",
+        )),
+    }
+}
+
+fn next_cursor(projection: &crate::views::Projection, t: &Traversal, last: Option<u64>) -> Value {
+    last.and_then(|seq| {
+        projection
+            .generation_at(seq)
+            .map(|g| crate::views::cursor_token(t.as_of, Position::new(g, seq), t.digest))
+    })
+    .map_or(Value::Null, Value::String)
+}
+
+async fn orders_list(
+    State(st): Shared,
+    ConnectInfo(peer): Peer,
+    query: Result<Query<HashMap<String, String>>, QueryRejection>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let account = match st
+        .auth(&method, &uri, &headers, &body, peer, Scope::Read)
+        .await
+    {
+        Ok(a) => a,
+        Err(e) => return st.error(e),
+    };
+    let Ok(Query(q)) = query else {
+        return st.error(SignError::Target.into());
+    };
+    match orders_page(&st, account, &q).await {
+        Ok(r) => r,
+        Err(e) => st.error(e),
+    }
+}
+
+async fn orders_page(
+    st: &AppState,
+    account: AccountId,
+    q: &HashMap<String, String>,
+) -> Result<Response, ApiError> {
+    list_fields(
+        q,
+        &[
+            "status",
+            "client_id",
+            "start",
+            "end",
+            "limit",
+            "cursor",
+            "after",
+        ],
+    )?;
+    let status = match q.get("status").map(String::as_str) {
+        None | Some("all") => crate::views::StatusFilter::All,
+        Some("open") => crate::views::StatusFilter::Open,
+        Some("closed") => crate::views::StatusFilter::Closed,
+        Some(_) => {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "range",
+                "status is open, closed or all",
+            ));
+        }
+    };
+    let client_id = query_number(q, "client_id")?;
+    let start = query_number(q, "start")?;
+    let end = query_number(q, "end")?;
+    let (limit, limit_text) = list_limit(q)?;
+    let digest = crate::views::filters_digest(&[
+        ("status", q.get("status").cloned()),
+        ("client_id", client_id.map(|n| n.to_string())),
+        ("start", start.map(|n| n.to_string())),
+        ("end", end.map(|n| n.to_string())),
+        ("limit", limit_text),
+    ]);
+    st.gate()?;
+    let t = st.traversal(q, digest).await?;
+    let seals_at = st.live().next_seal;
+    let query = crate::views::OrderQuery {
+        status,
+        client_id,
+        start,
+        end,
+        limit,
+        after: t.after,
+    };
+    let (orders, next) = st.views.read(|v| {
+        let (orders, last) = v.orders_page(account, t.as_of.seq(), &query, seals_at);
+        (orders, next_cursor(v, &t, last))
+    });
+    Ok(view_answer(
+        json!({"orders": orders, "next": next}),
+        t.as_of,
+        &st.generation,
+    ))
+}
+
+async fn fills_list(
+    State(st): Shared,
+    ConnectInfo(peer): Peer,
+    query: Result<Query<HashMap<String, String>>, QueryRejection>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let account = match st
+        .auth(&method, &uri, &headers, &body, peer, Scope::Read)
+        .await
+    {
+        Ok(a) => a,
+        Err(e) => return st.error(e),
+    };
+    let Ok(Query(q)) = query else {
+        return st.error(SignError::Target.into());
+    };
+    match fills_page(&st, account, &q).await {
+        Ok(r) => r,
+        Err(e) => st.error(e),
+    }
+}
+
+async fn fills_page(
+    st: &AppState,
+    account: AccountId,
+    q: &HashMap<String, String>,
+) -> Result<Response, ApiError> {
+    list_fields(q, &["order", "start", "end", "limit", "cursor", "after"])?;
+    let order = query_number(q, "order")?;
+    let start = query_number(q, "start")?;
+    let end = query_number(q, "end")?;
+    let (limit, limit_text) = list_limit(q)?;
+    let digest = crate::views::filters_digest(&[
+        ("order", order.map(|n| n.to_string())),
+        ("start", start.map(|n| n.to_string())),
+        ("end", end.map(|n| n.to_string())),
+        ("limit", limit_text),
+    ]);
+    st.gate()?;
+    let t = st.traversal(q, digest).await?;
+    if let Some(id) = order
+        && !st.views.read(|v| v.owns(account, id, t.as_of.seq()))
+    {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "no such order",
+        ));
+    }
+    let query = crate::views::FillQuery {
+        order,
+        start,
+        end,
+        limit,
+        after: t.after,
+    };
+    let (fills, next) = st.views.read(|v| {
+        let (fills, last) = v.fills_page(account, t.as_of.seq(), &query);
+        (fills, next_cursor(v, &t, last))
+    });
+    Ok(view_answer(
+        json!({"fills": fills, "next": next}),
+        t.as_of,
+        &st.generation,
+    ))
+}
+
+async fn time_now(State(st): Shared) -> Response {
+    let live = st.live();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "time": crate::views::time_text(live.now),
+            "clock": {"synced": live.health.synced, "error_ns": live.health.error_ns},
+            "watermark": position_json(st.acknowledged(), &st.generation),
+            "generation": st.generation,
+        })),
+    )
+        .into_response()
+}
+
+/// The `seal` and `views` fields of `GET /v1/markets` (spec 1r section 3), as of `watermark`.
+async fn seal_and_views(st: &AppState, watermark: Option<Position>) -> (Value, Value) {
+    let live = Some(st.live());
+    let mut state = st.views.state();
+    let mut records = Value::Null;
+    if state == crate::views::ViewState::Ready {
+        match st.view_head().await {
+            Ok(_) => {
+                let p = watermark.map_or(0, Position::seq);
+                records = st.views.read(|v| v.seal_records(p));
+            }
+            Err(_) => state = st.views.state(),
+        }
+    }
+    let ready = state == crate::views::ViewState::Ready;
+    let awaiting = if ready {
+        records["awaiting"].clone()
+    } else {
+        Value::Null
+    };
+    let (shown, reason) = match live {
+        Some(l) if l.fault => ("paused", Some("clock")),
+        Some(l) if l.resuming => ("paused", Some("resuming")),
+        _ if !ready => ("unknown", None),
+        _ if !awaiting.is_null() => ("awaiting_outcome", None),
+        _ => ("scheduled", None),
+    };
+    let field = |name: &str| {
+        if ready {
+            records[name].clone()
+        } else {
+            Value::Null
+        }
+    };
+    let seal = json!({
+        "state": shown,
+        "reason": reason,
+        "batch": if shown == "awaiting_outcome" { awaiting.clone() } else { Value::Null },
+        "next_at": live.and_then(|l| l.next_seal).map(crate::views::time_text),
+        "after_outcome_of": awaiting,
+        "last_seal": field("last_seal"),
+        "last_outcome": field("last_outcome"),
+        "skipped": field("skipped"),
+    });
+    (seal, views_json(&state))
 }
 
 #[cfg(test)]
