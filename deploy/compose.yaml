@@ -88,7 +88,9 @@ services:
       - |
         set -e
         export PGPASSWORD="$$POSTGRES_PASSWORD"
-        psql -q -v ON_ERROR_STOP=1 -h postgres -U postgres -d postgres <<SQL
+        bound="$${FBX_PSQL_BOUND_S:-60}"
+        started="$$(date +%s)"
+        if timeout "$$bound" psql -q -v ON_ERROR_STOP=1 -h postgres -U postgres -d postgres <<SQL
         \getenv keys_password FBX_KEYS_PASSWORD
         BEGIN;
         DO \$$\$$ BEGIN
@@ -108,6 +110,13 @@ services:
         REVOKE CONNECT, TEMPORARY ON DATABASE identity FROM PUBLIC;
         GRANT CONNECT ON DATABASE identity TO fbx_keys;
         SQL
+        then rc=0; else rc=$$?; fi
+        if [ "$$rc" = 124 ]; then
+          echo "databases: psql did not answer within $$bound s" >&2
+          exit 1
+        fi
+        echo "databases: psql took $$(( $$(date +%s) - started )) s" >&2
+        exit "$$rc"
 
   install:
     image: fbx-exchange:${FBX_TAG:-local}
