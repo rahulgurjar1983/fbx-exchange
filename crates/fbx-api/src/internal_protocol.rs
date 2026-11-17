@@ -657,6 +657,23 @@ impl<'de> Deserialize<'de> for AssetName {
     }
 }
 
+/// A cause the custody service pauses a rail for: one of a `rail_paused` record's causes that
+/// carries no operator signature (spec 1o section 3, `rail_pause`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PauseCause(pub String);
+
+impl<'de> Deserialize<'de> for PauseCause {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        if !["node", "provider", "uncertain_send", "usdt_check"].contains(&text.as_str()) {
+            return Err(de::Error::custom(
+                "not a cause the custody service pauses for",
+            ));
+        }
+        Ok(Self(text))
+    }
+}
+
 /// An operator's public key, as 64 lower-case hexadecimal digits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OperatorText(pub OperatorKey);
@@ -856,6 +873,14 @@ pub struct Lease {
 pub struct RailQuery {
     /// The requested rail.
     pub rail: Rail,
+}
+
+/// A read naming one asset.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssetQuery {
+    /// The requested asset.
+    pub asset: AssetName,
 }
 
 /// A verifier's segment-definition page request (spec 1n section 3).
@@ -1143,6 +1168,34 @@ pub struct Cursor {
     pub feed: FeedName,
     /// The newest block the feed saw.
     pub position: BlockText,
+}
+
+/// A fenced pause of a rail for a cause (spec 1o section 3, `rail_pause`).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RailPause {
+    /// The lease holder.
+    pub holder: Holder,
+    /// The persisted fencing token.
+    pub token: i64,
+    /// The rail to pause.
+    pub rail: Rail,
+    /// Why.
+    pub cause: PauseCause,
+}
+
+/// A fenced change of a rail's funding stop (spec 1o section 3, `funding_stop`).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FundingStop {
+    /// The lease holder.
+    pub holder: Holder,
+    /// The persisted fencing token.
+    pub token: i64,
+    /// The rail.
+    pub rail: Rail,
+    /// Whether the stop is on.
+    pub on: bool,
 }
 
 /// A fenced custody cut.
@@ -1475,6 +1528,70 @@ pub fn cut_answer(cut: &fbx_server::Cut) -> Value {
             "seq": cut.at.seq(),
         },
         "owed": cut.owed.to_string(),
+    })
+}
+
+fn position_json(position: Position) -> Value {
+    serde_json::json!({
+        "generation": format!("{:032x}", position.generation().get()),
+        "seq": position.seq(),
+    })
+}
+
+/// A journal read's answer: the hash of the record at `seq` 1, whether the journal is mainnet,
+/// and the rails of the terms in force (spec 1o section 3, `journal`).
+#[must_use]
+pub fn journal_answer(
+    launch: fbx_journal::RecordHash,
+    mainnet: bool,
+    rails: &[fbx_journal::Rail],
+) -> Value {
+    serde_json::json!({
+        "launch": launch.to_string(),
+        "mainnet": mainnet,
+        "rails": rails.iter().map(|rail| {
+            serde_json::json!({
+                "minimum": rail.minimum.to_string(),
+                "rail": rail.id,
+                "token": rail.token,
+            })
+        }).collect::<Vec<Value>>(),
+    })
+}
+
+/// A reference price read's answer (spec 1o section 3, `reference_price`).
+///
+/// The custody price in US dollars for one whole BTC, its ticks of 0.01 USDT written with two
+/// decimal places, and its age in milliseconds rounded up to the next whole one.
+#[must_use]
+pub fn reference_price_answer(price: fbx_core::Price, age: std::time::Duration) -> Value {
+    let ticks = price.ticks();
+    let whole = ticks.checked_div(100).unwrap_or(0);
+    let cents = ticks.checked_rem(100).unwrap_or(0);
+    let part = u128::from(age.subsec_nanos().checked_rem(1_000_000).unwrap_or(0) != 0);
+    let age_ms = age
+        .as_millis()
+        .checked_add(part)
+        .and_then(|ms| u64::try_from(ms).ok())
+        .unwrap_or(u64::MAX);
+    serde_json::json!({"price": format!("{whole}.{cents:02}"), "age_ms": age_ms})
+}
+
+/// A rail state read's answer (spec 1o section 3, `rail_state`).
+#[must_use]
+pub fn rail_state_answer(state: &fbx_server::RailState) -> Value {
+    serde_json::json!({
+        "paused": state.paused.iter().map(|(cause, at)| {
+            serde_json::json!({"cause": cause, "position": position_json(*at)})
+        }).collect::<Vec<Value>>(),
+        "closing": state.closing,
+        "funding_stop": state.funding_stop,
+        "house": state.house.as_ref().map_or(Value::Null, |(address, at)| {
+            serde_json::json!({"address": address, "position": position_json(*at)})
+        }),
+        "wallets": state.wallets.iter().map(|(address, wallet)| {
+            serde_json::json!({"address": address, "state": wallet})
+        }).collect::<Vec<Value>>(),
     })
 }
 

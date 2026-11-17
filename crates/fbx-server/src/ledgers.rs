@@ -84,6 +84,7 @@ struct KeyState {
     enrolled: BTreeMap<AccountId, String>,
     wallets: BTreeMap<(String, String), InventoryWallet>,
     flags: BTreeMap<String, BTreeSet<RailFlag>>,
+    pauses: BTreeMap<String, Vec<(String, Position)>>,
     last_record_time: Option<UtcMicros>,
     highest_fence: u64,
     broadcast_positions: BTreeMap<(u64, u64), (BroadcastResult, Position)>,
@@ -355,6 +356,22 @@ pub enum WithdrawalState {
     Completed,
     /// Every attempt dead, the hold returned.
     Failed,
+}
+
+/// A rail's state for the custody service (spec 1o section 3, `rail_state`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RailState {
+    /// Every cause of the rail's current pause, in journal order, with the record that set it:
+    /// a `rail_paused` record's cause, `reconciliation` or `region_loss`. Empty when not paused.
+    pub paused: Vec<(String, Position)>,
+    /// Whether the rail is closing.
+    pub closing: bool,
+    /// Whether the rail is in funding stop.
+    pub funding_stop: bool,
+    /// The rail's first journaled house address and its record, if it has one.
+    pub house: Option<(String, Position)>,
+    /// The rail's owner inventory by address, each with its state's name.
+    pub wallets: Vec<(String, &'static str)>,
 }
 
 /// What the custody service watches on a rail (record format 2, section 5, `watch`).
@@ -1171,6 +1188,65 @@ impl Ledgers {
         }
     }
 
+    fn pause_cause(&mut self, rail: &str, cause: &str, at: Position) {
+        self.key_state
+            .pauses
+            .entry(rail.to_owned())
+            .or_default()
+            .push((cause.to_owned(), at));
+    }
+
+    /// Notes a `region_loss_recovery` at `at` as a cause of every mainnet rail's pause, which
+    /// [`Self::inventory_recovery`] sets.
+    pub(crate) fn region_loss_paused(&mut self, at: Position) {
+        if self.is_mainnet() {
+            let rails: Vec<String> = self
+                .terms
+                .rails()
+                .iter()
+                .map(|rail| rail.id.clone())
+                .collect();
+            for rail in rails {
+                self.pause_cause(&rail, "region_loss", at);
+            }
+        }
+    }
+
+    /// The record of `cause` while it is live in the rail's current pause.
+    pub(crate) fn live_pause(&self, rail: &str, cause: &str) -> Option<Position> {
+        self.key_state
+            .pauses
+            .get(rail)?
+            .iter()
+            .find(|(live, _)| live == cause)
+            .map(|(_, at)| *at)
+    }
+
+    /// The rail's flags, the causes of its pause, its first house address and its owner
+    /// inventory (spec 1o section 3, `rail_state`).
+    pub(crate) fn rail_state(&self, rail: &str) -> RailState {
+        let house = self
+            .houses
+            .iter()
+            .filter(|((r, _), _)| r == rail)
+            .min_by_key(|(_, at)| at.seq())
+            .map(|((_, address), at)| (address.clone(), *at));
+        let wallets = self
+            .key_state
+            .wallets
+            .iter()
+            .filter(|((r, _), _)| r == rail)
+            .map(|((_, address), w)| (address.clone(), state4::wallet_text(w.state)))
+            .collect();
+        RailState {
+            paused: self.key_state.pauses.get(rail).cloned().unwrap_or_default(),
+            closing: self.flagged(rail, RailFlag::Closing),
+            funding_stop: self.flagged(rail, RailFlag::FundingStop),
+            house,
+            wallets,
+        }
+    }
+
     pub(crate) fn recover_inventory(&mut self, generation: Generation) -> Result<(), WriterError> {
         if self.is_mainnet() {
             let cut = self
@@ -1550,11 +1626,15 @@ impl Ledgers {
             PilotEvent::HouseAddress { base, .. } => {
                 self.add_mainnet_house_address(base.as_ref(), at)
             }
-            PilotEvent::Kind(PilotKind::RailPaused { rail, .. }) => {
-                self.rail_flag_transition(rail, RailFlag::Paused, true)
+            PilotEvent::Kind(PilotKind::RailPaused { rail, cause, .. }) => {
+                self.rail_flag_transition(rail, RailFlag::Paused, true)?;
+                self.pause_cause(rail, cause, at);
+                Ok(())
             }
             PilotEvent::Kind(PilotKind::RailResumed { rail, .. }) => {
-                self.rail_flag_transition(rail, RailFlag::Paused, false)
+                self.rail_flag_transition(rail, RailFlag::Paused, false)?;
+                self.key_state.pauses.remove(rail);
+                Ok(())
             }
             PilotEvent::Kind(PilotKind::RailClosing { rail, .. }) => {
                 self.rail_flag_transition(rail, RailFlag::Closing, true)
@@ -4285,6 +4365,7 @@ impl Ledgers {
                 .collect();
             for rail in rails {
                 self.set_flag(&rail, RailFlag::Paused, true);
+                self.pause_cause(&rail, "reconciliation", at);
             }
         }
     }

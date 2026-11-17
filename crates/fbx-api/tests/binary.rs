@@ -1868,7 +1868,37 @@ async fn generation(addr: SocketAddr) -> String {
         .to_owned()
 }
 
+const RESUMING_TRIES: u64 = 100;
+
+/// Signs `request` as the key's `n`th request and sends it. A 503 `resuming` answer means the
+/// write was not taken (spec 1 part 2, Errors), and spec 1h tells the client to try again. The
+/// try may still have left traces: admission used up its nonce, and a faucet claim may have
+/// opened its account before the credit was refused. Opening an open account records nothing,
+/// so trying again is safe. The request is signed again with the next nonce, up to
+/// `RESUMING_TRIES` times, and the test fails naming the request if the exchange still answers
+/// `resuming`. Any other answer is returned at once. Request `n` signs nonces from
+/// `n * RESUMING_TRIES`, so every try of a later request carries a larger nonce than every try
+/// of an earlier one.
 async fn signed(
+    addr: SocketAddr,
+    key: &MadeKey,
+    n: u64,
+    request: (&str, &str, &str),
+) -> (u16, serde_json::Value) {
+    let first = n.checked_mul(RESUMING_TRIES).expect("a nonce in range");
+    let last = first.checked_add(RESUMING_TRIES).expect("a nonce in range");
+    for nonce in first..last {
+        let answer = signed_once(addr, key, nonce, request).await;
+        if (answer.0, answer.1["code"].as_str()) != (503, Some("resuming")) {
+            return answer;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let (method, target, _) = request;
+    panic!("{method} {target} still answered 503 resuming after {RESUMING_TRIES} tries");
+}
+
+async fn signed_once(
     addr: SocketAddr,
     key: &MadeKey,
     nonce: u64,
@@ -1903,6 +1933,129 @@ async fn signed(
 }
 
 const ORDER: &str = r#"{"client_id":1,"lots":1,"price":6000000,"side":"buy","tif":"gtc"}"#;
+
+const RESUMING: &str =
+    r#"{"code":"resuming","message":"journaling the scheduled times missed while down"}"#;
+
+async fn stand_in(
+    answer: fn(usize) -> (u16, &'static str),
+) -> (SocketAddr, std::sync::Arc<std::sync::Mutex<Vec<u64>>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port");
+    let addr = listener.local_addr().expect("an address");
+    let nonces = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = std::sync::Arc::clone(&nonces);
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.expect("a connection");
+            let mut request = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut buf).await.expect("reads");
+                assert!(n > 0, "the request ends before its headers do");
+                request.extend_from_slice(&buf[..n]);
+            }
+            let text = String::from_utf8_lossy(&request).into_owned();
+            let (status, body) = if text.starts_with("GET /v1/markets ") {
+                (
+                    200,
+                    format!(r#"{{"watermark":{{"gen":"{GENERATION}","seq":0}}}}"#),
+                )
+            } else {
+                let nonce: u64 = text
+                    .lines()
+                    .find_map(|l| l.strip_prefix("fbx-nonce: "))
+                    .expect("a nonce")
+                    .parse()
+                    .expect("a decimal nonce");
+                let mut seen = seen.lock().expect("the nonces");
+                let (status, body) = answer(seen.len());
+                seen.push(nonce);
+                (status, body.to_owned())
+            };
+            let reply = format!(
+                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(reply.as_bytes()).await.expect("answers");
+            stream.shutdown().await.expect("closes");
+        }
+    });
+    (addr, nonces)
+}
+
+fn stand_in_key() -> MadeKey {
+    MadeKey {
+        id: "00".repeat(16),
+        secret: [7; 32],
+    }
+}
+
+#[tokio::test]
+async fn a_write_answered_resuming_is_signed_again_with_a_larger_nonce_and_any_other_answer_is_kept()
+ {
+    let (addr, nonces) = stand_in(|n| match n {
+        0 | 1 => (503, RESUMING),
+        2 => (200, r#"{"reply":"done"}"#),
+        _ => (
+            503,
+            r#"{"code":"records_unavailable_pending","message":"the request may have been recorded"}"#,
+        ),
+    })
+    .await;
+    let key = stand_in_key();
+    let (status, v) = signed(addr, &key, 1, ("POST", "/v1/faucet", "")).await;
+    assert_eq!(
+        (status, v["reply"].as_str()),
+        (200, Some("done")),
+        "a write refused twice with resuming, which the exchange did not take, is signed again until it is taken: {v}"
+    );
+    let (status, v) = signed(addr, &key, 2, ("POST", "/v1/faucet", "")).await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (503, Some("records_unavailable_pending")),
+        "an answer that may have been recorded is kept, never sent again: {v}"
+    );
+    let nonces = nonces.lock().expect("the nonces").clone();
+    assert_eq!(
+        nonces.len(),
+        4,
+        "three tries of the first write and one of the second: {nonces:?}"
+    );
+    assert!(
+        nonces.windows(2).all(|w| w[0] < w[1]),
+        "every try signs a larger nonce than the one before, as spec 1 signing item 4 asks: {nonces:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_write_still_answered_resuming_after_every_try_fails_the_test_naming_it() {
+    let (addr, nonces) = stand_in(|_| (503, RESUMING)).await;
+    let tried =
+        tokio::spawn(
+            async move { signed(addr, &stand_in_key(), 1, ("POST", "/v1/faucet", "")).await },
+        )
+        .await;
+    let Err(stopped) = tried else {
+        panic!("the helper returned instead of failing the test: {tried:?}");
+    };
+    let panic = stopped.try_into_panic().expect("the helper panicked");
+    let message = panic
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| panic.downcast_ref::<&str>().map(|m| (*m).to_owned()))
+        .expect("a panic message");
+    assert!(
+        message.contains("POST /v1/faucet") && message.contains("503 resuming"),
+        "the failure names the method, the target and the answer: {message}"
+    );
+    assert_eq!(
+        nonces.lock().expect("the nonces").len(),
+        100,
+        "the helper sent every one of its 100 tries before it failed"
+    );
+}
 
 fn credits_follow_the_utc_day(
     mine: &[&Body],
@@ -3402,17 +3555,31 @@ async fn verifier_publication_writes_no_record(
     let after = x.records().await;
     assert!(
         after.starts_with(&before),
-        "the verifier publication appends nothing but the seals that were already due"
+        "the verifier publication appends nothing but the records the writer writes on its own"
     );
+    let unexpected: Vec<String> = after
+        .iter()
+        .skip(before.len())
+        .filter(|record| {
+            !matches!(
+                &record.body,
+                Body::Seal { .. }
+                    | Body::SealSkipped { .. }
+                    | Body::Outcome { .. }
+                    | Body::ClockSample { .. }
+                    | Body::Snapshot { .. }
+                    | Body::SegmentConfirmed { .. }
+            )
+        })
+        .map(|record| {
+            let line: serde_json::Value =
+                serde_json::from_str(&record.to_line().expect("a line")).expect("json");
+            format!("{} at {}", line["kind"], record.position)
+        })
+        .collect();
     assert!(
-        after.iter().skip(before.len()).all(|record| matches!(
-            &record.body,
-            Body::Seal { .. }
-                | Body::SealSkipped { .. }
-                | Body::ClockSample { .. }
-                | Body::Snapshot { .. }
-        )),
-        "the verifier publication is not a journal write"
+        unexpected.is_empty(),
+        "the verifier publication is not a journal write: {unexpected:?}"
     );
 }
 

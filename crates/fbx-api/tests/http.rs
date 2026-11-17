@@ -500,21 +500,35 @@ async fn serve_writer_with_service<C: Clock + Send + Sync + 'static>(
     backup: BackupSource,
     service: ServiceConfig,
 ) -> Server {
-    let start = now_micros();
+    let feed = Arc::new(FixedFeed::new(Some(Quote {
+        mid: Price::new(10_000_000),
+        time: now_micros(),
+    })));
+    Box::pin(serve_writer_with_feed(
+        p, clock, config, writer, backup, service, feed,
+    ))
+    .await
+}
+
+async fn serve_writer_with_feed<C: Clock + Send + Sync + 'static>(
+    p: Parts,
+    clock: Arc<C>,
+    config: AppConfig,
+    writer: Writer,
+    backup: BackupSource,
+    service: ServiceConfig,
+    feed: Arc<FixedFeed>,
+) -> Server {
     let fence_generation = writer.head().generation().get();
     let generation = format!("{:032x}", writer.head().generation().get());
     let keys = Keys::new(
         connect(&p.identity_admin).await,
         MasterKey::from_bytes([9; 32]),
     );
-    let feed = FixedFeed::new(Some(Quote {
-        mid: Price::new(10_000_000),
-        time: start,
-    }));
     let app = App::start(
         writer,
         clock,
-        Arc::new(feed),
+        feed,
         service,
         Startup {
             keys: fenced_keys(&p, fence_generation).await,
@@ -5054,6 +5068,21 @@ async fn production_page_with_hook(hook: Option<FenceHook>) -> Page {
 }
 
 async fn production_page_with_limit(hook: Option<FenceHook>, burst: u32, per_minute: u32) -> Page {
+    Box::pin(production_page_with_limit_on(
+        hook,
+        burst,
+        per_minute,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+    ))
+    .await
+}
+
+async fn production_page_with_limit_on<C: Clock + Send + Sync + 'static>(
+    hook: Option<FenceHook>,
+    burst: u32,
+    per_minute: u32,
+    clock: Arc<C>,
+) -> Page {
     let sessions: Sessions = Arc::default();
     sessions.lock().expect("sessions").insert(
         "ory_kratos_session=k1".to_owned(),
@@ -5073,7 +5102,7 @@ async fn production_page_with_limit(hook: Option<FenceHook>, burst: u32, per_min
     let writer = format_2_writer(&p).await;
     let s = Box::pin(serve_writer(
         p,
-        Arc::new(SystemClock::with_health(HEALTHY)),
+        clock,
         AppConfig {
             make_keys: false,
             key_management_burst: burst,
@@ -5174,11 +5203,48 @@ async fn a_zero_key_management_refill_stops_the_start() {
 
 #[tokio::test]
 async fn the_key_management_limit_refills() {
-    let p = Box::pin(production_page_with_limit(None, 1, 600)).await;
+    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+    let setting_up = Arc::new(AtomicBool::new(true));
+    let (ticking, flag) = (Arc::clone(&clock), Arc::clone(&setting_up));
+    let ticker = tokio::spawn(async move {
+        while flag.load(Ordering::SeqCst) {
+            ticking.advance(Duration::from_millis(50));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+    let p = Box::pin(production_page_with_limit_on(
+        None,
+        1,
+        600,
+        Arc::clone(&clock),
+    ))
+    .await;
+    setting_up.store(false, Ordering::SeqCst);
+    ticker.await.expect("the ticker stops");
     assert_eq!(p.make(&Value::Null).await.0, 400);
-    assert_eq!(p.make(&Value::Null).await.0, 429);
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(p.make(&Value::Null).await.0, 400);
+    assert_eq!(
+        p.make(&Value::Null).await.0,
+        429,
+        "on a still clock the burst of one is spent"
+    );
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        p.make(&Value::Null).await.0,
+        429,
+        "150 ms of real time on a still service clock brings no token back"
+    );
+    clock.advance(Duration::from_millis(99));
+    assert_eq!(
+        p.make(&Value::Null).await.0,
+        429,
+        "99 ms after the first request no token is back"
+    );
+    clock.advance(Duration::from_millis(1));
+    assert_eq!(
+        p.make(&Value::Null).await.0,
+        400,
+        "100 ms after the first request, a tenth of a second at 600 a minute, one token is back"
+    );
 }
 
 #[tokio::test]
@@ -8695,6 +8761,25 @@ async fn lease_takeover_and_restart_are_visible_over_http() {
 }
 
 async fn restart_into_a_fresh_writer(parts: Parts, clock: Arc<ManualClock>) -> Server {
+    release_the_writer_lease(&parts).await;
+    let db = JournalDb::connect(&parts.journal_url, "http-restart", parts.lease)
+        .await
+        .expect("the lease is free");
+    let writer = Writer::start(
+        db,
+        parts.store.clone(),
+        G1,
+        now_micros(),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("restart");
+    let s = Box::pin(serve_writer(parts, clock, config(), writer)).await;
+    tokio::time::sleep(fbx_budget::TICK * 2).await;
+    s
+}
+
+async fn release_the_writer_lease(parts: &Parts) {
     let admin = connect(&parts.journal_admin).await;
     admin
         .execute(
@@ -8724,21 +8809,6 @@ async fn restart_into_a_fresh_writer(parts: Parts, clock: Arc<ManualClock>) -> S
         )
         .await
         .expect("expire the writer lease");
-    let db = JournalDb::connect(&parts.journal_url, "http-restart", parts.lease)
-        .await
-        .expect("the lease is free");
-    let writer = Writer::start(
-        db,
-        parts.store.clone(),
-        G1,
-        now_micros(),
-        TEST_CLOCK_ERROR_NS,
-    )
-    .await
-    .expect("restart");
-    let s = Box::pin(serve_writer(parts, clock, config(), writer)).await;
-    tokio::time::sleep(fbx_budget::TICK * 2).await;
-    s
 }
 
 async fn fence_and_keep_the_row(
@@ -14176,4 +14246,1012 @@ async fn operator_first_record_repeats_keep_positions_after_restore() {
         },
     ];
     repeats_answer_their_first_records_after_restore(&s, &cases).await;
+}
+
+const PILOT_NOW: u64 = 1_795_300_000_000_000;
+
+fn pilot_records() -> Vec<Record> {
+    let doc: Value = serde_json::from_str(include_str!(
+        "../../fbx-journal/tests/record_lines_mainnet.json"
+    ))
+    .expect("the mainnet fixture");
+    doc["journals"][0]["lines"]
+        .as_array()
+        .expect("lines")
+        .iter()
+        .map(|line| Record::parse_line(line["line"].as_str().expect("line")).expect("a record"))
+        .collect()
+}
+
+fn record_json(record: &Record) -> Value {
+    serde_json::from_str(&record.to_line().expect("a line")).expect("json")
+}
+
+async fn pilot_writer(p: &Parts, lines: usize) -> (Writer, Vec<Record>) {
+    let records = pilot_records();
+    let short = fbx_budget::TICK * 4;
+    let mut db = JournalDb::connect(&p.journal_url, "fixture", short)
+        .await
+        .expect("the lease is free");
+    db.append(&records[..lines])
+        .await
+        .expect("the mainnet journal");
+    drop(db);
+    until_the_writer_lease_is_free(p).await;
+    let db = JournalDb::connect(&p.journal_url, "http", p.lease)
+        .await
+        .expect("the lease is free");
+    let writer = Writer::start_from_launch(
+        db,
+        p.store.clone(),
+        records[0].position.generation(),
+        UtcMicros::new(PILOT_NOW),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("a replay from the launch");
+    (writer, records)
+}
+
+async fn until_the_writer_lease_is_free(p: &Parts) {
+    let admin = connect(&p.journal_admin).await;
+    for _ in 0..200 {
+        let free: bool = admin
+            .query_one(
+                "SELECT expires_at <= clock_timestamp() FROM lease WHERE id = 1",
+                &[],
+            )
+            .await
+            .expect("the writer lease row")
+            .get(0);
+        if free {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the fixture's writer lease was still held after 200 reads");
+}
+
+async fn pilot_server(p: Parts, writer: Writer) -> (Server, Arc<ManualClock>) {
+    Box::pin(pilot_server_at(p, writer, UtcMicros::new(PILOT_NOW))).await
+}
+
+async fn pilot_server_at(p: Parts, writer: Writer, now: UtcMicros) -> (Server, Arc<ManualClock>) {
+    let clock = Arc::new(ManualClock::new(now, HEALTHY));
+    let s = Box::pin(serve_writer(p, Arc::clone(&clock), config(), writer)).await;
+    ticking(&clock, tokio::time::sleep(fbx_budget::TICK * 2)).await;
+    (s, clock)
+}
+
+async fn pilot_snapshot_restore(p: &Parts, mut writer: Writer, now: UtcMicros) -> Writer {
+    archive_all(&mut writer).await;
+    let covers = writer
+        .snapshot(now)
+        .await
+        .expect("a mainnet encoding-4 snapshot");
+    archive_all(&mut writer).await;
+    let head = writer.head();
+    drop(writer);
+    release_the_writer_lease(p).await;
+    let db = JournalDb::connect(&p.journal_url, "restored", p.lease)
+        .await
+        .expect("the lease is free");
+    let restored = Writer::start(db, p.store.clone(), G1, now, TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("the restore");
+    assert_eq!(
+        restored.restored_from(),
+        Some(covers),
+        "the restore started from the encoding-4 snapshot"
+    );
+    assert_eq!(restored.head(), head, "a restore writes no record");
+    restored
+}
+
+async fn stop_serving(s: Server) -> Parts {
+    let Server { app, parts, .. } = s;
+    drop(app);
+    release_the_writer_lease(&parts).await;
+    parts
+}
+
+async fn pilot_writer_after_serving(parts: &Parts, now: UtcMicros) -> Writer {
+    let db = JournalDb::connect(&parts.journal_url, "replayed", parts.lease)
+        .await
+        .expect("the lease is free");
+    Writer::start(db, parts.store.clone(), G1, now, TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("a replay of the served journal")
+}
+
+async fn internal_call(
+    router: axum::Router,
+    method: &str,
+    uri: &str,
+    body: Option<&Value>,
+) -> (u16, Value) {
+    use axum::body::Body as HttpBody;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+    let builder = axum::http::Request::builder().method(method).uri(uri);
+    let request = match body {
+        Some(body) => builder
+            .header("content-type", "application/json")
+            .body(HttpBody::from(body.to_string())),
+        None => builder.body(HttpBody::empty()),
+    }
+    .expect("request");
+    let response = router.oneshot(request).await.expect("response");
+    let status = response.status().as_u16();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("body")
+        .to_bytes();
+    if bytes.is_empty() {
+        return (status, Value::Null);
+    }
+    (status, serde_json::from_slice(&bytes).expect("json"))
+}
+
+async fn custody_get(s: &Server, uri: &str) -> (u16, Value) {
+    internal_call(
+        fbx_api::internal::custody_api(s.app.service_handle()),
+        "GET",
+        uri,
+        None,
+    )
+    .await
+}
+
+async fn custody_post(s: &Server, uri: &str, body: &Value) -> (u16, Value) {
+    internal_call(
+        fbx_api::internal::custody_api(s.app.service_handle()),
+        "POST",
+        uri,
+        Some(body),
+    )
+    .await
+}
+
+async fn journal_line(s: &Server, seq: i64) -> Value {
+    let line: String = connect(&s.parts.journal_admin)
+        .await
+        .query_one("SELECT line FROM journal WHERE seq = $1", &[&seq])
+        .await
+        .expect("a journal line")
+        .get(0);
+    serde_json::from_str(&line).expect("json")
+}
+
+async fn journal_lines_of(s: &Server, kind: &str, after: u64) -> Vec<Value> {
+    connect(&s.parts.journal_admin)
+        .await
+        .query(
+            "SELECT line FROM journal WHERE kind = $1 AND seq > $2 ORDER BY seq",
+            &[&kind, &i64::try_from(after).expect("seq")],
+        )
+        .await
+        .expect("journal lines")
+        .iter()
+        .map(|row| serde_json::from_str(&row.get::<_, String>(0)).expect("json"))
+        .collect()
+}
+
+fn launch_rails(launch: &Record) -> Value {
+    let line = record_json(launch);
+    let rails = line["body"]["rails"].clone();
+    assert!(rails.is_array(), "the launch lists its rails: {line}");
+    rails
+}
+
+async fn journal_answer_is(s: &Server, launch: &Record, mainnet: bool, rails: &Value) {
+    let head = journal_head(s).await;
+    let (status, answer) = custody_get(s, "/internal/v1/journal").await;
+    assert_eq!(
+        (status, answer),
+        (
+            200,
+            json!({
+                "launch": launch.hash().expect("a hash").to_string(),
+                "mainnet": mainnet,
+                "rails": rails,
+            })
+        ),
+        "the journal names its launch, kind and rails"
+    );
+    assert_head(s, head, "a journal read writes nothing").await;
+}
+
+#[tokio::test]
+async fn journal_returns_launch_hash_mainnet_and_rails() {
+    let p = parts().await;
+    let writer = custody_writer_with_extra_rails(&p, true).await;
+    let launch = writer.records().await.expect("records")[0].clone();
+    let rails = launch_rails(&launch);
+    assert_eq!(
+        rails.as_array().map(Vec::len),
+        Some(4),
+        "four test rails: {rails}"
+    );
+    let writer = Box::pin(restore_from_encoding_4_snapshot(&p, writer)).await;
+    let s = Box::pin(serve_writer(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        config(),
+        writer,
+    ))
+    .await;
+    tokio::time::sleep(fbx_budget::TICK * 2).await;
+    journal_answer_is(&s, &launch, false, &rails).await;
+    let second = journal_line(&s, 2).await;
+    assert_eq!(
+        second["prev"],
+        json!(launch.hash().expect("a hash").to_string()),
+        "the launch hash is what the second record names"
+    );
+    for query in ["?rail=BTC/bitcoin-regtest", "?extra=1"] {
+        let (status, answer) = custody_get(&s, &format!("/internal/v1/journal{query}")).await;
+        assert_eq!(
+            (status, answer["code"].as_str()),
+            (400, Some("malformed")),
+            "{query}: {answer}"
+        );
+    }
+
+    let p = parts().await;
+    let (writer, records) = pilot_writer(&p, 48).await;
+    let (s, _clock) = pilot_server(p, writer).await;
+    let rails = launch_rails(&records[0]);
+    assert_eq!(
+        rails.as_array().map(Vec::len),
+        Some(3),
+        "three mainnet rails: {rails}"
+    );
+    journal_answer_is(&s, &records[0], true, &rails).await;
+
+    let s = server().await;
+    let launch =
+        Record::parse_line(&journal_line(&s, 1).await.to_string()).expect("the format-1 launch");
+    journal_answer_is(&s, &launch, false, &json!([])).await;
+}
+
+async fn price_server() -> (Server, Arc<ManualClock>, Arc<FixedFeed>) {
+    let p = parts().await;
+    let writer = custody_address_writer(&p).await;
+    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+    let feed = Arc::new(FixedFeed::new(None));
+    let s = Box::pin(serve_writer_with_feed(
+        p,
+        Arc::clone(&clock),
+        config(),
+        writer,
+        BackupSource::None,
+        ServiceConfig {
+            seal_interval: Duration::from_hours(1),
+            custody_lease: fbx_budget::CUSTODY_LEASE,
+        },
+        Arc::clone(&feed),
+    ))
+    .await;
+    ticking(&clock, tokio::time::sleep(fbx_budget::TICK * 2)).await;
+    (s, clock, feed)
+}
+
+const fn quote_at(mid: u64, time: UtcMicros) -> Quote {
+    Quote {
+        mid: Price::new(mid),
+        time,
+    }
+}
+
+fn micros_of(by: Duration) -> u64 {
+    u64::try_from(by.as_micros()).expect("a short span")
+}
+
+async fn reference_price(s: &Server, asset: &str) -> (u16, Value) {
+    custody_get(s, &format!("/internal/v1/reference_price?asset={asset}")).await
+}
+
+#[tokio::test]
+async fn reference_price_is_in_dollars_per_whole_asset() {
+    let (s, clock, feed) = price_server().await;
+    for (ticks, price) in [
+        (6_543_210, "65432.10"),
+        (7, "0.07"),
+        (100, "1.00"),
+        (9_007_199_254_740_991, "90071992547409.91"),
+    ] {
+        feed.set(Some(quote_at(ticks, clock.now_utc())));
+        let (status, answer) = reference_price(&s, "BTC").await;
+        assert_eq!(
+            (status, answer),
+            (200, json!({"price": price, "age_ms": 0})),
+            "a mid of {ticks} ticks of 0.01 USDT per BTC"
+        );
+    }
+    let now = clock.now_utc().get();
+    let ten_seconds = now
+        .checked_sub(micros_of(fbx_budget::QUOTE_AGE))
+        .expect("a time");
+    feed.set(Some(quote_at(6_543_210, UtcMicros::new(ten_seconds))));
+    assert_eq!(
+        reference_price(&s, "BTC").await,
+        (200, json!({"price": "65432.10", "age_ms": 10_000})),
+        "a quote 10 seconds old still counts, with its age"
+    );
+    let just_under = now
+        .checked_sub(micros_of(fbx_budget::CUSTODY_PRICE_AGE))
+        .and_then(|t| t.checked_add(1))
+        .expect("a time");
+    feed.set(Some(quote_at(6_543_210, UtcMicros::new(just_under))));
+    assert_eq!(
+        reference_price(&s, "BTC").await,
+        (200, json!({"price": "65432.10", "age_ms": 300_000})),
+        "an age a microsecond under 5 minutes is reported rounded up"
+    );
+}
+
+#[tokio::test]
+async fn reference_price_fails_when_no_usable_price_exists() {
+    let (s, clock, feed) = price_server().await;
+    let no_price = (503, json!({"code": "price"}));
+    feed.set(None);
+    assert_eq!(reference_price(&s, "BTC").await, no_price, "no quote");
+    let now = clock.now_utc().get();
+    let old = now
+        .checked_sub(micros_of(fbx_budget::CUSTODY_PRICE_AGE))
+        .and_then(|t| t.checked_sub(1))
+        .expect("a time");
+    feed.set(Some(quote_at(6_543_210, UtcMicros::new(old))));
+    assert_eq!(
+        reference_price(&s, "BTC").await,
+        no_price,
+        "a quote a microsecond past the 5-minute bound"
+    );
+    let ahead = now
+        .checked_add(micros_of(fbx_budget::QUOTE_AHEAD))
+        .and_then(|t| t.checked_add(1))
+        .expect("a time");
+    feed.set(Some(quote_at(6_543_210, UtcMicros::new(ahead))));
+    assert_eq!(
+        reference_price(&s, "BTC").await,
+        no_price,
+        "a quote past the bound ahead"
+    );
+    feed.set(Some(quote_at(6_543_210, clock.now_utc())));
+    for asset in ["ETH", "TRX", "USDT"] {
+        assert_eq!(
+            reference_price(&s, asset).await,
+            no_price,
+            "{asset} has no market"
+        );
+    }
+    assert_eq!(
+        reference_price(&s, "BTC").await,
+        (200, json!({"price": "65432.10", "age_ms": 0})),
+        "a fresh quote serves again"
+    );
+    for query in [
+        "?asset=btc",
+        "?asset=DOGE",
+        "",
+        "?asset=BTC&rail=BTC/bitcoin-regtest",
+    ] {
+        let (status, answer) =
+            custody_get(&s, &format!("/internal/v1/reference_price{query}")).await;
+        assert_eq!(
+            (status, answer["code"].as_str()),
+            (400, Some("malformed")),
+            "{query}: {answer}"
+        );
+    }
+}
+
+async fn lease_token(s: &Server) -> Option<i64> {
+    connect(&s.parts.journal_admin)
+        .await
+        .query_one("SELECT token FROM custody_lease", &[])
+        .await
+        .expect("the custody lease row")
+        .get(0)
+}
+
+async fn reads_answer(s: &Server, what: &str) {
+    let head = journal_head(s).await;
+    let token = lease_token(s).await;
+    let (status, journal) = custody_get(s, "/internal/v1/journal").await;
+    assert_eq!(status, 200, "{what}: {journal}");
+    assert_eq!(journal["mainnet"], false, "{what}: {journal}");
+    let (status, price) = reference_price(s, "BTC").await;
+    assert_eq!(
+        (status, price),
+        (200, json!({"price": "65432.10", "age_ms": 0})),
+        "{what}"
+    );
+    assert_head(s, head, what).await;
+    assert_eq!(
+        lease_token(s).await,
+        token,
+        "{what}: the lease is untouched"
+    );
+}
+
+#[tokio::test]
+async fn journal_and_price_reads_need_no_custody_lease() {
+    let (s, clock, feed) = price_server().await;
+    feed.set(Some(quote_at(6_543_210, clock.now_utc())));
+    reads_answer(&s, "with no lease granted").await;
+    let other = "00000000000000000000000000000002";
+    let (status, lease) = post_json(
+        fbx_api::internal::custody_api(s.app.service_handle()),
+        "/internal/v1/lease",
+        json!({"holder": other}),
+    )
+    .await;
+    assert_eq!(status, 200, "{lease}");
+    reads_answer(&s, "while another holder's lease is live").await;
+    assert_eq!(
+        lease_token(&s).await,
+        lease["token"].as_i64(),
+        "the other holder keeps its token"
+    );
+}
+
+fn rail_state_json(paused: &[(&str, Position)], closing: bool, funding_stop: bool) -> Value {
+    json!({
+        "paused": paused
+            .iter()
+            .map(|(cause, at)| json!({"cause": cause, "position": position_json(*at)}))
+            .collect::<Vec<_>>(),
+        "closing": closing,
+        "funding_stop": funding_stop,
+    })
+}
+
+fn with_house_and_wallets(mut state: Value, house: Value, wallets: &[(&str, &str)]) -> Value {
+    state["house"] = house;
+    state["wallets"] = Value::Array(
+        wallets
+            .iter()
+            .map(|(address, state)| json!({"address": address, "state": state}))
+            .collect(),
+    );
+    state
+}
+
+fn pilot_house(records: &[Record], rail: &str) -> Value {
+    let found = records
+        .iter()
+        .find(|record| {
+            let line = record_json(record);
+            line["kind"] == "house_address" && line["body"]["rail"] == rail
+        })
+        .expect("the rail's house address");
+    json!({
+        "address": record_json(found)["body"]["address"],
+        "position": position_json(found.position),
+    })
+}
+
+async fn rail_state_is(s: &Server, rail: &str, expected: &Value, what: &str) {
+    let (status, state) = custody_get(s, &format!("/internal/v1/rail_state?rail={rail}")).await;
+    assert_eq!((status, &state), (200, expected), "{what}: {rail}");
+}
+
+async fn btc_surplus(s: &Server, holder: &str, token: i64) -> Position {
+    let (status, cut) = custody_post(s, "/internal/v1/cut", &cut_call(holder, token, "BTC")).await;
+    assert_eq!(status, 200, "{cut}");
+    let owed = owed_of(&cut);
+    let holdings = owed.checked_add(7).expect("holdings").max(0).to_string();
+    let request = json!({
+        "holder": holder,
+        "token": token,
+        "asset": "BTC",
+        "cut": {"gen": cut["cut"]["generation"], "seq": cut_seq(&cut)},
+        "heights": [{"block": {"hash": hex32(4), "height": 2}, "rail": "BTC/bitcoin"}],
+        "holdings": holdings,
+        "final_unjournaled_in": [],
+        "final_unjournaled_out": [],
+        "foreign": [],
+    });
+    let (status, reconciled) = custody_post(s, "/internal/v1/reconcile", &request).await;
+    assert_eq!(status, 200, "{reconciled}");
+    assert_ne!(reconciled["difference"], "0", "{reconciled}");
+    let seq = answered_seq(&reconciled);
+    let generation = reconciled["position"]["generation"]
+        .as_str()
+        .expect("a generation");
+    Position::new(
+        Generation::new(u128::from_str_radix(generation, 16).expect("hex")),
+        seq,
+    )
+}
+
+async fn rail_state_through_the_recovery_after_a_restore() {
+    let p = parts().await;
+    let (writer, records) = pilot_writer(&p, 59).await;
+    let recovery = records[58].position;
+    let (s, clock) = pilot_server(p, writer).await;
+    let (holder, token) = leased_holder(&s).await;
+    let reconciliation = ticking(&clock, btc_surplus(&s, holder, token)).await;
+    let btc = with_house_and_wallets(
+        rail_state_json(
+            &[
+                ("region_loss", recovery),
+                ("reconciliation", reconciliation),
+            ],
+            false,
+            false,
+        ),
+        pilot_house(&records, "BTC/bitcoin"),
+        &[
+            (
+                "bc1pxh6r2k282lvg2fcxtmtf0na0tuedcv63y9uxs6qfujxrq5xgt9gs8zw48j",
+                "removed",
+            ),
+            ("bc1qjs22q3axflnc3p46jayf92vp7ejtr4mr0yyxme", "active"),
+        ],
+    );
+    let usdt = with_house_and_wallets(
+        rail_state_json(&[("region_loss", recovery)], false, false),
+        pilot_house(&records, "USDT/ethereum"),
+        &[
+            ("0x2dab38adbaa3000ba2e16914e86cb6b30445cb6b", "active"),
+            ("0xdccca9b9bdd7bfe47e827c8354d18752bf7018de", "suspended"),
+        ],
+    );
+    let eth = with_house_and_wallets(
+        rail_state_json(&[("region_loss", recovery)], false, false),
+        pilot_house(&records, "ETH/ethereum"),
+        &[],
+    );
+    let expected = [
+        ("BTC/bitcoin", btc),
+        ("USDT/ethereum", usdt),
+        ("ETH/ethereum", eth),
+    ];
+    for (rail, state) in &expected {
+        rail_state_is(&s, rail, state, "after the recovery, replayed").await;
+    }
+    let now = clock.now_utc();
+    let parts = stop_serving(s).await;
+    let writer = pilot_writer_after_serving(&parts, now).await;
+    let writer = Box::pin(pilot_snapshot_restore(&parts, writer, now)).await;
+    let (s, _clock) = pilot_server_at(parts, writer, now).await;
+    for (rail, state) in &expected {
+        rail_state_is(&s, rail, state, "after the recovery, restored").await;
+    }
+}
+
+async fn rail_state_after_the_closing_replayed() {
+    let p = parts().await;
+    let (writer, records) = pilot_writer(&p, 64).await;
+    let (s, _clock) = pilot_server(p, writer).await;
+    let btc = with_house_and_wallets(
+        rail_state_json(&[], true, false),
+        pilot_house(&records, "BTC/bitcoin"),
+        &[
+            (
+                "bc1pxh6r2k282lvg2fcxtmtf0na0tuedcv63y9uxs6qfujxrq5xgt9gs8zw48j",
+                "removed",
+            ),
+            ("bc1qjs22q3axflnc3p46jayf92vp7ejtr4mr0yyxme", "active"),
+        ],
+    );
+    let usdt = with_house_and_wallets(
+        rail_state_json(&[], false, false),
+        pilot_house(&records, "USDT/ethereum"),
+        &[
+            ("0x2dab38adbaa3000ba2e16914e86cb6b30445cb6b", "active"),
+            ("0xdccca9b9bdd7bfe47e827c8354d18752bf7018de", "pending"),
+        ],
+    );
+    rail_state_is(&s, "BTC/bitcoin", &btc, "after the closing, replayed").await;
+    rail_state_is(&s, "USDT/ethereum", &usdt, "after the closing, replayed").await;
+}
+
+async fn rail_state_on_a_test_journal() {
+    let p = parts().await;
+    let mut writer = custody_writer_with_extra_rails(&p, true).await;
+    let rail = "BTC/bitcoin-regtest";
+    let first = "bcrt1qhouseaddressforoperatoraaaaaaaaaaaa";
+    let first_at = writer
+        .house_address(rail, first.to_owned(), now_micros())
+        .await
+        .expect("a house address");
+    writer
+        .house_address(
+            rail,
+            "bcrt1qhouseaddressforoperatorbbbbbbbbbbbb".to_owned(),
+            now_micros(),
+        )
+        .await
+        .expect("a second house address");
+    archive_all(&mut writer).await;
+    let s = Box::pin(serve_writer(
+        p,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        config(),
+        writer,
+    ))
+    .await;
+    tokio::time::sleep(fbx_budget::TICK * 2).await;
+    let housed = with_house_and_wallets(
+        rail_state_json(&[], false, false),
+        json!({"address": first, "position": position_json(first_at)}),
+        &[],
+    );
+    rail_state_is(&s, rail, &housed, "a test journal").await;
+    let unhoused = with_house_and_wallets(rail_state_json(&[], false, false), Value::Null, &[]);
+    rail_state_is(&s, "ETH/ethereum-anvil", &unhoused, "a test journal").await;
+    for query in [
+        "?rail=BTC/bitcoin",
+        "?rail=DOGE/mainnet",
+        "",
+        "?rail=BTC/bitcoin-regtest&x=1",
+    ] {
+        let (status, answer) = custody_get(&s, &format!("/internal/v1/rail_state{query}")).await;
+        assert_eq!(
+            (status, answer["code"].as_str()),
+            (400, Some("malformed")),
+            "{query}: {answer}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn rail_state_returns_current_causes_house_position_and_wallets() {
+    Box::pin(rail_state_through_the_recovery_after_a_restore()).await;
+    Box::pin(rail_state_after_the_closing_replayed()).await;
+    Box::pin(rail_state_on_a_test_journal()).await;
+}
+
+fn pause_call(holder: &str, token: i64, rail: &str, cause: &str) -> Value {
+    json!({"holder": holder, "token": token, "rail": rail, "cause": cause})
+}
+
+fn answered_position(answer: &Value) -> Position {
+    let generation = answer["position"]["generation"]
+        .as_str()
+        .expect("a generation");
+    Position::new(
+        Generation::new(u128::from_str_radix(generation, 16).expect("hex")),
+        answered_seq(answer),
+    )
+}
+
+fn assert_plain_answer(answer: &Value, first: bool, what: &str) {
+    assert_eq!(answer["first"], first, "{what}: {answer}");
+    assert_eq!(
+        answer.as_object().map(serde_json::Map::len),
+        Some(2),
+        "{what}: the answer is its position and first: {answer}"
+    );
+}
+
+async fn nothing_written_on_a_test_journal(path: &str, body: impl Fn(&str, i64) -> Value) {
+    let s = served_pending_writer().await;
+    let (holder, token) = leased_holder(&s).await;
+    let head = journal_head(&s).await;
+    let (status, answer) = custody_post(&s, path, &body(holder, token)).await;
+    assert_eq!(
+        (status, answer["code"].as_str()),
+        (409, Some("refused")),
+        "{path} on a test journal: {answer}"
+    );
+    assert_head(&s, head, "a test journal takes no pilot record").await;
+}
+
+async fn rail_pause_refusals(s: &Server, holder: &str, token: i64, head: Position) {
+    let rail = "USDT/ethereum";
+    let unheld = token.checked_add(1).expect("token");
+    for (what, body, code) in [
+        (
+            "a stale token",
+            pause_call(holder, unheld, rail, "provider"),
+            (409, "lease"),
+        ),
+        (
+            "an operator pause",
+            pause_call(holder, token, rail, "operator"),
+            (400, "malformed"),
+        ),
+        (
+            "a reconciliation pause",
+            pause_call(holder, token, rail, "reconciliation"),
+            (400, "malformed"),
+        ),
+        (
+            "a rail the journal lacks",
+            pause_call(holder, token, "BTC/bitcoin-regtest", "provider"),
+            (400, "malformed"),
+        ),
+        (
+            "no token",
+            json!({"holder": holder, "rail": rail, "cause": "provider"}),
+            (400, "malformed"),
+        ),
+    ] {
+        let (status, answer) = custody_post(s, "/internal/v1/rail_pause", &body).await;
+        assert_eq!(
+            (status, answer["code"].as_str()),
+            (code.0, Some(code.1)),
+            "{what}: {answer}"
+        );
+        assert_head(s, head, what).await;
+    }
+}
+
+#[tokio::test]
+async fn rail_pause_atomically_repeats_a_live_cause() {
+    let p = parts().await;
+    let (writer, records) = pilot_writer(&p, 48).await;
+    let live = records[42].position;
+    let writer = Box::pin(pilot_snapshot_restore(
+        &p,
+        writer,
+        UtcMicros::new(PILOT_NOW),
+    ))
+    .await;
+    let (s, clock) = pilot_server(p, writer).await;
+    let (holder, token) = leased_holder(&s).await;
+    let rail = "USDT/ethereum";
+    let head = journal_head(&s).await;
+    let (status, repeated) = ticking(
+        &clock,
+        custody_post(
+            &s,
+            "/internal/v1/rail_pause",
+            &pause_call(holder, token, rail, "uncertain_send"),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{repeated}");
+    assert_plain_answer(&repeated, false, "a live cause");
+    assert_eq!(
+        repeated["position"],
+        position_json(live),
+        "a live cause answers its record after a restore"
+    );
+    assert_head(&s, head, "a live cause writes nothing").await;
+    let call = pause_call(holder, token, rail, "node");
+    let (one, two) = ticking(&clock, async {
+        tokio::join!(
+            custody_post(&s, "/internal/v1/rail_pause", &call),
+            custody_post(&s, "/internal/v1/rail_pause", &call)
+        )
+    })
+    .await;
+    assert_eq!((one.0, two.0), (200, 200), "{} {}", one.1, two.1);
+    assert_eq!(
+        one.1["position"], two.1["position"],
+        "both calls answer one record"
+    );
+    assert_eq!(
+        [one.1["first"].as_bool(), two.1["first"].as_bool()]
+            .iter()
+            .filter(|first| **first == Some(true))
+            .count(),
+        1,
+        "exactly one call wrote it: {} {}",
+        one.1,
+        two.1
+    );
+    let node = answered_position(&one.1);
+    let written = journal_lines_of(&s, "rail_paused", records[47].position.seq()).await;
+    assert_eq!(written.len(), 1, "one rail_paused record: {written:?}");
+    assert_eq!(
+        (
+            written[0]["seq"].as_u64(),
+            written[0]["body"]["cause"].as_str(),
+            written[0]["body"]["rail"].as_str(),
+            written[0]["body"]["operators"].clone(),
+        ),
+        (Some(node.seq()), Some("node"), Some(rail), json!([])),
+        "{written:?}"
+    );
+    let head = journal_head(&s).await;
+    let (status, again) = ticking(&clock, custody_post(&s, "/internal/v1/rail_pause", &call)).await;
+    assert_eq!(status, 200, "{again}");
+    assert_plain_answer(&again, false, "the new cause, again");
+    assert_eq!(again["position"], position_json(node), "{again}");
+    assert_head(&s, head, "a live cause writes nothing").await;
+    let (status, state) = custody_get(&s, &format!("/internal/v1/rail_state?rail={rail}")).await;
+    assert_eq!(status, 200, "{state}");
+    assert_eq!(
+        state["paused"],
+        json!([
+            {"cause": "uncertain_send", "position": position_json(live)},
+            {"cause": "node", "position": position_json(node)},
+        ]),
+        "{state}"
+    );
+    rail_pause_refusals(&s, holder, token, head).await;
+    Box::pin(nothing_written_on_a_test_journal(
+        "/internal/v1/rail_pause",
+        |holder, token| pause_call(holder, token, "BTC/bitcoin-regtest", "node"),
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn a_cause_after_resume_creates_a_new_pause() {
+    let p = parts().await;
+    let (writer, records) = pilot_writer(&p, 49).await;
+    let earlier = record_json(&records[42]);
+    assert_eq!(
+        (earlier["kind"].as_str(), records[48].position.seq()),
+        (Some("rail_paused"), 49),
+        "the fixture pauses at 43 and resumes at 49"
+    );
+    let (s, clock) = pilot_server(p, writer).await;
+    let (holder, token) = leased_holder(&s).await;
+    let rail = "USDT/ethereum";
+    let resumed = with_house_and_wallets(
+        rail_state_json(&[], false, false),
+        pilot_house(&records, rail),
+        &[("0x2dab38adbaa3000ba2e16914e86cb6b30445cb6b", "active")],
+    );
+    rail_state_is(&s, rail, &resumed, "after the resume").await;
+    let call = pause_call(holder, token, rail, "uncertain_send");
+    let head = journal_head(&s).await;
+    let (status, paused) =
+        ticking(&clock, custody_post(&s, "/internal/v1/rail_pause", &call)).await;
+    assert_eq!(status, 200, "{paused}");
+    assert_plain_answer(&paused, true, "a cause after its resume");
+    let at = answered_position(&paused);
+    assert_eq!(
+        at.seq(),
+        head.seq().checked_add(1).expect("seq"),
+        "a new record at the head: {paused}"
+    );
+    let written = journal_line(&s, i64::try_from(at.seq()).expect("seq")).await;
+    assert_eq!(written["kind"], "rail_paused", "{written}");
+    assert_eq!(
+        written["body"],
+        json!({
+            "cause": "uncertain_send",
+            "nonce": written["body"]["nonce"],
+            "operators": [],
+            "rail": rail,
+        }),
+        "{written}"
+    );
+    let nonce = written["body"]["nonce"].as_str().expect("a nonce");
+    assert!(
+        nonce.len() == 32
+            && nonce
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "a nonce of 32 lower-case hex digits: {nonce}"
+    );
+    assert_ne!(
+        written["body"]["nonce"], earlier["body"]["nonce"],
+        "a nonce of its own"
+    );
+    let state = with_house_and_wallets(
+        rail_state_json(&[("uncertain_send", at)], false, false),
+        pilot_house(&records, rail),
+        &[("0x2dab38adbaa3000ba2e16914e86cb6b30445cb6b", "active")],
+    );
+    rail_state_is(&s, rail, &state, "paused again").await;
+    let head = journal_head(&s).await;
+    let (status, again) = ticking(&clock, custody_post(&s, "/internal/v1/rail_pause", &call)).await;
+    assert_eq!(status, 200, "{again}");
+    assert_plain_answer(&again, false, "its repeat");
+    assert_eq!(again["position"], position_json(at), "{again}");
+    assert_head(&s, head, "the repeat writes nothing").await;
+}
+
+fn funding_call(holder: &str, token: i64, rail: &str, on: &Value) -> Value {
+    json!({"holder": holder, "token": token, "rail": rail, "on": on})
+}
+
+async fn funding_stop_is(s: &Server, rail: &str, on: bool) {
+    let (status, state) = custody_get(s, &format!("/internal/v1/rail_state?rail={rail}")).await;
+    assert_eq!(status, 200, "{state}");
+    assert_eq!(state["funding_stop"], on, "{state}");
+}
+
+#[tokio::test]
+async fn funding_stop_changes_once_and_refuses_a_repeat() {
+    let p = parts().await;
+    let (writer, records) = pilot_writer(&p, 48).await;
+    let (s, clock) = pilot_server(p, writer).await;
+    let (holder, token) = leased_holder(&s).await;
+    let rail = "USDT/ethereum";
+    funding_stop_is(&s, rail, false).await;
+    let after = records[47].position.seq();
+    for (on, count) in [(true, 1), (false, 2)] {
+        let call = funding_call(holder, token, rail, &json!(on));
+        let (status, set) =
+            ticking(&clock, custody_post(&s, "/internal/v1/funding_stop", &call)).await;
+        assert_eq!(status, 200, "{set}");
+        assert_plain_answer(&set, true, "a change of the flag");
+        let written = journal_lines_of(&s, "funding_stop", after).await;
+        assert_eq!(written.len(), count, "{written:?}");
+        let last = written.last().expect("a record");
+        assert_eq!(
+            (last["seq"].as_u64(), last["body"].clone()),
+            (Some(answered_seq(&set)), json!({"on": on, "rail": rail})),
+            "{last}"
+        );
+        funding_stop_is(&s, rail, on).await;
+        let head = journal_head(&s).await;
+        let (status, refused) = custody_post(&s, "/internal/v1/funding_stop", &call).await;
+        assert_eq!(
+            (status, refused["code"].as_str()),
+            (409, Some("refused")),
+            "a repeat of on {on}: {refused}"
+        );
+        assert_head(&s, head, "a refused repeat writes nothing").await;
+    }
+    let head = journal_head(&s).await;
+    let unheld = token.checked_add(1).expect("token");
+    for (what, body, code) in [
+        (
+            "a stale token",
+            funding_call(holder, unheld, rail, &json!(true)),
+            (409, "lease"),
+        ),
+        (
+            "on as text",
+            funding_call(holder, token, rail, &json!("true")),
+            (400, "malformed"),
+        ),
+        (
+            "no on",
+            json!({"holder": holder, "token": token, "rail": rail}),
+            (400, "malformed"),
+        ),
+        (
+            "a rail the journal lacks",
+            funding_call(holder, token, "BTC/bitcoin-regtest", &json!(true)),
+            (400, "malformed"),
+        ),
+    ] {
+        let (status, answer) = custody_post(&s, "/internal/v1/funding_stop", &body).await;
+        assert_eq!(
+            (status, answer["code"].as_str()),
+            (code.0, Some(code.1)),
+            "{what}: {answer}"
+        );
+        assert_head(&s, head, what).await;
+    }
+    funding_stop_is(&s, rail, false).await;
+    Box::pin(nothing_written_on_a_test_journal(
+        "/internal/v1/funding_stop",
+        |holder, token| funding_call(holder, token, "BTC/bitcoin-regtest", &json!(true)),
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn reference_price_is_unavailable_while_the_clock_is_in_a_fault() {
+    let (s, clock, feed) = price_server().await;
+    feed.set(Some(quote_at(6_543_210, clock.now_utc())));
+    assert_eq!(
+        reference_price(&s, "BTC").await,
+        (200, json!({"price": "65432.10", "age_ms": 0})),
+        "a fresh quote on a trusted clock"
+    );
+    clock.set_health(ClockHealth {
+        synced: false,
+        ..HEALTHY
+    });
+    feed.set(Some(quote_at(6_543_210, clock.now_utc())));
+    assert_eq!(
+        reference_price(&s, "BTC").await,
+        (503, json!({"code": "price"})),
+        "no price while the clock is in a fault"
+    );
+    clock.set_health(HEALTHY);
+    feed.set(Some(quote_at(6_543_210, clock.now_utc())));
+    assert_eq!(
+        reference_price(&s, "BTC").await,
+        (200, json!({"price": "65432.10", "age_ms": 0})),
+        "the fresh price once the fault clears"
+    );
 }

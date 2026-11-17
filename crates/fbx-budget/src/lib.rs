@@ -21,6 +21,9 @@ pub const QUOTE_AGE: Duration = ms(10_000);
 pub const QUOTE_AHEAD: Duration = ms(1_000);
 /// The last clearing price is the reference for this long after its outcome (spec 1 rule 3).
 pub const LAST_CLEAR_AGE: Duration = ms(600_000);
+/// The custody service's price counts an exchange price only while it is at most this old
+/// (spec 1m section 3; spec 1o section 3, `reference_price`).
+pub const CUSTODY_PRICE_AGE: Duration = ms(300_000);
 /// The clock's error bound above which it is in a fault (spec 1 Records 7).
 pub const CLOCK_BOUND: Duration = ms(1);
 /// How often the writer puts records in the bucket (spec 1 Records 3).

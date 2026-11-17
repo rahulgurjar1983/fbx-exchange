@@ -242,7 +242,7 @@ fn start_again(book: &mut Book, chain: &Chain, r: &Record) -> Result<Tx, WriterE
     let mut tx = Tx::new(started, r.time);
     tx.records.push(record);
     if matches!(r.body, Body::RegionLossRecovery { .. }) {
-        book.recovered(r.time, r.position.generation())
+        book.recovered(r.time, r.position)
             .map_err(|e| WriterError::replay(r.position, e))?;
     }
     Ok(tx)

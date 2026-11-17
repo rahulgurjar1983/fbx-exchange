@@ -62,46 +62,7 @@ services:
     environment:
       MINIO_ROOT_USER: fbx
     env_file: ${FBX_SECRETS:-./secrets}/storage.env
-    entrypoint: ["sh", "-c"]
-    command:
-      - |
-        set -e
-        export MC_HOST_local="http://$$MINIO_ROOT_USER:$$MINIO_ROOT_PASSWORD@minio:9000"
-        mc() {
-          started="$$(date +%s)"
-          if command mc "$$@"; then rc=0; else rc=$$?; fi
-          echo "storage: mc $$1 $$2 $$3 took $$(( $$(date +%s) - started )) s" >&2
-          return "$$rc"
-        }
-        grouped() {
-          printf '%s' "$$1" | grep -q '"memberOf":\[[^]]'
-        }
-        mc admin policy create local fbx-journal /etc/fbx/journal-policy.json >/dev/null
-        if info="$$(mc admin user info local fbx-exchange --json 2>&1)"; then
-          if grouped "$$info"; then
-            echo "storage: fbx-exchange is in a group, whose policies it would hold too; take it out first" >&2
-            exit 1
-          fi
-        elif ! printf '%s' "$$info" | grep -qi 'does not exist'; then
-          echo "storage: fbx-exchange could not be read; changing nothing" >&2
-          exit 1
-        fi
-        printf '%s\n' "$$FBX_S3_SECRET" | mc admin user add local fbx-exchange >/dev/null
-        info="$$(mc admin user info local fbx-exchange --json)"
-        held="$$(printf '%s' "$$info" | sed -n 's/.*"policyName":"\([^"]*\)".*/\1/p' | tr , ' ')"
-        for policy in $$held; do
-          [ "$$policy" = fbx-journal ] || mc admin policy detach local "$$policy" --user fbx-exchange >/dev/null
-        done
-        case " $$held " in
-          *" fbx-journal "*) ;;
-          *) mc admin policy attach local fbx-journal --user fbx-exchange >/dev/null ;;
-        esac
-        info="$$(mc admin user info local fbx-exchange --json)"
-        if grouped "$$info" || ! printf '%s' "$$info" | grep -q '"policyName":"fbx-journal"'; then
-          echo "storage: fbx-exchange holds more than policy fbx-journal" >&2
-          exit 1
-        fi
-        echo "storage: user fbx-exchange holds only policy fbx-journal"
+    entrypoint: ["/usr/local/bin/fbx-storage-setup"]
 
   chrony:
     image: fbx-chrony:${FBX_TAG:-local}
@@ -127,7 +88,9 @@ services:
       - |
         set -e
         export PGPASSWORD="$$POSTGRES_PASSWORD"
-        psql -q -v ON_ERROR_STOP=1 -h postgres -U postgres -d postgres <<SQL
+        bound="$${FBX_PSQL_BOUND_S:-60}"
+        started="$$(date +%s)"
+        if timeout "$$bound" psql -q -v ON_ERROR_STOP=1 -h postgres -U postgres -d postgres <<SQL
         \getenv keys_password FBX_KEYS_PASSWORD
         BEGIN;
         DO \$$\$$ BEGIN
@@ -147,6 +110,13 @@ services:
         REVOKE CONNECT, TEMPORARY ON DATABASE identity FROM PUBLIC;
         GRANT CONNECT ON DATABASE identity TO fbx_keys;
         SQL
+        then rc=0; else rc=$$?; fi
+        if [ "$$rc" = 124 ]; then
+          echo "databases: psql did not answer within $$bound s" >&2
+          exit 1
+        fi
+        echo "databases: psql took $$(( $$(date +%s) - started )) s" >&2
+        exit "$$rc"
 
   install:
     image: fbx-exchange:${FBX_TAG:-local}

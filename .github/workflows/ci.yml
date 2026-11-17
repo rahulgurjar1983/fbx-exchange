@@ -63,7 +63,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: nightly-2026-08-04
-      - name: uv, Python, Node.js, Terraform and MinIO, pinned and hash-checked (spec 1f)
+      - name: uv, Python, Node.js, Terraform, Ansible, shellcheck and MinIO, pinned and hash-checked (spec 1f)
         run: check/ci_tools.sh
         env:
           FBX_CI_TARGET: ${{ github.event_name == 'push' && 'main' || 'pr' }}
@@ -126,6 +126,8 @@ jobs:
         run: python3 check/repodocs.py check
       - name: the pilot's AWS records deployment, offline (spec 1n slice 6c)
         run: check/pilot_deploy.sh
+      - name: the pilot's network and custody node deployment, offline, with a real Bitcoin Core (spec 1p slices 9a and 9b)
+        run: check/pilot_node.sh
       - name: two checkouts' test environments run side by side
         run: check/test_env_parallel.sh
       - name: spec checks
@@ -146,6 +148,8 @@ jobs:
           check/host_key_selftest.sh
           check/timing_literals_selftest.sh
           check/docker_smoke_selftest.sh
+          check/storage_setup_selftest.sh
+          check/databases_setup_selftest.sh
           python3 -I check/page_e2e/waits_selftest.py
           python3 check/timing_literals.py
           python3 check/ci_jobs.py

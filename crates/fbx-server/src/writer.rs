@@ -8,14 +8,15 @@ use fbx_core::{AccountId, Lots, OrderId, Price};
 use fbx_io::{Archiver, JournalDb, Published, SegmentDefinitions, SegmentStore, Stopped};
 use fbx_journal::{
     Asset, Block, Body, BroadcastResult, Chain, Checkpoint, Custody, CustodyEvent, Feed,
-    Generation, Identity, MAX_JSON_INT, MarketLimits, OperatorKey, Position, ProofAttempt,
-    RULE_VERSION_2, Record, RecordFormat, SNAPSHOT_FORMAT_2, Segment, SkipReason, UtcMicros,
+    Generation, Identity, MAX_JSON_INT, MarketLimits, OperatorKey, PilotEvent, PilotKind, Position,
+    ProofAttempt, RULE_VERSION_2, Record, RecordFormat, RecordHash, SNAPSHOT_FORMAT_2, Segment,
+    SkipReason, UtcMicros,
 };
 
 use crate::book::{Book, Confirmed, Final, Resume, Settled, Tx};
 use crate::error::WriterError;
 use crate::ledgers::{
-    ChainReading, Cut, DepositView, KeyView, Landing, Ledgers, Watch, WithdrawalState,
+    ChainReading, Cut, DepositView, KeyView, Landing, Ledgers, RailState, Watch, WithdrawalState,
     WithdrawalView, rail_asset,
 };
 use crate::replay::{Lease, replay};
@@ -1174,6 +1175,103 @@ impl Writer {
             .or_default()
             .insert(account);
         Ok(AddressAsk::Queued)
+    }
+
+    /// The SHA-256 of the line of the journal's record at `seq` 1, read from the journal: the
+    /// value the record at `seq` 2 names as `prev`, which every generation keeps, and a mainnet
+    /// journal's launch hash (spec 1o section 3, `journal`).
+    ///
+    /// # Errors
+    ///
+    /// Fails if the writer has stopped, its lease is lost, the database cannot be read or holds
+    /// no record at `seq` 1.
+    pub async fn launch_hash(&mut self) -> Result<RecordHash, WriterError> {
+        self.running()?;
+        check(&mut self.db, Threshold::Unit).await?;
+        Ok(self
+            .db
+            .record_at(1)
+            .await?
+            .ok_or_else(|| WriterError::unexpected("the journal holds no record at seq 1"))?
+            .hash()?)
+    }
+
+    /// Whether the journal's rails are mainnet rails (spec 1m section 1, "One kind per journal").
+    #[must_use]
+    pub fn mainnet(&self) -> bool {
+        self.book.ledgers.as_ref().is_some_and(Ledgers::is_mainnet)
+    }
+
+    /// The rail's flags, the causes of its pause, its first house address and its owner
+    /// inventory (spec 1o section 3, `rail_state`). A journal with no custody terms has none.
+    #[must_use]
+    pub fn rail_state(&self, rail: &str) -> RailState {
+        self.book.ledgers.as_ref().map_or_else(
+            || RailState {
+                paused: Vec::new(),
+                closing: false,
+                funding_stop: false,
+                house: None,
+                wallets: Vec::new(),
+            },
+            |l| l.rail_state(rail),
+        )
+    }
+
+    /// Journals a `rail_paused` the custody service causes, with `cause`, the exchange's
+    /// `nonce` and no signature, unless `cause` is live in the rail's current pause: then it
+    /// answers that cause's record and writes nothing (spec 1o section 3, `rail_pause`). The
+    /// check and the write are this one call.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`WriterError::is_refused`], changing nothing, on a journal that is not
+    /// mainnet, for a rail outside the journal's, a cause the record's grammar refuses or a
+    /// nonce used before. Any other failure stops the writer.
+    pub async fn rail_pause(
+        &mut self,
+        rail: &str,
+        cause: &str,
+        nonce: u128,
+        now: UtcMicros,
+    ) -> Result<Position, WriterError> {
+        self.running()?;
+        if let Some(at) = self
+            .book
+            .ledgers
+            .as_ref()
+            .and_then(|l| l.live_pause(rail, cause))
+        {
+            return Ok(at);
+        }
+        let event = CustodyEvent::Pilot(Box::new(PilotEvent::Kind(PilotKind::RailPaused {
+            cause: cause.to_owned(),
+            nonce: format!("{nonce:032x}"),
+            operators: Vec::new(),
+            rail: rail.to_owned(),
+        })));
+        self.pilot_inventory(event, now).await
+    }
+
+    /// Journals `funding_stop {on, rail}` (spec 1m section 5; spec 1o section 3,
+    /// `funding_stop`).
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`WriterError::is_refused`], changing nothing, on a journal that is not
+    /// mainnet, for a rail outside the journal's, and when `on` does not change the rail's flag.
+    /// Any other failure stops the writer.
+    pub async fn funding_stop(
+        &mut self,
+        rail: &str,
+        on: bool,
+        now: UtcMicros,
+    ) -> Result<Position, WriterError> {
+        let event = CustodyEvent::Pilot(Box::new(PilotEvent::Kind(PilotKind::FundingStop {
+            on,
+            rail: rail.to_owned(),
+        })));
+        self.pilot_inventory(event, now).await
     }
 
     /// The immutable custody rails for the current journal.
