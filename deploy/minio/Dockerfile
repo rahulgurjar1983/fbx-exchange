@@ -17,6 +17,7 @@ RUN apt-snapshot curl && mkdir /data && chown 1000:1000 /data
 COPY --from=build /minio-server /usr/local/bin/minio
 COPY --from=build /mc-client /usr/local/bin/mc
 COPY journal-policy.json /etc/fbx/journal-policy.json
+COPY --chmod=755 storage-setup.sh /usr/local/bin/fbx-storage-setup
 USER 1000:1000
 ENV MC_CONFIG_DIR=/tmp/mc
 ENTRYPOINT ["/usr/local/bin/minio"]
