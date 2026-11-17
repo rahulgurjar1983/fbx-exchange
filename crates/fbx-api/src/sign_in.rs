@@ -218,7 +218,10 @@ pub(crate) fn quota(limit: u32, burst: u32, window: std::time::Duration) -> Quot
         )
 }
 
-pub(crate) fn admitted<K: Clone + Eq + std::hash::Hash>(limiter: &Keyed<K>, key: &K) -> bool {
+pub(crate) fn admitted<K: Clone + Eq + std::hash::Hash, C: governor::clock::Clock>(
+    limiter: &RateLimiter<K, HashMapStateStore<K>, C, NoOpMiddleware<C::Instant>>,
+    key: &K,
+) -> bool {
     if limiter.len() >= fbx_budget::ADDRESS_BUCKETS_MAX {
         limiter.retain_recent();
         if limiter.len() >= fbx_budget::ADDRESS_BUCKETS_MAX {

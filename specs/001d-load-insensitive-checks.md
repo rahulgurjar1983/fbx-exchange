@@ -147,6 +147,18 @@ a container:
   and print the call's time. With `FBX_PSQL_BOUND_S` unset, the setup must bound `psql` at
   60 s.
 
+## 8. The key-management refill (issue #142)
+
+`the_key_management_limit_refills` (`crates/fbx-api/tests/http.rs`) sets a burst of 1 and 600
+a minute, a token every 100 ms, and needs its second request refused straight after the first.
+The `key_management` limiter read tokio's clock, wall time in that test, so two requests more
+than 100 ms apart on a loaded runner found the token back (CI run 44006231839, and three runs
+before it). The limiter now reads the service clock's monotonic time, as the per-account
+request limit does, and the test moves a `ManualClock`. With the clock still, the second
+request is refused, and still refused after 150 ms of real time: a limiter that reads wall time
+would admit it there, so the old code always fails the test. At 99 ms past the first request on
+the service clock it is still refused; at 100 ms it is admitted.
+
 ## Verify
 
 | Claim | Command | Pass |
