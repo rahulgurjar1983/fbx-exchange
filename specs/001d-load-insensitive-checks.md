@@ -101,6 +101,52 @@ did not slow the next call.
   made once and last. A stand-in that answers every call must leave the script passing. The
   selftest sets no deadline of its own beyond a 120 s guard against a hang.
 
+## 7. The smoke's other one-shot containers (issue #102)
+
+CI run 44092812644 (PR #148, m93p-4) failed `the database setup refuses a password with an
+apostrophe` at its 120 s bound. The job log shows only `compose run`'s progress, ending in
+`databases-run-fd0e30076d02 Created`. The runner's Docker journal shows that the setup was not
+the slow part. The container joined its network at 00:38:20.56 local time, and its shim connected
+at 00:38:20.09 and was gone at 00:38:21.38. PostgreSQL logged no error, so the setup ran and
+passed in about 1.3 s. `compose run` then did not return until the bound killed it at
+13:40:14 UTC, 113 s later. This is section 6's stall: the one-shot container's create and
+teardown on that runner's disk, not the work inside it.
+
+Five `compose run` calls in `docker_smoke.sh` make a one-shot container this way:
+
+- the database setup against a held lock on the role's comment (it must stop at `lock timeout`);
+- the database setup with the password `it's a pass`;
+- `psql` signing in as `fbx_keys` with that password;
+- the database setup's second run;
+- `check-feed` in the exchange image.
+
+Each now runs in a container that is already running (`compose exec`), so none creates or removes
+a container:
+
+- The database setup stays in `deploy/compose.yaml`, so a deploy is unchanged, and the try host
+  still needs only that file. The smoke reads the `databases` service's entrypoint and command from
+  `docker compose config`, after interpolation, and runs them as user `postgres` in the running
+  `postgres` container. `databases.env` and any test override go on stdin. It is the same script
+  the service runs, against the same server. The smoke reads `databases.env`, like `storage.env`
+  in section 6, as shell, not as Compose's `env_file`. So every line must stay `NAME=value`, with a
+  value of letters and digits only. `make-secrets.sh` writes hex, and the smoke fails before it
+  starts the stack if either file has any other line.
+- The sign-in uses `psql -h postgres` from inside that container. That is a TCP connection
+  to the container's network address, which `pg_hba.conf` checks with scram-sha-256. The
+  loopback and socket lines are `trust`, so the smoke also checks that a wrong password is refused
+  on the same path. A sign-in that took any password would fail the smoke.
+- `check-feed` runs as `/usr/local/bin/fbx-exchange check-feed` in the running exchange
+  container, which has the same image and settings.
+- The setup bounds its `psql` call, 60 s by default (`FBX_PSQL_BOUND_S` may lower it, for the
+  selftest). A call past the bound stops the setup with `databases: psql did not answer within N s`
+  and exit 1. Nothing is retried: the transaction may have committed, so the next run reads the
+  state again.
+- `check/databases_setup_selftest.sh` proves the bound without PostgreSQL. It takes the setup
+  from `deploy/compose.yaml` and runs it against a stand-in `psql`. If the stand-in hangs, the
+  setup must exit 1 with the line naming the call, made once. If it answers, the setup must pass
+  and print the call's time. With `FBX_PSQL_BOUND_S` unset, the setup must bound `psql` at
+  60 s.
+
 ## Verify
 
 | Claim | Command | Pass |
@@ -109,3 +155,4 @@ did not slow the next call.
 | A slow stub `chronyc` still feeds the exchange's clock | first `env=$(check/test_env.sh) && eval "$env"`, then `cargo test --locked -p fbx-api --test binary a_chronyc_that_answers_slowly` | `1 passed`, exit 0 |
 | A smoke step that stops names its line and command (section 5) | `check/docker_smoke_selftest.sh` | `PASS`, exit 0 |
 | A stalled `mc` call stops the storage setup within its bound, naming it, and is not retried (section 6) | `check/storage_setup_selftest.sh` | `PASS`, exit 0 |
+| A stalled `psql` call stops the database setup within its bound, naming it, and is not retried (section 7) | `check/databases_setup_selftest.sh` | `PASS`, exit 0 |
