@@ -1225,7 +1225,7 @@ impl Projection {
     }
 
     /// The seal fields of `GET /v1/markets` as of `p` (spec 1r section 3), found by binary
-    /// search: at most the 100 newest skips since the last seal are read.
+    /// search: at most the `SEAL_SKIPS_SHOWN` newest skips since the last seal are read.
     pub(crate) fn seal_records(&self, p: u64) -> Result<Value, Fault> {
         let last_seal = self.newest_seal(p);
         let last_outcome = self
@@ -1244,7 +1244,7 @@ impl Projection {
             .unwrap_or_default()
             .iter()
             .rev()
-            .take(100)
+            .take(fbx_budget::SEAL_SKIPS_SHOWN)
             .map(|s| {
                 self.visit();
                 Ok(json!({"position": at_json(s.at), "scheduled": record_time(s.scheduled)?, "reason": s.reason}))
@@ -1330,12 +1330,6 @@ impl Fold {
             updated: entry,
             cap,
         }
-    }
-
-    /// The entries the fold's collections hold.
-    #[cfg(test)]
-    fn retained(&self) -> Option<usize> {
-        self.requests.len().checked_add(self.shown.len())
     }
 
     fn remaining(&self, o: &OrderRec) -> Result<u64, &'static str> {

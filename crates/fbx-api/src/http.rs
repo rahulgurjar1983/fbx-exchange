@@ -6097,13 +6097,18 @@ impl AppState {
     }
 
     /// The service's schedule as of its last turn, with the clock read now.
+    /// A clock reading or a next seal time that cannot be written as a time (after the year
+    /// 9999) is a clock fault, and no seal time is shown (spec 1r `GET /v1/time`).
     fn live(&self) -> crate::service::Live {
         let (now, health) = (self.reading)();
         let last = *self.live.borrow();
+        let unwritable = |t: fbx_journal::UtcMicros| crate::views::time_text(t).is_none();
+        let unwritten = unwritable(now) || last.next_seal.is_some_and(unwritable);
         crate::service::Live {
             now,
             health,
-            fault: health.is_fault(),
+            fault: health.is_fault() || unwritten,
+            next_seal: if unwritten { None } else { last.next_seal },
             ..last
         }
     }
@@ -6485,16 +6490,13 @@ async fn seal_and_views(st: &AppState, watermark: Option<Position>) -> (Value, V
         }
     }
     let ready = readable && state == crate::views::ViewState::Ready;
-    let unwritable = |t: fbx_journal::UtcMicros| crate::views::time_text(t).is_none();
-    let clock_fault =
-        live.is_some_and(|l| l.fault || unwritable(l.now) || l.next_seal.is_some_and(unwritable));
     let awaiting = if ready {
         records["awaiting"].clone()
     } else {
         Value::Null
     };
     let (shown, reason) = match live {
-        _ if clock_fault => ("paused", Some("clock")),
+        Some(l) if l.fault => ("paused", Some("clock")),
         Some(l) if l.resuming => ("paused", Some("resuming")),
         _ if !ready => ("unknown", None),
         _ if !awaiting.is_null() => ("awaiting_outcome", None),
