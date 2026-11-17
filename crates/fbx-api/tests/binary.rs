@@ -1820,7 +1820,34 @@ async fn generation(addr: SocketAddr) -> String {
         .to_owned()
 }
 
+const RESUMING_TRIES: u64 = 100;
+
+/// Signs `request` as the key's `n`th request and sends it. A 503 `resuming` answer is given
+/// before anything is recorded (spec 1 part 2, Errors) and spec 1h tells the client to try
+/// again, so the request is signed again with the next nonce, up to `RESUMING_TRIES` times,
+/// and the test fails naming the request if the exchange still answers `resuming`. Any other
+/// answer is returned at once. Request `n` signs nonces from `n * RESUMING_TRIES`, so every
+/// try of a later request carries a larger nonce than every try of an earlier one.
 async fn signed(
+    addr: SocketAddr,
+    key: &MadeKey,
+    n: u64,
+    request: (&str, &str, &str),
+) -> (u16, serde_json::Value) {
+    let first = n.checked_mul(RESUMING_TRIES).expect("a nonce in range");
+    let last = first.checked_add(RESUMING_TRIES).expect("a nonce in range");
+    for nonce in first..last {
+        let answer = signed_once(addr, key, nonce, request).await;
+        if (answer.0, answer.1["code"].as_str()) != (503, Some("resuming")) {
+            return answer;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let (method, target, _) = request;
+    panic!("{method} {target} still answered 503 resuming after {RESUMING_TRIES} tries");
+}
+
+async fn signed_once(
     addr: SocketAddr,
     key: &MadeKey,
     nonce: u64,
