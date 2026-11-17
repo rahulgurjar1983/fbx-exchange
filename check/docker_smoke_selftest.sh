@@ -8,6 +8,7 @@ cat >"$work/bin/docker" <<'STUB'
 #!/bin/sh
 case " $* " in
   *" compose version "*) exit 0 ;;
+  *" config --format json "*) echo '{"services":{"databases":{"entrypoint":["sh","-c"],"user":"postgres","command":["true"]}}}' ;;
   *" exec "*) exit 124 ;;
   *) exit 0 ;;
 esac

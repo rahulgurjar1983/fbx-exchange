@@ -43,6 +43,8 @@ jobs:
       NODE_SHA256: dbf5b8665dec15e59e6359a517fefb47b23fdb9152d8def975b9bca3dfc6d355
       GO_VERSION: 1.24.13
       GO_SHA256: 1fc94b57134d51669c72173ad5d49fd62afb0f1db9bf3f798fd98ee423f8d730
+      TERRAFORM_VERSION: 1.9.8
+      TERRAFORM_SHA256: 186e0145f5e5f2eb97cbd785bc78f21bae4ef15119349f6ad4fa535b83b10df8
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
@@ -61,7 +63,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: nightly-2026-08-04
-      - name: uv, Python, Node.js and MinIO, pinned and hash-checked (spec 1f)
+      - name: uv, Python, Node.js, Terraform, Ansible, shellcheck and MinIO, pinned and hash-checked (spec 1f)
         run: check/ci_tools.sh
         env:
           FBX_CI_TARGET: ${{ github.event_name == 'push' && 'main' || 'pr' }}
@@ -122,6 +124,8 @@ jobs:
         run: cargo deny check
       - name: the README is current and the model covers the repo (fbx-common spec 2)
         run: python3 check/repodocs.py check
+      - name: the pilot's network and custody node deployment, offline, with a real Bitcoin Core (spec 1p slices 9a and 9b)
+        run: check/pilot_node.sh
       - name: two checkouts' test environments run side by side
         run: check/test_env_parallel.sh
       - name: spec checks
@@ -142,6 +146,8 @@ jobs:
           check/host_key_selftest.sh
           check/timing_literals_selftest.sh
           check/docker_smoke_selftest.sh
+          check/storage_setup_selftest.sh
+          check/databases_setup_selftest.sh
           python3 -I check/page_e2e/waits_selftest.py
           python3 check/timing_literals.py
           python3 check/ci_jobs.py
