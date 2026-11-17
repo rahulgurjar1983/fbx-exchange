@@ -2056,11 +2056,14 @@ async fn follow(
 
 #[cfg(test)]
 mod tests {
-    use fbx_core::engine::{QueuedRequest, TimeInForce};
+    use fbx_core::engine::{QueuedRequest, Reject, TimeInForce};
     use fbx_core::{AccountId, Lots, Price, Side};
-    use fbx_journal::{Body, Chain, Generation, Position, RecordedOutcome, UtcMicros};
+    use fbx_journal::{
+        Body, Chain, Checkpoint, Commitment, Generation, Position, RecordFormat, RecordHash,
+        RecordedOutcome, SegmentKey, SkipReason, UtcMicros,
+    };
 
-    use super::{FillQuery, OrderQuery, Projection, StatusFilter};
+    use super::{Ev, FillQuery, Fold, OrderQuery, Projection, StatusFilter, nested_cap};
 
     const A: AccountId = AccountId::new(1);
     const B: AccountId = AccountId::new(2);
@@ -2075,6 +2078,7 @@ mod tests {
         last_order: u64,
         last_time: u64,
         busy: u64,
+        hash: Option<RecordHash>,
     }
 
     impl Fixture {
@@ -2089,6 +2093,7 @@ mod tests {
                 .apply(&record, hash.as_bytes())
                 .expect("a record of the chain");
             self.head = record.position;
+            self.hash = Some(hash);
             record.position
         }
 
@@ -2191,6 +2196,7 @@ mod tests {
             last_order: 0,
             last_time: 0,
             busy: 0,
+            hash: Some(hash),
         }
     }
 
@@ -2210,6 +2216,7 @@ mod tests {
             last_order: 0,
             last_time: 0,
             busy: 0,
+            hash: Some(hash),
         };
         for client_id in 1..=ORDERS {
             let id = f.place(A, client_id, 1);
@@ -2453,5 +2460,363 @@ mod tests {
             },
         );
         assert!(cut.is_err(), "a size cut past the order's remaining lots");
+    }
+
+    fn queue_on(f: &mut Fixture, order: u64, rounds: usize) {
+        for _ in 0..rounds {
+            f.queue(B, order);
+        }
+    }
+
+    #[test]
+    fn a_page_folds_only_the_orders_it_shows() {
+        let mut f = empty();
+        let span = fbx_budget::FOLD_CHECKPOINT_EVERY;
+        let orders: Vec<u64> = (1..=3).map(|c| f.place(B, c, 1)).collect();
+        for order in &orders {
+            queue_on(&mut f, *order, span + span - 1);
+        }
+        let as_of = f.head.seq();
+        for order in &orders {
+            f.queue(B, *order);
+        }
+        let span = u64::try_from(span).expect("a span");
+        for limit in [1, 2] {
+            let q = OrderQuery {
+                status: StatusFilter::All,
+                client_id: None,
+                start: None,
+                end: None,
+                limit,
+                after: None,
+            };
+            f.projection.take_visits();
+            let (page, next) = f
+                .projection
+                .orders_page(B, as_of, &q, None)
+                .expect("a page");
+            let visits = f.projection.take_visits();
+            let shown = u64::try_from(limit).expect("a limit");
+            assert_eq!((page.len(), next.is_some()), (limit, true), "limit {limit}");
+            assert!(
+                visits < shown * span + SLACK,
+                "limit {limit}: folded {visits} records"
+            );
+        }
+    }
+
+    #[test]
+    fn a_kept_fold_has_a_bounded_size() {
+        let mut f = empty();
+        let order = f.place(B, 1, 1);
+        for _ in 0..5_000 {
+            f.write(
+                Some(B),
+                Body::CancelAll {
+                    cancelled: Vec::new(),
+                    queued: vec![order],
+                },
+            );
+        }
+        let o = f.projection.orders.get(&order).expect("the order");
+        let bound = nested_cap().expect("a cap") * 2;
+        assert_eq!(o.fold.request_count, 5_000, "every request is counted");
+        for (i, fold) in std::iter::once(&o.fold).chain(&o.checkpoints).enumerate() {
+            assert!(
+                fold.retained().is_some_and(|n| n <= bound),
+                "fold {i} retains {:?} entries",
+                fold.retained()
+            );
+        }
+    }
+
+    fn less(n: u64) -> u64 {
+        n.checked_sub(1).expect("lots left")
+    }
+
+    struct Mix {
+        state: u64,
+    }
+
+    impl Mix {
+        fn next(&mut self, below: u64) -> u64 {
+            self.state ^= self.state << 13;
+            self.state ^= self.state >> 7;
+            self.state ^= self.state << 17;
+            self.state.checked_rem(below).expect("a nonzero bound")
+        }
+    }
+
+    struct Live {
+        id: u64,
+        remaining: u64,
+        pending: Vec<(u64, QueuedRequest)>,
+        events: usize,
+        last: usize,
+        ending: &'static str,
+    }
+
+    fn step(f: &mut Fixture, mix: &mut Mix, o: &mut Live) {
+        let price = Price::new(9_900_000);
+        match mix.next(7) {
+            0 | 1 => {
+                let request = if mix.next(2) == 0 {
+                    QueuedRequest::Cancel
+                } else {
+                    QueuedRequest::Modify {
+                        price,
+                        lots: Lots::new(less(o.remaining)),
+                        expected: Lots::new(o.remaining),
+                    }
+                };
+                let at = f.write(
+                    Some(B),
+                    Body::RequestQueued {
+                        order: o.id,
+                        request,
+                    },
+                );
+                o.pending.push((at.seq(), request));
+            }
+            2 => {
+                let queued = if mix.next(2) == 0 {
+                    o.pending.pop()
+                } else {
+                    None
+                };
+                o.remaining = less(o.remaining);
+                f.write(
+                    Some(B),
+                    Body::OrderModified {
+                        order: o.id,
+                        lots: Lots::new(o.remaining),
+                        queued_at: queued.map(|(q, _)| q),
+                    },
+                );
+            }
+            3 => {
+                let at = f.write(
+                    Some(B),
+                    Body::CancelAll {
+                        cancelled: Vec::new(),
+                        queued: vec![o.id],
+                    },
+                );
+                o.pending.push((at.seq(), QueuedRequest::Cancel));
+            }
+            4 => {
+                let (queued_at, request) = o
+                    .pending
+                    .pop()
+                    .map_or((None, QueuedRequest::Cancel), |(q, r)| (Some(q), r));
+                f.write(
+                    Some(B),
+                    Body::RequestRefused {
+                        order: o.id,
+                        request,
+                        reason: Reject::OutcomePending,
+                        queued_at,
+                        reference: None,
+                    },
+                );
+            }
+            5 => {
+                o.remaining = less(o.remaining);
+                f.fill(o.id);
+            }
+            _ => {
+                f.write(
+                    Some(B),
+                    Body::FeeReleased {
+                        order: o.id,
+                        released: 5,
+                    },
+                );
+            }
+        }
+        o.events = o.events.checked_add(1).expect("a count");
+    }
+
+    fn end(f: &mut Fixture, o: &mut Live) {
+        match o.ending {
+            "cancel" => {
+                let queued_at = o.pending.first().map(|(q, _)| *q);
+                f.write(
+                    Some(B),
+                    Body::OrderCancelled {
+                        order: o.id,
+                        queued_at,
+                    },
+                );
+            }
+            "replace" => {
+                f.write(
+                    Some(B),
+                    Body::OrderReplaced {
+                        order: o.id,
+                        price: Price::new(9_800_000),
+                        lots: Lots::new(1),
+                        reference: Some(Price::new(10_000_000)),
+                        queued_at: None,
+                    },
+                );
+            }
+            _ => f.queue(B, o.id),
+        }
+        o.events = o.events.checked_add(1).expect("a count");
+    }
+
+    fn orphan_a_suffix(f: &mut Fixture) {
+        let parent = f.head;
+        for _ in 0..3 {
+            f.time = f.time.checked_add(1).expect("a later time");
+            f.chain
+                .append(UtcMicros::new(f.time), None, Body::AccountOpened)
+                .expect("an orphan");
+        }
+        f.time = f.time.checked_add(1).expect("a later time");
+        let checkpoint = Checkpoint::new(parent, f.hash.expect("the parent's hash"));
+        let orphaned = vec![SegmentKey::new(
+            parent.generation(),
+            parent.seq().checked_add(1).expect("a seq"),
+        )];
+        let (chain, recovery) = Chain::recover(
+            Generation::new(8),
+            checkpoint,
+            RecordFormat::One,
+            orphaned,
+            UtcMicros::new(f.time),
+        )
+        .expect("a recovery");
+        let hash = recovery.hash().expect("a hash");
+        f.projection
+            .apply(&recovery, hash.as_bytes())
+            .expect("the recovery");
+        f.chain = chain;
+        f.head = recovery.position;
+        f.hash = Some(hash);
+    }
+
+    fn full_fold(p: &Projection, id: u64, as_of: u64) -> Fold {
+        let o = p.orders.get(&id).expect("the order");
+        let account = p.accounts.get(&o.account).expect("the account");
+        let mut fold = Fold::new(o.entry, nested_cap().expect("a cap"));
+        for (at, ev) in o.events.iter().take_while(|(at, _)| at.seq <= as_of) {
+            fold.step(o, *at, *ev).expect("a step");
+            if let Ev::Fill(i) = ev {
+                fold.fill(o, *at, &account.fills[*i]).expect("a fill");
+            }
+        }
+        fold
+    }
+
+    #[test]
+    fn a_fold_from_a_checkpoint_equals_a_full_fold() {
+        let mut f = empty();
+        let span = fbx_budget::FOLD_CHECKPOINT_EVERY;
+        let mut live: Vec<Live> = [
+            (1, 2 * span + 1, "cancel"),
+            (2, 3 * span + 1, "replace"),
+            (3, 3 * span + 2, "open"),
+        ]
+        .into_iter()
+        .map(|(c, last, ending)| Live {
+            id: f.place(B, c, 1_000_000),
+            remaining: 1_000_000,
+            pending: Vec::new(),
+            events: 0,
+            last,
+            ending,
+        })
+        .collect();
+        let mut mix = Mix {
+            state: 0x9e37_79b9_7f4a_7c15,
+        };
+        let mut steps = 0;
+        while live.iter().any(|o| o.events < o.last) {
+            let pick = usize::try_from(mix.next(3)).expect("an index");
+            let o = &mut live[pick];
+            if o.events >= o.last {
+                continue;
+            }
+            if o.events + 1 == o.last {
+                end(&mut f, o);
+            } else {
+                step(&mut f, &mut mix, o);
+            }
+            steps += 1;
+            if steps == 4_000 {
+                orphan_a_suffix(&mut f);
+            }
+        }
+        assert!(
+            f.head.generation() == Generation::new(8),
+            "the run crossed the recovery"
+        );
+        for o in &live {
+            let rec = f.projection.orders.get(&o.id).expect("the order");
+            let mut counts = Vec::new();
+            for k in 1..=3 {
+                for c in [k * span - 1, k * span, k * span + 1] {
+                    counts.push(c);
+                }
+            }
+            counts.push(rec.events.len());
+            for count in counts.into_iter().filter(|c| *c <= rec.events.len()) {
+                let as_of = rec.events[count - 1].0.seq;
+                let kept = f
+                    .projection
+                    .fold_at(rec, as_of)
+                    .expect("a fold")
+                    .unwrap_or_else(|| rec.fold.clone());
+                assert_eq!(
+                    kept,
+                    full_fold(&f.projection, o.id, as_of),
+                    "order {} ({}) after {count} records",
+                    o.id,
+                    o.ending
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn seal_state_reads_a_bounded_part_of_history() {
+        let mut f = empty();
+        for n in 0..5_000_u64 {
+            let batch = f.write(
+                None,
+                Body::Seal {
+                    scheduled: UtcMicros::new(n + 1),
+                    rule_version: 1,
+                    reference: Some(Price::new(10_000_000)),
+                    commitment: Commitment::from_bytes([0; 32]),
+                },
+            );
+            f.write(
+                None,
+                Body::Outcome {
+                    batch,
+                    outcome: RecordedOutcome::NoTrade,
+                    curves: Vec::new(),
+                    clock_error_ns: 0,
+                },
+            );
+            f.write(
+                None,
+                Body::SealSkipped {
+                    scheduled: UtcMicros::new(n + 2),
+                    reason: SkipReason::Clock,
+                },
+            );
+        }
+        let middle = f.head.seq() / 2;
+        for p in [f.head.seq(), middle] {
+            f.projection.take_visits();
+            let fields = f.projection.seal_records(p).expect("the seal fields");
+            let visits = f.projection.take_visits();
+            assert!(fields["last_outcome"].is_object(), "{fields}");
+            assert!(visits <= 200, "as of {p}: read {visits} records");
+        }
     }
 }

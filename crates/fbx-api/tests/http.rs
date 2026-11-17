@@ -16632,6 +16632,19 @@ async fn a_read_never_sees_a_page_that_breaks() {
 /// Swaps the records at `first` and the next, chains every later row again, and writes each
 /// segment holding them to the bucket from the journal, so only the record order is wrong.
 async fn swap_and_reseal(parts: &Parts, first: u64) {
+    rewrite_and_reseal(parts, first, |records| {
+        let (one, two) = (records[0].clone(), records[1].clone());
+        records[0].account = two.account;
+        records[0].body = two.body;
+        records[1].account = one.account;
+        records[1].body = one.body;
+    })
+    .await;
+}
+
+/// Edits the records from `first` on, chains every later row again, and writes each segment
+/// holding them to the bucket from the journal, so only the edit is wrong.
+async fn rewrite_and_reseal(parts: &Parts, first: u64, edit: impl FnOnce(&mut [Record])) {
     let admin = connect(&parts.journal_admin).await;
     let from = i64::try_from(first).expect("seq");
     let rows = admin
@@ -16645,11 +16658,7 @@ async fn swap_and_reseal(parts: &Parts, first: u64) {
         .iter()
         .map(|row| Record::parse_line(&row.get::<_, String>(1)).expect("a record"))
         .collect();
-    let (one, two) = (records[0].clone(), records[1].clone());
-    records[0].account = two.account;
-    records[0].body = two.body;
-    records[1].account = one.account;
-    records[1].body = one.body;
+    edit(&mut records);
     let mut prev = records[0].prev;
     for record in &mut records {
         record.prev = prev;
@@ -16724,6 +16733,43 @@ async fn two_fills_out_of_order_break_the_views() {
     swap_and_reseal(&v.s.parts, first).await;
     start.send(()).expect("release the scan");
     let at = position_token(&v.s.generation, first + 1);
+    until_views(&v, "broken").await;
+    every_route_is_broken_at(&v, buy, &at).await;
+}
+
+#[tokio::test]
+async fn a_quantity_that_does_not_fit_breaks_every_route() {
+    let interval = Duration::from_hours(1);
+    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+    let v = Box::pin(views_on(
+        unlocked_parts().await,
+        interval,
+        Some(Arc::clone(&clock)),
+    ))
+    .await;
+    let buy = v.place_id(&v.a, 1, "buy", 10_000_000, 1).await;
+    v.place_id(&v.b, 1, "sell", 10_000_000, 1).await;
+    v.to_next_seal(interval, true).await;
+    until_filled(&v, &v.a, buy, 1).await;
+    let first: i64 = connect(&v.s.parts.journal_admin)
+        .await
+        .query_one(
+            "SELECT min(seq) FROM journal WHERE (line::jsonb ->> 'kind') = 'fill'",
+            &[],
+        )
+        .await
+        .expect("the first fill")
+        .get(0);
+    let first = u64::try_from(first).expect("seq");
+    let start = v.s.app.rebuild_views_for_test();
+    rewrite_and_reseal(&v.s.parts, first, |records| {
+        if let Body::Fill { lots, .. } = &mut records[0].body {
+            *lots = fbx_core::Lots::new(2);
+        }
+    })
+    .await;
+    start.send(()).expect("release the scan");
+    let at = position_token(&v.s.generation, first);
     until_views(&v, "broken").await;
     every_route_is_broken_at(&v, buy, &at).await;
 }
@@ -16808,6 +16854,37 @@ async fn a_short_journal_names_its_first_missing_position() {
     let acknowledged = position_token(&v.s.generation, u64::try_from(head).expect("seq"));
     lose_the_journal_from(&v, lost, true).await;
     let m = until_views(&v, "broken").await;
+    let none_taken = Box::pin(views_server_manual(Duration::from_hours(1))).await;
+    let id_none = none_taken
+        .place_id(&none_taken.a, 1, "buy", 9_900_000, 1)
+        .await;
+    let (_, before) = none_taken
+        .call(&none_taken.a, "GET", "/v1/orders", Value::Null)
+        .await;
+    let target = position_token(
+        &none_taken.s.generation,
+        before["watermark"]["seq"].as_u64().expect("a head"),
+    );
+    lose_the_journal_from(&none_taken, 1, true).await;
+    let empty = until_views(&none_taken, "broken").await;
+    assert_eq!(
+        empty["views"],
+        json!({"state": "broken", "at": null, "segment": null, "acknowledged": target}),
+        "an empty journal no segment row names: {empty}"
+    );
+    let (status, answer) = none_taken
+        .call(
+            &none_taken.a,
+            "GET",
+            &format!("/v1/orders/{id_none}"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(
+        (status, answer["at"].clone(), answer["acknowledged"].clone()),
+        (503, Value::Null, json!(target)),
+        "{answer}"
+    );
     let last_taken = position_token(&v.s.generation, lost - 1);
     assert_eq!(
         m["views"],
