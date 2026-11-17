@@ -1822,12 +1822,15 @@ async fn generation(addr: SocketAddr) -> String {
 
 const RESUMING_TRIES: u64 = 100;
 
-/// Signs `request` as the key's `n`th request and sends it. A 503 `resuming` answer is given
-/// before anything is recorded (spec 1 part 2, Errors) and spec 1h tells the client to try
-/// again, so the request is signed again with the next nonce, up to `RESUMING_TRIES` times,
-/// and the test fails naming the request if the exchange still answers `resuming`. Any other
-/// answer is returned at once. Request `n` signs nonces from `n * RESUMING_TRIES`, so every
-/// try of a later request carries a larger nonce than every try of an earlier one.
+/// Signs `request` as the key's `n`th request and sends it. A 503 `resuming` answer means the
+/// write was not taken (spec 1 part 2, Errors), and spec 1h tells the client to try again. The
+/// try may still have left traces: admission used up its nonce, and a faucet claim may have
+/// opened its account before the credit was refused. Opening an open account records nothing,
+/// so trying again is safe. The request is signed again with the next nonce, up to
+/// `RESUMING_TRIES` times, and the test fails naming the request if the exchange still answers
+/// `resuming`. Any other answer is returned at once. Request `n` signs nonces from
+/// `n * RESUMING_TRIES`, so every try of a later request carries a larger nonce than every try
+/// of an earlier one.
 async fn signed(
     addr: SocketAddr,
     key: &MadeKey,
