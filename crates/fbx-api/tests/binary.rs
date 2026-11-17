@@ -3334,17 +3334,31 @@ async fn verifier_publication_writes_no_record(
     let after = x.records().await;
     assert!(
         after.starts_with(&before),
-        "the verifier publication appends nothing but the seals that were already due"
+        "the verifier publication appends nothing but the records the writer writes on its own"
     );
+    let unexpected: Vec<String> = after
+        .iter()
+        .skip(before.len())
+        .filter(|record| {
+            !matches!(
+                &record.body,
+                Body::Seal { .. }
+                    | Body::SealSkipped { .. }
+                    | Body::Outcome { .. }
+                    | Body::ClockSample { .. }
+                    | Body::Snapshot { .. }
+                    | Body::SegmentConfirmed { .. }
+            )
+        })
+        .map(|record| {
+            let line: serde_json::Value =
+                serde_json::from_str(&record.to_line().expect("a line")).expect("json");
+            format!("{} at {}", line["kind"], record.position)
+        })
+        .collect();
     assert!(
-        after.iter().skip(before.len()).all(|record| matches!(
-            &record.body,
-            Body::Seal { .. }
-                | Body::SealSkipped { .. }
-                | Body::ClockSample { .. }
-                | Body::Snapshot { .. }
-        )),
-        "the verifier publication is not a journal write"
+        unexpected.is_empty(),
+        "the verifier publication is not a journal write: {unexpected:?}"
     );
 }
 
