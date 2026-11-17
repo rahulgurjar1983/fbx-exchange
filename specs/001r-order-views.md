@@ -1,6 +1,6 @@
 # Spec 1r: order views
 
-Status: draft, after Codex review round 1. It adds read views over records the journal already
+Status: draft, after Codex review round 2. It adds read views over records the journal already
 holds. No new record kind, no new field, no change to replay or to any snapshot encoding.
 
 ## Why
@@ -128,11 +128,19 @@ The answer carries `terms_missing: ["expected"]` with that reason wherever it is
 
 ### Rejected placements
 
-A rejected placement never became an order. It is listed with `id` `null` and `rejection`, the
-position of its `order_rejected` record, which is its only identity. It shows `client_id`,
-`side`, `price`, `lots`, `tif` and `reason` from that record, and `entered_at` its `time`. Its
-quantities are 0, `avg_price` `null`, and `phase`, `requests` and `fills` are absent. A place
-repeated with the same `client_id` answers that rejection again (spec 1 rule 2).
+A rejected placement never became an order. Its fields are its own:
+
+| Field | Value |
+| --- | --- |
+| `id` | `null` |
+| `rejection` | the position of its `order_rejected` record, its only identity |
+| `client_id`, `side`, `price`, `tif`, `reason` | from that record |
+| `requested_lots` | that record's `lots`: the size asked for |
+| `entered_at` | that record's `time` |
+| `status` | `rejected` |
+
+It has no `lots`, quantities, `phase`, `requests` or `fills`. A place repeated with the same
+`client_id` answers that rejection again (spec 1 rule 2).
 
 ### Quantities
 
@@ -148,12 +156,26 @@ times one lot is one micro-USDT, so quote amounts are exact. Sums use 128-bit in
 | `filled_quote` | micro-USDT filled, a decimal string | the sum of `fill.price × fill.lots` |
 | `avg_price` | `filled_quote ÷ filled_lots` in ticks, a decimal string with 4 places, rounded to nearest, ties to even; `null` with no fill | the fills |
 | `fees_paid` | micro-USDT, a decimal string | the sum of the order's `fill.fee` |
-| `fee_reserved` | micro-USDT the order holds for its fee, a decimal string | an aggressive buy holds the fee of its joining batch's `rule_version` from entry until its batch's outcome, an immediate cancel, or a replacement; otherwise `"0"` |
+| `fee_reserved` | micro-USDT the order holds for its fee, a decimal string | a buy holds its joining batch's fee from entry until that batch's outcome, an immediate cancel or a replacement; otherwise `"0"` (below) |
 | `fee_released` | micro-USDT outcomes gave back, a decimal string | the sum of the order's `fee_released.released` |
 
-**Invariant:** `lots = filled_lots + cut_lots + remaining_lots`, always. An immediate cancel's fee
-release is inside its balance block, which names no order (record format 1, "Fee releases"), so
-`fee_released` counts outcome releases only.
+**Invariant, for every accepted order:** `lots = filled_lots + cut_lots + remaining_lots`. An
+immediate cancel's fee release is inside its balance block, which names no order (record format
+1, "Fee releases"), so `fee_released` counts outcome releases only.
+
+**The fee a buy holds comes from records at the watermark, never from a later seal.** A batch's
+rule version is fixed when it opens, at the `seal` before it or at the launch (record format 2,
+section 9), so the open batch's version is known before its own `seal` exists:
+
+- a format-1 generation: version 1 (its `launch` says so);
+- a format-2 launch: version 2 for every batch;
+- after a `format_upgrade`: version 1 for the batch open at the upgrade, until the first `seal`
+  after it; version 2 from then on;
+- a recovery keeps its parent's versions.
+
+Versions 1 and 2 both set the trading fee at 4,000 micro-USDT (spec 1 rule 7; record format 2,
+section 9). So an unsealed or sealed buy holds `"4000"` until its joining batch's outcome. A
+later rule version with another fee must say how its fee is found before this view can show it.
 
 ### Liquidity
 
@@ -164,7 +186,8 @@ its entry record, on the active chain. So:
 - an order entered before the first seal ever joins the first batch;
 - an order entered while batch N awaits its outcome joins N+1, since N's seal came before it;
 - a replacement applied after N's outcome is a new order and joins the next batch;
-- a size cut keeps the entry record, so it keeps the joining batch;
+- a size cut keeps the entry record, so it keeps the joining batch: an order cut before its first
+  seal is still aggressive there, and one cut after resting into a later batch is passive there;
 - a skipped seal writes no `seal` record and moves nothing.
 
 ## 2. Where each field comes from
@@ -172,9 +195,13 @@ its entry record, on the active chain. So:
 Every view is a **projection**: a fold over the active chain's records in journal order, by the
 rules of section 1. It never reads the writer's live state.
 
-- **The as-of position.** An answer is computed as of one position, the archive-acknowledged
-  head when the first request of a traversal arrived. That position is its `watermark`. No
-  answer shows a record after it, and the bucket holds every record before it.
+- **The head.** The projection's head is the last position H of the active chain such that every
+  record from the launch to H, inherited generations included, is archive-acknowledged, is in
+  the projection, and was checked: each record parses, names its `prev`, and fits the outcome
+  transaction order below. Orphaned records are never in it.
+- **The as-of position.** An answer is computed as of one position: the head when the first
+  request of a traversal arrived. That position is its `watermark`. No answer shows a record
+  after it, and the bucket holds every record up to it.
 - **The account's own records** give almost everything: `order_accepted`, `order_rejected`,
   `order_modified`, `order_replaced`, `order_cancelled`, `order_expired`, `cancel_all`,
   `request_queued`, `request_refused`, `fill` and `fee_released`.
@@ -183,17 +210,39 @@ rules of section 1. It never reads the writer's live state.
     transaction is its `outcome` record, then its fills by order id (record format 1,
     "Records 4's order"). So a fill's outcome is the `outcome` record of the same book that
     directly precedes the run of fills it is in, on the active chain. Any other record there is
-    a broken journal, and the projection stops with 503 `unavailable`. The outcome gives
+    a broken journal (below). The outcome gives
     `batch` (`batch_gen`, `batch_seq`) and the execution time (its `time`, spec 1 rule 13).
   - **Phase and liquidity** need the book's `seal` and `outcome` positions.
   - **The market's seal state** (section 3) needs `seal`, `seal_skipped` and `outcome`.
-- **Rule versions** give the fee for `fee_reserved`: a `seal`'s `rule_version`, and the fee
-  that version sets (spec 1 rule 7).
+- **Rule versions** give the fee for `fee_reserved`, from records at the watermark (section 1).
 - **Time entered** is the entry record's `time` (spec 1 Records 2). **Market** is the book as
   `GET /v1/markets` shows it (`BTC/USDT`), what Rahul calls the feed code.
-- **Built from the whole chain.** The projection is rebuilt from the active chain's records when
-  the server starts. A restart, a snapshot restore and a recovery give the same views, since the
-  records are the same.
+- **Refusals are resolved where they happened.** A `request_queued` or `request_refused` names
+  an order by number. The projection resolves that number at the request's own position on the
+  active chain: it belongs to an order view only if the record at that sequence number, before
+  the request, is the caller's `order_accepted` or `order_replaced`. An `unknown_order` refusal
+  never belongs to any order view, even if a recovery later gives its number to a real order.
+
+### Building, restore and a broken journal
+
+- **The whole chain, every start.** The writer's snapshot holds none of this projection. So at
+  each start the projection scans the whole active chain from the journal database, from the
+  launch through inherited generations, the part before the writer's snapshot included, and
+  orphans excluded. After a restore from the bucket, it scans what the restore loaded.
+- **Never partial.** Until the scan reaches the head, every projection-backed route (sections 3
+  and 5, `GET /v1/history` excepted) answers 503 `{"code":"records","state":"building"}` with
+  the error's usual `watermark` and `generation`.
+- **A broken journal.** If a record does not parse, does not chain to its `prev`, or breaks the
+  outcome transaction order, the projection stops there, at rebuild or while consuming new
+  records. Every projection-backed route then answers 503
+  `{"code":"records","state":"broken","at":{gen, seq}}`, the same body each time, `at` the
+  record that failed. Nothing is skipped and nothing is served from the part before it. The
+  on-call is paged. It recovers only at a restart whose scan verifies the whole chain.
+- **Health.** `GET /v1/markets` shows `views`: `ready`, `building` or `broken`, with `at` when
+  broken, so the status page and a tester see it without signing in.
+- **The rebuild budget.** Slice A's spike measures the scan's time per million records on the
+  certification host. If a full scan of the expected pilot journal would push a restore past
+  spec 1's one-hour target (Records 6, "Targets"), a projection checkpoint is decision 4.
 
 No field needs new data, with one gap: an immediate modify's `expected` (section 1). Decision 1
 asks Rahul whether to journal it.
@@ -208,8 +257,10 @@ list is computed.
 - An `order=` filter on fills naming such an id is 404 `not_found` the same way. A `client_id=`
   filter matches only the caller's orders.
 - Counts, embedded fills and embedded requests come from the caller's records only.
-- Cursor positions are journal positions, which the public chain already shows. An answer
-  depends only on the caller's records, so a cursor reveals nothing.
+- A cursor is never authorization. Ownership is checked for the signed-in account at the
+  cursor's as-of position, whatever account made the cursor. A cursor built from another
+  account's positions returns only the caller's entries, and its errors are the same as for any
+  other cursor.
 - The stream (section 5) carries only the caller's records and views derived from them, never
   an `outcome`'s curves or another account's fill.
 
@@ -222,7 +273,7 @@ Who: `read`. One order, every field of section 1: `id`, `client_id`, `market`, `
 `priority_batch`, `seq`, the quantities, `replaces`, `replaced_by`, `ended` (`null`, or
 `{position, time, by}`, `by` one of `fill`, `cancel`, `cancel_all`, `expiry`, `replace`),
 `requests`, `fills` (as `GET /v1/fills` shows them), `updated_at` and `updated_position` (the
-newest record about the order). As of the acknowledged head.
+newest record about the order). As of the head (section 2).
 
 ### Lists: `GET /v1/orders` and `GET /v1/fills`
 
@@ -234,17 +285,38 @@ oldest first by fill position.
 | `status` | `open`, `closed` (every status but `open`) or `all` (default) | |
 | `client_id` | the chain of section 1 | |
 | `order` | | one of the caller's orders |
-| `start`, `end` | on `entered_at`; `start` inclusive, `end` exclusive; times as the journal writes them | on `time` |
+| `start`, `end` | on `entered_at`, in Unix microseconds (decimal); `start` inclusive, `end` exclusive | on `time` |
 | `limit` | 1 to 1,000, default 500 | likewise |
-| `cursor` | from `next`; absent on a first page | likewise |
+| `cursor` | the `next` of the page before; absent on a first page | likewise |
+| `after` | a position token; a first page starts after it (a checkpoint, below) | likewise |
 
-Any other field, or a value outside its grammar, is 400 `body` or `range`.
+Any other field, or a value outside its grammar, is 400 `body` or `range`. Every query value
+fits the signed request target's grammar (spec 1 part 2, "Signing a request", item 2): letters,
+digits, `_` and `-` only. That is why times are integers and positions are tokens.
 
-- **One traversal, one as-of position.** The first page fixes its as-of position. `next` is
-  `{as_of: {gen, seq}, after: {gen, seq}}`: the as-of position and the last entry's position.
+- **Tokens.** A **position token** is the base64url encoding, without padding, of 24 bytes: the
+  generation (16 bytes) and the sequence number (8 bytes, big-endian). A **cursor** is the
+  base64url encoding, without padding, of 81 bytes: a version byte (1), the as-of position (24
+  bytes), the last entry's position (24 bytes), and the SHA-256 of the traversal's filters
+  (`status`, `client_id`, `order`, `start`, `end`, `limit`, in that order, each `name=value`
+  joined by `&`, absent ones left out). Each value has one spelling, so equal cursors are
+  equal strings. `next` is a cursor; the server returns it and the client sends it back unchanged.
+- **One traversal, one as-of position.** The first page fixes its as-of position at the head.
   Every later page answers as of that same position, with the same filters. So an entry's
-  membership and status cannot change during a traversal, and pages never repeat or skip one.
-  A new traversal sees later changes. A last page has `next` `null`.
+  membership and status cannot change during a traversal, and pages never repeat or skip one. A
+  new traversal sees later changes. A last page has `next` `null`.
+- **Each page checks its cursor in full.** `cursor` and `after` together are 400 `body`. Then:
+
+| Case | Answer |
+| --- | --- |
+| not base64url, not 81 bytes, or an unknown version byte | 400 `range`, `problem` `malformed` |
+| the filters' digest is not this request's filters | 400 `range`, `problem` `filters` |
+| the last entry's position is after the as-of position | 400 `range`, `problem` `order` |
+| either position is after the head | 400 `range`, `problem` `future` |
+| either position names a generation that is not the one at its sequence number on the active chain, and no recovery explains | 400 `range`, `problem` `generation` |
+| either position was orphaned by a recovery | 409 `off_chain`, `orphaned` `as_of` or `after`, with `recovery` and `parent` |
+
+  A position token in `after` is checked the same way, with `problem` naming it.
 - Each order entry is as `GET /v1/orders/{id}`, without `fills` and `requests`, plus
   `fill_count` and `request_count`.
 - Each fill: `id` (the `fill` record's position; a buy's is its trade report's transaction id,
@@ -260,14 +332,16 @@ Any other field, or a value outside its grammar, is 400 `body` or `range`.
   sequence number in the new generation for another record. So a client keeps orders by
   `entered_position` (or `rejection`) and fills by `id`, each a `{gen, seq}`, never by number
   alone.
-- **Off the chain.** A request whose `cursor` names a position a region-loss recovery orphaned
-  is 409 `off_chain` with `recovery` (the recovery record's position) and `parent` (the
-  position it continues from).
+- **Off the chain.** A cursor or token naming a position a region-loss recovery orphaned is
+  409 `off_chain`, with `orphaned`, `recovery` (the recovery record's position) and `parent`
+  (the position it continues from). An orphaned as-of position is refused even when the last
+  entry's position survived.
 - **What the client does.** It drops every entry it holds whose position is off the active chain.
-  It starts a new traversal from its newest **checkpoint** at or before `parent`: a position it
-  read at or before `GET /v1/backup-position`'s, which no recovery can roll back (spec 1
-  rule 15, "Reconciling"). It drops entries it already holds by position. Nothing between the
-  checkpoint and the parent is skipped, and nothing is counted twice.
+  It picks its newest **checkpoint** at or before `parent`: a position it read at or before
+  `GET /v1/backup-position`'s, which no recovery can roll back (spec 1 rule 15, "Reconciling").
+  It starts a new traversal with `after=` that checkpoint's position token and drops entries it
+  already holds by position. Nothing between the checkpoint and the parent is skipped, and
+  nothing is counted twice.
 - A client keeps each reply until the backup position passes its watermark, and rechecks the
   active chain on reconnect, on an error and on a new generation (spec 1 rule 15).
 
@@ -279,8 +353,9 @@ It reflects no record and waits for nothing.
 
 ### Seal state in `GET /v1/markets`
 
-`GET /v1/markets` gains `seal`. Its record fields are as of the watermark `GET /v1/markets`
-already carries, the last acknowledged position. `state` is live service state, not a record.
+`GET /v1/markets` gains `seal`. Its record fields are as of the projection's head (section 2),
+which is also the answer's watermark; while the projection is `building` or `broken` they are
+`null` and `views` says why. `state` is live service state, not a record.
 
 | Field | Meaning |
 | --- | --- |
@@ -335,25 +410,33 @@ In this order.
 
 Server-Sent Events (section 7). One event per record of the caller's account.
 
-- **The event.** Its `id` is the record's position, `gen:seq`. Its data is the record's `kind`
+- **The event.** Its `id` is the record's position token (section 3). Its data is the record's `kind`
   and **every view of the caller's it changed**: each order (as `GET /v1/orders/{id}`, without
   nested lists) and each fill. A `cancel_all` is one event carrying every order it cancelled or
   queued a cancel for. An outcome transaction gives one event per record of the caller's in it
   (each fill, release, expiry, balance and queued request). Views are as of that record.
-- **Auth.** A key client signs the `GET` as any read; each reconnect is a new signed request
-  with a fresh nonce. A browser uses its AAL2 session cookie, which an `EventSource` sends, so
-  the page needs no new scheme. A revoked key or an ended session closes the stream at once.
-- **Where it starts.** The resume position is the `Last-Event-ID` header, or `after` (a signed
-  query field, `gen:seq`); both present and different is 400 `body`. With neither, the stream
-  starts at the acknowledged head and sends only later records.
-- **Replay, then live, with no gap.** The server takes the acknowledged head H at connect, sends
+- **Key clients.** A key client signs the `GET` as any read. To reconnect it sends a **new**
+  signed `GET` with a fresh nonce and its resume position as `after=<position token>` in the
+  signed target. Its old signed request, sent again, is refused 401 `nonce` by admission (spec 1
+  part 2, "Signing a request", item 3). `Last-Event-ID` is not a signed field, so a signed
+  request that carries it is 400 `header`.
+- **Browsers.** A browser uses its AAL2 session cookie, which an `EventSource` sends. Its
+  automatic reconnect sends `Last-Event-ID`, which is honoured for session requests only; `after`
+  and `Last-Event-ID` both present and different is 400 `body`.
+- A revoked key or an ended session closes the stream at once; its next connect is refused.
+- **Where it starts.** At the resume position. With none, at the head, sending only later
+  records.
+- **Replay, then live, with no gap.** The server takes the head H (section 2) at connect, sends
   every record of the caller's after the resume position through H from the journal, then every
-  later record as the archive acknowledges it. Each record is sent once per connection, in
+  later record as the head passes it. Each record is sent once per connection, in
   journal order. Across reconnects delivery is at least once: a client drops an event whose
   position it already has.
-- **A bad position.** One outside the grammar is 400 before the stream opens. One a recovery
-  orphaned gets a single `off_chain` event with `recovery` and `parent`, and the stream closes;
-  the client resumes from its checkpoint (section 3).
+- **A bad position** is checked as a list's `after` is (section 3). One malformed, future or of
+  the wrong generation is 400 before the stream opens. One a recovery orphaned gets a single
+  `off_chain` event with `recovery` and `parent`, and the stream closes; the client resumes from
+  its checkpoint (section 3).
+- **While building or broken** (section 2) the stream is refused 503 with the projection's body;
+  an open stream that meets a broken record sends one `records` event with that body and closes.
 - **Limits.** At most a fixed number of open streams per account (an `fbx-budget` setting,
   chosen at the slice); more is 429 `rate`.
 
@@ -380,8 +463,8 @@ can be wrong. So a contract test, for every route:
 
 ### Test order, last
 
-`POST /v1/orders/test` runs a place's checks against the state as of the acknowledged head and
-writes no record. A pass does not promise acceptance: funds, the reference, the book and the batch
+`POST /v1/orders/test` runs a place's checks against the writer's state and writes no record. Its
+answer waits until the archive acknowledges the head it was checked at, as a write's does. A pass does not promise acceptance: funds, the reference, the book and the batch
 can change before a real place. It reserves nothing, and it counts against the place rate limit.
 
 ## 6. Out of scope
@@ -448,6 +531,10 @@ ccxt because `amount` is `lots − cut_lots`. `phase`, `requests` and `batch` go
 2. **Push transport.** Server-Sent Events with resume by position (recommended), or WebSocket.
 3. **Slice order.** A, then B, then C (recommended). Slice A is what the pilot's testers need to
    trust an order's state.
+4. **A projection checkpoint**, only if slice A's spike finds a full scan too slow for the
+   one-hour restore target (section 2): keep the projection's state in the bucket at a verified
+   position so a restore scans only after it. This adds a stored object the restore must check,
+   and is not built unless the measurement needs it.
 
 ## Done when
 
@@ -464,10 +551,10 @@ means A and B, each with orders, fills and requests, B's interleaved with A's.
    `refused` `already_cancelled` (`a_sealed_order_keeps_its_queued_cancels_until_the_outcome`).
 3. **Each end.** One case per lifecycle row: filled; cancelled alone and by an immediate
    cancel-all; expired after a part fill, fills kept; replaced, with `replaced_by` and
-   `replaces`; a rejected placement with `id` `null`, its `rejection` and `reason`, absent
-   `requests` (`each_order_end_reads_back_with_its_record`).
+   `replaces`; a rejected placement with `id` `null`, its `rejection`, `requested_lots` and
+   `reason`, and no `lots` (`each_order_end_reads_back_with_its_record`).
 4. **No-trade and hold.** After a no-trade and after a hold, a GTC order reads `open` and
-   `unsealed`, an IOC order `expired` with no fills, and a buy's `fee_released` is its fee
+   `unsealed`, an IOC order `expired` with no fills, and a buy's `fee_released` is `"4000"`
    (`no_trade_and_hold_leave_gtc_open_and_expire_ioc`).
 5. **Queued modifies.** On a sealed order with two queued modifies, the outcome part-fills it:
    the first reads `refused` `changed_by_fill`, the second applies to the size the outcome left
@@ -476,50 +563,81 @@ means A and B, each with orders, fills and requests, B's interleaved with A's.
 6. **Request terms.** An immediate size cut and an immediate replacement read their `price` and
    `lots`, `expected` `null` and `terms_missing` `["expected"]`; a queued modify and a refused
    one read all three (`modify_terms_show_what_the_journal_holds`).
-7. **Exact quantities.** A buy of 10 lots at 10,200,000 cut to 6 remaining, then filled 2 at 9,900,000 and 1 at
-   10,100,000 in two batches: `lots` 10, `cut_lots` 4, `filled_lots` 3, `remaining_lots` 3,
-   `filled_quote` `"29900000"`, `avg_price` `"9966666.6667"`, `fees_paid` the two fees; with no
-   fill `avg_price` is `null`; a tie at 0.5 of the last place rounds to even
-   (`order_quantities_equal_the_sums_of_their_records`).
-8. **Liquidity.** An order entered before the first seal, one entered while the previous outcome
-   is held, and a replacement applied after an outcome each read `aggressive` on a fill in their
-   joining batch; a size-cut order and one that rested into a later batch read `passive`
-   (`a_fill_names_its_batch_time_and_liquidity`).
+7. **Exact quantities and the fee held.** A buy of 10 lots at 10,200,000 cut to 6 remaining,
+   then filled 2 at 9,900,000 and 1 at 10,100,000 in two batches: `lots` 10, `cut_lots` 4,
+   `filled_lots` 3, `remaining_lots` 3, `filled_quote` `"29900000"`, `avg_price`
+   `"9966666.6667"`, `fees_paid` the two fees; with no fill `avg_price` is `null`; a tie at 0.5 of
+   the last place rounds to even. Before its first seal, an unsealed buy holds `fee_reserved`
+   `"4000"`, also in the batch open across a `format_upgrade`, read from records at the
+   watermark with no later seal in the journal (`order_quantities_equal_the_sums_of_their_records`).
+8. **Liquidity.** Each reads `aggressive` on a fill in its joining batch: an order entered before
+   the first seal; one entered while the previous outcome is held; a replacement applied after an
+   outcome; an order cut before its first seal. An order cut after resting into a later batch,
+   and one that rested without a cut, read `passive` (`a_fill_names_its_batch_time_and_liquidity`).
 9. **Stable pages.** A traversal of `status=open`, `limit` 1: between pages an earlier order is
    cancelled and a new order is placed; every page answers as of the first page's position, the
    cancelled order still `open`, the new one absent; a new traversal shows both changes. A
-   `client_id` chain that grows between pages likewise (`a_traversal_answers_as_of_its_first_page`).
-10. **Filters and cursors.** `start` inclusive, `end` exclusive, `client_id`, `order` and
-    `status` filter as specified; a bad cursor, a bad time and an unknown field are 400
-    (`order_and_fill_filters_and_cursors_follow_their_grammar`).
+   `client_id` chain that grows between pages likewise. A traversal that crosses a generation
+   boundary pages through both generations with no gap
+   (`a_traversal_answers_as_of_its_first_page`).
+10. **Cursor checks.** One case per row of the cursor table: a malformed token, an unknown
+    version byte, changed filters, `after` past `as_of`, a future position, a wrong generation,
+    an orphaned `as_of` with a surviving `after`, and an orphaned `after`; each answers its
+    status, code and `problem` or `orphaned`. `cursor` with `after` is 400 `body`. `start`
+    inclusive, `end` exclusive, `client_id`, `order` and `status` filter as specified; a time with
+    a colon is refused by the target grammar
+    (`cursors_are_checked_in_full_and_filters_follow_their_grammar`).
 11. **Two accounts.** For A: lists, counts, embedded fills and requests, every filter and every
     cursor show only A's; B's order id read by A, and as A's `order=` filter, is 404 `not_found`,
-    the same as an unknown id; A's `unknown_order` refusal is in no order view
+    the same as an unknown id; a cursor A builds from B's positions returns only A's entries. A's
+    `unknown_order` refusal for a number a recovery later gives to one of A's orders stays in no
+    order view, and a refusal naming B's order is in none of A's
     (`each_account_sees_only_its_own_orders_and_fills`).
 12. **Recovery.** A traversal whose cursor a recovery orphaned is 409 `off_chain` with
-    `recovery` and `parent`; restarting from a checkpoint at or before `parent` returns every
-    surviving entry once, including one between the checkpoint and the parent, and no orphaned
-    one (`recovery_restarts_from_a_checkpoint_without_gaps_or_repeats`).
-13. **Restart and restore.** After a restart, and after a snapshot restore, every view of a
-    fixture with fills, queued requests and a replacement chain is the same
-    (`order_views_are_the_same_after_restart_and_restore`).
-14. **Seal state.** `GET /v1/markets` shows `scheduled` with `next_at`; `awaiting_outcome` with
+    `recovery` and `parent`; a new traversal with `after=` a checkpoint at or before `parent`
+    returns every surviving entry once, one between the checkpoint and the parent included, and
+    no orphaned one (`recovery_restarts_from_a_checkpoint_without_gaps_or_repeats`).
+13. **Restart and restore.** A fixture with closed orders, fills, queued requests and a
+    replacement chain **before** a snapshot, more after it, and an orphaned suffix from a
+    recovery. After a restart, and after a restore from the bucket alone, every view is the same
+    and no orphaned entry appears; until the scan reaches the head each route answers 503
+    `building`; with a missing or a corrupt segment the restore's views answer 503 `broken`
+    (`order_views_are_rebuilt_from_the_whole_verified_chain`).
+14. **A broken journal.** A record that breaks the outcome transaction order, planted once before
+    a start and once while the server consumes new records: every projection-backed route and
+    the stream answer the same 503 `broken` body with `at`, `GET /v1/markets` shows `views`
+    `broken`, no entry before or after it is served, and a restart on a repaired chain serves
+    again (`a_broken_journal_stops_every_view_with_one_answer`).
+15. **Seal state.** `GET /v1/markets` shows `scheduled` with `next_at`; `awaiting_outcome` with
     the batch while an outcome is held; `paused` `clock` in a clock fault and `records` in an
     outage, each `seal_skipped` listed; nothing past its watermark
     (`market_seal_state_shows_faults_and_skips`). `GET /v1/time` answers the clock's time and
     health, and `synced` false in a fault (`time_answers_the_clock_and_its_health`).
-15. **Safe resends.** A repeated place answers the first and writes nothing; a repeated cancel
-    while unsealed is refused `already_cancelled` at once (`safe_resends_change_nothing`).
-16. **Slice B.** A batch answer matches its `outcome` record and names `historical_curves`
-    (`public_batch_results_are_labelled_historical`); `GET /v1/markets` lists `tifs`, the limits
-    and every reject name the API can answer (`markets_list_every_rule`); each README example's
-    whole answer matches (`readme_examples_run`).
-17. **Stream.** A cancel-all of three orders is one event with three views; a reconnect with
-    `Last-Event-ID` replays every record after it, none before and none between replay and live;
-    B's records never reach A's stream; an orphaned id gets one `off_chain` event and a close; a
-    revoked key's stream closes (`the_stream_replays_resumes_and_isolates_accounts`).
-18. **Market data and reference.** Candles and the ticker equal the outcomes' prices and volumes,
-    with no candle for an interval without a clear (`candles_and_ticker_come_from_outcomes`); the
-    contract test passes, and fails with a planted wrong response schema and a planted missing
-    401 (`the_reference_matches_the_server`); a test order writes no record and reserves nothing,
-    and one that would fail `funds` answers `funds` (`a_test_order_checks_and_writes_nothing`).
+16. **Resends.** A repeated place answers the first and writes nothing. A cancel resent while
+    the order is unsealed is refused `already_cancelled` at once. A cancel resent while it is
+    sealed writes a second `request_queued`; after an unfilled outcome the first is `applied`
+    and the second `refused` `already_cancelled`, after a full fill both are `refused`
+    `already_filled` (`resends_do_what_the_table_says`).
+17. **Slice B.** `GET /v1/chain`, `GET /v1/batches/{gen}/{seq}`, the batch list and
+    `GET /v1/trades` each answer from a fixture of three batches (a clear, a no-trade, a hold):
+    every field equals its record, the batch list and trades page with cursors and no gaps, a
+    batch's `historical_curves` name it, the open batch appears nowhere, and no account id or
+    order id is in any of them (`public_batch_results_match_their_records`). `GET /v1/markets`
+    lists `tifs`, the limits and every reject name the API can answer (`markets_list_every_rule`).
+    Each README example's whole answer matches (`readme_examples_run`).
+18. **Stream.** A cancel-all of three orders is one event with three views. Records written while
+    a stream replays arrive once, in order, with none lost between replay and live. No event is
+    sent before the archive acknowledges its record. A key client reconnects with a fresh nonce
+    and `after=` its last id and gets every later record; its old signed request sent again is
+    refused 401 `nonce`; a signed request with `Last-Event-ID` is 400 `header`. A browser session
+    resumes with `Last-Event-ID`. B's records never reach A's stream; an orphaned id gets one
+    `off_chain` event and a close; a revoked key's stream closes
+    (`the_stream_replays_resumes_and_isolates_accounts`).
+19. **Market data and reference.** Candles and the ticker equal the outcomes' prices and volumes,
+    with no candle for an interval without a clear (`candles_and_ticker_come_from_outcomes`). The
+    contract test passes for every route, including real checks that a read route refuses no
+    auth with 401, a trade route refuses a read key with 403, and each documented 400 and 409 is
+    the real answer; it fails with a planted wrong response schema, a planted missing 401 and a
+    planted undocumented route (`the_reference_matches_the_server`). A test order writes no
+    record and reserves nothing, and one that would fail `funds` answers `funds`
+    (`a_test_order_checks_and_writes_nothing`).
