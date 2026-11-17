@@ -1958,7 +1958,7 @@ async fn a_write_answered_resuming_is_signed_again_with_a_larger_nonce_and_any_o
     assert_eq!(
         (status, v["reply"].as_str()),
         (200, Some("done")),
-        "a write refused twice with resuming, which records nothing, is signed again until it is taken: {v}"
+        "a write refused twice with resuming, which the exchange did not take, is signed again until it is taken: {v}"
     );
     let (status, v) = signed(addr, &key, 2, ("POST", "/v1/faucet", "")).await;
     assert_eq!(
@@ -1979,10 +1979,31 @@ async fn a_write_answered_resuming_is_signed_again_with_a_larger_nonce_and_any_o
 }
 
 #[tokio::test]
-#[should_panic(expected = "still answered 503 resuming")]
 async fn a_write_still_answered_resuming_after_every_try_fails_the_test_naming_it() {
-    let (addr, _) = stand_in(|_| (503, RESUMING)).await;
-    let _ = signed(addr, &stand_in_key(), 1, ("POST", "/v1/faucet", "")).await;
+    let (addr, nonces) = stand_in(|_| (503, RESUMING)).await;
+    let tried =
+        tokio::spawn(
+            async move { signed(addr, &stand_in_key(), 1, ("POST", "/v1/faucet", "")).await },
+        )
+        .await;
+    let Err(stopped) = tried else {
+        panic!("the helper returned instead of failing the test: {tried:?}");
+    };
+    let panic = stopped.try_into_panic().expect("the helper panicked");
+    let message = panic
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| panic.downcast_ref::<&str>().map(|m| (*m).to_owned()))
+        .expect("a panic message");
+    assert!(
+        message.contains("POST /v1/faucet") && message.contains("503 resuming"),
+        "the failure names the method, the target and the answer: {message}"
+    );
+    assert_eq!(
+        nonces.lock().expect("the nonces").len(),
+        100,
+        "the helper sent every one of its 100 tries before it failed"
+    );
 }
 
 fn credits_follow_the_utc_day(
