@@ -78,12 +78,27 @@ for want in "FBX_SECRETS=$(printf '%q' "$secrets_abs")" "FBX_ENVIRONMENT=local" 
 done
 modes="$(stat -c '%a %n' "$FBX_SECRETS" "$FBX_SECRETS"/* | awk '{print $1}' | sort -u | tr '\n' ' ')"
 [ "$modes" = "600 700 " ] || { echo "FAIL: the secrets are not owner-only: modes $modes" >&2; exit 1; }
+for sourced in databases.env storage.env; do
+  if grep -qvE '^[A-Z_][A-Z0-9_]*=[A-Za-z0-9]+$' "$FBX_SECRETS/$sourced"; then
+    echo "FAIL: $sourced has a line that is not NAME=letters-and-digits, so the smoke cannot source it as shell" >&2; exit 1
+  fi
+done
 minio_root="$(sed -n 's/^MINIO_ROOT_PASSWORD=//p' "$FBX_SECRETS/minio.env")"
 shown="$(printf 'RootPass: %s\npostgres://postgres:%s@postgres\n' "$minio_root" "$minio_root" | redact)"
 if grep -qF "$minio_root" <<<"$shown"; then echo "FAIL: a dumped log would show a secret" >&2; exit 1; fi
 echo "PASS: the secrets are readable by their owner alone (the directory 700, each file 600); make-secrets refuses a partial or unreadable directory, leaving it as it was, and refuses root; a dumped log shows no secret"
 
 must "PostgreSQL did not start" timeout 300 "${compose[@]}" up -d --wait --quiet-pull postgres
+databases_script="$(timeout 60 "${compose[@]}" config --format json | python3 -c '
+import json, sys
+service = json.load(sys.stdin)["services"]["databases"]
+if service["entrypoint"] != ["sh", "-c"] or service["user"] != "postgres" or len(service["command"]) != 1:
+    sys.exit("the databases service is not one sh -c script run as postgres")
+sys.stdout.write(service["command"][0].replace("$$", "$"))
+')"
+databases_setup() {
+  timeout 120 "${compose[@]}" exec -T -u postgres postgres sh -c 'set -a; . /dev/stdin; set +a; exec sh -c "$1"' fbx-databases-setup "$databases_script"
+}
 pg() {
   timeout 30 "${compose[@]}" exec -T postgres psql -v ON_ERROR_STOP=1 -U postgres -tAc "$1"
 }
@@ -98,7 +113,7 @@ while [ "$SECONDS" -lt "$end" ]; do
   sleep 0.2
 done
 [ "$held" = 1 ] || { echo "FAIL: the lock that stalls the role's comment was never taken" >&2; exit 1; }
-rc=0; timeout 120 "${compose[@]}" run --rm -T -e "PGOPTIONS=-c lock_timeout=2s" databases >"$work/databases.err" 2>&1 || rc=$?
+rc=0; databases_setup < <(cat "$FBX_SECRETS/databases.env"; echo "PGOPTIONS='-c lock_timeout=2s'") >"$work/databases.err" 2>&1 || rc=$?
 ended="$(pg "SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation, LATERAL pg_terminate_backend(l.pid) t WHERE c.relname = 'pg_shdescription' AND l.mode = 'ShareLock' AND l.granted AND t")"
 [ "$ended" = 1 ] || { echo "FAIL: the lock that stalls the role's comment was not still held when the setup ran (ended $ended)" >&2; exit 1; }
 wait "$holder" || true
@@ -108,6 +123,10 @@ wait "$holder" || true
   || { echo "FAIL: a database setup that failed after creating fbx_keys left it behind" >&2; exit 1; }
 
 must "the stack did not start" timeout 1500 "${compose[@]}" up -d --build --quiet-pull
+databases_id="$(timeout 30 "${compose[@]}" ps -a -q databases)"
+ran="$(timeout 30 docker inspect --format '{{json .Config.Cmd}}' "$databases_id" | python3 -c 'import json, sys; sys.stdout.write(json.load(sys.stdin)[0])')"
+[ "$ran" = "$databases_script" ] \
+  || { echo "FAIL: the database setup the smoke runs in the postgres container is not the script the databases service ran" >&2; exit 1; }
 port="$(timeout 30 "${compose[@]}" port exchange 8081 | sed 's/.*://')"
 [ -n "$port" ] || { echo "FAIL: the front has no published port" >&2; exit 1; }
 
@@ -208,11 +227,14 @@ app_mc ls app/fbx-journal >/dev/null \
 archived_before="$(segment_count)"
 must "identity could not be given to postgres" pg "ALTER DATABASE identity OWNER TO postgres"
 must "the database setup refuses a password with an apostrophe" \
-  timeout 120 "${compose[@]}" run --rm -T -e "FBX_KEYS_PASSWORD=it's a pass" databases
+  databases_setup < <(cat "$FBX_SECRETS/databases.env"; echo "FBX_KEYS_PASSWORD='it'\''s a pass'")
 must "fbx_keys cannot sign in with the apostrophe password the setup gave it" \
-  timeout 60 "${compose[@]}" run --rm -T --no-deps --entrypoint psql -e "PGPASSWORD=it's a pass" databases \
-  -h postgres -U fbx_keys -d identity -tAc "SELECT 1"
-must "the database setup does not run a second time" timeout 120 "${compose[@]}" run --rm -T databases
+  timeout 60 "${compose[@]}" exec -T -u postgres -e "PGPASSWORD=it's a pass" postgres \
+  psql -h postgres -U fbx_keys -d identity -tAc "SELECT 1"
+denied "fbx_keys signing in with a password the setup did not give it" "password authentication failed" \
+  timeout 60 "${compose[@]}" exec -T -u postgres -e "PGPASSWORD=its a pass" postgres \
+  psql -h postgres -U fbx_keys -d identity -tAc "SELECT 1"
+must "the database setup does not run a second time" databases_setup <"$FBX_SECRETS/databases.env"
 owner="$(pg "SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = 'identity'")"
 [ "$owner" = fbx_keys ] || { echo "FAIL: a second database setup left identity owned by $owner" >&2; exit 1; }
 must "the databases allow unexpected roles to connect or grant a probe role access" pg "
@@ -236,7 +258,7 @@ echo "PASS: only the writer can connect to journal and only fbx_keys can connect
 echo "PASS: the bucket keeps every object in compliance mode for 1 day, so even the storage root cannot delete a version; the exchange's user can use it, and is denied making a bucket or reading another; a second storage setup strips a broader policy without removing the user (its service account survives), and refuses a user in a group before touching its secret; the database setup makes fbx_keys in one transaction, takes any password, and gives identity back to it on a second run"
 
 feed_rc=0
-feed="$(timeout 120 "${compose[@]}" run --rm --no-deps -T exchange check-feed 2>"$work/feed.err")" || feed_rc=$?
+feed="$(timeout 120 "${compose[@]}" exec -T exchange /usr/local/bin/fbx-exchange check-feed 2>"$work/feed.err")" || feed_rc=$?
 why="$(grep '^fbx-exchange:' "$work/feed.err" || true)"
 case "$feed_rc" in
   0) echo "PASS: the image reads the live Coinbase level-1 book over verified TLS, and the quote passes rule 3 on the host's clock: $feed" ;;
