@@ -250,6 +250,14 @@ rules of section 1. It never reads the writer's live state.
 - **The rebuild budget.** Slice A's spike measures the scan's time per million records on the
   certification host. If a full scan of the expected pilot journal would push a restore past
   spec 1's one-hour target (Records 6, "Targets"), a projection checkpoint is decision 4.
+  **Measured 2026-11-17** on the build box, in a release build, with the test PostgreSQL and a
+  local MinIO, on a synthetic journal of 300,000 records cut into segments of 10 records:
+  reading, parsing and chain-checking the records took 14.3 s (about 48 s per million); fetching
+  and comparing every segment, 32 at a time, took 12.2 s for 30,000 segments (about 41 s per
+  100,000); listing the bucket took 1.2 s for 30,000 keys. So a million records in segments of
+  10 take about 1.5 minutes here, far inside one hour, and decision 4 is not needed at this
+  size. The same measurement on the certification host, against S3, is still due before the
+  pilot: a fetch from S3 takes longer than one from a local MinIO.
 
 No field needs new data, with one gap: an immediate modify's `expected` (section 1). Decision 1
 asks Rahul whether to journal it.
