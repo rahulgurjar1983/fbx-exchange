@@ -5213,6 +5213,12 @@ async fn the_key_management_limit_refills() {
         429,
         "on a still clock the burst of one is spent"
     );
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        p.make(&Value::Null).await.0,
+        429,
+        "150 ms of real time on a still service clock brings no token back"
+    );
     clock.advance(Duration::from_millis(99));
     assert_eq!(
         p.make(&Value::Null).await.0,
