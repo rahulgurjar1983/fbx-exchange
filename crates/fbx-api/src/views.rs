@@ -1603,3 +1603,239 @@ async fn follow(
     }
     Ok(Ok(head))
 }
+
+#[cfg(test)]
+mod tests {
+    use fbx_core::engine::TimeInForce;
+    use fbx_core::{AccountId, Lots, Price, Side};
+    use fbx_journal::{Body, Chain, Generation, Position, RecordedOutcome, UtcMicros};
+
+    use super::{FillQuery, OrderQuery, Projection, StatusFilter};
+
+    const A: AccountId = AccountId::new(1);
+    const B: AccountId = AccountId::new(2);
+    const ORDERS: u64 = 2_000;
+    const SLACK: u64 = 2;
+
+    struct Fixture {
+        projection: Projection,
+        chain: Chain,
+        time: u64,
+        head: Position,
+        last_order: u64,
+        last_time: u64,
+        busy: u64,
+    }
+
+    impl Fixture {
+        fn write(&mut self, account: Option<AccountId>, body: Body) -> Position {
+            self.time = self.time.checked_add(1).expect("a later time");
+            let record = self
+                .chain
+                .append(UtcMicros::new(self.time), account, body)
+                .expect("a record");
+            let hash = record.hash().expect("a hash");
+            self.projection
+                .apply(&record, hash.as_bytes())
+                .expect("a record of the chain");
+            self.head = record.position;
+            record.position
+        }
+
+        fn place(&mut self, account: AccountId, client_id: u64, lots: u64) -> u64 {
+            self.write(
+                Some(account),
+                Body::OrderAccepted {
+                    client_id,
+                    side: Side::Buy,
+                    price: Price::new(9_900_000),
+                    lots: Lots::new(lots),
+                    tif: TimeInForce::GoodTillCancelled,
+                    reference: Some(Price::new(10_000_000)),
+                },
+            )
+            .seq()
+        }
+
+        fn fill(&mut self, order: u64) {
+            let batch = self.head;
+            self.write(
+                None,
+                Body::Outcome {
+                    batch,
+                    outcome: RecordedOutcome::Clear {
+                        price: Price::new(9_900_000),
+                        volume: Lots::new(1),
+                    },
+                    curves: vec![(Price::new(9_900_000), Lots::new(1), Lots::new(1))],
+                    clock_error_ns: 0,
+                },
+            );
+            self.write(
+                Some(B),
+                Body::Fill {
+                    order,
+                    lots: Lots::new(1),
+                    price: Price::new(9_900_000),
+                    fee: 0,
+                },
+            );
+        }
+
+        fn orders(&self, q: &OrderQuery) -> (usize, u64) {
+            self.projection.take_visits();
+            let (page, _) = self.projection.orders_page(A, self.head.seq(), q, None);
+            (page.len(), self.projection.take_visits())
+        }
+
+        fn fills(&self, account: AccountId, q: &FillQuery) -> (usize, u64) {
+            self.projection.take_visits();
+            let (page, _) = self.projection.fills_page(account, self.head.seq(), q);
+            (page.len(), self.projection.take_visits())
+        }
+    }
+
+    fn fixture() -> Fixture {
+        let (chain, launch) =
+            Chain::launch(Generation::new(7), UtcMicros::new(1), 1).expect("a launch");
+        let mut projection = Projection::new(4_000);
+        let hash = launch.hash().expect("a hash");
+        projection
+            .apply(&launch, hash.as_bytes())
+            .expect("the launch");
+        let mut f = Fixture {
+            projection,
+            chain,
+            time: 1,
+            head: launch.position,
+            last_order: 0,
+            last_time: 0,
+            busy: 0,
+        };
+        for client_id in 1..=ORDERS {
+            let id = f.place(A, client_id, 1);
+            if client_id < ORDERS {
+                f.write(
+                    Some(A),
+                    Body::OrderCancelled {
+                        order: id,
+                        queued_at: None,
+                    },
+                );
+            }
+            f.last_order = id;
+            f.last_time = f.time;
+        }
+        f.busy = f.place(B, 1, ORDERS);
+        for _ in 0..=fbx_budget::HISTORY_PAGE_MAX {
+            f.fill(f.busy);
+        }
+        f
+    }
+
+    fn orders(status: StatusFilter) -> OrderQuery {
+        OrderQuery {
+            status,
+            client_id: None,
+            start: None,
+            end: None,
+            limit: 1,
+            after: None,
+        }
+    }
+
+    #[test]
+    fn a_page_visits_about_its_limit_and_nested_lists_are_capped() {
+        let f = fixture();
+        let cases = [
+            ("the one open order", orders(StatusFilter::Open), 1),
+            ("no filter", orders(StatusFilter::All), 1),
+            ("closed", orders(StatusFilter::Closed), 1),
+            (
+                "the last client id",
+                OrderQuery {
+                    client_id: Some(ORDERS),
+                    ..orders(StatusFilter::All)
+                },
+                1,
+            ),
+            (
+                "an unused client id",
+                OrderQuery {
+                    client_id: Some(ORDERS + 1),
+                    ..orders(StatusFilter::All)
+                },
+                0,
+            ),
+            (
+                "from the last order's time",
+                OrderQuery {
+                    start: Some(f.last_time),
+                    ..orders(StatusFilter::All)
+                },
+                1,
+            ),
+            (
+                "before the first order's time",
+                OrderQuery {
+                    end: Some(2),
+                    ..orders(StatusFilter::All)
+                },
+                0,
+            ),
+            (
+                "after the next to last order",
+                OrderQuery {
+                    after: Some(f.last_order - 2),
+                    ..orders(StatusFilter::All)
+                },
+                1,
+            ),
+        ];
+        for (what, q, found) in cases {
+            let (len, visits) = f.orders(&q);
+            assert_eq!(len, found, "{what}");
+            assert!(visits <= 1 + SLACK, "{what}: visited {visits} entries");
+        }
+        let one = FillQuery {
+            order: Some(f.busy),
+            start: None,
+            end: None,
+            limit: 1,
+            after: None,
+        };
+        let (len, visits) = f.fills(B, &one);
+        assert_eq!(len, 1, "one fill of the busy order");
+        assert!(visits <= 1 + SLACK, "fills: visited {visits}");
+        let (len, visits) = f.fills(A, &FillQuery { order: None, ..one });
+        assert_eq!(len, 0, "the account with no fills");
+        assert!(visits <= SLACK, "no fills: visited {visits}");
+        f.projection.take_visits();
+        let view = f
+            .projection
+            .order_json(f.busy, f.head.seq(), true, None)
+            .expect("the busy order");
+        let visits = f.projection.take_visits();
+        let cap = fbx_budget::HISTORY_PAGE_MAX;
+        let shown = view["fills"].as_array().map(Vec::len);
+        assert_eq!(
+            (
+                shown,
+                view["fill_count"].as_u64(),
+                view["fills_more"].as_str()
+            ),
+            (
+                Some(usize::try_from(cap).expect("a length")),
+                Some(cap + 1),
+                Some(format!("/v1/fills?order={}", f.busy).as_str())
+            ),
+            "the first fills, the total and where the rest are"
+        );
+        assert!(visits <= cap + SLACK, "one order: visited {visits}");
+        assert_eq!(
+            view["filled_lots"].as_u64(),
+            Some(cap + 1),
+            "the totals count every fill"
+        );
+    }
+}

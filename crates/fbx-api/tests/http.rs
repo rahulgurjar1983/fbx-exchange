@@ -14210,7 +14210,10 @@ async fn views_server_manual(interval: Duration) -> Views {
 }
 
 async fn views_server_on(interval: Duration, clock: Option<Arc<ManualClock>>) -> Views {
-    let p = parts().await;
+    Box::pin(views_on(parts().await, interval, clock)).await
+}
+
+async fn views_on(p: Parts, interval: Duration, clock: Option<Arc<ManualClock>>) -> Views {
     let db = JournalDb::connect(&p.journal_url, "http", p.lease)
         .await
         .expect("the lease is free");
@@ -14221,7 +14224,7 @@ async fn views_server_on(interval: Duration, clock: Option<Arc<ManualClock>>) ->
 }
 
 async fn views_serving(
-    p: Parts,
+    parts: Parts,
     writer: Writer,
     interval: Duration,
     clock: Option<Arc<ManualClock>>,
@@ -14236,10 +14239,10 @@ async fn views_serving(
         seal_interval: interval,
         custody_lease: fbx_budget::CUSTODY_LEASE,
     };
-    let s = match &clock {
+    let server = match &clock {
         Some(c) => {
             let serving = serve_writer_with_feed(
-                p,
+                parts,
                 Arc::clone(c),
                 config(),
                 writer,
@@ -14251,7 +14254,7 @@ async fn views_serving(
         }
         None => {
             Box::pin(serve_writer_with_feed(
-                p,
+                parts,
                 Arc::new(SystemClock::with_health(HEALTHY)),
                 config(),
                 writer,
@@ -14264,11 +14267,11 @@ async fn views_serving(
     };
     let keys = async {
         if fund {
-            (trader(&s, A).await, trader(&s, B).await)
+            (trader(&server, A).await, trader(&server, B).await)
         } else {
             (
-                s.key(A, Scope::Trade, &[]).await,
-                s.key(B, Scope::Trade, &[]).await,
+                server.key(A, Scope::Trade, &[]).await,
+                server.key(B, Scope::Trade, &[]).await,
             )
         }
     };
@@ -14277,7 +14280,7 @@ async fn views_serving(
         None => keys.await,
     };
     let v = Views {
-        s,
+        s: server,
         feed,
         clock,
         a,
@@ -14290,14 +14293,19 @@ async fn views_serving(
 impl Views {
     /// Waits until the views have scanned the chain at start: ready, or broken.
     async fn until_built(&self) {
+        let mut last = (0, Value::Null);
         for _ in 0..200 {
             let (status, m) = self.s.call_unsigned("GET", "/v1/markets").await;
             if status == 200 && m["views"]["state"] != "building" {
                 return;
             }
+            last = (status, m);
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        panic!("the views never finished their first scan");
+        panic!(
+            "the views never finished their first scan: {} {}",
+            last.0, last.1
+        );
     }
 
     fn now(&self) -> UtcMicros {
@@ -15370,8 +15378,45 @@ async fn recovered_views() -> RecoveredViews {
     let stale = page["next"].as_str().expect("a cursor").to_owned();
     let clock = v.clock.clone();
     let parts = stop_views(v).await;
+    let (parent, recovery) = orphan_after(&parts, refusal).await;
+    let v = Box::pin(restarted_views(parts, clock)).await;
+    let mut later = Vec::new();
+    for c in 6..40 {
+        let (_, open) = v.call(&v.a, "GET", "/v1/orders/open", Value::Null).await;
+        let next = open["watermark"]["seq"].as_u64().expect("a head") + 1;
+        assert!(next <= reused, "the new chain passed {reused} at {next}");
+        if (reused - next) % 2 == 1 {
+            let (status, _) = v
+                .call(&v.a, "DELETE", "/v1/orders/900000000", json!({}))
+                .await;
+            assert_eq!(status, 409, "one refusal record moves the head by one");
+            continue;
+        }
+        let id = v.place_id(&v.a, c, "buy", 9_900_000, 1).await;
+        later.push(id);
+        if id == reused {
+            break;
+        }
+    }
+    later.push(v.place_id(&v.a, 40, "buy", 9_900_000, 1).await);
+    RecoveredViews {
+        v,
+        g1,
+        survivors,
+        orphaned,
+        later,
+        stale,
+        reused,
+        recovery: json!({"gen": format!("{:032x}", recovery.position.generation().get()), "seq": recovery.position.seq()}),
+        parent: json!({"gen": format!("{:032x}", parent.position.generation().get()), "seq": parent.position.seq()}),
+    }
+}
+
+/// Loses the region past `tail` and writes a recovery from it in `G2`: the parent record and the
+/// recovery record.
+async fn orphan_after(parts: &Parts, tail: u64) -> (Record, Record) {
     let admin = connect(&parts.journal_admin).await;
-    let tail = i64::try_from(refusal).expect("seq");
+    let tail = i64::try_from(tail).expect("seq");
     let line: String = admin
         .query_one("SELECT line FROM journal WHERE seq = $1", &[&tail])
         .await
@@ -15407,38 +15452,8 @@ async fn recovered_views() -> RecoveredViews {
         .await
         .expect("append");
     drop(db);
-    expire_writer_lease(&parts).await;
-    let v = Box::pin(restarted_views(parts, clock)).await;
-    let mut later = Vec::new();
-    for c in 6..40 {
-        let (_, open) = v.call(&v.a, "GET", "/v1/orders/open", Value::Null).await;
-        let next = open["watermark"]["seq"].as_u64().expect("a head") + 1;
-        assert!(next <= reused, "the new chain passed {reused} at {next}");
-        if (reused - next) % 2 == 1 {
-            let (status, _) = v
-                .call(&v.a, "DELETE", "/v1/orders/900000000", json!({}))
-                .await;
-            assert_eq!(status, 409, "one refusal record moves the head by one");
-            continue;
-        }
-        let id = v.place_id(&v.a, c, "buy", 9_900_000, 1).await;
-        later.push(id);
-        if id == reused {
-            break;
-        }
-    }
-    later.push(v.place_id(&v.a, 40, "buy", 9_900_000, 1).await);
-    RecoveredViews {
-        v,
-        g1,
-        survivors,
-        orphaned,
-        later,
-        stale,
-        reused,
-        recovery: json!({"gen": format!("{:032x}", recovery.position.generation().get()), "seq": recovery.position.seq()}),
-        parent: json!({"gen": format!("{:032x}", parent.position.generation().get()), "seq": parent.position.seq()}),
-    }
+    expire_writer_lease(parts).await;
+    (parent, recovery)
 }
 
 async fn pages(v: &Views, key: &Key, first: &str) -> Vec<Value> {
@@ -16064,19 +16079,91 @@ async fn order_views_are_rebuilt_from_the_whole_verified_chain() {
     );
     v.place_id(&v.a, 3, "buy", 9_700_000, 1).await;
     let after = every_view(&v, &v.a).await;
+    let v = Box::pin(restored_past_a_recovery(v, &clock, covers, &after)).await;
+    Box::pin(building_until_the_head(v, &clock, filled, &after)).await;
+}
+
+/// Orphans two orders placed after `after` was read, restores from the snapshot `covers` past
+/// the recovery, and checks the views are `after` and the orphans no orders.
+async fn restored_past_a_recovery(
+    v: Views,
+    clock: &Arc<ManualClock>,
+    covers: Position,
+    after: &[Value],
+) -> Views {
+    let (_, open) = v.call(&v.a, "GET", "/v1/orders/open", Value::Null).await;
+    let tail = open["watermark"]["seq"].as_u64().expect("a head");
+    let mut orphaned = Vec::new();
+    for c in 4..=5 {
+        orphaned.push(v.place_id(&v.a, c, "buy", 9_700_000, 1).await);
+    }
     let parts = stop_views(v).await;
-    let v = Box::pin(restarted_views(parts, Some(Arc::clone(&clock)))).await;
-    let start = v.s.app.rebuild_views_for_test();
-    let (status, building) = v.call(&v.a, "GET", "/v1/orders", Value::Null).await;
+    orphan_after(&parts, tail).await;
+    let db = JournalDb::connect(&parts.journal_url, "recovered", parts.lease)
+        .await
+        .expect("the lease is free");
+    let recovered = Writer::start(
+        db,
+        parts.store.clone(),
+        G1,
+        clock.now_utc(),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("a restore past a recovery");
     assert_eq!(
-        (
-            status,
-            building["code"].as_str(),
-            building["state"].as_str()
-        ),
-        (503, Some("records"), Some("building")),
-        "no view is served before the scan reaches the head: {building}"
+        recovered.restored_from(),
+        Some(covers),
+        "the writer restored from the snapshot again"
     );
+    let v = Box::pin(views_serving(
+        parts,
+        recovered,
+        Duration::from_hours(1),
+        Some(Arc::clone(clock)),
+        false,
+    ))
+    .await;
+    assert_eq!(
+        every_view(&v, &v.a).await,
+        after,
+        "a restore past a recovery gives the same views and no orphaned entry"
+    );
+    for id in &orphaned {
+        let (status, answer) = v
+            .call(&v.a, "GET", &format!("/v1/orders/{id}"), Value::Null)
+            .await;
+        assert_eq!(
+            (status, answer["code"].as_str()),
+            (404, Some("not_found")),
+            "an orphaned order is no order: {answer}"
+        );
+    }
+    v
+}
+
+/// Restarts `v` holding the scan: every projection-backed route answers `building` until it
+/// reaches the head, then the views are `after` again.
+async fn building_until_the_head(v: Views, clock: &Arc<ManualClock>, filled: u64, after: &[Value]) {
+    let parts = stop_views(v).await;
+    let v = Box::pin(restarted_views(parts, Some(Arc::clone(clock)))).await;
+    let start = v.s.app.rebuild_views_for_test();
+    for target in [
+        "/v1/orders".to_owned(),
+        format!("/v1/orders/{filled}"),
+        "/v1/fills".to_owned(),
+    ] {
+        let (status, building) = v.call(&v.a, "GET", &target, Value::Null).await;
+        assert_eq!(
+            (
+                status,
+                building["code"].as_str(),
+                building["state"].as_str()
+            ),
+            (503, Some("records"), Some("building")),
+            "{target}: no view is served before the scan reaches the head: {building}"
+        );
+    }
     assert_eq!(v.markets().await["views"], json!({"state": "building"}));
     start.send(()).expect("release the scan");
     let mut again = Vec::new();
@@ -16467,6 +16554,257 @@ async fn a_broken_journal_stops_every_view_with_one_answer() {
     });
     until_views(&v, "broken").await;
     every_route_is_broken_at(&v, id, &position_token(&v.s.generation, written)).await;
+}
+
+async fn until_accepted_past(admin: &tokio_postgres::Client, after: u64, count: i64) -> u64 {
+    for _ in 0..400 {
+        let accepted: i64 = admin
+            .query_one(
+                "SELECT count(*) FROM journal WHERE seq > $1 AND (line::jsonb ->> 'kind') = 'order_accepted'",
+                &[&i64::try_from(after).expect("seq")],
+            )
+            .await
+            .expect("the accepted")
+            .get(0);
+        if accepted >= count {
+            let tail: i64 = admin
+                .query_one("SELECT max(seq) FROM journal", &[])
+                .await
+                .expect("the tail")
+                .get(0);
+            return u64::try_from(tail).expect("seq");
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the orders never reached the journal");
+}
+
+#[tokio::test]
+async fn a_read_never_sees_a_page_that_breaks() {
+    let v = Box::pin(views_server_manual(Duration::from_hours(1))).await;
+    let clock = v.clock.clone().expect("a manual clock");
+    let id = v.place_id(&v.a, 1, "buy", 9_900_000, 1).await;
+    let admin = connect(&v.s.parts.journal_admin).await;
+    let (read_held, release_read) = v.s.app.hold_next_read_for_test();
+    let read = v.s.call(&v.a, "GET", "/v1/orders", Value::Null);
+    let drive = async {
+        read_held.await.expect("the read reaches its hold");
+        let (follow_held, release_follow) = v.s.app.hold_next_follow_for_test();
+        v.fresh();
+        let placing = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(
+                v.s.call(&v.a, "POST", "/v1/orders", order(2, "buy", 9_900_000, 1)),
+                v.s.call(&v.a, "POST", "/v1/orders", order(3, "buy", 9_900_000, 1)),
+            )
+        });
+        let planting = async {
+            let tail = until_accepted_past(&admin, id, 2).await;
+            plant_a_fill(&v.s.parts, tail, id).await;
+            ticking(&clock, follow_held)
+                .await
+                .expect("the follow step holds the page it took");
+            tail
+        };
+        let (_, tail) = tokio::join!(placing, planting);
+        release_read.send(()).expect("release the read");
+        (tail, release_follow)
+    };
+    let ((status, answer), (tail, release_follow)) =
+        tokio::time::timeout(Duration::from_mins(1), async { tokio::join!(read, drive) })
+            .await
+            .expect("the race ends");
+    let at = position_token(&v.s.generation, tail);
+    assert_eq!(
+        (
+            status,
+            answer["code"].as_str(),
+            answer["state"].as_str(),
+            answer["at"].clone()
+        ),
+        (503, Some("records"), Some("broken"), json!(at)),
+        "a read racing a page that breaks never sees the page's earlier records: {answer}"
+    );
+    release_follow.send(()).expect("release the follow step");
+    until_views(&v, "broken").await;
+    every_route_is_broken_at(&v, id, &at).await;
+}
+
+/// Swaps the records at `first` and the next, chains every later row again, and writes each
+/// segment holding them to the bucket from the journal, so only the record order is wrong.
+async fn swap_and_reseal(parts: &Parts, first: u64) {
+    let admin = connect(&parts.journal_admin).await;
+    let from = i64::try_from(first).expect("seq");
+    let rows = admin
+        .query(
+            "SELECT seq, line FROM journal WHERE seq >= $1 ORDER BY seq",
+            &[&from],
+        )
+        .await
+        .expect("the rows");
+    let mut records: Vec<Record> = rows
+        .iter()
+        .map(|row| Record::parse_line(&row.get::<_, String>(1)).expect("a record"))
+        .collect();
+    let (one, two) = (records[0].clone(), records[1].clone());
+    records[0].account = two.account;
+    records[0].body = two.body;
+    records[1].account = one.account;
+    records[1].body = one.body;
+    let mut prev = records[0].prev;
+    for record in &mut records {
+        record.prev = prev;
+        prev = record.hash().expect("a hash");
+        admin
+            .execute(
+                "UPDATE journal SET line = $1, hash = $2 WHERE seq = $3",
+                &[
+                    &record.to_line().expect("a line"),
+                    &prev.as_bytes().to_vec(),
+                    &i64::try_from(record.position.seq()).expect("seq"),
+                ],
+            )
+            .await
+            .expect("chain the row again");
+    }
+    let s3 = s3_at(&env("FBX_TEST_S3_ENDPOINT"));
+    let segments = admin
+        .query(
+            "SELECT first, last FROM segment WHERE last >= $1 ORDER BY first",
+            &[&from],
+        )
+        .await
+        .expect("the segments");
+    for segment in segments {
+        let held: Vec<Record> = admin
+            .query(
+                "SELECT line FROM journal WHERE seq >= $1 AND seq <= $2 ORDER BY seq",
+                &[&segment.get::<_, i64>(0), &segment.get::<_, i64>(1)],
+            )
+            .await
+            .expect("the segment's rows")
+            .iter()
+            .map(|row| Record::parse_line(&row.get::<_, String>(0)).expect("a record"))
+            .collect();
+        let cut = Segment::cut(&held).expect("a segment");
+        s3.put_object()
+            .bucket(&parts.bucket)
+            .key(cut.key().to_string())
+            .body(cut.bytes().to_vec().into())
+            .send()
+            .await
+            .expect("the segment as the journal holds it");
+    }
+}
+
+#[tokio::test]
+async fn two_fills_out_of_order_break_the_views() {
+    let interval = Duration::from_hours(1);
+    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+    let v = Box::pin(views_on(
+        unlocked_parts().await,
+        interval,
+        Some(Arc::clone(&clock)),
+    ))
+    .await;
+    let buy = v.place_id(&v.a, 1, "buy", 10_000_000, 1).await;
+    v.place_id(&v.b, 1, "sell", 10_000_000, 1).await;
+    v.to_next_seal(interval, true).await;
+    until_filled(&v, &v.a, buy, 1).await;
+    let first: i64 = connect(&v.s.parts.journal_admin)
+        .await
+        .query_one(
+            "SELECT min(seq) FROM journal WHERE (line::jsonb ->> 'kind') = 'fill'",
+            &[],
+        )
+        .await
+        .expect("the first fill")
+        .get(0);
+    let first = u64::try_from(first).expect("seq");
+    let start = v.s.app.rebuild_views_for_test();
+    swap_and_reseal(&v.s.parts, first).await;
+    start.send(()).expect("release the scan");
+    let at = position_token(&v.s.generation, first + 1);
+    until_views(&v, "broken").await;
+    every_route_is_broken_at(&v, buy, &at).await;
+}
+
+#[tokio::test]
+async fn a_journal_short_of_the_acknowledged_head_breaks_the_views() {
+    let v = Box::pin(views_server_manual(Duration::from_hours(1))).await;
+    let id = v.place_id(&v.a, 1, "buy", 9_900_000, 1).await;
+    v.place_id(&v.a, 2, "buy", 9_900_000, 1).await;
+    let start = v.s.app.rebuild_views_for_test();
+    let admin = connect(&v.s.parts.journal_admin).await;
+    let last: i64 = admin
+        .query_one("SELECT max(last) FROM segment", &[])
+        .await
+        .expect("the archived head")
+        .get(0);
+    admin
+        .execute("DELETE FROM journal WHERE seq >= $1", &[&last])
+        .await
+        .expect("lose the journal's tail");
+    start.send(()).expect("release the scan");
+    let missing = u64::try_from(last).expect("seq");
+    let at = position_token(&v.s.generation, missing);
+    until_views(&v, "broken").await;
+    every_route_is_broken_at(&v, id, &at).await;
+}
+
+#[tokio::test]
+async fn a_forged_generation_is_not_an_orphan() {
+    let r = Box::pin(recovered_views()).await;
+    let (_, now) = r.v.call(&r.v.a, "GET", "/v1/orders", Value::Null).await;
+    let head = now["watermark"]["seq"].as_u64().expect("a head");
+    let g2 = r.v.s.generation.clone();
+    let forged = "feedfacefeedfacefeedfacefeedface";
+    let cases = [
+        (
+            "a forged generation past the recovery",
+            position_token(forged, r.reused),
+            (400, Some("range"), Some("generation")),
+        ),
+        (
+            "a forged generation past the head",
+            position_token(forged, head + 5),
+            (400, Some("range"), Some("generation")),
+        ),
+        (
+            "the head's generation past the head",
+            position_token(&g2, head + 5),
+            (400, Some("range"), Some("future")),
+        ),
+        (
+            "the orphaned generation",
+            position_token(&r.g1, r.orphaned[0]),
+            (409, Some("off_chain"), Some("after")),
+        ),
+        (
+            "the orphaned generation past the head",
+            position_token(&r.g1, head + 5),
+            (409, Some("off_chain"), Some("after")),
+        ),
+    ];
+    for (what, token, expected) in cases {
+        let (status, answer) =
+            r.v.call(
+                &r.v.a,
+                "GET",
+                &format!("/v1/orders?after={token}"),
+                Value::Null,
+            )
+            .await;
+        let named = if status == 409 {
+            answer["orphaned"].as_str()
+        } else {
+            answer["problem"].as_str()
+        };
+        assert_eq!(
+            (status, answer["code"].as_str(), named),
+            expected,
+            "{what}: {answer}"
+        );
+    }
 }
 
 #[tokio::test]
