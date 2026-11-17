@@ -369,10 +369,18 @@ digits, `_` and `-` only. That is why times are integers and positions are token
   keeps its fold through its newest record, and one after every
   `fbx_budget::FOLD_CHECKPOINT_EVERY` (1,000) of its records. An answer as of the head folds
   nothing; one as of an older position starts from the newest kept fold at or before it and
-  folds fewer than 1,000 of the order's records, so a page folds fewer than `limit` × 1,000.
-  `GET /v1/fills` pages the same way, by position, by `order`, and by outcome time. A read
-  that cannot compute a quantity, which a checked record never yields, answers 503
-  `records_unavailable`.
+  folds fewer than 1,000 of the order's records. A page folds only the orders it shows: whether
+  an entry matches its filters, and whether a next page exists, is read from the indexes, so a
+  page folds fewer than `limit` × 1,000 records. A kept fold holds at most 1,000 requests and
+  the positions of those still queued among them; whether a cancel came from a cancel-all is
+  read from the order's own records. So every kept fold has a size bounded by the list
+  maximum, whatever the order's history. `GET /v1/fills` pages the same way, by position, by
+  `order`, and by outcome time, and folds nothing. The seal fields of `GET /v1/markets` are
+  found by binary search and list at most 100 skips. A read that cannot compute a quantity
+  answers 503 `records_unavailable`. No checked record yields one: a read either repeats, on
+  the same records, a sum the record's check already made, or cannot overflow (an average
+  divides before it scales to 4 places), and the journal encodes no time past the year 9999,
+  so every record time can be written.
 - Each fill: `id` (the `fill` record's position; a buy's is its trade report's transaction id,
   spec 1 rule 13), `order`, `market`, `side`, `batch`, `outcome` (position), `price`, `lots`,
   `quote` (`price × lots` micro-USDT), `fee`, `liquidity`, and `time`: the execution time, the
@@ -403,7 +411,9 @@ digits, `_` and `-` only. That is why times are integers and positions are token
 
 Who: anyone. `{time, clock}`: `time` is the server's synchronised clock now, as the journal
 writes times; `clock` is `{synced, error_ns}` from the last chrony reading (spec 1 Records 7).
-It reflects no record and waits for nothing.
+It reflects no record and waits for nothing. A clock reading that cannot be written as a time
+(after the year 9999) answers 503 `clock`; `seals_at` and `next_at` are then `null`, and the
+seal state shows `paused` with reason `clock`.
 
 ### Seal state in `GET /v1/markets`
 
@@ -662,7 +672,16 @@ means A and B, each with orders, fills and requests, B's interleaved with A's.
     (`an_old_as_of_folds_less_than_one_checkpoint_span`). An order with no fills or requests,
     exactly 1,000 of each, and 1,001 of each shows at most 1,000 of each with the totals in
     `fill_count` and `request_count`, and `fills_more` only past 1,000
-    (`nested_lists_are_capped_at_none_the_cap_and_one_more`).
+    (`nested_lists_are_capped_at_none_the_cap_and_one_more`). A limit-1 page over three orders
+    that each need 999 records folded at its as-of position folds fewer than 1,000, and a
+    limit-2 page fewer than 2,000 (`a_page_folds_only_the_orders_it_shows`). After 5,000
+    queued cancel-alls against one order, its fold and every kept fold hold at most 2,000
+    entries (`a_kept_fold_has_a_bounded_size`). From a pinned seed, an order's records mixing
+    modifies, queued and refused requests, cancel-alls, fills, fee releases and a replace, across
+    a recovery that orphans a suffix, fold from the kept folds to what a full fold gives at
+    every multiple of 1,000 records and one either side (`a_fold_from_a_checkpoint_equals_a_full_fold`).
+    The seal fields over 5,000 outcomes and skips read at most a few hundred records
+    (`seal_state_reads_a_bounded_part_of_history`).
 11. **Two accounts.** For A: lists, counts, embedded fills and requests, every filter and every
     cursor show only A's; B's order id read by A, and as A's `order=` filter, is 404 `not_found`,
     the same as an unknown id; a cursor A builds from B's positions returns only A's entries. A's
@@ -699,11 +718,15 @@ means A and B, each with orders, fills and requests, B's interleaved with A's.
     (`a_journal_short_of_the_acknowledged_head_breaks_the_views`); that position is in the
     new generation when the lost record starts it, is the launch position for an empty
     journal, and when no segment row gives it, `at` is the last record taken with
-    `acknowledged` (`a_short_journal_names_its_first_missing_position`). A fill past an order's
-    remaining lots and a size cut past them are breaks at that record
-    (`a_quantity_that_does_not_fit_is_a_break`). A read held while the
-    projection takes a page whose last record is bad answers 503 `broken`, never the page's
-    earlier records (`a_read_never_sees_a_page_that_breaks`).
+    `acknowledged`, `null` for an empty journal
+    (`a_short_journal_names_its_first_missing_position`). A fill past an order's remaining lots
+    and a size cut past them are breaks at that record (`a_quantity_that_does_not_fit_is_a_break`),
+    and a fill past them in a chain and bucket otherwise whole stops every projection-backed
+    route with the 503 `broken` body at that fill
+    (`a_quantity_that_does_not_fit_breaks_every_route`). No test reaches the read-side 503
+    `records_unavailable`, for the reason section 3 gives. A read held while the projection
+    takes a page whose last record is bad answers 503 `broken`, never the page's earlier
+    records (`a_read_never_sees_a_page_that_breaks`).
 15. **Seal state.** `GET /v1/markets` shows `scheduled` with `next_at`; `awaiting_outcome` with
     the batch while an outcome is held; `paused` `clock` in a clock fault, each `seal_skipped`
     listed; nothing past its watermark. In an outage `GET /v1/markets` answers 503
