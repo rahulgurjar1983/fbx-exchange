@@ -2562,6 +2562,66 @@ mod tests {
         }
     }
 
+    /// Every entry a fold holds: each scalar field counts one, each collection its length and
+    /// the entries of each value it holds. The pattern binds every field, so a new field must
+    /// be counted here before the tests build.
+    fn retained(fold: &Fold) -> usize {
+        let Fold {
+            cut,
+            filled,
+            quote,
+            fees,
+            released,
+            status,
+            ended,
+            replaced_by,
+            requests,
+            shown,
+            request_count,
+            fill_count,
+            updated,
+            cap,
+        } = fold;
+        let scalars: [&dyn std::fmt::Debug; 12] = [
+            cut,
+            filled,
+            quote,
+            fees,
+            released,
+            status,
+            ended,
+            replaced_by,
+            request_count,
+            fill_count,
+            updated,
+            cap,
+        ];
+        let scalars = scalars.len();
+        let nested = requests
+            .iter()
+            .map(entries)
+            .try_fold(0_usize, usize::checked_add)
+            .expect("a count");
+        [scalars, requests.len(), nested, shown.len()]
+            .into_iter()
+            .try_fold(0_usize, usize::checked_add)
+            .expect("a count")
+    }
+
+    fn entries(v: &serde_json::Value) -> usize {
+        let inner: Vec<usize> = match v {
+            serde_json::Value::Array(a) => a.iter().map(entries).collect(),
+            serde_json::Value::Object(m) => m.values().map(entries).collect(),
+            _ => Vec::new(),
+        };
+        inner
+            .into_iter()
+            .try_fold(1_usize, usize::checked_add)
+            .expect("a count")
+    }
+
+    /// A shown cancel request holds 9 entries, plus its row and its queued position; a fold
+    /// has 12 scalars.
     #[test]
     fn a_kept_fold_has_a_bounded_size() {
         let mut f = empty();
@@ -2576,14 +2636,17 @@ mod tests {
             );
         }
         let o = f.projection.orders.get(&order).expect("the order");
-        let bound = nested_cap().expect("a cap") * 2;
+        let per_request = 11;
+        let scalars = 12;
+        let bound = nested_cap()
+            .expect("a cap")
+            .checked_mul(per_request)
+            .and_then(|n| n.checked_add(scalars))
+            .expect("a bound");
         assert_eq!(o.fold.request_count, 5_000, "every request is counted");
         for (i, fold) in std::iter::once(&o.fold).chain(&o.checkpoints).enumerate() {
-            assert!(
-                fold.retained().is_some_and(|n| n <= bound),
-                "fold {i} retains {:?} entries",
-                fold.retained()
-            );
+            let held = retained(fold);
+            assert!(held <= bound, "fold {i} retains {held} entries");
         }
     }
 
@@ -2874,6 +2937,66 @@ mod tests {
             let visits = f.projection.take_visits();
             assert!(fields["last_outcome"].is_object(), "{fields}");
             assert!(visits <= 200, "as of {p}: read {visits} records");
+        }
+    }
+
+    #[test]
+    fn the_seal_state_lists_the_newest_skips() {
+        let shown = fbx_budget::SEAL_SKIPS_SHOWN;
+        for skips in [shown, shown + 1] {
+            let mut f = empty();
+            let seal = f.write(
+                None,
+                Body::Seal {
+                    scheduled: UtcMicros::new(2),
+                    rule_version: 1,
+                    reference: Some(Price::new(10_000_000)),
+                    commitment: Commitment::from_bytes([0; 32]),
+                },
+            );
+            let mut positions = Vec::new();
+            for n in 0..skips {
+                let at = f.write(
+                    None,
+                    Body::SealSkipped {
+                        scheduled: UtcMicros::new(u64::try_from(n).expect("n") + 3),
+                        reason: SkipReason::Clock,
+                    },
+                );
+                positions.push(at.seq());
+            }
+            let listed = |p: u64| -> Vec<u64> {
+                let fields = f.projection.seal_records(p).expect("the seal fields");
+                assert_eq!(
+                    fields["last_seal"]["batch"]["seq"].as_u64(),
+                    Some(seal.seq()),
+                    "{fields}"
+                );
+                fields["skipped"]
+                    .as_array()
+                    .expect("a list")
+                    .iter()
+                    .map(|s| s["position"]["seq"].as_u64().expect("a position"))
+                    .collect()
+            };
+            let newest: Vec<u64> = positions.iter().rev().take(shown).copied().collect();
+            assert_eq!(
+                listed(f.head.seq()),
+                newest,
+                "{skips} skips, as of the head"
+            );
+            let before = positions[skips - 2];
+            let older: Vec<u64> = positions[..skips - 1]
+                .iter()
+                .rev()
+                .take(shown)
+                .copied()
+                .collect();
+            assert_eq!(
+                listed(before),
+                older,
+                "{skips} skips, as of the one before the last"
+            );
         }
     }
 }

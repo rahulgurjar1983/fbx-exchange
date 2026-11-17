@@ -16963,6 +16963,51 @@ async fn a_forged_generation_is_not_an_orphan() {
 }
 
 #[tokio::test]
+async fn a_clock_past_year_9999_is_a_clock_fault() {
+    let v = Box::pin(views_server_manual(Duration::from_hours(1))).await;
+    let clock = v.clock.clone().expect("a manual clock");
+    let id = v.place_id(&v.a, 1, "buy", 9_900_000, 1).await;
+    let before = v.order(&v.a, id).await;
+    assert!(
+        before["phase"]["seals_at"].is_string(),
+        "a representable seal time first: {before}"
+    );
+    assert!(v.markets().await["seal"]["next_at"].is_string());
+    clock.set_now(UtcMicros::new(253_402_300_800_000_000));
+    let (status, time) = v.s.call_unsigned("GET", "/v1/time").await;
+    assert_eq!(
+        (status, time["code"].as_str()),
+        (503, Some("clock")),
+        "{time}"
+    );
+    let (status, m) = v.s.call_unsigned("GET", "/v1/markets").await;
+    assert_eq!(status, 200, "{m}");
+    assert_eq!(
+        (
+            m["seal"]["state"].as_str(),
+            m["seal"]["reason"].as_str(),
+            m["seal"]["next_at"].clone()
+        ),
+        (Some("paused"), Some("clock"), Value::Null),
+        "{m}"
+    );
+    let (status, one) =
+        v.s.call(&v.a, "GET", &format!("/v1/orders/{id}"), Value::Null)
+            .await;
+    assert_eq!(
+        (status, one["phase"].clone()),
+        (200, json!({"state": "unsealed", "seals_at": null})),
+        "{one}"
+    );
+    let (status, list) = v.s.call(&v.a, "GET", "/v1/orders", Value::Null).await;
+    assert_eq!(
+        (status, list["orders"][0]["phase"].clone()),
+        (200, json!({"state": "unsealed", "seals_at": null})),
+        "{list}"
+    );
+}
+
+#[tokio::test]
 async fn market_seal_state_shows_faults_and_skips() {
     let v = views_server(Duration::from_hours(1)).await;
     let m = v.markets().await;
