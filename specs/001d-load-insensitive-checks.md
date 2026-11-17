@@ -97,8 +97,9 @@ did not slow the next call.
   Nothing is retried: a write that timed out may have landed, so the next run reads the state
   again.
 - `check/storage_setup_selftest.sh` proves the bound without MinIO. A stand-in `mc` that hangs on
-  one call must stop the script within the bound, naming that call, after calling it once; a
-  stand-in that answers every call must leave the script passing.
+  one call must stop the script with its own failure and the bound's line naming that call,
+  made once and last. A stand-in that answers every call must leave the script passing. The
+  selftest sets no deadline of its own beyond a 120 s guard against a hang.
 
 ## Verify
 
