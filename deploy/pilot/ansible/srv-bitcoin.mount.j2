@@ -1,0 +1,11 @@
+[Unit]
+Description=The fbx pilot node volume
+
+[Mount]
+What=/dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_{{ node_volume_id | replace('-', '') }}
+Where={{ node_mount }}
+Type=ext4
+Options=noatime,nodev,nosuid,noexec
+
+[Install]
+WantedBy=multi-user.target
