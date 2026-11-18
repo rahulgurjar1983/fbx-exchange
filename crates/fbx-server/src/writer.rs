@@ -22,6 +22,8 @@ use crate::ledgers::{
 use crate::replay::{Lease, replay};
 use crate::snapshot;
 
+use self::stop::Stop;
+
 /// The version of the market rules this writer seals and clears under.
 pub const RULE_VERSION: u32 = 1;
 
@@ -104,7 +106,7 @@ pub struct Writer {
     book: Book,
     restored_from: Option<Position>,
     passed_over: Vec<(Position, String)>,
-    stopped: bool,
+    stop: Stop,
     launched: bool,
     found: Position,
     asks: BTreeMap<String, BTreeSet<AccountId>>,
@@ -116,11 +118,55 @@ pub struct Writer {
 /// clock is not trusted (spec 1 Records 7).
 type Stamp = dyn FnMut() -> Option<(UtcMicros, u64)> + Send;
 
-/// Proof that the writer's stop latch is set: only [`Writer::latch`] makes one, and only
-/// [`Writer::unlatch`] or [`Writer::unlatch_refused`] clears the latch. Dropping it, as an error
-/// or a dropped call does, leaves the writer stopped (spec 1s section 4).
-#[must_use]
-struct Latch(());
+mod stop {
+    use crate::error::WriterError;
+
+    /// Proof that the writer's stop latch is set: only [`Stop::latch`] makes one, and only
+    /// [`Stop::unlatch`] or [`Stop::unlatch_refused`] clears the latch. Dropping it, as an error
+    /// or a dropped call does, leaves the writer stopped (spec 1s section 4).
+    #[must_use]
+    pub(super) struct Latch(());
+
+    /// The writer's stop flag. It is private to this module, so the writer sets it only through
+    /// [`Stop::latch`] and clears it only through [`Stop::unlatch`] and [`Stop::unlatch_refused`].
+    #[derive(Debug, Default)]
+    pub(super) struct Stop {
+        stopped: bool,
+    }
+
+    impl Stop {
+        /// Whether the writer has stopped.
+        pub(super) const fn is_stopped(&self) -> bool {
+            self.stopped
+        }
+
+        /// Sets the stop latch: the writer counts as stopped until the latch is cleared. The
+        /// only place that sets it.
+        pub(super) fn latch(&mut self) -> Latch {
+            self.stopped = true;
+            Latch(())
+        }
+
+        /// Clears the stop latch after success.
+        #[expect(
+            clippy::needless_pass_by_value,
+            reason = "taking the latch by value is what makes a latch cleared at most once"
+        )]
+        pub(super) fn unlatch(&mut self, latch: Latch) {
+            let Latch(()) = latch;
+            self.stopped = false;
+        }
+
+        /// Clears the stop latch if `e` is a refusal, raised before any change, and returns
+        /// `e`; any other error leaves the writer stopped.
+        pub(super) fn unlatch_refused(&mut self, latch: Latch, e: WriterError) -> WriterError {
+            if e.is_refused() {
+                self.unlatch(latch);
+            }
+            e
+        }
+    }
+}
 
 /// How a start begins: from snapshots or from the launch, with format 2's custody terms, and
 /// with the clock its confirmations are stamped by.
@@ -147,7 +193,7 @@ impl fmt::Debug for Writer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Writer")
             .field("head", &self.chain.head())
-            .field("stopped", &self.stopped)
+            .field("stopped", &self.stop.is_stopped())
             .finish_non_exhaustive()
     }
 }
@@ -416,7 +462,7 @@ impl Writer {
             book,
             restored_from,
             passed_over,
-            stopped: false,
+            stop: Stop::default(),
             launched,
             found: Position::new(generation, 0),
             asks: BTreeMap::new(),
@@ -461,11 +507,11 @@ impl Writer {
                 "an account starting with ff, the ledgers' prefix, under record format 2",
             ));
         }
-        let latch = self.latch();
+        let latch = self.stop.latch();
         let mut tx = Tx::new(self.chain.clone(), now);
         let answer = match self.book.request(&mut tx, request, reference) {
             Ok(answer) => answer,
-            Err(e) => return Err(self.unlatch_refused(latch, e)),
+            Err(e) => return Err(self.stop.unlatch_refused(latch, e)),
         };
         let cached = match request {
             Request::Place(p) => self.book.cached(p.account, p.client_id).map(|(_, at)| at),
@@ -473,7 +519,7 @@ impl Writer {
         };
         let position = tx.first().or(cached).unwrap_or(self.chain.head().position);
         self.commit(tx).await?;
-        self.unlatch(latch);
+        self.stop.unlatch(latch);
         Ok(Handled { position, answer })
     }
 
@@ -496,11 +542,11 @@ impl Writer {
             return Err(WriterError::unexpected("a batch is already sealed"));
         }
         self.book.check_scheduled(scheduled)?;
-        let latch = self.latch();
+        let latch = self.stop.latch();
         let mut tx = Tx::new(self.chain.clone(), now);
         let batch = self.book.seal(&mut tx, scheduled, reference)?;
         self.commit(tx).await?;
-        self.unlatch(latch);
+        self.stop.unlatch(latch);
         Ok(batch)
     }
 
@@ -520,14 +566,14 @@ impl Writer {
         if !self.book.is_sealed() {
             return Err(WriterError::unexpected("no batch is sealed"));
         }
-        let latch = self.latch();
+        let latch = self.stop.latch();
         let (recorded, fills) = self.book.compute()?;
         let mut tx = Tx::new(self.chain.clone(), now);
         let settled = self
             .book
             .settle(&mut tx, recorded, fills.as_ref(), clock_error_ns)?;
         self.commit(tx).await?;
-        self.unlatch(latch);
+        self.stop.unlatch(latch);
         Ok(settled)
     }
 
@@ -566,15 +612,15 @@ impl Writer {
             if let Err(e) = &result
                 && (e.is_fenced() || e.is_integrity_breach())
             {
-                let _ = self.latch();
+                let _ = self.stop.latch();
             }
             let Some(stopped) = result? else { break };
             self.pending = Some(stopped);
             self.confirm(stopped).await?;
         }
-        let latch = self.latch();
+        let latch = self.stop.latch();
         self.renew_now().await?;
-        self.unlatch(latch);
+        self.stop.unlatch(latch);
         Ok(self.archiver.acknowledged())
     }
 
@@ -673,12 +719,12 @@ impl Writer {
     /// keeps the confirmation pending; a failed commit stops the writer, and the next start
     /// confirms the segment.
     async fn confirm(&mut self, segment: Stopped) -> Result<(), WriterError> {
-        let latch = self.latch();
+        let latch = self.stop.latch();
         self.db.renew().await?;
         self.db.note(Op::ChronyRead);
         let read = std::time::Instant::now();
         let Some((now, clock_error_ns)) = self.stamp.as_mut().and_then(|stamp| stamp()) else {
-            return Err(self.unlatch_refused(
+            return Err(self.stop.unlatch_refused(
                 latch,
                 WriterError::refused(
                     "the clock is not trusted, so the archived outcome waits for its confirmation",
@@ -702,17 +748,17 @@ impl Writer {
             )
         };
         if read.elapsed() > fbx_budget::CHRONY_READ_BOUND {
-            return Err(self.unlatch_refused(latch, stale()));
+            return Err(self.stop.unlatch_refused(latch, stale()));
         }
         let Some(deadline) = read.checked_add(fbx_budget::CONFIRMED_WITHIN) else {
-            return Err(self.unlatch_refused(latch, stale()));
+            return Err(self.stop.unlatch_refused(latch, stale()));
         };
         if !self
             .db
             .append_by(&tx.records, deadline, fbx_budget::COMMIT_MARGIN)
             .await?
         {
-            return Err(self.unlatch_refused(latch, stale()));
+            return Err(self.stop.unlatch_refused(latch, stale()));
         }
         if let Some(last) = tx.records.last() {
             self.book.note_record_time(last.time);
@@ -730,7 +776,7 @@ impl Writer {
             unconfirmed: next,
         };
         self.pending = None;
-        self.unlatch(latch);
+        self.stop.unlatch(latch);
         Ok(())
     }
 
@@ -752,9 +798,9 @@ impl Writer {
     ) -> Result<(i64, Option<u128>), WriterError> {
         self.running()?;
         self.check_at(Threshold::Commit).await?;
-        let latch = self.latch();
+        let latch = self.stop.latch();
         let row = self.db.custody_lease(holder, grant).await?;
-        self.unlatch(latch);
+        self.stop.unlatch(latch);
         Ok(row)
     }
 
@@ -765,9 +811,9 @@ impl Writer {
     /// A failure stops the writer.
     pub async fn renew(&mut self) -> Result<(), WriterError> {
         self.running()?;
-        let latch = self.latch();
+        let latch = self.stop.latch();
         self.renew_now().await?;
-        self.unlatch(latch);
+        self.stop.unlatch(latch);
         Ok(())
     }
 
@@ -855,9 +901,9 @@ impl Writer {
             .filter(|r| r.position.seq() <= acknowledged)
             .filter_map(Final::from_record)
             .collect();
-        let latch = self.latch();
+        let latch = self.stop.latch();
         self.renew_now().await?;
-        self.unlatch(latch);
+        self.stop.unlatch(latch);
         Ok(finals)
     }
 
@@ -899,14 +945,14 @@ impl Writer {
             .await
         {
             if e.is_integrity_breach() {
-                let _ = self.latch();
+                let _ = self.stop.latch();
             }
             return Err(e.into());
         }
-        let latch = self.latch();
+        let latch = self.stop.latch();
         self.commit(tx).await?;
         self.book.snapshotted();
-        self.unlatch(latch);
+        self.stop.unlatch(latch);
         Ok(head.position)
     }
 
@@ -997,14 +1043,14 @@ impl Writer {
         if let Some(first) = scheduled.first() {
             self.book.check_scheduled(*first)?;
         }
-        let latch = self.latch();
+        let latch = self.stop.latch();
         let mut tx = Tx::new(self.chain.clone(), now);
         for time in scheduled {
             self.book.skipped(&mut tx, *time, reason)?;
         }
         let position = tx.chain.head().position;
         self.commit(tx).await?;
-        self.unlatch(latch);
+        self.stop.unlatch(latch);
         Ok(position)
     }
 
@@ -1043,9 +1089,9 @@ impl Writer {
     }
 
     async fn check_at(&mut self, kind: Threshold) -> Result<(), WriterError> {
-        let latch = self.latch();
+        let latch = self.stop.latch();
         check(&mut self.db, kind).await?;
-        self.unlatch(latch);
+        self.stop.unlatch(latch);
         Ok(())
     }
 
@@ -1053,9 +1099,9 @@ impl Writer {
         self.running()?;
         let mut tx = Tx::new(self.chain.clone(), now);
         let position = tx.push(None, body)?;
-        let latch = self.latch();
+        let latch = self.stop.latch();
         self.commit(tx).await?;
-        self.unlatch(latch);
+        self.stop.unlatch(latch);
         Ok(position)
     }
 
@@ -1064,14 +1110,14 @@ impl Writer {
     /// (spec 1 Records 3, "A writer also checks its lease before each reply").
     #[must_use]
     pub fn lease_valid(&self) -> bool {
-        !self.stopped && self.db.renewed().elapsed() < self.db.ttl()
+        !self.stop.is_stopped() && self.db.renewed().elapsed() < self.db.ttl()
     }
 
     /// How long the lease surely holds from now: the rest of the lease since the last renewal,
     /// or nothing once the writer has stopped or the lease may have lapsed.
     #[must_use]
     pub fn lease_remaining(&self) -> Duration {
-        if self.stopped {
+        if self.stop.is_stopped() {
             return Duration::ZERO;
         }
         self.db.ttl().saturating_sub(self.db.renewed().elapsed())
@@ -1080,7 +1126,7 @@ impl Writer {
     /// Whether the writer has stopped after a failure and takes no more requests.
     #[must_use]
     pub const fn is_stopped(&self) -> bool {
-        self.stopped
+        self.stop.is_stopped()
     }
 
     /// Whether this writer launched the journal: it found it empty and wrote the launch record.
@@ -1136,37 +1182,11 @@ impl Writer {
     }
 
     fn running(&self) -> Result<(), WriterError> {
-        if self.stopped {
+        if self.stop.is_stopped() {
             Err(WriterError::stopped())
         } else {
             Ok(())
         }
-    }
-
-    /// Sets the stop latch: the writer counts as stopped until the latch is cleared. The only
-    /// place that sets it.
-    fn latch(&mut self) -> Latch {
-        self.stopped = true;
-        Latch(())
-    }
-
-    /// Clears the stop latch after success.
-    #[expect(
-        clippy::needless_pass_by_value,
-        reason = "taking the latch by value is what makes a latch cleared at most once"
-    )]
-    fn unlatch(&mut self, latch: Latch) {
-        let Latch(()) = latch;
-        self.stopped = false;
-    }
-
-    /// Clears the stop latch if `e` is a refusal, raised before any change, and returns `e`;
-    /// any other error leaves the writer stopped.
-    fn unlatch_refused(&mut self, latch: Latch, e: WriterError) -> WriterError {
-        if e.is_refused() {
-            self.unlatch(latch);
-        }
-        e
     }
 
     async fn renew_now(&mut self) -> Result<(), WriterError> {
@@ -2047,15 +2067,15 @@ impl Writer {
     ) -> Result<Position, WriterError> {
         self.running()?;
         let mut tx = Tx::new(self.chain.clone(), now);
-        let latch = self.latch();
+        let latch = self.stop.latch();
         let position = match call(&mut self.book, &mut tx) {
             Ok(position) => position,
-            Err(e) => return Err(self.unlatch_refused(latch, e)),
+            Err(e) => return Err(self.stop.unlatch_refused(latch, e)),
         };
         if !tx.records.is_empty() {
             self.commit(tx).await?;
         }
-        self.unlatch(latch);
+        self.stop.unlatch(latch);
         Ok(position)
     }
 
@@ -2075,15 +2095,15 @@ impl Writer {
     ) -> Result<Position, WriterError> {
         self.running()?;
         let mut tx = Tx::new(self.chain.clone(), now);
-        let latch = self.latch();
+        let latch = self.stop.latch();
         if let Err(e) = self.book.adjust_house(&mut tx, event) {
-            return Err(self.unlatch_refused(latch, e));
+            return Err(self.stop.unlatch_refused(latch, e));
         }
         let position = tx
             .first()
             .ok_or_else(|| WriterError::unexpected("an adjustment wrote nothing"))?;
         self.commit(tx).await?;
-        self.unlatch(latch);
+        self.stop.unlatch(latch);
         Ok(position)
     }
 
@@ -2103,15 +2123,15 @@ impl Writer {
     ) -> Result<Position, WriterError> {
         self.running()?;
         let mut tx = Tx::new(self.chain.clone(), now);
-        let latch = self.latch();
+        let latch = self.stop.latch();
         if let Err(e) = self.book.change_limits(&mut tx, event) {
-            return Err(self.unlatch_refused(latch, e));
+            return Err(self.stop.unlatch_refused(latch, e));
         }
         let position = tx
             .first()
             .ok_or_else(|| WriterError::unexpected("a limits change wrote nothing"))?;
         self.commit(tx).await?;
-        self.unlatch(latch);
+        self.stop.unlatch(latch);
         Ok(position)
     }
 
