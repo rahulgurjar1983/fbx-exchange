@@ -915,7 +915,7 @@ pub struct Address {
 
 /// A fenced credit of a transfer the custody service saw.
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "CreditFields")]
 pub struct Credit {
     /// The lease holder.
     pub holder: Holder,
@@ -927,6 +927,137 @@ pub struct Credit {
     pub identity: IdentityText,
     /// The block the transfer is in.
     pub block: BlockText,
+    /// The addresses the transfer came from, a field of a mainnet journal's credit only (spec
+    /// 1o section 3, "`credit`'s `origin`").
+    pub origin: Option<Origin>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreditFields {
+    holder: Holder,
+    token: i64,
+    rail: Rail,
+    identity: IdentityText,
+    block: BlockText,
+    #[serde(default, deserialize_with = "present")]
+    origin: Option<Origin>,
+}
+
+fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+impl TryFrom<CreditFields> for Credit {
+    type Error = String;
+
+    fn try_from(fields: CreditFields) -> Result<Self, Self::Error> {
+        let ethereum = fields
+            .rail
+            .0
+            .split_once('/')
+            .is_some_and(|(_, network)| network.starts_with("ethereum"));
+        if ethereum
+            && fields
+                .origin
+                .as_ref()
+                .is_some_and(|origin| !matches!(origin.0.as_slice(), [Some(_)]))
+        {
+            return Err("an Ethereum origin is one address".to_owned());
+        }
+        Ok(Self {
+            holder: fields.holder,
+            token: fields.token,
+            rail: fields.rail,
+            identity: fields.identity,
+            block: fields.block,
+            origin: fields.origin,
+        })
+    }
+}
+
+/// A deposit's origin with record format 2's grammar: at least one entry, `null` at most once
+/// and first, then addresses, sorted and distinct.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Origin(pub Vec<Option<String>>);
+
+impl<'de> Deserialize<'de> for Origin {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let Value::Array(entries) = Value::deserialize(deserializer)? else {
+            return Err(de::Error::custom("an origin that is not an array"));
+        };
+        let mut origin = Vec::with_capacity(entries.len());
+        for (at, entry) in entries.into_iter().enumerate() {
+            match entry {
+                Value::Null if at == 0 => origin.push(None),
+                Value::String(address) if address_ok(&address) => origin.push(Some(address)),
+                _ => {
+                    return Err(de::Error::custom(
+                        "an origin entry that is not an address, or a null after the first",
+                    ));
+                }
+            }
+        }
+        let addresses: Vec<&String> = origin.iter().flatten().collect();
+        if origin.is_empty() || addresses.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err(de::Error::custom(
+                "an origin that is empty, or whose addresses are not sorted and distinct",
+            ));
+        }
+        Ok(Self(origin))
+    }
+}
+
+/// An authorization's outpoints or nonce, with record format 2's "Inputs or nonce" grammar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputsOrNonce(pub fbx_journal::InputsOrNonce);
+
+impl<'de> Deserialize<'de> for InputsOrNonce {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match Value::deserialize(deserializer)? {
+            Value::Array(points) => {
+                let mut outpoints = Vec::with_capacity(points.len());
+                for point in &points {
+                    fields(point, &["txid", "vout"]).map_err(de::Error::custom)?;
+                    let txid = member(point, "txid")
+                        .map_err(de::Error::custom)?
+                        .as_str()
+                        .filter(|txid| hex_array::<32>(txid).is_some())
+                        .ok_or_else(|| {
+                            de::Error::custom("an outpoint txid of 64 lower-case hex")
+                        })?;
+                    let vout = member(point, "vout")
+                        .map_err(de::Error::custom)?
+                        .as_u64()
+                        .and_then(|vout| u32::try_from(vout).ok())
+                        .ok_or_else(|| de::Error::custom("an outpoint vout from 0 to 2^32 - 1"))?;
+                    outpoints.push(fbx_journal::Outpoint {
+                        txid: txid.to_owned(),
+                        vout,
+                    });
+                }
+                if outpoints.is_empty()
+                    || outpoints
+                        .windows(2)
+                        .any(|pair| (&pair[0].txid, pair[0].vout) >= (&pair[1].txid, pair[1].vout))
+                {
+                    return Err(de::Error::custom(
+                        "outpoints that are empty, or not sorted and distinct",
+                    ));
+                }
+                Ok(Self(fbx_journal::InputsOrNonce::Outpoints(outpoints)))
+            }
+            value => value
+                .as_u64()
+                .filter(|nonce| *nonce <= MAX_JSON_INT)
+                .map(|nonce| Self(fbx_journal::InputsOrNonce::Nonce(nonce)))
+                .ok_or_else(|| de::Error::custom("a nonce from 0 to 2^53 - 1, or outpoints")),
+        }
+    }
 }
 
 /// A fenced removal of a live disposition.
@@ -1168,6 +1299,44 @@ pub struct Cursor {
     pub feed: FeedName,
     /// The newest block the feed saw.
     pub position: BlockText,
+}
+
+/// A fenced authorization of an attempt's exact terms (spec 1o section 3, `authorize`).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Authorize {
+    /// The lease holder.
+    pub holder: Holder,
+    /// The persisted fencing token.
+    pub token: i64,
+    /// The withdrawal's id.
+    pub id: Positive,
+    /// The attempt.
+    pub attempt: Positive,
+    /// The attempt's kind.
+    pub kind: Kind,
+    /// The address it pays.
+    pub destination: AddressText,
+    /// The amount it pays, in base units.
+    pub amount: Amount,
+    /// The outpoints or the nonce it spends.
+    pub inputs_or_nonce: InputsOrNonce,
+}
+
+impl Authorize {
+    /// The `attempt_authorized` record of these terms, journaled under `fence`.
+    #[must_use]
+    pub fn record(self, fence: u64) -> fbx_journal::PilotKind {
+        fbx_journal::PilotKind::AttemptAuthorized {
+            amount: self.amount.0.to_string(),
+            attempt: self.attempt.0,
+            destination: self.destination.0,
+            fence,
+            id: self.id.0,
+            inputs_or_nonce: self.inputs_or_nonce.0,
+            kind: attempt_name(self.kind.0).to_owned(),
+        }
+    }
 }
 
 /// A fenced pause of a rail for a cause (spec 1o section 3, `rail_pause`).
@@ -1455,6 +1624,13 @@ pub struct RecordsAnswer {
     pub records: u64,
 }
 
+/// An authorization's answer: the fence of the record the call answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FenceAnswer {
+    /// The custody lease token the record was journaled under.
+    pub fence: u64,
+}
+
 /// A reconciliation's answer: holdings + outs - ins - owed at the cut.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DifferenceAnswer {
@@ -1708,20 +1884,46 @@ fn failures_json(view: &fbx_server::WithdrawalView) -> Value {
     )
 }
 
+fn authorizations_json(authorizations: &[fbx_server::AuthorizationView]) -> Value {
+    Value::Array(
+        authorizations
+            .iter()
+            .map(|authorization| {
+                serde_json::json!({
+                    "attempt": authorization.attempt,
+                    "kind": authorization.kind,
+                    "destination": authorization.destination,
+                    "amount": authorization.amount,
+                    "inputs_or_nonce": authorization.inputs_or_nonce,
+                    "fence": authorization.fence,
+                    "position": position_json(authorization.position),
+                    "live": authorization.live,
+                })
+            })
+            .collect(),
+    )
+}
+
 /// A watch read's answer: every disposition the rail saw, latest occurrence first by journal
 /// position, and every withdrawal on it (spec 1c section 5, `watch`).
+///
+/// In a mainnet journal each withdrawal also carries its authorizations.
 #[must_use]
 pub fn watch_answer(watch: &fbx_server::Watch) -> Value {
     serde_json::json!({
         "dispositions": watch.dispositions.iter().map(disposition_json).collect::<Vec<Value>>(),
         "withdrawals": watch.withdrawals.iter().map(|view| {
-            serde_json::json!({
+            let mut withdrawal = serde_json::json!({
                 "id": view.id,
                 "state": state_name(view.state),
                 "attempts": attempts_json(view),
                 "outcomes": outcomes_json(view),
                 "failures": failures_json(view),
-            })
+            });
+            if let Some(authorizations) = &view.authorizations {
+                withdrawal["authorizations"] = authorizations_json(authorizations);
+            }
+            withdrawal
         }).collect::<Vec<Value>>(),
     })
 }

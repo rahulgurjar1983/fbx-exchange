@@ -311,6 +311,7 @@ impl ServiceHandle {
         rail: String,
         identity: Identity,
         block: Block,
+        origin: Option<Vec<Option<String>>>,
     ) -> Result<
         crate::internal_protocol::WriteAnswer<crate::internal_protocol::DispositionAnswer>,
         crate::CustodyError,
@@ -323,6 +324,7 @@ impl ServiceHandle {
                 rail,
                 identity,
                 block,
+                origin,
                 reply,
             })
             .await
@@ -721,6 +723,32 @@ impl ServiceHandle {
                 token,
                 rail,
                 on,
+                reply,
+            })
+            .await
+            .map_err(|e| crate::CustodyError::Failed(e.to_string()))?;
+        let answer = receive
+            .await
+            .map_err(|e| crate::CustodyError::Failed(e.to_string()))??;
+        self.wait_for_head(answer).await
+    }
+
+    /// Authorizes an attempt's exact terms and waits for the archive to acknowledge the head left
+    /// by the call.
+    ///
+    /// # Errors
+    /// Refuses a stale lease, a rejected write, or an unavailable archive.
+    pub async fn custody_authorize_answer(
+        &self,
+        request: crate::internal_protocol::Authorize,
+    ) -> Result<
+        crate::internal_protocol::WriteAnswer<crate::internal_protocol::FenceAnswer>,
+        crate::CustodyError,
+    > {
+        let (reply, receive) = oneshot::channel();
+        self.commands
+            .send(Command::CustodyAuthorizeAnswer {
+                request: Box::new(request),
                 reply,
             })
             .await
@@ -1246,6 +1274,7 @@ enum Command {
         rail: String,
         identity: Identity,
         block: Block,
+        origin: Option<Vec<Option<String>>>,
         reply: oneshot::Sender<
             Result<
                 crate::internal_protocol::WriteAnswer<crate::internal_protocol::DispositionAnswer>,
@@ -1421,6 +1450,15 @@ enum Command {
         on: bool,
         reply:
             oneshot::Sender<Result<crate::internal_protocol::WriteAnswer<()>, crate::CustodyError>>,
+    },
+    CustodyAuthorizeAnswer {
+        request: Box<crate::internal_protocol::Authorize>,
+        reply: oneshot::Sender<
+            Result<
+                crate::internal_protocol::WriteAnswer<crate::internal_protocol::FenceAnswer>,
+                crate::CustodyError,
+            >,
+        >,
     },
     CustodyPendingAnswer {
         holder: u128,
@@ -2351,7 +2389,7 @@ async fn run<C: Clock + 'static, F: Feed>(
                         let _ = reply.send(custody_address_answer(&mut service, holder, token, account, &rail, address).await);
                     }
                     Command::CustodyAddress { holder, token, account, rail, address, reply } => { let _ = reply.send(service.custody_address(holder, token, account, &rail, address).await); }
-                    Command::CustodyCreditAnswer { holder, token, rail, identity, block, reply } => { let _ = reply.send(custody_credit_answer(&mut service, holder, token, &rail, identity, block).await); }
+                    Command::CustodyCreditAnswer { holder, token, rail, identity, block, origin, reply } => { let _ = reply.send(custody_credit_answer(&mut service, holder, token, &rail, identity, block, origin).await); }
                     Command::CustodyRemovedAnswer { holder, token, identity, occurrence, reply } => { let _ = reply.send(custody_removed_answer(&mut service, holder, token, identity, occurrence).await); }
                     Command::CustodyPreparedAnswer { holder, token, event, reply } => { let _ = reply.send(custody_prepared_answer(&mut service, holder, token, event).await); }
                     Command::CustodyBroadcastAnswer { holder, token, id, attempt, result, reason, reply } => { let _ = reply.send(custody_broadcast_answer(&mut service, holder, token, id, attempt, result, reason).await); }
@@ -2365,7 +2403,7 @@ async fn run<C: Clock + 'static, F: Feed>(
                     Command::CustodyCursorAnswer { holder, token, rail, feed, position, reply } => { let _ = reply.send(custody_cursor_answer(&mut service, holder, token, &rail, feed, position).await); }
                     Command::CustodyCutAnswer { holder, token, asset, reply } => { let _ = reply.send(custody_cut_answer(&mut service, holder, token, asset).await); }
                     Command::CustodyReconcileAnswer { holder, token, asset, cut, reading, reply } => { let _ = reply.send(custody_reconcile_answer(&mut service, holder, token, asset, cut, reading).await); }
-                    command @ (Command::Watch { .. } | Command::Withdrawals { .. } | Command::Cursors { .. } | Command::Journal { .. } | Command::ReferencePrice { .. } | Command::RailState { .. } | Command::CustodyRailPauseAnswer { .. } | Command::CustodyFundingStopAnswer { .. }) => custody_command(&mut service, command).await,
+                    command @ (Command::Watch { .. } | Command::Withdrawals { .. } | Command::Cursors { .. } | Command::Journal { .. } | Command::ReferencePrice { .. } | Command::RailState { .. } | Command::CustodyRailPauseAnswer { .. } | Command::CustodyFundingStopAnswer { .. } | Command::CustodyAuthorizeAnswer { .. }) => custody_command(&mut service, command).await,
                     Command::CustodyPendingAnswer { holder, token, rail, deposits, attempts, reply } => { let _ = reply.send(custody_pending_answer(&mut service, holder, token, &rail, deposits, attempts).await); }
                     Command::OperatorHouseAddressAnswer { rail, address, reply } => { let _ = reply.send(operator_house_address(&mut service, &rail, address).await); }
                     Command::OperatorSuspenseCreditAnswer { identity, occurrence, account, operator, evidence, reply } => { let _ = reply.send(operator_suspense_credit(&mut service, identity, occurrence, account, operator, evidence).await); }
@@ -2487,6 +2525,7 @@ async fn custody_credit_answer<C: Clock + 'static, F: Feed>(
     rail: &str,
     identity: Identity,
     block: Block,
+    origin: Option<Vec<Option<String>>>,
 ) -> Result<
     crate::internal_protocol::WriteAnswer<crate::internal_protocol::DispositionAnswer>,
     crate::CustodyError,
@@ -2498,7 +2537,7 @@ async fn custody_credit_answer<C: Clock + 'static, F: Feed>(
     }
     let before = service.writer().head();
     let (position, view) = service
-        .custody_credit(holder, token, rail, identity, block)
+        .custody_credit(holder, token, rail, identity, block, origin)
         .await?;
     let head = service.writer().head();
     Ok(crate::internal_protocol::WriteAnswer::new(
@@ -2941,6 +2980,9 @@ async fn custody_command<C: Clock + 'static, F: Feed>(
             let _ =
                 reply.send(custody_funding_stop_answer(service, holder, token, &rail, on).await);
         }
+        Command::CustodyAuthorizeAnswer { request, reply } => {
+            let _ = reply.send(custody_authorize_answer(service, *request).await);
+        }
         other => other.reply(Err(Fail::Stopped)),
     }
 }
@@ -3017,6 +3059,25 @@ async fn custody_funding_stop_answer<C: Clock + 'static, F: Feed>(
         before != head,
         head,
         (),
+    ))
+}
+
+async fn custody_authorize_answer<C: Clock + 'static, F: Feed>(
+    service: &mut Service<C, F>,
+    request: crate::internal_protocol::Authorize,
+) -> Result<
+    crate::internal_protocol::WriteAnswer<crate::internal_protocol::FenceAnswer>,
+    crate::CustodyError,
+> {
+    records_open(service)?;
+    let before = service.writer().head();
+    let (position, fence) = service.custody_authorize(request).await?;
+    let head = service.writer().head();
+    Ok(crate::internal_protocol::WriteAnswer::new(
+        position,
+        before != head,
+        head,
+        crate::internal_protocol::FenceAnswer { fence },
     ))
 }
 
@@ -3358,6 +3419,7 @@ impl Command {
             Self::RailState { reply, .. } => return stopped_custody(reply),
             Self::CustodyRailPauseAnswer { reply, .. } => return stopped_custody(reply),
             Self::CustodyFundingStopAnswer { reply, .. } => return stopped_custody(reply),
+            Self::CustodyAuthorizeAnswer { reply, .. } => return stopped_custody(reply),
             Self::CustodyPendingAnswer { reply, .. } => return stopped_custody(reply),
             Self::OperatorHouseAddressAnswer { reply, .. } => return stopped_custody(reply),
             Self::OperatorSuspenseCreditAnswer { reply, .. } => return stopped_custody(reply),

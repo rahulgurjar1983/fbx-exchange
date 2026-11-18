@@ -584,6 +584,20 @@ impl Book {
         self.credit_with(tx, rail, identity, block, None, None)
     }
 
+    /// Journals a mainnet transfer's disposition with the transfer's `origin`, which the
+    /// writer records on a `deposit_credited` or `deposit_suspense` (record format 2, section 4,
+    /// "Origin"), or answers the live record of a repeat. A refusal changes nothing.
+    pub(crate) fn credit_from(
+        &mut self,
+        tx: &mut Tx,
+        rail: &str,
+        identity: Identity,
+        block: Block,
+        origin: &[Option<String>],
+    ) -> Result<Position, WriterError> {
+        self.credit_with(tx, rail, identity, block, None, Some(origin))
+    }
+
     fn credit_with(
         &mut self,
         tx: &mut Tx,
@@ -611,19 +625,12 @@ impl Book {
         self.credit_policy(rail, new.kind)?;
         let (account, plain) =
             deposit_event(new.kind, rail.to_owned(), block, &identity, new.occurrence);
-        let event = match (claimed, new.origin.as_ref()) {
-            (Some(base), Some(origin)) => {
-                CustodyEvent::Pilot(Box::new(fbx_journal::PilotEvent::Deposit {
-                    base: Box::new(base.clone()),
-                    origin: origin.clone(),
-                }))
-            }
-            (None, Some(_)) => {
-                return Err(WriterError::refused(
-                    "a deposit record without the origin its disposition carries",
-                ));
-            }
-            (_, None) => plain,
+        let event = match new.origin.as_ref() {
+            Some(origin) => CustodyEvent::Pilot(Box::new(fbx_journal::PilotEvent::Deposit {
+                base: Box::new(claimed.cloned().unwrap_or(plain)),
+                origin: origin.clone(),
+            })),
+            None => plain,
         };
         let position = tx
             .push(account, Body::Custody(event))

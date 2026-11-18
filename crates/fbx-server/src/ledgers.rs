@@ -524,6 +524,30 @@ pub struct WithdrawalView {
     pub outcomes: Vec<OutcomeView>,
     /// Its failures, in journal order.
     pub failures: Vec<FailureView>,
+    /// In a mainnet journal, every `attempt_authorized` of it, prepared or not, by attempt
+    /// rising; `None` in a test journal, which has none (record format 2, section 5, `watch`).
+    pub authorizations: Option<Vec<AuthorizationView>>,
+}
+
+/// A journaled `attempt_authorized` of a withdrawal, as the custody service watches it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorizationView {
+    /// The attempt, from 1.
+    pub attempt: u64,
+    /// What it does: `send`, `bump` or `cancel`.
+    pub kind: String,
+    /// The address it pays.
+    pub destination: String,
+    /// The amount it pays, as the record's decimal string.
+    pub amount: String,
+    /// The outpoints or the nonce it spends.
+    pub inputs_or_nonce: fbx_journal::InputsOrNonce,
+    /// The custody lease token it was journaled under.
+    pub fence: u64,
+    /// The record's position.
+    pub position: Position,
+    /// Whether it could still be mined (record format 2, section 4, "Authorization").
+    pub live: bool,
 }
 
 /// A journaled attempt, as the custody service needs it to relock and re-broadcast (3a-2).
@@ -704,7 +728,7 @@ fn may_prepare(w: &Withdrawal) -> bool {
     }
 }
 
-fn view(id: u64, w: &Withdrawal) -> WithdrawalView {
+fn view(id: u64, w: &Withdrawal, mainnet: bool) -> WithdrawalView {
     WithdrawalView {
         id,
         account: w.account,
@@ -762,6 +786,21 @@ fn view(id: u64, w: &Withdrawal) -> WithdrawalView {
                 live: f.ended.is_none(),
             })
             .collect(),
+        authorizations: mainnet.then(|| {
+            w.authorized
+                .iter()
+                .map(|(n, a)| AuthorizationView {
+                    attempt: *n,
+                    kind: a.kind.clone(),
+                    destination: a.destination.clone(),
+                    amount: a.amount.clone(),
+                    inputs_or_nonce: a.input.clone(),
+                    fence: a.fence,
+                    position: a.position,
+                    live: live_authorization(w, *n),
+                })
+                .collect()
+        }),
     }
 }
 
@@ -2493,6 +2532,41 @@ impl Ledgers {
         Ok(())
     }
 
+    /// The journaled `attempt_authorized` of the withdrawal's attempt, matched on its terms
+    /// alone (spec 1o section 3, `authorize`): `None` when there is none, its position and
+    /// fence when the terms are the same.
+    ///
+    /// # Errors
+    ///
+    /// Refuses other terms for a journaled `(id, attempt)`.
+    pub(crate) fn authorized_repeat(
+        &self,
+        id: u64,
+        attempt: u64,
+        terms: (&str, &str, &str, &fbx_journal::InputsOrNonce),
+    ) -> Result<Option<(Position, u64)>, WriterError> {
+        let Some(first) = self
+            .withdrawals
+            .get(&id)
+            .and_then(|w| w.authorized.get(&attempt))
+        else {
+            return Ok(None);
+        };
+        if (
+            first.kind.as_str(),
+            first.destination.as_str(),
+            first.amount.as_str(),
+            &first.input,
+        ) == terms
+        {
+            Ok(Some((first.position, first.fence)))
+        } else {
+            Err(WriterError::refused(
+                "other terms for a journaled authorization",
+            ))
+        }
+    }
+
     fn withdrawal(&self, id: u64) -> Result<&Withdrawal, WriterError> {
         self.withdrawals
             .get(&id)
@@ -3587,7 +3661,7 @@ impl Ledgers {
                 .withdrawals
                 .iter()
                 .filter(|(_, w)| w.rail == rail)
-                .map(|(id, w)| view(*id, w))
+                .map(|(id, w)| view(*id, w, self.is_mainnet()))
                 .collect(),
         }
     }
@@ -3597,7 +3671,7 @@ impl Ledgers {
         self.withdrawals
             .iter()
             .filter(|(_, w)| w.rail == rail)
-            .map(|(id, w)| view(*id, w))
+            .map(|(id, w)| view(*id, w, self.is_mainnet()))
             .filter(|v| states.contains(&v.state))
             .collect()
     }
@@ -3609,7 +3683,7 @@ impl Ledgers {
             .iter()
             .rev()
             .filter(|(_, w)| w.account == account)
-            .map(|(id, w)| view(*id, w))
+            .map(|(id, w)| view(*id, w, self.is_mainnet()))
             .collect()
     }
 
