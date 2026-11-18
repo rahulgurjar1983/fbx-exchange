@@ -33,6 +33,10 @@ use rand::RngExt;
 use serde_json::{Value, json};
 use tokio_postgres::{Client, NoTls};
 
+/// The one list of internal calls the acceptance matrix runs (spec 1o Done when 15, 17, 20 and
+/// 22).
+mod internal_calls;
+
 const TEST_CLOCK_ERROR_NS: u64 = 1_000;
 const G1: Generation = Generation::new(0x6f1c_3e2a_9b8d_4f7e_0a1b_2c3d_4e5f_6071);
 const A: AccountId = AccountId::new(1);
@@ -15966,4 +15970,630 @@ async fn watch_includes_unprepared_authorizations_and_survives_restore() {
         "after a restore the repeat answers its record and fence",
     )
     .await;
+}
+
+async fn start_with_backup(p: &Parts, writer: Writer, backup: BackupSource) -> Result<App, String> {
+    let generation = writer.head().generation().get();
+    App::start(
+        writer,
+        Arc::new(ManualClock::new(UtcMicros::new(PILOT_NOW), HEALTHY)),
+        Arc::new(FixedFeed::new(None)),
+        ServiceConfig {
+            seal_interval: fbx_budget::MAX_SEAL_INTERVAL,
+            custody_lease: fbx_budget::CUSTODY_LEASE,
+        },
+        Startup {
+            keys: fenced_keys(p, generation).await,
+            journal: connect(&p.api_journal_url).await,
+            config: config(),
+            backup,
+        },
+    )
+    .await
+}
+
+async fn journal_tail(p: &Parts) -> i64 {
+    connect(&p.journal_admin)
+        .await
+        .query_one("SELECT max(seq) FROM journal", &[])
+        .await
+        .expect("the journal's last seq")
+        .get(0)
+}
+
+#[tokio::test]
+async fn mainnet_refuses_primary_backup_position_at_start() {
+    let p = parts().await;
+    let (writer, _) = pilot_writer(&p, 28).await;
+    assert!(
+        writer.mainnet(),
+        "the fixture is spec 1c section 7's mainnet journal"
+    );
+    let head = i64::try_from(writer.head().seq()).expect("a seq");
+    let Err(refused) = Box::pin(start_with_backup(&p, writer, BackupSource::Primary)).await else {
+        panic!("a mainnet journal started under backup_position primary");
+    };
+    assert!(
+        refused.contains("FBX_BACKUP_POSITION") && refused.contains("mainnet"),
+        "the refusal names the setting and the journal: {refused}"
+    );
+    assert_eq!(
+        journal_tail(&p).await,
+        head,
+        "a refused start writes nothing"
+    );
+    release_the_writer_lease(&p).await;
+    let writer = pilot_writer_after_serving(&p, UtcMicros::new(PILOT_NOW)).await;
+    let started = Box::pin(start_with_backup(
+        &p,
+        writer,
+        BackupSource::Verifier("backup".to_owned()),
+    ))
+    .await;
+    assert!(
+        started.is_ok(),
+        "the same journal starts under verifier: {:?}",
+        started.err()
+    );
+}
+
+const MATRIX_RAIL: &str = "BTC/bitcoin-regtest";
+const MATRIX_OWNER: &str = "bcrt1qdepositaddressforaccountaaaaaaaaaa";
+const MATRIX_BOUND: &str = "bcrt1qdepositaddressforaccountbbbbbbbbbb";
+const MATRIX_UNASSIGNED: &str = "bcrt1qunassignedaddressfornobodyaaaaaaaa";
+const MATRIX_TO: &str = "bcrt1qqypqxpq9qcrsszg2pvxq6rs0zqg3yyc5phstwt";
+const MATRIX_HOLDER: &str = "00000000000000000000000000000001";
+
+struct MatrixIds {
+    w1: u64,
+    w2: u64,
+    w3: u64,
+    generation: String,
+}
+
+/// Three withdrawals of account A: the first requested, the second with two attempts sent and
+/// the first completed, the third with an attempt sent.
+async fn matrix_withdrawals(writer: &mut Writer) -> (u64, u64, u64) {
+    let mut ids = Vec::new();
+    for client in 1..=3 {
+        ids.push(
+            writer
+                .request_withdrawal(
+                    A,
+                    MATRIX_RAIL,
+                    MATRIX_TO.to_owned(),
+                    100_000,
+                    client,
+                    now_micros(),
+                )
+                .await
+                .expect("a withdrawal")
+                .seq(),
+        );
+    }
+    for (id, attempt, kind, txid) in [
+        (ids[1], 1, AttemptKind::Send, 6),
+        (ids[1], 2, AttemptKind::Bump, 7),
+        (ids[2], 1, AttemptKind::Send, 9),
+    ] {
+        writer
+            .prepared(
+                CustodyEvent::WithdrawalPrepared {
+                    id,
+                    attempt,
+                    kind,
+                    change: Some(1),
+                    expiry: None,
+                    network_fee: 1_410,
+                    tx: vec![txid],
+                    txid: [txid; 32],
+                },
+                now_micros(),
+            )
+            .await
+            .expect("prepared");
+        writer
+            .sent(id, attempt, [txid; 32], now_micros())
+            .await
+            .expect("sent");
+    }
+    writer
+        .completed(
+            ids[1],
+            Landing {
+                attempt: 1,
+                txid: [6; 32],
+                block: Block {
+                    hash: [7; 32],
+                    height: 300,
+                },
+                network_fee: 1_410,
+            },
+            now_micros(),
+        )
+        .await
+        .expect("completed");
+    (ids[0], ids[1], ids[2])
+}
+
+/// A test journal where each journaled call of the list can be taken once, in the list's order:
+/// an address asked for, a funded account with three withdrawals (one requested, one with two
+/// attempts sent and the first completed, one with an attempt sent) and a suspense entry. Its
+/// custody lease is the test's short lease, so a takeover and an expiry fit before the writer's
+/// next clock sample.
+async fn matrix_test_journal() -> (Server, Arc<ManualClock>, MatrixIds) {
+    let p = parts().await;
+    let mut writer = custody_address_writer(&p).await;
+    writer
+        .handle(Request::OpenAccount(B), now_micros(), None)
+        .await
+        .expect("account B");
+    writer.request_address(B, MATRIX_RAIL).expect("B asks");
+    writer.request_address(A, MATRIX_RAIL).expect("A asks");
+    writer
+        .address(A, MATRIX_RAIL, MATRIX_OWNER.to_owned(), now_micros())
+        .await
+        .expect("A's address");
+    for (to, txid, height) in [(MATRIX_OWNER, 1, 1), (MATRIX_UNASSIGNED, 21, 21)] {
+        writer
+            .credit(
+                MATRIX_RAIL,
+                writer_identity(100_000_000, txid, to, None),
+                Block {
+                    hash: [txid; 32],
+                    height,
+                },
+                now_micros(),
+            )
+            .await
+            .expect("a deposit");
+    }
+    let (w1, w2, w3) = matrix_withdrawals(&mut writer).await;
+    archive_all(&mut writer).await;
+    let generation = format!("{:032x}", writer.head().generation().get());
+    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+    let s = Box::pin(serve_writer_with_service(
+        p,
+        Arc::clone(&clock),
+        config(),
+        writer,
+        BackupSource::None,
+        ServiceConfig {
+            seal_interval: fbx_budget::MAX_SEAL_INTERVAL,
+            custody_lease: LEASE,
+        },
+    ))
+    .await;
+    archived_to_the_head(&s, &clock).await;
+    (
+        s,
+        clock,
+        MatrixIds {
+            w1,
+            w2,
+            w3,
+            generation,
+        },
+    )
+}
+
+fn matrix_body(
+    path: &str,
+    ids: &MatrixIds,
+    (holder, token): (&str, i64),
+    cut: Option<&Value>,
+) -> Value {
+    let bound = transfer_identity(MATRIX_BOUND, 100_000_000, 31, None);
+    match path {
+        "/internal/v1/address" => json!({
+            "holder": holder,
+            "token": token,
+            "account": format!("{:032x}", B.get()),
+            "rail": MATRIX_RAIL,
+            "address": MATRIX_BOUND,
+        }),
+        "/internal/v1/credit" => json!({
+            "holder": holder,
+            "token": token,
+            "rail": MATRIX_RAIL,
+            "identity": bound,
+            "block": block_at(310),
+        }),
+        "/internal/v1/removed" => json!({
+            "holder": holder,
+            "token": token,
+            "identity": bound,
+            "occurrence": 1,
+        }),
+        "/internal/v1/pending" => json!({
+            "holder": holder,
+            "token": token,
+            "rail": MATRIX_RAIL,
+            "deposits": [],
+            "attempts": [],
+        }),
+        "/internal/v1/authorize" => json!({
+            "holder": holder,
+            "token": token,
+            "id": ids.w1,
+            "attempt": 1,
+            "kind": "send",
+            "destination": MATRIX_TO,
+            "amount": "100000",
+            "inputs_or_nonce": [{"txid": hex32(4), "vout": 0}],
+        }),
+        "/internal/v1/prepared" => prepared_call(holder, token, ids.w1),
+        "/internal/v1/broadcast" => {
+            broadcast_call(holder, token, ids.w1, 1, "broadcast", &Value::Null)
+        }
+        "/internal/v1/sent" => sent_call(holder, token, ids.w1),
+        "/internal/v1/completed" => completed_call(holder, token, ids.w1, 1, 4, 300, 7),
+        "/internal/v1/reopened" => reopened_call(holder, token, ids.w1, 1, 1),
+        "/internal/v1/paid_twice" => paid_twice_call(holder, token, ids.w2, 2, 7, 301, 8),
+        "/internal/v1/paid_twice_reversed" => paid_twice_reversed_call(holder, token, ids.w2, 2, 1),
+        "/internal/v1/failed" => failed_call(
+            holder,
+            token,
+            ids.w3,
+            &json!([{"attempt": 1, "spenders": [{"block": watch_block(2, 1), "txid": hex32(9)}]}]),
+            "1410",
+        ),
+        "/internal/v1/failure_reversed" => failure_reversed_call(holder, token, ids.w3, 1),
+        "/internal/v1/cursor" => cursor_call(holder, token, MATRIX_RAIL, &watch_block(2, 1)),
+        "/internal/v1/cut" => cut_call(holder, token, "BTC"),
+        "/internal/v1/reconcile" => {
+            let (seq, owed) = cut.map_or((1, 0), |cut| (cut_seq(cut), owed_of(cut)));
+            reconcile_call(
+                holder,
+                token,
+                "BTC",
+                &ids.generation,
+                seq,
+                &owed.to_string(),
+            )
+        }
+        "/internal/v1/rail_pause" => pause_call(holder, token, MATRIX_RAIL, "node"),
+        "/internal/v1/funding_stop" => funding_call(holder, token, MATRIX_RAIL, &json!(true)),
+        "/operator/v1/house_address" => json!({
+            "rail": MATRIX_RAIL,
+            "address": "bcrt1qhouseaddressforoperatoraaaaaaaaaaaa",
+        }),
+        "/operator/v1/suspense_credit" => json!({
+            "identity": watch_identity("100000000", 21, MATRIX_UNASSIGNED, None),
+            "occurrence": 1,
+            "account": format!("{:032x}", A.get()),
+            "operator": "11".repeat(32),
+            "evidence": "the transfer was ours",
+        }),
+        "/operator/v1/house_adjust" => house_adjust_call(-1_000_000, 1),
+        "/operator/v1/limits_change" => limits_change_call(2),
+        other => panic!("{other}: the matrix has no test-journal body for this call"),
+    }
+}
+
+fn mainnet_matrix_body(path: &str, records: &[Record], (holder, token): (&str, i64)) -> Value {
+    let body_of = |seq: usize| {
+        let mut body = record_json(&records[seq.checked_sub(1).expect("a seq")])["body"].clone();
+        body.as_object_mut().expect("a record body").remove("fence");
+        fenced_call(holder, token, &body)
+    };
+    match path {
+        "/internal/v1/authorize" => body_of(29),
+        "/internal/v1/prepared" => body_of(30),
+        "/internal/v1/broadcast" => body_of(31),
+        "/internal/v1/rail_pause" => pause_call(holder, token, "USDT/ethereum", "node"),
+        "/internal/v1/funding_stop" => funding_call(holder, token, "USDT/ethereum", &json!(true)),
+        other => panic!("{other}: the matrix has no mainnet body for this call"),
+    }
+}
+
+fn router_on(s: &Server, listener: internal_calls::Listener) -> axum::Router {
+    match listener {
+        internal_calls::Listener::Custody => fbx_api::internal::custody_api(s.app.service_handle()),
+        internal_calls::Listener::Operator => {
+            fbx_api::internal::operator_api(s.app.service_handle())
+        }
+        internal_calls::Listener::Verifier => {
+            fbx_api::internal::verifier_api(s.app.service_handle())
+        }
+    }
+}
+
+async fn custody_lease_row(s: &Server) -> (i64, Option<String>) {
+    connect(&s.parts.journal_admin)
+        .await
+        .query_one("SELECT token, holder::text FROM custody_lease", &[])
+        .await
+        .map(|row| (row.get(0), row.get(1)))
+        .expect("the custody lease row")
+}
+
+async fn every_fenced_call_is_refused_for_its_lease(
+    s: &Server,
+    ids: &MatrixIds,
+    pair: (&str, i64),
+    what: &str,
+) {
+    let mut fenced = 0_usize;
+    for &(listener, _, path, lease, _, _) in &internal_calls::CALLS {
+        if lease != internal_calls::Lease::Fenced {
+            continue;
+        }
+        assert_eq!(
+            listener,
+            internal_calls::Listener::Custody,
+            "{path}: only custody writes are fenced"
+        );
+        let head = journal_head(s).await;
+        let row = custody_lease_row(s).await;
+        let body = matrix_body(path, ids, pair, None);
+        let (status, answer) =
+            internal_call(router_on(s, listener), "POST", path, Some(&body)).await;
+        assert_eq!(
+            (status, answer["code"].as_str()),
+            (409, Some("lease")),
+            "{path}, {what}: {answer}"
+        );
+        assert_head(s, head, &format!("{path}, {what}: nothing is written")).await;
+        assert_eq!(
+            custody_lease_row(s).await,
+            row,
+            "{path}, {what}: the lease row is unchanged"
+        );
+        fenced = fenced.checked_add(1).expect("a count");
+    }
+    assert!(fenced > 0, "the list has fenced calls");
+}
+
+#[tokio::test]
+async fn every_fenced_call_rejects_a_missing_stale_or_expired_lease() {
+    internal_calls::the_list_is_the_routers();
+    let (s, clock, ids) = matrix_test_journal().await;
+    every_fenced_call_is_refused_for_its_lease(&s, &ids, (MATRIX_HOLDER, 1), "no lease granted")
+        .await;
+    let first = lease_for(&s, MATRIX_HOLDER).await;
+    clock.advance(LEASE);
+    let second = lease_for(&s, SECOND_HOLDER).await;
+    assert!(second > first, "the second holder's token rises");
+    every_fenced_call_is_refused_for_its_lease(
+        &s,
+        &ids,
+        (MATRIX_HOLDER, first),
+        "the first holder's pair after a takeover",
+    )
+    .await;
+    clock.advance(LEASE + fbx_budget::TICK);
+    every_fenced_call_is_refused_for_its_lease(
+        &s,
+        &ids,
+        (SECOND_HOLDER, second),
+        "the second holder's pair after its lease expired",
+    )
+    .await;
+}
+
+async fn public_watermark(s: &Server) -> Option<u64> {
+    let (status, body) = s
+        .http
+        .send(s.addr, "GET", "/v1/markets", &[], Vec::new())
+        .await;
+    let markets: Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(status, 200, "{markets}");
+    markets["watermark"]["seq"].as_u64()
+}
+
+async fn archived_to_the_head(s: &Server, clock: &Arc<ManualClock>) {
+    ticking(
+        clock,
+        until("the archive acknowledges the head", || async {
+            let head = journal_head(s).await.seq();
+            (public_watermark(s).await >= Some(head)).then_some((200, Value::Null))
+        }),
+    )
+    .await;
+}
+
+async fn poll_once<F: std::future::Future + Unpin>(future: &mut F) -> Option<F::Output> {
+    std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(
+            match std::future::Future::poll(std::pin::Pin::new(&mut *future), cx) {
+                std::task::Poll::Ready(output) => Some(output),
+                std::task::Poll::Pending => None,
+            },
+        )
+    })
+    .await
+}
+
+async fn kind_at(s: &Server, at: Position) -> String {
+    let row = connect(&s.parts.journal_admin)
+        .await
+        .query_one(
+            "SELECT kind, encode(generation, 'hex') FROM journal WHERE seq = $1",
+            &[&i64::try_from(at.seq()).expect("a seq")],
+        )
+        .await
+        .expect("the answered record");
+    assert_eq!(
+        row.get::<_, String>(1),
+        format!("{:032x}", at.generation().get()),
+        "the answered record is on this generation"
+    );
+    row.get(0)
+}
+
+/// Sends the call with the archive cut: its answer is held after its record is committed and
+/// released once the archive is back and acknowledges the head the call left. Answers the
+/// answer, the head before the call and the head it left.
+async fn held_until_archived(
+    s: &Server,
+    clock: &Arc<ManualClock>,
+    router: axum::Router,
+    path: &str,
+    body: &Value,
+) -> ((u16, Value), Position, Position) {
+    archived_to_the_head(s, clock).await;
+    let before = journal_head(s).await;
+    s.parts.cut.cut();
+    let committing = format!("{path} commits its record");
+    let mut call = std::pin::pin!(internal_call(router, "POST", path, Some(body)));
+    tokio::select! {
+        biased;
+        answer = &mut call => panic!("{path}: answered before its record was archived: {answer:?}"),
+        _ = until(&committing, || async {
+            (journal_head(s).await.seq() > before.seq()).then_some((200, Value::Null))
+        }) => {}
+    }
+    let left = journal_head(s).await;
+    assert!(
+        poll_once(&mut call).await.is_none(),
+        "{path}: answered while the archive was cut"
+    );
+    s.parts.cut.mend();
+    let answer = ticking(clock, call).await;
+    (answer, before, left)
+}
+
+async fn journaled_call_keeps_its_rule(
+    (s, clock): (&Server, &Arc<ManualClock>),
+    (listener, path, kind, repeat): (internal_calls::Listener, &str, &str, internal_calls::Repeat),
+    body: &Value,
+    mainnet: bool,
+) {
+    let ((status, answer), before, left) =
+        held_until_archived(s, clock, router_on(s, listener), path, body).await;
+    assert_eq!(status, 200, "{path}: {answer}");
+    assert_eq!(
+        answer["first"], true,
+        "{path}: the call wrote its record: {answer}"
+    );
+    let at = answered_position(&answer);
+    assert!(
+        at.seq() > before.seq() && at.seq() <= left.seq(),
+        "{path}: the answer names a record the call wrote: {answer}"
+    );
+    assert_eq!(kind_at(s, at).await, kind, "{path}: the answered record");
+    assert!(
+        public_watermark(s).await >= Some(left.seq()),
+        "{path}: the answer came once the archive acknowledged the head the call left"
+    );
+    let head = journal_head(s).await;
+    let (status, again) = ticking(
+        clock,
+        internal_call(router_on(s, listener), "POST", path, Some(body)),
+    )
+    .await;
+    match (repeat, mainnet) {
+        (internal_calls::Repeat::Answers, _) | (internal_calls::Repeat::Broadcast, true) => {
+            assert_eq!(status, 200, "{path}, again: {again}");
+            assert_eq!(again["first"], false, "{path}, again: {again}");
+            assert_eq!(answered_position(&again), at, "{path}, again: {again}");
+            assert_head(s, head, &format!("{path}: a repeat writes nothing")).await;
+        }
+        (internal_calls::Repeat::Broadcast, false) => {
+            assert_eq!(status, 200, "{path}, again: {again}");
+            assert_eq!(again["first"], true, "{path}, again: {again}");
+            let another = answered_position(&again);
+            assert!(another.seq() > head.seq(), "{path}, again: {again}");
+            assert_eq!(kind_at(s, another).await, kind, "{path}: another record");
+        }
+        (internal_calls::Repeat::Refused, _) => {
+            assert_eq!(
+                (status, again["code"].as_str()),
+                (409, Some("refused")),
+                "{path}, again: {again}"
+            );
+            assert_head(s, head, &format!("{path}: a refused repeat writes nothing")).await;
+        }
+        (other, _) => panic!("{path}: {other:?} is not the repeat rule of a journaled call"),
+    }
+}
+
+async fn every_test_journal_write_keeps_its_rule() -> Vec<&'static str> {
+    let (s, clock, ids) = matrix_test_journal().await;
+    let token = lease_for(&s, MATRIX_HOLDER).await;
+    let mut cut = None;
+    let mut ran = Vec::new();
+    for &(listener, _, path, _, record, repeat) in &internal_calls::CALLS {
+        match (record, repeat) {
+            (Some((kind, internal_calls::Journal::Test | internal_calls::Journal::Both)), _) => {
+                assert_eq!(
+                    lease_for(&s, MATRIX_HOLDER).await,
+                    token,
+                    "a renewal keeps the token"
+                );
+                let body = matrix_body(path, &ids, (MATRIX_HOLDER, token), cut.as_ref());
+                journaled_call_keeps_its_rule(
+                    (&s, &clock),
+                    (listener, path, kind, repeat),
+                    &body,
+                    false,
+                )
+                .await;
+                ran.push(path);
+            }
+            (None, internal_calls::Repeat::Replaces | internal_calls::Repeat::Allocates) => {
+                let head = journal_head(&s).await;
+                let body = matrix_body(path, &ids, (MATRIX_HOLDER, token), None);
+                let (status, answer) =
+                    internal_call(router_on(&s, listener), "POST", path, Some(&body)).await;
+                assert_eq!(status, 200, "{path}: {answer}");
+                assert_head(&s, head, &format!("{path} journals nothing")).await;
+                if repeat == internal_calls::Repeat::Allocates {
+                    cut = Some(answer);
+                }
+            }
+            _ => {}
+        }
+    }
+    ran
+}
+
+async fn every_mainnet_write_keeps_its_rule() -> Vec<&'static str> {
+    let p = parts().await;
+    let (writer, records) = pilot_writer(&p, 28).await;
+    let (s, clock) = pilot_server(p, writer).await;
+    let token = lease_for(&s, MATRIX_HOLDER).await;
+    let mut ran = Vec::new();
+    for &(listener, _, path, _, record, repeat) in &internal_calls::CALLS {
+        if let Some((kind, internal_calls::Journal::Mainnet | internal_calls::Journal::Both)) =
+            record
+        {
+            assert_eq!(
+                lease_for(&s, MATRIX_HOLDER).await,
+                token,
+                "a renewal keeps the token"
+            );
+            let body = mainnet_matrix_body(path, &records, (MATRIX_HOLDER, token));
+            journaled_call_keeps_its_rule(
+                (&s, &clock),
+                (listener, path, kind, repeat),
+                &body,
+                true,
+            )
+            .await;
+            ran.push(path);
+        }
+    }
+    ran
+}
+
+#[tokio::test]
+async fn every_journaled_call_returns_its_record_and_waits_for_its_watermark() {
+    internal_calls::the_list_is_the_routers();
+    let on_test = Box::pin(every_test_journal_write_keeps_its_rule()).await;
+    let on_mainnet = Box::pin(every_mainnet_write_keeps_its_rule()).await;
+    for &(_, _, path, _, record, _) in &internal_calls::CALLS {
+        if let Some((_, journal)) = record {
+            assert_eq!(
+                (on_test.contains(&path), on_mainnet.contains(&path)),
+                match journal {
+                    internal_calls::Journal::Test => (true, false),
+                    internal_calls::Journal::Mainnet => (false, true),
+                    internal_calls::Journal::Both => (true, true),
+                },
+                "{path} ran on the journals the list names"
+            );
+        }
+    }
 }

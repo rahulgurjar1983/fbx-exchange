@@ -25,6 +25,9 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 use tokio_postgres::{Client, NoTls};
 
+/// The one list of internal calls the acceptance matrix runs (spec 1o Done when 15).
+mod internal_calls;
+
 const SYNCED: &str = "A9FEA97B,169.254.169.123,4,1793842916.137732219,0.000000412,0.000000150,0.000000900,-8.124,0.001,0.010,0.000022000,0.000106000,16.0,Normal";
 const UNSYNCED: &str = "00000000,,0,0.000000000,0.000000000,0.000000000,0.000000000,0.000,0.000,0.000,1.000000000,1.000000000,0.0,Not synchronised";
 const GENERATION: &str = "6f1c3e2a9b8d4f7e0a1b2c3d4e5f6071";
@@ -4028,6 +4031,96 @@ async fn verifier_publication_is_not_a_journal_write_and_is_isolated() {
     verifier_publication_writes_no_record(&x, &setup.verifier_client, &url, &body).await;
     only_the_verifier_listener_serves_publication(&setup, x.addr, &body).await;
     credentials_are_refused_across_the_listeners(&setup, &body).await;
+}
+
+async fn status_on(client: &reqwest::Client, method: &str, url: &str) -> Result<u16, String> {
+    let request = if method == "POST" {
+        client
+            .post(url)
+            .header("content-type", "application/json")
+            .body("{}")
+    } else {
+        client.get(url)
+    };
+    request
+        .send()
+        .await
+        .map(|response| response.status().as_u16())
+        .map_err(|error| error.to_string())
+}
+
+fn served_as_listed(
+    on: Option<internal_calls::Listener>,
+    call: &internal_calls::Call,
+    answer: &Result<u16, String>,
+) -> bool {
+    let &(listener, method, path, ..) = call;
+    let Ok(status) = *answer else {
+        return false;
+    };
+    if on == Some(listener) {
+        return status != 404 && status != 405;
+    }
+    let other_method = internal_calls::CALLS
+        .iter()
+        .any(|&(l, m, p, ..)| Some(l) == on && p == path && m != method);
+    status == if other_method { 405 } else { 404 }
+}
+
+#[tokio::test]
+async fn every_internal_call_is_registered_only_on_its_listener() {
+    internal_calls::the_list_is_the_routers();
+    let dir = tempfile::tempdir().expect("a directory");
+    let setup = verifier_setup(dir.path());
+    let overrides: Vec<(&str, &str)> = setup
+        .settings
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    let mut x = exchange_with(SYNCED, &overrides).await;
+    x.serving().await;
+    let public = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("a client");
+    let listeners = [
+        ("public", None, &public, format!("http://{}", x.addr)),
+        (
+            "custody",
+            Some(internal_calls::Listener::Custody),
+            &setup.custody_client,
+            format!("https://localhost:{}", setup.custody.port()),
+        ),
+        (
+            "operator",
+            Some(internal_calls::Listener::Operator),
+            &setup.operator_client,
+            format!("https://localhost:{}", setup.operator.port()),
+        ),
+        (
+            "verifier",
+            Some(internal_calls::Listener::Verifier),
+            &setup.verifier_client,
+            format!("https://localhost:{}", setup.verifier.port()),
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for call in &internal_calls::CALLS {
+        let &(listener, method, path, ..) = call;
+        for (name, on, client, base) in &listeners {
+            let answer = status_on(client, method, &format!("{base}{path}")).await;
+            if !served_as_listed(*on, call, &answer) {
+                wrong.push(format!(
+                    "{method} {path}, listed on {listener:?}, on the {name} listener: {answer:?}"
+                ));
+            }
+        }
+    }
+    if !wrong.is_empty() {
+        x.child.start_kill().expect("the binary is stopped");
+        let stderr = x.exit().await;
+        panic!("calls served off their listener: {wrong:#?}\nthe binary's stderr:\n{stderr}");
+    }
 }
 
 #[tokio::test]
