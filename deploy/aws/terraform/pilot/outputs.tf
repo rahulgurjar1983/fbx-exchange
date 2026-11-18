@@ -65,3 +65,7 @@ output "verifier_public_ip" {
 output "verifier_host" {
   value = var.verifier_host
 }
+
+output "registry" {
+  value = "${local.pilot_account}.dkr.ecr.${var.primary_region}.amazonaws.com"
+}

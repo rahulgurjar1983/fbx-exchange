@@ -1,3 +1,13 @@
+data "aws_caller_identity" "current" {
+  provider = aws.primary
+  lifecycle {
+    postcondition {
+      condition     = self.account_id == local.pilot_account
+      error_message = "these credentials are not the pilot account's, 688090942172."
+    }
+  }
+}
+
 data "aws_vpc" "primary" {
   provider = aws.primary
   default  = true
@@ -10,6 +20,10 @@ data "aws_vpc" "backup" {
 }
 
 locals {
+  pilot_account      = "688090942172"
+  management_account = "361248982964"
+  services           = ["fbx-exchange", "fbx-minio", "fbx-chrony", "fbx-front"]
+
   primary_bucket_arn = "arn:aws:s3:::${var.primary_bucket}"
   backup_bucket_arn  = "arn:aws:s3:::${var.backup_bucket}"
   primary_objects    = "${local.primary_bucket_arn}/*"
@@ -39,7 +53,7 @@ locals {
       {
         Effect    = "Allow"
         Action    = "sts:AssumeRole"
-        Principal = { AWS = "arn:aws:iam::${var.aws_account_id}:root" }
+        Principal = { AWS = "arn:aws:iam::${local.management_account}:root" }
         Condition = { Bool = { "aws:MultiFactorAuthPresent" = "true" } }
       },
     ]
@@ -53,19 +67,19 @@ locals {
         Action    = "sts:AssumeRole"
         Principal = { Service = "s3.amazonaws.com" }
         Condition = {
-          StringEquals = { "aws:SourceAccount" = var.aws_account_id }
+          StringEquals = { "aws:SourceAccount" = local.pilot_account }
           ArnLike      = { "aws:SourceArn" = local.primary_bucket_arn }
         }
       },
     ]
   })
 
-  writer_role_arn      = "arn:aws:iam::${var.aws_account_id}:role/fbx-pilot-writer"
-  verifier_role_arn    = "arn:aws:iam::${var.aws_account_id}:role/fbx-pilot-verifier"
-  replication_role_arn = "arn:aws:iam::${var.aws_account_id}:role/fbx-pilot-replication"
-  operator_role_arn    = "arn:aws:iam::${var.aws_account_id}:role/fbx-pilot-operator"
+  writer_role_arn      = "arn:aws:iam::${local.pilot_account}:role/fbx-pilot-writer"
+  verifier_role_arn    = "arn:aws:iam::${local.pilot_account}:role/fbx-pilot-verifier"
+  replication_role_arn = "arn:aws:iam::${local.pilot_account}:role/fbx-pilot-replication"
+  operator_role_arn    = "arn:aws:iam::${local.pilot_account}:role/fbx-pilot-operator"
 
-  alerts_topic_arn = "arn:aws:sns:${var.primary_region}:${var.aws_account_id}:fbx-pilot-alerts"
+  alerts_topic_arn = "arn:aws:sns:${var.primary_region}:${local.pilot_account}:fbx-pilot-alerts"
 
   writer_policy = {
     Version = "2012-10-17"
@@ -266,7 +280,7 @@ locals {
         Principal = { Service = "cloudwatch.amazonaws.com" }
         Action    = "sns:Publish"
         Resource  = local.alerts_topic_arn
-        Condition = { StringEquals = { "aws:SourceAccount" = var.aws_account_id } }
+        Condition = { StringEquals = { "aws:SourceAccount" = local.pilot_account } }
       },
       {
         Sid       = "ReplicationEvents"
@@ -275,7 +289,7 @@ locals {
         Action    = "sns:Publish"
         Resource  = local.alerts_topic_arn
         Condition = {
-          StringEquals = { "aws:SourceAccount" = var.aws_account_id }
+          StringEquals = { "aws:SourceAccount" = local.pilot_account }
           ArnLike      = { "aws:SourceArn" = local.primary_bucket_arn }
         }
       },
@@ -286,6 +300,7 @@ locals {
 resource "aws_s3_bucket" "primary" {
   provider            = aws.primary
   bucket              = var.primary_bucket
+  bucket_namespace    = "account-regional"
   object_lock_enabled = true
   tags = {
     Name = var.primary_bucket
@@ -298,6 +313,7 @@ resource "aws_s3_bucket" "primary" {
 resource "aws_s3_bucket" "backup" {
   provider            = aws.backup
   bucket              = var.backup_bucket
+  bucket_namespace    = "account-regional"
   object_lock_enabled = true
   tags = {
     Name = var.backup_bucket
@@ -496,6 +512,16 @@ resource "aws_iam_instance_profile" "verifier" {
   role     = aws_iam_role.verifier.name
 }
 
+resource "aws_ecr_repository" "service" {
+  for_each             = toset(local.services)
+  provider             = aws.primary
+  name                 = each.key
+  image_tag_mutability = "IMMUTABLE"
+  image_scanning_configuration {
+    scan_on_push = true
+  }
+}
+
 resource "aws_iam_role_policy_attachment" "writer_ecr" {
   provider   = aws.primary
   role       = aws_iam_role.writer.name
@@ -590,7 +616,7 @@ resource "aws_sns_topic_subscription" "alerts" {
 
 resource "aws_budgets_budget" "pilot" {
   provider     = aws.primary
-  name         = "fbx-pilot-monthly"
+  name         = "fbx-pilot-records-monthly"
   budget_type  = "COST"
   limit_amount = var.budget_usd
   limit_unit   = "USD"
@@ -598,7 +624,7 @@ resource "aws_budgets_budget" "pilot" {
 
   cost_filter {
     name   = "TagKeyValue"
-    values = ["user:fbx-env$pilot"]
+    values = ["user:fbx-part$records"]
   }
 
   dynamic "notification" {
