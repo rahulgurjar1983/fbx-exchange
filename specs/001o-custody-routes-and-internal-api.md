@@ -601,7 +601,8 @@ Each is a test named for its outcome, and each fails without its code.
     the pilot writes among them, sent with a body its shape takes, is 409 `lease` and leaves the
     journal's head and the lease row where they were: before any lease is granted, with the first
     holder's pair after a second holder took over, and with the second holder's pair once its
-    lease expired (`every_fenced_call_rejects_a_missing_stale_or_expired_lease`).
+    lease expired. The calls the list marks fenced are exactly section 4's nineteen, by method and
+    path (`every_fenced_call_rejects_a_missing_stale_or_expired_lease`).
 18. **A restart does not shorten a lease.** After the exchange restarts, another holder is 409
     `held` until one lease length after the start, and then gets a token above every earlier one;
     the earlier holder may renew at once and keeps its token.
@@ -633,10 +634,14 @@ Each is a test named for its outcome, and each fails without its code.
     watermark is at or past the head the call left. A second identical call then does what its row
     says: answers that position with `first` false and writes nothing; writes another record (a
     test journal's `broadcast`); or is 409 `refused` and writes nothing (`reconcile`,
-    `funding_stop`, `house_adjust`, `limits_change`). `pending` and `cut` answer and leave the head
-    where it was (`every_journaled_call_returns_its_record_and_waits_for_its_watermark`). The
-    matrix checks presence, listener, fencing, the repeat rule and the watermark; each call's own
-    behaviour stays in its own test above.
+    `funding_stop`, `house_adjust`, `limits_change`). `pending` and `cut` are each sent twice, and
+    neither moves the head. The second `pending` replaces the first in `GET /v1/deposits`. The
+    second `cut`, sent after a `cursor` journals a record, answers a new pair with no `first`, and
+    a `reconcile` naming the first cut's pair is then 409 `refused` and writes nothing. The matrix's custody lease is the server's own
+    30-second lease from `fbx-budget`
+    (`every_journaled_call_returns_its_record_and_waits_for_its_watermark`). The matrix checks
+    presence, listener, fencing, the repeat rule and the watermark; each call's own behaviour
+    stays in its own test above.
 23. **A repeat after a restore answers the same position:** for one call of each "answers the
     first record" row, after a snapshot restore.
 24. **`verified_run` fails closed:** 503 with no position, a stale one, or one of another
@@ -644,9 +649,18 @@ Each is a test named for its outcome, and each fails without its code.
 25. **A pending report is display only:** it changes no balance and no record, it shows in
     `GET /v1/deposits`, and it is gone after 5 minutes and after a restart; a report of 1,001
     entries is 400.
-26. **A mainnet journal refuses `backup_position = "primary"`** at start: on spec 1c section 7's
-    mainnet journal the API's start with `primary` stops, naming `FBX_BACKUP_POSITION`, and writes
-    nothing, and the same journal then starts with `verifier`
+26. **A mainnet journal refuses `backup_position = "primary"`** at start, before it writes. The
+    binary first reads the journal's record at `seq` 1, in a read-only transaction on the API's
+    read connection. It does so before it installs the key store, takes the writer's lease or
+    starts the writer. If that record is a launch with mainnet rails (spec 1m section 1, "One kind
+    per journal") and the position source is not `verifier`, the start stops and names
+    `FBX_BACKUP_POSITION`. Here "writes nothing" means four things stay as they were: the
+    journal's rows, the writer's `lease` row, the `custody_lease` row and the key store's fence.
+    The same settings on a format-2 test journal start and serve
+    (`the_binary_refuses_primary_on_a_mainnet_journal_before_it_writes`). The API's own start
+    (`App::start`) checks again, as its first step. On spec 1c section 7's mainnet journal it
+    refuses `primary` and refuses no source at all, and the same journal then starts with
+    `verifier`. A test journal starts with `primary`
     (`mainnet_refuses_primary_backup_position_at_start`).
 27. **The journal names itself.** `GET journal` answers the hash of the record at `seq` 1,
     `mainnet` and the rails in force: false and the launch's rails on a test journal after a
