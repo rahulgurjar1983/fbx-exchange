@@ -3281,8 +3281,8 @@ fn withdrawal_result(
             },
             true,
         )),
-        Err(Refusal::Withdrawal(reason)) => {
-            let error = ApiError::from(Refusal::Withdrawal(reason));
+        Err(Refusal::Typed(reason)) => {
+            let error = ApiError::from(Refusal::Typed(reason));
             pending.push((
                 reply,
                 Answer {
@@ -3858,7 +3858,7 @@ impl From<Refusal> for ApiError {
                 "ledger_id",
                 "an account id starting with ff, the ledgers' prefix",
             ),
-            Refusal::Withdrawal(reason) => {
+            Refusal::Typed(reason) => {
                 let (status, code) = match reason {
                     fbx_server::Reason::ClientId => (StatusCode::CONFLICT, "client_id"),
                     fbx_server::Reason::Paused => (StatusCode::SERVICE_UNAVAILABLE, "paused"),
@@ -3868,6 +3868,9 @@ impl From<Refusal> for ApiError {
                     fbx_server::Reason::Clock => (StatusCode::SERVICE_UNAVAILABLE, "clock"),
                     fbx_server::Reason::NoWithdrawal => (StatusCode::NOT_FOUND, "withdrawal"),
                     fbx_server::Reason::NotRequested => (StatusCode::CONFLICT, "state"),
+                    fbx_server::Reason::NotEnrolled => (StatusCode::CONFLICT, "not_enrolled"),
+                    fbx_server::Reason::Closing => (StatusCode::CONFLICT, "rail_closing"),
+                    fbx_server::Reason::Mainnet => (StatusCode::CONFLICT, "mainnet_unavailable"),
                 };
                 Self::new(status, code, code)
             }

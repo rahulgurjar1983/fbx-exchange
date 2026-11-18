@@ -1056,7 +1056,8 @@ impl Ledgers {
     /// Refuses an action by an account a mainnet journal has not enrolled (spec 1m section 1).
     pub(crate) fn require_enrolled(&self, account: AccountId) -> Result<(), WriterError> {
         if self.is_mainnet() && !self.key_state.enrolled.contains_key(&account) {
-            return Err(WriterError::refused(
+            return Err(WriterError::refused_as(
+                Reason::NotEnrolled,
                 "a mainnet action by an account that is not enrolled",
             ));
         }
@@ -1108,7 +1109,8 @@ impl Ledgers {
             .values()
             .any(|f| f.contains(&RailFlag::Closing))
         {
-            return Err(WriterError::refused(
+            return Err(WriterError::refused_as(
+                Reason::Closing,
                 "an order accepted while a rail is closing",
             ));
         }
