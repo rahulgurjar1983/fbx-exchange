@@ -450,7 +450,7 @@ lets the loop go. This is issue #147's stall, turned into an event the test cont
 | # | Rule | Test | Fails without the code because |
 | --- | --- | --- | --- |
 | 3.1 | After a stall, the missed times are journaled before any queued request, and no queued request is answered `resuming` | `missed_times_are_journaled_before_any_queued_request_after_a_stall`: `request_queue = 8`. Twenty rounds, each: hold the loop, fill the queue to 8 orders (`queued_for_test`), advance the `ManualClock` past two scheduled times T1 and T2, let go, wait for the 8 answers. In every round all 8 orders are accepted, none is answered `503 resuming`, and the records for T1 and T2 come before every queued order's record | Today the order is random and the tick is the runtime's. An order taken first finds two times passed and is refused `503 resuming` (`Progress::Behind`, `service.rs:1784-1787`, `:1163`), which is issue #147. A round passes only if the tick wins, at most half the time, so all 20 pass by chance at most once in 2^20 runs. The round needs two passed times: with one, an order seals the passed time itself (`service.rs:1147`, `:1774-1781`) and the test would be green on today's code. The new loop passes every round by its order, not by chance |
-| 3.2 | A wake due at every turn still lets one request through each turn | `a_wake_due_at_every_turn_still_takes_one_queued_request_each_turn`: a test clock wrapping `ManualClock` whose `wake_at` is always ready and counts its calls. With 8 requests queued, every one is journaled, and the turns counted until the 8th is journaled are exactly 8 more than before the release: fewer means a turn took more than one request, and more means a turn took none | No `wake_at`; the cap's rule is new |
+| 3.2 | A wake due at every turn still lets one request through each turn | `a_wake_due_at_every_turn_still_takes_one_queued_request_each_turn`: a test clock wrapping `ManualClock` whose `monotonic()` moves on by `TICK` at every read, so step 2 finds a wake due at every turn. With 8 requests queued behind a held loop, `App::request_turns_for_test()` (new, test-util: the number of the turn that took each request) gives 8 numbers that each rise by exactly one: an equal pair means a turn took two requests, and a gap means a turn took none | The cap's rule and the turn order are new. `wake_at` calls cannot count turns: step 5 runs only when steps 2 and 3 did nothing |
 | 3.3 | The loop steps only when the clock reaches its wake | `the_loop_steps_once_per_clock_wake`: a counting clock that wraps a `ManualClock` and counts the `wake_at` calls the loop makes after each step. Advance it by `TICK` 50 times, each time waiting until the count rises; with one write between advances, the count ends at exactly 50 more than it began | No `wake_at`, so it does not compile. With `wake_at` alone and today's loop, the runtime's timer adds a step every 50 ms of real time |
 | 3.4 | A stop is taken before queued requests and releases the lease | `a_stop_signal_with_a_full_queue_ends_the_loop_before_any_queued_request`: hold, fill to 8, call `App::shutdown()`, let go. No queued request's record is in the journal, every queued call answers `stopped`, and a new `JournalDb::connect` succeeds at once | No stop signal or release (section 1) |
 | 3.5 | A `ManualClock` wakes a waiter at its time and not before | `a_manual_clock_wakes_a_waiter_at_its_time_and_not_before` (`crates/fbx-api/tests/service.rs`): poll `wake_at(t)` once with a no-op waker after `advance` to just before `t` (pending), and again after `advance` to `t` (ready) | No `wake_at` |
@@ -613,9 +613,12 @@ change: ...` in place of `refused: ...`. The bytes are the same.
    `writer.rs`, in `latch`.
 2. `after_change` at the sites listed.
 3. A refused request on a mainnet journal leaves the writer running: the `Cancel`, `Modify`,
-   `CancelAll` and `Faucet` refusals (issue #156), and also a `Place` by an account not enrolled or
-   while a rail is closing, which #156 does not name. Spec 1m section 1 says the writer refuses
-   such an order; today it stops.
+   `CancelAll` and `Faucet` refusals (issue #156), and also a `Place` while a rail is closing, which
+   #156 does not name. A `Place` by an account not enrolled cannot reach the refusal: the check runs
+   only when the probe accepts the order (`book.rs:1815-1822`), an accepted order needs funds, and
+   every credit on a mainnet journal passes `require_enrolled` first (`credit_gate`,
+   `ledgers.rs:1068-1077`), in replay too. Spec 1m section 1 says the writer refuses such an order;
+   today it stops.
 
 ### Typed answers for these refusals
 
@@ -632,15 +635,19 @@ three cases below.
    | --- | --- | --- |
    | `NotEnrolled` | `require_enrolled` (`ledgers.rs:1056-1063`) | `409 not_enrolled` |
    | `Closing` | `order_accepted_check`'s closing branch (`ledgers.rs:1103-1116`) | `409 rail_closing` |
-   | `Mainnet` | `handle`'s mainnet refusal (`writer.rs:453`) | `409 mainnet_unavailable` |
+   | `Mainnet` | `require_pilot_state` (`book.rs:489-496`), reached from `book.rs:1688-1690` | `409 mainnet_unavailable` |
 
 2. `Service::handle` passes a refusal's reason on, as the withdrawal calls do (spec 1o section 2,
    "Typed outcomes"), and the route answers by the reason and never by the refusal's text. A refusal
    with no reason is answered `409 ledger_id`, as today.
 3. The match that turns a `Reason` into a status and a code (`http.rs:3861-3870`) gains the three
-   rows above, so a withdrawal call refused by `require_enrolled` gives the same `409 not_enrolled`.
-   The pull request lists every route whose answer changes; no custody or operator route's answer
-   changes, because those calls answer by their own typed outcomes.
+   rows above, so a withdrawal request refused by `require_enrolled` (`ledgers.rs:2382`) is answered
+   `409 not_enrolled`; today it is answered `503 stopped` (`service.rs:1252-1255`, `http.rs:3874`).
+   That is the one route where `not_enrolled` can be seen. Two refusals stay with no reason: an
+   `OpenAccount` with a ledger-prefixed id (`writer.rs:453-455`), which `open_account` must still
+   see as `Refusal::LedgerId` to draw again (`http.rs:4400`), and `house_address`'s mainnet refusal
+   (`book.rs:535-539`). The pull request lists every route whose answer changes; no custody or
+   operator route's answer changes, because those calls answer by their own typed outcomes.
 4. The refusals' texts, and which requests are refused, do not change. Typed codes for every other
    refusal stay with Actions change 10.
 
@@ -668,17 +675,17 @@ Tests in `crates/fbx-server/tests/writer.rs`, beside the mainnet fixtures (`main
 
 | # | Rule | Test | Fails without the code because |
 | --- | --- | --- | --- |
-| 4.1 | A refused request on a mainnet journal leaves the writer running | `a_refused_request_on_a_mainnet_journal_leaves_the_writer_running`: a mainnet writer handles `Cancel`; it is refused, `is_stopped()` is false, the journal head is unchanged, and the next `OpenAccount` is journaled | The `?` at `writer.rs:459` leaves the latch set |
-| 4.2 | An order by an account not enrolled is refused and the writer runs | `an_order_by_an_account_not_enrolled_on_a_mainnet_journal_is_refused_and_the_writer_runs` | As 4.1 |
-| 4.3 | An order while a rail is closing is refused and the writer runs | `an_order_while_a_mainnet_rail_is_closing_is_refused_and_the_writer_runs` | As 4.1 |
+| 4.1 | A refused request on a mainnet journal leaves the writer running | `a_refused_request_on_a_mainnet_journal_leaves_the_writer_running`: a mainnet writer handles `Cancel`; it is refused with `reason() == Some(Reason::Mainnet)`, `is_stopped()` is false, the journal head is unchanged, and the next `OpenAccount` is journaled | The `?` at `writer.rs:459` leaves the latch set; and no `Reason::Mainnet` exists, so a build that matched the refusal's text would still be red |
+| 4.2 | Every gate that needs enrolment gives the typed reason | `unenrolled_accounts_cannot_act` (`ledgers.rs:6472`, existing) also asserts `reason() == Some(Reason::NotEnrolled)` at each of its six gates | No `Reason::NotEnrolled`. There is no writer-level order test here: an order by an account not enrolled cannot reach the refusal (see the audit) |
+| 4.3 | An order while a rail is closing is refused and the writer runs | `an_order_while_a_mainnet_rail_is_closing_is_refused_and_the_writer_runs`: on the mainnet fixture (its `rail_closing` record leaves BTC closing), an order by enrolled, funded `a001` that the engine accepts (a reference is passed, the price is inside the collar and does not cross its own order). It is refused with `reason() == Some(Reason::Closing)`, `is_stopped()` is false, and the next request is journaled | As 4.1. An order the engine rejects never reaches the check, and would fail the "refused" assert |
 | 4.4 | A failed commit still stops the writer | `a_failed_commit_after_a_refused_request_still_stops_the_writer`: after 4.1's refusal, the admin adds a `BEFORE INSERT` trigger on `public.journal` that raises. The next write returns the database's error, not `stopped`, and then `is_stopped()` is true | Today the refusal already stopped the writer, so the write returns `stopped`, not the database's error |
 | 4.5 | A refusal raised after a change stops the writer | `a_refusal_after_a_completion_changed_the_ledgers_is_not_a_refusal` (`crates/fbx-server/src/ledgers.rs` tests, with `insert_withdrawal`, `:5094`): a `Book` holding a withdrawal on a rail of no known network; `Book::complete` fails, and `is_refused()` is false. One test per reachable "Yes" method (`credit_with` is a "Yes" row with no reachable case, so it has none): `complete`, `pay_twice`, `reopen`, `unpay`, `fail`, `unfail`, `pilot_inventory` (a resolution) | `fee_coin`'s refusal comes back as a refusal, which `custody_call` clears |
 | 4.6 | A refusal before any change in a custody call still clears | Existing tests of refused custody calls, for example `a_withdrawal_request_that_would_take_the_gross_flow_past_2_125_is_refused` (`ledgers.rs:7741`) and the writer's refused-withdrawal tests, stay green | Not new |
 | 4.7 | A stale stamp still leaves the writer running | Existing confirmation tests stay green; the `:700-701` path is unreachable and has no test | Not new |
 | 4.8 | A refused mainnet cancel says why, and the next request is served | `a_mainnet_cancel_is_answered_mainnet_unavailable_and_the_next_request_is_served` (`tests/http.rs`): on a mainnet journal the cancel route answers `409` with code `mainnet_unavailable`; the next account read is answered `200` | Today the answer is `409 ledger_id` and the next request finds the service stopped |
-| 4.9 | A refused order by an account not enrolled says why | `a_mainnet_order_by_an_account_not_enrolled_is_answered_not_enrolled`: `409` with code `not_enrolled`; the next request is served | As 4.8 |
-| 4.10 | A refused order while a rail is closing says why | `a_mainnet_order_while_a_rail_is_closing_is_answered_rail_closing`: an enrolled account's order, with one rail closing, is answered `409` with code `rail_closing`; the next request is served | As 4.8 |
-| 4.11 | A refusal with no reason is answered as today | Existing tests of `409 ledger_id` stay green | Not new |
+| 4.9 | A withdrawal by an account not enrolled says why | `a_mainnet_withdrawal_by_an_account_not_enrolled_is_answered_not_enrolled` (`tests/http.rs`): `a003`, opened but not enrolled in the mainnet fixture, requests a withdrawal and is answered `409` with code `not_enrolled`; the next request is served | Today the answer is `503 stopped`. This row is about the answer only: withdrawals go through `custody_call`, which already clears a refusal (`writer.rs:2019-2022`) |
+| 4.10 | A refused order while a rail is closing says why | `a_mainnet_order_while_a_rail_is_closing_is_answered_rail_closing`: the pilot app is served with a quote stamped `PILOT_NOW` (`serve_writer_with_feed`, `http.rs:513`, with `quote_at`, `:14542`), because the default test feed is stamped in real time and the order would be rejected for no reference. 4.3's order is answered `409` with code `rail_closing`; the next request is served | As 4.8. An order the engine rejects is answered `200` with a rejection, so the test is red unless the check is reached |
+| 4.11 | The service passes a reason on, and a refusal with none is `ledger_id` | `the_service_passes_a_refusals_reason_on_and_answers_a_bare_refusal_ledger_id` (`tests/service.rs`): on a mainnet writer, `Service::handle` of a `Cancel` gives a refusal carrying `Reason::Mainnet`; then an `OpenAccount` with a ledger-prefixed id gives `Refusal::LedgerId` | Today the cancel gives `Refusal::LedgerId` and the second call finds the writer stopped. No test in the repo names `ledger_id` today |
 
 ### Open questions
 
