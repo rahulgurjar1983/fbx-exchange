@@ -14,8 +14,9 @@ use aws_sdk_s3::types::{
 use axum::Router;
 use axum::routing::get;
 use axum_server::tls_rustls::RustlsConfig;
+use fbx_api::keys::Keys;
 use fbx_api::parse_book;
-use fbx_io::install;
+use fbx_io::{JournalDb, install};
 use fbx_journal::{Body, MAX_JSON_INT, Record, SkipReason};
 use fbx_test_db::Dropped;
 use rand::RngExt;
@@ -254,14 +255,25 @@ async fn exchange_without(
 
 async fn exchange_on(
     tracking: &str,
-    (journal_url, role): (String, String),
+    journal: (String, String),
     bucket: String,
     (tag, journal_db): (u64, Dropped),
+    dir: tempfile::TempDir,
+    changes: (&[(&str, &str)], &[&str]),
+) -> Exchange {
+    let keys = database(tag, "identity").await;
+    exchange_with_keys(tracking, journal, bucket, (journal_db, keys), dir, changes).await
+}
+
+async fn exchange_with_keys(
+    tracking: &str,
+    (journal_url, role): (String, String),
+    bucket: String,
+    (journal_db, (keys_url, keys_db)): (Dropped, (String, Dropped)),
     dir: tempfile::TempDir,
     (overrides, removed): (&[(&str, &str)], &[&str]),
 ) -> Exchange {
     let (feed_url, ca) = feed().await;
-    let (keys_url, keys_db) = database(tag, "identity").await;
     let master = write(dir.path(), "master.key", &"ab".repeat(32));
     let ca = write(dir.path(), "feed-ca.pem", &ca);
     let chronyc = chronyc(dir.path(), tracking);
@@ -4189,4 +4201,124 @@ async fn a_fifo_invite_file_refuses_the_start() {
     .await;
     let stderr = x.exit().await;
     assert!(stderr.contains("FBX_REGISTRATION_INVITES"), "{stderr}");
+}
+
+const MAINNET_LINES: &str = include_str!("../../fbx-journal/tests/record_lines_mainnet.json");
+const FORMAT_2_LINES: &str = include_str!("../../fbx-journal/tests/record_lines_format2.json");
+
+/// What a refused start must leave as it was, each row as the database's JSON of it: the
+/// journal's rows, the writer's lease row, the custody lease row and the key store's fence.
+async fn written_state(journal_admin: &str, keys_url: &str) -> Vec<(&'static str, Vec<String>)> {
+    let journal = connect(journal_admin).await;
+    let keys = connect(keys_url).await;
+    let mut state = Vec::new();
+    for (name, client, sql) in [
+        (
+            "journal",
+            &journal,
+            "SELECT row_to_json(j)::text FROM journal j ORDER BY seq",
+        ),
+        (
+            "lease",
+            &journal,
+            "SELECT row_to_json(l)::text FROM lease l",
+        ),
+        (
+            "custody_lease",
+            &journal,
+            "SELECT row_to_json(c)::text FROM custody_lease c",
+        ),
+        (
+            "key_fence",
+            &keys,
+            "SELECT row_to_json(k)::text FROM key_fence k",
+        ),
+    ] {
+        let rows: Vec<String> = client
+            .query(sql, &[])
+            .await
+            .unwrap_or_else(|e| panic!("{name}: {e}"))
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        assert!(!rows.is_empty(), "{name} holds a row to compare");
+        state.push((name, rows));
+    }
+    state
+}
+
+/// The deployed settings, `FBX_BACKUP_POSITION=primary` among them, on a journal holding the
+/// first `lines` records of `fixture`'s journal at `index`, appended under a short fixture
+/// lease and archived nowhere, as a killed writer leaves them, and a key store whose schema and
+/// fence are in place, as a deployed exchange's are. Answers the state [`written_state`] reads,
+/// taken before the binary starts, and the exchange.
+async fn exchange_on_fixture(
+    fixture: &str,
+    index: usize,
+    lines: usize,
+) -> (Vec<(&'static str, Vec<String>)>, String, String, Exchange) {
+    let tag: u64 = rand::rng().random();
+    let (journal_admin, journal_db) = database(tag, "journal").await;
+    let mut admin = connect(&journal_admin).await;
+    let role = format!("fbx_writer_{tag:016x}");
+    let password = format!("pw{tag:016x}");
+    install(&mut admin, &role, &password)
+        .await
+        .expect("install");
+    let journal_url = with_role(&journal_admin, &role, &password);
+    let doc: serde_json::Value = serde_json::from_str(fixture).expect("the fixture");
+    let records: Vec<Record> = doc["journals"][index]["lines"]
+        .as_array()
+        .expect("lines")
+        .iter()
+        .take(lines)
+        .map(|line| Record::parse_line(line["line"].as_str().expect("a line")).expect("a record"))
+        .collect();
+    assert_eq!(records.len(), lines, "the fixture holds the lines");
+    let mut db = JournalDb::connect(&journal_url, "fixture", fbx_budget::TICK * 4)
+        .await
+        .expect("the lease is free");
+    db.append(&records).await.expect("the fixture journal");
+    drop(db);
+    let (keys_url, keys_db) = database(tag, "identity").await;
+    Keys::install(&mut connect(&keys_url).await)
+        .await
+        .expect("the key store");
+    let before = written_state(&journal_admin, &keys_url).await;
+    let bucket = bucket(tag).await;
+    let dir = tempfile::tempdir().expect("a directory");
+    let x = exchange_with_keys(
+        SYNCED,
+        (journal_url, role),
+        bucket,
+        (journal_db, (keys_url.clone(), keys_db)),
+        dir,
+        (&[], &[]),
+    )
+    .await;
+    (before, journal_admin, keys_url, x)
+}
+
+#[tokio::test]
+async fn the_binary_refuses_primary_on_a_mainnet_journal_before_it_writes() {
+    let (before, journal_admin, keys_url, mut x) =
+        Box::pin(exchange_on_fixture(MAINNET_LINES, 0, 28)).await;
+    assert!(
+        x.settings
+            .iter()
+            .any(|(name, value)| name == "FBX_BACKUP_POSITION" && value == "primary"),
+        "the start names the primary backup position"
+    );
+    let stderr = x.exit().await;
+    assert!(
+        stderr.contains("FBX_BACKUP_POSITION") && stderr.contains("mainnet"),
+        "the refusal names the setting and the journal: {stderr}"
+    );
+    let after = written_state(&journal_admin, &keys_url).await;
+    for ((name, now), (_, was)) in after.iter().zip(&before) {
+        assert_eq!(now, was, "{name}: a refused start leaves it as it was");
+    }
+    assert_eq!(after.len(), before.len(), "the same state is read");
+    let (_, _, _, mut control) = Box::pin(exchange_on_fixture(FORMAT_2_LINES, 1, 2)).await;
+    control.serving_after_a_killed_writer().await;
 }

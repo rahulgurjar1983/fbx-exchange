@@ -459,20 +459,20 @@ async fn fenced_keys(p: &Parts, generation: u128) -> Keys {
     keys
 }
 
+/// Serves `writer` with no position source on a test journal, and with a verifier's on a
+/// mainnet journal, the only source its start takes (spec 1o section 1).
 async fn serve_writer<C: Clock + Send + Sync + 'static>(
     p: Parts,
     clock: Arc<C>,
     config: AppConfig,
     writer: Writer,
 ) -> Server {
-    Box::pin(serve_writer_with(
-        p,
-        clock,
-        config,
-        writer,
-        BackupSource::None,
-    ))
-    .await
+    let backup = if writer.mainnet() {
+        BackupSource::Verifier("backup".to_owned())
+    } else {
+        BackupSource::None
+    };
+    Box::pin(serve_writer_with(p, clock, config, writer, backup)).await
 }
 
 async fn serve_writer_with<C: Clock + Send + Sync + 'static>(
@@ -16024,6 +16024,15 @@ async fn mainnet_refuses_primary_backup_position_at_start() {
     );
     release_the_writer_lease(&p).await;
     let writer = pilot_writer_after_serving(&p, UtcMicros::new(PILOT_NOW)).await;
+    let Err(refused) = Box::pin(start_with_backup(&p, writer, BackupSource::None)).await else {
+        panic!("a mainnet journal started with no backup position source");
+    };
+    assert!(
+        refused.contains("FBX_BACKUP_POSITION") && refused.contains("mainnet"),
+        "only verifier starts a mainnet journal: {refused}"
+    );
+    release_the_writer_lease(&p).await;
+    let writer = pilot_writer_after_serving(&p, UtcMicros::new(PILOT_NOW)).await;
     let started = Box::pin(start_with_backup(
         &p,
         writer,
@@ -16033,6 +16042,15 @@ async fn mainnet_refuses_primary_backup_position_at_start() {
     assert!(
         started.is_ok(),
         "the same journal starts under verifier: {:?}",
+        started.err()
+    );
+    let test = parts().await;
+    let writer = custody_address_writer(&test).await;
+    assert!(!writer.mainnet(), "the control is a test journal");
+    let started = Box::pin(start_with_backup(&test, writer, BackupSource::Primary)).await;
+    assert!(
+        started.is_ok(),
+        "a test journal starts under primary: {:?}",
         started.err()
     );
 }
@@ -16119,9 +16137,9 @@ async fn matrix_withdrawals(writer: &mut Writer) -> (u64, u64, u64) {
 /// A test journal where each journaled call of the list can be taken once, in the list's order:
 /// an address asked for, a funded account with three withdrawals (one requested, one with two
 /// attempts sent and the first completed, one with an attempt sent) and a suspense entry. Its
-/// custody lease is the test's short lease, so a takeover and an expiry fit before the writer's
-/// next clock sample.
-async fn matrix_test_journal() -> (Server, Arc<ManualClock>, MatrixIds) {
+/// custody lease is `custody_lease`: the test's short lease where a takeover and an expiry must
+/// fit before the writer's next clock sample, the server's own where answers wait on the archive.
+async fn matrix_test_journal(custody_lease: Duration) -> (Server, Arc<ManualClock>, MatrixIds) {
     let p = parts().await;
     let mut writer = custody_address_writer(&p).await;
     writer
@@ -16160,7 +16178,7 @@ async fn matrix_test_journal() -> (Server, Arc<ManualClock>, MatrixIds) {
         BackupSource::None,
         ServiceConfig {
             seal_interval: fbx_budget::MAX_SEAL_INTERVAL,
-            custody_lease: LEASE,
+            custody_lease,
         },
     ))
     .await;
@@ -16308,14 +16326,37 @@ async fn custody_lease_row(s: &Server) -> (i64, Option<String>) {
         .expect("the custody lease row")
 }
 
+/// Section 4's custody writes, each fenced by its "Fencing" rule.
+const SECTION_4_FENCED: [&str; 19] = [
+    "address",
+    "credit",
+    "removed",
+    "prepared",
+    "broadcast",
+    "sent",
+    "completed",
+    "reopened",
+    "paid_twice",
+    "paid_twice_reversed",
+    "failed",
+    "failure_reversed",
+    "cursor",
+    "cut",
+    "reconcile",
+    "pending",
+    "rail_pause",
+    "funding_stop",
+    "authorize",
+];
+
 async fn every_fenced_call_is_refused_for_its_lease(
     s: &Server,
     ids: &MatrixIds,
     pair: (&str, i64),
     what: &str,
 ) {
-    let mut fenced = 0_usize;
-    for &(listener, _, path, lease, _, _) in &internal_calls::CALLS {
+    let mut fenced = std::collections::BTreeSet::new();
+    for &(listener, method, path, lease, _, _) in &internal_calls::CALLS {
         if lease != internal_calls::Lease::Fenced {
             continue;
         }
@@ -16328,7 +16369,7 @@ async fn every_fenced_call_is_refused_for_its_lease(
         let row = custody_lease_row(s).await;
         let body = matrix_body(path, ids, pair, None);
         let (status, answer) =
-            internal_call(router_on(s, listener), "POST", path, Some(&body)).await;
+            internal_call(router_on(s, listener), method, path, Some(&body)).await;
         assert_eq!(
             (status, answer["code"].as_str()),
             (409, Some("lease")),
@@ -16340,15 +16381,22 @@ async fn every_fenced_call_is_refused_for_its_lease(
             row,
             "{path}, {what}: the lease row is unchanged"
         );
-        fenced = fenced.checked_add(1).expect("a count");
+        fenced.insert((method, path.to_owned()));
     }
-    assert!(fenced > 0, "the list has fenced calls");
+    assert_eq!(
+        fenced,
+        SECTION_4_FENCED
+            .iter()
+            .map(|name| ("POST", format!("/internal/v1/{name}")))
+            .collect::<std::collections::BTreeSet<_>>(),
+        "{what}: the list fences exactly section 4's custody writes"
+    );
 }
 
 #[tokio::test]
 async fn every_fenced_call_rejects_a_missing_stale_or_expired_lease() {
     internal_calls::the_list_is_the_routers();
-    let (s, clock, ids) = matrix_test_journal().await;
+    let (s, clock, ids) = matrix_test_journal(LEASE).await;
     every_fenced_call_is_refused_for_its_lease(&s, &ids, (MATRIX_HOLDER, 1), "no lease granted")
         .await;
     let first = lease_for(&s, MATRIX_HOLDER).await;
@@ -16509,8 +16557,120 @@ async fn journaled_call_keeps_its_rule(
     }
 }
 
+/// Sends `pending` twice, each a report of one deposit to account A's address: each answers
+/// 200 `{}` and leaves the head where it was, and `GET /v1/deposits` shows the second report
+/// alone.
+async fn a_second_report_replaces_the_first(
+    s: &Server,
+    listener: internal_calls::Listener,
+    path: &str,
+    ids: &MatrixIds,
+    token: i64,
+) {
+    let key = s.key(A, Scope::Read, &[]).await;
+    let mut shown = Vec::new();
+    for txid in [41, 42] {
+        let identity = transfer_identity(MATRIX_OWNER, 50_000_000, txid, None);
+        let mut body = matrix_body(path, ids, (MATRIX_HOLDER, token), None);
+        body["deposits"] = json!([{"identity": identity, "confirmations": 1}]);
+        let head = journal_head(s).await;
+        let (status, answer) =
+            internal_call(router_on(s, listener), "POST", path, Some(&body)).await;
+        assert_eq!((status, &answer), (200, &json!({})), "{path}: {answer}");
+        assert_head(s, head, &format!("{path} journals nothing")).await;
+        let (status, page) = pending_page(s, &key, "").await;
+        assert_eq!(status, 200, "{page}");
+        shown.push(
+            page["pending"]
+                .as_array()
+                .expect("pending")
+                .iter()
+                .map(|entry| entry["txid"].clone())
+                .collect::<Vec<_>>(),
+        );
+    }
+    assert_eq!(
+        shown,
+        [vec![json!(hex32(41))], vec![json!(hex32(42))]],
+        "{path}: each report shows alone, the second replacing the first"
+    );
+}
+
+/// Sends `cut` twice, with a `cursor` journaled between them: each answers a pair and `owed`
+/// with no `first` and leaves the head where it was, the second pair is new, and a `reconcile`
+/// naming the first pair is then 409 `refused` and writes nothing. Answers the second cut.
+async fn a_second_cut_allocates_a_new_pair(
+    (s, clock): (&Server, &Arc<ManualClock>),
+    listener: internal_calls::Listener,
+    path: &str,
+    ids: &MatrixIds,
+    token: i64,
+) -> Value {
+    let body = matrix_body(path, ids, (MATRIX_HOLDER, token), None);
+    let mut answers = Vec::new();
+    for cursor in [None, Some(watch_block(3, 2))] {
+        if let Some(position) = cursor {
+            let call = cursor_call(MATRIX_HOLDER, token, MATRIX_RAIL, &position);
+            let head = journal_head(s).await;
+            let (status, moved) = ticking(
+                clock,
+                internal_call(
+                    router_on(s, listener),
+                    "POST",
+                    "/internal/v1/cursor",
+                    Some(&call),
+                ),
+            )
+            .await;
+            assert_eq!((status, &moved["first"]), (200, &json!(true)), "{moved}");
+            assert!(
+                journal_head(s).await.seq() > head.seq(),
+                "the cursor journals"
+            );
+        }
+        let head = journal_head(s).await;
+        let (status, answer) =
+            internal_call(router_on(s, listener), "POST", path, Some(&body)).await;
+        assert_eq!(status, 200, "{path}: {answer}");
+        assert!(answer.get("first").is_none(), "{path}: no first: {answer}");
+        assert_eq!(
+            answer["cut"],
+            json!({"generation": ids.generation.as_str(), "seq": head.seq()}),
+            "{path}: the pair is the head: {answer}"
+        );
+        assert_head(s, head, &format!("{path} journals nothing")).await;
+        answers.push(answer);
+    }
+    let (first, second) = (&answers[0], &answers[1]);
+    assert_ne!(
+        first["cut"], second["cut"],
+        "{path}: a second cut allocates a new pair"
+    );
+    let head = journal_head(s).await;
+    let stale = matrix_body(
+        "/internal/v1/reconcile",
+        ids,
+        (MATRIX_HOLDER, token),
+        Some(first),
+    );
+    let (status, refused) = internal_call(
+        router_on(s, listener),
+        "POST",
+        "/internal/v1/reconcile",
+        Some(&stale),
+    )
+    .await;
+    assert_eq!(
+        (status, refused["code"].as_str()),
+        (409, Some("refused")),
+        "a reconcile naming the first pair: {refused}"
+    );
+    assert_head(s, head, "a reconcile naming the first pair writes nothing").await;
+    second.clone()
+}
+
 async fn every_test_journal_write_keeps_its_rule() -> Vec<&'static str> {
-    let (s, clock, ids) = matrix_test_journal().await;
+    let (s, clock, ids) = matrix_test_journal(fbx_budget::CUSTODY_LEASE).await;
     let token = lease_for(&s, MATRIX_HOLDER).await;
     let mut cut = None;
     let mut ran = Vec::new();
@@ -16532,16 +16692,16 @@ async fn every_test_journal_write_keeps_its_rule() -> Vec<&'static str> {
                 .await;
                 ran.push(path);
             }
-            (None, internal_calls::Repeat::Replaces | internal_calls::Repeat::Allocates) => {
-                let head = journal_head(&s).await;
-                let body = matrix_body(path, &ids, (MATRIX_HOLDER, token), None);
-                let (status, answer) =
-                    internal_call(router_on(&s, listener), "POST", path, Some(&body)).await;
-                assert_eq!(status, 200, "{path}: {answer}");
-                assert_head(&s, head, &format!("{path} journals nothing")).await;
-                if repeat == internal_calls::Repeat::Allocates {
-                    cut = Some(answer);
-                }
+            (None, internal_calls::Repeat::Replaces) => {
+                a_second_report_replaces_the_first(&s, listener, path, &ids, token).await;
+                ran.push(path);
+            }
+            (None, internal_calls::Repeat::Allocates) => {
+                cut = Some(
+                    a_second_cut_allocates_a_new_pair((&s, &clock), listener, path, &ids, token)
+                        .await,
+                );
+                ran.push(path);
             }
             _ => {}
         }
@@ -16583,7 +16743,7 @@ async fn every_journaled_call_returns_its_record_and_waits_for_its_watermark() {
     internal_calls::the_list_is_the_routers();
     let on_test = Box::pin(every_test_journal_write_keeps_its_rule()).await;
     let on_mainnet = Box::pin(every_mainnet_write_keeps_its_rule()).await;
-    for &(_, _, path, _, record, _) in &internal_calls::CALLS {
+    for &(_, _, path, _, record, repeat) in &internal_calls::CALLS {
         if let Some((_, journal)) = record {
             assert_eq!(
                 (on_test.contains(&path), on_mainnet.contains(&path)),
@@ -16593,6 +16753,14 @@ async fn every_journaled_call_returns_its_record_and_waits_for_its_watermark() {
                     internal_calls::Journal::Both => (true, true),
                 },
                 "{path} ran on the journals the list names"
+            );
+        } else if matches!(
+            repeat,
+            internal_calls::Repeat::Replaces | internal_calls::Repeat::Allocates
+        ) {
+            assert!(
+                on_test.contains(&path),
+                "{path} was sent twice on the test journal"
             );
         }
     }
