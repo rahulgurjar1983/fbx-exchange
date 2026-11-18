@@ -4247,16 +4247,53 @@ async fn written_state(journal_admin: &str, keys_url: &str) -> Vec<(&'static str
     state
 }
 
-/// The deployed settings, `FBX_BACKUP_POSITION=primary` among them, on a journal holding the
-/// first `lines` records of `fixture`'s journal at `index`, appended under a short fixture
-/// lease and archived nowhere, as a killed writer leaves them, and a key store whose schema and
-/// fence are in place, as a deployed exchange's are. Answers the state [`written_state`] reads,
-/// taken before the binary starts, and the exchange.
+/// Waits until the journal's writer lease has lapsed by the database's own clock.
+async fn until_the_writer_lease_is_free(journal_admin: &str) {
+    let admin = connect(journal_admin).await;
+    for _ in 0..200 {
+        let free: bool = admin
+            .query_one(
+                "SELECT expires_at <= clock_timestamp() FROM lease WHERE id = 1",
+                &[],
+            )
+            .await
+            .expect("the writer lease row")
+            .get(0);
+        if free {
+            return;
+        }
+        tokio::time::sleep(fbx_budget::TICK).await;
+    }
+    panic!("the fixture's writer lease was still held after 200 reads");
+}
+
+/// Whether the key store at `keys_url` holds no key fence table, as before its first install.
+async fn no_key_store(keys_url: &str) -> bool {
+    connect(keys_url)
+        .await
+        .query_one("SELECT to_regclass('key_fence') IS NULL", &[])
+        .await
+        .expect("the key store's catalogue")
+        .get(0)
+}
+
+/// The deployed settings, `FBX_BACKUP_POSITION=primary` among them, changed by `overrides`, on a
+/// journal holding the first `lines` records of `fixture`'s journal at `index`, appended under a
+/// short fixture lease that has lapsed before the binary starts and archived nowhere, as a
+/// killed writer leaves them. With `installed_keys` the key store's schema and fence are in
+/// place, as a deployed exchange's are; without it the key store is an empty database. Answers
+/// the state [`written_state`] reads, taken before the binary starts on an installed key store,
+/// the journal's admin URL, the key store's URL and the exchange.
 async fn exchange_on_fixture(
-    fixture: &str,
-    index: usize,
-    lines: usize,
-) -> (Vec<(&'static str, Vec<String>)>, String, String, Exchange) {
+    (fixture, index, lines): (&str, usize, usize),
+    installed_keys: bool,
+    overrides: &[(&str, &str)],
+) -> (
+    Option<Vec<(&'static str, Vec<String>)>>,
+    String,
+    String,
+    Exchange,
+) {
     let tag: u64 = rand::rng().random();
     let (journal_admin, journal_db) = database(tag, "journal").await;
     let mut admin = connect(&journal_admin).await;
@@ -4280,11 +4317,17 @@ async fn exchange_on_fixture(
         .expect("the lease is free");
     db.append(&records).await.expect("the fixture journal");
     drop(db);
+    until_the_writer_lease_is_free(&journal_admin).await;
     let (keys_url, keys_db) = database(tag, "identity").await;
-    Keys::install(&mut connect(&keys_url).await)
-        .await
-        .expect("the key store");
-    let before = written_state(&journal_admin, &keys_url).await;
+    let before = if installed_keys {
+        Keys::install(&mut connect(&keys_url).await)
+            .await
+            .expect("the key store");
+        Some(written_state(&journal_admin, &keys_url).await)
+    } else {
+        assert!(no_key_store(&keys_url).await, "an empty key store");
+        None
+    };
     let bucket = bucket(tag).await;
     let dir = tempfile::tempdir().expect("a directory");
     let x = exchange_with_keys(
@@ -4293,32 +4336,54 @@ async fn exchange_on_fixture(
         bucket,
         (journal_db, (keys_url.clone(), keys_db)),
         dir,
-        (&[], &[]),
+        (overrides, &[]),
     )
     .await;
     (before, journal_admin, keys_url, x)
 }
 
+fn refused_for_its_backup_position(stderr: &str) {
+    assert!(
+        stderr.contains("FBX_BACKUP_POSITION") && stderr.contains("mainnet"),
+        "the refusal names the setting and the journal: {stderr}"
+    );
+}
+
 #[tokio::test]
 async fn the_binary_refuses_primary_on_a_mainnet_journal_before_it_writes() {
     let (before, journal_admin, keys_url, mut x) =
-        Box::pin(exchange_on_fixture(MAINNET_LINES, 0, 28)).await;
+        Box::pin(exchange_on_fixture((MAINNET_LINES, 0, 28), true, &[])).await;
+    let before = before.expect("the state before the start");
     assert!(
         x.settings
             .iter()
             .any(|(name, value)| name == "FBX_BACKUP_POSITION" && value == "primary"),
         "the start names the primary backup position"
     );
-    let stderr = x.exit().await;
-    assert!(
-        stderr.contains("FBX_BACKUP_POSITION") && stderr.contains("mainnet"),
-        "the refusal names the setting and the journal: {stderr}"
-    );
+    refused_for_its_backup_position(&x.exit().await);
     let after = written_state(&journal_admin, &keys_url).await;
     for ((name, now), (_, was)) in after.iter().zip(&before) {
         assert_eq!(now, was, "{name}: a refused start leaves it as it was");
     }
     assert_eq!(after.len(), before.len(), "the same state is read");
-    let (_, _, _, mut control) = Box::pin(exchange_on_fixture(FORMAT_2_LINES, 1, 2)).await;
+    let (_, _, keys_url, mut fresh) =
+        Box::pin(exchange_on_fixture((MAINNET_LINES, 0, 28), false, &[])).await;
+    refused_for_its_backup_position(&fresh.exit().await);
+    assert!(
+        no_key_store(&keys_url).await,
+        "a refused start installs no key store"
+    );
+    let (_, _, _, mut verifier) = Box::pin(exchange_on_fixture(
+        (MAINNET_LINES, 0, 28),
+        true,
+        &[
+            ("FBX_BACKUP_POSITION", "verifier"),
+            ("FBX_BACKUP_BUCKET", "backup"),
+        ],
+    ))
+    .await;
+    verifier.serving_after_a_killed_writer().await;
+    let (_, _, _, mut control) =
+        Box::pin(exchange_on_fixture((FORMAT_2_LINES, 1, 2), true, &[])).await;
     control.serving_after_a_killed_writer().await;
 }
