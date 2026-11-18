@@ -1,8 +1,14 @@
 # Pilot records in AWS: operator runbook
 
-This runbook applies `deploy/aws/terraform/pilot` and `deploy/aws/ansible/pilot-site.yml`, then proves
-Done when rows 1, 6, 9 and 11 of `specs/001n-records-in-aws.md` on real AWS. `check/pilot_deploy.sh`
-checks the same files offline; it proves nothing about AWS itself.
+This runbook applies `deploy/aws/terraform/pilot` and `deploy/aws/ansible/pilot-site.yml` in the
+pilot's own AWS account, 688090942172, then proves Done when rows 1, 6, 9 and 11 of
+`specs/001n-records-in-aws.md` on real AWS. Spec 1n section 7 says why the slice lives there.
+`check/pilot_deploy.sh` checks the same files offline; it proves nothing about AWS itself.
+
+Every command runs with `export AWS_PROFILE=fbx-pilot`, which assumes `OrganizationAccountAccessRole`
+in the pilot account, unless it says `AWS_PROFILE=default`. The default profile is the
+organization's management account, 361248982964. `pilot-tf.sh`, `pilot-play.sh` and
+`push-images.sh pilot` refuse any other account before they call anything else.
 
 ## Applying costs money
 
@@ -19,15 +25,17 @@ What one apply creates, before any record is written (rates and sources in spec 
 | Two CloudWatch alarms | us-east-1 | $0.10 each | $0.20 |
 | Replication metrics for one rule | us-east-1 | four metrics at $0.30 | $1.20 |
 | Budget and alert email | global | $0.00 | $0.00 |
+| Image registry, four repositories | us-east-1 | $0.10/GB-month, 0.27 GB per deployed commit | about $0.03 per commit |
 | Fixed subtotal, `verifier_host` false | | | about $21.58 |
 | Verifier host `t4g.small`, its disk and Elastic IP | us-west-2 | $0.0168/hour × 720, $1.60, $3.60 | $17.30 |
 | Fixed subtotal, `verifier_host` true | | | about $38.88 |
 
 Storage, requests, transfer and RTC then follow spec 1n section 5's workload estimate: about
 $28.46 in the first month with `verifier_host` false and $52.34 with it true. Recheck every rate on
-the AWS pricing pages before applying. The budget `fbx-pilot-monthly` emails `alert_email` at 50,
-80 and 100% of `budget_usd`. It filters on the tag `fbx-env=pilot` and counts nothing until
-`fbx-env` is an active cost allocation tag; see "Activate the cost tag" below.
+the AWS pricing pages before applying. The budget `fbx-pilot-records-monthly` emails `alert_email`
+at 50, 80 and 100% of `budget_usd`. It filters on the tag `fbx-part=records` and counts nothing
+until `fbx-part` is an active cost allocation tag; see "Activate the cost tag" below. Spec 1p's
+account budget `fbx-pilot-monthly` counts the whole account, these resources too.
 
 **Terraform keeps the records.** Both buckets and their policy, Object Lock, versioning,
 replication and public-access settings carry `prevent_destroy`, as does the exchange host. A plan
@@ -45,13 +53,16 @@ cannot remove a bucket that holds a locked version. Each test object below stays
 
 | What | Value |
 | --- | --- |
-| Primary bucket | `fbx-pilot-records-primary`, us-east-1 |
-| Backup bucket | `fbx-pilot-records-backup`, us-west-2 |
+| Account | 688090942172 (profile `fbx-pilot`); the organization's management account is 361248982964 |
+| State | `fbx-pilot/records.tfstate` in `fbx-pilot-tfstate-688090942172`, lock table `fbx-pilot-tflock`, us-east-1; local data in `$HOME/.config/fbx/pilot-records-terraform` |
+| Primary bucket | `fbx-pilot-records-primary-688090942172-us-east-1-an`, us-east-1, account regional namespace |
+| Backup bucket | `fbx-pilot-records-backup-688090942172-us-west-2-an`, us-west-2, account regional namespace |
+| Images | `688090942172.dkr.ecr.us-east-1.amazonaws.com`: `fbx-exchange`, `fbx-minio`, `fbx-chrony`, `fbx-front`, immutable tags |
 | Replication rule | `pilot-records`, every key, RTC 15 minutes, metrics, delete markers |
-| Roles | `fbx-pilot-writer` (exchange host), `fbx-pilot-verifier` (verifier host), `fbx-pilot-replication` (S3), `fbx-pilot-operator` (holds) |
+| Roles | `fbx-pilot-writer` (exchange host), `fbx-pilot-verifier` (verifier host), `fbx-pilot-replication` (S3), `fbx-pilot-operator` (holds; trusts the management account's MFA sign-ins) |
 | Alerts | SNS topic `fbx-pilot-alerts`; alarms `fbx-pilot-replication-failure` and `fbx-pilot-replication-latency`; S3 events `s3:Replication:OperationFailedReplication` and `s3:Replication:OperationMissedThreshold` on the primary |
 | Hosts | `fbx-pilot-exchange` (us-east-1); `fbx-pilot-verifier` (us-west-2) only with `verifier_host = true` |
-| Budget | `fbx-pilot-monthly`, `budget_usd` a month, emails at 50, 80 and 100% |
+| Budget | `fbx-pilot-records-monthly`, `budget_usd` a month on the tag `fbx-part=records`, emails at 50, 80 and 100% |
 
 ## Not yet provable
 
@@ -66,9 +77,10 @@ directory `/opt/fbx/state/verifier`:
 
 ## Prerequisites
 
-- AWS credentials for the pilot account, able to create everything in `deploy/aws/terraform/pilot`.
-- `deploy/aws/state-bucket.sh` run once. The pilot's state key is `fbx-exchange/pilot.tfstate`
-  in the try host's state bucket and lock table.
+- The profile `fbx-pilot`: `aws sts get-caller-identity --query Account --output text` answers
+  `688090942172`.
+- The pilot account's state bucket and lock table, made once by `deploy/pilot/state-bucket.sh`
+  (spec 1p). This module's key is `fbx-pilot/records.tfstate` beside the node's.
 - `$HOME/.config/fbx/try-host-operator-cidr` and `try-host-ssh.pub`, as for the try host.
 - `$HOME/.config/fbx/pilot.tfvars`, outside the repository, holding the owner's values. Never commit it:
 
@@ -77,26 +89,163 @@ directory `/opt/fbx/state/verifier`:
   budget_usd  = "<the approved monthly AWS spend in USD>"
   ```
 
-- An MFA device on the principal that assumes `fbx-pilot-operator`; the role trusts the account
-  only with MFA.
+- A management-account sign-in with MFA for `fbx-pilot-operator`. The role trusts account
+  361248982964 only with MFA. A role session of `OrganizationAccountAccessRole` carries no MFA, so it
+  cannot take the role. A security key works only in the console ("Switch role"); the CLI helper
+  below needs a TOTP device.
 - A Debian AMI with an `admin` user: `exchange_ami` in us-east-1 (x86_64) and `verifier_ami` in
   us-west-2 (arm64, for `t4g.small`). `verifier_ami` is needed only with `verifier_host = true`;
   the plan refuses that switch without it.
 - The images `fbx-exchange`, `fbx-minio`, `fbx-chrony` and `fbx-front` at the deployed commit in
-  the try host's ECR (ap-southeast-2): `deploy/aws/push-images.sh <commit>`.
+  the pilot account's own ECR (us-east-1), pushed after the first apply makes the repositories:
+  `deploy/aws/push-images.sh <commit> pilot`. The try host's registry is not used.
+
+## Move from the default account
+
+Slice 6 was first applied on 2026-11-16 in the default account, 361248982964: 41 resources, the
+exchange host `i-0984d6f9d31745020`, and the buckets `fbx-pilot-records-primary` (us-east-1) and
+`fbx-pilot-records-backup` (us-west-2). Its state is `fbx-exchange/pilot.tfstate` in the try host's
+state bucket, with local data in `$HOME/.config/fbx/pilot-terraform`. Do these steps once, in order.
+Steps 1 and 3 only read. Steps 2, 4, 5 and 6 change AWS, and each has a stop line.
+
+**Step 0. Both profiles reach the right accounts.**
+
+```bash
+AWS_PROFILE=default aws sts get-caller-identity --query Account --output text
+AWS_PROFILE=fbx-pilot aws sts get-caller-identity --query Account --output text
+```
+
+Expected: `361248982964`, then `688090942172`.
+
+**Step 1. Prove the old deployment holds nothing to keep (read-only).**
+
+```bash
+for b in fbx-pilot-records-primary:us-east-1 fbx-pilot-records-backup:us-west-2; do
+  AWS_PROFILE=default aws s3api list-object-versions --region "${b#*:}" --bucket "${b%%:*}" \
+    --query '{versions: length(Versions || `[]`), markers: length(DeleteMarkers || `[]`)}' --output json
+  AWS_PROFILE=default aws s3api list-multipart-uploads --region "${b#*:}" --bucket "${b%%:*}" \
+    --query 'length(Uploads || `[]`)' --output text
+done
+ls "$HOME"/.config/fbx/pilot-ansible-*.log "$HOME/.config/fbx/pilot-exchange-known_hosts"
+```
+
+Expected, as measured on 2026-11-18: `"versions": 0` and `"markers": 0` and then `0` for each
+bucket; `ls` finds neither file, so `pilot-play.sh` never configured the host. **Stop if any count
+is not zero.** A locked version cannot be deleted for seven years, so that bucket must stay; take
+it to the owner. Then look at the host itself. Its SSH is open to `try-host-operator-cidr` only:
+
+```bash
+IP="$(AWS_PROFILE=default aws ec2 describe-instances --region us-east-1 --instance-ids i-0984d6f9d31745020 --query 'Reservations[0].Instances[0].PublicIpAddress' --output text)"
+AWS_PROFILE=default bash deploy/aws/host-key.sh "$IP" i-0984d6f9d31745020 "$HOME/.config/fbx/old-pilot-exchange-known_hosts" us-east-1
+ssh -i "$HOME/.config/fbx/try-host-ssh" -o UserKnownHostsFile="$HOME/.config/fbx/old-pilot-exchange-known_hosts" -o StrictHostKeyChecking=yes \
+  "admin@$IP" 'sudo ls -A /opt; command -v docker || echo no-docker; sudo test -e /var/lib/postgresql && echo postgresql || echo no-postgresql'
+```
+
+Expected, as measured on 2026-11-18: `/opt` lists nothing, then `no-docker` and `no-postgresql`.
+The journal lives in PostgreSQL under `/opt/fbx/state`, so there is none. **Stop if `/opt` lists
+`fbx` or PostgreSQL exists**, and copy the journal off first.
+
+**Step 2. Remove the old resources (destroys; stop line).** `prevent_destroy` cannot be overridden
+from the command line, so remove it in a throwaway checkout of the code that made them, commit
+`36afcf4c`, and destroy through that checkout's `pilot-tf.sh` with the default profile:
+
+```bash
+git -C ~/claude/fbx-exchange worktree add --detach ~/claude/fbx-pilot-old 36afcf4c
+cd ~/claude/fbx-pilot-old
+sed -i 's/prevent_destroy = true/prevent_destroy = false/' deploy/aws/terraform/pilot/main.tf
+grep -c 'prevent_destroy = false' deploy/aws/terraform/pilot/main.tf
+AWS_PROFILE=default bash deploy/aws/pilot-tf.sh plan -destroy -var-file="$HOME/.config/fbx/pilot.tfvars" -var exchange_ami=ami-0aa74bed6520568b7
+AWS_PROFILE=default bash deploy/aws/pilot-tf.sh show | grep -c 'will be destroyed'
+```
+
+Expected: `12`; the plan ends `Plan: 0 to add, 0 to change, 41 to destroy.`; the count is `41`.
+**Stop if the plan adds or changes anything, or destroys any other number.** Then:
+
+```bash
+AWS_PROFILE=default bash deploy/aws/pilot-tf.sh apply
+AWS_PROFILE=default bash deploy/aws/pilot-tf.sh state list
+```
+
+Expected: `Apply complete! Resources: 0 added, 0 changed, 41 destroyed.`, and `state list` prints
+nothing. Check from outside Terraform:
+
+```bash
+for b in fbx-pilot-records-primary fbx-pilot-records-backup; do AWS_PROFILE=default aws s3api head-bucket --bucket "$b"; done
+AWS_PROFILE=default aws ec2 describe-instances --region us-east-1 --instance-ids i-0984d6f9d31745020 --query 'Reservations[0].Instances[0].State.Name' --output text
+AWS_PROFILE=default aws iam list-roles --query 'Roles[?starts_with(RoleName, `fbx-pilot-`)].RoleName' --output text
+AWS_PROFILE=default aws budgets describe-budgets --account-id 361248982964 --query 'Budgets[?BudgetName==`fbx-pilot-monthly`].BudgetName' --output text
+cd - && git -C ~/claude/fbx-exchange worktree remove --force ~/claude/fbx-pilot-old
+rm -rf "$HOME/.config/fbx/pilot-terraform" "$HOME/.config/fbx/old-pilot-exchange-known_hosts"
+```
+
+Expected: each `head-bucket` fails `(404) ... Not Found`; the host is `terminated` or
+`shutting-down`; no role and no budget is listed. The empty old state stays in the try host's
+versioned state bucket as history. If the destroy stops part-way, fix the cause and run the plan
+and apply again; never delete the old resources by hand while the old state still lists them.
+
+**Step 3. The state in the pilot account (read-only).** Spec 1p made the bucket and table:
+
+```bash
+aws s3api head-bucket --region us-east-1 --bucket fbx-pilot-tfstate-688090942172 --query BucketRegion --output text
+aws dynamodb describe-table --region us-east-1 --table-name fbx-pilot-tflock --query Table.TableStatus --output text
+aws s3api list-objects-v2 --bucket fbx-pilot-tfstate-688090942172 --query 'Contents[].Key' --output text
+```
+
+Expected, as measured on 2026-11-18: `us-east-1`, `ACTIVE`, and the one key `fbx-pilot/node.tfstate`.
+If the bucket or table is missing, run `bash deploy/pilot/state-bucket.sh`. The key
+`fbx-pilot/records.tfstate` appears with the first apply.
+
+**Step 4. Plan, check the policies and apply (costs money; stop line).** From a clean checkout of
+the commit to deploy, follow "Apply" below with `exchange_ami=ami-0aa74bed6520568b7` (Debian 13,
+`debian-13-amd64-20261111-2659`, the image the old host used):
+
+```bash
+bash deploy/aws/pilot-tf.sh plan -detailed-exitcode -var exchange_ami=ami-0aa74bed6520568b7
+```
+
+Expected: exit 2 and `Plan: 45 to add, 0 to change, 0 to destroy.`: the 41 resources of before
+and the four image repositories. A plan of this module against an empty local state gave that count
+on 2026-11-18, and a plan with the default profile failed `AWS account ID not allowed:
+361248982964`. **Stop if the count differs or anything would change or be destroyed.** Run the
+Access Analyzer loop of "Apply", then `bash deploy/aws/pilot-tf.sh apply`. Expected:
+`Apply complete! Resources: 45 added, 0 changed, 0 destroyed.`; a second plan exits 0. From here the
+pilot account pays the fixed costs in "Applying costs money".
+
+**Step 5. Images (costs money; stop line).** The apply made the repositories; push the deployed
+commit to them:
+
+```bash
+bash deploy/aws/push-images.sh <commit> pilot
+```
+
+Expected: four lines `fbx-<service> 688090942172.dkr.ecr.us-east-1.amazonaws.com/fbx-<service>@sha256:...`.
+**Stop if a line names another registry.** Storage is about $0.03 a month per commit. Then point the
+pilot's DNS name at the new `exchange_public_ip` and run `pilot-play.sh` twice, as in "Apply".
+
+**Step 6. The owner confirms the alerts mail again.** The new topic in the pilot account has a new
+subscription; the old confirmation does not carry over. **Rahul must click the link in the new "AWS
+Notification - Subscription Confirmation" mail.** Then run the paging proof in "Apply". Expected:
+the subscription ARN is not `PendingConfirmation`, and the forced alarm reaches the mailbox.
+
+**Step 7. The cost tag.** Activate `fbx-part` from the management account once it appears; see
+"Activate the cost tag". Spec 1n For the owner item 4: spec 1p's account budget `fbx-pilot-monthly`
+(US$150) now counts this slice too, so the owner raises its `budget_usd` in
+`$HOME/.config/fbx/pilot-node.tfvars` and applies `deploy/pilot/tf.sh`, or accepts its alerts.
 
 ## Apply
 
-`pilot-tf.sh plan` saves the plan to `$HOME/.config/fbx/pilot.plan`, outside the repository,
-because it holds `alert_email`; it refuses an `-out` of its own. `apply` with no other argument, and
-`show` alone or with `-json`, read that saved plan. Review it before applying:
+`pilot-tf.sh plan` reads `$HOME/.config/fbx/pilot.tfvars` itself and saves the plan to
+`$HOME/.config/fbx/pilot.plan`, outside the repository, because it holds `alert_email`; it refuses an
+`-out` of its own. `apply` with no other argument, and `show` alone or with `-json`, read that saved
+plan. Review it before applying:
 
 ```bash
-bash deploy/aws/pilot-tf.sh plan -detailed-exitcode -var-file="$HOME/.config/fbx/pilot.tfvars" -var exchange_ami=AMI_EAST
+bash deploy/aws/pilot-tf.sh plan -detailed-exitcode -var exchange_ami=AMI_EAST
 bash deploy/aws/pilot-tf.sh show
 ```
 
-Expected: the plan exits 2 and lists only `fbx-pilot-*` resources; `show` prints the same plan.
+Expected: the plan exits 2 and lists only `fbx-pilot-*` resources and the four image
+repositories; `show` prints the same plan.
 
 Before the first apply, have IAM Access Analyzer check both bucket policies from the saved plan.
 `validate-policy` only reads the policy text and changes nothing:
@@ -112,8 +261,10 @@ for r in primary backup; do
 done
 ```
 
-Expected: no `ERROR` or `SECURITY_WARNING` finding for either bucket. Stop on one and fix the
-module; do not apply. Then:
+Expected: no `ERROR` or `SECURITY_WARNING` finding for either bucket. The primary shows one
+`WARNING WILDCARD_WITHOUT_LIKE_OPERATOR`: its `RequireIfNoneMatch` compares `s3:if-none-match` with
+the literal header value `*`, which is meant. Stop on any other finding and fix the module; do not
+apply. Then:
 
 ```bash
 bash deploy/aws/pilot-tf.sh apply
@@ -124,20 +275,21 @@ Expected: `apply` ends `Apply complete!`; a second plan exits 0.
 
 ### Activate the cost tag
 
-The budget counts only costs tagged `fbx-env=pilot`, and AWS shows a new tag key to Billing up to
-24 hours after the first tagged resource. Once it appears, activate it:
+The budget counts only costs tagged `fbx-part=records`, and AWS shows a new tag key to Billing up to
+24 hours after the first tagged resource. Only the organization's management account can activate
+a cost allocation tag, so these two calls use the default profile. Once the key appears, activate it:
 
 ```bash
-aws ce list-cost-allocation-tags --region us-east-1 --tag-keys fbx-env --query 'CostAllocationTags[].[TagKey,Status]'
-aws ce update-cost-allocation-tags-status --region us-east-1 --cost-allocation-tags-status TagKey=fbx-env,Status=Active
+AWS_PROFILE=default aws ce list-cost-allocation-tags --region us-east-1 --tag-keys fbx-part --query 'CostAllocationTags[].[TagKey,Status]' --output text
+AWS_PROFILE=default aws ce update-cost-allocation-tags-status --region us-east-1 --cost-allocation-tags-status TagKey=fbx-part,Status=Active
 ```
 
-Expected: the first call lists `fbx-env`, `Inactive` before activation; after the second, it
+Expected: the first call lists `fbx-part`, `Inactive` before activation; after the second, it
 answers `Active`. Until it is listed, wait and retry; the budget reads $0 meanwhile. A day or two
 after activation, confirm the budget sees spend:
 
 ```bash
-aws budgets describe-budget --account-id "$(aws sts get-caller-identity --query Account --output text)" --budget-name fbx-pilot-monthly --query 'Budget.CalculatedSpend.ActualSpend'
+aws budgets describe-budget --account-id 688090942172 --budget-name fbx-pilot-records-monthly --query 'Budget.CalculatedSpend.ActualSpend'
 ```
 
 Expected: an `Amount` above zero. If it stays at zero while Cost Explorer shows pilot spend, the
@@ -162,7 +314,7 @@ Confirmation" mail**; until then nothing is delivered. Then:
 TOPIC="$(bash deploy/aws/pilot-tf.sh output -raw alerts_topic_arn)"
 aws sns list-subscriptions-by-topic --region us-east-1 --topic-arn "$TOPIC" --query 'Subscriptions[].[Protocol,SubscriptionArn]'
 aws cloudwatch set-alarm-state --region us-east-1 --alarm-name fbx-pilot-replication-failure --state-value ALARM --state-reason "paging proof"
-aws budgets describe-budget --account-id "$(aws sts get-caller-identity --query Account --output text)" --budget-name fbx-pilot-monthly --query 'Budget.[BudgetLimit,TimeUnit]'
+aws budgets describe-budget --account-id 688090942172 --budget-name fbx-pilot-records-monthly --query 'Budget.[BudgetLimit,TimeUnit]'
 ```
 
 Expected: one `email` subscription whose ARN is not `PendingConfirmation`; the forced alarm reaches
@@ -186,7 +338,7 @@ Once slice 6a's verifier image exists, add `verifier_host = true` to
 `$HOME/.config/fbx/pilot.tfvars`, then plan, apply and configure again:
 
 ```bash
-bash deploy/aws/pilot-tf.sh plan -detailed-exitcode -var-file="$HOME/.config/fbx/pilot.tfvars" -var exchange_ami=AMI_EAST -var verifier_ami=AMI_WEST
+bash deploy/aws/pilot-tf.sh plan -detailed-exitcode -var exchange_ami=AMI_EAST -var verifier_ami=AMI_WEST
 bash deploy/aws/pilot-tf.sh show
 bash deploy/aws/pilot-tf.sh apply
 bash deploy/aws/pilot-play.sh <commit>
@@ -198,25 +350,28 @@ hosts. This adds about $17.30 a month.
 
 ## Shell helpers
 
-The proofs switch roles. Run them from a shell holding the account's own credentials:
+The proofs switch roles. Run them from a shell with `export AWS_PROFILE=fbx-pilot`:
 
 ```bash
-P=fbx-pilot-records-primary
-B=fbx-pilot-records-backup
-MFA_ARN=<the ARN of your MFA device>
+export AWS_PROFILE=fbx-pilot
+P=fbx-pilot-records-primary-688090942172-us-east-1-an
+B=fbx-pilot-records-backup-688090942172-us-west-2-an
+MFA_ARN=<the ARN of a TOTP device on your management-account user>
 as_role() {
   local creds code
   read -r -p "MFA code: " code
-  creds="$(aws sts assume-role --role-arn "$(bash deploy/aws/pilot-tf.sh output -raw "$1_role_arn")" --role-session-name "pilot-$1" \
+  creds="$(AWS_PROFILE=default aws sts assume-role --role-arn "$(bash deploy/aws/pilot-tf.sh output -raw "$1_role_arn")" --role-session-name "pilot-$1" \
     --serial-number "$MFA_ARN" --token-code "$code" --query Credentials --output json)"
+  env -u AWS_PROFILE \
   AWS_ACCESS_KEY_ID="$(jq -r .AccessKeyId <<<"$creds")" \
   AWS_SECRET_ACCESS_KEY="$(jq -r .SecretAccessKey <<<"$creds")" \
   AWS_SESSION_TOKEN="$(jq -r .SessionToken <<<"$creds")" "${@:2}"
 }
 ```
 
-`as_role operator aws s3api ...` runs one call as the operator; your principal needs
-`sts:AssumeRole` on it and an MFA code. The writer and verifier roles trust EC2 alone, so their calls run on their
+`as_role operator aws s3api ...` runs one call as the operator. Your management-account user needs
+`sts:AssumeRole` on the role and a TOTP code. With only a security key, switch to the role in the
+console and run the same call in CloudShell. The writer and verifier roles trust EC2 alone, so their calls run on their
 hosts with the instance role. The hosts have no AWS CLI; there, use the pinned CLI image:
 
 ```bash
@@ -242,7 +397,7 @@ aws s3api get-bucket-replication --bucket "$P"
 Expected: locations `us-east-1` (shown as `null`) and `us-west-2`; all four public-access settings
 `true`; versioning `Enabled`; Object Lock `Enabled` with `COMPLIANCE` and `Days: 2557`; `AES256`;
 policies with `DenyInsecureTransport` and `DenyDeletes`, the primary's `RequireIfNoneMatch` and the
-backup's `OnlyReplicasWrite`; one `Enabled` rule `pilot-records` to `arn:aws:s3:::fbx-pilot-records-backup`
+backup's `OnlyReplicasWrite`; one `Enabled` rule `pilot-records` to `arn:aws:s3:::fbx-pilot-records-backup-688090942172-us-west-2-an`
 with an empty prefix, `DeleteMarkerReplication` and `ReplicationTime` `Enabled` with 15 minutes,
 and `Metrics` `Enabled` with a 15-minute threshold.
 
@@ -273,7 +428,7 @@ for b in "$P" "$B"; do aws s3api delete-object --bucket "$b" --key "$KEY" --vers
 
 Expected: the primary answers `COMPLETED` and the backup `REPLICA`, both `COMPLIANCE` with the same
 retain-until date, so the replica keeps seven years; both holds answer `Status: ON`; both deletes
-fail `AccessDenied`, even with the account's own credentials. Release both holds with
+fail `AccessDenied`, even with the `fbx-pilot` profile's administrator role. Release both holds with
 `Status=OFF` afterwards and record the key, version and answers.
 
 ## Row 6: replication alarms, events and repair
@@ -300,7 +455,7 @@ Induce a failed copy. From the operator shell, deny the replication role its wri
 
 ```bash
 aws iam put-role-policy --role-name fbx-pilot-replication --policy-name pilot-failure-drill \
-  --policy-document '{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"s3:ReplicateObject","Resource":"arn:aws:s3:::fbx-pilot-records-backup/*"}]}'
+  --policy-document '{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"s3:ReplicateObject","Resource":"arn:aws:s3:::'"$B"'/*"}]}'
 ```
 
 Wait one minute, write a second object on the exchange host as in row 1, then:
@@ -354,9 +509,9 @@ sudo cp /root/host.env.good /opt/fbx/host.env && sudo systemctl restart fbx-pilo
 | Case | Edit before the restart | Expected refusal |
 | --- | --- | --- |
 | Same regions | `FBX_BACKUP_REGION=us-east-1` | `pilot requires distinct AWS buckets in distinct regions` |
-| Same buckets | `FBX_BACKUP_BUCKET=fbx-pilot-records-primary` | the same |
+| Same buckets | `FBX_BACKUP_BUCKET=fbx-pilot-records-primary-688090942172-us-east-1-an` | the same |
 | Unreadable bucket | `FBX_BACKUP_BUCKET=fbx-pilot-records-missing` | `bucket fbx-pilot-records-missing: ...` |
-| Wrong account | `FBX_BACKUP_ACCOUNT_ID=000000000000` | `bucket fbx-pilot-records-backup: ...` |
+| Wrong account | `FBX_BACKUP_ACCOUNT_ID=000000000000` | `bucket fbx-pilot-records-backup-688090942172-us-west-2-an: ...` |
 | MinIO or any custom endpoint | add `AWS_ENDPOINT_URL: http://127.0.0.1:9000` under `exchange.environment` in a copy of `compose.pilot.yaml` | `pilot requires distinct AWS buckets in distinct regions` |
 
 Expected in each: the exchange exits before serving, `curl -fsS https://<pilot hostname>/v1/markets`
