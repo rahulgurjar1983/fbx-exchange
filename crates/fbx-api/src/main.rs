@@ -11,7 +11,8 @@
 //! - `FBX_BACKUP_POSITION`: `verifier` (the default) or `primary`, where the verified run's
 //!   position comes from (spec 1o section 1). `verifier` needs `FBX_BACKUP_BUCKET`; `primary`
 //!   reads the archive's acknowledged checkpoint and needs no bucket. Certification, CI and
-//!   local runs name `primary`; production names `verifier`.
+//!   local runs name `primary`; production names `verifier`, and a mainnet journal refuses
+//!   `primary` at start.
 //! - `FBX_BACKUP_BUCKET`: the bucket a verifier's checkpoint must name, required with
 //!   `FBX_BACKUP_POSITION=verifier`.
 //! - `FBX_ENVIRONMENT`: `local` (a developer's or a PR's stack), `certification` or

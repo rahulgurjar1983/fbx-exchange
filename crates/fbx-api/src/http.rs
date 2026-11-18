@@ -1616,6 +1616,19 @@ fn check_rate_config(config: &AppConfig) -> Result<(), String> {
     Ok(())
 }
 
+/// Checks what a start needs before it reads or writes anything: that a mainnet journal's
+/// verified run does not come from the primary (spec 1o section 1), and the rate settings.
+fn check_start(writer: &Writer, backup: &BackupSource, config: &AppConfig) -> Result<(), String> {
+    if writer.mainnet() && matches!(backup, BackupSource::Primary) {
+        return Err(
+            "FBX_BACKUP_POSITION primary is refused on a mainnet journal, which must name \
+             verifier (spec 1o section 1)"
+                .to_owned(),
+        );
+    }
+    check_rate_config(config)
+}
+
 impl App {
     /// Returns the service handle shared with internal listeners.
     #[must_use]
@@ -1902,8 +1915,10 @@ impl App {
     ///
     /// # Errors
     ///
-    /// Fails if the journal cannot say how this generation began, the sweep or catch-up fails,
-    /// or a catch-up revocation cannot be journaled.
+    /// Fails, before anything is read or written, if the journal is mainnet and the verified run's
+    /// position is the primary's (spec 1o section 1); fails if the journal cannot say how this
+    /// generation began, the sweep or catch-up fails, or a catch-up revocation cannot be
+    /// journaled.
     ///
     /// # Panics
     ///
@@ -1926,7 +1941,7 @@ impl App {
             config,
             backup,
         } = startup;
-        check_rate_config(&config)?;
+        check_start(&writer, &backup, &config)?;
         let rails = writer.custody_rails();
         let current = writer.head().generation().get();
         let first = generation_first(&journal, current).await?;
