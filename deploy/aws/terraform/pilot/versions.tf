@@ -7,29 +7,33 @@ terraform {
     }
   }
   backend "s3" {
-    key            = "fbx-exchange/pilot.tfstate"
-    region         = "ap-southeast-2"
+    key            = "fbx-pilot/records.tfstate"
+    region         = "us-east-1"
     encrypt        = true
-    dynamodb_table = "fbx-exchange-tflock"
+    dynamodb_table = "fbx-pilot-tflock"
   }
 }
 
 provider "aws" {
-  alias  = "primary"
-  region = var.primary_region
+  alias               = "primary"
+  region              = var.primary_region
+  allowed_account_ids = ["688090942172"]
   default_tags {
     tags = {
-      "fbx-env" = "pilot"
+      "fbx-env"  = "pilot"
+      "fbx-part" = "records"
     }
   }
 }
 
 provider "aws" {
-  alias  = "backup"
-  region = var.backup_region
+  alias               = "backup"
+  region              = var.backup_region
+  allowed_account_ids = ["688090942172"]
   default_tags {
     tags = {
-      "fbx-env" = "pilot"
+      "fbx-env"  = "pilot"
+      "fbx-part" = "records"
     }
   }
 }

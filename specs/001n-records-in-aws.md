@@ -1,6 +1,7 @@
 # Spec 1n: pilot records in AWS
 
-Status: draft, 2026-11-16. Pilot slice 6 of the real-money plan.
+Status: draft 2, 2026-11-18. Pilot slice 6 of the real-money plan. Draft 2 moves the slice into the
+pilot's own AWS account (owner decision 1b, 2026-11-16); section 7 records how.
 The pilot uses the owner's money, at most US$100. This implements spec 1 Records 3 and 5
 with the pilot deviations below. It changes no market rule. Spec 1j is not on the pilot path.
 
@@ -214,6 +215,9 @@ the rows that need it.
 | Subtotal, `verifier_host` true | Rounded | | ~$52.34 | ~$481.18 |
 
 The fixed part, before any record, is $21.58 with `verifier_host` false and $38.88 with it true.
+The table leaves out the pilot's image registry (section 7): one deployed commit's four images were
+0.27 GB on 2026-11-18, about $0.03 a month each at [ECR](https://aws.amazon.com/ecr/pricing/)'s
+$0.10/GB-month, with no charge for pulls inside us-east-1.
 Listing cost grows with retained objects; request rounding and real traffic change these estimates.
 Budget separately for internal listener and private networking, retries, Batch Replication, drills,
 CloudWatch API calls and logs, events, taxes and growth. Measure requests before funding (gate 2)
@@ -224,8 +228,8 @@ approve operating costs and monitor them. The pilot's monthly AWS budget alerts 
 
 The owner supplies `alert_email` and `budget_usd` at apply time in a tfvars file outside the
 repository; neither has a default. The alerts topic sends email to `alert_email`, and the owner
-confirms the subscription mail. The budget covers costs tagged `fbx-env=pilot` and emails
-`alert_email` at 50, 80 and 100% of actual spend. It counts nothing until `fbx-env` is an active
+confirms the subscription mail. The budget covers costs tagged `fbx-part=records` and emails
+`alert_email` at 50, 80 and 100% of actual spend. It counts nothing until `fbx-part` is an active
 cost allocation tag. The runbook activates the tag once it appears, up to 24 hours after apply,
 and then checks that the budget shows spend above zero. A saved plan holds `alert_email`, so it is
 written under `$HOME/.config/fbx/`, never in the repository, and reviewed with `terraform show`
@@ -237,12 +241,90 @@ replication, roles, alarms and the budget are always built.
 
 Both buckets and their policy, Object Lock, versioning, replication and public-access settings
 carry `prevent_destroy`. So does the exchange host, which also ignores AMI changes so a new image
-cannot replace the host and wipe its journal disk. The operator role trusts the account only when
-the caller signed in with MFA.
+cannot replace the host and wipe its journal disk. The operator role trusts only callers from the
+organization's management account who signed in with MFA (section 7).
 
 The owner accepts one risk for the pilot. The hosts keep IMDSv2 with a hop limit of 2 so the
 containers can reach the instance role. Any container on the exchange host can therefore obtain the
 writer role. The host runs only the pilot's own images.
+
+## 7. The pilot account
+
+Owner decision 1b (2026-11-16) puts the pilot in its own AWS account, 688090942172, reached through
+the build machine's profile `fbx-pilot`, which assumes `OrganizationAccountAccessRole`. Spec 1p
+section 4 already deploys the node there. This slice was first applied on 2026-11-16 in the default
+account, the organization's management account. That apply built 41 resources and wrote no record:
+both buckets held no object version and no delete marker, and the exchange host was never configured.
+The slice moves as follows.
+
+**State.** The state lives in the pilot account, as 1p's does: the bucket
+`fbx-pilot-tfstate-688090942172` and the lock table `fbx-pilot-tflock` in us-east-1, made by
+`deploy/pilot/state-bucket.sh`, under its own key `fbx-pilot/records.tfstate`. Reason: one account
+then holds every pilot resource and its state, and the node's key `fbx-pilot/node.tfstate` stays
+apart. `deploy/aws/pilot-tf.sh` keeps Terraform's local data in `$HOME/.config/fbx/pilot-records-terraform`,
+so the old directory, which points at the old state, is kept for the removal.
+
+**Only the pilot account.** Three guards refuse any other account, as in 1p. `pilot-tf.sh`,
+`pilot-play.sh` and `push-images.sh pilot` stop before any other call unless
+`aws sts get-caller-identity` names 688090942172. Both providers set `allowed_account_ids` to it, so
+real credentials of another account fail before any read or write. A postcondition on
+`aws_caller_identity` fails the plan too. That postcondition is what a `terraform test` with mock
+providers can show, since a mock provider never checks `allowed_account_ids`. The account ID is
+fixed in the module rather than read from the caller, so a wrong profile cannot turn into a
+different account's ARNs.
+
+**Images.** The pilot pulls from its own ECR registry in its primary region, us-east-1. The module
+makes four repositories, `fbx-exchange`, `fbx-minio`, `fbx-chrony` and `fbx-front`, with immutable
+tags and scan on push, as the try host's are. `deploy/aws/push-images.sh <commit> pilot` builds the
+same images and pushes them there with the pilot account's credentials. `pilot-play.sh` reads the
+registry from `terraform output` and pins each image by digest. Reason: the pilot then depends on
+nothing in the default account, and pulls stay in one region.
+
+Build or buy, searched 2026-11-18. AWS offers three ways to share images across accounts:
+- A repository policy lets the pilot pull from the try host's registry in ap-southeast-2. That keeps
+  a run-time dependency on the default account, and every pull crosses regions.
+- ECR replication copies pushes from that registry into the pilot's. The pilot account would add a
+  registry policy for it. Only images pushed after the rule exist, and the source of truth stays in
+  the default account.
+- A registry of its own in each account takes a push per account.
+
+The third is chosen; it needs no code beyond a region and an account check in the existing script.
+Sources: [ECR replication](https://docs.aws.amazon.com/AmazonECR/latest/userguide/replication.html),
+[cross-account replication permissions](https://docs.aws.amazon.com/AmazonECR/latest/userguide/registry-permissions-create-replication.html),
+[ECR in multi-account architectures](https://aws.amazon.com/blogs/containers/amazon-ecr-in-multi-account-and-multi-region-architectures).
+
+**Bucket names.** The buckets move to the account regional namespace:
+`fbx-pilot-records-primary-688090942172-us-east-1-an` and
+`fbx-pilot-records-backup-688090942172-us-west-2-an`, created with `bucket_namespace =
+"account-regional"`. No spec text, code or check relies on the old names. Only the variables'
+defaults and the runbook named them. S3 recommends this namespace: only this account can ever
+create these names, and a deleted name in the global namespace "might not become available
+immediately", and another account may take it first
+([naming rules](https://docs.aws.amazon.com/AmazonS3/latest/userguide/bucketnamingrules.html),
+[namespaces](https://docs.aws.amazon.com/AmazonS3/latest/userguide/gpbucketnamespaces.html)).
+The new apply therefore does not wait on the old buckets' deletion. A bucket variable outside that
+form fails validation. The old empty buckets are still removed, because nothing will send requests
+to their names.
+
+**Operator role.** It trusts the management account, 361248982964, and only callers who signed in
+with MFA. Reason: the owner's MFA sign-in lives there. The pilot account has no IAM users, and a
+session of `OrganizationAccountAccessRole` carries no MFA context into a further `AssumeRole`. A role
+that trusted the pilot account alone could not be reached until 1p's per-person access exists. The
+owner's MFA device is a security key, which the CLI cannot use, so the operator switches role in the
+console or uses a TOTP device. The build machine's standing keys cannot take this role, because
+they have no MFA.
+
+**Budget.** Budget names are unique in an account. 1p's account budget already uses
+`fbx-pilot-monthly` there, so this slice's budget becomes `fbx-pilot-records-monthly`. In the pilot
+account every resource carries `fbx-env=pilot`, the node included. So this slice's providers add the
+default tag `fbx-part=records`, and the budget filters on it. Only the management account can
+activate a cost allocation tag for the organization. So the runbook activates `fbx-part` there with
+the default profile, once it appears. 1p's account budget counts all of the account's spend, the
+records part too; see For the owner, item 4.
+
+**Network.** The exchange host stays in the account's default VPC with SSH from the operator's /32,
+as applied. Spec 1p section 4 moves it into the pilot VPC `10.81.0.0/16` with Session Manager in
+slice 9d; this move does not.
 
 ## Left for production
 
@@ -338,3 +420,8 @@ otherwise run locally. Each row names the slice that proves it.
    no backup endpoint, so custody follows only the exchange's published position; and restore
    drills before funding, after a backup replacement and at close, instead of weekly with a
    status-page line. Record the acceptance.
+4. 1p's account budget `fbx-pilot-monthly` is US$150 and counts the whole pilot account. The node's
+   run rate is about US$137 (1p section 18), and this slice adds about US$28 in its first month
+   (section 5). Raise 1p's `budget_usd` to cover both, or accept its alerts.
+5. Click the subscription mail for the pilot account's alerts topic; the old topic's confirmation
+   does not carry over.

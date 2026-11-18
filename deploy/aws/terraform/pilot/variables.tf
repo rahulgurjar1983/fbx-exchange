@@ -1,11 +1,3 @@
-variable "aws_account_id" {
-  type = string
-  validation {
-    condition     = can(regex("^[0-9]{12}$", var.aws_account_id))
-    error_message = "aws_account_id is twelve decimal digits."
-  }
-}
-
 variable "operator_cidr" {
   type = string
   validation {
@@ -57,15 +49,23 @@ variable "backup_region" {
 
 variable "primary_bucket" {
   type    = string
-  default = "fbx-pilot-records-primary"
+  default = "fbx-pilot-records-primary-688090942172-us-east-1-an"
+  validation {
+    condition     = endswith(var.primary_bucket, "-688090942172-${var.primary_region}-an")
+    error_message = "primary_bucket is in the pilot account's regional namespace: <name>-688090942172-<primary_region>-an."
+  }
 }
 
 variable "backup_bucket" {
   type    = string
-  default = "fbx-pilot-records-backup"
+  default = "fbx-pilot-records-backup-688090942172-us-west-2-an"
   validation {
     condition     = var.backup_bucket != var.primary_bucket
     error_message = "backup_bucket must differ from primary_bucket."
+  }
+  validation {
+    condition     = endswith(var.backup_bucket, "-688090942172-${var.backup_region}-an")
+    error_message = "backup_bucket is in the pilot account's regional namespace: <name>-688090942172-<backup_region>-an."
   }
 }
 

@@ -1,8 +1,14 @@
 mock_provider "aws" {
   alias = "primary"
+  override_data {
+    target = data.aws_caller_identity.current
+    values = {
+      account_id = "688090942172"
+    }
+  }
   mock_resource "aws_sns_topic" {
     defaults = {
-      arn = "arn:aws:sns:us-east-1:123456789012:fbx-pilot-alerts"
+      arn = "arn:aws:sns:us-east-1:688090942172:fbx-pilot-alerts"
     }
   }
 }
@@ -12,7 +18,6 @@ mock_provider "aws" {
 }
 
 variables {
-  aws_account_id = "123456789012"
   operator_cidr  = "203.0.113.7/32"
   ssh_public_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEexampleexampleexampleexampleexampleexample test"
   exchange_ami   = "ami-0123456789abcdef0"

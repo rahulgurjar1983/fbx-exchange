@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 shopt -s inherit_errexit
-for tool in terraform ansible-playbook shellcheck; do
+for tool in terraform ansible-playbook shellcheck git ssh-keygen awk; do
   command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }
 done
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -60,6 +60,16 @@ held="$(tr '\n' ' ' <<<"$log" | tr -s ' ' | grep -oE 'Resource [a-z0-9_.]+ has l
 [ "$held" = "$(printf '%s\n' "${kept[@]}" | sort -u)" ] || { printf '%s\n' "$log"; echo "FAIL: prevent_destroy held for: $(tr '\n' ' ' <<<"$held")" >&2; exit 1; }
 echo "PASS: terraform test guards, the exchange host ignores AMI changes and prevent_destroy holds for ${kept[*]}"
 
+providers="$(awk '/^provider "aws" \{/,/^\}/' "$module"/*.tf)"
+[ "$(grep -c '^provider "aws" {' <<<"$providers")" = 2 ] || { echo "FAIL: the module does not have exactly its primary and backup aws providers" >&2; exit 1; }
+[ "$(grep -cxF '  allowed_account_ids = ["688090942172"]' <<<"$providers")" = 2 ] || { printf '%s\n' "$providers"; echo "FAIL: an aws provider does not allow the pilot account 688090942172 alone" >&2; exit 1; }
+[ "$(grep -cxF '      "fbx-part" = "records"' <<<"$providers")" = 2 ] || { printf '%s\n' "$providers"; echo "FAIL: an aws provider does not tag every resource fbx-part=records" >&2; exit 1; }
+backend="$(awk '/^  backend "s3" \{/,/^  \}/' "$module/versions.tf" | tr -s ' ')"
+for want in ' key = "fbx-pilot/records.tfstate"' ' region = "us-east-1"' ' dynamodb_table = "fbx-pilot-tflock"'; do
+  grep -qxF "$want" <<<"$backend" || { printf '%s\n' "$backend"; echo "FAIL: the state backend lacks$want" >&2; exit 1; }
+done
+echo "PASS: both aws providers allow only 688090942172 and tag fbx-part=records; the state is fbx-pilot/records.tfstate under the pilot's lock table in us-east-1"
+
 for playbook in pilot-site.yml pilot.yml verifier.yml; do
   ansible-playbook --syntax-check -i localhost, "$aws/ansible/$playbook" >/dev/null
 done
@@ -70,30 +80,106 @@ trap 'rm -rf "$plain" "$each" "$fake"' EXIT
 mkdir -p "$fake/bin" "$fake/config"
 cat > "$fake/bin/terraform" <<'FAKE'
 #!/usr/bin/env bash
-printf 'data=%s umask=%s %s\n' "${TF_DATA_DIR:-}" "$(umask)" "$*" >> "$FAKE_LOG"
+printf 'terraform data=%s umask=%s %s\n' "${TF_DATA_DIR:-}" "$(umask)" "$*" >> "$FAKE_LOG"
+case "$*" in
+  *" output -raw primary_bucket") echo fbx-pilot-records-primary-688090942172-us-east-1-an ;;
+  *" output -raw backup_bucket") echo fbx-pilot-records-backup-688090942172-us-west-2-an ;;
+  *" output -raw primary_region") echo us-east-1 ;;
+  *" output -raw backup_region") echo us-west-2 ;;
+  *" output -raw verifier_host") echo false ;;
+  *" output -raw registry") echo 688090942172.dkr.ecr.us-east-1.amazonaws.com ;;
+esac
 FAKE
 cat > "$fake/bin/aws" <<'FAKE'
 #!/usr/bin/env bash
-echo 000000000000
+printf 'aws %s\n' "$*" >> "$FAKE_LOG"
+case "$*" in
+  "sts get-caller-identity --query Account --output text") echo "$FAKE_ACCOUNT" ;;
+  "ec2 describe-instances "*"--filters"*) echo i-0123456789abcdef0 ;;
+  "ec2 describe-instances "*"PublicIpAddress"*) echo 192.0.2.10 ;;
+  "ecr get-login-password "*) echo token ;;
+  "ecr describe-images "*"--query"*) echo sha256:0000000000000000000000000000000000000000000000000000000000000000 ;;
+  "ecr describe-images "*) exit 254 ;;
+esac
 FAKE
-chmod +x "$fake/bin/terraform" "$fake/bin/aws"
-echo state > "$fake/config/try-host-state-bucket"
+for tool in ansible-playbook docker ssh-keyscan; do
+  cat > "$fake/bin/$tool" <<'FAKE'
+#!/usr/bin/env bash
+printf '%s %s\n' "$(basename "$0")" "$*" >> "$FAKE_LOG"
+[ "$(basename "$0")" = ssh-keyscan ] && cat "$FAKE_HOST_KEY"
+[ "$(basename "$0")" = docker ] && [ "$1" = login ] && cat >/dev/null
+exit 0
+FAKE
+done
+chmod +x "$fake/bin/"*
 echo 192.0.2.1/32 > "$fake/config/try-host-operator-cidr"
 echo ssh-ed25519 > "$fake/config/try-host-ssh.pub"
-wrapper=(env PATH="$fake/bin:$PATH" FAKE_LOG="$fake/log" FBX_PILOT_CONFIG="$fake/config" bash "$aws/pilot-tf.sh")
+echo 'alert_email = "alerts@example.invalid"' > "$fake/config/pilot.tfvars"
+ssh-keygen -q -t ed25519 -N '' -f "$fake/hostkey"
+printf '192.0.2.10 %s\n' "$(cut -d' ' -f1,2 "$fake/hostkey.pub")" > "$fake/host_key_line"
+cp "$fake/host_key_line" "$fake/config/pilot-exchange-known_hosts"
+as() { env PATH="$fake/bin:$PATH" FAKE_LOG="$fake/log" FAKE_ACCOUNT="$1" FAKE_HOST_KEY="$fake/host_key_line" FBX_PILOT_CONFIG="$fake/config" "${@:2}"; }
+
+mkdir -p "$fake/repo/deploy/aws/ansible"
+cp "$aws/pilot-tf.sh" "$aws/pilot-play.sh" "$aws/push-images.sh" "$aws/host-key.sh" "$fake/repo/deploy/aws/"
+touch "$fake/repo/deploy/aws/ansible/pilot-site.yml" "$fake/repo/deploy/compose.yaml"
+git -C "$fake/repo" init -q
+git -C "$fake/repo" add -A
+git -C "$fake/repo" -c user.name=check -c user.email=check@example.invalid commit -q -m copy
+commit="$(git -C "$fake/repo" rev-parse HEAD)"
+copy="$fake/repo/deploy/aws"
+
+for run in "pilot-tf.sh plan" "pilot-play.sh $commit" "push-images.sh $commit pilot"; do
+  : > "$fake/log"
+  read -r -a words <<<"$run"
+  if as 361248982964 bash "$copy/${words[0]}" "${words[@]:1}" 2>"$fake/err"; then echo "FAIL: $run ran with the management account's credentials" >&2; exit 1; fi
+  grep -qF "not the pilot's 688090942172" "$fake/err" || { cat "$fake/err"; echo "FAIL: $run did not say why it refused another account" >&2; exit 1; }
+  if grep -v '^aws sts get-caller-identity \|^docker compose version$' "$fake/log" | grep -q .; then cat "$fake/log"; echo "FAIL: $run acted before it refused another account" >&2; exit 1; fi
+done
+echo "PASS: pilot-tf.sh, pilot-play.sh and push-images.sh pilot refuse credentials of any account but 688090942172 before they call anything else"
+
+: > "$fake/log"
+wrapper=(as 688090942172 bash "$copy/pilot-tf.sh")
+"${wrapper[@]}" plan
 "${wrapper[@]}" apply
 "${wrapper[@]}" show
 "${wrapper[@]}" show -json
-if grep -qv "^data=$fake/config/pilot-terraform " "$fake/log"; then cat "$fake/log"; echo "FAIL: pilot-tf.sh ran terraform with its data outside the config directory" >&2; exit 1; fi
-if grep " init " "$fake/log" | grep -qv " umask=0077 "; then cat "$fake/log"; echo "FAIL: pilot-tf.sh initialised terraform with files others can read" >&2; exit 1; fi
-[ "$(grep -c " \(apply\|show\|show -json\) $fake/config/pilot.plan\$" "$fake/log")" = 3 ] || { cat "$fake/log"; echo "FAIL: pilot-tf.sh apply and show did not name the saved plan" >&2; exit 1; }
+init="$(grep '^terraform ' "$fake/log" | grep ' init ')"
+if [ "$(grep -c . <<<"$init")" != 4 ] || grep -qv "^terraform data=$fake/config/pilot-records-terraform umask=0077 -chdir=$copy/terraform/pilot init -input=false -reconfigure -backend-config=bucket=fbx-pilot-tfstate-688090942172\$" <<<"$init"; then
+  cat "$fake/log"; echo "FAIL: pilot-tf.sh did not initialise the pilot account's state bucket, owner-only, with its data in the config directory" >&2; exit 1
+fi
+for want in "plan -var-file=$fake/config/pilot.tfvars -out=$fake/config/pilot.plan" "apply $fake/config/pilot.plan" "show $fake/config/pilot.plan" "show -json $fake/config/pilot.plan"; do
+  grep -qxF "terraform data=$fake/config/pilot-records-terraform umask=0077 -chdir=$copy/terraform/pilot $want" "$fake/log" \
+    || { cat "$fake/log"; echo "FAIL: pilot-tf.sh did not run terraform $want" >&2; exit 1; }
+done
 for extra in "apply -auto-approve" "apply -json" "apply other.plan" "show other.plan" "show -json other.plan" "plan -out=elsewhere"; do
   : > "$fake/log"
   read -r -a words <<<"$extra"
   if "${wrapper[@]}" "${words[@]}" 2>/dev/null; then echo "FAIL: pilot-tf.sh $extra exited 0" >&2; exit 1; fi
-  if grep -q " \(apply\|show\|plan\) " "$fake/log"; then cat "$fake/log"; echo "FAIL: pilot-tf.sh $extra reached terraform" >&2; exit 1; fi
+  if grep -q "^terraform .* -chdir=$copy/terraform/pilot \(apply\|show\|plan\) " "$fake/log"; then cat "$fake/log"; echo "FAIL: pilot-tf.sh $extra reached terraform" >&2; exit 1; fi
 done
-echo "PASS: pilot-tf.sh applies and shows only the plan it saved (show also as -json), and refuses any other argument to either and a plan written elsewhere; its Terraform data stays owner-only in the config directory"
+echo "PASS: pilot-tf.sh keeps the state in the pilot account's bucket, plans into its saved plan with the owner's tfvars, applies and shows only that plan, refuses any other plan file, and keeps Terraform's data owner-only in the config directory"
 
-shellcheck "$aws/pilot-tf.sh" "$aws/pilot-play.sh" "$root/check/pilot_deploy.sh"
-echo "PASS: shellcheck pilot-tf.sh pilot-play.sh pilot_deploy.sh"
+: > "$fake/log"
+as 688090942172 env FBX_PILOT_DOMAIN=pilot.example.invalid bash "$copy/pilot-play.sh" "$commit" > "$fake/out"
+registry=688090942172.dkr.ecr.us-east-1.amazonaws.com
+ecr="$(grep '^aws ecr ' "$fake/log")"
+if [ "$(grep -c . <<<"$ecr")" != 4 ] || grep -qv -- '--region us-east-1\( \|$\)' <<<"$ecr"; then cat "$fake/log"; echo "FAIL: pilot-play.sh did not read the four image digests from us-east-1" >&2; exit 1; fi
+play="$(grep '^ansible-playbook ' "$fake/log")"
+for want in "\"registry\":\"$registry\"" "\"fbx-exchange\":\"$registry/fbx-exchange@sha256:" "\"aws_account_id\":\"688090942172\"" '"primary_bucket":"fbx-pilot-records-primary-688090942172-us-east-1-an"'; do
+  grep -qF "$want" <<<"$play" || { cat "$fake/log"; echo "FAIL: pilot-play.sh did not pass $want" >&2; exit 1; }
+done
+echo "PASS: pilot-play.sh pins each image by digest from the pilot account's registry in us-east-1, which it reads from terraform output"
+
+: > "$fake/log"
+as 688090942172 bash "$copy/push-images.sh" "$commit" pilot > "$fake/out"
+ecr="$(grep '^aws ecr ' "$fake/log")"
+if [ -z "$ecr" ] || grep -qv -- '--region us-east-1\( \|$\)' <<<"$ecr"; then cat "$fake/log"; echo "FAIL: push-images.sh pilot called ECR outside us-east-1" >&2; exit 1; fi
+for service in exchange minio chrony front; do
+  grep -qxF "docker push -q $registry/fbx-$service:$commit" "$fake/log" || { cat "$fake/log"; echo "FAIL: push-images.sh pilot did not push fbx-$service to $registry" >&2; exit 1; }
+done
+grep -qxF "docker login --username AWS --password-stdin $registry" "$fake/log" || { cat "$fake/log"; echo "FAIL: push-images.sh pilot did not log in to $registry" >&2; exit 1; }
+echo "PASS: push-images.sh pilot pushes the four images to the pilot account's own registry in us-east-1"
+
+shellcheck "$aws/pilot-tf.sh" "$aws/pilot-play.sh" "$aws/push-images.sh" "$root/check/pilot_deploy.sh"
+echo "PASS: shellcheck pilot-tf.sh pilot-play.sh push-images.sh pilot_deploy.sh"
