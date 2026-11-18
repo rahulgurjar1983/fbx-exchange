@@ -617,12 +617,39 @@ change: ...` in place of `refused: ...`. The bytes are the same.
    while a rail is closing, which #156 does not name. Spec 1m section 1 says the writer refuses
    such an order; today it stops.
 
+### Typed answers for these refusals
+
+Decided by Rahul on 2026-11-19 ("Yes to your recommendations"). Once the writer keeps running, a
+refused mainnet request must say why. Today `Service::handle` maps every writer refusal to
+`Refusal::LedgerId` (`crates/fbx-api/src/service.rs:1183`), which answers `409 ledger_id`, "an
+account id starting with ff, the ledgers' prefix" (`http.rs:3856-3860`): the wrong text for all
+three cases below.
+
+1. `Reason` (`crates/fbx-server/src/error.rs:15-36`) gains three values, set with `refused_as`
+   (`error.rs:66`) at the one site that raises each refusal:
+
+   | `Reason` | Raised at | Answer |
+   | --- | --- | --- |
+   | `NotEnrolled` | `require_enrolled` (`ledgers.rs:1056-1063`) | `409 not_enrolled` |
+   | `Closing` | `order_accepted_check`'s closing branch (`ledgers.rs:1103-1116`) | `409 rail_closing` |
+   | `Mainnet` | `handle`'s mainnet refusal (`writer.rs:453`) | `409 mainnet_unavailable` |
+
+2. `Service::handle` passes a refusal's reason on, as the withdrawal calls do (spec 1o section 2,
+   "Typed outcomes"), and the route answers by the reason and never by the refusal's text. A refusal
+   with no reason is answered `409 ledger_id`, as today.
+3. The match that turns a `Reason` into a status and a code (`http.rs:3861-3870`) gains the three
+   rows above, so a withdrawal call refused by `require_enrolled` gives the same `409 not_enrolled`.
+   The pull request lists every route whose answer changes; no custody or operator route's answer
+   changes, because those calls answer by their own typed outcomes.
+4. The refusals' texts, and which requests are refused, do not change. Typed codes for every other
+   refusal stay with Actions change 10.
+
 ### What does not change
 
 Records, record kinds, replay and restore bytes. Which errors stop the writer, other than the
 refusals above. The latch's meaning for `lease_valid`, `lease_remaining` and `is_stopped`
-(`writer.rs:1058-1076`). The answer a route gives for a refusal from `handle` is decided under
-Open questions.
+(`writer.rs:1058-1076`). The answer a route gives for a refusal that carries no reason: `409
+ledger_id`, as today.
 
 ### Existing tool or standard considered
 
@@ -648,15 +675,12 @@ Tests in `crates/fbx-server/tests/writer.rs`, beside the mainnet fixtures (`main
 | 4.5 | A refusal raised after a change stops the writer | `a_refusal_after_a_completion_changed_the_ledgers_is_not_a_refusal` (`crates/fbx-server/src/ledgers.rs` tests, with `insert_withdrawal`, `:5094`): a `Book` holding a withdrawal on a rail of no known network; `Book::complete` fails, and `is_refused()` is false. One test per reachable "Yes" method (`credit_with` is a "Yes" row with no reachable case, so it has none): `complete`, `pay_twice`, `reopen`, `unpay`, `fail`, `unfail`, `pilot_inventory` (a resolution) | `fee_coin`'s refusal comes back as a refusal, which `custody_call` clears |
 | 4.6 | A refusal before any change in a custody call still clears | Existing tests of refused custody calls, for example `a_withdrawal_request_that_would_take_the_gross_flow_past_2_125_is_refused` (`ledgers.rs:7741`) and the writer's refused-withdrawal tests, stay green | Not new |
 | 4.7 | A stale stamp still leaves the writer running | Existing confirmation tests stay green; the `:700-701` path is unreachable and has no test | Not new |
+| 4.8 | A refused mainnet cancel says why, and the next request is served | `a_mainnet_cancel_is_answered_mainnet_unavailable_and_the_next_request_is_served` (`tests/http.rs`): on a mainnet journal the cancel route answers `409` with code `mainnet_unavailable`; the next account read is answered `200` | Today the answer is `409 ledger_id` and the next request finds the service stopped |
+| 4.9 | A refused order by an account not enrolled says why | `a_mainnet_order_by_an_account_not_enrolled_is_answered_not_enrolled`: `409` with code `not_enrolled`; the next request is served | As 4.8 |
+| 4.10 | A refused order while a rail is closing says why | `a_mainnet_order_while_a_rail_is_closing_is_answered_rail_closing`: an enrolled account's order, with one rail closing, is answered `409` with code `rail_closing`; the next request is served | As 4.8 |
+| 4.11 | A refusal with no reason is answered as today | Existing tests of `409 ledger_id` stay green | Not new |
 
 ### Open questions
 
-1. **The answer to a refusal from `handle`.** `Service::handle` maps every writer refusal to
-   `Refusal::LedgerId` (`crates/fbx-api/src/service.rs:1183`), which answers `409 ledger_id`, "an
-   account id starting with ff, the ledgers' prefix" (`http.rs:3856-3860`). Once the writer keeps
-   running, a mainnet cancel or an order by an account not enrolled gets that wrong text.
-   Recommendation: in section 4's pull request, give these refusals typed `Reason`s (`NotEnrolled`,
-   `Closing`, `Mainnet`), as spec 1o did for withdrawals (`error.rs:15-36`). Answer them `409` with
-   the codes `not_enrolled`, `rail_closing` and `mainnet_unavailable`. The other choice is to leave
-   the answer for Actions change 10 (typed refusal codes) and accept the wrong text on mainnet
-   journals until then. Rahul decides.
+None. The one question this section had, the answer to a refusal from `handle`, was decided on
+2026-11-19: see "Typed answers for these refusals".
