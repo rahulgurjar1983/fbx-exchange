@@ -4312,7 +4312,7 @@ async fn exchange_on_fixture(
         .map(|line| Record::parse_line(line["line"].as_str().expect("a line")).expect("a record"))
         .collect();
     assert_eq!(records.len(), lines, "the fixture holds the lines");
-    let mut db = JournalDb::connect(&journal_url, "fixture", fbx_budget::TICK * 4)
+    let mut db = JournalDb::connect(&journal_url, "fixture", fbx_budget::TICK * 20)
         .await
         .expect("the lease is free");
     db.append(&records).await.expect("the fixture journal");
@@ -4386,4 +4386,11 @@ async fn the_binary_refuses_primary_on_a_mainnet_journal_before_it_writes() {
     let (_, _, _, mut control) =
         Box::pin(exchange_on_fixture((FORMAT_2_LINES, 1, 2), true, &[])).await;
     control.serving_after_a_killed_writer().await;
+    let (_, _, _, mut bucketed) = Box::pin(exchange_on_fixture(
+        (MAINNET_LINES, 0, 28),
+        true,
+        &[("FBX_BACKUP_BUCKET", "backup")],
+    ))
+    .await;
+    refused_for_its_backup_position(&bucketed.exit().await);
 }
