@@ -563,12 +563,13 @@ def lost_places(run, page, opened):
 
 
 def recovery_and_throttling(run, page, opened):
-    state = {"off_chain": 1, "throttle": 0, "handled": []}
+    state = {"off_chain": 1, "throttle": 0, "handled": [], "answered": None}
 
     def gate(route):
         state["handled"].append((time.monotonic(), "429" if state["throttle"] and not state["off_chain"] else "ok"))
         if state["off_chain"]:
             state["off_chain"] -= 1
+            state["answered"] = route.request
             route.fulfill(status=409, headers={"Cache-Control": "no-store"}, json={"code": "off_chain", "message": "that position is not on the active chain",
                                             "recovery": opened, "watermark": opened, "generation": opened["gen"]})
             return
@@ -579,18 +580,33 @@ def recovery_and_throttling(run, page, opened):
             return
         route.continue_()
 
+    held = []
+
+    def hold(route):
+        held.append(route)
+
     start = len(run.requests)
+    page.route(HISTORY, hold)
+    deadline = time.monotonic() + 30
+    while not held:
+        if time.monotonic() > deadline:
+            fail("the page sent no history read to hold before the off_chain answer")
+        page.wait_for_timeout(100)
     page.route(HISTORY, gate)
+    page.unroute(HISTORY, hold)
+    held[0].continue_()
     expect(status_line(page)).to_contain_text("records were recovered after an outage")
     deadline = time.monotonic() + 30
     while True:
-        after = [r.url.removeprefix(BASE) for r in run.requests[start:] if r.url.startswith(BASE + "/v1/")]
-        cut = next((i for i, u in enumerate(after) if u.startswith("/v1/history")), None)
-        tail = after[cut + 1:] if cut is not None else []
-        restart = [u for u in tail if not u.startswith("/v1/markets")][:4]
+        sent = run.requests[start:]
+        cut = next((i for i, r in enumerate(sent) if r is state["answered"]), None)
+        after = [r.url.removeprefix(BASE) for r in sent[cut + 1:]] if cut is not None else []
+        restart = [u for u in after if u.startswith("/v1/") and not u.startswith("/v1/markets")][:4]
         if len(restart) == 4:
             break
         if time.monotonic() > deadline:
+            if cut is None:
+                fail(f"the history read answered off_chain is not among the page's requests: {state['answered']}")
             fail(f"after an off_chain answer the page did not read again: {after[:10]}")
         page.wait_for_timeout(100)
     want = ["/v1/session", "/v1/balance", "/v1/orders/open", f"/v1/history?from_gen={opened['gen']}&from_seq={opened['seq']}"]
