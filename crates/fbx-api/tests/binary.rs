@@ -3557,30 +3557,318 @@ async fn verifier_publication_writes_no_record(
         after.starts_with(&before),
         "the verifier publication appends nothing but the records the writer writes on its own"
     );
-    let unexpected: Vec<String> = after
-        .iter()
-        .skip(before.len())
-        .filter(|record| {
-            !matches!(
-                &record.body,
-                Body::Seal { .. }
-                    | Body::SealSkipped { .. }
-                    | Body::Outcome { .. }
-                    | Body::ClockSample { .. }
-                    | Body::Snapshot { .. }
-                    | Body::SegmentConfirmed { .. }
-            )
-        })
-        .map(|record| {
-            let line: serde_json::Value =
-                serde_json::from_str(&record.to_line().expect("a line")).expect("json");
-            format!("{} at {}", line["kind"], record.position)
-        })
-        .collect();
+    let interval = setting(x, "FBX_SEAL_INTERVAL_MS")
+        .parse::<u64>()
+        .expect("a seal interval in milliseconds")
+        .checked_mul(1_000)
+        .expect("an interval in microseconds");
+    let unexpected = not_on_the_writer_schedule(&after, before.len(), interval);
     assert!(
         unexpected.is_empty(),
         "the verifier publication is not a journal write: {unexpected:?}"
     );
+}
+
+fn kind_at(record: &Record) -> String {
+    let line: serde_json::Value =
+        serde_json::from_str(&record.to_line().expect("a line")).expect("json");
+    format!("{} at {}", line["kind"], record.position)
+}
+
+/// When the loop journals each record it writes on its own (spec 1 server loop): seals and
+/// skips on the seal interval, a clock sample a minute after the last or when the clock's
+/// state changes, a snapshot of the head once an hour, and a segment's confirmation in
+/// record format 2.
+struct Schedule {
+    interval: u64,
+    minute: u64,
+    hour: u64,
+    bound_ns: u64,
+    format_2: bool,
+}
+
+impl Schedule {
+    fn of(journal: &[Record], interval: u64) -> Self {
+        Self {
+            interval,
+            minute: u64::try_from(fbx_budget::SAMPLE_EVERY.as_micros()).expect("fits"),
+            hour: u64::try_from(fbx_budget::SNAPSHOT_EVERY.as_micros()).expect("fits"),
+            bound_ns: u64::try_from(fbx_budget::CLOCK_BOUND.as_nanos()).expect("fits"),
+            format_2: matches!(
+                journal.first().map(|r| &r.body),
+                Some(Body::Launch {
+                    custody: Some(_),
+                    ..
+                })
+            ),
+        }
+    }
+
+    fn timed(&self, record: &Record, prior: &[Record], scheduled: u64) -> bool {
+        let last = prior.iter().rev().find_map(|r| match &r.body {
+            Body::Seal { scheduled, .. } | Body::SealSkipped { scheduled, .. } => {
+                Some(scheduled.get())
+            }
+            _ => None,
+        });
+        scheduled.checked_rem(self.interval) == Some(0)
+            && scheduled <= record.time.get()
+            && last.is_none_or(|at| scheduled > at)
+    }
+
+    fn sampled(&self, record: &Record, prior: &[Record], error_ns: u64) -> bool {
+        let fault = error_ns > self.bound_ns;
+        let last = prior.iter().rev().find_map(|r| match &r.body {
+            Body::ClockSample { error_ns, .. } => Some((r.time.get(), *error_ns > self.bound_ns)),
+            _ => None,
+        });
+        last.is_none_or(|(at, was)| {
+            fault != was
+                || at
+                    .checked_add(self.minute)
+                    .is_some_and(|due| record.time.get() >= due)
+        })
+    }
+
+    fn snapshotted(
+        &self,
+        record: &Record,
+        prior: &[Record],
+        covers: fbx_journal::Position,
+    ) -> bool {
+        let hour_of = |at: u64| at.checked_div(self.hour).expect("an hour");
+        let last = prior
+            .iter()
+            .rev()
+            .find_map(|r| matches!(r.body, Body::Snapshot { .. }).then_some(r.time.get()));
+        prior.last().map(|r| r.position) == Some(covers)
+            && last.is_none_or(|at| hour_of(record.time.get()) > hour_of(at))
+    }
+
+    fn own(&self, record: &Record, prior: &[Record]) -> bool {
+        match &record.body {
+            Body::Seal { scheduled, .. } | Body::SealSkipped { scheduled, .. } => {
+                self.timed(record, prior, scheduled.get())
+            }
+            Body::Outcome { batch, .. } => {
+                prior
+                    .iter()
+                    .any(|r| r.position == *batch && matches!(r.body, Body::Seal { .. }))
+                    && !prior
+                        .iter()
+                        .any(|r| matches!(&r.body, Body::Outcome { batch: b, .. } if b == batch))
+            }
+            Body::ClockSample { error_ns, .. } => self.sampled(record, prior, *error_ns),
+            Body::Snapshot { covers, .. } => self.snapshotted(record, prior, *covers),
+            Body::SegmentConfirmed { last, .. } => {
+                self.format_2
+                    && prior.iter().any(|r| r.position == *last)
+                    && prior.iter().any(|r| {
+                        matches!(r.body, Body::Outcome { .. }) && r.position.seq() <= last.seq()
+                    })
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Each record of `journal` from index `from` on that the exchange's loop would not have
+/// journaled on its own schedule, matched by kind and by the cause the loop writes it for, as
+/// `"<kind>" at <position>`. A record of any other kind is always named.
+fn not_on_the_writer_schedule(journal: &[Record], from: usize, interval: u64) -> Vec<String> {
+    let schedule = Schedule::of(journal, interval);
+    journal
+        .iter()
+        .enumerate()
+        .skip(from)
+        .filter(|(i, record)| !schedule.own(record, &journal[..*i]))
+        .map(|(_, record)| kind_at(record))
+        .collect()
+}
+
+const T0: u64 = 1_794_000_000_000_000;
+const SECOND: u64 = 1_000_000;
+
+fn healthy_sample() -> Body {
+    Body::ClockSample {
+        offset_ns: 412,
+        error_ns: 900,
+    }
+}
+
+fn seal_at(scheduled: u64) -> Body {
+    Body::Seal {
+        scheduled: fbx_journal::UtcMicros::new(scheduled),
+        rule_version: 1,
+        reference: None,
+        commitment: fbx_journal::Commitment::from_bytes([7; 32]),
+    }
+}
+
+fn outcome_of(batch: fbx_journal::Position) -> Body {
+    Body::Outcome {
+        batch,
+        outcome: fbx_journal::RecordedOutcome::NoTrade,
+        curves: Vec::new(),
+        clock_error_ns: 900,
+    }
+}
+
+/// A journal as a fresh exchange starts one: launch, listing, its first clock sample, the
+/// seal for `T0 + 1 s` and that seal's outcome. Answers the chain, the records and the seal's
+/// position.
+fn started_journal() -> (fbx_journal::Chain, Vec<Record>, fbx_journal::Position) {
+    let (mut chain, launch) = fbx_journal::Chain::launch(
+        fbx_journal::Generation::new(1),
+        fbx_journal::UtcMicros::new(T0),
+        1,
+    )
+    .expect("a launch");
+    let mut records = vec![launch];
+    let mut add = |chain: &mut fbx_journal::Chain, at: u64, body: Body| {
+        let record = chain
+            .append(fbx_journal::UtcMicros::new(at), None, body)
+            .expect("a record");
+        let position = record.position;
+        records.push(record);
+        position
+    };
+    add(&mut chain, T0 + 1, Body::BookListed);
+    add(&mut chain, T0 + 2, healthy_sample());
+    let seal = add(&mut chain, T0 + SECOND + 100, seal_at(T0 + SECOND));
+    add(&mut chain, T0 + SECOND + 200, outcome_of(seal));
+    (chain, records, seal)
+}
+
+fn appended(
+    (mut chain, mut records, _): (fbx_journal::Chain, Vec<Record>, fbx_journal::Position),
+    window: impl FnOnce(&[Record]) -> Vec<(u64, Body)>,
+) -> (Vec<Record>, usize) {
+    let from = records.len();
+    for (at, body) in window(&records) {
+        records.push(
+            chain
+                .append(fbx_journal::UtcMicros::new(at), None, body)
+                .expect("a record"),
+        );
+    }
+    (records, from)
+}
+
+/// Records of the loop's kinds, and one of another kind, that the loop would not write right
+/// after [`started_journal`]: each named by what is wrong with it.
+fn records_the_loop_would_not_write(
+    first_seal: fbx_journal::Position,
+    hour: u64,
+) -> Vec<(&'static str, Vec<(u64, Body)>)> {
+    vec![
+        (
+            "an account opened",
+            vec![(T0 + 2 * SECOND, Body::AccountOpened)],
+        ),
+        (
+            "an outcome of no seal",
+            vec![(
+                T0 + 2 * SECOND,
+                outcome_of(fbx_journal::Position::new(first_seal.generation(), 3)),
+            )],
+        ),
+        (
+            "a second outcome of one seal",
+            vec![(T0 + 2 * SECOND, outcome_of(first_seal))],
+        ),
+        (
+            "a seal off the interval",
+            vec![(T0 + 2 * SECOND, seal_at(T0 + SECOND + SECOND / 2))],
+        ),
+        (
+            "a seal for a time already sealed",
+            vec![(T0 + 2 * SECOND, seal_at(T0 + SECOND))],
+        ),
+        (
+            "a seal for a time not yet come",
+            vec![(T0 + 2 * SECOND, seal_at(T0 + 3 * SECOND))],
+        ),
+        (
+            "a sample a second after the last, the clock unchanged",
+            vec![(T0 + 2 + SECOND, healthy_sample())],
+        ),
+        (
+            "a snapshot that does not cover the head",
+            vec![(
+                T0 + hour + 5,
+                Body::Snapshot {
+                    covers: first_seal,
+                    digest: [3; 32],
+                    format: 1,
+                },
+            )],
+        ),
+    ]
+}
+
+#[test]
+fn a_record_the_loop_journals_on_its_own_schedule_is_told_from_one_it_would_not() {
+    let minute = u64::try_from(fbx_budget::SAMPLE_EVERY.as_micros()).expect("fits");
+    let hour = u64::try_from(fbx_budget::SNAPSHOT_EVERY.as_micros()).expect("fits");
+    let (_, _, first_seal) = started_journal();
+    let scheduled = appended(started_journal(), |records| {
+        let head = records.last().expect("a record").position;
+        vec![
+            (T0 + 2 * SECOND + 100, seal_at(T0 + 2 * SECOND)),
+            (
+                T0 + 3 * SECOND + 50,
+                Body::SealSkipped {
+                    scheduled: fbx_journal::UtcMicros::new(T0 + 3 * SECOND),
+                    reason: SkipReason::Late,
+                },
+            ),
+            (T0 + 2 + minute, healthy_sample()),
+            (
+                T0 + 2 + minute + 10,
+                Body::ClockSample {
+                    offset_ns: 412,
+                    error_ns: MAX_JSON_INT,
+                },
+            ),
+            (T0 + 2 + minute + 20, healthy_sample()),
+            (
+                T0 + hour + 5,
+                Body::Snapshot {
+                    covers: fbx_journal::Position::new(head.generation(), head.seq() + 5),
+                    digest: [3; 32],
+                    format: 1,
+                },
+            ),
+        ]
+    });
+    let (records, from) = &scheduled;
+    let second_seal = records[*from].position;
+    let (outcome, outcome_from) = appended(started_journal(), |_| {
+        vec![
+            (T0 + 2 * SECOND + 100, seal_at(T0 + 2 * SECOND)),
+            (T0 + 2 * SECOND + 200, outcome_of(second_seal)),
+        ]
+    });
+    assert_eq!(
+        not_on_the_writer_schedule(records, *from, SECOND),
+        Vec::<String>::new(),
+        "a seal and a skip on the interval, a sample a minute on, a fault and its end, and an hourly snapshot of the head are the loop's own"
+    );
+    assert_eq!(
+        not_on_the_writer_schedule(&outcome, outcome_from, SECOND),
+        Vec::<String>::new(),
+        "an outcome of a journaled seal is the loop's own"
+    );
+    for (what, window) in records_the_loop_would_not_write(first_seal, hour) {
+        let (records, from) = appended(started_journal(), |_| window);
+        let found = not_on_the_writer_schedule(&records, from, SECOND);
+        assert_eq!(
+            found.len(),
+            1,
+            "{what} is not the loop's own and is named: {found:?}"
+        );
+    }
 }
 
 async fn only_the_verifier_listener_serves_publication(
