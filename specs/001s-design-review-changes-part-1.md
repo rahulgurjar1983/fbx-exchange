@@ -83,36 +83,47 @@ gives a lease back: `JournalDb` has no release.
 
 4. **A clean shutdown.** `App::shutdown(&self) -> Result<(), String>` sets a stop signal (a
    `tokio::sync::watch` channel, as the loop's other signals are, `http.rs:1961-1964`) and waits for
-   the loop's end result. The loop, on the signal, takes no further request and runs no further
-   step. It answers every pending answer `Fail::Stopped` through `fail_pending`
-   (`http.rs:3341-3352`), drains the queue with `rx.try_recv()` until it is empty, answering each
-   command `Fail::Stopped` as `:2380` does, and sets the gate to `Stopped`. Then:
+   the loop's end result. The loop reads the signal at the top of each turn and again when a
+   scheduled step returns (section 3, steps 1 and 2). So after the signal it takes no request and
+   starts no step; a step or a request already in hand ends first. On the signal the loop closes the
+   command channel (`Receiver::close`, tokio `src/sync/mpsc/bounded.rs:478`), so a later send fails
+   at once and its caller is answered `Fail::Stopped`. It answers every pending answer
+   `Fail::Stopped` through `fail_pending` (`http.rs:3341-3352`), drains the queue with
+   `rx.try_recv()` until it is empty, answering each command `Fail::Stopped` as `:2380` does, and
+   sets the gate to `Stopped`. Then it ends in one of two ways, by its own state when it read the
+   signal:
 
-   | Writer at the signal | The loop | End result | `shutdown` returns | Exit |
+   | The loop at the signal | The loop | End result | `shutdown` returns | Exit |
    | --- | --- | --- | --- | --- |
-   | Running | Calls `Service::release` | `Released`, or `ReleaseFailed(error)` | `Ok(())`, or `Err(error)` | 0, or not 0 with the error |
-   | Stopped | Does not release (item 5) | `Stopped(cause)` | `Err("the writer stopped: cause")` | Not 0, with the same text as the `app.stopped()` arm (`main.rs:1259`), so a signal after a stop exits the same way whichever arm wins |
+   | Running: no step has failed, the writer's latch is clear, and the last turn left the gate `Open` or closed for an outage | Calls `Service::release` once, with no retry | `Released`, or `ReleaseFailed(error)` | `Ok(())`, or `Err(error)` | 0, or not 0 with the error |
+   | Stopped: a step failed (`http.rs:2437-2442`), or the writer's latch is set (`:2445`), or the last turn set the gate `Stopped` for a lapsed lease (`:2455-2457`) | Does not release (item 5) | `Stopped(text)`: the stored cause, or `App::stopped()`'s default text when none is stored (`:2211-2220`) | `Err("the writer stopped: text")` | Not 0, with the same text the `app.stopped()` arm gives (`main.rs:1259`) |
 
    The end result needs a carrier, because none exists today: `App::start` drops the task's
    `JoinHandle` (`http.rs:1969-1977`) and `run` returns nothing (`:2361-2369`). The loop gets a
-   `watch::Sender<Option<Ended>>` and sends its result once, as its last act. `shutdown` waits for a
-   value; if the sender is dropped with none (the task panicked), it returns `Err`. A `watch` is
-   used so `shutdown` can be called from any clone of the `App`. The gate is not this signal: it is
-   set to `Stopped` before the release, and also on a lapsed lease while the loop goes on
-   (`:2455-2457`). A command sent after the drain finds the channel closed and is answered
-   `Fail::Stopped` by its caller, as today.
+   `watch::Sender<Option<Ended>>` and sends its result once, as its last act, after the release.
+   `App` keeps the receiver from the start, as it keeps the gate's. `shutdown` clones it and waits
+   with `wait_for(|e| e.is_some())`, as `stopped()` waits on the gate (`:2211-2213`). So a value
+   sent before the call is seen, and a second call returns the same result. If the sender is dropped
+   with no value (the task panicked, or ended because the command channel closed), `shutdown`
+   returns `Err`. The wait has no timeout of its own: the step or request in hand and the release
+   each run on section 2's bounds, and Docker's grace ends a process that still hangs, whose lease
+   then lapses as today. The gate is not this signal: it is set to `Stopped` before the release, and
+   also on a lapsed lease while the loop goes on.
 
    `serve` in `main.rs:1237-1268` waits for `SIGINT` (`ctrl_c`, as today at `:1258`) or `SIGTERM`
-   (new: `tokio::signal::unix::signal(SignalKind::terminate())`). On either, that arm awaits
-   `app.shutdown()` and gives its result. `SIGTERM` matters because `docker stop` sends it. The
-   exchange is the image's entrypoint (`Dockerfile`), and `deploy/compose.yaml` sets no `init` or
-   `stop_signal`. So today `SIGTERM` is ignored by process 1 and the container is killed after
-   Docker's grace.
+   (new: `tokio::signal::unix::signal(SignalKind::terminate())`). On either, that arm's handler
+   awaits `app.shutdown()` and gives its result. The `select!` has dropped its other arms by then,
+   so the gate's move to `Stopped` during the shutdown cannot win as the `app.stopped()` arm. When
+   the loop had stopped before the signal, both arms give the same text, so the exit is the same
+   whichever wins. `SIGTERM` matters because `docker stop` sends it. The exchange is the image's
+   entrypoint (`Dockerfile`), and `deploy/compose.yaml` sets no `init` or `stop_signal`. So today
+   `SIGTERM` is ignored by process 1 and the container is killed after Docker's grace.
 5. **When the release is written.** Once, after the loop's last turn, only on a stop signal, and
    only while the writer is running. It is not written when the writer has stopped (the
    `app.stopped()` path, `main.rs:1259`), when the process is killed or panics, or when a test drops
-   a writer. Nor is it written on `serve`'s other exits: a watched task that ends or a listener
-   error (`main.rs:1260-1264`) returns its error with no shutdown, and the lease lapses as today.
+   a writer. Nor is it written on `serve`'s other exits: a watched task that ends
+   (`main.rs:1260-1264`) or a listener error (the result of `listeners::serve`, `:1256`, `:1267`)
+   returns its error with no shutdown, and the lease lapses as today.
 6. **A test moves the lease clock.** `fbx-test-db` gains
    `advance_lease_clock(admin_url: &str, by: Duration)`. The first call creates a one-row table
    `public.fbx_test_lease_clock (ahead_ms bigint)` and replaces `public.fbx_now()` with
@@ -138,7 +149,7 @@ What a start finds:
 | Released (`expires_at = '-infinity'`) | Takes it: epoch + 1, the new holder, `expires_at = fbx_now() + ttl` | `Ok` | Starts at once |
 | Unexpired (`expires_at > fbx_now()`) | Raises `FB001` "held by ..." at its first check, waiting on no lock (`V1__journal.sql:45-47`) | `Err`, `is_held` | Exits with `FBX_JOURNAL_URL: ...` (`main.rs:1194`) |
 | Expired (`expires_at <= fbx_now()`) | Takes it, as today | `Ok` | Starts |
-| Unexpired row locked by a live old transaction | Waits on `FOR UPDATE`, ends blockers after `BLOCKER_GRACE`, as today (`db.rs:157-171`) | as today | as today |
+| Expired or released row locked by a live old transaction | Waits on `FOR UPDATE` (`V1__journal.sql:48`). An unexpired row never gets here: it is refused at the first check, locked or not | `connect` ends each blocker whose transaction is older than the transaction bound, from `BLOCKER_GRACE` on (`db.rs:157-171`, `:972-978`); a younger blocker is left, and the acquire waits or fails on its own bound | as today |
 
 ### Why fencing does not weaken
 
@@ -176,20 +187,22 @@ to lapse.
 | An injected clock, the codebase's own pattern | The writer already takes its time as an argument, and the service tests drive a `ManualClock` | Yes: `public.fbx_now()` is that seam inside the database |
 | tokio signal handling for `SIGTERM` | `tokio::signal::unix::signal(SignalKind::terminate())`, tokio 1.54.1 (`Cargo.lock:3099-3100`), `src/signal/unix.rs:193-199`: "Represents the `SIGTERM` signal". The repo uses only `ctrl_c` today (`main.rs:1258`); the `signal` feature is on (`crates/fbx-api/Cargo.toml:44`) | Yes |
 
-PostgreSQL is 17.6 in CI, the local test environment and the deploy
-(`.github/workflows/ci.yml:21`, `check/test_env.sh:54`, `deploy/compose.yaml:20`). Not confirmed:
-that a plpgsql function's cached plan sees a replaced `public.fbx_now()` in a session that called
-it before the replacement. The section's first failing test must prove it
+PostgreSQL is 17.6 in CI, the local test environment and the deploy (`.github/workflows/ci.yml:21`,
+`check/test_env.sh:54`, `deploy/compose.yaml:20`). Not confirmed: that a plpgsql function's cached
+plan sees a replaced `public.fbx_now()` in a session that called it before the replacement. The
+section's first failing test must prove it
 (`a_moved_lease_clock_is_seen_by_a_session_that_read_it_before`). The tokio lines cited in this spec
 were read in the dev box's cargo registry (`~/.cargo/registry/src/*/tokio-1.54.1/`), not in the
-checkout. The `CREATE OR REPLACE
-FUNCTION` rule in item 1 is from the PostgreSQL 17 page for `CREATE FUNCTION` ("the ownership and
-permissions of the function do not change. All other function properties are assigned the values
-specified or implied in the command"), and so is the default `EXECUTE` for `PUBLIC` in item 2. Both
-were run on the pinned image (postgres 17.6) on 2026-11-19: a replace without the two clauses left
-`prosecdef` false and `proconfig` null; a new function could be run by a new login role until
-`REVOKE ALL ... FROM PUBLIC`, and then failed with "permission denied for function". Tests 1.16 and
-1.17 keep both proven.
+checkout. The `CREATE OR REPLACE FUNCTION` rule in item 1 is from the PostgreSQL 17 page for `CREATE
+FUNCTION` ("the ownership and permissions of the function do not change. All other function
+properties are assigned the values specified or implied in the command"), and so is the default
+`EXECUTE` for `PUBLIC` in item 2. Both were run on the pinned image (postgres 17.6) on 2026-11-19: a
+replace without the two clauses left `prosecdef` false and `proconfig` null; a new function could be
+run by a new login role until `REVOKE ALL ... FROM PUBLIC`, and then failed with "permission denied
+for function". Tests 1.16 and 1.17 keep both proven. Test 1.8's two refusals were run there too: the
+writer-like role got "permission denied for schema public", a role with `CREATE` on the schema got
+"must be owner of function fbx_now" (both 42501), and with no `fbx_now` that second role's statement
+created it.
 
 ### Done when
 
@@ -198,14 +211,14 @@ come from each file's `LEASE` or `SHORT` constants and `fbx_budget`.
 
 | # | Rule | Test | Fails without the code because |
 | --- | --- | --- | --- |
-| 1.1 | In production the lease clock is the database's clock | `the_lease_clock_reads_the_database_clock`: on one session, `clock_timestamp()`, then `public.fbx_now()`, then `clock_timestamp()`, in three statements; the middle one lies between the other two | `fbx_now` does not exist |
+| 1.1 | In production the lease clock is the database's clock | `the_lease_clock_reads_the_database_clock`: on the admin's session (the owner: `fbx_now` is revoked from `PUBLIC` and granted to no role, and the lease functions reach it as their definer), `clock_timestamp()`, then `public.fbx_now()`, then `clock_timestamp()`, in three statements; the middle one lies between the other two | `fbx_now` does not exist |
 | 1.2 | A moved lease clock expires a lease with no wait | `an_expired_lease_is_taken_once_the_lease_clock_passes_it`: writer `a` with `SHORT`, `advance_lease_clock(SHORT)`, writer `b` connects at epoch + 1, `a`'s append is fenced | No helper; without it the lease is live and `b` is refused `held` |
 | 1.3 | Replacing the clock reaches sessions that already used it | `a_moved_lease_clock_is_seen_by_a_session_that_read_it_before`: `a` renews, the clock moves past its lease, `a`'s next renew is fenced | As 1.2 |
 | 1.4 | A released lease is taken at once | `a_released_lease_is_taken_at_once_by_the_next_writer`: `a.release()`, then `b` connects at epoch + 1 with no wait | No `release` |
 | 1.5 | A released writer is fenced | `a_writer_that_released_its_lease_cannot_write`: after release, the old epoch's raw `fbx_append` and `fbx_renew` fail `FB002` | No `fbx_release` |
 | 1.6 | A release by a writer that lost its lease changes nothing | `a_release_after_a_takeover_is_fenced_and_leaves_the_new_lease`: clock moved, `b` takes over, `a.release()` is fenced, `b` still appends | No `release` |
 | 1.7 | An unexpired lease is refused at once | Existing `a_live_lease_cannot_be_taken` (`:186`) stays green | Not new |
-| 1.8 | The writer role cannot move the clock | `the_writer_role_cannot_replace_the_lease_clock`: `CREATE OR REPLACE FUNCTION public.fbx_now()` as the role fails with permission denied | The function does not exist, so the statement creates nothing and the test's "denied" check fails |
+| 1.8 | No role but the owner can move the clock | `no_role_but_the_owner_can_replace_the_lease_clock`: the writer role's `CREATE OR REPLACE FUNCTION public.fbx_now()` fails with SQLSTATE 42501; so does that of a new login role the admin gave `CREATE` on schema `public` ("must be owner of function fbx_now"). Afterwards `pg_proc` still holds `public.fbx_now()` with the admin as owner and the migration's body | No `fbx_now`: the second role's statement creates the function, so its "denied" check fails. The writer role alone would not prove this: it has no `CREATE` on `public` (`V1__journal.sql:182`), so it is refused with or without the migration |
 | 1.9 | A temporary function does not fool the lease | `a_temporary_fbx_now_does_not_fool_the_lease_check`: grant `TEMPORARY` as admin; the role creates `pg_temp.fbx_now()` returning a far time; the expired lease still fences | No `fbx_now`; the redefined functions do not exist |
 | 1.10 | A stopped writer keeps its lease | `a_stopped_writer_does_not_release_its_lease` (`crates/fbx-server/tests/writer.rs`): stop a writer with a failed commit (a `BEFORE INSERT` trigger that raises), `release` is `stopped`, a new start is `held` | No `Writer::release` |
 | 1.11 | A clean restart replays into the same engine with no wait | `a_released_writer_restarts_at_once_into_the_same_engine` (`writer.rs`), the release form of `a_restart_replays_the_journal_into_the_same_engine` (`:312`) | No `release`; the restart is refused `held` |
@@ -330,9 +343,9 @@ Tests in `crates/fbx-io/tests/db.rs` unless named.
 | 2.1 | `connect` runs on the production bounds | `a_journal_session_runs_under_the_production_bounds_by_default`: `bounds() == JournalBounds::PRODUCTION`, and `timeout_ms_for_test("transaction_timeout")` is `WRITER_TRANSACTION_BOUND`'s milliseconds | No `bounds()` or `timeout_ms_for_test` |
 | 2.2 | A set transaction bound is the session's own, before and after a confirmation append | `a_set_transaction_bound_is_the_sessions_own_and_survives_a_confirmation_append`: with `patient()`, `timeout_ms_for_test` gives it after connect and after `append_by` | Today `RESET` gives the role's 2 s, and `append_by` puts back the constant |
 | 2.3 | A set statement bound fires and is named | `a_statement_past_its_set_bound_fails_with_no_answer_naming_that_bound`: through the stalling proxy (`:968`), with `statement = TICK` and `transaction = TICK / 2`; the error is `unanswered` and names `TICK`'s milliseconds. The proxy never answers, so load can only make the error later | The message names 2,500 ms and the bound cannot be set |
-| 2.4 | Bounds out of range are refused before connecting | `journal_bounds_out_of_range_are_refused_before_connecting`: zero, above `MAX_LEASE`, and `transaction == statement` each give `IoError::invalid`, and the lease row is untouched | No check |
-| 2.5 | A takeover ages blockers by its own transaction bound | `a_takeover_ends_a_blocking_session_older_than_its_own_transaction_bound`: a session holds the lease row; a contender with `transaction = TICK` ends it after `BLOCKER_GRACE` | The age is always 2 s |
-| 2.6 | A fired transaction bound stops the writer | `a_writer_whose_transaction_bound_fires_stops` (`crates/fbx-server/tests/writer.rs`): an admin session holds the lease row `FOR UPDATE`; the writer, with `transaction = TICK` and the other bounds from `patient()`, renews. The error is the database's session end (`is_fenced`), not `unanswered` and not a refusal, and `is_stopped()` is true. The statement bound cannot be the one that fires here: the server ends the session first. Its own proof is 2.3, where the proxy keeps the statement from the server | The bound cannot be set, so the test does not compile; with today's constant the wait would be 2 s of real time |
+| 2.4 | Bounds out of range are refused before connecting | `journal_bounds_out_of_range_are_refused_before_connecting`: zero, above `MAX_LEASE`, `transaction == statement` and `transaction > statement` each give `IoError::invalid`, and the lease row is untouched | No check |
+| 2.5 | A takeover ages blockers by its own transaction bound | `a_takeover_leaves_a_blocking_session_younger_than_its_own_transaction_bound`: a session in an open transaction holds an expired lease row. A contender connects with the transaction bound from `patient()` and an `acquire` bound of `BLOCKER_GRACE` plus two `ACQUIRE_POLL`. Its acquire fails on its bound, the blocker's session is still alive, and the lease row is unchanged | Today the age is always 2 s. The blocker is already `BLOCKER_GRACE` (5 s) old at the first check (`db.rs:160-166`), so today's code ends it and the contender takes the lease. The earlier form of this test (a short bound ends the blocker) was green on today's code for the same reason |
+| 2.6 | A fired transaction bound stops the writer | `a_writer_whose_transaction_bound_fires_stops` (`crates/fbx-server/tests/writer.rs`): an admin session holds the lease row `FOR UPDATE`; the writer connects with `transaction = TICK` and the other bounds from `patient()`, and `timeout_ms_for_test("transaction_timeout")` is `TICK`'s milliseconds. Then it renews. The error is the database's session end (`is_fenced`), not `unanswered` and not a refusal, and `is_stopped()` is true. The statement bound cannot be the one that fires here: the server ends the session first. Its own proof is 2.3, where the proxy keeps the statement from the server | The bound cannot be set, so the test does not compile. A build that leaves the session on the role's default (`db.rs:91`) fails the milliseconds check with 2,000; the stop alone would not prove the setting, because the role's 2 s default ends the same wait |
 
 ### Open questions
 
@@ -358,17 +371,17 @@ cannot hold or move. Issue #147 traced a `503 resuming` flake to that random ord
    | `SystemClock` | `tokio::time::sleep_until(Instant::from_std(started + at))`, the runtime timer at the clock's own time (`started`, `clock.rs:173`). The sum is `started.checked_add(at)`; on `None` (past `Instant`'s range) the future is `std::future::pending()`, so it never wakes and never panics |
    | `ManualClock` | Ready at once if `monotonic() >= at`; otherwise it waits until `advance` (`clock.rs:117`) moves the clock to `at` or past it. It gains a `tokio::sync::Notify` (`Notify::const_new()`, so `new` stays `const`); `advance` calls `notify_waiters()` after it moves the time. `wake_at` registers its `notified()` future (`Notified::enable`) before it reads the time, so an `advance` between the read and the wait is not lost. Any number of waiters may wait at once |
    | `Arc<T>` | Delegates (`clock.rs:75`) |
-   | Test clocks in `tests/service.rs` (`:1041`, `:1310`, `:1677`, `:2150`, `:2265`) and `tests/budget.rs:162`; with `Arc` (`clock.rs:75`), `ManualClock` (`:141`) and `SystemClock` (`:305`) these are all nine `impl Clock` | Delegate to the clock they wrap |
+   | Test clocks in `tests/service.rs` (`:1041`, `:1310`, `:1677`, `:2150`, `:2265`) and `tests/budget.rs:162`; with `Arc` (`clock.rs:75`), `ManualClock` (`:141`) and `SystemClock` (`:305`) these are all nine `impl Clock` | Each one that wraps a clock delegates to it. `RealClock` (`:1677`) wraps none and owns its start, so it does as `SystemClock` |
 
 2. **One turn of the loop**, in this order:
 
    | Step | Does |
    | --- | --- |
-   | 1. Stop | If section 1's stop signal is set: answer every pending answer and drain the queue, each `Fail::Stopped`; release if the writer is running, and not if it has stopped; send the end result; end (section 1, item 4) |
-   | 2. Wake | If `clock.monotonic() >= next_wake` and the writer has not stopped: `service.step()`, as today's tick branch (`:2437-2442`). Then `next_wake = clock.monotonic() + TICK`, read after the step ends. A stopped writer skips this step and leaves `next_wake` as it is |
+   | 1. Stop | If section 1's stop signal is set: close the command channel; answer every pending answer and drain the queue, each `Fail::Stopped`; set the gate to `Stopped`; release if the loop is running, and not if it has stopped (section 1, item 4's table); send the end result; end |
+   | 2. Wake | "The loop has stopped" means today's one flag: a step failed (`:2437-2442`) or the writer's latch is set (`:2445`). It is not the latch alone, which section 4 lets a refusal clear. If `clock.monotonic() >= next_wake` and the loop has not stopped: `service.step()`, as today's tick branch (`:2437-2442`). If the stop signal is set when the step returns, the turn goes to step 1 and takes no request. Then `next_wake = clock.monotonic() + TICK`, read after the step ends. A stopped loop skips this step and leaves `next_wake` as it is |
    | 3. Requests | Take at most `REQUESTS_PER_TURN` queued command (`try_recv`) and handle it as today's command branch (`:2377-2435`), even if the wake is due again. A closed channel (`Disconnected` here, `None` in the wait) ends the loop with no release, as today (`:2378`) |
    | 4. Bookkeeping | Unchanged (`:2444-2464`) |
-   | 5. Wait | Only if steps 2 and 3 did nothing: `tokio::select! { biased; stop, clock.wake_at(next_wake), rx.recv() }`. The wake branch is polled only while the writer has not stopped, as today's `if !stopped` (`:2437`); else a stopped loop would find a due wake at every turn and never wait. A stop or a wake is handled by the next turn's step 1 or 2. A command the wait received is handled at once, as step 3, and is that turn's one request: the biased wait polled the stop and the wake first and found neither ready. No received command is ever dropped or put back |
+   | 5. Wait | Only if steps 2 and 3 did nothing: `tokio::select! { biased; stop, clock.wake_at(next_wake), rx.recv() }`. The wake branch is on only while the loop has not stopped, as today's `if !stopped` (`:2437`); else a stopped loop would find a due wake at every turn and never wait. A branch that is off still has its future built, but never polled (tokio 1.54.1 `src/macros/select.rs:29-31`, `:40-41`), so `wake_at` may be called and its future dropped. A stop or a wake is handled by the next turn's step 1 or 2. A command the wait received is handled at once, as step 3, and is that turn's one request: the biased wait polled the stop and the wake first and found neither ready. No received command is ever dropped or put back |
 
    `next_wake` starts at the clock's `monotonic()` when the loop starts, so the first turn steps
    at once, as tokio's first tick does today.
@@ -437,13 +450,14 @@ lets the loop go. This is issue #147's stall, turned into an event the test cont
 | # | Rule | Test | Fails without the code because |
 | --- | --- | --- | --- |
 | 3.1 | After a stall, the missed times are journaled before any queued request, and no queued request is answered `resuming` | `missed_times_are_journaled_before_any_queued_request_after_a_stall`: `request_queue = 8`. Twenty rounds, each: hold the loop, fill the queue to 8 orders (`queued_for_test`), advance the `ManualClock` past two scheduled times T1 and T2, let go, wait for the 8 answers. In every round all 8 orders are accepted, none is answered `503 resuming`, and the records for T1 and T2 come before every queued order's record | Today the order is random and the tick is the runtime's. An order taken first finds two times passed and is refused `503 resuming` (`Progress::Behind`, `service.rs:1784-1787`, `:1163`), which is issue #147. A round passes only if the tick wins, at most half the time, so all 20 pass by chance at most once in 2^20 runs. The round needs two passed times: with one, an order seals the passed time itself (`service.rs:1147`, `:1774-1781`) and the test would be green on today's code. The new loop passes every round by its order, not by chance |
-| 3.2 | A wake due at every turn still lets one request through each turn | `a_wake_due_at_every_turn_still_takes_one_queued_request_each_turn`: a test clock wrapping `ManualClock` whose `wake_at` is always ready and counts its calls. With 8 requests queued, every one is journaled, and the turns counted until the 8th is journaled are at most 8 more than before the release | No `wake_at`; the cap's rule is new |
+| 3.2 | A wake due at every turn still lets one request through each turn | `a_wake_due_at_every_turn_still_takes_one_queued_request_each_turn`: a test clock wrapping `ManualClock` whose `wake_at` is always ready and counts its calls. With 8 requests queued, every one is journaled, and the turns counted until the 8th is journaled are exactly 8 more than before the release: fewer means a turn took more than one request, and more means a turn took none | No `wake_at`; the cap's rule is new |
 | 3.3 | The loop steps only when the clock reaches its wake | `the_loop_steps_once_per_clock_wake`: a counting clock that wraps a `ManualClock` and counts the `wake_at` calls the loop makes after each step. Advance it by `TICK` 50 times, each time waiting until the count rises; with one write between advances, the count ends at exactly 50 more than it began | No `wake_at`, so it does not compile. With `wake_at` alone and today's loop, the runtime's timer adds a step every 50 ms of real time |
 | 3.4 | A stop is taken before queued requests and releases the lease | `a_stop_signal_with_a_full_queue_ends_the_loop_before_any_queued_request`: hold, fill to 8, call `App::shutdown()`, let go. No queued request's record is in the journal, every queued call answers `stopped`, and a new `JournalDb::connect` succeeds at once | No stop signal or release (section 1) |
 | 3.5 | A `ManualClock` wakes a waiter at its time and not before | `a_manual_clock_wakes_a_waiter_at_its_time_and_not_before` (`crates/fbx-api/tests/service.rs`): poll `wake_at(t)` once with a no-op waker after `advance` to just before `t` (pending), and again after `advance` to `t` (ready) | No `wake_at` |
 | 3.6 | Every existing `http.rs`, `service.rs` and `binary.rs` test stays green | The suites as they are; tests that drive the loop with a ticker task (for example `tests/http.rs:1021-1027`) still advance the clock | Not new |
 | 3.7 | A request queue of zero is refused at start | `a_request_queue_of_zero_is_refused_at_start`: `App::start` with `request_queue = 0` returns an error that names the setting | No `request_queue` |
-| 3.8 | A stopped writer's loop waits | `a_stopped_writers_loop_does_not_ask_the_clock_to_wake_it`: stop the writer with a failed commit; the counting clock of 3.3 then sees no further `wake_at` call while three later requests are each answered `stopped` | No `wake_at`. A loop that kept the wake branch for a stopped writer would call it at every turn |
+| 3.8 | A stopped loop waits, and stays alive | `a_stopped_loop_never_polls_the_clocks_wake_and_stays_alive`: stop the writer with a failed commit. A counting clock wraps each future `wake_at` returns and counts its polls. Three later requests are each answered `stopped`; the poll count does not rise; and `App::loop_ended_for_test()` (new, test-util: true once the end result's sender has sent or is gone) is false | No `wake_at`. A loop that kept the wake branch on would poll it at every turn. A loop that ended when the writer stopped would also answer `stopped` and poll nothing, so the test checks it is alive |
+| 3.9 | A stop that arrives during a scheduled step takes no queued request | `a_stop_during_a_scheduled_step_takes_no_queued_request`: an admin session holds the lease row `FOR UPDATE`, so the step's append waits (bounds from `patient()`). Queue one order, call `shutdown`, then let the admin go. The order is answered `stopped`; the journal holds the step's record and no record of the order; `shutdown` returns `Ok` | No `shutdown`. A loop that reads the stop signal only at the top of a turn journals the order |
 
 ### Open questions
 
@@ -530,7 +544,7 @@ change, except where a `next` copy is used.
 | --- | --- | --- | --- | --- |
 | `address` | Account, `check_address` | `ledgers.bind` (`book.rs:522-524`) | None; `bind` returns nothing | `book.rs:500-526` |
 | `house_address` | Mainnet, `check_house_address`, unknown asset | `add_house_address` (`:555-557`) | None | `book.rs:529-559` |
-| `credit_with` (`credit`, `credit_from`, a pilot deposit) | `classify`, `claimed_deposit`, `credit_policy` | `engine.credit_*` for a credit (`:643-647`); else `ledgers.dispose` (`:655`) | **Yes**: `dispose` refuses "an amount of our asset past 2^126" (`ledgers.rs:4133-4135`) after the engine credit. Unreachable: `units` (`ledgers.rs:29-33`) keeps amounts at or under 2^126, and `credit_with` stops on `None` first (`book.rs:640-642`) | `book.rs:601-672` |
+| `credit_with` (`credit`, `credit_from`, a pilot deposit) | `classify`, `claimed_deposit`, `credit_policy` | `engine.credit_*` for a credit (`:643-647`); else `ledgers.dispose` (`:655`) | **Yes**: `dispose` refuses "an amount of our asset past 2^126" (`ledgers.rs:4133-4135`) after the engine credit. Unreachable: a journaled amount above 2^126 does not decode (`crates/fbx-journal/src/custody.rs:642-644`, `:697-701`), `units` (`ledgers.rs:29-33`) passes only an amount that fits, and `credit_with` stops on `None` first (`book.rs:640-642`) | `book.rs:601-672` |
 | `key_event` | All, on `next` | `self.ledgers = Some(next)` (`:693`), its last statement | None | `book.rs:674-696` |
 | `adjust_house`, `change_limits` (now guarded) | All, on `next` | The swap (`:714`, `:734`), the last fallible statement | None | `book.rs:699-741` |
 | `cursor` | `cursor_check` | `cursor_moved` (`:763`) | None; it returns nothing | `book.rs:743-766` |
@@ -631,7 +645,7 @@ Tests in `crates/fbx-server/tests/writer.rs`, beside the mainnet fixtures (`main
 | 4.2 | An order by an account not enrolled is refused and the writer runs | `an_order_by_an_account_not_enrolled_on_a_mainnet_journal_is_refused_and_the_writer_runs` | As 4.1 |
 | 4.3 | An order while a rail is closing is refused and the writer runs | `an_order_while_a_mainnet_rail_is_closing_is_refused_and_the_writer_runs` | As 4.1 |
 | 4.4 | A failed commit still stops the writer | `a_failed_commit_after_a_refused_request_still_stops_the_writer`: after 4.1's refusal, the admin adds a `BEFORE INSERT` trigger on `public.journal` that raises. The next write returns the database's error, not `stopped`, and then `is_stopped()` is true | Today the refusal already stopped the writer, so the write returns `stopped`, not the database's error |
-| 4.5 | A refusal raised after a change stops the writer | `a_refusal_after_a_completion_changed_the_ledgers_is_not_a_refusal` (`crates/fbx-server/src/ledgers.rs` tests, with `insert_withdrawal`, `:5094`): a `Book` holding a withdrawal on a rail of no known network; `Book::complete` fails, and `is_refused()` is false. One test per "Yes" method: `complete`, `pay_twice`, `reopen`, `unpay`, `fail`, `unfail`, `pilot_inventory` (a resolution) | `fee_coin`'s refusal comes back as a refusal, which `custody_call` clears |
+| 4.5 | A refusal raised after a change stops the writer | `a_refusal_after_a_completion_changed_the_ledgers_is_not_a_refusal` (`crates/fbx-server/src/ledgers.rs` tests, with `insert_withdrawal`, `:5094`): a `Book` holding a withdrawal on a rail of no known network; `Book::complete` fails, and `is_refused()` is false. One test per reachable "Yes" method (`credit_with` is a "Yes" row with no reachable case, so it has none): `complete`, `pay_twice`, `reopen`, `unpay`, `fail`, `unfail`, `pilot_inventory` (a resolution) | `fee_coin`'s refusal comes back as a refusal, which `custody_call` clears |
 | 4.6 | A refusal before any change in a custody call still clears | Existing tests of refused custody calls, for example `a_withdrawal_request_that_would_take_the_gross_flow_past_2_125_is_refused` (`ledgers.rs:7741`) and the writer's refused-withdrawal tests, stay green | Not new |
 | 4.7 | A stale stamp still leaves the writer running | Existing confirmation tests stay green; the `:700-701` path is unreachable and has no test | Not new |
 
