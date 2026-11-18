@@ -163,21 +163,14 @@ impl Walk {
         unit(db).await?;
         let segment = defined(db, key.first()).await?;
         unit(db).await?;
-        match store.get(key).await? {
-            Some(bytes) if bytes == segment.bytes() => {
-                if !self.gap {
-                    self.acknowledged = Some(end(&segment));
-                }
-                Ok(())
+        if store.get_checked(&segment).await?.is_some() {
+            if !self.gap {
+                self.acknowledged = Some(end(&segment));
             }
-            Some(_) => Err(IoError::integrity_breach(format!(
-                "the object at {key} is not its defined segment"
-            ))),
-            None => {
-                self.gap = true;
-                Ok(())
-            }
+        } else {
+            self.gap = true;
         }
+        Ok(())
     }
 }
 

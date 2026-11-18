@@ -1,0 +1,2 @@
+- import_playbook: pilot.yml
+- import_playbook: verifier.yml

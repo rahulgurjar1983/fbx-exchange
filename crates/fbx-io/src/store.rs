@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 
 use aws_sdk_s3::Client;
 use aws_sdk_s3::primitives::ByteStream;
-use aws_sdk_s3::types::ChecksumAlgorithm;
-use fbx_journal::{Generation, Position, Segment, SegmentKey};
+use aws_sdk_s3::types::{ChecksumAlgorithm, ObjectLockMode};
+use fbx_journal::{Generation, Position, Segment, SegmentKey, UtcMicros};
 
 use fbx_budget::Op;
 
@@ -26,9 +26,10 @@ pub enum Put {
 #[derive(Debug, Clone)]
 pub struct SegmentStore {
     client: Client,
-    bucket: String,
+    bucket: std::sync::Arc<str>,
     body_limit: Option<std::time::Duration>,
     trace: Option<Trace>,
+    clock: fn() -> UtcMicros,
 }
 
 impl SegmentStore {
@@ -37,10 +38,18 @@ impl SegmentStore {
     pub fn new(client: Client, bucket: &str) -> Self {
         Self {
             client,
-            bucket: bucket.to_owned(),
+            bucket: bucket.into(),
             body_limit: None,
             trace: None,
+            clock: system_now,
         }
+    }
+
+    /// The same store, reading the time of each put from `clock` instead of the system clock.
+    #[must_use]
+    pub const fn with_clock(mut self, clock: fn() -> UtcMicros) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// The bucket segments are written to and read from.
@@ -72,28 +81,37 @@ impl SegmentStore {
         self
     }
 
-    /// Creates the segment's object, or confirms an identical one is already there.
+    /// Creates the segment with compliance retention until `RECORD_RETENTION` after the later of
+    /// its last record and now, or confirms identical bytes retained at least until
+    /// `RECORD_RETENTION` after its last record.
     ///
     /// # Errors
     ///
-    /// Fails with [`IoError::is_integrity_breach`] if the key holds other bytes, and on any
+    /// Fails with [`IoError::is_integrity_breach`] if the key holds other bytes or insufficient retention, and on any
     /// storage error.
     pub async fn put(&self, segment: &Segment) -> Result<Put, IoError> {
         self.log(Op::BucketPut);
-        self.put_once(&segment.key().to_string(), segment.bytes())
-            .await
+        let records = Segment::parse(&segment.key(), segment.bytes())?;
+        let last = records.last().ok_or(IoError::invalid("empty segment"))?;
+        Box::pin(self.put_once(&segment.key().to_string(), segment.bytes(), last.time)).await
     }
 
-    /// Creates a snapshot's object at the key its position gives (spec 1 Records 6), or
-    /// confirms identical bytes are already there.
+    /// Creates a snapshot at the key its position gives (spec 1 Records 6), or confirms its
+    /// bytes and compliance retention, with the retention rule of [`SegmentStore::put`]. `last`
+    /// is the time of its last covered record.
     ///
     /// # Errors
     ///
-    /// Fails with [`IoError::is_integrity_breach`] if the key holds other bytes, and on any
+    /// Fails with [`IoError::is_integrity_breach`] if the key holds other bytes or insufficient retention, and on any
     /// storage error.
-    pub async fn put_snapshot(&self, position: Position, bytes: &[u8]) -> Result<Put, IoError> {
+    pub async fn put_snapshot(
+        &self,
+        position: Position,
+        bytes: &[u8],
+        last: UtcMicros,
+    ) -> Result<Put, IoError> {
         self.log(Op::BucketPut);
-        self.put_once(&snapshot_key(position), bytes).await
+        Box::pin(self.put_once(&snapshot_key(position), bytes, last)).await
     }
 
     /// The snapshot at a position, or `None` if there is none.
@@ -116,7 +134,7 @@ impl SegmentStore {
         let mut pages = self
             .client
             .list_objects_v2()
-            .bucket(&self.bucket)
+            .bucket(self.bucket.as_ref())
             .prefix(SNAPSHOTS)
             .into_paginator()
             .send();
@@ -131,22 +149,36 @@ impl SegmentStore {
         Ok(out)
     }
 
-    async fn put_once(&self, key: &str, bytes: &[u8]) -> Result<Put, IoError> {
+    async fn put_once(&self, key: &str, bytes: &[u8], last: UtcMicros) -> Result<Put, IoError> {
+        let seconds = retention_deadline(last)?;
+        let requested = retention_deadline(last.max((self.clock)()))?;
+        let deadline = aws_sdk_s3::primitives::DateTime::from_secs(requested);
         let sent = self
             .client
             .put_object()
-            .bucket(&self.bucket)
+            .bucket(self.bucket.as_ref())
             .key(key)
             .if_none_match("*")
             .checksum_algorithm(ChecksumAlgorithm::Sha256)
+            .object_lock_mode(ObjectLockMode::Compliance)
+            .object_lock_retain_until_date(deadline)
             .body(ByteStream::from(bytes.to_vec()))
             .send()
             .await;
         match sent {
             Ok(_) => Ok(Put::Created),
             Err(e) if e.raw_response().map(|r| r.status().as_u16()) == Some(412) => {
-                match self.get_key(key).await? {
-                    Some(held) if held == bytes => Ok(Put::AlreadyThere),
+                match Box::pin(self.get_with_retention(key)).await? {
+                    Some((held, mode, until)) if held == bytes => {
+                        if mode != Some(ObjectLockMode::Compliance)
+                            || until.is_none_or(|date| date.secs() < seconds)
+                        {
+                            return Err(IoError::integrity_breach(format!(
+                                "inadequate retention at key {key}"
+                            )));
+                        }
+                        Ok(Put::AlreadyThere)
+                    }
                     Some(_) => Err(IoError::integrity_breach(format!(
                         "another object is at key {key}"
                     ))),
@@ -154,6 +186,30 @@ impl SegmentStore {
                 }
             }
             Err(e) => Err(IoError::storage(e)),
+        }
+    }
+
+    pub(crate) async fn get_checked(&self, segment: &Segment) -> Result<Option<()>, IoError> {
+        self.log(Op::BucketGet);
+        let key = segment.key().to_string();
+        let records = Segment::parse(&segment.key(), segment.bytes())?;
+        let last = records.last().ok_or(IoError::invalid("empty segment"))?;
+        let seconds = retention_deadline(last.time)?;
+        match Box::pin(self.get_with_retention(&key)).await? {
+            Some((bytes, mode, until)) if bytes == segment.bytes() => {
+                if mode != Some(ObjectLockMode::Compliance)
+                    || until.is_none_or(|date| date.secs() < seconds)
+                {
+                    return Err(IoError::integrity_breach(format!(
+                        "inadequate retention at key {key}"
+                    )));
+                }
+                Ok(Some(()))
+            }
+            Some(_) => Err(IoError::integrity_breach(format!(
+                "the object at {key} is not its defined segment"
+            ))),
+            None => Ok(None),
         }
     }
 
@@ -168,15 +224,33 @@ impl SegmentStore {
     }
 
     async fn get_key(&self, key: &str) -> Result<Option<Vec<u8>>, IoError> {
+        Ok(Box::pin(self.get_with_retention(key))
+            .await?
+            .map(|(bytes, _, _)| bytes))
+    }
+
+    async fn get_with_retention(
+        &self,
+        key: &str,
+    ) -> Result<
+        Option<(
+            Vec<u8>,
+            Option<ObjectLockMode>,
+            Option<aws_sdk_s3::primitives::DateTime>,
+        )>,
+        IoError,
+    > {
         let got = self
             .client
             .get_object()
-            .bucket(&self.bucket)
+            .bucket(self.bucket.as_ref())
             .key(key)
             .send()
             .await;
         match got {
             Ok(object) => {
+                let mode = object.object_lock_mode().cloned();
+                let until = object.object_lock_retain_until_date().copied();
                 let body = object.body.collect();
                 let collected = match self.body_limit {
                     Some(limit) => tokio::time::timeout(limit, body).await.map_err(|_e| {
@@ -187,9 +261,11 @@ impl SegmentStore {
                     })?,
                     None => body.await,
                 };
-                Ok(Some(
+                Ok(Some((
                     collected.map_err(IoError::storage)?.into_bytes().to_vec(),
-                ))
+                    mode,
+                    until,
+                )))
             }
             Err(e) if e.raw_response().map(|r| r.status().as_u16()) == Some(404) => Ok(None),
             Err(e) => Err(IoError::storage(e)),
@@ -207,7 +283,7 @@ impl SegmentStore {
         let mut pages = self
             .client
             .list_objects_v2()
-            .bucket(&self.bucket)
+            .bucket(self.bucket.as_ref())
             .into_paginator()
             .send();
         while let Some(page) = pages.next().await {
@@ -222,6 +298,30 @@ impl SegmentStore {
         }
         Ok(out)
     }
+}
+
+fn system_now() -> UtcMicros {
+    let micros = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_micros()).unwrap_or(u64::MAX)
+        });
+    UtcMicros::new(micros)
+}
+
+fn retention_deadline(last: UtcMicros) -> Result<i64, IoError> {
+    let micros = last
+        .get()
+        .checked_add(
+            u64::try_from(fbx_budget::RECORD_RETENTION.as_micros()).map_err(IoError::storage)?,
+        )
+        .ok_or(IoError::invalid("retention deadline overflow"))?;
+    let seconds = micros
+        .checked_add(999_999)
+        .ok_or(IoError::invalid("retention deadline overflow"))?
+        / 1_000_000;
+    let seconds = i64::try_from(seconds).map_err(IoError::storage)?;
+    Ok(seconds)
 }
 
 const SNAPSHOTS: &str = "snapshots/";

@@ -912,7 +912,7 @@ async fn an_internal_role_configured_in_part_is_refused_at_start() {
 }
 
 #[tokio::test]
-async fn the_environment_must_be_named_and_production_has_no_faucet() {
+async fn the_environment_must_be_named_and_certification_and_local_have_the_faucet() {
     for (removed, value) in [(true, ""), (false, "staging")] {
         let mut x = if removed {
             exchange_without(SYNCED, &[], &["FBX_ENVIRONMENT"]).await
@@ -928,13 +928,61 @@ async fn the_environment_must_be_named_and_production_has_no_faucet() {
     let mut local = exchange_with(SYNCED, &[("FBX_ENVIRONMENT", "local")]).await;
     local.serving().await;
     assert_eq!(local.post_faucet().await, Some(401), "local has the faucet");
-    let mut production = exchange_with(SYNCED, &[("FBX_ENVIRONMENT", "production")]).await;
-    production.serving().await;
-    assert_eq!(
-        production.post_faucet().await,
-        Some(404),
-        "no faucet in production"
-    );
+}
+
+const PILOT: [(&str, &str); 6] = [
+    ("FBX_ENVIRONMENT", "production"),
+    ("FBX_BACKUP_BUCKET", "fbx-pilot-backup"),
+    ("FBX_PRIMARY_REGION", "us-east-1"),
+    ("FBX_BACKUP_REGION", "us-west-2"),
+    ("FBX_PRIMARY_ACCOUNT_ID", "123456789012"),
+    ("FBX_BACKUP_ACCOUNT_ID", "123456789012"),
+];
+
+#[tokio::test]
+async fn production_stops_naming_each_missing_pilot_setting() {
+    for (missing, _) in PILOT.iter().skip(1) {
+        let mut x = exchange_without(SYNCED, &PILOT, &[missing]).await;
+        let stderr = x.exit().await;
+        assert!(
+            stderr.contains(&format!("{missing} must be set")),
+            "production without {missing}: {stderr}"
+        );
+    }
+}
+
+type Case<'a> = (&'a str, Vec<(&'a str, &'a str)>, &'a [&'a str]);
+
+#[tokio::test]
+async fn production_refuses_minio_and_any_custom_s3_endpoint() {
+    let endpoint = env("FBX_TEST_S3_ENDPOINT");
+    let cases: [Case<'_>; 4] = [
+        ("path style and AWS_ENDPOINT_URL", vec![], &[]),
+        ("path style alone", vec![], &["AWS_ENDPOINT_URL"]),
+        (
+            "AWS_ENDPOINT_URL alone",
+            vec![("FBX_S3_PATH_STYLE", "0")],
+            &[],
+        ),
+        (
+            "AWS_ENDPOINT_URL_S3 alone",
+            vec![
+                ("FBX_S3_PATH_STYLE", "0"),
+                ("AWS_ENDPOINT_URL_S3", endpoint.as_str()),
+            ],
+            &["AWS_ENDPOINT_URL"],
+        ),
+    ];
+    for (case, extra, removed) in cases {
+        let mut overrides = PILOT.to_vec();
+        overrides.extend(extra);
+        let mut x = exchange_without(SYNCED, &overrides, removed).await;
+        let stderr = x.exit().await;
+        assert!(
+            stderr.contains("pilot requires distinct AWS buckets in distinct regions"),
+            "production on MinIO, {case}: {stderr}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -2657,12 +2705,32 @@ fn bucket_of(x: &Exchange) -> String {
         .expect("a bucket")
 }
 
+async fn launch_archived(x: &Exchange) -> String {
+    for _ in 0..300 {
+        let acknowledged = watermark(x.addr).await;
+        let (generation, seq) = acknowledged.split_once(':').expect("gen:seq");
+        if seq != "0" {
+            let launch = format!("{generation}/{:020}", 1);
+            s3().head_object()
+                .bucket(bucket_of(x))
+                .key(&launch)
+                .send()
+                .await
+                .unwrap_or_else(|e| {
+                    panic!("watermark {acknowledged}, no launch segment {launch}: {e}")
+                });
+            return acknowledged;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the archive did not acknowledge the launch segment within 30 s");
+}
+
 #[tokio::test]
 async fn check_records_walks_the_archive_to_every_acknowledged_position() {
     let mut x = exchange(SYNCED).await;
     x.serving().await;
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    let acknowledged = watermark(x.addr).await;
+    let acknowledged = launch_archived(&x).await;
     let (code, out) = check_records(&x, &bucket_of(&x), std::slice::from_ref(&acknowledged)).await;
     assert_eq!(code, 0, "{out}");
     assert!(out.contains("stop: end"), "{out}");
@@ -2678,7 +2746,7 @@ async fn check_records_walks_the_archive_to_every_acknowledged_position() {
 async fn check_records_fails_when_a_position_is_not_in_the_archive() {
     let mut x = exchange(SYNCED).await;
     x.serving().await;
-    let acknowledged = watermark(x.addr).await;
+    let acknowledged = launch_archived(&x).await;
     let (generation, _) = acknowledged.split_once(':').expect("gen:seq");
     let beyond = format!("{generation}:{MAX_JSON_INT}");
     let (code, out) = check_records(&x, &bucket_of(&x), std::slice::from_ref(&beyond)).await;

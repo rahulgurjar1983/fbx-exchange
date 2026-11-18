@@ -310,7 +310,7 @@ async fn a_snapshot_puts_at_a_tenth_and_commits_at_a_third() {
     assert_checked(
         &w.trace.events(),
         &["snapshot"],
-        &[(U, Op::BucketPut), (C, Op::Statement)],
+        &[(U, Op::Statement), (U, Op::BucketPut), (C, Op::Statement)],
     );
 }
 

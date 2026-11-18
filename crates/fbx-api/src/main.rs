@@ -173,6 +173,7 @@ struct Settings {
     feed_ca: Option<Vec<u8>>,
     chronyc: String,
     path_style: bool,
+    pilot: Option<(String, String, String, String, String)>,
     kratos: Option<(Kratos, SessionConfig)>,
     registration_invites: Option<std::path::PathBuf>,
 }
@@ -490,6 +491,17 @@ impl Settings {
             feed_ca,
             chronyc: optional("FBX_CHRONYC", "chronyc")?,
             path_style: flag("FBX_S3_PATH_STYLE")?,
+            pilot: if production {
+                Some((
+                    required("FBX_BACKUP_BUCKET")?,
+                    required("FBX_PRIMARY_REGION")?,
+                    required("FBX_BACKUP_REGION")?,
+                    required("FBX_PRIMARY_ACCOUNT_ID")?,
+                    required("FBX_BACKUP_ACCOUNT_ID")?,
+                ))
+            } else {
+                None
+            },
             kratos: kratos()?,
             registration_invites: setting("FBX_REGISTRATION_INVITES")?
                 .map(std::path::PathBuf::from),
@@ -1080,6 +1092,51 @@ fn auth_proxy(
     }
 }
 
+async fn archive_store(s: &Settings) -> Result<SegmentStore, String> {
+    let s3 = if let Some((backup, primary_region, backup_region, primary_account, backup_account)) =
+        &s.pilot
+    {
+        pilot_identity(
+            &s.bucket,
+            backup,
+            primary_region,
+            backup_region,
+            s.path_style
+                || setting("AWS_ENDPOINT_URL")?.is_some()
+                || setting("AWS_ENDPOINT_URL_S3")?.is_some(),
+        )?;
+        let primary = pilot_s3_client(primary_region, s.lease).await?;
+        let replica = pilot_s3_client(backup_region, s.lease).await?;
+        check_pilot_bucket(&primary, &s.bucket, primary_region, primary_account).await?;
+        check_pilot_bucket(&replica, backup, backup_region, backup_account).await?;
+        check_pilot_replication(&primary, &s.bucket, backup, primary_account).await?;
+        primary
+    } else {
+        s3_client(s.path_style, s.lease).await
+    };
+    Ok(SegmentStore::new(s3, &s.bucket).with_body_limit(bucket_attempt(s.lease)))
+}
+
+fn pilot_identity(
+    primary: &str,
+    backup: &str,
+    primary_region: &str,
+    backup_region: &str,
+    custom_endpoint: bool,
+) -> Result<(), String> {
+    if primary.is_empty()
+        || backup.is_empty()
+        || primary == backup
+        || primary_region.is_empty()
+        || backup_region.is_empty()
+        || primary_region == backup_region
+        || custom_endpoint
+    {
+        return Err("pilot requires distinct AWS buckets in distinct regions".to_owned());
+    }
+    Ok(())
+}
+
 async fn run() -> Result<(), String> {
     let s = Settings::from_env()?;
     let backup = backup_source()?;
@@ -1119,8 +1176,7 @@ async fn run() -> Result<(), String> {
         follow_feed(coinbase, quotes, feed_clock).await;
         "the feed follower stopped".to_owned()
     });
-    let s3 = s3_client(s.path_style, s.lease).await;
-    let store = SegmentStore::new(s3, &s.bucket).with_body_limit(bucket_attempt(s.lease));
+    let store = archive_store(&s).await?;
     wait_for_trusted_clock(&clock).await;
     let mut addresses = vec![("FBX_LISTEN", s.listen, None)];
     for (role, tls) in s.listeners.roles.iter().zip(&s.listeners.tls) {
@@ -1236,6 +1292,173 @@ fn bucket_attempt(lease: Duration) -> Duration {
     fbx_budget::bucket_attempt(lease)
 }
 
+async fn pilot_s3_client(region: &str, lease: Duration) -> Result<aws_sdk_s3::Client, String> {
+    if region.is_empty()
+        || !region
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err("invalid AWS region".to_owned());
+    }
+    let sdk = aws_config::defaults(BehaviorVersion::latest()).load().await;
+    let attempt = bucket_attempt(lease);
+    Ok(aws_sdk_s3::Client::from_conf(
+        aws_sdk_s3::config::Builder::from(&sdk)
+            .region(aws_sdk_s3::config::Region::new(region.to_owned()))
+            .endpoint_url(format!("https://s3.{region}.amazonaws.com"))
+            .timeout_config(
+                aws_sdk_s3::config::timeout::TimeoutConfig::builder()
+                    .operation_attempt_timeout(attempt)
+                    .read_timeout(attempt)
+                    .operation_timeout(fbx_budget::bucket_call(lease))
+                    .build(),
+            )
+            .build(),
+    ))
+}
+
+async fn check_pilot_bucket(
+    client: &aws_sdk_s3::Client,
+    bucket: &str,
+    region: &str,
+    account: &str,
+) -> Result<(), String> {
+    if account.len() != 12 || !account.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("invalid AWS bucket account ID".to_owned());
+    }
+    client
+        .head_bucket()
+        .bucket(bucket)
+        .expected_bucket_owner(account)
+        .send()
+        .await
+        .map_err(|e| format!("bucket {bucket}: {e}"))?;
+    let location = client
+        .get_bucket_location()
+        .bucket(bucket)
+        .expected_bucket_owner(account)
+        .send()
+        .await
+        .map_err(|e| format!("bucket {bucket} location: {e}"))?;
+    let actual = location
+        .location_constraint()
+        .map_or("us-east-1", |v| v.as_str());
+    if actual != region {
+        return Err(format!("bucket {bucket} is in {actual}, expected {region}"));
+    }
+    let versioning = client
+        .get_bucket_versioning()
+        .bucket(bucket)
+        .expected_bucket_owner(account)
+        .send()
+        .await
+        .map_err(|e| format!("bucket {bucket} versioning: {e}"))?;
+    if !pilot_versioning_valid(versioning.status()) {
+        return Err(format!("bucket {bucket} versioning is not enabled"));
+    }
+    let lock = client
+        .get_object_lock_configuration()
+        .bucket(bucket)
+        .expected_bucket_owner(account)
+        .send()
+        .await
+        .map_err(|e| format!("bucket {bucket} lock: {e}"))?;
+    if !pilot_lock_valid(lock.object_lock_configuration()) {
+        return Err(format!("bucket {bucket} has inadequate default retention"));
+    }
+    Ok(())
+}
+
+fn pilot_versioning_valid(status: Option<&aws_sdk_s3::types::BucketVersioningStatus>) -> bool {
+    status == Some(&aws_sdk_s3::types::BucketVersioningStatus::Enabled)
+}
+
+fn pilot_lock_valid(config: Option<&aws_sdk_s3::types::ObjectLockConfiguration>) -> bool {
+    use aws_sdk_s3::types::{ObjectLockEnabled, ObjectLockRetentionMode};
+    let Some(config) = config else {
+        return false;
+    };
+    let Some(retention) = config.rule().and_then(|r| r.default_retention()) else {
+        return false;
+    };
+    let days = retention
+        .days()
+        .and_then(|d| u64::try_from(d).ok())
+        .and_then(|d| d.checked_mul(fbx_budget::RETENTION_DAY.as_secs()));
+    let years = retention
+        .years()
+        .is_some_and(|y| y >= fbx_budget::RECORD_RETENTION_YEARS);
+    config.object_lock_enabled() == Some(&ObjectLockEnabled::Enabled)
+        && (retention.days().is_some() != retention.years().is_some())
+        && retention.mode() == Some(&ObjectLockRetentionMode::Compliance)
+        && (days.is_some_and(|d| d >= fbx_budget::RECORD_RETENTION.as_secs()) || years)
+}
+
+async fn check_pilot_replication(
+    client: &aws_sdk_s3::Client,
+    bucket: &str,
+    backup: &str,
+    account: &str,
+) -> Result<(), String> {
+    let result = client
+        .get_bucket_replication()
+        .bucket(bucket)
+        .expected_bucket_owner(account)
+        .send()
+        .await
+        .map_err(|e| format!("bucket {bucket} replication: {e}"))?;
+    if !pilot_replication_valid(result.replication_configuration(), backup) {
+        return Err(format!(
+            "bucket {bucket} has no complete replication rule for {backup}"
+        ));
+    }
+    Ok(())
+}
+
+fn pilot_replication_valid(
+    config: Option<&aws_sdk_s3::types::ReplicationConfiguration>,
+    backup: &str,
+) -> bool {
+    use aws_sdk_s3::types::{MetricsStatus, ReplicationRuleStatus, ReplicationTimeStatus};
+    let arn = format!("arn:aws:s3:::{backup}");
+    config.is_some_and(|config| {
+        !config.role().is_empty()
+            && config
+                .rules()
+                .iter()
+                .filter(|rule| {
+                    rule.status() == &ReplicationRuleStatus::Enabled
+                        && rule
+                            .destination()
+                            .is_some_and(|destination| destination.bucket() == arn)
+                })
+                .count()
+                == 1
+            && config.rules().iter().any(|rule| {
+                let all = rule.filter().is_some_and(|f| {
+                    f.prefix() == Some("") && f.tag().is_none() && f.and().is_none()
+                });
+                rule.status() == &ReplicationRuleStatus::Enabled
+                    && all
+                    && rule.destination().is_some_and(|destination| {
+                        destination.bucket() == arn
+                            && destination.replication_time().is_some_and(|r| {
+                                r.status() == &ReplicationTimeStatus::Enabled
+                                    && r.time()
+                                        .and_then(aws_sdk_s3::types::ReplicationTimeValue::minutes)
+                                        == Some(fbx_budget::REPLICATION_TIME_MINUTES)
+                            })
+                            && destination.metrics().is_some_and(|m| {
+                                m.status() == &MetricsStatus::Enabled
+                                    && m.event_threshold()
+                                        .and_then(aws_sdk_s3::types::ReplicationTimeValue::minutes)
+                                        == Some(fbx_budget::REPLICATION_TIME_MINUTES)
+                            })
+                    })
+            })
+    })
+}
+
 async fn s3_client(path_style: bool, lease: Duration) -> aws_sdk_s3::Client {
     let attempt = bucket_attempt(lease);
     let call = fbx_budget::bucket_call(lease);
@@ -1257,6 +1480,139 @@ async fn s3_client(path_style: bool, lease: Duration) -> aws_sdk_s3::Client {
 #[cfg(test)]
 mod tests {
     use super::{CHRONY_EVERY, READING_MAX_AGE, connect, lease_ms, take_fetch};
+
+    #[test]
+    fn pilot_refuses_missing_or_suspended_versioning() {
+        use aws_sdk_s3::types::BucketVersioningStatus;
+        assert!(super::pilot_versioning_valid(Some(
+            &BucketVersioningStatus::Enabled
+        )));
+        assert!(!super::pilot_versioning_valid(None));
+        assert!(!super::pilot_versioning_valid(Some(
+            &BucketVersioningStatus::Suspended
+        )));
+    }
+
+    #[test]
+    fn pilot_refuses_disabled_lock_or_weak_default_retention() {
+        use aws_sdk_s3::types::{
+            DefaultRetention, ObjectLockConfiguration, ObjectLockEnabled, ObjectLockRetentionMode,
+            ObjectLockRule,
+        };
+        let make = |enabled, mode, days| {
+            ObjectLockConfiguration::builder()
+                .set_object_lock_enabled(enabled)
+                .rule(
+                    ObjectLockRule::builder()
+                        .default_retention(
+                            DefaultRetention::builder().mode(mode).days(days).build(),
+                        )
+                        .build(),
+                )
+                .build()
+        };
+        let good = make(
+            Some(ObjectLockEnabled::Enabled),
+            ObjectLockRetentionMode::Compliance,
+            super::PRODUCTION_RETENTION_DAYS,
+        );
+        assert!(super::pilot_lock_valid(Some(&good)));
+        assert!(!super::pilot_lock_valid(None));
+        assert!(!super::pilot_lock_valid(Some(&make(
+            None,
+            ObjectLockRetentionMode::Compliance,
+            super::PRODUCTION_RETENTION_DAYS
+        ))));
+        assert!(!super::pilot_lock_valid(Some(&make(
+            Some(ObjectLockEnabled::Enabled),
+            ObjectLockRetentionMode::Governance,
+            super::PRODUCTION_RETENTION_DAYS
+        ))));
+        assert!(!super::pilot_lock_valid(Some(&make(
+            Some(ObjectLockEnabled::Enabled),
+            ObjectLockRetentionMode::Compliance,
+            1
+        ))));
+    }
+
+    #[test]
+    fn pilot_refuses_missing_disabled_partial_or_wrong_replication() {
+        use aws_sdk_s3::types::{
+            Destination, Metrics, MetricsStatus, ReplicationConfiguration, ReplicationRule,
+            ReplicationRuleFilter, ReplicationRuleStatus, ReplicationTime, ReplicationTimeStatus,
+            ReplicationTimeValue,
+        };
+        let make = |status, prefix: &str, destination: &str, rtc: bool| {
+            let time = ReplicationTimeValue::builder()
+                .minutes(fbx_budget::REPLICATION_TIME_MINUTES)
+                .build();
+            let mut dest = Destination::builder().bucket(format!("arn:aws:s3:::{destination}"));
+            if rtc {
+                dest = dest
+                    .replication_time(
+                        ReplicationTime::builder()
+                            .status(ReplicationTimeStatus::Enabled)
+                            .time(time.clone())
+                            .build()
+                            .expect("RTC"),
+                    )
+                    .metrics(
+                        Metrics::builder()
+                            .status(MetricsStatus::Enabled)
+                            .event_threshold(time)
+                            .build()
+                            .expect("metrics"),
+                    );
+            }
+            let rule = ReplicationRule::builder()
+                .status(status)
+                .filter(ReplicationRuleFilter::builder().prefix(prefix).build())
+                .destination(dest.build().expect("destination"))
+                .build()
+                .expect("rule");
+            ReplicationConfiguration::builder()
+                .role("arn:aws:iam::123456789012:role/replication")
+                .rules(rule)
+                .build()
+                .expect("configuration")
+        };
+        let good = make(ReplicationRuleStatus::Enabled, "", "backup", true);
+        assert!(super::pilot_replication_valid(Some(&good), "backup"));
+        assert!(!super::pilot_replication_valid(None, "backup"));
+        assert!(!super::pilot_replication_valid(
+            Some(&make(ReplicationRuleStatus::Disabled, "", "backup", true)),
+            "backup"
+        ));
+        assert!(!super::pilot_replication_valid(
+            Some(&make(
+                ReplicationRuleStatus::Enabled,
+                "some/",
+                "backup",
+                true
+            )),
+            "backup"
+        ));
+        assert!(!super::pilot_replication_valid(
+            Some(&make(ReplicationRuleStatus::Enabled, "", "other", true)),
+            "backup"
+        ));
+        assert!(!super::pilot_replication_valid(
+            Some(&make(ReplicationRuleStatus::Enabled, "", "backup", false)),
+            "backup"
+        ));
+    }
+
+    #[test]
+    fn pilot_refuses_same_buckets_regions_or_custom_endpoints() {
+        super::pilot_identity("primary", "backup", "us-east-1", "us-west-2", false)
+            .expect("distinct AWS buckets");
+        super::pilot_identity("primary", "primary", "us-east-1", "us-west-2", false)
+            .expect_err("same bucket");
+        super::pilot_identity("primary", "backup", "us-east-1", "us-east-1", false)
+            .expect_err("same region");
+        super::pilot_identity("primary", "backup", "us-east-1", "us-west-2", true)
+            .expect_err("custom endpoint");
+    }
 
     #[tokio::test]
     async fn a_session_opened_as_the_writer_role_lives_through_a_statement_past_its_role_bound() {

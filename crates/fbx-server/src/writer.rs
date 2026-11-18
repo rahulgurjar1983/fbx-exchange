@@ -879,7 +879,17 @@ impl Writer {
             },
         )?;
         self.check_at(Threshold::Unit).await?;
-        if let Err(e) = self.store.put_snapshot(head.position, &bytes).await {
+        let last = self
+            .db
+            .record_at(head.position.seq())
+            .await?
+            .ok_or_else(|| WriterError::unexpected("snapshot head is missing"))?;
+        self.check_at(Threshold::Unit).await?;
+        if let Err(e) = self
+            .store
+            .put_snapshot(head.position, &bytes, last.time)
+            .await
+        {
             if e.is_integrity_breach() {
                 self.stopped = true;
             }

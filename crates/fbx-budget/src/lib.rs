@@ -163,6 +163,23 @@ pub const LEASE_ACQUIRE_BOUND: Duration = ms(8_000);
 /// The server-side statement, lock and transaction bound on the API's database sessions.
 pub const SESSION_BOUND: Duration = ms(5_000);
 
+/// How often the verifier runs a pass over the backup (spec 1n section 2).
+pub const VERIFIER_EVERY: Duration = ms(10_000);
+/// How often the verifier lists every version in both buckets (spec 1n section 2).
+pub const AUDIT_EVERY: Duration = ms(3_600_000);
+/// A primary object older than this missing from or differing in backup is a finding
+/// (spec 1n section 2).
+pub const BACKUP_STALE_AFTER: Duration = ms(900_000);
+/// The pilot's default retention after a segment's last record, seven years of 365 days
+/// (spec 1n section 1).
+pub const RECORD_RETENTION: Duration = ms(220_752_000_000);
+/// A day for interpreting S3 default retention.
+pub const RETENTION_DAY: Duration = ms(86_400_000);
+/// The minimum default retention expressed in S3 years.
+pub const RECORD_RETENTION_YEARS: i32 = 7;
+/// S3 Replication Time Control threshold in minutes.
+pub const REPLICATION_TIME_MINUTES: i32 = 15;
+
 /// One bucket attempt's bound: the lesser of [`BUCKET_ATTEMPT_MAX`] and an eighth of the lease.
 #[must_use]
 pub const fn bucket_attempt(lease: Duration) -> Duration {
@@ -301,7 +318,7 @@ pub const PATHS: &[Path] = &[
     },
     Path {
         name: "snapshot",
-        steps: &[PUT, COMMIT],
+        steps: &[UNIT, PUT, COMMIT],
     },
     Path {
         name: "finals",

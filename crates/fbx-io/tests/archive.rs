@@ -1,6 +1,6 @@
 #![doc = "Segments in a write-once bucket (spec 1 Records 3, archive protocol), against `PostgreSQL` 17 and `MinIO` with Object Lock."]
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aws_sdk_s3::Client as S3;
 use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region};
@@ -20,6 +20,8 @@ use tokio_postgres::{Client, NoTls};
 
 const G1: Generation = Generation::new(0x6f1c_3e2a_9b8d_4f7e_0a1b_2c3d_4e5f_6071);
 const T0: u64 = 1_793_836_800_000_000;
+const FIRST_TRY: u64 = 1_794_009_600_000_000;
+const LATER_TRY: u64 = 1_794_096_000_000_000;
 const SHORT: Duration = Duration::from_secs(5);
 const PAST_SHORT: Duration = Duration::from_millis(5500);
 
@@ -180,6 +182,217 @@ async fn a_segment_is_created_once_with_its_sha256_checksum() {
 }
 
 #[tokio::test]
+async fn a_segment_and_snapshot_have_explicit_seven_year_compliance_retention() {
+    let w = world().await;
+    let store = w.store();
+    let segment = Segment::cut(&records(10)).expect("cut");
+    let position = head(&records(10)).position;
+    let earliest = T0
+        .checked_add(9_000)
+        .expect("last record time")
+        .checked_div(1_000_000)
+        .expect("seconds")
+        .checked_add(fbx_budget::RECORD_RETENTION.as_secs())
+        .expect("retention deadline");
+    store.put(&segment).await.expect("segment");
+    store
+        .put_snapshot(
+            position,
+            b"snapshot",
+            records(10).last().expect("last record").time,
+        )
+        .await
+        .expect("snapshot");
+    for key in [
+        segment.key().to_string(),
+        format!(
+            "snapshots/{:032x}/{:020}",
+            position.generation().get(),
+            position.seq()
+        ),
+    ] {
+        let retention =
+            w.s3.get_object_retention()
+                .bucket(&w.bucket)
+                .key(key)
+                .send()
+                .await
+                .expect("retention");
+        let retention = retention.retention().expect("object retention");
+        assert_eq!(retention.mode(), Some(&ObjectLockRetentionMode::Compliance));
+        let until = retention.retain_until_date().expect("deadline").secs();
+        assert!(u64::try_from(until).expect("positive deadline") >= earliest);
+    }
+}
+
+#[tokio::test]
+async fn a_snapshot_retry_accepts_identical_bytes_and_refuses_different_bytes() {
+    let w = world().await;
+    let position = head(&records(10)).position;
+    let last = records(10).last().expect("last record").time;
+    assert_eq!(
+        w.store()
+            .put_snapshot(position, b"snapshot", last)
+            .await
+            .expect("create"),
+        Put::Created
+    );
+    assert_eq!(
+        w.store()
+            .put_snapshot(position, b"snapshot", last)
+            .await
+            .expect("retry"),
+        Put::AlreadyThere
+    );
+    assert!(
+        w.store()
+            .put_snapshot(position, b"different", last)
+            .await
+            .expect_err("different")
+            .is_integrity_breach()
+    );
+}
+
+#[tokio::test]
+async fn a_put_long_after_its_last_record_locks_from_the_put() {
+    let w = world().await;
+    let store = w.store();
+    let records = records(10);
+    let segment = Segment::cut(&records).expect("cut");
+    let position = head(&records).position;
+    let last = records.last().expect("last record").time;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("a clock after the epoch")
+        .as_secs();
+    let last_secs = last.get().checked_div(1_000_000).expect("seconds");
+    assert!(
+        now > last_secs
+            .checked_add(fbx_budget::RETENTION_DAY.as_secs())
+            .expect("a day later"),
+        "the last record is over a day old"
+    );
+    let earliest = now
+        .checked_add(fbx_budget::RECORD_RETENTION.as_secs())
+        .expect("retention deadline");
+    assert_eq!(store.put(&segment).await.expect("segment"), Put::Created);
+    assert_eq!(
+        store
+            .put_snapshot(position, b"snapshot", last)
+            .await
+            .expect("snapshot"),
+        Put::Created
+    );
+    for key in [
+        segment.key().to_string(),
+        format!(
+            "snapshots/{:032x}/{:020}",
+            position.generation().get(),
+            position.seq()
+        ),
+    ] {
+        let retention =
+            w.s3.get_object_retention()
+                .bucket(&w.bucket)
+                .key(&key)
+                .send()
+                .await
+                .expect("retention");
+        let retention = retention.retention().expect("object retention");
+        assert_eq!(retention.mode(), Some(&ObjectLockRetentionMode::Compliance));
+        let until = retention.retain_until_date().expect("deadline").secs();
+        assert!(
+            u64::try_from(until).expect("positive deadline") >= earliest,
+            "{key} is locked until {until}, before the put plus RECORD_RETENTION ({earliest})"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_retry_with_a_later_clock_finds_the_identical_object() {
+    let w = world().await;
+    let records = records(10);
+    let segment = Segment::cut(&records).expect("cut");
+    let position = head(&records).position;
+    let last = records.last().expect("last record").time;
+    let first = w.store().with_clock(|| UtcMicros::new(FIRST_TRY));
+    let later = w.store().with_clock(|| UtcMicros::new(LATER_TRY));
+    assert_eq!(first.put(&segment).await.expect("create"), Put::Created);
+    assert_eq!(later.put(&segment).await.expect("retry"), Put::AlreadyThere);
+    assert_eq!(
+        first
+            .put_snapshot(position, b"snapshot", last)
+            .await
+            .expect("create"),
+        Put::Created
+    );
+    assert_eq!(
+        later
+            .put_snapshot(position, b"snapshot", last)
+            .await
+            .expect("retry"),
+        Put::AlreadyThere
+    );
+}
+
+#[tokio::test]
+async fn an_incorrect_checksum_is_rejected() {
+    let w = world().await;
+    let result =
+        w.s3.put_object()
+            .bucket(&w.bucket)
+            .key("bad-checksum")
+            .checksum_sha256("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+            .body(ByteStream::from_static(b"different bytes"))
+            .send()
+            .await;
+    result.expect_err("checksum mismatch");
+}
+
+#[tokio::test]
+async fn identical_snapshot_with_weak_retention_is_an_integrity_breach() {
+    let w = world().await;
+    let position = head(&records(10)).position;
+    let key = format!(
+        "snapshots/{:032x}/{:020}",
+        position.generation().get(),
+        position.seq()
+    );
+    w.s3.put_object()
+        .bucket(&w.bucket)
+        .key(key)
+        .body(ByteStream::from_static(b"snapshot"))
+        .send()
+        .await
+        .expect("weak object");
+    let error = w
+        .store()
+        .put_snapshot(
+            position,
+            b"snapshot",
+            records(10).last().expect("last record").time,
+        )
+        .await
+        .expect_err("weak retention");
+    assert!(error.is_integrity_breach(), "{error}");
+}
+
+#[tokio::test]
+async fn identical_segment_with_weak_retention_is_an_integrity_breach() {
+    let w = world().await;
+    let segment = Segment::cut(&records(10)).expect("cut");
+    w.s3.put_object()
+        .bucket(&w.bucket)
+        .key(segment.key().to_string())
+        .body(ByteStream::from(segment.bytes().to_vec()))
+        .send()
+        .await
+        .expect("weak object");
+    let error = w.store().put(&segment).await.expect_err("weak retention");
+    assert!(error.is_integrity_breach(), "{error}");
+}
+
+#[tokio::test]
 async fn different_bytes_under_a_taken_key_are_an_integrity_breach() {
     let w = world().await;
     let store = w.store();
@@ -309,6 +522,26 @@ async fn a_crash_between_defining_and_uploading_loses_nothing_and_forks_nothing(
         .records,
         r
     );
+}
+
+#[tokio::test]
+async fn reconcile_refuses_matching_segment_with_weak_retention() {
+    let w = world().await;
+    let records = records(10);
+    let mut db = w.writer("a", Duration::from_secs(30)).await;
+    db.append(&records).await.expect("append");
+    let segment = db.define_segment(1, 10).await.expect("defined");
+    w.s3.put_object()
+        .bucket(&w.bucket)
+        .key(segment.key().to_string())
+        .body(ByteStream::from(segment.bytes().to_vec()))
+        .send()
+        .await
+        .expect("weak object");
+    let error = Archiver::reconcile(&mut db, &w.store())
+        .await
+        .expect_err("weak retention");
+    assert!(error.is_integrity_breach(), "{error}");
 }
 
 #[tokio::test]

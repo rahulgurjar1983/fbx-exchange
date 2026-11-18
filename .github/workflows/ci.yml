@@ -124,6 +124,8 @@ jobs:
         run: cargo deny check
       - name: the README is current and the model covers the repo (fbx-common spec 2)
         run: python3 check/repodocs.py check
+      - name: the pilot's AWS records deployment, offline (spec 1n slice 6c)
+        run: check/pilot_deploy.sh
       - name: the pilot's network and custody node deployment, offline, with a real Bitcoin Core (spec 1p slices 9a and 9b)
         run: check/pilot_node.sh
       - name: two checkouts' test environments run side by side
