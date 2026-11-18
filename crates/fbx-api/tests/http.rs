@@ -15255,3 +15255,715 @@ async fn reference_price_is_unavailable_while_the_clock_is_in_a_fault() {
         "the fresh price once the fault clears"
     );
 }
+
+const AUTHORIZE: &str = "/internal/v1/authorize";
+const SECOND_HOLDER: &str = "00000000000000000000000000000002";
+
+fn authorization_terms(records: &[Record], seq: usize) -> Value {
+    let mut body = record_json(&records[seq.checked_sub(1).expect("a seq")])["body"].clone();
+    assert!(
+        body.as_object_mut()
+            .expect("an authorization body")
+            .remove("fence")
+            .is_some(),
+        "record {seq} is an authorization with a fence"
+    );
+    body
+}
+
+fn fenced_call(holder: &str, token: i64, terms: &Value) -> Value {
+    let mut call = terms.clone();
+    call["holder"] = json!(holder);
+    call["token"] = json!(token);
+    call
+}
+
+fn with_fence(terms: &Value, fence: i64) -> Value {
+    let mut body = terms.clone();
+    body["fence"] = json!(fence);
+    body
+}
+
+async fn lease_for(s: &Server, holder: &str) -> i64 {
+    let (status, lease) = custody_post(s, "/internal/v1/lease", &json!({"holder": holder})).await;
+    assert_eq!(status, 200, "{lease}");
+    lease["token"].as_i64().expect("token")
+}
+
+async fn second_holder_takes_over(s: &Server, clock: &Arc<ManualClock>, first: i64) -> i64 {
+    clock.advance(fbx_budget::CUSTODY_LEASE);
+    let token = lease_for(s, SECOND_HOLDER).await;
+    assert!(
+        token > first,
+        "the second holder's token {token} rises above {first}"
+    );
+    token
+}
+
+fn assert_authorized(answer: &Value, first: bool, fence: i64, what: &str) {
+    assert_eq!(
+        (answer["first"].as_bool(), answer["fence"].as_i64()),
+        (Some(first), Some(fence)),
+        "{what}: {answer}"
+    );
+    assert_eq!(
+        answer.as_object().map(serde_json::Map::len),
+        Some(3),
+        "{what}: the answer is its position, first and fence: {answer}"
+    );
+}
+
+async fn authorized(
+    s: &Server,
+    clock: &Arc<ManualClock>,
+    holder: &str,
+    token: i64,
+    terms: &Value,
+) -> (u16, Value) {
+    ticking(
+        clock,
+        custody_post(s, AUTHORIZE, &fenced_call(holder, token, terms)),
+    )
+    .await
+}
+
+async fn authorization_written_once(
+    s: &Server,
+    clock: &Arc<ManualClock>,
+    holder: &str,
+    token: i64,
+    terms: &Value,
+) -> Position {
+    let head = journal_head(s).await;
+    let call = fenced_call(holder, token, terms);
+    let (one, two) = ticking(clock, async {
+        tokio::join!(
+            custody_post(s, AUTHORIZE, &call),
+            custody_post(s, AUTHORIZE, &call)
+        )
+    })
+    .await;
+    assert_eq!((one.0, two.0), (200, 200), "{} {}", one.1, two.1);
+    assert_eq!(
+        one.1["position"], two.1["position"],
+        "both calls answer one record"
+    );
+    let firsts = [&one.1, &two.1]
+        .iter()
+        .filter(|answer| answer["first"] == true)
+        .count();
+    assert_eq!(firsts, 1, "exactly one call wrote it: {} {}", one.1, two.1);
+    for answer in [&one.1, &two.1] {
+        assert_authorized(
+            answer,
+            answer["first"] == true,
+            token,
+            "a new authorization",
+        );
+    }
+    let at = answered_position(&one.1);
+    let written = journal_lines_of(s, "attempt_authorized", head.seq()).await;
+    assert_eq!(written.len(), 1, "one attempt_authorized: {written:?}");
+    assert_eq!(
+        (written[0]["seq"].as_u64(), written[0]["body"].clone()),
+        (Some(at.seq()), with_fence(terms, token)),
+        "the record holds the six terms and the call's token as fence"
+    );
+    at
+}
+
+async fn authorization_repeat_answers(
+    s: &Server,
+    clock: &Arc<ManualClock>,
+    (holder, token): (&str, i64),
+    terms: &Value,
+    (at, fence): (Position, i64),
+    what: &str,
+) {
+    let head = journal_head(s).await;
+    let (status, repeated) = authorized(s, clock, holder, token, terms).await;
+    assert_eq!(status, 200, "{what}: {repeated}");
+    assert_authorized(&repeated, false, fence, what);
+    assert_eq!(repeated["position"], position_json(at), "{what}");
+    assert_head(s, head, what).await;
+}
+
+#[tokio::test]
+async fn authorization_repeats_original_terms_and_fence_after_takeover() {
+    let p = parts().await;
+    let (writer, records) = pilot_writer(&p, 28).await;
+    let (s, clock) = pilot_server(p, writer).await;
+    let (holder, token) = leased_holder(&s).await;
+    let terms = authorization_terms(&records, 29);
+    let at = authorization_written_once(&s, &clock, holder, token, &terms).await;
+    let second = second_holder_takes_over(&s, &clock, token).await;
+    authorization_repeat_answers(
+        &s,
+        &clock,
+        (SECOND_HOLDER, second),
+        &terms,
+        (at, token),
+        "the new holder's repeat answers the first record and its fence",
+    )
+    .await;
+    let head = journal_head(&s).await;
+    let (status, stale) = authorized(&s, &clock, holder, token, &terms).await;
+    assert_eq!(
+        (status, stale["code"].as_str()),
+        (409, Some("lease")),
+        "the old holder's call: {stale}"
+    );
+    assert_head(&s, head, "the old holder writes nothing").await;
+    let now = clock.now_utc();
+    let parts = stop_serving(s).await;
+    let writer = pilot_writer_after_serving(&parts, now).await;
+    let (s, clock) = pilot_server_at(parts, writer, now).await;
+    assert_eq!(
+        lease_for(&s, SECOND_HOLDER).await,
+        second,
+        "the holder renews after the restart"
+    );
+    authorization_repeat_answers(
+        &s,
+        &clock,
+        (SECOND_HOLDER, second),
+        &terms,
+        (at, token),
+        "after a replay the repeat answers the first record and its fence",
+    )
+    .await;
+}
+
+fn tapped(value: &Value, field: &str, to: Value) -> Value {
+    let mut value = value.clone();
+    value[field] = to;
+    value
+}
+
+fn without(value: &Value, field: &str) -> Value {
+    let mut value = value.clone();
+    value.as_object_mut().expect("an object").remove(field);
+    value
+}
+
+async fn changed_terms_are_refused(
+    s: &Server,
+    clock: &Arc<ManualClock>,
+    (holder, token): (&str, i64),
+    terms: &Value,
+) {
+    let outpoint = terms["inputs_or_nonce"][0]["txid"].clone();
+    for (what, changed) in [
+        ("another kind", tapped(terms, "kind", json!("bump"))),
+        (
+            "another destination",
+            tapped(
+                terms,
+                "destination",
+                json!("bc1pxh6r2k282lvg2fcxtmtf0na0tuedcv63y9uxs6qfujxrq5xgt9gs8zw48j"),
+            ),
+        ),
+        ("another amount", tapped(terms, "amount", json!("20001"))),
+        (
+            "other outpoints",
+            tapped(
+                terms,
+                "inputs_or_nonce",
+                json!([{"txid": outpoint, "vout": 1}]),
+            ),
+        ),
+        (
+            "a nonce for outpoints",
+            tapped(terms, "inputs_or_nonce", json!(0)),
+        ),
+    ] {
+        let head = journal_head(s).await;
+        let (status, answer) = authorized(s, clock, holder, token, &changed).await;
+        assert_eq!(
+            (status, answer["code"].as_str()),
+            (409, Some("refused")),
+            "{what}: {answer}"
+        );
+        assert_head(s, head, what).await;
+    }
+}
+
+async fn malformed_authorizations_write_nothing(
+    s: &Server,
+    (holder, token): (&str, i64),
+    terms: &Value,
+) {
+    let call = fenced_call(holder, token, terms);
+    let point = |txid: u8, vout: u32| json!({"txid": hex32(txid), "vout": vout});
+    let head = journal_head(s).await;
+    for (what, body, code) in [
+        (
+            "a stale token",
+            fenced_call(holder, token.checked_add(1).expect("token"), terms),
+            (409, "lease"),
+        ),
+        (
+            "an unknown field",
+            tapped(&call, "extra", json!(1)),
+            (400, "malformed"),
+        ),
+        (
+            "no destination",
+            without(&call, "destination"),
+            (400, "malformed"),
+        ),
+        ("no token", without(&call, "token"), (400, "malformed")),
+        (
+            "an amount with a leading zero",
+            tapped(&call, "amount", json!("020000")),
+            (400, "malformed"),
+        ),
+        (
+            "an amount as a number",
+            tapped(&call, "amount", json!(20_000)),
+            (400, "malformed"),
+        ),
+        (
+            "an unknown kind",
+            tapped(&call, "kind", json!("spend")),
+            (400, "malformed"),
+        ),
+        (
+            "no outpoints",
+            tapped(&call, "inputs_or_nonce", json!([])),
+            (400, "malformed"),
+        ),
+        (
+            "unsorted outpoints",
+            tapped(&call, "inputs_or_nonce", json!([point(2, 0), point(1, 0)])),
+            (400, "malformed"),
+        ),
+        (
+            "a repeated outpoint",
+            tapped(&call, "inputs_or_nonce", json!([point(1, 0), point(1, 0)])),
+            (400, "malformed"),
+        ),
+        (
+            "a nonce past 2^53 - 1",
+            tapped(&call, "inputs_or_nonce", json!(9_007_199_254_740_992_u64)),
+            (400, "malformed"),
+        ),
+    ] {
+        let (status, answer) = custody_post(s, AUTHORIZE, &body).await;
+        assert_eq!(
+            (status, answer["code"].as_str()),
+            (code.0, Some(code.1)),
+            "{what}: {answer}"
+        );
+        assert_head(s, head, what).await;
+    }
+}
+
+async fn a_test_journal_refuses_an_authorization() {
+    let (s, id, holder, token) = outcome_server().await;
+    let head = journal_head(&s).await;
+    let terms = json!({
+        "id": id,
+        "attempt": 1,
+        "kind": "send",
+        "destination": "bcrt1qqypqxpq9qcrsszg2pvxq6rs0zqg3yyc5phstwt",
+        "amount": "100000",
+        "inputs_or_nonce": [{"txid": hex32(5), "vout": 0}],
+    });
+    let (status, answer) = custody_post(&s, AUTHORIZE, &fenced_call(holder, token, &terms)).await;
+    assert_eq!(
+        (status, answer["code"].as_str()),
+        (409, Some("refused")),
+        "a test journal: {answer}"
+    );
+    assert_head(&s, head, "a test journal takes no authorization").await;
+}
+
+#[tokio::test]
+async fn authorization_refuses_changed_terms_without_writing() {
+    let p = parts().await;
+    let (writer, records) = pilot_writer(&p, 28).await;
+    let (s, clock) = pilot_server(p, writer).await;
+    let (holder, token) = leased_holder(&s).await;
+    let terms = authorization_terms(&records, 29);
+    let (status, first) = authorized(&s, &clock, holder, token, &terms).await;
+    assert_eq!(status, 200, "{first}");
+    assert_authorized(&first, true, token, "the first authorization");
+    changed_terms_are_refused(&s, &clock, (holder, token), &terms).await;
+    malformed_authorizations_write_nothing(&s, (holder, token), &terms).await;
+    assert_eq!(
+        journal_lines_of(&s, "attempt_authorized", records[27].position.seq())
+            .await
+            .len(),
+        1,
+        "only the first authorization is journaled"
+    );
+    Box::pin(a_test_journal_refuses_an_authorization()).await;
+}
+
+const PILOT_DEPOSIT: &str = "bc1qgrpwwpudufy6ed46ysxcgcy6njtc4jukq3s3ca";
+const PILOT_OWNER: &str = "bc1qjs22q3axflnc3p46jayf92vp7ejtr4mr0yyxme";
+const PILOT_BTC_HOUSE: &str = "bc1q7qjvwcn0ae943qldvawkmhaatfvtgxes7mym2g";
+
+fn pilot_btc_identity(amount: &str, to: &str, txid: u8) -> Value {
+    json!({"amount": amount, "k": 0, "network": "bitcoin", "to": to, "token": null, "txid": hex32(txid)})
+}
+
+fn origin_credit(holder: &str, token: i64, rail: &str, identity: &Value, origin: &Value) -> Value {
+    json!({
+        "holder": holder,
+        "token": token,
+        "rail": rail,
+        "identity": identity,
+        "block": {"hash": hex32(0x42), "height": 870_010},
+        "origin": origin,
+    })
+}
+
+async fn credited_with_origin(
+    s: &Server,
+    clock: &Arc<ManualClock>,
+    body: &Value,
+    kind: &str,
+    expected: (&str, Option<&str>, Option<&Value>),
+) {
+    let (status, answer) = ticking(clock, custody_post(s, "/internal/v1/credit", body)).await;
+    assert_eq!(status, 200, "{kind}: {answer}");
+    assert_eq!(
+        (
+            answer["first"].as_bool(),
+            answer["kind"].as_str(),
+            answer["reason"].as_str()
+        ),
+        (Some(true), Some(expected.0), expected.1),
+        "{kind}: {answer}"
+    );
+    let written = journal_line(s, i64::try_from(answered_seq(&answer)).expect("seq")).await;
+    assert_eq!(written["kind"], kind, "{written}");
+    assert_eq!(
+        written["body"].get("origin"),
+        expected.2,
+        "{kind} and its origin: {written}"
+    );
+}
+
+async fn mainnet_credits_record_their_origin(
+    s: &Server,
+    clock: &Arc<ManualClock>,
+    (holder, token): (&str, i64),
+) {
+    let owner = json!([PILOT_OWNER]);
+    let credit = origin_credit(
+        holder,
+        token,
+        "BTC/bitcoin",
+        &pilot_btc_identity("10000", PILOT_DEPOSIT, 0x41),
+        &owner,
+    );
+    credited_with_origin(
+        s,
+        clock,
+        &credit,
+        "deposit_credited",
+        ("credited", None, Some(&owner)),
+    )
+    .await;
+    let unknown = json!([null, PILOT_OWNER]);
+    let suspense = origin_credit(
+        holder,
+        token,
+        "BTC/bitcoin",
+        &pilot_btc_identity("10000", PILOT_DEPOSIT, 0x43),
+        &unknown,
+    );
+    credited_with_origin(
+        s,
+        clock,
+        &suspense,
+        "deposit_suspense",
+        ("suspense", Some("unknown_origin"), Some(&unknown)),
+    )
+    .await;
+    let house = origin_credit(
+        holder,
+        token,
+        "BTC/bitcoin",
+        &pilot_btc_identity("5000", PILOT_BTC_HOUSE, 0x44),
+        &owner,
+    );
+    credited_with_origin(
+        s,
+        clock,
+        &house,
+        "house_funded",
+        ("house_funded", None, None),
+    )
+    .await;
+    let head = journal_head(s).await;
+    let bare = without(
+        &origin_credit(
+            holder,
+            token,
+            "BTC/bitcoin",
+            &pilot_btc_identity("10000", PILOT_DEPOSIT, 0x45),
+            &owner,
+        ),
+        "origin",
+    );
+    let (status, answer) = ticking(clock, custody_post(s, "/internal/v1/credit", &bare)).await;
+    assert_eq!(
+        (status, answer["code"].as_str()),
+        (409, Some("refused")),
+        "a new mainnet credit without its origin: {answer}"
+    );
+    assert_head(s, head, "a credit without its origin writes nothing").await;
+}
+
+async fn malformed_origins_write_nothing(s: &Server, (holder, token): (&str, i64)) {
+    let btc = pilot_btc_identity("10000", PILOT_DEPOSIT, 0x46);
+    let usdt = json!({
+        "amount": "1000000",
+        "k": 0,
+        "network": "ethereum",
+        "to": "0x9a58d281102771885551eaa6647100d934e3f8d7",
+        "token": "0xdac17f958d2ee523a2206206994597c13d831ec7",
+        "txid": hex32(0x47),
+    });
+    let high = "bc1qzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz";
+    let head = journal_head(s).await;
+    for (what, rail, identity, origin) in [
+        (
+            "null twice",
+            "BTC/bitcoin",
+            &btc,
+            json!([null, null, PILOT_OWNER]),
+        ),
+        (
+            "null not first",
+            "BTC/bitcoin",
+            &btc,
+            json!([PILOT_OWNER, null]),
+        ),
+        ("unsorted", "BTC/bitcoin", &btc, json!([high, PILOT_OWNER])),
+        (
+            "repeated",
+            "BTC/bitcoin",
+            &btc,
+            json!([PILOT_OWNER, PILOT_OWNER]),
+        ),
+        ("empty", "BTC/bitcoin", &btc, json!([])),
+        ("not an array", "BTC/bitcoin", &btc, json!(PILOT_OWNER)),
+        ("null", "BTC/bitcoin", &btc, json!(null)),
+        ("not an address", "BTC/bitcoin", &btc, json!(["bc1q"])),
+        (
+            "two entries on Ethereum",
+            "USDT/ethereum",
+            &usdt,
+            json!([
+                "0x2dab38adbaa3000ba2e16914e86cb6b30445cb6b",
+                "0xdccca9b9bdd7bfe47e827c8354d18752bf7018de"
+            ]),
+        ),
+        ("null on Ethereum", "USDT/ethereum", &usdt, json!([null])),
+    ] {
+        let body = origin_credit(holder, token, rail, identity, &origin);
+        let (status, answer) = custody_post(s, "/internal/v1/credit", &body).await;
+        assert_eq!(
+            (status, answer["code"].as_str()),
+            (400, Some("malformed")),
+            "an origin {what}: {answer}"
+        );
+        assert_head(s, head, what).await;
+    }
+}
+
+async fn prepared_records_the_current_token(
+    s: &Server,
+    clock: &Arc<ManualClock>,
+    records: &[Record],
+    (holder, token): (&str, i64),
+) {
+    let terms = authorization_terms(records, 29);
+    let (status, authorization) = authorized(s, clock, holder, token, &terms).await;
+    assert_eq!(status, 200, "{authorization}");
+    let second = second_holder_takes_over(s, clock, token).await;
+    let mut prepared = record_json(&records[29])["body"].clone();
+    assert_eq!(
+        prepared.as_object_mut().expect("a body").remove("fence"),
+        Some(json!(2)),
+        "record 30 is the fixture's preparation"
+    );
+    let call = fenced_call(SECOND_HOLDER, second, &prepared);
+    let (status, answer) = ticking(clock, custody_post(s, "/internal/v1/prepared", &call)).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_plain_answer(&answer, true, "a preparation after a takeover");
+    let written = journal_line(s, i64::try_from(answered_seq(&answer)).expect("seq")).await;
+    assert_eq!(
+        (written["kind"].as_str(), written["body"].clone()),
+        (Some("withdrawal_prepared"), with_fence(&prepared, second)),
+        "the preparation's fence is the call's token, not the authorization's {token}"
+    );
+    let head = journal_head(s).await;
+    let (status, again) = ticking(clock, custody_post(s, "/internal/v1/prepared", &call)).await;
+    assert_eq!(status, 200, "{again}");
+    assert_plain_answer(&again, false, "the preparation again");
+    assert_eq!(again["position"], answer["position"], "{again}");
+    let stale = fenced_call(holder, token, &prepared);
+    let (status, refused) = custody_post(s, "/internal/v1/prepared", &stale).await;
+    assert_eq!(
+        (status, refused["code"].as_str()),
+        (409, Some("lease")),
+        "the old holder's preparation: {refused}"
+    );
+    assert_head(s, head, "a repeat and a stale preparation write nothing").await;
+}
+
+async fn a_test_journal_credit_has_no_origin() {
+    let s = served_pending_writer().await;
+    let (holder, token) = leased_holder(&s).await;
+    let identity = json!({
+        "amount": "100000",
+        "k": 0,
+        "network": "bitcoin-regtest",
+        "to": "bcrt1qdepositaddressforaccountaaaaaaaaaa",
+        "token": null,
+        "txid": hex32(0x48),
+    });
+    let head = journal_head(&s).await;
+    for (what, token) in [
+        ("with the lease", token),
+        ("before the lease", token.checked_add(1).expect("token")),
+    ] {
+        let body = origin_credit(
+            holder,
+            token,
+            "BTC/bitcoin-regtest",
+            &identity,
+            &json!(["bcrt1qqypqxpq9qcrsszg2pvxq6rs0zqg3yyc5phstwt"]),
+        );
+        let (status, answer) = custody_post(&s, "/internal/v1/credit", &body).await;
+        assert_eq!(
+            (status, answer["code"].as_str()),
+            (400, Some("malformed")),
+            "a test-journal credit with an origin, {what}: {answer}"
+        );
+        assert_head(&s, head, what).await;
+    }
+}
+
+#[tokio::test]
+async fn mainnet_credit_records_origin_and_prepared_records_current_fence() {
+    let p = parts().await;
+    let (writer, records) = pilot_writer(&p, 28).await;
+    let (s, clock) = pilot_server(p, writer).await;
+    let (holder, token) = leased_holder(&s).await;
+    mainnet_credits_record_their_origin(&s, &clock, (holder, token)).await;
+    malformed_origins_write_nothing(&s, (holder, token)).await;
+    prepared_records_the_current_token(&s, &clock, &records, (holder, token)).await;
+    Box::pin(a_test_journal_credit_has_no_origin()).await;
+}
+
+fn watched_withdrawal(watch: &Value, id: u64) -> Value {
+    watch["withdrawals"]
+        .as_array()
+        .expect("withdrawals")
+        .iter()
+        .find(|w| w["id"] == id)
+        .cloned()
+        .unwrap_or_else(|| panic!("withdrawal {id} in {watch}"))
+}
+
+fn authorization_view(terms: &Value, fence: i64, at: Position, live: bool) -> Value {
+    json!({
+        "attempt": terms["attempt"],
+        "kind": terms["kind"],
+        "destination": terms["destination"],
+        "amount": terms["amount"],
+        "inputs_or_nonce": terms["inputs_or_nonce"],
+        "fence": fence,
+        "position": position_json(at),
+        "live": live,
+    })
+}
+
+async fn watched(s: &Server, rail: &str) -> Value {
+    let (status, watch) = custody_get(s, &format!("/internal/v1/watch?rail={rail}")).await;
+    assert_eq!(status, 200, "{rail}: {watch}");
+    watch
+}
+
+async fn watch_shows_both_authorizations(
+    s: &Server,
+    records: &[Record],
+    (usdt_terms, fence, at): (&Value, i64, Position),
+) -> (Value, Value) {
+    let btc = watched(s, "BTC/bitcoin").await;
+    let completed = watched_withdrawal(&btc, 27);
+    assert_eq!(completed["state"], "completed", "{completed}");
+    assert_eq!(
+        completed["authorizations"],
+        json!([authorization_view(
+            &authorization_terms(records, 29),
+            2,
+            records[28].position,
+            false
+        )]),
+        "a prepared and completed attempt's authorization: {completed}"
+    );
+    let usdt = watched(s, "USDT/ethereum").await;
+    let unprepared = watched_withdrawal(&usdt, 37);
+    assert_eq!(
+        (&unprepared["state"], &unprepared["attempts"]),
+        (&json!("requested"), &json!([])),
+        "{unprepared}"
+    );
+    assert_eq!(
+        unprepared["authorizations"],
+        json!([authorization_view(usdt_terms, fence, at, true)]),
+        "an authorization never prepared: {unprepared}"
+    );
+    (btc, usdt)
+}
+
+#[tokio::test]
+async fn watch_includes_unprepared_authorizations_and_survives_restore() {
+    let p = parts().await;
+    let (writer, records) = pilot_writer(&p, 38).await;
+    let (s, clock) = pilot_server(p, writer).await;
+    let (_, first) = leased_holder(&s).await;
+    let second = second_holder_takes_over(&s, &clock, first).await;
+    let terms = authorization_terms(&records, 39);
+    let (status, answer) = authorized(&s, &clock, SECOND_HOLDER, second, &terms).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_authorized(
+        &answer,
+        true,
+        second,
+        "an authorization of a USDT withdrawal",
+    );
+    let at = answered_position(&answer);
+    let (btc, usdt) = watch_shows_both_authorizations(&s, &records, (&terms, second, at)).await;
+    let now = clock.now_utc();
+    let parts = stop_serving(s).await;
+    let writer = pilot_writer_after_serving(&parts, now).await;
+    let writer = Box::pin(pilot_snapshot_restore(&parts, writer, now)).await;
+    let (s, clock) = pilot_server_at(parts, writer, now).await;
+    assert_eq!(
+        (
+            watched(&s, "BTC/bitcoin").await,
+            watched(&s, "USDT/ethereum").await
+        ),
+        (btc, usdt),
+        "watch answers the same after a snapshot restore"
+    );
+    assert_eq!(lease_for(&s, SECOND_HOLDER).await, second);
+    authorization_repeat_answers(
+        &s,
+        &clock,
+        (SECOND_HOLDER, second),
+        &terms,
+        (at, second),
+        "after a restore the repeat answers its record and fence",
+    )
+    .await;
+}
