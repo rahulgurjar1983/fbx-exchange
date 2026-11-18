@@ -521,6 +521,15 @@ impl Custody {
         &self.rails
     }
 
+    /// Whether these are a mainnet journal's terms: their rails include a mainnet rail (spec 1m
+    /// section 1, "One kind per journal").
+    #[must_use]
+    pub fn is_mainnet(&self) -> bool {
+        self.rails
+            .iter()
+            .any(|rail| MAINNET_RAILS.contains(&rail.id.as_str()))
+    }
+
     /// The two operator keys, rising.
     #[must_use]
     pub const fn operators(&self) -> &[OperatorKey; 2] {

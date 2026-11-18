@@ -1460,7 +1460,7 @@ impl Ledgers {
         let terms = Custody::new(rails, operators)
             .and_then(|t| t.with_limits(limits))
             .map_err(|e| e.to_string())?;
-        let mainnet = super::pilot_rails(&terms);
+        let mainnet = terms.is_mainnet();
         let mut ledgers = Self::start(terms, engine).map_err(|e| e.to_string())?;
         ledgers.limits = limits;
         ledgers.markets = markets;

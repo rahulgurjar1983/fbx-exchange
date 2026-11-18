@@ -1616,16 +1616,27 @@ fn check_rate_config(config: &AppConfig) -> Result<(), String> {
     Ok(())
 }
 
-/// Checks what a start needs before it reads or writes anything: that a mainnet journal's
-/// verified run does not come from the primary (spec 1o section 1), and the rate settings.
-fn check_start(writer: &Writer, backup: &BackupSource, config: &AppConfig) -> Result<(), String> {
-    if writer.mainnet() && matches!(backup, BackupSource::Primary) {
+/// Refuses a mainnet journal's start unless its verified-run position comes from the verifier
+/// (spec 1o section 1; spec 1m, "Production rules"): `primary` and no source alike.
+///
+/// # Errors
+///
+/// Names `FBX_BACKUP_POSITION` when `mainnet` and `backup` is not [`BackupSource::Verifier`].
+pub fn check_backup_position(mainnet: bool, backup: &BackupSource) -> Result<(), String> {
+    if mainnet && !matches!(backup, BackupSource::Verifier(_)) {
         return Err(
-            "FBX_BACKUP_POSITION primary is refused on a mainnet journal, which must name \
-             verifier (spec 1o section 1)"
+            "FBX_BACKUP_POSITION must be verifier on a mainnet journal; primary and no source \
+             are refused (spec 1o section 1)"
                 .to_owned(),
         );
     }
+    Ok(())
+}
+
+/// Checks what a start needs before it reads or writes anything, in this order: the mainnet
+/// check ([`check_backup_position`]), then the rate settings.
+fn check_start(writer: &Writer, backup: &BackupSource, config: &AppConfig) -> Result<(), String> {
+    check_backup_position(writer.mainnet(), backup)?;
     check_rate_config(config)
 }
 
