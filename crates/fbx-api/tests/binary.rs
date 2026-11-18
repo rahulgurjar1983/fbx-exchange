@@ -4349,11 +4349,24 @@ fn refused_for_its_backup_position(stderr: &str) {
     );
 }
 
+/// Panics, naming each part, unless the state [`written_state`] reads is still `before`.
+async fn left_as_it_was(
+    before: Option<Vec<(&'static str, Vec<String>)>>,
+    journal_admin: &str,
+    keys_url: &str,
+) {
+    let before = before.expect("the state before the start");
+    let after = written_state(journal_admin, keys_url).await;
+    for ((name, now), (_, was)) in after.iter().zip(&before) {
+        assert_eq!(now, was, "{name}: a refused start leaves it as it was");
+    }
+    assert_eq!(after.len(), before.len(), "the same state is read");
+}
+
 #[tokio::test]
 async fn the_binary_refuses_primary_on_a_mainnet_journal_before_it_writes() {
     let (before, journal_admin, keys_url, mut x) =
         Box::pin(exchange_on_fixture((MAINNET_LINES, 0, 28), true, &[])).await;
-    let before = before.expect("the state before the start");
     assert!(
         x.settings
             .iter()
@@ -4361,11 +4374,7 @@ async fn the_binary_refuses_primary_on_a_mainnet_journal_before_it_writes() {
         "the start names the primary backup position"
     );
     refused_for_its_backup_position(&x.exit().await);
-    let after = written_state(&journal_admin, &keys_url).await;
-    for ((name, now), (_, was)) in after.iter().zip(&before) {
-        assert_eq!(now, was, "{name}: a refused start leaves it as it was");
-    }
-    assert_eq!(after.len(), before.len(), "the same state is read");
+    left_as_it_was(before, &journal_admin, &keys_url).await;
     let (_, _, keys_url, mut fresh) =
         Box::pin(exchange_on_fixture((MAINNET_LINES, 0, 28), false, &[])).await;
     refused_for_its_backup_position(&fresh.exit().await);
@@ -4386,11 +4395,12 @@ async fn the_binary_refuses_primary_on_a_mainnet_journal_before_it_writes() {
     let (_, _, _, mut control) =
         Box::pin(exchange_on_fixture((FORMAT_2_LINES, 1, 2), true, &[])).await;
     control.serving_after_a_killed_writer().await;
-    let (_, _, _, mut bucketed) = Box::pin(exchange_on_fixture(
+    let (before, journal_admin, keys_url, mut bucketed) = Box::pin(exchange_on_fixture(
         (MAINNET_LINES, 0, 28),
         true,
         &[("FBX_BACKUP_BUCKET", "backup")],
     ))
     .await;
     refused_for_its_backup_position(&bucketed.exit().await);
+    left_as_it_was(before, &journal_admin, &keys_url).await;
 }
