@@ -3575,24 +3575,114 @@ fn kind_at(record: &Record) -> String {
     format!("{} at {}", line["kind"], record.position)
 }
 
+/// When the loop journals each record it writes on its own (spec 1 server loop): seals and
+/// skips on the seal interval, a clock sample a minute after the last or when the clock's
+/// state changes, a snapshot of the head once an hour, and a segment's confirmation in
+/// record format 2.
+struct Schedule {
+    interval: u64,
+    minute: u64,
+    hour: u64,
+    bound_ns: u64,
+    format_2: bool,
+}
+
+impl Schedule {
+    fn of(journal: &[Record], interval: u64) -> Self {
+        Self {
+            interval,
+            minute: u64::try_from(fbx_budget::SAMPLE_EVERY.as_micros()).expect("fits"),
+            hour: u64::try_from(fbx_budget::SNAPSHOT_EVERY.as_micros()).expect("fits"),
+            bound_ns: u64::try_from(fbx_budget::CLOCK_BOUND.as_nanos()).expect("fits"),
+            format_2: matches!(
+                journal.first().map(|r| &r.body),
+                Some(Body::Launch {
+                    custody: Some(_),
+                    ..
+                })
+            ),
+        }
+    }
+
+    fn timed(&self, record: &Record, prior: &[Record], scheduled: u64) -> bool {
+        let last = prior.iter().rev().find_map(|r| match &r.body {
+            Body::Seal { scheduled, .. } | Body::SealSkipped { scheduled, .. } => {
+                Some(scheduled.get())
+            }
+            _ => None,
+        });
+        scheduled.checked_rem(self.interval) == Some(0)
+            && scheduled <= record.time.get()
+            && last.is_none_or(|at| scheduled > at)
+    }
+
+    fn sampled(&self, record: &Record, prior: &[Record], error_ns: u64) -> bool {
+        let fault = error_ns > self.bound_ns;
+        let last = prior.iter().rev().find_map(|r| match &r.body {
+            Body::ClockSample { error_ns, .. } => Some((r.time.get(), *error_ns > self.bound_ns)),
+            _ => None,
+        });
+        last.is_none_or(|(at, was)| {
+            fault != was
+                || at
+                    .checked_add(self.minute)
+                    .is_some_and(|due| record.time.get() >= due)
+        })
+    }
+
+    fn snapshotted(
+        &self,
+        record: &Record,
+        prior: &[Record],
+        covers: fbx_journal::Position,
+    ) -> bool {
+        let hour_of = |at: u64| at.checked_div(self.hour).expect("an hour");
+        let last = prior
+            .iter()
+            .rev()
+            .find_map(|r| matches!(r.body, Body::Snapshot { .. }).then_some(r.time.get()));
+        prior.last().map(|r| r.position) == Some(covers)
+            && last.is_none_or(|at| hour_of(record.time.get()) > hour_of(at))
+    }
+
+    fn own(&self, record: &Record, prior: &[Record]) -> bool {
+        match &record.body {
+            Body::Seal { scheduled, .. } | Body::SealSkipped { scheduled, .. } => {
+                self.timed(record, prior, scheduled.get())
+            }
+            Body::Outcome { batch, .. } => {
+                prior
+                    .iter()
+                    .any(|r| r.position == *batch && matches!(r.body, Body::Seal { .. }))
+                    && !prior
+                        .iter()
+                        .any(|r| matches!(&r.body, Body::Outcome { batch: b, .. } if b == batch))
+            }
+            Body::ClockSample { error_ns, .. } => self.sampled(record, prior, *error_ns),
+            Body::Snapshot { covers, .. } => self.snapshotted(record, prior, *covers),
+            Body::SegmentConfirmed { last, .. } => {
+                self.format_2
+                    && prior.iter().any(|r| r.position == *last)
+                    && prior.iter().any(|r| {
+                        matches!(r.body, Body::Outcome { .. }) && r.position.seq() <= last.seq()
+                    })
+            }
+            _ => false,
+        }
+    }
+}
+
 /// Each record of `journal` from index `from` on that the exchange's loop would not have
-/// journaled on its own schedule, as `"<kind>" at <position>`.
-fn not_on_the_writer_schedule(journal: &[Record], from: usize, _interval: u64) -> Vec<String> {
+/// journaled on its own schedule, matched by kind and by the cause the loop writes it for, as
+/// `"<kind>" at <position>`. A record of any other kind is always named.
+fn not_on_the_writer_schedule(journal: &[Record], from: usize, interval: u64) -> Vec<String> {
+    let schedule = Schedule::of(journal, interval);
     journal
         .iter()
+        .enumerate()
         .skip(from)
-        .filter(|record| {
-            !matches!(
-                &record.body,
-                Body::Seal { .. }
-                    | Body::SealSkipped { .. }
-                    | Body::Outcome { .. }
-                    | Body::ClockSample { .. }
-                    | Body::Snapshot { .. }
-                    | Body::SegmentConfirmed { .. }
-            )
-        })
-        .map(kind_at)
+        .filter(|(i, record)| !schedule.own(record, &journal[..*i]))
+        .map(|(_, record)| kind_at(record))
         .collect()
 }
 
