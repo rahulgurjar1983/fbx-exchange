@@ -2198,3 +2198,30 @@ fn holds_a_format_2_outcome(segment: &Segment) -> bool {
             .any(|r| r.format == RecordFormat::Two && matches!(r.body, Body::Outcome { .. }))
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::stop::Stop;
+    use crate::error::WriterError;
+
+    #[test]
+    fn only_a_refusal_through_the_guard_clears_the_stop() {
+        let mut stop = Stop::default();
+        let latch = stop.latch();
+        assert!(stop.is_stopped(), "the latch stops it");
+        let e = stop.unlatch_refused(latch, WriterError::refused("a refusal before any change"));
+        assert!(e.is_refused(), "{e}");
+        assert!(!stop.is_stopped(), "a refusal leaves it running");
+
+        let latch = stop.latch();
+        let e = stop.unlatch_refused(latch, WriterError::unexpected("a failure after a change"));
+        assert!(!e.is_refused(), "{e}");
+        assert!(stop.is_stopped(), "an unexpected error leaves it stopped");
+
+        let mut stop = Stop::default();
+        let latch = stop.latch();
+        let e = stop.unlatch_refused(latch, WriterError::stopped());
+        assert!(e.is_stopped(), "{e}");
+        assert!(stop.is_stopped(), "a stopped error leaves it stopped");
+    }
+}
