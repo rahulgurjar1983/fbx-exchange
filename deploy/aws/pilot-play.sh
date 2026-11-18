@@ -4,6 +4,9 @@ umask 077
 for tool in ansible-playbook aws cat date git mktemp ssh tee terraform wc; do command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }; done
 commit="${1:?usage: deploy/aws/pilot-play.sh <commit>}"
 root="$(cd "$(dirname "$0")/../.." && pwd)"
+pilot_account=688090942172
+account="$(aws sts get-caller-identity --query Account --output text)"
+[ "$account" = "$pilot_account" ] || { echo "these AWS credentials are account $account, not the pilot's $pilot_account; use AWS_PROFILE=fbx-pilot" >&2; exit 1; }
 [ "$(git -C "$root" rev-parse HEAD)" = "$(git -C "$root" rev-parse --verify "$commit^{commit}")" ] || { echo "check out $commit first: the hosts' files come from this checkout" >&2; exit 1; }
 [ -z "$(git -C "$root" status --porcelain)" ] || { echo "the checkout has changes; the hosts' files must be $commit's" >&2; exit 1; }
 config="${FBX_PILOT_CONFIG:-$HOME/.config/fbx}"
@@ -15,9 +18,7 @@ backup_bucket="$(output backup_bucket)"
 primary_region="$(output primary_region)"
 backup_region="$(output backup_region)"
 verifier_host="$(output verifier_host)"
-account="$(aws sts get-caller-identity --query Account --output text)"
-registry_region=ap-southeast-2
-registry="$account.dkr.ecr.$registry_region.amazonaws.com"
+registry="$(output registry)"
 exchange="$(aws ec2 describe-instances --region "$primary_region" --filters Name=tag:Name,Values=fbx-pilot-exchange Name=instance-state-name,Values=running --query 'Reservations[].Instances[].InstanceId' --output text)"
 [ "$(wc -w <<<"$exchange")" = 1 ] || { echo "not one running exchange host: $exchange" >&2; exit 1; }
 exchange_ip="$(aws ec2 describe-instances --region "$primary_region" --instance-ids "$exchange" --query 'Reservations[0].Instances[0].PublicIpAddress' --output text)"
@@ -43,7 +44,7 @@ case "$verifier_host" in
 esac
 images="{"
 for service in exchange minio chrony front; do
-  digest="$(aws ecr describe-images --region "$registry_region" --repository-name "fbx-$service" --image-ids "imageTag=$commit" --query 'imageDetails[0].imageDigest' --output text)"
+  digest="$(aws ecr describe-images --region "$primary_region" --repository-name "fbx-$service" --image-ids "imageTag=$commit" --query 'imageDetails[0].imageDigest' --output text)"
   images="$images\"fbx-$service\":\"$registry/fbx-$service@$digest\","
 done
 images="${images%,}}"
@@ -53,5 +54,5 @@ export ANSIBLE_PIPELINING=True
 if [ -n "${FBX_PILOT_SSH_PROXY:-}" ]; then ANSIBLE_SSH_ARGS="$ANSIBLE_SSH_ARGS -o ProxyCommand=\"$FBX_PILOT_SSH_PROXY\""; fi
 export ANSIBLE_HOST_KEY_CHECKING=True
 ansible-playbook -i "$inventory" "$here/ansible/pilot-site.yml" \
-  -e "{\"images\":$images,\"registry\":\"$registry\",\"primary_bucket\":\"$primary_bucket\",\"backup_bucket\":\"$backup_bucket\",\"primary_region\":\"$primary_region\",\"backup_region\":\"$backup_region\",\"aws_account_id\":\"$account\",\"pilot_domain\":\"$domain\"}" 2>&1 | tee "$config/pilot-ansible-$(date -u +%Y%m%dT%H%M%SZ).log"
+  -e "{\"images\":$images,\"registry\":\"$registry\",\"primary_bucket\":\"$primary_bucket\",\"backup_bucket\":\"$backup_bucket\",\"primary_region\":\"$primary_region\",\"backup_region\":\"$backup_region\",\"aws_account_id\":\"$pilot_account\",\"pilot_domain\":\"$domain\"}" 2>&1 | tee "$config/pilot-ansible-$(date -u +%Y%m%dT%H%M%SZ).log"
 exit "${PIPESTATUS[0]}"

@@ -2,11 +2,22 @@
 set -euo pipefail
 for tool in git docker aws mktemp; do command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }; done
 docker compose version >/dev/null || { echo "docker compose is required" >&2; exit 1; }
-commit="${1:?usage: deploy/aws/push-images.sh <commit>}"
+usage="usage: deploy/aws/push-images.sh <commit> [pilot]"
+commit="${1:?$usage}"
+[ "$#" -le 2 ] || { echo "$usage" >&2; exit 1; }
+account="$(aws sts get-caller-identity --query Account --output text)"
+case "${2:-try}" in
+  try) region=ap-southeast-2 ;;
+  pilot)
+    pilot_account=688090942172
+    [ "$account" = "$pilot_account" ] || { echo "these AWS credentials are account $account, not the pilot's $pilot_account; use AWS_PROFILE=fbx-pilot" >&2; exit 1; }
+    region=us-east-1
+    ;;
+  *) echo "$usage" >&2; exit 1 ;;
+esac
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 commit="$(git -C "$root" rev-parse --verify "$commit^{commit}")"
-region=ap-southeast-2
-registry="$(aws sts get-caller-identity --query Account --output text).dkr.ecr.$region.amazonaws.com"
+registry="$account.dkr.ecr.$region.amazonaws.com"
 work="$(mktemp -d)"
 cleanup() {
   git -C "$root" worktree remove --force "$work/src" >/dev/null 2>&1 || true

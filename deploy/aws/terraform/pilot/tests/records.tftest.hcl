@@ -1,5 +1,11 @@
 mock_provider "aws" {
   alias = "primary"
+  override_data {
+    target = data.aws_caller_identity.current
+    values = {
+      account_id = "688090942172"
+    }
+  }
 }
 
 mock_provider "aws" {
@@ -7,7 +13,6 @@ mock_provider "aws" {
 }
 
 variables {
-  aws_account_id = "123456789012"
   operator_cidr  = "203.0.113.7/32"
   ssh_public_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEexampleexampleexampleexampleexampleexample test"
   exchange_ami   = "ami-0123456789abcdef0"
@@ -107,7 +112,7 @@ run "replication_is_enabled_to_the_backup" {
       aws_s3_bucket_replication_configuration.primary.rule[0].status == "Enabled" &&
       aws_s3_bucket_replication_configuration.primary.rule[0].destination[0].bucket == "arn:aws:s3:::${var.backup_bucket}" &&
       aws_s3_bucket_replication_configuration.primary.rule[0].filter[0].prefix == "" &&
-      aws_s3_bucket_replication_configuration.primary.role == "arn:aws:iam::${var.aws_account_id}:role/fbx-pilot-replication"
+      aws_s3_bucket_replication_configuration.primary.role == "arn:aws:iam::688090942172:role/fbx-pilot-replication"
     )
     error_message = "replication is not enabled for every key to the backup bucket."
   }
@@ -275,7 +280,7 @@ run "the_replication_failure_alarm_pages" {
       aws_cloudwatch_metric_alarm.replication_failure.dimensions["RuleId"] == aws_s3_bucket_replication_configuration.primary.rule[0].id &&
       aws_cloudwatch_metric_alarm.replication_failure.dimensions["SourceBucket"] == var.primary_bucket &&
       aws_cloudwatch_metric_alarm.replication_failure.dimensions["DestinationBucket"] == var.backup_bucket &&
-      contains(aws_cloudwatch_metric_alarm.replication_failure.alarm_actions, "arn:aws:sns:${var.primary_region}:${var.aws_account_id}:fbx-pilot-alerts")
+      contains(aws_cloudwatch_metric_alarm.replication_failure.alarm_actions, "arn:aws:sns:${var.primary_region}:688090942172:fbx-pilot-alerts")
     )
     error_message = "the replication failure alarm does not watch failed copies and page."
   }
@@ -287,7 +292,7 @@ run "replication_failure_and_threshold_are_events" {
     condition = (
       aws_s3_bucket_notification.replication.bucket == var.primary_bucket &&
       length(aws_s3_bucket_notification.replication.topic) == 1 &&
-      aws_s3_bucket_notification.replication.topic[0].topic_arn == "arn:aws:sns:${var.primary_region}:${var.aws_account_id}:fbx-pilot-alerts" &&
+      aws_s3_bucket_notification.replication.topic[0].topic_arn == "arn:aws:sns:${var.primary_region}:688090942172:fbx-pilot-alerts" &&
       contains(aws_s3_bucket_notification.replication.topic[0].events, "s3:Replication:OperationFailedReplication") &&
       contains(aws_s3_bucket_notification.replication.topic[0].events, "s3:Replication:OperationMissedThreshold") &&
       anytrue([
@@ -323,7 +328,7 @@ run "the_replication_latency_alarm_watches_rtc" {
       aws_cloudwatch_metric_alarm.replication_latency.dimensions["SourceBucket"] == var.primary_bucket &&
       aws_cloudwatch_metric_alarm.replication_latency.dimensions["DestinationBucket"] == var.backup_bucket &&
       aws_cloudwatch_metric_alarm.replication_latency.dimensions["RuleId"] == aws_s3_bucket_replication_configuration.primary.rule[0].id &&
-      contains(aws_cloudwatch_metric_alarm.replication_latency.alarm_actions, "arn:aws:sns:${var.primary_region}:${var.aws_account_id}:fbx-pilot-alerts")
+      contains(aws_cloudwatch_metric_alarm.replication_latency.alarm_actions, "arn:aws:sns:${var.primary_region}:688090942172:fbx-pilot-alerts")
     )
     error_message = "the replication latency alarm does not watch the RTC threshold and page."
   }
@@ -414,7 +419,7 @@ run "the_backup_takes_only_replicas" {
         for statement in jsondecode(aws_s3_bucket_policy.backup.policy).Statement :
         statement.Effect == "Deny" &&
         contains(can(tolist(statement.Action)) ? tolist(statement.Action) : [tostring(statement.Action)], "s3:PutObject") &&
-        try(statement.Condition.ArnNotEquals["aws:PrincipalArn"], null) == "arn:aws:iam::${var.aws_account_id}:role/fbx-pilot-replication"
+        try(statement.Condition.ArnNotEquals["aws:PrincipalArn"], null) == "arn:aws:iam::688090942172:role/fbx-pilot-replication"
       ]) &&
       anytrue([
         for statement in jsondecode(aws_s3_bucket_policy.backup.policy).Statement :
@@ -494,11 +499,11 @@ run "only_this_account_publishes_alerts" {
         statement.Effect == "Allow" &&
         try(statement.Principal.Service, null) == "cloudwatch.amazonaws.com" &&
         statement.Action == "sns:Publish" &&
-        try(statement.Condition.StringEquals["aws:SourceAccount"], null) == var.aws_account_id
+        try(statement.Condition.StringEquals["aws:SourceAccount"], null) == "688090942172"
       ]) &&
       alltrue([
         for statement in jsondecode(aws_sns_topic_policy.alerts.policy).Statement :
-        try(statement.Condition.StringEquals["aws:SourceAccount"], null) == var.aws_account_id
+        try(statement.Condition.StringEquals["aws:SourceAccount"], null) == "688090942172"
         if statement.Effect == "Allow"
       ])
     )
@@ -530,7 +535,7 @@ run "alerts_reach_the_owner_by_email" {
     condition = (
       aws_sns_topic_subscription.alerts.protocol == "email" &&
       aws_sns_topic_subscription.alerts.endpoint == var.alert_email &&
-      aws_sns_topic_subscription.alerts.topic_arn == "arn:aws:sns:${var.primary_region}:${var.aws_account_id}:fbx-pilot-alerts"
+      aws_sns_topic_subscription.alerts.topic_arn == "arn:aws:sns:${var.primary_region}:688090942172:fbx-pilot-alerts"
     )
     error_message = "no one is subscribed to the alerts topic by email."
   }
@@ -544,15 +549,16 @@ run "an_alert_email_is_required" {
   expect_failures = [var.alert_email]
 }
 
-run "the_pilot_has_a_monthly_budget_alerting_at_50_80_and_100" {
+run "the_records_have_their_own_monthly_budget_alerting_at_50_80_and_100" {
   command = plan
   assert {
     condition = (
+      aws_budgets_budget.pilot.name == "fbx-pilot-records-monthly" &&
       aws_budgets_budget.pilot.budget_type == "COST" &&
       aws_budgets_budget.pilot.limit_amount == var.budget_usd &&
       aws_budgets_budget.pilot.limit_unit == "USD" &&
       aws_budgets_budget.pilot.time_unit == "MONTHLY" &&
-      anytrue([for filter in aws_budgets_budget.pilot.cost_filter : filter.name == "TagKeyValue" && tolist(filter.values) == tolist(["user:fbx-env$pilot"])]) &&
+      anytrue([for filter in aws_budgets_budget.pilot.cost_filter : filter.name == "TagKeyValue" && tolist(filter.values) == tolist(["user:fbx-part$records"])]) &&
       length(aws_budgets_budget.pilot.notification) == 3 &&
       sort([for n in aws_budgets_budget.pilot.notification : format("%03d", n.threshold)]) == tolist(["050", "080", "100"]) &&
       alltrue([
@@ -717,4 +723,75 @@ run "the_verifier_host_needs_its_ami" {
     verifier_ami  = null
   }
   expect_failures = [var.verifier_ami]
+}
+
+run "another_account_is_refused" {
+  command = plan
+  override_data {
+    target = data.aws_caller_identity.current
+    values = {
+      account_id = "361248982964"
+    }
+  }
+  expect_failures = [data.aws_caller_identity.current]
+}
+
+run "buckets_are_named_in_the_pilot_accounts_regional_namespace" {
+  command = plan
+  assert {
+    condition = (
+      aws_s3_bucket.primary.bucket == "fbx-pilot-records-primary-688090942172-us-east-1-an" &&
+      aws_s3_bucket.backup.bucket == "fbx-pilot-records-backup-688090942172-us-west-2-an" &&
+      aws_s3_bucket.primary.bucket_namespace == "account-regional" &&
+      aws_s3_bucket.backup.bucket_namespace == "account-regional"
+    )
+    error_message = "a records bucket is not in the pilot account's regional namespace."
+  }
+}
+
+run "a_primary_bucket_outside_the_namespace_is_refused" {
+  command = plan
+  variables {
+    primary_bucket = "fbx-pilot-records-primary"
+  }
+  expect_failures = [var.primary_bucket]
+}
+
+run "a_backup_bucket_of_another_region_is_refused" {
+  command = plan
+  variables {
+    backup_bucket = "fbx-pilot-records-backup-688090942172-us-east-1-an"
+  }
+  expect_failures = [var.backup_bucket]
+}
+
+run "the_images_come_from_the_pilot_accounts_own_registry" {
+  command = plan
+  assert {
+    condition = (
+      toset(keys(aws_ecr_repository.service)) == toset(["fbx-exchange", "fbx-minio", "fbx-chrony", "fbx-front"]) &&
+      alltrue([
+        for name, repository in aws_ecr_repository.service :
+        repository.name == name && repository.image_tag_mutability == "IMMUTABLE" && repository.image_scanning_configuration[0].scan_on_push
+      ]) &&
+      output.registry == "688090942172.dkr.ecr.us-east-1.amazonaws.com"
+    )
+    error_message = "the pilot does not pull immutable, scanned images from its own registry in its primary region."
+  }
+}
+
+run "the_operator_is_reached_from_the_management_account_with_mfa" {
+  command = plan
+  assert {
+    condition = (
+      length(jsondecode(aws_iam_role.operator.assume_role_policy).Statement) == 1 &&
+      alltrue([
+        for statement in jsondecode(aws_iam_role.operator.assume_role_policy).Statement :
+        statement.Effect == "Allow" &&
+        statement.Principal.AWS == "arn:aws:iam::361248982964:root" &&
+        statement.Condition.Bool["aws:MultiFactorAuthPresent"] == "true"
+      ])
+    )
+    error_message = "the operator role does not trust the management account's MFA sign-ins alone."
+  }
 }
