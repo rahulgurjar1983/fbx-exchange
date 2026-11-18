@@ -9752,6 +9752,147 @@ async fn a_writer_restored_from_a_mainnet_snapshot_answers_as_one_replayed_from_
     );
 }
 
+const PILOT_NOW: u64 = 1_795_300_000_000_000;
+const PILOT_A001: AccountId = AccountId::new(0xa001);
+const UNOPENED: AccountId = AccountId::new(0xa004);
+const RAIL_CLOSING_AT: usize = 63;
+
+/// A writer replayed from the launch of the mainnet journal's first `lines` records.
+async fn mainnet_writer(w: &World, lines: usize) -> Writer {
+    let records = mainnet_journal();
+    let mut db = JournalDb::connect(&w.writer_url, "fixture", LEASE)
+        .await
+        .expect("the lease is free");
+    db.append(&records[..lines])
+        .await
+        .expect("the mainnet journal");
+    drop(db);
+    tokio::time::sleep(PAST_LEASE).await;
+    let db = JournalDb::connect(&w.writer_url, "mainnet", LEASE)
+        .await
+        .expect("the lease is free");
+    Writer::start_from_launch(
+        db,
+        w.store.clone(),
+        records[0].position.generation(),
+        UtcMicros::new(PILOT_NOW),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("a replay from the launch")
+}
+
+/// A limit buy by `a001` with a client id it has not used, under its own sell at 10 200 000.
+fn pilot_buy() -> Request {
+    place(PILOT_A001, 2, Side::Buy, 10_100_000, 1)
+}
+
+const PILOT_REF: Option<Price> = Some(Price::new(10_200_000));
+
+/// Asserts `writer` refused `request` with `reason`, kept running and wrote nothing.
+async fn refused_and_running(writer: &mut Writer, request: Request, reason: Reason) {
+    let head = writer.head();
+    let error = writer
+        .handle(request, UtcMicros::new(PILOT_NOW), PILOT_REF)
+        .await
+        .expect_err("a refusal");
+    assert!(error.is_refused(), "{error}");
+    assert_eq!(error.reason(), Some(reason), "{error}");
+    assert!(!writer.is_stopped(), "a refusal leaves the writer running");
+    assert_eq!(writer.head(), head, "a refusal writes nothing");
+}
+
+/// Asserts the next request, opening an account not yet opened, is journaled.
+async fn next_request_journaled(writer: &mut Writer) {
+    let head = writer.head();
+    let handled = writer
+        .handle(
+            Request::OpenAccount(UNOPENED),
+            UtcMicros::new(PILOT_NOW),
+            None,
+        )
+        .await
+        .expect("the next request");
+    assert_eq!(handled.answer.reply, Reply::Done);
+    assert_ne!(writer.head(), head, "the next request is journaled");
+    let records = writer.records().await.expect("records");
+    let last = records.last().expect("a record");
+    assert_eq!(last.position, handled.position);
+    assert_eq!(last.account, Some(UNOPENED));
+    assert_eq!(last.body, Body::AccountOpened);
+}
+
+fn pilot_cancel() -> Request {
+    Request::Cancel {
+        account: PILOT_A001,
+        order: OrderId::new(56),
+    }
+}
+
+#[tokio::test]
+async fn a_refused_request_on_a_mainnet_journal_leaves_the_writer_running() {
+    let w = world().await;
+    let mut writer = mainnet_writer(&w, mainnet_journal().len()).await;
+    refused_and_running(&mut writer, pilot_cancel(), Reason::Mainnet).await;
+    next_request_journaled(&mut writer).await;
+}
+
+#[tokio::test]
+async fn an_order_while_a_mainnet_rail_is_closing_is_refused_and_the_writer_runs() {
+    let w = world().await;
+    let mut before = mainnet_writer(&w, RAIL_CLOSING_AT).await;
+    let reply = before
+        .handle(pilot_buy(), UtcMicros::new(PILOT_NOW), PILOT_REF)
+        .await
+        .expect("the control")
+        .answer
+        .reply;
+    assert!(
+        matches!(reply, Reply::Accepted { .. }),
+        "before the closing the order is accepted: {reply:?}"
+    );
+    drop(before);
+    let w = world().await;
+    let mut writer = mainnet_writer(&w, mainnet_journal().len()).await;
+    refused_and_running(&mut writer, pilot_buy(), Reason::Closing).await;
+    next_request_journaled(&mut writer).await;
+}
+
+#[tokio::test]
+async fn a_failed_commit_after_a_refused_request_still_stops_the_writer() {
+    let w = world().await;
+    let mut writer = mainnet_writer(&w, mainnet_journal().len()).await;
+    refused_and_running(&mut writer, pilot_cancel(), Reason::Mainnet).await;
+    connect(&w.admin_url)
+        .await
+        .batch_execute(
+            "CREATE FUNCTION refuse_journal() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN RAISE EXCEPTION 'no journal insert after the refusal'; END $$; \
+             CREATE TRIGGER refuse_journal BEFORE INSERT ON public.journal FOR EACH ROW EXECUTE FUNCTION refuse_journal();",
+        )
+        .await
+        .expect("a trigger that refuses any journal insert");
+    let error = writer
+        .handle(
+            Request::OpenAccount(UNOPENED),
+            UtcMicros::new(PILOT_NOW),
+            None,
+        )
+        .await
+        .expect_err("the commit fails");
+    assert!(
+        !error.is_stopped(),
+        "the database's error, not stopped: {error}"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("no journal insert after the refusal"),
+        "{error}"
+    );
+    assert!(writer.is_stopped(), "a failed commit stops the writer");
+}
+
 fn unhex(text: &str) -> Vec<u8> {
     text.trim()
         .as_bytes()

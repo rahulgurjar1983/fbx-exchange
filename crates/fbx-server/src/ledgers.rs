@@ -6474,6 +6474,7 @@ mod tests {
         let unenrolled = AccountId::new(2);
         let enrolled = AccountId::new(0xa001);
         let minimum = ledgers.rail("USDT/ethereum").expect("rail").minimum;
+        let credited_out = transfer(30_000, "bitcoin", BTC_ADDRESS, None, [1; 32]);
         let checks = [
             (
                 "deposit_address",
@@ -6495,6 +6496,10 @@ mod tests {
             ),
             ("order_accepted", ledgers.order_accepted_check(unenrolled)),
             (
+                "suspense_credited, credited out",
+                ledgers.credit_out_gate(&credited_out, 1, unenrolled),
+            ),
+            (
                 "withdrawal_requested",
                 ledgers
                     .request_check(unenrolled, "USDT/ethereum", minimum, 0, 0, u128::MAX)
@@ -6504,6 +6509,7 @@ mod tests {
         for (kind, result) in checks {
             let error = result.expect_err(kind);
             assert!(error.to_string().contains("enrolled"), "{kind}: {error}");
+            assert_eq!(error.reason(), Some(Reason::NotEnrolled), "{kind}: {error}");
         }
         enrol_a001(&mut ledgers);
         assert!(
@@ -6522,12 +6528,16 @@ mod tests {
             .order_accepted_check(enrolled)
             .expect("order accepted");
         ledgers
+            .credit_out_gate(&credited_out, 1, enrolled)
+            .expect("credited out");
+        ledgers
             .request_check(enrolled, "USDT/ethereum", minimum, 0, 0, u128::MAX)
             .expect("withdrawal requested");
         let error = ledgers
             .check_address(AccountId::new(0xa002), "BTC/bitcoin", BTC_ADDRESS)
             .expect_err("another unenrolled account");
         assert!(error.to_string().contains("enrolled"), "{error}");
+        assert_eq!(error.reason(), Some(Reason::NotEnrolled), "{error}");
     }
 
     fn assert_refused(result: Result<(), WriterError>, needle: &str, what: &str) {
@@ -7864,5 +7874,126 @@ mod tests {
             .expect("format 1 takes any id");
         Ledgers::start(terms(), &engine)
             .expect("an ff account outside the twelve ids stays a user");
+    }
+
+    const NO_NETWORK: &str = "BTC/dogecoin";
+
+    /// A book whose one withdrawal, id 1 of `0xa001`, is on a rail of no known network, as
+    /// `change` leaves it, and a transaction on a format-2 chain to write into.
+    fn book_on_no_network(
+        change: impl FnOnce(&mut Withdrawal),
+    ) -> (crate::book::Book, crate::book::Tx) {
+        let (engine, mut ledgers) = started();
+        insert_withdrawal(
+            &mut ledgers,
+            1,
+            NO_NETWORK,
+            Asset::Btc,
+            AttemptKind::Send,
+            &[],
+        );
+        change(ledgers.withdrawals.get_mut(&1).expect("withdrawal"));
+        let mut book = crate::book::Book::new();
+        book.engine = engine;
+        book.ledgers = Some(ledgers);
+        let (chain, _) =
+            fbx_journal::Chain::launch_format_2(Generation::new(1), UtcMicros::new(1), 2, terms())
+                .expect("chain");
+        (book, crate::book::Tx::new(chain, UtcMicros::new(2)))
+    }
+
+    fn no_network_landing(attempt: u64, txid: [u8; 32]) -> Landing {
+        Landing {
+            attempt,
+            txid,
+            block: Block {
+                hash: [5; 32],
+                height: 5,
+            },
+            network_fee: 0,
+        }
+    }
+
+    fn no_network_outcome(attempt: u64, txid: [u8; 32]) -> Outcome {
+        outcome(
+            no_network_landing(attempt, txid),
+            1,
+            Position::new(Generation::new(0), 0),
+        )
+    }
+
+    fn assert_not_a_refusal(result: Result<Position, WriterError>, what: &str) {
+        let error = result.expect_err(what);
+        assert!(!error.is_refused(), "{what}: {error}");
+        assert!(
+            error
+                .to_string()
+                .contains("refused after a change: a rail of no known network"),
+            "{what}: {error}"
+        );
+    }
+
+    #[test]
+    fn a_refusal_after_a_completion_changed_the_ledgers_is_not_a_refusal() {
+        let (mut book, mut tx) = book_on_no_network(|_| {});
+        let result = book.complete(&mut tx, 1, no_network_landing(1, [0; 32]));
+        assert_not_a_refusal(result, "a completion");
+    }
+
+    #[test]
+    fn a_refusal_after_a_paid_twice_changed_the_ledgers_is_not_a_refusal() {
+        let (mut book, mut tx) = book_on_no_network(|w| {
+            let second = Attempt {
+                txid: [2; 32],
+                ..w.attempts.get(&1).expect("attempt 1").clone()
+            };
+            w.attempts.insert(2, second);
+            w.completions.push(no_network_outcome(1, [0; 32]));
+            w.state = State::Completed;
+        });
+        let result = book.pay_twice(&mut tx, 1, no_network_landing(2, [2; 32]), 1);
+        assert_not_a_refusal(result, "a paid-twice");
+    }
+
+    #[test]
+    fn a_refusal_after_a_reopening_changed_the_ledgers_is_not_a_refusal() {
+        let (mut book, mut tx) = book_on_no_network(|w| {
+            w.completions.push(no_network_outcome(1, [0; 32]));
+            w.state = State::Completed;
+        });
+        let result = book.reopen(&mut tx, 1, 1, 1);
+        assert_not_a_refusal(result, "a reopening");
+    }
+
+    #[test]
+    fn a_refusal_after_a_paid_twice_reversal_changed_the_ledgers_is_not_a_refusal() {
+        let (mut book, mut tx) = book_on_no_network(|w| {
+            w.paid_twice.push(no_network_outcome(1, [0; 32]));
+        });
+        let result = book.unpay(&mut tx, 1, 1, 1);
+        assert_not_a_refusal(result, "a paid-twice reversal");
+    }
+
+    #[test]
+    fn a_refusal_after_a_failure_changed_the_ledgers_is_not_a_refusal() {
+        let (mut book, mut tx) = book_on_no_network(|_| {});
+        let result = book.fail(&mut tx, 1, &proof(&[(1, [3; 32])]), 0);
+        assert_not_a_refusal(result, "a failure");
+    }
+
+    #[test]
+    fn a_refusal_after_a_failure_reversal_changed_the_ledgers_is_not_a_refusal() {
+        let (mut book, mut tx) = book_on_no_network(|w| {
+            w.failures.push(Failure {
+                occurrence: 1,
+                proof: Vec::new(),
+                network_fee: 0,
+                position: Position::new(Generation::new(0), 0),
+                ended: None,
+            });
+            w.state = State::Failed;
+        });
+        let result = book.unfail(&mut tx, 1, 1);
+        assert_not_a_refusal(result, "a failure reversal");
     }
 }

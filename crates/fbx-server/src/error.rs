@@ -237,3 +237,19 @@ impl From<ClearError> for WriterError {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refusals_reason_is_the_one_it_was_given_not_its_text() {
+        let given = WriterError::refused_as(
+            Reason::Closing,
+            "a mainnet action by an account that is not enrolled",
+        );
+        assert_eq!(given.reason(), Some(Reason::Closing), "{given}");
+        let bare = WriterError::refused("mainnet custody state is not implemented");
+        assert_eq!(bare.reason(), None, "{bare}");
+    }
+}
