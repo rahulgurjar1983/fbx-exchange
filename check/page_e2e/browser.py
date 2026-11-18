@@ -579,8 +579,21 @@ def recovery_and_throttling(run, page, opened):
             return
         route.continue_()
 
+    held = []
+
+    def hold(route):
+        held.append(route)
+
     start = len(run.requests)
+    page.route(HISTORY, hold)
+    deadline = time.monotonic() + 30
+    while not held:
+        if time.monotonic() > deadline:
+            fail("the page sent no history read to hold before the off_chain answer")
+        page.wait_for_timeout(100)
     page.route(HISTORY, gate)
+    page.unroute(HISTORY, hold)
+    held[0].continue_()
     expect(status_line(page)).to_contain_text("records were recovered after an outage")
     deadline = time.monotonic() + 30
     while True:
