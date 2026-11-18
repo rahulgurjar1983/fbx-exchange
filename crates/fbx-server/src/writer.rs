@@ -1363,6 +1363,73 @@ impl Writer {
             .await
     }
 
+    /// Journals where a transfer on a mainnet rail went, as [`Writer::credit`] does, with the
+    /// transfer's `origin` on a `deposit_credited` or `deposit_suspense` (record format 2, section
+    /// 4, "Origin"). A repeat answers the live record.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`WriterError::is_refused`], changing nothing, on a test journal, for an
+    /// origin outside its grammar, and as [`Writer::credit`] does. Any other failure stops the
+    /// writer.
+    pub async fn credit_from(
+        &mut self,
+        rail: &str,
+        identity: Identity,
+        block: Block,
+        origin: Vec<Option<String>>,
+        now: UtcMicros,
+    ) -> Result<Position, WriterError> {
+        self.custody_call(now, |book, tx| {
+            book.credit_from(tx, rail, identity, block, &origin)
+        })
+        .await
+    }
+
+    /// Journals an `attempt_authorized` for the custody service, unless one with its `id` and
+    /// `attempt` is journaled: then the same terms answer that record and its own fence, whatever
+    /// the new record's fence (spec 1o section 3, `authorize`). The check and the write are this
+    /// one call. Answers the record's position and fence.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`WriterError::is_refused`], changing nothing, for anything but an
+    /// `attempt_authorized`, other terms for a journaled `(id, attempt)`, on a journal that is not
+    /// mainnet, and for every refusal of record format 2's "Authorization" and "Fencing". Any
+    /// other failure stops the writer.
+    pub async fn authorize(
+        &mut self,
+        authorization: PilotKind,
+        now: UtcMicros,
+    ) -> Result<(Position, u64), WriterError> {
+        self.running()?;
+        let PilotKind::AttemptAuthorized {
+            amount,
+            attempt,
+            destination,
+            fence,
+            id,
+            inputs_or_nonce,
+            kind,
+        } = &authorization
+        else {
+            return Err(WriterError::refused("not an attempt_authorized"));
+        };
+        let fence = *fence;
+        if let Some(ledgers) = self.book.ledgers.as_ref()
+            && let Some(first) = ledgers.authorized_repeat(
+                *id,
+                *attempt,
+                (kind, destination, amount, inputs_or_nonce),
+            )?
+        {
+            return Ok(first);
+        }
+        let event = CustodyEvent::Pilot(Box::new(PilotEvent::Kind(authorization)));
+        let position = self.pilot_inventory(event, now).await?;
+        Ok((position, fence))
+    }
+
     /// Writes `suspense_credited`: an operator credits a suspense entry to `account`, with the
     /// evidence that the transfer was theirs (record format 2, section 4).
     ///

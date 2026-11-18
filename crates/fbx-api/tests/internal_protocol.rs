@@ -1,9 +1,9 @@
 #![doc = "Internal protocol contract tests."]
 use fbx_api::internal_protocol::{
-    Address, AssetQuery, Broadcast, Completed, Credit, Cursor, Cut, Failed, FailureReversed,
-    FundingStop, HouseAddress, HouseAdjust, Lease, LimitsChange, PaidTwice, PaidTwiceReversed,
-    Pending, Prepared, RailPause, RailQuery, Reconcile, Removed, Reopened, Sent, SuspenseCredit,
-    VerifiedRunSubmission, WriteAnswer,
+    Address, AssetQuery, Authorize, Broadcast, Completed, Credit, Cursor, Cut, Failed,
+    FailureReversed, FundingStop, HouseAddress, HouseAdjust, Lease, LimitsChange, PaidTwice,
+    PaidTwiceReversed, Pending, Prepared, RailPause, RailQuery, Reconcile, Removed, Reopened, Sent,
+    SuspenseCredit, VerifiedRunSubmission, WriteAnswer,
 };
 use fbx_journal::{Generation, Position};
 use serde::de::DeserializeOwned;
@@ -155,7 +155,28 @@ fn fenced_calls() -> Vec<Case> {
             with_lease(json!({"rail":RAIL,"on":true})),
             parses::<FundingStop>,
         ),
+        ("authorize", authorize(), parses::<Authorize>),
+        (
+            "authorize with a nonce",
+            authorize().tap("inputs_or_nonce", json!(0)),
+            parses::<Authorize>,
+        ),
     ]
+}
+
+fn authorize() -> Value {
+    with_lease(json!({
+        "id":1,
+        "attempt":1,
+        "kind":"send",
+        "destination":ADDRESS,
+        "amount":"1",
+        "inputs_or_nonce":[{"txid":TXID,"vout":0}],
+    }))
+}
+
+fn credit_from(rail: &str, origin: &Value) -> Value {
+    with_lease(json!({"rail":rail,"identity":identity(),"block":block(),"origin":origin}))
 }
 
 fn record_calls() -> Vec<Case> {
@@ -330,6 +351,151 @@ fn operator_calls() -> Vec<Case> {
 }
 
 fn invalid() -> Vec<InvalidCase> {
+    [authorize_invalid(), origin_invalid(), earlier_invalid()].concat()
+}
+
+fn authorize_invalid() -> Vec<InvalidCase> {
+    vec![
+        (
+            "authorize amount as a number",
+            parses::<Authorize>,
+            authorize().tap("amount", json!(1)),
+        ),
+        (
+            "authorize amount with a leading zero",
+            parses::<Authorize>,
+            authorize().tap("amount", json!("01")),
+        ),
+        (
+            "authorize kind unknown",
+            parses::<Authorize>,
+            authorize().tap("kind", json!("spend")),
+        ),
+        (
+            "authorize destination short",
+            parses::<Authorize>,
+            authorize().tap("destination", json!("bc1q")),
+        ),
+        (
+            "authorize no outpoints",
+            parses::<Authorize>,
+            authorize().tap("inputs_or_nonce", json!([])),
+        ),
+        (
+            "authorize outpoints unsorted",
+            parses::<Authorize>,
+            authorize().tap(
+                "inputs_or_nonce",
+                json!([{"txid":HASH,"vout":0},{"txid":TXID,"vout":0}]),
+            ),
+        ),
+        (
+            "authorize outpoint repeated",
+            parses::<Authorize>,
+            authorize().tap(
+                "inputs_or_nonce",
+                json!([{"txid":TXID,"vout":0},{"txid":TXID,"vout":0}]),
+            ),
+        ),
+        (
+            "authorize outpoint txid upper case",
+            parses::<Authorize>,
+            authorize().tap(
+                "inputs_or_nonce",
+                json!([{"txid":TXID.to_uppercase().replace('0', "A"),"vout":0}]),
+            ),
+        ),
+        (
+            "authorize outpoint vout past 2^32 - 1",
+            parses::<Authorize>,
+            authorize().tap(
+                "inputs_or_nonce",
+                json!([{"txid":TXID,"vout":4_294_967_296_u64}]),
+            ),
+        ),
+        (
+            "authorize outpoint with another field",
+            parses::<Authorize>,
+            authorize().tap("inputs_or_nonce", json!([{"txid":TXID,"vout":0,"x":1}])),
+        ),
+        (
+            "authorize nonce past 2^53 - 1",
+            parses::<Authorize>,
+            authorize().tap("inputs_or_nonce", json!(9_007_199_254_740_992_u64)),
+        ),
+        (
+            "authorize nonce negative",
+            parses::<Authorize>,
+            authorize().tap("inputs_or_nonce", json!(-1)),
+        ),
+    ]
+}
+
+fn origin_invalid() -> Vec<InvalidCase> {
+    vec![
+        (
+            "credit origin empty",
+            parses::<Credit>,
+            credit_from(RAIL, &json!([])),
+        ),
+        (
+            "credit origin null",
+            parses::<Credit>,
+            credit_from(RAIL, &json!(null)),
+        ),
+        (
+            "credit origin not an array",
+            parses::<Credit>,
+            credit_from(RAIL, &json!(ADDRESS)),
+        ),
+        (
+            "credit origin null twice",
+            parses::<Credit>,
+            credit_from(RAIL, &json!([null, null])),
+        ),
+        (
+            "credit origin null not first",
+            parses::<Credit>,
+            credit_from(RAIL, &json!([ADDRESS, null])),
+        ),
+        (
+            "credit origin unsorted",
+            parses::<Credit>,
+            credit_from(
+                RAIL,
+                &json!(["bcrt1qzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", ADDRESS]),
+            ),
+        ),
+        (
+            "credit origin repeated",
+            parses::<Credit>,
+            credit_from(RAIL, &json!([ADDRESS, ADDRESS])),
+        ),
+        (
+            "credit origin not an address",
+            parses::<Credit>,
+            credit_from(RAIL, &json!(["bc1q"])),
+        ),
+        (
+            "credit origin of two on Ethereum",
+            parses::<Credit>,
+            credit_from(
+                "USDT/ethereum",
+                &json!([
+                    "0x2dab38adbaa3000ba2e16914e86cb6b30445cb6b",
+                    "0xdccca9b9bdd7bfe47e827c8354d18752bf7018de"
+                ]),
+            ),
+        ),
+        (
+            "credit origin null on Ethereum",
+            parses::<Credit>,
+            credit_from("USDT/ethereum", &json!([null])),
+        ),
+    ]
+}
+
+fn earlier_invalid() -> Vec<InvalidCase> {
     vec![
         ("holder uppercase", parses::<Lease>, json!({"holder":"0000000000000000000000000000000A"})),
         ("holder not text", parses::<Lease>, json!({"holder":1})),

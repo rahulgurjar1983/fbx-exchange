@@ -266,12 +266,12 @@ second identical call does:
 | `GET verified_run` | | read | `bucket`, `generation`, `seq`, `hash`, `verified_at`; 503 `backup` when section 1 holds no position inside the freshness bound |
 | `GET address_requests?rail=` | | read | `accounts` |
 | `POST address` | `{account, rail, address}` | answers the first record | |
-| `POST credit` | `{rail, identity, block}` | answers the live record (spec 1c section 5) | `kind` (`credited`, `suspense`, `house_funded`, `foreign`, `quarantined`), `reason` when it has one, `occurrence` |
+| `POST credit` | `{rail, identity, block}`, and `origin` on a mainnet journal | answers the live record (spec 1c section 5) | `kind` (`credited`, `suspense`, `house_funded`, `foreign`, `quarantined`), `reason` when it has one, `occurrence` |
 | `POST removed` | `{identity, occurrence}` | answers the first record | |
 | `POST pending` | `{rail, deposits, attempts}` | replaces the rail's report | none: 200 `{}`; no record, no `position` |
-| `GET watch?rail=` | | read | spec 1c section 5's `watch` |
+| `GET watch?rail=` | | read | spec 1c section 5's `watch`; on a mainnet journal each withdrawal also has `authorizations` |
 | `GET withdrawals?rail=` | | read | spec 1c section 5's `withdrawals` |
-| `POST prepared` | `{id, attempt, kind, tx, txid, network_fee, change, expiry}` | answers the first record | |
+| `POST prepared` | `{id, attempt, kind, tx, txid, network_fee, change, expiry}` | answers the first record, whatever the token | |
 | `POST broadcast` | `{id, attempt, result, reason}` | on the test rails **writes another record** (one per broadcast, spec 1c section 4), so `first` is always true; in a mainnet journal a call whose `result` equals the attempt's newest journaled `result` answers that record and writes nothing, with `first` false (one record per change of result, spec 1c section 4, "Broadcasts") | |
 | `POST sent` | `{id, attempt, txid}` | answers the first record | |
 | `POST completed` | `{id, attempt, txid, block, network_fee}` | answers the live record, in spec 1c section 5's order | `occurrence` |
@@ -289,6 +289,7 @@ second identical call does:
 | `GET rail_state?rail=` | | read | `paused`, `closing`, `funding_stop`, `house`, `wallets` |
 | `POST rail_pause` | `{rail, cause}` | answers the record of its cause while that cause is live; once a `rail_resumed` ends it, a call **writes a new record** | |
 | `POST funding_stop` | `{rail, on}` | **refused**: spec 1c takes a `funding_stop` only when `on` changes the flag | |
+| `POST authorize` | `{id, attempt, kind, destination, amount, inputs_or_nonce}` | answers the first record when its six terms are the same, whatever the token; other terms are **refused** | `fence` (the first record's) |
 
 On the operator listener:
 
@@ -388,6 +389,71 @@ for the price alone), while counting no candidate older than spec 1m's 5 minutes
 exchange price is no price and the funding stop comes on, as spec 1m section 3 and 3a-3 section
 6g require.
 
+**Authorization, origin, the prepared fence and the extended watch** are fbx-custody's spec 3a-3
+needs 3, 7, 8 and 9. Like the calls above, they read and write only what spec 1c and spec 1m's Rust
+already keep: `attempt_authorized`, the mainnet `origin` of a deposit disposition, the mainnet
+`fence` of a `withdrawal_prepared`, and the authorizations that encoding 4 holds. No new record
+kind, no change to replay or to encoding 4.
+
+- **`authorize`** takes `id` and `attempt` (integers from 1 to 2^53 − 1), `kind` (`send`, `bump`
+  or `cancel`), `destination` (an address), `amount` (a base-unit decimal string) and
+  `inputs_or_nonce`, with spec 1c's "Inputs or nonce" grammar: an array of at least one outpoint
+  `{txid, vout}`, `txid` 64 lower-case hex and `vout` from 0 to 2^32 − 1, sorted by `txid` then
+  `vout` and distinct; or an integer from 0 to 2^53 − 1. A value outside that grammar is 400.
+  Whether the rail takes outpoints or a nonce, and every other rule of spec 1c's "Authorization",
+  is the writer's: a refusal is 409 `refused`. The writer journals `attempt_authorized {amount,
+  attempt, destination, fence, id, inputs_or_nonce, kind}` with `fence` the call's `token`, so
+  spec 1c's "Fencing" holds: tokens only rise, and a stale holder's call is 409 `lease` before the
+  writer sees it. The answer is `{position, first, fence}`.
+  **The repeat.** When an `attempt_authorized` with the call's `id` and `attempt` is journaled,
+  the call is matched on its six terms alone, before any other check of the writer: the same terms
+  answer that record's position and its own `fence` with `first` false and write nothing; other
+  terms are 409 `refused` and write nothing. The token is not one of the terms, so after a takeover
+  the new holder's repeat answers the old holder's record and fence, and so does a repeat after a
+  snapshot restore, a replay, a pause of the rail or a later attempt. The check and the write are
+  one writer operation in the service task's one turn, so two calls with the same new terms sent
+  together leave one record, and both answer it. A test journal refuses it: 409 `refused`.
+- **`credit`'s `origin`.** On a mainnet journal the body may carry `origin`, with spec 1c's
+  "Origin" grammar: an array of at least one entry, `null` at most once and first, then addresses,
+  sorted and distinct; on an Ethereum rail exactly one entry, an address. A value outside that
+  grammar is 400. An input whose previous output pays from no address is that `null` (spec 1c;
+  3a-3's need 15): spec 1c takes such a deposit to suspense as `unknown_origin`. The writer records
+  `origin` on a new `deposit_credited` or `deposit_suspense`, the two kinds that carry it in a
+  mainnet journal, and refuses either without one: 409 `refused`, writing nothing. It records none
+  on `house_funded`, `foreign_received` or `deposit_quarantined`. A repeat answers the live record,
+  with or without `origin`, as before. So the custody service sends `origin` with every mainnet
+  credit (3a-3's need 7). On a test journal `origin` is not a field of the call: a body with it is
+  400, checked after the rail's 400 and before the lease. Spec 1c refuses `origin` in a test
+  journal's records, and section 3's "Shape" makes a field the call does not have a 400, so the
+  service learns of its mistake from the shape and not from a writer refusal.
+- **`prepared`'s fence.** On a mainnet journal the writer journals `withdrawal_prepared` with
+  `fence` the call's `token` (spec 1c, "Fence"); the request gains no field. After a takeover the
+  call carries the new holder's token, which is above every journaled fence, so spec 1c's rule that
+  no fence falls below the highest journaled holds. A repeat is matched on `kind`, `tx`, `txid`,
+  `change`, `network_fee` and `expiry` (spec 1c, "Preparation"), not on the token, and answers the
+  first record with its own `fence`. A test journal's `withdrawal_prepared` has no fence, as
+  before.
+- **`watch`'s authorizations.** On a mainnet journal each withdrawal of `watch` also has
+  `authorizations`: every `attempt_authorized` of it, prepared or not, by `attempt` rising, each
+  `{attempt, kind, destination, amount, inputs_or_nonce, fence, position, live}`. The terms and
+  `fence` have the record's grammar, `position` is the record's, and `live` is whether replay
+  holds the attempt live (spec 1c section 4, "Authorization": it could still be mined). The writer
+  holds these in encoding 4, so the answer is the same after a snapshot restore and a replay. A test
+  journal has no authorizations, and its `watch` keeps the shape it had, without the field: spec
+  1c section 5 adds it in a mainnet journal only.
+
+Where spec 3a-3 and this spec differ on these four, this spec's rule holds. `watch` answers each
+authorization's `attempt` and `live` beside 3a-3's terms, position and `fence`, because spec 1c
+section 5 asks for them and a restarted service needs `live` to tell which attempts it must still
+treat as live. `origin` is not a field on a test journal (3a-3 names it on a mainnet journal and
+leaves test journals open; spec 1c refuses it there), and on a mainnet journal the writer, not
+the shape, refuses a new credit or suspense entry without it, so a repeat that the service sends
+without `origin` still answers its record. A repeated `authorize` is matched before any other
+writer check (3a-3 does not say when), as spec 1c matches a repeated `withdrawal_prepared`, so a
+repeat after a pause still answers. `authorize` answers `position` and `first` beside 3a-3's
+`fence`, as every write does, and a test journal refuses it (3a-3 runs a test journal with no
+authorization between plan and sign).
+
 ## 4. The custody lease
 
 One custody service writes at a time (spec 3, "One custody service runs at a time"; spec 1m
@@ -421,7 +487,8 @@ One custody service writes at a time (spec 3, "One custody service runs at a tim
   left. (The custody service's side of this rule is tested in slice 5.)
 - **Fencing.** Every custody write (`address`, `credit`, `removed`, `prepared`, `broadcast`,
   `sent`, `completed`, `reopened`, `paid_twice`, `paid_twice_reversed`, `failed`,
-  `failure_reversed`, `cursor`, `cut`, `reconcile`, `pending`, `rail_pause`, `funding_stop`)
+  `failure_reversed`, `cursor`, `cut`, `reconcile`, `pending`, `rail_pause`, `funding_stop`,
+  `authorize`)
   carries `holder` and `token` in its body (section 3, "Shape"). The
   service task checks them against the row and the unexpired lease and then runs the write,
   without taking another command in between: the task is the only place leases are granted and
@@ -598,8 +665,41 @@ Each is a test named for its outcome, and each fails without its code.
     second record and a repeat is refused; without the lease, and on a test journal, nothing is
     written (`funding_stop_changes_once_and_refuses_a_repeat`).
 
+33. **An authorization answers its first record whoever holds the lease.** On the mainnet journal
+    with a withdrawal requested and not yet authorized, two `authorize` calls with the same terms
+    sent together leave one `attempt_authorized`, whose body is the six terms and the token as
+    `fence`; both answer it, one with `first` true. After a second holder takes the lease with a
+    higher token, the same terms answer that record's position and the first token as `fence`,
+    with `first` false and the head unchanged; the first holder's call is 409 `lease`. After the
+    exchange restarts and replays, the second holder's repeat answers the same
+    (`authorization_repeats_original_terms_and_fence_after_takeover`).
+34. **Changed terms write nothing.** For a journaled `(id, attempt)`, a call that changes `kind`,
+    `destination`, `amount` or `inputs_or_nonce` (other outpoints, or a nonce for outpoints) is 409
+    `refused`; a stale token is 409 `lease`; an unknown field, a missing one, an amount that is
+    not a base-unit decimal, an unknown kind, an empty, unsorted or repeated outpoint list and a
+    nonce past 2^53 − 1 are 400; a test journal is 409 `refused`. Each leaves the head where it was
+    (`authorization_refuses_changed_terms_without_writing`).
+35. **A mainnet credit records its origin, and a preparation records the current token.** On the
+    mainnet journal a credit with an owner wallet as `origin` writes `deposit_credited` with that
+    `origin`; one whose `origin` starts with `null` writes `deposit_suspense` `unknown_origin` with
+    it; one to the house address writes `house_funded` without it; a new credit without `origin`
+    is 409 `refused`; an `origin` with `null` not first, unsorted, repeated, empty or not an array,
+    and one of two entries or `null` on `USDT/ethereum`, are 400; on a test journal a credit with
+    `origin` is 400. After a second holder takes the lease, its `prepared` of the attempt the first
+    holder authorized writes `withdrawal_prepared` with the second token as `fence`; the same call
+    again answers that record with `first` false, and the first holder's is 409 `lease`. Each
+    refusal leaves the head where it was
+    (`mainnet_credit_records_origin_and_prepared_records_current_fence`).
+36. **`watch` shows every authorization, prepared or not, and a restore keeps it.** On the mainnet
+    journal, after a second holder authorizes a withdrawal that is not prepared, `watch` shows it
+    with its terms, position, `fence` and `live` true, and shows the completed withdrawal's
+    prepared authorization with `live` false. After a snapshot restore `watch` answers the same, and
+    the authorization's repeat answers its position and `fence` with `first` false
+    (`watch_includes_unprepared_authorizations_and_survives_restore`).
+
 The new calls are in the protocol type matrix too: unknown, missing and bad fields are malformed,
-and the two writes need `holder` and `token` (`unknown_missing_and_invalid_fields_are_malformed`,
+and the writes need `holder` and `token`, `authorize` among them; a bad `origin` is malformed
+(`unknown_missing_and_invalid_fields_are_malformed`,
 `custody_writes_require_holder_and_token_and_operator_calls_reject_them`).
 
 ## Left to other specs

@@ -84,6 +84,10 @@ pub enum CustodyError {
     Failed(String),
 }
 
+fn fence_of(token: i64) -> Result<u64, CustodyError> {
+    u64::try_from(token).ok().ok_or(CustodyError::Lease)
+}
+
 fn custody_failure(error: &WriterError) -> CustodyError {
     if let Some(reason) = error.refusal_detail() {
         CustodyError::Refused(reason.to_owned())
@@ -509,10 +513,12 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
     }
 
     /// Checks a custody lease and credits a transfer in one service turn, answering the
-    /// disposition the writer watched.
+    /// disposition the writer watched. `origin` is a field of a mainnet journal's credit only
+    /// (spec 1o section 3, "`credit`'s `origin`").
     ///
     /// # Errors
-    /// Refuses a stale lease or a failed write.
+    /// Refuses a rail outside the journal's and an origin on a test journal as malformed, then a
+    /// stale lease or a failed write.
     pub async fn custody_credit(
         &mut self,
         holder: u128,
@@ -520,10 +526,15 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
         rail: &str,
         identity: Identity,
         block: Block,
+        origin: Option<Vec<Option<String>>>,
     ) -> Result<(Position, DispositionView), CustodyError> {
         self.journal_rail(rail)?;
+        if origin.is_some() && !self.writer.mainnet() {
+            return Err(CustodyError::Malformed);
+        }
         self.check_custody(holder, token)?;
-        self.custody_credit_checked(rail, identity, block).await
+        self.custody_credit_checked(rail, identity, block, origin)
+            .await
     }
 
     pub(crate) async fn custody_credit_checked(
@@ -531,14 +542,19 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
         rail: &str,
         identity: Identity,
         block: Block,
+        origin: Option<Vec<Option<String>>>,
     ) -> Result<(Position, DispositionView), CustodyError> {
         let reading = self.read();
         let (now, _) = self.stamp(&reading);
-        let position = self
-            .writer
-            .credit(rail, identity.clone(), block, now)
-            .await
-            .map_err(|e| custody_failure(&e))?;
+        let written = match origin {
+            Some(origin) => {
+                self.writer
+                    .credit_from(rail, identity.clone(), block, origin, now)
+                    .await
+            }
+            None => self.writer.credit(rail, identity.clone(), block, now).await,
+        };
+        let position = written.map_err(|e| custody_failure(&e))?;
         self.wrote();
         let view = self
             .writer
@@ -581,7 +597,9 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
         Ok(position)
     }
 
-    /// Checks a custody lease and writes a withdrawal preparation in one service turn.
+    /// Checks a custody lease and writes a withdrawal preparation in one service turn. On a
+    /// mainnet journal the record's `fence` is the call's token (spec 1o section 3, "`prepared`'s
+    /// fence").
     ///
     /// # Errors
     /// Refuses a stale lease or a failed write.
@@ -592,6 +610,14 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
         event: CustodyEvent,
     ) -> Result<Position, CustodyError> {
         self.check_custody(holder, token)?;
+        let event = if self.writer.mainnet() {
+            CustodyEvent::Pilot(Box::new(fbx_journal::PilotEvent::Prepared {
+                base: Box::new(event),
+                fence: fence_of(token)?,
+            }))
+        } else {
+            event
+        };
         let reading = self.read();
         let (now, _) = self.stamp(&reading);
         let position = self
@@ -601,6 +627,30 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
             .map_err(|e| custody_failure(&e))?;
         self.wrote();
         Ok(position)
+    }
+
+    /// Checks a custody lease and authorizes an attempt's exact terms in one service turn, with
+    /// the call's token as the record's `fence`; a journaled `(id, attempt)` answers its record
+    /// and its own fence when the terms are the same (spec 1o section 3, `authorize`).
+    ///
+    /// # Errors
+    /// Refuses a stale lease or a failed write.
+    pub async fn custody_authorize(
+        &mut self,
+        request: crate::internal_protocol::Authorize,
+    ) -> Result<(Position, u64), CustodyError> {
+        self.check_custody(request.holder.0, request.token)?;
+        let fence = fence_of(request.token)?;
+        let authorization = request.record(fence);
+        let reading = self.read();
+        let (now, _) = self.stamp(&reading);
+        let answer = self
+            .writer
+            .authorize(authorization, now)
+            .await
+            .map_err(|e| custody_failure(&e))?;
+        self.wrote();
+        Ok(answer)
     }
 
     /// Checks a custody lease and writes one broadcast's result in one service turn.

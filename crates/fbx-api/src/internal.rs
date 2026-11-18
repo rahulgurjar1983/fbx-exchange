@@ -65,6 +65,20 @@ fn records_answered(position: fbx_journal::Position, first: bool, records: u64) 
     )
 }
 
+fn fence_answered(position: fbx_journal::Position, first: bool, fence: u64) -> Reply {
+    (
+        StatusCode::OK,
+        axum::Json(json!({
+            "position": {
+                "generation": format!("{:032x}", position.generation().get()),
+                "seq": position.seq(),
+            },
+            "first": first,
+            "fence": fence,
+        })),
+    )
+}
+
 fn difference_answered(position: fbx_journal::Position, first: bool, difference: i128) -> Reply {
     (
         StatusCode::OK,
@@ -87,6 +101,7 @@ pub fn custody_api(service: crate::http::ServiceHandle) -> Router {
             "/internal/v1/address_requests",
             axum::routing::get(address_requests),
         )
+        .route("/internal/v1/authorize", axum::routing::post(authorize))
         .route("/internal/v1/broadcast", axum::routing::post(broadcast))
         .route("/internal/v1/completed", axum::routing::post(completed))
         .route("/internal/v1/credit", axum::routing::post(credit))
@@ -243,6 +258,7 @@ async fn credit(
             request.rail.0,
             request.identity.0,
             request.block.0,
+            request.origin.map(|origin| origin.0),
         )
         .await
     {
@@ -744,6 +760,19 @@ async fn funding_stop(
         .await
     {
         Ok(answer) => answered(answer.position, answer.first),
+        Err(error) => failed(&error),
+    }
+}
+
+async fn authorize(
+    State(service): State<crate::http::ServiceHandle>,
+    request: Result<axum::Json<crate::internal_protocol::Authorize>, JsonRejection>,
+) -> Reply {
+    let Ok(axum::Json(request)) = request else {
+        return malformed();
+    };
+    match service.custody_authorize_answer(request).await {
+        Ok(answer) => fence_answered(answer.position, answer.first, answer.extras.fence),
         Err(error) => failed(&error),
     }
 }
