@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+"$(dirname "$0")/ci_leftover_stop.sh"
 command -v docker >/dev/null || { echo "docker is required" >&2; exit 1; }
 ws="${GITHUB_WORKSPACE:?GITHUB_WORKSPACE is required}"
 ws="$(cd "$ws" && pwd -P)"
