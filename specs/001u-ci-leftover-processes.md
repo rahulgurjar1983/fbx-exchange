@@ -1,58 +1,59 @@
-# Spec 1u: no CI step runs beside an earlier job's processes
+# Spec 1u: no CI job runs beside an earlier job's processes
 
-Status: draft, from issue #170. No product code changes.
+Status: draft, review round 1; part of #170.
 
 ## Why
 
-On 2026-11-19 a cancelled job's `cargo test` lived on in the runner service's cgroup, parent
-pid 1, holding the old job's `RUNNER_TRACKING_ID`; the next job was lost with no steps. A job
-cancelled mid-build left a `docker pull` running; the next clean-up "could not take
-down the Compose project", with no reason: the output went to `/dev/null`.
+On 2026-11-19 a cancelled job's `cargo test` lived on in the runner's cgroup, parent pid 1,
+with the old job's `RUNNER_TRACKING_ID`. The next job ran 11 minutes, then was lost (`gh run
+view 44547987109 -R rahulgurjar1983/fbx-exchange --attempt 1 --json jobs`: `check failure
+14:52:24-15:03:14 steps=0`; cancelled jobs show `steps=0` too). A later clean-up refusal gave
+no reason.
 
-## Rule
+## Goal and gap
 
-No step after checkout runs while an earlier job's process on this runner is alive.
+Goal (the issue's): a job on this runner never starts while an earlier job's process is alive.
+Checkout and the `GITHUB_ENV` step still run first (Open 1); the stop then lands long before the
+box starved.
 
 ## Design
 
-`check/ci_cleanup.sh` (spec 1f; each job's first and last step) first calls
-`check/ci_leftover_stop.sh`. It reads `/proc`: `pkill` cannot match an environment. A leftover is the user's,
-in the script's cgroup, holds a `RUNNER_TRACKING_ID` set and not this job's, and is not the
-script's ancestor (`Runner.Worker`, `Runner.Listener`). TERM, up to 10 s, KILL, up to 10 s; one
-`PASS` line names each with its age. It fails if one survives, the id is unset, or a live
-environment cannot be read. A job's steps share one id, so the last step spares its job. A cancelled job's `docker` clients stop too, before any Docker call.
-Each refused Docker call prints its output and exit code.
+`check/ci_cleanup.sh` (spec 1f) first calls `check/ci_leftover_stop.sh`,
+which reads `/proc`. A leftover is the user's, in the script's cgroup, not its ancestor, and
+holds a `RUNNER_TRACKING_ID` not this job's, or none with parent pid 1 and an executable under
+`GITHUB_WORKSPACE` or a CI target under `FBX_CI_TOOLS` (tests run `fbx-exchange` with
+`env_clear()`); so do descendants. Each is re-checked by start time before TERM and KILL, and
+named only once gone. Docker calls run under `timeout -k 10`.
 
 ## Existing tools considered
 
-- The runner's orphan clean-up
-  ([JobExtension.cs](https://github.com/actions/runner/blob/main/src/Runner.Worker/JobExtension.cs)):
-  `FinalizeJob` kills the job's id only at that job's end; the listener kills a worker that
-  outlasts the cancel timeout
-  ([JobDispatcher.cs](https://github.com/actions/runner/blob/main/src/Runner.Listener/JobDispatcher.cs)),
-  and nothing checks at the next start.
-- `ACTIONS_RUNNER_HOOK_JOB_STARTED`
-  ([docs](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/run-scripts)):
-  runs before every step, set in each box's `.env`, outside this repo and its CI. Later, a
-  box can point it at the script.
-- systemd
-  ([template](https://github.com/actions/runner/blob/main/src/Misc/layoutbin/actions.runner.service.template)):
-  `KillMode=process`; it kills only when the unit stops.
+- The runner's [orphan clean-up](https://github.com/actions/runner/blob/main/src/Runner.Worker/JobExtension.cs)
+  runs only at that job's end, which a [killed](https://github.com/actions/runner/blob/main/src/Runner.Listener/JobDispatcher.cs)
+  worker skips.
+- [`ACTIONS_RUNNER_HOOK_JOB_STARTED`](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/run-scripts)
+  runs once per job, after assignment and before it starts: Open 1.
+- systemd: `systemctl show -p KillMode actions.runner.…m93p-4.service` gives `KillMode=process`:
+  only the main process is killed, on stop too. `--ephemeral` with `KillMode=control-group`
+  needs a token service: not now. `systemd-run --user --scope` works there (`Linger=yes`).
 
 ## Done when
 
-| # | Claim | Check | Wrong build that fails it |
-| --- | --- | --- | --- |
-| 1 | An earlier job's leftover stops | `check/ci_leftover_stop_selftest.sh`: a `setsid -f` stand-in, another id | No stopper |
-| 2 | One ignoring TERM is killed | same: a stand-in shown to outlive TERM | TERM only |
-| 3 | This job's processes and ancestors live | same: this id; a parent with another | Matching every id |
-| 4 | A process with no id lives | same | Matching no id |
-| 5 | Another cgroup's process lives | same: the match function, given another cgroup | No cgroup test |
-| 6 | A missing tool or id fails | same: no `ps`; no id | A skip |
-| 7 | A refused Docker call says why | `check/ci_cleanup_selftest.sh`: a stand-in `docker` refuses `down` | `/dev/null` |
+`check/ci_leftover_stop_selftest.sh` (1-6), `check/ci_cleanup_selftest.sh` (7-8):
+
+| # | Claim | Wrong build |
+| --- | --- | --- |
+| 1 | Another id's stand-in, one ignoring TERM, an `env -i` child stop | TERM only; no descendants |
+| 2 | An `env -i` orphan from the workspace or a target stops; one from elsewhere lives | No exe rule |
+| 3 | This id, a parent with another, a `systemd-run --user --scope` stand-in live | Any id; no cgroup |
+| 4 | One dropping its id on TERM is not killed or named | No re-check |
+| 5 | `ps` failing on a live leftover fails before any signal | `\|\| continue` |
+| 6 | A missing tool or id fails; no environment printed | A skip |
+| 7 | A refused Docker call shows its text and exit code; a hung one ends | `/dev/null`; no `-k` |
+| 8 | A failed `sort` fails | Unchecked |
 
 ## Open
 
-1. On the runner: the next clean-up names a job cancelled in `cargo test`.
-2. Whether the daemon ends a build or pull once its client stops needs Docker, not run here
-   now. If not, the clean-up retries `down` within its 180 s bound.
+1. On m93p-4, set the hook to an installed copy of the script, and a CI step that fails unless
+   it equals the repo's; then the next hook names a job cancelled in `cargo test`.
+2. One `down`; a refusal fails with Docker's text. A `docker pull` seen at 17:39:58Z (comment
+   7017907823) is not proven to be the cause. Check: the next refusal's text, on #170.
