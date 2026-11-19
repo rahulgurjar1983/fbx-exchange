@@ -10,6 +10,7 @@ plant() {
   : >"$work/tree/crates/fbx-budget/src/lib.rs"
   printf '%s\n' "$1" >"$work/tree/crates/x/src/lib.rs"
 }
+planted=0
 for line in \
   'let a = Duration::from_millis(5);' \
   'let a = Duration::from_secs_f64(0.5);' \
@@ -18,10 +19,12 @@ for line in \
   'const WAIT_MS: u64 = 2_000;' \
   'const SNAPSHOT_EVERY_MICROS: u64 = 3_600_000_000;' \
   'const HOUR_MICROS: u64 = 3_600_000_000;' \
+  'const DAY_MICROS: u64 = 86_400_000_000;' \
   'client.batch_execute("SET lock_timeout = '"'"'5s'"'"'");' \
   'let t = "1_500ms";' \
   'optional("FBX_LEASE_MS", "15_000")'; do
   plant "$line"
+  planted=$((planted + 1))
   if python3 "$work/tree/check/timing_literals.py" "$work/tree" >/dev/null 2>&1; then
     echo "FAIL: the literal check passed a planted timing: $line" >&2
     exit 1
@@ -66,4 +69,4 @@ if python3 "$work/tree/check/timing_literals.py" "$work/tree" >/dev/null 2>&1; t
   echo "FAIL: the literal check passed a tree with no crates/fbx-budget" >&2
   exit 1
 fi
-echo "PASS: the literal check refuses each of 10 planted timings, one after a test module, and a tree without fbx-budget, and passes a clean tree and a test module's own timing"
+echo "PASS: the literal check refuses each of $planted planted timings, one after a test module, and a tree without fbx-budget, and passes a clean tree and a test module's own timing"
