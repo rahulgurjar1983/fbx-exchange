@@ -168,6 +168,10 @@ impl Clock for TracedClock {
         self.clock.monotonic()
     }
 
+    fn wake_at(&self, at: Duration) -> impl Future<Output = ()> + Send {
+        self.clock.wake_at(at)
+    }
+
     fn health(&self) -> ClockHealth {
         self.clock.health()
     }

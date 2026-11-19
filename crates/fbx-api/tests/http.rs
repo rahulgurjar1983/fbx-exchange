@@ -1,7 +1,7 @@
 #![doc = "The HTTP API with signed keys (spec 1 part 2, \"Signing a request\", \"Endpoints\", \"Limits\")."]
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -16,11 +16,11 @@ use fbx_api::http::{App, AppConfig, CsrfKeys, SessionConfig, Startup, TrustedHop
 use fbx_api::keys::{Fence, FenceHook, FencePoint, Keys, MasterKey, Permissions, Scope};
 use fbx_api::signing::{hex, sign};
 use fbx_api::{
-    BackupSource, Clock, ClockHealth, CustodyError, FixedFeed, ManualClock, Quote, ServiceConfig,
-    SystemClock,
+    BackupSource, Clock, ClockHealth, CustodyError, FixedFeed, ManualClock, Quote, Refusal,
+    ServiceConfig, SystemClock,
 };
 use fbx_core::{AccountId, Price};
-use fbx_io::{JournalDb, SegmentStore, install};
+use fbx_io::{JournalBounds, JournalDb, SegmentStore, install};
 use fbx_journal::{
     AdjustReason, Asset, AttemptKind, Block, Body, BroadcastResult, Chain, Checkpoint, Custody,
     CustodyEvent, Feed, Generation, Identity, Limits, MarketLimits, OperatorKey, OperatorSignature,
@@ -417,6 +417,7 @@ fn config() -> AppConfig {
         make_keys: true,
         sessions: None,
         lookup_bound: Duration::from_mins(1),
+        request_queue: fbx_budget::REQUEST_QUEUE,
     }
 }
 
@@ -16852,4 +16853,533 @@ async fn every_journaled_call_returns_its_record_and_waits_for_its_watermark() {
             );
         }
     }
+}
+
+/// How long a test of the service loop waits for an event before it fails: a guard against a
+/// build that never sends the event, not a bound any check passes by.
+const GIVE_UP: Duration = Duration::from_mins(1);
+const HOLD: u32 = 0x5f13;
+
+/// A server on `clock` whose writer runs on patient bounds and the longest lease, sealing every
+/// `MIN_SEAL_INTERVAL`, with a queue of `queue` commands and an answer wait no test reaches;
+/// it answers once the loop has taken its first step (spec 1s section 3, "Done when").
+async fn loop_server<C: Clock + Send + Sync + 'static>(clock: Arc<C>, queue: usize) -> Server {
+    let mut p = parts().await;
+    p.lease = fbx_budget::MAX_LEASE;
+    let db = JournalDb::connect_with(&p.journal_url, "loop", p.lease, JournalBounds::patient())
+        .await
+        .expect("the lease is free");
+    let writer = Writer::start(db, p.store.clone(), G1, now_micros(), TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("start");
+    let s = Box::pin(serve_writer_with_service(
+        p,
+        clock,
+        AppConfig {
+            request_queue: queue,
+            ..config()
+        },
+        writer,
+        BackupSource::None,
+        ServiceConfig {
+            seal_interval: fbx_budget::MIN_SEAL_INTERVAL,
+            custody_lease: fbx_budget::CUSTODY_LEASE,
+        },
+    ))
+    .await;
+    s.app.set_answer_wait_for_test(fbx_budget::MAX_LEASE);
+    s.app.journal_head().await.expect("the loop answers");
+    s
+}
+
+async fn until_yielding(what: &str, mut ready: impl FnMut() -> bool) {
+    tokio::time::timeout(GIVE_UP, async {
+        while !ready() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_e| panic!("never: {what}"));
+}
+
+/// Makes every insert into the journal wait for the advisory lock `HOLD`, as the database owner.
+async fn hold_journal_inserts(admin: &Client) {
+    admin
+        .batch_execute(&format!(
+            "CREATE FUNCTION public.fbx_test_hold() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN PERFORM pg_advisory_xact_lock({HOLD}); RETURN NULL; END $$; \
+             CREATE TRIGGER fbx_test_hold BEFORE INSERT ON public.journal \
+             FOR EACH STATEMENT EXECUTE FUNCTION public.fbx_test_hold();"
+        ))
+        .await
+        .expect("a trigger that holds each journal insert on a lock");
+}
+
+/// Holds `HOLD` in a transaction of its own session; committing it lets the loop go.
+async fn hold(admin_url: &str) -> Client {
+    let holder = connect(admin_url).await;
+    holder
+        .batch_execute(&format!("BEGIN; SELECT pg_advisory_xact_lock({HOLD})"))
+        .await
+        .expect("the lock that holds every journal insert");
+    holder
+}
+
+async fn let_go(holder: &Client) {
+    holder.batch_execute("COMMIT").await.expect("the hold ends");
+}
+
+async fn until_held(watch: &Client) {
+    tokio::time::timeout(GIVE_UP, async {
+        loop {
+            let waiting: i64 = watch
+                .query_one(
+                    "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND objid = $1 \
+                     AND NOT granted AND database = \
+                     (SELECT oid FROM pg_database WHERE datname = current_database())",
+                    &[&HOLD],
+                )
+                .await
+                .expect("a count")
+                .get(0);
+            if waiting > 0 {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the loop's journal insert waits on the hold");
+}
+
+async fn journal_records(admin: &Client) -> Vec<Record> {
+    admin
+        .query("SELECT line FROM public.journal ORDER BY seq", &[])
+        .await
+        .expect("the journal")
+        .iter()
+        .map(|row| Record::parse_line(row.get(0)).expect("a record"))
+        .collect()
+}
+
+fn opened(records: &[Record], account: AccountId) -> Option<u64> {
+    records
+        .iter()
+        .find(|r| matches!(r.body, Body::AccountOpened) && r.account == Some(account))
+        .map(|r| r.position.seq())
+}
+
+fn scheduled_between(records: &[Record], after: UtcMicros, through: UtcMicros) -> Vec<u64> {
+    records
+        .iter()
+        .filter(|r| match r.body {
+            Body::Seal { scheduled, .. } | Body::SealSkipped { scheduled, .. } => {
+                scheduled > after && scheduled <= through
+            }
+            _ => false,
+        })
+        .map(|r| r.position.seq())
+        .collect()
+}
+
+fn open_in_task(s: &Server, account: AccountId) -> tokio::task::JoinHandle<Result<(), Refusal>> {
+    let app = s.app.clone();
+    tokio::spawn(async move { app.open_account(account).await })
+}
+
+fn stopped() -> Result<(), Refusal> {
+    Err(Refusal::Failed("the writer has stopped".to_owned()))
+}
+
+#[tokio::test]
+async fn missed_times_are_journaled_before_any_queued_request_after_a_stall() {
+    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+    let s = loop_server(Arc::clone(&clock), 8).await;
+    let admin = connect(&s.parts.journal_admin).await;
+    hold_journal_inserts(&admin).await;
+    for round in 0..20_u128 {
+        let holder = hold(&s.parts.journal_admin).await;
+        let held = open_in_task(&s, AccountId::new(1_000 + round));
+        until_held(&admin).await;
+        let accounts: Vec<AccountId> = (0..8)
+            .map(|i| AccountId::new(2_000 + round * 8 + i))
+            .collect();
+        let queued: Vec<_> = accounts.iter().map(|a| open_in_task(&s, *a)).collect();
+        until_yielding("eight queued writes", || s.app.queued_for_test() == 8).await;
+        let before = clock.now_utc();
+        clock.advance(fbx_budget::MIN_SEAL_INTERVAL.saturating_mul(2));
+        let after = clock.now_utc();
+        let_go(&holder).await;
+        tokio::time::timeout(GIVE_UP, async {
+            loop {
+                let records = journal_records(&admin).await;
+                if accounts
+                    .iter()
+                    .zip(&queued)
+                    .all(|(a, task)| task.is_finished() || opened(&records, *a).is_some())
+                {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("every queued write is journaled or answered");
+        clock.advance(fbx_budget::ARCHIVE_EVERY);
+        for task in queued {
+            assert_eq!(
+                task.await.expect("the write's task"),
+                Ok(()),
+                "round {round}: every queued write is accepted, none is answered resuming"
+            );
+        }
+        assert_eq!(held.await.expect("the held write's task"), Ok(()));
+        let records = journal_records(&admin).await;
+        let missed = scheduled_between(&records, before, after);
+        assert_eq!(
+            missed.len(),
+            2,
+            "round {round}: two times passed while held"
+        );
+        let first_queued = accounts
+            .iter()
+            .map(|a| opened(&records, *a).expect("journaled"))
+            .min()
+            .expect("eight writes");
+        assert!(
+            missed.iter().all(|seq| *seq < first_queued),
+            "round {round}: the missed times {missed:?} come before every queued write, the first at {first_queued}"
+        );
+    }
+}
+
+struct EveryReadTicks {
+    inner: ManualClock,
+}
+
+impl Clock for EveryReadTicks {
+    fn now(&self) -> UtcMicros {
+        self.inner.now()
+    }
+
+    fn monotonic(&self) -> Duration {
+        self.inner.advance(fbx_budget::TICK);
+        self.inner.monotonic()
+    }
+
+    fn health(&self) -> ClockHealth {
+        self.inner.health()
+    }
+
+    fn wake_at(&self, at: Duration) -> impl Future<Output = ()> + Send {
+        self.inner.wake_at(at)
+    }
+}
+
+#[tokio::test]
+async fn a_wake_due_at_every_turn_still_takes_one_queued_request_each_turn() {
+    let clock = Arc::new(EveryReadTicks {
+        inner: ManualClock::new(now_micros(), HEALTHY),
+    });
+    let s = loop_server(Arc::clone(&clock), fbx_budget::REQUEST_QUEUE).await;
+    let admin = connect(&s.parts.journal_admin).await;
+    hold_journal_inserts(&admin).await;
+    let taken = s.app.request_turns_for_test().len();
+    let holder = hold(&s.parts.journal_admin).await;
+    let held = open_in_task(&s, AccountId::new(1_000));
+    until_held(&admin).await;
+    let queued: Vec<_> = (0..8)
+        .map(|i| open_in_task(&s, AccountId::new(2_000 + i)))
+        .collect();
+    until_yielding("eight queued requests", || s.app.queued_for_test() >= 8).await;
+    let_go(&holder).await;
+    until_yielding("nine requests taken", || {
+        s.app.request_turns_for_test().len() >= taken + 9
+    })
+    .await;
+    let turns = s.app.request_turns_for_test();
+    let last: Vec<(u64, u64)> = turns.iter().skip(taken + 1).copied().collect();
+    assert_eq!(last.len(), 8, "{turns:?}");
+    for pair in last.windows(2) {
+        let [(turn, steps), (next_turn, next_steps)] = pair else {
+            unreachable!("windows of two")
+        };
+        assert_eq!(
+            (*next_turn, *next_steps),
+            (turn + 1, steps + 1),
+            "each turn steps once and takes one request: {last:?}"
+        );
+    }
+    drop((held, queued));
+}
+
+struct WakeTargets {
+    inner: ManualClock,
+    targets: Mutex<std::collections::BTreeSet<Duration>>,
+}
+
+impl WakeTargets {
+    fn count(&self) -> usize {
+        self.targets.lock().expect("the targets").len()
+    }
+}
+
+impl Clock for WakeTargets {
+    fn now(&self) -> UtcMicros {
+        self.inner.now()
+    }
+
+    fn monotonic(&self) -> Duration {
+        self.inner.monotonic()
+    }
+
+    fn health(&self) -> ClockHealth {
+        self.inner.health()
+    }
+
+    fn wake_at(&self, at: Duration) -> impl Future<Output = ()> + Send {
+        self.targets.lock().expect("the targets").insert(at);
+        self.inner.wake_at(at)
+    }
+}
+
+#[tokio::test]
+async fn the_loop_steps_once_per_clock_wake() {
+    let clock = Arc::new(WakeTargets {
+        inner: ManualClock::new(now_micros(), HEALTHY),
+        targets: Mutex::default(),
+    });
+    let s = loop_server(Arc::clone(&clock), fbx_budget::REQUEST_QUEUE).await;
+    let admin = connect(&s.parts.journal_admin).await;
+    until_yielding("the loop waits for its first wake", || clock.count() >= 1).await;
+    let began = clock.count();
+    let mut writes = Vec::new();
+    for i in 0..50_u128 {
+        clock.inner.advance(fbx_budget::TICK);
+        let rises = usize::try_from(i + 1).expect("a count");
+        until_yielding("the loop steps and waits for its next wake", || {
+            clock.count() >= began + rises
+        })
+        .await;
+        let account = AccountId::new(3_000 + i);
+        writes.push(open_in_task(&s, account));
+        tokio::time::timeout(GIVE_UP, async {
+            while opened(&journal_records(&admin).await, account).is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the write is journaled");
+    }
+    s.app.journal_head().await.expect("a later turn answers");
+    assert_eq!(
+        clock.count(),
+        began + 50,
+        "one step for each clock wake, none for a write"
+    );
+    clock.inner.advance(fbx_budget::ARCHIVE_EVERY);
+    for write in writes {
+        assert_eq!(write.await.expect("the write's task"), Ok(()));
+    }
+}
+
+#[tokio::test]
+async fn a_stop_signal_with_a_full_queue_ends_the_loop_before_any_queued_request() {
+    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+    let s = loop_server(Arc::clone(&clock), 8).await;
+    let admin = connect(&s.parts.journal_admin).await;
+    hold_journal_inserts(&admin).await;
+    let holder = hold(&s.parts.journal_admin).await;
+    let held = open_in_task(&s, AccountId::new(1_000));
+    until_held(&admin).await;
+    let accounts: Vec<AccountId> = (0..8).map(|i| AccountId::new(2_000 + i)).collect();
+    let queued: Vec<_> = accounts.iter().map(|a| open_in_task(&s, *a)).collect();
+    until_yielding("eight queued writes", || s.app.queued_for_test() == 8).await;
+    let mut ending = std::pin::pin!(s.app.shutdown());
+    assert!(
+        poll_once(&mut ending).await.is_none(),
+        "the loop is held, so the shutdown waits"
+    );
+    let_go(&holder).await;
+    assert_eq!(ending.await, Ok(()), "the lease is released");
+    for task in queued {
+        assert_eq!(task.await.expect("the write's task"), stopped());
+    }
+    drop(held);
+    let records = journal_records(&admin).await;
+    for a in &accounts {
+        assert_eq!(opened(&records, *a), None, "no queued write is journaled");
+    }
+    JournalDb::connect_with(
+        &s.parts.journal_url,
+        "next",
+        fbx_budget::MAX_LEASE,
+        JournalBounds::patient(),
+    )
+    .await
+    .expect("the next writer takes the released lease at once");
+}
+
+#[tokio::test]
+async fn a_request_queue_of_zero_is_refused_at_start() {
+    let p = parts().await;
+    let db = JournalDb::connect(&p.journal_url, "http", p.lease)
+        .await
+        .expect("the lease is free");
+    let writer = Writer::start(db, p.store.clone(), G1, now_micros(), TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("start");
+    let generation = writer.head().generation().get();
+    let refused = App::start(
+        writer,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+        Arc::new(FixedFeed::new(None)),
+        ServiceConfig {
+            seal_interval: Duration::from_hours(1),
+            custody_lease: fbx_budget::CUSTODY_LEASE,
+        },
+        Startup {
+            keys: fenced_keys(&p, generation).await,
+            journal: connect(&p.api_journal_url).await,
+            config: AppConfig {
+                request_queue: 0,
+                ..config()
+            },
+            backup: BackupSource::None,
+        },
+    )
+    .await
+    .expect_err("a queue of zero is refused");
+    assert!(refused.contains("request_queue"), "{refused}");
+}
+
+struct WakePolls {
+    inner: ManualClock,
+    polls: AtomicUsize,
+}
+
+impl WakePolls {
+    fn polls(&self) -> usize {
+        self.polls.load(Ordering::SeqCst)
+    }
+}
+
+impl Clock for WakePolls {
+    fn now(&self) -> UtcMicros {
+        self.inner.now()
+    }
+
+    fn monotonic(&self) -> Duration {
+        self.inner.monotonic()
+    }
+
+    fn health(&self) -> ClockHealth {
+        self.inner.health()
+    }
+
+    fn wake_at(&self, at: Duration) -> impl Future<Output = ()> + Send {
+        let inner = self.inner.wake_at(at);
+        async move {
+            let mut inner = std::pin::pin!(inner);
+            std::future::poll_fn(|cx| {
+                self.polls.fetch_add(1, Ordering::SeqCst);
+                inner.as_mut().poll(cx)
+            })
+            .await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_stopped_loop_never_polls_the_clocks_wake_and_stays_alive() {
+    let clock = Arc::new(WakePolls {
+        inner: ManualClock::new(now_micros(), HEALTHY),
+        polls: AtomicUsize::new(0),
+    });
+    let s = loop_server(Arc::clone(&clock), fbx_budget::REQUEST_QUEUE).await;
+    connect(&s.parts.journal_admin)
+        .await
+        .batch_execute(
+            "CREATE FUNCTION public.fbx_test_refuse() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN RAISE EXCEPTION 'refused by the test'; END $$; \
+             CREATE TRIGGER fbx_test_refuse BEFORE INSERT ON public.journal \
+             FOR EACH STATEMENT EXECUTE FUNCTION public.fbx_test_refuse();",
+        )
+        .await
+        .expect("a trigger that fails every commit");
+    s.app
+        .open_account(AccountId::new(5_000))
+        .await
+        .expect_err("the commit fails");
+    tokio::time::timeout(GIVE_UP, s.app.stopped())
+        .await
+        .expect("the writer stops");
+    let polls = clock.polls();
+    for i in 0..3 {
+        assert_eq!(
+            s.app.open_account(AccountId::new(5_001 + i)).await,
+            stopped()
+        );
+    }
+    assert_eq!(
+        clock.polls(),
+        polls,
+        "a stopped loop waits on its requests and its stop alone"
+    );
+    assert!(
+        !s.app.loop_ended_for_test(),
+        "the stopped loop still answers"
+    );
+}
+
+#[tokio::test]
+async fn a_stop_during_a_scheduled_step_takes_no_queued_request() {
+    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+    let s = loop_server(Arc::clone(&clock), 8).await;
+    let admin = connect(&s.parts.journal_admin).await;
+    let lease = connect(&s.parts.journal_admin).await;
+    lease
+        .batch_execute("BEGIN; SELECT * FROM public.lease WHERE id = 1 FOR UPDATE")
+        .await
+        .expect("the lease row is locked");
+    let before = clock.now_utc();
+    clock.advance(fbx_budget::MIN_SEAL_INTERVAL);
+    let after = clock.now_utc();
+    tokio::time::timeout(GIVE_UP, async {
+        loop {
+            let waiting: i64 = admin
+                .query_one(
+                    "SELECT count(*) FROM pg_stat_activity WHERE usename = $1 \
+                     AND wait_event_type = 'Lock'",
+                    &[&s.parts.role],
+                )
+                .await
+                .expect("a count")
+                .get(0);
+            if waiting > 0 {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the step's append waits on the lease row");
+    let account = AccountId::new(6_000);
+    let order = open_in_task(&s, account);
+    until_yielding("one queued write", || s.app.queued_for_test() == 1).await;
+    let mut ending = std::pin::pin!(s.app.shutdown());
+    assert!(
+        poll_once(&mut ending).await.is_none(),
+        "the step is held, so the shutdown waits"
+    );
+    lease.batch_execute("COMMIT").await.expect("the lock ends");
+    assert_eq!(ending.await, Ok(()));
+    assert_eq!(order.await.expect("the write's task"), stopped());
+    let records = journal_records(&admin).await;
+    assert_eq!(
+        scheduled_between(&records, before, after).len(),
+        1,
+        "the step's seal is journaled"
+    );
+    assert_eq!(opened(&records, account), None, "the queued write is not");
 }

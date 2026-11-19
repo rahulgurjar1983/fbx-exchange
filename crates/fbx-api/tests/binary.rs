@@ -348,7 +348,7 @@ async fn markets_answer(addr: SocketAddr) -> Option<(u16, String)> {
 
 impl Exchange {
     async fn start_again(&mut self, tracking: &str) {
-        tokio::time::sleep(LEASE_GONE).await;
+        fbx_test_db::advance_lease_clock(&self.journal_admin(), LEASE_GONE).await;
         self.set_tracking(tracking);
         self.child = spawn(&self.settings);
     }
@@ -410,6 +410,42 @@ impl Exchange {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         panic!("the binary never served");
+    }
+
+    fn journal_admin(&self) -> String {
+        let base = env("FBX_TEST_DATABASE_URL");
+        let (prefix, _) = base.rsplit_once('/').expect("a URL with a database");
+        let (_, name) = self
+            .journal_url
+            .rsplit_once('/')
+            .expect("a URL with a database");
+        format!("{prefix}/{name}")
+    }
+
+    fn signal(&self, name: &str) {
+        let pid = self.child.id().expect("the process runs");
+        let sent = std::process::Command::new("kill")
+            .arg(format!("-{name}"))
+            .arg(pid.to_string())
+            .status()
+            .expect("kill runs");
+        assert!(sent.success(), "kill -{name} {pid}: {sent}");
+    }
+
+    async fn exits_cleanly(&mut self) {
+        let exit = tokio::time::timeout(Duration::from_secs(30), self.child.wait())
+            .await
+            .expect("it exits within 30 s")
+            .expect("an exit status");
+        let mut stderr = String::new();
+        self.child
+            .stderr
+            .take()
+            .expect("stderr")
+            .read_to_string(&mut stderr)
+            .await
+            .expect("stderr reads");
+        assert!(exit.success(), "{exit}: {stderr}");
     }
 
     fn set_tracking(&self, line: &str) {
@@ -884,6 +920,38 @@ async fn a_restart_on_an_untrusted_clock_writes_nothing_until_the_clock_is_trust
     x.serving_after_a_killed_writer().await;
 }
 
+async fn released_on(signal: &str) {
+    let mut x = exchange(SYNCED).await;
+    x.serving().await;
+    x.signal(signal);
+    x.exits_cleanly().await;
+    x.child = spawn(&x.settings);
+    x.serving().await;
+}
+
+#[tokio::test]
+async fn a_terminated_exchange_releases_its_lease_and_the_next_starts_at_once() {
+    released_on("TERM").await;
+}
+
+#[tokio::test]
+async fn an_interrupted_exchange_releases_its_lease_and_the_next_starts_at_once() {
+    released_on("INT").await;
+}
+
+#[tokio::test]
+async fn a_killed_exchange_keeps_its_lease_until_the_lease_clock_passes_it() {
+    let mut x = exchange(SYNCED).await;
+    x.serving().await;
+    x.child.kill().await.expect("the first process stops");
+    x.child = spawn(&x.settings);
+    let stderr = x.exit().await;
+    assert!(stderr.contains("held by"), "{stderr}");
+    fbx_test_db::advance_lease_clock(&x.journal_admin(), LEASE_GONE).await;
+    x.child = spawn(&x.settings);
+    x.serving_after_a_killed_writer().await;
+}
+
 #[tokio::test]
 async fn a_launch_with_no_generation_given_draws_a_new_one() {
     let mut generations = Vec::new();
@@ -1148,7 +1216,7 @@ async fn a_clock_that_loses_trust_while_the_lease_is_taken_stops_the_start() {
     let mut x = exchange_with(SYNCED, &[("FBX_LEASE_MS", "15000")]).await;
     x.serving().await;
     x.child.kill().await.expect("the first process stops");
-    tokio::time::sleep(LEASE_GONE).await;
+    fbx_test_db::advance_lease_clock(&x.journal_admin(), LEASE_GONE).await;
     let base = env("FBX_TEST_DATABASE_URL");
     let (prefix, _) = base.rsplit_once('/').expect("a URL with a database");
     let (_, name) = x
@@ -1238,7 +1306,7 @@ async fn a_bucket_whose_answer_trickles_after_its_headers_stops_the_start() {
     })
     .await;
     x.child.kill().await.expect("the first process stops");
-    tokio::time::sleep(LEASE_GONE).await;
+    fbx_test_db::advance_lease_clock(&x.journal_admin(), LEASE_GONE).await;
     let trickling = format!("http://{}", trickling_bucket().await);
     x.settings.retain(|(k, _)| k != "AWS_ENDPOINT_URL");
     x.settings.push(("AWS_ENDPOINT_URL".to_owned(), trickling));

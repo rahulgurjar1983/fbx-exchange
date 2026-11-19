@@ -1051,6 +1051,10 @@ impl Clock for FlipClock {
         self.inner.monotonic()
     }
 
+    fn wake_at(&self, at: Duration) -> impl Future<Output = ()> + Send {
+        self.inner.wake_at(at)
+    }
+
     fn health(&self) -> ClockHealth {
         let left = self.healthy_reads.load(Ordering::SeqCst);
         if left == 0 {
@@ -1315,6 +1319,10 @@ impl Clock for TickClock {
 
     fn monotonic(&self) -> Duration {
         self.inner.monotonic()
+    }
+
+    fn wake_at(&self, at: Duration) -> impl Future<Output = ()> + Send {
+        self.inner.wake_at(at)
     }
 
     fn health(&self) -> ClockHealth {
@@ -1681,6 +1689,18 @@ impl Clock for RealClock {
 
     fn monotonic(&self) -> Duration {
         self.started.elapsed()
+    }
+
+    fn wake_at(&self, at: Duration) -> impl Future<Output = ()> + Send {
+        let deadline = self.started.checked_add(at);
+        async move {
+            match deadline {
+                Some(deadline) => {
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                }
+                None => std::future::pending().await,
+            }
+        }
     }
 
     fn health(&self) -> ClockHealth {
@@ -2162,6 +2182,10 @@ impl Clock for BackClock {
         self.inner.monotonic()
     }
 
+    fn wake_at(&self, at: Duration) -> impl Future<Output = ()> + Send {
+        self.inner.wake_at(at)
+    }
+
     fn health(&self) -> ClockHealth {
         self.inner.health()
     }
@@ -2269,6 +2293,10 @@ impl Clock for CheckedClock {
 
     fn monotonic(&self) -> Duration {
         self.inner.monotonic()
+    }
+
+    fn wake_at(&self, at: Duration) -> impl Future<Output = ()> + Send {
+        self.inner.wake_at(at)
     }
 
     fn health(&self) -> ClockHealth {
@@ -2644,5 +2672,38 @@ async fn the_service_passes_a_refusals_reason_on_and_answers_a_bare_refusal_ledg
         r.handle(Request::OpenAccount(ledger)).await,
         Err(Refusal::LedgerId),
         "a refusal with no reason is ledger_id"
+    );
+}
+
+struct Woken(AtomicUsize);
+
+impl std::task::Wake for Woken {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn a_manual_clock_wakes_a_waiter_at_its_time_and_not_before() {
+    let clock = ManualClock::new(UtcMicros::new(T0), HEALTHY);
+    let at = fbx_budget::TICK;
+    let woken = Arc::new(Woken(AtomicUsize::new(0)));
+    let waker = std::task::Waker::from(Arc::clone(&woken));
+    let mut cx = std::task::Context::from_waker(&waker);
+    let mut waiting = std::pin::pin!(clock.wake_at(at));
+    clock.advance(at.saturating_sub(Duration::from_micros(1)));
+    assert!(
+        waiting.as_mut().poll(&mut cx).is_pending(),
+        "a microsecond before its time the waiter still waits"
+    );
+    let before = woken.0.load(Ordering::SeqCst);
+    clock.advance(Duration::from_micros(1));
+    assert!(
+        woken.0.load(Ordering::SeqCst) > before,
+        "the advance that reaches its time wakes the waiter"
+    );
+    assert!(
+        waiting.as_mut().poll(&mut cx).is_ready(),
+        "at its time the waiter is ready"
     );
 }
