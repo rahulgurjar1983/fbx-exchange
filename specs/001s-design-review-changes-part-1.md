@@ -142,6 +142,19 @@ gives a lease back: `JournalDb` has no release.
    pull request names each test that keeps one. `binary.rs` does the same for its four `LEASE_GONE`
    waits.
 
+8. **The two-second confirmation test holds its lock outside the stamp read.**
+   `a_confirmation_that_cannot_commit_within_two_seconds_of_its_stamp_gives_up_by_then` in
+   `crates/fbx-server/tests/writer.rs` used to lock the lease row inside its stamp closure, so the
+   lock's set-up counted against `CHRONY_READ_BOUND`. On a loaded box the read ran past that bound
+   and the writer refused before any write, which failed the test in 2 of 10 full-suite runs. The
+   test now locks `public.journal` in `EXCLUSIVE` mode before `archive()`: the lease renewal and the
+   append's read of the journal's tail pass, and only the append's insert waits. It gains a lower
+   limit: the writer gives up no sooner than `CONFIRMED_WITHIN` less one and a half `COMMIT_MARGIN`
+   after the stamp. The test no longer shows that a confirmation's append checks the lease; rows 1.5
+   and 1.9 show that for `fbx_append`. Its upper limit still races real time: this code gives up
+   about 1,900 ms after the stamp, the limit is 2,100 ms, and a deadline counted from the append's
+   start gives up at 2,200 ms. Issue #163 tracks a version that compares bounds, not elapsed time.
+
 What a start finds:
 
 | Lease row at the start, judged by `public.fbx_now()` | `fbx_acquire` | `JournalDb::connect` | The binary |
@@ -231,7 +244,7 @@ would then pass.
 | 1.15 | Clean restarts in the writer tests no longer wait on the lease | `grep -c 'sleep(PAST_LEASE)' crates/fbx-server/tests/writer.rs` counts only the tests the pull request names under item 7 | A count of removed waits, not a proof; 1.1 to 1.13 are the proof |
 | 1.16 | Only the writer role can release | `a_role_that_is_not_the_writer_cannot_release_the_lease`: a login role with `CONNECT` alone calls `public.fbx_release` with the live epoch; it fails with SQLSTATE 42501 (permission denied), and the writer still appends | No `fbx_release`: the call fails with 42883 (no such function), not 42501 |
 | 1.17 | The lease functions keep their rights and their fixed path | `the_lease_functions_keep_definer_rights_and_a_fixed_search_path`: for `fbx_check_lease`, `fbx_acquire`, `fbx_renew` and `fbx_release`, `pg_proc.prosecdef` is true and `proconfig` is `search_path=pg_catalog, pg_temp`; four rows | Three rows: `fbx_release` does not exist |
-| 1.18 | A release after the lease lapsed is fenced | `a_release_after_its_lease_lapsed_is_fenced_and_changes_nothing`: `a` with `MAX_LEASE`; the clock moves by `MAX_LEASE`; no other writer starts; `a.release()` is fenced; the lease row reads as before the release (its expiry is not `-infinity`); `b` then connects at epoch + 1 | An `fbx_release` that checks the epoch alone releases here, and the row read fails |
+| 1.18 | A release after the lease lapsed is fenced | `a_release_after_its_lease_lapsed_is_fenced_and_changes_nothing`: `a` with `MAX_LEASE`; the clock moves by `MAX_LEASE`; no other writer starts; `a.release()` is fenced; the lease row reads as before the release (its expiry is not `-infinity`); `b` then connects at epoch + 1 | An `fbx_release` that checks the epoch alone releases here, so the test's `expect_err` on the release fails |
 
 ### Open questions
 
