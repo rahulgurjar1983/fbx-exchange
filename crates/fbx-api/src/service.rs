@@ -121,8 +121,9 @@ pub enum Refusal {
     /// The request opened an account whose id starts with `ff`, the ledgers' prefix, under
     /// record format 2 (spec 1c section 3).
     LedgerId,
-    /// A withdrawal refused by the writer.
-    Withdrawal(fbx_server::Reason),
+    /// A request or withdrawal call the writer refused, with the typed reason the route answers
+    /// by (spec 1o section 2; spec 1s section 4).
+    Typed(fbx_server::Reason),
     /// The writer failed and has stopped.
     Failed(String),
 }
@@ -1180,7 +1181,7 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
                 Ok(handled)
             }
             Err(e) if e.is_input() => Err(Refusal::Invalid),
-            Err(e) if e.is_refused() => Err(Refusal::LedgerId),
+            Err(e) if e.is_refused() => Err(e.reason().map_or(Refusal::LedgerId, Refusal::Typed)),
             Err(e) => Err(failed(e)),
         }
     }
@@ -1250,7 +1251,7 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
                 Ok((id, head, before != head))
             }
             Err(e) => match e.reason() {
-                Some(reason) => Err(Refusal::Withdrawal(reason)),
+                Some(reason) => Err(Refusal::Typed(reason)),
                 None => Err(failed(e)),
             },
         }
@@ -1314,7 +1315,7 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
                 Ok((id, head, before != head))
             }
             Err(e) => match e.reason() {
-                Some(reason) => Err(Refusal::Withdrawal(reason)),
+                Some(reason) => Err(Refusal::Typed(reason)),
                 None => Err(failed(e)),
             },
         }

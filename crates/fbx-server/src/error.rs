@@ -11,8 +11,9 @@ pub struct WriterError {
     kind: Kind,
 }
 
-/// Why the writer's request or cancel call refused a withdrawal (spec 1o section 2, "Typed
-/// outcomes"): what a route answers by, so it never reads a refusal's text.
+/// Why the writer refused a withdrawal call (spec 1o section 2, "Typed outcomes") or a request
+/// on a mainnet journal (spec 1s section 4): what a route answers by, so it never reads a
+/// refusal's text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reason {
     /// The account used the `client_id` before with another rail, `to` or amount.
@@ -32,6 +33,12 @@ pub enum Reason {
     NoWithdrawal,
     /// The withdrawal is `sending` or later, so no longer `requested`.
     NotRequested,
+    /// A mainnet journal has not enrolled the account.
+    NotEnrolled,
+    /// A rail is closing, so a mainnet journal accepts no order.
+    Closing,
+    /// A mainnet journal takes only account openings and orders from accounts.
+    Mainnet,
 }
 
 #[derive(Debug)]
@@ -73,6 +80,17 @@ impl WriterError {
             Kind::Refused(detail, _) => Self {
                 kind: Kind::Refused(detail, Some(reason)),
             },
+            kind => Self { kind },
+        }
+    }
+
+    /// A refusal raised after a change: an [`WriterError::unexpected`] error, so the writer
+    /// stops. Any other error as it is.
+    pub(crate) fn after_change(e: Self) -> Self {
+        match e.kind {
+            Kind::Refused(detail, _) => {
+                Self::unexpected(format!("refused after a change: {detail}"))
+            }
             kind => Self { kind },
         }
     }
@@ -132,8 +150,8 @@ impl WriterError {
         }
     }
 
-    /// The typed reason of a refusal of the writer's withdrawal request or cancel call, if it
-    /// has one: any other refusal, and any other error, has none.
+    /// The typed reason of a refusal, if it has one: a refusal raised without one, and any other
+    /// error, has none.
     #[must_use]
     pub const fn reason(&self) -> Option<Reason> {
         match self.kind {
@@ -235,5 +253,21 @@ impl From<ClearError> for WriterError {
         Self {
             kind: Kind::Clear(e),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refusals_reason_is_the_one_it_was_given_not_its_text() {
+        let given = WriterError::refused_as(
+            Reason::Closing,
+            "a mainnet action by an account that is not enrolled",
+        );
+        assert_eq!(given.reason(), Some(Reason::Closing), "{given}");
+        let bare = WriterError::refused("mainnet custody state is not implemented");
+        assert_eq!(bare.reason(), None, "{bare}");
     }
 }
