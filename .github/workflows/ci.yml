@@ -147,6 +147,7 @@ jobs:
           python3 -I check/try_page_sync_selftest.py
           check/host_key_selftest.sh
           check/timing_literals_selftest.sh
+          check/sleep_lint_selftest.sh
           check/docker_smoke_selftest.sh
           check/storage_setup_selftest.sh
           check/databases_setup_selftest.sh
