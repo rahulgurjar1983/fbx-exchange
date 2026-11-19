@@ -11,7 +11,7 @@ use aws_sdk_s3::types::{
 use ed25519_dalek::{Signer, SigningKey};
 use fbx_core::engine::{BTC_FAUCET_SATS, Place, Reject, Reply, TimeInForce, USDT_FAUCET_MICROS};
 use fbx_core::{AccountId, Lots, OrderId, Price, Rotation, Side};
-use fbx_io::{JournalDb, SegmentStore, install};
+use fbx_io::{JournalBounds, JournalDb, SegmentStore, install};
 use fbx_journal::{
     AdjustReason, Asset, AssetLimits, AttemptKind, Block, Body, BroadcastResult, Chain, Checkpoint,
     Custody, CustodyBalance, CustodyEvent, Feed, FinalOut, Generation, Identity, Ledger, Limits,
@@ -6045,7 +6045,7 @@ fn completed_body(id: u64, attempt: u64, occurrence: u64, height: u64) -> Body {
 async fn a_completion_takes_the_hold_books_the_fee_and_pays_the_network_fee_from_the_fee_coins_house()
  {
     let w = world().await;
-    let (mut writer, id) = two_attempts(&w).await;
+    let (mut writer, id) = Box::pin(two_attempts(&w)).await;
     for (name, result) in [
         (
             "a network_fee other than the attempt's",
@@ -6153,7 +6153,7 @@ async fn a_usdt_completion_pays_its_network_fee_from_the_eth_house() {
 #[tokio::test]
 async fn a_paid_twice_takes_the_amount_into_debt_and_a_plain_reopening_reverses_a_completion() {
     let w = world().await;
-    let (mut writer, id) = two_attempts(&w).await;
+    let (mut writer, id) = Box::pin(two_attempts(&w)).await;
     complete(&mut writer, id, 1, 1, 210)
         .await
         .expect("attempt 1 final");
@@ -6244,7 +6244,7 @@ async fn a_paid_twice_takes_the_amount_into_debt_and_a_plain_reopening_reverses_
 #[tokio::test]
 async fn a_paid_twice_attempt_completes_only_through_a_three_record_reopening() {
     let w = world().await;
-    let (mut writer, id) = two_attempts(&w).await;
+    let (mut writer, id) = Box::pin(two_attempts(&w)).await;
     complete(&mut writer, id, 1, 1, 210)
         .await
         .expect("attempt 1 final");
@@ -6436,7 +6436,7 @@ async fn a_forged_completion_or_paid_twice_record_is_refused_on_replay_at_its_ow
         "a completion of an occurrence the writer would not allocate",
     ] {
         let w = world().await;
-        let (mut writer, id) = two_attempts(&w).await;
+        let (mut writer, id) = Box::pin(two_attempts(&w)).await;
         let forged = match name {
             "a completion whose network_fee is not its attempt's" => {
                 vec![(
@@ -6581,7 +6581,7 @@ async fn paid_twice_records_their_reversals_and_the_three_record_reopening_move_
 #[tokio::test]
 async fn with_two_live_paid_twice_records_a_reopening_completes_the_lower_attempt() {
     let w = world().await;
-    let (mut writer, id) = two_attempts(&w).await;
+    let (mut writer, id) = Box::pin(two_attempts(&w)).await;
     prepare(&mut writer, attempt(id, 3, AttemptKind::Bump, 3))
         .await
         .expect("a second bump");
@@ -6661,7 +6661,7 @@ async fn unfail(w: &mut Writer, id: u64, occurrence: u64) -> Result<Position, Wr
 /// [`two_attempts`] with a third attempt, a cancel (txid 3, network fee 1,410) that spent the
 /// coins of both.
 async fn cancelled_attempts(w: &World) -> (Writer, u64) {
-    let (mut writer, id) = two_attempts(w).await;
+    let (mut writer, id) = Box::pin(two_attempts(w)).await;
     prepare(&mut writer, attempt(id, 3, AttemptKind::Cancel, 3))
         .await
         .expect("a cancel");
@@ -6734,7 +6734,7 @@ async fn fail_and_reverse_again(writer: &mut Writer, id: u64, reversal: Position
 async fn a_failure_returns_the_hold_and_the_house_pays_its_network_fee_and_a_reversal_undoes_both()
 {
     let w = world().await;
-    let (mut writer, id) = cancelled_attempts(&w).await;
+    let (mut writer, id) = Box::pin(cancelled_attempts(&w)).await;
     refuse_bad_failures(&mut writer, id).await;
     let count = writer.records().await.expect("records").len();
     let failure = fail(&mut writer, id, proof(&[1, 2], 3, 215), 1_410)
@@ -6838,7 +6838,7 @@ async fn a_failure_returns_the_hold_and_the_house_pays_its_network_fee_and_a_rev
 #[tokio::test]
 async fn a_failure_pays_the_accounts_debt_first_and_its_reversal_takes_the_hold_into_debt() {
     let w = world().await;
-    let (mut writer, id) = cancelled_attempts(&w).await;
+    let (mut writer, id) = Box::pin(cancelled_attempts(&w)).await;
     remove(&mut writer, &btc(ADDRESS_A, 50_000, 1), 1)
         .await
         .expect("the credit is removed, 20,000 free and 30,000 into debt");
@@ -6878,7 +6878,7 @@ async fn a_failure_pays_the_accounts_debt_first_and_its_reversal_takes_the_hold_
 #[tokio::test]
 async fn a_failure_spent_by_two_of_our_cancels_charges_both_their_fees() {
     let w = world().await;
-    let (mut writer, id) = cancelled_attempts(&w).await;
+    let (mut writer, id) = Box::pin(cancelled_attempts(&w)).await;
     send(&mut writer, id, 3, 3)
         .await
         .expect("the first cancel sent");
@@ -6978,7 +6978,7 @@ async fn a_usdt_failure_charges_the_eth_house_and_its_reversal_returns_the_fee()
 #[tokio::test]
 async fn a_failure_whose_spenders_are_none_of_ours_has_no_network_fee() {
     let w = world().await;
-    let (mut writer, id) = two_attempts(&w).await;
+    let (mut writer, id) = Box::pin(two_attempts(&w)).await;
     refused(
         "a fee of 1 with no spender ours",
         fail(&mut writer, id, proof(&[1, 2], 9, 215), 1).await,
@@ -7005,7 +7005,7 @@ async fn a_forged_failure_record_is_refused_on_replay_at_its_own_record() {
         "a failure whose proof misses an attempt",
     ] {
         let w = world().await;
-        let (writer, id) = cancelled_attempts(&w).await;
+        let (writer, id) = Box::pin(cancelled_attempts(&w)).await;
         let (attempts, network_fee) = if name.contains("misses") {
             (vec![1], 1_410)
         } else {
@@ -13743,7 +13743,7 @@ async fn refused_frozen_then_paused(writer: &mut Writer, at: u64) {
 #[tokio::test]
 async fn each_refusal_of_a_request_has_its_reason_and_of_two_the_one_decided_first_answers() {
     let w = world().await;
-    let mut writer = order_writer(&w).await;
+    let mut writer = Box::pin(order_writer(&w)).await;
     let (t, next) = (T0 + 3_000, T0 + DAY);
     refused_for(&mut writer, &refusals_alone(t)).await;
     change(&mut writer, &btc_exchange_day(Some(20_000)), 1)
@@ -14447,4 +14447,45 @@ async fn pilot_inventory_writes_and_survives_restart_by_replay() {
     .expect("replay");
     assert!(!writer.owner_wallet_active(rail, address, before));
     assert!(writer.owner_wallet_active(rail, address, deadline));
+}
+
+#[tokio::test]
+async fn a_writer_whose_transaction_bound_fires_stops() {
+    let w = world().await;
+    let bounds = JournalBounds {
+        transaction: JournalBounds::PRODUCTION.transaction * 2,
+        ..JournalBounds::patient()
+    };
+    let db = JournalDb::connect_with(&w.writer_url, "a", LEASE, bounds)
+        .await
+        .expect("the lease is free");
+    assert_eq!(
+        db.timeout_ms_for_test("transaction_timeout").await,
+        i64::try_from(bounds.transaction.as_millis()).expect("milliseconds fit i64")
+    );
+    let mut writer = Writer::start(
+        db,
+        w.store.clone(),
+        G1,
+        UtcMicros::new(T0),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("start");
+    let mut admin = connect(&w.admin_url).await;
+    let txn = admin.transaction().await.expect("begin");
+    txn.execute("SELECT epoch FROM lease WHERE id = 1 FOR UPDATE", &[])
+        .await
+        .expect("the admin session holds the lease row");
+    let e = writer
+        .renew()
+        .await
+        .expect_err("the server ends the session at its transaction bound");
+    assert!(e.is_fenced(), "{e}");
+    assert!(!e.is_refused(), "{e}");
+    assert!(!e.to_string().contains("gave no answer"), "{e}");
+    assert!(writer.is_stopped());
+    txn.rollback()
+        .await
+        .expect("the admin session lets the row go");
 }

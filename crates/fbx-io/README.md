@@ -16,11 +16,17 @@ lease, and segment storage in a write-once S3 bucket.
   functions' search path, and no role may create temporary tables or objects in `public`.
 - A contender facing a live lease is refused at once. One facing an expired lease waits for
   in-flight writers; after 5 seconds it ends the sessions that block it (found by
-  `pg_blocking_pids`) whose transactions are older than 2 seconds, since a session can lift its
-  own timeout. `install` refuses a role that already exists and makes the role with no
+  `pg_blocking_pids`) whose transactions are older than its own transaction bound, since a
+  session can lift its own timeout. `install` refuses a role that already exists and makes the role with no
   inherited privileges.
 - [`JournalDb`] is the writer's side: it takes the lease, renews it, appends and defines
   segments, and reads segments back from their rows.
+- [`JournalBounds`] are its three time bounds, set once at connect: the client's bound on each
+  statement, the server's on each transaction after the lease is taken, and the server's on
+  the transaction that takes the lease. [`JournalDb::connect`] runs on
+  [`JournalBounds::PRODUCTION`] (2.5 s, 2 s and 8 s, from `fbx-budget`); a test sets its own
+  with [`JournalDb::connect_with`], which refuses a bound under 1 ms or above the longest
+  lease, or a transaction bound not under the statement bound.
 
 - [`SegmentStore`] puts each segment create-only (`If-None-Match: *`) with a SHA-256 checksum
   that S3 checks. If the key is taken, it compares the bytes: the same bytes are fine (a second
