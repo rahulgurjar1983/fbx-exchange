@@ -809,8 +809,10 @@ fn same_day(kept: Option<(u64, u128)>, day: u64) -> u128 {
     kept.filter(|(d, _)| *d == day).map_or(0, |(_, sum)| sum)
 }
 
-/// The UTC day of a record's time: the day a withdrawal request counts toward.
-pub(crate) const fn utc_day(time: UtcMicros) -> u64 {
+/// The UTC day of a record's time: the day a withdrawal request counts toward, and the day a
+/// faucet claim is for.
+#[must_use]
+pub const fn utc_day(time: UtcMicros) -> u64 {
     time.get() / 86_400_000_000
 }
 
@@ -4505,6 +4507,25 @@ mod tests {
         fn journal(&mut self) -> Option<&mut fbx_io::JournalDb> {
             None
         }
+    }
+
+    #[test]
+    fn the_utc_day_turns_at_midnight() {
+        assert_eq!(
+            crate::utc_day(UtcMicros::new(1_794_096_000_000_000)),
+            20_765,
+            "2026-11-08T00:00:00Z"
+        );
+        assert_eq!(
+            crate::utc_day(UtcMicros::new(1_794_182_399_999_999)),
+            20_765,
+            "2026-11-08T23:59:59.999999Z"
+        );
+        assert_eq!(
+            crate::utc_day(UtcMicros::new(1_794_182_400_000_000)),
+            20_766,
+            "2026-11-09T00:00:00Z"
+        );
     }
 
     fn pilot_records() -> Vec<Record> {

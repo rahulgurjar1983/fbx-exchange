@@ -16,7 +16,7 @@ pub use error::{Reason, WriterError};
 pub use ledgers::{
     AttemptView, AuthorizationView, ChainReading, Cut, DepositState, DepositView, Disposed,
     DispositionView, FailureView, KeyView, Landing, OutcomeView, RailState, Watch, WithdrawalState,
-    WithdrawalView, identity_json,
+    WithdrawalView, identity_json, utc_day,
 };
 pub use snapshot::FORMAT as SNAPSHOT_FORMAT;
 pub use writer::{AddressAsk, Handled, Markets, PUBLISHED_PAGE, RULE_VERSION, Request, Writer};
