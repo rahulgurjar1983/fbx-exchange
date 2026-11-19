@@ -142,6 +142,19 @@ gives a lease back: `JournalDb` has no release.
    pull request names each test that keeps one. `binary.rs` does the same for its four `LEASE_GONE`
    waits.
 
+8. **The two-second confirmation test holds its lock outside the stamp read.**
+   `a_confirmation_that_cannot_commit_within_two_seconds_of_its_stamp_gives_up_by_then` in
+   `crates/fbx-server/tests/writer.rs` used to lock the lease row inside its stamp closure, so the
+   lock's set-up counted against `CHRONY_READ_BOUND`. On a loaded box the read ran past that bound
+   and the writer refused before any write, which failed the test in 2 of 10 full-suite runs. The
+   test now locks `public.journal` in `EXCLUSIVE` mode before `archive()`: the lease renewal and the
+   append's read of the journal's tail pass, and only the append's insert waits. It gains a lower
+   limit: the writer gives up no sooner than `CONFIRMED_WITHIN` less one and a half `COMMIT_MARGIN`
+   after the stamp. The test no longer shows that a confirmation's append checks the lease; rows 1.5
+   and 1.9 show that for `fbx_append`. Its upper limit still races real time: this code gives up
+   about 1,900 ms after the stamp, the limit is 2,100 ms, and a deadline counted from the append's
+   start gives up at 2,200 ms. Issue #163 tracks a version that compares bounds, not elapsed time.
+
 What a start finds:
 
 | Lease row at the start, judged by `public.fbx_now()` | `fbx_acquire` | `JournalDb::connect` | The binary |
@@ -207,14 +220,17 @@ created it.
 ### Done when
 
 Tests in `crates/fbx-io/tests/db.rs` unless named. None sleeps or adds a timing literal: lengths
-come from each file's `LEASE` or `SHORT` constants and `fbx_budget`.
+come from each file's `LEASE` or `SHORT` constants and `fbx_budget`. The new lease tests in `db.rs`
+take `fbx_budget::MAX_LEASE` as the lease length and as the clock's step, not `SHORT`: under a 2 s
+lease a slow box lets the lease lapse on real time, and a build whose helper leaves the clock alone
+would then pass.
 
 | # | Rule | Test | Fails without the code because |
 | --- | --- | --- | --- |
 | 1.1 | In production the lease clock is the database's clock | `the_lease_clock_reads_the_database_clock`: on the admin's session (the owner: `fbx_now` is revoked from `PUBLIC` and granted to no role, and the lease functions reach it as their definer), `clock_timestamp()`, then `public.fbx_now()`, then `clock_timestamp()`, in three statements; the middle one lies between the other two | `fbx_now` does not exist |
-| 1.2 | A moved lease clock expires a lease with no wait | `an_expired_lease_is_taken_once_the_lease_clock_passes_it`: writer `a` with `SHORT`, `advance_lease_clock(SHORT)`, writer `b` connects at epoch + 1, `a`'s append is fenced | No helper; without it the lease is live and `b` is refused `held` |
-| 1.3 | Replacing the clock reaches sessions that already used it | `a_moved_lease_clock_is_seen_by_a_session_that_read_it_before`: `a` renews, the clock moves past its lease, `a`'s next renew is fenced | As 1.2 |
-| 1.4 | A released lease is taken at once | `a_released_lease_is_taken_at_once_by_the_next_writer`: `a.release()`, then `b` connects at epoch + 1 with no wait | No `release` |
+| 1.2 | A moved lease clock expires a lease with no wait | `an_expired_lease_is_taken_once_the_lease_clock_passes_it`: writer `a` with `MAX_LEASE`; the admin reads `clock_timestamp()` as `t0` and the lease row; `advance_lease_clock(MAX_LEASE)`; the lease row reads the same, and `public.fbx_now() >= t0 + MAX_LEASE` (a lower limit, so load cannot fail it); writer `b` connects at epoch + 1, `a`'s append is fenced | No helper; without it the lease is live and `b` is refused `held`. A helper that leaves the clock alone and writes the lease row instead (the way "Existing tool or standard considered" rejects) fails the two reads |
+| 1.3 | Replacing the clock reaches sessions that already used it | `a_moved_lease_clock_is_seen_by_a_session_that_read_it_before`: `a` renews; the lease row is read; the clock moves past its lease; the lease row reads the same; `a`'s next renew is fenced. The same lease row before and after means only the moved clock can have fenced it | As 1.2 |
+| 1.4 | A released lease is taken at once | `a_released_lease_is_taken_at_once_by_the_next_writer`: `a.release()`; the lease row reads `a`'s epoch, holder `a` and `-infinity`; then `b` connects at epoch + 1 with no wait | No `release`. An `fbx_release` that writes a finite past time fails the row read |
 | 1.5 | A released writer is fenced | `a_writer_that_released_its_lease_cannot_write`: after release, the old epoch's raw `fbx_append` and `fbx_renew` fail `FB002` | No `fbx_release` |
 | 1.6 | A release by a writer that lost its lease changes nothing | `a_release_after_a_takeover_is_fenced_and_leaves_the_new_lease`: clock moved, `b` takes over, `a.release()` is fenced, `b` still appends | No `release` |
 | 1.7 | An unexpired lease is refused at once | Existing `a_live_lease_cannot_be_taken` (`:186`) stays green | Not new |
@@ -228,6 +244,7 @@ come from each file's `LEASE` or `SHORT` constants and `fbx_budget`.
 | 1.15 | Clean restarts in the writer tests no longer wait on the lease | `grep -c 'sleep(PAST_LEASE)' crates/fbx-server/tests/writer.rs` counts only the tests the pull request names under item 7 | A count of removed waits, not a proof; 1.1 to 1.13 are the proof |
 | 1.16 | Only the writer role can release | `a_role_that_is_not_the_writer_cannot_release_the_lease`: a login role with `CONNECT` alone calls `public.fbx_release` with the live epoch; it fails with SQLSTATE 42501 (permission denied), and the writer still appends | No `fbx_release`: the call fails with 42883 (no such function), not 42501 |
 | 1.17 | The lease functions keep their rights and their fixed path | `the_lease_functions_keep_definer_rights_and_a_fixed_search_path`: for `fbx_check_lease`, `fbx_acquire`, `fbx_renew` and `fbx_release`, `pg_proc.prosecdef` is true and `proconfig` is `search_path=pg_catalog, pg_temp`; four rows | Three rows: `fbx_release` does not exist |
+| 1.18 | A release after the lease lapsed is fenced | `a_release_after_its_lease_lapsed_is_fenced_and_changes_nothing`: `a` with `MAX_LEASE`; the clock moves by `MAX_LEASE`; no other writer starts; `a.release()` is fenced; the lease row reads as before the release (its expiry is not `-infinity`); `b` then connects at epoch + 1 | An `fbx_release` that checks the epoch alone releases here, so the test's `expect_err` on the release fails |
 
 ### Open questions
 
