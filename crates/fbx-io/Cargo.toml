@@ -22,6 +22,7 @@ tokio = { version = "1", features = ["macros", "rt", "time"] }
 tokio-postgres = "0.7"
 
 [dev-dependencies]
+fbx-io = { path = ".", features = ["test-util"] }
 fbx-test-db = { path = "../fbx-test-db" }
 aws-sdk-s3 = { version = "1.157.0", default-features = false, features = ["rt-tokio", "default-https-client", "http-1x", "behavior-version-latest"] }
 rand = "0.9"

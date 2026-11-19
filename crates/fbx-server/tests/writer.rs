@@ -11,7 +11,7 @@ use aws_sdk_s3::types::{
 use ed25519_dalek::{Signer, SigningKey};
 use fbx_core::engine::{BTC_FAUCET_SATS, Place, Reject, Reply, TimeInForce, USDT_FAUCET_MICROS};
 use fbx_core::{AccountId, Lots, OrderId, Price, Rotation, Side};
-use fbx_io::{JournalDb, SegmentStore, install};
+use fbx_io::{JournalBounds, JournalDb, SegmentStore, install};
 use fbx_journal::{
     AdjustReason, Asset, AssetLimits, AttemptKind, Block, Body, BroadcastResult, Chain, Checkpoint,
     Custody, CustodyBalance, CustodyEvent, Feed, FinalOut, Generation, Identity, Ledger, Limits,
@@ -14447,4 +14447,45 @@ async fn pilot_inventory_writes_and_survives_restart_by_replay() {
     .expect("replay");
     assert!(!writer.owner_wallet_active(rail, address, before));
     assert!(writer.owner_wallet_active(rail, address, deadline));
+}
+
+#[tokio::test]
+async fn a_writer_whose_transaction_bound_fires_stops() {
+    let w = world().await;
+    let bounds = JournalBounds {
+        transaction: fbx_budget::TICK,
+        ..JournalBounds::patient()
+    };
+    let db = JournalDb::connect_with(&w.writer_url, "a", LEASE, bounds)
+        .await
+        .expect("the lease is free");
+    assert_eq!(
+        db.timeout_ms_for_test("transaction_timeout").await,
+        i64::try_from(fbx_budget::TICK.as_millis()).expect("milliseconds fit i64")
+    );
+    let mut writer = Writer::start(
+        db,
+        w.store.clone(),
+        G1,
+        UtcMicros::new(T0),
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("start");
+    let mut admin = connect(&w.admin_url).await;
+    let txn = admin.transaction().await.expect("begin");
+    txn.execute("SELECT epoch FROM lease WHERE id = 1 FOR UPDATE", &[])
+        .await
+        .expect("the admin session holds the lease row");
+    let e = writer
+        .renew()
+        .await
+        .expect_err("the server ends the session at its transaction bound");
+    assert!(e.is_fenced(), "{e}");
+    assert!(!e.is_refused(), "{e}");
+    assert!(!e.to_string().contains("gave no answer"), "{e}");
+    assert!(writer.is_stopped());
+    txn.rollback()
+        .await
+        .expect("the admin session lets the row go");
 }

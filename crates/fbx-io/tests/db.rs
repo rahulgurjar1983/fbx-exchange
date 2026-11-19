@@ -2,8 +2,9 @@
 
 use std::time::{Duration, Instant};
 
+use fbx_budget::{ACQUIRE_POLL, BLOCKER_GRACE, MAX_LEASE, TICK};
 use fbx_core::AccountId;
-use fbx_io::{JournalDb, install};
+use fbx_io::{JournalBounds, JournalDb, install};
 use fbx_journal::{
     Asset, Body, Chain, Custody, CustodyBalance, Generation, OperatorKey, Rail, Record,
     RecordFormat, Segment, UtcMicros,
@@ -2044,4 +2045,206 @@ async fn database_refuses_a_format_upgrade_naming_mainnet_rails() {
     )
     .await;
     assert_eq!(w.tail().await.expect("tail").expect("a tail"), tail);
+}
+
+fn millis(bound: Duration) -> i64 {
+    i64::try_from(bound.as_millis()).expect("a bound in milliseconds fits i64")
+}
+
+async fn lease_row(admin: &Client) -> (i64, String, String) {
+    let row = admin
+        .query_one(
+            "SELECT epoch, holder, expires_at::text FROM lease WHERE id = 1",
+            &[],
+        )
+        .await
+        .expect("the lease row");
+    (row.get(0), row.get(1), row.get(2))
+}
+
+#[tokio::test]
+async fn a_journal_session_runs_under_the_production_bounds_by_default() {
+    let db = fresh().await;
+    let w = writer(&db, "a", Duration::from_secs(30)).await;
+    assert_eq!(w.bounds(), JournalBounds::PRODUCTION);
+    assert_eq!(
+        w.timeout_ms_for_test("transaction_timeout").await,
+        millis(fbx_budget::WRITER_TRANSACTION_BOUND)
+    );
+}
+
+#[tokio::test]
+async fn a_set_transaction_bound_is_the_sessions_own_and_survives_a_confirmation_append() {
+    let db = fresh().await;
+    let bounds = JournalBounds::patient();
+    let mut w = JournalDb::connect_with(&db.writer_url, "a", Duration::from_secs(30), bounds)
+        .await
+        .expect("the lease is free");
+    assert_eq!(w.bounds(), bounds);
+    assert_eq!(
+        w.timeout_ms_for_test("transaction_timeout").await,
+        millis(bounds.transaction),
+        "after connect"
+    );
+    let margin = bounds.transaction / 2;
+    let deadline = std::time::Instant::now() + bounds.transaction;
+    assert!(
+        w.append_by(&records(3), deadline, margin)
+            .await
+            .expect("the confirmation append"),
+        "appended"
+    );
+    assert_eq!(
+        w.timeout_ms_for_test("transaction_timeout").await,
+        millis(bounds.transaction),
+        "after the confirmation append"
+    );
+}
+
+#[tokio::test]
+async fn a_statement_past_its_set_bound_fails_with_no_answer_naming_that_bound() {
+    let db = fresh().await;
+    let (scheme, rest) = db.writer_url.split_once("://").expect("a URL");
+    let (credentials, rest) = rest.split_once('@').expect("credentials");
+    let (host, database) = rest.split_once('/').expect("a database");
+    let stalled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let proxy = stalling_proxy(host.to_owned(), std::sync::Arc::clone(&stalled)).await;
+    let through = format!("{scheme}://{credentials}@{proxy}/{database}");
+    let bounds = JournalBounds {
+        statement: TICK,
+        transaction: TICK / 2,
+        ..JournalBounds::patient()
+    };
+    let journal = JournalDb::connect_with(&through, "a", Duration::from_secs(30), bounds)
+        .await
+        .expect("the lease is free");
+    stalled.store(true, std::sync::atomic::Ordering::SeqCst);
+    let err = tokio::time::timeout(JournalBounds::PRODUCTION.statement * 4, journal.tail())
+        .await
+        .expect("the statement gives up on its own")
+        .expect_err("no answer is an error");
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "storage: the journal database gave no answer in {} ms",
+            TICK.as_millis()
+        )
+    );
+}
+
+#[tokio::test]
+async fn journal_bounds_out_of_range_are_refused_before_connecting() {
+    let db = fresh().await;
+    let admin = connect(&db.admin_url).await;
+    let before = lease_row(&admin).await;
+    let patient = JournalBounds::patient();
+    let past = MAX_LEASE + TICK;
+    for (what, bounds) in [
+        (
+            "a zero statement bound",
+            JournalBounds {
+                statement: Duration::ZERO,
+                ..patient
+            },
+        ),
+        (
+            "a zero transaction bound",
+            JournalBounds {
+                transaction: Duration::ZERO,
+                ..patient
+            },
+        ),
+        (
+            "a zero acquire bound",
+            JournalBounds {
+                acquire: Duration::ZERO,
+                ..patient
+            },
+        ),
+        (
+            "a transaction bound under 1 ms",
+            JournalBounds {
+                transaction: TICK / 100,
+                ..patient
+            },
+        ),
+        (
+            "a statement bound above the longest lease",
+            JournalBounds {
+                statement: past,
+                ..patient
+            },
+        ),
+        (
+            "a transaction bound above the longest lease",
+            JournalBounds {
+                statement: past + TICK,
+                transaction: past,
+                ..patient
+            },
+        ),
+        (
+            "an acquire bound above the longest lease",
+            JournalBounds {
+                acquire: past,
+                ..patient
+            },
+        ),
+        (
+            "a transaction bound equal to the statement bound",
+            JournalBounds {
+                transaction: patient.statement,
+                ..patient
+            },
+        ),
+        (
+            "a transaction bound above the statement bound",
+            JournalBounds {
+                statement: patient.transaction,
+                transaction: patient.statement,
+                ..patient
+            },
+        ),
+    ] {
+        let err = JournalDb::connect_with(&db.writer_url, "a", Duration::from_secs(30), bounds)
+            .await
+            .expect_err(what);
+        assert!(err.is_invalid(), "{what}: {err}");
+    }
+    assert_eq!(lease_row(&admin).await, before);
+}
+
+#[tokio::test]
+async fn a_takeover_leaves_a_blocking_session_younger_than_its_own_transaction_bound() {
+    let db = fresh().await;
+    let mut held = connect(&db.writer_url).await;
+    held.batch_execute("SET transaction_timeout = 0")
+        .await
+        .expect("a session may lift its own default before it begins");
+    let a = writer(&db, "a", SHORT).await;
+    let txn = held.transaction().await.expect("begin");
+    txn.execute("SELECT fbx_append($1, ARRAY[]::text[])", &[&a.epoch()])
+        .await
+        .expect("holds the lease row");
+    tokio::time::sleep(PAST_SHORT).await;
+    let admin = connect(&db.admin_url).await;
+    let before = lease_row(&admin).await;
+    let bounds = JournalBounds {
+        acquire: BLOCKER_GRACE + ACQUIRE_POLL * 2,
+        ..JournalBounds::patient()
+    };
+    let err = JournalDb::connect_with(&db.writer_url, "b", Duration::from_secs(30), bounds)
+        .await
+        .expect_err("the contender's acquire bound ends its wait");
+    assert!(
+        err.is_fenced(),
+        "the acquire bound ended the session: {err}"
+    );
+    txn.execute("SELECT 1", &[])
+        .await
+        .expect("the blocking session is still alive");
+    assert_eq!(lease_row(&admin).await, before);
+    txn.commit()
+        .await
+        .expect("the blocking session's transaction commits");
 }
