@@ -46,8 +46,23 @@ impl axum_server::AddrListener<tokio::net::TcpStream, Peer> for ObservedListener
 
 pub(crate) struct Bound {
     name: &'static str,
+    address: SocketAddr,
     socket: std::net::TcpListener,
     tls: Option<Arc<rustls::ServerConfig>>,
+}
+
+impl Bound {
+    pub(crate) fn setting(&self) -> String {
+        if self.name == "FBX_LISTEN" {
+            self.name.to_owned()
+        } else {
+            format!("FBX_{}_LISTEN", self.name)
+        }
+    }
+
+    pub(crate) fn address(&self) -> SocketAddr {
+        self.address
+    }
 }
 
 pub(crate) fn routers(
@@ -79,7 +94,15 @@ pub(crate) async fn bind(
             .map_err(|error| format!("{name} {address}: {error}"))?
             .into_std()
             .map_err(|error| format!("{name} {address}: {error}"))?;
-        listeners.push(Bound { name, socket, tls });
+        let address = socket
+            .local_addr()
+            .map_err(|error| format!("{name} {address}: {error}"))?;
+        listeners.push(Bound {
+            name,
+            address,
+            socket,
+            tls,
+        });
     }
     Ok(listeners)
 }

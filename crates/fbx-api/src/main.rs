@@ -88,6 +88,7 @@
 mod internal_tls;
 mod listeners;
 
+use std::io::Write;
 use std::net::SocketAddr;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -1009,6 +1010,19 @@ fn take_fetch(
     }
 }
 
+fn announce(listeners: Vec<listeners::Bound>) -> Vec<listeners::Bound> {
+    let mut out = std::io::stdout().lock();
+    for listener in &listeners {
+        let _ = writeln!(
+            out,
+            "listening {} {}",
+            listener.setting(),
+            listener.address()
+        );
+    }
+    listeners
+}
+
 async fn wait_for_trusted_clock(clock: &SystemClock) {
     let mut since = tokio::time::Instant::now();
     while clock.health().is_fault() {
@@ -1186,7 +1200,7 @@ async fn run() -> Result<(), String> {
     for (role, tls) in s.listeners.roles.iter().zip(&s.listeners.tls) {
         addresses.push((role.name, role.address, Some(Arc::clone(tls))));
     }
-    let listeners = listeners::bind(addresses).await?;
+    let listeners = announce(listeners::bind(addresses).await?);
     let mut api_journal = connect(&s.journal_url, "FBX_JOURNAL_URL", &mut watched).await?;
     let mainnet = fbx_io::is_mainnet(&mut api_journal)
         .await

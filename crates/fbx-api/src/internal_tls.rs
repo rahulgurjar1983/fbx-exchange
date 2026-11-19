@@ -61,15 +61,16 @@ pub(crate) fn validate(
     if !public.ip().is_loopback() {
         return Err("FBX_LISTEN must be a loopback address".into());
     }
+    let same = |a: SocketAddr, b: SocketAddr| a == b && a.port() != 0;
     for (i, role) in roles.iter().enumerate() {
-        if role.address == public {
+        if same(role.address, public) {
             return Err(format!(
                 "FBX_LISTEN and FBX_{}_LISTEN must be distinct",
                 role.name
             ));
         }
         for other in &roles[..i] {
-            if role.address == other.address {
+            if same(role.address, other.address) {
                 return Err(format!(
                     "FBX_{}_LISTEN and FBX_{}_LISTEN must be distinct",
                     role.name, other.name
