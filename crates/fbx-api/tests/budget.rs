@@ -348,6 +348,10 @@ async fn a_start_from_a_sealed_snapshot_checks_every_read_get_and_its_outcome_co
         .expect("a snapshot of the sealed book");
     first.archive().await.expect("archived");
     drop(first);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "lets the first writer's 5 s lease lapse in real time before the second start"
+    )]
     tokio::time::sleep(LEASE + Duration::from_millis(500)).await;
     w.trace.clear();
     let second = writer(&w, T0 + 3 * SECOND).await;
@@ -480,6 +484,10 @@ async fn a_start_that_replays_with_no_snapshot_checks_the_replay_read() {
     open_two(&mut first, T0).await;
     first.archive().await.expect("archived");
     drop(first);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "lets the first writer's 5 s lease lapse in real time before the second start"
+    )]
     tokio::time::sleep(LEASE + Duration::from_millis(500)).await;
     w.trace.clear();
     let second = writer(&w, T0 + SECOND).await;
@@ -522,6 +530,10 @@ async fn a_replay_longer_than_a_chunk_checks_the_lease_before_every_chunk() {
     let chunks = records.div_ceil(fbx_budget::REPLAY_CHUNK);
     assert!(chunks >= 2, "{records} records make at least two chunks");
     drop(first);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "lets the first writer's 5 s lease lapse in real time before the second start"
+    )]
     tokio::time::sleep(LEASE + Duration::from_millis(500)).await;
     w.trace.clear();
     let second = writer(&w, T0 + SECOND).await;
@@ -687,6 +699,10 @@ async fn a_format_2_start_that_confirms_a_waiting_segment_checks_before_each_rea
         .await
         .expect_err("put, its confirmation waiting for a trusted clock");
     drop(writer);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "lets the dropped writer's 5 s lease lapse in real time before the format 2 start"
+    )]
     tokio::time::sleep(LEASE + Duration::from_millis(500)).await;
     w.trace.clear();
     let db = JournalDb::connect(&w.writer_url, "budget2", LEASE)

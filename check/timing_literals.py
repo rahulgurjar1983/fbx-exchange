@@ -8,7 +8,6 @@ DURATION_STRING = re.compile(r"""["'][0-9][0-9_]*\s*(?:ms|s|min|h)["']""")
 MS_DEFAULT = re.compile(r'"FBX_[A-Z_]*_MS"\s*,\s*"[0-9][0-9_]*"')
 UNIT_CONST = re.compile(r"\bconst\s+([A-Z0-9_]*(?:_NS|_MICROS|_MILLIS|_SECS|_MS))\s*:[^=]*=\s*[0-9]")
 CALENDAR = {
-    "DAY_MICROS": "a UTC day, a calendar unit, not a timing",
     "USDT_FAUCET_MICROS": "an amount in micro-USDT, not a time",
 }
 

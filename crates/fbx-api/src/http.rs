@@ -51,7 +51,6 @@ pub const RECOVERY_SQL: &str = "SELECT seq, generation FROM journal \
 const WEDGED: Duration = fbx_budget::WEDGED;
 const ANSWER_WAIT: Duration = fbx_budget::ANSWER_WAIT;
 const SWEEP_EVERY: Duration = fbx_budget::ADDRESS_SWEEP_EVERY;
-const DAY_MICROS: u64 = 86_400_000_000;
 const KRATOS_BOUND: Duration = fbx_budget::KRATOS_BOUND;
 
 /// Signing in with a Kratos session on `/v1` (spec 1 part 2, "Identity: Ory Kratos", item 4).
@@ -1146,12 +1145,18 @@ enum Fail {
     Stopped,
 }
 
-type Mono = Arc<dyn Fn() -> Duration + Send + Sync>;
+pub(crate) type Mono = Arc<dyn Fn() -> Duration + Send + Sync>;
 
 /// The service clock's monotonic time, as a `governor` clock, so a limiter refills on the clock
 /// the service runs on (spec 1k section 2).
 #[derive(Clone)]
-struct MonoClock(Mono);
+pub(crate) struct MonoClock(pub(crate) Mono);
+
+impl std::fmt::Debug for MonoClock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MonoClock").finish_non_exhaustive()
+    }
+}
 
 impl governor::clock::Clock for MonoClock {
     type Instant = Duration;
@@ -1161,12 +1166,7 @@ impl governor::clock::Clock for MonoClock {
     }
 }
 
-type KeyManagement = governor::RateLimiter<
-    AccountId,
-    governor::state::keyed::HashMapStateStore<AccountId>,
-    MonoClock,
-    governor::middleware::NoOpMiddleware<Duration>,
->;
+type KeyManagement = crate::sign_in::Keyed<AccountId>;
 
 struct AppState {
     #[cfg(feature = "test-util")]
@@ -1190,7 +1190,7 @@ struct AppState {
     custody_lease_ms: u64,
     rate: Mutex<Buckets<AccountId>>,
     key_management: Mutex<KeyManagement>,
-    withdrawal: Mutex<crate::sign_in::Keyed<AccountId>>,
+    withdrawal: Mutex<KeyManagement>,
     rails: Vec<fbx_journal::Rail>,
     config: AppConfig,
     kratos: reqwest::Client,
@@ -1596,14 +1596,14 @@ async fn generation_first(journal: &Client, generation: u128) -> Result<Option<S
         .and_then(|row| row.get::<_, Option<String>>(0)))
 }
 
-fn withdrawal_limiter(config: &AppConfig) -> Mutex<crate::sign_in::Keyed<AccountId>> {
+fn withdrawal_limiter(config: &AppConfig, clock: MonoClock) -> Mutex<KeyManagement> {
     Mutex::new(governor::RateLimiter::hashmap_with_clock(
         crate::sign_in::quota(
             config.withdrawal_per_minute,
             config.withdrawal_burst,
             fbx_budget::WITHDRAWAL_WINDOW,
         ),
-        crate::sign_in::TokioClock,
+        clock,
     ))
 }
 
@@ -1982,6 +1982,7 @@ impl App {
         let ticks = Arc::clone(&clock);
         let mono: Mono = Arc::new(move || ticks.monotonic());
         let key_clock = MonoClock(Arc::clone(&mono));
+        let withdrawal_clock = MonoClock(Arc::clone(&mono));
         let seal_interval_ms =
             u64::try_from(service.seal_interval.as_millis()).expect("a seal interval in range");
         let custody_lease_ms =
@@ -2030,7 +2031,7 @@ impl App {
                     ),
                     key_clock,
                 )),
-                withdrawal: withdrawal_limiter(&config),
+                withdrawal: withdrawal_limiter(&config, withdrawal_clock),
                 rails,
                 config,
                 kratos: reqwest::Client::builder()
@@ -5274,6 +5275,10 @@ impl crate::auth::Holdings for App {
         self.state.config.trusted_hop.clone()
     }
 
+    fn monotonic(&self) -> Duration {
+        (self.state.mono)()
+    }
+
     fn holds_account<'a>(
         &'a self,
         identity: &'a str,
@@ -6178,6 +6183,10 @@ async fn production_make(st: &Arc<AppState>, account: AccountId, body: &[u8]) ->
             if st.keys.consume_delivery(made.id).await? {
                 return Ok::<_, KeyError>(true);
             }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "polls the key store each tick until the new key's delivery is consumed"
+            )]
             tokio::time::sleep(fbx_budget::TICK).await;
         }
     };
@@ -6301,6 +6310,10 @@ async fn key_scopes_inner(
             {
                 return Ok::<_, KeyError>(());
             }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "polls the key store each tick until the scope change is pending"
+            )]
             tokio::time::sleep(fbx_budget::TICK).await;
         }
     };
@@ -6368,6 +6381,10 @@ async fn key_revoke(
             {
                 return Ok::<_, KeyError>(());
             }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "polls the key store each tick until the revoke is pending"
+            )]
             tokio::time::sleep(fbx_budget::TICK).await;
         }
     };
@@ -6475,20 +6492,13 @@ async fn faucet(
     if let Err(e) = st.gate() {
         return st.error(e);
     }
-    let day = faucet_day(now_millis());
     match st
-        .write_after_open(account, Request::Faucet(account, day))
+        .write_after_open(account, Request::Faucet(account, 0))
         .await
     {
         Ok(a) => st.answer(a),
         Err(r) => st.error(r.into()),
     }
-}
-
-/// The UTC day number, since 1970-01-01, of a time in milliseconds: the day a faucet claim is for.
-fn faucet_day(now_millis: u64) -> u32 {
-    let micros = now_millis.saturating_mul(1_000);
-    u32::try_from(micros.checked_div(DAY_MICROS).unwrap_or(0)).unwrap_or(u32::MAX)
 }
 
 async fn history(
@@ -6722,28 +6732,8 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::{
-        Buckets, Command, Fail, Gate, MAX_JSON_INT, Refusal, faucet_day, gate_answer, number,
-        open_then, take,
+        Buckets, Command, Fail, Gate, MAX_JSON_INT, Refusal, gate_answer, number, open_then, take,
     };
-
-    #[test]
-    fn the_faucet_day_is_the_utc_day_and_turns_at_midnight() {
-        assert_eq!(
-            faucet_day(1_794_096_000_000),
-            20_765,
-            "2026-11-08T00:00:00Z"
-        );
-        assert_eq!(
-            faucet_day(1_794_182_399_999),
-            20_765,
-            "2026-11-08T23:59:59.999Z"
-        );
-        assert_eq!(
-            faucet_day(1_794_182_400_000),
-            20_766,
-            "2026-11-09T00:00:00Z"
-        );
-    }
 
     #[tokio::test]
     async fn a_refused_open_queues_no_claim() {

@@ -19,6 +19,7 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 
+use crate::http::MonoClock;
 use crate::sign_in::{self, Login, Refusal, Tables, Ticket};
 
 const FLOWS: [&str; 3] = ["registration", "login", "verification"];
@@ -117,6 +118,10 @@ pub trait Holdings: Send + Sync + std::fmt::Debug {
     fn trusted_hop(&self) -> crate::http::TrustedHop {
         crate::http::TrustedHop::Loopback
     }
+
+    /// The monotonic time of the clock the service runs on, which the limits before sign-in
+    /// read.
+    fn monotonic(&self) -> std::time::Duration;
 }
 
 pub use crate::sign_in::Limits;
@@ -205,12 +210,14 @@ impl Proxy {
     ) -> Self {
         let mut secret = [0_u8; 32];
         rand::rng().fill_bytes(&mut secret);
+        let clock = Arc::clone(&holdings);
+        let clock = MonoClock(Arc::new(move || clock.monotonic()));
         Self {
             inner: Arc::new(Inner {
                 kratos,
                 transport,
                 holdings,
-                tables: Tables::new(limits, secret),
+                tables: Tables::new(limits, secret, clock),
                 invites: None,
             }),
         }
@@ -606,6 +613,10 @@ impl Inner {
                     inner.tables.unlock(&identity);
                     return;
                 }
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "the lock-out retries the Kratos session delete once per `KRATOS_BOUND` until the sessions are gone"
+                )]
                 tokio::time::sleep_until(next).await;
             }
         });

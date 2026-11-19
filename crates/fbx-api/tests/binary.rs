@@ -190,16 +190,24 @@ fn chronyc(dir: &Path, line: &str) -> PathBuf {
     program
 }
 
-fn free_port() -> SocketAddr {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("a port")
-        .local_addr()
-        .expect("an address")
+const LISTEN_SETTINGS: [&str; 4] = [
+    "FBX_LISTEN",
+    "FBX_CUSTODY_LISTEN",
+    "FBX_OPERATOR_LISTEN",
+    "FBX_VERIFIER_LISTEN",
+];
+
+struct Stdout {
+    announced: Vec<(
+        &'static str,
+        tokio::sync::watch::Receiver<Option<SocketAddr>>,
+    )>,
+    lines: Option<tokio::task::JoinHandle<Vec<String>>>,
 }
 
 struct Exchange {
     child: Child,
-    addr: SocketAddr,
+    stdout: Stdout,
     journal_url: String,
     role: String,
     dir: tempfile::TempDir,
@@ -215,15 +223,46 @@ async fn exchange_with(tracking: &str, overrides: &[(&str, &str)]) -> Exchange {
     exchange_without(tracking, overrides, &[]).await
 }
 
-fn spawn(settings: &[(String, String)]) -> Child {
-    Command::new(env!("CARGO_BIN_EXE_fbx-exchange"))
+fn spawn(settings: &[(String, String)]) -> (Child, Stdout) {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_fbx-exchange"))
         .env_clear()
         .envs(settings.iter().map(|(k, v)| (k.as_str(), v.as_str())))
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
-        .expect("the binary starts")
+        .expect("the binary starts");
+    let out = child.stdout.take().expect("stdout");
+    let (senders, announced): (Vec<_>, Vec<_>) = LISTEN_SETTINGS
+        .iter()
+        .map(|name| {
+            let (sender, receiver) = tokio::sync::watch::channel(None);
+            ((*name, sender), (*name, receiver))
+        })
+        .unzip();
+    let lines = tokio::spawn(async move {
+        let mut lines = tokio::io::BufReader::new(out).lines();
+        let mut kept = Vec::new();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let mut words = line.split(' ');
+            if let (Some("listening"), Some(name), Some(address), None) =
+                (words.next(), words.next(), words.next(), words.next())
+                && let Some((_, sender)) = senders.iter().find(|(setting, _)| *setting == name)
+                && let Ok(address) = address.parse()
+            {
+                sender.send_replace(Some(address));
+            }
+            kept.push(line);
+        }
+        kept
+    });
+    (
+        child,
+        Stdout {
+            announced,
+            lines: Some(lines),
+        },
+    )
 }
 
 async fn exchange_without(
@@ -277,7 +316,6 @@ async fn exchange_with_keys(
     let master = write(dir.path(), "master.key", &"ab".repeat(32));
     let ca = write(dir.path(), "feed-ca.pem", &ca);
     let chronyc = chronyc(dir.path(), tracking);
-    let addr = free_port();
     let path = |p: &Path| p.display().to_string();
     let mut settings: Vec<(String, String)> = [
         ("FBX_JOURNAL_URL", journal_url.clone()),
@@ -285,7 +323,7 @@ async fn exchange_with_keys(
         ("FBX_MASTER_KEY_FILE", path(&master)),
         ("FBX_BUCKET", bucket),
         ("FBX_ENVIRONMENT", "certification".to_owned()),
-        ("FBX_LISTEN", addr.to_string()),
+        ("FBX_LISTEN", "127.0.0.1:0".to_owned()),
         ("FBX_SEAL_INTERVAL_MS", "1000".to_owned()),
         ("FBX_BACKUP_POSITION", "primary".to_owned()),
         ("FBX_FEED_URL", feed_url),
@@ -305,9 +343,10 @@ async fn exchange_with_keys(
         settings.push(((*name).to_owned(), (*value).to_owned()));
     }
     settings.retain(|(k, _)| !removed.contains(&k.as_str()));
+    let (child, stdout) = spawn(&settings);
     Exchange {
-        child: spawn(&settings),
-        addr,
+        child,
+        stdout,
         journal_url,
         role,
         dir,
@@ -350,7 +389,53 @@ impl Exchange {
     async fn start_again(&mut self, tracking: &str) {
         fbx_test_db::advance_lease_clock(&self.journal_admin(), LEASE_GONE).await;
         self.set_tracking(tracking);
-        self.child = spawn(&self.settings);
+        self.respawn();
+    }
+
+    fn respawn(&mut self) {
+        let (child, stdout) = spawn(&self.settings);
+        self.child = child;
+        self.stdout = stdout;
+    }
+
+    fn announced(&self, name: &str) -> Option<SocketAddr> {
+        let (_, announced) = self
+            .stdout
+            .announced
+            .iter()
+            .find(|(setting, _)| *setting == name)
+            .unwrap_or_else(|| panic!("{name} is not a listen setting"));
+        *announced.borrow()
+    }
+
+    async fn listening(&mut self, name: &str) -> SocketAddr {
+        for _ in 0..300 {
+            if let Some(address) = self.announced(name) {
+                return address;
+            }
+            if let Some(report) = self.died().await {
+                panic!("{name}: {report}");
+            }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "polls every 100 ms until the child prints the address or dies"
+            )]
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let report = self.killed().await;
+        panic!("never announced {name} {report}");
+    }
+
+    async fn addr(&mut self) -> SocketAddr {
+        self.listening("FBX_LISTEN").await
+    }
+
+    async fn printed(&mut self) -> Vec<String> {
+        let lines = self.stdout.lines.take().expect("stdout is read out once");
+        tokio::time::timeout(Duration::from_secs(30), lines)
+            .await
+            .expect("stdout ends within 30 s of the exit")
+            .expect("the stdout task")
     }
 
     async fn exit(&mut self) -> String {
@@ -371,7 +456,8 @@ impl Exchange {
     }
 
     async fn post_faucet(&self) -> Option<u16> {
-        let mut stream = tokio::net::TcpStream::connect(self.addr).await.ok()?;
+        let addr = self.announced("FBX_LISTEN")?;
+        let mut stream = tokio::net::TcpStream::connect(addr).await.ok()?;
         stream
             .write_all(
                 b"POST /v1/faucet HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -395,7 +481,9 @@ impl Exchange {
 
     async fn serving_through(&mut self, outages: &[&str]) {
         for _ in 0..300 {
-            if let Some((status, code)) = markets_answer(self.addr).await {
+            if let Some(addr) = self.announced("FBX_LISTEN")
+                && let Some((status, code)) = markets_answer(addr).await
+            {
                 if status == 200 {
                     return;
                 }
@@ -411,6 +499,10 @@ impl Exchange {
                 }
                 panic!("the binary exited: {exit}: {stderr}");
             }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "polls every 100 ms until the child serves or exits; 300 polls are the failure bound"
+            )]
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         panic!("the binary never served");
@@ -480,6 +572,10 @@ impl Exchange {
             if let Some(report) = self.died().await {
                 panic!("{what}: {report}");
             }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "polls the archive every 100 ms until the records match or the child dies"
+            )]
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         let report = self.killed().await;
@@ -581,12 +677,16 @@ async fn the_deployed_settings_with_primary_backup_serve_markets() {
 #[tokio::test]
 async fn a_new_journal_is_launched_only_once_chrony_is_trusted() {
     let mut x = exchange(UNSYNCED).await;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "gives the child on an unsynced clock 3 s in which it must launch nothing"
+    )]
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert!(
         x.records().await.is_empty(),
         "no launch on an untrusted clock"
     );
-    assert_eq!(get_markets(x.addr).await, None, "not serving yet");
+    assert_eq!(x.announced("FBX_LISTEN"), None, "not serving yet");
     assert_eq!(x.died().await, None, "it waits, it does not exit");
     x.set_tracking(SYNCED);
     x.serving().await;
@@ -621,7 +721,7 @@ async fn a_launch_while_chrony_announces_a_leap_second_waits_until_it_is_normal(
         x.records().await.is_empty(),
         "no launch while a leap second is announced"
     );
-    assert_eq!(get_markets(x.addr).await, None, "not serving yet");
+    assert_eq!(x.announced("FBX_LISTEN"), None, "not serving yet");
     assert_eq!(x.died().await, None, "it waits, it does not exit");
     x.set_tracking(SYNCED);
     x.serving().await;
@@ -665,6 +765,17 @@ async fn a_wait_on_an_exited_binary_shows_its_error_output() {
     assert!(
         archived.contains("exit status") && archived.contains("FBX_LEASE_MS"),
         "launch_archived shows the exit and the refusal: {archived}"
+    );
+    let mut x = exchange_with(SYNCED, &refused).await;
+    let announced = panic_of(tokio::spawn(async move {
+        x.addr().await;
+    }))
+    .await;
+    assert!(
+        announced.contains("exit status")
+            && announced.contains("FBX_LEASE_MS")
+            && !announced.contains("never announced"),
+        "addr shows the exit and the refusal, not a wait that ran out: {announced}"
     );
     let mut x = exchange_with(SYNCED, &refused).await;
     let asserted = panic_of(tokio::spawn(async move {
@@ -856,9 +967,7 @@ async fn a_writer_that_loses_its_database_stops_the_process() {
 
 #[tokio::test]
 async fn plain_http_on_a_public_interface_is_refused() {
-    let port = free_port().port();
-    let listen = format!("0.0.0.0:{port}");
-    let mut x = exchange_with(SYNCED, &[("FBX_LISTEN", &listen)]).await;
+    let mut x = exchange_with(SYNCED, &[("FBX_LISTEN", "0.0.0.0:0")]).await;
     let exit = tokio::time::timeout(Duration::from_secs(10), x.child.wait())
         .await
         .expect("it exits")
@@ -967,6 +1076,10 @@ async fn the_binary_fails_without_its_settings() {
 #[tokio::test]
 async fn a_launch_that_waits_longer_than_its_lease_for_a_trusted_clock_still_starts() {
     let mut x = exchange_with(UNSYNCED, &[("FBX_LEASE_MS", "15000")]).await;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "lets the launch wait on an untrusted clock past the shortest lease (`LEASE_GONE`)"
+    )]
     tokio::time::sleep(LEASE_GONE).await;
     let base = env("FBX_TEST_DATABASE_URL");
     let (prefix, _) = base.rsplit_once('/').expect("a URL with a database");
@@ -1000,13 +1113,17 @@ async fn a_restart_on_an_untrusted_clock_writes_nothing_until_the_clock_is_trust
     x.child.kill().await.expect("the first process stops");
     let before = x.records().await.len();
     x.start_again(UNSYNCED).await;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "gives the restarted child 3 s on an untrusted clock in which it must write nothing"
+    )]
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert_eq!(
         x.records().await.len(),
         before,
         "nothing journaled on an untrusted clock"
     );
-    assert_eq!(get_markets(x.addr).await, None, "not serving yet");
+    assert_eq!(x.announced("FBX_LISTEN"), None, "not serving yet");
     x.set_tracking(SYNCED);
     x.serving_after_a_killed_writer().await;
 }
@@ -1016,7 +1133,7 @@ async fn released_on(signal: &str) {
     x.serving().await;
     x.signal(signal);
     x.exits_cleanly().await;
-    x.child = spawn(&x.settings);
+    x.respawn();
     x.serving().await;
 }
 
@@ -1035,11 +1152,11 @@ async fn a_killed_exchange_keeps_its_lease_until_the_lease_clock_passes_it() {
     let mut x = exchange(SYNCED).await;
     x.serving().await;
     x.child.kill().await.expect("the first process stops");
-    x.child = spawn(&x.settings);
+    x.respawn();
     let stderr = x.exit().await;
     assert!(stderr.contains("held by"), "{stderr}");
     fbx_test_db::advance_lease_clock(&x.journal_admin(), LEASE_GONE).await;
-    x.child = spawn(&x.settings);
+    x.respawn();
     x.serving_after_a_killed_writer().await;
 }
 
@@ -1070,7 +1187,7 @@ async fn a_chronyc_that_cannot_run_is_refused_at_start() {
 #[tokio::test]
 async fn an_internal_role_configured_in_part_is_refused_at_start() {
     for (name, value) in [
-        ("FBX_CUSTODY_LISTEN", free_port().to_string()),
+        ("FBX_CUSTODY_LISTEN", "127.0.0.1:0".to_owned()),
         ("FBX_CUSTODY_CA", "/nonexistent/custody-ca.pem".to_owned()),
         ("FBX_CUSTODY_LEAF_KEYS", "00".repeat(32)),
     ] {
@@ -1149,12 +1266,85 @@ async fn production_refuses_minio_and_any_custom_s3_endpoint() {
     ];
     for (case, extra, removed) in cases {
         let mut overrides = PILOT.to_vec();
+        overrides.push(("FBX_LISTEN", "127.0.0.1:8080"));
         overrides.extend(extra);
         let mut x = exchange_without(SYNCED, &overrides, removed).await;
         let stderr = x.exit().await;
         assert!(
             stderr.contains("pilot requires distinct AWS buckets in distinct regions"),
             "production on MinIO, {case}: {stderr}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn production_refuses_a_listener_on_port_0() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let custody = custody_settings(dir.path(), "127.0.0.1:0");
+    let custody: Vec<(&str, &str)> = custody
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    let mut custody_on_0 = custody.clone();
+    custody_on_0.push(("FBX_LISTEN", "127.0.0.1:8080"));
+    let public_on_0 = vec![("FBX_LISTEN", "127.0.0.1:0")];
+    let roles_dir = tempfile::tempdir().expect("a directory");
+    let roles = verifier_setup(roles_dir.path()).settings;
+    let role_settings = roles.iter().filter(|(name, _)| {
+        [
+            "FBX_CUSTODY_",
+            "FBX_OPERATOR_",
+            "FBX_VERIFIER_",
+            "FBX_INTERNAL_",
+        ]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+    });
+    let mut operator_on_0: Vec<(&str, &str)> = role_settings
+        .clone()
+        .map(|(name, value)| match name.as_str() {
+            "FBX_CUSTODY_LISTEN" => (name.as_str(), "127.0.0.1:8081"),
+            "FBX_VERIFIER_LISTEN" => (name.as_str(), "127.0.0.1:8082"),
+            _ => (name.as_str(), value.as_str()),
+        })
+        .collect();
+    operator_on_0.push(("FBX_LISTEN", "127.0.0.1:8080"));
+    let mut verifier_on_0: Vec<(&str, &str)> = role_settings
+        .filter(|(name, _)| !name.starts_with("FBX_CUSTODY_") && !name.starts_with("FBX_OPERATOR_"))
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    verifier_on_0.push(("FBX_LISTEN", "127.0.0.1:8080"));
+    for (setting, extra) in [
+        ("FBX_LISTEN", public_on_0),
+        ("FBX_CUSTODY_LISTEN", custody_on_0),
+        ("FBX_OPERATOR_LISTEN", operator_on_0),
+        ("FBX_VERIFIER_LISTEN", verifier_on_0),
+    ] {
+        let mut overrides = PILOT.to_vec();
+        overrides.extend(extra);
+        let mut x = exchange_with(SYNCED, &overrides).await;
+        tokio::time::timeout(Duration::from_secs(30), x.child.wait())
+            .await
+            .expect("it exits within 30 s")
+            .expect("an exit status");
+        let refused = x.died().await.expect("died reports the exit");
+        assert!(
+            refused.contains(&format!("{setting} 127.0.0.1:0")) && refused.contains("port 0"),
+            "production with {setting} on port 0: {refused}"
+        );
+    }
+    for environment in ["certification", "local"] {
+        let mut overrides = PILOT.to_vec();
+        overrides.extend(custody.iter().copied());
+        overrides.push(("FBX_LISTEN", "127.0.0.1:0"));
+        overrides.push(("FBX_ENVIRONMENT", environment));
+        let mut x = exchange_with(SYNCED, &overrides).await;
+        x.serving().await;
+        let public = x.addr().await;
+        let custody = x.listening("FBX_CUSTODY_LISTEN").await;
+        assert!(
+            public.port() != 0 && custody.port() != 0,
+            "{environment} serves on port 0: {public} {custody}"
         );
     }
 }
@@ -1219,7 +1409,7 @@ async fn a_chronyc_that_never_answers_with_a_line_is_refused_at_start() {
     let mut x = exchange(SYNCED).await;
     x.child.kill().await.expect("the first process stops");
     write(x.dir.path(), "exit", "1\n");
-    x.child = spawn(&x.settings);
+    x.respawn();
     let stderr = x.exit().await;
     assert!(stderr.contains("FBX_CHRONYC"), "{stderr}");
 }
@@ -1250,6 +1440,10 @@ async fn a_bucket_that_never_answers_is_a_records_outage_the_loop_journals() {
         }) {
             return;
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "polls every 100 ms until the loop journals the records outage"
+        )]
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     panic!("no records outage journaled in 30 s: a stalled bucket call wedged the loop");
@@ -1265,7 +1459,7 @@ async fn a_keys_database_that_holds_a_lock_is_named_and_refused() {
         .batch_execute("BEGIN; LOCK TABLE refinery_schema_history IN ACCESS EXCLUSIVE MODE")
         .await
         .expect("the lock is held");
-    x.child = spawn(&x.settings);
+    x.respawn();
     let stderr = x.exit().await;
     assert!(stderr.contains("FBX_KEYS_URL"), "{stderr}");
     drop(holder);
@@ -1284,6 +1478,10 @@ async fn a_chronyc_that_answers_slowly_still_feeds_the_clock() {
         .map(|rec| rec.position.seq())
         .expect("records");
     write(x.dir.path(), "mode", "slow\n");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "gives the slow chronyc 6 s of feeding before the records are read again"
+    )]
     tokio::time::sleep(Duration::from_secs(6)).await;
     let after: Vec<Body> = x
         .records()
@@ -1319,7 +1517,7 @@ async fn a_clock_that_loses_trust_while_the_lease_is_taken_stops_the_start() {
         .batch_execute("BEGIN; SELECT * FROM public.lease WHERE id = 1 FOR UPDATE")
         .await
         .expect("the lease row is locked, as an in-flight writer would");
-    x.child = spawn(&x.settings);
+    x.respawn();
     let watch = connect(&base).await;
     let mut waiting = false;
     for _ in 0..500 {
@@ -1335,10 +1533,18 @@ async fn a_clock_that_loses_trust_while_the_lease_is_taken_stops_the_start() {
             waiting = true;
             break;
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "polls every 20 ms until the second process waits on the lease"
+        )]
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(waiting, "the second process waits for the lease");
     x.set_tracking(UNSYNCED);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "gives the waiting process 600 ms to read the clock gone untrusted before the holder lets go"
+    )]
     tokio::time::sleep(Duration::from_millis(600)).await;
     holder
         .batch_execute("COMMIT")
@@ -1374,6 +1580,10 @@ async fn trickling_bucket() -> SocketAddr {
                     return;
                 }
                 loop {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "the trickling bucket stand-in sends one byte each 200 ms"
+                    )]
                     tokio::time::sleep(Duration::from_millis(200)).await;
                     if stream.write_all(b"x").await.is_err() {
                         return;
@@ -1401,7 +1611,7 @@ async fn a_bucket_whose_answer_trickles_after_its_headers_stops_the_start() {
     let trickling = format!("http://{}", trickling_bucket().await);
     x.settings.retain(|(k, _)| k != "AWS_ENDPOINT_URL");
     x.settings.push(("AWS_ENDPOINT_URL".to_owned(), trickling));
-    x.child = spawn(&x.settings);
+    x.respawn();
     let stderr = x.exit().await;
     assert!(stderr.contains("the writer"), "{stderr}");
 }
@@ -1523,10 +1733,40 @@ async fn a_database_that_falls_silent_after_its_handshake_stops_the_start_naming
 #[tokio::test]
 async fn a_server_that_cannot_listen_takes_no_lease_and_writes_nothing() {
     let taken = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
-    let listen = taken.local_addr().expect("an address").to_string();
-    let mut x = exchange_with(SYNCED, &[("FBX_LISTEN", listen.as_str())]).await;
-    let stderr = x.exit().await;
-    assert!(stderr.contains("FBX_LISTEN"), "{stderr}");
+    let at = taken.local_addr().expect("an address");
+    let listen = at.to_string();
+    let dir = tempfile::tempdir().expect("a directory");
+    let custody = custody_settings(dir.path(), &listen);
+    let mut custody_taken: Vec<(&str, &str)> = custody
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    custody_taken.push(("FBX_LISTEN", "127.0.0.1:0"));
+    let public_taken = vec![("FBX_LISTEN", listen.as_str())];
+    for (name, overrides) in [("FBX_LISTEN", public_taken), ("CUSTODY", custody_taken)] {
+        let mut x = exchange_with(SYNCED, &overrides).await;
+        let stderr = x.exit().await;
+        assert!(stderr.contains(&format!("{name} {at}:")), "{stderr}");
+        assert_eq!(
+            x.printed().await,
+            Vec::<String>::new(),
+            "{name}: a failed bind prints no line"
+        );
+        nothing_taken_or_written(&x).await;
+        if name == "CUSTODY" {
+            x.settings.retain(|(k, _)| k != "FBX_CUSTODY_LISTEN");
+            x.settings
+                .push(("FBX_CUSTODY_LISTEN".to_owned(), "127.0.0.1:0".to_owned()));
+            x.respawn();
+            x.serving().await;
+            let bound = x.listening("FBX_CUSTODY_LISTEN").await;
+            assert_ne!(bound.port(), 0, "the same settings on a free port print it");
+        }
+    }
+    drop(taken);
+}
+
+async fn nothing_taken_or_written(x: &Exchange) {
     let (_, rest) = x.journal_url.rsplit_once('@').expect("credentials");
     let (_, database) = rest.split_once('/').expect("a database");
     let (prefix, _) = env("FBX_TEST_DATABASE_URL")
@@ -1549,7 +1789,35 @@ async fn a_server_that_cannot_listen_takes_no_lease_and_writes_nothing() {
         .expect("a count")
         .get(0);
     assert_eq!(records, 0, "nor writes a launch");
-    drop(taken);
+}
+
+#[tokio::test]
+async fn a_binary_on_port_0_prints_each_address_it_bound() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let custody = custody_settings(dir.path(), "127.0.0.1:0");
+    let mut overrides: Vec<(&str, &str)> = custody
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    overrides.push(("FBX_LISTEN", "127.0.0.1:0"));
+    let mut x = exchange_with(SYNCED, &overrides).await;
+    x.serving().await;
+    let public = x.addr().await;
+    let custody = x.listening("FBX_CUSTODY_LISTEN").await;
+    assert!(
+        public.port() != 0 && custody.port() != 0 && public != custody,
+        "{public} {custody}"
+    );
+    assert_eq!(get_markets(public).await, Some(200), "markets on {public}");
+    x.child.kill().await.expect("the binary stops");
+    assert_eq!(
+        x.printed().await,
+        [
+            format!("listening FBX_LISTEN {public}"),
+            format!("listening FBX_CUSTODY_LISTEN {custody}"),
+        ],
+        "one line per listener it bound"
+    );
 }
 
 async fn install_command(
@@ -2068,6 +2336,10 @@ async fn signed(
         if (answer.0, answer.1["code"].as_str()) != (503, Some("resuming")) {
             return answer;
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "retries every 100 ms while the server answers resuming"
+        )]
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let (method, target, _) = request;
@@ -2309,16 +2581,16 @@ async fn a_key_the_command_makes_claims_the_faucet_and_its_secret_is_shown_once_
             / 86_400
     };
     let first_before = utc_day();
-    let (status, v) = signed(x.addr, &key, 1, ("POST", "/v1/faucet", "")).await;
+    let (status, v) = signed(x.addr().await, &key, 1, ("POST", "/v1/faucet", "")).await;
     let first_after = utc_day();
     assert_eq!(
         status, 200,
         "the faucet answers a key the command made: {v}"
     );
-    let (status, v) = signed(x.addr, &key, 2, ("POST", "/v1/orders", ORDER)).await;
+    let (status, v) = signed(x.addr().await, &key, 2, ("POST", "/v1/orders", ORDER)).await;
     assert_eq!(status, 200, "a trade key places: {v}");
     let before = utc_day();
-    let (second, v) = signed(x.addr, &key, 3, ("POST", "/v1/faucet", "")).await;
+    let (second, v) = signed(x.addr().await, &key, 3, ("POST", "/v1/faucet", "")).await;
     let after = utc_day();
     let account_id = u128::from_str_radix(account, 16).expect("hex");
     let records = x.records().await;
@@ -2358,9 +2630,9 @@ async fn a_read_key_the_command_makes_cannot_trade() {
     let mut x = exchange(SYNCED).await;
     x.serving().await;
     let (key, _) = made_key(&x, &["create", "--account", "new", "--scope", "read"]).await;
-    let (status, v) = signed(x.addr, &key, 1, ("GET", "/v1/balance", "")).await;
+    let (status, v) = signed(x.addr().await, &key, 1, ("GET", "/v1/balance", "")).await;
     assert_eq!(status, 200, "a read key reads: {v}");
-    let (status, v) = signed(x.addr, &key, 2, ("POST", "/v1/orders", ORDER)).await;
+    let (status, v) = signed(x.addr().await, &key, 2, ("POST", "/v1/orders", ORDER)).await;
     assert_eq!((status, v["code"].as_str()), (403, Some("scope")), "{v}");
 }
 
@@ -2381,7 +2653,7 @@ async fn a_key_the_command_limits_to_a_range_is_refused_from_another_address() {
         ],
     )
     .await;
-    let (status, v) = signed(x.addr, &far, 1, ("GET", "/v1/balance", "")).await;
+    let (status, v) = signed(x.addr().await, &far, 1, ("GET", "/v1/balance", "")).await;
     assert_eq!((status, v["code"].as_str()), (403, Some("address")), "{v}");
     let (near, _) = made_key(
         &x,
@@ -2398,13 +2670,17 @@ async fn a_key_the_command_limits_to_a_range_is_refused_from_another_address() {
         ],
     )
     .await;
-    let mut answer = signed(x.addr, &near, 1, ("GET", "/v1/balance", "")).await;
+    let mut answer = signed(x.addr().await, &near, 1, ("GET", "/v1/balance", "")).await;
     for nonce in 2..=100 {
         if answer.0 != 503 || answer.1["code"] != "records_unavailable" {
             break;
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "retries every 100 ms while the records are unavailable"
+        )]
         tokio::time::sleep(Duration::from_millis(100)).await;
-        answer = signed(x.addr, &near, nonce, ("GET", "/v1/balance", "")).await;
+        answer = signed(x.addr().await, &near, nonce, ("GET", "/v1/balance", "")).await;
     }
     let (status, v) = answer;
     assert_eq!(status, 200, "{v}");
@@ -2419,7 +2695,7 @@ async fn a_key_the_command_makes_for_an_account_works_for_that_account_and_a_rev
     let (key, out) = made_key(&x, &["create", "--account", account, "--scope", "trade"]).await;
     let line: serde_json::Value = serde_json::from_slice(&out.stdout).expect("JSON");
     assert_eq!(line["account"], account);
-    let (status, v) = signed(x.addr, &key, 1, ("GET", "/v1/balance", "")).await;
+    let (status, v) = signed(x.addr().await, &key, 1, ("GET", "/v1/balance", "")).await;
     assert_eq!(status, 200, "{v}");
     let wrong = write(x.dir.path(), "wrong-master.key", &"cd".repeat(32));
     let out = key_command(
@@ -2430,7 +2706,7 @@ async fn a_key_the_command_makes_for_an_account_works_for_that_account_and_a_rev
     )
     .await;
     assert!(out.status.success(), "{}", stderr(&out));
-    let (status, v) = signed(x.addr, &key, 2, ("GET", "/v1/balance", "")).await;
+    let (status, v) = signed(x.addr().await, &key, 2, ("GET", "/v1/balance", "")).await;
     assert_eq!(
         (status, v["code"].as_str()),
         (401, Some("nonce")),
@@ -2674,7 +2950,7 @@ async fn the_binary_serves_the_auth_proxy_only_when_kratos_is_set() {
     )
     .await;
     x.serving().await;
-    let (status, body) = http_get(x.addr, "/auth/sessions/whoami")
+    let (status, body) = http_get(x.addr().await, "/auth/sessions/whoami")
         .await
         .expect("an answer");
     assert_eq!(status, 401, "{body}");
@@ -2684,7 +2960,7 @@ async fn the_binary_serves_the_auth_proxy_only_when_kratos_is_set() {
     );
     let mut bare = exchange(SYNCED).await;
     bare.serving().await;
-    let (status, _) = http_get(bare.addr, "/auth/sessions/whoami")
+    let (status, _) = http_get(bare.addr().await, "/auth/sessions/whoami")
         .await
         .expect("an answer");
     assert_eq!(status, 404, "without Kratos's URLs there is no /auth/");
@@ -2885,7 +3161,9 @@ fn bucket_of(x: &Exchange) -> String {
 
 async fn launch_archived(x: &mut Exchange) -> String {
     for _ in 0..300 {
-        if let Some(acknowledged) = watermark(x.addr).await {
+        if let Some(addr) = x.announced("FBX_LISTEN")
+            && let Some(acknowledged) = watermark(addr).await
+        {
             let (generation, seq) = acknowledged.split_once(':').expect("gen:seq");
             if seq != "0" {
                 let launch = format!("{generation}/{:020}", 1);
@@ -2903,6 +3181,10 @@ async fn launch_archived(x: &mut Exchange) -> String {
         if let Some(report) = x.died().await {
             panic!("the archive did not acknowledge the launch segment: {report}");
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "polls every 100 ms until the archive acknowledges the launch segment or the child dies"
+        )]
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let report = x.killed().await;
@@ -2989,6 +3271,10 @@ fn segment_keys(keys: &[String]) -> Vec<String> {
 async fn check_records_refuses_two_launch_segments() {
     let mut x = exchange(SYNCED).await;
     x.serving().await;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "gives the serving child 2 s to archive before the bucket is copied"
+    )]
     tokio::time::sleep(Duration::from_secs(2)).await;
     let (copy, keys) = archive_copy(&x, "twolaunch").await;
     let launch = segment_keys(&keys)
@@ -3011,6 +3297,10 @@ async fn check_records_refuses_two_launch_segments() {
 async fn check_records_fails_when_a_segment_is_not_on_the_chain() {
     let mut x = exchange(SYNCED).await;
     x.serving().await;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "gives the serving child 2 s to archive before the bucket is copied"
+    )]
     tokio::time::sleep(Duration::from_secs(2)).await;
     let (copy, keys) = archive_copy(&x, "stray").await;
     let segments = segment_keys(&keys);
@@ -3064,6 +3354,10 @@ async fn check_records_gives_back_its_error_output() {
 async fn check_records_fails_on_a_gap_in_the_archive() {
     let mut x = exchange(SYNCED).await;
     x.serving().await;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "gives the serving child 3 s to archive before the bucket is read"
+    )]
     tokio::time::sleep(Duration::from_secs(3)).await;
     let source = bucket_of(&x);
     let s3 = s3();
@@ -3163,9 +3457,8 @@ async fn the_custody_listener_answers_lease_and_verified_run_over_mutual_tls() {
         hex::encode(Sha256::digest(expired_key.subject_public_key_info())),
         hex::encode(Sha256::digest(wrong_eku_key.subject_public_key_info())),
     );
-    let custody = free_port();
     let settings = [
-        ("FBX_CUSTODY_LISTEN".to_owned(), custody.to_string()),
+        ("FBX_CUSTODY_LISTEN".to_owned(), "127.0.0.1:0".to_owned()),
         ("FBX_CUSTODY_CA".to_owned(), ca_path.display().to_string()),
         ("FBX_CUSTODY_LEAF_KEYS".to_owned(), allowed),
         (
@@ -3183,6 +3476,7 @@ async fn the_custody_listener_answers_lease_and_verified_run_over_mutual_tls() {
         .collect();
     let mut x = exchange_with(SYNCED, &overrides).await;
     x.serving().await;
+    let custody = x.listening("FBX_CUSTODY_LISTEN").await;
     let client = mutual_tls_client(
         &server.cert.pem(),
         &client_cert.pem(),
@@ -3374,6 +3668,34 @@ fn client_leaf(issuer: &rcgen::Issuer<'_, rcgen::KeyPair>) -> (rcgen::Certificat
     (params.signed_by(&key, issuer).expect("a leaf"), key)
 }
 
+fn custody_settings(dir: &Path, listen: &str) -> Vec<(String, String)> {
+    use rcgen::PublicKeyData;
+    use sha2::{Digest, Sha256};
+    let (issuer, ca) = authority();
+    let (_, client_key) = client_leaf(&issuer);
+    let server =
+        rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).expect("a server cert");
+    let ca_path = owner_file(dir, "custody-ca.pem", &ca);
+    let cert_path = owner_file(dir, "internal.pem", &server.cert.pem());
+    let key_path = owner_file(dir, "internal-key.pem", &server.signing_key.serialize_pem());
+    vec![
+        ("FBX_CUSTODY_LISTEN".to_owned(), listen.to_owned()),
+        ("FBX_CUSTODY_CA".to_owned(), ca_path.display().to_string()),
+        (
+            "FBX_CUSTODY_LEAF_KEYS".to_owned(),
+            hex::encode(Sha256::digest(client_key.subject_public_key_info())),
+        ),
+        (
+            "FBX_INTERNAL_CERT".to_owned(),
+            cert_path.display().to_string(),
+        ),
+        (
+            "FBX_INTERNAL_KEY".to_owned(),
+            key_path.display().to_string(),
+        ),
+    ]
+}
+
 fn limits_change_with_blank_signatures() -> String {
     serde_json::json!({
         "limits": {
@@ -3546,10 +3868,8 @@ async fn custody_credentials_cannot_reach_operator_writes() {
         "internal-key.pem",
         &server.signing_key.serialize_pem(),
     );
-    let custody = free_port();
-    let operator = free_port();
     let settings = [
-        ("FBX_CUSTODY_LISTEN".to_owned(), custody.to_string()),
+        ("FBX_CUSTODY_LISTEN".to_owned(), "127.0.0.1:0".to_owned()),
         (
             "FBX_CUSTODY_CA".to_owned(),
             custody_ca_path.display().to_string(),
@@ -3558,7 +3878,7 @@ async fn custody_credentials_cannot_reach_operator_writes() {
             "FBX_CUSTODY_LEAF_KEYS".to_owned(),
             hex::encode(Sha256::digest(custody_key.subject_public_key_info())),
         ),
-        ("FBX_OPERATOR_LISTEN".to_owned(), operator.to_string()),
+        ("FBX_OPERATOR_LISTEN".to_owned(), "127.0.0.1:0".to_owned()),
         (
             "FBX_OPERATOR_CA".to_owned(),
             operator_ca_path.display().to_string(),
@@ -3582,6 +3902,8 @@ async fn custody_credentials_cannot_reach_operator_writes() {
         .collect();
     let mut x = exchange_with(SYNCED, &overrides).await;
     x.serving().await;
+    let custody = x.listening("FBX_CUSTODY_LISTEN").await;
+    let operator = x.listening("FBX_OPERATOR_LISTEN").await;
     let server_pem = server.cert.pem();
     let operator_client = mutual_tls_client(
         &server_pem,
@@ -3615,7 +3937,7 @@ async fn custody_credentials_cannot_reach_operator_writes() {
         &custody_client,
         operator.port(),
         custody.port(),
-        x.addr,
+        x.addr().await,
         &house,
     )
     .await;
@@ -3630,11 +3952,22 @@ async fn custody_credentials_cannot_reach_operator_writes() {
     .await;
 }
 
-struct VerifierSetup {
-    settings: Vec<(String, String)>,
+struct Internal {
     verifier: SocketAddr,
     custody: SocketAddr,
     operator: SocketAddr,
+}
+
+async fn internal_listeners(x: &mut Exchange) -> Internal {
+    Internal {
+        verifier: x.listening("FBX_VERIFIER_LISTEN").await,
+        custody: x.listening("FBX_CUSTODY_LISTEN").await,
+        operator: x.listening("FBX_OPERATOR_LISTEN").await,
+    }
+}
+
+struct VerifierSetup {
+    settings: Vec<(String, String)>,
     server_pem: String,
     verifier_client: reqwest::Client,
     custody_client: reqwest::Client,
@@ -3657,13 +3990,10 @@ fn verifier_setup(dir: &Path) -> VerifierSetup {
     let operator_ca_path = owner_file(dir, "operator-ca.pem", &operator_ca);
     let cert_path = owner_file(dir, "internal.pem", &server.cert.pem());
     let key_path = owner_file(dir, "internal-key.pem", &server.signing_key.serialize_pem());
-    let verifier = free_port();
-    let custody = free_port();
-    let operator = free_port();
     let settings = vec![
         ("FBX_BACKUP_POSITION".to_owned(), "verifier".to_owned()),
         ("FBX_BACKUP_BUCKET".to_owned(), "backup".to_owned()),
-        ("FBX_VERIFIER_LISTEN".to_owned(), verifier.to_string()),
+        ("FBX_VERIFIER_LISTEN".to_owned(), "127.0.0.1:0".to_owned()),
         (
             "FBX_VERIFIER_CA".to_owned(),
             verifier_ca_path.display().to_string(),
@@ -3672,7 +4002,7 @@ fn verifier_setup(dir: &Path) -> VerifierSetup {
             "FBX_VERIFIER_LEAF_KEYS".to_owned(),
             hex::encode(Sha256::digest(verifier_key.subject_public_key_info())),
         ),
-        ("FBX_CUSTODY_LISTEN".to_owned(), custody.to_string()),
+        ("FBX_CUSTODY_LISTEN".to_owned(), "127.0.0.1:0".to_owned()),
         (
             "FBX_CUSTODY_CA".to_owned(),
             custody_ca_path.display().to_string(),
@@ -3681,7 +4011,7 @@ fn verifier_setup(dir: &Path) -> VerifierSetup {
             "FBX_CUSTODY_LEAF_KEYS".to_owned(),
             hex::encode(Sha256::digest(custody_key.subject_public_key_info())),
         ),
-        ("FBX_OPERATOR_LISTEN".to_owned(), operator.to_string()),
+        ("FBX_OPERATOR_LISTEN".to_owned(), "127.0.0.1:0".to_owned()),
         (
             "FBX_OPERATOR_CA".to_owned(),
             operator_ca_path.display().to_string(),
@@ -3717,9 +4047,6 @@ fn verifier_setup(dir: &Path) -> VerifierSetup {
     );
     VerifierSetup {
         settings,
-        verifier,
-        custody,
-        operator,
         server_pem,
         verifier_client,
         custody_client,
@@ -4068,10 +4395,11 @@ fn a_record_the_loop_journals_on_its_own_schedule_is_told_from_one_it_would_not(
 
 async fn only_the_verifier_listener_serves_publication(
     setup: &VerifierSetup,
+    at: &Internal,
     public: SocketAddr,
     body: &str,
 ) {
-    let url = internal_url(setup.verifier.port(), "/internal/v1/verified_run");
+    let url = internal_url(at.verifier.port(), "/internal/v1/verified_run");
     let response = setup
         .verifier_client
         .get(url)
@@ -4085,10 +4413,7 @@ async fn only_the_verifier_listener_serves_publication(
     );
     let response = setup
         .custody_client
-        .post(internal_url(
-            setup.custody.port(),
-            "/internal/v1/verified_run",
-        ))
+        .post(internal_url(at.custody.port(), "/internal/v1/verified_run"))
         .header("content-type", "application/json")
         .body(body.to_owned())
         .send()
@@ -4102,7 +4427,7 @@ async fn only_the_verifier_listener_serves_publication(
     let response = setup
         .operator_client
         .post(internal_url(
-            setup.operator.port(),
+            at.operator.port(),
             "/internal/v1/verified_run",
         ))
         .header("content-type", "application/json")
@@ -4132,8 +4457,12 @@ async fn only_the_verifier_listener_serves_publication(
     );
 }
 
-async fn credentials_are_refused_across_the_listeners(setup: &VerifierSetup, body: &str) {
-    let url = internal_url(setup.verifier.port(), "/internal/v1/verified_run");
+async fn credentials_are_refused_across_the_listeners(
+    setup: &VerifierSetup,
+    at: &Internal,
+    body: &str,
+) {
+    let url = internal_url(at.verifier.port(), "/internal/v1/verified_run");
     assert!(
         reqwest::Client::builder()
             .no_proxy()
@@ -4168,7 +4497,7 @@ async fn credentials_are_refused_across_the_listeners(setup: &VerifierSetup, bod
     assert!(
         setup
             .verifier_client
-            .post(internal_url(setup.custody.port(), "/internal/v1/lease"))
+            .post(internal_url(at.custody.port(), "/internal/v1/lease"))
             .header("content-type", "application/json")
             .body(r#"{"holder":"00000000000000000000000000000001"}"#)
             .send()
@@ -4180,7 +4509,7 @@ async fn credentials_are_refused_across_the_listeners(setup: &VerifierSetup, bod
         setup
             .verifier_client
             .post(internal_url(
-                setup.operator.port(),
+                at.operator.port(),
                 "/operator/v1/house_address"
             ))
             .header("content-type", "application/json")
@@ -4209,6 +4538,7 @@ async fn verifier_publication_is_not_a_journal_write_and_is_isolated() {
         .collect();
     let mut x = exchange_with(SYNCED, &overrides).await;
     x.serving().await;
+    let at = internal_listeners(&mut x).await;
     let records = x.wait_for("a record", |records| !records.is_empty()).await;
     let record = records.last().expect("a record").clone();
     let body = serde_json::json!({
@@ -4219,10 +4549,10 @@ async fn verifier_publication_is_not_a_journal_write_and_is_isolated() {
         "verified_at": "2026-01-01T00:00:00.000000Z",
     })
     .to_string();
-    let url = internal_url(setup.verifier.port(), "/internal/v1/verified_run");
+    let url = internal_url(at.verifier.port(), "/internal/v1/verified_run");
     verifier_publication_writes_no_record(&x, &setup.verifier_client, &url, &body).await;
-    only_the_verifier_listener_serves_publication(&setup, x.addr, &body).await;
-    credentials_are_refused_across_the_listeners(&setup, &body).await;
+    only_the_verifier_listener_serves_publication(&setup, &at, x.addr().await, &body).await;
+    credentials_are_refused_across_the_listeners(&setup, &at, &body).await;
 }
 
 async fn status_on(client: &reqwest::Client, method: &str, url: &str) -> Result<u16, String> {
@@ -4271,29 +4601,35 @@ async fn every_internal_call_is_registered_only_on_its_listener() {
         .collect();
     let mut x = exchange_with(SYNCED, &overrides).await;
     x.serving().await;
+    let at = internal_listeners(&mut x).await;
     let public = reqwest::Client::builder()
         .no_proxy()
         .build()
         .expect("a client");
     let listeners = [
-        ("public", None, &public, format!("http://{}", x.addr)),
+        (
+            "public",
+            None,
+            &public,
+            format!("http://{}", x.addr().await),
+        ),
         (
             "custody",
             Some(internal_calls::Listener::Custody),
             &setup.custody_client,
-            format!("https://localhost:{}", setup.custody.port()),
+            format!("https://localhost:{}", at.custody.port()),
         ),
         (
             "operator",
             Some(internal_calls::Listener::Operator),
             &setup.operator_client,
-            format!("https://localhost:{}", setup.operator.port()),
+            format!("https://localhost:{}", at.operator.port()),
         ),
         (
             "verifier",
             Some(internal_calls::Listener::Verifier),
             &setup.verifier_client,
-            format!("https://localhost:{}", setup.verifier.port()),
+            format!("https://localhost:{}", at.verifier.port()),
         ),
     ];
     let mut wrong = Vec::new();
@@ -4442,6 +4778,10 @@ async fn until_the_writer_lease_is_free(journal_admin: &str) {
         if free {
             return;
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "polls each tick until the writer lease row is free"
+        )]
         tokio::time::sleep(fbx_budget::TICK).await;
     }
     panic!("the fixture's writer lease was still held after 200 reads");
