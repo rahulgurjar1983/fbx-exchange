@@ -3080,15 +3080,23 @@ async fn the_faucet_day_is_the_service_clocks_day() {
         "midnight on the service clock starts a new day: {v}"
     );
     let admin = connect(&s.parts.journal_admin).await;
-    let days: Vec<u64> = journal_records(&admin)
+    let credits: Vec<(u64, UtcMicros)> = journal_records(&admin)
         .await
         .iter()
         .filter(|r| r.account == Some(A))
         .filter_map(|r| match r.body {
-            Body::FaucetCredit { day, .. } => Some(u64::from(day)),
+            Body::FaucetCredit { day, .. } => Some((u64::from(day), r.time)),
             _ => None,
         })
         .collect();
+    for (day, time) in &credits {
+        assert_eq!(
+            *day,
+            fbx_server::utc_day(*time),
+            "each credit's day is the UTC day of its record's time"
+        );
+    }
+    let days: Vec<u64> = credits.iter().map(|(day, _)| *day).collect();
     let today = midnight / DAY;
     assert_eq!(
         days,
