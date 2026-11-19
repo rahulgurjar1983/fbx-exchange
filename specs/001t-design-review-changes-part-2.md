@@ -1,13 +1,13 @@
 # Spec 1t: changes from the design review of 2026-11-18, part 2
 
-Status: draft, revised after review round 2. This plan defines the design review's "Changes
+Status: draft, revised after review round 3. This plan defines the design review's "Changes
 before the pilot" 5 and 7. It changes no market rule, no record on the wire and no record kind.
-Every line cited was read at d645c840, whose code is bb7d10c7's. Commands run from the repo root.
+Every line cited was read at a3dbfff5, whose code is bb7d10c7's. Commands run from the repo root.
 
 ## Why
 
 Three time reads in `fbx-api` skip the injected `Clock` (`crates/fbx-api/src/clock.rs:41`), so no
-test can move them (issue #144; bug 5, #157). The binary tests lose the child's error output (three
+test can move them (issue #144; bug 5, #157). Binary tests lose the child's error output (three
 ledger rows lack a cause) and race for ports. Tests hold 141 real sleep lines
 (`grep -rnE '\bsleep\(' crates/*/tests | wc -l`), and no check reads them.
 
@@ -30,7 +30,7 @@ Over `crates/fbx-api/src/*.rs`, `grep -n 'Instant::now\|SystemTime::now'` prints
 | `clock.rs:208`, `:222`, `:262`, `:277`, `:294`, `:330` | `SystemClock` itself | No |
 | `.elapsed()`: `clock.rs:317`, `:337`; `main.rs:1015` | feed freshness; `SystemClock::monotonic`; a log gap | No |
 | The second grep's other 25 lines: `sleep_until` (`auth.rs:609`, `clock.rs:355`), `timeout`, `interval`, reqwest `.timeout` | bounds on a wait, retry gaps, poll cadence | No |
-| `sleep` `http.rs:6181`, `:6304`, `:6371`; `main.rs:950`, `:1019` | poll gaps for a key delivery, scope change and revoke; chrony and launch-wait cadence | No |
+| `sleep` `http.rs:6181`, `:6304`, `:6371`; `main.rs:950`, `:1019` | poll gaps; chrony and launch-wait cadence | No |
 | `service.rs:274` `lease_acquired_elapsed()` | a std `Instant` beside the service's `mono` | No |
 
 `MonoClock` (`http.rs:1151-1162`) already serves the per-account rate and key management. The
@@ -42,14 +42,14 @@ failure window and cookie age go beyond #144; they move so one `Tables` has one 
    keeps its day (`fbx-server/src/writer.rs:54`) for replay (`replay.rs:758`). Via `open_then`
    (`http.rs:5366-5391`) and `queued_write` (`:2997-2998`, `:3764`), `Service::handle`
    (`service.rs:1134`) sets the day from its stamp `at` (`:1176`) before `writer.handle`
-   (`:1178`), with the existing `utc_day` (`fbx-server/src/ledgers.rs:812-815`). That is
-   `pub(crate)` in a private module: it becomes `pub` and joins `pub use ledgers::{..}`
-   (`fbx-server/src/lib.rs:16-20`), with `#[must_use]` if pedantic clippy asks. Its `u64` becomes
-   the variant's `u32` as in `faucet_day` (`http.rs:6491`). `faucet_day` (`:6488-6492`) and
-   `DAY_MICROS` (`:54`; `grep -c DAY_MICROS crates/fbx-api/src/http.rs` prints 2) go. Their unit
-   test (`http.rs:6729-6746`) moves to `ledgers.rs`'s tests (`:4492-4493`) on `utc_day`. The day
-   now matches its record's time. `last_stamp` resets per call (`service.rs:1136`); a day earlier
-   after a wall step back is refused by `engine.rs:532` (`d >= day`), as today.
+   (`:1178`), with the existing `utc_day` (`fbx-server/src/ledgers.rs:812-815`). It becomes
+   `pub` in `pub use ledgers::{..}` (`fbx-server/src/lib.rs:16-20`), with `#[must_use]`.
+   Its `u64` becomes the variant's `u32` as in `faucet_day` (`http.rs:6491`).
+   `faucet_day` (`:6488-6492`) and `DAY_MICROS` (`:54`; `grep -c DAY_MICROS
+   crates/fbx-api/src/http.rs` prints 2) go. Their unit test (`http.rs:6729-6746`) moves to
+   `ledgers.rs`'s tests (`:4492-4493`) on `utc_day`. `last_stamp` resets per call
+   (`service.rs:1136`); a day earlier after a wall step back is refused by `engine.rs:532`
+   (`d >= day`), as today.
 2. **Withdrawal limiter.** The `withdrawal` field (`http.rs:1193`) takes `KeyManagement`'s type
    (`:1164-1169`); `withdrawal_limiter` takes `MonoClock(Arc::clone(&mono))`.
 3. **Sign-in tables.** `auth::Holdings` (`auth.rs:107-120`) gains a required
@@ -60,13 +60,11 @@ failure window and cookie age go beyond #144; they move so one `Tables` has one 
 4. **Existing test fakes.** `NoAccounts` (`tests/sign_in.rs:22`) and `Held` (`tests/auth.rs:76`)
    gain `started: tokio::time::Instant` for `monotonic` (`started.elapsed()`). The 19
    `start_paused` tests (`grep -c start_paused crates/fbx-api/tests/sign_in.rs`) keep their
-   assertions; the 20th (`sign_in.rs:468-476`) gives `Tables::new` a clock from its own `Instant`.
-   These read tokio time, as `TokioClock` does, so these tests do not tell the two clocks apart.
-   Rows 5.3 to 5.5 do.
+   assertions; the 20th (`src/sign_in.rs:468-476`) gives `Tables::new` a clock from its own
+   `Instant`. Like `TokioClock`, they read tokio time; rows 5.3 to 5.5 tell the clocks apart.
 5. **A fake on the service clock.** Rows 5.3 to 5.5 use `OnClock(Arc<ManualClock>)` in
    `tests/sign_in.rs`: `holds_account` answers `Ok(false)` as `NoAccounts` does (`:29`);
-   `monotonic` is the `ManualClock`'s (`clock.rs:157-159`). Tokio time runs unpaused and is never
-   advanced; each step moves only the `ManualClock`.
+   `monotonic` is the `ManualClock`'s (`clock.rs:157-159`).
 
 ## 7. Child error output, port 0, and sleeps under clippy
 
@@ -108,18 +106,21 @@ printed as `FBX_{name}_LISTEN` (as `internal_tls.rs:66-69`). The line uses
 
 **Tests.** `spawn` (`binary.rs:218-228`) pipes stdout (today `Stdio::null()`, `:222`) and starts a
 task that drains it to the end, keeps each line, and fills one `watch<Option<SocketAddr>>` per
-`*_LISTEN` setting. The `addr` field (`:202`, `:280`, `:310`) goes. `x.addr()`, `x.listening(name)`
-and `serving_through` poll the watch and call `died` each time: on a dead child they panic with its
-report. Every respawn calls `Exchange::respawn`, which replaces child and watches: `:353`, `:932`,
-`:951`, `:955`, `:1135`, `:1181`, `:1235`, `:1317` (`grep -c 'child = spawn('
-crates/fbx-api/tests/binary.rs` prints 8). The pre-trust checks (`:569`, `:607`, `:922`)
-assert the watch holds `None`. Each `*_LISTEN` becomes `127.0.0.1:0` (`:280`, `:986`,
-`:3060`, `:3443-3444`, `:3554-3556`; `:772` becomes `0.0.0.0:0`). `free_port` goes.
+`*_LISTEN` setting. The `addr` field (`:202`, `:280`, `:310`) goes. `x.addr()` and
+`x.listening(name)` (`&mut self`, as `died`) return the announced address once the watch holds
+it; only while they wait do they call `died`, and panic with a dead child's report.
+`x.announced(name)` (`&self`) reads the watch without waiting. `post_faucet(&self)` (`:373-374`),
+the only `&self` helper reading the address, uses it: `None` while empty. No `&self` helper turns
+`&mut`. Every respawn calls `Exchange::respawn`, which replaces child and watches: `:353`,
+`:932`, `:951`, `:955`, `:1135`, `:1181`, `:1235`, `:1317` (`grep -c 'child = spawn('
+crates/fbx-api/tests/binary.rs` prints 8). The pre-trust checks (`:569`, `:607`, `:922`) assert
+`announced("FBX_LISTEN")` is `None` (`bind` follows `wait_for_trusted_clock`,
+`main.rs:1184-1189`). Each `*_LISTEN` becomes `127.0.0.1:0` (`:280`, `:986`, `:3060`,
+`:3443-3444`, `:3554-3556`; `:772` becomes `0.0.0.0:0`). `free_port` goes.
 
 `VerifierSetup`'s three address fields (`:3529-3531`, set at `:3612-3616`) go. The 19
 `(custody|operator|verifier).port()` uses (`grep -cE '(custody|operator|verifier)\.port\(\)'
-crates/fbx-api/tests/binary.rs`), at `:3085-3091`, `:3497-3520` and `:3968-4190`, read
-`x.listening(..)` instead of dialling port 0.
+crates/fbx-api/tests/binary.rs`), read `x.listening(..)` instead of dialling port 0.
 
 The child at `:1080` is refused before binding and keeps `Stdio::null()` (`:1084`).
 
@@ -128,21 +129,26 @@ The child at `:1080` is refused before binding and keeps `Stdio::null()` (`:1084
 A root `clippy.toml` lists `tokio::time::sleep`, `tokio::time::sleep_until`, `std::thread::sleep`
 and `std::thread::park_timeout`, each with the reason "wait for an event or move the test clock
 (`ManualClock::advance`, `advance_lease_clock`)". CI runs clippy on all targets with
-`-D warnings` (`ci.yml:101`); the lint's group, `style`, is denied (`Cargo.toml:34`), so a site
-with no `#[expect]` fails with no extra flag (spike run 1: exit 101 at `fbx-io/src/db.rs:231`).
+`-D warnings` (`ci.yml:101`); the lint's group, `style`, is denied (`Cargo.toml:34`), so spike
+run 1 failed at `fbx-io/src/db.rs:231` with no flag.
 
 Each kept wait carries `#[expect(clippy::disallowed_methods, reason = "...")]` on its own
-statement: lint levels are lexical, so one on the function would pass a later sleep there.
-Spike part 2 tried it on `fbx-io/tests/archive.rs:501`. With a reason it silences that sleep; a
-second bare sleep on the next line is still flagged; over a statement with no sleep it warns
-"this lint expectation is unfulfilled"; with no reason it is an error (`Cargo.toml:36`).
-`cargo +1.96.0 fmt -p fbx-io -- --check` exits 0, with the attribute on its own line: one line
-per site, two when the reason passes 100 columns.
+statement: lint levels are lexical, so one on the function would pass a later sleep. Spike
+part 2 (`fbx-io/tests/archive.rs:501`) measured each case row 7.6 replays; no reason is an error
+(`Cargo.toml:36`); fmt keeps the attribute on its own line: one line per site, two past 100
+columns. The reason names what the wait stands for and any issue that removes it.
+`check/timing_literals.py` does not change; no wait moves into `fbx_budget`.
 
-A sleep inside a larger statement, such as a `select!` arm (`tests/http.rs:7678`) or an argument
-to `ticking` (`:14378`), takes it on that statement. The reason names what the wait stands for and
-any issue that will remove it. `check/timing_literals.py` does not change; no wait moves into
-`fbx_budget`.
+An attribute on a macro call does nothing: on `select!` it is an "unused attribute" and the sleep
+is still flagged (spike part 3, case F). So a sleep inside any macro call moves to a `let` just
+before it, the `#[expect]` sits on that `let`, and the macro polls the binding (case G:
+clean). Never on the enclosing `loop`: it would pass a later sleep. The odd forms:
+
+| Site | Form | The `#[expect]` goes on |
+| --- | --- | --- |
+| `tests/http.rs:7678`, `:7726` | a `select!` arm in a `loop` (`:7675-7676`, `:7723-7724`) | `let tick = tokio::time::sleep(fbx_budget::TICK);` before the `select!`; the arm is `() = tick => {}` |
+| `tests/http.rs:6782` | `let waiting = async { loop { .. } };`, polled by the `select!` at `:6783` | that `let`, outside the macro; it holds one sleep |
+| `tests/http.rs:3143`, `:14378`, `:14453`, `:14683`; `tests/service.rs:1775`, `:1870` | in an `async` block in the function call `axum::routing::get(..)` (`:3142`); `ticking(&clock, sleep(..)).await;`; four lines | that statement |
 
 **Measured** (spike `spec1t-spike-clippy.md`, toolchain 1.96.0, the four paths above):
 
@@ -155,9 +161,9 @@ any issue that will remove it. `check/timing_literals.py` does not change; no wa
 waits; `fbx-verifier/src/verifier.rs:1140` is in a test module.
 
 **Not caught:** a `timeout` over a never-ready future (13 lines, `grep -rnE 'pending\(\)'
-crates/*/tests | wc -l`), `interval`, `recv_timeout`, and a literal passed to a helper that sleeps
-(`slow_proxy`, `fbx-server/tests/writer.rs:1843`; `ticking`, `tests/http.rs:3018`). `timeout` is not
-listed: a bounded wait for an event is what we want (45 uses, `grep -rnE '\btimeout\('
+crates/*/tests | wc -l`), `interval`, `recv_timeout`, and a literal passed to a sleeping helper
+(`slow_proxy`, `fbx-server/tests/writer.rs:1843`; `ticking`, `tests/http.rs:3018`). `timeout`
+stays: a bounded wait for an event is wanted (45 uses, `grep -rnE '\btimeout\('
 crates/*/tests | wc -l`).
 
 ## Not in this plan
@@ -179,13 +185,13 @@ crates/*/tests | wc -l`).
 
 ## Done when
 
-Each test fails on the wrong build named. Change 5 rows move a `ManualClock`, never tokio time,
-which runs unpaused.
+Each test fails on the wrong build named. Change 5 rows move a `ManualClock`; tokio time runs
+unpaused, never advanced.
 
 | # | Claim | Test and how it runs | Wrong build that fails it |
 | --- | --- | --- | --- |
-| 5.1 | The faucet day is its record's day | `the_faucet_day_is_the_service_clocks_day` (`tests/http.rs`): set-up ticking (`:5236-5243`); `set_now` 10 s before UTC midnight (as `:7463`); a claim's `FaucetCredit.day` is yesterday; a second is `faucet_used`; `set_now` to midnight; a third is credited today | Wall time: today |
-| 5.2 | The withdrawal limit refills on the service clock | `the_withdrawal_limit_refills_on_the_service_clock` (`tests/http.rs`): `funded_withdrawal_fixture_with_rate` (`:7235`), `rate` 1 and burst 1 (`:7324-7325`). One withdrawal under `ticking` (`:3013-3026`): 201. Clock still: a second is 429, refused (`http.rs:5680-5690`) before `st.send` (`:5732`), so no service step. `advance(WITHDRAWAL_WINDOW)` (`fbx-budget/src/lib.rs:114`); the second, under `ticking`: 201. No "1 ms before" step: the token's time is an unknown 50 ms tick (`:3018`) | `TokioClock`: no real minute passed, so 429 |
+| 5.1 | The faucet day is its record's day | `the_faucet_day_is_the_service_clocks_day` (`tests/http.rs`): set-up ticking (`:5236-5243`); `set_now` 10 min before UTC midnight; a claim under `ticking` (`:3013`) credits yesterday; an unticked second is `faucet_used`; `set_now` to midnight; a ticked third credits today. A credit's answer waits for its archive (`http.rs:3936-3937`), made only in `step` (`service.rs:1109-1117`) once monotonic time passes `next_wake` (`http.rs:2542-2549`); a refusal writes nothing. 10 min outlasts any claim's ticks (`:3018-3019`). `set_now` moves the wall clock alone (`clock.rs:136-138`); with hourly seals (`:493`) `seal` stays `Idle` | Wall time: today |
+| 5.2 | The withdrawal limit refills on the service clock | `the_withdrawal_limit_refills_on_the_service_clock` (`tests/http.rs`): `funded_withdrawal_fixture_with_rate` (`:7235`), `rate` 1 and burst 1 (`:7324-7325`). Bodies: `withdrawal("0.01")` (`:7330-7331`), `client_id` 1, 2, 3 (a repeat is 200, `:7427-7428`; `0.05` spends the day, `:7416-7434`). The first, under `ticking` (`:3013-3026`): 201. Clock still: the second is 429 (`http.rs:5680-5690`), before `st.send` (`:5732`). `advance(WITHDRAWAL_WINDOW)` (`fbx-budget/src/lib.rs:114`); the third, ticked: 201. No `Opening`: 60 s holds at most one hourly seal (`:493`), `Behind` needs `next < latest` (`service.rs:1795`), and the woken loop (`http.rs:2566`) steps with catch-up and archives (`service.rs:1109-1111`) before any command (`:2541-2552`); the lease is on real time (`fbx-server/src/writer.rs:1132`) | `TokioClock`: no real minute passed, so 429 |
 | 5.3 | The address buckets refill on the holdings clock | `an_address_limit_refills_on_the_holdings_clock` (`tests/sign_in.rs`): limit 1, burst equal (`sign_in.rs:238`); admitted, refused; `advance(59_999 ms)` refused; `advance(1 ms)` admitted (exact: only the test moves the clock) | `TokioClock` |
 | 5.4 | The failure window ends on the holdings clock | `a_failure_window_ends_on_the_holdings_clock` (`tests/sign_in.rs`): wrong passwords to the limit, as `:403`; refused; `advance(SIGN_IN_WINDOW)`; admitted | `sign_in.rs:291`, `:366` |
 | 5.5 | A remembered cookie ages on the holdings clock | `a_remembered_session_ages_on_the_holdings_clock` (`tests/sign_in.rs`): remember; `advance` 1 ms under `KRATOS_SESSION_LIFESPAN`, the TOTP step finds it; `advance(1 ms)`, 401 as `:818` | `sign_in.rs:401` |
@@ -195,7 +201,7 @@ which runs unpaused.
 | 7.3 | The binary prints each address it bound | `a_binary_on_port_0_prints_each_address_it_bound`: `FBX_LISTEN` and `FBX_CUSTODY_LISTEN` on `127.0.0.1:0`; two lines, ports not 0, markets 200 on the first | No line; "must be distinct" |
 | 7.4 | Port-0 pairs pass; equal fixed addresses are refused | extends `all_listener_addresses_must_be_distinct` (`internal_tls.rs:325`): public and a role on port 0 pass; each refusal says "must be distinct" | No skip; a skip of every pair |
 | 7.5 | A failed bind prints no line | extends `a_server_that_cannot_listen_takes_no_lease_and_writes_nothing` (`binary.rs:1436`): `FBX_LISTEN=127.0.0.1:0`, full custody settings (a helper from `:3021-3073`; a partial set is refused before `bind`, `main.rs:401-405`), `FBX_CUSTODY_LISTEN` on the taken port. Stderr holds `CUSTODY {taken}:` (`listeners.rs:79`); no stdout line; lease and journal asserts stay | Printing as each bind succeeds |
-| 7.6 | Clippy fails each unannotated sleep and each bad `#[expect]` | `check/sleep_lint_selftest.sh`, run beside `check/timing_literals_selftest.sh` (`ci.yml:149`): copies the tree (`lints_deny.py:56-57`), writes `crates/fbx-budget/tests/planted.rs`, runs `cargo +1.96.0 clippy -p fbx-budget --test planted --locked -- -D warnings`. One plant at a time: a bare sleep fails; a sleep under a statement `#[expect]` with a reason passes; that plus a second bare sleep in the function fails; an `#[expect]` over no sleep fails (unmeasured under `-D warnings` until this row); one with no reason fails. Each failure names its lint; the clean copy passes | No `clippy.toml` |
+| 7.6 | Clippy fails each unannotated sleep and each bad `#[expect]` | `check/sleep_lint_selftest.sh`, beside `check/timing_literals_selftest.sh` (`ci.yml:149`): copies the tree (`lints_deny.py:56-57`), writes `crates/fbx-budget/tests/planted.rs`, runs `cargo +1.96.0 clippy -p fbx-budget --test planted --locked -- -D warnings`. `fbx-budget` has no dependencies, so plants use `std::thread::sleep` and start with `#![doc = ".."]` (`Cargo.toml:20`). One plant at a time: a bare sleep fails; one under a statement `#[expect]` with a reason passes; that plus a second bare sleep fails; an `#[expect]` over no sleep fails (an error once denied, spike part 3, case C2; under CI's real flags); one with no reason fails. Each failure names its lint; the clean copy passes | No `clippy.toml` |
 
 Also: `grep -rn TokioClock crates` and `grep -n free_port crates/fbx-api/tests/binary.rs` print
 nothing; every suite stays green. CI's clippy proves the tokio paths: an `#[expect]` whose path
@@ -212,17 +218,9 @@ failing-tests commit, before the code.
 3. Change 7b, rows 7.3 to 7.5: about 360 lines: 8 respawns, 21 `.addr` uses
    (`grep -c '\.addr\b' crates/fbx-api/tests/binary.rs`), 19 `.port()` uses, 9 `free_port` uses,
    3 pre-trust checks, and a custody-settings helper from `:3021-3073`.
-4. Change 7c, row 7.6: 152 attributes at one or two lines (152 to 304), plus any sleeps slices 2
-   and 3 add; `clippy.toml`, about 10; the self-test, about 90 (`wc -l <
+4. Change 7c, row 7.6: 152 attributes at one or two lines (152 to 304), two `let tick` lines,
+   and any sleeps slices 2 and 3 add; `clippy.toml`, about 10; the self-test, about 90 (`wc -l <
    check/timing_literals_selftest.sh` prints 69). At most about 400 lines, so it does not split.
    `clippy.toml` and the attributes share a commit.
 
 Slice 4 goes last: it annotates `binary.rs` sleeps that slices 2 and 3 change or add.
-
-## Open questions
-
-1. Not run: whether a claim after `set_now` needs `ticking` (`tests/http.rs:3013`), as `:7464`
-   does. Row 5.1 stays 10 s from midnight so 50 ms ticks cannot cross it.
-2. Not run: whether row 5.2's 60 s step leaves the service behind on seals (503 `Opening`,
-   `service.rs:1164`). If so, an uncounted call under `ticking` catches it up first.
-3. Not run: whether an `#[expect]` on a `select!` statement holds. If not, it goes on the `loop`.
