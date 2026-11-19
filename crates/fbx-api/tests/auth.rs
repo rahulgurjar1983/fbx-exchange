@@ -73,7 +73,19 @@ impl Stub {
 }
 
 #[derive(Debug)]
-struct Held(bool);
+struct Held {
+    held: bool,
+    started: tokio::time::Instant,
+}
+
+impl Held {
+    fn new(held: bool) -> Self {
+        Self {
+            held,
+            started: tokio::time::Instant::now(),
+        }
+    }
+}
 
 impl Holdings for Held {
     fn holds_account<'a>(
@@ -81,8 +93,12 @@ impl Holdings for Held {
         _identity: &'a str,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, String>> + Send + 'a>>
     {
-        let held = self.0;
+        let held = self.held;
         Box::pin(async move { Ok(held) })
+    }
+
+    fn monotonic(&self) -> std::time::Duration {
+        self.started.elapsed()
     }
 }
 
@@ -111,7 +127,7 @@ impl Front {
                 public: public.url.parse().expect("a URL"),
                 admin: admin.url.parse().expect("a URL"),
             },
-            Arc::new(Held(held)),
+            Arc::new(Held::new(held)),
         )
         .expect("the proxy builds");
         let proxy = if let Some(path) = invites {
@@ -1103,7 +1119,7 @@ async fn in_memory(
             public: "http://kratos-public/".parse().expect("a URL"),
             admin: "http://kratos-admin/".parse().expect("a URL"),
         },
-        Arc::new(Held(false)),
+        Arc::new(Held::new(false)),
         kratos,
         Limits::default(),
     );
@@ -1445,7 +1461,7 @@ async fn invite_checks_reload_and_fail_closed_in_memory() {
             public: "http://kratos-public/".parse().expect("a URL"),
             admin: "http://kratos-admin/".parse().expect("a URL"),
         },
-        Arc::new(Held(false)),
+        Arc::new(Held::new(false)),
         Arc::<InMemory>::clone(&transport),
         Limits::default(),
     )

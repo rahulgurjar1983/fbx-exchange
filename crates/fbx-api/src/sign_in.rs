@@ -467,12 +467,14 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn the_eviction_order_holds_no_more_than_the_remembered_cookies() {
+        let started = tokio::time::Instant::now();
         let tables = Tables::new(
             Limits {
                 remembered_per_identity: 2,
                 ..Limits::default()
             },
             [3; 32],
+            MonoClock(std::sync::Arc::new(move || started.elapsed())),
         );
         tables.remember("first", "00000000-0000-4000-8000-000000000001");
         for n in 0..50 {

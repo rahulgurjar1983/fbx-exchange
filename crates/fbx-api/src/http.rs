@@ -6722,28 +6722,8 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::{
-        Buckets, Command, Fail, Gate, MAX_JSON_INT, Refusal, faucet_day, gate_answer, number,
-        open_then, take,
+        Buckets, Command, Fail, Gate, MAX_JSON_INT, Refusal, gate_answer, number, open_then, take,
     };
-
-    #[test]
-    fn the_faucet_day_is_the_utc_day_and_turns_at_midnight() {
-        assert_eq!(
-            faucet_day(1_794_096_000_000),
-            20_765,
-            "2026-11-08T00:00:00Z"
-        );
-        assert_eq!(
-            faucet_day(1_794_182_399_999),
-            20_765,
-            "2026-11-08T23:59:59.999Z"
-        );
-        assert_eq!(
-            faucet_day(1_794_182_400_000),
-            20_766,
-            "2026-11-09T00:00:00Z"
-        );
-    }
 
     #[tokio::test]
     async fn a_refused_open_queues_no_claim() {

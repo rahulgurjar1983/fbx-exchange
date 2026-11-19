@@ -4507,6 +4507,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_utc_day_turns_at_midnight() {
+        assert_eq!(
+            crate::utc_day(UtcMicros::new(1_794_096_000_000_000)),
+            20_765,
+            "2026-11-08T00:00:00Z"
+        );
+        assert_eq!(
+            crate::utc_day(UtcMicros::new(1_794_182_399_999_999)),
+            20_765,
+            "2026-11-08T23:59:59.999999Z"
+        );
+        assert_eq!(
+            crate::utc_day(UtcMicros::new(1_794_182_400_000_000)),
+            20_766,
+            "2026-11-09T00:00:00Z"
+        );
+    }
+
     fn pilot_records() -> Vec<Record> {
         let doc: serde_json::Value = serde_json::from_str(include_str!(
             "../../fbx-journal/tests/record_lines_mainnet.json"
