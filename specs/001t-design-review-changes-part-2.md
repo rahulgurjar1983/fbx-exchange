@@ -152,8 +152,9 @@ run 1 failed at `fbx-io/src/db.rs:231` with no flag.
 Each kept wait carries `#[expect(clippy::disallowed_methods, reason = "...")]` on its own
 statement: lint levels are lexical, so one on the function would pass a later sleep. Spike
 part 2 (`fbx-io/tests/archive.rs:501`) measured each case row 7.6 replays; no reason is an error
-(`Cargo.toml:36`); fmt keeps the attribute on its own line: one line per site, two past 100
-columns. The reason names what the wait stands for and any issue that removes it.
+(`Cargo.toml:36`); fmt keeps the attribute on its own line, and splits it over four lines when
+its arguments pass 70 columns (`attr_fn_like_width`): at slice 4, 33 sites take one line and 120
+take four. `too_many_lines` counts those lines, so a reason may be cut to fit one. The reason names what the wait stands for and any issue that removes it.
 `check/timing_literals.py` does not change; no wait moves into `fbx_budget`.
 
 An attribute on a macro call does nothing: on `select!` it is an "unused attribute" and the sleep
@@ -167,11 +168,13 @@ clean). Never on the enclosing `loop`: it would pass a later sleep. The odd form
 | `tests/http.rs:6782` | `let waiting = async { loop { .. } };`, polled by the `select!` at `:6783` | that `let`, outside the macro; it holds one sleep |
 | `tests/http.rs:3143`, `:14378`, `:14453`, `:14683`; `tests/service.rs:1775`, `:1870` | in an `async` block in the function call `axum::routing::get(..)` (`:3142`); `ticking(&clock, sleep(..)).await;`; four lines | that statement |
 
-**Measured** (spike `spec1t-spike-clippy.md`, toolchain 1.96.0, the four paths above):
+**Measured** (spike `spec1t-spike-clippy.md`, toolchain 1.96.0, the four paths above; sites
+measured again at slice 4's base, `4c6ae954`, where `tests/binary.rs` holds 18, one more than the
+spike):
 
 | Group | Count | Command |
 | --- | --- | --- |
-| Sites, one `#[expect]` each | 152: 142 in `tests/`, 10 in `src/` | `cargo +1.96.0 clippy --workspace --all-targets --locked --message-format=short -- --force-warn clippy::disallowed_methods`, `sort -u` of the `disallowed method` lines |
+| Sites, one `#[expect]` each | 153: 143 in `tests/`, 10 in `src/` | `cargo +1.96.0 clippy --workspace --all-targets --locked --message-format=short -- --force-warn clippy::disallowed_methods`, `sort -u` of the `disallowed method` lines |
 | Lease waits among them | 34 lines | `grep -rnE '\bsleep\(\s*(LEASE\|PAST_SHORT\|PAST_LEASE\|LEASE_GONE\|Duration::from_millis\(5_?500\))' crates/*/tests \| wc -l` |
 
 `--force-warn` overrides `#[expect]`, so it counts every site. Nine `src` sites are production
@@ -238,9 +241,9 @@ failing-tests commit, before the code.
    (`grep -c '\.addr\b' crates/fbx-api/tests/binary.rs`), 19 `.port()` uses, 9 `free_port` uses,
    3 pre-trust checks, a custody-settings helper from `:3021-3073`, and the `addr()` case of
    row 7.1's test.
-4. Change 7c, row 7.6: 152 attributes at one or two lines (152 to 304), two `let tick` lines,
-   and any sleeps slices 2 and 3 add; `clippy.toml`, about 10; the self-test, about 90 (`wc -l <
-   check/timing_literals_selftest.sh` prints 69). At most about 400 lines, so it does not split.
+4. Change 7c, row 7.6: 153 attributes in 513 lines (33 of one line, 120 of four), two `let tick`
+   lines and their two arms; `clippy.toml`, 6; the self-test, 49; 574 lines in all (`git diff
+   --shortstat 4c6ae954 128b57f4`). One change, so it does not split.
    `clippy.toml` and the attributes share a commit.
 
 Slice 4 goes last: it annotates `binary.rs` sleeps that slices 2 and 3 change or add.
