@@ -619,6 +619,66 @@ async fn a_launch_while_chrony_announces_a_leap_second_waits_until_it_is_normal(
     assert!(matches!(records[0].body, Body::Launch { .. }));
 }
 
+async fn panic_of(task: tokio::task::JoinHandle<()>) -> String {
+    let Err(stopped) = task.await else {
+        panic!("the helper returned instead of failing the test");
+    };
+    let panic = stopped.try_into_panic().expect("the helper panicked");
+    panic
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| panic.downcast_ref::<&str>().map(|m| (*m).to_owned()))
+        .expect("a panic message")
+}
+
+#[tokio::test]
+async fn a_wait_on_an_exited_binary_shows_its_error_output() {
+    let refused = [("FBX_LEASE_MS", "0")];
+    let mut x = exchange_with(SYNCED, &refused).await;
+    let waited = panic_of(tokio::spawn(async move {
+        x.wait_for("a record", |r| !r.is_empty()).await;
+    }))
+    .await;
+    assert!(
+        waited.contains("exit status") && waited.contains("FBX_LEASE_MS"),
+        "wait_for shows the exit and the refusal: {waited}"
+    );
+    let mut x = exchange_with(SYNCED, &refused).await;
+    let archived = panic_of(tokio::spawn(async move {
+        launch_archived(&mut x).await;
+    }))
+    .await;
+    assert!(
+        archived.contains("exit status") && archived.contains("FBX_LEASE_MS"),
+        "launch_archived shows the exit and the refusal: {archived}"
+    );
+    let mut x = exchange_with(SYNCED, &refused).await;
+    let asserted = panic_of(tokio::spawn(async move {
+        tokio::time::timeout(Duration::from_secs(10), x.child.wait())
+            .await
+            .expect("it exits")
+            .expect("an exit status");
+        assert_eq!(x.died().await, None, "it waits, it does not exit");
+    }))
+    .await;
+    assert!(
+        asserted.contains("exit status") && asserted.contains("FBX_LEASE_MS"),
+        "a died assert shows the exit and the refusal: {asserted}"
+    );
+    let mut x = exchange_with(SYNCED, &refused).await;
+    let stderr = x.child.stderr.take().expect("stderr");
+    let exit = tokio::time::timeout(Duration::from_secs(10), x.child.wait())
+        .await
+        .expect("it exits")
+        .expect("an exit status");
+    let died = x.died().await.expect("died reports an exited child");
+    assert!(
+        died.contains(&exit.to_string()) && !died.contains("FBX_LEASE_MS"),
+        "with stderr taken, died gives the status alone: {died}"
+    );
+    drop(stderr);
+}
+
 #[tokio::test]
 async fn a_hung_chrony_is_a_fault_the_journal_shows_and_sealing_resumes_after_it() {
     let mut x = exchange(SYNCED).await;
@@ -2951,6 +3011,17 @@ async fn check_records_without_a_bucket_setting_exits_2() {
         Some(2),
         "{}",
         String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[tokio::test]
+async fn check_records_gives_back_its_error_output() {
+    let x = exchange(SYNCED).await;
+    let (code, out, err) = check_records(&x, "", &[]).await;
+    assert_eq!(code, 2, "{out}{err}");
+    assert!(
+        err.contains("FBX_BUCKET"),
+        "check_records gives back the refusal on stderr: {err}"
     );
 }
 
