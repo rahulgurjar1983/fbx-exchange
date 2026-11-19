@@ -17,7 +17,8 @@ mod embedded {
     refinery::embed_migrations!("migrations");
 }
 
-/// The default bound on every writer transaction (spec 1 Records 3), as `PostgreSQL` reads it.
+/// The writer role's default bound on every transaction (spec 1 Records 3), as `PostgreSQL`
+/// reads it, set at install.
 ///
 /// It keeps a stalled old writer from holding up a takeover for long. A session can lower or
 /// lift its own default, so a takeover also ends any writer session that holds the lease row
@@ -26,24 +27,73 @@ fn transaction_timeout() -> String {
     interval(fbx_budget::WRITER_TRANSACTION_BOUND)
 }
 
-/// The bound on the one transaction that takes the lease, as `PostgreSQL` reads it.
-///
-/// It may wait for in-flight writer transactions; after [`BLOCKER_GRACE`] it ends the writer
-/// sessions that block it and are older than the writer transaction bound.
-fn acquire_timeout() -> String {
-    interval(fbx_budget::LEASE_ACQUIRE_BOUND)
-}
-
 fn interval(d: Duration) -> String {
     format!("{}ms", d.as_millis())
 }
 
-pub use fbx_budget::{BLOCKER_GRACE, STATEMENT_BOUND};
+pub use fbx_budget::BLOCKER_GRACE;
 
-async fn bounded<T>(work: impl Future<Output = Result<T, IoError>>) -> Result<T, IoError> {
-    tokio::time::timeout(STATEMENT_BOUND, work)
+async fn bounded<T>(
+    bound: Duration,
+    work: impl Future<Output = Result<T, IoError>>,
+) -> Result<T, IoError> {
+    tokio::time::timeout(bound, work)
         .await
-        .unwrap_or_else(|_e| Err(IoError::unanswered()))
+        .unwrap_or_else(|_e| Err(IoError::unanswered(bound)))
+}
+
+/// The journal database's three time bounds, given to [`JournalDb`] once at connect (spec 1s
+/// section 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JournalBounds {
+    /// The client's bound on each statement: past it, the call fails with no answer.
+    pub statement: Duration,
+    /// The server's bound on each writer transaction once the lease is taken, and the age past
+    /// which a takeover ends a writer session that blocks it.
+    pub transaction: Duration,
+    /// The server's bound on the one transaction that takes the lease.
+    pub acquire: Duration,
+}
+
+impl JournalBounds {
+    /// The bounds production runs on, the one place their values are set.
+    pub const PRODUCTION: Self = Self {
+        statement: fbx_budget::STATEMENT_BOUND,
+        transaction: fbx_budget::WRITER_TRANSACTION_BOUND,
+        acquire: fbx_budget::LEASE_ACQUIRE_BOUND,
+    };
+
+    /// Bounds no test of other behaviour reaches: the statement bound is the longest lease, and
+    /// the transaction and acquire bounds half of it.
+    #[cfg(feature = "test-util")]
+    #[must_use]
+    pub const fn patient() -> Self {
+        const HALF: Duration = match fbx_budget::MAX_LEASE.checked_div(2) {
+            Some(half) => half,
+            None => panic!("the longest lease halves"),
+        };
+        Self {
+            statement: fbx_budget::MAX_LEASE,
+            transaction: HALF,
+            acquire: HALF,
+        }
+    }
+
+    fn check(&self) -> Result<(), IoError> {
+        let all = [self.statement, self.transaction, self.acquire];
+        if all.iter().any(|bound| bound.as_millis() < 1) {
+            return Err(IoError::invalid("a journal bound under 1 ms"));
+        }
+        if all.iter().any(|bound| *bound > fbx_budget::MAX_LEASE) {
+            return Err(IoError::invalid("a journal bound above the longest lease"));
+        }
+        if self.transaction >= self.statement {
+            return Err(IoError::invalid(
+                "the transaction bound must be under the statement bound",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// The comment install puts on the writer role it makes, so a later install knows the role.
@@ -126,17 +176,37 @@ pub struct JournalDb {
     acquired: Instant,
     trace: Option<Trace>,
     segment_body_max: usize,
+    bounds: JournalBounds,
 }
 
 impl JournalDb {
     /// Connects and takes the lease for `ttl`, at the next epoch, if the current lease has
-    /// expired.
+    /// expired, under [`JournalBounds::PRODUCTION`].
     ///
     /// # Errors
     ///
     /// Fails with [`IoError::is_held`] if another writer's lease is live, or on a database
     /// error.
     pub async fn connect(url: &str, holder: &str, ttl: Duration) -> Result<Self, IoError> {
+        Self::connect_with(url, holder, ttl, JournalBounds::PRODUCTION).await
+    }
+
+    /// [`JournalDb::connect`] under `bounds`: the lease is taken under `bounds.acquire`, and
+    /// from then on the session's transactions run under `bounds.transaction` and each
+    /// statement under `bounds.statement`.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`IoError::is_invalid`], before it connects, if a bound is under 1 ms or
+    /// above [`fbx_budget::MAX_LEASE`], or the transaction bound is not under the statement
+    /// bound; otherwise as [`JournalDb::connect`].
+    pub async fn connect_with(
+        url: &str,
+        holder: &str,
+        ttl: Duration,
+        bounds: JournalBounds,
+    ) -> Result<Self, IoError> {
+        bounds.check()?;
         let (client, connection) = tokio_postgres::connect(url, NoTls).await?;
         tokio::spawn(connection);
         let ttl_ms =
@@ -146,7 +216,7 @@ impl JournalDb {
         client
             .batch_execute(&format!(
                 "SET transaction_timeout = '{}'",
-                acquire_timeout()
+                interval(bounds.acquire)
             ))
             .await?;
         let pid: i32 = client
@@ -159,7 +229,7 @@ impl JournalDb {
         let end_blockers = async {
             tokio::time::sleep(BLOCKER_GRACE).await;
             loop {
-                if let Err(e) = end_stale_blockers(&watch, pid).await {
+                if let Err(e) = end_stale_blockers(&watch, pid, bounds.transaction).await {
                     return e;
                 }
                 tokio::time::sleep(fbx_budget::ACQUIRE_POLL).await;
@@ -170,7 +240,12 @@ impl JournalDb {
             failed = end_blockers => return Err(failed),
         };
         let acquired = Instant::now();
-        client.batch_execute("RESET transaction_timeout").await?;
+        client
+            .batch_execute(&format!(
+                "SET transaction_timeout = '{}'",
+                interval(bounds.transaction)
+            ))
+            .await?;
         Ok(Self {
             client,
             epoch,
@@ -179,7 +254,32 @@ impl JournalDb {
             acquired,
             trace: None,
             segment_body_max: Self::default_segment_body_max(),
+            bounds,
         })
+    }
+
+    /// The bounds this writer runs under.
+    #[must_use]
+    pub const fn bounds(&self) -> JournalBounds {
+        self.bounds
+    }
+
+    /// The session's `setting`, a timeout, in milliseconds as `pg_settings` holds it, read on
+    /// this writer's own session.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the read fails or `setting` is not a setting.
+    #[cfg(feature = "test-util")]
+    pub async fn timeout_ms_for_test(&self, setting: &str) -> i64 {
+        self.client
+            .query_one(
+                "SELECT setting::bigint FROM pg_settings WHERE name = $1",
+                &[&setting],
+            )
+            .await
+            .expect("the session's setting")
+            .get(0)
     }
 
     /// The production maximum size of a segment body, in bytes.
@@ -245,7 +345,7 @@ impl JournalDb {
         });
         if due {
             let started = Instant::now();
-            bounded(async {
+            bounded(self.bounds.statement, async {
                 self.client
                     .execute("SELECT fbx_renew($1, $2)", &[&self.epoch, &self.ttl_ms])
                     .await
@@ -303,7 +403,7 @@ impl JournalDb {
     ) -> Result<(i64, Option<u128>), IoError> {
         self.statement();
         let holder = holder.map(|id| format!("{id:032x}"));
-        bounded(async {
+        bounded(self.bounds.statement, async {
             let row = self
                 .client
                 .query_one(
@@ -334,7 +434,7 @@ impl JournalDb {
     /// journal starts with the launch record.
     pub async fn append(&mut self, records: &[Record]) -> Result<(), IoError> {
         self.statement();
-        bounded(async {
+        bounded(self.bounds.statement, async {
             let lines = records
                 .iter()
                 .map(Record::to_line)
@@ -381,8 +481,11 @@ impl JournalDb {
         else {
             return Ok(false);
         };
-        let restore = format!("SET transaction_timeout = '{}'", transaction_timeout());
-        bounded(async {
+        let restore = format!(
+            "SET transaction_timeout = '{}'",
+            interval(self.bounds.transaction)
+        );
+        bounded(self.bounds.statement, async {
             self.client
                 .batch_execute(&format!(
                     "SET transaction_timeout = '{}ms'",
@@ -420,7 +523,7 @@ impl JournalDb {
     /// Fails on a database error or a malformed row.
     pub async fn tail(&self) -> Result<Option<Checkpoint>, IoError> {
         self.statement();
-        bounded(async { tail(&self.client).await }).await
+        bounded(self.bounds.statement, async { tail(&self.client).await }).await
     }
 
     /// The generations of the journal's records at or before sequence number `last`, so a
@@ -433,7 +536,7 @@ impl JournalDb {
     pub async fn generations_through(&self, last: u64) -> Result<BTreeSet<Generation>, IoError> {
         self.statement();
         let last = seq_param(last)?;
-        bounded(async {
+        bounded(self.bounds.statement, async {
             self.client
                 .query(
                     "SELECT DISTINCT generation FROM journal WHERE seq <= $1",
@@ -459,7 +562,7 @@ impl JournalDb {
     /// on a database error, including when the segment is already defined.
     pub async fn define_segment(&mut self, first: u64, last: u64) -> Result<Segment, IoError> {
         self.statement();
-        bounded(async {
+        bounded(self.bounds.statement, async {
             let txn = self.client.transaction().await?;
             txn.execute(
                 "SELECT fbx_define_segment($1, $2, $3)",
@@ -485,7 +588,7 @@ impl JournalDb {
     /// end hash.
     pub async fn segment(&self, first: u64) -> Result<Option<Segment>, IoError> {
         self.statement();
-        bounded(async {
+        bounded(self.bounds.statement, async {
             let Some(row) = self
                 .client
                 .query_opt(
@@ -516,7 +619,7 @@ impl JournalDb {
     /// Fails if there is no record `first`, or on a database error.
     pub async fn generation_end(&self, first: u64) -> Result<u64, IoError> {
         self.statement();
-        bounded(async {
+        bounded(self.bounds.statement, async {
             let max = i64::try_from(self.segment_body_max)
                 .map_err(|_e| IoError::invalid("segment limit out of range"))?;
             let last: Option<i64> = self
@@ -541,7 +644,7 @@ impl JournalDb {
     /// Fails on a database error or a line that is not a record.
     pub async fn records(&self, first: u64) -> Result<Vec<Record>, IoError> {
         self.statement();
-        bounded(async {
+        bounded(self.bounds.statement, async {
             self.client
                 .query(
                     "SELECT line FROM journal WHERE seq >= $1 ORDER BY seq",
@@ -654,7 +757,7 @@ impl JournalDb {
             return Err(IoError::invalid("a published page of 1 to 1,000 outcomes"));
         }
         self.statement();
-        bounded(async {
+        bounded(self.bounds.statement, async {
             self.client
                 .query(
                     PUBLISHED_PAGE,
@@ -707,7 +810,7 @@ impl JournalDb {
     ) -> Result<i64, IoError> {
         self.statement();
         let generation = generation.get().to_be_bytes();
-        bounded(async {
+        bounded(self.bounds.statement, async {
             Ok(self
                 .client
                 .query_one(
@@ -730,7 +833,7 @@ impl JournalDb {
         params: &[&(dyn tokio_postgres::types::ToSql + Sync)],
     ) -> Result<Vec<Record>, IoError> {
         self.statement();
-        bounded(async {
+        bounded(self.bounds.statement, async {
             self.client
                 .query(sql, params)
                 .await?
@@ -748,7 +851,7 @@ impl JournalDb {
     /// Fails on a database error or a line that is not a record.
     pub async fn snapshot_records(&self) -> Result<Vec<Record>, IoError> {
         self.statement();
-        bounded(async {
+        bounded(self.bounds.statement, async {
             self.client
                 .query(
                     "SELECT line FROM journal WHERE kind = 'snapshot' \
@@ -784,7 +887,7 @@ impl JournalDb {
         self.statement();
         let limit = i64::try_from(fbx_budget::REPLAY_CHUNK)
             .map_err(|_e| IoError::invalid("a page past i64::MAX"))?;
-        bounded(async {
+        bounded(self.bounds.statement, async {
             self.client
                 .query(
                     "SELECT generation, first FROM segment WHERE first >= $1 ORDER BY first LIMIT $2",
@@ -805,7 +908,7 @@ impl JournalDb {
     /// Fails on a database error.
     pub async fn segment_row(&self, first: u64) -> Result<Option<(Generation, u64)>, IoError> {
         self.statement();
-        bounded(async {
+        bounded(self.bounds.statement, async {
             self.client
                 .query_opt(
                     "SELECT generation, last FROM segment WHERE first = $1",
@@ -860,7 +963,7 @@ impl JournalDb {
         let page = limit
             .checked_add(1)
             .ok_or_else(|| IoError::invalid("a page limit above i64::MAX"))?;
-        bounded(async {
+        bounded(self.bounds.statement, async {
             let rows = self
                 .client
                 .query(SEGMENT_DEFINITIONS, &[&after, &through, &page])
@@ -933,7 +1036,7 @@ impl JournalDb {
     }
 
     async fn segment_keys(&self, first: u64) -> Result<Vec<SegmentKey>, IoError> {
-        bounded(async {
+        bounded(self.bounds.statement, async {
             self.client
                 .query(
                     "SELECT generation, first FROM segment WHERE first >= $1 ORDER BY first",
@@ -954,7 +1057,7 @@ impl JournalDb {
     /// Fails on a database error or a malformed row.
     pub async fn last_defined(&self) -> Result<u64, IoError> {
         self.statement();
-        bounded(async {
+        bounded(self.bounds.statement, async {
             let last: Option<i64> = self
                 .client
                 .query_one("SELECT max(last) FROM segment", &[])
@@ -966,7 +1069,7 @@ impl JournalDb {
     }
 }
 
-async fn end_stale_blockers(watch: &Client, waiter: i32) -> Result<(), IoError> {
+async fn end_stale_blockers(watch: &Client, waiter: i32, age: Duration) -> Result<(), IoError> {
     watch
         .execute(
             "SELECT pg_terminate_backend(a.pid)
@@ -974,7 +1077,7 @@ async fn end_stale_blockers(watch: &Client, waiter: i32) -> Result<(), IoError> 
              JOIN pg_stat_activity a ON a.pid = b.pid
              WHERE a.usename = current_user
                AND a.xact_start < clock_timestamp() - $2::text::interval",
-            &[&waiter, &transaction_timeout()],
+            &[&waiter, &interval(age)],
         )
         .await?;
     Ok(())

@@ -56,11 +56,11 @@ impl IoError {
         matches!(self.kind, Kind::IntegrityBreach(_))
     }
 
-    pub(crate) fn unanswered() -> Self {
+    pub(crate) fn unanswered(bound: std::time::Duration) -> Self {
         Self {
             kind: Kind::Storage(format!(
                 "the journal database gave no answer in {} ms",
-                crate::db::STATEMENT_BOUND.as_millis()
+                bound.as_millis()
             )),
         }
     }
