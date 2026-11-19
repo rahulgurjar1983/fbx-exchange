@@ -207,12 +207,15 @@ created it.
 ### Done when
 
 Tests in `crates/fbx-io/tests/db.rs` unless named. None sleeps or adds a timing literal: lengths
-come from each file's `LEASE` or `SHORT` constants and `fbx_budget`.
+come from each file's `LEASE` or `SHORT` constants and `fbx_budget`. The new lease tests in `db.rs`
+take `fbx_budget::MAX_LEASE` as the lease length and as the clock's step, not `SHORT`: under a 2 s
+lease a slow box lets the lease lapse on real time, and a build whose helper leaves the clock alone
+would then pass.
 
 | # | Rule | Test | Fails without the code because |
 | --- | --- | --- | --- |
 | 1.1 | In production the lease clock is the database's clock | `the_lease_clock_reads_the_database_clock`: on the admin's session (the owner: `fbx_now` is revoked from `PUBLIC` and granted to no role, and the lease functions reach it as their definer), `clock_timestamp()`, then `public.fbx_now()`, then `clock_timestamp()`, in three statements; the middle one lies between the other two | `fbx_now` does not exist |
-| 1.2 | A moved lease clock expires a lease with no wait | `an_expired_lease_is_taken_once_the_lease_clock_passes_it`: writer `a` with `SHORT`, `advance_lease_clock(SHORT)`, writer `b` connects at epoch + 1, `a`'s append is fenced | No helper; without it the lease is live and `b` is refused `held` |
+| 1.2 | A moved lease clock expires a lease with no wait | `an_expired_lease_is_taken_once_the_lease_clock_passes_it`: writer `a` with `MAX_LEASE`, `advance_lease_clock(MAX_LEASE)`, writer `b` connects at epoch + 1, `a`'s append is fenced | No helper; without it the lease is live and `b` is refused `held` |
 | 1.3 | Replacing the clock reaches sessions that already used it | `a_moved_lease_clock_is_seen_by_a_session_that_read_it_before`: `a` renews, the clock moves past its lease, `a`'s next renew is fenced | As 1.2 |
 | 1.4 | A released lease is taken at once | `a_released_lease_is_taken_at_once_by_the_next_writer`: `a.release()`, then `b` connects at epoch + 1 with no wait | No `release` |
 | 1.5 | A released writer is fenced | `a_writer_that_released_its_lease_cannot_write`: after release, the old epoch's raw `fbx_append` and `fbx_renew` fail `FB002` | No `fbx_release` |
