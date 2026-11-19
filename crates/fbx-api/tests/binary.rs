@@ -461,15 +461,35 @@ impl Exchange {
         write(self.dir.path(), "mode", "hang\n");
     }
 
-    async fn wait_for<F: Fn(&[Record]) -> bool>(&self, what: &str, ok: F) -> Vec<Record> {
+    async fn died(&mut self) -> Option<String> {
+        let exit = self.child.try_wait().expect("the child")?;
+        let Some(mut out) = self.child.stderr.take() else {
+            return Some(format!("the binary exited: {exit}"));
+        };
+        let mut stderr = String::new();
+        out.read_to_string(&mut stderr).await.expect("stderr reads");
+        Some(format!("the binary exited: {exit}: {stderr}"))
+    }
+
+    async fn wait_for<F: Fn(&[Record]) -> bool>(&mut self, what: &str, ok: F) -> Vec<Record> {
         for _ in 0..100 {
             let records = self.records().await;
             if ok(&records) {
                 return records;
             }
+            if let Some(report) = self.died().await {
+                panic!("{what}: {report}");
+            }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        panic!("not within 10 s: {what}");
+        let report = self.killed().await;
+        panic!("not within 10 s: {what} {report}");
+    }
+
+    async fn killed(&mut self) -> String {
+        self.child.start_kill().expect("the kill");
+        self.child.wait().await.expect("an exit status");
+        self.died().await.expect("a killed child has exited")
     }
 
     async fn records(&self) -> Vec<Record> {
@@ -567,10 +587,7 @@ async fn a_new_journal_is_launched_only_once_chrony_is_trusted() {
         "no launch on an untrusted clock"
     );
     assert_eq!(get_markets(x.addr).await, None, "not serving yet");
-    assert!(
-        x.child.try_wait().expect("the child").is_none(),
-        "it waits, it does not exit"
-    );
+    assert_eq!(x.died().await, None, "it waits, it does not exit");
     x.set_tracking(SYNCED);
     x.serving().await;
     let records = x
@@ -605,10 +622,7 @@ async fn a_launch_while_chrony_announces_a_leap_second_waits_until_it_is_normal(
         "no launch while a leap second is announced"
     );
     assert_eq!(get_markets(x.addr).await, None, "not serving yet");
-    assert!(
-        x.child.try_wait().expect("the child").is_none(),
-        "it waits, it does not exit"
-    );
+    assert_eq!(x.died().await, None, "it waits, it does not exit");
     x.set_tracking(SYNCED);
     x.serving().await;
     let records = x
@@ -617,6 +631,79 @@ async fn a_launch_while_chrony_announces_a_leap_second_waits_until_it_is_normal(
         })
         .await;
     assert!(matches!(records[0].body, Body::Launch { .. }));
+}
+
+async fn panic_of(task: tokio::task::JoinHandle<()>) -> String {
+    let Err(stopped) = task.await else {
+        panic!("the helper returned instead of failing the test");
+    };
+    let panic = stopped.try_into_panic().expect("the helper panicked");
+    panic
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| panic.downcast_ref::<&str>().map(|m| (*m).to_owned()))
+        .expect("a panic message")
+}
+
+#[tokio::test]
+async fn a_wait_on_an_exited_binary_shows_its_error_output() {
+    let refused = [("FBX_LEASE_MS", "0")];
+    let mut x = exchange_with(SYNCED, &refused).await;
+    let waited = panic_of(tokio::spawn(async move {
+        x.wait_for("a record", |r| !r.is_empty()).await;
+    }))
+    .await;
+    assert!(
+        waited.contains("exit status") && waited.contains("FBX_LEASE_MS"),
+        "wait_for shows the exit and the refusal: {waited}"
+    );
+    let mut x = exchange_with(SYNCED, &refused).await;
+    let archived = panic_of(tokio::spawn(async move {
+        launch_archived(&mut x).await;
+    }))
+    .await;
+    assert!(
+        archived.contains("exit status") && archived.contains("FBX_LEASE_MS"),
+        "launch_archived shows the exit and the refusal: {archived}"
+    );
+    let mut x = exchange_with(SYNCED, &refused).await;
+    let asserted = panic_of(tokio::spawn(async move {
+        tokio::time::timeout(Duration::from_secs(10), x.child.wait())
+            .await
+            .expect("it exits")
+            .expect("an exit status");
+        assert_eq!(x.died().await, None, "it waits, it does not exit");
+    }))
+    .await;
+    assert!(
+        asserted.contains("exit status") && asserted.contains("FBX_LEASE_MS"),
+        "a died assert shows the exit and the refusal: {asserted}"
+    );
+    let mut x = exchange_with(SYNCED, &refused).await;
+    let stderr = x.child.stderr.take().expect("stderr");
+    let exit = tokio::time::timeout(Duration::from_secs(10), x.child.wait())
+        .await
+        .expect("it exits")
+        .expect("an exit status");
+    let died = x.died().await.expect("died reports an exited child");
+    assert!(
+        died.contains(&exit.to_string()) && !died.contains("FBX_LEASE_MS"),
+        "with stderr taken, died gives the status alone: {died}"
+    );
+    drop(stderr);
+}
+
+#[tokio::test]
+async fn a_wait_that_runs_out_on_a_live_binary_shows_its_error_output() {
+    let mut x = exchange(SYNCED).await;
+    let waited = panic_of(tokio::spawn(async move {
+        x.wait_for("a condition that never holds", |_| false).await;
+    }))
+    .await;
+    assert!(
+        waited.contains("not within") && waited.contains("signal: 9 (SIGKILL)"),
+        "a wait that runs out kills the binary and shows its exit: {waited}"
+    );
 }
 
 #[tokio::test]
@@ -2738,27 +2825,28 @@ fn now_millis_for_test() -> u64 {
     .expect("in range")
 }
 
-async fn watermark(addr: SocketAddr) -> String {
-    let mut stream = tokio::net::TcpStream::connect(addr)
-        .await
-        .expect("the exchange listens");
+async fn watermark(addr: SocketAddr) -> Option<String> {
+    let mut stream = tokio::net::TcpStream::connect(addr).await.ok()?;
     stream
         .write_all(b"GET /v1/markets HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
         .await
-        .expect("a request");
+        .ok()?;
     let mut answer = Vec::new();
-    stream.read_to_end(&mut answer).await.expect("an answer");
+    stream.read_to_end(&mut answer).await.ok()?;
     let text = String::from_utf8_lossy(&answer);
     let body = text.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+    if body.is_empty() {
+        return None;
+    }
     let v: serde_json::Value = serde_json::from_str(body).expect("markets is JSON");
-    format!(
+    Some(format!(
         "{}:{}",
         v["watermark"]["gen"].as_str().expect("a generation"),
         v["watermark"]["seq"].as_u64().expect("a seq")
-    )
+    ))
 }
 
-async fn check_records(x: &Exchange, bucket: &str, positions: &[String]) -> (i32, String) {
+async fn check_records(x: &Exchange, bucket: &str, positions: &[String]) -> (i32, String, String) {
     let keep = [
         "FBX_S3_PATH_STYLE",
         "AWS_ENDPOINT_URL",
@@ -2783,6 +2871,7 @@ async fn check_records(x: &Exchange, bucket: &str, positions: &[String]) -> (i32
     (
         out.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
     )
 }
 
@@ -2794,34 +2883,40 @@ fn bucket_of(x: &Exchange) -> String {
         .expect("a bucket")
 }
 
-async fn launch_archived(x: &Exchange) -> String {
+async fn launch_archived(x: &mut Exchange) -> String {
     for _ in 0..300 {
-        let acknowledged = watermark(x.addr).await;
-        let (generation, seq) = acknowledged.split_once(':').expect("gen:seq");
-        if seq != "0" {
-            let launch = format!("{generation}/{:020}", 1);
-            s3().head_object()
-                .bucket(bucket_of(x))
-                .key(&launch)
-                .send()
-                .await
-                .unwrap_or_else(|e| {
-                    panic!("watermark {acknowledged}, no launch segment {launch}: {e}")
-                });
-            return acknowledged;
+        if let Some(acknowledged) = watermark(x.addr).await {
+            let (generation, seq) = acknowledged.split_once(':').expect("gen:seq");
+            if seq != "0" {
+                let launch = format!("{generation}/{:020}", 1);
+                s3().head_object()
+                    .bucket(bucket_of(x))
+                    .key(&launch)
+                    .send()
+                    .await
+                    .unwrap_or_else(|e| {
+                        panic!("watermark {acknowledged}, no launch segment {launch}: {e}")
+                    });
+                return acknowledged;
+            }
+        }
+        if let Some(report) = x.died().await {
+            panic!("the archive did not acknowledge the launch segment: {report}");
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    panic!("the archive did not acknowledge the launch segment within 30 s");
+    let report = x.killed().await;
+    panic!("the archive did not acknowledge the launch segment within 30 s {report}");
 }
 
 #[tokio::test]
 async fn check_records_walks_the_archive_to_every_acknowledged_position() {
     let mut x = exchange(SYNCED).await;
     x.serving().await;
-    let acknowledged = launch_archived(&x).await;
-    let (code, out) = check_records(&x, &bucket_of(&x), std::slice::from_ref(&acknowledged)).await;
-    assert_eq!(code, 0, "{out}");
+    let acknowledged = launch_archived(&mut x).await;
+    let (code, out, err) =
+        check_records(&x, &bucket_of(&x), std::slice::from_ref(&acknowledged)).await;
+    assert_eq!(code, 0, "{out}{err}");
     assert!(out.contains("stop: end"), "{out}");
     assert!(out.contains("records: "), "{out}");
     assert!(out.contains("end: "), "{out}");
@@ -2835,11 +2930,11 @@ async fn check_records_walks_the_archive_to_every_acknowledged_position() {
 async fn check_records_fails_when_a_position_is_not_in_the_archive() {
     let mut x = exchange(SYNCED).await;
     x.serving().await;
-    let acknowledged = launch_archived(&x).await;
+    let acknowledged = launch_archived(&mut x).await;
     let (generation, _) = acknowledged.split_once(':').expect("gen:seq");
     let beyond = format!("{generation}:{MAX_JSON_INT}");
-    let (code, out) = check_records(&x, &bucket_of(&x), std::slice::from_ref(&beyond)).await;
-    assert_eq!(code, 1, "{out}");
+    let (code, out, err) = check_records(&x, &bucket_of(&x), std::slice::from_ref(&beyond)).await;
+    assert_eq!(code, 1, "{out}{err}");
     assert!(
         out.contains(&format!("at {beyond}: not in the archive")),
         "{out}"
@@ -2907,8 +3002,8 @@ async fn check_records_refuses_two_launch_segments() {
         .send()
         .await
         .expect("a second launch");
-    let (code, out) = check_records(&x, &copy, &[]).await;
-    assert_eq!(code, 1, "{out}");
+    let (code, out, err) = check_records(&x, &copy, &[]).await;
+    assert_eq!(code, 1, "{out}{err}");
     assert!(out.contains("several launch segments"), "{out}");
 }
 
@@ -2926,8 +3021,8 @@ async fn check_records_fails_when_a_segment_is_not_on_the_chain() {
         .send()
         .await
         .expect("a stray segment");
-    let (code, out) = check_records(&x, &copy, &[]).await;
-    assert_eq!(code, 1, "{out}");
+    let (code, out, err) = check_records(&x, &copy, &[]).await;
+    assert_eq!(code, 1, "{out}{err}");
     assert!(out.contains("not on the chain: "), "{out}");
 }
 
@@ -2951,6 +3046,17 @@ async fn check_records_without_a_bucket_setting_exits_2() {
         Some(2),
         "{}",
         String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[tokio::test]
+async fn check_records_gives_back_its_error_output() {
+    let x = exchange(SYNCED).await;
+    let (code, out, err) = check_records(&x, "", &[]).await;
+    assert_eq!(code, 2, "{out}{err}");
+    assert!(
+        err.contains("FBX_BUCKET"),
+        "check_records gives back the refusal on stderr: {err}"
     );
 }
 
@@ -3001,8 +3107,8 @@ async fn check_records_fails_on_a_gap_in_the_archive() {
             .await
             .expect("a copy");
     }
-    let (code, out) = check_records(&x, &copy, &[]).await;
-    assert_eq!(code, 1, "{out}");
+    let (code, out, err) = check_records(&x, &copy, &[]).await;
+    assert_eq!(code, 1, "{out}{err}");
     assert!(out.contains("stop: gap at "), "{out}");
 }
 

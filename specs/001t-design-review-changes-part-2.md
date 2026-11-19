@@ -87,7 +87,10 @@ child has exited, or the status alone when a test has taken stderr (`:587`, befo
 (all 18 callers bind `let mut x`) and calls `died` on each poll and before it panics. `watermark`
 returns `None` when it cannot connect; `launch_archived` takes `&mut Exchange` (callers `:2822`,
 `:2838`) and calls `died` on each poll. The two test bodies assert `x.died().await` is `None`.
-`check_records` also returns stderr.
+`check_records` also returns stderr. When `wait_for` or `launch_archived` runs out with the child
+still alive, it kills the child, waits for it, and puts `died`'s report in its panic. `watermark`
+also returns `None` on a failed write, a failed read or an empty answer; a non-empty body that is
+not JSON still panics.
 
 ### (b) Port 0 and a printed address
 
@@ -202,8 +205,9 @@ unpaused, never advanced.
 | 5.4 | The failure window ends on the holdings clock | `a_failure_window_ends_on_the_holdings_clock` (`tests/sign_in.rs`): wrong passwords to the limit, as `:403`; refused; `advance(SIGN_IN_WINDOW)`; admitted | `sign_in.rs:291`, `:366` |
 | 5.5 | A remembered cookie ages on the holdings clock | `a_remembered_session_ages_on_the_holdings_clock` (`tests/sign_in.rs`): remember; `advance` 1 ms under `KRATOS_SESSION_LIFESPAN`, the TOTP step finds it; `advance(1 ms)`, 401 as `:818` | `sign_in.rs:401` |
 | 5.6 | `App`'s holdings clock is the service clock | `the_apps_holdings_clock_is_the_service_clock` (`tests/http.rs`): `advance(d)` moves `monotonic()` by `d` | Tokio time |
-| 7.1 | Each wait on an exited binary shows its stderr | `a_wait_on_an_exited_binary_shows_its_error_output`: `FBX_LEASE_MS=0` (refused, `:798`); `wait_for`, `launch_archived`, `addr()` and a `died` assert each panic in a spawned task; with stderr taken, `died` gives the status | Today's helpers |
-| 7.2 | `check_records` gives back stderr | `check_records_gives_back_its_error_output`: no bucket, as `:2935` | Stdout only |
+| 7.1 | Each wait on an exited binary shows its stderr | `a_wait_on_an_exited_binary_shows_its_error_output`: `FBX_LEASE_MS=0` (refused, `:798`); `wait_for`, `launch_archived` and a `died` assert each panic in a spawned task (slice 2); `addr()` joins them in slice 3, where part (b) first makes it a method (`addr` is a field today, `:202`); with stderr taken, `died` gives the status | Today's helpers |
+| 7.2 | `check_records` gives back stderr | `check_records_gives_back_its_error_output`: an empty bucket (`main.rs:186`) | Stdout only |
+| 7.2a | A wait that runs out on a live binary shows its exit and stderr | `a_wait_that_runs_out_on_a_live_binary_shows_its_error_output` | Today's `wait_for`: no kill, no report |
 | 7.3 | The binary prints each address it bound | `a_binary_on_port_0_prints_each_address_it_bound`: `FBX_LISTEN` and `FBX_CUSTODY_LISTEN` on `127.0.0.1:0`; two lines, ports not 0, markets 200 on the first | No line; "must be distinct" |
 | 7.4 | Port-0 pairs pass; equal fixed addresses are refused | extends `all_listener_addresses_must_be_distinct` (`internal_tls.rs:325`): public and a role on port 0 pass; each refusal says "must be distinct" | No skip; a skip of every pair |
 | 7.5 | A failed bind prints no line | extends `a_server_that_cannot_listen_takes_no_lease_and_writes_nothing` (`binary.rs:1436`): `FBX_LISTEN=127.0.0.1:0`, full custody settings (a helper from `:3021-3073`; a partial set is refused before `bind`, `main.rs:401-405`), `FBX_CUSTODY_LISTEN` on the taken port. Stderr holds `CUSTODY {taken}:` (`listeners.rs:79`); no stdout line, asserted after the drain task has ended (its `JoinHandle`), since `exit()` returns when the child is reaped (`:356-371`), before the pipe is read out; lease and journal asserts stay | Printing as each bind succeeds |
@@ -223,7 +227,8 @@ failing-tests commit, before the code.
 2. Change 7a, rows 7.1 and 7.2: about 150 lines.
 3. Change 7b, rows 7.3 to 7.5: about 360 lines: 8 respawns, 21 `.addr` uses
    (`grep -c '\.addr\b' crates/fbx-api/tests/binary.rs`), 19 `.port()` uses, 9 `free_port` uses,
-   3 pre-trust checks, and a custody-settings helper from `:3021-3073`.
+   3 pre-trust checks, a custody-settings helper from `:3021-3073`, and the `addr()` case of
+   row 7.1's test.
 4. Change 7c, row 7.6: 152 attributes at one or two lines (152 to 304), two `let tick` lines,
    and any sleeps slices 2 and 3 add; `clippy.toml`, about 10; the self-test, about 90 (`wc -l <
    check/timing_literals_selftest.sh` prints 69). At most about 400 lines, so it does not split.
