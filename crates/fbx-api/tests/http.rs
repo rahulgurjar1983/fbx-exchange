@@ -17436,3 +17436,74 @@ async fn a_stop_during_a_scheduled_step_takes_no_queued_request() {
     );
     assert_eq!(opened(&records, account), None, "the queued write is not");
 }
+
+#[tokio::test]
+async fn a_shutdown_after_the_writer_stopped_fails_with_the_stop_and_a_second_call_gives_the_same()
+{
+    let s = loop_server(
+        Arc::new(ManualClock::new(now_micros(), HEALTHY)),
+        fbx_budget::REQUEST_QUEUE,
+    )
+    .await;
+    connect(&s.parts.journal_admin)
+        .await
+        .batch_execute(
+            "CREATE FUNCTION public.fbx_test_refuse() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN RAISE EXCEPTION 'refused by the test'; END $$; \
+             CREATE TRIGGER fbx_test_refuse BEFORE INSERT ON public.journal \
+             FOR EACH STATEMENT EXECUTE FUNCTION public.fbx_test_refuse();",
+        )
+        .await
+        .expect("a trigger that fails every commit");
+    s.app
+        .open_account(AccountId::new(7_000))
+        .await
+        .expect_err("the commit fails");
+    tokio::time::timeout(GIVE_UP, s.app.stopped())
+        .await
+        .expect("the writer stops");
+    let first = s.app.shutdown().await;
+    assert!(
+        first
+            .as_ref()
+            .is_err_and(|e| e.starts_with("the writer stopped: ")),
+        "{first:?}"
+    );
+    assert_eq!(
+        s.app.shutdown().await,
+        first,
+        "a second call gives the same"
+    );
+}
+
+#[tokio::test]
+async fn a_stop_set_while_the_loop_yields_takes_no_further_request() {
+    let queued = 256;
+    let s = loop_server(Arc::new(ManualClock::new(now_micros(), HEALTHY)), queued).await;
+    let app = s.app.clone();
+    let first = tokio::spawn(async move {
+        app.journal_head()
+            .await
+            .expect("the first read is answered");
+        let left = app.queued_for_test();
+        let taken = app.request_turns_for_test().len();
+        let ended = app.shutdown().await;
+        (left, taken, ended, app.request_turns_for_test().len())
+    });
+    let rest: Vec<_> = (1..queued)
+        .map(|_| {
+            let app = s.app.clone();
+            tokio::spawn(async move { app.journal_head().await })
+        })
+        .collect();
+    let (left, taken, ended, after) = first.await.expect("the first read's task");
+    for read in rest {
+        let _ = read.await.expect("a read's task");
+    }
+    assert!(left > 0, "the loop yielded with reads still queued");
+    assert_eq!(ended, Ok(()));
+    assert_eq!(
+        after, taken,
+        "a stop set while the loop yields is read before its next request"
+    );
+}

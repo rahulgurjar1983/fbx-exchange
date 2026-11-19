@@ -12,7 +12,7 @@ use aws_sdk_s3::types::{
 };
 use fbx_api::{
     Clock, ClockHealth, CustodyError, Feed, FixedFeed, ManualClock, Quote, Refusal, Service,
-    ServiceConfig,
+    ServiceConfig, SystemClock,
 };
 use fbx_core::engine::{Place, Reply, TimeInForce};
 use fbx_core::{AccountId, Lots, OrderId, Price, Side};
@@ -2706,6 +2706,24 @@ fn a_manual_clock_wakes_a_waiter_at_its_time_and_not_before() {
         waiting.as_mut().poll(&mut cx).is_ready(),
         "at its time the waiter is ready"
     );
+}
+
+#[tokio::test]
+async fn a_system_clock_wakes_a_waiter_at_its_time_and_not_before() {
+    let clock = SystemClock::with_health(HEALTHY);
+    let at = clock.monotonic().saturating_add(fbx_budget::TICK);
+    let mut waiting = std::pin::pin!(clock.wake_at(at));
+    let first = std::future::poll_fn(|cx| std::task::Poll::Ready(waiting.as_mut().poll(cx))).await;
+    let read = clock.monotonic();
+    assert!(
+        first.is_pending() || read >= at,
+        "before its time the waiter still waits: ready at {read:?}, due at {at:?}"
+    );
+    tokio::time::timeout(fbx_budget::WEDGED, waiting)
+        .await
+        .expect("the waiter wakes within WEDGED");
+    let woke = clock.monotonic();
+    assert!(woke >= at, "it wakes at its time: {woke:?}, due at {at:?}");
 }
 
 async fn lease_expires_micros(admin: &Client) -> i64 {
