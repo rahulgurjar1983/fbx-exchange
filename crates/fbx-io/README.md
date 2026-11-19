@@ -4,16 +4,17 @@ The I/O side of the FBX batch exchange journal (spec 1, Records 3): `PostgreSQL`
 lease, and segment storage in a write-once S3 bucket.
 
 - [`install`] creates the schema (migrations in `migrations/`, run by refinery) and the writer
-  role, quoting every name. The role can read journal and segment rows and call four
-  functions (`fbx_acquire`, `fbx_renew`, `fbx_append`, `fbx_define_segment`); it cannot write
-  any table itself. Its transactions end after 2 seconds by default (`transaction_timeout`,
-  `PostgreSQL` 17).
+  role, quoting every name. The role can read journal and segment rows and call six functions
+  (`fbx_acquire`, `fbx_renew`, `fbx_release`, `fbx_append`, `fbx_define_segment`,
+  `fbx_custody_lease`); it cannot write any table itself. Its transactions end after 2 seconds
+  by default (`transaction_timeout`, `PostgreSQL` 17).
 - The functions do the checking, in the database: each reads the lease row and judges it by
-  `clock_timestamp()` after any wait, so a takeover waits for in-flight writers and an old
-  writer is fenced, even through its own connection; `fbx_append` checks every line's number,
-  generation and previous hash against the tail, refuses lines that are not journal records,
-  and hashes each line itself. Tables are schema-qualified, `pg_temp` comes last on the
-  functions' search path, and no role may create temporary tables or objects in `public`.
+  `public.fbx_now()`, which is the database's `clock_timestamp()` in production, after any wait,
+  so a takeover waits for in-flight writers and an old writer is fenced, even through its own
+  connection; `fbx_append` checks every line's number, generation and previous hash against the
+  tail, refuses lines that are not journal records, and hashes each line itself. Tables are
+  schema-qualified, `pg_temp` comes last on the functions' search path, and no role may create
+  temporary tables or objects in `public`.
 - A contender facing a live lease is refused at once. One facing an expired lease waits for
   in-flight writers; after 5 seconds it ends the sessions that block it (found by
   `pg_blocking_pids`) whose transactions are older than its own transaction bound, since a
