@@ -577,7 +577,15 @@ Each is a test named for its outcome, and each fails without its code.
     a transaction, reading by `next` gives each entry once, in order; a withdrawal requested
     between two pages changes no later page; a bad cursor is 400.
 15. **Each listener serves only its own routes:** the public, custody and operator listeners
-    each answer 404 for the other two's routes.
+    each answer 404 for the other two's routes. The acceptance matrix holds **one list** of the
+    internal calls: every call of section 3, the operator's four and the verifier's two (spec 1n),
+    each with its listener, method, path, lease rule, the kind of record it journals and its
+    repeat rule. The list equals, both ways, the calls the custody, operator and verifier routers
+    route, as each router's own build lists them (the routers the binary serves, not a second
+    list); and over the binary's four listeners, each internal one on mutual TLS, every listed call
+    is served on its own listener and answers 404 on the other three, or 405 where that listener
+    routes the same path under another method
+    (`every_internal_call_is_registered_only_on_its_listener`).
 16. **Only a role's own clients connect.** No client certificate, a
     self-signed one, and one from the other role's CA each fail the handshake on each listener; a
     certificate from the listener's CA is served. One CA file given for both roles, two
@@ -588,7 +596,13 @@ Each is a test named for its outcome, and each fails without its code.
     or the key stops the start, on a loopback address too: no listener ever answers plain HTTP.
 17. **One holder at a time.** A second holder's `lease` is 409 while the first is live; after the
     first expires the second gets a higher token; the first's next write is 409 `lease` and the
-    journal's head is unchanged; the same holder renewing keeps its token.
+    journal's head is unchanged; the same holder renewing keeps its token. **Every fenced call is
+    fenced:** each call of item 15's list that section 4 fences, `pending`, `cut`, `reconcile` and
+    the pilot writes among them, sent with a body its shape takes, is 409 `lease` and leaves the
+    journal's head and the lease row where they were: before any lease is granted, with the first
+    holder's pair after a second holder took over, and with the second holder's pair once its
+    lease expired. The calls the list marks fenced are exactly section 4's nineteen, by method and
+    path (`every_fenced_call_rejects_a_missing_stale_or_expired_lease`).
 18. **A restart does not shorten a lease.** After the exchange restarts, another holder is 409
     `held` until one lease length after the start, and then gets a token above every earlier one;
     the earlier holder may renew at once and keeps its token.
@@ -596,7 +610,8 @@ Each is a test named for its outcome, and each fails without its code.
     writer, a renewal by the row's holder and a grant to a new holder both fail, and the row is
     unchanged.
 20. **The lease answer is the whole length:** `lease_ms` equals the lease length, and a write sent
-    with the pair just after the exchange's expiry is 409 `lease`.
+    with the pair just after the exchange's expiry is 409 `lease`, for every fenced call of item
+    15's list (`every_fenced_call_rejects_a_missing_stale_or_expired_lease`).
 21. **A grant cannot split a write.** With a write paused between its lease check and its commit,
     a `lease` call from another holder waits; the write commits; then the grant happens.
 22. **Every call round-trips, by its own repeat rule.** For each call of section 3, one test drives
@@ -610,7 +625,23 @@ Each is a test named for its outcome, and each fails without its code.
     second `cut` a `reconcile` naming the first pair is refused and writes nothing. Each `GET`
     answers what its row says. Without the lease a custody write is 409 and writes nothing; a body
     with an unknown field, a missing field and a value outside its grammar is 400 each, and so is a
-    custody write without `holder` or `token` and an operator call that carries them.
+    custody write without `holder` or `token` and an operator call that carries them. **The matrix
+    runs every journaled call** of item 15's list, in the list's order: on a test journal each call
+    that journals a record there, and on spec 1c section 7's mainnet journal the three pilot writes
+    with `prepared` and `broadcast`, whose mainnet rules differ. While the archive is cut the answer
+    is held after its record is committed; once the archive is back the answer is 200 with `first`
+    true, its `position` is the new record, that record is of the call's kind, and the public
+    watermark is at or past the head the call left. A second identical call then does what its row
+    says: answers that position with `first` false and writes nothing; writes another record (a
+    test journal's `broadcast`); or is 409 `refused` and writes nothing (`reconcile`,
+    `funding_stop`, `house_adjust`, `limits_change`). `pending` and `cut` are each sent twice, and
+    neither moves the head. The second `pending` replaces the first in `GET /v1/deposits`. The
+    second `cut`, sent after a `cursor` journals a record, answers a new pair with no `first`, and
+    a `reconcile` naming the first cut's pair is then 409 `refused` and writes nothing. The matrix's custody lease is the server's own
+    30-second lease from `fbx-budget`
+    (`every_journaled_call_returns_its_record_and_waits_for_its_watermark`). The matrix checks
+    presence, listener, fencing, the repeat rule and the watermark; each call's own behaviour
+    stays in its own test above.
 23. **A repeat after a restore answers the same position:** for one call of each "answers the
     first record" row, after a snapshot restore.
 24. **`verified_run` fails closed:** 503 with no position, a stale one, or one of another
@@ -618,8 +649,19 @@ Each is a test named for its outcome, and each fails without its code.
 25. **A pending report is display only:** it changes no balance and no record, it shows in
     `GET /v1/deposits`, and it is gone after 5 minutes and after a restart; a report of 1,001
     entries is 400.
-26. **A mainnet journal refuses `backup_position = "primary"`** at start. (Built with spec 1m's
-    mainnet rails; until then the test is listed as waiting.)
+26. **A mainnet journal refuses `backup_position = "primary"`** at start, before it writes. The
+    binary first reads the journal's record at `seq` 1, in a read-only transaction on the API's
+    read connection. It does so before it installs the key store, takes the writer's lease or
+    starts the writer. If that record is a launch with mainnet rails (spec 1m section 1, "One kind
+    per journal") and the position source is not `verifier`, the start stops and names
+    `FBX_BACKUP_POSITION`. Here "writes nothing" means four things stay as they were: the
+    journal's rows, the writer's `lease` row, the `custody_lease` row and the key store's fence.
+    The same settings on a format-2 test journal start and serve
+    (`the_binary_refuses_primary_on_a_mainnet_journal_before_it_writes`). The API's own start
+    (`App::start`) checks again, as its first step. On spec 1c section 7's mainnet journal it
+    refuses `primary` and refuses no source at all, and the same journal then starts with
+    `verifier`. A test journal starts with `primary`
+    (`mainnet_refuses_primary_backup_position_at_start`).
 27. **The journal names itself.** `GET journal` answers the hash of the record at `seq` 1,
     `mainnet` and the rails in force: false and the launch's rails on a test journal after a
     snapshot restore, true and the three mainnet rails on spec 1c section 7's mainnet journal after

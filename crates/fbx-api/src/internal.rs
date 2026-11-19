@@ -93,92 +93,119 @@ fn difference_answered(position: fbx_journal::Position, first: bool, difference:
     )
 }
 
+/// A listener's router and the calls it routes, built together: every call is listed by the
+/// step that routes it.
+struct Routes {
+    router: Router<crate::http::ServiceHandle>,
+    calls: Vec<(&'static str, &'static str)>,
+}
+
+impl Routes {
+    fn new() -> Self {
+        Self {
+            router: Router::new(),
+            calls: Vec::new(),
+        }
+    }
+
+    fn get<H, T>(mut self, path: &'static str, handler: H) -> Self
+    where
+        H: axum::handler::Handler<T, crate::http::ServiceHandle>,
+        T: 'static,
+    {
+        self.router = self.router.route(path, axum::routing::get(handler));
+        self.calls.push(("GET", path));
+        self
+    }
+
+    fn post<H, T>(mut self, path: &'static str, handler: H) -> Self
+    where
+        H: axum::handler::Handler<T, crate::http::ServiceHandle>,
+        T: 'static,
+    {
+        self.router = self.router.route(path, axum::routing::post(handler));
+        self.calls.push(("POST", path));
+        self
+    }
+}
+
+fn custody() -> Routes {
+    Routes::new()
+        .post("/internal/v1/address", address)
+        .get("/internal/v1/address_requests", address_requests)
+        .post("/internal/v1/authorize", authorize)
+        .post("/internal/v1/broadcast", broadcast)
+        .post("/internal/v1/completed", completed)
+        .post("/internal/v1/credit", credit)
+        .post("/internal/v1/cursor", cursor)
+        .get("/internal/v1/cursors", cursors)
+        .post("/internal/v1/cut", cut)
+        .post("/internal/v1/failed", failed_write)
+        .post("/internal/v1/failure_reversed", failure_reversed)
+        .post("/internal/v1/funding_stop", funding_stop)
+        .get("/internal/v1/journal", journal)
+        .post("/internal/v1/lease", lease)
+        .post("/internal/v1/paid_twice", paid_twice)
+        .post("/internal/v1/paid_twice_reversed", paid_twice_reversed)
+        .post("/internal/v1/pending", pending)
+        .post("/internal/v1/prepared", prepared)
+        .post("/internal/v1/rail_pause", rail_pause)
+        .get("/internal/v1/rail_state", rail_state)
+        .post("/internal/v1/reconcile", reconcile)
+        .get("/internal/v1/reference_price", reference_price)
+        .post("/internal/v1/removed", removed)
+        .post("/internal/v1/reopened", reopened)
+        .post("/internal/v1/sent", sent)
+        .get("/internal/v1/verified_run", verified_run)
+        .get("/internal/v1/watch", watch)
+        .get("/internal/v1/withdrawals", withdrawals)
+}
+
+fn operator() -> Routes {
+    Routes::new()
+        .post("/operator/v1/house_address", house_address)
+        .post("/operator/v1/suspense_credit", suspense_credit)
+        .post("/operator/v1/house_adjust", house_adjust)
+        .post("/operator/v1/limits_change", limits_change)
+}
+
+fn verifier() -> Routes {
+    Routes::new()
+        .get("/internal/v1/segment_definitions", segment_definitions)
+        .post("/internal/v1/verified_run", publish_verified_run)
+}
+
 /// The custody listener's implemented protocol routes.
 pub fn custody_api(service: crate::http::ServiceHandle) -> Router {
-    Router::new()
-        .route("/internal/v1/address", axum::routing::post(address))
-        .route(
-            "/internal/v1/address_requests",
-            axum::routing::get(address_requests),
-        )
-        .route("/internal/v1/authorize", axum::routing::post(authorize))
-        .route("/internal/v1/broadcast", axum::routing::post(broadcast))
-        .route("/internal/v1/completed", axum::routing::post(completed))
-        .route("/internal/v1/credit", axum::routing::post(credit))
-        .route("/internal/v1/cursor", axum::routing::post(cursor))
-        .route("/internal/v1/cursors", axum::routing::get(cursors))
-        .route("/internal/v1/cut", axum::routing::post(cut))
-        .route("/internal/v1/failed", axum::routing::post(failed_write))
-        .route(
-            "/internal/v1/failure_reversed",
-            axum::routing::post(failure_reversed),
-        )
-        .route(
-            "/internal/v1/funding_stop",
-            axum::routing::post(funding_stop),
-        )
-        .route("/internal/v1/journal", axum::routing::get(journal))
-        .route("/internal/v1/lease", axum::routing::post(lease))
-        .route("/internal/v1/paid_twice", axum::routing::post(paid_twice))
-        .route(
-            "/internal/v1/paid_twice_reversed",
-            axum::routing::post(paid_twice_reversed),
-        )
-        .route("/internal/v1/pending", axum::routing::post(pending))
-        .route("/internal/v1/prepared", axum::routing::post(prepared))
-        .route("/internal/v1/rail_pause", axum::routing::post(rail_pause))
-        .route("/internal/v1/rail_state", axum::routing::get(rail_state))
-        .route("/internal/v1/reconcile", axum::routing::post(reconcile))
-        .route(
-            "/internal/v1/reference_price",
-            axum::routing::get(reference_price),
-        )
-        .route("/internal/v1/removed", axum::routing::post(removed))
-        .route("/internal/v1/reopened", axum::routing::post(reopened))
-        .route("/internal/v1/sent", axum::routing::post(sent))
-        .route(
-            "/internal/v1/verified_run",
-            axum::routing::get(verified_run),
-        )
-        .route("/internal/v1/watch", axum::routing::get(watch))
-        .route("/internal/v1/withdrawals", axum::routing::get(withdrawals))
-        .with_state(service)
+    custody().router.with_state(service)
+}
+
+/// The calls [`custody_api`] routes, each `(method, path)`, listed by the build of its router.
+#[must_use]
+pub fn custody_calls() -> Vec<(&'static str, &'static str)> {
+    custody().calls
 }
 
 /// The operator listener's implemented protocol routes.
 pub fn operator_api(service: crate::http::ServiceHandle) -> Router {
-    Router::new()
-        .route(
-            "/operator/v1/house_address",
-            axum::routing::post(house_address),
-        )
-        .route(
-            "/operator/v1/suspense_credit",
-            axum::routing::post(suspense_credit),
-        )
-        .route(
-            "/operator/v1/house_adjust",
-            axum::routing::post(house_adjust),
-        )
-        .route(
-            "/operator/v1/limits_change",
-            axum::routing::post(limits_change),
-        )
-        .with_state(service)
+    operator().router.with_state(service)
+}
+
+/// The calls [`operator_api`] routes, each `(method, path)`, listed by the build of its router.
+#[must_use]
+pub fn operator_calls() -> Vec<(&'static str, &'static str)> {
+    operator().calls
 }
 
 /// The verifier listener's implemented protocol routes.
 pub fn verifier_api(service: crate::http::ServiceHandle) -> Router {
-    Router::new()
-        .route(
-            "/internal/v1/segment_definitions",
-            axum::routing::get(segment_definitions),
-        )
-        .route(
-            "/internal/v1/verified_run",
-            axum::routing::post(publish_verified_run),
-        )
-        .with_state(service)
+    verifier().router.with_state(service)
+}
+
+/// The calls [`verifier_api`] routes, each `(method, path)`, listed by the build of its router.
+#[must_use]
+pub fn verifier_calls() -> Vec<(&'static str, &'static str)> {
+    verifier().calls
 }
 
 async fn address(

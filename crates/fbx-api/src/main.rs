@@ -11,7 +11,8 @@
 //! - `FBX_BACKUP_POSITION`: `verifier` (the default) or `primary`, where the verified run's
 //!   position comes from (spec 1o section 1). `verifier` needs `FBX_BACKUP_BUCKET`; `primary`
 //!   reads the archive's acknowledged checkpoint and needs no bucket. Certification, CI and
-//!   local runs name `primary`; production names `verifier`.
+//!   local runs name `primary`; production names `verifier`, and a mainnet journal refuses
+//!   `primary` at start.
 //! - `FBX_BACKUP_BUCKET`: the bucket a verifier's checkpoint must name, required with
 //!   `FBX_BACKUP_POSITION=verifier`.
 //! - `FBX_ENVIRONMENT`: `local` (a developer's or a PR's stack), `certification` or
@@ -94,7 +95,9 @@ use std::time::Duration;
 
 use aws_sdk_s3::config::BehaviorVersion;
 use fbx_api::auth::{Kratos, Proxy};
-use fbx_api::http::{App, AppConfig, CsrfKeys, SessionConfig, Startup, TrustedHop};
+use fbx_api::http::{
+    App, AppConfig, CsrfKeys, SessionConfig, Startup, TrustedHop, check_backup_position,
+};
 use fbx_api::keys::{Fence, Keys, MasterKey, Scope};
 use fbx_api::signing::hex;
 use fbx_api::{
@@ -1183,8 +1186,12 @@ async fn run() -> Result<(), String> {
         addresses.push((role.name, role.address, Some(Arc::clone(tls))));
     }
     let listeners = listeners::bind(addresses).await?;
+    let mut api_journal = connect(&s.journal_url, "FBX_JOURNAL_URL", &mut watched).await?;
+    let mainnet = fbx_io::is_mainnet(&mut api_journal)
+        .await
+        .map_err(|e| format!("FBX_JOURNAL_URL: {e}"))?;
+    check_backup_position(mainnet, &backup)?;
     let keys_db = key_store(&s.keys_url, &mut watched).await?;
-    let api_journal = connect(&s.journal_url, "FBX_JOURNAL_URL", &mut watched).await?;
     let mut db = tokio::time::timeout(
         LEASE_CONNECT_TIMEOUT,
         JournalDb::connect(&s.journal_url, &s.holder, s.lease),

@@ -981,13 +981,6 @@ fn inventory_proof(rail: &str, evidence: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn pilot_rails(terms: &Custody) -> bool {
-    terms
-        .rails()
-        .iter()
-        .any(|rail| fbx_journal::MAINNET_RAILS.contains(&rail.id.as_str()))
-}
-
 fn check_pilot_caps(limits: &Limits, exact: bool) -> Result<(), WriterError> {
     for (asset, maximum) in [(Asset::Btc, 50_000), (Asset::Usdt, 50_000_000)] {
         let limits = limits.get(asset);
@@ -1003,7 +996,7 @@ fn check_pilot_caps(limits: &Limits, exact: bool) -> Result<(), WriterError> {
 }
 
 pub(crate) fn check_pilot_launch(terms: &Custody, launch: bool) -> Result<(), WriterError> {
-    if pilot_rails(terms) {
+    if terms.is_mainnet() {
         if !launch {
             return Err(WriterError::refused(
                 "a mainnet journal cannot upgrade from format 1",
@@ -1016,7 +1009,7 @@ pub(crate) fn check_pilot_launch(terms: &Custody, launch: bool) -> Result<(), Wr
 
 impl Ledgers {
     pub(crate) fn is_mainnet(&self) -> bool {
-        pilot_rails(&self.terms)
+        self.terms.is_mainnet()
     }
 
     pub(crate) fn set_pilot_launch_hash(&mut self, hash: RecordHash) {
