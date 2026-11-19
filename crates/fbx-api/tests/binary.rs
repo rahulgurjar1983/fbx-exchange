@@ -482,8 +482,14 @@ impl Exchange {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        let report = self.died().await.unwrap_or_default();
+        let report = self.killed().await;
         panic!("not within 10 s: {what} {report}");
+    }
+
+    async fn killed(&mut self) -> String {
+        self.child.start_kill().expect("the kill");
+        self.child.wait().await.expect("an exit status");
+        self.died().await.expect("a killed child has exited")
     }
 
     async fn records(&self) -> Vec<Record> {
@@ -2824,11 +2830,14 @@ async fn watermark(addr: SocketAddr) -> Option<String> {
     stream
         .write_all(b"GET /v1/markets HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
         .await
-        .expect("a request");
+        .ok()?;
     let mut answer = Vec::new();
-    stream.read_to_end(&mut answer).await.expect("an answer");
+    stream.read_to_end(&mut answer).await.ok()?;
     let text = String::from_utf8_lossy(&answer);
     let body = text.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+    if body.is_empty() {
+        return None;
+    }
     let v: serde_json::Value = serde_json::from_str(body).expect("markets is JSON");
     Some(format!(
         "{}:{}",
@@ -2896,7 +2905,7 @@ async fn launch_archived(x: &mut Exchange) -> String {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let report = x.died().await.unwrap_or_default();
+    let report = x.killed().await;
     panic!("the archive did not acknowledge the launch segment within 30 s {report}");
 }
 
