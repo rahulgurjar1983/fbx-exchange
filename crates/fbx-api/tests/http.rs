@@ -299,7 +299,7 @@ async fn parts() -> Parts {
         .expect("the identity schema");
     Parts {
         hook: None,
-        lease: LEASE,
+        lease: fbx_budget::MAX_LEASE,
         journal_admin,
         api_journal_url: journal_url.clone(),
         journal_url,
@@ -2161,6 +2161,7 @@ async fn an_order_id_that_is_a_number_out_of_range_is_refused_as_range() {
 
 async fn lapse_while_reading(target: impl FnOnce(&Server) -> String) -> (u16, Value) {
     let mut p = parts().await;
+    p.lease = LEASE;
     let pg = Cut::new(host_port(&p.journal_url)).await;
     p.api_journal_url = through(&p.journal_url, pg.addr);
     let s = Arc::new(serve_on(p, Arc::new(SystemClock::with_health(HEALTHY))).await);
@@ -4149,7 +4150,8 @@ async fn recovered_keys() -> RecoveredKeys {
 }
 
 async fn recovered_keys_with_creation(create: u8) -> RecoveredKeys {
-    let p = parts().await;
+    let mut p = parts().await;
+    p.lease = LEASE;
     let keys = Keys::new(
         connect(&p.identity_admin).await,
         MasterKey::from_bytes([9; 32]),
@@ -4778,7 +4780,8 @@ const FF_OPENING: u128 = 0xff00_0000_0000_0000_0000_0000_0000_ab01;
 /// A format-2 session server whose identity X has an `opening` row holding an `ff` id, which
 /// the format-1 writer journaled before the upgrade when `journaled`.
 async fn ff_opening_server(sessions: &Sessions, journaled: bool) -> Server {
-    let p = parts().await;
+    let mut p = parts().await;
+    p.lease = LEASE;
     connect(&p.identity_admin)
         .await
         .execute(
@@ -4935,7 +4938,10 @@ async fn withdraw_keys_have_ip_ranges_in_the_database() {
 }
 
 async fn production_server() -> Server {
-    let p = parts().await;
+    Box::pin(production_server_on(parts().await)).await
+}
+
+async fn production_server_on(p: Parts) -> Server {
     let writer = format_2_writer(&p).await;
     Box::pin(serve_writer(
         p,
@@ -5027,7 +5033,9 @@ async fn a_production_key_is_active_only_after_its_creation_record_is_archived()
 
 #[tokio::test]
 async fn a_provision_interrupted_by_a_restart_activates_the_same_key_once() {
-    let s = Box::pin(production_server()).await;
+    let mut p = parts().await;
+    p.lease = LEASE;
+    let s = Box::pin(production_server_on(p)).await;
     until_archived(&s).await;
     let keys = production_keys(&s).await;
     s.parts.cut.cut();
@@ -5088,6 +5096,23 @@ async fn production_page_with_limit_on<C: Clock + Send + Sync + 'static>(
     per_minute: u32,
     clock: Arc<C>,
 ) -> Page {
+    Box::pin(production_page_on(
+        parts().await,
+        hook,
+        burst,
+        per_minute,
+        clock,
+    ))
+    .await
+}
+
+async fn production_page_on<C: Clock + Send + Sync + 'static>(
+    mut p: Parts,
+    hook: Option<FenceHook>,
+    burst: u32,
+    per_minute: u32,
+    clock: Arc<C>,
+) -> Page {
     let sessions: Sessions = Arc::default();
     sessions.lock().expect("sessions").insert(
         "ory_kratos_session=k1".to_owned(),
@@ -5102,7 +5127,6 @@ async fn production_page_with_limit_on<C: Clock + Send + Sync + 'static>(
         kratos_session("sess-k2", IDENTITY_Y, "aal2", true, true),
     );
     let kratos = kratos_whoami(sessions).await;
-    let mut p = parts().await;
     p.hook = hook;
     let writer = format_2_writer(&p).await;
     let s = Box::pin(serve_writer(
@@ -5293,7 +5317,16 @@ async fn production_creation_waits_for_the_bucket() {
 
 #[tokio::test]
 async fn a_lost_response_makes_no_duplicate() {
-    let p = Box::pin(production_page()).await;
+    let mut ending = parts().await;
+    ending.lease = LEASE;
+    let p = Box::pin(production_page_on(
+        ending,
+        None,
+        5,
+        5,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+    ))
+    .await;
     let body = production_form();
     let (a, b) = tokio::join!(p.make(&body), p.make(&body));
     assert!([a.0, b.0].contains(&201), "{a:?} {b:?}");
@@ -5546,7 +5579,16 @@ async fn granted_withdraw_is_usable_only_after_archival() {
 
 #[tokio::test]
 async fn pending_scope_change_resumed_after_restart_is_journaled_once() {
-    let p = Box::pin(production_page()).await;
+    let mut ending = parts().await;
+    ending.lease = LEASE;
+    let p = Box::pin(production_page_on(
+        ending,
+        None,
+        5,
+        5,
+        Arc::new(SystemClock::with_health(HEALTHY)),
+    ))
+    .await;
     let (status, made) = p.make(&production_form()).await;
     assert_eq!(status, 201, "{made}");
     let id = made["key_id"].as_str().expect("id").to_owned();
@@ -5724,7 +5766,8 @@ async fn revoked_count(s: &Server, id: [u8; 16]) -> i64 {
 
 #[tokio::test]
 async fn at_a_start_a_key_the_store_revoked_is_revoked_in_the_journal_too() {
-    let p = parts().await;
+    let mut p = parts().await;
+    p.lease = LEASE;
     let (writer, keys, made) = journal_key(&p, [92; 16]).await;
     assert!(keys.revoke(made.id).await.expect("revoke"));
     let s = Box::pin(serve_writer(
@@ -6296,7 +6339,8 @@ async fn address_waiting_for_archive_is_rechecked_after_checkpoint_stales() {
 
 #[tokio::test]
 async fn restored_deposit_address_stays_pending_until_verified() {
-    let p = parts().await;
+    let mut p = parts().await;
+    p.lease = LEASE;
     let mut writer = custody_address_writer(&p).await;
     writer
         .request_address(A, "BTC/bitcoin-regtest")
@@ -6354,7 +6398,8 @@ async fn restored_deposit_address_stays_pending_until_verified() {
 
 #[tokio::test]
 async fn recovered_deposit_address_stays_pending_until_new_generation_is_verified() {
-    let p = parts().await;
+    let mut p = parts().await;
+    p.lease = LEASE;
     let mut writer = custody_address_writer(&p).await;
     writer
         .request_address(A, "BTC/bitcoin-regtest")
@@ -6694,6 +6739,7 @@ async fn asking_twice_queues_once_without_journaling() {
 async fn address_waiting_for_archive_is_pending_after_recovery() {
     Box::pin(tokio::time::timeout(Duration::from_mins(1), async {
         let mut recovered = parts().await;
+        recovered.lease = LEASE;
         let mut replacement = custody_address_writer(&recovered).await;
         replacement.request_address(A, "BTC/bitcoin-regtest").expect("ask");
         replacement.address(A, "BTC/bitcoin-regtest", "bcrt1qdepositaddressforaccountaaaaaaaaaa".to_owned(), now_micros()).await.expect("address");
@@ -11365,7 +11411,8 @@ async fn a_fenced_credit_and_a_later_address_requests_answer_503() {
 
 #[tokio::test]
 async fn address_requests_is_unavailable_once_the_lease_lapses_within_its_turn() {
-    let p = parts().await;
+    let mut p = parts().await;
+    p.lease = LEASE;
     let writer = custody_address_writer(&p).await;
     let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
     let s = Box::pin(serve_writer(p, clock, config(), writer)).await;
@@ -13858,7 +13905,8 @@ async fn repeats_answer_their_first_records_after_restore(s: &Server, cases: &[F
 
 #[tokio::test]
 async fn deposit_first_record_repeats_keep_positions_after_restore() {
-    let p = parts().await;
+    let mut p = parts().await;
+    p.lease = LEASE;
     let mut writer = custody_address_writer(&p).await;
     let rail = "BTC/bitcoin-regtest";
     let address = "bcrt1qdepositaddressforaccountaaaaaaaaaa";
@@ -14079,7 +14127,8 @@ async fn failed_then_reversed(writer: &mut Writer, id: u64) -> Position {
 
 #[tokio::test]
 async fn withdrawal_first_record_repeats_keep_positions_after_restore() {
-    let p = parts().await;
+    let mut p = parts().await;
+    p.lease = LEASE;
     let mut writer = custody_address_writer(&p).await;
     let (failure_id, paid_twice_id) = two_withdrawals_for_repeats(&mut writer).await;
     let (prepared_position, sent_position) = prepared_and_sent(&mut writer, failure_id).await;
@@ -14140,7 +14189,8 @@ async fn withdrawal_first_record_repeats_keep_positions_after_restore() {
 
 #[tokio::test]
 async fn cursor_repeat_keeps_its_position_after_restore() {
-    let p = parts().await;
+    let mut p = parts().await;
+    p.lease = LEASE;
     let mut writer = custody_writer_with_extra_rails(&p, true).await;
     let rail = "BTC/bitcoin-regtest";
     let cursor_position = writer
@@ -14178,7 +14228,8 @@ async fn cursor_repeat_keeps_its_position_after_restore() {
 
 #[tokio::test]
 async fn operator_first_record_repeats_keep_positions_after_restore() {
-    let p = parts().await;
+    let mut p = parts().await;
+    p.lease = LEASE;
     let mut writer = custody_address_writer(&p).await;
     let rail = "BTC/bitcoin-regtest";
     let house = "bcrt1qhouseaddressforoperatoraaaaaaaaaaaa";
@@ -14559,7 +14610,8 @@ async fn journal_answer_is(s: &Server, launch: &Record, mainnet: bool, rails: &V
 
 #[tokio::test]
 async fn journal_returns_launch_hash_mainnet_and_rails() {
-    let p = parts().await;
+    let mut p = parts().await;
+    p.lease = LEASE;
     let writer = custody_writer_with_extra_rails(&p, true).await;
     let launch = writer.records().await.expect("records")[0].clone();
     let rails = launch_rails(&launch);
