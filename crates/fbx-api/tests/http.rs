@@ -17130,6 +17130,7 @@ impl Clock for WakeTargets {
     }
 
     fn monotonic(&self) -> Duration {
+        self.inner.advance(Duration::from_micros(1));
         self.inner.monotonic()
     }
 
