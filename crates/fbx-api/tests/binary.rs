@@ -688,6 +688,19 @@ async fn a_wait_on_an_exited_binary_shows_its_error_output() {
 }
 
 #[tokio::test]
+async fn a_wait_that_runs_out_on_a_live_binary_shows_its_error_output() {
+    let mut x = exchange(SYNCED).await;
+    let waited = panic_of(tokio::spawn(async move {
+        x.wait_for("a condition that never holds", |_| false).await;
+    }))
+    .await;
+    assert!(
+        waited.contains("not within") && waited.contains("signal: 9 (SIGKILL)"),
+        "a wait that runs out kills the binary and shows its exit: {waited}"
+    );
+}
+
+#[tokio::test]
 async fn a_hung_chrony_is_a_fault_the_journal_shows_and_sealing_resumes_after_it() {
     let mut x = exchange(SYNCED).await;
     x.serving().await;
