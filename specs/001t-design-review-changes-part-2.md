@@ -107,6 +107,14 @@ printed as `FBX_{name}_LISTEN` (as `internal_tls.rs:66-69`). The line uses
 (doc.rust-lang.org/std/macro.println.html). A failed bind prints none. `internal_tls::validate`
 (`:55-79`) skips a pair whose port is 0.
 
+**Production.** Any `*_LISTEN` on port 0 is refused when `FBX_ENVIRONMENT` is `production`: a
+free port there is one the front, the firewall and the peers cannot reach. The refusal names the
+setting and port 0. It sits in `run`, after the loopback check and before `archive_store`, so no
+bucket is read first. `production_refuses_minio_and_any_custom_s3_endpoint` is refused later, in
+`archive_store`; it gets a fixed `FBX_LISTEN` port that is never bound, so this refusal does not
+mask it. `local` and `certification` keep port 0. The `//!` docs in `main.rs` name the printed
+line and say that port 0 picks a free port and is refused in production.
+
 **Tests.** `spawn` (`binary.rs:218-228`) pipes stdout (today `Stdio::null()`, `:222`) and starts a
 task that drains it to the end, keeps each line, and fills one `watch<Option<SocketAddr>>` per
 `*_LISTEN` setting. The `addr` field (`:202`, `:280`, `:310`) goes. `x.addr()` and
@@ -210,7 +218,8 @@ unpaused, never advanced.
 | 7.2a | A wait that runs out on a live binary shows its exit and stderr | `a_wait_that_runs_out_on_a_live_binary_shows_its_error_output` | Today's `wait_for`: no kill, no report |
 | 7.3 | The binary prints each address it bound | `a_binary_on_port_0_prints_each_address_it_bound`: `FBX_LISTEN` and `FBX_CUSTODY_LISTEN` on `127.0.0.1:0`; two lines, ports not 0, markets 200 on the first | No line; "must be distinct" |
 | 7.4 | Port-0 pairs pass; equal fixed addresses are refused | extends `all_listener_addresses_must_be_distinct` (`internal_tls.rs:325`): public and a role on port 0 pass; each refusal says "must be distinct" | No skip; a skip of every pair |
-| 7.5 | A failed bind prints no line | extends `a_server_that_cannot_listen_takes_no_lease_and_writes_nothing` (`binary.rs:1436`): `FBX_LISTEN=127.0.0.1:0`, full custody settings (a helper from `:3021-3073`; a partial set is refused before `bind`, `main.rs:401-405`), `FBX_CUSTODY_LISTEN` on the taken port. Stderr holds `CUSTODY {taken}:` (`listeners.rs:79`); no stdout line, asserted after the drain task has ended (its `JoinHandle`), since `exit()` returns when the child is reaped (`:356-371`), before the pipe is read out; lease and journal asserts stay | Printing as each bind succeeds |
+| 7.4a | Production refuses a listener on port 0 | `production_refuses_a_listener_on_port_0` (`tests/binary.rs`): with the pilot settings, `FBX_LISTEN` on `127.0.0.1:0` is refused, and so is `FBX_CUSTODY_LISTEN` on port 0 beside a fixed `FBX_LISTEN`; each refusal, read through `died`, names its setting and port 0. With both on port 0, `certification` and `local` serve and print ports that are not 0 | No refusal |
+| 7.5 | A failed bind prints no line | extends `a_server_that_cannot_listen_takes_no_lease_and_writes_nothing` (`binary.rs:1436`): `FBX_LISTEN=127.0.0.1:0`, full custody settings (a helper from `:3021-3073`; a partial set is refused before `bind`, `main.rs:401-405`), `FBX_CUSTODY_LISTEN` on the taken port. Stderr holds `CUSTODY {taken}:` (`listeners.rs:79`); no stdout line, asserted after the drain task has ended (its `JoinHandle`), since `exit()` returns when the child is reaped (`:356-371`), before the pipe is read out; lease and journal asserts stay. The same settings then start on a free custody port and print the custody line, so the row cannot pass on a binary that prints nothing; the first, `FBX_LISTEN` taken-port case stays | Printing as each bind succeeds; printing nothing |
 | 7.6 | Clippy fails each unannotated sleep and each bad `#[expect]` | `check/sleep_lint_selftest.sh`, beside `check/timing_literals_selftest.sh` (`ci.yml:149`): copies the tree (`lints_deny.py:56-57`), writes `crates/fbx-budget/tests/planted.rs`, runs `cargo +1.96.0 clippy -p fbx-budget --test planted --locked -- -D warnings`. `fbx-budget` has no dependencies, so plants use `std::thread::sleep` and start with `#![doc = ".."]` (`Cargo.toml:20`). One plant at a time: a bare sleep fails; one under a statement `#[expect]` with a reason passes; that plus a second bare sleep fails; an `#[expect]` over no sleep fails (an error once denied, spike part 3, case C2; under CI's real flags); one with no reason fails. Each failure names its lint; the clean copy passes | No `clippy.toml` |
 
 Also: `grep -rn TokioClock crates` and `grep -n free_port crates/fbx-api/tests/binary.rs` print

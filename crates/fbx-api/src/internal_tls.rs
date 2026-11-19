@@ -61,15 +61,16 @@ pub(crate) fn validate(
     if !public.ip().is_loopback() {
         return Err("FBX_LISTEN must be a loopback address".into());
     }
+    let same = |a: SocketAddr, b: SocketAddr| a == b && a.port() != 0;
     for (i, role) in roles.iter().enumerate() {
-        if role.address == public {
+        if same(role.address, public) {
             return Err(format!(
                 "FBX_LISTEN and FBX_{}_LISTEN must be distinct",
                 role.name
             ));
         }
         for other in &roles[..i] {
-            if role.address == other.address {
+            if same(role.address, other.address) {
                 return Err(format!(
                     "FBX_{}_LISTEN and FBX_{}_LISTEN must be distinct",
                     role.name, other.name
@@ -327,15 +328,25 @@ mod tests {
         for i in 0..3 {
             let old = f.roles[i].address;
             f.roles[i].address = f.public;
-            assert!(f.validate().is_err());
+            let refused = f.validate().unwrap_err();
+            assert!(refused.contains("must be distinct"), "{refused}");
             f.roles[i].address = old;
             for j in i + 1..3 {
                 let old = f.roles[j].address;
                 f.roles[j].address = f.roles[i].address;
-                assert!(f.validate().is_err());
+                let refused = f.validate().unwrap_err();
+                assert!(refused.contains("must be distinct"), "{refused}");
                 f.roles[j].address = old;
             }
         }
+        let any_port: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        f.public = any_port;
+        f.roles[0].address = any_port;
+        assert_eq!(f.validate(), Ok(()), "public and a role on port 0");
+        for role in &mut f.roles {
+            role.address = any_port;
+        }
+        assert_eq!(f.validate(), Ok(()), "every listener on port 0");
     }
 
     #[test]

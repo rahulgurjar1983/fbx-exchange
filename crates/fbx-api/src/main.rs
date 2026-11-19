@@ -18,7 +18,9 @@
 //! - `FBX_ENVIRONMENT`: `local` (a developer's or a PR's stack), `certification` or
 //!   `production`. Only production lacks the faucet (spec 1 rule 16).
 //! - `FBX_LISTEN`: the address to serve on. It must be a loopback address: the API is plain
-//!   HTTP and a front on the same machine terminates TLS (spec 1 part 2, Transport).
+//!   HTTP and a front on the same machine terminates TLS (spec 1 part 2, Transport). Serve
+//!   mode prints one `listening <SETTING> <address>` line per listener once every bind has
+//!   succeeded; port 0 picks a free port and is refused in production.
 //! - `FBX_SEAL_INTERVAL_MS`: the seal interval (spec 1 rule 1).
 //! - Optional: `FBX_HOLDER` (lease holder name), `FBX_LEASE_MS` (default 15000, from 15000 to 3600000),
 //!   `FBX_KEY_MANAGEMENT_BURST` (default 5), `FBX_KEY_MANAGEMENT_PER_MINUTE` (default 5),
@@ -88,6 +90,7 @@
 mod internal_tls;
 mod listeners;
 
+use std::io::Write;
 use std::net::SocketAddr;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -1009,6 +1012,19 @@ fn take_fetch(
     }
 }
 
+fn announce(listeners: Vec<listeners::Bound>) -> Vec<listeners::Bound> {
+    let mut out = std::io::stdout().lock();
+    for listener in &listeners {
+        let _ = writeln!(
+            out,
+            "listening {} {}",
+            listener.setting(),
+            listener.address()
+        );
+    }
+    listeners
+}
+
 async fn wait_for_trusted_clock(clock: &SystemClock) {
     let mut since = tokio::time::Instant::now();
     while clock.health().is_fault() {
@@ -1141,9 +1157,7 @@ fn pilot_identity(
     Ok(())
 }
 
-async fn run() -> Result<(), String> {
-    let s = Settings::from_env()?;
-    let backup = backup_source()?;
+fn check_listen(s: &Settings) -> Result<(), String> {
     if !s.listen.ip().is_loopback() {
         return Err(format!(
             "FBX_LISTEN {} is not a loopback address: the API is plain HTTP, served only to a \
@@ -1151,6 +1165,29 @@ async fn run() -> Result<(), String> {
             s.listen
         ));
     }
+    if environment()? == "production" {
+        let roles = s
+            .listeners
+            .roles
+            .iter()
+            .map(|role| (format!("FBX_{}_LISTEN", role.name), role.address));
+        for (setting, address) in std::iter::once(("FBX_LISTEN".to_owned(), s.listen)).chain(roles)
+        {
+            if address.port() == 0 {
+                return Err(format!(
+                    "{setting} {address} is on port 0, which production refuses: a free port is \
+                     one the front, the firewall and the peers cannot reach"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn run() -> Result<(), String> {
+    let s = Settings::from_env()?;
+    let backup = backup_source()?;
+    check_listen(&s)?;
     let service = ServiceConfig {
         seal_interval: s.seal_interval,
         custody_lease: fbx_budget::CUSTODY_LEASE,
@@ -1186,7 +1223,7 @@ async fn run() -> Result<(), String> {
     for (role, tls) in s.listeners.roles.iter().zip(&s.listeners.tls) {
         addresses.push((role.name, role.address, Some(Arc::clone(tls))));
     }
-    let listeners = listeners::bind(addresses).await?;
+    let listeners = announce(listeners::bind(addresses).await?);
     let mut api_journal = connect(&s.journal_url, "FBX_JOURNAL_URL", &mut watched).await?;
     let mainnet = fbx_io::is_mainnet(&mut api_journal)
         .await
