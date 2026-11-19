@@ -2707,3 +2707,58 @@ fn a_manual_clock_wakes_a_waiter_at_its_time_and_not_before() {
         "at its time the waiter is ready"
     );
 }
+
+async fn lease_expires_micros(admin: &Client) -> i64 {
+    admin
+        .query_one(
+            "SELECT floor(extract(epoch FROM expires_at) * 1000000)::bigint \
+             FROM public.lease WHERE id = 1",
+            &[],
+        )
+        .await
+        .expect("the lease row")
+        .get(0)
+}
+
+#[tokio::test]
+async fn a_step_renews_the_writers_lease() {
+    let w = world(true).await;
+    let db = JournalDb::connect(&w.writer_url, "service", LEASE * 3)
+        .await
+        .expect("the lease is free");
+    let store = SegmentStore::new(w.s3.clone(), &w.bucket);
+    let writer = Writer::start(db, store, G1, UtcMicros::new(T0), TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("start");
+    let clock = Arc::new(ManualClock::new(UtcMicros::new(T0), HEALTHY));
+    let feed = Arc::new(FixedFeed::new(None));
+    let mut service = Service::new(
+        writer,
+        clock,
+        feed,
+        ServiceConfig {
+            seal_interval: Duration::from_mins(1),
+            custody_lease: fbx_budget::CUSTODY_LEASE,
+        },
+    );
+    service
+        .step()
+        .await
+        .expect("the first step archives the launch");
+    let admin = connect(&w.admin_url).await;
+    let first = lease_expires_micros(&admin).await;
+    loop {
+        service
+            .step()
+            .await
+            .expect("a step fails only once the lease is gone");
+        if lease_expires_micros(&admin).await > first {
+            break;
+        }
+        assert!(
+            service.writer().lease_valid(),
+            "the lease ended before a step renewed it"
+        );
+        tokio::time::sleep(fbx_budget::TICK).await;
+    }
+}
