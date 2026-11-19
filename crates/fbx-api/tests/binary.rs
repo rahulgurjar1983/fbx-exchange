@@ -1629,6 +1629,8 @@ async fn a_second_install_applies_a_new_writer_password_and_a_missing_migration(
              DROP TABLE public.custody_lease; \
              DROP INDEX public.segment_last_idx; \
              DROP FUNCTION public.fbx_generation_end(bigint, bigint); \
+             DROP FUNCTION public.fbx_release(bigint); \
+             DROP FUNCTION public.fbx_now(); \
              DELETE FROM refinery_schema_history WHERE version >= 13",
         )
         .await

@@ -9,7 +9,7 @@ use fbx_journal::{
     Asset, Body, Chain, Custody, CustodyBalance, Generation, OperatorKey, Rail, Record,
     RecordFormat, Segment, UtcMicros,
 };
-use fbx_test_db::Dropped;
+use fbx_test_db::{Dropped, advance_lease_clock};
 use rand::Rng;
 use serde_json::json;
 use tokio_postgres::{Client, NoTls};
@@ -524,6 +524,333 @@ async fn a_temporary_lease_table_does_not_fool_the_lease_check() {
     assert_eq!(
         err.code().map(tokio_postgres::error::SqlState::code),
         Some("FB002")
+    );
+}
+
+fn sqlstate(err: &tokio_postgres::Error) -> Option<&str> {
+    err.code().map(tokio_postgres::error::SqlState::code)
+}
+
+async fn new_login_role(db: &Db, create_on_public: bool) -> String {
+    let tag: u64 = rand::rng().random();
+    let role = format!("fbx_other_{tag:016x}");
+    let password = format!("pw{tag:016x}");
+    let admin = connect(&db.admin_url).await;
+    let statements: String = admin
+        .query_one(
+            "SELECT format('CREATE ROLE %I LOGIN PASSWORD %L; GRANT CONNECT ON DATABASE %I TO %I', \
+                           $1::text, $2::text, current_database(), $1::text)",
+            &[&role, &password],
+        )
+        .await
+        .expect("format")
+        .get(0);
+    admin
+        .batch_execute(&statements)
+        .await
+        .expect("a new login role");
+    if create_on_public {
+        let grant: String = admin
+            .query_one(
+                "SELECT format('GRANT CREATE ON SCHEMA public TO %I', $1::text)",
+                &[&role],
+            )
+            .await
+            .expect("format")
+            .get(0);
+        admin.batch_execute(&grant).await.expect("CREATE on public");
+    }
+    with_user(&db.admin_url, &encode(&role), &encode(&password))
+}
+
+fn micros(row: &tokio_postgres::Row) -> i64 {
+    row.get(0)
+}
+
+#[tokio::test]
+async fn the_lease_clock_reads_the_database_clock() {
+    let db = fresh().await;
+    let admin = connect(&db.admin_url).await;
+    let read = "SELECT (extract(epoch FROM pg_catalog.clock_timestamp()) * 1000000)::bigint";
+    let before = micros(&admin.query_one(read, &[]).await.expect("the clock"));
+    let lease = micros(
+        &admin
+            .query_one(
+                "SELECT (extract(epoch FROM public.fbx_now()) * 1000000)::bigint",
+                &[],
+            )
+            .await
+            .expect("the lease clock"),
+    );
+    let after = micros(&admin.query_one(read, &[]).await.expect("the clock"));
+    assert!(
+        before <= lease && lease <= after,
+        "the lease clock {lease} lies between {before} and {after}"
+    );
+}
+
+#[tokio::test]
+async fn an_expired_lease_is_taken_once_the_lease_clock_passes_it() {
+    let db = fresh().await;
+    let mut a = writer(&db, "a", MAX_LEASE).await;
+    let admin = connect(&db.admin_url).await;
+    let t0 = micros(
+        &admin
+            .query_one(
+                "SELECT (extract(epoch FROM pg_catalog.clock_timestamp()) * 1000000)::bigint",
+                &[],
+            )
+            .await
+            .expect("the clock"),
+    );
+    let before = lease_row(&admin).await;
+    advance_lease_clock(&db.admin_url, MAX_LEASE).await;
+    assert_eq!(
+        lease_row(&admin).await,
+        before,
+        "the lease row is untouched"
+    );
+    let moved = micros(
+        &admin
+            .query_one(
+                "SELECT (extract(epoch FROM public.fbx_now()) * 1000000)::bigint",
+                &[],
+            )
+            .await
+            .expect("the lease clock"),
+    );
+    let step = i64::try_from(MAX_LEASE.as_micros()).expect("microseconds");
+    assert!(
+        moved >= t0 + step,
+        "the lease clock {moved} is at least {step} past {t0}"
+    );
+    let b = writer(&db, "b", MAX_LEASE).await;
+    assert_eq!(b.epoch(), a.epoch() + 1);
+    assert!(a.append(&records(3)).await.expect_err("fenced").is_fenced());
+}
+
+#[tokio::test]
+async fn a_moved_lease_clock_is_seen_by_a_session_that_read_it_before() {
+    let db = fresh().await;
+    let mut a = writer(&db, "a", MAX_LEASE).await;
+    a.renew().await.expect("a renewal while the lease is live");
+    let admin = connect(&db.admin_url).await;
+    let before = lease_row(&admin).await;
+    advance_lease_clock(&db.admin_url, MAX_LEASE).await;
+    assert_eq!(
+        lease_row(&admin).await,
+        before,
+        "the lease row is untouched"
+    );
+    assert!(
+        a.renew()
+            .await
+            .expect_err("the moved clock has passed the lease")
+            .is_fenced()
+    );
+}
+
+#[tokio::test]
+async fn a_released_lease_is_taken_at_once_by_the_next_writer() {
+    let db = fresh().await;
+    let a = writer(&db, "a", MAX_LEASE).await;
+    let epoch = a.epoch();
+    a.release().await.expect("a live lease is released");
+    assert_eq!(
+        lease_row(&connect(&db.admin_url).await).await,
+        (epoch, "a".to_owned(), "-infinity".to_owned())
+    );
+    let b = writer(&db, "b", MAX_LEASE).await;
+    assert_eq!(b.epoch(), epoch + 1);
+}
+
+#[tokio::test]
+async fn a_writer_that_released_its_lease_cannot_write() {
+    let db = fresh().await;
+    let r = records(12);
+    let mut a = writer(&db, "a", MAX_LEASE).await;
+    a.append(&r[..10]).await.expect("append");
+    let epoch = a.epoch();
+    a.release().await.expect("a live lease is released");
+    let raw = connect(&db.writer_url).await;
+    let lines: Vec<String> = r[10..].iter().map(|x| x.to_line().expect("line")).collect();
+    let err = raw
+        .execute("SELECT fbx_append($1, $2)", &[&epoch, &lines])
+        .await
+        .expect_err("a released epoch is fenced");
+    assert_eq!(sqlstate(&err), Some("FB002"), "{err}");
+    let ttl = i64::try_from(MAX_LEASE.as_millis()).expect("milliseconds");
+    let err = raw
+        .execute("SELECT fbx_renew($1, $2)", &[&epoch, &ttl])
+        .await
+        .expect_err("a released lease is not renewed");
+    assert_eq!(sqlstate(&err), Some("FB002"), "{err}");
+}
+
+#[tokio::test]
+async fn a_release_after_a_takeover_is_fenced_and_leaves_the_new_lease() {
+    let db = fresh().await;
+    let a = writer(&db, "a", MAX_LEASE).await;
+    advance_lease_clock(&db.admin_url, MAX_LEASE).await;
+    let mut b = writer(&db, "b", MAX_LEASE).await;
+    assert!(
+        a.release()
+            .await
+            .expect_err("a lost lease is not released")
+            .is_fenced()
+    );
+    b.append(&records(3)).await.expect("the new writer appends");
+}
+
+#[tokio::test]
+async fn a_release_after_its_lease_lapsed_is_fenced_and_changes_nothing() {
+    let db = fresh().await;
+    let a = writer(&db, "a", MAX_LEASE).await;
+    let epoch = a.epoch();
+    advance_lease_clock(&db.admin_url, MAX_LEASE).await;
+    let admin = connect(&db.admin_url).await;
+    let before = lease_row(&admin).await;
+    assert!(
+        a.release()
+            .await
+            .expect_err("a lapsed lease is not released")
+            .is_fenced()
+    );
+    let after = lease_row(&admin).await;
+    assert_eq!(after, before, "the lease row is untouched");
+    assert_ne!(after.2, "-infinity");
+    let b = writer(&db, "b", MAX_LEASE).await;
+    assert_eq!(b.epoch(), epoch + 1);
+}
+
+#[tokio::test]
+async fn no_role_but_the_owner_can_replace_the_lease_clock() {
+    let db = fresh().await;
+    let replace = "CREATE OR REPLACE FUNCTION public.fbx_now() RETURNS timestamptz \
+                   LANGUAGE sql AS $$ SELECT 'infinity'::timestamptz $$";
+    let err = connect(&db.writer_url)
+        .await
+        .batch_execute(replace)
+        .await
+        .expect_err("the writer role cannot replace the lease clock");
+    assert_eq!(sqlstate(&err), Some("42501"), "{err}");
+    let other = new_login_role(&db, true).await;
+    let err = connect(&other)
+        .await
+        .batch_execute(replace)
+        .await
+        .expect_err("a role with CREATE on the schema cannot replace it either");
+    assert_eq!(sqlstate(&err), Some("42501"), "{err}");
+    assert!(
+        err.as_db_error()
+            .is_some_and(|e| e.message() == "must be owner of function fbx_now"),
+        "{err}"
+    );
+    let row = connect(&db.admin_url)
+        .await
+        .query_one(
+            "SELECT pg_get_userbyid(proowner)::text = current_user::text, prosrc FROM pg_proc \
+             WHERE oid = 'public.fbx_now()'::regprocedure",
+            &[],
+        )
+        .await
+        .expect("the lease clock is still there");
+    assert!(
+        row.get::<_, bool>(0),
+        "the admin still owns the lease clock"
+    );
+    assert_eq!(
+        row.get::<_, String>(1).trim(),
+        "SELECT pg_catalog.clock_timestamp()"
+    );
+}
+
+#[tokio::test]
+async fn a_temporary_fbx_now_does_not_fool_the_lease_check() {
+    let db = fresh().await;
+    let a = writer(&db, "a", MAX_LEASE).await;
+    advance_lease_clock(&db.admin_url, MAX_LEASE).await;
+    let admin = connect(&db.admin_url).await;
+    let grant: String = admin
+        .query_one(
+            "SELECT format('GRANT TEMPORARY ON DATABASE %I TO %I', current_database(), $1::text)",
+            &[&db.role],
+        )
+        .await
+        .expect("format")
+        .get(0);
+    admin
+        .batch_execute(&grant)
+        .await
+        .expect("let this writer make temporary objects");
+    let raw = connect(&db.writer_url).await;
+    raw.batch_execute(
+        "CREATE FUNCTION pg_temp.fbx_now() RETURNS timestamptz LANGUAGE sql \
+         AS $$ SELECT '-infinity'::timestamptz $$",
+    )
+    .await
+    .expect("a temporary lease clock that would keep any lease live");
+    let shadow: bool = raw
+        .query_one("SELECT pg_temp.fbx_now() = '-infinity'", &[])
+        .await
+        .expect("the session has its temporary lease clock")
+        .get(0);
+    assert!(shadow);
+    let lines: Vec<String> = records(3)
+        .iter()
+        .map(|x| x.to_line().expect("line"))
+        .collect();
+    let err = raw
+        .execute("SELECT fbx_append($1, $2)", &[&a.epoch(), &lines])
+        .await
+        .expect_err("fenced");
+    assert_eq!(sqlstate(&err), Some("FB002"), "{err}");
+}
+
+#[tokio::test]
+async fn a_role_that_is_not_the_writer_cannot_release_the_lease() {
+    let db = fresh().await;
+    let mut w = writer(&db, "a", MAX_LEASE).await;
+    let other = new_login_role(&db, false).await;
+    let err = connect(&other)
+        .await
+        .execute("SELECT public.fbx_release($1)", &[&w.epoch()])
+        .await
+        .expect_err("only the writer role may release");
+    assert_eq!(sqlstate(&err), Some("42501"), "{err}");
+    w.append(&records(3))
+        .await
+        .expect("the writer still appends");
+}
+
+#[tokio::test]
+async fn the_lease_functions_keep_definer_rights_and_a_fixed_search_path() {
+    let db = fresh().await;
+    let rows = connect(&db.admin_url)
+        .await
+        .query(
+            "SELECT proname::text, prosecdef, proconfig FROM pg_proc \
+             WHERE pronamespace = 'public'::regnamespace AND proname = ANY($1) ORDER BY proname",
+            &[&vec![
+                "fbx_check_lease",
+                "fbx_acquire",
+                "fbx_renew",
+                "fbx_release",
+            ]],
+        )
+        .await
+        .expect("the lease functions");
+    let found: Vec<(String, bool, Option<Vec<String>>)> = rows
+        .iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2)))
+        .collect();
+    let fixed = Some(vec!["search_path=pg_catalog, pg_temp".to_owned()]);
+    assert_eq!(
+        found,
+        ["fbx_acquire", "fbx_check_lease", "fbx_release", "fbx_renew"]
+            .into_iter()
+            .map(|name| (name.to_owned(), true, fixed.clone()))
+            .collect::<Vec<_>>()
     );
 }
 

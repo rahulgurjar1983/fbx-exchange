@@ -9,6 +9,7 @@ use aws_sdk_s3::types::{
     ObjectLockRule,
 };
 use ed25519_dalek::{Signer, SigningKey};
+use fbx_budget::{COMMIT_MARGIN, CONFIRMED_WITHIN, MAX_LEASE};
 use fbx_core::engine::{BTC_FAUCET_SATS, Place, Reject, Reply, TimeInForce, USDT_FAUCET_MICROS};
 use fbx_core::{AccountId, Lots, OrderId, Price, Rotation, Side};
 use fbx_io::{JournalBounds, JournalDb, SegmentStore, install};
@@ -25,7 +26,7 @@ use fbx_server::{
     Landing, Markets, Reason, Request, Resume, SNAPSHOT_FORMAT, Watch, WithdrawalState, Writer,
     WriterError,
 };
-use fbx_test_db::Dropped;
+use fbx_test_db::{Dropped, advance_lease_clock};
 use rand::Rng;
 use tokio_postgres::{Client, NoTls};
 
@@ -157,6 +158,7 @@ impl World {
         db.append(&records)
             .await
             .expect("the database takes any chained record");
+        db.release().await.expect("the forger gives the lease back");
     }
 
     async fn forge_seal(&self, book: &str) {
@@ -204,6 +206,7 @@ impl World {
         db.append(&[record])
             .await
             .expect("the database takes any chained record");
+        db.release().await.expect("the forger gives the lease back");
     }
 
     async fn start_format_2(&self, holder: &str, generation: Generation) -> Writer {
@@ -223,7 +226,11 @@ impl World {
     }
 
     async fn start(&self, holder: &str) -> Writer {
-        let db = JournalDb::connect(&self.writer_url, holder, LEASE)
+        self.start_leased(holder, LEASE).await
+    }
+
+    async fn start_leased(&self, holder: &str, lease: Duration) -> Writer {
+        let db = JournalDb::connect(&self.writer_url, holder, lease)
             .await
             .expect("the lease is free");
         Writer::start(
@@ -315,9 +322,52 @@ async fn a_restart_replays_the_journal_into_the_same_engine() {
     session(&mut first).await;
     let before = first.engine().clone();
     drop(first);
-    tokio::time::sleep(PAST_LEASE).await;
+    advance_lease_clock(&w.admin_url, LEASE).await;
     let second = w.start("b").await;
     assert_eq!(second.engine(), &before);
+}
+
+#[tokio::test]
+async fn a_released_writer_restarts_at_once_into_the_same_engine() {
+    let w = world().await;
+    let mut first = w.start_leased("a", MAX_LEASE).await;
+    session(&mut first).await;
+    let before = first.engine().clone();
+    first
+        .release()
+        .await
+        .expect("a running writer gives its lease back");
+    let second = w.start("b").await;
+    assert_eq!(second.engine(), &before);
+}
+
+#[tokio::test]
+async fn a_stopped_writer_does_not_release_its_lease() {
+    let w = world().await;
+    let mut writer = w.start_leased("a", MAX_LEASE).await;
+    connect(&w.admin_url)
+        .await
+        .batch_execute(
+            "CREATE FUNCTION refuse_journal() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN RAISE EXCEPTION 'no journal insert'; END $$; \
+             CREATE TRIGGER refuse_journal BEFORE INSERT ON public.journal FOR EACH ROW EXECUTE FUNCTION refuse_journal();",
+        )
+        .await
+        .expect("a trigger that refuses any journal insert");
+    writer
+        .handle(Request::OpenAccount(A), UtcMicros::new(T0 + 1_000), REF)
+        .await
+        .expect_err("the commit fails");
+    assert!(writer.is_stopped(), "a failed commit stops the writer");
+    let error = writer
+        .release()
+        .await
+        .expect_err("a stopped writer keeps its lease");
+    assert!(error.is_stopped(), "{error}");
+    let held = JournalDb::connect(&w.writer_url, "b", LEASE)
+        .await
+        .expect_err("the stopped writer's lease is still live");
+    assert!(held.is_held(), "{held}");
 }
 
 #[tokio::test]
@@ -339,15 +389,17 @@ async fn a_sealed_batch_with_no_outcome_record_gets_its_outcome_on_restart_once(
         .await
         .expect("seal, then the writer dies before the outcome");
     drop(crashed);
-    tokio::time::sleep(PAST_LEASE).await;
+    advance_lease_clock(&w.admin_url, LEASE).await;
     let restarted = w.start("b").await;
     assert!(
         !restarted.engine().is_sealed(),
         "the restart computed the outcome"
     );
     assert_eq!(restarted.engine().funds(A).btc_available, 10_050_000);
-    drop(restarted);
-    tokio::time::sleep(PAST_LEASE).await;
+    restarted
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let again = w.start("c").await;
     assert_eq!(
         again.engine().funds(A).btc_available,
@@ -375,8 +427,10 @@ async fn a_repeated_client_order_id_after_a_restart_places_one_order() {
         handle(&mut first, place(A, 8, Side::Buy, 10_000_000, 100_000)).await,
         Reply::Rejected(Reject::Funds)
     );
-    drop(first);
-    tokio::time::sleep(PAST_LEASE).await;
+    first
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let mut second = w.start("b").await;
     assert_eq!(
         handle(&mut second, place(A, 7, Side::Buy, 10_000_000, 5)).await,
@@ -460,8 +514,10 @@ async fn a_tie_won_before_a_restart_passes_the_next_tie_to_the_other_account() {
         "A wins the first tie"
     );
     assert_eq!(first.engine().funds(B).btc_available, 10_000_000);
-    drop(first);
-    tokio::time::sleep(PAST_LEASE).await;
+    first
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let mut second = w.start("b").await;
     accepted(&mut second, ioc_sell(A, 2)).await;
     accepted(&mut second, ioc_sell(B, 2)).await;
@@ -567,7 +623,7 @@ async fn a_writer_that_lost_its_lease_gives_no_reply_even_from_memory() {
     handle(&mut old, Request::OpenAccount(A)).await;
     handle(&mut old, Request::Faucet(A, 0)).await;
     accepted(&mut old, place(A, 1, Side::Buy, 10_000_000, 1)).await;
-    tokio::time::sleep(PAST_LEASE).await;
+    advance_lease_clock(&w.admin_url, LEASE).await;
     let _new = w.start("b").await;
     for request in [place(A, 1, Side::Buy, 10_000_000, 1), Request::Faucet(A, 0)] {
         let e = old
@@ -660,8 +716,10 @@ async fn a_write_reports_the_record_it_created_and_a_retry_the_same_one() {
         .await
         .expect("retry");
     assert_eq!(retry.position, placed.position);
-    drop(first);
-    tokio::time::sleep(PAST_LEASE).await;
+    first
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let mut second = w.start("b").await;
     let after = second
         .handle(request, UtcMicros::new(T0 + 3_000), REF)
@@ -676,8 +734,10 @@ async fn a_journal_missing_a_balance_record_is_refused_at_restart() {
     let mut writer = w.start("a").await;
     handle(&mut writer, Request::OpenAccount(A)).await;
     handle(&mut writer, Request::Faucet(A, 0)).await;
-    drop(writer);
-    tokio::time::sleep(PAST_LEASE).await;
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     w.forge(vec![(
         Some(A),
         Body::OrderAccepted {
@@ -690,7 +750,6 @@ async fn a_journal_missing_a_balance_record_is_refused_at_restart() {
         },
     )])
     .await;
-    tokio::time::sleep(PAST_LEASE).await;
     let db = JournalDb::connect(&w.writer_url, "b", LEASE)
         .await
         .expect("the lease is free");
@@ -712,8 +771,10 @@ async fn a_journal_with_a_balance_record_the_writer_did_not_write_is_refused_at_
     let mut writer = w.start("a").await;
     handle(&mut writer, Request::OpenAccount(A)).await;
     handle(&mut writer, Request::Faucet(A, 0)).await;
-    drop(writer);
-    tokio::time::sleep(PAST_LEASE).await;
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     w.forge(vec![(
         Some(A),
         Body::Balance {
@@ -724,7 +785,6 @@ async fn a_journal_with_a_balance_record_the_writer_did_not_write_is_refused_at_
         },
     )])
     .await;
-    tokio::time::sleep(PAST_LEASE).await;
     let db = JournalDb::connect(&w.writer_url, "b", LEASE)
         .await
         .expect("the lease is free");
@@ -746,10 +806,11 @@ async fn a_seal_whose_commitment_was_made_for_another_book_is_refused_on_replay(
         let w = world().await;
         let mut writer = w.start("a").await;
         handle(&mut writer, Request::OpenAccount(A)).await;
-        drop(writer);
-        tokio::time::sleep(PAST_LEASE).await;
+        writer
+            .release()
+            .await
+            .expect("a clean stop gives the lease back");
         w.forge_seal(book).await;
-        tokio::time::sleep(PAST_LEASE).await;
         let db = JournalDb::connect(&w.writer_url, "b", LEASE)
             .await
             .expect("the lease is free");
@@ -774,7 +835,7 @@ async fn a_writer_that_lost_its_lease_reports_no_archive_acknowledgement() {
     let mut old = w.start("a").await;
     handle(&mut old, Request::OpenAccount(A)).await;
     old.archive().await.expect("archive").expect("records");
-    tokio::time::sleep(PAST_LEASE).await;
+    advance_lease_clock(&w.admin_url, LEASE).await;
     let _new = w.start("b").await;
     let e = old
         .archive()
@@ -827,8 +888,10 @@ async fn every_final_answer_since_a_point_is_rebuilt_from_the_journal_after_a_re
         }
     }
     assert_eq!(written.len(), 1);
-    drop(first);
-    tokio::time::sleep(PAST_LEASE).await;
+    first
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let mut second = w.start("b").await;
     let from = from.expect("a seal");
     assert_eq!(
@@ -841,7 +904,7 @@ async fn every_final_answer_since_a_point_is_rebuilt_from_the_journal_after_a_re
     assert_eq!(
         finals.len(),
         2,
-        "one from before the crash, one from the restart"
+        "one from before the restart, one from the restart"
     );
     assert_eq!(finals[0], written[0]);
     assert_eq!(finals[1].account, A);
@@ -854,7 +917,7 @@ async fn a_writer_that_lost_its_lease_sends_no_recovered_answer() {
     let mut old = w.start("a").await;
     handle(&mut old, Request::OpenAccount(A)).await;
     old.archive().await.expect("archive").expect("records");
-    tokio::time::sleep(PAST_LEASE).await;
+    advance_lease_clock(&w.admin_url, LEASE).await;
     let _new = w.start("b").await;
     let e = old.finals_since(1).await.expect_err("fenced");
     assert!(e.is_fenced() || e.is_stopped(), "{e}");
@@ -903,8 +966,10 @@ async fn each_fill_record_carries_the_fee_charged_and_a_restart_rebuilds_the_fee
         USDT_FAUCET_MICROS - 5 * 10_000_000 - 4_000
     );
     let before = first.engine().clone();
-    drop(first);
-    tokio::time::sleep(PAST_LEASE).await;
+    first
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let second = w.start("b").await;
     assert_eq!(second.engine(), &before);
     assert_eq!(second.engine().fee_account(), 8_000);
@@ -949,8 +1014,10 @@ async fn a_restart_loads_the_newest_snapshot_the_journal_names_and_replays_after
     let (mut first, at) = snapshot_after_a_session(&w).await;
     accepted(&mut first, place(A, 9, Side::Buy, 10_000_000, 2)).await;
     let before = first.engine().clone();
-    drop(first);
-    tokio::time::sleep(PAST_LEASE).await;
+    first
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let second = w.start("b").await;
     assert_eq!(second.restored_from(), Some(at));
     assert!(second.passed_over().is_empty());
@@ -961,8 +1028,10 @@ async fn a_restart_loads_the_newest_snapshot_the_journal_names_and_replays_after
 async fn the_same_state_gives_the_same_snapshot_bytes_including_after_a_restore() {
     let restored = world().await;
     let (first, at) = snapshot_after_a_session(&restored).await;
-    drop(first);
-    tokio::time::sleep(PAST_LEASE).await;
+    first
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let mut second = restored.start("b").await;
     assert_eq!(second.restored_from(), Some(at));
     let next = second
@@ -992,7 +1061,10 @@ async fn a_snapshot_object_the_journal_does_not_name_is_never_used() {
     handle(&mut theirs, Request::OpenAccount(AccountId::new(4))).await;
     session(&mut theirs).await;
     let at = theirs.snapshot(SNAP).await.expect("snapshot");
-    drop(theirs);
+    theirs
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let mut mine = w.start("a").await;
     handle(&mut mine, Request::OpenAccount(AccountId::new(3))).await;
     session(&mut mine).await;
@@ -1002,8 +1074,9 @@ async fn a_snapshot_object_the_journal_does_not_name_is_never_used() {
         .await
         .expect("put");
     let before = mine.engine().clone();
-    drop(mine);
-    tokio::time::sleep(PAST_LEASE).await;
+    mine.release()
+        .await
+        .expect("a clean stop gives the lease back");
     let restarted = w.start("b").await;
     assert_eq!(restarted.restored_from(), None);
     assert_eq!(restarted.engine(), &before);
@@ -1029,11 +1102,14 @@ async fn a_named_snapshot_that_is_missing_is_passed_over_reported_and_an_older_o
         .body
         .clone();
     let before = first.engine().clone();
-    drop(first);
-    drop(same);
-    tokio::time::sleep(PAST_LEASE).await;
+    first
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
+    same.release()
+        .await
+        .expect("a clean stop gives the lease back");
     w.forge(vec![(None, named)]).await;
-    tokio::time::sleep(PAST_LEASE).await;
     let second = w.start("b").await;
     assert_eq!(
         second.restored_from(),
@@ -1049,8 +1125,10 @@ async fn a_named_snapshot_that_is_missing_is_passed_over_reported_and_an_older_o
 async fn records_after_a_snapshot_are_still_checked_on_replay() {
     let w = world().await;
     let (first, _) = snapshot_after_a_session(&w).await;
-    drop(first);
-    tokio::time::sleep(PAST_LEASE).await;
+    first
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     w.forge(vec![(
         Some(A),
         Body::Balance {
@@ -1061,7 +1139,6 @@ async fn records_after_a_snapshot_are_still_checked_on_replay() {
         },
     )])
     .await;
-    tokio::time::sleep(PAST_LEASE).await;
     let db = JournalDb::connect(&w.writer_url, "b", LEASE)
         .await
         .expect("the lease is free");
@@ -1082,8 +1159,10 @@ async fn a_replay_from_the_launch_checks_every_named_snapshot_against_the_state_
     let w = world().await;
     let (first, at) = snapshot_after_a_session(&w).await;
     let real = w.store.snapshot(at).await.expect("get").expect("there");
-    drop(first);
-    tokio::time::sleep(PAST_LEASE).await;
+    first
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let mut db = JournalDb::connect(&w.writer_url, "forger", LEASE)
         .await
         .expect("the lease is free");
@@ -1111,8 +1190,9 @@ async fn a_replay_from_the_launch_checks_every_named_snapshot_against_the_state_
         )
         .expect("a chained record");
     db.append(&[named]).await.expect("append");
-    drop(db);
-    tokio::time::sleep(PAST_LEASE).await;
+    db.release()
+        .await
+        .expect("a clean stop gives the lease back");
     let db = JournalDb::connect(&w.writer_url, "auditor", LEASE)
         .await
         .expect("the lease is free");
@@ -1134,8 +1214,10 @@ async fn a_snapshot_record_must_follow_the_record_it_covers() {
     let (mut first, at) = snapshot_after_a_session(&w).await;
     accepted(&mut first, place(A, 9, Side::Buy, 10_000_000, 2)).await;
     let real = w.store.snapshot(at).await.expect("get").expect("there");
-    drop(first);
-    tokio::time::sleep(PAST_LEASE).await;
+    first
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     w.forge(vec![(
         None,
         Body::Snapshot {
@@ -1145,7 +1227,6 @@ async fn a_snapshot_record_must_follow_the_record_it_covers() {
         },
     )])
     .await;
-    tokio::time::sleep(PAST_LEASE).await;
     let db = JournalDb::connect(&w.writer_url, "b", LEASE)
         .await
         .expect("the lease is free");
@@ -1185,11 +1266,14 @@ async fn the_drill_reads_every_named_snapshot_and_reports_one_that_is_missing() 
         .expect("records")
         .body
         .clone();
-    drop(first);
-    drop(same);
-    tokio::time::sleep(PAST_LEASE).await;
+    first
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
+    same.release()
+        .await
+        .expect("a clean stop gives the lease back");
     w.forge(vec![(None, named)]).await;
-    tokio::time::sleep(PAST_LEASE).await;
     let db = JournalDb::connect(&w.writer_url, "drill", LEASE)
         .await
         .expect("the lease is free");
@@ -1240,8 +1324,10 @@ async fn clock_samples_and_skipped_seals_are_journaled_and_replay() {
         }
     );
     assert_eq!(first.head(), skipped);
-    drop(first);
-    tokio::time::sleep(PAST_LEASE).await;
+    first
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let second = w.start("b").await;
     assert_eq!(second.head(), skipped);
 }
@@ -1273,12 +1359,16 @@ async fn the_last_clearing_price_and_its_time_survive_a_restart() {
     assert_eq!(first.last_clear(), clear);
     let snapshot_at = UtcMicros::new(T0 + 60_000_300);
     first.snapshot(snapshot_at).await.expect("snapshot");
-    drop(first);
-    tokio::time::sleep(PAST_LEASE).await;
+    first
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let from_snapshot = w.start("b").await;
     assert_eq!(from_snapshot.last_clear(), clear);
-    drop(from_snapshot);
-    tokio::time::sleep(PAST_LEASE).await;
+    from_snapshot
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let db = JournalDb::connect(&w.writer_url, "c", LEASE)
         .await
         .expect("the lease is free");
@@ -1297,7 +1387,7 @@ async fn the_last_clearing_price_and_its_time_survive_a_restart() {
 #[tokio::test]
 async fn a_snapshot_record_of_an_older_format_is_kept_unchecked_and_passed_over() {
     for format in [1, 2] {
-        a_snapshot_record_of_encoding_is_passed_over(format).await;
+        Box::pin(a_snapshot_record_of_encoding_is_passed_over(format)).await;
     }
 }
 
@@ -1307,8 +1397,10 @@ async fn a_snapshot_record_of_encoding_is_passed_over(format: u32) {
     session(&mut first).await;
     let head = first.head();
     let before = first.engine().clone();
-    drop(first);
-    tokio::time::sleep(PAST_LEASE).await;
+    first
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     w.forge(vec![(
         None,
         Body::Snapshot {
@@ -1318,7 +1410,6 @@ async fn a_snapshot_record_of_encoding_is_passed_over(format: u32) {
         },
     )])
     .await;
-    tokio::time::sleep(PAST_LEASE).await;
     let second = w.start("b").await;
     assert_eq!(second.restored_from(), None);
     assert_eq!(second.engine(), &before);
@@ -1331,8 +1422,10 @@ async fn a_snapshot_record_of_encoding_is_passed_over(format: u32) {
         "{}",
         second.passed_over()[0].1
     );
-    drop(second);
-    tokio::time::sleep(PAST_LEASE).await;
+    second
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let db = JournalDb::connect(&w.writer_url, "c", LEASE)
         .await
         .expect("the lease is free");
@@ -1394,8 +1487,10 @@ async fn after_a_region_loss_recovery_no_seal_is_claimed_skipped_and_times_still
             .hash()
             .expect("a hash"),
     );
-    drop(first);
-    tokio::time::sleep(PAST_LEASE).await;
+    first
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let mut db = JournalDb::connect(&w.writer_url, "recovery", LEASE)
         .await
         .expect("the lease is free");
@@ -1409,8 +1504,9 @@ async fn after_a_region_loss_recovery_no_seal_is_claimed_skipped_and_times_still
     )
     .expect("a recovery record");
     db.append(&[record]).await.expect("append");
-    drop(db);
-    tokio::time::sleep(PAST_LEASE).await;
+    db.release()
+        .await
+        .expect("a clean stop gives the lease back");
     let mut second = w.start("b").await;
     assert_eq!(
         second.resume(),
@@ -1499,13 +1595,15 @@ async fn the_drill_check_does_not_decode_a_snapshot_of_an_older_format() {
     let mut first = w.start("a").await;
     session(&mut first).await;
     let head = first.head();
-    drop(first);
+    first
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let old = b"a format 1 object".to_vec();
     w.store
         .put_snapshot(head, &old, UtcMicros::new(T0))
         .await
         .expect("put");
-    tokio::time::sleep(PAST_LEASE).await;
     w.forge(vec![(
         None,
         Body::Snapshot {
@@ -1515,7 +1613,6 @@ async fn the_drill_check_does_not_decode_a_snapshot_of_an_older_format() {
         },
     )])
     .await;
-    tokio::time::sleep(PAST_LEASE).await;
     let second = w.start("b").await;
     assert_eq!(
         second.check_snapshots().await.expect("check"),
@@ -1965,8 +2062,10 @@ async fn a_launch_writes_its_book_listing_in_the_same_transaction() {
         records[1].body
     );
     assert_eq!(records[1].position.seq(), 2);
-    drop(writer);
-    tokio::time::sleep(PAST_LEASE).await;
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let again = w.start("b").await;
     assert_eq!(
         again.records().await.expect("the journal")[..2],
@@ -1979,10 +2078,11 @@ async fn a_launch_writes_its_book_listing_in_the_same_transaction() {
 async fn a_second_listing_is_refused_at_restart() {
     let w = world().await;
     let writer = w.start("a").await;
-    drop(writer);
-    tokio::time::sleep(PAST_LEASE).await;
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     w.forge(vec![(None, Body::BookListed)]).await;
-    tokio::time::sleep(PAST_LEASE).await;
     let db = JournalDb::connect(&w.writer_url, "b", LEASE)
         .await
         .expect("the lease is free");
@@ -2018,8 +2118,9 @@ async fn a_launch_with_no_listing_is_refused_at_restart() {
     db.append(&[launch, sample])
         .await
         .expect("the database takes a launch with no listing");
-    drop(db);
-    tokio::time::sleep(PAST_LEASE).await;
+    db.release()
+        .await
+        .expect("a clean stop gives the lease back");
     let db = JournalDb::connect(&w.writer_url, "b", LEASE)
         .await
         .expect("the lease is free");
@@ -2143,7 +2244,7 @@ async fn an_outcome_written_at_start_carries_the_start_s_clock_error() {
         .await
         .expect("seal, then the writer dies before the outcome");
     drop(crashed);
-    tokio::time::sleep(PAST_LEASE).await;
+    advance_lease_clock(&w.admin_url, LEASE).await;
     let db = JournalDb::connect(&w.writer_url, "b", LEASE)
         .await
         .expect("the lease is free");
@@ -2229,6 +2330,7 @@ impl World {
         db.append(&[record])
             .await
             .expect("the database takes any chained record");
+        db.release().await.expect("the forger gives the lease back");
         head
     }
 }
@@ -2267,12 +2369,13 @@ async fn a_twins_unchanged_snapshot_object_restores_at_the_head() {
         "the bytes are canonical CBOR"
     );
     let before = first.engine().clone();
-    drop(first);
-    tokio::time::sleep(PAST_LEASE).await;
+    first
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let head = w
         .forge_snapshot(&real, digest(&real), SNAPSHOT_FORMAT)
         .await;
-    tokio::time::sleep(PAST_LEASE).await;
     let second = w.start("b").await;
     assert_eq!(second.restored_from(), Some(head));
     assert!(
@@ -2289,14 +2392,15 @@ async fn a_snapshot_object_that_is_not_the_bytes_named_is_passed_over_and_the_ol
     let twin = world().await;
     let (first, at, real) = Box::pin(twin_script(&w, &twin)).await;
     let before = first.engine().clone();
-    drop(first);
-    tokio::time::sleep(PAST_LEASE).await;
+    first
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let mut other = cbor(&real);
     *field(item(field(&mut other, "assets"), 0), "scale") = int(4);
     let head = w
         .forge_snapshot(&cbor_bytes(&other), digest(&real), SNAPSHOT_FORMAT)
         .await;
-    tokio::time::sleep(PAST_LEASE).await;
     let second = w.start("b").await;
     assert_eq!(
         second.restored_from(),
@@ -2327,8 +2431,10 @@ async fn a_snapshot_after_an_outcome_keeps_the_last_frozen_reference_and_is_used
         ciborium::Value::Null
     );
     let before = first.engine().clone();
-    drop(first);
-    tokio::time::sleep(PAST_LEASE).await;
+    first
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let second = w.start("b").await;
     assert_eq!(second.restored_from(), Some(at));
     assert_eq!(second.engine(), &before);
@@ -2345,8 +2451,10 @@ async fn of_two_snapshots_that_pass_a_restart_uses_the_newer() {
         .expect("snapshot");
     assert_ne!(newer, at);
     let before = first.engine().clone();
-    drop(first);
-    tokio::time::sleep(PAST_LEASE).await;
+    first
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let second = w.start("b").await;
     assert_eq!(second.restored_from(), Some(newer));
     assert!(second.passed_over().is_empty());
@@ -2360,8 +2468,10 @@ async fn a_snapshot_record_whose_covers_is_not_the_record_before_is_refused_on_r
         let mut first = w.start("a").await;
         session(&mut first).await;
         let head = first.head();
-        drop(first);
-        tokio::time::sleep(PAST_LEASE).await;
+        first
+            .release()
+            .await
+            .expect("a clean stop gives the lease back");
         w.forge(vec![(
             None,
             Body::Snapshot {
@@ -2371,7 +2481,6 @@ async fn a_snapshot_record_whose_covers_is_not_the_record_before_is_refused_on_r
             },
         )])
         .await;
-        tokio::time::sleep(PAST_LEASE).await;
         let db = JournalDb::connect(&w.writer_url, "b", LEASE)
             .await
             .expect("the lease is free");
@@ -2424,9 +2533,13 @@ async fn a_restored_writer_seals_and_clears_as_one_that_never_restarted() {
     seal_and_clear_the_next_batch(&mut same).await;
     let straight = same.records().await.expect("records");
     let straight_engine = same.engine().clone();
-    drop(same);
-    drop(first);
-    tokio::time::sleep(PAST_LEASE).await;
+    same.release()
+        .await
+        .expect("a clean stop gives the lease back");
+    first
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let mut second = w.start("b").await;
     assert_eq!(second.restored_from(), Some(at));
     seal_and_clear_the_next_batch(&mut second).await;
@@ -2472,9 +2585,13 @@ async fn a_snapshot_taken_while_a_batch_is_sealed_restores_the_sealed_batch() {
         .expect("outcome");
     let straight = same.records().await.expect("records");
     let straight_engine = same.engine().clone();
-    drop(same);
-    drop(first);
-    tokio::time::sleep(PAST_LEASE).await;
+    same.release()
+        .await
+        .expect("a clean stop gives the lease back");
+    first
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let second = w.start("b").await;
     assert_eq!(second.restored_from(), Some(at));
     assert!(
@@ -2511,9 +2628,14 @@ async fn a_snapshot_before_any_seal_gives_the_same_first_scheduled_time_as_a_rep
         .snapshot(UtcMicros::new(T0 + 5_000_000))
         .await
         .expect("snapshot");
-    drop(first);
-    drop(straight);
-    tokio::time::sleep(PAST_LEASE).await;
+    first
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
+    straight
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let restored = w.start("b").await;
     let replayed = twin.start("b").await;
     assert_eq!(restored.restored_from(), Some(at));
@@ -2538,8 +2660,10 @@ async fn recovered_after_a_session(w: &World) -> Writer {
             .hash()
             .expect("a hash"),
     );
-    drop(first);
-    tokio::time::sleep(PAST_LEASE).await;
+    first
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let mut db = JournalDb::connect(&w.writer_url, "recovery", LEASE)
         .await
         .expect("the lease is free");
@@ -2553,8 +2677,9 @@ async fn recovered_after_a_session(w: &World) -> Writer {
     )
     .expect("a recovery record");
     db.append(&[record]).await.expect("append");
-    drop(db);
-    tokio::time::sleep(PAST_LEASE).await;
+    db.release()
+        .await
+        .expect("a clean stop gives the lease back");
     let mut second = w.start("b").await;
     assert_eq!(
         second.resume(),
@@ -2588,11 +2713,14 @@ async fn seal_commitment(writer: &mut Writer) -> fbx_journal::Commitment {
 async fn the_round_trip_after_a_recovery_keeps_its_time_the_schedule_and_the_batches() {
     let w = world().await;
     let twin = world().await;
-    let mut straight = recovered_after_a_session(&twin).await;
+    let mut straight = Box::pin(recovered_after_a_session(&twin)).await;
     let at_too = straight.snapshot(SNAP).await.expect("snapshot");
     let never_restarted = seal_commitment(&mut straight).await;
-    drop(straight);
-    let mut second = recovered_after_a_session(&w).await;
+    straight
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
+    let mut second = Box::pin(recovered_after_a_session(&w)).await;
     let at = second.snapshot(SNAP).await.expect("snapshot");
     assert_eq!(at, at_too);
     assert_ne!(
@@ -2603,8 +2731,10 @@ async fn the_round_trip_after_a_recovery_keeps_its_time_the_schedule_and_the_bat
     let before = second.engine().clone();
     let resume = second.resume();
     let last = second.last_scheduled();
-    drop(second);
-    tokio::time::sleep(PAST_LEASE).await;
+    second
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let mut third = w.start("c").await;
     assert_eq!(third.restored_from(), Some(at));
     assert_eq!(third.engine(), &before);
@@ -2669,8 +2799,10 @@ async fn the_round_trip_keeps_rejections_ties_and_the_fee_account() {
         before.remembered(A, 2).map(|a| a.reply.clone()),
         Some(Reply::Rejected(Reject::Collar))
     );
-    drop(first);
-    tokio::time::sleep(PAST_LEASE).await;
+    first
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let second = w.start("b").await;
     assert_eq!(second.restored_from(), Some(at));
     assert_eq!(second.engine(), &before);
@@ -2703,8 +2835,10 @@ async fn a_format_2_writer_upgrades_a_format_1_journal_once_and_alone() {
     accepted(&mut first, place(A, 1, Side::Buy, 10_000_000, 5)).await;
     let before = first.records().await.expect("records");
     let tail = before.last().expect("a tail").clone();
-    drop(first);
-    tokio::time::sleep(PAST_LEASE).await;
+    first
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let mut upgraded = w.start_format_2("b", G2).await;
     let after = upgraded.records().await.expect("records");
     assert_eq!(
@@ -2741,8 +2875,10 @@ async fn a_format_2_writer_upgrades_a_format_1_journal_once_and_alone() {
         "records after the upgrade are format 2, in its generation"
     );
     let funds = upgraded.engine().funds(A);
-    drop(upgraded);
-    tokio::time::sleep(PAST_LEASE).await;
+    upgraded
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let again = w.start_format_2("c", G3).await;
     let replayed = again.records().await.expect("records");
     assert_eq!(replayed.len(), later.len(), "no second upgrade");
@@ -2759,8 +2895,10 @@ async fn after_the_upgrade_the_writer_writes_format_2_balances_and_replays_them(
     let mut first = w.start("a").await;
     handle(&mut first, Request::OpenAccount(A)).await;
     handle(&mut first, Request::Faucet(A, 0)).await;
-    drop(first);
-    tokio::time::sleep(PAST_LEASE).await;
+    first
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let mut upgraded = w.start_format_2("b", G2).await;
     let before = upgraded.records().await.expect("records").len();
     accepted(&mut upgraded, place(A, 1, Side::Buy, 10_000_000, 2)).await;
@@ -2785,8 +2923,10 @@ async fn after_the_upgrade_the_writer_writes_format_2_balances_and_replays_them(
         )],
         "a format-2 balance, with held and a signed available"
     );
-    drop(upgraded);
-    tokio::time::sleep(PAST_LEASE).await;
+    upgraded
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let again = w.start_format_2("c", G3).await;
     assert_eq!(again.engine().funds(A), funds, "the balances replay");
 }
@@ -2816,16 +2956,20 @@ async fn a_format_2_writer_on_an_empty_journal_launches_at_format_2() {
         !alone(&transactions(&w).await, 1),
         "the launch and its listing commit together, so the check can tell"
     );
-    drop(writer);
-    tokio::time::sleep(PAST_LEASE).await;
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let again = w.start_format_2("b", G2).await;
     assert_eq!(
         again.records().await.expect("records"),
         records,
         "a format-2 journal replays and is not upgraded"
     );
-    drop(again);
-    tokio::time::sleep(PAST_LEASE).await;
+    again
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let db = JournalDb::connect(&w.writer_url, "c", LEASE)
         .await
         .expect("the lease is free");
@@ -2868,8 +3012,10 @@ async fn a_format_2_writer_restored_from_a_snapshot_upgrades_after_it() {
     let (writer, at) = snapshot_after_a_session(&w).await;
     let before = writer.records().await.expect("records");
     let tail = before.last().expect("a tail").clone();
-    drop(writer);
-    tokio::time::sleep(PAST_LEASE).await;
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let upgraded = w.start_format_2("b", G2).await;
     assert_eq!(
         upgraded.restored_from(),
@@ -2890,8 +3036,10 @@ async fn a_format_2_writer_restored_from_a_snapshot_upgrades_after_it() {
         alone(&transactions(&w).await, upgrade.position.seq()),
         "the upgrade commits in a transaction of its own"
     );
-    drop(upgraded);
-    tokio::time::sleep(PAST_LEASE).await;
+    upgraded
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let again = w.start_format_2("c", G3).await;
     assert_eq!(
         again.restored_from(),
@@ -2924,7 +3072,7 @@ async fn an_upgrade_between_a_seal_and_its_outcome_replays_and_the_outcome_names
         .await
         .expect("seal, then the writer dies before the outcome");
     drop(crashed);
-    tokio::time::sleep(PAST_LEASE).await;
+    advance_lease_clock(&w.admin_url, LEASE).await;
     let upgraded = w.start_format_2("b", G2).await;
     let records = upgraded.records().await.expect("records");
     let at = records
@@ -2952,8 +3100,10 @@ async fn an_upgrade_between_a_seal_and_its_outcome_replays_and_the_outcome_names
     );
     assert_eq!(records[at + 1].position.generation(), G2);
     assert_eq!(upgraded.engine().funds(A).btc_available, 10_050_000);
-    drop(upgraded);
-    tokio::time::sleep(PAST_LEASE).await;
+    upgraded
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let db = JournalDb::connect(&w.writer_url, "c", LEASE)
         .await
         .expect("the lease is free");
@@ -3129,7 +3279,16 @@ impl World {
         holder: &str,
         custody: Custody,
     ) -> Result<Writer, WriterError> {
-        let db = JournalDb::connect(&self.writer_url, holder, LEASE)
+        self.start_format_2_leased(holder, custody, LEASE).await
+    }
+
+    async fn start_format_2_leased(
+        &self,
+        holder: &str,
+        custody: Custody,
+        lease: Duration,
+    ) -> Result<Writer, WriterError> {
+        let db = JournalDb::connect(&self.writer_url, holder, lease)
             .await
             .expect("the lease is free");
         Writer::start_format_2_stamped(
@@ -3236,8 +3395,10 @@ async fn under_format_2_the_faucet_draws_on_the_house_and_an_empty_house_answers
     );
     let funds = writer.engine().funds(A);
     let count = writer.records().await.expect("records").len();
-    drop(writer);
-    tokio::time::sleep(PAST_LEASE).await;
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let again = w
         .start_format_2_with("b", signed_custody(vec![]))
         .await
@@ -3326,8 +3487,10 @@ async fn a_house_adjustment_needs_both_operators_on_a_new_nonce_and_a_sign_its_r
         Some((Some(house(Asset::Btc)), house_balance(Asset::Btc, 0)))
     );
     let count = records.len();
-    drop(writer);
-    tokio::time::sleep(PAST_LEASE).await;
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let again = w
         .start_format_2_with("b", signed_custody(regtest()))
         .await
@@ -3342,8 +3505,10 @@ async fn after_the_upgrade_the_house_starts_empty_and_format_1_money_is_the_base
     handle(&mut first, Request::OpenAccount(A)).await;
     handle(&mut first, Request::Faucet(A, 0)).await;
     accepted(&mut first, place(A, 1, Side::Buy, 10_000_000, 2)).await;
-    drop(first);
-    tokio::time::sleep(PAST_LEASE).await;
+    first
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let mut upgraded = w
         .start_format_2_with("b", signed_custody(regtest()))
         .await
@@ -3371,8 +3536,10 @@ async fn after_the_upgrade_the_house_starts_empty_and_format_1_money_is_the_base
     );
     accepted(&mut upgraded, place(B, 1, Side::Sell, 10_000_000, 1)).await;
     let funds = (upgraded.engine().funds(A), upgraded.engine().funds(B));
-    drop(upgraded);
-    tokio::time::sleep(PAST_LEASE).await;
+    upgraded
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let again = w
         .start_format_2_with("c", signed_custody(regtest()))
         .await
@@ -3387,15 +3554,17 @@ async fn the_upgrade_is_refused_while_an_account_holds_a_ledger_id() {
     let ledger = ledger_id(Ledger::House, Asset::Btc);
     handle(&mut first, Request::OpenAccount(ledger)).await;
     let before = first.records().await.expect("records").len();
-    drop(first);
-    tokio::time::sleep(PAST_LEASE).await;
+    first
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     assert!(
         w.start_format_2_with("b", signed_custody(regtest()))
             .await
             .is_err(),
         "no upgrade while a format-1 account holds a ledger id"
     );
-    tokio::time::sleep(PAST_LEASE).await;
+    advance_lease_clock(&w.admin_url, LEASE).await;
     let again = w.start("c").await;
     assert_eq!(
         again.records().await.expect("records").len(),
@@ -3497,8 +3666,10 @@ async fn bound_writer(w: &World) -> Writer {
 async fn restarted(w: &World, writer: Writer) -> Writer {
     let count = writer.records().await.expect("records").len();
     let funds = writer.engine().funds(A);
-    drop(writer);
-    tokio::time::sleep(PAST_LEASE).await;
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let again = w
         .start_format_2_with("b", signed_custody(deposit_rails()))
         .await
@@ -4779,8 +4950,10 @@ async fn a_recovery_after_a_limits_change_keeps_the_changed_limits() {
             .hash()
             .expect("a hash"),
     );
-    drop(writer);
-    tokio::time::sleep(PAST_LEASE).await;
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let mut db = JournalDb::connect(&w.writer_url, "recovery", LEASE)
         .await
         .expect("the lease is free");
@@ -4793,8 +4966,9 @@ async fn a_recovery_after_a_limits_change_keeps_the_changed_limits() {
     )
     .expect("a recovery record");
     db.append(&[record]).await.expect("append");
-    drop(db);
-    tokio::time::sleep(PAST_LEASE).await;
+    db.release()
+        .await
+        .expect("a clean stop gives the lease back");
     let mut writer = w
         .start_format_2_with("c", signed_custody(deposit_rails()))
         .await
@@ -5175,10 +5349,11 @@ async fn a_forged_withdrawal_request_or_cancel_is_refused_on_replay_at_its_own_r
             }
         }
         let head = writer.head();
-        drop(writer);
-        tokio::time::sleep(PAST_LEASE).await;
+        writer
+            .release()
+            .await
+            .expect("a clean stop gives the lease back");
         w.forge_in(RecordFormat::Two, forged).await;
-        tokio::time::sleep(PAST_LEASE).await;
         let refused = w
             .start_format_2_with("b", signed_custody(deposit_rails()))
             .await
@@ -5495,10 +5670,11 @@ async fn a_forged_credit_past_the_net_cap_or_an_over_limit_that_fits_is_refused_
             ]
         };
         let head = writer.head();
-        drop(writer);
-        tokio::time::sleep(PAST_LEASE).await;
+        writer
+            .release()
+            .await
+            .expect("a clean stop gives the lease back");
         w.forge_in(RecordFormat::Two, forged).await;
-        tokio::time::sleep(PAST_LEASE).await;
         let refused = w
             .start_format_2_with("b", signed_custody(deposit_rails()))
             .await
@@ -5533,8 +5709,10 @@ async fn a_recovery_after_credits_keeps_the_net_deposits() {
             .hash()
             .expect("a hash"),
     );
-    drop(writer);
-    tokio::time::sleep(PAST_LEASE).await;
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let mut db = JournalDb::connect(&w.writer_url, "recovery", LEASE)
         .await
         .expect("the lease is free");
@@ -5547,8 +5725,9 @@ async fn a_recovery_after_credits_keeps_the_net_deposits() {
     )
     .expect("a recovery record");
     db.append(&[record]).await.expect("append");
-    drop(db);
-    tokio::time::sleep(PAST_LEASE).await;
+    db.release()
+        .await
+        .expect("a clean stop gives the lease back");
     let mut writer = w
         .start_format_2_with("c", signed_custody(deposit_rails()))
         .await
@@ -5870,11 +6049,12 @@ async fn a_forged_attempt_record_is_refused_on_replay_at_its_own_record() {
             }
         };
         let head = writer.head();
-        drop(writer);
-        tokio::time::sleep(PAST_LEASE).await;
+        writer
+            .release()
+            .await
+            .expect("a clean stop gives the lease back");
         w.forge_in(RecordFormat::Two, vec![(Some(A), Body::Custody(forged))])
             .await;
-        tokio::time::sleep(PAST_LEASE).await;
         let refused = w
             .start_format_2_with("b", signed_custody(deposit_rails()))
             .await
@@ -6487,10 +6667,11 @@ async fn a_forged_completion_or_paid_twice_record_is_refused_on_replay_at_its_ow
             }
         };
         let head = writer.head();
-        drop(writer);
-        tokio::time::sleep(PAST_LEASE).await;
+        writer
+            .release()
+            .await
+            .expect("a clean stop gives the lease back");
         w.forge_in(RecordFormat::Two, forged).await;
-        tokio::time::sleep(PAST_LEASE).await;
         let refused = w
             .start_format_2_with("b", signed_custody(deposit_rails()))
             .await
@@ -7021,10 +7202,11 @@ async fn a_forged_failure_record_is_refused_on_replay_at_its_own_record() {
             }),
         )];
         let head = writer.head();
-        drop(writer);
-        tokio::time::sleep(PAST_LEASE).await;
+        writer
+            .release()
+            .await
+            .expect("a clean stop gives the lease back");
         w.forge_in(RecordFormat::Two, forged).await;
-        tokio::time::sleep(PAST_LEASE).await;
         let refused = w
             .start_format_2_with("b", signed_custody(deposit_rails()))
             .await
@@ -7391,8 +7573,10 @@ async fn the_batch_open_at_an_upgrade_stays_version_1_until_its_seal() {
         )
         .await
         .expect("a format-1 seal");
-    drop(first);
-    tokio::time::sleep(PAST_LEASE).await;
+    first
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let mut upgraded = w
         .start_format_2_with("b", signed_custody(regtest()))
         .await
@@ -7433,8 +7617,10 @@ async fn the_batch_open_at_an_upgrade_stays_version_1_until_its_seal() {
     next_batch(&mut upgraded, 2).await;
     assert_eq!(last_of(&upgraded, "seal").await["body"]["rule_version"], 2);
     let count = upgraded.records().await.expect("records").len();
-    drop(upgraded);
-    tokio::time::sleep(PAST_LEASE).await;
+    upgraded
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let again = w
         .start_format_2_with("c", signed_custody(regtest()))
         .await
@@ -7815,8 +8001,10 @@ async fn a_recovery_keeps_the_market_limits_in_force_and_next() {
             .hash()
             .expect("a hash"),
     );
-    drop(writer);
-    tokio::time::sleep(PAST_LEASE).await;
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let mut db = JournalDb::connect(&w.writer_url, "recovery", LEASE)
         .await
         .expect("the lease is free");
@@ -7829,8 +8017,9 @@ async fn a_recovery_keeps_the_market_limits_in_force_and_next() {
     )
     .expect("a recovery record");
     db.append(&[record]).await.expect("append");
-    drop(db);
-    tokio::time::sleep(PAST_LEASE).await;
+    db.release()
+        .await
+        .expect("a clean stop gives the lease back");
     let mut writer = w
         .start_format_2_with("c", signed_custody(deposit_rails()))
         .await
@@ -7889,10 +8078,11 @@ async fn replay_takes_a_whole_accepted_sell_within_max_lots_and_refuses_one_past
     for (lots, taken) in [(10_000, true), (10_001, false)] {
         let w = world().await;
         let writer = market_writer(&w).await;
-        drop(writer);
-        tokio::time::sleep(PAST_LEASE).await;
+        writer
+            .release()
+            .await
+            .expect("a clean stop gives the lease back");
         w.forge_in(RecordFormat::Two, sell_of(lots)).await;
-        tokio::time::sleep(PAST_LEASE).await;
         let started = w
             .start_format_2_with("b", signed_custody(deposit_rails()))
             .await;
@@ -7929,10 +8119,11 @@ async fn replay_refuses_order_records_the_market_limits_contradict() {
         let w = world().await;
         let writer = market_writer(&w).await;
         let head = writer.head();
-        drop(writer);
-        tokio::time::sleep(PAST_LEASE).await;
+        writer
+            .release()
+            .await
+            .expect("a clean stop gives the lease back");
         w.forge_in(RecordFormat::Two, vec![(Some(A), body)]).await;
-        tokio::time::sleep(PAST_LEASE).await;
         let refused = w
             .start_format_2_with("b", signed_custody(deposit_rails()))
             .await
@@ -7947,21 +8138,24 @@ async fn replay_refuses_order_records_the_market_limits_contradict() {
         let w = world().await;
         let mut first = w.start("a").await;
         handle(&mut first, Request::OpenAccount(A)).await;
-        drop(first);
-        tokio::time::sleep(PAST_LEASE).await;
+        first
+            .release()
+            .await
+            .expect("a clean stop gives the lease back");
         let upgraded = w
             .start_format_2_with("b", signed_custody(regtest()))
             .await
             .expect("the upgrade");
         let head = upgraded.head();
-        drop(upgraded);
-        tokio::time::sleep(PAST_LEASE).await;
+        upgraded
+            .release()
+            .await
+            .expect("a clean stop gives the lease back");
         w.forge_in(
             RecordFormat::Two,
             vec![(Some(A), order(Some(reason), 20_000_000_000, 1))],
         )
         .await;
-        tokio::time::sleep(PAST_LEASE).await;
         let refused = w
             .start_format_2_with("c", signed_custody(regtest()))
             .await
@@ -7980,10 +8174,8 @@ async fn starts_after_a_forged_seal(
     rule_version: u32,
     holder: &str,
 ) -> bool {
-    tokio::time::sleep(PAST_LEASE).await;
     w.forge_seal_as("BTC-USDT", format, rule_version, T0 + 3_600_000_000)
         .await;
-    tokio::time::sleep(PAST_LEASE).await;
     match format {
         RecordFormat::One => {
             let db = JournalDb::connect(&w.writer_url, holder, LEASE)
@@ -8010,7 +8202,11 @@ async fn starts_after_a_forged_seal(
 async fn replay_refuses_a_seal_naming_another_version_than_its_batchs() {
     for (version, taken) in [(1, true), (2, false)] {
         let w = world().await;
-        drop(w.start("a").await);
+        w.start("a")
+            .await
+            .release()
+            .await
+            .expect("a clean stop gives the lease back");
         assert_eq!(
             starts_after_a_forged_seal(&w, RecordFormat::One, version, "b").await,
             taken,
@@ -8019,13 +8215,17 @@ async fn replay_refuses_a_seal_naming_another_version_than_its_batchs() {
     }
     for (version, taken) in [(1, true), (2, false)] {
         let w = world().await;
-        drop(w.start("a").await);
-        tokio::time::sleep(PAST_LEASE).await;
-        drop(
-            w.start_format_2_with("b", signed_custody(regtest()))
-                .await
-                .expect("the upgrade"),
-        );
+        w.start("a")
+            .await
+            .release()
+            .await
+            .expect("a clean stop gives the lease back");
+        w.start_format_2_with("b", signed_custody(regtest()))
+            .await
+            .expect("the upgrade")
+            .release()
+            .await
+            .expect("a clean stop gives the lease back");
         assert_eq!(
             starts_after_a_forged_seal(&w, RecordFormat::Two, version, "c").await,
             taken,
@@ -8034,14 +8234,20 @@ async fn replay_refuses_a_seal_naming_another_version_than_its_batchs() {
     }
     for (version, taken) in [(2, true), (1, false)] {
         let w = world().await;
-        drop(w.start("a").await);
-        tokio::time::sleep(PAST_LEASE).await;
+        w.start("a")
+            .await
+            .release()
+            .await
+            .expect("a clean stop gives the lease back");
         let mut upgraded = w
             .start_format_2_with("b", signed_custody(regtest()))
             .await
             .expect("the upgrade");
         next_batch(&mut upgraded, 1).await;
-        drop(upgraded);
+        upgraded
+            .release()
+            .await
+            .expect("a clean stop gives the lease back");
         assert_eq!(
             starts_after_a_forged_seal(&w, RecordFormat::Two, version, "c").await,
             taken,
@@ -8050,11 +8256,12 @@ async fn replay_refuses_a_seal_naming_another_version_than_its_batchs() {
     }
     for (version, taken) in [(2, true), (1, false)] {
         let w = world().await;
-        drop(
-            w.start_format_2_with("a", signed_custody(regtest()))
-                .await
-                .expect("a format-2 launch"),
-        );
+        w.start_format_2_with("a", signed_custody(regtest()))
+            .await
+            .expect("a format-2 launch")
+            .release()
+            .await
+            .expect("a clean stop gives the lease back");
         assert_eq!(
             starts_after_a_forged_seal(&w, RecordFormat::Two, version, "b").await,
             taken,
@@ -8198,8 +8405,10 @@ async fn replay_refuses_a_custody_cursor_that_goes_back_or_repeats_a_height() {
         cursor(&mut writer, BTC_RAIL, block(10))
             .await
             .expect("height 10");
-        drop(writer);
-        tokio::time::sleep(PAST_LEASE).await;
+        writer
+            .release()
+            .await
+            .expect("a clean stop gives the lease back");
         w.forge_in(
             RecordFormat::Two,
             vec![(
@@ -8212,7 +8421,6 @@ async fn replay_refuses_a_custody_cursor_that_goes_back_or_repeats_a_height() {
             )],
         )
         .await;
-        tokio::time::sleep(PAST_LEASE).await;
         assert_eq!(
             w.start_format_2_with("b", signed_custody(deposit_rails()))
                 .await
@@ -8565,8 +8773,10 @@ async fn reconciled_journal(w: &World) -> (Position, Position, i128) {
         .await
         .expect("a reconciliation");
     let owed = cut.owed;
-    drop(writer);
-    tokio::time::sleep(PAST_LEASE).await;
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     (cut.at, at, owed)
 }
 
@@ -8695,7 +8905,6 @@ async fn replay_refuses_a_reconciliation_whose_equation_owed_cut_or_entries_brea
         let (cut, at, owed) = Box::pin(reconciled_journal(&w)).await;
         w.forge_in(RecordFormat::Two, vec![(None, forge(cut, at, owed))])
             .await;
-        tokio::time::sleep(PAST_LEASE).await;
         let started = w
             .start_format_2_with("b", signed_custody(deposit_rails()))
             .await;
@@ -8761,8 +8970,10 @@ async fn a_cut_at_the_launch_is_reconciled_and_replays() {
     reconcile(&mut writer, Asset::Btc, cut.at, reading(0, vec![]))
         .await
         .expect("a reconciliation at the launch");
-    drop(writer);
-    tokio::time::sleep(PAST_LEASE).await;
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     w.start_format_2_with("b", signed_custody(deposit_rails()))
         .await
         .expect("replay takes a cut at the launch's last record");
@@ -8858,8 +9069,10 @@ async fn replay_refuses_a_format_2_snapshot_record_of_an_older_encoding_or_other
             .await
             .expect("an encoding-4 snapshot");
         let covers = head(&writer).await;
-        drop(writer);
-        tokio::time::sleep(PAST_LEASE).await;
+        writer
+            .release()
+            .await
+            .expect("a clean stop gives the lease back");
         w.forge_in(
             RecordFormat::Two,
             vec![(
@@ -8872,7 +9085,6 @@ async fn replay_refuses_a_format_2_snapshot_record_of_an_older_encoding_or_other
             )],
         )
         .await;
-        tokio::time::sleep(PAST_LEASE).await;
         assert!(
             w.start_format_2_with("b", signed_custody(deposit_rails()))
                 .await
@@ -8920,8 +9132,10 @@ async fn fees_charged(w: &World) -> (Writer, Opening) {
 async fn an_upgrade_states_its_parents_baseline_and_fees_and_a_restart_replays_it() {
     let w = world().await;
     let (first, opening) = fees_charged(&w).await;
-    drop(first);
-    tokio::time::sleep(PAST_LEASE).await;
+    first
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let upgraded = w
         .start_format_2_with("b", signed_custody(regtest()))
         .await
@@ -8937,8 +9151,10 @@ async fn an_upgrade_states_its_parents_baseline_and_fees_and_a_restart_replays_i
         })
         .expect("the upgrade record");
     assert_eq!(stated, opening, "B and F of the parent");
-    drop(upgraded);
-    tokio::time::sleep(PAST_LEASE).await;
+    upgraded
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     w.start_format_2_with("c", signed_custody(regtest()))
         .await
         .expect("replay takes the upgrade it would write");
@@ -8953,8 +9169,10 @@ async fn replay_refuses_an_upgrade_whose_baseline_or_fees_is_not_its_parents() {
     ] {
         let w = world().await;
         let (first, mut opening) = fees_charged(&w).await;
-        drop(first);
-        tokio::time::sleep(PAST_LEASE).await;
+        first
+            .release()
+            .await
+            .expect("a clean stop gives the lease back");
         opening.baseline.usdt += change.0;
         opening.fees.usdt += change.1;
         let mut db = JournalDb::connect(&w.writer_url, "forger", LEASE)
@@ -8973,8 +9191,9 @@ async fn replay_refuses_an_upgrade_whose_baseline_or_fees_is_not_its_parents() {
             )
             .expect("an upgrade");
         db.append(&[record]).await.expect("appended");
-        drop(db);
-        tokio::time::sleep(PAST_LEASE).await;
+        db.release()
+            .await
+            .expect("a clean stop gives the lease back");
         let started = w.start_format_2_with("b", signed_custody(regtest())).await;
         assert_eq!(started.is_ok(), change == (0, 0), "an upgrade {what}");
     }
@@ -9004,8 +9223,10 @@ async fn fee_writer(w: &World) -> Writer {
         handle(&mut first, Request::OpenAccount(account)).await;
         handle(&mut first, Request::Faucet(account, 0)).await;
     }
-    drop(first);
-    tokio::time::sleep(PAST_LEASE).await;
+    first
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let mut writer = w
         .start_format_2_with("b", signed_custody(regtest()))
         .await
@@ -9117,8 +9338,10 @@ async fn an_outcome_charging_fees_writes_the_fee_ledgers_balance_last_in_its_blo
 
 async fn restarted_2(w: &World, writer: Writer) {
     let count = writer.records().await.expect("records").len();
-    drop(writer);
-    tokio::time::sleep(PAST_LEASE).await;
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let again = w
         .start_format_2_with("c", signed_custody(regtest()))
         .await
@@ -9211,7 +9434,10 @@ async fn replay_takes_the_fee_ledgers_balance_only_once_at_the_fee_account_befor
         );
     }
     let fees = i128::try_from(writer.engine().fee_account()).expect("fits");
-    drop(writer);
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let first = written
         .iter()
         .position(|(_, b)| matches!(b, Body::Balance { .. } | Body::CustodyBalance(_)))
@@ -9240,10 +9466,11 @@ async fn replay_takes_the_fee_ledgers_balance_only_once_at_the_fee_account_befor
     ] {
         let w = world().await;
         let writer = sealed_with_queued(&w).await;
-        drop(writer);
-        tokio::time::sleep(PAST_LEASE).await;
+        writer
+            .release()
+            .await
+            .expect("a clean stop gives the lease back");
         w.forge_in(RecordFormat::Two, forged).await;
-        tokio::time::sleep(PAST_LEASE).await;
         let started = w.start_format_2_with("c", signed_custody(regtest())).await;
         match started {
             Ok(_) => assert_eq!(what, "as written", "replay took a fee balance {what}"),
@@ -9281,8 +9508,10 @@ async fn a_recovery_before_or_after_the_first_fee_charge_keeps_the_fee_ledger_at
                 .hash()
                 .expect("a hash"),
         );
-        drop(writer);
-        tokio::time::sleep(PAST_LEASE).await;
+        writer
+            .release()
+            .await
+            .expect("a clean stop gives the lease back");
         let mut db = JournalDb::connect(&w.writer_url, "recovery", LEASE)
             .await
             .expect("the lease is free");
@@ -9295,8 +9524,9 @@ async fn a_recovery_before_or_after_the_first_fee_charge_keeps_the_fee_ledger_at
         )
         .expect("a recovery record");
         db.append(&[record]).await.expect("append");
-        drop(db);
-        tokio::time::sleep(PAST_LEASE).await;
+        db.release()
+            .await
+            .expect("a clean stop gives the lease back");
         let mut writer = w
             .start_format_2_with("c", signed_custody(regtest()))
             .await
@@ -9331,8 +9561,10 @@ async fn an_ff_account_opened_under_format_1_answers_account_exists_after_the_up
     let w = world().await;
     let mut first = w.start("a").await;
     handle(&mut first, Request::OpenAccount(FF)).await;
-    drop(first);
-    tokio::time::sleep(PAST_LEASE).await;
+    first
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let mut writer = w
         .start_format_2_with("b", signed_custody(regtest()))
         .await
@@ -9577,8 +9809,10 @@ async fn a_writer_restored_from_encoding_4_answers_as_a_writer_replayed_from_the
     let w = world().await;
     let (writer, h) = Box::pin(custody_history(&w)).await;
     let count = writer.records().await.expect("records").len();
-    drop(writer);
-    tokio::time::sleep(PAST_LEASE).await;
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let mut restored = w
         .start_format_2_with("b", signed_custody(deposit_rails()))
         .await
@@ -9599,8 +9833,10 @@ async fn a_writer_restored_from_encoding_4_answers_as_a_writer_replayed_from_the
         count,
         "answers write nothing"
     );
-    drop(restored);
-    tokio::time::sleep(PAST_LEASE).await;
+    restored
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let db = JournalDb::connect(&w.writer_url, "c", LEASE)
         .await
         .expect("the lease is free");
@@ -9704,8 +9940,9 @@ async fn a_writer_restored_from_a_mainnet_snapshot_answers_as_one_replayed_from_
         .await
         .expect("the lease is free");
     db.append(&records).await.expect("the mainnet journal");
-    drop(db);
-    tokio::time::sleep(PAST_LEASE).await;
+    db.release()
+        .await
+        .expect("a clean stop gives the lease back");
     let db = JournalDb::connect(&w.writer_url, "replay", LEASE)
         .await
         .expect("the lease is free");
@@ -9724,8 +9961,10 @@ async fn a_writer_restored_from_a_mainnet_snapshot_answers_as_one_replayed_from_
         .snapshot(now)
         .await
         .expect("a mainnet encoding-4 snapshot");
-    drop(replayed);
-    tokio::time::sleep(PAST_LEASE).await;
+    replayed
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let restored = w
         .start_format_2_with("b", signed_custody(deposit_rails()))
         .await
@@ -9766,8 +10005,9 @@ async fn mainnet_writer(w: &World, lines: usize) -> Writer {
     db.append(&records[..lines])
         .await
         .expect("the mainnet journal");
-    drop(db);
-    tokio::time::sleep(PAST_LEASE).await;
+    db.release()
+        .await
+        .expect("a clean stop gives the lease back");
     let db = JournalDb::connect(&w.writer_url, "mainnet", LEASE)
         .await
         .expect("the lease is free");
@@ -9926,10 +10166,10 @@ async fn a_restore_refuses_a_mainnet_object_the_journal_does_not_give() {
     db.append(&records[..48])
         .await
         .expect("the mainnet journal to the cut");
-    drop(db);
-    tokio::time::sleep(PAST_LEASE).await;
+    db.release()
+        .await
+        .expect("a clean stop gives the lease back");
     let covers = w.forge_snapshot_4(&bytes).await;
-    tokio::time::sleep(PAST_LEASE).await;
     let restored = w
         .start_format_2_with("b", signed_custody(deposit_rails()))
         .await
@@ -9944,7 +10184,10 @@ async fn a_restore_refuses_a_mainnet_object_the_journal_does_not_give() {
         "{:?}",
         restored.passed_over()
     );
-    drop(restored);
+    restored
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
 
     let w = world().await;
     let mut db = JournalDb::connect(&w.writer_url, "fixture", LEASE)
@@ -9953,12 +10196,12 @@ async fn a_restore_refuses_a_mainnet_object_the_journal_does_not_give() {
     db.append(&records[..48])
         .await
         .expect("the mainnet journal to the cut");
-    drop(db);
-    tokio::time::sleep(PAST_LEASE).await;
+    db.release()
+        .await
+        .expect("a clean stop gives the lease back");
     let mut object = cbor(&bytes);
     other_launch_hash(&mut object);
     w.forge_snapshot_4(&cbor_bytes(&object)).await;
-    tokio::time::sleep(PAST_LEASE).await;
     let Err(e) = w
         .start_format_2_with("b", signed_custody(deposit_rails()))
         .await
@@ -10077,8 +10320,9 @@ async fn replay_refuses_a_pilot_flag_on_a_rail_the_journal_lacks() {
             )
             .expect("a forged flag record");
         db.append(&[forged]).await.expect("the forged record");
-        drop(db);
-        tokio::time::sleep(PAST_LEASE).await;
+        db.release()
+            .await
+            .expect("a clean stop gives the lease back");
         let db = JournalDb::connect(&w.writer_url, "replay", LEASE)
             .await
             .expect("the lease is free");
@@ -10190,8 +10434,10 @@ async fn an_over_ceiling_arrival_after_a_lowered_ceiling_is_a_plain_quarantine()
     assert_eq!(at, last.position);
     assert_plain_quarantine(last);
     let count = written.len();
-    drop(writer);
-    tokio::time::sleep(PAST_LEASE).await;
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let db = JournalDb::connect(&w.writer_url, "replay", LEASE)
         .await
         .expect("the lease is free");
@@ -10243,6 +10489,7 @@ impl World {
         db.append(&[record])
             .await
             .expect("the database takes any chained record");
+        db.release().await.expect("the forger gives the lease back");
         head
     }
 }
@@ -10549,7 +10796,9 @@ async fn a_restore_passes_over_an_encoding_4_object_the_journal_does_not_give_an
             h_twin.covers, h.covers,
             "{name}: the twin covers the same head"
         );
-        drop(same);
+        same.release()
+            .await
+            .expect("a clean stop gives the lease back");
         let real = twin
             .store
             .snapshot(h.covers)
@@ -10558,10 +10807,11 @@ async fn a_restore_passes_over_an_encoding_4_object_the_journal_does_not_give_an
             .expect("the twin's object");
         let mut object = cbor(&real);
         plant(&mut object);
-        drop(writer);
-        tokio::time::sleep(PAST_LEASE).await;
+        writer
+            .release()
+            .await
+            .expect("a clean stop gives the lease back");
         let covers = w.forge_snapshot_4(&cbor_bytes(&object)).await;
-        tokio::time::sleep(PAST_LEASE).await;
         let started = w
             .start_format_2_with("b", signed_custody(deposit_rails()))
             .await;
@@ -10687,7 +10937,9 @@ async fn a_replay_from_the_launch_refuses_a_named_encoding_4_object_whose_flow_n
             h_twin.covers, h.covers,
             "{name}: the twin covers the same head"
         );
-        drop(same);
+        same.release()
+            .await
+            .expect("a clean stop gives the lease back");
         let real = twin
             .store
             .snapshot(h.covers)
@@ -10698,10 +10950,11 @@ async fn a_replay_from_the_launch_refuses_a_named_encoding_4_object_whose_flow_n
         plant(&mut object);
         let planted = cbor_bytes(&object);
         assert_eq!(planted == real, name == "nothing", "{name}: planted");
-        drop(writer);
-        tokio::time::sleep(PAST_LEASE).await;
+        writer
+            .release()
+            .await
+            .expect("a clean stop gives the lease back");
         assert_eq!(w.forge_snapshot_4(&planted).await, h.covers, "{name}");
-        tokio::time::sleep(PAST_LEASE).await;
         let db = JournalDb::connect(&w.writer_url, "auditor", LEASE)
             .await
             .expect("the lease is free");
@@ -10735,8 +10988,10 @@ async fn snapshot_and_restore(w: &World, mut writer: Writer, holder: &str) -> Wr
         .snapshot(UtcMicros::new(NOW))
         .await
         .expect("an encoding-4 snapshot");
-    drop(writer);
-    tokio::time::sleep(PAST_LEASE).await;
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let restored = w
         .start_format_2_with(holder, signed_custody(deposit_rails()))
         .await
@@ -10812,8 +11067,10 @@ async fn fee_source_history(w: &World, source: FeeSource) -> (Writer, Custody) {
         }
         FeeSource::Upgrade => {
             let (first, _) = fees_charged(w).await;
-            drop(first);
-            tokio::time::sleep(PAST_LEASE).await;
+            first
+                .release()
+                .await
+                .expect("a clean stop gives the lease back");
             let writer = w
                 .start_format_2_with("b", signed_custody(regtest()))
                 .await
@@ -10841,8 +11098,10 @@ async fn fee_source_history(w: &World, source: FeeSource) -> (Writer, Custody) {
                     .hash()
                     .expect("a hash"),
             );
-            drop(writer);
-            tokio::time::sleep(PAST_LEASE).await;
+            writer
+                .release()
+                .await
+                .expect("a clean stop gives the lease back");
             let mut db = JournalDb::connect(&w.writer_url, "recovery", LEASE)
                 .await
                 .expect("the lease is free");
@@ -10855,8 +11114,9 @@ async fn fee_source_history(w: &World, source: FeeSource) -> (Writer, Custody) {
             )
             .expect("a recovery record");
             db.append(&[record]).await.expect("append");
-            drop(db);
-            tokio::time::sleep(PAST_LEASE).await;
+            db.release()
+                .await
+                .expect("a clean stop gives the lease back");
             let writer = w
                 .start_format_2_with("c", signed_custody(regtest()))
                 .await
@@ -10940,7 +11200,9 @@ async fn a_restore_checks_baseline_and_fees_on_their_own_even_when_the_equation_
                 .await
                 .expect("the twin's snapshot");
             assert_eq!(covers, head, "{source:?}: the twin covers the same head");
-            drop(same);
+            same.release()
+                .await
+                .expect("a clean stop gives the lease back");
             let real = twin
                 .store
                 .snapshot(covers)
@@ -10949,10 +11211,11 @@ async fn a_restore_checks_baseline_and_fees_on_their_own_even_when_the_equation_
                 .expect("the twin's object");
             let mut object = cbor(&real);
             plant(&mut object);
-            drop(writer);
-            tokio::time::sleep(PAST_LEASE).await;
+            writer
+                .release()
+                .await
+                .expect("a clean stop gives the lease back");
             let forged = w.forge_snapshot_4(&cbor_bytes(&object)).await;
-            tokio::time::sleep(PAST_LEASE).await;
             let started = w.start_format_2_with("d", custody).await;
             if reason.is_empty() {
                 let restored = started.unwrap_or_else(|e| panic!("{source:?} {name}: taken: {e}"));
@@ -10980,8 +11243,10 @@ async fn a_writer_restored_from_encoding_4_holds_no_cut_and_reconciles_a_fresh_o
         .snapshot(UtcMicros::new(NOW))
         .await
         .expect("an encoding-4 snapshot");
-    drop(writer);
-    tokio::time::sleep(PAST_LEASE).await;
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let mut writer = w
         .start_format_2_with("b", signed_custody(deposit_rails()))
         .await
@@ -11044,8 +11309,10 @@ async fn a_restore_books_a_limits_change_so_a_credit_out_under_a_raised_cap_is_t
         .snapshot(UtcMicros::new(NOW))
         .await
         .expect("an encoding-4 snapshot");
-    drop(writer);
-    tokio::time::sleep(PAST_LEASE).await;
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let restored = w
         .start_format_2_with("b", custody())
         .await
@@ -11199,8 +11466,10 @@ async fn confirmed_then_settled(w: &World) -> Writer {
 async fn a_journal_with_confirmations_restarts_and_the_next_segment_is_confirmed_after_it() {
     let w = world().await;
     let writer = Box::pin(confirmed_then_settled(&w)).await;
-    drop(writer);
-    tokio::time::sleep(PAST_LEASE).await;
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let mut again = w
         .start_format_2_with("c", signed_custody(regtest()))
         .await
@@ -11216,8 +11485,10 @@ async fn a_journal_with_confirmations_restarts_and_the_next_segment_is_confirmed
         found[1].0.first() > found[0].1.seq(),
         "after the first confirmed segment"
     );
-    drop(again);
-    tokio::time::sleep(PAST_LEASE).await;
+    again
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     w.start_format_2_with("d", signed_custody(regtest()))
         .await
         .expect("two confirmations replay");
@@ -11253,8 +11524,10 @@ async fn journal_before(w: &World, before: Before) -> Writer {
                     .hash()
                     .expect("a hash"),
             );
-            drop(writer);
-            tokio::time::sleep(PAST_LEASE).await;
+            writer
+                .release()
+                .await
+                .expect("a clean stop gives the lease back");
             let mut db = JournalDb::connect(&w.writer_url, "recovery", LEASE)
                 .await
                 .expect("the lease is free");
@@ -11267,8 +11540,9 @@ async fn journal_before(w: &World, before: Before) -> Writer {
             )
             .expect("a recovery record");
             db.append(&[record]).await.expect("append");
-            drop(db);
-            tokio::time::sleep(PAST_LEASE).await;
+            db.release()
+                .await
+                .expect("a clean stop gives the lease back");
             let mut writer = w
                 .start_format_2_with("b2", signed_custody(regtest()))
                 .await
@@ -11423,8 +11697,10 @@ async fn replay_refuses_a_segment_confirmed_that_breaks_section_4() {
         let writer = Box::pin(journal_before(&w, before)).await;
         let records = writer.records().await.expect("records");
         let (segment, last) = forge(&records);
-        drop(writer);
-        tokio::time::sleep(PAST_LEASE).await;
+        writer
+            .release()
+            .await
+            .expect("a clean stop gives the lease back");
         w.forge_in(
             RecordFormat::Two,
             vec![(
@@ -11437,7 +11713,6 @@ async fn replay_refuses_a_segment_confirmed_that_breaks_section_4() {
             )],
         )
         .await;
-        tokio::time::sleep(PAST_LEASE).await;
         let started = w.start_format_2_with("c", signed_custody(regtest())).await;
         if reason.is_empty() {
             started.unwrap_or_else(|e| panic!("{name}: taken: {e}"));
@@ -11487,8 +11762,10 @@ async fn an_archived_outcome_segment_left_unconfirmed_is_confirmed_at_start_befo
     assert!(writer.archive().await.is_err(), "put, unconfirmed");
     let (key, last) = newest_segment_row(&w).await;
     assert!(confirmations(&writer.records().await.expect("records")).is_empty());
-    drop(writer);
-    tokio::time::sleep(PAST_LEASE).await;
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let started = w
         .start_format_2_with("c", signed_custody(regtest()))
         .await
@@ -11522,8 +11799,10 @@ async fn a_start_confirms_a_waiting_segment_before_it_commits_a_restored_batchs_
         )
         .await
         .expect("a seal left without its outcome");
-    drop(writer);
-    tokio::time::sleep(PAST_LEASE).await;
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let started = w
         .start_format_2_with("c", signed_custody(regtest()))
         .await
@@ -11544,8 +11823,10 @@ async fn a_start_refuses_a_confirmation_whose_last_is_not_its_segments_row() {
     writer.set_stamp(|| None);
     assert!(writer.archive().await.is_err(), "put, unconfirmed");
     let (key, last) = newest_segment_row(&w).await;
-    drop(writer);
-    tokio::time::sleep(PAST_LEASE).await;
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     w.forge_in(
         RecordFormat::Two,
         vec![(
@@ -11558,7 +11839,6 @@ async fn a_start_refuses_a_confirmation_whose_last_is_not_its_segments_row() {
         )],
     )
     .await;
-    tokio::time::sleep(PAST_LEASE).await;
     let refused = w
         .start_format_2_with("c", signed_custody(regtest()))
         .await
@@ -11650,8 +11930,10 @@ async fn a_confirmation_written_after_a_recovery_for_an_earlier_segment_is_marke
             .hash()
             .expect("a hash"),
     );
-    drop(writer);
-    tokio::time::sleep(PAST_LEASE).await;
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let mut db = JournalDb::connect(&w.writer_url, "recovery", LEASE)
         .await
         .expect("the lease is free");
@@ -11664,8 +11946,9 @@ async fn a_confirmation_written_after_a_recovery_for_an_earlier_segment_is_marke
     )
     .expect("a recovery record");
     db.append(&[record]).await.expect("append");
-    drop(db);
-    tokio::time::sleep(PAST_LEASE).await;
+    db.release()
+        .await
+        .expect("a clean stop gives the lease back");
     let mut writer = w
         .start_format_2_with("c", signed_custody(regtest()))
         .await
@@ -11683,8 +11966,10 @@ async fn a_confirmation_written_after_a_recovery_for_an_earlier_segment_is_marke
         "the parent's outcome, confirmed after the recovery"
     );
     assert!(!published[1].earlier, "the new generation's own");
-    drop(writer);
-    tokio::time::sleep(PAST_LEASE).await;
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let again = w
         .start_format_2_with("d", signed_custody(regtest()))
         .await
@@ -11731,11 +12016,15 @@ async fn a_snapshot_between_a_confirmed_and_an_unconfirmed_outcome_restores_as_r
     let records = writer.records().await.expect("records");
     let (_, c1_last, _, _) = confirmations(&records)[0];
     let o2 = newest_outcome(&records);
-    drop(writer);
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let (same, _) = Box::pin(confirmed_unconfirmed_snapshot(&twin)).await;
     let head = same.head();
-    drop(same);
-    tokio::time::sleep(PAST_LEASE).await;
+    same.release()
+        .await
+        .expect("a clean stop gives the lease back");
     let mut restored = w
         .start_format_2_with("c", signed_custody(regtest()))
         .await
@@ -11774,9 +12063,14 @@ async fn a_snapshot_between_a_confirmed_and_an_unconfirmed_outcome_restores_as_r
         "the confirmation naming O2's segment is taken"
     );
     assert!(found[1].0.first() <= o2.seq() && o2.seq() <= found[1].1.seq());
-    drop(restored);
-    drop(replayed);
-    tokio::time::sleep(PAST_LEASE).await;
+    restored
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
+    replayed
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     twin.forge_in(
         RecordFormat::Two,
         vec![(
@@ -11789,7 +12083,6 @@ async fn a_snapshot_between_a_confirmed_and_an_unconfirmed_outcome_restores_as_r
         )],
     )
     .await;
-    tokio::time::sleep(PAST_LEASE).await;
     let refused = twin
         .start_format_2_with("d", signed_custody(regtest()))
         .await
@@ -11871,7 +12164,7 @@ async fn a_confirmation_that_fails_after_its_put_stops_the_writer_and_the_next_s
     let mut writer = settled_writer(&w, 300_000).await;
     writer.set_stamp(|| None);
     assert!(writer.archive().await.is_err(), "put, unconfirmed");
-    tokio::time::sleep(PAST_LEASE).await;
+    advance_lease_clock(&w.admin_url, LEASE).await;
     let taker = JournalDb::connect(&w.writer_url, "taker", LEASE)
         .await
         .expect("the lease ran out, so another writer takes it");
@@ -11886,7 +12179,7 @@ async fn a_confirmation_that_fails_after_its_put_stops_the_writer_and_the_next_s
         "a failed confirmation stops the writer"
     );
     drop(writer);
-    tokio::time::sleep(PAST_LEASE).await;
+    advance_lease_clock(&w.admin_url, LEASE).await;
     let mut started = w
         .start_format_2_with("c", signed_custody(regtest()))
         .await
@@ -11907,8 +12200,10 @@ async fn a_confirmation_committed_by_a_writer_that_lost_the_answer_is_not_writte
     writer.set_stamp(|| None);
     assert!(writer.archive().await.is_err(), "put, unconfirmed");
     let (key, last) = newest_segment_row(&w).await;
-    drop(writer);
-    tokio::time::sleep(PAST_LEASE).await;
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     w.forge_in(
         RecordFormat::Two,
         vec![(
@@ -11921,7 +12216,6 @@ async fn a_confirmation_committed_by_a_writer_that_lost_the_answer_is_not_writte
         )],
     )
     .await;
-    tokio::time::sleep(PAST_LEASE).await;
     let mut started = w
         .start_format_2_with("c", signed_custody(regtest()))
         .await
@@ -11937,31 +12231,14 @@ async fn a_confirmation_that_cannot_commit_within_two_seconds_of_its_stamp_gives
     let mut writer = settled_writer(&w, 300_000).await;
     writer.set_stamp(|| None);
     assert!(writer.archive().await.is_err(), "put, unconfirmed");
-    let admin_url = w.admin_url.clone();
-    let (locked_tx, locked_rx) = std::sync::mpsc::channel::<()>();
-    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
-    let mut release_rx = Some(release_rx);
+    let mut admin = connect(&w.admin_url).await;
+    let held = admin.transaction().await.expect("begin");
+    held.batch_execute("LOCK TABLE public.journal IN EXCLUSIVE MODE")
+        .await
+        .expect("journal inserts wait, reads and the lease renewal do not");
     let stamped = std::sync::Arc::new(std::sync::Mutex::new(None::<std::time::Instant>));
     let stamped_in = std::sync::Arc::clone(&stamped);
-    let handle = tokio::runtime::Handle::current();
     writer.set_stamp(move || {
-        if let Some(release) = release_rx.take() {
-            let url = admin_url.clone();
-            let locked = locked_tx.clone();
-            handle.spawn(async move {
-                let (mut client, connection) =
-                    tokio_postgres::connect(&url, NoTls).await.expect("admin");
-                tokio::spawn(connection);
-                let txn = client.transaction().await.expect("begin");
-                txn.execute("SELECT 1 FROM public.lease WHERE id = 1 FOR UPDATE", &[])
-                    .await
-                    .expect("the lease row locked");
-                locked.send(()).expect("signal");
-                let _ = release.await;
-                txn.rollback().await.expect("released");
-            });
-            locked_rx.recv().expect("the lock is held");
-        }
         *stamped_in.lock().expect("stamp") = Some(std::time::Instant::now());
         std::thread::sleep(Duration::from_millis(300));
         Some((UtcMicros::new(T0 + 300_000_000), 300_000))
@@ -11972,18 +12249,30 @@ async fn a_confirmation_that_cannot_commit_within_two_seconds_of_its_stamp_gives
         .expect("stamp")
         .expect("a reading was taken")
         .elapsed();
-    release_tx.send(()).expect("release the lock");
+    held.rollback().await.expect("the journal lock released");
     assert!(
         failed.is_err(),
-        "the append could not take the lease row in time"
+        "the append could not insert into the journal in time"
     );
     assert!(
         since < Duration::from_millis(2_100),
         "it gave up within 2 s of its stamp, not 2 s after its start: {since:?}"
     );
-    assert!(writer.is_stopped(), "an unknown result stops the writer");
+    let earliest = CONFIRMED_WITHIN
+        .checked_sub(COMMIT_MARGIN)
+        .and_then(|left| {
+            COMMIT_MARGIN
+                .checked_div(2)
+                .and_then(|half| left.checked_sub(half))
+        })
+        .expect("a lower limit");
+    assert!(since >= earliest, "it did not give up early: {since:?}");
+    assert!(
+        writer.is_stopped(),
+        "an unknown result stops the writer: {failed:?}"
+    );
     drop(writer);
-    tokio::time::sleep(PAST_LEASE).await;
+    advance_lease_clock(&w.admin_url, LEASE).await;
     let mut started = w
         .start_format_2_with("c", signed_custody(regtest()))
         .await
@@ -12002,8 +12291,10 @@ async fn the_restore_drill_with_a_clock_confirms_a_waiting_segment() {
     let mut writer = settled_writer(&w, 300_000).await;
     writer.set_stamp(|| None);
     assert!(writer.archive().await.is_err(), "put, unconfirmed");
-    drop(writer);
-    tokio::time::sleep(PAST_LEASE).await;
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let db = JournalDb::connect(&w.writer_url, "drill", LEASE)
         .await
         .expect("the lease is free");
@@ -12029,8 +12320,10 @@ async fn a_plain_start_with_a_clock_confirms_a_waiting_segment() {
     let mut writer = settled_writer(&w, 300_000).await;
     writer.set_stamp(|| None);
     assert!(writer.archive().await.is_err(), "put, unconfirmed");
-    drop(writer);
-    tokio::time::sleep(PAST_LEASE).await;
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let db = JournalDb::connect(&w.writer_url, "server", LEASE)
         .await
         .expect("the lease is free");
@@ -12146,6 +12439,7 @@ impl World {
             )
             .expect("a chained record");
         db.append(&[record]).await.expect("append");
+        db.release().await.expect("the forger gives the lease back");
         head
     }
 }
@@ -12180,8 +12474,10 @@ async fn upgraded_after_s3(w: &World) -> (Writer, Position) {
         .snapshot(UtcMicros::new(T_S3))
         .await
         .expect("an encoding-3 snapshot");
-    drop(first);
-    tokio::time::sleep(PAST_LEASE).await;
+    first
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let writer = w
         .start_format_2_with("b", signed_custody(deposit_rails()))
         .await
@@ -12471,10 +12767,11 @@ async fn every_kind_history(w: &World, s4: S4) -> (Writer, Every) {
             .await
             .expect("an encoding-4 snapshot"),
         S4::NamedOnly(bytes) => {
-            drop(writer);
-            tokio::time::sleep(PAST_LEASE).await;
+            writer
+                .release()
+                .await
+                .expect("a clean stop gives the lease back");
             let s4 = w.name_snapshot_4(&bytes, T_S4).await;
-            tokio::time::sleep(PAST_LEASE).await;
             writer = w
                 .start_format_2_with("n", signed_custody(deposit_rails()))
                 .await
@@ -12482,8 +12779,10 @@ async fn every_kind_history(w: &World, s4: S4) -> (Writer, Every) {
             s4
         }
     };
-    drop(writer);
-    tokio::time::sleep(PAST_LEASE).await;
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let mut writer = w
         .start_format_2_with("c", signed_custody(deposit_rails()))
         .await
@@ -12870,8 +13169,10 @@ async fn started_three_ways(w1: &World, w2: &World, w3: &World) -> (Vec<Writer>,
         "the second world has no S4 object"
     );
     drop((first, second, third));
-    tokio::time::sleep(PAST_LEASE).await;
-    let db = JournalDb::connect(&w1.writer_url, "launch", LEASE)
+    for world in [w1, w2, w3] {
+        advance_lease_clock(&world.admin_url, LEASE).await;
+    }
+    let db = JournalDb::connect(&w1.writer_url, "launch", MAX_LEASE)
         .await
         .expect("the lease is free");
     let writers = vec![
@@ -12885,10 +13186,10 @@ async fn started_three_ways(w1: &World, w2: &World, w3: &World) -> (Vec<Writer>,
         )
         .await
         .expect("a replay from the launch, checking S3 and S4"),
-        w2.start_format_2_with("d", signed_custody(deposit_rails()))
+        w2.start_format_2_leased("d", signed_custody(deposit_rails()), MAX_LEASE)
             .await
             .expect("a restore from S3"),
-        w3.start_format_2_with("d", signed_custody(deposit_rails()))
+        w3.start_format_2_leased("d", signed_custody(deposit_rails()), MAX_LEASE)
             .await
             .expect("a restore from S4"),
     ];
@@ -13002,8 +13303,10 @@ async fn an_encoding_4_snapshot_after_frozen_price_range_and_value_rejections_is
         .await
         .expect("an encoding-4 snapshot of answers holding the three rejections");
     let before = writer.engine().clone();
-    drop(writer);
-    tokio::time::sleep(PAST_LEASE).await;
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let mut restored = w
         .start_format_2_with("b", signed_custody(deposit_rails()))
         .await
@@ -13070,8 +13373,10 @@ async fn a_recovery_after_the_upgrade_keeps_format_2_and_the_whole_custody_state
             .hash()
             .expect("a hash"),
     );
-    drop(writer);
-    tokio::time::sleep(PAST_LEASE).await;
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let recovered_at = UtcMicros::new(T_END + 60_000_000);
     let (_, recovery) = Chain::recover(G3, parent, RecordFormat::Two, Vec::new(), recovered_at)
         .expect("a format-2 recovery record");
@@ -13083,8 +13388,9 @@ async fn a_recovery_after_the_upgrade_keeps_format_2_and_the_whole_custody_state
         .await
         .expect("the lease is free");
     db.append(&[recovery]).await.expect("the recovery");
-    drop(db);
-    tokio::time::sleep(PAST_LEASE).await;
+    db.release()
+        .await
+        .expect("a clean stop gives the lease back");
     let mut recovered = w
         .start_format_2_with("r", signed_custody(deposit_rails()))
         .await
@@ -13131,8 +13437,10 @@ async fn a_recovery_after_the_upgrade_keeps_format_2_and_the_whole_custody_state
     )
     .await
     .expect("a credit after the recovery");
-    drop(recovered);
-    tokio::time::sleep(PAST_LEASE).await;
+    recovered
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let db = JournalDb::connect(&w.writer_url, "drill", LEASE)
         .await
         .expect("the lease is free");
@@ -13193,8 +13501,10 @@ async fn key_creation_retries_survive_replay_and_conflicts_are_refused() {
         .change_key_scopes(A, [1; 16], vec!["read".into(), "trade".into()], vec![], now)
         .await
         .expect("changed");
-    drop(writer);
-    tokio::time::sleep(PAST_LEASE).await;
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let mut writer = w
         .start_format_2_with("b", signed_custody(deposit_rails()))
         .await
@@ -13243,8 +13553,10 @@ async fn a_used_creation_operation_with_another_key_id_is_refused_and_writes_not
         .await
         .expect("created");
     assert_creation_binding(&mut writer, first, now).await;
-    drop(writer);
-    tokio::time::sleep(PAST_LEASE).await;
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let mut writer = w
         .start_format_2_with("b", signed_custody(deposit_rails()))
         .await
@@ -13310,8 +13622,10 @@ async fn the_writer_lists_each_key_as_the_journal_holds_it() {
         },
     ];
     assert_eq!(writer.keys(), expected);
-    drop(writer);
-    tokio::time::sleep(PAST_LEASE).await;
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let writer = w
         .start_format_2_with("b", signed_custody(deposit_rails()))
         .await
@@ -13388,14 +13702,15 @@ async fn illegal_key_records_are_refused_on_replay() {
         if revoke {
             writer.revoke_key(A, [1; 16], now).await.expect("revoked");
         }
-        drop(writer);
-        tokio::time::sleep(PAST_LEASE).await;
+        writer
+            .release()
+            .await
+            .expect("a clean stop gives the lease back");
         w.forge_in(
             RecordFormat::Two,
             vec![(Some(account), Body::Custody(event))],
         )
         .await;
-        tokio::time::sleep(PAST_LEASE).await;
         let error = w
             .start_format_2_with("b", signed_custody(deposit_rails()))
             .await
@@ -13588,14 +13903,15 @@ async fn a_request_on_a_paused_asset_is_refused_by_the_call_and_taken_once_the_s
     );
     assert_eq!(head(&writer).await, at, "the refusal writes nothing");
     assert_eq!(writer.held(A, Asset::Btc), 20_000, "and holds nothing");
-    drop(writer);
-    tokio::time::sleep(PAST_LEASE).await;
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     w.forge_in(
         RecordFormat::Two,
         vec![requested(10_000, 2), btc_balance(70_000, 30_000)],
     )
     .await;
-    tokio::time::sleep(PAST_LEASE).await;
     let mut writer = w
         .start_format_2_with("b", signed_custody(deposit_rails()))
         .await
@@ -14138,8 +14454,10 @@ async fn recovered_writer(w: &World, writer: Writer) -> Writer {
     let records = writer.records().await.expect("records");
     let last = records.last().expect("a record").hash().expect("a hash");
     let parent = Checkpoint::new(writer.head(), last);
-    drop(writer);
-    tokio::time::sleep(PAST_LEASE).await;
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let recovered_at = UtcMicros::new(NOW + 60_000_000);
     let (_, recovery) = Chain::recover(G3, parent, RecordFormat::Two, Vec::new(), recovered_at)
         .expect("a format-2 recovery record");
@@ -14147,8 +14465,9 @@ async fn recovered_writer(w: &World, writer: Writer) -> Writer {
         .await
         .expect("the lease is free");
     db.append(&[recovery]).await.expect("the recovery");
-    drop(db);
-    tokio::time::sleep(PAST_LEASE).await;
+    db.release()
+        .await
+        .expect("a clean stop gives the lease back");
     let recovered = w
         .start_format_2_with("r", signed_custody(deposit_rails()))
         .await
@@ -14269,7 +14588,7 @@ async fn a_removed_unassigned_transfer_stays_out_of_the_later_owners_list() {
     assert!(writer.deposits(A).is_empty());
     let writer = Box::pin(snapshot_and_restore(&w, writer, "b")).await;
     assert!(writer.deposits(A).is_empty());
-    let writer = recovered_writer(&w, writer).await;
+    let writer = Box::pin(recovered_writer(&w, writer)).await;
     assert!(writer.deposits(A).is_empty());
 }
 
@@ -14332,7 +14651,7 @@ async fn repeated_terms_keep_the_first_position_after_restore_and_recovery() {
     let mut writer = Box::pin(snapshot_and_restore(&w, writer, "b")).await;
     for recovery in [false, true] {
         if recovery {
-            writer = recovered_writer(&w, writer).await;
+            writer = Box::pin(recovered_writer(&w, writer)).await;
         }
         let at = head(&writer).await;
         assert_eq!(
@@ -14431,8 +14750,10 @@ async fn pilot_inventory_writes_and_survives_restart_by_replay() {
     let before = UtcMicros::new(deadline.get().checked_sub(1).expect("before"));
     assert!(!writer.owner_wallet_active(rail, address, before));
     assert!(writer.owner_wallet_active(rail, address, deadline));
-    drop(writer);
-    tokio::time::sleep(PAST_LEASE).await;
+    writer
+        .release()
+        .await
+        .expect("a clean stop gives the lease back");
     let db = JournalDb::connect(&w.writer_url, "replay", LEASE)
         .await
         .expect("lease");
