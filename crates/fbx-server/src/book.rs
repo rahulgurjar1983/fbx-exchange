@@ -438,8 +438,9 @@ impl Book {
         self.ledgers = Some(next);
         if let Some((id, attempt, occurrence)) = resolution {
             let settles = self
-                .custody()?
-                .resolution_settles(id, attempt, occurrence)?;
+                .custody()
+                .and_then(|l| l.resolution_settles(id, attempt, occurrence))
+                .map_err(WriterError::after_change)?;
             if settles.amount != 0
                 && let Some(before) = before
             {
@@ -488,7 +489,8 @@ impl Book {
 
     fn require_pilot_state(&self) -> Result<(), WriterError> {
         if self.ledgers.as_ref().is_some_and(Ledgers::is_mainnet) {
-            return Err(WriterError::refused(
+            return Err(WriterError::refused_as(
+                Reason::Mainnet,
                 "mainnet custody state is not implemented",
             ));
         }
@@ -652,7 +654,9 @@ impl Book {
             .ledgers
             .as_mut()
             .ok_or_else(|| WriterError::unexpected("no custody state"))?;
-        ledgers.dispose(rail, identity, new, block, position)?;
+        ledgers
+            .dispose(rail, identity, new, block, position)
+            .map_err(WriterError::after_change)?;
         match kind {
             Kind::Suspense(_, asset) => {
                 tx.push(
@@ -1284,7 +1288,8 @@ impl Book {
         let before = self.funds([account]);
         let settles = self
             .ledgers_mut()?
-            .completed(id, occurrence, landing, position)?;
+            .completed(id, occurrence, landing, position)
+            .map_err(WriterError::after_change)?;
         self.balances(&before, tx, false)?;
         self.house_block(tx, settles)?;
         Ok(position)
@@ -1321,7 +1326,8 @@ impl Book {
         let before = self.funds([account]);
         let settles = self
             .ledgers_mut()?
-            .paid(id, occurrence, landing, position)?;
+            .paid(id, occurrence, landing, position)
+            .map_err(WriterError::after_change)?;
         let taken = match settles.asset {
             Asset::Btc => self.engine.take_btc(account, amount),
             _ => self.engine.take_usdt(account, amount),
@@ -1366,16 +1372,25 @@ impl Book {
         let before = self.funds([account]);
         let settles = self
             .ledgers_mut()?
-            .reopened(id, attempt, occurrence, position)?;
+            .reopened(id, attempt, occurrence, position)
+            .map_err(WriterError::after_change)?;
         if settles.amount != 0 {
             self.balances(&before, tx, false)?;
         }
         self.house_block(tx, settles)?;
         if let Some((paid, paid_occurrence)) = other {
-            let landing = self.custody()?.paid_final(id, paid, paid_occurrence)?;
-            self.write_reversal(tx, id, account, paid, paid_occurrence)?;
-            let next = self.custody()?.occurrence(id, paid)?;
-            self.write_completion(tx, id, account, next, landing)?;
+            let landing = self
+                .custody()
+                .and_then(|l| l.paid_final(id, paid, paid_occurrence))
+                .map_err(WriterError::after_change)?;
+            self.write_reversal(tx, id, account, paid, paid_occurrence)
+                .map_err(WriterError::after_change)?;
+            let next = self
+                .custody()
+                .and_then(|l| l.occurrence(id, paid))
+                .map_err(WriterError::after_change)?;
+            self.write_completion(tx, id, account, next, landing)
+                .map_err(WriterError::after_change)?;
         }
         Ok(position)
     }
@@ -1417,7 +1432,8 @@ impl Book {
         let before = self.funds([account]);
         let settles = self
             .ledgers_mut()?
-            .unpaid(id, attempt, occurrence, position)?;
+            .unpaid(id, attempt, occurrence, position)
+            .map_err(WriterError::after_change)?;
         match settles.asset {
             Asset::Btc => self.engine.credit_btc(account, settles.amount),
             _ => self.engine.credit_usdt(account, settles.amount),
@@ -1455,9 +1471,10 @@ impl Book {
             )
             .map_err(WriterError::refused)?;
         let before = self.funds([account]);
-        let (settles, hold) =
-            self.ledgers_mut()?
-                .failed(id, occurrence, proof, network_fee, position)?;
+        let (settles, hold) = self
+            .ledgers_mut()?
+            .failed(id, occurrence, proof, network_fee, position)
+            .map_err(WriterError::after_change)?;
         match settles.asset {
             Asset::Btc => self.engine.credit_btc(account, hold),
             _ => self.engine.credit_usdt(account, hold),
@@ -1490,7 +1507,10 @@ impl Book {
             )
             .map_err(WriterError::refused)?;
         let before = self.funds([account]);
-        let (settles, hold) = self.ledgers_mut()?.unfailed(id, occurrence, position)?;
+        let (settles, hold) = self
+            .ledgers_mut()?
+            .unfailed(id, occurrence, position)
+            .map_err(WriterError::after_change)?;
         let taken = match settles.asset {
             Asset::Btc => self.engine.take_btc(account, hold),
             _ => self.engine.take_usdt(account, hold),

@@ -14323,6 +14323,94 @@ async fn pilot_server_at(p: Parts, writer: Writer, now: UtcMicros) -> (Server, A
     (s, clock)
 }
 
+const PILOT_A001: AccountId = AccountId::new(0xa001);
+const PILOT_A003: AccountId = AccountId::new(0xa003);
+const PILOT_OWNER_WALLET: &str = "0x2dab38adbaa3000ba2e16914e86cb6b30445cb6b";
+
+async fn next_request_served(s: &Server, clock: &Arc<ManualClock>, key: &Key) {
+    let (status, balance) = ticking(clock, s.call(key, "GET", "/v1/balance", Value::Null)).await;
+    assert_eq!(status, 200, "the next request is served: {balance}");
+}
+
+#[tokio::test]
+async fn a_mainnet_cancel_is_answered_mainnet_unavailable_and_the_next_request_is_served() {
+    let p = parts().await;
+    let (writer, _) = pilot_writer(&p, pilot_records().len()).await;
+    let (s, clock) = pilot_server(p, writer).await;
+    let key = s.key(PILOT_A001, Scope::Trade, &[]).await;
+    let head = journal_head(&s).await;
+    let (status, answer) =
+        ticking(&clock, s.call(&key, "DELETE", "/v1/orders/56", Value::Null)).await;
+    assert_eq!(
+        (status, answer["code"].as_str()),
+        (409, Some("mainnet_unavailable")),
+        "{answer}"
+    );
+    assert_head(&s, head, "a refused cancel writes nothing").await;
+    next_request_served(&s, &clock, &key).await;
+}
+
+#[tokio::test]
+async fn a_mainnet_withdrawal_by_an_account_not_enrolled_is_answered_not_enrolled() {
+    let p = parts().await;
+    let (writer, _) = pilot_writer(&p, pilot_records().len()).await;
+    let (s, clock) = pilot_server(p, writer).await;
+    let key = s.withdraw_key(PILOT_A003, &["127.0.0.1/32"]).await;
+    let head = journal_head(&s).await;
+    let body = json!({
+        "client_id": 1,
+        "asset": "USDT",
+        "network": "ethereum",
+        "to": PILOT_OWNER_WALLET,
+        "amount": "1",
+    });
+    let (status, answer) = ticking(&clock, s.call(&key, "POST", "/v1/withdrawals", body)).await;
+    assert_eq!(
+        (status, answer["code"].as_str()),
+        (409, Some("not_enrolled")),
+        "{answer}"
+    );
+    assert_head(&s, head, "a refused withdrawal writes nothing").await;
+    next_request_served(&s, &clock, &key).await;
+}
+
+#[tokio::test]
+async fn a_mainnet_order_while_a_rail_is_closing_is_answered_rail_closing() {
+    let p = parts().await;
+    let (writer, _) = pilot_writer(&p, pilot_records().len()).await;
+    let now = UtcMicros::new(PILOT_NOW);
+    let clock = Arc::new(ManualClock::new(now, HEALTHY));
+    let feed = Arc::new(FixedFeed::new(Some(quote_at(10_200_000, now))));
+    let s = Box::pin(serve_writer_with_feed(
+        p,
+        Arc::clone(&clock),
+        config(),
+        writer,
+        BackupSource::None,
+        ServiceConfig {
+            seal_interval: Duration::from_hours(1),
+            custody_lease: fbx_budget::CUSTODY_LEASE,
+        },
+        feed,
+    ))
+    .await;
+    ticking(&clock, tokio::time::sleep(fbx_budget::TICK * 2)).await;
+    let key = s.key(PILOT_A001, Scope::Trade, &[]).await;
+    let head = journal_head(&s).await;
+    let (status, answer) = ticking(
+        &clock,
+        s.call(&key, "POST", "/v1/orders", order(2, "buy", 10_100_000, 1)),
+    )
+    .await;
+    assert_eq!(
+        (status, answer["code"].as_str()),
+        (409, Some("rail_closing")),
+        "{answer}"
+    );
+    assert_head(&s, head, "a refused order writes nothing").await;
+    next_request_served(&s, &clock, &key).await;
+}
+
 async fn pilot_snapshot_restore(p: &Parts, mut writer: Writer, now: UtcMicros) -> Writer {
     archive_all(&mut writer).await;
     let covers = writer

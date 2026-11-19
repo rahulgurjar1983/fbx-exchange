@@ -15,12 +15,12 @@ use fbx_api::{
     ServiceConfig,
 };
 use fbx_core::engine::{Place, Reply, TimeInForce};
-use fbx_core::{AccountId, Lots, Price, Side};
+use fbx_core::{AccountId, Lots, OrderId, Price, Side};
 use fbx_io::{JournalDb, SegmentStore, install};
 use fbx_journal::{
-    Body, Chain, Checkpoint, Generation, MAX_JSON_INT, RecordFormat, SkipReason, UtcMicros,
+    Body, Chain, Checkpoint, Generation, MAX_JSON_INT, Record, RecordFormat, SkipReason, UtcMicros,
 };
-use fbx_server::{Request, Writer};
+use fbx_server::{Reason, Request, Writer};
 use fbx_test_db::Dropped;
 use rand::RngExt;
 use tokio_postgres::{Client, NoTls};
@@ -2565,4 +2565,84 @@ async fn custody_price_is_the_highest_candidate_that_counts() {
     );
     r.feed.set(Some(quote(10_300_000, at)));
     assert_eq!(r.service.custody_price(), None, "both stale is no price");
+}
+
+const PILOT_NOW: u64 = 1_795_300_000_000_000;
+const PAST_LEASE: Duration = Duration::from_millis(5500);
+
+/// A service over the mainnet journal fixture, replayed from its launch at `PILOT_NOW`, as
+/// `pilot_writer` in `tests/http.rs` builds one.
+async fn pilot_run(w: &World) -> Run {
+    let doc: serde_json::Value = serde_json::from_str(include_str!(
+        "../../fbx-journal/tests/record_lines_mainnet.json"
+    ))
+    .expect("the mainnet fixture");
+    let records: Vec<Record> = doc["journals"][0]["lines"]
+        .as_array()
+        .expect("lines")
+        .iter()
+        .map(|line| Record::parse_line(line["line"].as_str().expect("line")).expect("a record"))
+        .collect();
+    let mut db = JournalDb::connect(&w.writer_url, "fixture", LEASE)
+        .await
+        .expect("the lease is free");
+    db.append(&records).await.expect("the mainnet journal");
+    drop(db);
+    tokio::time::sleep(PAST_LEASE).await;
+    let db = JournalDb::connect(&w.writer_url, "service", LEASE)
+        .await
+        .expect("the lease is free");
+    let store = SegmentStore::new(w.s3.clone(), &w.bucket);
+    let now = UtcMicros::new(PILOT_NOW);
+    let writer = Writer::start_from_launch(
+        db,
+        store,
+        records[0].position.generation(),
+        now,
+        TEST_CLOCK_ERROR_NS,
+    )
+    .await
+    .expect("a replay from the launch");
+    let clock = Arc::new(ManualClock::new(now, HEALTHY));
+    let feed = Arc::new(FixedFeed::new(Some(Quote {
+        mid: Price::new(10_200_000),
+        time: now,
+    })));
+    let service = Service::new(
+        writer,
+        Arc::clone(&clock),
+        Arc::clone(&feed),
+        ServiceConfig {
+            seal_interval: Duration::from_hours(1),
+            custody_lease: fbx_budget::CUSTODY_LEASE,
+        },
+    );
+    Run {
+        service,
+        clock,
+        feed,
+    }
+}
+
+#[tokio::test]
+async fn the_service_passes_a_refusals_reason_on_and_answers_a_bare_refusal_ledger_id() {
+    let w = world(true).await;
+    let mut r = pilot_run(&w).await;
+    r.advance(Duration::from_millis(300)).await;
+    let cancel = Request::Cancel {
+        account: AccountId::new(0xa001),
+        order: OrderId::new(56),
+    };
+    assert_eq!(
+        r.handle(cancel).await,
+        Err(Refusal::Typed(Reason::Mainnet)),
+        "a refused cancel carries its reason"
+    );
+    assert!(!r.service.writer().is_stopped(), "the writer runs");
+    let ledger = AccountId::new(0xff00_0000_0000_0000_0000_0000_0000_0001);
+    assert_eq!(
+        r.handle(Request::OpenAccount(ledger)).await,
+        Err(Refusal::LedgerId),
+        "a refusal with no reason is ledger_id"
+    );
 }
