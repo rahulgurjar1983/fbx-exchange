@@ -21,11 +21,13 @@ sleep_line='    std::thread::sleep(std::time::Duration::ZERO);\n'
 kept="    #[expect(clippy::disallowed_methods, reason = \"a planted kept wait\")]\n$sleep_line"
 over_none='    #[expect(clippy::disallowed_methods, reason = "a planted kept wait")]\n    std::thread::yield_now();\n'
 no_reason="    #[expect(clippy::disallowed_methods)]\n$sleep_line"
+allowed="    #[allow(clippy::disallowed_methods, reason = \"a planted kept wait\")]\n$sleep_line"
 failing=(
   "a bare sleep|-D clippy::disallowed-methods|$sleep_line"
   "a kept sleep and a second bare sleep|-D clippy::disallowed-methods|$kept$sleep_line"
   "an #[expect] over no sleep|-D unfulfilled-lint-expectations|$over_none"
   "an #[expect] with no reason|-D clippy::allow-attributes-without-reason|$no_reason"
+  "an #[allow] with a reason over a sleep|-D clippy::allow-attributes|$allowed"
 )
 passing=(
   "a sleep under a statement #[expect] with a reason|$kept"

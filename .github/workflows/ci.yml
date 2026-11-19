@@ -99,6 +99,8 @@ jobs:
         run: cargo +1.96.0 fmt --all --check
       - name: clippy
         run: cargo +1.96.0 clippy --workspace --all-targets --locked -- -D warnings
+      - name: clippy, libs and bins without dev-dependencies
+        run: cargo +1.96.0 clippy --workspace --lib --bins --locked -- -D warnings
       - name: docs
         run: cargo +1.96.0 doc --workspace --no-deps --locked
         env:
