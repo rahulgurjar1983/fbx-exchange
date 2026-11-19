@@ -430,6 +430,23 @@ cannot hold or move. Issue #147 traced a `503 resuming` flake to that random ord
    each request the loop took in step 3 or step 5: the turn's number (a count that rises by one at
    the top of each turn, after step 1) and the number of scheduled steps (step 2) run so far. It too
    only reads.
+7. **The writer's lease in `tests/http.rs`.** A step is what renews the writer's lease
+   (`service.rs:1118`), and a step now runs only when the injected clock reaches its wake. Under a
+   `ManualClock` that stands still no step runs, so a lease counted in real time lapses. On the new
+   loop three tests that hold their clock still for longer than the fixture's 5 s lease failed every
+   time: `a_retry_after_the_sign_in_bound_sends_no_second_open`,
+   `concurrent_first_sessions_for_one_identity_open_it_once_and_the_rest_answer_opening_at_once` and
+   `every_fenced_call_rejects_a_missing_stale_or_expired_lease`. The fixture's default lease
+   (`parts()`) becomes `fbx_budget::MAX_LEASE`, so no test's result depends on how long the box
+   takes while its clock stands still. With that default 19 of the 224 tests failed, each because it
+   waits for the lease to end; those 19 name the 5 s lease in their own set-up (16 places) and
+   behave as before. No assertion, wait or bound changes. Three of the 19 serve their app on a
+   `ManualClock` and so still hold a 5 s lease under a clock that can stand still:
+   `address_requests_is_unavailable_once_the_lease_lapses_within_its_turn`,
+   `address_waiting_for_archive_is_pending_after_recovery` and
+   `journal_returns_launch_hash_mainnet_and_rails`. Production does not change:
+   `SystemClock::wake_at` sleeps on real time (`clock.rs:350-355`), so a step, and its renewal,
+   still runs every `TICK`.
 
 What changes for issue #147: after a stall the step runs before the queued requests, so missed
 times are journaled first. `resuming` then comes only from a backlog of more than
@@ -476,10 +493,11 @@ lets the loop go. This is issue #147's stall, turned into an event the test cont
 | 3.3 | The loop steps only when the clock reaches its wake | `the_loop_steps_once_per_clock_wake`: a clock that wraps a `ManualClock`, moves `monotonic()` on by one microsecond at every read, and counts the distinct times the loop passes to `wake_at`. Each step sets a new wake, so each step adds one distinct time; the wait after a write asks for the same time again and adds none. Advance it by `TICK` 50 times, each time waiting until the count rises; with one write between advances, the count ends at exactly 50 more than it began. The drift cannot make a wake due by itself: a `TICK` is 50,000 reads away | No `wake_at`, so it does not compile. With `wake_at` alone and today's loop, the runtime's timer adds a step every 50 ms of real time; the moving clock gives each such step its own wake time, so the count runs past 50 (measured with today's interval added back as a branch: 79 against 54). On a clock that stands still that extra step sets the same wake time again and the count cannot see it |
 | 3.4 | A stop is taken before queued requests and releases the lease | `a_stop_signal_with_a_full_queue_ends_the_loop_before_any_queued_request`: hold, fill to 8, call `App::shutdown()`, let go. No queued request's record is in the journal, every queued call answers `stopped`, and a new `JournalDb::connect` succeeds at once | No stop signal or release (section 1) |
 | 3.5 | A `ManualClock` wakes a waiter at its time and not before | `a_manual_clock_wakes_a_waiter_at_its_time_and_not_before` (`crates/fbx-api/tests/service.rs`): poll `wake_at(t)` once with a no-op waker after `advance` to just before `t` (pending), and again after `advance` to `t` (ready) | No `wake_at` |
-| 3.6 | Every existing `http.rs`, `service.rs` and `binary.rs` test stays green | The suites as they are; tests that drive the loop with a ticker task (for example `tests/http.rs:1021-1027`) still advance the clock | Not new |
+| 3.6 | Every existing `http.rs`, `service.rs` and `binary.rs` test stays green | The suites as they are, but for the lease an `http.rs` test's set-up names (item 7); tests that drive the loop with a ticker task (for example `tests/http.rs:1027-1032`) still advance the clock | Not new |
 | 3.7 | A request queue of zero is refused at start | `a_request_queue_of_zero_is_refused_at_start`: `App::start` with `request_queue = 0` returns an error that names the setting | No `request_queue` |
 | 3.8 | A stopped loop waits, and stays alive | `a_stopped_loop_never_polls_the_clocks_wake_and_stays_alive`: stop the writer with a failed commit. A counting clock wraps each future `wake_at` returns and counts its polls. Three later requests are each answered `stopped`; the poll count does not rise; and `App::loop_ended_for_test()` (new, test-util: true once the end result's sender has sent or is gone) is false | No `wake_at`. A loop that kept the wake branch on would poll it at every turn. A loop that ended when the writer stopped would also answer `stopped` and poll nothing, so the test checks it is alive |
 | 3.9 | A stop that arrives during a scheduled step takes no queued request | `a_stop_during_a_scheduled_step_takes_no_queued_request`: an admin session holds the lease row `FOR UPDATE`, so the step's append waits (bounds from `patient()`). Queue one order, call `shutdown`, then let the admin go. The order is answered `stopped`; the journal holds the step's record and no record of the order; `shutdown` returns `Ok` | No `shutdown`. A loop that reads the stop signal only at the top of a turn journals the order |
+| 3.10 | A step renews the writer's lease | `a_step_renews_the_writers_lease` (`crates/fbx-api/tests/service.rs`): a service whose writer holds a 15 s lease (`LEASE * 3`). The test reads `public.lease.expires_at`, then calls `step()` at short gaps until `expires_at` is later than that first reading; it gives up when a step fails. The renewal is due a third of the lease after the last one, so the test takes about 5 s and a stall would have to last 10 s to end the lease first | Not new behaviour, so the proof is a mutation: a `step` without its `keep_lease` never moves `expires_at`, and the test ends when the lease is gone. Before this row no test failed that mutation: the two `..._once_the_lease_is_gone` tests stayed green on it (measured) |
 
 ### Open questions
 
