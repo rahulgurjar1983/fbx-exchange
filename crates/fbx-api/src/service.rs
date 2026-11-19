@@ -1475,6 +1475,16 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
         &self.writer
     }
 
+    /// Gives the writer's lease back on a clean stop, so the next writer starts at once (spec 1s
+    /// section 1).
+    ///
+    /// # Errors
+    ///
+    /// As [`Writer::release`]: a stopped writer keeps its lease until it lapses.
+    pub async fn release(self) -> Result<(), WriterError> {
+        self.writer.release().await
+    }
+
     #[cfg(feature = "test-util")]
     pub(crate) fn replace_writer_for_test(&mut self, mut writer: Writer) {
         let clock = Arc::clone(&self.clock);

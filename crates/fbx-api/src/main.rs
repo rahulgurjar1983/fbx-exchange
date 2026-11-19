@@ -1068,6 +1068,7 @@ fn app_config(s: &Settings) -> AppConfig {
         make_keys: s.make_keys,
         sessions: s.kratos.as_ref().map(|(_, sessions)| sessions.clone()),
         lookup_bound: fbx_budget::LOOKUP_BOUND,
+        request_queue: fbx_budget::REQUEST_QUEUE,
     }
 }
 
@@ -1260,9 +1261,15 @@ async fn serve(
         &fbx_api::internal::operator_api(app.service_handle()),
         &fbx_api::internal::verifier_api(app.service_handle()),
     )?;
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .map_err(|e| format!("shutdown signal: {e}"))?;
     listeners::serve(listeners, routers, async {
         tokio::select! {
-            result = tokio::signal::ctrl_c() => result.map_err(|e| format!("shutdown signal: {e}")),
+            result = tokio::signal::ctrl_c() => match result {
+                Ok(()) => app.shutdown().await,
+                Err(e) => Err(format!("shutdown signal: {e}")),
+            },
+            _ = terminate.recv() => app.shutdown().await,
             cause = app.stopped() => Err(format!("the writer stopped: {cause}")),
             ended = watched.join_next() => Err(match ended {
                 Some(Ok(why)) => why,
