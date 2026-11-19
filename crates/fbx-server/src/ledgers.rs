@@ -809,8 +809,10 @@ fn same_day(kept: Option<(u64, u128)>, day: u64) -> u128 {
     kept.filter(|(d, _)| *d == day).map_or(0, |(_, sum)| sum)
 }
 
-/// The UTC day of a record's time: the day a withdrawal request counts toward.
-pub(crate) const fn utc_day(time: UtcMicros) -> u64 {
+/// The UTC day of a record's time: the day a withdrawal request counts toward, and the day a
+/// faucet claim is for.
+#[must_use]
+pub const fn utc_day(time: UtcMicros) -> u64 {
     time.get() / 86_400_000_000
 }
 

@@ -1130,7 +1130,8 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
     /// outlasts the next scheduled time, the request waits for the next seal as `Opening` does; the reading taken
     /// after that seal then decides the request, so
     /// a fault or outage that began during it refuses the request and the price it cleared at is
-    /// the reference.
+    /// the reference. A faucet claim is for the UTC day of its record's time, whatever day it
+    /// names.
     pub async fn handle(&mut self, request: Request) -> Result<Handled, Refusal> {
         let failed = |e: WriterError| Refusal::Failed(e.to_string());
         self.last_stamp = UtcMicros::new(0);
@@ -1174,6 +1175,13 @@ impl<C: Clock + 'static, F: Feed> Service<C, F> {
             return Err(Refusal::Opening);
         }
         let (at, _) = self.stamp(&now);
+        let request = match request {
+            Request::Faucet(account, _) => Request::Faucet(
+                account,
+                u32::try_from(fbx_server::utc_day(at)).unwrap_or(u32::MAX),
+            ),
+            other => other,
+        };
         let reference = reference(self.writer.last_clear(), self.feed.latest(), at);
         match self.writer.handle(request, at, reference).await {
             Ok(handled) => {

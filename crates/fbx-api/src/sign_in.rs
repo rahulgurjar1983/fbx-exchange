@@ -6,15 +6,16 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
+use governor::clock::Clock as _;
 use governor::middleware::NoOpMiddleware;
 use governor::state::keyed::HashMapStateStore;
 use governor::{Quota, RateLimiter};
 use serde_json::Value;
 use std::num::NonZeroU32;
-use tokio::time::Instant;
 
-use crate::http::{address_unit, wide_unit};
+use crate::http::{MonoClock, address_unit, wide_unit};
 
 /// The numbers the limits hold; [`Limits::default`] takes them from `fbx-budget`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,23 +128,11 @@ enum Key {
 struct Entry {
     failures: u32,
     in_flight: u32,
-    expires: Instant,
-}
-
-/// Tokio's clock, which a test pauses, as the rate limiter's clock.
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct TokioClock;
-
-impl governor::clock::Clock for TokioClock {
-    type Instant = std::time::Instant;
-
-    fn now(&self) -> std::time::Instant {
-        Instant::now().into_std()
-    }
+    expires: Duration,
 }
 
 pub(crate) type Keyed<K> =
-    RateLimiter<K, HashMapStateStore<K>, TokioClock, NoOpMiddleware<std::time::Instant>>;
+    RateLimiter<K, HashMapStateStore<K>, MonoClock, NoOpMiddleware<Duration>>;
 
 /// The address limits: `governor`'s GCRA buckets per address unit and per wide unit, each
 /// holding its minute's limit and refilling it over the minute, as at most
@@ -157,7 +146,7 @@ struct Buckets {
 #[derive(Debug)]
 struct Remembered {
     identity: String,
-    at: Instant,
+    at: Duration,
     seq: u64,
 }
 
@@ -201,6 +190,7 @@ impl Ticket {
 pub(crate) struct Tables {
     limits: Limits,
     secret: [u8; 32],
+    clock: MonoClock,
     logins: Buckets,
     joins: Buckets,
     state: Mutex<State>,
@@ -232,15 +222,15 @@ pub(crate) fn admitted<K: Clone + Eq + std::hash::Hash, C: governor::clock::Cloc
 }
 
 impl Buckets {
-    fn new(per_unit: u32, per_wide: u32) -> Self {
+    fn new(per_unit: u32, per_wide: u32, clock: &MonoClock) -> Self {
         Self {
             units: RateLimiter::hashmap_with_clock(
                 quota(per_unit, per_unit, fbx_budget::SIGN_IN_WINDOW),
-                TokioClock,
+                clock.clone(),
             ),
             wides: RateLimiter::hashmap_with_clock(
                 quota(per_wide, per_wide, fbx_budget::SIGN_IN_WINDOW),
-                TokioClock,
+                clock.clone(),
             ),
         }
     }
@@ -252,12 +242,14 @@ impl Buckets {
 }
 
 impl Tables {
-    pub(crate) fn new(limits: Limits, secret: [u8; 32]) -> Self {
+    /// Holds `limits` on `clock`, the monotonic time of the clock the service runs on.
+    pub(crate) fn new(limits: Limits, secret: [u8; 32], clock: MonoClock) -> Self {
         Self {
-            logins: Buckets::new(limits.login_per_unit, limits.login_per_wide),
-            joins: Buckets::new(limits.join_per_unit, limits.join_per_wide),
+            logins: Buckets::new(limits.login_per_unit, limits.login_per_wide, &clock),
+            joins: Buckets::new(limits.join_per_unit, limits.join_per_wide, &clock),
             limits,
             secret,
+            clock,
             state: Mutex::new(State::default()),
         }
     }
@@ -288,7 +280,7 @@ impl Tables {
         client: IpAddr,
         cookie: Option<&str>,
     ) -> Result<Ticket, Refusal> {
-        let now = Instant::now();
+        let now = self.clock.now();
         let mut st = self.lock();
         if !self.logins.take(&st, client) {
             return Err(Refusal::Rate);
@@ -302,10 +294,7 @@ impl Tables {
                 let found = cookie.and_then(|c| {
                     st.remembered
                         .get(&self.hash(c.as_bytes()))
-                        .filter(|r| {
-                            now.saturating_duration_since(r.at)
-                                < fbx_budget::KRATOS_SESSION_LIFESPAN
-                        })
+                        .filter(|r| now.saturating_sub(r.at) < fbx_budget::KRATOS_SESSION_LIFESPAN)
                         .map(|r| r.identity.clone())
                 });
                 let identity = found.ok_or(Refusal::Session)?;
@@ -331,7 +320,7 @@ impl Tables {
         })
     }
 
-    fn admit_key(&self, st: &mut State, key: &Key, now: Instant) -> bool {
+    fn admit_key(&self, st: &mut State, key: &Key, now: Duration) -> bool {
         if let Some(e) = st.failures.get_mut(key) {
             if now >= e.expires {
                 e.failures = 0;
@@ -363,7 +352,7 @@ impl Tables {
     /// Ends an admitted submission: counts a failure if it `failed`, and says whether that
     /// failure locked its identity out.
     pub(crate) fn finish(&self, ticket: &Ticket, failed: bool) -> bool {
-        let now = Instant::now();
+        let now = self.clock.now();
         let mut st = self.lock();
         let mut failures = 0;
         if let Some(e) = st.failures.get_mut(&ticket.key) {
@@ -398,15 +387,16 @@ impl Tables {
 
     /// Remembers the identity behind a session cookie, for that session's TOTP step.
     pub(crate) fn remember(&self, cookie: &str, identity: &str) {
-        let now = Instant::now();
+        let now = self.clock.now();
         let hash = self.hash(cookie.as_bytes());
         let mut st = self.lock();
         let st = &mut *st;
         forget(st, &hash);
         while let Some(oldest) = st.order.first_key_value().map(|(_, h)| *h) {
-            let stale = st.remembered.get(&oldest).is_none_or(|r| {
-                now.saturating_duration_since(r.at) >= fbx_budget::KRATOS_SESSION_LIFESPAN
-            });
+            let stale = st
+                .remembered
+                .get(&oldest)
+                .is_none_or(|r| now.saturating_sub(r.at) >= fbx_budget::KRATOS_SESSION_LIFESPAN);
             if !stale && st.remembered.len() < self.limits.remembered {
                 break;
             }
