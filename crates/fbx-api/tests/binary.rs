@@ -405,7 +405,11 @@ impl Exchange {
                 );
             }
             if let Ok(Some(exit)) = self.child.try_wait() {
-                panic!("the binary exited: {exit}");
+                let mut stderr = String::new();
+                if let Some(mut out) = self.child.stderr.take() {
+                    out.read_to_string(&mut stderr).await.expect("stderr reads");
+                }
+                panic!("the binary exited: {exit}: {stderr}");
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
