@@ -16916,8 +16916,16 @@ const HOLD: u32 = 0x5f13;
 /// `MIN_SEAL_INTERVAL`, with a queue of `queue` commands and an answer wait no test reaches;
 /// it answers once the loop has taken its first step (spec 1s section 3, "Done when").
 async fn loop_server<C: Clock + Send + Sync + 'static>(clock: Arc<C>, queue: usize) -> Server {
+    leased_loop_server(clock, queue, fbx_budget::MAX_LEASE).await
+}
+
+async fn leased_loop_server<C: Clock + Send + Sync + 'static>(
+    clock: Arc<C>,
+    queue: usize,
+    lease: Duration,
+) -> Server {
     let mut p = parts().await;
-    p.lease = fbx_budget::MAX_LEASE;
+    p.lease = lease;
     let db = JournalDb::connect_with(&p.journal_url, "loop", p.lease, JournalBounds::patient())
         .await
         .expect("the lease is free");
@@ -17506,4 +17514,37 @@ async fn a_stop_set_while_the_loop_yields_takes_no_further_request() {
         after, taken,
         "a stop set while the loop yields is read before its next request"
     );
+}
+
+#[tokio::test]
+async fn a_shutdown_after_the_lease_lapsed_under_a_running_writer_fails_with_the_stop_and_writes_no_release()
+ {
+    let s = leased_loop_server(
+        Arc::new(ManualClock::new(now_micros(), HEALTHY)),
+        fbx_budget::REQUEST_QUEUE,
+        LEASE,
+    )
+    .await;
+    tokio::time::sleep(LEASE).await;
+    s.app.journal_head().await.expect("the loop answers");
+    tokio::time::timeout(GIVE_UP, s.app.stopped())
+        .await
+        .expect("the gate stops once the lease lapses");
+    let ended = s.app.shutdown().await;
+    assert!(
+        ended
+            .as_ref()
+            .is_err_and(|e| e.starts_with("the writer stopped: ")),
+        "{ended:?}"
+    );
+    let released: bool = connect(&s.parts.journal_admin)
+        .await
+        .query_one(
+            "SELECT expires_at = '-infinity' FROM public.lease WHERE id = 1",
+            &[],
+        )
+        .await
+        .expect("the lease row")
+        .get(0);
+    assert!(!released, "a lapsed lease is not released");
 }

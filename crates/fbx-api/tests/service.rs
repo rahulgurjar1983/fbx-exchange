@@ -2711,6 +2711,7 @@ fn a_manual_clock_wakes_a_waiter_at_its_time_and_not_before() {
 #[tokio::test]
 async fn a_system_clock_wakes_a_waiter_at_its_time_and_not_before() {
     let clock = SystemClock::with_health(HEALTHY);
+    tokio::time::sleep(fbx_budget::WEDGED).await;
     let at = clock.monotonic().saturating_add(fbx_budget::TICK);
     let mut waiting = std::pin::pin!(clock.wake_at(at));
     let first = std::future::poll_fn(|cx| std::task::Poll::Ready(waiting.as_mut().poll(cx))).await;
