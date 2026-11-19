@@ -34,6 +34,7 @@ perf = { level = "deny", priority = -1 }
 style = { level = "deny", priority = -1 }
 suspicious = { level = "deny", priority = -1 }
 allow_attributes_without_reason = "deny"
+allow_attributes = "deny"
 as_pointer_underscore = "deny"
 assertions_on_result_states = "deny"
 clone_on_ref_ptr = "deny"
