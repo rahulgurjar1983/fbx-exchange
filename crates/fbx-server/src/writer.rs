@@ -2226,7 +2226,7 @@ mod tests {
 
     #[test]
     fn only_a_refusal_through_the_guard_clears_the_stop() {
-        let mut stop = Stop::default();
+        let mut stop = Stop::running();
         let latch = stop.latch();
         assert!(stop.is_stopped(), "the latch stops it");
         let e = stop.unlatch_refused(latch, WriterError::refused("a refusal before any change"));
@@ -2238,7 +2238,7 @@ mod tests {
         assert!(!e.is_refused(), "{e}");
         assert!(stop.is_stopped(), "an unexpected error leaves it stopped");
 
-        let mut stop = Stop::default();
+        let mut stop = Stop::running();
         let latch = stop.latch();
         let e = stop.unlatch_refused(latch, WriterError::stopped());
         assert!(e.is_stopped(), "{e}");
