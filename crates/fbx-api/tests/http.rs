@@ -14390,7 +14390,7 @@ async fn a_mainnet_order_while_a_rail_is_closing_is_answered_rail_closing() {
         Arc::clone(&clock),
         config(),
         writer,
-        BackupSource::None,
+        BackupSource::Verifier("backup".to_owned()),
         ServiceConfig {
             seal_interval: Duration::from_hours(1),
             custody_lease: fbx_budget::CUSTODY_LEASE,
