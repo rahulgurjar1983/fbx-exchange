@@ -121,20 +121,26 @@ type Stamp = dyn FnMut() -> Option<(UtcMicros, u64)> + Send;
 mod stop {
     use crate::error::WriterError;
 
-    /// Proof that the writer's stop latch is set: only [`Stop::latch`] makes one, and only
-    /// [`Stop::unlatch`] or [`Stop::unlatch_refused`] clears the latch. Dropping it, as an error
-    /// or a dropped call does, leaves the writer stopped (spec 1s section 4).
+    /// Proof that the stop latch was set: its field is private to this module, so only
+    /// [`Stop::latch`] makes one. [`Stop::unlatch`] and [`Stop::unlatch_refused`] take it by
+    /// value. Dropping it, as an error or a dropped call does, leaves the writer stopped (spec 1s
+    /// section 4).
     #[must_use]
     pub(super) struct Latch(());
 
-    /// The writer's stop flag. It is private to this module, so the writer sets it only through
-    /// [`Stop::latch`] and clears it only through [`Stop::unlatch`] and [`Stop::unlatch_refused`].
-    #[derive(Debug, Default)]
+    /// The writer's stop flag. The flag is private to this module, so no code outside it writes
+    /// the flag directly. A running value comes only from [`Stop::running`].
+    #[derive(Debug)]
     pub(super) struct Stop {
         stopped: bool,
     }
 
     impl Stop {
+        /// A flag that is not stopped, for the writer being built.
+        pub(super) const fn running() -> Self {
+            Self { stopped: false }
+        }
+
         /// Whether the writer has stopped.
         pub(super) const fn is_stopped(&self) -> bool {
             self.stopped
@@ -462,7 +468,7 @@ impl Writer {
             book,
             restored_from,
             passed_over,
-            stop: Stop::default(),
+            stop: Stop::running(),
             launched,
             found: Position::new(generation, 0),
             asks: BTreeMap::new(),
