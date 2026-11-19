@@ -121,10 +121,10 @@ type Stamp = dyn FnMut() -> Option<(UtcMicros, u64)> + Send;
 mod stop {
     use crate::error::WriterError;
 
-    /// Proof that the stop latch was set: its field is private to this module, so only
-    /// [`Stop::latch`] makes one. [`Stop::unlatch`] and [`Stop::unlatch_refused`] take it by
-    /// value. Dropping it, as an error or a dropped call does, leaves the writer stopped (spec 1s
-    /// section 4).
+    /// Made by [`Stop::latch`] when it sets a stop flag; its field is private to this module, so
+    /// nothing else makes one. It does not record which [`Stop`] made it. [`Stop::unlatch`] and
+    /// [`Stop::unlatch_refused`] take it by value. Dropping it, as an error or a dropped call
+    /// does, leaves the writer stopped (spec 1s section 4).
     #[must_use]
     pub(super) struct Latch(());
 
