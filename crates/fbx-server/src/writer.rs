@@ -823,6 +823,19 @@ impl Writer {
         Ok(())
     }
 
+    /// Gives the lease back on a clean stop, so the next writer starts at once (spec 1s section
+    /// 1). A stopped writer keeps its lease until it lapses.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`WriterError::is_stopped`] if the writer has stopped, and as
+    /// [`JournalDb::release`] otherwise.
+    pub async fn release(self) -> Result<(), WriterError> {
+        self.running()?;
+        self.db.release().await?;
+        Ok(())
+    }
+
     /// Every record in the journal, in order.
     ///
     /// # Errors

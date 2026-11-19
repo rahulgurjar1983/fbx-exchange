@@ -142,7 +142,8 @@ pub async fn install(admin: &mut Client, role: &str, password: &str) -> Result<(
                     format('GRANT CONNECT ON DATABASE %I TO %I', current_database(), $1::text),
                     format('GRANT SELECT ON public.journal, public.segment TO %I', $1::text),
                     format('GRANT EXECUTE ON FUNCTION public.fbx_acquire(text, bigint), \
-                            public.fbx_renew(bigint, bigint), public.fbx_append(bigint, text[]), \
+                            public.fbx_renew(bigint, bigint), public.fbx_release(bigint), \
+                            public.fbx_append(bigint, text[]), \
                             public.fbx_define_segment(bigint, bigint, bigint), \
                             public.fbx_custody_lease(bigint, uuid, boolean) TO %I', $1::text)",
             &[
@@ -387,6 +388,26 @@ impl JournalDb {
     /// Fails with [`IoError::is_fenced`] if the lease has expired or been taken over.
     pub async fn renew(&mut self) -> Result<(), IoError> {
         self.check(Duration::ZERO).await.map(|_| ())
+    }
+
+    /// Gives the lease back on a clean stop, so the next writer takes it at once: the lease row
+    /// keeps this epoch and holder and expires at `-infinity` (spec 1s section 1). The release
+    /// runs under the statement bound, and the connection is dropped after it either way.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`IoError::is_fenced`] if the lease was already lost, and on a database
+    /// error.
+    pub async fn release(self) -> Result<(), IoError> {
+        self.statement();
+        bounded(self.bounds.statement, async {
+            self.client
+                .execute("SELECT fbx_release($1)", &[&self.epoch])
+                .await
+                .map_err(IoError::from_database)?;
+            Ok(())
+        })
+        .await
     }
 
     /// Reads, grants, or renews the persistent custody lease under the writer lease.

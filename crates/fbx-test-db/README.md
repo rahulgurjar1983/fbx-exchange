@@ -5,3 +5,6 @@ disk, and the server had to leave a RAM disk for a slow one, which then failed t
 (fbx-exchange issue #86). A test holds a [`Dropped`] for each database it makes; when the guard
 goes, the database goes, its open connections ended (`DROP DATABASE ... WITH (FORCE)`).
 `check/test_db_leftovers.sh` checks that a test run leaves none.
+
+A test that needs a lease to lapse moves the database's lease clock with [`advance_lease_clock`]
+instead of waiting for it (spec 1s section 1). Only the database owner can move it.
