@@ -327,15 +327,25 @@ mod tests {
         for i in 0..3 {
             let old = f.roles[i].address;
             f.roles[i].address = f.public;
-            assert!(f.validate().is_err());
+            let refused = f.validate().unwrap_err();
+            assert!(refused.contains("must be distinct"), "{refused}");
             f.roles[i].address = old;
             for j in i + 1..3 {
                 let old = f.roles[j].address;
                 f.roles[j].address = f.roles[i].address;
-                assert!(f.validate().is_err());
+                let refused = f.validate().unwrap_err();
+                assert!(refused.contains("must be distinct"), "{refused}");
                 f.roles[j].address = old;
             }
         }
+        let any_port: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        f.public = any_port;
+        f.roles[0].address = any_port;
+        assert_eq!(f.validate(), Ok(()), "public and a role on port 0");
+        for role in &mut f.roles {
+            role.address = any_port;
+        }
+        assert_eq!(f.validate(), Ok(()), "every listener on port 0");
     }
 
     #[test]

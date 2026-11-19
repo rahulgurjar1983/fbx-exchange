@@ -667,6 +667,17 @@ async fn a_wait_on_an_exited_binary_shows_its_error_output() {
         "launch_archived shows the exit and the refusal: {archived}"
     );
     let mut x = exchange_with(SYNCED, &refused).await;
+    let announced = panic_of(tokio::spawn(async move {
+        x.addr().await;
+    }))
+    .await;
+    assert!(
+        announced.contains("exit status")
+            && announced.contains("FBX_LEASE_MS")
+            && !announced.contains("never announced"),
+        "addr shows the exit and the refusal, not a wait that ran out: {announced}"
+    );
+    let mut x = exchange_with(SYNCED, &refused).await;
     let asserted = panic_of(tokio::spawn(async move {
         tokio::time::timeout(Duration::from_secs(10), x.child.wait())
             .await
@@ -1523,10 +1534,40 @@ async fn a_database_that_falls_silent_after_its_handshake_stops_the_start_naming
 #[tokio::test]
 async fn a_server_that_cannot_listen_takes_no_lease_and_writes_nothing() {
     let taken = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
-    let listen = taken.local_addr().expect("an address").to_string();
-    let mut x = exchange_with(SYNCED, &[("FBX_LISTEN", listen.as_str())]).await;
-    let stderr = x.exit().await;
-    assert!(stderr.contains("FBX_LISTEN"), "{stderr}");
+    let at = taken.local_addr().expect("an address");
+    let listen = at.to_string();
+    let dir = tempfile::tempdir().expect("a directory");
+    let custody = custody_settings(dir.path(), &listen);
+    let mut custody_taken: Vec<(&str, &str)> = custody
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    custody_taken.push(("FBX_LISTEN", "127.0.0.1:0"));
+    let public_taken = vec![("FBX_LISTEN", listen.as_str())];
+    for (name, overrides) in [("FBX_LISTEN", public_taken), ("CUSTODY", custody_taken)] {
+        let mut x = exchange_with(SYNCED, &overrides).await;
+        let stderr = x.exit().await;
+        assert!(stderr.contains(&format!("{name} {at}:")), "{stderr}");
+        assert_eq!(
+            x.printed().await,
+            Vec::<String>::new(),
+            "{name}: a failed bind prints no line"
+        );
+        nothing_taken_or_written(&x).await;
+        if name == "CUSTODY" {
+            x.settings.retain(|(k, _)| k != "FBX_CUSTODY_LISTEN");
+            x.settings
+                .push(("FBX_CUSTODY_LISTEN".to_owned(), "127.0.0.1:0".to_owned()));
+            x.respawn();
+            x.serving().await;
+            let bound = x.listening("FBX_CUSTODY_LISTEN").await;
+            assert_ne!(bound.port(), 0, "the same settings on a free port print it");
+        }
+    }
+    drop(taken);
+}
+
+async fn nothing_taken_or_written(x: &Exchange) {
     let (_, rest) = x.journal_url.rsplit_once('@').expect("credentials");
     let (_, database) = rest.split_once('/').expect("a database");
     let (prefix, _) = env("FBX_TEST_DATABASE_URL")
@@ -1549,7 +1590,35 @@ async fn a_server_that_cannot_listen_takes_no_lease_and_writes_nothing() {
         .expect("a count")
         .get(0);
     assert_eq!(records, 0, "nor writes a launch");
-    drop(taken);
+}
+
+#[tokio::test]
+async fn a_binary_on_port_0_prints_each_address_it_bound() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let custody = custody_settings(dir.path(), "127.0.0.1:0");
+    let mut overrides: Vec<(&str, &str)> = custody
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    overrides.push(("FBX_LISTEN", "127.0.0.1:0"));
+    let mut x = exchange_with(SYNCED, &overrides).await;
+    x.serving().await;
+    let public = x.addr().await;
+    let custody = x.listening("FBX_CUSTODY_LISTEN").await;
+    assert!(
+        public.port() != 0 && custody.port() != 0 && public != custody,
+        "{public} {custody}"
+    );
+    assert_eq!(get_markets(public).await, Some(200), "markets on {public}");
+    x.child.kill().await.expect("the binary stops");
+    assert_eq!(
+        x.printed().await,
+        [
+            format!("listening FBX_LISTEN {public}"),
+            format!("listening FBX_CUSTODY_LISTEN {custody}"),
+        ],
+        "one line per listener it bound"
+    );
 }
 
 async fn install_command(
@@ -3372,6 +3441,34 @@ fn client_leaf(issuer: &rcgen::Issuer<'_, rcgen::KeyPair>) -> (rcgen::Certificat
         .extended_key_usages
         .push(rcgen::ExtendedKeyUsagePurpose::ClientAuth);
     (params.signed_by(&key, issuer).expect("a leaf"), key)
+}
+
+fn custody_settings(dir: &Path, listen: &str) -> Vec<(String, String)> {
+    use rcgen::PublicKeyData;
+    use sha2::{Digest, Sha256};
+    let (issuer, ca) = authority();
+    let (_, client_key) = client_leaf(&issuer);
+    let server =
+        rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).expect("a server cert");
+    let ca_path = owner_file(dir, "custody-ca.pem", &ca);
+    let cert_path = owner_file(dir, "internal.pem", &server.cert.pem());
+    let key_path = owner_file(dir, "internal-key.pem", &server.signing_key.serialize_pem());
+    vec![
+        ("FBX_CUSTODY_LISTEN".to_owned(), listen.to_owned()),
+        ("FBX_CUSTODY_CA".to_owned(), ca_path.display().to_string()),
+        (
+            "FBX_CUSTODY_LEAF_KEYS".to_owned(),
+            hex::encode(Sha256::digest(client_key.subject_public_key_info())),
+        ),
+        (
+            "FBX_INTERNAL_CERT".to_owned(),
+            cert_path.display().to_string(),
+        ),
+        (
+            "FBX_INTERNAL_KEY".to_owned(),
+            key_path.display().to_string(),
+        ),
+    ]
 }
 
 fn limits_change_with_blank_signatures() -> String {
