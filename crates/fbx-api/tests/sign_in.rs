@@ -10,6 +10,8 @@ use axum::body::{Body, Bytes};
 use axum::extract::ConnectInfo;
 use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header};
 use fbx_api::auth::{Call, Holdings, Kratos, Limits, Proxy, Reply, Transport};
+use fbx_api::{Clock, ClockHealth, ManualClock};
+use fbx_journal::UtcMicros;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -19,7 +21,9 @@ const RIGHT_CODE: &str = "123456";
 const MINUTE: Duration = Duration::from_mins(1);
 
 #[derive(Debug)]
-struct NoAccounts;
+struct NoAccounts {
+    started: tokio::time::Instant,
+}
 
 impl Holdings for NoAccounts {
     fn holds_account<'a>(
@@ -28,6 +32,40 @@ impl Holdings for NoAccounts {
     ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>> {
         Box::pin(async { Ok(false) })
     }
+
+    fn monotonic(&self) -> Duration {
+        self.started.elapsed()
+    }
+}
+
+/// Holds no accounts, as [`NoAccounts`], on a clock only the test moves.
+#[derive(Debug)]
+struct OnClock(Arc<ManualClock>);
+
+impl Holdings for OnClock {
+    fn holds_account<'a>(
+        &'a self,
+        _identity: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>> {
+        Box::pin(async { Ok(false) })
+    }
+
+    fn monotonic(&self) -> Duration {
+        self.0.monotonic()
+    }
+}
+
+const HEALTHY: ClockHealth = ClockHealth {
+    offset_ns: 0,
+    error_ns: 1_000,
+    synced: true,
+};
+
+fn manual_clock() -> Arc<ManualClock> {
+    Arc::new(ManualClock::new(
+        UtcMicros::new(1_794_096_000_000_000),
+        HEALTHY,
+    ))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -327,12 +365,26 @@ impl Answer {
 
 impl Front {
     fn new(fake: &Arc<Fake>, limits: Limits) -> Self {
+        Self::holding(
+            fake,
+            limits,
+            Arc::new(NoAccounts {
+                started: tokio::time::Instant::now(),
+            }),
+        )
+    }
+
+    fn on_clock(fake: &Arc<Fake>, limits: Limits, clock: &Arc<ManualClock>) -> Self {
+        Self::holding(fake, limits, Arc::new(OnClock(Arc::clone(clock))))
+    }
+
+    fn holding(fake: &Arc<Fake>, limits: Limits, holdings: Arc<dyn Holdings>) -> Self {
         let proxy = Proxy::with_transport(
             Kratos {
                 public: "http://kratos-public/".parse().expect("a URL"),
                 admin: "http://kratos-admin/".parse().expect("a URL"),
             },
-            Arc::new(NoAccounts),
+            holdings,
             transport(fake),
             limits,
         );
@@ -1106,4 +1158,96 @@ async fn a_totp_submission_with_an_unknown_cookie_still_takes_its_address_token(
         "the 61st login submission from the unit"
     );
     assert!(fake.calls().is_empty());
+}
+
+#[tokio::test]
+async fn an_address_limit_refills_on_the_holdings_clock() {
+    let fake = Fake::new(false);
+    let clock = manual_clock();
+    let front = Front::on_clock(
+        &fake,
+        Limits {
+            login_per_unit: 1,
+            ..Limits::default()
+        },
+        &clock,
+    );
+    let first = front.password(HOME, "plain@x.test", "right").await;
+    assert_eq!(first.status, StatusCode::OK, "the first is admitted");
+    let refused = front.password(HOME, "plain@x.test", "right").await;
+    assert_eq!(
+        (refused.status, refused.code()),
+        (StatusCode::TOO_MANY_REQUESTS, "rate"),
+        "the burst of one is spent"
+    );
+    clock.advance(fbx_budget::SIGN_IN_WINDOW.saturating_sub(Duration::from_millis(1)));
+    let early = front.password(HOME, "plain@x.test", "right").await;
+    assert_eq!(
+        (early.status, early.code()),
+        (StatusCode::TOO_MANY_REQUESTS, "rate"),
+        "1 ms short of the minute on the holdings clock"
+    );
+    clock.advance(Duration::from_millis(1));
+    let refilled = front.password(HOME, "plain@x.test", "right").await;
+    assert_eq!(
+        refilled.status,
+        StatusCode::OK,
+        "a minute on the holdings clock refills the bucket: {}",
+        refilled.body
+    );
+    assert_eq!(fake.count("POST /self-service/login"), 2);
+}
+
+#[tokio::test]
+async fn a_failure_window_ends_on_the_holdings_clock() {
+    let fake = Fake::new(false);
+    let clock = manual_clock();
+    let front = Front::on_clock(&fake, Limits::default(), &clock);
+    for _ in 0..fbx_budget::SIGN_IN_FAILURES {
+        assert_eq!(
+            front.password(HOME, "two@x.test", "wrong").await.status,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let refused = front.password(HOME, "two@x.test", "wrong").await;
+    assert_eq!(
+        (refused.status, refused.code()),
+        (StatusCode::TOO_MANY_REQUESTS, "rate"),
+        "the failures fill the window"
+    );
+    clock.advance(fbx_budget::SIGN_IN_WINDOW);
+    let next = front.password(HOME, "two@x.test", "wrong").await;
+    assert_eq!(
+        next.status,
+        StatusCode::BAD_REQUEST,
+        "the window ends on the holdings clock and the next reaches Kratos: {}",
+        next.body
+    );
+    assert_eq!(fake.count("POST /self-service/login"), 6);
+}
+
+#[tokio::test]
+async fn a_remembered_session_ages_on_the_holdings_clock() {
+    let fake = Fake::new(false);
+    let clock = manual_clock();
+    let front = Front::on_clock(&fake, Limits::default(), &clock);
+    clock.advance(fbx_budget::SIGN_IN_WINDOW);
+    let plain = front.password(HOME, "plain@x.test", "right").await;
+    assert_eq!(plain.status, StatusCode::OK);
+    let cookie = plain.cookie();
+    clock.advance(fbx_budget::KRATOS_SESSION_LIFESPAN.saturating_sub(Duration::from_millis(1)));
+    let found = front.totp(HOME, &cookie, RIGHT_CODE).await;
+    assert_eq!(
+        found.status,
+        StatusCode::OK,
+        "1 ms short of the lifespan the TOTP step finds the identity: {}",
+        found.body
+    );
+    clock.advance(Duration::from_millis(1));
+    let aged = front.totp(HOME, &cookie, RIGHT_CODE).await;
+    assert_eq!(
+        (aged.status, aged.code()),
+        (StatusCode::UNAUTHORIZED, "session"),
+        "at the lifespan on the holdings clock the cookie is forgotten"
+    );
 }
