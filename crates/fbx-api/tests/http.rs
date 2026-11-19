@@ -12,6 +12,7 @@ use aws_sdk_s3::types::{
     ObjectLockRule,
 };
 use ed25519_dalek::{Signer, SigningKey};
+use fbx_api::auth::Holdings;
 use fbx_api::http::{App, AppConfig, CsrfKeys, SessionConfig, Startup, TrustedHop};
 use fbx_api::keys::{Fence, FenceHook, FencePoint, Keys, MasterKey, Permissions, Scope};
 use fbx_api::signing::{hex, sign};
@@ -3079,6 +3080,85 @@ async fn ticking<T, F: std::future::Future<Output = T>>(clock: &Arc<ManualClock>
     running.store(false, Ordering::SeqCst);
     ticker.await.expect("the ticker stops");
     out
+}
+
+#[tokio::test]
+async fn the_apps_holdings_clock_is_the_service_clock() {
+    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+    let s = serve_on(parts().await, Arc::clone(&clock)).await;
+    let before = Holdings::monotonic(&s.app);
+    assert_eq!(
+        before,
+        clock.monotonic(),
+        "the holdings clock reads the service clock"
+    );
+    clock.advance(fbx_budget::SIGN_IN_WINDOW);
+    assert_eq!(
+        Holdings::monotonic(&s.app),
+        before + fbx_budget::SIGN_IN_WINDOW,
+        "a step of the service clock moves the holdings clock by the same step"
+    );
+}
+
+#[tokio::test]
+async fn the_faucet_day_is_the_service_clocks_day() {
+    const DAY: u64 = 86_400_000_000;
+    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+    let (s, key) = ticking(
+        &clock,
+        Box::pin(async {
+            let s = serve_on(parts().await, Arc::clone(&clock)).await;
+            s.app.open_account(A).await.expect("provisioned");
+            let key = s.key(A, Scope::Trade, &[]).await;
+            (s, key)
+        }),
+    )
+    .await;
+    let midnight = (now_micros().get() / DAY + 2) * DAY;
+    clock.set_now(UtcMicros::new(midnight - 600_000_000));
+    let (status, v) = ticking(&clock, s.call(&key, "POST", "/v1/faucet", Value::Null)).await;
+    assert_eq!(
+        (status, v["reply"].as_str()),
+        (200, Some("done")),
+        "ten minutes before midnight: {v}"
+    );
+    let (status, v) = s.call(&key, "POST", "/v1/faucet", Value::Null).await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (409, Some("faucet_used")),
+        "a second claim the same service-clock day: {v}"
+    );
+    clock.set_now(UtcMicros::new(midnight));
+    let (status, v) = ticking(&clock, s.call(&key, "POST", "/v1/faucet", Value::Null)).await;
+    assert_eq!(
+        (status, v["reply"].as_str()),
+        (200, Some("done")),
+        "midnight on the service clock starts a new day: {v}"
+    );
+    let admin = connect(&s.parts.journal_admin).await;
+    let credits: Vec<(u64, UtcMicros)> = journal_records(&admin)
+        .await
+        .iter()
+        .filter(|r| r.account == Some(A))
+        .filter_map(|r| match r.body {
+            Body::FaucetCredit { day, .. } => Some((u64::from(day), r.time)),
+            _ => None,
+        })
+        .collect();
+    for (day, time) in &credits {
+        assert_eq!(
+            *day,
+            fbx_server::utc_day(*time),
+            "each credit's day is the UTC day of its record's time"
+        );
+    }
+    let days: Vec<u64> = credits.iter().map(|(day, _)| *day).collect();
+    let today = midnight / DAY;
+    assert_eq!(
+        days,
+        [today - 1, today],
+        "each credit's day is the service clock's UTC day at its claim"
+    );
 }
 
 #[tokio::test]
@@ -7663,6 +7743,39 @@ async fn withdrawal_rate_limit_is_shared_by_routes_and_isolated_by_account() {
         .call(&b, "POST", "/v1/withdrawals", withdrawal("0.001"))
         .await;
     assert_eq!(status, 201, "{answer}");
+}
+
+#[tokio::test]
+async fn the_withdrawal_limit_refills_on_the_service_clock() {
+    let clock = Arc::new(ManualClock::new(now_micros(), HEALTHY));
+    let (s, _) =
+        funded_withdrawal_fixture_with_rate(false, false, false, Arc::clone(&clock), 1).await;
+    let key = s.withdraw_key(A, &["127.0.0.1/32"]).await;
+    let body = |client_id: u64| {
+        let mut b = withdrawal("0.01");
+        b["client_id"] = json!(client_id);
+        b
+    };
+    let (status, first) = ticking(&clock, s.call(&key, "POST", "/v1/withdrawals", body(1))).await;
+    assert_eq!(status, 201, "{first}");
+    let before = s.app.journal_head().await.expect("head");
+    let (status, answer) = s.call(&key, "POST", "/v1/withdrawals", body(2)).await;
+    assert_eq!(
+        (status, answer["code"].as_str()),
+        (429, Some("rate")),
+        "on a still service clock the burst of one is spent: {answer}"
+    );
+    assert_eq!(s.app.journal_head().await.expect("head"), before);
+    clock.advance(fbx_budget::WITHDRAWAL_WINDOW);
+    s.app
+        .journal_head()
+        .await
+        .expect("the loop takes a turn on the moved clock and beats");
+    let (status, third) = ticking(&clock, s.call(&key, "POST", "/v1/withdrawals", body(3))).await;
+    assert_eq!(
+        status, 201,
+        "a minute on the service clock refills the limit: {third}"
+    );
 }
 
 #[tokio::test]
