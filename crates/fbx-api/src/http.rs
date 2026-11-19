@@ -32,6 +32,7 @@ use crate::service::{BackupSource, Refusal, Service, ServiceConfig};
 use crate::signing::{self, Headers, SignError};
 
 const TICK: Duration = fbx_budget::TICK;
+const REQUESTS_PER_TURN: usize = fbx_budget::REQUESTS_PER_TURN;
 const PAGE_MAX: u64 = fbx_budget::HISTORY_PAGE_MAX;
 const PENDING_PAGE: usize = 100;
 const BUCKETS_BEFORE_SWEEP: usize = fbx_budget::ADDRESS_BUCKETS_BEFORE_SWEEP;
@@ -115,6 +116,8 @@ pub struct AppConfig {
     pub sessions: Option<SessionConfig>,
     /// The bound on each database call a request makes: `LOOKUP_BOUND`.
     pub lookup_bound: Duration,
+    /// The commands the service task's queue holds: `REQUEST_QUEUE` (spec 1s section 3).
+    pub request_queue: usize,
 }
 
 /// The hop that appends the client's address to `X-Forwarded-For` (spec 1 part 2, "The client's
@@ -1168,7 +1171,11 @@ type KeyManagement = governor::RateLimiter<
 struct AppState {
     #[cfg(feature = "test-util")]
     answer_wait_for_test: Mutex<Option<Duration>>,
+    #[cfg(feature = "test-util")]
+    turns: Arc<Mutex<Vec<(u64, u64)>>>,
     cause: Arc<Mutex<Option<String>>>,
+    stop: watch::Sender<bool>,
+    ended: watch::Receiver<Option<Ended>>,
     commands: mpsc::Sender<Command>,
     acknowledged: watch::Receiver<Option<Position>>,
     markets: watch::Receiver<Markets>,
@@ -1613,6 +1620,9 @@ fn check_rate_config(config: &AppConfig) -> Result<(), String> {
     if config.withdrawal_per_minute == 0 {
         return Err("withdrawal_per_minute must be above 0".to_owned());
     }
+    if config.request_queue == 0 {
+        return Err("request_queue must be above 0".to_owned());
+    }
     Ok(())
 }
 
@@ -1967,7 +1977,8 @@ impl App {
             .await
             .map_err(|e| format!("key catch-up: {e}"))?;
         let generation = format!("{current:032x}");
-        let (commands, rx) = mpsc::channel(1_024);
+        let (commands, rx) = mpsc::channel(config.request_queue);
+        let wakes = Arc::clone(&clock);
         let ticks = Arc::clone(&clock);
         let mono: Mono = Arc::new(move || ticks.monotonic());
         let key_clock = MonoClock(Arc::clone(&mono));
@@ -1983,34 +1994,26 @@ impl App {
                 .await
                 .map_err(|e| format!("key catch-up revocation: {e}"))?;
         }
-        let (ack_tx, acknowledged) =
-            watch::channel(service.writer().acknowledged().map(|c| c.position));
-        let (gate_tx, gate) = watch::channel(gate_of(&service));
-        let (markets_tx, markets) = watch::channel(service.writer().markets());
-        let (beat_tx, beat) = watch::channel((
-            mono(),
-            mono().saturating_add(service.writer().lease_remaining()),
-        ));
-        let cause = Arc::new(Mutex::new(None));
-        tokio::spawn(run(
-            service,
-            rx,
-            ack_tx,
-            gate_tx,
-            (beat_tx, Arc::clone(&mono)),
-            markets_tx,
-            Arc::clone(&cause),
-        ));
+        let (out, watches) = Outlets::new(&service, &mono);
+        let (stop, stop_rx) = watch::channel(false);
+        let cause = Arc::clone(&out.cause);
+        #[cfg(feature = "test-util")]
+        let turns = Arc::clone(&out.turns);
+        tokio::spawn(run(service, wakes, rx, stop_rx, out));
         let app = Self {
             state: Arc::new(AppState {
                 #[cfg(feature = "test-util")]
                 answer_wait_for_test: Mutex::new(None),
+                #[cfg(feature = "test-util")]
+                turns,
                 cause,
+                stop,
+                ended: watches.ended,
                 commands,
-                acknowledged,
-                markets,
-                gate,
-                beat,
+                acknowledged: watches.acknowledged,
+                markets: watches.markets,
+                gate: watches.gate,
+                beat: watches.beat,
                 mono,
                 peers: Mutex::new(Buckets::default()),
                 keys,
@@ -2237,12 +2240,62 @@ impl App {
     pub async fn stopped(&self) -> String {
         let mut gate = self.state.gate.clone();
         let _ = gate.wait_for(|g| *g == Gate::Stopped).await;
+        cause_text(&self.state.cause)
+    }
+
+    /// Stops the service loop and waits for its end (spec 1s section 1, item 4). The loop takes
+    /// no request and starts no step after it reads the signal; it answers every waiting answer
+    /// and queued command `stopped`, closes the gate, and gives the lease back if the writer was
+    /// still running. A second call gives the same result.
+    ///
+    /// # Errors
+    ///
+    /// Fails with the text [`App::stopped`]'s arm gives, after "the writer stopped: ", if the
+    /// writer had stopped, so it kept its lease; with the error if the release failed; and if the
+    /// service task ended with no result.
+    pub async fn shutdown(&self) -> Result<(), String> {
+        self.state.stop.send_replace(true);
+        let mut ended = self.state.ended.clone();
+        let end = ended
+            .wait_for(Option::is_some)
+            .await
+            .map_err(|_e| "the service task ended with no result".to_owned())?
+            .clone();
+        match end {
+            Some(Ended::Released) => Ok(()),
+            Some(Ended::ReleaseFailed(e)) => Err(format!("the lease was not released: {e}")),
+            Some(Ended::Stopped(cause)) => Err(format!("the writer stopped: {cause}")),
+            None => Err("the service task ended with no result".to_owned()),
+        }
+    }
+
+    /// The commands waiting in the service task's queue. It only reads.
+    #[cfg(feature = "test-util")]
+    #[must_use]
+    pub fn queued_for_test(&self) -> usize {
         self.state
-            .cause
+            .commands
+            .max_capacity()
+            .saturating_sub(self.state.commands.capacity())
+    }
+
+    /// One pair for each command the service loop took: its turn's number, and the scheduled
+    /// steps run so far (spec 1s section 3, item 6). It only reads.
+    #[cfg(feature = "test-util")]
+    #[must_use]
+    pub fn request_turns_for_test(&self) -> Vec<(u64, u64)> {
+        self.state
+            .turns
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
-            .unwrap_or_else(|| "its lease lapsed or the service task ended".to_owned())
+    }
+
+    /// Whether the service loop has ended: it has sent its end result, or its sender is gone.
+    #[cfg(feature = "test-util")]
+    #[must_use]
+    pub fn loop_ended_for_test(&self) -> bool {
+        self.state.ended.borrow().is_some() || self.state.ended.has_changed().is_err()
     }
 
     /// Serves the routes on `listener` until it fails. The routes read each client's address
@@ -2384,110 +2437,599 @@ fn read_command<C: Clock + 'static, F: Feed>(
     ));
 }
 
-async fn run<C: Clock + 'static, F: Feed>(
-    mut service: Service<C, F>,
-    mut rx: mpsc::Receiver<Command>,
+/// How the service loop ended, which [`App::shutdown`] gives (spec 1s section 1).
+#[derive(Debug, Clone)]
+enum Ended {
+    Released,
+    ReleaseFailed(String),
+    Stopped(String),
+}
+
+/// What the service loop publishes to the API: its watches, its cause of a stop, its end, and
+/// for tests the turn of each request it takes.
+struct Outlets {
     acked: watch::Sender<Option<Position>>,
     gate: watch::Sender<Gate>,
-    (beat, mono): (watch::Sender<(Duration, Duration)>, Mono),
+    beat: watch::Sender<(Duration, Duration)>,
+    mono: Mono,
     markets: watch::Sender<Markets>,
     cause: Arc<Mutex<Option<String>>>,
+    ended: watch::Sender<Option<Ended>>,
+    #[cfg(feature = "test-util")]
+    turns: Arc<Mutex<Vec<(u64, u64)>>>,
+}
+
+/// The API's ends of the service loop's watches.
+struct Watches {
+    acknowledged: watch::Receiver<Option<Position>>,
+    gate: watch::Receiver<Gate>,
+    markets: watch::Receiver<Markets>,
+    beat: watch::Receiver<(Duration, Duration)>,
+    ended: watch::Receiver<Option<Ended>>,
+}
+
+impl Outlets {
+    fn new<C: Clock + 'static, F: Feed>(service: &Service<C, F>, mono: &Mono) -> (Self, Watches) {
+        let (acked, acknowledged) =
+            watch::channel(service.writer().acknowledged().map(|c| c.position));
+        let (gate, gate_rx) = watch::channel(gate_of(service));
+        let (markets, markets_rx) = watch::channel(service.writer().markets());
+        let (beat, beat_rx) = watch::channel((
+            mono(),
+            mono().saturating_add(service.writer().lease_remaining()),
+        ));
+        let (ended, ended_rx) = watch::channel(None);
+        let out = Self {
+            acked,
+            gate,
+            beat,
+            mono: Arc::clone(mono),
+            markets,
+            cause: Arc::new(Mutex::new(None)),
+            ended,
+            #[cfg(feature = "test-util")]
+            turns: Arc::new(Mutex::new(Vec::new())),
+        };
+        let watches = Watches {
+            acknowledged,
+            gate: gate_rx,
+            markets: markets_rx,
+            beat: beat_rx,
+            ended: ended_rx,
+        };
+        (out, watches)
+    }
+}
+
+fn cause_text(cause: &Mutex<Option<String>>) -> String {
+    cause
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+        .unwrap_or_else(|| "its lease lapsed or the service task ended".to_owned())
+}
+
+enum Woke {
+    Stop,
+    Wake,
+    Command(Box<Command>),
+}
+
+/// The service loop (spec 1s section 3). Each turn yields to the runtime, then reads the stop
+/// signal, then steps if the clock's wake is due and the loop has not stopped, then takes at
+/// most `REQUESTS_PER_TURN` queued commands, then publishes; a turn that did neither waits for
+/// the stop, the wake or a command, in that order.
+async fn run<C: Clock + 'static, F: Feed>(
+    mut service: Service<C, F>,
+    clock: C,
+    mut rx: mpsc::Receiver<Command>,
+    mut stop: watch::Receiver<bool>,
+    out: Outlets,
 ) {
-    let mut tick = tokio::time::interval(TICK);
     let mut pending: Vec<PendingAnswer> = Vec::new();
     let mut stopped = false;
+    let mut next_wake = clock.monotonic();
     #[cfg(feature = "test-util")]
     let mut replies_paused = false;
+    let (mut turn, mut steps) = (0_u64, 0_u64);
     loop {
-        tokio::select! {
-            command = rx.recv() => {
-                let Some(command) = command else { break };
-                match command {
-                    _ if stopped => command.reply(Err(Fail::Stopped)),
-                    #[cfg(feature = "test-util")]
-                    Command::PauseRepliesForTest { paused, reply } => { replies_paused = paused; let _ = reply.send(()); }
-                    #[cfg(feature = "test-util")]
-                    Command::ReplaceWriterForTest { writer, reply } => { service.replace_writer_for_test(*writer); let _ = reply.send(()); }
-                    #[cfg(feature = "test-util")]
-                    command @ (Command::CustodyAddressPaused { .. } | Command::AddressRequestsPaused { .. }) => paused_for_test(&mut service, command).await,
-                    Command::CustodyLease { holder, reply } => { let _ = reply.send(custody_lease_answer(&mut service, holder).await); }
-                    Command::CustodyAddressAnswer { holder, token, account, rail, address, reply } => {
-                        let _ = reply.send(custody_address_answer(&mut service, holder, token, account, &rail, address).await);
-                    }
-                    Command::CustodyAddress { holder, token, account, rail, address, reply } => { let _ = reply.send(service.custody_address(holder, token, account, &rail, address).await); }
-                    Command::CustodyCreditAnswer { holder, token, rail, identity, block, origin, reply } => { let _ = reply.send(custody_credit_answer(&mut service, holder, token, &rail, identity, block, origin).await); }
-                    Command::CustodyRemovedAnswer { holder, token, identity, occurrence, reply } => { let _ = reply.send(custody_removed_answer(&mut service, holder, token, identity, occurrence).await); }
-                    Command::CustodyPreparedAnswer { holder, token, event, reply } => { let _ = reply.send(custody_prepared_answer(&mut service, holder, token, event).await); }
-                    Command::CustodyBroadcastAnswer { holder, token, id, attempt, result, reason, reply } => { let _ = reply.send(custody_broadcast_answer(&mut service, holder, token, id, attempt, result, reason).await); }
-                    Command::CustodySentAnswer { holder, token, id, attempt, txid, reply } => { let _ = reply.send(custody_sent_answer(&mut service, holder, token, id, attempt, txid).await); }
-                    Command::CustodyCompletedAnswer { holder, token, id, landing, reply } => { let _ = reply.send(custody_completed_answer(&mut service, holder, token, id, landing).await); }
-                    Command::CustodyReopenedAnswer { holder, token, id, attempt, occurrence, reply } => { let _ = reply.send(custody_reopened_answer(&mut service, holder, token, id, attempt, occurrence).await); }
-                    Command::CustodyPaidTwiceAnswer { holder, token, id, landing, amount, reply } => { let _ = reply.send(custody_paid_twice_answer(&mut service, holder, token, id, landing, amount).await); }
-                    Command::CustodyPaidTwiceReversedAnswer { holder, token, id, attempt, occurrence, reply } => { let _ = reply.send(custody_paid_twice_reversed_answer(&mut service, holder, token, id, attempt, occurrence).await); }
-                    Command::CustodyFailedAnswer { holder, token, id, proof, network_fee, reply } => { let _ = reply.send(custody_failed_answer(&mut service, holder, token, id, proof, network_fee).await); }
-                    Command::CustodyFailureReversedAnswer { holder, token, id, occurrence, reply } => { let _ = reply.send(custody_failure_reversed_answer(&mut service, holder, token, id, occurrence).await); }
-                    Command::CustodyCursorAnswer { holder, token, rail, feed, position, reply } => { let _ = reply.send(custody_cursor_answer(&mut service, holder, token, &rail, feed, position).await); }
-                    Command::CustodyCutAnswer { holder, token, asset, reply } => { let _ = reply.send(custody_cut_answer(&mut service, holder, token, asset).await); }
-                    Command::CustodyReconcileAnswer { holder, token, asset, cut, reading, reply } => { let _ = reply.send(custody_reconcile_answer(&mut service, holder, token, asset, cut, reading).await); }
-                    command @ (Command::Watch { .. } | Command::Withdrawals { .. } | Command::Cursors { .. } | Command::Journal { .. } | Command::ReferencePrice { .. } | Command::RailState { .. } | Command::CustodyRailPauseAnswer { .. } | Command::CustodyFundingStopAnswer { .. } | Command::CustodyAuthorizeAnswer { .. }) => custody_command(&mut service, command).await,
-                    Command::CustodyPendingAnswer { holder, token, rail, deposits, attempts, reply } => { let _ = reply.send(custody_pending_answer(&mut service, holder, token, &rail, deposits, attempts).await); }
-                    Command::OperatorHouseAddressAnswer { rail, address, reply } => { let _ = reply.send(operator_house_address(&mut service, &rail, address).await); }
-                    Command::OperatorSuspenseCreditAnswer { identity, occurrence, account, operator, evidence, reply } => { let _ = reply.send(operator_suspense_credit(&mut service, identity, occurrence, account, operator, evidence).await); }
-                    Command::OperatorHouseAdjustAnswer { event, reply } => { let _ = reply.send(operator_house_adjust(&mut service, event).await); }
-                    Command::OperatorLimitsChangeAnswer { event, reply } => { let _ = reply.send(operator_limits_change(&mut service, event).await); }
-                    Command::PendingDepositAnswers { reply } => { let _ = reply.send(pending.iter().filter(|(_, answer, _)| answer.deposit.is_some()).count()); }
-                    Command::AddressRequests { rail, reply } => { let _ = reply.send(address_requests(&service, &rail)); }
-                    Command::JournalHead { reply } => { let _ = reply.send(service.writer().head()); }
-                    Command::ConfigurePrimary { reply } => { service.configure_primary(); let _ = reply.send(()); }
-                    Command::ConfigureBackup { bucket, reply } => { service.configure_backup(bucket); let _ = reply.send(()); }
-                    Command::VerifiedRun { position, hash, reply } => { let _ = reply.send(Ok(service.verified_run(position, hash))); }
-                    Command::PublishVerifiedRun { position, hash, reply } => { let _ = reply.send(service.publish_verified_run(position, hash)); }
-                    Command::VerifiedRunPosition { reply } => { let _ = reply.send(service.verified_run_position()); }
-                    Command::SegmentDefinitions { generation, after, through, limit, reply } => { let _ = reply.send(service.segment_definitions(generation, after, through, limit).await); }
-                    Command::ChangeScopes { change, reply } => { let _ = reply.send(service.change_key_scopes(change).await.map_err(|e| e.to_string())); }
-                    Command::RevokeKey { account, id, reply } => { let _ = reply.send(service.revoke_key(account, id).await.map_err(|e| e.to_string())); }
-                    Command::CreateKey { creation, reply } => { let _ = reply.send(create_key_answer(&mut service, creation).await); }
-                    Command::CancelWithdrawal { account, id, reply } => cancel_withdrawal_result(&mut pending, reply, service.cancel_withdrawal(account, id).await, service.writer().head(), id),
-                    Command::Withdrawal { account, rail, to, amount, client_id, reply } => withdrawal_result(&mut pending, reply, service.withdrawal(account, &rail, to, amount, client_id).await, service.writer().head()),
-                    Command::Write { request, reply } => queued_write(&mut service, request, reply, &mut pending, &cause).await,
-                    Command::Read { reply, .. } if service.outage() => refuse_outage_read(reply),
-                    Command::Read { account, read: Read::DepositAddress(rail), reply } => {
-                        let status = if service.request_address(account, &rail).is_ok() { StatusCode::OK } else { StatusCode::BAD_REQUEST };
-                        let deposit = (status == StatusCode::OK).then_some((account, rail));
-                        let body = if status == StatusCode::OK { json!({"state": "pending"}) } else { json!({"code": "rail"}) };
-                        pending.push((reply, Answer { status, body, watermark: service.writer().head(), deposit }, false));
-                    }
-                    Command::Read { account, read, reply } => read_command(&mut service, account, &read, reply, &mut pending),
-                }
+        tokio::task::consume_budget().await;
+        if *stop.borrow() {
+            break;
+        }
+        turn = turn.saturating_add(1);
+        let mut busy = false;
+        if !stopped && clock.monotonic() >= next_wake {
+            busy = true;
+            if let Err(e) = service.step().await {
+                *out.cause.lock().unwrap_or_else(PoisonError::into_inner) = Some(e.to_string());
+                stopped = true;
             }
-            _ = tick.tick(), if !stopped => {
-                if let Err(e) = service.step().await {
-                    *cause.lock().unwrap_or_else(PoisonError::into_inner) = Some(e.to_string());
-                    stopped = true;
-                }
+            steps = steps.saturating_add(1);
+            next_wake = clock.monotonic().saturating_add(TICK);
+            if *stop.borrow() {
+                break;
             }
         }
-        publish_service(&service, &mono, &beat, &markets);
+        let mut commands = Vec::new();
+        while commands.len() < REQUESTS_PER_TURN {
+            match rx.try_recv() {
+                Ok(command) => commands.push(command),
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => return,
+            }
+        }
+        if !busy && commands.is_empty() {
+            let woke = tokio::select! {
+                biased;
+                Ok(_) = stop.wait_for(|s| *s) => Woke::Stop,
+                () = clock.wake_at(next_wake), if !stopped => Woke::Wake,
+                command = rx.recv() => match command {
+                    Some(command) => Woke::Command(Box::new(command)),
+                    None => return,
+                },
+            };
+            match woke {
+                Woke::Stop | Woke::Wake => continue,
+                Woke::Command(command) => commands.push(*command),
+            }
+        }
+        for command in commands {
+            #[cfg(feature = "test-util")]
+            out.turns
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((turn, steps));
+            dispatch(
+                &mut service,
+                command,
+                stopped,
+                &mut pending,
+                &out.cause,
+                #[cfg(feature = "test-util")]
+                &mut replies_paused,
+            )
+            .await;
+        }
+        publish_service(&service, &out.mono, &out.beat, &out.markets);
         stopped = stopped || service.writer().is_stopped();
         if stopped {
-            fail_and_gate(&mut pending, &gate, true);
+            fail_and_gate(&mut pending, &out.gate, true);
             continue;
         }
-        acked.send_replace(service.writer().acknowledged().map(|c| c.position));
+        out.acked
+            .send_replace(service.writer().acknowledged().map(|c| c.position));
         if service.outage() {
-            fail_and_gate(&mut pending, &gate, false);
+            fail_and_gate(&mut pending, &out.gate, false);
             continue;
         }
         if !service.writer().lease_valid() {
-            gate.send_replace(Gate::Stopped);
+            out.gate.send_replace(Gate::Stopped);
             continue;
         }
-        gate.send_replace(Gate::Open);
+        out.gate.send_replace(Gate::Open);
         #[cfg(feature = "test-util")]
         if replies_paused {
             continue;
         }
         pending = release_ready(&mut service, pending);
+    }
+    finish(service, rx, pending, stopped, out).await;
+}
+
+/// The loop's last act on a stop signal (spec 1s section 1, item 4): no command is taken after
+/// it, every answer still waiting and every queued command is answered stopped, and the lease is
+/// given back only while the loop is running.
+async fn finish<C: Clock + 'static, F: Feed>(
+    service: Service<C, F>,
+    mut rx: mpsc::Receiver<Command>,
+    mut pending: Vec<PendingAnswer>,
+    stopped: bool,
+    out: Outlets,
+) {
+    rx.close();
+    fail_pending(&mut pending, true);
+    while let Ok(command) = rx.try_recv() {
+        command.reply(Err(Fail::Stopped));
+    }
+    let lapsed = *out.gate.borrow() == Gate::Stopped;
+    out.gate.send_replace(Gate::Stopped);
+    let ended = if stopped || service.writer().is_stopped() || lapsed {
+        Ended::Stopped(cause_text(&out.cause))
+    } else {
+        match service.release().await {
+            Ok(()) => Ended::Released,
+            Err(e) => Ended::ReleaseFailed(e.to_string()),
+        }
+    };
+    out.ended.send_replace(Some(ended));
+}
+
+#[expect(clippy::too_many_lines, reason = "one arm for each command")]
+async fn dispatch<C: Clock + 'static, F: Feed>(
+    service: &mut Service<C, F>,
+    command: Command,
+    stopped: bool,
+    pending: &mut Vec<PendingAnswer>,
+    cause: &Arc<Mutex<Option<String>>>,
+    #[cfg(feature = "test-util")] replies_paused: &mut bool,
+) {
+    match command {
+        _ if stopped => command.reply(Err(Fail::Stopped)),
+        #[cfg(feature = "test-util")]
+        Command::PauseRepliesForTest { paused, reply } => {
+            *replies_paused = paused;
+            let _ = reply.send(());
+        }
+        #[cfg(feature = "test-util")]
+        Command::ReplaceWriterForTest { writer, reply } => {
+            service.replace_writer_for_test(*writer);
+            let _ = reply.send(());
+        }
+        #[cfg(feature = "test-util")]
+        command
+        @ (Command::CustodyAddressPaused { .. } | Command::AddressRequestsPaused { .. }) => {
+            paused_for_test(service, command).await;
+        }
+        Command::CustodyLease { holder, reply } => {
+            let _ = reply.send(custody_lease_answer(service, holder).await);
+        }
+        Command::CustodyAddressAnswer {
+            holder,
+            token,
+            account,
+            rail,
+            address,
+            reply,
+        } => {
+            let _ = reply.send(
+                custody_address_answer(service, holder, token, account, &rail, address).await,
+            );
+        }
+        Command::CustodyAddress {
+            holder,
+            token,
+            account,
+            rail,
+            address,
+            reply,
+        } => {
+            let _ = reply.send(
+                service
+                    .custody_address(holder, token, account, &rail, address)
+                    .await,
+            );
+        }
+        Command::CustodyCreditAnswer {
+            holder,
+            token,
+            rail,
+            identity,
+            block,
+            origin,
+            reply,
+        } => {
+            let _ = reply.send(
+                custody_credit_answer(service, holder, token, &rail, identity, block, origin).await,
+            );
+        }
+        Command::CustodyRemovedAnswer {
+            holder,
+            token,
+            identity,
+            occurrence,
+            reply,
+        } => {
+            let _ = reply
+                .send(custody_removed_answer(service, holder, token, identity, occurrence).await);
+        }
+        Command::CustodyPreparedAnswer {
+            holder,
+            token,
+            event,
+            reply,
+        } => {
+            let _ = reply.send(custody_prepared_answer(service, holder, token, event).await);
+        }
+        Command::CustodyBroadcastAnswer {
+            holder,
+            token,
+            id,
+            attempt,
+            result,
+            reason,
+            reply,
+        } => {
+            let _ = reply.send(
+                custody_broadcast_answer(service, holder, token, id, attempt, result, reason).await,
+            );
+        }
+        Command::CustodySentAnswer {
+            holder,
+            token,
+            id,
+            attempt,
+            txid,
+            reply,
+        } => {
+            let _ =
+                reply.send(custody_sent_answer(service, holder, token, id, attempt, txid).await);
+        }
+        Command::CustodyCompletedAnswer {
+            holder,
+            token,
+            id,
+            landing,
+            reply,
+        } => {
+            let _ = reply.send(custody_completed_answer(service, holder, token, id, landing).await);
+        }
+        Command::CustodyReopenedAnswer {
+            holder,
+            token,
+            id,
+            attempt,
+            occurrence,
+            reply,
+        } => {
+            let _ = reply.send(
+                custody_reopened_answer(service, holder, token, id, attempt, occurrence).await,
+            );
+        }
+        Command::CustodyPaidTwiceAnswer {
+            holder,
+            token,
+            id,
+            landing,
+            amount,
+            reply,
+        } => {
+            let _ = reply
+                .send(custody_paid_twice_answer(service, holder, token, id, landing, amount).await);
+        }
+        Command::CustodyPaidTwiceReversedAnswer {
+            holder,
+            token,
+            id,
+            attempt,
+            occurrence,
+            reply,
+        } => {
+            let _ = reply.send(
+                custody_paid_twice_reversed_answer(service, holder, token, id, attempt, occurrence)
+                    .await,
+            );
+        }
+        Command::CustodyFailedAnswer {
+            holder,
+            token,
+            id,
+            proof,
+            network_fee,
+            reply,
+        } => {
+            let _ = reply
+                .send(custody_failed_answer(service, holder, token, id, proof, network_fee).await);
+        }
+        Command::CustodyFailureReversedAnswer {
+            holder,
+            token,
+            id,
+            occurrence,
+            reply,
+        } => {
+            let _ = reply.send(
+                custody_failure_reversed_answer(service, holder, token, id, occurrence).await,
+            );
+        }
+        Command::CustodyCursorAnswer {
+            holder,
+            token,
+            rail,
+            feed,
+            position,
+            reply,
+        } => {
+            let _ = reply
+                .send(custody_cursor_answer(service, holder, token, &rail, feed, position).await);
+        }
+        Command::CustodyCutAnswer {
+            holder,
+            token,
+            asset,
+            reply,
+        } => {
+            let _ = reply.send(custody_cut_answer(service, holder, token, asset).await);
+        }
+        Command::CustodyReconcileAnswer {
+            holder,
+            token,
+            asset,
+            cut,
+            reading,
+            reply,
+        } => {
+            let _ = reply
+                .send(custody_reconcile_answer(service, holder, token, asset, cut, reading).await);
+        }
+        command @ (Command::Watch { .. }
+        | Command::Withdrawals { .. }
+        | Command::Cursors { .. }
+        | Command::Journal { .. }
+        | Command::ReferencePrice { .. }
+        | Command::RailState { .. }
+        | Command::CustodyRailPauseAnswer { .. }
+        | Command::CustodyFundingStopAnswer { .. }
+        | Command::CustodyAuthorizeAnswer { .. }) => custody_command(service, command).await,
+        Command::CustodyPendingAnswer {
+            holder,
+            token,
+            rail,
+            deposits,
+            attempts,
+            reply,
+        } => {
+            let _ = reply.send(
+                custody_pending_answer(service, holder, token, &rail, deposits, attempts).await,
+            );
+        }
+        Command::OperatorHouseAddressAnswer {
+            rail,
+            address,
+            reply,
+        } => {
+            let _ = reply.send(operator_house_address(service, &rail, address).await);
+        }
+        Command::OperatorSuspenseCreditAnswer {
+            identity,
+            occurrence,
+            account,
+            operator,
+            evidence,
+            reply,
+        } => {
+            let _ = reply.send(
+                operator_suspense_credit(
+                    service, identity, occurrence, account, operator, evidence,
+                )
+                .await,
+            );
+        }
+        Command::OperatorHouseAdjustAnswer { event, reply } => {
+            let _ = reply.send(operator_house_adjust(service, event).await);
+        }
+        Command::OperatorLimitsChangeAnswer { event, reply } => {
+            let _ = reply.send(operator_limits_change(service, event).await);
+        }
+        Command::PendingDepositAnswers { reply } => {
+            let _ = reply.send(
+                pending
+                    .iter()
+                    .filter(|(_, answer, _)| answer.deposit.is_some())
+                    .count(),
+            );
+        }
+        Command::AddressRequests { rail, reply } => {
+            let _ = reply.send(address_requests(service, &rail));
+        }
+        Command::JournalHead { reply } => {
+            let _ = reply.send(service.writer().head());
+        }
+        Command::ConfigurePrimary { reply } => {
+            service.configure_primary();
+            let _ = reply.send(());
+        }
+        Command::ConfigureBackup { bucket, reply } => {
+            service.configure_backup(bucket);
+            let _ = reply.send(());
+        }
+        Command::VerifiedRun {
+            position,
+            hash,
+            reply,
+        } => {
+            let _ = reply.send(Ok(service.verified_run(position, hash)));
+        }
+        Command::PublishVerifiedRun {
+            position,
+            hash,
+            reply,
+        } => {
+            let _ = reply.send(service.publish_verified_run(position, hash));
+        }
+        Command::VerifiedRunPosition { reply } => {
+            let _ = reply.send(service.verified_run_position());
+        }
+        Command::SegmentDefinitions {
+            generation,
+            after,
+            through,
+            limit,
+            reply,
+        } => {
+            let _ = reply.send(
+                service
+                    .segment_definitions(generation, after, through, limit)
+                    .await,
+            );
+        }
+        Command::ChangeScopes { change, reply } => {
+            let _ = reply.send(
+                service
+                    .change_key_scopes(change)
+                    .await
+                    .map_err(|e| e.to_string()),
+            );
+        }
+        Command::RevokeKey { account, id, reply } => {
+            let _ = reply.send(
+                service
+                    .revoke_key(account, id)
+                    .await
+                    .map_err(|e| e.to_string()),
+            );
+        }
+        Command::CreateKey { creation, reply } => {
+            let _ = reply.send(create_key_answer(service, creation).await);
+        }
+        Command::CancelWithdrawal { account, id, reply } => cancel_withdrawal_result(
+            pending,
+            reply,
+            service.cancel_withdrawal(account, id).await,
+            service.writer().head(),
+            id,
+        ),
+        Command::Withdrawal {
+            account,
+            rail,
+            to,
+            amount,
+            client_id,
+            reply,
+        } => withdrawal_result(
+            pending,
+            reply,
+            service
+                .withdrawal(account, &rail, to, amount, client_id)
+                .await,
+            service.writer().head(),
+        ),
+        Command::Write { request, reply } => {
+            queued_write(service, request, reply, pending, cause).await;
+        }
+        Command::Read { reply, .. } if service.outage() => refuse_outage_read(reply),
+        Command::Read {
+            account,
+            read: Read::DepositAddress(rail),
+            reply,
+        } => {
+            let status = if service.request_address(account, &rail).is_ok() {
+                StatusCode::OK
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            let deposit = (status == StatusCode::OK).then_some((account, rail));
+            let body = if status == StatusCode::OK {
+                json!({"state": "pending"})
+            } else {
+                json!({"code": "rail"})
+            };
+            pending.push((
+                reply,
+                Answer {
+                    status,
+                    body,
+                    watermark: service.writer().head(),
+                    deposit,
+                },
+                false,
+            ));
+        }
+        Command::Read {
+            account,
+            read,
+            reply,
+        } => read_command(service, account, &read, reply, pending),
     }
 }
 

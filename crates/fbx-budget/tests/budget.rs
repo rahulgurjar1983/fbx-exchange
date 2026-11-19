@@ -10,10 +10,10 @@ use fbx_budget::{
     HISTORY_PAGE_MAX, INSTALL_BOUND, INSTALL_LEASE, KRATOS_BOUND, LAST_CLEAR_AGE,
     LEASE_ACQUIRE_BOUND, LEASE_CONNECT_BOUND, LOOKUP_BOUND, MAX_LEASE, MAX_SEAL_INTERVAL,
     MIN_LEASE, MIN_SEAL_INTERVAL, Op, PATHS, QUOTE_AGE, QUOTE_AHEAD, READING_MAX_AGE,
-    RECORDS_OUTAGE, REPLAY_CHUNK, REPLAY_CHUNK_BOUND, SAMPLE_EVERY, SESSION_BOUND, SIGN_IN_BOUND,
-    SIGNED_REQUEST_WINDOW, SKIPS_PER_STEP, SNAPSHOT_EVERY, SNAPSHOT_RETRY, STATEMENT_BOUND, Step,
-    TICK, TRUST_WAIT_LOG, Threshold, WEDGED, WRITER_TRANSACTION_BOUND, bucket_attempt, bucket_call,
-    op_bound, threshold, worst_gap,
+    RECORDS_OUTAGE, REPLAY_CHUNK, REPLAY_CHUNK_BOUND, REQUEST_QUEUE, REQUESTS_PER_TURN,
+    SAMPLE_EVERY, SESSION_BOUND, SIGN_IN_BOUND, SIGNED_REQUEST_WINDOW, SKIPS_PER_STEP,
+    SNAPSHOT_EVERY, SNAPSHOT_RETRY, STATEMENT_BOUND, Step, TICK, TRUST_WAIT_LOG, Threshold, WEDGED,
+    WRITER_TRANSACTION_BOUND, bucket_attempt, bucket_call, op_bound, threshold, worst_gap,
 };
 
 const fn ms(n: u64) -> Duration {
@@ -38,6 +38,8 @@ fn the_market_and_operational_timings_are_the_spec_values() {
     assert_eq!(WEDGED, ms(5_000), "server loop");
     assert_eq!(ANSWER_WAIT, ms(6_000), "rule 15");
     assert_eq!(SKIPS_PER_STEP, 1_000, "server loop");
+    assert_eq!(REQUESTS_PER_TURN, 1, "server loop");
+    assert_eq!(REQUEST_QUEUE, 1_024, "server loop");
     assert_eq!(HISTORY_PAGE_MAX, 1_000, "rule 15");
     assert_eq!(ADDRESS_WINDOW, ms(1_000), "rule 15 limits");
     assert_eq!(ADDRESS_SWEEP_EVERY, ms(1_000), "rule 15 limits");

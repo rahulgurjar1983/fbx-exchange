@@ -44,6 +44,11 @@ pub const ANSWER_WAIT: Duration = ms(6_000);
 pub const KEY_DELIVERY_WAIT: Duration = ms(6_000);
 /// The most missed scheduled times one step journals.
 pub const SKIPS_PER_STEP: usize = 1_000;
+/// The most queued requests the server loop takes in one turn, after its due step: a seal waits
+/// at most this many requests after its time is due (spec 1s section 3).
+pub const REQUESTS_PER_TURN: usize = 1;
+/// The requests the server loop's queue holds (spec 1s section 3).
+pub const REQUEST_QUEUE: usize = 1_024;
 /// The most entries one history page holds (spec 1 rule 15).
 pub const HISTORY_PAGE_MAX: u64 = 1_000;
 /// The window each address's request count covers (spec 1 rule 15 limits).

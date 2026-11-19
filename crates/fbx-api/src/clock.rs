@@ -56,6 +56,9 @@ pub trait Clock: Send + Sync {
     fn check(&self) -> impl Future<Output = bool> + Send {
         std::future::ready(false)
     }
+    /// Ready once [`Clock::monotonic`] has reached `at`: the service loop waits on it for its
+    /// next scheduled step (spec 1s section 3), so the clock, not the runtime, says when it is.
+    fn wake_at(&self, at: Duration) -> impl Future<Output = ()> + Send;
 }
 
 /// Checks the lease `db` holds at a tenth of its length, then takes a reading of `clock`.
@@ -92,12 +95,17 @@ impl<T: Clock + ?Sized> Clock for Arc<T> {
     fn check(&self) -> impl Future<Output = bool> + Send {
         (**self).check()
     }
+
+    fn wake_at(&self, at: Duration) -> impl Future<Output = ()> + Send {
+        (**self).wake_at(at)
+    }
 }
 
-/// A clock moved by hand, for tests.
+/// A clock moved by hand, for tests. Its wake-ups are woken by [`ManualClock::advance`].
 #[derive(Debug)]
 pub struct ManualClock {
     state: Mutex<(UtcMicros, Duration, ClockHealth)>,
+    moved: tokio::sync::Notify,
 }
 
 impl ManualClock {
@@ -106,10 +114,11 @@ impl ManualClock {
     pub const fn new(now: UtcMicros, health: ClockHealth) -> Self {
         Self {
             state: Mutex::new((now, Duration::ZERO, health)),
+            moved: tokio::sync::Notify::const_new(),
         }
     }
 
-    /// Moves both clocks forward by `by`.
+    /// Moves both clocks forward by `by`, then wakes every wait for a time.
     ///
     /// # Panics
     ///
@@ -119,6 +128,8 @@ impl ManualClock {
         let micros = u64::try_from(by.as_micros()).expect("a short step");
         s.0 = UtcMicros::new(s.0.get().checked_add(micros).expect("in range"));
         s.1 = s.1.checked_add(by).expect("in range");
+        drop(s);
+        self.moved.notify_waiters();
     }
 
     /// Sets the wall clock alone, as a clock step does; the monotonic clock does not move.
@@ -149,6 +160,18 @@ impl Clock for ManualClock {
 
     fn health(&self) -> ClockHealth {
         self.state.lock().unwrap_or_else(PoisonError::into_inner).2
+    }
+
+    async fn wake_at(&self, at: Duration) {
+        loop {
+            let moved = self.moved.notified();
+            let mut moved = std::pin::pin!(moved);
+            moved.as_mut().enable();
+            if self.monotonic() >= at {
+                return;
+            }
+            moved.await;
+        }
     }
 }
 
@@ -322,6 +345,18 @@ impl Clock for SystemClock {
         let fed = self.fed.lock().unwrap_or_else(PoisonError::into_inner);
         let now = self.now();
         (now, health_of(&fed, self.max_age))
+    }
+
+    fn wake_at(&self, at: Duration) -> impl Future<Output = ()> + Send {
+        let deadline = self.started.checked_add(at);
+        async move {
+            match deadline {
+                Some(deadline) => {
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                }
+                None => std::future::pending().await,
+            }
+        }
     }
 
     async fn check(&self) -> bool {

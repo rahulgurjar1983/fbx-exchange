@@ -12,7 +12,7 @@ use aws_sdk_s3::types::{
 };
 use fbx_api::{
     Clock, ClockHealth, CustodyError, Feed, FixedFeed, ManualClock, Quote, Refusal, Service,
-    ServiceConfig,
+    ServiceConfig, SystemClock,
 };
 use fbx_core::engine::{Place, Reply, TimeInForce};
 use fbx_core::{AccountId, Lots, OrderId, Price, Side};
@@ -1051,6 +1051,10 @@ impl Clock for FlipClock {
         self.inner.monotonic()
     }
 
+    fn wake_at(&self, at: Duration) -> impl Future<Output = ()> + Send {
+        self.inner.wake_at(at)
+    }
+
     fn health(&self) -> ClockHealth {
         let left = self.healthy_reads.load(Ordering::SeqCst);
         if left == 0 {
@@ -1315,6 +1319,10 @@ impl Clock for TickClock {
 
     fn monotonic(&self) -> Duration {
         self.inner.monotonic()
+    }
+
+    fn wake_at(&self, at: Duration) -> impl Future<Output = ()> + Send {
+        self.inner.wake_at(at)
     }
 
     fn health(&self) -> ClockHealth {
@@ -1681,6 +1689,18 @@ impl Clock for RealClock {
 
     fn monotonic(&self) -> Duration {
         self.started.elapsed()
+    }
+
+    fn wake_at(&self, at: Duration) -> impl Future<Output = ()> + Send {
+        let deadline = self.started.checked_add(at);
+        async move {
+            match deadline {
+                Some(deadline) => {
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                }
+                None => std::future::pending().await,
+            }
+        }
     }
 
     fn health(&self) -> ClockHealth {
@@ -2162,6 +2182,10 @@ impl Clock for BackClock {
         self.inner.monotonic()
     }
 
+    fn wake_at(&self, at: Duration) -> impl Future<Output = ()> + Send {
+        self.inner.wake_at(at)
+    }
+
     fn health(&self) -> ClockHealth {
         self.inner.health()
     }
@@ -2269,6 +2293,10 @@ impl Clock for CheckedClock {
 
     fn monotonic(&self) -> Duration {
         self.inner.monotonic()
+    }
+
+    fn wake_at(&self, at: Duration) -> impl Future<Output = ()> + Send {
+        self.inner.wake_at(at)
     }
 
     fn health(&self) -> ClockHealth {
@@ -2645,4 +2673,111 @@ async fn the_service_passes_a_refusals_reason_on_and_answers_a_bare_refusal_ledg
         Err(Refusal::LedgerId),
         "a refusal with no reason is ledger_id"
     );
+}
+
+struct Woken(AtomicUsize);
+
+impl std::task::Wake for Woken {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn a_manual_clock_wakes_a_waiter_at_its_time_and_not_before() {
+    let clock = ManualClock::new(UtcMicros::new(T0), HEALTHY);
+    let at = fbx_budget::TICK;
+    let woken = Arc::new(Woken(AtomicUsize::new(0)));
+    let waker = std::task::Waker::from(Arc::clone(&woken));
+    let mut cx = std::task::Context::from_waker(&waker);
+    let mut waiting = std::pin::pin!(clock.wake_at(at));
+    clock.advance(at.saturating_sub(Duration::from_micros(1)));
+    assert!(
+        waiting.as_mut().poll(&mut cx).is_pending(),
+        "a microsecond before its time the waiter still waits"
+    );
+    let before = woken.0.load(Ordering::SeqCst);
+    clock.advance(Duration::from_micros(1));
+    assert!(
+        woken.0.load(Ordering::SeqCst) > before,
+        "the advance that reaches its time wakes the waiter"
+    );
+    assert!(
+        waiting.as_mut().poll(&mut cx).is_ready(),
+        "at its time the waiter is ready"
+    );
+}
+
+#[tokio::test]
+async fn a_system_clock_wakes_a_waiter_at_its_time_and_not_before() {
+    let clock = SystemClock::with_health(HEALTHY);
+    tokio::time::sleep(fbx_budget::WEDGED).await;
+    let at = clock.monotonic().saturating_add(fbx_budget::TICK);
+    let mut waiting = std::pin::pin!(clock.wake_at(at));
+    let first = std::future::poll_fn(|cx| std::task::Poll::Ready(waiting.as_mut().poll(cx))).await;
+    let read = clock.monotonic();
+    assert!(
+        first.is_pending() || read >= at,
+        "before its time the waiter still waits: ready at {read:?}, due at {at:?}"
+    );
+    tokio::time::timeout(fbx_budget::WEDGED, waiting)
+        .await
+        .expect("the waiter wakes within WEDGED");
+    let woke = clock.monotonic();
+    assert!(woke >= at, "it wakes at its time: {woke:?}, due at {at:?}");
+}
+
+async fn lease_expires_micros(admin: &Client) -> i64 {
+    admin
+        .query_one(
+            "SELECT floor(extract(epoch FROM expires_at) * 1000000)::bigint \
+             FROM public.lease WHERE id = 1",
+            &[],
+        )
+        .await
+        .expect("the lease row")
+        .get(0)
+}
+
+#[tokio::test]
+async fn a_step_renews_the_writers_lease() {
+    let w = world(true).await;
+    let db = JournalDb::connect(&w.writer_url, "service", LEASE * 3)
+        .await
+        .expect("the lease is free");
+    let store = SegmentStore::new(w.s3.clone(), &w.bucket);
+    let writer = Writer::start(db, store, G1, UtcMicros::new(T0), TEST_CLOCK_ERROR_NS)
+        .await
+        .expect("start");
+    let clock = Arc::new(ManualClock::new(UtcMicros::new(T0), HEALTHY));
+    let feed = Arc::new(FixedFeed::new(None));
+    let mut service = Service::new(
+        writer,
+        clock,
+        feed,
+        ServiceConfig {
+            seal_interval: Duration::from_mins(1),
+            custody_lease: fbx_budget::CUSTODY_LEASE,
+        },
+    );
+    service
+        .step()
+        .await
+        .expect("the first step archives the launch");
+    let admin = connect(&w.admin_url).await;
+    let first = lease_expires_micros(&admin).await;
+    loop {
+        service
+            .step()
+            .await
+            .expect("a step fails only once the lease is gone");
+        if lease_expires_micros(&admin).await > first {
+            break;
+        }
+        assert!(
+            service.writer().lease_valid(),
+            "the lease ended before a step renewed it"
+        );
+        tokio::time::sleep(fbx_budget::TICK).await;
+    }
 }
