@@ -1279,3 +1279,30 @@ mod segment_bound_tests {
         assert!(!segment_fits(limit.checked_add(1).expect("a size"), limit));
     }
 }
+
+#[cfg(test)]
+mod bound_tests {
+    use fbx_budget::TICK;
+    use tokio::time::Instant;
+
+    use super::bounded;
+    use crate::error::IoError;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_past_its_bound_ends_at_that_bound() {
+        let started = Instant::now();
+        let err = bounded(TICK, std::future::pending::<Result<(), IoError>>())
+            .await
+            .expect_err("a wait that never ends is no answer");
+        let waited = started.elapsed();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "storage: the journal database gave no answer in {} ms",
+                TICK.as_millis()
+            )
+        );
+        let twice = TICK.checked_mul(2).expect("twice a tick");
+        assert!(waited >= TICK && waited < twice, "waited {waited:?}");
+    }
+}

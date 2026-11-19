@@ -2102,6 +2102,22 @@ async fn a_set_transaction_bound_is_the_sessions_own_and_survives_a_confirmation
 }
 
 #[tokio::test]
+async fn a_transaction_bound_under_productions_is_the_sessions_own() {
+    let db = fresh().await;
+    let bounds = JournalBounds {
+        transaction: JournalBounds::PRODUCTION.transaction / 2,
+        ..JournalBounds::PRODUCTION
+    };
+    let w = JournalDb::connect_with(&db.writer_url, "a", Duration::from_secs(30), bounds)
+        .await
+        .expect("the lease is free");
+    assert_eq!(
+        w.timeout_ms_for_test("transaction_timeout").await,
+        millis(bounds.transaction)
+    );
+}
+
+#[tokio::test]
 async fn a_statement_past_its_set_bound_fails_with_no_answer_naming_that_bound() {
     let db = fresh().await;
     let (scheme, rest) = db.writer_url.split_once("://").expect("a URL");
@@ -2258,20 +2274,24 @@ async fn a_takeover_leaves_a_blocking_session_younger_than_its_own_transaction_b
     let admin = connect(&db.admin_url).await;
     let before = lease_row(&admin).await;
     let bounds = JournalBounds {
-        acquire: fbx_budget::LEASE_ACQUIRE_BOUND + JournalBounds::PRODUCTION.transaction,
+        acquire: fbx_budget::LEASE_ACQUIRE_BOUND * 2,
         ..JournalBounds::patient()
     };
     let asked = Instant::now();
-    let err = JournalDb::connect_with(&db.writer_url, "b", Duration::from_secs(30), bounds)
-        .await
-        .expect_err("the contender's acquire bound ends its wait");
+    let err = tokio::time::timeout(
+        fbx_budget::LEASE_ACQUIRE_BOUND * 4,
+        JournalDb::connect_with(&db.writer_url, "b", Duration::from_secs(30), bounds),
+    )
+    .await
+    .expect("the contender's connect ends within the outer wait")
+    .expect_err("the contender's acquire bound ends its wait");
     let waited = asked.elapsed();
     assert!(
         err.is_fenced(),
         "the acquire bound ended the session: {err}"
     );
     assert!(
-        waited >= fbx_budget::LEASE_ACQUIRE_BOUND + JournalBounds::PRODUCTION.transaction / 2,
+        waited >= bounds.acquire,
         "the acquire ended after {waited:?}, before its own bound"
     );
     held.execute("SELECT 1", &[])
@@ -2290,7 +2310,7 @@ async fn a_takeover_ends_a_blocker_older_than_its_transaction_bound_whatever_its
     let bounds = JournalBounds {
         statement: MAX_LEASE,
         transaction: JournalBounds::PRODUCTION.transaction,
-        acquire: fbx_budget::LEASE_ACQUIRE_BOUND * 4,
+        acquire: fbx_budget::LEASE_ACQUIRE_BOUND * 2,
     };
     let b = JournalDb::connect_with(&db.writer_url, "b", Duration::from_secs(30), bounds)
         .await
