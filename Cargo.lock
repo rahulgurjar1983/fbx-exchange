@@ -1198,6 +1198,7 @@ dependencies = [
  "aws-sdk-s3",
  "fbx-budget",
  "fbx-core",
+ "fbx-io",
  "fbx-journal",
  "fbx-test-db",
  "rand 0.9.5",
