@@ -2105,7 +2105,10 @@ async fn a_set_transaction_bound_is_the_sessions_own_and_survives_a_confirmation
 async fn a_transaction_bound_under_productions_is_the_sessions_own() {
     let db = fresh().await;
     let bounds = JournalBounds {
-        transaction: JournalBounds::PRODUCTION.transaction / 2,
+        transaction: JournalBounds::PRODUCTION
+            .transaction
+            .checked_sub(TICK)
+            .expect("production's transaction bound is longer than a tick"),
         ..JournalBounds::PRODUCTION
     };
     let w = JournalDb::connect_with(&db.writer_url, "a", Duration::from_secs(30), bounds)
@@ -2309,7 +2312,7 @@ async fn a_takeover_ends_a_blocker_older_than_its_transaction_bound_whatever_its
     let held = an_expired_lease_held_by_a_writer_session(&db).await;
     let bounds = JournalBounds {
         statement: MAX_LEASE,
-        transaction: JournalBounds::PRODUCTION.transaction,
+        transaction: fbx_budget::BLOCKER_GRACE * 2,
         acquire: fbx_budget::LEASE_ACQUIRE_BOUND * 2,
     };
     let b = JournalDb::connect_with(&db.writer_url, "b", Duration::from_secs(30), bounds)
