@@ -2515,10 +2515,10 @@ enum Woke {
     Command(Box<Command>),
 }
 
-/// The service loop (spec 1s section 3). Each turn reads the stop signal, then steps if the
-/// clock's wake is due and the loop has not stopped, then takes at most `REQUESTS_PER_TURN`
-/// queued commands, then publishes; a turn that did neither waits for the stop, the wake or a
-/// command, in that order.
+/// The service loop (spec 1s section 3). Each turn yields to the runtime, then reads the stop
+/// signal, then steps if the clock's wake is due and the loop has not stopped, then takes at
+/// most `REQUESTS_PER_TURN` queued commands, then publishes; a turn that did neither waits for
+/// the stop, the wake or a command, in that order.
 async fn run<C: Clock + 'static, F: Feed>(
     mut service: Service<C, F>,
     clock: C,
@@ -2533,10 +2533,10 @@ async fn run<C: Clock + 'static, F: Feed>(
     let mut replies_paused = false;
     let (mut turn, mut steps) = (0_u64, 0_u64);
     loop {
+        tokio::task::consume_budget().await;
         if *stop.borrow() {
             break;
         }
-        tokio::task::consume_budget().await;
         turn = turn.saturating_add(1);
         let mut busy = false;
         if !stopped && clock.monotonic() >= next_wake {
