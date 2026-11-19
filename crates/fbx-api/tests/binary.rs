@@ -1242,12 +1242,85 @@ async fn production_refuses_minio_and_any_custom_s3_endpoint() {
     ];
     for (case, extra, removed) in cases {
         let mut overrides = PILOT.to_vec();
+        overrides.push(("FBX_LISTEN", "127.0.0.1:8080"));
         overrides.extend(extra);
         let mut x = exchange_without(SYNCED, &overrides, removed).await;
         let stderr = x.exit().await;
         assert!(
             stderr.contains("pilot requires distinct AWS buckets in distinct regions"),
             "production on MinIO, {case}: {stderr}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn production_refuses_a_listener_on_port_0() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let custody = custody_settings(dir.path(), "127.0.0.1:0");
+    let custody: Vec<(&str, &str)> = custody
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    let mut custody_on_0 = custody.clone();
+    custody_on_0.push(("FBX_LISTEN", "127.0.0.1:8080"));
+    let public_on_0 = vec![("FBX_LISTEN", "127.0.0.1:0")];
+    let roles_dir = tempfile::tempdir().expect("a directory");
+    let roles = verifier_setup(roles_dir.path()).settings;
+    let role_settings = roles.iter().filter(|(name, _)| {
+        [
+            "FBX_CUSTODY_",
+            "FBX_OPERATOR_",
+            "FBX_VERIFIER_",
+            "FBX_INTERNAL_",
+        ]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+    });
+    let mut operator_on_0: Vec<(&str, &str)> = role_settings
+        .clone()
+        .map(|(name, value)| match name.as_str() {
+            "FBX_CUSTODY_LISTEN" => (name.as_str(), "127.0.0.1:8081"),
+            "FBX_VERIFIER_LISTEN" => (name.as_str(), "127.0.0.1:8082"),
+            _ => (name.as_str(), value.as_str()),
+        })
+        .collect();
+    operator_on_0.push(("FBX_LISTEN", "127.0.0.1:8080"));
+    let mut verifier_on_0: Vec<(&str, &str)> = role_settings
+        .filter(|(name, _)| !name.starts_with("FBX_CUSTODY_") && !name.starts_with("FBX_OPERATOR_"))
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    verifier_on_0.push(("FBX_LISTEN", "127.0.0.1:8080"));
+    for (setting, extra) in [
+        ("FBX_LISTEN", public_on_0),
+        ("FBX_CUSTODY_LISTEN", custody_on_0),
+        ("FBX_OPERATOR_LISTEN", operator_on_0),
+        ("FBX_VERIFIER_LISTEN", verifier_on_0),
+    ] {
+        let mut overrides = PILOT.to_vec();
+        overrides.extend(extra);
+        let mut x = exchange_with(SYNCED, &overrides).await;
+        tokio::time::timeout(Duration::from_secs(30), x.child.wait())
+            .await
+            .expect("it exits within 30 s")
+            .expect("an exit status");
+        let refused = x.died().await.expect("died reports the exit");
+        assert!(
+            refused.contains(&format!("{setting} 127.0.0.1:0")) && refused.contains("port 0"),
+            "production with {setting} on port 0: {refused}"
+        );
+    }
+    for environment in ["certification", "local"] {
+        let mut overrides = PILOT.to_vec();
+        overrides.extend(custody.iter().copied());
+        overrides.push(("FBX_LISTEN", "127.0.0.1:0"));
+        overrides.push(("FBX_ENVIRONMENT", environment));
+        let mut x = exchange_with(SYNCED, &overrides).await;
+        x.serving().await;
+        let public = x.addr().await;
+        let custody = x.listening("FBX_CUSTODY_LISTEN").await;
+        assert!(
+            public.port() != 0 && custody.port() != 0,
+            "{environment} serves on port 0: {public} {custody}"
         );
     }
 }
