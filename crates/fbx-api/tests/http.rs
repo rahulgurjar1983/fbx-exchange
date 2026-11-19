@@ -1027,6 +1027,10 @@ async fn one_account_gets_twenty_requests_a_second_over_all_its_keys() {
     let ticker = tokio::spawn(async move {
         while flag.load(Ordering::SeqCst) {
             ticking.advance(Duration::from_millis(50));
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "paces the ticker: the manual clock moves 50 ms per 50 ms of real time while the keys are set up"
+            )]
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     });
@@ -1073,6 +1077,10 @@ where
         if let Some(found) = f().await {
             return found;
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the 100 ms poll of `until`; 200 polls are the failure bound"
+        )]
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     panic!("not within 20 s: {what}");
@@ -1156,6 +1164,10 @@ async fn a_stopped_writer_still_answers_stopped_long_after() {
         (status == 503 && v["code"] == "stopped").then_some((status, v))
     })
     .await;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "lets the 5 s lease pass in real time after the stop, so the stopped answer is shown to outlast it (#166)"
+    )]
     tokio::time::sleep(Duration::from_millis(5_500)).await;
     let (status, v) = s.call(&a, "GET", "/v1/balance", Value::Null).await;
     assert_eq!(
@@ -1246,6 +1258,10 @@ async fn journal_recovered_with_creation(
         (creation, Vec::new())
     };
     drop(first);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "lets the dropped writer's 5 s lease lapse in real time before the next writer takes it; `advance_lease_clock` can end it (#166)"
+    )]
     tokio::time::sleep(LEASE + Duration::from_millis(500)).await;
     if create == 1 {
         let admin = connect(&p.journal_admin).await;
@@ -1273,6 +1289,10 @@ async fn journal_recovered_with_creation(
     let recovery_seq = recovery.position.seq();
     db.append(&[recovery]).await.expect("append");
     drop(db);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "lets the dropped writer's 5 s lease lapse in real time before the next writer takes it; `advance_lease_clock` can end it (#166)"
+    )]
     tokio::time::sleep(LEASE + Duration::from_millis(500)).await;
     (g2, in_g1, recovery_seq, creation)
 }
@@ -1725,6 +1745,10 @@ async fn every_request_is_answered_while_the_service_loop_is_wedged_in_the_bucke
         .expect("the write is answered within 8 s")
     };
     let probes = async {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "sends the probes 6 s into the write while the service loop is wedged in the bucket"
+        )]
         tokio::time::sleep(Duration::from_secs(6)).await;
         let history = s.call(&a, "GET", &target, Value::Null).await;
         let balance = tokio::time::timeout(
@@ -1767,6 +1791,10 @@ async fn a_read_waiting_when_records_go_out_is_refused_as_unavailable_not_pendin
     s.parts.cut.cut();
     let write = s.call(&a, "POST", "/v1/orders", order(1, "buy", 9_900_000, 1));
     let read = async {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "gives the write 200 ms to reach the cut records before the read is sent"
+        )]
         tokio::time::sleep(Duration::from_millis(200)).await;
         s.call(&a, "GET", "/v1/balance", Value::Null).await
     };
@@ -1819,6 +1847,10 @@ async fn markets_states_the_acknowledged_position_before_the_first_step() {
     }
     let acknowledged = first.head().seq();
     drop(first);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "lets the dropped writer's 5 s lease lapse in real time before the next writer takes it; `advance_lease_clock` can end it (#166)"
+    )]
     tokio::time::sleep(LEASE + Duration::from_millis(500)).await;
     let db = JournalDb::connect(&p.journal_url, "second", LEASE)
         .await
@@ -2082,6 +2114,10 @@ async fn a_silent_key_store_is_waited_on_for_the_bound_the_config_gives() {
         if pg.arrived() > before {
             break;
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "polls every 50 ms until the silent key store has the request; 600 polls are the failure bound"
+        )]
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(pg.arrived() > before, "the key lookup reached the store");
@@ -2366,6 +2402,10 @@ async fn until_open_written(s: &Server, before: i64) {
         if journaled_opens(s).await > before {
             return;
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "polls every 50 ms until the account open is journaled"
+        )]
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     panic!("the open's record never reached the journal");
@@ -2851,6 +2891,10 @@ async fn until_session(s: &Server, cookie: &str) -> Value {
         if status == 200 {
             return v;
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "polls every 250 ms until the session is served"
+        )]
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
     panic!("the session never opened its account");
@@ -2898,6 +2942,10 @@ async fn wait_for_startup_archive(s: &Server) {
             if let Some(sample) = sample {
                 break sample;
             }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "polls each tick until the startup archive sample is taken"
+            )]
             tokio::time::sleep(fbx_budget::TICK).await;
         };
         loop {
@@ -2912,6 +2960,10 @@ async fn wait_for_startup_archive(s: &Server) {
             if archived {
                 break;
             }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "polls each tick until markets shows the startup sample archived"
+            )]
             tokio::time::sleep(fbx_budget::TICK).await;
         }
     })
@@ -3016,6 +3068,10 @@ async fn ticking<T, F: std::future::Future<Output = T>>(clock: &Arc<ManualClock>
     let ticker = tokio::spawn(async move {
         while flag.load(Ordering::SeqCst) {
             tick.advance(Duration::from_millis(50));
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "paces `ticking`: the manual clock moves 50 ms per 50 ms of real time while its work runs"
+            )]
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     });
@@ -3140,6 +3196,10 @@ async fn a_slow_kratos_and_a_cut_bucket_still_answer_within_the_sign_in_bound() 
     let app = axum::Router::new().route(
         "/sessions/whoami",
         axum::routing::get(|| async {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "a Kratos stand-in that answers one second inside `KRATOS_BOUND`"
+            )]
             tokio::time::sleep(fbx_budget::KRATOS_BOUND.saturating_sub(Duration::from_secs(1)))
                 .await;
             let (_, body) = kratos_session("slow", IDENTITY_Y, "aal2", true, true);
@@ -3292,6 +3352,10 @@ async fn concurrent_first_sessions_for_one_identity_open_it_once_and_the_rest_an
         .find(|n| !answered.contains(n))
         .expect("one request still waits");
     until_open_written(&s, before).await;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "gives every held request the sign-in bound to send a second open, which the test shows none did"
+    )]
     tokio::time::sleep(fbx_budget::SIGN_IN_BOUND.max(fbx_budget::ANSWER_WAIT)).await;
     assert!(
         tasks.try_join_next().is_none(),
@@ -3330,6 +3394,10 @@ async fn until_archived(s: &Server) {
             archived = true;
             break;
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "polls every 50 ms until markets shows the head archived"
+        )]
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(
@@ -3392,6 +3460,10 @@ async fn until_waiting(identity_admin: &str, n: i64) {
         if waiting >= n {
             return;
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "polls every 25 ms until enough sessions wait on the identity lock"
+        )]
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     panic!("{n} inserts never reached the lock");
@@ -3497,6 +3569,10 @@ async fn a_retry_after_the_sign_in_bound_sends_no_second_open() {
         "the sign-in bound ran out while the open was held by the cut: {v}"
     );
     until_open_written(&s, before).await;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "gives the retry `ANSWER_WAIT` to send a second open, which the test shows it did not"
+    )]
     tokio::time::sleep(fbx_budget::ANSWER_WAIT).await;
     let lock = connect(&s.parts.identity_admin).await;
     lock.batch_execute("BEGIN; LOCK TABLE account IN ACCESS EXCLUSIVE MODE")
@@ -3535,6 +3611,10 @@ async fn a_retry_after_the_sign_in_bound_sends_no_second_open() {
                 return v["account"].as_str().map(str::to_owned);
             }
             assert_eq!((status, v["code"].as_str()), (503, Some("opening")), "{v}");
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "polls every 50 ms while the account answers opening"
+            )]
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         None
@@ -3697,6 +3777,10 @@ async fn a_signed_request_on_an_api_key_is_admitted_after_its_identity_is_locked
         if !kratos.deleted.lock().expect("deleted").is_empty() {
             break;
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "polls every 10 ms until the Kratos stand-in has the session delete"
+        )]
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(
@@ -4528,6 +4612,10 @@ async fn the_start_cannot_serve_until_its_sweep_has_run() {
             waiting = true;
             break;
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "polls every 25 ms until the start waits on its sweep"
+        )]
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert!(waiting, "the start's sweep reached the held table");
@@ -4806,6 +4894,10 @@ async fn ff_opening_server(sessions: &Sessions, journaled: bool) -> Server {
             .await
             .expect("opened under format 1");
         drop(first);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "lets the dropped writer's 5 s lease lapse in real time before the next writer takes it; `advance_lease_clock` can end it (#166)"
+        )]
         tokio::time::sleep(LEASE + Duration::from_millis(500)).await;
         let db = JournalDb::connect(&p.journal_url, "http", p.lease)
             .await
@@ -4989,6 +5081,10 @@ async fn wait_for_creation(s: &Server, id: [u8; 16]) {
         if created_count(s, id).await == 1 {
             return;
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "polls every 50 ms until the key creation is journaled"
+        )]
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     panic!("creation was not journaled");
@@ -5003,6 +5099,10 @@ async fn wait_for_key_state(s: &Server, id: [u8; 16], state: &str) {
         if key_state(&s.parts.identity_admin, id).await.0 == state {
             return;
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "polls every 50 ms until the key reaches the state"
+        )]
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     panic!("key did not become {state}");
@@ -5238,6 +5338,10 @@ async fn the_key_management_limit_refills() {
     let ticker = tokio::spawn(async move {
         while flag.load(Ordering::SeqCst) {
             ticking.advance(Duration::from_millis(50));
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "paces the ticker: the manual clock moves 50 ms per 50 ms of real time while the fixture is set up"
+            )]
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     });
@@ -5256,6 +5360,10 @@ async fn the_key_management_limit_refills() {
         429,
         "on a still clock the burst of one is spent"
     );
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "150 ms of real time that must bring no token back while the service clock stands still"
+    )]
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert_eq!(
         p.make(&Value::Null).await.0,
@@ -5346,6 +5454,10 @@ async fn a_lost_response_makes_no_duplicate() {
         &[&p.s.parts.role],
     ).await.expect("stop writer");
     let Server { parts, .. } = p.s;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "lets the dropped writer's 5 s lease lapse in real time before the next writer takes it; `advance_lease_clock` can end it (#166)"
+    )]
     tokio::time::sleep(LEASE + Duration::from_millis(500)).await;
     let sessions: Sessions = Arc::default();
     sessions.lock().expect("sessions").insert(
@@ -5572,6 +5684,10 @@ async fn granted_withdraw_is_usable_only_after_archival() {
         {
             return;
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "polls every 50 ms until the granted withdraw is archived and usable"
+        )]
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     panic!("withdraw grant was not installed after archival");
@@ -5608,6 +5724,10 @@ async fn pending_scope_change_resumed_after_restart_is_journaled_once() {
         &[&p.s.parts.role],
     ).await.expect("stop writer");
     let Server { parts, .. } = p.s;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "lets the dropped writer's 5 s lease lapse in real time before the next writer takes it; `advance_lease_clock` can end it (#166)"
+    )]
     tokio::time::sleep(LEASE + Duration::from_millis(500)).await;
     parts.cut.mend();
     let writer = format_2_writer(&parts).await;
@@ -5638,6 +5758,10 @@ async fn pending_scope_change_resumed_after_restart_is_journaled_once() {
             assert_eq!(count, 1);
             return;
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "polls every 50 ms until the resumed scope change is journaled"
+        )]
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     panic!("scope change was not installed");
@@ -5950,6 +6074,10 @@ async fn after_a_recovery_a_surviving_creation_stays_creating_until_its_record_i
 }
 
 async fn wait_for_lease() {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "lets the dropped writer's 5 s lease lapse in real time before the next writer takes it; `advance_lease_clock` can end it (#166)"
+    )]
     tokio::time::sleep(LEASE + Duration::from_millis(500)).await;
 }
 
@@ -6316,6 +6444,10 @@ async fn address_waiting_for_archive_is_rechecked_after_checkpoint_stales() {
                 {
                     break;
                 }
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "polls every 10 ms until an address answer waits on the archive"
+                )]
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         };
@@ -6706,6 +6838,10 @@ async fn asking_twice_queues_once_without_journaling() {
             if sampled {
                 break;
             }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "polls every 10 ms until the archive sample is taken"
+            )]
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -6779,6 +6915,7 @@ async fn address_waiting_for_archive_is_pending_after_recovery() {
         let key = s.key(A, Scope::Read, &[]).await;
         let answer = s.signed(&key, 1, "GET", "/v1/deposit-address?asset=BTC&network=bitcoin-regtest", &Value::Null);
         tokio::pin!(answer);
+        #[expect(clippy::disallowed_methods, reason = "polls every 10 ms until the address answer waits on the archive")]
         let waiting = async { loop { if s.app.pending_deposit_answers().await.expect("pending") > 0 { break; } tokio::time::sleep(Duration::from_millis(10)).await; } };
         tokio::select! { result = &mut answer => panic!("answer escaped archive wait: {result:?}"), () = waiting => {} }
         assert!(replacement.acknowledged().expect("archive").position.seq() >= s.app.journal_head().await.expect("head").seq());
@@ -7023,6 +7160,10 @@ async fn recovery_wait_binding_case(wait: RecoveryWait) {
             if s.app.pending_deposit_answers().await.expect("pending") > 0 {
                 break;
             }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "polls every 10 ms until a deposit answer waits on the archive"
+            )]
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     };
@@ -7673,9 +7814,14 @@ async fn withdrawal_answer_waits_until_the_balance_is_archived() {
     let answer = s.call(&key, "POST", "/v1/withdrawals", withdrawal("0.001"));
     tokio::pin!(answer);
     loop {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "one tick between checks that the withdrawal answer still waits for the archive"
+        )]
+        let tick = tokio::time::sleep(fbx_budget::TICK);
         tokio::select! {
             result = &mut answer => panic!("answer escaped archive wait: {result:?}"),
-            () = tokio::time::sleep(fbx_budget::TICK) => {}
+            () = tick => {}
         }
         let count: i64 = db
             .query_one(
@@ -7721,9 +7867,14 @@ async fn withdrawal_cancel_answer_waits_until_the_balance_is_archived() {
     let answer = s.call(&key, "DELETE", &target, Value::Null);
     tokio::pin!(answer);
     loop {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "one tick between checks that the cancel answer still waits for the archive"
+        )]
+        let tick = tokio::time::sleep(fbx_budget::TICK);
         tokio::select! {
             result = &mut answer => panic!("answer escaped archive wait: {result:?}"),
-            () = tokio::time::sleep(fbx_budget::TICK) => {}
+            () = tick => {}
         }
         let count: i64 = db
             .query_one(
@@ -8160,6 +8311,10 @@ async fn a_write_waits_for_the_head_left_by_its_whole_call() {
                 .await
         }
     });
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "gives the repeated write one tick to show it still waits for the head"
+    )]
     tokio::time::sleep(fbx_budget::TICK).await;
     assert!(!repeat.is_finished());
     s.parts.cut.mend();
@@ -8680,6 +8835,7 @@ async fn lease_answers_the_full_length_and_expired_pairs_are_refused() {
         },
     ))
     .await;
+    #[expect(clippy::disallowed_methods, reason = "the served loop's first steps")]
     tokio::time::sleep(fbx_budget::TICK * 2).await;
     let custody = || fbx_api::internal::custody_api(s.app.service_handle());
     let holder1 = "00000000000000000000000000000001";
@@ -8750,6 +8906,7 @@ async fn lease_takeover_and_restart_are_visible_over_http() {
     let writer = custody_address_writer(&p).await;
     let clock1 = Arc::new(ManualClock::new(now_micros(), HEALTHY));
     let s1 = Box::pin(serve_writer(p, Arc::clone(&clock1), config(), writer)).await;
+    #[expect(clippy::disallowed_methods, reason = "the served loop's first steps")]
     tokio::time::sleep(fbx_budget::TICK * 2).await;
     let holder1 = "00000000000000000000000000000001";
     let holder2 = "00000000000000000000000000000002";
@@ -8826,6 +8983,7 @@ async fn restart_into_a_fresh_writer(parts: Parts, clock: Arc<ManualClock>) -> S
     .await
     .expect("restart");
     let s = Box::pin(serve_writer(parts, clock, config(), writer)).await;
+    #[expect(clippy::disallowed_methods, reason = "the served loop's first steps")]
     tokio::time::sleep(fbx_budget::TICK * 2).await;
     s
 }
@@ -8851,6 +9009,10 @@ async fn release_the_writer_lease(parts: &Parts) {
         if live == 0 {
             break;
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "polls every 10 ms until the writer's connections are gone"
+        )]
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     admin
@@ -9079,6 +9241,7 @@ async fn primary_verified_run_tracks_the_acknowledged_checkpoint() {
         BackupSource::Primary,
     ))
     .await;
+    #[expect(clippy::disallowed_methods, reason = "the served loop's first steps")]
     tokio::time::sleep(fbx_budget::TICK * 2).await;
     let custody = || fbx_api::internal::custody_api(s.app.service_handle());
     let (status, before) = get_json(custody(), "/internal/v1/verified_run").await;
@@ -9455,6 +9618,7 @@ async fn verifier_accepts_only_checkpoints_of_the_active_chain_and_bucket() {
         BackupSource::Verifier("backup".to_owned()),
     ))
     .await;
+    #[expect(clippy::disallowed_methods, reason = "the served loop's first steps")]
     tokio::time::sleep(fbx_budget::TICK * 2).await;
     let head = s.app.journal_head().await.expect("head");
     let (status, answer) = post_submission(
@@ -9614,6 +9778,7 @@ async fn a_survivor_checkpoint_naming_the_active_generation_is_accepted_after_re
         BackupSource::Verifier("backup".to_owned()),
     ))
     .await;
+    #[expect(clippy::disallowed_methods, reason = "the served loop's first steps")]
     tokio::time::sleep(fbx_budget::TICK * 2).await;
     let verifier = || verifier_router(&s);
     let (status, cache, missing) = public_backup_position(&s).await;
@@ -10565,6 +10730,7 @@ async fn served_deposit_writer() -> (Server, Arc<ManualClock>) {
         },
     ))
     .await;
+    #[expect(clippy::disallowed_methods, reason = "the served loop's first steps")]
     tokio::time::sleep(fbx_budget::TICK * 2).await;
     (s, clock)
 }
@@ -10753,6 +10919,7 @@ async fn served_pending_writer() -> Server {
         writer,
     ))
     .await;
+    #[expect(clippy::disallowed_methods, reason = "the served loop's first steps")]
     tokio::time::sleep(fbx_budget::TICK * 2).await;
     s
 }
@@ -10951,6 +11118,10 @@ async fn pending_expires_and_does_not_survive_restart() {
             .checked_sub(Duration::from_micros(1))
             .expect("an age above one microsecond"),
     );
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "lets the loop run two ticks on the advanced clock before the page is read"
+    )]
     tokio::time::sleep(fbx_budget::TICK * 2).await;
     let (status, page) = pending_page(&s, &key, "").await;
     assert_eq!(status, 200, "{page}");
@@ -11169,6 +11340,7 @@ async fn served_extra_rail_pending_writer() -> Server {
         writer,
     ))
     .await;
+    #[expect(clippy::disallowed_methods, reason = "the served loop's first steps")]
     tokio::time::sleep(fbx_budget::TICK * 2).await;
     s
 }
@@ -11225,6 +11397,7 @@ async fn served_custody_writer_with_lease(lease: Duration) -> Server {
         writer,
     ))
     .await;
+    #[expect(clippy::disallowed_methods, reason = "the served loop's first steps")]
     tokio::time::sleep(fbx_budget::TICK * 2).await;
     s
 }
@@ -11422,6 +11595,10 @@ async fn address_requests_is_unavailable_once_the_lease_lapses_within_its_turn()
         .await
         .expect("dispatch");
     held.await.expect("the read holds its turn");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "holds the read's turn past the 5 s lease, so the lease lapses within it (#166)"
+    )]
     tokio::time::sleep(LEASE + fbx_budget::TICK * 10).await;
     resume.send(()).expect("the read resumes");
     let answer = answer.await.expect("the read answers");
@@ -11553,6 +11730,10 @@ async fn mainnet_suspense_reasons_are_served_under_their_spec_names() {
         .expect("the lease is free");
     db.append(&records).await.expect("the mainnet journal");
     drop(db);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "lets the fixture's short lease lapse in real time before the server takes it (#166)"
+    )]
     tokio::time::sleep(short * 2).await;
     let db = JournalDb::connect(&p.journal_url, "http", p.lease)
         .await
@@ -11681,6 +11862,7 @@ async fn a_broadcast_reason_must_match_its_result() {
         writer,
     ))
     .await;
+    #[expect(clippy::disallowed_methods, reason = "the served loop's first steps")]
     tokio::time::sleep(fbx_budget::TICK * 2).await;
     let custody = || fbx_api::internal::custody_api(s.app.service_handle());
     let (holder, token) = leased_holder(&s).await;
@@ -11723,6 +11905,7 @@ async fn withdrawals_show_the_confirmations_of_the_rails_last_report() {
         writer,
     ))
     .await;
+    #[expect(clippy::disallowed_methods, reason = "the served loop's first steps")]
     tokio::time::sleep(fbx_budget::TICK * 2).await;
     let key = s.key(A, Scope::Read, &[]).await;
     let (holder, token) = leased_holder(&s).await;
@@ -11778,6 +11961,7 @@ async fn reconcile_arrays_must_be_in_canonical_order() {
         writer,
     ))
     .await;
+    #[expect(clippy::disallowed_methods, reason = "the served loop's first steps")]
     tokio::time::sleep(fbx_budget::TICK * 2).await;
     let custody = || fbx_api::internal::custody_api(s.app.service_handle());
     let (holder, token) = leased_holder(&s).await;
@@ -12266,6 +12450,7 @@ async fn withdrawals_and_watch_expose_the_writer_views() {
         writer,
     ))
     .await;
+    #[expect(clippy::disallowed_methods, reason = "the served loop's first steps")]
     tokio::time::sleep(fbx_budget::TICK * 2).await;
     let custody = || fbx_api::internal::custody_api(s.app.service_handle());
     let attempt = watch_attempt(expiry);
@@ -12318,6 +12503,7 @@ async fn prepared_and_sent_repeat_their_first_positions() {
         writer,
     ))
     .await;
+    #[expect(clippy::disallowed_methods, reason = "the served loop's first steps")]
     tokio::time::sleep(fbx_budget::TICK * 2).await;
     let custody = || fbx_api::internal::custody_api(s.app.service_handle());
     let (holder, token) = leased_holder(&s).await;
@@ -12391,6 +12577,7 @@ async fn each_broadcast_writes_a_record_and_reports_first() {
         writer,
     ))
     .await;
+    #[expect(clippy::disallowed_methods, reason = "the served loop's first steps")]
     tokio::time::sleep(fbx_budget::TICK * 2).await;
     let custody = || fbx_api::internal::custody_api(s.app.service_handle());
     let (holder, token) = leased_holder(&s).await;
@@ -12481,6 +12668,7 @@ async fn withdrawal_writes_are_fenced_and_archive_gated() {
         },
     ))
     .await;
+    #[expect(clippy::disallowed_methods, reason = "the served loop's first steps")]
     tokio::time::sleep(fbx_budget::TICK * 2).await;
     let custody = || fbx_api::internal::custody_api(s.app.service_handle());
     let holder = "00000000000000000000000000000001";
@@ -12690,6 +12878,7 @@ async fn outcome_server() -> (Server, u64, &'static str, i64) {
         writer,
     ))
     .await;
+    #[expect(clippy::disallowed_methods, reason = "the served loop's first steps")]
     tokio::time::sleep(fbx_budget::TICK * 2).await;
     let (holder, token) = leased_holder(&s).await;
     (s, id, holder, token)
@@ -12794,6 +12983,7 @@ async fn completion_answers_the_live_occurrence() {
         writer,
     ))
     .await;
+    #[expect(clippy::disallowed_methods, reason = "the served loop's first steps")]
     tokio::time::sleep(fbx_budget::TICK * 2).await;
     let custody = || fbx_api::internal::custody_api(s.app.service_handle());
     let (holder, token) = leased_holder(&s).await;
@@ -13519,6 +13709,7 @@ async fn cursor_round_trips_and_cursors_returns_latest_per_feed() {
         writer,
     ))
     .await;
+    #[expect(clippy::disallowed_methods, reason = "the served loop's first steps")]
     tokio::time::sleep(fbx_budget::TICK * 2).await;
     let (holder, token) = leased_holder(&s).await;
     let db = connect(&s.parts.journal_admin).await;
@@ -13651,6 +13842,7 @@ async fn a_second_cut_replaces_the_first_without_journaling() {
         writer,
     ))
     .await;
+    #[expect(clippy::disallowed_methods, reason = "the served loop's first steps")]
     tokio::time::sleep(fbx_budget::TICK * 2).await;
     let (holder, token) = leased_holder(&s).await;
     let (first, owed) = a_cut_answers_its_pair(&s, holder, token).await;
@@ -13800,6 +13992,7 @@ async fn reconciliation_consumes_its_cut_and_cannot_be_repeated() {
         writer,
     ))
     .await;
+    #[expect(clippy::disallowed_methods, reason = "the served loop's first steps")]
     tokio::time::sleep(fbx_budget::TICK * 2).await;
     let (holder, token) = leased_holder(&s).await;
     let db = connect(&s.parts.journal_admin).await;
@@ -13945,6 +14138,7 @@ async fn deposit_first_record_repeats_keep_positions_after_restore() {
         writer,
     ))
     .await;
+    #[expect(clippy::disallowed_methods, reason = "the served loop's first steps")]
     tokio::time::sleep(fbx_budget::TICK * 2).await;
     let (holder, token) = leased_holder(&s).await;
     let cases = [
@@ -14152,6 +14346,7 @@ async fn withdrawal_first_record_repeats_keep_positions_after_restore() {
         writer,
     ))
     .await;
+    #[expect(clippy::disallowed_methods, reason = "the served loop's first steps")]
     tokio::time::sleep(fbx_budget::TICK * 2).await;
     let (holder, token) = leased_holder(&s).await;
     let cases = [
@@ -14214,6 +14409,7 @@ async fn cursor_repeat_keeps_its_position_after_restore() {
         writer,
     ))
     .await;
+    #[expect(clippy::disallowed_methods, reason = "the served loop's first steps")]
     tokio::time::sleep(fbx_budget::TICK * 2).await;
     let (holder, token) = leased_holder(&s).await;
     let cases = [FirstRecord {
@@ -14278,6 +14474,7 @@ async fn operator_first_record_repeats_keep_positions_after_restore() {
         writer,
     ))
     .await;
+    #[expect(clippy::disallowed_methods, reason = "the served loop's first steps")]
     tokio::time::sleep(fbx_budget::TICK * 2).await;
     let cases = [
         FirstRecord {
@@ -14363,6 +14560,10 @@ async fn until_the_writer_lease_is_free(p: &Parts) {
         if free {
             return;
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "polls every 10 ms until the writer lease row is free"
+        )]
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     panic!("the fixture's writer lease was still held after 200 reads");
@@ -14375,6 +14576,7 @@ async fn pilot_server(p: Parts, writer: Writer) -> (Server, Arc<ManualClock>) {
 async fn pilot_server_at(p: Parts, writer: Writer, now: UtcMicros) -> (Server, Arc<ManualClock>) {
     let clock = Arc::new(ManualClock::new(now, HEALTHY));
     let s = Box::pin(serve_writer(p, Arc::clone(&clock), config(), writer)).await;
+    #[expect(clippy::disallowed_methods, reason = "the served loop's first steps")]
     ticking(&clock, tokio::time::sleep(fbx_budget::TICK * 2)).await;
     (s, clock)
 }
@@ -14450,6 +14652,7 @@ async fn a_mainnet_order_while_a_rail_is_closing_is_answered_rail_closing() {
         feed,
     ))
     .await;
+    #[expect(clippy::disallowed_methods, reason = "the served loop's first steps")]
     ticking(&clock, tokio::time::sleep(fbx_budget::TICK * 2)).await;
     let key = s.key(PILOT_A001, Scope::Trade, &[]).await;
     let head = journal_head(&s).await;
@@ -14628,6 +14831,7 @@ async fn journal_returns_launch_hash_mainnet_and_rails() {
         writer,
     ))
     .await;
+    #[expect(clippy::disallowed_methods, reason = "the served loop's first steps")]
     tokio::time::sleep(fbx_budget::TICK * 2).await;
     journal_answer_is(&s, &launch, false, &rails).await;
     let second = journal_line(&s, 2).await;
@@ -14680,6 +14884,7 @@ async fn price_server() -> (Server, Arc<ManualClock>, Arc<FixedFeed>) {
         Arc::clone(&feed),
     ))
     .await;
+    #[expect(clippy::disallowed_methods, reason = "the served loop's first steps")]
     ticking(&clock, tokio::time::sleep(fbx_budget::TICK * 2)).await;
     (s, clock, feed)
 }
@@ -15022,6 +15227,7 @@ async fn rail_state_on_a_test_journal() {
         writer,
     ))
     .await;
+    #[expect(clippy::disallowed_methods, reason = "the served loop's first steps")]
     tokio::time::sleep(fbx_budget::TICK * 2).await;
     let housed = with_house_and_wallets(
         rail_state_json(&[], false, false),
@@ -17525,6 +17731,10 @@ async fn a_shutdown_after_the_lease_lapsed_under_a_running_writer_fails_with_the
         LEASE,
     )
     .await;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "lets the 5 s lease lapse in real time under the running writer (#166)"
+    )]
     tokio::time::sleep(LEASE).await;
     s.app.journal_head().await.expect("the loop answers");
     tokio::time::timeout(GIVE_UP, s.app.stopped())

@@ -1137,6 +1137,10 @@ pub(crate) mod bounded_tests {
                 let _ = socket.read(&mut request);
                 let _ = socket.write_all(&response);
                 if stall {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "a stalling bucket stand-in that holds each answer for two bucket attempts"
+                    )]
                     std::thread::sleep(BUCKET_ATTEMPT_MAX.saturating_add(BUCKET_ATTEMPT_MAX));
                 }
             }

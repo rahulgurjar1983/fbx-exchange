@@ -6178,6 +6178,10 @@ async fn production_make(st: &Arc<AppState>, account: AccountId, body: &[u8]) ->
             if st.keys.consume_delivery(made.id).await? {
                 return Ok::<_, KeyError>(true);
             }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "polls the key store each tick until the new key's delivery is consumed"
+            )]
             tokio::time::sleep(fbx_budget::TICK).await;
         }
     };
@@ -6301,6 +6305,10 @@ async fn key_scopes_inner(
             {
                 return Ok::<_, KeyError>(());
             }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "polls the key store each tick until the scope change is pending"
+            )]
             tokio::time::sleep(fbx_budget::TICK).await;
         }
     };
@@ -6368,6 +6376,10 @@ async fn key_revoke(
             {
                 return Ok::<_, KeyError>(());
             }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "polls the key store each tick until the revoke is pending"
+            )]
             tokio::time::sleep(fbx_budget::TICK).await;
         }
     };

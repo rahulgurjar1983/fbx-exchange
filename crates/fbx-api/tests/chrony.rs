@@ -78,6 +78,10 @@ fn a_fed_clock_whose_last_reading_is_stale_is_in_a_fault() {
     let good = parse_tracking(HEALTHY).expect("a tracking line");
     clock.set_health(good);
     assert_eq!(clock.health(), good);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "lets the 200 ms reading age pass in real time so the last reading is stale"
+    )]
     std::thread::sleep(Duration::from_millis(300));
     assert!(clock.health().is_fault());
 }
@@ -87,6 +91,10 @@ fn a_fed_clock_with_no_fresh_reading_claims_no_error_bound() {
     let clock = SystemClock::fed(Duration::from_millis(200));
     assert_eq!(clock.health().error_ns, u64::MAX, "no reading yet");
     clock.set_health(parse_tracking(HEALTHY).expect("a tracking line"));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "lets the 200 ms reading age pass in real time so the last reading is stale"
+    )]
     std::thread::sleep(Duration::from_millis(300));
     let stale = clock.health();
     assert!(!stale.synced);
@@ -238,6 +246,10 @@ async fn a_read_inside_the_bound_is_a_reading_and_one_past_it_is_unavailable() {
     let healthy = parse_tracking(HEALTHY).expect("a tracking line");
     for millis in [0, 320, 499] {
         let health = read_within_bound(async move {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "a chronyc read that takes `millis` on the paused tokio clock"
+            )]
             tokio::time::sleep(Duration::from_millis(millis)).await;
             Ok(HEALTHY.to_owned())
         })
@@ -247,6 +259,10 @@ async fn a_read_inside_the_bound_is_a_reading_and_one_past_it_is_unavailable() {
     }
     for millis in [501, 600, 30_000] {
         let late = read_within_bound(async move {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "a chronyc read that takes `millis` on the paused tokio clock"
+            )]
             tokio::time::sleep(Duration::from_millis(millis)).await;
             Ok(HEALTHY.to_owned())
         })
@@ -262,6 +278,10 @@ async fn a_read_inside_the_bound_is_a_reading_and_one_past_it_is_unavailable() {
 #[tokio::test(start_paused = true)]
 async fn a_read_that_fails_or_misreads_inside_the_bound_is_what_it_is() {
     let failed = read_within_bound(async {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a chronyc read that fails after 100 ms on the paused tokio clock"
+        )]
         tokio::time::sleep(Duration::from_millis(100)).await;
         Err(ChronyError::Unavailable("chronyc exited with 1".to_owned()))
     })
