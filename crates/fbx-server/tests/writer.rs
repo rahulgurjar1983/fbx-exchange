@@ -12231,31 +12231,14 @@ async fn a_confirmation_that_cannot_commit_within_two_seconds_of_its_stamp_gives
     let mut writer = settled_writer(&w, 300_000).await;
     writer.set_stamp(|| None);
     assert!(writer.archive().await.is_err(), "put, unconfirmed");
-    let admin_url = w.admin_url.clone();
-    let (locked_tx, locked_rx) = std::sync::mpsc::channel::<()>();
-    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
-    let mut release_rx = Some(release_rx);
+    let mut admin = connect(&w.admin_url).await;
+    let held = admin.transaction().await.expect("begin");
+    held.batch_execute("LOCK TABLE public.journal IN EXCLUSIVE MODE")
+        .await
+        .expect("journal inserts wait, reads and the lease renewal do not");
     let stamped = std::sync::Arc::new(std::sync::Mutex::new(None::<std::time::Instant>));
     let stamped_in = std::sync::Arc::clone(&stamped);
-    let handle = tokio::runtime::Handle::current();
     writer.set_stamp(move || {
-        if let Some(release) = release_rx.take() {
-            let url = admin_url.clone();
-            let locked = locked_tx.clone();
-            handle.spawn(async move {
-                let (mut client, connection) =
-                    tokio_postgres::connect(&url, NoTls).await.expect("admin");
-                tokio::spawn(connection);
-                let txn = client.transaction().await.expect("begin");
-                txn.execute("SELECT 1 FROM public.lease WHERE id = 1 FOR UPDATE", &[])
-                    .await
-                    .expect("the lease row locked");
-                locked.send(()).expect("signal");
-                let _ = release.await;
-                txn.rollback().await.expect("released");
-            });
-            locked_rx.recv().expect("the lock is held");
-        }
         *stamped_in.lock().expect("stamp") = Some(std::time::Instant::now());
         std::thread::sleep(Duration::from_millis(300));
         Some((UtcMicros::new(T0 + 300_000_000), 300_000))
@@ -12266,16 +12249,19 @@ async fn a_confirmation_that_cannot_commit_within_two_seconds_of_its_stamp_gives
         .expect("stamp")
         .expect("a reading was taken")
         .elapsed();
-    release_tx.send(()).expect("release the lock");
+    held.rollback().await.expect("the journal lock released");
     assert!(
         failed.is_err(),
-        "the append could not take the lease row in time"
+        "the append could not insert into the journal in time"
     );
     assert!(
         since < Duration::from_millis(2_100),
         "it gave up within 2 s of its stamp, not 2 s after its start: {since:?}"
     );
-    assert!(writer.is_stopped(), "an unknown result stops the writer");
+    assert!(
+        writer.is_stopped(),
+        "an unknown result stops the writer: {failed:?}"
+    );
     drop(writer);
     advance_lease_clock(&w.admin_url, LEASE).await;
     let mut started = w
