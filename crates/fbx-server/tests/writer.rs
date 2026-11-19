@@ -9,7 +9,7 @@ use aws_sdk_s3::types::{
     ObjectLockRule,
 };
 use ed25519_dalek::{Signer, SigningKey};
-use fbx_budget::MAX_LEASE;
+use fbx_budget::{COMMIT_MARGIN, CONFIRMED_WITHIN, MAX_LEASE};
 use fbx_core::engine::{BTC_FAUCET_SATS, Place, Reject, Reply, TimeInForce, USDT_FAUCET_MICROS};
 use fbx_core::{AccountId, Lots, OrderId, Price, Rotation, Side};
 use fbx_io::{JournalBounds, JournalDb, SegmentStore, install};
@@ -904,7 +904,7 @@ async fn every_final_answer_since_a_point_is_rebuilt_from_the_journal_after_a_re
     assert_eq!(
         finals.len(),
         2,
-        "one from before the crash, one from the restart"
+        "one from before the restart, one from the restart"
     );
     assert_eq!(finals[0], written[0]);
     assert_eq!(finals[1].account, A);
@@ -12258,6 +12258,15 @@ async fn a_confirmation_that_cannot_commit_within_two_seconds_of_its_stamp_gives
         since < Duration::from_millis(2_100),
         "it gave up within 2 s of its stamp, not 2 s after its start: {since:?}"
     );
+    let earliest = CONFIRMED_WITHIN
+        .checked_sub(COMMIT_MARGIN)
+        .and_then(|left| {
+            COMMIT_MARGIN
+                .checked_div(2)
+                .and_then(|half| left.checked_sub(half))
+        })
+        .expect("a lower limit");
+    assert!(since >= earliest, "it did not give up early: {since:?}");
     assert!(
         writer.is_stopped(),
         "an unknown result stops the writer: {failed:?}"
