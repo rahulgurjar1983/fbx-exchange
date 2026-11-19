@@ -593,7 +593,37 @@ async fn the_lease_clock_reads_the_database_clock() {
 async fn an_expired_lease_is_taken_once_the_lease_clock_passes_it() {
     let db = fresh().await;
     let mut a = writer(&db, "a", MAX_LEASE).await;
+    let admin = connect(&db.admin_url).await;
+    let t0 = micros(
+        &admin
+            .query_one(
+                "SELECT (extract(epoch FROM pg_catalog.clock_timestamp()) * 1000000)::bigint",
+                &[],
+            )
+            .await
+            .expect("the clock"),
+    );
+    let before = lease_row(&admin).await;
     advance_lease_clock(&db.admin_url, MAX_LEASE).await;
+    assert_eq!(
+        lease_row(&admin).await,
+        before,
+        "the lease row is untouched"
+    );
+    let moved = micros(
+        &admin
+            .query_one(
+                "SELECT (extract(epoch FROM public.fbx_now()) * 1000000)::bigint",
+                &[],
+            )
+            .await
+            .expect("the lease clock"),
+    );
+    let step = i64::try_from(MAX_LEASE.as_micros()).expect("microseconds");
+    assert!(
+        moved >= t0 + step,
+        "the lease clock {moved} is at least {step} past {t0}"
+    );
     let b = writer(&db, "b", MAX_LEASE).await;
     assert_eq!(b.epoch(), a.epoch() + 1);
     assert!(a.append(&records(3)).await.expect_err("fenced").is_fenced());
@@ -604,7 +634,14 @@ async fn a_moved_lease_clock_is_seen_by_a_session_that_read_it_before() {
     let db = fresh().await;
     let mut a = writer(&db, "a", MAX_LEASE).await;
     a.renew().await.expect("a renewal while the lease is live");
+    let admin = connect(&db.admin_url).await;
+    let before = lease_row(&admin).await;
     advance_lease_clock(&db.admin_url, MAX_LEASE).await;
+    assert_eq!(
+        lease_row(&admin).await,
+        before,
+        "the lease row is untouched"
+    );
     assert!(
         a.renew()
             .await
@@ -619,6 +656,10 @@ async fn a_released_lease_is_taken_at_once_by_the_next_writer() {
     let a = writer(&db, "a", MAX_LEASE).await;
     let epoch = a.epoch();
     a.release().await.expect("a live lease is released");
+    assert_eq!(
+        lease_row(&connect(&db.admin_url).await).await,
+        (epoch, "a".to_owned(), "-infinity".to_owned())
+    );
     let b = writer(&db, "b", MAX_LEASE).await;
     assert_eq!(b.epoch(), epoch + 1);
 }
@@ -659,6 +700,27 @@ async fn a_release_after_a_takeover_is_fenced_and_leaves_the_new_lease() {
             .is_fenced()
     );
     b.append(&records(3)).await.expect("the new writer appends");
+}
+
+#[tokio::test]
+async fn a_release_after_its_lease_lapsed_is_fenced_and_changes_nothing() {
+    let db = fresh().await;
+    let a = writer(&db, "a", MAX_LEASE).await;
+    let epoch = a.epoch();
+    advance_lease_clock(&db.admin_url, MAX_LEASE).await;
+    let admin = connect(&db.admin_url).await;
+    let before = lease_row(&admin).await;
+    assert!(
+        a.release()
+            .await
+            .expect_err("a lapsed lease is not released")
+            .is_fenced()
+    );
+    let after = lease_row(&admin).await;
+    assert_eq!(after, before, "the lease row is untouched");
+    assert_ne!(after.2, "-infinity");
+    let b = writer(&db, "b", MAX_LEASE).await;
+    assert_eq!(b.epoch(), epoch + 1);
 }
 
 #[tokio::test]
