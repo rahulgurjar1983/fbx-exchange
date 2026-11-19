@@ -14453,7 +14453,7 @@ async fn pilot_inventory_writes_and_survives_restart_by_replay() {
 async fn a_writer_whose_transaction_bound_fires_stops() {
     let w = world().await;
     let bounds = JournalBounds {
-        transaction: fbx_budget::TICK,
+        transaction: JournalBounds::PRODUCTION.transaction * 2,
         ..JournalBounds::patient()
     };
     let db = JournalDb::connect_with(&w.writer_url, "a", LEASE, bounds)
@@ -14461,7 +14461,7 @@ async fn a_writer_whose_transaction_bound_fires_stops() {
         .expect("the lease is free");
     assert_eq!(
         db.timeout_ms_for_test("transaction_timeout").await,
-        i64::try_from(fbx_budget::TICK.as_millis()).expect("milliseconds fit i64")
+        i64::try_from(bounds.transaction.as_millis()).expect("milliseconds fit i64")
     );
     let mut writer = Writer::start(
         db,
