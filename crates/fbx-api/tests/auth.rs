@@ -1088,6 +1088,10 @@ impl Transport for InMemory {
             let Some(each) = self.each else {
                 return std::future::pending().await;
             };
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the Kratos stand-in answers after its set delay"
+            )]
             tokio::time::sleep(each).await;
             let body = if path == "/sessions/whoami" {
                 session("aal1")

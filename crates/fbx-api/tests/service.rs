@@ -551,6 +551,10 @@ async fn a_restart_journals_the_seals_missed_while_down() {
     r.advance(Duration::from_secs(70)).await;
     assert_eq!(seals(&r.bodies().await), vec![T0 + MINUTE]);
     drop(r);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "lets the dropped writer's 5 s lease lapse in real time before the next start"
+    )]
     tokio::time::sleep(Duration::from_millis(5_500)).await;
     let mut r = run(&w, T0 + 5 * MINUTE + SECOND).await;
     r.service.step().await.expect("step");
@@ -578,6 +582,10 @@ async fn a_bucket_outage_does_not_lose_the_lease() {
     for _ in 0..35 {
         r.clock.advance(Duration::from_millis(200));
         r.service.step().await.expect("step");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "200 ms of real time per step, so 35 steps outlast the 5 s lease during the bucket outage"
+        )]
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     assert!(r.service.outage());
@@ -623,6 +631,10 @@ fn skips(bodies: &[Body]) -> Vec<(u64, SkipReason)> {
 
 async fn restart(w: &World, r: Run, at: u64, seal_interval: Duration, health: ClockHealth) -> Run {
     drop(r);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "lets the dropped writer's 5 s lease lapse in real time before the next start"
+    )]
     tokio::time::sleep(Duration::from_millis(5_500)).await;
     start_at(w, at, seal_interval, health).await
 }
@@ -902,6 +914,10 @@ async fn a_recovery_stamped_before_the_last_scheduled_time_resumes_after_it() {
         .hash()
         .expect("a hash");
     drop(r);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "lets the dropped writer's 5 s lease lapse in real time before the next start"
+    )]
     tokio::time::sleep(Duration::from_millis(5_500)).await;
     let mut db = JournalDb::connect(&w.writer_url, "recovery", LEASE)
         .await
@@ -917,6 +933,10 @@ async fn a_recovery_stamped_before_the_last_scheduled_time_resumes_after_it() {
     .expect("a recovery record");
     db.append(&[record]).await.expect("append");
     drop(db);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "lets the recovery writer's 5 s lease lapse in real time before the next start"
+    )]
     tokio::time::sleep(Duration::from_millis(5_500)).await;
     let mut r = start_at(
         &w,
@@ -1592,6 +1612,10 @@ async fn a_recovery_stamped_ahead_of_the_restart_is_still_where_the_schedule_res
         .hash()
         .expect("a hash");
     drop(r);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "lets the dropped writer's 5 s lease lapse in real time before the next start"
+    )]
     tokio::time::sleep(Duration::from_millis(5_500)).await;
     let mut db = JournalDb::connect(&w.writer_url, "recovery", LEASE)
         .await
@@ -1607,6 +1631,10 @@ async fn a_recovery_stamped_ahead_of_the_restart_is_still_where_the_schedule_res
     .expect("a recovery record");
     db.append(&[record]).await.expect("append");
     drop(db);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "lets the recovery writer's 5 s lease lapse in real time before the next start"
+    )]
     tokio::time::sleep(Duration::from_millis(5_500)).await;
     let mut r = start_at(&w, T0 + MINUTE + SECOND, Duration::from_mins(1), HEALTHY).await;
     r.advance(Duration::from_secs(130)).await;
@@ -1660,9 +1688,17 @@ async fn proxy(
                         if let Some(delay) = delay {
                             if !delayed {
                                 delayed = true;
+                                #[expect(
+                                    clippy::disallowed_methods,
+                                    reason = "the proxy holds the armed request for its set delay"
+                                )]
                                 tokio::time::sleep(delay).await;
                             }
                         } else {
+                            #[expect(
+                                clippy::disallowed_methods,
+                                reason = "the proxy stalls the armed request 6 s, past the archive bound, then drops it"
+                            )]
                             tokio::time::sleep(Duration::from_secs(6)).await;
                             return;
                         }
@@ -1696,6 +1732,10 @@ impl Clock for RealClock {
         async move {
             match deadline {
                 Some(deadline) => {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "the test clock wakes at its real deadline, as `SystemClock::wake_at` does"
+                    )]
                     tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
                 }
                 None => std::future::pending().await,
@@ -1772,6 +1812,10 @@ async fn a_request_whose_seal_archive_stalls_past_5_seconds_is_refused_as_record
     service.handle(Request::Faucet(A, 0)).await.expect("faucet");
     service.step().await.expect("step");
     let next = service.next_seal().expect("a scheduled time").get();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "waits in real time until 50 ms past the next seal time"
+    )]
     tokio::time::sleep(Duration::from_micros(
         next.saturating_sub(now_micros()) + 50_000,
     ))
@@ -1867,6 +1911,10 @@ async fn a_request_whose_seal_archive_outlasts_the_interval_waits_for_the_next_b
     }
     service.step().await.expect("step");
     let crossed = service.next_seal().expect("a scheduled time").get();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "waits in real time until 50 ms past the seal time the archive outlasts"
+    )]
     tokio::time::sleep(Duration::from_micros(
         crossed.saturating_sub(now_micros()) + 50_000,
     ))
@@ -1935,6 +1983,10 @@ async fn a_restart_that_settles_a_sealed_batch_is_not_a_records_outage() {
         first.archive().await.expect("archive");
     }
     drop(first);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "lets the dropped writer's 5 s lease lapse in real time before the next start"
+    )]
     tokio::time::sleep(Duration::from_millis(5_500)).await;
     let mut r = start_at(&w, T0 + MINUTE + SECOND, Duration::from_mins(1), HEALTHY).await;
     assert!(
@@ -2616,6 +2668,10 @@ async fn pilot_run(w: &World) -> Run {
         .expect("the lease is free");
     db.append(&records).await.expect("the mainnet journal");
     drop(db);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "lets the fixture's 5 s lease lapse in real time before the service takes it"
+    )]
     tokio::time::sleep(PAST_LEASE).await;
     let db = JournalDb::connect(&w.writer_url, "service", LEASE)
         .await
@@ -2711,6 +2767,10 @@ fn a_manual_clock_wakes_a_waiter_at_its_time_and_not_before() {
 #[tokio::test]
 async fn a_system_clock_wakes_a_waiter_at_its_time_and_not_before() {
     let clock = SystemClock::with_health(HEALTHY);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "moves real time `WEDGED` past the clock's start before the waiter is set"
+    )]
     tokio::time::sleep(fbx_budget::WEDGED).await;
     let at = clock.monotonic().saturating_add(fbx_budget::TICK);
     let mut waiting = std::pin::pin!(clock.wake_at(at));
@@ -2778,6 +2838,10 @@ async fn a_step_renews_the_writers_lease() {
             service.writer().lease_valid(),
             "the lease ended before a step renewed it"
         );
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "steps once a tick while the lease runs, so each step is shown to renew it"
+        )]
         tokio::time::sleep(fbx_budget::TICK).await;
     }
 }

@@ -152,8 +152,18 @@ run 1 failed at `fbx-io/src/db.rs:231` with no flag.
 Each kept wait carries `#[expect(clippy::disallowed_methods, reason = "...")]` on its own
 statement: lint levels are lexical, so one on the function would pass a later sleep. Spike
 part 2 (`fbx-io/tests/archive.rs:501`) measured each case row 7.6 replays; no reason is an error
-(`Cargo.toml:36`); fmt keeps the attribute on its own line: one line per site, two past 100
-columns. The reason names what the wait stands for and any issue that removes it.
+(`Cargo.toml:36`); fmt keeps the attribute on its own line, and splits it over four lines when
+its arguments pass 70 columns (`attr_fn_like_width`): at slice 4, 120 sites take four lines and
+33 take one. Of the 33, 31 fit in 70 columns and 2 sit in statements rustfmt leaves as written
+(`tests/http.rs:6918`, `fbx-server/tests/writer.rs:12279`). `too_many_lines` counts those lines, so a reason may be cut to fit one. The reason names what the wait stands for and any issue that removes it.
+
+`#[allow]` is denied for the workspace (`clippy::allow_attributes`, `Cargo.toml:37`), so
+`#[expect]` with a reason is the only way to keep a sleep: an `#[allow]` is never unfulfilled
+and covers every later sleep in its scope. Clippy also runs over libs and bins without
+dev-dependencies (`cargo +1.96.0 clippy --workspace --lib --bins --locked -- -D warnings`, beside
+`ci.yml:101`). With `--all-targets`, each crate's dev-dependency on itself turns `test-util` on in
+every lib build (`fbx-api/Cargo.toml:50`, `fbx-io/Cargo.toml:25`), so only that step lints code
+under `#[cfg(not(feature = "test-util"))]` (`fbx-io/src/lib.rs:10`, `fbx-api/src/http.rs:4530`).
 `check/timing_literals.py` does not change; no wait moves into `fbx_budget`.
 
 An attribute on a macro call does nothing: on `select!` it is an "unused attribute" and the sleep
@@ -167,11 +177,13 @@ clean). Never on the enclosing `loop`: it would pass a later sleep. The odd form
 | `tests/http.rs:6782` | `let waiting = async { loop { .. } };`, polled by the `select!` at `:6783` | that `let`, outside the macro; it holds one sleep |
 | `tests/http.rs:3143`, `:14378`, `:14453`, `:14683`; `tests/service.rs:1775`, `:1870` | in an `async` block in the function call `axum::routing::get(..)` (`:3142`); `ticking(&clock, sleep(..)).await;`; four lines | that statement |
 
-**Measured** (spike `spec1t-spike-clippy.md`, toolchain 1.96.0, the four paths above):
+**Measured** (spike `spec1t-spike-clippy.md`, toolchain 1.96.0, the four paths above; sites
+measured again at slice 4's base, `4c6ae954`, where `tests/binary.rs` holds 18, one more than the
+spike):
 
 | Group | Count | Command |
 | --- | --- | --- |
-| Sites, one `#[expect]` each | 152: 142 in `tests/`, 10 in `src/` | `cargo +1.96.0 clippy --workspace --all-targets --locked --message-format=short -- --force-warn clippy::disallowed_methods`, `sort -u` of the `disallowed method` lines |
+| Sites, one `#[expect]` each | 153: 143 in `tests/`, 10 in `src/` | `cargo +1.96.0 clippy --workspace --all-targets --locked --message-format=short -- --force-warn clippy::disallowed_methods`, `sort -u` of the `disallowed method` lines |
 | Lease waits among them | 34 lines | `grep -rnE '\bsleep\(\s*(LEASE\|PAST_SHORT\|PAST_LEASE\|LEASE_GONE\|Duration::from_millis\(5_?500\))' crates/*/tests \| wc -l` |
 
 `--force-warn` overrides `#[expect]`, so it counts every site. Nine `src` sites are production
@@ -220,7 +232,8 @@ unpaused, never advanced.
 | 7.4 | Port-0 pairs pass; equal fixed addresses are refused | extends `all_listener_addresses_must_be_distinct` (`internal_tls.rs:325`): public and a role on port 0 pass; each refusal says "must be distinct" | No skip; a skip of every pair |
 | 7.4a | Production refuses a listener on port 0 | `production_refuses_a_listener_on_port_0` (`tests/binary.rs`): with the pilot settings, `FBX_LISTEN` on `127.0.0.1:0` is refused, and so is `FBX_CUSTODY_LISTEN` on port 0 beside a fixed `FBX_LISTEN`; each refusal, read through `died`, names its setting and port 0. With both on port 0, `certification` and `local` serve and print ports that are not 0 | No refusal |
 | 7.5 | A failed bind prints no line | extends `a_server_that_cannot_listen_takes_no_lease_and_writes_nothing` (`binary.rs:1436`): `FBX_LISTEN=127.0.0.1:0`, full custody settings (a helper from `:3021-3073`; a partial set is refused before `bind`, `main.rs:401-405`), `FBX_CUSTODY_LISTEN` on the taken port. Stderr holds `CUSTODY {taken}:` (`listeners.rs:79`); no stdout line, asserted after the drain task has ended (its `JoinHandle`), since `exit()` returns when the child is reaped (`:356-371`), before the pipe is read out; lease and journal asserts stay. The same settings then start on a free custody port and print the custody line, so the row cannot pass on a binary that prints nothing; the first, `FBX_LISTEN` taken-port case stays | Printing as each bind succeeds; printing nothing |
-| 7.6 | Clippy fails each unannotated sleep and each bad `#[expect]` | `check/sleep_lint_selftest.sh`, beside `check/timing_literals_selftest.sh` (`ci.yml:149`): copies the tree (`lints_deny.py:56-57`), writes `crates/fbx-budget/tests/planted.rs`, runs `cargo +1.96.0 clippy -p fbx-budget --test planted --locked -- -D warnings`. `fbx-budget` has no dependencies, so plants use `std::thread::sleep` and start with `#![doc = ".."]` (`Cargo.toml:20`). One plant at a time: a bare sleep fails; one under a statement `#[expect]` with a reason passes; that plus a second bare sleep fails; an `#[expect]` over no sleep fails (an error once denied, spike part 3, case C2; under CI's real flags); one with no reason fails. Each failure names its lint; the clean copy passes | No `clippy.toml` |
+| 7.6 | Clippy fails each unannotated sleep and each bad `#[expect]` | `check/sleep_lint_selftest.sh`, beside `check/timing_literals_selftest.sh` (`ci.yml:151`): copies the tree (`lints_deny.py:56-57`), writes `crates/fbx-budget/tests/planted.rs`, runs `cargo +1.96.0 clippy -p fbx-budget --test planted --locked -- -D warnings`. `fbx-budget` has no dependencies, so plants use `std::thread::sleep` and start with `#![doc = ".."]` (`Cargo.toml:20`). One plant at a time: a bare sleep fails; one under a statement `#[expect]` with a reason passes; that plus a second bare sleep fails; an `#[expect]` over no sleep fails (an error once denied, spike part 3, case C2; under CI's real flags); one with no reason fails. Each failure names its lint; the clean copy passes | No `clippy.toml` |
+| 7.6a | An `#[allow]` cannot keep a sleep, and clippy lints the shipped features | `check/sleep_lint_selftest.sh`: a plant `#[allow(clippy::disallowed_methods, reason = "a planted kept wait")]` over a sleep fails and names `-D clippy::allow-attributes`; `check/lints_deny.py` lists `clippy::allow_attributes`; CI runs `cargo +1.96.0 clippy --workspace --lib --bins --locked -- -D warnings` after the `--all-targets` step (`ci.yml:101`), and a sleep planted under `#[cfg(not(feature = "test-util"))]` (`fbx-io/src/lib.rs:10`) passes the old step and fails the new one | `allow_attributes` not denied; only the `--all-targets` step |
 
 Also: `grep -rn TokioClock crates` and `grep -n free_port crates/fbx-api/tests/binary.rs` print
 nothing; every suite stays green. CI's clippy proves the tokio paths: an `#[expect]` whose path
@@ -238,9 +251,9 @@ failing-tests commit, before the code.
    (`grep -c '\.addr\b' crates/fbx-api/tests/binary.rs`), 19 `.port()` uses, 9 `free_port` uses,
    3 pre-trust checks, a custody-settings helper from `:3021-3073`, and the `addr()` case of
    row 7.1's test.
-4. Change 7c, row 7.6: 152 attributes at one or two lines (152 to 304), two `let tick` lines,
-   and any sleeps slices 2 and 3 add; `clippy.toml`, about 10; the self-test, about 90 (`wc -l <
-   check/timing_literals_selftest.sh` prints 69). At most about 400 lines, so it does not split.
+4. Change 7c, row 7.6: 153 attributes in 513 lines (33 of one line, 120 of four), two `let tick`
+   lines and their two arms; `clippy.toml`, 6; the self-test, 49; 574 lines in all (`git diff
+   --shortstat 4c6ae954 128b57f4`). One change, so it does not split.
    `clippy.toml` and the attributes share a commit.
 
 Slice 4 goes last: it annotates `binary.rs` sleeps that slices 2 and 3 change or add.

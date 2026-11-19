@@ -498,6 +498,10 @@ async fn a_crash_between_defining_and_uploading_loses_nothing_and_forks_nothing(
         .define_segment(11, 20)
         .await
         .expect("defined, then the writer dies");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "lets the dead writer's 5 s lease lapse in real time before writer b takes over"
+    )]
     tokio::time::sleep(PAST_SHORT).await;
     let mut b = w.writer("b", Duration::from_secs(30)).await;
     let mut taken = Archiver::reconcile(&mut b, &store)
