@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parent.parent
 FLEET = ["self-hosted", "fbx-heavy"]
 SHA = re.compile(r"[0-9a-f]{40}")
 DIGEST = re.compile(r"@sha256:[0-9a-f]{64}")
+STEP_SHELL = "bash --noprofile --norc check/ci_step_shell.sh {0}"
 
 
 def step_problems(steps, where):
@@ -44,11 +45,40 @@ def image_problems(image, where):
     return []
 
 
+def run_defaults(owner):
+    defaults = owner.get("defaults") if isinstance(owner, dict) else None
+    run = defaults.get("run") if isinstance(defaults, dict) else None
+    return run if isinstance(run, dict) else {}
+
+
+def shell_problems(job, steps, where):
+    found = []
+    job_run = run_defaults(job)
+    if "shell" in job_run and job_run["shell"] != STEP_SHELL:
+        found.append(f"{where}: its defaults.run.shell {job_run['shell']!r} is not {STEP_SHELL!r}")
+    if "working-directory" in job_run:
+        found.append(f"{where}: defaults.run.working-directory moves {STEP_SHELL!r} off the checkout")
+    for step in steps or []:
+        if not isinstance(step, dict):
+            continue
+        label = step.get("name") or step.get("run") or step.get("uses")
+        if "shell" in step:
+            found.append(f"{where} step {label!r}: sets its own shell {step['shell']!r}, so a cancel would leave its processes")
+        if "working-directory" in step:
+            found.append(f"{where} step {label!r}: its working-directory moves {STEP_SHELL!r} off the checkout")
+    return found
+
+
 def workflow_problems(workflow, name):
     jobs = workflow.get("jobs") if isinstance(workflow, dict) else None
     if not isinstance(jobs, dict) or not jobs:
         return [f"{name}: no jobs"]
     found = []
+    top = run_defaults(workflow)
+    if top.get("shell") != STEP_SHELL:
+        found.append(f"{name}: defaults.run.shell is {top.get('shell')!r}, not {STEP_SHELL!r}, so a cancelled step would leave its processes")
+    if "working-directory" in top:
+        found.append(f"{name}: defaults.run.working-directory moves {STEP_SHELL!r} off the checkout")
     for job_id, job in jobs.items():
         where = f"{name} job {job_id}"
         if job.get("runs-on") != FLEET:
@@ -60,6 +90,7 @@ def workflow_problems(workflow, name):
         for service, spec in (services.items() if isinstance(services, dict) else [("services", services)]):
             found += image_problems(spec.get("image") if isinstance(spec, dict) else None, f"{where} service {service}")
         found += step_problems(job.get("steps"), where)
+        found += shell_problems(job, job.get("steps"), where)
     return found
 
 
@@ -102,7 +133,7 @@ def main():
     if fails:
         sys.exit(f"{len(fails)} failed")
     print(
-        f"PASS: every job in {len(workflows)} workflow file(s) runs on the fleet, and no step there or in "
+        f"PASS: every job in {len(workflows)} workflow file(s) runs on the fleet and every run step in {STEP_SHELL!r}, and no step there or in "
         f"{len(actions)} local action(s) uses a setup or cache action or an unpinned action, and every step, service and job image is pinned"
     )
 
