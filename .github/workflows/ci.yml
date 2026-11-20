@@ -99,6 +99,8 @@ jobs:
         run: cargo +1.96.0 fmt --all --check
       - name: clippy
         run: cargo +1.96.0 clippy --workspace --all-targets --locked -- -D warnings
+      - name: clippy, libs and bins without dev-dependencies
+        run: cargo +1.96.0 clippy --workspace --lib --bins --locked -- -D warnings
       - name: docs
         run: cargo +1.96.0 doc --workspace --no-deps --locked
         env:
@@ -147,6 +149,7 @@ jobs:
           python3 -I check/try_page_sync_selftest.py
           check/host_key_selftest.sh
           check/timing_literals_selftest.sh
+          check/sleep_lint_selftest.sh
           check/docker_smoke_selftest.sh
           check/storage_setup_selftest.sh
           check/databases_setup_selftest.sh
@@ -156,6 +159,8 @@ jobs:
           python3 check/ci_jobs_selftest.py
           python3 check/test_inventory_selftest.py
           check/ci_minio_stop_selftest.sh
+          check/ci_leftover_stop_selftest.sh
+          check/ci_cleanup_selftest.sh
           python3 check/pg_ready.py
       - name: test databases live in memory and leave no volume behind (it stops MinIO, so it runs last)
         run: check/test_db_volume_selftest.sh

@@ -141,6 +141,10 @@ async fn wait_on_lock(admin: &Client, application: &str) {
             if n > 0 {
                 break;
             }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "polls every 20 ms until the session waits on the lock"
+            )]
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     };
@@ -199,6 +203,10 @@ async fn a_writer_whose_lease_expired_is_fenced_once_another_takes_over() {
     let r = records(20);
     let mut a = writer(&db, "a", SHORT).await;
     a.append(&r[..10]).await.expect("append");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "lets writer a's 2 s lease lapse in real time (`PAST_SHORT`) before b takes over"
+    )]
     tokio::time::sleep(PAST_SHORT).await;
     let mut b = writer(&db, "b", Duration::from_secs(30)).await;
     assert_eq!(b.epoch(), a.epoch() + 1);
@@ -222,6 +230,10 @@ async fn an_expired_lease_fences_its_own_writer_even_before_a_takeover() {
     let db = fresh().await;
     let r = records(10);
     let mut a = writer(&db, "a", SHORT).await;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "lets writer a's 2 s lease lapse in real time (`PAST_SHORT`) with no takeover"
+    )]
     tokio::time::sleep(PAST_SHORT).await;
     assert!(a.append(&r).await.expect_err("expired").is_fenced());
 }
@@ -260,6 +272,10 @@ async fn a_takeover_waits_for_an_in_flight_writer_transaction() {
     txn.execute("SELECT fbx_append($1, ARRAY[]::text[])", &[&a.epoch()])
         .await
         .expect("the writer's lease check");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "lets writer a's 2 s lease lapse while its transaction holds the lease row"
+    )]
     tokio::time::sleep(PAST_SHORT).await;
     let url = format!("{}?application_name=takeover_b", db.writer_url);
     let takeover = tokio::spawn(async move {
@@ -307,6 +323,10 @@ async fn a_segment_is_defined_once_and_its_bytes_come_only_from_its_rows() {
             .is_chain_break(),
         "segments follow each other"
     );
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "lets writer a's 2 s lease lapse in real time (`PAST_SHORT`) before b takes over"
+    )]
     tokio::time::sleep(PAST_SHORT).await;
     let b = writer(&db, "b", Duration::from_secs(30)).await;
     let again = b.segment(1).await.expect("read").expect("defined");
@@ -326,6 +346,10 @@ async fn a_writer_session_that_overrides_the_timeout_cannot_block_a_takeover() {
     txn.execute("SELECT fbx_append($1, ARRAY[]::text[])", &[&a.epoch()])
         .await
         .expect("holds the lease row");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "lets writer a's 2 s lease lapse while its session holds the lease row"
+    )]
     tokio::time::sleep(PAST_SHORT).await;
     let started = Instant::now();
     let b = writer(&db, "b", Duration::from_secs(30)).await;
@@ -351,6 +375,10 @@ async fn a_renewal_that_waits_past_expiry_is_fenced() {
     let url = format!("{}?application_name=renewer", db.writer_url);
     let mut a = JournalDb::connect(&url, "a", SHORT).await.expect("lease");
     let leased = Instant::now();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "starts the held transaction 1.3 s into the 2 s lease, so the renewal waits past expiry"
+    )]
     tokio::time::sleep(Duration::from_millis(1300).saturating_sub(leased.elapsed())).await;
     let txn = held.transaction().await.expect("begin");
     txn.execute("SELECT fbx_append($1, ARRAY[]::text[])", &[&a.epoch()])
@@ -358,6 +386,10 @@ async fn a_renewal_that_waits_past_expiry_is_fenced() {
         .expect("holds the lease row");
     let release = async {
         wait_on_lock(&admin, "renewer").await;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "holds the lease row until 2.4 s, past the 2 s lease, before the commit"
+        )]
         tokio::time::sleep(Duration::from_millis(2400).saturating_sub(leased.elapsed())).await;
         txn.commit().await.expect("commit");
     };
@@ -375,6 +407,10 @@ async fn a_fenced_writer_cannot_write_through_its_own_connection_either() {
     let r = records(12);
     let mut a = writer(&db, "a", SHORT).await;
     a.append(&r[..10]).await.expect("append");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "lets writer a's 2 s lease lapse in real time (`PAST_SHORT`) before b takes over"
+    )]
     tokio::time::sleep(PAST_SHORT).await;
     let _b = writer(&db, "b", Duration::from_secs(30)).await;
     let raw = connect(&db.writer_url).await;
@@ -488,6 +524,10 @@ async fn a_temporary_lease_table_does_not_fool_the_lease_check() {
     let r = records(12);
     let mut a = writer(&db, "a", SHORT).await;
     a.append(&r[..10]).await.expect("append");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "lets writer a's 2 s lease lapse in real time (`PAST_SHORT`) before b takes over"
+    )]
     tokio::time::sleep(PAST_SHORT).await;
     let _b = writer(&db, "b", Duration::from_secs(30)).await;
     let admin = connect(&db.admin_url).await;
@@ -1320,6 +1360,10 @@ async fn stalling_proxy(
                             break;
                         }
                         while stalled.load(Ordering::SeqCst) {
+                            #[expect(
+                                clippy::disallowed_methods,
+                                reason = "the stalling proxy holds each chunk in 50 ms steps while it is stalled"
+                            )]
                             tokio::time::sleep(Duration::from_millis(50)).await;
                         }
                         let Some(chunk) = buf.get(..n) else { break };
@@ -2593,6 +2637,10 @@ async fn an_expired_lease_held_by_a_writer_session(db: &Db) -> tokio_postgres::C
     held.execute("SELECT fbx_append($1, ARRAY[]::text[])", &[&a.epoch()])
         .await
         .expect("holds the lease row");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "lets writer a's 2 s lease lapse while its session holds the lease row"
+    )]
     tokio::time::sleep(PAST_SHORT).await;
     held
 }

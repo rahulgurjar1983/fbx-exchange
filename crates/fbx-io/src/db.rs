@@ -228,11 +228,19 @@ impl JournalDb {
         let params: [&(dyn tokio_postgres::types::ToSql + Sync); 2] = [&holder, &ttl_ms];
         let acquire = client.query_one("SELECT fbx_acquire($1, $2)", &params);
         let end_blockers = async {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "gives the lease holder `BLOCKER_GRACE` before stale blockers are ended"
+            )]
             tokio::time::sleep(BLOCKER_GRACE).await;
             loop {
                 if let Err(e) = end_stale_blockers(&watch, pid, bounds.transaction).await {
                     return e;
                 }
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "looks for stale blockers every `ACQUIRE_POLL` while the lease acquire waits"
+                )]
                 tokio::time::sleep(fbx_budget::ACQUIRE_POLL).await;
             }
         };

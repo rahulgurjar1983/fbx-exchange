@@ -590,6 +590,10 @@ async fn a_writer_busy_for_longer_than_its_lease_keeps_it() {
     let mut writer = w.start("a").await;
     handle(&mut writer, Request::OpenAccount(A)).await;
     for day in 0..4 {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "keeps the writer busy half a lease at a time, four times over"
+        )]
         tokio::time::sleep(LEASE / 2).await;
         assert_eq!(
             handle(&mut writer, Request::Faucet(A, day)).await,
@@ -1742,6 +1746,10 @@ async fn a_writer_knows_when_its_lease_may_have_lapsed() {
         left > Duration::from_secs(4) && left <= LEASE,
         "just renewed, nearly the whole lease is left: {left:?}"
     );
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "lets the 5 s lease pass in real time, so the writer is shown to know it may have lapsed"
+    )]
     tokio::time::sleep(PAST_LEASE).await;
     assert!(
         !first.lease_valid(),
@@ -1782,6 +1790,10 @@ async fn slow_proxy(to: &str, delay: Duration) -> String {
                         if n == 0 {
                             break;
                         }
+                        #[expect(
+                            clippy::disallowed_methods,
+                            reason = "the slow proxy delays each chunk by its set delay"
+                        )]
                         tokio::time::sleep(delay).await;
                         let Some(chunk) = buf.get(..n) else { break };
                         if server_write.write_all(chunk).await.is_err() {
@@ -1839,6 +1851,10 @@ async fn a_restart_whose_archive_check_outlasts_the_lease_keeps_the_lease() {
         writer.archive().await.expect("a segment each time");
     }
     drop(writer);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "lets the dropped writer's 1 s lease lapse in real time before the second writer takes it"
+    )]
     tokio::time::sleep(Duration::from_millis(1500)).await;
     let slow = slow_proxy(&env("FBX_TEST_S3_ENDPOINT"), Duration::from_millis(100)).await;
     let db = JournalDb::connect(&w.writer_url, "b", short)
@@ -1885,6 +1901,10 @@ async fn a_restart_whose_snapshot_search_outlasts_the_lease_keeps_the_lease() {
             .expect("a snapshot");
     }
     drop(writer);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "lets the dropped writer's 1 s lease lapse in real time before the second writer takes it"
+    )]
     tokio::time::sleep(Duration::from_millis(1500)).await;
     let slow = slow_proxy(&env("FBX_TEST_S3_ENDPOINT"), Duration::from_millis(100)).await;
     let db = JournalDb::connect(&w.writer_url, "b", short)
@@ -1929,6 +1949,10 @@ async fn an_archive_that_catches_up_for_longer_than_the_lease_keeps_the_lease() 
         writer.archive().await.expect("a segment each time");
     }
     drop(writer);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "lets the dropped writer's 1 s lease lapse in real time before the second writer takes it"
+    )]
     tokio::time::sleep(Duration::from_millis(1500)).await;
     let slow = slow_proxy(&env("FBX_TEST_S3_ENDPOINT"), Duration::from_millis(100)).await;
     let db = JournalDb::connect(&w.writer_url, "b", short)
@@ -1984,6 +2008,10 @@ async fn slow_puts(to: &str, delay: Duration) -> String {
                     }
                     let Some(chunk) = buf.get(..n) else { break };
                     if chunk.starts_with(b"PUT /") {
+                        #[expect(
+                            clippy::disallowed_methods,
+                            reason = "the slow proxy delays each PUT by its set delay"
+                        )]
                         tokio::time::sleep(delay).await;
                     }
                     if server_write.write_all(chunk).await.is_err() {
@@ -2020,6 +2048,10 @@ async fn an_archive_whose_defined_segment_and_tail_together_outlast_the_lease_ke
         .expect_err("the segment is defined but its bucket is missing");
     handle(&mut writer, Request::Faucet(A, 0)).await;
     drop(writer);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "lets the dropped writer's 1 s lease lapse in real time before the second writer takes it"
+    )]
     tokio::time::sleep(Duration::from_millis(1500)).await;
     let slow = slow_puts(&env("FBX_TEST_S3_ENDPOINT"), Duration::from_millis(600)).await;
     let db = JournalDb::connect(&w.writer_url, "b", short)
@@ -12095,6 +12127,10 @@ async fn a_clock_read_slower_than_its_bound_leaves_the_confirmation_waiting() {
     let w = world().await;
     let mut writer = settled_writer(&w, 300_000).await;
     writer.set_stamp(|| {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a stamp read that takes 600 ms, past `CHRONY_READ_BOUND`"
+        )]
         std::thread::sleep(Duration::from_millis(600));
         Some((UtcMicros::new(T0 + 300_000_000), 300_000))
     });
@@ -12240,6 +12276,7 @@ async fn a_confirmation_that_cannot_commit_within_two_seconds_of_its_stamp_gives
     let stamped_in = std::sync::Arc::clone(&stamped);
     writer.set_stamp(move || {
         *stamped_in.lock().expect("stamp") = Some(std::time::Instant::now());
+        #[expect(clippy::disallowed_methods, reason = "a stamp read that takes 300 ms, inside `CHRONY_READ_BOUND`; a deadline seam removes it (#163)")]
         std::thread::sleep(Duration::from_millis(300));
         Some((UtcMicros::new(T0 + 300_000_000), 300_000))
     });

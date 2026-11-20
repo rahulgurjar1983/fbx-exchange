@@ -416,6 +416,10 @@ impl Exchange {
             if let Some(report) = self.died().await {
                 panic!("{name}: {report}");
             }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "polls every 100 ms until the child prints the address or dies"
+            )]
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         let report = self.killed().await;
@@ -495,6 +499,10 @@ impl Exchange {
                 }
                 panic!("the binary exited: {exit}: {stderr}");
             }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "polls every 100 ms until the child serves or exits; 300 polls are the failure bound"
+            )]
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         panic!("the binary never served");
@@ -564,6 +572,10 @@ impl Exchange {
             if let Some(report) = self.died().await {
                 panic!("{what}: {report}");
             }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "polls the archive every 100 ms until the records match or the child dies"
+            )]
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         let report = self.killed().await;
@@ -665,6 +677,10 @@ async fn the_deployed_settings_with_primary_backup_serve_markets() {
 #[tokio::test]
 async fn a_new_journal_is_launched_only_once_chrony_is_trusted() {
     let mut x = exchange(UNSYNCED).await;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "gives the child on an unsynced clock 3 s in which it must launch nothing"
+    )]
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert!(
         x.records().await.is_empty(),
@@ -1060,6 +1076,10 @@ async fn the_binary_fails_without_its_settings() {
 #[tokio::test]
 async fn a_launch_that_waits_longer_than_its_lease_for_a_trusted_clock_still_starts() {
     let mut x = exchange_with(UNSYNCED, &[("FBX_LEASE_MS", "15000")]).await;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "lets the launch wait on an untrusted clock past the shortest lease (`LEASE_GONE`)"
+    )]
     tokio::time::sleep(LEASE_GONE).await;
     let base = env("FBX_TEST_DATABASE_URL");
     let (prefix, _) = base.rsplit_once('/').expect("a URL with a database");
@@ -1093,6 +1113,10 @@ async fn a_restart_on_an_untrusted_clock_writes_nothing_until_the_clock_is_trust
     x.child.kill().await.expect("the first process stops");
     let before = x.records().await.len();
     x.start_again(UNSYNCED).await;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "gives the restarted child 3 s on an untrusted clock in which it must write nothing"
+    )]
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert_eq!(
         x.records().await.len(),
@@ -1416,6 +1440,10 @@ async fn a_bucket_that_never_answers_is_a_records_outage_the_loop_journals() {
         }) {
             return;
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "polls every 100 ms until the loop journals the records outage"
+        )]
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     panic!("no records outage journaled in 30 s: a stalled bucket call wedged the loop");
@@ -1450,6 +1478,10 @@ async fn a_chronyc_that_answers_slowly_still_feeds_the_clock() {
         .map(|rec| rec.position.seq())
         .expect("records");
     write(x.dir.path(), "mode", "slow\n");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "gives the slow chronyc 6 s of feeding before the records are read again"
+    )]
     tokio::time::sleep(Duration::from_secs(6)).await;
     let after: Vec<Body> = x
         .records()
@@ -1501,10 +1533,18 @@ async fn a_clock_that_loses_trust_while_the_lease_is_taken_stops_the_start() {
             waiting = true;
             break;
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "polls every 20 ms until the second process waits on the lease"
+        )]
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(waiting, "the second process waits for the lease");
     x.set_tracking(UNSYNCED);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "gives the waiting process 600 ms to read the clock gone untrusted before the holder lets go"
+    )]
     tokio::time::sleep(Duration::from_millis(600)).await;
     holder
         .batch_execute("COMMIT")
@@ -1540,6 +1580,10 @@ async fn trickling_bucket() -> SocketAddr {
                     return;
                 }
                 loop {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "the trickling bucket stand-in sends one byte each 200 ms"
+                    )]
                     tokio::time::sleep(Duration::from_millis(200)).await;
                     if stream.write_all(b"x").await.is_err() {
                         return;
@@ -2292,6 +2336,10 @@ async fn signed(
         if (answer.0, answer.1["code"].as_str()) != (503, Some("resuming")) {
             return answer;
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "retries every 100 ms while the server answers resuming"
+        )]
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let (method, target, _) = request;
@@ -2627,6 +2675,10 @@ async fn a_key_the_command_limits_to_a_range_is_refused_from_another_address() {
         if answer.0 != 503 || answer.1["code"] != "records_unavailable" {
             break;
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "retries every 100 ms while the records are unavailable"
+        )]
         tokio::time::sleep(Duration::from_millis(100)).await;
         answer = signed(x.addr().await, &near, nonce, ("GET", "/v1/balance", "")).await;
     }
@@ -3129,6 +3181,10 @@ async fn launch_archived(x: &mut Exchange) -> String {
         if let Some(report) = x.died().await {
             panic!("the archive did not acknowledge the launch segment: {report}");
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "polls every 100 ms until the archive acknowledges the launch segment or the child dies"
+        )]
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let report = x.killed().await;
@@ -3215,6 +3271,10 @@ fn segment_keys(keys: &[String]) -> Vec<String> {
 async fn check_records_refuses_two_launch_segments() {
     let mut x = exchange(SYNCED).await;
     x.serving().await;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "gives the serving child 2 s to archive before the bucket is copied"
+    )]
     tokio::time::sleep(Duration::from_secs(2)).await;
     let (copy, keys) = archive_copy(&x, "twolaunch").await;
     let launch = segment_keys(&keys)
@@ -3237,6 +3297,10 @@ async fn check_records_refuses_two_launch_segments() {
 async fn check_records_fails_when_a_segment_is_not_on_the_chain() {
     let mut x = exchange(SYNCED).await;
     x.serving().await;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "gives the serving child 2 s to archive before the bucket is copied"
+    )]
     tokio::time::sleep(Duration::from_secs(2)).await;
     let (copy, keys) = archive_copy(&x, "stray").await;
     let segments = segment_keys(&keys);
@@ -3290,6 +3354,10 @@ async fn check_records_gives_back_its_error_output() {
 async fn check_records_fails_on_a_gap_in_the_archive() {
     let mut x = exchange(SYNCED).await;
     x.serving().await;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "gives the serving child 3 s to archive before the bucket is read"
+    )]
     tokio::time::sleep(Duration::from_secs(3)).await;
     let source = bucket_of(&x);
     let s3 = s3();
@@ -4710,6 +4778,10 @@ async fn until_the_writer_lease_is_free(journal_admin: &str) {
         if free {
             return;
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "polls each tick until the writer lease row is free"
+        )]
         tokio::time::sleep(fbx_budget::TICK).await;
     }
     panic!("the fixture's writer lease was still held after 200 reads");

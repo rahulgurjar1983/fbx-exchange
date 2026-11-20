@@ -485,9 +485,11 @@ each test binary and how many tests passed.
 | Record formats 1 and 2, second build | `python3 check/journal_lines.py && python3 check/journal_lines_selftest.py` | every line `PASS` |
 | Snapshot encodings 3 and 4, second build | `python3 check/snapshot_encoding_3_selftest.py && python3 check/snapshot_encoding_4.py && python3 check/snapshot_encoding_4_selftest.py && git diff --exit-code check/snapshot_encoding_4.hex` | every line `PASS`, and the last command exit 0 |
 | Timings come from the budget | `python3 check/timing_literals.py && check/timing_literals_selftest.sh` | two `PASS` lines |
+| Clippy refuses a sleep with no `#[expect]` and a bad `#[expect]` | `check/sleep_lint_selftest.sh` | `PASS` |
 | The test inventory itself | `python3 check/test_inventory_selftest.py` | `PASS` |
 | CI jobs run on the fleet, actions pinned | `python3 check/ci_jobs.py && python3 check/ci_jobs_selftest.py` | two `PASS` lines |
 | The test environment | `check/test_env_parallel.sh && check/test_db_volume_selftest.sh && check/ci_minio_stop_selftest.sh && python3 check/pg_ready.py` | every line `PASS` |
+| CI's clean-up stops an earlier job's leftovers and says why Docker refused | `check/ci_leftover_stop_selftest.sh && check/ci_cleanup_selftest.sh` | two `PASS` lines |
 | README current, model covers the repo | `python3 check/repodocs.py check` | last line starts `PASS` |
 | The image as deployed | `check/docker_smoke.sh`, as a user other than root | every line `PASS` |
 | A smoke step that stops names its line | `check/docker_smoke_selftest.sh` | `PASS` |

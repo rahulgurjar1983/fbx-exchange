@@ -352,6 +352,10 @@ impl Clock for SystemClock {
         async move {
             match deadline {
                 Some(deadline) => {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "`SystemClock::wake_at`: the service loop sleeps until its next scheduled time"
+                    )]
                     tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
                 }
                 None => std::future::pending().await,

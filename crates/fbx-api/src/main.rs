@@ -950,6 +950,10 @@ async fn probe_chronyc(chronyc: &str) -> Result<(), String> {
                         "FBX_CHRONYC {chronyc}: no tracking line in 10 s: {e}"
                     ));
                 }
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "retries chronyc every `CHRONY_EVERY` until it gives a tracking line or the 10 s bound ends"
+                )]
                 tokio::time::sleep(CHRONY_EVERY).await;
             }
         }
@@ -1032,6 +1036,10 @@ async fn wait_for_trusted_clock(clock: &SystemClock) {
             eprintln!("fbx-exchange: launch_waits_for_trusted_clock");
             since = tokio::time::Instant::now();
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the launch reads the clock every `CHRONY_EVERY` until chrony is trusted"
+        )]
         tokio::time::sleep(CHRONY_EVERY).await;
     }
 }

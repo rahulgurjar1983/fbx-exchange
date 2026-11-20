@@ -613,6 +613,10 @@ impl Inner {
                     inner.tables.unlock(&identity);
                     return;
                 }
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "the lock-out retries the Kratos session delete once per `KRATOS_BOUND` until the sessions are gone"
+                )]
                 tokio::time::sleep_until(next).await;
             }
         });
