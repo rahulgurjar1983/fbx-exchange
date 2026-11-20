@@ -7,8 +7,13 @@ HERE = Path(__file__).resolve().parent
 CHECK = HERE / "ci_jobs.py"
 PIN = "fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09"
 
+SHELL = "bash --noprofile --norc check/ci_step_shell.sh {0}"
+
 GOOD = f"""
 on: pull_request
+defaults:
+  run:
+    shell: {SHELL}
 jobs:
   check:
     runs-on: [self-hosted, fbx-heavy]
@@ -37,6 +42,13 @@ PLANTS = {
     "a service with no image": GOOD.replace("    steps:\n", "    services:\n      postgres:\n        env: {}\n    steps:\n"),
     "a job container by tag": GOOD.replace("    steps:\n", "    container: alpine:3.20\n    steps:\n"),
     "a job container mapping by tag": GOOD.replace("    steps:\n", "    container:\n      image: alpine:3.20\n    steps:\n"),
+    "no step shell for the workflow": GOOD.replace(f"defaults:\n  run:\n    shell: {SHELL}\n", ""),
+    "another step shell for the workflow": GOOD.replace(SHELL, "bash -e {0}"),
+    "a step with its own shell": GOOD + "      - run: true\n        shell: bash\n",
+    "a step with a working directory": GOOD + "      - run: true\n        working-directory: crates\n",
+    "a workflow default working directory": GOOD.replace(f"    shell: {SHELL}\n", f"    shell: {SHELL}\n    working-directory: crates\n"),
+    "a job-level step shell that differs": GOOD.replace("    steps:\n", "    defaults:\n      run:\n        shell: bash -e {0}\n    steps:\n"),
+    "a job-level working directory": GOOD.replace("    steps:\n", "    defaults:\n      run:\n        working-directory: crates\n    steps:\n"),
 }
 
 COMPOSITE_GOOD = f"""
