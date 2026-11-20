@@ -17,29 +17,39 @@ A killed worker's own processes get only `Kill()` of its pid ([JobDispatcher.cs 
 
 ## Goal
 
-From the worker's `Sending SIGINT` line, none of the step's processes is left 6.1 s later (5 s for
-TERM, 0.1 s poll, 1 s after KILL). That covers every `run:` step, except two composite `uses:` steps
-(Design 2). Out of the goal, with part 1's next-job stopper as the backstop:
+From the worker's `Sending SIGINT` line, none of the step's session is left 6 s later, plus at most
+one 0.1 s poll in each of its three waits (3 s after INT, 2 s after TERM, 1 s after KILL). That covers
+every workflow `run:` step, except two composite `uses:` steps (Design 2). Out of the goal, with part
+1's next-job stopper as the backstop:
 - the job's own clean-up step, which a starved worker may never reach;
 - a worker killed before it sends SIGINT, whose step tree only that stopper ends;
 - containers and Compose projects, which are Docker's children. `ci_cleanup.sh` removes them (this
-  job's, else the next job's). A script's EXIT trap or `finally` that takes them down gets 5 s.
+  job's, else the next job's). A script's EXIT trap or Python `finally` that takes them down gets up
+  to 3 s after INT, and 2 s more after TERM;
+- a process that calls `setsid` itself. It leaves the step's session, so it escapes.
 
 ## Design
 
-1. `check/ci_step_shell.sh` fails hard without `setsid` or an `env` with `--default-signal` (coreutils
-   8.31 or later). It runs `setsid env --default-signal=INT,QUIT bash -e <script>` in a new session,
-   since `&` would make the step ignore INT and QUIT (`spec1u2-r1-sigign.txt`). On INT or TERM it
-   sends TERM to the group, waits for the script's shell (`timeout 5 tail -s 0.1 --pid`), and sends
-   KILL to the group. It then waits up to 1 s for the group to empty and exits 130 or 143. `tail`'s
-   default 1 s poll is too slow (`spec1u2-r1-tail-poll.txt`). Otherwise it exits with the script's
-   code and leaves background processes alone; the MinIO step needs that.
+1. `check/ci_step_shell.sh` fails hard without `setsid`, `pkill`, `pgrep` or an `env` with
+   `--default-signal` (coreutils 8.31 or later; the runner has 9.4, `spec1u2-runner-tools.txt`). It
+   sets its INT and TERM traps first, then runs `setsid env --default-signal=INT,QUIT bash -e <script>`
+   in a new session, since `&` would make the step ignore INT and QUIT (`spec1u2-r1-sigign.txt`).
+   On INT or TERM it signals the whole session, not just a group, because `timeout` makes its own
+   group (`docker_smoke.sh` and `ci_cleanup.sh` use it). It sends INT, waits up to 3 s for the session
+   to empty (`pgrep -s`, every 0.1 s), sends TERM, waits up to 2 s, sends KILL, and waits up to 1 s.
+   If any process is still there, it prints one line saying how many. It exits 130 after INT and 143
+   after TERM. A signal during the stop changes nothing. INT first lets Python run `finally`.
+   Otherwise it exits with the script's code and leaves background processes alone; the MinIO step
+   needs that.
 2. `ci.yml` sets `defaults: run: shell: bash --noprofile --norc check/ci_step_shell.sh {0}` for all
    30 `run:` steps (`grep -c '^ *run:'`). A shell must be on `PATH` or absolute ([WhichUtil.cs 13](https://github.com/actions/runner/blob/v2.338.2/src/Runner.Sdk/Util/WhichUtil.cs#L13)).
    Scripts still run under `bash -e`, as today. The exception is composite actions, which
    `defaults.run` does not reach. These are `dtolnay/rust-toolchain` (1 s and 3 s) and
    `taiki-e/install-action` (14 s), against 871 s for `cargo test` (`spec1u2-r1-composite-steps.txt`).
-   They stay as they are, because they are short. `actions/checkout` is a Node step.
+   They stay as they are, because they are short. `actions/checkout` is a Node step. `ci_jobs.py`
+   fails on a `run:` step in a local composite action, which `defaults.run` would not reach either. It
+   also fails on a workflow, job or step `env` that sets `FBX_CI_DOCKER_*`, since a large bound there
+   would hide a Docker hang.
 3. `check/ci_cleanup.sh` reads N from the stopper's `PASS: stopped N process(es)` line and fails
    without it. If N > 0, it waits once for Docker: `docker ps -q` must answer within
    `FBX_CI_DOCKER_SETTLE_S` (300 s), and the time it took is printed. Then every call keeps its
@@ -60,7 +70,7 @@ a grandchild), 3 runs each (`spec1u2-spike-summary.txt`; the helper as built: `s
 | Today, `bash -e {0}`, or `shell: bash` | 5 | 12.5 s |
 | `systemd-run --user --scope`; `--pipe --wait` | 5; 6, and the unit runs on | 12.5 s; 5.0 s |
 | `timeout -k 5 0 bash -e {0}` (coreutils) | 0; 2 when a child ignores INT and TERM | 0.01 s; 5.0 s when the foreground does |
-| The helper | 0 in all cases; alive at the shell's exit: 0 | 0.02-0.19 s; 5.06 s if the script ignores TERM |
+| The helper (round 1 spike; it signalled the group) | 0 in all cases; alive at the shell's exit: 0 | 0.02-0.19 s; 5.06 s if the script ignores TERM |
 
 The helper keeps the exit codes (101 fails, 0 passes) and every log line written before the cancel.
 `timeout` came closest, but it leaves a child that ignores INT and TERM. The other options were
@@ -79,19 +89,25 @@ rejected:
 
 | # | Claim (check) | Wrong build |
 | --- | --- | --- |
-| 1 | SIGINT: every process of the step is gone before the helper's exit is seen, within 7 s (`ci_step_shell_selftest.py`) | `bash -e {0}`; TERM to the leader only |
+| 1 | SIGINT: every process of the step is gone before the helper's exit is seen, within 7 s, exit 130 (`ci_step_shell_selftest.py`) | `bash -e {0}`; TERM to the leader only |
 | 2 | A grandchild that ignores INT and TERM is gone too (same) | `exec timeout -k 5 0 bash -e` |
 | 3 | A `trap '' TERM` script over a 14 s child that ignores both: the helper exits within 7 s, nothing is left, and the next line never runs (same) | No bound on the wait (`spec1u2-r1-mutant.txt`) |
 | 4 | Exit 101 in a pipefail pipeline is the step's, and the next line does not run; a pass gives 0 (same) | `wait \|\| true` |
 | 5 | A `nohup … &` from a step that passes is alive after it (same) | KILL on every exit |
 | 6 | A step's `trap … INT` is set; its child ignores neither INT nor QUIT (same) | No `env --default-signal` |
 | 7 | No `setsid`, or an `env` without `--default-signal`: fails before the script runs (same) | No tool check |
+| 7a | `timeout 60 sleep 60` in the body: nothing of the session is left after INT (same) | The group instead of the session |
+| 7b | A called script whose EXIT trap needs 2 s finishes it (same) | The old `tail --pid` wait on the top shell |
+| 7c | A Python `finally` writes its file (same) | TERM before INT |
+| 7d | INT just after the fork, before `pg=$!` (a helper copy with `read -t 1` there): nothing is left (same) | Traps after the fork |
+| 7e | INT, then TERM 0.1 s later: exit 130, nothing left (same) | A stop that a second signal restarts |
+| 7f | When `pgrep` still sees a process after KILL (a stub), one line says how many (same) | A silent give-up |
 | 8 | After `stopped 2`, a list answering in 2 s passes (bound 1, settle 6) and prints its time (`ci_cleanup_settle_selftest.sh`) | No settle wait |
 | 9 | After `stopped 0`, that list fails at 1 s (same) | Settle always |
 | 10 | After `stopped 2`, a Docker that hangs once fails at 6 s, exit 124 (same) | A retry |
 | 11 | After `stopped 2`, a slow second list fails at its own 1 s bound (same) | Settle bound on every call |
 | 12 | A stopper line with no count fails the clean-up (`ci_cleanup_selftest.sh`) | Count read as 0 |
-| 13 | Every workflow sets the step shell; a step `shell:`, a `working-directory`, or a job-level `defaults.run.shell` fails (`ci_jobs.py`) | A job without it |
+| 13 | Every workflow sets the step shell. These fail: a step `shell:`, a `working-directory`, a job-level `defaults.run.shell` that differs, a `run:` step in a local composite action, and `FBX_CI_DOCKER_*` in a workflow, job or step `env` (`ci_jobs.py`) | A job without it; no composite or `env` rule |
 
 On m93p-4 the coordinator repeats the cancel in `cargo test`. Take T from the worker log's `Sending
 SIGINT` line, then check:
@@ -107,4 +123,3 @@ SIGINT` line, then check:
 1. 300 s is a guess. Replace it with the settle time measured in the repeat proof.
 2. A starved worker is not fixed here. Measure the test step's peak memory and try fewer build jobs,
    as its own issue.
-3. The runner's coreutils version is not measured. The helper fails hard below 8.31; this box has 9.4.
