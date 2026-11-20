@@ -1,6 +1,6 @@
 # Spec 1v: exhaustive `Asset` matches, then the wildcard lint
 
-Status: draft, revised after review round 3. This plan defines the design review's "Changes
+Status: draft, revised after review round 4, the last. This plan defines the design review's "Changes
 before the pilot" 9 and settles its bug candidate 6 (#157). It changes no market rule, no record
 on the wire, no record kind and no snapshot byte. Every line cited was read at 72ed8ff1 (main).
 Commands run from the repo root unless they name another folder. `$E` is
@@ -209,8 +209,26 @@ oracles, in `src` test modules and under `tests/`, are not under this lint.
 
 Nothing written by hand checks the arms: clippy and rustc do. There are two text scans. Row A4's
 test catches row 3's `Option` shape, which clippy cannot see. The scan in `lints_deny.py` (Part B)
-checks only that nothing silences the lint, and it needs no parser: this plan keeps no
-`#[expect]` or `#[allow]` of the lint, so every mention of its name but the deny line is a fault.
+checks that nothing silences the lint or hides an arm from it, and it needs no parser: this plan
+keeps no `#[expect]` or `#[allow]` of the lint, so every mention of its name but the deny line is
+a fault.
+
+**What clippy does not lint, and how the scan closes each.** In clippy 1.96.0's
+`clippy_lints/src/matches/mod.rs` `check_expr`, `match_wild_enum::check` runs only under
+`if !from_expansion && !contains_cfg_arm(cx, expr, ex, arms)`. That gives four gaps, and the scan
+closes each by refusing the shape:
+
+| Clippy skips | Example | Scan rule |
+| --- | --- | --- |
+| a `match` with a `#[cfg]` on any arm, whatever the predicate | `#[cfg(all())] Body::Custody(e) => ..` | 5: no `#[cfg(` but `#[cfg(test)]` directly above a `mod` line |
+| a `match` written inside a macro | a `match` in a local `macro_rules!` | 6: no `macro_rules!` outside a named allow-list, today one entry: `newtype!` in `fbx-core/src/types.rs`, which holds no `match`. Adding an entry is a change to the check file, so it is reviewed. Change 8's plan (one table of record kinds) must not hide a `match` in a macro |
+| code that is not compiled in the checked build | `#[cfg(feature = ..)]`, `#[cfg(not(debug_assertions))]`, a `#[path]` module, an `include!` | 5, and 7: no `#[path` and no `include!(` |
+| a target the `--lib` run does not build | an auto-discovered `src/main.rs` or `src/bin/`, or a `build.rs` (fbx-api's `src/main.rs` shows that a bin needs no `[[bin]]`) | 8: none of these in the three crates |
+
+On main, `grep -rnE 'clippy\s*::\s*restriction|cfg_attr|macro_rules|#\[path|include!\('` over the
+three crates' `src` prints only `fbx-core/src/types.rs:1`. No `#[cfg(` appears but `#[cfg(test)]`
+above a `mod`, and there is no `build.rs`, `src/main.rs` or `src/bin/` (measured by the scan's
+main run, below).
 
 ### How this repo turns a lint on
 
@@ -222,7 +240,7 @@ checks only that nothing silences the lint, and it needs no parser: this plan ke
   `#![deny(clippy::arithmetic_side_effects)]` at line 2 of each `lib.rs`
   (`grep -rn '#!\[deny' crates/*/src | wc -l` prints 7). This plan adds its own line on line 3,
   in the `cfg_attr(not(test), ..)` form that spike 3 measured. None of the three crates has a bin
-  (`grep -n '^\[\[bin' crates/*/Cargo.toml` lists only fbx-api).
+  or a build script today, and scan rule 8 keeps it so.
 
 ## Design
 
@@ -242,7 +260,7 @@ Two free functions in `book.rs`, each with one exhaustive `match`. They take the
 | Row | Now |
 | --- | --- |
 | 1, 2, 4 to 11 | one call, such as `credit_user(&mut self.engine, user, asset, amount, "a deposit credit")?`, with one `what` per site: "a deposit credit" (row 1), "a repayment" (2), "a withdrawal hold" (4), "a paid-twice" (5), "a paid-twice reversal" (6), "a failure's released hold" (7), "a failure reversal's hold" (8), "a cancel's release" (9), "a credit out" (10), "a removal" (11). Today "a credit" serves rows 1 and 10, and "a hold" rows 4 and 8 (`book.rs:649`, `:1602`, `:1115`, `:1518`). No test asserts the old text: `grep -rn 'the engine refused' crates/fbx-server/tests` prints nothing. A third asset: the unexpected error above. The engine moves nothing, so the writer stops instead of booking USDT |
-| 3 | `_ if !known => 0, Some(Asset::Btc) => btc_available, Some(Asset::Usdt) => usdt_available, Some(Asset::Eth \| Asset::Trx) \| None => 0`. A third asset: 0, then the same refusal as today from `request_check` (`ledgers.rs:2384`). Nothing changes, so no test touches it |
+| 3 | `_ if !known => 0, Some(Asset::Btc) => btc_available, Some(Asset::Usdt) => usdt_available, Some(Asset::Eth \| Asset::Trx) \| None => 0`. A third asset: 0, then the same refusal as today from `request_check` (`ledgers.rs:2384`). Nothing changes: A4 checks its text, and no behaviour test touches it |
 | `Holding::side` | `side(&self, asset: Asset) -> Result<(i128, u128, u128), WriterError>`: `Btc` and `Usdt` give today's pair plus that asset's `held` entry, and `Eth \| Trx` give the unexpected error. Its caller (`:1012-1015`) passes the asset and stops indexing `held` itself. `holds`, `debts` and the `[u128; 2]` fields stay; only `side`'s own `match` picks index 0 or 1 |
 
 `unexpected`, not `refused`: at each of these sites the records are already pushed into the
@@ -268,11 +286,20 @@ existing test: the lint is off for test code (Part B), so no test arm needs an e
 slice 1 removes), with 1,316 variants: 1,346 less those 30. It includes the 12 arms that round 2
 kept because they refuse. They add 295 variants (`record.rs:578`, 18; `custody_kinds.rs:758`,
 `:794`, `:1913`, 70; `book.rs:375`, `:406`, 53; `ledgers.rs:1793`, `:2790`, 51; `history.rs:207`,
-26; `restore4.rs:86`, `:231`, `:331`, 77; summed from the site list). At `book.rs:1148`, the
-guarded `_ if self.custody()?.is_mainnet() => return Err(..)` arm (`:1145`) stays where it is,
-above the new list. A guarded `_` does not count toward exhaustiveness, so a new variant still
-fails the build there. No `#[expect]` or `#[allow]` of this lint is added anywhere, and no helper
-needs lifting out of `ledgers.rs:2784`: its nested `PilotEvent` match is simply listed.
+26; `restore4.rs:86`, `:231`, `:331`, 77; summed from the site list). No `#[expect]` or `#[allow]`
+of this lint is added anywhere, and no helper needs lifting out of `ledgers.rs:2784`: its nested
+`PilotEvent` match is simply listed.
+
+**One listing rule for slices 2 to 6:**
+
+- Each new list is clippy's `help: try:` text for that arm, from the site list.
+- Every guarded arm stays where it is, above the new list: `book.rs:1145` (`_ if
+  self.custody()?.is_mainnet() =>`, above `:1148`), `record.rs:841` (`_ if self.format ==
+  RecordFormat::Two && ..`, above `:847`) and `ledgers.rs:3700-3701` (above `:3704`). A guarded
+  arm does not count toward exhaustiveness, so a new variant still fails the build at the list.
+- A catch-all that binds a name keeps it, in clippy's form (`other @ A | other @ B ..`, or with
+  `ref`), with its body unchanged: `custody_kinds.rs:600`, `:1726` and `:2127`; `error.rs:83` and
+  `:94`; `book.rs:1755`, `:1864` and `:1899` (`ref other`); `encoding4.rs:1043`.
 
 **The deny line** is `#![cfg_attr(not(test), deny(clippy::wildcard_enum_match_arm))]` (spike 3). It
 goes on line 3 of the `lib.rs` of fbx-core, fbx-journal and fbx-server. While a crate is part done,
@@ -311,39 +338,71 @@ files on edits it in its test commit. It runs two parts:
    `_`, both `pub(crate)` with `#[allow(dead_code, reason = "a probe no caller uses")]`. For each
    host, `cargo +1.96.0 clippy -p <crate> --lib --locked --color never -- -D warnings` runs three
    cases. *bare* must fail, with the wildcard lint as its only error. *control*, with the host's
-   deny line removed, must pass. *clean*, with no probe, must pass. That probe was measured with the
-   plain `deny`, and gave exit 101 with one error in both kinds of host. The `cfg_attr` form denies
-   the same way in a `--lib` run (spike 3, row 2).
+   deny line removed, must pass. *clean*, with no probe, must pass. Measured with the exact
+   `cfg_attr` line in round 4 (`$E/spec1v-r4-probe-run.sh`, `spec1v-r4-probe.py`, output
+   `spec1v-r4-probe.txt`), with `-j 2` added:
+
+   | Host | Case | Exit | Errors |
+   | --- | --- | --- | --- |
+   | fbx-core `lib.rs` | bare | 101 | 1, the wildcard lint at `wildcard_probe.rs:21:9`, its level from `lib.rs:3:29` |
+   | fbx-core `lib.rs` | control | 0 | none |
+   | fbx-core `lib.rs` | clean | 0 | none (fbx-core has 0 arms) |
+   | fbx-journal `record.rs` | bare | 101 | 6, all the wildcard lint: the probe's, and `record.rs`'s own 5 arms, not yet listed on main |
+   | fbx-journal `record.rs` | control | 0 | none |
+
+   So the `cfg_attr` line works as a module's inner attribute. Once slice 2 lists `record.rs`'s 5
+   arms, *bare* there holds only the probe's error.
 2. **The scan, with no cargo.** Over every `.rs` file under `crates/{fbx-core,fbx-journal,
    fbx-server}/src`, comments and strings included:
-   - every line that holds `wildcard_enum_match_arm` must be, stripped, exactly the deny line, in a
-     host;
-   - every host holds the deny line exactly once;
-   - no `allow`, `expect` or `warn` attribute, outer or inner, on one line or wrapped, names
-     `clippy::restriction` (regex `#!?\[\s*(?:allow|expect|warn)\s*\([^\]]*?clippy::restriction\b`,
-     across lines).
+   1. every line that holds `wildcard_enum_match_arm` is, stripped, exactly the deny line, in a
+      host;
+   2. every host holds the deny line exactly once;
+   3. no line matches `clippy\s*::\s*restriction`;
+   4. no line holds `cfg_attr`, unless it is, stripped, exactly the deny line;
+   5. no `#[cfg(` or `#![cfg(`, except a line that is exactly `#[cfg(test)]` directly above a
+      `mod` line;
+   6. no `macro_rules!`, except those on the check's allow-list, named by file and macro: today
+      `fbx-core/src/types.rs` `newtype`;
+   7. no `#[path` and no `include!(`;
+   8. and, in each of the three crates, no `build.rs`, `src/main.rs` or `src/bin/`.
 
-   Its draft is `$E/spec1v-r3-scan.py`, and `$E/spec1v-r3-scan-run.sh` ran it on fresh `git
-   archive`s of HEAD (`$E/spec1v-r3-scan.txt`):
+   Its draft is `$E/spec1v-r4-scan.py` (round 3's `spec1v-r3-scan.py` held rules 1 to 3, with an
+   older rule 3). `$E/spec1v-r4-scan-run.sh` ran it on fresh `git archive`s of HEAD, whose
+   `crates/` are main's (`$E/spec1v-r4-scan.txt`). Round 3's thirteen trees ran again first and gave
+   the same results. Each failure line names its file, line and rule:
 
    | Tree | Hosts | Result |
    | --- | --- | --- |
-   | main | none | PASS: no file names the lint |
-   | main | fbx-core `lib.rs` | FAIL: the host holds its deny line 0 times |
+   | main | none | PASS |
+   | main | fbx-core `lib.rs` | FAIL, rule 2: the host holds its deny line 0 times |
    | deny line in fbx-core `lib.rs` | that file | PASS |
-   | the same | none | FAIL: `lib.rs:3` names the lint outside a host |
-   | the deny line twice | fbx-core `lib.rs` | FAIL: 2 times, not once |
-   | the deny line also in `book.rs` | fbx-core `lib.rs` | FAIL: `book.rs:1` |
-   | `#[allow(clippy::wildcard_enum_match_arm, reason = "planted")]` on `book.rs:982`'s `match` | fbx-core `lib.rs` | FAIL: `book.rs:982` |
-   | `#![allow(clippy::wildcard_enum_match_arm, reason = "temporary")]` atop `book.rs` | fbx-core `lib.rs` | FAIL: `book.rs:1` |
-   | `#[expect(` / `clippy::wildcard_enum_match_arm,` / `reason = ".."` / `)]` on `fn dispose` | fbx-core `lib.rs` | FAIL: `ledgers.rs:4115`, the wrapped line |
-   | `#![allow(clippy::restriction, ..)]` atop `walk.rs` | fbx-core `lib.rs` | FAIL: `walk.rs:1` |
-   | `#[expect(` / `clippy::restriction,` / `..)]` in `kinds.rs` | fbx-core `lib.rs` | FAIL: `kinds.rs:12` |
-   | `// see clippy::wildcard_enum_match_arm` in `replay.rs` | fbx-core `lib.rs` | FAIL: `replay.rs:1` (strict: a comment naming the lint fails too) |
-   | `#![warn(clippy::wildcard_enum_match_arm)]` atop `record.rs` | fbx-core `lib.rs` | FAIL: `record.rs:1` |
+   | the same | none | FAIL, rule 1: `lib.rs:3` names the lint outside a host |
+   | the deny line twice | fbx-core `lib.rs` | FAIL, rule 2: 2 times, not once |
+   | the deny line also in `book.rs` | fbx-core `lib.rs` | FAIL, rule 1: `book.rs:1` |
+   | `#[allow(clippy::wildcard_enum_match_arm, reason = "planted")]` on `book.rs:982`'s `match` | fbx-core `lib.rs` | FAIL, rule 1: `book.rs:982` |
+   | `#![allow(clippy::wildcard_enum_match_arm, reason = "temporary")]` atop `book.rs` | fbx-core `lib.rs` | FAIL, rule 1: `book.rs:1` |
+   | `#[expect(` / `clippy::wildcard_enum_match_arm,` / `reason = ".."` / `)]` on `fn dispose` | fbx-core `lib.rs` | FAIL, rule 1: `ledgers.rs:4115`, the wrapped line |
+   | `#![allow(clippy::restriction, ..)]` atop `walk.rs` | fbx-core `lib.rs` | FAIL, rule 3: `walk.rs:1` |
+   | `#[expect(` / `clippy::restriction,` / `..)]` in `kinds.rs` | fbx-core `lib.rs` | FAIL, rule 3: `kinds.rs:13` |
+   | `// see clippy::wildcard_enum_match_arm` in `replay.rs` | fbx-core `lib.rs` | FAIL, rule 1: `replay.rs:1` (strict: a comment naming the lint fails too) |
+   | `#![warn(clippy::wildcard_enum_match_arm)]` atop `record.rs` | fbx-core `lib.rs` | FAIL, rule 1: `record.rs:1` |
+   | `#![cfg_attr(not(test), allow(clippy::restriction, reason = "temporary"))]` atop `book.rs` | fbx-core `lib.rs` | FAIL, rules 3 and 4: `book.rs:1` |
+   | `#[cfg_attr(all(), expect(clippy::restriction, reason = ".."))]` on `fn dispose` | fbx-core `lib.rs` | FAIL, rules 3 and 4: `ledgers.rs:4114` |
+   | `#[rustfmt::skip]` then `#[allow(clippy :: restriction, ..)]` on `fn dispose` | fbx-core `lib.rs` | FAIL, rule 3: `ledgers.rs:4115` |
+   | `#[cfg(all())]` on a match arm in `book.rs` | fbx-core `lib.rs` | FAIL, rule 5: `book.rs:983` |
+   | `#[cfg(feature = "planted")]` on a fn in `walk.rs` | fbx-core `lib.rs` | FAIL, rule 5: `walk.rs:498` |
+   | `#[cfg(test)]` on a fn, not a `mod`, in `walk.rs` | fbx-core `lib.rs` | FAIL, rule 5: `walk.rs:498` |
+   | a new `macro_rules! planted` holding a `match`, in `replay.rs` | fbx-core `lib.rs` | FAIL, rule 6: `replay.rs:1076` |
+   | a second `macro_rules! other` in `types.rs`, the listed file | fbx-core `lib.rs` | FAIL, rule 6: `types.rs:108` |
+   | `#[path = "planted.rs"] mod planted;` in `restore4.rs` | fbx-core `lib.rs` | FAIL, rule 7: `restore4.rs:1` |
+   | `include!("planted.rs");` in `record.rs` | fbx-core `lib.rs` | FAIL, rule 7: `record.rs:1127` |
+   | a `src/main.rs` in fbx-server | fbx-core `lib.rs` | FAIL, rule 8 |
+   | a `src/bin/` in fbx-journal | fbx-core `lib.rs` | FAIL, rule 8 |
+   | a `build.rs` in fbx-core | fbx-core `lib.rs` | FAIL, rule 8 |
 
    It goes into `lints_deny.py` after the table checks (`:26-45`) and before the probes (`:47`),
-   since it needs no cargo and so fails fast.
+   since it needs no cargo and so fails fast. The draft is 71 lines with its docstring
+   (`wc -l < $E/spec1v-r4-scan.py`).
 
 Run time: a fresh-target `cargo +1.96.0 clippy -p fbx-server --lib --locked -j 2 -- -D warnings`
 of main took 116 s on this box. It finished at 2026-11-19T22:31:59Z and built 241 crates
@@ -397,6 +456,7 @@ proven by the swap, could fail only through the conservation stop that already f
 planned.
 
 Only `tests/writer.rs` was run. The fbx-server lib tests and fbx-api's tests were not run against
+the mutations, and did not need to be, since every site failed in `tests/writer.rs`.
 
 ## Done when
 
@@ -406,14 +466,14 @@ test.
 
 | # | Claim | Test and how it runs | Code mutation that fails it |
 | --- | --- | --- | --- |
-| A1 | Cancelling a gas-asset withdrawal credits no USDT (row 9) | `cancelling_a_gas_asset_withdrawal_credits_no_usdt` (new `crates/fbx-server/src/book/tests.rs`, declared `#[cfg(test)] mod tests;` in `book.rs`). A test-journal `Ledgers`: `Ledgers::start` (`ledgers.rs:1815`) on `Custody::new` with a rail list that holds `ETH/ethereum-sepolia` and `TRX/tron-nile` (as `terms()`, `:7613-7622`, builds one with none). `Book::new()` (`book.rs:307`), account `a` holds 10 micro-USDT. For each gas rail, plant a `withdrawal_requested` of 7 base units with the ungated `Ledgers::requested` (`ledgers.rs:2433`). `book.cancel_withdrawal(tx, a, id)` is `Err` and `!is_refused()`, and `a`'s funds are unchanged | main's `book.rs:1549-1552` (`_ => credit_usdt`): each cancel is `Ok`, and `usdt_available` grows by 7. Compiles on main |
+| A1 | Cancelling a gas-asset withdrawal credits no USDT (row 9) | `cancelling_a_gas_asset_withdrawal_credits_no_usdt` (new `crates/fbx-server/src/book/tests.rs`, declared `#[cfg(test)] mod tests;` in `book.rs`). The recipe, as in `$E/spec1v-r3-equiv-test.rs`: terms from `Custody::new` (`fbx-journal/src/custody.rs:415`) with `Rail { id, minimum: 0, token: None }` for `ETH/ethereum-sepolia` and `TRX/tron-nile`, and the two operator keys `terms()` uses (`ledgers.rs:7613-7622`); `book = Book::new()` (`book.rs:307`, `ledgers: None` at `:318`), then `book.start_custody(terms.clone(), false, pos)` (`:328`) or `book.ledgers = Some(Ledgers::start(terms.clone(), &book.engine)?)` (`ledgers.rs:1815`); `let (chain, _) = Chain::launch_format_2(gen, time, 2, terms)?`; `book.engine.open_account(a, Seq::new(1))` and `credit_usdt(a, 10)`; `Tx::new(chain, time)` (`book.rs:103`). `book/tests.rs` writes its own rail and identity helpers and edits no helper in `ledgers::tests` (`terms()`, `transfer()` and `pilot_records()` stay private there). For each gas rail, plant a `withdrawal_requested` of 7 base units with the ungated `Ledgers::requested` (`ledgers.rs:2433`). `book.cancel_withdrawal(&mut tx, a, id)` is `Err` and `!is_refused()`, and `a`'s funds are unchanged | main's `book.rs:1549-1552` (`_ => credit_usdt`): each cancel is `Ok`, and `usdt_available` grows by 7. Compiles on main |
 | A2 | Removing a gas-asset credit takes no USDT (row 11, credited) | `removing_a_gas_asset_credit_takes_no_usdt`, same file and ledger. `dispose` (`ledgers.rs:4114`), which checks no gate, records `Kind::Credited(a, Asset::Eth)` of 7 wei. `book.remove(..)` is `Err` and `!is_refused()`; the USDT stays 10, and the ETH debt stays 0 | main's `book.rs:1653-1656`: `Ok`, 7 micro-USDT taken. Compiles on main |
 | A3 | Removing a credited-out gas suspense entry takes no USDT (row 11, credited out) | `removing_a_credited_out_gas_entry_takes_no_usdt`: `dispose` a `Kind::Suspense(.., Asset::Eth)`, then `credited_out(identity, 1, a, Asset::Eth, 7, ..)` (`ledgers.rs:2249`), then `book.remove(..)`: as A2 | as A2. Compiles on main |
 | A4 | Every engine move in `book.rs` goes through the two functions | `book_moves_user_money_only_through_credit_user_and_take_user` (same file) reads `include_str!("../book.rs")`. It finds `engine.credit_btc(`, `credit_usdt(`, `take_btc(` and `take_usdt(` only inside the two functions' bodies (4 calls; main has 20), and no line matching `^\s*_ => .*usdt` (main has 11, row 3 among them) | Put one site back to its two-way `match`. Compiles on main and fails there |
 | A5 | BTC and USDT move as before at each site | The tests of the mutation table, unchanged | Each site's mutation, made at the call site as slice 1 leaves it: that site's call made with the other user asset, or with a wrong amount (`hold` for `amount` at rows 7 and 8). Slice 1's pull request reruns the ten and lists the failing tests. Swapping the arms inside `credit_user` or `take_user` is not one of them, because it moves every site at once |
 | A6 | No BTC or USDT byte changes | every suite green; the `git diff --stat` in Design prints nothing | A5's mutations, which change balance records or stop the writer on `conserved` |
 | B1 | The lint is on in each host | the probe in `check/lints_deny.py` (CI: `ci.yml:107`). Each slice's test commit adds its hosts to `WILDCARD_HOSTS`, and fails: the new hosts have no deny line yet, so *bare* passes | Remove one host's deny line: *bare* passes, so the script fails |
-| B2 | Nothing silences the lint in the three crates, and every host keeps its one deny line | the scan in `check/lints_deny.py`. It fails on the same test commit, because each new host holds its deny line 0 times | Add `#[allow(clippy::wildcard_enum_match_arm, reason = "..")]` anywhere in the three crates' `src`, or drop a host's deny line: the scan fails (each planted case above) |
+| B2 | Nothing silences the lint in the three crates or hides an arm from it, and every host keeps its one deny line | the scan's eight rules in `check/lints_deny.py`. It fails on the same test commit, because each new host holds its deny line 0 times | Any planted case of the scan table: an `#[allow]` naming the lint, a `cfg_attr` around `allow(clippy::restriction)`, a `#[cfg(all())]` on an arm, a new `macro_rules!`, a `#[path]`, an `include!`, a `src/main.rs`, or a host's deny line dropped |
 | B3 | No wildcard arm is left in the hosts' production code | CI's `cargo +1.96.0 clippy --workspace --all-targets --locked -- -D warnings` (`ci.yml:101`) | Put back any `_ =>` that the slice listed |
 | B4 | A new variant fails the build at every listed `match` | rustc E0004, the compiler's own exhaustiveness check, needs no test of ours. B3 proves that no catch-all is left | — |
 
@@ -429,10 +489,12 @@ the code follows in a second commit. Sizes count changed lines, at one line per 
    (about −30), row 3 (+3), `Holding::side` and `:1012-1015` (about 20), and `book/tests.rs`
    (about 200). About 300 lines.
 2. **fbx-core, and fbx-journal `record.rs` and `kinds.rs`** (B1 to B3). Test commit: the probe
-   family in `check/lints_deny.py` (about 90 lines; the script is 81 lines today, `wc -l <
+   family in `check/lints_deny.py` with its eight scan rules (about 120 lines: the probe about 50,
+   the scan about 70, as its draft is 71 lines; the script is 81 lines today, `wc -l <
    check/lints_deny.py`), with hosts fbx-core `lib.rs`, `record.rs` and `kinds.rs`, and its README
    Verify row ("Lints stop a plain build", `README.md:481`) reworded to name the wildcard lint.
-   Code commit: the three deny lines, and 10 arms listed (207 variants). About 310 lines.
+   Code commit: the three deny lines, and 10 arms listed (207 variants, 10 `_ =>` lines removed).
+   About 345 lines.
 3. **fbx-journal `walk.rs` and `custody_kinds.rs`.** Test commit: `WILDCARD_HOSTS` gets
    fbx-journal's `lib.rs` in place of `record.rs` and `kinds.rs` (review round 3, finding 5). On
    the commit before, `lib.rs` has no deny line, so the family is red. Code commit: the deny line
@@ -452,18 +514,21 @@ Slices 2 to 4 do not depend on slice 1.
 ## Out of scope
 
 - Test code. The deny line's `cfg_attr(not(test), ..)` leaves the four test arms in fbx-server's
-  `src` test modules as they are (spike 3). The 24 arms under `tests/` (run 4) are outside any crate
-  attribute anyway. One of the 24 has the same shape as the eleven: `tests/writer.rs:9110-9113` on
-  main, the `held` closure of the fees test, books any asset that is not BTC as USDT in a test
-  oracle (run 4's `tests/writer.rs:9144`, at 3906abd9). - fbx-api's 10 arms. The review's change 9
-  names three crates. - The 64 `_ =>` arms clippy cannot see (strings, integers, tuples, `Option`,
-  guards), apart from row 3 and `Holding::side`. That includes the network-string paths and encoding
-  4's `fee_coin` in the second inventory table. - A `check_user_asset(rail)` check for
-  `deposit_credited` (row 11's gap): fbx-exchange #175. It narrows the record grammar, so
-  `check/journal_lines.py` needs the same rule, and it gets its own plan. - `restore4.rs:23-62`:
-  `CUSTODY_KINDS` is a list of 38 kinds kept by hand. A kind left off it is not read back on
-  restore, and no lint sees that. This is change 8's (one table of record kinds). - Asset and market
-  as data (review question 23).
+  `src` test modules as they are (spike 3). The 24 arms under `tests/` (run 4) are outside any
+  crate attribute anyway. One of the 24 has the same shape as the eleven:
+  `tests/writer.rs:9110-9113` on main, the `held` closure of the fees test, books any asset that is
+  not BTC as USDT in a test oracle (run 4's `tests/writer.rs:9144`, at 3906abd9).
+- fbx-api's 10 arms. The review's change 9 names three crates.
+- The 64 `_ =>` arms clippy cannot see (strings, integers, tuples, `Option`, guards), apart from
+  row 3 and `Holding::side`. That includes the network-string paths and encoding 4's `fee_coin` in
+  the second inventory table.
+- A `check_user_asset(rail)` check for `deposit_credited` (row 11's gap): fbx-exchange #175. It
+  narrows the record grammar, so `check/journal_lines.py` needs the same rule, and it gets its own
+  plan.
+- `restore4.rs:23-62`: `CUSTODY_KINDS` is a list of 38 kinds kept by hand. A kind left off it is
+  not read back on restore, and no lint sees that. This is change 8's (one table of record kinds).
+  Change 8's plan must also not hide a `match` in a macro (scan rule 6).
+- Asset and market as data (review question 23).
 
 ## Open questions
 
