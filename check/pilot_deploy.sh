@@ -35,6 +35,12 @@ for user in aws_cloudwatch_metric_alarm.replication_failure aws_cloudwatch_metri
   grep -qF "\"$user\" -> \"aws_sns_topic_policy.alerts\"" <<<"$graph" || { echo "FAIL: $user does not wait for the alerts topic's policy" >&2; exit 1; }
 done
 echo "PASS: the subscription is created after the alerts topic, and both alarms and the bucket notification after its policy"
+grep -qF '"aws_route53_record.host" -> "aws_eip.exchange"' <<<"$graph" || { echo "FAIL: pilot.fbatchex.com does not take the exchange host's Elastic IP" >&2; exit 1; }
+grep -qF '"aws_route53_record.dkim" -> "aws_ses_domain_dkim.pilot"' <<<"$graph" || { echo "FAIL: the DKIM records do not take the SES identity's tokens" >&2; exit 1; }
+if grep -E '"aws_s3_bucket_replication_configuration\.[a-z_]+" -> "aws_s3_bucket\.test"' <<<"$graph"; then echo "FAIL: a replication rule reads the test bucket" >&2; exit 1; fi
+echo "PASS: the host record takes the Elastic IP, the DKIM records the identity's tokens, and no replication rule reads the test bucket"
+if grep -n 'resource "aws_iam_access_key"' "$module"/*.tf; then echo "FAIL: an IAM access key is made in Terraform, so its secret would be in state" >&2; exit 1; fi
+echo "PASS: no IAM access key is made in Terraform; the SES SMTP key comes from deploy/aws/ses-smtp-key.sh"
 
 kept=(aws_s3_bucket.primary aws_s3_bucket.backup aws_s3_bucket_policy.primary aws_s3_bucket_policy.backup
   aws_s3_bucket_object_lock_configuration.primary aws_s3_bucket_object_lock_configuration.backup
@@ -92,6 +98,7 @@ case "$*" in
   *" output -raw backup_region") echo us-west-2 ;;
   *" output -raw verifier_host") echo false ;;
   *" output -raw registry") echo 688090942172.dkr.ecr.us-east-1.amazonaws.com ;;
+  *" output -raw test_bucket") echo fbx-pilot-test-records-688090942172-us-east-1-an ;;
 esac
 FAKE
 cat > "$fake/bin/aws" <<'FAKE'
@@ -125,7 +132,7 @@ cp "$fake/host_key_line" "$fake/config/pilot-exchange-known_hosts"
 as() { env PATH="$fake/bin:$PATH" FAKE_LOG="$fake/log" FAKE_ACCOUNT="$1" FAKE_HOST_KEY="$fake/host_key_line" FBX_PILOT_CONFIG="$fake/config" "${@:2}"; }
 
 mkdir -p "$fake/repo/deploy/aws/ansible"
-cp "$aws/pilot-tf.sh" "$aws/pilot-play.sh" "$aws/push-images.sh" "$aws/host-key.sh" "$fake/repo/deploy/aws/"
+cp "$aws/pilot-tf.sh" "$aws/pilot-play.sh" "$aws/push-images.sh" "$aws/host-key.sh" "$aws/pilot-iam-check.sh" "$fake/repo/deploy/aws/"
 touch "$fake/repo/deploy/aws/ansible/pilot-site.yml" "$fake/repo/deploy/compose.yaml"
 git -C "$fake/repo" init -q
 git -C "$fake/repo" add -A
@@ -165,7 +172,12 @@ done
 echo "PASS: pilot-tf.sh keeps the state in the pilot account's bucket, plans into its saved plan with the owner's tfvars, applies and shows only that plan, refuses any other plan file, and keeps Terraform's data owner-only in the config directory"
 
 : > "$fake/log"
-as 688090942172 env FBX_PILOT_DOMAIN=pilot.example.invalid bash "$copy/pilot-play.sh" "$commit" > "$fake/out"
+: > "$fake/log"
+if as 688090942172 env FBX_PILOT_DOMAIN=pilot.example.invalid bash "$copy/pilot-play.sh" "$commit" > "$fake/out" 2>"$fake/err"; then echo "FAIL: pilot-play.sh ran with no FBX_PILOT_PHASE" >&2; exit 1; fi
+grep -qF "FBX_PILOT_PHASE" "$fake/err" || { cat "$fake/err"; echo "FAIL: pilot-play.sh did not say FBX_PILOT_PHASE is missing" >&2; exit 1; }
+if grep -q '^ansible-playbook ' "$fake/log"; then echo "FAIL: pilot-play.sh ran the play with no phase" >&2; exit 1; fi
+: > "$fake/log"
+as 688090942172 env FBX_PILOT_DOMAIN=pilot.example.invalid FBX_PILOT_PHASE=certification bash "$copy/pilot-play.sh" "$commit" > "$fake/out"
 registry=688090942172.dkr.ecr.us-east-1.amazonaws.com
 ecr="$(grep '^aws ecr ' "$fake/log")"
 if [ "$(grep -c . <<<"$ecr")" != 4 ] || grep -qv -- '--region us-east-1\( \|$\)' <<<"$ecr"; then cat "$fake/log"; echo "FAIL: pilot-play.sh did not read the four image digests from us-east-1" >&2; exit 1; fi
@@ -173,7 +185,10 @@ play="$(grep '^ansible-playbook ' "$fake/log")"
 for want in "\"registry\":\"$registry\"" "\"fbx-exchange\":\"$registry/fbx-exchange@sha256:" "\"aws_account_id\":\"688090942172\"" '"primary_bucket":"fbx-pilot-records-primary-688090942172-us-east-1-an"'; do
   grep -qF "$want" <<<"$play" || { cat "$fake/log"; echo "FAIL: pilot-play.sh did not pass $want" >&2; exit 1; }
 done
-echo "PASS: pilot-play.sh pins each image by digest from the pilot account's registry in us-east-1, which it reads from terraform output"
+for want in '"phase":"certification"' '"test_bucket":"fbx-pilot-test-records-688090942172-us-east-1-an"' "\"invites_file\":\"$fake/config/pilot-invites\"" "\"smtp_file\":\"$fake/config/pilot-ses-smtp.yml\""; do
+  grep -qF "$want" <<<"$play" || { cat "$fake/log"; echo "FAIL: pilot-play.sh did not pass $want" >&2; exit 1; }
+done
+echo "PASS: pilot-play.sh pins each image by digest from the pilot account's registry in us-east-1, which it reads from terraform output, with the phase, the test bucket and the build machine's invite and SMTP files"
 
 : > "$fake/log"
 as 688090942172 bash "$copy/push-images.sh" "$commit" pilot > "$fake/out"
@@ -185,5 +200,39 @@ done
 grep -qxF "docker login --username AWS --password-stdin $registry" "$fake/log" || { cat "$fake/log"; echo "FAIL: push-images.sh pilot did not log in to $registry" >&2; exit 1; }
 echo "PASS: push-images.sh pilot pushes the four images to the pilot account's own registry in us-east-1"
 
-shellcheck "$aws/pilot-tf.sh" "$aws/pilot-play.sh" "$aws/push-images.sh" "$root/check/pilot_deploy.sh"
-echo "PASS: shellcheck pilot-tf.sh pilot-play.sh push-images.sh pilot_deploy.sh"
+cat > "$fake/bin/aws" <<'FAKE'
+#!/usr/bin/env bash
+printf 'aws %s\n' "$*" >> "$FAKE_LOG"
+case "$*" in
+  "sts get-caller-identity --query Account --output text") echo "$FAKE_ACCOUNT" ;;
+  "s3api get-bucket-policy "*) echo '{"Version":"2012-10-17","Statement":[]}' ;;
+  "iam simulate-principal-policy "*)
+    role="$(sed -E 's/.*--policy-source-arn arn:aws:iam::688090942172:role\/([a-z-]+).*/\1/' <<<"$*")"
+    resource="$(sed -E 's/.*--resource-arns ([^ ]+).*/\1/' <<<"$*")"
+    action="$(sed -E 's/.*--action-names ([^ ]+).*/\1/' <<<"$*")"
+    case "$action $role $resource" in
+      "s3:PutObject "*) echo "${FAKE_S3_DECISION:-explicitDeny}" ;;
+      "ecr:BatchGetImage fbx-pilot-cert-writer arn:aws:ecr:us-east-1:688090942172:repository/fbx-other") echo "${FAKE_OTHER_REPO_DECISION:-implicitDeny}" ;;
+      "ecr:BatchGetImage "*) echo allowed ;;
+    esac
+    ;;
+esac
+FAKE
+chmod +x "$fake/bin/aws"
+: > "$fake/log"
+as 688090942172 bash "$copy/pilot-iam-check.sh" > "$fake/out" || { cat "$fake/out" "$fake/log"; echo "FAIL: pilot-iam-check.sh did not pass when every cross write is denied and only the four repositories pull" >&2; exit 1; }
+[ "$(grep -c '^PASS ' "$fake/out")" = 8 ] || { cat "$fake/out"; echo "FAIL: pilot-iam-check.sh did not print eight PASS lines" >&2; exit 1; }
+for pair in "fbx-pilot-cert-writer arn:aws:s3:::fbx-pilot-records-primary-688090942172-us-east-1-an/" "fbx-pilot-cert-writer arn:aws:s3:::fbx-pilot-records-backup-688090942172-us-west-2-an/" "fbx-pilot-writer arn:aws:s3:::fbx-pilot-test-records-688090942172-us-east-1-an/"; do
+  read -r role resource <<<"$pair"
+  grep -qE "^aws iam simulate-principal-policy --policy-source-arn arn:aws:iam::688090942172:role/$role --action-names s3:PutObject --resource-arns ${resource}[^ ]+ --resource-policy file://" "$fake/log" \
+    || { cat "$fake/log"; echo "FAIL: pilot-iam-check.sh did not simulate $role's write to $resource with the bucket's policy" >&2; exit 1; }
+done
+if as 688090942172 env FAKE_S3_DECISION=allowed bash "$copy/pilot-iam-check.sh" > "$fake/out"; then echo "FAIL: pilot-iam-check.sh passed an allowed cross write" >&2; exit 1; fi
+grep -q '^FAIL 4.7 both_cross_writes_are_denied: fbx-pilot-cert-writer s3:PutObject .* allowed, not explicitDeny$' "$fake/out" || { cat "$fake/out"; echo "FAIL: pilot-iam-check.sh did not name the allowed cross write" >&2; exit 1; }
+if as 688090942172 env FAKE_OTHER_REPO_DECISION=allowed bash "$copy/pilot-iam-check.sh" > "$fake/out"; then echo "FAIL: pilot-iam-check.sh passed a pull from another repository" >&2; exit 1; fi
+grep -q '^FAIL 4.8 certification_role_pulls_only_the_pilot_repositories: .*fbx-other allowed' "$fake/out" || { cat "$fake/out"; echo "FAIL: pilot-iam-check.sh did not name the other repository" >&2; exit 1; }
+if as 361248982964 bash "$copy/pilot-iam-check.sh" > "$fake/out" 2>&1; then echo "FAIL: pilot-iam-check.sh ran with another account's credentials" >&2; exit 1; fi
+echo "PASS: pilot-iam-check.sh passes only when both cross writes are explicitly denied with each bucket's policy and the certification role pulls the four repositories alone, and names what failed"
+
+shellcheck "$aws/pilot-tf.sh" "$aws/pilot-play.sh" "$aws/push-images.sh" "$aws/pilot-iam-check.sh" "$root/check/pilot_deploy.sh"
+echo "PASS: shellcheck pilot-tf.sh pilot-play.sh push-images.sh pilot-iam-check.sh pilot_deploy.sh"
