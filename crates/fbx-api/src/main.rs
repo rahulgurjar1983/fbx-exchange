@@ -1204,22 +1204,29 @@ fn launch_terms_refused(why: &str) -> ExitCode {
     ExitCode::from(LAUNCH_TERMS_REFUSED)
 }
 
+/// Runs one step of the terms read on a thread of its own, bounded by
+/// `LAUNCH_TERMS_READ_BOUND`. The thread is not the runtime's, so a step still blocked in the
+/// kernel when the bound runs out cannot hold the process's exit open (spec 1z section 2).
 async fn bounded_read<T: Send + 'static>(
     step: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
-    tokio::time::timeout(
-        fbx_budget::LAUNCH_TERMS_READ_BOUND,
-        tokio::task::spawn_blocking(step),
-    )
-    .await
-    .map_err(|_e| {
-        format!(
-            "{} was not read within {} ms",
-            launch_terms::SETTING,
-            fbx_budget::LAUNCH_TERMS_READ_BOUND.as_millis()
-        )
-    })?
-    .map_err(|e| format!("{}: {e}", launch_terms::SETTING))?
+    let (done, answer) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("launch-terms".to_owned())
+        .spawn(move || {
+            let _ = done.send(step());
+        })
+        .map_err(|e| format!("{}: {e}", launch_terms::SETTING))?;
+    tokio::time::timeout(fbx_budget::LAUNCH_TERMS_READ_BOUND, answer)
+        .await
+        .map_err(|_e| {
+            format!(
+                "{} was not read within {} ms",
+                launch_terms::SETTING,
+                fbx_budget::LAUNCH_TERMS_READ_BOUND.as_millis()
+            )
+        })?
+        .map_err(|e| format!("{}: {e}", launch_terms::SETTING))?
 }
 
 async fn launch_terms_setting() -> Result<Option<fbx_journal::Custody>, String> {
@@ -1345,16 +1352,16 @@ async fn run() -> Result<ExitCode, String> {
     }
     let listeners = announce(listeners::bind(addresses).await?);
     let mut api_journal = connect(&s.journal_url, "FBX_JOURNAL_URL", &mut watched).await?;
-    let mainnet = fbx_io::is_mainnet(&mut api_journal)
-        .await
-        .map_err(|e| format!("FBX_JOURNAL_URL: {e}"))?;
-    check_backup_position(mainnet, &backup)?;
     let launched = fbx_io::launch_record(&mut api_journal)
         .await
         .map_err(|e| format!("FBX_JOURNAL_URL: {e}"))?;
     if let Err(why) = launch_terms::judge(terms.as_ref(), launched.as_ref()) {
         return Ok(launch_terms_refused(&why));
     }
+    check_backup_position(
+        launched.as_ref().is_some_and(fbx_io::launches_mainnet),
+        &backup,
+    )?;
     let keys_db = key_store(&s.keys_url, &mut watched).await?;
     #[cfg(feature = "test-util")]
     pause_for_test("pre_lease").await?;
