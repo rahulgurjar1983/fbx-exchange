@@ -1,41 +1,48 @@
 # Spec 1x: the pilot host stack for a testnet-first pilot
 
-Status: plan, draft 1, 2026-11-23. Gap map item 5 (spec 1p slice 9d plus the host parts of spec 1l).
-It changes no market rule, no record kind and no API route. Every line cited was read at `8a996579`
-(main). Every AWS answer below came from a read-only call on 2026-11-23, between 08:20Z and 08:50Z.
+Status: plan, draft 2, 2026-11-23, after Codex review round 1 (13 findings, all taken; section 11).
+Gap map item 5 (spec 1p slice 9d plus the host parts of spec 1l). It changes no market rule, no
+record kind and no API route. Every line cited was read at `8a996579` (main). Spike output is saved,
+sanitized and timestamped, in `/home/oem/claude/fbx-next/design-review-2026-11-18/plan1x-spikes/`
+(called `spikes/` below): no email addresses, no secrets, account ids kept.
 
 ## Why
 
 Invited humans must be able to use the pilot host: register by invite, verify their email, enrol
-TOTP, sign in and place an order. Today the pilot host runs nothing. The four ECR repositories hold
-0 images, the compose files have no Kratos, and SES has no identity. This plan builds the host stack
-on a **test journal**, so no real money is at stake.
+TOTP, sign in and trade. Today the pilot host runs nothing. The four ECR repositories hold 0 images,
+the compose files have no Kratos, and SES has no identity. This plan builds the host stack for a
+**certification phase** on a test journal, so no real money is at stake. Certification state never
+becomes mainnet state (section 4).
 
 ## 1. What was measured (spikes)
 
-| # | Question | Command | Answer |
-|---|---|---|---|
-| 1 | Which account holds `fbatchex.com`? | `aws --profile default route53 list-hosted-zones --query 'HostedZones[].[Name,Id]'`; the same with `--profile fbx-pilot` | The default account 361248982964 holds `fbatchex.com.` (`Z10157617EFPV9KWVD16`). The pilot account 688090942172 holds no zone |
-| 2 | What does that zone hold? | `aws --profile default route53 list-resource-record-sets --hosted-zone-id Z10157617EFPV9KWVD16 --query 'ResourceRecordSets[].[Name,Type]'` | A records only (apex, `cert`, `dev`, `dev-aws`, `dev-hz`, `dashboard.dev`, `paper`, `uat`, `www`), plus NS and SOA. **No TXT, no MX:** no SPF or DMARC to collide with, and no `pilot` name yet |
-| 3 | The pilot host today | `aws --profile fbx-pilot ec2 describe-instances --region us-east-1` | `fbx-pilot-exchange` `i-0b91afa53bb1e7aa7`, `t3.small`, running, public address, AMI `debian-13-amd64-20261111-2659`, default VPC `172.31.0.0/16`, IMDSv2 required. `fbx-pilot-custody` is the node (private, Ubuntu, Session Manager online) |
-| 4 | Its security group | `aws --profile fbx-pilot ec2 describe-security-groups --region us-east-1 --filters Name=group-name,Values=fbx-pilot-exchange` | `sg-0907e29bfc5fb2cbf`: 80 and 443 from anywhere, 22 from one operator `/32` |
-| 5 | Session Manager on the pilot host | `aws --profile fbx-pilot ssm describe-instance-information --region us-east-1` | Only the custody instance is listed. The pilot host (Debian) is reached by SSH, as `deploy/aws/pilot-play.sh` already does |
-| 6 | ECR | `aws --profile fbx-pilot ecr describe-repositories --region us-east-1`, then `list-images` per repository | `fbx-exchange`, `fbx-front`, `fbx-minio`, `fbx-chrony`, all `IMMUTABLE`, **0 images each** |
-| 7 | SES | `aws --profile fbx-pilot sesv2 get-account --region us-east-1`; `sesv2 list-email-identities` | `ProductionAccessEnabled` false (sandbox), sending enabled, 200 a day, `HEALTHY`; 0 identities |
-| 8 | Budgets | `aws --profile fbx-pilot budgets describe-budgets --account-id 688090942172` | `fbx-pilot-monthly` US$150, actual US$72.28 so far in November; `fbx-pilot-records-monthly` US$60, actual US$0.00 |
-| 9 | The unit's compose files today | In a scratch copy with dummy secrets: `docker compose -p fbx -f compose.yaml -f compose.cert.yaml -f compose.pilot.yaml config --format json` (Docker Compose v5.8.0) | exit 0. Services: postgres, databases, install, net, exchange, front. **No Kratos.** The exchange has no `FBX_BACKUP_POSITION` (the pilot's `environment: !override` drops the cert file's `primary`, and `pilot-exchange.env` from `deploy/make-secrets.sh` has none), so it defaults to `verifier` (`crates/fbx-api/src/main.rs:1099-1104`) |
-| 10 | Adding the identity and invite files | the same with `compose.identity.yaml` and `compose.invites.yaml` after `compose.yaml` and before the cert and pilot files | exit 0, Kratos, its migration and Mailpit appear, but **the result is broken**: the pilot's `!override` drops `FBX_KRATOS_PUBLIC_URL`, `FBX_KRATOS_ADMIN_URL`, `FBX_CSRF_KEY_FILE`, `FBX_PAGE_ORIGIN` and `FBX_REGISTRATION_INVITES` and the `kratos` dependency; `net` joins only `default` and `clock`, so the exchange cannot reach `kratos-admin`; Kratos runs `--dev` with Mailpit, whose port 8025 is published on the host's loopback |
-| 11 | The other order | the identity files after the pilot file | exit 1: `service exchange declares mutually exclusive network_mode and networks` |
-| 12 | Can Kratos show codes without mail? | Kratos v26.2.0 (the pinned digest `sha256:2a13bb8d…6643`) with `DSN=memory`, the repo's `kratos.yml` and an SMTP host that does not exist; one API registration; then `GET /admin/courier/messages` | With `--dev`: the queued `verification_code_valid` message's `body` holds the 6-digit code. **Without `--dev`: the body holds no 6-digit code.** Spec 1l forbids `--dev` on the host |
-| 13 | Which journal does the binary launch? | `git grep -n "Writer::start" crates/fbx-api/src/main.rs` | Only `Writer::start_stamped` (`main.rs:1259`), which launches with `custody: None` (`crates/fbx-server/src/writer.rs:217-236`). **No setting in the binary launches a format-2 journal with rails**, so a `BTC/bitcoin-testnet4` rail cannot be launched by this stack |
-| 14 | The faucet | `crates/fbx-api/src/main.rs:19` and `:459` | "Only production lacks the faucet": `faucet: !production`. A test journal with faucet USDT needs `FBX_ENVIRONMENT=certification`, but `compose.pilot.yaml` sets `production` for `install` and `exchange` |
-| 15 | Can a test journal share the pilot's record bucket? | `deploy/aws/terraform/pilot/main.tf:348-361`; `crates/fbx-api/src/main.rs:601-612` | No. The primary bucket locks every object in `COMPLIANCE` mode for 2,557 days, and `check-records` fails on "several launch segments". A test journal's launch there could never be deleted and would break every later records check of the mainnet journal |
+Kind: **live** is a reading of AWS or a running tool on 2026-11-23; **config** is a line in the
+checkout; **inference** is a conclusion drawn from the other two.
 
-Spike 12 also settles the brief's question on codes without mail. The only no-mail ways are `--dev`
-(forbidden by spec 1l), turning on `log.leak_sensitive_values` (codes would then reach logs, which
-spec 1l forbids: "Never put a verification code in an alert or log"), or making the testers'
-identities by hand through the admin API with a verified address. The last way skips the invite and
-verification flows that the smoke check must prove. **So the plan uses SES in the sandbox.**
+| # | Question | Kind | Evidence | Answer |
+|---|---|---|---|---|
+| 1 | Which account holds `fbatchex.com`? | live | `spikes/01-02-dns.txt` | The default account 361248982964 (`Z10157617EFPV9KWVD16`). The pilot account 688090942172 holds no zone |
+| 2 | What does that zone hold? | live | `spikes/01-02-dns.txt` | A records (apex, `cert`, `dev`, `dev-aws`, `dev-hz`, `dashboard.dev`, `paper`, `uat`, `www`), NS and SOA. No TXT, no MX, no `pilot` name |
+| 3 | The pilot host | live | `spikes/03-05-hosts.txt` | `fbx-pilot-exchange` `i-0b91afa53bb1e7aa7`, `t3.small`, running, public address, AMI `debian-13-amd64-20261111-2659`, default VPC `172.31.0.0/16`, IMDSv2 required |
+| 4 | Its security group | live | `spikes/03-05-hosts.txt` | `sg-0907e29bfc5fb2cbf`: tcp 80, 443 and 22, one CIDR each (22 is the operator's `/32`, `deploy/aws/terraform/pilot/main.tf` rule `exchange_ssh`) |
+| 5 | Session Manager on the pilot host | live | `spikes/03-05-hosts.txt` | Only the custody instance is registered. The pilot host is reached by SSH, as `deploy/aws/pilot-play.sh` does |
+| 6 | ECR | live | `spikes/06-08-ecr-ses-budget-bucket.txt` | Four repositories, `IMMUTABLE`, 0 images each |
+| 7 | SES | live | same file | Sandbox (`ProductionAccessEnabled` False), sending on, 200 a day, 1 a second, `HEALTHY`, 0 identities |
+| 8 | Budgets | live | same file | `fbx-pilot-monthly` US$150, actual US$72.28; `fbx-pilot-records-monthly` US$60, actual US$0.00 |
+| 9 | The unit's compose files today | live (Compose v5.8.0, dummy secrets) | `spikes/09-11-compose.txt` | Merges (exit 0) with no Kratos; the exchange has no `FBX_BACKUP_POSITION`, so it defaults to `verifier` (config: `crates/fbx-api/src/main.rs:1099-1100`) |
+| 10 | Adding the identity and invite files before the cert and pilot files | live | same file | Merges, but the pilot's `environment: !override` (config: `deploy/aws/compose.pilot.yaml:22`) drops `FBX_KRATOS_PUBLIC_URL`, `FBX_KRATOS_ADMIN_URL`, `FBX_CSRF_KEY_FILE`, `FBX_PAGE_ORIGIN`, `FBX_REGISTRATION_INVITES` and the `kratos` dependency; `net` joins only `default` and `clock`; Kratos runs `--dev`; Mailpit publishes 8025 on loopback |
+| 11 | The other order | live | same file | exit 1: `service exchange declares mutually exclusive network_mode and networks` |
+| 12 | Can Kratos show codes without mail? | live (Kratos v26.2.0, pinned digest) | `spikes/12-kratos-codes-without-mail.txt` | With `--dev` the queued message body holds a 6-digit code. Without `--dev` the body is 26 characters, holds no code and is marked redacted |
+| 13 | Which journal does the binary launch? | config | `spikes/13-code-citations.txt` | Only `Writer::start_stamped` (`main.rs:1259`); `Writer::start` (`crates/fbx-server/src/writer.rs:217`) passes `custody: None` (`:232`). Inference: this binary cannot launch a journal with a `BTC/bitcoin-testnet4` rail |
+| 14 | The faucet | config | same file | `let production = environment()? == "production"` (`main.rs:441`) and `faucet: !production` (`:459`). `compose.pilot.yaml:15` and `:25` and `deploy/aws/ansible/pilot.yml:42` fix `production` |
+| 15 | Retention | config | same file | `install` refuses an existing bucket whose retention is not the days given (`main.rs:829-838`), refuses under 2,557 in production (`:129`, `:800`), and `pilot.yml:46` sets 2,557 |
+| 16 | The record buckets | config and live | same file; `spikes/06-08-ecr-ses-budget-bucket.txt` | Config: `COMPLIANCE` (`main.tf:353-354`). Live: primary bucket `2557 COMPLIANCE`, 0 versions, 0 delete markers. Config: `check-records` fails on "several launch segments" (`main.rs:610`). Inference: a test launch in the primary bucket could never be removed and would break every records check of the mainnet journal |
+| 17 | Prices | live | `spikes/pricing.txt` | `t3.small` US$0.0208/h, `t3.medium` US$0.0416/h, hosted zone US$0.50, SES sent US$0.0001 a recipient, SES received US$0.0001 a message plus US$0.00009 a 256 KB chunk, S3 US$0.023/GB-month |
+
+Spike 12 settles the brief's question on codes without mail. The no-mail ways are `--dev`
+(forbidden by 1l), `log.leak_sensitive_values` (puts codes in logs, which 1l forbids), or making
+the identities by hand through the admin API, which skips the invite and verification flows the
+smoke must prove. **So the plan uses SES in the sandbox.**
 
 ## 2. Build or buy
 
@@ -43,216 +50,303 @@ Searched 2026-11-23.
 
 | Need | Existing tool or standard | Choice |
 |---|---|---|
-| Mail for codes | Kratos courier over SMTP. Ory's SES example uses `smtp://<user>:<password>@email-smtp.<region>.amazonaws.com:587/` (STARTTLS), with the user and password URL-encoded ([Ory: email delivery](https://www.ory.com/docs/kratos/emails-sms/sending-emails-smtp)). SES accepts STARTTLS on 25, 587 or 2587 ([SES: SMTP endpoint](https://docs.aws.amazon.com/ses/latest/DeveloperGuide/smtp-connect.html)) | **Kratos courier to SES SMTP on 587**, as spec 1l already chose. Postmark stays the fallback (1l) |
-| SES credentials | SES SMTP credentials come from an IAM user's access key; the default policy allows `ses:SendRawEmail`; credentials from temporary keys do not work ([SES: SMTP credentials](https://docs.aws.amazon.com/ses/latest/DeveloperGuide/smtp-credentials.html)) | **An IAM user made by Terraform with no access key.** The operator makes the key by CLI and derives the SMTP password with AWS's own documented algorithm, so neither enters Terraform state (1l section 2) |
-| Sandbox | Sandbox: 200 messages a day, 1 a second, only verified addresses and domains as recipients ([SES quotas](https://docs.aws.amazon.com/ses/latest/DeveloperGuide/quotas.html), [production access](https://docs.aws.amazon.com/console/ses/sandbox)) | **Stay in the sandbox** for two testers. Each tester's address is a verified identity; a verified domain is also a valid recipient, which the smoke mailbox uses |
-| A mailbox the smoke check can read | Gmail by IMAP; a mail-testing service; SES email receiving to S3 with SPF, DKIM and DMARC verdicts in each receipt | **SES receiving to S3** for one address in the pilot zone: no new vendor, and it gives 1l's SPF, DKIM and DMARC checks for free. To spike before slice 5 builds (section 6) |
-| TLS | Caddy's automatic HTTPS (already used on cert.fbatchex.com and in `Caddyfile.pilot.j2`) | **Reuse Caddy** |
-| Invite list | 1l's proxy check (`FBX_REGISTRATION_INVITES`, merged in #127) | **Reuse it**, with `deploy/compose.invites.yaml` |
-| Browser smoke | `check/page_e2e/browser.py`, which drives the page in a browser container | **Reuse it** against the real origin, with the SES code read from S3 instead of Mailpit |
-| DNS | Route 53 | **A delegated zone `pilot.fbatchex.com` in the pilot account**, so every pilot record lives in 688090942172 (1p section 4: "All pilot resources live apart"). One NS record in the default account delegates it |
+| Mail for codes | Kratos courier over SMTP; Ory's SES example: `smtp://<user>:<password>@email-smtp.<region>.amazonaws.com:587/`, URL-encoded ([Ory](https://www.ory.com/docs/kratos/emails-sms/sending-emails-smtp)); SES STARTTLS on 25, 587, 2587 ([SES SMTP](https://docs.aws.amazon.com/ses/latest/DeveloperGuide/smtp-connect.html)) | **Kratos courier to SES SMTP on 587** (1l) |
+| SES credentials | SMTP credentials come from an IAM user's access key; temporary keys do not work ([SES credentials](https://docs.aws.amazon.com/ses/latest/DeveloperGuide/smtp-credentials.html)) | **IAM user by Terraform, no key in Terraform**; lifecycle in section 5 |
+| Sandbox | 200 a day, 1 a second, verified recipients and domains only ([quotas](https://docs.aws.amazon.com/ses/latest/DeveloperGuide/quotas.html)) | **Stay in the sandbox** |
+| A mailbox the smoke can read | Gmail by IMAP; a mail-testing vendor; SES receiving with an S3 action, which stores the raw message ([SES S3 action](https://docs.aws.amazon.com/ses/latest/dg/receiving-email-action-s3.html)) and an SNS action, whose notification carries the receipt verdicts | **SES receiving to S3**; verdict source pinned by spike 1 (section 9) |
+| TLS | Caddy's automatic HTTPS (cert host) | **Reuse Caddy** |
+| Invite list | 1l's proxy check (`FBX_REGISTRATION_INVITES`, #127) | **Reuse it** |
+| Browser smoke | `check/page_e2e/browser.py` | **Reuse it** against the real origin |
+| Denied-write tests that never write | `aws iam simulate-principal-policy` with `--resource-policy` | **Use the simulator**: a live denied write that wrongly succeeds would be locked for 7 years |
+| DNS | Route 53 | **Delegated zone `pilot.fbatchex.com` in the pilot account**; one NS record in the default account |
 
-Hand-rolled: the compose-config assertions (no tool checks a merged Compose model against a rule
-list), and the TOTP step in the smoke (RFC 6238 with Python's `hmac`, 15 lines, to avoid a new
-dependency; `pyotp` is the alternative if review prefers it).
+Hand-rolled: the compose-model assertions (no tool checks a merged Compose model against rules),
+the secret-path search (section 5; it must never print what it looks for), and the smoke's TOTP
+step (RFC 6238 with Python's `hmac`; `pyotp` is the alternative).
 
-## 3. The design
+## 3. The certification phase
 
-**The journal.** A test journal: `FBX_ENVIRONMENT=certification` (faucet on, retention may be 1 day),
-`FBX_BACKUP_POSITION=primary` (allowed because the journal is not mainnet, `main.rs:1239`), no
-verifier. Records go to a **new test bucket** `fbx-pilot-test-records-688090942172-us-east-1-an`,
-made by Terraform with Object Lock `COMPLIANCE` 1 day (what `install` demands, `main.rs:828-845`),
-no replication, and a lifecycle rule that removes expired versions. The writer role may write it.
-Because of spike 13, the binary launches a **format-1** journal: the smoke check trades with faucet
-funds, and deposits wait for the rail-bearing launch (gap map items 3, 6 and 9). The mainnet start
-later uses a fresh PostgreSQL journal database and the locked primary bucket.
+**Journal.** `FBX_ENVIRONMENT=certification` (faucet on), `FBX_BACKUP_POSITION=primary` (allowed
+off mainnet, `main.rs:1239`), no verifier, a format-1 journal (spike 13). Deposits wait for the
+rail-bearing launch (gap map items 3, 6 and 9).
 
-**The compose files.** A new overlay `deploy/aws/compose.pilot-identity.yaml`, last in the unit's
-list. The unit becomes, in this order and no other (spike 11):
-`compose.yaml`, `compose.identity.yaml`, `compose.invites.yaml`, `aws/compose.cert.yaml`,
-`aws/compose.pilot.yaml`, `aws/compose.pilot-identity.yaml`. The overlay:
-- puts back on the exchange what the pilot's `!override` drops: the Kratos URLs, `FBX_CSRF_KEY_FILE`,
-  `FBX_PAGE_ORIGIN=https://<origin>`, `FBX_REGISTRATION_INVITES`, `FBX_BACKUP_POSITION=primary`, and
-  the `kratos` dependency;
-- turns `FBX_ENVIRONMENT` and `FBX_BUCKET` into host settings (`${FBX_ENVIRONMENT}`,
-  `${FBX_RECORDS_BUCKET}`), so a later mainnet start changes `host.env`, not the files;
-- puts `net` on `identity-admin`, since the exchange shares its namespace (1l section 1);
-- runs Kratos without `--dev`, with `/etc/kratos/kratos.yml` rendered for the origin, its SMTP URI
-  from the host-only file `ses-smtp.env` (`COURIER_SMTP_CONNECTION_URI`), and a new non-internal
-  network `mail-out` that only Kratos joins, with no published port;
-- removes Mailpit from the host (`profiles: ["local-mail"]`) and drops Kratos's dependency on it.
+**Phase settings.** Ansible's variable `phase` (`certification` or `production`, no default) sets
+`FBX_ENVIRONMENT`, `FBX_RETENTION_DAYS` (1 or 2,557), `FBX_BACKUP_POSITION` (`primary` only in
+certification) and `FBX_RECORDS_BUCKET` in `host.env`. The compose files read them; nothing in a
+file fixes `production` any more.
 
-**Kratos's configuration.** `deploy/aws/kratos.pilot.yml.j2`, a copy of `deploy/kratos/kratos.yml`
-with every `http://127.0.0.1:8080` replaced by `https://{{ pilot_domain }}`, the sender
-`no-reply@{{ pilot_domain }}`, and no SMTP URI in the file. Templates and the schema are copied
-from `deploy/kratos/` unchanged.
+**Test bucket.** `fbx-pilot-test-records-688090942172-us-east-1-an`: Object Lock `COMPLIANCE`, 1
+day (what `install` checks, fact 15), versioned, not replicated, `force_destroy = false`.
+Lifecycle: current versions expire after 2 days (a delete marker replaces each), noncurrent
+versions expire 1 day after they become noncurrent, and expired delete markers are removed.
 
-**Caddy.** `Caddyfile.pilot.j2` today sends every path to the exchange, so the page's files in
-`/srv/site` are never served. It becomes the cert file's shape: HSTS, `/v1/*` and `/auth*` to
-`127.0.0.1:8080`, and everything else from `/srv/site` with the headers of
-`deploy/front/Caddyfile`.
+**Instance role.** A new role `fbx-pilot-cert-writer` and its instance profile: writes and reads
+only on the test bucket and an explicit `Deny` on `s3:*` for both record buckets. Terraform
+variable `phase` picks the exchange instance's profile; `certification` attaches this role. The
+existing writer role gets an explicit `Deny` on the test bucket.
 
-**Invites and the mail secret.** Both stay outside the repository, in the build machine's config
-directory: `~/.config/fbx/pilot-invites` (one address a line, 1l's rules) and
-`~/.config/fbx/pilot-ses-smtp.env` (mode 0600). `pilot-play.sh` refuses to run when either is
-missing, empty or wider than 0600. Ansible copies them with `no_log: true` to
-`/opt/fbx/state/invites/invites` (written to `invites.new`, then renamed, 1l) and
-`/opt/fbx/state/secrets/ses-smtp.env` (owner `fbx`, 0600).
+**Phase marker.** The play writes `/opt/fbx/phase` (root, 0644) on its first run. A play with
+`phase=production` refuses a host whose marker says `certification`, and the reverse.
 
-**DNS and mail.** In the pilot account Terraform makes the zone `pilot.fbatchex.com`, its A record to
-the existing Elastic IP, the SES domain identity with Easy DKIM (three CNAMEs), a custom MAIL FROM
-domain `mail.pilot.fbatchex.com` (its MX to SES's feedback endpoint and its SPF
-`v=spf1 include:amazonses.com -all`, so SPF aligns with the From domain as 1l asks), DMARC
-`p=reject` with aggregate reports to `dmarc@pilot.fbatchex.com` (no personal address in public
-DNS), one MX for SES receiving, a receipt rule that stores mail to `smoke@` and `dmarc@` in a
-private bucket (smoke mail for 1 day), an SNS topic for bounces and complaints that feeds the existing alerts topic, the
-IAM user `fbx-pilot-ses-smtp` with `ses:SendRawEmail` only on that identity and
-`ses:FromAddress = no-reply@pilot.fbatchex.com`, and the two testers' addresses as email identities
-from a tfvars list outside the repository. The default account gets one NS record,
-`pilot.fbatchex.com`, which points at the new zone's name servers.
+**Compose files.** A new overlay `deploy/aws/compose.pilot-identity.yaml`. The unit names, in this
+order and no other (fact 11): `compose.yaml`, `compose.identity.yaml`, `compose.invites.yaml`,
+`aws/compose.cert.yaml`, `aws/compose.pilot.yaml`, `aws/compose.pilot-identity.yaml`. The overlay
+puts back what fact 10 lost, reads the phase settings, puts `net` on `identity-admin` (1l section
+1), runs Kratos without `--dev` on a new non-internal network `mail-out` that only Kratos joins with
+no published port, and moves Mailpit behind `profiles: ["local-mail"]`.
 
-## 4. Slices
+**Kratos configuration.** `deploy/aws/kratos.pilot.yml.j2`: `deploy/kratos/kratos.yml` with every
+`http://127.0.0.1:8080` made `https://{{ pilot_domain }}`, the sender `no-reply@{{ pilot_domain }}`,
+and no SMTP URI. The URI lives in a second file, `kratos.smtp.yml` (section 5), passed as a second
+`--config` (merge to spike, section 9). Recovery stays off (`kratos.yml:55-56`); sessions last 24
+hours (`:66`). Section 6 covers what testers are told.
 
-Each slice is two commits: the failing checks first, then the code. Each check is named for its
-outcome and is red without its slice's code. CI runs them through `check/pilot_deploy.sh`, which
-already runs offline in CI (`.github/workflows`, step `check/pilot_deploy.sh`).
+**Page.** Before the registration form, the page shows 1l's disclosure: identity data is not
+rebuildable from the journal, a lost password or TOTP device means the operator removes the
+account and the tester registers again, and a session lasts 24 hours.
 
-**Slice 1: the compose files** (`compose.pilot-identity.yaml`, `fbx-pilot.service`).
+**Caddy.** `Caddyfile.pilot.j2` today sends every path to the exchange (`:12`), so `/srv/site` is
+never served. It becomes the cert file's shape: HSTS, `/v1/*` and `/auth*` to `127.0.0.1:8080`,
+the rest from `/srv/site` with `deploy/front/Caddyfile`'s headers.
 
-| # | Check | Red today because |
-|---|---|---|
-| 1.1 | `pilot_stack_runs_kratos_without_dev_or_mailpit` | spike 10: `--dev`, Mailpit present |
-| 1.2 | `pilot_exchange_keeps_identity_invite_and_primary_settings` | spike 10: five settings and `primary` dropped |
-| 1.3 | `pilot_net_joins_identity_admin_and_no_kratos_port_is_published` | spike 10: `net` on `default`, `clock` only |
-| 1.4 | `pilot_kratos_alone_reaches_mail_out` | no `mail-out` network |
-| 1.5 | `pilot_unit_names_the_six_files_in_the_order_that_merges` | the unit names three files |
-| 1.6 | `pilot_environment_and_records_bucket_come_from_host_env` | `production` and the primary bucket are fixed in the file |
+**Invites.** `~/.config/fbx/pilot-invites` on the build machine (one address a line, 1l's rules),
+never in the repository. It lists both testers and the two smoke addresses `smoke-a@` and
+`smoke-b@pilot.fbatchex.com`. The play writes it to `invites.new`, then renames it over `invites`.
 
-Each runs `docker compose config --format json` on dummy secrets and asserts on the merged model.
+**DNS and mail.** Terraform in the pilot account makes the zone `pilot.fbatchex.com`; its A record
+to the existing Elastic IP; the SES domain identity with Easy DKIM; the MAIL FROM domain
+`mail.pilot.fbatchex.com` (MX to SES feedback, SPF `v=spf1 include:amazonses.com -all`); DMARC
+`p=reject` with reports to `dmarc@pilot.fbatchex.com`; the receiving MX; a receipt rule storing
+mail for `smoke-a@`, `smoke-b@` and `dmarc@` in a private bucket (smoke mail kept 1 day); an SNS
+topic for bounces and complaints that feeds the alerts topic; the IAM user `fbx-pilot-ses-smtp`
+with `ses:SendRawEmail` only on that identity and `ses:FromAddress = no-reply@pilot.fbatchex.com`;
+and the testers' addresses as identities from a tfvars list outside the repository.
 
-**Slice 2: Kratos and Caddy files** (`kratos.pilot.yml.j2`, `Caddyfile.pilot.j2`).
+**SSH, a temporary exception.** Port 22 from the operator's `/32` (fact 4) departs from 1p section
+4 (no inbound SSH). It stays only for the certification phase. Removal gate: before any mainnet
+launch, the replacement host is reached by Session Manager and its security group has no 22 rule.
 
-| # | Check | Red today because |
-|---|---|---|
-| 2.1 | `pilot_kratos_config_names_only_the_https_origin` | no pilot Kratos file |
-| 2.2 | `pilot_kratos_config_holds_no_smtp_secret` | no pilot Kratos file |
-| 2.3 | `pilot_kratos_starts_without_dev_on_the_rendered_config` (real Kratos v26.2.0, `DSN=memory`) | no pilot Kratos file |
-| 2.4 | `pilot_caddy_serves_the_page_and_proxies_v1_and_auth` (`caddy adapt` in the front image, then route assertions) | spike: today's file proxies every path |
-| 2.5 | `pilot_caddy_sends_hsts_and_the_page_headers` | the pilot file has no headers |
+## 4. Cutover to mainnet (preconditions only)
 
-**Slice 3: the play** (`pilot.yml`, `pilot-play.sh`).
+Certification state never becomes mainnet state. The cutover **replaces** the exchange instance
+and its volumes through Terraform (the mainnet plan removes `prevent_destroy` at `main.tf:800` for
+that one apply). The new host gets a new PostgreSQL volume, so a new journal database, key store
+and Kratos database; a new master key, CSRF key, Kratos secrets and SMTP key; the writer role, not
+the certification role; and `phase=production`. Kratos identities, sessions, test API keys and the
+invite list are not carried over. The DNS name is reused (owner question 6). The mainnet plan, not
+this one, adds the verifier, replication checks and production retention; this plan lists them only
+as preconditions. After the cutover the test bucket is emptied and deleted (section 7, step R6).
 
-| # | Check | Red today because |
-|---|---|---|
-| 3.1 | `pilot_play_refuses_without_the_invite_file` | no such check |
-| 3.2 | `pilot_play_refuses_a_mail_secret_wider_than_0600` | no such check |
-| 3.3 | `pilot_play_copies_kratos_identity_and_invite_files` (`ansible-playbook --syntax-check`, then a file list from the playbook) | the play copies three compose files |
-| 3.4 | `pilot_play_writes_invites_by_rename_and_hides_secrets` (`no_log` on each secret task) | no such tasks |
-| 3.5 | `pilot_host_env_names_certification_primary_and_the_test_bucket` | `host.env` names `production` |
+## 5. The SMTP key lifecycle
 
-**Slice 4: Terraform** (`deploy/aws/terraform/pilot`), `terraform test` on mock providers, as
-`tests/records.tftest.hcl` does.
+Files: on the build machine `~/.config/fbx/pilot-ses-smtp.yml` (0600); on the host
+`/opt/fbx/state/secrets/kratos.smtp.yml`, owned by Kratos's uid, 0400, mounted read-only into
+Kratos alone. Neither is in the repository, Terraform state, Ansible variables, an image, an
+environment variable or a command line.
 
-| # | Check | Red today because |
-|---|---|---|
-| 4.1 | `test_bucket_locks_one_day_and_does_not_replicate` | no test bucket |
-| 4.2 | `writer_may_write_the_test_bucket` | the writer policy names the record buckets only |
-| 4.3 | `pilot_zone_holds_the_host_dkim_spf_dmarc_and_mx` | no zone |
-| 4.4 | `ses_user_sends_only_from_no_reply_and_has_no_key` | no SES user |
-| 4.5 | `ses_bounces_and_complaints_reach_the_alerts_topic` | no SES topic |
-| 4.6 | `smoke_mail_is_kept_one_day_in_a_private_bucket` | no receipt rule |
+1. **Create.** `aws iam create-access-key --user-name fbx-pilot-ses-smtp` with output to a 0600
+   file through `umask 077`, never to the terminal.
+2. **Derive.** `deploy/aws/ses-smtp-password.py` reads that file on stdin and writes the SMTP
+   password with AWS's published derivation (HMAC-SHA256 chain, version byte 0x04, region
+   `us-east-1`) into `pilot-ses-smtp.yml`. It prints only "written".
+3. **Store.** The play copies the file with `no_log: true` and restarts Kratos.
+4. **Rotate with overlap.** An IAM user holds two keys. Make key 2, derive, play, send a code to
+   `smoke-a@`, see it in the mail bucket, then delete key 1. Never delete before that delivery.
+5. **Revoke.** `aws iam update-access-key --status Inactive`, then `delete-access-key`.
+6. **Recover from a failed send.** Kratos retries a queued message (spike 12: `send_count` rises).
+   A 535 in Kratos's log means a bad credential: rotate (step 4). The bounce topic alarm pages.
 
-**Slice 5: the smoke check from outside** (`check/pilot_smoke.py`, run from the build machine).
+Leak check (`check/pilot_secret_paths.py`, replaces draft 1's 8-character grep): it reads the SMTP
+password and the access key id into memory and looks for them, raw and URL-encoded, in
+`terraform show -json` of state, the play logs under `~/.config/fbx/`, and on the host in
+`/etc/systemd/system/fbx-pilot.service`, `/opt/fbx/host.env`, every `/proc/*/cmdline` and
+`/proc/*/environ`, `docker inspect` of every container, `docker compose config` output and
+`journalctl -u fbx-pilot` plus `docker logs`. It prints only `PASS <path>` or `FOUND <path>`.
+It is red on its own: its self-test plants the value in a fixture of each path type.
 
-| # | Check | Red today because |
-|---|---|---|
-| 5.1 | `stranger_is_refused_registration` (403 `invite`) | the host serves nothing |
-| 5.2 | `invited_address_registers_and_verifies_with_the_ses_code` (code read from the S3 receipt) | no SES, no Kratos |
-| 5.3 | `mail_passes_spf_dkim_and_dmarc` (the receipt's verdicts) | no SES identity |
-| 5.4 | `user_enrols_totp_and_signs_in_with_password_and_totp` | no Kratos |
-| 5.5 | `user_takes_faucet_funds_and_places_an_order_that_is_listed` | no exchange |
-| 5.6 | `kratos_admin_and_ports_are_unreachable_from_outside` (4433, 4434, 8025, 8080 refused; `/auth/admin/` 404) | the host serves nothing |
+## 6. Identity on the host for testers
 
-The smoke reuses `check/page_e2e/browser.py` for the page steps. It prints no password, code,
-TOTP seed or cookie. It fails hard when any tool or setting is missing.
+- **Reset.** `deploy/aws/pilot-reset-identity.sh <address>` runs `kratos delete identity` against
+  the admin port inside the stack over SSH; the address stays invited, and the tester registers
+  again. The smoke exercises it (check 5.8).
+- **Sessions.** Kratos sessions last 24 hours. The smoke revokes a session through the admin API
+  and checks the page shows signed out, then signs in again (check 5.9).
+- **Disclosure.** The page text in section 3, checked by 2.6.
 
-**Slice 6: apply and run** (owner-approved writes; the main session runs them, section 5).
+## 7. AWS writes, gates and rollback
 
-## 5. AWS writes, cost and rollback
+Each step runs only when the gate before it passes. Rollback runs the R steps in reverse.
 
-Rates: `aws pricing get-products --region us-east-1` on 2026-11-23 (`BoxUsage:t3.small`
-US$0.0208/h; `HostedZone` US$0.50; `USE1-Recipients` US$0.0001 a message; S3
-`TimedStorage-ByteHrs` US$0.023/GB-month; ECR `TimedStorage-ByteHrs` US$0.10/GB-month).
-
-| # | Write | Account | Monthly cost added | Rollback |
+| Step | Write | Gate before the next step | Monthly cost | Rollback |
 |---|---|---|---|---|
-| W1 | `push-images.sh <commit> pilot`: four images | pilot | about US$0.03 a commit (0.27 GB, 1n section 5) | tags are immutable; `aws ecr batch-delete-image` for that tag |
-| W2 | `pilot-tf.sh plan` then `apply`: test bucket, writer grant | pilot | under US$0.01 (1-day retention) | remove from code and apply; the bucket empties after 1 day, then Terraform deletes it |
-| W3 | same apply: zone, A record, SES identity, DKIM, SPF, DMARC, MX | pilot | US$0.50 (zone); queries under US$0.01 | remove from code and apply; SES identity and zone are deleted |
-| W4 | same apply: SES user, policy, SNS topic, receipt rule, smoke bucket, tester identities | pilot | under US$0.01 at under 100 messages; inbound price to spike (section 6) | remove from code and apply |
-| W5 | NS record `pilot.fbatchex.com` | default 361248982964 | US$0.00 (records in an existing zone) | `aws route53 change-resource-record-sets` with `DELETE` of the same record |
-| W6 | `aws iam create-access-key --user-name fbx-pilot-ses-smtp`, password derived on the build machine | pilot | US$0.00 | `aws iam delete-access-key`; Kratos then queues mail until a new key |
-| W7 | SES verification mail to each tester (a side effect of W4) | pilot | US$0.00 | `aws sesv2 delete-email-identity` |
-| W8 | `pilot-play.sh <commit>` with `FBX_PILOT_DOMAIN=pilot.fbatchex.com` | pilot host | US$0.00 (the host already runs) | `systemctl stop fbx-pilot` on the host; the test journal can be dropped |
-| W9 | Caddy asks Let's Encrypt for a certificate | outside AWS | US$0.00 | none needed |
+| W1 | `push-images.sh <commit> pilot` | four digests from `aws ecr describe-images` | about US$0.03 a commit (1n section 5) | R1: `aws ecr batch-delete-image` for the tag |
+| W2 | `pilot-tf.sh plan`, then `apply`: zone, records, SES identity, MAIL FROM, receipt rule and buckets, SNS, SES user, tester identities, test bucket, certification role | `plan -detailed-exitcode` exits 0 | zone US$0.50; mail under US$0.01 (fact 17); test bucket under US$0.01 | R5: remove from code and apply, after R6 empties the buckets |
+| W3 | NS record `pilot.fbatchex.com` in 361248982964 | `dig +short NS pilot.fbatchex.com @1.1.1.1` names the new zone's servers | US$0.00 | R4: `change-resource-record-sets` `DELETE` of the same record |
+| W4 | none (SES checks) | `aws sesv2 get-email-identity --email-identity pilot.fbatchex.com`: `VerifiedForSendingStatus` true, DKIM `SUCCESS`, MAIL FROM `SUCCESS`; `aws ses describe-active-receipt-rule-set` names the rule | US$0.00 | none |
+| W5 | testers click the SES verification mail | `aws sesv2 get-email-identity` for each: verified | US$0.00 | R3: `aws sesv2 delete-email-identity` |
+| W6 | SMTP key (section 5, steps 1-2) | the derived file exists, 0600 | US$0.00 | R2: section 5 step 5 |
+| W7 | the denied-write simulation (check 4.7) | every `EvalDecision` is `explicitDeny` | US$0.00 | none |
+| W8 | `pilot-play.sh <commit>` with `phase=certification`, `FBX_PILOT_DOMAIN=pilot.fbatchex.com` | `dig +short pilot.fbatchex.com` equals the Elastic IP **before** the play starts Caddy; then `curl` gives `200` with `ssl_verify_result` 0 | US$0.00 | R1b: `systemctl stop fbx-pilot`; remove `/opt/fbx/state` |
+| W9 | Caddy asks Let's Encrypt for a certificate (inside W8) | as W8 | US$0.00 | none |
 
-**Sum added by this stack: about US$0.55 a month.**
+R6, emptying a bucket: stop the writers (`systemctl stop fbx-pilot`); wait for retention plus
+lifecycle; `aws s3api list-object-versions` must show 0 versions and 0 delete markers; only then
+remove the bucket from code. Versions still locked are deleted by hand only after their retention
+date, with `aws s3api delete-object --version-id`.
 
-**The budget does not fit, and it did not fit before this stack.** The node is about US$136.88 a
-month (1p section 18) and the records with `verifier_host` false about US$28.46 (1n section 5,
-which already counts this `t3.small`, its disk and its address). That is about **US$165.34, over
-the US$150 budget by about US$15.34**, before the US$0.55 here. The measured actual spend so far
-in November is US$72.28 (spike 8), with the node running since about 2026-11-16. The owner must
-raise the budget or cut something; this plan does not choose.
+**Sum added: about US$0.55 a month.** If spike 3 forces `t3.medium`: plus US$15.18
+(US$0.0416 − US$0.0208, × 730 h).
 
-## 6. To spike before the slice builds
+**The budget does not fit, and did not before this stack.** Node about US$136.88 (1p section 18)
+plus records about US$28.46 (1n section 5, which counts this `t3.small`) is about **US$165.34, about
+US$15.34 over US$150**, before this plan's US$0.55.
 
-1. Kratos v26.2.0 sends through SES SMTP with STARTTLS on 587 and fails hard on a bad password
-   (before slice 2's code; needs W3, W4 and W6).
-2. SES receiving in `us-east-1`: the receipt rule writes to S3 and the JSON holds `spfVerdict`,
-   `dkimVerdict` and `dmarcVerdict`; its price from `aws pricing get-products --service-code
-   AmazonSES` (before slice 5).
-3. Memory on the `t3.small` (2 GiB) with PostgreSQL, Kratos, the exchange and Caddy:
-   `free -m` and `docker stats --no-stream` after W8. Above 80% used: the owner picks a bigger type.
-4. Whether `browser.py` can read the code from a function instead of Mailpit with no change to its
-   page steps (before slice 5).
+## 8. Slices
 
-## 7. Done when
+Each slice is two commits: the failing checks, then the code. Each check is named for its outcome.
+"Red how" says how the check fails without its own code. Offline checks run in CI through
+`check/pilot_deploy.sh`.
+
+**Slice 1: compose files.**
+
+| # | Check | Red how |
+|---|---|---|
+| 1.1 | `pilot_stack_runs_kratos_without_dev_or_mailpit` | fact 10 model |
+| 1.2 | `pilot_exchange_keeps_identity_and_invite_settings` | fact 10: five settings dropped |
+| 1.3 | `pilot_net_joins_identity_admin_and_no_kratos_port_is_published` | `net` on two networks |
+| 1.4 | `pilot_kratos_alone_reaches_mail_out` | no `mail-out` |
+| 1.5 | `pilot_unit_merges_the_six_files_in_order` | the unit names three |
+| 1.6 | `pilot_phase_settings_come_from_host_env` | `production` fixed (fact 14) |
+
+**Slice 2: Kratos, Caddy and page, behaviour against real binaries.**
+
+| # | Check | Red how |
+|---|---|---|
+| 2.1 | `pilot_kratos_starts_without_dev_and_answers_on_the_https_origin` (real Kratos v26.2.0, `DSN=memory`, both config files) | no pilot file |
+| 2.2 | `pilot_kratos_reads_smtp_only_from_its_secret_file` (an unreachable SMTP host in the file shows in Kratos's retry log; the main file has no URI) | no second file |
+| 2.3 | `pilot_caddy_serves_page_and_sends_v1_and_auth_to_the_exchange` (front image with the rendered file, a stub upstream on 8080 that names itself; requests for `/`, `/v1/markets`, `/auth/self-service/login/browser`) | today's file sends `/` upstream |
+| 2.4 | `pilot_caddy_sends_hsts_and_page_headers` | no headers |
+| 2.5 | `pilot_caddy_refuses_admin_paths` (`/auth/admin/identities`, `/admin/identities`, `/auth/admin/courier/messages` give 404 and never reach the stub) | the stub sees them |
+| 2.6 | `page_shows_the_recovery_limit_before_registration` (`browser.py`) | no text |
+
+**Slice 3: the play, behaviour on a throwaway Debian 13 container** (`ansible-playbook -c local`
+inside it, the play's secret and invite tasks only).
+
+| # | Check | Red how |
+|---|---|---|
+| 3.1 | `play_refuses_without_the_invite_file_or_with_a_wide_secret` | no such check |
+| 3.2 | `play_copies_the_smtp_file_0400_to_kratos_and_prints_it_nowhere` (the container's files and the play's output) | no task |
+| 3.3 | `invite_replace_never_shows_a_longer_or_partial_list` (a reader loops during 100 replacements) | no task |
+| 3.4 | `production_play_refuses_a_certification_host` and the reverse | no marker |
+| 3.5 | `host_env_holds_1_day_in_certification_and_2557_in_production` | `pilot.yml:46` fixed |
+| 3.6 | `production_stack_has_no_faucet_and_refuses_key_create` (the image under `FBX_ENVIRONMENT=production`: `fbx-exchange key create` refused, `main.rs:87`; the faucet route absent) | red if the phase setting fails to reach the exchange |
+
+**Slice 4: Terraform** (`terraform test` on mock providers, as `tests/records.tftest.hcl`).
+
+| # | Check | Red how |
+|---|---|---|
+| 4.1 | `test_bucket_locks_one_day_and_does_not_replicate` | no bucket |
+| 4.2 | `test_bucket_lifecycle_expires_current_noncurrent_and_markers` | no rules |
+| 4.3 | `certification_role_writes_only_the_test_bucket` | no role |
+| 4.4 | `pilot_zone_holds_host_dkim_mail_from_dmarc_and_mx` | no zone |
+| 4.5 | `ses_user_sends_only_from_no_reply_and_has_no_key_in_state` | no user |
+| 4.6 | `ses_bounces_and_complaints_reach_the_alerts_topic` | no topic |
+| 4.7 | `both_cross_writes_are_denied` (live, before either journal starts: `simulate-principal-policy` of `s3:PutObject` for each role on the other's buckets, with each bucket policy) | no deny |
+
+**Slice 5: the smoke from outside** (`check/pilot_smoke.py <origin>`, from the build machine).
+Each check has a self-test against a recorded stub host, and a live break that makes it alone red
+on the certification host, then a restore.
+
+| # | Check | Live break, then restore |
+|---|---|---|
+| 5.1 | `stranger_is_refused_registration` (403 `invite`) | play with `invites_enforced=false`; replay |
+| 5.2 | `invited_addresses_register_and_verify_with_the_ses_code` (smoke-a and smoke-b) | remove smoke-b from the invite file; put it back |
+| 5.3 | `mail_passes_spf_dkim_and_dmarc` (the verdict source of spike 1, matched to the stored message by its message id) | send one message from an unaligned test sender to `smoke-a@`; the check must name the failing verdict |
+| 5.4 | `users_enrol_totp_and_sign_in_with_password_and_totp` | use a wrong TOTP step once; expect refusal |
+| 5.5 | `a_sells_b_buys_and_both_see_the_fill_and_balances` (both take faucet funds, cross one order, check fill and balances in each page history) | B's order one tick away: no fill, the check names it |
+| 5.6 | `kratos_admin_and_inner_ports_are_closed_from_outside` (TCP 4433, 4434, 5432, 8025, 8080, 8081 refused; the 2.5 paths by HTTPS 404) | none on the live host (a break would open admin); proved red by its self-test |
+| 5.7 | `live_bounds_match_the_plan` (security group rules from `describe-security-groups`: only 80, 443 and 22 from one `/32`; host `ss -tlnp` and `docker ps` show only 80, 443 and 22 bound outside loopback) | self-test with a planted extra rule and binding |
+| 5.8 | `reset_identity_lets_the_tester_register_again` | skip the reset: registration gives "exists" |
+| 5.9 | `revoked_session_signs_out_and_sign_in_works_again` | none needed: it asserts both states |
+
+The smoke prints no password, code, TOTP seed or cookie, and fails hard on any missing tool.
+
+**Slice 6: apply and run** (section 7, run by the main session after owner approval).
+
+## 9. Spikes at slice start (plan lines amended from their output)
+
+These need AWS writes or the built stack, so they run at the start of their slice and their saved
+output amends this plan.
+
+1. **What the SES-to-S3 object holds** (before slice 5): send one mail to `smoke-a@` and read the
+   stored object's headers. If they carry SPF, DKIM and DMARC verdicts, 5.3 reads them there. If
+   not, the receipt rule adds an SNS action to a topic with one SQS queue; 5.3 matches the
+   notification's `mail.messageId` to the S3 object key and reads `receipt.spfVerdict`,
+   `dkimVerdict` and `dmarcVerdict`.
+2. **Kratos merges a second `--config`** and reads `courier.smtp.connection_uri` from it (before
+   slice 2; local, no AWS). If not, the plan falls back to `COURIER_SMTP_CONNECTION_URI` in a 0600
+   env file and the leak check accepts `docker inspect` of Kratos as the one place it appears.
+3. **Memory on 2 GiB** (during W8 and the smoke): log `vmstat 1`, `/proc/pressure/memory`,
+   `docker stats` and `journalctl -k` for OOM through image pulls, migrations, start, two-user
+   registration, mail and the trade. Headroom: peak used at most 75% (1.5 GiB), no swap-in, no OOM.
+   Stop: any OOM kill or a peak above 90%: `systemctl stop fbx-pilot`, then the owner decides on
+   `t3.medium` (US$15.18 a month more).
+4. **Kratos SES SMTP on 587 with STARTTLS** sends, and a bad password gives 535 (needs W2 and W6).
+5. **`browser.py` reads the code from a function** instead of Mailpit with no change to its page
+   steps (before slice 5).
+
+## 10. Done when
 
 | # | Claim | Command | Outcome |
 |---|---|---|---|
-| 1 | Slices 1 to 4 hold offline | `check/pilot_deploy.sh` | every line `PASS`, exit 0, in CI |
-| 2 | Each slice's checks fail without its code | revert the slice's code commit, run row 1 | the slice's named checks fail |
+| 1 | Slices 1-4 hold offline | `check/pilot_deploy.sh` | every line `PASS`, exit 0, in CI |
+| 2 | Each check fails without its own code | for each slice, revert its code commit and run row 1 or the slice's check | that slice's checks fail by name |
 | 3 | The cloud matches the code | `AWS_PROFILE=fbx-pilot deploy/aws/pilot-tf.sh plan -detailed-exitcode` | exit 0 |
-| 4 | The host matches the code | `deploy/aws/pilot-play.sh <commit>` twice | the second run ends `changed=0` |
-| 5 | The name and the certificate work | `curl -sS -o /dev/null -w '%{http_code} %{ssl_verify_result}' https://pilot.fbatchex.com/` | `200 0` |
-| 6 | The journal is a test journal on the test bucket | `ssh … docker compose -p fbx … exec exchange env` filtered to `FBX_ENVIRONMENT`, `FBX_BACKUP_POSITION`, `FBX_BUCKET` | `certification`, `primary`, the test bucket |
-| 7 | An invited human can use it | `python3 -I check/pilot_smoke.py https://pilot.fbatchex.com` | six `PASS` lines (slice 5), exit 0 |
-| 8 | The primary record bucket is untouched | `aws --profile fbx-pilot s3api list-object-versions --bucket fbx-pilot-records-primary-688090942172-us-east-1-an --query 'length(Versions)'` | `null` (0 versions), as before |
-| 9 | No secret leaked | `grep` of the play log, `docker logs` and `terraform show -json` for the SMTP password's first 8 characters | no match |
+| 4 | The host matches the code | `deploy/aws/pilot-play.sh <commit>` twice | second run `changed=0` |
+| 5 | The name and certificate work | `curl -sS -o /dev/null -w '%{http_code} %{ssl_verify_result}' https://pilot.fbatchex.com/` | `200 0` |
+| 6 | The phase is certification | `ssh … cat /opt/fbx/phase` and the exchange's `FBX_ENVIRONMENT`, `FBX_BACKUP_POSITION`, `FBX_BUCKET` | `certification`, `certification`, `primary`, the test bucket |
+| 7 | Cross writes are denied | check 4.7 | every decision `explicitDeny` |
+| 8 | Invited humans can use it | `python3 -I check/pilot_smoke.py https://pilot.fbatchex.com` | nine `PASS`, exit 0 |
+| 9 | The record bucket is untouched | `aws --profile fbx-pilot s3api list-object-versions --bucket fbx-pilot-records-primary-688090942172-us-east-1-an --query 'length(Versions[] \|\| \`[]\`)'` | `0`, as on 2026-11-23 |
+| 10 | No secret leaked | `python3 -I check/pilot_secret_paths.py` | every line `PASS` |
+| 11 | Memory fits | spike 3's log | under the headroom line, no OOM |
 
-## 8. Out of scope here
+## 11. Review round 1 (Codex, 13 findings, all taken)
 
-The `BTC/bitcoin-testnet4` rail and deposits (spike 13: needs a launch path with custody terms, gap
-map items 3, 6 and 9); the deposit and withdrawal screens (1l section 3); the daily Kratos backup and
-restore (1l section 1: needed before funding, and a test journal is never funded); SES production
-access; the pilot host's move to 1p section 4's VPC, Ubuntu and no inbound SSH; the verifier.
+| Answer | Where |
+|---|---|
+| 1 retention per phase | section 3 "Phase settings", check 3.5 |
+| 2 cutover | section 4; checks 3.4, 3.6 |
+| 3 mail verdicts | section 2 mailbox row; section 9 spike 1; check 5.3 |
+| 4 a real trade | check 5.5; two smoke addresses in "Invites" |
+| 5 SMTP lifecycle | section 5; check 3.2; Done-when 10 |
+| 6 bucket lifecycle | section 3 "Test bucket"; section 7 R6; check 4.2 |
+| 7 separate roles | section 3 "Instance role"; check 4.7; W7 |
+| 8 rollout gates | section 7 |
+| 9 behaviour tests, red alone | slices 2, 3 and 5 |
+| 10 live bounds, SSH exception | section 3 "SSH"; checks 5.6, 5.7 |
+| 11 memory | section 9 spike 3; section 7 cost; Done-when 11 |
+| 12 recovery, sessions | section 3 "Page"; section 6; checks 2.6, 5.8, 5.9 |
+| 13 evidence | section 1 (kind and evidence columns, corrected lines) |
 
-## 9. For the owner
+## 12. Out of scope
 
-Each question has a recommended default.
+The `BTC/bitcoin-testnet4` rail and deposits (fact 13); deposit and withdrawal screens (1l section
+3); daily Kratos backups (1l: before funding; a certification journal is never funded); SES
+production access; the verifier, replication checks and production retention (section 4).
 
-1. Pilot origin: `https://pilot.fbatchex.com`? Default: yes.
-2. Mail: SES sandbox with both testers' addresses verified, no production-access request now?
-   Default: yes (spike 12: no lawful way to show codes without mail).
-3. Sender: `no-reply@pilot.fbatchex.com` from a delegated zone in the pilot account, instead of
-   1l's `no-reply@fbatchex.com`? Default: yes, so every pilot record stays in 688090942172 and the
-   default account gets one NS record (W5).
-4. Invite list: a file at `~/.config/fbx/pilot-invites` on the build machine, never in the repo?
-   Default: yes. It needs both testers' addresses.
-5. The first test journal is format 1 with faucet funds only (spike 13); deposits wait for the
-   custody path. Accept? Default: yes.
-6. The pilot host runs `FBX_ENVIRONMENT=certification` and a separate test bucket during the test
-   phase (spikes 14, 15)? Default: yes.
-7. The budget is already about US$15 over (section 5). Raise `fbx-pilot-monthly` to US$170?
-   Default: yes; the other choice is to stop the node until custody slices 2 to 4 land.
+## 13. For the owner
+
+1. Pilot origin `https://pilot.fbatchex.com`? Default: yes.
+2. SES sandbox with both testers' addresses verified, no production-access request now? Default:
+   yes (spike 12).
+3. Sender `no-reply@pilot.fbatchex.com` from a delegated zone in the pilot account, not 1l's
+   `no-reply@fbatchex.com`? Default: yes; the default account gets one NS record (W3).
+4. Invite list at `~/.config/fbx/pilot-invites`, never in the repository, with both testers'
+   addresses? Default: yes.
+5. A format-1 certification journal with faucet funds only; deposits later? Default: yes.
+6. Reuse the name `pilot.fbatchex.com` for the mainnet host after the cutover? Default: yes, with a
+   new certificate and the old host gone.
+7. The budget is about US$15 over before this stack (section 7). Raise `fbx-pilot-monthly` to
+   US$170, or US$185 if spike 3 forces `t3.medium`? Default: US$170; the other choice is to stop
+   the node until custody slices 2-4 land.
