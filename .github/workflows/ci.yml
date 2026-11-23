@@ -166,6 +166,8 @@ jobs:
           python3 check/ci_jobs_selftest.py
           python3 check/test_inventory_selftest.py
           check/ci_minio_stop_selftest.sh
+          check/minio_lock_race_selftest.sh
+          check/ci_minio_build_selftest.sh
           check/ci_leftover_stop_selftest.sh
           check/ci_cleanup_selftest.sh
           check/ci_cleanup_settle_selftest.sh
