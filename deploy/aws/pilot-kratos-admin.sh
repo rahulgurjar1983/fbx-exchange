@@ -13,7 +13,7 @@ admin() {
     printf '%s %s HTTP/1.0\r\nHost: kratos-admin:4434\r\nAccept: application/json\r\n' "$method" "$path"
     if [ -n "$body" ]; then printf 'Content-Type: application/json\r\nContent-Length: %s\r\n' "$length"; fi
     printf '\r\n%s' "$body"
-  } | docker run --rm -i --network "${project}_identity-admin" --entrypoint socat "$socat_image" -t 30 -T 30 - TCP:kratos-admin:4434 \
+  } | docker run --rm -i --network "${project}_identity-admin" --entrypoint socat "$socat_image" -t 30 -T 30 - TCP:kratos-admin:4434,shut-none \
     | python3 -I -c '
 import sys
 head, _, body = sys.stdin.buffer.read().partition(b"\r\n\r\n")
