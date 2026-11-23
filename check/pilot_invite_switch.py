@@ -46,7 +46,7 @@ def drop_in_files(text):
     return lines, [l for l in text.splitlines() if l in ("ExecStart=", "ExecStop=")]
 
 
-def merged(files):
+def merged(*lists):
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         deploy, secrets_dir, invites = tmp / "deploy", tmp / "secrets", tmp / "invites"
@@ -62,15 +62,18 @@ def merged(files):
         overlay = pilot_compose.AWS / OVERLAY
         if overlay.is_file():
             shutil.copy(overlay, deploy / OVERLAY)
-        args = ["docker", "compose", "-p", "fbx"]
-        for f in files:
-            args += ["-f", f]
-        r = subprocess.run([*args, "config", "--format", "json"], cwd=deploy,
-                           env=pilot_compose.host_env(secrets_dir, invites, "certification"),
-                           capture_output=True, text=True, timeout=120, check=False)
-        if r.returncode != 0:
-            return None, r.stderr.strip()[-400:]
-        return json.loads(r.stdout), None
+        models = []
+        for files in lists:
+            args = ["docker", "compose", "-p", "fbx"]
+            for f in files:
+                args += ["-f", f]
+            r = subprocess.run([*args, "config", "--format", "json"], cwd=deploy,
+                               env=pilot_compose.host_env(secrets_dir, invites, "certification"),
+                               capture_output=True, text=True, timeout=120, check=False)
+            if r.returncode != 0:
+                return None, r.stderr.strip()[-400:]
+            models.append(json.loads(r.stdout))
+        return models, None
 
 
 def invites_of(m):
@@ -98,23 +101,22 @@ def switch(run, image):
         for key in ("ExecStart", "ExecStop"):
             if files.get(key) != want:
                 problems.append(f"the drop-in's {key} merges {files.get(key)}, not {want}")
-        m, error = merged(files.get("ExecStart") or want)
+        models, error = merged(files.get("ExecStart") or want, pilot_compose.ORDER)
         if error is not None:
             problems.append(f"the drop-in's files do not merge: {error}")
         else:
+            m, unit = models
             listed, mounted, env = invites_of(m)
             if listed or mounted:
                 problems.append("with invites_enforced=false the exchange still reads or mounts the invite list")
-            unit, error = merged(pilot_compose.ORDER)
-            if error is None:
-                want_env = {k: v for k, v in (unit["services"]["exchange"].get("environment") or {}).items() if k != "FBX_REGISTRATION_INVITES"}
-                if env != want_env:
-                    changed = sorted(k for k in set(env) | set(want_env) if env.get(k) != want_env.get(k))
-                    problems.append(f"with invites_enforced=false the exchange's environment differs from the unit's in more than the invite list: {changed}")
+            want_env = {k: v for k, v in (unit["services"]["exchange"].get("environment") or {}).items() if k != "FBX_REGISTRATION_INVITES"}
+            if env != want_env:
+                changed = sorted(k for k in set(env) | set(want_env) if env.get(k) != want_env.get(k))
+                problems.append(f"with invites_enforced=false the exchange's environment differs from the unit's in more than the invite list: {changed}")
     if pilot_play.sh(host.name, f"cmp -s /repo/deploy/aws/{OVERLAY} /opt/fbx/deploy/{OVERLAY}", check=False).returncode != 0:
         problems.append(f"the play did not copy {OVERLAY} to /opt/fbx/deploy")
-    m, error = merged(pilot_compose.ORDER)
-    if error is not None or not all(invites_of(m)[:2]):
+    models, error = merged(pilot_compose.ORDER)
+    if error is not None or not all(invites_of(models[0])[:2]):
         problems.append(f"the unit's own six files do not read and mount the invite list: {error}")
     for case, extra in (("invites_enforced=true", {"invites_enforced": "true"}), ("no invites_enforced", {})):
         pilot_play.sh(host.name, f"mkdir -p $(dirname {DROP_IN}); printf '[Service]\\n' > {DROP_IN}", check=False)
