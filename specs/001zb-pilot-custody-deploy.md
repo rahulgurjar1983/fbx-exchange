@@ -1,7 +1,7 @@
 # Plan 1zb: the testnet4 node and the custody service on the pilot
 
-Status: plan, draft 2, 2026-11-24, after Codex review round 1 (14 findings, all taken; section
-12). Gap map items 4 and 6 (`/home/oem/claude/fbx-next/pilot-gap-2026-11-23.md`, section 2), and
+Status: plan, draft 3, 2026-11-24, after Codex review rounds 1 (14 findings, all taken) and 2 (5
+not fixed, 2 new, all taken as ruled; section 12). Gap map items 4 and 6 (`/home/oem/claude/fbx-next/pilot-gap-2026-11-23.md`, section 2), and
 the end-to-end smoke of a deposit and a withdrawal on the deployed pilot. It changes no market
 rule, no record kind and no API route. Lines cited in fbx-exchange were read at `b4330885`
 (main); fbx-custody lines at `f564434` (branch `feat/3a3-s3-withdrawals`, worktree
@@ -49,6 +49,7 @@ a measured gate for each estimate.
 | 18 | The exchange's network namespace | config | `deploy/aws/compose.cert.yaml:14-31` | the exchange runs in `net`'s namespace; `net` publishes 80 and 443, so a listener port is published through `net` |
 | 19 | The custody binary and its node | config | fbx-custody `crates/fbx-custody-service/src/main.rs:93-115` | it calls `BitcoinNode::connect` (the test mode, which makes its own wallet); `connect_pilot` (`fbx-custody-node/src/lib.rs:520`) is not reachable from the binary, so an operator-made encrypted wallet is refused today. It prints a lease line only on a change of state (`main.rs:73-90`) |
 | 20 | Who may withdraw | config | `crates/fbx-api/src/http.rs:5672-5681`, `:2346-2360`, `:6127-6145` | a withdrawal needs a key with `withdraw` true, made through the page's `/v1/keys` from a session; `fbx-exchange key create` makes only `trade` or `read` (`main.rs:86-92`) |
+| 21 | A wallet's birth, and its backup through `age` | live (local 30.2, testnet4, `connect=0`; `age` v1.2.1, a throwaway spike tool) | `spikes/11-backup-to-age-and-restore.txt`, `spikes/11b-scan-positive-control.txt` | a fresh encrypted wallet reads `unlocked_until` 0, `txcount` 0, `birthtime` equal to the second before `createwallet`. `listdescriptors true \| age` exits 0 and leaves no `tprv` in any file of either datadir, the output folder or `/tmp`; the same scan finds a planted plaintext file. `importdescriptors` into a fresh blank wallet: 8 imported, public descriptors equal, the house address `ismine`, 20 receive addresses equal. The scan looks for the text form only (an unencrypted wallet's database held no `tprv` text either) |
 
 ## 2. Build or buy
 
@@ -68,13 +69,11 @@ small deployment", "AWS VPC peering pricing data transfer same availability zone
 | Pages | CloudWatch agent, metric filters, alarms to the SNS topic `fbx-pilot-node-alarms` (paging proved 11-18) | **reuse the topic, read by name** | the pilot's pager |
 | Rollback | CloudFormation or CDK rollback (own stacks only); tags | **plan 1x's journal** | 1x's code review searched this; the same reasons hold |
 
-Hand-rolled: the plan check (section 4), the rollout journal (1x's pattern), the health line, the
-artifact inventory and the smoke.
+Hand-rolled: the plan check, the rollout journal (1x's), health, the inventory and the smoke.
 
 ## 3. The certification custody instance
 
-**Size.** The estimates come from Core's documented settings (fact 13) and an idle reading (fact
-14); section 8's gate S-1 measures them before anything depends on them.
+**Size.** Estimates from facts 13 and 14; gate S-1 (section 8) measures them before use.
 
 | Need | Estimate | Basis |
 |---|---|---|
@@ -82,11 +81,9 @@ artifact inventory and the smoke.
 | CPU | a 22 GB first sync, then idle | fact 12; an estimate |
 | Disk | blocks up to the prune target 29.3 GiB, chain state about 2 GB, filter index and wallet a few GB: at most about 34 GiB on a 60 GiB data volume | fact 12; an estimate |
 
-**Pick: `t3a.small`** (2 GiB, x86_64, offered in `us-east-1d`, US$0.0188/h; fact 11). `t3.micro`
-(1 GiB) leaves no headroom over the 0.9 GiB estimate. `t3.small` is the same size and costs
-US$0.0020/h more. ARM types would need a second pinned release. Credit specification
-**`standard`**, so a long sync runs slower and never buys surplus credits (US$0.05 per vCPU-hour,
-fact 10).
+**Pick: `t3a.small`** (2 GiB, x86_64, in `us-east-1d`, US$0.0188/h; fact 11): `t3.micro` has 1 GiB;
+`t3.small` costs US$0.0020/h more; ARM needs a second pinned release. Credits **`standard`**, so a
+slow sync never buys surplus credits (US$0.05 per vCPU-hour, fact 10).
 
 | Part | Value |
 |---|---|
@@ -110,9 +107,7 @@ An hourly timer runs `node_measure.py` into `/var/log/fbx-node-testnet4/measure.
 `fbx-pilot-cert-node-measure`. "Synced" is `check/bitcoin_synced.py --chain testnet4`: 1p section
 7's rules for testnet4, with the explorers' testnet4 routes and at least 4 connections.
 
-**Destroyed at the mainnet cutover.** The instance, its role and the 9443 rule are removed then.
-The data volume holds the testnet wallet, so it is removed only after the owner says so (owner
-question 6).
+**Destroyed at the mainnet cutover**; the data volume (the wallet) only on the owner's word (Q6).
 
 ## 4. The mainnet instance is never targeted
 
@@ -139,20 +134,15 @@ question 6).
 
 ## 5. The custody service
 
-**Dependencies, not built here.**
-- fbx-custody slices 1 to 4 merged (3a-3 section 8); main has only slice 5 and the URL fix.
-- A pilot-flag setting in the binary, so that it connects with `connect_pilot` (fact 19).
-- A periodic lease line, for example `lease held` once a minute while held, so health can prove a
-  fresh renewal (fact 19; finding 7).
-- A `Dockerfile` in fbx-custody on the base images fbx-exchange pins by digest (`Dockerfile:1`,
-  `:10`).
-- The certification journal launched with plan 1z section 5's file (rail `BTC/bitcoin-testnet4`,
-  minimum 10,000), which is gap map item 9.
+**Dependencies, not built here:** fbx-custody slices 1-4 merged (main has only slice 5); a
+pilot-flag setting so the binary uses `connect_pilot` (fact 19); a periodic `lease held` line,
+once a minute while held (fact 19); a `Dockerfile` on fbx-exchange's pinned base images
+(`Dockerfile:1`, `:10`); the certification journal launched with plan 1z section 5's file (gap
+map item 9).
 
-**Image.** `deploy/pilot-cert/push-custody-image.sh <fbx-custody commit>` clones that commit into
-a fresh `mktemp -d` and refuses any changes. It builds and pushes `fbx-custody:<commit>` to the new
-repository `fbx-custody` (`IMMUTABLE`, scan on push). It prints the digest, which is all the play
-takes.
+**Image.** `deploy/pilot-cert/push-custody-image.sh <commit>` clones that commit into a fresh
+`mktemp -d`, builds, pushes `fbx-custody:<commit>` to the new `IMMUTABLE` repository `fbx-custody`
+and prints the digest, which is all the play takes.
 
 **Settings** (`/etc/fbx-custody/service.env`, root 0644, no secret): `FBX_CUSTODY_JOURNAL` (the
 launch hash from `GET journal`); `FBX_CUSTODY_INTERNAL_URL=https://172.31.33.120:9443`;
@@ -164,21 +154,16 @@ with 3a-3's pilot flag; `FBX_BITCOIN_FEE_CAP=5000`; `FBX_CUSTODY_WATCH_BLOCKS=14
 
 **The unit** `fbx-custody.service` (`Requires=`/`After=` `docker.service`, `bitcoind-testnet4.service`):
 1. `ExecStartPre=` runs `install -d -o fbx-custody -g fbx-custody -m 0700 /run/fbx-custody` as
-   root, so the directory's owner is stated, not left to `RuntimeDirectory=` under a root unit
-   (finding 6).
-2. It then reads the SSM parameter with the instance role into `/run/fbx-custody/passphrase`
-   (0400 `fbx-custody`), never to stdout.
-3. It checks the passphrase while the service is not running: `-stdinwalletpassphrase
-   walletpassphrase 1`, then `walletlock`, and `getwalletinfo` must show `unlocked_until` 0. A
-   wrong passphrase fails the start, and the health alarm pages (finding 7).
-4. `ExecStart=docker run --rm --name fbx-custody --network host --read-only --cap-drop ALL
+   root (finding 6), then reads the SSM parameter into `/run/fbx-custody/passphrase` (0400).
+2. While the service is not running it checks the passphrase: `walletpassphrase 1` from stdin,
+   `walletlock`, `unlocked_until` 0. A wrong one fails the start, and the health alarm pages.
+3. `ExecStart=docker run --rm --name fbx-custody --network host --read-only --cap-drop ALL
    --security-opt no-new-privileges --user <fbx-custody uid>:<gid> --group-add <bitcoin-testnet4 gid>
    --env-file /etc/fbx-custody/service.env` with read-only mounts of `/etc/fbx-custody/tls`,
    `/run/fbx-custody` and `/run/bitcoin-testnet4`, and the image `<registry>/fbx-custody@sha256:<digest>`.
    Its output is appended to `/var/log/fbx-custody/service.log`, shipped to
    `fbx-pilot-cert-custody-service` (kept 30 days).
-5. `ExecStopPost=` removes the passphrase file. The unit has `Restart=on-failure` and
-   `RestartSec=30`.
+4. `ExecStopPost=` removes the passphrase file. `Restart=on-failure`, `RestartSec=30`.
 
 Host network keeps the node's RPC on loopback (3a-3 refuses another host, `lib.rs:266-271`).
 
@@ -215,25 +200,36 @@ read-only `tls` mount. On `net` it publishes `${FBX_PRIVATE_IP}:9443:9443` and
 **The wallet**, an operator step and never the service: `deploy/pilot-cert/testnet4-wallet.sh`,
 run on the cert custody instance once the node is synced. It journals each stage to
 `/srv/bitcoin-testnet4/fbx-wallet-stages.jsonl` and to the rollout journal (finding 11):
+0. **intent**: the journal gets an intent line with the host's Unix time, before any wallet call.
 1. **created**: `bitcoin-cli -named -stdin createwallet wallet_name=fbx-pilot-testnet4
    descriptors=true load_on_startup=true`, with the passphrase from SSM on stdin (fact 15). Then,
    at once, the public descriptors' checksums (`listdescriptors false`) are journaled.
 2. **labelled**: one `house` address (`getnewaddress house bech32`).
 3. **recorded**: the birth height, the checksums and the house address, in
    `deploy/pilot-cert/evidence/testnet4-wallet.json` (public values only).
-4. **backed up** (finding 4): `set -o pipefail`; a `trap` that runs `walletlock` on any exit;
-   `-stdinwalletpassphrase walletpassphrase 30`; then `listdescriptors true` piped straight into
-   `age -r <recipient> -o /srv/bitcoin-testnet4/backup/descriptors.age`, and `backupwallet` into a
-   file then `age`. Nothing is printed, no plaintext touches a disk, and stderr goes to
-   `/dev/null` for those two calls only. Session Manager keeps no transcript (fact 7). The
-   ciphertexts are fetched to `~/.config/fbx/pilot-cert-backup/`.
-5. **restore-verified**: on the build machine, a throwaway testnet4 node with
-   `connect=0` decrypts the backup into a blank wallet (`importdescriptors`). Its house address and
-   its first 20 receive addresses must equal the live wallet's.
+4. **backed up** (finding 4): **no `backupwallet` file**. The private descriptors go from the RPC
+   straight into `age` over a pipe, so no plaintext is written to any disk. The script sets
+   `set -o pipefail` and a `trap` that runs `walletlock` on any exit, opens the wallet with
+   `-stdinwalletpassphrase walletpassphrase 30`, then runs `listdescriptors true 2>/dev/null | age
+   -r <recipient> -o /srv/bitcoin-testnet4/backup/descriptors.age`. Nothing is printed, and Session
+   Manager keeps no transcript (fact 7). The ciphertext is fetched to
+   `~/.config/fbx/pilot-cert-backup/`. Spike 11 ran exactly this. It exited 0, the wallet was
+   locked again, and the output began `age-encryption.org/v1`. No file in either datadir, the
+   output folder or `/tmp` held a `tprv` key; spike 11b's planted plaintext file was found by the
+   same scan. The secret scan (S5.5) covers the backup path and `/tmp`.
+5. **restore-verified**: on the build machine, a throwaway testnet4 node with `connect=0` gets a
+   blank wallet. `age -d` feeds `importdescriptors` over stdin (`timestamp` 0, `active`,
+   `internal` and `range` kept). The restored public descriptors, the house address (`ismine`)
+   and the first 20 receive addresses must equal the live wallet's. Spike 11 did this: 8
+   descriptors imported, all `success`; descriptors equal; house `ismine` true; 20 addresses equal.
 
 A rerun resumes at the first stage not journaled. It does so only if `listwalletdir` names the
-wallet and its public checksums equal the journaled ones; anything else stops for the operator,
-and so does a wallet that exists with no `created` line. W9 and W10 wait for stage 5.
+wallet and its public checksums equal the journaled ones. **An intent line with no `created` line**
+(a crash inside `createwallet`) adopts an existing wallet only if all three hold: it is
+encrypted (`unlocked_until` present), it has no transactions (`txcount` 0), and its `birthtime` is
+not before the intent's time. Spike 11 read `unlocked_until` 0, `txcount` 0 and `birthtime` equal
+to the intent second on a fresh encrypted wallet. Anything else stops for the operator. W9 and W10
+wait for stage 5.
 
 **House address.** On a test journal `house_address` is unsigned, through the operator listener
 (`internal.rs:164-169`, `:883-897`). The operator posts the `house` address through the forwarded
@@ -253,6 +249,18 @@ The service waits for the exchange and its node by itself (3a-3 section 3).
 
 Otherwise it writes `{"healthy":0,"cause":…}`.
 
+**Signing readiness** (finding 7, part accepted). `fbx-custody-passphrase.timer` runs every 15
+minutes and proves that the passphrase still opens the wallet. It sends the passphrase from
+`/run/fbx-custody/passphrase` on stdin to `walletpassphrase 1`, then runs `walletlock`, and
+`getwalletinfo` must show `unlocked_until` 0. It writes `{"unlock":1}`, or `{"unlock":0}` on any
+non-zero exit; a 0, or no line for 30 minutes, pages (alarm `fbx-pilot-cert-unlock`). A failed
+signature in a real withdrawal pages through the service's own `page` line, and E.4 checks that.
+**Stated limit:** no standing non-spending signing probe. It needs a funded coin and a throwaway
+transaction; with no coin it cannot run, a check that cannot run must fail, so it would page
+falsely on an empty wallet. A probe during a signing call may lock the wallet under it; the service
+abandons that call and plans again next pass (3a-3 section 7), one delayed attempt, never a wrong
+one.
+
 | Alarm (to `fbx-pilot-node-alarms`) | Fires when | Missing data |
 |---|---|---|
 | `fbx-pilot-cert-disk` | data volume at 70% or more | breaching |
@@ -261,17 +269,22 @@ Otherwise it writes `{"healthy":0,"cause":…}`.
 | `fbx-pilot-cert-health` | no `healthy` 1 for 5 min | breaching |
 | `fbx-pilot-cert-page` | any `page rail=` line in 5 min | **not breaching**: a quiet service sends none (finding 8) |
 | `fbx-pilot-cert-cert-expiry` | `cert_days` under 30 | breaching |
+| `fbx-pilot-cert-unlock` | an `unlock` 0, or no `unlock` line for 30 min | breaching |
 
-**Testnet artifacts never reach mainnet** (finding 3). At W6 and W8 the rollout writes
-`deploy/pilot-cert/evidence/cert-artifacts.json` with public values only:
-- the three CAs' and every leaf's SPKI SHA-256;
-- the wallet's descriptor checksums and house address;
-- the journal's launch hash.
+**Testnet artifacts never reach mainnet** (finding 3).
+`deploy/pilot-cert/evidence/cert-artifacts.json` holds public values only and grows in stages
+(round 2, new 1):
+- **at W6**: the three CAs' and every leaf's SPKI SHA-256, and the journal's launch hash;
+- **after W7**: the wallet's public descriptor checksums and its house address.
 
-`check/cert_artifacts_absent.py <settings dir> <evidence>` fails when a settings tree, a trust file
-or a launch file holds any of them. **Mainnet blocker:** the mainnet launch's pre-launch check (1p
-slice 9g) must run it and refuse on any match. This plan adds the item to 1p section 16 when its
-slice lands. Checks C.7 and C.8 prove the refusal with the real artifacts.
+`check/cert_artifacts_absent.py` **computes, never searches for strings**. It parses every PEM
+file the mainnet settings name (CA bundles, `FBX_INTERNAL_CERT`, client certificates) and hashes
+each certificate's SPKI. It reads `FBX_*_LEAF_KEYS`. It takes the mainnet wallet's public
+descriptors (`listdescriptors false`) with their checksums, and the journal's launch hash from `GET
+journal`. It fails on any value equal to one in the inventory. **Mainnet blocker:** the mainnet
+launch's pre-launch check (1p slice 9g) must run it and refuse on a match; this plan adds the item
+to 1p section 16 when that slice lands. Checks C.7 and C.8 prove the refusal with the real
+artifacts.
 
 ## 6. Slices
 
@@ -314,7 +327,7 @@ fbx-exchange CI with `check/test_env.sh`).
 | C.5 | `the_custody_binary_trusts_only_the_server_ca` | one CA for both |
 | C.6 | `cert_ca_refuses_a_reused_key_and_prints_no_private_key` | no guard |
 | C.7 | `an_exchange_with_another_custody_ca_refuses_the_cert_phase_leaf` (the real leaf and CA of W6, against an exchange given a fresh CA) | the inventory's CA reused |
-| C.8 | `cert_artifacts_absent_refuses_each_listed_value` (a settings tree with each artifact planted: SPKI, descriptor checksum, house address, launch hash) | no script |
+| C.8 | `cert_artifacts_absent_refuses_each_listed_value` (settings that name the real cert-phase PEM files under new names with no hash text in them, a wallet holding the real public descriptors, a journal answering the real launch hash: each refused; fresh ones pass) | a string search passes the renamed PEM |
 
 **Slice 4: compose overlay.** K.1 `custody_overlay_keeps_plan_1x_settings_and_adds_both_listeners`
 (merged model; red: `!override` drops keys). K.2 `net_publishes_9443_on_the_private_address_and_9444_on_loopback_only`
@@ -329,11 +342,13 @@ image, the local exchange test environment and a regtest node in place of testne
 | S5.2 | `the_container_user_reads_the_passphrase_and_cookie_and_nothing_else` (`docker inspect` `User`; `/proc/<pid>/status` `Uid` and `Groups`; reads succeed; `/etc/fbx-custody/tls/client.key` readable, others not) | `RuntimeDirectory` left root's |
 | S5.3 | `passphrase_exists_only_while_the_service_runs` | no `ExecStopPost` |
 | S5.4 | `a_wrong_passphrase_fails_the_start` | no check before start |
-| S5.5 | `no_secret_in_argv_environ_inspect_logs_or_backup_output` (`check/pilot_secret_paths.py` extended with a seeded passphrase and private descriptor: `/proc/*/cmdline`, `/proc/*/environ`, `docker inspect`, the service log, `journalctl`, the play log, the wallet script's output) | the passphrase as an env value |
-| S5.6 | `wallet_stages_resume_and_stop_as_stated` (killed after each stage, then rerun; a wallet with no `created` line stops; changed checksums stop) | no stages |
+| S5.5 | `no_secret_in_argv_environ_inspect_logs_or_backup_output` (`check/pilot_secret_paths.py` extended with a seeded passphrase and private descriptor: `/proc/*/cmdline`, `/proc/*/environ`, `docker inspect`, the service log, `journalctl`, the play log, the wallet script's output, the backup folder and `/tmp`; it plants a known private descriptor first and must find it) | the passphrase as an env value; a `backupwallet` file |
+| S5.6 | `wallet_stages_resume_and_stop_as_stated` (killed after each stage, then rerun; intent without `created`: a fresh encrypted empty wallet is adopted, while one unencrypted, one with a transaction and one born before the intent each stop; changed checksums stop) | no stages |
 | S5.7 | `the_backup_restores_the_same_addresses` | no restore drill |
 | S5.8 | `health_is_zero_for_each_cause` (unit stopped; exchange gone; a stale lease line; node with `setnetworkactive false`; a stale tip from a stub explorer; a certificate 29 days from expiry) | `blocks = headers` alone |
 | S5.9 | `page_alarm_stays_ok_when_quiet_and_fires_on_a_page` (on mock data in `terraform test`, and live in slice 7) | missing data breaching |
+| S5.10 | `unlock_probe_fails_on_a_wrong_passphrase_and_leaves_the_wallet_locked` | no timer |
+| S5.11 | `rollback_touches_only_what_this_rollout_made` (`check/pilot_cert_rollout_selftest.py` on a container host: a unit, a file and a secret file present before W4 to W10 are left or restored byte for byte; a partial rerun does the same) | rollback by name |
 
 **Slice 6: the smoke** (`check/pilot_custody_smoke.py <origin>`, from the build machine). It uses
 plan 1x's smoke identities and a funder wallet `fbx-smoke-funder` on the testnet4 node (not
@@ -361,13 +376,19 @@ in slice 7 before testers.
 **No spending write before the owner's yes** (owner question 1). `deploy/pilot-cert/rollout.sh
 <rollout id> <step>` follows plan 1x's code-review rules:
 - **Journal first.** Before each write it appends to `~/.config/fbx/pilot-cert-rollout-<id>.jsonl`
-  (0600, no secrets) the **prior state** of every object the step may touch: absent, or present
-  with a digest of its content. It then appends an **intent** line with what it will make. Only
-  then does it write, and it appends the result (ids, digests) and the exit code.
+  (0600, no secrets) the **prior state** of every object the step may touch: absent, or present.
+  A present non-secret file's **content** goes into the journal (base64); a present secret file
+  is copied to a root-only backup path on its host, `/root/fbx-rollout/<id>/` (0700, files 0400),
+  and the journal holds only that path and the file's SHA-256. A unit's prior state is journaled
+  too: whether it exists, is enabled and is active. The step then appends an **intent** line with
+  what it will make. Only then does it write, and it appends the result (ids, digests) and the
+  exit code (finding 9).
 - **Absent means a confirmed not-found.** Every AWS read checks its exit status.
-- **Delete only what is proved.** Rollback deletes an object only if the journal shows it absent
-  before this rollout made it **and** (for AWS objects) this module's `state list` holds it.
-  Pre-existing changed content is restored from the journaled prior.
+- **Act only on what is proved.** Every R step, stopping and disabling units included, acts only
+  on what the journal shows this rollout made or changed. It deletes an object only if the journal
+  shows it absent before **and** (for AWS objects) this module's `state list` holds it. A changed
+  pre-existing file is restored from the journal or the backup path, and its SHA-256 checked. A
+  pre-existing unit goes back to its journaled enabled and active state.
 - **Stop when unclear.** An intent line with no result means a crash mid-write: compare the live
   state with the prior and stop for the operator on any object the journal cannot account for.
 - **Keep one, clean the rest.** When one object must be kept (the wallet, its volume, the
@@ -378,14 +399,14 @@ in slice 7 before testers.
 | Step | Write | Gate before the next | Monthly cost |
 |---|---|---|---|
 | W0 | none: M.1 baseline; the owner's yes recorded | journal line | 0 |
-| W1 | `deploy/pilot-cert/tf.sh plan`, then `apply`: group, 9443 rule, role and profile, instance, data volume and attachment, ECR repository, two log groups, filters, five alarms | `check/pilot_cert_plan.py` passes; T.4 live; `plan -detailed-exitcode` exit 0 after | section 7 table |
+| W1 | `deploy/pilot-cert/tf.sh plan`, then `apply`: group, 9443 rule, role and profile, instance, data volume and attachment, ECR repository, two log groups, filters, six alarms | `check/pilot_cert_plan.py` passes; T.4 live; `plan -detailed-exitcode` exit 0 after | section 7 table |
 | W2 | `aws ssm put-parameter` of the passphrase | `describe-parameters`: version 1, `SecureString` | 0 |
 | W3 | `push-custody-image.sh <commit>` | the digest from `describe-images` | 0.02 |
 | W4 | `play.sh` node part: volume by id (N.3), node, timer, agent | N.1-N.5; then the sync and gate S-1 | 0 |
 | W5 | client and server keys made on each host; CSRs fetched; `cert-ca.sh` signs; certificates installed (finding 5) | SPKI digests journaled; each key 0400 on its host | 0 |
-| W6 | plan 1x's play with the custody overlay on the exchange host | K.1-K.3; then `curl --cert` from the cert custody instance gives 200 on `GET /internal/v1/journal`; inventory written | 0 |
-| W7 | `testnet4-wallet.sh` stages 1-4 | the evidence file; one `house` label; `unlocked_until` 0 | 0 |
-| W8 | stage 5, the restore drill (build machine); inventory updated | addresses equal | 0 |
+| W6 | plan 1x's play with the custody overlay on the exchange host | K.1-K.3; then `curl --cert` from the cert custody instance gives 200 on `GET /internal/v1/journal`; certificate inventory written | 0 |
+| W7 | `testnet4-wallet.sh` stages 0-4 | the evidence file; one `house` label; `unlocked_until` 0; wallet fields added to the inventory | 0 |
+| W8 | stage 5, the restore drill (build machine) | descriptors and addresses equal | 0 |
 | W9 | `tf.sh` apply of the prune alarm with the birth height | plan check | 0.10 |
 | W10 | `play.sh` custody part with the digest; the house address call | `lease held` fresh; `fbx-pilot-cert-health` `OK` | 0 |
 | W11 | the smoke twice, the breaks once before testers; then M.1 | every E line `PASS` | 0 |
@@ -394,11 +415,11 @@ in slice 7 before testers.
 
 | Step | Undoes | Undo |
 |---|---|---|
-| R10 | W10 | stop and disable `fbx-custody`; remove each file the journal shows this rollout made; restore any it changed |
+| R10 | W10 | `fbx-custody` and its timers back to their journaled state (stopped and disabled when absent before); remove each file the journal shows made here; restore any it changed |
 | R7 | W7, W8 | keep the wallet, its volume and its backups; report them. Never deleted by a script |
 | R6 | W6 | play without the overlay; remove `/opt/fbx/state/secrets/tls` files only if journaled absent before; restore journaled prior content otherwise |
 | R5 | W5 | remove each key and certificate file journaled as made here; the CA directory stays on the build machine and is reported |
-| R4 | W4 | stop and disable the node and timer; leave the data volume's content |
+| R4 | W4 | the node's unit and timer back to their journaled state (stopped and disabled only when the journal shows them absent before W4); files as R10; leave the data volume's content |
 | R3 | W3 | `batch-delete-image` only for a tag journaled absent before W3 |
 | R2 | W2 | `delete-parameter` only if journaled absent before and R7 kept no wallet; else keep and report |
 | R1 | W1, W9 | if a wallet is kept: journal the data volume's id, `terraform state rm` the volume (so destroy detaches and keeps it, tagged `fbx-keep=testnet4-wallet`), then destroy the rest. Otherwise destroy everything the journal and `state list` both name. The plan for that destroy must pass `pilot_cert_plan.py` with only those deletes |
@@ -412,21 +433,23 @@ a metric, US$0.50/GB of logs):
 | Public IPv4 address, 730 h | 3.65 |
 | Root 20 GB gp3 | 1.60 |
 | Data volume 60 GiB gp3 (an estimate; gate S-1) | 4.80 |
-| 6 alarms, 6 metrics, logs under 0.1 GB | 2.45 |
+| 7 alarms, 7 metrics, logs under 0.1 GB | 2.85 |
 | ECR, one image under 0.2 GB | 0.02 |
 | Internet egress, a non-listening node and image pulls in: about 5 GB out at US$0.09 (an estimate; gate S-3) | 0.45 |
 | Traffic to the exchange: same zone, private address | 0.00 |
-| **Total** | **about US$26.69** |
+| **Total** | **about US$27.09** |
 
-The modelled monthly total is plan 1x section 7's US$165.89 plus this, so **about US$192.58**
+The modelled monthly total is plan 1x section 7's US$165.89 plus this, so **about US$192.98**
 against the US$150 budget. The measured month to date is US$75.83 (fact 9). The first sync's
 inbound traffic has no charge (no NAT gateway in this path).
 
 ## 8. Measured gates and spikes at slice start
 
-1. **S-1 sync, disk and memory** (W4). During the whole sync and the first hour after, log `vmstat
-   1`, `/proc/pressure/memory` and `journalctl -k` continuously, and `df` and `du` of the datadir
-   every 10 minutes. Pass: `MemAvailable` never under 300 MiB; no OOM kill; no swap-in; the data
+1. **S-1 sync, disk and memory** (W4). During the whole sync and the first hour after, a sampler
+   appends `MemAvailable` from `/proc/meminfo` with a timestamp **every 5 s**, and also `vmstat 1`,
+   `/proc/pressure/memory` and `journalctl -k`; `df` and `du` of the datadir run every 10 minutes.
+   Pass: every `MemAvailable` sample at least 300 MiB, and **no gap over 15 s between samples** (a
+   missing sample fails, round 2 new 2); no OOM kill; no swap-in; the data
    volume at most 60% used once synced; CPU credit balance above 0 at the end. The sync's time and
    bytes are recorded. A miss stops W5. The owner then decides on a 4 GiB type (`t3.medium`, US$0.0416/h, fact 10) or a larger volume,
    and sections 3 and 7 are amended from the log.
@@ -451,9 +474,9 @@ management relay and 1p's operator path (this phase uses plan 1x's SSH exception
 ## 10. For the owner (each with a recommended default)
 
 1. Approve a new `t3a.small` certification custody instance with a 60 GiB data volume, about
-   US$26.69 a month, destroyed at the mainnet cutover? Nothing that costs money is applied before
+   US$27.09 a month, destroyed at the mainnet cutover? Nothing that costs money is applied before
    your yes. Default: yes.
-2. With plan 1x the model is about US$192.58 a month against `fbx-pilot-monthly` US$150. Raise it
+2. With plan 1x the model is about US$192.98 a month against `fbx-pilot-monthly` US$150. Raise it
    to US$200? Default: yes, and lower it again if the measured month stays under US$150.
 3. Keep the testnet4 passphrase in SSM SecureString with the free `aws/ssm` key? Default: yes;
    mainnet keeps 1p's key.
@@ -482,7 +505,7 @@ management relay and 1p's operator path (this phase uses plan 1x's SSH exception
 | 9 | A tester can deposit and withdraw, every run | `python3 -I check/pilot_custody_smoke.py https://pilot.fbatchex.com` twice | E.1-E.10 `PASS`, exit 0 |
 | 10 | No secret leaked | `python3 -I check/pilot_secret_paths.py --host cert-custody` and `--host exchange` | every line `PASS` |
 | 11 | Testnet artifacts are listed | `python3 -I check/cert_artifacts_absent.py --self-test deploy/pilot-cert/evidence/cert-artifacts.json` | `PASS`, every listed value refused |
-| 12 | Spend is as stated | `aws budgets describe-budgets` a month after W1 | the rise within US$26.69 |
+| 12 | Spend is as stated | `aws budgets describe-budgets` a month after W1 | the rise within US$27.09 |
 
 ## 12. Review round 1 (Codex, 14 findings, all taken)
 
@@ -502,3 +525,15 @@ management relay and 1p's operator path (this phase uses plan 1x's SSH exception
 | 12 size and cost | estimates labelled; gates S-1 and S-3; no spending write before the owner's yes (sections 3, 7, 8, 10) |
 | 13 M.1 | narrowed to "never targeted", checked by id in every plan and SSM target, plus read-only AWS evidence (section 4) |
 | 14 spike claims | facts 12 and 14 say what they do not prove; gate S-1 (sections 1, 8) |
+
+## 13. Review round 2 (Codex: 9 of 14 fixed, 5 not fixed, 2 new; all taken as ruled)
+
+| Finding | What changed |
+|---|---|
+| 3 artifacts searched as strings | the gate hashes the SPKI of every configured PEM file, reads the wallet's public descriptors and the launch hash, and compares with the inventory (section 5; C.8) |
+| 4 `backupwallet` wrote plaintext | no `backupwallet` file; private descriptors piped from the RPC into `age`; the scan covers the backup path and `/tmp`; spikes 11 and 11b (section 5 stages 4-5; fact 21; S5.5) |
+| 7 no ongoing signing readiness | part taken: an unlock probe every 15 minutes with its alarm; a failed real signature pages (E.4). Part rebutted, as a stated limit: no standing signing probe, since without a funded coin it cannot run and so would fail and page falsely (section 5; S5.10) |
+| 9 a digest cannot restore | prior content in the journal for non-secret files, a root-only backup path for secret ones, units' prior state; every R step acts only on what this rollout made or changed (section 7; R4, R10; S5.11) |
+| 11 a crash inside `createwallet` | an intent line first; adoption only when encrypted, `txcount` 0 and `birthtime` not before the intent; spike 11 (section 5; S5.6) |
+| New 1 wallet fields before the wallet | the certificate inventory at W6, the wallet fields after W7 (sections 5, 7) |
+| New 2 no `MemAvailable` sampling | sampled from `/proc/meminfo` every 5 s; a gap over 15 s fails (section 8, S-1) |
