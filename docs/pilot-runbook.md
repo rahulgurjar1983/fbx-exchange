@@ -607,30 +607,62 @@ writes fail `AccessDenied`. Row 1 showed the operator alone sets and releases ho
 ## The pilot host stack (spec 1x)
 
 Run these in order, after the owner's go, from a clean checkout of the commit to deploy, with
-`AWS_PROFILE=fbx-pilot`. Each gate must pass before the next step. Rollback is spec 1x section 7.
+`AWS_PROFILE=fbx-pilot`. Each gate must pass before the next step. Pick one rollout id, such as
+`pilot-1x-1`, and use it for every step: `deploy/aws/pilot-rollout.sh` records each step's begin
+and end in `~/.config/fbx/pilot-rollout-<id>.jsonl`, and its `rollback` reads only that record
+(spec 1x section 7).
 
-1. **Offline.** `check/pilot_deploy.sh`. Gate: every line `PASS`, exit 0.
-2. **Owner inputs.** `~/.config/fbx/pilot.tfvars` gains `phase = "certification"` and
-   `tester_addresses = [...]`; `~/.config/fbx/pilot-invites` lists the testers, one a line.
-3. **W1.** `deploy/aws/push-images.sh <commit> pilot`. Gate: `aws ecr describe-images
-   --repository-name fbx-<service> --image-ids imageTag=<commit>` gives a digest for each of the four.
-4. **W2.** `deploy/aws/pilot-tf.sh plan`, read it, then `deploy/aws/pilot-tf.sh apply`. Gate:
-   `deploy/aws/pilot-tf.sh plan -detailed-exitcode` exits 0.
-5. **W3.** In 361248982964, add one NS record `pilot.fbatchex.com.` with the values of
-   `deploy/aws/pilot-tf.sh output -json pilot_name_servers`. Gate: `dig +short NS
-   pilot.fbatchex.com @1.1.1.1` names those servers.
-6. **W4.** Gate: `aws sesv2 get-email-identity --email-identity pilot.fbatchex.com` shows
-   `VerifiedForSendingStatus` true, DKIM `SUCCESS` and MAIL FROM `SUCCESS`;
-   `aws ses describe-active-receipt-rule-set` names `store-pilot-mail`.
-7. **W5.** The testers click the SES mail. Gate: `aws sesv2 get-email-identity` for each is verified.
-8. **W6.** The SMTP key, spec 1x section 5 steps 1-2. Gate: `~/.config/fbx/pilot-ses-smtp.yml`
-   exists, mode 0600.
-9. **W7.** `deploy/aws/pilot-iam-check.sh`. Gate: eight `PASS` lines (4.7 three `explicitDeny`,
-   4.8 four `allowed` and one `implicitDeny`), exit 0.
-10. **W8 and W9.** `dig +short pilot.fbatchex.com` equals `deploy/aws/pilot-tf.sh output -raw
-    exchange_public_ip`; then `FBX_PILOT_DOMAIN=pilot.fbatchex.com FBX_PILOT_PHASE=certification
-    deploy/aws/pilot-play.sh <commit>` twice. Gate: the second run is `changed=0`;
-    `curl -sS -o /dev/null -w '%{http_code} %{ssl_verify_result}' https://pilot.fbatchex.com/`
-    gives `200 0`; `ssh admin@<ip> cat /opt/fbx/phase` gives `certification`.
+**Owner inputs, before step 1.**
+
+- `~/.config/fbx/pilot.tfvars` gains `phase = "certification"` and `tester_addresses = [...]`,
+  beside `alert_email` and `budget_usd`.
+- `~/.config/fbx/pilot-invites` lists the testers, one address a line, and nothing else.
+- The budget ruling of spec 1x section 13 question 7.
+- `AWS_PROFILE=default` works for the management account 361248982964; W3 and R3 write the one NS
+  record there.
+
+**Steps.**
+
+1. **Offline.** `check/pilot_deploy.sh` and `python3 -I check/pilot_identity_local.py`. Gate: every
+   line `PASS`, both exit 0.
+2. **Read the plan.** `deploy/aws/pilot-tf.sh plan`. Gate: it adds the spec 1x resources, changes
+   the exchange's instance profile, and destroys nothing.
+3. **W1.** `deploy/aws/pilot-rollout.sh <id> W1 <commit>`. Gate: `PASS W1: four digests`.
+4. **W2.** `deploy/aws/pilot-rollout.sh <id> W2` applies the saved plan. Gate: `PASS W2: the plan
+   is empty after the apply`.
+5. **W3.** `deploy/aws/pilot-rollout.sh <id> W3`. Gate: `PASS W3: the parent zone delegates
+   pilot.fbatchex.com`. Until the TTL passes it fails on `dig`; run it again.
+6. **W4.** `deploy/aws/pilot-rollout.sh <id> W4`. Gate: `PASS W4`. DKIM can take hours; run it
+   again until it passes.
+7. **W5.** The testers click the SES verification mail. Then `deploy/aws/pilot-rollout.sh <id> W5`.
+   Gate: `PASS W5: <n> tester addresses are verified`.
+8. **W6.** `deploy/aws/pilot-rollout.sh <id> W6`. Gate: `PASS W6: the SMTP file is there, mode 0600`.
+9. **W7.** `deploy/aws/pilot-rollout.sh <id> W7`. Gate: eight `PASS` lines (4.7 three
+   `explicitDeny`, 4.8 four `allowed` and one `implicitDeny`), then `PASS W7`.
+10. **W8 and W9.** Start spike 3's memory log on the host, then
+    `deploy/aws/pilot-rollout.sh <id> W8 <commit>`. Gate: `PASS W8: https://pilot.fbatchex.com/
+    answers 200 with a verified certificate`. Then `FBX_PILOT_DOMAIN=pilot.fbatchex.com
+    FBX_PILOT_PHASE=certification deploy/aws/pilot-play.sh <commit>` again. Gate: `changed=0`.
+11. **Expiry run, before testers.** `deploy/aws/pilot-play.sh <commit> session_lifespan=2m`, then
+    `python3 -I check/pilot_smoke.py https://pilot.fbatchex.com --lifespan 2m`. Gate: twelve `PASS`
+    lines, exit 0. Its first mail settles spikes 1 and 4: save the stored object's headers.
+12. **Breaks, one at a time** (spec 1x slice 5 table). Each break, its expected red line, its
+    restore, then a full green run. The play breaks are
+    `pilot-play.sh <commit> invites_enforced=false`, `totp_enabled=false`,
+    `seal_interval_ms=600000` and `session_lifespan=24h` (with `--lifespan 2m`); 5.12's is
+    `pilot_smoke.py ... --skip-cleanup`; 5.13's is `pilot_smoke.py ... --phase production`.
+13. **Back to 24 hours.** `deploy/aws/pilot-play.sh <commit>`, then
+    `python3 -I check/pilot_smoke.py https://pilot.fbatchex.com` twice. Gate: each run twelve `PASS`
+    lines, exit 0.
+14. **Leaks and records.** `python3 -I check/pilot_secret_paths.py`. Gate: every line `PASS`.
+    `aws s3api list-object-versions --bucket fbx-pilot-records-primary-688090942172-us-east-1-an
+    --query 'length(Versions[] || `[]`)'`. Gate: `0`.
+15. **Testers.** Only now tell the testers the origin.
+
+To roll back after any failed step: `deploy/aws/pilot-rollout.sh <id> rollback`. It stops on R1 if
+the host held state before this rollout, with exit 3 on R4 while a version is still locked, and on
+R5 while state holds a spec 1x resource; fix that and run it again.
 
 To wipe the host's state (spec 1x section 6, R1): `ssh admin@<ip> sudo /opt/fbx/deploy/pilot-wipe.sh`.
+Identity resets for testers (spec 1x section 6):
+`ssh admin@<ip> sudo /opt/fbx/deploy/pilot-reset-identity.sh totp|password|revoke|abandon <address>`.

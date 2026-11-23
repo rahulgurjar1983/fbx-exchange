@@ -504,6 +504,7 @@ each test binary and how many tests passed.
 | The pilot node's plan, in the pilot account | `AWS_PROFILE=fbx-pilot deploy/pilot/tf.sh plan`, then `AWS_PROFILE=fbx-pilot deploy/pilot/tf.sh show -json \| python3 -I check/pilot_node_plan.py` | `PASS`, with the resource count |
 | The try host | `python3 -I check/try_host_selftest.py`, `deploy/aws/tf.sh plan -detailed-exitcode`, `deploy/aws/play.sh <commit>` twice, then `python3 -I check/try_host.py cert.fbatchex.com <commit>` | `PASS`; plan exit 0; the second play `changed=0`; every line `PASS` |
 | The pilot's AWS records deployment and host stack, offline, with a real Kratos, Caddy and a Debian 13 test host | `check/pilot_deploy.sh`; the AWS proofs are in `docs/pilot-runbook.md` | every line `PASS` |
+| The pilot's identity resets and smoke cleanup, on a disposable local stack | `python3 -I check/pilot_identity_local.py` | every line `PASS`, L.1 to L.5 |
 
 Internal listener client keys are configured with `FBX_CUSTODY_LEAF_KEYS`,
 `FBX_OPERATOR_LEAF_KEYS`, and `FBX_VERIFIER_LEAF_KEYS`. Each setting is a
