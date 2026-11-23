@@ -19,6 +19,9 @@ use crate::ledgers::{
 };
 use crate::writer::{Markets, RULE_VERSION, Request};
 
+#[cfg(test)]
+mod tests;
+
 /// The final answer to a request that waited for an outcome (spec 1 rule 4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Final {
