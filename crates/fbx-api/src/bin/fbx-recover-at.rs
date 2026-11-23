@@ -406,7 +406,7 @@ fn one_writable_server(admin: &Identity, journal: &Identity) -> Result<(), Strin
 /// Refuses unless both URLs name one database of one running, writable server: the mainnet
 /// check, the lease and the change must all be on it. Answers the admin session's identity.
 async fn one_database(s: &Settings, admin: &Client) -> Result<Identity, Failure> {
-    let journal = session("FBX_JOURNAL_URL", &s.journal_url, s.bound)
+    let mut journal = session("FBX_JOURNAL_URL", &s.journal_url, s.bound)
         .await
         .map_err(refused)?;
     let theirs = identity(&journal)
@@ -416,7 +416,44 @@ async fn one_database(s: &Settings, admin: &Client) -> Result<Identity, Failure>
         .await
         .map_err(|e| refused(format!("FBX_ADMIN_URL: {e}")))?;
     one_writable_server(&ours, &theirs).map_err(refused)?;
+    if is_mainnet(&mut journal)
+        .await
+        .map_err(|e| refused(format!("FBX_JOURNAL_URL: {e}")))?
+    {
+        return Err(refused(
+            "the journal is a mainnet journal: this test fixture refuses every mainnet journal",
+        ));
+    }
     Ok(ours)
+}
+
+/// Accepts the lease-holding connection only when the launch record it reads is the proved
+/// one. `JournalDb` offers no raw query, so the launch record is what it can prove there.
+fn lease_connection_reaches_the_proof(
+    proof: &Identity,
+    launch: Option<(Vec<u8>, Vec<u8>)>,
+) -> Result<(), String> {
+    if let Some(reached) = launch
+        && proof.launch.as_ref() == Some(&reached)
+    {
+        return Ok(());
+    }
+    Err(
+        "the lease connection of FBX_JOURNAL_URL reached a database whose launch record is not \
+         the proved one: the lease was released and nothing else changed, but the lease epoch \
+         on that database advanced"
+            .to_owned(),
+    )
+}
+
+/// The launch record's generation and hash, as the lease-holding connection reads them.
+async fn lease_launch(db: &JournalDb) -> Result<Option<(Vec<u8>, Vec<u8>)>, Failure> {
+    Ok(record_at(db, 1).await?.map(|(record, hash)| {
+        (
+            record.position.generation().get().to_be_bytes().to_vec(),
+            hash.as_bytes().to_vec(),
+        )
+    }))
 }
 
 async fn s3_client(path_style: bool) -> aws_sdk_s3::Client {
@@ -468,6 +505,14 @@ async fn run() -> Result<Report, Failure> {
         }
         Err(e) => return Err(refused(format!("FBX_JOURNAL_URL: {e}"))),
     };
+    let reached = match lease_launch(&db).await {
+        Ok(launch) => lease_connection_reaches_the_proof(&proof, launch).map_err(refused),
+        Err(e) => Err(e),
+    };
+    if let Err(why) = reached {
+        let _ = db.release().await;
+        return Err(why);
+    }
     match Box::pin(under_lease(&s, &proof, &mut admin, &mut db, &store)).await {
         Ok(report) => {
             if s.stop == Stop::FailRelease {
