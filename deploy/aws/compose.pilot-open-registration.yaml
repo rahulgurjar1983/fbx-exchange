@@ -1,0 +1,21 @@
+services:
+  exchange:
+    environment: !override
+      FBX_BUCKET: ${FBX_RECORDS_BUCKET:?FBX_RECORDS_BUCKET must name the phase's records bucket}
+      AWS_REGION: ${FBX_PRIMARY_REGION:?FBX_PRIMARY_REGION must name the primary region}
+      FBX_ENVIRONMENT: ${FBX_ENVIRONMENT:?FBX_ENVIRONMENT must be the phase, certification or production}
+      FBX_BACKUP_POSITION: ${FBX_BACKUP_POSITION:?FBX_BACKUP_POSITION must be primary or verifier}
+      FBX_LISTEN: 127.0.0.1:8080
+      FBX_SEAL_INTERVAL_MS: ${FBX_SEAL_INTERVAL_MS:-500}
+      FBX_MASTER_KEY_FILE: /run/fbx-secrets/master_key
+      FBX_CHRONY_HOST: host.docker.internal
+      FBX_CHRONY_PORT: "323"
+      FBX_BACKUP_BUCKET: ${FBX_BACKUP_BUCKET:?FBX_BACKUP_BUCKET must name the backup bucket}
+      FBX_PRIMARY_REGION: ${FBX_PRIMARY_REGION:?FBX_PRIMARY_REGION must name the primary region}
+      FBX_BACKUP_REGION: ${FBX_BACKUP_REGION:?FBX_BACKUP_REGION must name the backup region}
+      FBX_PRIMARY_ACCOUNT_ID: ${FBX_PRIMARY_ACCOUNT_ID:?FBX_PRIMARY_ACCOUNT_ID must name the primary account}
+      FBX_BACKUP_ACCOUNT_ID: ${FBX_BACKUP_ACCOUNT_ID:?FBX_BACKUP_ACCOUNT_ID must name the backup account}
+      FBX_KRATOS_PUBLIC_URL: http://kratos-admin:4433/
+      FBX_KRATOS_ADMIN_URL: http://kratos-admin:4434/
+      FBX_CSRF_KEY_FILE: /run/fbx-secrets/csrf_key
+      FBX_PAGE_ORIGIN: ${FBX_PAGE_ORIGIN:?FBX_PAGE_ORIGIN must be the pilot's https origin}

@@ -5,6 +5,8 @@
   vars:
     deploy: "{{ playbook_dir }}/../.."
     aws: "{{ playbook_dir }}/.."
+    invites_file: "{{ lookup('env', 'HOME') }}/.config/fbx/pilot-invites"
+    smtp_file: "{{ lookup('env', 'HOME') }}/.config/fbx/pilot-ses-smtp.yml"
   tasks:
     - name: The host's common ground
       ansible.builtin.import_tasks: pilot-common.yml
@@ -21,41 +23,55 @@
         - { path: /opt/fbx/caddy/data, owner: "65532", mode: "0700" }
         - { path: /opt/fbx/caddy/config, owner: "65532", mode: "0700" }
 
-    - name: The script that makes the secrets
+    - name: The phase, its secrets and the invite list
+      ansible.builtin.import_tasks: pilot-phase.yml
+
+    - name: Kratos's directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0755"
+      loop:
+        - /opt/fbx/deploy/kratos
+        - /opt/fbx/deploy/kratos/templates/verification_code/valid
+
+    - name: Kratos's identity schema and mail templates
       ansible.builtin.copy:
-        src: "{{ deploy }}/make-secrets.sh"
-        dest: /opt/fbx/deploy/make-secrets.sh
+        src: "{{ deploy }}/kratos/{{ item }}"
+        dest: "/opt/fbx/deploy/kratos/{{ item }}"
+        mode: "0644"
+      loop:
+        - identity.schema.json
+        - templates/verification_code/valid/email.subject.gotmpl
+        - templates/verification_code/valid/email.body.plaintext.gotmpl
+        - templates/verification_code/valid/email.body.gotmpl
+      notify: Restart the stack
+
+    - name: Kratos's pilot configuration
+      ansible.builtin.template:
+        src: "{{ aws }}/kratos.pilot.yml.j2"
+        dest: /opt/fbx/deploy/kratos/kratos.yml
+        mode: "0644"
+      notify: Restart the stack
+
+    - name: The script that wipes the host's state
+      ansible.builtin.copy:
+        src: "{{ aws }}/pilot-wipe.sh"
+        dest: /opt/fbx/deploy/pilot-wipe.sh
         mode: "0755"
 
-    - name: The secrets, made on the host once
-      ansible.builtin.command:
-        cmd: /opt/fbx/deploy/make-secrets.sh /opt/fbx/state/secrets
-        creates: /opt/fbx/state/secrets/master_key
-      become_user: fbx
-      no_log: true
-
-    - name: The stack's settings
+    - name: The smoke and reset scripts
       ansible.builtin.copy:
-        dest: /opt/fbx/host.env
-        content: |
-          FBX_SECRETS=/opt/fbx/state/secrets
-          FBX_ENVIRONMENT=production
-          FBX_UID={{ fbx_user.uid }}
-          FBX_GID={{ fbx_user.group }}
-          FBX_SEAL_INTERVAL_MS=500
-          FBX_RETENTION_DAYS=2557
-          FBX_EXCHANGE_IMAGE={{ images['fbx-exchange'] }}
-          FBX_MINIO_IMAGE={{ images['fbx-minio'] }}
-          FBX_CHRONY_IMAGE={{ images['fbx-chrony'] }}
-          FBX_FRONT_IMAGE={{ images['fbx-front'] }}
-          FBX_PRIMARY_BUCKET={{ primary_bucket }}
-          FBX_BACKUP_BUCKET={{ backup_bucket }}
-          FBX_PRIMARY_REGION={{ primary_region }}
-          FBX_BACKUP_REGION={{ backup_region }}
-          FBX_PRIMARY_ACCOUNT_ID={{ aws_account_id }}
-          FBX_BACKUP_ACCOUNT_ID={{ aws_account_id }}
-        mode: "0640"
-      notify: Restart the stack
+        src: "{{ item.src }}"
+        dest: "/opt/fbx/deploy/{{ item.dest }}"
+        mode: "{{ item.mode }}"
+      loop:
+        - { src: "{{ aws }}/pilot-kratos-admin.sh", dest: pilot-kratos-admin.sh, mode: "0644" }
+        - { src: "{{ aws }}/pilot-smoke-invite.sh", dest: pilot-smoke-invite.sh, mode: "0755" }
+        - { src: "{{ aws }}/pilot-smoke-cleanup.sh", dest: pilot-smoke-cleanup.sh, mode: "0755" }
+        - { src: "{{ aws }}/pilot-reset-identity.sh", dest: pilot-reset-identity.sh, mode: "0755" }
+        - { src: "{{ aws }}/pilot-invites-replace.sh", dest: pilot-invites-replace.sh, mode: "0755" }
+        - { src: "{{ deploy }}/../check/fbx_request.py", dest: fbx_request.py, mode: "0644" }
 
     - name: The stack's files
       ansible.builtin.copy:
@@ -64,8 +80,11 @@
         mode: "{{ item.mode | default('0644') }}"
       loop:
         - { src: "{{ deploy }}/compose.yaml", dest: compose.yaml }
+        - { src: "{{ deploy }}/compose.identity.yaml", dest: compose.identity.yaml }
+        - { src: "{{ deploy }}/compose.invites.yaml", dest: compose.invites.yaml }
         - { src: "{{ aws }}/compose.cert.yaml", dest: compose.cert.yaml }
         - { src: "{{ aws }}/compose.pilot.yaml", dest: compose.pilot.yaml }
+        - { src: "{{ aws }}/compose.pilot-identity.yaml", dest: compose.pilot-identity.yaml }
       notify: Restart the stack
 
     - name: The pilot's site file

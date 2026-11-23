@@ -248,6 +248,12 @@
 
   function showSignUp() {
     screen("Sign up",
+      el("aside", { role: "note", "aria-label": "Before you sign up" },
+        el("p", { text: "Your sign-in details are kept apart from the trading records and cannot be rebuilt from them." }),
+        el("p", { text: "If you lose your password, the operator resets it and you keep your account." }),
+        el("p", { text: "If you lose your authenticator after your account opens, you can only get a new account." }),
+        el("p", { text: "If you ask for a fresh account instead, the old account and its faucet balance are lost." }),
+        el("p", { text: "A session lasts 24 hours; then you sign in again." })),
       form(signUp, field("Email", "email", "email", { autocomplete: "username", required: "" }),
         field("Password", "password", "password", { autocomplete: "new-password", required: "" }),
         alertBox(), el("button", { type: "submit", text: "Sign up" })),

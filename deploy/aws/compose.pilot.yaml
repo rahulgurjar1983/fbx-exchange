@@ -7,12 +7,12 @@ services:
     depends_on: !override
       databases: { condition: service_completed_successfully }
     environment: !override
-      FBX_BUCKET: ${FBX_PRIMARY_BUCKET:?FBX_PRIMARY_BUCKET must name the primary bucket}
+      FBX_BUCKET: ${FBX_RECORDS_BUCKET:?FBX_RECORDS_BUCKET must name the phase's records bucket}
       AWS_REGION: ${FBX_PRIMARY_REGION:?FBX_PRIMARY_REGION must name the primary region}
       FBX_WRITER_ROLE: fbx_writer
       FBX_WRITER_PASSWORD_FILE: /run/fbx-secrets/writer_password
       FBX_RETENTION_DAYS: ${FBX_RETENTION_DAYS:?FBX_RETENTION_DAYS must be the records retention in days}
-      FBX_ENVIRONMENT: production
+      FBX_ENVIRONMENT: ${FBX_ENVIRONMENT:?FBX_ENVIRONMENT must be the phase, certification or production}
     env_file: !override
       - ${FBX_SECRETS:-./secrets}/pilot-install.env
   exchange:
@@ -20,9 +20,10 @@ services:
       net: { condition: service_started }
       install: { condition: service_completed_successfully }
     environment: !override
-      FBX_BUCKET: ${FBX_PRIMARY_BUCKET:?FBX_PRIMARY_BUCKET must name the primary bucket}
+      FBX_BUCKET: ${FBX_RECORDS_BUCKET:?FBX_RECORDS_BUCKET must name the phase's records bucket}
       AWS_REGION: ${FBX_PRIMARY_REGION:?FBX_PRIMARY_REGION must name the primary region}
-      FBX_ENVIRONMENT: production
+      FBX_ENVIRONMENT: ${FBX_ENVIRONMENT:?FBX_ENVIRONMENT must be the phase, certification or production}
+      FBX_BACKUP_POSITION: ${FBX_BACKUP_POSITION:?FBX_BACKUP_POSITION must be primary or verifier}
       FBX_LISTEN: 127.0.0.1:8080
       FBX_SEAL_INTERVAL_MS: ${FBX_SEAL_INTERVAL_MS:-500}
       FBX_MASTER_KEY_FILE: /run/fbx-secrets/master_key

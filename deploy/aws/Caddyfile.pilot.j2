@@ -9,5 +9,22 @@ http://{{ pilot_domain }} {
 }
 
 https://{{ pilot_domain }} {
-	reverse_proxy 127.0.0.1:8080
+	header Strict-Transport-Security "max-age=31536000"
+	@admin path /admin /admin/* /auth/admin /auth/admin/*
+	handle @admin {
+		respond 404
+	}
+	@api path /v1/* /auth /auth/*
+	handle @api {
+		reverse_proxy 127.0.0.1:8080
+	}
+	handle {
+		header {
+			Content-Security-Policy "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'"
+			X-Content-Type-Options nosniff
+			Referrer-Policy no-referrer
+		}
+		root * /srv/site
+		file_server
+	}
 }

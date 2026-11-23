@@ -6,6 +6,11 @@ mock_provider "aws" {
       account_id = "688090942172"
     }
   }
+  mock_resource "aws_ses_domain_dkim" {
+    defaults = {
+      dkim_tokens = ["dkimonetoken", "dkimtwotoken", "dkimthreetoken"]
+    }
+  }
 }
 
 mock_provider "aws" {
@@ -13,11 +18,13 @@ mock_provider "aws" {
 }
 
 variables {
-  operator_cidr  = "203.0.113.7/32"
-  ssh_public_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEexampleexampleexampleexampleexampleexample test"
-  exchange_ami   = "ami-0123456789abcdef0"
-  alert_email    = "alerts@example.invalid"
-  budget_usd     = "60"
+  operator_cidr    = "203.0.113.7/32"
+  ssh_public_key   = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEexampleexampleexampleexampleexampleexample test"
+  exchange_ami     = "ami-0123456789abcdef0"
+  alert_email      = "alerts@example.invalid"
+  budget_usd       = "60"
+  phase            = "production"
+  tester_addresses = ["tester-a@example.test"]
 }
 
 run "buckets_are_private" {

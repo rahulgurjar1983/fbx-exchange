@@ -1,0 +1,200 @@
+- name: The phase is certification or production
+  ansible.builtin.assert:
+    that: phase is defined and phase in ['certification', 'production']
+    fail_msg: "phase must be certification or production; it has no default"
+    quiet: true
+
+- name: The invite list on the build machine
+  ansible.builtin.stat:
+    path: "{{ invites_file }}"
+  delegate_to: localhost
+  become: false
+  register: invites_source
+
+- name: The invite list is there
+  ansible.builtin.assert:
+    that: invites_source.stat.exists and invites_source.stat.isreg
+    fail_msg: "the invite list {{ invites_file }} is missing; it lists only the testers, one address a line"
+    quiet: true
+
+- name: The SMTP file on the build machine
+  ansible.builtin.stat:
+    path: "{{ smtp_file }}"
+  delegate_to: localhost
+  become: false
+  register: smtp_source
+
+- name: The SMTP file is there and owner-only
+  ansible.builtin.assert:
+    that:
+      - smtp_source.stat.exists and smtp_source.stat.isreg
+      - not (smtp_source.stat.rgrp or smtp_source.stat.wgrp or smtp_source.stat.xgrp or smtp_source.stat.roth or smtp_source.stat.woth or smtp_source.stat.xoth)
+    fail_msg: "the SMTP file {{ smtp_file }} is missing or readable by group or others; make it with deploy/aws/ses-smtp-key.sh, mode 0600"
+    quiet: true
+
+- name: The host's phase marker
+  ansible.builtin.slurp:
+    src: /opt/fbx/phase
+  register: phase_marker
+  failed_when: false
+
+- name: The host's phase is this play's phase
+  ansible.builtin.assert:
+    that: phase_marker.content is not defined or (phase_marker.content | b64decode | trim) == phase
+    fail_msg: "this is a {{ (phase_marker.content | default('') | b64decode | trim) }} host; a {{ phase }} play refuses it"
+    quiet: true
+
+- name: What an unmarked host holds in /opt/fbx/state
+  ansible.builtin.find:
+    paths: /opt/fbx/state
+    file_type: any
+    hidden: true
+  register: held_state
+  when: phase_marker.content is not defined
+
+- name: Whether an unmarked host holds the fbx_postgres volume
+  ansible.builtin.command:
+    argv: [docker, volume, ls, -q, --filter, "name=^fbx_postgres$"]
+  register: held_volume
+  changed_when: false
+  failed_when: false
+  when: phase_marker.content is not defined
+
+- name: Docker answers for an unmarked host
+  ansible.builtin.assert:
+    that: held_volume.rc is defined and held_volume.rc == 0
+    fail_msg: "Docker did not answer whether the fbx_postgres volume exists ({{ held_volume.stderr | default(held_volume.msg | default('')) }}); the play refuses an unmarked host it cannot read"
+    quiet: true
+  when: phase_marker.content is not defined
+
+- name: An unmarked host holds no state
+  ansible.builtin.assert:
+    that: held_state.matched == 0 and (held_volume.stdout | trim) == ''
+    fail_msg: "this host has no phase marker but holds state ({{ held_state.matched }} entries in /opt/fbx/state, fbx_postgres {{ 'there' if (held_volume.stdout | trim) else 'absent' }}); a {{ phase }} play refuses it: wipe it with pilot-wipe.sh, or the owner decides"
+    quiet: true
+  when: phase_marker.content is not defined
+
+- name: The phase marker, written on the first run
+  ansible.builtin.copy:
+    dest: /opt/fbx/phase
+    content: "{{ phase }}\n"
+    owner: root
+    group: root
+    mode: "0644"
+    force: false
+
+- name: The script that makes the secrets
+  ansible.builtin.copy:
+    src: "{{ deploy }}/make-secrets.sh"
+    dest: /opt/fbx/deploy/make-secrets.sh
+    mode: "0755"
+
+- name: The secrets, made on the host once
+  ansible.builtin.command:
+    cmd: /opt/fbx/deploy/make-secrets.sh /opt/fbx/state/secrets
+    creates: /opt/fbx/state/secrets/master_key
+  become_user: fbx
+  no_log: true
+
+- name: Kratos's SMTP file
+  ansible.builtin.copy:
+    src: "{{ smtp_file }}"
+    dest: /opt/fbx/state/secrets/kratos.smtp.yml
+    owner: "10000"
+    group: "10000"
+    mode: "0400"
+  no_log: true
+  notify: Restart the stack
+
+- name: The invite directory
+  ansible.builtin.file:
+    path: /opt/fbx/invites
+    state: directory
+    owner: root
+    group: fbx
+    mode: "0750"
+
+- name: The script that replaces the invite list in one rename
+  ansible.builtin.copy:
+    src: "{{ aws }}/pilot-invites-replace.sh"
+    dest: /opt/fbx/deploy/pilot-invites-replace.sh
+    mode: "0755"
+
+- name: The next invite list
+  ansible.builtin.copy:
+    src: "{{ invites_file }}"
+    dest: /opt/fbx/invites/invites.new
+    owner: root
+    group: fbx
+    mode: "0640"
+
+- name: The invite list, replaced in one rename
+  ansible.builtin.command:
+    cmd: /opt/fbx/deploy/pilot-invites-replace.sh /opt/fbx/invites
+  register: invites_replaced
+  changed_when: "'replaced' in invites_replaced.stdout"
+
+- name: The stack's settings
+  ansible.builtin.copy:
+    dest: /opt/fbx/host.env
+    content: |
+      FBX_SECRETS=/opt/fbx/state/secrets
+      FBX_INVITES_DIR=/opt/fbx/invites
+      FBX_ENVIRONMENT={{ phases[phase].environment }}
+      FBX_RETENTION_DAYS={{ phases[phase].retention_days }}
+      FBX_BACKUP_POSITION={{ phases[phase].backup_position }}
+      FBX_RECORDS_BUCKET={{ phases[phase].records_bucket }}
+      FBX_PAGE_ORIGIN=https://{{ pilot_domain }}
+      FBX_UID={{ fbx_user.uid }}
+      FBX_GID={{ fbx_user.group }}
+      FBX_SEAL_INTERVAL_MS={{ seal_interval_ms | default(500) }}
+      FBX_EXCHANGE_IMAGE={{ images['fbx-exchange'] }}
+      FBX_MINIO_IMAGE={{ images['fbx-minio'] }}
+      FBX_CHRONY_IMAGE={{ images['fbx-chrony'] }}
+      FBX_FRONT_IMAGE={{ images['fbx-front'] }}
+      FBX_PRIMARY_BUCKET={{ primary_bucket }}
+      FBX_BACKUP_BUCKET={{ backup_bucket }}
+      FBX_PRIMARY_REGION={{ primary_region }}
+      FBX_BACKUP_REGION={{ backup_region }}
+      FBX_PRIMARY_ACCOUNT_ID={{ aws_account_id }}
+      FBX_BACKUP_ACCOUNT_ID={{ aws_account_id }}
+    mode: "0640"
+  vars:
+    phases:
+      certification: { environment: certification, retention_days: 1, backup_position: primary, records_bucket: "{{ test_bucket }}" }
+      production: { environment: production, retention_days: 2557, backup_position: verifier, records_bucket: "{{ primary_bucket }}" }
+  notify: Restart the stack
+
+- name: The open-registration overlay for break 5.1
+  ansible.builtin.copy:
+    src: "{{ aws }}/compose.pilot-open-registration.yaml"
+    dest: /opt/fbx/deploy/compose.pilot-open-registration.yaml
+    mode: "0644"
+
+- name: The unit's drop-in directory
+  ansible.builtin.file:
+    path: /etc/systemd/system/fbx-pilot.service.d
+    state: directory
+    mode: "0755"
+
+- name: Registration open to strangers, only with invites_enforced=false (break 5.1)
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/fbx-pilot.service.d/open-registration.conf
+    content: |
+      [Service]
+      ExecStart=
+      ExecStart=/usr/bin/docker compose -p fbx {{ open_files }} up -d --no-build --remove-orphans
+      ExecStop=
+      ExecStop=/usr/bin/docker compose -p fbx {{ open_files }} down
+    mode: "0644"
+  vars:
+    open_files: "-f compose.yaml -f compose.identity.yaml -f compose.cert.yaml -f compose.pilot.yaml -f compose.pilot-identity.yaml -f compose.pilot-open-registration.yaml"
+  when: not (invites_enforced | default(true) | bool)
+  notify: Restart the stack
+
+- name: Registration by invite only
+  ansible.builtin.file:
+    path: /etc/systemd/system/fbx-pilot.service.d/open-registration.conf
+    state: absent
+  when: invites_enforced | default(true) | bool
+  notify: Restart the stack

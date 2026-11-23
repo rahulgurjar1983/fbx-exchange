@@ -1,0 +1,262 @@
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).resolve().parent.parent
+DEPLOY = ROOT / "deploy"
+AWS = DEPLOY / "aws"
+ORDER = ["compose.yaml", "compose.identity.yaml", "compose.invites.yaml", "compose.cert.yaml", "compose.pilot.yaml",
+         "compose.pilot-identity.yaml"]
+DOMAIN = "pilot.example.test"
+SMTP_FILE = "/run/fbx-secrets/kratos.smtp.yml"
+IDENTITY_SETTINGS = ["FBX_KRATOS_PUBLIC_URL", "FBX_KRATOS_ADMIN_URL", "FBX_CSRF_KEY_FILE", "FBX_PAGE_ORIGIN",
+                     "FBX_REGISTRATION_INVITES"]
+PHASES = {
+    "certification": {"FBX_ENVIRONMENT": "certification", "FBX_RETENTION_DAYS": "1", "FBX_BACKUP_POSITION": "primary",
+                      "FBX_RECORDS_BUCKET": "fbx-pilot-test-records-688090942172-us-east-1-an"},
+    "production": {"FBX_ENVIRONMENT": "production", "FBX_RETENTION_DAYS": "2557", "FBX_BACKUP_POSITION": "verifier",
+                   "FBX_RECORDS_BUCKET": "fbx-pilot-records-primary-688090942172-us-east-1-an"},
+}
+DIGEST = "sha256:" + "0" * 64
+results = []
+
+
+def fail(message):
+    sys.exit(f"FAIL: {message}")
+
+
+def check(number, name, problems):
+    results.append((number, name, problems))
+
+
+def shipped():
+    play = yaml.safe_load((AWS / "ansible" / "pilot.yml").read_text())
+    tasks = [t for t in play[0]["tasks"] if t.get("name") == "The stack's files"]
+    if len(tasks) != 1:
+        fail("pilot.yml has no single task named \"The stack's files\"")
+    files = {}
+    for item in tasks[0]["loop"]:
+        src = item["src"].replace("{{ deploy }}", str(DEPLOY)).replace("{{ aws }}", str(AWS))
+        files[item["dest"]] = Path(src)
+    return files
+
+
+def unit_files():
+    lines = {}
+    for line in (AWS / "fbx-pilot.service").read_text().splitlines():
+        key, _, value = line.partition("=")
+        if key in ("ExecStart", "ExecStop"):
+            words = value.split()
+            lines[key] = [words[i + 1] for i, w in enumerate(words) if w == "-f"]
+    return lines
+
+
+def host_env(secrets, invites, phase):
+    return {
+        "PATH": "/usr/bin:/bin:/usr/local/bin",
+        "FBX_SECRETS": str(secrets),
+        "FBX_INVITES_DIR": str(invites),
+        "FBX_UID": "999",
+        "FBX_GID": "999",
+        "FBX_SEAL_INTERVAL_MS": "500",
+        "FBX_PAGE_ORIGIN": f"https://{DOMAIN}",
+        "FBX_EXCHANGE_IMAGE": f"registry.example.test/fbx-exchange@{DIGEST}",
+        "FBX_MINIO_IMAGE": f"registry.example.test/fbx-minio@{DIGEST}",
+        "FBX_CHRONY_IMAGE": f"registry.example.test/fbx-chrony@{DIGEST}",
+        "FBX_FRONT_IMAGE": f"registry.example.test/fbx-front@{DIGEST}",
+        "FBX_PRIMARY_BUCKET": "fbx-pilot-records-primary-688090942172-us-east-1-an",
+        "FBX_BACKUP_BUCKET": "fbx-pilot-records-backup-688090942172-us-west-2-an",
+        "FBX_PRIMARY_REGION": "us-east-1",
+        "FBX_BACKUP_REGION": "us-west-2",
+        "FBX_PRIMARY_ACCOUNT_ID": "688090942172",
+        "FBX_BACKUP_ACCOUNT_ID": "688090942172",
+        "DOCKER_CONFIG": str(secrets.parent / "docker"),
+        **PHASES[phase],
+    }
+
+
+def model(deploy, env):
+    args = ["docker", "compose", "-p", "fbx"]
+    for name in ORDER:
+        args += ["-f", name]
+    r = subprocess.run([*args, "config", "--format", "json"], cwd=deploy, env=env, capture_output=True, text=True,
+                       timeout=120, check=False)
+    if r.returncode != 0:
+        return None, r.stderr.strip()[-600:]
+    return json.loads(r.stdout), None
+
+
+def networks(service):
+    return set((service.get("networks") or {}).keys())
+
+
+def published(service):
+    return [(p.get("host_ip", ""), str(p.get("published", "")), str(p.get("target"))) for p in service.get("ports") or []]
+
+
+def kratos_without_dev(m):
+    services = m["services"]
+    if "kratos" not in services:
+        return ["the stack has no kratos service"]
+    problems = []
+    command = services["kratos"].get("command") or []
+    if "--dev" in command:
+        problems.append(f"kratos runs with --dev: {command}")
+    configs = [command[i + 1] for i, w in enumerate(command[:-1]) if w == "--config"]
+    if configs != ["/etc/kratos/kratos.yml", SMTP_FILE]:
+        problems.append(f"kratos reads --config {configs}, not the pilot file then {SMTP_FILE}")
+    if "mailpit" in services:
+        problems.append("mailpit runs in the pilot stack")
+    if "mailpit" in (services["kratos"].get("depends_on") or {}):
+        problems.append("kratos waits for mailpit")
+    mounts = {v.get("target"): v for v in services["kratos"].get("volumes") or []}
+    smtp = mounts.get(SMTP_FILE)
+    if smtp is None or not smtp.get("read_only") or not str(smtp.get("source", "")).endswith("/kratos.smtp.yml"):
+        problems.append(f"kratos does not mount the secrets' kratos.smtp.yml read-only at {SMTP_FILE}")
+    for name, service in services.items():
+        if name != "kratos" and SMTP_FILE in {v.get("target") for v in service.get("volumes") or []}:
+            problems.append(f"{name} also mounts the SMTP file")
+    return problems
+
+
+def exchange_keeps_identity(m):
+    exchange = m["services"]["exchange"]
+    env = exchange.get("environment") or {}
+    problems = [f"exchange lacks {k}" for k in IDENTITY_SETTINGS if k not in env]
+    if env.get("FBX_PAGE_ORIGIN") not in (None, f"https://{DOMAIN}"):
+        problems.append(f"FBX_PAGE_ORIGIN is {env.get('FBX_PAGE_ORIGIN')}, not https://{DOMAIN}")
+    if "kratos" not in (exchange.get("depends_on") or {}):
+        problems.append("exchange does not wait for kratos")
+    targets = {v.get("target") for v in exchange.get("volumes") or []}
+    for target in ("/run/fbx-secrets/csrf_key", "/run/fbx-invites"):
+        if target not in targets:
+            problems.append(f"exchange does not mount {target}")
+    return problems
+
+
+def net_on_identity_admin(m):
+    services = m["services"]
+    problems = []
+    if networks(services["net"]) != {"default", "clock", "identity-admin"}:
+        problems.append(f"net joins {sorted(networks(services['net']))}, not clock, default and identity-admin")
+    if services["exchange"].get("network_mode") != "service:net":
+        problems.append("exchange does not share net's network namespace")
+    for name, service in services.items():
+        ports = published(service)
+        if name == "net":
+            if sorted(ports) != [("", "443", "8443"), ("", "80", "8000")]:
+                problems.append(f"net publishes {ports}, not 80 and 443 alone")
+        elif ports:
+            problems.append(f"{name} publishes {ports}")
+    return problems
+
+
+def kratos_alone_reaches_mail_out(m):
+    nets = m.get("networks") or {}
+    if "mail-out" not in nets:
+        return ["the stack has no mail-out network"]
+    problems = []
+    if nets["mail-out"].get("internal"):
+        problems.append("mail-out is internal, so Kratos cannot reach SES")
+    joined = sorted(n for n, s in m["services"].items() if "mail-out" in networks(s))
+    if joined != ["kratos"]:
+        problems.append(f"mail-out is joined by {joined}, not kratos alone")
+    if "kratos" in m["services"]:
+        for net in networks(m["services"]["kratos"]) - {"mail-out"}:
+            if not nets.get(net, {}).get("internal"):
+                problems.append(f"kratos also joins {net}, which is not internal")
+    return problems
+
+
+def phase_from_host_env(models):
+    problems = []
+    for phase, m in models.items():
+        want = PHASES[phase]
+        for service, keys in (("exchange", ["FBX_ENVIRONMENT", "FBX_BACKUP_POSITION"]),
+                              ("install", ["FBX_ENVIRONMENT", "FBX_RETENTION_DAYS"])):
+            env = m["services"][service].get("environment") or {}
+            for key in keys:
+                if env.get(key) != want[key]:
+                    problems.append(f"{phase}: {service} {key} is {env.get(key)}, not {want[key]} from host.env")
+            if env.get("FBX_BUCKET") != want["FBX_RECORDS_BUCKET"]:
+                problems.append(f"{phase}: {service} FBX_BUCKET is {env.get('FBX_BUCKET')}, not FBX_RECORDS_BUCKET's {want['FBX_RECORDS_BUCKET']}")
+    return problems
+
+
+def unit_merges_in_order():
+    problems = []
+    files = shipped()
+    for key, names in unit_files().items():
+        if names != ORDER:
+            problems.append(f"{key} merges {names}, not {ORDER}")
+    for key in ("ExecStart", "ExecStop"):
+        if key not in unit_files():
+            problems.append(f"the unit has no {key}")
+    for name in ORDER:
+        if name not in files:
+            problems.append(f"pilot.yml does not ship {name}")
+        elif not files[name].is_file():
+            problems.append(f"pilot.yml ships {name} from {files[name]}, which does not exist")
+    return problems
+
+
+def main():
+    for tool in ("docker", "openssl"):
+        if shutil.which(tool) is None:
+            fail(f"{tool} is required")
+    r = subprocess.run(["docker", "compose", "version"], capture_output=True, text=True, timeout=60, check=False)
+    if r.returncode != 0:
+        fail("docker compose is required")
+    check("1.5", "pilot_unit_merges_the_six_files_in_order", unit_merges_in_order())
+    files = shipped()
+    models = {}
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        deploy, secrets, invites = tmp / "deploy", tmp / "state" / "secrets", tmp / "invites"
+        deploy.mkdir()
+        invites.mkdir()
+        (tmp / "docker").mkdir()
+        made = subprocess.run([str(DEPLOY / "make-secrets.sh"), str(secrets)], capture_output=True, text=True,
+                              timeout=120, check=False)
+        if made.returncode != 0:
+            fail(f"make-secrets.sh exited {made.returncode}: {made.stderr[-400:]}")
+        for dest, src in files.items():
+            if src.is_file():
+                shutil.copy(src, deploy / dest)
+        missing = [n for n in ORDER if not (deploy / n).is_file()]
+        error = f"the play does not ship {missing}" if missing else None
+        for phase in PHASES:
+            if error is None:
+                models[phase], error = model(deploy, host_env(secrets, invites, phase))
+    if error is not None:
+        for number, name in (("1.1", "pilot_stack_runs_kratos_without_dev_or_mailpit"),
+                             ("1.2", "pilot_exchange_keeps_identity_and_invite_settings"),
+                             ("1.3", "pilot_net_joins_identity_admin_and_no_kratos_port_is_published"),
+                             ("1.4", "pilot_kratos_alone_reaches_mail_out"),
+                             ("1.6", "pilot_phase_settings_come_from_host_env")):
+            check(number, name, [f"the six files do not merge: {error}"])
+    else:
+        m = models["certification"]
+        check("1.1", "pilot_stack_runs_kratos_without_dev_or_mailpit", kratos_without_dev(m))
+        check("1.2", "pilot_exchange_keeps_identity_and_invite_settings", exchange_keeps_identity(m))
+        check("1.3", "pilot_net_joins_identity_admin_and_no_kratos_port_is_published", net_on_identity_admin(m))
+        check("1.4", "pilot_kratos_alone_reaches_mail_out", kratos_alone_reaches_mail_out(m))
+        check("1.6", "pilot_phase_settings_come_from_host_env", phase_from_host_env(models))
+    failed = 0
+    for number, name, problems in sorted(results):
+        if problems:
+            failed += 1
+            print(f"FAIL {number} {name}: {'; '.join(problems)}")
+        else:
+            print(f"PASS {number} {name}")
+    if failed:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
