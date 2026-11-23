@@ -73,6 +73,18 @@ active_rule_set() { aws ses describe-active-receipt-rule-set --region us-east-1 
 smtp_key() { sed -nE 's|^ *connection_uri: smtp://([A-Z0-9]{20}):.*|\1|p' "$1"; }
 journaled() { grep -qE "\"step\":\"W6\",\"event\":\"key\",.*\"key_sha256\":\"$(sha "$1")\"" "$record"; }
 smtp_keys() { aws iam list-access-keys --user-name "$smtp_user" --query "AccessKeyMetadata[${1:-}].AccessKeyId" --output text; }
+unclaimed_key() {
+  local keys="$1" attempt snapshot key
+  while read -r attempt; do
+    [ -n "$attempt" ] || continue
+    if grep -qE "\"step\":\"W6\",\"event\":\"key\",.*\"attempt\":$attempt," "$record"; then continue; fi
+    snapshot="$(sed -nE "s/.*\"step\":\"W6\",\"event\":\"intent\",.*\"attempt\":$attempt,\"snapshot\":\"([^\"]*)\".*/\1/p" "$record")"
+    for key in $keys; do
+      if ! grep -qwF -- "$(sha "$key")" <<<"$snapshot" && ! journaled "$key"; then return 0; fi
+    done
+  done <<<"$(sed -nE 's/.*"step":"W6","event":"intent",.*"attempt":([0-9]+),.*/\1/p' "$record")"
+  return 1
+}
 
 w1() {
   local commit="${1:?W1 needs the commit}" repo digest
@@ -144,27 +156,34 @@ w5() {
   pass "$count tester addresses are verified"
 }
 w6() {
-  local smtp="$config/pilot-ses-smtp.yml" held before after key rc=0
+  local smtp="$config/pilot-ses-smtp.yml" held keys key attempt snapshot="" out digest rc=0
+  keys="$(smtp_keys)"
+  if unclaimed_key "$keys"; then refuse "an earlier W6 of rollout $id began making a key and IAM now holds one that is neither from before it nor journaled; ownership unclear; the owner decides"; fi
   if [ -e "$smtp" ]; then
     held="$(smtp_key "$smtp")"
     if [ -z "$held" ] || ! journaled "$held"; then refuse "$smtp holds a key this rollout did not make; rotate it (plan section 5, step 4) or remove it, then rerun"; fi
-    after="$(smtp_keys "?Status=='Active'")"
-    if grep -qwF -- "$held" <<<"$after"; then
+    keys="$(smtp_keys "?Status=='Active'")"
+    if grep -qwF -- "$held" <<<"$keys"; then
       [ "$(stat -c %a "$smtp")" = 600 ] || refuse "$smtp is not mode 0600"
       pass "the SMTP file holds the key this rollout made, still active; no new key"
       return
     fi
+    keys="$(smtp_keys)"
   fi
-  before="$(smtp_keys)"
-  bash "$here/ses-smtp-key.sh" || rc=$?
-  after="$(smtp_keys)"
-  for key in $after; do
-    if ! grep -qwF -- "$key" <<<"$before"; then note W6 key ",\"key_sha256\":\"$(sha "$key")\""; fi
-  done
-  [ "$rc" = 0 ] || refuse "ses-smtp-key.sh exited $rc; any key it made is journaled for R2"
+  attempt="$(awk 'index($0, "\"step\":\"W6\",\"event\":\"intent\"") {n++} END {print n + 1}' "$record")"
+  for key in $keys; do snapshot="$snapshot $(sha "$key")"; done
+  note W6 intent ",\"attempt\":$attempt,\"snapshot\":\"${snapshot# }\""
+  out="$(mktemp)"
+  bash "$here/ses-smtp-key.sh" > "$out" || rc=$?
+  digest="$(sed -nE 's/^key_sha256 ([0-9a-f]{64})$/\1/p' "$out")"
+  sed '/^key_sha256 /d' "$out"
+  rm -f "$out"
+  if [ -n "$digest" ]; then note W6 key ",\"attempt\":$attempt,\"key_sha256\":\"$digest\""; fi
+  [ "$rc" = 0 ] || refuse "ses-smtp-key.sh exited $rc; a key it answered for is journaled for R2, and the next W6 or R2 compares IAM with the snapshot"
+  [ -n "$digest" ] || refuse "ses-smtp-key.sh printed no key_sha256 line"
   [ -f "$smtp" ] && [ "$(stat -c %a "$smtp")" = 600 ] || refuse "$smtp is not there with mode 0600"
   held="$(smtp_key "$smtp")"
-  if [ -z "$held" ] || ! journaled "$held"; then refuse "$smtp does not hold the key this run made"; fi
+  if [ -z "$held" ] || [ "$(sha "$held")" != "$digest" ]; then refuse "$smtp does not hold the key this run made"; fi
   pass "the SMTP file is there, mode 0600, with the key this rollout made"
 }
 w7() {
@@ -222,10 +241,14 @@ r1() {
 }
 r2() {
   local user key keys held smtp="$config/pilot-ses-smtp.yml"
-  if ! has W6 key; then pass "W6 made no key; nothing to revoke"; return; fi
+  if ! has W6 intent; then pass "W6 began no key; nothing to revoke"; return; fi
   user="$(probe "$no_user" aws iam get-user --user-name "$smtp_user")"
   if [ "$user" = present ]; then
     keys="$(smtp_keys)"
+    if unclaimed_key "$keys"; then
+      echo "R2: a key appeared after rollout $id began making one and is not journaled; ownership unclear; the owner decides" >&2
+      exit 1
+    fi
     for key in $keys; do
       if journaled "$key"; then
         aws iam update-access-key --user-name "$smtp_user" --access-key-id "$key" --status Inactive
@@ -248,13 +271,17 @@ r2() {
   pass "no SES SMTP key this rollout made and no local SMTP file holding one"
 }
 r3() {
-  local prior written now batch
+  local prior value seen mine=no now batch
   if ! has W3 written; then pass "W3 wrote no delegation; nothing to undo"; return; fi
   prior="$(field W3 prior prior_ns | base64 -d)"
-  written="$(field W3 written written_ns | base64 -d)"
   now="$(parent_ns)"
   if [ "$now" != "$prior" ]; then
-    if [ "$now" != "$written" ]; then
+    while read -r value; do
+      [ -n "$value" ] || continue
+      seen="$(base64 -d <<<"$value")"
+      if [ "$seen" = "$now" ]; then mine=yes; fi
+    done <<<"$(sed -nE 's/.*"step":"W3","event":"written",.*"written_ns":"([^"]*)".*/\1/p' "$record")"
+    if [ "$mine" != yes ]; then
       echo "R3: the NS record for $domain is not the one rollout $id wrote; not changed; the owner decides" >&2
       exit 1
     fi
@@ -275,11 +302,21 @@ r3() {
   fi
 }
 r4() {
-  local name bucket held prior active now locked=0 latest="" key version until listing
+  local name bucket held prior active now locked=0 latest="" key version until listing state="" read_state=no
   if ! has W2 before; then pass "W2 never reached its apply; it made no bucket"; return; fi
   for name in test_bucket mail_bucket; do
     if [ "$(field W2 before "${name}_existed")" != false ]; then
       echo "R4: $(field W2 before "$name") existed before rollout $id; its versions are not deleted; the owner decides" >&2
+      exit 1
+    fi
+  done
+  for name in test_bucket mail_bucket; do
+    bucket="$(field W2 before "$name")"
+    held="$(probe "$no_bucket" aws s3api head-bucket --bucket "$bucket")"
+    [ "$held" = present ] || continue
+    if [ "$read_state" = no ]; then state="$(tf state list)"; read_state=yes; fi
+    if ! grep -qxF -- "aws_s3_bucket.${name%_bucket}" <<<"$state"; then
+      echo "R4: $bucket is not in this stack's Terraform state; rollout $id did not make it; its versions are not deleted; the owner decides" >&2
       exit 1
     fi
   done

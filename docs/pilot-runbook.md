@@ -641,6 +641,8 @@ and end in `~/.config/fbx/pilot-rollout-<id>.jsonl`, and its `rollback` reads on
 8. **W6.** `deploy/aws/pilot-rollout.sh <id> W6`. Gate: `PASS W6: the SMTP file is there, mode 0600,
    with the key this rollout made`. A rerun reuses that key while it is active. It stops if
    `~/.config/fbx/pilot-ses-smtp.yml` holds a key another rollout made: rotate or remove it first.
+   It also stops, saying `ownership unclear`, if an earlier W6 died while making a key and IAM
+   now holds a key nobody journaled: find out whose it is before you delete it.
 9. **W7.** `deploy/aws/pilot-rollout.sh <id> W7`. Gate: eight `PASS` lines (4.7 three
    `explicitDeny`, 4.8 four `allowed` and one `implicitDeny`), then `PASS W7`.
 10. **W8 and W9.** Start spike 3's memory log on the host, then
@@ -665,7 +667,8 @@ and end in `~/.config/fbx/pilot-rollout-<id>.jsonl`, and its `rollback` reads on
 
 To roll back after any failed step: `deploy/aws/pilot-rollout.sh <id> rollback`. It undoes only
 what the record shows this rollout made. It stops on R1 if the host held state before this
-rollout, on R3 if the NS record is not the one W3 wrote, on R4 if a bucket was there before W2,
+rollout, on R2 if a key's owner is unclear, on R3 if the NS record is none W3 wrote, on R4 if a
+bucket was there before W2 or is not in this stack's Terraform state,
 with exit 3 on R4 while a version is still locked, and on R5 while state holds a spec 1x resource.
 Any AWS error other than "not found" stops the step too. Fix that and run it again.
 

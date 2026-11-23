@@ -18,6 +18,8 @@ cleanup() {
 trap cleanup EXIT
 printf '%s\n' "$dir" > "$config/pilot-ses-key.dir"
 aws iam create-access-key --user-name "$user" --output json > "$raw"
+digest="$(python3 -I -c 'import hashlib, json, sys; print(hashlib.sha256(json.load(open(sys.argv[1]))["AccessKey"]["AccessKeyId"].encode()).hexdigest())' "$raw")"
+echo "key_sha256 $digest"
 python3 -I "$here/ses-smtp-password.py" "$config/pilot-ses-smtp.yml" --sha256 "$config/pilot-ses-key.sha256" < "$raw" >/dev/null
 cleanup
 trap - EXIT
