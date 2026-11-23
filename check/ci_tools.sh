@@ -2,7 +2,7 @@
 set -euo pipefail
 shopt -s inherit_errexit
 
-for v in UV_VERSION UV_SHA256 PYTHON_VERSION NODE_VERSION NODE_SHA256 GO_VERSION GO_SHA256 MINIO_RELEASE MINIO_COMMIT TERRAFORM_VERSION TERRAFORM_SHA256 FBX_CI_TARGET; do
+for v in UV_VERSION UV_SHA256 PYTHON_VERSION NODE_VERSION NODE_SHA256 GO_VERSION GO_SHA256 MINIO_RELEASE MINIO_COMMIT MINIO_SHA256 TERRAFORM_VERSION TERRAFORM_SHA256 FBX_CI_TARGET; do
   [ -n "${!v:-}" ] || { echo "$v is required" >&2; exit 1; }
 done
 case "$FBX_CI_TARGET" in main | pr) ;; *) echo "FBX_CI_TARGET must be main or pr" >&2; exit 1 ;; esac
@@ -54,19 +54,17 @@ tar -xzf "$node_tar" -C "$run"
 node_bin="$run/node-v$NODE_VERSION-linux-x64/bin"
 [ "$("$node_bin/node" --version)" = "v$NODE_VERSION" ] || { echo "$node_bin/node is not node v$NODE_VERSION" >&2; exit 1; }
 
-minio="$tools/bin/minio"
-if ! { [ -x "$minio" ] && grep -a -q "vcs.revision=$MINIO_COMMIT" "$minio"; }; then
+export FBX_CI_TOOLS="$tools"
+cached=0
+minio="$("$here/ci_minio_build.sh" cached)" || cached=$?
+if [ "$cached" = 3 ]; then
   go_tar="$(verified "https://go.dev/dl/go$GO_VERSION.linux-amd64.tar.gz" "$GO_SHA256" "go-$GO_VERSION.tar.gz")"
   tar -xzf "$go_tar" -C "$run"
-  git clone --quiet --depth 1 --branch "$MINIO_RELEASE" https://github.com/minio/minio.git "$run/minio"
-  [ "$(git -C "$run/minio" rev-parse HEAD)" = "$MINIO_COMMIT" ] \
-    || { echo "MinIO $MINIO_RELEASE is not commit $MINIO_COMMIT" >&2; exit 1; }
-  mkdir -p "$tools/bin"
-  (cd "$run/minio" && CGO_ENABLED=0 GOTOOLCHAIN=local GOPATH="$tools/gopath" GOCACHE="$tools/gocache" \
-    "$run/go/bin/go" build -trimpath -o "$minio.part" .)
-  mv "$minio.part" "$minio"
-  rm -rf "$run/minio" "$run/go"
-  grep -a -q "vcs.revision=$MINIO_COMMIT" "$minio" || { echo "$minio was not built from $MINIO_COMMIT" >&2; exit 1; }
+  minio="$("$here/ci_minio_build.sh" build "$run/go/bin/go")"
+  rm -rf "$run/go"
+elif [ "$cached" != 0 ]; then
+  echo "ci_minio_build.sh cached exited $cached" >&2
+  exit 1
 fi
 
 target="$tools/target-$FBX_CI_TARGET"
@@ -79,9 +77,10 @@ if [ -d "$target" ] && { [ ! -f "$stamp" ] || [ -n "$(find "$stamp" -mmin +1440)
 fi
 
 if [ -n "${GITHUB_PATH:-}" ]; then
-  printf '%s\n' "$run/uv-x86_64-unknown-linux-gnu" "$venv/bin" "$run/terraform" "$tools/bin" "$node_bin" >> "$GITHUB_PATH"
+  printf '%s\n' "$run/uv-x86_64-unknown-linux-gnu" "$venv/bin" "$run/terraform" "$node_bin" >> "$GITHUB_PATH"
 fi
 if [ -n "${GITHUB_ENV:-}" ]; then
   echo "CARGO_TARGET_DIR=$target" >> "$GITHUB_ENV"
+  echo "MINIO_BIN=$minio" >> "$GITHUB_ENV"
 fi
-echo "PASS: uv $UV_VERSION from its checked tarball, Python $PYTHON_VERSION with hash-checked repo-doc and deploy tools, Terraform $TERRAFORM_VERSION from its checked zip, node v$NODE_VERSION from its checked tarball, MinIO $MINIO_COMMIT, target $target"
+echo "PASS: uv $UV_VERSION from its checked tarball, Python $PYTHON_VERSION with hash-checked repo-doc and deploy tools, Terraform $TERRAFORM_VERSION from its checked zip, node v$NODE_VERSION from its checked tarball, MinIO $MINIO_COMMIT patched (sha256 $MINIO_SHA256), target $target"
