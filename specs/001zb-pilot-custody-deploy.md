@@ -218,8 +218,10 @@ run on the cert custody instance once the node is synced. It journals each stage
    output folder or `/tmp` held a `tprv` key; spike 11b's planted plaintext file was found by the
    same scan. The secret scan (S5.5) covers the backup path and `/tmp`.
 5. **restore-verified**: on the build machine, a throwaway testnet4 node with `connect=0` gets a
-   blank wallet. `age -d` feeds `importdescriptors` over stdin (`timestamp` 0, `active`,
-   `internal` and `range` kept). The restored public descriptors, the house address (`ismine`)
+   blank wallet. `listdescriptors` gives an object with a `descriptors` list, and
+   `importdescriptors` wants an array of requests, so one pipe does it in memory, with no file:
+   `age -d`, then a filter that turns each entry into a request (`desc`, `timestamp` 0, and
+   `active`, `internal` and `range` kept as given), then `bitcoin-cli -stdin importdescriptors`. The restored public descriptors, the house address (`ismine`)
    and the first 20 receive addresses must equal the live wallet's. Spike 11 did this: 8
    descriptors imported, all `success`; descriptors equal; house `ismine` true; 20 addresses equal.
 
@@ -361,7 +363,7 @@ in slice 7 before testers.
 | E.1 | `house_address_is_shown_and_journaled` (one `house` label; equals the journaled address) | a second label → `FAIL E.1: 2 house addresses` |
 | E.2 | `deposit_address_belongs_to_the_custody_wallet` (`getaddressinfo` `ismine` true) | another wallet → `FAIL E.2` |
 | E.3 | `deposit_is_credited_at_6_confirmations_not_before` (20,000 sat; pending at 1-5 with the balance unchanged; credited once within 60 min of the 6th) | service stopped → `FAIL E.3: not credited` |
-| E.4 | `withdrawal_reaches_completed_paying_exactly` (a session-made withdraw key from the build machine's `/32`; 12,000 sat; pays exactly that, fee at most 5,000, change to the house) | fee cap 1 → `FAIL E.4: not sent in 30 min` |
+| E.4 | `withdrawal_reaches_completed_paying_exactly` (a session-made withdraw key from the build machine's `/32`; 12,000 sat; pays exactly that, fee at most 5,000, change to the house) | fee cap 1 → `FAIL E.4: not sent in 30 min`; a wrong passphrase in the runtime file → the service prints its `page` line for the failed signature within 10 minutes and sends nothing → `FAIL E.4: sign failure paged, not sent`; restore the passphrase, then a full green run |
 | E.5 | `exchange_restart_keeps_one_credit` (`systemctl restart fbx-pilot` at 2-4 confirmations; `lease lost`, then `lease held` within 120 s; one credit) | any double or missing credit fails |
 | E.6 | `custody_restart_keeps_one_broadcast` (restart after `prepared`; `lease standby` then `lease held` within 60 s; one send) | `FAIL E.6: 2 sends` |
 | E.7 | `node_restart_pages_and_recovers` (a `cause=node` page and the page alarm; healthy again within 15 min) | `FAIL E.7: no page` |
@@ -537,3 +539,10 @@ management relay and 1p's operator path (this phase uses plan 1x's SSH exception
 | 11 a crash inside `createwallet` | an intent line first; adoption only when encrypted, `txcount` 0 and `birthtime` not before the intent; spike 11 (section 5; S5.6) |
 | New 1 wallet fields before the wallet | the certificate inventory at W6, the wallet fields after W7 (sections 5, 7) |
 | New 2 no `MemAvailable` sampling | sampled from `/proc/meminfo` every 5 s; a gap over 15 s fails (section 8, S-1) |
+
+## 14. Review round 3 (Codex: 6 of 7 fixed, 1 not fixed, 1 new; both taken)
+
+| Finding | What changed |
+|---|---|
+| 7 E.4 did not exercise a failed signature | E.4 gains a second break: a wrong passphrase must page and send nothing (section 9) |
+| New: the restore drill lacked the conversion | stage 5 names the in-memory filter between `age -d` and `importdescriptors` (section 5) |
