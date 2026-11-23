@@ -401,8 +401,10 @@ files on edits it in its test commit. It runs two parts:
    2. every host holds the deny line exactly once;
    3. no line matches `clippy\s*::\s*restriction`;
    4. no line holds `cfg_attr`, unless it is, stripped, exactly the deny line;
-   5. no `#[cfg(` or `#![cfg(`, except a line that is exactly `#[cfg(test)]` directly above a
-      `mod` line;
+   5. no `#[cfg(` or `#![cfg(` attribute line, except a line that is exactly `#[cfg(test)]`
+      directly above a `mod` line. It reads attribute lines only: a line whose trimmed text starts
+      with `#[cfg(` or `#![cfg(`; lines whose trimmed start is `//` are skipped. That is because
+      slice 1's test names the text `#[cfg(test)]` in strings and doc lines;
    6. no `macro_rules!`, except those on the check's allow-list, named by file and macro: today
       `fbx-core/src/types.rs` `newtype`;
    7. no `#[path` and no `include!(`;
