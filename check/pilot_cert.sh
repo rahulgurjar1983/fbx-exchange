@@ -103,7 +103,7 @@ cat > "$fake/bin/terraform" <<'FAKE'
 printf 'terraform data=%s umask=%s %s\n' "${TF_DATA_DIR:-}" "$(umask)" "$*" >> "$FAKE_LOG"
 all="$*"
 case "$all" in
-  *" plan "*-out=*) : > "${all##*-out=}" ;;
+  *" plan "*-out=*) echo "a saved plan" > "${all##*-out=}" ;;
   *" show -json "*)
     if [ -n "${FAKE_TAMPER:-}" ]; then echo tampered >> "${all##* }"; fi
     cat "${FAKE_SHOW:-/dev/null}"
