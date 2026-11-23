@@ -401,7 +401,7 @@ def main_flow(run):
     email = f"page-{secrets.token_hex(6)}@example.test"
     password = secrets.token_urlsafe(18)
     sign_up(page, email, password)
-    passed("page_shows_the_recovery_limit_before_registration: the Sign up screen shows the four recovery and session lines above its form")
+    passed("page_shows_the_recovery_limit_before_registration: the Sign up screen shows every recovery and session line above its form")
     posts = [r.url for r in run.requests if r.method == "POST" and "/auth/self-service/" in r.url]
     if len(posts) != 1 or "/registration?flow=" not in posts[0]:
         fail(f"sign up sent {posts}, not one registration")
