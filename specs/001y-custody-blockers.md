@@ -5,7 +5,9 @@ Status: draft plan, 2026-11-23; Codex rounds 1 to 4 answered (`plan1y-review.md`
 `~/claude/fbx-next/design-review-2026-11-18/`). Code review round 1 (`plan1y-code-review1.md`,
 `plan1y-code-answers.md`, same folder) added the same-database check, the commit classification
 under a stop point, `FBX_RECOVER_AT_BOUND_MS`, the non-Unicode argument refusal and the custody
-lease test without a wall-clock wait, all below. Risk tier A (it feeds the money service's tests).
+lease test without a wall-clock wait, all below. Round 2 (`plan1y-code-review2.md`) added the
+standby and server-start checks to the one-database proof, with a rebuttal recorded in step 2,
+and the custody lease test's order (section 3). Risk tier A (it feeds the money service's tests).
 Scope: the fbx-exchange side of custody spec 3a-3 slices 2, 3 and 4 (addresses and deposits,
 withdrawals, reconciliation) on a **test journal** with a `BTC/bitcoin-testnet4` rail (regtest in
 CI). Gap map item 1 (`~/claude/fbx-next/pilot-gap-2026-11-23.md`, section 2). Measured on
@@ -181,6 +183,17 @@ before step 6 commits; taking the lease in step 3 advances its epoch, and nothin
    oid (`pg_database`) and the launch row (`journal` at seq 1, generation and hash). Any
    difference exits 2 ("name different databases"): the mainnet check, the lease and the change
    must all be on one database. Nothing changes on either, the lease epoch included.
+   Each session also reads `pg_is_in_recovery()`, which must be false (a standby is refused),
+   and `pg_postmaster_start_time()`, which must be equal: one running server, so a replica, a
+   clone or a promoted copy on another server is refused even with the same identifier, oid and
+   launch row. The settling session of step 6 reads the same proof and must match, or the
+   outcome is unknown (exit 4). The lease's own `JournalDb` connection is tied by the launch
+   record it reads under the lease, which must equal the admin session's.
+   **Rebuttal (round 2).** The review asks for tests that stand up physical replicas and promoted
+   copies. Not done: this is a test-only fixture, built only with `test-util`, run against the
+   single local test server of `check/test_env.sh`, and it refuses every mainnet journal. The
+   comparison itself is tested at unit level, each value altered in turn, and the two-databases
+   case end to end.
    Then a mainnet journal (`fbx_io::is_mainnet`) is refused.
 3. **The lease.** It needs a free writer lease. The test stops the exchange cleanly, and
    `JournalDb::release` gives the lease back at once (`db.rs:401-409`). It never moves the lease
@@ -242,10 +255,13 @@ before step 6 commits; taking the lease in step 3 advances its epoch, and nothin
 (`crates/fbx-io/migrations/V15__custody_lease.sql:1-5`). The fixture leaves it untouched. Its token
 only rises (`fbx_custody_lease`, same file, line 23), so after the restart a holder's old token is
 stale, and the next grant is above every token from before the recovery. A test proves it
-(section 4). It does not wait out the restart's custody grace (`service.rs:271-275`, a monotonic
-clock the binary does not let a test move): with the exchange stopped it clears the old holder
-on the `custody_lease` row (`UPDATE public.custody_lease SET holder = NULL`), which leaves the
-token as it is, so the next grant is immediate and must still rise.
+(section 4), in this order: (a) after the recovery and the restart, with the old holder and
+token still on the row, the old token's write is 409 `lease` (the restarted service holds no
+custody lease in memory, `service.rs:364-372`, so no time needs to pass); (b) the test stops the
+exchange, clears the old holder on the row (`UPDATE public.custody_lease SET holder = NULL`,
+which leaves the token as it is), restarts it, and the next grant is above the old token; (c) the
+old token's write is still 409 `lease` after that grant. It never waits out the restart's custody
+grace (`service.rs:271-275`, a monotonic clock the binary does not let a test move).
 
 **Holding a record outside the verified run.** Row 6's orphaned case needs a record outside the
 verified run. The test runs the exchange with `FBX_BACKUP_POSITION=verifier` and posts its own
