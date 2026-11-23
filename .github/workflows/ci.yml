@@ -40,6 +40,7 @@ jobs:
       FBX_TEST_S3_SECRET_KEY: fbxtest-secret
       MINIO_RELEASE: RELEASE.2025-10-15T17-29-55Z
       MINIO_COMMIT: 9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a
+      MINIO_SHA256: ac0e948b4a1a1bbeab417ae50468a0a20d4f211f516576df7fd1042a14ef5fcb
       UV_VERSION: 0.13.5
       UV_SHA256: f68d291c75783122dad58ab77def0e13f3233f358731db5d6d7e8715603b928f
       PYTHON_VERSION: 3.14.9
@@ -88,7 +89,7 @@ jobs:
         run: |
           mkdir -p /dev/shm/minio-data
           MINIO_ROOT_USER=fbxtest MINIO_ROOT_PASSWORD=fbxtest-secret \
-            nohup minio server /dev/shm/minio-data --address 127.0.0.1:9100 \
+            nohup "$MINIO_BIN" server /dev/shm/minio-data --address 127.0.0.1:9100 \
             > "$RUNNER_TEMP/minio.log" 2>&1 &
           for i in $(seq 1 60); do
             curl -sf http://127.0.0.1:9100/minio/health/live && exit 0
@@ -136,6 +137,8 @@ jobs:
         run: check/pilot_node.sh
       - name: two checkouts' test environments run side by side
         run: check/test_env_parallel.sh
+      - name: the test MinIO keeps a new bucket's Object Lock while buckets are listed (spec 1w, #179)
+        run: check/minio_lock_race.sh
       - name: spec checks
         run: |
           node --version | grep -qxF "v$NODE_VERSION" || { echo "node on PATH is not v$NODE_VERSION" >&2; exit 1; }
@@ -163,6 +166,8 @@ jobs:
           python3 check/ci_jobs_selftest.py
           python3 check/test_inventory_selftest.py
           check/ci_minio_stop_selftest.sh
+          check/minio_lock_race_selftest.sh
+          check/ci_minio_build_selftest.sh
           check/ci_leftover_stop_selftest.sh
           check/ci_cleanup_selftest.sh
           check/ci_cleanup_settle_selftest.sh
