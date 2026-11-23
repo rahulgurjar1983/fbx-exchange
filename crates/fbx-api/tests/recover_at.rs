@@ -1828,17 +1828,24 @@ async fn a_competing_writer_cannot_take_the_lease_during_the_change() {
 
 #[tokio::test]
 async fn a_failure_mid_change_leaves_the_database_as_before() {
-    let (j, end) = one_stored_segment().await;
+    let (j, checkpoint, _, _, _) = two_stored_segments().await;
     let before = j.contents().await;
+    assert!(
+        before.journal.len() > usize::try_from(checkpoint.position.seq()).expect("a length"),
+        "rows past the cut, so the delete has work to undo"
+    );
     let epoch = j.epoch().await;
-    let mut settings = j.fixture_settings(Some(Mode::Primary));
+    let mut settings = j.fixture_settings(Some(Mode::Verifier));
     settings.push((
         "FBX_RECOVER_AT_STOP".to_owned(),
         "fail_after_delete".to_owned(),
     ));
-    run(&settings, &cut_at(end.position.seq(), fresh_generation()))
-        .await
-        .refused("fail_after_delete");
+    run(
+        &settings,
+        &cut_verified(checkpoint.position.seq(), fresh_generation(), checkpoint),
+    )
+    .await
+    .refused("fail_after_delete");
     assert_eq!(
         j.contents().await,
         before,
