@@ -173,7 +173,12 @@ fn len_head(major: u8, n: usize) -> Enc {
 pub(crate) fn int(v: &Value) -> Option<i128> {
     match v {
         Value::Int(n) => Some(*n),
-        _ => None,
+        Value::Null
+        | Value::Bool(_)
+        | Value::Text(_)
+        | Value::Array(_)
+        | Value::Map(_)
+        | Value::Other(_) => None,
     }
 }
 
@@ -235,7 +240,13 @@ fn hexbytes(v: &Value, n: usize, what: &str) -> Enc {
             out.extend(unhex(s));
             Ok(out)
         }
-        _ => Err(format!(
+        Value::Null
+        | Value::Bool(_)
+        | Value::Int(_)
+        | Value::Text(_)
+        | Value::Array(_)
+        | Value::Map(_)
+        | Value::Other(_) => Err(format!(
             "{what}: {} is not {} lower-case hex",
             repr(v),
             n.saturating_mul(2)
@@ -247,7 +258,12 @@ fn boolean(v: &Value, what: &str) -> Enc {
     match v {
         Value::Bool(true) => Ok(vec![0xf5]),
         Value::Bool(false) => Ok(vec![0xf4]),
-        _ => Err(format!("{what}: {} is not a bool", repr(v))),
+        Value::Null
+        | Value::Int(_)
+        | Value::Text(_)
+        | Value::Array(_)
+        | Value::Map(_)
+        | Value::Other(_) => Err(format!("{what}: {} is not a bool", repr(v))),
     }
 }
 
@@ -262,7 +278,12 @@ fn null_or(v: &Value, enc: impl FnOnce(&Value) -> Enc) -> Enc {
 pub(crate) fn items(v: &Value) -> Option<&Vec<Value>> {
     match v {
         Value::Array(items) => Some(items),
-        _ => None,
+        Value::Null
+        | Value::Bool(_)
+        | Value::Int(_)
+        | Value::Text(_)
+        | Value::Map(_)
+        | Value::Other(_) => None,
     }
 }
 
@@ -301,7 +322,12 @@ fn cmap(v: &Value, fields: &[Field<'_>], what: &str) -> Enc {
 pub(crate) fn get<'a>(v: &'a Value, key: &str) -> &'a Value {
     match v {
         Value::Map(map) => map.get(key).unwrap_or(&Value::Null),
-        _ => &Value::Null,
+        Value::Null
+        | Value::Bool(_)
+        | Value::Int(_)
+        | Value::Text(_)
+        | Value::Array(_)
+        | Value::Other(_) => &Value::Null,
     }
 }
 
@@ -490,7 +516,12 @@ fn rising_ids(v: &Value) -> Enc {
 fn reply(v: &Value) -> Enc {
     let kind = match get(v, "kind") {
         Value::Text(k) => k.as_str(),
-        _ => "",
+        Value::Null
+        | Value::Bool(_)
+        | Value::Int(_)
+        | Value::Array(_)
+        | Value::Map(_)
+        | Value::Other(_) => "",
     };
     let reason = |r: &Value| text_of(r, Some(REJECT), "reject");
     let fields: Vec<Field<'_>> = match kind {
@@ -835,7 +866,13 @@ fn terms(v: &Value) -> Enc {
 fn huge(v: &Value) -> Option<&str> {
     match v {
         Value::Other(s) if !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()) => Some(s),
-        _ => None,
+        Value::Null
+        | Value::Bool(_)
+        | Value::Int(_)
+        | Value::Text(_)
+        | Value::Array(_)
+        | Value::Map(_)
+        | Value::Other(_) => None,
     }
 }
 
@@ -875,7 +912,7 @@ fn equals_zero(v: &Value) -> bool {
         Value::Int(n) => *n == 0,
         Value::Bool(b) => !b,
         Value::Other(s) => s.parse::<f64>().is_ok_and(|f| f == 0.0),
-        _ => false,
+        Value::Null | Value::Text(_) | Value::Array(_) | Value::Map(_) => false,
     }
 }
 
@@ -961,7 +998,12 @@ pub(crate) fn identity_of(v: &Value) -> Result<serde_json::Map<String, serde_jso
         {
             m
         }
-        _ => {
+        serde_json::Value::Null
+        | serde_json::Value::Bool(_)
+        | serde_json::Value::Number(_)
+        | serde_json::Value::String(_)
+        | serde_json::Value::Array(_)
+        | serde_json::Value::Object(_) => {
             return Err(format!(
                 "identity: {} does not have section 4's fields",
                 repr(v)
@@ -1011,7 +1053,12 @@ fn identity(v: &Value) -> Enc {
             out.extend_from_slice(s.as_bytes());
             Ok(out)
         }
-        _ => Err(format!("identity: {} is not text", repr(v))),
+        Value::Null
+        | Value::Bool(_)
+        | Value::Int(_)
+        | Value::Array(_)
+        | Value::Map(_)
+        | Value::Other(_) => Err(format!("identity: {} is not text", repr(v))),
     }
 }
 
@@ -1037,10 +1084,21 @@ fn tx(v: &Value) -> Enc {
             out.extend(unhex(s));
             Ok(out)
         }
-        _ => {
+        Value::Null
+        | Value::Bool(_)
+        | Value::Int(_)
+        | Value::Text(_)
+        | Value::Array(_)
+        | Value::Map(_)
+        | Value::Other(_) => {
             let shown: String = match v {
                 Value::Text(s) => s.chars().take(40).collect(),
-                other => repr(other).chars().take(40).collect(),
+                other @ (Value::Null
+                | Value::Bool(_)
+                | Value::Int(_)
+                | Value::Array(_)
+                | Value::Map(_)
+                | Value::Other(_)) => repr(other).chars().take(40).collect(),
             };
             Err(format!(
                 "tx: {} is not 1 to 2^19 bytes of lower-case hex",
@@ -1097,7 +1155,13 @@ fn short_text(v: &Value, what: &str) -> Enc {
             out.extend_from_slice(s.as_bytes());
             Ok(out)
         }
-        _ => Err(format!(
+        Value::Null
+        | Value::Bool(_)
+        | Value::Int(_)
+        | Value::Text(_)
+        | Value::Array(_)
+        | Value::Map(_)
+        | Value::Other(_) => Err(format!(
             "{what}: {} is not 1 to 1,024 code points without control characters",
             repr(v)
         )),
@@ -1882,7 +1946,12 @@ pub(crate) fn list(v: &Value) -> &[Value] {
 pub(crate) fn text_str(v: &Value) -> &str {
     match v {
         Value::Text(s) => s,
-        _ => "",
+        Value::Null
+        | Value::Bool(_)
+        | Value::Int(_)
+        | Value::Array(_)
+        | Value::Map(_)
+        | Value::Other(_) => "",
     }
 }
 

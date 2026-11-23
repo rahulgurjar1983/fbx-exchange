@@ -45,7 +45,7 @@ if fails:
     sys.exit("FAIL lint table: " + ", ".join(fails))
 
 WILDCARD_DENY = "#![cfg_attr(not(test), deny(clippy::wildcard_enum_match_arm))]"
-WILDCARD_HOSTS = ["crates/fbx-core/src/lib.rs", "crates/fbx-journal/src/kinds.rs", "crates/fbx-journal/src/record.rs"]
+WILDCARD_HOSTS = ["crates/fbx-core/src/lib.rs", "crates/fbx-journal/src/lib.rs", "crates/fbx-server/src/lib.rs"]
 WILDCARD_CRATES = ["fbx-core", "fbx-journal", "fbx-server"]
 WILDCARD_MACROS = {("crates/fbx-core/src/types.rs", "newtype")}
 RESTRICTION = re.compile(r"clippy\s*::\s*restriction")
@@ -54,9 +54,23 @@ MOD = re.compile(r"^\s*(pub(\([^)]*\))?\s+)?mod\s")
 MACRO = re.compile(r"macro_rules!\s*(\w+)?")
 PATH_ATTR = re.compile(r"#\s*!?\s*\[\s*path\b")
 INCLUDE = re.compile(r"\binclude!\s*\(")
+RUSTFMT_SKIP = re.compile(r"rustfmt\s*::\s*skip")
+WILDCARD_MAP = {"fbx-core": "crates/fbx-core/src/lib.rs", "fbx-journal": "crates/fbx-journal/src/lib.rs", "fbx-server": "crates/fbx-server/src/lib.rs"}
+WILDCARD_EXAMPLES = {("fbx-core", "seal_speed")}
 
 if not WILDCARD_HOSTS:
     fails.append("WILDCARD_HOSTS is empty, so no file is checked for the wildcard lint")
+if WILDCARD_CRATES != list(WILDCARD_MAP) or WILDCARD_HOSTS != list(WILDCARD_MAP.values()):
+    fails.append(f"rule 11, the crates and hosts are not exactly {WILDCARD_MAP}: crates {WILDCARD_CRATES}, hosts {WILDCARD_HOSTS}")
+packages = {p["name"]: p for p in meta["packages"] if p["id"] in meta["workspace_members"]}
+for crate in WILDCARD_MAP:
+    if crate not in packages:
+        fails.append(f"{crate}: rule 10, cargo metadata lists no such workspace package")
+        continue
+    for target in packages[crate]["targets"]:
+        kinds = target["kind"]
+        if not (set(kinds) <= {"lib", "test"} or (kinds == ["example"] and (crate, target["name"]) in WILDCARD_EXAMPLES)):
+            fails.append(f"{crate}: rule 10, a {'/'.join(kinds)} target {target['name']} at {target['src_path']} that the wildcard lint does not cover")
 scanned = set()
 for crate in WILDCARD_CRATES:
     base = ROOT / "crates" / crate
@@ -89,6 +103,8 @@ for crate in WILDCARD_CRATES:
                 fails.append(f"{where}: rule 7, a #[path] attribute: {s}")
             if INCLUDE.search(line):
                 fails.append(f"{where}: rule 7, an include!: {s}")
+            if RUSTFMT_SKIP.search(line):
+                fails.append(f"{where}: rule 9, a rustfmt::skip, which lets an attribute share a line: {s}")
         if rel in WILDCARD_HOSTS and denies != 1:
             fails.append(f"{rel}: rule 2, a host holds its deny line {denies} times, not once")
 fails += [f"{h}: rule 2, a host that is not a .rs file under the src of {', '.join(WILDCARD_CRATES)}" for h in WILDCARD_HOSTS if h not in scanned]
@@ -181,11 +197,16 @@ with tempfile.TemporaryDirectory() as tmp:
         child_rel = child.relative_to(work).as_posix()
         if child.exists() or text.count(WILDCARD_DENY + "\n") != 1:
             sys.exit(f"FAIL wildcard probe: {child_rel} exists, or {host} does not hold its deny line once")
-        r = wildcard(file, text.replace(WILDCARD_DENY + "\n", WILDCARD_DENY + "\nmod wildcard_probe;\n"), child)
+        lines = text.split("\n")
+        top = 0
+        while top < len(lines) and lines[top].lstrip().startswith(("#![", "//!")):
+            top += 1
+        planted = "\n".join([*lines[:top], "mod wildcard_probe;", *lines[top:]])
+        r = wildcard(file, planted, child)
         errors = [line for line in r.stderr.splitlines() if line.startswith("error") and not line.startswith("error: could not compile")]
         if r.returncode == 0 or errors != [WILDCARD_ERROR] or f"--> {child_rel}:" not in r.stderr:
             sys.exit(f"FAIL wildcard probe bare: a planted wildcard arm under {host} must fail clippy with the wildcard lint as its one error (exit {r.returncode}, errors {errors})\n{r.stderr}")
-        c = wildcard(file, text.replace(WILDCARD_DENY + "\n", "mod wildcard_probe;\n"), child)
+        c = wildcard(file, planted.replace(WILDCARD_DENY + "\n", "", 1), child)
         if c.returncode != 0:
             sys.exit(f"FAIL wildcard probe control: with the deny line of {host} removed, the planted arm must pass clippy (exit {c.returncode}); something else denies the wildcard lint\n{c.stderr}")
         k = wildcard(file, text, None)

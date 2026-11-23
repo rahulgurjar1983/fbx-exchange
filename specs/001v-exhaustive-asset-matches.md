@@ -409,6 +409,17 @@ files on edits it in its test commit. It runs two parts:
       `fbx-core/src/types.rs` `newtype`;
    7. no `#[path` and no `include!(`;
    8. and, in each of the three crates, no `build.rs`, `src/main.rs` or `src/bin/`.
+   9. no `rustfmt::skip` in the three crates' `src`. Rule 5 relies on rustfmt putting each attribute
+      on its own line, which CI's `cargo fmt --all --check` enforces
+      (`$E/spec1v-s3to6-rustfmt-cfg-spike.txt`), and `rustfmt::skip` is the one way round it;
+   10. each of the three packages, read from `cargo +1.96.0 metadata --no-deps --format-version 1
+       --locked`, has only `lib` and `test` targets, plus exactly one example: fbx-core's
+       `seal_speed`, a speed measurement CI runs that is not shipped code and holds no record or
+       money logic. Any other example, bin, bench or custom-build target, at any path, fails, since
+       the `--lib` probes and the crate-root deny line do not reach it. The check fails hard if cargo
+       is missing or the JSON lacks one of the three packages;
+   11. after slice 6, the crate and host lists are exactly fbx-core, fbx-journal and fbx-server, each
+       with its `lib.rs` as the host, so a crate cannot leave both lists together.
 
    Its draft is `$E/spec1v-r4-scan.py` (round 3's `spec1v-r3-scan.py` held rules 1 to 3, with an
    older rule 3). `$E/spec1v-r4-scan-run.sh` ran it on fresh `git archive`s of HEAD, whose

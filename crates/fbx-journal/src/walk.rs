@@ -139,7 +139,31 @@ impl<'a> Store<'a> {
                         .collect::<BTreeSet<_>>(),
                 )),
                 Body::FormatUpgrade { parent, .. } => Some((*parent, BTreeSet::new())),
-                _ => None,
+                Body::Launch { .. }
+                | Body::BookListed
+                | Body::Custody(_)
+                | Body::CustodyBalance(_)
+                | Body::SegmentConfirmed { .. }
+                | Body::ClockSample { .. }
+                | Body::Seal { .. }
+                | Body::SealSkipped { .. }
+                | Body::AccountOpened
+                | Body::FaucetCredit { .. }
+                | Body::OrderAccepted { .. }
+                | Body::OrderRejected { .. }
+                | Body::OrderCancelled { .. }
+                | Body::OrderModified { .. }
+                | Body::OrderReplaced { .. }
+                | Body::CancelAll { .. }
+                | Body::Balance { .. }
+                | Body::OrderExpired { .. }
+                | Body::FeeReleased { .. }
+                | Body::RequestQueued { .. }
+                | Body::RequestRefused { .. }
+                | Body::Outcome { .. }
+                | Body::Fill { .. }
+                | Body::Rotation { .. }
+                | Body::Snapshot { .. } => None,
             };
             if let Some((parent, orphaned)) = start {
                 let parent = &parent;
@@ -239,7 +263,31 @@ fn rails_set_by(record: &Record) -> Option<Vec<String>> {
         Body::FormatUpgrade { custody, .. } => {
             Some(custody.rails().iter().map(|r| r.id.clone()).collect())
         }
-        _ => None,
+        Body::BookListed
+        | Body::Custody(_)
+        | Body::CustodyBalance(_)
+        | Body::SegmentConfirmed { .. }
+        | Body::ClockSample { .. }
+        | Body::Seal { .. }
+        | Body::SealSkipped { .. }
+        | Body::RegionLossRecovery { .. }
+        | Body::AccountOpened
+        | Body::FaucetCredit { .. }
+        | Body::OrderAccepted { .. }
+        | Body::OrderRejected { .. }
+        | Body::OrderCancelled { .. }
+        | Body::OrderModified { .. }
+        | Body::OrderReplaced { .. }
+        | Body::CancelAll { .. }
+        | Body::Balance { .. }
+        | Body::OrderExpired { .. }
+        | Body::FeeReleased { .. }
+        | Body::RequestQueued { .. }
+        | Body::RequestRefused { .. }
+        | Body::Outcome { .. }
+        | Body::Fill { .. }
+        | Body::Rotation { .. }
+        | Body::Snapshot { .. } => None,
     }
 }
 
@@ -274,7 +322,31 @@ fn in_format(record: &Record, format: Option<RecordFormat>) -> bool {
     match &record.body {
         Body::Launch { .. } => true,
         Body::FormatUpgrade { .. } => format == Some(RecordFormat::One),
-        _ => format.is_none_or(|f| f == record.format),
+        Body::BookListed
+        | Body::Custody(_)
+        | Body::CustodyBalance(_)
+        | Body::SegmentConfirmed { .. }
+        | Body::ClockSample { .. }
+        | Body::Seal { .. }
+        | Body::SealSkipped { .. }
+        | Body::RegionLossRecovery { .. }
+        | Body::AccountOpened
+        | Body::FaucetCredit { .. }
+        | Body::OrderAccepted { .. }
+        | Body::OrderRejected { .. }
+        | Body::OrderCancelled { .. }
+        | Body::OrderModified { .. }
+        | Body::OrderReplaced { .. }
+        | Body::CancelAll { .. }
+        | Body::Balance { .. }
+        | Body::OrderExpired { .. }
+        | Body::FeeReleased { .. }
+        | Body::RequestQueued { .. }
+        | Body::RequestRefused { .. }
+        | Body::Outcome { .. }
+        | Body::Fill { .. }
+        | Body::Rotation { .. }
+        | Body::Snapshot { .. } => format.is_none_or(|f| f == record.format),
     }
 }
 
@@ -328,7 +400,30 @@ fn starts_wrongly(record: &Record, end: Checkpoint) -> bool {
         Body::RegionLossRecovery { parent, .. } | Body::FormatUpgrade { parent, .. } => {
             *parent != end || record.position.generation() == end.position.generation()
         }
-        _ => launch_due,
+        Body::BookListed
+        | Body::Custody(_)
+        | Body::CustodyBalance(_)
+        | Body::SegmentConfirmed { .. }
+        | Body::ClockSample { .. }
+        | Body::Seal { .. }
+        | Body::SealSkipped { .. }
+        | Body::AccountOpened
+        | Body::FaucetCredit { .. }
+        | Body::OrderAccepted { .. }
+        | Body::OrderRejected { .. }
+        | Body::OrderCancelled { .. }
+        | Body::OrderModified { .. }
+        | Body::OrderReplaced { .. }
+        | Body::CancelAll { .. }
+        | Body::Balance { .. }
+        | Body::OrderExpired { .. }
+        | Body::FeeReleased { .. }
+        | Body::RequestQueued { .. }
+        | Body::RequestRefused { .. }
+        | Body::Outcome { .. }
+        | Body::Fill { .. }
+        | Body::Rotation { .. }
+        | Body::Snapshot { .. } => launch_due,
     }
 }
 

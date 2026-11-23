@@ -91,7 +91,12 @@ pub fn identity_json(i: &Identity) -> Result<String, String> {
     );
     let hex_txid = match hex(&i.txid) {
         Value::Text(s) => s,
-        _ => String::new(),
+        Value::Null
+        | Value::Bool(_)
+        | Value::Int(_)
+        | Value::Array(_)
+        | Value::Map(_)
+        | Value::Other(_) => String::new(),
     };
     m.insert("txid".to_owned(), hex_txid.into());
     serde_json::to_string(&m).map_err(|e| e.to_string())
@@ -812,7 +817,7 @@ impl Ledgers {
                         let reason = match d.kind {
                             Kind::Suspense(r, _) => text(suspense_text(r)),
                             Kind::Quarantined(r, _) => text(quarantine_text(r)),
-                            _ => Value::Null,
+                            Kind::Credited(..) | Kind::House(_) | Kind::Foreign => Value::Null,
                         };
                         let origin = d.origin.as_ref().map_or(Value::Null, |origin| {
                             Value::Array(
@@ -1605,7 +1610,11 @@ impl Ledgers {
         for (identity, d) in &self.dispositions {
             let asset = match d.kind {
                 Kind::Credited(_, a) | Kind::Suspense(_, a) | Kind::House(a) if d.live => a,
-                _ => continue,
+                Kind::Credited(..)
+                | Kind::Suspense(..)
+                | Kind::House(_)
+                | Kind::Foreign
+                | Kind::Quarantined(..) => continue,
             };
             add(
                 &mut inflow,

@@ -1,4 +1,3 @@
-#![cfg_attr(not(test), deny(clippy::wildcard_enum_match_arm))]
 use fbx_core::engine::{
     BTC_FAUCET_SATS, LOT_SATS, QueuedRequest, Reject, TimeInForce, USDT_FAUCET_MICROS,
 };

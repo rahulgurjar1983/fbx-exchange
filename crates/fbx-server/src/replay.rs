@@ -230,7 +230,33 @@ fn start_again(book: &mut Book, chain: &Chain, r: &Record) -> Result<Tx, WriterE
                 chain.upgrade_with(r.position.generation(), r.time, custody.clone(), opening),
             )
         }
-        _ => return Err(WriterError::unexpected("not a generation's first record")),
+        Body::Launch { .. }
+        | Body::BookListed
+        | Body::Custody(_)
+        | Body::CustodyBalance(_)
+        | Body::SegmentConfirmed { .. }
+        | Body::ClockSample { .. }
+        | Body::Seal { .. }
+        | Body::SealSkipped { .. }
+        | Body::AccountOpened
+        | Body::FaucetCredit { .. }
+        | Body::OrderAccepted { .. }
+        | Body::OrderRejected { .. }
+        | Body::OrderCancelled { .. }
+        | Body::OrderModified { .. }
+        | Body::OrderReplaced { .. }
+        | Body::CancelAll { .. }
+        | Body::Balance { .. }
+        | Body::OrderExpired { .. }
+        | Body::FeeReleased { .. }
+        | Body::RequestQueued { .. }
+        | Body::RequestRefused { .. }
+        | Body::Outcome { .. }
+        | Body::Fill { .. }
+        | Body::Rotation { .. }
+        | Body::Snapshot { .. } => {
+            return Err(WriterError::unexpected("not a generation's first record"));
+        }
     };
     if parent != chain.head() {
         return Err(WriterError::replay(
@@ -448,7 +474,29 @@ fn withdrawal_again(
             .broadcast(tx, *id, *attempt, *result, reason.clone())
             .map(|_| ())
             .map_err(again),
-        _ => outcome_again(book, tx, event).map_err(again),
+        CustodyEvent::Pilot(_)
+        | CustodyEvent::DepositAddress { .. }
+        | CustodyEvent::HouseAddress { .. }
+        | CustodyEvent::HouseFunded { .. }
+        | CustodyEvent::ForeignReceived { .. }
+        | CustodyEvent::DepositQuarantined { .. }
+        | CustodyEvent::DepositCredited { .. }
+        | CustodyEvent::DepositSuspense { .. }
+        | CustodyEvent::DepositRemoved { .. }
+        | CustodyEvent::SuspenseCredited { .. }
+        | CustodyEvent::WithdrawalCompleted { .. }
+        | CustodyEvent::WithdrawalReopened { .. }
+        | CustodyEvent::WithdrawalPaidTwice { .. }
+        | CustodyEvent::WithdrawalPaidTwiceReversed { .. }
+        | CustodyEvent::WithdrawalFailed { .. }
+        | CustodyEvent::WithdrawalFailureReversed { .. }
+        | CustodyEvent::HouseAdjusted { .. }
+        | CustodyEvent::LimitsChanged { .. }
+        | CustodyEvent::CustodyCursor { .. }
+        | CustodyEvent::KeyCreated { .. }
+        | CustodyEvent::KeyScopesChanged { .. }
+        | CustodyEvent::KeyRevoked { .. }
+        | CustodyEvent::Reconciliation { .. } => outcome_again(book, tx, event).map_err(again),
     }
 }
 
@@ -512,7 +560,30 @@ fn outcome_again(book: &mut Book, tx: &mut Tx, event: &CustodyEvent) -> Result<(
         CustodyEvent::WithdrawalFailureReversed { id, occurrence } => {
             book.unfail(tx, *id, *occurrence)
         }
-        _ => Err(WriterError::unexpected("not a withdrawal outcome")),
+        CustodyEvent::Pilot(_)
+        | CustodyEvent::DepositAddress { .. }
+        | CustodyEvent::HouseAddress { .. }
+        | CustodyEvent::HouseFunded { .. }
+        | CustodyEvent::ForeignReceived { .. }
+        | CustodyEvent::DepositQuarantined { .. }
+        | CustodyEvent::DepositCredited { .. }
+        | CustodyEvent::DepositSuspense { .. }
+        | CustodyEvent::DepositRemoved { .. }
+        | CustodyEvent::SuspenseCredited { .. }
+        | CustodyEvent::WithdrawalRequested { .. }
+        | CustodyEvent::WithdrawalCancelled { .. }
+        | CustodyEvent::WithdrawalPrepared { .. }
+        | CustodyEvent::WithdrawalSent { .. }
+        | CustodyEvent::WithdrawalBroadcast { .. }
+        | CustodyEvent::HouseAdjusted { .. }
+        | CustodyEvent::LimitsChanged { .. }
+        | CustodyEvent::CustodyCursor { .. }
+        | CustodyEvent::KeyCreated { .. }
+        | CustodyEvent::KeyScopesChanged { .. }
+        | CustodyEvent::KeyRevoked { .. }
+        | CustodyEvent::Reconciliation { .. } => {
+            Err(WriterError::unexpected("not a withdrawal outcome"))
+        }
     }
     .map(|_| ())
 }
@@ -599,6 +670,7 @@ async fn confirm_again(
     Ok(())
 }
 
+#[expect(clippy::too_many_lines, reason = "the match lists every variant")]
 fn again(book: &mut Book, chain: &Chain, r: &Record, rest: &[Record]) -> Result<Tx, WriterError> {
     let mut tx = Tx::new(chain.clone(), r.time);
     match &r.body {
@@ -686,7 +758,22 @@ fn again(book: &mut Book, chain: &Chain, r: &Record, rest: &[Record]) -> Result<
                 *clock_error_ns,
             )?;
         }
-        _ => {
+        Body::CustodyBalance(_)
+        | Body::AccountOpened
+        | Body::FaucetCredit { .. }
+        | Body::OrderAccepted { .. }
+        | Body::OrderRejected { .. }
+        | Body::OrderCancelled { .. }
+        | Body::OrderModified { .. }
+        | Body::OrderReplaced { .. }
+        | Body::CancelAll { .. }
+        | Body::Balance { .. }
+        | Body::OrderExpired { .. }
+        | Body::FeeReleased { .. }
+        | Body::RequestQueued { .. }
+        | Body::RequestRefused { .. }
+        | Body::Fill { .. }
+        | Body::Rotation { .. } => {
             let (request, reference) = request_of(book, r)?;
             book.request(&mut tx, request, reference)?;
         }
@@ -744,6 +831,7 @@ fn from_queued(account: AccountId, order: u64, request: QueuedRequest) -> Reques
 
 /// The request that wrote `r` first in its transaction, and the reference it was checked
 /// against.
+#[expect(clippy::too_many_lines, reason = "the match lists every variant")]
 fn request_of(book: &Book, r: &Record) -> Result<(Request, Option<Price>), WriterError> {
     let fail = |detail: &str| WriterError::replay(r.position, detail);
     let account = r
@@ -836,7 +924,29 @@ fn request_of(book: &Book, r: &Record) -> Result<(Request, Option<Price>), Write
             reference,
             ..
         } => (from_queued(account, *order, *request), *reference),
-        _ => return Err(fail("a record the writer writes only inside a transaction")),
+        Body::Launch { .. }
+        | Body::FormatUpgrade { .. }
+        | Body::BookListed
+        | Body::Custody(_)
+        | Body::CustodyBalance(_)
+        | Body::SegmentConfirmed { .. }
+        | Body::ClockSample { .. }
+        | Body::Seal { .. }
+        | Body::SealSkipped { .. }
+        | Body::RegionLossRecovery { .. }
+        | Body::OrderCancelled { .. }
+        | Body::OrderModified { .. }
+        | Body::OrderReplaced { .. }
+        | Body::Balance { .. }
+        | Body::OrderExpired { .. }
+        | Body::FeeReleased { .. }
+        | Body::RequestRefused { .. }
+        | Body::Outcome { .. }
+        | Body::Fill { .. }
+        | Body::Rotation { .. }
+        | Body::Snapshot { .. } => {
+            return Err(fail("a record the writer writes only inside a transaction"));
+        }
     })
 }
 
