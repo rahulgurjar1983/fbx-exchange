@@ -115,6 +115,12 @@ locals {
         Action   = ["s3:ListBucket", "s3:GetBucketLocation", "s3:GetBucketVersioning", "s3:GetBucketObjectLockConfiguration"]
         Resource = [local.backup_bucket_arn]
       },
+      {
+        Sid      = "NeverTheTestBucket"
+        Effect   = "Deny"
+        Action   = "s3:*"
+        Resource = ["arn:aws:s3:::${var.test_bucket}", "arn:aws:s3:::${var.test_bucket}/*"]
+      },
     ]
   }
 
@@ -779,7 +785,7 @@ resource "aws_instance" "exchange" {
   instance_type          = var.exchange_instance_type
   key_name               = aws_key_pair.exchange.key_name
   vpc_security_group_ids = [aws_security_group.exchange.id]
-  iam_instance_profile   = aws_iam_instance_profile.writer.name
+  iam_instance_profile   = var.phase == "certification" ? aws_iam_instance_profile.cert_writer.name : aws_iam_instance_profile.writer.name
 
   metadata_options {
     http_tokens                 = "required"

@@ -12,6 +12,8 @@ account="$(aws sts get-caller-identity --query Account --output text)"
 config="${FBX_PILOT_CONFIG:-$HOME/.config/fbx}"
 here="$(cd "$(dirname "$0")" && pwd)"
 domain="${FBX_PILOT_DOMAIN:?set FBX_PILOT_DOMAIN to the pilot public hostname}"
+phase="${FBX_PILOT_PHASE:?set FBX_PILOT_PHASE to certification or production}"
+case "$phase" in certification | production) ;; *) echo "FBX_PILOT_PHASE must be certification or production, not $phase" >&2; exit 1 ;; esac
 output() { bash "$here/pilot-tf.sh" output -raw "$1"; }
 primary_bucket="$(output primary_bucket)"
 backup_bucket="$(output backup_bucket)"
@@ -19,6 +21,7 @@ primary_region="$(output primary_region)"
 backup_region="$(output backup_region)"
 verifier_host="$(output verifier_host)"
 registry="$(output registry)"
+test_bucket="$(output test_bucket)"
 exchange="$(aws ec2 describe-instances --region "$primary_region" --filters Name=tag:Name,Values=fbx-pilot-exchange Name=instance-state-name,Values=running --query 'Reservations[].Instances[].InstanceId' --output text)"
 [ "$(wc -w <<<"$exchange")" = 1 ] || { echo "not one running exchange host: $exchange" >&2; exit 1; }
 exchange_ip="$(aws ec2 describe-instances --region "$primary_region" --instance-ids "$exchange" --query 'Reservations[0].Instances[0].PublicIpAddress' --output text)"
@@ -54,5 +57,5 @@ export ANSIBLE_PIPELINING=True
 if [ -n "${FBX_PILOT_SSH_PROXY:-}" ]; then ANSIBLE_SSH_ARGS="$ANSIBLE_SSH_ARGS -o ProxyCommand=\"$FBX_PILOT_SSH_PROXY\""; fi
 export ANSIBLE_HOST_KEY_CHECKING=True
 ansible-playbook -i "$inventory" "$here/ansible/pilot-site.yml" \
-  -e "{\"images\":$images,\"registry\":\"$registry\",\"primary_bucket\":\"$primary_bucket\",\"backup_bucket\":\"$backup_bucket\",\"primary_region\":\"$primary_region\",\"backup_region\":\"$backup_region\",\"aws_account_id\":\"$pilot_account\",\"pilot_domain\":\"$domain\"}" 2>&1 | tee "$config/pilot-ansible-$(date -u +%Y%m%dT%H%M%SZ).log"
+  -e "{\"images\":$images,\"registry\":\"$registry\",\"primary_bucket\":\"$primary_bucket\",\"backup_bucket\":\"$backup_bucket\",\"primary_region\":\"$primary_region\",\"backup_region\":\"$backup_region\",\"aws_account_id\":\"$pilot_account\",\"pilot_domain\":\"$domain\",\"phase\":\"$phase\",\"test_bucket\":\"$test_bucket\",\"invites_file\":\"$config/pilot-invites\",\"smtp_file\":\"$config/pilot-ses-smtp.yml\"}" 2>&1 | tee "$config/pilot-ansible-$(date -u +%Y%m%dT%H%M%SZ).log"
 exit "${PIPESTATUS[0]}"

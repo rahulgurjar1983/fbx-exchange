@@ -89,3 +89,47 @@ variable "verifier_host" {
   type    = bool
   default = false
 }
+
+variable "phase" {
+  type = string
+  validation {
+    condition     = contains(["certification", "production"], var.phase)
+    error_message = "phase is certification or production; it has no default."
+  }
+}
+
+variable "cert_ecr_pull" {
+  type    = bool
+  default = true
+}
+
+variable "pilot_domain" {
+  type    = string
+  default = "pilot.fbatchex.com"
+}
+
+variable "tester_addresses" {
+  type = list(string)
+  validation {
+    condition     = alltrue([for a in var.tester_addresses : can(regex("^[^@[:space:]]+@[^@[:space:]]+\\.[^@[:space:]]+$", a))])
+    error_message = "tester_addresses are the testers' addresses; supply them in a tfvars file outside the repository."
+  }
+}
+
+variable "test_bucket" {
+  type    = string
+  default = "fbx-pilot-test-records-688090942172-us-east-1-an"
+  validation {
+    condition     = endswith(var.test_bucket, "-688090942172-${var.primary_region}-an")
+    error_message = "test_bucket is in the pilot account's regional namespace: <name>-688090942172-<primary_region>-an."
+  }
+}
+
+variable "mail_bucket" {
+  type    = string
+  default = "fbx-pilot-mail-688090942172-us-east-1-an"
+  validation {
+    condition     = endswith(var.mail_bucket, "-688090942172-${var.primary_region}-an")
+    error_message = "mail_bucket is in the pilot account's regional namespace: <name>-688090942172-<primary_region>-an."
+  }
+}
