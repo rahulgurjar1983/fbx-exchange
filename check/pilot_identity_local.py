@@ -125,13 +125,17 @@ def password_login(stack, address, password):
 
 
 def enrol(c, after):
-    flow = k.start(c, "settings")
+    status, flow = c.call("GET", "/self-service/settings/browser")
+    if status != 200:
+        return None, f"the settings flow answered {status}: {str(flow)[:200]}"
     secret = next((n["attributes"]["text"]["text"] for n in flow["ui"]["nodes"] if n["attributes"].get("id") == "totp_secret_key"), None)
     if secret is None:
-        return None, None
+        return None, "the settings flow offers no TOTP secret"
     step = k.step_after(after)
     status, answer = k.submit(c, "settings", flow, {"method": "totp", "totp_code": k.totp(secret, step)})
-    return (secret, step) if status == 200 and answer.get("state") == "success" else (None, None)
+    if status != 200 or answer.get("state") != "success":
+        return None, f"adding TOTP answered {status}: {str(answer)[:200]}"
+    return secret, step
 
 
 def second_factor(c, secret, after):
@@ -164,7 +168,7 @@ def funded_user(stack, label, rest_order):
         return None, f"{label} could not sign in: {status}"
     secret, step = enrol(c, 0)
     if secret is None:
-        return None, f"{label} could not enrol TOTP"
+        return None, f"{label} could not enrol TOTP: {step}"
     status, who = c.call("GET", "/sessions/whoami")
     if status != 200 or who.get("authenticator_assurance_level") != "aal2":
         return None, f"{label} did not reach aal2 after enrolling"
@@ -224,8 +228,11 @@ def abandon(stack, keys):
         problems.append("the abandoned address could not register again")
     else:
         c, status, _ = password_login(stack, user["address"], user["password"])
+        secret, step = enrol(c, 0)
         status, session = v1(stack, c, "GET", "/v1/session")
-        if status != 200 or session.get("account") == user["account"]:
+        if secret is None:
+            problems.append(f"the new identity could not enrol TOTP: {step}")
+        elif status != 200 or session.get("account") == user["account"]:
             problems.append(f"the new identity's account is {session.get('account') if isinstance(session, dict) else status}, not a new one")
     check("L.1", "abandon_cancels_open_orders_and_the_new_identity_gets_a_new_account", problems)
 
@@ -257,7 +264,7 @@ def totp_reset(stack, keys):
     else:
         secret, step = enrol(c, user["step"])
         if secret is None or secret == user["secret"]:
-            problems.append("aal2 not reached: no new TOTP secret could be enrolled")
+            problems.append(f"aal2 not reached: no new TOTP secret could be enrolled: {step}")
         else:
             c, status, _ = password_login(stack, user["address"], user["password"])
             status, who, _ = second_factor(c, secret, step)
