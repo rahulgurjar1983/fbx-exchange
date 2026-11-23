@@ -197,7 +197,7 @@ def rollback_follows_the_record(rig):
         problems.append(f"R1 did not stop on host state from before the rollout: {rc} {err[-300:]}")
     if "pilot-wipe.sh" in rig.log() or any(" iam " in l for l in rig.log().splitlines()):
         problems.append("R1 wiped the host or a later R step ran after R1 stopped")
-    (rig.fake / "host-volume").unlink()
+    (rig.fake / "host-volume").unlink(missing_ok=True)
 
     (rig.fake / "images").touch()
     rig.run("full", "W1", COMMIT)
