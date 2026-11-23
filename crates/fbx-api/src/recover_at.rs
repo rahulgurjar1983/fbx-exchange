@@ -4,19 +4,65 @@
 //! came back at an earlier cut; does custody cope?". It is a test fixture, not a recovery
 //! procedure, and it is built only with the `test-util` feature.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use fbx_journal::{Checkpoint, Generation, SegmentKey};
+use fbx_journal::{Body, Checkpoint, Generation, Record, Segment, SegmentKey, walk};
 
 /// The stored segments a recovery at `cut` names as orphaned (spec 1y section 3, step 6).
+///
+/// They are every stored segment the walk from `launch`'s first record reaches past `cut`, in any
+/// generation, and every stored segment of every generation whose first record names `cut` as
+/// its parent: the competing branches there, those an earlier recovery already orphaned too. The
+/// walk takes a branch only when its first record names every other branch's generation, so a
+/// sibling left out would make the walk ambiguous or take another branch.
 #[must_use]
 pub fn orphans(
     store: &BTreeMap<SegmentKey, Vec<u8>>,
     launch: Generation,
     cut: Checkpoint,
 ) -> Vec<SegmentKey> {
-    let _ = (store, launch, cut);
-    Vec::new()
+    let walked = walk(store, Checkpoint::before_launch(launch));
+    let mut out: BTreeSet<SegmentKey> = walked
+        .active
+        .iter()
+        .filter(|key| key.first() > cut.position.seq())
+        .copied()
+        .collect();
+    let mut firsts: BTreeMap<Generation, SegmentKey> = BTreeMap::new();
+    for key in store.keys() {
+        firsts
+            .entry(key.generation())
+            .and_modify(|first| {
+                if key.first() < first.first() {
+                    *first = *key;
+                }
+            })
+            .or_insert(*key);
+    }
+    for (generation, key) in firsts {
+        let branches_at_the_cut = store
+            .get(&key)
+            .and_then(|bytes| first_record(key, bytes))
+            .is_some_and(|record| {
+                matches!(
+                    record.body,
+                    Body::RegionLossRecovery { parent, .. } | Body::FormatUpgrade { parent, .. }
+                        if parent == cut
+                )
+            });
+        if branches_at_the_cut {
+            out.extend(store.keys().filter(|k| k.generation() == generation));
+        }
+    }
+    out.into_iter().collect()
+}
+
+fn first_record(key: SegmentKey, bytes: &[u8]) -> Option<Record> {
+    if let Ok(records) = Segment::parse(&key, bytes) {
+        return records.into_iter().next();
+    }
+    let line = bytes.split(|b| *b == b'\n').next()?;
+    Record::parse_line(std::str::from_utf8(line).ok()?).ok()
 }
 
 #[cfg(test)]
