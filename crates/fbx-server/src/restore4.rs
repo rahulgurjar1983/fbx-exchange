@@ -1,3 +1,4 @@
+#![cfg_attr(not(test), deny(clippy::wildcard_enum_match_arm))]
 //! Restoring a writer from an encoding-4 snapshot (record format 2, section 6): the object's
 //! state, its custody keys filled in and checked against the journal's custody records read in
 //! bounded pages, and the rest of section 6's restore checks by bounded reads.
@@ -83,7 +84,34 @@ pub(crate) async fn restore(db: &mut JournalDb, v: &Value) -> Restored {
             custody: Some(c), ..
         } => (c.clone(), false),
         Body::FormatUpgrade { custody, .. } => (custody.clone(), true),
-        _ => return Ok(Err("its generation starts with no custody terms".to_owned())),
+        Body::Launch { .. }
+        | Body::BookListed
+        | Body::Custody(_)
+        | Body::CustodyBalance(_)
+        | Body::SegmentConfirmed { .. }
+        | Body::ClockSample { .. }
+        | Body::Seal { .. }
+        | Body::SealSkipped { .. }
+        | Body::RegionLossRecovery { .. }
+        | Body::AccountOpened
+        | Body::FaucetCredit { .. }
+        | Body::OrderAccepted { .. }
+        | Body::OrderRejected { .. }
+        | Body::OrderCancelled { .. }
+        | Body::OrderModified { .. }
+        | Body::OrderReplaced { .. }
+        | Body::CancelAll { .. }
+        | Body::Balance { .. }
+        | Body::OrderExpired { .. }
+        | Body::FeeReleased { .. }
+        | Body::RequestQueued { .. }
+        | Body::RequestRefused { .. }
+        | Body::Outcome { .. }
+        | Body::Fill { .. }
+        | Body::Rotation { .. }
+        | Body::Snapshot { .. } => {
+            return Ok(Err("its generation starts with no custody terms".to_owned()));
+        }
     };
     let Some(ledgers) = book.ledgers.as_mut() else {
         return Ok(Err("no custody state".to_owned()));
@@ -228,7 +256,31 @@ async fn scan(
                     return Ok(Err(why));
                 }
             }
-            _ => {
+            Body::Launch { .. }
+            | Body::FormatUpgrade { .. }
+            | Body::BookListed
+            | Body::CustodyBalance(_)
+            | Body::SegmentConfirmed { .. }
+            | Body::ClockSample { .. }
+            | Body::Seal { .. }
+            | Body::SealSkipped { .. }
+            | Body::AccountOpened
+            | Body::FaucetCredit { .. }
+            | Body::OrderAccepted { .. }
+            | Body::OrderRejected { .. }
+            | Body::OrderCancelled { .. }
+            | Body::OrderModified { .. }
+            | Body::OrderReplaced { .. }
+            | Body::CancelAll { .. }
+            | Body::Balance { .. }
+            | Body::OrderExpired { .. }
+            | Body::FeeReleased { .. }
+            | Body::RequestQueued { .. }
+            | Body::RequestRefused { .. }
+            | Body::Outcome { .. }
+            | Body::Fill { .. }
+            | Body::Rotation { .. }
+            | Body::Snapshot { .. } => {
                 return Ok(Err(format!(
                     "a custody kind's record at {} holds no custody event",
                     record.position
@@ -249,7 +301,33 @@ fn markets_of(r: &Record) -> Option<(MarketLimits, &fbx_journal::Limits)> {
         Body::Custody(CustodyEvent::LimitsChanged { limits, .. }) => {
             Some((limits.markets(), limits))
         }
-        _ => None,
+        Body::Launch { .. }
+        | Body::FormatUpgrade { .. }
+        | Body::BookListed
+        | Body::Custody(_)
+        | Body::CustodyBalance(_)
+        | Body::SegmentConfirmed { .. }
+        | Body::ClockSample { .. }
+        | Body::Seal { .. }
+        | Body::SealSkipped { .. }
+        | Body::RegionLossRecovery { .. }
+        | Body::AccountOpened
+        | Body::FaucetCredit { .. }
+        | Body::OrderAccepted { .. }
+        | Body::OrderRejected { .. }
+        | Body::OrderCancelled { .. }
+        | Body::OrderModified { .. }
+        | Body::OrderReplaced { .. }
+        | Body::CancelAll { .. }
+        | Body::Balance { .. }
+        | Body::OrderExpired { .. }
+        | Body::FeeReleased { .. }
+        | Body::RequestQueued { .. }
+        | Body::RequestRefused { .. }
+        | Body::Outcome { .. }
+        | Body::Fill { .. }
+        | Body::Rotation { .. }
+        | Body::Snapshot { .. } => None,
     }
 }
 
@@ -328,7 +406,34 @@ async fn confirmed_at(
     let last = match db.newest_of_kind("segment_confirmed", 0, through).await? {
         Some(r) => match r.body {
             Body::SegmentConfirmed { last, .. } => Some(last),
-            _ => return Ok(Err("a segment_confirmed of another body".to_owned())),
+            Body::Launch { .. }
+            | Body::FormatUpgrade { .. }
+            | Body::BookListed
+            | Body::Custody(_)
+            | Body::CustodyBalance(_)
+            | Body::ClockSample { .. }
+            | Body::Seal { .. }
+            | Body::SealSkipped { .. }
+            | Body::RegionLossRecovery { .. }
+            | Body::AccountOpened
+            | Body::FaucetCredit { .. }
+            | Body::OrderAccepted { .. }
+            | Body::OrderRejected { .. }
+            | Body::OrderCancelled { .. }
+            | Body::OrderModified { .. }
+            | Body::OrderReplaced { .. }
+            | Body::CancelAll { .. }
+            | Body::Balance { .. }
+            | Body::OrderExpired { .. }
+            | Body::FeeReleased { .. }
+            | Body::RequestQueued { .. }
+            | Body::RequestRefused { .. }
+            | Body::Outcome { .. }
+            | Body::Fill { .. }
+            | Body::Rotation { .. }
+            | Body::Snapshot { .. } => {
+                return Ok(Err("a segment_confirmed of another body".to_owned()));
+            }
         },
         None => None,
     };
@@ -403,7 +508,32 @@ async fn baseline_and_fees(
     };
     let opening = match &first.body {
         Body::FormatUpgrade { opening, .. } => *opening,
-        _ => Opening::default(),
+        Body::Launch { .. }
+        | Body::BookListed
+        | Body::Custody(_)
+        | Body::CustodyBalance(_)
+        | Body::SegmentConfirmed { .. }
+        | Body::ClockSample { .. }
+        | Body::Seal { .. }
+        | Body::SealSkipped { .. }
+        | Body::RegionLossRecovery { .. }
+        | Body::AccountOpened
+        | Body::FaucetCredit { .. }
+        | Body::OrderAccepted { .. }
+        | Body::OrderRejected { .. }
+        | Body::OrderCancelled { .. }
+        | Body::OrderModified { .. }
+        | Body::OrderReplaced { .. }
+        | Body::CancelAll { .. }
+        | Body::Balance { .. }
+        | Body::OrderExpired { .. }
+        | Body::FeeReleased { .. }
+        | Body::RequestQueued { .. }
+        | Body::RequestRefused { .. }
+        | Body::Outcome { .. }
+        | Body::Fill { .. }
+        | Body::Rotation { .. }
+        | Body::Snapshot { .. } => Opening::default(),
     };
     for asset in [Asset::Btc, Asset::Eth, Asset::Trx, Asset::Usdt] {
         if i128::try_from(opening.baseline.get(asset)).ok() != Some(ledgers.baseline(asset)) {
@@ -451,7 +581,32 @@ async fn newest(
     Ok(match db.newest_balance(account, name, through).await? {
         Some(r) => match r.body {
             Body::CustodyBalance(b) => (b.available, b.held),
-            _ => (0, 0),
+            Body::Launch { .. }
+            | Body::FormatUpgrade { .. }
+            | Body::BookListed
+            | Body::Custody(_)
+            | Body::SegmentConfirmed { .. }
+            | Body::ClockSample { .. }
+            | Body::Seal { .. }
+            | Body::SealSkipped { .. }
+            | Body::RegionLossRecovery { .. }
+            | Body::AccountOpened
+            | Body::FaucetCredit { .. }
+            | Body::OrderAccepted { .. }
+            | Body::OrderRejected { .. }
+            | Body::OrderCancelled { .. }
+            | Body::OrderModified { .. }
+            | Body::OrderReplaced { .. }
+            | Body::CancelAll { .. }
+            | Body::Balance { .. }
+            | Body::OrderExpired { .. }
+            | Body::FeeReleased { .. }
+            | Body::RequestQueued { .. }
+            | Body::RequestRefused { .. }
+            | Body::Outcome { .. }
+            | Body::Fill { .. }
+            | Body::Rotation { .. }
+            | Body::Snapshot { .. } => (0, 0),
         },
         None => (0, 0),
     })

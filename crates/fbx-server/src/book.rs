@@ -1,3 +1,4 @@
+#![cfg_attr(not(test), deny(clippy::wildcard_enum_match_arm))]
 use std::collections::BTreeMap;
 
 use fbx_core::engine::{
@@ -74,7 +75,33 @@ impl Final {
                 queued_at: Some(q),
                 ..
             } => (*order, *q, Reply::Rejected(*reason)),
-            _ => return None,
+            Body::Launch { .. }
+            | Body::FormatUpgrade { .. }
+            | Body::BookListed
+            | Body::Custody(_)
+            | Body::CustodyBalance(_)
+            | Body::SegmentConfirmed { .. }
+            | Body::ClockSample { .. }
+            | Body::Seal { .. }
+            | Body::SealSkipped { .. }
+            | Body::RegionLossRecovery { .. }
+            | Body::AccountOpened
+            | Body::FaucetCredit { .. }
+            | Body::OrderAccepted { .. }
+            | Body::OrderRejected { .. }
+            | Body::OrderCancelled { .. }
+            | Body::OrderModified { .. }
+            | Body::OrderReplaced { .. }
+            | Body::CancelAll { .. }
+            | Body::Balance { .. }
+            | Body::OrderExpired { .. }
+            | Body::FeeReleased { .. }
+            | Body::RequestQueued { .. }
+            | Body::RequestRefused { .. }
+            | Body::Outcome { .. }
+            | Body::Fill { .. }
+            | Body::Rotation { .. }
+            | Body::Snapshot { .. } => return None,
         };
         Some(Self {
             request: Seq::new(queued_at),
@@ -352,6 +379,7 @@ impl Book {
         }
     }
 
+    #[expect(clippy::too_many_lines, reason = "the match lists every variant")]
     pub(crate) fn pilot_inventory(
         &mut self,
         tx: &mut Tx,
@@ -375,7 +403,32 @@ impl Book {
                     identity,
                     ..
                 } => (rail.clone(), *block, identity.clone()),
-                _ => {
+                CustodyEvent::Pilot(_)
+                | CustodyEvent::DepositAddress { .. }
+                | CustodyEvent::HouseAddress { .. }
+                | CustodyEvent::HouseFunded { .. }
+                | CustodyEvent::ForeignReceived { .. }
+                | CustodyEvent::DepositQuarantined { .. }
+                | CustodyEvent::DepositRemoved { .. }
+                | CustodyEvent::SuspenseCredited { .. }
+                | CustodyEvent::WithdrawalRequested { .. }
+                | CustodyEvent::WithdrawalCancelled { .. }
+                | CustodyEvent::WithdrawalPrepared { .. }
+                | CustodyEvent::WithdrawalSent { .. }
+                | CustodyEvent::WithdrawalBroadcast { .. }
+                | CustodyEvent::WithdrawalCompleted { .. }
+                | CustodyEvent::WithdrawalReopened { .. }
+                | CustodyEvent::WithdrawalPaidTwice { .. }
+                | CustodyEvent::WithdrawalPaidTwiceReversed { .. }
+                | CustodyEvent::WithdrawalFailed { .. }
+                | CustodyEvent::WithdrawalFailureReversed { .. }
+                | CustodyEvent::HouseAdjusted { .. }
+                | CustodyEvent::LimitsChanged { .. }
+                | CustodyEvent::CustodyCursor { .. }
+                | CustodyEvent::KeyCreated { .. }
+                | CustodyEvent::KeyScopesChanged { .. }
+                | CustodyEvent::KeyRevoked { .. }
+                | CustodyEvent::Reconciliation { .. } => {
                     return Err(WriterError::refused(
                         "a pilot deposit that is not a deposit",
                     ));
@@ -406,9 +459,39 @@ impl Book {
             ) => Some(self.custody()?.withdrawal_account(*id)?),
             PilotEvent::HouseAddress { base, .. } => match base.as_ref() {
                 CustodyEvent::HouseAddress { asset, .. } => Some(ledger_id(Ledger::House, *asset)),
-                _ => return Err(WriterError::refused("not a house address")),
+                CustodyEvent::Pilot(_)
+                | CustodyEvent::DepositAddress { .. }
+                | CustodyEvent::HouseFunded { .. }
+                | CustodyEvent::ForeignReceived { .. }
+                | CustodyEvent::DepositQuarantined { .. }
+                | CustodyEvent::DepositCredited { .. }
+                | CustodyEvent::DepositSuspense { .. }
+                | CustodyEvent::DepositRemoved { .. }
+                | CustodyEvent::SuspenseCredited { .. }
+                | CustodyEvent::WithdrawalRequested { .. }
+                | CustodyEvent::WithdrawalCancelled { .. }
+                | CustodyEvent::WithdrawalPrepared { .. }
+                | CustodyEvent::WithdrawalSent { .. }
+                | CustodyEvent::WithdrawalBroadcast { .. }
+                | CustodyEvent::WithdrawalCompleted { .. }
+                | CustodyEvent::WithdrawalReopened { .. }
+                | CustodyEvent::WithdrawalPaidTwice { .. }
+                | CustodyEvent::WithdrawalPaidTwiceReversed { .. }
+                | CustodyEvent::WithdrawalFailed { .. }
+                | CustodyEvent::WithdrawalFailureReversed { .. }
+                | CustodyEvent::HouseAdjusted { .. }
+                | CustodyEvent::LimitsChanged { .. }
+                | CustodyEvent::CustodyCursor { .. }
+                | CustodyEvent::KeyCreated { .. }
+                | CustodyEvent::KeyScopesChanged { .. }
+                | CustodyEvent::KeyRevoked { .. }
+                | CustodyEvent::Reconciliation { .. } => {
+                    return Err(WriterError::refused("not a house address"));
+                }
             },
-            _ => return Err(WriterError::refused("pilot transition is not implemented")),
+            PilotEvent::Deposit { .. } | PilotEvent::Prepared { .. } => {
+                return Err(WriterError::refused("pilot transition is not implemented"));
+            }
         };
         let resolution = match pilot.as_ref() {
             PilotEvent::Kind(PilotKind::AttemptResolved {
@@ -417,7 +500,10 @@ impl Book {
                 occurrence,
                 ..
             }) => Some((*id, *attempt, *occurrence)),
-            _ => None,
+            PilotEvent::Kind(_)
+            | PilotEvent::Deposit { .. }
+            | PilotEvent::Prepared { .. }
+            | PilotEvent::HouseAddress { .. } => None,
         };
         let before = account.map(|account| self.funds([account]));
         let mut next = self
@@ -1135,12 +1221,42 @@ impl Book {
                     self.custody()?.check_fence(*fence)?;
                     base.as_ref()
                 }
-                _ => return Err(WriterError::refused("not a withdrawal_prepared")),
+                fbx_journal::PilotEvent::Kind(_)
+                | fbx_journal::PilotEvent::Deposit { .. }
+                | fbx_journal::PilotEvent::HouseAddress { .. } => {
+                    return Err(WriterError::refused("not a withdrawal_prepared"));
+                }
             },
             _ if self.custody()?.is_mainnet() => {
                 return Err(WriterError::refused("mainnet preparation requires a fence"));
             }
-            _ => event,
+            CustodyEvent::DepositAddress { .. }
+            | CustodyEvent::HouseAddress { .. }
+            | CustodyEvent::HouseFunded { .. }
+            | CustodyEvent::ForeignReceived { .. }
+            | CustodyEvent::DepositQuarantined { .. }
+            | CustodyEvent::DepositCredited { .. }
+            | CustodyEvent::DepositSuspense { .. }
+            | CustodyEvent::DepositRemoved { .. }
+            | CustodyEvent::SuspenseCredited { .. }
+            | CustodyEvent::WithdrawalRequested { .. }
+            | CustodyEvent::WithdrawalCancelled { .. }
+            | CustodyEvent::WithdrawalPrepared { .. }
+            | CustodyEvent::WithdrawalSent { .. }
+            | CustodyEvent::WithdrawalBroadcast { .. }
+            | CustodyEvent::WithdrawalCompleted { .. }
+            | CustodyEvent::WithdrawalReopened { .. }
+            | CustodyEvent::WithdrawalPaidTwice { .. }
+            | CustodyEvent::WithdrawalPaidTwiceReversed { .. }
+            | CustodyEvent::WithdrawalFailed { .. }
+            | CustodyEvent::WithdrawalFailureReversed { .. }
+            | CustodyEvent::HouseAdjusted { .. }
+            | CustodyEvent::LimitsChanged { .. }
+            | CustodyEvent::CustodyCursor { .. }
+            | CustodyEvent::KeyCreated { .. }
+            | CustodyEvent::KeyScopesChanged { .. }
+            | CustodyEvent::KeyRevoked { .. }
+            | CustodyEvent::Reconciliation { .. } => event,
         };
         let CustodyEvent::WithdrawalPrepared {
             id, attempt, kind, ..
@@ -1747,7 +1863,12 @@ impl Book {
                     },
                     Reply::Queued { .. } => Body::RequestQueued { order: id, request },
                     Reply::Rejected(reason) => refused(id, request, reason, None, reference),
-                    ref other => return Err(WriterError::unexpected(format!("{other:?}"))),
+                    other @ (Reply::Accepted { .. }
+                    | Reply::Cancelled { .. }
+                    | Reply::Done
+                    | Reply::CancelAll { .. }) => {
+                        return Err(WriterError::unexpected(format!("{other:?}")));
+                    }
                 };
                 tx.push(Some(account), body)?;
                 self.balances(&before, tx, true)?;
@@ -1856,7 +1977,14 @@ impl Book {
                 reference,
                 reason,
             },
-            ref other => return Err(WriterError::unexpected(format!("{other:?}"))),
+            other @ (Reply::Cancelled { .. }
+            | Reply::Modified { .. }
+            | Reply::Replaced { .. }
+            | Reply::Done
+            | Reply::Queued { .. }
+            | Reply::CancelAll { .. }) => {
+                return Err(WriterError::unexpected(format!("{other:?}")));
+            }
         };
         let position = tx.push(Some(place.account), body)?;
         if self
@@ -1891,7 +2019,13 @@ impl Book {
                 request: QueuedRequest::Cancel,
             },
             Reply::Rejected(reason) => refused(id, QueuedRequest::Cancel, reason, None, None),
-            ref other => return Err(WriterError::unexpected(format!("{other:?}"))),
+            other @ (Reply::Accepted { .. }
+            | Reply::Modified { .. }
+            | Reply::Replaced { .. }
+            | Reply::Done
+            | Reply::CancelAll { .. }) => {
+                return Err(WriterError::unexpected(format!("{other:?}")));
+            }
         };
         tx.push(Some(account), body)?;
         self.balances(&before, tx, true)?;
@@ -2105,7 +2239,7 @@ impl Book {
         }
         let reference = match recorded {
             RecordedOutcome::Clear { price, .. } => Some(price),
-            _ => self.reference,
+            RecordedOutcome::NoTrade | RecordedOutcome::Hold(_) => self.reference,
         };
         let answers = self.drain(tx, reference)?;
         Ok(Settled { outcome, answers })
