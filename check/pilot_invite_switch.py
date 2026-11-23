@@ -105,9 +105,12 @@ def switch(run, image):
             listed, mounted, env = invites_of(m)
             if listed or mounted:
                 problems.append("with invites_enforced=false the exchange still reads or mounts the invite list")
-            missing = [k for k in pilot_compose.IDENTITY_SETTINGS if k != "FBX_REGISTRATION_INVITES" and k not in env]
-            if missing:
-                problems.append(f"with invites_enforced=false the exchange also lost {missing}")
+            unit, error = merged(pilot_compose.ORDER)
+            if error is None:
+                want_env = {k: v for k, v in (unit["services"]["exchange"].get("environment") or {}).items() if k != "FBX_REGISTRATION_INVITES"}
+                if env != want_env:
+                    changed = sorted(k for k in set(env) | set(want_env) if env.get(k) != want_env.get(k))
+                    problems.append(f"with invites_enforced=false the exchange's environment differs from the unit's in more than the invite list: {changed}")
     if pilot_play.sh(host.name, f"cmp -s /repo/deploy/aws/{OVERLAY} /opt/fbx/deploy/{OVERLAY}", check=False).returncode != 0:
         problems.append(f"the play did not copy {OVERLAY} to /opt/fbx/deploy")
     m, error = merged(pilot_compose.ORDER)
