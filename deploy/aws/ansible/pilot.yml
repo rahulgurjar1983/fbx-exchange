@@ -64,8 +64,11 @@
         mode: "{{ item.mode | default('0644') }}"
       loop:
         - { src: "{{ deploy }}/compose.yaml", dest: compose.yaml }
+        - { src: "{{ deploy }}/compose.identity.yaml", dest: compose.identity.yaml }
+        - { src: "{{ deploy }}/compose.invites.yaml", dest: compose.invites.yaml }
         - { src: "{{ aws }}/compose.cert.yaml", dest: compose.cert.yaml }
         - { src: "{{ aws }}/compose.pilot.yaml", dest: compose.pilot.yaml }
+        - { src: "{{ aws }}/compose.pilot-identity.yaml", dest: compose.pilot-identity.yaml }
       notify: Restart the stack
 
     - name: The pilot's site file
