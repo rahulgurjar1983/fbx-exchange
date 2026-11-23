@@ -283,23 +283,62 @@ existing test: the lint is off for test code (Part B), so no test arm needs an e
 
 **Every flagged arm is listed in full**, so a new variant fails the build (E0004). That covers all
 90 library arms left after slice 1 in the three crates (100 in run 1, less the 10 `Asset` arms
-slice 1 removes), with 1,316 variants: 1,346 less those 30. It includes the 12 arms that round 2
-kept because they refuse. They add 295 variants (`record.rs:578`, 18; `custody_kinds.rs:758`,
+slice 1 removes). Clippy's text for them names 1,316 variants (1,346 less those 30), and 1,311 are
+listed: rustc reports 5 of them unreachable (decision 1, below). It includes the 12 arms that round 2
+kept because they refuse. They add 294 variants (`record.rs:578`, 17; `custody_kinds.rs:758`,
 `:794`, `:1913`, 70; `book.rs:375`, `:406`, 53; `ledgers.rs:1793`, `:2790`, 51; `history.rs:207`,
 26; `restore4.rs:86`, `:231`, `:331`, 77; summed from the site list). No `#[expect]` or `#[allow]`
 of this lint is added anywhere, and no helper needs lifting out of `ledgers.rs:2784`: its nested
 `PilotEvent` match is simply listed.
 
+**The listings as compiled.** Slice 2's first try, built from clippy's text alone, failed the
+workspace clippy gate. So every listing of slices 2 to 6 was then compiled once, on slice 1's tree
+(`$E/spec1v-spike-b-all.txt`, with its raw runs in `spec1v-spike-b-runs/`). With the five decisions
+below, `cargo +1.96.0 clippy --workspace --all-targets --locked -j 2 -- -D warnings` exits 0 on it.
+
+1. **A variant rustc reports unreachable is left out of the list.** Earlier unguarded arms already
+   match all its values, so `unreachable_patterns` (denied by `-D warnings`) refuses it. A new
+   variant still fails the build at the list (E0004). Five on main: `record.rs:578`
+   `Self::Launch { .. }` (the `custody: None` and `Some` arms above); `custody_kinds.rs:729`
+   `Self::CustodyCursor { .. }` (the arm at `:709` binds every field); `book.rs:408` and
+   `ledgers.rs:1681` `PilotEvent::Kind(_)` (the `PilotKind` arms above); `encoding4.rs:250`
+   `Value::Bool(_)` (the `Bool(true)` and `Bool(false)` arms above).
+2. **A function the list pushes past clippy's 100 lines** gets `#[expect(clippy::too_many_lines,
+   reason = "the match lists every variant")]`, as `fbx-api/src/http.rs:2649` already does. Splitting
+   the function was rejected: it moves record and money code for a line count, in a bigger and
+   riskier diff. Raising the threshold in clippy's config was rejected because it is global. An
+   `expect` fails the build once the function is short again, so it cannot go stale. This is an
+   `expect` of `too_many_lines`, not of the wildcard lint, so the scan does not object to it. Seven on
+   main, lines before and after: `kinds.rs:191` `check_kinds`, 93 to 119; `kinds.rs:348`
+   `to_value`, 97 to 106; `record.rs:493` `to_value_without_book`, 86 to 104; `book.rs:352`
+   `pilot_inventory`, 95 to 153; `ledgers/history.rs:126` `book_history`, 56 to 105; `replay.rs:602`
+   `again`, 92 to 107; `replay.rs:747` `request_of`, 93 to 115.
+3. **A catch-all that binds a name is written `name @ (A | B ..)`.** Clippy's own text,
+   `other @ A | other @ B ..`, fails `clippy::unnested_or_patterns` (in `pedantic`, denied), and this
+   nested form is the one that lint asks for. It matches the same values, and the body is unchanged.
+   Rejected: an `#[expect]` at each of the nine matches, for a form the lint already says how to
+   write; and dropping the name, which changes the bodies.
+4. **`ref` goes.** At `book.rs`'s three `ref other` arms clippy's text binds `other` without `ref`.
+   It compiles, and the bodies only print `other` with `{other:?}`, so the list takes clippy's text.
+5. **How a code commit is made.** `cargo +1.96.0 clippy --fix --allow-dirty --lib -p fbx-core -p
+   fbx-journal -p fbx-server --locked -j 2 -- -W clippy::wildcard_enum_match_arm` applies nothing:
+   every suggestion is `MaybeIncorrect` (91 of 91), and `cargo fix` applies only `MachineApplicable`
+   ones. So each slice's code commit is made by `$E/spec1v-spike-b-apply.py`. It reads that clippy
+   run with `--message-format=json`, writes each suggestion into the slice's files, and is followed by
+   decisions 1, 2 and 3 and `cargo fmt --all`. The script stays with the evidence, outside the repo.
+
 **One listing rule for slices 2 to 6:**
 
-- Each new list is clippy's `help: try:` text for that arm, from the site list.
+- Each new list is clippy's `help: try:` text for that arm, less any variant rustc reports
+  unreachable there (decision 1).
 - Every guarded arm stays where it is, above the new list: `book.rs:1145` (`_ if
   self.custody()?.is_mainnet() =>`, above `:1148`), `record.rs:841` (`_ if self.format ==
   RecordFormat::Two && ..`, above `:847`) and `ledgers.rs:3700-3701` (above `:3704`). A guarded
   arm does not count toward exhaustiveness, so a new variant still fails the build at the list.
-- A catch-all that binds a name keeps it, in clippy's form (`other @ A | other @ B ..`, or with
-  `ref`), with its body unchanged: `custody_kinds.rs:600`, `:1726` and `:2127`; `error.rs:83` and
-  `:94`; `book.rs:1755`, `:1864` and `:1899` (`ref other`); `encoding4.rs:1043`.
+- A catch-all that binds a name keeps it, nested as `other @ (A | B ..)` (decision 3), with its body
+  unchanged: `custody_kinds.rs:600`, `:1726` and `:2127`; `error.rs:83` and `:94`; `book.rs:1755`,
+  `:1864` and `:1899`; `encoding4.rs:1043`. The three `book.rs` arms lose their `ref`, as clippy's
+  text has it (decision 4).
 
 **The deny line** is `#![cfg_attr(not(test), deny(clippy::wildcard_enum_match_arm))]` (spike 3). It
 goes on line 3 of the `lib.rs` of fbx-core, fbx-journal and fbx-server. While a crate is part done,
@@ -311,18 +350,19 @@ crate moves the line to `lib.rs`.
 
 | File (and child modules) | Arms listed | Variants listed |
 | --- | --- | --- |
-| fbx-journal `record.rs` | 5 | 113 |
+| fbx-journal `record.rs` | 5 | 112 |
 | fbx-journal `kinds.rs` | 5 | 94 |
 | fbx-journal `walk.rs` | 4 | 99 |
-| fbx-journal `custody_kinds.rs` (with `pilot.rs`) | 17 | 248 |
-| fbx-server `encoding4.rs` | 14 | 87 |
+| fbx-journal `custody_kinds.rs` (with `pilot.rs`) | 17 | 247 |
+| fbx-server `encoding4.rs` | 14 | 86 |
 | fbx-server `error.rs`, `writer.rs` | 6 | 55 |
 | fbx-server `replay.rs` | 5 | 107 |
-| fbx-server `book.rs` (after slice 1) | 11 | 134 |
+| fbx-server `book.rs` (after slice 1) | 11 | 133 |
 | fbx-server `restore4.rs` | 6 | 156 |
-| fbx-server `ledgers.rs` (with `history.rs`, `state4.rs`) | 17 | 223 |
+| fbx-server `ledgers.rs` (with `history.rs`, `state4.rs`) | 17 | 222 |
 
-The sums are 31 arms and 554 variants in fbx-journal, and 59 arms and 762 variants in fbx-server.
+The sums are 31 arms and 552 variants in fbx-journal, and 59 arms and 759 variants in fbx-server:
+90 arms and 1,311 variants, counted on the compiled tree by `$E/spec1v-spike-b-count.py`.
 `encoding4/tests.rs:1042` and the three `ledgers.rs` test arms stay as they are, under
 `cfg(test)`.
 
@@ -335,12 +375,14 @@ files on edits it in its test commit. It runs two parts:
 1. **The probe.** Round 2's hand-run probe (`$E/spec1v-spike-r2.txt`) is a child module file,
    `wildcard_probe.rs`, with `mod wildcard_probe;` in the host. It holds a `#[derive(Debug, Clone,
    Copy)]` enum of three documented variants and a `#[must_use]` fn that matches one variant and
-   `_`, both `pub(crate)` with `#[allow(dead_code, reason = "a probe no caller uses")]`. For each
+   `_`, both `pub(crate)` with `#[expect(dead_code, reason = "a probe no caller uses")]`. For each
    host, `cargo +1.96.0 clippy -p <crate> --lib --locked --color never -- -D warnings` runs three
    cases. *bare* must fail, with the wildcard lint as its only error. *control*, with the host's
    deny line removed, must pass. *clean*, with no probe, must pass. Measured with the exact
    `cfg_attr` line in round 4 (`$E/spec1v-r4-probe-run.sh`, `spec1v-r4-probe.py`, output
-   `spec1v-r4-probe.txt`), with `-j 2` added:
+   `spec1v-r4-probe.txt`), with `-j 2` added. The probe says `expect`, not round 4's `allow`, because
+   the workspace denies `clippy::allow_attributes`: round 4 ran on a tree from before 566ef079 (spec
+   1t slice 4), which added that deny, and slice 2's first `allow` probe failed on it.
 
    | Host | Case | Exit | Errors |
    | --- | --- | --- | --- |
@@ -482,8 +524,9 @@ B1 to B3 rest on CI steps that fail hard if `cargo +1.96.0` or clippy is missing
 ## Slices and order
 
 Each slice is one pull request and green on its own. Its tests are committed first and fail, and
-the code follows in a second commit. Sizes count changed lines, at one line per listed variant
-(the worst case), plus one removed `_ =>` line per arm.
+the code follows in a second commit. Sizes count changed lines. For slices 2 to 6 they are the
+compiled spike's changed lines per file (`$E/spec1v-spike-b-runs/trial-all.diff`), plus the test
+commit and the moved deny lines.
 
 1. **Part A** (A1 to A6): two functions (about 40 lines), ten sites down from 4 lines to about 1
    (about −30), row 3 (+3), `Holding::side` and `:1012-1015` (about 20), and `book/tests.rs`
@@ -493,20 +536,20 @@ the code follows in a second commit. Sizes count changed lines, at one line per 
    the scan about 70, as its draft is 71 lines; the script is 81 lines today, `wc -l <
    check/lints_deny.py`), with hosts fbx-core `lib.rs`, `record.rs` and `kinds.rs`, and its README
    Verify row ("Lints stop a plain build", `README.md:481`) reworded to name the wildcard lint.
-   Code commit: the three deny lines, and 10 arms listed (207 variants, 10 `_ =>` lines removed).
-   About 345 lines.
+   Code commit: the three deny lines, and 10 arms listed (206 variants, 10 `_ =>` lines removed),
+   with 3 functions under decision 2. About 340 lines.
 3. **fbx-journal `walk.rs` and `custody_kinds.rs`.** Test commit: `WILDCARD_HOSTS` gets
    fbx-journal's `lib.rs` in place of `record.rs` and `kinds.rs` (review round 3, finding 5). On
    the commit before, `lib.rs` has no deny line, so the family is red. Code commit: the deny line
-   moves from the two module files to `lib.rs`, and 21 arms are listed (347 variants). About 375
+   moves from the two module files to `lib.rs`, and 21 arms are listed (346 variants). About 370
    lines.
 4. **fbx-server `encoding4.rs`, `error.rs`, `writer.rs` and `replay.rs`**: hosts are the four
-   module files, with 25 arms listed (249 variants). About 280 lines.
-5. **fbx-server `book.rs` and `restore4.rs`**: two more module hosts, with 17 arms listed (290
-   variants). About 310 lines.
+   module files, with 25 arms listed (248 variants). About 285 lines.
+5. **fbx-server `book.rs` and `restore4.rs`**: two more module hosts, with 17 arms listed (289
+   variants). About 325 lines.
 6. **fbx-server `ledgers.rs`**, with `history.rs` and `state4.rs`. Test commit: `WILDCARD_HOSTS`
    gets fbx-server's `lib.rs` in place of its six module hosts. Code commit: the deny line moves to
-   `lib.rs`, and 17 arms are listed (223 variants). About 245 lines.
+   `lib.rs`, and 17 arms are listed (222 variants). About 250 lines.
 
 Order: 1, 2, 3, 4, 5, 6. Slice 5 comes after slice 1, which removes `book.rs`'s 10 `Asset` arms.
 Slices 2 to 4 do not depend on slice 1.
