@@ -1,0 +1,17 @@
+diff --git a/cmd/bucket-metadata-sys.go b/cmd/bucket-metadata-sys.go
+index 20be4ff..1c81724 100644
+--- a/cmd/bucket-metadata-sys.go
++++ b/cmd/bucket-metadata-sys.go
+@@ -487,7 +487,11 @@ func (sys *BucketMetadataSys) GetConfig(ctx context.Context, bucket string) (met
+ 		return meta, false, err
+ 	}
+ 	sys.Lock()
+-	sys.metadataMap[bucket] = meta
++	if cur, ok := sys.metadataMap[bucket]; ok {
++		meta = cur
++	} else {
++		sys.metadataMap[bucket] = meta
++	}
+ 	sys.Unlock()
+ 
+ 	return meta, true, nil

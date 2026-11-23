@@ -37,11 +37,17 @@ lease, and segment storage in a write-once S3 bucket.
   defined segment not yet in the bucket, in order, and defines and puts the next one.
 
 The tests need `PostgreSQL` 17 and `MinIO` and fail without them. Each test leaves its database and bucket behind, so start both fresh before every full run: `env=$(check/test_env.sh) && eval "$env"` (it fails hard if a tool is missing or a service does not start) starts them in memory and sets the four `FBX_TEST_*` variables. Each checkout gets its own `PostgreSQL` container and `MinIO` on free ports, so two worktrees can run the tests at once; `check/test_env.sh stop` removes them, and `check/test_env_parallel.sh` proves it. The commands below are the same setup by hand, on fixed ports. `MinIO` stopped publishing
-images in October 2025 and is archived, so build its last release from source (Go 1.24):
+images in October 2025 and is archived, so build its last release from source with Go 1.24.13
+(the recipe stops on any other version), from the repo root. It sets the Go build settings that
+change the bytes itself, so a `GOFLAGS` or `GOAMD64` in your shell does not reach the build. The build applies `check/minio-getconfig-race.patch`: without it, a bucket
+listed while it is being made can lose its Object Lock in the cache of `MinIO` (#179, spec 1w). The
+build is reproducible, and `check/test_env.sh` refuses any binary whose sha256 is not
+`ac0e948b4a1a1bbeab417ae50468a0a20d4f211f516576df7fd1042a14ef5fcb`:
 
 ```sh
-git clone --depth 1 --branch RELEASE.2025-10-15T17-29-55Z https://github.com/minio/minio.git
-cd minio && test "$(git rev-parse HEAD)" = 9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a && CGO_ENABLED=0 go build -trimpath -o ~/.local/bin/minio .
+fbx="$(pwd)" && src="$(mktemp -d)/minio" && git clone --depth 1 --branch RELEASE.2025-10-15T17-29-55Z https://github.com/minio/minio.git "$src"
+cd "$src" && test "$(git rev-parse HEAD)" = 9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a && git apply "$fbx/check/minio-getconfig-race.patch" && test "$(GOTOOLCHAIN=local go version | cut -d ' ' -f 3)" = go1.24.13 && env GOFLAGS= GOEXPERIMENT= CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOAMD64=v1 GOTOOLCHAIN=local go build -trimpath -o ~/.local/bin/minio . && cd "$fbx"
+echo "ac0e948b4a1a1bbeab417ae50468a0a20d4f211f516576df7fd1042a14ef5fcb  $HOME/.local/bin/minio" | sha256sum -c -
 mkdir -p /dev/shm/fbx-minio
 MINIO_ROOT_USER=fbxtest MINIO_ROOT_PASSWORD=fbxtest-secret ~/.local/bin/minio server /dev/shm/fbx-minio --address 127.0.0.1:9100 &
 export FBX_TEST_S3_ENDPOINT=http://127.0.0.1:9100 FBX_TEST_S3_ACCESS_KEY=fbxtest FBX_TEST_S3_SECRET_KEY=fbxtest-secret
