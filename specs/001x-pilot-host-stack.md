@@ -1,7 +1,7 @@
 # Spec 1x: the pilot host stack for a testnet-first pilot
 
-Status: plan, draft 3, 2026-11-23, after Codex review rounds 1 (13 findings) and 2 (4 partly fixed,
-3 new), all taken; section 11.
+Status: plan, draft 4, 2026-11-23, after Codex review rounds 1 (13 findings), 2 (4 partly fixed, 3
+new) and 3 (3 new), all taken; section 11.
 Gap map item 5 (spec 1p slice 9d plus the host parts of spec 1l). It changes no market rule, no
 record kind and no API route. Every line cited was read at `8a996579` (main). Spike output is saved,
 sanitized and timestamped, in `/home/oem/claude/fbx-next/design-review-2026-11-18/plan1x-spikes/`
@@ -141,7 +141,7 @@ and Kratos database; a new master key, CSRF key, Kratos secrets and SMTP key; th
 the certification role; and `phase=production`. Kratos identities, sessions, test API keys and the
 invite list are not carried over. The DNS name is reused (owner question 6). The mainnet plan, not
 this one, adds the verifier, replication checks and production retention; this plan lists them only
-as preconditions. After the cutover the test bucket is emptied and deleted (section 7, step R6).
+as preconditions. After the cutover the test bucket is emptied and deleted (section 7, step R4).
 
 ## 5. The SMTP key lifecycle
 
@@ -180,30 +180,40 @@ It is red on its own: its self-test plants the value in a fixture of each path t
 
 ## 6. Identity on the host for testers
 
+Accounts are keyed by Kratos identity id (`crates/fbx-api/src/keys.rs:1179` `account_of` and
+`:1210` `account_for`, which read `SELECT account, state FROM account WHERE identity = $1` at
+`:1185` and `:1226`), so a reset that keeps the identity keeps the account. Kratos's side of both resets was
+pinned on an identity **with TOTP enrolled** (`spikes/16-kratos-enrolled-totp-recovery.txt`,
+Kratos v26.2.0 without `--dev`): before any reset, a password-only session is `aal1` and `whoami`
+gives 403 until the TOTP step makes it `aal2`.
+
 - **Lost TOTP device: the account is kept.** `deploy/aws/pilot-reset-identity.sh totp <address>`
-  calls Kratos's admin route `DELETE /admin/identities/<id>/credentials/totp` inside the stack over
-  SSH (the route exists in v26.2.0: `spikes/14-kratos-session-expiry-and-totp-removal.txt`). The
-  tester signs in with the password and enrols a new device; the identity, and so the exchange
-  account, stay the same (accounts are keyed by Kratos identity id: `crates/fbx-api/src/keys.rs:1179`
-  `account_of`, `:1210` `account_for`).
+  calls `DELETE /admin/identities/<id>/credentials/totp` inside the stack over SSH. Pinned: 204;
+  the identity keeps only `password`; a password sign-in is `aal1` and `whoami` gives 200; the
+  tester re-enrols (a new secret), and password plus the new TOTP is `aal2`; the identity id is
+  unchanged. Check L.2 proves the same exchange account and balance afterwards.
 - **Lost password: the account is kept.** Recovery is off (`kratos.yml:55-56`).
-  `pilot-reset-identity.sh password <address>` sets a one-time random password with Kratos's admin
-  `PUT /admin/identities/<id>` (pinned: the old password then gives 400, the new one 200, the id is
-  unchanged: `spikes/15-kratos-admin-temporary-password.txt`), tells the tester by phone, and the
-  tester changes it in the page's settings at the first sign-in.
+  `pilot-reset-identity.sh password <address>` sets a one-time random password with
+  `PUT /admin/identities/<id>`. Pinned: 200; `password` and `totp` both kept; the old password gives
+  400; the new one gives `aal1`, `whoami` 403, then the kept TOTP device gives `aal2`; the identity
+  id is unchanged. The operator tells the tester by phone and the tester changes the password in
+  the page's settings at the first sign-in. A tester who lost both runs both resets. Check L.3.
 - **Reset: the old account is abandoned.** Only at the tester's request for a fresh account,
   `pilot-reset-identity.sh abandon <address>`:
-  1. cancels the old account's open orders first: the tester, signed in, sends
-     `DELETE /v1/orders` (`crates/fbx-api/src/http.rs:2332`, `cancel_all`) from the page;
-  2. checks `GET /v1/orders/open` (`http.rs:2331`) for that account is empty, and stops if not;
-  3. deletes the identity. The address stays invited and the tester registers again, which makes
-     a **new** account (`account_for` gives a new random id to an identity with none).
-  The tester is told before step 3 that the old account's faucet balance is lost. Check 5.8 proves
-  the old account has no open orders and the new identity maps to a different account.
+  1. the tester, signed in, sends `DELETE /v1/orders` (`crates/fbx-api/src/http.rs:2332`,
+     `cancel_all`) from the page;
+  2. the script checks the tester's own `GET /v1/orders/open` (`http.rs:2331`) is empty, and stops
+     if not;
+  3. it deletes the identity. The address stays invited; registering again makes a **new** account
+     (`account_for` gives a new random id to an identity with none).
+  The tester is told before step 3 that the old account's faucet balance is lost. This is
+  destructive, so it is proved only on a local disposable stack (check L.1), never on the host.
 - **Sessions.** A session lasts 24 hours (`kratos.yml:66`); the page says so. Two separate checks:
-  admin revocation (5.9) and real expiry (5.10). Expiry is tested on a controlled certification
-  deployment with `session.lifespan` lowered to `2m` by a play variable, never the shared host's
-  value: a session that answers `whoami` with 200 answers 401 after the lifespan, and the page shows
+  admin revocation (5.9: `pilot-reset-identity.sh revoke <address>` calls
+  `DELETE /admin/identities/<id>/sessions`; pinned: 204, the revoked token's `whoami` 401, a new
+  sign-in 200: `spikes/17-kratos-admin-session-revocation.txt`) and real expiry (5.10). Expiry is
+  tested on the pilot host before testers are invited, with `session.lifespan` lowered to `2m` by
+  a play variable and put back to `24h` after: a session that answers `whoami` with 200 answers 401 after the lifespan, and the page shows
   signed out. Pinned locally with lifespan `1m`: 200 at 09:05:14Z, 401 at 09:06:22Z
   (`spikes/14-…`). No Kratos clock-injection setting was tried; the lowered lifespan is the way.
 - **Host state.** Two paths only, never mixed:
@@ -231,16 +241,22 @@ Each step runs only when the gate before it passes. Rollback is the R list below
 | W8 | `pilot-play.sh <commit>` with `phase=certification`, `FBX_PILOT_DOMAIN=pilot.fbatchex.com` | `dig +short pilot.fbatchex.com` equals the Elastic IP **before** the play starts Caddy; then `curl` gives `200` with `ssl_verify_result` 0 | US$0.00 | R1 |
 | W9 | Caddy asks Let's Encrypt for a certificate (inside W8) | as W8 | US$0.00 | none |
 
-**Rollback, in this order** (each R step runs only when the one before it passed its gate):
+**Rollback, in this order.** Rollback may start after any failed step, so every R step first asks
+whether its write happened. If it did not, the step does nothing and its gate passes on the absent
+resource; the next step then runs. No R step assumes a later W step ran.
 
-| Step | Action | Gate |
-|---|---|---|
-| R1 | Host: the **wipe** path of section 6, "Host state" | `systemctl is-active fbx-pilot` says `inactive`; neither the `fbx_postgres` volume nor `/opt/fbx/state` exists |
-| R2 | Revoke every SMTP key: section 5 step 5 for each key | `aws iam list-access-keys --user-name fbx-pilot-ses-smtp` lists none. Before R5, because Terraform cannot delete a user that still holds keys |
-| R3 | Delete the parent delegation: `aws --profile default route53 change-resource-record-sets` `DELETE` of the same NS record | `dig +short NS pilot.fbatchex.com @1.1.1.1` empty after the record's TTL. Before R5, so the parent never points at a deleted zone |
-| R4 | Empty the test bucket and the mail bucket: writers already stopped (R1, and the receipt rule set made inactive with `aws ses set-active-receipt-rule-set` and no name); wait for retention plus lifecycle; delete versions still locked only after their retention date with `aws s3api delete-object --version-id` | `aws s3api list-object-versions` shows 0 versions and 0 delete markers in each |
-| R5 | Remove the resources from code; `pilot-tf.sh plan`, then `apply` | `pilot-tf.sh plan -detailed-exitcode` exits 0 |
-| R6 | `aws ecr batch-delete-image` for the tag | `aws ecr list-images` shows none for it |
+| Step | Undoes | Happened if | Undo | Gate (an absent resource passes) |
+|---|---|---|---|---|
+| R1 | W8 | `ssh` to the host finds `/opt/fbx/phase`, or `docker volume inspect fbx_postgres` succeeds, or `/opt/fbx/state` exists | the **wipe** path of section 6, "Host state" | `systemctl is-active fbx-pilot` is not `active`; no `fbx_postgres` volume; no `/opt/fbx/state` |
+| R2 | W6 | `aws iam get-user --user-name fbx-pilot-ses-smtp` succeeds and `aws iam list-access-keys --user-name fbx-pilot-ses-smtp` lists a key; `~/.config/fbx/pilot-ses-smtp.yml` exists | section 5 step 5 for each key; `shred -u` the local file | no user, or a user with no key; no local file. Before R5: Terraform cannot delete a user that holds keys |
+| R3 | W3 | `aws --profile default route53 list-resource-record-sets --hosted-zone-id Z10157617EFPV9KWVD16` lists `pilot.fbatchex.com.` NS | `change-resource-record-sets` `DELETE` of that exact record | the listing has no such record, and `dig +short NS pilot.fbatchex.com @1.1.1.1` is empty after the TTL. Before R5, so the parent never points at a deleted zone |
+| R4 | the buckets made in W2 and the records written after W8 | `aws s3api head-bucket` succeeds on the test bucket or the mail bucket | make the receipt rule set inactive (`aws ses set-active-receipt-rule-set` with no name) if it is active; writers are already stopped (R1); wait for retention plus lifecycle; delete versions still locked only after their retention date with `aws s3api delete-object --version-id` | for each bucket: it does not exist, or `list-object-versions` shows 0 versions and 0 delete markers |
+| R5 | W2 (and W5, whose identities Terraform holds) | `pilot-tf.sh state list` names any resource this plan added | remove them from code; `pilot-tf.sh plan`, then `apply` | `pilot-tf.sh plan -detailed-exitcode` exits 0 and `state list` names none of them |
+| R6 | W1 | `aws ecr describe-images --image-ids imageTag=<commit>` succeeds in any of the four repositories | `aws ecr batch-delete-image` for that tag in each | `describe-images` fails with `ImageNotFoundException` in all four |
+
+W4, W7 and W9 write nothing this plan must undo: W4 and W7 are reads, and W9's certificate lives in
+`/opt/fbx/caddy`, which R1's host wipe leaves for the next play (a re-issue would count against
+Let's Encrypt's limits).
 
 **Sum added: about US$0.55 a month.** If spike 3 forces `t3.medium`: plus US$15.18
 (US$0.0416 − US$0.0208, × 730 h).
@@ -304,10 +320,11 @@ inside it, the play's secret and invite tasks only).
 | 4.8 | `certification_role_pulls_only_the_pilot_repositories` (mock plan; live: `simulate-principal-policy` of `ecr:BatchGetImage` on the four repositories allowed and on another repository denied) | no ECR grant |
 
 **Slice 5: the smoke from outside** (`check/pilot_smoke.py <origin>`, from the build machine).
-Each check has a self-test against a recorded stub host, and a **break**: a change to a controlled
-certification deployment that makes that one check red with the named line, then a restore. The
-breaks run in slice 6, one at a time, before testers are invited; each restore is followed by a
-full green run.
+Only non-destructive checks run here, so the host's final state is green. Each check has a
+self-test against a recorded stub host, and a **break**: a change to the pilot host, before testers
+are invited, that makes that one check red with the named line, then a restore. The breaks run in
+slice 6, one at a time; each restore is followed by a full green run. Number 5.8 is not used: the
+destructive abandon check moved to slice 7 (L.1).
 
 | # | Check | Break | Expected red line | Restore |
 |---|---|---|---|---|
@@ -318,14 +335,31 @@ full green run.
 | 5.5 | `a_sells_b_buys_and_both_see_the_fill_and_balances` | play with `FBX_SEAL_INTERVAL_MS=600000` | `FAIL 5.5: no fill in either history within 60 s` | replay with the phase value |
 | 5.6 | `kratos_admin_and_inner_ports_are_closed_from_outside` (TCP 4433, 4434, 5432, 8025, 8080, 8081; the 2.5 paths by HTTPS) | a break overlay publishing 4434 on the host and a security-group rule for 4434 from the operator's `/32` only | `FAIL 5.6: 4434 accepts a connection` | remove the overlay and the rule; `describe-security-groups` shows three rules |
 | 5.7 | `live_bounds_match_the_plan` (security-group rules: 80, 443, and 22 from one `/32`; host `ss -tlnp` and `docker ps`: only 80, 443, 22 outside loopback) | `aws ec2 authorize-security-group-ingress` tcp 8443 from the operator's `/32` | `FAIL 5.7: unexpected rule tcp 8443` | `revoke-security-group-ingress` of that rule |
-| 5.8 | `abandon_cancels_open_orders_and_the_new_identity_gets_a_new_account` (smoke-b places a resting order, runs `abandon`, registers again) | delete smoke-b's identity with `kratos delete identity` directly, skipping step 1 | `FAIL 5.8: the old account has 1 open order` | none possible for that account (no session); it stays on the test journal, and the next run uses a new smoke-b identity |
 | 5.9 | `revoked_session_signs_out_and_sign_in_works_again` | `pilot-reset-identity.sh` revoke aimed at smoke-a's id while the check watches smoke-b | `FAIL 5.9: smoke-b still signed in after revocation` | rerun with the right id |
-| 5.10 | `expired_session_signs_out_and_sign_in_works_again` (lifespan `2m` on the controlled deployment; wait 150 s) | play with the shared value `24h` | `FAIL 5.10: whoami 200 after 150 s` | replay with `2m`, then back to `24h` before testers |
+| 5.10 | `expired_session_signs_out_and_sign_in_works_again` (lifespan `2m` on the pilot host before testers; wait 150 s) | play with the shared value `24h` | `FAIL 5.10: whoami 200 after 150 s` | replay with `2m`, then back to `24h` before testers |
 | 5.11 | `host_pulls_each_image_with_the_certification_role` (on the host: `docker image rm`, then `docker pull` of each digest) | Terraform variable `cert_ecr_pull=false` and apply | `FAIL 5.11: pull of fbx-exchange denied` | variable back, apply; plan exits 0 |
 
 The smoke prints no password, code, TOTP seed or cookie, and fails hard on any missing tool.
 
 **Slice 6: apply and run** (section 7, run by the main session after owner approval).
+
+**Slice 7: identity resets on a local disposable stack** (`check/pilot_identity_local.py`, in CI).
+The stack is the same compose files the host merges for identity, as `check/page_e2e.py:10-11`
+already runs them (`deploy/compose.yaml`, `deploy/compose.identity.yaml`, plus
+`deploy/compose.invites.yaml` and the page fixture), with a throwaway journal, MinIO and Mailpit,
+`FBX_ENVIRONMENT=certification`, and the real `pilot-reset-identity.sh` against its Kratos. The
+operator's observation of an account is: read the account id from the key store with the query at
+`keys.rs:1185`, make a read key for it with `fbx-exchange key create --account <32 hex> --scope
+read` (`crates/fbx-api/src/main.rs:82`, refused only in production, `:87`), and send signed
+`GET /v1/orders/open` and `GET /v1/balance` with `check/fbx_request.py` (`http.rs:2331`, `:2323`;
+both take a read key, `:5352-5361`, `:5335`). The stack is removed with `docker compose down -v`
+at the end of each run, pass or fail, so nothing carries into the next.
+
+| # | Check | Red how |
+|---|---|---|
+| L.1 | `abandon_cancels_open_orders_and_the_new_identity_gets_a_new_account` (a user rests one order, runs `abandon`, registers again; the old account is observed as above) | break: `kratos delete identity` without step 1 gives `FAIL L.1: the old account has 1 open order`; without the script, no cancel happens |
+| L.2 | `lost_totp_reset_keeps_the_same_account_and_balance` (enrolled user with faucet funds and a resting order; `totp` reset; password sign-in; re-enrol; same account id, same balance and the same open order) | without the script there is no way back in: `FAIL L.2: aal2 not reached` |
+| L.3 | `lost_password_reset_keeps_the_same_account_and_balance` (same, with the `password` reset and the kept TOTP device) | without the script: `FAIL L.3: sign-in refused` |
 
 ## 9. Spikes at slice start (plan lines amended from their output)
 
@@ -360,12 +394,15 @@ output amends this plan.
 | 5 | The name and certificate work | `curl -sS -o /dev/null -w '%{http_code} %{ssl_verify_result}' https://pilot.fbatchex.com/` | `200 0` |
 | 6 | The phase is certification | `ssh … cat /opt/fbx/phase` and the exchange's `FBX_ENVIRONMENT`, `FBX_BACKUP_POSITION`, `FBX_BUCKET` | `certification`, `certification`, `primary`, the test bucket |
 | 7 | Cross writes are denied | check 4.7 | every decision `explicitDeny` |
-| 8 | Invited humans can use it | `python3 -I check/pilot_smoke.py https://pilot.fbatchex.com` | eleven `PASS`, exit 0 |
+| 8 | Invited humans can use it | `python3 -I check/pilot_smoke.py https://pilot.fbatchex.com` | ten `PASS` (5.1-5.7, 5.9-5.11), exit 0 |
 | 9 | The record bucket is untouched | `aws --profile fbx-pilot s3api list-object-versions --bucket fbx-pilot-records-primary-688090942172-us-east-1-an --query 'length(Versions[] \|\| \`[]\`)'` | `0`, as on 2026-11-23 |
 | 10 | No secret leaked | `python3 -I check/pilot_secret_paths.py` | every line `PASS` |
 | 11 | Memory fits | spike 3's log | under the headroom line, no OOM |
+| 12 | Identity resets keep or abandon accounts as stated | `python3 -I check/pilot_identity_local.py` | L.1-L.3 `PASS`, exit 0, in CI; `docker volume ls` shows none of its volumes after |
 
-## 11. Review round 1 (Codex, 13 findings, all taken)
+## 11. Review rounds (Codex)
+
+Round 1 (13 findings, all taken):
 
 | Answer | Where |
 |---|---|
@@ -374,13 +411,13 @@ output amends this plan.
 | 3 mail verdicts | section 2 mailbox row; section 9 spike 1; check 5.3 |
 | 4 a real trade | check 5.5; two smoke addresses in "Invites" |
 | 5 SMTP lifecycle | section 5; check 3.2; Done-when 10 |
-| 6 bucket lifecycle | section 3 "Test bucket"; section 7 R6; check 4.2 |
+| 6 bucket lifecycle | section 3 "Test bucket"; section 7 R4; check 4.2 |
 | 7 separate roles | section 3 "Instance role"; check 4.7; W7 |
 | 8 rollout gates | section 7 |
 | 9 behaviour tests, red alone | slices 2, 3 and 5 |
 | 10 live bounds, SSH exception | section 3 "SSH"; checks 5.6, 5.7 |
 | 11 memory | section 9 spike 3; section 7 cost; Done-when 11 |
-| 12 recovery, sessions | section 3 "Page"; section 6; checks 2.6, 5.8, 5.9 |
+| 12 recovery, sessions | section 3 "Page"; section 6; checks 2.6, 5.9, 5.10, L.1-L.3 |
 | 13 evidence | section 1 (kind and evidence columns, corrected lines) |
 
 Round 2 (4 partly fixed, 3 new, all taken):
@@ -393,7 +430,15 @@ Round 2 (4 partly fixed, 3 new, all taken):
 | 12 rest: real session expiry | section 6 "Sessions"; check 5.10; `spikes/14-…` |
 | N1 ECR pull for the certification role | section 3 "Instance role"; checks 4.8, 5.11 |
 | N2 restart or wipe, never mixed | section 6 "Host state"; R1; check 3.7 |
-| N3 abandoned account | section 6 (TOTP and password resets keep the account; abandon cancels first); check 5.8; `spikes/15-…` |
+| N3 abandoned account | section 6 (TOTP and password resets keep the account; abandon cancels first); check L.1 (was 5.8); `spikes/15-…` |
+
+Round 3 (3 new, all taken):
+
+| Item | Where |
+|---|---|
+| R3-8 the abandon check leaves the deployed smoke | slice 5 (5.8 removed); slice 7 L.1 on a local disposable stack, with the operator observation named by file and line; Done-when 12 |
+| R3-9 both resets on an enrolled identity | section 6 (pinned in `spikes/16-kratos-enrolled-totp-recovery.txt`); checks L.2, L.3 |
+| R3-10 each rollback step conditional | section 7, rollback table (happened if, undo, gate on absent) |
 
 ## 12. Out of scope
 
