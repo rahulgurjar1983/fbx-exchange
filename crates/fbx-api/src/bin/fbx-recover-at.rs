@@ -762,3 +762,64 @@ async fn settle(admin_url: &str, bound: Duration, generation: Generation) -> Res
         .map_err(|e| format!("the settling commit: {}", pg(&e)))?;
     Ok(row.is_some_and(|row| row.get::<_, String>(1) == format!("{:032x}", generation.get())))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Identity, one_writable_server};
+
+    fn primary() -> Identity {
+        Identity {
+            system: "7711364607866413095".to_owned(),
+            database: 16_384,
+            launch: Some((vec![1; 16], vec![2; 32])),
+            started: "2026-11-24 00:50:00.123456+00".to_owned(),
+            standby: false,
+        }
+    }
+
+    #[test]
+    fn one_running_writable_server_is_accepted() {
+        assert_eq!(one_writable_server(&primary(), &primary()), Ok(()));
+    }
+
+    #[test]
+    fn each_value_that_differs_is_refused() {
+        let altered: [fn(&mut Identity); 5] = [
+            |i| i.system.push('0'),
+            |i| i.database += 1,
+            |i| i.launch = Some((vec![1; 16], vec![3; 32])),
+            |i| i.launch = None,
+            |i| i.started = "2026-11-24 00:51:00.123456+00".to_owned(),
+        ];
+        for alter in altered {
+            let mut other = primary();
+            alter(&mut other);
+            for (admin, journal) in [(&primary(), &other), (&other, &primary())] {
+                let refused = one_writable_server(admin, journal);
+                assert!(
+                    refused
+                        .as_ref()
+                        .is_err_and(|why| why.contains("different databases")),
+                    "{refused:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_standby_is_refused_even_when_every_value_matches() {
+        let mut standby = primary();
+        standby.standby = true;
+        for (admin, journal) in [
+            (&primary(), &standby),
+            (&standby, &primary()),
+            (&standby, &standby),
+        ] {
+            let refused = one_writable_server(admin, journal);
+            assert!(
+                refused.as_ref().is_err_and(|why| why.contains("standby")),
+                "{refused:?}"
+            );
+        }
+    }
+}

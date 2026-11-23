@@ -2227,27 +2227,23 @@ async fn the_custody_lease_token_only_rises_across_a_recovery() {
     )
     .await
     .report();
+    assert_eq!(
+        custody_row(&j).await,
+        (before, Some(holder1.to_owned())),
+        "the recovery leaves the old holder and token on the row"
+    );
+    let mut x = j.exchange(Mode::Primary).await;
+    x.serving().await;
+    stale_write_is_refused(&j, &mut x, holder1, before).await;
+    assert_eq!(
+        custody_row(&j).await,
+        (before, Some(holder1.to_owned())),
+        "the old holder and token are still on the row when its write is refused"
+    );
+    x.stop().await;
     clear_custody_holder(&j).await;
     let mut x = j.exchange(Mode::Primary).await;
     x.serving().await;
-    let (status, stale) = j
-        .custody_post(
-            &mut x,
-            "/internal/v1/address",
-            serde_json::json!({
-                "holder": holder1,
-                "token": before,
-                "account": "00000000000000000000000000000009",
-                "rail": RAIL,
-                "address": house(9),
-            }),
-        )
-        .await;
-    assert_eq!(
-        (status, stale["code"].as_str()),
-        (409, Some("lease")),
-        "the old token's write is refused: {stale}"
-    );
     let (status, answer) = j
         .custody_post(
             &mut x,
@@ -2261,7 +2257,43 @@ async fn the_custody_lease_token_only_rises_across_a_recovery() {
     );
     let after = answer["token"].as_i64().expect("a token");
     assert!(after > before, "the token rose: {before} then {after}");
+    stale_write_is_refused(&j, &mut x, holder1, before).await;
     x.stop().await;
+}
+
+/// The persisted custody lease row: its token and holder.
+async fn custody_row(j: &Journal) -> (i64, Option<String>) {
+    let row = j
+        .owner()
+        .await
+        .query_one(
+            "SELECT token, replace(holder::text, '-', '') FROM public.custody_lease WHERE id = 1",
+            &[],
+        )
+        .await
+        .expect("the custody lease row");
+    (row.get(0), row.get(1))
+}
+
+async fn stale_write_is_refused(j: &Journal, x: &mut Exchange, holder: &str, token: i64) {
+    let (status, stale) = j
+        .custody_post(
+            x,
+            "/internal/v1/address",
+            serde_json::json!({
+                "holder": holder,
+                "token": token,
+                "account": "00000000000000000000000000000009",
+                "rail": RAIL,
+                "address": house(9),
+            }),
+        )
+        .await;
+    assert_eq!(
+        (status, stale["code"].as_str()),
+        (409, Some("lease")),
+        "the old token's write is refused: {stale}"
+    );
 }
 
 /// Ends the old custody holder's lease on the row, as its lapse would, without waiting out the
