@@ -330,7 +330,9 @@ r4() {
         created="$(aws s3api list-buckets --query "Buckets[?Name=='$bucket'].CreationDate" --output text)"
         if [[ ! "$created" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+(Z|[+-][0-9:]+)$ ]]; then
           why="S3 gives no single creation date for it"
-        elif [ "$(date -u -d "$created" +%s)" -lt "$began_at" ]; then
+        elif ! made_at="$(date -u -d "$created" +%s 2>/dev/null)" || [[ ! "$made_at" =~ ^[0-9]+$ ]]; then
+          why="S3's creation date $created is no date"
+        elif [ "$made_at" -lt "$began_at" ]; then
           why="S3 says it was made at $created, before W2 began"
         fi
       fi
