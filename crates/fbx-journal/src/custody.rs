@@ -577,6 +577,18 @@ impl Custody {
         Self::new(rails, [a.parse()?, b.parse()?])?
             .with_limits(Limits::from_wire(limits)?.with_markets(MarketLimits::from_wire(markets)?))
     }
+
+    /// The terms a launch-terms file states (spec 1z section 2).
+    ///
+    /// # Errors
+    ///
+    /// Fails on every file until spec 1z slice Z3 reads them.
+    pub fn from_launch_terms(bytes: &[u8]) -> Result<Self, JournalError> {
+        Err(JournalError::new(
+            "launch terms are not read yet",
+            bytes.len(),
+        ))
+    }
 }
 
 #[derive(Serialize, Deserialize)]

@@ -1238,6 +1238,8 @@ async fn run() -> Result<(), String> {
         .map_err(|e| format!("FBX_JOURNAL_URL: {e}"))?;
     check_backup_position(mainnet, &backup)?;
     let keys_db = key_store(&s.keys_url, &mut watched).await?;
+    #[cfg(feature = "test-util")]
+    pause_for_test("pre_lease").await?;
     let mut db = tokio::time::timeout(
         LEASE_CONNECT_TIMEOUT,
         JournalDb::connect(&s.journal_url, &s.holder, s.lease),
@@ -1285,6 +1287,32 @@ async fn run() -> Result<(), String> {
     .await?;
     let kratos = s.kratos.map(|(kratos, _)| (kratos, s.registration_invites));
     serve(kratos, s.listeners, listeners, app, watched).await
+}
+
+/// Waits at `point` when `FBX_TEST_PAUSE` is `<point>:<fifo>`: the binary opens the FIFO to read,
+/// which waits for a writer, and goes on once the writer closes it. Built for tests only.
+#[cfg(feature = "test-util")]
+async fn pause_for_test(point: &str) -> Result<(), String> {
+    use std::io::Read;
+    let Some(value) = setting("FBX_TEST_PAUSE")? else {
+        return Ok(());
+    };
+    let (at, fifo) = value
+        .split_once(':')
+        .ok_or_else(|| format!("FBX_TEST_PAUSE {value} is not <point>:<fifo>"))?;
+    if at != point {
+        return Ok(());
+    }
+    let fifo = fifo.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let mut held = Vec::new();
+        std::fs::File::open(&fifo)
+            .and_then(|mut file| file.read_to_end(&mut held))
+            .map(|_| ())
+            .map_err(|e| format!("FBX_TEST_PAUSE {fifo}: {e}"))
+    })
+    .await
+    .map_err(|e| format!("FBX_TEST_PAUSE: {e}"))?
 }
 
 async fn serve(

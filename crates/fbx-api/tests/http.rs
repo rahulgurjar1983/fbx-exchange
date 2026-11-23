@@ -14909,17 +14909,20 @@ fn launch_rails(launch: &Record) -> Value {
 async fn journal_answer_is(s: &Server, launch: &Record, mainnet: bool, rails: &Value) {
     let head = journal_head(s).await;
     let (status, answer) = custody_get(s, "/internal/v1/journal").await;
+    let body = &record_json(launch)["body"];
     assert_eq!(
         (status, answer),
         (
             200,
             json!({
                 "launch": launch.hash().expect("a hash").to_string(),
+                "limits": body["limits"],
                 "mainnet": mainnet,
+                "markets": body["markets"],
                 "rails": rails,
             })
         ),
-        "the journal names its launch, kind and rails"
+        "the journal names its launch, kind, rails and the limits it launched with"
     );
     assert_head(s, head, "a journal read writes nothing").await;
 }

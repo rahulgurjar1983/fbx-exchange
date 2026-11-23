@@ -11,6 +11,7 @@ pub mod internal;
 /// Strict internal protocol types.
 pub mod internal_protocol;
 pub mod keys;
+pub mod launch_terms;
 mod reference;
 mod service;
 mod sign_in;
