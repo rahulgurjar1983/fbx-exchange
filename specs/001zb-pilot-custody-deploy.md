@@ -544,5 +544,5 @@ management relay and 1p's operator path (this phase uses plan 1x's SSH exception
 
 | Finding | What changed |
 |---|---|
-| 7 E.4 did not exercise a failed signature | E.4 gains a second break: a wrong passphrase must page and send nothing (section 9) |
+| 7 E.4 did not exercise a failed signature | E.4 gains a second break: a wrong passphrase must page and send nothing (section 6) |
 | New: the restore drill lacked the conversion | stage 5 names the in-memory filter between `age -d` and `importdescriptors` (section 5) |
