@@ -89,7 +89,7 @@ jobs:
         run: |
           mkdir -p /dev/shm/minio-data
           MINIO_ROOT_USER=fbxtest MINIO_ROOT_PASSWORD=fbxtest-secret \
-            nohup minio server /dev/shm/minio-data --address 127.0.0.1:9100 \
+            nohup "$MINIO_BIN" server /dev/shm/minio-data --address 127.0.0.1:9100 \
             > "$RUNNER_TEMP/minio.log" 2>&1 &
           for i in $(seq 1 60); do
             curl -sf http://127.0.0.1:9100/minio/health/live && exit 0

@@ -3,7 +3,7 @@ set -euo pipefail
 
 creates=1000
 listers=4
-for t in curl openssl base64 python3 seq date; do
+for t in curl openssl base64 python3 date wc; do
   command -v "$t" >/dev/null || { echo "FAIL: $t is required" >&2; exit 1; }
 done
 minio_bin="${MINIO_BIN:-$HOME/.local/bin/minio}"
@@ -13,16 +13,27 @@ data="$(mktemp -d /dev/shm/fbx-minio-race.XXXXXX)"
 log="$data.log"
 minio_pid=""
 lister_pids=()
+stop_listers() {
+  local p
+  for p in "${lister_pids[@]}"; do kill -- "-$p" 2>/dev/null || true; done
+  for p in "${lister_pids[@]}"; do
+    for ((w = 0; w < 100; w++)); do kill -0 -- "-$p" 2>/dev/null || break; sleep 0.05; done
+    kill -9 -- "-$p" 2>/dev/null || true
+    wait "$p" 2>/dev/null || true
+  done
+  lister_pids=()
+}
 cleanup() {
-  for p in "${lister_pids[@]}"; do kill "$p" 2>/dev/null || true; done
-  for p in "${lister_pids[@]}"; do wait "$p" 2>/dev/null || true; done
+  stop_listers
   if [ -n "$minio_pid" ]; then
     kill "$minio_pid" 2>/dev/null || true
     wait "$minio_pid" 2>/dev/null || true
   fi
-  rm -rf "$data" "$log"
+  rm -rf "$data" "$log" "$data".lists.*
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 port="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
 ep="http://127.0.0.1:$port"
@@ -30,7 +41,7 @@ MINIO_ROOT_USER=fbxtest MINIO_ROOT_PASSWORD=fbxtest-secret \
   "$minio_bin" server "$data/d" --address "127.0.0.1:$port" >"$log" 2>&1 &
 minio_pid=$!
 ready=0
-for _ in $(seq 1 60); do
+for ((i = 0; i < 60; i++)); do
   kill -0 "$minio_pid" 2>/dev/null || { cat "$log" >&2; echo "FAIL: MinIO exited" >&2; exit 1; }
   if curl -sf -o /dev/null --max-time 2 "$ep/minio/health/live"; then ready=1; break; fi
   sleep 1
@@ -42,16 +53,24 @@ body='<ObjectLockConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><
 md5="$(printf '%s' "$body" | openssl md5 -binary | base64)"
 [ -n "$md5" ] || { echo "FAIL: no Content-MD5" >&2; exit 1; }
 
-for _ in $(seq 1 "$listers"); do
-  (while :; do curl -s -o /dev/null "${sig[@]}" "$ep/" || true; done) &
+set -m
+for ((n = 0; n < listers; n++)); do
+  : >"$data.lists.$n"
+  (while :; do
+    c="$(curl -s -o /dev/null -w '%{http_code}' "${sig[@]}" "$ep/" || true)"
+    [ "$c" != 200 ] || echo >>"$data.lists.$n"
+  done) &
   lister_pids+=($!)
 done
+set +m
 
 start="$(date +%s)"
 bad=0
-for i in $(seq 1 "$creates"); do
+done_creates=0
+for ((i = 1; i <= creates; i++)); do
   b="lock-race-$(printf '%06d' "$i")"
   c="$(curl -s -o /dev/null -w '%{http_code}' "${sig[@]}" -X PUT -H "x-amz-bucket-object-lock-enabled: true" "$ep/$b" || true)"
+  done_creates=$((done_creates + 1))
   if [ "$c" != 200 ]; then
     bad=$((bad + 1))
     echo "create $b -> $c"
@@ -67,10 +86,27 @@ for i in $(seq 1 "$creates"); do
   [ "$d" = 204 ] || { echo "FAIL: delete $b -> $d" >&2; exit 1; }
 done
 took=$(($(date +%s) - start))
+
+dead=0
+for p in "${lister_pids[@]}"; do kill -0 "$p" 2>/dev/null || dead=$((dead + 1)); done
+stop_listers
+lists=0
+idle=0
+for ((n = 0; n < listers; n++)); do
+  got="$(wc -l <"$data.lists.$n")"
+  lists=$((lists + got))
+  [ "$got" -gt 0 ] || idle=$((idle + 1))
+done
+rm -f "$data".lists.*
 kill -0 "$minio_pid" 2>/dev/null || { echo "FAIL: MinIO exited during the run" >&2; exit 1; }
 
-if [ "$bad" != 0 ]; then
-  echo "FAIL: $bad of $creates lock-enabled creates beside $listers ListBuckets loops got a create or lock PUT other than 200 (${took} s, $minio_bin)"
+[ "$done_creates" = "$creates" ] || { echo "FAIL: $done_creates of $creates creates ran" >&2; exit 1; }
+if [ "$dead" != 0 ] || [ "$idle" != 0 ]; then
+  echo "FAIL: of $listers ListBuckets loops, $dead died and $idle got no 200 ($lists in all)"
   exit 1
 fi
-echo "PASS: $creates lock-enabled creates beside $listers ListBuckets loops, every create and lock PUT 200 (${took} s, $minio_bin)"
+if [ "$bad" != 0 ]; then
+  echo "FAIL: $bad of $creates lock-enabled creates beside $listers ListBuckets loops ($lists lists) got a create or lock PUT other than 200 (${took} s, $minio_bin)"
+  exit 1
+fi
+echo "PASS: $creates lock-enabled creates beside $listers ListBuckets loops ($lists lists answered 200), every create and lock PUT 200 (${took} s, $minio_bin)"
