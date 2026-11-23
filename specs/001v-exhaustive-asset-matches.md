@@ -445,6 +445,8 @@ files on edits it in its test commit. It runs two parts:
    It goes into `lints_deny.py` after the table checks (`:26-45`) and before the probes (`:47`),
    since it needs no cargo and so fails fast. The draft is 71 lines with its docstring
    (`wc -l < $E/spec1v-r4-scan.py`).
+   The script also fails when `WILDCARD_HOSTS` is empty, and rule 1 fails a deny line in any file
+   that is not on the host list.
 
 Run time: a fresh-target `cargo +1.96.0 clippy -p fbx-server --lib --locked -j 2 -- -D warnings`
 of main took 116 s on this box. It finished at 2026-11-19T22:31:59Z and built 241 crates
@@ -556,6 +558,10 @@ Slices 2 to 4 do not depend on slice 1.
 
 ## Out of scope
 
+- Record-enum shapes the lint cannot see. A catch-all over a tuple (such as `record.rs:990`, over
+  `(Body, RecordFormat)`), a `matches!`, and a nested enum under a listed variant all still let a new
+  variant through without a build error. The Codex review of slice 2 found them; issue 182 tracks
+  them, starting with a count of the sites.
 - Test code. The deny line's `cfg_attr(not(test), ..)` leaves the four test arms in fbx-server's
   `src` test modules as they are (spike 3). The 24 arms under `tests/` (run 4) are outside any
   crate attribute anyway. One of the 24 has the same shape as the eleven:
