@@ -14,6 +14,7 @@ HERE = Path(__file__).resolve().parent
 HELPER = HERE / "ci_step_shell.sh"
 CANCEL_BOUND_S = 7.0
 OUTLIVED_BOUND_S = 9.0
+HELD_S = 1.0
 TIMES = []
 START_BOUND_S = 30.0
 TOOLS = ["bash", "setsid", "env", "timeout", "tail", "seq", "sleep", "grep", "tee", "nohup", "touch", "pkill", "pgrep"]
@@ -189,12 +190,12 @@ class Step:
         os.close(self.fd)
 
 
-def wait_ready(step, name, least, ready_file):
+def wait_ready(step, name, least, ready_file, check=None):
     deadline = time.monotonic() + START_BOUND_S
     while time.monotonic() < deadline:
         started = step.ran(ready_file) if ready_file else step.seen.is_set()
         tracked = marked(step.marker, {step.proc.pid})
-        if started and len(tracked) >= least:
+        if started and len(tracked) >= least and (check is None or check(step, tracked)):
             return tracked
         if step.proc.poll() is not None:
             break
@@ -202,12 +203,12 @@ def wait_ready(step, name, least, ready_file):
     fail(f"{name}: the step did not start its {least} processes within {START_BOUND_S} s: {step.text()[-400:]}")
 
 
-def cancel(work, name, mode="plain", body=PIPELINE, lines="400", least=5, ready_file=None, signals=((signal.SIGINT, 0.0),), shell=None, keep=(), fifo=False, env=None, bound=CANCEL_BOUND_S):
+def cancel(work, name, mode="plain", body=PIPELINE, lines="400", least=5, ready_file=None, signals=((signal.SIGINT, 0.0),), shell=None, keep=(), fifo=False, env=None, bound=CANCEL_BOUND_S, check=None):
     extra = {"FAKE_MODE": mode, "FAKE_LINES": lines}
     extra.update(env or {})
     step = Step(work, body, extra, shell=shell, fifo=fifo)
     try:
-        tracked = wait_ready(step, name, least, ready_file)
+        tracked = wait_ready(step, name, least, ready_file, check)
         fds = {}
         for pid in tracked:
             try:
@@ -247,7 +248,7 @@ def cancel(work, name, mode="plain", body=PIPELINE, lines="400", least=5, ready_
         step.sweep()
 
 
-CALLED = """trap 'touch "$RUNNER_TEMP/trap-start"; sleep 2; touch "$RUNNER_TEMP/trap-done"' EXIT
+CALLED = """trap 'touch "$RUNNER_TEMP/trap-start"; sleep 1; touch "$RUNNER_TEMP/trap-done"' EXIT
 touch "$RUNNER_TEMP/ready"
 sleep 30
 """
@@ -270,20 +271,83 @@ def early_signal_helper(work):
     at = [i for i, line in enumerate(lines) if "setsid env" in line]
     if len(at) != 1:
         fail(f"{HELPER.name} has {len(at)} lines with the 'setsid env' call, not 1: the early-signal copy cannot be made")
-    lines.insert(at[0] + 1, 'read -r -t 1 _ <> "$RUNNER_TEMP/fifo" || true\n')
+    lines.insert(at[0] + 1, 'touch "$RUNNER_TEMP/forked"\nuntil [ -e "$RUNNER_TEMP/release" ]; do read -r -t 0.05 _ <> "$RUNNER_TEMP/fifo" || true; done\n')
     copy = work / "early-signal-helper.sh"
     copy.write_text("".join(lines))
     return copy
 
 
-def outlived_kill_bin(work):
-    bin_dir = work / "bin-outlived"
+def held_helper(work):
+    lines = HELPER.read_text().splitlines(keepends=True)
+    at = [i for i, line in enumerate(lines) if line.startswith("setsid env ") and line.rstrip().endswith("&")]
+    if len(at) != 1:
+        fail(f"{HELPER.name} has {len(at)} 'setsid env ... &' lines, not 1: the held copy cannot be made")
+    call = lines[at[0]].rstrip()[:-1].strip()
+    lines[at[0]] = '{ touch "$RUNNER_TEMP/held"; until [ -e "$RUNNER_TEMP/release" ]; do read -r -t 0.05 _ <> "$RUNNER_TEMP/fifo" || true; done; exec ' + call + '; } &\n'
+    copy = work / "held-helper.sh"
+    copy.write_text("".join(lines))
+    return copy
+
+
+def held_before_setsid(work):
+    name = "INT before setsid has made the session"
+    body = 'touch "$RUNNER_TEMP/ready"\nsleep 30\ntouch "$RUNNER_TEMP/next-line-ran"\n'
+    step = Step(work, body, shell=["bash", "--noprofile", "--norc", str(held_helper(work))], fifo=True)
+    try:
+        deadline = time.monotonic() + START_BOUND_S
+        while not step.ran("held"):
+            if time.monotonic() > deadline or step.proc.poll() is not None:
+                fail(f"{name}: the held child never said it was held: {step.text()[-400:]}")
+            time.sleep(0.02)
+        start = time.monotonic()
+        os.kill(step.proc.pid, signal.SIGINT)
+        early = step.exited_within(HELD_S)
+        (step.temp / "release").touch()
+        if early:
+            deadline = time.monotonic() + START_BOUND_S
+            while not step.ran("ready") and time.monotonic() < deadline:
+                time.sleep(0.02)
+            alive = marked(step.marker, {step.proc.pid})
+            fail(f"{name}: the helper exited while the child was held, and then the step ran: {len(alive)} of its processes alive")
+        if not step.exited_within(CANCEL_BOUND_S):
+            fail(f"{name}: the step shell was still running {CANCEL_BOUND_S} s after SIGINT")
+        took = time.monotonic() - start
+        alive = marked(step.marker, {step.proc.pid})
+        if alive:
+            fail(f"{name}: {len(alive)} of the step's processes were alive when its shell's exit was seen: {alive}")
+        rc = step.finish()
+        if rc != 130:
+            fail(f"{name}: the step exited {rc}, not 130")
+        if step.ran("next-line-ran"):
+            fail(f"{name}: the line after the cancelled command ran")
+        TIMES.append((name, took))
+    finally:
+        step.sweep()
+
+
+def timeout_has_its_group(step, tracked):
+    procs = {}
+    for pid in tracked:
+        fields = stat(pid)
+        comm = Path(f"/proc/{pid}/comm").read_text().strip() if fields else ""
+        if fields:
+            procs[pid] = (comm, int(fields[1]), int(fields[2]), int(fields[3]))
+    leaders = [p for p, (_, _, pgrp, sid) in procs.items() if p == sid]
+    if len(leaders) != 1:
+        return False
+    leader_group = procs[leaders[0]][2]
+    timeouts = [p for p, (comm, _, pgrp, sid) in procs.items() if comm == "timeout" and pgrp != leader_group and sid == leaders[0]]
+    return any(comm == "sleep" and ppid in timeouts for comm, ppid, _, _ in procs.values())
+
+
+def outlived_kill_bin(work, tag="outlived", pgrep="#!/bin/sh\necho 999999\nexit 0\n"):
+    bin_dir = work / f"bin-{tag}"
     bin_dir.mkdir()
     for tool in TOOLS + ["python3", "kill", "true"]:
         found = shutil.which(tool)
         if found and tool != "pgrep":
             os.symlink(found, bin_dir / tool)
-    (bin_dir / "pgrep").write_text("#!/bin/sh\necho 999999\nexit 0\n")
+    (bin_dir / "pgrep").write_text(pgrep)
     (bin_dir / "pgrep").chmod(0o755)
     return bin_dir
 
@@ -396,18 +460,20 @@ def main():
         missing_tool(work, "no setsid", "setsid", False, "setsid is required")
         missing_tool(work, "an env without --default-signal", None, True, "env --default-signal (coreutils 8.31 or later) is required")
         print("PASS: without setsid, or with an env that lacks --default-signal, the step fails before its script runs")
-        n, _ = cancel(work, "a timeout in the body", body='touch "$RUNNER_TEMP/ready"\ntimeout 60 sleep 60\ntouch "$RUNNER_TEMP/next-line-ran"\n', least=3, ready_file="ready")
+        n, _ = cancel(work, "a timeout in the body", body='touch "$RUNNER_TEMP/ready"\ntimeout 60 sleep 60\ntouch "$RUNNER_TEMP/next-line-ran"\n', least=3, ready_file="ready", check=timeout_has_its_group)
         print(f"PASS: a body that runs timeout, which makes its own process group: all {n} processes of the session were gone after INT")
         (work / "called.sh").write_text(CALLED)
         n, _ = cancel(work, "a called script's EXIT trap", body=f'bash "{work / "called.sh"}"\ntouch "$RUNNER_TEMP/next-line-ran"\n', least=3, ready_file="ready", keep=("trap-start", "trap-done"))
-        print(f"PASS: a called script's EXIT trap that needs 2 s ran to its end, and all {n} processes were gone")
+        print(f"PASS: a called script's EXIT trap that needs 1 s ran to its end, and all {n} processes were gone")
         (work / "finally.py").write_text(FINALLY)
         n, _ = cancel(work, "a Python finally", body=f'python3 -I "{work / "finally.py"}"\ntouch "$RUNNER_TEMP/next-line-ran"\n', least=2, ready_file="ready", keep=("fin",))
         print(f"PASS: a Python finally wrote its file after INT, and all {n} processes were gone")
         copy = early_signal_helper(work)
         step_body = 'touch "$RUNNER_TEMP/ready"\nsleep 30\ntouch "$RUNNER_TEMP/next-line-ran"\n'
-        n, _ = cancel(work, "INT between the fork and pg=$!", body=step_body, least=2, ready_file="ready", shell=["bash", "--noprofile", "--norc", str(copy)], fifo=True)
-        print(f"PASS: INT just after the fork, while the helper waits 1 s before pg=$!: exit 130 and all {n} processes were gone")
+        n, _ = cancel(work, "INT between the fork and pg=$!", body=step_body, least=2, ready_file="ready", shell=["bash", "--noprofile", "--norc", str(copy)], fifo=True, check=lambda step, _: step.ran("forked"))
+        print(f"PASS: INT just after the fork, while the helper is held before pg=$!: exit 130 and all {n} processes were gone")
+        held_before_setsid(work)
+        print("PASS: INT while the child is held before setsid: the helper waits for it, then nothing is left, exit 130")
         n, _ = cancel(work, "INT then TERM 0.1 s later", body="trap '' INT\n" + step_body, least=2, ready_file="ready", signals=((signal.SIGINT, 0.0), (signal.SIGTERM, 0.1)))
         print(f"PASS: INT, then TERM 0.1 s later: exit 130 and all {n} processes were gone")
         n, step = cancel(work, "a process that outlives KILL", body=step_body, least=2, ready_file="ready", env={"PATH": str(outlived_kill_bin(work))}, bound=OUTLIVED_BOUND_S)
@@ -415,8 +481,12 @@ def main():
         if said != ["1 process(es) of the step outlived KILL"]:
             fail(f"a process that outlives KILL (pgrep stub): the helper did not say one line '1 process(es) of the step outlived KILL': {step.text()[-400:]}")
         print("PASS: when pgrep (a stub) still sees a process after KILL, the helper says one line with the count")
+        n, step = cancel(work, "pgrep fails", body="trap '' INT TERM\n" + step_body, least=2, ready_file="ready", env={"PATH": str(outlived_kill_bin(work, "pgrep-fails", "#!/bin/sh\nexit 2\n"))}, bound=OUTLIVED_BOUND_S)
+        if "failed (exit 2)" not in step.text():
+            fail(f"pgrep fails: the helper did not report pgrep's exit 2: {step.text()[-400:]}")
+        print(f"PASS: when pgrep fails (a stub, exit 2) the stop reports it and goes on to KILL: all {n} processes gone, exit 130")
         for name, took in TIMES:
-            print(f"time: {name}: the step shell ended {took:.2f} s after the first signal, bound {OUTLIVED_BOUND_S if name == 'a process that outlives KILL' else CANCEL_BOUND_S} s")
+            print(f"time: {name}: the step shell ended {took:.2f} s after the first signal, bound {OUTLIVED_BOUND_S if name in ('a process that outlives KILL', 'pgrep fails') else CANCEL_BOUND_S} s")
 
 
 if __name__ == "__main__":
