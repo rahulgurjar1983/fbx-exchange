@@ -207,7 +207,7 @@ def refused_before_mkfs(host, label, volume_id, links, said, fs_label=None, atta
         problems.append(f"{label}: the play exited 0")
     if said not in out:
         problems.append(f"{label}: the play did not say {said!r}: {out[-700:]}")
-    if "TASK [A blank data volume gets ext4" in out:
+    if "TASK [A blank data volume gets ext4" in out or re.search(r"formatted /dev/", out):
         problems.append(f"{label}: the play reached mkfs")
     for loop, print_ in before.items():
         if host.fingerprint(loop) != print_:
