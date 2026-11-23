@@ -353,7 +353,14 @@ impl PilotEvent {
             {
                 return Err(JournalError::new("invalid pause cause", cause));
             }
-            _ => {}
+            PilotKind::OwnerWalletAdded { .. }
+            | PilotKind::OwnerWalletRemoved { .. }
+            | PilotKind::OwnerWalletConfirmed { .. }
+            | PilotKind::AttemptResolved { .. }
+            | PilotKind::RailPaused { .. }
+            | PilotKind::RailResumed { .. }
+            | PilotKind::RailClosing { .. }
+            | PilotKind::FundingStop { .. } => {}
         }
         Ok(())
     }
