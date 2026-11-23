@@ -6,14 +6,18 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import uuid
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 HELPER = HERE / "ci_step_shell.sh"
 CANCEL_BOUND_S = 7.0
+OUTLIVED_BOUND_S = 9.0
+TIMES = []
 START_BOUND_S = 30.0
-TOOLS = ["bash", "setsid", "env", "timeout", "tail", "seq", "sleep", "grep", "tee", "nohup", "touch"]
+TOOLS = ["bash", "setsid", "env", "timeout", "tail", "seq", "sleep", "grep", "tee", "nohup", "touch", "pkill", "pgrep"]
+EXIT_CODE = {signal.SIGINT: 130, signal.SIGTERM: 143}
 
 FAKE = r'''
 import os
@@ -123,11 +127,13 @@ def marked(marker, skip):
 
 
 class Step:
-    def __init__(self, work, body, env=None, shell=None):
+    def __init__(self, work, body, env=None, shell=None, fifo=False):
         self.work = work
         self.marker = uuid.uuid4().hex
         self.temp = work / self.marker
         self.temp.mkdir()
+        if fifo:
+            os.mkfifo(self.temp / "fifo")
         script = self.temp / "step.sh"
         script.write_text(body)
         fake = work / "fake.py"
@@ -183,23 +189,39 @@ class Step:
         os.close(self.fd)
 
 
-def cancel(work, name, mode, body=PIPELINE, lines="400", least=5):
-    step = Step(work, body, {"FAKE_MODE": mode, "FAKE_LINES": lines})
-    try:
-        if not step.seen.wait(START_BOUND_S):
-            fail(f"{name}: the step printed no 'seq 20' within {START_BOUND_S} s: {step.text()[-400:]}")
+def wait_ready(step, name, least, ready_file):
+    deadline = time.monotonic() + START_BOUND_S
+    while time.monotonic() < deadline:
+        started = step.ran(ready_file) if ready_file else step.seen.is_set()
         tracked = marked(step.marker, {step.proc.pid})
-        if len(tracked) < least:
-            fail(f"{name}: only {len(tracked)} of the {least} processes the command starts were running at the cancel")
+        if started and len(tracked) >= least:
+            return tracked
+        if step.proc.poll() is not None:
+            break
+        time.sleep(0.02)
+    fail(f"{name}: the step did not start its {least} processes within {START_BOUND_S} s: {step.text()[-400:]}")
+
+
+def cancel(work, name, mode="plain", body=PIPELINE, lines="400", least=5, ready_file=None, signals=((signal.SIGINT, 0.0),), shell=None, keep=(), fifo=False, env=None, bound=CANCEL_BOUND_S):
+    extra = {"FAKE_MODE": mode, "FAKE_LINES": lines}
+    extra.update(env or {})
+    step = Step(work, body, extra, shell=shell, fifo=fifo)
+    try:
+        tracked = wait_ready(step, name, least, ready_file)
         fds = {}
         for pid in tracked:
             try:
                 fds[pid] = os.pidfd_open(pid)
             except ProcessLookupError:
                 pass
-        os.kill(step.proc.pid, signal.SIGINT)
-        if not step.exited_within(CANCEL_BOUND_S):
-            fail(f"{name}: the step shell was still running {CANCEL_BOUND_S} s after SIGINT")
+        start = time.monotonic()
+        for sig, pause in signals:
+            if pause:
+                time.sleep(pause)
+            os.kill(step.proc.pid, sig)
+        if not step.exited_within(bound):
+            fail(f"{name}: the step shell was still running {bound} s after SIGINT")
+        took = time.monotonic() - start
         ready = select.poll()
         for fd in fds.values():
             ready.register(fd, select.POLLIN)
@@ -211,13 +233,59 @@ def cancel(work, name, mode, body=PIPELINE, lines="400", least=5):
         if alive:
             fail(f"{name}: {len(alive)} of the step's processes were alive when its shell's exit was seen: {alive}")
         rc = step.finish()
-        if rc == 0:
-            fail(f"{name}: a cancelled step exited 0")
+        want = EXIT_CODE[signals[0][0]]
+        if rc != want:
+            fail(f"{name}: a step cancelled by {signals[0][0].name} exited {rc}, not {want}")
         if step.ran("next-line-ran"):
             fail(f"{name}: the line after the cancelled command ran")
-        return len(tracked)
+        for file in keep:
+            if not step.ran(file):
+                fail(f"{name}: {file} was not written before the step ended: {step.text()[-400:]}")
+        TIMES.append((name, took))
+        return len(tracked), step
     finally:
         step.sweep()
+
+
+CALLED = """trap 'touch "$RUNNER_TEMP/trap-start"; sleep 2; touch "$RUNNER_TEMP/trap-done"' EXIT
+touch "$RUNNER_TEMP/ready"
+sleep 30
+"""
+
+FINALLY = """import os
+import pathlib
+import time
+
+temp = pathlib.Path(os.environ["RUNNER_TEMP"])
+(temp / "ready").touch()
+try:
+    time.sleep(30)
+finally:
+    (temp / "fin").write_text("fin")
+"""
+
+
+def early_signal_helper(work):
+    lines = HELPER.read_text().splitlines(keepends=True)
+    at = [i for i, line in enumerate(lines) if "setsid env" in line]
+    if len(at) != 1:
+        fail(f"{HELPER.name} has {len(at)} lines with the 'setsid env' call, not 1: the early-signal copy cannot be made")
+    lines.insert(at[0] + 1, 'read -r -t 1 _ <> "$RUNNER_TEMP/fifo" || true\n')
+    copy = work / "early-signal-helper.sh"
+    copy.write_text("".join(lines))
+    return copy
+
+
+def outlived_kill_bin(work):
+    bin_dir = work / "bin-outlived"
+    bin_dir.mkdir()
+    for tool in TOOLS + ["python3", "kill", "true"]:
+        found = shutil.which(tool)
+        if found and tool != "pgrep":
+            os.symlink(found, bin_dir / tool)
+    (bin_dir / "pgrep").write_text("#!/bin/sh\necho 999999\nexit 0\n")
+    (bin_dir / "pgrep").chmod(0o755)
+    return bin_dir
 
 
 def plain_run(work, name, body, env, want_rc, want_next):
@@ -311,11 +379,11 @@ def main():
     require_tools()
     with tempfile.TemporaryDirectory(prefix="ci-step-shell-") as tmp:
         work = Path(tmp)
-        n = cancel(work, "a cancelled pipeline", "plain")
+        n, _ = cancel(work, "a cancelled pipeline", "plain")
         print(f"PASS: a cancelled cargo-shaped pipeline: all {n} of its processes were gone when the step shell's exit was seen")
-        n = cancel(work, "a grandchild that ignores INT and TERM", "ignore")
+        n, _ = cancel(work, "a grandchild that ignores INT and TERM", "ignore")
         print(f"PASS: a grandchild that ignores INT and TERM: all {n} processes were gone when the step shell's exit was seen")
-        n = cancel(work, "a script that ignores TERM over a stubborn child", "stubborn",
+        n, _ = cancel(work, "a script that ignores TERM over a stubborn child", "stubborn",
                    body="trap '' TERM\n" + PIPELINE, lines="700")
         print(f"PASS: a script that ignores TERM over a child that ignores both: the step ended within {CANCEL_BOUND_S} s, all {n} processes gone, the next line never ran")
         plain_run(work, "a failing pipefail pipeline", "set -o pipefail\n" + PIPELINE, {"FAKE_FAIL_AT": "30"}, 101, False)
@@ -328,6 +396,27 @@ def main():
         missing_tool(work, "no setsid", "setsid", False, "setsid is required")
         missing_tool(work, "an env without --default-signal", None, True, "env --default-signal (coreutils 8.31 or later) is required")
         print("PASS: without setsid, or with an env that lacks --default-signal, the step fails before its script runs")
+        n, _ = cancel(work, "a timeout in the body", body='touch "$RUNNER_TEMP/ready"\ntimeout 60 sleep 60\ntouch "$RUNNER_TEMP/next-line-ran"\n', least=3, ready_file="ready")
+        print(f"PASS: a body that runs timeout, which makes its own process group: all {n} processes of the session were gone after INT")
+        (work / "called.sh").write_text(CALLED)
+        n, _ = cancel(work, "a called script's EXIT trap", body=f'bash "{work / "called.sh"}"\ntouch "$RUNNER_TEMP/next-line-ran"\n', least=3, ready_file="ready", keep=("trap-start", "trap-done"))
+        print(f"PASS: a called script's EXIT trap that needs 2 s ran to its end, and all {n} processes were gone")
+        (work / "finally.py").write_text(FINALLY)
+        n, _ = cancel(work, "a Python finally", body=f'python3 -I "{work / "finally.py"}"\ntouch "$RUNNER_TEMP/next-line-ran"\n', least=2, ready_file="ready", keep=("fin",))
+        print(f"PASS: a Python finally wrote its file after INT, and all {n} processes were gone")
+        copy = early_signal_helper(work)
+        step_body = 'touch "$RUNNER_TEMP/ready"\nsleep 30\ntouch "$RUNNER_TEMP/next-line-ran"\n'
+        n, _ = cancel(work, "INT between the fork and pg=$!", body=step_body, least=2, ready_file="ready", shell=["bash", "--noprofile", "--norc", str(copy)], fifo=True)
+        print(f"PASS: INT just after the fork, while the helper waits 1 s before pg=$!: exit 130 and all {n} processes were gone")
+        n, _ = cancel(work, "INT then TERM 0.1 s later", body="trap '' INT\n" + step_body, least=2, ready_file="ready", signals=((signal.SIGINT, 0.0), (signal.SIGTERM, 0.1)))
+        print(f"PASS: INT, then TERM 0.1 s later: exit 130 and all {n} processes were gone")
+        n, step = cancel(work, "a process that outlives KILL", body=step_body, least=2, ready_file="ready", env={"PATH": str(outlived_kill_bin(work))}, bound=OUTLIVED_BOUND_S)
+        said = [line for line in step.lines if "process(es) of the step outlived KILL" in line]
+        if said != ["1 process(es) of the step outlived KILL"]:
+            fail(f"a process that outlives KILL (pgrep stub): the helper did not say one line '1 process(es) of the step outlived KILL': {step.text()[-400:]}")
+        print("PASS: when pgrep (a stub) still sees a process after KILL, the helper says one line with the count")
+        for name, took in TIMES:
+            print(f"time: {name}: the step shell ended {took:.2f} s after the first signal, bound {OUTLIVED_BOUND_S if name == 'a process that outlives KILL' else CANCEL_BOUND_S} s")
 
 
 if __name__ == "__main__":

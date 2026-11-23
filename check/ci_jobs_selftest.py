@@ -48,6 +48,9 @@ PLANTS = {
     "a step with a working directory": GOOD + "      - run: true\n        working-directory: crates\n",
     "a workflow default working directory": GOOD.replace(f"    shell: {SHELL}\n", f"    shell: {SHELL}\n    working-directory: crates\n"),
     "a job-level step shell that differs": GOOD.replace("    steps:\n", "    defaults:\n      run:\n        shell: bash -e {0}\n    steps:\n"),
+    "FBX_CI_DOCKER_SETTLE_S in the workflow env": GOOD.replace("jobs:\n", "env:\n  FBX_CI_DOCKER_SETTLE_S: '3000'\njobs:\n"),
+    "FBX_CI_DOCKER_SETTLE_S in a job env": GOOD.replace("    steps:\n", "    env:\n      FBX_CI_DOCKER_SETTLE_S: '3000'\n    steps:\n"),
+    "FBX_CI_DOCKER_SETTLE_S in a step env": GOOD + "      - run: check/ci_cleanup.sh\n        env:\n          FBX_CI_DOCKER_SETTLE_S: '3000'\n",
     "a job-level working directory": GOOD.replace("    steps:\n", "    defaults:\n      run:\n        working-directory: crates\n    steps:\n"),
 }
 
@@ -61,6 +64,7 @@ runs:
 COMPOSITE_PLANTS = {
     "a composite action using setup-python": COMPOSITE_GOOD + f"    - uses: actions/setup-python@{PIN}\n",
     "a composite action using a cache": COMPOSITE_GOOD + f"    - uses: actions/cache@{PIN}\n",
+    "a composite action with a run step": COMPOSITE_GOOD + "    - run: true\n      shell: bash\n",
 }
 
 
