@@ -22,6 +22,7 @@ ORIGIN = "http://127.0.0.1:8080"
 RESTING_PRICE = 9_500_000
 MAIL_WAIT_S = 60
 JOIN_WINDOW_S = 61
+READY_WAIT_S = 120
 results = []
 
 
@@ -51,6 +52,16 @@ class Stack:
         self.base = f"http://127.0.0.1:{exchange}"
         self.auth = self.base + "/auth"
         self.mailpit = f"http://127.0.0.1:{self.port('mailpit', 8025)}"
+        deadline = time.monotonic() + READY_WAIT_S
+        while time.monotonic() < deadline:
+            try:
+                status, answer = k.Client(self.auth).call("GET", "/sessions/whoami")
+                if status == 401:
+                    return
+            except OSError:
+                pass
+            time.sleep(1)
+        k.fail(f"Kratos, through the exchange's /auth/ proxy, did not answer in {READY_WAIT_S} s")
 
     def port(self, service, inner):
         out = self.compose("port", service, str(inner)).stdout.strip()
