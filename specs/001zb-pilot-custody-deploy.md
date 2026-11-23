@@ -363,7 +363,7 @@ in slice 7 before testers.
 | E.1 | `house_address_is_shown_and_journaled` (one `house` label; equals the journaled address) | a second label → `FAIL E.1: 2 house addresses` |
 | E.2 | `deposit_address_belongs_to_the_custody_wallet` (`getaddressinfo` `ismine` true) | another wallet → `FAIL E.2` |
 | E.3 | `deposit_is_credited_at_6_confirmations_not_before` (20,000 sat; pending at 1-5 with the balance unchanged; credited once within 60 min of the 6th) | service stopped → `FAIL E.3: not credited` |
-| E.4 | `withdrawal_reaches_completed_paying_exactly` (a session-made withdraw key from the build machine's `/32`; 12,000 sat; pays exactly that, fee at most 5,000, change to the house) | fee cap 1 → `FAIL E.4: not sent in 30 min`; a wrong passphrase in the runtime file → the service prints its `page` line for the failed signature within 10 minutes and sends nothing → `FAIL E.4: sign failure paged, not sent`; restore the passphrase, then a full green run |
+| E.4 | `withdrawal_reaches_completed_paying_exactly` (a session-made withdraw key from the build machine's `/32`; 12,000 sat; pays exactly that, fee at most 5,000, change to the house) | fee cap 1 → `FAIL E.4: not sent in 30 min`; the operator changes the wallet's passphrase on the node while the service runs (`walletpassphrasechange`, both read from stdin), so the passphrase the service holds in memory is wrong at its next real signing call → within 10 minutes the service prints its `page` line for the failed signature, the page alarm goes to `ALARM` (read with `describe-alarms`), and nothing is sent → `FAIL E.4: sign failure paged, not sent`; the operator changes the passphrase back, the alarm returns to `OK`, then a full green run. Editing the runtime file would not do: the service read it at start, and a restart with a wrong file is refused by the pre-start check |
 | E.5 | `exchange_restart_keeps_one_credit` (`systemctl restart fbx-pilot` at 2-4 confirmations; `lease lost`, then `lease held` within 120 s; one credit) | any double or missing credit fails |
 | E.6 | `custody_restart_keeps_one_broadcast` (restart after `prepared`; `lease standby` then `lease held` within 60 s; one send) | `FAIL E.6: 2 sends` |
 | E.7 | `node_restart_pages_and_recovers` (a `cause=node` page and the page alarm; healthy again within 15 min) | `FAIL E.7: no page` |
@@ -546,3 +546,9 @@ management relay and 1p's operator path (this phase uses plan 1x's SSH exception
 |---|---|
 | 7 E.4 did not exercise a failed signature | E.4 gains a second break: a wrong passphrase must page and send nothing (section 6) |
 | New: the restore drill lacked the conversion | stage 5 names the in-memory filter between `age -d` and `importdescriptors` (section 5) |
+
+## 15. Review round 4, final (Codex: 1 fixed, 1 not fixed; taken)
+
+| Finding | What changed |
+|---|---|
+| 7 the wrong-passphrase break could not reach a signing call, and no alarm was read | the break changes the wallet's passphrase on the node under the running service, and E.4 reads the page alarm as well as the line (section 6) |
